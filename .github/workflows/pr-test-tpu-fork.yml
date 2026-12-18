@@ -1,0 +1,351 @@
+# Isolated TPU CI lane for fork PRs, dispatched on refs/heads/main by
+# slash-command-handler.yml when a maintainer with write+ access comments
+# `/approve-ci <sha>`.
+#
+# Security boundaries:
+#   - PR source is packed into a tarball and removed BEFORE GCP auth runs;
+#     no PR code ever executes on GitHub Actions runners.
+#   - `build` authenticates as `tpu-ci-fork-launcher@` and builds on Cloud Build
+#     as `tpu-ci-fork@` (GCS_ONLY logs) into `sglang-torchtpu-ci-fork` using
+#     main's `docker/` configs.
+#   - `unit` and `e2e` reuse `_tpu-test.yml` (`ref: main, fork: true`) to run
+#     PSA-restricted pods in `tpu-ci-fork` on the isolated fork TPU pool.
+name: PR Test (TPU Fork)
+run-name: "[tpu-fork] PR #${{ inputs.pr_number }} (${{ inputs.head_sha }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Fork pull request number"
+        required: true
+        type: string
+      head_sha:
+        description: "Exact 40-hex commit SHA to test"
+        required: true
+        type: string
+      comment_id:
+        description: "Approval comment ID (set by /approve-ci; empty on manual dispatch)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-test-tpu-fork-${{ inputs.pr_number }}
+  cancel-in-progress: true
+
+env:
+  GCP_PROJECT: sglang-torchtpu
+  AR_BASE_IMAGE: us-central1-docker.pkg.dev/sglang-torchtpu/sglang-torchtpu-ci/sglang-tpu-base
+  AR_FORK_IMAGE: us-central1-docker.pkg.dev/sglang-torchtpu/sglang-torchtpu-ci-fork/sglang-tpu
+  FORK_BUILD_BUCKET: sglang-torchtpu-ci-fork-build
+  WIF_PROVIDER: projects/180183988733/locations/global/workloadIdentityPools/github/providers/github-oidc-v2
+  FORK_LAUNCHER_SA: tpu-ci-fork-launcher@sglang-torchtpu.iam.gserviceaccount.com
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+      id-token: write
+    outputs:
+      verified_sha: ${{ steps.verify.outputs.head_sha }}
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Verify fork PR approval and publish pending status
+        id: verify
+        uses: actions/github-script@v8
+        env:
+          IN_PR: ${{ inputs.pr_number }}
+          IN_SHA: ${{ inputs.head_sha }}
+          IN_COMMENT_ID: ${{ inputs.comment_id }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const prNum = Number(process.env.IN_PR);
+            const sha = (process.env.IN_SHA || "").trim();
+            const commentIdStr = (process.env.IN_COMMENT_ID || "").trim();
+            if (!Number.isInteger(prNum) || prNum <= 0) {
+              core.setFailed(`Invalid pr_number: ${process.env.IN_PR}`);
+              return;
+            }
+            if (!/^[0-9a-f]{40}$/.test(sha)) {
+              core.setFailed(`head_sha must be 40 lowercase hex chars, got: ${sha}`);
+              return;
+            }
+            const { owner, repo } = context.repo;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNum });
+            if (pr.state !== "open") {
+              core.setFailed(`PR #${prNum} is not open (state=${pr.state}).`);
+              return;
+            }
+            if (!pr.head.repo || pr.head.repo.full_name === `${owner}/${repo}`) {
+              core.setFailed(`PR #${prNum} is not a fork PR.`);
+              return;
+            }
+            if (pr.head.sha !== sha) {
+              core.setFailed(`PR #${prNum} head moved: expected ${sha}, current is ${pr.head.sha}.`);
+              return;
+            }
+
+            const allowedPerms = new Set(["admin", "maintain", "write"]);
+            let approver = "";
+            if (commentIdStr) {
+              const commentId = Number(commentIdStr);
+              const { data: c } = await github.rest.issues.getComment({
+                owner, repo, comment_id: commentId,
+              });
+              if (!c.issue_url.endsWith(`/issues/${prNum}`)) {
+                core.setFailed(`Comment ${commentId} does not belong to PR #${prNum}.`);
+                return;
+              }
+              if (c.created_at !== c.updated_at) {
+                core.setFailed(`Comment ${commentId} was edited; rejecting approval.`);
+                return;
+              }
+              const m = (c.body || "").match(/^\s*\/approve-ci\s+([0-9a-fA-F]{7,40})(?:\s|$)/m);
+              if (!m || !sha.startsWith(m[1].toLowerCase())) {
+                core.setFailed(`Comment ${commentId} does not approve ${sha}.`);
+                return;
+              }
+              const login = c.user && c.user.login;
+              const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner, repo, username: login,
+              });
+              if (!allowedPerms.has(perm.permission)) {
+                core.setFailed(`@${login} lacks write/maintain/admin permission (${perm.permission}).`);
+                return;
+              }
+              approver = `${login} (${perm.permission}, comment #${commentId})`;
+            } else {
+              const actor = process.env.ACTOR;
+              const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
+                owner, repo, username: actor,
+              });
+              if (!allowedPerms.has(perm.permission)) {
+                core.setFailed(`@${actor} lacks write/maintain/admin permission (${perm.permission}).`);
+                return;
+              }
+              approver = `${actor} (${perm.permission}, manual dispatch)`;
+            }
+
+            core.info(`Verified approval for PR #${prNum} @ ${sha} by ${approver}`);
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha,
+              context: "tpu-fork-ci/pr-gate",
+              state: "pending",
+              target_url: process.env.RUN_URL,
+              description: "Isolated fork TPU CI is running...",
+            });
+            core.setOutput("head_sha", sha);
+
+      - name: Checkout main (trusted scripts and Docker configs)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Checkout fork PR commit by exact SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.verify.outputs.head_sha }}
+          path: pr-src
+          persist-credentials: false
+
+      # Pack and delete PR source BEFORE minting any GCP credentials.
+      - name: Overlay main Docker files and pack source tarball
+        id: pack
+        env:
+          EXPECTED_SHA: ${{ steps.verify.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          actual_sha="$(git -C pr-src rev-parse HEAD)"
+          if [ "$actual_sha" != "$EXPECTED_SHA" ]; then
+            echo "::error::Checked-out SHA mismatch: got ${actual_sha}, expected ${EXPECTED_SHA}"
+            exit 1
+          fi
+          base_inputs=(
+            pr-src/python/pyproject_tpu.toml
+            pr-src/docker/tpu-base.Dockerfile
+            pr-src/scripts/ci/tpu/warm_mmlu_cache.py
+          )
+          for f in "${base_inputs[@]}"; do
+            if [ ! -f "$f" ] || [ -L "$f" ]; then
+              echo "::error::Missing or symlinked base-image input: ${f}"
+              exit 1
+            fi
+          done
+          base_hash="$(sha256sum "${base_inputs[@]}" | sha256sum | head -c 16)"
+          rm -rf pr-src/docker
+          cp -r docker pr-src/docker
+          tar --exclude=./.git -czf "${RUNNER_TEMP}/pr-source.tgz" -C pr-src .
+          rm -rf pr-src
+          echo "base_tag=base-${base_hash}" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate as fork launcher SA
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.FORK_LAUNCHER_SA }}
+          token_format: access_token
+          create_credentials_file: false
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build fork image on Cloud Build
+        id: build
+        env:
+          CI_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          HEAD_SHA: ${{ steps.verify.outputs.head_sha }}
+          BASE_TAG: ${{ steps.pack.outputs.base_tag }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          tokfile="${RUNNER_TEMP}/fork-launcher.token"
+          printf '%s' "$CI_ACCESS_TOKEN" > "$tokfile"
+          trap 'rm -f "$tokfile" "${RUNNER_TEMP}/pr-source.tgz"' EXIT
+
+          # Base-image rebuilds are forbidden on the fork lane.
+          cached_tag="$(gcloud artifacts docker tags list "$AR_BASE_IMAGE" \
+            --filter="tag~'/tags/${BASE_TAG}$'" --format='value(tag)' \
+            --project "$GCP_PROJECT" --access-token-file="$tokfile")"
+          if [ -z "$cached_tag" ]; then
+            echo "::error::Base image ${AR_BASE_IMAGE}:${BASE_TAG} not found. Fork PRs that change base-image inputs need a maintainer branch in the main repository."
+            exit 1
+          fi
+
+          tag="$(date -u +%Y%m%d)-fork-${HEAD_SHA:0:12}-${RUN_ID}.${RUN_ATTEMPT}"
+          object="source/${tag}.tgz"
+          gcloud storage cp "${RUNNER_TEMP}/pr-source.tgz" "gs://${FORK_BUILD_BUCKET}/${object}" \
+            --project "$GCP_PROJECT" --access-token-file="$tokfile"
+
+          nonce="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+          echo "::stop-commands::${nonce}"
+          rc=0
+          digest="$(python3 .github/tpu-ci/run_cloudbuild.py \
+            --project "$GCP_PROJECT" \
+            --config docker/cloudbuild.tpu-fork.yaml \
+            --bucket "$FORK_BUILD_BUCKET" \
+            --object "$object" \
+            --tag "$tag" \
+            --token-file "$tokfile" \
+            --substitutions "_BASE_IMAGE=${AR_BASE_IMAGE}:${BASE_TAG}" \
+            --max-attempts 2)" || rc=$?
+          echo "::${nonce}::"
+          if [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected digest format"
+            exit 1
+          fi
+          echo "digest=${AR_FORK_IMAGE}@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Built ${AR_FORK_IMAGE}@${digest}"
+
+  unit:
+    name: unit-test (fork)
+    needs: build
+    uses: ./.github/workflows/_tpu-test.yml
+    with:
+      ref: main
+      fork: true
+      display_name: unit-test (fork)
+      image: ${{ needs.build.outputs.digest }}
+      suite: stage-a-test-tpu-unit
+      execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_BUDGET_MINUTES || '40') }}
+      platform: tpu_oot
+      tpu_chip_workers: 4
+    permissions:
+      contents: read
+      id-token: write
+
+  e2e:
+    name: e2e-test (fork)
+    needs: build
+    uses: ./.github/workflows/_tpu-test.yml
+    with:
+      ref: main
+      fork: true
+      display_name: e2e-test (fork)
+      image: ${{ needs.build.outputs.digest }}
+      suite: stage-b-test-tpu-4-v7
+      execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_E2E_BUDGET_MINUTES || '35') }}
+      platform: tpu_oot
+      tpu_chip_workers: 4
+      persistent_tier3: true
+    permissions:
+      contents: read
+      id-token: write
+
+  # Posts commit status `tpu-fork-ci/pr-gate` on the verified SHA and re-runs
+  # the PR's `PR Test (TPU)` gate job on success. Holds NO cloud credentials.
+  report-status:
+    needs: [build, unit, e2e]
+    if: always() && github.ref == 'refs/heads/main' && needs.build.outputs.verified_sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      statuses: write
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Publish commit status and refresh PR gate
+        uses: actions/github-script@v8
+        env:
+          HEAD_SHA: ${{ needs.build.outputs.verified_sha }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          UNIT_RESULT: ${{ needs.unit.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const sha = process.env.HEAD_SHA;
+            const passed =
+              process.env.BUILD_RESULT === "success" &&
+              process.env.UNIT_RESULT === "success" &&
+              process.env.E2E_RESULT === "success";
+            await github.rest.repos.createCommitStatus({
+              owner,
+              repo,
+              sha,
+              context: "tpu-fork-ci/pr-gate",
+              state: passed ? "success" : "failure",
+              target_url: process.env.RUN_URL,
+              description: passed
+                ? "Isolated fork TPU CI passed (maintainer code review still required)"
+                : `Fork TPU CI failed (build=${process.env.BUILD_RESULT}, unit=${process.env.UNIT_RESULT}, e2e=${process.env.E2E_RESULT})`,
+            });
+            if (!passed) return;
+
+            const { data: runs } = await github.rest.actions.listWorkflowRuns({
+              owner,
+              repo,
+              workflow_id: "pr-test-tpu.yml",
+              head_sha: sha,
+              event: "pull_request",
+              per_page: 5,
+            });
+            const target = runs.workflow_runs.find(
+              r => r.status === "completed" && ["failure", "cancelled", "timed_out"].includes(r.conclusion)
+            );
+            if (target) {
+              try {
+                await github.rest.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: target.id });
+              } catch (_) {
+                await github.rest.actions.reRunWorkflow({ owner, repo, run_id: target.id });
+              }
+              core.info(`Re-triggered pr-test-tpu.yml run ${target.id} to refresh pr-test-tpu-finish.`);
+            }

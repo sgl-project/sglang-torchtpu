@@ -40,6 +40,9 @@ import ci_topology
 import yaml
 from ci_register_loader import ci_register as _ci_register
 
+_FORK_IMAGE_PREFIX = "us-central1-docker.pkg.dev/sglang-torchtpu/sglang-torchtpu-ci-fork/sglang-tpu@sha256:"
+_FORK_MAX_DEADLINE = 5400  # 90 min, enforced by tpu-ci-fork ValidatingAdmissionPolicy
+
 _WAIT_MARGIN = 1.5
 _WAIT_FLOOR_SECONDS = 360
 
@@ -206,6 +209,11 @@ def main():
         action="store_true",
         help="Print the CI poll budget (s) for --suite and exit (no rendering).",
     )
+    ap.add_argument(
+        "--fork",
+        action="store_true",
+        help="Render the PSA-restricted fork JobSet (jobset-tpu-fork.yaml) with capped deadline.",
+    )
     a = ap.parse_args()
 
     partitioned = a.partition_id != -1 or a.partition_size != 0
@@ -219,16 +227,17 @@ def main():
         "partition_size": a.partition_size if partitioned else None,
     }
     if a.print_wait_seconds:
-        print(
-            suite_wait_seconds(
-                a.suite,
-                a.tests_dir,
-                nightly=a.nightly,
-                test_file=a.test_file,
-                chip_workers=a.tpu_chip_workers,
-                **partition_args,
-            )
+        wait_s = suite_wait_seconds(
+            a.suite,
+            a.tests_dir,
+            nightly=a.nightly,
+            test_file=a.test_file,
+            chip_workers=a.tpu_chip_workers,
+            **partition_args,
         )
+        if a.fork:
+            wait_s = min(wait_s, _FORK_MAX_DEADLINE)
+        print(wait_s)
         return
 
     if not a.image:
@@ -430,7 +439,15 @@ def main():
         ),
     }
 
-    tpl = open(f"{a.dir}/jobset-tpu.yaml").read()
+    if a.fork:
+        if not suite or a.launch_script or a.exec_cmd or a.nightly or partitioned:
+            ap.error("--fork supports single-host PR-gate suites only")
+        if not a.image.startswith(_FORK_IMAGE_PREFIX):
+            ap.error(f"--fork image must start with {_FORK_IMAGE_PREFIX}")
+        vals["ACTIVE_DEADLINE"] = str(min(active_deadline, _FORK_MAX_DEADLINE))
+
+    tpl_name = "jobset-tpu-fork.yaml" if a.fork else "jobset-tpu.yaml"
+    tpl = open(f"{a.dir}/{tpl_name}").read()
     out = re.sub(r"\$\{(\w+)\}", lambda m: vals.get(m.group(1), m.group(0)), tpl)
     sys.stdout.write(out)
 

@@ -1,0 +1,120 @@
+# PSA-restricted single-host JobSet template for fork-PR TPU CI (rendered by
+# render_jobset.py --fork). Runs as uid 1000 with zero capabilities, no k8s SA token,
+# no HF_TOKEN, fork compile-cache bucket, and dedicated tainted fork TPU pool.
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  generateName: tpu-fork-${RUN_NAME}-
+  namespace: tpu-ci-fork
+  labels:
+    kueue.x-k8s.io/queue-name: tpu-fork-1h
+spec:
+  ttlSecondsAfterFinished: 3600
+  failurePolicy:
+    maxRestarts: 0
+  network:
+    enableDNSHostnames: true
+  replicatedJobs:
+    - name: slice
+      replicas: 1
+      template:
+        spec:
+          backoffLimit: 0
+          completions: 1
+          parallelism: 1
+          activeDeadlineSeconds: ${ACTIVE_DEADLINE}
+          template:
+            metadata:
+              labels:
+                app: tpu-ci-fork
+              annotations:
+                gke-gcsfuse/volumes: "true"
+            spec:
+              restartPolicy: Never
+              activeDeadlineSeconds: ${ACTIVE_DEADLINE}
+              serviceAccountName: fork-runner
+              automountServiceAccountToken: false
+              securityContext:
+                runAsNonRoot: true
+                runAsUser: 1000
+                runAsGroup: 1000
+                fsGroup: 1000
+                seccompProfile:
+                  type: RuntimeDefault
+              nodeSelector:
+                cloud.google.com/gke-tpu-accelerator: tpu7x
+                cloud.google.com/gke-tpu-topology: 2x2x1
+                fork-ci-tpu-pool: fork-1h
+              tolerations:
+                - key: google.com/tpu
+                  operator: Exists
+                  effect: NoSchedule
+                - key: fork-ci
+                  value: "true"
+                  operator: Equal
+                  effect: NoSchedule
+              volumes:
+                - name: dshm
+                  emptyDir:
+                    medium: Memory
+                    sizeLimit: 64Gi
+                - name: tmp
+                  emptyDir:
+                    sizeLimit: 64Gi
+                - name: compile-cache
+                  csi:
+                    driver: gcsfuse.csi.storage.gke.io
+                    volumeAttributes:
+                      bucketName: sglang-torchtpu-ci-fork-compile-cache
+                      mountOptions: "implicit-dirs"
+                - name: weights
+                  persistentVolumeClaim:
+                    claimName: model-weights-filestore
+                    readOnly: true
+              containers:
+                - name: test
+                  image: ${IMAGE}
+                  imagePullPolicy: IfNotPresent
+                  securityContext:
+                    privileged: false
+                    allowPrivilegeEscalation: false
+                    capabilities:
+                      drop:
+                        - ALL
+                  command: ["bash", "-lc"]
+                  args:
+                    - |
+                      set -uo pipefail
+                      cd /sgl-workspace/sglang
+                      export HOME=/tmp/home
+                      mkdir -p "$HOME" /tmp/hf /dev/shm/torch_tpu_tier3 /tmp/tpu-perf-bench
+                      export HF_HOME=/tmp/hf SGLANG_PLATFORM=${PLATFORM} SGLANG_IS_IN_CI=true PYTHONUNBUFFERED=1
+                      export CI_WEIGHT_LOADER_PREFETCH=1
+                      export SGLANG_TPU_FULL_MATRIX=0
+                      export TORCH_TPU_TIER3_ROOT=/dev/shm/torch_tpu_tier3
+                      export JAX_COMPILATION_CACHE_DIR=/compile-cache/jax
+                      export TPU_CI_BENCH_OUTPUT_ROOT=/tmp/tpu-perf-bench
+                      echo "run=${RUN_NAME} suite=${SUITE}"
+                      if [ "${PERSISTENT_TIER3}" = 1 ] && stack=$(python3 -c 'from importlib.metadata import version as v; print(v("torch_tpu") + "-" + v("libtpu"))'); then
+                        export TORCH_TPU_TIER3_ROOT=/compile-cache/torch_tpu_tier3/$stack
+                        export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT=$TORCH_TPU_TIER3_ROOT
+                        echo "tier-3 root: $TORCH_TPU_TIER3_ROOT"
+                      fi
+                      exec python3 test/run_suite.py --hw tpu --suite ${SUITE} ${CHIP_WORKERS_FLAG} ${EXECUTION_BUDGET_FLAG} --timeout-per-file ${TIMEOUT_PER_FILE}
+                  resources:
+                    requests:
+                      google.com/tpu: "4"
+                      cpu: "4"
+                      memory: 32Gi
+                    limits:
+                      google.com/tpu: "4"
+                  volumeMounts:
+                    - name: compile-cache
+                      mountPath: /compile-cache
+                    - name: dshm
+                      mountPath: /dev/shm
+                    - name: tmp
+                      mountPath: /tmp
+                    - name: weights
+                      mountPath: /weights
+                      readOnly: true

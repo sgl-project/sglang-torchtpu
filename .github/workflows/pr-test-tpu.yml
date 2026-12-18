@@ -190,6 +190,7 @@ jobs:
               - 'docker/tpu-base.Dockerfile'
               - 'docker/cloudbuild.tpu.yaml'
               - 'docker/cloudbuild.tpu-base.yaml'
+              - 'docker/cloudbuild.tpu-fork.yaml'
               - 'test/registered/tpu/**'
               - 'test/registered/unit/hardware_backend/tpu/**'
               - 'test/registered/unit/layers/attention/pallas/**'
@@ -200,6 +201,7 @@ jobs:
               - '.github/workflows/_tpu-build.yml'
               - '.github/workflows/_tpu-test.yml'
               - '.github/workflows/pr-test-tpu.yml'
+              - '.github/workflows/pr-test-tpu-fork.yml'
               - '.github/workflows/nightly-test-tpu.yml'
               - '.github/workflows/feature-validation-tpu.yml'
               - '.github/workflows/accuracy-test-tpu.yml'
@@ -207,17 +209,61 @@ jobs:
       # A TPU-relevant first attempt FAILS here rather than skipping: a skip would
       # leave the required pr-test-tpu-finish green, and a failed decide is what
       # /tag-and-rerun-ci re-runs. Only that re-run (attempt > 1) claims a slice.
+      # For fork PRs, check the isolated `tpu-fork-ci/pr-gate` commit status on
+      # the exact head SHA instead of running the main-repo WIF lane.
+      - name: Check fork TPU CI commit status
+        id: fork_status
+        if: >-
+          (steps.paths.outputs.tpu == 'true' ||
+           contains(fromJson(steps.pr.outputs.labels), 'tpu')) &&
+          github.event.pull_request.head.repo.full_name != github.repository
+        uses: actions/github-script@v8
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const { data } = await github.rest.repos.getCombinedStatusForRef({
+              owner, repo, ref: process.env.HEAD_SHA,
+            });
+            const match = (data.statuses || []).find(s => s.context === "tpu-fork-ci/pr-gate");
+            const state = match ? match.state : "missing";
+            core.info(`tpu-fork-ci/pr-gate status on ${process.env.HEAD_SHA}: ${state}`);
+            core.setOutput("state", state);
+
       - name: Gate on an explicit trigger and TPU relevance
         id: gate
+        env:
+          IS_FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+          FORK_STATE: ${{ steps.fork_status.outputs.state || '' }}
         run: |
           if [[ "${{ steps.paths.outputs.tpu }}" != "true" && \
                 "${{ contains(fromJson(steps.pr.outputs.labels), 'tpu') }}" != "true" ]]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$IS_FORK" == "true" ]]; then
+            if [[ "$FORK_STATE" == "success" ]]; then
+              echo "run=fork-passed" >> "$GITHUB_OUTPUT"
+            else
+              echo "run=needs-fork-approval" >> "$GITHUB_OUTPUT"
+            fi
           elif [[ "${{ github.run_attempt }}" == "1" ]]; then
             echo "run=needs-trigger" >> "$GITHUB_OUTPUT"
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Require maintainer approval for fork PR
+        if: steps.gate.outputs.run == 'needs-fork-approval'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FORK_STATE: ${{ steps.fork_status.outputs.state || 'missing' }}
+        run: |
+          if [[ "$FORK_STATE" == "pending" ]]; then
+            echo "::error::Isolated fork TPU CI is currently running for ${HEAD_SHA}; this check will re-run automatically when it finishes."
+          else
+            echo "::error::Fork PR requires maintainer approval to run isolated TPU CI (status tpu-fork-ci/pr-gate=${FORK_STATE}). A maintainer with write access must inspect the diff and comment: /approve-ci ${HEAD_SHA:0:12}"
+          fi
+          exit 1
 
       # Posted once per PR; later pushes find the marker and stay quiet. Fork PRs
       # get a read-only token, so a failed post must not mask the gate.
@@ -342,9 +388,13 @@ jobs:
               exit 1
             fi
             if [[ "$run_required" == "true" && "$result" != "success" ]]; then
-              echo "::error::TPU CI was required (decide.outputs.run=true) but job '$job' finished with '$result'. Fork PRs cannot obtain WIF credentials for TPU builds; push the branch to this repository to run required TPU checks."
+              echo "::error::TPU CI was required (decide.outputs.run=true) but job '$job' finished with '$result'."
               exit 1
             fi
           done
+          if [[ "$run_required" == "fork-passed" ]]; then
+            echo "Fork TPU CI passed via isolated lane (tpu-fork-ci/pr-gate). Maintainer review is still required before merge."
+            exit 0
+          fi
           echo "All TPU CI jobs completed successfully (or were intentionally skipped)."
           exit 0

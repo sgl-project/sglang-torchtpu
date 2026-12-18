@@ -1,0 +1,29 @@
+# Cloud Build config for fork-PR TPU images (untrusted source).
+# Runs as tpu-ci-fork@ (can push ONLY to sglang-torchtpu-ci-fork) with GCS_ONLY logging.
+substitutions:
+  _IMAGE: "us-central1-docker.pkg.dev/sglang-torchtpu/sglang-torchtpu-ci-fork/sglang-tpu"
+  _TAG: "fork"
+  _BASE_IMAGE: "us-central1-docker.pkg.dev/sglang-torchtpu/sglang-torchtpu-ci/sglang-tpu-base:latest"
+
+serviceAccount: "projects/sglang-torchtpu/serviceAccounts/tpu-ci-fork@sglang-torchtpu.iam.gserviceaccount.com"
+logsBucket: "gs://sglang-torchtpu-ci-fork-build/logs"
+
+options:
+  logging: GCS_ONLY
+  machineType: E2_HIGHCPU_8
+
+steps:
+  - id: build-final
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        DOCKER_BUILDKIT=1 docker build \
+          -f docker/tpu.Dockerfile \
+          --build-arg BASE_IMAGE="${_BASE_IMAGE}" \
+          -t "${_IMAGE}:${_TAG}" .
+
+images:
+  - "${_IMAGE}:${_TAG}"
