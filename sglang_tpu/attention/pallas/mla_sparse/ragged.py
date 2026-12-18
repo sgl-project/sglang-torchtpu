@@ -31,6 +31,7 @@ CHUNK_ROWS = DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE
 
 _F32_MIN = float(jnp.finfo(jnp.float32).min)
 
+
 def _live_blocks(kv_lens, token_end, block):
     live = jnp.arange(kv_lens.shape[0], dtype=jnp.int32) < token_end
     return jnp.where(live, (kv_lens + block - 1) // block, 0).astype(jnp.int32)
@@ -77,7 +78,7 @@ def ragged_schedule(
 _BUCKET_WIDTHS = (256, 384, 512, 1024)
 _MAX_BATCH = DEFAULT_ATTENTION_KERNEL_BATCH_SIZE
 MAX_WIDTH = _MAX_BATCH * _BUCKET_WIDTHS[0]
-_NUM_BUFS = 2 
+_NUM_BUFS = 2
 _SEM_NOPE, _SEM_ROPE, _SEM_Q, _SEM_O, _SEM_LSE, _NUM_SEMS = range(6)
 
 
