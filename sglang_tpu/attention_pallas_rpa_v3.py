@@ -57,6 +57,8 @@ _ENABLE_W9_OFF_TP8_LC_BQ8192_BKV2048 = True
 _ENABLE_W9_OFF_TP8_LC_BQ4096_BKV2048 = True
 # Atomic kill switch for W9=0 SWA-2048 fused query-epilogue (`sw2048_fuse`).
 _ENABLE_W9_OFF_SW2048_FUSE = True
+# Atomic kill switch for W9=0 TP=16 SWA-2048 VMEM mask staging (`sw10_vmem`).
+_ENABLE_W9_OFF_SWA_NOMK_SW10_VMEM = True
 # Atomic kill switch for W9=0 TP=8 dense2 <=32K Full-Attn K/V 2x-reuse (`nomk_k2`).
 _ENABLE_W9_OFF_FULL_NOMK_K2 = True
 # Atomic kill switch for W9=0 TP=8 dense2 16K Full-Attn bkv=4096.
@@ -1070,6 +1072,7 @@ def _invoke_v3_kernel(
             "sw_short_v2",
             "tp16_sq",
             "sw_short_fuse",
+            "sw10_vmem",
             "tq_unroll",
             "mrb1",
             "mrb3",
@@ -1199,6 +1202,17 @@ def _invoke_v3_kernel(
             and "nosw2048_fuse" not in raw_all_toks
         ):
             prefill_opts.add("nomk_sw10")
+        if (
+            _ENABLE_W9_OFF_SWA_NOMK_SW10_VMEM
+            and not use_w9_preset
+            and sliding_window == 2048
+            and (is_tp16_sq_target or use_bd4)
+            and "nomk_sw10" in prefill_opts
+            and "mk128" not in prefill_opts
+            and "sw2048_fuse" in prefill_opts
+            and "nosw10_vmem" not in raw_all_toks
+        ):
+            prefill_opts.add("sw10_vmem")
         raw_ptk = (
             int(topk_slices_override)
             if topk_slices_override is not None
