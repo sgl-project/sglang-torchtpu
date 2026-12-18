@@ -76,6 +76,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         # Serving-time recompile monitor.
         "SGLANG_TPU_CHECK_RECOMPILATION",
         "SGLANG_TPU_CHECK_RECOMPILATION_SITES",
+        # Host-side Dynamo guard evaluation stance after warmup; same executables.
+        "SGLANG_TPU_DECODE_SKIP_GUARD_EVAL",
         # Pallas export static-arg cardinality warning (diagnostic only).
         "SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD",
         # PD KV transfer, on the host.
@@ -95,6 +97,7 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         # Profiler scope.
         "SGLANG_TPU_PROFILE_NUM_CHIPS",
         "SGLANG_TPU_PROFILE_NUM_SPARSE_CORES",
+        "SGLANG_TPU_PROFILE_OPTIONS",
         "SGLANG_TPU_PROFILE_PYTHON_TRACER",
         # KV transfer timeout.
         "SGLANG_TPU_RAIDEN_DMA_TIMEOUT_S",

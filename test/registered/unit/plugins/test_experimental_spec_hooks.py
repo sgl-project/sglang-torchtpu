@@ -169,6 +169,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         worker = object.__new__(TpuBlockSpecWorker)
         worker.num_verify_rows = 8
         worker._target_has_linear_attn = True
+        worker._block_draft_worker = SimpleNamespace(kv_ring=object())
         batch, rows, drafts, logits, accept, committed = [object() for _ in range(6)]
         bucket = SimpleNamespace(state=SimpleNamespace(seq_lens=object()))
         addressing = SimpleNamespace(verify_plan=object())
@@ -488,6 +489,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 _resolve_spec_extras=lambda batch: None,
                 takes_deferred_relay=lambda batch: False,
                 flush_deferred_relay=lambda: None,
+                prepare_prefill_inputs=lambda batch: None,
             ),
         )
         self.assertIs(batch.input_ids, prompt)
@@ -519,6 +521,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
                     _resolve_spec_extras=lambda batch: None,
                     takes_deferred_relay=lambda batch: False,
                     flush_deferred_relay=lambda: None,
+                    prepare_prefill_inputs=lambda batch: None,
                 ),
             )
 
@@ -1638,7 +1641,11 @@ class TestExperimentalSpecHooks(CustomTestCase):
         with self.assertRaisesRegex(NotImplementedError, "custom logit processors"):
             check(batch=batch(custom=True), pp_proxy_tensors=None)
         worker._bsearch_filtering = True
-        check(batch=batch(top_k=1 << 30, top_p=0.9), pp_proxy_tensors=None)
+        with patch(
+            "sglang_tpu.experimental.speculative.base_spec_worker._sampled_row_filters",
+            side_effect=AssertionError("bsearch path must skip host filter reductions"),
+        ):
+            check(batch=batch(top_k=1 << 30, top_p=0.9), pp_proxy_tensors=None)
 
         penalized = batch(top_k=1 << 30, top_p=0.9)
         penalized.sampling_info.acc_additive_penalties = torch.full((2, 32), -0.5)
@@ -1922,6 +1929,212 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 ):
                     worker.init_cuda_graphs()
                 self.assertEqual(calls, expected)
+
+    def test_draft_context_patches_the_pp_group_only_under_pp(self):
+        from contextlib import contextmanager
+
+        from sglang_tpu.experimental.speculative import draft_worker as dw
+        from sglang_tpu.experimental.speculative.dflash.dflash_draft_worker import (
+            TpuDflashDraftWorker,
+        )
+
+        events: list[str] = []
+
+        @contextmanager
+        def rec(name: str):
+            events.append(name)
+            yield
+
+        for has_pp, expected in ((False, ["tp"]), (True, ["pp", "tp"])):
+            events.clear()
+            worker = object.__new__(TpuDflashDraftWorker)
+            worker._has_pp = has_pp
+            worker.parallel_layout = object()
+            with (
+                patch.object(dw, "draft_tp_context", side_effect=lambda _: rec("tp")),
+                patch.object(dw, "draft_pp_context", side_effect=lambda: rec("pp")),
+            ):
+                with worker.draft_context():
+                    pass
+            self.assertEqual(events, expected)
+
+    def test_select_block_step_matches_the_unfused_ops_on_every_plan_map(self):
+        from sglang_tpu.experimental.speculative.spec_ops import (
+            build_draft_block_inputs,
+            select_block_step,
+            select_verify_rows,
+        )
+
+        # Two packed maps: target slots [bs, 8] + SWA slots [bs, 8] + base [bs, 1].
+        target_cands = torch.arange(24, dtype=torch.int64).reshape(3, 8) + 10
+        swa_cands = torch.arange(24, dtype=torch.int64).reshape(3, 8) + 100
+        committed = torch.tensor([20, 30, 0], dtype=torch.int64)
+        seq_lens = torch.tensor([22, 31, 0], dtype=torch.int64)
+        bonus_tokens = torch.tensor([7, 8, 0], dtype=torch.int64)
+        live_mask = torch.tensor([True, True, False])
+        rng_step = torch.tensor([5], dtype=torch.int64)
+        plan = torch.cat((target_cands, swa_cands, committed[:, None]), dim=1)
+
+        step = select_block_step(
+            plan, 2, seq_lens, 4, bonus_tokens, live_mask, 99, 4, rng_step
+        )
+        expected_target = select_verify_rows(
+            torch.cat((target_cands, committed[:, None]), dim=1), seq_lens, 4
+        )
+        expected_swa = select_verify_rows(
+            torch.cat((swa_cands, committed[:, None]), dim=1), seq_lens, 4
+        )
+        expected_inputs = build_draft_block_inputs(
+            bonus_tokens, expected_target, seq_lens, live_mask, 99, 4
+        )
+        self.assertEqual(len(step.rows), 2)
+        for got, exp in zip(step.rows[0], expected_target):
+            torch.testing.assert_close(got, exp)
+        for got, exp in zip(step.rows[1], expected_swa):
+            torch.testing.assert_close(got, exp)
+        for got, exp in zip(step.draft_inputs, expected_inputs):
+            torch.testing.assert_close(got, exp)
+        torch.testing.assert_close(
+            step.next_rng_step, torch.tensor([6], dtype=torch.int64)
+        )
+
+    def test_block_worker_advances_rng_step_under_real_draft_token_simulation(self):
+        """Real-draft-token simulation skips verifier.accept; commit must still
+        advance _rng_step so sampled block drafts vary across decode steps."""
+        from contextlib import nullcontext
+
+        from sglang_tpu.experimental.speculative.spec_types import (
+            AcceptResult,
+            BucketState,
+            SpecState,
+        )
+
+        for sim_len, sim_real, use_kv_ring, expected_step in (
+            (3, True, False, 1),
+            (3, True, True, 1),
+            (0, False, False, 0),
+        ):
+            with self.subTest(
+                sim_len=sim_len, sim_real=sim_real, use_kv_ring=use_kv_ring
+            ):
+                worker = object.__new__(TpuBlockSpecWorker)
+                worker.num_verify_rows = 4
+                worker._draft_block_width = 4
+                worker._mask_token_id = 99
+                worker._simulate_acc_len = sim_len
+                worker._simulate_real_tokens = sim_real
+                worker._rng_step = torch.zeros((1,), dtype=torch.int64)
+                worker._block_draft_worker = SimpleNamespace(
+                    full_to_swa=None,
+                    swa_ring_pool=None,
+                    kv_ring=object() if use_kv_ring else None,
+                    seeds_draft_state=False,
+                    draft_context=nullcontext,
+                    write_draft_kv=lambda **kw: torch.zeros(1),
+                )
+                worker._target_worker = SimpleNamespace(
+                    model_runner=SimpleNamespace(
+                        ngram_embedding_manager=SimpleNamespace(engram_hasher=None)
+                    )
+                )
+                plan = torch.zeros((2, 9), dtype=torch.int64)
+                state = SpecState(
+                    bonus_tokens=torch.tensor([5, 0], dtype=torch.int64),
+                    seq_lens=torch.tensor([10, 0], dtype=torch.int64),
+                    req_pool_indices=torch.tensor([1, 0], dtype=torch.int64),
+                )
+                bucket = BucketState(
+                    key=state.req_pool_indices,
+                    state=state,
+                    live_mask=torch.tensor([True, False]),
+                    temperatures=None,
+                    top_ks=None,
+                )
+                verify_input = TpuSpecVerifyInput(
+                    verify_plan=plan,
+                    verify_cache_candidates_cpu=None,
+                    req_pool_indices=state.req_pool_indices,
+                    req_pool_indices_cpu=state.req_pool_indices,
+                    seq_lens_cpu=torch.tensor([10]),
+                    host_len_slack=0,
+                    future_indices=None,
+                    verify_plan_maps=1,
+                )
+                rows = worker.select_step_rows(bucket, verify_input)
+                # Before commit (during draft), _rng_step stays at 0 so step 0 uses 0.
+                self.assertEqual(int(worker._rng_step.item()), 0)
+                if use_kv_ring:
+                    worker._draft_kv_rows = lambda r, _vi, _sl: r
+                accept = AcceptResult(
+                    num_correct_drafts=torch.tensor([2, 0]),
+                    bonus_tokens=torch.tensor([6, 0]),
+                    accept_tokens=torch.zeros((2, 4), dtype=torch.int64),
+                    accept_lens=torch.tensor([3, 0], dtype=torch.int32),
+                    next_seq_lens=torch.tensor([13, 0], dtype=torch.int64),
+                    window_tokens=torch.zeros((8,), dtype=torch.int64),
+                    window_seq_lens=torch.tensor([14, 0], dtype=torch.int64),
+                    live_mask=bucket.live_mask,
+                    last_steps=torch.tensor([2, -1], dtype=torch.int64),
+                )
+                logits_output = SimpleNamespace(hidden_states=torch.zeros((8, 4)))
+                worker.commit(None, state, rows, verify_input, logits_output, accept)
+                self.assertEqual(int(worker._rng_step.item()), expected_step)
+
+    def test_forward_idle_step_uses_passed_idle_bucket_live_mask(self):
+        from sglang_tpu.experimental.speculative.spec_types import (
+            BucketState,
+            DraftResult,
+            SpecState,
+        )
+
+        # Bug regression: _forward_idle_decode passes idle_bucket into
+        # _forward_idle_step, which must read idle_bucket.live_mask instead of
+        # an unbound local variable.
+        worker = object.__new__(TpuBlockSpecWorker)
+        seen_masks = []
+        worker.verifier = SimpleNamespace(
+            ops=SimpleNamespace(
+                finalize_accept=lambda _d, _z, _b, _s, mask: (
+                    seen_masks.append(mask) or "accept"
+                )
+            )
+        )
+        worker._device_zeros = lambda n: torch.zeros(n, dtype=torch.int64)
+        state = SpecState(
+            bonus_tokens=torch.zeros(2, dtype=torch.int64),
+            seq_lens=torch.zeros(2, dtype=torch.int64),
+            req_pool_indices=torch.zeros(2, dtype=torch.int64),
+        )
+        live_mask = torch.zeros(2, dtype=torch.bool)
+        idle_bucket = BucketState(
+            key=state.req_pool_indices,
+            state=state,
+            live_mask=live_mask,
+            temperatures=None,
+            top_ks=None,
+        )
+        draft_result = DraftResult(
+            draft_tokens=torch.zeros((2, 3), dtype=torch.int64),
+            draft_logits=None,
+            num_verify_drafts=torch.zeros(2, dtype=torch.int32),
+            verify_tokens=torch.zeros(8, dtype=torch.int64),
+        )
+        committed = []
+        with (
+            patch.object(worker, "draft", return_value=draft_result),
+            patch.object(worker, "_forward_idle_verify", return_value="logits"),
+            patch.object(worker, "commit", side_effect=lambda *a: committed.append(a)),
+        ):
+            worker._forward_idle_step(
+                batch=object(),
+                state=state,
+                rows=object(),
+                verify_input=object(),
+                idle_bucket=idle_bucket,
+            )
+        self.assertEqual(len(seen_masks), 1)
+        self.assertIs(seen_masks[0], live_mask)
+        self.assertEqual(len(committed), 1)
 
 
 if __name__ == "__main__":

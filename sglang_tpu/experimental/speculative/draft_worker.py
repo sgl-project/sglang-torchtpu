@@ -16,13 +16,14 @@ from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
-from sglang.srt.runtime_context import get_schedule, get_spec
+from sglang.srt.runtime_context import get_parallel, get_schedule, get_spec
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.spec_utils import draft_pp_context, draft_tp_context
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 
 
 class TpuDraftWorker(ABC):
+    _has_pp: bool = False
     """Owns the draft ModelRunner; shares the target's req_to_token pool and allocator.
 
     Attributes:
@@ -33,6 +34,7 @@ class TpuDraftWorker(ABC):
 
     def __init__(self, target_runner: ModelRunner) -> None:
         self._target_runner = target_runner
+        self._has_pp = get_parallel().pp_size > 1
         # Resolved here, in the target scope, as EAGLEWorkerV2 resolves its own.
         self.parallel_layout = resolve_draft_parallel_layout(
             DraftParallelSpec(tp_execution=self._draft_tp_execution())
@@ -73,8 +75,10 @@ class TpuDraftWorker(ABC):
     def draft_context(self) -> Iterator[None]:
         """The scopes every draft-model phase runs under, as EAGLEWorkerV2 enters them."""
         # Under PP the one-layer draft lives on the last stage only, as if PP were off.
+        # Without PP the target's group already is that one-member group, and the
+        # patch's runtime-context validation costs ~0.1 ms per call on the step path.
         with (
-            draft_pp_context(),
+            draft_pp_context() if self._has_pp else contextlib.nullcontext(),
             draft_tp_context(self.parallel_layout),
             speculative_moe_backend_context(),
             speculative_moe_a2a_backend_context(),

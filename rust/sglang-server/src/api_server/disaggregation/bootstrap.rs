@@ -580,9 +580,11 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         (
             crate::runtime::start(cfg, None).expect("start runtime"),

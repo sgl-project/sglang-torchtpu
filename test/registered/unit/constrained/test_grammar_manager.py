@@ -16,6 +16,7 @@ Usage:
 """
 
 import os
+import pickle
 import unittest
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -921,6 +922,67 @@ class TestGrammarManagerPPSync(unittest.TestCase):
         self.assertEqual(
             [w.waited for w in pp_group.sent_works], [True, False, False, False]
         )
+
+    def _queue_with_grammars(self, mgr, ready, size=24):
+        """A grammar queue of ``size`` requests: the ``ready`` indices hold a
+        compiled grammar, the rest a pending one."""
+        grammar_obj = MagicMock(spec=BaseGrammarObject)
+        grammar_obj.copy.return_value = grammar_obj
+        reqs = []
+        for i in range(size):
+            req = _make_req(json_schema=f"schema-{i}", rid=f"req-{i}")
+            req.grammar = Future()
+            if i in ready:
+                req.grammar.set_result(grammar_obj)
+            req.grammar_key = ("json", f"schema-{i}")
+            req.grammar_wait_ct = 0
+            reqs.append(req)
+        move(reqs, mgr.grammar_queue)
+        return reqs
+
+    def test_pp0_returns_ready_requests_in_grammar_queue_order(self):
+        """PP0 builds its ready set by index, but a set does not iterate in
+        insertion order; the caller queues them in the order returned."""
+        ready = (3, 11, 19)
+        if list(set(ready)) == sorted(ready):
+            self.skipTest("this interpreter iterates the set in index order")
+        mgr = self._make_mgr_for_pp(pp_rank=0, pp_size=2, pp_group=_FakePPGroup())
+        mgr.SGLANG_GRAMMAR_POLL_INTERVAL = 0.01
+        mgr.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = 100
+        reqs = self._queue_with_grammars(mgr, set(ready))
+        # Exactly one poll scan, however slowly the worker runs.
+        clock = SimpleNamespace(
+            perf_counter=MagicMock(side_effect=[0.0, 0.0, 1.0]),
+            sleep=lambda _: None,
+        )
+
+        with patch("sglang.srt.constrained.grammar_manager.time", clock):
+            result = mgr.get_ready_grammar_requests()
+
+        self.assertEqual([r.rid for r in result], [reqs[i].rid for i in ready])
+
+    def test_later_pp_rank_returns_pp0_decision_in_grammar_queue_order(self):
+        """A later PP rank receives PP0's sets through pickling, which can change
+        their iteration order; it must return them in the order PP0 does."""
+        # Built by insertion, as PP0 builds them: a set literal is a constant
+        # whose layout can change when it is marshalled into a .pyc.
+        ready, failed = set((3, 11, 19)), set((5, 13, 21))
+        received = pickle.loads(pickle.dumps((ready, failed)))
+        if list(received[0]) == sorted(received[0]) and list(received[1]) == sorted(
+            received[1]
+        ):
+            self.skipTest("this interpreter keeps the sets in index order")
+        mgr = self._make_mgr_for_pp(
+            pp_rank=1, pp_size=2, pp_group=_FakePPGroup(recv_data=received)
+        )
+        reqs = self._queue_with_grammars(mgr, ready)
+
+        result = mgr.get_ready_grammar_requests()
+
+        expected = [reqs[i].rid for i in sorted(ready)] + [
+            reqs[i].rid for i in sorted(failed)
+        ]
+        self.assertEqual([r.rid for r in result], expected)
 
 
 class TestStrictReasoningPaths(unittest.TestCase):

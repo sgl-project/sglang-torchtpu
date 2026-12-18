@@ -261,21 +261,35 @@ jobs:
       contents: read
       id-token: write
 
-  # Per-commit TPU suite on a single-host 2x2x1 slice (sized from topology.yaml).
+  # Per-commit TPU suite sharded across two single-host 2x2x1 slices (sized from topology.yaml).
   unit:
-    name: unit-test
+    name: unit-test (${{ matrix.label }})
     needs: build
+    strategy:
+      # Let the other shard finish so a re-run only repeats the failed one.
+      fail-fast: false
+      matrix:
+        include:
+          - partition_id: 0
+            label: "1/2"
+            run_suffix: "1-of-2"
+          - partition_id: 1
+            label: "2/2"
+            run_suffix: "2-of-2"
     uses: ./.github/workflows/_tpu-test.yml
     with:
       # PR head SHA (immutable, matches the pushed code) rather than the test-merge
       # commit, whose merge_commit_sha lags a force-push and can check out stale code.
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       image: ${{ needs.build.outputs.digest }}
-      # Unit suite (kernels/backends; each test self-contained, no model server) runs
-      # first so a broken kernel fails before the serving suite claims the slice.
       suite: stage-a-test-tpu-unit
-      # 40-minute execution budget by default; the E2E suite has its own below.
-      execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_BUDGET_MINUTES || '40') }}
+      partition_id: ${{ matrix.partition_id }}
+      partition_size: 2
+      # Distinct per shard: _tpu-test's concurrency group keys on run_name, so a
+      # shared value would serialize the two shards instead of running in parallel.
+      run_name: stage-a-test-tpu-unit-${{ matrix.run_suffix }}
+      # 30-minute per-shard execution budget by default; the E2E suite has its own below.
+      execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_UNIT_SHARD_BUDGET_MINUTES || '30') }}
       # The PR gate runs the plugin platform (mode B); nightly lanes cover mode A.
       platform: tpu_oot
       # Most unit tests are registered chips=1 and run four at a time, each

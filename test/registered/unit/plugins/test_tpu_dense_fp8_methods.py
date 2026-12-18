@@ -129,7 +129,7 @@ class TestDenseFp8Methods(unittest.TestCase):
         cases = {
             (True, False, True): "tpu_block",
             (False, False, False): "tpu_online",
-            (False, False, True): "shared",
+            (False, False, True): "tpu_per_tensor",
             (True, True, True): "shared",
         }
         for (block_quant, use_mxfp8, serialized), expected in cases.items():
@@ -150,12 +150,16 @@ class TestDenseFp8Methods(unittest.TestCase):
                     patch.object(
                         dense_fp8, "prepare_tpu_online_fp8_linear_weights"
                     ) as online,
+                    patch.object(
+                        dense_fp8, "prepare_tpu_per_tensor_fp8_linear_weights"
+                    ) as per_tensor,
                 ):
                     method.process_weights_after_loading(layer)
                 called = {
                     "shared": shared.called,
                     "tpu_block": block.called,
                     "tpu_online": online.called,
+                    "tpu_per_tensor": per_tensor.called,
                 }
                 self.assertEqual([k for k, v in called.items() if v], [expected])
                 if expected == "tpu_block":

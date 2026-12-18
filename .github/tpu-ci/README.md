@@ -74,8 +74,8 @@ Moving chips between them is a node-pool change by hand.
 ## PR gate — `pr-test-tpu.yml`
 
 ```
-pull_request ─▶ decide ─▶ build ─┬─▶ unit  (stage-a-test-tpu-unit) ─┐
-                                 └─▶ e2e   (stage-b-test-tpu-4-v7) ─┴─▶ pr-test-tpu-finish
+pull_request ─▶ decide ─▶ build ─┬─▶ unit (1/2, 2/2) (stage-a-test-tpu-unit) ─┐
+                                 └─▶ e2e             (stage-b-test-tpu-4-v7) ─┴─▶ pr-test-tpu-finish
 ```
 
 1. **`decide`.** Runs on `opened`, `synchronize`, `reopened`, `ready_for_review` and
@@ -92,8 +92,10 @@ pull_request ─▶ decide ─▶ build ─┬─▶ unit  (stage-a-test-tpu-uni
    image is rebuilt only when `pyproject_tpu.toml` or the base Dockerfile changes.
 4. **`unit` and `e2e` run in parallel**, each as one JobSet in `tpu-prgate-1h` (the
    shared 2x2x1 pool), with `SGLANG_PLATFORM=tpu_oot`:
-   - `unit` runs every file registered to `stage-a-test-tpu-unit`. Files registered with
-     `chips=1` run four at a time, one per chip; the rest run one after another.
+   - `unit` shards every file registered to `stage-a-test-tpu-unit` across two parallel
+     slices (`--auto-partition-size 2`, balanced across serial and 4-way `chips=1` phases).
+     Files registered with `chips=1` run four at a time, one per chip; the rest run one
+     after another.
    - `e2e` runs every file registered to `stage-b-test-tpu-4-v7`, with the shared model
      weights mounted.
    - A PR run stops at its first failing file.
@@ -191,14 +193,14 @@ and the admission budget. `weekly-update-tpu-est-time.yml` keeps it (and a
 `timeout_per_file` that mirrors it) at p90 × 1.25 of the nightlies' passing runs; the
 upstream est_time bot has no TPU data.
 
-PR unit and E2E suites also check actual execution against a budget (unit 40
-minutes, E2E 35) after their tests finish. This fails the gate when a suite is too slow, without
+PR unit shards and the E2E suite also check actual execution against a budget (30
+minutes per unit shard, E2E 35) after their tests finish. This fails the gate when a suite is too slow, without
 interrupting tests. One monotonic timer covers the suite's parallel and serial
 phases, including model loading and precompilation. Queueing and pod startup
 happen before this timer starts.
 
-Set the repository Actions variable `TPU_PR_GATE_BUDGET_MINUTES` to override
-the unit lane's budget and `TPU_PR_GATE_E2E_BUDGET_MINUTES` the E2E lane's. Other callers keep this check
+Set the repository Actions variable `TPU_PR_GATE_UNIT_SHARD_BUDGET_MINUTES` to override
+the unit lane's per-shard budget and `TPU_PR_GATE_E2E_BUDGET_MINUTES` the E2E lane's. Other callers keep this check
 disabled unless they pass the reusable workflow's `execution_budget_minutes`
 input. Locally, use `test/run_suite.py --execution-budget-minutes 40`; `0` keeps
 the existing behavior without an execution-budget check. Per-file timeouts and

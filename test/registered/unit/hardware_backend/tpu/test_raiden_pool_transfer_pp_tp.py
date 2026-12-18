@@ -1690,8 +1690,9 @@ def test_tensor_parallel_stages_refuse_overlapped_transfers_and_other_cargo():
 
 def test_a_pipeline_decode_hears_every_rank_of_every_tensor_parallel_stage():
     """The bootstrap mapping of a decode on the pipeline transfer: the common
-    mapping names one attention-TP rank of a narrower prefill; of a pipeline
-    of tensor-parallel stages the decode needs them all."""
+    mapping names the attention-TP ranks whose heads a decode rank holds; of a
+    tensor-parallel prefill or a pipeline of tensor-parallel stages the decode
+    needs them all."""
     from sglang.srt.disaggregation.common.conn import CommonKVManager
     from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
 
@@ -1709,9 +1710,9 @@ def test_a_pipeline_decode_hears_every_rank_of_every_tensor_parallel_stage():
 
     assert mapped() == [0, 1]
     assert mapped(src_pp=2, src_tp=4) == [0, 1, 2, 3]
+    assert mapped(src_pp=1, src_tp=8) == list(range(8))
     # Everything else keeps the common mapping.
     assert mapped(pipeline=False) == [0]
-    assert mapped(src_pp=1, src_tp=8) == [0]
     assert mapped(src_pp=8, src_tp=1) == [0]
     assert mapped(pp_size=4) == [0]
     assert mapped(mode=PREFILL) == [0]

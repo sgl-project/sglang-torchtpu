@@ -44,7 +44,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
 from sglang.srt.layers.dp_attention import get_dp_tp_group, is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
+from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -144,6 +144,7 @@ from sglang_tpu.experimental.speculative.spec_utils import (
     padded_h2d,
 )
 from sglang_tpu.experimental.speculative.state_layout import SpecStateLayout
+from sglang_tpu.future_map import TpuFutureMap
 from sglang_tpu.host_metadata_cache import HostMetadataCache
 from sglang_tpu.mamba_pool import (
     TpuMambaPool,
@@ -632,18 +633,7 @@ class TpuSpecWorker(BaseSpecWorker):
                     torch.zeros((pbs,), dtype=torch.int64, device=self.device) != 0
                 )
             for width, pbs in self._bucket_widths(bucket_sizes):
-                # The generic spec-op context only knows the active width. The
-                # worker owns the full-capacity candidate shape used in serving.
-                warmup_compiled_op(
-                    select_verify_rows,
-                    torch.zeros(
-                        (pbs, 2 * self.verify_window_rows + 1),
-                        dtype=torch.int64,
-                        device=self.device,
-                    ),
-                    torch.zeros((pbs,), dtype=torch.int64, device=self.device),
-                    width,
-                )
+                self.warmup_step_rows(pbs, width)
                 # The periodic rank check runs on finalize_accept's outputs.
                 accept = self._warmup_accept(pbs, width)
                 warmup_compiled_op(
@@ -961,6 +951,42 @@ class TpuSpecWorker(BaseSpecWorker):
             self._simulated_drafts[(padded_bs, self.num_drafts)],
         )
 
+    def verify_swa_slot_map(self) -> torch.Tensor | None:
+        """Host full->SWA slot map packed into verify_plan (map 1); None for one map."""
+        return None
+
+    def verify_extra_candidates(self, batch: ScheduleBatch) -> torch.Tensor | None:
+        """Host [bs, 2 * capacity] extra slot map packed into verify_plan (map 1)."""
+        del batch
+        return None
+
+    def _verify_plan_maps(self) -> int:
+        return 1
+
+    def select_step_rows(
+        self, bucket: BucketState, verify_input: TpuSpecVerifyInput
+    ) -> VerifyRows:
+        """Select active verify rows; subclasses may fuse draft input preparation."""
+        assert verify_input.verify_plan is not None
+        return select_verify_rows(
+            verify_input.verify_plan, bucket.state.seq_lens, self.num_verify_rows
+        )
+
+    def warmup_step_rows(self, padded_bs: int, width: int) -> None:
+        """Warm select_step_rows at (padded_bs, width)."""
+        # The generic spec-op context only knows the active width. The
+        # worker owns the full-capacity candidate shape used in serving.
+        warmup_compiled_op(
+            select_verify_rows,
+            torch.zeros(
+                (padded_bs, 2 * self.verify_window_rows + 1),
+                dtype=torch.int64,
+                device=self.device,
+            ),
+            torch.zeros((padded_bs,), dtype=torch.int64, device=self.device),
+            width,
+        )
+
     def step(
         self,
         batch: ScheduleBatch,
@@ -969,10 +995,7 @@ class TpuSpecWorker(BaseSpecWorker):
         *,
         grammar_barrier: Callable[[], None] | None = None,
     ) -> tuple[CommitResult, LogitsProcessorOutput, AcceptResult]:
-        # Algorithms that only need these rows after drafting can fuse their preparation.
-        rows = select_verify_rows(
-            verify_input.verify_plan, bucket.state.seq_lens, self.num_verify_rows
-        )
+        rows = self.select_step_rows(bucket, verify_input)
         draft_result = self.draft(batch, bucket, rows, verify_input)
         logits_output, accept = self.verify(
             batch,
@@ -1075,7 +1098,11 @@ class TpuSpecWorker(BaseSpecWorker):
         self._activate_draft_steps(bs)
         padded_bs = self._decode_bucket(batch, bs)
         verify_input = TpuSpecVerifyInput.from_batch(
-            batch, self.num_verify_rows, padded_bs
+            batch,
+            self.num_verify_rows,
+            padded_bs,
+            swa_slot_map=self.verify_swa_slot_map(),
+            extra_candidates=self.verify_extra_candidates(batch),
         )
         bucket = self._bucket_state(batch, padded_bs, verify_input)
         committed, logits_output, accept = self.step(
@@ -1212,6 +1239,7 @@ class TpuSpecWorker(BaseSpecWorker):
             verify_window_rows=self.verify_window_rows,
             padded_bs=padded_bs,
             device=self.device,
+            plan_maps=self._verify_plan_maps(),
         )
         # Distinct tensors: the dynamo tracer guards on aliased inputs, and the
         # active step never passes one tensor for two of these fields.
@@ -1221,30 +1249,6 @@ class TpuSpecWorker(BaseSpecWorker):
             req_pool_indices=verify_input.req_pool_indices,
             draft_carry=self.make_dummy_carry(padded_bs),
         )
-        rows = select_verify_rows(
-            verify_input.verify_plan, state.seq_lens, self.num_verify_rows
-        )
-        # The forwards' preparation writes these; the idle batch must stay idle.
-        with overridden_fields(
-            batch,
-            forward_mode=ForwardMode.DECODE,
-            spec_info=batch.spec_info,
-            input_ids=batch.input_ids,
-            out_cache_loc=batch.out_cache_loc,
-        ):
-            self._forward_idle_step(
-                batch=batch, state=state, rows=rows, verify_input=verify_input
-            )
-
-    def _forward_idle_step(
-        self,
-        *,
-        batch: ScheduleBatch,
-        state: SpecState,
-        rows: VerifyRows,
-        verify_input: TpuSpecVerifyInput,
-    ) -> None:
-        """The active step's forwards and syncs in order on idle rows: draft, verify, commit."""
         # Padded rows have req_pool_indices 0; no temperatures means the greedy draft.
         h2d_cache = self._host_metadata_cache
         live_mask = h2d_cache.get_by_layout(
@@ -1259,6 +1263,47 @@ class TpuSpecWorker(BaseSpecWorker):
             temperatures=None,
             top_ks=None,
         )
+        rows = self.select_step_rows(idle_bucket, verify_input)
+        # The forwards' preparation writes these; the idle batch must stay idle.
+        with overridden_fields(
+            batch,
+            forward_mode=ForwardMode.DECODE,
+            spec_info=batch.spec_info,
+            input_ids=batch.input_ids,
+            out_cache_loc=batch.out_cache_loc,
+        ):
+            self._forward_idle_step(
+                batch=batch,
+                state=state,
+                rows=rows,
+                verify_input=verify_input,
+                idle_bucket=idle_bucket,
+            )
+
+    def _forward_idle_step(
+        self,
+        *,
+        batch: ScheduleBatch,
+        state: SpecState,
+        rows: VerifyRows,
+        verify_input: TpuSpecVerifyInput,
+        idle_bucket: BucketState | None = None,
+    ) -> None:
+        """The active step's forwards and syncs in order on idle rows: draft, verify, commit."""
+        if idle_bucket is None:
+            h2d_cache = self._host_metadata_cache
+            live_mask = h2d_cache.get_by_layout(
+                ("idle_live_mask", state.req_pool_indices.shape[0]),
+                lambda: torch.zeros(state.req_pool_indices.shape[0], dtype=torch.bool),
+                state.req_pool_indices.device,
+            )
+            idle_bucket = BucketState(
+                key=state.req_pool_indices,
+                state=state,
+                live_mask=live_mask,
+                temperatures=None,
+                top_ks=None,
+            )
         draft_result = self.draft(batch, idle_bucket, rows, verify_input)
         verify_tokens = draft_result.verify_tokens
         if verify_tokens is None:
@@ -1277,7 +1322,7 @@ class TpuSpecWorker(BaseSpecWorker):
             self._device_zeros(state.seq_lens.shape[0]),
             state.bonus_tokens,
             state.seq_lens,
-            live_mask,
+            idle_bucket.live_mask,
         )
         self.commit(batch, state, rows, verify_input, logits_output, accept)
 
@@ -1565,7 +1610,7 @@ class TpuSpecWorker(BaseSpecWorker):
         max_bs = min(runner.max_running_requests, self._b_bucketer().max_val)
         cap = self._compile_policy()._extend_compile_cap()
         # A scratch map runs the production publish/stash; live buffers stay untouched.
-        future_map = FutureMap(
+        future_map = TpuFutureMap(
             self.device, runner.spec_algorithm, runner.req_to_token_pool
         )
         with torch.no_grad():
@@ -1928,8 +1973,11 @@ class TpuSpecWorker(BaseSpecWorker):
             )
         # The sort-based target filter keeps different boundary ties than the
         # verify filter, so filtered sampling needs the sort-free path on both.
-        filters = _sampled_row_filters(sampling_info)
-        if not self._bsearch_filtering and (
+        # Checked only without it: the host reductions run every decode step.
+        filters = (
+            None if self._bsearch_filtering else _sampled_row_filters(sampling_info)
+        )
+        if filters is not None and (
             filters["need_top_k"] or filters["need_top_p"] or filters["need_min_p"]
         ):
             raise NotImplementedError(
