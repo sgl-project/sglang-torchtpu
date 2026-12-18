@@ -41,8 +41,9 @@ def test_w132_kn_routing_and_k62_tpu7x_aot_and_guards():
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=p_1k, is_shared_ful=False) == 1024
     for p_2s in (9, 12, 18, 24, 32, 128, 544):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=p_2s, is_shared_ful=False) == 512
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=18, is_shared_ful=False) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=128, is_shared_ful=False) == 1024
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=2, is_shared_ful=False) == 1024
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=18, is_shared_ful=False) is None
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=128, is_shared_ful=False) is None
 
     tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
     mesh8 = Mesh(
