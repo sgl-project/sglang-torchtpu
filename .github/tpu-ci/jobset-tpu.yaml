@@ -195,16 +195,37 @@ ${WEIGHTS_VOLUME}
                                       --working-directory benchmark/tpu) ;;
                         *)    launch=(bash "benchmark/tpu/${LAUNCH_SCRIPT}") ;;
                       esac
+                      # tee reads the server output from a FIFO as a child of this shell.
+                      # Under a process substitution it is a child of the server, which
+                      # kills its children when a launch fails, before Python prints the
+                      # traceback, so the reason for the failure never reaches the log.
+                      rm -f /tmp/server.pipe
+                      mkfifo /tmp/server.pipe
+                      tee /tmp/server.log < /tmp/server.pipe &
+                      tpid=$!
+                      # tee ends once the server and its children have closed the FIFO. Give it at most
+                      # 5 s to write the last lines before /tmp/server.log is read or this script exits.
+                      drain_log() { for _ in $(seq 50); do kill -0 "$tpid" 2>/dev/null || return 0; sleep 0.1; done; }
+                      # Stop the server: SIGTERM for $1 seconds, then SIGQUIT (the engine cleans up its
+                      # process tree), then SIGKILL. A worker ignores SIGTERM while it waits for rank 0.
+                      stop_server() {
+                        local grace=$1 sig
+                        for sig in TERM QUIT KILL; do
+                          kill -s "$sig" "$spid" 2>/dev/null || return 0
+                          for _ in $(seq "$grace"); do kill -0 "$spid" 2>/dev/null || return 0; sleep 1; done
+                          grace=20
+                        done
+                      }
                       # Normalization may move serving to another pod; the input
                       # leader forwards this port to that pod's reachable listener.
                       ( HOST=0.0.0.0 PORT=30000 ENABLE_PROFILER_ENDPOINT=0 ENABLE_COMPILE_CACHE=0 \
-                          "${launch[@]}" ) > >(tee /tmp/server.log) 2>&1 &
+                          "${launch[@]}" ) > /tmp/server.pipe 2>&1 &
                       spid=$!
                       if [ "$RANK" = "0" ]; then
                         ok=0
                         for i in $(seq 1 300); do
                           curl -sf --max-time 5 http://127.0.0.1:30000/health_generate >/dev/null 2>&1 && { ok=1; break; }
-                          kill -0 "$spid" 2>/dev/null || { echo "server exited early"; break; }
+                          kill -0 "$spid" 2>/dev/null || { drain_log; echo "server exited early"; break; }
                           sleep 10
                         done
                         echo "== server.log tail =="; tail -n 60 /tmp/server.log
@@ -228,7 +249,10 @@ ${WEIGHTS_VOLUME}
                         echo "========== TIMINGS BEGIN =========="
                         printf '%s' "$timings"
                         echo "========== TIMINGS END =========="
-                        kill "$spid" 2>/dev/null || true
+                        # Let the server shut down before this container exits: rank 0 stops the other
+                        # hosts with its ShutdownReq broadcast.
+                        stop_server 60
+                        drain_log
                         exit $rc
                       else
                         # A worker is a shard of the same server as rank-0, so its crash
@@ -241,7 +265,41 @@ ${WEIGHTS_VOLUME}
                         # true per-group gating for P/D is future work (needs role-aware
                         # launch, which MULTIHOST_LAUNCH does not model yet). Teardown-
                         # induced exits (leader gone -> peer disconnect / SIGTERM 143) pass.
+                        #
+                        # Backstop for a worker that outlives rank 0. With engine-level DP each
+                        # replica sits on its own host, so the worker runs no collective across
+                        # hosts and would serve until the Job deadline if rank 0 left without
+                        # stopping it. Once the HTTP port of rank 0 has answered and then stayed
+                        # silent for a minute, stop the server here. Any HTTP status counts as an
+                        # answer (the port returns 503 while the model loads), and /ready runs no
+                        # inference.
+                        leader="${TPU_WORKER_HOSTNAMES%%,*}"
+                        rm -f /tmp/leader_gone
+                        (
+                          seen=0; misses=0
+                          while kill -0 "$spid" 2>/dev/null; do
+                            code=$(curl -s -o /dev/null --max-time 10 -w '%{http_code}' "http://$leader:30000/ready" 2>/dev/null || true)
+                            if [ -n "$code" ] && [ "$code" != 000 ]; then
+                              seen=1; misses=0
+                            elif [ "$seen" = 1 ]; then
+                              misses=$((misses + 1))
+                            fi
+                            if [ "$misses" -ge 6 ]; then
+                              echo "worker rank=$RANK: rank 0 stopped answering; stopping the server"
+                              touch /tmp/leader_gone
+                              stop_server 10
+                              break
+                            fi
+                            # Poll faster until rank 0 has been seen once: a short test can come and go
+                            # within one slow poll.
+                            if [ "$seen" = 1 ]; then sleep 10; else sleep 2; fi
+                          done
+                        ) &
                         wait "$spid"; src=$?
+                        drain_log
+                        if [ -e /tmp/leader_gone ]; then
+                          echo "worker rank=$RANK: stopped after rank 0 left (server rc=$src); success"; exit 0
+                        fi
                         # 137 is also normal teardown: rank-0 exits first and this worker dies on
                         # the severed socket (gloo: "Connection reset|closed by peer"); rank-0 gates.
                         if [ "$src" = 137 ] && grep -qE "Connection (reset|closed) by peer" /tmp/server.log; then
