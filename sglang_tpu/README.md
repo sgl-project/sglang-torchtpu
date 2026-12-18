@@ -16,6 +16,10 @@ pip install --no-deps -e .        # this plugin (dist "sglang-tpu")
 `--no-deps` keeps pip from re-resolving the fork's dependency tree; the editable
 fork already satisfies the plugin's `sglang` requirement.
 
+Both TPU platform entry points live in this distribution, so a TPU host needs
+it installed for either mode. Entry points are read from the install metadata:
+after pulling a change to them, re-run both commands above.
+
 ## Two platform identities, one code base
 
 | Mode | Select with | Platform class | `is_out_of_tree()` | Status |
@@ -23,6 +27,8 @@ fork already satisfies the plugin's `sglang` requirement.
 | A (default) | `SGLANG_PLATFORM=tpu` or unset | `sglang_tpu.tpu_platform.TpuSRTPlatform` (`PlatformEnum.TPU`) | False | the shipped path |
 | B | `SGLANG_PLATFORM=tpu_oot` | `sglang_tpu.platform.TpuOOTPlatform` (`PlatformEnum.OOT`, `is_tpu()` True) | True | what the PR gate and the single-host nightly run; opt-in for users until the divergences below close |
 
+Both identities are entry points of this distribution (`pyproject.toml`):
+`tpu = sglang_tpu:activate_intree` and `tpu_oot = sglang_tpu:activate`.
 `tpu_oot` only activates when named: with `SGLANG_PLATFORM` unset the loader
 calls every installed `activate()` and errors when two answer.
 
@@ -62,7 +68,7 @@ either.
 
 ```
 sglang_tpu/
-  __init__.py            activate() for the tpu_oot entry point
+  __init__.py            activate_intree() / activate() for the tpu / tpu_oot entry points
   platform.py            TpuOOTPlatform (identity + the gate-required methods)
   tpu_platform.py        TpuSRTPlatform, the in-tree identity (moved here as-is)
   envs.py  hooks/  compat/
@@ -99,10 +105,11 @@ of the migration. The TPU Plugin Scoreboard workflow publishes both daily.
 
 ## Hooks
 
-`core_hooks.register` is declared by both distributions (`tpu_hooks` in `python/`,
-`tpu_oot_hooks` here): `SGLANG_PLATFORM=tpu` skips every general plugin of
-`sglang-tpu`, so mode A needs its own entry point. `register()` runs once per
-process and only on TPU, since every host installs the plugin.
+`core_hooks.register` is the `tpu_oot_hooks` entry point of this distribution.
+The loader skips the general plugins of a platform distribution only when it
+provides none of the selected platform, so the hooks load with `SGLANG_PLATFORM`
+set to `tpu`, set to `tpu_oot`, or unset. `register()` runs once per process and
+only on TPU, since every host installs the plugin.
 
 ## Tests
 

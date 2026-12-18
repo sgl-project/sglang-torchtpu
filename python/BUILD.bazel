@@ -33,15 +33,13 @@ py_library(
     ],
 )
 
-# Keep these values aligned with [project.entry-points], [project.scripts],
-# and [tool.setuptools_scm].fallback_version in pyproject_tpu.toml.
-# The TPU plugin is discovered through importlib.metadata even for in-tree code.
+# Keep these values aligned with [project.scripts] and
+# [tool.setuptools_scm].fallback_version in pyproject_tpu.toml. The TPU
+# platform entry points belong to the plugin's dist (//:tpu_dist_info).
 py_dist_info(
     name = "dist_info",
     entry_points = {
         "console_scripts": ["sglang = sglang.cli.main:main"],
-        "sglang.srt.platforms": ["tpu = sglang.srt.hardware_backend.tpu:activate"],
-        "sglang.srt.plugins": ["tpu_hooks = sglang_tpu.hooks:register"],
     },
     package_name = "sglang",
     target_path = "python",
@@ -63,6 +61,7 @@ py_library(
     data = [
         ":dist_info",
         "//:tpu_data_files",
+        "//:tpu_dist_info",
         "//python/sglang:data_files",
     ],
     deps = [

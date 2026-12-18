@@ -350,19 +350,64 @@ class TestTpuOOTPlatformContract(CustomTestCase):
 
         self.assertIs(pkgutil.resolve_name(PLATFORM_CLASS_PATH), self.TpuOOTPlatform)
 
-    def test_entry_point_name_matches_the_packaging_metadata(self):
-        from sglang_tpu import ENTRY_POINT_NAME
+    def test_entry_point_names_match_the_packaging_metadata(self):
+        from sglang_tpu import ENTRY_POINT_NAME, INTREE_ENTRY_POINT_NAME
 
-        with open(os.path.join(_REPO_ROOT, "pyproject.toml"), encoding="utf-8") as f:
-            content = f.read()
-        self.assertIn(f'\n{ENTRY_POINT_NAME} = "sglang_tpu:activate"', content)
+        declared = {
+            (ep.group, ep.name): ep.value
+            for ep in _declared_entry_points("pyproject.toml", "sglang-tpu")
+        }
+        self.assertEqual(
+            declared.get((PLATFORM_GROUP, ENTRY_POINT_NAME)), "sglang_tpu:activate"
+        )
+        self.assertEqual(
+            declared.get((PLATFORM_GROUP, INTREE_ENTRY_POINT_NAME)),
+            "sglang_tpu:activate_intree",
+        )
 
-    def test_in_tree_entry_point_still_serves_mode_a(self):
-        with open(
-            os.path.join(_REPO_ROOT, "python", "pyproject.toml"), encoding="utf-8"
-        ) as f:
-            content = f.read()
-        self.assertIn('tpu = "sglang.srt.hardware_backend.tpu:activate"', content)
+    def test_in_tree_entry_point_serves_mode_a_whenever_torch_tpu_is_installed(self):
+        """Mode A answers auto-discovery and an explicit SGLANG_PLATFORM=tpu alike."""
+        import pkgutil
+
+        from sglang_tpu import INTREE_PLATFORM_CLASS_PATH, activate_intree
+
+        cls = pkgutil.resolve_name(INTREE_PLATFORM_CLASS_PATH)
+        self.assertIs(cls, self.TpuSRTPlatform)
+        self.assertEqual(cls._enum, self.PlatformEnum.TPU)
+        for selected in (None, "tpu", "tpu_oot"):
+            with self.subTest(platform=selected), _platform_env(selected):
+                with _torch_tpu_installed(True):
+                    self.assertEqual(activate_intree(), INTREE_PLATFORM_CLASS_PATH)
+                with _torch_tpu_installed(False):
+                    self.assertIsNone(activate_intree())
+
+    def test_core_metadata_names_no_tpu_entry_point(self):
+        """The fork's sglang dist leaves both TPU identities to sglang-tpu."""
+        for core in ("python/pyproject.toml", "python/pyproject_tpu.toml"):
+            groups = {ep.group for ep in _declared_entry_points(core, "sglang")}
+            self.assertEqual(groups & {PLATFORM_GROUP, PLUGINS_GROUP}, set(), core)
+        with open(os.path.join(_REPO_ROOT, "python", "BUILD.bazel")) as f:
+            core_bazel = f.read()
+        self.assertNotIn(PLATFORM_GROUP, core_bazel)
+        self.assertNotIn(PLUGINS_GROUP, core_bazel)
+
+    def test_bazel_dist_info_matches_the_packaging_metadata(self):
+        """Bazel's sglang-tpu dist-info is the mode-A subset of pyproject.toml."""
+        import re
+
+        declared = {
+            f"{ep.name} = {ep.value}"
+            for ep in _declared_entry_points("pyproject.toml", "sglang-tpu")
+            if ep.group in (PLATFORM_GROUP, PLUGINS_GROUP)
+        }
+        with open(os.path.join(_REPO_ROOT, "BUILD.bazel")) as f:
+            bazel = f.read()
+        block = re.search(r'name = "tpu_dist_info",(.*?)\n\)', bazel, re.S)
+        self.assertIsNotNone(block, "//:tpu_dist_info is gone")
+        bazel_eps = set(re.findall(r'"(\w+ = [\w.:]+)"', block.group(1)))
+        self.assertTrue(bazel_eps, "no entry points parsed from //:tpu_dist_info")
+        self.assertLessEqual(bazel_eps, declared)
+        self.assertIn("tpu = sglang_tpu:activate_intree", bazel_eps)
 
     def test_worker_hooks_are_declared(self):
         from sglang.srt.plugins.hook_registry import HookType
@@ -496,6 +541,29 @@ class TestTpuOOTPlatformContract(CustomTestCase):
         return keys
 
 
+PLATFORM_GROUP = "sglang.srt.platforms"
+PLUGINS_GROUP = "sglang.srt.plugins"
+
+
+def _platform_env(selected: Optional[str]):
+    env = {k: v for k, v in os.environ.items() if k != "SGLANG_PLATFORM"}
+    if selected is not None:
+        env["SGLANG_PLATFORM"] = selected
+    return patch.dict(os.environ, env, clear=True)
+
+
+def _torch_tpu_installed(installed: bool):
+    """find_spec("torch_tpu") as on a TPU host (or not); the CPU env has no torch_tpu."""
+    real_find_spec = importlib.util.find_spec
+
+    def find_spec(name, *args, **kwargs):
+        if name == "torch_tpu":
+            return object() if installed else None
+        return real_find_spec(name, *args, **kwargs)
+
+    return patch("importlib.util.find_spec", side_effect=find_spec)
+
+
 def _declared_entry_points(pyproject_relpath: str, dist_name: str) -> list:
     """Entry points a pyproject declares, as installed-metadata lookalikes."""
     import pkgutil
@@ -526,11 +594,10 @@ def _declared_entry_points(pyproject_relpath: str, dist_name: str) -> list:
 
 
 class TestTpuPluginHooksLoad(CustomTestCase):
-    """The plugin's hooks reach HookRegistry under every way of selecting TPU."""
+    """Platform and hooks under every way of selecting TPU, with both dists installed."""
 
-    def _loaded_general_plugins(self, core_pyproject: str, selected: Optional[str]):
-        from sglang.srt import plugins
-
+    @staticmethod
+    def _installed(core_pyproject: str):
         installed = _declared_entry_points(
             core_pyproject, "sglang"
         ) + _declared_entry_points("pyproject.toml", "sglang-tpu")
@@ -538,12 +605,14 @@ class TestTpuPluginHooksLoad(CustomTestCase):
         def entry_points(group):
             return [ep for ep in installed if ep.group == group]
 
-        env = {k: v for k, v in os.environ.items() if k != "SGLANG_PLATFORM"}
-        if selected is not None:
-            env["SGLANG_PLATFORM"] = selected
+        return entry_points
+
+    def _loaded_general_plugins(self, core_pyproject: str, selected: Optional[str]):
+        from sglang.srt import plugins
+
         with (
-            patch.dict(os.environ, env, clear=True),
-            patch.object(plugins, "entry_points", entry_points),
+            _platform_env(selected),
+            patch.object(plugins, "entry_points", self._installed(core_pyproject)),
         ):
             loaded = plugins.load_plugins_by_group(
                 plugins.GENERAL_PLUGINS_GROUP,
@@ -551,16 +620,44 @@ class TestTpuPluginHooksLoad(CustomTestCase):
             )
         return [func for func, _dist in loaded.values()]
 
-    def test_hooks_load_in_both_modes_and_with_the_platform_unset(self):
-        """Selecting the in-tree tpu platform skips the sglang-tpu dist entirely."""
+    def _resolved_platform(self, core_pyproject: str, selected: Optional[str]):
+        from sglang.srt import platforms, plugins
+
+        entry_points = self._installed(core_pyproject)
+        with (
+            _platform_env(selected),
+            _torch_tpu_installed(True),
+            patch.object(plugins, "entry_points", entry_points),
+            patch.object(platforms, "entry_points", entry_points),
+        ):
+            return type(platforms._resolve_platform())
+
+    def test_hooks_load_once_in_both_modes_and_with_the_platform_unset(self):
+        """One dist provides tpu and tpu_oot, so neither selection excludes its hooks."""
         from sglang_tpu.hooks import register
 
         for core_pyproject in ("python/pyproject.toml", "python/pyproject_tpu.toml"):
             for selected in ("tpu", "tpu_oot", None):
                 with self.subTest(pyproject=core_pyproject, platform=selected):
-                    self.assertIn(
-                        register,
+                    self.assertEqual(
                         self._loaded_general_plugins(core_pyproject, selected),
+                        [register],
+                    )
+
+    def test_platform_resolves_to_the_mode_of_the_selection(self):
+        from sglang_tpu.platform import TpuOOTPlatform
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        expected = {
+            None: TpuSRTPlatform,
+            "tpu": TpuSRTPlatform,
+            "tpu_oot": TpuOOTPlatform,
+        }
+        for core_pyproject in ("python/pyproject.toml", "python/pyproject_tpu.toml"):
+            for selected, cls in expected.items():
+                with self.subTest(pyproject=core_pyproject, platform=selected):
+                    self.assertIs(
+                        self._resolved_platform(core_pyproject, selected), cls
                     )
 
     def test_register_is_idempotent_and_tpu_only(self):
