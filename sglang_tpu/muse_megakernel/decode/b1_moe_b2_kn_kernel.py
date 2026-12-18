@@ -4681,17 +4681,18 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         and (max_num_seqs * pps_ful * 4 <= 260 * 1024)
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
     )
+    # Wave-154/156 (STRICT 0-ULP): Keep TP=16 BD4 non-Quest page tables in SMEM up to
+    # 260 KiB at B=128 (256K SH16/SH32/SH64), 232 KiB at B=256 (112K SH32 -6.61%/-7.28%,
+    # leaving headroom for uncompacted B=256 SWA pg_smem), and 252 KiB at B=384 (80K SH32
+    # -5.72%/-5.41%, 84K SH32 -5.11%), while bounding combined (page-table + plan SMEM)
+    # <= 295 KiB to avoid SMEM spill.
+    _bd4_pg_cap_w156 = 260 if rows == 128 else (232 if rows == 256 else 252)
     _bd4_keep_pg_smem_w154 = (
         world_size == 16
         and kv_pack_bd4
-        and (
-            (
-                rows == 128
-                and (max_num_seqs * pps_ful * 4 <= 260 * 1024)
-                and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"])) * 4 <= 295 * 1024)
-            )
-            or (rows in (256, 384) and (max_num_seqs * pps_ful * 4 <= 200 * 1024))
-        )
+        and rows in (128, 256, 384)
+        and (max_num_seqs * pps_ful * 4 <= _bd4_pg_cap_w156 * 1024)
+        and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"])) * 4 <= 295 * 1024)
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
     )
     _d2_b128_keep_pg_smem = bool(
