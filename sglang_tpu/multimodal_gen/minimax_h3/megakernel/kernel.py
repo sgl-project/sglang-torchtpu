@@ -2556,7 +2556,12 @@ def _kernel(
 
                     pl.when(q_tile_of(item) == (used - 1) // block_q)(pad_sums)
 
-            merge_online_split = bool(split and not fixed and use_p_onl)
+            # Not with clear_tail: the tail-width loop's finish_item clears every
+            # tail tile row written_rows leaves out, _zero_tail_pad only those
+            # from tail_rows on.
+            merge_online_split = bool(
+                split and not fixed and use_p_onl and not clear_tail
+            )
 
             def zero_state(item):
                 """zero_ahead: ``zero_runs(item)`` with no branch (the tail tile's

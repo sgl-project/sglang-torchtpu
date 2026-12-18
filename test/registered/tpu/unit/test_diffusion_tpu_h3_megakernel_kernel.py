@@ -1591,6 +1591,54 @@ class TestStaticStructure(CustomTestCase):
                 self.assert_close(_errors(got, want))
                 self.assertTrue(_same_bits(got, static))
 
+    def test_a_step_of_live_lengths_clears_the_rolled_online_tail(self):
+        # structure_rows with split_items and rolled online sub-blocks
+        # (512-key sub-blocks of 1,024-key tiles): finish_item clears the tail
+        # tile's rows past the live length rounded up to 128, as with one item
+        # loop. 1,024 rows, 512-row query tiles: live lengths 513-896 run one
+        # program, its tail narrowed to 384 rows; 520 live rows leave rows
+        # 640-895 of it out. Layer 0 proven, layer 1 online with head 1 tried
+        # at a fixed max. Every row, the padding too, bit for bit; the race
+        # detector on the split run.
+        tiling = dataclasses.replace(
+            _TILING,
+            block_q=512,
+            block_kv=1024,
+            block_kv_compute=512,
+            block_kv_compute_online=512,
+        )
+        shape = dict(static_structure=513, structure_rows=384)
+        arguments = _kernel_arguments(
+            520,
+            structure=shape["static_structure"],
+            structure_rows=shape["structure_rows"],
+            rows=1024,
+            tiling=tiling,
+            split_items=True,
+        )
+        self.assertTrue(arguments["clear_tail"])
+        self.assertEqual((arguments["static_used"], arguments["tail_rows"]), (513, 384))
+        fixed = np.zeros((2, _CONFIG.heads), bool)
+        fixed[1, 1] = True
+        kwargs = dict(
+            used=520,
+            rows=1024,
+            norm_scale=(0.3, 1.5),
+            tiling=tiling,
+            narrow_tail=True,
+            zero_ahead=True,
+            mask_scores=True,
+            sum_bounds=True,
+            cast_first=True,
+            fixed_heads=jnp.asarray(fixed),
+            **shape,
+        )
+        split, want, raced = _run(races=True, split_items=True, **kwargs)
+        plain, _, _ = _run(**kwargs)
+        self.assertFalse(raced)
+        self.assert_close(_errors(split, want))
+        self.assertTrue(_same_bits(split, plain))
+
     def test_refuses_a_step_over_a_tile(self):
         for first, count in ((250, 10), (300, 32), (500, 14)):
             with self.subTest(first=first, count=count):
