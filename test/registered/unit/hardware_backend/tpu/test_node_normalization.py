@@ -75,13 +75,16 @@ class TestNodeNormalization(unittest.TestCase):
                 normalization.canonical_host_order(ranks)
 
     def test_print_and_query_local_device_coords(self):
-        distributed = ModuleType("torch_tpu._internal.distributed")
-        distributed.tpu_distributed = SimpleNamespace(
-            local_device_coords=Mock(return_value=(0, 0, 1))
+        jax = ModuleType("jax")
+        jax.local_devices = Mock(
+            return_value=[
+                SimpleNamespace(coords=(0, 0, 1)),
+                SimpleNamespace(coords=(1, 0, 1)),
+            ]
         )
         stdout = io.StringIO()
         with (
-            patch.dict(sys.modules, {distributed.__name__: distributed}),
+            patch.dict(sys.modules, {"jax": jax}),
             redirect_stdout(stdout),
         ):
             normalization._print_local_device_coords()
@@ -89,6 +92,7 @@ class TestNodeNormalization(unittest.TestCase):
             stdout.getvalue(),
             "TORCH_TPU_LOCAL_DEVICE_COORDS=[0, 0, 1]\n",
         )
+        jax.local_devices.assert_called_once_with(backend="tpu")
 
         completed = subprocess.CompletedProcess(
             args=[],
@@ -98,8 +102,12 @@ class TestNodeNormalization(unittest.TestCase):
         )
         with (
             patch.object(sys, "path", ["/first", "", "/second"]),
-            # A launcher's distributed env must not reach the local probe.
-            patch.dict(os.environ, {"WORLD_SIZE": "128", "RANK": "3"}),
+            # A launcher's distributed env and JAX platform must not reach the
+            # local probe.
+            patch.dict(
+                os.environ,
+                {"WORLD_SIZE": "128", "RANK": "3", "JAX_PLATFORMS": "cpu"},
+            ),
             patch("subprocess.run", return_value=completed) as run,
         ):
             coords = normalization._query_local_device_coords(timeout=15)
@@ -122,6 +130,7 @@ class TestNodeNormalization(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["timeout"], 15)
         self.assertNotIn("WORLD_SIZE", run.call_args.kwargs["env"])
         self.assertNotIn("RANK", run.call_args.kwargs["env"])
+        self.assertEqual(run.call_args.kwargs["env"]["JAX_PLATFORMS"], "tpu")
 
         with (
             patch(
