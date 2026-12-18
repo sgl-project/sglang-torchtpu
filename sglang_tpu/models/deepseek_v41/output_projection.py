@@ -252,6 +252,14 @@ def row_mask_in_kernel_enabled() -> bool:
     return bool(tpu_envs.SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL.get())
 
 
+def t1_row_mask_guard() -> bool:
+    """SGLANG_TPU_DSV41_OPROJ_T1_ROW_MASK_GUARD: a one-row projection keeps the
+    unmasked op and the masked_fill instead of the in-kernel row mask."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_OPROJ_T1_ROW_MASK_GUARD.get())
+
+
 def pair_row_mask_enabled() -> bool:
     """SGLANG_TPU_DSV41_OPROJ_PAIR_ROW_MASK (with OPROJ_ROW_MASK_IN_KERNEL): the
     chip-pair op also takes the in-kernel row mask (its masked variant)."""
@@ -1052,7 +1060,11 @@ def project_wo_b(original, attn, o, defer_all_reduce: bool = False):
             )
             return register_pair_masked_op_cached()(*args, ids, o.valid.to(torch.int32))
         out = register_pair_op_cached()(*args, ids)
-    elif o.valid is not None and int(tokens) > 1 and row_mask_in_kernel_enabled():
+    elif (
+        o.valid is not None
+        and row_mask_in_kernel_enabled()
+        and (int(tokens) > 1 or not t1_row_mask_guard())
+    ):
         # The kernel's epilogue stores +0 for the padded rows: the same bits as
         # the masked_fill below, without its read + write of [T, 5120].
         _log_once(

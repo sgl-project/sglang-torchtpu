@@ -807,6 +807,7 @@ def test_row_mask_in_kernel_guards_single_token(monkeypatch, routed):
     """Guard 3(b): at T == 1, OPROJ_ROW_MASK_IN_KERNEL falls back cleanly to the
     unmasked op + masked_fill (avoiding the 4-byte [1, 1] HBM constraint failure
     on TPU7x) while preserving exact masked output for valid=[False] and [True]."""
+    monkeypatch.setenv("SGLANG_TPU_DSV41_OPROJ_T1_ROW_MASK_GUARD", "1")
     calls = _masked_route(monkeypatch, routed)
     for keep in (False, True):
         valid = torch.tensor([keep])
@@ -830,6 +831,18 @@ def test_row_mask_in_kernel_guards_single_token(monkeypatch, routed):
     assert routed == [1, 1]
 
 
+def test_row_mask_in_kernel_single_token_without_guard_masks_in_kernel(
+    monkeypatch, routed
+):
+    """OPROJ_T1_ROW_MASK_GUARD off (default): a one-row projection takes the
+    in-kernel masked op like any other row count."""
+    monkeypatch.delenv("SGLANG_TPU_DSV41_OPROJ_T1_ROW_MASK_GUARD", raising=False)
+    calls = _masked_route(monkeypatch, routed)
+    attn = _row_mask_layer(monkeypatch, routed, torch.tensor([True]))
+    _project(attn, torch.randn(1, H, HD).to(torch.bfloat16), _fb())
+    assert len(calls) == 1
+
+
 def test_row_mask_in_kernel_t1_lowers_unmasked_for_tpu(monkeypatch):
     """Guard 3(b): fused_any_tokens(..., valid) at T == 1 bypasses the [1, 1]
     HBM memory-space constraint and lowers cleanly for TPU with an unmasked
@@ -851,6 +864,7 @@ def test_row_mask_in_kernel_t1_lowers_unmasked_for_tpu(monkeypatch):
 
     monkeypatch.setattr(kernel, "get_tpu_version", lambda: 7)
     monkeypatch.setattr(pallas_export, "get_torch_tpu_device_kind", lambda: "TPU7x")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_OPROJ_T1_ROW_MASK_GUARD", "1")
 
     constrained_shapes = []
     orig_constraint = pltpu.with_memory_space_constraint

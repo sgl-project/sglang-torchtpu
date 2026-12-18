@@ -2314,6 +2314,11 @@ class TpuEnvs:
     # the [T, 5120] projection result (bitwise). The chip-pair op does the
     # same: each core sends its row validity with its rows to the chip-mate.
     SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL = EnvBool(False)
+    # With OPROJ_ROW_MASK_IN_KERNEL: a one-row (T == 1) projection runs the
+    # unmasked kernel and zeroes its row outside it (the [1, 1] int32 validity
+    # operand can collide with TPU7x HBM memory-space constraints). Same values.
+    # Read at trace time.
+    SGLANG_TPU_DSV41_OPROJ_T1_ROW_MASK_GUARD = EnvBool(False)
     # With OPROJ_ROW_MASK_IN_KERNEL and OPROJ_CHIP_SPLIT: the chip-pair op takes the
     # row mask in its epilogue too (each core sends its rows' validity); off, the
     # pair op's output is masked after it.

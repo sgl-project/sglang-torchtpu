@@ -570,8 +570,9 @@ def _call(
     rows with 0 store zeros (SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL)."""
     total, heads, head_dim = x.shape
     # A 4-byte [1, 1] int32 operand collides with HBM memory-space constraints
-    # on TPU7x; at T == 1 run the unmasked kernel and apply the row mask outside.
-    if valid is not None and total == 1:
+    # on TPU7x; at T == 1 run the unmasked kernel and apply the row mask outside
+    # (SGLANG_TPU_DSV41_OPROJ_T1_ROW_MASK_GUARD).
+    if valid is not None and total == 1 and t1_row_mask_guard():
         out_unmasked = _call(
             x,
             wa,
@@ -726,6 +727,14 @@ def _extend_tile_352(total: int) -> bool:
     from sglang_tpu.envs import envs as tpu_envs
 
     return bool(tpu_envs.SGLANG_TPU_DSV41_OPROJ_EXTEND_TILE_352.get())
+
+
+def t1_row_mask_guard() -> bool:
+    """SGLANG_TPU_DSV41_OPROJ_T1_ROW_MASK_GUARD: a one-row masked projection
+    runs unmasked with the row zeroed outside the kernel."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_OPROJ_T1_ROW_MASK_GUARD.get())
 
 
 def _tile_384(total: int) -> bool:
