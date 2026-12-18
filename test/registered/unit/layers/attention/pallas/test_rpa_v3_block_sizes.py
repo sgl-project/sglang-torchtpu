@@ -453,6 +453,35 @@ class TestRelBiasBlocks(CustomTestCase):
             )
         self.assertEqual((blocks["bq_sz"], blocks["bkv_sz"]), (32, 512))
 
+    def test_hd256_fp8_prefill_keeps_bq_128_under_f32_budget(self):
+        """Multi-subtile prefill shapes (bkv_sz > bkv_csz) receive the same capped
+        f32 l/m/acc headroom so head_dim=256 fp8 KV does not halve bq_sz."""
+        with mock.patch.object(rpa, "get_tpu_version", return_value=7):
+            for case in (rpa.RpaCase.PREFILL, rpa.RpaCase.MIXED):
+                with self.subTest(case=case):
+                    blocks = rpa.get_default_block_sizes(
+                        jnp.bfloat16,
+                        jnp.float8_e4m3fn,
+                        32,
+                        4,
+                        256,
+                        128,
+                        8192,
+                        64,
+                        64,
+                        case=case,
+                        vmem_limit_bytes=TPU7X_VMEM,
+                    )
+                    self.assertEqual(
+                        (
+                            blocks["bq_sz"],
+                            blocks["bkv_sz"],
+                            blocks["bq_csz"],
+                            blocks["bkv_csz"],
+                        ),
+                        (128, 2048, 128, 512),
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

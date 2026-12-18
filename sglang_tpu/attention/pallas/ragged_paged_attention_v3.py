@@ -1878,12 +1878,15 @@ def get_default_block_sizes(
             # Once prefill shrinks bkv_sz to a single compute sub-tile
             # (bkv_sz == bkv_csz), PV reuses dead QK^T registers in XLA's
             # schedule (tpu7x VMEM dumps measured 38.35 MiB vs 42.50 MiB static
-            # estimate with bf16 l/m/acc). With f32 l/m/acc, add only this
-            # shape's exact f32 scratch delta (capped at 0.76 * vmem_limit and
-            # excluding custom_mask, where the int32 mask buffer dominates) so
-            # Muse PP8 keeps bq_sz=64 while no shape grows past the bf16 budget.
-            if case != RpaCase.DECODE and bkv_sz <= min_prefill_bkv_sz:
-                eff_budget = int(vmem_limit_bytes * 0.67)
+            # estimate with bf16 l/m/acc). With f32 l/m/acc, add this shape's
+            # exact f32 scratch delta (+0.09 cap, excluding custom_mask where
+            # the int32 mask buffer dominates) across prefill/mixed so shapes
+            # keep their bf16-era tiles without growing past the bf16 budget.
+            if case != RpaCase.DECODE:
+                single_subtile = bkv_sz <= min_prefill_bkv_sz
+                eff_budget = (
+                    int(vmem_limit_bytes * 0.67) if single_subtile else vmem_budget
+                )
                 if not use_custom_mask:
                     q_packing = get_dtype_packing(q_dtype)
                     num_q_aligned = align_to(actual_num_q_heads_per_kv_head, q_packing)
@@ -1895,9 +1898,10 @@ def get_default_block_sizes(
                         * (32 - 32 // q_packing),
                         8,
                     )
+                    cap_frac = 0.76 if single_subtile else 0.69
                     eff_budget = min(
                         eff_budget + acc_f32_delta,
-                        int(vmem_limit_bytes * 0.76),
+                        int(vmem_limit_bytes * cap_frac),
                     )
             else:
                 eff_budget = vmem_budget
