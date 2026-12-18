@@ -5650,6 +5650,17 @@ def stack(
             collective_id=_COLLECTIVE_ID if devices > 1 else None,
             vmem_limit_bytes=tiling.vmem_limit_bytes,
             disable_bounds_checks=True,
+            flags=(
+                {"XLA_TPU_EXTRA_HOISTING_RANGE_FOR_REGISTER_PRODUCERS": 768}
+                if (
+                    devices in (2, 4, 8)
+                    and tiling.block_q <= 4864
+                    and tiling.qkv_rows <= 608
+                    and tiling.mlp_rows <= 608
+                    and tiling.chunk_rows >= 32
+                )
+                else None
+            ),
         ),
         interpret=interpret,
         name="minimax_h3_stack",

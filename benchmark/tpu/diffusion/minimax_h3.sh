@@ -24,10 +24,10 @@ nnodes=1
 node_args=()
 case "${NUM_GPUS}" in
   2) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=19200
-       SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=key_tile=0+block_q=3840+epilogue_rows=160
+       SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=key_tile=4096+block_q=3840+block_kv_compute=1024+block_kv_compute_online=512+epilogue_rows=160+qkv_rows=480+mlp_rows=480
        SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH=1
        SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=4) ;;
-  4) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=block_q=3840+split_q_tiles=1+epilogue_rows=160
+  4) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=block_q=3840+key_tile=4096+block_kv_compute=1024+block_kv_compute_online=512+split_q_tiles=1+epilogue_rows=160+qkv_rows=480+mlp_rows=480
        SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH=1
        SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=4) ;;
   8) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=1792,2048,2304,2560,3072,3584,3840,4352,4864
@@ -57,5 +57,11 @@ for knob in SGLANG_TPU_ENABLE_H3_MEGAKERNEL=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_STATI
     TORCH_TPU_DEVICES_PER_HOST=$((NUM_GPUS / nnodes)) IMAGEIO_FFMPEG_NO_PREVENT_SIGINT=1; do
   [[ -v "${knob%%=*}" ]] || export "${knob}"
 done
+# Enable per-entry MRB ready-cadence latency arcs and disable HLO call
+# deduplication on the 2-, 4-, and 8-core layouts, each flag unless
+# LIBTPU_INIT_ARGS already sets it, as launch.sh does for its own (pure
+# scheduling and overlay-size accuracy, zero math change; single line so
+# recipe parsers can eval it).
+case "${NUM_GPUS:-}" in 2|4|8) for flag in --xla_tpu_mrb_entry_ready_cadence_latency=true --xla_tpu_enable_deduplicated_calls=false; do case " ${LIBTPU_INIT_ARGS:-} " in *" ${flag%%=*}="*) ;; *) LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:+${LIBTPU_INIT_ARGS} }${flag}" ;; esac; done; export LIBTPU_INIT_ARGS ;; esac
 # torch.compile off (after launch.sh's --enable-torch-compile): the kernel replaces the blocks it compiles.
 exec bash "$(dirname "$0")/launch.sh" --enable-torch-compile false ${node_args[@]+"${node_args[@]}"} "$@"

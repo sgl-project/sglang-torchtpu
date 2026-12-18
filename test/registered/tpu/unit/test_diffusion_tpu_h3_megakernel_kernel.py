@@ -177,13 +177,15 @@ _CELLS = {
         4,
         9600,
         _COMMON_LEVERS | {"wide_kv_online", "prefetch_down"} | _ADOPTED_LEVERS,
-        "block_q=3840+split_q_tiles=1+epilogue_rows=160",
+        "block_q=3840+key_tile=4096+block_kv_compute=1024+block_kv_compute_online=512"
+        "+split_q_tiles=1+epilogue_rows=160+qkv_rows=480+mlp_rows=480",
     ),
     ("g1", "adopted"): (
         2,
         19200,
         _COMMON_LEVERS | {"wide_kv_online"} | _ADOPTED_LEVERS,
-        "key_tile=0+block_q=3840+epilogue_rows=160",
+        "key_tile=4096+block_q=3840+block_kv_compute=1024+block_kv_compute_online=512"
+        "+epilogue_rows=160+qkv_rows=480+mlp_rows=480",
     ),
 }
 
@@ -699,14 +701,15 @@ class TestTiling(CustomTestCase):
         # (op.call_plan with the cell's levers and tiling bounds): phase A / C
         # row tiles are the largest 16-row multiples under STACK_TILING's 704
         # / 640 that divide the rows (704: a 768-row phase A tile with 24
-        # staging slots does not fit VMEM); query tiles STACK_TILING's 4,096
-        # cut to 2,432 at 4,864 rows, or the bounds' 3,840 (split across two
-        # devices at 9,600 rows) and 4,864; key tiles the largest 256-row
-        # multiple under 2,560 that divides all rows (key_tile=0 at 2 x 19,200
-        # in place of STRUCTURED_TILINGS' 2,048), or the adopted g4 bounds'
-        # 4,608; the sub-blocks of each softmax, the chunk and epilogue rows.
-        # Each cell pads a 1344x768x124 request (up to 37,757 live rows) to
-        # its rows.
+        # staging slots does not fit VMEM), or the adopted 4- and 2-chip
+        # bounds' 480; query tiles STACK_TILING's 4,096 cut to 2,432 at 4,864
+        # rows, or the bounds' 3,840 (split across two devices at 9,600 rows)
+        # and 4,864; key tiles the largest 256-row multiple under 2,560 that
+        # divides all rows (key_tile=0 at 2 x 19,200 in place of
+        # STRUCTURED_TILINGS' 2,048), or the adopted bounds' 4,608 (8 chips)
+        # and 4,096; the sub-blocks of each softmax, the chunk and epilogue
+        # rows. Each cell pads a 1344x768x124 request (up to 37,757 live rows)
+        # to its rows.
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         want = {
@@ -714,8 +717,8 @@ class TestTiling(CustomTestCase):
             ("g2", "base"): (640, 640, 3840, 2560, (1280, 640), 80, 64),
             ("g1", "base"): (640, 640, 3840, 2560, (1280, 640), 80, 64),
             ("g4", "adopted"): (608, 608, 4864, 4608, (512, 512), 32, 32),
-            ("g2", "adopted"): (640, 640, 3840, 2560, (1280, 640), 80, 160),
-            ("g1", "adopted"): (640, 640, 3840, 2560, (1280, 640), 80, 160),
+            ("g2", "adopted"): (480, 480, 3840, 4096, (1024, 512), 80, 160),
+            ("g1", "adopted"): (480, 480, 3840, 4096, (1024, 512), 80, 160),
         }
         config = ref.Config()
         self.assertEqual(set(want), set(_CELLS))
@@ -2490,13 +2493,16 @@ class TestOp(CustomTestCase):
         )
         g4 = dict(common, epilogue_chunk=64, modulate_pieces=19)
         g1 = dict(common, kv_group=(1, 2), modulate_pieces=8)
+        # The adopted 4- and 2-chip bounds' 480-row phase A tiles: six 80-row
+        # chunks, one modulate piece each.
+        g1_adopted = dict(g1, modulate_pieces=6, **adopted)
         want = {
             ("g4", "base"): dict(g4, kv_group=2),
             ("g4", "adopted"): dict(g4, **adopted),
             ("g2", "base"): dict(g1, prefetch_down=True),
-            ("g2", "adopted"): dict(g1, prefetch_down=True, **adopted),
+            ("g2", "adopted"): dict(g1_adopted, prefetch_down=True),
             ("g1", "base"): g1,
-            ("g1", "adopted"): dict(g1, **adopted),
+            ("g1", "adopted"): g1_adopted,
         }
         fake = types.ModuleType("sglang_tpu.pallas_jax_op")
         fake.cpu_export_jax_op = lambda name, fn, **unused: fn

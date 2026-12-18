@@ -205,7 +205,8 @@ _SERVED = {
         4,
         None,
         _COMMON_LEVERS | _NEWEST_LEVERS | {"wide_kv_online", "prefetch_down"},
-        "block_q=3840+split_q_tiles=1+epilogue_rows=160",
+        "block_q=3840+key_tile=4096+block_kv_compute=1024+block_kv_compute_online=512"
+        "+split_q_tiles=1+epilogue_rows=160+qkv_rows=480+mlp_rows=480",
     ),
     "1 chip": (
         2,
@@ -217,7 +218,8 @@ _SERVED = {
         2,
         19200,
         _COMMON_LEVERS | _NEWEST_LEVERS | {"wide_kv_online"},
-        "key_tile=0+block_q=3840+epilogue_rows=160",
+        "key_tile=4096+block_q=3840+block_kv_compute=1024+block_kv_compute_online=512"
+        "+epilogue_rows=160+qkv_rows=480+mlp_rows=480",
     ),
 }
 
