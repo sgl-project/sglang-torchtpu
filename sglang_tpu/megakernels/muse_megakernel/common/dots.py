@@ -8,7 +8,11 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.megakernels.muse_megakernel.common.consts import FP4_GROUP, FP4_PACK
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
+    FP4_GROUP,
+    FP4_PACK,
+    LANE,
+)
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _lane_amax_tree,
     _quant_fp8_rows,
@@ -188,25 +192,188 @@ def _fp4_qblock_w2_tiles(
 
 
 def _fp4_qblock_ffn(
-    x: jax.Array, w13, s13, w2, s2, He: int, Il: int, block: int
+    x: jax.Array | None,
+    w13,
+    s13,
+    w2,
+    s2,
+    He: int,
+    Il: int,
+    block: int,
+    gather_x_fn=None,
 ) -> jax.Array:
     """silu(x @ gate) * (x @ up) @ w2 on block-scaled slabs -> f32 [R, He], in values. h comes
     in block columns (gate and up of a block together) and w2 runs K block by K block over
-    every column tile, so the MXU streams w2 while the last block's SiLU is in flight."""
-    hs = _fp4_qblock_w13(x, w13, s13, He, Il, block)
-    tn = min(He, QBLOCK_TN if x.shape[0] <= 32 else QBLOCK_TN // 2)
+    every column tile, so the MXU streams w2 while the last block's SiLU is in flight.
+
+    When ``gather_x_fn`` is provided (``x`` is None), ``gather_x_fn(kk, block)`` is called
+    during ``c0 == 0`` to lazily gather and unpack each ``[R, block]`` bf16 input strip
+    (optionally returning ``(lo, hi)`` for packed bf16x2 inputs so both halves are cached
+    in registers on the first pass).
+    """
+    if gather_x_fn is not None:
+        hs = []
+        n_blocks = He // block
+        x_cache: list[jax.Array | None] = [None] * n_blocks
+        half_blocks = n_blocks // 2
+        for c0 in range(0, Il, block):
+            g = u = None
+            for bi, kk in enumerate(range(0, He, block)):
+                xb = x_cache[bi]
+                if xb is None:
+                    got = gather_x_fn(kk, block)
+                    if isinstance(got, tuple):
+                        xb, xhi = got
+                        x_cache[bi] = xb
+                        x_cache[bi + half_blocks] = xhi
+                    else:
+                        xb = got
+                        x_cache[bi] = xb
+                wg = pltpu.bitcast(
+                    w13[pl.ds(kk // FP4_PACK, block // FP4_PACK), pl.ds(c0, block)],
+                    jnp.float4_e2m1fn,
+                ).astype(jnp.float8_e4m3fn)
+                wu = pltpu.bitcast(
+                    w13[
+                        pl.ds(kk // FP4_PACK, block // FP4_PACK),
+                        pl.ds(Il + c0, block),
+                    ],
+                    jnp.float4_e2m1fn,
+                ).astype(jnp.float8_e4m3fn)
+                sg = _load_qblock_scale(s13, kk // block, c0, block)
+                su = _load_qblock_scale(s13, kk // block, Il + c0, block)
+                pg = jnp.dot(xb, wg, preferred_element_type=jnp.float32) * sg
+                pu = jnp.dot(xb, wu, preferred_element_type=jnp.float32) * su
+                g = pg if g is None else g + pg
+                u = pu if u is None else u + pu
+            hs.append((g * jax.nn.sigmoid(g) * u).astype(jnp.bfloat16))
+        nrows = hs[0].shape[0]
+    else:
+        hs = _fp4_qblock_w13(x, w13, s13, He, Il, block)
+        nrows = x.shape[0]
+    tn = min(He, QBLOCK_TN if nrows <= 32 else QBLOCK_TN // 2)
     tiles = range(0, He, tn)
-    parts = [
-        [qblock_dot(h, w2, s2, kb * block, block, n0, tn, block) for n0 in tiles]
-        for kb, h in enumerate(hs)
-    ]
-    cols = []
-    for t in range(len(tiles)):
-        y = parts[0][t]
-        for p in parts[1:]:
-            y = y + p[t]
-        cols.append(y)
+    cols = [qblock_dot(hs[0], w2, s2, 0, block, n0, tn, block) for n0 in tiles]
+    for kb in range(1, len(hs)):
+        h = hs[kb]
+        for t, n0 in enumerate(tiles):
+            cols[t] = cols[t] + qblock_dot(h, w2, s2, kb * block, block, n0, tn, block)
     return cols[0] if len(cols) == 1 else jnp.concatenate(cols, axis=1)
+
+
+def _fp4_qblock_ffn_staged(
+    lhs_stage,
+    w13,
+    s13,
+    w2,
+    s2,
+    nrows: int,
+    He: int,
+    Il: int,
+    block: int,
+    compute_amax: bool = False,
+    gather_x_fn=None,
+) -> jax.Array | None:
+    """Spill-free QBLOCK FP4 FFN for busy arms (``nrows >= 16``, multiple of 16) using dead VMEM.
+
+    Args:
+        lhs_stage: VMEM ref of shape ``[>= nrows, >= He]`` (bf16). When ``gather_x_fn`` is
+            None, rows ``[0, nrows)`` must already hold the gathered bf16 expert inputs ``x``.
+            When ``gather_x_fn`` is given, ``c0 == 0`` populates ``lhs_stage`` on the fly as
+            each K-block is gathered. On exit, rows ``[0, nrows)`` hold the rounded bf16
+            expert outputs ``y``. When ``nrows > 32`` and ``lhs_stage.shape[1] >= He + Il``,
+            columns ``[He, He + Il)`` stage intermediate ``h`` to keep peak vregs below 64.
+        w13, s13: Expert gate/up packed NVFP4 words ``[He // 8, 2 * Il]`` and block scales.
+        w2, s2: Expert down packed NVFP4 words ``[Il // 8, He]`` and block scales.
+        nrows: Static number of rows in this arm (multiple of 16, ``>= 16``).
+        He: Expert hidden width (columns of ``x`` and ``y``, e.g. 4096).
+        Il: Local intermediate width per TP rank (e.g. 512).
+        block: Quantization K-block size (e.g. 256).
+        compute_amax: When True (``y_quant=1``), incrementally reduces per-lane (128-wide)
+            ``abs(y)`` into ``[nrows, LANE]`` f32 while each W2 column strip is still in
+            vregs so downstream ``_pack_int8_scaled`` skips rescanning ``y``.
+        gather_x_fn: Optional callback ``(kk, block) -> jax.Array | None`` called on the
+            first ``c0 == 0`` K-sweep.
+
+    Returns:
+        ``[nrows, LANE]`` f32 per-lane abs-max when ``compute_amax`` is True, else None.
+    """
+    stage_h = nrows > 32 and lhs_stage.shape[1] >= He + Il
+    hs = []
+    for c0 in range(0, Il, block):
+        g = u = None
+        for kk in range(0, He, block):
+            xb = (
+                gather_x_fn(kk, block)
+                if (gather_x_fn is not None and c0 == 0)
+                else None
+            )
+            if xb is None:
+                xb = lhs_stage[pl.ds(0, nrows), pl.ds(kk, block)]
+            wg = pltpu.bitcast(
+                w13[pl.ds(kk // FP4_PACK, block // FP4_PACK), pl.ds(c0, block)],
+                jnp.float4_e2m1fn,
+            ).astype(jnp.float8_e4m3fn)
+            wu = pltpu.bitcast(
+                w13[pl.ds(kk // FP4_PACK, block // FP4_PACK), pl.ds(Il + c0, block)],
+                jnp.float4_e2m1fn,
+            ).astype(jnp.float8_e4m3fn)
+            sg = _load_qblock_scale(s13, kk // block, c0, block)
+            su = _load_qblock_scale(s13, kk // block, Il + c0, block)
+            pg = jnp.dot(xb, wg, preferred_element_type=jnp.float32) * sg
+            pu = jnp.dot(xb, wu, preferred_element_type=jnp.float32) * su
+            g = pg if g is None else g + pg
+            u = pu if u is None else u + pu
+        hb = (g * jax.nn.sigmoid(g) * u).astype(jnp.bfloat16)
+        if stage_h:
+            lhs_stage[pl.ds(0, nrows), pl.ds(He + c0, block)] = hb
+        else:
+            hs.append(hb)
+
+    tn = min(He, QBLOCK_TN if nrows <= 32 else QBLOCK_TN // 2)
+    n_kb = Il // block
+    amax = None
+
+    def _emit_strip(n0, width, acc):
+        nonlocal amax
+        yb = acc.astype(jnp.bfloat16)
+        lhs_stage[pl.ds(0, nrows), pl.ds(n0, width)] = yb
+        if compute_amax:
+            for k in range(0, width, LANE):
+                a = jnp.abs(yb[:, k : k + LANE]).astype(jnp.float32)
+                amax = a if amax is None else jnp.maximum(amax, a)
+
+    lead_step = 256
+    lead_n = (
+        min(He, 1024 if nrows <= 16 else 512)
+        if (not stage_h and n_kb >= 2 and He >= 512 and He % lead_step == 0)
+        else 0
+    )
+    if lead_n:
+        lead_accs = [
+            qblock_dot(hs[0], w2, s2, 0, block, n0, lead_step, block)
+            for n0 in range(0, lead_n, lead_step)
+        ]
+        for idx, n0 in enumerate(range(0, lead_n, lead_step)):
+            acc = lead_accs[idx]
+            for kb in range(1, n_kb):
+                acc = acc + qblock_dot(
+                    hs[kb], w2, s2, kb * block, block, n0, lead_step, block
+                )
+            _emit_strip(n0, lead_step, acc)
+
+    for n0 in range(lead_n, He, tn):
+        acc = None
+        for kb in range(n_kb):
+            h = (
+                lhs_stage[pl.ds(0, nrows), pl.ds(He + kb * block, block)]
+                if stage_h
+                else hs[kb]
+            )
+            p = qblock_dot(h, w2, s2, kb * block, block, n0, tn, block)
+            acc = p if acc is None else acc + p
+        _emit_strip(n0, tn, acc)
+    return amax
 
 
 def _nocomp_ffn(

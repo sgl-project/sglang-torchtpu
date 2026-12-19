@@ -25,6 +25,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_blockdiag_dot,
     _fp4_dot,
     _fp4_qblock_ffn,
+    _fp4_qblock_ffn_staged,
     _fp4_qblock_w2_tiles,
     _fp4_qblock_w13,
     _fp8_dot,
@@ -36,10 +37,13 @@ from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
     _topk_xpose,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+    _add_unpacked_y_tiles,
+    _finish_combine_row,
     _pack_bf16x2,
     _pack_hl,
     _pack_u,
     _pack_y,
+    _pack_y_staged,
     _pack_y_tiles,
     _scale_fp8_range,
     _unpack_bf16x2,
@@ -519,7 +523,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     S["xfull"][rs] = _pack_bf16x2(xs_f32)
                     xsc_ref[rs] = jnp.broadcast_to(xsc, (RT, LANE))
                 else:
-                    S["xfull"][rs] = _pack_bf16x2(x.astype(f32))
+                    S["xfull"][rs] = _pack_bf16x2(x)
 
             vpads_tiles(_tile)
         else:
@@ -531,17 +535,20 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     S["xfull"][rows] = _pack_bf16x2(xs_f32)
                     xsc_ref[rows] = jnp.broadcast_to(xsc, (RT, LANE))
                 else:
-                    S["xfull"][rows] = _pack_bf16x2(x.astype(f32))
+                    S["xfull"][rows] = _pack_bf16x2(x)
                 return []
 
             tile_pass([(pad_view(S["pad_pool"]), S["pltile"])], xfull_tile)
         if vy >= 1:
-            if c.combine_loop and R > 64:
-                z_rt = jnp.zeros((RT, K, yw), jnp.uint32)
-                for t in range(R // RT):
-                    S["ysend"][pl.ds(t * RT, RT)] = z_rt
-            else:
-                S["ysend"][...] = jnp.zeros((R, K, yw), jnp.uint32)
+
+            @pl.when(n_live < R)
+            def _zero_ysend():
+                if c.combine_loop and R > 64:
+                    z_rt = jnp.zeros((RT, K, yw), jnp.uint32)
+                    for t in range(R // RT):
+                        S["ysend"][pl.ds(t * RT, RT)] = z_rt
+                else:
+                    S["ysend"][...] = jnp.zeros((R, K, yw), jnp.uint32)
 
     # QBLOCK fp4: remote-self-copy in vy=0 yemit; divmod_nn applies to ALL vec_route layers (fp4 + fp8)
     q_idx = bool(c.qblock and kind == "fp4" and c.vec_route)
@@ -728,20 +735,175 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             # w2 waited for up front: a mid-arm DMA wait is a scheduling barrier
             # that drains the MXU between w13 and w2
             wait_w2_if_needed(slot, wait_w2)
-            pairs = [pair_fn(j) for j in range(nrows)]
-            rk = [divmod_nn(p, K) if use_divmod else (p // K, p % K) for p in pairs]
-            xs = jnp.concatenate([S["xfull"][pl.ds(r, 1), :] for r, _ in rk], axis=0)
-            ffn = _nocomp_ffn if c.ex_nocomp else _fp4_qblock_ffn
-            y = ffn(
-                _unpack_bf16x2(xs).astype(bf16),
-                W13.at[slot],
-                S["w13s"].at[slot],
-                W2.at[slot],
-                S["w2s"].at[slot],
-                He,
-                Il,
-                c.qblock,
+
+            def _pair_rk(p):
+                return divmod_nn(p, K) if use_divmod else (p // K, p % K)
+
+            use_staged = (
+                not blockdiag
+                and not c.ex_nocomp
+                and nrows >= 16
+                and nrows % 16 == 0
+                and nrows <= R
+                and He <= H
             )
+            if use_staged:
+                half = He // 2
+                stream_gather = nrows <= 32 and half % c.qblock == 0
+                if stream_gather:
+                    rk_all = [_pair_rk(pair_fn(j)) for j in range(nrows)]
+
+                    def gather_x_fn(kk, block):
+                        if kk >= half:
+                            return None
+                        los = []
+                        for s0 in range(0, nrows, 16):
+                            w = jnp.concatenate(
+                                [
+                                    S["xfull"][pl.ds(r, 1), pl.ds(kk, block)]
+                                    for r, _ in rk_all[s0 : s0 + 16]
+                                ],
+                                axis=0,
+                            )
+                            lo = jax.lax.bitcast_convert_type(w << 16, f32).astype(bf16)
+                            hi = jax.lax.bitcast_convert_type(
+                                w & jnp.uint32(0xFFFF0000), f32
+                            ).astype(bf16)
+                            S["lhs"][pl.ds(s0, 16), pl.ds(kk, block)] = lo
+                            S["lhs"][pl.ds(s0, 16), pl.ds(half + kk, block)] = hi
+                            los.append(lo)
+                        return los[0] if len(los) == 1 else jnp.concatenate(los, axis=0)
+
+                    amax = _fp4_qblock_ffn_staged(
+                        S["lhs"],
+                        W13.at[slot],
+                        S["w13s"].at[slot],
+                        W2.at[slot],
+                        S["w2s"].at[slot],
+                        nrows,
+                        He,
+                        Il,
+                        c.qblock,
+                        compute_amax=bool(c.y_quant),
+                        gather_x_fn=gather_x_fn,
+                    )
+                else:
+                    u_step = min(half, 1024)
+
+                    def gather_step(t, carry_):
+                        s0 = pl.multiple_of(t * 16, 16)
+                        rk16 = [_pair_rk(pair_fn(s0 + j)) for j in range(16)]
+                        for c0 in range(0, half, u_step):
+                            w = jnp.concatenate(
+                                [
+                                    S["xfull"][pl.ds(r, 1), pl.ds(c0, u_step)]
+                                    for r, _ in rk16
+                                ],
+                                axis=0,
+                            )
+                            S["lhs"][pl.ds(s0, 16), pl.ds(c0, u_step)] = (
+                                jax.lax.bitcast_convert_type(w << 16, f32).astype(bf16)
+                            )
+                            S["lhs"][pl.ds(s0, 16), pl.ds(half + c0, u_step)] = (
+                                jax.lax.bitcast_convert_type(
+                                    w & jnp.uint32(0xFFFF0000), f32
+                                ).astype(bf16)
+                            )
+                        return carry_
+
+                    jax.lax.fori_loop(0, nrows // 16, gather_step, 0)
+                    amax = _fp4_qblock_ffn_staged(
+                        S["lhs"],
+                        W13.at[slot],
+                        S["w13s"].at[slot],
+                        W2.at[slot],
+                        S["w2s"].at[slot],
+                        nrows,
+                        He,
+                        Il,
+                        c.qblock,
+                        compute_amax=bool(c.y_quant),
+                    )
+
+                def pack_scatter_strip16(s0, amax16, rk_opt=None):
+                    yp16 = _pack_y_staged(S["lhs"], s0, 16, He, c, amax=amax16)
+                    if vy >= 1:
+                        for j in range(16):
+                            r, kk = (
+                                rk_opt[j]
+                                if rk_opt is not None
+                                else _pair_rk(pair_fn(s0 + j))
+                            )
+                            S["ysend"].at[r][pl.ds(kk, 1), :] = yp16[j : j + 1]
+                    else:
+                        pl.when(s0 < n_valid)(
+                            lambda: yemit(
+                                yp16, first + s0, jnp.clip(n_valid - s0, 0, 16)
+                            )
+                        )
+
+                if stream_gather:
+                    for s0 in range(0, nrows, 16):
+                        am16 = amax[s0 : s0 + 16] if amax is not None else None
+                        pack_scatter_strip16(s0, am16, rk_all[s0 : s0 + 16])
+                else:
+                    if amax is not None:
+                        S["acc"][pl.ds(0, nrows), pl.ds(0, LANE)] = amax
+
+                    def pack_step(t, carry_):
+                        s0 = pl.multiple_of(t * 16, 16)
+                        am16 = (
+                            S["acc"][pl.ds(s0, 16), pl.ds(0, LANE)]
+                            if amax is not None
+                            else None
+                        )
+                        pack_scatter_strip16(s0, am16)
+                        return carry_
+
+                    jax.lax.fori_loop(0, nrows // 16, pack_step, 0)
+                return
+
+            pairs = [pair_fn(j) for j in range(nrows)]
+            rk = [_pair_rk(p) for p in pairs]
+            if not c.ex_nocomp and nrows in (4, 8) and (He // 2) % c.qblock == 0:
+
+                def gather_compact(kk, block):
+                    w = jnp.concatenate(
+                        [S["xfull"][pl.ds(r, 1), pl.ds(kk, block)] for r, _ in rk],
+                        axis=0,
+                    )
+                    lo = jax.lax.bitcast_convert_type(w << 16, f32).astype(bf16)
+                    hi = jax.lax.bitcast_convert_type(
+                        w & jnp.uint32(0xFFFF0000), f32
+                    ).astype(bf16)
+                    return lo, hi
+
+                y = _fp4_qblock_ffn(
+                    None,
+                    W13.at[slot],
+                    S["w13s"].at[slot],
+                    W2.at[slot],
+                    S["w2s"].at[slot],
+                    He,
+                    Il,
+                    c.qblock,
+                    gather_x_fn=gather_compact,
+                )
+            else:
+                xs = jnp.concatenate(
+                    [S["xfull"][pl.ds(r, 1), :] for r, _ in rk], axis=0
+                )
+                ffn = _nocomp_ffn if c.ex_nocomp else _fp4_qblock_ffn
+                y = ffn(
+                    _unpack_bf16x2(xs).astype(bf16),
+                    W13.at[slot],
+                    S["w13s"].at[slot],
+                    W2.at[slot],
+                    S["w2s"].at[slot],
+                    He,
+                    Il,
+                    c.qblock,
+                )
             # full arms quantize bf16 y, as their VMEM-staged path did
             yp = _pack_y(y if blockdiag else y.astype(bf16), c)
             if vy >= 1:
@@ -1552,27 +1714,24 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 else ((4, 5, 6, 7) if use_pair_y else tuple(range(c.tp)))
             )
             if c.combine_loop:
+                pw_row = SMALL["post_expert_w"]
 
                 def combine_vmem_row(r, carry_):
-                    ysum = _unpack_y(pad_y.at[y_slabs[0], r][...], c)
-                    for d in y_slabs[1:]:
-                        ysum = ysum + _unpack_y(pad_y.at[d, r][...], c)
-                    ysum = (
-                        jnp.where(me * Rc + r < n_live, ysum, 0.0)
-                        .astype(bf16)
-                        .astype(f32)
+                    ysum_tiles = None
+                    for d in y_slabs:
+                        ysum_tiles = _add_unpacked_y_tiles(
+                            ysum_tiles, pad_y.at[d, r], c
+                        )
+                    _finish_combine_row(
+                        ysum_tiles,
+                        me * Rc + r < n_live,
+                        smr,
+                        pw_row,
+                        S["wk_s"][w_off + r, :, 0:1],
+                        S["u_send"],
+                        r,
+                        c,
                     )
-                    ysc = ysum * pw
-                    nrm = jax.lax.rsqrt(
-                        jnp.mean(jnp.square(ysc), axis=-1, keepdims=True) + c.post_eps
-                    )
-                    ynorm = (ysc * nrm).astype(bf16).astype(f32)
-                    u = jnp.sum(
-                        ynorm * S["wk_s"][w_off + r, :, 0:1],
-                        axis=0,
-                        keepdims=True,
-                    )
-                    S["u_send"][pl.ds(r, 1), :] = _pack_u(u, c)
                     return carry_
 
                 jax.lax.fori_loop(0, Rc, combine_vmem_row, 0)
@@ -1641,8 +1800,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             for u0 in range(NB - 1):
                 pl.when(my_live & (u0 < n_units))(functools.partial(ystart, u0))
 
+            pw_row = SMALL["post_expert_w"]
+
             def combine_row(r, carry):
-                ysum = None
+                ysum_tiles = None
                 for part in range(YP):
                     u = r * YP + part
                     pl.when(my_live)(functools.partial(ywait, u))
@@ -1650,21 +1811,19 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         functools.partial(ystart, u + NB - 1)
                     )
                     for d in range(hs):
-                        y_d = _unpack_y(ybuf(u % NB, d)[...], c)  # [K, He]
-                        ysum = y_d if ysum is None else ysum + y_d
-                # rows past n_live received nothing (stale HBM): keep them zero
-                ysum = (
-                    jnp.where(my_live & (me * Rc + r < n_live), ysum, 0.0)
-                    .astype(bf16)
-                    .astype(f32)
+                        ysum_tiles = _add_unpacked_y_tiles(
+                            ysum_tiles, ybuf(u % NB, d), c
+                        )
+                _finish_combine_row(
+                    ysum_tiles,
+                    my_live & (me * Rc + r < n_live),
+                    smr,
+                    pw_row,
+                    S["wk_s"][w_off + r, :, 0:1],
+                    S["u_send"],
+                    r,
+                    c,
                 )
-                ysc = ysum * pw
-                nrm = jax.lax.rsqrt(
-                    jnp.mean(jnp.square(ysc), axis=-1, keepdims=True) + c.post_eps
-                )
-                ynorm = (ysc * nrm).astype(bf16).astype(f32)
-                u = jnp.sum(ynorm * S["wk_s"][w_off + r, :, 0:1], axis=0, keepdims=True)
-                S["u_send"][pl.ds(r, 1), :] = _pack_u(u, c)
                 if pipe_u:
                     pl.when(r % 8 == 7)(functools.partial(u_start, r // 8))
                 return carry
