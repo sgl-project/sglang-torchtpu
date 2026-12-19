@@ -214,6 +214,10 @@ def calculate_and_store_out(
         else:
             result = batch_acc * pltpu.reciprocal(batch_l, approx=True)
         out = result.astype(cfgs.serve.dtype_out)
+        if cfgs.serve.out_head_norm_eps is not None:
+            out = utils.head_norm(
+                out, -1, cfgs.model.head_dim, cfgs.serve.out_head_norm_eps
+            )
 
         o_u32_vref = o_vref.at[b_idx].bitcast(jnp.uint32)
         out_ref = o_u32_vref.reshape(-1, cfgs.aligned_q_head_dim)
@@ -411,6 +415,15 @@ def rpa_body(
 
             @pl.when(bkv_sz_frm_cache_list[b_idx] < cfgs.bkv_sz)
             def _(b_idx=b_idx):
+                if cfgs.serve.skip_zero_roll_stitch:
+                    stitch_utils.stitch_store_new_kv_lane_unless_aligned(
+                        kv_in_vref,
+                        b_idx,
+                        bkv_sz_frm_cache_list[b_idx],
+                        new_kv_len_start_list[b_idx],
+                        cfgs=cfgs,
+                    )
+                    return
                 res = stitch_utils.stitch_new_kv_lane(
                     kv_in_vref,
                     b_idx,
@@ -422,6 +435,16 @@ def rpa_body(
 
     if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         n_unguarded = 0 if guard_stitch else cfgs.batch_size
+        if cfgs.serve.skip_zero_roll_stitch and cfgs.bq_sz > 1:
+            for b_idx in range(n_unguarded):
+                stitch_utils.stitch_store_new_kv_lane_unless_aligned(
+                    kv_in_vref,
+                    b_idx,
+                    bkv_sz_frm_cache_list[b_idx],
+                    new_kv_len_start_list[b_idx],
+                    cfgs=cfgs,
+                )
+            n_unguarded = 0
         stitch_results = []
         for b_idx in range(n_unguarded):
             res = stitch_utils.stitch_new_kv_lane(
@@ -881,6 +904,10 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
         name += "-nm"
     if cfgs.serve.guard_new_kv:
         name += "-gkv"
+    if cfgs.serve.skip_zero_roll_stitch:
+        name += "-zrs"
+    if cfgs.serve.kv_cache_row0 is not None:
+        name += f"-row{cfgs.serve.kv_cache_row0}"
     return name
 
 
