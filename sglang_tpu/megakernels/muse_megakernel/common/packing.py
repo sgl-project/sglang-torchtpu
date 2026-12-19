@@ -436,7 +436,106 @@ def _finish_combine_row(
         yn_hi = (ysc_tiles[h_tiles + t] * nrm).astype(jnp.bfloat16).astype(jnp.float32)
         u_hi = jnp.sum(yn_hi * wk_r, axis=0, keepdims=True)
         u_pack.append(_bf16_bits(u_lo) | (_bf16_bits(u_hi) << 16))
-    u_send_ref[pl.ds(r, 1), :] = jnp.concatenate(u_pack, axis=-1)
+    packed = jnp.concatenate(u_pack, axis=-1)
+    if u_send_ref is None:
+        return packed
+    u_send_ref[pl.ds(r, 1), :] = packed
+
+
+def untiled_u_fold(c: MKConfig) -> int:
+    """Column chunks folded into the 8 VMEM sublanes for untiled ``u_send`` / ``pad_u``.
+
+    On TPU (8x128 native VMEM tiling), an ``(Rc, He // 2)`` u32 buffer with ``Rc < 8``
+    is padded to ``(8, He // 2)``, shipping ``8 // Rc``x empty padding sublanes over ICI.
+    Folding ``8 // Rc`` chunks of width ``(He // 2) // (8 // Rc)`` into the 8 sublanes
+    makes every remote DMA a dense 8-sublane tile with zero padding bloat.
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    rc = c.rows_per_dev
+    uw = c.expert_hidden // 2
+    if c.row_tile == 0 and rc < 8 and 8 % rc == 0:
+        f = 8 // rc
+        if uw % (f * LANE) == 0:
+            return f
+    return 1
+
+
+def untiled_few_fold(n_rows: int, half_w: int) -> tuple[int, int]:
+    """``(fold, folded_width)`` packing ``(n_rows, half_w)`` u32 into 8 VMEM sublanes.
+
+    Returns ``(1, half_w)`` when ``n_rows >= 8`` or ``half_w`` cannot split evenly into
+    ``LANE``-aligned chunks.
+
+    Args:
+        n_rows: Number of live rows in the few-row collective buffer (e.g. ``few_rows(c)``).
+        half_w: Width of the bf16x2-packed u32 row in uint32 words.
+    """
+    if n_rows < 8 and 8 % n_rows == 0 and half_w % LANE == 0:
+        f = min(8 // n_rows, half_w // LANE)
+        while f > 1 and half_w % (f * LANE) != 0:
+            f -= 1
+        if f > 1:
+            return f, half_w // f
+    return 1, half_w
+
+
+def untiled_y_chip_perm(c: MKConfig) -> bool:
+    """Whether untiled TP=8 interleaves logical row blocks across the 4 TPU7x chips.
+
+    Assigning logical row blocks ``0..3`` to even cores ``(0, 2, 4, 6)`` (one per chip)
+    and blocks ``4..7`` to odd cores ``(1, 3, 5, 7)`` ensures that for partial batches
+    (e.g. ``q4-b1``, ``q6-b1``, ``q7-b1``), every chip owns a live row block: even cores
+    process their local rows last and odd cores process their on-chip D2D partner last
+    (~0.88 us), hiding all cross-chip ICI ``y_rs`` sends behind the expert loop.
+    Only enabled when ``1 < n_req * rows_per_req < rows`` so full buckets keep the
+    identity mapping with zero index arithmetic.
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    max_live = c.n_req * c.rows_per_req
+    return bool(
+        c.row_tile == 0
+        and c.tp == 8
+        and c.coll_order == "xor"
+        and 1 < max_live < c.rows
+    )
+
+
+def y_rank_of_block(b, chip_perm: bool):
+    """Map logical row block ``b`` (0..7) to owning TP rank (0..7).
+
+    Args:
+        b: Logical row block index (Python int or int32 JAX array).
+        chip_perm: Whether chip-interleaved block permutation is active.
+    """
+    if not chip_perm:
+        return b
+    if isinstance(b, int):
+        return ((b & 3) << 1) | (b >> 2)
+    return jnp.bitwise_or(
+        jax.lax.shift_left(jnp.bitwise_and(b, 3), 1),
+        jax.lax.shift_right_logical(b, 2),
+    )
+
+
+def y_block_of_rank(m, chip_perm: bool):
+    """Inverse of ``y_rank_of_block``: owning TP rank ``m`` (0..7) -> logical row block.
+
+    Args:
+        m: Owning TP rank index (Python int or int32 JAX array).
+        chip_perm: Whether chip-interleaved block permutation is active.
+    """
+    if not chip_perm:
+        return m
+    if isinstance(m, int):
+        return ((m & 1) << 2) | (m >> 1)
+    return jnp.bitwise_or(
+        jax.lax.shift_left(jnp.bitwise_and(m, 1), 2),
+        jax.lax.shift_right_logical(m, 1),
+    )
 
 
 def _pack_y(x, c: MKConfig, amax=None):

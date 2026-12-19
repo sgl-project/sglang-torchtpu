@@ -407,44 +407,54 @@ class Coll:
 
         return wait_block, finish
 
-    def block_copy(self, kind, send_ref, owner, rows_per):
-        """Rows ``[owner*rows_per, ...)`` of ``send_ref`` into ``owner``'s pad slot ``me``."""
+    def block_copy(self, kind, send_ref, owner, rows_per, src_blk=None):
+        """Rows ``[blk*rows_per, ...)`` of ``send_ref`` into ``owner``'s pad slot ``me``."""
+        blk = owner if src_blk is None else src_blk
         return self._copy(
             kind,
-            send_ref.at[pl.ds(pl.multiple_of(owner * rows_per, rows_per), rows_per)],
+            send_ref.at[pl.ds(pl.multiple_of(blk * rows_per, rows_per), rows_per)],
             self.pads[kind].at[self.me],
             owner,
         )
 
-    def reduce_scatter_rows(self, kind, send_ref, rows_per, n_live, started=False):
+    def reduce_scatter_rows(
+        self, kind, send_ref, rows_per, n_live, started=False, blk_of_rank=None
+    ):
         """bf16-packed ``send_ref [tp*rows_per, ...]``: device m receives everyone's rows
 
-        ``[m*rows_per, ...)``; returns the pad ``[tp, rows_per, ...]`` (own slot
-        filled locally).
-        Devices whose rows are all past ``n_live`` neither receive nor get sent to.
-        ``started``: every live owner's ``block_copy`` was already started; only
+        ``[blk_of_rank(m)*rows_per, ...)``; returns the pad ``[tp, rows_per, ...]`` (own slot
+        filled locally). Devices whose rows are all past ``n_live`` neither receive nor get
+        sent to. ``started``: every live owner's ``block_copy`` was already started; only
         wait.
         """
         pad = self.pads[kind]
-        my_live = self.me * rows_per < n_live
+        bof = (lambda m: m) if blk_of_rank is None else blk_of_rank
+        my_blk = bof(self.me)
+        my_live = my_blk * rows_per < n_live
 
         def local():
             @pl.when(my_live)
             def _():
                 pad[self.me] = send_ref[
-                    pl.ds(pl.multiple_of(self.me * rows_per, rows_per), rows_per)
+                    pl.ds(pl.multiple_of(my_blk * rows_per, rows_per), rows_per)
                 ]
 
         cps = []
         for d in range(1, self.tp):
             peer = self._peer(d)
-            cps.append((peer, self.block_copy(kind, send_ref, peer, rows_per)))
+            p_blk = bof(peer)
+            cps.append(
+                (
+                    p_blk,
+                    self.block_copy(kind, send_ref, peer, rows_per, src_blk=p_blk),
+                )
+            )
         if not started:
-            for peer, cp in cps:
-                pl.when(peer * rows_per < n_live)(cp.start)
+            for p_blk, cp in cps:
+                pl.when(p_blk * rows_per < n_live)(cp.start)
         local()
-        for peer, cp in cps:
-            pl.when(peer * rows_per < n_live)(cp.wait_send)
+        for p_blk, cp in cps:
+            pl.when(p_blk * rows_per < n_live)(cp.wait_send)
 
         @pl.when(my_live)
         def _():

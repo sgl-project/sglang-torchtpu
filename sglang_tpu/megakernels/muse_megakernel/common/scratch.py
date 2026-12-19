@@ -17,6 +17,8 @@ from sglang_tpu.megakernels.muse_megakernel.common.hooks import EPHook
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     hl_words,
     u_words,
+    untiled_few_fold,
+    untiled_u_fold,
     y_words,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
@@ -632,6 +634,16 @@ def _scratch_plan_base(cfg: MKConfig):
     R, K, H = c.rows, c.top_k, c.hidden
     He, Il = c.expert_hidden, c.inter_local
     yw = y_words(c)
+    u_fold = untiled_u_fold(c)
+    u_rows_buf = 8 if u_fold > 1 else c.rows_per_dev
+    u_w_buf = (He // 2) // u_fold
+    f_few = few_rows(c)
+    o1_fold, o1_w = untiled_few_fold(f_few, H // 2)
+    f1_fold, f1_w = untiled_few_fold(f_few, c.hidden_local // 2)
+    if f1_fold == 1 and o1_fold > 1 and c.hidden_local // 2 > o1_w:
+        o1_fold, o1_w = 1, H // 2
+    o1_rows_buf = 8 if o1_fold > 1 else f_few
+    f1_rows_buf = 8 if f1_fold > 1 else f_few
     use_p_fp8 = _use_attn_p_fp8(c)
     p_dt = jnp.float8_e4m3fn if use_p_fp8 else jnp.bfloat16
     p_rows = _attn_p_rows(c)
@@ -684,7 +696,7 @@ def _scratch_plan_base(cfg: MKConfig):
         ("kb_s", pltpu.VMEM((R, c.kv_dim), jnp.float32)),
         ("vb_s", pltpu.VMEM((R, c.kv_dim), jnp.float32)),
         ("wk_s", pltpu.VMEM((R, K, LANE), jnp.float32)),
-        ("u_send", pltpu.VMEM((c.rows_per_dev, He // 2), jnp.uint32)),
+        ("u_send", pltpu.VMEM((u_rows_buf, u_w_buf), jnp.uint32)),
         ("pool_send", pltpu.VMEM((R, c.expert_hidden_local // 2), jnp.uint32)),
         ("f_send", pltpu.VMEM((R, c.hidden_local // 2), jnp.uint32)),
         (
@@ -792,7 +804,7 @@ def _scratch_plan_base(cfg: MKConfig):
             pltpu.VMEM((c.tp, R, c.expert_hidden_local // 2), jnp.uint32),
         ),
         ("pad_y", pltpu.VMEM((c.tp, c.rows_per_dev, K, yw), jnp.uint32)),
-        ("pad_u", pltpu.VMEM((c.tp, c.rows_per_dev, He // 2), jnp.uint32)),
+        ("pad_u", pltpu.VMEM((c.tp, u_rows_buf, u_w_buf), jnp.uint32)),
         ("pad_f", pltpu.VMEM((c.tp, R, c.hidden_local // 2), jnp.uint32)),
         ("coll_ssems", pltpu.SemaphoreType.DMA((8,))),
         ("coll_rsems", pltpu.SemaphoreType.DMA((8,))),
@@ -809,11 +821,11 @@ def _scratch_plan_base(cfg: MKConfig):
         and not (c.single_row_coll and c.n_req * c.rows_per_req <= c.few_rows_max)
     ):
         items += [
-            ("row1_send", pltpu.VMEM((few_rows(c), H // 2), jnp.uint32)),
-            ("pad_o1", pltpu.VMEM((c.tp, few_rows(c), H // 2), jnp.uint32)),
+            ("row1_send", pltpu.VMEM((o1_rows_buf, o1_w), jnp.uint32)),
+            ("pad_o1", pltpu.VMEM((c.tp, o1_rows_buf, o1_w), jnp.uint32)),
             (
                 "pad_f1",
-                pltpu.VMEM((c.tp, few_rows(c), c.hidden_local // 2), jnp.uint32),
+                pltpu.VMEM((c.tp, f1_rows_buf, f1_w), jnp.uint32),
             ),
         ]
     if c.pair_ag >= 1 or c.pair_o_rs:
