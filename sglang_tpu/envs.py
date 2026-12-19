@@ -1632,6 +1632,10 @@ class TpuEnvs:
     # 0 = off; 1 = 32-row concat zero-RMW FP8 store in GMM1 flq (1x gather read, 0 FP8 RMW);
     # 2 = 1 + fuse GMM2 activation rowmax into GMM1 Up epilogue (eliminates 2 MiB GMM2 read pass).
     SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW = EnvInt(0)
+    # Wave-9 default-on 32-row zero-spill exact-LHS FP4 LHS quantizer (GMM1 quantize_3d +
+    # GMM2 2-pass quantize_2d_lhs_32row_fp8). 0 = explicit killswitch; 6 = enabled when
+    # GMM_FLQ_ZERO_RMW == 0 on exact-LHS FP4 prefill.
+    SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_EXACT_FP4 = EnvInt(0)
     # Wave-8 prefill Kernel A1 column-strip sub-tiling (0 = off; 256 or 512 = zero-spill
     # [tm, sub_n] f32 accumulators + progressive Gate/Q/KV 1-way async HBM writes).
     SGLANG_TPU_MUSE_KERNEL_A1_SUB_N = EnvInt(0)

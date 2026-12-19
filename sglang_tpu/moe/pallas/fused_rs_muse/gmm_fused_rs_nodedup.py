@@ -40,6 +40,7 @@ from sglang_tpu.moe.pallas.fused_rs_muse.gmm_v2_gather_scatter import (
     dma_gather_gm_wait,
     get_maybe_quantize_lhs,
     inner_kernel,
+    resolve_flq_exact_fp4_mode,
     prequantize_rhs_to_vmem,
 )
 from sglang_tpu.moe.pallas.fused_rs_muse.tuned_block_sizes import (
@@ -1331,6 +1332,7 @@ def kernel_main_fused_rs(
     inter32_enabled: bool = False,
     tile_idx_smem_ref=None,
     static_fp8_lhs: bool = False,
+    flq_exact_fp4_override: int | None = None,
     w4a8_k_chain: int = 0,
     has_fp4_lhs: bool = False,
     bs_meta_smem_ref=None,
@@ -2731,6 +2733,12 @@ def kernel_main_fused_rs(
         lhs_row_scales_ref = w2_fp8_cache_ref = rhs_fp8_strip_ref = None
     has_ext_pq_lhs = (lhs_row_scales_ref is not None) or static_fp8_lhs
 
+    _flq_ex_ov = (
+        0
+        if (fp8_direct_write or static_fp8_lhs or has_fp4_lhs)
+        else flq_exact_fp4_override
+    )
+
     @jax.named_scope("compute_gmm1_tile")
     def compute_gmm1_tile(buf_id, n_id, k_id, gm_id, m_rows, bd_rows=0):
         if k256_tiles:
@@ -2887,6 +2895,7 @@ def kernel_main_fused_rs(
                 prequant_lhs_ready=has_ext_pq_lhs,
                 skip_lhs_scale_mul=static_fp8_lhs,
                 w4a8_k_chain_override=w4a8_k_chain,
+                flq_exact_fp4_override=_flq_ex_ov,
                 ep_size=ep_size,
             )
 
@@ -3030,6 +3039,9 @@ def kernel_main_fused_rs(
             w_strip_fp8_ref=eo_w_strip_fp8_ref,
             prequant_lhs_ready=_use_static_gmm2_lhs,
             skip_lhs_scale_mul=_use_static_gmm2_lhs,
+            flq_exact_fp4_override=(
+                0 if (_use_static_gmm2_lhs or use_w2_cache) else _flq_ex_ov
+            ),
             w4a8_k_chain_override=w4a8_k_chain,
             ep_size=ep_size,
         )
@@ -6329,7 +6341,7 @@ def gmm_v2_fused_rs(
                             and int(
                                 envs.SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW.get() or 0
                             )
-                            >= 2
+                            in (2, 3)
                             and int(
                                 envs.SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU.get() or 0
                             )
@@ -7022,6 +7034,30 @@ def gmm_v2_fused_rs(
         if eff_static_fp8_gmm2 > 0.0
         else ""
     )
+    _flq_ex_val, _flq_ex_off = resolve_flq_exact_fp4_mode(
+        size_m=size_m,
+        tile_k=tile_k1,
+        lhs_quant_dtype=cfgs1.lhs_cfgs.quant_dtype,
+        lhs_quant_block_size=cfgs1.lhs_cfgs.quant_block_size,
+        rhs_quant_dtype=cfgs1.rhs_cfgs.quant_dtype,
+        rhs_quant_block_size=cfgs1.rhs_cfgs.quant_block_size,
+        rhs_has_scale=cfgs1.rhs_cfgs.has_scale,
+        has_prequant_rhs=False,
+        static_fp8_lhs=(has_static_fp8_lhs or eff_static_fp8_gmm2 > 0.0),
+        has_fp4_lhs=has_fp4_lhs,
+        fp8_direct_write=fp8_direct_write,
+        fp4_acc_mode=_fp4_am,
+        fast_lhs_quant=_flq_val,
+        scoped_w4a8_mode=_sw_val,
+        eo_fp8_mode=_eo_raw,
+        use_dedicated_w2_fp8_cache=use_dedicated_w2_fp8_cache,
+        k256_tiles=k256_tiles,
+    )
+    _flqr_tag = (
+        f"-flqr{_flq_ex_val}"
+        if _flq_ex_val > 0
+        else ("-flqr0" if _flq_ex_off else "")
+    )
     _fp4lhs_tag = (
         f"-fp4lhs{int(lhs_fp4_scale) if float(lhs_fp4_scale).is_integer() else str(lhs_fp4_scale).replace('.', 'p')}"
         if has_fp4_lhs
@@ -7066,6 +7102,7 @@ def gmm_v2_fused_rs(
         f"{_sfp8_tag}"
         f"{'-ikm' if use_in_kernel_bs_meta else ''}"
         f"{f'-stg{_eff_stg_slots}' if _eff_stg_slots != 4 and eff_static_fp8_rs == 0.0 else ''}"
+        f"{_flqr_tag}"
     )
     kernel_kwargs = dict(
         fused_dims=fused_dims,
@@ -7154,6 +7191,9 @@ def gmm_v2_fused_rs(
     has_w8_ext = (
         has_ext_lhs_scales or use_dedicated_w2_fp8_cache or use_rhs_fp8_strip_buf
     )
+
+    if _flq_ex_val == 0:
+        kernel_kwargs["flq_exact_fp4_override"] = 0
     if (
         enable_chipmate
         or eff_hot_interleave

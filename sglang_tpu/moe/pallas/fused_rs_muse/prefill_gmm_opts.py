@@ -2069,6 +2069,59 @@ def quantize_3d_lhs_tile_to_fp8(
         _write_scale(m0, m_ch, sc_m)
 
 
+def quantize_2d_lhs_32row_fp8(
+    lhs_2d_ref: Any,
+    dst_fp8_ref: Any,
+    dst_scale_ref: Any,
+    *,
+    tile_m: int,
+    tile_k: int,
+    scale_b_id: int | None = None,
+    k_step: int = 1024,
+):
+    """Zero-spill, sublane-aligned 2-pass 2D `(M, K) bf16 -> (M, K) fp8` quantizer (0-ULP).
+
+    Processes `32` rows at a time in `k_step` (`1024`-col) chunks so TPU7x
+    FP8 `(32, 128)` VMEM stores incur zero Read-Modify-Write while keeping live
+    VREGs bounded (`0` spills on `tile_m=256`).
+    """
+    import jax.experimental.pallas as pl
+    import jax.numpy as jnp
+
+    step = k_step if (k_step in (1024, 2048) and tile_k % k_step == 0) else 1024
+    for m0 in range(0, tile_m, 32):
+        lmax_128 = None
+        for k0 in range(0, tile_k, step):
+            h2d = lhs_2d_ref[pl.ds(m0, 32), pl.ds(k0, step)].astype(jnp.bfloat16)
+            for b0 in range(0, step, 256):
+                mb = jnp.maximum(
+                    jnp.abs(h2d[:, b0 : b0 + 128]),
+                    jnp.abs(h2d[:, b0 + 128 : b0 + 256]),
+                )
+                lmax_128 = mb if lmax_128 is None else jnp.maximum(lmax_128, mb)
+        amax_m = jnp.max(lmax_128, axis=1, keepdims=True).astype(jnp.float32)
+        inv_m = jnp.where(
+            amax_m == 0.0,
+            jnp.zeros_like(amax_m),
+            jnp.float32(_FP8_E4M3_MAX) / jnp.maximum(amax_m, jnp.float32(1e-30)),
+        ).astype(jnp.bfloat16)
+        sc_m = jnp.where(
+            amax_m == 0.0,
+            jnp.zeros_like(amax_m),
+            amax_m * jnp.float32(1.0 / _FP8_E4M3_MAX),
+        )
+        for k0 in range(0, tile_k, step):
+            h2d = lhs_2d_ref[pl.ds(m0, 32), pl.ds(k0, step)].astype(jnp.bfloat16)
+            dst_fp8_ref[pl.ds(m0, 32), pl.ds(k0, step)] = (
+                h2d * inv_m
+            ).astype(jnp.float8_e4m3fn)
+        sc_bcast = jnp.broadcast_to(sc_m, (32, dst_scale_ref.shape[-1]))
+        if scale_b_id is not None:
+            dst_scale_ref[scale_b_id, pl.ds(m0, 32), :] = sc_bcast
+        else:
+            dst_scale_ref[pl.ds(m0, 32), :] = sc_bcast
+
+
 def quantize_4k_fast_q512_chunked(
     src_ref: Any,
     dst_fp8_ref: Any,
