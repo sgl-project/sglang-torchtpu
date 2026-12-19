@@ -905,6 +905,8 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     )
             S["kv_row"][r0 + r] = jnp.concatenate(parts, axis=0).reshape(hkv, 2, pd)
 
+    # 128-lane transpose pays off once >=50% of the XLU tile is live (R >= 64); at R=48
+    # (62.5% zero padding) the direct untiled_max_rows path is faster.
     qkv_xpose = bool(
         int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_QKV_XPOSE", "1")) >= 1
         and c.kv_sal
@@ -912,10 +914,9 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
         and hq % 2 == 0
         and hkv == 2
         and R >= 64
-        and R % 64 == 0
+        and R % 16 == 0
     )
     if qkv_xpose:
-        B_qx = LANE if R % LANE == 0 else 64
         w_hd = hd // c.sal_pack
         sgn_hd = jnp.where(
             (jax.lax.broadcasted_iota(jnp.int32, (hd, LANE), 0) % 2) == 0,
@@ -929,9 +930,6 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             return jnp.concatenate(
                 [x, jnp.zeros((LANE - blk_rows, LANE), x.dtype)], axis=0
             )
-
-        def _pad_b(x):
-            return _pad_rows(x, B_qx)
 
         def _run_qkv_xpose(do_rope: bool):
             def _block_at(r0_off, blk_rows):
@@ -1133,13 +1131,13 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     lhs_o = S["lhs"].at[0] if lhs_3d else S["lhs"]
     if qkv_xpose:
 
-        def _o_in_block(rb_i, carry):
-            rs_b = pl.ds(pl.multiple_of(rb_i * B_qx, B_qx), B_qx)
+        def _o_in_at(r0_off, blk_rows):
+            rs_b = pl.ds(r0_off, blk_rows)
             if use_tiled_fp8:
-                am_b = jnp.zeros((B_qx, LANE), f32)
+                am_b = jnp.zeros((blk_rows, LANE), f32)
                 for p in range(hq // 2):
                     cs_p = pl.ds(p * LANE, LANE)
-                    a_t = jnp.transpose(_pad_b(S["attn_buf"][rs_b, cs_p]))
+                    a_t = jnp.transpose(_pad_rows(S["attn_buf"][rs_b, cs_p], blk_rows))
                     sq = a_t * a_t
                     s0 = jax.lax.rsqrt(
                         jnp.mean(sq[:hd], axis=0, keepdims=True) + c.rms_eps
@@ -1148,7 +1146,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                         jnp.mean(sq[hd:], axis=0, keepdims=True) + c.rms_eps
                     )
                     y_t = jnp.concatenate([a_t[:hd] * s0, a_t[hd:] * s1], axis=0)
-                    attn_p = jnp.transpose(y_t)[:B_qx].astype(bf16).astype(f32)
+                    attn_p = jnp.transpose(y_t)[:blk_rows].astype(bf16).astype(f32)
                     og_p = S["acc"][rs_b, pl.ds(qd + 2 * kd + p * LANE, LANE)]
                     o_p = jax.nn.sigmoid(og_p.astype(bf16).astype(f32)) * attn_p
                     S["attn_buf"][rs_b, cs_p] = o_p
@@ -1162,7 +1160,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     jnp.zeros_like(am),
                     jnp.float32(448.0) / jnp.maximum(am, jnp.float32(1e-30)),
                 )
-                S["wsel_v"][rs_b] = jnp.broadcast_to(o_sc, (B_qx, LANE))
+                S["wsel_v"][rs_b] = jnp.broadcast_to(o_sc, (blk_rows, LANE))
                 for p in range(hq // 2):
                     cs_p = pl.ds(p * LANE, LANE)
                     lhs_o[rs_b, cs_p] = (S["attn_buf"][rs_b, cs_p] * o_inv).astype(bf16)
@@ -1172,8 +1170,8 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     p0 = pl.multiple_of(u * (2 * LANE), LANE)
                     cs0 = pl.ds(p0, LANE)
                     cs1 = pl.ds(p0 + LANE, LANE)
-                    a0 = jnp.transpose(_pad_b(S["attn_buf"][rs_b, cs0]))
-                    a1 = jnp.transpose(_pad_b(S["attn_buf"][rs_b, cs1]))
+                    a0 = jnp.transpose(_pad_rows(S["attn_buf"][rs_b, cs0], blk_rows))
+                    a1 = jnp.transpose(_pad_rows(S["attn_buf"][rs_b, cs1], blk_rows))
                     sq0, sq1 = a0 * a0, a1 * a1
                     y0 = jnp.concatenate(
                         [
@@ -1201,8 +1199,8 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                         ],
                         axis=0,
                     )
-                    attn0 = jnp.transpose(y0)[:B_qx].astype(bf16).astype(f32)
-                    attn1 = jnp.transpose(y1)[:B_qx].astype(bf16).astype(f32)
+                    attn0 = jnp.transpose(y0)[:blk_rows].astype(bf16).astype(f32)
+                    attn1 = jnp.transpose(y1)[:blk_rows].astype(bf16).astype(f32)
                     og0 = S["acc"][rs_b, pl.ds(qd + 2 * kd + p0, LANE)]
                     og1 = S["acc"][rs_b, pl.ds(qd + 2 * kd + p0 + LANE, LANE)]
                     lhs_o[rs_b, cs0] = (
@@ -1219,7 +1217,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 def _o_pair1(p, c_):
                     p0 = pl.multiple_of(p * LANE, LANE)
                     cs_p = pl.ds(p0, LANE)
-                    a_t = jnp.transpose(_pad_b(S["attn_buf"][rs_b, cs_p]))
+                    a_t = jnp.transpose(_pad_rows(S["attn_buf"][rs_b, cs_p], blk_rows))
                     sq = a_t * a_t
                     s0 = jax.lax.rsqrt(
                         jnp.mean(sq[:hd], axis=0, keepdims=True) + c.rms_eps
@@ -1228,7 +1226,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                         jnp.mean(sq[hd:], axis=0, keepdims=True) + c.rms_eps
                     )
                     y_t = jnp.concatenate([a_t[:hd] * s0, a_t[hd:] * s1], axis=0)
-                    attn_p = jnp.transpose(y_t)[:B_qx].astype(bf16).astype(f32)
+                    attn_p = jnp.transpose(y_t)[:blk_rows].astype(bf16).astype(f32)
                     og_p = S["acc"][rs_b, pl.ds(qd + 2 * kd + p0, LANE)]
                     lhs_o[rs_b, cs_p] = (
                         jax.nn.sigmoid(og_p.astype(bf16).astype(f32)) * attn_p
@@ -1236,12 +1234,20 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     return c_
 
                 jax.lax.fori_loop(0, hq // 2, _o_pair1, 0)
-            return carry
 
-        if R // B_qx == 1:
-            _o_in_block(0, 0)
-        else:
-            jax.lax.fori_loop(0, R // B_qx, _o_in_block, 0)
+        n_full_o = R // LANE
+        if n_full_o == 1:
+            _o_in_at(0, LANE)
+        elif n_full_o > 1:
+
+            def _o_full_loop(rb_i, carry):
+                _o_in_at(pl.multiple_of(rb_i * LANE, LANE), LANE)
+                return carry
+
+            jax.lax.fori_loop(0, n_full_o, _o_full_loop, 0)
+        rem_o = R - n_full_o * LANE
+        if rem_o > 0:
+            _o_in_at(n_full_o * LANE, rem_o)
     elif (c.ex_opt or c.tiled_vmem_pads) and R <= c.untiled_max_rows:
         attn_all = (
             _heads_rms(S["attn_buf"][...], hq, hd, c.rms_eps).astype(bf16).astype(f32)
