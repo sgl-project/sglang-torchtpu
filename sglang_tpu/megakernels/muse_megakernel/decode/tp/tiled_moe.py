@@ -24,6 +24,8 @@ from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_blockdiag_dot,
     _fp4_dot,
     _fp4_qblock_ffn,
+    _fp4_qblock_w2_tiles,
+    _fp4_qblock_w13,
     _fp8_dot,
     _nocomp_ffn,
 )
@@ -35,6 +37,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
     _pack_y,
+    _pack_y_tiles,
     _scale_fp8_range,
     _unpack_bf16x2,
     _unpack_y,
@@ -92,7 +95,8 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u):
     s13_rows = He // (c.qblock or FP4_GROUP) if kind == "fp4" else 2
     s2_rows = Il // (c.qblock or FP4_GROUP) if kind == "fp4" else 2
     # QBLOCK fp4: wait for all four slabs up front through a single DMA semaphore per slot
-    # (1 wait per expert instead of 4; 2 per ex_pair instead of 8).
+    # (1 wait per expert instead of 4; 2 per ex_pair instead of 8). FP8 layers keep split_w
+    # so W13/W2 loads stay cleanly phased without mid-arm scheduler mixing.
     tot_fp4_u32 = (
         (He // FP4_PACK) * (2 * Il)
         + (Il // FP4_PACK) * He
@@ -1199,19 +1203,62 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
         def arm(nrows):
             with _scope(f"ex_p{nrows}"):
+                if c.ex_nocomp or not (c.qblock and kind == "fp4" and vy >= 1):
+                    for j in range(2):
+                        run_ffn_and_store(
+                            nrows,
+                            lambda r, off=offs[j], cnt=cnts[j]: perm_at(
+                                off + jnp.minimum(r, cnt - 1)
+                            ),
+                            slots[j],
+                            None,
+                            True,
+                            offs[j],
+                            cnts[j],
+                            wait_w2=False,
+                        )
+                    return
+                # Interleaved A.w13 -> B.w13 -> A.w2+pack -> B.w2+pack:
+                # xA dies before xB loads and xB dies before yA materializes (cutting
+                # register spills ~45% on ex_p4/ex_p8), while B.w13 hides A.silu, A.w2
+                # hides B.silu, and B.w2 hides A._pack_y + ysend stores.
+                rks = []
+                hs_pair = []
                 for j in range(2):
-                    run_ffn_and_store(
-                        nrows,
-                        lambda r, off=offs[j], cnt=cnts[j]: perm_at(
-                            off + jnp.minimum(r, cnt - 1)
-                        ),
-                        slots[j],
-                        None,
-                        True,
-                        offs[j],
-                        cnts[j],
-                        wait_w2=False,
+                    off_j, cnt_j = offs[j], cnts[j]
+                    ps_j = [
+                        perm_at(off_j + jnp.minimum(r, cnt_j - 1)) for r in range(nrows)
+                    ]
+                    rk_j = [
+                        divmod_nn(p, K) if use_divmod else (p // K, p % K) for p in ps_j
+                    ]
+                    xs_j = jnp.concatenate(
+                        [S["xfull"][pl.ds(r, 1), :] for r, _ in rk_j], axis=0
                     )
+                    rks.append(rk_j)
+                    hs_pair.append(
+                        _fp4_qblock_w13(
+                            _unpack_bf16x2(xs_j).astype(bf16),
+                            W13.at[slots[j]],
+                            S["w13s"].at[slots[j]],
+                            He,
+                            Il,
+                            c.qblock,
+                        )
+                    )
+                for j in range(2):
+                    y_tiles, amax_j = _fp4_qblock_w2_tiles(
+                        hs_pair[j],
+                        W2.at[slots[j]],
+                        S["w2s"].at[slots[j]],
+                        He,
+                        Il,
+                        c.qblock,
+                        compute_amax=bool(c.y_quant),
+                    )
+                    yp_j = _pack_y_tiles(y_tiles, amax_j, c)
+                    for r_i, (r, k) in enumerate(rks[j]):
+                        S["ysend"].at[r][pl.ds(k, 1), :] = yp_j[r_i : r_i + 1]
 
         arm(pair_cap(part))
         if c.ex_pair_odd:

@@ -806,7 +806,9 @@ class MuseMegakernel(torch.nn.Module):
             attn_opt=attn_opt,
             # Past 96 rows (e.g. R=128), vy=2 enables folds and disables pipe_ag, adding
             # ~1.9 ms of fold spills; keep vy=1 + pipe_ag and spend freed VMEM on depth=5.
-            tiled_vmem_y=2 if (opt and tiled and rows <= 96) else (1 if (opt and tiled) else 0),
+            tiled_vmem_y=2
+            if (opt and tiled and rows <= 96)
+            else (1 if (opt and tiled) else 0),
             tiled_o_rot=opt and tiled,
             tiled_fold=opt and tiled and fold_env,
             pair_ag=dev_int(
@@ -1105,26 +1107,23 @@ class MuseMegakernel(torch.nn.Module):
                     if cap < 5:
                         continue
                 cand_depth = ex_depth or depth
-                kv_d = (
-                    min(depth, cand_depth, 3)
-                    if (ex_depth or cand_depth > 3)
-                    else 0
-                )
+                kv_d = min(depth, cand_depth, 3) if (ex_depth or cand_depth > 3) else 0
                 cand = msgspec.structs.replace(
                     base_cfg,
                     expert_depth=cand_depth,
                     kv_ring_depth=kv_d,
+                    # ex_pair waits for two experts up front; hiding DMA variance requires
+                    # two full pairs in flight (nslot >= 6, expert_depth >= 5, pdepth = 4).
+                    # At depth 3 (nslot = 4, pdepth = 2, e.g. R=256), pairing starves DMA
+                    # slack and adds +0.87 ms.
                     ex_pair=(
                         False
-                        if dev_ex_pair is None and cand_depth + 1 < 4
+                        if dev_ex_pair is None and cand_depth + 1 < 6
                         else base_cfg.ex_pair
                     ),
-                    # Odd-start pairs issue (i + 1 + pdepth) after pair i finishes, while
-                    # pair (i + 2) waits for (i + 3). Overlapping requires pdepth = nslot - 2 >= 3
-                    # (nslot >= 5, i.e. expert_depth >= 4); at depth 3 it creates a cold DMA stall.
                     ex_pair_odd=(
                         False
-                        if dev_ex_pair is None and cand_depth + 1 < 5
+                        if dev_ex_pair is None and cand_depth + 1 < 6
                         else base_cfg.ex_pair_odd
                     ),
                 )

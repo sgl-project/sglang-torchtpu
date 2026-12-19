@@ -177,12 +177,18 @@ def route_blocks(c):
 
 
 def split_rows8(c) -> int:
-    """Second routing split threshold (8 rows) on row-tiled steps when ex_pair pairs
-    both <=4 (ex_p4) and 5..8 (ex_p8) compact buckets."""
+    """Second routing split threshold (8 rows) on large row-tiled steps (rows >= 128) when
+    ex_pair pairs both <=4 (ex_p4) and 5..8 (ex_p8) compact buckets.
+
+    At rows <= 96, 5..8-row experts are too sparse per owner group (~2-3/group across 8
+    groups), so extra static_pairs loops and odd-tail c8 arms cost +155-371 us; at
+    rows >= 128 (4 chip groups, ~12+ c8 experts/group), ex_p8 pairs >90% of c8 experts.
+    """
     return (
         8
         if (
             c.row_tile
+            and c.rows >= 128
             and c.split_rows == 4
             and c.compact_rows >= 8
             and c.ex_pair
@@ -195,15 +201,7 @@ def split_rows8(c) -> int:
 def route_rows(c):
     """vec_route table rows: uniq, count, offset, perm fields, then n_u, blk_end (and blk_mid / blk_mid8)."""
     return (
-        -(
-            -(
-                4 * route_blocks(c)
-                + 2
-                + bool(c.split_rows)
-                + bool(split_rows8(c))
-            )
-            // 8
-        )
+        -(-(4 * route_blocks(c) + 2 + bool(c.split_rows) + bool(split_rows8(c))) // 8)
         * 8
     )
 

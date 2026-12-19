@@ -21,6 +21,8 @@ from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_blockdiag_dot,
     _fp4_dot,
     _fp4_qblock_ffn,
+    _fp4_qblock_w2_tiles,
+    _fp4_qblock_w13,
     _fp8_dot,
     _nocomp_ffn,
 )
@@ -33,6 +35,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
     _pack_y,
+    _pack_y_tiles,
     _unpack_bf16x2,
     _unpack_y,
 )
@@ -804,6 +807,31 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
 
             def arm(nrows):
                 with _scope(f"ex_p{nrows}"):
+                    if c.ex_nocomp:
+                        for j in range(2):
+                            slot_j = slots[j]
+                            ps_ = [
+                                rget("perm", offs[j] + jnp.minimum(r, cnts[j] - 1))
+                                for r in range(nrows)
+                            ]
+                            rk = [divmod_nn(p, K) for p in ps_]
+                            xc = gather_x_pair(rk)
+                            y = _nocomp_ffn(
+                                xc,
+                                W13.at[slot_j],
+                                S["w13s"].at[slot_j],
+                                W2.at[slot_j],
+                                S["w2s"].at[slot_j],
+                                He,
+                                Il,
+                                c.qblock,
+                            )
+                            yp = _pack_y(y, c)
+                            for r_i, (row_, k_) in enumerate(rk):
+                                S["ysend"].at[row_][pl.ds(k_, 1), :] = yp[r_i : r_i + 1]
+                        return
+                    rks = []
+                    hs_pair = []
                     for j in range(2):
                         slot_j = slots[j]
                         ps_ = [
@@ -811,20 +839,30 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                             for r in range(nrows)
                         ]
                         rk = [divmod_nn(p, K) for p in ps_]
-                        xc = gather_x_pair(rk)
-                        ffn = _nocomp_ffn if c.ex_nocomp else _fp4_qblock_ffn
-                        y = ffn(
-                            xc,
-                            W13.at[slot_j],
-                            S["w13s"].at[slot_j],
+                        rks.append(rk)
+                        hs_pair.append(
+                            _fp4_qblock_w13(
+                                gather_x_pair(rk),
+                                W13.at[slot_j],
+                                S["w13s"].at[slot_j],
+                                He,
+                                Il,
+                                c.qblock,
+                            )
+                        )
+                    for j in range(2):
+                        slot_j = slots[j]
+                        y_tiles, amax_j = _fp4_qblock_w2_tiles(
+                            hs_pair[j],
                             W2.at[slot_j],
                             S["w2s"].at[slot_j],
                             He,
                             Il,
                             c.qblock,
+                            compute_amax=bool(c.y_quant),
                         )
-                        yp = _pack_y(y, c)
-                        for r_i, (row_, k_) in enumerate(rk):
+                        yp = _pack_y_tiles(y_tiles, amax_j, c)
+                        for r_i, (row_, k_) in enumerate(rks[j]):
                             S["ysend"].at[row_][pl.ds(k_, 1), :] = yp[r_i : r_i + 1]
 
             arm(pair_cap(part))

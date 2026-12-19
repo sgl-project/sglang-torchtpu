@@ -9,7 +9,10 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.megakernels.muse_megakernel.common.consts import FP4_GROUP, FP4_PACK
-from sglang_tpu.megakernels.muse_megakernel.common.packing import _quant_fp8_rows
+from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+    _lane_amax_tree,
+    _quant_fp8_rows,
+)
 
 
 def _dequant_fp4(words, scale, via_fp8=False):
@@ -122,18 +125,75 @@ def qblock_dot(
     return acc
 
 
-def _fp4_qblock_ffn(
-    x: jax.Array, w13, s13, w2, s2, He: int, Il: int, block: int
-) -> jax.Array:
-    """silu(x @ gate) * (x @ up) @ w2 on block-scaled slabs -> f32 [R, He], in values. h comes
-    in block columns (gate and up of a block together) and w2 runs K block by K block over
-    every column tile, so the MXU streams w2 while the last block's SiLU is in flight."""
+def _fp4_qblock_w13(
+    x: jax.Array, w13, s13, He: int, Il: int, block: int
+) -> list[jax.Array]:
+    """silu(x @ gate) * (x @ up) in block-sized bf16 chunks [R, block] (x dies immediately)."""
     xb = x.astype(jnp.bfloat16)
     hs = []
     for c0 in range(0, Il, block):
         g = qblock_dot(xb, w13, s13, 0, He, c0, block, block)
         u = qblock_dot(xb, w13, s13, 0, He, Il + c0, block, block)
         hs.append((g * jax.nn.sigmoid(g) * u).astype(jnp.bfloat16))
+    return hs
+
+
+def _fp4_qblock_w2_tiles(
+    hs: list[jax.Array],
+    w2,
+    s2,
+    He: int,
+    Il: int,
+    block: int,
+    *,
+    compute_amax: bool = False,
+) -> tuple[list[jax.Array], jax.Array | None]:
+    """Tile-by-tile h @ w2 for paired compact arms (<=8 rows) with tn=1024.
+
+    Tile 0 of kb=0 runs first to hide h1's SiLU latency while keeping only 1 partial tile
+    live at a time; when compute_amax is True, each tile's per-lane absmax reduces
+    immediately (overlapped with the next tile's MXU pushes) for bit-exact _pack_y_tiles.
+    """
+    tn = min(He, 1024 if hs[0].shape[0] <= 8 else QBLOCK_TN)
+    tiles = range(0, He, tn)
+    cols = []
+    amax = None
+    if len(hs) == 2:
+        p0 = qblock_dot(hs[0], w2, s2, 0, block, 0, tn, block)
+        y0 = p0 + qblock_dot(hs[1], w2, s2, block, block, 0, tn, block)
+        cols.append(y0)
+        if compute_amax:
+            amax = _lane_amax_tree(y0)
+        for n0 in tiles[1:]:
+            yt = qblock_dot(hs[0], w2, s2, 0, block, n0, tn, block) + qblock_dot(
+                hs[1], w2, s2, block, block, n0, tn, block
+            )
+            cols.append(yt)
+            if compute_amax:
+                amax = jnp.maximum(amax, _lane_amax_tree(yt))
+        return cols, amax
+    parts = [
+        [qblock_dot(h, w2, s2, kb * block, block, n0, tn, block) for n0 in tiles]
+        for kb, h in enumerate(hs)
+    ]
+    for t in range(len(tiles)):
+        y = parts[0][t]
+        for p in parts[1:]:
+            y = y + p[t]
+        cols.append(y)
+        if compute_amax:
+            ta = _lane_amax_tree(y)
+            amax = ta if amax is None else jnp.maximum(amax, ta)
+    return cols, amax
+
+
+def _fp4_qblock_ffn(
+    x: jax.Array, w13, s13, w2, s2, He: int, Il: int, block: int
+) -> jax.Array:
+    """silu(x @ gate) * (x @ up) @ w2 on block-scaled slabs -> f32 [R, He], in values. h comes
+    in block columns (gate and up of a block together) and w2 runs K block by K block over
+    every column tile, so the MXU streams w2 while the last block's SiLU is in flight."""
+    hs = _fp4_qblock_w13(x, w13, s13, He, Il, block)
     tn = min(He, QBLOCK_TN if x.shape[0] <= 32 else QBLOCK_TN // 2)
     tiles = range(0, He, tn)
     parts = [

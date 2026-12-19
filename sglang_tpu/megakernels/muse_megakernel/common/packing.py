@@ -71,11 +71,9 @@ def _quant_fp8_rows(x, nonneg: bool = False):
     return x_scaled.astype(jnp.float8_e4m3fn), sc
 
 
-def _pack_int8_scaled(x):
-    """f32/bf16 [..., 4n] -> u32 [..., n + LANE]: 4 signed int8s per u32 + per-lane (block-32) f32 scales."""
-    n = x.shape[-1] // 4
-    n_lanes = (4 * n) // LANE
-    # Balanced binary tree over the 32 lane tiles (depth 5 vs 31-deep serial chain).
+def _lane_amax_tree(x):
+    """Per-lane absmax across ``[..., 128 * k]`` -> ``[..., 128]`` f32 via balanced binary tree."""
+    n_lanes = x.shape[-1] // LANE
     tiles = [
         jnp.abs(x[..., k * LANE : (k + 1) * LANE]).astype(jnp.float32)
         for k in range(n_lanes)
@@ -87,7 +85,12 @@ def _pack_int8_scaled(x):
             else tiles[2 * i]
             for i in range((len(tiles) + 1) // 2)
         ]
-    amax = tiles[0]
+    return tiles[0]
+
+
+def _pack_int8_scaled_tiles(quarters, amax):
+    """4 quarter tiles ``4 x [..., n]`` + precomputed per-lane ``amax [..., 128]`` -> ``u32 [..., n + 128]``."""
+    n = quarters[0].shape[-1]
     sc = amax * jnp.float32(1.0 / 127.0)
     sc = jnp.where(amax == 0, jnp.zeros_like(sc), sc)
     inv = jnp.where(
@@ -97,14 +100,32 @@ def _pack_int8_scaled(x):
     )
     inv_n = inv if n == LANE else jnp.concatenate([inv] * (n // LANE), axis=-1)
     ubs = []
-    for b in range(4):
-        xb = x[..., b * n : (b + 1) * n]
+    for xb in quarters:
         xb32 = xb if xb.dtype == jnp.float32 else xb.astype(jnp.float32)
         qb = jnp.clip(jnp.rint(xb32 * inv_n), -127.0, 127.0).astype(jnp.int32)
         ubs.append(jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF))
     words = (ubs[0] | (ubs[1] << 8)) | ((ubs[2] << 16) | (ubs[3] << 24))
     sc_u32 = jax.lax.bitcast_convert_type(sc, jnp.uint32)
     return jnp.concatenate([words, sc_u32], axis=-1)
+
+
+def _pack_int8_scaled(x):
+    """f32/bf16 [..., 4n] -> u32 [..., n + LANE]: 4 signed int8s per u32 + per-lane (block-32) f32 scales."""
+    n = x.shape[-1] // 4
+    quarters = [x[..., b * n : (b + 1) * n] for b in range(4)]
+    return _pack_int8_scaled_tiles(quarters, _lane_amax_tree(x))
+
+
+def _pack_y_tiles(tiles, amax, c: MKConfig):
+    """Pack pre-tiled W2 output ``4 x [..., He // 4]`` (when He == 4096) without concat/reslice."""
+    if len(tiles) == 4:
+        if c.y_quant:
+            return _pack_int8_scaled_tiles(tiles, amax)
+        w0 = _bf16_bits(tiles[0]) | (_bf16_bits(tiles[2]) << 16)
+        w1 = _bf16_bits(tiles[1]) | (_bf16_bits(tiles[3]) << 16)
+        return jnp.concatenate([w0, w1], axis=-1)
+    y = tiles[0] if len(tiles) == 1 else jnp.concatenate(tiles, axis=-1)
+    return _pack_y(y, c)
 
 
 def _unpack_int8_scaled(w):
