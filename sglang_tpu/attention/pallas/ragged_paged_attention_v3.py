@@ -885,9 +885,13 @@ def _stationary_q_v2_process(
                 )
         if mask_ut_ref is not None:
             ut_cond = (q_io < k_io) if sliding_window == 2048 else (q_io <= k_io)
-            mask_ut_ref[...] = jnp.where(
+            ut_tile = jnp.where(
                 ut_cond, jnp.bfloat16(0.0), jnp.bfloat16(-jnp.inf)
             )
+            if mask_ut_ref.shape[0] > 1:
+                mask_ut_ref[0:1] = ut_tile
+            else:
+                mask_ut_ref[...] = ut_tile
 
     if ring_covers_all:
         sem_ids_ref[3] = cur_seq_start_bkv_idx
@@ -987,7 +991,11 @@ def _stationary_q_v2_process(
                     else (
                         mask_ut_ref[1:2]
                         if bias_spec == "ut1"
-                        else mask_ut_ref[...]
+                        else (
+                            mask_ut_ref[0:1]
+                            if (not use_mk128 and mask_ut_ref.shape[0] > 1)
+                            else mask_ut_ref[...]
+                        )
                     )
                 ).astype(jnp.float32)
                 qk_sc = qk_sc + (
@@ -1013,6 +1021,14 @@ def _stationary_q_v2_process(
                     m_d10
                     if n_rep == 1
                     else jnp.concatenate([m_d10] * n_rep, axis=2)
+                )
+            elif isinstance(bias_spec, str) and bias_spec.startswith("sw10v_"):
+                idx_m10v = 1 + int(bias_spec[6:])
+                m_d10v = mask_ut_ref[idx_m10v : idx_m10v + 1].astype(jnp.float32)
+                qk_sc = qk_sc + (
+                    m_d10v
+                    if n_rep == 1
+                    else jnp.concatenate([m_d10v] * n_rep, axis=2)
                 )
             elif isinstance(bias_spec, str) and bias_spec.startswith("fl_"):
                 idx_fl = 2 + int(bias_spec[3:])
@@ -1080,7 +1096,11 @@ def _stationary_q_v2_process(
                     else (
                         mask_ut_ref[1:2]
                         if bias_spec == "ut1"
-                        else mask_ut_ref[...]
+                        else (
+                            mask_ut_ref[0:1]
+                            if (not use_mk128 and mask_ut_ref.shape[0] > 1)
+                            else mask_ut_ref[...]
+                        )
                     )
                 )
                 qk = qk + (
@@ -1106,6 +1126,14 @@ def _stationary_q_v2_process(
                     m_d10
                     if n_rep == 1
                     else jnp.concatenate([m_d10] * n_rep, axis=2)
+                )
+            elif isinstance(bias_spec, str) and bias_spec.startswith("sw10v_"):
+                idx_m10v = 1 + int(bias_spec[6:])
+                m_d10v = mask_ut_ref[idx_m10v : idx_m10v + 1]
+                qk = qk + (
+                    m_d10v
+                    if n_rep == 1
+                    else jnp.concatenate([m_d10v] * n_rep, axis=2)
                 )
             elif isinstance(bias_spec, str) and bias_spec.startswith("fl_"):
                 idx_fl = 2 + int(bias_spec[3:])
@@ -5537,18 +5565,38 @@ def _stationary_q_v2_process(
                     n_s == 8, m_all_neg, jnp.where(n_s == 9, m_lt_b, m_lt_a)
                 )
                 m_9 = jnp.where(n_s == 10, m_lt_b, m_all_neg)
-                b_specs_1 = (
-                    m_ut0,
-                    m_ut1,
-                    "none",
-                    "none",
-                    "none",
-                    "none",
-                    m_6,
-                    m_7,
-                    m_8,
-                    m_9,
-                )
+                if (
+                    "sw10_vmem" in prefill_opts
+                    and mask_ut_ref is not None
+                    and mask_ut_ref.shape[0] >= 7
+                ):
+                    for sl_i, m_v in enumerate((m_ut0, m_ut1, m_6, m_7, m_8, m_9)):
+                        mask_ut_ref[1 + sl_i : 2 + sl_i] = m_v
+                    b_specs_1 = (
+                        "sw10v_0",
+                        "sw10v_1",
+                        "none",
+                        "none",
+                        "none",
+                        "none",
+                        "sw10v_2",
+                        "sw10v_3",
+                        "sw10v_4",
+                        "sw10v_5",
+                    )
+                else:
+                    b_specs_1 = (
+                        m_ut0,
+                        m_ut1,
+                        "none",
+                        "none",
+                        "none",
+                        "none",
+                        m_6,
+                        m_7,
+                        m_8,
+                        m_9,
+                    )
                 for gp2 in range(2):
                     _run_one_gp2(0, gp2, b_specs_override=b_specs_1)
             elif is_compact_2d_qkv:
@@ -18939,6 +18987,7 @@ def ragged_paged_attention(
                 "tp16_sq",
                 "w9",
                 "sw_short_fuse",
+                "sw10_vmem",
                 "mrb1",
                 "mrb3",
                 "mrb4",
@@ -19212,7 +19261,19 @@ def ragged_paged_attention(
                     pltpu.VMEM(
                         (10, 128, 256)
                         if (use_mk128_v2 and bq_sz in (512, 1024))
-                        else mask_shape_v2,
+                        else (
+                            (7, 256, 256)
+                            if (
+                                (not use_mk128_v2)
+                                and bq_sz == 256
+                                and sq_kv_heads == 1
+                                and sliding_window == 2048
+                                and "sw10_vmem" in prefill_opts
+                                and "nomk_sw10" in prefill_opts
+                                and allow_sw_fuse_v2
+                            )
+                            else mask_shape_v2
+                        ),
                         jnp.bfloat16,
                     )
                     if (allow_sw_fuse_v2 and use_causal_mask)
