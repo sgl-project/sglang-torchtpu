@@ -186,6 +186,8 @@ def pallas_postattn_res_prenorm_router_topk(
     num_steps = t_local // bm
     strip_w = 256 if use_b1_fast else 2048
     num_strips = h_dim // strip_w
+    p3_sw = 512 if (use_b1_fast and h_dim % 512 == 0) else strip_w
+    p3_num_strips = h_dim // p3_sw
     inv_h = 1.0 / float(h_dim)
 
     def _b1_kernel(
@@ -232,8 +234,8 @@ def pallas_postattn_res_prenorm_router_topk(
 
         # Pass 3: Normalize to router_in_bf16 + accumulate in-VMEM router dot [128, 256]
         logits = jnp.zeros((bm, num_experts), dtype=jnp.float32)
-        for s in range(num_strips):
-            c0, c1 = s * strip_w, (s + 1) * strip_w
+        for s in range(p3_num_strips):
+            c0, c1 = s * p3_sw, (s + 1) * p3_sw
             smid_s = stream_mid_out_ref[:, c0:c1]
             gain_s = vecs_ref[2:3, c0:c1]
             r_f32 = smid_s * inv_rms_m * gain_s
@@ -314,7 +316,7 @@ def pallas_postattn_res_prenorm_router_topk(
         else (8, num_experts)
     )
     w_lo_idx = 1 if (hilo_pre and not skip_zero_wlo) else 0
-    fast_sfx = "_f256" if use_b1_fast else ""
+    fast_sfx = f"_f256{'_p3sw512' if p3_sw == 512 else ''}" if use_b1_fast else ""
     router_in_bf16, stream_shard_mid, ids_pad_out, ws_pad_out = pl.pallas_call(
         _b1_kernel,
         out_shape=(
