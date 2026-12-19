@@ -401,6 +401,30 @@ def _topk_rows_leave_layer(forward_batch: ForwardBatch) -> bool:
     )
 
 
+def _dcp_seed_select_only(
+    forward_batch: ForwardBatch, kv_lens: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """When the only consumer outside the layer is an MTP prefill seed capture
+    of one row per request (``dsa_seed_topk_select``), return that ``[bs]``
+    index vector so the full ``[T, ...]`` batch can stay on the fast owned-row
+    path and only the ``bs`` seed rows run the global all-gather + merge."""
+    from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
+
+    if (
+        getattr(forward_batch, "reuse_dsa_topk_indices", False)
+        or get_global_indexer_capturer() is not None
+        or not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+    ):
+        return None
+    spec_info = getattr(forward_batch, "spec_info", None)
+    if spec_info is None or getattr(spec_info, "dsa_seed_topk_capture", None) is None:
+        return None
+    select = getattr(spec_info, "dsa_seed_topk_select", None)
+    if select is None or select.shape[0] != kv_lens.shape[0]:
+        return None
+    return select
+
+
 def _split_pool(pool):
     """The TPU split MLA pool behind a hybrid linear-attention model's pool."""
     from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
@@ -984,11 +1008,22 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         # A rank that owns no key of a row returns it all -1; its scores go to
         # -inf before they cross the group, so they never displace a winner.
         scores = torch.where(indices >= 0, scores, _BITS_NEG_INF)
+        seed_select = _dcp_seed_select_only(forward_batch, rows.seq_lens)
+        if seed_select is not None:
+            self._dcp_capture_global_seed(
+                forward_batch=forward_batch,
+                indices=indices,
+                scores=scores,
+                seed_select=seed_select,
+                cp_rank=cp_rank,
+                n_pick=self._topk,
+                kpool=1,
+            )
         split_rows = self._dcp_kpool_split_rows(forward_batch, query.shape[0])
         if split_rows:
             cuts = self._dcp_exchange_row_slice_cuts(scores, split_rows)
             return self._dcp_cut_indices_op(indices, scores, cuts)
-        if not _topk_rows_leave_layer(forward_batch):
+        if seed_select is not None or not _topk_rows_leave_layer(forward_batch):
             # Only the scores cross the group; each rank keeps its own winners.
             all_scores = _dcp_all_gather(
                 scores.unsqueeze(0), self._dcp_group, self._dcp, cp_rank, dim=0
@@ -1152,7 +1187,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             return 0
         if not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed():
             return 0
-        if _topk_rows_leave_layer(forward_batch):
+        if (
+            _topk_rows_leave_layer(forward_batch)
+            and _dcp_seed_select_only(
+                forward_batch, _dcp_global_kv_lens(self, forward_batch)
+            )
+            is None
+        ):
             return 0
         rows = -(-num_tokens // self._dcp)  # ceil
         if rows < _TOKEN_SPLIT_MIN_ROWS_PER_RANK:
@@ -1222,6 +1263,17 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             raw_ring_pages_cnt,
         )
         scores = torch.where(pool_indices >= 0, scores, _BITS_NEG_INF)
+        seed_select = _dcp_seed_select_only(forward_batch, rows.seq_lens)
+        if seed_select is not None:
+            self._dcp_capture_global_seed(
+                forward_batch=forward_batch,
+                indices=pool_indices,
+                scores=scores,
+                seed_select=seed_select,
+                cp_rank=cp_rank,
+                n_pick=n_pick,
+                kpool=kpool,
+            )
         split_rows = self._dcp_kpool_split_rows(forward_batch, query.shape[0])
         if split_rows:
             return self._index_topk_kpool_dcp_row_slice(
@@ -1230,7 +1282,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 kpool=kpool,
                 split_rows=split_rows,
             )
-        if not _topk_rows_leave_layer(forward_batch):
+        if seed_select is not None or not _topk_rows_leave_layer(forward_batch):
             all_scores = _dcp_all_gather(
                 scores.unsqueeze(0), self._dcp_group, self._dcp, cp_rank, dim=0
             )
@@ -1257,6 +1309,57 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             kpool,
             self._kpool_width,
         )
+
+    def _dcp_capture_global_seed(
+        self,
+        *,
+        forward_batch: ForwardBatch,
+        indices: torch.Tensor,
+        scores: torch.Tensor,
+        seed_select: torch.Tensor,
+        cp_rank: torch.Tensor,
+        n_pick: int,
+        kpool: int,
+    ) -> None:
+        """Merge the global top-k for only the selected MTP seed rows (one per
+        request) instead of all T prompt tokens, and stash it for
+        ``prepare_mtp_seed_indices`` to hand to ``write_mtp_seed``."""
+        sel_indices = indices.index_select(0, seed_select)
+        sel_scores = scores.index_select(0, seed_select)
+        candidates = _dcp_all_gather(
+            torch.stack([sel_indices, sel_scores]).unsqueeze(0),
+            self._dcp_group,
+            self._dcp,
+            cp_rank,
+            dim=0,
+        )  # i32[dcp, 2, bs, n_pick]
+        picked = self._topk_merge_dcp_op(
+            candidates[:, 0].contiguous(), candidates[:, 1].contiguous(), n_pick
+        )
+        if kpool > 1:
+            md = self.forward_metadata
+            cu_q_sel = torch.arange(
+                picked.shape[0] + 1,
+                dtype=md.cu_q_lens.dtype,
+                device=picked.device,
+            )
+            picked = self._kpool_expand_op(
+                picked,
+                _dcp_global_kv_lens(self, forward_batch),
+                cu_q_sel,
+                md.distribution,
+                self._topk,
+                kpool,
+                self._kpool_width,
+            )
+        self._dcp_seed_topk = picked
+
+    def prepare_mtp_seed_indices(self, src: torch.Tensor, forward_mode) -> torch.Tensor:
+        seed = getattr(self, "_dcp_seed_topk", None)
+        if seed is not None:
+            self._dcp_seed_topk = None
+            return seed
+        return src
 
     def _dcp_exchange_row_slice_cuts(
         self, scores: torch.Tensor, split_rows: int
