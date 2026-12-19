@@ -1075,6 +1075,93 @@ class TestHostPadFieldSelection(CustomTestCase):
         copy_result_to_cpu(copy, result)
         self.assertEqual(result.next_token_ids.tolist(), [0, 1, 2])
 
+    def test_scheduler_resolve_forward_inputs_uses_bucketed_relay_after_hook_apply(
+        self,
+    ):
+        """Scheduler binds resolve_forward_inputs via staticmethod at import time;
+        applying the host_padding hook afterwards must still update it."""
+        from sglang.srt.managers import overlap_utils, scheduler
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+        from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+        from sglang_tpu.hooks import host_padding
+        from sglang_tpu.host_padding_relay import HostPaddingFutureMap
+
+        target = "sglang.srt.managers.overlap_utils.resolve_forward_inputs"
+        orig_overlap = overlap_utils.resolve_forward_inputs
+        orig_sched_mod = scheduler.resolve_forward_inputs
+        orig_sched_desc = scheduler.Scheduler.__dict__["resolve_forward_inputs"]
+        raw_resolve = orig_overlap
+        while hasattr(raw_resolve, "__wrapped__"):
+            raw_resolve = raw_resolve.__wrapped__
+        saved_hooks = {k: list(v) for k, v in HookRegistry._hooks.items()}
+        saved_patched = set(HookRegistry._patched)
+        saved_sub = set(HookRegistry._substituted)
+
+        def _restore():
+            HookRegistry._hooks.clear()
+            HookRegistry._hooks.update(saved_hooks)
+            HookRegistry._patched.clear()
+            HookRegistry._patched.update(saved_patched)
+            HookRegistry._substituted.clear()
+            HookRegistry._substituted.update(saved_sub)
+            overlap_utils.resolve_forward_inputs = orig_overlap
+            scheduler.resolve_forward_inputs = orig_sched_mod
+            scheduler.Scheduler.resolve_forward_inputs = orig_sched_desc
+
+        self.addCleanup(_restore)
+        overlap_utils.resolve_forward_inputs = raw_resolve
+        scheduler.resolve_forward_inputs = raw_resolve
+        scheduler.Scheduler.resolve_forward_inputs = staticmethod(raw_resolve)
+        HookRegistry.reset()
+        HookRegistry.register(
+            target, host_padding.resolve_forward_inputs, HookType.AROUND
+        )
+        HookRegistry.apply_hooks()
+        self.assertIsNot(
+            scheduler.Scheduler.__dict__["resolve_forward_inputs"].__func__, raw_resolve
+        )
+        self.assertIs(
+            scheduler.Scheduler.__dict__["resolve_forward_inputs"].__func__,
+            overlap_utils.resolve_forward_inputs,
+        )
+
+        pool = SimpleNamespace(
+            req_to_token=torch.zeros((9, 16), dtype=torch.int32),
+            _tpu_relay_bucketer=Bucketer("Bs", [1, 2, 4, 8]),
+        )
+        relay = HostPaddingFutureMap("meta", SpeculativeAlgorithm.NONE, pool)
+        batch = ScheduleBatch(
+            reqs=[SimpleNamespace()],
+            forward_mode=ForwardMode.DECODE,
+            req_pool_indices=torch.tensor([1, 2, 3]),
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            model_config=SimpleNamespace(
+                is_generation=True,
+                use_ngram_embedding=False,
+                use_engram=False,
+                is_encoder_decoder=False,
+            ),
+        )
+        index_widths = []
+
+        class ObserveIndex(TorchDispatchMode):
+            def __torch_dispatch__(mode, func, types, args=(), kwargs=None):
+                if func == torch.ops.aten.index.Tensor:
+                    index_widths.append(args[1][0].numel())
+                return func(*args, **(kwargs or {}))
+
+        override = get_context().override_server_args(
+            enable_torch_compile=True, enable_mixed_chunk=False
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
+        with patch.object(overlap_utils, "_DEBUG_ASSERT", False), ObserveIndex():
+            sched.resolve_forward_inputs(batch, relay)
+
+        self.assertEqual(index_widths, [4])
+        self.assertEqual(batch.input_ids.shape, (4,))
+
 
 if __name__ == "__main__":
     unittest.main()
