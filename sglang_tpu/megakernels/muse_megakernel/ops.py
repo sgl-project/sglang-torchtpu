@@ -982,7 +982,7 @@ class MuseMegakernel(torch.nn.Module):
             and bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD, 1)),
             ex_pair16=tiled
             and use_ex_pair
-            and rows >= 256
+            and rows >= 128
             and bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR16, 1)),
         )
         # TP QBLOCK with stacked experts: prefer depth-5 expert ring (two pairs in flight)

@@ -500,7 +500,7 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
             with self.subTest(q=q, n_req=n_req, rows=cfg.rows):
                 self.assertTrue(cfg.ex_pair)
                 self.assertEqual(cfg.ex_pair_odd, bool(cfg.row_tile))
-                self.assertEqual(cfg.ex_pair16, bool(cfg.row_tile and cfg.rows >= 256))
+                self.assertEqual(cfg.ex_pair16, bool(cfg.row_tile and cfg.rows >= 128))
                 self.assertTrue(cfg.y_send_group_end)
                 self.assertEqual(cfg.expert_depth, ops._Q4_EXPERT_DEPTH)
                 self.assertEqual(cfg.kv_ring_depth, 3)

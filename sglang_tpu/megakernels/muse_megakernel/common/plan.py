@@ -231,18 +231,18 @@ def split_rows8(c) -> int:
 
 
 def split_rows16(c) -> int:
-    """Third routing split threshold (16 rows) at rows >= 256 when ex_pair16 is enabled.
+    """Third routing split threshold (16 rows) at rows >= 128 when ex_pair16 is enabled.
 
-    At rows = 256 (mean 8 pairs/expert), ~104 of 256 active experts have 9..16 rows;
-    grouping them into blk_mid16 lets static_pairs run staged ex_p16 pairs instead of
-    single-expert ex_f16 arms.
+    At rows >= 128 (q4-b32, q8-b16, q6-b32, q8-b32), a large share of active experts have
+    9..16 rows; grouping them into blk_mid16 lets static_pairs run staged ex_p16 pairs
+    instead of single-expert ex_f16 arms.
     """
     return (
         16
         if (
             c.ex_pair16
             and split_rows8(c) == 8
-            and c.rows >= 256
+            and c.rows >= 128
             and c.ex_w2_stage
             and c.qblock > 0
         )
