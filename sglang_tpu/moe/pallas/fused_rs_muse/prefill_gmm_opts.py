@@ -1196,6 +1196,8 @@ def scoped_w4a8_strip_acc(
     pair_k: int = 0,
     pair_k_lhs_once: bool = False,
     pair_k_allow_sub_m: bool = False,
+    native_fp4_rhs: bool = False,
+    pair_k_allow_lhs_scale: bool = False,
 ):
     """Scoped VMEM W4A8 strip matmul (`GMM_SCOPED_W4A8` modes 1, 2, 3).
 
@@ -1296,7 +1298,7 @@ def scoped_w4a8_strip_acc(
         and has_prequant_lhs
         and not quant_otf
         and use_bf16_inner
-        and skip_lhs_scale_mul
+        and (skip_lhs_scale_mul or native_fp4_rhs)
     )
 
     def _load_w_slice_fp8(k0: int, k_len: int):
@@ -1469,7 +1471,7 @@ def scoped_w4a8_strip_acc(
         and (tile_k % pair_k == 0)
         and (q_block_size >= tile_k)
         and use_bf16_inner
-        and skip_lhs_scale_mul
+        and (skip_lhs_scale_mul or pair_k_allow_lhs_scale)
         and not quant_otf
     ):
         n_ib = pair_k // 512
@@ -1524,6 +1526,14 @@ def scoped_w4a8_strip_acc(
                     sub_halves_pk[mh] = (
                         sp if sub_halves_pk[mh] is None else sub_halves_pk[mh] + sp
                     )
+        if not skip_lhs_scale_mul:
+            lhs_s_full = load_lhs_scale_strip_fn(0, col_size)
+            for mh in range(num_m_halves):
+                m0 = mh * m_step
+                m1 = m0 + m_step
+                sub_halves_pk[mh] = (
+                    sub_halves_pk[mh].astype(acc_dtype) * lhs_s_full[m0:m1, :]
+                )
         return (
             sub_halves_pk[0]
             if num_m_halves == 1
@@ -1633,6 +1643,8 @@ def scoped_w4a8_dual_strip_acc(
     pair_k: int = 0,
     pair_k_lhs_once: bool = False,
     pair_k_allow_sub_m: bool = False,
+    native_fp4_rhs: bool = False,
+    pair_k_allow_lhs_scale: bool = False,
 ):
     """Scoped VMEM dual gate+up strip matmul (`GMM_SCOPED_W4A8` modes 1..5)."""
     import jax.experimental.pallas as pl
@@ -1672,6 +1684,8 @@ def scoped_w4a8_dual_strip_acc(
             pair_k=pair_k,
             pair_k_lhs_once=pair_k_lhs_once,
             pair_k_allow_sub_m=pair_k_allow_sub_m,
+            native_fp4_rhs=native_fp4_rhs,
+            pair_k_allow_lhs_scale=pair_k_allow_lhs_scale,
         )
         acc_u = scoped_w4a8_strip_acc(
             w_weight_ref=w_weight_ref,
@@ -1704,6 +1718,8 @@ def scoped_w4a8_dual_strip_acc(
             pair_k=pair_k,
             pair_k_lhs_once=pair_k_lhs_once,
             pair_k_allow_sub_m=pair_k_allow_sub_m,
+            native_fp4_rhs=native_fp4_rhs,
+            pair_k_allow_lhs_scale=pair_k_allow_lhs_scale,
         )
         return acc_g, acc_u
 

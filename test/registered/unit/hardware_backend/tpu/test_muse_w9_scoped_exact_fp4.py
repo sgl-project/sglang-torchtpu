@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit tests for default scoped VMEM exact-LHS FP4 matmul (SCOPED_EXACT_FP4=5)."""
+"""Unit tests for default scoped VMEM exact-LHS FP4 matmul (SCOPED_EXACT_FP4=14)."""
 
 from __future__ import annotations
 
@@ -89,6 +89,7 @@ class TestMuseW9ScopedExactFp4(unittest.TestCase):
             "sglang_tpu/envs.py",
             "sglang_tpu/moe/pallas/fused_rs_muse/gmm_v2_gather_scatter.py",
             "sglang_tpu/moe/pallas/fused_rs_muse/gmm_fused_rs_nodedup.py",
+            "sglang_tpu/moe/pallas/fused_rs_muse/prefill_gmm_opts.py",
             "test/registered/unit/hardware_backend/tpu/test_muse_w9_scoped_exact_fp4.py",
         )
         for rel in checked_rels:
@@ -173,7 +174,7 @@ class TestMuseW9ScopedExactFp4(unittest.TestCase):
             )
             for sz_m in (8192, 16384, 32768, 65536, 131072, 262144):
                 self.assertEqual(
-                    resolve_scoped_exact_fp4_mode(size_m=sz_m, **base_kw), (5, False)
+                    resolve_scoped_exact_fp4_mode(size_m=sz_m, **base_kw), (14, False)
                 )
 
             # Negative guards must keep mode=0 and explicit_killswitch=False.
@@ -217,7 +218,7 @@ class TestMuseW9ScopedExactFp4(unittest.TestCase):
                     resolve_scoped_exact_fp4_mode(size_m=65536, **base_kw), (0, False)
                 )
 
-            # Explicit killswitch (=0), explicit =5, and invalid mode check.
+            # Explicit killswitch (=0), explicit =5/=14, and invalid mode check.
             with patch.dict(
                 os.environ,
                 {"SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4": "0"},
@@ -226,14 +227,16 @@ class TestMuseW9ScopedExactFp4(unittest.TestCase):
                 self.assertEqual(
                     resolve_scoped_exact_fp4_mode(size_m=65536, **base_kw), (0, True)
                 )
-            with patch.dict(
-                os.environ,
-                {"SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4": "5"},
-                clear=False,
-            ):
-                self.assertEqual(
-                    resolve_scoped_exact_fp4_mode(size_m=65536, **base_kw), (5, False)
-                )
+            for exp_val in ("5", "14"):
+                with patch.dict(
+                    os.environ,
+                    {"SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4": exp_val},
+                    clear=False,
+                ):
+                    self.assertEqual(
+                        resolve_scoped_exact_fp4_mode(size_m=65536, **base_kw),
+                        (int(exp_val), False),
+                    )
             with patch.dict(
                 os.environ,
                 {"SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4": "9"},
@@ -392,11 +395,14 @@ class TestMuseW9ScopedExactFp4(unittest.TestCase):
             ):
                 x_np = rng.normal(0.0, 0.5, (tm, k_dim)).astype(np.float32)
                 out_on = _run(x_np, size_m, tm, fuse_act, skip_mask, valid_rows, None)
+                out_5 = _run(x_np, size_m, tm, fuse_act, skip_mask, valid_rows, "5")
                 out_off = _run(x_np, size_m, tm, fuse_act, skip_mask, valid_rows, "0")
                 self.assertTrue(np.isfinite(out_on[:valid_rows]).all())
                 if not skip_mask:
                     self.assertTrue(np.all(out_on[valid_rows:] == 0.0))
+                    self.assertTrue(np.all(out_5[valid_rows:] == 0.0))
                 np.testing.assert_array_equal(out_on[:valid_rows], out_off[:valid_rows])
+                np.testing.assert_array_equal(out_5[:valid_rows], out_off[:valid_rows])
 
     def test_tpu7x_aot_default_on_killswitch_and_isolation(self) -> None:
         from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline
@@ -524,12 +530,16 @@ class TestMuseW9ScopedExactFp4(unittest.TestCase):
             base_env = _base_exact_env()
             for t_loc in (512, 1024, 2048):
                 hlo_on, imem_on, temp_on = _compile(t_loc, base_env)
+                hlo_5, _, _ = _compile(
+                    t_loc, {**base_env, "SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4": "5"}
+                )
                 hlo_off, imem_off, temp_off = _compile(
                     t_loc, {**base_env, "SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4": "0"}
                 )
-                self.assertIn("-se5", hlo_on, f"Expected -se5 at t_loc={t_loc}")
+                self.assertIn("-se14", hlo_on, f"Expected -se14 at t_loc={t_loc}")
+                self.assertIn("-se5", hlo_5, f"Expected -se5 at t_loc={t_loc}")
                 self.assertIn("-se0", hlo_off, f"Expected -se0 at t_loc={t_loc}")
-                self.assertNotIn("-se5", hlo_off, f"Unexpected -se5 at t_loc={t_loc}")
+                self.assertNotIn("-se14", hlo_off, f"Unexpected -se14 at t_loc={t_loc}")
                 self.assertLessEqual(imem_on, imem_off)
                 self.assertLessEqual(temp_on, temp_off)
 
@@ -578,9 +588,9 @@ class TestMuseW9ScopedExactFp4(unittest.TestCase):
                     ep_val=16,
                     mesh_obj=mesh16,
                 )
-                self.assertIn("-se5", hlo16_on)
+                self.assertIn("-se14", hlo16_on)
                 self.assertIn("-se0", hlo16_off)
-                self.assertNotIn("-se5", hlo16_off)
+                self.assertNotIn("-se14", hlo16_off)
                 self.assertLessEqual(imem16_on, imem16_off)
                 self.assertLessEqual(temp16_on, temp16_off)
 
