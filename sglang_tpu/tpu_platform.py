@@ -1203,6 +1203,33 @@ def _register_attention_backends() -> None:
         vision_attention_cls = VisionTpuSplashAttention
     register_vision_attention_backend("tpu", vision_attention_cls)
 
+    # Linear attention: the Pallas GDN and KDA backends replace core's classes
+    # (keyed by their qualified names) for hybrid GDN and KDA models.
+    from sglang.srt.layers.attention.attention_registry import (
+        register_oot_linear_attention_backend,
+    )
+
+    def create_tpu_gdn_backend(runner):
+        from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
+
+        return TpuGDNAttnBackend(runner)
+
+    def create_tpu_kda_backend(runner):
+        from sglang_tpu.attention_kda_pallas import TpuKDAAttnBackend
+
+        return TpuKDAAttnBackend(runner)
+
+    register_oot_linear_attention_backend(
+        "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend",
+        create_tpu_gdn_backend,
+        "tpu",
+    )
+    register_oot_linear_attention_backend(
+        "sglang.srt.layers.attention.linear.kda_backend.KDAAttnBackend",
+        create_tpu_kda_backend,
+        "tpu",
+    )
+
 
 def _register_models() -> None:
     """Register this package's models over core's same-named ones (e.g. Muse Spark)."""
