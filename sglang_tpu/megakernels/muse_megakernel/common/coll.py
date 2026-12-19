@@ -154,8 +154,18 @@ class Coll:
         pad = self.pads[kind]
         if self.pair_ag >= 1:
             ik = self.kinds[kind]
-            core, partner = self.topo.core, self.topo.partner
+            core, chip, partner = self.topo.core, self.topo.chip, self.topo.partner
             pad[self.me] = src_ref[...]
+            # Start own-slot partner D2D forward immediately: it depends on
+            # nothing from remote chips and overlaps with the cross-chip copies.
+            own_pair_cp = pltpu.make_async_remote_copy(
+                src_ref=src_ref,
+                dst_ref=pad.at[self.me],
+                send_sem=self.pair_ssems.at[ik],
+                recv_sem=self.pair_rsems.at[ik],
+                device_id=(partner,),
+            )
+            own_pair_cp.start()
             cross_cps = [
                 self._copy(kind, src_ref, pad.at[self.me], self.topo.far(d))
                 for d in (1, 2, 3)
@@ -165,20 +175,23 @@ class Coll:
 
             def wait_pair():
                 for cp in cross_cps:
-                    cp.wait()
-                pair_cps = [
+                    cp.wait_recv()
+                far_pair_cps = [
                     pltpu.make_async_remote_copy(
-                        src_ref=pad.at[2 * c_k + core],
-                        dst_ref=pad.at[2 * c_k + core],
+                        src_ref=pad.at[2 * jnp.bitwise_xor(chip, d) + core],
+                        dst_ref=pad.at[2 * jnp.bitwise_xor(chip, d) + core],
                         send_sem=self.pair_ssems.at[ik],
                         recv_sem=self.pair_rsems.at[ik],
                         device_id=(partner,),
                     )
-                    for c_k in range(4)
+                    for d in (1, 2, 3)
                 ]
-                for cp in pair_cps:
+                for cp in far_pair_cps:
                     cp.start()
-                for cp in pair_cps:
+                for cp in cross_cps:
+                    cp.wait_send()
+                own_pair_cp.wait()
+                for cp in far_pair_cps:
                     cp.wait()
                 return pad
 
@@ -251,53 +264,55 @@ class Coll:
             pad = self.pads[kind]
 
             def wait_block_pair(k):
-                @pl.when(k % 2 == 0)
+                pg = k // 2
+                is_self = (k % 2) == core
+
+                @pl.when((pg != chip) & is_self)
                 def _():
-                    pg = k // 2
+                    # Receive this core's half from the same-core peer on chip pg
+                    # and immediately relay it to the intra-chip partner so both
+                    # relays fly while both cores compute their own half k_self.
+                    self._block_copy_to(kind, src_ref, k, rsems, self.me).wait_recv()
+                    pltpu.make_async_remote_copy(
+                        src_ref=pad.at[k],
+                        dst_ref=pad.at[k],
+                        send_sem=self.pair_ssems.at[ik],
+                        recv_sem=rsems.at[k],
+                        device_id=(partner,),
+                    ).start()
 
-                    @pl.when(pg == chip)
-                    def _():
-                        k_other = 2 * chip + (1 - core)
-                        pltpu.make_async_remote_copy(
-                            src_ref=src_ref,
-                            dst_ref=pad.at[k_other],
-                            send_sem=self.pair_ssems.at[ik],
-                            recv_sem=rsems.at[k_other],
-                            device_id=(self.me,),
-                        ).wait_recv()
-                        pltpu.make_async_remote_copy(
-                            src_ref=src_ref,
-                            dst_ref=pad.at[self.me],
-                            send_sem=self.pair_ssems.at[ik],
-                            recv_sem=rsems.at[self.me],
-                            device_id=(partner,),
-                        ).wait_send()
-
-                    @pl.when(pg != chip)
-                    def _():
-                        k_self = 2 * pg + core
-                        k_other = 2 * pg + (1 - core)
-                        self._block_copy_to(
-                            kind, src_ref, k_self, rsems, self.me
-                        ).wait_recv()
-                        relay = pltpu.make_async_remote_copy(
-                            src_ref=pad.at[k_self],
-                            dst_ref=pad.at[k_self],
-                            send_sem=self.pair_ssems.at[ik],
-                            recv_sem=rsems.at[k_self],
-                            device_id=(partner,),
-                        )
-                        relay.start()
-                        pltpu.make_async_remote_copy(
-                            src_ref=pad.at[k_other],
-                            dst_ref=pad.at[k_other],
-                            send_sem=self.pair_ssems.at[ik],
-                            recv_sem=rsems.at[k_other],
-                            device_id=(self.me,),
-                        ).wait_recv()
-                        relay.wait_send()
+                # Own chip's own slot (pg == chip and is_self) is already local;
+                # every partner slot (~is_self) arrives over die-to-die from partner.
+                @pl.when(~is_self)
+                def _():
+                    pltpu.make_async_remote_copy(
+                        src_ref=pad.at[k],
+                        dst_ref=pad.at[k],
+                        send_sem=self.pair_ssems.at[ik],
+                        recv_sem=rsems.at[k],
+                        device_id=(self.me,),
+                    ).wait_recv()
 
             def finish_pair():
+                # Drain the own-slot partner forward and the three intra-chip
+                # relays (all started on pair_ssems[ik]) plus the three cross-chip
+                # sends before src_ref or pad can be overwritten.
+                pltpu.make_async_remote_copy(
+                    src_ref=src_ref,
+                    dst_ref=pad.at[self.me],
+                    send_sem=self.pair_ssems.at[ik],
+                    recv_sem=rsems.at[self.me],
+                    device_id=(partner,),
+                ).wait_send()
+                for d in (1, 2, 3):
+                    k_self = self.topo.far(d)
+                    pltpu.make_async_remote_copy(
+                        src_ref=pad.at[k_self],
+                        dst_ref=pad.at[k_self],
+                        send_sem=self.pair_ssems.at[ik],
+                        recv_sem=rsems.at[k_self],
+                        device_id=(partner,),
+                    ).wait_send()
                 for d in (1, 2, 3):
                     peer = self.topo.far(d)
                     self._block_copy_to(kind, src_ref, self.me, rsems, peer).wait_send()

@@ -50,13 +50,14 @@ def fold_groups(c):
 def _fold_g(c, grp):
     """Column blocks per fold group: the widest K tile of the group, in blocks."""
     rk, rn = ring_slot_shape(c)
-    return (
+    return max(
+        1,
         max(
             _choose_tile(K, N, rk * _PACK[jnp.dtype(dt)], rn)[0]
             for name, K, N, dt in dense_plan(c)
             if name in grp
         )
-        // c.hidden_local
+        // c.hidden_local,
     )
 
 
@@ -74,21 +75,43 @@ def owner_window_rows(c):
     return rc if rc % 8 == 0 else -(-(rc + 7) // 8) * 8
 
 
+def _fold_tile_span(g: int, hl: int, tk: int, ki: int) -> tuple[int, int]:
+    """Returns the inclusive sub-block range (first_i, last_i) a tile covers in its fold group."""
+    if tk < hl:
+        sub_per_blk = hl // tk
+        b = (ki // sub_per_blk) % g
+        return b, b
+    bpt = tk // hl
+    s = ki % (g // bpt)
+    return s * bpt, (s + 1) * bpt - 1
+
+
 def fold_fits(c):
     """Returns whether every fold group's tiles fit in the weight stream.
 
-    A fold group waits for all its tiles before its first dot. A 3-slot ring
-    (stream depth 2) is too short for the folds.
+    Tiles within a fold group are waited on their first sub-block and refilled
+    in FIFO tile order once their last sub-block completes, so a 3-slot ring
+    (stream depth 2) fits whenever at most 2 tiles are live per sub-block.
 
     Args:
         c: the MKConfig, with its ring and stream depth chosen.
     """
     hl = c.hidden_local
+    tiles = dense_tiles(c)
     for grp in fold_groups(c):
-        tiles = [t for t in dense_tiles(c) if t[0] in grp]
         g = _fold_g(c, grp)
-        if sum(1 for t in tiles if t[1] < g // (t[3] // hl)) > c.stream_depth:
+        grp_all = [t for t in tiles if t[0] in grp]
+        if any(t[3] < hl or t[3] % hl != 0 for t in grp_all):
             return False
+        gt = [t for t in grp_all if t[1] < g // (t[3] // hl)]
+        spans = [_fold_tile_span(g, hl, t[3], t[1]) for t in gt]
+        for i in range(g):
+            n_refilled = 0
+            while n_refilled < len(spans) and spans[n_refilled][1] < i:
+                n_refilled += 1
+            need = [idx for idx, (lo, _) in enumerate(spans) if lo <= i]
+            if need and max(need) - n_refilled >= c.stream_depth:
+                return False
     return True
 
 
@@ -98,7 +121,9 @@ def dense_tiles(c):
     A fold group's tiles run K group by K group (all its weights per group); ki is
     then logical:
     group j holds the physical K blocks a fold consumes j-th
-    (_WeightStream.phys_k).
+    (_WeightStream.phys_k). Within each K group, tiles are ordered by
+    (first_i, last_i) so shorter-lived tiles finish and refill before later
+    sub-blocks' tiles are waited.
     """
     rk, rn = ring_slot_shape(c)
     geo = {}
@@ -119,15 +144,20 @@ def dense_tiles(c):
             continue
         grp = folded[name]
         G = _fold_g(c, grp)
+        reorder = c.stream_depth < 3
         for j in range(K // (G * c.hidden_local)):
-            for w in grp:
+            grp_tiles = []
+            for w_idx, w in enumerate(grp):
                 _, Nw, dtw, tk, tn = geo[w]
                 s_per = G * c.hidden_local // tk
-                tiles += [
-                    (w, j * s_per + s, ni, tk, tn, dtw)
-                    for s in range(s_per)
-                    for ni in range(Nw // tn)
-                ]
+                for s in range(s_per):
+                    ki = j * s_per + s
+                    lo, hi = _fold_tile_span(G, c.hidden_local, tk, ki)
+                    for ni in range(Nw // tn):
+                        key = (lo, hi, w_idx, ni) if reorder else (w_idx, s, ni)
+                        grp_tiles.append((key, (w, ki, ni, tk, tn, dtw)))
+            grp_tiles.sort(key=lambda item: item[0])
+            tiles += [t for _, t in grp_tiles]
         done |= set(grp)
     return tuple(tiles)
 
