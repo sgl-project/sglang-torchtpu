@@ -173,6 +173,9 @@ class TestResolveTpuProfileOptions(CustomTestCase):
             self.assertIs(opts2.experimental_options["tpu_perf_counters"], True)
 
     def test_resolve_invalid_options(self):
+        # Legacy 'opts:' marker from #2499 is rejected upfront.
+        with self.assertRaisesRegex(ValueError, "opts:"):
+            resolve_tpu_profile_options("opts:host_tracer_level:2")
         with self.assertRaises(ValueError):
             resolve_tpu_profile_options("my;run")
         with self.assertRaises(ValueError):

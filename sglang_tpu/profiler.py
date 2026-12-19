@@ -130,7 +130,11 @@ def resolve_tpu_profile_options(
         values.update(_parse_options(env_options, "SGLANG_TPU_PROFILE_OPTIONS"))
     name = profile_prefix or None
     if has_prefix_options(profile_prefix):
-        assert profile_prefix is not None
+        if profile_prefix.lstrip().startswith("opts:"):
+            raise ValueError(
+                "profile_prefix: the 'opts:' marker prefix is no longer supported; "
+                "pass 'key:value' or '<prefix>;key:value' directly."
+            )
         if ";" in profile_prefix:
             first, rest = profile_prefix.split(";", 1)
             if ":" in first:
