@@ -55,6 +55,7 @@ class KernelCtx:
     o_rs_streamed: bool
     use_pair_o_rs: bool
     use_pair_y: bool
+    lhs_3d: bool
     group_lo: dict[int, int]
     layer_ex: dict[int, tuple[list[Ref], int | None]]
     tc_rmap: dict

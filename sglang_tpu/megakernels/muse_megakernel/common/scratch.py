@@ -233,9 +233,73 @@ def _alias_pool_ysend(c: MKConfig) -> bool:
     )
 
 
+def _alias_u_padu(c: MKConfig) -> bool:
+    """Write combine directly into pad_u[me] when pad_u is in VMEM under tile_loops
+    (drops u_send and avoids the local VMEM copy inside u_ag)."""
+    return bool(
+        c.row_tile > 0 and c.tiled_vmem_pads and c.tile_loops and c.alias_u_padu
+    )
+
+
 def _alias_u_xfull(c: MKConfig) -> bool:
     """vmem_trim: u_send in xfull's first rows (an 8-row-aligned slice)."""
-    return bool(c.vmem_trim and c.rows_per_dev % 8 == 0)
+    return bool(c.vmem_trim and c.rows_per_dev % 8 == 0 and not _alias_u_padu(c))
+
+
+def _alias_lhs_w13(c: MKConfig) -> bool:
+    """Temporal-alias dense S['lhs'] onto expert w13 slots [4:6] (4.0 MiB).
+
+    When expert_depth >= 5 (6 fp4 slots) and kv_ring_depth <= 3 (attention only
+    touches w13[0:4]), w13[4:6] (u32[2, 512, 1024] == bf16[8, 256, 1024]) is
+    free during all dense ops and attention. During the expert loop, busy-arm
+    staging uses dead S['acc'] (split lo/hi halves + h) instead of S['lhs'].
+    """
+    kv_slots = (c.kv_ring_depth or c.expert_depth) + 1
+    return bool(
+        c.row_tile > 0
+        and c.tiled_vmem_pads
+        and c.vmem_trim
+        and c.tile_loops
+        and not c.dense_skip
+        and c.expert_depth + 1 >= 6
+        and kv_slots <= 4
+        and 192 <= c.rows <= 256
+        and c.rows % 16 == 0
+        and c.tp == 8
+        and c.hidden == 8 * c.hidden_local
+        and c.expert_hidden == 4 * c.hidden_local
+        and c.hidden_local == 1024
+        and c.q_dim == c.hidden_local
+        and c.expert_hidden // FP4_PACK == 512
+        and 2 * c.inter_local == c.hidden_local
+        and c.expert_chunk <= 64
+        and c.qkvg_dim >= c.expert_hidden // 2
+    )
+
+
+def _alias_btile_lhs(c: MKConfig) -> bool:
+    """Reuse dead S['lhs'] for capture_tile / final_tile staging under tile_loops + vmem_trim."""
+    return bool(
+        c.row_tile > 0
+        and c.tiled_vmem_pads
+        and c.vmem_trim
+        and c.tile_loops
+        and not c.dense_skip
+    )
+
+
+def _alias_trim_small_scratch(c: MKConfig) -> bool:
+    """Alias prologue-only rope_blk and combine-only wk_s into dead ids_v."""
+    return bool(
+        c.row_tile > 0
+        and c.tiled_vmem_pads
+        and c.vmem_trim
+        and c.tile_loops
+        and not c.dense_skip
+        and c.rows >= 64
+        and 2 * c.head_dim == LANE
+        and c.rows >= owner_window_rows(c) * c.top_k
+    )
 
 
 def _alias_tiled_osend_xfull(c: MKConfig) -> bool:
@@ -244,7 +308,8 @@ def _alias_tiled_osend_xfull(c: MKConfig) -> bool:
         c.vmem_trim
         and c.row_tile > 0
         and c.tiled_vmem_pads
-        and hl_words(c, for_rs=False) <= c.expert_hidden // 2
+        and max(hl_words(c, for_rs=False), c.expert_hidden_local // 2)
+        <= c.expert_hidden // 2
     )
 
 
@@ -343,8 +408,12 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
             if c.rows_per_req % 8 == 0
             else []
         ),
-        ("rope_blk", vmem((8, 8, 2 * c.head_dim), f32)),
-        ("lhs", vmem((R, H), jnp.bfloat16)),
+        *(
+            []
+            if _alias_trim_small_scratch(c)
+            else [("rope_blk", vmem((8, 8, 2 * c.head_dim), f32))]
+        ),
+        *([] if _alias_lhs_w13(c) else [("lhs", vmem((R, H), jnp.bfloat16))]),
         ("acc", vmem((R, max(c.qkvg_dim, Hl, Hel, c.n_experts_padded)), f32)),
     ]
     if not _alias_tiled_xfull_q(c):
@@ -359,7 +428,11 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     items += [
         ("ids_v", vmem((R, LANE), jnp.int32)),
         ("wsel_v", vmem((R, LANE), f32)),
-        ("wk_s", vmem((owner_window_rows(c), K, LANE), f32)),
+        *(
+            []
+            if _alias_trim_small_scratch(c)
+            else [("wk_s", vmem((owner_window_rows(c), K, LANE), f32))]
+        ),
         ("xfull", vmem((R, He // 2), u32)),
         # vmem_trim: pool_send is o_send's first columns
         *([] if c.vmem_trim else [("pool_send", vmem((R, Hel // 2), u32))]),
@@ -373,12 +446,16 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
         *([] if _alias_tiled_osend_xfull(c) else [("o_send", vmem((R, o_ag_w), u32))]),
         # vmem_trim: f_send is o_send (both all-gathers wait for their sends)
         *([] if c.vmem_trim else [("f_send", vmem((R, o_ag_w), u32))]),
-        *([] if _alias_u_xfull(c) else [("u_send", vmem((Rc, u_w), u32))]),
+        *(
+            []
+            if (_alias_u_xfull(c) or _alias_u_padu(c))
+            else [("u_send", vmem((Rc, u_w), u32))]
+        ),
     ]
     if not vpads:
         items += [("bin", vmem((2, RT, H), jnp.bfloat16))]
     items += [
-        ("btile", vmem((RT, H), jnp.bfloat16)),
+        *([] if _alias_btile_lhs(c) else [("btile", vmem((RT, H), jnp.bfloat16))]),
         ("tile_sems", pltpu.SemaphoreType.DMA((_TS_N,))),
         # outstanding expert-output row DMAs per staging buffer, then the emit count
         ("ypend", smem((8,), jnp.int32)),
@@ -431,7 +508,14 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
                     ("oag_ptsems", pltpu.SemaphoreType.DMA((R // RT,))),
                     ("fag_ptsems", pltpu.SemaphoreType.DMA((R // RT,))),
                     ("ag_fwd_sems", pltpu.SemaphoreType.DMA((3,))),
-                    ("uag_tsems", pltpu.SemaphoreType.DMA((max(Rc // 8, 1),))),
+                    (
+                        "uag_tsems",
+                        pltpu.SemaphoreType.DMA(
+                            (max(Rc // 8, 1), 4)
+                            if c.pair_ag_relay
+                            else (max(Rc // 8, 1),)
+                        ),
+                    ),
                     ("uag_ptsems", pltpu.SemaphoreType.DMA((max(Rc // 8, 1),))),
                 ]
                 if c.pipe_ag
@@ -454,16 +538,26 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
             ("coll_ssems", pltpu.SemaphoreType.DMA((n_coll_sems,))),
             ("coll_rsems", pltpu.SemaphoreType.DMA((n_coll_sems,))),
         ]
-        if tp > 1 and (c.rows > 64 or c.rows_per_req >= 8):
+        if tp > 1 and (
+            c.rows > 64
+            or c.rows_per_req >= 8
+            or (c.pair_ag >= 1 and c.pair_ag_relay >= 1)
+        ):
             items += [("u_rsems", pltpu.SemaphoreType.DMA((tp,)))]
         if c.tiled_pair_y or c.pair_ag or c.pair_o_rs:
             items += [
                 ("pair_ssems", pltpu.SemaphoreType.DMA((7,))),
                 ("pair_rsems", pltpu.SemaphoreType.DMA((7,))),
             ]
+        if c.pair_ag >= 1 and c.pair_ag_relay >= 2:
+            items += [("pool_per_src_rsems", pltpu.SemaphoreType.DMA((tp,)))]
     if c.fold_f or c.fold_o:
         items += [
-            ("fold_v", vmem((8, H), f32)),
+            *(
+                [("fold_v", vmem((tp, 1, Hl), f32))]
+                if _alias_trim_small_scratch(c)
+                else [("fold_v", vmem((8, H), f32))]
+            ),
             # tile_loops: the fold passes' per-row scales (s, r_inv)
             *(
                 [("fold_stage", vmem((R, 2 * LANE), f32))]

@@ -29,6 +29,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TS_AUX,
     _TS_OUT,
     _TS_ROPE,
+    _alias_btile_lhs,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.trace import (
     _scope,
@@ -61,6 +62,7 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
     hag_sent = k.hag_sent
     kind_layers = k.kind_layers
     layer_ex = k.layer_ex
+    lhs_3d = k.lhs_3d
     me = k.me
     moe_tiled = k.moe_tiled
     mv_tiled = k.mv_tiled
@@ -143,17 +145,24 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
                     for d in range(c.tp):
                         cs = pl.ds(d * Hl, Hl)
                         w_d = smr[SMALL["pre_attn_w"] : SMALL["pre_attn_w"] + 1, cs]
-                        S["lhs"][rs, cs] = (S["h_stream"][rs, cs] * w_d * inv_q).astype(
-                            bf16
-                        )
+                        out_d = (S["h_stream"][rs, cs] * w_d * inv_q).astype(bf16)
+                        if lhs_3d:
+                            S["lhs"][d, rs] = out_d
+                        else:
+                            S["lhs"][rs, cs] = out_d
 
                 vpads_tiles(_tile)
             else:
 
                 def _tile(rs, t):
-                    S["lhs"][rs] = _rms(
-                        S["h_stream"][rs], c.rms_eps, row("pre_attn_w")
-                    ).astype(bf16)
+                    out = _rms(S["h_stream"][rs], c.rms_eps, row("pre_attn_w")).astype(
+                        bf16
+                    )
+                    if lhs_3d:
+                        for d in range(c.tp):
+                            S["lhs"][d, rs] = out[:, d * Hl : (d + 1) * Hl]
+                    else:
+                        S["lhs"][rs] = out
 
                 vpads_tiles(_tile)
         else:
@@ -236,9 +245,11 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
                     for d in range(c.tp):
                         cs = pl.ds(d * Hl, Hl)
                         w_d = smr[SMALL["pre_ffn_w"] : SMALL["pre_ffn_w"] + 1, cs]
-                        S["lhs"][rs, cs] = (S["h_stream"][rs, cs] * w_d * inv_q).astype(
-                            bf16
-                        )
+                        out_d = (S["h_stream"][rs, cs] * w_d * inv_q).astype(bf16)
+                        if lhs_3d:
+                            S["lhs"][d, rs] = out_d
+                        else:
+                            S["lhs"][rs, cs] = out_d
 
             else:
 
@@ -252,7 +263,12 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
                         gathered_tile(S["pad_o_ag"].at[:, rs], hl=True), c.post_eps
                     ).astype(bf16).astype(f32)
                     S["h_stream"][rs] = s
-                    S["lhs"][rs] = _rms(s, c.rms_eps, row("pre_ffn_w")).astype(bf16)
+                    out = _rms(s, c.rms_eps, row("pre_ffn_w")).astype(bf16)
+                    if lhs_3d:
+                        for d in range(c.tp):
+                            S["lhs"][d, rs] = out[:, d * Hl : (d + 1) * Hl]
+                    else:
+                        S["lhs"][rs] = out
 
             vpads_tiles(_tile)
             if c.pipe_ag:  # o_send (and what borrows it) is reused after this
@@ -404,6 +420,7 @@ def tiled_main(
 ):
     # rotary rows for every row's position, 8 rows per round of DMAs
     H = k.H
+    Hl = k.Hl
     L = k.L
     R = k.R
     RT = k.RT
@@ -415,9 +432,11 @@ def tiled_main(
     dma = k.dma
     emb_ref = k.emb_ref
     f32 = k.f32
+    for_tiles = k.for_tiles
     hd = k.hd
     hid_out = k.hid_out
     layer_tiled = k.layer_tiled
+    lhs_3d = k.lhs_3d
     ncap = k.ncap
     pos_ref = k.pos_ref
     roll_hi = k.roll_hi
@@ -457,14 +476,36 @@ def tiled_main(
 
     # embedding: weightless RMS norm of the bf16 rows, kept in bf16 precision
     if c.tiled_vmem_pads:
-        dma(emb_ref, S["lhs"], _TS_AUX)
+        if lhs_3d:
+            for d in range(c.tp):
+                dma(emb_ref.at[:, pl.ds(d * Hl, Hl)], S["lhs"].at[d], _TS_AUX)
 
-        def _tile(rs, t):
-            S["h_stream"][rs] = (
-                _rms(S["lhs"][rs].astype(f32), c.rms_eps).astype(bf16).astype(f32)
-            )
+            def _tile(rs, t):
+                ss = jnp.zeros((RT, LANE), f32)
+                for d in range(c.tp):
+                    x_d = S["lhs"][d, rs].astype(f32)
+                    for kk in range(Hl // LANE):
+                        tk = x_d[:, kk * LANE : (kk + 1) * LANE]
+                        ss = ss + tk * tk
+                inv = jax.lax.rsqrt(
+                    jnp.sum(ss, axis=1, keepdims=True) * jnp.float32(1.0 / H)
+                    + c.rms_eps
+                )
+                for d in range(c.tp):
+                    S["h_stream"][rs, pl.ds(d * Hl, Hl)] = (
+                        (S["lhs"][d, rs].astype(f32) * inv).astype(bf16).astype(f32)
+                    )
 
-        vpads_tiles(_tile)
+            vpads_tiles(_tile)
+        else:
+            dma(emb_ref, S["lhs"], _TS_AUX)
+
+            def _tile(rs, t):
+                S["h_stream"][rs] = (
+                    _rms(S["lhs"][rs].astype(f32), c.rms_eps).astype(bf16).astype(f32)
+                )
+
+            vpads_tiles(_tile)
     else:
 
         def emb_tile(rows, t, v):
@@ -508,21 +549,40 @@ def tiled_main(
 
     # final norm on the bf16-cast stream, as the native path
     if c.tiled_vmem_pads:
-        if ncap == 0:
+        alias_bt = _alias_btile_lhs(c)
+        if ncap == 0 and not alias_bt:
             S["btile"][...] = jnp.zeros((RT, H), bf16)
+        if ncap == 0 and alias_bt:
+            z_tile = jnp.zeros((RT, LANE), bf16)
+            if lhs_3d:
+                S["lhs"][0, pl.ds(0, RT), pl.ds(0, LANE)] = z_tile
+                z_ref = S["lhs"].at[0, pl.ds(0, RT), pl.ds(0, LANE)]
+            else:
+                S["lhs"][pl.ds(0, RT), pl.ds(0, LANE)] = z_tile
+                z_ref = S["lhs"].at[pl.ds(0, RT), pl.ds(0, LANE)]
+            for_tiles(lambda rs, t: dma(z_ref, aux_out.at[rs], _TS_AUX))
 
         def _tile(rs, t):
-            if ncap == 0:
+            if ncap == 0 and not alias_bt:
                 dma(S["btile"].at[:, pl.ds(0, LANE)], aux_out.at[rs], _TS_AUX)
             hidden = _rms(
                 S["h_stream"][rs].astype(bf16).astype(f32),
                 c.rms_eps,
                 S["final_norm"][0:1, :],
             )
-            S["lhs"][rs] = jnp.where(tile_live(t), hidden, 0.0).astype(bf16)
+            out_t = jnp.where(tile_live(t), hidden, 0.0).astype(bf16)
+            if lhs_3d:
+                for d in range(c.tp):
+                    S["lhs"][d, rs] = out_t[:, d * Hl : (d + 1) * Hl]
+            else:
+                S["lhs"][rs] = out_t
 
         vpads_tiles(_tile)
-        dma(S["lhs"], hid_out, _TS_OUT)
+        if lhs_3d:
+            for d in range(c.tp):
+                dma(S["lhs"].at[d], hid_out.at[:, pl.ds(d * Hl, Hl)], _TS_OUT)
+        else:
+            dma(S["lhs"], hid_out, _TS_OUT)
     else:
 
         def final_tile(rows, t, v):

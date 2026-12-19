@@ -896,8 +896,12 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_DEV_BASE_STEP_MAX_ROWS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_Y_QUANT = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_PAIR_AG = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_PAIR_AG_RELAY = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_ALIAS_U_PADU = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_PAIR_O_RS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_Y_SEND_GROUP_END = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_EX_PAIR16 = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_RING4 = EnvInt(None)
     # Expert loop knobs; unset = ops._q4_tuned (on for q4 decode/tp) else off / the base plan.
     SGLANG_TPU_MUSE_MK_DEV_EX_PAIR = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD = EnvInt(None)

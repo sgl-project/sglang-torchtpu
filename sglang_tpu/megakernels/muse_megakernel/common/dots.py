@@ -273,16 +273,17 @@ def _fp4_qblock_ffn_staged(
     block: int,
     compute_amax: bool = False,
     gather_x_fn=None,
+    g_tmp_ref=None,
 ) -> jax.Array | None:
     """Spill-free QBLOCK FP4 FFN for busy arms (``nrows >= 16``, multiple of 16) using dead VMEM.
 
     Args:
-        lhs_stage: VMEM ref of shape ``[>= nrows, >= He]`` (bf16). When ``gather_x_fn`` is
-            None, rows ``[0, nrows)`` must already hold the gathered bf16 expert inputs ``x``.
-            When ``gather_x_fn`` is given, ``c0 == 0`` populates ``lhs_stage`` on the fly as
-            each K-block is gathered. On exit, rows ``[0, nrows)`` hold the rounded bf16
-            expert outputs ``y``. When ``nrows > 32`` and ``lhs_stage.shape[1] >= He + Il``,
-            columns ``[He, He + Il)`` stage intermediate ``h`` to keep peak vregs below 64.
+        lhs_stage: Either a single bf16 VMEM ref of shape ``[>= nrows, >= He]`` or a 3-tuple
+            ``(lo_ref, hi_ref, h_ref)`` where ``lo_ref``/``hi_ref`` hold the two ``He // 2``
+            column halves of ``x`` (and receive ``y`` on exit) and ``h_ref`` stages ``[nrows, Il]``
+            intermediate activations. When ``gather_x_fn`` is None, rows ``[0, nrows)`` must
+            already hold the gathered bf16 expert inputs ``x``. When ``gather_x_fn`` is given,
+            ``c0 == 0`` populates ``lhs_stage`` on the fly as each K-block is gathered.
         w13, s13: Expert gate/up packed NVFP4 words ``[He // 8, 2 * Il]`` and block scales.
         w2, s2: Expert down packed NVFP4 words ``[Il // 8, He]`` and block scales.
         nrows: Static number of rows in this arm (multiple of 16, ``>= 16``).
@@ -294,11 +295,115 @@ def _fp4_qblock_ffn_staged(
             vregs so downstream ``_pack_int8_scaled`` skips rescanning ``y``.
         gather_x_fn: Optional callback ``(kk, block) -> jax.Array | None`` called on the
             first ``c0 == 0`` K-sweep.
+        g_tmp_ref: Optional scratch f32 VMEM ref ``[nrows, block]`` used by the ``nrows > 32``
+            rolled path to spill ``silu(gate)`` between the gate and up sweeps so peak
+            accumulator live vregs stay <= 56 (avoiding VREG spills while keeping full
+            ``block``-wide 256-col TPU7x MXU utilization and 1.0x weight reads).
 
     Returns:
         ``[nrows, LANE]`` f32 per-lane abs-max when ``compute_amax`` is True, else None.
     """
-    stage_h = nrows > 32 and lhs_stage.shape[1] >= He + Il
+    half = He // 2
+    if isinstance(lhs_stage, tuple):
+        lo_ref, hi_ref, h_ref = lhs_stage
+    else:
+        lo_ref = lhs_stage.at[pl.ds(0, nrows), pl.ds(0, half)]
+        hi_ref = lhs_stage.at[pl.ds(0, nrows), pl.ds(half, half)]
+        h_ref = (
+            lhs_stage.at[pl.ds(0, nrows), pl.ds(He, Il)]
+            if lhs_stage.shape[1] >= He + Il
+            else None
+        )
+    stage_h = nrows > 32 and h_ref is not None
+    n_kb = Il // block
+
+    # For large busy arms (nrows > 32, e.g. ex_f64), flat-unrolling W13 + W2 across
+    # all columns blows the 64-vreg TPU7x file (~22% VSTORE:SPILL), while narrowing
+    # MXU tiles to 128 cols doubles vmatmul count on the 256-wide MXU. Keeping full
+    # block-wide (256-col) MXU dots inside rolled loops and separating gate vs up
+    # accumulators via g_tmp_ref (64 KiB) retains 1.0x weight reads and 1.0x MXU ops
+    # while holding peak vregs below 56 (<1% spills).
+    if (
+        stage_h
+        and gather_x_fn is None
+        and g_tmp_ref is not None
+        and Il % block == 0
+        and half % block == 0
+        and block % LANE == 0
+        and half % (4 * block) == 0
+    ):
+        half_blocks = half // block
+        bw = block // FP4_PACK
+
+        def _w13_col_step(ci, carry_):
+            c0 = pl.multiple_of(ci * block, block)
+            g = None
+            for h_idx, x_half_ref in enumerate((lo_ref, hi_ref)):
+                for bi in range(half_blocks):
+                    g_idx = h_idx * half_blocks + bi
+                    xb = x_half_ref[pl.ds(0, nrows), pl.ds(bi * block, block)]
+                    wg = pltpu.bitcast(
+                        w13[pl.ds(g_idx * bw, bw), pl.ds(c0, block)],
+                        jnp.float4_e2m1fn,
+                    ).astype(jnp.float8_e4m3fn)
+                    sg = _load_qblock_scale(s13, g_idx, c0, block)
+                    pg = jnp.dot(xb, wg, preferred_element_type=jnp.float32) * sg
+                    g = pg if g is None else g + pg
+            g_tmp_ref[...] = g * jax.nn.sigmoid(g)
+            u = None
+            for h_idx, x_half_ref in enumerate((lo_ref, hi_ref)):
+                for bi in range(half_blocks):
+                    g_idx = h_idx * half_blocks + bi
+                    xb = x_half_ref[pl.ds(0, nrows), pl.ds(bi * block, block)]
+                    wu = pltpu.bitcast(
+                        w13[pl.ds(g_idx * bw, bw), pl.ds(Il + c0, block)],
+                        jnp.float4_e2m1fn,
+                    ).astype(jnp.float8_e4m3fn)
+                    su = _load_qblock_scale(s13, g_idx, Il + c0, block)
+                    pu = jnp.dot(xb, wu, preferred_element_type=jnp.float32) * su
+                    u = pu if u is None else u + pu
+            h_ref[pl.ds(0, nrows), pl.ds(c0, block)] = (g_tmp_ref[...] * u).astype(
+                jnp.bfloat16
+            )
+            return carry_
+
+        jax.lax.fori_loop(0, Il // block, _w13_col_step, 0)
+
+        amax = jnp.zeros((nrows, LANE), jnp.float32) if compute_amax else None
+        strip_tiles = 4
+        strip_w = strip_tiles * block
+        n_strips_half = half // strip_w
+        for h_idx, y_half_ref in enumerate((lo_ref, hi_ref)):
+            n_base = h_idx * half
+
+            def _w2_strip_step(si, am_acc, y_half_ref=y_half_ref, n_base=n_base):
+                hs_loc = [
+                    h_ref[pl.ds(0, nrows), pl.ds(kb * block, block)]
+                    for kb in range(n_kb)
+                ]
+                s_off = pl.multiple_of(si * strip_w, block)
+                for ti in range(strip_tiles):
+                    c_off = pl.multiple_of(s_off + ti * block, block)
+                    n0 = pl.multiple_of(n_base + c_off, block)
+                    acc = None
+                    for kb in range(n_kb):
+                        p = qblock_dot(
+                            hs_loc[kb], w2, s2, kb * block, block, n0, block, block
+                        )
+                        acc = p if acc is None else acc + p
+                    yb = acc.astype(jnp.bfloat16)
+                    y_half_ref[pl.ds(0, nrows), pl.ds(c_off, block)] = yb
+                    if compute_amax:
+                        for k in range(0, block, LANE):
+                            a = jnp.abs(yb[:, k : k + LANE]).astype(jnp.float32)
+                            am_acc = jnp.maximum(am_acc, a)
+                return am_acc
+
+            if compute_amax:
+                amax = jax.lax.fori_loop(0, n_strips_half, _w2_strip_step, amax)
+            else:
+                jax.lax.fori_loop(0, n_strips_half, _w2_strip_step, 0)
+        return amax
     hs = []
     for c0 in range(0, Il, block):
         g = u = None
@@ -309,7 +414,10 @@ def _fp4_qblock_ffn_staged(
                 else None
             )
             if xb is None:
-                xb = lhs_stage[pl.ds(0, nrows), pl.ds(kk, block)]
+                if kk < half:
+                    xb = lo_ref[pl.ds(0, nrows), pl.ds(kk, block)]
+                else:
+                    xb = hi_ref[pl.ds(0, nrows), pl.ds(kk - half, block)]
             wg = pltpu.bitcast(
                 w13[pl.ds(kk // FP4_PACK, block // FP4_PACK), pl.ds(c0, block)],
                 jnp.float4_e2m1fn,
@@ -326,18 +434,20 @@ def _fp4_qblock_ffn_staged(
             u = pu if u is None else u + pu
         hb = (g * jax.nn.sigmoid(g) * u).astype(jnp.bfloat16)
         if stage_h:
-            lhs_stage[pl.ds(0, nrows), pl.ds(He + c0, block)] = hb
+            h_ref[pl.ds(0, nrows), pl.ds(c0, block)] = hb
         else:
             hs.append(hb)
 
     tn = min(He, QBLOCK_TN if nrows <= 32 else QBLOCK_TN // 2)
-    n_kb = Il // block
     amax = None
 
     def _emit_strip(n0, width, acc):
         nonlocal amax
         yb = acc.astype(jnp.bfloat16)
-        lhs_stage[pl.ds(0, nrows), pl.ds(n0, width)] = yb
+        if n0 < half:
+            lo_ref[pl.ds(0, nrows), pl.ds(n0, width)] = yb
+        else:
+            hi_ref[pl.ds(0, nrows), pl.ds(n0 - half, width)] = yb
         if compute_amax:
             for k in range(0, width, LANE):
                 a = jnp.abs(yb[:, k : k + LANE]).astype(jnp.float32)
@@ -365,11 +475,7 @@ def _fp4_qblock_ffn_staged(
     for n0 in range(lead_n, He, tn):
         acc = None
         for kb in range(n_kb):
-            h = (
-                lhs_stage[pl.ds(0, nrows), pl.ds(He + kb * block, block)]
-                if stage_h
-                else hs[kb]
-            )
+            h = h_ref[pl.ds(0, nrows), pl.ds(kb * block, block)] if stage_h else hs[kb]
             p = qblock_dot(h, w2, s2, kb * block, block, n0, tn, block)
             acc = p if acc is None else acc + p
         _emit_strip(n0, tn, acc)
@@ -447,9 +553,20 @@ def _fp4_dot(
         if post_scale is not None:
             acc = acc * post_scale
         if out_stage_ref is not None:
-            out_stage_ref[:, pl.ds(n0, tn)] = (
-                acc if out_stage_ref.dtype == jnp.float32 else acc.astype(jnp.bfloat16)
-            )
+            if isinstance(out_stage_ref, tuple):
+                lo_out, hi_out = out_stage_ref
+                half_n = N // 2
+                val = acc if lo_out.dtype == jnp.float32 else acc.astype(jnp.bfloat16)
+                if n0 < half_n:
+                    lo_out[:, pl.ds(n0, tn)] = val
+                else:
+                    hi_out[:, pl.ds(n0 - half_n, tn)] = val
+            else:
+                out_stage_ref[:, pl.ds(n0, tn)] = (
+                    acc
+                    if out_stage_ref.dtype == jnp.float32
+                    else acc.astype(jnp.bfloat16)
+                )
         else:
             cols.append(acc)
     if out_stage_ref is not None:
@@ -597,7 +714,15 @@ def _fp8_dot(
         else (
             x.shape[0]
             if x is not None
-            else (out_stage_ref.shape[0] if out_stage_ref is not None else 0)
+            else (
+                (
+                    out_stage_ref[0].shape[0]
+                    if isinstance(out_stage_ref, tuple)
+                    else out_stage_ref.shape[0]
+                )
+                if out_stage_ref is not None
+                else 0
+            )
         )
     )
     can_fp8_m = m_rows >= 32 and m_rows % 32 == 0
@@ -638,9 +763,20 @@ def _fp8_dot(
             row_mul = post_scale if row_mul is None else row_mul * post_scale
         acc = acc * (row_mul * sc_sub) if row_mul is not None else acc * sc_sub
         if out_stage_ref is not None:
-            out_stage_ref[:, pl.ds(n0, tn)] = (
-                acc if out_stage_ref.dtype == jnp.float32 else acc.astype(jnp.bfloat16)
-            )
+            if isinstance(out_stage_ref, tuple):
+                lo_out, hi_out = out_stage_ref
+                half_n = N // 2
+                val = acc if lo_out.dtype == jnp.float32 else acc.astype(jnp.bfloat16)
+                if n0 < half_n:
+                    lo_out[:, pl.ds(n0, tn)] = val
+                else:
+                    hi_out[:, pl.ds(n0 - half_n, tn)] = val
+            else:
+                out_stage_ref[:, pl.ds(n0, tn)] = (
+                    acc
+                    if out_stage_ref.dtype == jnp.float32
+                    else acc.astype(jnp.bfloat16)
+                )
         else:
             cols.append(acc)
     if out_stage_ref is not None:

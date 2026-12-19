@@ -58,6 +58,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.moe_mode import (
     MoeMode,
     resolve_moe_mode,
 )
+from sglang_tpu.megakernels.muse_megakernel.common.packing import coll_fp8_mode
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     compact_buckets,
     expert_units,
@@ -806,11 +807,28 @@ class MuseMegakernel(torch.nn.Module):
             attn_opt=attn_opt,
             # Served QBLOCK TP8 SAL steps: generalize VMEM-Y2 + folds + unpaired Y sends
             # across all q and batch sizes (use_vmem_acc1 eliminates fold spills).
-            tiled_vmem_y=2 if (opt and tiled) else 0,
+            # Non-QBLOCK steps past 96 rows keep VMEM-Y1 so 128-row LLO temporaries fit.
+            tiled_vmem_y=2
+            if (
+                opt
+                and tiled
+                and (rows <= 96 or bool(tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get()))
+            )
+            else (1 if (opt and tiled) else 0),
             tiled_o_rot=opt and tiled,
             tiled_fold=opt and tiled and fold_env,
             pair_ag=dev_int(
                 tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_AG, 1 if (opt and tiled) else 0
+            ),
+            pair_ag_relay=dev_int(
+                tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_AG_RELAY,
+                2 if (opt and tiled and self.moe_mode != "ep" and rows >= 256) else 0,
+            ),
+            alias_u_padu=bool(
+                dev_int(
+                    tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ALIAS_U_PADU,
+                    int(opt and tiled and self.moe_mode != "ep"),
+                )
             ),
             # Unpaired VMEM-Y sends overlap behind expert groups and avoid a second int8
             # requantization across all QBLOCK tiled shapes.
@@ -944,6 +962,10 @@ class MuseMegakernel(torch.nn.Module):
             ex_pair_odd=tiled
             and use_ex_pair
             and bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD, 1)),
+            ex_pair16=tiled
+            and use_ex_pair
+            and rows >= 256
+            and bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR16, 1)),
         )
         # TP QBLOCK with stacked experts: prefer depth-5 expert ring (two pairs in flight)
         # while keeping the KV ring at depth 3, falling back to depth 3 when VMEM is tight.
@@ -1013,6 +1035,13 @@ class MuseMegakernel(torch.nn.Module):
                 )
                 if cfg.tiled_vmem_y >= 2:
                     if (q4 or qblock_tp) and dev_ex_depth is None:
+                        b_vy2_d5_lg = (
+                            dev_int(
+                                tpu_envs.SGLANG_TPU_MUSE_MK_DEV_TILED_VY2_BUDGET_MIB,
+                                _Q4_TILED_VY2_D5_LARGE_VMEM_BUDGET // 2**20,
+                            )
+                            * 2**20
+                        )
                         plans += [
                             (
                                 c_tl_trim,
@@ -1029,6 +1058,32 @@ class MuseMegakernel(torch.nn.Module):
                                 _Q4_EXPERT_DEPTH,
                             ),
                         ]
+                        if dev_int(
+                            tpu_envs.SGLANG_TPU_MUSE_MK_DEV_RING4,
+                            int(
+                                self.moe_mode != "ep"
+                                and coll_fp8_mode() >= 2
+                                and rows >= 256
+                            ),
+                        ):
+                            plans.append(
+                                (
+                                    c_tl_trim,
+                                    _Q4_TILED_VY2_D5_RING4_VMEM_BUDGET,
+                                    ((3, 4),),
+                                    False,
+                                    _Q4_EXPERT_DEPTH,
+                                )
+                            )
+                        plans.append(
+                            (
+                                c_tl_trim,
+                                b_vy2_d5_lg,
+                                ((3, 4),),
+                                False,
+                                _Q4_EXPERT_DEPTH,
+                            )
+                        )
                     plans.append(
                         (
                             c_tl_trim,
@@ -1202,6 +1257,12 @@ class MuseMegakernel(torch.nn.Module):
                         continue
                 cand_depth = ex_depth or depth
                 kv_d = min(depth, cand_depth, 3) if (ex_depth or cand_depth > 3) else 0
+                cand_p16 = (
+                    False
+                    if tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EX_PAIR16.get() is None
+                    and cand_depth + 1 < 6
+                    else base_cfg.ex_pair16
+                )
                 cand = msgspec.structs.replace(
                     base_cfg,
                     expert_depth=cand_depth,
@@ -1216,8 +1277,21 @@ class MuseMegakernel(torch.nn.Module):
                         if dev_ex_pair is None and cand_depth + 1 < 6
                         else base_cfg.ex_pair_odd
                     ),
+                    ex_pair16=cand_p16,
                 )
-                slots = fit_ring_slots(cand, cap=cap)
+                allow_nd = bool(
+                    dev_int(
+                        tpu_envs.SGLANG_TPU_MUSE_MK_DEV_RING4,
+                        int(
+                            self.moe_mode != "ep"
+                            and coll_fp8_mode() >= 2
+                            and rows >= 256
+                        ),
+                    )
+                    and cap == 4
+                    and budget == _Q4_TILED_VY2_D5_RING4_VMEM_BUDGET
+                )
+                slots = fit_ring_slots(cand, cap=cap, allow_non_divisor=allow_nd)
                 if (
                     tiled
                     and base_cfg.tiled_vmem_y >= 1
@@ -1603,6 +1677,12 @@ _OPT_BASE_VMEM_BUDGET = 50 * 2**20
 _Q4_EXPERT_DEPTH = 5
 _Q4_OPT_BASE_VMEM_BUDGET = 52 * 2**20
 _Q4_TILED_VY2_VMEM_BUDGET = 56 * 2**20
+# 256-row QBLOCK VMEM-Y2 + depth-5 + ex_pair=1 with lhs aliased onto w13[4:6]
+# declares 59.24 MiB (3-slot ring) or 60.24 MiB (4-slot ring under int8 collectives,
+# where int8 pad_u shrinks by 0.88 MiB), leaving >=2.76 MiB for tile_loops LLO
+# temporaries under the 63 MiB scoped VMEM limit.
+_Q4_TILED_VY2_D5_LARGE_VMEM_BUDGET = 60 * 2**20
+_Q4_TILED_VY2_D5_RING4_VMEM_BUDGET = 61 * 2**20
 _Q4_TUNED_ROWS = (16, 32, 64)
 # 32 rows of 8 at that budget needed 60.25 MiB with temporaries; scoped VMEM may go to the
 # 62 MiB v7x limit, so the aliased plan takes it rather than a smaller ring.

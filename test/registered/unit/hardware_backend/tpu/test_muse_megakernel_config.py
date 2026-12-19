@@ -170,12 +170,10 @@ class TestMuseMegakernelConfig(CustomTestCase):
                     self.assertEqual(
                         cfg.kv_ring_fp8, cfg.rows <= ops._KV_RING_FP8_MAX_ROWS
                     )
-                    if cfg.rows < 128:
-                        self.assertTrue(cfg.fold_f and cfg.fold_o)
-                    else:
-                        # 48 MiB budget at 128 rows: a 3-slot ring, no stream depth for folds.
-                        self.assertEqual((cfg.expert_depth, cfg.ring_slots), (3, 3))
-                        self.assertFalse(cfg.fold_f or cfg.fold_o)
+                    self.assertTrue(cfg.fold_f and cfg.fold_o)
+                    if cfg.rows >= 128:
+                        # 48 MiB budget at 128 rows: INT8 collectives + scratch aliasing fit a 5-slot ring and folds.
+                        self.assertEqual((cfg.expert_depth, cfg.ring_slots), (3, 5))
                     if cfg.fold_f or cfg.fold_o:
                         self.assertTrue(fold_fits(cfg))
                     self.assertEqual(cfg.sal_fp8_dot, 0)  # env default; recipes set 2
@@ -418,22 +416,27 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
         self.assertEqual(cfg.vmem_limit_bytes, ops._Q4_OPT_ALIASED_VMEM_LIMIT)
 
     def test_q4_preconditions_fall_back_cleanly(self):
-        # EXPERT_GROUP=0 (62 expert units > _ARMS5_MAX_UNITS): falls back to the full base
-        # plan (no hybrid depth-5 ring / unpaired y / fp8 QK without paired arms).
-        for n_req in (4, 8, 16):
+        # EXPERT_GROUP=0 (62 expert units > _ARMS5_MAX_UNITS): falls back to unpaired
+        # experts and depth<=3 ring (no fp8 QK / attn_tail without _q4_tuned or SAL_FP8_DOT).
+        for n_req in (4, 8, 16, 32):
             with self.subTest(case="expert_group_0", n_req=n_req):
                 cfg = _q4_config(q=4, n_req=n_req, expert_group=0)
-                self._assert_base(cfg)
+                self._assert_unpaired_base(cfg)
+                self.assertTrue(cfg.y_send_group_end)
                 if cfg.row_tile:
-                    self.assertEqual(cfg.tiled_pair_y, 1)
-        # Fused KV pool: falls back to the full base plan (attn_tail needs SAL pipelined_opt).
+                    self.assertEqual(cfg.tiled_pair_y, 0 if cfg.rows <= 64 else 2)
+        # Fused KV pool and tp=4 disable SAL-only attn_fp8_qk / attn_tail while keeping
+        # QBLOCK TP stacked expert pairing.
         for n_req in (4, 8, 16):
             with self.subTest(case="fused_kv", n_req=n_req):
                 cfg = _q4_config(q=4, n_req=n_req, kv_sal=False)
-                self._assert_base(cfg)
-        # tp=4 -> q_heads=32, M = q_heads * q = 128 > 64: falls back to the full base plan.
+                self.assertTrue(cfg.ex_pair)
+                self.assertFalse(cfg.attn_fp8_qk)
+                self.assertFalse(cfg.attn_tail)
         cfg_tp4 = _q4_config(q=4, n_req=4, tp=4)
-        self._assert_base(cfg_tp4)
+        self.assertTrue(cfg_tp4.ex_pair)
+        self.assertFalse(cfg_tp4.attn_fp8_qk)
+        self.assertFalse(cfg_tp4.attn_tail)
 
     def test_validate_enforces_ex_pair_and_attn_tail_preconditions(self):
         cfg_b8 = _q4_config(q=4, n_req=8)
@@ -490,20 +493,35 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
                 self.assertEqual(w13.shape[0], plan.slots("fp8"))
                 self.assertEqual(w2.shape[0], plan.slots("fp8"))
 
-    def test_other_shapes_keep_the_base_plan(self):
-        shapes = [(1, 4), (1, 16), (8, 4), (8, 16), (4, 6), (4, 32)]
+    def test_other_shapes_generalize_qblock_tp_and_fall_back_without_qblock(self):
+        shapes = [(1, 4), (1, 16), (8, 4), (8, 16), (4, 6), (4, 32), (8, 32)]
         for q, n_req in shapes:
             cfg = _q4_config(q=q, n_req=n_req)
             with self.subTest(q=q, n_req=n_req, rows=cfg.rows):
-                self._assert_base(cfg)
-        self._assert_base(_q4_config(q=4, n_req=8, moe_mode="ep"))
+                self.assertTrue(cfg.ex_pair)
+                self.assertEqual(cfg.ex_pair_odd, bool(cfg.row_tile))
+                self.assertEqual(cfg.ex_pair16, bool(cfg.row_tile and cfg.rows >= 256))
+                self.assertTrue(cfg.y_send_group_end)
+                self.assertEqual(cfg.expert_depth, ops._Q4_EXPERT_DEPTH)
+                self.assertEqual(cfg.kv_ring_depth, 3)
+                self.assertEqual(cfg.alias_u_padu, bool(cfg.row_tile))
+                self.assertEqual(
+                    cfg.pair_ag_relay, 2 if (cfg.row_tile and cfg.rows >= 256) else 0
+                )
+                if (q, n_req) == (8, 32):
+                    self.assertEqual(cfg.ring_slots, 4)
+        ep_cfg = _q4_config(q=4, n_req=8, moe_mode="ep")
+        self._assert_unpaired_base(ep_cfg)
+        self.assertFalse(ep_cfg.y_send_group_end)
         with tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(0):
-            self._assert_base(_q4_config(q=4, n_req=8))
+            no_qb = _q4_config(q=4, n_req=8)
+            self._assert_unpaired_base(no_qb)
+            self.assertTrue(no_qb.y_send_group_end)
 
-    def _assert_base(self, cfg: MKConfig):
+    def _assert_unpaired_base(self, cfg: MKConfig):
         self.assertFalse(cfg.ex_pair)
         self.assertFalse(cfg.ex_pair_odd)
-        self.assertFalse(cfg.y_send_group_end)
+        self.assertFalse(cfg.ex_pair16)
         self.assertEqual(cfg.kv_ring_depth, 0)
         self.assertIn(cfg.expert_depth, (1, 3))
         self.assertFalse(cfg.attn_fp8_qk)
