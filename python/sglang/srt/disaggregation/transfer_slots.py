@@ -3,67 +3,178 @@
 from __future__ import annotations
 
 import os
-from typing import Iterable, Optional
+from collections import OrderedDict
+from typing import Iterable, List, Optional, Sequence
 
-# A transfer of at most this many tokens is short unless the environment says otherwise:
-# two 8,192-token prefill passes.
+# A request the prefill computes at most this many tokens for is a short transfer
+# unless the environment says otherwise: two 8,192-token prefill passes.
 DEFAULT_SHORT_TRANSFER_TOKENS = 16384
+
+# Prompts remembered as served, in tokens, unless the environment says otherwise.
+# Several times what a prefill's device and host caches hold: a record that is too
+# short calls a turn the prefill has cached a long transfer, and one that outlives
+# the prefill's cache only lets a recomputed prompt into a short slot.
+DEFAULT_SERVED_PREFIX_TOKENS = 1 << 26
+
+# A served prefix is known to a whole block: this fraction of the short bound, so
+# the rounding stays small against the bound it is compared with.
+_BLOCKS_PER_SHORT_TRANSFER = 8
 
 
 class TransferSlots:
     """Limit on a decode's requests in transfer, counted per kind of transfer.
 
     A request holds its slot from pre-allocation until its KV has arrived, which
-    includes its whole prefill. A short transfer (a turn whose prefix this decode
-    already holds, or a short prompt) needs a prefill pass or two. A long one
+    includes its whole prefill. A short transfer (a turn of a conversation the
+    prefill has cached, or a short prompt) needs a prefill pass or two. A long one
     needs a pass per chunk and waits behind the other long prompts. Counted
     together, a burst of long uncached prompts takes every slot and the short
     transfers queue behind it while the decode runs out of requests. So each
-    kind has `limit` slots of its own; 0 means no limit.
+    kind has slots of its own: `limit` short ones and `long_limit` long ones
+    (`limit` again unless given); 0 for `limit` means no limit at all.
+
+    With `kinds` off every request is a long transfer and `limit` is one count.
     """
 
-    def __init__(self, *, limit: int, short_transfer_tokens: int):
+    def __init__(
+        self,
+        *,
+        limit: int,
+        short_transfer_tokens: int,
+        long_limit: Optional[int] = None,
+        kinds: bool = True,
+    ):
         self.limit = max(0, limit)
         self.short_transfer_tokens = max(0, short_transfer_tokens)
+        self.kinds = kinds
+        if not kinds or long_limit is None or long_limit <= 0:
+            long_limit = self.limit
+        self._limits = {True: self.limit, False: long_limit}
         self._taken = {True: 0, False: 0}
 
     @classmethod
-    def from_env(cls) -> "TransferSlots":
+    def from_env(cls, *, kinds: bool = True) -> "TransferSlots":
         return cls(
             limit=_env_int("SGLANG_DECODE_MAX_TRANSFER_REQS", 0),
-            short_transfer_tokens=_env_int(
-                "SGLANG_DECODE_SHORT_TRANSFER_TOKENS", DEFAULT_SHORT_TRANSFER_TOKENS
-            ),
+            long_limit=_env_int("SGLANG_DECODE_MAX_LONG_TRANSFER_REQS", 0),
+            short_transfer_tokens=_short_transfer_tokens_from_env(),
+            kinds=kinds,
         )
 
     @property
     def limited(self) -> bool:
         return self.limit > 0
 
-    def is_short(self, missing_tokens: int) -> bool:
-        """Whether a request is a short transfer, given how many tokens of the
-        prefix it could reuse the decode does not hold."""
-        return missing_tokens <= self.short_transfer_tokens
+    def is_short(self, prefill_tokens: int) -> bool:
+        """Whether a request is a short transfer, given how many tokens the
+        prefill computes before it can send."""
+        return prefill_tokens <= self.short_transfer_tokens
 
     def count(self, in_transfer: Iterable[Optional[bool]]) -> None:
         """Start from the requests already in transfer, each given as its kind
         (True: short). One that was never classified counts as long."""
         self._taken = {True: 0, False: 0}
         for short in in_transfer:
-            self._taken[bool(short)] += 1
+            self.take(short)
 
-    def has_room(self, short: bool) -> bool:
-        return not self.limited or self._taken[bool(short)] < self.limit
+    def has_room(self, short: Optional[bool]) -> bool:
+        kind = self._kind(short)
+        return not self.limited or self._taken[kind] < self._limits[kind]
 
     @property
     def none_left(self) -> bool:
-        return self.limited and not (self.has_room(True) or self.has_room(False))
+        return (
+            self.limited
+            and not self.has_room(False)
+            and not (self.kinds and self.has_room(True))
+        )
 
-    def take(self, short: bool) -> None:
-        self._taken[bool(short)] += 1
+    def take(self, short: Optional[bool]) -> None:
+        self._taken[self._kind(short)] += 1
 
     def taken(self, short: bool) -> int:
-        return self._taken[bool(short)]
+        return self._taken[short]
+
+    def _kind(self, short: Optional[bool]) -> bool:
+        return self.kinds and bool(short)
+
+
+class ServedPrefixes:
+    """How much of a prompt the prefill has most likely computed before.
+
+    A decode does not see the prefill's cache. But every prompt it took a
+    transfer of is one the prefill computed, and keeps while its cache holds it.
+    So the longest prefix a new prompt shares with those is what the prefill
+    need not compute again, whether or not the decode itself still holds it: a
+    decode short of memory evicts the conversations that wait for their next
+    turn, and their turns stay one prefill pass long.
+
+    Prompts are remembered as chained hashes of whole `block_tokens`-token
+    blocks, the most recently used `max_tokens` worth of them.
+    """
+
+    def __init__(self, *, block_tokens: int, max_tokens: int):
+        self.block_tokens = max(1, block_tokens)
+        self._max_blocks = max(1, max_tokens // self.block_tokens)
+        # Chain links of the remembered blocks, least recently used first.
+        self._blocks: "OrderedDict[int, None]" = OrderedDict()
+
+    @classmethod
+    def from_env(cls) -> "ServedPrefixes":
+        return cls(
+            block_tokens=_short_transfer_tokens_from_env()
+            // _BLOCKS_PER_SHORT_TRANSFER,
+            max_tokens=_env_int(
+                "SGLANG_DECODE_SERVED_PREFIX_TOKENS", DEFAULT_SERVED_PREFIX_TOKENS
+            ),
+        )
+
+    def __len__(self) -> int:
+        return len(self._blocks)
+
+    def chain(self, token_ids: Sequence[int]) -> List[int]:
+        """One link per whole block of a prompt, each standing for the prompt up
+        to the end of its block.
+
+        The ranks of an engine classify the same requests and must agree: the
+        hash of a tuple of integers does not depend on the process."""
+        chain: List[int] = []
+        link = 0
+        step = self.block_tokens
+        for end in range(step, len(token_ids) + 1, step):
+            link = hash((link, tuple(token_ids[end - step : end])))
+            chain.append(link)
+        return chain
+
+    def served_tokens(self, chain: Sequence[int]) -> int:
+        """Length of the longest prefix of a prompt, given as its chain, that
+        was served before."""
+        served = 0
+        for link in chain:
+            if link not in self._blocks:
+                break
+            served += 1
+        self._touch(chain[:served])
+        return served * self.block_tokens
+
+    def remember(self, chain: Sequence[int]) -> None:
+        """Record a prompt, given as its chain, as served."""
+        self._touch(chain)
+        while len(self._blocks) > self._max_blocks:
+            self._blocks.popitem(last=False)
+
+    def _touch(self, chain: Sequence[int]) -> None:
+        # Last block first, so a prompt is forgotten from its end: a block is of
+        # no use without the ones before it.
+        for link in reversed(chain):
+            self._blocks[link] = None
+            self._blocks.move_to_end(link)
+
+
+def _short_transfer_tokens_from_env() -> int:
+    return _env_int(
+        "SGLANG_DECODE_SHORT_TRANSFER_TOKENS", DEFAULT_SHORT_TRANSFER_TOKENS
+    )
 
 
 def _env_int(name: str, default: int) -> int:

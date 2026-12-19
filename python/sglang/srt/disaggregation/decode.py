@@ -66,7 +66,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
 )
 from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.transfer_slots import TransferSlots
+from sglang.srt.disaggregation.transfer_slots import ServedPrefixes, TransferSlots
 from sglang.srt.disaggregation.utils import (
     KVClassType,
     MetadataBuffers,
@@ -455,6 +455,8 @@ class DecodeRequest:
     # Kind of transfer under SGLANG_DECODE_MAX_TRANSFER_REQS: True for a short
     # one, False for a long one, None until a preallocation pass has seen it.
     short_transfer: Optional[bool] = None
+    # The prompt as ServedPrefixes knows it, once the kind has been looked up.
+    prompt_chain: Optional[List[int]] = None
     # Queued for transfer but its destination not yet sent to any prefill rank.
     awaiting_publish: bool = False
     # Overlap without the deferred publish: (ready event, send_metadata args,
@@ -538,6 +540,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.gloo_group = parallel.attn_tp_group.cpu_group
         # Destinations published or deferred, but not yet on the transfer queue.
         self._num_published_destinations = 0
+        # Prompts whose transfers this decode took: what the prefill has computed.
+        self._served_prefixes = ServedPrefixes.from_env()
         self.attn_cp_cpu_group = attn_cp_cpu_group
         # A page-index readback on the WAR-fenced schedule stream would wait on the
         # in-flight forward, so publish on the next call, off that stream.
@@ -1247,19 +1251,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # or the strict re-match in checkpoint falls short of the reuse.
         return insert_boundary - tail_start >= self.scheduler.sliding_window_size
 
-    def _reusable_prefix_len(self, req: Req) -> int:
-        """The longest prefix of a request this decode's cache may supply: its
-        whole fill, or under tail preallocation the fill less the longest
-        window's tail, since every window's tail is allocated afresh."""
-        fill_len = pre_alloc_fill_len(req)
-        if not self._uses_swa_tail_prealloc():
-            return fill_len
-        return fill_len - max(self._window_tails(fill_len).values(), default=fill_len)
-
     def _match_prefix_and_lock(self, req: Req) -> DecodePrefixMatch:
         max_prefix_len = None
         if self._uses_swa_tail_prealloc():
-            max_prefix_len = self._reusable_prefix_len(req)
+            fill_len = pre_alloc_fill_len(req)
+            # Every window's tail, the longest included, is allocated afresh.
+            max_prefix_len = fill_len - max(
+                self._window_tails(fill_len).values(), default=fill_len
+            )
         # Match and lock only reusable FULL KV. The entire SWA tail must be
         # freshly allocated, including when the prefix comes from L2/L3.
         result = match_kv_cache(
@@ -1275,32 +1274,40 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req, result, max_prefix_len=max_prefix_len
         )
 
-    def _classifies_transfers_ahead(self) -> bool:
-        """Whether a waiting request's kind of transfer (short or long) is looked
-        up before it has a slot, by matching its prefix and undoing the match.
-        Where that cannot be done safely every request counts as long, and the
-        transfer limit is the single count it would be without kinds:
+    def _counts_transfer_kinds(self) -> bool:
+        """Whether the transfer limit counts short and long transfers apart, which
+        admits a short one past the long ones that wait for a slot. Elsewhere
+        every request is a long transfer and the limit is one count:
 
-        - a match that binds Mamba state cannot be undone here;
-        - under pipeline parallelism only the first stage would match a request
-          it then leaves waiting, and its cache would age apart from the others';
+        - under pipeline parallelism the stages preallocate what they agreed on,
+          and a stage that left an agreed request waiting would part from them;
         - with host receive, requests received into host memory wait in the
           transfer queue for device space, and short transfers admitted past
           them would keep taking that space."""
         return (
-            not self.tree_cache.supports_mamba()
-            and self.pp_size == 1
+            self.pp_size == 1
             and get_disagg().disaggregation_decode_host_receive_threshold == 1
         )
 
-    def _unlock_prealloc_match(
-        self, decode_req: DecodeRequest, prefix_match: Optional[DecodePrefixMatch]
+    def _prefill_tokens(self, decode_req: DecodeRequest) -> int:
+        """Tokens the prefill most likely computes before it can send a request:
+        what it is to fill, less the prefix of its prompt served before."""
+        if decode_req.prompt_chain is None:
+            decode_req.prompt_chain = self._served_prefixes.chain(
+                decode_req.req.origin_input_ids
+            )
+        return pre_alloc_fill_len(
+            decode_req.req
+        ) - self._served_prefixes.served_tokens(decode_req.prompt_chain)
+
+    def _take_transfer_slot(
+        self, slots: TransferSlots, decode_req: DecodeRequest
     ) -> None:
-        """Release the device prefix `_match_prefix_and_lock` locked for a
-        request that stays in the queue this pass."""
-        if prefix_match is not None and prefix_match.l1_prefix_len > 0:
-            self.tree_cache.unlock(decode_req.req.lock)
-            decode_req.req.lock = None
+        """Count a request that was just preallocated against its kind, and
+        record its prompt: the prefill computes it now and keeps it."""
+        slots.take(decode_req.short_transfer)
+        if decode_req.prompt_chain is not None:
+            self._served_prefixes.remember(decode_req.prompt_chain)
 
     def _resolve_prefill_dp_rank(self, req: Req) -> Optional[int]:
         prefill_info = self.kv_manager.prefill_info_table.get(_bootstrap_addr(req))
@@ -1897,15 +1904,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         # SGLANG_DECODE_MAX_TRANSFER_REQS: requests whose KV may be in transfer at
         # once, so in-flight transfers cannot take the pool from the running
-        # batch. Short and long transfers have that many slots each: a long one
+        # batch. Short and long transfers have slots of their own: a long one
         # holds its slot through a prefill of many chunks, and must not keep a
         # turn that needs one pass waiting meanwhile.
-        slots = TransferSlots.from_env()
+        slots = TransferSlots.from_env(kinds=self._counts_transfer_kinds())
         if slots.limited:
             slots.count(
                 r.short_transfer for r in self.transfer_queue.queue.items()
             )
-        classifies_ahead = slots.limited and self._classifies_transfers_ahead()
         # Then, preallocate the remaining requests if possible
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -1921,11 +1927,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if slots.none_left:
                     # Leave the rest waiting on the prefill side.
                     break
-                if not classifies_ahead:
-                    decode_req.short_transfer = False
-                if decode_req.short_transfer is not None and not slots.has_room(
-                    decode_req.short_transfer
-                ):
+                if decode_req.short_transfer is None:
+                    # Decided once: by the time a turn arrives, the one before
+                    # it has been served.
+                    decode_req.short_transfer = slots.kinds and slots.is_short(
+                        self._prefill_tokens(decode_req)
+                    )
+                if not slots.has_room(decode_req.short_transfer):
                     # Its kind's slots are taken; a request of the other kind
                     # further down the queue may still be admitted.
                     continue
@@ -1950,7 +1958,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     break
                 if slots.limited:
                     # Long, as every request is with host receive.
-                    slots.take(decode_req.short_transfer)
+                    self._take_transfer_slot(slots, decode_req)
                 preallocated_reqs.append(decode_req)
                 indices_to_remove.add(i)
                 if self.scheduler.enable_lora:
@@ -1977,7 +1985,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # TODO: add new_token ratio
             fill_len = pre_alloc_fill_len(decode_req.req)
             prefix_match: Optional[DecodePrefixMatch] = None
-            budgets_before_match = (full_allocatable_tokens, window_allocatable_tokens)
             use_decode_radix_cache = (
                 get_disagg().disaggregation_decode_enable_radix_cache
                 and not decode_req.is_rebootstrap
@@ -2029,21 +2036,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 required_alloc_tokens = self._required_alloc_tokens(
                     fill_len=fill_len, prefix_len=0
                 )
-
-            if slots.limited:
-                if classifies_ahead:
-                    # By the prefix this decode could have held and does not:
-                    # the prefill computes about as much before it can send.
-                    decode_req.short_transfer = slots.is_short(
-                        self._reusable_prefix_len(decode_req.req) - total_prefix_len
-                    )
-                if not slots.has_room(decode_req.short_transfer):
-                    self._unlock_prealloc_match(decode_req, prefix_match)
-                    # The budgets above were taken with its prefix locked.
-                    full_allocatable_tokens, window_allocatable_tokens = (
-                        budgets_before_match
-                    )
-                    continue
 
             full_required_for_admission = self._required_admission_tokens(
                 decode_req.req, required_alloc_tokens, prefix_len, retractable_tokens
@@ -2104,7 +2096,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     window_allocatable_tokens=window_allocatable_tokens,
                 )
             if not fits:
-                self._unlock_prealloc_match(decode_req, prefix_match)
+                if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                    self.tree_cache.unlock(decode_req.req.lock)
+                    decode_req.req.lock = None
                 break
 
             # Admission includes evictable pages; allocation needs them physically
@@ -2126,7 +2120,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     decode_req.req.rid,
                 )
                 if reclaim_error is not None:
-                    self._unlock_prealloc_match(decode_req, prefix_match)
+                    if prefix_match is not None and prefix_match.l1_prefix_len > 0:
+                        self.tree_cache.unlock(decode_req.req.lock)
+                        decode_req.req.lock = None
                     # request_retirer.release frees a Mamba COW slot that prefix
                     # matching reserved, with the other failed requests below.
                     logger.error(reclaim_error)
@@ -2235,7 +2231,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 )
             num_device_preallocated += 1
             if slots.limited:
-                slots.take(decode_req.short_transfer)
+                self._take_transfer_slot(slots, decode_req)
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)
             if self.scheduler.enable_lora:
