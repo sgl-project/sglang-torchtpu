@@ -1187,7 +1187,7 @@ def run_fp8_lm_head_argmax_vmem_core(
             cur_sn = (
                 512
                 if (
-                    b_pad == 256
+                    b_pad in (256, 512)
                     and bm_mxu == 256
                     and x_ref.dtype == jnp.bfloat16
                     and tn == 1024

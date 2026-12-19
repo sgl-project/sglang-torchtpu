@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit, TPU7x AOT, and race-checked NaN Interpret 0-ULP tests for PR #10 (`im_outer`, `B<=32 tn=512`, `B=256 cur_sn=512`)."""
+"""Unit, TPU7x AOT, and race-checked NaN Interpret 0-ULP tests for PR #10/#11 (`im_outer`, `B<=32 tn=512`, `B in {256, 512} cur_sn=512`)."""
 
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ class TestMuseW9LmhImOuterSn512(unittest.TestCase):
         )
         jax.clear_caches()
 
-        # 2. Sub-tile width selection: B=256 bf16 tn=1024 -> cur_sn=512; B=256 fp8_act or B=512 keep cur_sn=1024/2048.
+        # 2. Sub-tile width selection: B in (256, 512) bf16 tn=1024 -> cur_sn=512; fp8_act keeps cur_sn=1024.
         def _traced_dot_rhs_widths(b_tok: int, tn_val: int, *, fp8_a: bool = False) -> tuple[int, ...]:
             seen_rhs: list[int] = []
             orig_dot = jnp.dot
@@ -148,14 +148,16 @@ class TestMuseW9LmhImOuterSn512(unittest.TestCase):
         self.assertEqual(_traced_dot_rhs_widths(192, 1024, fp8_a=False), (512,))
         self.assertEqual(_traced_dot_rhs_widths(256, 2048, fp8_a=False), (1024, 2048))
         self.assertEqual(_traced_dot_rhs_widths(256, 1024, fp8_a=True), (1024,))
-        self.assertEqual(_traced_dot_rhs_widths(512, 1024, fp8_a=False), (1024,))
+        self.assertEqual(_traced_dot_rhs_widths(512, 1024, fp8_a=False), (512,))
+        self.assertEqual(_traced_dot_rhs_widths(385, 1024, fp8_a=False), (512,))
+        self.assertEqual(_traced_dot_rhs_widths(512, 1024, fp8_a=True), (1024,))
         jax.clear_caches()
 
         # 3. TPU7x TP=8 & TP=16 AOT zero-spill + IMEM checks across B<=32, B=256, and B=512 im_outer.
         for ws, topo_name, lw in ((8, "tpu7x=2x2x1", 25600), (16, "tpu7x=2x2x2", 12800)):
             topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
             mesh = Mesh(np.array(topo.devices).reshape(ws), ("model",))
-            for b_aot in (16, 32, 192, 256):
+            for b_aot in (16, 32, 192, 256, 512):
                 with jax.set_mesh(mesh):
                     comp = jax.jit(
                         jax.shard_map(
@@ -184,8 +186,9 @@ class TestMuseW9LmhImOuterSn512(unittest.TestCase):
                 ma = comp.memory_analysis()
                 imem = int(getattr(ma, "generated_code_size_in_bytes", -1))
                 temp = int(getattr(ma, "temp_size_in_bytes", -1))
+                imem_cap = 2_600_000 if b_aot == 512 else 2_000_000
                 self.assertGreater(imem, 0)
-                self.assertLess(imem, 2_000_000, f"ws={ws} B={b_aot}: imem={imem}")
+                self.assertLess(imem, imem_cap, f"ws={ws} B={b_aot}: imem={imem}")
                 self.assertEqual(temp, 0, f"ws={ws} B={b_aot}: temp={temp}")
             jax.clear_caches()
         gc.collect()
@@ -243,9 +246,16 @@ class TestMuseW9LmhImOuterSn512(unittest.TestCase):
             redirect_stderr(buf),
             mock.patch.object(pl, "pallas_call", side_effect=_pc_interp),
         ):
-            # 1. Standalone k=1 parity for B=16, 32 (tn=512), B=129, 256 (cur_sn=512 + im_outer)
+            # 1. Standalone k=1 parity for B=16, 32 (tn=512), B=129, 256, 385, 512 (cur_sn=512 + im_outer)
             #    across full (vp=2048) & tail_512 (vp=2560) + added_vocab masks, bit-exact vs tn=512/1024.
-            for b_cur, v_loc, vp in ((16, 2432, 2560), (32, 2432, 2560), (129, 1920, 2048), (256, 2432, 2560)):
+            for b_cur, v_loc, vp in (
+                (16, 2432, 2560),
+                (32, 2432, 2560),
+                (129, 1920, 2048),
+                (256, 2432, 2560),
+                (385, 2432, 2560),
+                (512, 2432, 2560),
+            ):
                 org_pad, v_org, v_glob, valid_g, gid = _build_gid_map(v_loc, vp)
                 x_np = rng.normal(0.0, 0.4, (b_cur, h_dim)).astype(np.float32)
                 w_np = rng.normal(0.0, 0.15, (h_dim, tp * vp)).astype(np.float32)
@@ -322,7 +332,7 @@ class TestMuseW9LmhImOuterSn512(unittest.TestCase):
                 jnp.asarray(np.abs(rng.normal(0.0, 0.1, (1, tp * vp_v))).astype(np.float32) + 0.05),
                 NamedSharding(mesh, P(None, "model")),
             )
-            for b_pad, bm_ov, compact in ((128, 128, True), (128, 64, False), (256, 256, True)):
+            for b_pad, bm_ov, compact in ((128, 128, True), (128, 64, False), (256, 256, True), (512, 256, False)):
                 x_v = jax.device_put(
                     jnp.asarray(rng.normal(0.0, 0.4, (b_pad, h_dim)).astype(np.float32), jnp.bfloat16),
                     NamedSharding(mesh, P()),
