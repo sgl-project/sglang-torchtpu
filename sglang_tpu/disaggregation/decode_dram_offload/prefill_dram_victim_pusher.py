@@ -45,6 +45,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     DramOffloadWorkerContext,
     push_manifest,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.stock_diag import log_stock
 
 logger = logging.getLogger(__name__)
 
@@ -150,6 +151,7 @@ class PrefillDramVictimPusher:
             0,
         )
         self._last_log = [0.0]
+        self._last_stock_log = [0.0]
 
     def note_decode_of(self, req: Any, *, recalled: bool) -> None:
         """Carry the actual decode peer to the request's cache checkpoint.
@@ -196,6 +198,7 @@ class PrefillDramVictimPusher:
         if serving and selection_agreed:
             self._start_push_if_agreed(serving=serving)
         log_offload_stats(self.stats, "push", self._last_log)
+        log_stock(self._cache, self._last_stock_log, held_by=self._held_by)
 
     def _under_host_pressure(self) -> bool:
         host_free = self._cache.cache_controller.mem_pool_host.available_size()
