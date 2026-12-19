@@ -43,6 +43,18 @@ def _scale_rows(sslot, g0, gn, N, blk, n0=0):
 QBLOCK_TN = 512  # output columns per accumulator (up to 32 rows)
 
 
+def _load_qblock_scale(sslot, g: int, n0: int, tn: int) -> jax.Array:
+    """Load block scale row ``g`` across columns ``[n0, n0 + tn)`` as f32 ``[1, tn]``."""
+    if sslot.dtype == jnp.uint32:
+        w = sslot[pl.ds(g // 2, 1), pl.ds(n0, tn)]
+        if g % 2 == 0:
+            return jax.lax.bitcast_convert_type(w << jnp.uint32(16), jnp.float32)
+        return jax.lax.bitcast_convert_type(w & jnp.uint32(0xFFFF0000), jnp.float32)
+    if sslot.ndim == 3:
+        return sslot[g // 8, pl.ds(g % 8, 1), pl.ds(n0, tn)].astype(jnp.float32)
+    return sslot[pl.ds(g, 1), pl.ds(n0, tn)].astype(jnp.float32)
+
+
 def _fp4_qblock_dot(
     x: jax.Array | None,
     wslot,
@@ -77,7 +89,7 @@ def _fp4_qblock_dot(
             else:
                 lhs = xb[:, k0 : k0 + block]
             part = jnp.dot(lhs, w, preferred_element_type=jnp.float32)
-            s = sslot[pl.ds(k0 // block, 1), pl.ds(n0, tn)].astype(jnp.float32)
+            s = _load_qblock_scale(sslot, k0 // block, n0, tn)
             acc = part * s if acc is None else acc + part * s
         if post_scale is not None:
             acc = acc * post_scale
@@ -105,7 +117,7 @@ def qblock_dot(
         part = jnp.dot(
             x[:, kk - k0 : kk - k0 + block], w, preferred_element_type=jnp.float32
         )
-        s = sslot[pl.ds(kk // block, 1), pl.ds(n0, tn)].astype(jnp.float32)
+        s = _load_qblock_scale(sslot, kk // block, n0, tn)
         acc = part * s if acc is None else acc + part * s
     return acc
 
