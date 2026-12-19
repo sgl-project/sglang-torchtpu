@@ -453,6 +453,70 @@ def _append_scaled_rhs_64_chunk(
         )
 
 
+def resolve_flq_exact_fp4_mode(
+    *,
+    size_m: int,
+    tile_k: int,
+    lhs_quant_dtype: jnp.dtype | None,
+    lhs_quant_block_size: int | None,
+    rhs_quant_dtype: jnp.dtype | None,
+    rhs_quant_block_size: int | None,
+    rhs_has_scale: bool,
+    has_prequant_rhs: bool,
+    static_fp8_lhs: bool,
+    has_fp4_lhs: bool = False,
+    fp8_direct_write: bool = False,
+    fp4_acc_mode: int,
+    fast_lhs_quant: int,
+    scoped_w4a8_mode: int,
+    eo_fp8_mode: int,
+    use_dedicated_w2_fp8_cache: bool = False,
+    k256_tiles: bool = False,
+) -> tuple[int, bool]:
+    """Return ``(flq_mode, explicit_killswitch)`` for exact-LHS FP4 32-row LHS quant.
+
+    Enables ``GMM_FLQ_ZERO_RMW=6`` (`quantize_3d_lhs_tile_to_fp8` in GMM1 and
+    zero-spill 32-row 2-pass `quantize_2d_lhs_32row_fp8` in GMM2) by default when
+    ``SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW`` is unset on exact-LHS FP4 prefill.
+    Returns ``(0, True)`` when explicitly killed via ``=0``, and ``(0, False)`` when
+    out of scope or when another explicit mode (e.g. ``=3``) is selected.
+    """
+    eligible = (
+        size_m > 4096
+        and not k256_tiles
+        and fast_lhs_quant >= 1
+        and fp4_acc_mode == 3
+        and scoped_w4a8_mode == 0
+        and eo_fp8_mode == 0
+        and not has_prequant_rhs
+        and not static_fp8_lhs
+        and not has_fp4_lhs
+        and not fp8_direct_write
+        and not use_dedicated_w2_fp8_cache
+        and lhs_quant_dtype is not None
+        and jnp.dtype(lhs_quant_dtype) == jnp.float8_e4m3fn
+        and lhs_quant_block_size == tile_k
+        and rhs_quant_dtype is not None
+        and jnp.dtype(rhs_quant_dtype) == jnp.float4_e2m1fn
+        and rhs_has_scale
+        and rhs_quant_block_size is not None
+        and (tile_k % rhs_quant_block_size == 0)
+    )
+    if not eligible:
+        return 0, False
+    if int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW.get() or 0) > 0:
+        return 0, False
+    if envs.SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_EXACT_FP4.is_set():
+        val = int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_EXACT_FP4.get() or 0)
+        if val not in (0, 6):
+            raise ValueError(
+                "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_EXACT_FP4 must be 0 or 6, "
+                f"got {val}"
+            )
+        return val, (val == 0)
+    return 6, False
+
+
 def inner_kernel(
     # In
     tiled_lhs_ref: jax.Array,
@@ -491,6 +555,7 @@ def inner_kernel(
     w_strip_fp8_ref=None,
     prequant_lhs_ready: bool = False,
     skip_lhs_scale_mul: bool = False,
+    flq_exact_fp4_override: int | None = None,
     w4a8_k_chain_override: int | None = None,
     ep_size: int = 1,
     scoped_exact_fp4_override: int | None = None,
@@ -956,6 +1021,26 @@ def inner_kernel(
             _hoisted_lq_blocks = []
             _hoisted_ls_col = []
             _otf_inv_scale_bf16 = None
+            if flq_exact_fp4_override is not None:
+                _flq_ex_val = int(flq_exact_fp4_override)
+            else:
+                _flq_ex_val, _ = resolve_flq_exact_fp4_mode(
+                    size_m=cfgs.dims.size_m,
+                    tile_k=cfgs.tiles.tile_k,
+                    lhs_quant_dtype=cfgs.lhs_cfgs.quant_dtype,
+                    lhs_quant_block_size=cfgs.lhs_cfgs.quant_block_size,
+                    rhs_quant_dtype=cfgs.rhs_cfgs.quant_dtype,
+                    rhs_quant_block_size=cfgs.rhs_cfgs.quant_block_size,
+                    rhs_has_scale=cfgs.rhs_cfgs.has_scale,
+                    has_prequant_rhs=has_prequant_rhs,
+                    static_fp8_lhs=_skip_lhs_sc,
+                    fp4_acc_mode=fp4_acc_mode,
+                    fast_lhs_quant=fast_lhs_quant,
+                    scoped_w4a8_mode=scoped_w4a8_mode,
+                    eo_fp8_mode=eo_fp8_mode,
+                    use_dedicated_w2_fp8_cache=(w2_fp8_cache_ref is not None),
+                )
+            _flq_zero_rmw = _flq_zero_rmw if _flq_zero_rmw > 0 else _flq_ex_val
             if use_fast_lhs_q and not _reuse_pq_lhs:
                 _qdt = cfgs.lhs_cfgs.quant_dtype
                 _dt_max = (
@@ -1060,52 +1145,74 @@ def inner_kernel(
                                 )
                             )
                 else:
-                    # 2D VMEM LHS (GMM2 gmm1_out_ref): reuse pre-computed rowmax from GMM1 Up
-                    # epilogue when flq_zero_rmw >= 2, else chunked 2D tree-max.
-                    if _flq_zero_rmw >= 2 and fused_g2_amax_slot is not None:
-                        _amax_f32 = prequant_lhs_scale_ref[
-                            fused_g2_amax_slot, :, :1
-                        ].astype(jnp.float32)
-                    else:
-                        _lmax_bf16 = None
-                        for _k0 in range(0, cfgs.tiles.tile_k, 256):
-                            _b2 = lhs_2d_vmem_ref[:, _k0 : _k0 + 256].astype(
-                                jnp.bfloat16
-                            )
-                            _m128 = jnp.maximum(
-                                jnp.abs(_b2[:, :128]), jnp.abs(_b2[:, 128:])
-                            )
-                            _lmax_bf16 = (
-                                _m128
-                                if _lmax_bf16 is None
-                                else jnp.maximum(_lmax_bf16, _m128)
-                            )
-                        _amax_f32 = jnp.max(_lmax_bf16, axis=1, keepdims=True).astype(
-                            jnp.float32
+                    # 2D VMEM LHS (GMM2 gmm1_out_ref): use 32-row 2-pass zero-spill
+                    # quantizer when flq_zero_rmw == 6 (prevents OTF spills on strip 0);
+                    # reuse pre-computed rowmax when flq_zero_rmw in (2, 3), else chunked tree-max.
+                    if (
+                        _flq_zero_rmw == 6
+                        and not use_eo_strip_fp8
+                        and _qdt == jnp.float8_e4m3fn
+                        and cfgs.tiles.tile_m % 32 == 0
+                        and cfgs.tiles.tile_k % 2048 == 0
+                        and cfgs.tiles.tile_k >= 2048
+                    ):
+                        from .prefill_gmm_opts import quantize_2d_lhs_32row_fp8
+
+                        quantize_2d_lhs_32row_fp8(
+                            lhs_2d_vmem_ref,
+                            prequant_lhs_fp8_ref,
+                            prequant_lhs_scale_ref,
+                            tile_m=cfgs.tiles.tile_m,
+                            tile_k=cfgs.tiles.tile_k,
+                            scale_b_id=0,
+                            k_step=1024,
                         )
-                    _otf_inv_scale_bf16 = jnp.where(
-                        _amax_f32 == 0,
-                        jnp.zeros_like(_amax_f32),
-                        _dt_max / jnp.maximum(_amax_f32, jnp.float32(1e-30)),
-                    ).astype(jnp.bfloat16)
-                    _sc_f32 = jnp.where(
-                        _amax_f32 == 0,
-                        jnp.zeros_like(_amax_f32),
-                        _amax_f32 * (1.0 / _dt_max),
-                    )
-                    prequant_lhs_scale_ref[0, :, :] = jnp.broadcast_to(
-                        _sc_f32,
-                        (cfgs.tiles.tile_m, prequant_lhs_scale_ref.shape[-1]),
-                    )
-                    if use_eo_strip_fp8:
-                        for _k0 in range(0, cfgs.tiles.tile_k, 256):
-                            _b2_q = lhs_2d_vmem_ref[:, _k0 : _k0 + 256].astype(
-                                jnp.bfloat16
-                            )
-                            prequant_lhs_fp8_ref[:, _k0 : _k0 + 256] = (
-                                _b2_q * _otf_inv_scale_bf16
-                            ).astype(_qdt)
                         _otf_inv_scale_bf16 = None
+                    else:
+                        if _flq_zero_rmw in (2, 3) and fused_g2_amax_slot is not None:
+                            _amax_f32 = prequant_lhs_scale_ref[
+                                fused_g2_amax_slot, :, :1
+                            ].astype(jnp.float32)
+                        else:
+                            _lmax_bf16 = None
+                            for _k0 in range(0, cfgs.tiles.tile_k, 256):
+                                _b2 = lhs_2d_vmem_ref[:, _k0 : _k0 + 256].astype(
+                                    jnp.bfloat16
+                                )
+                                _m128 = jnp.maximum(
+                                    jnp.abs(_b2[:, :128]), jnp.abs(_b2[:, 128:])
+                                )
+                                _lmax_bf16 = (
+                                    _m128
+                                    if _lmax_bf16 is None
+                                    else jnp.maximum(_lmax_bf16, _m128)
+                                )
+                            _amax_f32 = jnp.max(
+                                _lmax_bf16, axis=1, keepdims=True
+                            ).astype(jnp.float32)
+                        _otf_inv_scale_bf16 = jnp.where(
+                            _amax_f32 == 0,
+                            jnp.zeros_like(_amax_f32),
+                            _dt_max / jnp.maximum(_amax_f32, jnp.float32(1e-30)),
+                        ).astype(jnp.bfloat16)
+                        _sc_f32 = jnp.where(
+                            _amax_f32 == 0,
+                            jnp.zeros_like(_amax_f32),
+                            _amax_f32 * (1.0 / _dt_max),
+                        )
+                        prequant_lhs_scale_ref[0, :, :] = jnp.broadcast_to(
+                            _sc_f32,
+                            (cfgs.tiles.tile_m, prequant_lhs_scale_ref.shape[-1]),
+                        )
+                        if use_eo_strip_fp8:
+                            for _k0 in range(0, cfgs.tiles.tile_k, 256):
+                                _b2_q = lhs_2d_vmem_ref[:, _k0 : _k0 + 256].astype(
+                                    jnp.bfloat16
+                                )
+                                prequant_lhs_fp8_ref[:, _k0 : _k0 + 256] = (
+                                    _b2_q * _otf_inv_scale_bf16
+                                ).astype(_qdt)
+                            _otf_inv_scale_bf16 = None
             elif use_scoped_w4a8_refs and not _reuse_pq_lhs:
                 for start_k in range(0, cfgs.tiles.tile_k, q_block_size):
                     end_k = min(cfgs.tiles.tile_k, start_k + q_block_size)
@@ -1952,7 +2059,7 @@ def inner_kernel(
             )
             if use_instrip_epilogue:
                 _can_fuse_g2_amax = (
-                    _flq_zero_rmw >= 2
+                    _flq_zero_rmw in (2, 3)
                     and fused_g2_amax_slot is not None
                     and prequant_lhs_scale_ref is not None
                     and (
