@@ -60,9 +60,9 @@ def rpa_group(
     """
     hkv, t = q.shape[0], q.shape[1]
     head_dim = kv_cache.shape[2] * kv_cache.shape[3]
-    if kvn.shape[:3] != (2 * hkv, *kv_cache.shape[2:4]):
+    if kvn.shape != (2 * hkv, *kv_cache.shape[2:4], t):
         raise ValueError(
-            f"Expected {kvn.shape=} to start with {(2 * hkv, *kv_cache.shape[2:4])}."
+            f"Expected {kvn.shape=} == {(2 * hkv, *kv_cache.shape[2:4], t)}."
         )
     cfgs = sprpa.rpa_configs(
         num_q_heads=num_q_heads,
