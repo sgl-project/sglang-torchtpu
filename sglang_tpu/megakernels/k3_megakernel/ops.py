@@ -114,7 +114,12 @@ def _stream_experts_to_device(
     from sglang_tpu.megakernels.k3_megakernel.config import MoeLayout
     from sglang_tpu.megakernels.k3_megakernel.weights import stream_expert_layers
 
-    layout = MoeLayout(spec.dims, spec.topo, replicas=spec.relax.expert_replicas)
+    layout = MoeLayout(
+        spec.dims,
+        spec.topo,
+        replicas=spec.relax.expert_replicas,
+        expert_ep=spec.relax.expert_ep,
+    )
     layers = range(1, spec.num_layers)
     host = None
     t0 = time.time()
@@ -127,7 +132,13 @@ def _stream_experts_to_device(
 
         out = None
         for i, arrays in stream_expert_layers(
-            model_path, layout, layers, rank, procs=procs
+            model_path,
+            layout,
+            layers,
+            rank,
+            procs=procs,
+            gu_fp4=spec.relax.gu_qblock or spec.relax.gu_fp4,
+            down_qblock=spec.relax.down_qblock,
         ):
             arrays = _pad_down_scale(arrays)
             if out is None:
@@ -154,7 +165,13 @@ def _stream_experts_to_device(
                 )
         return out
     for i, arrays in stream_expert_layers(
-        model_path, layout, layers, rank, procs=procs
+        model_path,
+        layout,
+        layers,
+        rank,
+        procs=procs,
+        gu_fp4=spec.relax.gu_qblock or spec.relax.gu_fp4,
+        down_qblock=spec.relax.down_qblock,
     ):
         arrays = _pad_down_scale(arrays)
         if host is None:
@@ -209,8 +226,19 @@ def _check_hbm(spec, dense_bytes: int, rank: int) -> None:
     from sglang_tpu.megakernels.k3_megakernel.config import MoeLayout
     from sglang_tpu.megakernels.k3_megakernel.weights import _expert_family_shapes
 
-    layout = MoeLayout(spec.dims, spec.topo, replicas=spec.relax.expert_replicas)
-    shapes = _expert_family_shapes(layout, 1, spec.num_layers - 1)
+    layout = MoeLayout(
+        spec.dims,
+        spec.topo,
+        replicas=spec.relax.expert_replicas,
+        expert_ep=spec.relax.expert_ep,
+    )
+    shapes = _expert_family_shapes(
+        layout,
+        1,
+        spec.num_layers - 1,
+        gu_fp4=spec.relax.gu_qblock or spec.relax.gu_fp4,
+        down_qblock=spec.relax.down_qblock,
+    )
     shape, dt = shapes["expert_down_scale"]
     shapes["expert_down_scale"] = (
         shape[:-2] + (_down_scale_rows(shape[-2]), shape[-1]),
@@ -299,6 +327,7 @@ SERVING_KERNEL_OPTIONS = frozenset(
         "dsa_sel_bits",
         "dsa_compact",
         "mla_score_f32",
+        "dcp_lanes",
         "kda_mxu",
         "kda_fast_core",
         "gather_bf16",
@@ -427,6 +456,7 @@ class K3MegakernelRuntime:
         expert_upload: str = "layer",
         dsa_layers: tuple = (),
         capacity: int = 0,
+        pool_capacity: int = 0,
     ):
         from sglang_tpu.megakernels.k3_megakernel.config import (
             K3MK_COLLECTIVE_ID,
@@ -457,14 +487,34 @@ class K3MegakernelRuntime:
         # pool the kernel cannot read. One request at a time without radix reuse, so a request's
         # cache always starts at token 0.
         self.capacity = capacity if self.spec.dsa_layers else 0
-        if self.capacity:
+        self.pool_capacity = pool_capacity if self.spec.dsa_layers else 0
+        self.dcp_lanes = int(self.opts.get("dcp_lanes", 1))
+        self.dcp_p_loc = 0
+        if self.dcp_lanes > 1:
+            if not self.capacity:
+                raise ValueError("dcp_lanes > 1 requires DSA kernel-owned pools")
+            # Allow up to 3x average skew in local pages per lane (rounded to 16 pages = 2048 tokens).
+            cap_pages = -(-self.capacity // 128)
+            self.dcp_p_loc = max(128, -(-((cap_pages * 3) // self.dcp_lanes) // 16) * 16)
+            self.opts["dsa_capacity"] = self.dcp_p_loc * 128
+            self.opts["dsa_contiguous"] = False
+        elif self.capacity:
             self.opts.setdefault("dsa_capacity", self.capacity)
+        if self.pool_capacity:
+            # Paged radix-cache tables are non-contiguous; disable identity-table DMA assumption.
+            self.opts["dsa_contiguous"] = False
         self.prefill_mode, self.verify_mode = prefill_mode, verify_mode
         # The sglang path embeds and samples itself.
         self.opts.update(fused_head=False, collective_id=K3MK_COLLECTIVE_ID)
         # The expert_down_scale family is uploaded padded (see _pad_down_scale).
-        self.opts["down_scale_rows"] = _down_scale_rows(
-            MoeLayout(self.spec.dims, self.topo).lane_inter // 32
+        _layout = MoeLayout(
+            self.spec.dims,
+            self.topo,
+            replicas=self.spec.relax.expert_replicas,
+            expert_ep=self.spec.relax.expert_ep,
+        )
+        self.opts["down_scale_rows"] = self.spec.relax.down_scale_rows(
+            _layout.lane_inter
         )
         # Kernel variants, built on first use: (kind, captured layers) -> index into ``self.variants``
         # (the custom op's ``variant`` argument). Kinds: "decode", "prefill", "verify".
@@ -473,12 +523,12 @@ class K3MegakernelRuntime:
         self.prefill_rows = prefill_rows
         self.prefill_block = (
             _prefill_kernel(self.spec, prefill_rows, {}, prefill_mode)[1]
-            if prefill_rows > 1
+            if prefill_rows > 1 and prefill_mode != "layer"
             else 0
         )
         # A prefill block writes latent rows up to kv0 + block - 1 (its padding rows included).
         self._kv_tail = max(_PREFILL_BLOCK, self.prefill_block)
-        self.names = input_names(self.spec)
+        self.names = input_names(self.spec, dcp_lanes=self.dcp_lanes)
         self.kda_layers, self.mla_layers = self.spec.kda_layers, self.spec.mla_layers
 
         t0 = time.time()
@@ -510,6 +560,7 @@ class K3MegakernelRuntime:
         self.own_pools, self.own_pages = {}, None
         if self.capacity:
             self._alloc_own_pools()
+        self._layer_prefill = None
         logger.info(
             "K3 megakernel: rank %d/%d, %s, %d layers (MLA %s), relax %s, kernel options %s, prefill "
             "rows %d (block %d); weights on device: prefetch %.1f GiB %.0fs, dense %.0fs, experts %.0fs.",
@@ -531,19 +582,29 @@ class K3MegakernelRuntime:
     def _alloc_own_pools(self) -> None:
         import torch
 
-        from sglang_tpu.megakernels.k3_megakernel.model_io import (
-            page_table,
-            state_shapes,
-        )
+        from sglang_tpu.megakernels.k3_megakernel.model_io import page_table, state_shapes
 
-        shapes = state_shapes(self.variants[0].kernel, self.spec, self.capacity)
+        pool_cap = self.pool_capacity or self.capacity
+        # +128 (one extra page) because sglang's TPU paged allocator reserves page 0
+        # for padding and hands out page IDs 1 .. pool_cap // 128.
+        alloc_cap = pool_cap + 128 if self.pool_capacity else pool_cap
+        self._max_page_id = (alloc_cap // 128) - 1
+        dcp = self.dcp_lanes
+        # +1 extra local slot per lane as a dedicated dummy sink for non-owned / padding tokens in prefill.
+        local_pages = (
+            (self._max_page_id // dcp) + 2 if dcp > 1 else (alloc_cap // 128)
+        )
+        self._dummy_local_slot = local_pages - 1 if dcp > 1 else 0
+        shapes = state_shapes(self.variants[0].kernel, self.spec, local_pages * 128)
         with _eager_now():
             for name, (shape, dtype) in shapes.items():
                 if name.startswith(("mla_cache_", "mla_idx_")):
                     self.own_pools[name] = torch.zeros(
                         shape, dtype=_torch_dtype(dtype), device="tpu"
                     )
-            self.own_pages = _to_device(page_table(self.capacity))
+            self.own_pages = (
+                None if self.pool_capacity else _to_device(page_table(self.capacity))
+            )
 
     def _bound_kv_len(self, kv_len, lo):
         """Kernel-owned pools: ``kv_len`` within ``[lo, capacity - tail]`` (tail: the largest row
@@ -557,28 +618,41 @@ class K3MegakernelRuntime:
         return kv_len.clamp(max=self.capacity - self._kv_tail).clamp(min=lo)
 
     # ----- the exported calls -----
-    def prepare(self, captures: tuple = (), verify_rows: int = 0) -> None:
+    def prepare(
+        self, captures: tuple = (), verify_rows: int = 0, batch_sizes: tuple = (1,)
+    ) -> None:
         """Build the kernel variants serving needs, outside any traced forward (dynamo cannot build
-        them): decode and prefill, and with DSpark the capturing prefill and verify."""
+        them): decode and prefill, and with DSpark/DFlash the capturing prefill and verify."""
         self._add_variant("decode", ())
-        if self.prefill_rows > 1:
+        if self.prefill_rows > 1 and self.prefill_mode != "layer":
             self._add_variant("prefill", ())
         if captures:
-            self._add_variant("prefill", captures)
-            self._add_variant("verify", captures, verify_rows)
+            if self.prefill_mode != "layer":
+                self._add_variant("prefill", captures)
+            for bs in sorted(set(batch_sizes)):
+                self._add_variant("verify", captures, verify_rows, batch_size=bs)
 
-    def variant(self, kind: str, captures: tuple, rows: int = 0) -> int:
-        key = (kind, captures, rows if kind == "verify" else 0)
+    def variant(
+        self, kind: str, captures: tuple, rows: int = 0, batch_size: int = 1
+    ) -> int:
+        key = (
+            kind,
+            captures,
+            rows if kind == "verify" else 0,
+            batch_size if kind == "verify" else 1,
+        )
         if key not in self._variant_index:
             raise RuntimeError(
                 f"K3 megakernel: no {key} kernel variant prepared (have {list(self._variant_index)})"
             )
         return self._variant_index[key]
 
-    def _add_variant(self, kind: str, captures: tuple, rows: int = 0) -> None:
+    def _add_variant(
+        self, kind: str, captures: tuple, rows: int = 0, batch_size: int = 1
+    ) -> None:
         from sglang_tpu.megakernels.k3_megakernel.kernel.stack import StackKernel
 
-        key = (kind, captures, rows)
+        key = (kind, captures, rows, batch_size if kind == "verify" else 1)
         if key not in self._variant_index:
             cap = (
                 dict(capture_layers=captures, capture_mixture=True) if captures else {}
@@ -592,17 +666,20 @@ class K3MegakernelRuntime:
                     dict(self.opts, **cap),
                     self.prefill_mode,
                 )
-            else:  # verify: ``rows`` rows, one KDA checkpoint per row
-                # verify_mode "loop": one stack pass per row (bit-identical to decode steps; parity checks).
-                loop = self.verify_mode == "loop"
+            else:  # verify: ``rows`` rows per request, ``batch_size`` requests
+                loop = self.verify_mode == "loop" and batch_size == 1
+                vopts = {**_VERIFY_ROWS_DEFAULTS, **self.opts}
+                if batch_size > 1:
+                    vopts["kda_ckpt_all"] = False
                 kernel = StackKernel(
                     self.spec,
                     verify_rows=rows,
+                    batch_size=batch_size,
                     verify_mode="loop" if loop else "rows",
                     **cap,
-                    **{**_VERIFY_ROWS_DEFAULTS, **self.opts},
+                    **vopts,
                 )
-                block = 0 if loop else rows
+                block = 0 if loop else (batch_size * rows)
             self._variant_index[key] = len(self.variants)
             self.variants.append(
                 _Variant(kind=kind, kernel=kernel, block=block, captures=captures)
@@ -644,7 +721,7 @@ class K3MegakernelRuntime:
         x0 = shapes["x0"][0]
         tag = (
             f"k3mk_{v.kind}_L{self.spec.num_layers}_x{'x'.join(map(str, x0))}_c{len(v.captures)}"
-            f"_p{shapes['pages'][0][0]}"
+            f"_p{'x'.join(map(str, shapes['pages'][0]))}"
         )
         trace_key = pallas_impl._get_kernel_invocation_key(
             tag, [], {"relax": str(self.spec.relax)}
@@ -691,6 +768,8 @@ class K3MegakernelRuntime:
             pages = self.own_pages
         else:
             pages = full_md.page_indices.to(torch.int32)
+            if hasattr(self, "_max_page_id"):
+                pages = pages.clamp(min=0, max=self._max_page_id)
             pad = (-pages.shape[0]) % _PAGE_TABLE_ALIGN
             if pad:
                 pages = F.pad(pages, (0, pad))
@@ -718,14 +797,98 @@ class K3MegakernelRuntime:
             # DSpark serves only extend and verify; a decode (warmup) gets zero captures.
             variant = self.variant("decode", ())
             kv_len = self._bound_kv_len(kv_len, 1)
+            kv_end = kv_len
             meta = torch.stack([kv_len, read, base, zero + 1, zero, zero])
         elif mode.is_target_verify():
-            variant = self.variant("verify", captures, t)
-            kv_len = self._bound_kv_len(kv_len, t)  # row 0 at kv_len - t + 1 >= 1
-            meta = torch.stack([kv_len - t + 1, read, base, zero + t, zero + 1, zero])
-            if not self.variants[variant].block:
-                x0 = x0[:, None]
+            bs = int(forward_batch.batch_size)
+            w = t // bs
+            variant = self.variant("verify", captures, w, batch_size=bs)
+            if bs == 1:
+                kv_len = self._bound_kv_len(kv_len, w)  # row 0 at kv_len - w + 1 >= 1
+                kv_end = kv_len
+                meta = torch.stack(
+                    [kv_len - w + 1, read, base, zero + w, zero + 1, zero]
+                )
+                if not self.variants[variant].block:
+                    x0 = x0[:, None]
+            else:
+                kv_lens = self._bound_kv_len(full_md.kv_lens[:bs].to(torch.int32), w)
+                kv_end = kv_lens
+                slots = lin._state_indices[:bs].to(torch.int32).clamp(min=0)
+                reads, bases = kda_state_rows_batched(
+                    backend.req_to_token_pool.mamba_pool,
+                    mode,
+                    slots,
+                    forward_batch.req_pool_indices[:bs].to(slots.device),
+                )
+                z = torch.zeros_like(slots)
+                meta = torch.stack(
+                    [kv_lens - w + 1, reads, bases, z + w, z + 1, z], dim=1
+                )
+                pages_2d = full_md.page_indices.to(torch.int32).reshape(bs, -1)
+                if hasattr(self, "_max_page_id"):
+                    pages_2d = pages_2d.clamp(min=0, max=self._max_page_id)
+                pad_p = (-pages_2d.shape[1]) % _PAGE_TABLE_ALIGN
+                if pad_p:
+                    pages_2d = F.pad(pages_2d, (0, pad_p))
+                pages = pages_2d
         else:
+            if self._layer_prefill is not None:
+                bs_p = int(forward_batch.batch_size)
+                assert 1 <= bs_p <= 4, (
+                    f"K3LayerPrefill supports padded batch_size 1..4, got {bs_p}"
+                )
+                if bs_p > 1:
+                    cu_q = (
+                        full_md.cu_q_lens[: bs_p + 1]
+                        .to(torch.int32)
+                        .clamp(min=0, max=t)
+                    )
+                    q_lens = (cu_q[1:] - cu_q[:-1]).clamp(min=0)
+                    kv_lens = self._bound_kv_len(
+                        full_md.kv_lens[:bs_p].to(torch.int32), q_lens
+                    )
+                    prefixes = (kv_lens - q_lens).clamp(min=0)
+                    pages_2d = full_md.page_indices.to(torch.int32).reshape(bs_p, -1)
+                    if hasattr(self, "_max_page_id"):
+                        pages_2d = pages_2d.clamp(min=0, max=self._max_page_id)
+                    pad_p = (-pages_2d.shape[1]) % _PAGE_TABLE_ALIGN
+                    if pad_p:
+                        pages_2d = F.pad(pages_2d, (0, pad_p))
+                    out, aux = self._layer_prefill.forward_batched(
+                        x0=x0,
+                        pages_2d=pages_2d,
+                        prefixes=prefixes,
+                        cu_q_lens=cu_q,
+                        kv_lens=kv_lens,
+                        lin=lin,
+                        kv_pool=backend.token_to_kv_pool,
+                        captures=captures,
+                    )
+                else:
+                    n = (
+                        (full_md.cu_q_lens[1] - full_md.cu_q_lens[0])
+                        .to(torch.int32)
+                        .clamp(max=t)
+                    )
+                    kv_len = self._bound_kv_len(kv_len, n)
+                    prefix = (kv_len - n).clamp(min=0)
+                    out, aux = self._layer_prefill.forward(
+                        x0=x0,
+                        pages=pages,
+                        prefix=prefix,
+                        n_valid=n,
+                        lin=lin,
+                        kv_pool=backend.token_to_kv_pool,
+                        captures=captures,
+                    )
+                if not captures:
+                    return out
+                buf = forward_batch.aux_hidden_states_buffer
+                if buf is not None:
+                    buf.copy_(aux)
+                    aux = buf
+                return out, aux
             variant = self.variant("prefill", captures)
             rows = self.prefill_rows
             # Real query rows of request 0 (the batch is padded to a token bucket). sglang caps each
@@ -737,6 +900,7 @@ class K3MegakernelRuntime:
                 .clamp(max=rows)
             )
             kv_len = self._bound_kv_len(kv_len, n)
+            kv_end = kv_len
             prefix = (kv_len - n).clamp(min=0)
             # A fresh request starts KDA from zero, as sglang's has_initial_state = prefix > 0.
             meta = torch.stack(
@@ -745,6 +909,27 @@ class K3MegakernelRuntime:
             x0 = F.pad(x0, (0, 0, 0, rows - t)) if t < rows else x0[:rows]
             blk = self.variants[variant].block
             x0 = x0.reshape(rows // blk, blk, -1) if blk else x0[:, None]
+        dcp_inputs = {}
+        if self.dcp_lanes > 1:
+            dcp_phys, dcp_log, n_local = _build_dcp_tables(
+                pages,
+                kv_end,
+                self.rank % self.dcp_lanes,
+                self.dcp_lanes,
+                self.dcp_p_loc,
+            )
+            meta = torch.cat([meta, n_local.unsqueeze(-1)], dim=-1)
+            dcp_inputs = dict(dcp_phys=dcp_phys, dcp_log=dcp_log)
+        if mode.is_target_verify() and bs > 1 and (bs % 2 == 1):
+            # Mosaic SMEM (2, 128) tiling requires even dim-0 on 2D SMEM refs
+            # (meta, pages, dcp_phys, dcp_log) for odd batch sizes (e.g. bs=3, 5).
+            meta = F.pad(meta, (0, 0, 0, 1))
+            pages = F.pad(pages, (0, 0, 0, 1))
+            if "dcp_phys" in dcp_inputs:
+                dcp_inputs["dcp_phys"] = F.pad(dcp_inputs["dcp_phys"], (0, 0, 0, 1))
+                dcp_inputs["dcp_log"] = F.pad(
+                    dcp_inputs["dcp_log"], (0, 0, 0, 1), value=-1
+                )
         kv_pool = backend.token_to_kv_pool
         state = {}
         for k, layer in enumerate(self.kda_layers):
@@ -757,7 +942,13 @@ class K3MegakernelRuntime:
             for j, layer in enumerate(self.mla_layers):
                 state[f"mla_cache_{j}"] = kv_pool.get_fused_kv_buffer(layer)
         inputs = dict(
-            tables=self.tables, meta=meta, pages=pages, x0=x0, **self.weights, **state
+            tables=self.tables,
+            meta=meta,
+            pages=pages,
+            x0=x0,
+            **dcp_inputs,
+            **self.weights,
+            **state,
         )
         out, cap = torch.ops.k3mk.stack(
             [inputs[n] for n in self.names], self.index, variant
@@ -802,6 +993,17 @@ def kda_state_rows(mamba_pool, mode, slot, req_pool_indices):
         base = mamba_pool.window_bases(req_pool_indices)
         return read.to(torch.int32)[0], base.to(torch.int32)[0]
     return slot, slot
+
+
+def kda_state_rows_batched(mamba_pool, mode, slots, req_pool_indices):
+    """Batched version of ``kda_state_rows`` for ``slots`` i32[B], ``req_pool_indices`` [B]."""
+    import torch
+
+    if mode.is_target_verify() and mamba_pool.checkpoint_read_offsets is not None:
+        reads = mamba_pool.committed_state_rows(slots, req_pool_indices)
+        bases = mamba_pool.window_bases(req_pool_indices)
+        return reads.to(torch.int32), bases.to(torch.int32)
+    return slots, slots
 
 
 def _check_pools(kernel, shapes: dict) -> None:
@@ -856,6 +1058,45 @@ def _check_expert_block(model_path: str, spec, rank: int) -> None:
             "K3 megakernel: expert_replicas needs another host's experts, which an EP-local "
             "checkpoint does not hold"
         )
+
+
+def _build_dcp_tables(pages, kv_end, lane: int, dcp_lanes: int, p_loc: int):
+    """Build compacted per-lane (dcp_phys, dcp_log, n_local) for in-host DCP KV sharding.
+
+    ``pages`` is ``[P]`` or ``[B, P]`` int32 global physical page IDs; ``kv_end`` is a scalar or
+    ``[B]`` int32. Returns ``dcp_phys`` (``phys_p // dcp_lanes``), ``dcp_log`` (original logical
+    page index, or -1 past ``n_local``), and ``n_local`` (number of owned pages in ``[0, p_loc]``).
+    """
+    import torch
+    import torch.nn.functional as F
+
+    is_1d = pages.ndim == 1
+    if is_1d:
+        pages = pages.unsqueeze(0)
+        kv_end = kv_end.unsqueeze(0)
+    _, P = pages.shape
+    n_pages = (kv_end + 127) // 128
+    log_idx = torch.arange(P, device=pages.device, dtype=torch.int32).unsqueeze(0)
+    owned = (log_idx < n_pages.unsqueeze(1)) & ((pages % dcp_lanes) == lane)
+    n_local = owned.sum(dim=1, dtype=torch.int32).clamp(max=p_loc)
+    sort_key = torch.where(owned, log_idx, log_idx + P)
+    k = min(P, p_loc)
+    order = torch.argsort(sort_key, dim=1)[:, :k]
+    loc_idx = torch.arange(k, device=pages.device, dtype=torch.int32).unsqueeze(0)
+    valid = loc_idx < n_local.unsqueeze(1)
+    gathered_phys = torch.gather(pages, 1, order)
+    dcp_phys = torch.where(
+        valid, gathered_phys // dcp_lanes, torch.zeros_like(gathered_phys)
+    )
+    dcp_log = torch.where(
+        valid, order.to(torch.int32), torch.full_like(order, -1, dtype=torch.int32)
+    )
+    if k < p_loc:
+        dcp_phys = F.pad(dcp_phys, (0, p_loc - k), value=0)
+        dcp_log = F.pad(dcp_log, (0, p_loc - k), value=-1)
+    if is_1d:
+        return dcp_phys[0], dcp_log[0], n_local[0]
+    return dcp_phys, dcp_log, n_local
 
 
 def _fit_rows(x, t: int):
@@ -958,6 +1199,14 @@ def _jax_dtype(torch_dtype):
     }[torch_dtype]
 
 
+_ACTIVE_RUNTIME: K3MegakernelRuntime | None = None
+
+
+def get_active_runtime() -> K3MegakernelRuntime | None:
+    """Return the process's active K3MegakernelRuntime, if built."""
+    return _ACTIVE_RUNTIME
+
+
 def build_runtime(causal_lm, *, owns_weights: bool = True) -> K3MegakernelRuntime:
     """Construct the runtime for ``KimiK3LinearForCausalLM`` after weight load. Without
     ``owns_weights`` (sglang keeps its layers and runs prefill) only the decode kernel is built."""
@@ -987,7 +1236,23 @@ def build_runtime(causal_lm, *, owns_weights: bool = True) -> K3MegakernelRuntim
             f"SGLANG_TPU_K3_MEGAKERNEL_EXPERT_UPLOAD must be one of {EXPERT_UPLOAD_MODES} "
             f"(got {expert_upload!r})"
         )
-    return K3MegakernelRuntime(
+    from sglang.srt.runtime_context import get_disagg, get_memory
+
+    use_paged_pool = (
+        not get_memory().disable_radix_cache
+        or get_disagg().disaggregation_mode != "null"
+    )
+    pool_tokens = 0
+    if dsa and use_paged_pool:
+        mt = get_schedule().max_total_tokens
+        if not mt or mt <= 0:
+            raise ValueError(
+                "SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL=1 with radix cache on K3.1 "
+                "requires --max-total-tokens to size the megakernel KV/index pools."
+            )
+        pool_tokens = -(-(mt + 256) // _CAPACITY_ALIGN) * _CAPACITY_ALIGN
+    global _ACTIVE_RUNTIME
+    rt = K3MegakernelRuntime(
         model_path=model_path,
         num_layers=num_layers,
         mla_layers=mla,
@@ -1007,7 +1272,10 @@ def build_runtime(causal_lm, *, owns_weights: bool = True) -> K3MegakernelRuntim
         expert_upload=expert_upload,
         dsa_layers=dsa,
         capacity=_dsa_capacity(get_model().context_length) if dsa else 0,
+        pool_capacity=pool_tokens,
     )
+    _ACTIVE_RUNTIME = rt
+    return rt
 
 
 # The kernel's own DSA pools cover the context in whole 16-page (2048-token) blocks.

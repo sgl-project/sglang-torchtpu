@@ -198,13 +198,18 @@ class DsaStage:
         count_group: int | None = None,
         sel_bits: int = 2,
         compact: bool = False,
+        dcp_lanes: int = 1,
+        batch_size: int = 1,
     ):
         """``slots``: index-key blocks in flight + 1 (``prefetch`` starts ``slots - 1`` of them).
         ``contiguous``: the page table maps each scoring block to consecutive physical pages
         (the standalone engine's identity table), so a block is one DMA instead of ``block_pages``.
         ``count_group``: scoring blocks per selection-pass iteration (default: 8 vregs of keys).
-        ``sel_bits``: threshold bits found per pass over the scores (1, 2, 4 or 8)."""
-        assert slots >= 2 and sel_bits in (1, 2, 4, 8)
+        ``sel_bits``: threshold bits found per pass over the scores (1, 2, 4 or 8).
+        ``dcp_lanes``: in-host KV/index-key sharding factor (1 = replicated, >1 = page p on lane phys_p % dcp_lanes)."""
+        assert slots >= 2 and sel_bits in (1, 2, 4, 5, 6, 7, 8)
+        self.dcp_lanes = dcp_lanes
+        self.batch_size = batch_size
         self.compact = compact
         self.page_shape = COMPACT_PAGE_SHAPE if compact else NATIVE_PAGE_SHAPE
         self.sel_bits = sel_bits
@@ -238,7 +243,12 @@ class DsaStage:
         self.last_run = None
 
     def scratch(self) -> list:
-        keys = (self.capacity // 128, 128) if self.R == 1 else (self.R, self.capacity)
+        if self.R == 1:
+            keys = (self.capacity // 128, 128)
+        elif self.batch_size > 1:
+            keys = (self.batch_size, self.R, self.capacity)
+        else:
+            keys = (self.R, self.capacity)
         return [
             pltpu.VMEM((self.slots, self.bp) + self.page_shape, jnp.uint8),
             pltpu.SemaphoreType.DMA((self.slots, self.bp)),
@@ -252,22 +262,65 @@ class DsaStage:
         for d in self.page_shape:
             page *= d
         b = (self.slots * self.bp + self.nw + self.ns) * page
-        return b + 4 * self.capacity * (1 if self.R == 1 else self.R)
+        return b + 4 * self.capacity * (1 if self.R == 1 else self.R * self.batch_size)
 
-    def bind(self, refs, caches, which=0, pages_ref=None) -> "DsaRun":
+    def bind(
+        self,
+        refs,
+        caches,
+        which=0,
+        pages_ref=None,
+        *,
+        dcp_phys_ref=None,
+        dcp_log_ref=None,
+        n_local=None,
+        dcp_ar=None,
+        lane=0,
+        batch_idx=None,
+    ) -> "DsaRun":
         """``caches``: this layer's index-key pool ``u8[pages, 32, 4, 256]`` (a ref), or the MK pool
         convention: a list of per-layer pools / a one-element list holding a stacked
         ``[n, pages, 32, 4, 256]`` pool, with ``which`` the (traced) layer index."""
-        return DsaRun(self, refs, caches, which, pages_ref)
+        if batch_idx is not None:
+            refs = list(refs)
+            refs[4] = refs[4].at[batch_idx]
+        return DsaRun(
+            self,
+            refs,
+            caches,
+            which,
+            pages_ref,
+            dcp_phys_ref=dcp_phys_ref,
+            dcp_log_ref=dcp_log_ref,
+            n_local=n_local,
+            dcp_ar=dcp_ar,
+            lane=lane,
+        )
 
     # ----- MK call-site adapter (``MlaStage._dsa_select``) -----
-    def attach(self, refs, *, qb_refs=None, gather=None, idx_k=2176, idx_w=2304):
+    def attach(
+        self,
+        refs,
+        *,
+        qb_refs=None,
+        gather=None,
+        idx_k=2176,
+        idx_w=2304,
+        dcp_ar=None,
+        lane=0,
+    ):
         """Binds the scratch for the MK hook: ``qb_refs`` the ``stream_scratch`` refs of the
         ``mla_idx_qb`` stream, ``gather`` an in-host ``AllGather`` (row mode, ``cols=512``,
         ``by_cols`` for R > 1) of the lane's 4 index heads, or None when ``idx_qb`` holds all 32
         heads (TP1 tests)."""
         self._mk = dict(
-            refs=refs, qb_refs=qb_refs, gather=gather, idx_k=idx_k, idx_w=idx_w
+            refs=refs,
+            qb_refs=qb_refs,
+            gather=gather,
+            idx_k=idx_k,
+            idx_w=idx_w,
+            dcp_ar=dcp_ar,
+            lane=lane,
         )
         return self
 
@@ -278,13 +331,31 @@ class DsaStage:
     # ``early=False``: begin and ready run inside decode / rows (all after w1).
     early = True
 
-    def begin(self, dsa, *, which, pages_ref, kv0):
-        from sglang_tpu.megakernels.k3_megakernel.kernel.stages.common import (
-            bind_stream,
-        )
+    def begin(
+        self,
+        dsa,
+        *,
+        which,
+        pages_ref,
+        kv0,
+        dcp_phys_ref=None,
+        dcp_log_ref=None,
+        n_local=None,
+    ):
+        from sglang_tpu.megakernels.k3_megakernel.kernel.stages.common import bind_stream
 
         mk = self._mk
-        run = self.bind(mk["refs"], dsa.idx_caches, which, pages_ref)
+        run = self.bind(
+            mk["refs"],
+            dsa.idx_caches,
+            which,
+            pages_ref,
+            dcp_phys_ref=dcp_phys_ref,
+            dcp_log_ref=dcp_log_ref,
+            n_local=n_local,
+            dcp_ar=mk.get("dcp_ar"),
+            lane=mk.get("lane", 0),
+        )
         sel = kv0 + self.R - 1 > self.topk
         run.prefetch(kv0)
         run.start_row_reads(kv0 - 1)
@@ -298,11 +369,32 @@ class DsaStage:
             run=run, qb=qb, sel=sel, kv0=kv0, q=None, gate=None, ready=False
         )
 
-    def _mk_run(self, dsa, *, x, y, q_lora, which, pages_ref, kv0):
+    def _mk_run(
+        self,
+        dsa,
+        *,
+        x,
+        y,
+        q_lora,
+        which,
+        pages_ref,
+        kv0,
+        dcp_phys_ref=None,
+        dcp_log_ref=None,
+        n_local=None,
+    ):
         mk = self._mk
         del x
         if self._pending is None:
-            self.begin(dsa, which=which, pages_ref=pages_ref, kv0=kv0)
+            self.begin(
+                dsa,
+                which=which,
+                pages_ref=pages_ref,
+                kv0=kv0,
+                dcp_phys_ref=dcp_phys_ref,
+                dcp_log_ref=dcp_log_ref,
+                n_local=n_local,
+            )
         p = self._pending
         run, qb, sel = p["run"], p["qb"], p["sel"]
         gather = mk["gather"]
@@ -353,18 +445,62 @@ class DsaStage:
         p["ready"] = True
         self._pending = None
 
-    def decode(self, dsa, *, x, y, q_lora, which, pages_ref, kv_len):
+    def decode(
+        self,
+        dsa,
+        *,
+        x,
+        y,
+        q_lora,
+        which,
+        pages_ref,
+        kv_len,
+        dcp_phys_ref=None,
+        dcp_log_ref=None,
+        n_local=None,
+    ):
         """Returns ``select(b, col)`` for ``MlaStage.attend`` (bool broadcastable to [h, n_tok]).
         The caller drains the key write with ``stage.last_run.finish()`` after the attend."""
         run = self._mk_run(
-            dsa, x=x, y=y, q_lora=q_lora, which=which, pages_ref=pages_ref, kv0=kv_len
+            dsa,
+            x=x,
+            y=y,
+            q_lora=q_lora,
+            which=which,
+            pages_ref=pages_ref,
+            kv0=kv_len,
+            dcp_phys_ref=dcp_phys_ref,
+            dcp_log_ref=dcp_log_ref,
+            n_local=n_local,
         )
         return lambda b, col: run.mask(b, col.shape[-1])
 
-    def rows(self, dsa, *, x, y, q_lora, which, pages_ref, kv0):
+    def rows(
+        self,
+        dsa,
+        *,
+        x,
+        y,
+        q_lora,
+        which,
+        pages_ref,
+        kv0,
+        dcp_phys_ref=None,
+        dcp_log_ref=None,
+        n_local=None,
+    ):
         """R-rows hook: ``select(b, col)`` bool [h * R, n_tok] (head-major rows) for ``attend_rows``."""
         run = self._mk_run(
-            dsa, x=x, y=y, q_lora=q_lora, which=which, pages_ref=pages_ref, kv0=kv0
+            dsa,
+            x=x,
+            y=y,
+            q_lora=q_lora,
+            which=which,
+            pages_ref=pages_ref,
+            kv0=kv0,
+            dcp_phys_ref=dcp_phys_ref,
+            dcp_log_ref=dcp_log_ref,
+            n_local=n_local,
         )
 
         def select(b, col):
@@ -372,6 +508,284 @@ class DsaStage:
             return jnp.concatenate([m] * (col.shape[0] // self.R), axis=0)
 
         return select
+
+    def begin_batched(self, dsa, *, q_lora, which, kv0s, batch_size: int):
+        """Batched DSA phase 1: ONE idx_qb weight stream + ONE dsa_gather across all B*R rows."""
+        from sglang_tpu.megakernels.k3_megakernel.kernel.stages.common import bind_stream
+
+        mk = self._mk
+        any_sel = kv0s[0] + self.R - 1 > self.topk
+        for b in range(1, batch_size):
+            any_sel = any_sel | (kv0s[b] + self.R - 1 > self.topk)
+        qb = bind_stream(
+            dsa.idx_qb.at[which],
+            mk["qb_refs"],
+            None if dsa.idx_qb_s is None else dsa.idx_qb_s.at[which],
+        )
+        pl.when(any_sel)(lambda: qb.prefetch(qb.slots))
+        gather = mk["gather"]
+        q_all = None
+        if gather is not None:
+            pl.when(any_sel)(
+                lambda: gather.start(
+                    bf16(qb.matmul(q_lora.astype(jnp.bfloat16), prefetched=False))
+                )
+            )
+        else:
+            q_all = lax.cond(
+                any_sel,
+                lambda _: bf16(
+                    qb.matmul(q_lora.astype(jnp.bfloat16), prefetched=False)
+                ),
+                lambda _: jnp.zeros((q_lora.shape[0], HEADS * HEAD_DIM), jnp.float32),
+                None,
+            )
+        self._pending = dict(any_sel=any_sel, q_all=q_all, rows=q_lora.shape[0])
+
+    def _batched_threshold(self, runs, n_groups_list, any_sel):
+        """Run threshold selection across all B requests with ONE shared dcp_ar per pass."""
+        B = len(runs)
+        k_top, bits = self.topk, self.sel_bits
+        shape = (self.R, 1)
+        dcp_ar = self._mk.get("dcp_ar")
+        ar_rows = dcp_ar.spec.rows
+        n_rb = ar_rows // 8
+
+        def batched_counts(preds_per_req, *, use_pos: bool = False):
+            np_ = len(preds_per_req[0])
+            c_idx = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
+            blocks = [jnp.zeros((8, 128), jnp.float32) for _ in range(n_rb)]
+            for b in range(B):
+                run_b, ng_b, preds_b = runs[b], n_groups_list[b], preds_per_req[b]
+                loc_b = lax.cond(
+                    run_b.selecting,
+                    lambda _, r=run_b, ng=ng_b, ps=preds_b: r._local_counts(
+                        ng, ps, use_pos=use_pos
+                    ),
+                    lambda _: [jnp.zeros(shape, jnp.int32) for _ in range(np_)],
+                    None,
+                )
+                for j in range(np_):
+                    idx = b * np_ + j
+                    rb = idx // 128
+                    col = idx % 128
+                    cnt = loc_b[j].astype(jnp.float32)
+                    c8 = (
+                        jnp.pad(cnt, ((0, 8 - self.R), (0, 0)))
+                        if self.R < 8
+                        else cnt
+                    )
+                    blocks[rb] = jnp.where(c_idx == col, c8, blocks[rb])
+            mat = blocks[0] if n_rb == 1 else jnp.concatenate(blocks, axis=0)
+            red = dcp_ar(mat)
+            out = []
+            for b in range(B):
+                out_b = []
+                for j in range(np_):
+                    idx = b * np_ + j
+                    rb = idx // 128
+                    col = idx % 128
+                    out_b.append(
+                        red[rb * 8 : rb * 8 + self.R, col : col + 1].astype(jnp.int32)
+                    )
+                out.append(out_b)
+            return out
+
+        def run_all(_):
+            def digit(i, us):
+                shift = 32 - bits * (i + 1)
+                preds_per_req = []
+                for b in range(B):
+                    u_b = us[b]
+                    cands = [
+                        u_b | lax.shift_left(jnp.int32(j), shift)
+                        for j in range(1, 2**bits)
+                    ]
+                    taus = [c ^ jnp.int32(_INT_MIN) for c in cands]
+                    preds_per_req.append([lambda k, p, t=t: k >= t for t in taus])
+                counts_all = batched_counts(preds_per_req, use_pos=False)
+                new_us = []
+                for b in range(B):
+                    j = sum((c >= k_top).astype(jnp.int32) for c in counts_all[b])
+                    new_us.append(us[b] | lax.shift_left(j, shift))
+                return tuple(new_us)
+
+            us = lax.fori_loop(
+                0,
+                32 // bits,
+                digit,
+                tuple(jnp.zeros(shape, jnp.int32) for _ in range(B)),
+            )
+            rem = 32 % bits
+            if rem:
+                preds_per_req = []
+                for b in range(B):
+                    u_b = us[b]
+                    cands = [u_b | jnp.int32(j) for j in range(1, 2**rem)]
+                    taus = [c ^ jnp.int32(_INT_MIN) for c in cands]
+                    preds_per_req.append([lambda k, p, t=t: k >= t for t in taus])
+                counts_all = batched_counts(preds_per_req, use_pos=False)
+                us = tuple(
+                    us[b] | sum((c >= k_top).astype(jnp.int32) for c in counts_all[b])
+                    for b in range(B)
+                )
+            taus = tuple(u ^ jnp.int32(_INT_MIN) for u in us)
+            ge_gt = batched_counts(
+                [
+                    [lambda k, p, t=taus[b]: k >= t, lambda k, p, t=taus[b]: k > t]
+                    for b in range(B)
+                ],
+                use_pos=False,
+            )
+            excesses = [ge_gt[b][0] > k_top for b in range(B)]
+            needs = [k_top - ge_gt[b][1] for b in range(B)]
+            any_ex = jnp.max(excesses[0].astype(jnp.int32)) > 0
+            for b in range(1, B):
+                any_ex = any_ex | (jnp.max(excesses[b].astype(jnp.int32)) > 0)
+
+            def pbit(i, ps):
+                cands = [
+                    ps[b] | lax.shift_left(jnp.int32(1), self.pos_bits - 1 - i)
+                    for b in range(B)
+                ]
+                cs = batched_counts(
+                    [
+                        [
+                            lambda k, pos, t=taus[b], cd=cands[b]: (k == t)
+                            & (pos < cd)
+                        ]
+                        for b in range(B)
+                    ],
+                    use_pos=True,
+                )
+                return tuple(
+                    jnp.where(cs[b][0] < needs[b], cands[b], ps[b]) for b in range(B)
+                )
+
+            ps = lax.fori_loop(
+                0,
+                jnp.where(any_ex, self.pos_bits, 0),
+                pbit,
+                tuple(jnp.zeros(shape, jnp.int32) for _ in range(B)),
+            )
+            p_ties = tuple(
+                jnp.where(excesses[b], ps[b], jnp.int32(2**31 - 1)) for b in range(B)
+            )
+            return taus, p_ties
+
+        def skip_all(_):
+            z = tuple(jnp.zeros(shape, jnp.int32) for _ in range(B))
+            return z, z
+
+        taus, p_ties = lax.cond(any_sel, run_all, skip_all, None)
+        for b in range(B):
+            runs[b].tau, runs[b].p_tie = taus[b], p_ties[b]
+
+    def finish_q_batched(self):
+        """Finish the single batched dsa_gather across all B*R rows."""
+        p = self._pending
+        self._pending = None
+        mk = self._mk
+        any_sel = p["any_sel"]
+        q_all = p["q_all"]
+        if q_all is None:
+            gather = mk["gather"]
+            q_all = lax.cond(
+                any_sel,
+                lambda _: gather.finish(),
+                lambda _: jnp.zeros((p["rows"], HEADS * HEAD_DIM), jnp.float32),
+                None,
+            )
+        return q_all
+
+    def select_group_batched(
+        self,
+        dsa,
+        *,
+        y,
+        q_all,
+        which,
+        pages_ref,
+        kv0s,
+        dcp_phys_ref,
+        dcp_log_ref,
+        n_locals,
+        b0: int,
+        group_size: int,
+    ):
+        """Score a group of ``group_size`` requests (indices b0 .. b0+group_size-1) into
+        keys_ref[0..group_size-1] and run ONE batched threshold selection across the group."""
+        mk = self._mk
+        runs = []
+        n_groups_list = []
+        shape = (self.R, 1)
+        iota = lax.broadcasted_iota(jnp.int32, shape, 0)
+        any_sel = kv0s[b0] + self.R - 1 > self.topk
+        for bi in range(1, group_size):
+            any_sel = any_sel | (kv0s[b0 + bi] + self.R - 1 > self.topk)
+        for bi in range(group_size):
+            b = b0 + bi
+            s, e = b * self.R, (b + 1) * self.R
+            kv0_b = kv0s[b]
+            dp_b = dcp_phys_ref.at[b] if dcp_phys_ref is not None else None
+            dl_b = dcp_log_ref.at[b] if dcp_log_ref is not None else None
+            nl_b = n_locals[b] if n_locals is not None else None
+            run_b = self.bind(
+                mk["refs"],
+                dsa.idx_caches,
+                which,
+                pages_ref.at[b],
+                dcp_phys_ref=dp_b,
+                dcp_log_ref=dl_b,
+                n_local=nl_b,
+                dcp_ar=mk.get("dcp_ar"),
+                lane=mk.get("lane", 0),
+                batch_idx=bi if self.batch_size > 1 else None,
+            )
+            run_b.prefetch(kv0_b)
+            run_b.start_row_reads(kv0_b - 1)
+            run_b.prep_key(
+                y[s:e, mk["idx_k"] : mk["idx_k"] + HEAD_DIM], dsa.knorm_w, dsa.knorm_b
+            )
+            run_b.write_keys(kv0_b - 1)
+            run_b.prep_q(q_all[s:e], y[s:e, mk["idx_w"] : mk["idx_w"] + HEADS])
+            lim_b = kv0_b + iota
+            run_b.all_sel = lim_b <= self.topk
+            run_b.selecting = (kv0_b + self.R - 1) > self.topk
+            if self.batch_size > 1 and self.dcp_lanes > 1:
+                ng_b = lax.cond(
+                    run_b.selecting,
+                    lambda _, r=run_b, k0=kv0_b, lm=lim_b: r.score(k0, lm),
+                    lambda _: jnp.int32(0),
+                    None,
+                )
+                n_groups_list.append(ng_b)
+            else:
+                run_b.select(kv0_b)
+            # Drain key-write DMAs before next request reuses shared word_ref/wsems.
+            run_b.finish()
+            runs.append(run_b)
+        if self.batch_size > 1 and self.dcp_lanes > 1:
+            self._batched_threshold(runs, n_groups_list, any_sel)
+
+        selects = []
+        for run_b in runs:
+
+            def _make_sel(r=run_b):
+                def _sel(blk, col):
+                    m = r.mask(blk, col.shape[-1])
+                    reps = col.shape[0] // self.R
+                    if reps == 1:
+                        return m
+                    if self.R % 8 != 0:
+                        m_i = jnp.where(m, jnp.int32(1), jnp.int32(0))
+                        return jnp.concatenate([m_i] * reps, axis=0) != 0
+                    return jnp.concatenate([m] * reps, axis=0)
+
+                return _sel
+
+            selects.append(_make_sel())
+        return selects
 
 
 class DsaRun:
@@ -388,17 +802,59 @@ class DsaRun:
     Rows mode: the same with ``kv0`` (rows at ``kv0 - 1 ..``) and ``write_keys(kv0 - 1)``.
     """
 
-    def __init__(self, stage: DsaStage, refs, caches, which, pages_ref):
+    def __init__(
+        self,
+        stage: DsaStage,
+        refs,
+        caches,
+        which,
+        pages_ref,
+        *,
+        dcp_phys_ref=None,
+        dcp_log_ref=None,
+        n_local=None,
+        dcp_ar=None,
+        lane=0,
+    ):
         self.s = stage
         self.buf, self.sems, self.word_ref, self.wsems, self.keys_ref = refs[:5]
         if not isinstance(caches, (list, tuple)):
             caches = [caches]
         self.caches, self.which, self.pages_ref = list(caches), which, pages_ref
+        self.dcp_phys_ref = dcp_phys_ref
+        self.dcp_log_ref = dcp_log_ref
+        self.n_local = n_local
+        self.dcp_ar = dcp_ar
+        self.lane = lane
         self.q8 = self.w = self.rec = None
         self._t0 = None  # first written token (write_keys)
         self._pref = None  # kv0 of prefetch
         self._reads = None  # t0 of start_row_reads
         self.selecting = None
+
+    def _is_owner(self, pg):
+        if self.s.dcp_lanes == 1:
+            return True
+        return (self.pages_ref[pg] % self.s.dcp_lanes) == self.lane
+
+    def _phys_slot(self, pg):
+        p = self.pages_ref[pg]
+        return p if self.s.dcp_lanes == 1 else p // self.s.dcp_lanes
+
+    def _block_pos(self, b, bp=None):
+        """[1, bp * PAGE] global token positions of block ``b``."""
+        s = self.s
+        bp = s.bp if bp is None else bp
+        n = bp * PAGE
+        if s.dcp_lanes == 1:
+            return b * n + lax.broadcasted_iota(jnp.int32, (1, n), 1)
+        off = lax.broadcasted_iota(jnp.int32, (1, PAGE), 1)
+        parts = []
+        for p in range(bp):
+            lp = self.dcp_log_ref[b * bp + p]
+            base = jnp.where(lp >= 0, lp * PAGE, jnp.int32(1 << 30))
+            parts.append(base + off)
+        return jnp.concatenate(parts, axis=1)
 
     # ----- pools (MlaStage._pools convention) -----
     def _start(self, make):
@@ -451,16 +907,28 @@ class DsaRun:
         """[(scratch row i, page index (logical), row in page, active)] of the rows a write touches."""
         r0, r_last = self._rows(t0)
         out = [
-            (i, (r0 + i) // ROWS_PER_PAGE, (r0 + i) % ROWS_PER_PAGE, r0 + i <= r_last)
+            (
+                i,
+                (r0 + i) // ROWS_PER_PAGE,
+                (r0 + i) % ROWS_PER_PAGE,
+                (r0 + i <= r_last) & self._is_owner((r0 + i) // ROWS_PER_PAGE),
+            )
             for i in range(self.s.nw)
         ]
         p0, p_last = t0 // PAGE, (t0 + self.s.R - 1) // PAGE
         for k in range(self.s.ns):  # compact: the pages' scale rows
-            out.append((self.s.nw + k, p0 + k, ROWS_PER_PAGE, p0 + k <= p_last))
+            out.append(
+                (
+                    self.s.nw + k,
+                    p0 + k,
+                    ROWS_PER_PAGE,
+                    (p0 + k <= p_last) & self._is_owner(p0 + k),
+                )
+            )
         return out
 
     def _row_copy(self, cache, page, row, i, read):
-        hbm = cache.at[pl.ds(self.pages_ref[page], 1), pl.ds(row, 1)]
+        hbm = cache.at[pl.ds(self._phys_slot(page), 1), pl.ds(row, 1)]
         vm = self.word_ref.at[pl.ds(i, 1)]
         sem = self.wsems.at[0 if read else 1, i]
         return (
@@ -527,16 +995,17 @@ class DsaRun:
     def _page_copy(self, cache, block, i, whole=False):
         s = self.s
         slot = block % s.slots
+        p_ref = self.dcp_phys_ref if s.dcp_lanes > 1 else self.pages_ref
         if (
             whole
         ):  # one DMA of the whole block from its first page (contiguous page table)
             return pltpu.make_async_copy(
-                cache.at[pl.ds(self.pages_ref[block * s.bp], s.bp)],
+                cache.at[pl.ds(p_ref[block * s.bp], s.bp)],
                 self.buf.at[slot],
                 self.sems.at[slot, 0],
             )
         return pltpu.make_async_copy(
-            cache.at[self.pages_ref[block * s.bp + i]],
+            cache.at[p_ref[block * s.bp + i]],
             self.buf.at[slot, i],
             self.sems.at[slot, i],
         )
@@ -571,6 +1040,9 @@ class DsaRun:
     def _bounds(self, kv0):
         s = self.s
         lim_max = kv0 + s.R - 1
+        if s.dcp_lanes > 1:
+            n_pages = self.n_local
+            return lim_max, n_pages, (n_pages + s.bp - 1) // s.bp
         return lim_max, (lim_max + PAGE - 1) // PAGE, (lim_max + s.n_tok - 1) // s.n_tok
 
     def prefetch(self, kv0):
@@ -590,6 +1062,13 @@ class DsaRun:
         """Copies the merged record rows (``word_ref``) into block ``b``'s VMEM copy: the block DMA
         may have read the rows before (or while) ``write_keys`` stored them."""
         s = self.s
+        if s.dcp_lanes > 1:
+            for i, pg, row, live in self._row_list(self._t0):
+                for p in range(s.bp):
+                    @pl.when(live & (self.dcp_log_ref[b * s.bp + p] == pg))
+                    def _(p=p, i=i, row=row):
+                        self.buf[slot, p, row] = self.word_ref[i, 0]
+            return
         for i, pg, row, live in self._row_list(self._t0):
             page = pg - b * s.bp
 
@@ -632,7 +1111,7 @@ class DsaRun:
                 r = jnp.maximum(st[h].astype(jnp.bfloat16), 0)
                 acc = acc + r.astype(jnp.float32) * w[:, h : h + 1]
         acc = acc * scale
-        pos = b * n + lax.broadcasted_iota(jnp.int32, acc.shape, 1)
+        pos = self._block_pos(b)
         return jnp.where(pos < lim, acc, -jnp.inf)
 
     def _store_keys(self, b, keys):
@@ -684,22 +1163,36 @@ class DsaRun:
         return n_groups
 
     # ----- 4. threshold selection -----
-    def _counts(self, n_groups, preds):
-        """``[sum(pred(keys, pos)) for pred in preds]`` per row over the scored groups, each [1, 1]
-        (decode) or [R, 1]; the predicates share one pass over the keys."""
+    def _local_counts(self, n_groups, preds, *, use_pos: bool = True):
+        """Local (pre-allreduce) ``[sum(pred(keys, pos)) for pred in preds]`` per row."""
         s = self.s
         n = s.n_tok * s.group
         np_ = len(preds)
+
+        def _group_pos(g):
+            if not use_pos:
+                return None
+            if s.dcp_lanes == 1:
+                if s.R == 1:
+                    nr = n // 128
+                    return (
+                        g * n
+                        + lax.broadcasted_iota(jnp.int32, (nr, 128), 0) * 128
+                        + lax.broadcasted_iota(jnp.int32, (nr, 128), 1)
+                    )
+                return g * n + lax.broadcasted_iota(jnp.int32, (s.R, n), 1)
+            parts = [self._block_pos(g * s.group + j) for j in range(s.group)]
+            flat_pos = jnp.concatenate(parts, axis=1)  # [1, n]
+            if s.R == 1:
+                return flat_pos.reshape(n // 128, 128)
+            return jnp.broadcast_to(flat_pos, (s.R, n))
+
         if s.R == 1:
             nr = n // 128
 
             def body(g, accs):
                 k = self.keys_ref[pl.ds(pl.multiple_of(g * nr, nr), nr), :]
-                pos = (
-                    g * n
-                    + lax.broadcasted_iota(jnp.int32, k.shape, 0) * 128
-                    + lax.broadcasted_iota(jnp.int32, k.shape, 1)
-                )
+                pos = _group_pos(g)
                 out = []
                 for pred, acc in zip(preds, accs):
                     v = pred(k, pos).astype(jnp.int32)
@@ -717,7 +1210,7 @@ class DsaRun:
 
         def body(g, accs):
             k = self.keys_ref[:, pl.ds(pl.multiple_of(g * n, n), n)]
-            pos = g * n + lax.broadcasted_iota(jnp.int32, k.shape, 1)
+            pos = _group_pos(g)
             out = []
             for pred, acc in zip(preds, accs):
                 v = pred(k, pos).astype(jnp.int32)
@@ -729,6 +1222,30 @@ class DsaRun:
         z = tuple(jnp.zeros((s.R, 128), jnp.int32) for _ in range(np_))
         accs = lax.fori_loop(0, n_groups, body, z)
         return [jnp.sum(a, axis=1, keepdims=True) for a in accs]
+
+    def _counts(self, n_groups, preds, *, use_pos: bool = True):
+        """``[sum(pred(keys, pos)) for pred in preds]`` per row over the scored groups, each [1, 1]
+        (decode) or [R, 1]; the predicates share one pass over the keys."""
+        s = self.s
+        np_ = len(preds)
+        local = self._local_counts(n_groups, preds, use_pos=use_pos)
+        if s.dcp_lanes == 1:
+            return local
+        rows_r = 1 if s.R == 1 else s.R
+        ar_rows = self.dcp_ar.spec.rows
+        mat = jnp.zeros((ar_rows, 128), jnp.float32)
+        c_idx = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
+        top = jnp.zeros((8, 128), jnp.float32)
+        for j, cnt in enumerate(local):
+            c8 = (
+                jnp.pad(cnt.astype(jnp.float32), ((0, 8 - rows_r), (0, 0)))
+                if rows_r < 8
+                else cnt.astype(jnp.float32)
+            )
+            top = jnp.where(c_idx == j, c8, top)
+        mat = top if ar_rows == 8 else mat.at[:8].set(top)
+        red = self.dcp_ar(mat)
+        return [red[:rows_r, j : j + 1].astype(jnp.int32) for j in range(np_)]
 
     def _threshold(self, n_groups):
         """(tau, p_tie) [R or 1, 1]: the top-k keys are ``key > tau | (key == tau & pos <= p_tie)``.
@@ -743,16 +1260,27 @@ class DsaRun:
             shift = 32 - bits * (i + 1)
             cands = [u | lax.shift_left(jnp.int32(j), shift) for j in range(1, 2**bits)]
             taus = [c ^ jnp.int32(_INT_MIN) for c in cands]
-            counts = self._counts(n_groups, [lambda k, p, t=t: k >= t for t in taus])
+            counts = self._counts(
+                n_groups, [lambda k, p, t=t: k >= t for t in taus], use_pos=False
+            )
             j = sum(
                 (c >= k_top).astype(jnp.int32) for c in counts
             )  # counts fall with j
             return u | lax.shift_left(j, shift)
 
         u = lax.fori_loop(0, 32 // bits, digit, jnp.zeros(shape, jnp.int32))
+        rem = 32 % bits
+        if rem:
+            cands = [u | jnp.int32(j) for j in range(1, 2**rem)]
+            taus = [c ^ jnp.int32(_INT_MIN) for c in cands]
+            counts = self._counts(
+                n_groups, [lambda k, p, t=t: k >= t for t in taus], use_pos=False
+            )
+            j = sum((c >= k_top).astype(jnp.int32) for c in counts)
+            u = u | j
         tau = u ^ jnp.int32(_INT_MIN)
         n_ge, n_gt = self._counts(
-            n_groups, [lambda k, p: k >= tau, lambda k, p: k > tau]
+            n_groups, [lambda k, p: k >= tau, lambda k, p: k > tau], use_pos=False
         )
         excess = n_ge > k_top
         need = k_top - n_gt
@@ -800,6 +1328,6 @@ class DsaRun:
             k = jnp.concatenate([k[i : i + 1] for i in range(nr)], axis=1)
         else:
             k = self.keys_ref[:, pl.ds(pl.multiple_of(b * n_tok, n_tok), n_tok)]
-        pos = b * n_tok + lax.broadcasted_iota(jnp.int32, k.shape, 1)
+        pos = self._block_pos(b, n_tok // PAGE)
         m = (k > self.tau) | ((k == self.tau) & (pos <= self.p_tie))
         return m | self.all_sel

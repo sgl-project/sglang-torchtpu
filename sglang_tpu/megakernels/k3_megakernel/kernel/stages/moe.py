@@ -48,8 +48,11 @@ from sglang_tpu.megakernels.k3_megakernel.kernel.stages.common import (
 from sglang_tpu.megakernels.k3_megakernel.kernel.stages.expert import (
     down_dot,
     down_dot_dequant,
+    down_dot_fp4_qblock,
     down_dot_pair,
     gate_up_dot,
+    gate_up_dot_fp4,
+    gate_up_dot_fp4_qblock,
     situ_and_mul,
 )
 
@@ -143,7 +146,7 @@ def _route_owners_generic(
     balancing of the route counts of h and h + 1 (one route = one expert slice of work).
     Every rank computes the same plan from the same ids. Works on traced and concrete
     values. ``balance=False`` keeps every route on its owner (replica slots unused)."""
-    hosts, eh, reps = layout.topo.hosts, layout.experts_per_host, layout.replica_count
+    hosts, eh, reps = layout.ep_size, layout.experts_per_host, layout.replica_count
     owner = [
         sum(((e >= h * eh).astype(jnp.int32) for h in range(1, hosts)), jnp.int32(0))
         for e in ids
@@ -286,8 +289,12 @@ class MoeStage:
         self.down_dequant = down_dequant
         # Rows per expert of the expert_down_scale family as stored in HBM (0: lane_inter / 32);
         # the ring slots match so each expert is one whole-slot DMA (see expert._scale_rows).
-        self.down_scale_rows = down_scale_rows or layout.lane_inter // 32
-        assert self.down_scale_rows >= layout.lane_inter // 32, down_scale_rows
+        self.down_scale_rows = down_scale_rows or relax.down_scale_rows(
+            layout.lane_inter
+        )
+        assert self.down_scale_rows >= layout.lane_inter // (
+            relax.down_qblock or 32
+        ), self.down_scale_rows
         self.debug = debug
         assert ring % 2 == 0 or not pair_down, ring
         self.relax = relax
@@ -350,11 +357,25 @@ class MoeStage:
         shapes = []
         for k, n in self.streams.values():
             shapes += stream_scratch(k, n, self.relax.dense_dtype)
-        shapes += [
-            pltpu.VMEM((self.ring, d.latent, 2 * li), jnp.float8_e4m3fn),
-            pltpu.VMEM((self.ring, 1, 2 * li), jnp.float32),
+        if self.relax.gu_qblock:
+            gu_shapes = [
+                pltpu.VMEM((self.ring, d.latent // 2, 2 * li), jnp.uint8),
+                pltpu.VMEM((self.ring, self.relax.gu_scale_rows, 2 * li), jnp.float32),
+            ]
+        elif self.relax.gu_fp4:
+            gu_shapes = [
+                pltpu.VMEM((self.ring, d.latent // 2, 2 * li), jnp.uint8),
+                pltpu.VMEM((self.ring, d.latent // 32, 2 * li), jnp.uint8),
+            ]
+        else:
+            gu_shapes = [
+                pltpu.VMEM((self.ring, d.latent, 2 * li), jnp.float8_e4m3fn),
+                pltpu.VMEM((self.ring, 1, 2 * li), jnp.float32),
+            ]
+        dn_scale_dt = jnp.float32 if self.relax.down_qblock else jnp.uint8
+        shapes += gu_shapes + [
             pltpu.VMEM((self.ring, li // 2, d.latent), jnp.uint8),
-            pltpu.VMEM((self.ring, self.down_scale_rows, d.latent), jnp.uint8),
+            pltpu.VMEM((self.ring, self.down_scale_rows, d.latent), dn_scale_dt),
             pltpu.SemaphoreType.DMA((self.ring, 4)),
             pltpu.VMEM((r, d.latent), jnp.float32),  # gathered latent (bf16 values)
             pltpu.VMEM((r, d.latent), jnp.float32),  # routed accumulator
@@ -435,19 +456,58 @@ class MoeStage:
         elif self.fast_topk and 2 * rp == 1024:
             if "moe_topk2" in self.debug:
                 self._topk_rows(choice + bias_ref[...] * 0.0, full, ids_out, w_out)
-            tie = self._topk_rows(choice, full, ids_out, w_out)
+            if r >= 32:
+                self._topk_rows_exact(choice, full, ids_out, w_out)
+            else:
+                tie = self._topk_rows(choice, full, ids_out, w_out)
 
-            @pl.when(tie)
-            def _():
-                self._topk_reference(choice, full, ids_out, w_out)
+                @pl.when(tie)
+                def _():
+                    self._topk_reference(choice, full, ids_out, w_out)
         else:
             self._topk_reference(choice, full, ids_out, w_out)
 
+    def _topk_rows_exact(self, choice, full, ids_out, w_out):
+        """Exact ``_topk_reference`` for multi-batch rows (``r >= 16``): breaks ties
+        deterministically by lowest column index via ``jnp.max`` on reversed column indices
+        without any scalar fallback."""
+        d, r = self.layout.dims, self.rows
+        rp = self.layout.router_pad
+        cols_i32 = jax.lax.broadcasted_iota(jnp.int32, choice.shape, 1)
+        rev_cols = (1024 - cols_i32).astype(jnp.float32)
+        neg_one = jnp.asarray(-1.0, jnp.float32)
+        rowsum = lambda v: jnp.sum(v, axis=1, keepdims=True)
+        work = choice
+        idx, wts = [], []
+        for _ in range(d.top_k):
+            hit = work == jnp.max(work, axis=1, keepdims=True)
+            win_col = (
+                1024
+                - jnp.max(
+                    jnp.where(hit, rev_cols, neg_one), axis=1, keepdims=True
+                ).astype(jnp.int32)
+            )
+            win = cols_i32 == win_col
+            idx.append(win_col)
+            wts.append(rowsum(jnp.where(win, full, 0.0)))
+            work = jnp.where(win, _NEG, work)
+        total = wts[0]
+        for w in wts[1:]:
+            total = total + w
+        denom = total + 1e-20
+        for k in range(d.top_k):
+            e = jnp.clip(
+                (idx[k] // rp) * self.layout.router_cols + idx[k] % rp,
+                0,
+                d.num_experts - 1,
+            )  # [R, 1]
+            wn = wts[k] / denom
+            for row in range(r):
+                ids_out[row * d.top_k + k] = jnp.sum(e[row : row + 1])
+                w_out[row * d.top_k + k] = jnp.sum(wn[row : row + 1])
+
     def _topk_rows(self, choice, full, ids_out, w_out):
-        """``_topk_reference`` for all rows at once: each step takes every row's maximum over its
-        1024 columns (one lane reduction for the ``[R, 1024]`` block), the winners' columns and
-        scores come from independent reductions. Without ties the picks and every rounding equal
-        the reference's; returns a scalar flag set when some row's step maximum was not unique."""
+        """``_topk_reference`` for all rows at once (used for ``r < 16``, e.g. ``bs=1``)."""
         d, r = self.layout.dims, self.rows
         rp = self.layout.router_pad
         cols = jax.lax.broadcasted_iota(jnp.int32, choice.shape, 1).astype(jnp.float32)
@@ -572,7 +632,7 @@ class MoeStage:
 
     def _compact_routes(self, me, ids_ref, w_ref, lid, lrow, lw, count):
         lay, d = self.layout, self.layout.dims
-        host = me // lay.topo.lanes
+        host = me // lay.expert_tp
         n_routes = self.rows * d.top_k
         n = jnp.int32(0)
         if packed_balance(lay, self.replica_balance):
@@ -682,14 +742,54 @@ class MoeStage:
         row (``wmat[j * R + row]``, 0 for rows that did not pick it). ``early`` = (w, ring, sems):
         the first ``ring`` distinct experts' weight DMAs start as they are found (``count[1]``)."""
         lay, d, rows = self.layout, self.layout.dims, self.rows
-        host = me // lay.topo.lanes
+        host = me // lay.expert_tp
         n_routes = rows * d.top_k
+        count[0] = 0
+        if not self._distinct_balance and rows >= 32:
+            hosts, eh = lay.ep_size, lay.experts_per_host
+
+            @pl.loop(0, n_routes)
+            def _(i):
+                eid = ids_ref[i]
+                owner = sum(
+                    ((eid >= h * eh).astype(jnp.int32) for h in range(1, hosts)),
+                    jnp.int32(0),
+                )
+
+                @pl.when(owner == host)
+                def _():
+                    e = eid - owner * eh
+
+                    @pl.when(seen[e] == 0)
+                    def _():
+                        n = count[0]
+                        lid[n] = e
+                        seen[e] = n + 1
+                        count[0] = n + 1
+                        if early is not None:
+
+                            @pl.when(n < self.ring)
+                            def _():
+                                for cp in self._expert_copies(*early, n, lid):
+                                    cp.start()
+                                count[1] = n + 1
+
+                        @pl.loop(0, rows)
+                        def _(r):
+                            wmat[n * rows + r] = 0.0
+
+                    j = seen[e] - 1
+                    wmat[j * rows + i // d.top_k] = w_ref[i]
+
+            @pl.loop(0, count[0])
+            def _(j):
+                seen[lid[j]] = 0
+            return
         ids = [ids_ref[i] for i in range(n_routes)]
         if self._distinct_balance:
             servers, slots = self._distinct_owners(ids, seen)
         else:
             servers, slots = route_owners(ids, lay, balance=False)
-        count[0] = 0
         for i in range(n_routes):
 
             @pl.when(servers[i] == host)
@@ -740,8 +840,19 @@ class MoeStage:
             return col
 
         def down_rows(a, slot):
+            if self.relax.down_qblock:
+                return down_dot_fp4_qblock(
+                    a, ring[2].at[slot], ring[3].at[slot], block=self.relax.down_qblock
+                )
             dot = down_dot_dequant if self.down_dequant else down_dot
             return dot(a, ring[2].at[slot], ring[3].at[slot])
+
+        def down_one(a_r, slot):
+            if self.relax.down_qblock:
+                return down_dot_fp4_qblock(
+                    a_r, ring[2].at[slot], ring[3].at[slot], block=self.relax.down_qblock
+                )
+            return down_dot(a_r, ring[2].at[slot], ring[3].at[slot])
 
         def down_one_row(j, a, slot):
             """An expert picked by one row only (most at R = 8) runs its down projection on that
@@ -760,7 +871,7 @@ class MoeStage:
                     axis=0,
                     keepdims=True,
                 ).astype(jnp.bfloat16)
-                part = down_dot(a_r, ring[2].at[slot], ring[3].at[slot])
+                part = down_one(a_r, slot)
                 acc_vmem[pl.ds(r1, 1), :] += part * wmat[j * rows + r1]
 
             @pl.when(jnp.logical_not(one))
@@ -770,12 +881,32 @@ class MoeStage:
         def single(j):
             slot = j % self.ring
             self._wait(w, ring, sems, j, lid, 0)
-            a = self._act(ring, slot, x)
-            self._refill(w, ring, sems, j, lid, n, 0)
-            self._wait(w, ring, sems, j, lid, 1)
             if self.single_rows:
-                down_one_row(j, a, slot)
+                picked = [
+                    (wmat[j * rows + r] != 0.0).astype(jnp.int32) for r in range(rows)
+                ]
+                one = sum(picked) == 1
+                r1 = sum(picked[r] * r for r in range(1, rows))
+
+                @pl.when(one)
+                def _():
+                    x_r = lat_vmem[pl.ds(r1, 1), :].astype(jnp.bfloat16)
+                    a_r = self._act(ring, slot, x_r)
+                    self._refill(w, ring, sems, j, lid, n, 0)
+                    self._wait(w, ring, sems, j, lid, 1)
+                    part = down_one(a_r, slot)
+                    acc_vmem[pl.ds(r1, 1), :] += part * wmat[j * rows + r1]
+
+                @pl.when(jnp.logical_not(one))
+                def _():
+                    a = self._act(ring, slot, x)
+                    self._refill(w, ring, sems, j, lid, n, 0)
+                    self._wait(w, ring, sems, j, lid, 1)
+                    acc_vmem[...] += down_rows(a, slot) * weights(j)
             else:
+                a = self._act(ring, slot, x)
+                self._refill(w, ring, sems, j, lid, n, 0)
+                self._wait(w, ring, sems, j, lid, 1)
                 acc_vmem[...] += down_rows(a, slot) * weights(j)
             self._refill(w, ring, sems, j, lid, n, 1)
 
@@ -795,9 +926,20 @@ class MoeStage:
             for j in (j0, j0 + 1):
                 self._refill(w, ring, sems, j, lid, n, 0)
                 self._wait(w, ring, sems, j, lid, 1)
-            p0, p1 = down_dot_pair(
-                a0, a1, ring[2].at[pl.ds(slot, 2)], ring[3].at[pl.ds(slot, 2)]
-            )
+            if self.relax.down_qblock:
+                p0 = down_dot_fp4_qblock(
+                    a0, ring[2].at[slot], ring[3].at[slot], block=self.relax.down_qblock
+                )
+                p1 = down_dot_fp4_qblock(
+                    a1,
+                    ring[2].at[slot + 1],
+                    ring[3].at[slot + 1],
+                    block=self.relax.down_qblock,
+                )
+            else:
+                p0, p1 = down_dot_pair(
+                    a0, a1, ring[2].at[pl.ds(slot, 2)], ring[3].at[pl.ds(slot, 2)]
+                )
             acc_vmem[...] += p0 * weights(j0)
             acc_vmem[...] += p1 * weights(j0 + 1)
             for j in (j0, j0 + 1):
@@ -851,7 +993,7 @@ class MoeStage:
         """``(on_pick, undo)`` for ``_route``: a picked expert of this host gets the next
         ring slot (the order ``_compact_local`` reproduces); ``undo`` drains those DMAs."""
         eh = self.layout.experts_per_host
-        host = me // self.layout.topo.lanes
+        host = me // self.layout.expert_tp
         # With balanced replicas a replicable route may move: only the others start here.
         reps = (
             self.layout.replica_count
@@ -883,7 +1025,13 @@ class MoeStage:
 
     def _act(self, ring, slot, x):
         d = self.layout.dims
-        gu = gate_up_dot(x, ring[0].at[slot], ring[1].at[slot])
+        if self.relax.gu_qblock:
+            gu = gate_up_dot_fp4_qblock(
+                x, ring[0].at[slot], ring[1].at[slot], block=self.relax.gu_qblock
+            )
+        else:
+            gu_fn = gate_up_dot_fp4 if self.relax.gu_fp4 else gate_up_dot
+            gu = gu_fn(x, ring[0].at[slot], ring[1].at[slot])
         return situ_and_mul(gu, beta=d.situ_beta, linear_beta=d.situ_linear_beta)
 
     def _experts_paired(self, w, ring, sems, lat_vmem, acc_vmem, lid, lrow, lw, count):
@@ -906,9 +1054,20 @@ class MoeStage:
             for j in (j0, j0 + 1):
                 self._refill(w, ring, sems, j, lid, n, 0)
                 self._wait(w, ring, sems, j, lid, 1)
-            p0, p1 = down_dot_pair(
-                a0, a1, ring[2].at[pl.ds(slot, 2)], ring[3].at[pl.ds(slot, 2)]
-            )
+            if self.relax.down_qblock:
+                p0 = down_dot_fp4_qblock(
+                    a0, ring[2].at[slot], ring[3].at[slot], block=self.relax.down_qblock
+                )
+                p1 = down_dot_fp4_qblock(
+                    a1,
+                    ring[2].at[slot + 1],
+                    ring[3].at[slot + 1],
+                    block=self.relax.down_qblock,
+                )
+            else:
+                p0, p1 = down_dot_pair(
+                    a0, a1, ring[2].at[pl.ds(slot, 2)], ring[3].at[pl.ds(slot, 2)]
+                )
             acc_vmem[pl.ds(lrow[j0], 1), :] += p0 * lw[j0]
             acc_vmem[pl.ds(lrow[j0 + 1], 1), :] += p1 * lw[j0 + 1]
             for j in (j0, j0 + 1):
@@ -921,7 +1080,12 @@ class MoeStage:
             self._wait(w, ring, sems, j, lid, 0)
             a = self._act(ring, slot, row_x(j))
             self._wait(w, ring, sems, j, lid, 1)
-            part = down_dot(a, ring[2].at[slot], ring[3].at[slot])
+            if self.relax.down_qblock:
+                part = down_dot_fp4_qblock(
+                    a, ring[2].at[slot], ring[3].at[slot], block=self.relax.down_qblock
+                )
+            else:
+                part = down_dot(a, ring[2].at[slot], ring[3].at[slot])
             acc_vmem[pl.ds(lrow[j], 1), :] += part * lw[j]
 
     def _experts(
@@ -943,13 +1107,30 @@ class MoeStage:
             self._wait(w, ring, sems, j, lid, 0)
             if math:
                 x = lat_vmem[pl.ds(row, 1), :].astype(jnp.bfloat16)
-                gu = gate_up_dot(x, ring[0].at[slot], ring[1].at[slot])
+                if self.relax.gu_qblock:
+                    gu = gate_up_dot_fp4_qblock(
+                        x,
+                        ring[0].at[slot],
+                        ring[1].at[slot],
+                        block=self.relax.gu_qblock,
+                    )
+                else:
+                    gu_fn = gate_up_dot_fp4 if self.relax.gu_fp4 else gate_up_dot
+                    gu = gu_fn(x, ring[0].at[slot], ring[1].at[slot])
             self._refill(w, ring, sems, j, lid, n, 0)
             if math:
                 a = situ_and_mul(gu, beta=d.situ_beta, linear_beta=d.situ_linear_beta)
             self._wait(w, ring, sems, j, lid, 1)
             if math:
-                part = down_dot(a, ring[2].at[slot], ring[3].at[slot])
+                if self.relax.down_qblock:
+                    part = down_dot_fp4_qblock(
+                        a,
+                        ring[2].at[slot],
+                        ring[3].at[slot],
+                        block=self.relax.down_qblock,
+                    )
+                else:
+                    part = down_dot(a, ring[2].at[slot], ring[3].at[slot])
                 acc_vmem[pl.ds(row, 1), :] += part * lw[j]
             self._refill(w, ring, sems, j, lid, n, 1)
 
