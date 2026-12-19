@@ -337,6 +337,16 @@ def _alias_tiled_ids_kv(c: MKConfig) -> bool:
     return bool(c.row_tile and c.alias_tiled_temps and c.kv_dim == LANE)
 
 
+def _alias_tiled_route_attn_stage(c: MKConfig) -> bool:
+    """vmem_trim: route_v [route_rows, LANE] i32 in attn_stage (dead after attention)."""
+    return bool(
+        c.vmem_trim
+        and c.row_tile > 0
+        and c.rows_per_req % 8 == 0
+        and route_rows(c) <= c.kv_heads * c.rows_per_req * c.g
+    )
+
+
 def _alias_tiled_obuf_ysend(c: MKConfig) -> bool:
     ob_n = 4 if (c.tiled_o_rot or c.pair_o_rs) else 2
     return bool(
@@ -469,7 +479,11 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
         ("ids_s", smem((8 if c.vec_route else R, LANE), jnp.int32)),
         ("seen", smem((c.n_experts_padded,), jnp.int32)),
         ("blk_end", smem((max(c.tp, 8),), jnp.int32)),
-        ("route_v", vmem((route_rows(c), LANE), jnp.int32)),
+        *(
+            []
+            if _alias_tiled_route_attn_stage(c)
+            else [("route_v", vmem((route_rows(c), LANE), jnp.int32))]
+        ),
         ("route_s", smem((route_rows(c), LANE), jnp.int32)),
         ("route_sem", pltpu.SemaphoreType.DMA((1,))),
         ("h_stream", pmem((R, H), f32)),
