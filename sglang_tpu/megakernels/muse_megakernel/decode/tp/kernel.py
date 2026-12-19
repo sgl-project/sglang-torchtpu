@@ -94,6 +94,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     few_rows,
     fold_groups,
     n_expert_refs,
+    owner_window_rows,
     route_blocks,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.route import (
@@ -106,7 +107,9 @@ from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TS_AUX,
     _TS_LOCAL,
     WEIGHT_NAMES,
+    _alias_btile_lhs,
     _alias_f_into_y,
+    _alias_lhs_w13,
     _alias_oag_into_f,
     _alias_pads_into_y,
     _alias_pool_ysend,
@@ -117,6 +120,8 @@ from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _alias_tiled_padu_attn,
     _alias_tiled_xfull_attn,
     _alias_tiled_xfull_q,
+    _alias_trim_small_scratch,
+    _alias_u_padu,
     _alias_u_xfull,
     scratch_plan,
 )
@@ -282,7 +287,12 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             S["final_norm"] = S["smalls"].at[1 - (c.n_layers - 1) % 2, pl.ds(0, 8)]
             S["f_send"] = S["o_send"]
             # lifetimes: o_ag, then the pool all-gather, then f_ag (u_send: after the experts)
-            S["pool_send"] = S["o_send"].at[:, pl.ds(0, c.expert_hidden_local // 2)]
+            pl_w = c.expert_hidden_local // 2
+            S["pool_send"] = (
+                S["xfull"].at[:, pl.ds(0, pl_w)]
+                if _alias_tiled_osend_xfull(c)
+                else S["o_send"].at[:, pl.ds(0, pl_w)]
+            )
         if _alias_u_xfull(c):
             S["u_send"] = S["xfull"].at[pl.ds(0, c.rows_per_dev), pl.ds(0, u_w)]
         if _alias_tiled_ids_kv(c):
@@ -301,12 +311,35 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 .reshape(c.tp, (R * K) // c.tp, yw)
                 .at[:, pl.ds(0, R), pl.ds(0, c.expert_hidden_local // 2)]
             )
+        lhs_3d = _alias_lhs_w13(c)
+        k.lhs_3d = lhs_3d
+        if lhs_3d:
+            w13_lhs = (
+                S["w13"].at[pl.ds(4, 2)].reshape(c.tp, 128, Hl).bitcast(jnp.bfloat16)
+            )
+            S["lhs"] = w13_lhs if R == 256 else w13_lhs.at[:, pl.ds(0, R), :]
         n_live = meta_ref[0]
         k.n_live = n_live
         tp_rank = meta_ref[1]
         k.tp_rank = tp_rank
         me = jax.lax.axis_index(axis) if c.tp > 1 else 0
         k.me = me
+        if _alias_u_padu(c):
+            S["u_send"] = S["pad_u"].at[me]
+        if _alias_trim_small_scratch(c):
+            S["rope_blk"] = (
+                S["ids_v"]
+                .bitcast(jnp.float32)
+                .reshape(R // 8, 8, 2 * c.head_dim)
+                .at[pl.ds(0, 8), :, :]
+            )
+            win_wk = owner_window_rows(c)
+            S["wk_s"] = (
+                S["ids_v"]
+                .bitcast(jnp.float32)
+                .reshape(R // K, K, LANE)
+                .at[pl.ds(0, win_wk), :, :]
+            )
 
         def kv_buf_of(l):
             if isinstance(l, int):
@@ -389,6 +422,11 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 "o1": S.get("pad_o1"),
                 "f1": S.get("pad_f1"),
             }
+        per_src_rsems = {}
+        if "u_rsems" in S:
+            per_src_rsems["u"] = S["u_rsems"]
+        if "pool_per_src_rsems" in S:
+            per_src_rsems["pool"] = S["pool_per_src_rsems"]
         coll = Coll(
             c.tp,
             me,
@@ -401,6 +439,8 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             pair_ssems=S.get("pair_ssems"),
             pair_rsems=S.get("pair_rsems"),
             can_pair_fold=can_pair_fold,
+            pair_ag_relay=bool(c.pair_ag_relay),
+            pair_per_src_rsems=per_src_rsems or None,
         )
         k.coll = coll
         # rotated o-proj columns: this device's own reduce-scatter block streams last
@@ -829,11 +869,15 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     .reshape(c.kv_ring, c.chunk_pages * ps // LANE, c.sal_words, LANE)
                 )
             if c.kv_sal:
-                # every chunk the slots hold; the ring uses the first kv_ring
-                n_chunks = math.prod(S["w13"].shape) // (
-                    c.sal_words * c.chunk_pages * ps
+                # only the first kv_slots of w13 back the KV ring (slots [4:6] may alias lhs)
+                kv_slots = (c.kv_ring_depth or c.expert_depth) + 1
+                w13_kv = (
+                    S["w13"].at[pl.ds(0, kv_slots)]
+                    if kv_slots < S["w13"].shape[0]
+                    else S["w13"]
                 )
-                return S["w13"].reshape(n_chunks, c.sal_words, c.chunk_pages * ps)
+                n_chunks = math.prod(w13_kv.shape) // (c.sal_words * c.chunk_pages * ps)
+                return w13_kv.reshape(n_chunks, c.sal_words, c.chunk_pages * ps)
             return S["kv_chunk"]
 
         def ring_words(geo, slot, off=0, n=None):
@@ -1018,7 +1062,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         k.divmod_nn = divmod_nn
 
         def route_get(field, i):
-            """vec_route table entry (0 expert, 1 count, 2 offset, 3 pair, 5 blk_end, 6 blk_mid, 7 blk_mid8)."""
+            """vec_route table entry (0 expert, 1 count, 2 offset, 3 pair, 5 blk_end, 6 blk_mid, 7 blk_mid8, 8 blk_mid16)."""
             if field >= 5:
                 return S["route_s"][4 * NBR + 1 + (field - 5), i]
             hi, lo = divmod_nn(i, LANE)
@@ -1036,6 +1080,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     "blk_end": 5,
                     "blk_mid": 6,
                     "blk_mid8": 7,
+                    "blk_mid16": 8,
                 }[name],
                 i,
             )
@@ -1382,17 +1427,24 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         def hag_start(kind, src, pad, t, tsems):
             """Producer: row tile t of src into pad[me] here and on the other chips."""
             pad[me, rows_of(t)] = src[rows_of(t)]
+            if c.pair_ag_relay:
+                ptsems = S["oag_ptsems"] if kind == "o_ag" else S["fag_ptsems"]
+                hag_fwd(kind, pad, t, ptsems, p_chip).start()
             for d in (1, 2, 3):
                 hag_cross(kind, src, pad, t, tsems, d).start()
 
         k.hag_start = hag_start
 
         def hag_forward(kind, src, pad, tsems, t, ptsems):
-            """Waits for tile t from the other chips, then forwards this core's four to the partner."""
+            """Waits for tile t from the other chips, then forwards this core's slots to the partner."""
             for d in (1, 2, 3):
                 hag_cross(kind, src, pad, t, tsems, d).wait_recv()
-            for ck in range(4):
-                hag_fwd(kind, pad, t, ptsems, ck).start()
+            if c.pair_ag_relay:
+                for d in (1, 2, 3):
+                    hag_fwd(kind, pad, t, ptsems, jnp.bitwise_xor(p_chip, d)).start()
+            else:
+                for ck in range(4):
+                    hag_fwd(kind, pad, t, ptsems, ck).start()
 
         k.hag_forward = hag_forward
 
@@ -1407,16 +1459,23 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         pipe_u = bool(c.pipe_ag and c.tiled_vmem_y < 2 and c.rows_per_dev % 8 == 0)
         k.pipe_u = pipe_u
         n_ut = c.rows_per_dev // 8
+        u_alias = _alias_u_padu(c)
 
         def u_rows(j):
             return pl.ds(pl.multiple_of(j * 8, 8), 8)
 
         def u_cross(j, d):
+            src = S["pad_u"].at[me, u_rows(j)] if u_alias else S["u_send"].at[u_rows(j)]
+            rsem = (
+                S["uag_tsems"].at[j, p_chip]
+                if c.pair_ag_relay
+                else S["uag_tsems"].at[j]
+            )
             return pltpu.make_async_remote_copy(
-                src_ref=S["u_send"].at[u_rows(j)],
+                src_ref=src,
                 dst_ref=S["pad_u"].at[me, u_rows(j)],
                 send_sem=S["tc_ssems"].at[_TC["u"]],
-                recv_sem=S["uag_tsems"].at[j],
+                recv_sem=rsem,
                 device_id=(2 * jnp.bitwise_xor(p_chip, d) + p_core,),
             )
 
@@ -1430,7 +1489,10 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             )
 
         def u_start(j):
-            S["pad_u"][me, u_rows(j)] = S["u_send"][u_rows(j)]
+            if not u_alias:
+                S["pad_u"][me, u_rows(j)] = S["u_send"][u_rows(j)]
+            if c.pair_ag_relay:
+                u_fwd(j, p_chip).start()
             for d in (1, 2, 3):
                 u_cross(j, d).start()
 
@@ -1438,11 +1500,21 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
 
         def u_finish():
             """Every owner block's tiles here: cross arrivals forwarded, forwards received."""
-            for j in range(n_ut):
-                for d in (1, 2, 3):
-                    u_cross(j, d).wait_recv()
-                for ck in range(4):
-                    u_fwd(j, ck).start()
+            if c.pair_ag_relay:
+                for j in range(n_ut):
+                    tmpl = S["pad_u"].at[0, u_rows(j)]
+                    for d in (1, 2, 3):
+                        far_chip = jnp.bitwise_xor(p_chip, d)
+                        pltpu.make_async_copy(
+                            tmpl, tmpl, S["uag_tsems"].at[j, far_chip]
+                        ).wait()
+                        u_fwd(j, far_chip).start()
+            else:
+                for j in range(n_ut):
+                    for d in (1, 2, 3):
+                        u_cross(j, d).wait_recv()
+                    for ck in range(4):
+                        u_fwd(j, ck).start()
             for j in range(n_ut):
                 for ck in range(4):
                     u_fwd(j, ck).wait_recv()
@@ -1537,42 +1609,83 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 _, ki, ni, _, _, _ = ws.tiles[t]
                 col = ws.phys_col(name, ni)
                 c0 = ni * tn if col_off is None else col_off(ni)
-                w = ws.buf.at[t % ws.slots].bitcast(dt)[pl.ds(0, tk), pl.ds(0, tn)]
-                for m0 in range(0, R, MR):
-                    lhs_sub = S["lhs"][pl.ds(m0, MR), pl.ds(ki * tk, tk)]
-                    if use_fp8_lhs:
-                        lhs_sub = lhs_sub.astype(jnp.float8_e4m3fn)
-                    part = jnp.dot(
-                        lhs_sub,
-                        w,
-                        preferred_element_type=f32,
-                    )
-                    if ki > 0:
-                        part = S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] + part
-                    if ki == nk - 1:
-                        row_sc = (
-                            S["wsel_v"][pl.ds(m0, MR), pl.ds(0, 1)]
-                            if undo_row_sc
-                            else None
+                w_ref = ws.buf.at[ws._slot(l, t)].bitcast(dt)
+                if lhs_3d:
+                    assert tk % Hl == 0
+                    b0 = (ki * tk) // Hl
+                    nb = tk // Hl
+                    for m0 in range(0, R, MR):
+                        part = None
+                        for bi in range(nb):
+                            lhs_b = S["lhs"][b0 + bi, pl.ds(m0, MR)]
+                            if use_fp8_lhs:
+                                lhs_b = lhs_b.astype(jnp.float8_e4m3fn)
+                            w_b = w_ref[pl.ds(bi * Hl, Hl), pl.ds(0, tn)]
+                            p_b = jnp.dot(lhs_b, w_b, preferred_element_type=f32)
+                            part = p_b if part is None else part + p_b
+                        if ki > 0:
+                            part = S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] + part
+                        if ki == nk - 1:
+                            row_sc = (
+                                S["wsel_v"][pl.ds(m0, MR), pl.ds(0, 1)]
+                                if undo_row_sc
+                                else None
+                            )
+                            if is_fp8:
+                                r = SMALL[name + "_s"]
+                                sc_col = (
+                                    smr[r : r + 1, pl.ds(ni * tn, tn)]
+                                    if isinstance(col, int)
+                                    else smr[
+                                        r : r + 1,
+                                        pl.ds(pl.multiple_of(col * tn, LANE), tn),
+                                    ]
+                                )
+                                part = (
+                                    part * (row_sc * sc_col)
+                                    if row_sc is not None
+                                    else part * sc_col
+                                )
+                            elif row_sc is not None:
+                                part = part * row_sc
+                        S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] = part
+                else:
+                    w = w_ref[pl.ds(0, tk), pl.ds(0, tn)]
+                    for m0 in range(0, R, MR):
+                        lhs_sub = S["lhs"][pl.ds(m0, MR), pl.ds(ki * tk, tk)]
+                        if use_fp8_lhs:
+                            lhs_sub = lhs_sub.astype(jnp.float8_e4m3fn)
+                        part = jnp.dot(
+                            lhs_sub,
+                            w,
+                            preferred_element_type=f32,
                         )
-                        if is_fp8:
-                            r = SMALL[name + "_s"]
-                            sc_col = (
-                                smr[r : r + 1, pl.ds(ni * tn, tn)]
-                                if isinstance(col, int)
-                                else smr[
-                                    r : r + 1,
-                                    pl.ds(pl.multiple_of(col * tn, LANE), tn),
-                                ]
+                        if ki > 0:
+                            part = S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] + part
+                        if ki == nk - 1:
+                            row_sc = (
+                                S["wsel_v"][pl.ds(m0, MR), pl.ds(0, 1)]
+                                if undo_row_sc
+                                else None
                             )
-                            part = (
-                                part * (row_sc * sc_col)
-                                if row_sc is not None
-                                else part * sc_col
-                            )
-                        elif row_sc is not None:
-                            part = part * row_sc
-                    S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] = part
+                            if is_fp8:
+                                r = SMALL[name + "_s"]
+                                sc_col = (
+                                    smr[r : r + 1, pl.ds(ni * tn, tn)]
+                                    if isinstance(col, int)
+                                    else smr[
+                                        r : r + 1,
+                                        pl.ds(pl.multiple_of(col * tn, LANE), tn),
+                                    ]
+                                )
+                                part = (
+                                    part * (row_sc * sc_col)
+                                    if row_sc is not None
+                                    else part * sc_col
+                                )
+                            elif row_sc is not None:
+                                part = part * row_sc
+                        S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] = part
                 ws.refill(l, t, nxt)
                 if on_col is not None and ki == nk - 1:
                     on_col(ni, col)
@@ -1582,13 +1695,17 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         def tiled_fold_lhs(pad, *, split_pair=False):
             def lhs(k, rs=None):
                 cols = pl.ds(pl.multiple_of(k * Hl, LANE), Hl)
-                part = S["lhs"][:, cols] if rs is None else S["lhs"][rs, cols]
+                if lhs_3d:
+                    part = S["lhs"][k] if rs is None else S["lhs"][k, rs]
+                else:
+                    part = S["lhs"][:, cols] if rs is None else S["lhs"][rs, cols]
                 if pad is None:
                     return part
                 pblk = S[pad][k] if rs is None else S[pad][k, rs]
-                blk = (
-                    _unpack_hl(pblk, c, for_rs=False) * S["fold_v"][0:1, cols]
-                ).astype(bf16)
+                fv_row = (
+                    S["fold_v"][k] if S["fold_v"].ndim == 3 else S["fold_v"][0:1, cols]
+                )
+                blk = (_unpack_hl(pblk, c, for_rs=False) * fv_row).astype(bf16)
                 if split_pair:
                     return (part, blk)
                 return jnp.concatenate([part, blk], axis=0)
@@ -1611,8 +1728,27 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
 
                 def write(ci=ci):
                     val = S["h_stream"][rows] if s is None else s
-                    S["btile"][...] = val.astype(bf16)
-                    dma(S["btile"], aux_out.at[rows, pl.ds(ci * H, H)], _TS_AUX)
+                    if _alias_btile_lhs(c):
+                        if lhs_3d:
+                            for d in range(c.tp):
+                                S["lhs"][d, rows] = val[
+                                    :, d * Hl : (d + 1) * Hl
+                                ].astype(bf16)
+                                dma(
+                                    S["lhs"].at[d, rows],
+                                    aux_out.at[rows, pl.ds(ci * H + d * Hl, Hl)],
+                                    _TS_AUX,
+                                )
+                        else:
+                            S["lhs"][rows] = val.astype(bf16)
+                            dma(
+                                S["lhs"].at[rows],
+                                aux_out.at[rows, pl.ds(ci * H, H)],
+                                _TS_AUX,
+                            )
+                    else:
+                        S["btile"][...] = val.astype(bf16)
+                        dma(S["btile"], aux_out.at[rows, pl.ds(ci * H, H)], _TS_AUX)
 
                 if isinstance(l, int):
                     if l == cl:

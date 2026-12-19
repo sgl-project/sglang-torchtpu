@@ -162,9 +162,11 @@ def dense_tiles(c):
     return tuple(tiles)
 
 
-def fit_ring_slots(c, cap):
-    """Largest ring size <= cap that divides the dense tiles per layer (the slot schedule repeats per layer)."""
+def fit_ring_slots(c, cap, *, allow_non_divisor: bool = False):
+    """Largest ring size <= cap (dividing the dense tiles per layer unless ``allow_non_divisor``)."""
     T = len(dense_tiles(c))
+    if allow_non_divisor:
+        return min(cap, T)
     return max(d for d in range(2, cap + 1) if T % d == 0)
 
 
@@ -228,10 +230,39 @@ def split_rows8(c) -> int:
     )
 
 
-def route_rows(c):
-    """vec_route table rows: uniq, count, offset, perm fields, then n_u, blk_end (and blk_mid / blk_mid8)."""
+def split_rows16(c) -> int:
+    """Third routing split threshold (16 rows) at rows >= 256 when ex_pair16 is enabled.
+
+    At rows = 256 (mean 8 pairs/expert), ~104 of 256 active experts have 9..16 rows;
+    grouping them into blk_mid16 lets static_pairs run staged ex_p16 pairs instead of
+    single-expert ex_f16 arms.
+    """
     return (
-        -(-(4 * route_blocks(c) + 2 + bool(c.split_rows) + bool(split_rows8(c))) // 8)
+        16
+        if (
+            c.ex_pair16
+            and split_rows8(c) == 8
+            and c.rows >= 256
+            and c.ex_w2_stage
+            and c.qblock > 0
+        )
+        else 0
+    )
+
+
+def route_rows(c):
+    """vec_route table rows: uniq, count, offset, perm fields, then n_u, blk_end (and blk_mid / blk_mid8 / blk_mid16)."""
+    return (
+        -(
+            -(
+                4 * route_blocks(c)
+                + 2
+                + bool(c.split_rows)
+                + bool(split_rows8(c))
+                + bool(split_rows16(c))
+            )
+            // 8
+        )
         * 8
     )
 

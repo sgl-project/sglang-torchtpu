@@ -45,17 +45,33 @@ class _WeightStream:
             t0 = self.ranges[name][0] if name in self.ranges else t
             self.ranges[name] = (t0, t + 1, tk, tn, ni + 1, dt)
         self.T = len(self.tiles)
-        if self.T % self.slots:
-            raise ValueError(
-                f"{self.T} dense tiles per layer do not divide into {self.slots} ring"
-                " slots"
-            )
         self.depth = min(depth, self.slots - 1, self.T)
+
+    def _slot(self, l, t):
+        """Ring slot index for layer ``l`` and tile ``t``.
+
+        When ``T % slots == 0``, every layer starts at slot 0 and ``t % slots`` is
+        a static Python int. Otherwise (e.g. 4-slot ring over 30 tiles/layer,
+        ``30 % 4 == 2``), slot advances monotonically across layers via
+        ``(l * T + t) % slots``.
+        """
+        if self.T % self.slots == 0:
+            return t % self.slots
+        if isinstance(l, int):
+            return (l * self.T + t) % self.slots
+        t_mod = self.T % self.slots
+        if self.slots & (self.slots - 1) == 0:
+            if t_mod == self.slots // 2:
+                return jnp.bitwise_and(
+                    jnp.bitwise_and(l, 1) * t_mod + t, self.slots - 1
+                )
+            return jnp.bitwise_and(l * t_mod + t, self.slots - 1)
+        return (l * t_mod + t) % self.slots
 
     def _copy(self, l, t):
         name, ki, ni, tk, tn, dt = self.tiles[t]
         pack = _PACK[jnp.dtype(dt)]
-        s_ = t % self.slots
+        s_ = self._slot(l, t)
         col = self.phys_col(name, ni)
         c0 = ni * tn if isinstance(col, int) else pl.multiple_of(col * tn, LANE)
         pk = self.phys_k(name, ki)
@@ -204,7 +220,7 @@ class _WeightStream:
                             r0_u32 = pl.multiple_of((sub % bpt) * (bw // pack), 8)
                             w = pltpu.bitcast(
                                 self.buf[
-                                    u % self.slots,
+                                    self._slot(l, u),
                                     pl.ds(r0_u32, bw // pack),
                                     pl.ds(0, tn),
                                 ],
@@ -212,7 +228,7 @@ class _WeightStream:
                             )
                         else:
                             r0 = (i % bpt) * bw
-                            w = self.buf.at[u % self.slots].bitcast(dt)[
+                            w = self.buf.at[self._slot(l, u)].bitcast(dt)[
                                 pl.ds(r0, bw), pl.ds(0, tn)
                             ]
                         first_w = not written[name][ni]
@@ -314,7 +330,7 @@ class _WeightStream:
             with _scope("ring_wait"):
                 self._copy(l, t).wait()
             _, ki, ni, _, _, _ = self.tiles[t]
-            w = self.buf.at[t % self.slots].bitcast(dt)[pl.ds(0, tk), pl.ds(0, tn)]
+            w = self.buf.at[self._slot(l, t)].bitcast(dt)[pl.ds(0, tk), pl.ds(0, tn)]
             lhs_s = xb[:, ki * tk : (ki + 1) * tk]
             part = jnp.dot(lhs_s, w, preferred_element_type=jnp.float32)
             cols[ni] = part if cols[ni] is None else cols[ni] + part

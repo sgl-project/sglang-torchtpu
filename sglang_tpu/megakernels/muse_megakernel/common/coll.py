@@ -73,6 +73,8 @@ class Coll:
         pair_ssems=None,
         pair_rsems=None,
         can_pair_fold=False,
+        pair_ag_relay=False,
+        pair_per_src_rsems=None,
     ):
         self.tp, self.me, self.axis = tp, me, axis
         self.pads, self.ssems, self.rsems = pads, ssems, rsems
@@ -82,6 +84,8 @@ class Coll:
         self.pair_ssems = pair_ssems
         self.pair_rsems = pair_rsems
         self.can_pair_fold = bool(self.pair_ag and can_pair_fold)
+        self.pair_ag_relay = bool(self.pair_ag and pair_ag_relay)
+        self.pair_per_src_rsems = pair_per_src_rsems or {}
         self.topo = Topo(me)
 
     def _peer(self, d):
@@ -102,6 +106,7 @@ class Coll:
     def all_gather(self, kind, src_ref, slot, live=None):
         """``src_ref`` from every device into ``pad[slot_of_sender]``; returns the pad ref.
 
+        ``src_ref is None`` means the caller already wrote directly into ``pad[slot]``.
         ``live(m)``: whether device m's part is needed at all; parts of dead devices
         are
         neither sent nor waited for, and their pad slots hold stale data.
@@ -110,11 +115,14 @@ class Coll:
         if live is None or self.pair_ag >= 1:
             return self.all_gather_start(kind, src_ref, slot)()
 
+        src = pad.at[slot] if src_ref is None else src_ref
+
         def local():
-            pad[slot] = src_ref[...]
+            if src_ref is not None:
+                pad[slot] = src_ref[...]
 
         cps = [
-            self._copy(kind, src_ref, pad.at[slot], self._peer(d))
+            self._copy(kind, src, pad.at[slot], self._peer(d))
             for d in range(1, self.tp)
         ]
 
@@ -126,7 +134,8 @@ class Coll:
             for c in cps:
                 c.wait_send()
 
-        pl.when(jnp.logical_not(live(self.me)))(local)
+        if src_ref is not None:
+            pl.when(jnp.logical_not(live(self.me)))(local)
         for d, c in zip(range(1, self.tp), cps):
 
             @pl.when(live(self._peer(d)))
@@ -150,16 +159,82 @@ class Coll:
         return pad
 
     def all_gather_start(self, kind, src_ref, slot):
-        """Issue ``all_gather``; returns the function that waits for it and returns the pad."""
+        """Issue ``all_gather``; returns the function that waits for it and returns the pad.
+
+        ``src_ref is None`` means the caller already wrote directly into ``pad[slot]``.
+        """
         pad = self.pads[kind]
         if self.pair_ag >= 1:
             ik = self.kinds[kind]
             core, chip, partner = self.topo.core, self.topo.chip, self.topo.partner
-            pad[self.me] = src_ref[...]
+            if src_ref is not None:
+                pad[self.me] = src_ref[...]
+            src = pad.at[self.me] if src_ref is None else src_ref
+            if self.pair_ag_relay:
+                psem = self.pair_per_src_rsems.get(kind)
+                if psem is not None:
+                    # Immediate own-slot partner forward + per-source far-chip relay on
+                    # arrival: 1-hop chips (d=1, 2) relay to partner while 2-hop diagonal
+                    # (d=3) flies.
+                    own_pair_cp = pltpu.make_async_remote_copy(
+                        src_ref=src,
+                        dst_ref=pad.at[self.me],
+                        send_sem=self.pair_ssems.at[ik],
+                        recv_sem=psem.at[self.me],
+                        device_id=(partner,),
+                    )
+                    own_pair_cp.start()
+                    far = self.topo.far_all()
+                    cross_cps = [
+                        pltpu.make_async_remote_copy(
+                            src_ref=src,
+                            dst_ref=pad.at[self.me],
+                            send_sem=self.ssems.at[ik],
+                            recv_sem=psem.at[self.me],
+                            device_id=(rk,),
+                        )
+                        for rk in far
+                    ]
+                    for cp in cross_cps:
+                        cp.start()
+
+                    def wait_pair_per_src():
+                        relays = []
+                        for rk in far:
+                            pltpu.make_async_copy(
+                                pad.at[0], pad.at[0], psem.at[rk]
+                            ).wait()
+                            rcp = pltpu.make_async_remote_copy(
+                                src_ref=pad.at[rk],
+                                dst_ref=pad.at[rk],
+                                send_sem=self.pair_ssems.at[ik],
+                                recv_sem=psem.at[rk],
+                                device_id=(partner,),
+                            )
+                            rcp.start()
+                            relays.append(rcp)
+                        pltpu.make_async_copy(
+                            pad.at[0], pad.at[0], psem.at[partner]
+                        ).wait()
+                        for rk in far:
+                            pltpu.make_async_copy(
+                                pad.at[0],
+                                pad.at[0],
+                                psem.at[jnp.bitwise_xor(rk, 1)],
+                            ).wait()
+                        own_pair_cp.wait_send()
+                        for cp in cross_cps:
+                            cp.wait_send()
+                        for cp in relays:
+                            cp.wait_send()
+                        return pad
+
+                    return wait_pair_per_src
+
             # Start own-slot partner D2D forward immediately: it depends on
             # nothing from remote chips and overlaps with the cross-chip copies.
             own_pair_cp = pltpu.make_async_remote_copy(
-                src_ref=src_ref,
+                src_ref=src,
                 dst_ref=pad.at[self.me],
                 send_sem=self.pair_ssems.at[ik],
                 recv_sem=self.pair_rsems.at[ik],
@@ -167,7 +242,7 @@ class Coll:
             )
             own_pair_cp.start()
             cross_cps = [
-                self._copy(kind, src_ref, pad.at[self.me], self.topo.far(d))
+                self._copy(kind, src, pad.at[self.me], self.topo.far(d))
                 for d in (1, 2, 3)
             ]
             for cp in cross_cps:
@@ -197,11 +272,14 @@ class Coll:
 
             return wait_pair
 
+        src = pad.at[slot] if src_ref is None else src_ref
+
         def local():
-            pad[slot] = src_ref[...]
+            if src_ref is not None:
+                pad[slot] = src_ref[...]
 
         cps = [
-            self._copy(kind, src_ref, pad.at[slot], self._peer(d))
+            self._copy(kind, src, pad.at[slot], self._peer(d))
             for d in range(1, self.tp)
         ]
         for c in cps:

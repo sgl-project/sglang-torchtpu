@@ -359,8 +359,12 @@ def _swa_issue_pair_window(k: KernelCtx, geo, l, ja, sl_a, has_b):
             lambda: k.kv_prologue(geo, l, ja + 1, jnp.bitwise_and(sl_a + W, kr_mask))
         )
         return
-    n_ring_chunks = math.prod(S["w13"].shape) // (c.sal_words * c.chunk_pages * ps)
-    kv_ring_swa = S["w13"].reshape(n_ring_chunks, c.sal_words, c.chunk_pages * ps)
+    kv_slots = (c.kv_ring_depth or c.expert_depth) + 1
+    w13_kv = (
+        S["w13"].at[pl.ds(0, kv_slots)] if kv_slots < S["w13"].shape[0] else S["w13"]
+    )
+    n_ring_chunks = math.prod(w13_kv.shape) // (c.sal_words * c.chunk_pages * ps)
+    kv_ring_swa = w13_kv.reshape(n_ring_chunks, c.sal_words, c.chunk_pages * ps)
 
     def _geom(jj):
         r_jj = jj * q
@@ -1944,8 +1948,12 @@ def _request_swa_attention_body(
     kr_pow2 = (KR_g & (KR_g - 1)) == 0
     kr_mask = KR_g - 1
     f_sub = c.chunk_pages // geo.cp  # 2 when swa_chunk_pages=2, chunk_pages=4
-    n_ring_chunks = math.prod(S["w13"].shape) // (c.sal_words * c.chunk_pages * ps)
-    kv_ring_swa = S["w13"].reshape(n_ring_chunks, c.sal_words, c.chunk_pages * ps)
+    kv_slots = (c.kv_ring_depth or c.expert_depth) + 1
+    w13_kv = (
+        S["w13"].at[pl.ds(0, kv_slots)] if kv_slots < S["w13"].shape[0] else S["w13"]
+    )
+    n_ring_chunks = math.prod(w13_kv.shape) // (c.sal_words * c.chunk_pages * ps)
+    kv_ring_swa = w13_kv.reshape(n_ring_chunks, c.sal_words, c.chunk_pages * ps)
 
     # Preserve SWA window prefetch so request j + 1's window DMAs overlap request j.
     W = swa_prefetch_slots(c.window, q, cpt_g, KR_g)
@@ -2847,8 +2855,12 @@ def _request_swa_pair_body(k: KernelCtx, geo, l, j0, n_req_live):
     cpt_shift = cpt_g.bit_length() - 1
     kr_mask = KR_g - 1
     er_mask = (KR_g // 2) - 1
-    n_ring_chunks = math.prod(S["w13"].shape) // (c.sal_words * c.chunk_pages * ps)
-    kv_ring_swa = S["w13"].reshape(n_ring_chunks, c.sal_words, c.chunk_pages * ps)
+    kv_slots = (c.kv_ring_depth or c.expert_depth) + 1
+    w13_kv = (
+        S["w13"].at[pl.ds(0, kv_slots)] if kv_slots < S["w13"].shape[0] else S["w13"]
+    )
+    n_ring_chunks = math.prod(w13_kv.shape) // (c.sal_words * c.chunk_pages * ps)
+    kv_ring_swa = w13_kv.reshape(n_ring_chunks, c.sal_words, c.chunk_pages * ps)
     W = swa_prefetch_slots(c.window, q, cpt_g, KR_g)
 
     j1 = j0 + 1

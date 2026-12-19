@@ -35,6 +35,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     _fold_g,
     split_rows8,
+    split_rows16,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TS_LOCAL,
@@ -129,8 +130,16 @@ def route_tiled(
     present = count > 0
     split = c.split_rows
     split8 = split_rows8(c)
-    mult = 3 if split8 else (2 if split else 1)
-    if split8:
+    split16 = split_rows16(c)
+    mult = 4 if split16 else (3 if split8 else (2 if split else 1))
+    if split16:
+        sub = jnp.where(
+            count > split16,
+            3.0,
+            jnp.where(count > split8, 2.0, jnp.where(count > split, 1.0, 0.0)),
+        )
+        key = 4 * key + sub
+    elif split8:
         sub = jnp.where(count > split8, 2.0, jnp.where(count > split, 1.0, 0.0))
         key = 3 * key + sub
     elif split:
@@ -268,6 +277,12 @@ def route_tiled(
             axis=0,
             keepdims=True,
         )
+    if split16:
+        rv[4 * NB + 4 : 4 * NB + 5, :] = jnp.sum(
+            jnp.where((pres_c > 0) & (key_c <= mult * b_lane + 2), 1, 0),
+            axis=0,
+            keepdims=True,
+        )
     PT = RT * K
 
     def _tile_dest_and_run(t, running):
@@ -401,6 +416,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     hd = k.hd
     hkv = k.hkv
     hq = k.hq
+    lhs_3d = k.lhs_3d
     me = k.me
     mv_tiled = k.mv_tiled
     n_live = k.n_live
@@ -428,20 +444,28 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
         def _fold_lhs(rs, t):
             for d in range(c.tp):
                 cs = pl.ds(d * Hl, Hl)
-                S["lhs"][rs, cs] = (
+                out_d = (
                     psmr[SMALL["ffn_alpha"] : SMALL["ffn_alpha"] + 1, cs]
                     * S["h_stream"][rs, cs]
                     * smr[SMALL["pre_attn_w"] : SMALL["pre_attn_w"] + 1, cs]
                 ).astype(bf16)
+                if lhs_3d:
+                    S["lhs"][d, rs] = out_d
+                else:
+                    S["lhs"][rs, cs] = out_d
 
         vpads_tiles(_fold_lhs)
         for d in range(c.tp):
             cs = pl.ds(d * Hl, Hl)
-            S["fold_v"][0:1, cs] = (
+            fv_d = (
                 psmr[SMALL["ffn_beta"] : SMALL["ffn_beta"] + 1, cs]
                 * psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
                 * smr[SMALL["pre_attn_w"] : SMALL["pre_attn_w"] + 1, cs]
             )
+            if S["fold_v"].ndim == 3:
+                S["fold_v"][d] = fv_d
+            else:
+                S["fold_v"][0:1, cs] = fv_d
         wait_block, finish = f_blocks()
         tn_q, nn_q = ws.ranges["wqkvg"][3], ws.ranges["wqkvg"][4]
         # ysend is dead during qkvg_fold (all prior-layer Y sends and pad_pool reads
@@ -847,6 +871,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
         and mr_mv >= 32
         and mr_mv % 32 == 0
     )
+    lhs_o = S["lhs"].at[0] if lhs_3d else S["lhs"]
     if qkv_xpose:
 
         def _o_in_block(rb_i, carry):
@@ -881,9 +906,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 S["wsel_v"][rs_b] = jnp.broadcast_to(o_sc, (B_qx, LANE))
                 for p in range(hq // 2):
                     cs_p = pl.ds(p * LANE, LANE)
-                    S["lhs"][rs_b, cs_p] = (S["attn_buf"][rs_b, cs_p] * o_inv).astype(
-                        bf16
-                    )
+                    lhs_o[rs_b, cs_p] = (S["attn_buf"][rs_b, cs_p] * o_inv).astype(bf16)
             elif hq % 4 == 0:
 
                 def _o_pair2(u, c_):
@@ -923,10 +946,10 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     attn1 = jnp.transpose(y1)[:B_qx].astype(bf16).astype(f32)
                     og0 = S["acc"][rs_b, pl.ds(qd + 2 * kd + p0, LANE)]
                     og1 = S["acc"][rs_b, pl.ds(qd + 2 * kd + p0 + LANE, LANE)]
-                    S["lhs"][rs_b, cs0] = (
+                    lhs_o[rs_b, cs0] = (
                         jax.nn.sigmoid(og0.astype(bf16).astype(f32)) * attn0
                     ).astype(bf16)
-                    S["lhs"][rs_b, cs1] = (
+                    lhs_o[rs_b, cs1] = (
                         jax.nn.sigmoid(og1.astype(bf16).astype(f32)) * attn1
                     ).astype(bf16)
                     return c_
@@ -948,7 +971,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     y_t = jnp.concatenate([a_t[:hd] * s0, a_t[hd:] * s1], axis=0)
                     attn_p = jnp.transpose(y_t)[:B_qx].astype(bf16).astype(f32)
                     og_p = S["acc"][rs_b, pl.ds(qd + 2 * kd + p0, LANE)]
-                    S["lhs"][rs_b, cs_p] = (
+                    lhs_o[rs_b, cs_p] = (
                         jax.nn.sigmoid(og_p.astype(bf16).astype(f32)) * attn_p
                     ).astype(bf16)
                     return c_
@@ -968,10 +991,10 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
         o_in = jax.nn.sigmoid(og_all.astype(bf16).astype(f32)) * attn_all
         if use_tiled_fp8:
             o_sc_vals, o_sc = _scale_fp8_range(o_in)
-            S["lhs"][:, pl.ds(0, qd)] = o_sc_vals.astype(bf16)
+            lhs_o[:, pl.ds(0, qd)] = o_sc_vals.astype(bf16)
             S["wsel_v"][...] = jnp.broadcast_to(o_sc, (R, LANE))
         else:
-            S["lhs"][:, pl.ds(0, qd)] = o_in.astype(bf16)
+            lhs_o[:, pl.ds(0, qd)] = o_in.astype(bf16)
     else:
 
         def o_in_tile(rows, t):
@@ -984,10 +1007,10 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             o_in = jax.nn.sigmoid(og.astype(bf16).astype(f32)) * attn
             if use_tiled_fp8:
                 o_sc_vals, o_sc = _scale_fp8_range(o_in)
-                S["lhs"][rows, pl.ds(0, qd)] = o_sc_vals.astype(bf16)
+                lhs_o[rows, pl.ds(0, qd)] = o_sc_vals.astype(bf16)
                 S["wsel_v"][rows] = jnp.broadcast_to(o_sc, (RT, LANE))
             else:
-                S["lhs"][rows, pl.ds(0, qd)] = o_in.astype(bf16)
+                lhs_o[rows, pl.ds(0, qd)] = o_in.astype(bf16)
 
         for_tiles(o_in_tile)
     if ep is not None:

@@ -171,14 +171,31 @@ def _unpack_int8_scaled(w):
 def _pack_y_staged(y_ref, row0: int, nrows_strip: int, He: int, c: MKConfig, amax=None):
     """Pack bf16 rows ``[row0, row0 + nrows_strip)`` of VMEM ref ``y_ref`` without spilling.
 
+    ``y_ref`` may be a single ``[>= row0 + nrows_strip, He]`` bf16 ref or a
+    ``(lo_ref, hi_ref)`` pair holding the two ``He // 2`` column halves.
     Reads one ``LANE``-wide (128-col) tile per byte-quarter for ``y_quant=1`` (peak ~24 vregs
     for 16 rows instead of 64+) and 256-col strips for ``y_quant=0``.
     """
     rs = pl.ds(row0, nrows_strip)
+    half = He // 2
+    if isinstance(y_ref, tuple):
+        lo_ref, hi_ref = y_ref
+    else:
+        lo_ref = y_ref.at[:, pl.ds(0, half)]
+        hi_ref = y_ref.at[:, pl.ds(half, half)]
+
+    def _read_slice(col0: int, width: int):
+        if col0 < half:
+            return lo_ref[rs, pl.ds(col0, width)]
+        return hi_ref[rs, pl.ds(col0 - half, width)]
+
     if c.y_quant:
         n = He // 4
         if amax is None:
-            amax = _lane_amax_tree(y_ref[rs, pl.ds(0, He)])
+            amax = jnp.maximum(
+                _lane_amax_tree(lo_ref[rs, pl.ds(0, half)]),
+                _lane_amax_tree(hi_ref[rs, pl.ds(0, half)]),
+            )
         sc = amax * jnp.float32(1.0 / 127.0)
         sc = jnp.where(amax == 0, jnp.zeros_like(sc), sc)
         inv = jnp.where(
@@ -190,22 +207,21 @@ def _pack_y_staged(y_ref, row0: int, nrows_strip: int, He: int, c: MKConfig, ama
         for c0 in range(0, n, LANE):
             w = None
             for b in range(4):
-                xb32 = y_ref[rs, pl.ds(b * n + c0, LANE)].astype(jnp.float32)
+                xb32 = _read_slice(b * n + c0, LANE).astype(jnp.float32)
                 qb = jnp.clip(jnp.rint(xb32 * inv), -127.0, 127.0).astype(jnp.int32)
                 ub = jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF)
                 w = ub if b == 0 else (w | (ub << (8 * b)))
             cols.append(w)
         cols.append(jax.lax.bitcast_convert_type(sc, jnp.uint32))
         return jnp.concatenate(cols, axis=-1)
-    half = He // 2
     step = min(half, 256)
     cols = []
     for c0 in range(0, half, step):
         lo = jax.lax.bitcast_convert_type(
-            y_ref[rs, pl.ds(c0, step)].astype(jnp.float32), jnp.uint32
+            lo_ref[rs, pl.ds(c0, step)].astype(jnp.float32), jnp.uint32
         )
         hi = jax.lax.bitcast_convert_type(
-            y_ref[rs, pl.ds(half + c0, step)].astype(jnp.float32), jnp.uint32
+            hi_ref[rs, pl.ds(c0, step)].astype(jnp.float32), jnp.uint32
         )
         cols.append((lo >> 16) | (hi & jnp.uint32(0xFFFF0000)))
     return cols[0] if len(cols) == 1 else jnp.concatenate(cols, axis=-1)
@@ -361,11 +377,21 @@ def _unpack_u(w, c: MKConfig):
 def _unpack_u_to_lhs(w_ref, lhs_ref, r0, r_ok, c: MKConfig):
     """Unpack ``w_ref [M, u_words]`` directly into ``lhs_ref[r0:r0+M, :He]`` bf16 (~6 vregs).
 
+    Supports both 2D ``[R, H]`` and 3D ``[tp, R, Hl]`` (``_alias_lhs_w13``) ``lhs_ref``.
     Processes one 128-lane u32 tile at a time to avoid materializing a full
     ``[M, He]`` f32 intermediate (64+ vregs at M=16, He=4096) and spilling.
     """
     M = w_ref.shape[0]
     He = c.expert_hidden
+    Hl = c.hidden_local
+    lhs_3d = lhs_ref.ndim == 3
+
+    def _put(col0: int, val):
+        if lhs_3d:
+            lhs_ref[col0 // Hl, pl.ds(r0, M), pl.ds(col0 % Hl, LANE)] = val
+        else:
+            lhs_ref[pl.ds(r0, M), pl.ds(col0, LANE)] = val
+
     if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
         n = He // 4
         q_tiles = n // LANE
@@ -376,8 +402,9 @@ def _unpack_u_to_lhs(w_ref, lhs_ref, r0, r_ok, c: MKConfig):
             )
             for b, lsh in ((0, 24), (1, 16), (2, 8), (3, 0)):
                 qb = ((wd << lsh) >> 24 if lsh else (wd >> 24)).astype(jnp.float32) * sc
-                lhs_ref[pl.ds(r0, M), pl.ds((b * q_tiles + t) * LANE, LANE)] = (
-                    jnp.where(r_ok, qb, 0.0).astype(jnp.bfloat16)
+                _put(
+                    (b * q_tiles + t) * LANE,
+                    jnp.where(r_ok, qb, 0.0).astype(jnp.bfloat16),
                 )
         return
     half = He // 2
@@ -386,17 +413,22 @@ def _unpack_u_to_lhs(w_ref, lhs_ref, r0, r_ok, c: MKConfig):
         wd = w_ref[:, pl.ds(t * LANE, LANE)]
         lo = jax.lax.bitcast_convert_type(wd << 16, jnp.float32)
         hi = jax.lax.bitcast_convert_type(wd & jnp.uint32(0xFFFF0000), jnp.float32)
-        lhs_ref[pl.ds(r0, M), pl.ds(t * LANE, LANE)] = jnp.where(r_ok, lo, 0.0).astype(
-            jnp.bfloat16
-        )
-        lhs_ref[pl.ds(r0, M), pl.ds((h_tiles + t) * LANE, LANE)] = jnp.where(
-            r_ok, hi, 0.0
-        ).astype(jnp.bfloat16)
+        _put(t * LANE, jnp.where(r_ok, lo, 0.0).astype(jnp.bfloat16))
+        _put((h_tiles + t) * LANE, jnp.where(r_ok, hi, 0.0).astype(jnp.bfloat16))
 
 
 def _unpack_u_pair8_to_lhs(w0_ref, w1_ref, lhs_ref, r0, r_ok, c: MKConfig):
     """Unpack two 8-row ``[8, u_words]`` refs into 16-row-aligned ``lhs_ref[r0:r0+16, :He]`` bf16."""
     He = c.expert_hidden
+    Hl = c.hidden_local
+    lhs_3d = lhs_ref.ndim == 3
+
+    def _put(col0: int, val):
+        if lhs_3d:
+            lhs_ref[col0 // Hl, pl.ds(r0, 16), pl.ds(col0 % Hl, LANE)] = val
+        else:
+            lhs_ref[pl.ds(r0, 16), pl.ds(col0, LANE)] = val
+
     if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
         n = He // 4
         q_tiles = n // LANE
@@ -419,8 +451,9 @@ def _unpack_u_pair8_to_lhs(w0_ref, w1_ref, lhs_ref, r0, r_ok, c: MKConfig):
             )
             for b, lsh in ((0, 24), (1, 16), (2, 8), (3, 0)):
                 qb = ((wd << lsh) >> 24 if lsh else (wd >> 24)).astype(jnp.float32) * sc
-                lhs_ref[pl.ds(r0, 16), pl.ds((b * q_tiles + t) * LANE, LANE)] = (
-                    jnp.where(r_ok, qb, 0.0).astype(jnp.bfloat16)
+                _put(
+                    (b * q_tiles + t) * LANE,
+                    jnp.where(r_ok, qb, 0.0).astype(jnp.bfloat16),
                 )
         return
     half = He // 2
@@ -432,9 +465,5 @@ def _unpack_u_pair8_to_lhs(w0_ref, w1_ref, lhs_ref, r0, r_ok, c: MKConfig):
         )
         lo = jax.lax.bitcast_convert_type(wd << 16, jnp.float32)
         hi = jax.lax.bitcast_convert_type(wd & jnp.uint32(0xFFFF0000), jnp.float32)
-        lhs_ref[pl.ds(r0, 16), pl.ds(t * LANE, LANE)] = jnp.where(r_ok, lo, 0.0).astype(
-            jnp.bfloat16
-        )
-        lhs_ref[pl.ds(r0, 16), pl.ds((h_tiles + t) * LANE, LANE)] = jnp.where(
-            r_ok, hi, 0.0
-        ).astype(jnp.bfloat16)
+        _put(t * LANE, jnp.where(r_ok, lo, 0.0).astype(jnp.bfloat16))
+        _put((h_tiles + t) * LANE, jnp.where(r_ok, hi, 0.0).astype(jnp.bfloat16))
