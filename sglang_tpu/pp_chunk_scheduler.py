@@ -27,6 +27,7 @@ from sglang_tpu.pp_attention_capacity import (
 )
 from sglang_tpu.pp_chunks import (
     StepCostModel,
+    chunk_block_size,
     chunk_granularity,
     is_step_target_ms,
     longest_prompt,
@@ -358,7 +359,9 @@ def profile_cost_model(
         raise ValueError("TPU pipeline dynamic chunks require --enable-torch-compile.")
     slack, spread, target_ms = agreed
     policy = runner.compile_policy
-    granularity = chunk_granularity(page_size, chunked_prefill_size, True)
+    granularity = chunk_granularity(
+        chunk_block_size(page_size), chunked_prefill_size, True
+    )
     buckets = policy.t_bucketer.buckets
     if buckets[-1] > runner.model_config.context_len:
         raise ValueError(
