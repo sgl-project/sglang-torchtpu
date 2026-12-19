@@ -15,11 +15,11 @@ from sglang.test.test_utils import (
     CustomTestCase,
     popen_launch_server,
 )
-from sglang.test.tpu.utils.server_test_suite import (
+from sglang_tpu.envs import envs
+from sglang_tpu.testing.utils.server_test_suite import (
     chip_pin_for_test,
     chip_url_for_test,
 )
-from sglang_tpu.envs import envs
 
 # Every file under test/registered carries a registration.
 register_tpu_ci(

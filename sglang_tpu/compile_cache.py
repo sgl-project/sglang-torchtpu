@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 # helpers kernels call while tracing (e.g. moe/int4_mode.py, which picks the
 # INT4 MoE kernel variant). The whole package rather than a file list, so
 # kernel helpers are covered too; an edit anywhere in it costs one recompile.
+# Except these package directories: test harnesses that no serving process
+# imports and that build no kernels (test_tpu_compile_cache_key_testing.py).
+UNHASHED_PACKAGE_DIRS = frozenset({"testing"})
 
 # Packages that trace, lower or compile the kernels. torch's own build is
 # already part of the AOTAutograd key. flywheel-tpu holds the kernels of
@@ -237,7 +240,14 @@ def kernel_source_roots(
     """Return ``(label, root, relative paths)`` for each hashed source root."""
     if package_root is None:
         package_root = Path(__file__).resolve().parent
-    return (("sglang_tpu", package_root, (".",)),)
+    package_paths = tuple(
+        sorted(
+            entry.name
+            for entry in package_root.iterdir()
+            if entry.name not in UNHASHED_PACKAGE_DIRS
+        )
+    )
+    return (("sglang_tpu", package_root, package_paths),)
 
 
 def _scan_kernel_sources(
