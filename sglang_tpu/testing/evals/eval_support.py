@@ -893,9 +893,9 @@ def bench_sweep_arg(points: list[dict[str, Any]]) -> str:
         if missing:
             raise ValueError(f"sweep point is missing {missing}: {point}")
         workload = str(point["workload"])
-        if not workload or ":" in workload:
+        if not workload or ":" in workload or any(c.isspace() for c in workload):
             raise ValueError(
-                f"workload name must be non-empty and ':'-free: {workload!r}"
+                f"workload name must be non-empty and free of ':' and whitespace: {workload!r}"
             )
         tokens.append(
             f"{point['concurrency']}:{point['isl']}:{point['osl']}:{workload}"
