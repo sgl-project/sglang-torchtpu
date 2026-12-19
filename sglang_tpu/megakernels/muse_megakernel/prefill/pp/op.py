@@ -211,6 +211,7 @@ class MusePPStage(torch.nn.Module):
 
 
 def _build_callable(stage: MusePPStage, rows: int):
+    from sglang.srt.runtime_context import get_parallel
     from sglang_tpu.megakernels.muse_megakernel.ops import _export_program
 
     n = len(stage.layers)
@@ -222,6 +223,8 @@ def _build_callable(stage: MusePPStage, rows: int):
         kv0=n_args - n,
         n_out=1 + n,
         tag=f"muse_pp_stage_l{stage.layers[0]}_{stage.layers[-1]}_r{rows}",
+        # One device per PP stage: the world group would ask for a pp-size mesh.
+        process_group=get_parallel().tp_group.device_group,
     )
     logger.info(
         "Muse PP prefill stage program built: layers %d..%d rows %d",
