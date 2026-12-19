@@ -4669,10 +4669,14 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     )
                 )
                 or (
-                    _rows_pre == 64
+                    _rows_pre in (64, 128)
                     and world_size == 8
                     and kv_pack_dense2
                     and (not kv_pack_bd4)
+                    and (
+                        _rows_pre == 64
+                        or (not bool(getattr(eff_cfg, "lhs_fp8", False)))
+                    )
                     and int(distribution_full.shape[0]) > 3
                     and get_shared_group_size(rpa_mode_str_ful) == 32
                 )

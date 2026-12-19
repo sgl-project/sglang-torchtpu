@@ -227,7 +227,7 @@ class TestMuseW9KnW164(unittest.TestCase):
             (32, False, 0, False, False, 0.0),
             (32, True, 0, True, False, 0.0),
             (48, True, 0, False, False, 0.0),
-            (544, False, 32, False, False, 0.0),
+            (544, True, 32, False, False, 0.0),
             (544, True, 64, False, False, 0.0),
         ):
             kw, nm, im_kb = _run_case(
