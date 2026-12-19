@@ -572,10 +572,10 @@ class TestMuseW9DecRpaW141(unittest.TestCase):
                 self.assertLessEqual(im_kb, cap_kb, (tp_i, bw_i, pf_i, im_kb, cap_kb))
                 print(f"W141_AOT_P1 tp={tp_i} B={bw_i} pps={pf_i} imem={im_kb:.1f}KB", flush=True)
 
-        # 2. Pillar 2: TP=16 BD4 B=512 SH128 -> (4096, 0, 2, 32, 3); guards for SH256/BF128/BF64/SH64/opt-out.
+        # 2. Pillar 2 (updated by w162): TP=16 BD4 B=512 SH128 W2 -> (8192, 4096, 2, 32, 4); guards for SH256/BF128/BF64/SH64/opt-out.
         for bw_i, pf_i, sg_i, sfp8_i, extra_i, want_sh, cap_kb in (
-            (512, 544, 128, True, "", (4096, 0, 2, 32, 3), 6000.0),
-            (512, 128, 128, True, "", (4096, 0, 2, 32, 3), 6000.0),
+            (512, 544, 128, True, "", (8192, 4096, 2, 32, 4), 6000.0),
+            (512, 128, 128, True, "", (8192, 4096, 2, 32, 4), 6000.0),
             (512, 544, 256, True, "", (8192, 4096, 2, 32, 4), None),
             (512, 544, 128, False, "", (16384, 2048, 2, 32, 3), None),
             (512, 544, 64, False, "", (8192, 1024, 2, 32, 4), None),

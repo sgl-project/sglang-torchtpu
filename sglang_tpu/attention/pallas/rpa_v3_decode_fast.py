@@ -10276,6 +10276,10 @@ def _run_rpad_vmem_core(
                 and (
                     (max_num_tokens in (128, 256))
                     or (max_num_tokens == 64 and _bd4_sub_w <= 4096)
+                    # Wave-162 (dec-rpa-w162, STRICT 0-ULP): Extend 2QT to TP=16 BD4 B=512 shfp8
+                    # SH64 (6/6 silicon wins -0.11%..-0.78% + W195 E2E c128k +0.51% tot/c,
+                    # +0.57% steady, -0.13ms ITL, -0.21ms TPOT; keeps SH32 & B=384 off).
+                    or (max_num_tokens == 512 and cfg.shared_group_size == 64 and _bd4_sub_w <= 4096)
                 )
                 and (dq == 1)
                 and (q is not None)
@@ -11067,10 +11071,19 @@ def _run_rpad_vmem_core(
                     ).reshape(n_sq_q, 8, 128)
                     return (o_bd[:, 0] + o_odd).reshape(o_step_q, 128)
 
-                # Wave-161 (dec-rpa-w161, STRICT 0-ULP): Extend 4Q lazy-state + @pl.loop(0, n_sub_cur)
-                # to TP=16 BD4 B=512 shfp8 SH256 (c=8192 mrp=16 sub=4096) via @pl.loop(0, 2) over the
-                # two 128-seq quads (-473.0KB IMEM 5558->5085KB, 5/5 undefeated silicon wins:
-                # 64K LSH -1.61% 14/15, 128K PR24 -0.79% 13/15, 64K p16k -0.36% 11/15, 128K LSH -0.24%).
+                # Wave-161/162 (dec-rpa-w161/w162, STRICT 0-ULP): Extend 4Q lazy-state +
+                # @pl.loop(0, n_sub_cur) to TP=16 BD4 B=512 shfp8 (c=8192 mrp=16 sub=4096):
+                # - w161 SH256 (_n_quads_bd4 == 2) via @pl.loop(0, 2) (-473.0KB IMEM, 5/5 wins up to -1.61%).
+                # - w162 SH128 (_n_quads_bd4 == 1) single-quad 4Q (6/7 wins up to -2.56% 256K LSH + W195 E2E c64k +0.26% steady).
+                _w162_sh128_4q = bool(
+                    _ENABLE_W125_PG1_QUAD_SH_LEAN
+                    and (max_num_tokens == 512)
+                    and (_n_quads_bd4 == 1)
+                    and (cfg.chunk_sz == 8192)
+                    and (cfg.max_ring_pages == 16)
+                    and (sub_w_sm == 4096)
+                    and (max_ring_rows > sub_w_sm)
+                )
                 _w161_sh256_4q = bool(
                     _ENABLE_W125_PG1_QUAD_SH_LEAN
                     and (max_num_tokens == 512)
@@ -11082,6 +11095,7 @@ def _run_rpad_vmem_core(
                 )
                 _ft_bd4_sh128_c16k = bool(
                     _w161_sh256_4q
+                    or _w162_sh128_4q
                     or (
                         _ENABLE_W125_PG1_QUAD_SH_LEAN
                         and (max_num_tokens == 384)
@@ -11094,6 +11108,7 @@ def _run_rpad_vmem_core(
                 if (
                     (max_num_tokens == 384 and (_n_quads_bd4 == 1 or not bool(_ENABLE_W139_BD4_WIN)))
                     or _w161_sh256_4q
+                    or _w162_sh128_4q
                 ):
                     # Wave-116 (dec-rpa-w116): On TP=16 BD4 shfp8 shared128 B=384, fuse all four
                     # 32-seq Q tiles per K/V unpack (4x32 lazy-state pipeline + compact fori_loop

@@ -723,7 +723,7 @@ class TestMuseW9DecRpaW158(unittest.TestCase):
             ("GUARD_TP8_B512_72K_P144_SH64_HBM", 8, 512, 144, 144, 64, rm64_8, "0", True, False, (4, 3)),
             ("GUARD_TP8_B512_72K_P145_SH64_HBM", 8, 512, 145, 145, 64, rm64_8, "0", True, False, (4, 3)),
             ("GUARD_TP8_B512_74K_P149_SH32_HBM", 8, 512, 149, 149, 32, rm32_8, "0", True, False, (4, 3)),
-            ("GUARD_TP8_B512_72K_P144_RG_HBM", 8, 512, 144, 144, 0, rm_rg8, "0", True, False, (4, 4)),
+            ("GUARD_TP8_B512_72K_P144_RG_HBM", 8, 512, 144, 144, 0, rm_rg8, "0", True, True, (4, 4)),
         ):
             kw, _ = _aot_case(tp, b_a, pps_a, sh_g, rm_f, pps_swa=pps_s, lhs_fp8=lhs_f, compile_aot=False)
             self.assertEqual(bool(kw["pg_ful_in_hbm"]), exp_hbm, lbl)

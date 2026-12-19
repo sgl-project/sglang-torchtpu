@@ -5353,7 +5353,18 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 if _is_shfp8_122 and sh_grp_ful == 64:
                     _sh_upd_122 = (4096, 0, 2, 32, 4)
                 elif _is_shfp8_122 and sh_grp_ful == 128:
-                    _sh_upd_122 = (4096, 0, 2, 32, 3)
+                    # Wave-162 (dec-rpa-w162, STRICT 0-ULP): Promote TP=16 BD4 B=512 shfp8 SH128
+                    # W2 (lhs_fp8=False, pps_ful>=32, no explicit shc4096/shc1024/c2048 opt-out)
+                    # to c=8192 sub=4096 s=4 (4QC8S4: 6/7 silicon wins up to -2.56% on 256K LSH
+                    # 14/15 + W195 E2E c64k +0.26% steady / -0.07ms TPOT, 0-ULP; keeps W4A8 at c4k s=3).
+                    _use_w162_sh128 = bool(
+                        (not bool(getattr(st["config"], "lhs_fp8", False)))
+                        and (pps_ful >= 32)
+                        and not (_ful_toks_121 & {"shc4096", "shc1024", "c2048"})
+                    )
+                    _sh_upd_122 = (
+                        (8192, 4096, 2, 32, 4) if _use_w162_sh128 else (4096, 0, 2, 32, 3)
+                    )
                 elif _is_shfp8_122 and sh_grp_ful == 256:
                     # Wave-161 (dec-rpa-w161, STRICT 0-ULP): Promote TP=16 BD4 B=512 shfp8 SH256
                     # W2 (lhs_fp8=False) num_slots=3->4 (W191 E2E +0.33% tot/c, +0.25% steady,
@@ -5927,12 +5938,15 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     _swa_hoist_w = 2 + 3 * max_num_seqs
     _ful_hoist_w = 2 + 4 * max_num_seqs
     _cur_smem_w = _live_pg_w + max_smem + (4 if has_short_any else 0)
-    # Wave-160 (dec-rpa-w160, STRICT 0-ULP): Extend use_ful_hoist + use_swa_hoist spill-safely:
-    # - TP=16 BD4 SH32 B in (256, 384) when pg_ful_in_hbm=True (-0.91%..-0.97% alone, -1.30% w/
+    # Wave-160/162 (dec-rpa-w160/w162, STRICT 0-ULP): Extend use_ful_hoist + use_swa_hoist spill-safely:
+    # - w160: TP=16 BD4 SH32 B in (256, 384) when pg_ful_in_hbm=True (-0.91%..-0.97% alone, -1.30% w/
     #   stride=16K; keeps keep_pg_smem=True B=384 84K SH32 untouched to avoid +2703% SMEM spill).
-    # - TP=16 BD4 B=512 when pg_ful_in_hbm=True or sh_grp_ful in (0, 32) (-0.41%..-0.55% RG/SH32,
+    # - w160: TP=16 BD4 B=512 when pg_ful_in_hbm=True or sh_grp_ful in (0, 32) (-0.41%..-0.55% RG/SH32,
     #   stacking w/ PG1 to -5.31% 64K RG / -6.44% 128K RG / -13.23% SH128 / -13.76% SH256;
-    #   excludes near-cliff keep_pg_smem SH64 68K and TP=8 D2 B=512).
+    #   excludes near-cliff keep_pg_smem SH64 68K).
+    # - w162: TP=8 D2 B=512 RG HBM (pg_ful_in_hbm=True, total SMEM w/ hoist <= 280 KiB to stay
+    #   below TPU7x ~320 KiB cliff: 64K -0.52% / +1.5KB, 128K -0.40%, 15/15, 0-ULP; keeps
+    #   keep_pg_smem<=56K, 256K near-cliff, and TP=8 B=512 shared* untouched).
     _w160_ful_hoist_bd4 = bool(
         world_size == 16
         and kv_pack_bd4
@@ -5940,6 +5954,14 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             (rows in (256, 384) and sh_grp_ful == 32 and pg_ful_in_hbm)
             or (rows == 512 and (pg_ful_in_hbm or sh_grp_ful in (0, 32)))
         )
+    )
+    _w162_ful_hoist_d2 = bool(
+        world_size == 8
+        and kv_pack_dense2
+        and rows == 512
+        and sh_grp_ful == 0
+        and pg_ful_in_hbm
+        and ((_cur_smem_w + _ful_hoist_w + _swa_hoist_w) * 4 <= 280 * 1024)
     )
     use_ful_hoist = bool(
         _ENABLE_W148_KN_META_HOIST
@@ -5950,6 +5972,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and ((sh_grp_ful == 0) or (rows <= 128) or (max_num_seqs <= sh_grp_ful))
             )
             or _w160_ful_hoist_bd4
+            or _w162_ful_hoist_d2
         )
         and ((_cur_smem_w + _ful_hoist_w) * 4 <= 960 * 1024)
     )
