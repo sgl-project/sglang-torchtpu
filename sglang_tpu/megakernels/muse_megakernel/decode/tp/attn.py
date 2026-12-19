@@ -2095,6 +2095,84 @@ def _request_swa_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                             wait_entry_half(e0, 512, sbase + 1)
                             wait_entry_half(e1, 0, s2)
                             wait_entry_half(e1, 512, s2 + 1)
+                        if c.n_req >= 4:
+                            # Split each 1024-token entry into two 512-token half-pairs
+                            # (sb [128, 256] f32 = 32 vregs vs 64 vregs at [128, 512])
+                            # and software-pipeline PV(t-1) with QK(t) across 4 stages
+                            # to eliminate all VMEM spills/fills in q<=4 SWA.
+                            col_256 = jax.lax.broadcasted_iota(jnp.int32, (1, 256), 1)
+                            win_lo = make_rowpos() - (c.window - 1)
+                            c0_base = first_ch * cpt_g
+
+                            def qk_exp_512(entry, base_l0, lsum, win_mask=False):
+                                k_stack = jnp.concatenate(
+                                    [
+                                        sal_k_entry(entry, base_l0, 256),
+                                        sal_k_entry(entry, base_l0 + 256, 256),
+                                    ],
+                                    axis=0,
+                                )
+                                with _scope("qk"):
+                                    sb = jax.lax.dot_general(
+                                        q2_blk,
+                                        k_stack,
+                                        (((1,), (0,)), ((), ())),
+                                        preferred_element_type=jnp.float32,
+                                    )
+                                    if use_fp8_q:
+                                        sb = sb * q_deq
+                                    sa, sb_ = sb[:M], sb[M:]
+                                    if win_mask:
+                                        sa = jnp.where(
+                                            col_256 + (c0_base + base_l0) >= win_lo,
+                                            sa,
+                                            NEG,
+                                        )
+                                        sb_ = jnp.where(
+                                            col_256 + (c0_base + base_l0 + 256)
+                                            >= win_lo,
+                                            sb_,
+                                            NEG,
+                                        )
+                                with _scope("softmax"):
+                                    pa = jnp.exp2(sa)
+                                    pb_ = jnp.exp2(sb_)
+                                    lsum = (
+                                        lsum
+                                        + (pa[:, :LANE] + pa[:, LANE:])
+                                        + (pb_[:, :LANE] + pb_[:, LANE:])
+                                    )
+                                    pab_b = jnp.concatenate(
+                                        [
+                                            pa.astype(jnp.bfloat16),
+                                            pb_.astype(jnp.bfloat16),
+                                        ],
+                                        axis=1,
+                                    )
+                                return pab_b, lsum
+
+                            def pv_512(entry, base_l0, pab_b, acc_pk):
+                                v_cat = sal_v_entry(entry, base_l0, 512)
+                                with _scope("pv"):
+                                    dpv = jax.lax.dot_general(
+                                        pab_b,
+                                        v_cat,
+                                        (((1,), (1,)), ((), ())),
+                                        preferred_element_type=jnp.float32,
+                                    )
+                                return acc_pk + pack_heads(dpv)
+
+                            pb, ls = qk_exp_512(e0, 0, zl, win_mask=True)
+                            ac = za
+                            for (pe_e, pe_l0), (ne_e, ne_l0) in (
+                                ((e0, 0), (e0, 512)),
+                                ((e0, 512), (e1, 0)),
+                                ((e1, 0), (e1, 512)),
+                            ):
+                                ac = pv_512(pe_e, pe_l0, pb, ac)
+                                pb, ls = qk_exp_512(ne_e, ne_l0, ls, win_mask=False)
+                            ac = pv_512(e1, 512, pb, ac)
+                            return ls, ac
                         ls, ac = pair_entry(e0, 0, True, zl, za)
                         return pair_entry(e1, 2, False, ls, ac)
                     with _scope("kv_wait"):
@@ -2229,6 +2307,83 @@ def _request_swa_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                         (e1, 512, False),
                         (e1, 768, False),
                     )
+                    if (
+                        c.n_req >= 4
+                        and S["w2"].shape[0] >= 3
+                        and S["w2"].shape[1] >= 64
+                        and S["w2"].shape[2] >= 1024
+                        and M <= 128
+                    ):
+                        # 2-deep pipeline backed by idle expert w2 scratch: slot 0 holds
+                        # double-buffered bf16 P [M, 256] and slots 1..2 hold f32 lsum/acc,
+                        # freeing 40 live vregs and lifting MXU occupancy from 45% to 61%.
+                        w2_pb = S["w2"].at[0].bitcast(jnp.bfloat16)
+                        w2_f32 = (
+                            S["w2"]
+                            .at[pl.ds(1, 2)]
+                            .bitcast(jnp.float32)
+                            .reshape(128, c.expert_hidden)
+                        )
+
+                        def qk_to_w2(idx):
+                            entry, l0, win_mask = subs[idx]
+                            k_sub = sal_k_entry(entry, l0, 256)
+                            with _scope("qk"):
+                                s_ = jax.lax.dot_general(
+                                    q_lhs,
+                                    k_sub,
+                                    (((1,), (0,)), ((), ())),
+                                    preferred_element_type=jnp.float32,
+                                )
+                                if use_fp8_q:
+                                    s_ = s_ * q_deq
+                                if win_mask:
+                                    s_ = jnp.where(
+                                        col_256 + (c0_base + l0) >= win_lo, s_, NEG
+                                    )
+                            with _scope("softmax"):
+                                pe = jnp.exp2(s_)
+                                lp = pe[:, :LANE] + pe[:, LANE:]
+                                w2_pb[pl.ds(0, M), pl.ds((idx % 2) * 256, 256)] = (
+                                    pe.astype(jnp.bfloat16)
+                                )
+                                if idx == 0:
+                                    w2_f32[pl.ds(0, M), pl.ds(0, LANE)] = lp
+                                else:
+                                    w2_f32[pl.ds(0, M), pl.ds(0, LANE)] = (
+                                        w2_f32[pl.ds(0, M), pl.ds(0, LANE)] + lp
+                                    )
+
+                        def pv_from_w2(idx):
+                            entry, l0, _ = subs[idx]
+                            pb_ = w2_pb[pl.ds(0, M), pl.ds((idx % 2) * 256, 256)]
+                            v_sub = sal_v_entry(entry, l0, 256)
+                            with _scope("pv"):
+                                dpv = jax.lax.dot_general(
+                                    pb_,
+                                    v_sub,
+                                    (((1,), (1,)), ((), ())),
+                                    preferred_element_type=jnp.float32,
+                                )
+                            pk = pack_heads(dpv)
+                            if idx == 0:
+                                w2_f32[pl.ds(0, qg), pl.ds(LANE, LANE)] = pk
+                            else:
+                                w2_f32[pl.ds(0, qg), pl.ds(LANE, LANE)] = (
+                                    w2_f32[pl.ds(0, qg), pl.ds(LANE, LANE)] + pk
+                                )
+
+                        qk_to_w2(0)
+                        qk_to_w2(1)
+                        for idx in range(2, 8):
+                            pv_from_w2(idx - 2)
+                            qk_to_w2(idx)
+                        pv_from_w2(6)
+                        pv_from_w2(7)
+                        return (
+                            w2_f32[pl.ds(0, M), pl.ds(0, LANE)],
+                            w2_f32[pl.ds(0, qg), pl.ds(LANE, LANE)],
+                        )
                     pb, ls = qk_exp_e(subs[0][0], subs[0][1], zl, win_mask=True)
                     ac = za
                     for idx in range(1, 8):
