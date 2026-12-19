@@ -1749,8 +1749,9 @@ class TpuEnvs:
     # Wave-18 opt-in multi-chunk pow2 B1+B2 + cat_sc pipeline ("auto" -> (512,512) at 1024,
     # (512,512,512) at 1536, (512,512,512,512) at 2048, (512,1024,...,512) at >=2560%512;
     # or explicit CSV) overlapping SparseCore AG_i8. When empty ("") on EP=8 BF16/INT8
-    # exact RS=0.0, defaults to (768,768,768,768) at 24K (t_local=3072) and
-    # (1024,1024,1024,1024) at 32K (t_local=4096); set "legacy"/"fused" to force 2-half fallback.
+    # exact RS=0.0, defaults to (512,1024,512) at 16K (t_local=2048), (768,768,768,768)
+    # at 24K (t_local=3072), and (1024,1024,1024,1024) at 32K (t_local=4096); set "legacy"/"fused"
+    # to force 2-half fallback.
     SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS = EnvStr("")
     # Wave-AK opt-in static FP8 wpool LHS scale inside pallas_fused_b1_b2_wpool_quant
     # (e.g. 4.0 or 8.0; eliminates Pass 2 gain_s/abs/tree_max/amax/div and Pass 4 r_sc_x*w_sc).
