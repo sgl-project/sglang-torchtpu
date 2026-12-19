@@ -27,6 +27,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _scale_fp8_range,
     _unpack_bf16x2,
     _unpack_hl,
+    coll_fp8_mode,
     hl_words,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
@@ -344,16 +345,21 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     qd, kd = c.q_dim, c.kv_dim
     if pend:
         psmr = S["smalls"].at[(l + 1) % 2]
-        g_pa = smr[SMALL["pre_attn_w"] : SMALL["pre_attn_w"] + 1, :H]
-        p_alpha = psmr[SMALL["ffn_alpha"] : SMALL["ffn_alpha"] + 1, :H]
-        p_beta = psmr[SMALL["ffn_beta"] : SMALL["ffn_beta"] + 1, :H]
-        p_pfw = psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, :H]
+        for d in range(c.tp):
+            cs = pl.ds(d * Hl, Hl)
+            g_d = smr[SMALL["pre_attn_w"] : SMALL["pre_attn_w"] + 1, cs]
+            b_d = psmr[SMALL["ffn_beta"] : SMALL["ffn_beta"] + 1, cs]
+            pf_d = psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
+            S["fold_v"][0:1, cs] = b_d * pf_d * g_d
 
         def _fold_lhs(rs, t):
-            S["lhs"][rs] = (p_alpha * S["h_stream"][rs] * g_pa).astype(bf16)
+            for d in range(c.tp):
+                cs = pl.ds(d * Hl, Hl)
+                g_d = smr[SMALL["pre_attn_w"] : SMALL["pre_attn_w"] + 1, cs]
+                a_d = psmr[SMALL["ffn_alpha"] : SMALL["ffn_alpha"] + 1, cs]
+                S["lhs"][rs, cs] = (a_d * S["h_stream"][rs, cs] * g_d).astype(bf16)
 
         vpads_tiles(_fold_lhs)
-        S["fold_v"][0:1, :] = p_beta * p_pfw * g_pa
         wait_block, finish = f_blocks()
         tn_q, nn_q = ws.ranges["wqkvg"][3], ws.ranges["wqkvg"][4]
         # ysend is dead during qkvg_fold (all prior-layer Y sends and pad_pool reads
@@ -403,45 +409,83 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     tiled_fold_lhs("pad_f"),
                 )["wqkvg"]
         finish()
-        wq_sc = smr[SMALL["wqkvg_s"] : SMALL["wqkvg_s"] + 1, : c.qkvg_dim]
         if use_vmem_acc1:
 
             def _fold_q(rs, t):
-                y = gathered_tile(S["pad_f"].at[:, rs], hl=True) * p_pfw
+                ss_y = jnp.zeros((RT, LANE), f32)
+                for d in range(c.tp):
+                    cs = pl.ds(d * Hl, Hl)
+                    pf_d = psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
+                    y_d = _unpack_hl(S["pad_f"][d, rs], c, for_rs=False) * pf_d
+                    for kk in range(Hl // LANE):
+                        tk = y_d[:, kk * LANE : (kk + 1) * LANE]
+                        ss_y = ss_y + tk * tk
                 s_f = jax.lax.rsqrt(
-                    jnp.mean(jnp.square(y), axis=-1, keepdims=True) + c.post_eps
+                    jnp.sum(ss_y, axis=1, keepdims=True) * jnp.float32(1.0 / H)
+                    + c.post_eps
                 )
-                s = p_alpha * S["h_stream"][rs] + p_beta * (y * s_f).astype(
-                    bf16
-                ).astype(f32)
-                capture_tile(l - 1, rs, s)
-                S["h_stream"][rs] = s
+                ss_s = jnp.zeros((RT, LANE), f32)
+                for d in range(c.tp):
+                    cs = pl.ds(d * Hl, Hl)
+                    pf_d = psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
+                    al_d = psmr[SMALL["ffn_alpha"] : SMALL["ffn_alpha"] + 1, cs]
+                    be_d = psmr[SMALL["ffn_beta"] : SMALL["ffn_beta"] + 1, cs]
+                    y_d = _unpack_hl(S["pad_f"][d, rs], c, for_rs=False) * pf_d
+                    s_d = al_d * S["h_stream"][rs, cs] + be_d * (y_d * s_f).astype(
+                        bf16
+                    ).astype(f32)
+                    S["h_stream"][rs, cs] = s_d
+                    for kk in range(Hl // LANE):
+                        tk = s_d[:, kk * LANE : (kk + 1) * LANE]
+                        ss_s = ss_s + tk * tk
+                capture_tile(l - 1, rs, None)
                 r_inv = jax.lax.rsqrt(
-                    jnp.mean(jnp.square(s), axis=-1, keepdims=True) + c.rms_eps
+                    jnp.sum(ss_s, axis=1, keepdims=True) * jnp.float32(1.0 / H)
+                    + c.rms_eps
                 )
                 for ni in range(nn_q):
                     c_sl = pl.ds(ni * tn_q, tn_q)
+                    sc_n = smr[SMALL["wqkvg_s"] : SMALL["wqkvg_s"] + 1, c_sl]
                     S["acc"][rs, c_sl] = (
                         r_inv
                         * (S["acc"][rs, c_sl] + s_f * ys_f32[ni, rs, pl.ds(0, tn_q)])
-                        * wq_sc[:, ni * tn_q : (ni + 1) * tn_q]
+                        * sc_n
                     )
 
             for_tiles(_fold_q)
         elif c.tile_loops:
             # per-row scales from one loop; the partial sums combine as values after it
             def _fold_q(rs, t):
-                y = gathered_tile(S["pad_f"].at[:, rs], hl=True) * p_pfw
+                ss_y = jnp.zeros((RT, LANE), f32)
+                for d in range(c.tp):
+                    cs = pl.ds(d * Hl, Hl)
+                    pf_d = psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
+                    y_d = _unpack_hl(S["pad_f"][d, rs], c, for_rs=False) * pf_d
+                    for kk in range(Hl // LANE):
+                        tk = y_d[:, kk * LANE : (kk + 1) * LANE]
+                        ss_y = ss_y + tk * tk
                 s_f = jax.lax.rsqrt(
-                    jnp.mean(jnp.square(y), axis=-1, keepdims=True) + c.post_eps
+                    jnp.sum(ss_y, axis=1, keepdims=True) * jnp.float32(1.0 / H)
+                    + c.post_eps
                 )
-                s = p_alpha * S["h_stream"][rs] + p_beta * (y * s_f).astype(
-                    bf16
-                ).astype(f32)
-                capture_tile(l - 1, rs, s)
-                S["h_stream"][rs] = s
+                ss_s = jnp.zeros((RT, LANE), f32)
+                for d in range(c.tp):
+                    cs = pl.ds(d * Hl, Hl)
+                    pf_d = psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
+                    al_d = psmr[SMALL["ffn_alpha"] : SMALL["ffn_alpha"] + 1, cs]
+                    be_d = psmr[SMALL["ffn_beta"] : SMALL["ffn_beta"] + 1, cs]
+                    y_d = _unpack_hl(S["pad_f"][d, rs], c, for_rs=False) * pf_d
+                    s_d = al_d * S["h_stream"][rs, cs] + be_d * (y_d * s_f).astype(
+                        bf16
+                    ).astype(f32)
+                    S["h_stream"][rs, cs] = s_d
+                    for kk in range(Hl // LANE):
+                        tk = s_d[:, kk * LANE : (kk + 1) * LANE]
+                        ss_s = ss_s + tk * tk
+                capture_tile(l - 1, rs, None)
                 r_inv = jax.lax.rsqrt(
-                    jnp.mean(jnp.square(s), axis=-1, keepdims=True) + c.rms_eps
+                    jnp.sum(ss_s, axis=1, keepdims=True) * jnp.float32(1.0 / H)
+                    + c.rms_eps
                 )
                 S["fold_stage"][rs, pl.ds(0, LANE)] = jnp.broadcast_to(s_f, (RT, LANE))
                 S["fold_stage"][rs, pl.ds(LANE, LANE)] = jnp.broadcast_to(
@@ -449,6 +493,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 )
 
             for_tiles(_fold_q)
+            wq_sc = smr[SMALL["wqkvg_s"] : SMALL["wqkvg_s"] + 1, : c.qkvg_dim]
             s_f_all = S["fold_stage"][:, pl.ds(0, 1)]
             r_inv_all = S["fold_stage"][:, pl.ds(LANE, 1)]
             for ni, a1 in enumerate(acc_q1):
@@ -459,6 +504,10 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     * wq_sc[:, ni * tn_q : (ni + 1) * tn_q]
                 )
         else:
+            p_alpha = psmr[SMALL["ffn_alpha"] : SMALL["ffn_alpha"] + 1, :H]
+            p_beta = psmr[SMALL["ffn_beta"] : SMALL["ffn_beta"] + 1, :H]
+            p_pfw = psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, :H]
+            wq_sc = smr[SMALL["wqkvg_s"] : SMALL["wqkvg_s"] + 1, : c.qkvg_dim]
             for t in range(R // RT):
                 r0, r1 = t * RT, (t + 1) * RT
                 rs = pl.ds(r0, RT)
@@ -830,12 +879,15 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
         )
 
     o_rs_w = hl_words(c, for_rs=True)
+    tile_ors_pack = bool(
+        c.combine_loop and (R > 64 or (R == 64 and coll_fp8_mode() >= 2))
+    )
 
     def o_ship(ni, m):
         if pipe_pair_o_rs:
             s = ni // 2
             if ni % 2 == 0:
-                if c.combine_loop and R > 64:
+                if tile_ors_pack:
 
                     def _pack_t(rs, t, s=s):
                         obuf.at[s][rs] = _pack_hl(
@@ -849,7 +901,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             else:
                 o_pair_cp(s).wait()
                 dst_ref = S["pad_o_rs"].at[4 + chip_o] if s == 3 else obuf.at[s]
-                if c.combine_loop and R > 64:
+                if tile_ors_pack:
 
                     def _sum_t(rs, t, s=s, dst_ref=dst_ref):
                         mine = S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(f32)
