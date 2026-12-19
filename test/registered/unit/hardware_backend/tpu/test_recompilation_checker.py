@@ -668,6 +668,50 @@ class TestRecompilationGateHelpers(CustomTestCase):
             "Model DECODE pad=q4,b4",
         )
 
+    def test_snapshot_reads_the_internal_states_of_server_info(self):
+        from sglang.test import recompilation_gate
+
+        # The shape /server_info answers with: server fields plus one state per scheduler.
+        server_info = {
+            "model_path": "dummy",
+            "version": "0.0.0",
+            "internal_states": [
+                {"tpu_serving_compiles": 2, "tpu_heavy_serving_compiles": 1},
+                {"tpu_serving_compiles": 0, "last_gen_throughput": 1.0},
+            ],
+        }
+        urls = []
+
+        def fake_get_json(url, *, timeout=30.0):
+            urls.append(url)
+            return server_info
+
+        with patch.object(recompilation_gate, "_get_json", side_effect=fake_get_json):
+            states = recompilation_gate.fetch_recompilation_snapshot(
+                "http://127.0.0.1:30000/"
+            )
+        self.assertEqual(urls, ["http://127.0.0.1:30000/server_info"])
+        self.assertEqual(
+            [s["tpu_serving_compiles"] for s in states],
+            [2, 0],
+        )
+        self.assertEqual(states[0]["tpu_heavy_serving_compiles"], 1)
+        self.assertEqual(states[0]["tpu_eager_serving_compiles"], 1)
+
+        # A response without the states must not read as zero compiles.
+        with patch.object(
+            recompilation_gate, "_get_json", return_value={"model_path": "dummy"}
+        ):
+            with self.assertRaisesRegex(ValueError, "no internal_states"):
+                recompilation_gate.fetch_recompilation_snapshot(
+                    "http://127.0.0.1:30000"
+                )
+            failures = recompilation_gate.check_no_serving_recompilation(
+                "http://127.0.0.1:30000"
+            )
+        self.assertEqual(len(failures), 1)
+        self.assertIn("failed to read /server_info", failures[0])
+
     def test_assert_no_serving_recompilation_and_gate_runner(self):
         from sglang.test import recompilation_gate
         from sglang.test.recompilation_gate import (
@@ -676,7 +720,7 @@ class TestRecompilationGateHelpers(CustomTestCase):
         )
 
         clean_state = {
-            "internal_state": [
+            "internal_states": [
                 {
                     "tpu_serving_compiles": 0,
                     "tpu_heavy_serving_compiles": 0,
@@ -689,7 +733,7 @@ class TestRecompilationGateHelpers(CustomTestCase):
             ]
         }
         eager_only_state = {
-            "internal_state": [
+            "internal_states": [
                 {
                     "tpu_serving_compiles": 1,
                     "tpu_heavy_serving_compiles": 0,
@@ -716,7 +760,7 @@ class TestRecompilationGateHelpers(CustomTestCase):
             ]
         }
         dirty_state = {
-            "internal_state": [
+            "internal_states": [
                 {
                     "tpu_serving_compiles": 1,
                     "tpu_heavy_serving_compiles": 1,
