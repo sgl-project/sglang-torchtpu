@@ -83,6 +83,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
     _unpack_bf16x2,
     _unpack_hl,
+    coll_fp8_mode,
     hl_words,
     u_words,
     y_words,
@@ -1698,20 +1699,128 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
 
         k.mv_tiled = mv_tiled
 
-        def tiled_fold_lhs(pad, *, split_pair=False):
+        def tiled_fold_lhs(
+            pad,
+            *,
+            split_pair=False,
+            ss_buf=None,
+            post_w_smr=None,
+            post_w_row=None,
+            from_h_stream=False,
+        ):
+            seen_chunks = set()
+            use_int8 = bool(c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1)
+            fv_3d = S["fold_v"].ndim == 3
+
             def lhs(k, rs=None):
                 cols = pl.ds(pl.multiple_of(k * Hl, LANE), Hl)
-                if lhs_3d:
+                r_sl = slice(None) if rs is None else rs
+                if pad is None:
+                    if lhs_3d:
+                        return S["lhs"][k] if rs is None else S["lhs"][k, rs]
+                    return S["lhs"][r_sl, cols]
+                if ss_buf is not None:
+                    r_base = 0 if rs is None else rs.start
+                    first_k = r_base not in seen_chunks
+                    seen_chunks.add(r_base)
+                    if use_int8:
+                        # Stream 128-col strips from packed INT8 pad so only one f32 strip
+                        # is live alongside sc_tile and ss_k (avoids [rc, Hl] f32 spills).
+                        n = Hl // 4
+                        q_tiles = n // LANE
+                        sc_tile = jax.lax.bitcast_convert_type(
+                            S[pad][k, r_sl, pl.ds(n, LANE)], f32
+                        )
+                        ss_k = None
+                        blk_tiles = [None] * (Hl // LANE)
+                        for ti in range(q_tiles):
+                            wd = jax.lax.bitcast_convert_type(
+                                S[pad][k, r_sl, pl.ds(ti * LANE, LANE)], jnp.int32
+                            )
+                            for b, lsh in ((0, 24), (1, 16), (2, 8), (3, 0)):
+                                col_idx = b * q_tiles + ti
+                                c_loc = pl.ds(
+                                    pl.multiple_of(col_idx * LANE, LANE), LANE
+                                )
+                                c_t = pl.ds(
+                                    pl.multiple_of(k * Hl + col_idx * LANE, LANE),
+                                    LANE,
+                                )
+                                qb = ((wd << lsh) >> 24 if lsh else (wd >> 24)).astype(
+                                    f32
+                                )
+                                yv = qb * sc_tile
+                                if post_w_smr is not None:
+                                    yv = (
+                                        yv
+                                        * post_w_smr[post_w_row : post_w_row + 1, c_t]
+                                    )
+                                sq = yv * yv
+                                ss_k = sq if ss_k is None else (ss_k + sq)
+                                fv_t = (
+                                    S["fold_v"][k, 0:1, c_loc]
+                                    if fv_3d
+                                    else S["fold_v"][0:1, c_t]
+                                )
+                                blk_tiles[col_idx] = (yv * fv_t).astype(bf16)
+                        blk = jnp.concatenate(blk_tiles, axis=1)
+                    else:
+                        pblk = S[pad][k] if rs is None else S[pad][k, rs]
+                        raw = _unpack_hl(pblk, c, for_rs=False)
+                        yv = (
+                            raw * post_w_smr[post_w_row : post_w_row + 1, cols]
+                            if post_w_smr is not None
+                            else raw
+                        )
+                        ss_k = None
+                        for kk in range(Hl // LANE):
+                            tk = yv[:, kk * LANE : (kk + 1) * LANE]
+                            sq = tk * tk
+                            ss_k = sq if ss_k is None else (ss_k + sq)
+                        fv_row = (
+                            S["fold_v"][k, 0:1, :] if fv_3d else S["fold_v"][0:1, cols]
+                        )
+                        blk = (yv * fv_row).astype(bf16)
+                    if first_k:
+                        ss_buf[r_sl, :] = ss_k
+                    else:
+                        ss_buf[r_sl, :] = ss_buf[r_sl, :] + ss_k
+                else:
+                    pblk = S[pad][k] if rs is None else S[pad][k, rs]
+                    raw = _unpack_hl(pblk, c, for_rs=False)
+                    fv_row = S["fold_v"][k, 0:1, :] if fv_3d else S["fold_v"][0:1, cols]
+                    blk = (raw * fv_row).astype(bf16)
+                if from_h_stream:
+                    # Fuse _fold_lhs / _fold_lhs_o directly into mv_fold so h_stream is read
+                    # once overlapped with MXU execution (zero S["lhs"] VMEM round-trip).
+                    part_tiles = [
+                        (
+                            S["h_stream"][
+                                r_sl,
+                                pl.ds(pl.multiple_of(k * Hl + ti * LANE, LANE), LANE),
+                            ]
+                            * (
+                                S["fold_v"][
+                                    k,
+                                    1:2,
+                                    pl.ds(pl.multiple_of(ti * LANE, LANE), LANE),
+                                ]
+                                if fv_3d
+                                else S["fold_v"][
+                                    1:2,
+                                    pl.ds(
+                                        pl.multiple_of(k * Hl + ti * LANE, LANE), LANE
+                                    ),
+                                ]
+                            )
+                        ).astype(bf16)
+                        for ti in range(Hl // LANE)
+                    ]
+                    part = jnp.concatenate(part_tiles, axis=1)
+                elif lhs_3d:
                     part = S["lhs"][k] if rs is None else S["lhs"][k, rs]
                 else:
-                    part = S["lhs"][:, cols] if rs is None else S["lhs"][rs, cols]
-                if pad is None:
-                    return part
-                pblk = S[pad][k] if rs is None else S[pad][k, rs]
-                fv_row = (
-                    S["fold_v"][k] if S["fold_v"].ndim == 3 else S["fold_v"][0:1, cols]
-                )
-                blk = (_unpack_hl(pblk, c, for_rs=False) * fv_row).astype(bf16)
+                    part = S["lhs"][r_sl, cols]
                 if split_pair:
                     return (part, blk)
                 return jnp.concatenate([part, blk], axis=0)
