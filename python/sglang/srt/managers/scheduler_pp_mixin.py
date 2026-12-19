@@ -1570,6 +1570,10 @@ class SchedulerPPMixin:
         forward_done = mb_metadata.forward_done if mb_metadata else None
         if forward_done is not None:
             if side_stream:
+                if not self.use_overlap_streams:
+                    # Single-queue backends make wait_event a no-op,
+                    # so a side-stream event would complete before the forward.
+                    return forward_done
                 if self._pp_skip_output_stream is None:
                     self._pp_skip_output_stream = self.device_module.Stream()
                 stream = self._pp_skip_output_stream
