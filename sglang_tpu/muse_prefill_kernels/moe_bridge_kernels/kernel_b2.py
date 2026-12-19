@@ -2259,27 +2259,49 @@ def pallas_fused_b1_b2_wpool_quant(
         and bm % 32 == 0
         and h_dim % 1024 == 0
     )
-    use_chunked_p12_1k = bool(
+    use_chunked_p12_base = bool(
         not use_in_kernel_ag
         and not use_bm256
         and not use_2d_out
         and use_b12_fast
         and bm >= 128
+    )
+    use_chunked_p12_512 = bool(
+        use_chunked_p12_base
+        and not emit_fp8_gmm
+        and h_dim % 512 == 0
+        and (out_rows <= 512 or out_rows >= 1024)
+    )
+    use_chunked_p12_1k = bool(
+        use_chunked_p12_base
+        and not use_chunked_p12_512
         and h_dim % 1024 == 0
     )
     p12_rb = (
         32
         if use_ep8_p12_32_1k
-        else (64 if (use_ep8_ag_p12 or use_chunked_p12_1k) else row_blk)
+        else (
+            128
+            if (use_chunked_p12_512 and out_rows >= 1024)
+            else (
+                64
+                if (use_ep8_ag_p12 or use_chunked_p12_1k or use_chunked_p12_512)
+                else row_blk
+            )
+        )
     )
     p12_sw = (
-        1024
-        if (
-            use_ep8_p12_32_1k
-            or use_chunked_p12_1k
-            or (use_ep8_ag_p12 and h_dim % 1024 == 0)
+        512
+        if (use_chunked_p12_512 or (use_ep8_ag_p12 and h_dim % 1024 != 0))
+        else (
+            1024
+            if (
+                use_ep8_p12_32_1k
+                or use_chunked_p12_1k
+                or (use_ep8_ag_p12 and h_dim % 1024 == 0)
+            )
+            else strip_w
         )
-        else (512 if use_ep8_ag_p12 else strip_w)
     )
     p12_ns = h_dim // p12_sw
     use_ag_drain_last = bool(
@@ -2313,10 +2335,23 @@ def pallas_fused_b1_b2_wpool_quant(
         if use_in_kernel_ag
         else 0
     )
+    use_chunked_ep4k = bool(
+        use_b12_fast
+        and not emit_fp8_gmm
+        and not use_in_kernel_ag
+        and not use_bm256
+        and not use_2d_out
+        and bm == 128
+        and he_dim == 4096
+    )
     ep_sub_n = (
-        1024
-        if (use_b12_fast and he_dim % 1024 == 0)
-        else (256 if use_b12_fast else 1024)
+        he_dim
+        if use_chunked_ep4k
+        else (
+            1024
+            if (use_b12_fast and he_dim % 1024 == 0)
+            else (256 if use_b12_fast else 1024)
+        )
     )
     f256_sfx = "_f256" if use_b12_fast else ""
     dbl_sfx = "_dbl" if use_dbl_stream else ""
@@ -3416,6 +3451,8 @@ def pallas_fused_b1_b2_wpool_quant(
     )
     nv4_sfx = f"_nv4i8s{int(round(emit_nvfp4_s * 100))}" if use_nvfp4_e2m1 else ""
     sbf16_sfx = "_sbf16" if stream_bf16_out else ""
+    p12_sfx = f"_p12r{p12_rb}w{p12_sw}" if use_chunked_p12_512 else ""
+    ep4k_sfx = "_ep4k" if use_chunked_ep4k else ""
     cparams_kw = dict(
         dimension_semantics=("arbitrary",),
         disable_bounds_checks=True,
@@ -3477,7 +3514,7 @@ def pallas_fused_b1_b2_wpool_quant(
         ),
         compiler_params=pltpu.CompilerParams(**cparams_kw),
         input_output_aliases=aliases,
-        name=f"pallas_fused_b1_b2_{router_mode}_{tag_fp8}{tag_half}_bm{bm}{f256_sfx}{dbl_sfx}{tag_out}{ag_sfx}{wps_sfx}{nv4_sfx}{sbf16_sfx}",
+        name=f"pallas_fused_b1_b2_{router_mode}_{tag_fp8}{tag_half}_bm{bm}{f256_sfx}{dbl_sfx}{p12_sfx}{ep4k_sfx}{tag_out}{ag_sfx}{wps_sfx}{nv4_sfx}{sbf16_sfx}",
     )(
         *sp_args,
         attn_out_shard,
