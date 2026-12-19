@@ -763,8 +763,10 @@ class TpuEnvs:
     # per-row fp8xfp8 2x MXU wpool; 3 = 2-half bf16 wpool; 4 = 2-half fp8xfp8 wpool.
     SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2 = EnvInt(0)
     # fused_rs_muse FP4 calls with >= 16384 routed rows (prefill): run each tile's matmuls
-    # at a smaller row bucket covering its valid rows (0 = off; 1 = full 8..tile_m buckets;
-    # 2 = coarse 32/64/tile_m buckets with bucketed LHS copy & GMM2 output reshape).
+    # at a smaller row bucket covering its valid rows (0 = explicit killswitch; 1 = full
+    # 8..tile_m buckets; 2 = coarse 32/64/tile_m buckets; 3 = 64/128/256; 4 = 32/64/128/tile_m).
+    # When unset, defaults to 4 on 16384 <= size_m <= 65536 exact-LHS FP4 prefill when
+    # GMM_FAST_LHS_QUANT >= 1 and FP4_LHS_QBS >= 4096.
     SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS = EnvInt(0)
     # Muse prefill Wave-7 Pallas VMEM+MXU sort-free routing (0 = off; 1 = Pallas local
     # inv_perm_c + local_chip_counts; 2 = 1 + sort-free global block-scatter routing).

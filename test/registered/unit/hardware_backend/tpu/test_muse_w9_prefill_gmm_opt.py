@@ -57,7 +57,7 @@ def test_no_bare_envfield_bool_eval_in_prefill_gmm_files() -> None:
                 found_get = any(
                     isinstance(call, ast.Call)
                     and isinstance(call.func, ast.Attribute)
-                    and call.func.attr == "get"
+                    and call.func.attr in ("get", "is_set")
                     and call.func.value is node
                     for call in ast.walk(tree)
                 )
