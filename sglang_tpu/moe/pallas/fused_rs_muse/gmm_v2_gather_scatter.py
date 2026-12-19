@@ -403,14 +403,15 @@ def resolve_flq_exact_fp4_mode(
     eo_fp8_mode: int,
     use_dedicated_w2_fp8_cache: bool = False,
     k256_tiles: bool = False,
+    can_fuse_g2_amax: bool = True,
 ) -> tuple[int, bool]:
     """Return ``(flq_mode, explicit_killswitch)`` for exact-LHS FP4 32-row LHS quant.
 
-    Enables ``GMM_FLQ_ZERO_RMW=6`` (`quantize_3d_lhs_tile_to_fp8` in GMM1 and
-    zero-spill 32-row 2-pass `quantize_2d_lhs_32row_fp8` in GMM2) by default when
-    ``SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW`` is unset on exact-LHS FP4 prefill.
-    Returns ``(0, True)`` when explicitly killed via ``=0``, and ``(0, False)`` when
-    out of scope or when another explicit mode (e.g. ``=3``) is selected.
+    Enables ``GMM_FLQ_ZERO_RMW=13`` (fused GMM1 amax + 1-pass `quantize_2d_lhs_32row_fp8`)
+    at ``size_m >= 65536`` when ``can_fuse_g2_amax`` holds, and ``=6`` (2-pass 32-row
+    quantizer) otherwise for ``size_m > 4096``, when ``GMM_FLQ_ZERO_RMW`` is unset on
+    exact-LHS FP4 prefill. Returns ``(0, True)`` when explicitly killed via ``=0``, and
+    ``(0, False)`` when out of scope or when another explicit mode (e.g. ``=3``) is set.
     """
     eligible = (
         size_m > 4096
@@ -439,13 +440,17 @@ def resolve_flq_exact_fp4_mode(
         return 0, False
     if envs.SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_EXACT_FP4.is_set():
         val = int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_EXACT_FP4.get() or 0)
-        if val not in (0, 6):
+        if val not in (0, 6, 13):
             raise ValueError(
-                "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_EXACT_FP4 must be 0 or 6, "
+                "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_EXACT_FP4 must be 0, 6, or 13, "
                 f"got {val}"
             )
-        return val, (val == 0)
-    return 6, False
+        if val == 0:
+            return 0, True
+        if val == 13 and not can_fuse_g2_amax:
+            return 6, False
+        return val, False
+    return (13 if (size_m >= 65536 and can_fuse_g2_amax) else 6), False
 
 
 def inner_kernel(
@@ -927,8 +932,24 @@ def inner_kernel(
             _hoisted_lq_blocks = []
             _hoisted_ls_col = []
             _otf_inv_scale_bf16 = None
+            _direct_silu = (
+                int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU.get() or 0)
+                if cfgs.dims.size_m > 4096
+                else 0
+            )
+            _use_dual_scoped_ep = (
+                use_scoped_w4a8_refs
+                and fp4_acc_mode in (2, 3)
+                and not use_eo_strip_fp8
+            )
+            _g2_amax_path_active = bool(
+                use_instrip_epilogue and (_use_dual_scoped_ep or _direct_silu >= 1)
+            )
             if flq_exact_fp4_override is not None:
-                _flq_ex_val = int(flq_exact_fp4_override)
+                _flq_ex_ov = int(flq_exact_fp4_override)
+                _flq_ex_val = (
+                    6 if (_flq_ex_ov == 13 and not _g2_amax_path_active) else _flq_ex_ov
+                )
             else:
                 _flq_ex_val, _ = resolve_flq_exact_fp4_mode(
                     size_m=cfgs.dims.size_m,
@@ -945,6 +966,7 @@ def inner_kernel(
                     scoped_w4a8_mode=scoped_w4a8_mode,
                     eo_fp8_mode=eo_fp8_mode,
                     use_dedicated_w2_fp8_cache=(w2_fp8_cache_ref is not None),
+                    can_fuse_g2_amax=_g2_amax_path_active,
                 )
             _flq_zero_rmw = _flq_zero_rmw if _flq_zero_rmw > 0 else _flq_ex_val
             if use_fast_lhs_q and not _reuse_pq_lhs:
@@ -1055,7 +1077,7 @@ def inner_kernel(
                     # quantizer when flq_zero_rmw == 6 (prevents OTF spills on strip 0);
                     # reuse pre-computed rowmax when flq_zero_rmw in (2, 3), else chunked tree-max.
                     if (
-                        _flq_zero_rmw == 6
+                        _flq_zero_rmw in (6, 13)
                         and not use_eo_strip_fp8
                         and _qdt == jnp.float8_e4m3fn
                         and cfgs.tiles.tile_m % 32 == 0
@@ -1064,6 +1086,11 @@ def inner_kernel(
                     ):
                         from .prefill_gmm_opts import quantize_2d_lhs_32row_fp8
 
+                        _use_pre_amax = (
+                            _flq_zero_rmw == 13
+                            and fused_g2_amax_slot is not None
+                            and _g2_amax_path_active
+                        )
                         quantize_2d_lhs_32row_fp8(
                             lhs_2d_vmem_ref,
                             prequant_lhs_fp8_ref,
@@ -1072,6 +1099,12 @@ def inner_kernel(
                             tile_k=cfgs.tiles.tile_k,
                             scale_b_id=0,
                             k_step=1024,
+                            precomputed_amax_ref=(
+                                prequant_lhs_scale_ref if _use_pre_amax else None
+                            ),
+                            precomputed_amax_slot=(
+                                fused_g2_amax_slot if _use_pre_amax else None
+                            ),
                         )
                         _otf_inv_scale_bf16 = None
                     else:
@@ -1958,14 +1991,9 @@ def inner_kernel(
                 )
                 strip_step = min(prefill_strip_n, limit_n)
 
-            _direct_silu = (
-                int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU.get() or 0)
-                if cfgs.dims.size_m > 4096
-                else 0
-            )
             if use_instrip_epilogue:
                 _can_fuse_g2_amax = (
-                    _flq_zero_rmw in (2, 3)
+                    _flq_zero_rmw in (2, 3, 13)
                     and fused_g2_amax_slot is not None
                     and prequant_lhs_scale_ref is not None
                     and (
@@ -1978,11 +2006,7 @@ def inner_kernel(
                 )
                 if cfgs.fuse_act == "silu":
                     _out_is_fp8 = jnp.dtype(tiled_out_ref.dtype) == jnp.float8_e4m3fn
-                    _use_dual_scoped = (
-                        use_scoped_w4a8_refs
-                        and fp4_acc_mode in (2, 3)
-                        and not use_eo_strip_fp8
-                    )
+                    _use_dual_scoped = _use_dual_scoped_ep
                     if _use_dual_scoped or _direct_silu >= 1:
                         _fuse_g2_amax = _can_fuse_g2_amax and not _out_is_fp8
                         _g1_m128_bf16 = None

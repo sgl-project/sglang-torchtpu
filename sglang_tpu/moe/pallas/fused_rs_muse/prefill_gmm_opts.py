@@ -2078,28 +2078,39 @@ def quantize_2d_lhs_32row_fp8(
     tile_k: int,
     scale_b_id: int | None = None,
     k_step: int = 1024,
+    precomputed_amax_ref: Any = None,
+    precomputed_amax_slot: int | None = None,
 ):
-    """Zero-spill, sublane-aligned 2-pass 2D `(M, K) bf16 -> (M, K) fp8` quantizer (0-ULP).
+    """Zero-spill, sublane-aligned 32-row 2D `(M, K) bf16 -> (M, K) fp8` quantizer (0-ULP).
 
     Processes `32` rows at a time in `k_step` (`1024`-col) chunks so TPU7x
     FP8 `(32, 128)` VMEM stores incur zero Read-Modify-Write while keeping live
-    VREGs bounded (`0` spills on `tile_m=256`).
+    VREGs bounded (`0` spills on `tile_m=256`). When `precomputed_amax_ref` and
+    `precomputed_amax_slot` are provided (FLQ=13), skips the Pass-1 amax scan.
     """
     import jax.experimental.pallas as pl
     import jax.numpy as jnp
 
     step = k_step if (k_step in (1024, 2048) and tile_k % k_step == 0) else 1024
+    use_precomputed = (
+        precomputed_amax_ref is not None and precomputed_amax_slot is not None
+    )
     for m0 in range(0, tile_m, 32):
-        lmax_128 = None
-        for k0 in range(0, tile_k, step):
-            h2d = lhs_2d_ref[pl.ds(m0, 32), pl.ds(k0, step)].astype(jnp.bfloat16)
-            for b0 in range(0, step, 256):
-                mb = jnp.maximum(
-                    jnp.abs(h2d[:, b0 : b0 + 128]),
-                    jnp.abs(h2d[:, b0 + 128 : b0 + 256]),
-                )
-                lmax_128 = mb if lmax_128 is None else jnp.maximum(lmax_128, mb)
-        amax_m = jnp.max(lmax_128, axis=1, keepdims=True).astype(jnp.float32)
+        if use_precomputed:
+            amax_m = precomputed_amax_ref[
+                precomputed_amax_slot, pl.ds(m0, 32), :1
+            ].astype(jnp.float32)
+        else:
+            lmax_128 = None
+            for k0 in range(0, tile_k, step):
+                h2d = lhs_2d_ref[pl.ds(m0, 32), pl.ds(k0, step)].astype(jnp.bfloat16)
+                for b0 in range(0, step, 256):
+                    mb = jnp.maximum(
+                        jnp.abs(h2d[:, b0 : b0 + 128]),
+                        jnp.abs(h2d[:, b0 + 128 : b0 + 256]),
+                    )
+                    lmax_128 = mb if lmax_128 is None else jnp.maximum(lmax_128, mb)
+            amax_m = jnp.max(lmax_128, axis=1, keepdims=True).astype(jnp.float32)
         inv_m = jnp.where(
             amax_m == 0.0,
             jnp.zeros_like(amax_m),

@@ -165,9 +165,19 @@ class TestMuseW9Flq2d32Row(unittest.TestCase):
                 use_dedicated_w2_fp8_cache=False,
                 k256_tiles=False,
             )
-            for sz_m in (8192, 16384, 32768, 65536, 131072, 262144):
+            for sz_m in (8192, 16384, 32768):
                 self.assertEqual(
                     resolve_flq_exact_fp4_mode(size_m=sz_m, **base_kw), (6, False)
+                )
+            for sz_m in (65536, 131072, 262144):
+                self.assertEqual(
+                    resolve_flq_exact_fp4_mode(size_m=sz_m, **base_kw), (13, False)
+                )
+                self.assertEqual(
+                    resolve_flq_exact_fp4_mode(
+                        size_m=sz_m, can_fuse_g2_amax=False, **base_kw
+                    ),
+                    (6, False),
                 )
 
             neg_cases = (
@@ -523,6 +533,8 @@ class TestMuseW9Flq2d32Row(unittest.TestCase):
                 cleared = (
                     "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_EXACT_FP4",
                     "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW",
+                    "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU",
+                    "SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4",
                     "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8",
                     "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT",
                     "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS",
@@ -574,6 +586,12 @@ class TestMuseW9Flq2d32Row(unittest.TestCase):
                     gc.collect()
                     return hlo, imem, temp
 
+            from sglang_tpu.envs import envs as _t_envs
+
+            _se_default_on = (
+                getattr(_t_envs, "SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4", None)
+                is not None
+            )
             base_env = _base_exact_env()
             for t_loc in (512, 1024, 2048):
                 hlo_on, imem_on, temp_on = _compile(t_loc, base_env)
@@ -581,9 +599,11 @@ class TestMuseW9Flq2d32Row(unittest.TestCase):
                     t_loc,
                     {**base_env, "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_EXACT_FP4": "0"},
                 )
-                self.assertIn("-flqr6", hlo_on, f"Expected -flqr6 at t_loc={t_loc}")
+                exp_tag = "-flqr13" if (_se_default_on and t_loc >= 1024) else "-flqr6"
+                self.assertIn(exp_tag, hlo_on, f"Expected {exp_tag} at t_loc={t_loc}")
                 self.assertIn("-flqr0", hlo_off, f"Expected -flqr0 at t_loc={t_loc}")
                 self.assertNotIn("-flqr6", hlo_off, f"Unexpected -flqr6 at t_loc={t_loc}")
+                self.assertNotIn("-flqr13", hlo_off, f"Unexpected -flqr13 at t_loc={t_loc}")
                 self.assertLessEqual(temp_on, temp_off)
                 self.assertLess(imem_on, 30_000_000)
 

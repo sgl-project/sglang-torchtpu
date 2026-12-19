@@ -6338,10 +6338,26 @@ def gmm_v2_fused_rs(
                         if (
                             size_m > _BLOCKDIAG_MAX_SIZE_M
                             and eff_static_fp8_gmm2 == 0.0
-                            and int(
-                                envs.SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW.get() or 0
+                            and (
+                                int(
+                                    envs.SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW.get()
+                                    or 0
+                                )
+                                in (2, 3, 13)
+                                or (
+                                    size_m >= 65536
+                                    and not (
+                                        envs.SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_EXACT_FP4.is_set()
+                                        and int(
+                                            envs.SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_EXACT_FP4.get()
+                                            or 0
+                                        )
+                                        in (0, 6)
+                                    )
+                                    and act_fn == "silu"
+                                    and _fp4_acc_g2 == 3
+                                )
                             )
-                            in (2, 3)
                             and int(
                                 envs.SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU.get() or 0
                             )
@@ -7034,6 +7050,18 @@ def gmm_v2_fused_rs(
         if eff_static_fp8_gmm2 > 0.0
         else ""
     )
+    _se_fp4_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4", None)
+    _se_fp4_on = (
+        _se_fp4_env is not None
+        and (not _se_fp4_env.is_set() or int(_se_fp4_env.get() or 0) > 0)
+        and tile_k1 == 4096
+        and padded_k1 % tile_k1 == 0
+        and _tlp_val == 0
+        and _w4a8_kc_eff == 0
+        and _sw_val == 0
+        and _eo_raw == 0
+        and not k256_tiles
+    )
     _flq_ex_val, _flq_ex_off = resolve_flq_exact_fp4_mode(
         size_m=size_m,
         tile_k=tile_k1,
@@ -7052,6 +7080,7 @@ def gmm_v2_fused_rs(
         eo_fp8_mode=_eo_raw,
         use_dedicated_w2_fp8_cache=use_dedicated_w2_fp8_cache,
         k256_tiles=k256_tiles,
+        can_fuse_g2_amax=(act_fn == "silu" and (_dsilu_val >= 1 or _se_fp4_on)),
     )
     _flqr_tag = (
         f"-flqr{_flq_ex_val}"
@@ -7192,8 +7221,8 @@ def gmm_v2_fused_rs(
         has_ext_lhs_scales or use_dedicated_w2_fp8_cache or use_rhs_fp8_strip_buf
     )
 
-    if _flq_ex_val == 0:
-        kernel_kwargs["flq_exact_fp4_override"] = 0
+    if _flq_ex_val in (0, 6):
+        kernel_kwargs["flq_exact_fp4_override"] = _flq_ex_val
     if (
         enable_chipmate
         or eff_hot_interleave
