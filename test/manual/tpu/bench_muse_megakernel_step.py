@@ -260,11 +260,15 @@ def bench(runner, case, expert_group, steps, warmup, overrides, xprof_dir=""):
     cfg = runner.last_cfg
     # ops._q4_tuned exists once the 4-token decode plan is in the tree
     _q4 = getattr(runner.ops, "_q4_tuned", None)
-    q4 = (
-        _q4(opt=bool(cfg.ex_opt), moe_mode="tp", rows=st.rows, q=case.q)
-        if cfg is not None and _q4 is not None
-        else None
-    )
+    # the report field only: newer trees pass the plan's geometry to _q4_tuned, read cfg instead
+    try:
+        q4 = (
+            _q4(opt=bool(cfg.ex_opt), moe_mode="tp", rows=st.rows, q=case.q)
+            if cfg is not None and _q4 is not None
+            else None
+        )
+    except TypeError:
+        q4 = None
     return {
         "kernel": "v2",
         "case": case.name,
