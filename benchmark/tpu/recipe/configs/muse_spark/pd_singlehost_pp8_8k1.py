@@ -48,6 +48,10 @@ PREFILL_CONFIG["server_args"].update(
     chunked_prefill_size=CHUNK,
     max_prefill_tokens=CHUNK,
     tpu_compile_tokens=sorted({1024, 2048, 4096, CHUNK}),
+    # in-flight chunks feeding the 8-stage pipeline: server.py's 8 leaves it bubble-bound
+    max_running_requests=int(
+        os.environ.get("PREFILL_MAX_RUNNING", "32" if CHUNK >= 8192 else "64")
+    ),
 )
 PREFILL_CONFIG["runtime_env"].update(_COMMON_ENVS)
 
