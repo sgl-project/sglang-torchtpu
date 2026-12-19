@@ -86,6 +86,9 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     coll_fp8_mode,
     hl_words,
     u_words,
+    untiled_few_fold,
+    untiled_y_chip_perm,
+    y_rank_of_block,
     y_words,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
@@ -620,7 +623,31 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         k.single_row = single_row
 
         def allreduce_row(x):
-            S["row1_send"][...] = _pack_bf16x2(x[0:F, :])
+            o1_fold, o1_w = untiled_few_fold(F, H // 2)
+            f1_fold, _ = untiled_few_fold(F, Hl // 2)
+            if f1_fold == 1 and o1_fold > 1 and Hl // 2 > o1_w:
+                o1_fold, o1_w = 1, H // 2
+            xp = _pack_bf16x2(x[0:F, :])
+            if o1_fold > 1:
+                chunks = [xp[:, i * o1_w : (i + 1) * o1_w] for i in range(o1_fold)]
+                if F * o1_fold < 8:
+                    chunks.append(jnp.zeros((8 - F * o1_fold, o1_w), jnp.uint32))
+                S["row1_send"][...] = jnp.concatenate(chunks, axis=0)
+                pad = coll.gather_few("o1", S["row1_send"], me)
+                tot = _unpack_bf16x2(pad[0])
+                for d in range(1, c.tp):
+                    tot = tot + _unpack_bf16x2(pad[d])
+                tot = _unpack_bf16x2(_pack_bf16x2(tot))
+                lo = jnp.concatenate(
+                    [tot[i * F : (i + 1) * F, :o1_w] for i in range(o1_fold)],
+                    axis=1,
+                )
+                hi = jnp.concatenate(
+                    [tot[i * F : (i + 1) * F, o1_w:] for i in range(o1_fold)],
+                    axis=1,
+                )
+                return jnp.concatenate([lo, hi], axis=1)
+            S["row1_send"][...] = xp
             pad = coll.gather_few("o1", S["row1_send"], me)
             tot = _unpack_bf16x2(pad[0])
             for d in range(1, c.tp):
@@ -1417,7 +1444,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             r_of = jax.lax.broadcasted_iota(jnp.int32, (P, 1), 0) % R
             if y_block:
                 # a pair's key: the y block of its row's owner (own rows last)
-                o = r_of // Rc
+                o = y_rank_of_block(r_of // Rc, untiled_y_chip_perm(c))
                 key = (
                     (c.tp - 1) - jnp.bitwise_xor(o, me)
                     if coll.order == "xor"

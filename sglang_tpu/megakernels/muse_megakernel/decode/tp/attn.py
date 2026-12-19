@@ -99,8 +99,19 @@ def attention(
         qkvg[:, qd + kd : qd + 2 * kd],
         qkvg[:, qd + 2 * kd :],
     )
+    qkv_xpose_env = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_QKV_XPOSE", "1"))
+    packed_qkv_xpose = bool(
+        qkv_xpose_env >= 1
+        and c.kv_sal
+        and hd == 64
+        and hq % 2 == 0
+        and hkv == 2
+        and R == 8
+        and (hq // 2 + 3) * R <= LANE
+    )
     untiled_qkv_xpose = bool(
-        int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_QKV_XPOSE", "1")) >= 1
+        not packed_qkv_xpose
+        and qkv_xpose_env >= 1
         and c.kv_sal
         and hd == 64
         and hq % 2 == 0
@@ -108,7 +119,100 @@ def attention(
         and 32 <= R <= LANE
         and R % 8 == 0
     )
-    if untiled_qkv_xpose:
+    if packed_qkv_xpose:
+        # Pack K, V, all hq//2 Q 2-head tiles, and (when RoPE runs) cos/sin into one
+        # [128, 128] tile so Q/K norm, RoPE, and kv_row packing take 2 XLU transposes
+        # total instead of 2*(hq//2) + 3.
+        n_qblk = hq // 2
+        cs_col0 = (n_qblk + 2) * R
+        col = jax.lax.broadcasted_iota(jnp.int32, (1, LANE), 1)
+        is_k = col < R
+        gain_vec = jnp.where(
+            col >= 2 * R, jnp.float32(c.scale_query_by), jnp.float32(1.0)
+        )
+        sgn_hd = jnp.where(
+            (jax.lax.broadcasted_iota(jnp.int32, (hd, LANE), 0) % 2) == 0,
+            jnp.float32(-1.0),
+            jnp.float32(1.0),
+        )
+        cs_idx = jnp.broadcast_to(jnp.bitwise_and(col, R - 1) + cs_col0, (hd, LANE))
+
+        def _run_packed_qkv(do_rope: bool):
+            blocks = [kv_, vv] + [
+                qv[:, p * LANE : (p + 1) * LANE] for p in range(n_qblk)
+            ]
+            if do_rope:
+                blocks.append(jnp.concatenate([cos_x, sin_x], axis=1))
+            pad_rows = LANE - len(blocks) * R
+            if pad_rows > 0:
+                blocks.append(jnp.zeros((pad_rows, LANE), jnp.float32))
+            pt = jnp.transpose(jnp.concatenate(blocks, axis=0))
+            sq = pt * pt
+            s0 = (
+                jax.lax.rsqrt(jnp.mean(sq[:hd], axis=0, keepdims=True) + c.rms_eps)
+                * gain_vec
+            )
+            s1 = (
+                jax.lax.rsqrt(jnp.mean(sq[hd:], axis=0, keepdims=True) + c.rms_eps)
+                * gain_vec
+            )
+            y0 = pt[:hd] * s0
+            y1 = pt[hd:] * s1
+            if do_rope:
+                cos_all = jnp.take_along_axis(pt[:hd], cs_idx, axis=1)
+                sin_all = sgn_hd * jnp.take_along_axis(pt[hd:], cs_idx, axis=1)
+                y0 = y0 * cos_all + _rope_swap_sublanes(y0) * sin_all
+                y1 = y1 * cos_all + _rope_swap_sublanes(y1) * sin_all
+            kq0 = y0.astype(c.kv_dtype)
+            kq1 = y1.astype(c.kv_dtype)
+            vq0_u = pltpu.roll(
+                pltpu.bitcast(pt[:hd].astype(c.kv_dtype), jnp.uint32),
+                LANE - R,
+                axis=1,
+            )[:, :R]
+            vq1_u = pltpu.roll(
+                pltpu.bitcast(pt[hd:].astype(c.kv_dtype), jnp.uint32),
+                LANE - R,
+                axis=1,
+            )[:, :R]
+            S["kv_row"][...] = jnp.concatenate(
+                [
+                    pltpu.bitcast(kq0, jnp.uint32)[:, :R],
+                    vq0_u,
+                    pltpu.bitcast(kq1, jnp.uint32)[:, :R],
+                    vq1_u,
+                ],
+                axis=0,
+            )
+            z0 = jnp.where(is_k, kq0.astype(jnp.bfloat16).astype(jnp.float32), y0)
+            z1 = jnp.where(is_k, kq1.astype(jnp.bfloat16).astype(jnp.float32), y1)
+            out = jnp.transpose(jnp.concatenate([z0, z1], axis=0))
+            S["kb_s"][...] = out[:R]
+            S["vb_s"][...] = (
+                vv.astype(c.kv_dtype).astype(jnp.bfloat16).astype(jnp.float32)
+            )
+            S["qn_s"][...] = jnp.concatenate(
+                [out[(2 + p) * R : (3 + p) * R] for p in range(n_qblk)],
+                axis=1,
+            )
+
+        if isinstance(use_rope, bool):
+            _run_packed_qkv(use_rope)
+        else:
+            jax.lax.cond(
+                use_rope,
+                lambda: _run_packed_qkv(True),
+                lambda: _run_packed_qkv(False),
+            )
+        kv_out_cp = pltpu.make_async_copy(
+            S["kv_row"], newkv_out.at[l], S["kv_row_sem"].at[0]
+        )
+        kv_out_cp.start()
+
+        @pl.when((n_live == 0) if c.n_req == 1 else (n_live < R))
+        def _zero_attn_buf():
+            S["attn_buf"][...] = jnp.zeros((R, c.q_dim), jnp.float32)
+    elif untiled_qkv_xpose:
         sgn_hd = jnp.where(
             (jax.lax.broadcasted_iota(jnp.int32, (hd, LANE), 0) % 2) == 0,
             jnp.float32(-1.0),
@@ -260,7 +364,30 @@ def attention(
             lambda geo: run_attention_requests(geo, l, n_req_live),
         )
         kv_out_cp.wait()
-    if untiled_qkv_xpose:
+    if packed_qkv_xpose:
+        ab = S["attn_buf"][...]
+        n_qblk = hq // 2
+        pad_post = LANE - n_qblk * R
+        a_blocks = [ab[:, p * LANE : (p + 1) * LANE] for p in range(n_qblk)]
+        if pad_post > 0:
+            a_blocks.append(jnp.zeros((pad_post, LANE), jnp.float32))
+        a_t = jnp.transpose(jnp.concatenate(a_blocks, axis=0))
+        sq = a_t * a_t
+        s0 = jax.lax.rsqrt(jnp.mean(sq[:hd], axis=0, keepdims=True) + c.rms_eps)
+        s1 = jax.lax.rsqrt(jnp.mean(sq[hd:], axis=0, keepdims=True) + c.rms_eps)
+        a_out = jnp.transpose(jnp.concatenate([a_t[:hd] * s0, a_t[hd:] * s1], axis=0))
+        attn_n = (
+            jnp.concatenate(
+                [a_out[p * R : (p + 1) * R] for p in range(n_qblk)],
+                axis=1,
+            )
+            .astype(jnp.bfloat16)
+            .astype(jnp.float32)
+        )
+        attn = (
+            jax.nn.sigmoid(og.astype(jnp.bfloat16).astype(jnp.float32)) * attn_n
+        ).astype(jnp.bfloat16)
+    elif untiled_qkv_xpose:
         o_parts = []
         for p in range(hq // 2):
             a_t = jnp.transpose(_pad_r(S["attn_buf"][:, pl.ds(p * LANE, LANE)]))
@@ -586,7 +713,14 @@ def kv_prologue_step(k: KernelCtx, is_global, l):
 
 
 def run_attention_requests(k: KernelCtx, geo, l, n_req_live):
-    """Run ``geo``'s per-request attention loop (quads for ``q=4``, pairs for ``q=8``)."""
+    """Run ``geo``'s per-request attention loop (single-req, quads for ``q=4``, pairs for ``q=8``)."""
+    if k.c.n_req == 1:
+
+        @pl.when(n_req_live > 0)
+        def _():
+            k.request_attention_body(geo, l, jnp.int32(0), n_req_live)
+
+        return
     if _use_swa_4req(k, geo):
         n_quads = jax.lax.shift_right_logical(n_req_live, 2)
 
@@ -606,7 +740,6 @@ def run_attention_requests(k: KernelCtx, geo, l, n_req_live):
 
         jax.lax.fori_loop(rem_lo, n_req_live, rem_loop, 0)
         return
-
     if _use_swa_2req(k, geo):
         n_pairs = jax.lax.shift_right_logical(n_req_live, 1)
 
@@ -711,7 +844,10 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
         return (i + sbase) % KR_g if swa_pre else g_slot(i)
 
     p_lo, first_ch, n_ch = req_geom(geo, j)
-    qrows = rows_at(S["qn_s"], r0, q)  # [q, q_dim]
+    if c.n_req == 1 and R == 8:
+        qrows = S["qn_s"][...][:q]  # [q, q_dim]
+    else:
+        qrows = rows_at(S["qn_s"], r0, q)  # [q, q_dim]
 
     def qrow(h, t, gi):
         x = qrows[t : t + 1, (h * g + gi) * hd : (h * g + gi + 1) * hd]
@@ -946,7 +1082,7 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
 
     # Global-layer chunks before a request's last one lie wholly in the past of every
     # verify row: chunks [0, n_clean) need only the cross-head mask.
-    if swa_pre:
+    if swa_pre and c.n_req > 1:
 
         @pl.when(j + 1 < n_req_live)
         def _():
@@ -2700,7 +2836,7 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
     # every ring slot is read and every copy waited for: the next request's first
     # chunks fly during this request's own-row attention (request 0's were requested
     # before the qkv matvec)
-    if not swa_pre:
+    if not swa_pre and c.n_req > 1:
 
         @pl.when(j + 1 < n_req_live)
         def _():
@@ -2712,8 +2848,12 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
     # (h, t); packed: the projection rows as they are, heads side by side.
     with _scope("own_rows"):
         q8 = -(-q // 8) * 8
-        krows = rows_at(S["kb_s"], r0, q).astype(jnp.bfloat16)
-        vrows = rows_at(S["vb_s"], r0, q).astype(jnp.bfloat16)
+        if c.n_req == 1 and R == 8:
+            krows = S["kb_s"][...][:q].astype(jnp.bfloat16)
+            vrows = S["vb_s"][...][:q].astype(jnp.bfloat16)
+        else:
+            krows = rows_at(S["kb_s"], r0, q).astype(jnp.bfloat16)
+            vrows = rows_at(S["vb_s"], r0, q).astype(jnp.bfloat16)
         if c.packed_attn:
             zrows = (
                 jnp.zeros((q8 - q, c.kv_dim), jnp.bfloat16) if q8 > q else None
@@ -2775,6 +2915,29 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                         pl.ds(pl.multiple_of(r0, 8), q),
                         pl.ds((h * g + gi) * hd, hd),
                     ] = stage[pl.ds(h * qg + gi, q, stride=g), :][:, lanes(h)]
+        elif c.n_req == 1 and R == 8:
+            out_rows = [
+                jnp.concatenate(
+                    [
+                        res[
+                            h * qg + t * g + gi : h * qg + t * g + gi + 1,
+                            lanes(h),
+                        ]
+                        for h in range(hkv)
+                        for gi in range(g)
+                    ],
+                    axis=1,
+                )
+                for t in range(q)
+            ]
+            out_all = out_rows[0] if q == 1 else jnp.concatenate(out_rows, axis=0)
+            S["attn_buf"][...] = (
+                out_all
+                if q == 8
+                else jnp.concatenate(
+                    [out_all, jnp.zeros((8 - q, c.q_dim), jnp.float32)], axis=0
+                )
+            )
         else:
             for t in range(q):
                 S["attn_buf"][pl.ds(r0 + t, 1), :] = jnp.concatenate(
@@ -2847,8 +3010,10 @@ def _request_swa_attention_body(
         kv_ring_swa = w13_kv.reshape(n_ring_chunks, c.sal_words, c.chunk_pages * ps)
 
     # Preserve SWA window prefetch so request j + 1's window DMAs overlap request j.
+    # For single-request steps (n_req == 1), there is no next request and slot0 == 0
+    # is always even (unlocking even_pair_ring even when W is odd, e.g. q == 1).
     W = swa_prefetch_slots(c.window, q, cpt_g, KR_g)
-    swa_pre = W > 0
+    swa_pre = W > 0 and c.n_req > 1
     if swa_pre:
         sbase = jnp.bitwise_and(j * W, kr_mask) if kr_pow2 else (j * W) % KR_g
     else:
@@ -2907,8 +3072,11 @@ def _request_swa_attention_body(
                     _swa_issue_requests(k, geo, l, j + 1, j + 2)
 
     # Query layout (h, gi, t): scale before splitting so only q rows are multiplied.
-    # For q == 4, load one 8-row aligned VMEM block instead of 4 strided 1-row loads.
-    if q == 4:
+    # For n_req == 1 (R == 8) or q == 4, load one 8-row aligned VMEM block instead of
+    # strided 1-row loads.
+    if c.n_req == 1 and k.R == 8:
+        qrows_raw = S["qn_s"][...][:q]
+    elif q == 4:
         r8 = pl.multiple_of(jnp.bitwise_and(r0, jnp.int32(-8)), 8)
         is_hi4 = jnp.bitwise_and(j, 1) != 0
         qblk = S["qn_s"][pl.ds(r8, 8), :]
@@ -3679,7 +3847,7 @@ def _request_swa_attention_body(
     if not fuse_own_xlu:
         lsum_f = jnp.sum(lsum, axis=1, keepdims=True)  # [M, 1]
 
-    if (not swa_pre) and (not skip_prefetch):
+    if (not swa_pre) and (not skip_prefetch) and c.n_req > 1:
 
         @pl.when(j + 1 < n_req_live)
         def _():
@@ -3688,7 +3856,10 @@ def _request_swa_attention_body(
 
     with _scope("own_rows"):
         q8 = -(-q // 8) * 8
-        if q == 4:
+        if c.n_req == 1 and k.R == 8:
+            krows = S["kb_s"][...][:q].astype(jnp.bfloat16)
+            vrows = S["vb_s"][...][:q].astype(jnp.bfloat16)
+        elif q == 4:
             kblk = S["kb_s"][pl.ds(r8, 8), :]
             vblk = S["vb_s"][pl.ds(r8, 8), :]
             krows = jnp.where(is_hi4, kblk[4:8], kblk[0:4]).astype(jnp.bfloat16)
@@ -3732,7 +3903,15 @@ def _request_swa_attention_body(
             + [res_pk[gi * q : (gi + 1) * q, hd:] for gi in range(g)],
             axis=1,
         )  # [q, q_dim]
-        if q % 8 == 0:
+        if c.n_req == 1 and k.R == 8:
+            S["attn_buf"][...] = (
+                out_all
+                if q == 8
+                else jnp.concatenate(
+                    [out_all, jnp.zeros((8 - q, c.q_dim), jnp.float32)], axis=0
+                )
+            )
+        elif q % 8 == 0:
             S["attn_buf"][pl.ds(pl.multiple_of(r0, 8), q), :] = out_all
         else:
             for t in range(q):

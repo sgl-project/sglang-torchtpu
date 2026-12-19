@@ -16,7 +16,10 @@ from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     LANE,
     SMALL,
 )
-from sglang_tpu.megakernels.muse_megakernel.common.control import for_layer_experts
+from sglang_tpu.megakernels.muse_megakernel.common.control import (
+    for_layer_experts,
+    for_layer_experts_flat,
+)
 from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_blockdiag_dot,
     _fp4_dot,
@@ -28,6 +31,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _nocomp_ffn,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
+    _add_lane_sq,
     _rms,
     _topk_by_rank,
     _topk_iter,
@@ -42,6 +46,11 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_y_tiles,
     _unpack_bf16x2,
     _unpack_y,
+    untiled_few_fold,
+    untiled_u_fold,
+    untiled_y_chip_perm,
+    y_block_of_rank,
+    y_rank_of_block,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     compact_buckets,
@@ -96,9 +105,10 @@ def unique_experts(k: KernelCtx, ids_list, l):
     if y_block:
         # rows owner block by owner block (own rows last): uniq comes out grouped by
         # the block that first uses each expert, and blk_end[b] closes block b's group
+        chip_perm = untiled_y_chip_perm(c)
         n_u = 0
         for b in range(c.tp):
-            row0 = blk_owner(b) * Rc
+            row0 = y_block_of_rank(blk_owner(b), chip_perm) * Rc
             n_u = jax.lax.fori_loop(
                 row0 * K,
                 (row0 + jnp.clip(n_live - row0, 0, Rc)) * K,
@@ -170,6 +180,9 @@ def moe(
     y_block = k.y_block
     yw = k.yw
     Ep = c.n_experts_padded
+    chip_perm = untiled_y_chip_perm(c)
+    bof = functools.partial(y_block_of_rank, chip_perm=chip_perm)
+    rob = functools.partial(y_rank_of_block, chip_perm=chip_perm)
     # Allow wunpool (2 tiles) and the next layer's first 2 wqkvg tiles to prefetch during
     # pool_router_fold + routing while HBM is idle before expert DMAs; hold only later
     # refills until after u_ag's remote copies are started so local HBM DMAs neither
@@ -338,6 +351,9 @@ def moe(
         for_layer = functools.partial(
             for_layer_experts, l, kind, layer_ex, kind_layers, group_lo
         )
+        for_layer_flat = functools.partial(
+            for_layer_experts_flat, l, kind, layer_ex, kind_layers, group_lo
+        )
 
         def start_expert(i, slot):
             # expert id read before the walk: one SMEM load instead of one per leaf
@@ -423,23 +439,23 @@ def moe(
                 for j in range(4):
                     slab_copy(refs, off, e, sl, j).start()
 
-            pl.when(t < n_u)(lambda: for_layer(_leaf1))
+            for_layer_flat(t < n_u, _leaf1)
 
         def issue_two_direct(t0, sl0, sl1):
             n_clamp = jnp.maximum(n_u - 1, 0)
             e0 = rget("uniq", jnp.minimum(t0, n_clamp))
             e1 = rget("uniq", jnp.minimum(t0 + 1, n_clamp))
 
-            def _leaf(refs, off):
+            def _leaf0(refs, off):
                 for j in range(4):
                     slab_copy(refs, off, e0, sl0, j).start()
 
-                @pl.when(t0 + 1 < n_u)
-                def _():
-                    for j in range(4):
-                        slab_copy(refs, off, e1, sl1, j).start()
+            def _leaf1(refs, off):
+                for j in range(4):
+                    slab_copy(refs, off, e1, sl1, j).start()
 
-            pl.when(t0 < n_u)(lambda: for_layer(_leaf))
+            for_layer_flat(t0 < n_u, _leaf0)
+            for_layer_flat((t0 + 1) < n_u, _leaf1)
 
         def do_prologue():
             if use_uniform_issue:
@@ -453,9 +469,9 @@ def moe(
                         for t in range(pdepth):
 
                             @pl.when(t < n_u)
-                            def _(e=es_p[t], t=t):
+                            def _(e=es_p[t], sl=t):
                                 for j in range(4):
-                                    slab_copy(refs, off, e, t, j).start()
+                                    slab_copy(refs, off, e, sl, j).start()
 
                     for_layer(_p_unrolled)
 
@@ -1009,12 +1025,15 @@ def moe(
                 if part == "few" and use_pair:
                     arms = [(None, functools.partial(compact_expert, c.split_rows))]
                 elif part is None and use_pair:
-                    # one compact bucket (the largest) before the busy arms
-                    arms = [a for a in arms if a[0] is None or a[0] >= buckets[-1]]
-                    arms[0] = (
-                        arms[0][0],
-                        functools.partial(compact_expert, buckets[-1]),
-                    )
+                    if min(R, c.n_req * c.rows_per_req) <= buckets[-1]:
+                        arms = [(None, functools.partial(compact_expert, buckets[-1]))]
+                    else:
+                        # one compact bucket (the largest) before the busy arms
+                        arms = [a for a in arms if a[0] is None or a[0] >= buckets[-1]]
+                        arms[0] = (
+                            arms[0][0],
+                            functools.partial(compact_expert, buckets[-1]),
+                        )
                 elif part == "few":
                     arms = [
                         a for a in arms if a[0] is not None and a[0] <= c.split_rows
@@ -1068,8 +1087,11 @@ def moe(
 
                 def send_block(nb):
                     owner = blk_owner(nb)
-                    pl.when(owner * Rc < n_live)(
-                        coll.block_copy("y", S["ysend"], owner, Rc).start
+                    src_blk = bof(owner)
+                    pl.when(src_blk * Rc < n_live)(
+                        coll.block_copy(
+                            "y", S["ysend"], owner, Rc, src_blk=src_blk
+                        ).start
                     )
                     return nb + 1
 
@@ -1233,12 +1255,14 @@ def moe(
         def expert_run(lo, hi, carry, part=None):
             if not use_pair or part == "many":
                 return _run_ebody_range(lo, hi, carry, part)
-            if part == "few":
-                return static_pairs(lo, hi, carry)
-            # unsplit loop: pair two adjacent experts when both fit the compact bucket
             cap = pair_cap(part)
-            if c.n_req * c.rows_per_req <= cap:
+            # Top-k picks distinct experts per row, so every expert's count is bounded by
+            # the bucket's maximum live row count. When that bound fits the pair arm cap,
+            # every pair fits unconditionally (no while_loop or per-step lax.cond).
+            max_live_rows = min(R, c.n_req * c.rows_per_req)
+            if part == "few" or max_live_rows <= cap:
                 return static_pairs(lo, hi, carry, part=part)
+            # unsplit loop: pair two adjacent experts when both fit the compact bucket
 
             def body(st):
                 i, cr, sl = st
@@ -1276,8 +1300,11 @@ def moe(
                             return carry
                         # group g_ closes owner block g_ (the last is this device's rows)
                         owner = blk_owner(g_)
-                        pl.when((g_ < c.tp - 1) & (owner * Rc < n_live))(
-                            coll.block_copy("y", S["ysend"], owner, Rc).start
+                        src_blk = bof(owner)
+                        pl.when((g_ < c.tp - 1) & (src_blk * Rc < n_live))(
+                            coll.block_copy(
+                                "y", S["ysend"], owner, Rc, src_blk=src_blk
+                            ).start
                         )
                         return jnp.minimum(g_ + 1, c.tp - 1)
 
@@ -1308,14 +1335,32 @@ def moe(
     with _scope("pool_ag"):
         pad = pool_wait()
     with _scope("ex_setup"):
-        x_full = jnp.concatenate(
-            [_unpack_bf16x2(pad[d]) for d in range(c.tp)], axis=1
-        )  # [R, He]
-        x_full = _rms(
-            x_full,
-            c.rms_eps,
-            sm[SMALL["pre_expert_w"] : SMALL["pre_expert_w"] + 1, :He],
-        ).astype(jnp.bfloat16)
+        pew = sm[SMALL["pre_expert_w"] : SMALL["pre_expert_w"] + 1, :He]
+        Hel = c.expert_hidden_local
+        if Hel % LANE == 0:
+            x_sq = jnp.zeros((R, LANE), jnp.float32)
+            x_parts = []
+            for d in range(c.tp):
+                xd = _unpack_bf16x2(pad[d])
+                x_parts.append(xd)
+                x_sq = _add_lane_sq(x_sq, xd)
+            x_r = jax.lax.rsqrt(
+                jnp.sum(x_sq, axis=-1, keepdims=True) * (1.0 / He) + c.rms_eps
+            )
+            x_full = jnp.concatenate(
+                [
+                    (x_parts[d] * x_r * pew[:, d * Hel : (d + 1) * Hel]).astype(
+                        jnp.bfloat16
+                    )
+                    for d in range(c.tp)
+                ],
+                axis=1,
+            )  # [R, He]
+        else:
+            x_full = jnp.concatenate(
+                [_unpack_bf16x2(pad[d]) for d in range(c.tp)], axis=1
+            )  # [R, He]
+            x_full = _rms(x_full, c.rms_eps, pew).astype(jnp.bfloat16)
         ids3 = jnp.concatenate([i_[:, :, None] for i_ in ids_list], axis=1)  # [R, K, 1]
 
         if c.xfull_packed:
@@ -1337,13 +1382,13 @@ def moe(
             ysum_tiles = None
             for d in range(c.tp):
                 ysum_tiles = _add_unpacked_y_tiles(ysum_tiles, pad.at[d, 0], c)
-            _finish_combine_row(
+            u_row = _finish_combine_row(
                 ysum_tiles,
                 0 < n_live,
                 smr,
                 pw_row,
                 S["wk_s"][0, :, 0:1],
-                S["u_send"],
+                None,
                 0,
                 c,
             )
@@ -1351,7 +1396,7 @@ def moe(
             row_live,
             jnp.concatenate(
                 [
-                    _unpack_bf16x2(S["u_send"][...]),
+                    _unpack_bf16x2(u_row),
                     jnp.zeros((R - 1, He), jnp.float32),
                 ],
                 axis=0,
@@ -1361,65 +1406,113 @@ def moe(
     else:
         # ---- token-sharded reduce of the per-rank partials, then norm + combine
         with _scope("y_rs"):
-            pad = coll.reduce_scatter_rows("y", S["ysend"], Rc, n_live, started=y_block)
+            pad = coll.reduce_scatter_rows(
+                "y", S["ysend"], Rc, n_live, started=y_block, blk_of_rank=bof
+            )
+        u_fold = untiled_u_fold(c)
+        u_fw = (He // 2) // u_fold
         with _scope("combine"):
             # this device's rows' routing weights
-            r0 = pl.multiple_of(me * Rc, Rc) if c.tp > 1 else 0
-            if c.ex_opt:
-                smr = S["smalls"].at[l % 2]
-                pw_row = SMALL["post_expert_w"]
+            my_blk = bof(me)
+            r0 = pl.multiple_of(my_blk * Rc, Rc) if c.tp > 1 else 0
 
-                def combine_row_base(r, carry_):
-                    ysum_tiles = None
-                    for d in range(c.tp):
-                        ysum_tiles = _add_unpacked_y_tiles(ysum_tiles, pad.at[d, r], c)
-                    _finish_combine_row(
-                        ysum_tiles,
-                        me * Rc + r < n_live,
-                        smr,
-                        pw_row,
-                        S["wk_s"][r0 + r, :, 0:1],
-                        S["u_send"],
-                        r,
-                        c,
-                    )
-                    return carry_
+            @pl.when(my_blk * Rc < n_live)
+            def _combine_live():
+                if c.ex_opt:
+                    smr = S["smalls"].at[l % 2]
+                    pw_row = SMALL["post_expert_w"]
 
-                if Rc <= 4:
-                    for r in range(Rc):
-                        combine_row_base(r, 0)
+                    def combine_row_base(r, carry_):
+                        ysum_tiles = None
+                        for d in range(c.tp):
+                            ysum_tiles = _add_unpacked_y_tiles(
+                                ysum_tiles, pad.at[d, r], c
+                            )
+                        return _finish_combine_row(
+                            ysum_tiles,
+                            my_blk * Rc + r < n_live,
+                            smr,
+                            pw_row,
+                            S["wk_s"][r0 + r, :, 0:1],
+                            None if u_fold > 1 else S["u_send"],
+                            r,
+                            c,
+                        )
+
+                    if u_fold > 1:
+                        u_rows = [combine_row_base(r, 0) for r in range(Rc)]
+                        u_all = (
+                            u_rows[0] if Rc == 1 else jnp.concatenate(u_rows, axis=0)
+                        )
+                        S["u_send"][...] = jnp.concatenate(
+                            [
+                                u_all[:, f * u_fw : (f + 1) * u_fw]
+                                for f in range(u_fold)
+                            ],
+                            axis=0,
+                        )
+                    elif Rc <= 4:
+                        for r in range(Rc):
+                            combine_row_base(r, 0)
+                    else:
+                        jax.lax.fori_loop(
+                            0, Rc, lambda r, cr: (combine_row_base(r, cr), cr)[1], 0
+                        )
                 else:
-                    jax.lax.fori_loop(0, Rc, combine_row_base, 0)
-            else:
-                ysum = _unpack_y(pad[0], c)
-                for d in range(1, c.tp):
-                    ysum = ysum + _unpack_y(pad[d], c)  # [Rc, K, He]
-                # rows past n_live received nothing: keep them finite
-                ysum = (
-                    jnp.where(me * Rc < n_live, ysum, 0.0)
-                    .astype(jnp.bfloat16)
-                    .astype(jnp.float32)
-                )
-                pw = sm[SMALL["post_expert_w"] : SMALL["post_expert_w"] + 1, :He]
-                ysc = ysum * pw[None]
-                nrm = jax.lax.rsqrt(
-                    jnp.mean(jnp.square(ysc), axis=-1, keepdims=True) + c.post_eps
-                )
-                ynorm = (ysc * nrm).astype(jnp.bfloat16).astype(jnp.float32)
-                wmine = S["wk_s"][pl.ds(r0, Rc), :, 0:1]  # [Rc, K, 1]
-                u = jnp.sum(ynorm * wmine, axis=1)  # [Rc, He]
-                S["u_send"][...] = _pack_bf16x2(u)
+                    ysum = _unpack_y(pad[0], c)
+                    for d in range(1, c.tp):
+                        ysum = ysum + _unpack_y(pad[d], c)  # [Rc, K, He]
+                    # rows past n_live received nothing: keep them finite
+                    ysum = (
+                        jnp.where(my_blk * Rc < n_live, ysum, 0.0)
+                        .astype(jnp.bfloat16)
+                        .astype(jnp.float32)
+                    )
+                    pw = sm[SMALL["post_expert_w"] : SMALL["post_expert_w"] + 1, :He]
+                    ysc = ysum * pw[None]
+                    nrm = jax.lax.rsqrt(
+                        jnp.mean(jnp.square(ysc), axis=-1, keepdims=True) + c.post_eps
+                    )
+                    ynorm = (ysc * nrm).astype(jnp.bfloat16).astype(jnp.float32)
+                    wmine = S["wk_s"][pl.ds(r0, Rc), :, 0:1]  # [Rc, K, 1]
+                    u = jnp.sum(ynorm * wmine, axis=1)  # [Rc, He]
+                    u_packed = _pack_bf16x2(u)
+                    if u_fold > 1:
+                        S["u_send"][...] = jnp.concatenate(
+                            [
+                                u_packed[:, f * u_fw : (f + 1) * u_fw]
+                                for f in range(u_fold)
+                            ],
+                            axis=0,
+                        )
+                    else:
+                        S["u_send"][...] = u_packed
+
         with _scope("u_ag"):
             u_wait = coll.all_gather_start(
-                "u", S["u_send"], me, live=lambda m: m * Rc < n_live
+                "u", S["u_send"], me, live=lambda m: bof(m) * Rc < n_live
             )
             ws.flush()
             if on_u_ag_flight is not None:
                 on_u_ag_flight()
             padu = u_wait()
-        u_full = jnp.concatenate(
-            [_unpack_bf16x2(padu[d]) for d in range(c.tp)], axis=0
-        )  # [R, He]
+        if u_fold > 1:
+            w_all = [padu[rob(b)] for b in range(c.tp)]
+            w_full = jnp.concatenate(
+                [
+                    jnp.concatenate(
+                        [w_all[b][f * Rc : (f + 1) * Rc, :] for b in range(c.tp)],
+                        axis=0,
+                    )
+                    for f in range(u_fold)
+                ],
+                axis=1,
+            )
+            u_full = _unpack_bf16x2(w_full)  # [R, He]
+        else:
+            u_full = jnp.concatenate(
+                [_unpack_bf16x2(padu[rob(b)]) for b in range(c.tp)], axis=0
+            )  # [R, He]
         u_full = jnp.where(row_live, u_full, 0.0)
     with _scope("unpool_mv"):
         f = (
@@ -1436,8 +1529,31 @@ def moe(
         )  # [R, H]
 
     def gather_row(f):
-        S["row1_send"][:, 0 : Hl // 2] = _pack_bf16x2(f[0:F, :])
-        padf = coll.gather_few("f1", S["row1_send"].at[:, pl.ds(0, Hl // 2)], tp_rank)
+        f1_fold, f1_w = untiled_few_fold(F, Hl // 2)
+        if f1_fold > 1:
+            fp = _pack_bf16x2(f[0:F, :])
+            chunks = [fp[:, i * f1_w : (i + 1) * f1_w] for i in range(f1_fold)]
+            if F * f1_fold < 8:
+                chunks.append(jnp.zeros((8 - F * f1_fold, f1_w), jnp.uint32))
+            S["row1_send"][:, 0:f1_w] = jnp.concatenate(chunks, axis=0)
+            padf = coll.gather_few("f1", S["row1_send"].at[:, pl.ds(0, f1_w)], tp_rank)
+            parts = []
+            for d in range(c.tp):
+                u_d = _unpack_bf16x2(padf[d])
+                lo_d = jnp.concatenate(
+                    [u_d[i * F : (i + 1) * F, :f1_w] for i in range(f1_fold)],
+                    axis=1,
+                )
+                hi_d = jnp.concatenate(
+                    [u_d[i * F : (i + 1) * F, f1_w:] for i in range(f1_fold)],
+                    axis=1,
+                )
+                parts.append(jnp.concatenate([lo_d, hi_d], axis=1))
+            return jnp.concatenate(parts, axis=1)  # [F, H]
+        S["row1_send"][0:F, 0 : Hl // 2] = _pack_bf16x2(f[0:F, :])
+        padf = coll.gather_few(
+            "f1", S["row1_send"].at[pl.ds(0, F), pl.ds(0, Hl // 2)], tp_rank
+        )
         return jnp.concatenate(
             [_unpack_bf16x2(padf[d]) for d in range(c.tp)], axis=1
         )  # [F, H]
