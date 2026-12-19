@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Row norms, rope and router top-k shared by the megakernel programs."""
 
-import os
-
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -166,8 +164,7 @@ def _topk_xpose(sc, bias, k, router_eps, route_scale, loop_rounds: bool = False)
     """
     br, E = sc.shape
     assert 1 <= br <= LANE and E % LANE == 0
-    fast = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_TOPK", "1")) >= 1
-    if fast and 2 * k <= LANE:
+    if 2 * k <= LANE:
         s_pad = sc + bias
         if br < LANE:
             s_pad = jnp.concatenate(
@@ -186,10 +183,7 @@ def _topk_xpose(sc, bias, k, router_eps, route_scale, loop_rounds: bool = False)
             s_next = jnp.where(idx_t == sel, -jnp.inf, s_cur)
             return s_next, ids_acc, m_acc
 
-        if (
-            loop_rounds
-            and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_TOPK_LOOP", "1")) >= 1
-        ):
+        if loop_rounds:
             _, ids_t, m_t = jax.lax.fori_loop(
                 0,
                 k,

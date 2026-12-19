@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import functools
 import math
-import os
 
 import jax
 import jax.numpy as jnp
@@ -75,8 +74,6 @@ def attention(
     hd = k.hd
     hkv = k.hkv
     hq = k.hq
-    kv_prologue = k.kv_prologue
-    me = k.me
     n_live = k.n_live
     newkv_out = k.newkv_out
     o_rs_streamed = k.o_rs_streamed
@@ -85,7 +82,6 @@ def attention(
     q = k.q
     run_attention_requests = k.run_attention_requests
     sin_x = k.sin_x
-    use_pair_o_rs = k.use_pair_o_rs
     ws = k.ws
     if not skip_kv_prologue:
         k.kv_prologue_step(is_global, l)
@@ -98,10 +94,8 @@ def attention(
         qkvg[:, qd + kd : qd + 2 * kd],
         qkvg[:, qd + 2 * kd :],
     )
-    qkv_xpose_env = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_QKV_XPOSE", "1"))
     packed_qkv_xpose = bool(
-        qkv_xpose_env >= 1
-        and c.kv_sal
+        c.kv_sal
         and hd == 64
         and hq % 2 == 0
         and hkv == 2
@@ -110,7 +104,6 @@ def attention(
     )
     untiled_qkv_xpose = bool(
         not packed_qkv_xpose
-        and qkv_xpose_env >= 1
         and c.kv_sal
         and hd == 64
         and hq % 2 == 0
@@ -2978,15 +2971,7 @@ def _request_swa_attention_body(
     # Batch prefetch across G=4 requests per 46-way layer dispatch walk when 5*W <= KR_g.
     swa_fast_issue = bool(k.swa_meta_ok and f_sub == 2 and kr_pow2 and geo.cp == 2)
     swa_batch_g = (
-        4
-        if (
-            swa_pre
-            and swa_fast_issue
-            and c.n_req >= 32
-            and 5 * W <= KR_g
-            and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_SWA_BATCH_PRE", "1")) >= 1
-        )
-        else 1
+        4 if (swa_pre and swa_fast_issue and c.n_req >= 32 and 5 * W <= KR_g) else 1
     )
 
     p_lo, first_ch, n_ch = swa_req_geom(j)
@@ -3035,21 +3020,7 @@ def _request_swa_attention_body(
         axis=0,
     )  # [M, LANE] f32
     q_bf16 = q_128_f32.astype(jnp.bfloat16)
-
-    # Constant power-of-two FP8 Q scale (opt-in via EXP_SWA_FP8_Q=1; default off to match
-    # origin/main's global-only FP8 QK accuracy across the 46 SWA layers).
-    use_fp8_q = bool(
-        c.attn_fp8_qk
-        and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_SWA_FP8_Q", "0")) >= 1
-    )
-    if use_fp8_q:
-        q_max_bound = math.sqrt(hd) * c.scale_query_by * c.attn_scale * LOG2E
-        q_const_sc = float(2.0 ** math.floor(math.log2(448.0 / max(q_max_bound, 1e-6))))
-        q_deq = jnp.float32(1.0 / q_const_sc)
-        q_lhs = (q_128_f32 * jnp.float32(q_const_sc)).astype(jnp.float8_e4m3fn)
-    else:
-        q_deq = jnp.float32(1.0)
-        q_lhs = q_bf16
+    q_lhs = q_bf16
 
     even_pair_ring = (
         cpt_g == 512 and f_sub == 2 and kr_pow2 and ((not swa_pre) or (W % 2 == 0))
@@ -3306,8 +3277,6 @@ def _request_swa_attention_body(
                         (((1,), (0,)), ((), ())),
                         preferred_element_type=jnp.float32,
                     )
-                    if use_fp8_q:
-                        sb = sb * q_deq
                     sa, sb_ = sb[:M], sb[M:]
                     if mask_a_win_only:
                         win_lo = make_rowpos() - (c.window - 1)
@@ -3406,8 +3375,6 @@ def _request_swa_attention_body(
                                         (((1,), (0,)), ((), ())),
                                         preferred_element_type=jnp.float32,
                                     )
-                                    if use_fp8_q:
-                                        s_ = s_ * q_deq
                                     if win_mask:
                                         s_ = jnp.where(
                                             col_512 + (c0_base + l0) >= win_lo, s_, NEG
@@ -3457,8 +3424,6 @@ def _request_swa_attention_body(
                                     (((1,), (0,)), ((), ())),
                                     preferred_element_type=jnp.float32,
                                 )
-                                if use_fp8_q:
-                                    s_ = s_ * q_deq
                                 if win_mask:
                                     s_ = jnp.where(
                                         col_256 + (c0_base + l0) >= win_lo, s_, NEG
@@ -3603,8 +3568,6 @@ def _request_swa_attention_body(
                                 (((1,), (0,)), ((), ())),
                                 preferred_element_type=jnp.float32,
                             )
-                            if use_fp8_q:
-                                s_ = s_ * q_deq
                             if win_mask:
                                 s_ = jnp.where(
                                     col_256 + (c0_base + l0) >= win_lo, s_, NEG
@@ -3670,8 +3633,6 @@ def _request_swa_attention_body(
                                         (((1,), (0,)), ((), ())),
                                         preferred_element_type=jnp.float32,
                                     )
-                                    if use_fp8_q:
-                                        s_ = s_ * q_deq
                                     if win_mask:
                                         s_ = jnp.where(
                                             col_256 + (c0_base + l0) >= win_lo, s_, NEG
