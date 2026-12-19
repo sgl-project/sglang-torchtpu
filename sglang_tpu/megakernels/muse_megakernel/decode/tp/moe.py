@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import os
 
 import jax
 import jax.numpy as jnp
@@ -178,7 +179,12 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
         sc = jax.nn.sigmoid(logits)
         # padded lanes carry a -1e30 bias, so they are never selected
         bias = sm[SMALL["expert_bias"] : SMALL["expert_bias"] + 1, :Ep]
-        if c.topk_xpose and c.topk_iter and 64 <= R <= LANE and R % 8 == 0:
+        min_xpose_r = (
+            16
+            if int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_TOPK_SMALL", "0")) >= 1
+            else 64
+        )
+        if c.topk_xpose and c.topk_iter and min_xpose_r <= R <= LANE and R % 8 == 0:
             ids_full, wsel_full = _topk_xpose(sc, bias, K, c.router_eps, c.route_scale)
             ids_list = [ids_full[:, j : j + 1] for j in range(K)]
             wsel = wsel_full[:, :K]

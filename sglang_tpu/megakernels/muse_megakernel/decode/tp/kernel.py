@@ -51,6 +51,7 @@ all-gather.
 
 import functools
 import math
+import os
 
 import jax
 import jax.numpy as jnp
@@ -81,6 +82,9 @@ from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
     _unpack_bf16x2,
+    _unpack_hl,
+    hl_words,
+    u_words,
     y_words,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
@@ -244,20 +248,20 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         S.update(zip(snames, rest[out0 + 3 + nh :]))
         yw = y_words(c)
         k.yw = yw
+        o_rs_w = hl_words(c, for_rs=True)
+        o_ag_w = hl_words(c, for_rs=False)
+        u_w = u_words(c)
         if _alias_pads_into_y(c):
             py3 = S["pad_y"].reshape(c.tp, R, yw)
-            S["pad_o_rs"] = py3.at[:, :, pl.ds(0, Hl // 2)]
-            S["pad_o_ag"] = py3.at[:, :, pl.ds(Hl // 2, Hl // 2)]
+            S["pad_o_rs"] = py3.at[:, :, pl.ds(0, o_rs_w)]
+            S["pad_o_ag"] = py3.at[:, :, pl.ds(o_rs_w, o_ag_w)]
         elif _alias_oag_into_f(c):
             S["pad_o_ag"] = S["pad_f"]
         if _alias_tiled_xfull_q(c):
             S["qn_s"] = S["xfull"].bitcast(jnp.float32).at[:, pl.ds(0, c.q_dim)]
         if _alias_tiled_padu_attn(c):
             S["attn_buf"] = (
-                S["pad_u"]
-                .reshape(R, He // 2)
-                .bitcast(jnp.float32)
-                .at[:, pl.ds(0, c.q_dim)]
+                S["pad_u"].reshape(R, u_w).bitcast(jnp.float32).at[:, pl.ds(0, c.q_dim)]
             )
         if _alias_tiled_xfull_attn(c):
             S["attn_buf"] = (
@@ -270,7 +274,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             # lifetimes: o_ag, then the pool all-gather, then f_ag (u_send: after the experts)
             S["pool_send"] = S["o_send"].at[:, pl.ds(0, c.expert_hidden_local // 2)]
         if _alias_u_xfull(c):
-            S["u_send"] = S["xfull"].at[pl.ds(0, c.rows_per_dev)]
+            S["u_send"] = S["xfull"].at[pl.ds(0, c.rows_per_dev), pl.ds(0, u_w)]
         if _alias_tiled_ids_kv(c):
             S["kb_s"] = S["ids_v"].bitcast(jnp.float32)
             S["vb_s"] = S["wsel_v"]
@@ -279,7 +283,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             S["o_buf"] = (
                 S["ysend"]
                 .reshape(ob_n, (R * K) // ob_n, yw)
-                .at[:, pl.ds(0, R), pl.ds(0, Hl // 2)]
+                .at[:, pl.ds(0, R), pl.ds(0, o_rs_w)]
             )
         if _alias_pool_ysend(c):
             S["pad_pool"] = (
@@ -409,12 +413,28 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             and c.expert_hidden == 4 * c.hidden_local
         )
         k.use_pair_o_rs = use_pair_o_rs
+        pipe_pair_o_rs = bool(
+            use_pair_o_rs
+            and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_PIPE_ORS", "1")) >= 1
+        )
         # (row-tiled steps ship o-proj column tile m to device m themselves)
         o_rot = (
             o_rs_streamed
             and c.o_rs_rotate
             and (not c.row_tile or (c.tiled_o_rot and not use_pair_o_rs))
         )
+        wo_col_rot = None
+        if pipe_pair_o_rs:
+            # Chip order: diagonal (chip^3), x (chip^2), y (chip^1), own chip last.
+            # Within each chip pair: partner core first (ni even), own core second (ni odd).
+            def _pair_wo_col(ni):
+                tc = jnp.bitwise_xor(me // 2, 3 - (ni // 2))
+                tcore = (1 - (me % 2)) if (ni % 2 == 0) else (me % 2)
+                return 2 * tc + tcore
+
+            wo_col_rot = {"wo": _pair_wo_col}
+        elif o_rot:
+            wo_col_rot = {"wo": me + 1}
         k_rot = {}
         for grp in fold_groups(c):
             # f blocks sit in pad slots by TP rank, o blocks by mesh index
@@ -428,7 +448,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             S["ring_sems"],
             dense_tiles(c),
             c.stream_depth,
-            col_rot={"wo": me + 1} if o_rot else None,
+            col_rot=wo_col_rot,
             k_rot=k_rot,
         )
         k.ws = ws
@@ -1197,8 +1217,12 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
 
         k.pad_view = pad_view
 
-        def gathered_tile(v):
-            """A row tile of an all-gathered [tp, R, w/2] pad -> f32 [RT, tp * w]."""
+        def gathered_tile(v, hl=False):
+            """A row tile of an all-gathered [tp, R, w] pad -> f32 [RT, tp * width]."""
+            if hl:
+                return jnp.concatenate(
+                    [_unpack_hl(v[d], c, for_rs=False) for d in range(c.tp)], axis=1
+                )
             return jnp.concatenate([_unpack_bf16x2(v[d]) for d in range(c.tp)], axis=1)
 
         k.gathered_tile = gathered_tile
@@ -1430,6 +1454,19 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             is_fp8 = jnp.dtype(dt) == jnp.dtype(jnp.float8_e4m3fn)
             MR = min(R, c.mv_rows)
             assert R % MR == 0
+            exp_dense = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0"))
+            use_tiled_fp8 = bool(
+                ep is None
+                and c.tiled_vmem_pads
+                and exp_dense >= 1
+                and not (exp_dense == 3 and name == "wqkvg")
+                and MR >= 32
+                and MR % 32 == 0
+            )
+            use_fp8_lhs = use_tiled_fp8 and is_fp8
+            # Producers pre-scale S["lhs"] to [-448, 448] and store per-row scale in wsel_v;
+            # wrouter stays bf16 and multiplies its output by the same per-row scale.
+            undo_row_sc = use_tiled_fp8 and (is_fp8 or name == "wrouter")
             for t in range(t0, t1):
                 with _scope("ring_wait"):
                     ws._copy(l, t).wait()
@@ -1439,6 +1476,8 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 w = ws.buf.at[t % ws.slots].bitcast(dt)[pl.ds(0, tk), pl.ds(0, tn)]
                 for m0 in range(0, R, MR):
                     lhs_sub = S["lhs"][pl.ds(m0, MR), pl.ds(ki * tk, tk)]
+                    if use_fp8_lhs:
+                        lhs_sub = lhs_sub.astype(jnp.float8_e4m3fn)
                     part = jnp.dot(
                         lhs_sub,
                         w,
@@ -1446,16 +1485,29 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     )
                     if ki > 0:
                         part = S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] + part
-                    if ki == nk - 1 and is_fp8:
-                        r = SMALL[name + "_s"]
-                        sc_col = (
-                            smr[r : r + 1, pl.ds(ni * tn, tn)]
-                            if isinstance(col, int)
-                            else smr[
-                                r : r + 1, pl.ds(pl.multiple_of(col * tn, LANE), tn)
-                            ]
+                    if ki == nk - 1:
+                        row_sc = (
+                            S["wsel_v"][pl.ds(m0, MR), pl.ds(0, 1)]
+                            if undo_row_sc
+                            else None
                         )
-                        part = part * sc_col
+                        if is_fp8:
+                            r = SMALL[name + "_s"]
+                            sc_col = (
+                                smr[r : r + 1, pl.ds(ni * tn, tn)]
+                                if isinstance(col, int)
+                                else smr[
+                                    r : r + 1,
+                                    pl.ds(pl.multiple_of(col * tn, LANE), tn),
+                                ]
+                            )
+                            part = (
+                                part * (row_sc * sc_col)
+                                if row_sc is not None
+                                else part * sc_col
+                            )
+                        elif row_sc is not None:
+                            part = part * row_sc
                     S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] = part
                 ws.refill(l, t, nxt)
                 if on_col is not None and ki == nk - 1:
@@ -1469,7 +1521,9 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 part = S["lhs"][:, cols]
                 if pad is None:
                     return part
-                blk = (_unpack_bf16x2(S[pad][k]) * S["fold_v"][0:1, cols]).astype(bf16)
+                blk = (
+                    _unpack_hl(S[pad][k], c, for_rs=False) * S["fold_v"][0:1, cols]
+                ).astype(bf16)
                 return jnp.concatenate([part, blk], axis=0)
 
             return lhs
@@ -1489,7 +1543,8 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             for ci, cl in enumerate(c.capture_layers):
 
                 def write(ci=ci):
-                    S["btile"][...] = s.astype(bf16)
+                    val = S["h_stream"][rows] if s is None else s
+                    S["btile"][...] = val.astype(bf16)
                     dma(S["btile"], aux_out.at[rows, pl.ds(ci * H, H)], _TS_AUX)
 
                 if isinstance(l, int):
@@ -1653,6 +1708,8 @@ def _kv_write_sal_call(cfg: MKConfig):
     layer's page
     is in flight at once; requests run one after another.
     """
+    if int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_KVW", "1")) >= 1:
+        return _kv_write_sal_call_fast(cfg)
     L, B, R, ps, q = (
         cfg.n_layers,
         cfg.n_kv_buffers,
@@ -1784,6 +1841,285 @@ def _kv_write_sal_call(cfg: MKConfig):
             input_output_aliases={5 + i: i for i in range(B)},
             compiler_params=pltpu.CompilerParams(
                 vmem_limit_bytes=blk_bytes + 16 * 2**20
+            ),
+            name=f"muse_kv_write_sal_r{R}",
+        )(meta, pos, pages_full, pages_swa, newkv, *kv)
+
+    return call
+
+
+def _kv_write_sal_call_fast(cfg: MKConfig):
+    """Vectorized, half-page (128-token), double-buffered SAL KV scatter.
+
+    Replaces the per-token O(q * R) cross-lane reduction with a single lane roll
+    (`pltpu.roll`) over a 128-token lane-aligned half-page tile, starts each
+    layer's HBM write immediately after merging it, and double-buffers items
+    across requests so item i+1's HBM reads overlap item i's merge and writes.
+    """
+    L, B, R, ps, q = (
+        cfg.n_layers,
+        cfg.n_kv_buffers,
+        cfg.rows,
+        cfg.page_size,
+        cfg.rows_per_req,
+    )
+    gl = set(cfg.global_layers)
+    nw = cfg.sal_words
+    KVW = 2 * TABLE_ALIGN
+    tp_pad = table_entries_padded(cfg)
+    use_half = (ps > LANE) and (ps % LANE == 0)
+    tile_w = LANE if use_half else ps
+    halves_per_page = ps // tile_w
+    tile_block = (*cfg.sal_block[:3], tile_w)
+    max_items = max(2 * cfg.n_req, 8)
+
+    def kernel(meta_ref, pos_ref, pf_ref, psw_ref, newkv, *rest):
+        kv_out = rest[B : 2 * B]
+        blk, new_v, rsem, wsem, nsem, item_req, item_half = rest[2 * B : 2 * B + 7]
+        if cfg.swa_window_table:
+            swin, sbase, ssem = rest[2 * B + 7 : 2 * B + 10]
+        n_live = meta_ref[0]
+        # Start newkv -> VMEM copy early; overlaps item-list build and item 0 HBM reads.
+        nv_cp = pltpu.make_async_copy(newkv, new_v, nsem.at[0])
+        nv_cp.start()
+
+        lane_tile = jax.lax.broadcasted_iota(jnp.int32, (1, tile_w), 1)
+        col = jax.lax.broadcasted_iota(jnp.int32, (1, R), 1)
+        n_req_live = jnp.minimum((n_live + q - 1) // q, cfg.n_req)
+
+        # Build flat list of (req_j, half_no) items in SMEM (at most 2 per request).
+        def build_items(j, cnt):
+            first_h = pos_ref[j * q] // tile_w
+            last_h = pos_ref[jnp.minimum(j * q + q - 1, n_live - 1)] // tile_w
+            item_req[cnt] = j
+            item_half[cnt] = first_h
+            cnt1 = cnt + 1
+
+            @pl.when(last_h != first_h)
+            def _():
+                item_req[cnt1] = j
+                item_half[cnt1] = last_h
+
+            return cnt1 + (last_h != first_h).astype(jnp.int32)
+
+        n_items = jax.lax.fori_loop(0, n_req_live, build_items, jnp.int32(0))
+
+        def kv_slice(b, pg, h_off):
+            if use_half:
+                return kv_out[b].at[pg, :, :, :, pl.ds(h_off, tile_w)]
+            return kv_out[b].at[pg]
+
+        tmpl_kv = kv_slice(0, 0, 0)
+
+        def page_of(s, l, j, pg_no):
+            ent = jnp.minimum(j * cfg.pages_per_seq + pg_no, cfg.n_pages_entries - 1)
+            if l in gl:
+                return pf_ref[ent]
+            sg = cfg.layer_swa_group(l)
+            if not cfg.swa_window_table:
+                return psw_ref[sg * cfg.n_pages_entries + ent]
+            return swin[
+                s, sg * KVW + jnp.clip(ent - sbase[s] * TABLE_ALIGN, 0, KVW - 1)
+            ]
+
+        def load_swa(s, j, pg_no):
+            unit = jnp.minimum(
+                (j * cfg.pages_per_seq + pg_no) // TABLE_ALIGN,
+                (tp_pad - KVW) // TABLE_ALIGN,
+            )
+            sbase[s] = unit
+            for sg in range(cfg.n_swa_groups):
+                start = pl.multiple_of(sg * tp_pad + unit * TABLE_ALIGN, TABLE_ALIGN)
+                pltpu.make_async_copy(
+                    psw_ref.at[pl.ds(start, KVW)],
+                    swin.at[s, pl.ds(sg * KVW, KVW)],
+                    ssem.at[s],
+                ).start()
+            pltpu.make_async_copy(swin.at[s], swin.at[s], ssem.at[s]).wait()
+
+        def half_coords(half_no):
+            if not use_half:
+                return half_no, 0
+            pg_no = half_no // halves_per_page
+            h_in = half_no - pg_no * halves_per_page
+            return pg_no, pl.multiple_of(h_in * tile_w, LANE)
+
+        def start_reads(s, j, half_no):
+            pg_no, h_off = half_coords(half_no)
+            if cfg.swa_window_table:
+                load_swa(s, j, pg_no)
+            for l in range(L):
+                b = cfg.layer_kv_buf(l)
+                pg = page_of(s, l, j, pg_no)
+                pltpu.make_async_copy(
+                    kv_slice(b, pg, h_off), blk.at[s, l], rsem.at[s, l]
+                ).start()
+
+        def drain_writes(s):
+            tmpl = pltpu.make_async_copy(blk.at[0, 0], tmpl_kv, wsem.at[s])
+
+            def _w(_, carry):
+                tmpl.wait()
+                return carry
+
+            jax.lax.fori_loop(0, L, _w, 0)
+
+        def load_nv_tile(l, r0):
+            if R == LANE:
+                return new_v[l]
+            if R < LANE:
+                return jnp.concatenate(
+                    [new_v[l], jnp.zeros((nw, LANE - R), jnp.uint32)], axis=1
+                )
+            n_full = R // LANE
+            tail = R % LANE
+
+            def get_chunk(ci):
+                if tail == 0:
+                    return new_v[l, :, pl.ds(pl.multiple_of(ci * LANE, LANE), LANE)]
+                c_full = new_v[
+                    l,
+                    :,
+                    pl.ds(
+                        pl.multiple_of(jnp.minimum(ci, n_full - 1) * LANE, LANE), LANE
+                    ),
+                ]
+                c_tail = jnp.concatenate(
+                    [
+                        new_v[l, :, pl.ds(n_full * LANE, tail)],
+                        jnp.zeros((nw, LANE - tail), jnp.uint32),
+                    ],
+                    axis=1,
+                )
+                return jnp.where(ci < n_full, c_full, c_tail)
+
+            t0 = r0 // LANE
+            if LANE % q == 0:
+                return get_chunk(t0)
+            t1 = jnp.minimum((r0 + q - 1) // LANE, (R - 1) // LANE)
+            lo = get_chunk(t0)
+            hi = get_chunk(t1)
+            r0_mod = jnp.bitwise_and(r0, LANE - 1)
+            return jnp.where((t1 == t0) | (lane_tile >= r0_mod), lo, hi)
+
+        def merge_and_write(s, j, half_no):
+            pg_no, h_off = half_coords(half_no)
+            r0 = j * q
+            n_tok = jnp.minimum(q, n_live - r0)
+            p0 = pos_ref[r0]
+            is_consec = jnp.bool_(True)
+            for t in range(1, q):
+                r_t = jnp.minimum(r0 + t, R - 1)
+                is_consec = is_consec & ((r0 + t >= n_live) | (pos_ref[r_t] == p0 + t))
+            sh = jnp.bitwise_and(p0 - r0, LANE - 1)
+            tok_pos = half_no * tile_w + lane_tile
+            hit_mask = (tok_pos >= p0) & (tok_pos < p0 + n_tok)
+
+            def fast_all_layers():
+                for l in range(L):
+                    b = cfg.layer_kv_buf(l)
+                    pg = page_of(s, l, j, pg_no)
+                    dst = kv_slice(b, pg, h_off)
+                    pltpu.make_async_copy(tmpl_kv, blk.at[s, l], rsem.at[s, l]).wait()
+                    words = blk.at[s, l].bitcast(jnp.uint32).reshape(nw, tile_w)
+                    nv_i32 = jax.lax.bitcast_convert_type(
+                        load_nv_tile(l, r0), jnp.int32
+                    )
+                    rot = jax.lax.bitcast_convert_type(
+                        pltpu.roll(nv_i32, sh, axis=1), jnp.uint32
+                    )
+                    words[...] = jnp.where(hit_mask, rot, words[...])
+                    pltpu.make_async_copy(blk.at[s, l], dst, wsem.at[s]).start()
+
+            def slow_all_layers():
+                def merge_l(l, carry):
+                    pltpu.make_async_copy(tmpl_kv, blk.at[s, l], rsem.at[s, l]).wait()
+                    words = blk.at[s, l].bitcast(jnp.uint32).reshape(nw, tile_w)
+                    w = words[...]
+                    nv = jax.lax.bitcast_convert_type(new_v[l], jnp.int32)
+                    for t in range(q):
+                        r = r0 + t
+                        p = pos_ref[jnp.minimum(r, R - 1)]
+                        newcol = jax.lax.bitcast_convert_type(
+                            jnp.sum(jnp.where(col == r, nv, 0), axis=1, keepdims=True),
+                            jnp.uint32,
+                        )
+                        hit = (
+                            (lane_tile == p % tile_w)
+                            & (p // tile_w == half_no)
+                            & (r < n_live)
+                        )
+                        w = jnp.where(hit, newcol, w)
+                    words[...] = w
+                    return carry
+
+                jax.lax.fori_loop(0, L, merge_l, 0)
+                for l in range(L):
+                    b = cfg.layer_kv_buf(l)
+                    pg = page_of(s, l, j, pg_no)
+                    dst = kv_slice(b, pg, h_off)
+                    pltpu.make_async_copy(blk.at[s, l], dst, wsem.at[s]).start()
+
+            jax.lax.cond(is_consec, fast_all_layers, slow_all_layers)
+
+        @pl.when(n_items > 0)
+        def _():
+            start_reads(jnp.int32(0), item_req[0], item_half[0])
+
+        nv_cp.wait()
+
+        def step_item(i, carry):
+            s = jnp.bitwise_and(i, 1)
+            ns = 1 - s
+
+            @pl.when(i + 1 < n_items)
+            def _():
+                pl.when(i >= 1)(lambda: drain_writes(ns))
+                start_reads(ns, item_req[i + 1], item_half[i + 1])
+
+            merge_and_write(s, item_req[i], item_half[i])
+            return carry
+
+        jax.lax.fori_loop(0, n_items, step_item, 0)
+        pl.when(n_items >= 2)(lambda: drain_writes(jnp.bitwise_and(n_items - 2, 1)))
+        pl.when(n_items >= 1)(lambda: drain_writes(jnp.bitwise_and(n_items - 1, 1)))
+
+    smem = pl.BlockSpec(memory_space=pltpu.SMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    blk_bytes = 2 * L * math.prod(tile_block) * jnp.dtype(cfg.kv_dtype).itemsize
+
+    def call(meta, pos, pages_full, pages_swa, newkv, *kv):
+        if cfg.swa_window_table:
+            pages_swa = pad_table(cfg, pages_swa)
+        return pl.pallas_call(
+            kernel,
+            out_shape=[jax.ShapeDtypeStruct(k.shape, k.dtype) for k in kv],
+            in_specs=[smem] * 3
+            + [hbm if cfg.swa_window_table else smem]
+            + [hbm] * (1 + B),
+            out_specs=[hbm] * B,
+            scratch_shapes=[
+                pltpu.VMEM((2, L, *tile_block), cfg.kv_dtype),
+                pltpu.VMEM((L, nw, R), jnp.uint32),
+                pltpu.SemaphoreType.DMA((2, L)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((1,)),
+                pltpu.SMEM((max_items,), jnp.int32),
+                pltpu.SMEM((max_items,), jnp.int32),
+            ]
+            + (
+                [
+                    pltpu.SMEM((2, cfg.n_swa_groups * KVW), jnp.int32),
+                    pltpu.SMEM((2,), jnp.int32),
+                    pltpu.SemaphoreType.DMA((2,)),
+                ]
+                if cfg.swa_window_table
+                else []
+            ),
+            input_output_aliases={5 + i: i for i in range(B)},
+            compiler_params=pltpu.CompilerParams(
+                vmem_limit_bytes=blk_bytes + 16 * 2**20,
+                disable_bounds_checks=True,
             ),
             name=f"muse_kv_write_sal_r{R}",
         )(meta, pos, pages_full, pages_swa, newkv, *kv)

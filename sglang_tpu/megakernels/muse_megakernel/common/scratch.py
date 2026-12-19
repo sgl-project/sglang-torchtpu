@@ -14,7 +14,11 @@ from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     SMALL_ROWS,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.hooks import EPHook
-from sglang_tpu.megakernels.muse_megakernel.common.packing import y_words
+from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+    hl_words,
+    u_words,
+    y_words,
+)
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     few_rows,
     owner_window_rows,
@@ -153,7 +157,7 @@ def _alias_pads_into_y(c: MKConfig) -> bool:
         )
         and c.rows_per_dev * c.top_k == c.rows
         and c.top_k == 8
-        and y_words(c) >= 2 * (c.hidden_local // 2)
+        and y_words(c) >= hl_words(c, for_rs=True) + hl_words(c, for_rs=False)
     )
 
 
@@ -179,7 +183,7 @@ def _alias_tiled_padu_attn(c: MKConfig) -> bool:
         and c.tiled_vmem_pads
         and c.rows_per_dev % 8 == 0
         and c.tp * c.rows_per_dev == c.rows
-        and c.q_dim <= c.expert_hidden // 2
+        and c.q_dim <= u_words(c)
     )
 
 
@@ -232,7 +236,7 @@ def _alias_tiled_obuf_ysend(c: MKConfig) -> bool:
         and c.tiled_vmem_y >= 1
         and (c.rows * c.top_k) % (ob_n * 8) == 0
         and (c.rows * c.top_k) // ob_n >= c.rows
-        and y_words(c) >= c.hidden_local // 2
+        and y_words(c) >= hl_words(c, for_rs=True)
     )
 
 
@@ -272,7 +276,7 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     yw = y_words(c)
     hbm, vmem, smem = pltpu.HBM, pltpu.VMEM, pltpu.SMEM
     u32, f32 = jnp.uint32, jnp.float32
-    nsc = 8 if c.vec_route else R * K + 8
+    nsc = R * K + 8 if not c.vec_route else 8
     base = dict(_scratch_plan_base(c))
     use_p_fp8 = _use_attn_p_fp8(c)
     if c.vmem_trim:
@@ -316,13 +320,16 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
         # vmem_trim: pool_send is o_send's first columns
         *([] if c.vmem_trim else [("pool_send", vmem((R, Hel // 2), u32))]),
     ]
+    o_rs_w = hl_words(c, for_rs=True)
+    o_ag_w = hl_words(c, for_rs=False)
+    u_w = u_words(c)
     if not _alias_tiled_obuf_ysend(c):
-        items += [("o_buf", vmem((ob_n, R, Hl // 2), u32))]
+        items += [("o_buf", vmem((ob_n, R, o_rs_w), u32))]
     items += [
-        ("o_send", vmem((R, Hl // 2), u32)),
+        ("o_send", vmem((R, o_ag_w), u32)),
         # vmem_trim: f_send is o_send (both all-gathers wait for their sends)
-        *([] if c.vmem_trim else [("f_send", vmem((R, Hl // 2), u32))]),
-        *([] if _alias_u_xfull(c) else [("u_send", vmem((Rc, He // 2), u32))]),
+        *([] if c.vmem_trim else [("f_send", vmem((R, o_ag_w), u32))]),
+        *([] if _alias_u_xfull(c) else [("u_send", vmem((Rc, u_w), u32))]),
     ]
     if not vpads:
         items += [("bin", vmem((2, RT, H), jnp.bfloat16))]
@@ -349,9 +356,9 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     if not (c.vec_route and c.trim_sems):
         items += [("ids_sem", pltpu.SemaphoreType.DMA((1,)))]
     if not alias_oy:
-        items += [("pad_o_rs", pmem((tp, R, Hl // 2), u32))]
+        items += [("pad_o_rs", pmem((tp, R, o_rs_w), u32))]
         if not _alias_oag_into_f(c):
-            items += [("pad_o_ag", pmem((tp, R, Hl // 2), u32))]
+            items += [("pad_o_ag", pmem((tp, R, o_ag_w), u32))]
     n_tc_s = len(_TC_VPADS_S) if (vpads and c.trim_sems) else len(_TC)
     n_tc_r = len(_TC_VPADS_R) if (vpads and c.trim_sems) else len(_TC)
     items += [
@@ -362,9 +369,9 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
         ),
         (
             "pad_u",
-            vmem((tp, Rc, He // 2), u32) if vpads else hbm((R, He // 2), u32),
+            vmem((tp, Rc, u_w), u32) if vpads else hbm((R, He // 2), u32),
         ),
-        ("pad_f", pmem((tp, R, Hl // 2), u32)),
+        ("pad_f", pmem((tp, R, o_ag_w), u32)),
         ("tc_ssems", pltpu.SemaphoreType.DMA((n_tc_s,))),
         ("tc_rsems", pltpu.SemaphoreType.DMA((n_tc_r,))),
     ]

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Row norms, rope and router top-k shared by the megakernel programs."""
 
+import os
+
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -102,6 +104,52 @@ def _topk_xpose(sc, bias, k, router_eps, route_scale):
     """
     br, E = sc.shape
     assert 1 <= br <= LANE and E % LANE == 0
+    fast = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_TOPK", "1")) >= 1
+    if fast and 2 * k <= LANE:
+        if br < LANE:
+            # Pack bias in row br so one transpose yields both sc_t and bias_t.
+            pad_n = LANE - br - 1
+            parts = [sc, bias] + (
+                [jnp.zeros((pad_n, E), jnp.float32)] if pad_n > 0 else []
+            )
+            both_t = jnp.transpose(jnp.concatenate(parts, axis=0))  # [E, LANE]
+            sc_t = both_t
+            bias_col = jnp.broadcast_to(both_t[:, br : br + 1], (E, LANE))
+            s_t = sc_t + bias_col
+        else:
+            sc_t = jnp.transpose(sc)
+            s_t = jnp.transpose(sc + bias)
+        idx_t = jax.lax.broadcasted_iota(jnp.int32, (E, LANE), 0)
+        ids_rows = []
+        wsel_rows = []
+        for _ in range(k):
+            m = jnp.max(s_t, axis=0, keepdims=True)
+            sel = jnp.min(jnp.where(s_t == m, idx_t, E), axis=0, keepdims=True)
+            pick = idx_t == sel
+            ids_rows.append(sel)
+            wsel_rows.append(jnp.sum(jnp.where(pick, sc_t, 0.0), axis=0, keepdims=True))
+            s_t = jnp.where(pick, -jnp.inf, s_t)
+        wsel_t = jnp.concatenate(wsel_rows, axis=0)  # [k, LANE]
+        wsel_t = (
+            wsel_t / (jnp.sum(wsel_t, axis=0, keepdims=True) + router_eps) * route_scale
+        )
+        # Pack ids (rows 0..k-1) and bitcast wsel (rows k..2k-1) into ONE 128x128 transpose.
+        wsel_i32 = jax.lax.bitcast_convert_type(wsel_t, jnp.int32)
+        packed_t = jnp.concatenate(
+            [
+                jnp.concatenate(ids_rows, axis=0),
+                wsel_i32,
+                jnp.zeros((LANE - 2 * k, LANE), jnp.int32),
+            ],
+            axis=0,
+        )
+        both_full = jnp.transpose(packed_t)  # [LANE, LANE] int32
+        ids_full = both_full[:br]
+        # Roll left by k so wsel lands in columns 0..k-1 of the [br, LANE] tile.
+        wsel_full = jax.lax.bitcast_convert_type(
+            pltpu.roll(both_full[:br], LANE - k, axis=1), jnp.float32
+        )
+        return ids_full, wsel_full
     sc_pad = (
         sc
         if br == LANE
