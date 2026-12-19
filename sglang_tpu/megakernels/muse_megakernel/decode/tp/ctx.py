@@ -121,6 +121,7 @@ class KernelCtx:
     vpads_tiles: Fn
     wait_chunk: Fn
     y_block: Fn
+    y_owner_key: Fn
     ag_start: Fn
     ag_tile_ready: Fn
     ag_tile_sent: Fn

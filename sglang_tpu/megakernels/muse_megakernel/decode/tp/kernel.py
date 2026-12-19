@@ -940,13 +940,47 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         k.Rc = Rc
         y_block = c.y_block_send and c.tp > 1
         k.y_block = y_block
+        ycu_pipe = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_YCU_PIPE", "1"))
+        use_xy_y_order = bool(
+            ycu_pipe >= 1
+            and c.row_tile > 0
+            and coll.order == "xor"
+            and c.tp == 8
+            and (c.rows > 64 or c.rows_per_req >= 8)
+        )
+
+        def y_owner_key(o):
+            """Expert group index (0..tp-1, own rows last) for row owner ``o``.
+
+            With ``use_xy_y_order`` on 2x2x1 TP=8, diagonal 2-hop owners go first (groups
+            0..1), 1-hop X and Y owners alternate per group with opposite link parity on
+            the two cores of each chip (groups 2..5) so both ICI links stay busy in
+            parallel, partner D2D goes in group 6, and own rows stay in group 7.
+            """
+            if coll.order != "xor":
+                return jax.lax.rem(o - me - 1 + c.tp, c.tp)
+            d = jnp.bitwise_xor(o, me)
+            if not use_xy_y_order:
+                return (c.tp - 1) - d
+            is_c1 = jnp.bitwise_and(me, 1) != 0
+            in_mid = (d >= 2) & (d <= 5)
+            d2 = jnp.where(is_c1 & in_mid, jnp.bitwise_xor(d, 6), d)
+            return jnp.where(d2 == 3, 3, jnp.where(d2 == 4, 4, 7 - d2))
+
+        k.y_owner_key = y_owner_key
 
         def blk_owner(b):
             """Owner of expert block b: peers in send order, own rows last."""
             if isinstance(b, int) and b == c.tp - 1:
                 return me
             if coll.order == "xor":
-                return jnp.bitwise_xor(me, c.tp - 1 - b)
+                if not use_xy_y_order:
+                    return jnp.bitwise_xor(me, c.tp - 1 - b)
+                d2 = jnp.where(b == 3, 3, jnp.where(b == 4, 4, 7 - b))
+                is_c1 = jnp.bitwise_and(me, 1) != 0
+                in_mid = (d2 >= 2) & (d2 <= 5)
+                d = jnp.where(is_c1 & in_mid, jnp.bitwise_xor(d2, 6), d2)
+                return jnp.bitwise_xor(me, d)
             return jax.lax.rem(me + 1 + b, c.tp)
 
         k.blk_owner = blk_owner

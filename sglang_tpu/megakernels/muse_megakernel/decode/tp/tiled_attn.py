@@ -80,10 +80,7 @@ def route_tiled(
             return (3 - jnp.bitwise_xor(r // (2 * Rc), me // 2)).astype(f32)
         if not y_block or use_pair_y:
             return jnp.zeros(r.shape, f32)
-        o = r // Rc
-        if coll.order == "xor":
-            return ((c.tp - 1) - jnp.bitwise_xor(o, me)).astype(f32)
-        return jax.lax.rem(o - me - 1 + c.tp, c.tp).astype(f32)
+        return k.y_owner_key(r // Rc).astype(f32)
 
     route_opt = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_ROUTE", "3"))
     if route_opt >= 1:

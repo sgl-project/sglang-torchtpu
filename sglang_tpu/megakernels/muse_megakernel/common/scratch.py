@@ -454,6 +454,8 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
             ("coll_ssems", pltpu.SemaphoreType.DMA((n_coll_sems,))),
             ("coll_rsems", pltpu.SemaphoreType.DMA((n_coll_sems,))),
         ]
+        if tp > 1 and (c.rows > 64 or c.rows_per_req >= 8):
+            items += [("u_rsems", pltpu.SemaphoreType.DMA((tp,)))]
         if c.tiled_pair_y or c.pair_ag or c.pair_o_rs:
             items += [
                 ("pair_ssems", pltpu.SemaphoreType.DMA((7,))),
