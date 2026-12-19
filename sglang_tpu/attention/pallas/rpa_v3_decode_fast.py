@@ -64,6 +64,7 @@ _ENABLE_W140_BD4_B64_RG_QK_ST4 = True
 _ENABLE_W143_D2_SEQ_PIPE = True
 _ENABLE_W148_KN_META_HOIST = True
 _ENABLE_W165_D2_SH32_M512 = True
+_ENABLE_W166_LC10_PG1_PT16 = True
 
 
 @dataclass(frozen=True)
@@ -6826,7 +6827,18 @@ def _run_rpad_vmem_core(
         meta_base_off: int = 0,
     ):
         """Grouped-sequence blocked ring attention for ``ring4k`` and ``shared*`` private tails."""
-        _is_lc_32k = (num_page_indices * page_size) >= (max_num_seqs * 32768)
+        # Wave-166 (dec-rpa-w166, STRICT 0-ULP): Lower _is_lc_32k threshold 32768 -> 10240
+        # to eliminate the 11K..28K RG cliff (short_pg=2 disabled _skip0_en/_use_pg1_repack and
+        # W102/W103 pipelines on 10K..31.5K):
+        # - 20K..31.5K (_pps_rg >= 40): _use_pg1_always=True on BD4 (+ PT16 PV32||QK16: -8.81%
+        #   24K UNIF / -11.92% MIX / -15.75% SKEW / -14.02% SHORT2K; B=384 -6.16%..-31.95%; 20K
+        #   -2.88%..-16.24%) and D2 (-2.84%..-18.27% 24K, -10.23%..-21.75% 20K).
+        # - 10K..19.5K (_pps_rg < 40): _use_pg1_repack=True with _use_pg1_always=False + runtime
+        #   pad70 (16K blk_pg>=32) / act70 (11K & B=256 blk_pg<32) guard -> 0% UNIF/MIX guard +
+        #   -11.10%..-20.38% SKEW/SHORT2K wins; exact +0.0KB isolation on >=32K & SH*.
+        _is_lc_32k = (num_page_indices * page_size) >= (
+            max_num_seqs * (10240 if bool(_ENABLE_W166_LC10_PG1_PT16) else 32768)
+        )
         short_pg = (
             0
             if (
@@ -7165,10 +7177,17 @@ def _run_rpad_vmem_core(
         # - TP=8 D2 RG HBM (stacks w/ B=512 RG spill rescue: -70.40% 64K, -486.5KB IMEM)
         # - Shared* HBM private tails (-4.64% BD4 128K SH64, -13.23% SH128, -13.76% SH256,
         #   -2.58% D2 128K SH64, -160..-166KB IMEM; preserves keep_pg_smem 68K SH64 & 48K/56K D2 RG).
+        _pps_rg = num_page_indices // max(max_num_seqs, 1)
         _w160_b512_pg1 = bool(
             max_num_tokens == 512
             and (
                 (init_from_hoist and kv_pack_bd4)
+                or (
+                    bool(_ENABLE_W166_LC10_PG1_PT16)
+                    and init_from_hoist
+                    and kv_pack_dense2
+                    and (_pps_rg < 64)
+                )
                 or (pg_hbm_buf is not None)
             )
         )
@@ -7183,7 +7202,6 @@ def _run_rpad_vmem_core(
         # _use_pg1_always across shared* (pps>160 D2 & BD4 B in {64, 128, 256, 384}) and grp_sz==2
         # ring4k with num_slots>=3 (BD4 pps>160 B>=128; D2 blk_pg<=16 or B>=128; preserves
         # p128 uniform 64K, RG_BD4_B64, & B=512).
-        _pps_rg = num_page_indices // max(max_num_seqs, 1)
         _use_pg1_w118 = (
             bool(_ENABLE_RG_PG1_FAST_W118)
             and _use_pg1_repack
@@ -7249,6 +7267,7 @@ def _run_rpad_vmem_core(
                 or (
                     _use_pg1_w118
                     and init_from_hoist
+                    and ((not bool(_ENABLE_W166_LC10_PG1_PT16)) or (_pps_rg >= 40))
                     and (
                         (grp_sz == 2)
                         or (
@@ -7348,8 +7367,76 @@ def _run_rpad_vmem_core(
         _fast_dead_scan = bool(
             _ENABLE_W124_PG1_TAIL_PIPE and (not _use_pg1_always) and _use_pg1_repack
         )
+        _w166_pad70_scan = bool(
+            bool(_ENABLE_W166_LC10_PG1_PT16)
+            and _fast_dead_scan
+            and init_from_hoist
+            and (blk_pg >= 32)
+            and (_pps_rg < 40)
+        )
+        _w166_act70_scan = bool(
+            bool(_ENABLE_W166_LC10_PG1_PT16)
+            and _fast_dead_scan
+            and init_from_hoist
+            and (_pps_rg < 64)
+            and (blk_pg < 32)
+        )
         if _use_pg1_always:
             _batch_has_dead = jnp.bool_(True)
+            total_grp_steps = jnp.int32(0)
+        elif _w166_pad70_scan or _w166_act70_scan:
+            _dead_meta_lean_w166 = (
+                (eff_sw is None)
+                and (duo_sink_tok == 0)
+                and (probe != "dense_kv")
+                and (not use_quest_rg)
+                and (swa_compact_w_pg is None)
+                and (dq == 1)
+            )
+
+            def _scan_dead_w166():
+                def _step_w166(g_i, acc):
+                    dead_acc, tot_act, tot_grp = acc
+                    mx_pg = jnp.int32(0)
+                    mn_pg = jnp.int32(0x7FFFFFFF)
+                    sum_pg = jnp.int32(0)
+                    for sub in range(grp_sz):
+                        idx_g = grp_sz * g_i + sub
+                        seq = base_seq + idx_g
+                        if _dead_meta_lean_w166 and (not _use_ful_hoist):
+                            seq_c = jnp.minimum(seq, base_seq + n_seqs - 1)
+                            q_len = cu_q_lens_ref[seq_c + 1] - cu_q_lens_ref[seq_c]
+                            kvl_r = kv_lens_ref[seq_c]
+                            act_raw = (q_len > 0) & (kvl_r > 0)
+                            e_pg_s = _pow2_cdiv(jnp.maximum(kvl_r - 1, 0), page_size)
+                        else:
+                            _, act_raw, _, _, re_raw, tpg_raw, _ = seq_info(seq)
+                            e_pg_s, _ = _rg_eff_pg_tok(tpg_raw, re_raw)
+                        eff_pg = jnp.where((idx_g < n_seqs) & act_raw, e_pg_s, jnp.int32(0))
+                        mx_pg = jnp.maximum(mx_pg, eff_pg)
+                        mn_pg = jnp.minimum(mn_pg, eff_pg)
+                        sum_pg = sum_pg + eff_pg
+                    n_b_chk = cdiv(mx_pg, blk_pg)
+                    d_nxt = dead_acc | ((mx_pg > 0) & (mn_pg <= (n_b_chk - 1) * blk_pg))
+                    grp_w = (n_b_chk * blk_pg * grp_sz) if _w166_pad70_scan else (mx_pg * grp_sz)
+                    return d_nxt, tot_act + sum_pg, tot_grp + grp_w
+
+                d_f, a_f, g_f = lax.fori_loop(
+                    0, n_grp, _step_w166, (jnp.bool_(False), jnp.int32(0), jnp.int32(0))
+                )
+                if _w166_pad70_scan:
+                    return (a_f * 10) < (g_f * 7)
+                return d_f & ((a_f * 10) < (g_f * 7))
+
+            if _can_cache_rg_sched:
+                _batch_has_dead = lax.cond(
+                    (ful_hoist_smem[1] & jnp.int32(1)) != 0,
+                    lambda _: (ful_hoist_smem[1] & jnp.int32(2)) != 0,
+                    lambda _: _scan_dead_w166(),
+                    None,
+                )
+            else:
+                _batch_has_dead = _scan_dead_w166()
             total_grp_steps = jnp.int32(0)
         elif _fast_dead_scan:
             _dead_meta_lean = (
@@ -9320,6 +9407,79 @@ def _run_rpad_vmem_core(
                                     st_t,
                                 )
 
+                            if (
+                                bool(_ENABLE_W166_LC10_PG1_PT16)
+                                and init_from_hoist
+                                and kv_pack_bd4
+                                and (sub_pg == 32)
+                                and (prev_b == 16)
+                                and (40 <= _pps_rg < 64)
+                            ):
+                                # Wave-166 (dec-rpa-w166, STRICT 0-ULP): Pipeline PV(0, 32) || QK(1, 16)
+                                # for 32+(9..16) page tails (e.g. 24K = 48 pages) on TP=16 BD4 20K..31.5K
+                                # (flips 24K UNIF +3.00% -> -8.81% [-2.984ms, 15/15], SKEW -15.75%,
+                                # B=384 -6.16%..-31.95%; +0.0KB isolation on 16K, >=32K, SH*, D2).
+                                is_pt16 = has_odd_f & (rem_pg > 8) & (rem_pg <= 16)
+
+                                def _do_pt16(st_in):
+                                    cm, cl, ca = st_in
+                                    off0 = base_s_t * sub_tok_1
+                                    off1 = (base_s_t + 1) * sub_tok_1
+                                    end_p_16 = (base_s_t + 1) * sub_pg + 16
+
+                                    @pl.when(cur_pg_u < end_p_16)
+                                    def _zp_pt16():
+                                        _zero_pages_u32(sl, cur_pg_u, end_p_16)
+
+                                    se0, so0 = _pg1_qk(sl, q_c, off0, sub_tok_1, False)
+                                    m0, al0, pe0, po0, l0 = _bd4_softmax_reduce(
+                                        se0, so0, cm, exp2_scale, sub_hw_1, q_grp_out_rows,
+                                        use_page_reduce=True, pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
+                                    )
+                                    w_tok_16 = 16 * page_size
+                                    w_hw_16 = w_tok_16 // 2
+                                    k0_16, k1_16 = _load_bkv_bd4_pair_parts(
+                                        bkv_vmem_ref, sl, off1, w_tok_16, kind="k",
+                                        page_size=page_size, interpret_mode=interpret_mode,
+                                    )
+                                    se1, so1 = _bd4_logits_split(
+                                        q_c, jnp.concatenate([k0_16, k1_16], axis=0), 1, w_hw_16
+                                    )
+                                    ce_16 = _bd4_c_even_iota(0, w_hw_16, q_grp_out_rows)
+                                    se1 = jnp.where(ce_16 < rem_tok, se1, _MASK_LOGIT)
+                                    so1 = jnp.where((ce_16 + 1) < rem_tok, so1, _MASK_LOGIT)
+                                    pv0 = _pg1_pv(sl, pe0, po0, off0)
+                                    m1, al1, pe1, po1, l1 = _bd4_softmax_reduce(
+                                        se1, so1, m0, exp2_scale, w_hw_16, q_grp_out_rows,
+                                        use_page_reduce=True, pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
+                                    )
+                                    v0_16, v1_16 = _load_bkv_bd4_pair_parts(
+                                        bkv_vmem_ref, sl, off1, w_tok_16, kind="v",
+                                        page_size=page_size, interpret_mode=interpret_mode,
+                                    )
+                                    p_bd_16 = jnp.concatenate([pe1, po1], axis=0)
+                                    if cast_pv_bf16 and p_bd_16.dtype != jnp.bfloat16:
+                                        p_bd_16 = p_bd_16.astype(jnp.bfloat16)
+                                    o_bd_16 = jnp.matmul(
+                                        p_bd_16,
+                                        jnp.concatenate([v0_16, v1_16], axis=0),
+                                        preferred_element_type=jnp.float32,
+                                    )
+                                    pv1 = o_bd_16[:8] + _roll_lanes_fast(
+                                        o_bd_16[8:], 64, interpret_mode=interpret_mode
+                                    )
+                                    if v_scale is not None and v_scale_val != 1.0:
+                                        pv1 = pv1 * v_scale_val
+                                    cl0 = cl * al0 + l0
+                                    ca0 = ca * al0 + pv0
+                                    return m1, cl0 * al1 + l1, ca0 * al1 + pv1
+
+                                return lax.cond(
+                                    is_pt16,
+                                    _do_pt16,
+                                    lambda s_: lax.cond(is_pt, _do_pt, _do_ot, s_),
+                                    st_p,
+                                )
                             return lax.cond(is_pt, _do_pt, _do_ot, st_p)
 
                         st_t = lax.fori_loop(0, n_f_sub, _full_sub_t, (m_c, l_c, a_c))

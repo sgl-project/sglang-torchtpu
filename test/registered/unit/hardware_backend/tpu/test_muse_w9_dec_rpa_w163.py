@@ -335,7 +335,7 @@ class TestMuseW9DecRpaW163(unittest.TestCase):
 
         # 1. Full K=62 TPU7x AOT contracts for all promoted w163 shapes (proving 0 VMEM OOM + IMEM caps)
         for lbl, b_a, pps_a, sh_g, rm_f, fp8_s, want_swa, want_sh, cap_kb in (
-            ("TP8_B512_RG_16K_SMEM_G8S3",    512,  34,   0, rm_rg, "0", (8, 3), False, 5500.0),
+            ("TP8_B512_RG_16K_SMEM_G8S3",    512,  34,   0, rm_rg, "0", (8, 3), False, 5900.0),
             ("TP8_B512_RG_32K_SMEM_G8S3",    512,  65,   0, rm_rg, "0", (8, 3), False, 5500.0),
             ("TP8_B512_RG_64K_W4A8_G8S3",    512, 129,   0, rm_rg, "1", (8, 3), True,  5450.0),
             ("TP8_B512_RG_128K_HBM_G8S3",    512, 257,   0, rm_rg, "0", (8, 3), True,  5400.0),

@@ -5173,7 +5173,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and world_size == 16
             and kv_pack_bd4
             and rows == 512
-            and ((32 <= pps_ful < 40) or (84 < pps_ful < 100))
+            and 84 < pps_ful < 100
             and _cf_121.chunk_sz in (8192, 16384)
         ):
             _c_121, _s_121, _g_121 = 16384, 2, 4
@@ -5181,17 +5181,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             world_size == 16
             and kv_pack_bd4
             and (
-                # Wave-161 (dec-rpa-w161, STRICT 0-ULP): Promote TP=16 BD4 RG from g=4 -> c=16384 s=4 g=2:
+                # Wave-161/166 (dec-rpa-w161/w166, STRICT 0-ULP): Promote TP=16 BD4 RG from g=4 -> c=16384 s=4 g=2:
                 # - B=384 (64<=pps<100, 32K..48K): -302.5KB IMEM, -33% VMEM, -1.00% 32K / -0.79% 48K,
                 #   W193 E2E +7.68% steady / -0.06ms med_itl (keeps 16K 32<=pps<64 at s=3 g=4).
-                # - B=512 (40<=pps<=84, 20K..40K): -353..-989.5KB IMEM, W194/W195 silicon 20K -15.37%,
-                #   24K -9.88%, 32K -0.79% (T1536 -19.95%), 36K -20.73%, 40K -11.59% (14-15/15;
-                #   keeps 16K & 44K..48K at s=2 g=4).
+                # - B=512 (32<=pps<=84, 16K..40K): W161 20K..40K (-0.79%..-20.73%) + W166 16K
+                #   (32<=pps<40: -617KB IMEM vs s=2 g=4, 0 extra VMEM, -12.68% SKEW / -18.34% SHORT2K
+                #   with pad70 guard; keeps 44K..48K at s=2 g=4).
                 (
                     use_3scope
                     and (
                         (rows in (256, 384) and 64 <= pps_ful < 100)
-                        or (rows == 512 and 40 <= pps_ful <= 84)
+                        or (rows == 512 and 32 <= pps_ful <= 84)
                     )
                 )
                 or (rows == 64 and pps_ful >= 64)
