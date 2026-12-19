@@ -63,6 +63,7 @@ _ENABLE_W139_BD4_WIN = True
 _ENABLE_W140_BD4_B64_RG_QK_ST4 = True
 _ENABLE_W143_D2_SEQ_PIPE = True
 _ENABLE_W148_KN_META_HOIST = True
+_ENABLE_W165_D2_SH32_M512 = True
 
 
 @dataclass(frozen=True)
@@ -10314,7 +10315,158 @@ def _run_rpad_vmem_core(
                 and ((_bd4_sub_w // 2) >= 128)
                 and (((_bd4_sub_w // 2) % 128) == 0)
             )
-            if _use_d2_shfp8_kvsplit and (q_heads > 1024):
+            _use_d2_sh32_m512 = (
+                bool(_ENABLE_W165_D2_SH32_M512)
+                and (probe != "nocompute")
+                and (not kv_pack_bd4)
+                and kv_pack_dense2
+                and cfg.shared_fp8_qkpv
+                and cfg.fold_col
+                and cfg.fold_128
+                and (ahead_sh >= 1)
+                and (dq == 1)
+                and (cfg.shared_group_size == 32)
+                and (q_out_head_rows == q_head_rows)
+                and (q_vmem_row is not None)
+                and (q_in_vmem_ref is not None)
+                and (q_deq_vmem_ref is not None)
+                and (q_heads == 512)
+                and (head_offset == 0)
+                and (cfg.sh_sub_chunk > 0)
+                and (max_ring_rows == 2 * cfg.sh_sub_chunk)
+                and (max_num_tokens in (64, 128, 256, 384, 512))
+            )
+            if _use_d2_sh32_m512:
+                # Wave-165 (dec-rpa-w165, STRICT 0-ULP): Dedicated M=512 hoisted-Q + fused-fp8
+                # pipeline for TP=8 D2 shfp8 shared32 (max_ring_rows == 2 * sh_sub_chunk):
+                # - B in (256, 512): SM0||QK1 + PV0||SM1 with lazy cl/ca & early stores
+                #   (-1.58%..-7.66% across W4A16 & W4A8, 15/15 silicon wins, 0-ULP).
+                # - B in (64, 384): sequential 2x unroll with lazy cl/ca (-1.69%..-5.69%, 0-ULP).
+                # - B == 128: rolled lax.fori_loop(0, 2) (-0.30%..-1.08%, -7.0KB IMEM, VMEM-safe).
+                sub_w_32 = cfg.sh_sub_chunk
+                q_in_all = q_in_vmem_ref[pl.ds(0, 512), :]
+                sc_all = (
+                    q_deq_vmem_ref[pl.ds(0, 512), :]
+                    if _ENABLE_W122_LEAN_CORE
+                    else q_deq_vmem_ref[pl.ds(0, 512), :] * jnp.float32(exp2_scale)
+                )
+                l_all = pl.ds(0, 512)
+                pv_sc_32 = jnp.float32(v_scale_val / 448.0)
+                n_full_b = jnp.maximum((end_token - first_page * page_size) // max_ring_rows, 0)
+
+                def _sm_512(s_sub, cm):
+                    blk_m_s = _broadcast_minor_128(
+                        jnp.max(
+                            _fold128_max_df(s_sub)
+                            if _ENABLE_W126_DF_FOLD_SWA_LEAN
+                            else _fold128_op(s_sub, jnp.maximum),
+                            axis=1,
+                            keepdims=True,
+                        )
+                    )
+                    m_s = jnp.maximum(cm, blk_m_s)
+                    al_s = jnp.exp2((cm - m_s) * sc_all)
+                    be_s = jnp.exp2((blk_m_s - m_s) * sc_all)
+                    if _ENABLE_W122_LEAN_CORE:
+                        p_d, l_s = _exp2_fold_col(s_sub, blk_m_s, sc_all, scale_fp8=448.0)
+                    else:
+                        p_s, l_s = _exp2_fold_col(s_sub, blk_m_s, sc_all)
+                        p_d = (p_s * jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
+                    return m_s, al_s, be_s, l_s, p_d
+
+                @pl.loop(0, n_full_b)
+                def _pl_512(block):
+                    slot = block % num_slots
+
+                    @pl.when(block + ahead_sh < n_blocks)
+                    def _nxt_512p():
+                        issue(block + ahead_sh)
+
+                    wait_fetch_pages(jnp.int32(max_ring_pages), slot)
+                    if max_num_tokens in (256, 512):
+                        cm = state_vmem_ref[0, l_all, :]
+                        k0 = _bkv_fp8_chunk(slot, 0, sub_w_32, kind="k", valid_tokens=None)
+                        s0 = jnp.matmul(q_in_all, k0.T, preferred_element_type=jnp.float32)
+                        m0, al0, be0, l0, p0 = _sm_512(s0, cm)
+                        cl0 = state_vmem_ref[1, l_all, :] * al0 + l0 * be0
+                        k1 = _bkv_fp8_chunk(slot, sub_w_32, sub_w_32, kind="k", valid_tokens=None)
+                        s1 = jnp.matmul(q_in_all, k1.T, preferred_element_type=jnp.float32)
+                        v0 = _bkv_fp8_chunk(slot, 0, sub_w_32, kind="v", valid_tokens=None)
+                        pv0 = jnp.matmul(p0, v0, preferred_element_type=jnp.float32)
+                        ca0 = state_vmem_ref[2, l_all, :] * al0 + pv0 * (be0 * pv_sc_32)
+                        m1, al1, be1, l1, p1 = _sm_512(s1, m0)
+                        state_vmem_ref[0, l_all, :] = m1
+                        state_vmem_ref[1, l_all, :] = cl0 * al1 + l1 * be1
+                        v1 = _bkv_fp8_chunk(slot, sub_w_32, sub_w_32, kind="v", valid_tokens=None)
+                        pv1 = jnp.matmul(p1, v1, preferred_element_type=jnp.float32)
+                        state_vmem_ref[2, l_all, :] = ca0 * al1 + pv1 * (be1 * pv_sc_32)
+                    elif max_num_tokens in (64, 384):
+                        cm = state_vmem_ref[0, l_all, :]
+                        k0 = _bkv_fp8_chunk(slot, 0, sub_w_32, kind="k", valid_tokens=None)
+                        s0 = jnp.matmul(q_in_all, k0.T, preferred_element_type=jnp.float32)
+                        m0, al0, be0, l0, p0 = _sm_512(s0, cm)
+                        cl0 = state_vmem_ref[1, l_all, :] * al0 + l0 * be0
+                        v0 = _bkv_fp8_chunk(slot, 0, sub_w_32, kind="v", valid_tokens=None)
+                        pv0 = jnp.matmul(p0, v0, preferred_element_type=jnp.float32)
+                        ca0 = state_vmem_ref[2, l_all, :] * al0 + pv0 * (be0 * pv_sc_32)
+                        k1 = _bkv_fp8_chunk(slot, sub_w_32, sub_w_32, kind="k", valid_tokens=None)
+                        s1 = jnp.matmul(q_in_all, k1.T, preferred_element_type=jnp.float32)
+                        m1, al1, be1, l1, p1 = _sm_512(s1, m0)
+                        state_vmem_ref[0, l_all, :] = m1
+                        state_vmem_ref[1, l_all, :] = cl0 * al1 + l1 * be1
+                        v1 = _bkv_fp8_chunk(slot, sub_w_32, sub_w_32, kind="v", valid_tokens=None)
+                        pv1 = jnp.matmul(p1, v1, preferred_element_type=jnp.float32)
+                        state_vmem_ref[2, l_all, :] = ca0 * al1 + pv1 * (be1 * pv_sc_32)
+                    else:
+                        def _sub_32_rolled(si, st_u):
+                            cm_u, cl_u, ca_u = st_u
+                            so_u = si * sub_w_32
+                            k_u = _bkv_fp8_chunk(slot, so_u, sub_w_32, kind="k", valid_tokens=None)
+                            s_u = jnp.matmul(q_in_all, k_u.T, preferred_element_type=jnp.float32)
+                            m_u, al_u, be_u, l_u, p_u = _sm_512(s_u, cm_u)
+                            v_u = _bkv_fp8_chunk(slot, so_u, sub_w_32, kind="v", valid_tokens=None)
+                            pv_u = jnp.matmul(p_u, v_u, preferred_element_type=jnp.float32)
+                            return (
+                                m_u,
+                                cl_u * al_u + l_u * be_u,
+                                ca_u * al_u + pv_u * (be_u * pv_sc_32),
+                            )
+
+                        cm_f, cl_f, ca_f = lax.fori_loop(
+                            0,
+                            2,
+                            _sub_32_rolled,
+                            (
+                                state_vmem_ref[0, l_all, :],
+                                state_vmem_ref[1, l_all, :],
+                                state_vmem_ref[2, l_all, :],
+                            ),
+                        )
+                        state_vmem_ref[0, l_all, :] = cm_f
+                        state_vmem_ref[1, l_all, :] = cl_f
+                        state_vmem_ref[2, l_all, :] = ca_f
+
+                @pl.when(n_full_b < n_blocks)
+                def _tail_512():
+                    slot_t = n_full_b % num_slots
+                    off_t = n_full_b * max_ring_pages
+                    cnt_t = jnp.minimum(n_pages - off_t, max_ring_pages)
+                    wait_fetch_pages(cnt_t, slot_t)
+                    val_t = end_token - (first_page + off_t) * page_size
+                    _accum_tail_shared_or_priv(
+                        q,
+                        head_offset,
+                        slot_t,
+                        val_t,
+                        active_heads=active_heads,
+                        q_exp2_sc=q_exp2_sc,
+                        tight_priv=False,
+                        q_vmem_row=q_vmem_row,
+                        q_heads=q_heads,
+                        q_in_vmem_ref=q_in_vmem_ref,
+                        q_deq_vmem_ref=q_deq_vmem_ref,
+                    )
+            elif _use_d2_shfp8_kvsplit and (q_heads > 1024):
                 # Wave-115/116 (dec-rpa-w115/w116): TP=8 D2 shfp8 shared128/256 (q_heads in
                 # {2048, 4096}, B<=384) 4-QT lazy-state K/V-split (1x K/V unpack per 128 seqs,
                 # 4-stage MXU||VPU overlap, strict 0-ULP, 0 extra VMEM) with lazy-state

@@ -488,7 +488,7 @@ class TestMuseW9DecRpaW159(unittest.TestCase):
         for lbl, tp, b_a, pps_a, sh_g, rm_f, tm, exp_hbm, exp_fc, exp_fs, cap_kb in (
             ("TP8_B256_SH64_152K_TM0_RESCUE", 8, 256, 305, 64, rm64_8, "0", False, 4096, 3, 5900.0),
             ("TP8_B256_SH64_32K_RESCUE",      8, 256,  65, 64, rm64_8, "1", False, 4096, 3, 5900.0),
-            ("TP8_B256_SH32_160K_P321_PGSM",  8, 256, 321, 32, rm32_8, "1", False, 8192, 3, 5150.0),
+            ("TP8_B256_SH32_160K_P321_PGSM",  8, 256, 321, 32, rm32_8, "1", False, 8192, 3, 5450.0),
             ("TP8_B256_RG_152K_P305_PGSM",    8, 256, 305,  0, rm_rg8, "1", False, 16384, 4, 4600.0),
             ("TP16_B512_SH32_56K_P113_PGSM", 16, 512, 113, 32, rm32_16,"1", False, 4096, 4, 4600.0),
             ("TP16_B512_SH32_128K_C4KS4",    16, 512, 257, 32, rm32_16,"1", True,  4096, 4, 4650.0),

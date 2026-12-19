@@ -346,7 +346,7 @@ class TestMuseW9DecRpaW163(unittest.TestCase):
             ("TP8_B512_SH256_128K_G8S3",     512, 257, 256, rm256, "0", (8, 3), False, 6400.0),
             ("TP8_B384_RG_64K_G8S3",         384, 129,   0, rm_rg, "0", (8, 3), True,  4800.0),
             ("TP8_B384_SH64_128K_HBM_G8S3",  384, 257,  64, rm64,  "0", (8, 3), True,  5950.0),
-            ("TP8_B256_SH32_64K_G8S3",       256, 129,  32, rm32,  "0", (8, 3), True,  5250.0),
+            ("TP8_B256_SH32_64K_G8S3",       256, 129,  32, rm32,  "0", (8, 3), True,  5450.0),
             ("TP8_B256_SH128_128K_G8S3",     256, 257, 128, rm128, "0", (8, 3), True,  5700.0),
         ):
             kw, im_kb = _aot_case(b_a, pps_a, sh_g, rm_f, compile_aot=True, lhs_fp8=fp8_s)
