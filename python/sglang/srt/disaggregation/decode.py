@@ -1977,11 +1977,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             running_loras.update(req.lora_id for req in self.transfer_queue.queue)
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
 
-        # SGLANG_DECODE_MAX_TRANSFER_REQS: requests whose KV may be in transfer at
-        # once, so in-flight transfers cannot take the pool from the running
+        # SGLANG_DECODE_MAX_TRANSFER_REQS: slots for requests whose KV is in
+        # transfer, so in-flight transfers cannot take the pool from the running
         # batch. Short and long transfers have slots of their own: a long one
         # holds its slot through a prefill of many chunks, and must not keep a
-        # turn that needs one pass waiting meanwhile.
+        # turn that needs one pass waiting meanwhile. A short one that outlasted
+        # its slot gives it back, up to a bound of its own (`TransferSlots`): the
+        # most in transfer at once is both limits and that bound.
         slots = self.transfer_slots()
         # The first request left waiting for a slot of its kind in this pass.
         waiting_for_slot: Optional[DecodeRequest] = None
