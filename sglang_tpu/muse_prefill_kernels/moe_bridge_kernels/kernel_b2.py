@@ -1205,13 +1205,19 @@ def dequant_both_halves_gmm_layout(
 ) -> jax.Array:
     """Single-pass Pallas dequant of both halves directly into `bf16[ep, 2, half_tok, hidden // 128, 128]`.
 
-    Row-tiled over `(ep_sz, 2, half_tok // row_tile)` (`row_tile <= 512` for `hidden <= 4096`) so VMEM stays <= 18 MiB at all T.
+    Row-tiled over `(ep_sz, 2, half_tok // row_tile)` (`row_tile <= 1536` for packed-scale
+    `hidden <= 4096` with `vmem_limit_bytes` scaled to 56/60 MiB for `row_tile >= 768/1536`).
     """
     ep_sz, half_tok, raw_cols = ag_i8_0.shape
     packed_sc = ag_sc_0 is None
     hidden_sz = (raw_cols - LANE) if packed_sc else raw_cols
-    max_rt = 512 if hidden_sz <= 4096 else 256
-    row_tile = _select_dequant_row_tile(half_tok, max_rt)
+    if packed_sc and hidden_sz <= 4096:
+        max_rt = 1536
+        cands: tuple[int, ...] = (1536, 1024, 768, 512, 256, 128)
+    else:
+        max_rt = 512 if hidden_sz <= 4096 else 256
+        cands = (512, 256, 128)
+    row_tile = _select_dequant_row_tile(half_tok, max_rt, cands=cands)
     num_rt = half_tok // row_tile
     t_step = (
         256
@@ -1286,6 +1292,11 @@ def dequant_both_halves_gmm_layout(
         ]
         args = (ag_i8_0, ag_sc_0, ag_i8_1, ag_sc_1)
 
+    vmem_mb = (
+        60
+        if (packed_sc and row_tile >= 1536)
+        else (56 if (packed_sc and row_tile >= 768) else 32)
+    )
     return pl.pallas_call(
         _k_both,
         out_shape=jax.ShapeDtypeStruct(
@@ -1299,7 +1310,7 @@ def dequant_both_halves_gmm_layout(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel", "parallel"),
             disable_bounds_checks=True,
-            vmem_limit_bytes=32 * 1024 * 1024,
+            vmem_limit_bytes=vmem_mb * 1024 * 1024,
         ),
         name="dequant_both_halves_gmm_layout" + ("_psc" if packed_sc else ""),
     )(*args)

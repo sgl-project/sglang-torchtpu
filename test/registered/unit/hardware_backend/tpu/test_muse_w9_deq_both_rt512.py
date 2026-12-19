@@ -131,15 +131,15 @@ class TestMuseW9DeqBothRt512(unittest.TestCase):
                 patch.object(pl, "pallas_call", _interp_spy),
             ):
                 ep_sz = 2
-                for he_dim, half_tok, exp_num_rt in (
-                    (4096, 512, 1),
-                    (4096, 1024, 2),
-                    (8192, 512, 2),
+                for he_dim, half_tok, exp_num_rt_p, exp_num_rt_u in (
+                    (4096, 512, 1, 1),
+                    (4096, 1024, 1, 2),
+                    (8192, 512, 2, 2),
                 ):
                     a0 = jnp.asarray(_pack_finite_bf16_scales(rng, ep_sz, half_tok, he_dim), jnp.int8)
                     a1 = jnp.asarray(_pack_finite_bf16_scales(rng, ep_sz, half_tok, he_dim), jnp.int8)
                     got_p = kernel_b2.dequant_both_halves_gmm_layout(a0, None, a1, None)
-                    self.assertEqual(seen_grids[-1], (ep_sz, 2, exp_num_rt))
+                    self.assertEqual(seen_grids[-1], (ep_sz, 2, exp_num_rt_p))
                     ref_parts = []
                     for arr in (a0, a1):
                         ps = arr[:, :, he_dim : he_dim + 128]
@@ -164,7 +164,7 @@ class TestMuseW9DeqBothRt512(unittest.TestCase):
                     s0 = jnp.asarray(rng.uniform(0.01, 0.25, size=(ep_sz, half_tok)).astype(np.float32), jnp.bfloat16)
                     s1 = jnp.asarray(rng.uniform(0.01, 0.25, size=(ep_sz, half_tok)).astype(np.float32), jnp.bfloat16)
                     got_u = kernel_b2.dequant_both_halves_gmm_layout(x0, s0, x1, s1)
-                    self.assertEqual(seen_grids[-1], (ep_sz, 2, exp_num_rt))
+                    self.assertEqual(seen_grids[-1], (ep_sz, 2, exp_num_rt_u))
                     ref_u = jnp.concatenate(
                         [
                             (x0.astype(jnp.bfloat16) * s0[:, :, None]).reshape(
