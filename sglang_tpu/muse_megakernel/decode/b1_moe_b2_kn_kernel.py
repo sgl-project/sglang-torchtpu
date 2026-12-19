@@ -4125,10 +4125,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         _sh_grp_cfg = get_shared_group_size(rpa_mode_str_ful) if (not is_non_shared_kn) else 0
         if hasattr(base_cfg, "nc1024_small_m"):
-            # Wave-106/107/132/170: B=128 uses nc1024_small_m=False on TP=8 BF16 (all ctx),
+            # Wave-106/107/132/170/171: B=128 uses nc1024_small_m=False on TP=8 BF16 (all ctx),
             # TP=16 BF16, TP=8 W4A8, and TP=16 W4A8 pps<=5, non-shared 8 < pps < 60, or SH32
             # (w176/w178: -271.8/-343.2us 19/19, -608KB IMEM, 0-ULP); TP=16 W4A8 4K/32K/64K/SH>=64
-            # stay True. B=64 BF16 adds TP=8 8K (16<=pps<=20) and TP=16 10K..12K (20<=pps<=24).
+            # stay True. B=64 BF16 adds TP=8 8K (16<=pps<=20) and TP=16 10K..12K (20<=pps<=24);
+            # B=64 W4A8 adds TP=16 2K (3<=pps<=5) and 24K (44<=pps<=52, -96.5..-97KB IMEM).
             is_w4a8_nc = bool(getattr(base_cfg, "lhs_fp8", False))
             b128_nc_off = (
                 scale_block_kn >= 256
@@ -4167,8 +4168,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                             )
                             or (
                                 world_size == 16
-                                and (not is_w4a8_nc)
-                                and (20 <= pps_chk_nc <= 24)
+                                and (
+                                    ((not is_w4a8_nc) and (20 <= pps_chk_nc <= 24))
+                                    or (
+                                        is_w4a8_nc
+                                        and ((3 <= pps_chk_nc <= 5) or (44 <= pps_chk_nc <= 52))
+                                    )
+                                )
                             )
                         )
                     )
@@ -6892,7 +6898,6 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             or (
                 has_sh_ful
                 and (sh_grp_ful == 64)
-                and ("shfp8" in _ful_toks_cim)
             )
         )
         and (not any_quest)

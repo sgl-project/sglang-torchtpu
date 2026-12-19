@@ -186,18 +186,20 @@ def test_w147_kn_contracts_and_aot():
         if do_aot:
             assert 0.0 < im_kb <= cap_kb, (ps_i, pf_i, sg_i, im_kb, cap_kb)
 
-    # TP=8 B=512 BF16 guards preserve compact_imem / b2_compact_imem (False at 4K, True at >=8K)
-    for tp_i, bw_i, ps_i, pf_i, sg_i, sfp8_i, fp8_i, exp_cim in (
-        (8, 512, 8, 8, 0, True, False, False),
-        (8, 512, 18, 18, 0, True, False, True),
-        (8, 512, 68, 68, 0, True, False, True),
-        (8, 512, 68, 516, 0, True, False, True),
-        (8, 512, 34, 544, 64, False, False, True),
-        (8, 512, 34, 544, 128, False, False, True),
-        (8, 384, 32, 32, 0, True, False, True),
+    # TP=8 B=512 BF16 guards preserve compact_imem / b2_compact_imem (False at 4K, True at >=8K; w171 enables b2_compact_imem=False on SH64 non-shfp8)
+    for tp_i, bw_i, ps_i, pf_i, sg_i, sfp8_i, fp8_i, exp_cim, exp_b2cim in (
+        (8, 512, 8, 8, 0, True, False, False, False),
+        (8, 512, 18, 18, 0, True, False, True, True),
+        (8, 512, 68, 68, 0, True, False, True, True),
+        (8, 512, 68, 516, 0, True, False, True, True),
+        (8, 512, 34, 544, 64, False, False, True, False),
+        (8, 512, 34, 544, 128, False, False, True, True),
+        (8, 384, 32, 32, 0, True, False, True, False),
     ):
         kw, _ = _run_case(tp_i, bw_i, ps_i, pf_i, sh_grp=sg_i, shfp8=sfp8_i, lhs_fp8=fp8_i, compile_aot=False)
-        assert kw["compact_imem"] is exp_cim and kw["b2_compact_imem"] is exp_cim, (tp_i, bw_i, ps_i, pf_i, sg_i, sfp8_i, exp_cim)
+        assert kw["compact_imem"] is exp_cim and kw["b2_compact_imem"] is exp_b2cim, (
+            tp_i, bw_i, ps_i, pf_i, sg_i, sfp8_i, exp_cim, exp_b2cim,
+        )
 
     # 2. TP=16 B=512 b2_qkv_gate_compact_imem stays None (guard across 1K..32K BF16 & 1K W4A8)
     for ps_i, pf_i, fp8_i in ((2, 2, False), (2, 2, True), (8, 8, False), (18, 18, False), (32, 32, False), (68, 68, False)):
