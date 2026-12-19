@@ -48,7 +48,7 @@ class TransferSlots:
     none of the long ones, which stay with the requests known to be long
     before they were admitted. So the short transfers keep going beside a
     prefill's backlog of long work, and more is in transfer than both kinds
-    have slots: by as many as there are short slots at most. A transfer
+    have slots: by as many as the larger kind has slots at most. A transfer
     passed beyond that keeps its slot, which bounds what the decode holds
     for a prefill that serves nothing.
 
@@ -69,7 +69,9 @@ class TransferSlots:
         if not kinds or long_limit is None or long_limit <= 0:
             long_limit = self.limit
         self._limits = {True: self.limit, False: long_limit}
-        self._most_outlasted = self.limit
+        # As many as the larger kind has slots, so that with more long slots
+        # than short ones no fewer transfers are admitted than both limits allow.
+        self._most_outlasted = max(self.limit, long_limit)
         self._taken = {True: 0, False: 0}
         self._outlasted = 0
 
@@ -94,8 +96,8 @@ class TransferSlots:
     def count(self, in_transfer: Iterable[Tuple[Optional[bool], int]]) -> None:
         """Start from the requests already in transfer, each given as its kind
         (True: short; one that was never classified counts as long) and how
-        many transfers have passed it, in the order they were admitted: the
-        earliest are the ones that leave their slots."""
+        many transfers have passed it. Only the numbers of each matter, so the
+        order they come in does not."""
         self._taken = {True: 0, False: 0}
         self._outlasted = 0
         for short, passed_by in in_transfer:
