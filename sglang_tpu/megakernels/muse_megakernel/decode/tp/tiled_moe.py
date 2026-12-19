@@ -30,8 +30,9 @@ from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_qblock_w2_tiles,
     _fp4_qblock_w13,
     _fp8_dot,
-    _load_qblock_scale,
     _nocomp_ffn,
+    _qblock_scale_pair,
+    _qblock_scale_row,
     qblock_dot,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
@@ -1190,6 +1191,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             def _pair_rk(p):
                 return divmod_nn(p, K) if use_divmod else (p // K, p % K)
 
+            def _pair_r(p):
+                return divmod_nn(p, K)[0] if use_divmod else (p // K)
+
             use_staged = (
                 not blockdiag
                 and not c.ex_nocomp
@@ -1229,7 +1233,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     amax_ref = S["acc"].at[pl.ds(0, nrows), pl.ds(0, LANE)]
                 stream_gather = nrows <= 32 and half % c.qblock == 0
                 if stream_gather:
-                    rk_all = [_pair_rk(pair_fn(j)) for j in range(nrows)]
+                    # Keep only row indices live across w13 (nrows scalars vs 2*nrows for (r, k)),
+                    # deferring (r, k) decode to scatter time to halve SMEM spills.
+                    rs_all = [_pair_r(pair_fn(j)) for j in range(nrows)]
 
                     def gather_x_fn(kk, block):
                         if kk >= half:
@@ -1239,7 +1245,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             w = jnp.concatenate(
                                 [
                                     S["xfull"][pl.ds(r, 1), pl.ds(kk, block)]
-                                    for r, _ in rk_all[s0 : s0 + 16]
+                                    for r in rs_all[s0 : s0 + 16]
                                 ],
                                 axis=0,
                             )
@@ -1266,16 +1272,16 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         gather_x_fn=gather_x_fn,
                     )
                 else:
-                    u_step = min(half, 1024)
+                    u_step = min(half, 512)
 
                     def gather_step(t, carry_):
                         s0 = pl.multiple_of(t * 16, 16)
-                        rk16 = [_pair_rk(pair_fn(s0 + j)) for j in range(16)]
+                        rs16 = [_pair_r(pair_fn(s0 + j)) for j in range(16)]
                         for c0 in range(0, half, u_step):
                             w = jnp.concatenate(
                                 [
                                     S["xfull"][pl.ds(r, 1), pl.ds(c0, u_step)]
-                                    for r, _ in rk16
+                                    for r in rs16
                                 ],
                                 axis=0,
                             )
@@ -1304,15 +1310,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         g_tmp_ref=g_tmp_ref,
                     )
 
-                def pack_scatter_strip16(s0, amax16, rk_opt=None):
+                def pack_scatter_strip16(s0, amax16):
                     yp16 = _pack_y_staged(pack_ref, s0, 16, He, c, amax=amax16)
                     if vy >= 1:
                         for j in range(16):
-                            r, kk = (
-                                rk_opt[j]
-                                if rk_opt is not None
-                                else _pair_rk(pair_fn(s0 + j))
-                            )
+                            r, kk = _pair_rk(pair_fn(s0 + j))
                             S["ysend"].at[r][pl.ds(kk, 1), :] = yp16[j : j + 1]
                     else:
                         pl.when(s0 < n_valid)(
@@ -1324,7 +1326,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 if stream_gather:
                     for s0 in range(0, nrows, 16):
                         am16 = amax[s0 : s0 + 16] if amax is not None else None
-                        pack_scatter_strip16(s0, am16, rk_all[s0 : s0 + 16])
+                        pack_scatter_strip16(s0, am16)
                 else:
                     if amax is not None:
                         amax_ref[...] = amax
@@ -1937,28 +1939,28 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             lo_p = S["lhs"].at[pl.ds(0, 32), pl.ds(0, half_p)]
                             hi_p = S["lhs"].at[pl.ds(0, 32), pl.ds(half_p, half_p)]
                             pack_refs_p = [S["lhs"], S["lhs"]]
-                        rks_p = []
                         hs_p = []
                         for j in range(2):
                             off_j, cnt_j = offs[j], cnts[j]
-                            ps_j = [
-                                perm_at(off_j + jnp.minimum(r, cnt_j - 1))
+                            rs_j = [
+                                (
+                                    divmod_nn(
+                                        perm_at(off_j + jnp.minimum(r, cnt_j - 1)), K
+                                    )[0]
+                                    if use_divmod
+                                    else perm_at(off_j + jnp.minimum(r, cnt_j - 1)) // K
+                                )
                                 for r in range(16)
                             ]
-                            rk_j = [
-                                divmod_nn(p, K) if use_divmod else (p // K, p % K)
-                                for p in ps_j
-                            ]
-                            rks_p.append(rk_j)
                             r0_j = 16 * j
 
-                            def gather_p16(kk, block, rk_j=rk_j, r0_j=r0_j):
+                            def gather_p16(kk, block, rs_j=rs_j, r0_j=r0_j):
                                 if kk >= half_p:
                                     return None
                                 w = jnp.concatenate(
                                     [
                                         S["xfull"][pl.ds(r, 1), pl.ds(kk, block)]
-                                        for r, _ in rk_j
+                                        for r in rs_j
                                     ],
                                     axis=0,
                                 )
@@ -1973,8 +1975,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 return lo
 
                             hs_j = []
+                            s13_j = S["w13s"].at[slots[j]]
                             for c0 in range(0, Il, c.qblock):
                                 g_acc = u_acc = None
+                                sg_blk = su_blk = None
                                 for kk in range(0, He, c.qblock):
                                     xb = gather_p16(kk, c.qblock) if c0 == 0 else None
                                     if xb is None:
@@ -2000,17 +2004,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                         ],
                                         jnp.float4_e2m1fn,
                                     ).astype(jnp.float8_e4m3fn)
-                                    sg = _load_qblock_scale(
-                                        S["w13s"].at[slots[j]],
-                                        kk // c.qblock,
-                                        c0,
-                                        c.qblock,
+                                    sg, sg_blk = _qblock_scale_row(
+                                        s13_j, kk // c.qblock, c0, c.qblock, sg_blk
                                     )
-                                    su = _load_qblock_scale(
-                                        S["w13s"].at[slots[j]],
-                                        kk // c.qblock,
-                                        Il + c0,
-                                        c.qblock,
+                                    su, su_blk = _qblock_scale_row(
+                                        s13_j, kk // c.qblock, Il + c0, c.qblock, su_blk
                                     )
                                     pg = (
                                         jnp.dot(
@@ -2039,20 +2037,45 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         for j in range(2):
                             r0_j = 16 * j
                             amax_j = None
+                            s2_j = S["w2s"].at[slots[j]]
                             for n0 in range(0, He, tn_p):
-                                acc_y = None
-                                for kb in range(n_kb_p):
-                                    p_y = qblock_dot(
-                                        hs_p[j][kb],
+                                if n_kb_p == 2:
+                                    s0_t, s1_t = _qblock_scale_pair(s2_j, n0, tn_p)
+                                    acc_y = qblock_dot(
+                                        hs_p[j][0],
                                         W2.at[slots[j]],
-                                        S["w2s"].at[slots[j]],
-                                        kb * c.qblock,
+                                        s2_j,
+                                        0,
                                         c.qblock,
                                         n0,
                                         tn_p,
                                         c.qblock,
+                                        scale_override=s0_t,
+                                    ) + qblock_dot(
+                                        hs_p[j][1],
+                                        W2.at[slots[j]],
+                                        s2_j,
+                                        c.qblock,
+                                        c.qblock,
+                                        n0,
+                                        tn_p,
+                                        c.qblock,
+                                        scale_override=s1_t,
                                     )
-                                    acc_y = p_y if acc_y is None else acc_y + p_y
+                                else:
+                                    acc_y = None
+                                    for kb in range(n_kb_p):
+                                        p_y = qblock_dot(
+                                            hs_p[j][kb],
+                                            W2.at[slots[j]],
+                                            s2_j,
+                                            kb * c.qblock,
+                                            c.qblock,
+                                            n0,
+                                            tn_p,
+                                            c.qblock,
+                                        )
+                                        acc_y = p_y if acc_y is None else acc_y + p_y
                                 yb = acc_y.astype(bf16)
                                 if n0 < half_p:
                                     lo_p[pl.ds(r0_j, 16), pl.ds(n0, tn_p)] = yb
@@ -2076,8 +2099,13 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 c,
                                 amax=amax_j,
                             )
-                            for r_i, (r, k) in enumerate(rks_p[j]):
-                                S["ysend"].at[r][pl.ds(k, 1), :] = yp_j[r_i : r_i + 1]
+                            off_j, cnt_j = offs[j], cnts[j]
+                            for r_i in range(16):
+                                p = perm_at(off_j + jnp.minimum(r_i, cnt_j - 1))
+                                r, kk = (
+                                    divmod_nn(p, K) if use_divmod else (p // K, p % K)
+                                )
+                                S["ysend"].at[r][pl.ds(kk, 1), :] = yp_j[r_i : r_i + 1]
                         return
                     for j in range(2):
                         run_ffn_and_store(
@@ -2094,26 +2122,44 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         )
                     return
                 # Interleaved A.w13 -> B.w13 -> A.w2+pack -> B.w2+pack:
-                # xA dies before xB loads and xB dies before yA materializes (cutting
-                # register spills ~45% on ex_p4/ex_p8), while B.w13 hides A.silu, A.w2
-                # hides B.silu, and B.w2 hides A._pack_y + ysend stores.
-                rks = []
+                # unpack x in 512-word strips directly to bf16 (peak ~20 vregs vs 64 for
+                # full f32 unpack) and defer (r, k) decode to scatter (no 32-scalar rks
+                # live across both w13+w2).
+                half_w = He // 2
+                u_step_p = min(half_w, 512)
                 hs_pair = []
                 for j in range(2):
                     off_j, cnt_j = offs[j], cnts[j]
-                    ps_j = [
-                        perm_at(off_j + jnp.minimum(r, cnt_j - 1)) for r in range(nrows)
+                    rs_j = [
+                        (
+                            divmod_nn(perm_at(off_j + jnp.minimum(r, cnt_j - 1)), K)[0]
+                            if use_divmod
+                            else perm_at(off_j + jnp.minimum(r, cnt_j - 1)) // K
+                        )
+                        for r in range(nrows)
                     ]
-                    rk_j = [
-                        divmod_nn(p, K) if use_divmod else (p // K, p % K) for p in ps_j
-                    ]
-                    xs_j = jnp.concatenate(
-                        [S["xfull"][pl.ds(r, 1), :] for r, _ in rk_j], axis=0
-                    )
-                    rks.append(rk_j)
+                    lo_parts = []
+                    hi_parts = []
+                    for c0 in range(0, half_w, u_step_p):
+                        w_c = jnp.concatenate(
+                            [
+                                S["xfull"][pl.ds(r, 1), pl.ds(c0, u_step_p)]
+                                for r in rs_j
+                            ],
+                            axis=0,
+                        )
+                        lo_parts.append(
+                            jax.lax.bitcast_convert_type(w_c << 16, f32).astype(bf16)
+                        )
+                        hi_parts.append(
+                            jax.lax.bitcast_convert_type(
+                                w_c & jnp.uint32(0xFFFF0000), f32
+                            ).astype(bf16)
+                        )
+                    x_j = jnp.concatenate(lo_parts + hi_parts, axis=1)
                     hs_pair.append(
                         _fp4_qblock_w13(
-                            _unpack_bf16x2(xs_j).astype(bf16),
+                            x_j,
                             W13.at[slots[j]],
                             S["w13s"].at[slots[j]],
                             He,
@@ -2132,8 +2178,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         compute_amax=bool(c.y_quant),
                     )
                     yp_j = _pack_y_tiles(y_tiles, amax_j, c)
-                    for r_i, (r, k) in enumerate(rks[j]):
-                        S["ysend"].at[r][pl.ds(k, 1), :] = yp_j[r_i : r_i + 1]
+                    off_j, cnt_j = offs[j], cnts[j]
+                    for r_i in range(nrows):
+                        p = perm_at(off_j + jnp.minimum(r_i, cnt_j - 1))
+                        r, kk = divmod_nn(p, K) if use_divmod else (p // K, p % K)
+                        S["ysend"].at[r][pl.ds(kk, 1), :] = yp_j[r_i : r_i + 1]
 
         arm(pair_cap(part))
         if c.ex_pair_odd and not use_uniform_issue:
