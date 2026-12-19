@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 
 import jax
 import jax.numpy as jnp
@@ -1788,10 +1789,12 @@ def _request_swa_attention_body(k: KernelCtx, geo, l, j, n_req_live):
     )  # [M, LANE] f32
     q_bf16 = q_128_f32.astype(jnp.bfloat16)
 
-    # Constant power-of-two FP8 Q scale (when c.attn_fp8_qk is set): RMS-normalized q
-    # is strictly bounded by sqrt(hd) * scale_query_by * attn_scale * LOG2E (~7.9 -> *32 < 448),
-    # halving QK MXU cycles with zero per-row amax, vrcp, or q_sc register pressure.
-    use_fp8_q = bool(c.attn_fp8_qk)
+    # Constant power-of-two FP8 Q scale (opt-in via EXP_SWA_FP8_Q=1; default off to match
+    # origin/main's global-only FP8 QK accuracy across the 46 SWA layers).
+    use_fp8_q = bool(
+        c.attn_fp8_qk
+        and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_SWA_FP8_Q", "0")) >= 1
+    )
     if use_fp8_q:
         q_max_bound = math.sqrt(hd) * c.scale_query_by * c.attn_scale * LOG2E
         q_const_sc = float(2.0 ** math.floor(math.log2(448.0 / max(q_max_bound, 1e-6))))
