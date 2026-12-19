@@ -39,6 +39,9 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     compact_buckets,
 )
+from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
+    tp_unstrided_scales,
+)
 from sglang_tpu.megakernels.muse_megakernel.common.trace import (
     _scope,
 )
@@ -134,6 +137,7 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
     blk_owner = k.blk_owner
     c = k.c
     coll = k.coll
+    divmod_nn = k.divmod_nn
     group_lo = k.group_lo
     kind_layers = k.kind_layers
     layer_ex = k.layer_ex
@@ -194,12 +198,13 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
 
     def kind_fns(kind):
         """(issue the first expert DMAs, run the expert loop) for one expert kind."""
+        nslot_fp4 = c.expert_depth + 1
         if kind == "fp4":
-            nslot, W13, W2 = c.expert_depth + 1, S["w13"], S["w2"]
+            nslot, W13, W2 = nslot_fp4, S["w13"], S["w2"]
         else:
-            nslot = (c.expert_depth + 1) // 2
+            nslot = nslot_fp4 // 2
             W13, W2 = S["w13"], S["w2"]
-            if (c.expert_depth + 1) % 2:
+            if nslot_fp4 % 2:
                 # an odd fp4 slot count: fp8 slot pairs leave the last slot out
                 W13 = W13.at[pl.ds(0, 2 * nslot)]
                 W2 = W2.at[pl.ds(0, 2 * nslot)]
@@ -209,48 +214,85 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
         # scale slabs: e4m3 block scales (fp4) or bf16 (fp4 folded, fp8 channel)
         S13 = S["w13s"]
         S2 = S["w2s"]
+        pack = FP4_PACK if kind == "fp4" else 4
+        kw13, kw2 = He // pack, Il // pack
+        unstrided_s = tp_unstrided_scales(c)
+        s13_rows = He // (c.qblock or FP4_GROUP) if kind == "fp4" else 2
+        s2_rows = Il // (c.qblock or FP4_GROUP) if kind == "fp4" else 2
+        tot_fp4_u32 = (
+            (He // FP4_PACK) * (2 * Il)
+            + (Il // FP4_PACK) * He
+            + (s13_rows * (2 * Il) + s2_rows * He) // 2
+        )
+        wait_cols = 512
+        one_sem = bool(
+            kind == "fp4"
+            and c.qblock
+            and tot_fp4_u32 % (8 * wait_cols) == 0
+            and 2 * Il >= wait_cols
+            and tot_fp4_u32 // wait_cols <= nslot_fp4 * (He // FP4_PACK)
+        )
+        parts_spec = (
+            (W13, S["w13_sems"], kw13, 2 * Il, False),
+            (
+                S13,
+                S["w13_sems"] if one_sem else S["w13s_sems"],
+                s13_rows,
+                2 * Il,
+                True,
+            ),
+            (W2, S["w13_sems"] if one_sem else S["w2_sems"], kw2, He, False),
+            (
+                S2,
+                S["w13_sems"] if one_sem else S["w2s_sems"],
+                s2_rows,
+                He,
+                True,
+            ),
+        )
 
-        def copies(i, slot, e=None):
-            e = rget("uniq", i) if e is None else e
-            out = []
-            pack = FP4_PACK if kind == "fp4" else 4
-            kw13, kw2 = He // pack, Il // pack
-            for j, (dst, sem, rows_, cols, is_scale) in enumerate(
-                (
-                    (W13, S["w13_sems"], kw13, 2 * Il, False),
-                    (
-                        S13,
-                        S["w13s_sems"],
-                        He // (c.qblock or FP4_GROUP) if kind == "fp4" else 2,
-                        2 * Il,
-                        True,
-                    ),
-                    (W2, S["w2_sems"], kw2, He, False),
-                    (
-                        S2,
-                        S["w2s_sems"],
-                        Il // (c.qblock or FP4_GROUP) if kind == "fp4" else 2,
-                        He,
-                        True,
-                    ),
+        def slab_copy(refs, off, e, slot, j):
+            dst, sem, rows_, cols, is_scale = parts_spec[j]
+            src = refs[j] if off is None else refs[j].at[off]
+            if not is_scale:
+                src = src.bitcast(jnp.uint32)
+                return pltpu.make_async_copy(
+                    src.at[e, pl.ds(0, rows_), pl.ds(0, cols)],
+                    dst.at[slot, pl.ds(0, rows_), pl.ds(0, cols)],
+                    sem.at[slot],
                 )
-            ):
-                out.append((j, e, dst, sem, rows_, cols, is_scale))
-            return out
+            if unstrided_s and j == 1:
+                if kind == "fp4":
+                    return pltpu.make_async_copy(
+                        src.at[e].reshape(2, 8, cols),
+                        dst.at[slot],
+                        sem.at[slot],
+                    )
+                return pltpu.make_async_copy(
+                    src.at[e, pl.ds(0, rows_), pl.ds(0, cols)],
+                    dst.at[slot, 0, pl.ds(0, rows_), pl.ds(0, cols)],
+                    sem.at[slot],
+                )
+            if unstrided_s and j == 3:
+                return pltpu.make_async_copy(
+                    src.at[e].bitcast(jnp.uint32),
+                    dst.at[slot],
+                    sem.at[slot],
+                )
+            return pltpu.make_async_copy(
+                src.at[e, pl.ds(0, rows_), pl.ds(0, cols)],
+                dst.at[slot, pl.ds(0, rows_), pl.ds(0, cols)],
+                sem.at[slot],
+            )
 
         def expert_dmas(refs, i, slot, e=None, off=None):
             """The four slab DMAs of distinct expert ``i`` into ``slot``, from one layer's refs
 
             (``off``: the layer's index in stacked refs).
             """
-            for j, e, dst, sem, rows_, cols, is_scale in copies(i, slot, e):
-                src = refs[j] if off is None else refs[j].at[off]
-                src = src if is_scale else src.bitcast(jnp.uint32)
-                pltpu.make_async_copy(
-                    src.at[e, pl.ds(0, rows_), pl.ds(0, cols)],
-                    dst.at[slot, pl.ds(0, rows_), pl.ds(0, cols)],
-                    sem.at[slot],
-                ).start()
+            e = rget("uniq", i) if e is None else e
+            for j in range(4):
+                slab_copy(refs, off, e, slot, j).start()
 
         for_layer = functools.partial(
             for_layer_experts, l, kind, layer_ex, kind_layers, group_lo
@@ -262,52 +304,57 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
             for_layer(lambda refs, off: expert_dmas(refs, i, slot, e, off))
 
         def wait_expert(slot, parts=(0, 1, 2, 3)):
-            pack = FP4_PACK if kind == "fp4" else 4
-            kw13, kw2 = He // pack, Il // pack
+            if one_sem:
+                if 0 not in parts:
+                    return
+                wref = (
+                    S["w13"]
+                    .reshape(nslot_fp4 * (He // FP4_PACK), 2 * Il)
+                    .at[pl.ds(0, tot_fp4_u32 // wait_cols), pl.ds(0, wait_cols)]
+                )
+                pltpu.make_async_copy(wref, wref, S["w13_sems"].at[slot]).wait()
+                return
             tl = l if isinstance(l, int) else kind_layers[kind][0]
             trefs, toff = layer_ex[tl]
-            tmpl = [r if toff is None else r.at[toff] for r in trefs]
-            for dst, sem, rows_, cols, j in (
-                (W13, S["w13_sems"], kw13, 2 * Il, 0),
-                (
-                    S13,
-                    S["w13s_sems"],
-                    He // (c.qblock or FP4_GROUP) if kind == "fp4" else 2,
-                    2 * Il,
-                    1,
-                ),
-                (W2, S["w2_sems"], kw2, He, 2),
-                (
-                    S2,
-                    S["w2s_sems"],
-                    Il // (c.qblock or FP4_GROUP) if kind == "fp4" else 2,
-                    He,
-                    3,
-                ),
-            ):
-                if j not in parts:
-                    continue
-                src = tmpl[j] if j in (1, 3) else tmpl[j].bitcast(jnp.uint32)
-                pltpu.make_async_copy(
-                    src.at[0, pl.ds(0, rows_), pl.ds(0, cols)],
-                    dst.at[slot, pl.ds(0, rows_), pl.ds(0, cols)],
-                    sem.at[slot],
-                ).wait()
+            for j in parts:
+                slab_copy(trefs, toff, 0, slot, j).wait()
 
-        def issue_experts(lo, hi):
+        def _slot_mod(x):
+            if nslot & (nslot - 1) == 0:
+                return jnp.bitwise_and(x, nslot - 1)
+            return x % nslot
+
+        def _slot_inc(sl, step=1):
+            nxt_sl = sl + step
+            return jnp.where(nxt_sl >= nslot, nxt_sl - nslot, nxt_sl)
+
+        def issue_experts(lo, hi, slot0=None):
             """Distinct experts [lo, hi) in one walk; the leaf is a small loop (code size:
 
             one set of descriptors per leaf).
             """
+            s0 = _slot_mod(lo) if slot0 is None else slot0
 
             def leaf(refs, off):
-                def one(t, carry):
-                    expert_dmas(refs, t, t % nslot, off=off)
-                    return carry
+                def one(t, sl):
+                    expert_dmas(refs, t, sl, off=off)
+                    return _slot_inc(sl, 1)
 
-                jax.lax.fori_loop(lo, hi, one, 0)
+                jax.lax.fori_loop(lo, hi, one, s0)
 
             for_layer(leaf)
+
+        def s13_fp8_row(slot):
+            if unstrided_s:
+                return S13[slot, 0, 0:1, pl.ds(0, 2 * Il)].astype(jnp.float32)
+            return S13[slot, 0:1, pl.ds(0, 2 * Il)].astype(jnp.float32)
+
+        def s2_fp8_row(slot):
+            if unstrided_s:
+                return jax.lax.bitcast_convert_type(
+                    S2[slot, 0:1, :] << jnp.uint32(16), jnp.float32
+                )
+            return S2[slot, 0:1, :].astype(jnp.float32)
 
         # pairs: even iterations issue two experts per layer walk (prefetch 1-2 deep, 2-3
         # right after the issue): half the walks
@@ -322,33 +369,38 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
             )
 
         def do_prologue():
-            issue_experts(0, jnp.minimum(pdepth, n_u))
+            issue_experts(0, jnp.minimum(pdepth, n_u), slot0=jnp.int32(0))
 
         # only the split expert loop has one group per owner block
         group_end_send = bool(
             c.y_send_group_end and y_block and c.split_rows and kind == "fp4"
         )
 
-        def ebody(i, carry, part=None):
-            slot = i % nslot
+        def ebody(i, carry, part=None, slot=None):
+            sl = _slot_mod(i) if slot is None else slot
 
             if pairs:
-                pl.when((i % 2 == 0) & (i + pdepth < n_u))(
-                    lambda: issue_experts(i + pdepth, jnp.minimum(i + pdepth + 2, n_u))
+                s_iss = _slot_inc(sl, pdepth)
+                pl.when((jnp.bitwise_and(i, 1) == 0) & (i + pdepth < n_u))(
+                    lambda: issue_experts(
+                        i + pdepth, jnp.minimum(i + pdepth + 2, n_u), slot0=s_iss
+                    )
                 )
             else:
 
                 @pl.when(i + depth < n_u)
                 def _():
-                    start_expert(i + depth, (i + depth) % nslot)
+                    start_expert(i + depth, _slot_inc(sl, depth))
 
             # split: the w2 slabs land behind w13 (FIFO), so bd_w13 starts before they do
             with _scope("ex_wait"):
-                wait_expert(slot, (0, 1))
+                wait_expert(sl, (0, 1, 2, 3) if one_sem else (0, 1))
 
             def w2_wait():
+                if one_sem:
+                    return
                 with _scope("ex_wait"):
-                    wait_expert(slot, (2, 3))
+                    wait_expert(sl, (2, 3))
 
             # QBLOCK fp4 arms wait for w2 up front (a mid-arm DMA wait is a scheduling
             # barrier that drains the MXU) and run _fp4_qblock_ffn
@@ -358,10 +410,10 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                 ffn = _nocomp_ffn if c.ex_nocomp else _fp4_qblock_ffn
                 return ffn(
                     xc,
-                    W13.at[slot],
-                    S["w13s"].at[slot],
-                    W2.at[slot],
-                    S["w2s"].at[slot],
+                    W13.at[sl],
+                    S["w13s"].at[sl],
+                    W2.at[sl],
+                    S["w2s"].at[sl],
                     He,
                     Il,
                     c.qblock,
@@ -370,13 +422,14 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
             e = rget("uniq", i)
 
             def gather_x_base(ps_):
+                rows_ = [divmod_nn(p, K)[0] for p in ps_]
                 if c.xfull_packed:
                     packed = jnp.concatenate(
-                        [S["xfull"][pl.ds(p // K, 1), :] for p in ps_], axis=0
+                        [S["xfull"][pl.ds(r, 1), :] for r in rows_], axis=0
                     )
                     return _unpack_bf16x2(packed).astype(jnp.bfloat16)
                 return jnp.concatenate(
-                    [S["xfull"][pl.ds(p // K, 1), :] for p in ps_], axis=0
+                    [S["xfull"][pl.ds(r, 1), :] for r in rows_], axis=0
                 ).astype(jnp.bfloat16)
 
             def full_expert():
@@ -402,8 +455,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     if kind == "fp4":
                         gu = _fp4_dot(
                             xc,
-                            W13.at[slot],
-                            S["w13s"].at[slot],
+                            W13.at[sl],
+                            S["w13s"].at[sl],
                             He,
                             2 * Il,
                             cw13,
@@ -415,8 +468,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     else:
                         gu = _fp8_dot(
                             xc,
-                            W13.at[slot],
-                            S13[slot, 0:1, pl.ds(0, 2 * Il)].astype(jnp.float32),
+                            W13.at[sl],
+                            s13_fp8_row(sl),
                             He,
                             2 * Il,
                             c.fp4_chunk_words,
@@ -428,8 +481,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     if kind == "fp4":
                         y = _fp4_dot(
                             h,
-                            W2.at[slot],
-                            S["w2s"].at[slot],
+                            W2.at[sl],
+                            S["w2s"].at[sl],
                             Il,
                             He,
                             min(Il // FP4_PACK, 64 if c.ex_opt else 16),
@@ -441,8 +494,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     else:
                         y = _fp8_dot(
                             h,
-                            W2.at[slot],
-                            S2[slot, 0:1, :].astype(jnp.float32),
+                            W2.at[sl],
+                            s2_fp8_row(sl),
                             Il,
                             He,
                             min(Il // 4, 128 if c.ex_opt else 32),
@@ -451,7 +504,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     yp = _pack_y(y, c)
                 with _scope("ex_scatter"):
                     for j, p in enumerate(ps_):
-                        S["ysend"].at[p // K][pl.ds(p % K, 1), :] = yp[j : j + 1]
+                        r, k = divmod_nn(p, K)
+                        S["ysend"].at[r][pl.ds(k, 1), :] = yp[j : j + 1]
 
             def full_expert_():
                 if q_ffn:
@@ -466,8 +520,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     if kind == "fp4":
                         gu = _fp4_dot(
                             x_full,
-                            W13.at[slot],
-                            S["w13s"].at[slot],
+                            W13.at[sl],
+                            S["w13s"].at[sl],
                             He,
                             2 * Il,
                             cw13,
@@ -479,8 +533,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     else:
                         gu = _fp8_dot(
                             x_full,
-                            W13.at[slot],
-                            S13[slot, 0:1, pl.ds(0, 2 * Il)].astype(jnp.float32),
+                            W13.at[sl],
+                            s13_fp8_row(sl),
                             He,
                             2 * Il,
                             c.fp4_chunk_words,
@@ -492,8 +546,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     if kind == "fp4":
                         y = _fp4_dot(
                             h,
-                            W2.at[slot],
-                            S["w2s"].at[slot],
+                            W2.at[sl],
+                            S["w2s"].at[sl],
                             Il,
                             He,
                             min(Il // FP4_PACK, 64 if c.ex_opt else 16),
@@ -505,8 +559,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     else:
                         y = _fp8_dot(
                             h,
-                            W2.at[slot],
-                            S2[slot, 0:1, :].astype(jnp.float32),
+                            W2.at[sl],
+                            s2_fp8_row(sl),
                             Il,
                             He,
                             min(Il // 4, 128 if c.ex_opt else 32),
@@ -535,8 +589,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     with _scope("bd_w13"):
                         gu = _fp4_blockdiag_dot(
                             xc,
-                            W13.at[slot],
-                            S["w13s"].at[slot],
+                            W13.at[sl],
+                            S["w13s"].at[sl],
                             He,
                             2 * Il,
                             bd_kc,
@@ -551,8 +605,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     with _scope("bd_w2"):
                         yc = _fp4_blockdiag_dot(
                             h,
-                            W2.at[slot],
-                            S["w2s"].at[slot],
+                            W2.at[sl],
+                            S["w2s"].at[sl],
                             Il,
                             He,
                             bd_kc,
@@ -566,7 +620,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     # a padded row repeats the last pair's row, so its write repeats that
                     # pair's identical write: no branch per row
                     for j, p in enumerate(ps_):
-                        S["ysend"].at[p // K][pl.ds(p % K, 1), :] = yp[j : j + 1]
+                        r, k = divmod_nn(p, K)
+                        S["ysend"].at[r][pl.ds(k, 1), :] = yp[j : j + 1]
 
             def bd_chunks():
                 bd_kc = c.blockdiag_kc
@@ -586,8 +641,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                         with _scope("bd_w13"):
                             gu = _fp4_blockdiag_dot(
                                 xc,
-                                W13.at[slot],
-                                S["w13s"].at[slot],
+                                W13.at[sl],
+                                S["w13s"].at[sl],
                                 He,
                                 2 * Il,
                                 bd_kc,
@@ -602,8 +657,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                         with _scope("bd_w2"):
                             yc = _fp4_blockdiag_dot(
                                 h,
-                                W2.at[slot],
-                                S["w2s"].at[slot],
+                                W2.at[sl],
+                                S["w2s"].at[sl],
                                 Il,
                                 He,
                                 bd_kc,
@@ -615,7 +670,8 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                             yp = _pack_y(yc, c)
                     with _scope("ex_scatter"):
                         for j, p in enumerate(ps_):
-                            S["ysend"].at[p // K][pl.ds(p % K, 1), :] = yp[j : j + 1]
+                            r, k = divmod_nn(p, K)
+                            S["ysend"].at[r][pl.ds(k, 1), :] = yp[j : j + 1]
                     return carry_
 
                 jax.lax.fori_loop(0, (cnt + 7) // 8, bd_step, 0)
@@ -678,6 +734,24 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                     )
 
                 pick(arms)
+            elif kind == "fp8" and c.ex_opt and c.vec_route and R >= 16:
+                cnt = rget("ex_cnt", i)
+                if R <= 16:
+                    jax.lax.cond(
+                        cnt <= 8,
+                        functools.partial(busy_bucket, 8),
+                        full_expert,
+                    )
+                else:
+                    jax.lax.cond(
+                        cnt <= 8,
+                        functools.partial(busy_bucket, 8),
+                        lambda: jax.lax.cond(
+                            cnt <= 16,
+                            functools.partial(busy_bucket, 16),
+                            full_expert,
+                        ),
+                    )
             else:
                 full_expert()
             return y_progress(i, 1, carry)
@@ -710,27 +784,34 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
         def pair_cap(part):
             return c.split_rows if part == "few" else compact_buckets(c)[-1]
 
-        def pair_body(i, carry, part):
+        def pair_body(i, carry, part, slot=None):
             """Experts i and i + 1 in one arm; i is even, so its paired DMA issue (experts
             i + pdepth and i + pdepth + 1) overwrites neither slot."""
+            sl0 = _slot_mod(i) if slot is None else slot
+            sl1 = _slot_inc(sl0, 1)
+            s_iss = _slot_inc(sl0, pdepth)
             pl.when(i + pdepth < n_u)(
-                lambda: issue_experts(i + pdepth, jnp.minimum(i + pdepth + 2, n_u))
+                lambda: issue_experts(
+                    i + pdepth, jnp.minimum(i + pdepth + 2, n_u), slot0=s_iss
+                )
             )
             with _scope("ex_wait"):
-                wait_expert(i % nslot)
-                wait_expert((i + 1) % nslot)
+                wait_expert(sl0)
+                wait_expert(sl1)
             offs = [rget("ex_off", i + j) for j in range(2)]
             cnts = [rget("ex_cnt", i + j) for j in range(2)]
+            slots = (sl0, sl1)
 
             def arm(nrows):
                 with _scope(f"ex_p{nrows}"):
                     for j in range(2):
-                        slot_j = (i + j) % nslot
+                        slot_j = slots[j]
                         ps_ = [
                             rget("perm", offs[j] + jnp.minimum(r, cnts[j] - 1))
                             for r in range(nrows)
                         ]
-                        xc = gather_x_pair(ps_)
+                        rk = [divmod_nn(p, K) for p in ps_]
+                        xc = gather_x_pair(rk)
                         ffn = _nocomp_ffn if c.ex_nocomp else _fp4_qblock_ffn
                         y = ffn(
                             xc,
@@ -743,61 +824,89 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                             c.qblock,
                         )
                         yp = _pack_y(y, c)
-                        for r, p in enumerate(ps_):
-                            S["ysend"].at[p // K][pl.ds(p % K, 1), :] = yp[r : r + 1]
+                        for r_i, (row_, k_) in enumerate(rk):
+                            S["ysend"].at[row_][pl.ds(k_, 1), :] = yp[r_i : r_i + 1]
 
             arm(pair_cap(part))
             return y_progress(i, 2, carry)
 
-        def gather_x_pair(ps_):
+        def gather_x_pair(rk):
             if c.xfull_packed:
                 packed = jnp.concatenate(
-                    [S["xfull"][pl.ds(p // K, 1), :] for p in ps_], axis=0
+                    [S["xfull"][pl.ds(r, 1), :] for r, _ in rk], axis=0
                 )
                 return _unpack_bf16x2(packed).astype(jnp.bfloat16)
             return jnp.concatenate(
-                [S["xfull"][pl.ds(p // K, 1), :] for p in ps_], axis=0
+                [S["xfull"][pl.ds(r, 1), :] for r, _ in rk], axis=0
             ).astype(jnp.bfloat16)
+
+        def _run_ebody_range(lo, hi, carry, part):
+            if nslot & (nslot - 1) == 0:
+                return jax.lax.fori_loop(
+                    lo, hi, functools.partial(ebody, part=part), carry
+                )
+
+            def step(i, st):
+                cr, sl = st
+                cr = ebody(i, cr, part=part, slot=sl)
+                return cr, _slot_inc(sl, 1)
+
+            return jax.lax.fori_loop(lo, hi, step, (carry, _slot_mod(lo)))[0]
 
         def static_pairs(lo, hi, carry):
             """Few-row experts [lo, hi): an odd lo runs alone first (pairs start even),
             then pairs, then a last odd expert."""
-            head = lo % 2
+            head = jnp.bitwise_and(lo, 1)
             p0 = jnp.minimum(lo + head, hi)
-            carry = jax.lax.fori_loop(
-                lo, p0, functools.partial(ebody, part="few"), carry
-            )
-            n_p = (hi - p0) // 2
-            carry = jax.lax.fori_loop(
-                0, n_p, lambda t, cr: pair_body(p0 + 2 * t, cr, "few"), carry
-            )
+            carry = _run_ebody_range(lo, p0, carry, "few")
+            n_p = jax.lax.shift_right_logical(hi - p0, 1)
+            if nslot & (nslot - 1) == 0:
+                carry = jax.lax.fori_loop(
+                    0, n_p, lambda t, cr: pair_body(p0 + 2 * t, cr, "few"), carry
+                )
+                return _run_ebody_range(p0 + 2 * n_p, hi, carry, "few")
+
+            def pstep(t, st):
+                cr, sl = st
+                cr = pair_body(p0 + 2 * t, cr, "few", slot=sl)
+                return cr, _slot_inc(sl, 2)
+
+            carry, sl_end = jax.lax.fori_loop(0, n_p, pstep, (carry, _slot_mod(p0)))
+            tail_lo = p0 + 2 * n_p
             return jax.lax.fori_loop(
-                p0 + 2 * n_p, hi, functools.partial(ebody, part="few"), carry
-            )
+                tail_lo,
+                hi,
+                lambda i, st: (
+                    ebody(i, st[0], part="few", slot=st[1]),
+                    _slot_inc(st[1], 1),
+                ),
+                (carry, sl_end),
+            )[0]
 
         def expert_run(lo, hi, carry, part=None):
             if not use_pair or part == "many":
-                return jax.lax.fori_loop(
-                    lo, hi, functools.partial(ebody, part=part), carry
-                )
+                return _run_ebody_range(lo, hi, carry, part)
             if part == "few":
                 return static_pairs(lo, hi, carry)
             # unsplit loop: pair two adjacent experts when both fit the compact bucket
             cap = pair_cap(part)
 
             def body(st):
-                i, cr = st
-                two = (i % 2 == 0) & (i + 1 < hi)
+                i, cr, sl = st
+                two = (jnp.bitwise_and(i, 1) == 0) & (i + 1 < hi)
                 nxt_cnt = rget("ex_cnt", jnp.minimum(i + 1, hi - 1))
                 two = two & (jnp.maximum(rget("ex_cnt", i), nxt_cnt) <= cap)
                 cr = jax.lax.cond(
                     two,
-                    lambda: pair_body(i, cr, part),
-                    lambda: ebody(i, cr, part=part),
+                    lambda: pair_body(i, cr, part, slot=sl),
+                    lambda: ebody(i, cr, part=part, slot=sl),
                 )
-                return i + 1 + two.astype(jnp.int32), cr
+                step = jnp.int32(1) + two.astype(jnp.int32)
+                return i + step, cr, _slot_inc(sl, step)
 
-            return jax.lax.while_loop(lambda st: st[0] < hi, body, (lo, carry))[1]
+            return jax.lax.while_loop(
+                lambda st: st[0] < hi, body, (lo, carry, _slot_mod(lo))
+            )[1]
 
         def do_loop():
             with _scope("experts"):

@@ -922,11 +922,23 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         NBR = route_blocks(c)
         k.NBR = NBR
 
+        def divmod_nn(i, d):
+            """(i // d, i % d) for i >= 0: shift and mask when d is a power of two (signed //
+            and % lower to ~10 scalar ops each)."""
+            if d & (d - 1):
+                return i // d, i % d
+            return jax.lax.shift_right_logical(i, d.bit_length() - 1), jnp.bitwise_and(
+                i, d - 1
+            )
+
+        k.divmod_nn = divmod_nn
+
         def route_get(field, i):
             """vec_route table entry (0 expert, 1 count, 2 offset, 3 pair, 5 y-block end, 6 blk_mid)."""
             if field in (5, 6):
                 return S["route_s"][4 * NBR + 1 + (field == 6), i]
-            return S["route_s"][field * NBR + i // LANE, i % LANE]
+            hi, lo = divmod_nn(i, LANE)
+            return S["route_s"][field * NBR + hi, lo]
 
         def rget(name, i):
             if not c.vec_route:
@@ -944,17 +956,6 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             )
 
         k.rget = rget
-
-        def divmod_nn(i, d):
-            """(i // d, i % d) for i >= 0: shift and mask when d is a power of two (signed //
-            and % lower to ~10 scalar ops each)."""
-            if d & (d - 1):
-                return i // d, i % d
-            return jax.lax.shift_right_logical(i, d.bit_length() - 1), jnp.bitwise_and(
-                i, d - 1
-            )
-
-        k.divmod_nn = divmod_nn
 
         def unique_experts_vec(ids_list):
             P = R * K

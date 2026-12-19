@@ -441,6 +441,23 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     return items
 
 
+def tp_unstrided_scales(c: MKConfig) -> bool:
+    """Whether TP QBLOCK scale VMEM buffers match HBM tiling for 1D contiguous DMAs.
+
+    In HBM, QBLOCK fp4 w13 scales are bf16[16, 1024] tiled T(8,128)(2,1) and w2 scales
+    (fp4 and fp8) are bf16[2, 4096] tiled T(2,128)(2,1). Allocating w13s as
+    bf16[nslot, 2, 8, 2*Il] (T(8,128)(2,1)) and w2s as u32[nslot, 1, He] (bitcast of
+    T(2,128)(2,1)) eliminates both S13's 2D strided dma.general relayout and S2's
+    strided 16->128 scatter while cutting w2s VMEM 8x (128 KiB -> 16 KiB per slot).
+    """
+    return bool(
+        c.qblock
+        and not c.dense_skip
+        and c.expert_hidden // c.qblock == 16
+        and c.inter_local // c.qblock == 2
+    )
+
+
 def _scratch_plan_base(cfg: MKConfig):
     c = cfg
     R, K, H = c.rows, c.top_k, c.hidden
@@ -456,8 +473,9 @@ def _scratch_plan_base(cfg: MKConfig):
     w2_words = Il // FP4_PACK
     cpt = c.chunk_pages * c.page_size
     sdt = jnp.bfloat16
-    # tile_loops QBLOCK slots hold the K / qblock scale rows the dots read
-    slim = bool(c.qblock and c.tile_loops)
+    # QBLOCK slots hold only the K / qblock scale rows the dots read (fp8 uses 2 rows).
+    slim = bool(c.qblock)
+    unstrided_s = tp_unstrided_scales(c)
     s13_rows = max(He // c.qblock, 16) if slim else He // FP4_GROUP
     s2_rows = max(Il // c.qblock, 16) if slim else max(Il // FP4_GROUP, 16)
     items = [
@@ -467,9 +485,19 @@ def _scratch_plan_base(cfg: MKConfig):
         ),  # dense weight stream
         ("ring_sems", pltpu.SemaphoreType.DMA((c.ring_slots,))),
         ("w13", pltpu.VMEM((nslot, w13_words, 2 * Il), jnp.uint32)),
-        ("w13s", pltpu.VMEM((nslot, s13_rows, 2 * Il), sdt)),
+        (
+            "w13s",
+            pltpu.VMEM((nslot, 2, 8, 2 * Il), sdt)
+            if unstrided_s
+            else pltpu.VMEM((nslot, s13_rows, 2 * Il), sdt),
+        ),
         ("w2", pltpu.VMEM((nslot, w2_words, He), jnp.uint32)),
-        ("w2s", pltpu.VMEM((nslot, s2_rows, He), sdt)),
+        (
+            "w2s",
+            pltpu.VMEM((nslot, 1, He), jnp.uint32)
+            if unstrided_s
+            else pltpu.VMEM((nslot, s2_rows, He), sdt),
+        ),
         ("w13_sems", pltpu.SemaphoreType.DMA((nslot,))),
         ("w13s_sems", pltpu.SemaphoreType.DMA((nslot,))),
         ("w2_sems", pltpu.SemaphoreType.DMA((nslot,))),
