@@ -395,6 +395,7 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
         reporter.current_scheduler_metrics_enabled = True
         reporter.is_stats_logging_rank = False
         reporter.enable_mfu_metrics = False
+        reporter.enable_metrics = False
         reporter.scheduler_status_logger = None
         reporter.forward_ct_decode = 0
         reporter.decode_log_interval = 1

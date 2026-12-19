@@ -34,6 +34,7 @@ from sglang.srt.observability.metrics_collector import (
 )
 from sglang.srt.observability.scheduler_stage_metrics import (
     SchedulerStageMetricsRecorder,
+    format_stage_wall_ns_per_iteration,
 )
 from sglang.srt.runtime_context import (
     exports_expert_balancedness_to_prometheus,
@@ -342,6 +343,9 @@ class SchedulerMetricsReporter:
             self.forward_pass_device_timer = DeviceTimer(
                 reporter=_wrap_execution_reporter,
             )
+        # Per-stage wall time between decode logs, for the decode log line.
+        self._stage_log_window_ns: dict[str, int] = defaultdict(int)
+        self._stage_log_window_iterations = 0
         self.scheduler_stage_metrics = SchedulerStageMetricsRecorder(
             enabled=self.enable_metrics,
             query_forward_active=(
@@ -1062,6 +1066,8 @@ class SchedulerMetricsReporter:
             # Poll completed forward events before formatting, without synchronizing.
             self.forward_pass_device_timer._report()
             msg += ", " + self.forward_occupancy_log_string()
+        if self.enable_metrics:
+            msg += ", " + self.scheduler_stage_log_string()
 
         if self.is_stats_logging_rank:
             logger.info(msg)
@@ -1429,6 +1435,7 @@ class SchedulerMetricsReporter:
             self.forward_pass_device_timer._report()
             self._forward_occupancy_log_window.reset(event_ns)
 
+        leaving_idle = accounting.is_idle and not is_idle
         idle_ns_before = accounting.accumulate_idle_ns
         accounting.sample(event_ns, is_idle)
         # Reporting and stage drains stay at now, after any completed receive span.
@@ -1437,6 +1444,13 @@ class SchedulerMetricsReporter:
             self._forward_occupancy_log_window.idle_ns += (
                 accounting.accumulate_idle_ns - idle_ns_before
             )
+        if self.enable_metrics and leaving_idle:
+            # Start the decode-log window at the first active iteration after
+            # an idle span (e.g. an RL engine waiting for the trainer), so the
+            # first log of a burst covers the burst only. Prometheus keeps the
+            # idle span's stage time.
+            self._drain_scheduler_stages(now_wall_ns)
+            self._reset_stage_log_window(iterations=1)
         if not self.enable_metrics or (
             not clock_reset and not accounting.should_record(now_wall_ns)
         ):
@@ -1455,13 +1469,48 @@ class SchedulerMetricsReporter:
         self.metrics_collector.increment_scheduler_process_cpu_seconds(
             elapsed_process_cpu_ns / 1e9
         )
+        self._drain_scheduler_stages(now_wall_ns)
+        accounting.reset(now_wall_ns, now_process_cpu_ns, is_idle)
+
+    def _drain_scheduler_stages(self, now_wall_ns: int) -> None:
+        """Move the recorder's stage totals to Prometheus and the decode log window."""
         for (stage, overlap), elapsed_wall_ns in self.scheduler_stage_metrics.drain(
             now_wall_ns
         ).items():
             self.metrics_collector.increment_scheduler_stage_seconds(
                 stage=stage, seconds=elapsed_wall_ns / 1e9, forward_overlap=overlap
             )
-        accounting.reset(now_wall_ns, now_process_cpu_ns, is_idle)
+            self._stage_log_window_ns[stage] += elapsed_wall_ns
+
+    def increment_scheduler_iterations(self) -> None:
+        self.metrics_collector.increment_scheduler_iterations()
+        self._stage_log_window_iterations += 1
+
+    def _reset_stage_log_window(self, iterations: int = 0) -> None:
+        self._stage_log_window_ns = defaultdict(int)
+        self._stage_log_window_iterations = iterations
+        self.scheduler_stage_metrics.take_idle_entries()
+
+    def scheduler_stage_log_string(self) -> str:
+        """Stage time per busy scheduler iteration since the window start, then
+        start a new window.
+
+        The window starts at the previous decode log, or at the first active
+        iteration after the scheduler was idle, whichever is later. Busy time
+        is the sum of every stage except idle, over the iterations that ran a
+        batch; idle iterations inside the window (no batch while requests are
+        queued) are shown apart. Steady decode gives one iteration per decode
+        batch, so the means are per decode step; prefill iterations in the
+        window are averaged in. Under PP an iteration is one microbatch, under
+        speculative decoding one draft+verify round."""
+        self._drain_scheduler_stages(time.monotonic_ns())
+        fragment = format_stage_wall_ns_per_iteration(
+            self._stage_log_window_ns,
+            self._stage_log_window_iterations,
+            self.scheduler_stage_metrics.take_idle_entries(),
+        )
+        self._reset_stage_log_window()
+        return fragment
 
     def _reset_device_timer_window(self):
         """Exclude idle time and invalidate the last forward-occupancy sample."""
