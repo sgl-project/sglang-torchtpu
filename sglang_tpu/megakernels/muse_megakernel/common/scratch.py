@@ -607,11 +607,7 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
             ("coll_ssems", pltpu.SemaphoreType.DMA((n_coll_sems,))),
             ("coll_rsems", pltpu.SemaphoreType.DMA((n_coll_sems,))),
         ]
-        if tp > 1 and (
-            c.rows >= 64
-            or c.rows_per_req >= 8
-            or (c.pair_ag >= 1 and c.pair_ag_relay >= 1)
-        ):
+        if tp > 1 and c.rows >= 64:
             items += [("u_rsems", pltpu.SemaphoreType.DMA((tp,)))]
         if tp > 1 and vy >= 2 and Rc >= 32 and Rc % 8 == 0:
             # 2-row (72 KiB) y_rs stripes for Rc == 32, scaling to 4 / 8 rows on larger Rc

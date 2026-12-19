@@ -29,6 +29,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_qblock_ffn_staged,
     _fp4_qblock_w2_tiles,
     _fp4_qblock_w13,
+    _fp4_qblock_w13_packed,
     _fp8_dot,
     _nocomp_ffn,
     _qblock_scale_pair,
@@ -750,7 +751,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         S["wsel_v"][rows, pl.ds(0, K)] = wsel
 
     with _scope("topk"):
-        if c.topk_xpose and R >= 64:
+        if c.topk_xpose and R >= 32:
             loop_tk = bool(R == LANE and k.q >= 8)
             if R <= LANE:
                 ids_f, wsel_f = _topk_xpose(
@@ -2122,11 +2123,12 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         )
                     return
                 # Interleaved A.w13 -> B.w13 -> A.w2+pack -> B.w2+pack:
-                # unpack x in 512-word strips directly to bf16 (peak ~20 vregs vs 64 for
-                # full f32 unpack) and defer (r, k) decode to scatter (no 32-scalar rks
-                # live across both w13+w2).
+                # for nrows <= 8 and Il == 512, stream K-outer 512-col gate/up dots
+                # directly from packed u32 xfull strips (zero [nrows, He] live tensor,
+                # half the MXU LHS preps) and defer (r, k) decode to scatter.
                 half_w = He // 2
                 u_step_p = min(half_w, 512)
+                use_w13_packed = nrows <= 8 and He % (4 * c.qblock) == 0 and Il == 512
                 hs_pair = []
                 for j in range(2):
                     off_j, cnt_j = offs[j], cnts[j]
@@ -2138,35 +2140,60 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         )
                         for r in range(nrows)
                     ]
-                    lo_parts = []
-                    hi_parts = []
-                    for c0 in range(0, half_w, u_step_p):
-                        w_c = jnp.concatenate(
-                            [
-                                S["xfull"][pl.ds(r, 1), pl.ds(c0, u_step_p)]
-                                for r in rs_j
-                            ],
-                            axis=0,
+                    if use_w13_packed:
+
+                        def _gather_u32(u0, width, rs_=rs_j):
+                            return jnp.concatenate(
+                                [
+                                    S["xfull"][pl.ds(r, 1), pl.ds(u0, width)]
+                                    for r in rs_
+                                ],
+                                axis=0,
+                            )
+
+                        hs_pair.append(
+                            _fp4_qblock_w13_packed(
+                                _gather_u32,
+                                W13.at[slots[j]],
+                                S["w13s"].at[slots[j]],
+                                He,
+                                Il,
+                                c.qblock,
+                                nrows,
+                            )
                         )
-                        lo_parts.append(
-                            jax.lax.bitcast_convert_type(w_c << 16, f32).astype(bf16)
+                    else:
+                        lo_parts = []
+                        hi_parts = []
+                        for c0 in range(0, half_w, u_step_p):
+                            w_c = jnp.concatenate(
+                                [
+                                    S["xfull"][pl.ds(r, 1), pl.ds(c0, u_step_p)]
+                                    for r in rs_j
+                                ],
+                                axis=0,
+                            )
+                            lo_parts.append(
+                                jax.lax.bitcast_convert_type(w_c << 16, f32).astype(
+                                    bf16
+                                )
+                            )
+                            hi_parts.append(
+                                jax.lax.bitcast_convert_type(
+                                    w_c & jnp.uint32(0xFFFF0000), f32
+                                ).astype(bf16)
+                            )
+                        x_j = jnp.concatenate(lo_parts + hi_parts, axis=1)
+                        hs_pair.append(
+                            _fp4_qblock_w13(
+                                x_j,
+                                W13.at[slots[j]],
+                                S["w13s"].at[slots[j]],
+                                He,
+                                Il,
+                                c.qblock,
+                            )
                         )
-                        hi_parts.append(
-                            jax.lax.bitcast_convert_type(
-                                w_c & jnp.uint32(0xFFFF0000), f32
-                            ).astype(bf16)
-                        )
-                    x_j = jnp.concatenate(lo_parts + hi_parts, axis=1)
-                    hs_pair.append(
-                        _fp4_qblock_w13(
-                            x_j,
-                            W13.at[slots[j]],
-                            S["w13s"].at[slots[j]],
-                            He,
-                            Il,
-                            c.qblock,
-                        )
-                    )
                 for j in range(2):
                     y_tiles, amax_j = _fp4_qblock_w2_tiles(
                         hs_pair[j],
@@ -3370,7 +3397,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             f_slot = (
                 me if (coll.can_pair_fold if f_fold else coll.pair_ag >= 1) else tp_rank
             )
-            if c.combine_loop and (R > 64 or (R == 64 and coll_fp8_mode() >= 1)):
+            if c.combine_loop and (R > 64 or (R >= 32 and coll_fp8_mode() >= 1)):
 
                 def _tile(rs, t):
                     packed = _pack_hl(

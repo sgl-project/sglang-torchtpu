@@ -97,9 +97,9 @@ _ATTN_STREAMS = {"fused": 4, "sal": 4, "sal_fp8": 8}
 # fused: a 16-chunk ring (4 MiB); a deeper one costs dense-ring slots
 _FUSED_KV_GROUP = 8
 # Larger steps run the row-tiled program: the base program keeps the residual stream, the
-# collective pads and the expert outputs in VMEM, so its scratch grows with rows (at 128 rows
-# no ring fits the budget).
-BASE_STEP_MAX_ROWS = 32
+# collective pads and the expert outputs in VMEM, so its scratch grows with rows (at 32 rows
+# the untiled path spills more and misses tiled INT8 collectives + zero-spill folds).
+BASE_STEP_MAX_ROWS = 24
 # Row-tiled steps: rows per pass, and the padding unit of their rows.
 _ROW_TILE = 16
 

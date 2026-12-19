@@ -90,8 +90,8 @@ def _config(mk, q, n_req, **pool):
 class TestMuseMegakernelConfig(CustomTestCase):
     def test_served_shapes_fit_the_scratch_budget(self):
         # (rows per request, requests): decode and DFlash verify blocks up to the
-        # 32-row cap; 8 rows of 4 is the shape whose Mosaic temporaries set the budget.
-        for q, n_req in ((1, 1), (1, 8), (8, 1), (8, 2), (4, 8), (8, 4)):
+        # 24-row untiled cap; 32-row steps ((4, 8), (8, 4)) promote to row-tiled.
+        for q, n_req in ((1, 1), (1, 8), (8, 1), (8, 2), (4, 6), (8, 3)):
             for flags, pool in (
                 ({}, {}),
                 ({"kv_packed": False}, {}),
@@ -129,9 +129,9 @@ class TestMuseMegakernelConfig(CustomTestCase):
             self.assertEqual(ops.step_rows(tokens, 8, "ep"), rows)
 
     def test_folded_verify_steps_keep_a_deep_enough_ring(self):
-        # With the dedicated fp8 KV ring (kv_ring_fp8), 24- and 32-row SAL fp8 verify
-        # steps turn on pad/ysend aliasing + packed xfull to keep a 6-slot folded ring
-        # inside the 50 MiB aliased budget.
+        # With the dedicated fp8 KV ring (kv_ring_fp8), 24-row SAL fp8 verify steps
+        # turn on pad/ysend aliasing + packed xfull to keep a 6-slot folded ring inside
+        # the 50 MiB aliased budget; 32-row steps promote to row-tiled with VMEM pads/y.
         for q, n_req in ((4, 6), (8, 3), (6, 4), (8, 4), (4, 8)):
             with self.subTest(q=q, n_req=n_req):
                 cfg = _config(_megakernel(), q, n_req, **_FP8_SAL)
@@ -139,8 +139,18 @@ class TestMuseMegakernelConfig(CustomTestCase):
                 self.assertTrue(cfg.fold_f and cfg.fold_o)
                 self.assertTrue(fold_fits(cfg))
                 self.assertEqual(cfg.ring_slots, 6)
-                self.assertTrue(cfg.alias_oy and cfg.alias_p and cfg.xfull_packed)
-                self.assertLessEqual(scratch_vmem_bytes(cfg), ops._OPT_BASE_VMEM_BUDGET)
+                if cfg.rows <= ops.BASE_STEP_MAX_ROWS:
+                    self.assertEqual(cfg.row_tile, 0)
+                    self.assertTrue(cfg.alias_oy and cfg.alias_p and cfg.xfull_packed)
+                    self.assertLessEqual(
+                        scratch_vmem_bytes(cfg), ops._OPT_BASE_VMEM_BUDGET
+                    )
+                else:
+                    self.assertEqual(cfg.row_tile, 16)
+                    self.assertTrue(cfg.tiled_vmem_pads and cfg.tiled_vmem_y >= 2)
+                    self.assertLessEqual(
+                        scratch_vmem_bytes(cfg), ops._TILED_VY2_VMEM_BUDGET
+                    )
 
     def test_wave5_expert_split_swa_and_bd_all(self):
         groups = ops.expert_groups_of(_KINDS, 15)
@@ -149,12 +159,14 @@ class TestMuseMegakernelConfig(CustomTestCase):
         self.assertEqual(cfg_24.compact_arms, (1, 2, 4))
         self.assertEqual(cfg_24.swa_chunk_pages, 2)
         self.assertTrue(cfg_24.attn_col_mask)
+        self.assertTrue(cfg_24.ex_bd_all)
         cfg_32 = _config(_megakernel(expert_groups=groups), 4, 8, **_FP8_SAL)
+        self.assertEqual(cfg_32.row_tile, 16)
         self.assertEqual(cfg_32.expert_split, 4)
         self.assertEqual(cfg_32.compact_rows, 8)
         self.assertEqual(cfg_32.compact_arms, (1, 2, 4, 8))
-        self.assertFalse(cfg_32.ex_w2_stage)
-        self.assertTrue(cfg_32.ex_bd_all)
+        self.assertTrue(cfg_32.ex_w2_stage)
+        self.assertFalse(cfg_32.ex_bd_all)
 
     def test_row_tiled_steps(self):
         # Steps past 32 rows run the row-tiled program: rows a multiple of the row tile,
@@ -410,10 +422,14 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
                 self.assertTrue(cfg.attn_tail)
                 self.assertEqual(cfg.tiled_pair_y, 0)
 
-    def test_q4_b8_aliased_plan_vmem_limit(self):
+    def test_q4_b8_row_tiled_promotion(self):
         cfg = _q4_config(q=4, n_req=8)
-        self.assertFalse(cfg.row_tile)
-        self.assertEqual(cfg.vmem_limit_bytes, ops._Q4_OPT_ALIASED_VMEM_LIMIT)
+        self.assertEqual(cfg.row_tile, 16)
+        self.assertTrue(cfg.tiled_vmem_pads)
+        self.assertEqual(cfg.tiled_vmem_y, 2)
+        self.assertTrue(cfg.ex_pair and cfg.ex_pair_odd)
+        self.assertTrue(cfg.topk_xpose)
+        self.assertLessEqual(scratch_vmem_bytes(cfg), ops._Q4_TILED_VY2_VMEM_BUDGET)
 
     def test_q4_preconditions_fall_back_cleanly(self):
         # EXPERT_GROUP=0 (62 expert units > _ARMS5_MAX_UNITS): falls back to unpaired
@@ -439,13 +455,13 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
         self.assertFalse(cfg_tp4.attn_tail)
 
     def test_validate_enforces_ex_pair_and_attn_tail_preconditions(self):
-        cfg_b8 = _q4_config(q=4, n_req=8)
+        cfg_b4 = _q4_config(q=4, n_req=4)
         cfg_b16 = _q4_config(q=4, n_req=16)
         cfg_fused = _q4_config(q=4, n_req=8, kv_sal=False)
         cfg_tp4 = _q4_config(q=4, n_req=4, tp=4)
         with self.assertRaises(AssertionError):
             msgspec.structs.replace(
-                cfg_b8, ex_pair=True, ex_issue_pairs=False
+                cfg_b4, ex_pair=True, ex_issue_pairs=False
             ).validate()
         with self.assertRaises(AssertionError):
             msgspec.structs.replace(cfg_b16, ex_pair=True, tiled_vmem_y=0).validate()
