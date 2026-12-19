@@ -24,7 +24,6 @@ register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 _PACKAGE_ROOT = Path(compile_cache.__file__).resolve().parent
 _SGLANG_ROOT = Path(sglang.__file__).resolve().parent
-_SRT_ROOT = _SGLANG_ROOT / "srt"
 _TAG_PREFIX = "tpu-kernel-inputs-v1:"
 
 
@@ -44,8 +43,8 @@ class TestKernelInputsDigest(CustomTestCase):
             "FP32 = tpu_envs.SGLANG_TPU_FP8_MOE_FP32_SCALES.get()\n",
         )
         self.write(
-            "sglang/srt/layers/moe/tpu_moe_utils.py",
-            "MODE = envs.SGLANG_TPU_INT4_MOE_MODE.get()\n",
+            "sglang_tpu/moe/int4_mode.py",
+            "MODE = tpu_envs.SGLANG_TPU_INT4_MOE_MODE.get()\n",
         )
         self.write(
             "sglang/srt/models/model.py", "envs.SGLANG_TPU_HOST_PADDING_NO_D2H.get()\n"
@@ -67,7 +66,7 @@ class TestKernelInputsDigest(CustomTestCase):
         )
         enter_scope(self, tpu_envs.SGLANG_TPU_CHECK_RECOMPILATION.override(False))
         enter_scope(self, tpu_envs.SGLANG_TPU_FP8_MOE_FP32_SCALES.override(False))
-        enter_scope(self, envs.SGLANG_TPU_INT4_MOE_MODE.override(None))
+        enter_scope(self, tpu_envs.SGLANG_TPU_INT4_MOE_MODE.override(None))
         enter_scope(self, tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False))
         self.versions = {"jax": "0.11.2", "jaxlib": "0.11.2", "libtpu": "0.0.50"}
         enter_scope(
@@ -91,7 +90,7 @@ class TestKernelInputsDigest(CustomTestCase):
 
     def digest(self):
         return compile_cache.tpu_kernel_inputs_digest(
-            package_root=self.root / "sglang_tpu", srt_root=self.root / "sglang/srt"
+            package_root=self.root / "sglang_tpu"
         )
 
     def test_kernel_source_edits_change_the_digest(self):
@@ -99,7 +98,7 @@ class TestKernelInputsDigest(CustomTestCase):
             "sglang_tpu/kv_page_write.py",
             "sglang_tpu/attention/pallas/kernel.py",
             "sglang_tpu/moe/pallas/gmm.py",
-            "sglang/srt/layers/moe/tpu_moe_utils.py",
+            "sglang_tpu/moe/int4_mode.py",
         ):
             with self.subTest(path=path):
                 original = (self.root / path).read_text()
@@ -190,7 +189,7 @@ class TestKernelInputsDigest(CustomTestCase):
     def test_env_knobs_read_by_kernel_sources_change_the_digest(self):
         with tpu_envs.SGLANG_TPU_FP8_MOE_FP32_SCALES.override(True):
             self.assertNotEqual(self.digest(), self.base)
-        with envs.SGLANG_TPU_INT4_MOE_MODE.override("vmem-bf16"):
+        with tpu_envs.SGLANG_TPU_INT4_MOE_MODE.override("vmem-bf16"):
             self.assertNotEqual(self.digest(), self.base)
         # A knob read only outside the kernel sources reaches FX, not the digest.
         with tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(True):
@@ -389,12 +388,6 @@ def _is_kernel_source(path: Path) -> bool:
 
 
 class TestKernelSourcesAreHashed(CustomTestCase):
-    def test_source_roots_resolve_when_sglang_is_a_namespace_package(self):
-        """A namespace `sglang` has no `__file__`; the srt root must still resolve."""
-        with patch.object(sglang, "__file__", None):
-            roots = compile_cache.kernel_source_roots()
-        self.assertEqual(roots[1][1], _SRT_ROOT)
-
     def test_kernel_api_detector(self):
         for source, expected in (
             ("from jax.experimental import pallas as pl", True),
@@ -414,22 +407,17 @@ class TestKernelSourcesAreHashed(CustomTestCase):
 
     def test_pallas_and_jax_users_live_in_the_hashed_sources(self):
         """A kernel outside the hashed sources would reuse stale executables."""
-        core_files = {_SRT_ROOT / path for path in compile_cache.TPU_KERNEL_CORE_FILES}
-        for path in core_files:
-            self.assertTrue(path.is_file(), path)
         self.assertTrue(
             any(_is_kernel_source(path) for path in _PACKAGE_ROOT.rglob("*.py")),
             "the kernel API detector matched nothing in sglang_tpu",
         )
         # multimodal_gen's TPU kernels live in sglang_tpu/multimodal_gen, whose
         # workers use this key; its own tree runs JAX only in a benchmark.
-        # sglang/test holds test helpers (e.g. Pallas mesh mocks), not kernels.
-        excluded = (_SGLANG_ROOT / "multimodal_gen", _SGLANG_ROOT / "test")
+        excluded = (_SGLANG_ROOT / "multimodal_gen",)
         outside = [
             str(path.relative_to(_SGLANG_ROOT))
             for path in sorted(_SGLANG_ROOT.rglob("*.py"))
             if not any(path.is_relative_to(tree) for tree in excluded)
-            and path not in core_files
             and _is_kernel_source(path)
         ]
         self.assertEqual(
@@ -437,8 +425,7 @@ class TestKernelSourcesAreHashed(CustomTestCase):
             [],
             "These modules build Pallas/JAX kernels outside the sglang_tpu "
             "package, so kernel edits would not invalidate cached executables. "
-            "Move them to sglang_tpu or add them to "
-            "compile_cache.TPU_KERNEL_CORE_FILES.",
+            "Move them to sglang_tpu.",
         )
 
 
