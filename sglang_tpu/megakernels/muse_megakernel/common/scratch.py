@@ -375,6 +375,11 @@ def scratch_plan(cfg: MKConfig, ep: EPHook | None = None):
             ("psw_base", pltpu.SMEM((cfg.n_req,), jnp.int32)),
             ("psw_sem", pltpu.SemaphoreType.DMA((1,))),
         ]
+    swa_cpt = cfg.swa_chunk_pages * cfg.page_size
+    if cfg.swa_chunk_pages > 0 and cfg.kv_sal and (swa_cpt & (swa_cpt - 1)) == 0:
+        # Per-request layer-invariant SWA metadata computed once per step before layer 0:
+        # 5 rows of length n_req: [first_ch, n_ch, fast4_flags, pg_base, max_u_pg].
+        plan = plan + [("swa_meta", pltpu.SMEM((5 * cfg.n_req,), jnp.int32))]
     return plan
 
 
