@@ -63,6 +63,8 @@ _ENABLE_W9_OFF_SWA_NOMK_SW10_VMEM = True
 _ENABLE_W9_OFF_FULL_NOMK_K2 = True
 # Atomic kill switch for W9=0 TP=8 dense2 16K Full-Attn bkv=4096.
 _ENABLE_W9_OFF_TP8_16K_BKV4096 = True
+# Atomic kill switch for W9=0 TP=16 SWA-2048 unaligned/tail 1-pair VREG accumulators (`sw10_1p_vreg`).
+_ENABLE_W9_OFF_SWA_1P_VREG = True
 # Atomic kill switch for W9=0 TP=16 <=32K Full-Attn bkv=4096.
 _ENABLE_W9_OFF_TP16_16K_BKV4096 = True
 # Atomic kill switch for lowering W9=0 <=32K Full-Attn bkv=4096 threshold from 16K to 8K cap.
@@ -1073,6 +1075,7 @@ def _invoke_v3_kernel(
             "gqa4_vreg",
             "vreg_acc",
             "vreg_acc1",
+            "sw10_1p_vreg",
             "mk128",
             "gqa8",
             "sub8_l",
@@ -1096,6 +1099,10 @@ def _invoke_v3_kernel(
             "bd4_up4",
             "bd4_up8",
         ):
+            if w7_opt == "sw10_1p_vreg" and (
+                not is_tp16_sq_target or sliding_window != 2048
+            ):
+                continue
             if w7_opt in all_prefill_toks:
                 prefill_opts.add(w7_opt)
             if sliding_window is not None and f"sw_{w7_opt}" in all_prefill_toks:
@@ -1442,6 +1449,27 @@ def _invoke_v3_kernel(
         extra["_skip_decode"] = True
     if skip_mixed:
         extra["_skip_mixed"] = True
+    if (
+        use_stationary_q_prefill
+        and _ENABLE_W9_OFF_SWA_1P_VREG
+        and not use_w9_preset
+        and "nomk_sw10" in prefill_opts
+        and is_tp16_sq_target
+        and "fp8_qk" not in prefill_opts
+        and "fp8_qk_dyn" not in prefill_opts
+        and not (raw_all_toks & {"nosw10_1p_vreg", "nosw10_1pvreg"})
+    ):
+        prefill_opts.add("sw10_1p_vreg")
+        if (
+            extra.get("m_block_sizes", (0, 0))[1] == 1024
+            and not stationary_q_blocks
+            and "sw_bkv1024" not in prefill_opts
+            and not (
+                raw_all_toks & {"sw_bkv1k", "sw_bkv1024", "sw_bkv1k_w9off"}
+            )
+        ):
+            _bq_sw1, _, _bqc_sw1, _bkvc_sw1 = extra["m_block_sizes"]
+            extra["m_block_sizes"] = (_bq_sw1, 2048, _bqc_sw1, _bkvc_sw1)
     if a3_out_layout != 0:
         if use_stationary_q_prefill and extra.get("_skip_decode", False):
             extra["_a3_out_layout"] = True
