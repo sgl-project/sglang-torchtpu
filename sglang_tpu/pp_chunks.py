@@ -28,6 +28,18 @@ def chunk_granularity(block_size: int, max_tokens: int, block_aligned: bool) -> 
     return granule
 
 
+def chunk_block_size(page_size: int) -> int:
+    """The block chunk ends align to: the KV page, and the Muse PP prefill
+    stage's row alignment when that stage runs."""
+    from sglang_tpu.envs import envs
+
+    if envs.SGLANG_TPU_MUSE_PP_PREFILL.get():
+        from sglang_tpu.megakernels.muse_megakernel.prefill.pp.stage import ROW_ALIGN
+
+        return math.lcm(page_size, ROW_ALIGN)
+    return page_size
+
+
 def chunk_buckets(max_tokens: int, granularity: int) -> list[int]:
     """Token buckets at every granule multiple below ``max_tokens``."""
     return list(range(granularity, max_tokens, granularity))
