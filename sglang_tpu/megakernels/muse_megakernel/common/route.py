@@ -62,15 +62,24 @@ def _route_table(ids_list, n_live, K, Ep, NB, pair_key, n_keys, split=0):
         cols[:, 2:3],
         cols[:, 3:4],
     )
-    # earlier[e, e']: present e' sorts before e
-    earlier = present & ((key < key_c) | ((key == key_c) & (e_row < id_c)))  # [Ep, Ep]
-    pos_c = jnp.sum(jnp.where(earlier, 1.0, 0.0), axis=1, keepdims=True).astype(
-        jnp.int32
-    )
-    off_c = jnp.sum(jnp.where(earlier, count, 0.0), axis=1, keepdims=True)  # [Ep, 1]
-    off_e = jnp.transpose(
-        jnp.concatenate([off_c, jnp.zeros((Ep, LANE - 1), f32)], axis=1)
-    )[0:1]  # [1, Ep]
+    # Flip comparison to [e', e] in 64-row chunks so pos_e and off_e reduce vertically
+    # along axis=0 (pure VALU, zero cross-lane XLU reductions, zero spills).
+    ec_blk = 64 if Ep % 64 == 0 else Ep
+    pos_e = jnp.zeros((1, Ep), f32)
+    off_e = jnp.zeros((1, Ep), f32)
+    for e0 in range(0, Ep, ec_blk):
+        kc = key_c[e0 : e0 + ec_blk]
+        ic = id_c[e0 : e0 + ec_blk]
+        cc = cnt_c[e0 : e0 + ec_blk]
+        pc = pres_c[e0 : e0 + ec_blk] > 0
+        ear = pc & ((kc < key) | ((kc == key) & (ic < e_row)))
+        pos_e = pos_e + jnp.sum(jnp.where(ear, 1.0, 0.0), axis=0, keepdims=True)
+        off_e = off_e + jnp.sum(jnp.where(ear, cc, 0.0), axis=0, keepdims=True)
+    po_cols = jnp.transpose(
+        jnp.concatenate([pos_e, off_e, jnp.zeros((LANE - 2, Ep), f32)], axis=0)
+    )  # [Ep, LANE]
+    pos_c = po_cols[:, 0:1].astype(jnp.int32)
+    off_c = po_cols[:, 1:2]
     # each pair's rank among the earlier live pairs of its expert
     same = jax.lax.dot_general(
         onehot.astype(jnp.bfloat16),
@@ -86,13 +95,26 @@ def _route_table(ids_list, n_live, K, Ep, NB, pair_key, n_keys, split=0):
     )
     dest = (jnp.sum(onehot * off_e, axis=1, keepdims=True) + rank).astype(jnp.int32)
     rows = [None] * (4 * NB)
+    ep_blk = LANE if Ep % LANE == 0 else Ep
     for b in range(NB):
-        u_lane = jax.lax.broadcasted_iota(jnp.int32, (Ep, LANE), 1) + b * LANE
-        m = (pres_c > 0) & (pos_c == u_lane)  # [Ep, LANE]
-        for f, v in enumerate((id_c, cnt_c, off_c)):
-            rows[f * NB + b] = jnp.sum(
-                jnp.where(m, v, 0.0), axis=0, keepdims=True
-            ).astype(jnp.int32)
+        u_lane = jax.lax.broadcasted_iota(jnp.int32, (ep_blk, LANE), 1) + b * LANE
+        acc_id = jnp.zeros((1, LANE), f32)
+        acc_cnt = jnp.zeros((1, LANE), f32)
+        acc_off = jnp.zeros((1, LANE), f32)
+        for e0 in range(0, Ep, ep_blk):
+            m = (pres_c[e0 : e0 + ep_blk] > 0) & (pos_c[e0 : e0 + ep_blk] == u_lane)
+            acc_id = acc_id + jnp.sum(
+                jnp.where(m, id_c[e0 : e0 + ep_blk], 0.0), axis=0, keepdims=True
+            )
+            acc_cnt = acc_cnt + jnp.sum(
+                jnp.where(m, cnt_c[e0 : e0 + ep_blk], 0.0), axis=0, keepdims=True
+            )
+            acc_off = acc_off + jnp.sum(
+                jnp.where(m, off_c[e0 : e0 + ep_blk], 0.0), axis=0, keepdims=True
+            )
+        rows[b] = acc_id.astype(jnp.int32)
+        rows[NB + b] = acc_cnt.astype(jnp.int32)
+        rows[2 * NB + b] = acc_off.astype(jnp.int32)
         t_lane = jax.lax.broadcasted_iota(jnp.int32, (P, LANE), 1) + b * LANE
         rows[3 * NB + b] = jnp.sum(
             jnp.where((dest == t_lane) & live, enc, 0), axis=0, keepdims=True
