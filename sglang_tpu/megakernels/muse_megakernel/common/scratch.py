@@ -170,6 +170,19 @@ def _alias_pads_into_y(c: MKConfig) -> bool:
     )
 
 
+def _alias_f_into_y(c: MKConfig) -> bool:
+    """Whether pad_f can borrow pad_y's upper columns (disjoint from pad_o_rs).
+
+    Lifetime separation: u_ag (full all-rank barrier under pair_ag >= 1) separates
+    combine's last pad_y read from f_ag's pad_f write; pad_o_rs uses columns
+    [0, o_rs_w) while pad_f uses [o_rs_w, o_rs_w + o_ag_w); o_rs separates
+    qkvg_fold's last pad_f read from o_ag's pad_o_ag write.
+    """
+    return bool(
+        _alias_pads_into_y(c) and c.row_tile > 0 and c.pair_ag >= 1 and not c.pipe_ag
+    )
+
+
 def _alias_oag_into_f(c: MKConfig) -> bool:
     """Whether pad_o_ag can borrow pad_f when pad_y is in HBM (vy < 2)."""
     return bool(
@@ -223,6 +236,28 @@ def _alias_pool_ysend(c: MKConfig) -> bool:
 def _alias_u_xfull(c: MKConfig) -> bool:
     """vmem_trim: u_send in xfull's first rows (an 8-row-aligned slice)."""
     return bool(c.vmem_trim and c.rows_per_dev % 8 == 0)
+
+
+def _alias_tiled_osend_xfull(c: MKConfig) -> bool:
+    """vmem_trim: o_send (and pool_send, f_send) in xfull's first columns."""
+    return bool(
+        c.vmem_trim
+        and c.row_tile > 0
+        and c.tiled_vmem_pads
+        and hl_words(c, for_rs=False) <= c.expert_hidden // 2
+    )
+
+
+def _alias_tiled_fold_stage_xfull(c: MKConfig) -> bool:
+    """vmem_trim: fold_stage in xfull columns past o_send (dead after fold finish)."""
+    return bool(
+        c.vmem_trim
+        and c.row_tile > 0
+        and c.tiled_vmem_pads
+        and c.tile_loops
+        and (c.fold_f or c.fold_o)
+        and hl_words(c, for_rs=False) + 2 * LANE <= c.expert_hidden // 2
+    )
 
 
 def yrow_ring(c: MKConfig) -> tuple[int, int]:
@@ -335,7 +370,7 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     if not _alias_tiled_obuf_ysend(c):
         items += [("o_buf", vmem((ob_n, R, o_rs_w), u32))]
     items += [
-        ("o_send", vmem((R, o_ag_w), u32)),
+        *([] if _alias_tiled_osend_xfull(c) else [("o_send", vmem((R, o_ag_w), u32))]),
         # vmem_trim: f_send is o_send (both all-gathers wait for their sends)
         *([] if c.vmem_trim else [("f_send", vmem((R, o_ag_w), u32))]),
         *([] if _alias_u_xfull(c) else [("u_send", vmem((Rc, u_w), u32))]),
@@ -380,7 +415,7 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
             "pad_u",
             vmem((tp, Rc, u_w), u32) if vpads else hbm((R, He // 2), u32),
         ),
-        ("pad_f", pmem((tp, R, o_ag_w), u32)),
+        *([] if _alias_f_into_y(c) else [("pad_f", pmem((tp, R, o_ag_w), u32))]),
         ("tc_ssems", pltpu.SemaphoreType.DMA((n_tc_s,))),
         ("tc_rsems", pltpu.SemaphoreType.DMA((n_tc_r,))),
     ]
@@ -428,7 +463,11 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
         items += [
             ("fold_v", vmem((8, H), f32)),
             # tile_loops: the fold passes' per-row scales (s, r_inv)
-            *([("fold_stage", vmem((R, 2 * LANE), f32))] if c.tile_loops else []),
+            *(
+                [("fold_stage", vmem((R, 2 * LANE), f32))]
+                if c.tile_loops and not _alias_tiled_fold_stage_xfull(c)
+                else []
+            ),
             ("o_rsems", pltpu.SemaphoreType.DMA((tp,))),
             ("f_rsems", pltpu.SemaphoreType.DMA((tp,))),
         ]

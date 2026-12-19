@@ -222,8 +222,41 @@ def route_tiled(
         next_run = running + jnp.sum(onehot, axis=0, keepdims=True)
         return dest, enc, live, next_run
 
-    def perm_tile(t, running):
+    # Exact 7-bit bf16-split MXU scatter: bf16 represents all integers in [0, 256]
+    # bit-exactly, so splitting enc in [0, 16383] into (enc & 127, enc >> 7) lets
+    # two [NB_p, PT] @ [PT, 128] MXU dots replace NB VPU compare-and-reduce passes.
+    use_mxu_perm = R * K <= 16384
+    NB_p = ((NB + 7) // 8) * 8
+
+    def perm_tile(t, carry):
+        running, perm_acc = carry if use_mxu_perm else (carry, None)
         dest, enc, live, next_run = _tile_dest_and_run(t, running)
+        if use_mxu_perm:
+            enc_lo = jnp.bitwise_and(enc, 127).astype(bf16)
+            enc_hi = jax.lax.shift_right_logical(enc, 7).astype(bf16)
+            blk = jax.lax.shift_right_logical(dest, 7)
+            lan = jnp.bitwise_and(dest, 127)
+            blk_oh = jnp.where(
+                (blk == jax.lax.broadcasted_iota(i32, (PT, NB_p), 1)) & live,
+                1.0,
+                0.0,
+            ).astype(bf16)
+            lan_hit = (lan == jax.lax.broadcasted_iota(i32, (PT, LANE), 1)) & live
+            val_lo = jnp.where(lan_hit, enc_lo, jnp.bfloat16(0.0))
+            val_hi = jnp.where(lan_hit, enc_hi, jnp.bfloat16(0.0))
+            lo_out = jax.lax.dot_general(
+                blk_oh,
+                val_lo,
+                (((0,), (0,)), ((), ())),
+                preferred_element_type=f32,
+            )
+            hi_out = jax.lax.dot_general(
+                blk_oh,
+                val_hi,
+                (((0,), (0,)), ((), ())),
+                preferred_element_type=f32,
+            )
+            return next_run, perm_acc + lo_out + hi_out * 128.0
         if route_opt >= 1:
             dest_live = jnp.where(live, dest, -1)
             enc_live = jnp.where(live, enc, 0)
@@ -249,7 +282,21 @@ def route_tiled(
         return next_run
 
     with _scope("route_perm"):
-        jax.lax.fori_loop(0, NT, perm_tile, jnp.zeros((1, Ep), f32))
+        if use_mxu_perm:
+            _, perm_acc = jax.lax.fori_loop(
+                0,
+                NT,
+                perm_tile,
+                (jnp.zeros((1, Ep), f32), jnp.zeros((NB_p, LANE), f32)),
+            )
+            perm_i32 = perm_acc.astype(i32)
+            if NB % 8 == 0:
+                rv[3 * NB : 4 * NB, :] = perm_i32[:NB, :]
+            else:
+                for b in range(NB):
+                    rv[3 * NB + b : 3 * NB + b + 1, :] = perm_i32[b : b + 1, :]
+        else:
+            jax.lax.fori_loop(0, NT, perm_tile, jnp.zeros((1, Ep), f32))
     with _scope("route_dma"):
         cp = pltpu.make_async_copy(rv, S["route_s"], S["route_sem"].at[0])
         cp.start()
@@ -295,6 +342,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     use_pair_o_rs = k.use_pair_o_rs
     vpads_tiles = k.vpads_tiles
     ws = k.ws
+    yw = k.yw
     per_geom(is_global, lambda geo: kv_prologue(geo, l, 0))
     qd, kd = c.q_dim, c.kv_dim
     if pend:
@@ -310,19 +358,80 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
         vpads_tiles(_fold_lhs)
         S["fold_v"][0:1, :] = p_beta * p_pfw * g_pa
         wait_block, finish = f_blocks()
+        tn_q, nn_q = ws.ranges["wqkvg"][3], ws.ranges["wqkvg"][4]
+        # ysend is dead during qkvg_fold (all prior-layer Y sends and pad_pool reads
+        # completed before f_ag); staging the second fold half in ysend avoids keeping
+        # [R, qkvg_dim] f32 accumulators live across mv_fold and for_tiles.
+        use_vmem_acc1 = bool(
+            c.tile_loops and c.tiled_vmem_y >= 1 and c.top_k >= nn_q and yw >= tn_q
+        )
         with _scope("qkvg_fold"):
-            acc_q = ws.mv_fold(
-                l,
-                ("wqkvg",),
-                nxt,
-                _fold_g(c, ("wqkvg",)),
-                Hl,
-                wait_block,
-                tiled_fold_lhs("pad_f"),
-            )["wqkvg"]
+            if use_vmem_acc1:
+                ys_f32 = S["ysend"].reshape(c.top_k, R, yw).bitcast(f32)
+                ws.mv_fold(
+                    l,
+                    ("wqkvg",),
+                    nxt,
+                    _fold_g(c, ("wqkvg",)),
+                    Hl,
+                    wait_block,
+                    tiled_fold_lhs("pad_f"),
+                    acc0_refs={"wqkvg": S["acc"]},
+                    acc1_refs={
+                        "wqkvg": tuple(
+                            ys_f32.at[ni, :, pl.ds(0, tn_q)] for ni in range(nn_q)
+                        )
+                    },
+                    row_chunk=128 if R >= 256 else 0,
+                )
+            elif c.tile_loops:
+                acc_q1 = ws.mv_fold(
+                    l,
+                    ("wqkvg",),
+                    nxt,
+                    _fold_g(c, ("wqkvg",)),
+                    Hl,
+                    wait_block,
+                    tiled_fold_lhs("pad_f", split_pair=True),
+                    acc0_refs={"wqkvg": S["acc"]},
+                )["wqkvg"]
+            else:
+                acc_q = ws.mv_fold(
+                    l,
+                    ("wqkvg",),
+                    nxt,
+                    _fold_g(c, ("wqkvg",)),
+                    Hl,
+                    wait_block,
+                    tiled_fold_lhs("pad_f"),
+                )["wqkvg"]
         finish()
         wq_sc = smr[SMALL["wqkvg_s"] : SMALL["wqkvg_s"] + 1, : c.qkvg_dim]
-        if c.tile_loops:
+        if use_vmem_acc1:
+
+            def _fold_q(rs, t):
+                y = gathered_tile(S["pad_f"].at[:, rs], hl=True) * p_pfw
+                s_f = jax.lax.rsqrt(
+                    jnp.mean(jnp.square(y), axis=-1, keepdims=True) + c.post_eps
+                )
+                s = p_alpha * S["h_stream"][rs] + p_beta * (y * s_f).astype(
+                    bf16
+                ).astype(f32)
+                capture_tile(l - 1, rs, s)
+                S["h_stream"][rs] = s
+                r_inv = jax.lax.rsqrt(
+                    jnp.mean(jnp.square(s), axis=-1, keepdims=True) + c.rms_eps
+                )
+                for ni in range(nn_q):
+                    c_sl = pl.ds(ni * tn_q, tn_q)
+                    S["acc"][rs, c_sl] = (
+                        r_inv
+                        * (S["acc"][rs, c_sl] + s_f * ys_f32[ni, rs, pl.ds(0, tn_q)])
+                        * wq_sc[:, ni * tn_q : (ni + 1) * tn_q]
+                    )
+
+            for_tiles(_fold_q)
+        elif c.tile_loops:
             # per-row scales from one loop; the partial sums combine as values after it
             def _fold_q(rs, t):
                 y = gathered_tile(S["pad_f"].at[:, rs], hl=True) * p_pfw
@@ -345,9 +454,13 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             for_tiles(_fold_q)
             s_f_all = S["fold_stage"][:, pl.ds(0, 1)]
             r_inv_all = S["fold_stage"][:, pl.ds(LANE, 1)]
-            S["acc"][:, pl.ds(0, c.qkvg_dim)] = (
-                r_inv_all * (acc_q[:R] + s_f_all * acc_q[R:]) * wq_sc
-            )
+            for ni, a1 in enumerate(acc_q1):
+                c_sl = pl.ds(ni * tn_q, tn_q)
+                S["acc"][:, c_sl] = (
+                    r_inv_all
+                    * (S["acc"][:, c_sl] + s_f_all * a1)
+                    * wq_sc[:, ni * tn_q : (ni + 1) * tn_q]
+                )
         else:
             for t in range(R // RT):
                 r0, r1 = t * RT, (t + 1) * RT
@@ -369,17 +482,39 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 )
     elif c.fold_f:
         with _scope("qkvg_mv"):
-            acc_q = ws.mv_fold(
-                l,
-                ("wqkvg",),
-                nxt,
-                _fold_g(c, ("wqkvg",)),
-                Hl,
-                lambda k: None,
-                tiled_fold_lhs(None),
-            )["wqkvg"]
+            if c.tile_loops:
+                ws.mv_fold(
+                    l,
+                    ("wqkvg",),
+                    nxt,
+                    _fold_g(c, ("wqkvg",)),
+                    Hl,
+                    lambda k: None,
+                    tiled_fold_lhs(None),
+                    acc0_refs={"wqkvg": S["acc"]},
+                    row_chunk=128 if R >= 256 else 0,
+                )
+            else:
+                acc_q = ws.mv_fold(
+                    l,
+                    ("wqkvg",),
+                    nxt,
+                    _fold_g(c, ("wqkvg",)),
+                    Hl,
+                    lambda k: None,
+                    tiled_fold_lhs(None),
+                )["wqkvg"]
         wq_sc = smr[SMALL["wqkvg_s"] : SMALL["wqkvg_s"] + 1, : c.qkvg_dim]
-        S["acc"][:, pl.ds(0, c.qkvg_dim)] = acc_q * wq_sc
+        if c.tile_loops:
+
+            def _scale_q(rs, t):
+                S["acc"][rs, pl.ds(0, c.qkvg_dim)] = (
+                    S["acc"][rs, pl.ds(0, c.qkvg_dim)] * wq_sc
+                )
+
+            for_tiles(_scale_q)
+        else:
+            S["acc"][:, pl.ds(0, c.qkvg_dim)] = acc_q * wq_sc
     else:
         with _scope("qkvg_mv"):
             mv_tiled(l, "wqkvg", nxt, smr)

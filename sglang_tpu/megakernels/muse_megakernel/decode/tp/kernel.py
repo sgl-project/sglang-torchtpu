@@ -106,11 +106,14 @@ from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TS_AUX,
     _TS_LOCAL,
     WEIGHT_NAMES,
+    _alias_f_into_y,
     _alias_oag_into_f,
     _alias_pads_into_y,
     _alias_pool_ysend,
+    _alias_tiled_fold_stage_xfull,
     _alias_tiled_ids_kv,
     _alias_tiled_obuf_ysend,
+    _alias_tiled_osend_xfull,
     _alias_tiled_padu_attn,
     _alias_tiled_xfull_attn,
     _alias_tiled_xfull_q,
@@ -255,6 +258,8 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             py3 = S["pad_y"].reshape(c.tp, R, yw)
             S["pad_o_rs"] = py3.at[:, :, pl.ds(0, o_rs_w)]
             S["pad_o_ag"] = py3.at[:, :, pl.ds(o_rs_w, o_ag_w)]
+            if _alias_f_into_y(c):
+                S["pad_f"] = py3.at[:, :, pl.ds(o_rs_w, o_ag_w)]
         elif _alias_oag_into_f(c):
             S["pad_o_ag"] = S["pad_f"]
         if _alias_tiled_xfull_q(c):
@@ -267,8 +272,13 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             S["attn_buf"] = (
                 S["xfull"].bitcast(jnp.float32).at[:, pl.ds(c.q_dim, c.q_dim)]
             )
+        if _alias_tiled_osend_xfull(c):
+            S["o_send"] = S["xfull"].at[:, pl.ds(0, o_ag_w)]
+        if _alias_tiled_fold_stage_xfull(c):
+            S["fold_stage"] = (
+                S["xfull"].bitcast(jnp.float32).at[:, pl.ds(o_ag_w, 2 * LANE)]
+            )
         if c.vmem_trim:
-            assert not (c.fold_f or c.fold_o)
             S["final_norm"] = S["smalls"].at[1 - (c.n_layers - 1) % 2, pl.ds(0, 8)]
             S["f_send"] = S["o_send"]
             # lifetimes: o_ag, then the pool all-gather, then f_ag (u_send: after the experts)
@@ -439,9 +449,11 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         for grp in fold_groups(c):
             # f blocks sit in pad slots by TP rank, o blocks by mesh index
             own = me if can_pair_fold else (tp_rank if grp == ("wqkvg",) else me)
+            grp_g = _fold_g(c, grp)
+            xor_sub = bool(can_pair_fold and grp_g == 2)
             for name, _, _, tk, _, _ in dense_tiles(c):
                 if name in grp:
-                    k_rot[name] = (own, _fold_g(c, grp), _fold_g(c, grp) * Hl // tk)
+                    k_rot[name] = (own, grp_g, grp_g * Hl // tk, xor_sub)
         ws = _WeightStream(
             W,
             S["ring"],
@@ -1515,15 +1527,18 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
 
         k.mv_tiled = mv_tiled
 
-        def tiled_fold_lhs(pad):
-            def lhs(k):
+        def tiled_fold_lhs(pad, *, split_pair=False):
+            def lhs(k, rs=None):
                 cols = pl.ds(pl.multiple_of(k * Hl, LANE), Hl)
-                part = S["lhs"][:, cols]
+                part = S["lhs"][:, cols] if rs is None else S["lhs"][rs, cols]
                 if pad is None:
                     return part
+                pblk = S[pad][k] if rs is None else S[pad][k, rs]
                 blk = (
-                    _unpack_hl(S[pad][k], c, for_rs=False) * S["fold_v"][0:1, cols]
+                    _unpack_hl(pblk, c, for_rs=False) * S["fold_v"][0:1, cols]
                 ).astype(bf16)
+                if split_pair:
+                    return (part, blk)
                 return jnp.concatenate([part, blk], axis=0)
 
             return lhs

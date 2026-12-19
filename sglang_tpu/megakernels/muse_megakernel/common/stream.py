@@ -76,8 +76,13 @@ class _WeightStream:
     def phys_k(self, name, ki):
         if name not in self.k_rot:
             return ki
-        own, G, s_per = self.k_rot[name]
-        return jnp.bitwise_xor(own // G, ki // s_per) * s_per + ki % s_per
+        own, G, s_per, xor_sub = self.k_rot[name]
+        pg = jnp.bitwise_xor(own // G, ki // s_per)
+        s = ki % s_per
+        if xor_sub and s_per >= G:
+            t_per_blk = s_per // G
+            s = jnp.bitwise_xor(own % G, s // t_per_blk) * t_per_blk + (s % t_per_blk)
+        return pg * s_per + s
 
     def refill(self, l, t, next_l):
         """Issue the tile depth past tile t, which was just consumed."""
@@ -101,72 +106,173 @@ class _WeightStream:
         for l, t, next_l in held:
             self.refill(l, t, next_l)
 
-    def mv_fold(self, l, names, next_l, G, bw, wait_block, lhs_block):
+    def mv_fold(
+        self,
+        l,
+        names,
+        next_l,
+        G,
+        bw,
+        wait_block,
+        lhs_block,
+        acc0_refs=None,
+        acc1_refs=None,
+        row_chunk=0,
+    ):
         """Matvecs of the fold group names over arriving K blocks of width bw.
 
-        Group j holds the G physical blocks k = ((own // G) ^ j) * G + i; per block,
-        wait_block(k) waits for it and lhs_block(k) gives the bf16 LHS of its K rows
-        (any row
-        count). Returns name -> unscaled f32 [rows, N].
+        Group j holds the G physical blocks k = ((own // G) ^ j) * G + sub; per block,
+        wait_block(k) waits for it and lhs_block(k) (or lhs_block(k, rs) when
+        ``row_chunk > 0``) gives the bf16 LHS of its K rows (one [rc, bw] array,
+        or a (lhs0, lhs1) pair for split accumulation). Tiles are waited on their
+        first sub-block and refilled in FIFO tile order after their last sub-block
+        completes.
         """
-        own = self.k_rot[names[0]][0]
+        own, _, _, xor_sub = self.k_rot[names[0]]
         geo = {n: self.ranges[n] for n in names}
         acc = {n: [None] * geo[n][4] for n in names}
+        written = {n: [False] * geo[n][4] for n in names}
+        acc0_refs = acc0_refs or {}
+        acc1_refs = acc1_refs or {}
         t, t_end = min(geo[n][0] for n in names), max(geo[n][1] for n in names)
 
         def group_of(u):
             return self.tiles[u][1] // (G * bw // self.tiles[u][3])
 
+        def _ref_and_slice(ref_entry, ni, tn):
+            if isinstance(ref_entry, (tuple, list)):
+                return ref_entry[ni], slice(None)
+            return ref_entry, pl.ds(ni * tn, tn)
+
+        if row_chunk:
+            any_ref = next(iter(acc0_refs.values()))
+            r_total = (
+                any_ref[0].shape[0]
+                if isinstance(any_ref, (tuple, list))
+                else any_ref.shape[0]
+            )
+            assert r_total % row_chunk == 0
+            row_ranges = [pl.ds(rb, row_chunk) for rb in range(0, r_total, row_chunk)]
+        else:
+            row_ranges = [None]
+
+        fold_fp8 = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 2
+
+        def _dot_maybe_fp8(x_in, w, dt):
+            if (
+                fold_fp8
+                and jnp.dtype(dt) == jnp.dtype(jnp.float8_e4m3fn)
+                and x_in.shape[0] >= 64
+                and x_in.shape[0] % 32 == 0
+            ):
+                xf, xsc = _quant_fp8_rows(x_in)
+                return jnp.dot(xf, w, preferred_element_type=jnp.float32) * xsc
+            return jnp.dot(x_in, w, preferred_element_type=jnp.float32)
+
         while t < t_end:
-            # one group: the consecutive tiles of its K blocks (dense_tiles order)
             j, gt = group_of(t), []
             while t < t_end and group_of(t) == j:
                 gt.append(t)
                 t += 1
-            with _scope("ring_wait"):
-                for u in gt:
-                    self._copy(l, u).wait()
-            pg = jnp.bitwise_xor(own // G, j)
-            fold_fp8 = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 2
-            has_fp8_w = any(
-                jnp.dtype(self.tiles[u][5]) == jnp.dtype(jnp.float8_e4m3fn) for u in gt
-            )
-            for i in range(G):
-                k = pg * G + i
-                wait_block(k)
-                lhs = lhs_block(k)
-                use_fp8_lhs = (
-                    fold_fp8
-                    and has_fp8_w
-                    and lhs.shape[0] >= 64
-                    and lhs.shape[0] % 32 == 0
-                )
-                if use_fp8_lhs:
-                    lhs_fp8, lhs_sc = _quant_fp8_rows(lhs)
-                for u in gt:
-                    name, ki, ni, tk, tn, dt = self.tiles[u]
-                    bpt = tk // bw
-                    s = ki % (G // bpt)
-                    if i // bpt != s:
-                        continue
-                    r0 = (i % bpt) * bw
-                    w = self.buf.at[u % self.slots].bitcast(dt)[
-                        pl.ds(r0, bw), pl.ds(0, tn)
-                    ]
-                    if use_fp8_lhs and jnp.dtype(dt) == jnp.dtype(jnp.float8_e4m3fn):
-                        part = (
-                            jnp.dot(lhs_fp8, w, preferred_element_type=jnp.float32)
-                            * lhs_sc
-                        )
-                    else:
-                        part = jnp.dot(lhs, w, preferred_element_type=jnp.float32)
-                    acc[name][ni] = (
-                        part if acc[name][ni] is None else acc[name][ni] + part
-                    )
+            spans = {}
             for u in gt:
-                self.refill(l, u, next_l)
+                _, ki, _, tk, _, _ = self.tiles[u]
+                bpt = tk // bw
+                s = ki % (G // bpt)
+                spans[u] = (s * bpt, (s + 1) * bpt - 1)
+            done = set()
+            next_refill = gt[0]
+            pg = jnp.bitwise_xor(own // G, j)
+            for i in range(G):
+                sub = jnp.bitwise_xor(own % G, i) if xor_sub else i
+                k = pg * G + sub
+                wait_block(k)
+                for u in gt:
+                    if spans[u][0] == i:
+                        with _scope("ring_wait"):
+                            self._copy(l, u).wait()
+                for c_idx, rs in enumerate(row_ranges):
+                    lhs = lhs_block(k) if rs is None else lhs_block(k, rs)
+                    for u in gt:
+                        lo, hi = spans[u]
+                        if not (lo <= i <= hi):
+                            continue
+                        name, ki, ni, tk, tn, dt = self.tiles[u]
+                        bpt = tk // bw
+                        if bpt > 1 and xor_sub:
+                            pack = _PACK[jnp.dtype(dt)]
+                            r0_u32 = pl.multiple_of((sub % bpt) * (bw // pack), 8)
+                            w = pltpu.bitcast(
+                                self.buf[
+                                    u % self.slots,
+                                    pl.ds(r0_u32, bw // pack),
+                                    pl.ds(0, tn),
+                                ],
+                                dt,
+                            )
+                        else:
+                            r0 = (i % bpt) * bw
+                            w = self.buf.at[u % self.slots].bitcast(dt)[
+                                pl.ds(r0, bw), pl.ds(0, tn)
+                            ]
+                        first_w = not written[name][ni]
+                        if name in acc0_refs:
+                            ref0, c_sl0 = _ref_and_slice(acc0_refs[name], ni, tn)
+                            r_sl = slice(None) if rs is None else rs
+                            if name in acc1_refs:
+                                ref1, c_sl1 = _ref_and_slice(acc1_refs[name], ni, tn)
+                                if isinstance(lhs, tuple):
+                                    p0 = _dot_maybe_fp8(lhs[0], w, dt)
+                                    p1 = _dot_maybe_fp8(lhs[1], w, dt)
+                                else:
+                                    part = _dot_maybe_fp8(lhs, w, dt)
+                                    half = part.shape[0] // 2
+                                    p0, p1 = part[:half], part[half:]
+                                if first_w:
+                                    ref0[r_sl, c_sl0] = p0
+                                    ref1[r_sl, c_sl1] = p1
+                                else:
+                                    ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
+                                    ref1[r_sl, c_sl1] = ref1[r_sl, c_sl1] + p1
+                            elif isinstance(lhs, tuple):
+                                p0 = _dot_maybe_fp8(lhs[0], w, dt)
+                                p1 = _dot_maybe_fp8(lhs[1], w, dt)
+                                if first_w:
+                                    ref0[r_sl, c_sl0] = p0
+                                    acc[name][ni] = p1
+                                else:
+                                    ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
+                                    acc[name][ni] = acc[name][ni] + p1
+                            else:
+                                p0 = _dot_maybe_fp8(lhs, w, dt)
+                                if first_w:
+                                    ref0[r_sl, c_sl0] = p0
+                                else:
+                                    ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
+                        else:
+                            part = _dot_maybe_fp8(lhs, w, dt)
+                            acc[name][ni] = (
+                                part if acc[name][ni] is None else acc[name][ni] + part
+                            )
+                    if c_idx == len(row_ranges) - 1:
+                        for u in gt:
+                            lo, hi = spans[u]
+                            if lo <= i <= hi:
+                                name, _, ni, _, _, _ = self.tiles[u]
+                                written[name][ni] = True
+                            if i == hi:
+                                done.add(u)
+                                while next_refill in done:
+                                    self.refill(l, next_refill, next_l)
+                                    next_refill += 1
         return {
-            n: a[0] if len(a) == 1 else jnp.concatenate(a, axis=1)
+            n: None
+            if (n in acc0_refs and (n in acc1_refs or acc[n][0] is None))
+            else (
+                a
+                if n in acc0_refs
+                else (a[0] if len(a) == 1 else jnp.concatenate(a, axis=1))
+            )
             for n, a in acc.items()
         }
 

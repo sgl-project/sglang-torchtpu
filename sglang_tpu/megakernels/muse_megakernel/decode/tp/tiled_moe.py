@@ -339,19 +339,80 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         S["fold_v"][0:1, :] = a_beta * g_pf
         wait_block, finish = o_blocks()
         names = ("wpool", "wrouter")
+        # Stage the second fold half in ysend columns past pad_pool (0..Hel//2),
+        # keeping it disjoint from early peer pool_ag writes under inter-rank skew.
+        pool_off = Hel // 2
+        use_vmem_acc1 = bool(
+            c.tile_loops
+            and c.tiled_vmem_y >= 1
+            and c.top_k >= 2
+            and pool_off % LANE == 0
+            and Hel >= Ep
+            and yw >= pool_off + max(Hel, Ep)
+            and S["acc"].shape[1] >= Hel + Ep
+        )
         with _scope("pool_router_fold"):
-            acc_pr = ws.mv_fold(
-                l,
-                names,
-                nxt,
-                _fold_g(c, names),
-                Hl,
-                wait_block,
-                tiled_fold_lhs("pad_o_ag"),
-            )
+            if use_vmem_acc1:
+                ys_f32 = S["ysend"].reshape(c.top_k, R, yw).bitcast(f32)
+                ws.mv_fold(
+                    l,
+                    names,
+                    nxt,
+                    _fold_g(c, names),
+                    Hl,
+                    wait_block,
+                    tiled_fold_lhs("pad_o_ag"),
+                    acc0_refs={
+                        "wpool": S["acc"].at[:, pl.ds(0, Hel)],
+                        "wrouter": S["acc"].at[:, pl.ds(Hel, Ep)],
+                    },
+                    acc1_refs={
+                        "wpool": ys_f32.at[0, :, pl.ds(pool_off, Hel)],
+                        "wrouter": ys_f32.at[1, :, pl.ds(pool_off, Ep)],
+                    },
+                    row_chunk=128 if R >= 256 else 0,
+                )
+            else:
+                acc_pr = ws.mv_fold(
+                    l,
+                    names,
+                    nxt,
+                    _fold_g(c, names),
+                    Hl,
+                    wait_block,
+                    tiled_fold_lhs("pad_o_ag"),
+                )
         finish()
         wp_sc = smr[SMALL["wpool_s"] : SMALL["wpool_s"] + 1, :Hel]
-        if c.tile_loops:
+        if use_vmem_acc1:
+
+            def _fold_pr(rs, t):
+                a_val = gathered_tile(S["pad_o_ag"].at[:, rs], hl=True)
+                s_a = jax.lax.rsqrt(
+                    jnp.mean(jnp.square(a_val), axis=-1, keepdims=True) + c.post_eps
+                )
+                s = a_alpha * S["h_stream"][rs] + a_beta * (a_val * s_a).astype(
+                    bf16
+                ).astype(f32)
+                S["h_stream"][rs] = s
+                r_inv = jax.lax.rsqrt(
+                    jnp.mean(jnp.square(s), axis=-1, keepdims=True) + c.rms_eps
+                )
+                pooled = (
+                    r_inv
+                    * (
+                        S["acc"][rs, pl.ds(0, Hel)]
+                        + s_a * ys_f32[0, rs, pl.ds(pool_off, Hel)]
+                    )
+                    * wp_sc
+                ).astype(bf16)
+                S["pool_send"][rs] = _pack_bf16x2(pooled)
+                r0 = S["acc"][rs, pl.ds(Hel, Ep)]
+                r1 = ys_f32[1, rs, pl.ds(pool_off, Ep)]
+                S["acc"][rs, pl.ds(0, Ep)] = r_inv * (r0 + s_a * r1)
+
+            for_tiles(_fold_pr)
+        elif c.tile_loops:
             # per-row scales from one loop; the partial sums combine as values after it
             def _fold_pr(rs, t):
                 a_val = gathered_tile(S["pad_o_ag"].at[:, rs], hl=True)
