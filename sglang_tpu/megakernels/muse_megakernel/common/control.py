@@ -64,6 +64,57 @@ def for_layer_experts(l, kind, layer_ex, kind_layers, group_lo, fn):
     _select(l, keys, leaf)
 
 
+def for_layer_experts_flat(l, kind, layer_ex, kind_layers, group_lo, pred, fn):
+    """Run ``fn(refs, off)`` on layer ``l``'s expert refs via flat 1-level ``pl.when`` guards.
+
+    Nested ``lax.cond`` trees (``_select``) combined with inner bounds checks exceed the
+    compiler's if-conversion depth and emit ``sbr.rel`` basic-block branches that block
+    instruction scheduling across the DMA issue site. Emitting one flat ``pl.when`` per
+    stacked layer group lets pure ``dma.hbm_to_vmem`` leaves if-convert into predicated
+    SALU instructions inside the caller's compute basic block.
+
+    Args:
+        l: Static ``int`` layer index or traced scalar layer index.
+        kind: Expert precision group key (``"fp4"`` or ``"fp8"``).
+        layer_ex: Mapping ``layer_idx -> (refs, group_offset_or_None)``.
+        kind_layers: Mapping ``kind -> sequence of layer indices``.
+        group_lo: Set of base layer indices for stacked multi-layer weight groups.
+        pred: Boolean or traced scalar predicate guarding whether the expert DMA fires.
+        fn: Callback ``fn(refs, off)`` issuing async slab copies for one group.
+    """
+    from jax.experimental import pallas as pl
+
+    if isinstance(l, int):
+        refs, off = layer_ex[l]
+        if pred is True:
+            fn(refs, off)
+        else:
+            pl.when(pred)(lambda: fn(refs, off))
+        return
+    keys = sorted(
+        {
+            li if layer_ex[li][1] is None else li - layer_ex[li][1]
+            for li in kind_layers[kind]
+        }
+    )
+    for idx_k, k in enumerate(keys):
+        refs, _ = layer_ex[k]
+        off = l - k if k in group_lo else None
+        if len(keys) == 1:
+            in_k = True
+        elif idx_k == 0:
+            in_k = l < keys[1]
+        elif idx_k == len(keys) - 1:
+            in_k = l >= k
+        else:
+            in_k = (l >= k) & (l < keys[idx_k + 1])
+        cond_k = in_k if pred is True else (pred if in_k is True else (pred & in_k))
+        if cond_k is True:
+            fn(refs, off)
+        else:
+            pl.when(cond_k)(lambda r=refs, o=off: fn(r, o))
+
+
 def _dispatch(idx, refs, fn, only=None):
     """Run ``fn(ref)`` on ``refs[idx]``; a traced index goes through ``_branch``.
 
