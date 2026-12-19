@@ -3023,7 +3023,7 @@ def fused_moe_full_bridge_and_ffn(
                 else (
                     (768, 768, 768, 768)
                     if t_local == 3072
-                    else ((1024, 1024, 1024, 1024) if t_local == 4096 else None)
+                    else ((512, 1024, 1536, 1024) if t_local == 4096 else None)
                 )
             )
             if (_b2_deq_pipe_base and _pipe_chunks_spec == "" and ep_size == 8)

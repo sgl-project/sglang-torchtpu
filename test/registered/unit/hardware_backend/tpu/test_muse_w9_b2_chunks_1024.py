@@ -238,11 +238,14 @@ class TestMuseW9B2Chunks1024(unittest.TestCase):
             self.skipTest(f"tpu7x=2x2x1 topology unavailable: {exc}")
 
         base_env = _base_prefill_env()
-        hlo_auto = _lower_pipeline_hlo("tpu7x=2x2x1", 8, 4096, base_env)
-        self.assertIn("dequant_chunk_gmm_layout_psc", hlo_auto)
+        # Default t_local=4096 schedule on EP=8 promoted to (512,1024,1536,1024); verify explicit 1024x4 override.
+        hlo_1024x4 = _lower_pipeline_hlo(
+            "tpu7x=2x2x1", 8, 4096, {**base_env, "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "4096:1024,1024,1024,1024"}
+        )
+        self.assertIn("dequant_chunk_gmm_layout_psc", hlo_1024x4)
         for tag in ("r0_1024", "r1024_2048", "r2048_3072", "r3072_4096"):
-            self.assertIn(tag, hlo_auto)
-        self.assertNotIn("dequant_half0_gmm_layout_psc", hlo_auto)
+            self.assertIn(tag, hlo_1024x4)
+        self.assertNotIn("dequant_half0_gmm_layout_psc", hlo_1024x4)
 
         hlo_leg = _lower_pipeline_hlo(
             "tpu7x=2x2x1", 8, 4096, {**base_env, "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "legacy"}
