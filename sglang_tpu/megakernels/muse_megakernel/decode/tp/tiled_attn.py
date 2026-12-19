@@ -1340,7 +1340,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
 
     o_rs_w = hl_words(c, for_rs=True)
     tile_ors_pack = bool(
-        c.combine_loop and (R > 64 or (R == 64 and coll_fp8_mode() >= 2))
+        c.combine_loop and (R > 64 or (R >= 32 and coll_fp8_mode() >= 2))
     )
 
     def o_ship(ni, m):

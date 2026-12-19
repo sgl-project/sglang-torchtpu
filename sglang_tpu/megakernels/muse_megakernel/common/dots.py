@@ -176,6 +176,89 @@ def qblock_dot(
     return acc
 
 
+def _load_qblock_scale_pair(
+    sslot, g_pair: int, n0: int, tn: int, nrows: int
+) -> tuple[jax.Array, jax.Array]:
+    """Load scale rows ``(2 * g_pair, 2 * g_pair + 1)`` across ``[n0, n0 + tn)`` as f32.
+
+    For packed ``u32`` scale pairs at ``nrows <= 8``, broadcasts the 1-row u32 slab before
+    unpacking both bf16 halves to halve XLU broadcasts. For 3D/2D ``bf16`` scale slabs
+    (``tp_unstrided_scales``), reads the 8-row VMEM tile once via ``_qblock_scale_row``
+    and slices both rows from it without keeping extra tiles live across outer iterations.
+    """
+    if sslot.dtype == jnp.uint32 and nrows <= 8:
+        wb = jnp.broadcast_to(sslot[pl.ds(g_pair, 1), pl.ds(n0, tn)], (nrows, tn))
+        s0 = jax.lax.bitcast_convert_type(wb << jnp.uint32(16), jnp.float32)
+        s1 = jax.lax.bitcast_convert_type(wb & jnp.uint32(0xFFFF0000), jnp.float32)
+        return s0, s1
+    s0, blk = _qblock_scale_row(sslot, 2 * g_pair, n0, tn, None)
+    s1, _ = _qblock_scale_row(sslot, 2 * g_pair + 1, n0, tn, blk)
+    return s0, s1
+
+
+def _fp4_qblock_w13_packed(
+    gather_u32_fn,
+    w13,
+    s13,
+    He: int,
+    Il: int,
+    block: int,
+    nrows: int,
+) -> list[jax.Array]:
+    """K-outer QBLOCK W13 for compact arms (``nrows <= 8``, ``Il == 512``) from packed bf16x2 ``x``.
+
+    Args:
+        gather_u32_fn: Callback ``(u0, width) -> [nrows, width] u32`` reading packed bf16x2
+            inputs (low 16 bits = columns ``[u0, u0 + width)``, high 16 bits = columns
+            ``[He // 2 + u0, He // 2 + u0 + width)``).
+        w13, s13: Packed NVFP4 gate/up weights ``[He // 8, 2 * Il]`` and QBLOCK scale slab.
+        He, Il, block, nrows: Static hidden width, local intermediate width, qblock size, rows.
+
+    Processes 512-column gate and up slabs with K-outer reuse of each unpacked ``[nrows, block]``
+    input strip (no full ``[nrows, He]`` live input tensor, half the MXU LHS preps vs 256-col
+    slabs, and single-read paired scale loads via ``_load_qblock_scale_pair``).
+    """
+    half_blocks = (He // 2) // block
+    n_half_pairs = half_blocks // 2
+    acc_g = acc_u = None
+    bw = block // FP4_PACK
+    for gp in range(n_half_pairs):
+        w = gather_u32_fn(gp * (2 * block), 2 * block)
+        x_lo = jax.lax.bitcast_convert_type(w << jnp.uint32(16), jnp.float32).astype(
+            jnp.bfloat16
+        )
+        x_hi = jax.lax.bitcast_convert_type(
+            w & jnp.uint32(0xFFFF0000), jnp.float32
+        ).astype(jnp.bfloat16)
+        for g_pair, x_pair in ((gp, x_lo), (gp + n_half_pairs, x_hi)):
+            k0_w = (2 * g_pair) * bw
+            k1_w = (2 * g_pair + 1) * bw
+            xb0 = x_pair[:, :block]
+            xb1 = x_pair[:, block:]
+            sg0, sg1 = _load_qblock_scale_pair(s13, g_pair, 0, Il, nrows)
+            wg0 = pltpu.bitcast(
+                w13[pl.ds(k0_w, bw), pl.ds(0, Il)], jnp.float4_e2m1fn
+            ).astype(jnp.float8_e4m3fn)
+            pg0 = jnp.dot(xb0, wg0, preferred_element_type=jnp.float32) * sg0
+            acc_g = pg0 if acc_g is None else (acc_g + pg0)
+            wg1 = pltpu.bitcast(
+                w13[pl.ds(k1_w, bw), pl.ds(0, Il)], jnp.float4_e2m1fn
+            ).astype(jnp.float8_e4m3fn)
+            acc_g = acc_g + jnp.dot(xb1, wg1, preferred_element_type=jnp.float32) * sg1
+            su0, su1 = _load_qblock_scale_pair(s13, g_pair, Il, Il, nrows)
+            wu0 = pltpu.bitcast(
+                w13[pl.ds(k0_w, bw), pl.ds(Il, Il)], jnp.float4_e2m1fn
+            ).astype(jnp.float8_e4m3fn)
+            pu0 = jnp.dot(xb0, wu0, preferred_element_type=jnp.float32) * su0
+            acc_u = pu0 if acc_u is None else (acc_u + pu0)
+            wu1 = pltpu.bitcast(
+                w13[pl.ds(k1_w, bw), pl.ds(Il, Il)], jnp.float4_e2m1fn
+            ).astype(jnp.float8_e4m3fn)
+            acc_u = acc_u + jnp.dot(xb1, wu1, preferred_element_type=jnp.float32) * su1
+    h = (acc_g * jax.nn.sigmoid(acc_g) * acc_u).astype(jnp.bfloat16)
+    return [h[:, c0 : c0 + block] for c0 in range(0, Il, block)]
+
+
 def _fp4_qblock_w13(
     x: jax.Array, w13, s13, He: int, Il: int, block: int
 ) -> list[jax.Array]:
