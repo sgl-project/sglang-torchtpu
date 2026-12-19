@@ -376,7 +376,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         else tok_tile_eff
     )
     if use_d_w6_fast and h_dim % 1024 == 0:
-        _p3_rb_top, _p3_step_top = 128, 256
+        _p3_rb_top, _p3_step_top = 128, 512
     elif (
         tok_tile_eff == 128
         and d_fast_dma
