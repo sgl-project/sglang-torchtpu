@@ -99,6 +99,7 @@ class FusedMoELoadingMixin(abc.ABC):
         helper.moe_tp_rank = moe_tp_rank
         helper.moe_tp_size = moe_tp_size
         helper.use_presharded_weights = False
+        helper.uses_expert_location = False
         helper.use_flashinfer_trtllm_moe = False
         # Keep this parameterless loading helper out of the module tree so
         # post-load processing does not treat it as a quantized layer.

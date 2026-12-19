@@ -20,7 +20,10 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.environ import envs
-from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+from sglang.srt.eplb.expert_location import (
+    ExpertLocationMetadata,
+    get_global_expert_location_metadata,
+)
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import (
     MoeRunnerConfig,
@@ -1264,6 +1267,28 @@ class FusedMoE(torch.nn.Module):
                 expert_id=local_expert_id,
             )
 
+    def _local_expert_slots(
+        self, loaded_weight: torch.Tensor, metadata: Optional[ExpertLocationMetadata]
+    ) -> torch.Tensor:
+        """The logical experts this rank's slots hold, out of a tensor holding every one."""
+        start, end = local_routed_expert_range(
+            self._expert_storage_rank, self._num_local_routed
+        )
+        num_logical = (
+            self._num_global_routed
+            if metadata is None
+            else metadata.num_logical_experts
+        )
+        if loaded_weight.shape[0] != num_logical:
+            raise ValueError(
+                f"a fused expert tensor holds {loaded_weight.shape[0]} experts, "
+                f"but the model has {num_logical}"
+            )
+        if metadata is None:
+            return loaded_weight.narrow(0, start, end - start)
+        ids = metadata.physical_to_logical_map_cpu[self.layer_id, start:end]
+        return loaded_weight.index_select(0, ids.to(loaded_weight.device))
+
     def _weight_loader_expert_ids(self, param: torch.nn.Parameter, expert_id: int):
         """Resolve destinations before online loaders allocate a source tensor."""
         global_expert_location_metadata = (
@@ -1691,6 +1716,16 @@ class FusedMoE(torch.nn.Module):
             if not is_transposed
             else SHARD_ID_TO_SHARDED_DIM_TRANSPOSE[shard_id]
         )
+
+        # a fused checkpoint tensor holds every logical expert; keep this rank's slots,
+        # which follow the placement even when there are as many slots as experts
+        metadata = (
+            get_global_expert_location_metadata() if self.uses_expert_location else None
+        )
+        if not self.use_presharded_weights and (
+            metadata is not None or loaded_weight.shape[0] != expert_data.shape[0]
+        ):
+            loaded_weight = self._local_expert_slots(loaded_weight, metadata)
 
         # Case model weights
         if "weight" in weight_name:
