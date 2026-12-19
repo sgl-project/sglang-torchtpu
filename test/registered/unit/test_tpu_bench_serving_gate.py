@@ -20,6 +20,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from parameterized import parameterized
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tpu.evals import eval_support, model_config
@@ -194,6 +196,41 @@ class TestSweepArg(CustomTestCase):
         # silently shift every field after it rather than failing.
         with self.assertRaises(ValueError):
             eval_support.bench_sweep_arg([{**POINT, "workload": "8k:1k"}])
+
+    def test_empty_workload_raises(self):
+        with self.assertRaises(ValueError):
+            eval_support.bench_sweep_arg([{**POINT, "workload": ""}])
+
+    @parameterized.expand(
+        [
+            ("space_inside", "short chat"),
+            ("leading_space", " 8k1k"),
+            ("trailing_space", "8k1k "),
+            ("whitespace_only", "   "),
+            ("tab", "short\tchat"),
+            ("newline", "short\nchat"),
+            ("carriage_return", "short\rchat"),
+        ]
+    )
+    def test_whitespace_in_workload_raises(self, _name, workload):
+        # bench_serving.sh word-splits unquoted $SWEEP on whitespace, which splits
+        # a multi-word name into a malformed token (or strips/empties it).
+        with self.assertRaises(ValueError):
+            eval_support.bench_sweep_arg([{**POINT, "workload": workload}])
+
+    @parameterized.expand(
+        [
+            ("hyphen", "short-chat"),
+            ("underscore", "short_chat"),
+            ("alphanumeric", "8k1k"),
+            ("agentic", "agentic-4k"),
+        ]
+    )
+    def test_valid_workload_names(self, _name, workload):
+        self.assertEqual(
+            eval_support.bench_sweep_arg([{**POINT, "workload": workload}]),
+            f"16:8192:1024:{workload}",
+        )
 
     def test_missing_key_raises(self):
         with self.assertRaises(ValueError):
