@@ -47,6 +47,75 @@ def get_maybe_quantize_lhs(
     return True
 
 
+def resolve_scoped_exact_fp4_mode(
+    *,
+    size_m: int,
+    size_k: int | None = None,
+    tile_k: int,
+    lhs_quant_dtype: jnp.dtype | None,
+    lhs_quant_block_size: int | None,
+    rhs_quant_dtype: jnp.dtype | None,
+    rhs_quant_block_size: int | None,
+    rhs_has_scale: bool,
+    rhs_packing: int,
+    has_prequant_rhs: bool,
+    static_fp8_lhs: bool,
+    has_fp4_lhs: bool = False,
+    fp8_direct_write: bool = False,
+    fp4_acc_mode: int,
+    fast_lhs_quant: int,
+    scoped_w4a8_mode: int,
+    eo_fp8_mode: int,
+    tlp_mode: int,
+    w4a8_k_chain: int,
+    use_dedicated_w2_fp8_cache: bool,
+) -> tuple[int, bool]:
+    """Resolve effective SCOPED_EXACT_FP4 mode and whether explicitly disabled.
+
+    Returns ``(mode, explicit_killswitch)`` where ``mode`` defaults to ``5`` on
+    eligible exact-LHS FP4 prefill (``FP4_ACC_MODE=3``, ``FP4_LHS_QBS>=4096``,
+    ``GMM_FAST_LHS_QUANT>=1``, ``qbs=512``, ``GMM_SCOPED_W4A8=0``) when unset,
+    and respects explicit ``SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4`` overrides.
+    """
+    eligible = (
+        size_m > 4096
+        and rhs_quant_dtype is not None
+        and jnp.dtype(rhs_quant_dtype) == jnp.float4_e2m1fn
+        and rhs_has_scale
+        and rhs_quant_block_size == 512
+        and rhs_packing == 8
+        and lhs_quant_dtype == jnp.float8_e4m3fn
+        and lhs_quant_block_size is not None
+        and lhs_quant_block_size >= tile_k
+        and tile_k == 4096
+        and (size_k is None or size_k % tile_k == 0)
+        and not has_prequant_rhs
+        and not static_fp8_lhs
+        and not has_fp4_lhs
+        and not fp8_direct_write
+        and fp4_acc_mode == 3
+        and fast_lhs_quant >= 1
+        and int(envs.SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS.get() or 0) >= 4096
+        and not envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
+        and scoped_w4a8_mode == 0
+        and eo_fp8_mode == 0
+        and tlp_mode == 0
+        and w4a8_k_chain == 0
+        and not use_dedicated_w2_fp8_cache
+    )
+    if not eligible:
+        return 0, False
+    if envs.SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4.is_set():
+        val = int(envs.SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4.get() or 0)
+        if val not in (0, 5):
+            raise ValueError(
+                "SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4 must be 0 or 5, "
+                f"got {val}"
+            )
+        return val, (val == 0)
+    return 5, False
+
+
 # Util.
 def align_to(x, a):
     return pl.cdiv(x, a) * a
@@ -424,6 +493,7 @@ def inner_kernel(
     skip_lhs_scale_mul: bool = False,
     w4a8_k_chain_override: int | None = None,
     ep_size: int = 1,
+    scoped_exact_fp4_override: int | None = None,
 ):
     """Inner kernel invoked by emit_pipeline to perform matmul.
 
@@ -560,6 +630,7 @@ def inner_kernel(
                 and (_n_id or 0) > 0
             )
         )
+        _skip_lhs_sc = bool(skip_lhs_scale_mul and prequant_lhs_ready)
         _tlp_raw_early = (
             int(envs.SGLANG_TPU_MUSE_KERNEL_FP4_TWO_LEVEL_POW2.get() or 0)
             if (
@@ -570,6 +641,29 @@ def inner_kernel(
             )
             else 0
         )
+        if scoped_exact_fp4_override is not None:
+            _se_fp4_mode = int(scoped_exact_fp4_override)
+        else:
+            _se_fp4_mode, _ = resolve_scoped_exact_fp4_mode(
+                size_m=cfgs.dims.size_m,
+                size_k=cfgs.dims.size_k,
+                tile_k=cfgs.tiles.tile_k,
+                lhs_quant_dtype=cfgs.lhs_cfgs.quant_dtype,
+                lhs_quant_block_size=cfgs.lhs_cfgs.quant_block_size,
+                rhs_quant_dtype=cfgs.rhs_cfgs.quant_dtype,
+                rhs_quant_block_size=cfgs.rhs_cfgs.quant_block_size,
+                rhs_has_scale=cfgs.rhs_cfgs.has_scale,
+                rhs_packing=cfgs.rhs_cfgs.packing,
+                has_prequant_rhs=has_prequant_rhs,
+                static_fp8_lhs=_skip_lhs_sc,
+                fp4_acc_mode=fp4_acc_mode,
+                fast_lhs_quant=fast_lhs_quant,
+                scoped_w4a8_mode=scoped_w4a8_mode,
+                eo_fp8_mode=eo_fp8_mode,
+                tlp_mode=_tlp_raw_early,
+                w4a8_k_chain=w4a8_k_chain,
+                use_dedicated_w2_fp8_cache=(w2_fp8_cache_ref is not None),
+            )
         _use_4k_scf32 = False
         if use_scoped_w4a16_refs:
             tiled_lhs = None
@@ -580,6 +674,7 @@ def inner_kernel(
             use_scoped_w4a8_refs
             and (
                 scoped_w4a8_mode >= 1
+                or _se_fp4_mode >= 1
                 or (_tlp_raw_early >= 1 and w2_fp8_cache_ref is None)
             )
         ):
@@ -853,7 +948,6 @@ def inner_kernel(
                 and (prequant_lhs_fp8_ref is not None or _has_ext_pq_lhs_3d)
                 and prequant_lhs_scale_ref is not None
             )
-            _skip_lhs_sc = bool(skip_lhs_scale_mul and prequant_lhs_ready)
             _flq_zero_rmw = (
                 int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW.get() or 0)
                 if cfgs.dims.size_m > 4096
@@ -1229,7 +1323,7 @@ def inner_kernel(
                         load_lhs_scale_strip_fn=_load_lhs_scale_strip,
                         mh_outer=scoped_w4a8_mode in (3, 4, 5, 6),
                     )
-                if (use_scoped_w4a8_refs and scoped_w4a8_mode >= 1) or (
+                if (use_scoped_w4a8_refs and (scoped_w4a8_mode >= 1 or _se_fp4_mode >= 1)) or (
                     use_eo_strip_fp8 and eo_fp8_mode >= 2 and use_scoped_w4a8_refs
                 ):
                     from .prefill_gmm_opts import scoped_w4a8_strip_acc
@@ -1268,7 +1362,7 @@ def inner_kernel(
                         or (use_eo_strip_fp8 and eo_fp8_mode >= 2),
                         mh_outer=_use_mh_outer,
                         col_size=col_size,
-                        hoist_rhs_scale=(scoped_w4a8_mode >= 4),
+                        hoist_rhs_scale=(scoped_w4a8_mode >= 4) or (_se_fp4_mode >= 4),
                         w_fp8_cache_ref=(
                             w2_fp8_cache_ref if allow_w_fp8_cache else None
                         ),
@@ -1695,7 +1789,7 @@ def inner_kernel(
                     return _compute_strip_acc(g_s, g_e), _compute_strip_acc(u_s, u_e)
                 if (
                     use_scoped_w4a8_refs
-                    and scoped_w4a8_mode >= 1
+                    and (scoped_w4a8_mode >= 1 or _se_fp4_mode >= 1)
                     and not use_eo_strip_fp8
                 ):
                     from .prefill_gmm_opts import scoped_w4a8_dual_strip_acc
@@ -1727,7 +1821,7 @@ def inner_kernel(
                             and fp4_acc_mode != 3
                         ),
                         mh_outer=scoped_w4a8_mode in (3, 4, 5, 6),
-                        hoist_rhs_scale=scoped_w4a8_mode >= 4,
+                        hoist_rhs_scale=(scoped_w4a8_mode >= 4) or (_se_fp4_mode >= 4),
                         skip_lhs_scale_mul=_skip_lhs_sc,
                         k_chain=w4a8_k_chain,
                         gs_gate_val=gs_g,

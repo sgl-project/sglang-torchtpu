@@ -1603,6 +1603,11 @@ class TpuEnvs:
     # 3 = 2 + mh_outer<=48-VREG zero-spill tiling + 32-row K-half flq LHS quant (0 FP8 VMEM RMW);
     # 8 = 1 + hoist_rhs_scale=True + K-half quantize_3d_lhs_tile_to_fp8 (m_step=256, smaller IMEM).
     SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8 = EnvInt(0)
+    # Wave-9 scoped VMEM FP4 strip matmul for exact-LHS FP4 prefill (FP4_ACC_MODE=3,
+    # FP4_LHS_QBS >= 4096, GMM_FAST_LHS_QUANT >= 1, qbs=512, GMM_SCOPED_W4A8=0):
+    # 0 = explicit killswitch; 5 = scoped VMEM weight slicing + hoisted bf16 RHS scales
+    # without m_sub=128 split (0-ULP). When unset, defaults to 5 on exact-LHS FP4 prefill.
+    SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4 = EnvInt(0)
     # Wave-15 prefill MoE dynamic-K topk pruning (empty "" = off, 0-ULP).
     # Syntax: "<spec>" or "default=<spec>;4-57=<spec>;..." where <spec> is
     # "<cum_mass>:<min_p>:<min_k>[:<max_k>[:<renorm>]]" (e.g.
