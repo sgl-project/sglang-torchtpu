@@ -158,15 +158,12 @@ class TestSkippedOutputRetirement(CustomTestCase):
 
 
 class _QueueStream(_Stream):
-    """A stream of a single-queue backend: waits order nothing, and an event
-    covers only the work launched on the stream it is recorded on."""
+    """A stream of a single-queue backend: waits are recorded but order nothing,
+    and an event covers only the work launched on the stream it is recorded on."""
 
     def __init__(self, name):
         super().__init__(name)
         self.launched = []
-
-    def wait_event(self, event):
-        pass
 
 
 class _QueueEvent:
@@ -196,6 +193,8 @@ class TestSkippedOutputRetirementOnOneQueue(CustomTestCase):
         _route_accelerator_stream(self)
 
     def test_completion_covers_the_local_forward(self):
+        """A skipped output's completion must not finish before the local forward
+        when side streams fence nothing, and must not stall the current stream."""
         stage = _Stage()
         stage.device_module = _QueueDevice()
         stage.use_overlap_streams = False
