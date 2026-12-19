@@ -328,10 +328,10 @@ if [[ "$PD_DISAGG" == "1" ]]; then
     [[ -n "${SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT:-}" ]] && export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT
 fi
 
-# KV offload (HiCache) io backend: raiden skips the fused pool's whole-pool D2H
+# KV offload (HiCache) io backend: tpu-sync (Raiden) skips the fused pool's whole-pool D2H
 # precompile staging (which needs ~2x the KV pool in HBM); ratio 1 keeps the
 # host pool inside the pod memory request.
-HICACHE_IO_BACKEND=${HICACHE_IO_BACKEND:-raiden}
+HICACHE_IO_BACKEND=${HICACHE_IO_BACKEND:-tpu-sync}
 HICACHE_RATIO=${HICACHE_RATIO:-1}
 HICACHE_MEM_LAYOUT=page_first_fused
 
