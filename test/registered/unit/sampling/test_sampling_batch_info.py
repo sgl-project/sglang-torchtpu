@@ -1263,6 +1263,8 @@ class TestHostSamplingMode(CustomTestCase):
             forward_mode=ForwardMode.DECODE,
             is_prefill_only=False,
             return_logprob=False,
+            top_logprobs_nums=None,
+            token_ids_logprobs=None,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             return_pooled_hidden_states=False,
             return_hidden_states_before_norm=False,
@@ -1271,8 +1273,14 @@ class TestHostSamplingMode(CustomTestCase):
         batch._tpu_real_b = 3
         batch.seq_lens = torch.ones(8)
         self.assertTrue(policy.keep_outputs_padded(batch))
+        # RL rollouts: logprobs of the sampled tokens only.
+        batch.return_logprob = True
+        batch.top_logprobs_nums = [0, 0, 0]
+        batch.token_ids_logprobs = [None, None, None]
+        self.assertTrue(policy.keep_outputs_padded(batch))
         for obj, field, value in (
-            (batch, "return_logprob", True),
+            (batch, "top_logprobs_nums", [0, 2, 0]),
+            (batch, "token_ids_logprobs", [None, [5], None]),
             (batch, "is_prefill_only", True),
             (batch, "capture_hidden_mode", CaptureHiddenMode.FULL),
             (batch, "spec_info", object()),
@@ -1290,6 +1298,213 @@ class TestHostSamplingMode(CustomTestCase):
                 setattr(obj, field, value)
                 self.assertFalse(policy.keep_outputs_padded(batch))
                 setattr(obj, field, previous)
+
+    def test_extend_padding_with_logprobs_requires_no_prompt_logprobs(self):
+        from sglang.srt.model_executor.forward_mode import (
+            CaptureHiddenMode,
+            ForwardMode,
+        )
+        from sglang.srt.runtime_context import get_context
+        from sglang_tpu.compilation.decoder_compile_policy import (
+            Qwen3VLDecoderTpuCompilePolicy,
+        )
+
+        runtime = get_context().override_server_args(
+            tp_size=1, pp_size=1, enable_mixed_chunk=False
+        )
+        runtime.install()
+        self.addCleanup(runtime.restore)
+        config = SimpleNamespace(
+            is_generation=True,
+            use_ngram_embedding=False,
+            use_engram=False,
+            is_encoder_decoder=False,
+        )
+        policy = Qwen3VLDecoderTpuCompilePolicy(
+            model_runner=SimpleNamespace(model_config=config)
+        )
+        batch = SimpleNamespace(
+            sampling_info=self._host_info(2),
+            spec_info=None,
+            seq_lens=torch.ones(4),
+            _tpu_real_b=2,
+            forward_mode=ForwardMode.EXTEND,
+            is_prefill_only=False,
+            return_logprob=True,
+            top_logprobs_nums=[0, 0],
+            token_ids_logprobs=[None, None],
+            # logprob_start_len=-1 starts each request at its extend length.
+            extend_seq_lens_cpu=[5, 7, 0, 0],
+            extend_logprob_start_lens_cpu=[5, 7, 0, 0],
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            return_pooled_hidden_states=False,
+            return_hidden_states_before_norm=False,
+        )
+        self.assertTrue(policy.keep_outputs_padded(batch))
+        batch.extend_logprob_start_lens_cpu = [5, 3, 0, 0]
+        self.assertFalse(policy.keep_outputs_padded(batch))
+
+    def _mixed_rows(self, info):
+        info.temperatures = torch.tensor([[0.7], [1.0], [1.3]])
+        info.top_ks = torch.tensor([4, TOP_K_ALL, 9], dtype=torch.int32)
+        info.top_ps = torch.tensor([0.9, 0.8, 1.0])
+        info.min_ps = torch.tensor([0.0, 0.05, 0.1])
+        info.need_top_k_sampling = True
+        info.need_top_p_sampling = True
+        info.need_min_p_sampling = True
+        return info
+
+    def _padded_and_live(self, sampler, info, logits, positions, physical_rows):
+        """Sample the same rows at the physical bucket and at live rows."""
+        from dataclasses import replace
+
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+        size = len(info)
+        results = []
+        for padded in (True, False):
+            output = LogitsProcessorOutput(
+                next_token_logits=(
+                    torch.nn.functional.pad(logits, (0, 0, 0, physical_rows - size))
+                    if padded
+                    else logits.clone()
+                )
+            )
+            torch.manual_seed(0)
+            tokens = sampler(
+                output,
+                info if padded else replace(info, sampling_params_on_cpu=False),
+                True,
+                [0] * size,
+                [None] * size,
+                (
+                    torch.nn.functional.pad(positions, (0, physical_rows - size))
+                    if padded
+                    else positions
+                ),
+            )
+            rows = physical_rows if padded else size
+            self.assertEqual(tokens.shape, (rows,))
+            self.assertEqual(output.next_token_logprobs.shape, (rows,))
+            results.append((tokens[:size], output.next_token_logprobs[:size]))
+        return results
+
+    def test_sampled_token_logprobs_on_padded_rows_match_live_rows(self):
+        from sglang.srt.layers import sampler as sampler_module
+
+        def cpu_hash(seed, positions, columns):
+            # Stand-in for the native hash kernel; depends on every input.
+            return (
+                seed.to(torch.int64)[:, None] * 1000003
+                + positions[:, None] * 9176
+                + columns[None, :] * 2654435761
+            ) & 0xFFFFFFFF
+
+        eager_draw = sampler_module.multinomial_with_seed._torchdynamo_orig_callable
+        for patcher in (
+            patch.object(sampler_module, "multinomial_with_seed", eager_draw),
+            patch.object(sampler_module, "murmur_hash32", cpu_hash),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        logits = torch.randn(3, VOCAB_SIZE, generator=torch.Generator().manual_seed(1))
+        positions = torch.tensor([10, 20, 30])
+        cases = {
+            "greedy": dict(is_all_greedy=True, is_any_greedy=True),
+            "plain": {},
+            "mixed": "mixed",
+            "seeded": "seeded",
+        }
+        for deterministic in (False, True):
+            for name, case in cases.items():
+                with self.subTest(case=name, deterministic=deterministic):
+                    sampler = self._sampler()
+                    sampler.enable_deterministic = deterministic
+                    info = self._host_info(3)
+                    if case == "mixed":
+                        self._mixed_rows(info)
+                    elif case == "seeded":
+                        self._mixed_rows(info)
+                        # The seeded reference sampler rejects min-p.
+                        info.need_min_p_sampling = False
+                        info.sampling_seed = torch.tensor([42, 7, 123])
+                    else:
+                        for field, value in case.items():
+                            setattr(info, field, value)
+                    padded, live = self._padded_and_live(
+                        sampler, info, logits, positions, physical_rows=8
+                    )
+                    if name in ("greedy", "seeded"):
+                        # These draws do not depend on the row count (on CPU, bitwise).
+                        self.assertTrue(torch.equal(padded[0], live[0]))
+                        self.assertTrue(torch.equal(padded[1], live[1]))
+                    # Unseeded draws may differ by row count on TPU: check each
+                    # row's logprob against its own sampled token instead.
+                    expected = torch.log_softmax(logits / info.temperatures, dim=-1)
+                    for tokens, logprobs in (padded, live):
+                        torch.testing.assert_close(
+                            logprobs, expected.gather(1, tokens[:, None])[:, 0]
+                        )
+
+    def test_only_sampled_token_logprob_accepts_missing_lists(self):
+        from sglang_tpu.sampler import only_sampled_token_logprob
+
+        self.assertTrue(only_sampled_token_logprob(None, None))
+        self.assertTrue(only_sampled_token_logprob([0, 0], None))
+        self.assertFalse(only_sampled_token_logprob([0, 2], None))
+        self.assertFalse(only_sampled_token_logprob(None, [None, [5]]))
+
+    def test_base_sampler_sees_bucket_temperatures_only_for_sampled_rows(self):
+        """The true on-policy hook wraps Sampler.forward and pads what is short."""
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.layers.sampler import Sampler
+
+        sampler = self._sampler()
+        base_forward = Sampler.forward
+        seen = {}
+
+        def record(self_, output, info, *args, **kwargs):
+            seen["temperatures"] = info.temperatures
+            return base_forward(self_, output, info, *args, **kwargs)
+
+        for greedy in (False, True):
+            with self.subTest(greedy=greedy), patch.object(Sampler, "forward", record):
+                info = self._host_info(3)
+                info.temperatures = torch.tensor([[0.7], [1.0], [1.3]])
+                info.is_all_greedy = info.is_any_greedy = greedy
+                sampler(
+                    LogitsProcessorOutput(next_token_logits=torch.randn(8, VOCAB_SIZE)),
+                    info,
+                    True,
+                    [0] * 3,
+                    [None] * 3,
+                    torch.arange(8),
+                )
+                rows = [0.7, 1.0, 1.3] if greedy else [0.7, 1.0, 1.3] + [1.0] * 5
+                torch.testing.assert_close(
+                    seen["temperatures"][:, 0], torch.tensor(rows)
+                )
+
+    def test_padded_rows_refuse_logprobs_beyond_the_sampled_token(self):
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+        sampler = self._sampler()
+        for top_logprobs_nums, token_ids_logprobs in (
+            ([0, 2, 0], [None] * 3),
+            ([0] * 3, [None, [5], None]),
+        ):
+            with self.subTest(top=top_logprobs_nums, ids=token_ids_logprobs):
+                with self.assertRaisesRegex(ValueError, "live-row logits"):
+                    sampler(
+                        LogitsProcessorOutput(
+                            next_token_logits=torch.zeros(8, VOCAB_SIZE)
+                        ),
+                        self._host_info(3),
+                        True,
+                        top_logprobs_nums,
+                        token_ids_logprobs,
+                        torch.arange(8),
+                    )
 
     def test_seeded_bucket_sampling_matches_live_rows(self):
         from dataclasses import replace

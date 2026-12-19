@@ -11,6 +11,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
 from sglang.srt.arg_groups.validation_hook import (
     check_pipeline_parallel_compat as core_check_pipeline_parallel_compat,
@@ -22,12 +24,10 @@ from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state imp
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import pp_stage_chips
 from sglang_tpu.envs import envs
-from sglang_tpu.hooks.pipeline_parallel import (
-    check_pipeline_parallel_compat,
-    skip_spec_op_precompile_without_draft,
-)
+from sglang_tpu.hooks.pipeline_parallel import check_pipeline_parallel_compat
 from sglang_tpu.pp_scheduler import _check_aux_capture_relay
 from sglang_tpu.pp_wave import num_relayed_aux_slots
+from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 
@@ -139,6 +139,31 @@ class TestPipelineParallelValidation(CustomTestCase):
         _apply(args)
         self.assertEqual(args.pp_async_batch_depth, 0)
 
+    def test_buffered_handoff_defaults_to_async_batch_depth_one(self):
+        """The buffered hand-off runs at depth 1 like the wave unless asked;
+        deeper loops measured slower on GPT-OSS-120B PP8 prefill."""
+        with envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True):
+            for pp in (8, 4, 2):
+                with self.subTest(pp=pp):
+                    args = _args(pp_size=pp, tp_size=1, enable_torch_compile=True)
+                    _apply(args)
+                    self.assertEqual(resolution_result(args, "pp_async_batch_depth"), 1)
+
+    def test_buffered_keeps_an_explicit_async_batch_depth(self):
+        with envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True):
+            for depth in (1, 2, 6):
+                with self.subTest(depth=depth):
+                    args = _args(
+                        pp_size=8,
+                        tp_size=1,
+                        enable_torch_compile=True,
+                        pp_async_batch_depth=depth,
+                    )
+                    _apply(args)
+                    self.assertEqual(
+                        resolution_result(args, "pp_async_batch_depth"), depth
+                    )
+
     def test_pipeline_validation_honors_prior_resolution(self):
         args = _args(enable_torch_compile=True)
         declare_resolution(args, "test.pipeline", pp_size=8)
@@ -174,9 +199,24 @@ class TestPipelineParallelValidation(CustomTestCase):
                 )
                 prepare_tpu_env.assert_called_once_with(16, setup_slicebuilder=True)
 
+    def test_accepts_tensor_parallel_quad_stages(self):
+        for ep_size in (1, 4):
+            with self.subTest(ep_size=ep_size):
+                prepare_tpu_env = _apply(
+                    _args(
+                        pp_size=2,
+                        tp_size=4,
+                        ep_size=ep_size,
+                        enable_torch_compile=True,
+                    )
+                )
+                prepare_tpu_env.assert_called_once_with(8, setup_slicebuilder=True)
+
     def test_rejects_unsupported_tensor_parallel_stages(self):
         for overrides in (
-            dict(tp_size=4),
+            dict(tp_size=8),
+            dict(tp_size=4, ep_size=2),
+            dict(tp_size=4, attn_dp_size=2),
             dict(tp_size=2, attn_dp_size=2),
             dict(tp_size=2, ep_size=4),
         ):
@@ -320,23 +360,55 @@ class TestEagle3PipelineParallelCompat(CustomTestCase):
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
             envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
         ):
-            # Core's DFlash worker builds its draft on every stage.
-            with self.assertRaisesRegex(AssertionError, "only supports EAGLE"):
+            # Core now admits DFLASH PP prefill directly and rejects non-prefill.
+            check_pipeline_parallel_compat(
+                core_check_pipeline_parallel_compat, _compat_cfg(**cfg)
+            )
+            with self.assertRaisesRegex(AssertionError, "disaggregation-mode=prefill"):
                 check_pipeline_parallel_compat(
-                    core_check_pipeline_parallel_compat, _compat_cfg(**cfg)
+                    core_check_pipeline_parallel_compat,
+                    _compat_cfg(**{**cfg, "disaggregation_mode": "null"}),
                 )
 
     def test_stage_without_draft_skips_spec_op_precompile(self):
-        original = Mock()
-        scheduler = SimpleNamespace(draft_worker=SimpleNamespace(draft_worker=None))
-        skip_spec_op_precompile_without_draft(original, scheduler)
-        original.assert_not_called()
+        # Under PP only the last stage hosts the draft.
+        target_runner = Mock()
+        with patch("sglang_tpu.spec_op_precompile.precompile_spec_v2_ops") as compile_:
+            TpuSchedulerExtension().precompile_spec_ops(
+                target_runner=target_runner,
+                draft_worker=SimpleNamespace(draft_worker=None),
+                vocab_size=32,
+            )
+        compile_.assert_not_called()
+        self.assertEqual(target_runner.mock_calls, [])
 
     def test_stage_with_draft_precompiles_spec_ops(self):
-        original = Mock()
-        scheduler = SimpleNamespace(draft_worker=SimpleNamespace(draft_worker=object()))
-        skip_spec_op_precompile_without_draft(original, scheduler)
-        original.assert_called_once_with(scheduler)
+        from sglang_tpu.compilation.spec_decode_compile_policy import (
+            BaseSpecDecodeCompilePolicyMixin,
+        )
+
+        policy = object.__new__(BaseSpecDecodeCompilePolicyMixin)
+        policy.b_bucketer = SimpleNamespace(buckets=[1, 2])
+        policy.draft_token_num = 4
+        draft_runner = SimpleNamespace(
+            model=SimpleNamespace(config=SimpleNamespace(vocab_size=32))
+        )
+        with (
+            patch(
+                "sglang_tpu.scheduler_extension.get_draft_recurrent_hidden_state_spec",
+                return_value=(16, torch.float32),
+            ),
+            patch("sglang_tpu.spec_op_precompile.precompile_spec_v2_ops") as compile_,
+        ):
+            TpuSchedulerExtension().precompile_spec_ops(
+                target_runner=SimpleNamespace(compile_policy=policy, device="cpu"),
+                draft_worker=SimpleNamespace(
+                    draft_worker=SimpleNamespace(draft_runner=draft_runner)
+                ),
+                vocab_size=32,
+            )
+        compile_.assert_called_once()
+        self.assertEqual(compile_.call_args.kwargs["physical_batch_buckets"], [1, 2])
 
     def test_model_without_relay_rejects_captures_before_the_last_stage(self):
         model = SimpleNamespace(

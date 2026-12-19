@@ -204,6 +204,20 @@ class DeviceMixin:
         """[Active] Whether pinned host memory is available for a target device."""
         return False
 
+    def supports_async_h2d_without_pinned_memory(self) -> bool:
+        """[Active] Whether a non-blocking host-to-device copy from pageable memory
+        is enqueued behind prior device work and takes the host bytes during the
+        call, so ``async_h2d`` can stay asynchronous without pinned memory and
+        callers may reuse or free the host buffer right away."""
+        return False
+
+    def supports_async_d2h_without_pinned_memory(self) -> bool:
+        """[Active] Whether a non-blocking device-to-host copy into pageable memory
+        is enqueued behind prior device work and keeps its source alive until done,
+        so ``async_d2h`` can stay asynchronous without pinned memory or
+        ``record_stream``. Callers must still wait on an event before reading."""
+        return False
+
     @contextmanager
     def reindex_device_id(self, device_id: int) -> Iterator[int]:
         """[Active] Temporarily remap a physical device to logical device 0."""

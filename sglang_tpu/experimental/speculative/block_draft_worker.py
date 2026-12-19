@@ -13,6 +13,7 @@ import msgspec
 import torch
 from torch import nn
 
+from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.utils.common import PPMissingLayer
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -32,6 +33,9 @@ from sglang_tpu.experimental.compilation.block_compile_policy import (
 from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import (
     DraftKvRing,
     DraftKvRingFloors,
+)
+from sglang_tpu.experimental.speculative.draft_kv_retention import (
+    selects_retained_extend_rows,
 )
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
 from sglang_tpu.experimental.speculative.spec_ops import sample_tokens
@@ -60,7 +64,7 @@ class DraftSampling(msgspec.Struct, frozen=True):
     """Per-row draft sampling params, the TP sync and the hash_uniforms step.
 
     Called as a DraftSampler it samples one dense step from the TPU generator and
-    syncs it; DFlash2 instead walks its whole lattice on rng_step, unsynced.
+    syncs it; DFlash2 and DSpark instead walk their whole block on rng_step, unsynced.
     """
 
     temperatures: torch.Tensor
@@ -96,6 +100,17 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     # Set by alloc_memory_pool when the draft KV lives in a per-request ring.
     kv_ring: DraftKvRing | None = None
     kv_ring_floors: DraftKvRingFloors | None = None
+    # Whether the worker seeds per-request draft state after extend and commit.
+    seeds_draft_state = False
+
+    def _draft_model_config(self, model_config: ModelConfig) -> ModelConfig:
+        # The KV writer fills one pool: a draft mixing window and full layers keeps
+        # every layer in the full pool, its window layers masking by position.
+        if model_config.is_hybrid_swa and model_config.full_attention_layer_ids:
+            model_config.is_hybrid_swa = model_config.is_layer_types_hybrid_swa = False
+            model_config.swa_attention_layer_ids = None
+            model_config.full_attention_layer_ids = None
+        return model_config
 
     def alloc_memory_pool(
         self,
@@ -193,12 +208,24 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         bonus_tokens: torch.Tensor,
         draft_lattice: DraftLattice | None,
         sampler: DraftSampler,
+        req_pool_indices: torch.Tensor,
     ) -> SampledDrafts:
         """Sampled [pbs, gamma] drafts and the [pbs, gamma, V] logits q was drawn from.
 
-        block_hidden is the [pbs, block_width, H] draft block output. The greedy
+        block_hidden is the flat [pbs * block_width, H] draft block output. The greedy
         drafts come from the draft graph itself (sample_draft_tokens_tpu).
         """
+
+    def seed_draft_state(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        last_rows: torch.Tensor,
+        stride: int,
+        req_pool_indices: torch.Tensor,
+    ) -> None:
+        """Seed request i's draft state from target_hidden row i * stride + last_rows[i]."""
+        raise NotImplementedError(f"{type(self).__name__} keeps no draft state.")
 
     def warmup_draft_lattice(
         self, *, block_hidden: torch.Tensor, bonus_tokens: torch.Tensor
@@ -235,12 +262,64 @@ class TpuBlockDraftWorker(TpuDraftWorker):
             return pool
         return None
 
+    @property
+    def draft_window(self) -> int | None:
+        """Sliding window of a windowed (all-SWA) draft in an SWAKVPool, else None."""
+        if (
+            self.kv_ring is not None
+            or self.swa_ring_pool is not None
+            or not isinstance(self.model_runner.token_to_kv_pool, SWAKVPool)
+        ):
+            return None
+        window = self._draft_model().get_attention_sliding_window_size()
+        if window is None:
+            raise ValueError("A draft in the SWA pool needs sliding_attention layers.")
+        return window
+
     def precompile_draft(self) -> None:
         self._compile_policy().precompile_draft(
             self.model_runner.attn_backend,
             kv_writer=self._write_draft_kv_eager,
             block_width=self.block_width,
         )
+        if (
+            self.full_to_swa is not None
+            and self.draft_window is not None
+            and selects_retained_extend_rows(get_disagg().disaggregation_mode)
+        ):
+            self._precompile_extend_row_gather()
+
+    def extend_row_bucket(self, num_rows: int) -> int:
+        """Token bucket the extend KV writer pads num_rows to."""
+        t_bucketer = self._compile_policy().t_bucketer
+        assert t_bucketer is not None
+        return t_bucketer.next_bucket(num_rows)
+
+    def gather_extend_rows(
+        self, target_hidden: torch.Tensor, row_index: torch.Tensor
+    ) -> torch.Tensor:
+        """Rows row_index (a [bucket] int32 device tensor) of the extend's target hidden."""
+        assert row_index.dtype == torch.int32, row_index.dtype
+        return torch.index_select(target_hidden, 0, row_index)
+
+    def _precompile_extend_row_gather(self) -> None:
+        # Every (hidden bucket, smaller row bucket) pair the extend can gather.
+        compile_policy = self._compile_policy()
+        t_bucketer = compile_policy.t_bucketer
+        assert t_bucketer is not None
+        device = self.model_runner.device
+        for rows in t_bucketer.buckets:
+            target_hidden = torch.zeros(
+                (rows, compile_policy.dflash_target_hidden_size),
+                dtype=self.model_runner.dtype,
+                device=device,
+            )
+            for kept in t_bucketer.buckets:
+                if kept < rows:
+                    self.gather_extend_rows(
+                        target_hidden,
+                        torch.zeros((kept,), dtype=torch.int32, device=device),
+                    )
 
     def write_draft_kv(
         self,

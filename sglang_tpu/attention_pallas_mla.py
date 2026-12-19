@@ -345,6 +345,7 @@ class TpuPallasMlaAttnBackend(TpuPallasRpaV3AttnBackend):
         k_rope: Optional[torch.Tensor],
         kv_lens: Optional[torch.Tensor] = None,
         page_indices: Optional[torch.Tensor] = None,
+        q_head_num: Optional[int] = None,
     ) -> tuple:
         """The MLA op's positional arguments for one layer."""
         assert self.forward_metadata is not None, (
@@ -362,19 +363,18 @@ class TpuPallasMlaAttnBackend(TpuPallasRpaV3AttnBackend):
         kv_lora_rank = layer.v_head_dim
         rope_dim = layer.qk_head_dim - layer.v_head_dim
         num_tokens = q.shape[0]
+        q_heads = q_head_num if q_head_num is not None else layer.tp_q_head_num
 
         # q arrives as [T, H, kv_lora_rank] from forward_absorb_core but is
         # NON-contiguous (bmm(...).transpose(0, 1)). The torch->JAX pallas
         # bridge hands the raw buffer to the kernel, so every input must be
         # made dense explicitly or the kernel reads scrambled data.
-        ql_nope = q.reshape(num_tokens, layer.tp_q_head_num, kv_lora_rank).contiguous()
+        ql_nope = q.reshape(num_tokens, q_heads, kv_lora_rank).contiguous()
         if rope_dim == 0:
             # NoPE model: the kernels need a rope segment, so attend with zeros.
-            q_pe = q.new_zeros(num_tokens, layer.tp_q_head_num, NOPE_MLA_ROPE_DIM)
+            q_pe = q.new_zeros(num_tokens, q_heads, NOPE_MLA_ROPE_DIM)
         else:
-            q_pe = q_rope.reshape(
-                num_tokens, layer.tp_q_head_num, rope_dim
-            ).contiguous()
+            q_pe = q_rope.reshape(num_tokens, q_heads, rope_dim).contiguous()
         # Q stays bf16 (the combination upstream tests); only the stored
         # latents take the cache dtype.
         new_kv_c, new_k_pe, k_scale, v_scale = mla_latents_for_store(

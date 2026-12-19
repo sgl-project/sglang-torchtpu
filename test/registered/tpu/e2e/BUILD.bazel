@@ -16,7 +16,7 @@ sglang_tpu_e2e_test(
     ],
     deps = [
         "//python:tpu_launcher_test_support",
-        "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
     ],
 )
 
@@ -29,7 +29,7 @@ sglang_tpu_e2e_test(
     deps = [
         "//benchmark/tpu:python_configs",
         "//python:sglang",
-        "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
     ],
 )
 
@@ -41,7 +41,7 @@ sglang_tpu_e2e_test(
     tags = ["requires-tpu-v7x"],
     deps = [
         "//python:sglang",
-        "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
     ],
 )
 
@@ -63,7 +63,7 @@ py_library(
         deps = [
             ":true_on_policy_base",
             "//python:sglang",
-            "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+            "@torch_tpu//csrc/common:pywrap_torch_tpu",
         ],
     )
     for model in [
@@ -82,7 +82,7 @@ sglang_tpu_e2e_test(
     tags = ["requires-tpu-v7x"],
     deps = [
         "//python:sglang",
-        "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
     ],
 )
 
@@ -94,7 +94,7 @@ sglang_tpu_e2e_test(
     tags = ["requires-tpu-v7x"],
     deps = [
         "//python:sglang",
-        "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
     ],
 )
 
@@ -109,7 +109,7 @@ sglang_tpu_e2e_test(
     tags = ["requires-tpu-v7x"],
     deps = [
         "//python:sglang",
-        "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
     ],
 )
 
@@ -121,7 +121,7 @@ sglang_tpu_e2e_test(
     tags = ["requires-tpu-v7x"],
     deps = [
         "//python:sglang",
-        "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
     ],
 )
 
@@ -150,7 +150,7 @@ sglang_tpu_e2e_test(
     deps = [
         ":bench_matrix_base",
         "//python:sglang",
-        "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
     ],
 )
 
@@ -167,7 +167,7 @@ sglang_tpu_e2e_test(
     deps = [
         ":bench_matrix_base",
         "//python:sglang",
-        "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
     ],
 )
 
@@ -184,7 +184,7 @@ sglang_tpu_e2e_test(
     deps = [
         ":bench_matrix_base",
         "//python:sglang",
-        "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
     ],
 )
 
@@ -201,6 +201,6 @@ sglang_tpu_e2e_test(
     deps = [
         ":bench_matrix_base",
         "//python:sglang",
-        "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
     ],
 )

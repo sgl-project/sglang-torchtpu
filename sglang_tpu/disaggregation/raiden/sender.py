@@ -27,7 +27,14 @@ from sglang_tpu.disaggregation.raiden.chunk_plan import (
     chunk_pull_window,
     whole_pull_registration,
 )
-from sglang_tpu.disaggregation.raiden.common import _tcp_endpoint, logger
+from sglang_tpu.disaggregation.raiden.common import (
+    _tcp_endpoint,
+    discard_trace_meta_locked,
+    is_profiler_enabled,
+    logger,
+    record_trace_meta_locked,
+    trace_transfer_span,
+)
 from sglang_tpu.disaggregation.raiden.serde import (
     Blocks,
     Chunk,
@@ -155,6 +162,9 @@ class RaidenSenderMixin:
         untouched; a room this rank does not know yet is tombstoned, so an
         abort that outruns the pull request (they travel on different
         sockets) or the sender's creation still wins.
+
+        The room's registered reads stop holding its pages here rather than
+        at raiden's deadline (see _supersede_sender_reads_locked).
         """
         try:
             _, room_frame, *_ = msg
@@ -176,6 +186,7 @@ class RaidenSenderMixin:
             if status == KVPoll.Success:
                 return
             self._mark_aborted_locked(room)
+            self._supersede_sender_reads_locked(room)
             if status is None:
                 return
             self._fail_room_unless_failed_locked(
@@ -381,6 +392,10 @@ class RaidenSenderMixin:
                     window.chunk_offset : window.chunk_offset + window.length
                 ]
                 index = self._prefill.chunk_seq.get(room, 0)
+                # Raiden reports a read by its id alone, and still owes one for
+                # each unread chunk of an earlier use of this room.
+                while f"{room}#{index}" in self._superseded_sender_reads:
+                    index += 1
                 self._prefill.chunk_seq[room] = index + 1
                 # Independent prefills share a decoder's native UUID map.
                 # Zero means no transfer; reshard RPCs require signed int64.
@@ -391,9 +406,9 @@ class RaidenSenderMixin:
                 room, self._ensure_engine(), req_id, uuid, block_ids
             )
             with self._state_lock:
-                # Registration may block while an abort seals the room. Keep
-                # the native lease, but never publish a fresh pull after the
-                # tombstone is visible.
+                # Registration may block while an abort seals the room: never
+                # publish a pull for it then. A decode ABORT leaves this read no
+                # lease; a local abort keeps it until raiden settles the read.
                 if room in self._aborted:
                     return
             payload = Chunk(
@@ -404,7 +419,7 @@ class RaidenSenderMixin:
                 total_pages=total_pages,
                 blocks=block_ids,
                 endpoint=self.raiden_endpoint or "",
-                kv_layout=self.kv_layout,
+                kv_layout=self.raiden_kv_layout,
             ).to_frames()
             endpoint = _tcp_endpoint(ip=addr[0], port=addr[1])
             try:
@@ -499,7 +514,9 @@ class RaidenSenderMixin:
             or (self._pipeline is not None and room in self._pipeline.replies)
         )
 
-    def finish_bootstrap_if_decode_requested(self, room: int) -> bool:
+    def finish_bootstrap_if_decode_requested(
+        self, room: int, *, allow_create: bool = False
+    ) -> bool:
         """Moves ``room`` from Bootstrapping to WaitingForInput once the decode
         has requested its KV, and reports whether it has.
 
@@ -507,6 +524,11 @@ class RaidenSenderMixin:
         pages, so a prefill admitted on it never parks KV the decode cannot
         take. The check and the update are one step under the lock, so a
         concurrent abort is never overwritten.
+
+        When ``allow_create`` is True (PP prefill receiving ``PIPELINE_REQ``),
+        an unseen room that has not been cleared is published directly as
+        ``WaitingForInput`` (and replicated to PP0's ``PPConsensusStore``) even
+        before ``RaidenKVSender.__init__`` runs on that stage.
         """
         with self._state_lock:
             if room in self._aborted or not self._decode_requested_locked(room):
@@ -516,8 +538,13 @@ class RaidenSenderMixin:
                 and self.dram_offload_channel.prefix_pull_open_locked(room)
             ):
                 return False
-            if self.request_status.get(room) == KVPoll.Bootstrapping:
+            current = self.request_status.get(room)
+            if current == KVPoll.Bootstrapping:
                 self.update_status(room, KVPoll.WaitingForInput)
+            elif allow_create and current is None:
+                cleared = getattr(self, "_cleared_rooms", None)
+                if cleared is None or room not in cleared:
+                    self.update_status(room, KVPoll.WaitingForInput)
             return True
 
     def awaiting_decode_since(self, room: int, since: float) -> Optional[float]:
@@ -574,9 +601,10 @@ class RaidenSenderMixin:
         consumer may not pull them until later, so the lease starts before
         the potentially blocking registration and ends when poll_stats
         reports the request id settled: raiden expires a read nobody pulls at
-        its own deadline and reports it, so no second timer runs here. The
-        one exception is an unread chunk lease of a room whose closing read
-        has settled, which ends early (see _settle_sender_reads_locked). A
+        its own deadline and reports it, so no second timer runs here. Two
+        cases end early: an unread chunk lease of a room whose closing read
+        has settled (see _settle_sender_reads_locked), and every lease of a
+        room the decode aborted (see _supersede_sender_reads_locked). A
         false return means raiden accepted no work, so no lease is left
         behind; a registration failure fails the room.
         """
@@ -584,8 +612,18 @@ class RaidenSenderMixin:
             if room in self._aborted:
                 return
             self._send_reads.setdefault(room, set()).add(req_id)
+            if is_profiler_enabled():
+                record_trace_meta_locked(self, req_id, uuid, len(block_ids))
         try:
-            accepted = bool(engine.register_read(req_id, uuid, block_ids))
+            with trace_transfer_span(
+                self,
+                "KV_Cache_Prefill_Register_Blocks",
+                room=room,
+                req_id=req_id,
+                uuid=uuid,
+                num_blocks=len(block_ids),
+            ):
+                accepted = bool(engine.register_read(req_id, uuid, block_ids))
         except Exception as exc:
             with self._state_lock:
                 self._discard_sender_read_locked(room, req_id)
@@ -611,12 +649,30 @@ class RaidenSenderMixin:
         )
 
     def _discard_sender_read_locked(self, room: int, req_id: str) -> None:
+        # Raiden took no work for it, so it will never report the id.
+        self._superseded_sender_reads.discard(req_id)
+        discard_trace_meta_locked(self, req_id)
         reads = self._send_reads.get(room)
         if reads is None:
             return
         reads.discard(req_id)
         if not reads:
             self._send_reads.pop(room, None)
+
+    def _supersede_sender_reads_locked(self, room: int) -> None:
+        """Drop the room's unsettled read leases after the decode aborted it.
+
+        The decode sends ABORT only once it will not use the room's KV (it
+        has failed the room for good, or already received all of it), so it
+        never uses what a read of these pages returns, even one already in
+        flight; and a read leaves the pages unchanged.
+        Raiden cannot cancel the reads: _drain_engine absorbs each expiry or
+        late completion it reports instead of failing or finishing the room.
+        """
+        reads = self._send_reads.pop(room, set())
+        self._superseded_sender_reads.update(
+            reads - self._completed_send - self._native_failed
+        )
 
     def _settle_sender_reads_locked(self) -> None:
         settled = self._completed_send | self._native_failed
@@ -648,9 +704,10 @@ class RaidenSenderMixin:
         While any holds, the pages must not be handed back -- the transfer
         would read them under their next owner. A read the decode never
         comes for is expired by raiden at its own deadline and settles
-        through poll_stats like any other, except an unread chunk read of a
-        room whose closing read has settled: the decode will never pull it,
-        so it stops counting then (see _settle_sender_reads_locked).
+        through poll_stats like any other, except where the decode will
+        never pull the read: an unread chunk read of a room whose closing
+        read has settled (see _settle_sender_reads_locked), and any read of
+        a room the decode aborted (see _supersede_sender_reads_locked).
         """
         if self._pipeline is not None:
             return self._pipeline.active(room)
@@ -769,7 +826,7 @@ class RaidenSenderMixin:
                 state_blocks=state_rows,
                 state_endpoint=self.state_raiden_endpoint or "",
                 state_meta=state_meta,
-                kv_layout=self.kv_layout,
+                kv_layout=self.raiden_kv_layout,
                 draft_endpoint=self.draft_raiden_endpoint or "",
                 draft_swa_blocks=draft_swa_blocks,
                 **page_tag_fields(blocks, swa_blocks),
@@ -925,7 +982,7 @@ class RaidenSenderMixin:
                 total_pages=total_pages,
                 blocks=block_ids,
                 src_rank=self._local_rank,
-                kv_layout=self.kv_layout,
+                kv_layout=self.raiden_kv_layout,
             ).to_frames()
             endpoint = _tcp_endpoint(ip=addr[0], port=addr[1])
             self._send_multipart_locked(endpoint, payload)
@@ -991,7 +1048,7 @@ class RaidenSenderMixin:
                 src_rank=self._local_rank,
                 aux_blob=aux_blob,
                 prefill_swa_blocks=swa_blocks,
-                kv_layout=self.kv_layout,
+                kv_layout=self.raiden_kv_layout,
             ).to_frames()
             self._send_multipart_locked(endpoint, payload)
 
@@ -1164,7 +1221,15 @@ class RaidenSenderMixin:
                 dst_block_ids=decode_swa_blocks,
                 live_tokens=[self.kv_args.page_size] * n,
             )
-            engine.register_active_plan(room, req, is_sender=True)
+            with trace_transfer_span(
+                self,
+                "KV_Cache_Prefill_Register_Blocks",
+                room=room,
+                req_id=swa_req_id,
+                uuid=room,
+                num_blocks=len(swa_blocks),
+            ):
+                engine.register_active_plan(room, req, is_sender=True)
             host_blocks = engine.plan_host_blocks(room, swa_blocks)
             fut = engine.d2h(swa_blocks, host_blocks, [1] * len(swa_blocks))
             deadline = self._monotonic() + self._timeout_s
@@ -1189,6 +1254,16 @@ class RaidenSenderMixin:
                         layer_idx,
                         parallelism=self._transfer_parallelism,
                     )
+            with trace_transfer_span(
+                self,
+                "KV_Cache_Prefill_Send_Complete",
+                room=room,
+                req_id=swa_req_id,
+                uuid=room,
+                num_blocks=len(swa_blocks),
+                emit_blocks=False,
+            ):
+                pass
             # INFO, not debug: this is the only evidence the window actually
             # crossed. Everything else about a hybrid reshard looks identical
             # whether or not it did, and the integration test greps for it.
@@ -1338,7 +1413,15 @@ class RaidenSenderMixin:
         # receiver matches on src_block_id (the prefill device blocks it
         # learned via RESHARD_BLOCKS), which is unaffected by where the bytes
         # are staged.
-        engine.register_active_plan(uuid, req, is_sender=True)
+        with trace_transfer_span(
+            self,
+            "KV_Cache_Prefill_Register_Blocks",
+            room=room,
+            req_id=req_id,
+            uuid=uuid,
+            num_blocks=len(prefill_blocks),
+        ):
+            engine.register_active_plan(uuid, req, is_sender=True)
         fut = None
         try:
             host_blocks = engine.plan_host_blocks(uuid, prefill_blocks)
@@ -1374,6 +1457,16 @@ class RaidenSenderMixin:
                         layer_idx,
                         parallelism=self._transfer_parallelism,
                     )
+            with trace_transfer_span(
+                self,
+                "KV_Cache_Prefill_Send_Complete",
+                room=room,
+                req_id=req_id,
+                uuid=uuid,
+                num_blocks=len(prefill_blocks),
+                emit_blocks=False,
+            ):
+                pass
         finally:
             # Frees the plan's staging on the sender; the receiver's is freed
             # when its upload completes. A copy that timed out but is still
@@ -1435,6 +1528,9 @@ class RaidenKVSender(CommonKVSender):
         # are ordered by _state_lock: one of them fails the room.
         if not self.kv_mgr.is_dummy_cp_rank:
             with self.kv_mgr._state_lock:
+                cleared = getattr(self.kv_mgr, "_cleared_rooms", None)
+                if cleared is not None:
+                    cleared.pop(self.bootstrap_room, None)
                 if self.bootstrap_room in self.kv_mgr._aborted:
                     self._decode_told = True
                     self.kv_mgr._fail_room_locked(
@@ -1629,6 +1725,16 @@ class RaidenKVSender(CommonKVSender):
         self.clear()
         raise KVTransferError(self.bootstrap_room, reason)
 
+    def peek_failure_exception(self) -> KVTransferError:
+        with self.kv_mgr.failure_lock:
+            reason = self.kv_mgr.failure_records.get(
+                self.bootstrap_room, "Raiden send failed"
+            )
+        return KVTransferError(self.bootstrap_room, reason)
+
     def clear(self) -> None:
+        mark_cleared = getattr(self.kv_mgr, "mark_room_cleared", None)
+        if mark_cleared is not None:
+            mark_cleared(self.bootstrap_room)
         super().clear()
         self.kv_mgr.clear_room(self.bootstrap_room)

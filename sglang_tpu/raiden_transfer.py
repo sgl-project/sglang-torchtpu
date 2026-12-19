@@ -160,22 +160,36 @@ class RaidenKVTransfer:
         tensors = [
             t for pool in (device_pool, *draft_pools) for t in page_major_tensors(pool)
         ]
+        self.layer_num = len(tensors)
+        self._device_tensors = [[t] for t in tensors]
+        self._host_transfers: dict[str, HostTransferStatus | None] = {}
+        # Registered reads the caller stopped waiting for (withdraw_read),
+        # until raiden reports them settled.
+        self._withdrawn: set[str] = set()
+        self._host_control_port = 0
+        if not tensors:
+            # A pipeline stage with zero full-attention (and draft) layers has
+            # no KV page tensors to DMA; keep host page bookkeeping in lockstep
+            # with the other stages while treating backup/load as no-ops.
+            self._mgr = None
+            logger.info(
+                "Raiden KV transfer ready (no-op): 0 tensors, %d host pages",
+                num_host_pages,
+            )
+            return
         if len({t.shape[0] for t in tensors}) != 1:
             raise ValueError(
                 "Raiden HiCache needs every target and draft page tensor to hold "
                 f"the same number of pages; got {sorted({t.shape[0] for t in tensors})}"
             )
-        self.layer_num = len(tensors)
 
         # outer list = raiden "layer" (one per tensor), inner list = shard (one
         # per TPU core here). Keep-alive: the buffers must outlive raiden.
-        self._device_tensors = [[t] for t in tensors]
         # raiden issues ``d2h`` / ``h2d`` copies on a background thread only
         # when this variable is set; otherwise the calls block the scheduler
         # thread until every per-layer copy has been submitted. The manager
         # reads it in its constructor.
         os.environ["RAIDEN_ENABLE_ASYNC_DISPATCH"] = "1"
-        self._host_transfers: dict[str, HostTransferStatus | None] = {}
 
         def build(control_port: int):
             return KVCacheManager(
@@ -234,7 +248,7 @@ class RaidenKVTransfer:
         n = len(device_page_ids)
         assert n == len(host_page_ids)
         # raiden reads an empty page list as the whole layer buffer.
-        if n == 0:
+        if n == 0 or self._mgr is None:
             return NOOP_EVENT
         fut = self._mgr.d2h(device_page_ids, host_page_ids, [1] * n)
         return RaidenFutureEvent(fut)
@@ -245,7 +259,7 @@ class RaidenKVTransfer:
         """Host->device (H2D): load host pages back into the fused KV buffer."""
         n = len(host_page_ids)
         assert n == len(device_page_ids)
-        if n == 0:
+        if n == 0 or self._mgr is None:
             return NOOP_EVENT
         fut = self._mgr.h2d(host_page_ids, device_page_ids, [1] * n)
         return RaidenFutureEvent(fut)
@@ -258,7 +272,11 @@ class RaidenKVTransfer:
     def register_read(self, req_id: str, uuid: int, block_ids: list[int]) -> None:
         """Keep the host source pages pinned until ``poll_transfer`` reports
         terminal."""
-        if req_id in self._host_transfers:
+        if self._mgr is None:
+            raise RuntimeError(
+                "Raiden host transfer requires at least one registered tensor"
+            )
+        if req_id in self._host_transfers or req_id in self._withdrawn:
             raise ValueError(f"Raiden transfer request already tracked: {req_id}")
         self._mgr.register_read(req_id, uuid, list(block_ids), source="host")
         # Another request's poll may have cached this registration's report
@@ -275,6 +293,10 @@ class RaidenKVTransfer:
     ) -> None:
         """Pull a peer's registered host pages into the host pages
         ``local_block_ids``; no H2D copy follows."""
+        if self._mgr is None:
+            raise RuntimeError(
+                "Raiden host transfer requires at least one registered tensor"
+            )
         if req_id in self._host_transfers:
             raise ValueError(f"Raiden transfer request already tracked: {req_id}")
         self._mgr.start_read(
@@ -302,6 +324,15 @@ class RaidenKVTransfer:
                 statuses, (reports.sent, reports.received, reports.failed)
             ):
                 for transfer in transfers:
+                    if transfer.req_id in self._withdrawn:
+                        self._withdrawn.discard(transfer.req_id)
+                        if status != "failed":
+                            logger.warning(
+                                "Raiden host transfer %s was read by the peer "
+                                "after it was withdrawn",
+                                transfer.req_id,
+                            )
+                        continue
                     self._host_transfers[transfer.req_id] = status
                     if status == "failed":
                         logger.warning(
@@ -312,6 +343,13 @@ class RaidenKVTransfer:
                             transfer.reason,
                         )
         return self._host_transfers[req_id]
+
+    def withdraw_read(self, req_id: str) -> None:
+        """Stop tracking a registered read the peer will never start. Raiden
+        cannot cancel the registration, so it expires at its deadline; that
+        report is dropped then instead of logged as a failed transfer."""
+        if self._host_transfers.pop(req_id) is None:
+            self._withdrawn.add(req_id)
 
     def forget_transfer(self, req_id: str) -> None:
         """Drop bookkeeping only after the native session has drained."""

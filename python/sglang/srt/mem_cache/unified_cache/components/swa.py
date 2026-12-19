@@ -1118,8 +1118,9 @@ class SWAComponent(TreeComponent):
             and insert_result is not None
             and insert_result.last_device_node is not None
         ):
-            self._demote_stale_windows(
-                last_node=self.tree_core.node_by_id(insert_result.last_device_node),
+            self.tree_core.demote_stale_swa_windows(
+                self.component_type,
+                insert_result.last_device_node,
                 exempt=self._media_window(req),
             )
 
@@ -1136,8 +1137,9 @@ class SWAComponent(TreeComponent):
     # chunk boundary, and the earlier turns' windows once a new turn extends a
     # conversation. The request can no longer free them; move those on its path to the
     # SWA LRU end. A path node overlapping ``exempt`` (the first-visit media window,
-    # see ``_media_window``) stays put.
-    def _demote_stale_windows(
+    # see ``_media_window``) stays put. The Python TreeCore's
+    # ``demote_stale_swa_windows``; a native core walks its own nodes.
+    def demote_stale_windows(
         self,
         *,
         last_node: UnifiedTreeNode,
@@ -1240,13 +1242,13 @@ class SWAComponent(TreeComponent):
         floor = req.swa_stale_window_floor
         if floor is None or floor >= boundary:
             return None
-        return boundary - self.sliding_window_size, boundary
+        return max(boundary - self.sliding_window_size, 0), boundary
 
     def demote_final_windows(self, req: Req) -> None:
         """At finish, after the request dropped its tree lock: move the live SWA
         windows of its private tail (above its floor, below the first branch
         point, unlocked) to the SWA LRU eviction end, except the first-visit
-        media window. Unlike ``_demote_stale_windows``, it stops at the floor
+        media window. Unlike ``demote_stale_windows``, it stops at the floor
         and at any branch point, and has no window bound: nothing of this
         request's tail is in use any more."""
         floor = req.swa_stale_window_floor

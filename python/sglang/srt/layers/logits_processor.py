@@ -37,6 +37,7 @@ from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
 )
+from sglang.srt import platforms
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.environ import envs
@@ -449,11 +450,15 @@ class LogitsMetadata:
 
         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
         # graphs. It still has no real request whose last token needs logits.
-        # TPU intentionally runs the synchronized physical mode and restores
-        # the logical mode after the compiled forward; reading the optional
-        # original mode here would also create a serving-only Dynamo variant.
+        # A platform with rank-uniform graphs (e.g. TPU) intentionally runs the
+        # synchronized physical mode and restores the logical mode after the
+        # compiled forward; reading the optional original mode here would also
+        # create a serving-only Dynamo variant.
         forward_mode = forward_batch.forward_mode
-        if not _is_tpu and forward_batch._original_forward_mode == ForwardMode.IDLE:
+        if (
+            not platforms.current_platform.capabilities.rank_uniform_graphs
+            and forward_batch._original_forward_mode == ForwardMode.IDLE
+        ):
             forward_mode = ForwardMode.IDLE
         if (
             compute_input_logprobs
@@ -524,10 +529,12 @@ class LogitsMetadata:
             global_dp_buffer_len=forward_batch.global_dp_buffer_len,
             global_num_tokens_for_logprob_cpu=forward_batch.global_num_tokens_for_logprob_cpu,
             global_num_tokens_for_logprob_gpu=forward_batch.global_num_tokens_for_logprob_gpu,
-            # TPU requires equal-sized blocks and does not support variable
-            # length, so use MAX_LEN. GPU defaults to SUM_LEN.
+            # Uniform DP padding (e.g. TPU) needs equal-sized per-rank blocks,
+            # so use MAX_LEN; other platforms default to SUM_LEN.
             dp_padding_mode=(
-                DpPaddingMode.MAX_LEN if _is_tpu else DpPaddingMode.SUM_LEN
+                DpPaddingMode.MAX_LEN
+                if platforms.current_platform.capabilities.uniform_dp_padding
+                else DpPaddingMode.SUM_LEN
             ),
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
@@ -608,6 +615,7 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
         self._sharded_verify_eligible = (
             _runtime_optimized_vocab_shards_enabled()
             and self.do_tensor_parallel_all_gather
@@ -661,13 +669,15 @@ class LogitsProcessor(nn.Module):
             max_tokens=triton_symm_mem_ag.recommended_max_tokens(
                 include_prefill=False, floor=128
             ),
-            # The multimem all-gather is a CUDA triton symmetric-memory path
-            # (create_state -> torch.cuda.current_device()); disable on TPU so the
-            # logits gather falls back to tensor_model_parallel_all_gather.
+            # The multimem all-gather is a Triton kernel on CUDA symmetric memory
+            # (create_state -> torch.cuda.current_device()). Without Triton (e.g.
+            # TPU) the logits gather falls back to tensor_model_parallel_all_gather;
+            # the gatherer turns itself off where symmetric memory or multicast
+            # is missing.
             enabled=(
                 self.do_tensor_parallel_all_gather
                 and not self.use_attn_tp_group
-                and not _is_tpu
+                and platforms.current_platform.capabilities.supports_triton
             ),
             skip_entry_sync=True,
         )
@@ -1422,6 +1432,14 @@ class LogitsProcessor(nn.Module):
             return self._gather_softcap_fused(
                 logits, logits_metadata, use_logits_buffer
             )
+        if (
+            self.defer_verify_gather
+            and logits_metadata.forward_mode.is_target_verify()
+            and self._can_defer_plain_gather(
+                logits, local_hidden_states, lm_head, logits_metadata
+            )
+        ):
+            return logits
 
         used_tp_lm_head_all_to_all = False
         if self.do_tensor_parallel_all_gather:
@@ -1498,24 +1516,45 @@ class LogitsProcessor(nn.Module):
             )
         )
 
+    def _can_defer_plain_gather(
+        self,
+        logits: torch.Tensor,
+        local_hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+    ) -> bool:
+        return (
+            self.defer_plain_gather
+            and not self.final_logit_softcapping
+            and self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and logits.is_cuda
+            and not (_is_npu or _is_cpu)
+            and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and logits.dim() == 2
+            and logits.is_contiguous()
+            and not self._can_use_tp_lm_head_all_to_all(
+                logits, local_hidden_states, lm_head, logits_metadata
+            )
+        )
+
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
         return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
 
     def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
-        """Full softcapped logits from a target-verify vocab shard."""
-        return self._gather_softcap_fused(logits, None, use_buffer=False)
+        if self.final_logit_softcapping:
+            return self._gather_softcap_fused(logits, None, use_buffer=False)
+        # The undeferred gather; its symmetric buffer is sized by the first eager
+        # full-width call (the prefill logits).
+        return self._logits_gatherer(logits)[:, : self.vocab_size].float()
 
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
-        """``argmax`` of the full softcapped logits from a target-verify vocab
-        shard, gathering only each rank's row maxima. Ties resolve to the lowest
-        vocab index, as ``torch.argmax`` over the gathered row does."""
+        """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
+        the lowest vocab index, as ``torch.argmax`` over the gathered row does."""
         group = get_parallel().tp_group
-        num_tokens, shard_width = logits.shape
-        col_offset = group.rank_in_group * shard_width
-        valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
-        local = softcap_row_argmax(
-            logits, self.final_logit_softcapping, valid_width, col_offset
-        )
+        num_tokens = logits.shape[0]
+        local = self.deferred_local_argmax(logits)
         gathered = torch.empty(
             (group.world_size, num_tokens, 2), dtype=local.dtype, device=local.device
         )
@@ -1524,6 +1563,17 @@ class LogitsProcessor(nn.Module):
             return merge_row_argmax_shards(gathered)
         best_rank = gathered[..., 0].argmax(dim=0, keepdim=True)
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
+
+    def deferred_local_argmax(self, logits: torch.Tensor) -> torch.Tensor:
+        """This rank's row maxima of a target-verify vocab shard: fp32 [num_tokens, 2]
+        (the (softcapped) max, its global vocab index)."""
+        group = get_parallel().tp_group
+        shard_width = logits.shape[1]
+        col_offset = group.rank_in_group * shard_width
+        valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
+        return softcap_row_argmax(
+            logits, self.final_logit_softcapping, valid_width, col_offset
+        )
 
     def _gather_softcap_fused(
         self,

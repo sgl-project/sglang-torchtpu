@@ -70,12 +70,12 @@ from sglang.srt.utils import (
     is_cuda,
     is_cuda_alike,
     is_gfx95_supported,
+    is_gfx942_supported,
     is_hip,
     is_mlu,
     is_musa,
     is_npu,
     is_shm_available,
-    is_tpu,
     is_xpu,
 )
 from sglang.srt.utils.custom_op import register_custom_op
@@ -84,7 +84,6 @@ from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
-_is_tpu = is_tpu()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
@@ -735,10 +734,10 @@ class GroupCoordinator:
                 torch.distributed.all_reduce(input_, group=self.device_group)
             return input_
 
-        if _is_tpu:
-            # Raw torch.distributed.all_reduce lowers to
-            # _c10d_functional.all_reduce, which Dynamo cannot trace under
-            # torch.compile at tp>1; the registered custom op is traceable.
+        if platforms.current_platform.capabilities.all_reduce_via_registered_op:
+            # On such a device (e.g. TPU) a raw torch.distributed.all_reduce
+            # lowers to _c10d_functional.all_reduce, which Dynamo cannot trace
+            # under torch.compile at tp>1; the registered custom op is traceable.
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 
@@ -924,7 +923,7 @@ class GroupCoordinator:
     ) -> Optional[Tuple[torch.Tensor, ...]]:
         """Attempt fused all-reduce + RMSNorm + per-group FP8 quant.
 
-        ROCm/aiter/gfx95-only entry point. Returns ``None`` on any other
+        ROCm/aiter entry point for gfx942 and gfx95. Returns ``None`` on any other
         platform or when the aiter custom-all-reduce communicator cannot
         service the request, letting the caller fall back to the existing
         ``fused_allreduce_rmsnorm`` + separate per-group quant path.
@@ -939,7 +938,7 @@ class GroupCoordinator:
         the column-major layout the gfx95 bpreshuffle GEMM consumes, so the
         caller can skip the post-kernel scale transpose.
         """
-        if not (is_hip() and is_gfx95_supported()):
+        if not (is_hip() and (is_gfx95_supported() or is_gfx942_supported())):
             return None
 
         ca_comm = self.ca_comm
@@ -1866,15 +1865,16 @@ class GroupCoordinator:
 
         send_func = torch.distributed.isend if async_send else torch.distributed.send
         p2p_works = self.send_object(metadata_list, dst=dst, async_send=async_send)
+        device_p2p = platforms.current_platform.capabilities.device_p2p
 
         for tensor in tensor_list:
             if tensor.numel() == 0:
                 # Skip sending empty tensors.
                 continue
 
-            if _is_tpu:
-                # TPU has no device send/recv: ship a host copy on the gloo
-                # cpu_group (the copy also waits for the producing program).
+            if not device_p2p:
+                # Without device send/recv (e.g. TPU), ship a host copy on the
+                # gloo cpu_group (the copy also waits for the producing program).
                 tensor = tensor.contiguous().cpu()
 
             # send-allgather: send only a slice, then do allgather.
@@ -1913,13 +1913,15 @@ class GroupCoordinator:
         assert src < self.world_size, f"Invalid src rank ({src})"
 
         recv_metadata_list = self.recv_object(src=src)
+        device_p2p = platforms.current_platform.capabilities.device_p2p
         tensor_dict: Dict[str, Any] = {}
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
-                # On TPU a device tensor arrives as a host copy on the gloo
-                # cpu_group and is uploaded to the sender's device type after
-                # the receive, unless the caller keeps it on the host.
-                via_host = _is_tpu and value.device != "cpu"
+                # Without device send/recv (e.g. TPU), a device tensor arrives
+                # as a host copy on the gloo cpu_group and is uploaded to the
+                # sender's device type after the receive, unless the caller
+                # keeps it on the host.
+                via_host = not device_p2p and value.device != "cpu"
                 upload = via_host and not keep_on_host
                 tensor = torch.empty(
                     value.size,

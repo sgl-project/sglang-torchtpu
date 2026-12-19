@@ -41,7 +41,7 @@ from benchmark.tpu.recipe.configs.profiles import PROFILES, apply_profile  # noq
 # Settings a reader supplies from their own deployment, not from the recipe.
 _DEPLOYMENT_ENVS = (
     "TPU_PREMAPPED_BUFFER_SIZE",
-    "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT",
+    "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
 )
 
 MARKER = re.compile(

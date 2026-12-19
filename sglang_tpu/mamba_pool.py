@@ -40,12 +40,14 @@ import msgspec
 import torch
 
 from sglang.srt.compilation.compiled_op import compiled_op
+from sglang.srt.configs.inkling import InklingConvStateShape
 from sglang.srt.configs.mamba_utils import (
     BaseLinearStateParams,
     KimiLinearStateShape,
 )
 from sglang.srt.mem_cache.memory_pool import MambaPool, get_tensor_size_bytes
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+from sglang_tpu.compilation.tensor_rebind import rebind_tensor
 from sglang_tpu.host_upload import upload
 
 logger = logging.getLogger(__name__)
@@ -58,13 +60,14 @@ AT_SLOT = -1
 
 @compiled_op()
 def committed_read_offsets(read_offsets, indices, steps):
-    """(int64 slots, int32 read offsets) select_checkpoints commits, in one
-    launch. Negative steps (inactive requests) and the null slot keep their
-    previous offset."""
-    indices = indices.to(torch.int64)
+    """read_offsets with each slot's committed checkpoint step, in one launch.
+    Negative steps (inactive requests), padded slots (-1) and the null slot
+    keep their previous offset."""
+    indices = indices.clamp(min=0).to(torch.int64)
     steps = steps.to(torch.int32)
     previous = read_offsets.index_select(0, indices)
-    return indices, torch.where((indices > 0) & (steps >= 0), steps, previous)
+    offsets = torch.where((indices > 0) & (steps >= 0), steps, previous)
+    return read_offsets.index_copy(0, indices, offsets)
 
 
 @compiled_op()
@@ -113,13 +116,13 @@ class TpuPerLayerState(msgspec.Struct, frozen=True):
     """
 
     conv: List[List[torch.Tensor]]  # [state_kind][layer]
-    temporal: List[torch.Tensor]  # [layer]
+    temporal: List[torch.Tensor]  # [layer]; empty for conv-only models
 
     def at_layer_idx(self, layer: int) -> "MambaPool.State":
         # A list index, not a tensor slice: the result owns its storage.
         return MambaPool.State(
             conv=[per_layer[layer] for per_layer in self.conv],
-            temporal=self.temporal[layer],
+            temporal=self.temporal[layer] if self.temporal else None,
         )
 
     def mem_usage_bytes(self) -> int:
@@ -182,9 +185,10 @@ class TpuMambaPool(MambaPool):
                 "Page-major envelope mamba layout is CUDA-only; not supported on TPU."
             )
 
-        # (conv_dim, K-1) per conv kind; Kimi already stores (K-1, conv_dim).
+        # (conv_dim, K-1) per conv kind; Kimi and Inkling store (K-1, conv_dim).
         conv_state_shapes = cache_params.shape.conv
-        if isinstance(cache_params.shape, KimiLinearStateShape):
+        conv_rows_first = (KimiLinearStateShape, InklingConvStateShape)
+        if isinstance(cache_params.shape, conv_rows_first):
             conv_state_shapes = [(dim, km1) for km1, dim in conv_state_shapes]
         # temporal (GPU layout): (num_v_heads, head_dim=d_v, state_size=d_k)
         n_v, d_v, d_k = cache_params.shape.temporal
@@ -192,7 +196,12 @@ class TpuMambaPool(MambaPool):
         num_mamba_layers = len(mamba_layer_ids)
         # Read by the inherited P/D state-registration helpers.
         self.mamba_layer_ids = list(mamba_layer_ids)
-        self.conv_shard_groups = cache_params.shape.conv_shard_groups
+        # Inkling's conv streams are not sharded in groups; its shape has no such field.
+        self.conv_shard_groups = (
+            None
+            if isinstance(cache_params.shape, InklingConvStateShape)
+            else cache_params.shape.conv_shard_groups
+        )
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
         )
@@ -252,13 +261,14 @@ class TpuMambaPool(MambaPool):
 
         # recurrent: kernel-native [state_slots, n_v, d_k, d_v] per layer
         # (GPU stores [..., n_v, d_v, d_k]; we swap the trailing two axes).
+        # A conv-only model (temporal (0, 0, 0)) keeps no recurrent state.
         temporal_state = [
             torch.zeros(
                 (state_slots, n_v, d_k, d_v),
                 dtype=ssm_dtype,
                 device=device,
             )
-            for _ in range(num_mamba_layers)
+            for _ in range(num_mamba_layers if n_v * d_v * d_k else 0)
         ]
 
         self.mamba_cache = TpuPerLayerState(conv=conv_state, temporal=temporal_state)
@@ -270,7 +280,7 @@ class TpuMambaPool(MambaPool):
             num_mamba_layers,
             list(conv_state[0][0].shape),
             "" if len(conv_state) == 1 else f" x{len(conv_state)}",
-            list(temporal_state[0].shape),
+            list(temporal_state[0].shape) if temporal_state else None,
             self.mem_usage,
         )
 
@@ -295,12 +305,14 @@ class TpuMambaPool(MambaPool):
         """Record the state after the final accepted verify input, without copying HBM."""
         if self.checkpoint_read_offsets is None:
             raise RuntimeError("GDN checkpoint storage was not allocated")
-        indices, offsets = committed_read_offsets(
+        rebind_tensor(
             self.checkpoint_read_offsets,
-            upload(indices, self.device),
-            upload(last_correct_step_indices, self.device),
+            committed_read_offsets(
+                self.checkpoint_read_offsets,
+                upload(indices, self.device),
+                upload(last_correct_step_indices, self.device),
+            ),
         )
-        self.checkpoint_read_offsets.index_copy_(0, indices, offsets)
 
     def clear_slots(self, indices: torch.Tensor):
         """Point the slots' committed state back at their own rows.
@@ -316,6 +328,22 @@ class TpuMambaPool(MambaPool):
             self.checkpoint_read_offsets.index_fill_(
                 0, indices.to(device=self.device, dtype=torch.int64), AT_SLOT
             )
+        # Unlike GDN, the slot-indexed side states (Qwen4-Exp PLE short-conv
+        # state and n-gram context) read a slot unmasked, so a reused slot must
+        # be reset or it carries the previous request's state.
+        if self._slot_siblings and indices.numel() > 0:
+            rows = self._sibling_rows(indices)
+            for sibling in self._slot_siblings:
+                sibling.reset_slots(rows)
+
+    def _sibling_rows(self, indices: torch.Tensor) -> torch.Tensor:
+        """Slot ids for the side states' eager index ops, padded with the null
+        slot 0 to a copy bucket so the ops compile once per bucket."""
+        from sglang_tpu.mamba_state_copy import copy_bucket_size
+
+        indices = indices.reshape(-1).to(torch.int64)
+        padding = copy_bucket_size(indices.numel()) - indices.numel()
+        return upload(torch.nn.functional.pad(indices.cpu(), (0, padding)), self.device)
 
     def window_bases(self, req_pool_indices: torch.Tensor) -> torch.Tensor:
         """First state row of each request's checkpoint window."""
@@ -417,7 +445,8 @@ class TpuMambaPool(MambaPool):
         """Install a list laid out like get_state."""
         num_layers = self.num_mamba_layers
         num_kinds = len(self.mamba_cache.conv)
-        assert len(state) == (num_kinds + 1) * num_layers, len(state)
+        num_temporal = len(self.mamba_cache.temporal)
+        assert len(state) == num_kinds * num_layers + num_temporal, len(state)
         self.mamba_cache = TpuPerLayerState(
             conv=[
                 state[kind * num_layers : (kind + 1) * num_layers]
@@ -439,6 +468,8 @@ class TpuMambaPool(MambaPool):
                 state.index_copy_(
                     0, dst_indices.long(), state.index_select(0, src_indices.long())
                 )
+            for sibling in self._slot_siblings:
+                sibling.copy_slots(src_indices.long(), dst_indices.long())
             return
         from sglang_tpu.mamba_state_copy import (
             compiled_state_copy,
@@ -457,6 +488,12 @@ class TpuMambaPool(MambaPool):
         compiled_state_copy()(
             states, upload(src, self.device), upload(dst, self.device), copy_count
         )
+        if self._slot_siblings:
+            # Padding pairs copy the null slot 0 onto itself.
+            src_rows = upload(src.to(torch.int64), self.device)
+            dst_rows = upload(dst.to(torch.int64), self.device)
+            for sibling in self._slot_siblings:
+                sibling.copy_slots(src_rows, dst_rows)
 
     @torch.no_grad()
     def warmup_state_copy(self, max_requests: int):
@@ -516,6 +553,8 @@ class TpuMambaPool(MambaPool):
         for conv in self.mamba_cache.conv:
             for tensor, layer_id in zip(conv, self.mamba_layer_ids, strict=True):
                 yield "conv", tensor, 2, layer_id
+        if not self.mamba_cache.temporal:
+            return
         for tensor, layer_id in zip(
             self.mamba_cache.temporal, self.mamba_layer_ids, strict=True
         ):

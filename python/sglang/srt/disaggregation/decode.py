@@ -176,6 +176,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
+    get_spec,
 )
 from sglang.srt.utils import ceil_align, is_npu, is_tpu, rank_consensus_checker
 from sglang.srt.utils.device import async_h2d
@@ -962,6 +963,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             total_kv_layers=self.scheduler.model_config.num_hidden_layers,
             window_tails=storage.retained_window_lengths(),
             draft_kv_ring=self.draft_kv_ring,
+            empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
         )
         if get_disagg().disaggregation_decode_host_receive_threshold < 1:
             pool = self.token_to_kv_pool
@@ -1121,6 +1123,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # (H2D); hand it the pool so it can index_copy_ into the buffers.
         if hasattr(kv_manager, "attach_kv_pool"):
             kv_manager.attach_kv_pool(self.token_to_kv_pool)
+        # A manager that reads each pool's page layout also takes the draft pool
+        # whose tensors set_kv_caches registers.
+        if hasattr(kv_manager, "attach_draft_kv_pool"):
+            kv_manager.attach_draft_kv_pool(self.draft_token_to_kv_pool)
         if (
             get_disagg().disaggregation_decode_host_receive_threshold < 1
             and not kv_manager.supports_host_destination
@@ -2275,11 +2281,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             state_ids = self.token_to_kv_pool_allocator.state_ids(
                 self.req_to_token_pool.state_sub_pool
             )
-            indices = state_ids.ids(
-                self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                    decode_req.req.kv.req_pool_idx
-                ]
-            )
+            mapping = self.req_to_token_pool.req_index_to_mamba_index_mapping
+            if (
+                not non_blocking_metadata
+                and mapping.device.type != "cpu"
+                and state_ids.read_v2p is None
+            ):
+                mapping_cpu = getattr(
+                    self.req_to_token_pool,
+                    "req_index_to_mamba_index_mapping_cpu",
+                    None,
+                )
+                if isinstance(mapping_cpu, torch.Tensor):
+                    mapping = mapping_cpu
+            indices = state_ids.ids(mapping[decode_req.req.kv.req_pool_idx])
             return [indices if non_blocking_metadata else indices.cpu().numpy()]
 
         def _swa_payload(sub_pool=None):
@@ -3075,7 +3090,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     ) -> torch.Tensor:
         storage = kv_storage_of(self.req_to_token_pool, allocator)
         return alloc_for_decode_prealloc(
-            storage, allocator, tree_cache=self.tree_cache, **kwargs
+            storage,
+            allocator,
+            tree_cache=self.tree_cache,
+            peer_state_types=self.kv_manager.kv_args.state_types,
+            **kwargs,
         )
 
     def _transfer_page_indices(
@@ -3296,6 +3315,49 @@ def _evicted_by_caller(num_tokens: int) -> None:
     `_pre_alloc`, or by admission."""
 
 
+# Transfer state entries the peer addresses by page id, as it does the KV: the
+# KV free fence, holding a freed page until the forwards that may write it
+# finish, holds these entries' rows of that page too. Entries addressed by
+# request row (rings, request state, recurrent state) are not held. A payload
+# that also covers cached prefix pages is fine: those pages are live, not freed.
+# BLOCK_SCALE and BLOCK_SCALE_SWA (block-scaled KV, e.g. TPU MXINT8) carry a
+# page's scales under its full page id.
+_PAGE_ADDRESSED_STATE_TYPES = frozenset(
+    {StateType.SWA, StateType.DSA, StateType.BLOCK_SCALE, StateType.BLOCK_SCALE_SWA}
+)
+
+
+def _prealloc_takes_host_locations(
+    storage: KVStorage | StaticKVStorage,
+    allocator: BaseTokenToKVPoolAllocator,
+    req_to_token_pool: Optional[ReqToTokenPool],
+    peer_state_types: Optional[Sequence[StateType]],
+) -> bool:
+    """Whether a preallocation may keep its host-computed KV locations on the
+    host for a host-resident request table, instead of uploading them.
+
+    The upload is read straight back into the table, and on TPU that read waits
+    for the forward in flight. The wait also orders the peer's KV transfer,
+    which starts after the preallocation, behind that forward's last writes to
+    memory a finished request just freed. Without it, only the KV free fence
+    holds freed memory until the forwards that may write it finish, and it holds
+    pages only: not a hybrid model's recurrent state slots, a per-request SWA
+    ring's rows, or any state entry the peer writes by request row. So keep the
+    upload unless the fence covers all of it: every state entry the peer writes
+    (``peer_state_types``, None when unknown) is addressed by page id."""
+    return (
+        peer_state_types is not None
+        and set(peer_state_types) <= _PAGE_ADDRESSED_STATE_TYPES
+        and isinstance(storage, StaticKVStorage)
+        and allocator.extend_indices_on_host
+        and req_to_token_pool is not None
+        and req_to_token_pool.host_resident
+        and allocator.kv_free_fence is not None
+        and allocator.state is None
+        and not is_swa_req_ring(allocator)
+    )
+
+
 def alloc_for_decode_prealloc(
     storage: KVStorage | StaticKVStorage,
     allocator: BaseTokenToKVPoolAllocator,
@@ -3310,15 +3372,20 @@ def alloc_for_decode_prealloc(
     window_tails: Dict[str, int],
     req_to_token_pool: Optional[ReqToTokenPool] = None,
     tree_cache=None,
+    peer_state_types: Optional[Sequence[StateType]] = None,
 ) -> torch.Tensor:
     """``window_tails`` maps each window pool to its live tail, the only part of
-    the new pages it binds with ``uses_swa_tail``; ``tree_cache`` is the step's."""
+    the new pages it binds with ``uses_swa_tail``; ``tree_cache`` is the step's;
+    ``peer_state_types`` are the state entries the P/D peer writes
+    (``kv_args.state_types``), None when unknown."""
     req.kv.allocate_prealloc(fill_len)
     if allocator.page_size == 1:
         return storage.take_tokens(
             delta_len, make_room=_evicted_by_caller, receive=True
         )
-    device = allocator.device
+    # Host-computing allocators (TPU) read only the CPU lengths and last_loc;
+    # device copies of them would only be read back.
+    device = "cpu" if allocator.extend_indices_on_host else allocator.device
     last_loc = (
         prefix_indices[-1:].to(dtype=torch.int64, device=device)
         if prefix_len > 0
@@ -3338,6 +3405,9 @@ def alloc_for_decode_prealloc(
             swa_tail_len=next(iter(window_tails.values()), fill_len),
             req_to_token_pool=req_to_token_pool,
         )
+    return_host = _prealloc_takes_host_locations(
+        storage, allocator, req_to_token_pool, peer_state_types
+    )
     kv_loc = storage.take_extend(
         rows=None,
         prefix_lens=async_h2d([total_prefix_len], dtype=torch.int64, device=device),
@@ -3353,6 +3423,7 @@ def alloc_for_decode_prealloc(
         tree_cache=tree_cache,
         # The rows a peer's KV lands in: the receive writes them first.
         receive=True,
+        **({"return_host": True} if return_host else {}),
     )
     if uses_swa_tail and kv_loc is not None:
         for name, tail in window_tails.items():

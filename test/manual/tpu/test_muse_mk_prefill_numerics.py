@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_muse_megakernel_numerics as M  # noqa: E402
 
 from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
+from sglang_tpu.megakernels.muse_megakernel.common.config import ROW_ALIGN  # noqa: E402
 
 TP = M.TP
 # Measured (block-256 experts): per-row errors up to 2.6% / 3.6% on fp4 / fp8 layers, means
@@ -43,11 +44,10 @@ _TOL_ROW_REL = (5e-2, 5e-2)
 _TOL_MEAN_REL = (3.5e-2, 3.5e-2)
 # That stream error also moves biased router scores by more than the decode test's 2e-3.
 _NEAR_TIE = 1e-2
-# The fp8 gathers add one e4m3 rounding (~2^-4) of the expert input and the post-expert
-# projection per layer.
-_FP8_GATHER_TOL_SCALE = 1.5
-# Transposed RPA prefill tiles (SGLANG_TPU_RPA_TRANSPOSED): the fp8 MXU accumulates Q^T K at
-# ~bf16 precision even with the hi/lo Q^T split; measured means 3.5% / 3.7% (pf_c1q384).
+# Both programs gather the expert input and run the post-expert projection in e4m3: one more
+# e4m3 rounding (~2^-4) per layer than the reference.
+_FP8_TOL_SCALE = 1.5
+# prefill/sptp's transposed RPA tiles: the fp8 MXU accumulates Q^T K at ~bf16 precision.
 _TRANSPOSED_MEAN_REL = 4e-2
 
 
@@ -57,11 +57,8 @@ class Case(msgspec.Struct, frozen=True):
     q: int  # chunk tokens per request
     ctx: tuple  # cached tokens per request
     expert_group: int = 0
-    fp8_gather: bool = False
     # M.Case fields the reference reads
     kv: str = "sal_fp8"
-    # padded rows' multiple (16: decode-shaped SP steps, prefill_config's SP_ROW_ALIGN)
-    row_align: int = 128
 
 
 CASES = {
@@ -71,8 +68,8 @@ CASES = {
         Case("pf_c1q384", 1, 384, (1500,)),
         # two requests and 64 padded rows; a context below one window
         Case("pf_c2q160_pad", 2, 160, (2600, 700), expert_group=2),
-        # past one 2048-token window on both requests, e4m3 gathers
-        Case("pf_c2q192_fp8", 2, 192, (5000, 2300), fp8_gather=True),
+        # past one 2048-token window on both requests
+        Case("pf_c2q192", 2, 192, (5000, 2300)),
         # the served chunk: expert TP routes 4096 x 8 x 8 rows, past the fused-RS SMEM budget
         # unless each rank keeps only its own rows there
         Case("pf_c1q4096", 1, 4096, (3000,)),
@@ -82,14 +79,6 @@ CASES = {
         Case("pf_c1q4096_ctx128k", 1, 4096, (131072,)),
     )
 }
-# decode-shaped steps (one new token per request, 4096 cached) for the SP + EP decode target
-# (--sp with SGLANG_TPU_MUSE_MK_SP_O_RS=1): R rows = R requests
-CASES.update(
-    {
-        f"dec_r{r}": Case(f"dec_r{r}", r, 1, (4096,) * r, row_align=16)
-        for r in (16, 32, 48, 64, 128)
-    }
-)
 # (case, flag): reruns that must be bit-identical to the case's run
 DEFAULT_EXACT = (("pf_c1q384", "repeat"), ("pf_c1q384", "expert_group=2"))
 
@@ -97,7 +86,7 @@ DEFAULT_EXACT = (("pf_c1q384", "repeat"), ("pf_c1q384", "expert_group=2"))
 def step_inputs(case: Case) -> M.StepInputs:
     ps = M._PAGES[case.kv]
     n_live = case.n_req * case.q
-    rows = -(-n_live // case.row_align) * case.row_align
+    rows = -(-n_live // ROW_ALIGN) * ROW_ALIGN
     pps = -(-(max(case.ctx) + case.q) // ps)
     # SWA ring of more than window + chunk tokens: the chunk's writes never land on a key
     # that one of its queries still reads
@@ -182,8 +171,8 @@ def _sp_expert_refs(l: int, rank: int, kind: str, device: torch.device) -> list:
 
 def _sp_replicate_pool(runner, n_layers: int, pool: bool = True) -> None:
     """wpool / wunpool / wo replicated: every rank's slices side by side, their scales too."""
-    from sglang_tpu.muse_megakernel.common.consts import SMALL
-    from sglang_tpu.muse_megakernel.common.scratch import WEIGHT_NAMES
+    from sglang_tpu.megakernels.muse_megakernel.common.consts import SMALL
+    from sglang_tpu.megakernels.muse_megakernel.common.scratch import WEIGHT_NAMES
 
     names = list(WEIGHT_NAMES)
     sm = runner.weights[names.index("smalls")].cpu()
@@ -246,7 +235,7 @@ class _DeviceRef:
     EXPERT_CHUNK = 32  # experts dequantized per batched matmul
 
     def __init__(self, base, n_layers: int):
-        from sglang_tpu.muse_megakernel.common.scratch import WEIGHT_NAMES
+        from sglang_tpu.megakernels.muse_megakernel.common.scratch import WEIGHT_NAMES
 
         self.base, self.dev, self.rank = base, base.device, base.rank
         self.w = dict(zip(WEIGHT_NAMES, base.weights))
@@ -262,7 +251,7 @@ class _DeviceRef:
         ]
 
     def _row(self, l: int, name: str, n: int | None = None):
-        from sglang_tpu.muse_megakernel.common.consts import SMALL
+        from sglang_tpu.megakernels.muse_megakernel.common.consts import SMALL
 
         r = self.w["smalls"][l][SMALL[name]]
         return r if n is None else r[:n]
@@ -468,7 +457,7 @@ class _PrefillRunner:
         with_ref: bool = True,
         capture: tuple | None = None,
     ):
-        from sglang_tpu.muse_megakernel import ops
+        from sglang_tpu.megakernels.muse_megakernel import ops
 
         self.ops = ops
         self.base = M._Runner(ops, n_layers, global_layers, rank, max_position)
@@ -491,12 +480,11 @@ class _PrefillRunner:
                 self.base.per_layer_experts[l] = _fp8_serving_refs(
                     l, rank, self.base.device
                 )
-        if sp:
-            _sp_replicate_pool(self.base, n_layers, pool=not ep_layout)
+        # both programs read wo / pool / unpool whole (EP layout: pool / unpool already are)
+        _sp_replicate_pool(self.base, n_layers, pool=not ep_layout)
         mk = self.base.mk
         mk.moe_mode = "ep" if sp else "tp"
         mk.w4a16_layers = ops.w4a16_layers_of(self.base.kinds, M.tp_qblock())
-        mk.prefill_fp8_gather = False
         mk.prefill_config = types.MethodType(ops.MuseMegakernel.prefill_config, mk)
         mk.prefill_callable_for = types.MethodType(
             ops.MuseMegakernel.prefill_callable_for, mk
@@ -513,7 +501,6 @@ class _PrefillRunner:
 
     def _compiled(self, case: Case, st: M.StepInputs, expert_group: int):
         """(a freshly compiled prefill step, its device inputs before the pools)."""
-        self.base.mk.prefill_fp8_gather = case.fp8_gather
         self.last_cfg = None
         experts = self.base.experts(0 if self.sp else expert_group)
         d = self.base.device
@@ -592,11 +579,10 @@ class _PrefillRunner:
         return ms
 
 
-def _set_tolerances(fp8_gather: bool) -> None:
-    scale = _FP8_GATHER_TOL_SCALE if fp8_gather else 1.0
-    M.TOL_ROW_REL = tuple(t * scale for t in _TOL_ROW_REL)
-    M.TOL_MEAN_REL = tuple(t * scale for t in _TOL_MEAN_REL)
-    if tpu_envs.SGLANG_TPU_RPA_TRANSPOSED.get():
+def _set_tolerances(sp: bool) -> None:
+    M.TOL_ROW_REL = tuple(t * _FP8_TOL_SCALE for t in _TOL_ROW_REL)
+    M.TOL_MEAN_REL = tuple(t * _FP8_TOL_SCALE for t in _TOL_MEAN_REL)
+    if not sp or tpu_envs.SGLANG_TPU_RPA_TRANSPOSED.get():
         M.TOL_MEAN_REL = tuple(max(t, _TRANSPOSED_MEAN_REL) for t in M.TOL_MEAN_REL)
     M.NEAR_TIE = _NEAR_TIE
 
@@ -638,7 +624,7 @@ def run_case(runner: _PrefillRunner, case: Case, rank: int, out_dir: str, exact:
     dist.barrier()
     data = [torch.load(f"{cdir}/rank{d}.pt") for d in range(TP)]
     # SP runs e4m3 activations (the fp8 gathers' rounding, and more): their scale too
-    _set_tolerances(case.fp8_gather or runner.sp)
+    _set_tolerances(runner.sp)
     L = runner.base.n_layers
     aux0 = data[0]["aux"].float()
     for l in range(L):
@@ -708,7 +694,7 @@ def summarize(cases: list, n_layers: int, out_dir: str) -> bool:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    # default: every case the program runs (the dec_* steps are SP-only)
+    # default: every case
     ap.add_argument("--cases", nargs="*", default=None)
     ap.add_argument("--layers", type=int, default=5)
     ap.add_argument("--global-layers", default="1,4")
@@ -761,7 +747,7 @@ def main() -> None:
     torch._dynamo.config.cache_size_limit = 256
     torch.compiler.config.force_disable_caches = True
 
-    names = args.cases or [n for n in CASES if args.sp or not n.startswith("dec_")]
+    names = args.cases or list(CASES)
     cases = [CASES[c] for c in names]
     global_layers = tuple(int(x) for x in args.global_layers.split(",") if x)
     if rank == 0:

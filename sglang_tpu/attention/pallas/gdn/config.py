@@ -135,6 +135,13 @@ class GDNConfig:
     # KDA only: the small weights arrive as one f32 array (see
     # memory_ref.unpack_kda_weights) instead of three kernel operands.
     packed_weights: bool = False
+    # Short convolution only (sconv_wrapper): no recurrent state, b, a or SiLU;
+    # out = (conv(x) [+ x_t]) * output_scale.
+    conv_only: bool = False
+    use_residual: bool = False
+    output_scale: float = 1.0
+    # conv_only: per-token tap weights conv_weight[k] + dyn[t, k], dyn f32.
+    dynamic: bool = False
 
     @property
     def chunk_size(self) -> int:
@@ -186,7 +193,7 @@ class GDNConfig:
         #   B inversely with head_groups (head_groups * B <= 16).
         # - KDA also tiles Aqk and L into O(1 / B^2) sub-block matmuls per token,
         #   so scale B^2 inversely with head_groups (head_groups * B**2 <= 16**2).
-        head_groups = pl.cdiv(self.num_v_heads, 8)
+        head_groups = pl.cdiv(self.num_v_heads, self.HEADS_PER_GROUP)
         if self.is_kda:
             for b in (16, 8, 4):
                 if head_groups * b * b <= 256:
@@ -230,6 +237,9 @@ class GDNConfig:
         # Windows of different sizes compile to different kernels; keep them
         # distinguishable in profiles.
         suffix = f"_w{self.window_size}" if self.window_size > 1 else ""
+        if self.conv_only:
+            kind = "dynamic" if self.dynamic else "static"
+            return f"sconv_{kind}_{self.mode.value}{suffix}"
         if self.is_kda and self.gate_lower_bound is not None:
             suffix += "_bounded"
         return (
@@ -239,6 +249,10 @@ class GDNConfig:
 
     def get_metadata(self) -> dict[str, str | int | float]:
         cfgs_dict = dataclasses.asdict(self)
+        if not self.conv_only:
+            # GDN / KDA kernels keep the metadata they had before the sconv fields.
+            for name in ("conv_only", "use_residual", "output_scale", "dynamic"):
+                del cfgs_dict[name]
         ret = {}
         for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
             key = jax.tree_util.keystr(path, simple=True, separator=".")
@@ -259,6 +273,18 @@ class GDNConfig:
     # wrapper sizes the tile against the same factor.
     DEFAULT_VMEM_FRACTION: ClassVar[float] = 0.80
     WINDOWED_VMEM_FRACTION: ClassVar[float] = 0.90
+    # 64 MiB TPU v7x VMEM capacity where dynamic tile timings were calibrated;
+    # capping heuristic sizing here prevents larger-VMEM chips from picking
+    # untimed tiles.
+    CALIBRATED_VMEM_CAPACITY_BYTES: ClassVar[int] = 64 * 1024 * 1024
+    # One TPU sublane group of 8 value heads; sizes triangular_block_size head
+    # groups and gates the KDA full-group prefill chunk cap.
+    HEADS_PER_GROUP: ClassVar[int] = 8
+    # Largest power-of-two sub-block size triangular_block_size can return.
+    MAX_TRIANGULAR_BLOCK_SIZE: ClassVar[int] = 16
+    # Once n_v >= HEADS_PER_GROUP fills one sublane group, C = 64 saturates the
+    # KDA intra-chunk pipeline while C = 128 doubles per-token off-diagonal work.
+    MAX_KDA_FULL_GROUP_CHUNK: ClassVar[int] = 64
     # Cap decode tiles at 16 sequences: larger tiles increase per-slot state DMA
     # descriptors and register spills without reducing per-slot compute.
     DECODE_TILE_SIZES: ClassVar[tuple[int, ...]] = (16, 8, 4, 2, 1)
@@ -281,6 +307,16 @@ class GDNConfig:
         )
         return int(fraction * capacity)
 
+    @classmethod
+    def get_tiling_vmem_limit_bytes(cls, window_size: int = 1) -> int:
+        """Return heuristic VMEM budget capped at CALIBRATED_VMEM_CAPACITY_BYTES."""
+        return min(
+            cls.get_vmem_limit_bytes(window_size),
+            cls.get_vmem_limit_bytes(
+                window_size, vmem_capacity_bytes=cls.CALIBRATED_VMEM_CAPACITY_BYTES
+            ),
+        )
+
     def get_scratch_shape_dict(self) -> dict[str, Any]:
         conv_shape = (self.seq_tile_size, self.prev_kernel_size, 1, self.dim_size)
         recurrent_shape = (
@@ -295,7 +331,8 @@ class GDNConfig:
         # needed.
         if self.mode == GDNMode.PER_SEQ:
             carry_conv_scratch = pltpu.VMEM(conv_shape, jnp.float32)
-            carry_recurrent_scratch = pltpu.VMEM(recurrent_shape, jnp.float32)
+            if not self.conv_only:
+                carry_recurrent_scratch = pltpu.VMEM(recurrent_shape, jnp.float32)
 
         return dict(
             carry_conv_scratch_ref=carry_conv_scratch,

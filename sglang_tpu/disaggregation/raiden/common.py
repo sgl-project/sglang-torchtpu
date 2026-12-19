@@ -7,6 +7,7 @@ that turns a device pool into the per-namespace tensor lists raiden registers.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Sequence
@@ -43,7 +44,109 @@ from sglang_tpu.kv_pool import (
     TpuSplitMLATokenToKVPool,
 )
 from sglang_tpu.mamba_pool import TpuMambaPool
+from sglang_tpu.profile_metadata import clean_req_id
 from sglang_tpu.unified_kv_pool import TpuUnifiedSWAKVPool, _DraftSwaSidecar
+
+_NULL_CONTEXT = contextlib.nullcontext()
+_PIPELINE_REQ_ID_PREFIXES = ("swa:", "state:", "ring:")
+
+
+def strip_transfer_req_id_prefix(req_id: str) -> str:
+    """Strip known Raiden transport prefixes (reshard/SWA/state/ring)."""
+    key = req_id.removeprefix("resharded_transfer_")
+    for prefix in _PIPELINE_REQ_ID_PREFIXES:
+        if key.startswith(prefix):
+            return key[len(prefix) :]
+    return key
+
+
+def is_profiler_enabled() -> bool:
+    """Whether PyTorch profiling is active anywhere in this process.
+
+    Checks PyTorch's process-wide ``_is_profiler_enabled`` flag alongside the
+    thread-local ``_profiler_enabled()`` check so spans emitted from Raiden's
+    background threads (ZMQ listener, reshard push, pipeline coordinator) are
+    recorded while a ``torch.profiler.profile`` session is active.
+    """
+    return bool(
+        getattr(torch.autograd.profiler, "_is_profiler_enabled", False)
+    ) or bool(torch.autograd._profiler_enabled())
+
+
+def _trace_num_tokens(manager: Any, req_id: str, num_blocks: int) -> int:
+    # State transfers move recurrent-state rows rather than KV token pages.
+    if req_id.removeprefix("resharded_transfer_").startswith("state:"):
+        return 0
+    # Block-aligned KV token capacity (num_blocks * page_size).
+    page_size = int(getattr(getattr(manager, "kv_args", None), "page_size", 0) or 0)
+    return num_blocks * page_size
+
+
+def record_trace_meta_locked(
+    manager: Any, req_id: str, uuid: int, num_blocks: int
+) -> None:
+    """Record ``(uuid, num_tokens)`` for completion spans (caller holds ``_state_lock``)."""
+    meta = getattr(manager, "_transfer_trace_meta", None)
+    if meta is None:
+        meta = {}
+        manager._transfer_trace_meta = meta
+    key = req_id.removeprefix("resharded_transfer_")
+    meta[key] = (uuid, _trace_num_tokens(manager, key, num_blocks))
+
+
+def record_trace_meta(manager: Any, req_id: str, uuid: int, num_blocks: int) -> None:
+    """Record completion trace metadata under ``_state_lock`` when profiling is active."""
+    if not is_profiler_enabled():
+        return
+    lock = getattr(manager, "_state_lock", None)
+    if lock is None:
+        return
+    with lock:
+        record_trace_meta_locked(manager, req_id, uuid, num_blocks)
+
+
+def discard_trace_meta_locked(manager: Any, req_id: str) -> None:
+    meta = getattr(manager, "_transfer_trace_meta", None)
+    if meta:
+        meta.pop(req_id.removeprefix("resharded_transfer_"), None)
+
+
+def trace_transfer_span(
+    manager: Any,
+    name: str,
+    *,
+    room: Optional[int],
+    req_id: str,
+    uuid: int,
+    num_blocks: Optional[int] = None,
+    num_tokens: Optional[int] = None,
+    emit_blocks: bool = True,
+    emit_room_if_derived: bool = False,
+) -> contextlib.AbstractContextManager[Any]:
+    """Return a ``record_function`` span when profiling is active, else a no-op.
+
+    When ``emit_room_if_derived`` is True and ``uuid != room`` (pipeline
+    stage-parts, early parts, SWA/state twins, and ring halves), includes
+    ``room=<room>`` so sub-transfer registration/submit spans correlate with
+    the room-level completion span (``uuid=<room>``).
+    """
+    if not is_profiler_enabled():
+        return _NULL_CONTEXT
+    room_ids = getattr(manager, "_room_request_ids", None)
+    raw_rid = room_ids.get(room) if (room is not None and room_ids) else None
+    resolved_rid = clean_req_id(raw_rid if raw_rid is not None else req_id)
+    if num_tokens is None and num_blocks is not None:
+        num_tokens = _trace_num_tokens(manager, req_id, num_blocks)
+    parts = [f"uuid={uuid}"]
+    if emit_room_if_derived and room is not None and uuid != room:
+        parts.append(f"room={room}")
+    parts.append(f"request_id={resolved_rid}")
+    if num_tokens is not None:
+        parts.append(f"num_tokens={num_tokens}")
+    if num_blocks is not None and emit_blocks:
+        parts.append(f"num_blocks={num_blocks}")
+    return torch.profiler.record_function(f"{name}#{','.join(parts)}#")
+
 
 # One logger for the whole package, deliberately keeping the name of the module
 # this code used to live in: emitted record names and the existing test
@@ -56,13 +159,14 @@ logger = logging.getLogger("sglang_tpu.disaggregation.raiden.conn")
 # pieces of this size keep the overlap while costing a few reads per request.
 CHUNK_ANNOUNCE_TOKENS = 8192
 
-# Ports each rank reserves: control+data for full, SWA, state, and unified draft.
-PORTS_PER_RANK = 8
+# Ports each rank reserves: control+data for full, SWA, state, unified draft, and raw ring.
+PORTS_PER_RANK = 10
 SWA_PORT_OFFSET = 2
 STATE_PORT_OFFSET = 4
 DRAFT_PORT_OFFSET = 6
+RING_PORT_OFFSET = 8
 
-# Base of the per-rank control ports (`base + 8*local_rank`). Not 30000: that
+# Base of the per-rank control ports (`base + 10*local_rank`). Not 30000: that
 # puts rank 0 on the default HTTP serving port, and the engine wins the bind --
 # uvicorn then dies with EADDRINUSE and takes the server down before any
 # transfer is attempted.
@@ -97,6 +201,9 @@ class RaidenKVCacheGroups:
     # Ranks that split each page of a full tensor (split sparse-MLA pool,
     # TpuSplitMLATokenToKVPool.transfer_page_shards); empty when none does.
     full_shards: List[int] = field(default_factory=list)
+    # DCP ranks that stripe whole pages of a full tensor (split sparse-MLA pool,
+    # TpuSplitMLATokenToKVPool.transfer_page_stripes); empty when none does.
+    full_stripes: List[int] = field(default_factory=list)
     # Ring pages per request slot of each full tensor kept in a per-request
     # ring (TpuSplitMLATokenToKVPool.transfer_ring_entries), else 0; empty
     # when none is.
@@ -153,6 +260,18 @@ def _assert_root_buffers(name: str, buffers: Sequence[torch.Tensor]) -> None:
             raise RuntimeError(
                 f"Raiden requires root tensors (not views) for {name}[{idx}] "
                 "so PJRT buffer registration remains valid."
+            )
+
+
+def _assert_tpu_page_tile_aligned(name: str, buffers: Sequence[torch.Tensor]) -> None:
+    for idx, buf in enumerate(buffers):
+        if not isinstance(buf, torch.Tensor):
+            continue
+        if buf.ndim < 3 or buf.shape[-2] % 8 != 0 or buf.shape[-1] % 128 != 0:
+            raise RuntimeError(
+                f"Raiden TPU page DMA requires {name}[{idx}] shape {tuple(buf.shape)} "
+                "to have minor tile dims (multiple of 8, multiple of 128) so "
+                "pages never interleave inside XLA (8, 128) HBM tiles."
             )
 
 
@@ -241,6 +360,14 @@ def get_raiden_kv_caches(
                 swa_layer_ids=[],
                 unified_swa_pool=current_pool,
             )
+        if hasattr(current_pool, "raiden_full_buffers"):
+            dsv41_full = list(current_pool.raiden_full_buffers())
+            dsv41_swa = list(current_pool.raiden_swa_buffers())
+            _assert_root_buffers("DSV4.1 full KV", dsv41_full)
+            _assert_root_buffers("DSV4.1 SWA KV", dsv41_swa)
+            _assert_tpu_page_tile_aligned("DSV4.1 full KV", dsv41_full)
+            _assert_tpu_page_tile_aligned("DSV4.1 SWA KV", dsv41_swa)
+            return RaidenKVCacheGroups(full=dsv41_full, swa=dsv41_swa)
         if isinstance(current_pool, DSV4TPUTokenToKVPool):
             dsv4_full: List[torch.Tensor] = []
             if isinstance(current_pool.c4_kv_pool, TPUDeepSeekV4CSAKVPool):
@@ -284,6 +411,9 @@ def get_raiden_kv_caches(
                 full_kinds=[kind for kind, _, _ in entries],
                 full_shards=[
                     split_pool.transfer_page_shards(kind) for kind, _, _ in entries
+                ],
+                full_stripes=[
+                    split_pool.transfer_page_stripes(kind) for kind, _, _ in entries
                 ],
                 full_ring=[
                     0 if index < len(paged) else split_pool.raw_ring_pages_cnt
@@ -348,6 +478,7 @@ def get_raiden_kv_caches(
     full_ids, swa_ids = list(groups.full_layer_ids), list(groups.swa_layer_ids)
     full_kinds = list(groups.full_kinds) or [""] * len(full)
     full_shards = list(groups.full_shards) or [1] * len(full)
+    full_stripes = list(groups.full_stripes) or [1] * len(full)
     full_ring = list(groups.full_ring) or [0] * len(full)
     seq_along_lane = _is_seq_along_lane_pool(pool)
     num_draft_full = num_draft_swa = num_hidden_full = 0
@@ -379,6 +510,7 @@ def get_raiden_kv_caches(
             swa_ids.extend(draft_groups.swa_layer_ids)
             full_kinds.extend(draft_groups.full_kinds or [""] * num_draft_full)
             full_shards.extend(draft_groups.full_shards or [1] * num_draft_full)
+            full_stripes.extend(draft_groups.full_stripes or [1] * num_draft_full)
             full_ring.extend(draft_groups.full_ring or [0] * num_draft_full)
         full_draft_pool = getattr(draft_pool, "full_kv_pool", draft_pool)
         swa_draft_pool = getattr(draft_pool, "swa_kv_pool", draft_pool)
@@ -391,6 +523,7 @@ def get_raiden_kv_caches(
         full_ids.append(0)
         full_kinds.append("")
         full_shards.append(1)
+        full_stripes.append(1)
         full_ring.append(0)
         num_hidden_full = 1
 
@@ -401,7 +534,13 @@ def get_raiden_kv_caches(
     committed_state_row = None
     read_state_meta = None
     write_state_meta = None
-    if isinstance(pool, DSV4TPUTokenToKVPool):
+    if hasattr(pool, "raiden_state_buffers"):
+        state = list(pool.raiden_state_buffers())
+        _assert_root_buffers("DSV4.1 pair state", state)
+        _assert_tpu_page_tile_aligned("DSV4.1 pair state", state)
+        state_type = StateType.DSV4_REQUEST_STATE
+        state_max_blocks = int(getattr(pool, "raiden_state_max_blocks", 1))
+    elif isinstance(pool, DSV4TPUTokenToKVPool):
         state = [
             p.state_buffer
             for p in (*pool.compress_state_pools, *pool.indexer_compress_state_pools)
@@ -453,6 +592,7 @@ def get_raiden_kv_caches(
         swa_layer_ids=swa_ids,
         full_kinds=full_kinds if any(full_kinds) else [],
         full_shards=full_shards if any(n > 1 for n in full_shards) else [],
+        full_stripes=full_stripes if any(n > 1 for n in full_stripes) else [],
         full_ring=full_ring if any(full_ring) else [],
         num_draft_full=num_draft_full,
         num_draft_swa=num_draft_swa,

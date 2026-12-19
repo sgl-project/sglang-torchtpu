@@ -49,7 +49,10 @@ class TestQwen4ExpPleRows(CustomTestCase):
         # rank's slice of the rows between layers; the PLE embedding is
         # computed for every row, so its layer must read the full rows.
         config = SimpleNamespace(
-            model_type="qwen4_exp_text", num_hidden_layers=4, ple_layer_ids=[3]
+            model_type="qwen4_exp_text",
+            num_experts=256,
+            num_hidden_layers=4,
+            ple_layer_ids=[3],
         )
         with (
             fixture.planning(fixture.parallel_of(attn_dp=1, attn_tp=2), a2a=True),
@@ -79,7 +82,10 @@ class TestQwen4ExpPleRows(CustomTestCase):
 
     def test_ple_exit_rows_follow_the_active_sequence_parallel_layout(self):
         config = SimpleNamespace(
-            model_type="qwen4_exp_text", num_hidden_layers=2, ple_layer_ids=[2]
+            model_type="qwen4_exp_text",
+            num_experts=256,
+            num_hidden_layers=2,
+            ple_layer_ids=[2],
         )
         with (
             fixture.planning(fixture.parallel_of(attn_dp=1, attn_tp=2), a2a=True),

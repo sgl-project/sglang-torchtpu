@@ -51,6 +51,8 @@ pub struct Runtime {
     mm_wiring: crate::multi_modality::worker::MmWiring,
     /// The shared core, which runs the MM pool processor's media hooks.
     core: crate::api_server::handlers::CoreHandle,
+    /// Intake's generation push count (see [`crate::Server::pushed_counters`]).
+    pub(crate) pushed: Arc<crate::tokenizer_manager::channel::PushedCounters>,
     /// Worker join handles, joined by `request_shutdown` / `Drop`.
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// The single shutdown sender.
@@ -157,17 +159,52 @@ impl Runtime {
         self.spawn_mm_pool(workers, ctx);
     }
 
+    /// The workers, and the processor's feature publishers
+    /// (`mm-publisher-{i}`, see `MmProcessor::feature_publishers`), likewise
+    /// unpinned.
     fn spawn_mm_pool(&self, workers: usize, ctx: Arc<crate::multi_modality::worker::MmContext>) {
+        use crate::multi_modality::worker::{MmPublisher, MmWorker, OffloadLane};
         if !self.core.set_mm_processor(ctx.processor.clone()) {
-            tracing::warn!("MM workers started again; admission keeps the first processor");
+            tracing::warn!("MM workers started again; keeping the first pool");
+            return;
         }
+        let workers = workers.max(1);
+        // The installed processor's limit, which admission also reads.
+        let offload = self.core.mm_offload_limit().map(|limit| {
+            OffloadLane::new(
+                self.mm_wiring.runtime.clone(),
+                limit.min(self.mm_wiring.stage_channel_cap).max(1),
+            )
+        });
         let mut threads = self.threads.lock().unwrap();
-        spawn_pool("mm-worker", None, workers.max(1), &mut threads, |_| {
-            crate::multi_modality::worker::MmWorker::new(
+        let publishers = ctx.processor.feature_publishers();
+        let publish_tx = (publishers > 0).then(|| {
+            // A worker hands a request on without waiting unless each
+            // worker's last one still waits for a publisher.
+            let (publish_tx, publish_rx) = flume::bounded(workers);
+            spawn_pool("mm-publisher", None, publishers, &mut threads, |_| {
+                MmPublisher::new(
+                    publish_rx.clone(),
+                    self.mm_wiring.tm_tx.clone(),
+                    ctx.clone(),
+                )
+            });
+            publish_tx
+        });
+        spawn_pool("mm-worker", None, workers, &mut threads, |_| {
+            let worker = MmWorker::new(
                 self.mm_wiring.mm_rx.clone(),
                 self.mm_wiring.tm_tx.clone(),
                 ctx.clone(),
-            )
+            );
+            let worker = match &publish_tx {
+                Some(publish_tx) => worker.publishing_to(publish_tx.clone()),
+                None => worker,
+            };
+            match &offload {
+                Some(lane) => worker.offloading(lane.clone()),
+                None => worker,
+            }
         });
     }
 
@@ -356,6 +393,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     // --- rings (Rust ↔ Python) ---
     let (to_scheduler_tx, to_scheduler_rx): (ToSchedulerTx, ToSchedulerRx) =
         to_scheduler(cfg.rust_server_args.to_scheduler_cap);
+    // Intake's generation push count, which `/v1/loads` reports against the
+    // scheduler's snapshot.
+    let pushed = to_scheduler_tx.pushed();
     let (from_scheduler_tx, from_scheduler_rx): (FromSchedulerTx, FromSchedulerRx) =
         from_scheduler(cfg.rust_server_args.from_scheduler_cap);
 
@@ -545,11 +585,21 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         },
     );
     core.set_graceful_close_timeout(cfg.rust_server_args.graceful_close_timeout);
+    core.set_pushed_counters(pushed.clone());
     if cfg.server_args.custom_warmups_pending {
         core.hold_for_custom_warmups();
     }
 
     // --- HTTP + optional gRPC adapters (one tokio runtime, I/O bound) ---
+    // Built here, so the MM pool can run offload futures on it; its worker
+    // and blocking threads pin on start.
+    let api_runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cfg.rust_server_args.http_api_worker_num)
+        .enable_all()
+        .on_thread_start(move || pin_current(cpus.as_ref()))
+        .build()
+        .expect("build api runtime");
+    let api_handle = api_runtime.handle().clone();
     let listeners_closed = Arc::new(AtomicBool::new(false));
     let own_listeners_closed = Arc::new(AtomicBool::new(false));
     let drain_end_gate = Arc::new(DrainEndGate::default());
@@ -580,15 +630,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         let handle = std::thread::Builder::new()
             .name("api-runtime".into())
             .spawn(move || {
-                // This thread runs `block_on` (the listeners' accept loops);
-                // the runtime's worker and blocking threads pin on start.
+                // This thread runs `block_on` (the listeners' accept loops).
                 pin_current(cpus.as_ref());
-                let mut builder = tokio::runtime::Builder::new_multi_thread();
-                builder
-                    .worker_threads(cfg.rust_server_args.http_api_worker_num)
-                    .enable_all()
-                    .on_thread_start(move || pin_current(cpus.as_ref()));
-                let rt = builder.build().expect("build api runtime");
+                let rt = api_runtime;
                 rt.block_on(async move {
                     let http = api_server::http::app::serve(
                         http_listener,
@@ -597,6 +641,8 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         cfg.rust_server_args.metrics_listener,
                         http_layer,
                         cfg.generate_hook.clone(),
+                        cfg.generate_body_hook.clone(),
+                        cfg.keep_received_body,
                         shutdown_rx.clone(),
                         startup_failure_tx,
                         hicache_manager,
@@ -652,8 +698,11 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             mm_rx: mm_worker_rx,
             tm_tx: tok_manager_tx,
             limits: tokenizer_manager::to_scheduler::Limits::from(&*cfg.server_args),
+            runtime: api_handle,
+            stage_channel_cap: cfg.rust_server_args.stage_channel_cap,
         },
         core,
+        pushed,
         threads: Mutex::new(threads),
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
         shutdown_rx,
@@ -696,9 +745,11 @@ mod tests {
             },
             server_args: Arc::new(test_server_args()),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         }
     }
 
@@ -1235,9 +1286,11 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         // Bind is synchronous in `start`, so the port is already accepting.
         let rt = start(cfg, None).expect("start runtime");
@@ -1386,9 +1439,11 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -1464,9 +1519,11 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         let rt = start(cfg, None).expect("start runtime");
 
@@ -1873,9 +1930,11 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         };
         let err = match start(cfg, None) {
             Ok(_) => panic!("bind conflict must fail startup, got Ok"),

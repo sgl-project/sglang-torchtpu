@@ -76,25 +76,28 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         # Serving-time recompile monitor.
         "SGLANG_TPU_CHECK_RECOMPILATION",
         "SGLANG_TPU_CHECK_RECOMPILATION_SITES",
-        # PD KV transfer and its tracing, on the host.
-        "SGLANG_DEBUG_TPU_KV_STATS_EVERY",
+        # Host-side Dynamo guard evaluation stance after warmup; same executables.
+        "SGLANG_TPU_DECODE_SKIP_GUARD_EVAL",
+        # Pallas export static-arg cardinality warning (diagnostic only).
+        "SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD",
+        # PD KV transfer, on the host.
         "SGLANG_RAIDEN_DYNAMIC_HOST_STAGING",
         "SGLANG_RAIDEN_HOST_POOL_GB",
         "SGLANG_TPU_RAIDEN_STAGING_LAYERS",
         "SGLANG_RAIDEN_LISTENER_START_READ",
         "SGLANG_RAIDEN_LISTENER_SWEEP_INTERVAL_S",
         "SGLANG_RAIDEN_PIPELINE_TRANSFER",
-        "SGLANG_TPU_ENABLE_DISAGGREGATION_PERFETTO_TRACING",
-        "SGLANG_TPU_KV_ASYNC",
-        "SGLANG_TPU_KV_CHANNELS",
         # PP chunk scheduling; the token buckets it picks are graph shapes.
         "SGLANG_TPU_PP_CHUNK_SLACK",
+        "SGLANG_TPU_PP_CHUNK_SPREAD",
+        "SGLANG_TPU_PP_CHUNK_TARGET_MS",
         "SGLANG_TPU_PP_DYNAMIC_CHUNKS",
         # PP buffered hand-off: how many sends a stage queues, on the host.
         "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH",
         # Profiler scope.
         "SGLANG_TPU_PROFILE_NUM_CHIPS",
         "SGLANG_TPU_PROFILE_NUM_SPARSE_CORES",
+        "SGLANG_TPU_PROFILE_OPTIONS",
         "SGLANG_TPU_PROFILE_PYTHON_TRACER",
         # KV transfer timeout.
         "SGLANG_TPU_RAIDEN_DMA_TIMEOUT_S",
@@ -106,6 +109,24 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_VIT_PRECOMPILE_SIZES",
         # Host-side radix tree implementation.
         "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND",
+        # Host-side HiCache async ready-count polling cadence.
+        "SGLANG_HICACHE_QUIET_SYNC_EVERY",
+        # The MiniMax-H3 DiT megakernel (multimodal_gen/minimax_h3/megakernel/hook.py):
+        # its op runs eagerly (torch.compile is refused with it), and torch_tpu
+        # keys the op's executable by its program, not by these flags.
+        "SGLANG_TPU_ENABLE_H3_MEGAKERNEL",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE",
+        # Wan megakernel: the eager forward around the kernel (whose layout the
+        # op name carries).
+        "SGLANG_TPU_ENABLE_WAN_MEGAKERNEL",
     }
 )
 

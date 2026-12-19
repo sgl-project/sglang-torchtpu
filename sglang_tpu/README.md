@@ -42,13 +42,17 @@ builder does not say which layers run their own indexer.
 
 Different arm, same outcome for every configuration that runs:
 
+- Speculative worker selection: core's `get_platform_worker_cls` asks
+  `get_speculative_worker_cls` itself in mode B; in mode A the AFTER hook in
+  `hooks/spec_worker.py` asks it. Same worker, same adaptive answer.
 - `--prefill-only-disable-kv-cache`: the pool-family check refuses OOT pools,
   but argument resolution already rejects the flag on TPU in both modes (it
   needs the fa3/fa4 prefill backend).
 - DFLASH draft backend: mode B falls back to `pallas_tpu_rpa_v3` for a backend
   `speculative/draft_utils.py` cannot build on TPU; mode A fails at construction.
-- `SGLANG_PROFILE_V2=1` with the `"TPU"` activity: mode B also records a torch
-  `PrivateUse1` trace, mode A records none; neither reaches xprof on that path.
+- `SGLANG_PROFILE_V2=1` with the `"TPU"` activity: mode B records a torch
+  `PrivateUse1` trace (which reaches xprof through torch_tpu's Kineto plugin
+  on torch >= 2.12), while mode A records none.
 
 Unreachable today: MLA with hybrid SWA or an FP4 KV cache takes the plain OOT
 MLA builder in mode B and the generic builders in mode A; no TPU model uses
@@ -122,7 +126,7 @@ role, and both HiCache write policies are supported. The decode keeps pushed
 branches only; it does not cache its own generation requests.
 
 Enable HiCache on both roles with `--enable-hierarchical-cache
---hicache-io-backend raiden` and decode radix caching with
+--hicache-io-backend tpu-sync` and decode radix caching with
 `--disaggregation-decode-enable-radix-cache`, then set one switch on both
 roles:
 
@@ -135,7 +139,7 @@ stops at start, naming the setting, with: a GDN/Mamba model, the unified KV
 pool, pipeline parallelism (`--pp-size` above 1) or the Raiden pipeline
 transfer, context or data parallelism,
 speculative decoding, `--sleep-on-idle`, a transfer or HiCache I/O backend
-other than raiden, an
+other than `tpu-sync`, an
 L3 storage backend, HiCache or the radix cache off, the Rust radix tree, or a
 tpu-sync build without the host-to-host read API
 ([google/tpu-sync@32568d35](https://github.com/google/tpu-sync/commit/32568d35)
@@ -214,8 +218,7 @@ collectives. DWDP's independent scheduling is exempt from this check.
 `SGLANG_TPU_RELEASE_CHECKPOINT_PAGE_CACHE=0` keeps target and draft checkpoint
 shards cached. `SGLANG_TPU_RELEASE_COMPILE_ARTIFACTS=0` keeps the native compiler
 cache pages. Both releases default on. The compiler cache namespace comes from
-`TORCH_TPU_TIER2_COMPILATION_CACHE` (legacy:
-`TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE`); empty or unset selects `default`,
+`TORCH_TPU_TIER2_COMPILATION_CACHE`; empty or unset selects `default`,
 and `disabled` skips it. Other namespaces are untouched. Disk-backed files are
 advised with `POSIX_FADV_DONTNEED` and remain on disk. Disposable native, AOT and
 JAX compiler files on tmpfs/ramfs are removed; lock files and directories remain.
@@ -243,7 +246,8 @@ zero launches.
 - `SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF=1` selects the buffered hand-off
   (`pp_buffered.py`). Each stage sends a forward's output to the same column of
   the next stage with a point-to-point send as soon as the forward is launched,
-  so a stage waits only for its own input.
+  so a stage waits only for its own input. The scheduler loop keeps
+  `--pp-async-batch-depth 1` unless set; any depth of at least 1 is accepted.
 - `SGLANG_TPU_PP_BUFFERED_SEND_DEPTH` (default `2`) caps the forwards a stage
   queues for sending before it blocks.
 - Needs torch_tpu 0.2.0 and libtpu 0.0.50 or later; a start-up self-test checks
@@ -282,13 +286,15 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
 
 - `--attention-backend tpu_splash_attn`, the `AttentionBackendEnum.OOT` backend.
 - torch.compile with the `tpu` backend and static shapes; compile-cache tags for
-  the rank assignment and the kernel inputs; TeaCache dropped and the VAE left
-  eager under compile; `--offload-during-compile` off.
+  the rank assignment and the kernel inputs; TeaCache dropped and VAEs left out
+  of the pipeline's compile (the MiniMax-H3 video VAE compiles its ViT blocks
+  itself with `SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE`, below);
+  `--offload-during-compile` off.
 - Regional-compile regions of a model marked SPMD-safe (Wan, Z-Image) keep their
   collectives in one program (torch_tpu's `spmd_safe`, with its own cache tag);
   `fusion_barrier` is XLA's optimization barrier; every rank drains its device
   queue at the end of each request.
-- `--attention-backend hybrid_window_attn_h3` for VDN-H3 (`minimax_h3_vdn.py`):
+- `--attention-backend hybrid_window_attn_h3` for VDN-H3 (`minimax_h3/vdn.py`):
   the window softmax as resumed ring-step kernel calls and the Ulysses
   exchanges compiled per DiT block and video size, the Video DeltaNet branch
   between them, one graph per stage (torch_tpu miscompiles it whole);
@@ -303,26 +309,78 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   LTX-2's two-stage refinement runs on every CFG rank. The built-in platform
   (`SGLANG_DIFFUSION_PLATFORM_OVERRIDE=tpu`) keeps the default and still hangs
   with CFG-parallel and Ulysses on the two-stage pipeline.
+- `qwen_image21_vae.py`, installed on the loaded Qwen-Image 2.1 VAE by
+  `TpuOOTPlatform.optimize_vae`: the up blocks' DupUp3D shortcut for one latent
+  frame as a strided channel slice plus a nearest 2x upsample, bit-identical,
+  instead of an 8-D permute whose layout conversion is slow at unaligned latent
+  sizes.
 - Runtime patches applied at worker init (`multimodal_gen/worker.py`), each with
   the debt header: `rope.py` (RoPE without stride-2 lane access), `noise.py`
-  (bfloat16/float16 `torch.randn` on TPU devices drawn in float32 and rounded)
-  and `minimax_h3.py` (MiniMax-H3 packed sequences padded to a multiple of 512
-  rows, only the 50 DiT blocks compiled, the breakable-CUDA-graph break point
-  skipped, regionally compiled blocks marked spmd-safe, the embedding built
-  with shapes that do not move with the prompt length) and
-  `minimax_h3_qk_norm_rope.py` (MiniMax-H3 QK RMSNorm + partial RoPE as one
-  Pallas kernel on eligible TPU calls) and `minimax_h3_ulysses_overlap.py`
-  (MiniMax-H3's two Ulysses all-to-alls per block pipelined per head group
-  behind attention, with QK-norm + RoPE writing the exchange buffers; on when
-  the worker set the async all-to-all libtpu flags, which it does only for an
-  H3 pipeline with Ulysses > 1 and no ring), `qwen_image21.py` (Qwen-Image
-  2.1 prefix padded to 512 rows with its real length and image rows on device,
-  prefix-then-target resumable attention, pair-swap RoPE, prompt tokens padded
-  to 256, spmd-safe regional blocks) and `wan_animate_2.py` (Wan-Animate-2's
-  flex in-context attention as flash-kernel calls, one compiled graph for every
-  block); worker init also
-  registers srt's ATen fallbacks (`patches._register_aten_fallbacks`, e.g.
-  `logaddexp`).
+  (bfloat16/float16 `torch.randn` on TPU devices drawn in float32 and rounded),
+  `tpu_splash_attn.py` (unmasked `USPAttention` ring calls routed to
+  `TpuSplashAttentionImpl.forward_ring` for the Pallas ring kernels, falling
+  back to K/V all-gather; off with `SGLANG_TPU_ENABLE_DIFFUSION_RING_KERNEL=0`),
+  `qwen_image21.py` (Qwen-Image 2.1 prefix padded to 512 rows with its real
+  length and image rows on device, prefix-then-target resumable attention,
+  pair-swap RoPE, prompt tokens padded to 256, spmd-safe regional blocks; the
+  target attention runs on `qwen_image21_lazy_attention.py`'s kernels, which
+  round differently from the splash backend's ring steps:
+  `SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0` goes back to those; under
+  Ulysses 8, `qwen_image21_ulysses_attention.py` runs them and the block's four
+  all-to-alls as one kernel, off with
+  `SGLANG_TPU_OPT_QWEN_IMAGE21_ULYSSES_ATTENTION=0`),
+  `wan_animate_2.py` (Wan-Animate-2's flex in-context attention as flash-kernel
+  calls, one compiled graph for every block), `qwen_image.py` (Qwen-Image
+  prompt rows padded to 512 with real key counts on device, host-built RoPE,
+  prompt tokens padded to 256, spmd-safe blocks, serial CFG),
+  `lingbot_video_moe.py` (LingBot-Video-MoE: experts on the Pallas fused MoE, a
+  joint sequence in 512-token buckets sharded across Ulysses ranks, the
+  requested frame count, serial CFG; the server process takes the last two for
+  LingBot-Video-MoE configs) and the MiniMax-H3 package `minimax_h3/`:
+  - `patches.py`: packed sequences padded to a multiple of 512 rows, only the
+    50 DiT blocks compiled, the breakable-CUDA-graph break point skipped,
+    regionally compiled blocks marked spmd-safe, the embedding built with
+    shapes that do not move with the prompt length;
+  - `image.py`: MiniMax-H3-Image takes the splash backend as its dense
+    attention (default and accepted; the server process installs this part
+    too), and its packed sequence pads through the same 512-row buckets, or
+    to the DiT megakernel's rows when `SGLANG_TPU_ENABLE_H3_MEGAKERNEL` packs
+    its blocks (the video blocks; at Ulysses 8 set
+    `SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=640` for images, not the video recipe's rows);
+  - `kernels/qk_norm_rope.py`: QK RMSNorm + partial RoPE as one Pallas kernel
+    on eligible TPU calls;
+  - `decode.py` and `vae_opt.py`, installed on the video VAE by
+    `TpuOOTPlatform.optimize_vae`: with 2 or more decode ranks, the tiled
+    decode's (clip, tile) units dealt over the ranks as one list and gathered in
+    waves of about a clip, with bit-identical frames; and, off by default, the
+    VAE fast path of requests at quality "lossless" or "high" ("exact" requests
+    keep the stock bits): `SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS`
+    (x_embedder and proj_out in fp32), `SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS`
+    (each ViT block as five Pallas calls),
+    `SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE` (each ViT block torch.compiled)
+    and `SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=N` (in the flat decode, a rank's
+    units of a wave in decoder calls of up to N);
+  - `image_vae.py`, installed on the MiniMax-H3-Image VAE by
+    `TpuOOTPlatform.optimize_vae`: on requests at quality "lossless", each
+    decode rank decodes its round-robin share of the 256-pixel tiles and the
+    tiles are all-gathered once (the CUDA path's split), then assembled a tile
+    row at a time with the stock blend (bit-identical to the per-tile loop);
+    "exact" requests keep the stock decode;
+  - `ulysses_overlap.py`: the two Ulysses all-to-alls per block pipelined per
+    head group behind attention, with `kernels/ulysses_pack.py` writing
+    QK-norm + RoPE into the exchange buffers; on when the worker set the async
+    all-to-all libtpu flags, which it does only for an H3 or Qwen-Image 2.1
+    pipeline with Ulysses > 1 and no ring (Qwen-Image 2.1 runs its serial
+    exchanges asynchronously with them). To turn them off, put
+    `--xla_tpu_enable_async_all_to_all=false` in `LIBTPU_INIT_ARGS`: the
+    worker appends neither flag when the launcher turned either off.
+
+  Worker init also registers srt's ATen fallbacks
+  (`sglang_tpu.patches._register_aten_fallbacks`, e.g. `logaddexp`).
+- `multimodal_gen/wan_vae.py`, installed on each loaded Wan VAE by
+  `TpuOOTPlatform.optimize_vae` (with the debt header): the mid-block attention
+  over the whole gathered frame under a spatial-parallel decode; opt-in, the
+  last convolution at a zero-padded width and XLA options for the decode only.
 
 Gates that take the OOT arm, with the same outcome as the built-in platform:
 

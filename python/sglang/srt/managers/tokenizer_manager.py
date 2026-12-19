@@ -41,6 +41,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    ContextManager,
     Dict,
     Iterable,
     List,
@@ -134,7 +135,13 @@ from sglang.srt.managers.io_struct import (
     sock_send,
     unwrap_from_pickle,
 )
-from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
+from sglang.srt.managers.load_snapshot import (
+    PushedToRanks,
+    UnsentToRanks,
+    create_load_snapshot_reader,
+    pushed_counts_path,
+    unsent_counts_path,
+)
 from sglang.srt.managers.mm_utils import discard_shm_features, wrap_shm_features
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.positional_embeds_transport import PositionalEmbedsTransport
@@ -219,7 +226,7 @@ from sglang.srt.speculative.spec_decoding_metrics import (
     populate_spec_info,
 )
 from sglang.srt.utils import (
-    configure_gc_warning,
+    configure_gc_logging,
     freeze_gc,
     get_bool_env_var,
     get_or_create_event_loop,
@@ -348,6 +355,10 @@ class ReqState:
     ttft_observed: bool = False
 
     dispatched: bool = False
+    # The DP rank the request counts toward in ``unsent_to_ranks`` until it is
+    # sent (None: not counted, or no longer), and the input ids it counted.
+    unsent_dp_rank: Optional[int] = None
+    unsent_tokens: int = 0
     abort_sent: bool = False
     # Held at generate_request's pause gate; an abort_all leaves it to run
     # after the pause.
@@ -562,6 +573,19 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # which own no server. Class-level to leave the frozen __init__ alone.
     _server_stop_hook: Optional[Callable[[], None]] = None
     _engine_state_changed_callback: Optional[Callable[[], None]] = None
+    # The generation requests this process sends toward each DP rank's
+    # scheduler (None in a tokenizer worker, whose MultiTokenizerRouter
+    # counts them), and every sender's counts, from which /v1/loads reports
+    # what each snapshot has not received; set with the IPC channels, and
+    # both left None under elastic EP (see ``PushedToRanks``).
+    pushed_to_ranks: Optional[PushedToRanks] = None
+    all_pushed_to_ranks: Optional[PushedToRanks] = None
+    # The generation requests this process accepted toward each DP rank and
+    # has not sent yet, and their input ids, which /v1/loads also counts as
+    # unreceived; with
+    # several tokenizer workers it reads every worker's. Left None with the
+    # counts above.
+    unsent_to_ranks: Optional[UnsentToRanks] = None
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
@@ -795,16 +819,45 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             port_args,
             caller="TokenizerManager",
         )
+        num_dp_ranks = get_parallel().num_dp_ranks
+        if get_exec().moe.elastic_ep_backend is not None:
+            # A rank's scheduler can rejoin and count from 0 again.
+            logger.info(
+                "Elastic EP: /v1/loads reports num_unreceived_reqs and "
+                "num_unreceived_uncached_tokens as 0"
+            )
+        elif self.tokenizer_ipc_name is None:
+            self.pushed_to_ranks = PushedToRanks(num_dp_ranks)
+            self.all_pushed_to_ranks = self.pushed_to_ranks
+            self.unsent_to_ranks = UnsentToRanks(num_dp_ranks)
+        else:
+            # The MultiTokenizerRouter counts what it relays for every worker.
+            self.all_pushed_to_ranks = PushedToRanks.shared(
+                pushed_counts_path(port_args.instance_id), num_dp_ranks, create=False
+            )
+            self.unsent_to_ranks = UnsentToRanks.shared(
+                unsent_counts_path(port_args.instance_id), num_dp_ranks
+            )
 
     def _dispatch_to_scheduler(self, obj: Any) -> None:
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
-        sock_send(self.send_to_scheduler, obj)
+        with self._counted_send(obj):
+            sock_send(self.send_to_scheduler, obj)
 
     async def _async_dispatch_to_scheduler(self, obj: Any) -> None:
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
-        await async_sock_send(self.send_to_scheduler, obj)
+        with self._counted_send(obj):
+            await async_sock_send(self.send_to_scheduler, obj)
+
+    def _counted_send(self, obj: Any) -> ContextManager[Optional[tuple]]:
+        """Count the generation requests ``obj`` carries in ``pushed_to_ranks``
+        around their send (``PushedToRanks.sending``), when this process
+        counts them; yields the requests counted, or None."""
+        if self.pushed_to_ranks is None:
+            return nullcontext()
+        return self.pushed_to_ranks.sending(obj)
 
     def init_running_status(self):
         # Request states
@@ -1003,8 +1056,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
             start_cpu_monitor_thread("tokenizer")
 
-        if get_observability().gc_warning_threshold_secs > 0.0:
-            configure_gc_warning(get_observability().gc_warning_threshold_secs)
+        configure_gc_logging("Tokenizer Manager")
         self.soft_watchdog = Watchdog.create(
             debug_name="TokenizerManager",
             watchdog_timeout=get_device().soft_watchdog_timeout,
@@ -1106,6 +1158,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         for state in request_states.values():
             state.waiting_at_pause_gate = True
         try:
+            # Counted, with their input ids, from here until each request is
+            # sent, so /v1/loads shows the requests still being tokenized or
+            # preprocessed.
+            self._count_unsent(request_states.values())
             if get_disagg().language_only:
                 self._handle_epd_disaggregation_encode_request(obj)
 
@@ -1144,6 +1200,35 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             # cleanup.
             self._release_req_states_on_failure(request_states)
             raise
+        finally:
+            for state in request_states.values():
+                self._release_unsent(state)
+
+    def _count_unsent(self, states: Iterable[ReqState]) -> None:
+        """Count the newly accepted requests ``states`` in ``unsent_to_ranks``
+        toward the DP rank each names, when this process counts them, with
+        the input ids each carries now: a token-in request's, media
+        placeholders included, or none for text, which has none until it is
+        tokenized."""
+        if self.unsent_to_ranks is None:
+            return
+        for state in states:
+            input_ids = state.obj.input_ids
+            num_tokens = 0 if input_ids is None else len(input_ids)
+            state.unsent_dp_rank = self.unsent_to_ranks.add(
+                getattr(state.obj, "routed_dp_rank", None), num_tokens
+            )
+            if state.unsent_dp_rank is not None:
+                state.unsent_tokens = num_tokens
+
+    def _release_unsent(self, state: ReqState) -> None:
+        """Stop counting ``state``'s request as unsent, taking back exactly
+        what ``_count_unsent`` counted: right before its send, which counts
+        it as sent, or as it ends without being sent. Idempotent."""
+        if self.unsent_to_ranks is not None and state.unsent_dp_rank is not None:
+            self.unsent_to_ranks.add(state.unsent_dp_rank, state.unsent_tokens, -1)
+            state.unsent_dp_rank = None
+            state.unsent_tokens = 0
 
     def _detect_input_format(
         self, texts: Union[str, List[str]], is_cross_encoder: bool
@@ -1486,6 +1571,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             normalized.append(provided or embedded)
         obj.mm_content_hashes = normalized
 
+    def serves_media(self) -> bool:
+        """Whether this server serves requests with image, video or audio input.
+        The OpenAI routes ask it only for a text-only model; a subclass whose
+        server gets the media's token ids from elsewhere returns True there."""
+        return self.model_config.is_multimodal
+
     def _validate_one_request(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput], input_ids: List[int]
     ) -> None:
@@ -1752,7 +1843,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             return
         if not isinstance(token_ids_logprob, list):
             raise ValueError("token_ids_logprob must be a flat list of integers.")
-        vocab_size = self.model_config.vocab_size
+        vocab_size = self.model_config.token_id_vocab_size
         for token_id in token_ids_logprob:
             if not isinstance(token_id, int):
                 raise ValueError("token_ids_logprob must be a flat list of integers.")
@@ -1850,7 +1941,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             sampling_kwargs["custom_params"] = custom_params
         sampling_params = self.sampling_params_class(**sampling_kwargs)
         sampling_params.normalize(self.tokenizer)
-        sampling_params.verify(self.model_config.vocab_size)
+        sampling_params.verify(self.model_config.token_id_vocab_size)
         _validate_watermark_request(sampling_params)
 
         # Build return object
@@ -2098,6 +2189,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 tokenized_obj = wrap_shm_features(tokenized_obj, force=force)
             time_stats = tokenized_obj.time_stats
             tokenized_obj.wrap_pickle_fields()
+            state = self.rid_to_state.get(tokenized_obj.rid)
+            if state is not None:
+                # Counted as sent from here (``_dispatch_to_scheduler``).
+                self._release_unsent(state)
             self._dispatch_to_scheduler(tokenized_obj)
             self._mark_state_dispatched(tokenized_obj.rid)
             dispatched = True
@@ -2156,6 +2251,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         state = self.rid_to_state.get(rid)
         if state is None or not state.abort_sent:
             return False
+        # Never sent: it ends here, before its batch siblings do.
+        self._release_unsent(state)
         dispatch_ready = self.encoder_dispatch_ready.pop(rid, None)
         if dispatch_ready is not None:
             dispatch_ready.set()
@@ -2235,6 +2332,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             else:
                 batch_req = BatchTokenizedEmbeddingReqInput(batch=tokenized_objs)
 
+            # Counted as sent from here (``_dispatch_to_scheduler``).
+            for tokenized_obj in tokenized_objs:
+                state = self.rid_to_state.get(tokenized_obj.rid)
+                if state is not None:
+                    self._release_unsent(state)
             self._dispatch_to_scheduler(batch_req)
             for tokenized_obj in tokenized_objs:
                 self._mark_state_dispatched(tokenized_obj.rid)
@@ -2351,6 +2453,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
         is_stream = getattr(obj, "stream", False)
+        # 0.0 polls on the first output, catching a client lost while queued.
+        next_disconnect_poll = 0.0
         while True:
             try:
                 if request is None:
@@ -2450,17 +2554,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 yield out
                 break
 
+            # is_disconnected() costs an event-loop pass, so poll at most once per wait
+            # timeout; StreamingResponse cancels a disconnected stream without polling.
+            now = time.monotonic()
             if (
                 request is not None
                 and not obj.background
-                and await request.is_disconnected()
+                and now >= next_disconnect_poll
             ):
-                # Abort the request for disconnected requests (running)
-                self.abort_request(obj.rid)
-                # Use exception to kill the whole call stack and asyncio task
-                raise ValueError(
-                    f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
-                )
+                next_disconnect_poll = now + _REQUEST_STATE_WAIT_TIMEOUT
+                if await request.is_disconnected():
+                    # Abort the request for disconnected requests (running)
+                    self.abort_request(obj.rid)
+                    # Use exception to kill the whole call stack and asyncio task
+                    raise ValueError(
+                        f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
+                    )
 
             if is_stream:
                 # Record response sent time right before we send response.
@@ -2546,7 +2655,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 tokenized_obj.sampling_params.max_new_tokens = 0
                 tokenized_obj.stream = False
                 self._init_req_state(tmp_obj)
-                request_states[tmp_obj.rid] = self.rid_to_state[tmp_obj.rid]
+                state = self.rid_to_state[tmp_obj.rid]
+                request_states[tmp_obj.rid] = state
+                # The prompt goes out first as this warmup: its first initial
+                # request's unsent count moves to the warmup and ends when the
+                # warmup is sent.
+                initial_state = request_states[objs[i].rid]
+                state.unsent_dp_rank = initial_state.unsent_dp_rank
+                state.unsent_tokens = initial_state.unsent_tokens
+                initial_state.unsent_dp_rank = None
+                initial_state.unsent_tokens = 0
                 await self._send_one_request(tokenized_obj)
                 await self._wait_one_response(tmp_obj, request).__anext__()
 
@@ -2555,6 +2673,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             initial_req_states = {}
             for initial_rid in obj.rid if isinstance(obj.rid, list) else [obj.rid]:
                 initial_state = request_states[initial_rid]
+                # The samples below are sent under new rids: the other initial
+                # requests stop counting as unsent before they go.
+                self._release_unsent(initial_state)
                 if self.rid_to_state.get(initial_rid) is initial_state:
                     del self.rid_to_state[initial_rid]
                     initial_state.lora_released = True

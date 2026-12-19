@@ -444,6 +444,373 @@ class TestHostExtendAllocation(CustomTestCase):
         )
         self.assertEqual(host_return_allocators(object()), [])
 
+    def test_reclaim_for_prealloc_evicts_and_reports_shortfall(self):
+        from unittest.mock import MagicMock
+
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.capacity import reclaim_for_prealloc
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+
+        kv_pool = MagicMock()
+        kv_pool.page_size = 16
+        alloc = PagedTokenToKVPoolAllocator(
+            size=64,
+            page_size=16,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=kv_pool,
+            need_sort=False,
+        )
+        tree = MagicMock()
+        tree.supports_prefix_sharing.return_value = True
+
+        # Sufficient free capacity does not trigger eviction.
+        self.assertIsNone(reclaim_for_prealloc(tree, alloc, KVDemand(full_tokens=32)))
+        tree.evict_for_alloc.assert_not_called()
+
+        # Insufficient free capacity triggers eviction and succeeds when freed.
+        alloc.alloc(48)
+        self.assertEqual(alloc.available_size(), 16)
+        tree.evict_for_alloc.side_effect = lambda _d: alloc.free(
+            torch.arange(1, 33, dtype=torch.int64)
+        )
+        self.assertIsNone(reclaim_for_prealloc(tree, alloc, KVDemand(full_tokens=32)))
+        tree.evict_for_alloc.assert_called_once()
+
+        # Unmet demand returns a descriptive shortfall.
+        tree.evict_for_alloc.side_effect = None
+        err = reclaim_for_prealloc(tree, alloc, KVDemand(full_tokens=128))
+        self.assertIsNotNone(err)
+        self.assertIn("needed=128", err)
+
+    def test_two_ended_long_uptime_churn_preserves_contiguity(self):
+        """2,000-step steady-state churn (75-85% util, mixed 4..64p alloc/extend,
+        1-3p tiny prompts, continuous 1p decode, 2% stragglers, and free_group)
+        keeps multi-page allocations contiguous with <5% <16p fragmentation."""
+        import random
+
+        rng = random.Random(0)
+        page_size, num_pages = 4, 512
+        alloc = TpuPagedTokenToKVPoolAllocator(
+            size=num_pages * page_size,
+            page_size=page_size,
+            dtype=torch.int8,
+            device="cpu",
+            kvcache=None,
+            need_sort=True,
+        )
+        alloc.defer_decode_upload = True
+
+        # Active entries: [slots_tensor, ttl_steps, is_straggler]
+        active: list[list] = []
+        mp_run_counts: list[int] = []
+        mp_run_lens: list[int] = []
+        ge16_total_pages = 0
+        ge16_small_run_pages = 0
+
+        def _record_runs(page_ids: list[int]) -> None:
+            nonlocal ge16_total_pages, ge16_small_run_pages
+            runs: list[int] = []
+            cur = 1
+            for a, b in zip(page_ids, page_ids[1:]):
+                if b == a + 1:
+                    cur += 1
+                else:
+                    runs.append(cur)
+                    cur = 1
+            runs.append(cur)
+            mp_run_counts.append(len(runs))
+            if len(page_ids) >= 16:
+                mp_run_lens.extend(runs)
+                ge16_total_pages += len(page_ids)
+                ge16_small_run_pages += sum(r for r in runs if r < 16)
+
+        for step in range(2000):
+            # Retire expired requests (and evict when above 85% utilization).
+            to_free: list[torch.Tensor] = []
+            kept: list[list] = []
+            for entry in active:
+                entry[1] -= 1
+                if entry[1] <= 0:
+                    to_free.append(entry[0])
+                else:
+                    kept.append(entry)
+            active = kept
+            while active and (num_pages - alloc.available_size() // page_size) > int(
+                0.85 * num_pages
+            ):
+                # Prefer evicting non-stragglers to sustain 2% long-lived stragglers.
+                victim_i = next(
+                    (i for i, e in enumerate(active) if not e[2]),
+                    0,
+                )
+                to_free.append(active.pop(victim_i)[0])
+            if to_free:
+                if step % 5 == 0:
+                    alloc.free_group_begin()
+                    for slots in to_free:
+                        alloc.free(slots)
+                    alloc.free_group_end()
+                else:
+                    for slots in to_free:
+                        alloc.free(slots)
+
+            # Continuous 1-page decode growth from the high end.
+            if active and alloc.available_size() >= page_size:
+                seq = torch.tensor([page_size + 1], dtype=torch.int32)
+                last = torch.tensor([0], dtype=torch.int32)
+                dec = alloc.alloc_decode(seq, seq, last)
+                if dec is not None:
+                    page_slots = dec[0] + torch.arange(page_size, dtype=torch.int32)
+                    # Attach the new decode page to a live entry so ownership drains cleanly.
+                    target = active[rng.randrange(len(active))]
+                    target[0] = torch.cat((target[0], page_slots))
+
+            # Admit new requests while below 78% utilization.
+            while (num_pages - alloc.available_size() // page_size) < int(
+                0.78 * num_pages
+            ):
+                r = rng.random()
+                if r < 0.25:
+                    n_pg = rng.randint(1, 3)  # tiny prompt -> high end
+                elif r < 0.55:
+                    n_pg = rng.choice([4, 5, 8, 12])  # SWA / short prefill -> low end
+                else:
+                    n_pg = rng.choice([16, 24, 32, 48, 64])  # long prefill -> low end
+                if alloc.available_size() < n_pg * page_size:
+                    break
+                if rng.random() < 0.5:
+                    slots = alloc.alloc(n_pg * page_size, return_host=True)
+                else:
+                    z = torch.zeros(1, dtype=torch.int32)
+                    sl = torch.tensor([n_pg * page_size], dtype=torch.int32)
+                    slots = alloc.alloc_extend(
+                        z, z, sl, sl, z - 1, n_pg * page_size, return_host=True
+                    )
+                if slots is None:
+                    break
+                is_straggler = rng.random() < 0.02
+                ttl = rng.randint(150, 400) if is_straggler else rng.randint(4, 24)
+                active.append([slots, ttl, is_straggler])
+                # Record steady-state fragmentation after initial warmup.
+                if step >= 100 and n_pg >= 4:
+                    _record_runs((slots[::page_size] // page_size).tolist())
+
+        avg_runs = sum(mp_run_counts) / len(mp_run_counts)
+        avg_run_len = sum(mp_run_lens) / len(mp_run_lens)
+        frag_pct = 100.0 * ge16_small_run_pages / ge16_total_pages
+        self.assertLessEqual(avg_runs, 1.5, f"avg_runs={avg_runs:.2f}")
+        self.assertGreaterEqual(avg_run_len, 16.0, f"avg_run_len={avg_run_len:.2f}")
+        self.assertLess(frag_pct, 5.0, f"frag_pct={frag_pct:.2f}%")
+
+        # Full drain must return every page cleanly with zero leaks.
+        for slots, _, _ in active:
+            alloc.free(slots)
+        alloc.merge_and_sort_free()
+        self.assertEqual(alloc.available_size(), num_pages * page_size)
+        self.assertEqual(alloc.free_pages.numel(), num_pages)
+        self.assertTrue(bool(alloc.page_is_free[1:].all()))
+
+    def test_contiguous_selection_under_kv_free_fence_and_staged_guard(self):
+        """Fence borrowing, staged reuse guards, alloc(0), and two-ended split."""
+        from sglang_tpu.allocator_tpu import _try_pop_contiguous_pages
+
+        # Sorted pool with leading holes skips the fragmented prefix via first-fit.
+        holed = torch.tensor([1, 10, 11, 12, 100, 101, 102, 103], dtype=torch.int32)
+        picked, rem = _try_pop_contiguous_pages(holed, 4)
+        self.assertTrue(torch.equal(picked, torch.arange(100, 104, dtype=torch.int32)))
+        self.assertEqual(rem.numel(), 4)
+
+        # Fallback when no single run fits takes longest contiguous runs first.
+        frag = torch.cat(
+            [
+                torch.tensor([2, 4, 6], dtype=torch.int32),
+                torch.arange(20, 26, dtype=torch.int32),
+                torch.arange(50, 62, dtype=torch.int32),
+            ]
+        )
+        picked2, rem2 = _try_pop_contiguous_pages(frag, 16)
+        self.assertTrue(
+            torch.equal(
+                picked2,
+                torch.cat(
+                    [
+                        torch.arange(50, 62, dtype=torch.int32),
+                        torch.arange(20, 24, dtype=torch.int32),
+                    ]
+                ),
+            )
+        )
+        self.assertTrue(
+            torch.equal(torch.sort(torch.cat([picked2, rem2]))[0], torch.sort(frag)[0])
+        )
+
+        # alloc(0) must return empty without slicing the whole pool via [-0:].
+        page_size = 4
+        alloc = TpuPagedTokenToKVPoolAllocator(
+            size=128 * page_size,
+            page_size=page_size,
+            dtype=torch.int8,
+            device="cpu",
+            kvcache=None,
+            need_sort=True,
+        )
+        alloc.defer_decode_upload = True
+        empty = alloc.alloc(0, return_host=True)
+        self.assertEqual(empty.numel(), 0)
+        self.assertEqual(alloc.available_size(), 128 * page_size)
+
+        # Two-ended split: <4p alloc and alloc_decode take from high end while
+        # >=4p alloc takes contiguous runs from low end.
+        tiny = alloc.alloc(2 * page_size, return_host=True)
+        self.assertEqual((tiny[::page_size] // page_size).tolist(), [127, 128])
+        seq = torch.tensor([page_size + 1], dtype=torch.int32)
+        dec = alloc.alloc_decode(seq, seq, torch.tensor([0], dtype=torch.int32))
+        self.assertEqual((dec // page_size).tolist(), [126])
+        big = alloc.alloc(8 * page_size, return_host=True)
+        self.assertEqual((big[::page_size] // page_size).tolist(), list(range(1, 9)))
+
+        # _maybe_coalesce_staged skips sorting when the low end is already contiguous,
+        # skips sorting when _staged_guard_event is set, and merges once unguarded + fragmented.
+        guard_synced = []
+
+        class _FakeGuard:
+            def synchronize(self):
+                guard_synced.append(True)
+
+        bulk = alloc.alloc(70 * page_size, return_host=True)
+        alloc.free(bulk)
+        self.assertEqual(alloc.num_staged_pages, 70)
+        # Low end is already contiguous ([79..125]): skip sorting staged pages.
+        contig_take = alloc.alloc(8 * page_size, return_host=True)
+        self.assertEqual(alloc.num_staged_pages, 70)
+        alloc.free(contig_take)
+        alloc.merge_and_sort_free()
+
+        # Fragment the low end by freeing page 1 (inside big) while keeping pages 2..8.
+        bulk2 = alloc.alloc(70 * page_size, return_host=True)
+        alloc.free(big[:page_size])
+        alloc.merge_and_sort_free()  # free_pages starts with [1, 79, ...] -> fragmented!
+
+        alloc.set_reuse_guard_event(_FakeGuard())
+        alloc.free(bulk2)
+        alloc.set_reuse_guard_event(None)
+        self.assertEqual(alloc.num_staged_pages, 70)
+        self.assertIsNotNone(alloc._staged_guard_event)
+        _ = alloc.alloc(8 * page_size, return_host=True)
+        self.assertEqual(guard_synced, [])
+        self.assertEqual(alloc.num_staged_pages, 70)
+
+        # Once the guard is cleared and low end is fragmented, staged pages coalesce.
+        alloc._staged_guard_event = None
+        _ = alloc.alloc(8 * page_size, return_host=True)
+        self.assertEqual(alloc.num_staged_pages, 0)
+
+        # Unsorted held_pages.borrow() under kv_free_fence: _ensure_free_pages
+        # borrows exactly short = num_pages - len(free_pages), so len(free_pages) == k
+        # hits the num_pages == n fast return cleanly.
+        fenced = TpuPagedTokenToKVPoolAllocator(
+            size=16 * page_size,
+            page_size=page_size,
+            dtype=torch.int8,
+            device="cpu",
+            kvcache=None,
+            need_sort=True,
+        )
+        fence = install_kv_free_fence(
+            fenced,
+            synchronize_device=lambda: None,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            copies_draft_tail=False,
+        )
+        _ = fenced.alloc(14 * page_size, return_host=True)
+        fence.on_batch_formed()
+        fence.on_forward_launched(SimpleNamespace(copy_done=None))
+        # Free non-contiguous pages into held_pages: [2, 6, 10, 5] -> len 4
+        fenced.free_page_ids(torch.tensor([2, 6, 10, 5], dtype=torch.int32))
+        with fence.forward_write_target():
+            borrowed = fenced.alloc(4 * page_size, return_host=True)
+        self.assertEqual(borrowed.numel(), 4 * page_size)
+        self.assertEqual(torch.unique(borrowed).numel(), 4 * page_size)
+
+    def test_contiguous_alloc_env_off_and_need_sort_false_restore_legacy(self):
+        """SGLANG_TPU_CONTIGUOUS_ALLOC=0 or need_sort=False restores legacy front-pop."""
+        from unittest import mock
+
+        page_size = 4
+        for env_val, need_sort in (("0", True), ("1", False)):
+            with mock.patch.dict(
+                "os.environ", {"SGLANG_TPU_CONTIGUOUS_ALLOC": env_val}
+            ):
+                alloc = TpuPagedTokenToKVPoolAllocator(
+                    size=128 * page_size,
+                    page_size=page_size,
+                    dtype=torch.int8,
+                    device="cpu",
+                    kvcache=None,
+                    need_sort=need_sort,
+                )
+            alloc.defer_decode_upload = True
+            self.assertFalse(alloc._contiguous_alloc)
+
+            # Tiny alloc, alloc_decode, and alloc_extend all pop from the front.
+            tiny = alloc.alloc(2 * page_size, return_host=True)
+            self.assertEqual((tiny[::page_size] // page_size).tolist(), [1, 2])
+            seq = torch.tensor([page_size + 1], dtype=torch.int32)
+            dec = alloc.alloc_decode(seq, seq, torch.tensor([0], dtype=torch.int32))
+            self.assertEqual((dec // page_size).tolist(), [3])
+            z = torch.zeros(1, dtype=torch.int32)
+            sl = torch.tensor([2 * page_size], dtype=torch.int32)
+            ext = alloc.alloc_extend(
+                z, z, sl, sl, z - 1, 2 * page_size, return_host=True
+            )
+            self.assertEqual((ext[::page_size] // page_size).tolist(), [4, 5])
+
+            if need_sort:
+                # Multi-page alloc skips opportunistic staged merge and pops front even if fragmented.
+                alloc.free(tiny)
+                alloc.free(ext)
+                alloc.merge_and_sort_free()
+                mp = alloc.alloc(4 * page_size, return_host=True)
+                self.assertEqual((mp[::page_size] // page_size).tolist(), [1, 2, 4, 5])
+                bulk = alloc.alloc(70 * page_size, return_host=True)
+                alloc.free(bulk)
+                self.assertEqual(alloc.num_staged_pages, 70)
+                _ = alloc.alloc(8 * page_size, return_host=True)
+                self.assertEqual(alloc.num_staged_pages, 70)
+
+    def test_shared_pages_allocator_group_binding_matches_handed_out_pages(self):
+        """_SharedPagesAllocator keeps front-slice allocation under need_sort=True
+        so _take_group_pages binds group slots to the exact handed-out primary pages."""
+        from sglang_tpu.unified_kv_pool import _SharedPagesAllocator, _SharedPageStore
+
+        page_size, num_pages = 4, 32
+        group_pages = torch.zeros((2, num_pages + 1), dtype=torch.int32)
+        alloc = _SharedPagesAllocator(
+            page_store=_SharedPageStore(),
+            size=num_pages * page_size,
+            page_size=page_size,
+            dtype=torch.int8,
+            device="cpu",
+            kvcache=None,
+            need_sort=True,
+            group_pages=group_pages,
+        )
+        self.assertFalse(alloc._contiguous_alloc)
+        # Fragment the front so a contiguous allocator would skip page 1.
+        first = alloc.alloc(2 * page_size, return_host=True)
+        alloc.free(first[:page_size])
+        alloc.merge_and_sort_free()
+        # >=4p allocation via group path must bind group_pages to the exact returned pages.
+        out = alloc.alloc(4 * page_size, return_host=True)
+        handed_out = (out[::page_size] // page_size).long()
+        self.assertTrue(bool((group_pages[:, handed_out] > 0).all()))
+        alloc.free(first[page_size:])
+        alloc.free(out)
+        alloc.merge_and_sort_free()
+        self.assertEqual(alloc.available_size(), (num_pages // 3) * page_size)
+        self.assertTrue(bool(alloc.page_is_free[1:].all()))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,8 +16,10 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import gc
 import threading
 import unittest
+import weakref
 from types import SimpleNamespace
 from typing import List
 from unittest.mock import MagicMock, patch
@@ -34,6 +36,7 @@ from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
+from sglang.srt.mem_cache.l2_transfer import L2TransferEngine
 from sglang.srt.mem_cache.pool_host.group import HostPoolGroup, PoolEntry
 from sglang.srt.platforms import current_platform
 from sglang.test.test_utils import CustomTestCase
@@ -41,6 +44,7 @@ from sglang_tpu.kv_free_fence import KVFreeFence, fence_hicache_backups
 from sglang_tpu.kv_pool_host import (
     TPU_DMA_LAYOUT,
     TpuDMAHostKVPool,
+    TpuDMAMambaPoolHost,
 )
 from sglang_tpu.raiden_transfer import RaidenKVTransfer
 from sglang_tpu.tpu_dma_hybrid_cache_controller import (
@@ -95,6 +99,8 @@ class _FakeEntry:
         self.device_pool = device_pool
         self.device_indices_from_anchor_fn = None
         self.packed_draft_device_pools = ()
+        self.layer_mapper = None
+        self.device_translate = None
 
 
 class _FakeGroup:
@@ -144,6 +150,7 @@ class TestPlainKvController(CustomTestCase):
         device_pool = MagicMock()
 
         def init_base(controller, *args, **kwargs):
+            controller.io_backend = kwargs["io_backend"]
             controller.mem_pool_device = device_pool
             controller.mem_pool_host = _FakeGroup(
                 _FakeEntry(PoolName.KV, _FakeHostPool(), device_pool), []
@@ -614,6 +621,7 @@ class TestSplitDsaAndStateOffload(CustomTestCase):
             hicache_io_backend="raiden",
             hicache_size=0,
             hicache_ratio=2,
+            hicache_state_ratio=None,
             hicache_mem_layout="page_first_fused",
             hicache_write_policy="write_through",
             hicache_host_memory_mode=None,
@@ -681,25 +689,103 @@ class TestSplitDsaAndStateOffload(CustomTestCase):
         # Transfer layer 4 (after layers 0-3) is the draft, host layer 2.
         self.assertEqual(kv_entry.layer_mapper(4), 2)
 
+    def test_state_host_ratio_overrides_hicache_ratio(self):
+        """--hicache-state-ratio sizes the recurrent-state host pool on its
+        own, so host RAM can go to states or KV pages."""
+        from sglang_tpu import hybrid_linear_hicache
+
+        pool = object()
+        for state_ratio, expected in ((None, 2), (3.5, 3.5)):
+            memory = SimpleNamespace(
+                hicache_io_backend="raiden",
+                hicache_ratio=2,
+                hicache_state_ratio=state_ratio,
+                hicache_size=0,
+            )
+            with (
+                self.subTest(state_ratio=state_ratio),
+                patch.object(hybrid_linear_hicache, "get_memory", return_value=memory),
+                patch("sglang_tpu.kv_pool_host.tpu_dma_mamba_pool_host_cls") as cls,
+            ):
+                hybrid_linear_hicache.TpuDmaMambaStrategy().mamba_host_pool_fn(
+                    mamba_pool=pool, host_size=0
+                )
+            cls.return_value.assert_called_once_with(
+                pool, expected, 0, sync_fixed_size=False
+            )
+
     def test_split_pool_host_sizing_matches_its_allocation(self):
-        """A host page holds every DSA buffer of the page, so host bytes per token
-        must equal what the device pool allocates per token."""
+        """A host page holds every DSA buffer needed on reload (NoPE, RoPE,
+        index keys; raw key|gate rows stay on device), so host bytes per token
+        must equal the device pool's non-raw bytes per token."""
         from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
         from sglang_tpu.kv_pool_host import TpuDMAHostKVPool
         from sglang_tpu.tpu_dma_hicache import page_major_tensors
 
         split = self._split_pool()
         tensors = page_major_tensors(split)
-        # NoPE + RoPE on every layer; index keys + raw key|gate on two.
-        self.assertEqual(len(tensors), 3 * 2 + 2 * 2)
+        # NoPE + RoPE on every layer; index keys on two (raw key|gate omitted).
+        self.assertEqual(len(tensors), 3 * 2 + 2)
         self.assertEqual({t.shape[0] for t in tensors}, {split.num_pages})
         host = object.__new__(TpuDMAHostKVPool)
         host.device_pool, host.page_size, host.draft_pools = split, split.page_size, ()
         self.assertEqual(
             host.get_size_per_token(),
             TpuSplitMLATokenToKVPool.bytes_per_token(
-                index_head_dim=128, index_key_layers=[True, False, True], index_kpool=4
+                index_head_dim=128,
+                index_key_layers=[True, False, True],
+                index_kpool=4,
+                raw_ring=True,
             ),
+        )
+
+    def test_host_pages_skip_raw_rows(self):
+        """A HiCache host page leaves out the raw key|gate rows (target and
+        packed draft), so the host pool is sized without them, while the device
+        pool and the P/D transfer keep them."""
+        from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
+        from sglang_tpu.kv_pool_host import TpuDMAHostKVPool
+        from sglang_tpu.tpu_dma_hicache import page_major_tensors
+
+        split, draft = self._split_pool(), self._split_pool()
+        raw = {id(b) for b in split.kpool_raw_buffer if b is not None}
+        self.assertEqual(len(raw), 2)
+        host = object.__new__(TpuDMAHostKVPool)
+        host.device_pool, host.page_size, host.draft_pools = split, split.page_size, ()
+        without_raw = TpuSplitMLATokenToKVPool.bytes_per_token(
+            index_head_dim=128,
+            index_key_layers=[True, False, True],
+            index_kpool=4,
+            raw_ring=True,
+        )
+        with_raw = TpuSplitMLATokenToKVPool.bytes_per_token(
+            index_head_dim=128,
+            index_key_layers=[True, False, True],
+            index_kpool=4,
+            raw_ring=False,
+        )
+        tensors = page_major_tensors(split)
+        per_token = host.get_size_per_token()
+        host.draft_pools = (draft,)
+        with_draft = host.get_size_per_token()
+        host.draft_pools = ()
+        # NoPE + RoPE on every layer; index keys on two; no raw rows.
+        self.assertEqual(len(tensors), 3 * 2 + 2)
+        self.assertFalse(raw & {id(t) for t in tensors})
+        self.assertEqual({t.shape[0] for t in tensors}, {split.num_pages})
+        self.assertEqual(per_token, without_raw)
+        self.assertEqual(with_draft, 2 * without_raw)
+        # Raw rows: 2 indexer layers x 2 * 128 bf16 = 512 B per token each.
+        self.assertEqual(with_raw - per_token, 2 * 2 * 128 * 2)
+        # The device pool and the P/D transfer still hold the raw rows.
+        self.assertEqual(len(split.get_page_buffers(split.start_layer)), 4)
+        self.assertEqual(
+            raw,
+            {
+                id(b)
+                for kind, _, b in split.transfer_page_entries()
+                if kind == "dsa.raw"
+            },
         )
 
     def test_mla_offload_needs_a_hybrid_model_dma_engine_and_split_pool(self):
@@ -955,6 +1041,92 @@ class TestDraftSidecarPlatformHook(CustomTestCase):
         self.assertIsInstance(host_pool, _RecordingPool)
         self.assertIs(built["args"][0], pool)
         self.assertEqual(built["kwargs"]["pool_label"], "draft")
+
+
+class _LoggedStateDma:
+    """A recurrent-state pool's DMA engine that logs each backup and each wait on it."""
+
+    def __init__(self, log: list):
+        self.log = log
+
+    def backup(self, device_pages, host_pages):
+        self.log.append(("dma", device_pages, host_pages))
+        event = MagicMock()
+        event.synchronize.side_effect = lambda: self.log.append(("dma waited",))
+        return event
+
+
+class TestHostOnlyStateCheckpoint(CustomTestCase):
+    """SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT copies a state slot to the host inside the
+    tree insert (MambaComponent._backup_mamba_slot), and the slot may be freed or
+    rewritten once that returns."""
+
+    def _controller(self):
+        self.log = []
+        state_host = object.__new__(TpuDMAMambaPoolHost)
+        state_host.page_size = 1
+        state_host.transfer = _LoggedStateDma(self.log)
+        device_pool = MagicMock()
+
+        def init_base(controller, *args, io_backend, **kwargs):
+            controller.io_backend = io_backend
+            controller.is_kv_sharded = False
+            controller.mem_pool_device = device_pool
+            controller.mem_pool_host = _FakeGroup(
+                _FakeEntry(PoolName.KV, _FakeHostPool(), device_pool),
+                [_FakeEntry(PoolName.MAMBA, state_host, object())],
+            )
+            controller.l2_transfer_engine = L2TransferEngine(io_backend)
+
+        with patch.object(HybridCacheController, "__init__", init_base):
+            return TpuDMAHybridCacheController(io_backend="raiden")
+
+    def _setup(self):
+        from sglang.srt.mem_cache.unified_cache.components.mamba import (
+            MambaComponent,
+        )
+
+        ctrl = self._controller()
+        self.fence = KVFreeFence(
+            synchronize_device=lambda: self.log.append(("device sync",))
+        )
+        fence_hicache_backups(ctrl, self.fence)
+        mamba = SimpleNamespace(cache=SimpleNamespace(cache_controller=ctrl))
+        self.checkpoint = lambda host_slot, device_slot: (
+            MambaComponent._backup_mamba_slot(
+                mamba, torch.tensor([host_slot]), torch.tensor([device_slot])
+            )
+        )
+
+    def test_copy_follows_the_in_flight_forward_and_lands_before_return(self):
+        """The DMA engine is ordered against neither compute nor torch events: a
+        copy issued while a forward runs can read the slot before it is written, and
+        one still running at return can read the slot after it is reused."""
+        self._setup()
+        self.fence.on_batch_formed()
+        self.fence.on_forward_launched(SimpleNamespace(copy_done=None))
+
+        self.checkpoint(host_slot=3, device_slot=5)
+
+        self.assertEqual(
+            self.log, [("device sync",), ("dma", [5], [3]), ("dma waited",)]
+        )
+
+    def test_copy_without_an_in_flight_forward_skips_the_device_sync(self):
+        self._setup()
+        self.checkpoint(host_slot=3, device_slot=5)
+        self.assertEqual(self.log, [("dma", [5], [3]), ("dma waited",)])
+
+    def test_dropping_the_controller_frees_it_without_the_gc(self):
+        """A reference cycle leaves the host pools to the garbage collector, which at
+        exit runs after the TPU runtime is gone: the process then crashes."""
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
+        controller = self._controller()
+        freed = weakref.ref(controller)
+        del controller
+        self.assertIsNone(freed())
 
 
 class TestDispatch(CustomTestCase):

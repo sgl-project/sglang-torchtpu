@@ -21,7 +21,15 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver, KVTransferError
 from sglang.srt.environ import envs
 from sglang_tpu.disaggregation.raiden.chunk_plan import chunk_pull_window
-from sglang_tpu.disaggregation.raiden.common import _tcp_endpoint, logger
+from sglang_tpu.disaggregation.raiden.common import (
+    _tcp_endpoint,
+    discard_trace_meta_locked,
+    is_profiler_enabled,
+    logger,
+    record_trace_meta,
+    record_trace_meta_locked,
+    trace_transfer_span,
+)
 from sglang_tpu.disaggregation.raiden.serde import (
     Blocks,
     Chunk,
@@ -72,13 +80,13 @@ class RaidenReceiverMixin:
         Its rows differ in size from this decode's, so every read of the room
         would fail in raiden; the room fails here instead, with the reason.
         """
-        if remote_layout == self.kv_layout:
+        if remote_layout == self.raiden_kv_layout:
             return False
         if room not in self.request_status:
             return True  # cleared already; the frame is stale
         reason = (
             f"Raiden P/D peers disagree on the KV layout: the prefill registers "
-            f"{remote_layout} KV and this decode {self.kv_layout} KV; set "
+            f"{remote_layout} KV and this decode {self.raiden_kv_layout} KV; set "
             "SGLANG_TPU_USE_BLOCK_MAJOR_KV and --enable-unified-memory the same "
             "on prefill and decode"
         )
@@ -483,12 +491,22 @@ class RaidenReceiverMixin:
         keeps from being issued. They are settled here so the admission is
         released, and the room concludes once its other reads settle.
         """
+        record_trace_meta(self, req_id, uuid, len(local))
         try:
-            engine.start_read(req_id, uuid, endpoint, remote, local)
+            with trace_transfer_span(
+                self,
+                "KV_Cache_Decode_Submit_Load",
+                room=room,
+                req_id=req_id,
+                uuid=uuid,
+                num_blocks=len(local),
+            ):
+                engine.start_read(req_id, uuid, endpoint, remote, local)
         except Exception as e:
             reason = f"Raiden receive failed: start_read {req_id} raised: {e}"
             logger.error("RaidenKVManager rank%d %s", self.attn_tp_rank, reason)
             with self._state_lock:
+                discard_trace_meta_locked(self, req_id)
                 self._native_failed.update((req_id, *unissued))
                 self._fail_room_locked(room, reason)
                 self._release_pull_slots_locked()
@@ -1212,7 +1230,7 @@ class RaidenReceiverMixin:
             return None
         payload = ReshardChunkReady(room=room, index=index, uuid=uuid).to_frames()
         if not self._publish_reshard_plan(
-            room, req_id, uuid, req, payload, ready_endpoints
+            room, req_id, uuid, req, payload, ready_endpoints, num_blocks=len(dst)
         ):
             return None
         return (start, start + length)
@@ -1306,6 +1324,8 @@ class RaidenReceiverMixin:
         req,
         ready_payload: List[bytes],
         ready_endpoints: List[str],
+        *,
+        num_blocks: int,
         record_read: bool = True,
     ) -> bool:
         """Registers a receive plan and, if the room is still live, publishes
@@ -1320,7 +1340,15 @@ class RaidenReceiverMixin:
         """
         engine = self._ensure_engine()
         try:
-            engine.register_active_plan(uuid, req, is_sender=False)
+            with trace_transfer_span(
+                self,
+                "KV_Cache_Decode_Submit_Load",
+                room=room,
+                req_id=req_id,
+                uuid=uuid,
+                num_blocks=num_blocks,
+            ):
+                engine.register_active_plan(uuid, req, is_sender=False)
         except Exception as e:
             reason = f"Raiden receive failed: cannot stage plan {req_id}: {e}"
             logger.error("RaidenKVManager rank%d %s", self.attn_tp_rank, reason)
@@ -1340,6 +1368,8 @@ class RaidenReceiverMixin:
                 if record_read:
                     self._decode.chunk_reads.setdefault(room, []).append(req_id)
                 self._reshard_plans.setdefault(room, {})[req_id] = uuid
+                if is_profiler_enabled():
+                    record_trace_meta_locked(self, req_id, uuid, num_blocks)
                 # Sent under the lock: after a clear wins it, no push can be
                 # requested for the pages the room gave back.
                 for endpoint in ready_endpoints:
@@ -1405,12 +1435,13 @@ class RaidenReceiverMixin:
                 return False
             sources.append((p_rank, pages[-n:]))
 
+        swa_req_id = self._swa_req_id(room)
         try:
             geom = self._make_geometry(src_attn_tp, self.attn_tp_size, swa=True)
             req = build_receiver_request(
                 pb2,
                 uuid=room,
-                req_id=self._swa_req_id(room),
+                req_id=swa_req_id,
                 peer=self._swa_engine.transfer_address,
                 decode_rank=self.attn_tp_rank,
                 geom=geom,
@@ -1418,7 +1449,15 @@ class RaidenReceiverMixin:
                 dst_block_ids=local_swa_blocks,
                 live_tokens=[self.kv_args.page_size] * n,
             )
-            self._swa_engine.register_active_plan(room, req, is_sender=False)
+            with trace_transfer_span(
+                self,
+                "KV_Cache_Decode_Submit_Load",
+                room=room,
+                req_id=swa_req_id,
+                uuid=room,
+                num_blocks=len(local_swa_blocks),
+            ):
+                self._swa_engine.register_active_plan(room, req, is_sender=False)
         except Exception as e:
             reason = f"Raiden reshard SWA receive: cannot stage plan {room}: {e}"
             logger.error("RaidenKVManager rank%d %s", self.attn_tp_rank, reason)
@@ -1432,7 +1471,9 @@ class RaidenReceiverMixin:
                 # cannot be written under their next owner.
                 self._unregister_plan(room)
                 return False
-            self._reshard_plans.setdefault(room, {})[self._swa_req_id(room)] = room
+            self._reshard_plans.setdefault(room, {})[swa_req_id] = room
+            if is_profiler_enabled():
+                record_trace_meta_locked(self, swa_req_id, room, len(local_swa_blocks))
         # INFO for the same reason as the push: without it a skipped window and
         # a transferred one produce identical logs.
         logger.info(
@@ -1622,6 +1663,7 @@ class RaidenReceiverMixin:
             req,
             ready_payload,
             ready_endpoints,
+            num_blocks=len(local_blocks),
             record_read=not self.chunked_transfer,
         )
 
@@ -1630,8 +1672,7 @@ class RaidenKVReceiver(CommonKVReceiver):
     # See RaidenKVSender: a group Failed waits for every rank's transfers.
     group_failure_requires_drain = True
     # The raw ring page the request's last page lands in, for a decode with a
-    # raw ring. Nothing sets it yet: a raw ring refuses P/D
-    # (tpu_platform._validate_kpool_raw_ring).
+    # raw ring (set by raw_ring_hooks._send_kv_metadata).
     raw_ring_page: Optional[int] = None
 
     def __init__(

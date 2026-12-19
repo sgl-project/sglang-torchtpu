@@ -300,7 +300,8 @@ def _transposed_prefill_block_sizes(
     imem_row_cap = max(bq_sz, (64 * lanes_c) // aligned_num_q_heads)
     max_bq_sz = min(total_q_pow2, 1 << (imem_row_cap.bit_length() - 1))
     # VREGs: V^T [acc rows, bkv] bf16 and the f32 scores [bkv, lanes_c].
-    max_bkv_sz = utils.align_to(4 * mxu_column_size, page)
+    # no_max streams key chunks, so only V^T stays live: 6 MXU widths fit instead of 4.
+    max_bkv_sz = utils.align_to((6 if serve_cfgs.no_max else 4) * mxu_column_size, page)
     if model_cfgs.sliding_window is not None:
         # ~window / 4 tiles waste less masked work outside the band.
         win_q = max(2, model_cfgs.sliding_window // 4)
@@ -729,6 +730,7 @@ def calculate_block_sizes(
         "cp_group_size",
         "attention_scope",
         "rpa_cases",
+        "mask_invalid_v",
     ),
     donate_argnames=("queries", "keys", "values", "kv_cache"),
 )
@@ -768,6 +770,7 @@ def ragged_paged_attention(
     kv_lens_global: jax.Array | None = None,
     attention_scope: configs.AttentionScope | int = configs.AttentionScope.FULL,
     rpa_cases: tuple[configs.RpaCase, ...] | configs.RpaCase | None = None,
+    mask_invalid_v: bool | None = None,
 ) -> tuple[jax.Array, jax.Array] | tuple[jax.Array, jax.Array, jax.Array]:
     """Perform batched ragged paged attention.
 
@@ -944,6 +947,7 @@ def ragged_paged_attention(
             and attention_scope == configs.AttentionScope.FULL
             and cp_group_size is None
         ),
+        mask_invalid_v=mask_invalid_v,
     )
 
     q_hbm, new_kv_hbm = prepare_inputs(

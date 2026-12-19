@@ -2528,6 +2528,20 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                 )
 
     @staticmethod
+    def _validate_ulysses_heads(*, num_heads: int, tp_size: int, ulysses_size: int):
+        """Ulysses gives each rank whole TP-local heads (a platform plugin that
+        replaces the blocks' attention may relax this). A separate hook point
+        until the DiT megakernel seam lands:
+        https://github.com/sgl-project/sglang-torchtpu/issues/2498"""
+        local_heads = num_heads // tp_size
+        if local_heads % ulysses_size:
+            raise ValueError(
+                f"MiniMax H3 TP-local heads {local_heads} must be divisible by "
+                f"Ulysses size {ulysses_size} (total heads={num_heads}, "
+                f"TP={tp_size})."
+            )
+
+    @staticmethod
     def _validate_sequence_parallel_config(
         *,
         arch: MiniMaxH3DiTArchConfig,
@@ -2539,13 +2553,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             raise ValueError("MiniMax H3 Ulysses size must be positive.")
         if ring_size <= 0:
             raise ValueError("MiniMax H3 ring size must be positive.")
-        local_heads = arch.num_attention_heads // tp_size
-        if local_heads % ulysses_size:
-            raise ValueError(
-                f"MiniMax H3 TP-local heads {local_heads} must be divisible by "
-                f"Ulysses size {ulysses_size} (total heads="
-                f"{arch.num_attention_heads}, TP={tp_size})."
-            )
+        MiniMaxH3DiTModel._validate_ulysses_heads(
+            num_heads=arch.num_attention_heads,
+            tp_size=tp_size,
+            ulysses_size=ulysses_size,
+        )
         # ring never shards heads (only rows), so it has no head-divisibility
         # constraint; the packed sequence alignment constant must still
         # divide the *combined* sequence-parallel size, since ring adds an
@@ -3328,13 +3340,11 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
                     f"sequence-parallel world size {sp_ws} "
                     f"(ulysses={ulysses_ws} x ring={ring_ws})"
                 )
-            local_heads = self.num_attention_heads // get_tp_world_size()
-            if local_heads % ulysses_ws:
-                raise ValueError(
-                    f"TP-local heads {local_heads} not divisible by Ulysses "
-                    f"world size {ulysses_ws} (total heads="
-                    f"{self.num_attention_heads}, TP={get_tp_world_size()})"
-                )
+            self._validate_ulysses_heads(
+                num_heads=self.num_attention_heads,
+                tp_size=get_tp_world_size(),
+                ulysses_size=ulysses_ws,
+            )
             local_seq_len = seq_len // sp_ws
         ring_chunk_len = local_seq_len * ulysses_ws
         row_start = ring_rank * ring_chunk_len + ulysses_rank * local_seq_len

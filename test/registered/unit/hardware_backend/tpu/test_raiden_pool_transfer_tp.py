@@ -131,6 +131,17 @@ def unit_key(unit):
     return (unit.job_replica_id, unit.data_replica_idx)
 
 
+def check_source_ranks(src_units):
+    """As tpu-sync's controller: a transfer's sources are transfer ranks
+    0..n-1, and a worker's transfer rank is its unit's replica index."""
+    ranks = sorted(unit.data_replica_idx for unit in src_units)
+    if ranks != list(range(len(ranks))):
+        raise RuntimeError(
+            "Remote Controller Server execution failed: Source transfer_rank "
+            f"values must be contiguous from zero (got {ranks})"
+        )
+
+
 class Store:
     """The reshard stores of one engine on both roles: the registrations, and
     every coordinated transfer executed byte for byte as its spans say. A
@@ -167,6 +178,7 @@ class Store:
 
     def coordinate(self, **kw):
         req_id = kw["req_id"]
+        check_source_ranks(kw["src_units"])
         registered = self.registered.get(req_id, {})
         if any(unit_key(unit) not in registered for unit in kw["src_units"]):
             raise RuntimeError(f"Missing producer block registration for {req_id}")
@@ -407,14 +419,31 @@ def test_a_rank_and_the_decode_agree_on_pools_and_fingerprints():
 
 
 def test_pools_a_tensor_parallel_worker_cannot_move_are_refused():
-    """A tensor-parallel prefill rank holds only its heads of per-head KV; a
+    """A tensor-parallel prefill rank either sends its heads of per-head KV
+    pages or its stripe of pages it holds whole, never both; a
     tensor-parallel decode takes whole pages and state from a pipeline stage."""
     t = object.__new__(pl.RaidenPoolTransfer)
     t.producer = True
-    t.manager = SimpleNamespace(attn_tp_size=TP)
+    t.manager = SimpleNamespace(attn_tp_size=TP, pp_size=1)
     t.pools = [dict(tag="fa.l0")]
-    with pytest.raises(NotImplementedError, match="per-head KV"):
+    t._check_pools(None)
+    t.pools = [dict(tag="fa.l0"), dict(tag="mla.nope.l1")]
+    with pytest.raises(NotImplementedError, match="not both"):
         t._check_pools(None)
+    # Per-head KV moves only from a prefill whose every rank sends its heads of
+    # every page: not from stages of several ranks, not with a window engine
+    # whose idle ranks would never report, not as block-major rows.
+    t.pools = [dict(tag="fa.l0")]
+    with pytest.raises(NotImplementedError, match="sliding-window"):
+        t._check_pools(ps.SWA)
+    t._check_pools(ps.STATE)
+    t.pools = [dict(tag="fa.l0+3")]
+    with pytest.raises(NotImplementedError, match="block-major"):
+        t._check_pools(None)
+    t.manager.pp_size, t.pools = 2, [dict(tag="fa.l0")]
+    with pytest.raises(NotImplementedError, match="pipeline stage"):
+        t._check_pools(None)
+    t.manager.pp_size = 1
     t.producer = False
     t.pools = [dict(tag="mla.nope.l0")]
     t._check_pools(ps.STATE)
@@ -455,11 +484,6 @@ def test_a_prefill_rank_builds_a_state_engine_beside_the_page_engine():
             pass  # signature only: the instance attribute records the calls
 
     native = {
-        "torch_tpu._internal.compile": SimpleNamespace(
-            tpu_torch_compile=SimpleNamespace(
-                get_device_layout_if_materialized=natural_layout
-            )
-        ),
         "tpu_sync.api.torch.kv_cache_manager": SimpleNamespace(KVCacheManager=Engine),
         "tpu_sync.api.torch.reshard_client": SimpleNamespace(
             ReshardClient=lambda address: SimpleNamespace(
@@ -480,8 +504,11 @@ def test_a_prefill_rank_builds_a_state_engine_beside_the_page_engine():
     }
     rank0 = ("kv:1", "kv:2", "state:1", "state:2")
     tp_group = SimpleNamespace(broadcast_object=lambda obj, src: rank0)
+    # CPU CI has no torch_tpu, so torch.tpu may not exist; create it.
+    fake_tpu = SimpleNamespace(get_device_layout_if_materialized=natural_layout)
     with (
         patch.dict(sys.modules, native),
+        patch.object(torch, "tpu", fake_tpu, create=True),
         patch.object(
             pl, "get_parallel", lambda: SimpleNamespace(attn_tp_group=tp_group)
         ),

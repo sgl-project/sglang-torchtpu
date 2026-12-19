@@ -33,13 +33,11 @@ from sglang.srt.utils import (
     is_musa,
     is_npu,
     is_sail,
-    is_tpu,
 )
 
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_hip = is_hip()
-_is_tpu = is_tpu()
 _is_sail = is_sail()
 
 logger = logging.getLogger(__name__)
@@ -184,9 +182,18 @@ def create_wave_backend(runner):
 
 @register_attention_backend("ascend")
 def create_ascend_backend(runner):
+    from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
     from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
         AscendAttnBackend,
     )
+
+    config = runner.model_config.hf_config
+    if is_deepseek_dsa(config) and get_dsa_index_kpool(config) > 1:
+        from sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend import (
+            AscendDSAAttnBackend,
+        )
+
+        return AscendDSAAttnBackend(runner)
 
     return AscendAttnBackend(runner)
 
@@ -637,7 +644,7 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             or glm5_next_config(runner.model_config) is not None
         ):
             # Kimi-Linear and GLM-5.3 share the KDA layer.
-            if _is_npu and kimi_linear_config(runner.model_config) is not None:
+            if _is_npu:
                 from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
                     AscendKDAAttnBackend,
                     AscendKDAHybridLinearAttnBackend,
@@ -695,37 +702,3 @@ def create_intel_xpu_backend(runner):
     from sglang.srt.layers.attention.xpu_backend import XPUAttentionBackend
 
     return XPUAttentionBackend(runner)
-
-
-@register_attention_backend("pallas_tpu_flash")
-def create_pallas_tpu_flash_backend(runner):
-    from sglang_tpu.attention_pallas import TpuPallasAttnBackend
-
-    return TpuPallasAttnBackend(runner)
-
-
-@register_attention_backend("pallas_tpu_rpa_v3")
-def create_pallas_tpu_rpa_v3_backend(runner):
-    from sglang_tpu.attention_pallas_rpa_v3 import (
-        TpuPallasRpaV3AttnBackend,
-    )
-
-    return TpuPallasRpaV3AttnBackend(runner)
-
-
-@register_attention_backend("pallas_tpu_rpa_batched")
-def create_pallas_tpu_rpa_batched_backend(runner):
-    from sglang_tpu.attention_pallas_rpa_batched import (
-        TpuPallasRpaBatchedAttnBackend,
-    )
-
-    return TpuPallasRpaBatchedAttnBackend(runner)
-
-
-@register_attention_backend("pallas_tpu_mla")
-def create_pallas_tpu_mla_backend(runner):
-    from sglang_tpu.attention_pallas_mla import (
-        TpuPallasMlaAttnBackend,
-    )
-
-    return TpuPallasMlaAttnBackend(runner)

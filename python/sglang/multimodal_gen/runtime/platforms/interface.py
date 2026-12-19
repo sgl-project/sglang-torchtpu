@@ -589,6 +589,13 @@ class Platform:
         return True
 
     @classmethod
+    def supports_host_video_encoder(cls) -> bool:
+        """Whether decoded frames can stream to the MP4 through
+        ``HostVideoEncoder`` in stages that opt in: its writer thread copies
+        them to the host with no stream ordering."""
+        return False
+
+    @classmethod
     def runs_dit_attention_eager_under_compile(cls) -> bool:
         """Whether a compiled DiT block runs its attention section eager.
 

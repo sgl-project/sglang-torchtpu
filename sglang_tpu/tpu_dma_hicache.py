@@ -17,6 +17,18 @@ from __future__ import annotations
 
 from typing import Any, Callable, Protocol
 
+# Canonical ``--hicache-io-backend`` for the built-in TPU DMA (Raiden) path.
+# ``raiden`` is accepted as a deprecated alias that resolves here.
+TPU_HICACHE_IO_BACKEND = "tpu-sync"
+TPU_HICACHE_IO_BACKEND_ALIASES = frozenset({TPU_HICACHE_IO_BACKEND, "raiden"})
+
+
+def canonical_tpu_dma_hicache_backend(io_backend: str | None) -> str | None:
+    """Map the built-in TPU DMA alias (``raiden``) to ``tpu-sync``."""
+    if io_backend in TPU_HICACHE_IO_BACKEND_ALIASES:
+        return TPU_HICACHE_IO_BACKEND
+    return io_backend
+
 
 class TransferEvent(Protocol):
     def query(self) -> bool:
@@ -63,7 +75,11 @@ def page_major_tensors(device_pool) -> list:
     A fused pool registers its ``page_buffers()`` (one per layer, or one bundle in
     the block-major layout), the split sparse-MLA pool several buffers per layer,
     and a recurrent-state pool one tensor per layer and state kind, whose "pages"
-    are state slots.
+    are state slots. The split pool leaves out its pooled indexer's raw
+    key|gate rows: the host tier holds only whole pages that are cached, whose
+    raw rows are never read again (only the open pool on a request's last,
+    recomputed page is), so they are neither backed up nor loaded and the host
+    pool is sized without them.
     """
     from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
     from sglang_tpu.mamba_pool import TpuMambaPool
@@ -74,7 +90,11 @@ def page_major_tensors(device_pool) -> list:
         layers = range(
             device_pool.start_layer, device_pool.start_layer + device_pool.layer_num
         )
-        return [buf for layer in layers for buf in device_pool.get_page_buffers(layer)]
+        return [
+            buf
+            for layer in layers
+            for buf in device_pool.get_page_buffers(layer, include_raw=False)
+        ]
     return device_pool.page_buffers()
 
 
@@ -85,13 +105,14 @@ def register_tpu_dma_hicache_backend(
 
     Raises ``ValueError`` if ``name`` is already registered.
     """
-    if name in _ENGINES:
+    canonical = canonical_tpu_dma_hicache_backend(name)
+    if canonical in _ENGINES:
         raise ValueError(f"TPU DMA HiCache backend {name!r} is already registered")
-    _ENGINES[name] = factory
+    _ENGINES[canonical] = factory
 
 
 def is_tpu_dma_hicache_backend(io_backend: str | None) -> bool:
-    return io_backend in _ENGINES
+    return canonical_tpu_dma_hicache_backend(io_backend) in _ENGINES
 
 
 def tpu_dma_hicache_backends() -> list[str]:
@@ -107,16 +128,15 @@ def create_tpu_dma_kv_transfer(
     ``draft_pools`` are packed MTP draft pools on the target's page ids; an
     engine that copies them takes them as ``factory(..., draft_pools=...)``.
     """
-    if io_backend not in _ENGINES:
+    canonical = canonical_tpu_dma_hicache_backend(io_backend)
+    if canonical not in _ENGINES:
         raise ValueError(
             f"--hicache-io-backend {io_backend!r} is not one of "
             f"{', '.join(sorted(_ENGINES))}"
         )
     if draft_pools:
-        return _ENGINES[io_backend](
-            device_pool, num_host_pages, draft_pools=draft_pools
-        )
-    return _ENGINES[io_backend](device_pool, num_host_pages)
+        return _ENGINES[canonical](device_pool, num_host_pages, draft_pools=draft_pools)
+    return _ENGINES[canonical](device_pool, num_host_pages)
 
 
 # An already-complete event, for an empty copy and the unused ack start slot.
@@ -165,4 +185,4 @@ def _raiden(
     )
 
 
-register_tpu_dma_hicache_backend("raiden", _raiden)
+register_tpu_dma_hicache_backend(TPU_HICACHE_IO_BACKEND, _raiden)

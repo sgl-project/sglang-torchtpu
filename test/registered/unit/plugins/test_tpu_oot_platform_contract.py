@@ -211,11 +211,14 @@ class TestTpuOOTPlatformContract(CustomTestCase):
                 self.platform.init_backend()
             in_tree_init.assert_called_once()
 
-    def test_worker_bootstrap_marker_is_set_by_patch_torch(self):
-        """The marker is only meaningful while patch_torch sets it."""
+    def test_worker_bootstrap_marker_is_set_by_the_worker_env(self):
+        """The marker is only meaningful while the worker bootstrap sets it."""
+        import inspect
+
+        from sglang_tpu import worker_env
         from sglang_tpu.platform import _WORKER_BOOTSTRAP_MARKER
 
-        source = self._read_core("utils/patch_torch.py")
+        source = inspect.getsource(worker_env.monkey_patch_torch_tpu_env)
         self.assertIn(f'os.environ["{_WORKER_BOOTSTRAP_MARKER}"] = ', source)
 
     # -- DSA / sparse attention -------------------------------------------
@@ -321,17 +324,16 @@ class TestTpuOOTPlatformContract(CustomTestCase):
 
     # -- profiler ----------------------------------------------------------
 
-    def test_profiler_activity_str_is_the_xprof_name_not_a_torch_activity(self):
-        """profiler_manager maps the name only if torch.profiler has it; "TPU" is xprof's."""
+    def test_profiler_activity_str_and_activity(self):
+        """Activity name is "TPU" and maps to PrivateUse1 (aliased as TPU by torch_tpu)."""
         import torch
 
         name = self.platform.get_torch_profiler_activity_str()
+        activity = self.platform.get_torch_profiler_activity()
         self.assertEqual(name, "TPU")
-        self.assertFalse(hasattr(torch.profiler.ProfilerActivity, name))
-        self.assertIsInstance(
-            self.platform.get_torch_profiler_activity(),
-            torch.profiler.ProfilerActivity,
-        )
+        self.assertIs(activity, torch.profiler.ProfilerActivity.PrivateUse1)
+        if hasattr(torch.profiler.ProfilerActivity, name):
+            self.assertIs(getattr(torch.profiler.ProfilerActivity, name), activity)
 
     # -- activation and packaging -----------------------------------------
 
@@ -365,7 +367,7 @@ class TestTpuOOTPlatformContract(CustomTestCase):
             content = f.read()
         self.assertIn('tpu = "sglang.srt.hardware_backend.tpu:activate"', content)
 
-    def test_scheduler_initialization_hook_is_declared(self):
+    def test_worker_hooks_are_declared(self):
         from sglang.srt.plugins.hook_registry import HookType
         from sglang_tpu.hooks import HOOKS
         from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
@@ -375,11 +377,7 @@ class TestTpuOOTPlatformContract(CustomTestCase):
             biased_topk,
             register_router_topk,
         )
-        from sglang_tpu.hooks.pipeline_parallel import (
-            check_pipeline_parallel_compat,
-            skip_spec_op_precompile_without_draft,
-        )
-        from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
+        from sglang_tpu.hooks.pipeline_parallel import check_pipeline_parallel_compat
         from sglang_tpu.hooks.twolevel_allreduce import (
             all_reduce as twolevel_all_reduce,
         )
@@ -396,27 +394,11 @@ class TestTpuOOTPlatformContract(CustomTestCase):
             ),
             HOOKS,
         )
-        self.assertIn(
-            (
-                "sglang.srt.managers.scheduler.Scheduler.init_moe_gemm_config",
-                initialize_dense_moe_config,
-                HookType.AFTER,
-            ),
-            HOOKS,
-        )
 
         self.assertIn(
             (
                 "sglang.srt.arg_groups.validation_hook.check_pipeline_parallel_compat",
                 check_pipeline_parallel_compat,
-                HookType.AROUND,
-            ),
-            HOOKS,
-        )
-        self.assertIn(
-            (
-                "sglang.srt.managers.scheduler.Scheduler.precompile_tpu_spec_ops",
-                skip_spec_op_precompile_without_draft,
                 HookType.AROUND,
             ),
             HOOKS,
@@ -706,8 +688,6 @@ class TestTpuDebtRatchet(CustomTestCase):
 
 # Attributes a patch creates on a core class rather than replaces.
 ADDED_BY_PATCHES = {
-    "sglang.srt.managers.overlap_utils.FutureMap.tpu_direct_handoff",
-    "sglang.srt.managers.overlap_utils.FutureMap.tpu_published_seq_lens",
     "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache._write_back_copy_ahead",
 }
 

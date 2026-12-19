@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for sglang_tpu's MiniMax H3 text-length warmup (minimax_h3_text_warmup)."""
+"""CPU tests for sglang_tpu's MiniMax H3 text-length warmup (minimax_h3.text_warmup)."""
 
 import contextlib
 import gc
@@ -44,7 +44,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
 from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
-from sglang_tpu.multimodal_gen import minimax_h3_text_warmup as tw  # noqa: E402
+from sglang_tpu.multimodal_gen.minimax_h3 import text_warmup as tw  # noqa: E402
 
 
 class _Tokenizer:
@@ -376,7 +376,7 @@ class TestInstall(CustomTestCase):
         with (
             patch.object(tw, "install") as install,
             patch("sglang_tpu.multimodal_gen.rope.install"),
-            patch("sglang_tpu.multimodal_gen.minimax_h3.install"),
+            patch("sglang_tpu.multimodal_gen.minimax_h3.patches.install"),
             patch("sglang_tpu.patches._register_aten_fallbacks"),
             patch.object(torch, "set_float32_matmul_precision"),
         ):
