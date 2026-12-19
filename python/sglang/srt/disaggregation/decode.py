@@ -1275,6 +1275,24 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req, result, max_prefix_len=max_prefix_len
         )
 
+    def _classifies_transfers_ahead(self) -> bool:
+        """Whether a waiting request's kind of transfer (short or long) is looked
+        up before it has a slot, by matching its prefix and undoing the match.
+        Where that cannot be done safely every request counts as long, and the
+        transfer limit is the single count it would be without kinds:
+
+        - a match that binds Mamba state cannot be undone here;
+        - under pipeline parallelism only the first stage would match a request
+          it then leaves waiting, and its cache would age apart from the others';
+        - with host receive, requests received into host memory wait in the
+          transfer queue for device space, and short transfers admitted past
+          them would keep taking that space."""
+        return (
+            not self.tree_cache.supports_mamba()
+            and self.pp_size == 1
+            and get_disagg().disaggregation_decode_host_receive_threshold == 1
+        )
+
     def _unlock_prealloc_match(
         self, decode_req: DecodeRequest, prefix_match: Optional[DecodePrefixMatch]
     ) -> None:
@@ -1887,9 +1905,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             slots.count(
                 r.short_transfer for r in self.transfer_queue.queue.items()
             )
-        # A prefix match that binds Mamba state cannot be undone here, so with
-        # such a cache a request's kind is not looked up ahead of its admission.
-        classifies_ahead = slots.limited and not self.tree_cache.supports_mamba()
+        classifies_ahead = slots.limited and self._classifies_transfers_ahead()
         # Then, preallocate the remaining requests if possible
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -1930,14 +1946,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 and self.scheduler.pool_stats_observer.get_pool_stats().full_token_usage
                 >= get_disagg().disaggregation_decode_host_receive_threshold
             ):
-                # Received whole into host memory: a long transfer. One left
-                # waiting keeps no kind, as a later pass may receive it on device.
-                if not slots.has_room(False):
-                    continue
                 if not self._pre_alloc_host(decode_req):
                     break
-                decode_req.short_transfer = False
-                slots.take(False)
+                if slots.limited:
+                    # Long, as every request is with host receive.
+                    slots.take(decode_req.short_transfer)
                 preallocated_reqs.append(decode_req)
                 indices_to_remove.add(i)
                 if self.scheduler.enable_lora:
@@ -1964,6 +1977,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # TODO: add new_token ratio
             fill_len = pre_alloc_fill_len(decode_req.req)
             prefix_match: Optional[DecodePrefixMatch] = None
+            budgets_before_match = (full_allocatable_tokens, window_allocatable_tokens)
             use_decode_radix_cache = (
                 get_disagg().disaggregation_decode_enable_radix_cache
                 and not decode_req.is_rebootstrap
@@ -2025,6 +2039,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     )
                 if not slots.has_room(decode_req.short_transfer):
                     self._unlock_prealloc_match(decode_req, prefix_match)
+                    # The budgets above were taken with its prefix locked.
+                    full_allocatable_tokens, window_allocatable_tokens = (
+                        budgets_before_match
+                    )
                     continue
 
             full_required_for_admission = self._required_admission_tokens(

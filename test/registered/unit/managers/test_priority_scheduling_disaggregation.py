@@ -828,7 +828,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         move(list(in_transfer), queue.transfer_queue.queue)
         return queue
 
-    def _run_slots(self, queue, *, limit, short_tokens=4):
+    def _run_slots(self, queue, *, limit, short_tokens=4, **server_args):
         env = {
             "SGLANG_DECODE_MAX_TRANSFER_REQS": str(limit),
             "SGLANG_DECODE_SHORT_TRANSFER_TOKENS": str(short_tokens),
@@ -837,7 +837,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             patch.dict(os.environ, env),
             patch("sglang.srt.disaggregation.decode.CLIP_MAX_NEW_TOKEN", 4096),
             get_context().override_server_args(
-                disaggregation_decode_enable_radix_cache=True
+                disaggregation_decode_enable_radix_cache=True, **server_args
             ),
         ):
             preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
@@ -1003,6 +1003,104 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
 
         self.assertEqual(queue._match_prefix_and_lock.call_count, 1)
         self.assertEqual([d.short_transfer for d in reqs], [False, False])
+
+    def test_kinds_are_looked_up_ahead_only_where_the_match_can_be_undone(self):
+        queue = self._new_slot_queue([])
+        self.assertTrue(queue._classifies_transfers_ahead())
+
+        queue.tree_cache.supports_mamba.return_value = True
+        self.assertFalse(queue._classifies_transfers_ahead())
+        queue.tree_cache.supports_mamba.return_value = False
+
+        # Only the first pipeline stage would match a request it leaves waiting.
+        queue.pp_size = 2
+        self.assertFalse(queue._classifies_transfers_ahead())
+        queue.pp_size = 1
+
+        with get_context().override_server_args(
+            disaggregation_decode_host_receive_threshold=0.9
+        ):
+            self.assertFalse(queue._classifies_transfers_ahead())
+        self.assertTrue(queue._classifies_transfers_ahead())
+
+    def test_with_host_receive_the_limit_stays_one_count(self):
+        """Requests received into host memory wait in the transfer queue for
+        device space. Short transfers admitted past them would keep taking it,
+        so with host receive every request counts against the one limit."""
+        reqs = [
+            self._transfer_req("to-host", 1, 40, 0),
+            self._transfer_req("turn-a", 2, 30, 28),
+        ]
+        queue = self._new_slot_queue(reqs, [self._in_transfer("x", False)])
+        # Above the threshold for the first request, below it afterwards: the
+        # turn would be received on the device.
+        queue.scheduler.pool_stats_observer.get_pool_stats.side_effect = [
+            SimpleNamespace(full_token_usage=0.95)
+        ] + [SimpleNamespace(full_token_usage=0.5)] * 4
+        queue._pre_alloc_host = MagicMock(return_value=True)
+        for decode_req in reqs:
+            decode_req.req.bootstrap_host = "prefill"
+            decode_req.req.bootstrap_port = 8998
+            decode_req.kv_receiver.supports_host_destination = True
+
+        admitted = self._run_slots(
+            queue, limit=2, disaggregation_decode_host_receive_threshold=0.9
+        )
+
+        # The host transfer takes the second and last slot; the turn, short by
+        # its tokens, is not admitted past it.
+        self.assertEqual(admitted, ["to-host"])
+        queue._pre_alloc_host.assert_called_once_with(reqs[0])
+        queue._match_prefix_and_lock.assert_not_called()
+        self.assertEqual([d.short_transfer for d in reqs], [False, False])
+
+    def test_a_request_left_waiting_leaves_the_budgets_as_it_found_them(self):
+        """The match of a request that then waits for a slot locks its prefix
+        and the budgets are refreshed under that lock. Once it is unlocked the
+        next request must see the budgets from before the match."""
+        cold = self._transfer_req("cold-a", 1, 300, 28)
+        resumed = self._transfer_req("resumed-b", 2, 80, 0)
+        # Admitted without a prefix match, so nothing refreshes its budgets.
+        resumed.is_rebootstrap = True
+        queue = self._new_slot_queue([cold, resumed], [self._in_transfer("x", False)])
+        queue.token_to_kv_pool_allocator.available_size.return_value = 10
+        evictable = {"tokens": 100}
+        queue.tree_cache.evictable_size.side_effect = lambda: evictable["tokens"]
+        queue.tree_cache.full_evictable_size.side_effect = lambda: evictable["tokens"]
+        match = queue._match_prefix_and_lock.side_effect
+
+        def match_and_lock(req):
+            result = match(req)
+            # A locked prefix is no longer evictable.
+            evictable["tokens"] -= result.l1_prefix_len
+            return result
+
+        def unlock(_lock):
+            evictable["tokens"] += 28
+
+        queue._match_prefix_and_lock.side_effect = match_and_lock
+        queue.tree_cache.unlock.side_effect = unlock
+
+        # 88 tokens are needed: 110 are allocatable, 82 with cold-a's prefix locked.
+        self.assertEqual(
+            self._run_slots(queue, limit=1, short_tokens=100), ["resumed-b"]
+        )
+        queue.tree_cache.unlock.assert_called_once_with("lock-cold-a")
+
+    def test_unlock_releases_only_a_device_prefix_that_was_locked(self):
+        decode_req = self._transfer_req("turn-a", 1, 30, 28)
+        queue = self._new_slot_queue([decode_req])
+        decode_req.req.lock = "lock-turn-a"
+
+        # Without a device prefix the match locked nothing that needs a release.
+        queue._unlock_prealloc_match(decode_req, None)
+        queue._unlock_prealloc_match(decode_req, SimpleNamespace(l1_prefix_len=0))
+        queue.tree_cache.unlock.assert_not_called()
+        self.assertEqual(decode_req.req.lock, "lock-turn-a")
+
+        queue._unlock_prealloc_match(decode_req, SimpleNamespace(l1_prefix_len=28))
+        queue.tree_cache.unlock.assert_called_once_with("lock-turn-a")
+        self.assertIsNone(decode_req.req.lock)
 
     def test_a_request_that_does_not_fit_still_ends_the_pass(self):
         """Memory keeps its order: the first request whose kind has a slot but
