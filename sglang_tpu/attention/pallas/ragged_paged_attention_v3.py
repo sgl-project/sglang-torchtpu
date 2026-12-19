@@ -5422,6 +5422,17 @@ def _stationary_q_v2_process(
                 return jnp.where(n_s == 10, _bf_mask(s_lo + 9), ni_bf)
 
             def _run_one_gp2(kv_h, gp2, b_specs_override=None):
+                if (
+                    b_specs_override is not None
+                    and sq_kv_heads == 1
+                    and "sw10_1p_vreg" in prefill_opts
+                    and not use_fp8_qk_dyn
+                    and kv_h == 0
+                ):
+                    if gp2 == 0:
+                        for sp_v in range(4):
+                            _run_1p_vreg(sp_v, b_specs_override)
+                    return
                 s0 = kv_h * 4 + 2 * gp2
                 s1 = s0 + 1
                 u_a = jnp.where(
@@ -5501,6 +5512,69 @@ def _stationary_q_v2_process(
                     _adv_d()
                 if rdy_d is not None:
                     _fl_d()
+
+            def _run_1p_vreg(s_pair, b_specs_v):
+                u_s = jnp.where(
+                    q_row_ok,
+                    _bq_pair_u32(q_u32_ref, bq_sem_idx, 0, s_pair),
+                    q_zero_val,
+                )
+                p_s = _decode_q_pair(u_s, 0, is_lo_ep)
+                qt0 = p_s[:64, :][None, :, :]
+                qt1 = p_s[64:, :][None, :, :]
+                l0 = l1 = a0 = a1 = None
+                mrb_v = []
+                rdy_v = None
+
+                def _adv_v():
+                    nonlocal rdy_v, l0, l1
+                    qk0, qk1, loc_s, vt_s = mrb_v.pop(0)
+                    bs_loc = b_specs_v[loc_s]
+                    p0, ps0, psc0 = _sm_eval(qk0, bs_loc, None)
+                    p1, ps1, psc1 = _sm_eval(qk1, bs_loc, None)
+                    l0 = ps0 if loc_s == 0 else l0 + ps0
+                    l1 = ps1 if loc_s == 0 else l1 + ps1
+                    rdy_v = (p0, p1, loc_s, vt_s, psc0, psc1)
+
+                def _fl_v():
+                    nonlocal rdy_v, a0, a1
+                    p0, p1, loc_s, vt_s, psc0, psc1 = rdy_v
+                    vp0 = _vp_scaled(vt_s, p0, psc0)
+                    vp1 = _vp_scaled(vt_s, p1, psc1)
+                    if loc_s == 0:
+                        a0 = vp0
+                        a1 = vp1
+                    elif loc_s < 9:
+                        a0 = a0 + vp0
+                        a1 = a1 + vp1
+                    else:
+                        _write_sw9_pair_out(
+                            (a0 + vp0)[0],
+                            (a1 + vp1)[0],
+                            l0[0],
+                            l1[0],
+                            s_pair,
+                            0,
+                        )
+                    rdy_v = None
+
+                for loc_s in range(10):
+                    s_ring = jnp.minimum(s_lo + loc_s, s_hi - 1) & ring_s_mask
+                    ks = k_sub_ref[0, s_ring][:, :64][None, :, :]
+                    vts = vt_sub_ref[pl.ds(0, 1), s_ring]
+                    qk0 = _kq_dot(ks, qt0)
+                    qk1 = _kq_dot(ks, qt1)
+                    if rdy_v is not None:
+                        _fl_v()
+                    mrb_v.append((qk0, qk1, loc_s, vts))
+                    if len(mrb_v) >= mrb_depth:
+                        _adv_v()
+                while mrb_v:
+                    if rdy_v is not None:
+                        _fl_v()
+                    _adv_v()
+                if rdy_v is not None:
+                    _fl_v()
 
             if sq_kv_heads == 1:
                 m_all_zero = jnp.broadcast_to(z_bf, (1, 256, tq_sz))
@@ -18916,6 +18990,7 @@ def ragged_paged_attention(
                 "bf16_pop",
                 "la2",
                 "unroll_up",
+                "sw10_1p_vreg",
                 "sw_short_v2",
                 "poison_vmem_nan",
                 "tp16_sq",
