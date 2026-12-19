@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import zlib
 from collections import OrderedDict
-from typing import Iterable, List, Optional, Sequence
+from typing import Iterable, List, Optional, Sequence, Tuple
 
 # A request the prefill computes at most this many tokens for is a short transfer
 # unless the environment says otherwise: two 8,192-token prefill passes.
@@ -42,10 +42,12 @@ class TransferSlots:
     A kind is a guess made before the prefill has run. A request taken for a
     short transfer that the prefill finds long (its cache dropped the prompt,
     or the new part is too long to share a pass) would hold a short slot the
-    way a long one does. It shows: the transfers that began after it arrive
-    before it. Once as many have as there are short slots it counts as a long
-    one (`outlasted`) and its short slot is free again. The long ones can then
-    be more than their slots, so the sum is also a limit of its own.
+    way a long one does. It shows: the transfers its prefill was sent later
+    arrive before it. Once as many have as there are short slots it has
+    outlasted its slot (`outlasted`): the slot is free again, and it takes
+    none of the long ones, which stay with the requests known to be long
+    before they were admitted. More can then be in transfer than either
+    kind has slots, so the sum of both is also a limit of its own.
 
     With `kinds` off every request is a long transfer and `limit` is one count.
     """
@@ -66,6 +68,7 @@ class TransferSlots:
         self._limits = {True: self.limit, False: long_limit}
         self._most_in_transfer = self.limit + long_limit if kinds else self.limit
         self._taken = {True: 0, False: 0}
+        self._outlasted = 0
 
     @classmethod
     def from_env(cls, *, kinds: bool = True) -> TransferSlots:
@@ -85,12 +88,17 @@ class TransferSlots:
         prefill computes before it can send."""
         return prefill_tokens <= self.short_transfer_tokens
 
-    def count(self, in_transfer: Iterable[Optional[bool]]) -> None:
+    def count(self, in_transfer: Iterable[Tuple[Optional[bool], int]]) -> None:
         """Start from the requests already in transfer, each given as its kind
-        (True: short). One that was never classified counts as long."""
+        (True: short; one that was never classified counts as long) and how
+        many transfers have passed it."""
         self._taken = {True: 0, False: 0}
-        for short in in_transfer:
-            self.take(short)
+        self._outlasted = 0
+        for short, passed_by in in_transfer:
+            if self._kind(short) and self.outlasted(passed_by):
+                self._outlasted += 1
+            else:
+                self.take(short)
 
     def has_room(self, short: Optional[bool]) -> bool:
         if not self.limited:
@@ -98,13 +106,24 @@ class TransferSlots:
         kind = self._kind(short)
         return (
             self._taken[kind] < self._limits[kind]
-            and self._taken[True] + self._taken[False] < self._most_in_transfer
+            and self.in_transfer < self._most_in_transfer
         )
 
     def outlasted(self, passed_by: int) -> bool:
         """Whether a transfer taken for a short one has shown itself a long one:
-        `passed_by` transfers began after it and arrived before it."""
+        its prefill was sent `passed_by` transfers after it that arrived before
+        it."""
         return self.kinds and self.limited and passed_by >= self.limit
+
+    @property
+    def in_transfer(self) -> int:
+        """Every request counted, with or without a slot."""
+        return self._taken[True] + self._taken[False] + self._outlasted
+
+    @property
+    def outlasting(self) -> int:
+        """The requests in transfer that outlasted their short slots."""
+        return self._outlasted
 
     @property
     def none_left(self) -> bool:

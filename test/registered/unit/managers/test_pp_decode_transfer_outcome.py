@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.conn import KVTransferError
-from sglang.srt.disaggregation.decode import DecodeTransferQueue
+from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeTransferQueue
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -170,6 +170,37 @@ class TestPopTransferredFollowsConsensusOutcome(CustomTestCase):
         queue._record_transfer_failure.assert_called_once_with(
             "Failed due to an unknown reason from another rank"
         )
+
+    def test_each_arrival_passes_the_transfers_under_way_and_a_failure_none(self):
+        """Two transfers the prefill was sent later arrive in one poll, and a
+        third fails in it."""
+        polls = {
+            "stuck": KVPoll.Transferring,
+            "b": KVPoll.Success,
+            "c": KVPoll.Success,
+            "d": KVPoll.Failed,
+        }
+        decode_reqs = []
+        for order, (rid, poll) in enumerate(polls.items()):
+            decode_req = _decode_req(rid, poll)
+            decode_req.req.bootstrap_host = "prefill-a"
+            decode_req.req.bootstrap_port = 8998
+            decode_req.prefill_dp_rank = 0
+            decode_req.prompt_chain = None
+            decode_req.short_transfer = True
+            decode_req.transfer_order = order
+            decode_req.passed_by = 0
+            decode_reqs.append(decode_req)
+        queue = _transfer_queue(decode_reqs)
+        prealloc_queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        prealloc_queue.transfer_queue = queue
+        queue.scheduler.disagg_decode_prealloc_queue = prealloc_queue
+
+        reqs, _ = queue.move_transferred_with_outcomes(IndexedReqList(ListKind.WAITING))
+
+        self.assertEqual([req.rid for req in reqs], ["b", "c"])
+        self.assertEqual(list(queue.queue.items()), [decode_reqs[0]])
+        self.assertEqual(decode_reqs[0].passed_by, 2)
 
     def test_local_failure_is_reported_downstream(self):
         failed_here = _decode_req("f", KVPoll.Failed)

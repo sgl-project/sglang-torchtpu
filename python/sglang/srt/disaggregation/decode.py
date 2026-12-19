@@ -217,6 +217,11 @@ def _bootstrap_addr(req: Req) -> str:
     return NetworkAddress(req.bootstrap_host, req.bootstrap_port).to_host_port_str()
 
 
+def _prefill_worker(decode_req: DecodeRequest) -> Tuple[str, Optional[int]]:
+    """The prefill worker a request is served by: its queue and its cache."""
+    return _bootstrap_addr(decode_req.req), decode_req.prefill_dp_rank
+
+
 def _bind_root_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
     """Start a decode-radix request that owns its whole KV row at the root."""
     req.prefix_len = 0
@@ -458,7 +463,7 @@ class DecodeRequest:
     # The prompt as ServedPrefixes knows it, once the kind has been looked up.
     prompt_chain: Optional[List[int]] = None
     # Its place among the transfers in the order they took their slots, and how
-    # many that took theirs later have arrived before it.
+    # many its prefill was sent later that have arrived before it.
     transfer_order: Optional[int] = None
     passed_by: int = 0
     # The prefill DP rank its receiver was initialized with.
@@ -1310,7 +1315,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             # computed it, in the namespace of its request.
             decode_req.prompt_chain = self._served_prefixes.chain(
                 req.origin_input_ids,
-                cache=(_bootstrap_addr(req), decode_req.prefill_dp_rank, req.extra_key),
+                cache=(*_prefill_worker(decode_req), req.extra_key),
             )
         fill_len = pre_alloc_fill_len(req)
         if decode_req.is_rebootstrap:
@@ -1330,8 +1335,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and decode_req.req.priority != waiting.req.priority
         )
 
-    def _transfer_slots(self) -> TransferSlots:
-        return TransferSlots.from_env(kinds=self._counts_transfer_kinds())
+    def transfer_slots(self) -> TransferSlots:
+        """The transfer limit, with the requests in transfer counted."""
+        slots = TransferSlots.from_env(kinds=self._counts_transfer_kinds())
+        if slots.limited:
+            slots.count(
+                (r.short_transfer, r.passed_by)
+                for r in self.transfer_queue.queue.items()
+            )
+        return slots
 
     def _take_transfer_slot(
         self, slots: TransferSlots, decode_req: DecodeRequest
@@ -1347,23 +1359,25 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         are short transfers. Not sooner: a second request for a prompt still
         being computed waits for the same passes.
 
-        And it passed every transfer that took its slot earlier and is still
-        under way. A short one passed often enough is a long one after all:
-        what the decode took for cached the prefill is computing."""
+        And it passed every short transfer its prefill worker was sent earlier
+        and has not finished: the worker served this one first. One passed
+        often enough is a long one after all (`TransferSlots.outlasted`): what
+        the decode took for cached the prefill is computing. Another worker's
+        transfers, and those no prefill serves, say nothing about this one's
+        queue."""
         if decode_req.prompt_chain is not None:
             self._served_prefixes.remember(decode_req.prompt_chain)
         if decode_req.transfer_order is None:
             return
-        slots = self._transfer_slots()
+        worker = _prefill_worker(decode_req)
         for earlier in self.transfer_queue.queue.items():
             if (
                 earlier.short_transfer
                 and earlier.transfer_order is not None
                 and earlier.transfer_order < decode_req.transfer_order
+                and _prefill_worker(earlier) == worker
             ):
                 earlier.passed_by += 1
-                if slots.outlasted(earlier.passed_by):
-                    earlier.short_transfer = False
 
     def forget_served_prompts(self) -> None:
         """The caches were flushed: what the prefill computed before is gone."""
@@ -1968,9 +1982,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # batch. Short and long transfers have slots of their own: a long one
         # holds its slot through a prefill of many chunks, and must not keep a
         # turn that needs one pass waiting meanwhile.
-        slots = self._transfer_slots()
-        if slots.limited:
-            slots.count(r.short_transfer for r in self.transfer_queue.queue.items())
+        slots = self.transfer_slots()
         # The first request left waiting for a slot of its kind in this pass.
         waiting_for_slot: Optional[DecodeRequest] = None
         # Then, preallocate the remaining requests if possible
