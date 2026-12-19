@@ -551,7 +551,7 @@ class TestUpdateInflightKvWritePages(CustomTestCase):
     def test_tracks_the_launched_batch_hicache_load_pages(self):
         # A torch_tpu load scatters on device with the forward, so a later
         # batch must not send its pages before that forward finishes either.
-        from sglang.srt.managers.cache_controller import TpuHiCacheController
+        from sglang_tpu.tpu_cache_controller import TpuHiCacheController
 
         s = _pd_prefill_scheduler(TpuHiCacheController)
         batch = self._batch(s, hicache_load_page_ids=torch.tensor([3, 4]))
@@ -1091,7 +1091,7 @@ class TestEarlySendLoadedPrefix:
     def test_torch_tpu_controller_keeps_the_loaded_prefix_for_the_final_send(self):
         """The torch_tpu controller's load event fires before its deferred scatter
         writes the pages, so waiting on it does not make them safe to send."""
-        from sglang.srt.managers.cache_controller import TpuHiCacheController
+        from sglang_tpu.tpu_cache_controller import TpuHiCacheController
 
         assert self._run(controller_cls=TpuHiCacheController) == [
             ("send", 64),
