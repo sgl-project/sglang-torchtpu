@@ -681,33 +681,42 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             jnp.float32(1.0),
         )
 
-        def _pad_b(x):
-            if B_qx == LANE:
+        def _pad_rows(x, blk_rows):
+            if blk_rows == LANE:
                 return x
-            return jnp.concatenate([x, jnp.zeros((LANE - B_qx, LANE), x.dtype)], axis=0)
+            return jnp.concatenate(
+                [x, jnp.zeros((LANE - blk_rows, LANE), x.dtype)], axis=0
+            )
 
-        def _rms_2h_t(x_b, cos_h, sin_hs, do_rope, gain=1.0):
-            x_t = jnp.transpose(
-                _pad_b(x_b)
-            )  # [128, 128]: 2 heads on sublanes, tokens on lanes
-            sq = x_t * x_t
-            s0 = jax.lax.rsqrt(jnp.mean(sq[:hd], axis=0, keepdims=True) + c.rms_eps)
-            s1 = jax.lax.rsqrt(jnp.mean(sq[hd:], axis=0, keepdims=True) + c.rms_eps)
-            if gain != 1.0:
-                s0 = s0 * gain
-                s1 = s1 * gain
-            y0 = x_t[:hd] * s0
-            y1 = x_t[hd:] * s1
-            if do_rope:
-                y0 = y0 * cos_h + _rope_swap_sublanes(y0) * sin_hs
-                y1 = y1 * cos_h + _rope_swap_sublanes(y1) * sin_hs
-            return jnp.concatenate([y0, y1], axis=0)
+        def _pad_b(x):
+            return _pad_rows(x, B_qx)
 
         def _run_qkv_xpose(do_rope: bool):
-            def _block(rb_i, carry):
-                rs_b = pl.ds(pl.multiple_of(rb_i * B_qx, B_qx), B_qx)
+            def _block_at(r0_off, blk_rows):
+                def _rms_2h_t(x_b, cos_h, sin_hs, gain=1.0):
+                    x_t = jnp.transpose(
+                        _pad_rows(x_b, blk_rows)
+                    )  # [128, 128]: 2 heads on sublanes, tokens on lanes
+                    sq = x_t * x_t
+                    s0 = jax.lax.rsqrt(
+                        jnp.mean(sq[:hd], axis=0, keepdims=True) + c.rms_eps
+                    )
+                    s1 = jax.lax.rsqrt(
+                        jnp.mean(sq[hd:], axis=0, keepdims=True) + c.rms_eps
+                    )
+                    if gain != 1.0:
+                        s0 = s0 * gain
+                        s1 = s1 * gain
+                    y0 = x_t[:hd] * s0
+                    y1 = x_t[hd:] * s1
+                    if do_rope:
+                        y0 = y0 * cos_h + _rope_swap_sublanes(y0) * sin_hs
+                        y1 = y1 * cos_h + _rope_swap_sublanes(y1) * sin_hs
+                    return jnp.concatenate([y0, y1], axis=0)
+
+                rs_b = pl.ds(r0_off, blk_rows)
                 if do_rope:
-                    cs_t = jnp.transpose(_pad_b(S["rtab"][rs_b, :]))
+                    cs_t = jnp.transpose(_pad_rows(S["rtab"][rs_b, :], blk_rows))
                     cos_h = cs_t[:hd]
                     sin_hs = sgn_hd * cs_t[hd:]
                 else:
@@ -724,18 +733,16 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                             S["acc"][rs_b, cs0],
                             cos_h,
                             sin_hs,
-                            do_rope,
                             gain=c.scale_query_by,
                         )
                         qn1 = _rms_2h_t(
                             S["acc"][rs_b, cs1],
                             cos_h,
                             sin_hs,
-                            do_rope,
                             gain=c.scale_query_by,
                         )
-                        S["qn_s"][rs_b, cs0] = jnp.transpose(qn0)[:B_qx]
-                        S["qn_s"][rs_b, cs1] = jnp.transpose(qn1)[:B_qx]
+                        S["qn_s"][rs_b, cs0] = jnp.transpose(qn0)[:blk_rows]
+                        S["qn_s"][rs_b, cs1] = jnp.transpose(qn1)[:blk_rows]
                         return c_
 
                     jax.lax.fori_loop(0, hq // 4, _q_pair2, 0)
@@ -747,10 +754,9 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                             S["acc"][rs_b, cs_p],
                             cos_h,
                             sin_hs,
-                            do_rope,
                             gain=c.scale_query_by,
                         )
-                        S["qn_s"][rs_b, cs_p] = jnp.transpose(qn_t)[:B_qx]
+                        S["qn_s"][rs_b, cs_p] = jnp.transpose(qn_t)[:blk_rows]
                         return c_
 
                     jax.lax.fori_loop(0, hq // 2, _q_pair1, 0)
@@ -759,32 +765,43 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     S["acc"][rs_b, pl.ds(qd, LANE)],
                     cos_h,
                     sin_hs,
-                    do_rope,
                     gain=1.0,
                 )
                 kq_t = kn_t.astype(c.kv_dtype)
                 S["kv_row"][pl.ds(0, w_hd), rs_b] = pltpu.bitcast(
                     kq_t[:hd], jnp.uint32
-                )[:, :B_qx]
+                )[:, :blk_rows]
                 S["kv_row"][pl.ds(2 * w_hd, w_hd), rs_b] = pltpu.bitcast(
                     kq_t[hd:], jnp.uint32
-                )[:, :B_qx]
-                S["kb_s"][rs_b] = jnp.transpose(kq_t.astype(bf16).astype(f32))[:B_qx]
+                )[:, :blk_rows]
+                S["kb_s"][rs_b] = jnp.transpose(kq_t.astype(bf16).astype(f32))[
+                    :blk_rows
+                ]
                 vv_b = S["acc"][rs_b, pl.ds(qd + kd, LANE)]
-                vq_t = jnp.transpose(_pad_b(vv_b)).astype(c.kv_dtype)
+                vq_t = jnp.transpose(_pad_rows(vv_b, blk_rows)).astype(c.kv_dtype)
                 S["kv_row"][pl.ds(w_hd, w_hd), rs_b] = pltpu.bitcast(
                     vq_t[:hd], jnp.uint32
-                )[:, :B_qx]
+                )[:, :blk_rows]
                 S["kv_row"][pl.ds(3 * w_hd, w_hd), rs_b] = pltpu.bitcast(
                     vq_t[hd:], jnp.uint32
-                )[:, :B_qx]
+                )[:, :blk_rows]
                 S["vb_s"][rs_b] = vv_b.astype(c.kv_dtype).astype(bf16).astype(f32)
-                return carry
 
-            if R // B_qx == 1:
-                _block(0, 0)
-            else:
-                jax.lax.fori_loop(0, R // B_qx, _block, 0)
+            # Process full LANE-row (128) blocks first, then any trailing 64-row block
+            # at a LANE-aligned offset so every S["kv_row"] column slice is 128-aligned.
+            n_full = R // LANE
+            if n_full == 1:
+                _block_at(0, LANE)
+            elif n_full > 1:
+
+                def _full_loop(rb_i, carry):
+                    _block_at(pl.multiple_of(rb_i * LANE, LANE), LANE)
+                    return carry
+
+                jax.lax.fori_loop(0, n_full, _full_loop, 0)
+            rem = R - n_full * LANE
+            if rem > 0:
+                _block_at(n_full * LANE, rem)
 
         if isinstance(use_rope, bool):
             _run_qkv_xpose(use_rope)
