@@ -20,6 +20,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.consts import (
 from sglang_tpu.megakernels.muse_megakernel.common.control import (
     _select,
     for_layer_experts,
+    for_layer_experts_flat,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_blockdiag_dot,
@@ -200,7 +201,72 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u):
         for_layer(leaf)
 
     pairs = c.ex_opt and nslot >= 4 and len(expert_units(c)) <= 8
-    pdepth = nslot - 2 if pairs else depth
+    use_pair_cfg = bool(
+        c.ex_pair
+        and kind == "fp4"
+        and c.compact_rows > 0
+        and c.tiled_vmem_y >= 1
+        and pairs
+    )
+    # Uniform wait-then-issue for paired QBLOCK FP4 experts: waiting on the current slot(s)
+    # first and then issuing 2 experts in pair_body / 1 expert in ebody preserves the active
+    # [k, min(k + pdepth, n_u)) DMA window at both even and odd indices without dynamic
+    # 2-step fori_loops, odd-head peeling, or post-arm ex_pair_odd patchup walks.
+    use_uniform_issue = bool(one_sem and use_pair_cfg)
+    # Single-pair-bucket tiled plans (split_rows8 == 0) have ample instruction-cache headroom
+    # to predicate all stacked layer groups flat without basic-block branches; dual-pair-bucket
+    # plans (split_rows8 > 0) keep the compact compare tree.
+    flat_layer = bool(use_uniform_issue and not split_rows8(c))
+    pdepth = nslot - 2 if (use_uniform_issue or pairs) else depth
+    for_layer_flat = functools.partial(
+        for_layer_experts_flat, l, kind, layer_ex, kind_layers, group_lo
+    )
+
+    def issue_one_direct(t, sl):
+        """Issue all four slabs of distinct expert ``t`` into ``sl`` when ``t < n_u``."""
+        e = rget("uniq", jnp.minimum(t, jnp.maximum(n_u - 1, 0)))
+        t_ok = t < n_u
+
+        def _leaf1(refs, off):
+            for j in range(4):
+                slab_copy(refs, off, e, sl, j).start()
+
+        if flat_layer:
+            for_layer_flat(t_ok, _leaf1)
+        else:
+            pl.when(t_ok)(lambda: for_layer(_leaf1))
+
+    def issue_two_direct(t0, sl0, sl1):
+        """Issue all four slabs of distinct experts ``(t0, t0 + 1)`` into ``(sl0, sl1)``."""
+        n_clamp = jnp.maximum(n_u - 1, 0)
+        e0 = rget("uniq", jnp.minimum(t0, n_clamp))
+        e1 = rget("uniq", jnp.minimum(t0 + 1, n_clamp))
+        t0_ok = t0 < n_u
+        t1_ok = (t0 + 1) < n_u
+        if flat_layer:
+
+            def _leaf_e0(refs, off):
+                for j in range(4):
+                    slab_copy(refs, off, e0, sl0, j).start()
+
+            def _leaf_e1(refs, off):
+                for j in range(4):
+                    slab_copy(refs, off, e1, sl1, j).start()
+
+            for_layer_flat(t0_ok, _leaf_e0)
+            for_layer_flat(t1_ok, _leaf_e1)
+            return
+
+        def _leaf(refs, off):
+            for j in range(4):
+                slab_copy(refs, off, e0, sl0, j).start()
+
+            @pl.when(t1_ok)
+            def _():
+                for j in range(4):
+                    slab_copy(refs, off, e1, sl1, j).start()
+
+        pl.when(t0_ok)(lambda: for_layer(_leaf))
 
     def start_expert(i, slot=None):
         if pairs:
@@ -263,7 +329,24 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u):
         for j in j_parts:
             slab_copy(trefs, toff, 0, slot, j).wait()
 
-    issue_experts(0, jnp.minimum(pdepth, n_u), slot0=jnp.int32(0))
+    if use_uniform_issue:
+
+        def _issue_prologue():
+            es_p = [rget("uniq", jnp.minimum(t, n_u - 1)) for t in range(pdepth)]
+
+            def _prologue_unrolled(refs, off):
+                for t in range(pdepth):
+
+                    @pl.when(t < n_u)
+                    def _(e=es_p[t], t=t):
+                        for j in range(4):
+                            slab_copy(refs, off, e, t, j).start()
+
+            for_layer(_prologue_unrolled)
+
+        pl.when(n_u > 0)(_issue_prologue)
+    else:
+        issue_experts(0, jnp.minimum(pdepth, n_u), slot0=jnp.int32(0))
     return (
         nslot,
         W13,
@@ -275,6 +358,10 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u):
         pairs,
         one_sem,
         issue_pair_direct,
+        pdepth,
+        use_uniform_issue,
+        issue_one_direct,
+        issue_two_direct,
     )
 
 
@@ -609,6 +696,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         issue_pairs,
         one_sem,
         issue_pair_direct,
+        pdepth,
+        use_uniform_issue,
+        issue_one_direct,
+        issue_two_direct,
     ) = expert_io_tiled(l, kind, n_u)
     unstrided_s = tp_unstrided_scales(c)
     with _scope("pool_ag"):
@@ -1333,14 +1424,21 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         return x % nslot
 
     def _slot_inc(sl, step=1):
+        if nslot & (nslot - 1) == 0:
+            return jnp.bitwise_and(sl + step, nslot - 1)
         nxt_sl = sl + step
         return jnp.where(nxt_sl >= nslot, nxt_sl - nslot, nxt_sl)
 
     def ebody(i, carry, part=None, slot=None):
         sl = _slot_mod(i) if slot is None else slot
-        start_expert(i, slot=sl)
-        with _scope("ex_wait"):
-            wait_expert(sl, (0, 1) if split_w else (0, 1, 2, 3))
+        if use_uniform_issue:
+            with _scope("ex_wait"):
+                wait_expert(sl, (0, 1, 2, 3))
+            issue_one_direct(i + pdepth, _slot_inc(sl, pdepth))
+        else:
+            start_expert(i, slot=sl)
+            with _scope("ex_wait"):
+                wait_expert(sl, (0, 1) if split_w else (0, 1, 2, 3))
         e = rget("uniq", i)
         off, cnt = rget("ex_off", i), rget("ex_cnt", i)
 
@@ -1498,14 +1596,22 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         return c.split_rows if part == "few" else compact_buckets(c)[-1]
 
     def pair_body(i, carry, part, slot=None):
-        """Experts i and i + 1 in one arm; an even i's paired DMA issue (experts i + 2 and
-        i + 3) overwrites neither slot."""
+        """Experts i and i + 1 in one arm; paired DMA issue (experts i + pdepth and
+        i + pdepth + 1) overwrites neither slot."""
         sl0 = _slot_mod(i) if slot is None else slot
         sl1 = _slot_inc(sl0, 1)
-        start_expert(i, slot=sl0)
-        with _scope("ex_wait"):
-            wait_expert(sl0)
-            wait_expert(sl1)
+        if use_uniform_issue:
+            with _scope("ex_wait"):
+                wait_expert(sl0)
+                wait_expert(sl1)
+            issue_two_direct(
+                i + pdepth, _slot_inc(sl0, pdepth), _slot_inc(sl0, pdepth + 1)
+            )
+        else:
+            start_expert(i, slot=sl0)
+            with _scope("ex_wait"):
+                wait_expert(sl0)
+                wait_expert(sl1)
         offs = [rget("ex_off", i + j) for j in range(2)]
         cnts = [rget("ex_cnt", i + j) for j in range(2)]
         slots = (sl0, sl1)
@@ -1570,7 +1676,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         S["ysend"].at[r][pl.ds(k, 1), :] = yp_j[r_i : r_i + 1]
 
         arm(pair_cap(part))
-        if c.ex_pair_odd:
+        if c.ex_pair_odd and not use_uniform_issue:
             # an odd pair's even partner issues after the arm: its DMA pair reuses slot i
             pl.when(jnp.bitwise_and(i, 1) == 1)(
                 lambda: issue_pair_direct(i + 1, slot=sl1)
@@ -1598,7 +1704,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
         def body(st):
             i, cr, sl = st
-            two = (jnp.bitwise_and(i, 1) == 0) & (i + 1 < hi)
+            two = (
+                (i + 1 < hi)
+                if use_uniform_issue
+                else ((jnp.bitwise_and(i, 1) == 0) & (i + 1 < hi))
+            )
             nxt_cnt = rget("ex_cnt", jnp.minimum(i + 1, hi - 1))
             two = two & (jnp.maximum(rget("ex_cnt", i), nxt_cnt) <= cap)
             cr = jax.lax.cond(
@@ -1614,10 +1724,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         )[1]
 
     def static_pairs(lo, hi, carry, part):
-        """Experts [lo, hi) of one compact bucket: an odd lo runs alone first (pairs start
-        even, unless ex_pair_odd), then pairs, then a last odd expert."""
+        """Experts [lo, hi) of one compact bucket: with uniform issue pairs start at lo
+        directly; else an odd lo runs alone first, then pairs, then a last odd expert."""
         p0 = lo
-        if not c.ex_pair_odd:
+        if not (c.ex_pair_odd or use_uniform_issue):
             head = jnp.bitwise_and(lo, 1)
             p0 = jnp.minimum(lo + head, hi)
             carry = _run_ebody_range(lo, p0, carry, part)
