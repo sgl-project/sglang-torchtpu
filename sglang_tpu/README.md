@@ -108,8 +108,10 @@ of the migration. The TPU Plugin Scoreboard workflow publishes both daily.
 `core_hooks.register` is the `tpu_oot_hooks` entry point of this distribution.
 The loader skips the general plugins of a platform distribution only when it
 provides none of the selected platform, so the hooks load with `SGLANG_PLATFORM`
-set to `tpu`, set to `tpu_oot`, or unset. `register()` runs once per process and
-only on TPU, since every host installs the plugin.
+set to `tpu`, set to `tpu_oot`, or unset. Deployments that restrict general
+plugins with `SGLANG_PLUGINS` must list `tpu_oot_hooks` rather than the retired
+`tpu_hooks` name (including in mode A with `SGLANG_PLATFORM=tpu`). `register()`
+runs once per process and only on TPU, since every host installs the plugin.
 
 ## Tests
 

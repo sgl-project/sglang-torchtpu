@@ -396,21 +396,40 @@ class TestTpuOOTPlatformContract(CustomTestCase):
 
     def test_bazel_dist_info_matches_the_packaging_metadata(self):
         """Bazel's sglang-tpu dist-info is the mode-A subset of pyproject.toml."""
-        import re
+        from sglang_tpu import ENTRY_POINT_NAME
 
-        declared = {
-            f"{ep.name} = {ep.value}"
-            for ep in _declared_entry_points("pyproject.toml", "sglang-tpu")
-            if ep.group in (PLATFORM_GROUP, PLUGINS_GROUP)
-        }
-        with open(os.path.join(_REPO_ROOT, "BUILD.bazel")) as f:
-            bazel = f.read()
-        block = re.search(r'name = "tpu_dist_info",(.*?)\n\)', bazel, re.S)
-        self.assertIsNotNone(block, "//:tpu_dist_info is gone")
-        bazel_eps = set(re.findall(r'"(\w+ = [\w.:]+)"', block.group(1)))
-        self.assertTrue(bazel_eps, "no entry points parsed from //:tpu_dist_info")
-        self.assertLessEqual(bazel_eps, declared)
-        self.assertIn("tpu = sglang_tpu:activate_intree", bazel_eps)
+        declared: dict[str, set[str]] = {}
+        for ep in _declared_entry_points("pyproject.toml", "sglang-tpu"):
+            if ep.group in (PLATFORM_GROUP, PLUGINS_GROUP):
+                if (ep.group, ep.name) == (PLATFORM_GROUP, ENTRY_POINT_NAME):
+                    continue
+                declared.setdefault(ep.group, set()).add(f"{ep.name} = {ep.value}")
+
+        with open(os.path.join(_REPO_ROOT, "BUILD.bazel"), encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename="BUILD.bazel")
+
+        bazel_eps = None
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            kw = {k.arg: k.value for k in node.keywords}
+            if (
+                "name" in kw
+                and isinstance(kw["name"], ast.Constant)
+                and kw["name"].value == "tpu_dist_info"
+            ):
+                bazel_eps = {
+                    group: set(entries)
+                    for group, entries in ast.literal_eval(kw["entry_points"]).items()
+                }
+                break
+
+        self.assertIsNotNone(bazel_eps, "//:tpu_dist_info is gone")
+        self.assertEqual(bazel_eps, declared)
+        self.assertIn("tpu = sglang_tpu:activate_intree", bazel_eps[PLATFORM_GROUP])
+        self.assertIn(
+            "tpu_oot_hooks = sglang_tpu.hooks:register", bazel_eps[PLUGINS_GROUP]
+        )
 
     def test_worker_hooks_are_declared(self):
         from sglang.srt.plugins.hook_registry import HookType
@@ -537,10 +556,16 @@ PLATFORM_GROUP = "sglang.srt.platforms"
 PLUGINS_GROUP = "sglang.srt.plugins"
 
 
-def _platform_env(selected: Optional[str]):
-    env = {k: v for k, v in os.environ.items() if k != "SGLANG_PLATFORM"}
+def _platform_env(selected: Optional[str], allowed_plugins: Optional[str] = None):
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("SGLANG_PLATFORM", "SGLANG_PLUGINS")
+    }
     if selected is not None:
         env["SGLANG_PLATFORM"] = selected
+    if allowed_plugins is not None:
+        env["SGLANG_PLUGINS"] = allowed_plugins
     return patch.dict(os.environ, env, clear=True)
 
 
@@ -599,11 +624,16 @@ class TestTpuPluginHooksLoad(CustomTestCase):
 
         return entry_points
 
-    def _loaded_general_plugins(self, core_pyproject: str, selected: Optional[str]):
+    def _loaded_general_plugins(
+        self,
+        core_pyproject: str,
+        selected: Optional[str],
+        allowed_plugins: Optional[str] = None,
+    ):
         from sglang.srt import plugins
 
         with (
-            _platform_env(selected),
+            _platform_env(selected, allowed_plugins),
             patch.object(plugins, "entry_points", self._installed(core_pyproject)),
         ):
             loaded = plugins.load_plugins_by_group(
@@ -635,6 +665,26 @@ class TestTpuPluginHooksLoad(CustomTestCase):
                         self._loaded_general_plugins(core_pyproject, selected),
                         [register],
                     )
+
+    def test_sglang_plugins_allowlist_selects_tpu_oot_hooks_in_mode_a(self):
+        """Mode-A allowlists must name tpu_oot_hooks; the retired tpu_hooks loads nothing."""
+        from sglang_tpu.hooks import register
+
+        for core_pyproject in ("python/pyproject.toml", "python/pyproject_tpu.toml"):
+            with self.subTest(pyproject=core_pyproject, plugins="tpu_oot_hooks"):
+                self.assertEqual(
+                    self._loaded_general_plugins(
+                        core_pyproject, "tpu", allowed_plugins="tpu_oot_hooks"
+                    ),
+                    [register],
+                )
+            with self.subTest(pyproject=core_pyproject, plugins="tpu_hooks"):
+                self.assertEqual(
+                    self._loaded_general_plugins(
+                        core_pyproject, "tpu", allowed_plugins="tpu_hooks"
+                    ),
+                    [],
+                )
 
     def test_platform_resolves_to_the_mode_of_the_selection(self):
         from sglang_tpu.platform import TpuOOTPlatform
