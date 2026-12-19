@@ -5880,6 +5880,86 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 smem_words=5,
                 scope2_shapes=tuple(_s2_s127),
             )
+    # Wave-163 (dec-rpa-w163, STRICT 0-ULP): Extend TP=8 D2 SWA swabatch g=8, s=3 (46/62 layers)
+    # to production pbf16 (incl. batch4) on all W198/W199 silicon-proven wins:
+    # - B=512 RG (pps_ful>=32, bkv_ful>9MiB): 7/7 15/15 wins 32K..256K W2+W4A8 (-0.18%..-0.80%);
+    # - B=512 W2 shfp8 SH64/128/256 (pps_ful>=64): 6/6 wins (-0.57%..-0.96%, excl. SH32 +2.18%);
+    # - B=384 RG (pps_ful>=32, bkv_ful>15MiB): 4/4 wins 32K..128K W2+W4A8 (-0.17%..-0.33%, -99.5KB);
+    # - B=384 W2 shfp8 SH64 HBM (pps_ful>=128): -0.89% 15/15 (excl. SH32 65.59M & SH128 66.33M OOM);
+    # - B=256 W2 shfp8 SH32/SH128 (pps_ful>=128): -0.81%/-0.21%/-0.26% (excl. RG +0.44% & SH64 +0.56%).
+    _is_w2_shfp8_163 = bool(
+        bool(plan_ful["cfg"].shared_fp8_qkpv)
+        and (not bool(getattr(st["config"], "lhs_fp8", False)))
+    )
+    if (
+        use_3scope
+        and world_size == 8
+        and kv_pack_dense2
+        and eff_sw_swa is not None
+        and (not pg_swa_in_hbm)
+        and (not plan_swa["has_quest"])
+        and (not _has_slot_override(rpa_mode_str_swa))
+        and not (
+            swa_raw_toks
+            & {"nobatch8", "nobatch4", "b1", "batch2", "b2", "batch8", "b8", "batch16", "b16"}
+        )
+        and plan_swa["one_blk"]
+        and plan_swa["grp_vec"]
+        and plan_swa["cfg"].loop_kind == "swabatch"
+        and bool(plan_swa["cfg"].pv_bf16)
+        and plan_swa["cfg"].swabatch_group_size in (4, 8)
+        and plan_swa["cfg"].num_slots in (2, 3, 4)
+        and ((plan_swa["cfg"].swabatch_group_size, plan_swa["cfg"].num_slots) != (8, 3))
+        and (
+            (rows == 512 and sh_grp_ful == 0 and pps_ful >= 32 and _bkv_ful_b_126 > 9 * 1024**2)
+            or (
+                rows == 512
+                and sh_grp_ful in (64, 128, 256)
+                and _is_w2_shfp8_163
+                and (not eff_tp2_wo_fp8_a2a)
+                and pps_ful >= 64
+            )
+            or (
+                rows == 384
+                and sh_grp_ful == 0
+                and pps_ful >= 32
+                and _bkv_ful_b_126 > 15 * 1024**2
+            )
+            or (
+                rows == 384
+                and sh_grp_ful == 64
+                and _is_w2_shfp8_163
+                and pg_ful_in_hbm
+                and pps_ful >= 128
+            )
+            or (
+                rows == 256
+                and sh_grp_ful in (32, 128)
+                and _is_w2_shfp8_163
+                and pps_ful >= 128
+            )
+        )
+    ):
+        _cs_163 = plan_swa["cfg"]
+        _sp_s163 = 8 * _cs_163.max_ring_pages
+        _pg_sm_s163 = (
+            (max_num_seqs * swa_compact_w_pg) if use_swa_compact else (max_num_seqs * pps_swa)
+        )
+        _s2_s163 = list(plan_swa["scope2_shapes"])
+        _bkv_s163 = _s2_s163[2]
+        if (
+            (_pg_sm_s163 + 5) * 4 <= 960 * 1024
+            and len(_bkv_s163.shape) == 6
+            and int(_bkv_s163.shape[0]) == _cs_163.num_slots
+        ):
+            _s2_s163[2] = pltpu.VMEM((3, _sp_s163, *_bkv_s163.shape[2:]), _bkv_s163.dtype)
+            plan_swa = dict(
+                plan_swa,
+                cfg=dataclasses.replace(_cs_163, swabatch_group_size=8, num_slots=3),
+                slot_pg=_sp_s163,
+                smem_words=5,
+                scope2_shapes=tuple(_s2_s163),
+            )
     any_pg_hbm = pg_swa_in_hbm or pg_ful_in_hbm or use_swa_compact
     max_pg_stride = max(pg_swa_stride, pg_ful_stride)
 
