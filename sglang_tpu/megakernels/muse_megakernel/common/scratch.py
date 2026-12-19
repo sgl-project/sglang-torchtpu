@@ -112,11 +112,19 @@ def _use_attn_p_fp8(c: MKConfig) -> bool:
 
 def _attn_p_rows(c: MKConfig) -> int:
     m_raw = c.kv_heads * c.rows_per_req * c.g
-    if _can_w2_attn_scratch(c) and m_raw > 64:
-        return 128
     if _use_attn_p_fp8(c):
         return -(-m_raw // 32) * 32
     return m_raw
+
+
+def _attn_p_buffers(c: MKConfig) -> int:
+    """Single-buffered P for interleaved loops (stack2 or joint-head w2 scratch), else 2."""
+    if not (c.attn_pipe and c.attn_opt in (3, 4, 5) and c.kv_sal):
+        return 2
+    m_raw = c.kv_heads * c.rows_per_req * c.g
+    if (m_raw <= 64 and c.attn_streams % 2 == 0) or _can_w2_attn_scratch(c):
+        return 1
+    return 2
 
 
 def _attn_p_ysend_streams(c: MKConfig) -> int:
@@ -134,11 +142,12 @@ def _attn_p_ysend_streams(c: MKConfig) -> int:
     ):
         return 0
     m_pad = _attn_p_rows(c)
+    nbuf = _attn_p_buffers(c)
     if _use_attn_p_fp8(c):
         cap = (4 * c.top_k * c.rows) // m_pad
-        return min(c.attn_streams, cap if 2 * cpt <= yw else cap // 2)
+        return min(c.attn_streams, cap if (nbuf == 1 or 2 * cpt <= yw) else cap // 2)
     cap = (2 * c.top_k * c.rows) // m_pad
-    return min(c.attn_streams, cap if 2 * cpt <= yw else cap // 2)
+    return min(c.attn_streams, cap if (nbuf == 1 or 2 * cpt <= yw) else cap // 2)
 
 
 def _alias_attn_p_ysend(c: MKConfig) -> bool:
@@ -563,14 +572,14 @@ def _scratch_plan_base(cfg: MKConfig):
                 )
             ),
         ),
-        # attn_pipe: probabilities of the chunks in flight, double-buffered by loop iteration
+        # attn_pipe: probabilities of the chunks in flight (1 buffer for interleaved loops)
         (
             "attn_p",
             pltpu.VMEM((1, 1, 32 if use_p_fp8 else 8, LANE), p_dt)
             if _alias_attn_p_ysend(c)
             else pltpu.VMEM(
                 (
-                    2,
+                    _attn_p_buffers(c),
                     (c.attn_streams - _attn_p_ysend_streams(c)) if c.attn_pipe else 1,
                     p_rows,
                     cpt if c.attn_pipe else LANE,
@@ -582,14 +591,14 @@ def _scratch_plan_base(cfg: MKConfig):
             "attn_psc",
             pltpu.VMEM(
                 (
-                    2,
+                    _attn_p_buffers(c),
                     c.attn_streams,
                     -(-(c.kv_heads * c.rows_per_req * c.g) // 8) * 8,
                     LANE,
                 ),
                 jnp.float32,
             )
-            if (use_p_fp8 and not (c.attn_head_fp8 >= 2 and _can_w2_attn_scratch(c)))
+            if use_p_fp8
             else pltpu.VMEM((1, 1, 8, LANE), jnp.float32),
         ),
         (

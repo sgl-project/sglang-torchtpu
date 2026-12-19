@@ -14,7 +14,11 @@ from sglang_tpu.megakernels.muse_megakernel import ops
 from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
 from sglang_tpu.megakernels.muse_megakernel.common.moe_mode import MoeMode
 from sglang_tpu.megakernels.muse_megakernel.common.plan import fold_fits
-from sglang_tpu.megakernels.muse_megakernel.common.scratch import scratch_vmem_bytes
+from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
+    _attn_p_buffers,
+    _can_w2_attn_scratch,
+    scratch_vmem_bytes,
+)
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
     ep_mk_config,
     gather_plan,
@@ -504,6 +508,28 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
         self.assertIn(cfg.expert_depth, (1, 3))
         self.assertFalse(cfg.attn_fp8_qk)
         self.assertFalse(cfg.attn_tail)
+
+    def test_sal_fp8_dot2_enables_attn_tail_and_single_p_buffer_across_q(self):
+        with (
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+            tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+        ):
+            for q, n_req in (
+                (1, 8),
+                (3, 16),
+                (3, 32),
+                (4, 16),
+                (4, 32),
+                (8, 8),
+                (8, 16),
+                (8, 32),
+            ):
+                with self.subTest(q=q, n_req=n_req):
+                    cfg = _q4_config(q=q, n_req=n_req)
+                    self.assertTrue(cfg.attn_fp8_qk)
+                    self.assertTrue(cfg.attn_tail)
+                    self.assertEqual(_attn_p_buffers(cfg), 1)
+                    self.assertEqual(_can_w2_attn_scratch(cfg), q == 8)
 
 
 def _swa_config(q: int, n_req: int, page_size: int, kv_sal: bool) -> MKConfig:

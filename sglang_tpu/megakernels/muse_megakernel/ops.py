@@ -829,9 +829,50 @@ class MuseMegakernel(torch.nn.Module):
             sal_kv_split=opt and kv_sal and kv_sal_fp8,
             attn_head_fp8=1 if (opt and kv_sal and kv_sal_fp8) else 0,
             attn_fp8_qk=bool(
-                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK, int(q4))
+                dev_int(
+                    tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK,
+                    int(
+                        q4
+                        or (
+                            opt
+                            and kv_sal
+                            and kv_sal_fp8
+                            and tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.get() >= 1
+                            and unshifted
+                            and attn_opt in (3, 4, 5)
+                            and bool(g.global_layers)
+                        )
+                    ),
+                )
             ),
-            attn_tail=bool(dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_TAIL, int(q4))),
+            attn_tail=bool(
+                dev_int(
+                    tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_TAIL,
+                    int(
+                        q4
+                        or (
+                            opt
+                            and kv_sal
+                            and kv_sal_fp8
+                            and tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.get() >= 2
+                            and swa_chunk_pages > 0
+                            and unshifted
+                            and attn_opt in (3, 4, 5)
+                            and attn_streams % 2 == 0
+                            and bool(g.global_layers)
+                            and (
+                                g.q_heads * q <= 64
+                                or (
+                                    g.kv_heads == 2
+                                    and g.head_dim == 64
+                                    and q * (g.q_heads // g.kv_heads) <= 64
+                                    and chunk_pages * page_size == 1024
+                                )
+                            )
+                        )
+                    ),
+                )
+            ),
             topk_xpose=opt and rows >= 64,
             pair_y_stream=opt and tiled and rows > 64,
             y_send_group_end=bool(
