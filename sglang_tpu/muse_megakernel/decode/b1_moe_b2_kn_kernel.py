@@ -4525,7 +4525,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                             rows == 64
                             and (not is_w4a8_fp)
                             and is_non_shared_kn
-                            and ((16 <= pps_chk_nc <= 20) or (28 <= pps_chk_nc <= 32))
+                            and (
+                                (3 <= pps_chk_nc <= 5)
+                                or (16 <= pps_chk_nc <= 20)
+                                or (28 <= pps_chk_nc <= 32)
+                            )
                         )
                         or (rows == 128 and (is_w4a8_fp or pps_chk_nc > 5))
                         or (
