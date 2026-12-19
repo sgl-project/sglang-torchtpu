@@ -5960,6 +5960,57 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 smem_words=5,
                 scope2_shapes=tuple(_s2_s163),
             )
+    # Wave-164 (dec-rpa-w164, STRICT 0-ULP): Promote TP=16 BD4 W2 RG SWA swabatch
+    # g=8,s=4 -> g=16,s=4 (46/62 layers, 20 MiB bkv_swa):
+    # - B=512 RG (pps_ful>=100, 64K..256K, bkv_ful=32 MiB -> 0 extra VMEM): 4/4 undefeated
+    #   silicon wins (-0.59% 64K 15/15, -0.37% 128K 13/15, -0.18% 192K 11/15, -0.11% 256K 13/15).
+    # - B=384 RG (64<=pps_ful<100, 32K..48K): 2/2 wins (-1.18% 32K 14/15, -0.57% 48K 15/15,
+    #   imem=4.27MB; strictly excludes <32K, >=64K, B<=256, W4A8, and all SH* / OOM shapes).
+    if (
+        use_3scope
+        and world_size == 16
+        and kv_pack_bd4
+        and eff_sw_swa is not None
+        and sh_grp_ful == 0
+        and (not bool(getattr(st["config"], "lhs_fp8", False)))
+        and (not pg_swa_in_hbm)
+        and (not plan_swa["has_quest"])
+        and (not _has_slot_override(rpa_mode_str_swa))
+        and not (
+            swa_raw_toks
+            & {"nobatch16", "nobatch8", "nobatch4", "b1", "batch2", "b2", "batch8", "b8"}
+        )
+        and plan_swa["one_blk"]
+        and plan_swa["grp_vec"]
+        and plan_swa["cfg"].loop_kind == "swabatch"
+        and bool(plan_swa["cfg"].pv_bf16)
+        and plan_swa["cfg"].swabatch_group_size == 8
+        and plan_swa["cfg"].num_slots == 4
+        and (
+            (rows == 512 and pps_ful >= 100)
+            or (rows == 384 and 64 <= pps_ful < 100)
+        )
+    ):
+        _cs_164 = plan_swa["cfg"]
+        _sp_s164 = 16 * _cs_164.max_ring_pages
+        _pg_sm_s164 = (
+            (max_num_seqs * swa_compact_w_pg) if use_swa_compact else (max_num_seqs * pps_swa)
+        )
+        _s2_s164 = list(plan_swa["scope2_shapes"])
+        _bkv_s164 = _s2_s164[2]
+        if (
+            (_pg_sm_s164 + 6) * 4 <= 960 * 1024
+            and len(_bkv_s164.shape) == 6
+            and int(_bkv_s164.shape[0]) == _cs_164.num_slots
+        ):
+            _s2_s164[2] = pltpu.VMEM((4, _sp_s164, *_bkv_s164.shape[2:]), _bkv_s164.dtype)
+            plan_swa = dict(
+                plan_swa,
+                cfg=dataclasses.replace(_cs_164, swabatch_group_size=16, num_slots=4),
+                slot_pg=_sp_s164,
+                smem_words=6,
+                scope2_shapes=tuple(_s2_s164),
+            )
     any_pg_hbm = pg_swa_in_hbm or pg_ful_in_hbm or use_swa_compact
     max_pg_stride = max(pg_swa_stride, pg_ful_stride)
 

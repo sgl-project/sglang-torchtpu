@@ -519,8 +519,8 @@ class TestMuseW9DecRpaW160(unittest.TestCase):
         for lbl, tp, b_a, pps_a, sh_g, rm_f, exp_hbm, exp_fhoist, exp_shoist, exp_stride, cap_kb in (
             ("TP8_B512_RG_64K_HBM_RESCUE",   8, 512, 129,   0, rm_rg8,   True,  True,  True,  None,  5350.0),
             ("TP8_B512_SH32_128K_W120U",     8, 512, 257,  32, rm32_8,   True,  False, False, None,  5800.0),
-            ("TP16_B512_RG_64K_HOIST_PG1",  16, 512, 129,   0, rm_rg16,  False, True,  True,  0,     5300.0),
-            ("TP16_B512_RG_128K_HBM_PG1",   16, 512, 257,   0, rm_rg16,  True,  True,  True,  None,  5300.0),
+            ("TP16_B512_RG_64K_HOIST_PG1",  16, 512, 129,   0, rm_rg16,  False, True,  True,  0,     5550.0),
+            ("TP16_B512_RG_128K_HBM_PG1",   16, 512, 257,   0, rm_rg16,  True,  True,  True,  None,  5550.0),
             ("TP16_B512_SH32_56K_HOIST",    16, 512, 113,  32, rm32_16,  False, True,  True,  0,     4600.0),
             ("TP16_B512_SH32_128K_STR8K",   16, 512, 257,  32, rm32_16,  True,  True,  True,  8192,  4650.0),
             ("TP16_B512_SH64_128K_HBM_PG1", 16, 512, 257,  64, rm64_16,  True,  True,  True,  None,  5350.0),
