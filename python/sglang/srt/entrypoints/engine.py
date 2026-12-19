@@ -2133,14 +2133,20 @@ def _wait_for_scheduler_ready(
     return scheduler_infos
 
 
-def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:
+def _calculate_rank_ranges(
+    node_rank: int, *, nnodes: Optional[int] = None
+) -> Tuple[range, range, int, int]:
     """Calculate pp_rank_range and tp_rank_range for a given node.
 
     `node_rank` stays an argument because the Ray launchers size every node
-    from the driver, not just their own.
+    from the driver, not just their own. `nnodes` may also be passed by Ray
+    launchers when `prepare_ray_launch` resolved it after publish (e.g. TPU
+    auto-detect from 0) while the driver's published parallel leaf still holds
+    the pre-resolution value.
 
     Args:
         node_rank: The rank of the node to compute ranges for.
+        nnodes: Optional node count override; defaults to `get_parallel().nnodes`.
 
     Returns:
         A tuple of (pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node):
@@ -2150,7 +2156,8 @@ def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:
         - tp_size_per_node: number of TP ranks per node.
     """
     parallel = get_parallel()
-    nnodes = parallel.nnodes
+    if nnodes is None:
+        nnodes = parallel.nnodes
     pp_size_per_node = max(parallel.pp_size // nnodes, 1)
     nnodes_per_pp_rank = max(nnodes // parallel.pp_size, 1)
     pp_rank_range = range(

@@ -251,6 +251,23 @@ class TestRayLaunchHooks(CustomTestCase):
             self.assertIs(call.kwargs["server_args"], server_args)
             self.assertEqual(call.kwargs["rank0_node_ip"], "10.0.0.9")
 
+    def test_autodetected_nnodes_drives_rank_layout(self):
+        # Driver's published parallel leaf stays at nnodes=0 while
+        # prepare_ray_launch resolves it to 2; rank layout must use the
+        # resolved local instead of dividing by the stale leaf.
+        _publish(self, device="cpu", use_ray=True, tp_size=4, nnodes=0)
+        platform = _FakePlatform()
+        pg_new, _, create_actor = self._launch(platform, SimpleNamespace(tag="auto"))
+        self.assertEqual(platform.events, [("prepare_ray_launch", "auto", 0)])
+        pg_new.assert_called_once_with([{"CPU": 1, "NPU": 2}] * 2, strategy="SPREAD")
+        self.assertEqual(
+            [
+                (call.kwargs["bundle_idx"], call.kwargs["tp_rank"])
+                for call in create_actor.call_args_list
+            ],
+            [(1, 0), (1, 1), (0, 2), (0, 3)],
+        )
+
 
 if __name__ == "__main__":
     import unittest
