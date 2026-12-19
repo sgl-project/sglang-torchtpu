@@ -4471,7 +4471,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     world_size == 8
                     and (
                         (rows == 32 and is_non_shared_kn and (5 < pps_chk_nc <= 32))
-                        or (rows == 64 and is_non_shared_kn and pps_chk_nc >= 200)
+                        or (
+                            rows == 64
+                            and (
+                                (is_non_shared_kn and pps_chk_nc >= 200)
+                                or (
+                                    (not is_w4a8_fp)
+                                    and (_sh_grp_cfg == 32)
+                                    and ("shfp8" in _ful_toks_cfg)
+                                )
+                            )
+                        )
                         or (
                             rows == 128
                             and (
@@ -4511,7 +4521,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 or (
                     world_size == 16
                     and (
-                        (rows == 128 and (is_w4a8_fp or pps_chk_nc > 5))
+                        (
+                            rows == 64
+                            and (not is_w4a8_fp)
+                            and is_non_shared_kn
+                            and ((16 <= pps_chk_nc <= 20) or (28 <= pps_chk_nc <= 32))
+                        )
+                        or (rows == 128 and (is_w4a8_fp or pps_chk_nc > 5))
                         or (
                             rows == 256
                             and pps_chk_nc > 5
@@ -6820,17 +6836,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and (
                     (
                         (not has_sh_ful)
-                        and (
-                            (24 < _max_pps_cim < 60)
-                            or (100 <= _max_pps_cim < 400)
-                        )
+                        and (24 < _max_pps_cim < 400)
                     )
                     or (
                         has_sh_ful
-                        and (
-                            (sh_grp_ful == 64)
-                            or ((sh_grp_ful >= 128) and ("shfp8" in _ful_toks_cim))
-                        )
+                        and (sh_grp_ful >= 64)
                     )
                 )
                 and (not split_b2_rpad_swa)
@@ -6870,9 +6880,43 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         and (not any_quest)
         and (num_rep <= 8)
     )
+    _tp8_b384_b2_nocim = bool(
+        (not interpret)
+        and use_3scope
+        and (world_size == 8)
+        and (rows == 384)
+        and (not has_sh_ful)
+        and (not has_sh_swa)
+        and (32 <= _max_pps_cim < 60)
+        and (not any_quest)
+        and (num_rep <= 8)
+    )
+    _tp16_w4_fnorm_b2_nocim = bool(
+        (not interpret)
+        and use_3scope
+        and final_norm_only_last
+        and is_w4a8_cim
+        and (world_size == 16)
+        and (rows == 384)
+        and (not has_sh_ful)
+        and (not has_sh_swa)
+        and (24 < _max_pps_cim <= 36)
+        and (not split_b2_rpad_swa)
+        and (not split_b2_rpad_ful)
+        and (not any_quest)
+        and (num_rep <= 8)
+    )
     b2_compact_imem_kn = (
         False
-        if (_tp16_b2_nocim or _tp8_b512_b2_nocim or _tp16_bf_b2_nocim or _tp16_bf_fnorm_b2_nocim or _tp8_bf_fnorm_b2_nocim)
+        if (
+            _tp16_b2_nocim
+            or _tp8_b512_b2_nocim
+            or _tp16_bf_b2_nocim
+            or _tp16_bf_fnorm_b2_nocim
+            or _tp8_bf_fnorm_b2_nocim
+            or _tp8_b384_b2_nocim
+            or _tp16_w4_fnorm_b2_nocim
+        )
         else compact_imem_kn
     )
     b2_qg_cim_kn = (
