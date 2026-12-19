@@ -119,7 +119,9 @@ from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _alias_pads_into_y,
     _alias_pool_ysend,
     _alias_tiled_fold_stage_xfull,
+    _alias_tiled_fold_v_xfull,
     _alias_tiled_ids_kv,
+    _alias_tiled_kv_row_xfull,
     _alias_tiled_obuf_ysend,
     _alias_tiled_osend_xfull,
     _alias_tiled_padu_attn,
@@ -290,6 +292,13 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             S["fold_stage"] = (
                 S["xfull"].bitcast(jnp.float32).at[:, pl.ds(o_ag_w, 2 * LANE)]
             )
+        if _alias_tiled_fold_v_xfull(c):
+            fv_rows = c.tp * 2 * (Hl // LANE)
+            S["fold_v"] = (
+                S["xfull"].bitcast(jnp.float32).at[pl.ds(0, fv_rows), pl.ds(1024, LANE)]
+            )
+        if _alias_tiled_kv_row_xfull(c):
+            S["kv_row"] = S["xfull"].at[pl.ds(0, c.sal_words), pl.ds(1280, R)]
         if c.vmem_trim:
             S["final_norm"] = S["smalls"].at[1 - (c.n_layers - 1) % 2, pl.ds(0, 8)]
             S["f_send"] = S["o_send"]
@@ -530,44 +539,83 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             and all(tn == Hl for name, _, _, _, tn, _ in dense_tiles(c) if name == "wo")
         )
         k.o_rs_streamed = o_rs_streamed
-        use_pair_o_rs = bool(
-            c.pair_o_rs
+        coll.defer_o_rs_send = bool(not c.row_tile and o_rs_streamed)
+        untiled_pair_o_rs = bool(
+            not c.row_tile
+            and o_rs_streamed
+            and c.pair_o_rs
             and c.tp == 8
-            and (
-                (
-                    c.row_tile
-                    and c.tiled_vmem_pads
-                    and c.expert_hidden == 4 * c.hidden_local
-                )
-                or (not c.row_tile and o_rs_streamed)
-            )
+            and S.get("pair_ssems") is not None
+            and S.get("pair_rsems") is not None
+        )
+        coll.pair_o_rs = untiled_pair_o_rs
+        use_pair_o_rs = bool(
+            c.row_tile
+            and c.pair_o_rs
+            and c.tp == 8
+            and c.tiled_vmem_pads
+            and c.expert_hidden == 4 * c.hidden_local
         )
         k.use_pair_o_rs = use_pair_o_rs
-        pipe_pair_o_rs = bool(use_pair_o_rs)
+        pipe_pair_o_rs = bool(
+            use_pair_o_rs
+            and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_PIPE_ORS", "1")) >= 1
+        )
+        k.pipe_pair_o_rs = pipe_pair_o_rs
+        k.defer_o_rs_send = bool(pipe_pair_o_rs and c.fold_o and ep is None)
         # (row-tiled steps ship o-proj column tile m to device m themselves)
         o_rot = (
             o_rs_streamed
             and c.o_rs_rotate
             and (
-                (not c.row_tile and not pipe_pair_o_rs)
+                (not c.row_tile and not untiled_pair_o_rs)
                 or (c.row_tile and c.tiled_o_rot and not use_pair_o_rs)
             )
         )
         wo_col_rot = None
-        if pipe_pair_o_rs:
-            # Chip order: diagonal (chip^3), x (chip^2), y (chip^1), own chip last.
-            # Within each chip pair: partner core first (ni even), own core second (ni odd).
+        if pipe_pair_o_rs or untiled_pair_o_rs:
+            # Chip order: diagonal (chip^3) at s=0, then 1-hop X/Y with opposite link
+            # parity per core at s=1..2 so both ICI axes carry 1 block in parallel
+            # (partner D2D swaps match because m_even(core) == m_odd(1 - core)), own last.
             def _pair_wo_col(ni):
-                tc = jnp.bitwise_xor(me // 2, 3 - (ni // 2))
+                s = ni // 2
                 tcore = (1 - (me % 2)) if (ni % 2 == 0) else (me % 2)
+                if s == 0:
+                    dm = 3
+                elif s == 3:
+                    dm = 0
+                elif s == 1:
+                    dm = jnp.where(tcore == 0, 2, 1)
+                else:
+                    dm = jnp.where(tcore == 0, 1, 2)
+                tc = jnp.bitwise_xor(me // 2, dm)
                 return 2 * tc + tcore
 
             wo_col_rot = {"wo": _pair_wo_col}
         elif o_rot:
-            if not c.row_tile and coll.order == "xor" and c.tp & (c.tp - 1) == 0:
-                # Ship 2-hop diagonal peers (me ^ 7, me ^ 6) first, 1-hop peers next,
-                # on-chip D2D partner (me ^ 1) second-to-last, and own block last.
-                wo_col_rot = {"wo": lambda ni: jnp.bitwise_xor(me, (c.tp - 1) - ni)}
+            if coll.order == "xor" and c.tp == 8:
+                # Farthest-hop-first with opposite X/Y link parity per core, own last.
+                def _direct_wo_col(ni):
+                    is_c1 = jnp.bitwise_and(me, 1) != 0
+                    if ni == 0:
+                        dm = 6
+                    elif ni == 1:
+                        dm = 7
+                    elif ni == 2:
+                        dm = jnp.where(is_c1, 2, 4)
+                    elif ni == 3:
+                        dm = jnp.where(is_c1, 4, 2)
+                    elif ni == 4:
+                        dm = jnp.where(is_c1, 3, 5)
+                    elif ni == 5:
+                        dm = jnp.where(is_c1, 5, 3)
+                    elif ni == 6:
+                        dm = 1
+                    else:
+                        dm = 0
+                    return jnp.bitwise_xor(me, dm)
+
+                wo_col_rot = {"wo": _direct_wo_col}
             else:
                 wo_col_rot = {"wo": me + 1}
         k_rot = {}
@@ -671,20 +719,29 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 )
             return allgather_sum(coll.reduce_scatter_cols("o_rs", S["xpack"], Hl // 2))
 
-        def allgather_sum(pad, start_slot=0):
+        def allgather_sum(pad):
             """Reduce-scattered column blocks in pad -> summed, all-gathered [R, H] (fold_o:
 
             the all-gather is only started).
             """
-            mine = _unpack_bf16x2(pad[start_slot])
-            for d in range(start_slot + 1, c.tp):
-                mine = mine + _unpack_bf16x2(pad[d])
-            S["o_send"][...] = _pack_bf16x2(mine)
+            if coll.pair_o_rs:
+                mine = _unpack_bf16x2(pad[4])
+                for d in (5, 6, 7):
+                    mine = mine + _unpack_bf16x2(pad[d])
+            else:
+                mine = _unpack_bf16x2(pad[0])
+                for d in range(1, c.tp):
+                    mine = mine + _unpack_bf16x2(pad[d])
+            S["pad_o_ag"][me] = _pack_bf16x2(mine)
             if c.fold_o:
-                coll.all_gather_blocks_start("o_ag", S["o_send"], me, S["o_rsems"])
+                coll.all_gather_blocks_start(
+                    "o_ag", S["pad_o_ag"].at[me], me, S["o_rsems"], src_in_pad=True
+                )
                 return None
             with _scope("o_ag"):
-                pad2 = coll.all_gather("o_ag", S["o_send"], me)
+                pad2 = coll.all_gather(
+                    "o_ag", S["pad_o_ag"].at[me], me, src_in_pad=True
+                )
             return jnp.concatenate(
                 [_unpack_bf16x2(pad2[d]) for d in range(c.tp)], axis=1
             )
@@ -692,12 +749,28 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         k.allgather_sum = allgather_sum
 
         def f_blocks():
-            return coll.all_gather_blocks_wait("f", S["f_send"], tp_rank, S["f_rsems"])
+            return coll.all_gather_blocks_wait(
+                "f",
+                S["f_send"],
+                tp_rank,
+                S["f_rsems"],
+                src_in_pad=bool(
+                    not c.pipe_ag and (not c.row_tile or c.tiled_vmem_pads)
+                ),
+            )
 
         k.f_blocks = f_blocks
 
         def o_blocks():
-            return coll.all_gather_blocks_wait("o_ag", S["o_send"], me, S["o_rsems"])
+            return coll.all_gather_blocks_wait(
+                "o_ag",
+                S["o_send"],
+                me,
+                S["o_rsems"],
+                src_in_pad=bool(
+                    not c.pipe_ag and (not c.row_tile or c.tiled_vmem_pads)
+                ),
+            )
 
         k.o_blocks = o_blocks
 
@@ -814,7 +887,6 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                             wait_block,
                             fold_lhs_qkvg,
                         )["wqkvg"]
-                finish()
                 p_alpha = prow("ffn_alpha")
                 p_beta = prow("ffn_beta")
                 s_f = jax.lax.rsqrt(sq_y_box[0] * (1.0 / H) + c.post_eps)
@@ -844,8 +916,8 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                         ],
                         axis=1,
                     )
-                    return qkvg, None
-                return r * (acc[:R] + s_f * acc[R:]) * sc, None
+                    return qkvg, None, finish
+                return r * (acc[:R] + s_f * acc[R:]) * sc, None, finish
 
             S["fold_x"][...] = prow("ffn_alpha") * x * g
             S["fold_v"][0:1, :] = prow("ffn_beta") * prow("post_ffn_w") * g
@@ -860,7 +932,6 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     wait_block,
                     fold_lhs("pad_f"),
                 )["wqkvg"]
-            finish()
             y = gathered("pad_f") * prow("post_ffn_w")
             s_f = jax.lax.rsqrt(
                 jnp.mean(jnp.square(y), axis=-1, keepdims=True) + c.post_eps
@@ -872,7 +943,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 jnp.mean(jnp.square(stream), axis=-1, keepdims=True) + c.rms_eps
             )
             sc = sm[SMALL["wqkvg_s"] : SMALL["wqkvg_s"] + 1, : c.qkvg_dim]
-            return r * (acc[:R] + s_f * acc[R:]) * sc, stream
+            return r * (acc[:R] + s_f * acc[R:]) * sc, stream, finish
 
         def plain_qkvg(l, attn_in, sm, nxt):
             """qkvg through the fold tile order with nothing arriving (the first layer)."""
@@ -972,7 +1043,6 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                             wait_block,
                             fold_lhs_pr,
                         )
-                finish()
                 s_a = jax.lax.rsqrt(sq_a_box[0] * (1.0 / H) + c.post_eps)
                 sq_s = jnp.zeros((R, 1), jnp.float32)
                 for d in range(c.tp):
@@ -1010,7 +1080,12 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                         * (acc["wrouter"][:R] + s_a * acc["wrouter"][R:])
                         * c.router_mult
                     )
-                return pooled.astype(jnp.bfloat16).astype(jnp.float32), logits, None
+                return (
+                    pooled.astype(jnp.bfloat16).astype(jnp.float32),
+                    logits,
+                    None,
+                    finish,
+                )
 
             S["fold_x"][...] = alpha * x * g
             S["fold_v"][0:1, :] = beta * g
@@ -1026,7 +1101,6 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     wait_block,
                     fold_lhs("pad_o_ag"),
                 )
-            finish()
             a = gathered("pad_o_ag")
             s_a = jax.lax.rsqrt(
                 jnp.mean(jnp.square(a), axis=-1, keepdims=True) + c.post_eps
@@ -1045,7 +1119,12 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 comb(acc["wpool"]) * sm[SMALL["wpool_s"] : SMALL["wpool_s"] + 1, :Hel]
             )
             logits = comb(acc["wrouter"]) * c.router_mult
-            return pooled.astype(jnp.bfloat16).astype(jnp.float32), logits, stream
+            return (
+                pooled.astype(jnp.bfloat16).astype(jnp.float32),
+                logits,
+                stream,
+                finish,
+            )
 
         if not c.row_tile:  # the row-tiled program streams these from HBM
             # ---------------- embedding: weightless RMS norm of the bf16 rows, kept in bf16 precision
@@ -1357,10 +1436,9 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         ycu_pipe = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_YCU_PIPE", "1"))
         use_xy_y_order = bool(
             ycu_pipe >= 1
-            and c.row_tile > 0
             and coll.order == "xor"
             and c.tp == 8
-            and (c.rows > 64 or c.rows_per_req >= 8)
+            and (c.row_tile == 0 or c.rows >= 64)
         )
 
         def y_owner_key(o):
@@ -1445,11 +1523,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             if y_block:
                 # a pair's key: the y block of its row's owner (own rows last)
                 o = y_rank_of_block(r_of // Rc, untiled_y_chip_perm(c))
-                key = (
-                    (c.tp - 1) - jnp.bitwise_xor(o, me)
-                    if coll.order == "xor"
-                    else jax.lax.rem(o - me - 1 + c.tp, c.tp)
-                )
+                key = y_owner_key(o)
             else:
                 key = jnp.zeros((P, 1), jnp.int32)
             S["route_v"][...] = _route_table(
@@ -1529,7 +1603,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             if pend:
 
                 def qkvg_fn():
-                    qkvg, hold["stream"] = fold_qkvg(
+                    qkvg, hold["stream"], hold["f_finish"] = fold_qkvg(
                         l, carry, (l + 1) % 2, sm, nxt, prepped=prepped
                     )
                     return qkvg
@@ -1565,6 +1639,10 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     skip_kv_prologue=prepped,
                     on_o_rs_flight=on_o_rs_flight,
                 )
+            if "f_finish" in hold:
+                # pad_f is dedicated on untiled steps and untouched until moe's f_ag;
+                # draining here hides all f_ag wait_send behind attention + o_allreduce.
+                hold["f_finish"]()
             if not o_rs_overlaps_pr:
                 prefetch_smalls(l, nxt)
                 if pend:
@@ -1588,10 +1666,10 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             if c.fold_o:
 
                 def pool_router():
-                    pooled, logits, hold["mid"] = fold_pool_router(
+                    pooled, logits, hold["mid"], hold["o_finish"] = fold_pool_router(
                         l, stream, sm, nxt, prepped=o_rs_overlaps_pr
                     )
-                    return pooled, logits
+                    return pooled, logits, hold["o_finish"]
 
                 with _scope("moe"):
                     f = moe(
@@ -1891,6 +1969,87 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         # them; the forwards and waits come after the combine loop
         pipe_u = bool(c.pipe_ag and c.tiled_vmem_y < 2 and c.rows_per_dev % 8 == 0)
         k.pipe_u = pipe_u
+
+        def drain_o_rs_sends():
+            if not pipe_pair_o_rs:
+                return
+            obuf = S["o_buf"]
+            ors_kinds = ("o_rs", "o_rs1", "o_rs2", "o_rs3")
+            for s in range(3):
+                rcopy(
+                    obuf.at[s],
+                    S["pad_o_rs"].at[4 + s],
+                    ws.phys_col("wo", 2 * s + 1),
+                    "o_rs",
+                    send_kind=ors_kinds[s],
+                ).wait_send()
+            pltpu.make_async_remote_copy(
+                src_ref=obuf.at[3],
+                dst_ref=S["pad_o_rs"].at[3],
+                send_sem=S["pair_ssems"].at[6],
+                recv_sem=S["pair_rsems"].at[6],
+                device_id=(jnp.bitwise_xor(me, 1),),
+            ).wait_send()
+
+        k.drain_o_rs_sends = drain_o_rs_sends
+
+        active_ycu = bool(c.row_tile and ycu_pipe >= 1 and R >= 64)
+        k.active_ycu = active_ycu
+        mr_mv_u = min(R, c.mv_rows)
+        use_tiled_fp8_u = bool(
+            c.row_tile
+            and c.tiled_vmem_pads
+            and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 1
+            and mr_mv_u >= 32
+            and mr_mv_u % 32 == 0
+        )
+        if c.row_tile and "wunpool" in ws.ranges:
+            t0_u_, t1_u_end_, tk_u_, tn_u_, nn_u_, dt_u_ = ws.ranges["wunpool"]
+            can_fuse_u_unpool = bool(
+                active_ycu
+                and c.tiled_vmem_pads
+                and c.tp == 8
+                and c.pair_ag >= 1
+                and not c.pipe_ag
+                and not pipe_u
+                and not use_tiled_fp8_u
+                and Rc >= 8
+                and Rc % 8 == 0
+                and (t1_u_end_ - t0_u_) == 2
+                and tk_u_ == He // 2
+                and nn_u_ == 1
+                and tn_u_ == Hl
+                and jnp.dtype(dt_u_) == jnp.dtype(jnp.float8_e4m3fn)
+            )
+        else:
+            can_fuse_u_unpool = False
+        k.can_fuse_u_unpool = can_fuse_u_unpool
+        k.defer_u_send = bool(can_fuse_u_unpool and c.fold_f and c.tiled_vmem_y >= 2)
+
+        def u_drain_sends():
+            if not can_fuse_u_unpool:
+                return
+            ik_u = coll.kinds["u"]
+            u_src = S["pad_u"].at[me] if c.tiled_vmem_y >= 2 else S["u_send"]
+            partner_u = jnp.bitwise_xor(me, 1)
+            for _ in range(3):
+                pltpu.make_async_remote_copy(
+                    src_ref=u_src,
+                    dst_ref=S["pad_u"].at[me],
+                    send_sem=S["coll_ssems"].at[ik_u],
+                    recv_sem=S["u_rsems"].at[me],
+                    device_id=(me,),
+                ).wait_send()
+            for _ in range(4):
+                pltpu.make_async_remote_copy(
+                    src_ref=u_src,
+                    dst_ref=S["pad_u"].at[me],
+                    send_sem=S["pair_ssems"].at[ik_u],
+                    recv_sem=S["u_rsems"].at[me],
+                    device_id=(partner_u,),
+                ).wait_send()
+
+        k.u_drain_sends = u_drain_sends
         n_ut = c.rows_per_dev // 8
         u_alias = _alias_u_padu(c)
 
@@ -2136,11 +2295,14 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         ):
             seen_chunks = set()
             use_int8 = bool(c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1)
-            fv_3d = S["fold_v"].ndim == 3
+            fv_packed = S["fold_v"].shape[1] == LANE
+            fv_nt = Hl // LANE
 
             def lhs(k, rs=None):
                 cols = pl.ds(pl.multiple_of(k * Hl, LANE), Hl)
                 r_sl = slice(None) if rs is None else rs
+                fv0_sl = pl.ds(pl.multiple_of(k * (2 * fv_nt), 8), fv_nt)
+                fv1_sl = pl.ds(pl.multiple_of(k * (2 * fv_nt) + fv_nt, 8), fv_nt)
                 if pad is None:
                     if lhs_3d:
                         return S["lhs"][k] if rs is None else S["lhs"][k, rs]
@@ -2157,6 +2319,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                         sc_tile = jax.lax.bitcast_convert_type(
                             S[pad][k, r_sl, pl.ds(n, LANE)], f32
                         )
+                        fv0_8 = S["fold_v"][fv0_sl, :] if fv_packed else None
                         ss_k = None
                         blk_tiles = [None] * (Hl // LANE)
                         for ti in range(q_tiles):
@@ -2165,9 +2328,6 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                             )
                             for b, lsh in ((0, 24), (1, 16), (2, 8), (3, 0)):
                                 col_idx = b * q_tiles + ti
-                                c_loc = pl.ds(
-                                    pl.multiple_of(col_idx * LANE, LANE), LANE
-                                )
                                 c_t = pl.ds(
                                     pl.multiple_of(k * Hl + col_idx * LANE, LANE),
                                     LANE,
@@ -2184,8 +2344,8 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                                 sq = yv * yv
                                 ss_k = sq if ss_k is None else (ss_k + sq)
                                 fv_t = (
-                                    S["fold_v"][k, 0:1, c_loc]
-                                    if fv_3d
+                                    fv0_8[col_idx : col_idx + 1, :]
+                                    if fv_packed
                                     else S["fold_v"][0:1, c_t]
                                 )
                                 blk_tiles[col_idx] = (yv * fv_t).astype(bf16)
@@ -2203,9 +2363,13 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                             tk = yv[:, kk * LANE : (kk + 1) * LANE]
                             sq = tk * tk
                             ss_k = sq if ss_k is None else (ss_k + sq)
-                        fv_row = (
-                            S["fold_v"][k, 0:1, :] if fv_3d else S["fold_v"][0:1, cols]
-                        )
+                        if fv_packed:
+                            fv0_8 = S["fold_v"][fv0_sl, :]
+                            fv_row = jnp.concatenate(
+                                [fv0_8[ti : ti + 1, :] for ti in range(fv_nt)], axis=1
+                            )
+                        else:
+                            fv_row = S["fold_v"][0:1, cols]
                         blk = (yv * fv_row).astype(bf16)
                     if first_k:
                         ss_buf[r_sl, :] = ss_k
@@ -2214,11 +2378,18 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 else:
                     pblk = S[pad][k] if rs is None else S[pad][k, rs]
                     raw = _unpack_hl(pblk, c, for_rs=False)
-                    fv_row = S["fold_v"][k, 0:1, :] if fv_3d else S["fold_v"][0:1, cols]
+                    if fv_packed:
+                        fv0_8 = S["fold_v"][fv0_sl, :]
+                        fv_row = jnp.concatenate(
+                            [fv0_8[ti : ti + 1, :] for ti in range(fv_nt)], axis=1
+                        )
+                    else:
+                        fv_row = S["fold_v"][0:1, cols]
                     blk = (raw * fv_row).astype(bf16)
                 if from_h_stream:
                     # Fuse _fold_lhs / _fold_lhs_o directly into mv_fold so h_stream is read
                     # once overlapped with MXU execution (zero S["lhs"] VMEM round-trip).
+                    fv1_8 = S["fold_v"][fv1_sl, :] if fv_packed else None
                     part_tiles = [
                         (
                             S["h_stream"][
@@ -2226,12 +2397,8 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                                 pl.ds(pl.multiple_of(k * Hl + ti * LANE, LANE), LANE),
                             ]
                             * (
-                                S["fold_v"][
-                                    k,
-                                    1:2,
-                                    pl.ds(pl.multiple_of(ti * LANE, LANE), LANE),
-                                ]
-                                if fv_3d
+                                fv1_8[ti : ti + 1, :]
+                                if fv_packed
                                 else S["fold_v"][
                                     1:2,
                                     pl.ds(

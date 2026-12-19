@@ -551,6 +551,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     yw = k.yw
     k.kv_prologue_step(is_global, l)
     qd, kd = c.q_dim, c.kv_dim
+    f_finish = None
     if pend:
         psmr = S["smalls"].at[(l + 1) % 2]
         ss_buf = (
@@ -558,7 +559,8 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             if (c.tile_loops and "fold_stage" in S)
             else None
         )
-        fv_3d = S["fold_v"].ndim == 3
+        fv_packed = S["fold_v"].shape[1] == LANE
+        fv_nt = Hl // LANE
         for d in range(c.tp):
             cs = pl.ds(d * Hl, Hl)
             g_d = smr[SMALL["pre_attn_w"] : SMALL["pre_attn_w"] + 1, cs]
@@ -572,9 +574,15 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 pf_d = psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
                 fv0 = b_d * pf_d * g_d
             fv1 = a_d * g_d
-            if fv_3d:
-                S["fold_v"][d, 0:1, :] = fv0
-                S["fold_v"][d, 1:2, :] = fv1
+            if fv_packed:
+                S["fold_v"][pl.ds(d * (2 * fv_nt), fv_nt), :] = jnp.concatenate(
+                    [fv0[:, ti * LANE : (ti + 1) * LANE] for ti in range(fv_nt)],
+                    axis=0,
+                )
+                S["fold_v"][pl.ds(d * (2 * fv_nt) + fv_nt, fv_nt), :] = jnp.concatenate(
+                    [fv1[:, ti * LANE : (ti + 1) * LANE] for ti in range(fv_nt)],
+                    axis=0,
+                )
             else:
                 S["fold_v"][0:1, cs] = fv0
                 S["fold_v"][1:2, cs] = fv1
@@ -592,9 +600,13 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 def _fold_lhs(rs, t):
                     for d in range(c.tp):
                         cs = pl.ds(d * Hl, Hl)
-                        fv1_d = (
-                            S["fold_v"][d, 1:2, :] if fv_3d else S["fold_v"][1:2, cs]
-                        )
+                        if fv_packed:
+                            t8 = S["fold_v"][pl.ds(d * (2 * fv_nt) + fv_nt, fv_nt), :]
+                            fv1_d = jnp.concatenate(
+                                [t8[ti : ti + 1, :] for ti in range(fv_nt)], axis=1
+                            )
+                        else:
+                            fv1_d = S["fold_v"][1:2, cs]
                         out_d = (fv1_d * S["h_stream"][rs, cs]).astype(bf16)
                         if lhs_3d:
                             S["lhs"][d, rs] = out_d
@@ -602,7 +614,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                             S["lhs"][rs, cs] = out_d
 
                 vpads_tiles(_fold_lhs)
-        wait_block, finish = f_blocks()
+        wait_block, f_finish = f_blocks()
         tn_q, nn_q = ws.ranges["wqkvg"][3], ws.ranges["wqkvg"][4]
         # ysend is dead during qkvg_fold (all prior-layer Y sends and pad_pool reads
         # completed before f_ag); staging the second fold half in ysend avoids keeping
@@ -663,7 +675,6 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     wait_block,
                     tiled_fold_lhs("pad_f"),
                 )["wqkvg"]
-        finish()
 
         def _stream_fold_q_scales(rs):
             ss_f = jnp.zeros((RT, LANE), f32)
@@ -812,6 +823,10 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 S["acc"][rs, pl.ds(0, c.qkvg_dim)] = (
                     r_inv * (acc_q[r0:r1] + s_f * acc_q[R + r0 : R + r1]) * wq_sc
                 )
+        if k.defer_u_send:
+            # Drain previous layer's u_ag send semaphores before qkv_xpose / qkv_tile
+            # or attn_core can overwrite S["attn_buf"] (which aliases S["pad_u"]).
+            k.u_drain_sends()
     elif c.fold_f:
         with _scope("qkvg_mv"):
             if c.tile_loops:
@@ -1258,6 +1273,8 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
 
         for_tiles(o_in_tile)
     if ep is not None:
+        if f_finish is not None:
+            f_finish()
         with _scope("o_mv"):
             ep.o_proj(
                 EPOProjStep(
@@ -1306,17 +1323,16 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             device_id=(jnp.bitwise_xor(me, 1),),
         )
 
-    pipe_pair_o_rs = bool(
-        use_pair_o_rs
-        and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_PIPE_ORS", "1")) >= 1
-    )
+    pipe_pair_o_rs = k.pipe_pair_o_rs
     core_o = me % 2
     chip_o = me // 2
 
     def o_pair_cross_rc(s, peer):
+        # s in {0, 1, 2} uses symmetric chip XOR masks (3, d1(core), d2(core)) between
+        # same-core peers, so each remote chip lands in a static slot pad_o_rs[4 + s].
         return rcopy(
             obuf.at[s],
-            S["pad_o_rs"].at[4 + chip_o],
+            S["pad_o_rs"].at[4 + s],
             peer,
             "o_rs",
             send_kind=ors_kinds[s],
@@ -1355,8 +1371,12 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     obuf[s] = _pack_hl(S["acc"][:, pl.ds(0, Hl)], c, for_rs=True)
                 o_pair_cp(s).start()
             else:
+                if s == 3:
+                    # Own-chip pair sum is fused into o_allreduce._tile directly from
+                    # S["acc"] + pad_o_rs[3], avoiding a redundant pack/unpack round-trip.
+                    return
                 o_pair_cp(s).wait()
-                dst_ref = S["pad_o_rs"].at[4 + chip_o] if s == 3 else obuf.at[s]
+                dst_ref = obuf.at[s]
                 if tile_ors_pack:
                     if ors_rt != RT:
 
@@ -1389,8 +1409,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                         c,
                         for_rs=True,
                     )
-                if s < 3:
-                    o_pair_cross_rc(s, m).start()
+                o_pair_cross_rc(s, m).start()
             return
         if use_pair_o_rs:
             b_p = ni // 2
@@ -1444,13 +1463,25 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
         mv_tiled(l, "wo", nxt, smr, col_off=lambda ni: 0, on_col=o_ship)
     with _scope("o_allreduce"):
         if use_pair_o_rs:
+            # Overlap own-chip pair sum with the tail cross-chip o_rs copy on R <= 64
+            # (where the extra acc write is small); R >= 128 stays single-pass in _tile.
+            ors_overlap = bool(pipe_pair_o_rs and R <= 64)
             if pipe_pair_o_rs:
-                for s in range(3):
-                    o_pair_cross_rc(s, ws.phys_col("wo", 2 * s + 1)).wait_send()
+                o_pair_cp(3).wait_recv()
+                if ors_overlap:
+                    # Overlap own-chip pair sum (S["acc"] + pad_o_rs[3], launched at ni=6)
+                    # with the tail cross-chip o_rs copy (s=2, launched at ni=5).
+                    def _own_pair_sum(rs, t):
+                        mine = S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(f32)
+                        S["acc"][rs, pl.ds(0, Hl)] = mine + _unpack_hl(
+                            S["pad_o_rs"][3, rs], c, for_rs=True
+                        )
+
+                    vpads_tiles(_own_pair_sum)
                 for d in (1, 2, 3):
                     rcopy(
                         obuf.at[0],
-                        S["pad_o_rs"].at[4 + chip_o],
+                        S["pad_o_rs"].at[4],
                         2 * jnp.bitwise_xor(chip_o, d) + core_o,
                         "o_rs",
                     ).wait_recv()
@@ -1498,39 +1529,79 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 for cp in ors_cps:
                     cp.start()
                 for cp in ors_cps:
-                    cp.wait_send()
-                for cp in ors_cps:
                     cp.wait_recv()
+                for cp in ors_cps:
+                    cp.wait_send()
+
+            if f_finish is not None:
+                # Drain previous layer's f_ag sends before overwriting pad_o_ag (which
+                # aliases pad_f); every peer already finished qkvg_fold before o_rs.
+                f_finish()
 
             if not c.pipe_ag and c.tile_loops and R >= 64 and R % 32 == 0:
 
                 def _o_ag_pack_32(t, carry_):
                     rs = pl.ds(pl.multiple_of(t * 32, 32), 32)
-                    mine = _unpack_hl(S["pad_o_rs"][4, rs], c, for_rs=True)
-                    for d in range(5, 8):
-                        mine = mine + _unpack_hl(S["pad_o_rs"][d, rs], c, for_rs=True)
-                    S["o_send"][rs] = _pack_hl(mine, c, for_rs=False)
+                    if pipe_pair_o_rs:
+                        if ors_overlap:
+                            mine = S["acc"][rs, pl.ds(0, Hl)]
+                        else:
+                            mine = S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(
+                                f32
+                            ) + _unpack_hl(S["pad_o_rs"][3, rs], c, for_rs=True)
+                        for slot_o in (4, 5, 6):
+                            mine = mine + _unpack_hl(
+                                S["pad_o_rs"][slot_o, rs], c, for_rs=True
+                            )
+                    else:
+                        mine = _unpack_hl(S["pad_o_rs"][4, rs], c, for_rs=True)
+                        for d in range(5, 8):
+                            mine = mine + _unpack_hl(
+                                S["pad_o_rs"][d, rs], c, for_rs=True
+                            )
+                    S["pad_o_ag"][me, rs] = _pack_hl(mine, c, for_rs=False)
                     return carry_
 
                 jax.lax.fori_loop(0, R // 32, _o_ag_pack_32, 0)
             else:
 
                 def _tile(rs, t):
-                    mine = _unpack_hl(S["pad_o_rs"][4, rs], c, for_rs=True)
-                    for d in range(5, 8):
-                        mine = mine + _unpack_hl(S["pad_o_rs"][d, rs], c, for_rs=True)
-                    S["o_send"][rs] = _pack_hl(mine, c, for_rs=False)
+                    if pipe_pair_o_rs:
+                        if ors_overlap:
+                            mine = S["acc"][rs, pl.ds(0, Hl)]
+                        else:
+                            mine = S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(
+                                f32
+                            ) + _unpack_hl(S["pad_o_rs"][3, rs], c, for_rs=True)
+                        for slot_o in (4, 5, 6):
+                            mine = mine + _unpack_hl(
+                                S["pad_o_rs"][slot_o, rs], c, for_rs=True
+                            )
+                    else:
+                        mine = _unpack_hl(S["pad_o_rs"][4, rs], c, for_rs=True)
+                        for d in range(5, 8):
+                            mine = mine + _unpack_hl(
+                                S["pad_o_rs"][d, rs], c, for_rs=True
+                            )
+                    packed = _pack_hl(mine, c, for_rs=False)
                     if c.pipe_ag:
+                        S["o_send"][rs] = packed
                         hag_start("o_ag", S["o_send"], S["pad_o_ag"], t, S["oag_tsems"])
+                    else:
+                        S["pad_o_ag"][me, rs] = packed
 
                 vpads_tiles(_tile)
             if c.pipe_ag:
                 pass  # sent per tile above
             elif c.fold_o:
-                coll.all_gather_blocks_start("o_ag", S["o_send"], me, S["o_rsems"])
+                coll.all_gather_blocks_start(
+                    "o_ag", S["pad_o_ag"].at[me], me, S["o_rsems"], src_in_pad=True
+                )
             else:
                 with _scope("o_ag"):
-                    coll.all_gather("o_ag", S["o_send"], me)
+                    coll.all_gather("o_ag", S["pad_o_ag"].at[me], me, src_in_pad=True)
+            if pipe_pair_o_rs and not k.defer_o_rs_send:
+                k.drain_o_rs_sends()
         else:
             if c.tiled_o_rot:
                 for ni in range(max(0, c.tp - nb_o), c.tp - 1):
@@ -1543,6 +1614,9 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             for d in range(1, c.tp):
                 o_rc(0, coll._peer(d)).wait_recv()
 
+            if f_finish is not None:
+                f_finish()
+
             if c.tiled_vmem_pads:
                 if not c.pipe_ag and c.tile_loops and R >= 64 and R % 32 == 0:
 
@@ -1553,7 +1627,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                             mine = mine + _unpack_hl(
                                 S["pad_o_rs"][d, rs], c, for_rs=True
                             )
-                        S["o_send"][rs] = _pack_hl(mine, c, for_rs=False)
+                        S["pad_o_ag"][me, rs] = _pack_hl(mine, c, for_rs=False)
                         return carry_
 
                     jax.lax.fori_loop(0, R // 32, _o_ag_pack_32, 0)
@@ -1565,8 +1639,9 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                             mine = mine + _unpack_hl(
                                 S["pad_o_rs"][d, rs], c, for_rs=True
                             )
-                        S["o_send"][rs] = _pack_hl(mine, c, for_rs=False)
+                        packed = _pack_hl(mine, c, for_rs=False)
                         if c.pipe_ag:
+                            S["o_send"][rs] = packed
                             hag_start(
                                 "o_ag",
                                 S["o_send"],
@@ -1574,15 +1649,21 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                                 t,
                                 S["oag_tsems"],
                             )
+                        else:
+                            S["pad_o_ag"][me, rs] = packed
 
                     vpads_tiles(_tile)
                 if c.pipe_ag:
                     pass  # sent per tile above
                 elif c.fold_o:
-                    coll.all_gather_blocks_start("o_ag", S["o_send"], me, S["o_rsems"])
+                    coll.all_gather_blocks_start(
+                        "o_ag", S["pad_o_ag"].at[me], me, S["o_rsems"], src_in_pad=True
+                    )
                 else:
                     with _scope("o_ag"):
-                        coll.all_gather("o_ag", S["o_send"], me)
+                        coll.all_gather(
+                            "o_ag", S["pad_o_ag"].at[me], me, src_in_pad=True
+                        )
             else:
 
                 def o_sum_tile(rows, t, v):
