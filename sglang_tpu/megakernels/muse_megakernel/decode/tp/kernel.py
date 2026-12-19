@@ -934,9 +934,9 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         k.divmod_nn = divmod_nn
 
         def route_get(field, i):
-            """vec_route table entry (0 expert, 1 count, 2 offset, 3 pair, 5 y-block end, 6 blk_mid)."""
-            if field in (5, 6):
-                return S["route_s"][4 * NBR + 1 + (field == 6), i]
+            """vec_route table entry (0 expert, 1 count, 2 offset, 3 pair, 5 blk_end, 6 blk_mid, 7 blk_mid8)."""
+            if field >= 5:
+                return S["route_s"][4 * NBR + 1 + (field - 5), i]
             hi, lo = divmod_nn(i, LANE)
             return S["route_s"][field * NBR + hi, lo]
 
@@ -951,6 +951,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     "perm": 3,
                     "blk_end": 5,
                     "blk_mid": 6,
+                    "blk_mid8": 7,
                 }[name],
                 i,
             )

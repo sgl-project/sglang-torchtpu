@@ -75,11 +75,19 @@ def _pack_int8_scaled(x):
     """f32/bf16 [..., 4n] -> u32 [..., n + LANE]: 4 signed int8s per u32 + per-lane (block-32) f32 scales."""
     n = x.shape[-1] // 4
     n_lanes = (4 * n) // LANE
-    amax = jnp.abs(x[..., :LANE]).astype(jnp.float32)
-    for k in range(1, n_lanes):
-        amax = jnp.maximum(
-            amax, jnp.abs(x[..., k * LANE : (k + 1) * LANE]).astype(jnp.float32)
-        )
+    # Balanced binary tree over the 32 lane tiles (depth 5 vs 31-deep serial chain).
+    tiles = [
+        jnp.abs(x[..., k * LANE : (k + 1) * LANE]).astype(jnp.float32)
+        for k in range(n_lanes)
+    ]
+    while len(tiles) > 1:
+        tiles = [
+            jnp.maximum(tiles[2 * i], tiles[2 * i + 1])
+            if 2 * i + 1 < len(tiles)
+            else tiles[2 * i]
+            for i in range((len(tiles) + 1) // 2)
+        ]
+    amax = tiles[0]
     sc = amax * jnp.float32(1.0 / 127.0)
     sc = jnp.where(amax == 0, jnp.zeros_like(sc), sc)
     inv = jnp.where(
@@ -88,13 +96,13 @@ def _pack_int8_scaled(x):
         jnp.float32(127.0) / jnp.maximum(amax, jnp.float32(1e-30)),
     )
     inv_n = inv if n == LANE else jnp.concatenate([inv] * (n // LANE), axis=-1)
-    words = None
+    ubs = []
     for b in range(4):
         xb = x[..., b * n : (b + 1) * n]
         xb32 = xb if xb.dtype == jnp.float32 else xb.astype(jnp.float32)
         qb = jnp.clip(jnp.rint(xb32 * inv_n), -127.0, 127.0).astype(jnp.int32)
-        ub = jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF)
-        words = ub if b == 0 else (words | (ub << (8 * b)))
+        ubs.append(jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF))
+    words = (ubs[0] | (ubs[1] << 8)) | ((ubs[2] << 16) | (ubs[3] << 24))
     sc_u32 = jax.lax.bitcast_convert_type(sc, jnp.uint32)
     return jnp.concatenate([words, sc_u32], axis=-1)
 

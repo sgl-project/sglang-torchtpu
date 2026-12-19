@@ -25,6 +25,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     _fold_g,
+    split_rows8,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TS_LOCAL,
@@ -107,8 +108,12 @@ def route_tiled(
         )
     present = count > 0
     split = c.split_rows
-    mult = 2 if split else 1
-    if split:
+    split8 = split_rows8(c)
+    mult = 3 if split8 else (2 if split else 1)
+    if split8:
+        sub = jnp.where(count > split8, 2.0, jnp.where(count > split, 1.0, 0.0))
+        key = 3 * key + sub
+    elif split:
         key = 2 * key + jnp.where(count > split, 1.0, 0.0)
     e_row = jax.lax.broadcasted_iota(i32, (1, Ep), 1).astype(f32)
     cols = jnp.transpose(
@@ -154,7 +159,13 @@ def route_tiled(
     )
     if split:
         rv[4 * NB + 2 : 4 * NB + 3, :] = jnp.sum(
-            jnp.where((pres_c > 0) & (key_c <= 2 * b_lane), 1, 0),
+            jnp.where((pres_c > 0) & (key_c <= mult * b_lane), 1, 0),
+            axis=0,
+            keepdims=True,
+        )
+    if split8:
+        rv[4 * NB + 3 : 4 * NB + 4, :] = jnp.sum(
+            jnp.where((pres_c > 0) & (key_c <= mult * b_lane + 1), 1, 0),
             axis=0,
             keepdims=True,
         )

@@ -44,6 +44,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     compact_buckets,
     expert_units,
     owner_window_rows,
+    split_rows8,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TC,
@@ -544,7 +545,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         return S["route_s"][3 * NBR + hi, lo]
 
     pad_y = S["pad_y"]
-    # only the split expert loop has one group per owner block
+    # only the split expert loop has one group per owner / chip block
     group_end_send = bool(
         c.y_send_group_end
         and vy >= 1
@@ -552,6 +553,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         and not use_pair_y
         and c.split_rows
         and kind == "fp4"
+    )
+    group_end_send_py = bool(
+        c.y_send_group_end and stream_pair_y and c.split_rows and kind == "fp4"
     )
     if vy == 0:
         y_rsem = S["tc_rsems"].at[tc_rmap["y"]]
@@ -662,6 +666,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     # ex_pair: the few-row (or unsplit) loop keeps one compact bucket, so pair arms add
     # little code
     use_pair = c.ex_pair and kind == "fp4" and c.compact_rows > 0
+    split8 = split_rows8(c) if use_pair else 0
     if use_pair and c.split_rows and c.split_rows not in compact_buckets(c):
         raise ValueError(f"ex_pair: split_rows {c.split_rows} is not a compact bucket")
     bd_kc = c.blockdiag_kc
@@ -1123,6 +1128,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 arms[-1] = (None, arms[-1][1])
             if part == "few" and use_pair:
                 arms = [(None, functools.partial(compact, c.split_rows))]
+            elif part == "mid8":
+                arms = [(None, functools.partial(compact, split8))]
             elif part is None and use_pair:
                 # one compact bucket (the largest) before the busy path
                 arms = [a for a in arms if a[0] is None or a[0] >= buckets[-1]]
@@ -1131,7 +1138,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 arms = [a for a in arms if a[0] is not None and a[0] <= c.split_rows]
                 arms[-1] = (None, arms[-1][1])
             elif part == "many":
-                arms = [a for a in arms if a[0] is None or a[0] > c.split_rows]
+                hi_split = split8 or c.split_rows
+                arms = [a for a in arms if a[0] is None or a[0] > hi_split]
             pick_tree(arms, cnt)
         else:
             full()
@@ -1139,7 +1147,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
     def y_progress(i, n_new, carry):
         """Sends the y blocks whose experts all finished (through expert i + n_new - 1)."""
-        if stream_pair_y:
+        if stream_pair_y and not group_end_send_py:
 
             def ready_py(nb):
                 end = rget("blk_end", jnp.minimum(nb, 2))
@@ -1172,6 +1180,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         )
 
     def pair_cap(part):
+        if part == "mid8":
+            return split8
         return c.split_rows if part == "few" else compact_buckets(c)[-1]
 
     def pair_body(i, carry, part, slot=None):
@@ -1225,7 +1235,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     def expert_run(lo, hi, carry, part=None):
         if not use_pair or part == "many":
             return _run_ebody_range(lo, hi, carry, part)
-        if part == "few":
+        if part in ("few", "mid8"):
             return static_pairs(lo, hi, carry, part)
         # unsplit loop: pair two adjacent experts when both fit the compact bucket
         cap = pair_cap(part)
@@ -1286,7 +1296,22 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 lo = jnp.where(g_ == 0, 0, rget("blk_end", jnp.maximum(g_ - 1, 0)))
                 mid, hi = rget("blk_mid", g_), rget("blk_end", g_)
                 carry = expert_run(lo, mid, carry, part="few")
-                carry = expert_run(mid, hi, carry, part="many")
+                if split8:
+                    mid8 = rget("blk_mid8", g_)
+                    carry = expert_run(mid, mid8, carry, part="mid8")
+                    carry = expert_run(mid8, hi, carry, part="many")
+                else:
+                    carry = expert_run(mid, hi, carry, part="many")
+                if group_end_send_py:
+                    # group g_ closes chip block g_ (0..2 remote partner chips; 3 is own chip)
+                    pl.when(g_ < 3)(
+                        lambda: _select(
+                            jnp.bitwise_xor(chip_y, 3 - g_),
+                            [0, 1, 2, 3],
+                            lambda co: yp_cps[co].start(),
+                        )
+                    )
+                    return jnp.minimum(g_ + 1, 3)
                 if not group_end_send:
                     return carry
                 # group g_ closes owner block g_ (the last group is this device's own rows)

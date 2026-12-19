@@ -176,9 +176,36 @@ def route_blocks(c):
     return -(-c.rows * c.top_k // LANE)
 
 
+def split_rows8(c) -> int:
+    """Second routing split threshold (8 rows) on row-tiled steps when ex_pair pairs
+    both <=4 (ex_p4) and 5..8 (ex_p8) compact buckets."""
+    return (
+        8
+        if (
+            c.row_tile
+            and c.split_rows == 4
+            and c.compact_rows >= 8
+            and c.ex_pair
+            and 8 in compact_buckets(c)
+        )
+        else 0
+    )
+
+
 def route_rows(c):
-    """vec_route table rows: uniq, count, offset, perm fields, then n_u, then blk_end (and blk_mid)."""
-    return -(-(4 * route_blocks(c) + 2 + bool(c.split_rows)) // 8) * 8
+    """vec_route table rows: uniq, count, offset, perm fields, then n_u, blk_end (and blk_mid / blk_mid8)."""
+    return (
+        -(
+            -(
+                4 * route_blocks(c)
+                + 2
+                + bool(c.split_rows)
+                + bool(split_rows8(c))
+            )
+            // 8
+        )
+        * 8
+    )
 
 
 def compact_buckets(c):
