@@ -1203,19 +1203,17 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         self.assertEqual((stuck.passed_by, self._outlasting(queue, **limits)), (1, 0))
 
         # A second one: as many as there are short slots. It has outlasted
-        # its slot and takes none of either kind: a turn has the short slot
-        # and the long prompt the long one. With it they are as many in
-        # transfer as both kinds have slots, and the last turn waits.
+        # its slot and takes none of either kind: two turns have the short
+        # slots and the long prompt the long one.
         self._arrive(queue, turns[1], **limits)
         self.assertEqual((stuck.passed_by, self._outlasting(queue, **limits)), (2, 1))
         self._wait_for_slot(queue, [cold, turns[3]])
-        self.assertEqual(run(), ["turn-2", "cold"])
-        self.assertEqual([d.req.rid for d in queue.queue.items()], ["turn-3"])
+        self.assertEqual(run(), ["turn-2", "cold", "turn-3"])
 
         # Its own arrival ends it like any transfer.
         self._arrive(queue, stuck, **limits)
         self.assertEqual(self._outlasting(queue, **limits), 0)
-        self.assertEqual(run(), ["turn-3"])
+        self.assertEqual(len(queue.transfer_queue.queue), 3)
 
     def test_a_transfer_is_passed_only_by_those_that_began_after_it(self):
         first = self._transfer_req("first", 1, 40, 40)
@@ -1274,21 +1272,35 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             self._arrive(queue, later, **limits)
             self.assertEqual(turn.passed_by, passes, later.req.rid)
 
-    def test_transfers_that_outlasted_their_slots_do_not_raise_the_total(self):
-        """Short transfers that turned out long take no slot. The short slots
-        they gave back are still not filled past the sum of both kinds."""
-        turn = self._transfer_req("turn", 1, 12, 10)
+    def test_short_transfers_keep_going_beside_those_that_outlasted_their_slots(self):
+        """The prefill works off a backlog of prompts the decode took for
+        cached. They take no slot, so the turns it can serve beside them are
+        admitted, with every long slot taken as well."""
+        turns = [self._transfer_req(f"turn-{i}", 1 + i, 12, 10) for i in range(3)]
         queue = self._new_slot_queue(
-            [turn],
+            turns,
             [self._in_transfer("x", False)]
             + [self._in_transfer(rid, True, passed_by=2) for rid in "yz"],
         )
         limits = dict(limit=2, long_limit=1)
-        self.assertEqual(self._run_slots(queue, **limits), [])
+        self.assertEqual(self._run_slots(queue, **limits), ["turn-0", "turn-1"])
+        self.assertEqual(self._outlasting(queue, **limits), 2)
 
-        self._arrive(queue, next(iter(queue.transfer_queue.queue.items())), **limits)
+    def test_only_as_many_outlast_their_slots_as_there_are_short_slots(self):
+        """A prefill that serves nothing must not have the decode admit
+        without end: a transfer passed beyond a lane's worth keeps its slot."""
+        turn = self._transfer_req("turn", 1, 12, 10)
+        stuck = [self._in_transfer(rid, True, passed_by=2) for rid in "wxyz"]
+        queue = self._new_slot_queue([turn], stuck)
+        limits = dict(limit=2, long_limit=1)
+        self.assertEqual(self._run_slots(queue, **limits), [])
+        self.assertEqual(self._outlasting(queue, **limits), 2)
+
+        # The earliest are the ones without a slot: one of them arrives and
+        # the next takes its place, which frees a short slot.
+        self._arrive(queue, stuck[0], **limits)
+        self.assertEqual(self._outlasting(queue, **limits), 2)
         self.assertEqual(self._run_slots(queue, **limits), ["turn"])
-        self.assertTrue(turn.short_transfer)
 
     def test_a_long_request_does_not_wait_for_those_that_outlasted_their_slots(self):
         """The long slots are for requests known to be long when admitted. A
@@ -1313,9 +1325,9 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue.scheduler.enable_priority_scheduling = True
         queue.scheduler.schedule_low_priority_values_first = True
 
-        # One turn fills what both kinds may have in transfer; the other waits.
         self.assertEqual(
-            self._run_slots(queue, limit=2, long_limit=1), ["high-cold", "low-0"]
+            self._run_slots(queue, limit=2, long_limit=1),
+            ["high-cold", "low-0", "low-1"],
         )
 
     def test_without_kinds_no_transfer_outlasts_its_slot(self):
@@ -1543,7 +1555,7 @@ class TestTransferSlots(unittest.TestCase):
             slots.take(False)
             self.assertFalse(slots.has_room(False))
 
-    def test_the_sum_of_the_limits_is_a_limit_of_its_own(self):
+    def test_a_transfer_that_outlasted_its_slot_takes_none(self):
         slots = TransferSlots(limit=2, long_limit=1, short_transfer_tokens=16)
         # Two short transfers outlasted their slots, beside a long one.
         slots.count([(False, 0), (True, 2), (True, 5)])
@@ -1551,15 +1563,24 @@ class TestTransferSlots(unittest.TestCase):
             (slots.taken(True), slots.taken(False), slots.outlasting), (0, 1, 2)
         )
         self.assertEqual(slots.in_transfer, 3)
-        self.assertFalse(slots.has_room(True))
-        self.assertTrue(slots.none_left)
+        self.assertTrue(slots.has_room(True))
+        self.assertFalse(slots.has_room(False))
         # They take no long slot either: the long one has gone, and a request
         # of either kind has room.
         slots.count([(True, 2), (True, 5)])
         self.assertTrue(slots.has_room(True))
         self.assertTrue(slots.has_room(False))
+
+    def test_as_many_outlast_their_slots_as_there_are_short_slots(self):
+        slots = TransferSlots(limit=2, long_limit=1, short_transfer_tokens=16)
+        # The first two admitted leave their slots; the third keeps its own.
+        slots.count([(True, 2), (True, 1), (True, 5), (True, 3)])
+        self.assertEqual((slots.taken(True), slots.outlasting), (2, 2))
+        self.assertFalse(slots.has_room(True))
+        self.assertTrue(slots.has_room(False))
         slots.take(False)
         self.assertTrue(slots.none_left)
+        self.assertEqual(slots.in_transfer, 5)
 
     def test_a_short_transfer_passed_by_a_lanes_worth_is_a_long_one(self):
         slots = TransferSlots(limit=3, long_limit=1, short_transfer_tokens=16)

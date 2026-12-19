@@ -46,8 +46,11 @@ class TransferSlots:
     arrive before it. Once as many have as there are short slots it has
     outlasted its slot (`outlasted`): the slot is free again, and it takes
     none of the long ones, which stay with the requests known to be long
-    before they were admitted. More can then be in transfer than either
-    kind has slots, so the sum of both is also a limit of its own.
+    before they were admitted. So the short transfers keep going beside a
+    prefill's backlog of long work, and more is in transfer than both kinds
+    have slots: by as many as there are short slots at most. A transfer
+    passed beyond that keeps its slot, which bounds what the decode holds
+    for a prefill that serves nothing.
 
     With `kinds` off every request is a long transfer and `limit` is one count.
     """
@@ -66,7 +69,7 @@ class TransferSlots:
         if not kinds or long_limit is None or long_limit <= 0:
             long_limit = self.limit
         self._limits = {True: self.limit, False: long_limit}
-        self._most_in_transfer = self.limit + long_limit if kinds else self.limit
+        self._most_outlasted = self.limit
         self._taken = {True: 0, False: 0}
         self._outlasted = 0
 
@@ -91,11 +94,16 @@ class TransferSlots:
     def count(self, in_transfer: Iterable[Tuple[Optional[bool], int]]) -> None:
         """Start from the requests already in transfer, each given as its kind
         (True: short; one that was never classified counts as long) and how
-        many transfers have passed it."""
+        many transfers have passed it, in the order they were admitted: the
+        earliest are the ones that leave their slots."""
         self._taken = {True: 0, False: 0}
         self._outlasted = 0
         for short, passed_by in in_transfer:
-            if self._kind(short) and self.outlasted(passed_by):
+            if (
+                self._kind(short)
+                and self.outlasted(passed_by)
+                and self._outlasted < self._most_outlasted
+            ):
                 self._outlasted += 1
             else:
                 self.take(short)
@@ -104,10 +112,7 @@ class TransferSlots:
         if not self.limited:
             return True
         kind = self._kind(short)
-        return (
-            self._taken[kind] < self._limits[kind]
-            and self.in_transfer < self._most_in_transfer
-        )
+        return self._taken[kind] < self._limits[kind]
 
     def outlasted(self, passed_by: int) -> bool:
         """Whether a transfer taken for a short one has shown itself a long one:
