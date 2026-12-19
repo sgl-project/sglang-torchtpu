@@ -6,6 +6,10 @@ The trainer and this engine are two jobs of one slice: libtpu builds the slice f
 RANK / WORLD_SIZE, while each job's torch.distributed world keeps its own ranks. Needs a torch_tpu
 build with job-local worlds (TORCH_TPU_JOB_DEVICE_IDS), so neither job waits on the other's
 programs, and a libtpu without the 0.0.49 SparseCore regression (0.0.48 works).
+
+The slice may span hosts. Its ranks are host-contiguous blocks of TORCH_TPU_DEVICES_PER_HOST (8)
+devices in the order of TORCH_TPU_SLICEBUILDER_ADDRESSES, so a worker's device on its host is
+`slice rank % devices per host`, which is the slice rank itself on the first host.
 """
 
 import json
@@ -26,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 ENV_VAR = "SGLANG_TPU_SHARED_SLICE"
 BACKEND_NAME = "tpu_shared_slice"
+# torch_tpu's slice-builder layout: one host's devices are consecutive slice ranks
+DEVICES_PER_HOST_ENV_VAR = "TORCH_TPU_DEVICES_PER_HOST"
+DEFAULT_DEVICES_PER_HOST = 8
 TRANSFER_ALIGN_BYTES = 4096
 _TIMEOUT = timedelta(minutes=30)
 
@@ -53,11 +60,32 @@ def spec() -> Optional[SharedSlice]:
     return SharedSlice(int(offset), int(size), host, int(port))
 
 
+def devices_per_host() -> int:
+    return int(os.environ.get(DEVICES_PER_HOST_ENV_VAR) or DEFAULT_DEVICES_PER_HOST)
+
+
+def local_world_size(world_size: int) -> int:
+    """LOCAL_WORLD_SIZE of a world of `world_size` host-contiguous ranks: all of them on one host,
+    one host's devices when the world spans hosts (what dp_replicas sets in both cases)."""
+    return min(world_size, devices_per_host())
+
+
 def enter_slice_env(shared: SharedSlice) -> JobRank:
     """Swap the worker's job RANK / WORLD_SIZE for the slice-wide ones libtpu reads at startup."""
     job = JobRank(int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]))
-    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(shared.rank_offset + job.rank)
-    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(shared.size)
+    # a rank past the slice would wait in the slice builder for a peer that never comes
+    if shared.rank_offset < 0 or shared.rank_offset + job.size > shared.size:
+        raise ValueError(
+            f"{ENV_VAR}: an engine of {job.size} ranks at slice rank offset {shared.rank_offset} "
+            f"does not fit in a slice of {shared.size} ranks"
+        )
+    slice_rank = shared.rank_offset + job.rank
+    os.environ["RANK"] = str(slice_rank)
+    # torch_tpu pins the device to LOCAL_RANK; on a further host the slice rank carries that
+    # host's offset, which the host's device numbering does not
+    os.environ["LOCAL_RANK"] = str(slice_rank % devices_per_host())
+    os.environ["WORLD_SIZE"] = str(shared.size)
+    os.environ["LOCAL_WORLD_SIZE"] = str(local_world_size(shared.size))
     return job
 
 
@@ -168,8 +196,12 @@ def join(shared: SharedSlice, job: JobRank) -> None:
         PrefixStore(BACKEND_NAME, store), slice_rank, shared.size, _TIMEOUT
     )
     _state.store, _state.slice_rank = store, slice_rank
-    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(job.rank)
-    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(job.size)
+    os.environ["RANK"] = str(job.rank)
+    # the job's rank within its host, as monkey_patch_torch_tpu_env set it: the device is pinned
+    # by now, and the per-host leader checks (LOCAL_RANK == 0) read this value
+    os.environ["LOCAL_RANK"] = str(job.rank % devices_per_host())
+    os.environ["WORLD_SIZE"] = str(job.size)
+    os.environ["LOCAL_WORLD_SIZE"] = str(local_world_size(job.size))
     logger.info(
         "Joined the shared TPU slice as rank %d of %d (job devices %s)",
         slice_rank,
