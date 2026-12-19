@@ -442,10 +442,24 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
                 and self.swa_chunk_pages > 0
                 and self.attn_pipe
                 and self.attn_opt in (3, 4, 5)
-                and self.q_heads * self.rows_per_req <= 64
+                and (
+                    self.q_heads * self.rows_per_req <= 64
+                    or (
+                        self.attn_head_fp8 >= 1
+                        and self.kv_sal_fp8
+                        and self.sal_fp8_dot >= 2
+                        and self.attn_exp2
+                        and self.kv_heads == 2
+                        and self.head_dim == 64
+                        and self.rows_per_req * self.g <= 64
+                        and self.chunk_pages * self.page_size == 1024
+                    )
+                )
                 and self.attn_streams % 2 == 0
                 and bool(self.global_layers)
-            ), "attn_tail needs the stack2 pipelined_opt global-layer loop"
+            ), (
+                "attn_tail needs the stack2 or joint-head pipelined_opt global-layer loop"
+            )
         if self.ex_pair and "fp4" in self.expert_kinds and self.compact_rows > 0:
             assert not self.split_rows or self.split_rows in compact_buckets(self), (
                 f"ex_pair: split_rows {self.split_rows} is not a compact bucket"
