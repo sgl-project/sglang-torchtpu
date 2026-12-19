@@ -568,7 +568,7 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     if c.fold_f or c.fold_o:
         items += [
             *(
-                [("fold_v", vmem((tp, 1, Hl), f32))]
+                [("fold_v", vmem((tp, 2, Hl), f32))]
                 if _alias_trim_small_scratch(c)
                 else [("fold_v", vmem((8, H), f32))]
             ),
