@@ -538,8 +538,18 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
     if swa_pre:
         sbase = (j * W) % KR_g
 
+    kr_pow2_g = bool(is_global is True and (KR_g & (KR_g - 1)) == 0)
+    kr_mask_g = KR_g - 1
+
+    def g_slot(idx):
+        if kr_pow2_g:
+            if isinstance(idx, int):
+                return idx & kr_mask_g
+            return jnp.bitwise_and(idx, kr_mask_g)
+        return idx % KR_g
+
     def ring_slot(i):
-        return (i + sbase) % KR_g if swa_pre else i % KR_g
+        return (i + sbase) % KR_g if swa_pre else g_slot(i)
 
     p_lo, first_ch, n_ch = req_geom(geo, j)
     qrows = rows_at(S["qn_s"], r0, q)  # [q, q_dim]
@@ -829,9 +839,103 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 ],
             ), k_full
 
-        use_p_fp8 = _use_attn_p_fp8(c)
         M_p = hkv * qg
         M_p_fp8 = -(-M_p // 32) * 32
+        w2_rows_all = (c.expert_depth + 1) * (c.inter_local // FP4_PACK)
+        base_shift_fp8_ok = bool(
+            is_global is True
+            and c.kv_sal
+            and c.kv_sal_fp8
+            and c.sal_fp8_dot >= 2
+            and c.attn_exp2
+            and c.attn_pipe
+            and c.attn_tail
+            and c.attn_opt in (3, 4, 5)
+            and cpt_g == 1024
+            and He >= 30 * LANE
+        )
+        # Borrow ysend ([R, top_k, yw] u32 = 4 * top_k * R fp8 rows) for all NS = 8
+        # global-attention P streams in float8 when ysend lives in VMEM and fits NS
+        # streams, and w2 holds rows [0:M_p] f32 + [2*M_p:4*M_p] bf16 prologue staging.
+        alias_ysend_fp8_p = bool(
+            base_shift_fp8_ok
+            and (c.row_tile == 0 or c.tiled_vmem_y >= 1)
+            and "ysend" in S
+            and (4 * c.top_k * R // M_p_fp8) >= NS
+            and cpt_g <= yw
+            and w2_rows_all >= 2 * M_p
+        )
+        # Small-batch fallback (e.g. b=1 where ysend holds < NS streams): place all NS = 8
+        # single-buffered FP8 P streams in idle S["w2"] rows past [0 : 2*M_p] f32.
+        w2_p_cols = He // cpt_g if cpt_g > 0 else 0
+        w2_p_row_blocks = -(-NS // w2_p_cols) if w2_p_cols > 0 else 0
+        w2_p_f32_rows = (w2_p_row_blocks * M_p_fp8) // 4
+        alias_w2_fp8_p = bool(
+            not alias_ysend_fp8_p
+            and base_shift_fp8_ok
+            and w2_p_cols >= 1
+            and He % cpt_g == 0
+            and M_p_fp8 % 32 == 0
+            and (8 * M_p) % 32 == 0
+            and w2_rows_all >= 2 * M_p + w2_p_f32_rows
+        )
+        alias_fp8_p = alias_ysend_fp8_p or alias_w2_fp8_p
+        p_fp8_dt = jnp.float8_e4m3fn
+        p_clamp_bf = jnp.bfloat16(8.75)
+        use_p_fp8 = _use_attn_p_fp8(c) or alias_fp8_p
+        n_alias_p_eff = NS if alias_fp8_p else n_alias_p
+
+        def _prologue_fp8_scale(m_col):
+            """Synthesize exact integer score shift and power-of-two unscale without EUP.
+
+            Keeping ``neg_sh`` an integer and ``sc_ref`` an exact IEEE-754 power of two
+            avoids both ``bfloat16`` mantissa rounding in ``s_bf + neg_sh`` and ``vexp2``
+            approximation error in ``sc_ref``. With ``float8_e4m3fn`` and ``shift_i = 0``
+            for ``n_ch > NS``, the prologue max maps to ``1.0``, leaving ``8.75`` octaves
+            (``430x``) of upward spike headroom (clamped below ``448``) and ``9`` octaves
+            downward while keeping 3 mantissa bits. When ``n_ch <= NS`` the prologue sees
+            all chunks, so ``shift_i = 6`` centers weights near ``64.0`` with zero risk of
+            post-prologue overflow.
+
+            Args:
+                m_col: ``[M, 1]`` float32 row-wise score maximum across prologue chunks.
+
+            Returns:
+                Tuple ``(neg_sh, sc_ref)`` of ``[M, 1]`` float32 tensors satisfying
+                ``2^(s + neg_sh) * sc_ref == 2^s`` exactly.
+            """
+            mf = jnp.ceil(jnp.maximum(m_col, jnp.float32(-100.0)))
+            mi = mf.astype(jnp.int32)
+            shift_i = jnp.where(n_ch <= NS, jnp.int32(6), jnp.int32(0))
+            sc_ref = jax.lax.bitcast_convert_type(
+                (mi + (jnp.int32(127) - shift_i)) << jnp.int32(23),
+                jnp.float32,
+            )
+            return shift_i.astype(jnp.float32) - mf, sc_ref
+
+        def _lane_max_tree(x):
+            n_ln = x.shape[1] // LANE
+            tiles = [x[:, lt * LANE : (lt + 1) * LANE] for lt in range(n_ln)]
+            while len(tiles) > 1:
+                tiles = [
+                    jnp.maximum(tiles[2 * u_i], tiles[2 * u_i + 1])
+                    if 2 * u_i + 1 < len(tiles)
+                    else tiles[2 * u_i]
+                    for u_i in range((len(tiles) + 1) // 2)
+                ]
+            return tiles[0]
+
+        def _lane_sum_tree(x):
+            n_ln = x.shape[1] // LANE
+            tiles = [x[:, lt * LANE : (lt + 1) * LANE] for lt in range(n_ln)]
+            while len(tiles) > 1:
+                tiles = [
+                    tiles[2 * u_i] + tiles[2 * u_i + 1]
+                    if 2 * u_i + 1 < len(tiles)
+                    else tiles[2 * u_i]
+                    for u_i in range((len(tiles) + 1) // 2)
+                ]
+            return tiles[0]
 
         def psc_get(par, t):
             v = S["attn_psc"][par, t]
@@ -846,103 +950,149 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 )
             S["attn_psc"][par, t] = v
 
-        def p_get(par, t):
+        def p_get(par, t, l0=0, nl=None):
+            """Load probability slice ``[M_p, nl]`` for stream ``t`` at token offset ``l0``.
+
+            Args:
+                par: Buffer parity index (``0`` for single-buffered pipelines, ``0`` or ``1``).
+                t: Stream slot index in ``[0, NS)``.
+                l0: Starting token column within the chunk (multiple of ``LANE`` = 128).
+                nl: Number of token columns to load (defaults to ``cpt_g``).
+            """
+            nl_e = cpt_g if nl is None else nl
+            static_pt = isinstance(par, int) and isinstance(t, int)
             if use_p_fp8:
-                if t >= n_alias_p:
-                    raw_p = S["attn_p"][par, t - n_alias_p]
-                else:
-                    ys_fp8 = (
-                        S["ysend"]
-                        .bitcast(jnp.float8_e4m3fn)
-                        .reshape(R * 4 * c.top_k, yw)
+                if alias_w2_fp8_p:
+                    w2_fp8 = S["w2"].bitcast(p_fp8_dt).reshape(w2_rows_all * 4, He)
+                    r_p = (
+                        8 * M_p + (t // w2_p_cols) * M_p_fp8
+                        if isinstance(t, int)
+                        else pl.multiple_of(8 * M_p + (t // w2_p_cols) * M_p_fp8, 32)
                     )
+                    c0 = (
+                        (t % w2_p_cols) * cpt_g + l0
+                        if isinstance(t, int)
+                        else pl.multiple_of((t % w2_p_cols) * cpt_g + l0, LANE)
+                    )
+                    raw_p = w2_fp8[pl.ds(r_p, M_p_fp8), pl.ds(c0, nl_e)]
+                elif n_alias_p_eff < NS and t >= n_alias_p_eff:
+                    raw_p = S["attn_p"][par, t - n_alias_p_eff, :, pl.ds(l0, nl_e)]
+                else:
+                    ys_fp8 = S["ysend"].bitcast(p_fp8_dt).reshape(R * 4 * c.top_k, yw)
                     if 2 * cpt_g <= yw:
                         c0 = (
-                            par * cpt_g
+                            par * cpt_g + l0
                             if isinstance(par, int)
-                            else pl.multiple_of(par * cpt_g, LANE)
+                            else pl.multiple_of(par * cpt_g + l0, LANE)
                         )
-                        raw_p = ys_fp8[pl.ds(t * M_p_fp8, M_p_fp8), pl.ds(c0, cpt_g)]
+                        r_p = (
+                            t * M_p_fp8
+                            if isinstance(t, int)
+                            else pl.multiple_of(t * M_p_fp8, 32)
+                        )
+                        raw_p = ys_fp8[pl.ds(r_p, M_p_fp8), pl.ds(c0, nl_e)]
                     else:
                         r_p = (
-                            (par * n_alias_p + t) * M_p_fp8
-                            if isinstance(par, int)
-                            else pl.multiple_of((par * n_alias_p + t) * M_p_fp8, 32)
+                            (par * n_alias_p_eff + t) * M_p_fp8
+                            if static_pt
+                            else pl.multiple_of((par * n_alias_p_eff + t) * M_p_fp8, 32)
                         )
-                        raw_p = ys_fp8[pl.ds(r_p, M_p_fp8), pl.ds(0, cpt_g)]
+                        raw_p = ys_fp8[pl.ds(r_p, M_p_fp8), pl.ds(l0, nl_e)]
                 return raw_p[:M_p] if M_p_fp8 > M_p else raw_p
-            if t >= n_alias_p:
-                return S["attn_p"][par, t - n_alias_p]
+            if n_alias_p_eff < NS and t >= n_alias_p_eff:
+                return S["attn_p"][par, t - n_alias_p_eff, :, pl.ds(l0, nl_e)]
             if 2 * cpt_g <= yw:
                 c0 = (
-                    par * cpt_g
+                    par * cpt_g + l0
                     if isinstance(par, int)
-                    else pl.multiple_of(par * cpt_g, LANE)
+                    else pl.multiple_of(par * cpt_g + l0, LANE)
                 )
+                r_q = t * q if isinstance(t, int) else pl.multiple_of(t * q, q)
                 return (
                     S["ysend"]
-                    .bitcast(jnp.bfloat16)[pl.ds(t * q, q), :, pl.ds(c0, cpt_g)]
-                    .reshape(hkv * qg, cpt_g)
+                    .bitcast(jnp.bfloat16)[pl.ds(r_q, q), :, pl.ds(c0, nl_e)]
+                    .reshape(hkv * qg, nl_e)
                 )
             ys_bf16 = S["ysend"].bitcast(jnp.bfloat16).reshape(R * 2 * c.top_k, yw)
             r_p = (
-                (par * n_alias_p + t) * M_p
-                if isinstance(par, int)
-                else pl.multiple_of((par * n_alias_p + t) * M_p, 8)
+                (par * n_alias_p_eff + t) * M_p
+                if static_pt
+                else pl.multiple_of((par * n_alias_p_eff + t) * M_p, 8)
             )
-            return ys_bf16[pl.ds(r_p, M_p), pl.ds(0, cpt_g)]
+            return ys_bf16[pl.ds(r_p, M_p), pl.ds(l0, nl_e)]
 
-        def p_put(par, t, pb):
+        def p_put(par, t, pb, l0=0):
+            """Store probability slice ``pb`` (``[M_p, nl]``) for stream ``t`` at offset ``l0``."""
+            nl_e = pb.shape[1]
+            static_pt = isinstance(par, int) and isinstance(t, int)
             if use_p_fp8:
                 pb_pad = (
                     jnp.concatenate(
-                        [pb, jnp.zeros((M_p_fp8 - M_p, cpt_g), pb.dtype)],
+                        [pb, jnp.zeros((M_p_fp8 - M_p, nl_e), pb.dtype)],
                         axis=0,
                     )
                     if M_p_fp8 > M_p
                     else pb
                 )
-                if t >= n_alias_p:
-                    S["attn_p"][par, t - n_alias_p] = pb_pad
+                if alias_w2_fp8_p:
+                    w2_fp8 = S["w2"].bitcast(p_fp8_dt).reshape(w2_rows_all * 4, He)
+                    r_p = (
+                        8 * M_p + (t // w2_p_cols) * M_p_fp8
+                        if isinstance(t, int)
+                        else pl.multiple_of(8 * M_p + (t // w2_p_cols) * M_p_fp8, 32)
+                    )
+                    c0 = (
+                        (t % w2_p_cols) * cpt_g + l0
+                        if isinstance(t, int)
+                        else pl.multiple_of((t % w2_p_cols) * cpt_g + l0, LANE)
+                    )
+                    w2_fp8[pl.ds(r_p, M_p_fp8), pl.ds(c0, nl_e)] = pb_pad
                     return
-                ys_fp8 = (
-                    S["ysend"].bitcast(jnp.float8_e4m3fn).reshape(R * 4 * c.top_k, yw)
-                )
+                if n_alias_p_eff < NS and t >= n_alias_p_eff:
+                    S["attn_p"][par, t - n_alias_p_eff, :, pl.ds(l0, nl_e)] = pb_pad
+                    return
+                ys_fp8 = S["ysend"].bitcast(p_fp8_dt).reshape(R * 4 * c.top_k, yw)
                 if 2 * cpt_g <= yw:
                     c0 = (
-                        par * cpt_g
+                        par * cpt_g + l0
                         if isinstance(par, int)
-                        else pl.multiple_of(par * cpt_g, LANE)
+                        else pl.multiple_of(par * cpt_g + l0, LANE)
                     )
-                    ys_fp8[pl.ds(t * M_p_fp8, M_p_fp8), pl.ds(c0, cpt_g)] = pb_pad
+                    r_p = (
+                        t * M_p_fp8
+                        if isinstance(t, int)
+                        else pl.multiple_of(t * M_p_fp8, 32)
+                    )
+                    ys_fp8[pl.ds(r_p, M_p_fp8), pl.ds(c0, nl_e)] = pb_pad
                 else:
                     r_p = (
-                        (par * n_alias_p + t) * M_p_fp8
-                        if isinstance(par, int)
-                        else pl.multiple_of((par * n_alias_p + t) * M_p_fp8, 32)
+                        (par * n_alias_p_eff + t) * M_p_fp8
+                        if static_pt
+                        else pl.multiple_of((par * n_alias_p_eff + t) * M_p_fp8, 32)
                     )
-                    ys_fp8[pl.ds(r_p, M_p_fp8), pl.ds(0, cpt_g)] = pb_pad
+                    ys_fp8[pl.ds(r_p, M_p_fp8), pl.ds(l0, nl_e)] = pb_pad
                 return
-            if t >= n_alias_p:
-                S["attn_p"][par, t - n_alias_p] = pb
+            if n_alias_p_eff < NS and t >= n_alias_p_eff:
+                S["attn_p"][par, t - n_alias_p_eff, :, pl.ds(l0, nl_e)] = pb
                 return
             if 2 * cpt_g <= yw:
                 c0 = (
-                    par * cpt_g
+                    par * cpt_g + l0
                     if isinstance(par, int)
-                    else pl.multiple_of(par * cpt_g, LANE)
+                    else pl.multiple_of(par * cpt_g + l0, LANE)
                 )
-                S["ysend"].bitcast(jnp.bfloat16)[
-                    pl.ds(t * q, q), :, pl.ds(c0, cpt_g)
-                ] = pb.reshape(q, 2 * c.top_k, cpt_g)
+                r_q = t * q if isinstance(t, int) else pl.multiple_of(t * q, q)
+                S["ysend"].bitcast(jnp.bfloat16)[pl.ds(r_q, q), :, pl.ds(c0, nl_e)] = (
+                    pb.reshape(q, 2 * c.top_k, nl_e)
+                )
                 return
             ys_bf16 = S["ysend"].bitcast(jnp.bfloat16).reshape(R * 2 * c.top_k, yw)
             r_p = (
-                (par * n_alias_p + t) * M_p
-                if isinstance(par, int)
-                else pl.multiple_of((par * n_alias_p + t) * M_p, 8)
+                (par * n_alias_p_eff + t) * M_p
+                if static_pt
+                else pl.multiple_of((par * n_alias_p_eff + t) * M_p, 8)
             )
-            ys_bf16[pl.ds(r_p, M_p), pl.ds(0, cpt_g)] = pb
+            ys_bf16[pl.ds(r_p, M_p), pl.ds(l0, nl_e)] = pb
 
         def qk_exp(i, lsum):
             """Probabilities (bf16) of clean chunk i and the lane partials of their row sums."""
@@ -960,12 +1110,45 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             with _scope("pv"):
                 return pv(pb, vk, c.kv_sal)
 
-        def refill_global(v0, count=NS):
-            """Chunks [v0, v0 + count) that exist into their ring slots: one walk over the global
+        def refill_global(v0, count=NS, aligned_ns=False):
+            """Refill chunks ``[v0, v0 + count)`` that lie within ``n_ch`` into their ring slots.
 
-            layers' pools, its leaf a small loop.
+            Args:
+                v0: Starting chunk offset within request ``j``.
+                count: Maximum number of chunks to issue in this refill window.
+                aligned_ns: True when ``v0`` is a multiple of ``count`` so ``s0 + u`` cannot
+                    wrap across ``KR_g`` when ``KR_g % count == 0``.
             """
             n = jnp.clip(n_ch - v0, 0, count)
+            if kr_pow2_g:
+                j_ent_base = j * c.pages_per_seq
+                pg_base = (first_ch + v0) * geo.cp
+                max_pg = c.pages_per_seq - 1
+                max_ent = c.n_pages_entries - 1
+                no_wrap = aligned_ns and (KR_g % count == 0)
+                s0_ref = g_slot(v0) if no_wrap else None
+
+                def leaf(ref):
+                    def one(u, carry):
+                        slot = (s0_ref + u) if no_wrap else g_slot(v0 + u)
+                        pg_u = pg_base + u * geo.cp
+                        for pi in range(geo.cp):
+                            ent = jnp.minimum(
+                                j_ent_base + jnp.minimum(pg_u + pi, max_pg),
+                                max_ent,
+                            )
+                            start_page(ref, pf_ref[ent], geo, slot, pi)
+                        return carry
+
+                    jax.lax.fori_loop(0, n, one, 0)
+
+                with _scope("kv_refill"):
+
+                    @pl.when(n > 0)
+                    def _():
+                        _dispatch(l, KV, leaf, only=gls)
+
+                return
 
             def leaf(ref):
                 def one(u, carry):
@@ -990,9 +1173,9 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 def _():
                     _dispatch(l, KV, leaf, only=gls)
 
-        def refill_slot(ref, v):
-            """Chunk v (known < n_ch) into ring slot v % KR_g, straight-line."""
-            slot = v % KR_g
+        def refill_slot(ref, v, slot_override=None):
+            """Chunk ``v`` (known ``< n_ch``) into ring slot ``v % KR_g``, straight-line."""
+            slot = g_slot(v) if slot_override is None else slot_override
             ci = first_ch + v
             for pi in range(geo.cp):
                 pg_no = ci * geo.cp + pi
@@ -1064,14 +1247,60 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
 
             def live_slot(i):
                 # chunks past the request's last read its slot, masked: never a stale slot
-                return jnp.minimum(i, n_ch - 1) % KR_g
+                return g_slot(jnp.minimum(i, n_ch - 1))
 
             def col_mask(s_, i):
                 return jnp.where(col[:, :cpt_g] + i * cpt_g < p_lo, s_, NEG)
 
-            def qk_pair(i_a, i_b, ls0, ls1, masked=False):
-                ka = chunk_k(live_slot(i_a) if masked else i_a % KR_g)
-                kb_ = chunk_k(live_slot(i_b) if masked else i_b % KR_g)
+            def col_mask_slice(s_, i, l0, nl):
+                return jnp.where(col[:, l0 : l0 + nl] + i * cpt_g < p_lo, s_, NEG)
+
+            use_fast_global = bool(
+                is_global is True
+                and c.kv_sal
+                and c.sal_kv_split
+                and c.attn_exp2
+                and cpt_g == 1024
+            )
+            use_shift_fp8 = bool(use_fast_global and alias_fp8_p)
+            ring_cursor_ok = bool(kr_pow2_g and (KR_g % NS == 0))
+            w2_f32_all = S["w2"].bitcast(jnp.float32).reshape(w2_rows_all, He)
+            w2_bf16_all = S["w2"].bitcast(jnp.bfloat16).reshape(w2_rows_all * 2, He)
+
+            def sal_k_slice(slot, l0, nl):
+                w_hd = hd // c.sal_pack
+                fp8_k = c.kv_sal_fp8 and c.sal_fp8_dot >= 1
+                with _scope("kv_unpack"):
+                    parts = []
+                    for h in range(hkv):
+                        xh = pltpu.bitcast(
+                            ring_load(geo, slot, 2 * h * w_hd, w_hd, l0, nl),
+                            c.kv_dtype,
+                        )
+                        parts.append(xh if fp8_k else xh.astype(jnp.bfloat16))
+                    return jnp.concatenate(parts, axis=0)
+
+            def psc_w2_put(col_idx, sc_col):
+                w2_f32_all[pl.ds(0, M), pl.ds(col_idx * LANE, LANE)] = jnp.broadcast_to(
+                    sc_col, (M, LANE)
+                )
+
+            def psc_w2_get(col_idx):
+                return w2_f32_all[pl.ds(0, M), pl.ds(col_idx * LANE, LANE)]
+
+            def qk_pair(i_a, i_b, ls0, ls1, masked=False, s_base_pair=None):
+                slot_a = (
+                    s_base_pair
+                    if s_base_pair is not None
+                    else (live_slot(i_a) if masked else g_slot(i_a))
+                )
+                slot_b = (
+                    (s_base_pair + 1)
+                    if s_base_pair is not None
+                    else (live_slot(i_b) if masked else g_slot(i_b))
+                )
+                ka = chunk_k(slot_a)
+                kb_ = chunk_k(slot_b)
                 k_cat = jnp.concatenate([ka, kb_], axis=0)
                 with _scope("qk"):
                     sb = jax.lax.dot_general(
@@ -1126,9 +1355,19 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     ls1,
                 )
 
-            def pv_pair(i_a, i_b, pa_b, pb_b, masked=False):
-                va = chunk_v(live_slot(i_a) if masked else i_a % KR_g)
-                vb_ = chunk_v(live_slot(i_b) if masked else i_b % KR_g)
+            def pv_pair(i_a, i_b, pa_b, pb_b, masked=False, s_base_pair=None):
+                slot_a = (
+                    s_base_pair
+                    if s_base_pair is not None
+                    else (live_slot(i_a) if masked else g_slot(i_a))
+                )
+                slot_b = (
+                    (s_base_pair + 1)
+                    if s_base_pair is not None
+                    else (live_slot(i_b) if masked else g_slot(i_b))
+                )
+                va = chunk_v(slot_a)
+                vb_ = chunk_v(slot_b)
                 p_cat = jnp.concatenate([pa_b, pb_b], axis=1)
                 v_cat = jnp.concatenate([va, vb_], axis=1)
                 with _scope("pv"):
@@ -1142,29 +1381,43 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             zl = jnp.zeros((M, LANE), jnp.float32)
             za = jnp.zeros((M, c.attn_width), jnp.float32)
 
-            def wait_range(base, count, masked=False):
+            def wait_range(base, count, masked=False, s_base=None):
                 with _scope("kv_wait"):
                     for s_t in range(count):
                         if masked:
                             pl.when(base + s_t < n_ch)(
-                                functools.partial(wait_chunk, geo, (base + s_t) % KR_g)
+                                functools.partial(wait_chunk, geo, g_slot(base + s_t))
                             )
+                        elif s_base is not None:
+                            wait_chunk(geo, s_base + s_t)
                         else:
-                            wait_chunk(geo, (base + s_t) % KR_g)
+                            wait_chunk(geo, g_slot(base + s_t))
 
             if can_w2_h:
-                # Joint-head [M, 128] @ [128, 1024] FP8 QK + BF16 PV backed by idle w2
-                # scratch for (ac0, ac1, ls0, ls1): fills full 128-wide MXU tiles on both
-                # QK and PV without per-head N=64 lane rotations or masked K=64 dots, and
-                # uses single-buffered P (par = 0) interleaved with PV -> QK -> refill.
-                w2_rows = (c.expert_depth + 1) * (c.inter_local // FP4_PACK)
-                w2_f32 = S["w2"].bitcast(jnp.float32).reshape(w2_rows, He)
+                # Joint-head [M, 128] @ [128, 1024] FP8 QK + FP8/BF16 PV backed by idle w2
+                # scratch: rows [0:M] cols 0..3 hold (ac0, ac1, ls0, ls1), cols 4..5 hold
+                # (neg_sh, sc_ref), col 28 holds broadcast q_sc, and bf16 rows [2*M:4*M]
+                # stage the 8-chunk prologue scores during Pass 1 without VRF spills.
+                w2_f32 = w2_f32_all
+                qsc_in_w2 = bool(
+                    use_fast_global and use_fp8_q and not isinstance(q_sc, (int, float))
+                )
+                if qsc_in_w2:
+                    w2_f32[pl.ds(0, M), pl.ds(28 * LANE, LANE)] = jnp.broadcast_to(
+                        q_sc, (M, LANE)
+                    )
 
-                def pv_joint(i, t, refill=None, masked=False):
-                    slot = live_slot(i) if masked else i % KR_g
+                def pv_joint(i, t, refill=None, masked=False, slot_override=None):
+                    slot = (
+                        slot_override
+                        if slot_override is not None
+                        else (live_slot(i) if masked else g_slot(i))
+                    )
                     a_idx = t % 2
                     pb = p_get(0, t)
                     vk = chunk_v(slot)
+                    if refill is not None:
+                        refill()
                     with _scope("pv"):
                         dpv = jax.lax.dot_general(
                             pb,
@@ -1172,14 +1425,113 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                             (((1,), (1,)), ((), ())),
                             preferred_element_type=jnp.float32,
                         )
-                    if refill is not None:
-                        refill()
                     acc_cur = w2_f32[pl.ds(0, M), pl.ds(a_idx * LANE, LANE)]
                     w2_f32[pl.ds(0, M), pl.ds(a_idx * LANE, LANE)] = acc_cur + dpv
 
-                def qk_joint(i, t, masked=False):
-                    slot = live_slot(i) if masked else i % KR_g
+                def qk_joint(i, t, masked=False, slot_override=None):
+                    slot = (
+                        slot_override
+                        if slot_override is not None
+                        else (live_slot(i) if masked else g_slot(i))
+                    )
                     l_idx = 2 + (t % 2)
+                    if use_shift_fp8:
+                        # Stream 2x512 sub-tiles ([128, 512] bf16 = 32 vregs, within 64-entry VRF)
+                        # using the prologue's per-row shift, bf16 vexp2 (0.5x EUP), and FP8 P.
+                        neg_sh_bf = psc_w2_get(4).astype(jnp.bfloat16)
+                        ls_b = None
+                        for sub_h in range(2):
+                            l0_s = sub_h * 512
+                            k_sub = sal_k_slice(slot, l0_s, 512)
+                            with _scope("qk"):
+                                s_raw = jax.lax.dot_general(
+                                    q_lhs,
+                                    k_sub,
+                                    (((1,), (0,)), ((), ())),
+                                    preferred_element_type=jnp.float32,
+                                )
+                                if qsc_in_w2:
+                                    qsc_b = w2_f32[pl.ds(0, M), pl.ds(28 * LANE, LANE)]
+                                    s_raw = jnp.concatenate(
+                                        [
+                                            s_raw[:, c_i * LANE : (c_i + 1) * LANE]
+                                            * qsc_b
+                                            for c_i in range(4)
+                                        ],
+                                        axis=1,
+                                    )
+                                elif use_fp8_q or q_sc != 1.0:
+                                    s_raw = s_raw * q_sc
+                                if masked:
+                                    s_raw = col_mask_slice(s_raw, i, l0_s, 512)
+                            with _scope("softmax"):
+                                s_bf = s_raw.astype(jnp.bfloat16)
+                                e_bf = jnp.concatenate(
+                                    [
+                                        jnp.minimum(
+                                            s_bf[:, c_i * LANE : (c_i + 1) * LANE]
+                                            + neg_sh_bf,
+                                            p_clamp_bf,
+                                        )
+                                        for c_i in range(4)
+                                    ],
+                                    axis=1,
+                                )
+                                pe_b = jnp.exp2(e_bf)
+                                p_put(0, t, pe_b.astype(p_fp8_dt), l0=l0_s)
+                                part_b = _lane_sum_tree(pe_b)
+                                ls_b = part_b if ls_b is None else (ls_b + part_b)
+                        ls_cur = w2_f32[pl.ds(0, M), pl.ds(l_idx * LANE, LANE)]
+                        w2_f32[pl.ds(0, M), pl.ds(l_idx * LANE, LANE)] = (
+                            ls_cur + ls_b.astype(jnp.float32)
+                        )
+                        return
+                    if use_fast_global:
+                        # Small-batch fallback (when ysend cannot fit NS FP8 streams): 4x256
+                        # sub-tiles keep f32 scores at 32 vregs (zero spills) with BF16 P.
+                        ls_chunk = None
+                        for sub_h in range(4):
+                            l0_s = sub_h * 256
+                            k_sub = sal_k_slice(slot, l0_s, 256)
+                            with _scope("qk"):
+                                s_raw = jax.lax.dot_general(
+                                    q_lhs,
+                                    k_sub,
+                                    (((1,), (0,)), ((), ())),
+                                    preferred_element_type=jnp.float32,
+                                )
+                                if qsc_in_w2:
+                                    qsc_b = w2_f32[pl.ds(0, M), pl.ds(28 * LANE, LANE)]
+                                    s_lo = s_raw[:, :LANE] * qsc_b
+                                    s_hi = s_raw[:, LANE:] * qsc_b
+                                elif use_fp8_q or q_sc != 1.0:
+                                    s_lo = s_raw[:, :LANE] * q_sc
+                                    s_hi = s_raw[:, LANE:] * q_sc
+                                else:
+                                    s_lo, s_hi = s_raw[:, :LANE], s_raw[:, LANE:]
+                                if masked:
+                                    s_lo = col_mask_slice(s_lo, i, l0_s, LANE)
+                                    s_hi = col_mask_slice(s_hi, i, l0_s + LANE, LANE)
+                            with _scope("softmax"):
+                                pe_lo = jnp.exp2(s_lo)
+                                pe_hi = jnp.exp2(s_hi)
+                                ls_sub = pe_lo + pe_hi
+                                pb_sub = jnp.concatenate(
+                                    [
+                                        pe_lo.astype(jnp.bfloat16),
+                                        pe_hi.astype(jnp.bfloat16),
+                                    ],
+                                    axis=1,
+                                )
+                            p_put(0, t, pb_sub, l0=l0_s)
+                            ls_chunk = (
+                                ls_sub if ls_chunk is None else (ls_chunk + ls_sub)
+                            )
+                        ls_cur = w2_f32[pl.ds(0, M), pl.ds(l_idx * LANE, LANE)]
+                        w2_f32[pl.ds(0, M), pl.ds(l_idx * LANE, LANE)] = (
+                            ls_cur + ls_chunk
+                        )
+                        return
                     kk = chunk_k(slot)
                     with _scope("qk"):
                         s_ = jax.lax.dot_general(
@@ -1215,13 +1567,96 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
 
                 # When n_it >= 2, n_ch >= NS + 1, so every token in prologue chunks
                 # [0, NS) lies strictly before p_lo: skip col_mask to avoid spilling
-                # mask vectors across the unrolled 8-chunk prologue.
-                if tail:
+                # mask vectors across the prologue.
+                if use_shift_fp8:
+
+                    def _run_pro_j_fp8(masked_pro: bool):
+                        # Unrolled 8-chunk prologue keeps all 16 sub-tile QK dots in one
+                        # scheduling region so Mosaic hides the 204-cycle MXU latency.
+                        wait_range(
+                            0,
+                            NS,
+                            masked=masked_pro,
+                            s_base=(0 if (ring_cursor_ok and not masked_pro) else None),
+                        )
+                        m_all = None
+                        for t in range(NS):
+                            slot_p = (
+                                t
+                                if (ring_cursor_ok and not masked_pro)
+                                else (live_slot(t) if masked_pro else g_slot(t))
+                            )
+                            r_bf = (2 + (t // 4)) * M
+                            c_base = (t % 4) * cpt_g
+                            for sub_h in range(2):
+                                l0_s = sub_h * 512
+                                k_sub = sal_k_slice(slot_p, l0_s, 512)
+                                with _scope("qk"):
+                                    s_raw = jax.lax.dot_general(
+                                        q_lhs,
+                                        k_sub,
+                                        (((1,), (0,)), ((), ())),
+                                        preferred_element_type=jnp.float32,
+                                    )
+                                    if use_fp8_q or q_sc != 1.0:
+                                        s_raw = s_raw * q_sc
+                                    if masked_pro:
+                                        s_raw = col_mask_slice(s_raw, t, l0_s, 512)
+                                s_bf = s_raw.astype(jnp.bfloat16)
+                                w2_bf16_all[
+                                    pl.ds(r_bf, M), pl.ds(c_base + l0_s, 512)
+                                ] = s_bf
+                                mp = _lane_max_tree(s_bf)
+                                m_all = mp if m_all is None else jnp.maximum(m_all, mp)
+                        m_pro = jnp.max(m_all, axis=1, keepdims=True).astype(
+                            jnp.float32
+                        )
+                        neg_sh, sc_ref = _prologue_fp8_scale(m_pro)
+                        psc_w2_put(4, neg_sh)
+                        psc_w2_put(5, sc_ref)
+                        neg_sh_bf = neg_sh.astype(jnp.bfloat16)
+                        for t in range(NS):
+                            r_bf = (2 + (t // 4)) * M
+                            c_base = (t % 4) * cpt_g
+                            l_idx = 2 + (t % 2)
+                            ls_b = None
+                            for sub_h in range(2):
+                                l0_s = sub_h * 512
+                                s_bf = w2_bf16_all[
+                                    pl.ds(r_bf, M), pl.ds(c_base + l0_s, 512)
+                                ]
+                                pe_b = jnp.exp2(
+                                    jnp.minimum(s_bf + neg_sh_bf, p_clamp_bf)
+                                )
+                                p_put(0, t, pe_b.astype(p_fp8_dt), l0=l0_s)
+                                part_b = _lane_sum_tree(pe_b)
+                                ls_b = part_b if ls_b is None else (ls_b + part_b)
+                            ls_cur = w2_f32[pl.ds(0, M), pl.ds(l_idx * LANE, LANE)]
+                            w2_f32[pl.ds(0, M), pl.ds(l_idx * LANE, LANE)] = (
+                                ls_cur + ls_b.astype(jnp.float32)
+                            )
+
+                    if tail:
+                        jax.lax.cond(
+                            n_it >= 2,
+                            lambda: _run_pro_j_fp8(False),
+                            lambda: _run_pro_j_fp8(True),
+                        )
+                    else:
+                        _run_pro_j_fp8(False)
+                elif tail:
 
                     def _pro_j_clean():
-                        wait_range(0, NS, masked=False)
+                        wait_range(
+                            0, NS, masked=False, s_base=0 if ring_cursor_ok else None
+                        )
                         for t in range(NS):
-                            qk_joint(t, t, masked=False)
+                            qk_joint(
+                                t,
+                                t,
+                                masked=False,
+                                slot_override=t if ring_cursor_ok else None,
+                            )
 
                     def _pro_j_masked():
                         wait_range(0, NS, masked=True)
@@ -1230,13 +1665,23 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
 
                     jax.lax.cond(n_it >= 2, _pro_j_clean, _pro_j_masked)
                 else:
-                    wait_range(0, NS, masked=False)
+                    wait_range(
+                        0, NS, masked=False, s_base=0 if ring_cursor_ok else None
+                    )
                     for t in range(NS):
-                        qk_joint(t, t, masked=False)
+                        qk_joint(
+                            t,
+                            t,
+                            masked=False,
+                            slot_override=t if ring_cursor_ok else None,
+                        )
 
                 def step_j(k, dummy, ref=None, masked=False):
                     i0 = NS * k
-                    wait_range(i0 + NS, NS, masked=masked)
+                    use_cur = ring_cursor_ok and not masked
+                    s_cur = jnp.bitwise_and(i0, kr_mask_g) if use_cur else None
+                    s_nxt = jnp.bitwise_and(i0 + NS, kr_mask_g) if use_cur else None
+                    wait_range(i0 + NS, NS, masked=masked, s_base=s_nxt)
                     if ref is not None:
                         hns = NS // 2
                         for h in range(2):
@@ -1246,22 +1691,45 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                                 def _refill_half(t0_=t0):
                                     with _scope("kv_refill_inline"):
                                         for s_t in range(hns):
-                                            refill_slot(ref, i0 + KR_g + t0_ + s_t)
+                                            refill_slot(
+                                                ref,
+                                                i0 + KR_g + t0_ + s_t,
+                                                slot_override=(
+                                                    (s_cur + t0_ + s_t)
+                                                    if use_cur
+                                                    else None
+                                                ),
+                                            )
 
                                 pv_joint(
                                     i0 + t,
                                     t,
                                     refill=_refill_half if t == t0 + hns - 1 else None,
+                                    slot_override=(s_cur + t) if use_cur else None,
                                 )
-                                qk_joint(i0 + NS + t, t, masked=masked)
+                                qk_joint(
+                                    i0 + NS + t,
+                                    t,
+                                    masked=masked,
+                                    slot_override=(s_nxt + t) if use_cur else None,
+                                )
                         return dummy
                     # Non-hoisted: single uninterrupted 8-chunk interleaved PV -> QK
                     # loop (avoids 16x IMEM overlay bloat on 32k) followed by one
                     # refill_global (KR_g = 32 hides 3 full iterations of HBM latency).
                     for t in range(NS):
-                        pv_joint(i0 + t, t)
-                        qk_joint(i0 + NS + t, t, masked=masked)
-                    refill_global(i0 + KR_g)
+                        pv_joint(
+                            i0 + t,
+                            t,
+                            slot_override=(s_cur + t) if use_cur else None,
+                        )
+                        qk_joint(
+                            i0 + NS + t,
+                            t,
+                            masked=masked,
+                            slot_override=(s_nxt + t) if use_cur else None,
+                        )
+                    refill_global(i0 + KR_g, aligned_ns=ring_cursor_ok)
                     return dummy
 
                 def n_steps_j():
@@ -1289,7 +1757,7 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 i0 = NS * (n_it - 1)
                 for t in range(NS):
                     pv_joint(i0 + t, t, masked=tail)
-                refill_global(i0 + KR_g)
+                refill_global(i0 + KR_g, aligned_ns=ring_cursor_ok)
                 acc_out = (
                     w2_f32[pl.ds(0, M), pl.ds(0, LANE)]
                     + w2_f32[pl.ds(0, M), pl.ds(LANE, LANE)]
@@ -1298,6 +1766,10 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     w2_f32[pl.ds(0, M), pl.ds(2 * LANE, LANE)]
                     + w2_f32[pl.ds(0, M), pl.ds(3 * LANE, LANE)]
                 )
+                if use_shift_fp8:
+                    sc_ref = psc_w2_get(5)
+                    acc_out = acc_out * sc_ref
+                    ls_out = ls_out * sc_ref
                 return (init[0], ls_out, acc_out), init
             if not use_stack2:
                 wait_range(0, NS, masked=tail)
@@ -1567,27 +2039,93 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             # pair's loads, starving the MXU.
             refill_at = [min(u + 1, NS // 2 - 1) for u in range(NS // 2)]
 
-            def pv_u(i0, par, u, ac0, ac1, masked=False):
+            def pv_u(i0, par, u, ac0, ac1, masked=False, s_base=None):
+                s_pair = (s_base + 2 * u) if s_base is not None else None
                 dpv = pv_pair(
                     i0 + 2 * u,
                     i0 + 2 * u + 1,
                     p_get(par, 2 * u),
                     p_get(par, 2 * u + 1),
                     masked,
+                    s_base_pair=s_pair,
                 )
-                if use_fp8_p:
+                if use_fp8_p and not use_shift_fp8:
                     dpv = _scale_pv(dpv, psc_get(par, 2 * u))
                 if u % 2 == 0:
                     return ac0 + dpv, ac1
                 return ac0, ac1 + dpv
 
-            def qk_u(i0, par, u, ls0, ls1, refill=None, masked=False):
+            def qk_u(i0, par, u, ls0, ls1, refill=None, masked=False, s_base=None):
+                i_a, i_b = i0 + 2 * u, i0 + 2 * u + 1
+                s_pair = (s_base + 2 * u) if s_base is not None else None
+                if use_shift_fp8:
+                    slot_a = (
+                        s_pair
+                        if s_pair is not None
+                        else (live_slot(i_a) if masked else g_slot(i_a))
+                    )
+                    slot_b = (
+                        (s_pair + 1)
+                        if s_pair is not None
+                        else (live_slot(i_b) if masked else g_slot(i_b))
+                    )
+                    k_cat = jnp.concatenate([chunk_k(slot_a), chunk_k(slot_b)], axis=0)
+                    if refill is not None:
+                        refill()
+                    with _scope("qk"):
+                        sb = jax.lax.dot_general(
+                            q2_blk,
+                            k_cat,
+                            (((1,), (0,)), ((), ())),
+                            preferred_element_type=jnp.float32,
+                        )
+                        sa, sb_ = sb[:M], sb[M:]
+                        if use_fp8_q or q_sc != 1.0:
+                            sa, sb_ = sa * q_sc, sb_ * q_sc
+                        if masked:
+                            sa, sb_ = col_mask(sa, i_a), col_mask(sb_, i_b)
+                    with _scope("softmax"):
+                        sa_bf = sa.astype(jnp.bfloat16)
+                        sb_bf = sb_.astype(jnp.bfloat16)
+                        neg_sh_bf = psc_w2_get(4).astype(jnp.bfloat16)
+                        pa_b = jnp.exp2(
+                            jnp.concatenate(
+                                [
+                                    jnp.minimum(
+                                        sa_bf[:, c_i * LANE : (c_i + 1) * LANE]
+                                        + neg_sh_bf,
+                                        p_clamp_bf,
+                                    )
+                                    for c_i in range(cpt_g // LANE)
+                                ],
+                                axis=1,
+                            )
+                        )
+                        pb_b = jnp.exp2(
+                            jnp.concatenate(
+                                [
+                                    jnp.minimum(
+                                        sb_bf[:, c_i * LANE : (c_i + 1) * LANE]
+                                        + neg_sh_bf,
+                                        p_clamp_bf,
+                                    )
+                                    for c_i in range(cpt_g // LANE)
+                                ],
+                                axis=1,
+                            )
+                        )
+                        p_put(par, 2 * u, pa_b.astype(p_fp8_dt))
+                        p_put(par, 2 * u + 1, pb_b.astype(p_fp8_dt))
+                        ls0 = ls0 + _lane_sum_tree(pa_b).astype(jnp.float32)
+                        ls1 = ls1 + _lane_sum_tree(pb_b).astype(jnp.float32)
+                        return ls0, ls1
                 pa, pb, psc_ab, ls0, ls1 = qk_pair(
-                    i0 + 2 * u,
-                    i0 + 2 * u + 1,
+                    i_a,
+                    i_b,
                     ls0,
                     ls1,
                     masked=masked,
+                    s_base_pair=s_pair,
                 )
                 if refill is not None:
                     # DMA starts order against vector loads and stores only: after the K
@@ -1600,14 +2138,97 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 return ls0, ls1
 
             # When n_it >= 2, n_ch >= NS + 1, so prologue chunks [0, NS) are 100% live:
-            # skip col_mask to avoid spilling mask vectors across the unrolled prologue.
-            if tail:
+            # skip col_mask to avoid spilling mask vectors across the prologue.
+            if use_shift_fp8:
+
+                def _run_pro_s_fp8(masked_pro: bool):
+                    wait_range(
+                        0,
+                        NS,
+                        masked=masked_pro,
+                        s_base=(0 if (ring_cursor_ok and not masked_pro) else None),
+                    )
+                    m_all = None
+                    for u in range(NS // 2):
+                        i_a, i_b = 2 * u, 2 * u + 1
+                        slot_a = (
+                            i_a
+                            if (ring_cursor_ok and not masked_pro)
+                            else (live_slot(i_a) if masked_pro else g_slot(i_a))
+                        )
+                        slot_b = (
+                            i_b
+                            if (ring_cursor_ok and not masked_pro)
+                            else (live_slot(i_b) if masked_pro else g_slot(i_b))
+                        )
+                        k_cat = jnp.concatenate(
+                            [chunk_k(slot_a), chunk_k(slot_b)], axis=0
+                        )
+                        with _scope("qk"):
+                            sb = jax.lax.dot_general(
+                                q2_blk,
+                                k_cat,
+                                (((1,), (0,)), ((), ())),
+                                preferred_element_type=jnp.float32,
+                            )
+                            sa, sb_ = sb[:M], sb[M:]
+                            if use_fp8_q or q_sc != 1.0:
+                                sa, sb_ = sa * q_sc, sb_ * q_sc
+                            if masked_pro:
+                                sa = col_mask(sa, i_a)
+                                sb_ = col_mask(sb_, i_b)
+                        sa_bf = sa.astype(jnp.bfloat16)
+                        sb_bf = sb_.astype(jnp.bfloat16)
+                        r_bf = (2 + (u // 2)) * M
+                        c_bf = (u % 2) * (2 * cpt_g)
+                        w2_bf16_all[pl.ds(r_bf, M), pl.ds(c_bf, cpt_g)] = sa_bf
+                        w2_bf16_all[pl.ds(r_bf, M), pl.ds(c_bf + cpt_g, cpt_g)] = sb_bf
+                        mp = jnp.maximum(_lane_max_tree(sa_bf), _lane_max_tree(sb_bf))
+                        m_all = mp if m_all is None else jnp.maximum(m_all, mp)
+                    m_pro = jnp.max(m_all, axis=1, keepdims=True).astype(jnp.float32)
+                    neg_sh, sc_ref = _prologue_fp8_scale(m_pro)
+                    psc_w2_put(4, neg_sh)
+                    psc_w2_put(5, sc_ref)
+                    neg_sh_bf = neg_sh.astype(jnp.bfloat16)
+                    l0_c, l1_c = zl, zl
+                    for u in range(NS // 2):
+                        r_bf = (2 + (u // 2)) * M
+                        c_bf = (u % 2) * (2 * cpt_g)
+                        sa_bf = w2_bf16_all[pl.ds(r_bf, M), pl.ds(c_bf, cpt_g)]
+                        sb_bf = w2_bf16_all[pl.ds(r_bf, M), pl.ds(c_bf + cpt_g, cpt_g)]
+                        pa_b = jnp.exp2(jnp.minimum(sa_bf + neg_sh_bf, p_clamp_bf))
+                        pb_b = jnp.exp2(jnp.minimum(sb_bf + neg_sh_bf, p_clamp_bf))
+                        p_put(0, 2 * u, pa_b.astype(p_fp8_dt))
+                        p_put(0, 2 * u + 1, pb_b.astype(p_fp8_dt))
+                        l0_c = l0_c + _lane_sum_tree(pa_b).astype(jnp.float32)
+                        l1_c = l1_c + _lane_sum_tree(pb_b).astype(jnp.float32)
+                    return l0_c, l1_c
+
+                if tail:
+                    ls0, ls1 = jax.lax.cond(
+                        n_it >= 2,
+                        lambda: _run_pro_s_fp8(False),
+                        lambda: _run_pro_s_fp8(True),
+                    )
+                else:
+                    ls0, ls1 = _run_pro_s_fp8(False)
+            elif tail:
 
                 def _pro_s_clean():
-                    wait_range(0, NS, masked=False)
+                    wait_range(
+                        0, NS, masked=False, s_base=0 if ring_cursor_ok else None
+                    )
                     l0, l1 = zl, zl
                     for u in range(NS // 2):
-                        l0, l1 = qk_u(0, 0, u, l0, l1, masked=False)
+                        l0, l1 = qk_u(
+                            0,
+                            0,
+                            u,
+                            l0,
+                            l1,
+                            masked=False,
+                            s_base=0 if ring_cursor_ok else None,
+                        )
                     return l0, l1
 
                 def _pro_s_masked():
@@ -1619,10 +2240,66 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
 
                 ls0, ls1 = jax.lax.cond(n_it >= 2, _pro_s_clean, _pro_s_masked)
             else:
-                wait_range(0, NS, masked=False)
+                wait_range(0, NS, masked=False, s_base=0 if ring_cursor_ok else None)
                 ls0, ls1 = zl, zl
                 for u in range(NS // 2):
-                    ls0, ls1 = qk_u(0, 0, u, ls0, ls1, masked=False)
+                    ls0, ls1 = qk_u(
+                        0,
+                        0,
+                        u,
+                        ls0,
+                        ls1,
+                        masked=False,
+                        s_base=0 if ring_cursor_ok else None,
+                    )
+
+            unclamped_hoist = bool(
+                ring_cursor_ok and c.n_pages_entries >= c.n_req * c.pages_per_seq
+            )
+
+            def step_body_hoist_fast(k, carry5, ref):
+                """Hoisted clean step with ring cursor + unclamped page-table pointer."""
+                ls0, ls1, ac0, ac1, ent_ptr = carry5
+                i0 = NS * k
+                s_cur = jnp.bitwise_and(i0, kr_mask_g)
+                s_nxt = jnp.bitwise_and(i0 + NS, kr_mask_g)
+                wait_range(i0 + NS, NS, masked=False, s_base=s_nxt)
+
+                def refill_pair_fast(u):
+                    srcs = [w for w in range(NS // 2) if refill_at[w] == u]
+                    if not srcs:
+                        return None
+
+                    def issue():
+                        with _scope("kv_refill_inline"):
+                            for w in srcs:
+                                for t in range(2):
+                                    ch_off = 2 * w + t
+                                    slot_r = s_cur + ch_off
+                                    for pi in range(geo.cp):
+                                        start_page(
+                                            ref,
+                                            pf_ref[ent_ptr + (ch_off * geo.cp + pi)],
+                                            geo,
+                                            slot_r,
+                                            pi,
+                                        )
+
+                    return issue
+
+                for u in range(NS // 2):
+                    ac0, ac1 = pv_u(i0, 0, u, ac0, ac1, s_base=s_cur)
+                    ls0, ls1 = qk_u(
+                        i0 + NS,
+                        0,
+                        u,
+                        ls0,
+                        ls1,
+                        refill_pair_fast(u),
+                        masked=False,
+                        s_base=s_nxt,
+                    )
+                return ls0, ls1, ac0, ac1, ent_ptr + (NS * geo.cp)
 
             def step_body(k, carry, ref=None, masked=False):
                 ls0, ls1, ac0, ac1 = carry
@@ -1630,8 +2307,11 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 # one P buffer: pair u's P is read by its PV before its QK overwrites it, so
                 # QK(u)'s exp tail overlaps PV(u + 1)
                 par = npar = 0
+                use_cur = ring_cursor_ok and not masked
+                s_cur = jnp.bitwise_and(i0, kr_mask_g) if use_cur else None
+                s_nxt = jnp.bitwise_and(i0 + NS, kr_mask_g) if use_cur else None
                 if ref is not None:
-                    wait_range(i0 + NS, NS, masked=masked)
+                    wait_range(i0 + NS, NS, masked=masked, s_base=s_nxt)
 
                     def refill_pair(u):
                         srcs = [w for w in range(NS // 2) if refill_at[w] == u]
@@ -1642,36 +2322,72 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                             with _scope("kv_refill_inline"):
                                 for w in srcs:
                                     for t in range(2):
-                                        refill_slot(ref, i0 + KR_g + 2 * w + t)
+                                        ch_off = 2 * w + t
+                                        refill_slot(
+                                            ref,
+                                            i0 + KR_g + ch_off,
+                                            slot_override=(
+                                                (s_cur + ch_off) if use_cur else None
+                                            ),
+                                        )
 
                         return issue
 
                     for u in range(NS // 2):
-                        ac0, ac1 = pv_u(i0, par, u, ac0, ac1)
+                        ac0, ac1 = pv_u(i0, par, u, ac0, ac1, s_base=s_cur)
                         ls0, ls1 = qk_u(
-                            i0 + NS, npar, u, ls0, ls1, refill_pair(u), masked=masked
+                            i0 + NS,
+                            npar,
+                            u,
+                            ls0,
+                            ls1,
+                            refill_pair(u),
+                            masked=masked,
+                            s_base=s_nxt,
                         )
                     return ls0, ls1, ac0, ac1
-                wait_range(i0 + NS, NS, masked=masked)
+                wait_range(i0 + NS, NS, masked=masked, s_base=s_nxt)
                 for u in range(NS // 2):
-                    ac0, ac1 = pv_u(i0, par, u, ac0, ac1)
-                    ls0, ls1 = qk_u(i0 + NS, npar, u, ls0, ls1, masked=masked)
-                refill_global(i0 + KR_g)
+                    ac0, ac1 = pv_u(i0, par, u, ac0, ac1, s_base=s_cur)
+                    ls0, ls1 = qk_u(
+                        i0 + NS, npar, u, ls0, ls1, masked=masked, s_base=s_nxt
+                    )
+                refill_global(i0 + KR_g, aligned_ns=ring_cursor_ok)
                 return ls0, ls1, ac0, ac1
 
             # tail: the last step scores the request's last chunks, masked, in this loop
             def n_steps():
                 return jnp.maximum(n_it - 2, 0) if tail else n_it - 1
 
-            k_full = jnp.clip((n_ch - KR_g) // NS, 0, n_steps())
+            raw_rem_ch = (
+                (n_ch - KR_g)
+                if (not unclamped_hoist or c.pages_per_seq % geo.cp == 0)
+                else (n_ch - 1 - KR_g)
+            )
+            k_full = jnp.clip(raw_rem_ch // NS, 0, n_steps())
             init4 = (ls0, ls1, za, za)
             if isinstance(l, int):
-                carry4 = jax.lax.fori_loop(
-                    0, k_full, functools.partial(step_body, ref=KV[l]), init4
-                )
+                if unclamped_hoist:
+                    ent0 = j * c.pages_per_seq + (first_ch + KR_g) * geo.cp
+                    c5 = jax.lax.fori_loop(
+                        0,
+                        k_full,
+                        functools.partial(step_body_hoist_fast, ref=KV[l]),
+                        (*init4, ent0),
+                    )
+                    carry4 = c5[:4]
+                else:
+                    carry4 = jax.lax.fori_loop(
+                        0, k_full, functools.partial(step_body, ref=KV[l]), init4
+                    )
             elif hoist_kv or (tail and c.kv_ring_depth > 0):
                 # inline refill needs the layer's pool without a branch: a loop per layer
-                carry4, k_full = hoisted(step_body, k_full, init4)
+                if unclamped_hoist:
+                    ent0 = j * c.pages_per_seq + (first_ch + KR_g) * geo.cp
+                    c5, k_full = hoisted(step_body_hoist_fast, k_full, (*init4, ent0))
+                    carry4 = c5[:4]
+                else:
+                    carry4, k_full = hoisted(step_body, k_full, init4)
             else:
                 carry4, k_full = init4, 0
             carry4 = jax.lax.fori_loop(k_full, n_steps(), step_body, carry4)
@@ -1685,8 +2401,14 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             i0 = NS * (n_it - 1)
             for u in range(NS // 2):
                 ac0, ac1 = pv_u(i0, 0, u, ac0, ac1, masked=tail)
-            refill_global(i0 + KR_g)
-            return (init[0], ls0 + ls1, ac0 + ac1), init
+            refill_global(i0 + KR_g, aligned_ns=ring_cursor_ok)
+            ls_tot4 = ls0 + ls1
+            ac_tot4 = ac0 + ac1
+            if use_shift_fp8:
+                sc_ref4 = psc_w2_get(5)
+                ls_tot4 = ls_tot4 * sc_ref4
+                ac_tot4 = ac_tot4 * sc_ref4
+            return (init[0], ls_tot4, ac_tot4), init
 
         def pipelined(n_it):
             """Clean chunks [0, NS * n_it), n_it >= 1."""

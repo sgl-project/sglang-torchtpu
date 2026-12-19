@@ -96,6 +96,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     n_expert_refs,
     owner_window_rows,
     route_blocks,
+    route_rows,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.route import (
     _route_table,
@@ -118,6 +119,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _alias_tiled_obuf_ysend,
     _alias_tiled_osend_xfull,
     _alias_tiled_padu_attn,
+    _alias_tiled_route_attn_stage,
     _alias_tiled_xfull_attn,
     _alias_tiled_xfull_q,
     _alias_trim_small_scratch,
@@ -298,6 +300,10 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         if _alias_tiled_ids_kv(c):
             S["kb_s"] = S["ids_v"].bitcast(jnp.float32)
             S["vb_s"] = S["wsel_v"]
+        if _alias_tiled_route_attn_stage(c):
+            S["route_v"] = (
+                S["attn_stage"].bitcast(jnp.int32).at[pl.ds(0, route_rows(c))]
+            )
         if _alias_tiled_obuf_ysend(c):
             ob_n = 4 if (c.tiled_o_rot or c.pair_o_rs) else 2
             S["o_buf"] = (
