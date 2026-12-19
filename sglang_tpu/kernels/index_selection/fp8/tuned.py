@@ -30,12 +30,17 @@ class PagedMQAConfig:
 # TPU v7, H32/D128, transposed packed FP8 pages.
 PACKED_FP8_MQA_CONFIG = PagedMQAConfig(6, 65536, 10, 4)
 # Bound short-output padding to one tile; 4K is the smallest measured choice.
+PACKED_FP8_DENSE_SHORT_KEY_TILE = 16384
 PACKED_FP8_DENSE_MIN_KEY_TILE = 4096
 
 
 def paged_mqa_key_tile(width: int, page_size: int, cap: int) -> int:
     """Balance tiles at the device MXU-column granularity."""
-    alignment = math.lcm(page_size, pltpu.get_tpu_info().mxu_column_size)
+    info = pltpu.get_tpu_info()
+    granularity = (
+        4 * info.mxu_column_size if info.generation == 7 else info.mxu_column_size
+    )
+    alignment = math.lcm(page_size, granularity)
     cap = max(alignment, cap // alignment * alignment)
     tiles = max(1, (width + cap - 1) // cap)
     tile = (width + tiles * alignment - 1) // (tiles * alignment) * alignment

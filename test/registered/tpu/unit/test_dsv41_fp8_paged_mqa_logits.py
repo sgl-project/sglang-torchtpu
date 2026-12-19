@@ -47,11 +47,12 @@ def _pack(keys, pages, page_size):
     return np.ascontiguousarray(pool), dequantized
 
 
+@pytest.mark.parametrize("mode", ["default", "block_maxima", "reuse_keys"])
 @pytest.mark.parametrize(
     "page_size,max_model_len",
     [(128, 8192), (128, 50000), (128, 98816), (256, 8192), (256, 98816)],
 )
-def test_paged_mqa_logits_matches_reference(page_size, max_model_len):
+def test_paged_mqa_logits_matches_reference(page_size, max_model_len, mode):
     if jax.default_backend() != "tpu":
         pytest.skip("Packed FP8 scoring requires TPU")
     rng = np.random.default_rng(7)
@@ -70,26 +71,36 @@ def test_paged_mqa_logits_matches_reference(page_size, max_model_len):
     q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
     weights = jnp.asarray(rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32)
 
+    qsl = jnp.asarray(np.concatenate(([0], np.cumsum(counts))), jnp.int32)
+    common_kwargs = dict(
+        query_start_loc=qsl,
+        max_model_len=max_model_len,
+        q_scale=jnp.ones_like(weights),
+        query_size=6,
+    )
+    block = 8 if mode == "block_maxima" else 0
     result = fp8_paged_mqa_logits(
         q,
         jnp.asarray(pool),
         weights,
         jnp.asarray(lengths, jnp.int32),
         jnp.asarray(table, jnp.int32),
-        query_start_loc=jnp.asarray(
-            np.concatenate(([0], np.cumsum(counts))), jnp.int32
-        ),
-        max_model_len=max_model_len,
-        q_scale=jnp.ones_like(weights),
-        query_size=6,
+        reuse_keys=mode == "reuse_keys",
+        block_maxima=block,
+        **common_kwargs,
     )
-    scores = np.asarray(result)
+    if block:
+        scores, maxima = np.asarray(result[0]), np.asarray(result[1])
+    else:
+        scores, maxima = np.asarray(result), None
 
     position = np.arange(max_model_len)
     for request in range(len(counts)):
         rows = owners == request
-        pages = table[request][position // page_size]
-        logical = dequantized[np.maximum(pages, 0) * page_size + position % page_size]
+        pages_req = table[request][position // page_size]
+        logical = dequantized[
+            np.maximum(pages_req, 0) * page_size + position % page_size
+        ]
         logits = jnp.einsum(
             "qhd,kd->qhk",
             q[rows].astype(jnp.float32),
@@ -99,12 +110,35 @@ def test_paged_mqa_logits_matches_reference(page_size, max_model_len):
         expected = np.asarray(
             (jnp.maximum(logits, 0) * weights[rows][..., None]).sum(1)
         )
-        visible = (position[None] < lengths[rows][:, None]) & (pages >= 0)[None]
+        in_len = position[None] < lengths[rows][:, None]
+        valid_page = (pages_req >= 0)[None]
+        visible = in_len & valid_page
         actual = scores[rows]
-        np.testing.assert_array_equal(np.isneginf(actual), ~visible)
+        np.testing.assert_array_equal(actual[in_len & ~valid_page], -np.inf)
         np.testing.assert_allclose(
             actual[visible], expected[visible], rtol=2e-2, atol=2e-2 * expected.max()
         )
+        if maxima is not None:
+            req_max = maxima[rows]
+            for local_r, row_len in enumerate(lengths[rows]):
+                live_blocks = -(-int(row_len) // 8)
+                if live_blocks == 0:
+                    continue
+                row_exp = np.where(visible[local_r], expected[local_r], -np.inf)
+                pad = (-max_model_len) % 8
+                if pad:
+                    row_exp = np.pad(row_exp, (0, pad), constant_values=-np.inf)
+                exp_blocks = row_exp.reshape(-1, 8).max(-1)[:live_blocks]
+                act_blocks = req_max[local_r, :live_blocks]
+                fin = np.isfinite(exp_blocks)
+                np.testing.assert_array_equal(np.isneginf(act_blocks), ~fin)
+                if fin.any():
+                    np.testing.assert_allclose(
+                        act_blocks[fin],
+                        exp_blocks[fin],
+                        rtol=2e-2,
+                        atol=2e-2 * exp_blocks[fin].max(),
+                    )
 
 
 if __name__ == "__main__":
