@@ -221,6 +221,7 @@ def lower(case, settings, model):
             get_default_sampling_params=lambda: model.sampling_defaults,
         ),
         config_value=lambda name: getattr(server_args, name),
+        serves_media=lambda: False,
         request_logger=SimpleNamespace(log_requests=False),
         create_abort_task=lambda obj: None,
     )

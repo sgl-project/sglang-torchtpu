@@ -358,6 +358,7 @@ class StaticKVStorage:
                     last_loc=last_loc,
                     extend_num_tokens=num_tokens,
                     swa_tail_len=window_tail,
+                    **({"return_host": True} if return_host else {}),
                     **extra_alloc_kwargs,
                 )
         else:

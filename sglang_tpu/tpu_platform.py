@@ -228,6 +228,24 @@ def _validate_startup_cleanup_control(server_args, previous):
         )
 
 
+@register_resolution_hook("handle_pd_disaggregation")
+def _default_free_swa_slots_on_tpu(server_args, previous):
+    """Keep out-of-window SWA slot freeing on for TPU.
+
+    Why: upstream muse_spark_hook sets FREE_OUT_OF_WINDOW_SLOTS=False when unset;
+    on TPU, long chunked prefills then hold out-of-window SWA slots until the next
+    stride checkpoint and stall tight --swa-full-tokens-ratio budgets.
+    How: handle_pd_disaggregation runs directly before apply_muse_spark_env_defaults,
+    which only writes unset fields; setting True here keeps the EnvBool(True)
+    default for TPU without affecting non-Muse readers or explicit overrides.
+    Remove when: upstream scopes that Muse Spark default by platform.
+    """
+    previous(server_args)
+    field = envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS
+    if _resolving_view(server_args).device == "tpu" and not field.is_set():
+        field.set(True)
+
+
 # Default size for libtpu's premapped (pinned, DMA-mapped) host staging pool.
 _DEFAULT_TPU_PREMAPPED_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 # Flush torch_tpu's lazy host->device weight-copy graph once this much work accumulates,
@@ -1185,6 +1203,33 @@ def _register_attention_backends() -> None:
         vision_attention_cls = VisionTpuSplashAttention
     register_vision_attention_backend("tpu", vision_attention_cls)
 
+    # Linear attention: the Pallas GDN and KDA backends replace core's classes
+    # (keyed by their qualified names) for hybrid GDN and KDA models.
+    from sglang.srt.layers.attention.attention_registry import (
+        register_oot_linear_attention_backend,
+    )
+
+    def create_tpu_gdn_backend(runner):
+        from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
+
+        return TpuGDNAttnBackend(runner)
+
+    def create_tpu_kda_backend(runner):
+        from sglang_tpu.attention_kda_pallas import TpuKDAAttnBackend
+
+        return TpuKDAAttnBackend(runner)
+
+    register_oot_linear_attention_backend(
+        "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend",
+        create_tpu_gdn_backend,
+        "tpu",
+    )
+    register_oot_linear_attention_backend(
+        "sglang.srt.layers.attention.linear.kda_backend.KDAAttnBackend",
+        create_tpu_kda_backend,
+        "tpu",
+    )
+
 
 def _register_models() -> None:
     """Register this package's models over core's same-named ones (e.g. Muse Spark)."""
@@ -1968,6 +2013,21 @@ class TpuSRTPlatform(SRTPlatform):
             return host_cls
         return None
 
+    def get_hicache_controller_cls(
+        self, io_backend: str, *, default: type
+    ) -> Optional[type]:
+        # torch_tpu and the TPU DMA backends have no per-layer device streams;
+        # their controllers gate the whole forward on one reload event.
+        if io_backend == "torch_tpu":
+            from sglang_tpu.tpu_cache_controller import TpuHiCacheController
+
+            return TpuHiCacheController
+        if is_tpu_dma_hicache_backend(io_backend):
+            from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
+
+            return TpuDMAHiCacheController
+        return None
+
     def get_hybrid_cache_controller_cls(self, io_backend: str) -> Optional[type]:
         # A TPU DMA backend has no device streams and drives per-pool
         # all-layer DMAs, so it needs its own hybrid controller.
@@ -2135,6 +2195,10 @@ class TpuSRTPlatform(SRTPlatform):
     def supports_fp8(self) -> bool:
         return False
 
+    def uses_gpu_deepseek_dsa_defaults(self) -> bool:
+        # TPU resolves DeepSeek DSA in apply_server_args_defaults.
+        return False
+
     def supports_speculative_dp_attention(self, algorithm: str) -> bool:
         # Every experimental TpuSpecWorker serves DP attention; core's DFlash worker does not.
         # Lazy: sglang_tpu.experimental imports spec_info, which loads after the platform.
@@ -2145,6 +2209,12 @@ class TpuSRTPlatform(SRTPlatform):
 
     def is_pin_memory_available(self, device=None) -> bool:
         return False
+
+    def supports_async_h2d_without_pinned_memory(self) -> bool:
+        # torch_tpu copies a non-blocking upload's host bytes during the call
+        # (test_host_upload.py::test_upload_copies_host_bytes_at_call_time),
+        # while a blocking one waits for every program already queued.
+        return True
 
     def supports_async_d2h_without_pinned_memory(self) -> bool:
         # torch_tpu as pinned in python/pyproject_tpu.toml keeps an async D2H
@@ -2236,7 +2306,26 @@ class TpuSRTPlatform(SRTPlatform):
     def prepare_worker(
         self, server_args, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
     ) -> None:
+        """Bootstrap TorchTPU in this worker: its engine DP replica session, then
+        the per-rank environment PJRT reads, then the backend."""
         cfg = _resolving_view(server_args)
+        if cfg.device != "tpu":
+            return
+        from sglang_tpu.worker_env import (
+            monkey_patch_torch_tpu_env,
+            scope_aot_cache_by_dp_rank,
+        )
+
+        # The replica session drops the engine-local device binding the
+        # environment would otherwise set.
+        self._prepare_dp_replica_session(cfg, tp_rank, pp_rank, dp_rank)
+        monkey_patch_torch_tpu_env(server_args, tp_rank, pp_rank, dp_rank=dp_rank)
+        self.init_backend()
+        scope_aot_cache_by_dp_rank()
+
+    def _prepare_dp_replica_session(
+        self, cfg, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
+    ) -> None:
         if cfg.dp_size <= 1:
             return
         dp_replicas.validate_dp_replicas(cfg)
@@ -2530,3 +2619,7 @@ class TpuSRTPlatform(SRTPlatform):
             np.random.seed(seed)
             torch.manual_seed(seed)
             torch.tpu.manual_seed_all(seed)
+
+
+# Imported for its side effect: registers the TPU server-argument resolution hooks.
+import sglang_tpu.server_args_resolution  # noqa: E402, F401

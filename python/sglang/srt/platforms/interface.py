@@ -315,6 +315,15 @@ class SRTPlatform(DeviceMixin):
         pool from the device pool's buffer info."""
         return None
 
+    def get_hicache_controller_cls(
+        self, io_backend: str, *, default: type
+    ) -> Optional[type]:
+        """Return the HiCache controller class for ``io_backend``, or None for
+        ``default``, the class ``create_for_backend`` was called on. A backend
+        that needs its own controller (e.g. one with no device streams)
+        returns a subclass of ``HiCacheController``."""
+        return None
+
     def get_hybrid_cache_controller_cls(self, io_backend: str) -> Optional[type]:
         """Return the hybrid HiCache controller class for ``io_backend`` when
         it needs its own (e.g. a backend with no device streams); None uses the
@@ -570,6 +579,14 @@ class SRTPlatform(DeviceMixin):
         attention backend does all three inside its own forward."""
         return True
 
+    def uses_gpu_deepseek_dsa_defaults(self) -> bool:
+        """Whether DeepSeek DSA argument resolution applies CUDA/ROCm GPU defaults.
+
+        Platforms that resolve DeepSeek DSA in their own platform hook (e.g. TPU)
+        override this to False.
+        """
+        return True
+
     # TODO(yinlin09): needs an upstream seam issue; carry it as a sglang_tpu/hooks/
     # entry until the seam PR merges upstream.
     def supports_moe_dp_pipeline_stages(self) -> bool:
@@ -608,7 +625,9 @@ class SRTPlatform(DeviceMixin):
     def prepare_worker(
         self, server_args, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
     ) -> None:
-        """Configure this worker's backend coordinates before device initialization."""
+        """Bootstrap the backend in a scheduler worker process (its coordinates,
+        per-rank environment and runtime), before distributed initialization and
+        plugin loading. Every platform's worker calls it."""
         pass
 
     def on_warmup_complete(self) -> None:

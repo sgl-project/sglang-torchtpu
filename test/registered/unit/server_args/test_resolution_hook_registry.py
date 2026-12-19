@@ -70,27 +70,30 @@ class TestWhitelist(_IsolatedRegistry):
 
 
 class TestWhitelistMatchesThePipeline(CustomTestCase):
-    """The whitelist and `pipeline.py` are two hand-written lists that have to
-    agree; nothing keeps them in sync on its own. This derives both sides
+    """The whitelist and the `run_hook` call sites (`pipeline.py`, plus any
+    sub-step a step runs through the registry) are two hand-written lists that
+    have to agree; nothing keeps them in sync on its own. This derives both sides
     fresh and asserts they are the same set, so a name added to one without
     the other fails here instead of surfacing as "my override never runs" or
     "this step nobody can ever replace" months later."""
 
     def _run_hook_call_targets(self) -> set:
-        """The first argument of every `run_hook(...)` call in pipeline.py,
-        statically -- the set of steps the pipeline actually dispatches
-        through the registry."""
-        tree = ast.parse(open(pipeline_module.__file__).read())
+        """The first argument of every `run_hook(...)` call in arg_groups/,
+        statically -- the steps the pipeline dispatches through the registry,
+        plus the sub-steps a step dispatches through it itself."""
+        hook_dir = os.path.dirname(pipeline_module.__file__)
         names = set()
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "run_hook"
-                and node.args
-                and isinstance(node.args[0], ast.Name)
-            ):
-                names.add(node.args[0].id)
+        for path in glob.glob(os.path.join(hook_dir, "**", "*.py"), recursive=True):
+            tree = ast.parse(open(path).read())
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "run_hook"
+                    and node.args
+                    and isinstance(node.args[0], ast.Name)
+                ):
+                    names.add(node.args[0].id)
         return names
 
     def test_every_whitelisted_hook_has_a_call_site(self):

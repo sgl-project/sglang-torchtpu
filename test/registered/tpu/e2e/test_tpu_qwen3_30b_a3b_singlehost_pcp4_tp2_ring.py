@@ -17,8 +17,8 @@ import os
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.needle_probe import needle_runner
-from sglang.test.tpu import model_config_main
-from sglang.test.tpu.utils.server_test_suite import resolve_tpu_model_path
+from sglang_tpu.testing.evals import model_config_main
+from sglang_tpu.testing.utils.server_test_suite import resolve_tpu_model_path
 
 # Nightly only: the ring kernel needs all eight cores of the host in one mesh.
 register_tpu_ci(
