@@ -35,14 +35,15 @@ def test_w131_ops_routing_guards_and_muse_spark_wiring():
     )
     from sglang_tpu.muse_megakernel.decode import b1_moe_ops
 
-    # 1. Exact silicon-gated 2-scope routing matrix (_select_kn_fused_lm_head_tn, updated by w142/w153)
-    #    (w153 promotes TP=8 B=128 non-shared 5<pps<=8 -> 1024 & >8 -> 512; <=5 stays 3-scope)
+    # 1. Exact silicon-gated 2-scope/3-scope routing matrix (_select_kn_fused_lm_head_tn, updated by w142/w153/w170)
+    #    (w170 promotes TP=8 B=128 non-shared 3<=pps<=5 -> 1024; <=2 stays unfused)
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=544, is_shared_ful=True) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=18, is_shared_ful=False) == 512
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=9, is_shared_ful=False) == 512
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=24, is_shared_ful=False) == 512
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=8, is_shared_ful=False) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=4, is_shared_ful=False) is None  # 3-scope!
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=4, is_shared_ful=False) == 1024
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=2, is_shared_ful=False) is None
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=25, is_shared_ful=False) == 512
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=128, is_shared_ful=False) == 512
 

@@ -7046,7 +7046,7 @@ def _select_kn_fused_lm_head_tn(
     if tp == 8 and n_tok == 128:
         if is_shared_ful:
             return 512 if hoist_2s_en else 1024
-        if 5 < pps_ful <= 8:
+        if 3 <= pps_ful <= 8:  # w170: include 2K (3 <= pps <= 5) 3-scope
             return 1024
         if pps_ful > 8:
             return 512

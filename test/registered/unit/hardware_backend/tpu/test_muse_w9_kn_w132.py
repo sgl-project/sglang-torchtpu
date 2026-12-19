@@ -35,9 +35,9 @@ def test_w132_kn_routing_and_k62_tpu7x_aot_and_guards():
 
     # 1. muse_spark _select_kn_fused_lm_head_tn alignment with w132/w142/w153 routing
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=544, is_shared_ful=True) == 1024
-    for p_3s in (4, 5):
+    for p_3s in (1, 2):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=p_3s, is_shared_ful=False) is None
-    for p_1k in (6, 8):
+    for p_1k in (3, 4, 5, 6, 8):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=p_1k, is_shared_ful=False) == 1024
     for p_2s in (9, 12, 18, 24, 32, 128, 544):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=p_2s, is_shared_ful=False) == 512

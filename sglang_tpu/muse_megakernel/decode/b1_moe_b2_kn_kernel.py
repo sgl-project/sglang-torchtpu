@@ -4120,11 +4120,15 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             int(page_indices_swa.shape[0]), int(page_indices_full.shape[0])
         ) // max(1, int(kv_lens.shape[0]))
         is_non_shared_kn = int(distribution_full.shape[0]) <= 3
+        _ful_toks_cfg = set(
+            (rpa_mode_str_ful or "").strip().lower().replace(",", "_").replace("-", "_").split("_")
+        )
+        _sh_grp_cfg = get_shared_group_size(rpa_mode_str_ful) if (not is_non_shared_kn) else 0
         if hasattr(base_cfg, "nc1024_small_m"):
-            # Wave-106/107/132: B=128 uses nc1024_small_m=False on TP=8 BF16 (all ctx),
-            # TP=16 BF16, TP=8 W4A8, and TP=16 W4A8 pps<=5 or non-shared 8 < pps < 60 (w132:
-            # 6K/8K/12K/16K wins -74..-144us and shrinks IMEM -215KB -> 3104.5KB, 0-ULP);
-            # TP=16 W4A8 4K(pps=8), >=32K/shared and other batches stay nc1024_small_m=True.
+            # Wave-106/107/132/170: B=128 uses nc1024_small_m=False on TP=8 BF16 (all ctx),
+            # TP=16 BF16, TP=8 W4A8, and TP=16 W4A8 pps<=5, non-shared 8 < pps < 60, or SH32
+            # (w176/w178: -271.8/-343.2us 19/19, -608KB IMEM, 0-ULP); TP=16 W4A8 4K/32K/64K/SH>=64
+            # stay True. B=64 BF16 adds TP=8 8K (16<=pps<=20) and TP=16 10K..12K (20<=pps<=24).
             is_w4a8_nc = bool(getattr(base_cfg, "lhs_fp8", False))
             b128_nc_off = (
                 scale_block_kn >= 256
@@ -4142,6 +4146,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                                         and (
                                             pps_chk_nc <= 5
                                             or (8 < pps_chk_nc < 60 and is_non_shared_kn)
+                                            or ((not is_non_shared_kn) and _sh_grp_cfg == 32)
                                         )
                                     )
                                 )
@@ -4150,9 +4155,22 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     )
                     or (
                         rows == 64
-                        and world_size == 8
                         and is_non_shared_kn
-                        and ((5 < pps_chk_nc <= 8) or (pps_chk_nc >= 200))
+                        and (
+                            (
+                                world_size == 8
+                                and (
+                                    (5 < pps_chk_nc <= 8)
+                                    or ((not is_w4a8_nc) and (16 <= pps_chk_nc <= 20))
+                                    or (pps_chk_nc >= 200)
+                                )
+                            )
+                            or (
+                                world_size == 16
+                                and (not is_w4a8_nc)
+                                and (20 <= pps_chk_nc <= 24)
+                            )
+                        )
                     )
                     or (
                         rows == 256
@@ -4171,10 +4189,6 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and rows in (256, 384)
             and scale_block_kn >= 256
         )
-        _ful_toks_cfg = set(
-            (rpa_mode_str_ful or "").strip().lower().replace(",", "_").replace("-", "_").split("_")
-        )
-        _sh_grp_cfg = get_shared_group_size(rpa_mode_str_ful) if (not is_non_shared_kn) else 0
         _is_sh128_shfp8_kn = bool(
             (not is_non_shared_kn) and (_sh_grp_cfg >= 128) and ("shfp8" in _ful_toks_cfg)
         )
@@ -4486,7 +4500,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                             rows == 128
                             and (
                                 (not is_w4a8_fp)
-                                or pps_chk_nc <= 24
+                                or pps_chk_nc <= 32
                                 or (60 <= pps_chk_nc < 200)
                                 or (_sh_grp_cfg == 64)
                             )
@@ -6910,6 +6924,18 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         and (not any_quest)
         and (num_rep <= 8)
     )
+    _tp8_b256_w4_b2_nocim = bool(
+        (not interpret)
+        and use_3scope
+        and is_w4a8_cim
+        and (world_size == 8)
+        and (rows == 256)
+        and (not has_sh_ful)
+        and (not has_sh_swa)
+        and (28 <= _max_pps_cim <= 36)
+        and (not any_quest)
+        and (num_rep <= 8)
+    )
     b2_compact_imem_kn = (
         False
         if (
@@ -6919,6 +6945,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             or _tp16_bf_fnorm_b2_nocim
             or _tp8_bf_fnorm_b2_nocim
             or _tp8_b384_b2_nocim
+            or _tp8_b256_w4_b2_nocim
             or _tp16_w4_fnorm_b2_nocim
         )
         else compact_imem_kn

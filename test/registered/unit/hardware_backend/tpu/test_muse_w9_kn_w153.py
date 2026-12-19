@@ -75,9 +75,9 @@ def test_w153_lmh_routing():
     from sglang_tpu.models import muse_spark as ms_mod
     from sglang_tpu.models.muse_spark import MuseSparkTextModel, _select_kn_fused_lm_head_tn
 
-    for pps_v in (0, 1, 4, 5):
+    for pps_v in (0, 1, 2):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=pps_v, is_shared_ful=False) is None
-    for pps_v in (6, 8):
+    for pps_v in (3, 4, 5, 6, 8):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=pps_v, is_shared_ful=False) == 1024
     for pps_v in (9, 10, 12, 16, 24, 32, 128):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=pps_v, is_shared_ful=False) == 512

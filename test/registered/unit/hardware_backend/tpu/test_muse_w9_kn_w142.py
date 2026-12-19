@@ -85,10 +85,10 @@ def test_w142_muse_spark_routing_and_prewarm():
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_sh, is_shared_ful=True) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=0, is_shared_ful=False) is None
 
-    # TP=8 B=128 (updated in w153): <=5pps non-shared -> None (3-scope), 5<pps<=8 -> 1024, >8pps -> 512, shared -> 1024
-    for pps_3s in (0, 1, 4, 5):
+    # TP=8 B=128 (updated in w153/w170): <=2pps non-shared -> None, 3<=pps<=8 -> 1024, >8pps -> 512, shared -> 1024
+    for pps_3s in (0, 1, 2):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=pps_3s, is_shared_ful=False) is None
-    for pps_1k in (6, 8):
+    for pps_1k in (3, 4, 5, 6, 8):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=pps_1k, is_shared_ful=False) == 1024
     for pps_2s in (9, 18, 24, 25, 68, 132, 260, 544):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=pps_2s, is_shared_ful=False) == 512
@@ -294,9 +294,10 @@ def test_w142_kn_lmh_k62_tpu7x_aot_contracts():
         assert "_fnlmh_" in nm and "_l0" in nm, nm
         assert 0.0 < im_kb <= cap_kb, (tp_i, b_i, pf_i, sg_i, exp_tn, im_kb, cap_kb)
 
-    # Policy + 3-scope contract (w154): _select_kn_fused_lm_head_tn returns None for TP=8 B=128 <=5pps,
-    # while explicit lmh_w8k lowers cleanly via 3-scope _fnlmh_; TP=16 stays unfused
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=4, is_shared_ful=False) is None
+    # Policy + 3-scope contract (w154/w170): _select_kn_fused_lm_head_tn returns None for TP=8 B=128 <=2pps
+    # and 1024 for 2K (pps=4), while explicit lmh_w8k lowers cleanly via 3-scope _fnlmh_; TP=16 stays unfused
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=2, is_shared_ful=False) is None
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=4, is_shared_ful=False) == 1024
     kw_s3, nm_s3, _ = _run_case(8, 128, 4, 4, sh_grp=0, lhs_fp8=True, with_lmh=True, lmh_tn=512, compile_aot=False)
     assert kw_s3["use_3scope"] is True and kw_s3["fuse_lm_head_argmax"] is True and "_fnlmh_" in nm_s3
 
