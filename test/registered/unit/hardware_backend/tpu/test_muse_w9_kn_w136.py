@@ -237,11 +237,11 @@ def test_w136_routing_contracts_and_aot():
     assert kw8_384["compact_imem"] is True and kw8_384["b2_compact_imem"] is True
     assert im8_384 is not None and im8_384 <= 4500.0, f"TP=8 B=384 8K IMEM={im8_384:.1f}KB"
 
-    # 2. TP=16 B=256 BF16 8K: b2_compact_imem=False (IMEM<=3800KB); 16K(pps=32) & fnol=True stay True.
+    # 2. TP=16 B=256 BF16 8K: b2_compact_imem=False (IMEM<=4300KB w/ w163 u4g1); 16K(pps=32) & fnol=True stay True.
     kw16_bf, b2_16_bf, im16_bf = _run_case(16, 256, 16, lhs_fp8=False, compile_aot=True)
     assert kw16_bf["compact_imem"] is True and kw16_bf["b2_compact_imem"] is False
     assert b2_16_bf and all(b["compact_imem"] is False for b in b2_16_bf), b2_16_bf
-    assert im16_bf is not None and im16_bf <= 4050.0, f"TP=16 B=256 8K BF16 IMEM={im16_bf:.1f}KB"
+    assert im16_bf is not None and im16_bf <= 4300.0, f"TP=16 B=256 8K BF16 IMEM={im16_bf:.1f}KB"
 
     kw16_bf32, _, _ = _run_case(16, 256, 32, lhs_fp8=False)
     assert kw16_bf32["compact_imem"] is True and kw16_bf32["b2_compact_imem"] is True
@@ -249,10 +249,10 @@ def test_w136_routing_contracts_and_aot():
     kw16_bff, _, _ = _run_case(16, 256, 16, lhs_fp8=False, fnol=True)
     assert kw16_bff["compact_imem"] is True and kw16_bff["b2_compact_imem"] is True
 
-    # 3. TP=16 B=512 W4A8 32K(pps=64) & 16K(pps=32): unroll_m16_gmm2=True (w143 widens W4A8 all pps).
+    # 3. TP=16 B=512 W4A8 32K(pps=64) & 16K(pps=32): unroll_m16_gmm2=True (w143 widens W4A8 all pps; w160 us1 IMEM<=5900KB).
     kw16_64, _, im16_64 = _run_case(16, 512, 64, lhs_fp8=True, compile_aot=True)
     assert kw16_64["cfg"].unroll_m16_gmm2 is True
-    assert im16_64 is not None and im16_64 <= 5200.0, f"TP=16 B=512 32K W4A8 IMEM={im16_64:.1f}KB"
+    assert im16_64 is not None and im16_64 <= 5900.0, f"TP=16 B=512 32K W4A8 IMEM={im16_64:.1f}KB"
 
     kw16_32, _, _ = _run_case(16, 512, 32, lhs_fp8=True)
     assert kw16_32["cfg"].unroll_m16_gmm2 is True

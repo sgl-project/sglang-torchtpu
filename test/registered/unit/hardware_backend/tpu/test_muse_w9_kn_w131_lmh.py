@@ -474,7 +474,8 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
 
     kw_512_fn, _, im_512_fn = _run_case(16, 512, 4, lhs_fp8=True, fnorm=True, compile_aot=True)
     assert int(kw_512_fn["cfg"].fast_plan) == 1
-    assert im_512_fn <= 4220.0, f"TP16 B512 1K_w4 fnorm IMEM={im_512_fn:.1f}KB > 4220KB"
+    # w161 TP=16 B=512 <=2K unroll_strips=True -> 4419.5KB (<= 4500KB)
+    assert im_512_fn <= 4500.0, f"TP16 B512 1K_w4 fnorm IMEM={im_512_fn:.1f}KB > 4500KB"
     kw_512_no, _, _ = _run_case(16, 512, 4, lhs_fp8=True, fnorm=False, compile_aot=False)
     assert int(kw_512_no["cfg"].fast_plan) == 1
     assert kw_512_no["cfg"].tile_m == 64 and kw_512_no["cfg"].replica_tile_m == 128

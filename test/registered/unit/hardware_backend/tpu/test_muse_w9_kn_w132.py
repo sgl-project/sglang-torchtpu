@@ -215,9 +215,9 @@ def test_w132_kn_routing_and_k62_tpu7x_aot_and_guards():
     kw_4k_w4, _ = _run_case(8, 128, 8, lhs_fp8=True, compile_aot=False)
     assert kw_4k_w4["use_3scope"] is False and kw_4k_w4["cfg"].unroll_strips is True
 
-    # Upper-bound & negative guards on TP=8 B=128
+    # Upper-bound & negative guards on TP=8 B=128 (w166 promoted 13K..16K W4A8 pps=32 to 3-scope)
     kw_16k_w4, _ = _run_case(8, 128, 32, lhs_fp8=True, compile_aot=False)
-    assert kw_16k_w4["use_3scope"] is False and kw_16k_w4["cfg"].unroll_strips is True
+    assert kw_16k_w4["use_3scope"] is True and kw_16k_w4["cfg"].unroll_strips is True
     assert kw_16k_w4["cfg"].spec_prime_parts == 2 and kw_16k_w4["cfg"].spec_skip_replicated is False
 
     kw_64k_w4, im_64k_w4 = _run_case(8, 128, 128, lhs_fp8=True, compile_aot=True)
