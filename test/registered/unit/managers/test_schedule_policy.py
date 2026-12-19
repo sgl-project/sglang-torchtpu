@@ -69,13 +69,56 @@ class TestPrefillChunkShare(CustomTestCase):
             # The second request would leave the continuation under 1024 tokens.
             (4096, [self.make_req("a", 2000), self.make_req("b", 2000)], 2048),
             # Mixed decode rows leave a budget off the page grid.
-            (4090, [self.make_req("a", 3000)], None),
             (4090, [self.make_req("a", 2500)], 1280),
+            (4090, [self.make_req("a", 2000), self.make_req("b", 1100)], 1792),
         ]:
             with self.subTest(budget=budget, waiting=[r.rid for r in waiting]):
                 self.assertEqual(
                     policy.continuing_chunk_limit(
                         continuation, waiting, budget, 256, processed_tokens=0
+                    ),
+                    expected,
+                )
+
+    def test_waiter_too_long_for_the_minimum_takes_a_pass_alone(self):
+        """A request that fits a pass but not beside the continuation's minimum is
+        not passed over until the chunked prompt ends: every other pass is lent to
+        it, the continuation keeping a page."""
+        policy = self.make_policy(1024)
+        continuation = self.make_req("continuation", 300000)
+        near_budget = self.make_req("near_budget", 7500)
+        limits = [
+            policy.continuing_chunk_limit(
+                continuation, [near_budget], 8192, 256, processed_tokens=0
+            )
+            for _ in range(3)
+        ]
+        # Lent, then a full pass for the continuation, then lent again.
+        self.assertEqual(limits, [512, None, 512])
+        self.assertTrue(policy.fits_shared_chunk(near_budget, 8192 - 512))
+
+    def test_pass_is_lent_only_when_nothing_else_is_reserved(self):
+        policy = self.make_policy(1024)
+        for rest, waiting, expected in [
+            # A shorter turn ahead keeps its place; the long one waits a pass.
+            (
+                300000,
+                [self.make_req("turn", 500), self.make_req("near_budget", 7500)],
+                7680,
+            ),
+            # It would leave the continuation less than a page.
+            (300000, [self.make_req("over", 8000)], None),
+            # It is not shorter than the continuation's rest.
+            (7000, [self.make_req("near_budget", 7500)], None),
+        ]:
+            with self.subTest(rest=rest, waiting=[r.rid for r in waiting]):
+                self.assertEqual(
+                    policy.continuing_chunk_limit(
+                        self.make_req("continuation", rest),
+                        waiting,
+                        8192,
+                        256,
+                        processed_tokens=0,
                     ),
                     expected,
                 )
