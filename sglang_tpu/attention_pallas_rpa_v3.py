@@ -65,6 +65,8 @@ _ENABLE_W9_OFF_TP8_16K_BKV4096 = True
 _ENABLE_W9_OFF_TP16_16K_BKV4096 = True
 # Atomic kill switch for lowering W9=0 <=32K Full-Attn bkv=4096 threshold from 16K to 8K cap.
 _ENABLE_W9_OFF_FULL_8K_BKV4096 = True
+# Atomic kill switch for lowering W9=0 <=32K Full-Attn bkv=4096 threshold from 8K to 4K cap.
+_ENABLE_W9_OFF_FULL_4K_BKV4096 = True
 # Atomic kill switch for W9=0 <=32K Full-Attn bkv=4096 s2 (discard mixed_s3).
 _ENABLE_W9_OFF_FULL_BKV4K_S2 = True
 # Atomic kill switch for W9=0 TP=16 long-context (>32K) bq=8192/4096 + staged_qo.
@@ -929,7 +931,13 @@ def _invoke_v3_kernel(
                         and not use_w9_preset
                         and not is_lc_full
                         and per_seq_kv_capacity >= (
-                            8192 if _ENABLE_W9_OFF_FULL_8K_BKV4096 else 16384
+                            4096
+                            if _ENABLE_W9_OFF_FULL_4K_BKV4096
+                            else (
+                                8192
+                                if _ENABLE_W9_OFF_FULL_8K_BKV4096
+                                else 16384
+                            )
                         )
                         and num_q_tokens >= 4096
                         and "nobkv4096" not in raw_all_toks

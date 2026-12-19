@@ -15956,24 +15956,31 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 )
             return captured
 
-        # 8K+ (pps>=16 -> >=8192) with q_tok>=4096 promotes to bkv=4096 + s2 on both TP=8 dense2 and TP=16 bd4;
-        # <=4K (pps=8 -> 4096) stays at bkv=2048 + mixed_s3.
+        # 4K+ (pps>=8 -> >=4096) with q_tok>=4096 promotes to bkv=4096 + s2 on both TP=8 dense2 and TP=16 bd4;
+        # <=2K (pps=4 -> 2048) stays at bkv=2048 + mixed_s3.
         self.assertEqual(_cap(8192, 8, 32)["m_block_sizes"], (256, 4096, 256, 512))
         self.assertEqual(_cap(4096, 8, 32)["m_block_sizes"], (256, 4096, 256, 512))
         self.assertEqual(_cap(8192, 8, 16)["m_block_sizes"], (256, 4096, 256, 512))
-        self.assertEqual(_cap(8192, 8, 8)["m_block_sizes"], (256, 2048, 256, 512))
+        self.assertEqual(_cap(8192, 8, 8)["m_block_sizes"], (256, 4096, 256, 512))
+        self.assertEqual(_cap(8192, 8, 4)["m_block_sizes"], (256, 2048, 256, 512))
         self.assertEqual(_cap(8192, 8, 32, sw=2048)["m_block_sizes"], (256, 2048, 256, 512))
         self.assertEqual(_cap(8192, 4, 32, d2=False, bd4=True)["m_block_sizes"], (256, 4096, 256, 512))
         self.assertEqual(_cap(4096, 4, 32, d2=False, bd4=True)["m_block_sizes"], (256, 4096, 256, 512))
         self.assertEqual(_cap(8192, 4, 16, d2=False, bd4=True)["m_block_sizes"], (256, 4096, 256, 512))
-        self.assertEqual(_cap(8192, 4, 8, d2=False, bd4=True)["m_block_sizes"], (256, 2048, 256, 512))
+        self.assertEqual(_cap(8192, 4, 8, d2=False, bd4=True)["m_block_sizes"], (256, 4096, 256, 512))
+        self.assertEqual(_cap(8192, 4, 4, d2=False, bd4=True)["m_block_sizes"], (256, 2048, 256, 512))
         self.assertEqual(_cap(8192, 4, 32, d2=False, bd4=True, w7_opts="sw_w8,nobkv4096")["m_block_sizes"], (256, 2048, 256, 512))
         self.assertEqual(_cap(8192, 8, 32, w7_opts="sw_w8,nobkv4096")["m_block_sizes"], (256, 2048, 256, 512))
         self.assertEqual(_cap(8192, 8, 32, w7_opts="sw_w8,full_nobkv4k")["m_block_sizes"], (256, 2048, 256, 512))
+        with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_FULL_4K_BKV4096", False):
+            self.assertEqual(_cap(8192, 8, 8)["m_block_sizes"], (256, 2048, 256, 512))
+            self.assertEqual(_cap(8192, 4, 8, d2=False, bd4=True)["m_block_sizes"], (256, 2048, 256, 512))
+            self.assertEqual(_cap(8192, 8, 16)["m_block_sizes"], (256, 4096, 256, 512))
         with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_FULL_8K_BKV4096", False):
-            self.assertEqual(_cap(8192, 8, 16)["m_block_sizes"], (256, 2048, 256, 512))
-            self.assertEqual(_cap(8192, 4, 16, d2=False, bd4=True)["m_block_sizes"], (256, 2048, 256, 512))
-            self.assertEqual(_cap(8192, 8, 32)["m_block_sizes"], (256, 4096, 256, 512))
+            with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_FULL_4K_BKV4096", False):
+                self.assertEqual(_cap(8192, 8, 16)["m_block_sizes"], (256, 2048, 256, 512))
+                self.assertEqual(_cap(8192, 4, 16, d2=False, bd4=True)["m_block_sizes"], (256, 2048, 256, 512))
+                self.assertEqual(_cap(8192, 8, 32)["m_block_sizes"], (256, 4096, 256, 512))
         with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_TP8_16K_BKV4096", False):
             self.assertEqual(_cap(8192, 8, 32)["m_block_sizes"], (256, 2048, 256, 512))
             self.assertEqual(_cap(8192, 4, 32, d2=False, bd4=True)["m_block_sizes"], (256, 4096, 256, 512))
@@ -16114,8 +16121,8 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 )
             return captured
 
-        # >=8K cap (pps=16 -> 8192, pps=32 -> 16384) & q>=4096 -> (256, 4096) + s2 (no mixed_s3) for TP=8 & TP=16.
-        for pps_i in (16, 32, 64):
+        # >=4K cap (pps=8 -> 4096, pps=16 -> 8192, pps=32 -> 16384) & q>=4096 -> (256, 4096) + s2 (no mixed_s3) for TP=8 & TP=16.
+        for pps_i in (8, 16, 32, 64):
             kw8 = _cap(4096, 8, pps_i)
             self.assertEqual(kw8["m_block_sizes"], (256, 4096, 256, 512))
             self.assertNotIn("mixed_s3", kw8["_prefill_opts"])
@@ -16123,16 +16130,20 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
             self.assertEqual(kw16["m_block_sizes"], (256, 4096, 256, 512))
             self.assertNotIn("mixed_s3", kw16["_prefill_opts"])
 
-        # <=4K cap (pps=8), q<4096 (q=2048), and SWA stay at bkv=2048 + mixed_s3; W9=1 keeps pre-existing mixed_s3.
+        # <=2K cap (pps=4), q<4096 (q=2048), and SWA stay at bkv=2048 + mixed_s3; W9=1 keeps pre-existing mixed_s3.
         for kw_stay in (
-            _cap(8192, 8, 8),
+            _cap(8192, 8, 4),
             _cap(2048, 8, 16),
             _cap(8192, 8, 16, sw=2048),
-            _cap(8192, 4, 8, d2=False, bd4=True),
+            _cap(8192, 4, 4, d2=False, bd4=True),
             _cap(2048, 4, 16, d2=False, bd4=True),
         ):
             self.assertEqual(kw_stay["m_block_sizes"][1], 2048)
             self.assertIn("mixed_s3", kw_stay["_prefill_opts"])
+        with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_FULL_4K_BKV4096", False):
+            for kw_4k_off in (_cap(8192, 8, 8), _cap(8192, 4, 8, d2=False, bd4=True)):
+                self.assertEqual(kw_4k_off["m_block_sizes"][1], 2048)
+                self.assertIn("mixed_s3", kw_4k_off["_prefill_opts"])
         kw_w9_1 = _cap(8192, 8, 16, w9="1")
         self.assertEqual(kw_w9_1["m_block_sizes"][1], 4096)
         self.assertIn("mixed_s3", kw_w9_1["_prefill_opts"])
@@ -16152,52 +16163,53 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
             self.assertIn("mixed_s3", kw_ks2["_prefill_opts"])
             self.assertIn("mixed_s3", _cap(8192, 4, 32, d2=False, bd4=True)["_prefill_opts"])
 
-        # Strict 0-ULP eager race-detected Interpret parity for (256, 4096, s2) vs (256, 2048, mixed_s3) on TP=8 & TP=16.
+        # Strict 0-ULP eager race-detected Interpret parity for (256, 4096, s2) vs (256, 2048, mixed_s3) on TP=8 & TP=16 (4K & >4K).
         rng = np.random.default_rng(30252)
         interp = pltpu.InterpretParams(dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan")
-        page_sz, phys_pg, kv_len, q_len = 512, 16, 4608, 512
-        pps_i = (kv_len + page_sz - 1) // page_sz
-        kl_i = jnp.array([kv_len], dtype=jnp.int32)
-        pi_i = jnp.arange(pps_i, dtype=jnp.int32) % phys_pg
-        cq_i = jnp.array([0, q_len], dtype=jnp.int32)
-        ckv_i = jnp.array([0, pps_i * page_sz], dtype=jnp.int32)
-        dist = jnp.array([0, 0, 1], dtype=jnp.int32)
-        for is_tp16, qh_dim, kv_dim, kc_rows, opt_extra, pack_out in (
-            (False, 1024, 256, 256, ("nomk_k2",), 2),
-            (True, 512, 128, 128, ("tp16_sq", "nomk_full_4p24"), 1),
-        ):
-            q_np = rng.standard_normal((q_len, qh_dim)) * 0.25
-            kv_np = np.clip(rng.standard_normal((q_len, kv_dim)) * 0.25, -4.0, 4.0)
-            kc_np = np.clip(rng.standard_normal((phys_pg, kc_rows, 1, 4, 128)) * 0.25, -4.0, 4.0)
-            opts_s3 = frozenset(("stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "bkv_full_unroll", *opt_extra))
-            opts_s2 = opts_s3 - frozenset(("mixed_s3",))
-            with patch.object(rpa_v3_mod, "get_tpu_version", return_value=7):
-                o_ref, _ = rpa_v3_mod.ragged_paged_attention(
-                    jnp.asarray(q_np, jnp.bfloat16), jnp.asarray(kv_np, jnp.float8_e4m3fn), None,
-                    jnp.asarray(kc_np, jnp.float8_e4m3fn), kl_i, pi_i, cq_i, ckv_i, dist, None, None,
-                    sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
-                    m_block_sizes=(256, 2048, 256, 512), _prefill_opts=opts_s3,
-                    _fused_out_pack=pack_out, _prepared_inputs=True, _skip_decode=True,
-                    _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
-                    _kv_pack_dense2=not is_tp16, _kv_pack_bd4=is_tp16, _interpret=interp,
+        page_sz, phys_pg, q_len = 512, 16, 512
+        for kv_len in (4096, 4608):
+            pps_i = (kv_len + page_sz - 1) // page_sz
+            kl_i = jnp.array([kv_len], dtype=jnp.int32)
+            pi_i = jnp.arange(pps_i, dtype=jnp.int32) % phys_pg
+            cq_i = jnp.array([0, q_len], dtype=jnp.int32)
+            ckv_i = jnp.array([0, pps_i * page_sz], dtype=jnp.int32)
+            dist = jnp.array([0, 0, 1], dtype=jnp.int32)
+            for is_tp16, qh_dim, kv_dim, kc_rows, opt_extra, pack_out in (
+                (False, 1024, 256, 256, ("nomk_k2",), 2),
+                (True, 512, 128, 128, ("tp16_sq", "nomk_full_4p24"), 1),
+            ):
+                q_np = rng.standard_normal((q_len, qh_dim)) * 0.25
+                kv_np = np.clip(rng.standard_normal((q_len, kv_dim)) * 0.25, -4.0, 4.0)
+                kc_np = np.clip(rng.standard_normal((phys_pg, kc_rows, 1, 4, 128)) * 0.25, -4.0, 4.0)
+                opts_s3 = frozenset(("stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "bkv_full_unroll", *opt_extra))
+                opts_s2 = opts_s3 - frozenset(("mixed_s3",))
+                with patch.object(rpa_v3_mod, "get_tpu_version", return_value=7):
+                    o_ref, _ = rpa_v3_mod.ragged_paged_attention(
+                        jnp.asarray(q_np, jnp.bfloat16), jnp.asarray(kv_np, jnp.float8_e4m3fn), None,
+                        jnp.asarray(kc_np, jnp.float8_e4m3fn), kl_i, pi_i, cq_i, ckv_i, dist, None, None,
+                        sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                        m_block_sizes=(256, 2048, 256, 512), _prefill_opts=opts_s3,
+                        _fused_out_pack=pack_out, _prepared_inputs=True, _skip_decode=True,
+                        _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
+                        _kv_pack_dense2=not is_tp16, _kv_pack_bd4=is_tp16, _interpret=interp,
+                    )
+                    o_new, _ = rpa_v3_mod.ragged_paged_attention(
+                        jnp.asarray(q_np, jnp.bfloat16), jnp.asarray(kv_np, jnp.float8_e4m3fn), None,
+                        jnp.asarray(kc_np, jnp.float8_e4m3fn), kl_i, pi_i, cq_i, ckv_i, dist, None, None,
+                        sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                        m_block_sizes=(256, 4096, 256, 512), _prefill_opts=opts_s2,
+                        _fused_out_pack=pack_out, _prepared_inputs=True, _skip_decode=True,
+                        _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
+                        _kv_pack_dense2=not is_tp16, _kv_pack_bd4=is_tp16, _interpret=interp,
+                    )
+                self.assertEqual(
+                    int(np.count_nonzero(
+                        np.asarray(lax.bitcast_convert_type(o_ref, jnp.uint16))
+                        != np.asarray(lax.bitcast_convert_type(o_new, jnp.uint16))
+                    )),
+                    0,
+                    f"w9_off_full_4k_bkv4096_s2 broke 0-ULP (kv_len={kv_len}, is_tp16={is_tp16})",
                 )
-                o_new, _ = rpa_v3_mod.ragged_paged_attention(
-                    jnp.asarray(q_np, jnp.bfloat16), jnp.asarray(kv_np, jnp.float8_e4m3fn), None,
-                    jnp.asarray(kc_np, jnp.float8_e4m3fn), kl_i, pi_i, cq_i, ckv_i, dist, None, None,
-                    sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
-                    m_block_sizes=(256, 4096, 256, 512), _prefill_opts=opts_s2,
-                    _fused_out_pack=pack_out, _prepared_inputs=True, _skip_decode=True,
-                    _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
-                    _kv_pack_dense2=not is_tp16, _kv_pack_bd4=is_tp16, _interpret=interp,
-                )
-            self.assertEqual(
-                int(np.count_nonzero(
-                    np.asarray(lax.bitcast_convert_type(o_ref, jnp.uint16))
-                    != np.asarray(lax.bitcast_convert_type(o_new, jnp.uint16))
-                )),
-                0,
-                f"w9_off_full_8k_bkv4096_s2 broke 0-ULP (is_tp16={is_tp16})",
-            )
 
         # TPU7x AOT IMEM check on TP=8 (256, 4096, s2, nomk_k2) and TP=16 (256, 4096, s2, 4p24).
         try:
