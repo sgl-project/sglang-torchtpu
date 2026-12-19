@@ -8633,7 +8633,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             t_blk = 64
             num_q_slots = min(max_q_slots, 16)
             _ck64_cfg = (64, 64, True, 0, False, 0, False, False, 32)
-        elif c_k in (192, 320, 448, 576, 960) and (is_fp8_q or c_k == 192) and _hw_ok and (_tp16_ok or _tp8_ok):
+        elif c_k in (192, 320, 448, 576, 960) and (is_fp8_q or c_k == 192 or _tp8_ok) and _hw_ok and (_tp16_ok or _tp8_ok):
             t_blk = c_k
             _tm_64 = {192: 192, 320: 160, 448: 224, 576: 192, 960: 192}[c_k]
             if _tp16_ok and c_k <= 448:
