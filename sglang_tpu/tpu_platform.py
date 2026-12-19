@@ -2180,6 +2180,10 @@ class TpuSRTPlatform(SRTPlatform):
     def supports_fp8(self) -> bool:
         return False
 
+    def uses_gpu_deepseek_dsa_defaults(self) -> bool:
+        # TPU resolves DeepSeek DSA in apply_server_args_defaults.
+        return False
+
     def supports_speculative_dp_attention(self, algorithm: str) -> bool:
         # Every experimental TpuSpecWorker serves DP attention; core's DFlash worker does not.
         # Lazy: sglang_tpu.experimental imports spec_info, which loads after the platform.
@@ -2600,3 +2604,7 @@ class TpuSRTPlatform(SRTPlatform):
             np.random.seed(seed)
             torch.manual_seed(seed)
             torch.tpu.manual_seed_all(seed)
+
+
+# Imported for its side effect: registers the TPU server-argument resolution hooks.
+import sglang_tpu.server_args_resolution  # noqa: E402, F401
