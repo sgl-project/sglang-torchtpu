@@ -95,9 +95,6 @@ class SharedSliceReceiver(WeightUpdateReceiver):
         # the tag also keys the names the paired trainer rank posts for this bucket
         self._next_tag += 1
         self._backend.recv([packed], self._src_slice_rank, self._next_tag).wait()
-        # wait() returns once the buffer is announced, not once the data lands; a read waits for it,
-        # and freeing the buffer before that crashes the sender
-        packed[:1].cpu()
         key = bucket_names_key(self._src_slice_rank, self._slice_rank, self._next_tag)
         own_names = json.loads(self._store.get(key))
         self._store.delete_key(key)
