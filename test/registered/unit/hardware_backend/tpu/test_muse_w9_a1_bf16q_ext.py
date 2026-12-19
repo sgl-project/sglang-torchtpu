@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Wave-9 k-pre-other tests for A1 bf16 Q TP=8 c_k=1280/1536/2560/6144 scheduling."""
+"""Wave-9 k-pre-other tests for A1 bf16 Q TP=8 c_k=256/384/768/1280/1536/2560/6144 scheduling."""
 
 from __future__ import annotations
 
@@ -28,10 +28,15 @@ class TestMuseW9A1Bf16qExt(unittest.TestCase):
         q_size, kv_cols = h_q * 64, 2 * h_kv * 64
 
         expected = (
+            (256, "pallas_a1_ulysses_qkvg_async_a2a_c256_q1024_kv256_tb256_ns16_snq512_sng512_co_gco_wg1_wq1"),
+            (384, "pallas_a1_ulysses_qkvg_async_a2a_c384_q1024_kv256_tb384_ns8_snq512_sng512_wg1_wq1"),
+            (768, "pallas_a1_ulysses_qkvg_async_a2a_c768_q1024_kv256_tb384_ns8_snq512_sng512_wg1_wq1"),
             (1280, "pallas_a1_ulysses_qkvg_async_a2a_c1280_q1024_kv256_tb640_ns8_snq512_sng512_wg1_wq1"),
             (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q1024_kv256_tb384_ns12_snq512_sng512_wg1_wq1"),
             (2560, "pallas_a1_ulysses_qkvg_async_a2a_c2560_q1024_kv256_tb512_ns8_snq512_sng512_co_gco_wg1_wq1"),
             (6144, "pallas_a1_ulysses_qkvg_async_a2a_c6144_q1024_kv256_tb512_ns12_snq512_sng512_co_gco_wg1_wq1"),
+            # Negative isolation guard: c_k=512 remains untouched.
+            (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q1024_kv256_tb256_ns16"),
         )
         try:
             with (
@@ -119,7 +124,7 @@ class TestMuseW9A1Bf16qExt(unittest.TestCase):
                 mock.patch.object(pl, "pallas_call", _eager_interp),
                 jax.default_device(devs[0]),
             ):
-                for c_k in (1280, 1536, 2560, 6144):
+                for c_k in (256, 384, 768, 1280, 1536, 2560, 6144):
                     with self.subTest(c_k=c_k):
                         x_i = jnp.asarray(rng.normal(0, 0.25, (8, c_k, k_dim)), jnp.float8_e4m3fn)
                         wq_i = jnp.asarray(rng.normal(0, 0.05, (8, 8, k_dim, q_size + kv_cols)), jnp.float8_e4m3fn)
