@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import functools
-import os
 
 import jax
 import jax.numpy as jnp
@@ -2348,13 +2347,6 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     ws.flush()
     my_live = me * Rc < n_live
     active_ycu = k.active_ycu
-    mr_mv = min(R, c.mv_rows)
-    use_tiled_fp8_u = bool(
-        vpads
-        and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 1
-        and mr_mv >= 32
-        and mr_mv % 32 == 0
-    )
     t0_u, _, _, _, _, dt_u = ws.ranges["wunpool"]
     t1_u = t0_u + 1
     can_fuse_u_unpool = k.can_fuse_u_unpool
@@ -3228,15 +3220,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         r_ok16 = (
                             r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
                         ) < n_live
-                        u16 = jnp.where(r_ok16, _unpack_u(raw16, c), 0.0)
-                        if use_tiled_fp8_u:
-                            u_sc_vals, u_sc = _scale_fp8_range(u16)
-                            u_out = u_sc_vals.astype(bf16)
-                            S["wsel_v"][pl.ds(r0, 16)] = jnp.broadcast_to(
-                                u_sc, (16, LANE)
-                            )
-                        else:
-                            u_out = u16.astype(bf16)
+                        u_out = jnp.where(r_ok16, _unpack_u(raw16, c), 0.0).astype(bf16)
                         if lhs_3d:
                             for d in range(He // Hl):
                                 S["lhs"][d, pl.ds(r0, 16)] = u_out[
@@ -3251,15 +3235,12 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             r0 = pl.multiple_of(ch * 16, 16)
                             d = (ch * 16) // Rc
                             sub = pl.multiple_of((ch * 16) % Rc, 16)
-                            if use_tiled_fp8_u:
-                                _store_u16(r0, padu.at[d][pl.ds(sub, 16)])
-                            else:
-                                r_ok16 = (
-                                    r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
-                                ) < n_live
-                                _unpack_u_to_lhs(
-                                    padu.at[d, pl.ds(sub, 16)], S["lhs"], r0, r_ok16, c
-                                )
+                            r_ok16 = (
+                                r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
+                            ) < n_live
+                            _unpack_u_to_lhs(
+                                padu.at[d, pl.ds(sub, 16)], S["lhs"], r0, r_ok16, c
+                            )
                             return carry_
 
                         jax.lax.fori_loop(0, R // 16, u_ag_chunk16, 0)
@@ -3267,24 +3248,17 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
                         def u_ag_pair8(ch, carry_):
                             r0 = pl.multiple_of(ch * 16, 16)
-                            if use_tiled_fp8_u:
-                                raw16 = jnp.concatenate(
-                                    [padu.at[2 * ch][...], padu.at[2 * ch + 1][...]],
-                                    axis=0,
-                                )
-                                _store_u16(r0, raw16)
-                            else:
-                                r_ok16 = (
-                                    r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
-                                ) < n_live
-                                _unpack_u_pair8_to_lhs(
-                                    padu.at[2 * ch],
-                                    padu.at[2 * ch + 1],
-                                    S["lhs"],
-                                    r0,
-                                    r_ok16,
-                                    c,
-                                )
+                            r_ok16 = (
+                                r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
+                            ) < n_live
+                            _unpack_u_pair8_to_lhs(
+                                padu.at[2 * ch],
+                                padu.at[2 * ch + 1],
+                                S["lhs"],
+                                r0,
+                                r_ok16,
+                                c,
+                            )
                             return carry_
 
                         jax.lax.fori_loop(0, R // 16, u_ag_pair8, 0)
@@ -3302,13 +3276,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 else:
                     upk = jnp.concatenate([padu[d] for d in range(c.tp)], axis=0)
                     r_ok = jax.lax.broadcasted_iota(jnp.int32, (R, 1), 0) < n_live
-                    u_all = jnp.where(r_ok, _unpack_u(upk, c), 0.0)
-                    if use_tiled_fp8_u:
-                        u_sc_vals, u_sc = _scale_fp8_range(u_all)
-                        u_out = u_sc_vals.astype(bf16)
-                        S["wsel_v"][...] = jnp.broadcast_to(u_sc, (R, LANE))
-                    else:
-                        u_out = u_all.astype(bf16)
+                    u_out = jnp.where(r_ok, _unpack_u(upk, c), 0.0).astype(bf16)
                     if lhs_3d:
                         for d in range(He // Hl):
                             S["lhs"][d] = u_out[:, d * Hl : (d + 1) * Hl]

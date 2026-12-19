@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """bf16 / fp8 / int8 row packing into u32 words and per-row fp8 scaling."""
 
-import os
-
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -563,7 +561,8 @@ def _unpack_y(w, c: MKConfig):
 
 
 def coll_fp8_mode() -> int:
-    return int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_COLL_FP8", "2"))
+    """Collective quantization mode for row-tiled VMEM pads (2 = INT8+bf16-scale for all pads)."""
+    return 2
 
 
 def hl_words(c: MKConfig, for_rs: bool = False) -> int:

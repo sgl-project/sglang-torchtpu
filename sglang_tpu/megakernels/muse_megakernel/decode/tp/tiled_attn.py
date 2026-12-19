@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import os
-
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -28,7 +26,6 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _fold_h_stream_single_pass,
     _pack_bf16x2,
     _pack_hl,
-    _scale_fp8_range,
     _unpack_bf16x2,
     _unpack_hl,
     coll_fp8_mode,
@@ -87,15 +84,7 @@ def route_tiled(
             return jnp.zeros(r.shape, f32)
         return k.y_owner_key(r // Rc).astype(f32)
 
-    route_opt = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_ROUTE", "3"))
-    if route_opt >= 1:
-        R_ct = 64 if R % 64 == 0 else (48 if R == 48 else (32 if R % 32 == 0 else RT))
-    else:
-        R_ct = (
-            64
-            if (c.topk_xpose and R % 64 == 0)
-            else (32 if (c.topk_xpose and R % 32 == 0) else RT)
-        )
+    R_ct = 64 if R % 64 == 0 else (48 if R == 48 else (32 if R % 32 == 0 else RT))
 
     def count_tile(t, carry):
         count, key = carry
@@ -103,23 +92,15 @@ def route_tiled(
         r = jax.lax.broadcasted_iota(i32, (R_ct, 1), 0) + t * R_ct
         live, kr = r < n_live, key_of(r)
         e_lane = jax.lax.broadcasted_iota(i32, (R_ct, Ep), 1)
-        if route_opt >= 1:
-            # Top-k selects K distinct experts per row, so per-slot hits are disjoint.
-            hit_any = ids[:, 0:1] == e_lane
-            for kk in range(1, K):
-                hit_any = hit_any | (ids[:, kk : kk + 1] == e_lane)
-            hit_any = hit_any & live
-            count = count + jnp.sum(jnp.where(hit_any, 1.0, 0.0), axis=0, keepdims=True)
-            key = jnp.minimum(
-                key, jnp.min(jnp.where(hit_any, kr, big), axis=0, keepdims=True)
-            )
-        else:
-            for kk in range(K):
-                hit = (ids[:, kk : kk + 1] == e_lane) & live
-                count = count + jnp.sum(jnp.where(hit, 1.0, 0.0), axis=0, keepdims=True)
-                key = jnp.minimum(
-                    key, jnp.min(jnp.where(hit, kr, big), axis=0, keepdims=True)
-                )
+        # Top-k selects K distinct experts per row, so per-slot hits are disjoint.
+        hit_any = ids[:, 0:1] == e_lane
+        for kk in range(1, K):
+            hit_any = hit_any | (ids[:, kk : kk + 1] == e_lane)
+        hit_any = hit_any & live
+        count = count + jnp.sum(jnp.where(hit_any, 1.0, 0.0), axis=0, keepdims=True)
+        key = jnp.minimum(
+            key, jnp.min(jnp.where(hit_any, kr, big), axis=0, keepdims=True)
+        )
         return count, key
 
     with _scope("route_count"):
@@ -167,7 +148,7 @@ def route_tiled(
     )
     rv = S["route_v"]
     rv[...] = jnp.zeros(rv.shape, i32)
-    n_exp_blk = min(NB, Ep // LANE) if route_opt >= 1 else NB
+    n_exp_blk = min(NB, Ep // LANE)
     # Exact bf16 MXU rank + scatter: bf16 represents every integer in [0, 256] bit-exactly
     # (and 7-bit split represents integers up to 16384 bit-exactly), replacing [256, 256]
     # and [256, 128] XLU reductions and VRF spills with [8, 128] @ [128, 128] MXU dots.
@@ -464,28 +445,17 @@ def route_tiled(
                 preferred_element_type=f32,
             )
             return next_run, perm_acc + lo_out + hi_out * 128.0
-        if route_opt >= 1:
-            dest_live = jnp.where(live, dest, -1)
-            enc_live = jnp.where(live, enc, 0)
-            for b in range(NB):
-                t_lane = jax.lax.broadcasted_iota(i32, (PT, LANE), 1) + b * LANE
-                rv[3 * NB + b : 3 * NB + b + 1, :] = rv[
-                    3 * NB + b : 3 * NB + b + 1, :
-                ] + jnp.sum(
-                    jnp.where(dest_live == t_lane, enc_live, 0),
-                    axis=0,
-                    keepdims=True,
-                )
-        else:
-            for b in range(NB):
-                t_lane = jax.lax.broadcasted_iota(i32, (PT, LANE), 1) + b * LANE
-                rv[3 * NB + b : 3 * NB + b + 1, :] = rv[
-                    3 * NB + b : 3 * NB + b + 1, :
-                ] + jnp.sum(
-                    jnp.where((dest == t_lane) & live, enc, 0),
-                    axis=0,
-                    keepdims=True,
-                )
+        dest_live = jnp.where(live, dest, -1)
+        enc_live = jnp.where(live, enc, 0)
+        for b in range(NB):
+            t_lane = jax.lax.broadcasted_iota(i32, (PT, LANE), 1) + b * LANE
+            rv[3 * NB + b : 3 * NB + b + 1, :] = rv[
+                3 * NB + b : 3 * NB + b + 1, :
+            ] + jnp.sum(
+                jnp.where(dest_live == t_lane, enc_live, 0),
+                axis=0,
+                keepdims=True,
+            )
         return next_run
 
     with _scope("route_perm"):
@@ -908,13 +878,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     # 128-lane transpose pays off once >=50% of the XLU tile is live (R >= 64); at R=48
     # (62.5% zero padding) the direct untiled_max_rows path is faster.
     qkv_xpose = bool(
-        int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_QKV_XPOSE", "1")) >= 1
-        and c.kv_sal
-        and hd == 64
-        and hq % 2 == 0
-        and hkv == 2
-        and R >= 64
-        and R % 16 == 0
+        c.kv_sal and hd == 64 and hq % 2 == 0 and hkv == 2 and R >= 64 and R % 16 == 0
     )
     if qkv_xpose:
         w_hd = hd // c.sal_pack
@@ -1120,51 +1084,12 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
         )
         kv_out_cp.wait()
 
-    mr_mv = min(R, c.mv_rows)
-    use_tiled_fp8 = bool(
-        ep is None
-        and c.tiled_vmem_pads
-        and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 1
-        and mr_mv >= 32
-        and mr_mv % 32 == 0
-    )
     lhs_o = S["lhs"].at[0] if lhs_3d else S["lhs"]
     if qkv_xpose:
 
         def _o_in_at(r0_off, blk_rows):
             rs_b = pl.ds(r0_off, blk_rows)
-            if use_tiled_fp8:
-                am_b = jnp.zeros((blk_rows, LANE), f32)
-                for p in range(hq // 2):
-                    cs_p = pl.ds(p * LANE, LANE)
-                    a_t = jnp.transpose(_pad_rows(S["attn_buf"][rs_b, cs_p], blk_rows))
-                    sq = a_t * a_t
-                    s0 = jax.lax.rsqrt(
-                        jnp.mean(sq[:hd], axis=0, keepdims=True) + c.rms_eps
-                    )
-                    s1 = jax.lax.rsqrt(
-                        jnp.mean(sq[hd:], axis=0, keepdims=True) + c.rms_eps
-                    )
-                    y_t = jnp.concatenate([a_t[:hd] * s0, a_t[hd:] * s1], axis=0)
-                    attn_p = jnp.transpose(y_t)[:blk_rows].astype(bf16).astype(f32)
-                    og_p = S["acc"][rs_b, pl.ds(qd + 2 * kd + p * LANE, LANE)]
-                    o_p = jax.nn.sigmoid(og_p.astype(bf16).astype(f32)) * attn_p
-                    S["attn_buf"][rs_b, cs_p] = o_p
-                    am_b = jnp.maximum(am_b, jnp.abs(o_p))
-                am = jnp.max(am_b, axis=1, keepdims=True)
-                o_sc = jnp.where(
-                    am == 0, jnp.zeros_like(am), am * jnp.float32(1.0 / 448.0)
-                )
-                o_inv = jnp.where(
-                    am == 0,
-                    jnp.zeros_like(am),
-                    jnp.float32(448.0) / jnp.maximum(am, jnp.float32(1e-30)),
-                )
-                S["wsel_v"][rs_b] = jnp.broadcast_to(o_sc, (blk_rows, LANE))
-                for p in range(hq // 2):
-                    cs_p = pl.ds(p * LANE, LANE)
-                    lhs_o[rs_b, cs_p] = (S["attn_buf"][rs_b, cs_p] * o_inv).astype(bf16)
-            elif hq % 4 == 0:
+            if hq % 4 == 0:
 
                 def _o_pair2(u, c_):
                     p0 = pl.multiple_of(u * (2 * LANE), LANE)
@@ -1254,12 +1179,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
         )
         og_all = S["acc"][:, pl.ds(qd + 2 * kd, qd)]
         o_in = jax.nn.sigmoid(og_all.astype(bf16).astype(f32)) * attn_all
-        if use_tiled_fp8:
-            o_sc_vals, o_sc = _scale_fp8_range(o_in)
-            lhs_o[:, pl.ds(0, qd)] = o_sc_vals.astype(bf16)
-            S["wsel_v"][...] = jnp.broadcast_to(o_sc, (R, LANE))
-        else:
-            lhs_o[:, pl.ds(0, qd)] = o_in.astype(bf16)
+        lhs_o[:, pl.ds(0, qd)] = o_in.astype(bf16)
     else:
 
         def o_in_tile(rows, t):
@@ -1270,12 +1190,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             )
             og = S["acc"][rows, pl.ds(qd + 2 * kd, qd)]
             o_in = jax.nn.sigmoid(og.astype(bf16).astype(f32)) * attn
-            if use_tiled_fp8:
-                o_sc_vals, o_sc = _scale_fp8_range(o_in)
-                lhs_o[rows, pl.ds(0, qd)] = o_sc_vals.astype(bf16)
-                S["wsel_v"][rows] = jnp.broadcast_to(o_sc, (RT, LANE))
-            else:
-                lhs_o[rows, pl.ds(0, qd)] = o_in.astype(bf16)
+            lhs_o[rows, pl.ds(0, qd)] = o_in.astype(bf16)
 
         for_tiles(o_in_tile)
     if ep is not None:
