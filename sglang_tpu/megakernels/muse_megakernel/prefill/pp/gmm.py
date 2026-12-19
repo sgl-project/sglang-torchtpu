@@ -526,6 +526,15 @@ def gmm_pp(
     )
     dims = cfgs.dims
     tiles = cfgs.tiles
+    if isinstance(tiles, PPTiles) and (tiles.out_m or out_prev is not None):
+        # the zero init and the index maps know nothing of the segment
+        if zero_initialize or tiles.out_off % dims.size_lhs_sublane:
+            raise ValueError(
+                f"PPTiles segment {tiles} needs zero_initialize=False and "
+                f"out_off a multiple of {dims.size_lhs_sublane}"
+            )
+        if tiles.out_off + dims.size_m > (tiles.out_m or dims.size_m):
+            raise ValueError(f"PPTiles segment {tiles} past the {tiles.out_m}-row out")
 
     # Prepare block specs.
     rhs_scale_spec = rhs_bias_spec = None

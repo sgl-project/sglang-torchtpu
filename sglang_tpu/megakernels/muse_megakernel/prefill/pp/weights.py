@@ -58,7 +58,7 @@ from sglang_tpu.models.muse_spark import (
 )
 from sglang_tpu.moe.nvfp4_requant import _e2m1_values, _quantize_e2m1_blocks
 
-# Checkpoint block-16, or already requantized to block-256 by the load-time auto requant.
+# Checkpoint block-16, or experts already in block-256 scales.
 _FP4_GROUPS = (16, QBLOCK)
 # Whole experts per compiled requant call: w13's f32 dequant is 128 MiB per expert.
 _REQUANT_CHUNK = 4

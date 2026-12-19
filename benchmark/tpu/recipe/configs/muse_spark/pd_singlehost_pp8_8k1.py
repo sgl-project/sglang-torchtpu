@@ -84,17 +84,8 @@ if SAL:
         )
         _cfg["runtime_env"]["SGLANG_TPU_USE_SEQ_ALONG_LANE_KV"] = "1"
 if PP_KERNEL:
-    PREFILL_CONFIG["runtime_env"].update(
-        {
-            "SGLANG_TPU_MUSE_PP_PREFILL": "1",
-            # the stage's batched RPA as tuned: head-normed output (the stage's o-gate has
-            # no head norm), no running max (QK-normed scores), padded-query skip
-            "SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS": "1e-05",
-            "SGLANG_TPU_RPA_NO_MAX": "1",
-            "SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK": "1",
-            "SGLANG_TPU_RPA_SKIP_PAD_Q": "1",
-            "SGLANG_TPU_RPA_SKIP_PAD_Q_GROUP": "256",
-            "SGLANG_TPU_RPA_SWA_PREFILL_BLOCKS": "512:512",
-            "SGLANG_TPU_RPA_TRANSPOSED": "1",
-        }
-    )
+    if CHUNK % 1024:
+        raise ValueError(
+            f"PREFILL_CHUNK={CHUNK}: the PP stage program tiles rows by 1024"
+        )
+    PREFILL_CONFIG["runtime_env"]["SGLANG_TPU_MUSE_PP_PREFILL"] = "1"

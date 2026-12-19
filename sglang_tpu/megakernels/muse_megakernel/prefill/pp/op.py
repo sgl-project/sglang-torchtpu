@@ -75,7 +75,7 @@ class MusePPStage(torch.nn.Module):
 
     @classmethod
     def from_model(cls, model) -> MusePPStage:
-        from sglang.srt.runtime_context import get_exec, get_parallel
+        from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
         from sglang_tpu.envs import envs as tpu_envs
 
         parallel = get_parallel()
@@ -100,8 +100,13 @@ class MusePPStage(torch.nn.Module):
                 "SGLANG_TPU_MUSE_PP_PREFILL reads SEQ_ALONG_LANE pools "
                 "(SGLANG_TPU_USE_SEQ_ALONG_LANE_KV=1)"
             )
-        bad = [t for t in get_exec().graph.tpu_compile_tokens or () if t % ROW_ALIGN]
-        if bad:
+        if get_disagg().disaggregation_mode != "prefill":
+            raise NotImplementedError(
+                "SGLANG_TPU_MUSE_PP_PREFILL runs P/D prefill engines only (no decode steps)"
+            )
+        tokens = get_exec().graph.tpu_compile_tokens or ()
+        bad = [t for t in tokens if t % ROW_ALIGN]
+        if not tokens or bad:
             raise NotImplementedError(
                 f"SGLANG_TPU_MUSE_PP_PREFILL: tpu_compile_tokens must be multiples of "
                 f"{ROW_ALIGN}, got {bad}"

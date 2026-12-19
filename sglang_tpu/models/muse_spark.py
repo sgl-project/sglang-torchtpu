@@ -56,7 +56,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import WeightsMapper
-from sglang.srt.runtime_context import get_parallel, process_model_config
+from sglang.srt.runtime_context import get_exec, get_parallel, process_model_config
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp8_moe import _free_replaced_storage
@@ -273,6 +273,20 @@ class MuseSparkAttention(nn.Module):
                 f"SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS={kernel_eps} must equal the"
                 f" attention output norm's rms_norm_eps {self.norm_eps}"
             )
+        if self.kernel_out_head_norm:
+            # only the batched backend normalizes; CP partial outputs merge after it
+            kernel = get_exec().kernel
+            backends = {kernel.attention_backend, kernel.prefill_attention_backend}
+            backends.discard(None)
+            if backends != {"pallas_tpu_rpa_batched"} or (
+                parallel.attn_cp_size,
+                parallel.attn_dcp_size,
+            ) != (1, 1):
+                raise ValueError(
+                    "SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS needs pallas_tpu_rpa_batched for "
+                    f"every step and no context parallelism, got {backends}, cp "
+                    f"{parallel.attn_cp_size}, dcp {parallel.attn_dcp_size}"
+                )
         self.query_scale = config.qk_scale_factor
         self.qkv_proj = QKVParallelLinear(
             hidden_size=config.hidden_size,
@@ -501,11 +515,14 @@ def _experts_quant_config(
         quant_config is not None
         and tpu_envs.SGLANG_TPU_ENABLE_MUSE_BF16_FIRST_LAST_LAYER_EXPERTS.get()
     ):
-        if tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.get():
+        if (
+            tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.get()
+            or tpu_envs.SGLANG_TPU_MUSE_PP_PREFILL.get()
+        ):
             raise ValueError(
                 "SGLANG_TPU_ENABLE_MUSE_BF16_FIRST_LAST_LAYER_EXPERTS cannot be "
-                "combined with SGLANG_TPU_MUSE_MEGAKERNEL, which reads only fp4 "
-                "or fp8 experts"
+                "combined with SGLANG_TPU_MUSE_MEGAKERNEL or SGLANG_TPU_MUSE_PP_PREFILL, "
+                "which read only fp4 or fp8 experts"
             )
         return None
     # Quantized on host during load, so single-device PP stages never hold the
@@ -939,9 +956,9 @@ class MuseSparkForConditionalGeneration(nn.Module):
             tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.get() and self.pp_group.world_size == 1
         )
         self._megakernel = None
-        self._pp_stage_enabled = (
-            tpu_envs.SGLANG_TPU_MUSE_PP_PREFILL.get() and self.pp_group.world_size > 1
-        )
+        self._pp_stage_enabled = tpu_envs.SGLANG_TPU_MUSE_PP_PREFILL.get()
+        if self._pp_stage_enabled and self.pp_group.world_size == 1:
+            raise NotImplementedError("SGLANG_TPU_MUSE_PP_PREFILL needs pp_size > 1")
         self._pp_stage: Optional[MusePPStage] = None
 
     @property
