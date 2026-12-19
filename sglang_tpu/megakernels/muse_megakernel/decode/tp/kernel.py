@@ -222,6 +222,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         k.roll_lo = roll_lo
         k.pos_ref = pos_ref
         k.pf_ref = pf_ref
+        k.psw_ref = psw_ref
         k.emb_ref = emb_ref
         W = dict(zip(WEIGHT_NAMES, rest[:nw]))
         k.W = W
@@ -362,12 +363,22 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
 
         k.kv_buf_of = kv_buf_of
         k.swa_group_of = swa_group_of
-        if c.swa_window_table:
-            # every request's sliding window of pages_swa (HBM) into SMEM, once per step: the
-            # SWA layers share n_swa_groups tables, and a request's window spans few entries
-            wn = swa_window_entries(c)
+        swa_cpt_meta = c.swa_chunk_pages * ps
+        swa_meta_ok = bool(
+            c.swa_chunk_pages > 0
+            and c.kv_sal
+            and (swa_cpt_meta & (swa_cpt_meta - 1)) == 0
+        )
+        k.swa_meta_ok = swa_meta_ok
+        if c.swa_window_table or swa_meta_ok:
+            # Compute layer-invariant per-request SWA geometry (and DMA each request's
+            # sliding window of pages_swa into SMEM when swa_window_table is enabled)
+            # once per step before layer 0 so all 46 SWA layers reuse it directly.
+            wn = swa_window_entries(c) if c.swa_window_table else 0
             swa_cpt = (c.swa_chunk_pages or c.chunk_pages) * ps
-            tp_pad = table_entries_padded(c)
+            swa_cp = swa_cpt // ps
+            swa_cpt_shift = swa_cpt.bit_length() - 1
+            tp_pad = table_entries_padded(c) if c.swa_window_table else 0
 
             def swa_win_copy(sg, j):  # psw_base counts TABLE_ALIGN-entry units
                 start = pl.multiple_of(
@@ -380,20 +391,72 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 )
 
             def swa_win_start(j, carry):
-                p_lo = pos_ref[j * q]
-                first_pg = (
-                    jnp.maximum(p_lo - c.window + 1, 0) // swa_cpt * (swa_cpt // ps)
-                )
-                ent = j * c.pages_per_seq + first_pg
-                S["psw_base"][j] = jnp.minimum(
-                    ent // TABLE_ALIGN, (tp_pad - wn) // TABLE_ALIGN
-                )
-                for sg in range(c.n_swa_groups):
-                    swa_win_copy(sg, j).start()
+                r_j = j * q
+                p_lo = pos_ref[r_j]
+                first_tok = jnp.maximum(p_lo - c.window + 1, 0)
+                if swa_meta_ok:
+                    first_ch = jax.lax.shift_right_logical(first_tok, swa_cpt_shift)
+                    first_pg = first_ch * swa_cp
+                else:
+                    first_pg = first_tok // swa_cpt * swa_cp
+                    first_ch = first_tok // swa_cpt
+                max_fp = max(c.pages_per_seq - swa_cp, 0)
+                fp_c = jnp.minimum(first_pg, max_fp)
+                ent = j * c.pages_per_seq + (fp_c if swa_meta_ok else first_pg)
+                if c.swa_window_table:
+                    pb_j = jnp.minimum(ent // TABLE_ALIGN, (tp_pad - wn) // TABLE_ALIGN)
+                    S["psw_base"][j] = pb_j
+                    for sg in range(c.n_swa_groups):
+                        swa_win_copy(sg, j).start()
+                if swa_meta_ok:
+                    last_ch = jax.lax.shift_right_logical(
+                        jnp.maximum(p_lo - 1, 0), swa_cpt_shift
+                    )
+                    n_ch = jnp.where(
+                        jnp.logical_and(r_j < n_live, p_lo > 0),
+                        last_ch - first_ch + 1,
+                        0,
+                    )
+                    mn = p_lo
+                    mx = p_lo
+                    for t in range(1, q):
+                        pt = pos_ref[r_j + t]
+                        mn = jnp.minimum(mn, pt)
+                        mx = jnp.maximum(mx, pt)
+                    cf = jax.lax.shift_right_logical(
+                        jnp.maximum(mx - c.window + 1, 0) + (swa_cpt - 1),
+                        swa_cpt_shift,
+                    )
+                    ce = jax.lax.shift_right_logical(
+                        jnp.maximum(jnp.minimum(p_lo, mn), 0), swa_cpt_shift
+                    )
+                    clo = jnp.clip(cf - first_ch, 0, n_ch)
+                    chi = jnp.clip(ce - first_ch, clo, n_ch)
+                    # bit 0: exact 4-chunk fast path (paired SWA); bit 1: 4-chunk prefix (single SWA)
+                    f4_flags = jnp.where(
+                        (clo == 1) & (chi == 4),
+                        jnp.where(n_ch == 4, jnp.int32(3), jnp.int32(2)),
+                        jnp.int32(0),
+                    )
+                    max_u_pg = jnp.maximum(max_fp - fp_c, 0)
+                    if c.swa_window_table:
+                        pg_base = (
+                            j * wn + (j * c.pages_per_seq - pb_j * TABLE_ALIGN) + fp_c
+                        )
+                    else:
+                        pg_base = j * c.pages_per_seq + fp_c
+                    S["swa_meta"][j] = first_ch
+                    S["swa_meta"][c.n_req + j] = n_ch
+                    S["swa_meta"][2 * c.n_req + j] = f4_flags
+                    S["swa_meta"][3 * c.n_req + j] = pg_base
+                    S["swa_meta"][4 * c.n_req + j] = max_u_pg
                 return carry
 
             jax.lax.fori_loop(0, c.n_req, swa_win_start, 0)
-            pltpu.make_async_copy(S["psw_win"], S["psw_win"], S["psw_sem"].at[0]).wait()
+            if c.swa_window_table:
+                pltpu.make_async_copy(
+                    S["psw_win"], S["psw_win"], S["psw_sem"].at[0]
+                ).wait()
 
         def swa_page(sg, j, ent):
             """pages_swa[sg, ent], an entry of request j's window."""
@@ -858,7 +921,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             _dispatch(l, KV, leaf, only)
 
         def ring_fp8(geo):
-            return c.kv_ring_fp8 and geo.is_global is True
+            return c.kv_ring_fp8 and isinstance(geo.is_global, bool)
 
         def kv_ring_ref(geo):
             """The KV chunk ring.

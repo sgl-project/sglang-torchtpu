@@ -66,7 +66,9 @@ class KernelCtx:
     KV: tuple[Ref, ...]
     emb_ref: Ref
     pf_ref: Ref
+    psw_ref: Ref
     pos_ref: Ref
+    swa_meta_ok: bool
     hid_out: Ref
     aux_out: Ref
     newkv_out: Ref
