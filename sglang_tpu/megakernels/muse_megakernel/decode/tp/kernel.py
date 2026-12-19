@@ -761,6 +761,11 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             f = c.chunk_pages // geo.cp
             if f == 1:
                 return slot, pi
+            if (f & (f - 1)) == 0:
+                return (
+                    jax.lax.shift_right_logical(slot, f.bit_length() - 1),
+                    jnp.bitwise_and(slot, f - 1) * geo.cp + pi,
+                )
             return slot // f, (slot % f) * geo.cp + pi
 
         def chunk_pages_of(geo, sg, j, ci):
@@ -782,10 +787,15 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             (unrolled per-chunk code in every leaf bloats the kernel).
             """
             sg = 0 if geo.is_global is True else swa_group_of(l)
+            kr_pow2 = (geo.kr & (geo.kr - 1)) == 0
 
             def leaf(ref):
                 def one(u, carry):
-                    slot = (slot0 + u) % geo.kr
+                    slot = (
+                        jnp.bitwise_and(slot0 + u, geo.kr - 1)
+                        if kr_pow2
+                        else (slot0 + u) % geo.kr
+                    )
                     for pi, page in enumerate(chunk_pages_of(geo, sg, j, ci0 + u)):
                         start_page(ref, page, geo, slot, pi)
                     return carry

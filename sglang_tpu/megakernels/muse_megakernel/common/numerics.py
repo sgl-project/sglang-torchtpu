@@ -12,6 +12,23 @@ from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
 
 
 # ----------------------------------------------------------------------------- small helpers
+def _add_lane_sq(acc, x):
+    """Accumulate sum of squares of ``x`` (width a multiple of ``LANE``) into ``acc`` ``[rows, LANE]``.
+
+    Uses a balanced pairwise tree across lane tiles so the reduction chain is
+    ``log2(width / LANE)`` deep instead of linear.
+    """
+    sq = x * x
+    n = sq.shape[1] // LANE
+    parts = [sq[:, kk * LANE : (kk + 1) * LANE] for kk in range(n)]
+    while len(parts) > 1:
+        nxt = [parts[i] + parts[i + 1] for i in range(0, len(parts) - 1, 2)]
+        if len(parts) % 2:
+            nxt.append(parts[-1])
+        parts = nxt
+    return acc + parts[0]
+
+
 def _rms(x, eps, w=None):
     x32 = x.astype(jnp.float32)
     y = x32 * jax.lax.rsqrt(jnp.mean(jnp.square(x32), axis=-1, keepdims=True) + eps)
@@ -94,42 +111,107 @@ def _topk_iter(scores, k):
     return ids, picks
 
 
-def _topk_xpose(sc, bias, k, router_eps, route_scale):
+def _rope_swap_sublanes(y_t):
+    """Swap adjacent sublane pairs (0<->1, 2<->3, ..., 6<->7) within each 8-row vreg.
+
+    Every interleaved RoPE pair lies within a single 8-sublane vreg, so per-vreg
+    ``take_along_axis(..., axis=0)`` lowers to a single ``vperm.slane`` instead of
+    two cross-vreg ``pltpu.roll`` + ``vsel`` chains.
+    """
+    n_rows, n_cols = y_t.shape
+    assert n_rows % 8 == 0
+    perm8 = jax.lax.broadcasted_iota(jnp.int32, (8, n_cols), 0) ^ 1
+    if n_rows == 8:
+        return jnp.take_along_axis(y_t, perm8, axis=0)
+    return jnp.concatenate(
+        [
+            jnp.take_along_axis(y_t[i : i + 8], perm8, axis=0)
+            for i in range(0, n_rows, 8)
+        ],
+        axis=0,
+    )
+
+
+def _gather_bias(bias, ids_t):
+    """Gather ``bias[0, ids_t]`` for ``bias`` ``[1, E]`` (``E % LANE == 0``) and ``ids_t`` ``[k, LANE]``."""
+    k_rows = ids_t.shape[0]
+    E = bias.shape[1]
+    k8 = -(-k_rows // 8) * 8
+    ids_p = (
+        ids_t
+        if k8 == k_rows
+        else jnp.concatenate([ids_t, jnp.zeros((k8 - k_rows, LANE), jnp.int32)], axis=0)
+    )
+    lo = jnp.bitwise_and(ids_p, LANE - 1)
+    b0 = jnp.broadcast_to(bias[:, :LANE], (k8, LANE))
+    res = jnp.take_along_axis(b0, lo, axis=1)
+    for blk in range(1, E // LANE):
+        bk = jnp.broadcast_to(bias[:, blk * LANE : (blk + 1) * LANE], (k8, LANE))
+        res = jnp.where(
+            (ids_p >= blk * LANE) & (ids_p < (blk + 1) * LANE),
+            jnp.take_along_axis(bk, lo, axis=1),
+            res,
+        )
+    return res[:k_rows]
+
+
+def _topk_xpose(sc, bias, k, router_eps, route_scale, loop_rounds: bool = False):
     """Transposed batched top-k for up to LANE rows (zero cross-lane XLU reductions).
 
     ``sc`` is ``[br, E]`` f32 (``1 <= br <= LANE``, ``E % LANE == 0``), ``bias`` is
-    ``[1, E]`` f32. Transposes to ``[E, LANE]`` once so all ``k`` max / tie-break /
-    gather rounds reduce vertically along sublanes, then transposes ``[2*k, LANE]``
-    back in a single 128x128 XLU op.
+    ``[1, E]`` f32. Transposes ``sc + bias`` to ``[E, LANE]`` once so all ``k`` max /
+    tie-break rounds reduce vertically along sublanes with only ``s_t`` (32 vregs)
+    live, recovers ``wsel = m - bias[ids]`` via lane gathers on 1 vreg, then
+    transposes ``[2*k, LANE]`` back in a single 128x128 XLU op.
     """
     br, E = sc.shape
     assert 1 <= br <= LANE and E % LANE == 0
     fast = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_TOPK", "1")) >= 1
     if fast and 2 * k <= LANE:
+        s_pad = sc + bias
         if br < LANE:
-            # Pack bias in row br so one transpose yields both sc_t and bias_t.
-            pad_n = LANE - br - 1
-            parts = [sc, bias] + (
-                [jnp.zeros((pad_n, E), jnp.float32)] if pad_n > 0 else []
+            s_pad = jnp.concatenate(
+                [s_pad, jnp.zeros((LANE - br, E), jnp.float32)], axis=0
             )
-            both_t = jnp.transpose(jnp.concatenate(parts, axis=0))  # [E, LANE]
-            sc_t = both_t
-            bias_col = jnp.broadcast_to(both_t[:, br : br + 1], (E, LANE))
-            s_t = sc_t + bias_col
-        else:
-            sc_t = jnp.transpose(sc)
-            s_t = jnp.transpose(sc + bias)
+        s_t = jnp.transpose(s_pad)  # [E, LANE]: only 32 vregs live across k rounds
         idx_t = jax.lax.broadcasted_iota(jnp.int32, (E, LANE), 0)
-        ids_rows = []
-        wsel_rows = []
-        for _ in range(k):
-            m = jnp.max(s_t, axis=0, keepdims=True)
-            sel = jnp.min(jnp.where(s_t == m, idx_t, E), axis=0, keepdims=True)
-            pick = idx_t == sel
-            ids_rows.append(sel)
-            wsel_rows.append(jnp.sum(jnp.where(pick, sc_t, 0.0), axis=0, keepdims=True))
-            s_t = jnp.where(pick, -jnp.inf, s_t)
-        wsel_t = jnp.concatenate(wsel_rows, axis=0)  # [k, LANE]
+
+        def _topk_round(r_i, carry):
+            s_cur, ids_acc, m_acc = carry
+            m = jnp.max(s_cur, axis=0, keepdims=True)
+            sel = jnp.min(jnp.where(s_cur == m, idx_t, E), axis=0, keepdims=True)
+            rmask = jax.lax.broadcasted_iota(jnp.int32, (k, LANE), 0) == r_i
+            ids_acc = jnp.where(rmask, jnp.broadcast_to(sel, (k, LANE)), ids_acc)
+            m_acc = jnp.where(rmask, jnp.broadcast_to(m, (k, LANE)), m_acc)
+            s_next = jnp.where(idx_t == sel, -jnp.inf, s_cur)
+            return s_next, ids_acc, m_acc
+
+        if (
+            loop_rounds
+            and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_TOPK_LOOP", "1")) >= 1
+        ):
+            _, ids_t, m_t = jax.lax.fori_loop(
+                0,
+                k,
+                _topk_round,
+                (
+                    s_t,
+                    jnp.zeros((k, LANE), jnp.int32),
+                    jnp.zeros((k, LANE), jnp.float32),
+                ),
+            )
+        else:
+            ids_rows = []
+            m_rows = []
+            for _ in range(k):
+                m = jnp.max(s_t, axis=0, keepdims=True)
+                sel = jnp.min(jnp.where(s_t == m, idx_t, E), axis=0, keepdims=True)
+                ids_rows.append(sel)
+                m_rows.append(m)
+                s_t = jnp.where(idx_t == sel, -jnp.inf, s_t)
+            ids_t = jnp.concatenate(ids_rows, axis=0)  # [k, LANE]
+            m_t = jnp.concatenate(m_rows, axis=0)  # [k, LANE]
+        wsel_t = m_t - _gather_bias(bias, ids_t)
         wsel_t = (
             wsel_t / (jnp.sum(wsel_t, axis=0, keepdims=True) + router_eps) * route_scale
         )
@@ -137,7 +219,7 @@ def _topk_xpose(sc, bias, k, router_eps, route_scale):
         wsel_i32 = jax.lax.bitcast_convert_type(wsel_t, jnp.int32)
         packed_t = jnp.concatenate(
             [
-                jnp.concatenate(ids_rows, axis=0),
+                ids_t,
                 wsel_i32,
                 jnp.zeros((LANE - 2 * k, LANE), jnp.int32),
             ],

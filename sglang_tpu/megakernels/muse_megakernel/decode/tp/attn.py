@@ -27,6 +27,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.control import (
 from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
     _heads_rms,
     _rope_roll,
+    _rope_swap_sublanes,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
@@ -83,70 +84,160 @@ def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
         qkvg[:, qd + kd : qd + 2 * kd],
         qkvg[:, qd + 2 * kd :],
     )
-    qn = _heads_rms(qv, hq, hd, c.rms_eps, gain=c.scale_query_by)
-    kn = _heads_rms(kv_, hkv, hd, c.rms_eps)
-    qn = jnp.where(use_rope, _rope_roll(qn, hq, hd, cos_x, sin_x), qn)
-    kn = jnp.where(use_rope, _rope_roll(kn, hkv, hd, cos_x, sin_x), kn)
-    # the pool's bf16 rounding of K/V, as in the native path (K after norm+rope)
-    own_dt = c.kv_dtype
-    kb = kn.astype(own_dt).astype(jnp.bfloat16)
-    vb = vv.astype(own_dt).astype(jnp.bfloat16)
-    zpad = jnp.zeros((R, pd - hd), jnp.bfloat16)
-    # ---- this step's K/V rows go out to newkv (scattered into the pools by kv_write_call);
-    # attention reads them from VMEM, the cache only for positions before them.
-    if c.kv_sal:  # [slot * words + word, row]: an identity matmul transposes exactly
-        eye = (
-            jax.lax.broadcasted_iota(jnp.int32, (hd, hd), 0)
-            == jax.lax.broadcasted_iota(jnp.int32, (hd, hd), 1)
-        ).astype(jnp.bfloat16)
-        S["kv_row"][...] = jnp.concatenate(
-            [
-                pltpu.bitcast(
-                    jax.lax.dot_general(
-                        eye,
-                        x[:, h * hd : (h + 1) * hd],
-                        (((1,), (1,)), ((), ())),
-                        preferred_element_type=jnp.float32,
-                    ).astype(c.kv_dtype),
-                    jnp.uint32,
-                )
-                for h in range(hkv)
-                for x in (kb, vb)
-            ],
-            axis=0,
-        )
-    for r in range(0 if c.kv_sal else R):
-        if c.kv_packed:  # the projection row already holds the heads side by side
-            S["kv_row"][r] = jnp.concatenate(
-                [kb[r : r + 1], vb[r : r + 1]], axis=0
-            ).reshape(1, 2, pd)
-            continue
-        parts = []
-        for h in range(hkv):
-            parts.append(
-                jnp.concatenate(
-                    [kb[r : r + 1, h * hd : (h + 1) * hd], zpad[r : r + 1]],
-                    axis=1,
-                )
-            )
-            parts.append(
-                jnp.concatenate(
-                    [vb[r : r + 1, h * hd : (h + 1) * hd], zpad[r : r + 1]],
-                    axis=1,
-                )
-            )
-        S["kv_row"][r] = jnp.concatenate(parts, axis=0).reshape(hkv, 2, pd)
-    kv_out_cp = pltpu.make_async_copy(
-        S["kv_row"], newkv_out.at[l], S["kv_row_sem"].at[0]
+    untiled_qkv_xpose = bool(
+        int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_QKV_XPOSE", "1")) >= 1
+        and c.kv_sal
+        and hd == 64
+        and hq % 2 == 0
+        and hkv == 2
+        and 32 <= R <= LANE
+        and R % 8 == 0
     )
-    kv_out_cp.start()
+    if untiled_qkv_xpose:
+        sgn_hd = jnp.where(
+            (jax.lax.broadcasted_iota(jnp.int32, (hd, LANE), 0) % 2) == 0,
+            jnp.float32(-1.0),
+            jnp.float32(1.0),
+        )
 
-    # ---- attention per live request (rows of one request share their page fetches), in a
-    # runtime loop: the body is emitted once, not once per bucket slot
-    S["qn_s"][...] = qn
-    S["kb_s"][...] = kb.astype(jnp.float32)
-    S["vb_s"][...] = vb.astype(jnp.float32)
-    S["attn_buf"][...] = jnp.zeros((R, c.q_dim), jnp.float32)
+        def _pad_r(x):
+            if R == LANE:
+                return x
+            return jnp.concatenate([x, jnp.zeros((LANE - R, LANE), x.dtype)], axis=0)
+
+        def _rms_2h_u(x_b, cos_h, sin_hs, do_rope, gain=1.0):
+            x_t = jnp.transpose(_pad_r(x_b))
+            sq = x_t * x_t
+            s0 = jax.lax.rsqrt(jnp.mean(sq[:hd], axis=0, keepdims=True) + c.rms_eps)
+            s1 = jax.lax.rsqrt(jnp.mean(sq[hd:], axis=0, keepdims=True) + c.rms_eps)
+            if gain != 1.0:
+                s0 = s0 * gain
+                s1 = s1 * gain
+            y0 = x_t[:hd] * s0
+            y1 = x_t[hd:] * s1
+            if do_rope:
+                y0 = y0 * cos_h + _rope_swap_sublanes(y0) * sin_hs
+                y1 = y1 * cos_h + _rope_swap_sublanes(y1) * sin_hs
+            return jnp.concatenate([y0, y1], axis=0)
+
+        def _run_u_qkv(do_rope: bool):
+            if do_rope:
+                cs_t = jnp.transpose(_pad_r(jnp.concatenate([cos_x, sin_x], axis=1)))
+                cos_h = cs_t[:hd]
+                sin_hs = sgn_hd * cs_t[hd:]
+            else:
+                cos_h = sin_hs = None
+            for p in range(hq // 2):
+                qn_t = _rms_2h_u(
+                    qv[:, p * LANE : (p + 1) * LANE],
+                    cos_h,
+                    sin_hs,
+                    do_rope,
+                    gain=c.scale_query_by,
+                )
+                S["qn_s"][:, pl.ds(p * LANE, LANE)] = jnp.transpose(qn_t)[:R]
+            kn_t = _rms_2h_u(kv_, cos_h, sin_hs, do_rope, gain=1.0)
+            kq_t = kn_t.astype(c.kv_dtype)
+            S["kb_s"][...] = jnp.transpose(
+                kq_t.astype(jnp.bfloat16).astype(jnp.float32)
+            )[:R]
+            vq_t = jnp.transpose(_pad_r(vv)).astype(c.kv_dtype)
+            S["vb_s"][...] = (
+                vv.astype(c.kv_dtype).astype(jnp.bfloat16).astype(jnp.float32)
+            )
+            S["kv_row"][...] = jnp.concatenate(
+                [
+                    pltpu.bitcast(kq_t[:hd], jnp.uint32)[:, :R],
+                    pltpu.bitcast(vq_t[:hd], jnp.uint32)[:, :R],
+                    pltpu.bitcast(kq_t[hd:], jnp.uint32)[:, :R],
+                    pltpu.bitcast(vq_t[hd:], jnp.uint32)[:, :R],
+                ],
+                axis=0,
+            )
+
+        if isinstance(use_rope, bool):
+            _run_u_qkv(use_rope)
+        else:
+            jax.lax.cond(
+                use_rope,
+                lambda: _run_u_qkv(True),
+                lambda: _run_u_qkv(False),
+            )
+        kv_out_cp = pltpu.make_async_copy(
+            S["kv_row"], newkv_out.at[l], S["kv_row_sem"].at[0]
+        )
+        kv_out_cp.start()
+
+        @pl.when(n_live < R)
+        def _zero_attn_buf():
+            S["attn_buf"][...] = jnp.zeros((R, c.q_dim), jnp.float32)
+    else:
+        qn = _heads_rms(qv, hq, hd, c.rms_eps, gain=c.scale_query_by)
+        kn = _heads_rms(kv_, hkv, hd, c.rms_eps)
+        qn = jnp.where(use_rope, _rope_roll(qn, hq, hd, cos_x, sin_x), qn)
+        kn = jnp.where(use_rope, _rope_roll(kn, hkv, hd, cos_x, sin_x), kn)
+        # the pool's bf16 rounding of K/V, as in the native path (K after norm+rope)
+        own_dt = c.kv_dtype
+        kb = kn.astype(own_dt).astype(jnp.bfloat16)
+        vb = vv.astype(own_dt).astype(jnp.bfloat16)
+        zpad = jnp.zeros((R, pd - hd), jnp.bfloat16)
+        # ---- this step's K/V rows go out to newkv (scattered into the pools by kv_write_call);
+        # attention reads them from VMEM, the cache only for positions before them.
+        if (
+            c.kv_sal
+        ):  # [slot * words + word, row]: an identity matmul transposes exactly
+            eye = (
+                jax.lax.broadcasted_iota(jnp.int32, (hd, hd), 0)
+                == jax.lax.broadcasted_iota(jnp.int32, (hd, hd), 1)
+            ).astype(jnp.bfloat16)
+            S["kv_row"][...] = jnp.concatenate(
+                [
+                    pltpu.bitcast(
+                        jax.lax.dot_general(
+                            eye,
+                            x[:, h * hd : (h + 1) * hd],
+                            (((1,), (1,)), ((), ())),
+                            preferred_element_type=jnp.float32,
+                        ).astype(c.kv_dtype),
+                        jnp.uint32,
+                    )
+                    for h in range(hkv)
+                    for x in (kb, vb)
+                ],
+                axis=0,
+            )
+        for r in range(0 if c.kv_sal else R):
+            if c.kv_packed:  # the projection row already holds the heads side by side
+                S["kv_row"][r] = jnp.concatenate(
+                    [kb[r : r + 1], vb[r : r + 1]], axis=0
+                ).reshape(1, 2, pd)
+                continue
+            parts = []
+            for h in range(hkv):
+                parts.append(
+                    jnp.concatenate(
+                        [kb[r : r + 1, h * hd : (h + 1) * hd], zpad[r : r + 1]],
+                        axis=1,
+                    )
+                )
+                parts.append(
+                    jnp.concatenate(
+                        [vb[r : r + 1, h * hd : (h + 1) * hd], zpad[r : r + 1]],
+                        axis=1,
+                    )
+                )
+            S["kv_row"][r] = jnp.concatenate(parts, axis=0).reshape(hkv, 2, pd)
+        kv_out_cp = pltpu.make_async_copy(
+            S["kv_row"], newkv_out.at[l], S["kv_row_sem"].at[0]
+        )
+        kv_out_cp.start()
+
+        # ---- attention per live request (rows of one request share their page fetches), in a
+        # runtime loop: the body is emitted once, not once per bucket slot
+        S["qn_s"][...] = qn
+        S["kb_s"][...] = kb.astype(jnp.float32)
+        S["vb_s"][...] = vb.astype(jnp.float32)
+        S["attn_buf"][...] = jnp.zeros((R, c.q_dim), jnp.float32)
     with _scope("attn_core"):
         n_req_live = jnp.minimum((n_live + q - 1) // q, c.n_req)
         per_geom(
@@ -154,11 +245,31 @@ def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
             lambda geo: run_attention_requests(geo, l, n_req_live),
         )
         kv_out_cp.wait()
-    attn = S["attn_buf"][...]
-    attn = _heads_rms(attn, hq, hd, c.rms_eps).astype(jnp.bfloat16).astype(jnp.float32)
-    attn = (jax.nn.sigmoid(og.astype(jnp.bfloat16).astype(jnp.float32)) * attn).astype(
-        jnp.bfloat16
-    )
+    if untiled_qkv_xpose:
+        o_parts = []
+        for p in range(hq // 2):
+            a_t = jnp.transpose(_pad_r(S["attn_buf"][:, pl.ds(p * LANE, LANE)]))
+            sq = a_t * a_t
+            s0 = jax.lax.rsqrt(jnp.mean(sq[:hd], axis=0, keepdims=True) + c.rms_eps)
+            s1 = jax.lax.rsqrt(jnp.mean(sq[hd:], axis=0, keepdims=True) + c.rms_eps)
+            y_t = jnp.concatenate([a_t[:hd] * s0, a_t[hd:] * s1], axis=0)
+            attn_p = jnp.transpose(y_t)[:R].astype(jnp.bfloat16).astype(jnp.float32)
+            og_p = og[:, p * LANE : (p + 1) * LANE]
+            o_parts.append(
+                (
+                    jax.nn.sigmoid(og_p.astype(jnp.bfloat16).astype(jnp.float32))
+                    * attn_p
+                ).astype(jnp.bfloat16)
+            )
+        attn = o_parts[0] if len(o_parts) == 1 else jnp.concatenate(o_parts, axis=1)
+    else:
+        attn = S["attn_buf"][...]
+        attn = (
+            _heads_rms(attn, hq, hd, c.rms_eps).astype(jnp.bfloat16).astype(jnp.float32)
+        )
+        attn = (
+            jax.nn.sigmoid(og.astype(jnp.bfloat16).astype(jnp.float32)) * attn
+        ).astype(jnp.bfloat16)
     if o_rs_streamed:
         with _scope("o_mv"):
             send, finish = coll.reduce_scatter_cols_streamed(
@@ -1862,19 +1973,49 @@ def _request_swa_attention_body(
         )
         return p_lo_jj, first_ch_jj, n_ch_jj
 
-    def swa_issue_next(jj, slot0):
-        """Issue request jj's SWA window DMAs with unsigned ring indexing in one dispatch."""
-        if not (c.swa_window_table and f_sub == 2 and kr_pow2 and geo.cp == 2):
-            kv_prologue(geo, l, jj, slot0)
+    # Batch prefetch across G=4 requests per 46-way layer dispatch walk when 5*W <= KR_g
+    # (disjoint ring slots: active j occupies [j*W, (j+1)*W), prefetched j+1..j+4 occupy
+    # [(j+1)*W, (j+5)*W), all prior < j are already consumed). Cuts 46-way dispatch SALU 4x.
+    swa_fast_issue = bool(c.swa_window_table and f_sub == 2 and kr_pow2 and geo.cp == 2)
+    swa_batch_g = (
+        4
+        if (
+            swa_pre
+            and swa_fast_issue
+            and c.n_req >= 32
+            and 5 * W <= KR_g
+            and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_SWA_BATCH_PRE", "1")) >= 1
+        )
+        else 1
+    )
+
+    def _swa_start_page(ref, page, e, col_off, sem):
+        pltpu.make_async_copy(
+            k.page_src(ref, page),
+            kv_ring_swa.at[e, :, pl.ds(pl.multiple_of(col_off, LANE), ps)],
+            sem,
+        ).start()
+
+    def swa_issue_range(r_lo, r_hi):
+        """Issue SWA window DMAs for requests [r_lo, r_hi) in a single layer dispatch."""
+        if not swa_fast_issue:
+            # Fallback for non-window-table or non-2-page SWA geometry (r_hi == r_lo + 1).
+            nxt_sbase = (
+                jnp.bitwise_and(r_lo * W, kr_mask) if kr_pow2 else (r_lo * W) % KR_g
+            )
+            kv_prologue(geo, l, r_lo, nxt_sbase)
             return
-        _, ci0, n_next = swa_req_geom(jj)
-        n_issue = jnp.minimum(n_next, KR_g)
         sg = k.swa_group_of(l)
         wn = swa_window_entries(c)
-        win_off = (sg * c.n_req + jj) * wn
-        base = S["psw_base"][jj] * TABLE_ALIGN
-        seq_base = jj * c.pages_per_seq
         max_pg = c.pages_per_seq - 1
+        # Every valid request jj < n_req with even pages_per_seq has pg0_no = 2*(ci0+u) even,
+        # so clamping pg0 = min(pg0_no, max_pg - 1) keeps both pg0 and pg0+1 in-bounds and
+        # within [base, base + wn - 1] (wn >= 256 > TABLE_ALIGN + 2*max_swa_chunks).
+        fast_idx = bool(
+            c.pages_per_seq % 2 == 0
+            and c.n_pages_entries == c.n_req * c.pages_per_seq
+            and wn >= TABLE_ALIGN + 2 * ((c.window + cpt_g - 2) // cpt_g + 1)
+        )
         max_ent = c.n_pages_entries - 1
         only_swa = None
         if not c.kv_buf_map and c.swa_chunk_pages:
@@ -1882,29 +2023,45 @@ def _request_swa_attention_body(
             only_swa = [x for x in range(c.n_layers) if x not in gl]
 
         def leaf(ref):
-            def one_chunk(u, carry):
-                slot = jnp.bitwise_and(slot0 + u, kr_mask)
-                e = jax.lax.shift_right_logical(slot, 1)
-                p0_off = jax.lax.shift_left(jnp.bitwise_and(slot, 1), cpt_shift)
-                pg0_no = jax.lax.shift_left(ci0 + u, 1)
-                ent0 = jnp.minimum(seq_base + jnp.minimum(pg0_no, max_pg), max_ent)
-                ent1 = jnp.minimum(seq_base + jnp.minimum(pg0_no + 1, max_pg), max_ent)
-                page0 = S["psw_win"][win_off + jnp.clip(ent0 - base, 0, wn - 1)]
-                page1 = S["psw_win"][win_off + jnp.clip(ent1 - base, 0, wn - 1)]
-                sem = S["kv_chunk_sems"].at[slot]
-                pltpu.make_async_copy(
-                    k.page_src(ref, page0),
-                    kv_ring_swa.at[e, :, pl.ds(pl.multiple_of(p0_off, LANE), ps)],
-                    sem,
-                ).start()
-                pltpu.make_async_copy(
-                    k.page_src(ref, page1),
-                    kv_ring_swa.at[e, :, pl.ds(pl.multiple_of(p0_off + ps, LANE), ps)],
-                    sem,
-                ).start()
-                return carry
+            def one_req(jj, _c):
+                slot0 = jnp.bitwise_and(jj * W, kr_mask)
+                _, ci0, n_next = swa_req_geom(jj)
+                n_issue = jnp.minimum(n_next, KR_g)
+                win_off = (sg * c.n_req + jj) * wn
+                base = S["psw_base"][jj] * TABLE_ALIGN
+                seq_base = jj * c.pages_per_seq
+                rel_base = win_off + (seq_base - base)
 
-            jax.lax.fori_loop(0, n_issue, one_chunk, 0)
+                def one_chunk(u, carry):
+                    slot = jnp.bitwise_and(slot0 + u, kr_mask)
+                    e = jax.lax.shift_right_logical(slot, 1)
+                    p0_off = jax.lax.shift_left(jnp.bitwise_and(slot, 1), cpt_shift)
+                    pg0_no = jax.lax.shift_left(ci0 + u, 1)
+                    if fast_idx:
+                        idx0 = rel_base + jnp.minimum(pg0_no, max_pg - 1)
+                        page0 = S["psw_win"][idx0]
+                        page1 = S["psw_win"][idx0 + 1]
+                    else:
+                        ent0 = jnp.minimum(
+                            seq_base + jnp.minimum(pg0_no, max_pg), max_ent
+                        )
+                        ent1 = jnp.minimum(
+                            seq_base + jnp.minimum(pg0_no + 1, max_pg), max_ent
+                        )
+                        page0 = S["psw_win"][win_off + jnp.clip(ent0 - base, 0, wn - 1)]
+                        page1 = S["psw_win"][win_off + jnp.clip(ent1 - base, 0, wn - 1)]
+                    sem = S["kv_chunk_sems"].at[slot]
+                    _swa_start_page(ref, page0, e, p0_off, sem)
+                    _swa_start_page(ref, page1, e, p0_off + ps, sem)
+                    return carry
+
+                jax.lax.fori_loop(0, n_issue, one_chunk, 0)
+                return _c
+
+            if swa_batch_g == 1:
+                one_req(r_lo, 0)
+            else:
+                jax.lax.fori_loop(r_lo, r_hi, one_req, 0)
 
         if c.kv_buf_map:
             _dispatch(k.kv_buf_of(l), k.KV_BUFS, leaf)
@@ -1913,16 +2070,19 @@ def _request_swa_attention_body(
 
     p_lo, first_ch, n_ch = swa_req_geom(j)
     if swa_pre and not skip_prefetch:
+        if swa_batch_g > 1:
 
-        @pl.when(j + 1 < n_req_live)
-        def _():
-            with _scope("kv_prologue"):
-                nxt_sbase = (
-                    jnp.bitwise_and((j + 1) * W, kr_mask)
-                    if kr_pow2
-                    else ((j + 1) * W) % KR_g
-                )
-                swa_issue_next(j + 1, nxt_sbase)
+            @pl.when((jnp.bitwise_and(j, swa_batch_g - 1) == 0) & (j + 1 < n_req_live))
+            def _():
+                with _scope("kv_prologue"):
+                    swa_issue_range(j + 1, jnp.minimum(j + 1 + swa_batch_g, n_req_live))
+
+        else:
+
+            @pl.when(j + 1 < n_req_live)
+            def _():
+                with _scope("kv_prologue"):
+                    swa_issue_range(j + 1, j + 2)
 
     # Query layout (h, gi, t): scale before splitting so only q rows are multiplied.
     # For q == 4, load one 8-row aligned VMEM block instead of 4 strided 1-row loads.
@@ -2609,7 +2769,7 @@ def _request_swa_attention_body(
         @pl.when(j + 1 < n_req_live)
         def _():
             with _scope("kv_prologue"):
-                swa_issue_next(j + 1, jnp.int32(0))
+                kv_prologue(geo, l, j + 1)
 
     with _scope("own_rows"):
         q8 = -(-q // 8) * 8

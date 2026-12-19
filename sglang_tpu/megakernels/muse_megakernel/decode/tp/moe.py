@@ -185,7 +185,7 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
         bias = sm[SMALL["expert_bias"] : SMALL["expert_bias"] + 1, :Ep]
         min_xpose_r = (
             16
-            if int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_TOPK_SMALL", "0")) >= 1
+            if int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_TOPK_SMALL", "1")) >= 1
             else 64
         )
         if c.topk_xpose and c.topk_iter and min_xpose_r <= R <= LANE and R % 8 == 0:
