@@ -131,7 +131,9 @@ class KernelCtx:
     hag_sent: Fn
     hag_start: Fn
     # ---- sections (partials of the split-out modules)
+    kv_prologue_step: Fn
     request_attention_body: Fn
+    run_attention_requests: Fn
     unique_experts: Fn
     route_tiled: Fn
     attention_tiled: Fn

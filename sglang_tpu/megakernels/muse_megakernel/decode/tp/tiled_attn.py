@@ -323,7 +323,6 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     hd = k.hd
     hkv = k.hkv
     hq = k.hq
-    kv_prologue = k.kv_prologue
     me = k.me
     mv_tiled = k.mv_tiled
     n_live = k.n_live
@@ -333,7 +332,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     per_geom = k.per_geom
     q = k.q
     rcopy = k.rcopy
-    request_attention_body = k.request_attention_body
+    run_attention_requests = k.run_attention_requests
     tile_pass = k.tile_pass
     tiled_fold_lhs = k.tiled_fold_lhs
     tsem = k.tsem
@@ -341,7 +340,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     vpads_tiles = k.vpads_tiles
     ws = k.ws
     yw = k.yw
-    per_geom(is_global, lambda geo: kv_prologue(geo, l, 0))
+    k.kv_prologue_step(is_global, l)
     qd, kd = c.q_dim, c.kv_dim
     if pend:
         psmr = S["smalls"].at[(l + 1) % 2]
@@ -729,15 +728,10 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     kv_out_cp.start()
     with _scope("attn_core"):
         n_req_live = jnp.minimum((n_live + q - 1) // q, c.n_req)
-
-        def run_geom(geo):
-            def req_loop(j, carry):
-                request_attention_body(geo, l, j, n_req_live)
-                return carry
-
-            jax.lax.fori_loop(0, n_req_live, req_loop, 0)
-
-        per_geom(is_global, run_geom)
+        per_geom(
+            is_global,
+            lambda geo: run_attention_requests(geo, l, n_req_live),
+        )
         kv_out_cp.wait()
 
     mr_mv = min(R, c.mv_rows)

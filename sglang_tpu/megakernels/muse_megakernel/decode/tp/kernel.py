@@ -930,10 +930,18 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
 
         k.rows_at = rows_at
 
+        kv_prologue_step = functools.partial(untiled_attn.kv_prologue_step, k)
+        k.kv_prologue_step = kv_prologue_step
+
         request_attention_body = functools.partial(
             untiled_attn.request_attention_body, k
         )
         k.request_attention_body = request_attention_body
+
+        run_attention_requests = functools.partial(
+            untiled_attn.run_attention_requests, k
+        )
+        k.run_attention_requests = run_attention_requests
 
         # ------------------------------------------------------------ MoE
         Rc = c.rows_per_dev
