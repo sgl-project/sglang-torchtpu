@@ -552,8 +552,23 @@ Multi-turn / agentic serving (90% prefix-cache hit), within a TPOT p90 of 30 ms:
 The fixed-acceptance row follows the usual speculative-decoding benchmark
 convention (`SGLANG_SIMULATE_ACC_LEN=6`): it measures speed at that acceptance
 length, not output quality. The decode megakernel runs all 93 decoder layers as
-one Pallas call per step (see the Kimi-K3 TPU deployment); for K3.1 it also runs the DSA indexer
-inside the kernel. It is experimental and serves one request at a time.
+one Pallas call per step (see the Kimi-K3 TPU deployment); for K3.1 it also runs
+the DSA indexer inside the kernel.
+
+With the batched megakernel recipe (`benchmark/tpu/recipe/configs/kimi_k3_1/dflash_mk.py`,
+`W=4` DFlash2, `max_running_requests=12`, `EP16/TP2`, `dcp_lanes=8`, `K3LayerPrefill`
+with `prefill_max_requests=4`, and 2.5M KV radix cache), the megakernel supports
+multi-request serving with real DFlash2 acceptance (no simulated acceptance):
+
+- **Full GSM8K (1,314 questions, `c=12`, `temperature=0.0`, real DFlash2 `W=4`)**:
+  **97.72%** accuracy (vs 97.79% non-speculative baseline) at **621.2 tok/s** output
+  throughput (**4.06x** speedup, mean accept length `3.123`).
+- **AgentX (`900 s`, `max_context_length=139264`, `seed=42`, real DFlash2, `0` errors)**:
+
+| Recipe (real DFlash2, 900s, 139K filter) | Concurrency | Real `accept_len` | Total/chip | Output TP | P90 Interactivity (`1/p90(TPOT)`) | TTFT p50 / p90 | Cache Read |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `dflash_mk.py` (`W=4, MRR=12`) | 16 | 2.502 | **1,669.5 tok/s/chip** | 217.5 tok/s | **46.93 tok/s/u** | 413 / 958 ms | 88.89% |
+| `dflash_mk.py` (`W=4, MRR=12`) | 24 | 2.390 | **1,932.2 tok/s/chip** | 272.0 tok/s | 36.15 tok/s/u | 475 / 1,044 ms | 86.69% |
 
 
 #### 3.4.5 Accuracy
