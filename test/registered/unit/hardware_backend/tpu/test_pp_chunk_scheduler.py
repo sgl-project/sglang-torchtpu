@@ -17,6 +17,7 @@ from sglang.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
 )
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefResult,
@@ -28,7 +29,15 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.test_utils import published_topology
 from sglang_tpu import pp_chunk_scheduler, pp_profile, scheduler_extension
 from sglang_tpu.envs import envs
-from sglang_tpu.pp_chunk_scheduler import TpuPipelinePrefillAdder, profile_cost_model
+from sglang_tpu.pp_chunk_scheduler import (
+    TpuPipelinePrefillAdder,
+    inflight_max_step_ms,
+    lap_record,
+    lap_totals,
+    launch_shape,
+    modeled_ms,
+    profile_cost_model,
+)
 from sglang_tpu.pp_chunks import StepCostModel
 from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
@@ -65,6 +74,17 @@ def req(tokens, prefix=0, rid="r"):
     )
 
 
+class KVHeadroom:
+    """Memory budget stand-in: ``tokens`` of KV headroom."""
+
+    def __init__(self, tokens):
+        self.tokens = tokens
+
+    def available_chunk_tokens(self, chunk_limit):
+        available = min(chunk_limit, self.tokens)
+        return available if available > 0 else None
+
+
 class Cache:
     """Radix cache stand-in: every prompt hits ``matched`` device tokens and
     ``host`` host tokens; records each match's key limit."""
@@ -81,15 +101,19 @@ class Cache:
         return NS(device_prefix_len=self.matched, host_hit_length=self.host)
 
 
-def adder(model=None):
-    obj = TpuPipelinePrefillAdder.__new__(TpuPipelinePrefillAdder)
-    obj.cost = model or cost()
-    obj.step_limit = 16384
-    obj.step_tokens = obj.step_pairs = obj.step_squares = obj.step_schedule = 0
+def adder(model=None, built=None):
+    obj = built
+    if obj is None:
+        obj = TpuPipelinePrefillAdder.__new__(TpuPipelinePrefillAdder)
+        obj.cost = model or cost()
+        obj.step_limit = 16384
+        obj.step_tokens = obj.step_pairs = obj.step_squares = obj.step_schedule = 0
     obj.rem_chunk_tokens = 16384
+    obj.memory_budget = KVHeadroom(1 << 30)
     obj.page_size = 128
     obj.can_run_list = []
     obj.new_chunked_req = None
+    obj.chunked_req_limit = None
     obj.budget_state = lambda: (
         AddReqResult.CONTINUE if obj.rem_chunk_tokens > 0 else AddReqResult.OTHER
     )
@@ -137,7 +161,13 @@ def pending_step_limit(sched):
 
 
 def batch(tokens, mode=ForwardMode.EXTEND, decoding_reqs=None):
-    return NS(extend_num_tokens=tokens, forward_mode=mode, decoding_reqs=decoding_reqs)
+    return NS(
+        extend_num_tokens=tokens,
+        forward_mode=mode,
+        decoding_reqs=decoding_reqs,
+        extend_lens=[tokens],
+        prefix_lens=[0],
+    )
 
 
 def test_pending_work_splits_lone_prompt_and_preserves_busy_steps():
@@ -922,6 +952,466 @@ def test_dynamic_chunks_off_leaves_the_step_target_unchecked(monkeypatch):
         pp_chunk_scheduler._check_chunk_env([(True, 0.1, 2.0)] * 2, differing)
 
 
+def cliff_cost():
+    # A 64K prompt with 58,880 tokens cached: at a 100 ms target its first chunk is
+    # 5,120 tokens (86.9 ms modeled); 6,144 tokens would take 102.3 ms.
+    buckets = [512] + list(range(1024, 8193, 1024))
+    ladder = [15.6, 19.4, 28.8, 38.5, 48.6, 59.4, 69.0, 82.0, 91.8]
+    return StepCostModel(buckets, dict(zip(buckets, ladder)), 8.755e-8, 100.0, 1024)
+
+
+def extend_batch(extend_lens, prefix_lens, mode=ForwardMode.EXTEND):
+    return NS(forward_mode=mode, extend_lens=extend_lens, prefix_lens=prefix_lens)
+
+
+def test_inflight_maximum_is_the_slowest_unreturned_prefill_step():
+    model = cliff_cost()
+    slow = extend_batch([6144], [58880])
+    fast = extend_batch([1024, 1024], [0, 0])
+    done = extend_batch([7168], [58880])
+    decode = extend_batch([1], [90000], mode=ForwardMode.DECODE)
+    assert inflight_max_step_ms(
+        cost=model,
+        mbs=[fast, slow, done, decode, None],
+        last_mbs=[None, None, done, None, None],
+    ) == pytest.approx(model.step_ms(6144, 6144 * 58880.0, 6144.0**2))
+    # The processed slot and the decode batch do not count; nothing in flight is 0.
+    assert (
+        inflight_max_step_ms(cost=model, mbs=[done, decode], last_mbs=[done, None])
+        == 0.0
+    )
+
+
+def _admit_up_to_budget(self, *, req, **_):
+    tokens = min(
+        len(req.full_untruncated_fill_ids) - req.prefix_len, self.rem_chunk_tokens
+    )
+    req.extend_end, req.extend_len = req.prefix_len + tokens, tokens
+    self.can_run_list.append(req)
+    self.rem_chunk_tokens -= tokens
+    if tokens < len(req.full_untruncated_fill_ids) - req.prefix_len:
+        self.new_chunked_req = req
+    return self.budget_state()
+
+
+@pytest.mark.parametrize(
+    "inflight_ms, chunk, filled",
+    [(0.0, 5120, 0), (100.0, 5120, 0), (102.4, 6144, 1024)],
+)
+def test_admission_fills_a_chunk_up_to_the_slowest_step_in_flight(
+    monkeypatch, caplog, inflight_ms, chunk, filled
+):
+    monkeypatch.setattr(PrefillAdder, "add_one_req", _admit_up_to_budget)
+    obj = adder(cliff_cost())
+    obj.step_limit = obj.rem_chunk_tokens = 8192
+    obj.inflight_ms, obj.filled = inflight_ms, 0
+    request = req(65536, prefix=58880)
+    with caplog.at_level(logging.DEBUG, logger=pp_chunk_scheduler.logger.name):
+        obj.add_one_req(request, False, None)
+    assert request.extend_len == chunk
+    assert obj.step_tokens == chunk
+    assert obj.filled == filled
+    (record,) = caplog.records
+    # Only a filled step logs at INFO.
+    assert record.levelno == (logging.INFO if filled else logging.DEBUG)
+    assert f"{chunk} tokens" in caplog.text
+    assert f"in-flight max {inflight_ms:.2f} ms, filled {filled} tokens" in caplog.text
+
+
+@pytest.mark.parametrize("decode_tokens, inflight_ms", [(960, 125.0), (896, 118.0)])
+def test_fill_never_replaces_the_minimum_progress_granule(
+    monkeypatch, decode_tokens, inflight_ms
+):
+    monkeypatch.setattr(PrefillAdder, "add_one_req", _admit_up_to_budget)
+    model = cliff_cost()
+    obj = adder(model)
+    obj.step_limit = obj.rem_chunk_tokens = 8192
+    # Decode tokens already over the target: the planner gives nothing, and the
+    # fill could add only 64 or 128 (one page) tokens to reach the next granule.
+    obj.step_tokens = decode_tokens
+    obj.step_pairs, obj.step_squares = decode_tokens * 1.2e6, float(decode_tokens)
+    assert model.step_ms(1024, obj.step_pairs, obj.step_squares) > model.target_ms
+    obj.inflight_ms, obj.filled = inflight_ms, 0
+    grown = model.fill(
+        0, 65536, decode_tokens, obj.step_pairs, obj.step_squares, 0, inflight_ms
+    )
+    assert grown == 1024 - decode_tokens
+    request = req(65536, prefix=0)
+    obj.add_one_req(request, False, None)
+    assert request.extend_len == 1024
+    assert obj.filled == 0
+
+
+class Loop(SchedulerPPMixin):
+    def _retract_batches(self, batches):
+        pass
+
+
+def launch_loop(pp_loop_size):
+    loop = Loop()
+    loop.pp_loop_size = pp_loop_size
+    loop.mbs, loop.last_mbs = [None] * pp_loop_size, [None] * pp_loop_size
+    loop.passes = 0
+    return loop
+
+
+def launch(loop, batch):
+    """One loop pass: write the pass's slot, then process the next slot, as every
+    PP loop does after its launch."""
+    size = loop.pp_loop_size
+    mb_id, loop.passes = loop.passes % size, loop.passes + 1
+    loop.mbs[mb_id] = batch
+    nxt = (mb_id + 1) % size
+    if loop.mbs[nxt] is not None:
+        loop.last_mbs[nxt] = loop.mbs[nxt]
+
+
+def lap(loop):
+    return lap_record(mbs=loop.mbs, last_mbs=loop.last_mbs)
+
+
+def shape(tokens, prefix):
+    return tokens, float(tokens * prefix), float(tokens * tokens)
+
+
+def test_the_lap_holds_the_other_loop_slots_and_idles_other_passes():
+    # pp 8 at async depth 2: ten loop slots, so the lap is the nine launches before this one.
+    loop = launch_loop(10)
+    for i in range(12):
+        launch(loop, extend_batch([5120], [58880 + i]))
+    assert sorted(lap(loop)) == [shape(5120, 58880 + i) for i in range(3, 12)]
+    # A pass launching nothing and a decode batch are idle.
+    launch(loop, None)
+    launch(loop, extend_batch([1], [90000], mode=ForwardMode.DECODE))
+    model = cliff_cost()
+    assert lap_totals(lap(loop), model) == (
+        7 * 5120,
+        modeled_ms(model, shape(5120, 58880 + 11)),
+    )
+
+
+@pytest.mark.parametrize(
+    "mode, priced",
+    [
+        (ForwardMode.EXTEND, True),
+        (ForwardMode.MIXED, True),
+        (ForwardMode.DLLM_EXTEND, True),
+        (ForwardMode.DECODE, False),
+        (ForwardMode.TARGET_VERIFY, False),
+        (ForwardMode.IDLE, False),
+    ],
+)
+def test_the_lap_prices_only_prefill_launches(mode, priced):
+    # The modes a prefill admission batch carries; a speculative verify step is
+    # not one of them, though forward_mode.is_extend() includes it.
+    assert launch_shape(extend_batch([4096], [1000], mode=mode)) == (
+        shape(4096, 1000) if priced else (0, 0.0, 0.0)
+    )
+
+
+def test_a_processed_batch_leaves_the_lap():
+    # Its slot keeps it, still in extend mode, until the slot's next planning
+    # filters it; by then it is the launch pp_loop_size passes back.
+    loop = launch_loop(3)
+    launched = extend_batch([5120], [58880])
+    launch(loop, launched)
+    launch(loop, None)
+    assert lap(loop) == [shape(5120, 58880)]
+    launch(loop, None)
+    assert loop.last_mbs[0] is launched
+    assert lap(loop) == []
+
+
+def admitted_batch(obj, rows=(), mode=ForwardMode.EXTEND):
+    """The batch prepare_for_extend builds from the admitted requests, with
+    ``rows`` mixed in as mix_with_running adds them."""
+    return NS(
+        forward_mode=ForwardMode.MIXED if rows else mode,
+        extend_lens=[r.extend_len for r in obj.can_run_list] + [1] * len(rows),
+        prefix_lens=[r.prefix_len for r in obj.can_run_list]
+        + [len(r.origin_input_ids) + len(r.output_ids) - 1 for r in rows],
+    )
+
+
+@pytest.mark.parametrize(
+    "lap_tokens, chunk, filled", [(40960, 6144, 1024), (100000, 5120, 0)]
+)
+def test_admission_grows_past_the_in_flight_step_when_the_lap_gains(
+    monkeypatch, caplog, lap_tokens, chunk, filled
+):
+    monkeypatch.setattr(PrefillAdder, "add_one_req", _admit_up_to_budget)
+    obj = adder(cliff_cost())
+    obj.step_limit = obj.rem_chunk_tokens = 8192
+    obj.inflight_ms, obj.filled = 101.0, 0
+    obj.lap_tokens, obj.lap_ms = lap_tokens, 101.0
+    request = req(65536, prefix=58880)
+    with caplog.at_level(logging.DEBUG, logger=pp_chunk_scheduler.logger.name):
+        obj.add_one_req(request, False, None)
+    assert request.extend_len == chunk
+    assert obj.filled == filled
+    assert (
+        f"filled {filled} tokens, lap {lap_tokens} tokens, lap max 101.00 ms"
+        in caplog.text
+    )
+
+
+def _continue_up_to_budget(self, req):
+    tokens = min(
+        len(req.full_untruncated_fill_ids) - req.prefix_len,
+        self.rem_chunk_tokens,
+        self.chunked_req_limit or self.rem_chunk_tokens,
+    )
+    req.extend_end, req.extend_len = req.prefix_len + tokens, tokens
+    self.can_run_list.append(req)
+    self.rem_chunk_tokens -= tokens
+    return req if tokens < len(req.full_untruncated_fill_ids) - req.prefix_len else None
+
+
+def test_lap_growth_of_a_continuation_stays_under_its_chunk_cap(monkeypatch):
+    monkeypatch.setattr(PrefillAdder, "add_chunked_req", _continue_up_to_budget)
+    obj = adder(cliff_cost())
+    obj.step_limit = obj.rem_chunk_tokens = 8192
+    obj.inflight_ms, obj.filled = 101.0, 0
+    obj.lap_tokens, obj.lap_ms = 40960, 101.0
+    # A cap for waiting requests between the fill's 5,120 and the lap's 6,144: growing
+    # into it would be cut back to an unaligned, slower chunk, so the lap keeps 5,120.
+    obj.chunked_req_limit = 5500
+    request = req(65536, prefix=58880)
+    obj.add_chunked_req(request)
+    assert request.extend_len == 5120
+    assert obj.filled == 0
+
+
+def test_the_lap_and_the_log_price_the_decode_rows(monkeypatch, caplog):
+    rows = [req(30001, rid="d0"), req(40001, rid="d1")]
+
+    def parent_init(self, *args, **kwargs):
+        self.running_batch = NS(reqs=rows)
+
+    monkeypatch.setattr(PrefillAdder, "__init__", parent_init)
+    monkeypatch.setattr(PrefillAdder, "add_one_req", _admit_up_to_budget)
+    model = cliff_cost()
+    # The adder reserves both running rows' decode tokens in the step.
+    obj = adder(
+        built=TpuPipelinePrefillAdder(
+            num_mixed_decode_tokens=2, cost=model, step_limit=8192
+        )
+    )
+    assert obj.step_tokens == 2
+    obj.rem_chunk_tokens = 8192
+    with caplog.at_level(logging.DEBUG, logger=pp_chunk_scheduler.logger.name):
+        obj.add_one_req(req(65536, prefix=58880), False, None)
+    # The log prices the step as admitted, with the reserved rows.
+    tokens = obj.step_tokens
+    ms = modeled_ms(model, (tokens, obj.step_pairs, obj.step_squares))
+    assert f"TPU pipeline step: {tokens} tokens, modeled {ms:.2f} ms" in caplog.text
+    chunk = tokens - 2
+    # The lap prices the batch as launched: one left prefill-only (logprobs, no
+    # decode memory) carries none of the rows; one that mixes a row in carries it.
+    for mixed in ((), rows[:1]):
+        loop = launch_loop(3)
+        launch(loop, admitted_batch(obj, rows=mixed))
+        ((lap_tokens, _, _),) = lap(loop)
+        assert lap_tokens == chunk + len(mixed)
+    alone = model.step_ms(
+        next(b for b in model.buckets if b >= chunk), chunk * 58880.0, chunk**2.0
+    )
+    assert modeled_ms(model, launch_shape(admitted_batch(obj))) == pytest.approx(alone)
+
+
+def _schedule_batch(bs, **fields):
+    """A ScheduleBatch with every list and tensor field filled, as
+    test_schedule_batch_out_of_place builds one for mix_with_running."""
+    import dataclasses
+
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    batch = ScheduleBatch(reqs=fields.pop("reqs"))
+    batch.spec_algorithm = SpeculativeAlgorithm.NONE
+    for field in dataclasses.fields(ScheduleBatch):
+        if field.name in fields or field.name == "reqs":
+            continue
+        annotation = str(field.type)
+        if "List" in annotation or "list[" in annotation:
+            setattr(batch, field.name, [f"{field.name}-{i}" for i in range(bs)])
+        elif "Tensor" in annotation:
+            setattr(batch, field.name, torch.arange(bs, dtype=torch.int64))
+    for name, value in fields.items():
+        setattr(batch, name, value)
+    return batch
+
+
+def test_a_real_mixed_batch_carries_decode_rows_as_the_adder_reserves_them():
+    from unittest.mock import patch
+
+    from sglang.srt.managers import schedule_batch
+
+    class Row:
+        rid = "d0"
+        origin_input_ids = [0] * 30000
+        output_ids = [0] * 17
+        extend_end = None
+
+        def refresh_fill_ids(self):
+            pass
+
+    row = Row()
+    chunk = extend_batch([5120], [58880])
+    batch = _schedule_batch(
+        1,
+        reqs=[NS(rid="r")],
+        model_config=NS(is_encoder_decoder=False),
+        sampling_info=MagicMock(),
+        return_logprob=False,
+        forward_mode=ForwardMode.EXTEND,
+        enable_overlap=False,
+        is_prefill_only=True,
+        out_cache_loc=torch.arange(5120, dtype=torch.int64),
+        prefix_lens=chunk.prefix_lens,
+        extend_lens=chunk.extend_lens,
+        extend_num_tokens=5120,
+        extend_logprob_start_lens=[0],
+    )
+    running = _schedule_batch(
+        1,
+        reqs=[row],
+        model_config=NS(is_encoder_decoder=False),
+        sampling_info=MagicMock(),
+        return_logprob=False,
+        forward_mode=ForwardMode.DECODE,
+        out_cache_loc=torch.arange(1, dtype=torch.int64),
+        # prepare_for_decode ran: the row counts this step's token.
+        seq_lens_cpu=torch.tensor([30017], dtype=torch.int64),
+    )
+    settings = NS(mamba=NS(enable_mamba_extra_buffer_lazy=False))
+    with patch.object(schedule_batch, "get_exec", return_value=settings):
+        batch.mix_with_running(running)
+    # The adder reserves a decode row as one token at len(origin) + len(output) - 1.
+    reserved = 30000 + 17 - 1
+    assert launch_shape(batch) == (
+        5121,
+        5120.0 * 58880 + reserved,
+        5120.0**2 + 1,
+    )
+
+
+def _admit_steps(monkeypatch, pp_rank):
+    monkeypatch.setattr(
+        pp_chunk_scheduler,
+        "get_parallel",
+        lambda: NS(pp_rank=pp_rank, tp_rank=0, pp_size=8),
+    )
+
+    def launched(tokens, prefix):
+        batch = extend_batch([tokens], [prefix])
+        batch.extend_num_tokens, batch.decoding_reqs = tokens, None
+        return batch
+
+    extension = TpuSchedulerExtension()
+    extension.chunk_cost, extension.chunk_spread = cliff_cost(), 1.0
+    extension.chunked_prefill_size = 16384
+    # Another request's step, launched the pass before, stays in flight at about
+    # 100.8 ms: over the target, below 6,144 tokens' 102.3 ms. A long waiting
+    # prompt saturates the step limit.
+    loop = launch_loop(9)
+    loop.mbs[0], loop.passes = launched(6144, 56000), 1
+    steps = []
+    for step in range(4):
+        adder_cls, kwargs = extension.prefill_adder_options(
+            PrefillAdder,
+            waiting_queue=[req(131072, rid="w")],
+            chunked_req=None,
+            mbs=loop.mbs,
+            last_mbs=loop.last_mbs,
+            tree_cache=Cache(),
+        )
+        if step == 2:
+            launch(loop, None)  # a pass that launches nothing
+            steps.append(None)
+            continue
+        obj = adder(built=adder_cls(**kwargs))
+        obj.rem_chunk_tokens = 8192
+        # The first request's shorter prefix lets the fill reach 6,144 tokens at the
+        # in-flight step's time, which puts a second step that slow into the lap.
+        prefix = 56000 if step == 0 else 58880
+        request = req(65536, prefix=prefix)
+        obj.add_one_req(request, False, None)
+        steps.append(request.extend_len)
+        launch(loop, launched(request.extend_len, prefix))
+    return steps
+
+
+def test_every_rank_grows_the_same_steps_from_the_same_launches(monkeypatch):
+    monkeypatch.setattr(PrefillAdder, "add_one_req", _admit_up_to_budget)
+    # A parent taking no arguments: a key the adder does not take raises.
+    monkeypatch.setattr(
+        PrefillAdder, "__init__", lambda self: setattr(self, "running_batch", None)
+    )
+    # For the 58,880-token prefix the fill keeps 5,120 under the in-flight step; with
+    # the 6,144-token steps in the lap, the lap grows them to 6,144.
+    assert _admit_steps(monkeypatch, 0) == [6144, 6144, None, 6144]
+    assert _admit_steps(monkeypatch, 3) == [6144, 6144, None, 6144]
+
+
+@pytest.mark.parametrize("clamp", ["chunk budget", "KV headroom"])
+def test_lap_growth_stays_within_the_request_chunk_budget(monkeypatch, clamp):
+    monkeypatch.setattr(PrefillAdder, "add_one_req", _admit_up_to_budget)
+    # Buckets coarser than the granule: 5,120 tokens pay the 8,192 bucket.
+    buckets = [1024, 2048, 4096, 8192]
+    model = StepCostModel(
+        buckets, dict(zip(buckets, [19.4, 28.8, 48.6, 91.8])), 8.755e-8, 100.0, 1024
+    )
+    obj = adder(model)
+    obj.step_limit = 8192
+    obj.inflight_ms, obj.filled = 100.5, 0
+    obj.lap_tokens, obj.lap_ms = 28672, 100.5
+    # Unclamped, the lap would take 8,192 tokens; a 5,120-token clamp would cut
+    # that below the rate of the planner's 4,096, so the step keeps 4,096.
+    assert model.lap_fill(24576, 60000, 0, 0.0, 0.0, 4096, 100.5, 28672, 100.5) == 8192
+    if clamp == "chunk budget":
+        obj.rem_chunk_tokens = 5120
+    else:
+        obj.rem_chunk_tokens = 8192
+        obj.memory_budget = KVHeadroom(5120)
+    request = req(65536, prefix=24576)
+    obj.add_one_req(request, False, None)
+    assert request.extend_len == 4096
+    assert obj.filled == 0
+
+
+def test_every_pp_loop_keeps_the_slots_the_lap_reads():
+    # lap_record reads the slots: each loop plans, then writes the pass's batch
+    # (None included) into its slot, then records the next slot as processed.
+    # test_pp_lap_record_loop.py runs event_loop_pp; this covers the P/D loops.
+    import inspect
+
+    from sglang.srt.managers.scheduler import Scheduler
+
+    for loop, plan in (
+        (SchedulerPPMixin.event_loop_pp, "self.get_next_batch_to_run("),
+        (SchedulerPPMixin.event_loop_pp_disagg_prefill, "self.get_new_batch_prefill("),
+        (
+            SchedulerPPMixin.event_loop_pp_disagg_decode,
+            "self.get_next_disagg_decode_batch_to_run(",
+        ),
+    ):
+        source = inspect.getsource(loop)
+        order = [
+            source.index(plan),
+            source.index("self.mbs[mb_id] = batch"),
+            source.index("self.last_mbs[next_mb_id] = self.mbs[next_mb_id]"),
+        ]
+        assert order == sorted(order), loop.__name__
+        assert source.count("self.mbs[mb_id] = batch") == 1, loop.__name__
+    # Admission hands the extension the slots the loops keep.
+    admission = inspect.getsource(Scheduler._get_new_batch_prefill_raw)
+    assert "self.scheduler_extension.prefill_adder_options(" in admission
+    assert "mbs=self.mbs if get_parallel().pp_size > 1" in admission
+    assert "last_mbs=self.last_mbs if get_parallel().pp_size > 1" in admission
+    assert "**adder_kwargs," in admission
+
+
 def test_extension_profiles_chunk_cost_only_for_pipelines(monkeypatch):
     calls = []
 
@@ -978,15 +1468,27 @@ def test_extension_sizes_pipeline_chunks_from_its_own_state():
 
     adder_cls, kwargs = options([request])
     assert adder_cls is TpuPipelinePrefillAdder
-    assert kwargs == {"cost": extension.chunk_cost, "step_limit": 2048}
+    assert kwargs == {
+        "cost": extension.chunk_cost,
+        "step_limit": 2048,
+        "inflight_ms": 0.0,
+        "lap_tokens": 0,
+        "lap_ms": 0.0,
+    }
     assert options([request])[1]["step_limit"] == 2048
     assert len(tree_cache.limits) == 1
     assert set(extension.cached_prefix) == {request.rid}
     flying = [batch(16384) for _ in range(7)]
     in_flight = options([request], mbs=flying + [None], last_mbs=[None] * 8)
     assert in_flight[1]["step_limit"] == 16384
+    # The fills read the same in-flight slots as the step limit.
+    full_step = modeled_ms(extension.chunk_cost, launch_shape(flying[0]))
+    assert in_flight[1]["inflight_ms"] == pytest.approx(full_step)
+    assert in_flight[1]["lap_tokens"] == 7 * 16384
+    assert in_flight[1]["lap_ms"] == pytest.approx(full_step)
     processed = options([request], mbs=flying, last_mbs=flying)
     assert processed[1]["step_limit"] == 2048
+    assert processed[1]["inflight_ms"] == processed[1]["lap_tokens"] == 0
     # The agreed spread splits the same in-flight work over twice the steps.
     extension.chunk_spread = 2.0
     in_flight = options([request], mbs=flying + [None], last_mbs=[None] * 8)

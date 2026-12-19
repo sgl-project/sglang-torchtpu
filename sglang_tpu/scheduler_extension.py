@@ -264,6 +264,9 @@ class TpuSchedulerExtension(SchedulerExtension):
             return adder_cls, {}
         from sglang_tpu.pp_chunk_scheduler import (
             TpuPipelinePrefillAdder,
+            inflight_max_step_ms,
+            lap_record,
+            lap_totals,
             pending_step_limit,
         )
 
@@ -278,9 +281,18 @@ class TpuSchedulerExtension(SchedulerExtension):
             last_mbs=last_mbs,
             tree_cache=tree_cache,
         )
+        # The lap: launches since this slot's last one (lap_record).
+        lap_tokens, lap_ms = lap_totals(
+            lap_record(mbs=mbs, last_mbs=last_mbs), self.chunk_cost
+        )
         return TpuPipelinePrefillAdder, {
             "cost": self.chunk_cost,
             "step_limit": step_limit,
+            "inflight_ms": inflight_max_step_ms(
+                cost=self.chunk_cost, mbs=mbs, last_mbs=last_mbs
+            ),
+            "lap_tokens": lap_tokens,
+            "lap_ms": lap_ms,
         }
 
     def hicache_load_page_ids(self, *, disaggregation_mode, load_indices, allocator):

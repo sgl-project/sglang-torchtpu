@@ -292,6 +292,151 @@ class StepCostModel:
             best = max(best, fit)
         return best
 
+    def fill(
+        self,
+        prefix: int,
+        remaining: int,
+        step_tokens: int,
+        step_pairs: float,
+        step_squares: float,
+        chunk: int,
+        ceiling_ms: float,
+        step_limit: int | None = None,
+        step_schedule: int = 0,
+    ) -> int:
+        """Grow ``chunk`` (the planner's choice) by whole granules while the
+        step's modeled time stays at or below ``ceiling_ms``, the slowest
+        modeled step still in flight. The pipeline's cycle is set by its
+        slowest step, so filling a step up to that step's time costs no cycle
+        time. Only a ceiling above the target grows a chunk; the chunk never
+        shrinks. A grown chunk keeps the step total on a granule multiple
+        unless it finishes the request, and stays within the step limit and
+        the attention schedule capacity.
+
+        Args:
+            prefix: Cached tokens before this request's chunk.
+            remaining: Tokens of this request still to prefill.
+            step_tokens: Tokens already admitted to the step, decode rows
+                included.
+            step_pairs: Sum of chunk tokens times prefix tokens over the
+                step's admitted chunks (attention to cached context). A decode
+                row counts as a one-token chunk on its prefix.
+            step_squares: Sum of squared chunk tokens over the step's admitted
+                chunks (attention within each chunk); a decode row adds 1.
+            chunk: Tokens the planner chose for this request.
+            ceiling_ms: Slowest modeled prefill step still in flight, in ms;
+                0 when none is in flight.
+            step_limit: Cap on the step's total tokens. Unlike in ``chunk()``,
+                the step may end inside a compiled bucket larger than the
+                limit.
+            step_schedule: Attention block pairs the step already uses,
+                counted against ``self.schedule[0]``.
+
+        Returns:
+            The chunk in tokens, never smaller than ``chunk``.
+        """
+        if chunk >= remaining or ceiling_ms <= self.target_ms:
+            return chunk
+        top = self.buckets[-1]
+        if step_limit is not None:
+            top = min(top, step_limit)
+        best = chunk
+        while True:
+            total = step_tokens + best + self.granularity
+            grown = min(
+                total - total % self.granularity - step_tokens,
+                remaining,
+                top - step_tokens,
+            )
+            if grown < remaining:
+                # A clamp to the step limit can leave the total off a granule.
+                end = step_tokens + grown
+                grown = end - end % self.granularity - step_tokens
+            if grown <= best:
+                return best
+            if self.schedule is not None and (
+                step_schedule + self.pairs(grown, prefix) > self.schedule[0]
+            ):
+                return best
+            bucket = next(b for b in self.buckets if b >= step_tokens + grown)
+            ms = self.step_ms(
+                bucket, step_pairs + grown * prefix, step_squares + grown * grown
+            )
+            if ms > ceiling_ms:
+                return best
+            best = grown
+
+    def lap_fill(
+        self,
+        prefix: int,
+        remaining: int,
+        step_tokens: int,
+        step_pairs: float,
+        step_squares: float,
+        chunk: int,
+        ceiling_ms: float,
+        lap_tokens: int,
+        lap_ms: float,
+        step_limit: int | None = None,
+        step_schedule: int = 0,
+    ) -> int:
+        """Grow ``chunk`` (the fill's choice), trying the sizes that end the step
+        on a granule multiple or finish the request, to the one that maximizes
+        the modeled throughput of the lap this step closes:
+        (``lap_tokens`` + the step's tokens) / max(``lap_ms``, the step's time).
+        The pipeline's cycle is set by the lap's slowest step, so a step slower
+        than every recent one pays when its tokens raise that ratio. Like
+        ``fill``, it acts only when a step in flight is over the target, never
+        shrinks the chunk, keeps the step total on a granule multiple unless it
+        finishes the request, and stays within the step limit, the top bucket
+        and the attention schedule capacity.
+
+        Args:
+            prefix, remaining, step_tokens, step_pairs, step_squares,
+                step_limit, step_schedule: As in ``fill``.
+            chunk: Tokens the fill chose for this request.
+            ceiling_ms: Slowest modeled prefill step still in flight, in ms;
+                the guard.
+            lap_tokens: Prefill tokens of the other launches of the lap (the
+                last pp + async depth - 1 launches), as admitted.
+            lap_ms: Slowest of their modeled step times, in ms.
+
+        Returns:
+            The chunk in tokens, never smaller than ``chunk``.
+        """
+        if chunk >= remaining or ceiling_ms <= self.target_ms or lap_tokens <= 0:
+            return chunk
+        top = self.buckets[-1]
+        if step_limit is not None:
+            top = min(top, step_limit)
+
+        def rate(x: int) -> float:
+            bucket = next(b for b in self.buckets if b >= step_tokens + x)
+            ms = self.step_ms(bucket, step_pairs + x * prefix, step_squares + x * x)
+            return (lap_tokens + step_tokens + x) / max(lap_ms, ms)
+
+        best = grown = chunk
+        best_rate = rate(chunk) if step_tokens + chunk > 0 else 0.0
+        while True:
+            total = step_tokens + grown + self.granularity
+            nxt = min(
+                total - total % self.granularity - step_tokens,
+                remaining,
+                top - step_tokens,
+            )
+            if nxt < remaining:
+                end = step_tokens + nxt
+                nxt = end - end % self.granularity - step_tokens
+            if nxt <= grown:
+                return best
+            if self.schedule is not None and (
+                step_schedule + self.pairs(nxt, prefix) > self.schedule[0]
+            ):
+                return best
+            grown = nxt
+            if rate(grown) > best_rate:
+                best, best_rate = grown, rate(grown)
+
     def describe(self) -> str:
         ladder = ", ".join(f"{b}: {self.linear_ms[b]:.1f}" for b in self.buckets)
         text = (
