@@ -763,7 +763,7 @@ class MuseMegakernel(torch.nn.Module):
             fold_f=fold_base,
             fold_o=fold_base,
             compact_rows=4 if (opt or rows <= _COMPACT4_MAX_ROWS) else 8,
-            topk_iter=rows > 8,
+            topk_iter=opt or rows > 8,
             # SAL chunks are one expert w13 slot row of tokens (the ring is a view of those slots)
             chunk_pages=chunk_pages,
             swa_chunk_pages=swa_chunk_pages,
@@ -799,7 +799,21 @@ class MuseMegakernel(torch.nn.Module):
             combine_loop=opt and tiled,
             untiled_max_rows=48 if opt else 128,
             y_quant=dev_int(
-                tpu_envs.SGLANG_TPU_MUSE_MK_DEV_Y_QUANT, 1 if (opt and tiled) else 0
+                tpu_envs.SGLANG_TPU_MUSE_MK_DEV_Y_QUANT,
+                1
+                if (
+                    opt
+                    and (
+                        tiled
+                        or (
+                            self.moe_mode == "tp"
+                            and self.tp_size == 8
+                            and tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get()
+                            and (rows >= 16 or 3 <= n_req * q <= 5)
+                        )
+                    )
+                )
+                else 0,
             ),
             alias_oy=tiled,
             alias_p=tiled,
@@ -852,7 +866,21 @@ class MuseMegakernel(torch.nn.Module):
             if (opt and tiled)
             else 0,
             pair_o_rs=bool(
-                dev_int(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_O_RS, int(opt and tiled))
+                dev_int(
+                    tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_O_RS,
+                    int(
+                        opt
+                        and self.tp_size == 8
+                        and (
+                            tiled
+                            or (
+                                self.moe_mode == "tp"
+                                and tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get()
+                                and rows >= 32
+                            )
+                        )
+                    ),
+                )
             ),
             alias_oag_f=opt and tiled,
             sal_kv_split=opt and kv_sal and kv_sal_fp8,
@@ -902,7 +930,7 @@ class MuseMegakernel(torch.nn.Module):
                     ),
                 )
             ),
-            topk_xpose=opt and rows >= 64,
+            topk_xpose=bool(opt),
             pair_y_stream=opt and tiled and rows > 64,
             y_send_group_end=bool(
                 dev_int(
@@ -1219,7 +1247,11 @@ class MuseMegakernel(torch.nn.Module):
                 dev_int(
                     tpu_envs.SGLANG_TPU_MUSE_MK_DEV_OPT_BASE_BUDGET_MIB,
                     (
-                        _Q4_OPT_BASE_VMEM_BUDGET
+                        (
+                            _Q4_SMALL_OPT_BASE_VMEM_BUDGET
+                            if rows <= 16
+                            else _Q4_OPT_BASE_VMEM_BUDGET
+                        )
                         if (q4 or qblock_tp)
                         else _OPT_BASE_VMEM_BUDGET
                     )
@@ -1676,6 +1708,10 @@ _OPT_BASE_VMEM_BUDGET = 50 * 2**20
 # dense rings next to them (anvil sweep at b4/b8/b16 x 128k-768k).
 _Q4_EXPERT_DEPTH = 5
 _Q4_OPT_BASE_VMEM_BUDGET = 52 * 2**20
+# At R <= 16 (b=1 across q=1..8 and q=4 b=4), Mosaic attention temporaries are <= 1.5 MiB
+# (44.8 MiB total scoped VMEM at ring=6), so a 55 MiB declared budget fits the 10-slot
+# dense ring (52.4 MiB at R=8, 54.0 MiB at R=16) with >6-9 MiB of VMEM headroom below 63 MiB.
+_Q4_SMALL_OPT_BASE_VMEM_BUDGET = 55 * 2**20
 _Q4_TILED_VY2_VMEM_BUDGET = 56 * 2**20
 # 256-row QBLOCK VMEM-Y2 + depth-5 + ex_pair=1 with lhs aliased onto w13[4:6]
 # declares 59.24 MiB (3-slot ring) or 60.24 MiB (4-slot ring under int8 collectives,

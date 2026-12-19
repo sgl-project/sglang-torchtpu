@@ -111,54 +111,21 @@ class Coll:
         are
         neither sent nor waited for, and their pad slots hold stale data.
         """
-        pad = self.pads[kind]
-        if live is None or self.pair_ag >= 1:
-            return self.all_gather_start(kind, src_ref, slot)()
-
-        src = pad.at[slot] if src_ref is None else src_ref
-
-        def local():
-            if src_ref is not None:
-                pad[slot] = src_ref[...]
-
-        cps = [
-            self._copy(kind, src, pad.at[slot], self._peer(d))
-            for d in range(1, self.tp)
-        ]
-
-        @pl.when(live(self.me))
-        def _():
-            for c in cps:
-                c.start()
-            local()
-            for c in cps:
-                c.wait_send()
-
-        if src_ref is not None:
-            pl.when(jnp.logical_not(live(self.me)))(local)
-        for d, c in zip(range(1, self.tp), cps):
-
-            @pl.when(live(self._peer(d)))
-            def _(c=c):
-                c.wait_recv()
-
-        return pad
+        return self.all_gather_start(kind, src_ref, slot, live=live)()
 
     def gather_few(self, kind, src_ref, slot):
         """``src_ref [F, W]`` from every device into ``pad[slot_of_sender]`` of the pad ``[tp, F, W]``."""
         pad = self.pads[kind]
         pad[slot] = src_ref[...]
-        cps = [
-            self._copy(kind, src_ref, pad.at[slot], self._peer(d))
-            for d in range(1, self.tp)
-        ]
+        ds = range(self.tp - 1, 0, -1) if self.order == "xor" else range(1, self.tp)
+        cps = [self._copy(kind, src_ref, pad.at[slot], self._peer(d)) for d in ds]
         for c in cps:
             c.start()
         for c in cps:
             c.wait()
         return pad
 
-    def all_gather_start(self, kind, src_ref, slot):
+    def all_gather_start(self, kind, src_ref, slot, live=None):
         """Issue ``all_gather``; returns the function that waits for it and returns the pad.
 
         ``src_ref is None`` means the caller already wrote directly into ``pad[slot]``.
@@ -278,10 +245,40 @@ class Coll:
             if src_ref is not None:
                 pad[slot] = src_ref[...]
 
-        cps = [
-            self._copy(kind, src, pad.at[slot], self._peer(d))
-            for d in range(1, self.tp)
-        ]
+        # Launch 2-hop diagonal peers (d=7,6) first and on-chip D2D (d=1) last so long-hop
+        # packets enter the ICI fabric while short-hop descriptors are still being queued.
+        ds = (
+            list(range(self.tp - 1, 0, -1))
+            if self.order == "xor"
+            else list(range(1, self.tp))
+        )
+        cps = [self._copy(kind, src, pad.at[slot], self._peer(d)) for d in ds]
+        if live is not None:
+
+            @pl.when(live(self.me))
+            def _():
+                for c in cps:
+                    c.start()
+                local()
+
+            if src_ref is not None:
+                pl.when(jnp.logical_not(live(self.me)))(local)
+
+            def wait_live():
+                @pl.when(live(self.me))
+                def _():
+                    for c in cps:
+                        c.wait_send()
+
+                for d, c in zip(ds, cps):
+
+                    @pl.when(live(self._peer(d)))
+                    def _(c=c):
+                        c.wait_recv()
+
+                return pad
+
+            return wait_live
         for c in cps:
             c.start()
         local()
