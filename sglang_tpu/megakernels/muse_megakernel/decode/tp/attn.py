@@ -64,17 +64,16 @@ def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
     hd = k.hd
     hkv = k.hkv
     hq = k.hq
-    kv_prologue = k.kv_prologue
     n_live = k.n_live
     newkv_out = k.newkv_out
     o_rs_streamed = k.o_rs_streamed
     pd = k.pd
     per_geom = k.per_geom
     q = k.q
-    request_attention_body = k.request_attention_body
+    run_attention_requests = k.run_attention_requests
     sin_x = k.sin_x
     ws = k.ws
-    per_geom(is_global, lambda geo: kv_prologue(geo, l, 0))
+    k.kv_prologue_step(is_global, l)
     with _scope("qkvg_mv"):
         qkvg = qkvg_fn()
     qd, kd = c.q_dim, c.kv_dim
@@ -150,15 +149,10 @@ def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
     S["attn_buf"][...] = jnp.zeros((R, c.q_dim), jnp.float32)
     with _scope("attn_core"):
         n_req_live = jnp.minimum((n_live + q - 1) // q, c.n_req)
-
-        def run_geom(geo):
-            def req_loop(j, carry):
-                request_attention_body(geo, l, j, n_req_live)
-                return carry
-
-            jax.lax.fori_loop(0, n_req_live, req_loop, 0)
-
-        per_geom(is_global, run_geom)
+        per_geom(
+            is_global,
+            lambda geo: run_attention_requests(geo, l, n_req_live),
+        )
         kv_out_cp.wait()
     attn = S["attn_buf"][...]
     attn = _heads_rms(attn, hq, hd, c.rms_eps).astype(jnp.bfloat16).astype(jnp.float32)
@@ -203,6 +197,171 @@ def swa_prefetch_slots(window: int, q: int, chunk_tokens: int, kr: int) -> int:
     """
     w = (window + q + chunk_tokens - 3) // chunk_tokens + 1
     return w if 2 * w <= kr else 0
+
+
+def _use_swa_2req(k: KernelCtx, geo) -> bool:
+    """Whether SWA pairs adjacent requests ``(2p, 2p+1)`` into one step (``b >= 16``)."""
+    c = k.c
+    cpt_g = geo.cp * k.ps
+    f_sub = c.chunk_pages // geo.cp
+    W = swa_prefetch_slots(c.window, k.q, cpt_g, geo.kr)
+    return bool(
+        geo.is_global is False
+        and c.kv_sal
+        and c.kv_sal_fp8
+        and c.sal_fp8_dot >= 2
+        and c.attn_unshifted
+        and c.attn_exp2
+        and k.hd == 64
+        and k.hkv == 2
+        and k.q in (4, 8)
+        and k.g == 8
+        and c.n_req >= 16
+        and c.packed_attn
+        and cpt_g == 512
+        and f_sub == 2
+        and (geo.kr & (geo.kr - 1)) == 0
+        and W > 0
+        and W % 2 == 0
+        and 4 * W <= geo.kr
+        and k.S["w2"].shape[0] >= 3
+        and k.S["w2"].shape[1] >= 64
+        and k.S["w2"].shape[2] >= 1024
+    )
+
+
+def _swa_issue_pair_window(k: KernelCtx, geo, l, ja, sl_a, has_b):
+    """Issue SWA window DMAs for request ``ja`` (and ``ja + 1`` when ``has_b``) in one dispatch."""
+    S = k.S
+    c = k.c
+    ps = k.ps
+    q = k.q
+    KR_g, cpt_g = geo.kr, geo.cp * ps
+    cpt_shift = cpt_g.bit_length() - 1
+    kr_pow2 = (KR_g & (KR_g - 1)) == 0
+    kr_mask = KR_g - 1
+    f_sub = c.chunk_pages // geo.cp
+    W = swa_prefetch_slots(c.window, q, cpt_g, KR_g)
+    if not (c.swa_window_table and f_sub == 2 and kr_pow2 and geo.cp == 2):
+        k.kv_prologue(geo, l, ja, sl_a)
+        pl.when(has_b)(
+            lambda: k.kv_prologue(geo, l, ja + 1, jnp.bitwise_and(sl_a + W, kr_mask))
+        )
+        return
+    n_ring_chunks = math.prod(S["w13"].shape) // (c.sal_words * c.chunk_pages * ps)
+    kv_ring_swa = S["w13"].reshape(n_ring_chunks, c.sal_words, c.chunk_pages * ps)
+
+    def _geom(jj):
+        r_jj = jj * q
+        p_lo_jj = k.pos_ref[r_jj]
+        first_tok_jj = jnp.maximum(p_lo_jj - c.window + 1, 0)
+        first_ch_jj = jax.lax.shift_right_logical(first_tok_jj, cpt_shift)
+        last_ch_jj = jax.lax.shift_right_logical(jnp.maximum(p_lo_jj - 1, 0), cpt_shift)
+        n_ch_jj = jnp.where(
+            jnp.logical_and(r_jj < k.n_live, p_lo_jj > 0),
+            last_ch_jj - first_ch_jj + 1,
+            0,
+        )
+        return first_ch_jj, n_ch_jj
+
+    jb = jnp.minimum(ja + 1, c.n_req - 1)
+    sl_b = jnp.bitwise_and(sl_a + W, kr_mask)
+    ci0_a, n_a = _geom(ja)
+    ci0_b, n_b_raw = _geom(jb)
+    n_iss_a = jnp.minimum(n_a, KR_g)
+    n_iss_b = jnp.where(has_b, jnp.minimum(n_b_raw, KR_g), jnp.int32(0))
+    n_tot = n_iss_a + n_iss_b
+    sg = k.swa_group_of(l)
+    wn = swa_window_entries(c)
+    win_off_a = (sg * c.n_req + ja) * wn
+    win_off_b = (sg * c.n_req + jb) * wn
+    base_a = S["psw_base"][ja] * TABLE_ALIGN
+    base_b = S["psw_base"][jb] * TABLE_ALIGN
+    seq_a = ja * c.pages_per_seq
+    seq_b = jb * c.pages_per_seq
+    max_pg = c.pages_per_seq - 1
+    max_ent = c.n_pages_entries - 1
+    only_swa = None
+    if not c.kv_buf_map and c.swa_chunk_pages:
+        gl = set(c.global_layers)
+        only_swa = [x for x in range(c.n_layers) if x not in gl]
+
+    def leaf(ref):
+        def one_c(u, carry):
+            is_b = u >= n_iss_a
+            u_loc = jnp.where(is_b, u - n_iss_a, u)
+            sl_r = jnp.where(is_b, sl_b, sl_a)
+            ci_r = jnp.where(is_b, ci0_b, ci0_a)
+            seq_r = jnp.where(is_b, seq_b, seq_a)
+            base_r = jnp.where(is_b, base_b, base_a)
+            woff_r = jnp.where(is_b, win_off_b, win_off_a)
+            slot = jnp.bitwise_and(sl_r + u_loc, kr_mask)
+            e = jax.lax.shift_right_logical(slot, 1)
+            p0_off = jax.lax.shift_left(jnp.bitwise_and(slot, 1), cpt_shift)
+            pg0_no = jax.lax.shift_left(ci_r + u_loc, 1)
+            ent0 = jnp.minimum(seq_r + jnp.minimum(pg0_no, max_pg), max_ent)
+            ent1 = jnp.minimum(seq_r + jnp.minimum(pg0_no + 1, max_pg), max_ent)
+            page0 = S["psw_win"][woff_r + jnp.clip(ent0 - base_r, 0, wn - 1)]
+            page1 = S["psw_win"][woff_r + jnp.clip(ent1 - base_r, 0, wn - 1)]
+            sem = S["kv_chunk_sems"].at[slot]
+            pltpu.make_async_copy(
+                k.page_src(ref, page0),
+                kv_ring_swa.at[e, :, pl.ds(pl.multiple_of(p0_off, LANE), ps)],
+                sem,
+            ).start()
+            pltpu.make_async_copy(
+                k.page_src(ref, page1),
+                kv_ring_swa.at[e, :, pl.ds(pl.multiple_of(p0_off + ps, LANE), ps)],
+                sem,
+            ).start()
+            return carry
+
+        jax.lax.fori_loop(0, n_tot, one_c, 0)
+
+    if c.kv_buf_map:
+        _dispatch(k.kv_buf_of(l), k.KV_BUFS, leaf)
+    else:
+        _dispatch(l, k.KV, leaf, only_swa)
+
+
+def kv_prologue_step(k: KernelCtx, is_global, l):
+    """Issue initial KV prologue before ``qkvg`` (paired ``(0, 1)`` under ``_use_swa_2req``)."""
+
+    def _pro(geo):
+        if _use_swa_2req(k, geo):
+            _swa_issue_pair_window(
+                k, geo, l, jnp.int32(0), jnp.int32(0), k.n_live > k.q
+            )
+            return
+        k.kv_prologue(geo, l, 0)
+
+    k.per_geom(is_global, _pro)
+
+
+def run_attention_requests(k: KernelCtx, geo, l, n_req_live):
+    """Run ``geo``'s per-request attention loop (paired ``2p, 2p+1`` when ``_use_swa_2req``)."""
+    if _use_swa_2req(k, geo):
+        n_pairs = jax.lax.shift_right_logical(n_req_live, 1)
+
+        def pair_loop(p_idx, carry):
+            _request_swa_pair_body(k, geo, l, 2 * p_idx, n_req_live)
+            return carry
+
+        jax.lax.fori_loop(0, n_pairs, pair_loop, 0)
+
+        @pl.when(jnp.bitwise_and(n_req_live, 1) != 0)
+        def _():
+            _request_swa_attention_body(
+                k, geo, l, jax.lax.shift_left(n_pairs, 1), n_req_live
+            )
+
+        return
+
+    def req_loop(j, carry):
+        k.request_attention_body(geo, l, j, n_req_live)
+        return carry
+
+    jax.lax.fori_loop(0, n_req_live, req_loop, 0)
 
 
 def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
@@ -1635,7 +1794,9 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 )
 
 
-def _request_swa_attention_body(k: KernelCtx, geo, l, j, n_req_live):
+def _request_swa_attention_body(
+    k: KernelCtx, geo, l, j, n_req_live, *, skip_prefetch: bool = False
+):
     """Fast SAL-FP8 sliding-window attention for one request.
 
     Uses ``(h, gi, t)`` query row order so query setup and ``attn_buf`` scatter
@@ -1751,7 +1912,7 @@ def _request_swa_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             _dispatch(l, k.KV, leaf, only_swa)
 
     p_lo, first_ch, n_ch = swa_req_geom(j)
-    if swa_pre:
+    if swa_pre and not skip_prefetch:
 
         @pl.when(j + 1 < n_req_live)
         def _():
@@ -2439,9 +2600,11 @@ def _request_swa_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     clean_lo, clean_hi, chunk_step_clean, (lsum, acc_pk)
                 )
 
+    fuse_own_xlu = c.n_req >= 16 and (-(-q // 8) * 8) <= LANE
+    if not fuse_own_xlu:
         lsum_f = jnp.sum(lsum, axis=1, keepdims=True)  # [M, 1]
 
-    if not swa_pre:
+    if (not swa_pre) and (not skip_prefetch):
 
         @pl.when(j + 1 < n_req_live)
         def _():
@@ -2472,7 +2635,14 @@ def _request_swa_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             q_bf16, kn, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
         )
         p_own = jnp.exp2(jnp.where(live_new, s_own, NEG))
-        lsum_tot = lsum_f + jnp.sum(p_own, axis=1, keepdims=True)
+        if fuse_own_xlu:
+            lsum_tot = jnp.sum(
+                lsum + jnp.pad(p_own, ((0, 0), (0, LANE - q8))),
+                axis=1,
+                keepdims=True,
+            )
+        else:
+            lsum_tot = lsum_f + jnp.sum(p_own, axis=1, keepdims=True)
         dpv_own = jax.lax.dot_general(
             p_own.astype(jnp.bfloat16),
             vn,
@@ -2492,3 +2662,486 @@ def _request_swa_attention_body(k: KernelCtx, geo, l, j, n_req_live):
         else:
             for t in range(q):
                 S["attn_buf"][pl.ds(r0 + t, 1), :] = out_all[t : t + 1, :]
+
+
+def _request_swa_pair_body(k: KernelCtx, geo, l, j0, n_req_live):
+    """Paired 2-request SAL-FP8 SWA step for adjacent requests ``(j0, j0 + 1)``.
+
+    Halves SWA per-request loop and 46-way KV layer-dispatch overhead across all 46 SWA
+    layers via single-loop ``_swa_issue_pair_window``, waits all 8 prefetched chunks
+    upfront to eliminate inter-request DMA barriers, and pipelines all 8 stages (`q == 4`)
+    or 16 stages (`q == 8`) continuously across the request boundary with zero spills.
+    """
+    S = k.S
+    c = k.c
+    g = k.g
+    hd = k.hd
+    hkv = k.hkv
+    pos_ref = k.pos_ref
+    ps = k.ps
+    q = k.q
+    KR_g, cpt_g = geo.kr, geo.cp * ps
+    qg = q * g
+    M = hkv * qg
+    w_hd = hd // c.sal_pack
+    cpt_shift = cpt_g.bit_length() - 1
+    kr_mask = KR_g - 1
+    er_mask = (KR_g // 2) - 1
+    n_ring_chunks = math.prod(S["w13"].shape) // (c.sal_words * c.chunk_pages * ps)
+    kv_ring_swa = S["w13"].reshape(n_ring_chunks, c.sal_words, c.chunk_pages * ps)
+    W = swa_prefetch_slots(c.window, q, cpt_g, KR_g)
+
+    j1 = j0 + 1
+    sbase0 = jnp.bitwise_and(j0 * W, kr_mask)
+    sbase1 = jnp.bitwise_and(j1 * W, kr_mask)
+
+    @pl.when(j0 + 2 < n_req_live)
+    def _():
+        with _scope("kv_prologue"):
+            _swa_issue_pair_window(
+                k,
+                geo,
+                l,
+                j0 + 2,
+                jnp.bitwise_and((j0 + 2) * W, kr_mask),
+                j0 + 3 < n_req_live,
+            )
+
+    def swa_req_geom(jj):
+        r_jj = jj * q
+        p_lo_jj = pos_ref[r_jj]
+        first_tok_jj = jnp.maximum(p_lo_jj - c.window + 1, 0)
+        first_ch_jj = jax.lax.shift_right_logical(first_tok_jj, cpt_shift)
+        last_ch_jj = jax.lax.shift_right_logical(jnp.maximum(p_lo_jj - 1, 0), cpt_shift)
+        n_ch_jj = jnp.where(
+            jnp.logical_and(r_jj < k.n_live, p_lo_jj > 0),
+            last_ch_jj - first_ch_jj + 1,
+            0,
+        )
+        return p_lo_jj, first_ch_jj, n_ch_jj
+
+    def _clean_bounds(r_start, p_lo_r, first_ch_r, n_ch_r):
+        plist = [pos_ref[r_start + t] for t in range(q)]
+        mn = plist[0]
+        mx = plist[0]
+        for pt in plist[1:]:
+            mn = jnp.minimum(mn, pt)
+            mx = jnp.maximum(mx, pt)
+        cf = jax.lax.shift_right_logical(
+            jnp.maximum(mx - c.window + 1, 0) + (cpt_g - 1), cpt_shift
+        )
+        ce = jax.lax.shift_right_logical(
+            jnp.maximum(jnp.minimum(p_lo_r, mn), 0), cpt_shift
+        )
+        clo = jnp.clip(cf - first_ch_r, 0, n_ch_r)
+        chi = jnp.clip(ce - first_ch_r, clo, n_ch_r)
+        return plist, clo, chi
+
+    r0 = pl.multiple_of(j0 * q, 8)  # j0 is even and q in (4, 8) -> multiple of 8!
+    p_lo0, first_ch0, n_ch0 = swa_req_geom(j0)
+    p_lo1, first_ch1, n_ch1 = swa_req_geom(j1)
+    pos_list0, clean_lo0, clean_hi0 = _clean_bounds(r0, p_lo0, first_ch0, n_ch0)
+    pos_list1, clean_lo1, clean_hi1 = _clean_bounds(r0 + q, p_lo1, first_ch1, n_ch1)
+    both_fast_4 = (
+        (clean_lo0 == 1)
+        & (clean_hi0 == 4)
+        & (n_ch0 == 4)
+        & (clean_lo1 == 1)
+        & (clean_hi1 == 4)
+        & (n_ch1 == 4)
+    )
+
+    def _fallback_two_singles():
+        _request_swa_attention_body(k, geo, l, j0, n_req_live, skip_prefetch=True)
+        _request_swa_attention_body(k, geo, l, j1, n_req_live, skip_prefetch=True)
+
+    col_qg = jax.lax.broadcasted_iota(jnp.int32, (qg, LANE), 1)
+    h0_mask = col_qg < hd
+
+    def pack_heads(x):
+        return jnp.where(h0_mask, x[:qg], x[qg:])
+
+    def sal_k_e(e, l0, nl):
+        with _scope("kv_unpack"):
+            return jnp.concatenate(
+                [
+                    pltpu.bitcast(
+                        kv_ring_swa[e, pl.ds(2 * h * w_hd, w_hd), pl.ds(l0, nl)],
+                        c.kv_dtype,
+                    )
+                    for h in range(hkv)
+                ],
+                axis=0,
+            )
+
+    def sal_v_e(e, l0, nl):
+        with _scope("kv_unpack"):
+            return jnp.concatenate(
+                [
+                    pltpu.bitcast(
+                        kv_ring_swa[e, pl.ds((2 * h + 1) * w_hd, w_hd), pl.ds(l0, nl)],
+                        c.kv_dtype,
+                    )
+                    for h in range(hkv)
+                ],
+                axis=0,
+            )
+
+    def wait_eh(e, half_off, slot):
+        r = kv_ring_swa.at[e, :, pl.ds(half_off, cpt_g)]
+        pltpu.make_async_copy(r, r, S["kv_chunk_sems"].at[slot]).wait()
+
+    def _rowpos(plist):
+        pq_ = jnp.concatenate([jnp.broadcast_to(pt, (1, 1)) for pt in plist], axis=0)
+        rh = jnp.concatenate([pq_] * g, axis=0)
+        return jnp.concatenate([rh, rh], axis=0)
+
+    def _build_q_m(qr):
+        z_qg = jnp.zeros((qg, hd), qr.dtype)
+        qh0 = jnp.concatenate(
+            [qr[:, gi * hd : (gi + 1) * hd] for gi in range(g)], axis=0
+        )
+        qh1 = jnp.concatenate(
+            [qr[:, (g + gi) * hd : (g + gi + 1) * hd] for gi in range(g)], axis=0
+        )
+        return jnp.concatenate(
+            [
+                jnp.concatenate([qh0, z_qg], axis=1),
+                jnp.concatenate([z_qg, qh1], axis=1),
+            ],
+            axis=0,
+        ).astype(jnp.bfloat16)
+
+    def _run_paired_fast4_q4():
+        e0_a = jax.lax.shift_right_logical(sbase0, 1)
+        e1_a = jnp.bitwise_and(e0_a + 1, er_mask)
+        s2_a = jax.lax.shift_left(e1_a, 1)
+        e0_b = jax.lax.shift_right_logical(sbase1, 1)
+        e1_b = jnp.bitwise_and(e0_b + 1, er_mask)
+        s2_b = jax.lax.shift_left(e1_b, 1)
+
+        with _scope("kv_wait"):
+            wait_eh(e0_a, 0, sbase0)
+            wait_eh(e0_a, 512, sbase0 + 1)
+            wait_eh(e1_a, 0, s2_a)
+            wait_eh(e1_a, 512, s2_a + 1)
+            wait_eh(e0_b, 0, sbase1)
+            wait_eh(e0_b, 512, sbase1 + 1)
+            wait_eh(e1_b, 0, s2_b)
+            wait_eh(e1_b, 512, s2_b + 1)
+
+        w2_pb = S["w2"].at[0].bitcast(jnp.bfloat16)
+        w2_f32 = (
+            S["w2"].at[pl.ds(1, 2)].bitcast(jnp.float32).reshape(128, c.expert_hidden)
+        )
+        # Single aligned 8-row load for both requests' queries; stage q0/q1 in w2_pb
+        # so q1 is dead during req0's 4 stages and both reload together in own_rows.
+        qblk8 = S["qn_s"][pl.ds(r0, 8), :] * jnp.float32(c.attn_scale * LOG2E)
+        q0_bf16 = _build_q_m(qblk8[:4])
+        q1_bf16 = _build_q_m(qblk8[4:])
+        w2_pb[pl.ds(0, M), pl.ds(0, LANE)] = q0_bf16
+        w2_pb[pl.ds(M, M), pl.ds(0, LANE)] = q1_bf16
+
+        rp0 = _rowpos(pos_list0)
+        rp1 = _rowpos(pos_list1)
+        win_lo0 = rp0 - (c.window - 1)
+        win_lo1 = rp1 - (c.window - 1)
+        c0_b0 = first_ch0 * cpt_g
+        c0_b1 = first_ch1 * cpt_g
+        col_256 = jax.lax.broadcasted_iota(jnp.int32, (1, 256), 1)
+        zl = jnp.zeros((M, LANE), jnp.float32)
+        za = jnp.zeros((qg, LANE), jnp.float32)
+        zq64 = jnp.zeros((M, LANE), jnp.bfloat16)
+
+        def _make_q2(qb):
+            return jnp.concatenate(
+                [
+                    jnp.concatenate([qb, zq64], axis=1),
+                    jnp.concatenate([zq64, qb], axis=1),
+                ],
+                axis=0,
+            )
+
+        def qk_exp_512(q2_b, entry, base_l0, lsum, c0_b, w_lo, win_mask=False):
+            k_stack = jnp.concatenate(
+                [
+                    sal_k_e(entry, base_l0, 256),
+                    sal_k_e(entry, base_l0 + 256, 256),
+                ],
+                axis=0,
+            )
+            with _scope("qk"):
+                sb = jax.lax.dot_general(
+                    q2_b,
+                    k_stack,
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                sa, sb_ = sb[:M], sb[M:]
+                if win_mask:
+                    sa = jnp.where(col_256 + (c0_b + base_l0) >= w_lo, sa, NEG)
+                    sb_ = jnp.where(col_256 + (c0_b + base_l0 + 256) >= w_lo, sb_, NEG)
+            with _scope("softmax"):
+                pa = jnp.exp2(sa)
+                pb_ = jnp.exp2(sb_)
+                lsum = (
+                    lsum
+                    + (pa[:, :LANE] + pa[:, LANE:])
+                    + (pb_[:, :LANE] + pb_[:, LANE:])
+                )
+                pab_b = jnp.concatenate(
+                    [pa.astype(jnp.bfloat16), pb_.astype(jnp.bfloat16)], axis=1
+                )
+            return pab_b, lsum
+
+        def pv_512(entry, base_l0, pab_b, acc_pk):
+            v_cat = sal_v_e(entry, base_l0, 512)
+            with _scope("pv"):
+                dpv = jax.lax.dot_general(
+                    pab_b,
+                    v_cat,
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+            return acc_pk + pack_heads(dpv)
+
+        with _scope("chunk_loop"):
+            q2_0 = _make_q2(q0_bf16)
+            pb, ls0 = qk_exp_512(q2_0, e0_a, 0, zl, c0_b0, win_lo0, win_mask=True)
+            ac0 = pv_512(e0_a, 0, pb, za)
+            pb, ls0 = qk_exp_512(q2_0, e0_a, 512, ls0, c0_b0, win_lo0)
+            ac0 = pv_512(e0_a, 512, pb, ac0)
+            pb, ls0 = qk_exp_512(q2_0, e1_a, 0, ls0, c0_b0, win_lo0)
+            ac0 = pv_512(e1_a, 0, pb, ac0)
+            pb, ls0 = qk_exp_512(q2_0, e1_a, 512, ls0, c0_b0, win_lo0)
+            # q2_0 is dead; overlap req0's final PV with req1's first QK and stage ls0/ac0!
+            q2_1 = _make_q2(w2_pb[pl.ds(M, M), pl.ds(0, LANE)])
+            ac0 = pv_512(e1_a, 512, pb, ac0)
+            w2_f32[pl.ds(0, M), pl.ds(0, LANE)] = ls0
+            w2_f32[pl.ds(0, qg), pl.ds(LANE, LANE)] = ac0
+            pb, ls1 = qk_exp_512(q2_1, e0_b, 0, zl, c0_b1, win_lo1, win_mask=True)
+            ac1 = pv_512(e0_b, 0, pb, za)
+            pb, ls1 = qk_exp_512(q2_1, e0_b, 512, ls1, c0_b1, win_lo1)
+            ac1 = pv_512(e0_b, 512, pb, ac1)
+            pb, ls1 = qk_exp_512(q2_1, e1_b, 0, ls1, c0_b1, win_lo1)
+            ac1 = pv_512(e1_b, 0, pb, ac1)
+            pb, ls1 = qk_exp_512(q2_1, e1_b, 512, ls1, c0_b1, win_lo1)
+            ac1 = pv_512(e1_b, 512, pb, ac1)
+
+        with _scope("own_rows"):
+            q_both = w2_pb[pl.ds(0, 2 * M), pl.ds(0, LANE)]  # [128, 128] bf16
+            k8 = S["kb_s"][pl.ds(r0, 8), :].astype(jnp.bfloat16)
+            v8 = S["vb_s"][pl.ds(r0, 8), :].astype(jnp.bfloat16)
+            s_own = jax.lax.dot_general(
+                q_both, k8, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+            )
+            nt8 = jax.lax.broadcasted_iota(jnp.int32, (1, 8), 1)
+            np0 = jnp.full((1, 8), 2**30, jnp.int32)
+            np1 = jnp.full((1, 8), 2**30, jnp.int32)
+            for t, pt in enumerate(pos_list0):
+                np0 = jnp.where(nt8 == t, pt, np0)
+            for t, pt in enumerate(pos_list1):
+                np1 = jnp.where(nt8 == (4 + t), pt, np1)
+            live0 = (nt8 < 4) & (np0 <= rp0) & (rp0 - np0 < c.window)
+            live1 = (nt8 >= 4) & (np1 <= rp1) & (rp1 - np1 < c.window)
+            p_own = jnp.exp2(
+                jnp.where(jnp.concatenate([live0, live1], axis=0), s_own, NEG)
+            )
+            ls_both = jnp.concatenate(
+                [w2_f32[pl.ds(0, M), pl.ds(0, LANE)], ls1], axis=0
+            )
+            ls_tot = jnp.sum(
+                ls_both + jnp.pad(p_own, ((0, 0), (0, LANE - 8))),
+                axis=1,
+                keepdims=True,
+            )
+            dpv_own = jax.lax.dot_general(
+                p_own.astype(jnp.bfloat16),
+                v8,
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            ac0_r = w2_f32[pl.ds(0, qg), pl.ds(LANE, LANE)] + pack_heads(dpv_own[:M])
+            ac1_r = ac1 + pack_heads(dpv_own[M:])
+            res0 = ac0_r / jnp.maximum(pack_heads(ls_tot[:M]), jnp.float32(1e-30))
+            res1 = ac1_r / jnp.maximum(pack_heads(ls_tot[M:]), jnp.float32(1e-30))
+            out0 = jnp.concatenate(
+                [res0[gi * q : (gi + 1) * q, :hd] for gi in range(g)]
+                + [res0[gi * q : (gi + 1) * q, hd:] for gi in range(g)],
+                axis=1,
+            )
+            out1 = jnp.concatenate(
+                [res1[gi * q : (gi + 1) * q, :hd] for gi in range(g)]
+                + [res1[gi * q : (gi + 1) * q, hd:] for gi in range(g)],
+                axis=1,
+            )
+            S["attn_buf"][pl.ds(r0, 8), :] = jnp.concatenate([out0, out1], axis=0)
+
+    def _run_paired_fast4_q8():
+        e0_a = jax.lax.shift_right_logical(sbase0, 1)
+        e1_a = jnp.bitwise_and(e0_a + 1, er_mask)
+        s2_a = jax.lax.shift_left(e1_a, 1)
+        e0_b = jax.lax.shift_right_logical(sbase1, 1)
+        e1_b = jnp.bitwise_and(e0_b + 1, er_mask)
+        s2_b = jax.lax.shift_left(e1_b, 1)
+
+        with _scope("kv_wait"):
+            wait_eh(e0_a, 0, sbase0)
+            wait_eh(e0_a, 512, sbase0 + 1)
+            wait_eh(e1_a, 0, s2_a)
+            wait_eh(e1_a, 512, s2_a + 1)
+            wait_eh(e0_b, 0, sbase1)
+            wait_eh(e0_b, 512, sbase1 + 1)
+            wait_eh(e1_b, 0, s2_b)
+            wait_eh(e1_b, 512, s2_b + 1)
+
+        w2_pb = S["w2"].at[0].bitcast(jnp.bfloat16)
+        w2_f32 = (
+            S["w2"].at[pl.ds(1, 2)].bitcast(jnp.float32).reshape(128, c.expert_hidden)
+        )
+        rp0 = _rowpos(pos_list0)
+        rp1 = _rowpos(pos_list1)
+        win_lo0 = rp0 - (c.window - 1)
+        win_lo1 = rp1 - (c.window - 1)
+        c0_b0 = first_ch0 * cpt_g
+        c0_b1 = first_ch1 * cpt_g
+        col_256 = jax.lax.broadcasted_iota(jnp.int32, (1, 256), 1)
+
+        subs16 = (
+            (e0_a, 0, True, 0),
+            (e0_a, 256, True, 0),
+            (e0_a, 512, False, 0),
+            (e0_a, 768, False, 0),
+            (e1_a, 0, False, 0),
+            (e1_a, 256, False, 0),
+            (e1_a, 512, False, 0),
+            (e1_a, 768, False, 0),
+            (e0_b, 0, True, 1),
+            (e0_b, 256, True, 1),
+            (e0_b, 512, False, 1),
+            (e0_b, 768, False, 1),
+            (e1_b, 0, False, 1),
+            (e1_b, 256, False, 1),
+            (e1_b, 512, False, 1),
+            (e1_b, 768, False, 1),
+        )
+
+        def qk_to_w2(idx, q_cur):
+            entry, l0, wmask, req_i = subs16[idx]
+            c0_b = c0_b1 if req_i else c0_b0
+            w_lo = win_lo1 if req_i else win_lo0
+            ls_col = 2 * LANE if req_i else 0
+            local_i = idx - 8 * req_i
+            k_sub = sal_k_e(entry, l0, 256)
+            with _scope("qk"):
+                s_ = jax.lax.dot_general(
+                    q_cur,
+                    k_sub,
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                if wmask:
+                    s_ = jnp.where(col_256 + (c0_b + l0) >= w_lo, s_, NEG)
+            with _scope("softmax"):
+                pe = jnp.exp2(s_)
+                lp = pe[:, :LANE] + pe[:, LANE:]
+                w2_pb[pl.ds(0, M), pl.ds((idx % 2) * 256, 256)] = pe.astype(
+                    jnp.bfloat16
+                )
+                if local_i == 0:
+                    w2_f32[pl.ds(0, M), pl.ds(ls_col, LANE)] = lp
+                else:
+                    w2_f32[pl.ds(0, M), pl.ds(ls_col, LANE)] = (
+                        w2_f32[pl.ds(0, M), pl.ds(ls_col, LANE)] + lp
+                    )
+
+        def pv_from_w2(idx):
+            entry, l0, _, req_i = subs16[idx]
+            ac_col = 3 * LANE if req_i else LANE
+            local_i = idx - 8 * req_i
+            pb_ = w2_pb[pl.ds(0, M), pl.ds((idx % 2) * 256, 256)]
+            v_sub = sal_v_e(entry, l0, 256)
+            with _scope("pv"):
+                dpv = jax.lax.dot_general(
+                    pb_,
+                    v_sub,
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+            pk = pack_heads(dpv)
+            if local_i == 0:
+                w2_f32[pl.ds(0, qg), pl.ds(ac_col, LANE)] = pk
+            else:
+                w2_f32[pl.ds(0, qg), pl.ds(ac_col, LANE)] = (
+                    w2_f32[pl.ds(0, qg), pl.ds(ac_col, LANE)] + pk
+                )
+
+        with _scope("chunk_loop"):
+            q0_bf16 = _build_q_m(
+                S["qn_s"][pl.ds(r0, 8), :] * jnp.float32(c.attn_scale * LOG2E)
+            )
+            w2_pb[pl.ds(0, M), pl.ds(512, LANE)] = q0_bf16
+            qk_to_w2(0, q0_bf16)
+            qk_to_w2(1, q0_bf16)
+            for idx in range(2, 8):
+                pv_from_w2(idx - 2)
+                qk_to_w2(idx, q0_bf16)
+            # q0_bf16 dies here; overlap req0's pv(6..7) with req1's qk(8..9)!
+            q1_bf16 = _build_q_m(
+                S["qn_s"][pl.ds(r0 + 8, 8), :] * jnp.float32(c.attn_scale * LOG2E)
+            )
+            for idx in range(8, 16):
+                pv_from_w2(idx - 2)
+                qk_to_w2(idx, q1_bf16)
+            pv_from_w2(14)
+            pv_from_w2(15)
+
+        def _own_one_q8(r_st, q_b, plist, rp_cur, ls_col, ac_col):
+            kn = S["kb_s"][pl.ds(r_st, 8), :].astype(jnp.bfloat16)
+            vn = S["vb_s"][pl.ds(r_st, 8), :].astype(jnp.bfloat16)
+            nt = jax.lax.broadcasted_iota(jnp.int32, (1, 8), 1)
+            newpos = jnp.full((1, 8), 2**30, jnp.int32)
+            for t, pt in enumerate(plist):
+                newpos = jnp.where(nt == t, pt, newpos)
+            live_new = (newpos <= rp_cur) & (rp_cur - newpos < c.window)
+            s_own = jax.lax.dot_general(
+                q_b, kn, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+            )
+            p_own = jnp.exp2(jnp.where(live_new, s_own, NEG))
+            ls_v = w2_f32[pl.ds(0, M), pl.ds(ls_col, LANE)]
+            ls_tot = jnp.sum(
+                ls_v + jnp.pad(p_own, ((0, 0), (0, LANE - 8))),
+                axis=1,
+                keepdims=True,
+            )
+            dpv_own = jax.lax.dot_general(
+                p_own.astype(jnp.bfloat16),
+                vn,
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            ac_tot = w2_f32[pl.ds(0, qg), pl.ds(ac_col, LANE)] + pack_heads(dpv_own)
+            res_pk = ac_tot / jnp.maximum(pack_heads(ls_tot), jnp.float32(1e-30))
+            out_all = jnp.concatenate(
+                [res_pk[gi * q : (gi + 1) * q, :hd] for gi in range(g)]
+                + [res_pk[gi * q : (gi + 1) * q, hd:] for gi in range(g)],
+                axis=1,
+            )
+            S["attn_buf"][pl.ds(r_st, 8), :] = out_all
+
+        with _scope("own_rows"):
+            _own_one_q8(
+                r0,
+                w2_pb[pl.ds(0, M), pl.ds(512, LANE)],
+                pos_list0,
+                rp0,
+                0,
+                LANE,
+            )
+            _own_one_q8(r0 + 8, q1_bf16, pos_list1, rp1, 2 * LANE, 3 * LANE)
+
+    jax.lax.cond(
+        both_fast_4,
+        _run_paired_fast4_q4 if q == 4 else _run_paired_fast4_q8,
+        _fallback_two_singles,
+    )
