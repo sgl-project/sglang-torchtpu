@@ -337,16 +337,25 @@ def _mxu_combine_group8_pack_u(
 def _fill_fold_lhs(lhs_ref, h_ref, fold_v_ref, R: int, H: int, Hl: int = 1024):
     """Fill bf16 ``lhs = (h_stream * fold_v[1]).astype(bf16)`` at VLOAD floor.
 
-    Supports both 2D ``[R, H]`` / 3D ``[tp, R, Hl]`` ``lhs_ref`` and 2D ``[>=2, H]``
-    / 3D ``[tp, >=2, Hl]`` ``fold_v_ref``. Iterates column strips outer and 16-row
-    blocks inner so each ``fold_v`` strip is loaded and sublane-broadcast once.
+    Supports both 2D ``[R, H]`` / 3D ``[tp, R, Hl]`` ``lhs_ref`` and legacy
+    ``[>=2, H]`` or packed ``[tp * 2 * (Hl // LANE), LANE]`` ``fold_v_ref``.
+    Iterates column strips outer and 16-row blocks inner so each ``fold_v``
+    strip is loaded and sublane-broadcast once.
     """
     lhs_3d = lhs_ref.ndim == 3
-    fv_3d = fold_v_ref.ndim == 3
+    fv_packed = fold_v_ref.shape[1] == LANE
+    n_t = Hl // LANE
+
+    def _fv1_row(d):
+        if fv_packed:
+            t8 = fold_v_ref[pl.ds(d * (2 * n_t) + n_t, n_t), :]
+            return jnp.concatenate([t8[ti : ti + 1, :] for ti in range(n_t)], axis=1)
+        return fold_v_ref[1:2, pl.ds(d * Hl, Hl)]
+
     if lhs_3d:
         for d in range(H // Hl):
             cs = pl.ds(d * Hl, Hl)
-            fv_d = fold_v_ref[d, 1:2, :] if fv_3d else fold_v_ref[1:2, cs]
+            fv_d = _fv1_row(d)
             fv8 = jnp.broadcast_to(fv_d, (8, Hl))
 
             def _row_pair_3d(t, carry_, d=d, cs=cs, fv8=fv8):
@@ -364,10 +373,10 @@ def _fill_fold_lhs(lhs_ref, h_ref, fold_v_ref, R: int, H: int, Hl: int = 1024):
     strip = 2048
     for c0 in range(0, H, strip):
         cs = pl.ds(c0, strip)
-        if fv_3d:
+        if fv_packed:
             d0 = c0 // Hl
             fv_strip = jnp.concatenate(
-                [fold_v_ref[d, 1:2, :] for d in range(d0, d0 + strip // Hl)],
+                [_fv1_row(d) for d in range(d0, d0 + strip // Hl)],
                 axis=1,
             )
         else:

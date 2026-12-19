@@ -22,6 +22,10 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
+from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+    _pack_bf16x2,
+    _unpack_bf16x2,
+)
 
 _FP8_MAX = 448.0
 
@@ -75,6 +79,8 @@ class Coll:
         can_pair_fold=False,
         pair_ag_relay=False,
         pair_per_src_rsems=None,
+        defer_o_rs_send=False,
+        pair_o_rs=False,
     ):
         self.tp, self.me, self.axis = tp, me, axis
         self.pads, self.ssems, self.rsems = pads, ssems, rsems
@@ -86,12 +92,41 @@ class Coll:
         self.can_pair_fold = bool(self.pair_ag and can_pair_fold)
         self.pair_ag_relay = bool(self.pair_ag and pair_ag_relay)
         self.pair_per_src_rsems = pair_per_src_rsems or {}
+        self.defer_o_rs_send = bool(defer_o_rs_send)
+        self.pair_o_rs = bool(
+            pair_o_rs and tp == 8 and pair_ssems is not None and pair_rsems is not None
+        )
         self.topo = Topo(me)
 
     def _peer(self, d):
         if self.order == "xor":
             return jnp.bitwise_xor(self.me, d)
         return jax.lax.rem(self.me + d, self.tp)
+
+    def _diag_first_peers(self):
+        """Peer list in farthest-hop-first order with opposite X/Y link parity per core.
+
+        On 2x2x1 TP=8 (order == "xor"): sends 2-hop diagonal peers (chip ^ 3) first,
+        alternates 1-hop X and Y peers with core-0 X-first / core-1 Y-first so both
+        ICI axes stay busy simultaneously, and ends with the intra-chip D2D partner.
+        """
+        if self.tp == 8 and self.order == "xor":
+            is_c1 = jnp.bitwise_and(self.me, 1) != 0
+            m_a0 = jnp.where(is_c1, 2, 4)
+            m_b0 = jnp.where(is_c1, 4, 2)
+            m_a1 = jnp.where(is_c1, 3, 5)
+            m_b1 = jnp.where(is_c1, 5, 3)
+            return [
+                jnp.bitwise_xor(self.me, d) for d in (6, 7, m_a0, m_b0, m_a1, m_b1, 1)
+            ]
+        return [self._peer(d) for d in range(1, self.tp)]
+
+    def _pair_far_order(self):
+        """Cross-chip XOR masks (diagonal first, then X/Y with opposite core parity)."""
+        is_c1 = jnp.bitwise_and(self.me, 1) != 0
+        d1 = jnp.where(is_c1, 1, 2)
+        d2 = jnp.where(is_c1, 2, 1)
+        return (3, d1, d2)
 
     def _copy(self, kind, src, dst, peer):
         i = self.kinds[kind]
@@ -103,46 +138,80 @@ class Coll:
             device_id=(peer,),
         )
 
-    def all_gather(self, kind, src_ref, slot, live=None):
+    def all_gather(
+        self,
+        kind,
+        src_ref,
+        slot,
+        live=None,
+        *,
+        src_in_pad=False,
+        defer_send=False,
+    ):
         """``src_ref`` from every device into ``pad[slot_of_sender]``; returns the pad ref.
 
         ``src_ref is None`` means the caller already wrote directly into ``pad[slot]``.
         ``live(m)``: whether device m's part is needed at all; parts of dead devices
-        are
-        neither sent nor waited for, and their pad slots hold stale data.
+        are neither sent nor waited for, and their pad slots hold stale data.
+        ``src_in_pad``: caller already wrote local data into ``pad[own_slot]``; skips
+        the local VMEM copy and sends directly from the pad.
+        ``defer_send``: returns ``(pad, wait_send)`` so the caller can drain send
+        semaphores later, right before ``src_ref`` / ``pad`` is next overwritten.
         """
-        return self.all_gather_start(kind, src_ref, slot, live=live)()
+        relay, wait_recv, wait_send = self.all_gather_staged_start(
+            kind,
+            src_ref,
+            slot,
+            live=live,
+            src_in_pad=bool(src_in_pad or src_ref is None),
+        )
+        relay()
+        pad = wait_recv()
+        if defer_send:
+            return pad, wait_send
+        wait_send()
+        return pad
 
     def gather_few(self, kind, src_ref, slot):
         """``src_ref [F, W]`` from every device into ``pad[slot_of_sender]`` of the pad ``[tp, F, W]``."""
         pad = self.pads[kind]
-        pad[slot] = src_ref[...]
-        ds = range(self.tp - 1, 0, -1) if self.order == "xor" else range(1, self.tp)
-        cps = [self._copy(kind, src_ref, pad.at[slot], self._peer(d)) for d in ds]
+        cps = [
+            self._copy(kind, src_ref, pad.at[slot], peer)
+            for peer in self._diag_first_peers()
+        ]
         for c in cps:
             c.start()
+        pad[slot] = src_ref[...]
         for c in cps:
-            c.wait()
+            c.wait_recv()
+        for c in cps:
+            c.wait_send()
         return pad
 
-    def all_gather_start(self, kind, src_ref, slot, live=None):
-        """Issue ``all_gather``; returns the function that waits for it and returns the pad.
+    def all_gather_staged_start(
+        self, kind, src_ref, slot, live=None, *, src_in_pad=False
+    ):
+        """Issue ``all_gather`` split into ``(relay, wait_recv, wait_send)``.
 
-        ``src_ref is None`` means the caller already wrote directly into ``pad[slot]``.
+        ``src_ref is None`` is equivalent to ``src_in_pad=True``.
+        In pair mode, calling ``relay()`` once cross-chip copies have landed (e.g. mid-
+        routing) launches the three intra-chip D2D relays early so they overlap with
+        subsequent compute; ``wait_recv()`` waits only for incoming bytes and returns
+        the pad; ``wait_send()`` drains outgoing send semaphores before buffer reuse.
         """
         pad = self.pads[kind]
+        in_pad = bool(src_in_pad or src_ref is None)
         if self.pair_ag >= 1:
             ik = self.kinds[kind]
-            core, chip, partner = self.topo.core, self.topo.chip, self.topo.partner
-            if src_ref is not None:
+            partner = self.topo.partner
+            src = pad.at[self.me] if in_pad else src_ref
+            if not in_pad:
                 pad[self.me] = src_ref[...]
-            src = pad.at[self.me] if src_ref is None else src_ref
             if self.pair_ag_relay:
                 psem = self.pair_per_src_rsems.get(kind)
                 if psem is not None:
                     # Immediate own-slot partner forward + per-source far-chip relay on
-                    # arrival: 1-hop chips (d=1, 2) relay to partner while 2-hop diagonal
-                    # (d=3) flies.
+                    # arrival: 1-hop chips relay to partner while 2-hop diagonal flies.
                     own_pair_cp = pltpu.make_async_remote_copy(
                         src_ref=src,
                         dst_ref=pad.at[self.me],
@@ -151,7 +220,7 @@ class Coll:
                         device_id=(partner,),
                     )
                     own_pair_cp.start()
-                    far = self.topo.far_all()
+                    far = [self.topo.far(d) for d in self._pair_far_order()]
                     cross_cps = [
                         pltpu.make_async_remote_copy(
                             src_ref=src,
@@ -164,9 +233,9 @@ class Coll:
                     ]
                     for cp in cross_cps:
                         cp.start()
+                    relays = []
 
-                    def wait_pair_per_src():
-                        relays = []
+                    def relay_per_src():
                         for rk in far:
                             pltpu.make_async_copy(
                                 pad.at[0], pad.at[0], psem.at[rk]
@@ -183,20 +252,24 @@ class Coll:
                         pltpu.make_async_copy(
                             pad.at[0], pad.at[0], psem.at[partner]
                         ).wait()
+
+                    def wait_recv_per_src():
                         for rk in far:
                             pltpu.make_async_copy(
                                 pad.at[0],
                                 pad.at[0],
                                 psem.at[jnp.bitwise_xor(rk, 1)],
                             ).wait()
+                        return pad
+
+                    def wait_send_per_src():
                         own_pair_cp.wait_send()
                         for cp in cross_cps:
                             cp.wait_send()
                         for cp in relays:
                             cp.wait_send()
-                        return pad
 
-                    return wait_pair_per_src
+                    return relay_per_src, wait_recv_per_src, wait_send_per_src
 
             # Start own-slot partner D2D forward immediately: it depends on
             # nothing from remote chips and overlaps with the cross-chip copies.
@@ -210,82 +283,117 @@ class Coll:
             own_pair_cp.start()
             cross_cps = [
                 self._copy(kind, src, pad.at[self.me], self.topo.far(d))
-                for d in (1, 2, 3)
+                for d in self._pair_far_order()
             ]
             for cp in cross_cps:
                 cp.start()
+            far_pair_cps = [
+                pltpu.make_async_remote_copy(
+                    src_ref=pad.at[self.topo.far(d)],
+                    dst_ref=pad.at[self.topo.far(d)],
+                    send_sem=self.pair_ssems.at[ik],
+                    recv_sem=self.pair_rsems.at[ik],
+                    device_id=(partner,),
+                )
+                for d in (1, 2, 3)
+            ]
 
-            def wait_pair():
+            def relay():
                 for cp in cross_cps:
                     cp.wait_recv()
-                far_pair_cps = [
-                    pltpu.make_async_remote_copy(
-                        src_ref=pad.at[2 * jnp.bitwise_xor(chip, d) + core],
-                        dst_ref=pad.at[2 * jnp.bitwise_xor(chip, d) + core],
-                        send_sem=self.pair_ssems.at[ik],
-                        recv_sem=self.pair_rsems.at[ik],
-                        device_id=(partner,),
-                    )
-                    for d in (1, 2, 3)
-                ]
                 for cp in far_pair_cps:
                     cp.start()
-                for cp in cross_cps:
-                    cp.wait_send()
-                own_pair_cp.wait()
+                # own_pair_cp was issued at start() over intra-chip D2D; draining its
+                # recv here guarantees partner's slot is ready alongside our 4 same-core
+                # slots during any split consumer overlap before wait_recv().
+                own_pair_cp.wait_recv()
+
+            def wait_recv():
                 for cp in far_pair_cps:
-                    cp.wait()
+                    cp.wait_recv()
                 return pad
 
-            return wait_pair
+            def wait_send():
+                for cp in cross_cps:
+                    cp.wait_send()
+                own_pair_cp.wait_send()
+                for cp in far_pair_cps:
+                    cp.wait_send()
 
-        src = pad.at[slot] if src_ref is None else src_ref
+            return relay, wait_recv, wait_send
 
-        def local():
-            if src_ref is not None:
-                pad[slot] = src_ref[...]
-
-        # Launch 2-hop diagonal peers (d=7,6) first and on-chip D2D (d=1) last so long-hop
-        # packets enter the ICI fabric while short-hop descriptors are still being queued.
-        ds = (
-            list(range(self.tp - 1, 0, -1))
-            if self.order == "xor"
-            else list(range(1, self.tp))
-        )
-        cps = [self._copy(kind, src, pad.at[slot], self._peer(d)) for d in ds]
+        src = pad.at[slot] if in_pad else src_ref
+        peers = self._diag_first_peers()
         if live is not None:
+            cps = [(p, self._copy(kind, src, pad.at[slot], p)) for p in peers]
+
+            def local():
+                if not in_pad:
+                    pad[slot] = src_ref[...]
 
             @pl.when(live(self.me))
             def _():
-                for c in cps:
+                for _, c in cps:
                     c.start()
                 local()
 
-            if src_ref is not None:
+            if not in_pad:
                 pl.when(jnp.logical_not(live(self.me)))(local)
 
-            def wait_live():
-                @pl.when(live(self.me))
-                def _():
-                    for c in cps:
-                        c.wait_send()
+            def relay():
+                return None
 
-                for d, c in zip(ds, cps):
+            def wait_recv():
+                for p, c in cps:
 
-                    @pl.when(live(self._peer(d)))
+                    @pl.when(live(p))
                     def _(c=c):
                         c.wait_recv()
 
                 return pad
 
-            return wait_live
+            def wait_send():
+                @pl.when(live(self.me))
+                def _():
+                    for _, c in cps:
+                        c.wait_send()
+
+            return relay, wait_recv, wait_send
+
+        cps = [self._copy(kind, src, pad.at[slot], peer) for peer in peers]
         for c in cps:
             c.start()
-        local()
+        if not in_pad:
+            pad[slot] = src_ref[...]
+
+        def relay():
+            return None
+
+        def wait_recv():
+            for c in cps:
+                c.wait_recv()
+            return pad
+
+        def wait_send():
+            for c in cps:
+                c.wait_send()
+
+        return relay, wait_recv, wait_send
+
+    def all_gather_start(self, kind, src_ref, slot, live=None, *, src_in_pad=False):
+        """Issue ``all_gather``; returns the function that waits for it and returns the pad."""
+        relay, wait_recv, wait_send = self.all_gather_staged_start(
+            kind,
+            src_ref,
+            slot,
+            live=live,
+            src_in_pad=bool(src_in_pad or src_ref is None),
+        )
 
         def wait():
-            for c in cps:
-                c.wait()
+            relay()
+            pad = wait_recv()
+            wait_send()
             return pad
 
         return wait
@@ -299,7 +407,7 @@ class Coll:
             device_id=(peer,),
         )
 
-    def all_gather_blocks_start(self, kind, src_ref, slot, rsems):
+    def all_gather_blocks_start(self, kind, src_ref, slot, rsems, *, src_in_pad=False):
         """all_gather whose sends signal the receiver's rsems[slot], so a receiver can wait
 
         for one sender's block (all_gather_blocks_wait).
@@ -308,9 +416,11 @@ class Coll:
         if self.can_pair_fold:
             ik = self.kinds[kind]
             partner = self.topo.partner
-            pad[self.me] = src_ref[...]
+            src = pad.at[self.me] if src_in_pad else src_ref
+            if not src_in_pad:
+                pad[self.me] = src_ref[...]
             pltpu.make_async_remote_copy(
-                src_ref=src_ref,
+                src_ref=src,
                 dst_ref=pad.at[self.me],
                 send_sem=self.pair_ssems.at[ik],
                 recv_sem=rsems.at[self.me],
@@ -318,25 +428,25 @@ class Coll:
             ).start()
             for d in (1, 2, 3):
                 peer = self.topo.far(d)
-                self._block_copy_to(kind, src_ref, self.me, rsems, peer).start()
+                self._block_copy_to(kind, src, self.me, rsems, peer).start()
             return
 
-        def local():
+        src = pad.at[slot] if src_in_pad else src_ref
+        for d in range(1, self.tp):
+            self._block_copy_to(kind, src, slot, rsems, self._peer(d)).start()
+        if not src_in_pad:
             pad[slot] = src_ref[...]
 
-        for d in range(1, self.tp):
-            self._block_copy_to(kind, src_ref, slot, rsems, self._peer(d)).start()
-        local()
-
-    def all_gather_blocks_wait(self, kind, src_ref, slot, rsems):
+    def all_gather_blocks_wait(self, kind, src_ref, slot, rsems, *, src_in_pad=False):
         """(wait_block(k), finish()) of an all_gather_blocks_start: the first waits
 
         for pad slot k (own slot: no-op), the second for this device's sends.
         """
+        pad = self.pads[kind]
         if self.can_pair_fold:
             ik = self.kinds[kind]
             core, chip, partner = self.topo.core, self.topo.chip, self.topo.partner
-            pad = self.pads[kind]
+            src = pad.at[self.me] if src_in_pad else src_ref
 
             def wait_block_pair(k):
                 pg = k // 2
@@ -347,7 +457,7 @@ class Coll:
                     # Receive this core's half from the same-core peer on chip pg
                     # and immediately relay it to the intra-chip partner so both
                     # relays fly while both cores compute their own half k_self.
-                    self._block_copy_to(kind, src_ref, k, rsems, self.me).wait_recv()
+                    self._block_copy_to(kind, src, k, rsems, self.me).wait_recv()
                     pltpu.make_async_remote_copy(
                         src_ref=pad.at[k],
                         dst_ref=pad.at[k],
@@ -371,9 +481,9 @@ class Coll:
             def finish_pair():
                 # Drain the own-slot partner forward and the three intra-chip
                 # relays (all started on pair_ssems[ik]) plus the three cross-chip
-                # sends before src_ref or pad can be overwritten.
+                # sends before src or pad can be overwritten.
                 pltpu.make_async_remote_copy(
-                    src_ref=src_ref,
+                    src_ref=src,
                     dst_ref=pad.at[self.me],
                     send_sem=self.pair_ssems.at[ik],
                     recv_sem=rsems.at[self.me],
@@ -390,20 +500,20 @@ class Coll:
                     ).wait_send()
                 for d in (1, 2, 3):
                     peer = self.topo.far(d)
-                    self._block_copy_to(kind, src_ref, self.me, rsems, peer).wait_send()
+                    self._block_copy_to(kind, src, self.me, rsems, peer).wait_send()
 
             return wait_block_pair, finish_pair
 
+        src = pad.at[slot] if src_in_pad else src_ref
+
         def wait_block(k):
             pl.when(k != slot)(
-                self._block_copy_to(kind, src_ref, k, rsems, self.me).wait_recv
+                self._block_copy_to(kind, src, k, rsems, self.me).wait_recv
             )
 
         def finish():
             for d in range(1, self.tp):
-                self._block_copy_to(
-                    kind, src_ref, slot, rsems, self._peer(d)
-                ).wait_send()
+                self._block_copy_to(kind, src, slot, rsems, self._peer(d)).wait_send()
 
         return wait_block, finish
 
@@ -418,7 +528,15 @@ class Coll:
         )
 
     def reduce_scatter_rows(
-        self, kind, send_ref, rows_per, n_live, started=False, blk_of_rank=None
+        self,
+        kind,
+        send_ref,
+        rows_per,
+        n_live,
+        started=False,
+        blk_of_rank=None,
+        *,
+        defer_send=False,
     ):
         """bf16-packed ``send_ref [tp*rows_per, ...]``: device m receives everyone's rows
 
@@ -426,6 +544,8 @@ class Coll:
         filled locally). Devices whose rows are all past ``n_live`` neither receive nor get
         sent to. ``started``: every live owner's ``block_copy`` was already started; only
         wait.
+        ``defer_send``: returns ``(pad, wait_send)`` without blocking on ``wait_send``
+        before returning the received pad.
         """
         pad = self.pads[kind]
         bof = (lambda m: m) if blk_of_rank is None else blk_of_rank
@@ -440,8 +560,7 @@ class Coll:
                 ]
 
         cps = []
-        for d in range(1, self.tp):
-            peer = self._peer(d)
+        for peer in self._diag_first_peers():
             p_blk = bof(peer)
             cps.append(
                 (
@@ -453,14 +572,19 @@ class Coll:
             for p_blk, cp in cps:
                 pl.when(p_blk * rows_per < n_live)(cp.start)
         local()
-        for p_blk, cp in cps:
-            pl.when(p_blk * rows_per < n_live)(cp.wait_send)
 
         @pl.when(my_live)
         def _():
             for _, cp in cps:
                 cp.wait_recv()
 
+        def wait_send():
+            for p_blk, cp in cps:
+                pl.when(p_blk * rows_per < n_live)(cp.wait_send)
+
+        if defer_send:
+            return pad, wait_send
+        wait_send()
         return pad
 
     def _cols_copy(self, kind, src_ref, width, m):
@@ -479,15 +603,44 @@ class Coll:
             ]
 
         cps = [
-            self._cols_copy(kind, src_ref, width, self._peer(d))
-            for d in range(1, self.tp)
+            self._cols_copy(kind, src_ref, width, peer)
+            for peer in self._diag_first_peers()
         ]
         for c in cps:
             c.start()
         local()
         for c in cps:
-            c.wait()
+            c.wait_recv()
+        for c in cps:
+            c.wait_send()
         return pad
+
+    def wait_o_rs_send(self, src_ref, width):
+        """Drain deferred ``o_rs`` send semaphores before ``src_ref`` is next overwritten."""
+        if self.pair_o_rs:
+            ik = self.kinds["o_rs"]
+            pad = self.pads["o_rs"]
+            partner = self.topo.partner
+            # Drain s=3 own-chip partner D2D send (s=0..2 already waited inside send())
+            # plus the 3 cross-chip pair-sum sends (s=0..2).
+            pltpu.make_async_remote_copy(
+                src_ref=pad.at[3],
+                dst_ref=pad.at[3],
+                send_sem=self.pair_ssems.at[ik],
+                recv_sem=self.pair_rsems.at[ik],
+                device_id=(partner,),
+            ).wait_send()
+            for s in range(3):
+                pltpu.make_async_remote_copy(
+                    src_ref=pad.at[4 + s],
+                    dst_ref=pad.at[4 + s],
+                    send_sem=self.ssems.at[ik],
+                    recv_sem=self.rsems.at[ik],
+                    device_id=(self.me,),
+                ).wait_send()
+            return
+        for d in range(1, self.tp):
+            self._cols_copy("o_rs", src_ref, width, self._peer(d)).wait_send()
 
     def reduce_scatter_cols_streamed(self, kind, src_ref, width):
         """``reduce_scatter_cols`` issued one column block at a time: ``send(m)`` once
@@ -496,6 +649,70 @@ class Coll:
         pad.
         """
         pad = self.pads[kind]
+        if self.pair_o_rs and kind == "o_rs":
+            # Pipelined 2-stage chip-pair reduce-scatter in _pair_wo_col order:
+            # even ni=2s sends partner's column over D2D into pad[s]; odd ni=2s+1 waits
+            # partner's D2D into pad[s], sums the intra-chip pair in f32, and for s<3
+            # sends 1 cross-chip block to peer m into pad[4+s] (cuts ICI traffic -57%).
+            ik = self.kinds[kind]
+            partner = self.topo.partner
+            step = [0]
+
+            def pair_cp(src_slice, s):
+                return pltpu.make_async_remote_copy(
+                    src_ref=src_slice,
+                    dst_ref=pad.at[s],
+                    send_sem=self.pair_ssems.at[ik],
+                    recv_sem=self.pair_rsems.at[ik],
+                    device_id=(partner,),
+                )
+
+            def send_pair(m):
+                ni = step[0]
+                step[0] += 1
+                s = ni // 2
+                c0 = (
+                    m * width if isinstance(m, int) else pl.multiple_of(m * width, LANE)
+                )
+                col_ref = src_ref.at[:, pl.ds(c0, width)]
+                if ni % 2 == 0:
+                    pair_cp(col_ref, s).start()
+                    return
+                if s == 3:
+                    # Own-chip pair sum is overlapped in finish() with cross-chip s=2.
+                    return
+                pair_cp(pad.at[s], s).wait()
+                pair_sum = _unpack_bf16x2(col_ref[...]) + _unpack_bf16x2(pad[s])
+                col_ref[...] = _pack_bf16x2(pair_sum)
+                pltpu.make_async_remote_copy(
+                    src_ref=col_ref,
+                    dst_ref=pad.at[4 + s],
+                    send_sem=self.ssems.at[ik],
+                    recv_sem=self.rsems.at[ik],
+                    device_id=(m,),
+                ).start()
+
+            def finish_pair():
+                assert step[0] == 8
+                pair_cp(pad.at[3], 3).wait_recv()
+                own_c0 = pl.multiple_of(self.me * width, LANE)
+                own_sum = _unpack_bf16x2(
+                    src_ref[:, pl.ds(own_c0, width)]
+                ) + _unpack_bf16x2(pad[3])
+                pad[7] = _pack_bf16x2(own_sum)
+                for s in range(3):
+                    pltpu.make_async_remote_copy(
+                        src_ref=pad.at[4 + s],
+                        dst_ref=pad.at[4 + s],
+                        send_sem=self.ssems.at[ik],
+                        recv_sem=self.rsems.at[ik],
+                        device_id=(self.me,),
+                    ).wait_recv()
+                if not (self.defer_o_rs_send and kind == "o_rs"):
+                    self.wait_o_rs_send(src_ref, width)
+                return pad
+
+            return send_pair, finish_pair
 
         def send(m):
             cp = self._cols_copy(kind, src_ref, width, m)
@@ -515,9 +732,10 @@ class Coll:
                 for d in range(1, self.tp)
             ]
             for cp in cps:
-                cp.wait_send()
-            for cp in cps:
                 cp.wait_recv()
+            if not (self.defer_o_rs_send and kind == "o_rs"):
+                for cp in cps:
+                    cp.wait_send()
             return pad
 
         return send, finish

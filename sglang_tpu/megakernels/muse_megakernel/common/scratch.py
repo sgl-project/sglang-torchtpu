@@ -326,6 +326,52 @@ def _alias_tiled_fold_stage_xfull(c: MKConfig) -> bool:
     )
 
 
+def _alias_tiled_fold_v_xfull(c: MKConfig) -> bool:
+    """vmem_trim: fold_v [tp * 2 * (Hl // LANE), LANE] f32 in xfull cols [1024, 1152).
+
+    Lifetime separation: xfull pooled activations are dead from MoE completion through
+    pool_fold; o_send/f_send and fold_stage stay below col 1024; vy >= 2 drops yrow,
+    _alias_u_padu moves u_send into pad_u, and _alias_tiled_padu_attn moves attn_buf
+    into pad_u.
+    """
+    return bool(
+        c.vmem_trim
+        and c.row_tile > 0
+        and c.tiled_vmem_pads
+        and c.tiled_vmem_y >= 2
+        and c.tile_loops
+        and (c.fold_f or c.fold_o)
+        and _alias_u_padu(c)
+        and _alias_tiled_padu_attn(c)
+        and c.hidden_local % LANE == 0
+        and c.rows >= c.tp * 2 * (c.hidden_local // LANE)
+        and hl_words(c, for_rs=False) + 2 * LANE <= 1024
+        and 1024 + LANE <= c.expert_hidden // 2
+    )
+
+
+def _alias_tiled_kv_row_xfull(c: MKConfig) -> bool:
+    """vmem_trim: SAL kv_row [sal_words, R] u32 in xfull cols [1280, 1280 + R).
+
+    Lifetime separation: kv_row is written in qkv_xpose and its HBM DMA completes at
+    the end of attn_core, strictly inside the dead window of xfull pooled activations
+    and disjoint from qn_s ([0, 1024)), o_send/f_send, fold_stage, and fold_v ([1024, 1152)).
+    """
+    return bool(
+        c.vmem_trim
+        and c.row_tile > 0
+        and c.tiled_vmem_pads
+        and c.tiled_vmem_y >= 2
+        and _alias_u_padu(c)
+        and _alias_tiled_padu_attn(c)
+        and c.kv_sal
+        and c.rows % LANE == 0
+        and c.sal_words % 8 == 0
+        and c.sal_words <= c.rows
+        and 1280 + c.rows <= c.expert_hidden // 2
+    )
+
+
 def yrow_ring(c: MKConfig) -> tuple[int, int]:
     """Combine's pad_y row ring (parts per row, buffers): under tile_loops two rows of bytes
     in half rows (vmem_trim) or three rows; otherwise two rows."""
@@ -416,7 +462,10 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     alias_oy = _alias_pads_into_y(c)
     pmem = vmem if vpads else hbm
     ob_n = 4 if (c.tiled_o_rot or c.pair_o_rs) else 2
-    items = [(n, base[n]) for n in _SHARED_SCRATCH] + [
+    alias_kv_row = _alias_tiled_kv_row_xfull(c)
+    items = [
+        (n, base[n]) for n in _SHARED_SCRATCH if not (alias_kv_row and n == "kv_row")
+    ] + [
         ("rtab", vmem((R, 2 * c.head_dim), f32)),
         # a request's attention output rows (h, t, gi), re-read strided per (head, group)
         *(
@@ -559,11 +608,16 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
             ("coll_rsems", pltpu.SemaphoreType.DMA((n_coll_sems,))),
         ]
         if tp > 1 and (
-            c.rows > 64
+            c.rows >= 64
             or c.rows_per_req >= 8
             or (c.pair_ag >= 1 and c.pair_ag_relay >= 1)
         ):
             items += [("u_rsems", pltpu.SemaphoreType.DMA((tp,)))]
+        if tp > 1 and vy >= 2 and Rc >= 32 and Rc % 8 == 0:
+            # 2-row (72 KiB) y_rs stripes for Rc == 32, scaling to 4 / 8 rows on larger Rc
+            # so stripe count stays <= 16 and every 8-row u_ag stripe lands on a boundary.
+            y_r_str = 2 if Rc <= 32 else (4 if Rc <= 64 else 8)
+            items += [("y_rsems", pltpu.SemaphoreType.DMA((Rc // y_r_str,)))]
         if c.tiled_pair_y or c.pair_ag or c.pair_o_rs:
             items += [
                 ("pair_ssems", pltpu.SemaphoreType.DMA((7,))),
@@ -574,8 +628,15 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     if c.fold_f or c.fold_o:
         items += [
             *(
-                [("fold_v", vmem((tp, 2, Hl), f32))]
-                if _alias_trim_small_scratch(c)
+                []
+                if _alias_tiled_fold_v_xfull(c)
+                else [
+                    (
+                        "fold_v",
+                        vmem((tp * 2 * (Hl // LANE), LANE), f32),
+                    )
+                ]
+                if (_alias_trim_small_scratch(c) and Hl % LANE == 0)
                 else [("fold_v", vmem((8, H), f32))]
             ),
             # tile_loops: the fold passes' per-row scales (s, r_inv)
@@ -828,7 +889,7 @@ def _scratch_plan_base(cfg: MKConfig):
                 pltpu.VMEM((c.tp, f1_rows_buf, f1_w), jnp.uint32),
             ),
         ]
-    if c.pair_ag >= 1 or c.pair_o_rs:
+    if c.pair_ag >= 1 or (c.pair_o_rs and c.tp == 8):
         items += [
             ("pair_ssems", pltpu.SemaphoreType.DMA((8,))),
             ("pair_rsems", pltpu.SemaphoreType.DMA((8,))),

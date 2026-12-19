@@ -188,10 +188,18 @@ def moe(
     # refills until after u_ag's remote copies are started so local HBM DMAs neither
     # compete with expert slabs nor head-of-line block u_ag in the DMA queue.
     ws.hold = ws.T + 2
+    pool_slot = me if coll.pair_ag >= 1 else tp_rank
+    o_finish = None
     if pool_router is not None:
-        pooled, logits = pool_router()
-        S["pool_send"][...] = _pack_bf16x2(pooled)
-        pool_wait = coll.all_gather_start("pool", S["pool_send"], tp_rank)
+        pr = pool_router()
+        if len(pr) == 3:
+            pooled, logits, o_finish = pr
+        else:
+            pooled, logits = pr
+        S["pad_pool"][pool_slot] = _pack_bf16x2(pooled)
+        pool_relay, pool_wait_recv, pool_wait_send = coll.all_gather_staged_start(
+            "pool", S["pad_pool"].at[pool_slot], tp_rank, src_in_pad=True
+        )
     else:
         ffn_in = ffn_in32.astype(jnp.bfloat16)
         # pooler (column-parallel by TP rank) first: its gather flies during routing
@@ -201,8 +209,10 @@ def moe(
                 .astype(jnp.bfloat16)
                 .astype(jnp.float32)
             )
-        S["pool_send"][...] = _pack_bf16x2(pooled)
-        pool_wait = coll.all_gather_start("pool", S["pool_send"], tp_rank)
+        S["pad_pool"][pool_slot] = _pack_bf16x2(pooled)
+        pool_relay, pool_wait_recv, pool_wait_send = coll.all_gather_staged_start(
+            "pool", S["pad_pool"].at[pool_slot], tp_rank, src_in_pad=True
+        )
         # router: one bf16 pass (as torch_tpu's DEFAULT-precision fp32 F.linear)
         with _scope("router_mv"):
             logits = ws.mv(ffn_in32, l, "wrouter", nxt) * c.router_mult
@@ -1332,12 +1342,77 @@ def moe(
 
     by_kind(0)
 
+    pool_split_u = bool(coll.pair_ag >= 1 and c.tp == 8)
     with _scope("pool_ag"):
-        pad = pool_wait()
+        pool_relay()
+        if not pool_split_u:
+            pad = pool_wait_recv()
     with _scope("ex_setup"):
         pew = sm[SMALL["pre_expert_w"] : SMALL["pre_expert_w"] + 1, :He]
         Hel = c.expert_hidden_local
-        if Hel % LANE == 0:
+        if pool_split_u and Hel % LANE == 0:
+            # Overlap the 3 intra-chip D2D partner relays (far_pair_cps) with unpacking
+            # and partial lane sum-of-squares over our 5 already-ready slots (4 same-core
+            # slots + own-chip partner, whose D2D copy finished in pool_relay()).
+            p_chip = me // 2
+            p_core = me % 2
+            p_other = 1 - p_core
+            p_partner = 2 * p_chip + p_other
+            pad_p = S["pad_pool"]
+            x_sq = _add_lane_sq(
+                jnp.zeros((R, LANE), jnp.float32), _unpack_bf16x2(pad_p[p_partner])
+            )
+            for ch in range(4):
+                x_sq = _add_lane_sq(x_sq, _unpack_bf16x2(pad_p[2 * ch + p_core]))
+            pad = pool_wait_recv()
+            for d_p in (1, 2, 3):
+                x_sq = _add_lane_sq(
+                    x_sq,
+                    _unpack_bf16x2(pad[2 * jnp.bitwise_xor(p_chip, d_p) + p_other]),
+                )
+            x_r = jax.lax.rsqrt(
+                jnp.sum(x_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / He)
+                + c.rms_eps
+            )
+            x_full = jnp.concatenate(
+                [
+                    (
+                        _unpack_bf16x2(pad[d]) * x_r * pew[:, d * Hel : (d + 1) * Hel]
+                    ).astype(jnp.bfloat16)
+                    for d in range(c.tp)
+                ],
+                axis=1,
+            )  # [R, He]
+        elif pool_split_u:
+            p_chip = me // 2
+            p_core = me % 2
+            p_other = 1 - p_core
+            p_partner = 2 * p_chip + p_other
+            pad_p = S["pad_pool"]
+            ss = jnp.sum(
+                jnp.square(_unpack_bf16x2(pad_p[p_partner])), axis=1, keepdims=True
+            )
+            for ch in range(4):
+                ss = ss + jnp.sum(
+                    jnp.square(_unpack_bf16x2(pad_p[2 * ch + p_core])),
+                    axis=1,
+                    keepdims=True,
+                )
+            pad = pool_wait_recv()
+            for d_p in (1, 2, 3):
+                ss = ss + jnp.sum(
+                    jnp.square(
+                        _unpack_bf16x2(pad[2 * jnp.bitwise_xor(p_chip, d_p) + p_other])
+                    ),
+                    axis=1,
+                    keepdims=True,
+                )
+            inv = jax.lax.rsqrt(ss * jnp.float32(1.0 / He) + c.rms_eps)
+            x_full = jnp.concatenate(
+                [_unpack_bf16x2(pad[d]) for d in range(c.tp)], axis=1
+            )
+            x_full = (x_full * inv * pew).astype(jnp.bfloat16)
+        elif Hel % LANE == 0:
             x_sq = jnp.zeros((R, LANE), jnp.float32)
             x_parts = []
             for d in range(c.tp):
@@ -1368,14 +1443,26 @@ def moe(
         else:
             S["xfull"][...] = x_full.astype(jnp.float32)
 
+    pool_wait_send()
+    if k.o_rs_streamed:
+        # Drain deferred o_rs sends out of S["xpack"] before experts can stage into it.
+        coll.wait_o_rs_send(S["xpack"], Hl // 2)
+    if o_finish is not None:
+        # Drain deferred o_ag sends out of pad_o_ag (aliased in pad_y) before y_rs.
+        o_finish()
     by_kind(1)
+    y_wait_send = lambda: None
+    u_wait_send = lambda: None
     if y_1phase:
         with _scope("y_rs"):
-            y1_wait = coll.all_gather_start("y", S["ysend"].at[pl.ds(0, 1)], me)
+            y1_relay, y1_wait_recv, y_wait_send = coll.all_gather_staged_start(
+                "y", S["ysend"].at[pl.ds(0, 1)], me
+            )
             ws.flush()
             if on_u_ag_flight is not None:
                 on_u_ag_flight()
-            pad = y1_wait()
+            y1_relay()
+            pad = y1_wait_recv()
         with _scope("combine"):
             smr = S["smalls"].at[l % 2]
             pw_row = SMALL["post_expert_w"]
@@ -1406,8 +1493,14 @@ def moe(
     else:
         # ---- token-sharded reduce of the per-rank partials, then norm + combine
         with _scope("y_rs"):
-            pad = coll.reduce_scatter_rows(
-                "y", S["ysend"], Rc, n_live, started=y_block, blk_of_rank=bof
+            pad, y_wait_send = coll.reduce_scatter_rows(
+                "y",
+                S["ysend"],
+                Rc,
+                n_live,
+                started=y_block,
+                blk_of_rank=bof,
+                defer_send=True,
             )
         u_fold = untiled_u_fold(c)
         u_fw = (He // 2) // u_fold
@@ -1434,7 +1527,7 @@ def moe(
                             smr,
                             pw_row,
                             S["wk_s"][r0 + r, :, 0:1],
-                            None if u_fold > 1 else S["u_send"],
+                            None if u_fold > 1 else S["pad_u"].at[me],
                             r,
                             c,
                         )
@@ -1444,7 +1537,7 @@ def moe(
                         u_all = (
                             u_rows[0] if Rc == 1 else jnp.concatenate(u_rows, axis=0)
                         )
-                        S["u_send"][...] = jnp.concatenate(
+                        S["pad_u"][me] = jnp.concatenate(
                             [
                                 u_all[:, f * u_fw : (f + 1) * u_fw]
                                 for f in range(u_fold)
@@ -1478,7 +1571,7 @@ def moe(
                     u = jnp.sum(ynorm * wmine, axis=1)  # [Rc, He]
                     u_packed = _pack_bf16x2(u)
                     if u_fold > 1:
-                        S["u_send"][...] = jnp.concatenate(
+                        S["pad_u"][me] = jnp.concatenate(
                             [
                                 u_packed[:, f * u_fw : (f + 1) * u_fw]
                                 for f in range(u_fold)
@@ -1486,16 +1579,21 @@ def moe(
                             axis=0,
                         )
                     else:
-                        S["u_send"][...] = u_packed
+                        S["pad_u"][me] = u_packed
 
         with _scope("u_ag"):
-            u_wait = coll.all_gather_start(
-                "u", S["u_send"], me, live=lambda m: bof(m) * Rc < n_live
+            u_relay, u_wait_recv, u_wait_send = coll.all_gather_staged_start(
+                "u",
+                S["pad_u"].at[me],
+                me,
+                live=lambda m: bof(m) * Rc < n_live,
+                src_in_pad=True,
             )
             ws.flush()
             if on_u_ag_flight is not None:
                 on_u_ag_flight()
-            padu = u_wait()
+            u_relay()
+            padu = u_wait_recv()
         if u_fold > 1:
             w_all = [padu[rob(b)] for b in range(c.tp)]
             w_full = jnp.concatenate(
@@ -1522,8 +1620,9 @@ def moe(
         )
 
     def gather_rows(f):
-        S["f_send"][...] = _pack_bf16x2(f)
-        padf = coll.all_gather("f", S["f_send"], tp_rank)
+        f_slot = me if coll.pair_ag >= 1 else tp_rank
+        S["pad_f"][f_slot] = _pack_bf16x2(f)
+        padf = coll.all_gather("f", S["pad_f"].at[f_slot], tp_rank, src_in_pad=True)
         return jnp.concatenate(
             [_unpack_bf16x2(padf[d]) for d in range(c.tp)], axis=1
         )  # [R, H]
@@ -1559,8 +1658,16 @@ def moe(
         )  # [F, H]
 
     if c.fold_f and nxt is not None:
-        S["f_send"][...] = _pack_bf16x2(f)
-        coll.all_gather_blocks_start("f", S["f_send"], tp_rank, S["f_rsems"])
+        f_slot = me if coll.can_pair_fold else tp_rank
+        S["pad_f"][f_slot] = _pack_bf16x2(f)
+        coll.all_gather_blocks_start(
+            "f", S["pad_f"].at[f_slot], tp_rank, S["f_rsems"], src_in_pad=True
+        )
+        u_wait_send()
+        y_wait_send()
         return None
     with _scope("f_ag"):
-        return single_row(f, gather_rows, gather_row)
+        out = single_row(f, gather_rows, gather_row)
+    u_wait_send()
+    y_wait_send()
+    return out
