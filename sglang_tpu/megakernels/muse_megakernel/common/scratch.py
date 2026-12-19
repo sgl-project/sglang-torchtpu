@@ -157,11 +157,10 @@ def _alias_attn_p_ysend(c: MKConfig) -> bool:
 
 def _alias_pads_into_y(c: MKConfig) -> bool:
     """Whether pad_o_rs and pad_o_ag can borrow pad_y (pool_ag + f_ag separate lifetimes)."""
-    few = c.single_row_coll and c.n_req * c.rows_per_req <= c.few_rows_max
     return (
         c.alias_oy
         and (
-            (c.row_tile == 0 and c.ex_opt and not few)
+            (c.row_tile == 0 and c.ex_opt)
             or (c.row_tile > 0 and c.tiled_vmem_pads and c.tiled_vmem_y >= 2)
         )
         and c.rows_per_dev * c.top_k == c.rows
@@ -817,11 +816,13 @@ def _scratch_plan_base(cfg: MKConfig):
                 pltpu.VMEM((c.tp, few_rows(c), c.hidden_local // 2), jnp.uint32),
             ),
         ]
-    if c.pair_ag >= 1:
+    if c.pair_ag >= 1 or c.pair_o_rs:
         items += [
             ("pair_ssems", pltpu.SemaphoreType.DMA((8,))),
             ("pair_rsems", pltpu.SemaphoreType.DMA((8,))),
         ]
+    if c.qblock and not c.row_tile and c.ex_opt:
+        items += [("h_stream", pltpu.VMEM((R, H), jnp.float32))]
     if c.fold_f or c.fold_o:
         items += [
             # fold LHS: the stream part [R, H] and per-column gains (row 0)

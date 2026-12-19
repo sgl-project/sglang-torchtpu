@@ -33,6 +33,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
     _quant_fp8_rows,
     _scale_fp8_range,
+    _unpack_bf16x2,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _attn_p_ysend_streams,
@@ -49,7 +50,17 @@ from sglang_tpu.megakernels.muse_megakernel.common.trace import (
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 
-def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
+def attention(
+    k: KernelCtx,
+    l,
+    qkvg_fn,
+    use_rope,
+    is_global,
+    nxt,
+    sm,
+    skip_kv_prologue=False,
+    on_o_rs_flight=None,
+):
     """Returns the all-reduced o-proj output, or with fold_o None: its all-gather is
 
     in flight (fold_pool_router consumes it).
@@ -65,6 +76,8 @@ def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
     hd = k.hd
     hkv = k.hkv
     hq = k.hq
+    kv_prologue = k.kv_prologue
+    me = k.me
     n_live = k.n_live
     newkv_out = k.newkv_out
     o_rs_streamed = k.o_rs_streamed
@@ -73,8 +86,10 @@ def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
     q = k.q
     run_attention_requests = k.run_attention_requests
     sin_x = k.sin_x
+    use_pair_o_rs = k.use_pair_o_rs
     ws = k.ws
-    k.kv_prologue_step(is_global, l)
+    if not skip_kv_prologue:
+        k.kv_prologue_step(is_global, l)
     with _scope("qkvg_mv"):
         qkvg = qkvg_fn()
     qd, kd = c.q_dim, c.kv_dim
@@ -270,6 +285,69 @@ def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
         attn = (
             jax.nn.sigmoid(og.astype(jnp.bfloat16).astype(jnp.float32)) * attn
         ).astype(jnp.bfloat16)
+    pipe_pair_o_rs = bool(use_pair_o_rs and o_rs_streamed)
+    if pipe_pair_o_rs:
+        w2 = Hl // 2
+        core_o = me % 2
+        chip_o = me // 2
+
+        def o_pair_d2d(s):
+            return pltpu.make_async_remote_copy(
+                src_ref=S["xpack"].at[:, pl.ds((2 * s) * w2, w2)],
+                dst_ref=S["pad_o_rs"].at[s],
+                send_sem=S["pair_ssems"].at[6],
+                recv_sem=S["pair_rsems"].at[6],
+                device_id=(jnp.bitwise_xor(me, 1),),
+            )
+
+        def o_pair_cross(s, peer):
+            return coll._copy(
+                "o_rs",
+                S["xpack"].at[:, pl.ds((2 * s + 1) * w2, w2)],
+                S["pad_o_rs"].at[4 + chip_o],
+                peer,
+            )
+
+        ni_box = [0]
+
+        def ship_pair(m, col):
+            ni = ni_box[0]
+            ni_box[0] = ni + 1
+            s = ni // 2
+            if ni % 2 == 0:
+                S["xpack"][:, pl.ds((2 * s) * w2, w2)] = _pack_bf16x2(col)
+                o_pair_d2d(s).start()
+            else:
+                o_pair_d2d(s).wait()
+                mine = col.astype(jnp.bfloat16).astype(jnp.float32)
+                summed = _pack_bf16x2(mine + _unpack_bf16x2(S["pad_o_rs"][s]))
+                if s == 3:
+                    S["pad_o_rs"][4 + chip_o] = summed
+                else:
+                    S["xpack"][:, pl.ds((2 * s + 1) * w2, w2)] = summed
+                    o_pair_cross(s, m).start()
+
+        with _scope("o_mv"):
+            ws.mv(
+                attn,
+                l,
+                "wo",
+                nxt,
+                sm=sm,
+                on_col=ship_pair,
+                sm_ref=S["smalls"].at[l % 2],
+            )
+        if on_o_rs_flight is not None:
+            on_o_rs_flight()
+        with _scope("o_allreduce"):
+            with _scope("o_rs_wait"):
+                for s in range(3):
+                    peer = 2 * jnp.bitwise_xor(chip_o, 3 - s) + core_o
+                    o_pair_cross(s, peer).wait_send()
+                for s in range(3):
+                    peer = 2 * jnp.bitwise_xor(chip_o, 3 - s) + core_o
+                    o_pair_cross(s, peer).wait_recv()
+            return allgather_sum(S["pad_o_rs"], 4)
     if o_rs_streamed:
         with _scope("o_mv"):
             send, finish = coll.reduce_scatter_cols_streamed(
@@ -291,6 +369,8 @@ def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
                 on_col=ship,
                 sm_ref=S["smalls"].at[l % 2],
             )
+        if on_o_rs_flight is not None:
+            on_o_rs_flight()
         with _scope("o_allreduce"):
             with _scope("o_rs_wait"):
                 pad = finish()

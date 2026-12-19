@@ -56,6 +56,8 @@ class KernelCtx:
     use_pair_o_rs: bool
     use_pair_y: bool
     lhs_3d: bool
+    vmem_stream: bool
+    y_1phase: bool
     group_lo: dict[int, int]
     layer_ex: dict[int, tuple[list[Ref], int | None]]
     tc_rmap: dict
@@ -120,6 +122,7 @@ class KernelCtx:
     tsem: Fn
     u_finish: Fn
     u_start: Fn
+    unique_experts_start: Fn
     unique_experts_vec: Fn
     vpads_tiles: Fn
     wait_chunk: Fn

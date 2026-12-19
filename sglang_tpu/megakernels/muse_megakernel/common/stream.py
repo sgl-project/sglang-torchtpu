@@ -350,6 +350,9 @@ class _WeightStream:
                     ]
                     cols[ni] = cols[ni] * (x_sc * sc_col if use_fp8_lhs else sc_col)
                 on_col(col, cols[ni])
+                cols[ni] = None
+        if on_col is not None:
+            return None
         out = cols[0] if nn == 1 else jnp.concatenate(cols, axis=1)
         if is_fp8 and on_col is None:
             r = SMALL[name + "_s"]
