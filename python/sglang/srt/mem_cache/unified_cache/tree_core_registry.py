@@ -131,10 +131,13 @@ def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
         <= _MAX_SUPPORTED_TORCH
     ):
         return f"PyTorch {torch.__version__} is outside the Rust TreeCore support range"
-    allocator = params.token_to_kv_pool_allocator
-    device = (
-        torch.device(allocator.device) if allocator is not None else torch.device("cpu")
+    # The tree's index tensors follow the req_to_token table, not the KV pool:
+    # on TPU the table is host-resident, so the native core runs on CPU tensors.
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+        _placeholder_device,
     )
+
+    device = torch.device(_placeholder_device(params))
     if device.type not in ("cpu", "cuda"):
         return f"the Rust TreeCore does not support device {device.type}"
     mode = envs.SGLANG_RUST_BUILD_MODE.get()
@@ -186,6 +189,7 @@ def resolve_tree_core_backend(name: str, params: CacheInitParams) -> str:
     if reason is not None:
         logger.info("Using the Python TreeCore: %s", reason)
         return "python"
+    logger.info("Using the %s TreeCore", name)
     return name
 
 

@@ -4,6 +4,18 @@
 # Builds on top of sglang-tpu-base (which provides all pinned dependencies).
 #
 ARG BASE_IMAGE=us-central1-docker.pkg.dev/sglang-torchtpu/sglang-torchtpu-ci/sglang-tpu-base:latest
+
+# Build the Rust TreeCore against the base image's torch. Only the module is
+# carried over: without rust/ sources in the final image, the loader trusts it.
+FROM ${BASE_IMAGE} AS rust-tree-core
+WORKDIR /src
+COPY rust/rust-toolchain.toml ./rust/
+COPY rust/sglang-radix-tree ./rust/sglang-radix-tree
+COPY scripts/ci/utils/install_rustup.sh ./scripts/ci/utils/
+COPY python/sglang/srt/rust_extensions/torch_build.py ./python/sglang/srt/rust_extensions/
+COPY docker/build_tpu_rust_tree_core.sh ./docker/
+RUN bash docker/build_tpu_rust_tree_core.sh /src /out
+
 FROM ${BASE_IMAGE} AS final
 
 WORKDIR /sgl-workspace/sglang
@@ -16,6 +28,7 @@ COPY pyproject.toml ./pyproject.toml
 COPY test      ./test
 COPY scripts   ./scripts
 COPY benchmark ./benchmark
+COPY --from=rust-tree-core /out/ ./python/sglang/srt/mem_cache/rust_tree_core/
 
 # Swap the TPU dependency manifest into place
 RUN cd python && rm -f pyproject.toml && cp pyproject_tpu.toml pyproject.toml
