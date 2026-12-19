@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import threading
 import unittest
@@ -20,6 +21,7 @@ from sglang.srt.disaggregation.prefill import (  # noqa: E402
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
 )
+from sglang.srt.disaggregation.transfer_slots import TransferSlots
 from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_manager import LoRAManager  # noqa: E402
@@ -782,6 +784,244 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             [failed_low.req], failed_low.req.return_logprob
         )
 
+    # --- SGLANG_DECODE_MAX_TRANSFER_REQS: slots per kind of transfer ---
+
+    def _transfer_req(self, rid: str, slot: int, prompt_tokens: int, held: int):
+        """A request of `prompt_tokens` whose first `held` tokens the decode holds."""
+        decode_req = self._sized_decode_req(rid, slot, prompt_tokens)
+        decode_req.short_transfer = None
+        decode_req.prefix_match = None
+        decode_req.held = held
+        return decode_req
+
+    def _in_transfer(self, rid: str, short):
+        decode_req = self._transfer_req(rid, 0, 1, 0)
+        decode_req.short_transfer = short
+        return decode_req
+
+    def _new_slot_queue(self, decode_reqs, in_transfer=()):
+        """A queue with a decode radix cache whose prefix match returns each
+        request's `held` tokens, in arrival order."""
+        queue = self._new_queue(decode_reqs)
+        queue.scheduler.enable_priority_scheduling = False
+        queue.scheduler.enable_decode_hicache = False
+        queue.tree_cache.supports_mamba.return_value = False
+        # Nothing evictable: the budget is the pool's free size.
+        queue.tree_cache.evictable_size.return_value = 0
+        queue.tree_cache.full_evictable_size.return_value = 0
+        queue._reclaim_prealloc_capacity = MagicMock(return_value=None)
+        queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
+        queue._uses_swa_reservation = MagicMock(return_value=False)
+        by_req = {id(d.req): d for d in decode_reqs}
+
+        def match(req):
+            held = by_req[id(req)].held
+            req.lock = f"lock-{req.rid}"
+            return SimpleNamespace(
+                prefix_indices=torch.arange(held, dtype=torch.int64),
+                l1_prefix_len=held,
+                decode_prefix_len=held,
+                restore_token_count=0,
+            )
+
+        queue._match_prefix_and_lock = MagicMock(side_effect=match)
+        move(list(in_transfer), queue.transfer_queue.queue)
+        return queue
+
+    def _run_slots(self, queue, *, limit, short_tokens=4):
+        env = {
+            "SGLANG_DECODE_MAX_TRANSFER_REQS": str(limit),
+            "SGLANG_DECODE_SHORT_TRANSFER_TOKENS": str(short_tokens),
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch("sglang.srt.disaggregation.decode.CLIP_MAX_NEW_TOKEN", 4096),
+            get_context().override_server_args(
+                disaggregation_decode_enable_radix_cache=True
+            ),
+        ):
+            preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
+        self.assertEqual(failed, [])
+        return [d.req.rid for d in preallocated]
+
+    def test_short_transfers_are_admitted_past_long_ones_that_fill_their_slots(self):
+        """A burst of long uncached prompts holds every long slot. A turn whose
+        prefix the decode holds needs one prefill pass and must not wait for it."""
+        reqs = [
+            self._transfer_req("cold-a", 1, 40, 0),
+            self._transfer_req("turn-a", 2, 30, 28),
+            self._transfer_req("cold-b", 3, 20, 0),
+            self._transfer_req("turn-b", 4, 12, 9),
+            self._transfer_req("turn-c", 5, 12, 10),
+        ]
+        queue = self._new_slot_queue(
+            reqs, [self._in_transfer("x", False), self._in_transfer("y", False)]
+        )
+
+        admitted = self._run_slots(queue, limit=2)
+
+        # Two long transfers were in flight: no long one is added, and the short
+        # ones take their own two slots in queue order.
+        self.assertEqual(admitted, ["turn-a", "turn-b"])
+        self.assertEqual(
+            [d.req.rid for d in queue.queue.items()], ["cold-a", "cold-b", "turn-c"]
+        )
+        # With both kinds full the pass ends: turn-c is not looked at.
+        self.assertEqual(
+            [d.short_transfer for d in reqs], [False, True, False, True, None]
+        )
+        self.assertEqual(queue._match_prefix_and_lock.call_count, 4)
+        # The admitted requests keep the lock on their prefix.
+        queue.tree_cache.unlock.assert_not_called()
+        self.assertEqual(reqs[1].req.lock, "lock-turn-a")
+
+    def test_long_transfers_keep_their_slots_when_short_ones_are_full(self):
+        reqs = [
+            self._transfer_req("turn-a", 1, 30, 28),
+            self._transfer_req("cold-a", 2, 20, 0),
+            self._transfer_req("cold-b", 3, 18, 0),
+            self._transfer_req("cold-c", 4, 16, 0),
+        ]
+        queue = self._new_slot_queue(
+            reqs, [self._in_transfer("x", True), self._in_transfer("y", True)]
+        )
+
+        admitted = self._run_slots(queue, limit=2)
+
+        self.assertEqual(admitted, ["cold-a", "cold-b"])
+        self.assertEqual(
+            [d.req.rid for d in queue.queue.items()], ["turn-a", "cold-c"]
+        )
+        # A request left in the queue keeps no lock on the prefix it matched.
+        queue.tree_cache.unlock.assert_called_once_with("lock-turn-a")
+        self.assertIsNone(reqs[0].req.lock)
+
+    def test_transfer_limit_stops_the_pass_when_both_kinds_are_full(self):
+        reqs = [
+            self._transfer_req("turn-a", 1, 30, 28),
+            self._transfer_req("cold-a", 2, 20, 0),
+        ]
+        queue = self._new_slot_queue(
+            reqs, [self._in_transfer("x", True), self._in_transfer("y", False)]
+        )
+
+        self.assertEqual(self._run_slots(queue, limit=1), [])
+
+        queue._match_prefix_and_lock.assert_not_called()
+        self.assertEqual(len(queue.queue), 2)
+
+    def test_a_request_whose_kind_is_full_is_not_matched_again(self):
+        """Each waiting request is classified once; while its kind's slots stay
+        taken later passes skip it without another prefix match and lock."""
+        reqs = [
+            self._transfer_req("cold-a", 1, 40, 0),
+            self._transfer_req("cold-b", 2, 30, 0),
+        ]
+        queue = self._new_slot_queue(reqs, [self._in_transfer("x", False)])
+
+        self.assertEqual(self._run_slots(queue, limit=1), [])
+        self.assertEqual(queue._match_prefix_and_lock.call_count, 2)
+        self.assertEqual(self._run_slots(queue, limit=1), [])
+        self.assertEqual(queue._match_prefix_and_lock.call_count, 2)
+
+        # The long transfer lands: the first long request in the queue takes
+        # the slot, matched afresh.
+        queue.transfer_queue.queue = decode_queue(ListKind.PD_RECEIVING)
+        self.assertEqual(self._run_slots(queue, limit=1), ["cold-a"])
+        self.assertEqual(queue._match_prefix_and_lock.call_count, 3)
+
+    def test_a_waiting_request_is_classified_again_at_admission(self):
+        """The kind recorded while a request waited is a hint: admission counts
+        the prefix the decode holds at that moment."""
+        reqs = [self._transfer_req("turn-a", 1, 30, 28)]
+        queue = self._new_slot_queue(reqs, [self._in_transfer("x", True)])
+
+        self.assertEqual(self._run_slots(queue, limit=1), [])
+        self.assertTrue(reqs[0].short_transfer)
+
+        # Its prefix left the cache while it waited, and a short slot opened.
+        reqs[0].held = 0
+        queue.transfer_queue.queue = decode_queue(ListKind.PD_RECEIVING)
+        self.assertEqual(self._run_slots(queue, limit=1), ["turn-a"])
+        self.assertFalse(reqs[0].short_transfer)
+
+    def test_the_window_tail_is_not_counted_as_missing(self):
+        """Under tail preallocation the tail always arrives fresh: only the
+        prefix before it can be reused, so only that can be missing."""
+        decode_req = self._transfer_req("turn", 1, 30, 0)
+        queue = self._new_slot_queue([decode_req])
+        self.assertEqual(queue._reusable_prefix_len(decode_req.req), 30)
+
+        queue._uses_swa_tail_prealloc = MagicMock(return_value=True)
+        queue._window_tails = MagicMock(return_value={"near": 4, "far": 9})
+        self.assertEqual(queue._reusable_prefix_len(decode_req.req), 21)
+        queue._window_tails.assert_called_once_with(30)
+
+    def test_requests_admitted_in_one_pass_count_against_their_kind(self):
+        reqs = [
+            self._transfer_req("cold-a", 1, 40, 0),
+            self._transfer_req("cold-b", 2, 30, 0),
+            self._transfer_req("turn-a", 3, 20, 18),
+            self._transfer_req("turn-b", 4, 12, 9),
+        ]
+        queue = self._new_slot_queue(reqs)
+
+        self.assertEqual(self._run_slots(queue, limit=1), ["cold-a", "turn-a"])
+        self.assertEqual(
+            [d.req.rid for d in queue.queue.items()], ["cold-b", "turn-b"]
+        )
+
+    def test_without_a_transfer_limit_requests_are_admitted_in_order(self):
+        reqs = [
+            self._transfer_req("cold-a", 1, 40, 0),
+            self._transfer_req("turn-a", 2, 30, 28),
+            self._transfer_req("cold-b", 3, 20, 0),
+        ]
+        queue = self._new_slot_queue(reqs, [self._in_transfer("x", None)])
+
+        self.assertEqual(
+            self._run_slots(queue, limit=0), ["cold-a", "turn-a", "cold-b"]
+        )
+        # Nothing is classified without a limit.
+        self.assertEqual([d.short_transfer for d in reqs], [None, None, None])
+
+    def test_a_cache_with_bound_state_keeps_one_kind_of_transfer(self):
+        """A match that binds Mamba state is not made ahead of admission: every
+        request counts as a long transfer and the limit is the plain count."""
+        reqs = [
+            self._transfer_req("turn-a", 1, 30, 28),
+            self._transfer_req("turn-b", 2, 12, 9),
+        ]
+        queue = self._new_slot_queue(reqs, [self._in_transfer("x", None)])
+        queue.tree_cache.supports_mamba.return_value = True
+
+        with patch(
+            "sglang.srt.disaggregation.decode.ensure_mamba_capacity",
+            return_value=True,
+        ):
+            self.assertEqual(self._run_slots(queue, limit=2), ["turn-a"])
+
+        self.assertEqual(queue._match_prefix_and_lock.call_count, 1)
+        self.assertEqual([d.short_transfer for d in reqs], [False, False])
+
+    def test_a_request_that_does_not_fit_still_ends_the_pass(self):
+        """Memory keeps its order: the first request whose kind has a slot but
+        whose tokens do not fit stops the pass, so a smaller one cannot starve it."""
+        reqs = [
+            self._transfer_req("cold-a", 1, 40, 0),
+            self._transfer_req("turn-a", 2, 30, 28),
+            self._transfer_req("turn-b", 3, 12, 9),
+        ]
+        queue = self._new_slot_queue(reqs, [self._in_transfer("x", False)])
+        queue._prealloc_reservation_fits = MagicMock(return_value=False)
+
+        self.assertEqual(self._run_slots(queue, limit=1), [])
+
+        # cold-a waits for a slot and is passed over; turn-a has a slot but no
+        # room, which ends the pass before turn-b is looked at.
+        self.assertEqual(queue._match_prefix_and_lock.call_count, 2)
+        queue.tree_cache.unlock.assert_called_once_with("lock-turn-a")
+
     def test_admission_without_radix_cache_charges_the_alloc_hook(self):
         """Bug regression: with the decode radix cache disabled, admission
         charged the raw fill length while ``_pre_alloc`` allocates the
@@ -809,6 +1049,48 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                     list(queue.queue.items()), [] if fits else [decode_req]
                 )
                 self.assertEqual(failed, [])
+
+
+class TestTransferSlots(unittest.TestCase):
+    def test_no_limit_always_has_room(self):
+        slots = TransferSlots(limit=0, short_transfer_tokens=16)
+        slots.count([True] * 5 + [False] * 5)
+        self.assertFalse(slots.limited)
+        self.assertTrue(slots.has_room(True) and slots.has_room(False))
+        self.assertFalse(slots.none_left)
+
+    def test_each_kind_has_the_limit_to_itself(self):
+        slots = TransferSlots(limit=2, short_transfer_tokens=16)
+        # A request never classified counts as a long transfer.
+        slots.count([False, None, True])
+        self.assertEqual((slots.taken(True), slots.taken(False)), (1, 2))
+        self.assertTrue(slots.has_room(True))
+        self.assertFalse(slots.has_room(False))
+        self.assertFalse(slots.none_left)
+        slots.take(True)
+        self.assertFalse(slots.has_room(True))
+        self.assertTrue(slots.none_left)
+
+    def test_a_transfer_is_short_up_to_the_token_bound(self):
+        slots = TransferSlots(limit=1, short_transfer_tokens=16)
+        self.assertTrue(slots.is_short(0))
+        self.assertTrue(slots.is_short(16))
+        self.assertFalse(slots.is_short(17))
+
+    def test_environment_sets_the_limit_and_the_bound(self):
+        with patch.dict(
+            os.environ,
+            {
+                "SGLANG_DECODE_MAX_TRANSFER_REQS": "12",
+                "SGLANG_DECODE_SHORT_TRANSFER_TOKENS": "8192",
+            },
+        ):
+            slots = TransferSlots.from_env()
+        self.assertEqual((slots.limit, slots.short_transfer_tokens), (12, 8192))
+        with patch.dict(os.environ, {"SGLANG_DECODE_MAX_TRANSFER_REQS": ""}):
+            os.environ.pop("SGLANG_DECODE_SHORT_TRANSFER_TOKENS", None)
+            slots = TransferSlots.from_env()
+        self.assertEqual((slots.limit, slots.short_transfer_tokens), (0, 16384))
 
 
 class TestDecodePreallocQueueRebootstrapPayload(unittest.TestCase):
