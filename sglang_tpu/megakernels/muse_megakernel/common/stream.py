@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """The dense weight stream (ring of K-major tiles)."""
 
+import os
+
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE, SMALL
+from sglang_tpu.megakernels.muse_megakernel.common.packing import _quant_fp8_rows
 from sglang_tpu.megakernels.muse_megakernel.common.plan import _PACK
 from sglang_tpu.megakernels.muse_megakernel.common.trace import _scope
 
@@ -124,10 +127,22 @@ class _WeightStream:
                 for u in gt:
                     self._copy(l, u).wait()
             pg = jnp.bitwise_xor(own // G, j)
+            fold_fp8 = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 2
+            has_fp8_w = any(
+                jnp.dtype(self.tiles[u][5]) == jnp.dtype(jnp.float8_e4m3fn) for u in gt
+            )
             for i in range(G):
                 k = pg * G + i
                 wait_block(k)
                 lhs = lhs_block(k)
+                use_fp8_lhs = (
+                    fold_fp8
+                    and has_fp8_w
+                    and lhs.shape[0] >= 64
+                    and lhs.shape[0] % 32 == 0
+                )
+                if use_fp8_lhs:
+                    lhs_fp8, lhs_sc = _quant_fp8_rows(lhs)
                 for u in gt:
                     name, ki, ni, tk, tn, dt = self.tiles[u]
                     bpt = tk // bw
@@ -138,7 +153,13 @@ class _WeightStream:
                     w = self.buf.at[u % self.slots].bitcast(dt)[
                         pl.ds(r0, bw), pl.ds(0, tn)
                     ]
-                    part = jnp.dot(lhs, w, preferred_element_type=jnp.float32)
+                    if use_fp8_lhs and jnp.dtype(dt) == jnp.dtype(jnp.float8_e4m3fn):
+                        part = (
+                            jnp.dot(lhs_fp8, w, preferred_element_type=jnp.float32)
+                            * lhs_sc
+                        )
+                    else:
+                        part = jnp.dot(lhs, w, preferred_element_type=jnp.float32)
                     acc[name][ni] = (
                         part if acc[name][ni] is None else acc[name][ni] + part
                     )
@@ -152,7 +173,10 @@ class _WeightStream:
     def phys_col(self, name, ni):
         if name not in self.col_rot:
             return ni
-        return jax.lax.rem(ni + self.col_rot[name], self.ranges[name][4])
+        rot = self.col_rot[name]
+        if callable(rot):
+            return rot(ni)
+        return jax.lax.rem(ni + rot, self.ranges[name][4])
 
     def prologue(self, l):
         for t in range(self.depth):
@@ -168,7 +192,17 @@ class _WeightStream:
         t0, t1, tk, tn, nn, dt = self.ranges[name]
         nk = (t1 - t0) // nn
         is_fp8 = jnp.dtype(dt) == jnp.dtype(jnp.float8_e4m3fn)
-        xb = x.astype(jnp.bfloat16)
+        use_fp8_lhs = (
+            is_fp8
+            and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 2
+            and x.shape[0] >= 64
+            and x.shape[0] % 32 == 0
+        )
+        if use_fp8_lhs:
+            xb, x_sc = _quant_fp8_rows(x)
+        else:
+            xb = x.astype(jnp.bfloat16)
+            x_sc = None
         cols = [None] * nn
         for t in range(t0, t1):
             with _scope("ring_wait"):
@@ -183,18 +217,20 @@ class _WeightStream:
                 col = self.phys_col(name, ni)
                 if is_fp8 and isinstance(col, int):
                     r = SMALL[name + "_s"]
-                    cols[ni] = cols[ni] * sm[r : r + 1, ni * tn : (ni + 1) * tn]
+                    sc_col = sm[r : r + 1, ni * tn : (ni + 1) * tn]
+                    cols[ni] = cols[ni] * (x_sc * sc_col if use_fp8_lhs else sc_col)
                 elif (
                     is_fp8
                 ):  # a rotated column's scales: a dynamic lane window of the ref
                     r = SMALL[name + "_s"]
-                    cols[ni] = (
-                        cols[ni]
-                        * sm_ref[r : r + 1, pl.ds(pl.multiple_of(col * tn, LANE), tn)]
-                    )
+                    sc_col = sm_ref[
+                        r : r + 1, pl.ds(pl.multiple_of(col * tn, LANE), tn)
+                    ]
+                    cols[ni] = cols[ni] * (x_sc * sc_col if use_fp8_lhs else sc_col)
                 on_col(col, cols[ni])
         out = cols[0] if nn == 1 else jnp.concatenate(cols, axis=1)
         if is_fp8 and on_col is None:
             r = SMALL[name + "_s"]
-            out = out * sm[r : r + 1, : out.shape[1]]
+            sc_col = sm[r : r + 1, : out.shape[1]]
+            out = out * (x_sc * sc_col if use_fp8_lhs else sc_col)
         return out

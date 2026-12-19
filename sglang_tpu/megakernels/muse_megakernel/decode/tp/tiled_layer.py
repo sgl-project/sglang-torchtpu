@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import os
 
 import jax
 import jax.numpy as jnp
@@ -21,6 +22,9 @@ from sglang_tpu.megakernels.muse_megakernel.common.hooks import (
 from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
     _rms,
 )
+from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+    _unpack_hl,
+)
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TS_AUX,
     _TS_OUT,
@@ -34,8 +38,11 @@ from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
     H = k.H
+    Hl = k.Hl
     L = k.L
     NT = k.NT
+    R = k.R
+    RT = k.RT
     S = k.S
     W = k.W
     ag_tile_ready = k.ag_tile_ready
@@ -80,17 +87,75 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
     def row(name, n=H):
         return smr[SMALL[name] : SMALL[name] + 1, :n]
 
+    res_stream = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_RES_STREAM", "1")) >= 1
+    mr_mv = min(R, c.mv_rows)
+    exp_dense = int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0"))
+    use_tiled_fp8 = bool(
+        ep is None
+        and c.tiled_vmem_pads
+        and exp_dense >= 1
+        and mr_mv >= 32
+        and mr_mv % 32 == 0
+    )
+
     if ep is not None and prefetched:  # gathered by the previous layer's hook
         ep.pre_attn(c, S)
     elif not pend:
         if c.tiled_vmem_pads:
+            scale_pre_attn = use_tiled_fp8 and exp_dense != 3 and not c.fold_f
+            if res_stream or scale_pre_attn:
 
-            def _tile(rs, t):
-                S["lhs"][rs] = _rms(
-                    S["h_stream"][rs], c.rms_eps, row("pre_attn_w")
-                ).astype(bf16)
+                def _tile(rs, t):
+                    ss = jnp.zeros((RT, LANE), f32)
+                    am_w = jnp.zeros((RT, LANE), f32) if scale_pre_attn else None
+                    for d in range(c.tp):
+                        cs = pl.ds(d * Hl, Hl)
+                        x_d = S["h_stream"][rs, cs]
+                        if scale_pre_attn:
+                            w_d = smr[SMALL["pre_attn_w"] : SMALL["pre_attn_w"] + 1, cs]
+                            xw_d = jnp.abs(x_d * w_d)
+                        for kk in range(Hl // LANE):
+                            tk = x_d[:, kk * LANE : (kk + 1) * LANE]
+                            ss = ss + tk * tk
+                            if scale_pre_attn:
+                                am_w = jnp.maximum(
+                                    am_w, xw_d[:, kk * LANE : (kk + 1) * LANE]
+                                )
+                    inv = jax.lax.rsqrt(
+                        jnp.sum(ss, axis=1, keepdims=True) * jnp.float32(1.0 / H)
+                        + c.rms_eps
+                    )
+                    if scale_pre_attn:
+                        am = jnp.max(am_w, axis=1, keepdims=True)
+                        sc = jnp.where(
+                            am == 0,
+                            jnp.zeros_like(am),
+                            (inv * am) * jnp.float32(1.0 / 448.0),
+                        )
+                        inv_q = jnp.where(
+                            am == 0,
+                            jnp.zeros_like(am),
+                            jnp.float32(448.0) / jnp.maximum(am, jnp.float32(1e-30)),
+                        )
+                        S["wsel_v"][rs] = jnp.broadcast_to(sc, (RT, LANE))
+                    else:
+                        inv_q = inv
+                    for d in range(c.tp):
+                        cs = pl.ds(d * Hl, Hl)
+                        w_d = smr[SMALL["pre_attn_w"] : SMALL["pre_attn_w"] + 1, cs]
+                        S["lhs"][rs, cs] = (S["h_stream"][rs, cs] * w_d * inv_q).astype(
+                            bf16
+                        )
 
-            vpads_tiles(_tile)
+                vpads_tiles(_tile)
+            else:
+
+                def _tile(rs, t):
+                    S["lhs"][rs] = _rms(
+                        S["h_stream"][rs], c.rms_eps, row("pre_attn_w")
+                    ).astype(bf16)
+
+                vpads_tiles(_tile)
         else:
 
             def pre_attn_tile(rows, t, v):
@@ -110,17 +175,84 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
                 o_ag_args = ("o_ag", S["o_send"], S["pad_o_ag"], S["oag_tsems"])
                 hag_forward(*o_ag_args, 0, S["oag_ptsems"])
 
-            def _tile(rs, t):
-                if c.pipe_ag:
-                    pl.when(t + 1 < NT)(
-                        lambda: hag_forward(*o_ag_args, t + 1, S["oag_ptsems"])
+            if res_stream or use_tiled_fp8:
+
+                def _tile(rs, t):
+                    if c.pipe_ag:
+                        pl.when(t + 1 < NT)(
+                            lambda: hag_forward(*o_ag_args, t + 1, S["oag_ptsems"])
+                        )
+                        hag_ready("o_ag", S["pad_o_ag"], t, S["oag_ptsems"])
+                    ss_a = jnp.zeros((RT, LANE), f32)
+                    for d in range(c.tp):
+                        a_d = _unpack_hl(S["pad_o_ag"][d, rs], c, for_rs=False)
+                        for kk in range(Hl // LANE):
+                            tk = a_d[:, kk * LANE : (kk + 1) * LANE]
+                            ss_a = ss_a + tk * tk
+                    inv_a = jax.lax.rsqrt(
+                        jnp.sum(ss_a, axis=1, keepdims=True) * jnp.float32(1.0 / H)
+                        + c.post_eps
                     )
-                    hag_ready("o_ag", S["pad_o_ag"], t, S["oag_ptsems"])
-                s = row("attn_alpha") * S["h_stream"][rs] + row("attn_beta") * _rms(
-                    gathered_tile(S["pad_o_ag"].at[:, rs]), c.post_eps
-                ).astype(bf16).astype(f32)
-                S["h_stream"][rs] = s
-                S["lhs"][rs] = _rms(s, c.rms_eps, row("pre_ffn_w")).astype(bf16)
+                    ss_s = jnp.zeros((RT, LANE), f32)
+                    am_w = jnp.zeros((RT, LANE), f32) if use_tiled_fp8 else None
+                    for d in range(c.tp):
+                        cs = pl.ds(d * Hl, Hl)
+                        a_d = _unpack_hl(S["pad_o_ag"][d, rs], c, for_rs=False)
+                        al_d = smr[SMALL["attn_alpha"] : SMALL["attn_alpha"] + 1, cs]
+                        be_d = smr[SMALL["attn_beta"] : SMALL["attn_beta"] + 1, cs]
+                        s_d = al_d * S["h_stream"][rs, cs] + be_d * (
+                            a_d * inv_a
+                        ).astype(bf16).astype(f32)
+                        S["h_stream"][rs, cs] = s_d
+                        if use_tiled_fp8:
+                            w_d = smr[SMALL["pre_ffn_w"] : SMALL["pre_ffn_w"] + 1, cs]
+                            sw_d = jnp.abs(s_d * w_d)
+                        for kk in range(Hl // LANE):
+                            tk = s_d[:, kk * LANE : (kk + 1) * LANE]
+                            ss_s = ss_s + tk * tk
+                            if use_tiled_fp8:
+                                am_w = jnp.maximum(
+                                    am_w, sw_d[:, kk * LANE : (kk + 1) * LANE]
+                                )
+                    inv_s = jax.lax.rsqrt(
+                        jnp.sum(ss_s, axis=1, keepdims=True) * jnp.float32(1.0 / H)
+                        + c.rms_eps
+                    )
+                    if use_tiled_fp8:
+                        am = jnp.max(am_w, axis=1, keepdims=True)
+                        sc = jnp.where(
+                            am == 0,
+                            jnp.zeros_like(am),
+                            (inv_s * am) * jnp.float32(1.0 / 448.0),
+                        )
+                        inv_q = jnp.where(
+                            am == 0,
+                            jnp.zeros_like(am),
+                            jnp.float32(448.0) / jnp.maximum(am, jnp.float32(1e-30)),
+                        )
+                        S["wsel_v"][rs] = jnp.broadcast_to(sc, (RT, LANE))
+                    else:
+                        inv_q = inv_s
+                    for d in range(c.tp):
+                        cs = pl.ds(d * Hl, Hl)
+                        w_d = smr[SMALL["pre_ffn_w"] : SMALL["pre_ffn_w"] + 1, cs]
+                        S["lhs"][rs, cs] = (S["h_stream"][rs, cs] * w_d * inv_q).astype(
+                            bf16
+                        )
+
+            else:
+
+                def _tile(rs, t):
+                    if c.pipe_ag:
+                        pl.when(t + 1 < NT)(
+                            lambda: hag_forward(*o_ag_args, t + 1, S["oag_ptsems"])
+                        )
+                        hag_ready("o_ag", S["pad_o_ag"], t, S["oag_ptsems"])
+                    s = row("attn_alpha") * S["h_stream"][rs] + row("attn_beta") * _rms(
+                        gathered_tile(S["pad_o_ag"].at[:, rs], hl=True), c.post_eps
+                    ).astype(bf16).astype(f32)
+                    S["h_stream"][rs] = s
+                    S["lhs"][rs] = _rms(s, c.rms_eps, row("pre_ffn_w")).astype(bf16)
 
             vpads_tiles(_tile)
             if c.pipe_ag:  # o_send (and what borrows it) is reused after this
@@ -189,18 +321,58 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
                     f_ag_args = ("f", S["f_send"], S["pad_f"], S["fag_tsems"])
                     hag_forward(*f_ag_args, 0, S["fag_ptsems"])
 
-                def _tile(rs, t):
-                    if c.pipe_ag:
-                        pl.when(t + 1 < NT)(
-                            lambda: hag_forward(*f_ag_args, t + 1, S["fag_ptsems"])
+                if res_stream:
+
+                    def _tile(rs, t):
+                        if c.pipe_ag:
+                            pl.when(t + 1 < NT)(
+                                lambda: hag_forward(*f_ag_args, t + 1, S["fag_ptsems"])
+                            )
+                            hag_ready("f", S["pad_f"], t, S["fag_ptsems"])
+                        ss_f = jnp.zeros((RT, LANE), f32)
+                        for d in range(c.tp):
+                            cs = pl.ds(d * Hl, Hl)
+                            pfw_d = smr[
+                                SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs
+                            ]
+                            y_d = _unpack_hl(S["pad_f"][d, rs], c, for_rs=False) * pfw_d
+                            for kk in range(Hl // LANE):
+                                tk = y_d[:, kk * LANE : (kk + 1) * LANE]
+                                ss_f = ss_f + tk * tk
+                        inv_f = jax.lax.rsqrt(
+                            jnp.sum(ss_f, axis=1, keepdims=True) * jnp.float32(1.0 / H)
+                            + c.post_eps
                         )
-                        hag_ready("f", S["pad_f"], t, S["fag_ptsems"])
-                    s = row("ffn_alpha") * S["h_stream"][rs] + row("ffn_beta") * _rms(
-                        gathered_tile(S["pad_f"].at[:, rs]) * row("post_ffn_w"),
-                        c.post_eps,
-                    ).astype(bf16).astype(f32)
-                    capture_tile(l, rs, s)
-                    S["h_stream"][rs] = s
+                        for d in range(c.tp):
+                            cs = pl.ds(d * Hl, Hl)
+                            pfw_d = smr[
+                                SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs
+                            ]
+                            al_d = smr[SMALL["ffn_alpha"] : SMALL["ffn_alpha"] + 1, cs]
+                            be_d = smr[SMALL["ffn_beta"] : SMALL["ffn_beta"] + 1, cs]
+                            y_d = _unpack_hl(S["pad_f"][d, rs], c, for_rs=False) * pfw_d
+                            S["h_stream"][rs, cs] = al_d * S["h_stream"][
+                                rs, cs
+                            ] + be_d * (y_d * inv_f).astype(bf16).astype(f32)
+                        capture_tile(l, rs, None)
+
+                else:
+
+                    def _tile(rs, t):
+                        if c.pipe_ag:
+                            pl.when(t + 1 < NT)(
+                                lambda: hag_forward(*f_ag_args, t + 1, S["fag_ptsems"])
+                            )
+                            hag_ready("f", S["pad_f"], t, S["fag_ptsems"])
+                        s = row("ffn_alpha") * S["h_stream"][rs] + row(
+                            "ffn_beta"
+                        ) * _rms(
+                            gathered_tile(S["pad_f"].at[:, rs], hl=True)
+                            * row("post_ffn_w"),
+                            c.post_eps,
+                        ).astype(bf16).astype(f32)
+                        capture_tile(l, rs, s)
+                        S["h_stream"][rs] = s
 
                 vpads_tiles(_tile)
                 if c.pipe_ag:

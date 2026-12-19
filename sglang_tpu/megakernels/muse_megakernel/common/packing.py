@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """bf16 / fp8 / int8 row packing into u32 words and per-row fp8 scaling."""
 
+import os
+
 import jax
 import jax.numpy as jnp
 
@@ -149,3 +151,49 @@ def _pack_y(x, c: MKConfig):
 
 def _unpack_y(w, c: MKConfig):
     return _unpack_int8_scaled(w) if c.y_quant else _unpack_bf16x2(w)
+
+
+def coll_fp8_mode() -> int:
+    return int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_COLL_FP8", "0"))
+
+
+def hl_words(c: MKConfig, for_rs: bool = False) -> int:
+    """u32 words per row of o_send / f_send / pad_o_ag / pad_f (and pad_o_rs when for_rs)."""
+    m = coll_fp8_mode()
+    if c.row_tile and c.tiled_vmem_pads and ((m >= 2) if for_rs else (m >= 1)):
+        return c.hidden_local // 4 + LANE
+    return c.hidden_local // 2
+
+
+def u_words(c: MKConfig) -> int:
+    """u32 words per row of u_send / pad_u."""
+    m = coll_fp8_mode()
+    if c.row_tile and c.tiled_vmem_pads and m >= 1:
+        return c.expert_hidden // 4 + LANE
+    return c.expert_hidden // 2
+
+
+def _pack_hl(x, c: MKConfig, for_rs: bool = False):
+    m = coll_fp8_mode()
+    if c.row_tile and c.tiled_vmem_pads and ((m >= 2) if for_rs else (m >= 1)):
+        return _pack_int8_scaled(x)
+    return _pack_bf16x2(x)
+
+
+def _unpack_hl(w, c: MKConfig, for_rs: bool = False):
+    m = coll_fp8_mode()
+    if c.row_tile and c.tiled_vmem_pads and ((m >= 2) if for_rs else (m >= 1)):
+        return _unpack_int8_scaled(w)
+    return _unpack_bf16x2(w)
+
+
+def _pack_u(x, c: MKConfig):
+    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
+        return _pack_int8_scaled(x)
+    return _pack_bf16x2(x)
+
+
+def _unpack_u(w, c: MKConfig):
+    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
+        return _unpack_int8_scaled(w)
+    return _unpack_bf16x2(w)

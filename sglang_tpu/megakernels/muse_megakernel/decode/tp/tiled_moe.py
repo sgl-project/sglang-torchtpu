@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import os
 
 import jax
 import jax.numpy as jnp
@@ -36,11 +37,15 @@ from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
 )
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
+    _pack_hl,
+    _pack_u,
     _pack_y,
     _pack_y_tiles,
     _scale_fp8_range,
     _unpack_bf16x2,
+    _unpack_u,
     _unpack_y,
+    u_words,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     _fold_g,
@@ -345,7 +350,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         if c.tile_loops:
             # per-row scales from one loop; the partial sums combine as values after it
             def _fold_pr(rs, t):
-                a_val = gathered_tile(S["pad_o_ag"].at[:, rs])
+                a_val = gathered_tile(S["pad_o_ag"].at[:, rs], hl=True)
                 s_a = jax.lax.rsqrt(
                     jnp.mean(jnp.square(a_val), axis=-1, keepdims=True) + c.post_eps
                 )
@@ -381,7 +386,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             for t in range(R // RT):
                 r0, r1 = t * RT, (t + 1) * RT
                 rs = pl.ds(r0, RT)
-                a_val = gathered_tile(S["pad_o_ag"].at[:, rs])
+                a_val = gathered_tile(S["pad_o_ag"].at[:, rs], hl=True)
                 s_a = jax.lax.rsqrt(
                     jnp.mean(jnp.square(a_val), axis=-1, keepdims=True) + c.post_eps
                 )
@@ -1567,7 +1572,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         axis=0,
                         keepdims=True,
                     )
-                    S["u_send"][pl.ds(r, 1), :] = _pack_bf16x2(u)
+                    S["u_send"][pl.ds(r, 1), :] = _pack_u(u, c)
                     return carry_
 
                 jax.lax.fori_loop(0, Rc, combine_vmem_row, 0)
@@ -1593,7 +1598,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     )
                 )
                 u = jnp.sum(ynorm * wk_rc, axis=1)  # [Rc, He]
-                S["u_send"][...] = _pack_bf16x2(u)
+                S["u_send"][...] = _pack_u(u, c)
         else:
             # pad_y rows stream through a ring of NB buffers of YP parts per row (tp / YP
             # sources each), NB - 1 parts in flight: one row ahead left the DMA latency
@@ -1659,7 +1664,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 )
                 ynorm = (ysc * nrm).astype(bf16).astype(f32)
                 u = jnp.sum(ynorm * S["wk_s"][w_off + r, :, 0:1], axis=0, keepdims=True)
-                S["u_send"][pl.ds(r, 1), :] = _pack_bf16x2(u)
+                S["u_send"][pl.ds(r, 1), :] = _pack_u(u, c)
                 if pipe_u:
                     pl.when(r % 8 == 7)(functools.partial(u_start, r // 8))
                 return carry
@@ -1667,7 +1672,15 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             with _scope("combine_rows"):
                 jax.lax.fori_loop(0, Rc, combine_row, 0)
 
+    mr_mv = min(R, c.mv_rows)
+    use_tiled_fp8_u = bool(
+        vpads
+        and int(os.environ.get("SGLANG_TPU_MUSE_MK_EXP_DENSE_FP8", "0")) >= 1
+        and mr_mv >= 32
+        and mr_mv % 32 == 0
+    )
     if vpads:
+        u_w = u_words(c)
         with _scope("u_ag"):
             if pipe_u:
                 u_finish()
@@ -1682,9 +1695,13 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     r_ok16 = (
                         r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
                     ) < n_live
-                    S["lhs"][pl.ds(r0, 16), pl.ds(0, He)] = jnp.where(
-                        r_ok16, _unpack_bf16x2(raw16), 0.0
-                    ).astype(bf16)
+                    u16 = jnp.where(r_ok16, _unpack_u(raw16, c), 0.0)
+                    if use_tiled_fp8_u:
+                        u_sc_vals, u_sc = _scale_fp8_range(u16)
+                        S["lhs"][pl.ds(r0, 16), pl.ds(0, He)] = u_sc_vals.astype(bf16)
+                        S["wsel_v"][pl.ds(r0, 16)] = jnp.broadcast_to(u_sc, (16, LANE))
+                    else:
+                        S["lhs"][pl.ds(r0, 16), pl.ds(0, He)] = u16.astype(bf16)
 
                 if Rc % 16 == 0:
 
@@ -1709,22 +1726,26 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
                     jax.lax.fori_loop(0, R // 16, u_ag_pair8, 0)
                 else:
-                    S["xfull"][...] = jnp.concatenate(
+                    S["xfull"][:, pl.ds(0, u_w)] = jnp.concatenate(
                         [padu[d] for d in range(c.tp)], axis=0
                     )
 
                     def u_ag_xfull16(ch, carry_):
                         r0 = pl.multiple_of(ch * 16, 16)
-                        _store_u16(r0, S["xfull"][pl.ds(r0, 16)])
+                        _store_u16(r0, S["xfull"][pl.ds(r0, 16), pl.ds(0, u_w)])
                         return carry_
 
                     jax.lax.fori_loop(0, R // 16, u_ag_xfull16, 0)
             else:
                 upk = jnp.concatenate([padu[d] for d in range(c.tp)], axis=0)
                 r_ok = jax.lax.broadcasted_iota(jnp.int32, (R, 1), 0) < n_live
-                S["lhs"][:, pl.ds(0, He)] = jnp.where(
-                    r_ok, _unpack_bf16x2(upk), 0.0
-                ).astype(bf16)
+                u_all = jnp.where(r_ok, _unpack_u(upk, c), 0.0)
+                if use_tiled_fp8_u:
+                    u_sc_vals, u_sc = _scale_fp8_range(u_all)
+                    S["lhs"][:, pl.ds(0, He)] = u_sc_vals.astype(bf16)
+                    S["wsel_v"][...] = jnp.broadcast_to(u_sc, (R, LANE))
+                else:
+                    S["lhs"][:, pl.ds(0, He)] = u_all.astype(bf16)
     else:
         # u all-gather, pipelined by owner: the unpool pass loads a row tile once
         # its owners' rows have landed (each owner signals its own semaphore)
@@ -1807,8 +1828,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         if c.combine_loop and R > 64:
 
             def _tile(rs, t):
-                S["f_send"][rs] = _pack_bf16x2(
-                    S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(f32)
+                S["f_send"][rs] = _pack_hl(
+                    S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(f32),
+                    c,
+                    for_rs=False,
                 )
                 if c.pipe_ag:
                     hag_start("f", S["f_send"], S["pad_f"], t, S["fag_tsems"])
@@ -1816,8 +1839,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             vpads_tiles(_tile)
         else:
             assert not c.pipe_ag
-            S["f_send"][...] = _pack_bf16x2(
-                S["acc"][:, pl.ds(0, Hl)].astype(bf16).astype(f32)
+            S["f_send"][...] = _pack_hl(
+                S["acc"][:, pl.ds(0, Hl)].astype(bf16).astype(f32),
+                c,
+                for_rs=False,
             )
         if c.pipe_ag:
             pass  # sent per tile above
