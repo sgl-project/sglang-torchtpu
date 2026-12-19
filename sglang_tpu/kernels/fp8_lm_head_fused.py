@@ -1114,7 +1114,7 @@ def run_fp8_lm_head_argmax_vmem_core(
             c_tile = pl.multiple_of(tile_idx * tn, tn)
             cur_sn = (
                 512
-                if (bm_mxu == 64 and tn == 1024 and cols_w % 512 == 0)
+                if (bm_mxu <= 64 and x_ref.dtype == jnp.bfloat16 and tn == 1024 and cols_w % 512 == 0)
                 else (1024 if (cols_w % 1024 == 0) else (512 if (cols_w % 512 == 0) else 256))
             )
             cur_subs = cols_w // cur_sn
@@ -3288,7 +3288,15 @@ def fp8_lm_head_distributed_topk_jax(
                         and w8k.shape[1] >= 2048
                     )
                 )
-                else (512 if ((not fp8_act) and x.shape[0] <= 32 and w8k.shape[1] >= 512) else 1024)
+                else (
+                    512
+                    if (
+                        (not fp8_act)
+                        and (128 < x.shape[0] <= 256 or x.shape[0] > 384)
+                        and w8k.shape[1] >= 512
+                    )
+                    else 1024
+                )
             ) if tn is None else tn
             return fp8_lm_head_argmax_jax(
                 x,

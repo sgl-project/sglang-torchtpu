@@ -1018,7 +1018,7 @@ class TestMuseFp8LmHead(unittest.TestCase):
                     self.assertLess(imem, 1_500_000, f"B=128 cur_sn=2048 IMEM should stay <1.5MB, got {imem}")
                 else:
                     self.assertGreater(imem, 0)
-        self.assertEqual(seen_tns, [(64, 8, 1024), (128, 8, 2048), (256, 8, 1024), (384, 8, 1024)])
+        self.assertEqual(seen_tns, [(64, 8, 1024), (128, 8, 2048), (256, 8, 512), (384, 8, 1024)])
 
     def test_w102_argmax_b384_bm384_b128_sn2k_b64_direct_vreg_parity_and_aot(self):
         import functools
@@ -1125,7 +1125,7 @@ class TestMuseFp8LmHead(unittest.TestCase):
                     ).lower(lowering_platforms=("tpu",)).compile()
                     ma = comp.memory_analysis()
                     self.assertEqual(int(getattr(ma, "temp_size_in_bytes", -1)), 0, f"ws={ws} B={b_aot}")
-            self.assertEqual(seen, [(64, ws, 1024), (128, ws, 2048), (256, ws, 1024), (384, ws, 1024)])
+            self.assertEqual(seen, [(64, ws, 1024), (128, ws, 2048), (256, ws, 512), (384, ws, 1024)])
         jax.clear_caches()
 
     def test_w60_gumbel_ufix_tn2k_and_topk64_tn2k_parity_and_aot(self):

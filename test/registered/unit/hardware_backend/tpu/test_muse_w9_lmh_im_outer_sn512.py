@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unit, TPU7x AOT, and race-checked NaN Interpret 0-ULP tests for PR #10/#11 (`im_outer`, `B<=32 tn=512`, `B in {256, 512} cur_sn=512`)."""
+"""Unit, TPU7x AOT, and race-checked NaN Interpret 0-ULP tests for PR #10/#11/#12 (`im_outer`, `B<=32 tn=1024 cur_sn=512`, `B in {192, 256, 512} tn=512`)."""
 
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ class TestMuseW9LmhImOuterSn512(unittest.TestCase):
         topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
         mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
 
-        # 1. Standalone k=1 dispatch: B<=32 (not fp8_act) -> tn=512; B<=32 (fp8_act) -> tn=1024.
+        # 1. Standalone k=1 dispatch: B<=32/B=384 (not fp8_act) -> tn=1024; B in {192, 256, 512} -> tn=512; fp8_act unchanged.
         seen_tn: list[tuple[int, bool, int | None]] = []
         orig_argm = lmh_mod.fp8_lm_head_argmax_jax
 
@@ -74,7 +74,17 @@ class TestMuseW9LmhImOuterSn512(unittest.TestCase):
             return orig_argm(*args, **kwargs)
 
         with mock.patch.object(lmh_mod, "fp8_lm_head_argmax_jax", side_effect=_spy_argm), jax.set_mesh(mesh8):
-            for b_tok, fp8_a in ((1, False), (16, False), (32, False), (32, True), (256, False)):
+            for b_tok, fp8_a in (
+                (1, False),
+                (16, False),
+                (32, False),
+                (32, True),
+                (192, False),
+                (256, False),
+                (384, False),
+                (512, False),
+                (512, True),
+            ):
                 jax.jit(
                     jax.shard_map(
                         lambda x_, w_, s_, _fa=fp8_a: lmh_mod.fp8_lm_head_distributed_topk_jax(
@@ -102,11 +112,21 @@ class TestMuseW9LmhImOuterSn512(unittest.TestCase):
                 )
         self.assertEqual(
             seen_tn,
-            [(1, False, 512), (16, False, 512), (32, False, 512), (32, True, 1024), (256, False, 1024)],
+            [
+                (1, False, 1024),
+                (16, False, 1024),
+                (32, False, 1024),
+                (32, True, 1024),
+                (192, False, 512),
+                (256, False, 512),
+                (384, False, 1024),
+                (512, False, 512),
+                (512, True, 2048),
+            ],
         )
         jax.clear_caches()
 
-        # 2. Sub-tile width selection: B in (256, 512) bf16 tn=1024 -> cur_sn=512; fp8_act keeps cur_sn=1024.
+        # 2. Sub-tile width selection: B<=32 & B in (256, 512) bf16 tn=1024 -> cur_sn=512; fp8_act keeps cur_sn=1024.
         def _traced_dot_rhs_widths(b_tok: int, tn_val: int, *, fp8_a: bool = False) -> tuple[int, ...]:
             seen_rhs: list[int] = []
             orig_dot = jnp.dot
@@ -144,6 +164,9 @@ class TestMuseW9LmhImOuterSn512(unittest.TestCase):
                 )
             return tuple(sorted(set(seen_rhs)))
 
+        self.assertEqual(_traced_dot_rhs_widths(16, 1024, fp8_a=False), (512,))
+        self.assertEqual(_traced_dot_rhs_widths(32, 1024, fp8_a=False), (512,))
+        self.assertEqual(_traced_dot_rhs_widths(32, 1024, fp8_a=True), (1024,))
         self.assertEqual(_traced_dot_rhs_widths(256, 1024, fp8_a=False), (512,))
         self.assertEqual(_traced_dot_rhs_widths(192, 1024, fp8_a=False), (512,))
         self.assertEqual(_traced_dot_rhs_widths(256, 2048, fp8_a=False), (1024, 2048))
@@ -186,9 +209,8 @@ class TestMuseW9LmhImOuterSn512(unittest.TestCase):
                 ma = comp.memory_analysis()
                 imem = int(getattr(ma, "generated_code_size_in_bytes", -1))
                 temp = int(getattr(ma, "temp_size_in_bytes", -1))
-                imem_cap = 2_600_000 if b_aot == 512 else 2_000_000
                 self.assertGreater(imem, 0)
-                self.assertLess(imem, imem_cap, f"ws={ws} B={b_aot}: imem={imem}")
+                self.assertLess(imem, 2_000_000, f"ws={ws} B={b_aot}: imem={imem}")
                 self.assertEqual(temp, 0, f"ws={ws} B={b_aot}: temp={temp}")
             jax.clear_caches()
         gc.collect()
