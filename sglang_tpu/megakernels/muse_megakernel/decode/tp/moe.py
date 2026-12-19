@@ -22,6 +22,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_blockdiag_dot,
     _fp4_dot,
     _fp4_qblock_ffn,
+    _fp4_qblock_ffn_staged,
     _fp4_qblock_w2_tiles,
     _fp4_qblock_w13,
     _fp8_dot,
@@ -34,8 +35,11 @@ from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
     _topk_xpose,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+    _add_unpacked_y_tiles,
+    _finish_combine_row,
     _pack_bf16x2,
     _pack_y,
+    _pack_y_staged,
     _pack_y_tiles,
     _unpack_bf16x2,
     _unpack_y,
@@ -447,15 +451,214 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
 
             def busy_bucket(nrows):
                 off, cnt = rget("ex_off", i), rget("ex_cnt", i)
+                use_staged = (
+                    q_ffn
+                    and not c.ex_nocomp
+                    and nrows >= 16
+                    and nrows % 16 == 0
+                    and nrows <= 2 * R
+                    and S["xpack"].shape[1] >= He
+                )
+                if use_staged:
+                    w2_wait()
+                    xstage = S["xpack"].bitcast(jnp.bfloat16)
+                    half = He // 2
+
+                    def pair_at(j):
+                        return divmod_nn(rget("perm", off + jnp.minimum(j, cnt - 1)), K)
+
+                    stream_gather = nrows <= 32 and (
+                        (half % c.qblock == 0)
+                        if c.xfull_packed
+                        else (He % c.qblock == 0)
+                    )
+                    if stream_gather:
+                        rk_all = [pair_at(j) for j in range(nrows)]
+
+                        def gather_x_fn(kk, block):
+                            if c.xfull_packed:
+                                if kk >= half:
+                                    return None
+                                los = []
+                                for s0 in range(0, nrows, 16):
+                                    w = jnp.concatenate(
+                                        [
+                                            S["xfull"][pl.ds(r, 1), pl.ds(kk, block)]
+                                            for r, _ in rk_all[s0 : s0 + 16]
+                                        ],
+                                        axis=0,
+                                    )
+                                    lo = jax.lax.bitcast_convert_type(
+                                        w << 16, jnp.float32
+                                    ).astype(jnp.bfloat16)
+                                    hi = jax.lax.bitcast_convert_type(
+                                        w & jnp.uint32(0xFFFF0000), jnp.float32
+                                    ).astype(jnp.bfloat16)
+                                    xstage[pl.ds(s0, 16), pl.ds(kk, block)] = lo
+                                    xstage[pl.ds(s0, 16), pl.ds(half + kk, block)] = hi
+                                    los.append(lo)
+                                return (
+                                    los[0]
+                                    if len(los) == 1
+                                    else jnp.concatenate(los, axis=0)
+                                )
+                            xs = []
+                            for s0 in range(0, nrows, 16):
+                                xb16 = jnp.concatenate(
+                                    [
+                                        S["xfull"][pl.ds(r, 1), pl.ds(kk, block)]
+                                        for r, _ in rk_all[s0 : s0 + 16]
+                                    ],
+                                    axis=0,
+                                ).astype(jnp.bfloat16)
+                                xstage[pl.ds(s0, 16), pl.ds(kk, block)] = xb16
+                                xs.append(xb16)
+                            return (
+                                xs[0] if len(xs) == 1 else jnp.concatenate(xs, axis=0)
+                            )
+
+                        amax = _fp4_qblock_ffn_staged(
+                            xstage,
+                            W13.at[sl],
+                            S["w13s"].at[sl],
+                            W2.at[sl],
+                            S["w2s"].at[sl],
+                            nrows,
+                            He,
+                            Il,
+                            c.qblock,
+                            compute_amax=bool(c.y_quant),
+                            gather_x_fn=gather_x_fn,
+                        )
+                        with _scope("ex_scatter"):
+                            for s0 in range(0, nrows, 16):
+                                am16 = amax[s0 : s0 + 16] if amax is not None else None
+                                yp16 = _pack_y_staged(xstage, s0, 16, He, c, amax=am16)
+                                for j, (r, kk) in enumerate(rk_all[s0 : s0 + 16]):
+                                    S["ysend"].at[r][pl.ds(kk, 1), :] = yp16[j : j + 1]
+                        return
+
+                    def gather_step(t, carry_):
+                        s0 = pl.multiple_of(t * 16, 16)
+                        rk16 = [pair_at(s0 + j) for j in range(16)]
+                        if c.xfull_packed:
+                            u_step = min(half, 1024)
+                            for c0 in range(0, half, u_step):
+                                w = jnp.concatenate(
+                                    [
+                                        S["xfull"][pl.ds(r, 1), pl.ds(c0, u_step)]
+                                        for r, _ in rk16
+                                    ],
+                                    axis=0,
+                                )
+                                xstage[pl.ds(s0, 16), pl.ds(c0, u_step)] = (
+                                    jax.lax.bitcast_convert_type(
+                                        w << 16, jnp.float32
+                                    ).astype(jnp.bfloat16)
+                                )
+                                xstage[pl.ds(s0, 16), pl.ds(half + c0, u_step)] = (
+                                    jax.lax.bitcast_convert_type(
+                                        w & jnp.uint32(0xFFFF0000), jnp.float32
+                                    ).astype(jnp.bfloat16)
+                                )
+                        else:
+                            u_step = min(He, 1024)
+                            for c0 in range(0, He, u_step):
+                                xstage[pl.ds(s0, 16), pl.ds(c0, u_step)] = (
+                                    jnp.concatenate(
+                                        [
+                                            S["xfull"][pl.ds(r, 1), pl.ds(c0, u_step)]
+                                            for r, _ in rk16
+                                        ],
+                                        axis=0,
+                                    ).astype(jnp.bfloat16)
+                                )
+                        return carry_
+
+                    with _scope("ex_gather"):
+                        jax.lax.fori_loop(0, nrows // 16, gather_step, 0)
+                    _fp4_qblock_ffn_staged(
+                        xstage,
+                        W13.at[sl],
+                        S["w13s"].at[sl],
+                        W2.at[sl],
+                        S["w2s"].at[sl],
+                        nrows,
+                        He,
+                        Il,
+                        c.qblock,
+                        compute_amax=False,
+                    )
+                    with _scope("ex_scatter"):
+
+                        def pack_step(t, carry_):
+                            s0 = pl.multiple_of(t * 16, 16)
+                            yp16 = _pack_y_staged(xstage, s0, 16, He, c)
+                            for j in range(16):
+                                r, kk = pair_at(s0 + j)
+                                S["ysend"].at[r][pl.ds(kk, 1), :] = yp16[j : j + 1]
+                            return carry_
+
+                        jax.lax.fori_loop(0, nrows // 16, pack_step, 0)
+                    return
+
                 ps_ = [
                     rget("perm", off + jnp.minimum(j, cnt - 1)) for j in range(nrows)
                 ]
-                with _scope("ex_gather"):
-                    xc = gather_x_base(ps_)
+                rk = [divmod_nn(p, K) for p in ps_]
                 if q_ffn:
                     w2_wait()
-                    yp = _pack_y(qb_ffn(xc), c)
+                    if (
+                        not c.ex_nocomp
+                        and nrows in (4, 8)
+                        and (He // 2) % c.qblock == 0
+                    ):
+
+                        def gather_small(kk, block):
+                            if c.xfull_packed:
+                                w = jnp.concatenate(
+                                    [
+                                        S["xfull"][pl.ds(r, 1), pl.ds(kk, block)]
+                                        for r, _ in rk
+                                    ],
+                                    axis=0,
+                                )
+                                lo = jax.lax.bitcast_convert_type(
+                                    w << 16, jnp.float32
+                                ).astype(jnp.bfloat16)
+                                hi = jax.lax.bitcast_convert_type(
+                                    w & jnp.uint32(0xFFFF0000), jnp.float32
+                                ).astype(jnp.bfloat16)
+                                return lo, hi
+                            return jnp.concatenate(
+                                [
+                                    S["xfull"][pl.ds(r, 1), pl.ds(kk, block)]
+                                    for r, _ in rk
+                                ],
+                                axis=0,
+                            ).astype(jnp.bfloat16)
+
+                        yp = _pack_y(
+                            _fp4_qblock_ffn(
+                                None,
+                                W13.at[sl],
+                                S["w13s"].at[sl],
+                                W2.at[sl],
+                                S["w2s"].at[sl],
+                                He,
+                                Il,
+                                c.qblock,
+                                gather_x_fn=gather_small,
+                            ),
+                            c,
+                        )
+                    else:
+                        with _scope("ex_gather"):
+                            xc = gather_x_base(ps_)
+                        yp = _pack_y(qb_ffn(xc), c)
                 else:
+                    with _scope("ex_gather"):
+                        xc = gather_x_base(ps_)
                     cw13 = (
                         64
                         if c.ex_opt and c.fp4_chunk_words == 128
@@ -699,7 +902,13 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
                         if lo_arm < R:
                             if c.ex_opt and R <= 48:
                                 bb_list = (
-                                    (8, 16, 24, 32) if c.ex_w2_stage else (16, 24, 32)
+                                    (8, 16, 32)
+                                    if q_ffn
+                                    else (
+                                        (8, 16, 24, 32)
+                                        if c.ex_w2_stage
+                                        else (16, 24, 32)
+                                    )
                                 )
                                 for bb in bb_list:
                                     if lo_arm < bb < R:
@@ -1008,11 +1217,15 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
             sm[SMALL["pre_expert_w"] : SMALL["pre_expert_w"] + 1, :He],
         ).astype(jnp.bfloat16)
         ids3 = jnp.concatenate([i_[:, :, None] for i_ in ids_list], axis=1)  # [R, K, 1]
+
         # every live (row, slot) gets exactly one expert output, written bf16-packed;
-        # rows past n_live stay zero
-        S["ysend"][...] = jnp.zeros((R, K, yw), jnp.uint32)
+        # rows past n_live stay zero (skip zeroing when all R rows are live)
+        @pl.when(n_live < R)
+        def _zero_ysend():
+            S["ysend"][...] = jnp.zeros((R, K, yw), jnp.uint32)
+
         if c.xfull_packed:
-            S["xfull"][...] = _pack_bf16x2(x_full.astype(jnp.float32))
+            S["xfull"][...] = _pack_bf16x2(x_full)
         else:
             S["xfull"][...] = x_full.astype(jnp.float32)
 
@@ -1023,30 +1236,56 @@ def moe(k: KernelCtx, l, ffn_in32, sm, kind, nxt, pool_router=None):
     with _scope("y_rs"):
         pad = coll.reduce_scatter_rows("y", S["ysend"], Rc, n_live, started=y_block)
     with _scope("combine"):
-        ysum = _unpack_y(pad[0], c)
-        for d in range(1, c.tp):
-            ysum = ysum + _unpack_y(pad[d], c)  # [Rc, K, He]
-        # rows past n_live received nothing: keep them finite
-        ysum = (
-            jnp.where(me * Rc < n_live, ysum, 0.0)
-            .astype(jnp.bfloat16)
-            .astype(jnp.float32)
-        )
-        pw = sm[SMALL["post_expert_w"] : SMALL["post_expert_w"] + 1, :He]
-        ysc = ysum * pw[None]
-        nrm = jax.lax.rsqrt(
-            jnp.mean(jnp.square(ysc), axis=-1, keepdims=True) + c.post_eps
-        )
-        ynorm = (ysc * nrm).astype(jnp.bfloat16).astype(jnp.float32)
         # this device's rows' routing weights
         r0 = pl.multiple_of(me * Rc, Rc) if c.tp > 1 else 0
         wk = jnp.concatenate(
             [wsel[:, k : k + 1][:, :, None] for k in range(K)], axis=1
         )  # [R, K, 1]
         S["wk_s"][...] = jnp.broadcast_to(wk, (R, K, LANE))
-        wmine = S["wk_s"][pl.ds(r0, Rc), :, 0:1]  # [Rc, K, 1]
-        u = jnp.sum(ynorm * wmine, axis=1)  # [Rc, He]
-        S["u_send"][...] = _pack_bf16x2(u)
+        if c.ex_opt:
+            smr = S["smalls"].at[l % 2]
+            pw_row = SMALL["post_expert_w"]
+
+            def combine_row_base(r, carry_):
+                ysum_tiles = None
+                for d in range(c.tp):
+                    ysum_tiles = _add_unpacked_y_tiles(ysum_tiles, pad.at[d, r], c)
+                _finish_combine_row(
+                    ysum_tiles,
+                    me * Rc + r < n_live,
+                    smr,
+                    pw_row,
+                    S["wk_s"][r0 + r, :, 0:1],
+                    S["u_send"],
+                    r,
+                    c,
+                )
+                return carry_
+
+            if Rc <= 4:
+                for r in range(Rc):
+                    combine_row_base(r, 0)
+            else:
+                jax.lax.fori_loop(0, Rc, combine_row_base, 0)
+        else:
+            ysum = _unpack_y(pad[0], c)
+            for d in range(1, c.tp):
+                ysum = ysum + _unpack_y(pad[d], c)  # [Rc, K, He]
+            # rows past n_live received nothing: keep them finite
+            ysum = (
+                jnp.where(me * Rc < n_live, ysum, 0.0)
+                .astype(jnp.bfloat16)
+                .astype(jnp.float32)
+            )
+            pw = sm[SMALL["post_expert_w"] : SMALL["post_expert_w"] + 1, :He]
+            ysc = ysum * pw[None]
+            nrm = jax.lax.rsqrt(
+                jnp.mean(jnp.square(ysc), axis=-1, keepdims=True) + c.post_eps
+            )
+            ynorm = (ysc * nrm).astype(jnp.bfloat16).astype(jnp.float32)
+            wmine = S["wk_s"][pl.ds(r0, Rc), :, 0:1]  # [Rc, K, 1]
+            u = jnp.sum(ynorm * wmine, axis=1)  # [Rc, He]
+            S["u_send"][...] = _pack_bf16x2(u)
     with _scope("u_ag"):
         padu = coll.all_gather("u", S["u_send"], me, live=lambda m: m * Rc < n_live)
     u_full = jnp.concatenate(
