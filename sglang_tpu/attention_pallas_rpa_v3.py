@@ -75,6 +75,8 @@ _ENABLE_W9_OFF_TP16_LC_BQ8192 = True
 _ENABLE_W9_OFF_TP16_LC_BKV8192_S2 = True
 # Atomic kill switch for W9=0 SWA-2048 unaligned/tail fused QE (`nomk_sw10`).
 _ENABLE_W9_OFF_SWA_NOMK_SW10 = True
+# Atomic kill switch for W9=0 TP=16 bd4 Full-Attn bounded-unroll unpack (`bd4_up4`).
+_ENABLE_W9_OFF_TP16_BD4_UP4 = True
 
 
 def _import_v3_kernel():
@@ -1088,6 +1090,8 @@ def _invoke_v3_kernel(
             "staged_qo",
             "nomk_k2",
             "nomk_sw10",
+            "bd4_up4",
+            "bd4_up8",
         ):
             if w7_opt in all_prefill_toks:
                 prefill_opts.add(w7_opt)
@@ -1451,6 +1455,25 @@ def _invoke_v3_kernel(
     ):
         _, _bkv_sw, _bq_csz_sw, _bkv_csz_sw = extra["m_block_sizes"]
         extra["m_block_sizes"] = (512, _bkv_sw, _bq_csz_sw, _bkv_csz_sw)
+    if (
+        _ENABLE_W9_OFF_TP16_BD4_UP4
+        and use_stationary_q_prefill
+        and not stationary_q_blocks
+        and not use_w9_preset
+        and sliding_window is None
+        and prefill_mode in _STATIONARY_Q_V2_MODES
+        and use_bd4
+        and not is_tp8_sq_shape
+        and extra.get("m_block_sizes", (0, 0))[1] >= 4096
+        and "mk128" not in prefill_opts
+        and "fp8_qk_dyn" not in prefill_opts
+        and "fp8_qk" not in prefill_opts
+        and "bd4_up8" not in prefill_opts
+        and "nobd4_up4" not in raw_all_toks
+        and "nofull_bd4_up4" not in raw_all_toks
+        and "full_nobd4_up4" not in raw_all_toks
+    ):
+        prefill_opts.add("bd4_up4")
     if prefill_opts:
         extra["_prefill_opts"] = frozenset(prefill_opts)
     if fused_out_pack != 1:
