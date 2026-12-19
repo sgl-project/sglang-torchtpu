@@ -163,7 +163,7 @@ class TestPopTransferredFollowsConsensusOutcome(CustomTestCase):
         queue._commit_transfer_to_req.assert_called_once_with(admitted)
         # Only the prompt whose KV arrived is one the prefill has served.
         prealloc_queue = queue.scheduler.disagg_decode_prealloc_queue
-        prealloc_queue.record_served_prompt.assert_called_once_with(admitted)
+        prealloc_queue.transfer_arrived.assert_called_once_with(admitted)
         queue.scheduler.request_retirer.release.assert_called_once_with(
             failed_elsewhere.req, checkpoint=False
         )

@@ -39,6 +39,14 @@ class TransferSlots:
     (`limit` again unless given), so up to their sum is in transfer at once; 0
     for `limit` means no limit at all.
 
+    A kind is a guess made before the prefill has run. A request taken for a
+    short transfer that the prefill finds long (its cache dropped the prompt,
+    or the new part is too long to share a pass) would hold a short slot the
+    way a long one does. It shows: the transfers that began after it arrive
+    before it. Once as many have as there are short slots it counts as a long
+    one (`outlasted`) and its short slot is free again. The long ones can then
+    be more than their slots, so the sum is also a limit of its own.
+
     With `kinds` off every request is a long transfer and `limit` is one count.
     """
 
@@ -56,6 +64,7 @@ class TransferSlots:
         if not kinds or long_limit is None or long_limit <= 0:
             long_limit = self.limit
         self._limits = {True: self.limit, False: long_limit}
+        self._most_in_transfer = self.limit + long_limit if kinds else self.limit
         self._taken = {True: 0, False: 0}
 
     @classmethod
@@ -84,8 +93,18 @@ class TransferSlots:
             self.take(short)
 
     def has_room(self, short: Optional[bool]) -> bool:
+        if not self.limited:
+            return True
         kind = self._kind(short)
-        return not self.limited or self._taken[kind] < self._limits[kind]
+        return (
+            self._taken[kind] < self._limits[kind]
+            and self._taken[True] + self._taken[False] < self._most_in_transfer
+        )
+
+    def outlasted(self, passed_by: int) -> bool:
+        """Whether a transfer taken for a short one has shown itself a long one:
+        `passed_by` transfers began after it and arrived before it."""
+        return self.kinds and self.limited and passed_by >= self.limit
 
     @property
     def none_left(self) -> bool:

@@ -5,6 +5,7 @@ import sys
 import threading
 import unittest
 from array import array
+from contextlib import contextmanager
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
@@ -571,6 +572,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         # `move_preallocated` credits this counter; `__new__` skips the __init__
         # that seeds it.
         queue._num_published_destinations = 0
+        queue._transfers_begun = 0
         queue._resolve_pending_reqs = MagicMock()
         queue._update_handshake_waiters = MagicMock()
         queue._allocatable_tokens = MagicMock(return_value=1000)
@@ -804,6 +806,8 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         decode_req.req.priority = 0
         decode_req.short_transfer = None
         decode_req.prompt_chain = None
+        decode_req.transfer_order = None
+        decode_req.passed_by = 0
         decode_req.prefill_dp_rank = 0
         decode_req.is_rebootstrap = False
         decode_req.prefix_match = None
@@ -863,7 +867,8 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         move(list(in_transfer), queue.transfer_queue.queue)
         return queue
 
-    def _run_slots(self, queue, *, limit, short_tokens=4, long_limit=0, **server_args):
+    @contextmanager
+    def _slot_settings(self, *, limit, short_tokens=4, long_limit=0, **server_args):
         env = {
             "SGLANG_DECODE_MAX_TRANSFER_REQS": str(limit),
             "SGLANG_DECODE_MAX_LONG_TRANSFER_REQS": str(long_limit),
@@ -876,6 +881,10 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                 disaggregation_decode_enable_radix_cache=True, **server_args
             ),
         ):
+            yield
+
+    def _run_slots(self, queue, **settings):
+        with self._slot_settings(**settings):
             preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
         self.assertEqual(failed, [])
         return [d.req.rid for d in preallocated]
@@ -1024,7 +1033,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         # Admitted, not yet computed: nothing was recorded.
         self.assertEqual(len(queue._served_prefixes), 0)
 
-        queue.record_served_prompt(first)
+        queue.transfer_arrived(first)
         self.assertEqual(len(queue._served_prefixes), 40)
 
         turn = self._next_turn("turn", 2, first)
@@ -1130,7 +1139,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             first = self._transfer_req("first", 1, 40, 0)
             queue = self._new_slot_queue([first])
             admitted = self._run_slots(queue, limit=1, long_limit=1)
-            queue.record_served_prompt(first)
+            queue.transfer_arrived(first)
             later = [
                 self._next_turn("turn", 2, first),
                 self._transfer_req("cold-a", 3, 30, 0),
@@ -1148,6 +1157,80 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
 
         self.assertEqual(run(), run())
         self.assertEqual(run()[0], ["first", "turn", "cold-a"])
+
+    def _arrive(self, queue, decode_req, **settings):
+        """The KV of a request in transfer arrives and it leaves the queue."""
+        with self._slot_settings(**settings):
+            queue.transfer_arrived(decode_req)
+        decode_req.req.owner_list._leave([decode_req.req])
+
+    def _wait_for_slot(self, queue, decode_reqs):
+        move(decode_reqs, queue.queue)
+
+    def test_a_short_transfer_passed_by_later_ones_gives_its_slot_back(self):
+        """The decode took a turn for cached; the prefill had dropped its prompt
+        and computes it again. The turns admitted after it arrive first: once
+        as many have as there are short slots, it is a long transfer."""
+        first = self._transfer_req("first", 1, 40, 40)
+        stuck = self._next_turn("stuck", 2, first)
+        turns = [self._next_turn(f"turn-{i}", 3 + i, first) for i in range(4)]
+        cold = self._transfer_req("cold", 9, 30, 0)
+        queue = self._new_slot_queue([stuck, turns[0]])
+        self._served(queue, first)
+        limits = dict(limit=2, long_limit=1)
+        run = partial(self._run_slots, queue, **limits)
+
+        self.assertEqual(run(), ["stuck", "turn-0"])
+        self.assertEqual((stuck.transfer_order, turns[0].transfer_order), (0, 1))
+
+        # One later transfer arrived before it: still a short one, and with it
+        # in a short slot only one more turn is admitted.
+        self._arrive(queue, turns[0], **limits)
+        self._wait_for_slot(queue, turns[1:3])
+        self.assertEqual(run(), ["turn-1"])
+        self.assertEqual((stuck.passed_by, stuck.short_transfer), (1, True))
+
+        # A second one: as many as there are short slots. It counts as long,
+        # so both short slots serve turns again and no long slot is left.
+        self._arrive(queue, turns[1], **limits)
+        self.assertEqual((stuck.passed_by, stuck.short_transfer), (2, False))
+        self._wait_for_slot(queue, [cold, turns[3]])
+        self.assertEqual(run(), ["turn-2", "turn-3"])
+        self.assertEqual([d.req.rid for d in queue.queue.items()], ["cold"])
+
+        # Its own arrival ends it like any transfer: the long slot is free.
+        self._arrive(queue, stuck, **limits)
+        self.assertEqual(run(), ["cold"])
+
+    def test_a_transfer_is_passed_only_by_those_that_began_after_it(self):
+        first = self._transfer_req("first", 1, 40, 40)
+        early = self._next_turn("early", 2, first)
+        late = self._next_turn("late", 3, first)
+        cold = self._transfer_req("cold", 4, 30, 0)
+        queue = self._new_slot_queue([cold, early, late])
+        self._served(queue, first)
+        limits = dict(limit=1, long_limit=1)
+        self.assertEqual(self._run_slots(queue, **limits), ["cold", "early"])
+        self._arrive(queue, early, **limits)
+        self.assertEqual(self._run_slots(queue, **limits), ["late"])
+
+        # `early` began before `late` and a long transfer is never re-counted.
+        self.assertEqual((late.passed_by, cold.passed_by), (0, 0))
+        self.assertEqual((late.short_transfer, cold.short_transfer), (True, False))
+
+    def test_transfers_recounted_as_long_do_not_raise_the_total_in_transfer(self):
+        """Short transfers that turned out long are more than the long slots.
+        The short slots they gave back are not filled past the sum of both."""
+        turn = self._transfer_req("turn", 1, 12, 10)
+        queue = self._new_slot_queue(
+            [turn], [self._in_transfer(rid, False) for rid in "xyz"]
+        )
+        limits = dict(limit=2, long_limit=1)
+        self.assertEqual(self._run_slots(queue, **limits), [])
+
+        self._arrive(queue, next(iter(queue.transfer_queue.queue.items())), **limits)
+        self.assertEqual(self._run_slots(queue, **limits), ["turn"])
+        self.assertTrue(turn.short_transfer)
 
     def test_a_request_resumed_after_retraction_computes_its_output_too(self):
         """Its prompt was served, but the prefill never computed the tokens the
@@ -1342,6 +1425,25 @@ class TestTransferSlots(unittest.TestCase):
             self.assertTrue(slots.has_room(False))
             slots.take(False)
             self.assertFalse(slots.has_room(False))
+
+    def test_the_sum_of_the_limits_is_a_limit_of_its_own(self):
+        slots = TransferSlots(limit=2, long_limit=1, short_transfer_tokens=16)
+        # Two short transfers were re-counted as long: three long ones in all.
+        slots.count([False, False, False])
+        self.assertFalse(slots.has_room(True))
+        self.assertTrue(slots.none_left)
+        slots.count([False, False])
+        self.assertTrue(slots.has_room(True))
+        self.assertFalse(slots.has_room(False))
+
+    def test_a_short_transfer_passed_by_a_lanes_worth_is_a_long_one(self):
+        slots = TransferSlots(limit=3, long_limit=1, short_transfer_tokens=16)
+        self.assertEqual([slots.outlasted(n) for n in (0, 2, 3, 9)], [0, 0, 1, 1])
+        for slots in (
+            TransferSlots(limit=0, short_transfer_tokens=16),
+            TransferSlots(limit=3, short_transfer_tokens=16, kinds=False),
+        ):
+            self.assertFalse(slots.outlasted(9))
 
     def test_a_transfer_is_short_up_to_the_token_bound(self):
         slots = TransferSlots(limit=1, short_transfer_tokens=16)
