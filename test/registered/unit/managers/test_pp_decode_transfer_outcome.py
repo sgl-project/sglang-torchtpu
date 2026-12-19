@@ -122,6 +122,7 @@ def _transfer_queue(decode_reqs):
         enable_hisparse=False,
         metrics_reporter=SimpleNamespace(enable_metrics=False),
         output_streamer=SimpleNamespace(stream_output=MagicMock()),
+        disagg_decode_prealloc_queue=MagicMock(),
     )
     return queue
 
@@ -160,6 +161,9 @@ class TestPopTransferredFollowsConsensusOutcome(CustomTestCase):
         self.assertEqual(outcomes, {"s": False, "f": True})
         self.assertEqual(list(queue.queue.items()), [not_yet_agreed])
         queue._commit_transfer_to_req.assert_called_once_with(admitted)
+        # Only the prompt whose KV arrived is one the prefill has served.
+        prealloc_queue = queue.scheduler.disagg_decode_prealloc_queue
+        prealloc_queue.record_served_prompt.assert_called_once_with(admitted)
         queue.scheduler.request_retirer.release.assert_called_once_with(
             failed_elsewhere.req, checkpoint=False
         )

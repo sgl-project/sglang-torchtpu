@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import zlib
 from collections import OrderedDict
 from typing import Iterable, List, Optional, Sequence
 
@@ -20,6 +21,10 @@ DEFAULT_SERVED_PREFIX_TOKENS = 1 << 26
 # the rounding stays small against the bound it is compared with.
 _BLOCKS_PER_SHORT_TRANSFER = 8
 
+# And at least this many tokens however small the bound is set, so a prompt of a
+# million tokens is still hashed in few blocks.
+_MIN_BLOCK_TOKENS = 64
+
 
 class TransferSlots:
     """Limit on a decode's requests in transfer, counted per kind of transfer.
@@ -31,7 +36,8 @@ class TransferSlots:
     together, a burst of long uncached prompts takes every slot and the short
     transfers queue behind it while the decode runs out of requests. So each
     kind has slots of its own: `limit` short ones and `long_limit` long ones
-    (`limit` again unless given); 0 for `limit` means no limit at all.
+    (`limit` again unless given), so up to their sum is in transfer at once; 0
+    for `limit` means no limit at all.
 
     With `kinds` off every request is a long transfer and `limit` is one count.
     """
@@ -53,7 +59,7 @@ class TransferSlots:
         self._taken = {True: 0, False: 0}
 
     @classmethod
-    def from_env(cls, *, kinds: bool = True) -> "TransferSlots":
+    def from_env(cls, *, kinds: bool = True) -> TransferSlots:
         return cls(
             limit=_env_int("SGLANG_DECODE_MAX_TRANSFER_REQS", 0),
             long_limit=_env_int("SGLANG_DECODE_MAX_LONG_TRANSFER_REQS", 0),
@@ -102,28 +108,31 @@ class TransferSlots:
 class ServedPrefixes:
     """How much of a prompt the prefill has most likely computed before.
 
-    A decode does not see the prefill's cache. But every prompt it took a
-    transfer of is one the prefill computed, and keeps while its cache holds it.
+    A decode does not see the prefill's cache. But every prompt whose KV it
+    received is one the prefill computed, and keeps while its cache holds it.
     So the longest prefix a new prompt shares with those is what the prefill
     need not compute again, whether or not the decode itself still holds it: a
     decode short of memory evicts the conversations that wait for their next
     turn, and their turns stay one prefill pass long.
 
-    Prompts are remembered as chained hashes of whole `block_tokens`-token
-    blocks, the most recently used `max_tokens` worth of them.
+    Prompts are remembered per cache they were served from, as chained hashes
+    of whole `block_tokens`-token blocks, the most recently used `max_tokens`
+    worth of them.
     """
 
     def __init__(self, *, block_tokens: int, max_tokens: int):
         self.block_tokens = max(1, block_tokens)
         self._max_blocks = max(1, max_tokens // self.block_tokens)
         # Chain links of the remembered blocks, least recently used first.
-        self._blocks: "OrderedDict[int, None]" = OrderedDict()
+        self._blocks: OrderedDict[int, None] = OrderedDict()
 
     @classmethod
-    def from_env(cls) -> "ServedPrefixes":
+    def from_env(cls) -> ServedPrefixes:
         return cls(
-            block_tokens=_short_transfer_tokens_from_env()
-            // _BLOCKS_PER_SHORT_TRANSFER,
+            block_tokens=max(
+                _MIN_BLOCK_TOKENS,
+                _short_transfer_tokens_from_env() // _BLOCKS_PER_SHORT_TRANSFER,
+            ),
             max_tokens=_env_int(
                 "SGLANG_DECODE_SERVED_PREFIX_TOKENS", DEFAULT_SERVED_PREFIX_TOKENS
             ),
@@ -132,14 +141,19 @@ class ServedPrefixes:
     def __len__(self) -> int:
         return len(self._blocks)
 
-    def chain(self, token_ids: Sequence[int]) -> List[int]:
+    def chain(
+        self, token_ids: Sequence[int], cache: Sequence[object] = ()
+    ) -> List[int]:
         """One link per whole block of a prompt, each standing for the prompt up
-        to the end of its block.
+        to the end of its block in one cache. `cache` names where a prefix is
+        served from (which prefill, which namespace of its cache): the same
+        tokens computed elsewhere are not served here.
 
         The ranks of an engine classify the same requests and must agree: the
-        hash of a tuple of integers does not depend on the process."""
+        hash of a tuple of integers does not depend on the process, and the
+        cache's name is hashed as text, which a string's own hash is not."""
         chain: List[int] = []
-        link = 0
+        link = zlib.crc32(repr(tuple(cache)).encode())
         step = self.block_tokens
         for end in range(step, len(token_ids) + 1, step):
             link = hash((link, tuple(token_ids[end - step : end])))
@@ -162,6 +176,10 @@ class ServedPrefixes:
         self._touch(chain)
         while len(self._blocks) > self._max_blocks:
             self._blocks.popitem(last=False)
+
+    def clear(self) -> None:
+        """Forget every prompt: the caches they were served from were emptied."""
+        self._blocks.clear()
 
     def _touch(self, chain: Sequence[int]) -> None:
         # Last block first, so a prompt is forgotten from its end: a block is of

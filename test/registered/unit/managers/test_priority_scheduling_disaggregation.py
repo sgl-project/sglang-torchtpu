@@ -4,6 +4,7 @@ import subprocess
 import sys
 import threading
 import unittest
+from array import array
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch
@@ -794,13 +795,37 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         `served` before and the decode still holds the first `on_decode`."""
         decode_req = self._new_decode_req(rid, slot)
         # No two requests share a token, so none shares a prefix by accident.
-        decode_req.req.origin_input_ids = [slot * 1000 + i for i in range(prompt_tokens)]
+        decode_req.req.origin_input_ids = [
+            slot * 1000 + i for i in range(prompt_tokens)
+        ]
+        decode_req.req.bootstrap_host = "prefill-a"
+        decode_req.req.bootstrap_port = 8998
+        decode_req.req.extra_key = None
+        decode_req.req.priority = 0
         decode_req.short_transfer = None
         decode_req.prompt_chain = None
+        decode_req.prefill_dp_rank = 0
+        decode_req.is_rebootstrap = False
         decode_req.prefix_match = None
         decode_req.served = served
         decode_req.req.on_decode = on_decode
         return decode_req
+
+    def _served(self, queue, decode_req, tokens=None):
+        """Record the first `tokens` of a request's prompt (all of it unless
+        given) as received from its prefill."""
+        req = decode_req.req
+        ids = req.origin_input_ids if tokens is None else req.origin_input_ids[:tokens]
+        queue._served_prefixes.remember(
+            queue._served_prefixes.chain(
+                ids,
+                cache=(
+                    f"{req.bootstrap_host}:{req.bootstrap_port}",
+                    decode_req.prefill_dp_rank,
+                    req.extra_key,
+                ),
+            )
+        )
 
     def _in_transfer(self, rid: str, short):
         decode_req = self._transfer_req(rid, 0, 1, 0)
@@ -822,11 +847,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         # A block per token: a served prefix is known to the token.
         queue._served_prefixes = ServedPrefixes(block_tokens=1, max_tokens=1 << 20)
         for decode_req in decode_reqs:
-            queue._served_prefixes.remember(
-                queue._served_prefixes.chain(
-                    decode_req.req.origin_input_ids[: decode_req.served]
-                )
-            )
+            self._served(queue, decode_req, decode_req.served)
 
         def match(req):
             held = req.on_decode
@@ -930,9 +951,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         admitted = self._run_slots(queue, limit=2)
 
         self.assertEqual(admitted, ["cold-a", "cold-b"])
-        self.assertEqual(
-            [d.req.rid for d in queue.queue.items()], ["turn-a", "cold-c"]
-        )
+        self.assertEqual([d.req.rid for d in queue.queue.items()], ["turn-a", "cold-c"])
         # A request left in the queue was not matched: it holds no lock.
         self.assertEqual(queue._match_prefix_and_lock.call_count, 2)
         queue.tree_cache.unlock.assert_not_called()
@@ -953,9 +972,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
             self._run_slots(queue, limit=2, long_limit=1),
             ["cold-a", "turn-a", "turn-b"],
         )
-        self.assertEqual(
-            [d.req.rid for d in queue.queue.items()], ["cold-b", "turn-c"]
-        )
+        self.assertEqual([d.req.rid for d in queue.queue.items()], ["cold-b", "turn-c"])
 
     def test_transfer_limit_stops_the_pass_when_both_kinds_are_full(self):
         reqs = [
@@ -993,18 +1010,144 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         self.assertEqual(queue._match_prefix_and_lock.call_count, 1)
         self.assertEqual(queue._served_prefixes.chain.call_count, 2)
 
-    def test_an_admitted_prompt_is_served_for_the_turns_that_follow(self):
+    def _next_turn(self, rid, slot, first):
+        """The prompt of `first`, its answer and a new message."""
+        turn = self._transfer_req(rid, slot, 0, 0)
+        turn.req.origin_input_ids = first.req.origin_input_ids + [7, 8, 9]
+        return turn
+
+    def test_a_prompt_is_served_once_its_kv_has_arrived(self):
         first = self._transfer_req("first", 1, 40, 0)
         queue = self._new_slot_queue([first])
         self.assertEqual(self._run_slots(queue, limit=1), ["first"])
         self.assertFalse(first.short_transfer)
+        # Admitted, not yet computed: nothing was recorded.
+        self.assertEqual(len(queue._served_prefixes), 0)
 
-        # The next turn: the first prompt, its answer and a new message.
-        turn = self._transfer_req("turn", 2, 0, 0)
-        turn.req.origin_input_ids = first.req.origin_input_ids + [7, 8, 9]
+        queue.record_served_prompt(first)
+        self.assertEqual(len(queue._served_prefixes), 40)
+
+        turn = self._next_turn("turn", 2, first)
         queue.queue = decode_queue(ListKind.PD_PREALLOC, [turn])
+        queue.transfer_queue.queue = decode_queue(ListKind.PD_RECEIVING)
         self.assertEqual(self._run_slots(queue, limit=1), ["turn"])
         self.assertTrue(turn.short_transfer)
+
+    def test_a_second_request_for_a_prompt_still_being_computed_is_long(self):
+        """Requests that share an uncached prompt (samples of one prompt, a
+        fan-out over one context) wait for the same prefill passes: the first
+        one's admission must not make the others short."""
+        first = self._transfer_req("first", 1, 40, 0)
+        twin = self._transfer_req("twin", 2, 0, 0)
+        twin.req.origin_input_ids = list(first.req.origin_input_ids)
+        turn = self._transfer_req("turn", 3, 20, 18)
+        queue = self._new_slot_queue([first, twin, turn])
+
+        self.assertEqual(self._run_slots(queue, limit=1), ["first", "turn"])
+        self.assertEqual(
+            [d.short_transfer for d in (first, twin, turn)], [False, False, True]
+        )
+
+    def test_a_transfer_that_failed_leaves_its_prompt_unserved(self):
+        first = self._transfer_req("first", 1, 40, 0)
+        queue = self._new_slot_queue([first])
+        self.assertEqual(self._run_slots(queue, limit=1), ["first"])
+
+        # The transfer fails: nothing arrives, the request is sent again.
+        again = self._transfer_req("again", 2, 0, 0)
+        again.req.origin_input_ids = list(first.req.origin_input_ids)
+        queue.queue = decode_queue(ListKind.PD_PREALLOC, [again])
+        queue.transfer_queue.queue = decode_queue(ListKind.PD_RECEIVING)
+        self.assertEqual(self._run_slots(queue, limit=1), ["again"])
+        self.assertFalse(again.short_transfer)
+
+    def test_a_prompt_served_by_another_prefill_or_namespace_is_long(self):
+        first = self._transfer_req("first", 1, 40, 0)
+        queue = self._new_slot_queue([first])
+        self._served(queue, first)
+
+        def turn_with(rid, slot, **changed):
+            turn = self._next_turn(rid, slot, first)
+            for name, value in changed.items():
+                target = turn if name == "prefill_dp_rank" else turn.req
+                setattr(target, name, value)
+            return turn
+
+        turns = [
+            turn_with("same", 2),
+            turn_with("other-prefill", 3, bootstrap_host="prefill-b"),
+            turn_with("other-dp-rank", 4, prefill_dp_rank=1),
+            turn_with("other-namespace", 5, extra_key="lora-x"),
+        ]
+        queue.queue = decode_queue(ListKind.PD_PREALLOC, turns)
+        self._run_slots(queue, limit=4)
+        self.assertEqual([d.short_transfer for d in turns], [True, False, False, False])
+
+    def test_flushing_the_cache_forgets_the_served_prompts(self):
+        first = self._transfer_req("first", 1, 40, 0)
+        queue = self._new_slot_queue([first])
+        self._served(queue, first)
+        queue.forget_served_prompts()
+
+        turn = self._next_turn("turn", 2, first)
+        queue.queue = decode_queue(ListKind.PD_PREALLOC, [turn])
+        self.assertEqual(self._run_slots(queue, limit=1), ["turn"])
+        self.assertFalse(turn.short_transfer)
+
+    def test_a_rebootstrap_is_a_long_transfer_whatever_was_served(self):
+        """The prefill recomputes all of it, under the weights of the moment."""
+        again = self._transfer_req("again", 1, 30, 30)
+        again.is_rebootstrap = True
+        queue = self._new_slot_queue([again], [self._in_transfer("x", True)])
+
+        self.assertEqual(self._run_slots(queue, limit=1), ["again"])
+        self.assertFalse(again.short_transfer)
+
+    def test_under_priority_scheduling_only_equal_priority_passes(self):
+        """A request that waits for a slot of its kind is passed by requests of
+        its own priority, never by a lower one."""
+        reqs = [
+            self._transfer_req("high-cold", 1, 40, 0),
+            self._transfer_req("high-turn", 2, 30, 28),
+            self._transfer_req("low-turn", 3, 20, 18),
+        ]
+        reqs[2].req.priority = 1
+        queue = self._new_slot_queue(reqs, [self._in_transfer("x", False)])
+        queue.scheduler.enable_priority_scheduling = True
+        queue.scheduler.schedule_low_priority_values_first = True
+
+        self.assertEqual(self._run_slots(queue, limit=2, long_limit=1), ["high-turn"])
+        self.assertEqual(
+            [d.req.rid for d in queue.queue.items()], ["high-cold", "low-turn"]
+        )
+
+        # Without priorities the order is a preference, and the turn passes.
+        queue.scheduler.enable_priority_scheduling = False
+        self.assertEqual(self._run_slots(queue, limit=2, long_limit=1), ["low-turn"])
+
+    def test_two_ranks_given_the_same_requests_decide_alike(self):
+        def run():
+            first = self._transfer_req("first", 1, 40, 0)
+            queue = self._new_slot_queue([first])
+            admitted = self._run_slots(queue, limit=1, long_limit=1)
+            queue.record_served_prompt(first)
+            later = [
+                self._next_turn("turn", 2, first),
+                self._transfer_req("cold-a", 3, 30, 0),
+                self._transfer_req("cold-b", 4, 20, 0),
+                self._transfer_req("turn-b", 5, 12, 9),
+            ]
+            queue.queue = decode_queue(ListKind.PD_PREALLOC, later)
+            queue.transfer_queue.queue = decode_queue(ListKind.PD_RECEIVING)
+            admitted += self._run_slots(queue, limit=1, long_limit=1)
+            return (
+                admitted,
+                [d.short_transfer for d in later],
+                list(queue._served_prefixes._blocks),
+            )
+
+        self.assertEqual(run(), run())
+        self.assertEqual(run()[0], ["first", "turn", "cold-a"])
 
     def test_a_request_resumed_after_retraction_computes_its_output_too(self):
         """Its prompt was served, but the prefill never computed the tokens the
@@ -1027,9 +1170,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue = self._new_slot_queue(reqs)
 
         self.assertEqual(self._run_slots(queue, limit=1), ["cold-a", "turn-a"])
-        self.assertEqual(
-            [d.req.rid for d in queue.queue.items()], ["cold-b", "turn-b"]
-        )
+        self.assertEqual([d.req.rid for d in queue.queue.items()], ["cold-b", "turn-b"])
 
     def test_without_a_transfer_limit_requests_are_admitted_in_order(self):
         reqs = [
@@ -1057,6 +1198,12 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
 
         with get_context().override_server_args(
             disaggregation_decode_host_receive_threshold=0.9
+        ):
+            self.assertFalse(queue._counts_transfer_kinds())
+
+        # Allocated once the prefill has finished, a transfer is only a copy.
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_complete"
         ):
             self.assertFalse(queue._counts_transfer_kinds())
         self.assertTrue(queue._counts_transfer_kinds())
@@ -1130,9 +1277,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue.tree_cache.unlock.assert_called_once_with("lock-turn-a")
         self.assertIsNone(reqs[2].short_transfer)
         # A request that was not admitted is not recorded as served.
-        self.assertEqual(
-            queue._served_prefixes.served_tokens(reqs[1].prompt_chain), 28
-        )
+        self.assertEqual(queue._served_prefixes.served_tokens(reqs[1].prompt_chain), 28)
 
     def test_admission_without_radix_cache_charges_the_alloc_hook(self):
         """Bug regression: with the decode radix cache disabled, admission
@@ -1285,6 +1430,34 @@ class TestServedPrefixes(unittest.TestCase):
         prompt = list(range(1000, 1040))
         served = self._served(prompt)
         self.assertEqual(served.chain(np.asarray(prompt)), served.chain(prompt))
+        self.assertEqual(served.chain(array("q", prompt)), served.chain(prompt))
+
+    def test_a_prompt_is_served_in_the_cache_it_was_computed_in(self):
+        prompt = list(range(40))
+        served = ServedPrefixes(block_tokens=4, max_tokens=1 << 20)
+        served.remember(served.chain(prompt, cache=("prefill-a:8998", 0, None)))
+        for cache, tokens in [
+            (("prefill-a:8998", 0, None), 40),
+            (("prefill-b:8998", 0, None), 0),
+            (("prefill-a:8998", 1, None), 0),
+            (("prefill-a:8998", 0, "lora-x"), 0),
+        ]:
+            self.assertEqual(
+                served.served_tokens(served.chain(prompt, cache=cache)), tokens
+            )
+
+    def test_cleared_it_has_served_nothing(self):
+        prompt = list(range(40))
+        served = self._served(prompt)
+        served.clear()
+        self.assertEqual(len(served), 0)
+        self.assertEqual(served.served_tokens(served.chain(prompt)), 0)
+
+    def test_a_block_has_a_least_size_however_small_the_short_bound(self):
+        with patch.dict(os.environ, {"SGLANG_DECODE_SHORT_TRANSFER_TOKENS": "8"}):
+            self.assertEqual(ServedPrefixes.from_env().block_tokens, 64)
+        with patch.dict(os.environ, {"SGLANG_DECODE_SHORT_TRANSFER_TOKENS": ""}):
+            self.assertEqual(ServedPrefixes.from_env().block_tokens, 2048)
 
     def test_every_process_hashes_a_prompt_alike(self):
         """The ranks of an engine are processes that classify the same requests
@@ -1297,7 +1470,7 @@ class TestServedPrefixes(unittest.TestCase):
             "sys.modules['transfer_slots'] = module;"
             "spec.loader.exec_module(module);"
             "served = module.ServedPrefixes(block_tokens=4, max_tokens=64);"
-            "print(served.chain(list(range(-3, 37))))"
+            "print(served.chain(list(range(-3, 37)), cache=('prefill-a:8998', 0, None)))"
         )
         module_file = sys.modules[ServedPrefixes.__module__].__file__
         chains = {
@@ -1315,7 +1488,7 @@ class TestServedPrefixes(unittest.TestCase):
             {
                 str(
                     ServedPrefixes(block_tokens=4, max_tokens=64).chain(
-                        list(range(-3, 37))
+                        list(range(-3, 37)), cache=("prefill-a:8998", 0, None)
                     )
                 )
                 + "\n"
