@@ -1605,8 +1605,8 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8 = EnvInt(0)
     # Wave-9 scoped VMEM FP4 strip matmul for exact-LHS FP4 prefill (FP4_ACC_MODE=3,
     # FP4_LHS_QBS >= 4096, GMM_FAST_LHS_QUANT >= 1, qbs=512, GMM_SCOPED_W4A8=0):
-    # 0 = explicit killswitch; 5 = scoped VMEM weight slicing + hoisted bf16 RHS scales
-    # without m_sub=128 split (0-ULP). When unset, defaults to 5 on exact-LHS FP4 prefill.
+    # 0 = explicit killswitch; 5 = scoped VMEM weight slicing + hoisted bf16 RHS scales;
+    # 14 = 5 + native FP4 MXU dot + pair_k=1024 fused LHS scale (default, 0-ULP).
     SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4 = EnvInt(0)
     # Wave-15 prefill MoE dynamic-K topk pruning (empty "" = off, 0-ULP).
     # Syntax: "<spec>" or "default=<spec>;4-57=<spec>;..." where <spec> is

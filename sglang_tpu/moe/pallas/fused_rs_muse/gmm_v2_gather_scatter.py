@@ -72,7 +72,7 @@ def resolve_scoped_exact_fp4_mode(
 ) -> tuple[int, bool]:
     """Resolve effective SCOPED_EXACT_FP4 mode and whether explicitly disabled.
 
-    Returns ``(mode, explicit_killswitch)`` where ``mode`` defaults to ``5`` on
+    Returns ``(mode, explicit_killswitch)`` where ``mode`` defaults to ``14`` on
     eligible exact-LHS FP4 prefill (``FP4_ACC_MODE=3``, ``FP4_LHS_QBS>=4096``,
     ``GMM_FAST_LHS_QUANT>=1``, ``qbs=512``, ``GMM_SCOPED_W4A8=0``) when unset,
     and respects explicit ``SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4`` overrides.
@@ -107,13 +107,13 @@ def resolve_scoped_exact_fp4_mode(
         return 0, False
     if envs.SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4.is_set():
         val = int(envs.SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4.get() or 0)
-        if val not in (0, 5):
+        if val not in (0, 5, 14):
             raise ValueError(
-                "SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4 must be 0 or 5, "
+                "SGLANG_TPU_MUSE_KERNEL_SCOPED_EXACT_FP4 must be 0, 5, or 14, "
                 f"got {val}"
             )
         return val, (val == 0)
-    return 5, False
+    return 14, False
 
 
 # Util.
@@ -1356,6 +1356,16 @@ def inner_kernel(
                 elif cfgs.dims.size_m == 65536:
                     if cfgs.fuse_act == "silu":
                         _pair_k = 1024
+            elif (
+                use_scoped_w4a8_refs
+                and _se_fp4_mode == 14
+                and fp4_acc_mode == 3
+                and rhs_qbs == 512
+                and cfgs.rhs_cfgs.packing == 8
+                and cfgs.tiles.tile_k == 4096
+                and q_block_size >= cfgs.tiles.tile_k
+            ):
+                _pair_k = 1024
 
             def _compute_strip_acc(
                 start_n: int,
@@ -1481,6 +1491,8 @@ def inner_kernel(
                         pair_k=_pair_k,
                         pair_k_lhs_once=_pair_k_lhs,
                         pair_k_allow_sub_m=_pair_k_sub_m,
+                        native_fp4_rhs=(_se_fp4_mode == 14),
+                        pair_k_allow_lhs_scale=(_se_fp4_mode == 14),
                     )
                 if use_scoped_w4a8_refs:
                     if _two_level_pow2 >= 1:
@@ -1936,6 +1948,8 @@ def inner_kernel(
                         pair_k=_pair_k,
                         pair_k_lhs_once=_pair_k_lhs,
                         pair_k_allow_sub_m=_pair_k_sub_m,
+                        native_fp4_rhs=(_se_fp4_mode == 14),
+                        pair_k_allow_lhs_scale=(_se_fp4_mode == 14),
                     )
                 col_size = g_e - g_s
                 use_bf16_inner = fp4_acc_mode == 3
