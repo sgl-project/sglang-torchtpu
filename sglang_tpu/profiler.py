@@ -12,8 +12,10 @@ Options come from, lowest to highest precedence:
    SGLANG_TPU_PROFILE_NUM_CHIPS and SGLANG_TPU_PROFILE_NUM_SPARSE_CORES env
    vars.
 2. SGLANG_TPU_PROFILE_OPTIONS, a ``key:value;key:value`` string.
-3. A /start_profile ``profile_prefix`` starting with ``opts:`` followed by a
-   ``key:value;...`` string (normal prefixes like ``run:1`` stay unchanged).
+3. A /start_profile ``profile_prefix`` containing ``:`` or ``;`` — either
+   ``<prefix>;key1:value1;...`` (preserving ``<prefix>`` as the filename
+   prefix) or ``key1:value1[;key2:value2]`` (assumes plain filename prefixes
+   do not contain ``:`` or ``;``).
 4. A /start_profile ``profiler_kwargs`` dictionary (highest precedence; see
    :func:`resolve_tpu_profile_options`).
 
@@ -61,7 +63,19 @@ _KEY_PATTERN = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*\Z")
 _OPTION_PATTERN = re.compile(r"^([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(.+)\Z")
 # Disallow ',', ';', and control whitespace so values cannot split serialization.
 _ALLOWED_VALUE_CHARS = re.compile(r"^[a-zA-Z0-9_./:\- ]+\Z")
-_PROFILE_PREFIX_OPTS_MARKER = "opts:"
+
+
+def has_prefix_options(profile_prefix: str | None) -> bool:
+    """Whether ``profile_prefix`` embeds ``key:value`` profiler options.
+
+    Assumes plain filename prefixes do not contain ``:`` or ``;``: any
+    ``profile_prefix`` containing ``:`` or ``;`` is parsed for embedded
+    options (``key:value``, ``key1:val1;key2:val2``, or
+    ``<prefix>;key1:val1;...``).
+    """
+    return isinstance(profile_prefix, str) and (
+        ":" in profile_prefix or ";" in profile_prefix
+    )
 
 
 class TpuProfileOptions(msgspec.Struct, frozen=True):
@@ -98,26 +112,41 @@ def resolve_tpu_profile_options(
 ) -> tuple[str | None, TpuProfileOptions]:
     """Resolve a /start_profile ``profile_prefix`` and ``profiler_kwargs``.
 
-    A ``profile_prefix`` starting with ``opts:`` is parsed as an options
-    string, e.g. ``"opts:host_tracer_level:0;tpu_trace_mode:TRACE_COMPUTE"``,
-    and the returned name is None. Any other prefix (including names such as
-    ``"run:1"``) is returned untouched as the directory prefix.
-    ``profiler_kwargs`` (when provided) takes highest precedence over both
-    ``SGLANG_TPU_PROFILE_OPTIONS`` and ``profile_prefix``. Raises ValueError
-    for malformed options.
+    When ``profile_prefix`` contains ``:`` or ``;``, it is parsed for
+    embedded options: if it contains ``;`` and the first ``;``-separated
+    segment has no ``:``, that segment is kept as the filename prefix (e.g.
+    ``"decode;"`` strips the trailing ``;``) and the rest is parsed as
+    ``key:value`` options (e.g. ``"decode;host_tracer_level:0"``); otherwise
+    the entire string is parsed as options and the returned name is ``None``
+    (e.g. ``"host_tracer_level:0"`` or
+    ``"host_tracer_level:0;tpu_trace_mode:TRACE_COMPUTE"``). Plain prefixes
+    without ``:`` or ``;`` are returned untouched. ``profiler_kwargs`` (when
+    provided) takes highest precedence over both ``SGLANG_TPU_PROFILE_OPTIONS``
+    and ``profile_prefix``. Raises ValueError for malformed options.
     """
     values = _default_option_values()
     env_options = tpu_envs.SGLANG_TPU_PROFILE_OPTIONS.get()
     if env_options:
         values.update(_parse_options(env_options, "SGLANG_TPU_PROFILE_OPTIONS"))
     name = profile_prefix or None
-    if profile_prefix and profile_prefix.startswith(_PROFILE_PREFIX_OPTS_MARKER):
-        values.update(
-            _parse_options(
-                profile_prefix[len(_PROFILE_PREFIX_OPTS_MARKER) :], "profile_prefix"
+    if has_prefix_options(profile_prefix):
+        if profile_prefix.lstrip().startswith("opts:"):
+            raise ValueError(
+                "profile_prefix: the 'opts:' marker prefix is no longer supported; "
+                "pass 'key:value' or '<prefix>;key:value' directly."
             )
-        )
-        name = None
+        if ";" in profile_prefix:
+            first, rest = profile_prefix.split(";", 1)
+            if ":" in first:
+                name = None
+                options_text = profile_prefix
+            else:
+                name = first.strip() or None
+                options_text = rest
+        else:
+            name = None
+            options_text = profile_prefix
+        values.update(_parse_options(options_text, "profile_prefix"))
     if profiler_kwargs is not None:
         values.update(_parse_kwargs(profiler_kwargs, "profiler_kwargs"))
     # With a single SparseCore, also trace a single tile in it unless told

@@ -266,5 +266,49 @@ class TestEndToEnd(_IsolatedRegistry):
         )
 
 
+class TestSubStep(_IsolatedRegistry):
+    """`handle_hicache` runs `resolve_layout_io_compatibility` through the
+    registry, so a plugin can check an io backend it adds before the step's
+    own layout/io rewrites."""
+
+    def _hicache_args(self, **fields):
+        from sglang.srt.arg_groups.hicache_hook import handle_hicache_ratio_default
+
+        # A dummy model path skips the pipeline; run the HiCache prerequisite.
+        sa = ServerArgs(model_path="dummy", enable_hierarchical_cache=True, **fields)
+        handle_hicache_ratio_default(sa)
+        return sa
+
+    def test_an_override_runs_inside_handle_hicache_before_the_rewrites(self):
+        from sglang.srt.arg_groups.hicache_hook import handle_hicache
+
+        seen = []
+
+        @register_resolution_hook("resolve_layout_io_compatibility")
+        def _check(server_args, previous):
+            from sglang.srt.arg_groups.model_override_base import resolving_view
+
+            seen.append(resolving_view(server_args).hicache_io_backend)
+            previous(server_args)
+
+        sa = self._hicache_args(
+            hicache_io_backend="kernel", hicache_mem_layout="page_first_direct"
+        )
+        handle_hicache(sa)
+        self.assertEqual(seen, ["kernel"])
+        # The built-in step still ran: kernel cannot copy page_first_direct.
+        self.assertEqual(resolution_result(sa, "hicache_io_backend"), "direct")
+
+    def test_an_override_can_refuse_an_io_backend(self):
+        from sglang.srt.arg_groups.hicache_hook import handle_hicache
+
+        @register_resolution_hook("resolve_layout_io_compatibility")
+        def _refuse(server_args, previous):
+            raise ValueError("refused by the plugin")
+
+        with self.assertRaisesRegex(ValueError, "refused by the plugin"):
+            handle_hicache(self._hicache_args(hicache_io_backend="kernel"))
+
+
 if __name__ == "__main__":
     unittest.main()
