@@ -2676,6 +2676,12 @@ class TpuSRTPlatform(SRTPlatform):
             torch.manual_seed(seed)
             torch.tpu.manual_seed_all(seed)
 
+    def get_lm_head_row_bucket_fn(self):
+        # Eager TPU ops compile per shape: power-of-two LM-head rows.
+        from sglang_tpu.row_pad import row_bucket
+
+        return row_bucket
+
 
 # Imported for its side effect: registers the TPU server-argument resolution hooks.
 import sglang_tpu.server_args_resolution  # noqa: E402, F401

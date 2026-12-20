@@ -550,6 +550,17 @@ class SRTPlatform(DeviceMixin):
         to use the default config."""
         return None
 
+    def get_lm_head_row_bucket_fn(self) -> Optional[Callable[[int], int]]:
+        """Return the row count an eager LM head runs ``rows`` rows at, or None.
+
+        For platforms whose eager ops compile one program per input shape:
+        ``LogitsProcessor`` zero-pads the LM-head rows to ``fn(rows)`` outside
+        ``torch.compile`` and slices the logits back to ``rows``, so a batch
+        that drains one request at a time compiles a few programs, not one per
+        size. Read once per ``LogitsProcessor``; None keeps every row count.
+        """
+        return None
+
     # ------------------------------------------------------------------
     # Speculative decoding support (safe conservative defaults)
     # ------------------------------------------------------------------
