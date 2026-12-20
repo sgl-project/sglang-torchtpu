@@ -75,6 +75,7 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "handle_multi_item_scoring",
         "handle_prefill_only_disable_kv_cache",
         "handle_hicache",
+        "resolve_layout_io_compatibility",
         "handle_data_parallelism",
         "handle_load_balance_method",
         "handle_context_parallelism",

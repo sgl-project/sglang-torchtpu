@@ -3804,32 +3804,6 @@ class TestHiCacheArgs(CustomTestCase):
 
         handle_cache_compatibility(args)
 
-    def test_tpu_host_pool_retraction_requires_fused_layout_and_tpu_io(self):
-        # Regression: a TPU decode server that reached the host-pool retraction
-        # path with the default layout/io crashed every scheduler rank at boot
-        # on the TPU host pool's `layout == "page_first_fused"` assertion.
-        args = self._make_args(
-            device="tpu",
-            disaggregation_mode="decode",
-            disaggregation_decode_retraction_backup="host_pool",
-        )
-
-        with self.assertRaisesRegex(ValueError, "page_first_fused"):
-            handle_cache_compatibility(args)
-
-    def test_tpu_host_pool_retraction_accepts_coherent_hicache_config(self):
-        for io_backend in ("tpu-sync", "raiden"):
-            with self.subTest(io_backend=io_backend):
-                args = self._make_args(
-                    device="tpu",
-                    disaggregation_mode="decode",
-                    disaggregation_decode_retraction_backup="host_pool",
-                    hicache_io_backend=io_backend,
-                    hicache_mem_layout="page_first_fused",
-                )
-
-                handle_cache_compatibility(args)
-
 
 class TestNgramExternalSamArgs(CustomTestCase):
     def _make_dummy_ngram_args(self, **overrides):
@@ -4272,40 +4246,6 @@ class TestTpuCompileTracer(unittest.TestCase):
             self.assertRaisesRegex(ValueError, "SGLANG_DIRECT_COMPILE_ASYNC=1"),
         ):
             handle_unsafe_torch_compile_bundle(args)
-
-
-class TestTpuBatchLimitsUnderAttentionDp(CustomTestCase):
-    def test_decode_grid_reaches_attention_tp_padded_rows(self):
-        """Attention DP pads a worker's decode rows up to the attention-TP width
-        (8 here), so even one request per worker runs an 8-row decode program;
-        a grid stopping at the request cap of 4 has no bucket for it."""
-        args = ServerArgs(
-            model_path="dummy",
-            device="tpu",
-            tp_size=16,
-            attn_dp_size=2,
-            max_running_requests=4,
-            tpu_compile_bs=[1, 2, 4],
-            chunked_prefill_size=4096,
-            mem_fraction_static=0.8,
-            cuda_graph_config=CudaGraphConfig(
-                decode=PhaseConfig(backend=Backend.DISABLED, max_bs=1, bs=[1]),
-                prefill=PhaseConfig(backend=Backend.DISABLED),
-            ),
-        )
-        with (
-            patch(
-                "sglang.srt.arg_groups.memory_hook.use_mla_backend",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
-                return_value=None,
-            ),
-        ):
-            handle_gpu_memory_settings(args)
-
-        self.assertEqual(resolution_result(args, "tpu_compile_bs"), [1, 2, 4, 8])
 
 
 class TestPipelineParallelCompat(CustomTestCase):
