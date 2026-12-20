@@ -236,10 +236,6 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     # global-layer SAL chunks may take their own page-shaped fp8 ring (kv_ring_fp8); the EP
     # decode program keeps them on the expert w13 view (the 4 MiB ring overflows its VMEM)
     allow_kv_ring_fp8: bool = True
-    # EP gather arm: replica expert slots per rank after its own (common/eplb.py)
-    ep_replica_slots: int = 0
-    # EP gather arm: write each layer's per-expert slot counts to an HBM output (common/eplb.py)
-    ep_stats: bool = False
     # pages_swa stays in HBM and each step DMAs every request's window of it into SMEM: at
     # 1M context and cc >= 28 the two page tables would crowd the 1 MiB SMEM out
     swa_window_table: bool = False
@@ -543,9 +539,6 @@ class PFConfig(MuseGeometry, frozen=True, kw_only=True):
     expert_kinds: tuple = ()
     # SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT: experts / pool / unpool in decode EP's layout
     sp_ep_layout: bool = False
-    # with sp: count each expert's live (row, slot) picks per layer into an [L, E] int32 state
-    # after the KV pools (the online EPLB's prefill statistics, common/eplb.py)
-    ep_stats: bool = False
 
     def validate(self) -> "PFConfig":
         self.validate_kv_maps()
