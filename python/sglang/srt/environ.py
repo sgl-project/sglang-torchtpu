@@ -2741,9 +2741,6 @@ class Envs:
     # structural, so the VL wrappers undo the slice in _restore_full_rope_cache
     # (the config cannot tell -- the text checkpoint carries mrope_section too).
     SGLANG_TPU_ENABLE_ROPE_CACHE_SLICE = EnvBool(False)
-    # INT4 MoE kernel mode. Unset: W4A16 group dots. "vmem-bf16": dequantize in
-    # VMEM, one bf16 dot per tile. "vmem-fp8": fp8 weight tiles and activations.
-    SGLANG_TPU_INT4_MOE_MODE = EnvStr(None)
     SGLANG_TPU_REQ_TO_TOKEN_ON_HOST = EnvBool(True)
 
     # Workaround for a TPU v7 warmup crash; disable to debug the root cause.

@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, FrozenSet, List
 
-# Names must match run_hook call sites in pipeline.py. An override applies
-# to every invocation of that name, including repeated steps.
+# Names must match run_hook call sites in pipeline.py, or in the step that
+# runs a sub-step through run_hook. An override applies to every invocation
+# of that name, including repeated steps.
 _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
     {
         "handle_deprecated_dp_attention",
@@ -56,6 +57,7 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "handle_platform_defaults",
         "handle_gpu_memory_settings",
         "handle_model_specific_adjustments",
+        "apply_kimi_k3_spec_backend_defaults",
         "handle_deterministic_inference",
         "handle_nvfp4_prefill_kv_dequant_dtype",
         "handle_attention_backend_compatibility",
@@ -73,6 +75,7 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "handle_multi_item_scoring",
         "handle_prefill_only_disable_kv_cache",
         "handle_hicache",
+        "resolve_layout_io_compatibility",
         "handle_data_parallelism",
         "handle_load_balance_method",
         "handle_context_parallelism",

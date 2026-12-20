@@ -4,7 +4,7 @@ import dataclasses
 import logging
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, List, Optional, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Protocol, Union
 
 import msgspec
 import torch
@@ -47,10 +47,28 @@ if TYPE_CHECKING:
         ScheduledRequestMetrics,
     )
     from sglang.srt.speculative.spec_info import SpecInput
-    from sglang_tpu.result_copy_worker import TpuAsyncCopyEvent
 
 
 logger = logging.getLogger(__name__)
+
+
+class CopyDoneEvent(Protocol):
+    """Completion of a batch result's device-to-host copy.
+
+    Recorded once the copy is issued, and waited on before the host tensors are
+    read. A device event, ``HostCopyDone`` (the async D2H copy worker) and a
+    platform result copier's own event all satisfy it.
+    """
+
+    def record(self) -> None: ...
+
+    def synchronize(self) -> None:
+        """Block until the copy is done; raise if it failed."""
+        ...
+
+    def query(self) -> bool:
+        """Whether ``synchronize`` would return without blocking."""
+        ...
 
 
 def allocate_distinct_stream(device_module, avoid_streams):
@@ -103,7 +121,7 @@ class GenerationBatchResult:
     extend_logprob_start_len_per_req: Optional[List[int]] = None
 
     # For overlap scheduling
-    copy_done: Optional[Union[torch.cuda.Event, HostCopyDone, TpuAsyncCopyEvent]] = None
+    copy_done: Optional[CopyDoneEvent] = None
     # Side-stream work still writing this batch's KV; copy_done is recorded after it.
     side_stream_done: Optional[torch.cuda.Event] = None
     # The unified pool's record of this forward; processing the result retires

@@ -47,6 +47,8 @@ _ReplicaGroupCoordinator = LazyImport(
 )
 # The resolving view imports the platform registry, which is still discovering us.
 _resolving_view = LazyImport("sglang.srt.arg_groups.overrides", "resolving_view")
+# The published device bag, read by the launch hooks after publish.
+_launch_device = LazyImport("sglang.srt.runtime_context", "get_device")
 
 _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE = "tpu.disaggregation_transfer_backend"
 _TPU_HICACHE_IO_BACKEND_RESOLUTION_SOURCE = "tpu.hicache_io_backend"
@@ -1203,6 +1205,33 @@ def _register_attention_backends() -> None:
         vision_attention_cls = VisionTpuSplashAttention
     register_vision_attention_backend("tpu", vision_attention_cls)
 
+    # Linear attention: the Pallas GDN and KDA backends replace core's classes
+    # (keyed by their qualified names) for hybrid GDN and KDA models.
+    from sglang.srt.layers.attention.attention_registry import (
+        register_oot_linear_attention_backend,
+    )
+
+    def create_tpu_gdn_backend(runner):
+        from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
+
+        return TpuGDNAttnBackend(runner)
+
+    def create_tpu_kda_backend(runner):
+        from sglang_tpu.attention_kda_pallas import TpuKDAAttnBackend
+
+        return TpuKDAAttnBackend(runner)
+
+    register_oot_linear_attention_backend(
+        "sglang.srt.layers.attention.linear.gdn_backend.GDNAttnBackend",
+        create_tpu_gdn_backend,
+        "tpu",
+    )
+    register_oot_linear_attention_backend(
+        "sglang.srt.layers.attention.linear.kda_backend.KDAAttnBackend",
+        create_tpu_kda_backend,
+        "tpu",
+    )
+
 
 def _register_models() -> None:
     """Register this package's models over core's same-named ones (e.g. Muse Spark)."""
@@ -1523,6 +1552,60 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.node_normalization import rewrites_host_order
 
         return rewrites_host_order(resolving_view(server_args))
+
+    # Launch hooks: each keeps the resolved --device gate core applied before
+    # the seam, so a launch whose device is not "tpu" gets the core defaults.
+
+    def prepare_launch(self, server_args: ServerArgs) -> None:
+        if _resolving_view(server_args).device != "tpu":
+            return super().prepare_launch(server_args)
+        from sglang_tpu.node_normalization import prepare_tpu_environment
+
+        prepare_tpu_environment(server_args)
+
+    def get_follower_serving_context(
+        self, server_args: ServerArgs
+    ) -> AbstractContextManager[bool]:
+        if _launch_device().device != "tpu":
+            return super().get_follower_serving_context(server_args)
+        from sglang_tpu.leader_forwarding import forward_normalized_leader
+
+        return forward_normalized_leader(server_args)
+
+    def get_ray_device_key(self) -> str:
+        if _launch_device().device != "tpu":
+            return super().get_ray_device_key()
+        # Ray advertises TPU hosts as the custom resource "TPU" (and 0 GPU).
+        return "TPU"
+
+    def get_ray_actor_options(self, server_args: ServerArgs) -> dict[str, Any]:
+        if _launch_device().device != "tpu":
+            return super().get_ray_actor_options(server_args)
+        from sglang_tpu.ray_utils import tpu_actor_runtime_env
+
+        return tpu_actor_runtime_env(server_args)
+
+    def prepare_ray_launch(
+        self, server_args: ServerArgs, *, nnodes: int
+    ) -> tuple[ServerArgs, int]:
+        device = _launch_device()
+        if not (device.use_ray and device.device == "tpu"):
+            return super().prepare_ray_launch(server_args, nnodes=nnodes)
+        from sglang_tpu.ray_utils import prepare_tpu_ray_launch
+
+        return prepare_tpu_ray_launch(server_args, nnodes)
+
+    def get_ray_bundle_order(
+        self, placement_group, nnodes: int
+    ) -> Optional[tuple[list[int], str]]:
+        device = _launch_device()
+        if not (device.use_ray and device.device == "tpu" and nnodes > 1):
+            return super().get_ray_bundle_order(placement_group, nnodes)
+        # Slicebuilder endpoints and MASTER_ADDR follow physical TPU_WORKER_ID
+        # order, which Ray bundle indices do not; probe and order by it.
+        from sglang_tpu.ray_utils import order_tpu_bundles_by_worker_id
+
+        return order_tpu_bundles_by_worker_id(placement_group, nnodes)
 
     def apply_server_args_defaults(self, server_args: ServerArgs) -> None:
         # Pre-publish resolution declares rather than writes, so every read below goes
@@ -1986,6 +2069,21 @@ class TpuSRTPlatform(SRTPlatform):
             return host_cls
         return None
 
+    def get_hicache_controller_cls(
+        self, io_backend: str, *, default: type
+    ) -> Optional[type]:
+        # torch_tpu and the TPU DMA backends have no per-layer device streams;
+        # their controllers gate the whole forward on one reload event.
+        if io_backend == "torch_tpu":
+            from sglang_tpu.tpu_cache_controller import TpuHiCacheController
+
+            return TpuHiCacheController
+        if is_tpu_dma_hicache_backend(io_backend):
+            from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
+
+            return TpuDMAHiCacheController
+        return None
+
     def get_hybrid_cache_controller_cls(self, io_backend: str) -> Optional[type]:
         # A TPU DMA backend has no device streams and drives per-pool
         # all-layer DMAs, so it needs its own hybrid controller.
@@ -2151,6 +2249,10 @@ class TpuSRTPlatform(SRTPlatform):
     # ------------------------------------------------------------------
 
     def supports_fp8(self) -> bool:
+        return False
+
+    def uses_gpu_deepseek_dsa_defaults(self) -> bool:
+        # TPU resolves DeepSeek DSA in apply_server_args_defaults.
         return False
 
     def supports_speculative_dp_attention(self, algorithm: str) -> bool:
@@ -2573,3 +2675,13 @@ class TpuSRTPlatform(SRTPlatform):
             np.random.seed(seed)
             torch.manual_seed(seed)
             torch.tpu.manual_seed_all(seed)
+
+    def get_lm_head_row_bucket_fn(self):
+        # Eager TPU ops compile per shape: power-of-two LM-head rows.
+        from sglang_tpu.row_pad import row_bucket
+
+        return row_bucket
+
+
+# Imported for its side effect: registers the TPU server-argument resolution hooks.
+import sglang_tpu.server_args_resolution  # noqa: E402, F401
