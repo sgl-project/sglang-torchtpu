@@ -41,7 +41,6 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     alloc_host_pages_agreed,
     push_manifest,
 )
-from sglang_tpu.disaggregation.decode_dram_offload.stock_diag import log_stock
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +97,6 @@ class DecodeDramVictimReceiver:
             0,
         )
         self._last_log = [0.0]
-        self._last_stock_log = [0.0]
 
     def has_host_landings(self) -> bool:
         return bool(self._landings)
@@ -119,7 +117,6 @@ class DecodeDramVictimReceiver:
         self._admit_agreed_pushes()
         self.finish_agreed_landings()
         log_offload_stats(self.stats, "landing", self._last_log)
-        log_stock(self._cache, self._last_stock_log)
 
     def _admit_agreed_pushes(self) -> None:
         received = {
