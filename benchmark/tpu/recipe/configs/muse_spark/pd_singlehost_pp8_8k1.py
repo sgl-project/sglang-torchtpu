@@ -89,3 +89,14 @@ if PP_KERNEL:
             f"PREFILL_CHUNK={CHUNK}: the PP stage program tiles rows by 1024"
         )
     PREFILL_CONFIG["runtime_env"]["SGLANG_TPU_MUSE_PP_PREFILL"] = "1"
+    # The expert-sorted lhs gather runs on SparseCore under the first w13
+    # segment's gemm; on the TensorCore it adds ~1.3 ms per layer.
+    _env = PREFILL_CONFIG["runtime_env"]
+    _env["LIBTPU_INIT_ARGS"] = " ".join(
+        [
+            flag
+            for flag in _env["LIBTPU_INIT_ARGS"].split()
+            if not flag.startswith("--xla_tpu_offload_gather_to_sparsecore=")
+        ]
+        + ["--xla_tpu_offload_gather_to_sparsecore=true"]
+    )
