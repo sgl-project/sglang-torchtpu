@@ -1406,6 +1406,10 @@ class SchedulerDisaggregationPrefillMixin:
         for req in self.disagg_prefill_transfer_queue:
             if recv_req.matches(req.rid):
                 logger.debug(f"Abort transfer queue request. {req.rid=}")
+                # A client that leaves after its KV arrived (the decode answered)
+                # does not fail the finished transfer; the queue releases it.
+                if req.disagg_kv_sender.poll() == KVPoll.Success:
+                    continue
                 if hasattr(req.disagg_kv_sender, "abort"):
                     req.disagg_kv_sender.abort()
 
