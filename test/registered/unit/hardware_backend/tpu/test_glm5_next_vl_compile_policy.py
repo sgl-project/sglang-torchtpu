@@ -186,7 +186,7 @@ def _make_runner(*, distributed_top_k: bool = False):
             added_vocab_count=0,
         )
         logits_processor = SimpleNamespace(
-            use_tpu_distributed_top_k=True,
+            distributed_top_k_backend=tpu_sampler_module.TpuDistributedTopK(),
             do_tensor_parallel_all_gather=True,
             do_tensor_parallel_all_gather_dp_attn=False,
         )

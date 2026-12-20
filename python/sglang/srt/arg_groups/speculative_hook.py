@@ -1611,6 +1611,58 @@ def _maybe_disable_adaptive(server_args: ServerArgs) -> None:
             "_maybe_disable_adaptive",
             speculative_adaptive=False,
         )
+        _resolve_static_fallback_for_disabled_adaptive(server_args)
+
+
+def _resolve_static_fallback_for_disabled_adaptive(
+    server_args: ServerArgs,
+) -> None:
+    """Fill omitted static chain params after disabling adaptive spec.
+
+    ``--speculative-adaptive`` permits partial flags (for example only
+    ``--speculative-eagle-topk 1`` or only ``--speculative-num-steps``)
+    because ``_init_adaptive_speculative_params`` would fill the remaining
+    topk=1 chain fields. Once adaptive is turned off, ``_handle_eagle_family``
+    would otherwise assert that topk and draft tokens are unset when steps
+    are unset, leave topk as None when only steps are set, or pick a topk>1
+    tree default on architectures such as Llama.
+    """
+    cfg = resolving_view(server_args)
+    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+        return
+    if cfg.speculative_eagle_topk not in (None, 1):
+        return
+
+    updates: dict[str, int] = {}
+    if cfg.speculative_eagle_topk is None:
+        updates["speculative_eagle_topk"] = 1
+
+    steps = cfg.speculative_num_steps
+    if steps is None or steps == 0:
+        from sglang.srt.speculative.adaptive_spec_params import (
+            resolve_candidate_steps_from_config,
+        )
+
+        candidate_steps = resolve_candidate_steps_from_config(
+            cfg_path=cfg.speculative_adaptive_config,
+        )
+        mid = candidate_steps[len(candidate_steps) // 2]
+        if mid > 0:
+            steps = mid
+        else:
+            positive = [s for s in candidate_steps if s > 0]
+            steps = positive[0] if positive else 3
+        updates["speculative_num_steps"] = steps
+
+    if cfg.speculative_num_draft_tokens is None:
+        updates["speculative_num_draft_tokens"] = steps + 1
+
+    if updates:
+        declare_resolution(
+            server_args,
+            "_maybe_disable_adaptive",
+            **updates,
+        )
 
 
 def _init_adaptive_speculative_params(server_args: ServerArgs) -> None:

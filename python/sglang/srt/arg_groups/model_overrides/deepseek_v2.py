@@ -3,6 +3,7 @@
 import logging
 from typing import Any, Dict
 
+from sglang.srt import platforms
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
     context_parallel_attn_dp_size,
@@ -116,12 +117,13 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
         if is_attention_backend_not_set(cfg):
             overrides["attention_backend"] = "dsa"
             logger.info("Use dsa attention backend for DeepSeek with DSA.")
-        # TPU keeps the operator's page size; none of the GPU defaults below apply.
+        # Platforms that resolve DSA in their own platform hook opt out via
+        # uses_gpu_deepseek_dsa_defaults().
         if (
             not get_platform().is_npu
             and not get_platform().is_xpu
-            and not get_platform().is_tpu
-        ):  # CUDA or ROCm GPU
+            and platforms.current_platform.uses_gpu_deepseek_dsa_defaults()
+        ):
             if cfg.enable_prefill_cp:
                 logger.warning(
                     "Context parallel feature is still under experiment. It has only been verified on Hopper platform."

@@ -606,8 +606,8 @@ _registered = False
 
 
 def register() -> None:
-    # Two entry points name this function (tpu_hooks in sglang, tpu_oot_hooks in
-    # sglang-tpu); with SGLANG_PLATFORM unset both run in the same process.
+    # One entry point (tpu_oot_hooks) serves both TPU identities; the guard keeps a
+    # repeated call in one process a no-op.
     global _registered
     if _registered:
         return

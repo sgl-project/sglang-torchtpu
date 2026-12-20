@@ -850,10 +850,12 @@ class TestDraftPrecompileOrdering(CustomTestCase):
     def test_precompile_runs_after_draft_init_cuda_graphs(self):
         import contextlib
 
-        from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
+        from sglang_tpu.eagle_worker_tpu import (
+            TpuEagleDraftWorker,
+        )
 
         events = []
-        worker = object.__new__(EagleDraftWorker)
+        worker = object.__new__(TpuEagleDraftWorker)
         worker.speculative_num_steps = 3
         from sglang.srt.runtime_context import get_flags
 
@@ -899,10 +901,6 @@ class TestDraftPrecompileOrdering(CustomTestCase):
             patch(
                 "sglang.srt.speculative.eagle_worker_v2.check_cuda_graph_backend",
                 return_value=False,
-            ),
-            patch(
-                "sglang.srt.speculative.eagle_worker_v2._is_tpu",
-                True,
             ),
             patch(
                 "sglang.srt.speculative.eagle_worker_v2.draft_pp_context",

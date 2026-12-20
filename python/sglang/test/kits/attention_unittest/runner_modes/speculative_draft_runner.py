@@ -182,6 +182,10 @@ class _EagleDraftWorkerHarness:
         self.draft_runtime = STOCK_EAGLE_DRAFT_RUNTIME
         self.model_runner.forward = model_forward
         self.draft_forward = MethodType(EagleDraftWorker.draft_forward, self)
+        # draft_forward routes each step's cache locations through this hook.
+        self._prepare_step_cache_loc = MethodType(
+            EagleDraftWorker._prepare_step_cache_loc, self
+        )
         self._build_verify_draft_probs = MethodType(
             EagleDraftWorker._build_verify_draft_probs, self
         )

@@ -24,7 +24,7 @@ class TestFusedMoeRsOp(CustomTestCase):
     def test_native_execution_preserves_mesh_assignment_and_local_shapes(self):
         from torch_tpu._internal.pallas import pallas
 
-        from sglang.test.cpu_test_utils import get_cpu_export_mesh
+        from sglang_tpu.testing.cpu_export import get_cpu_export_mesh
 
         device_ids = (8, 9, 12, 13, 14, 15, 10, 11, 0, 1, 4, 5, 6, 7, 2, 3)
         mesh = get_cpu_export_mesh(("data", "model"), (1, 16), device_ids)
