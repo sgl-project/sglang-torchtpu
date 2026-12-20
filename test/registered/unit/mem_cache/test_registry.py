@@ -197,9 +197,7 @@ class TestPlatformHiCacheRadixCache(CustomTestCase):
 
     def test_flexkv_is_chosen_first(self):
         ctx = _make_ctx(self, enable_hierarchical_cache=True)
-        enter_override(
-            self, get_context().override_server_args(enable_flexkv=True)
-        )
+        enter_override(self, get_context().override_server_args(enable_flexkv=True))
         fake_flexkv = MagicMock()
         with (
             self._platform(MagicMock()) as platform,
