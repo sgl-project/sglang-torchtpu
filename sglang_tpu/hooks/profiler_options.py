@@ -112,7 +112,7 @@ def start_tpu_profile_with_options(
             return upstream(self, stage=stage)
         except (ValueError, RuntimeError) as e:
             logger.error("Failed to start TPU profiler: %s", e)
-            self.tpu_profiler = None
+            self.vendor_profilers = []
             self.profile_in_progress = False
             self.profiler_start_forward_ct = None
             self.profiler_target_forward_ct = None

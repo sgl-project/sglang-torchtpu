@@ -89,7 +89,7 @@ class SchedulerProfilerManager:
         self.rpd_profiler = None
 
         # From current_platform.get_vendor_profiler
-        self.vendor_profiler = None
+        self.vendor_profilers: List[Any] = []
 
     def _init_profile(
         self,
@@ -215,15 +215,36 @@ class SchedulerProfilerManager:
             activity_map[a] for a in activities if a in activity_map
         ]
 
-        if "TPU" in activities:
-            # The platform's own profiler, run in place of torch.profiler.
-            self.vendor_profiler = current_platform.get_vendor_profiler(
-                "TPU", self._vendor_profile_context(stage, activities)
-            )
-            if self.vendor_profiler is not None:
-                self.vendor_profiler.start()
+        # Resolve platform vendor profilers for requested activities while
+        # preserving the existing in-tree paths ("RPD", "MEM", "CUDA_PROFILER").
+        vendor_profilers = []
+        vendor_context = None
+        for activity in dict.fromkeys(activities):
+            if activity in ("RPD", "MEM", "CUDA_PROFILER"):
+                continue
+            if vendor_context is None:
+                vendor_context = self._vendor_profile_context(stage, activities)
+            profiler = current_platform.get_vendor_profiler(activity, vendor_context)
+            if profiler is not None:
+                vendor_profilers.append(profiler)
+
+        replaces_torch = any(
+            getattr(p, "replaces_torch_profiler", False) for p in vendor_profilers
+        )
+        started_vendors = []
+        try:
+            for profiler in vendor_profilers:
+                profiler.start()
+                started_vendors.append(profiler)
+        except BaseException:
+            self._rollback_vendor_profilers(started_vendors)
+            raise
+
+        if started_vendors:
+            self.vendor_profilers = started_vendors
             self.profile_in_progress = True
-        elif "RPD" in activities:  # for ROCM
+
+        if "RPD" in activities:  # for ROCM
             from rpdTracerControl import rpdTracerControl
 
             rpdTracerControl.skipCreate()
@@ -255,7 +276,7 @@ class SchedulerProfilerManager:
             self.rpd_profiler.start()
             self.rpd_profiler.rangePush("", "rpd profile range", "")
             self.profile_in_progress = True
-        elif torchprof_activities:
+        elif not replaces_torch and torchprof_activities:
             self.torch_profiler = torch.profiler.profile(
                 activities=torchprof_activities,
                 with_stack=with_stack if with_stack is not None else True,
@@ -287,6 +308,10 @@ class SchedulerProfilerManager:
                 self.torch_profiler.start()
             except RuntimeError as e:
                 self.torch_profiler = None
+                if self.vendor_profilers:
+                    self._rollback_vendor_profilers(self.vendor_profilers)
+                    self.vendor_profilers = []
+                    self.profile_in_progress = False
                 return ProfileReqOutput(success=False, message=str(e))
             self.profile_in_progress = True
 
@@ -304,6 +329,17 @@ class SchedulerProfilerManager:
         self._apply_detailed_annotations(self.detailed_annotations)
         return ProfileReqOutput(success=True, message="Succeeded")
 
+    @staticmethod
+    def _rollback_vendor_profilers(profilers: List[Any]) -> None:
+        for profiler in reversed(profilers):
+            try:
+                profiler.stop(export=False)
+            except Exception:
+                logger.warning(
+                    "Failed to roll back vendor profiler after start failure.",
+                    exc_info=True,
+                )
+
     def _vendor_profile_context(
         self, stage: Optional[ForwardMode], activities: List[str]
     ) -> VendorProfileContext:
@@ -317,10 +353,11 @@ class SchedulerProfilerManager:
         parts.extend(self._rank_parts())
         device = get_device()
         return VendorProfileContext(
-            output_dir=str(self.torch_profiler_output_dir / "-".join(parts)),
+            output_dir=str(self.torch_profiler_output_dir),
             cpu_group=self.dp_tp_cpu_group,
             tp_rank=get_parallel().tp_rank,
             first_rank_in_node=device.gpu_id == device.base_gpu_id,
+            capture_stem="-".join(parts),
             activities=tuple(activities),
         )
 
@@ -420,11 +457,12 @@ class SchedulerProfilerManager:
             self.rpd_profiler = None
             self.rpd_profile_path = None
 
-        if self.vendor_profiler is not None:
+        if self.vendor_profilers:
             if stage is not None:
                 current_platform.synchronize()
-            self.vendor_profiler.stop(export=True)
-            self.vendor_profiler = None
+            profilers, self.vendor_profilers = self.vendor_profilers, []
+            for profiler in reversed(profilers):
+                profiler.stop(export=True)
 
         if self.profiler_activities is not None and "MEM" in self.profiler_activities:
             memory_profile_path = os.path.join(

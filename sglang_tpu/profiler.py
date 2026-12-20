@@ -243,9 +243,13 @@ class TpuXprofProfiler:
     replaces_torch_profiler = True
 
     def __init__(self, context) -> None:
-        self._output_dir = Path(context.output_dir)
+        stem = getattr(context, "capture_stem", "") or f"profile-TP-{context.tp_rank}"
+        self._output_dir = Path(context.output_dir) / stem
         # "TPU" -> TPU-only. "TPU"+"CPU" -> CPU and TPU.
-        self._with_cpu = "CPU" in context.activities
+        # If an upstream four-field VendorProfileContext omits ``activities``,
+        # default to including host CPU rather than silently dropping it.
+        activities = getattr(context, "activities", None)
+        self._with_cpu = True if activities is None else ("CPU" in activities)
         self._trace: Optional[_TpuTrace] = None
 
     def start(self) -> None:
@@ -256,8 +260,10 @@ class TpuXprofProfiler:
     def stop(self, *, export: bool) -> None:
         # xprof writes the trace as it stops; there is nothing to skip.
         del export
-        stop_tpu_profile(self._trace)
-        self._trace = None
+        if self._trace is None:
+            return
+        trace, self._trace = self._trace, None
+        stop_tpu_profile(trace)
 
 
 class _TpuTrace(msgspec.Struct, frozen=True):
