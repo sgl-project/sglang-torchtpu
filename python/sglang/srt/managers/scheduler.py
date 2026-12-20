@@ -567,6 +567,7 @@ class Scheduler(
         self.watchdog_heartbeats: int = 0
         # Prefill tokens processed so far; used as the aging axis for the HRRN scheduling policy. Reqs snapshot this at waiting_queue entry.
         self.processed_tokens_counter: int = 0
+        self.arrival_seq_counter: int = 0
         self.cur_batch_for_debug: Optional[ScheduleBatch] = None
         self.init_soft_watchdog()
 
@@ -4080,6 +4081,11 @@ class Scheduler(
         self.invariant_checker.expect_output(req)
         if not self._set_or_validate_priority(req):
             return
+        if req.arrival_seq is None:
+            # A request queued again (retracted, resumed) keeps its place in the
+            # arrival order.
+            req.arrival_seq = self.arrival_seq_counter
+            self.arrival_seq_counter += 1
         if is_retracted:
             req.storage_prefetch_retry_attempts = 0
             req.storage_prefetch_last_match_len = None

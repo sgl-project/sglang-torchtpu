@@ -225,11 +225,25 @@ class CacheAgnosticPolicy(Enum):
 def longest_prompt_key(req: Req) -> tuple:
     """Rank of a request under longest prompt first; a stable sort keeps arrival order among equals.
 
-    The rank reads only the request, so every rank of a TP group orders a
-    shared queue the same. Health probes stay ahead: the policy must not hold
-    back a liveness check.
+    A prompt runs ahead of an earlier arrival only if it is longer by more than
+    `lpf_yield_tokens_per_arrival` tokens for each request that arrived in
+    between. A prompt of n tokens is therefore passed only by requests among
+    the next (longest prompt - n) / yield arrivals: its wait is bounded, where
+    strict longest prompt first (yield 0) holds it back for as long as longer
+    prompts keep arriving.
+
+    The rank reads only the request and its place in the arrival order, which
+    is the same on every rank of a TP group, so they order a shared queue the
+    same; it reads no clock and no cache state. A request that never passed
+    the scheduler's intake counts as the first arrival. Health probes stay
+    ahead: the policy must not hold back a liveness check.
     """
-    return (not is_health_check_request(req.rid), -len(req.origin_input_ids))
+    arrival_seq = getattr(req, "arrival_seq", None) or 0
+    handicap = arrival_seq * get_schedule().lpf_yield_tokens_per_arrival
+    return (
+        not is_health_check_request(req.rid),
+        handicap - len(req.origin_input_ids),
+    )
 
 
 def decode_admission_key() -> Optional[Callable[[Req], tuple]]:

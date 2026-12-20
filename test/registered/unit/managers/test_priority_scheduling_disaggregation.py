@@ -119,6 +119,34 @@ class TestDisaggregationPriorityQueueing(unittest.TestCase):
         scheduler.disagg_prefill_bootstrap_queue.add.assert_called_once_with(req, 8)
         req.time_stats.set_prefill_bootstrap_queue_entry_time.assert_called_once()
 
+    def test_arrival_order_is_stamped_once_and_kept_when_queued_again(self):
+        """Longest prompt first bounds overtaking by a request's place in the
+        arrival order: every engine role stamps it at intake, and a request
+        that is retracted and queued again must not lose its place."""
+        for mode in (
+            DisaggregationMode.NULL,
+            DisaggregationMode.PREFILL,
+            DisaggregationMode.DECODE,
+        ):
+            with self.subTest(mode=mode):
+                scheduler = self._new_scheduler(mode)
+                scheduler.arrival_seq_counter = 0
+                scheduler.uocr_runtime = None
+                first, second = self._new_req(), self._new_req()
+                first.rid, second.rid = "first", "second"
+                first.arrival_seq = second.arrival_seq = None
+
+                scheduler._add_request_to_queue(first)
+                scheduler._add_request_to_queue(second)
+                self.assertEqual((first.arrival_seq, second.arrival_seq), (0, 1))
+
+                if mode == DisaggregationMode.NULL:
+                    # Its waiting list refuses a request it already holds.
+                    continue
+                scheduler._add_request_to_queue(first, is_retracted=True)
+                self.assertEqual(first.arrival_seq, 0)
+                self.assertEqual(scheduler.arrival_seq_counter, 2)
+
     def test_decode_mode_assigns_default_priority_before_prealloc_queue(self):
         scheduler = self._new_scheduler(DisaggregationMode.DECODE)
         req = self._new_req(priority=None)

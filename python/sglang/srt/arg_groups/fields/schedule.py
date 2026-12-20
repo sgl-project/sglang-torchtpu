@@ -119,6 +119,10 @@ class Schedule(msgspec.Struct):
         float,
         "With --schedule-policy shortest-prefill-first, each prefill token processed while a request waits lowers its rank by this many tokens, bounding its wait to about its uncached length divided by the factor, in processed tokens. 0 disables aging.",
     ] = 0.0
+    lpf_yield_tokens_per_arrival: A[
+        int,
+        "With --schedule-policy lpf, a prompt runs ahead of an earlier arrival only if it is longer by more than this many tokens for each request that arrived in between, so a short prompt is passed by a bounded number of later arrivals. 0 is strict longest prompt first, which can hold a short prompt back for as long as longer ones keep arriving.",
+    ] = 4096
     enable_priority_scheduling: A[
         bool,
         "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default.",

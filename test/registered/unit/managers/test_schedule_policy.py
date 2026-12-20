@@ -1,3 +1,4 @@
+import time
 import unittest
 from array import array
 from unittest.mock import patch
@@ -495,7 +496,80 @@ class TestSchedulePolicyLongestPromptFirst(CustomTestCase):
         req = _make_req("r", "", list(range(7)))
         req.num_matched_prefix_tokens = 5
         req.prefix_len = 5
-        self.assertEqual(longest_prompt_key(req), (True, -7))
+        with get_context().override_server_args(schedule_policy="lpf"):
+            self.assertEqual(longest_prompt_key(req), (True, -7))
+
+    def test_short_prompt_is_passed_by_a_bounded_number_of_later_arrivals(self):
+        """A prompt runs ahead of an earlier arrival only if it is longer by more
+        than the yield for each request that arrived in between."""
+        policy = self.make_policy()
+        short = _make_req("short", "", [1])
+        short.arrival_seq = 0
+        later = []
+        for seq, tokens in ((1, 9), (2, 9), (3, 9), (4, 9)):
+            req = _make_req(f"long-{seq}", "", list(range(tokens)))
+            req.arrival_seq = seq
+            later.append(req)
+        with get_context().override_server_args(
+            schedule_policy="lpf", lpf_yield_tokens_per_arrival=4
+        ):
+            ordered = policy.calc_priority([short] + later)
+        # 8 tokens longer: ahead of the short prompt one arrival later (4 < 8), level
+        # with it two arrivals later (the earlier arrival keeps its place), behind after.
+        self.assertEqual(
+            [r.rid for r in ordered], ["long-1", "short", "long-2", "long-3", "long-4"]
+        )
+
+    def test_a_stream_of_longer_prompts_cannot_hold_a_short_one_back(self):
+        """One slot, and a longer prompt arrives before every admission: strict
+        longest prompt first never admits the short prompt, the yield admits it
+        after (longest - shortest) / yield arrivals."""
+        for yield_tokens, admitted_after in ((0, None), (16, 6), (64, 1)):
+            with self.subTest(yield_tokens=yield_tokens):
+                policy = self.make_policy()
+                short = _make_req("short", "", [1])
+                short.arrival_seq = 0
+                waiting = [short]
+                admitted = []
+                with get_context().override_server_args(
+                    schedule_policy="lpf", lpf_yield_tokens_per_arrival=yield_tokens
+                ):
+                    for seq in range(1, 41):
+                        req = _make_req(f"long-{seq}", "", list(range(101)))
+                        req.arrival_seq = seq
+                        waiting.append(req)
+                        waiting = policy.calc_priority(waiting)
+                        admitted.append(waiting.pop(0).rid)
+                if admitted_after is None:
+                    self.assertNotIn("short", admitted)
+                else:
+                    self.assertEqual(admitted.index("short"), admitted_after)
+
+    def test_zero_yield_is_strict_longest_prompt_first(self):
+        policy = self.make_policy()
+        waiting = []
+        for seq, tokens in enumerate((1, 3, 10, 3)):
+            req = _make_req(f"r{seq}", "", list(range(tokens)))
+            req.arrival_seq = seq * 1000
+            waiting.append(req)
+        with get_context().override_server_args(
+            schedule_policy="lpf", lpf_yield_tokens_per_arrival=0
+        ):
+            ordered = policy.calc_priority(waiting)
+        self.assertEqual([r.rid for r in ordered], ["r2", "r1", "r3", "r0"])
+
+    def test_rank_is_the_same_whenever_it_is_read(self):
+        """Ranks of a TP group sort at different moments: the key must not change
+        between two reads, so it holds no clock."""
+        req = _make_req("r", "", list(range(7)))
+        req.arrival_seq = 3
+        with get_context().override_server_args(
+            schedule_policy="lpf", lpf_yield_tokens_per_arrival=5
+        ):
+            first = longest_prompt_key(req)
+            time.sleep(0.01)
+            self.assertEqual(longest_prompt_key(req), first)
+        self.assertEqual(first, (True, 3 * 5 - 7))
 
     def test_decode_admission_follows_the_configured_policy(self):
         for schedule_policy, expected in [
