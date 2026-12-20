@@ -13,9 +13,11 @@ How: with SGLANG_DRAM_OFFLOAD_STOCK_DIAG=1 (read on the first call) each role
      role also prints "[dram-offload] pages ..." lines: a fixed one in 128
      sample of its pages, each as a hash of the token path up to the page's
      end, a letter for where it is held (d device only, h host only, b both)
-     and a character for how long ago its node was last used (see _age). The
-     same page has the same hash on a prefill and on a decode: the samples of
-     two engines at the same minute intersect in the pages both hold.
+     and a character for its node's place in this tree's order of last use
+     (see _rank; the tree stamps nodes with a counter, not a clock, so an age
+     in seconds does not exist). The same page has the same hash on a prefill
+     and on a decode: the samples of two engines at the same minute intersect
+     in the pages both hold.
      The stock line also carries, summed since start, the seconds that the
      offload's transfers were in flight ("*_s": transfers times seconds), so
      the mean time of one is the growth of that sum over the growth of the
@@ -32,6 +34,7 @@ import logging
 import os
 import time
 from array import array
+from bisect import bisect_left
 from typing import Any, Dict, List, Mapping, Optional
 
 logger = logging.getLogger(__name__)
@@ -44,8 +47,9 @@ _LETTER = {"device_only": "d", "host_only": "h", "both": "b", "neither": "n"}
 _PAGES_EVERY = 5
 _PAGE_SAMPLE = 128
 _PAGES_PER_LINE = 100
-# Upper bounds, in seconds, of the age characters "0".."3"; older is "4".
-_AGE_BOUNDS_S = (60, 300, 900, 2700)
+# The order of last use is cut into this many classes of equal token count:
+# "0" the most recently used tenth, "9" the tenth an eviction takes first.
+_RANK_CLASSES = 10
 
 
 class _State:
@@ -73,20 +77,42 @@ def _kind(node: Any) -> str:
     return "host_only" if on_host else "neither"
 
 
-def _age(node: Any, now: Optional[float]) -> str:
-    """How long ago ``node`` was last used: "0" under a minute, "1" under 5,
-    "2" under 15, "3" under 45, "4" longer; "v" for a node marked as the next
-    victim (a stamp below every clock reading); "-" when unknown."""
+def recency_bounds(root: Any) -> List[float]:
+    """The stamps that cut the tree's tokens, in order of last use, into
+    _RANK_CLASSES equal parts, oldest first; nodes marked as the next victim
+    (stamps below zero) and nodes without a stamp are left out."""
+    stamped = []
+    stack = list(root.children.values())
+    while stack:
+        node = stack.pop()
+        stack.extend(node.children.values())
+        stamp = getattr(node, "last_access_time", None)
+        if stamp is not None and stamp >= 0:
+            stamped.append((stamp, len(node.key.token_ids)))
+    stamped.sort()
+    total = sum(tokens for _, tokens in stamped)
+    bounds: List[float] = []
+    seen = 0
+    for stamp, tokens in stamped:
+        seen += tokens
+        while len(bounds) < _RANK_CLASSES - 1 and seen * _RANK_CLASSES >= total * (
+            len(bounds) + 1
+        ):
+            bounds.append(stamp)
+    return bounds
+
+
+def _rank(node: Any, bounds: Optional[List[float]]) -> str:
+    """Where ``node`` stands in its tree's order of last use: "0" among the
+    most recently used tenth of the tokens, "9" among the tenth an eviction
+    takes first; "v" for a node marked as the next victim (a stamp below
+    zero); "-" when unknown."""
     stamp = getattr(node, "last_access_time", None)
-    if now is None or stamp is None:
+    if bounds is None or stamp is None:
         return "-"
     if stamp < 0:
         return "v"
-    age = now - stamp
-    for char, bound in enumerate(_AGE_BOUNDS_S):
-        if age < bound:
-            return str(char)
-    return str(len(_AGE_BOUNDS_S))
+    return str(_RANK_CLASSES - 1 - bisect_left(bounds, stamp))
 
 
 def tree_stock(
@@ -113,13 +139,13 @@ def tree_stock(
 
 
 def page_sample(
-    root: Any, page_size: int, one_in: int, now: Optional[float] = None
+    root: Any, page_size: int, one_in: int, bounds: Optional[List[float]] = None
 ) -> List[str]:
     """One page in ``one_in`` of the tree under ``root``, chosen by its hash:
     eight hex digits of the hash of the token path up to the page's end, a
-    letter for where the page's node is held, and its node's age character at
-    ``now`` (a time.monotonic() reading). The hash does not depend on where
-    the path is split into nodes."""
+    letter for where the page's node is held, and its node's rank character
+    against ``bounds`` (from recency_bounds). The hash does not depend on
+    where the path is split into nodes."""
     sample = []
     stack = [
         (child, hashlib.blake2b(digest_size=8), 0) for child in root.children.values()
@@ -129,7 +155,7 @@ def page_sample(
         tokens = node.key.token_ids
         if not isinstance(tokens, array):
             tokens = array("q", tokens)
-        suffix = _LETTER[_kind(node)] + _age(node, now)
+        suffix = _LETTER[_kind(node)] + _rank(node, bounds)
         start, count = 0, len(tokens)
         while start < count:
             step = min(count - start, page_size - pos % page_size)
@@ -216,11 +242,13 @@ def log_stock(
     if minute % _PAGES_EVERY:
         return
     started = time.monotonic()
-    sample = page_sample(root, int(cache.tree_core.page_size), _PAGE_SAMPLE, started)
+    sample = page_sample(
+        root, int(cache.tree_core.page_size), _PAGE_SAMPLE, recency_bounds(root)
+    )
     walk_ms = int((time.monotonic() - started) * 1000)
     for at in range(0, max(len(sample), 1), _PAGES_PER_LINE):
         logger.info(
-            "[dram-offload] pages minute=%d one_in=%d walk_ms=%d %s",
+            "[dram-offload] pages minute=%d one_in=%d walk_ms=%d rank=tenths %s",
             minute,
             _PAGE_SAMPLE,
             walk_ms,

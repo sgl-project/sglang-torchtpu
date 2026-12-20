@@ -209,21 +209,42 @@ class TestPageSample(CustomTestCase):
             diag.page_sample(whole, 16, 1), diag.page_sample(ragged, 16, 1)
         )
 
-    def test_a_page_carries_how_long_ago_its_node_was_used(self):
-        now = 10_000.0
-        ages = (30, 200, 800, 2000, 5000)
+    def test_a_page_carries_its_nodes_rank_in_the_order_of_last_use(self):
+        # Ten nodes of one page each, stamped by a counter (any spacing), and
+        # one marked as the next victim: the oldest is "9", the newest "0".
+        stamps = (3.0, 4.0, 10.0, 11.0, 12.0, 500.0, 501.0, 502.0, 9000.0, 9001.0)
         root = _root(
             *(
-                _node([i] * 16, device=False, host=True, used_at=now - age)
-                for i, age in enumerate(ages)
+                _node([i] * 16, device=False, host=True, used_at=stamp)
+                for i, stamp in enumerate(stamps)
             ),
-            _node([9] * 16, device=False, host=True, used_at=-1.0e15),
+            _node([99] * 16, device=False, host=True, used_at=-1.0e15),
         )
-        pages = diag.page_sample(root, 16, 1, now)
+        bounds = diag.recency_bounds(root)
+        self.assertEqual(bounds, list(stamps[:9]))
+        pages = diag.page_sample(root, 16, 1, bounds)
         self.assertEqual(
             sorted(page[-2:] for page in pages),
-            ["h0", "h1", "h2", "h3", "h4", "hv"],
+            ["h" + str(i) for i in range(10)] + ["hv"],
         )
+
+    def test_the_rank_is_by_tokens_not_by_nodes(self):
+        # The oldest node holds 80 of 100 tokens: it fills the eight oldest
+        # tenths, so its pages are "9" and the two young nodes are "1" and "0".
+        root = _root(
+            _node([1] * 80, device=False, host=True, used_at=1.0),
+            _node([2] * 10, device=False, host=True, used_at=2.0),
+            _node([3] * 10, device=False, host=True, used_at=3.0),
+        )
+        bounds = diag.recency_bounds(root)
+        self.assertEqual(bounds, [1.0] * 8 + [2.0])
+        pages = diag.page_sample(root, 10, 1, bounds)
+        self.assertEqual(sorted(page[-1] for page in pages), ["0", "1"] + ["9"] * 8)
+
+    def test_a_tree_without_stamps_has_no_bounds_and_unknown_ranks(self):
+        root = _root(_node(16, device=True, host=False))
+        self.assertEqual(diag.recency_bounds(root), [])
+        self.assertEqual([p[-1] for p in diag.page_sample(root, 16, 1)], ["-"])
 
 
 class TestProcessMemory(CustomTestCase):
@@ -311,7 +332,8 @@ class TestLogDiag(CustomTestCase):
                     self._log()
         self.assertEqual(len(logs.output), 2)
         pages = logs.output[1].split("[dram-offload] pages minute=1000 one_in=1 ")[1]
-        self.assertEqual([page[-2] for page in pages.split()[1:]], ["b"] * 4)
+        self.assertEqual(pages.split()[1], "rank=tenths")
+        self.assertEqual([page[-2] for page in pages.split()[2:]], ["b"] * 4)
 
     def test_the_time_transfers_are_in_flight_is_summed_between_calls(self):
         extension = SimpleNamespace(
