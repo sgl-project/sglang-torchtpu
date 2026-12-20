@@ -614,7 +614,7 @@ class TestMuseW9DecRpaW142(unittest.TestCase):
         self.assertFalse(kw_128_sh["pg_ful_in_hbm"])
         kw_256_pg, _ = _run_case(8, 256, 64, 514, compile_aot=False)
         self.assertTrue(kw_256_pg["pg_ful_in_hbm"])
-        kw_16_pg, _ = _run_case(16, 128, 64, 514, compile_aot=False)
+        kw_16_pg, _ = _run_case(16, 128, 64, 544, compile_aot=False)  # >260 KiB TP=16 HBM guard (w154 enables <=260 KiB)
         self.assertTrue(kw_16_pg["pg_ful_in_hbm"])
         print(f"W142_AOT_PG_HOIST B=128 imem={im_128:.1f}KB", flush=True)
 

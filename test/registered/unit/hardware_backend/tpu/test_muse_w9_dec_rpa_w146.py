@@ -305,7 +305,7 @@ class TestMuseW9DecRpaW146(unittest.TestCase):
             (8, 256, 514, 0, True, False, None),
             (8, 384, 192, 0, True, False, None),
             (8, 512, 256, 0, True, False, None),
-            (16, 256, 128, 0, True, False, None),
+            (16, 256, 256, 0, True, False, None),  # >200 KiB TP=16 HBM guard (w154 enables <=200 KiB)
         )
         for tp, bw, pf, sg, want_hbm, comp, cap_kb in cases:
             kw, im_kb = _run_case(tp, bw, pf, sh_grp=sg, compile_aot=comp)

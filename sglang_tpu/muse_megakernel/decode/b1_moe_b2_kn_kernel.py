@@ -4706,11 +4706,29 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         and (max_num_seqs * pps_ful * 4 <= 260 * 1024)
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
     )
+    _bd4_keep_pg_smem_w154 = (
+        world_size == 16
+        and kv_pack_bd4
+        and (
+            (
+                rows == 128
+                and (max_num_seqs * pps_ful * 4 <= 260 * 1024)
+                and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"])) * 4 <= 295 * 1024)
+            )
+            or (rows in (256, 384) and (max_num_seqs * pps_ful * 4 <= 200 * 1024))
+        )
+        and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
+    )
     _d2_b128_keep_pg_smem = bool(
-        world_size == 8
-        and kv_pack_dense2
-        and (not plan_ful["has_quest"])
-        and (_d2_keep_pg_smem_w142 or _d2_keep_pg_smem_w146)
+        (not plan_ful["has_quest"])
+        and (
+            (
+                world_size == 8
+                and kv_pack_dense2
+                and (_d2_keep_pg_smem_w142 or _d2_keep_pg_smem_w146)
+            )
+            or _bd4_keep_pg_smem_w154
+        )
     )
     if cand_pg_hbm_ful and (not _d2_b128_keep_pg_smem):
         pg_ful_stride = int(
@@ -5002,7 +5020,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and kv_pack_bd4
             and (
                 (rows == 256 and pps_ful >= 100)
-                or (rows == 384 and pps_ful >= 400)
+                or (
+                    rows == 384
+                    and (
+                        pps_ful >= 400
+                        or (pps_ful >= 100 and bool(getattr(st["config"], "lhs_fp8", False)))
+                    )
+                )
                 or (rows == 512 and 100 <= pps_ful < 400)
             )
             and _cf_121.chunk_sz in (8192, 16384)
@@ -5542,6 +5566,45 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     pg_swa_input_hbm = pg_swa_stride > 0
     pg_swa_in_hbm = (pg_swa_stride > 0) and (not use_swa_compact)
     pg_ful_in_hbm = pg_ful_stride > 0
+    # Wave-154 (dec-rpa-w154, STRICT 0-ULP): TP=16 BD4 shared16 (256K+ shfp8/shfp8pv,
+    # B in (64, 128, 256, 384)): promote c=16384 sub=0 num_slots=2 -> 3 (-15.17%..-15.45%
+    # across K=62, +3.0..+8.0KB IMEM, 0-ULP), preserving explicit slot/chunk opt-outs.
+    if (
+        world_size == 16
+        and kv_pack_bd4
+        and sh_grp_ful == 16
+        and rows in (64, 128, 256, 384)
+        and ("batchfull" in _ful_toks_121)
+        and (not plan_ful["has_quest"])
+        and (not _has_slot_override(rpa_mode_str_ful))
+        and not (_ful_toks_121 & {"c2048", "c8192", "c8k", "shc4096"})
+        and (bool(plan_ful["cfg"].shared_fp8_qkpv) or bool(plan_ful["cfg"].shared_fp8_pv_only))
+        and plan_ful["cfg"].chunk_sz == 16384
+        and plan_ful["cfg"].num_slots == 2
+    ):
+        _cf_154 = plan_ful["cfg"]
+        _s2_154 = list(plan_ful["scope2_shapes"])
+        _bkv_154 = _s2_154[2]
+        _pg_smem_154 = 0 if pg_ful_in_hbm else max_num_seqs * pps_ful
+        _smem_154 = int(plan_ful["smem_words"]) + 1
+        if (
+            (_pg_smem_154 + _smem_154) * 4 <= 960 * 1024
+            and len(_bkv_154.shape) == 6
+            and int(_bkv_154.shape[0]) == 2
+        ):
+            _sc_154 = plan_ful["short_cfg"]
+            _s2_154[2] = pltpu.VMEM((3, *_bkv_154.shape[1:]), _bkv_154.dtype)
+            plan_ful = dict(
+                plan_ful,
+                cfg=dataclasses.replace(_cf_154, num_slots=3),
+                short_cfg=(
+                    dataclasses.replace(_sc_154, num_slots=3)
+                    if _sc_154 is not None
+                    else None
+                ),
+                smem_words=_smem_154,
+                scope2_shapes=tuple(_s2_154),
+            )
     # Wave-126 (mk-decode-w126, STRICT 0-ULP): TP=8 D2 B in (384, 512) non-shared SWA swabatch g=8,s=3
     # (15.0 MiB split SWA -> existing hoist_split_b2): wins 8K..256K across W4A8/BF16 (-322..-453us B=512,
     # -627..-880us B=384; preserves shared pbf16, 1K/8K B=384, and explicit nobatch8/batch4/slot opt-outs).
