@@ -754,6 +754,9 @@ class TpuDMAHostKVPool(HostKVCache):
                 "host page, without grouped pages or packed draft pools."
             )
 
+    def host_page_format(self) -> str:
+        return self._storage_transfer().host_page_format()
+
     def get_data_page(self, index, flat: bool = True):
         transfer = self._storage_transfer()
         return transfer.get_host_page(self._storage_page_id(index))

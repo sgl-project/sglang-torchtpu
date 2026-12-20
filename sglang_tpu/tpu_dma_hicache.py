@@ -77,6 +77,10 @@ class TpuDMAHostPageAccess(Protocol):
     Values are CPU uint8 tensors containing every byte, including KV scales.
     """
 
+    def host_page_format(self) -> str:
+        """Stable identity of the physical page encoding, including packing."""
+        ...
+
     def get_host_page(self, page: int) -> Any: ...
 
     def empty_host_page(self) -> Any: ...

@@ -610,8 +610,9 @@ class HiCacheStorage(ABC):
                 return i
         return len(keys)
 
-    def clear(self) -> None:
-        pass
+    def clear(self) -> bool | None:
+        """Return False for failure or unsupported clearing. Legacy backends return None on success."""
+        return None
 
     def get_stats(self):
         return None
@@ -853,7 +854,7 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
             return 0
         return self._backend.batch_exists(keys, extra_info)
 
-    def clear(self) -> None:
+    def clear(self) -> bool | None:
         return self._backend.clear()
 
     def get_stats(self):
