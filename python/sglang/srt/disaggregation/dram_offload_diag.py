@@ -165,6 +165,29 @@ def _in_flight(extension: Any) -> Dict[str, int]:
     }
 
 
+_PROCESS_MEMORY_FIELDS = {
+    "RssAnon": "rss_anon_mb",
+    "RssFile": "rss_file_mb",
+    "RssShmem": "rss_shmem_mb",
+}
+
+
+def process_memory_mb(path: str = "/proc/self/status") -> Dict[str, int]:
+    """This process's resident memory by kind, in MiB: what a rank holds on
+    the host beside its KV pool. Empty where the file cannot be read."""
+    out: Dict[str, int] = {}
+    try:
+        with open(path) as status:
+            for line in status:
+                key, _, rest = line.partition(":")
+                name = _PROCESS_MEMORY_FIELDS.get(key)
+                if name is not None:
+                    out[name] = int(rest.split()[0]) // 1024
+    except (OSError, ValueError, IndexError):
+        return {}
+    return out
+
+
 def log_stock(
     cache: Any,
     state: _State,
@@ -184,6 +207,7 @@ def log_stock(
     stock["walk_ms"] = int((time.monotonic() - started) * 1000)
     for name, seconds in state.in_flight_s.items():
         stock[f"{name}_s"] = int(seconds)
+    stock.update(process_memory_mb())
     logger.info(
         "[dram-offload] stock minute=%d %s",
         minute,

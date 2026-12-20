@@ -6,6 +6,7 @@ also holds. Fake tree nodes: the walk reads ``children``, ``key.token_ids``,
 ``evicted``, ``backuped`` and ``last_access_time`` only.
 """
 
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -225,6 +226,31 @@ class TestPageSample(CustomTestCase):
         )
 
 
+class TestProcessMemory(CustomTestCase):
+    def _status(self, text):
+        handle = tempfile.NamedTemporaryFile("w", suffix=".status")
+        self.addCleanup(handle.close)
+        handle.write(text)
+        handle.flush()
+        return handle.name
+
+    def test_the_resident_kinds_in_mib(self):
+        path = self._status(
+            "Name:\tpython\nVmRSS:\t 4096000 kB\nRssAnon:\t 2048000 kB\n"
+            "RssFile:\t    1024 kB\nRssShmem:\t 3072000 kB\nThreads:\t8\n"
+        )
+        self.assertEqual(
+            diag.process_memory_mb(path),
+            {"rss_anon_mb": 2000, "rss_file_mb": 1, "rss_shmem_mb": 3000},
+        )
+
+    def test_a_missing_file_gives_nothing(self):
+        self.assertEqual(diag.process_memory_mb("/nonexistent/status"), {})
+
+    def test_a_line_without_a_number_gives_nothing(self):
+        self.assertEqual(diag.process_memory_mb(self._status("RssAnon:\n")), {})
+
+
 class TestLogDiag(CustomTestCase):
     def setUp(self):
         self.cache = SimpleNamespace(
@@ -269,6 +295,14 @@ class TestLogDiag(CustomTestCase):
         self.assertIn("[dram-offload] stock minute=1001 nodes=1 ", logs.output[0])
         self.assertIn(" both=64 ", logs.output[0])
         self.assertIn(" host_free=4096 ", logs.output[0])
+
+    def test_the_stock_line_carries_the_process_memory(self):
+        memory = {"rss_anon_mb": 7, "rss_shmem_mb": 9}
+        with patch.dict("os.environ", _SWITCH):
+            with patch.object(diag, "process_memory_mb", return_value=memory):
+                with self._at(1001), self.assertLogs(diag.logger, "INFO") as logs:
+                    self._log()
+        self.assertTrue(logs.output[0].endswith(" rss_anon_mb=7 rss_shmem_mb=9"))
 
     def test_every_fifth_minute_also_prints_the_page_sample(self):
         with patch.dict("os.environ", _SWITCH):
