@@ -177,6 +177,8 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         sched.last_mbs = [None]
         sched.process_bootstrapped_queue = Mock()
         sched._pp_pd_get_prefill_transferred_ids = Mock(return_value={})
+        sched._pp_pd_create_transfer_votes = Mock()
+        sched.process_disagg_prefill_transfer_queue = Mock(return_value=[])
         sched._pp_commit_comm_work = Mock()
         sched.process_prefill_chunk = Mock()
         sched._process_hicache_events = Mock()
@@ -205,6 +207,49 @@ class TestPPPrefillLoopAppliesChunkedAbort(CustomTestCase):
         self.assertEqual(chunked_at_admission, [None])
         self.assertIsInstance(req.finished_reason, FINISH_ABORT)
         self.assertIsNone(sched._pending_chunked_abort_req)
+
+
+class TestPPPrefillLoopReleasesBeforeAdmission(CustomTestCase):
+    def setUp(self):
+        enter_scope(self, published_topology(pp_size=2))
+
+    def test_consensus_release_runs_before_admission(self):
+        """Rows this iteration's consensus frees are free when it admits."""
+        sched = _make_scheduler(None, chunked_req=None, running_reqs=[])
+        sched.disaggregation_mode = DisaggregationMode.PREFILL
+        sched.init_pp_loop_state = Mock()
+        sched.pp_loop_size = 1
+        sched.pause_state = PauseState()
+        sched.pp_group = SimpleNamespace(is_last_rank=True)
+        sched.mbs = [None]
+        sched.running_mbs = [SimpleNamespace(reqs=[])]
+        sched.last_mbs = [None]
+        sched.process_bootstrapped_queue = Mock()
+        sched._pp_pd_create_transfer_votes = Mock()
+        sched._pp_commit_comm_work = Mock()
+        sched.process_prefill_chunk = Mock()
+        sched._process_hicache_events = Mock()
+        sched.ingest_requests = Mock(return_value=[])
+        consensus = {0: False}
+        calls = Mock()
+        sched._pp_pd_get_prefill_transferred_ids = calls.vote
+        calls.vote.return_value = consensus
+        sched.process_disagg_prefill_transfer_queue = calls.release
+        calls.release.return_value = []
+        sched._pp_pd_forget_transfer_votes = calls.forget
+        sched.get_new_batch_prefill = calls.admit
+        # Stop the infinite loop at admission.
+        calls.admit.side_effect = StopIteration
+
+        with self.assertRaises(StopIteration):
+            Scheduler.event_loop_pp_disagg_prefill(sched)
+
+        self.assertEqual(
+            [c[0] for c in calls.mock_calls],
+            ["vote", "release", "forget", "admit"],
+        )
+        calls.release.assert_called_once_with(consensus)
+        calls.forget.assert_called_once_with(consensus)
 
 
 class _SendBookkeeping(CommonKVManager):

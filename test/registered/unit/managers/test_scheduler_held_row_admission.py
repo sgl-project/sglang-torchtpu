@@ -3,6 +3,7 @@ and a parked chunked request lets no one be admitted ahead of it."""
 
 import unittest
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import Mock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -141,6 +142,7 @@ class TestHeldRowAdmission(CustomTestCase):
         s.priority_scheduling_preemption_threshold = 0
         s.max_prefill_bs = 0
         s.max_running_requests = NUM_ROWS
+        s.pp_prefill_running_cap = None
         s.dllm_config = None
         s.enable_lora = False
         s.disaggregation_mode = disaggregation_mode
@@ -328,6 +330,89 @@ class TestBoundedV2SkippedAdmission(TestHeldRowAdmission):
                 self.assertTrue(
                     all(req not in blocked for req in built.exception.args[0])
                 )
+
+
+class TestPPPrefillRunningCap(CustomTestCase):
+    """A PP disaggregated prefill has rows past max_running_requests for requests
+    past their result; the cap counts only the rows of requests before it."""
+
+    POOL_ROWS = 16
+    CAP = 4
+
+    def _allocatable(
+        self,
+        *,
+        running_rows: int,
+        transferring: int = 0,
+        held_aborts: int = 0,
+        num_held_rows: int = 0,
+        pool_rows: int = POOL_ROWS,
+        pre_alloc_rows: int = 0,
+        cap: Optional[int] = CAP,
+    ) -> int:
+        s = Scheduler.__new__(Scheduler)
+        s.pp_prefill_running_cap = cap
+        s.disagg_prefill_transfer_queue = [object()] * transferring
+        s._deferred_chunked_sender_aborts = [object()] * held_aborts
+        used = running_rows + transferring + held_aborts
+        # A plain pool has every row in size; a RequestTable keeps the reserve
+        # in pre_alloc_size.
+        s.req_to_token_pool = SimpleNamespace(
+            size=pool_rows,
+            pre_alloc_size=pre_alloc_rows,
+            available_size=lambda: pool_rows + pre_alloc_rows - used,
+        )
+        s.running_batch = None
+        s.beam_coordinator = SimpleNamespace(
+            pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
+        )
+        with get_context().override_server_args(pp_max_micro_batch_size=64):
+            return s.get_num_allocatable_reqs(0, num_held_rows=num_held_rows)
+
+    def test_cap_bounds_an_empty_pool(self):
+        self.assertEqual(self._allocatable(running_rows=0), self.CAP)
+
+    def test_running_rows_count_toward_the_cap(self):
+        self.assertEqual(self._allocatable(running_rows=3), 1)
+        self.assertEqual(self._allocatable(running_rows=self.CAP), 0)
+
+    def test_transferring_and_held_rows_leave_the_cap(self):
+        self.assertEqual(
+            self._allocatable(running_rows=2, transferring=3, held_aborts=2), 2
+        )
+        self.assertEqual(
+            self._allocatable(transferring=self.CAP, held_aborts=1, running_rows=0),
+            self.CAP,
+        )
+
+    def test_continuing_chunk_is_not_counted_twice(self):
+        # The chunk holds one of the cap's rows and is admitted again.
+        self.assertEqual(self._allocatable(running_rows=self.CAP, num_held_rows=1), 1)
+
+    def test_free_rows_still_bound_it(self):
+        self.assertEqual(
+            self._allocatable(
+                running_rows=0, transferring=3, held_aborts=3, pool_rows=8
+            ),
+            2,
+        )
+
+    def test_reserve_kept_in_pre_alloc_size(self):
+        table = dict(pool_rows=self.CAP, pre_alloc_rows=self.CAP)
+        self.assertEqual(self._allocatable(running_rows=0, **table), self.CAP)
+        self.assertEqual(self._allocatable(running_rows=2, transferring=3, **table), 2)
+        self.assertEqual(
+            self._allocatable(running_rows=1, transferring=self.CAP, **table), 3
+        )
+        self.assertEqual(
+            self._allocatable(running_rows=3, transferring=self.CAP, **table), 1
+        )
+
+    def test_no_cap_leaves_the_free_rows(self):
+        self.assertEqual(
+            self._allocatable(running_rows=2, transferring=3, cap=None),
+            self.POOL_ROWS - 5,
+        )
 
 
 if __name__ == "__main__":

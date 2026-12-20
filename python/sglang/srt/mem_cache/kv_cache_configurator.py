@@ -47,6 +47,7 @@ from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
 from sglang.srt.mem_cache.allocation_sizing import (
     get_mamba_tracking_slots,
     get_req_to_token_extra_context_len,
+    pp_prefill_transfer_rows,
 )
 from sglang.srt.mem_cache.allocator import (
     BaseTokenToKVPoolAllocator,
@@ -191,7 +192,9 @@ def replayssm_ring_memory_charge(
     ``max(1, max_running_requests // attn_dp_size) + 1`` (the pool's padding slot).
     """
     if request_scoped and per_req_bytes:
+        # A PP prefill's transfer rows bind a ring slot too.
         slots = max(1, max_running_requests // attn_dp_size) + 1
+        slots += pp_prefill_transfer_rows()
         return per_req_bytes * slots, 0
     return 0, per_req_bytes
 
@@ -1437,20 +1440,34 @@ class KVCacheConfigurator:
 
     def _unified_request_rows(self, *, has_state: bool) -> Tuple[int, int]:
         """The request table's row headroom beyond the model context, and the
-        rows a decode node hands to PREALLOCATED transfers on top of the
-        running set, by the rules the static request pools follow."""
+        rows past the running set for PD transfers (a decode's PREALLOCATED
+        ones, a PP prefill's in-flight ones), by the static pools' rules."""
         disagg = get_disagg()
         if has_state:
             extra_max_context_len = 4
             draft_tokens = max_speculative_num_draft_tokens()
             if draft_tokens is not None:
                 extra_max_context_len += draft_tokens
-            pre_alloc_size = (
-                disagg.disaggregation_decode_extra_slots
-                if disagg.disaggregation_mode == "decode"
-                else 0
-            )
+            if disagg.disaggregation_mode == "decode":
+                pre_alloc_size = disagg.disaggregation_decode_extra_slots
+            else:
+                pre_alloc_size = pp_prefill_transfer_rows()
+                if pre_alloc_size:
+                    # Unified sizing gives state slots and request sub-pool units
+                    # to running requests only, not to these rows.
+                    raise ValueError(
+                        "PP disaggregated prefill keeps transferring requests in "
+                        "rows past --max-running-requests, which unified memory "
+                        "does not size state for; disable --enable-unified-memory "
+                        "for a hybrid model's PP prefill"
+                    )
             return extra_max_context_len, pre_alloc_size
+        if pp_prefill_transfer_rows() and self._unified_plan.requests():
+            raise ValueError(
+                "PP disaggregated prefill keeps transferring requests in rows past "
+                "--max-running-requests, which unified memory gives no request "
+                "sub-pool unit; disable --enable-unified-memory for this PP prefill"
+            )
         return get_req_to_token_extra_context_len(), self._req_pool_pre_alloc_size()
 
     def _unified_swa_head_geometry(self) -> _UnifiedSWAHeadGeometry:
@@ -1750,7 +1767,8 @@ class KVCacheConfigurator:
         return max_running_requests
 
     def _req_pool_pre_alloc_size(self) -> int:
-        """Pre-alloc rows of a PD decode req pool (0 for any other pool)."""
+        """Rows a PD req pool adds past max_running_requests: a decode's
+        pre-allocated transfers, or a PP prefill's transfers (0 otherwise)."""
         disagg = get_disagg()
         # A flip-capable prefill needs the decode pool shape, and the extra-slot
         # default is only computed for a decode launch.
@@ -1758,7 +1776,7 @@ class KVCacheConfigurator:
             return disagg.disaggregation_decode_extra_slots or 0
         if disagg.disaggregation_mode == "decode":
             return disagg.disaggregation_decode_extra_slots
-        return 0
+        return pp_prefill_transfer_rows()
 
     def _build_req_to_token_pool(self, *, max_num_reqs: int) -> ReqToTokenPool:
         extra_max_context_len = get_req_to_token_extra_context_len()
@@ -1778,6 +1796,8 @@ class KVCacheConfigurator:
                 pre_alloc_size=pre_alloc_size,
             )
 
+        # A PP prefill's transfer rows are plain rows past max_running_requests.
+        max_num_reqs += self._req_pool_pre_alloc_size()
         if self.mambaish_config:
             return self._build_hybrid_req_pool(
                 max_num_reqs=max_num_reqs,
@@ -4137,9 +4157,10 @@ class KVCacheConfigurator:
                     max(1, get_schedule().max_running_requests // self.attn_dp_size),
                     get_schedule().max_mamba_cache_size // ratio,
                 )
+                # The spec-state pool has a PP prefill's transfer rows too.
                 intermediate_size = (
                     stage_per_req
-                    * (capped_reqs + 1)
+                    * (capped_reqs + pp_prefill_transfer_rows() + 1)
                     * get_spec().speculative_num_draft_tokens
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
@@ -4150,7 +4171,8 @@ class KVCacheConfigurator:
                 "mamba_pool.from_max_running_requests",
                 max_mamba_cache_size=max(
                     1, get_schedule().max_running_requests // self.attn_dp_size
-                ),
+                )
+                + pp_prefill_transfer_rows(),
             )
             # Reserve intermediate memory based on capped max_num_reqs (+1: the
             # pool's padding slot). Skipped under replayssm and on PD prefill.
@@ -4204,7 +4226,9 @@ class KVCacheConfigurator:
                     max(1, get_schedule().max_running_requests // self.attn_dp_size),
                     get_schedule().max_mamba_cache_size // ratio,
                 )
-                intermediate_size = per_req * (capped_reqs + 1) * D
+                intermediate_size = (
+                    per_req * (capped_reqs + pp_prefill_transfer_rows() + 1) * D
+                )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
             else:
                 per_slot = per_req + extra_per_slot

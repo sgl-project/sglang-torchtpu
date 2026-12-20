@@ -84,6 +84,14 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
             },
         )
 
+    @property
+    def hbm_rows(self) -> slice | pl.Slice:
+        """The kv cache rows (axis 1) this call reads and writes."""
+        row0 = self.cfgs.serve.kv_cache_row0
+        if row0 is None:
+            return slice(None)
+        return pl.ds(row0, self.cfgs.model.num_kv_heads * 2)
+
     def copy_in(
         self,
         src_ref: tuple[jax.Ref, jax.Ref, schedule.RpaSchedule, jax.Ref],
@@ -94,6 +102,7 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         slot = self.current_copy_in_slot
         sem = self.sem_recvs.at[slot]
         block_idx = jnp.maximum(grid_indices[0], 0)
+        rows = self.hbm_rows
 
         vmem_dst_lane = self.window_ref.at[slot]
         for b in range(self.cfgs.batch_size):
@@ -109,7 +118,7 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
                 # kv_cache_hbm: (num_pages, num_kv_heads * 2, kv_head_dim // packing, packing, page_size)
                 # vmem_dst_lane: (batch_size, num_kv_heads * 2, kv_head_dim // packing, packing, page_size)
                 pltpu.make_async_copy(
-                    kv_cache_hbm.at[hbm_p_idx, :, :, :, pl.ds(0, sz)],
+                    kv_cache_hbm.at[hbm_p_idx, rows, :, :, pl.ds(0, sz)],
                     vmem_dst_lane.at[b, :, :, :, pl.ds(dst_off, sz)],
                     sem,
                 ).start()
@@ -155,6 +164,7 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         slot = self.current_copy_out_slot
         sem = self.sem_sends.at[slot]
         block_idx = grid_indices[0]
+        rows = self.hbm_rows
 
         vmem_src_lane = self.window_ref.at[slot]
         for b in range(self.cfgs.batch_size):
@@ -175,7 +185,7 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
                     sz = pl.multiple_of(sz, 128)
                     pltpu.make_async_copy(
                         vmem_src_lane.at[b, :, :, :, pl.ds(src_vmem_off, sz)],
-                        kv_out_ref.at[hbm_p_idx, :, :, :, pl.ds(0, sz)],
+                        kv_out_ref.at[hbm_p_idx, rows, :, :, pl.ds(0, sz)],
                         sem,
                     ).start()
 
