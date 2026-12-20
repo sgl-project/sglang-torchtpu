@@ -1,0 +1,1122 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DFlash2 Pallas megakernel: weight preparation, Torch custom ops, and serving entry points.
+
+``DFlash2Megakernel.from_models`` extracts and packs the loaded ``DFlash2DraftModel`` and
+target ``MuseSparkForConditionalGeneration`` ``lm_head`` once at draft initialization,
+allocates the unified per-request FP8 KV ring and prefetch tables, and registers the
+``sglang_tpu_pallas::dflash2_step`` and ``sglang_tpu_pallas::dflash2_extend_kv_write``
+custom ops.
+
+During decode, ``TpuBlockSpecWorker.step`` gathers the prefetched draft tokens via
+``build_verify_tokens``, runs the target verify forward with its ``lm_head`` bypassed
+(returning ``last_hidden_states`` and captured ``hidden_states``), and executes ONE
+``DFlash2Megakernel.step`` call that fuses target ``lm_head`` -> lossless verification
+-> context KV commit -> 5-layer DFlash2 draft -> ``CandidateSelector`` lattice walk.
+"""
+
+from __future__ import annotations
+
+import itertools
+import logging
+from typing import Any
+
+import torch
+from torch import nn
+
+from sglang.srt.compilation.compiled_op import compiled_op, warmup_compiled_op
+from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import DraftKvRingFloors
+from sglang_tpu.experimental.speculative.spec_types import AcceptResult
+from sglang_tpu.experimental.speculative.spec_utils import (
+    pad_rows,
+    padded_h2d,
+    prompt_positions,
+)
+from sglang_tpu.megakernels.dflash2_megakernel.config import (
+    SIMULATE_FIXED,
+    SIMULATE_OFF,
+    SIMULATE_REAL_DRAFT,
+    TPU_LANES,
+    TPU_SUBLANES,
+    DFlash2MKConfig,
+    weight_keys_for_config,
+)
+from sglang_tpu.megakernels.dflash2_megakernel.packing import pack_dflash2_weights
+
+logger = logging.getLogger(__name__)
+
+_OP_NS = "sglang_tpu_pallas"
+_INSTANCE: list[DFlash2Megakernel] = []
+_REGISTERED: list[bool] = []
+
+
+def is_dflash2_megakernel_enabled() -> bool:
+    """Return True when ``SGLANG_TPU_DFLASH2_MEGAKERNEL`` is enabled."""
+    return bool(tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL.get())
+
+
+def resolve_simulate_mode() -> int:
+    """Map SGLang's ``SGLANG_SIMULATE_ACC_*`` flags to ``SIMULATE_*`` constants."""
+    from sglang.srt.speculative.spec_utils import (
+        SIMULATE_ACC_LEN,
+        SIMULATE_ACC_TOKEN_MODE,
+    )
+
+    if SIMULATE_ACC_LEN <= 0:
+        return SIMULATE_OFF
+    if SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
+        return SIMULATE_REAL_DRAFT
+    if SIMULATE_ACC_TOKEN_MODE == "fixed":
+        return SIMULATE_FIXED
+    raise NotImplementedError(
+        "SGLANG_TPU_DFLASH2_MEGAKERNEL supports SGLANG_SIMULATE_ACC_TOKEN_MODE=fixed "
+        f"or real-draft-token, got {SIMULATE_ACC_TOKEN_MODE!r}."
+    )
+
+
+def _extend_weight_keys(use_fp4: bool) -> tuple[str, ...]:
+    if use_fp4:
+        return (
+            "norms",
+            "qk_norms",
+            "rope",
+            "wfc",
+            "s_wfc",
+            "wkv_ctx_q",
+            "s_wkv_ctx_q",
+            "wkv_ctx_tail",
+            "s_wkv_ctx_tail",
+        )
+    return (
+        "norms",
+        "qk_norms",
+        "rope",
+        "wfc",
+        "wkv_ctx_q",
+        "wkv_ctx_tail",
+        "sc_fp8",
+    )
+
+
+def _export_dflash2_program(
+    body,
+    *,
+    tp: int,
+    n_args: int,
+    state0: int,
+    n_out: int,
+    tag: str,
+):
+    """Export a per-device ``shard_map`` body as a CPU-exportable TorchTPU JAX callable.
+
+    Arguments ``[state0, n_args)`` are donated and aliased to the trailing outputs
+    ``[n_out - (n_args - state0), n_out)``.
+    """
+    import jax
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal.pallas import pallas as pallas_impl
+
+    from sglang_tpu.oneshot_collectives import _get_mesh
+    from sglang_tpu.pallas_jax_op import _CpuExportJaxCallable
+
+    mesh = _get_mesh(tp)
+    n_state = n_args - state0
+    sharded = jax.shard_map(
+        body,
+        mesh=mesh,
+        in_specs=(P("model"),) * n_args,
+        out_specs=(P("model"),) * n_out,
+        check_vma=False,
+    )
+
+    def fn(*xs):
+        return tuple(sharded(*xs))
+
+    donate = tuple(range(state0, n_args))
+    out_shardings = tuple(NamedSharding(mesh, P("model")) for _ in range(n_out))
+    jit_fn = jax.jit(
+        fn, donate_argnums=donate, keep_unused=True, out_shardings=out_shardings
+    )
+    trace_key = pallas_impl._get_kernel_invocation_key(
+        f"{tag}_{id(fn)}", [], {"donate": donate}
+    )
+    callable_ = _CpuExportJaxCallable(
+        name=f"jax_{tag}",
+        jit_fn=jit_fn,
+        trace_key=trace_key,
+        mesh=mesh,
+        input_partition_specs=(P("model"),) * n_args,
+        static_argnums=(),
+        donate_argnums=donate,
+        input_output_aliases={state0 + i: n_out - n_state + i for i in range(n_state)},
+    )
+    callable_.sglang_output_shardings = out_shardings
+    return callable_
+
+
+def _register_ops() -> None:
+    """Register ``dflash2_step`` and ``dflash2_extend_kv_write`` custom ops once."""
+    if _REGISTERED:
+        return
+
+    @torch.library.custom_op(
+        f"{_OP_NS}::dflash2_step", mutates_args=("state",), device_types=["tpu"]
+    )
+    def dflash2_step_op(
+        rank_meta: torch.Tensor,
+        req_meta: torch.Tensor,
+        target_hid: torch.Tensor,
+        aux: torch.Tensor,
+        weights: list[torch.Tensor],
+        state: list[torch.Tensor],
+        bs: int,
+        q: int,
+        sampled: bool,
+        block_verification: bool,
+        simulate_mode: int,
+        seed_only: bool,
+    ) -> torch.Tensor:
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        mk = _INSTANCE[0]
+        cfg = mk.config_for(
+            bs=bs,
+            q=q,
+            sampled=sampled,
+            block_verification=block_verification,
+            simulate_mode=simulate_mode,
+            seed_only=seed_only,
+        )
+        callable_ = mk.step_callable_for(cfg)
+        with tpu_info_for_cpu_export():
+            outs = callable_(rank_meta, req_meta, target_hid, aux, *weights, *state)
+        return outs[0]
+
+    @dflash2_step_op.register_fake
+    def _(
+        rank_meta,
+        req_meta,
+        target_hid,
+        aux,
+        weights,
+        state,
+        bs,
+        q,
+        sampled,
+        block_verification,
+        simulate_mode,
+        seed_only,
+    ) -> torch.Tensor:
+        del (
+            rank_meta,
+            target_hid,
+            aux,
+            weights,
+            state,
+            bs,
+            q,
+            sampled,
+            block_verification,
+            simulate_mode,
+            seed_only,
+        )
+        return req_meta.new_empty((req_meta.shape[0], 16), dtype=torch.int32)
+
+    @torch.library.custom_op(
+        f"{_OP_NS}::dflash2_extend_kv_write", mutates_args=("kv",), device_types=["tpu"]
+    )
+    def dflash2_extend_kv_write_op(
+        aux_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        req_slots: torch.Tensor,
+        ring_slots: torch.Tensor,
+        ext_weights: list[torch.Tensor],
+        kv: list[torch.Tensor],
+    ) -> torch.Tensor:
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        mk = _INSTANCE[0]
+        callable_ = mk.extend_callable_for(aux_hidden.shape[0])
+        with tpu_info_for_cpu_export():
+            outs = callable_(
+                aux_hidden, positions, req_slots, ring_slots, *ext_weights, *kv
+            )
+        return outs[0]
+
+    @dflash2_extend_kv_write_op.register_fake
+    def _(
+        aux_hidden, positions, req_slots, ring_slots, ext_weights, kv
+    ) -> torch.Tensor:
+        del positions, req_slots, ring_slots, ext_weights, kv
+        return aux_hidden.new_empty((1,), dtype=torch.float32)
+
+    _REGISTERED.append(True)
+
+
+@compiled_op()
+def _gather_verify_tokens_op(
+    prefetched_ids: torch.Tensor,
+    bonus_tokens: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    gamma: int,
+) -> torch.Tensor:
+    """Gather ``[pbs, gamma]`` prefetched drafts and prepend ``bonus_tokens`` -> ``[pbs * (gamma + 1)]``."""
+    slots = req_pool_indices.to(torch.int32)
+    drafts = prefetched_ids.index_select(0, slots)[:, 7, :gamma].to(torch.int64)
+    return torch.cat([bonus_tokens.to(torch.int64).view(-1, 1), drafts], dim=1).reshape(
+        -1
+    )
+
+
+@compiled_op()
+def _pack_step_meta_op(
+    base_rank_meta: torch.Tensor,
+    rng_step: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    row_floors: torch.Tensor,
+    live_mask: torch.Tensor,
+    top_ks: torch.Tensor,
+    temperatures: torch.Tensor,
+    seed_bonus: torch.Tensor,
+    sim_accept_len: torch.Tensor,
+    req_meta_rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Assemble SMEM ``rank_meta [8]`` and ``req_meta [req_meta_rows, 8]`` int32 on device."""
+    idx = torch.arange(8, dtype=torch.int32, device=base_rank_meta.device)
+    rank_meta = torch.where(
+        idx == 5, rng_step.to(torch.int32).reshape(1).expand(8), base_rank_meta
+    )
+    bs = req_pool_indices.shape[0]
+    temp_bits = temperatures.to(torch.float32).reshape(bs).view(torch.int32)
+    sim_col = sim_accept_len.to(torch.int32).reshape(1).expand(bs)
+    cols = torch.stack(
+        [
+            req_pool_indices.to(torch.int32).reshape(bs),
+            seq_lens.to(torch.int32).reshape(bs),
+            row_floors.to(torch.int32).reshape(bs),
+            live_mask.to(torch.int32).reshape(bs),
+            top_ks.to(torch.int32).reshape(bs),
+            temp_bits,
+            seed_bonus.to(torch.int32).reshape(bs),
+            sim_col,
+        ],
+        dim=1,
+    )
+    if req_meta_rows > bs:
+        pad = cols.new_zeros((req_meta_rows - bs, 8))
+        cols = torch.cat([cols, pad], dim=0)
+    return rank_meta, cols
+
+
+@compiled_op()
+def _pad_token_tensors_op(
+    target_hid: torch.Tensor,
+    aux: torch.Tensor,
+    kernel_rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Zero-pad ``target_hid`` and ``aux`` along dim 0 to ``kernel_rows`` when required."""
+    t_cur = target_hid.shape[0]
+    if t_cur == kernel_rows:
+        return target_hid.to(torch.bfloat16), aux.to(torch.bfloat16)
+    pad = kernel_rows - t_cur
+    thid_bf = target_hid.to(torch.bfloat16)
+    aux_bf = aux.to(torch.bfloat16)
+    return (
+        torch.cat([thid_bf, thid_bf.new_zeros((pad, thid_bf.shape[1]))], dim=0),
+        torch.cat([aux_bf, aux_bf.new_zeros((pad, aux_bf.shape[1]))], dim=0),
+    )
+
+
+@compiled_op()
+def _unpack_step_result_op(
+    out_step: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+    rng_step: torch.Tensor,
+    bs: int,
+    q: int,
+    advance_rng: bool,
+) -> tuple[AcceptResult, torch.Tensor, torch.Tensor]:
+    """Convert SMEM ``out_step [req_meta_rows, 16]`` int32 into exact ``AcceptResult``."""
+    rows = out_step[:bs]
+    num_correct_drafts = rows[:, 0].to(torch.int64)
+    bonus_tokens = rows[:, 1].to(torch.int64)
+    accept_lens = rows[:, 2].to(torch.int32)
+    accept_tokens = rows[:, 8 : 8 + q].to(torch.int64)
+    next_seq_lens = seq_lens.to(torch.int64) + accept_lens.to(torch.int64)
+    window_tokens = accept_tokens.clamp_min(0).reshape(-1)
+    window_seq_lens = seq_lens.to(torch.int64) + q
+    last_steps = accept_lens.to(torch.int64) - 1
+    accept = AcceptResult(
+        num_correct_drafts=num_correct_drafts,
+        bonus_tokens=bonus_tokens,
+        accept_tokens=accept_tokens,
+        accept_lens=accept_lens,
+        next_seq_lens=next_seq_lens,
+        window_tokens=window_tokens,
+        window_seq_lens=window_seq_lens,
+        live_mask=live_mask,
+        last_steps=last_steps,
+    )
+    next_rng = rng_step + 1 if advance_rng else rng_step
+    # Tiny fence tensor strictly data-dependent on the completed step output.
+    kv_fence_tail = rows[0:1, 2].to(torch.float32)
+    return accept, next_rng, kv_fence_tail
+
+
+@compiled_op()
+def _unpack_seed_result_op(
+    out_step: torch.Tensor,
+    rng_step: torch.Tensor,
+    advance_rng: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(kv_fence_tail, next_rng_step)`` from a ``seed_only`` megakernel call."""
+    next_rng = rng_step + 1 if advance_rng else rng_step
+    return out_step[0:1, 1].to(torch.float32), next_rng
+
+
+def build_extend_ring_indices_cpu(
+    *,
+    req_pool_indices_cpu: torch.Tensor,
+    prefix_lens: list[int],
+    extend_lens: list[int],
+    floors_cpu: torch.Tensor,
+    window: int,
+    padded_rows: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute host ``(positions, req_slots, ring_slots)`` of length ``padded_rows``.
+
+    Tokens older than ``end_pos - window`` (already evicted by the circular SWA window)
+    and trailing padding rows are routed to reserved slot ``(req_slot=0, ring_slot=0)``,
+    guaranteeing every live ``(req_slot, ring_slot)`` pair in an extend scatter is unique.
+
+    Args:
+      req_pool_indices_cpu: Host ``[bs]`` request pool row indices for live requests.
+      prefix_lens: Per-request cached prefix lengths.
+      extend_lens: Per-request newly extended token counts.
+      floors_cpu: Host ``[bs]`` ring floors from ``DraftKvRingFloors.of(req_rows)``.
+      window: Circular SWA window size (power of 2).
+      padded_rows: Target padded token bucket length ``T``.
+
+    Returns:
+      Tuple ``(positions, req_slots, ring_slots)`` of int32 host tensors of shape ``[T]``.
+    """
+    if not extend_lens:
+        z = torch.zeros((padded_rows,), dtype=torch.int32)
+        return z, z.clone(), z.clone()
+
+    pos_cpu = prompt_positions(prefix_lens=prefix_lens, extend_lens=extend_lens).to(
+        torch.int32
+    )
+    ext_t = torch.tensor(extend_lens, dtype=torch.int64)
+    pref_t = torch.tensor(prefix_lens, dtype=torch.int32)
+    ends_per_req = pref_t + ext_t.to(torch.int32)
+
+    req_per_tok = torch.repeat_interleave(
+        req_pool_indices_cpu[: len(extend_lens)].to(torch.int32), ext_t
+    )
+    floor_per_tok = torch.repeat_interleave(floors_cpu.to(torch.int32), ext_t)
+    end_per_tok = torch.repeat_interleave(ends_per_req, ext_t)
+
+    keep = (pos_cpu >= (end_per_tok - window)) & (req_per_tok > 0)
+    req_slots = torch.where(keep, req_per_tok, torch.zeros_like(req_per_tok))
+    ring_slots = torch.where(
+        keep,
+        (pos_cpu - floor_per_tok).clamp_min(0) & (window - 1),
+        torch.zeros_like(pos_cpu),
+    )
+
+    return (
+        pad_rows(pos_cpu, padded_rows).to(torch.int32),
+        pad_rows(req_slots, padded_rows).to(torch.int32),
+        pad_rows(ring_slots, padded_rows).to(torch.int32),
+    )
+
+
+class DFlash2Megakernel(nn.Module):
+    """Owns packed DFlash2 weights, per-request FP8 KV ring + prefetch state, and compiled ops."""
+
+    def __init__(
+        self,
+        *,
+        meta: dict[str, Any],
+        weights: dict[str, torch.Tensor],
+        max_reqs: int,
+        block_verification: bool = False,
+        simulate_mode: int = SIMULATE_OFF,
+    ) -> None:
+        super().__init__()
+        self.meta = dict(meta)
+        self.max_reqs = int(max_reqs)
+        self.block_verification = bool(block_verification)
+        self.simulate_mode = int(simulate_mode)
+        self.tp_size = int(meta["tp_size"])
+        self.tp_rank = int(meta["tp_rank"])
+        self.window = int(meta["window"])
+        self.n_layers = int(meta["n_layers"])
+        self.head_dim = int(meta["head_dim"])
+        self.hidden = int(meta["hidden"])
+        self.n_caps = int(meta["n_caps"])
+        self.weight_dtype = str(meta["weight_dtype"])
+        self.target_lm_dtype = str(meta["target_lm_dtype"])
+        self.use_fp4 = self.weight_dtype == "nvfp4"
+
+        probe_cfg = self.config_for(bs=1, q=8, sampled=False)
+        self._w_keys = weight_keys_for_config(probe_cfg)
+        self._ext_w_keys = _extend_weight_keys(self.use_fp4)
+
+        device = weights["norms"].device
+        for key in self._w_keys:
+            self.register_buffer(f"w_{key}", weights[key], persistent=False)
+
+        # Static per-rank SMEM metadata: [tp_rank, vocab_start, num_org_vocab, emb_start, emb_num, 0, 0, 0].
+        self.register_buffer(
+            "rank_meta",
+            torch.tensor(
+                [
+                    self.tp_rank,
+                    int(meta["vocab_start"]),
+                    int(meta["num_org_vocab"]),
+                    int(meta["emb_start"]),
+                    int(meta["emb_num"]),
+                    0,
+                    0,
+                    0,
+                ],
+                dtype=torch.int32,
+                device=device,
+            ),
+            persistent=False,
+        )
+
+        # Unified per-request state buffers (fresh leaf tensors donated/mutated in place).
+        # Row 0 is reserved for inactive/padding slots.
+        self.register_buffer(
+            "kv_k",
+            torch.zeros(
+                (self.max_reqs, self.n_layers, self.head_dim, self.window),
+                dtype=torch.float8_e4m3fn,
+                device=device,
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "kv_v",
+            torch.zeros(
+                (self.max_reqs, self.n_layers, self.window, self.head_dim),
+                dtype=torch.float8_e4m3fn,
+                device=device,
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "prefetched_ids",
+            torch.zeros(
+                (self.max_reqs, TPU_SUBLANES, TPU_LANES),
+                dtype=torch.int32,
+                device=device,
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "prefetched_q_logits",
+            torch.full(
+                (self.max_reqs, TPU_SUBLANES, TPU_LANES),
+                -1e30,
+                dtype=torch.float32,
+                device=device,
+            ),
+            persistent=False,
+        )
+        # Tiny dummy activation buffers passed to seed_only calls (never read by Stage 3/4).
+        self.register_buffer(
+            "dummy_thid",
+            torch.zeros(
+                (TPU_SUBLANES, self.hidden), dtype=torch.bfloat16, device=device
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "dummy_aux",
+            torch.zeros(
+                (TPU_SUBLANES, self.n_caps * self.hidden),
+                dtype=torch.bfloat16,
+                device=device,
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "zero_i32_1",
+            torch.zeros((1,), dtype=torch.int32, device=device),
+            persistent=False,
+        )
+
+        self.floors = DraftKvRingFloors(self.max_reqs)
+        self._zero_bs_i32: dict[int, torch.Tensor] = {}
+        self._zero_bs_i64: dict[int, torch.Tensor] = {}
+        self._one_bs_i32: dict[int, torch.Tensor] = {}
+        self._one_bs_f32: dict[int, torch.Tensor] = {}
+        self._sim_i32: dict[int, torch.Tensor] = {}
+        self._step_callables: dict[DFlash2MKConfig, Any] = {}
+        self._extend_callables: dict[int, Any] = {}
+
+    @classmethod
+    def from_models(
+        cls,
+        draft_model: nn.Module,
+        target_model: nn.Module,
+        *,
+        mask_token_id: int,
+        max_reqs: int,
+        block_verification: bool = False,
+        simulate_mode: int = SIMULATE_OFF,
+    ) -> DFlash2Megakernel:
+        """Validate compatibility, pack weights, allocate state, and register TPU ops."""
+        from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+        from sglang.srt.models.dflash import DFlash2DraftModel
+        from sglang.srt.runtime_context import get_disagg, get_parallel
+
+        parallel = get_parallel()
+        if parallel.tp_size != 8:
+            raise NotImplementedError(
+                f"SGLANG_TPU_DFLASH2_MEGAKERNEL requires TP=8, got tp_size={parallel.tp_size}"
+            )
+        if parallel.pp_size != 1:
+            raise NotImplementedError(
+                f"SGLANG_TPU_DFLASH2_MEGAKERNEL requires PP=1, got pp_size={parallel.pp_size}"
+            )
+        if is_dp_attention_enabled():
+            raise NotImplementedError(
+                "SGLANG_TPU_DFLASH2_MEGAKERNEL does not support DP attention."
+            )
+        if get_disagg().disaggregation_mode != "null":
+            raise NotImplementedError(
+                "SGLANG_TPU_DFLASH2_MEGAKERNEL does not support PD disaggregation."
+            )
+        if not isinstance(draft_model, DFlash2DraftModel):
+            raise NotImplementedError(
+                f"SGLANG_TPU_DFLASH2_MEGAKERNEL requires DFlash2DraftModel, got "
+                f"{type(draft_model).__name__}"
+            )
+
+        weight_dtype = tpu_envs.SGLANG_TPU_DFLASH2_MK_WEIGHT_DTYPE.get().strip().lower()
+        target_lm_dtype = (
+            tpu_envs.SGLANG_TPU_DFLASH2_MK_TARGET_LM_DTYPE.get().strip().lower()
+        )
+        weights, meta = pack_dflash2_weights(
+            draft_model,
+            target_model,
+            mask_token_id=mask_token_id,
+            weight_dtype=weight_dtype,
+            target_lm_dtype=target_lm_dtype,
+            tp_rank=parallel.tp_rank,
+            tp_size=parallel.tp_size,
+        )
+        mk = cls(
+            meta=meta,
+            weights=weights,
+            max_reqs=max_reqs,
+            block_verification=block_verification,
+            simulate_mode=simulate_mode,
+        )
+        if hasattr(torch, "accelerator") and torch.accelerator.is_available():
+            torch.accelerator.synchronize()
+        extra_bytes = sum(
+            t.numel() * t.element_size()
+            for k, t in weights.items()
+            if k not in ("embed", "sel_pred", "sel_succ")
+        )
+        state_bytes = sum(
+            t.numel() * t.element_size()
+            for t in (mk.kv_k, mk.kv_v, mk.prefetched_ids, mk.prefetched_q_logits)
+        )
+        logger.info(
+            "DFlash2 Pallas megakernel ready: weight_dtype=%s target_lm_dtype=%s "
+            "max_reqs=%d window=%d (%.2f GiB packed weights + %.2f GiB state per rank)",
+            weight_dtype,
+            target_lm_dtype,
+            max_reqs,
+            mk.window,
+            extra_bytes / 2**30,
+            state_bytes / 2**30,
+        )
+        _INSTANCE[:] = [mk]
+        _register_ops()
+        return mk
+
+    def config_for(
+        self,
+        *,
+        bs: int,
+        q: int,
+        sampled: bool,
+        block_verification: bool | None = None,
+        simulate_mode: int | None = None,
+        seed_only: bool = False,
+    ) -> DFlash2MKConfig:
+        """Build and validate a ``DFlash2MKConfig`` for one compiled program shape."""
+        m = self.meta
+        return DFlash2MKConfig(
+            n_layers=int(m["n_layers"]),
+            hidden=int(m["hidden"]),
+            inter=int(m["inter"]),
+            q_heads=int(m["q_heads"]),
+            kv_heads=int(m["kv_heads"]),
+            head_dim=int(m["head_dim"]),
+            n_caps=int(m["n_caps"]),
+            window=int(m["window"]),
+            vocab_size=int(m["vocab_size"]),
+            vocab_pad=int(m["vocab_pad"]),
+            embed_rows=int(m["embed_rows"]),
+            max_position=int(m["max_position"]),
+            mask_token_id=int(m["mask_token_id"]),
+            conv_taps=int(m["conv_taps"]),
+            conv_group_size=int(m["conv_group_size"]),
+            sel_rank=int(m["sel_rank"]),
+            sel_topk=int(m["sel_topk"]),
+            is_causal=bool(m["is_causal"]),
+            rms_eps=float(m["rms_eps"]),
+            embed_norm_eps=float(m.get("embed_norm_eps", 0.0)),
+            target_output_mult=float(m["target_output_mult"]),
+            target_softcap=float(m["target_softcap"]),
+            draft_output_mult=float(m["draft_output_mult"]),
+            draft_softcap=float(m["draft_softcap"]),
+            tp=self.tp_size,
+            bs=int(bs),
+            q=int(q),
+            max_reqs=self.max_reqs,
+            weight_dtype=self.weight_dtype,
+            target_lm_dtype=self.target_lm_dtype,
+            sampled=bool(sampled),
+            block_verification=(
+                self.block_verification
+                if block_verification is None
+                else bool(block_verification)
+            ),
+            simulate_mode=(
+                self.simulate_mode if simulate_mode is None else int(simulate_mode)
+            ),
+            seed_only=bool(seed_only),
+        ).validate()
+
+    def _weight_list(self) -> list[torch.Tensor]:
+        return [getattr(self, f"w_{k}") for k in self._w_keys]
+
+    def _ext_weight_list(self) -> list[torch.Tensor]:
+        return [getattr(self, f"w_{k}") for k in self._ext_w_keys]
+
+    def _state_list(self) -> list[torch.Tensor]:
+        return [self.kv_k, self.kv_v, self.prefetched_ids, self.prefetched_q_logits]
+
+    def step_callable_for(self, cfg: DFlash2MKConfig):
+        """Return (compiling and caching on first call) the exported JAX callable for ``cfg``."""
+        cached = self._step_callables.get(cfg)
+        if cached is not None:
+            return cached
+        from sglang_tpu.megakernels.dflash2_megakernel.kernel import (
+            build_dflash2_kernel,
+        )
+
+        w_keys = self._w_keys
+        n_w = len(w_keys)
+        mk_fn = build_dflash2_kernel(cfg, w_keys)
+
+        def body(*xs):
+            rank_meta, req_meta, target_hid, aux = xs[:4]
+            w_args = xs[4 : 4 + n_w]
+            kv_k, kv_v, pref_ids, pref_ql = xs[4 + n_w :]
+            return mk_fn(
+                rank_meta,
+                req_meta,
+                target_hid,
+                aux,
+                kv_k,
+                kv_v,
+                pref_ids,
+                pref_ql,
+                *w_args,
+            )
+
+        state0 = 4 + n_w
+        tag = (
+            f"dflash2_{'seed' if cfg.seed_only else 'step'}"
+            f"_{cfg.weight_dtype}_{cfg.target_lm_dtype}"
+            f"_{'s' if cfg.sampled else 'g'}{'_bv' if cfg.block_verification else ''}"
+            f"_sim{cfg.simulate_mode}_b{cfg.bs}_q{cfg.q}"
+        )
+        callable_ = _export_dflash2_program(
+            body,
+            tp=cfg.tp,
+            n_args=state0 + 4,
+            state0=state0,
+            n_out=5,
+            tag=tag,
+        )
+        self._step_callables[cfg] = callable_
+        logger.info("DFlash2 megakernel compiled: %s", tag)
+        return callable_
+
+    def extend_callable_for(self, num_tokens: int):
+        """Return the exported JAX callable for extend prompt KV projection at bucket ``T``."""
+        cached = self._extend_callables.get(num_tokens)
+        if cached is not None:
+            return cached
+        from sglang_tpu.megakernels.dflash2_megakernel.kernel import (
+            build_dflash2_extend_kv_write_jax,
+        )
+
+        cfg = self.config_for(bs=1, q=8, sampled=False)
+        body = build_dflash2_extend_kv_write_jax(cfg)
+        n_ext_w = len(self._ext_w_keys)
+        state0 = 4 + n_ext_w
+        callable_ = _export_dflash2_program(
+            body,
+            tp=cfg.tp,
+            n_args=state0 + 2,
+            state0=state0,
+            n_out=3,
+            tag=f"dflash2_ext_kv_{cfg.weight_dtype}_t{num_tokens}",
+        )
+        self._extend_callables[num_tokens] = callable_
+        logger.info("DFlash2 extend KV writer compiled: t=%d", num_tokens)
+        return callable_
+
+    def _zeros_i32(self, bs: int) -> torch.Tensor:
+        t = self._zero_bs_i32.get(bs)
+        if t is None:
+            t = torch.zeros((bs,), dtype=torch.int32, device=self.rank_meta.device)
+            self._zero_bs_i32[bs] = t
+        return t
+
+    def _zeros_i64(self, bs: int) -> torch.Tensor:
+        t = self._zero_bs_i64.get(bs)
+        if t is None:
+            t = torch.zeros((bs,), dtype=torch.int64, device=self.rank_meta.device)
+            self._zero_bs_i64[bs] = t
+        return t
+
+    def _ones_i32(self, bs: int) -> torch.Tensor:
+        t = self._one_bs_i32.get(bs)
+        if t is None:
+            t = torch.ones((bs,), dtype=torch.int32, device=self.rank_meta.device)
+            self._one_bs_i32[bs] = t
+        return t
+
+    def _ones_f32(self, bs: int) -> torch.Tensor:
+        t = self._one_bs_f32.get(bs)
+        if t is None:
+            t = torch.ones((bs,), dtype=torch.float32, device=self.rank_meta.device)
+            self._one_bs_f32[bs] = t
+        return t
+
+    def _sim_tensor(self, sim_accept_len: int) -> torch.Tensor:
+        t = self._sim_i32.get(sim_accept_len)
+        if t is None:
+            t = torch.tensor(
+                [sim_accept_len], dtype=torch.int32, device=self.rank_meta.device
+            )
+            self._sim_i32[sim_accept_len] = t
+        return t
+
+    def _row_floors_dev(
+        self, req_pool_indices_cpu: torch.Tensor, live_bs: int, padded_bs: int
+    ) -> torch.Tensor:
+        row_floors_cpu = self.floors.of(req_pool_indices_cpu[:live_bs])
+        if not bool(row_floors_cpu.any()):
+            return self._zeros_i32(padded_bs)
+        return padded_h2d(
+            row_floors_cpu.to(torch.int32), padded_bs, self.rank_meta.device
+        )
+
+    def build_verify_tokens(
+        self,
+        *,
+        bonus_tokens: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        gamma: int,
+    ) -> torch.Tensor:
+        """Build flat ``[pbs * (gamma + 1)]`` int64 verify tokens from prefetched drafts."""
+        return _gather_verify_tokens_op(
+            self.prefetched_ids, bonus_tokens, req_pool_indices, gamma
+        )
+
+    def step(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        aux_hidden: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        req_pool_indices_cpu: torch.Tensor,
+        live_bs: int,
+        seq_lens: torch.Tensor,
+        live_mask: torch.Tensor,
+        q: int,
+        temperatures: torch.Tensor | None,
+        top_ks: torch.Tensor | None,
+        rng_step: torch.Tensor,
+        sim_accept_len: int = 0,
+    ) -> tuple[AcceptResult, torch.Tensor, torch.Tensor]:
+        """Run ONE fused verify -> commit -> draft -> sample megakernel step.
+
+        Args:
+          target_hidden: Target decoder post-norm hidden ``[pbs * q, H]`` bf16.
+          aux_hidden: Target captured aux hidden ``[pbs * q, n_caps * H]`` bf16.
+          req_pool_indices: Device ``[pbs]`` request pool indices (0 for padding).
+          req_pool_indices_cpu: Host ``[>=live_bs]`` request pool indices (for ring floors).
+          live_bs: Number of live requests in the batch.
+          seq_lens: Device ``[pbs]`` pre-verify sequence lengths.
+          live_mask: Device ``[pbs]`` bool mask (False on padded rows).
+          q: Verify/draft block width (``gamma + 1``).
+          temperatures: Device ``[pbs]`` float32 or None when all greedy.
+          top_ks: Device ``[pbs]`` int32 or None when all greedy.
+          rng_step: Device ``[1]`` int64 step counter.
+          sim_accept_len: Forced commit length in ``[1, q]`` when simulating, else 0.
+
+        Returns:
+          Tuple ``(accept_result, next_rng_step, kv_fence_tail)``.
+        """
+        bs = int(seq_lens.shape[0])
+        sampled = temperatures is not None and top_ks is not None
+        cfg = self.config_for(bs=bs, q=q, sampled=sampled, seed_only=False)
+        row_floors = self._row_floors_dev(req_pool_indices_cpu, live_bs, bs)
+        top_ks_in = top_ks if sampled else self._ones_i32(bs)
+        temps_in = temperatures if sampled else self._ones_f32(bs)
+        sim_t = (
+            self._sim_tensor(sim_accept_len) if sim_accept_len > 0 else self.zero_i32_1
+        )
+
+        rank_meta, req_meta = _pack_step_meta_op(
+            self.rank_meta,
+            rng_step,
+            req_pool_indices,
+            seq_lens,
+            row_floors,
+            live_mask,
+            top_ks_in,
+            temps_in,
+            self._zeros_i64(bs),
+            sim_t,
+            cfg.req_meta_rows,
+        )
+        thid_in, aux_in = _pad_token_tensors_op(
+            target_hidden, aux_hidden, cfg.kernel_rows
+        )
+        out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
+            rank_meta,
+            req_meta,
+            thid_in,
+            aux_in,
+            self._weight_list(),
+            self._state_list(),
+            bs,
+            q,
+            sampled,
+            cfg.block_verification,
+            cfg.simulate_mode,
+            False,
+        )
+        return _unpack_step_result_op(
+            out_step,
+            seq_lens,
+            live_mask,
+            rng_step,
+            bs,
+            q,
+            sampled,
+        )
+
+    def seed(
+        self,
+        *,
+        bonus_tokens: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        req_pool_indices_cpu: torch.Tensor,
+        live_bs: int,
+        seq_lens: torch.Tensor,
+        live_mask: torch.Tensor,
+        q: int,
+        temperatures: torch.Tensor | None,
+        top_ks: torch.Tensor | None,
+        rng_step: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run ``seed_only`` draft (Stages 3–4) after ``extend()`` to populate prefetched drafts.
+
+        Returns:
+          Tuple ``(kv_fence_tail, next_rng_step)``.
+        """
+        bs = int(seq_lens.shape[0])
+        sampled = temperatures is not None and top_ks is not None
+        cfg = self.config_for(bs=bs, q=q, sampled=sampled, seed_only=True)
+        row_floors = self._row_floors_dev(req_pool_indices_cpu, live_bs, bs)
+        top_ks_in = top_ks if sampled else self._ones_i32(bs)
+        temps_in = temperatures if sampled else self._ones_f32(bs)
+
+        rank_meta, req_meta = _pack_step_meta_op(
+            self.rank_meta,
+            rng_step,
+            req_pool_indices,
+            seq_lens,
+            row_floors,
+            live_mask,
+            top_ks_in,
+            temps_in,
+            bonus_tokens,
+            self.zero_i32_1,
+            cfg.req_meta_rows,
+        )
+        out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
+            rank_meta,
+            req_meta,
+            self.dummy_thid,
+            self.dummy_aux,
+            self._weight_list(),
+            self._state_list(),
+            bs,
+            q,
+            sampled,
+            cfg.block_verification,
+            SIMULATE_OFF,
+            True,
+        )
+        return _unpack_seed_result_op(out_step, rng_step, sampled)
+
+    def extend_write_kv(
+        self,
+        *,
+        aux_hidden: torch.Tensor,
+        req_pool_indices_cpu: torch.Tensor,
+        prefix_lens: list[int],
+        extend_lens: list[int],
+        req_generation: torch.Tensor,
+    ) -> torch.Tensor:
+        """Record prefix ring floors and scatter prompt ``aux_hidden`` into the FP8 KV ring."""
+        n_reqs = len(extend_lens)
+        if n_reqs > 0:
+            req_rows = req_pool_indices_cpu[:n_reqs]
+            self.floors.record(
+                req_rows=req_rows,
+                prefix_lens=prefix_lens,
+                req_generation=req_generation,
+            )
+            floors_cpu = self.floors.of(req_rows)
+        else:
+            floors_cpu = torch.zeros((0,), dtype=torch.int64)
+
+        padded_rows = int(aux_hidden.shape[0])
+        pos_cpu, req_cpu, ring_cpu = build_extend_ring_indices_cpu(
+            req_pool_indices_cpu=req_pool_indices_cpu,
+            prefix_lens=prefix_lens,
+            extend_lens=extend_lens,
+            floors_cpu=floors_cpu,
+            window=self.window,
+            padded_rows=padded_rows,
+        )
+        dev = self.rank_meta.device
+        return torch.ops.sglang_tpu_pallas.dflash2_extend_kv_write(
+            aux_hidden.to(torch.bfloat16),
+            padded_h2d(pos_cpu, padded_rows, dev),
+            padded_h2d(req_cpu, padded_rows, dev),
+            padded_h2d(ring_cpu, padded_rows, dev),
+            self._ext_weight_list(),
+            [self.kv_k, self.kv_v],
+        )
+
+    def warmup(
+        self,
+        *,
+        batch_buckets: tuple[int, ...],
+        verify_widths: tuple[int, ...],
+        token_buckets: tuple[int, ...],
+        rng_step: torch.Tensor,
+    ) -> None:
+        """Pre-compile all step, seed, verify-token gather, and extend KV write buckets.
+
+        Warmup runs with ``req_pool_indices = 0`` and ``live_mask = False`` so no live
+        request slot (``1..max_reqs-1``) is modified.
+        """
+        dev = self.rank_meta.device
+        with torch.no_grad():
+            if self.simulate_mode != SIMULATE_OFF and verify_widths:
+                for k in range(1, max(verify_widths) + 1):
+                    self._sim_tensor(k)
+            for bs in batch_buckets:
+                padded_h2d(torch.zeros((1,), dtype=torch.int32), bs, dev)
+                padded_h2d(torch.zeros((1,), dtype=torch.int64), bs, dev)
+            for bs, q in itertools.product(batch_buckets, verify_widths):
+                # Keep distinct tensors per argument so TorchDynamo does not emit
+                # aliasing guards (e.g. req_pool_indices is seq_lens / bonus_tokens).
+                bonus_w = torch.zeros((bs,), dtype=torch.int64, device=dev)
+                req_w = torch.zeros((bs,), dtype=torch.int64, device=dev)
+                seq_w = torch.zeros((bs,), dtype=torch.int64, device=dev)
+                live_false = torch.zeros((bs,), dtype=torch.bool, device=dev)
+                zeros_cpu = torch.zeros((bs,), dtype=torch.int64)
+
+                warmup_compiled_op(
+                    _gather_verify_tokens_op,
+                    self.prefetched_ids,
+                    bonus_w,
+                    req_w,
+                    q - 1,
+                )
+
+                target_hid = torch.zeros(
+                    (bs * q, self.hidden), dtype=torch.bfloat16, device=dev
+                )
+                aux = torch.zeros(
+                    (bs * q, self.n_caps * self.hidden),
+                    dtype=torch.bfloat16,
+                    device=dev,
+                )
+                temps_w = torch.ones((bs,), dtype=torch.float32, device=dev)
+                top_ks_w = torch.ones((bs,), dtype=torch.int32, device=dev)
+                for sampled in (False, True):
+                    temps = temps_w if sampled else None
+                    top_ks = top_ks_w if sampled else None
+                    # Warm step program (Stages 1-4)
+                    self.step(
+                        target_hidden=target_hid,
+                        aux_hidden=aux,
+                        req_pool_indices=req_w,
+                        req_pool_indices_cpu=zeros_cpu,
+                        live_bs=0,
+                        seq_lens=seq_w,
+                        live_mask=live_false,
+                        q=q,
+                        temperatures=temps,
+                        top_ks=top_ks,
+                        rng_step=rng_step,
+                        sim_accept_len=1 if self.simulate_mode != SIMULATE_OFF else 0,
+                    )
+                    # Warm seed program (Stages 3-4)
+                    self.seed(
+                        bonus_tokens=bonus_w,
+                        req_pool_indices=req_w,
+                        req_pool_indices_cpu=zeros_cpu,
+                        live_bs=0,
+                        seq_lens=seq_w,
+                        live_mask=live_false,
+                        q=q,
+                        temperatures=temps,
+                        top_ks=top_ks,
+                        rng_step=rng_step,
+                    )
+
+            for tokens in token_buckets:
+                aux_t = torch.zeros(
+                    (tokens, self.n_caps * self.hidden),
+                    dtype=torch.bfloat16,
+                    device=dev,
+                )
+                pos_t = torch.zeros((tokens,), dtype=torch.int32, device=dev)
+                req_t = torch.zeros((tokens,), dtype=torch.int32, device=dev)
+                ring_t = torch.zeros((tokens,), dtype=torch.int32, device=dev)
+                torch.ops.sglang_tpu_pallas.dflash2_extend_kv_write(
+                    aux_t,
+                    pos_t,
+                    req_t,
+                    ring_t,
+                    self._ext_weight_list(),
+                    [self.kv_k, self.kv_v],
+                )

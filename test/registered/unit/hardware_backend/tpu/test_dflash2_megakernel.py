@@ -1,0 +1,1043 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for the DFlash2 Pallas TPU megakernel package and worker wiring."""
+
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import torch
+from torch import nn
+
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang_tpu.compilation.spec_decode_compile_policy_dflash import (
+    DFlashSpecDecodeCompilePolicyMixin,
+)
+from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.experimental.compilation.block_compile_policy import (
+    TpuBlockSpecDecodeCompilePolicyMixin,
+)
+from sglang_tpu.experimental.sampling.sampling_batch_info import HostPaddedSamplingInfo
+from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
+from sglang_tpu.experimental.speculative.spec_types import (
+    AcceptResult,
+    BucketState,
+    SpecState,
+    VerifyRows,
+)
+from sglang_tpu.megakernels.dflash2_megakernel.config import (
+    DECLARED_SCRATCH_BUDGET_BYTES,
+    KERNEL_VMEM_LIMIT_BYTES,
+    LM_TILE_COLS,
+    NVFP4_QBLOCK,
+    SIMULATE_OFF,
+    DFlash2MKConfig,
+    batch_tile_plan,
+    scratch_vmem_bytes,
+    weight_keys_for_config,
+)
+from sglang_tpu.megakernels.dflash2_megakernel.ops import (
+    build_extend_ring_indices_cpu,
+)
+from sglang_tpu.megakernels.dflash2_megakernel.packing import (
+    build_conv_expand_matrix,
+    dequantize_nvfp4_block,
+    pack_dflash2_weights,
+    pack_embed_weights,
+    pack_fc_weight_local,
+    pack_grouped_conv_weights,
+    pack_lm_head_weights,
+    peer_order_host,
+    quantize_fp8_channelwise,
+    quantize_nvfp4_block,
+)
+from sglang_tpu.models.muse_spark import MuseSparkForConditionalGeneration
+
+
+def _make_cfg(
+    *,
+    bs: int = 1,
+    q: int = 8,
+    weight_dtype: str = "fp8",
+    target_lm_dtype: str = "fp8",
+    sampled: bool = False,
+    block_verification: bool = False,
+    simulate_mode: int = SIMULATE_OFF,
+    seed_only: bool = False,
+    tp: int = 8,
+    window: int = 2048,
+) -> DFlash2MKConfig:
+    return DFlash2MKConfig(
+        n_layers=5,
+        hidden=8192,
+        inter=24576,
+        q_heads=8,
+        kv_heads=1,
+        head_dim=128,
+        n_caps=5,
+        window=window,
+        vocab_size=131072,
+        vocab_pad=131072,
+        embed_rows=16384,
+        max_position=131072,
+        mask_token_id=131071,
+        conv_taps=2,
+        conv_group_size=16,
+        sel_rank=256,
+        sel_topk=16,
+        is_causal=False,
+        rms_eps=1e-6,
+        target_output_mult=1.0,
+        target_softcap=0.0,
+        draft_output_mult=1.0,
+        draft_softcap=0.0,
+        tp=tp,
+        bs=bs,
+        q=q,
+        max_reqs=128,
+        weight_dtype=weight_dtype,
+        target_lm_dtype=target_lm_dtype,
+        sampled=sampled,
+        block_verification=block_verification,
+        simulate_mode=simulate_mode,
+        seed_only=seed_only,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Config, tiling plan, and VMEM budget tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bs", [1, 2, 4, 8, 16, 17, 32, 64])
+@pytest.mark.parametrize("q", [4, 6, 8])
+def test_batch_tile_plan_invariants(bs: int, q: int) -> None:
+    n_groups, b_tile, r_chunk = batch_tile_plan(bs, q)
+    assert r_chunk % 8 == 0
+    assert r_chunk >= b_tile * q
+    assert n_groups * b_tile >= bs
+    if n_groups > 1:
+        assert (b_tile * q) % 8 == 0
+    cfg = _make_cfg(bs=bs, q=q).validate()
+    assert cfg.tile_plan == (n_groups, b_tile, r_chunk)
+    assert cfg.req_meta_rows % 8 == 0
+    assert cfg.req_meta_rows >= n_groups * b_tile
+    assert cfg.kernel_rows == n_groups * r_chunk
+    assert cfg.kernel_rows >= bs * q
+    assert cfg.r_draft % 8 == 0
+    assert cfg.r_draft >= b_tile * (q - 1)
+
+
+@pytest.mark.parametrize("bs", [1, 2, 4, 8, 16, 32, 64])
+@pytest.mark.parametrize("q", [4, 6, 8])
+@pytest.mark.parametrize("weight_dtype", ["fp8", "nvfp4"])
+@pytest.mark.parametrize("target_lm_dtype", ["fp8", "bf16"])
+@pytest.mark.parametrize("sampled", [False, True])
+@pytest.mark.parametrize("seed_only", [False, True])
+def test_scratch_vmem_within_budget(
+    bs: int,
+    q: int,
+    weight_dtype: str,
+    target_lm_dtype: str,
+    sampled: bool,
+    seed_only: bool,
+) -> None:
+    cfg = _make_cfg(
+        bs=bs,
+        q=q,
+        weight_dtype=weight_dtype,
+        target_lm_dtype=target_lm_dtype,
+        sampled=sampled,
+        seed_only=seed_only,
+    ).validate()
+    vmem = scratch_vmem_bytes(cfg)
+    assert 0 < vmem <= DECLARED_SCRATCH_BUDGET_BYTES < KERNEL_VMEM_LIMIT_BYTES
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "exc_type"),
+    [
+        ({"tp": 4}, NotImplementedError),
+        ({"q": 1}, ValueError),
+        ({"q": 9}, ValueError),
+        ({"bs": 0}, ValueError),
+        ({"window": 1000}, ValueError),
+        ({"weight_dtype": "int4"}, ValueError),
+        ({"target_lm_dtype": "fp16"}, ValueError),
+        ({"simulate_mode": 99}, ValueError),
+    ],
+)
+def test_config_rejects_invalid_params(kwargs: dict, exc_type: type[Exception]) -> None:
+    with pytest.raises(exc_type):
+        _make_cfg(**kwargs).validate()
+
+
+# ---------------------------------------------------------------------------
+# 2. Packing and quantization tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("rank", list(range(8)))
+def test_peer_order_host_diagonal_first_xor(rank: int) -> None:
+    peers = peer_order_host(rank, 8)
+    assert len(peers) == 8
+    assert peers[-1] == rank
+    assert sorted(peers) == list(range(8))
+    # 2x2x1 TP=8 diagonal-first schedule: 2-hop diagonals (XOR 6, 7) launch first.
+    assert peers[0] == (rank ^ 6)
+    assert peers[1] == (rank ^ 7)
+    assert peers[6] == (rank ^ 1)
+
+
+def test_quantize_fp8_channelwise_accuracy() -> None:
+    torch.manual_seed(0)
+    w = torch.randn(512, 256, dtype=torch.bfloat16) * 0.5
+    q, s = quantize_fp8_channelwise(w)
+    assert q.shape == w.shape
+    assert q.dtype == torch.float8_e4m3fn
+    assert s.shape == (256,)
+    assert s.dtype == torch.float32
+    recon = q.float() * s[None, :]
+    rel_err = (recon - w.float()).abs().mean() / w.float().abs().mean()
+    assert rel_err < 0.05
+
+
+def test_quantize_nvfp4_block_exact_on_grid_and_bounded_on_gaussian() -> None:
+    # Exact representable E2M1 grid values scaled by 1.0 (amax = 6.0 -> scale = 1.0).
+    grid = torch.tensor(
+        [
+            -6.0,
+            -4.0,
+            -3.0,
+            -2.0,
+            -1.5,
+            -1.0,
+            -0.5,
+            0.0,
+            0.5,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            6.0,
+        ],
+        dtype=torch.float32,
+    )
+    idx = torch.arange(NVFP4_QBLOCK * 2 * 16) % len(grid)
+    w_exact = grid[idx].reshape(NVFP4_QBLOCK * 2, 16)
+    packed, scales = quantize_nvfp4_block(w_exact)
+    assert packed.dtype == torch.int32
+    assert packed.shape == (NVFP4_QBLOCK * 2 // 8, 16)
+    assert scales.dtype == torch.bfloat16
+    assert scales.shape == (2, 16)
+    recon = dequantize_nvfp4_block(packed, scales)
+    assert torch.allclose(recon, w_exact, atol=1e-4, rtol=1e-4)
+
+    # Gaussian round-trip bound.
+    torch.manual_seed(1)
+    w_rand = torch.randn(512, 64, dtype=torch.bfloat16) * 0.25
+    p_rand, s_rand = quantize_nvfp4_block(w_rand)
+    r_rand = dequantize_nvfp4_block(p_rand, s_rand)
+    rel_err = (r_rand - w_rand.float()).abs().mean() / w_rand.float().abs().mean()
+    assert rel_err < 0.16
+
+
+def test_build_conv_expand_matrix_matches_repeat() -> None:
+    expand = build_conv_expand_matrix(conv_group_size=16, device=torch.device("cpu"))
+    assert expand.shape == (128, 2048)
+    assert expand.dtype == torch.float8_e4m3fn
+    torch.manual_seed(2)
+    d = torch.randn(4, 128, dtype=torch.float32)
+    out = d @ expand.float()
+    expected = torch.cat(
+        [
+            d[:, :64].repeat_interleave(16, dim=1),
+            d[:, 64:].repeat_interleave(16, dim=1),
+        ],
+        dim=1,
+    )
+    assert torch.allclose(out, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "layout",
+    ["column_parallel", "fc_tp_columns", "row_parallel", "replicated"],
+)
+def test_pack_fc_weight_local_all_layouts(layout: str) -> None:
+    from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
+
+    torch.manual_seed(3)
+    tp = 8
+    n_caps = 5
+    h = 64
+    hl = h // tp
+    full_w = torch.randn(h, n_caps * h, dtype=torch.bfloat16)
+    x = torch.randn(4, n_caps * h, dtype=torch.bfloat16)
+
+    parts = []
+    for rank in range(tp):
+        fc_tp_cols = None
+        all_gather_fn = None
+        if layout == "column_parallel":
+            fc = ColumnParallelLinear.__new__(ColumnParallelLinear)
+            nn.Module.__init__(fc)
+            fc.weight = nn.Parameter(full_w[rank * hl : (rank + 1) * hl, :].clone())
+        elif layout == "fc_tp_columns":
+            fc = nn.Linear(n_caps * h, hl, bias=False, dtype=torch.bfloat16)
+            fc.weight.data.copy_(full_w[rank * hl : (rank + 1) * hl, :])
+            fc_tp_cols = (rank * hl, (rank + 1) * hl)
+        elif layout == "row_parallel":
+            in_local = (n_caps * h) // tp
+            fc = RowParallelLinear.__new__(RowParallelLinear)
+            nn.Module.__init__(fc)
+            fc.weight = nn.Parameter(
+                full_w[:, rank * in_local : (rank + 1) * in_local].clone()
+            )
+            all_gather_fn = lambda _t, dim=1: full_w
+        else:
+            fc = nn.Linear(n_caps * h, h, bias=False, dtype=torch.bfloat16)
+            fc.weight.data.copy_(full_w)
+
+        draft_stub = SimpleNamespace(
+            fc=fc,
+            config=SimpleNamespace(hidden_size=h),
+            num_context_features=n_caps,
+            fc_tp_columns=fc_tp_cols,
+        )
+        w_local = pack_fc_weight_local(
+            draft_stub, tp_rank=rank, tp_size=tp, all_gather_fn=all_gather_fn
+        )
+        assert w_local.shape == (n_caps, h, hl)
+        y_local = sum(
+            x[:, k * h : (k + 1) * h].float() @ w_local[k].float()
+            for k in range(n_caps)
+        )
+        parts.append(y_local)
+
+    y_packed = torch.cat(parts, dim=1)
+    y_ref = x.float() @ full_w.float().t()
+    assert torch.allclose(y_packed, y_ref, atol=1e-2, rtol=1e-2)
+
+
+def test_pack_grouped_conv_weights_shapes_and_values() -> None:
+    torch.manual_seed(4)
+    h, tp, conv_taps, gs = 256, 8, 2, 2
+    hl = h // tp  # 32
+    num_groups = h // gs  # 128
+    g_local = num_groups // tp  # 16
+    conv = SimpleNamespace(
+        taps=conv_taps,
+        num_groups=num_groups,
+        group_size=gs,
+        kernel_projection=nn.Linear(
+            h, 2 * conv_taps * num_groups, bias=False, dtype=torch.bfloat16
+        ),
+        base_kernel=nn.Parameter(torch.randn(2, conv_taps, h, dtype=torch.bfloat16)),
+    )
+    wkp_kn, base0, base1 = pack_grouped_conv_weights(conv, tp_rank=3, tp_size=tp)
+    assert wkp_kn.shape == (h, 2 * conv_taps * g_local)
+    assert base0.shape == (conv_taps, h)
+    assert base1.shape == (conv_taps, hl)
+    assert torch.equal(base0, conv.base_kernel[0])
+    assert torch.equal(base1, conv.base_kernel[1, :, 3 * hl : 4 * hl])
+    # Verify matmul output matches reshaping kernel_projection output to [T, 2, taps, num_groups].
+    x = torch.randn(4, h, dtype=torch.bfloat16)
+    ref_4d = (x.float() @ conv.kernel_projection.weight.float().t()).view(
+        4, 2, conv_taps, num_groups
+    )
+    got = x.float() @ wkp_kn.float()
+    g0, g1 = 3 * g_local, 4 * g_local
+    exp_d0 = ref_4d[:, 0, :, g0:g1].reshape(4, conv_taps * g_local)
+    exp_d1 = ref_4d[:, 1, :, g0:g1].reshape(4, conv_taps * g_local)
+    assert torch.allclose(got[:, : conv_taps * g_local], exp_d0, atol=1e-2, rtol=1e-2)
+    assert torch.allclose(got[:, conv_taps * g_local :], exp_d1, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("target_lm_dtype", ["fp8", "bf16"])
+@pytest.mark.parametrize("reuse_fp8_method", [False, True])
+def test_pack_lm_head_weights_fp8_bf16_and_reuse(
+    target_lm_dtype: str, reuse_fp8_method: bool
+) -> None:
+    torch.manual_seed(5)
+    h = 128
+    # Unaligned shard width (1000 < 1024) tests padding to LM_TILE_COLS = 1024.
+    shard_v = 1000
+    w_bf16 = torch.randn(shard_v, h, dtype=torch.bfloat16)
+    lm_head = SimpleNamespace(
+        weight=nn.Parameter(w_bf16),
+        shard_indices=SimpleNamespace(
+            org_vocab_start_index=2000, num_org_elements=shard_v
+        ),
+        org_vocab_size=8000,
+    )
+    if reuse_fp8_method:
+        fp8_w = torch.randn(h, shard_v).to(torch.float8_e4m3fn)
+        fp8_s = torch.rand(1, shard_v, dtype=torch.float32) + 0.1
+        lm_head.fp8_w8k = fp8_w
+        lm_head.fp8_scale = fp8_s
+
+    lm_fp8, lm_fp8_s, lm_bf16, vocab_start, num_org_vocab, vocab_pad = (
+        pack_lm_head_weights(lm_head, target_lm_dtype=target_lm_dtype)
+    )
+    assert vocab_start == 2000
+    assert num_org_vocab == shard_v
+    assert vocab_pad == LM_TILE_COLS
+    assert lm_fp8.shape == (1, h, LM_TILE_COLS)
+    assert lm_fp8.dtype == torch.float8_e4m3fn
+    assert lm_fp8_s.shape == (8, LM_TILE_COLS)
+    # Padded tail columns [1000:1024] must be zero.
+    assert lm_fp8[0, :, shard_v:].float().abs().sum().item() == 0.0
+    assert lm_fp8_s[0, shard_v:].abs().sum().item() == 0.0
+    if reuse_fp8_method:
+        assert torch.equal(lm_fp8[0, :, :shard_v], fp8_w)
+        assert torch.equal(lm_fp8_s[0, :shard_v], fp8_s[0])
+    if target_lm_dtype == "bf16":
+        assert lm_bf16 is not None
+        assert lm_bf16.shape == (1, 2, h // 2, LM_TILE_COLS)
+        assert lm_bf16.dtype == torch.bfloat16
+        assert torch.equal(lm_bf16[0, 0, :, :shard_v], w_bf16.t()[: h // 2])
+        assert torch.equal(lm_bf16[0, 1, :, :shard_v], w_bf16.t()[h // 2 :])
+    else:
+        assert lm_bf16 is None
+
+
+@pytest.mark.parametrize("normalized", [False, True])
+def test_pack_embed_weights_zero_copy_and_mask_row(normalized: bool) -> None:
+    torch.manual_seed(6)
+    emb_rows, h = 64, 32
+    raw = nn.Embedding(emb_rows, h, dtype=torch.bfloat16)
+    raw.shard_indices = SimpleNamespace(
+        org_vocab_start_index=128, num_org_elements=emb_rows
+    )
+    mod = SimpleNamespace(_embedding=raw, eps=1e-6) if normalized else raw
+    mask_id = 135
+    embed_w, mask_emb, emb_start, emb_num, embed_norm_eps = pack_embed_weights(
+        mod, mask_token_id=mask_id, tp_rank=2, tp_size=8, all_reduce_fn=lambda x: x
+    )
+    assert embed_w.data_ptr() == raw.weight.data_ptr()
+    assert emb_start == 128
+    assert emb_num == emb_rows
+    assert mask_emb.shape == (8, h)
+    ref = raw.weight[mask_id - 128].float()
+    if normalized:
+        assert embed_norm_eps == pytest.approx(1e-6)
+        ref = ref * torch.rsqrt((ref * ref).mean() + 1e-6)
+    else:
+        assert embed_norm_eps == 0.0
+    assert torch.allclose(mask_emb[0], ref.to(torch.bfloat16), atol=1e-2, rtol=1e-2)
+
+
+@pytest.fixture(scope="module")
+def _muse_shaped_models():
+    """Minimal MuseSpark + DFlash2DraftModel pair with real geometry (H=8192, 5L, IL=512)."""
+    from sglang.srt.layers.radix_attention import AttentionType
+
+    torch.manual_seed(7)
+    tp, n_layers, n_caps = 8, 5, 5
+    h = 8192
+    hl = h // tp  # 1024
+    inter = 4096  # il = 512 (1 wgu chunk; divisible by 512 and 256)
+    il = inter // tp
+    q_heads, kv_heads, hd = 8, 1, 128
+    q_dim, kv_dim = q_heads * hd, kv_heads * hd
+    conv_taps, gs = 2, 16
+    num_groups = h // gs  # 512
+    sel_rank, sel_topk = 256, 16
+    vocab_local = 1024
+    vocab_size = vocab_local * tp
+
+    def _lin(in_f, out_f):
+        return nn.Linear(in_f, out_f, bias=False, dtype=torch.bfloat16)
+
+    def _norm(dim):
+        return SimpleNamespace(
+            weight=nn.Parameter(torch.ones(dim, dtype=torch.bfloat16))
+        )
+
+    def _conv():
+        return SimpleNamespace(
+            taps=conv_taps,
+            num_groups=num_groups,
+            group_size=gs,
+            kernel_projection=_lin(h, 2 * conv_taps * num_groups),
+            base_kernel=nn.Parameter(
+                torch.zeros(2, conv_taps, h, dtype=torch.bfloat16)
+            ),
+        )
+
+    rotary = SimpleNamespace(
+        is_neox_style=True,
+        rotary_dim=hd,
+        cos_sin_cache=torch.randn(512, hd, dtype=torch.float32),
+    )
+    layers = []
+    for _ in range(n_layers):
+        attn = SimpleNamespace(
+            qkv_proj=_lin(h, q_dim + 2 * kv_dim),
+            o_proj=_lin(q_dim, h),
+            q_norm=_norm(hd),
+            k_norm=_norm(hd),
+            num_heads=q_heads,
+            num_kv_heads=kv_heads,
+            head_dim=hd,
+            q_size=q_dim,
+            kv_size=kv_dim,
+            v_scale=None,
+            attention_sink_bias=None,
+            sliding_window_size=2047,
+            attn_type=AttentionType.ENCODER_ONLY,
+            rotary_emb=rotary,
+        )
+        mlp = SimpleNamespace(
+            gate_up_proj=_lin(h, 2 * il),
+            down_proj=_lin(il, h),
+        )
+        layers.append(
+            SimpleNamespace(
+                input_layernorm=_norm(h),
+                post_attention_layernorm=_norm(h),
+                attention_conv=_conv(),
+                mlp_conv=_conv(),
+                self_attn=attn,
+                mlp=mlp,
+            )
+        )
+
+    fc = _lin(n_caps * h, hl)
+    sel = SimpleNamespace(
+        hidden_projection=_lin(h, sel_rank),
+        predecessor_codebook=nn.Parameter(
+            torch.randn(vocab_size, sel_rank, dtype=torch.bfloat16)
+        ),
+        successor_codebook=nn.Parameter(
+            torch.randn(vocab_size, sel_rank, dtype=torch.bfloat16)
+        ),
+        top_k=sel_topk,
+    )
+    embed_raw = nn.Embedding(vocab_local, h, dtype=torch.bfloat16)
+    embed_raw.shard_indices = SimpleNamespace(
+        org_vocab_start_index=0, num_org_elements=vocab_local
+    )
+    embed_wrapped = SimpleNamespace(_embedding=embed_raw, eps=1e-5)
+
+    draft_cfg = SimpleNamespace(
+        hidden_size=h,
+        intermediate_size=inter,
+        num_hidden_layers=n_layers,
+        sliding_window=2048,
+        rms_norm_eps=1e-5,
+        vocab_size=vocab_size,
+        use_gemma_norm=False,
+    )
+    draft_model = SimpleNamespace(
+        config=draft_cfg,
+        draft_config=SimpleNamespace(
+            output_multiplier=1.0, final_logit_softcapping=0.0
+        ),
+        num_context_features=n_caps,
+        fc_tp_columns=(0, hl),
+        fc=fc,
+        hidden_norm=_norm(h),
+        norm=_norm(h),
+        layers=layers,
+        candidate_selector=sel,
+        embed_tokens=embed_wrapped,
+    )
+    lm_head_mod = SimpleNamespace(
+        weight=nn.Parameter(torch.randn(vocab_local, h, dtype=torch.bfloat16)),
+        shard_indices=SimpleNamespace(
+            org_vocab_start_index=0, num_org_elements=vocab_local
+        ),
+        org_vocab_size=vocab_size,
+    )
+    target_model = SimpleNamespace(
+        get_input_embeddings=lambda: embed_wrapped,
+        lm_head=lm_head_mod,
+        text_config=SimpleNamespace(
+            output_multiplier=0.5, final_logit_softcapping=20.0
+        ),
+    )
+    return draft_model, target_model
+
+
+@pytest.mark.parametrize("weight_dtype", ["fp8", "nvfp4"])
+@pytest.mark.parametrize("target_lm_dtype", ["fp8", "bf16"])
+def test_pack_dflash2_weights_full_key_set(
+    _muse_shaped_models, weight_dtype: str, target_lm_dtype: str
+) -> None:
+    """Pack a MuseSpark-geometry DFlash2DraftModel and validate keys, dtypes, and config."""
+    draft_model, target_model = _muse_shaped_models
+    weights, meta = pack_dflash2_weights(
+        draft_model,
+        target_model,
+        mask_token_id=7,
+        weight_dtype=weight_dtype,
+        target_lm_dtype=target_lm_dtype,
+        tp_rank=0,
+        tp_size=8,
+        all_reduce_fn=lambda x: x,
+    )
+    cfg_probe = DFlash2MKConfig(
+        n_layers=meta["n_layers"],
+        hidden=meta["hidden"],
+        inter=meta["inter"],
+        q_heads=meta["q_heads"],
+        kv_heads=meta["kv_heads"],
+        head_dim=meta["head_dim"],
+        n_caps=meta["n_caps"],
+        window=meta["window"],
+        vocab_size=meta["vocab_size"],
+        vocab_pad=meta["vocab_pad"],
+        embed_rows=meta["embed_rows"],
+        max_position=meta["max_position"],
+        mask_token_id=meta["mask_token_id"],
+        conv_taps=meta["conv_taps"],
+        conv_group_size=meta["conv_group_size"],
+        sel_rank=meta["sel_rank"],
+        sel_topk=meta["sel_topk"],
+        is_causal=meta["is_causal"],
+        rms_eps=meta["rms_eps"],
+        embed_norm_eps=meta["embed_norm_eps"],
+        target_output_mult=meta["target_output_mult"],
+        target_softcap=meta["target_softcap"],
+        draft_output_mult=meta["draft_output_mult"],
+        draft_softcap=meta["draft_softcap"],
+        tp=8,
+        bs=1,
+        q=8,
+        max_reqs=16,
+        weight_dtype=weight_dtype,
+        target_lm_dtype=target_lm_dtype,
+    ).validate()
+    expected_keys = set(weight_keys_for_config(cfg_probe))
+    assert expected_keys == set(weights.keys())
+    assert meta["embed_norm_eps"] == pytest.approx(1e-5)
+    assert meta["target_output_mult"] == pytest.approx(0.5)
+    assert meta["target_softcap"] == pytest.approx(20.0)
+    assert meta["weight_dtype"] == weight_dtype
+    assert meta["target_lm_dtype"] == target_lm_dtype
+    if weight_dtype == "nvfp4":
+        assert weights["wfc"].dtype == torch.int32
+        assert weights["s_wfc"].dtype == torch.bfloat16
+    else:
+        assert weights["wfc"].dtype == torch.float8_e4m3fn
+        assert weights["sc_fp8"].dtype == torch.float32
+
+
+# ---------------------------------------------------------------------------
+# 3. Extend ring index builder tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "reqs,padded_rows",
+    [
+        ([], 64),
+        ([(1, 0, 50, 0)], 64),
+        ([(2, 3000, 40, 3000)], 64),
+        ([(1, 0, 3500, 0)], 4096),
+        ([(1, 0, 2500, 0), (3, 1000, 300, 1000), (5, 500, 2100, 0)], 5120),
+    ],
+)
+def test_build_extend_ring_indices_cpu_unique_and_bounded(
+    reqs: list[tuple[int, int, int, int]], padded_rows: int
+) -> None:
+    window = 2048
+    req_ids = torch.tensor([r[0] for r in reqs], dtype=torch.int64)
+    prefix_lens = [r[1] for r in reqs]
+    extend_lens = [r[2] for r in reqs]
+    floors = torch.tensor([r[3] for r in reqs], dtype=torch.int64)
+
+    pos, req_slots, ring_slots = build_extend_ring_indices_cpu(
+        req_pool_indices_cpu=req_ids,
+        prefix_lens=prefix_lens,
+        extend_lens=extend_lens,
+        floors_cpu=floors,
+        window=window,
+        padded_rows=padded_rows,
+    )
+    assert pos.shape == req_slots.shape == ring_slots.shape == (padded_rows,)
+    assert pos.dtype == req_slots.dtype == ring_slots.dtype == torch.int32
+
+    # Every non-zero (req_slot, ring_slot) pair must be strictly unique!
+    live_mask = req_slots > 0
+    pairs = list(zip(req_slots[live_mask].tolist(), ring_slots[live_mask].tolist()))
+    assert len(pairs) == len(set(pairs))
+    assert all(0 <= rs < window for _, rs in pairs)
+
+    # Trailing padding rows must route to reserved slot (0, 0).
+    total_live = sum(extend_lens)
+    assert (req_slots[total_live:] == 0).all()
+    assert (ring_slots[total_live:] == 0).all()
+
+    # Exact count of kept tokens per request: min(extend_len, window).
+    expected_kept = sum(min(el, window) for el in extend_lens)
+    assert int(live_mask.sum()) == expected_kept
+
+
+# ---------------------------------------------------------------------------
+# 4. Integration wiring tests (MuseSpark, compile policies, TpuBlockSpecWorker)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "flag,pp,capture,mode,expected",
+    [
+        (True, 1, True, ForwardMode.TARGET_VERIFY, True),
+        (False, 1, True, ForwardMode.TARGET_VERIFY, False),
+        (True, 2, True, ForwardMode.TARGET_VERIFY, False),
+        (True, 1, False, ForwardMode.TARGET_VERIFY, False),
+        (True, 1, True, ForwardMode.EXTEND, False),
+        (True, 1, True, ForwardMode.DECODE, False),
+    ],
+)
+def test_muse_spark_skip_target_verify_lm_head(
+    flag: bool, pp: int, capture: bool, mode: ForwardMode, expected: bool
+) -> None:
+    model = object.__new__(MuseSparkForConditionalGeneration)
+    model.pp_group = SimpleNamespace(world_size=pp)
+    model.capture_aux_hidden_states = capture
+    fb = SimpleNamespace(forward_mode=mode)
+    with patch.object(tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL, "get", return_value=flag):
+        assert model.skip_target_verify_lm_head(fb) is expected
+
+
+def test_compile_policies_honor_dflash2_megakernel_flag() -> None:
+    block_policy = object.__new__(TpuBlockSpecDecodeCompilePolicyMixin)
+    block_policy.is_draft_worker = False
+    block_policy._distributed_top_k_width = lambda: 64
+    with patch.object(tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL, "get", return_value=True):
+        assert block_policy.target_verify_logits_output_modes() == (
+            LogitsOutputMode.FULL_VOCAB,
+        )
+        block_policy.is_draft_worker = True
+        # Must return early without touching b_bucketer or compiling draft blocks.
+        block_policy.b_bucketer = None
+        block_policy.precompile_draft(
+            draft_attn_backend=None, kv_writer=lambda **kw: None, block_width=8
+        )
+
+    dflash_policy = object.__new__(DFlashSpecDecodeCompilePolicyMixin)
+    with patch.object(tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL, "get", return_value=True):
+        # Must skip layer rewriting without touching runtime context or model_runner.
+        dflash_policy._rewrite_draft_layers()
+
+
+@pytest.mark.parametrize(
+    "top_ks,top_ps,min_ps,is_all_greedy,should_raise",
+    [
+        ([1, 1], [1.0, 1.0], [0.0, 0.0], True, False),
+        ([64, 32], [1.0, 1.0], [0.0, 0.0], False, False),
+        ([1, 16], [0.8, 1.0], [0.2, 0.0], False, False),  # greedy row filters ignored
+        ([64, 32], [0.95, 1.0], [0.0, 0.0], False, True),  # top_p < 1.0 rejected
+        ([64, 32], [1.0, 1.0], [0.05, 0.0], False, True),  # min_p > 0.0 rejected
+        ([128, 32], [1.0, 1.0], [0.0, 0.0], False, True),  # top_k > 64 rejected
+    ],
+)
+def test_block_spec_worker_check_supported_sampling_filters(
+    top_ks: list[int],
+    top_ps: list[float],
+    min_ps: list[float],
+    is_all_greedy: bool,
+    should_raise: bool,
+) -> None:
+    worker = object.__new__(TpuBlockSpecWorker)
+    worker._bsearch_filtering = True
+    worker._block_draft_worker = SimpleNamespace(dflash2_megakernel=object())
+    sampling_info = SimpleNamespace(
+        is_all_greedy=is_all_greedy,
+        top_ks=torch.tensor(top_ks, dtype=torch.int32),
+        top_ps=torch.tensor(top_ps, dtype=torch.float32),
+        min_ps=torch.tensor(min_ps, dtype=torch.float32),
+        vocab_size=131072,
+        logit_bias=None,
+        acc_additive_penalties=None,
+        acc_scaling_penalties=None,
+        penalizer_orchestrator=None,
+        has_custom_logit_processor=False,
+        sampling_seed=None,
+    )
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        is_extend_in_batch=False,
+        has_grammar=False,
+        return_logprob=False,
+        sampling_info=sampling_info,
+    )
+    if should_raise:
+        with pytest.raises(NotImplementedError):
+            worker._check_supported(batch=batch, pp_proxy_tensors=None)
+    else:
+        worker._check_supported(batch=batch, pp_proxy_tensors=None)
+
+
+def test_block_spec_worker_fused_step_and_slot_reordering() -> None:
+    """Verify fused step calls build_verify_tokens -> target verify -> mk.step,
+    clears last_hidden_states, and tracks req_pool_indices across batch reordering."""
+    bs, q, gamma, h = 2, 4, 3, 16
+    worker = object.__new__(TpuBlockSpecWorker)
+    worker.device = "cpu"
+    worker.num_drafts = gamma
+    worker.num_verify_rows = q
+    worker._simulate_acc_len = 0
+    worker._sampled_drafts = True
+    worker._target_has_linear_attn = False
+    worker._rng_step = torch.tensor([5], dtype=torch.int64)
+    worker._rank_check_interval = 0
+    worker._tp_group = SimpleNamespace(world_size=1)
+    worker._target_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            ngram_embedding_manager=SimpleNamespace(engram_hasher=None)
+        )
+    )
+
+    dummy_accept = AcceptResult(
+        num_correct_drafts=torch.tensor([2, 1], dtype=torch.int64),
+        bonus_tokens=torch.tensor([42, 99], dtype=torch.int64),
+        accept_tokens=torch.tensor(
+            [[10, 11, 42, -1], [20, 99, -1, -1]], dtype=torch.int64
+        ),
+        accept_lens=torch.tensor([3, 2], dtype=torch.int32),
+        next_seq_lens=torch.tensor([13, 22], dtype=torch.int64),
+        window_tokens=torch.zeros(bs * q, dtype=torch.int64),
+        window_seq_lens=torch.tensor([14, 24], dtype=torch.int64),
+        live_mask=torch.tensor([True, True]),
+        last_steps=torch.tensor([2, 1], dtype=torch.int64),
+    )
+    mk = MagicMock()
+    mk.build_verify_tokens.return_value = torch.arange(bs * q, dtype=torch.int64)
+    mk.step.return_value = (
+        dummy_accept,
+        torch.tensor([6], dtype=torch.int64),
+        torch.tensor([3.0], dtype=torch.float32),
+    )
+    worker._block_draft_worker = SimpleNamespace(dflash2_megakernel=mk, kv_ring=None)
+
+    rows = VerifyRows(
+        positions=torch.zeros((bs, q), dtype=torch.int64),
+        cache_locs=torch.zeros((bs, q), dtype=torch.int64),
+        flat_positions=torch.zeros((bs * q,), dtype=torch.int64),
+        flat_cache_locs=torch.zeros((bs * q,), dtype=torch.int64),
+        first_cache_locs=torch.zeros((bs,), dtype=torch.int64),
+    )
+    logits_out = LogitsProcessorOutput(
+        next_token_logits=None,
+        hidden_states=torch.zeros((bs * q, 5 * h), dtype=torch.bfloat16),
+        last_hidden_states=torch.zeros((bs * q, h), dtype=torch.bfloat16),
+    )
+    worker.select_step_rows = MagicMock(return_value=rows)
+    worker._forward_target_verify = MagicMock(return_value=logits_out)
+
+    # Non-contiguous req_pool_indices simulating post filter_batch / merge_batch order.
+    req_slots = torch.tensor([7, 3], dtype=torch.int64)
+    state = SpecState(
+        bonus_tokens=torch.tensor([5, 8], dtype=torch.int64),
+        seq_lens=torch.tensor([10, 20], dtype=torch.int64),
+        req_pool_indices=req_slots,
+    )
+    bucket = BucketState(
+        key=req_slots,
+        state=state,
+        live_mask=torch.tensor([True, True]),
+        temperatures=torch.tensor([0.6, 0.8], dtype=torch.float32),
+        top_ks=torch.tensor([64, 32], dtype=torch.int32),
+    )
+    verify_input = SimpleNamespace(
+        seq_lens_cpu=torch.tensor([10, 20], dtype=torch.int64),
+        req_pool_indices_cpu=req_slots,
+    )
+    batch = SimpleNamespace(seq_lens_cpu=torch.tensor([10, 20], dtype=torch.int64))
+
+    committed, returned_logits, returned_accept = worker.step(
+        batch, bucket, verify_input
+    )
+
+    mk.build_verify_tokens.assert_called_once()
+    assert torch.equal(
+        mk.build_verify_tokens.call_args.kwargs["req_pool_indices"], req_slots
+    )
+    assert (
+        worker._forward_target_verify.call_args.kwargs["logits_output_mode"]
+        == LogitsOutputMode.FULL_VOCAB
+    )
+    mk.step.assert_called_once()
+    assert torch.equal(mk.step.call_args.kwargs["req_pool_indices"], req_slots)
+    assert returned_logits.last_hidden_states is None
+    assert returned_accept is dummy_accept
+    assert int(worker._rng_step.item()) == 6
+    assert torch.equal(committed.state.req_pool_indices, req_slots)
+    assert torch.equal(committed.state.bonus_tokens, dummy_accept.bonus_tokens)
+    assert torch.equal(committed.state.seq_lens, dummy_accept.next_seq_lens)
+
+
+def test_block_spec_worker_extend_writes_kv_and_seeds() -> None:
+    """Verify extend() routes through mk.extend_write_kv + mk.seed and updates rng_step."""
+    worker = object.__new__(TpuBlockSpecWorker)
+    worker.device = "cpu"
+    worker.num_drafts = 7
+    worker.num_verify_rows = 8
+    worker._sampled_drafts = True
+    worker._rng_step = torch.tensor([0], dtype=torch.int64)
+    worker._host_metadata_cache = SimpleNamespace(get_by_value=lambda _k, t, _dev: t)
+    worker._pad_bs = lambda n: 2 if n <= 2 else 4
+    worker.sync_target_tokens = lambda t: t
+    worker._target_worker = SimpleNamespace(
+        forward_batch_generation=MagicMock(
+            return_value=SimpleNamespace(
+                next_token_ids=torch.tensor([111, 222, 0, 0], dtype=torch.int64),
+                logits_output=LogitsProcessorOutput(
+                    next_token_logits=None,
+                    hidden_states=torch.zeros((64, 80), dtype=torch.bfloat16),
+                ),
+            )
+        ),
+        model_runner=SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(
+                req_generation=torch.tensor([0, 1, 1, 1], dtype=torch.int64)
+            )
+        ),
+    )
+
+    mk = MagicMock()
+    mk.extend_write_kv.return_value = torch.tensor([1.0], dtype=torch.float32)
+    mk.seed.return_value = (
+        torch.tensor([2.0], dtype=torch.float32),
+        torch.tensor([1], dtype=torch.int64),
+    )
+    worker._block_draft_worker = SimpleNamespace(dflash2_megakernel=mk, kv_ring=None)
+
+    sampling_info = HostPaddedSamplingInfo(
+        temperatures=torch.tensor([[0.6], [0.8]], dtype=torch.float32),
+        top_ps=torch.tensor([1.0, 1.0], dtype=torch.float32),
+        top_ks=torch.tensor([64, 32], dtype=torch.int32),
+        min_ps=torch.tensor([0.0, 0.0], dtype=torch.float32),
+        is_all_greedy=False,
+        is_any_greedy=False,
+        need_top_p_sampling=False,
+        need_top_k_sampling=True,
+        need_min_p_sampling=False,
+        vocab_size=131072,
+        device="cpu",
+        host_pad_bs=worker._pad_bs,
+        real_batch_size=2,
+    )
+    batch = SimpleNamespace(
+        reqs=[object(), object()],
+        seq_lens=torch.tensor([10, 25], dtype=torch.int64),
+        req_pool_indices=torch.tensor([3, 1], dtype=torch.int64),
+        req_pool_indices_cpu=torch.tensor([3, 1], dtype=torch.int32),
+        prefix_lens=[0, 5],
+        extend_lens=[10, 20],
+        sampling_info=sampling_info,
+    )
+
+    res = worker.extend(batch, pp_proxy_tensors=None)
+    mk.extend_write_kv.assert_called_once()
+    mk.seed.assert_called_once()
+    assert mk.seed.call_args.kwargs["req_pool_indices"].dtype == torch.int64
+    assert int(worker._rng_step.item()) == 1
+    assert res.logits_output.hidden_states is None
+    assert torch.equal(res.next_draft_input.kv_fence_tail, torch.tensor([2.0]))
+    assert torch.equal(res.next_draft_input.bonus_tokens, torch.tensor([111, 222]))
+
+
+def test_dflash2_megakernel_warmup_uses_distinct_tensors_and_canonical_dtypes(
+    _muse_shaped_models,
+) -> None:
+    """Guard against TorchDynamo aliasing and dtype-mismatch recompiles after warmup freeze."""
+    from sglang_tpu.megakernels.dflash2_megakernel import ops as mk_ops
+
+    draft, target = _muse_shaped_models
+    weights, meta = pack_dflash2_weights(
+        draft,
+        target,
+        mask_token_id=7,
+        weight_dtype="fp8",
+        target_lm_dtype="fp8",
+        tp_rank=0,
+        tp_size=8,
+        all_reduce_fn=lambda x: x,
+    )
+    mk = mk_ops.DFlash2Megakernel(meta=meta, weights=weights, max_reqs=4)
+
+    pack_calls: list[tuple[torch.Tensor, ...]] = []
+    gather_calls: list[tuple[torch.Tensor, ...]] = []
+
+    orig_pack = mk_ops._pack_step_meta_op
+    orig_gather = mk_ops._gather_verify_tokens_op
+
+    def spy_pack(*args):
+        pack_calls.append(args)
+        return orig_pack(*args)
+
+    def spy_gather(*args):
+        gather_calls.append(args)
+        return orig_gather(*args)
+
+    def fake_step(rank_meta, req_meta, *rest):
+        return torch.zeros((req_meta.shape[0], 16), dtype=torch.int32)
+
+    def fake_ext(*args):
+        return torch.zeros((1,), dtype=torch.float32)
+
+    with (
+        patch.object(mk_ops, "_pack_step_meta_op", side_effect=spy_pack),
+        patch.object(mk_ops, "_gather_verify_tokens_op", side_effect=spy_gather),
+        patch.object(
+            mk_ops,
+            "warmup_compiled_op",
+            side_effect=lambda fn, *a, **kw: fn(*a, **kw),
+        ),
+        patch.object(
+            torch.ops.sglang_tpu_pallas,
+            "dflash2_step",
+            side_effect=fake_step,
+            create=True,
+        ),
+        patch.object(
+            torch.ops.sglang_tpu_pallas,
+            "dflash2_extend_kv_write",
+            side_effect=fake_ext,
+            create=True,
+        ),
+    ):
+        mk.warmup(
+            batch_buckets=(1, 2),
+            verify_widths=(8,),
+            token_buckets=(64,),
+            rng_step=torch.zeros((1,), dtype=torch.int64),
+        )
+
+    assert len(gather_calls) == 2
+    for _, bonus_t, req_t, _gamma in gather_calls:
+        assert bonus_t is not req_t
+        assert bonus_t.dtype == torch.int64
+        assert req_t.dtype == torch.int64
+
+    assert len(pack_calls) == 8  # 2 batch buckets x 2 sampled x (step + seed)
+    expected_dtypes = (
+        torch.int32,  # base_rank_meta
+        torch.int64,  # rng_step
+        torch.int64,  # req_pool_indices
+        torch.int64,  # seq_lens
+        torch.int32,  # row_floors
+        torch.bool,  # live_mask
+        torch.int32,  # top_ks
+        torch.float32,  # temperatures
+        torch.int64,  # seed_bonus
+        torch.int32,  # sim_accept_len
+    )
+    for call in pack_calls:
+        tensors = call[:10]
+        assert len({id(t) for t in tensors}) == len(tensors)
+        assert tuple(t.dtype for t in tensors) == expected_dtypes
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
