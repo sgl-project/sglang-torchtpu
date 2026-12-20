@@ -137,26 +137,9 @@ def poll_and_all_reduce_prefill_pp(
     return polls
 
 
-# (rid, bootstrap_room): a prefill transfer's PP release-consensus vote.
-PPTransferVoteKey = Tuple[str, Optional[int]]
-
-# ("drained", rid, bootstrap_room): a held prefill sender's PP drain vote.
-PPDrainVoteKey = Tuple[str, str, Optional[int]]
-
-
-def pp_transfer_vote_key(req: Req) -> PPTransferVoteKey:
-    """The PP release-consensus key of a prefill transfer. A retry that reuses
-    the rid has its own bootstrap room and so its own key: a consensus on the
-    earlier transfer, possibly cast before the retry was queued, never concludes
-    the retry."""
-    return (req.rid, req.bootstrap_room)
-
-
-def pp_drain_vote_key(req: Req) -> PPDrainVoteKey:
-    """The PP release-consensus key of a held prefill sender's drain vote. It is
-    apart from the transfer's own votes, which may still be in flight when the
-    transfer concludes, and from a retry that reuses the rid."""
-    return ("drained", req.rid, req.bootstrap_room)
+# PP prefill release consensus: {vote id: failed}. A transfer and a held
+# sender's drain each get a fresh vote id, assigned alike on every stage.
+PPReleaseConsensus = Dict[int, bool]
 
 
 def get_dsa_seed_metadata_dim(hf_config) -> int:

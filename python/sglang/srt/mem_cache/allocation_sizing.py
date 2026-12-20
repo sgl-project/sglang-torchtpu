@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, List
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.capacity import tokens_fit
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_parallel,
     get_schedule,
     get_spec,
@@ -17,6 +18,23 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 logger = logging.getLogger(__name__)
+
+
+def pp_prefill_transfer_rows() -> int:
+    """Request rows a PP disaggregated prefill adds per worker on top of
+    max_running_requests: a request past its result keeps its row until the
+    release but leaves the cap (Scheduler.get_num_allocatable_reqs). The last
+    stage reaches the result point about a pipeline pass later, so up to that
+    many admissions wait in the reserve: 2x the cap."""
+    requested = get_schedule().max_running_requests
+    if (
+        requested is None
+        or get_disagg().disaggregation_mode != "prefill"
+        or get_disagg().enable_pd_role_switch
+        or get_parallel().pp_size == 1
+    ):
+        return 0
+    return 2 * max(1, requested // get_parallel().attn_dp_size)
 
 
 def get_mamba_tracking_slots(

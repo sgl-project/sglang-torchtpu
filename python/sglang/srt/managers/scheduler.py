@@ -114,11 +114,11 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
+    PPReleaseConsensus,
     ReqToMetadataIdxAllocator,
     TransferBackend,
     decode_offloads_kvcache,
     get_dsa_seed_metadata_dim,
-    pp_drain_vote_key,
     prepare_abort,
 )
 from sglang.srt.distributed import bootstrap
@@ -358,6 +358,7 @@ from sglang.srt.managers.utils import (
     validate_input_length,
 )
 from sglang.srt.mem_cache import kv_cache_builder
+from sglang.srt.mem_cache.allocation_sizing import pp_prefill_transfer_rows
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import (
@@ -1360,6 +1361,11 @@ class Scheduler(
             _,
             _,
         ) = self.tp_worker.get_worker_info()
+        # A PP disaggregated prefill has rows past max_running_requests
+        # (pp_prefill_transfer_rows); the cap counts requests before their result.
+        self.pp_prefill_running_cap: Optional[int] = (
+            self.max_running_requests if pp_prefill_transfer_rows() > 0 else None
+        )
         # DFlash auto-enables the legacy formula; other workloads opt in via
         # --min-free-slots-delay. Built independently of the prefill delayer.
         self.min_free_slots_delayer: Optional[MinFreeSlotsDelayer] = None
@@ -1826,8 +1832,8 @@ class Scheduler(
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
-            # *2 for the headroom.
-            buffer_size = self.max_running_requests * 2
+            # *2 for the headroom; a PP prefill's transferring requests hold one too.
+            buffer_size = (self.max_running_requests + pp_prefill_transfer_rows()) * 2
             self.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(
                 buffer_size
             )
@@ -4457,12 +4463,12 @@ class Scheduler(
             return False
         return get_parallel().pp_size > 1 or not self._group_drained([sender])[0]
 
-    def _release_consensus_sender_aborts(self, rids) -> None:
+    def _release_consensus_sender_aborts(self, rids: PPReleaseConsensus) -> None:
         """Pipeline prefill: free the pages of deferred aborts whose senders
         every stage reported drained in the release consensus ``rids``."""
         still_held = []
         for req in self._deferred_chunked_sender_aborts:
-            if pp_drain_vote_key(req) not in rids:
+            if req.pp_drain_vote_id is None or req.pp_drain_vote_id not in rids:
                 still_held.append(req)
                 continue
             req.disagg_kv_sender.clear()
@@ -4720,6 +4726,21 @@ class Scheduler(
             - self.beam_coordinator.pending_member_rows_of(admitted_reqs),
             0,
         )
+        if self.pp_prefill_running_cap is not None:
+            # Rows of requests past their result (transferring KV, or held
+            # until their sender drains) stay taken but leave the cap.
+            pool = self.req_to_token_pool
+            in_pipeline = (
+                pool.size
+                + pool.pre_alloc_size
+                - pool.available_size()
+                - len(self.disagg_prefill_transfer_queue)
+                - len(self._deferred_chunked_sender_aborts)
+            )
+            row_budget = min(
+                row_budget,
+                max(self.pp_prefill_running_cap - in_pipeline + num_held_rows, 0),
+            )
         res = min(pp_budget, row_budget)
         if beam_width is not None:
             # A beam candidate owns beam_width rows once decoding.
