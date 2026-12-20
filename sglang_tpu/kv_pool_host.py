@@ -755,7 +755,7 @@ class TpuDMAHostKVPool(HostKVCache):
             )
 
     def host_page_format(self) -> str:
-        return self._storage_transfer().host_page_format()
+        return self._storage_transfer().host_page_format(self.device_pool)
 
     def get_data_page(self, index, flat: bool = True):
         transfer = self._storage_transfer()
