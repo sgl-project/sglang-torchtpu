@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.managers.io_struct import ProfileReq
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+    from sglang.srt.mem_cache.registry import RadixCacheFactory, TreeCacheBuildContext
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfigurator
 
 # Re-export for convenience
@@ -394,6 +395,21 @@ class SRTPlatform(DeviceMixin):
         ``default``, the class ``create_for_backend`` was called on. A backend
         that needs its own controller (e.g. one with no device streams)
         returns a subclass of ``HiCacheController``."""
+        return None
+
+    def get_hicache_radix_cache_factory(
+        self, ctx: TreeCacheBuildContext
+    ) -> Optional[RadixCacheFactory]:
+        """Return a factory for this platform's own HiCache prefix cache, or
+        None for the built-in selection (``UnifiedRadixCache`` with HiCache).
+
+        For an io backend whose host transfers need another tree. Asked by
+        ``default_radix_cache_factory`` when hierarchical caching is on, after
+        the LMCache, external-linker, pure-SWA, and FlexKV caches. The factory is
+        called with ``ctx``, like one given to ``register_radix_cache_backend``,
+        and registers the cache's layer transfer counter with
+        ``ctx.tp_worker`` as the built-in path does.
+        """
         return None
 
     def get_hybrid_cache_controller_cls(self, io_backend: str) -> Optional[type]:
