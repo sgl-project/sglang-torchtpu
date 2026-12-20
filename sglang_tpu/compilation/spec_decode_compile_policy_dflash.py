@@ -169,6 +169,10 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
 
     def _rewrite_draft_layers(self) -> None:
         """Swap draft layers for their TPU decode variants before the forward is traced."""
+        if tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL.get():
+            # The DFlash2 Pallas megakernel packs draft weights directly from the
+            # original BF16 modules; rewriting them would double-quantize.
+            return
         from sglang.srt.environ import envs
         from sglang.srt.runtime_context import get_parallel
 
