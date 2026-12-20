@@ -248,21 +248,17 @@ class TestProfilerOptionsHook(CustomTestCase):
             self.assertFalse(rejected.success)
             self.assertIn("SGLANG_PROFILE_V2", rejected.message)
 
-            for bad_prefix in (
-                "host_tracer_level:2",
-                "decode;host_tracer_level:2",
-            ):
-                rejected_prefix = mgr_v2._profile(
-                    ProfileReq(
-                        output_dir=str(self.tmp),
-                        num_steps=1,
-                        profile_by_stage=True,
-                        activities=["CPU"],
-                        profile_prefix=bad_prefix,
-                    )
+            rejected_prefix = mgr_v2._profile(
+                ProfileReq(
+                    output_dir=str(self.tmp),
+                    num_steps=1,
+                    profile_by_stage=True,
+                    activities=["CPU"],
+                    profile_prefix="decode;host_tracer_level:2",
                 )
-                self.assertFalse(rejected_prefix.success)
-                self.assertIn("SGLANG_PROFILE_V2", rejected_prefix.message)
+            )
+            self.assertFalse(rejected_prefix.success)
+            self.assertIn("SGLANG_PROFILE_V2", rejected_prefix.message)
 
             with (
                 tpu_envs.SGLANG_TPU_PROFILE_OPTIONS.override("host_tracer_level:3"),

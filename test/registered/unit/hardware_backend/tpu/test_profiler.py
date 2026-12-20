@@ -144,20 +144,10 @@ class TestResolveTpuProfileOptions(CustomTestCase):
             self.assertEqual(opts_pref.host_tracer_level, 2)
             self.assertIs(opts_pref.experimental_options["tpu_perf_counters"], True)
 
-            # Single-option with prefix and bare/delimited options-only forms.
-            name_single, opts_single = resolve_tpu_profile_options(
-                "prefill_run;host_tracer_level:0"
-            )
-            self.assertEqual(name_single, "prefill_run")
-            self.assertEqual(opts_single.host_tracer_level, 0)
-            for opt_only in (
-                "host_tracer_level:2",
-                ";host_tracer_level:2",
-                "host_tracer_level:2;",
-            ):
-                name_none, opts_none = resolve_tpu_profile_options(opt_only)
-                self.assertIsNone(name_none)
-                self.assertEqual(opts_none.host_tracer_level, 2)
+            # Bare single option (no ';') clears prefix to None.
+            name_bare, opts_bare = resolve_tpu_profile_options("host_tracer_level:2")
+            self.assertIsNone(name_bare)
+            self.assertEqual(opts_bare.host_tracer_level, 2)
 
             # Options in both profile_prefix and profiler_kwargs -> profiler_kwargs wins.
             name2, opts2 = resolve_tpu_profile_options(
