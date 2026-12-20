@@ -11,3 +11,6 @@ from benchmark.tpu.recipe.configs.glm_5_3_flash.server import CONFIG as BASE_CON
 CONFIG = deepcopy(BASE_CONFIG)
 CONFIG["server_args"]["model_path"] = "/weights/GLM-5.3-Flash-Quark-MXFP4"
 CONFIG["server_args"]["quantization"] = "quark"
+# Packed MXFP4 experts decode through moe_tp_decode; the default backend has
+# no fused decode path for them.
+CONFIG["server_args"]["moe_runner_backend"] = "pallas_tpu_fused_decode"

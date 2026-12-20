@@ -161,7 +161,13 @@ def _drop_invalid_slots(
 
 
 def _lookup_tile_info(
-    lhs, rhs, rhs_scale, num_total_groups, packed_fp4=False, gmm_v2_only=False
+    lhs,
+    rhs,
+    rhs_scale,
+    num_total_groups,
+    packed_fp4=False,
+    gmm_v2_only=False,
+    use_vmem_fp8=False,
 ):
     """Pick a ``TileSizes`` for this gmm_v2 call.
 
@@ -205,8 +211,16 @@ def _lookup_tile_info(
     # Packed FP4 stores 2 codes/byte along K, so real K = stored K * 2.
     _k = _k_raw * 2 if packed_fp4 else _k_raw
     assert _k == k, f"gmm_v2 lhs/rhs k mismatch: {k=} vs {_k=}"
-    quant_block_size = k if rhs_scale is None else k // rhs_scale.shape[1]
-    rhs_dtype = "float4_e2m1fn" if packed_fp4 else str(jnp.dtype(rhs.dtype).name)
+    # VMEM-FP8 widens packed FP4 to e5m2 (via uint8 shift scales) in VMEM; reuse
+    # FP8's tuned gmm_v2 entries.
+    quant_block_size = (
+        k if rhs_scale is None or use_vmem_fp8 else k // rhs_scale.shape[1]
+    )
+    rhs_dtype = (
+        "float8_e4m3fn"
+        if use_vmem_fp8
+        else ("float4_e2m1fn" if packed_fp4 else str(jnp.dtype(rhs.dtype).name))
+    )
     tiles = get_tuned_block_sizes(
         m=int(m),
         k=int(k),
@@ -257,23 +271,26 @@ def _largest_compatible_tile_k(size_k, limit, quant_block_size, alignment=128):
     )
 
 
-def _gmm2_tile_source(lhs, w2, w2_scale, num_experts, *, w2_packed):
+def _gmm2_tile_source(lhs, w2, w2_scale, num_experts, *, w2_packed, use_vmem_fp8=False):
     """Pick the gmm2 ``tile_info`` source: tuned lookup for packed FP4 only.
 
     Packed FP4 w2 stores a halved K, which ``calculate_tiling`` would read as
     the real K and size tiles against half the contraction dim, so packed w2
     needs the packed-aware ``_lookup_tile_info`` (it keys on the real K and the
-    float4 dtype the kernel contracts in).
+    float4 dtype the kernel contracts in); VMEM-FP8 packed FP4 reuses FP8's
+    ``_tuned_or_calculated``.
 
     Every other dtype keeps the kernel's own adaptive ``calculate_tiling``
     unless gmm_v2 was measured at its exact shape (``_tuned_or_calculated``).
     """
-    if not w2_packed:
-        return _tuned_or_calculated(lhs, w2, w2_scale, num_experts)
+    if not w2_packed or use_vmem_fp8:
+        return _tuned_or_calculated(
+            lhs, w2, w2_scale, num_experts, vmem_fp8_fp4=use_vmem_fp8 and w2_packed
+        )
     return _lookup_tile_info(lhs, w2, w2_scale, num_experts, packed_fp4=True)
 
 
-def _tuned_or_calculated(lhs, rhs, rhs_scale, num_experts):
+def _tuned_or_calculated(lhs, rhs, rhs_scale, num_experts, *, vmem_fp8_fp4=False):
     """A ``GMM_V2_TUNED_BLOCK_SIZES`` entry for this exact shape, else
     ``calculate_tiling``. A pinned ``TileSizes`` skips the VMEM budget, so only
     shapes measured on gmm_v2 are pinned; the vendored v1 entries and the
@@ -281,9 +298,17 @@ def _tuned_or_calculated(lhs, rhs, rhs_scale, num_experts):
     from sglang_tpu.moe.pallas.gmm_v2 import calculate_tiling
 
     # Packed (INT4) weights store a different K and keep calculate_tiling.
-    if rhs.shape[1] != lhs.shape[1]:
+    if not vmem_fp8_fp4 and rhs.shape[1] != lhs.shape[1]:
         return calculate_tiling
-    tuned = _lookup_tile_info(lhs, rhs, rhs_scale, num_experts, gmm_v2_only=True)
+    tuned = _lookup_tile_info(
+        lhs,
+        rhs,
+        rhs_scale,
+        num_experts,
+        packed_fp4=vmem_fp8_fp4,
+        gmm_v2_only=True,
+        use_vmem_fp8=vmem_fp8_fp4,
+    )
     return tuned or calculate_tiling
 
 
@@ -354,6 +379,8 @@ def _dividing_tile_k(base_tile_info):
     """
     import dataclasses
 
+    import jax.numpy as jnp
+
     from sglang_tpu.moe.pallas.gmm_v2 import TileSizes
 
     def wrapped(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act=None):
@@ -364,6 +391,15 @@ def _dividing_tile_k(base_tile_info):
         quant_block_size = rhs_cfgs.quant_block_size if rhs_cfgs.has_scale else None
         if getattr(rhs_cfgs, "requantize_in_vmem", False):
             quant_block_size = min(lhs_cfgs.quant_block_size, dims.size_k)
+            if rhs_cfgs.scale_dtype == jnp.uint8:
+                can_split = (
+                    rhs_cfgs.scale_fold == 1
+                    and rhs_cfgs.scale_rows == rhs_cfgs.num_quant_blocks
+                )
+                # Keep tile_k // 32 aligned to the 32-row uint8 DMA tile.
+                quant_block_size = (
+                    max(quant_block_size, 1024) if can_split else dims.size_k
+                )
             # Activation amax spans the whole K=512 group; tile_k cannot split it.
             tiles = dataclasses.replace(
                 tiles, tile_k=max(tiles.tile_k, quant_block_size)
@@ -658,7 +694,7 @@ def _prequant_dispatch_ok(
         w1: First-layer expert weights ``[g, k, 2*n]``.
         w1_scale: Optional weight scales (must be full, non-compact).
         w1_bias: Optional weight bias (unsupported by prequant path).
-        w1_channel_scale: Optional channel scale (unsupported by prequant path).
+        w1_channel_scale: Optional channel scale (supported for VMEM-FP8 packed FP4).
         num_rows: Total routed rows passed to GMM1 (``m * topk``).
         num_lhs_groups: Number of expert groups in ``group_sizes``.
         tile_info: Resolved GMM1 ``TileSizes`` or tiling callable.
@@ -669,13 +705,15 @@ def _prequant_dispatch_ok(
 
     from sglang_tpu.moe.pallas.gmm_v2 import prequant_supported
 
+    is_fp4_vmem = w1.dtype == jnp.uint8 and w1_channel_scale is not None
+    is_fp8 = w1.dtype == jnp.float8_e4m3fn and w1_channel_scale is None
+    w1_k = w1.shape[1] * 2 if is_fp4_vmem else w1.shape[1]
     if (
         w1_scale is None
         or w1_bias is not None
-        or w1_channel_scale is not None
-        or w1.dtype != jnp.float8_e4m3fn
+        or not (is_fp8 or is_fp4_vmem)
         or hidden_states.dtype != jnp.bfloat16
-        or w1.shape[1] != hidden_states.shape[1]
+        or w1_k != hidden_states.shape[1]
         or w1_scale.shape[-1] != w1.shape[-1]
     ):
         return False
@@ -684,6 +722,8 @@ def _prequant_dispatch_ok(
         w1,
         w1_scale,
         num_lhs_groups,
+        rhs_channel_scale=w1_channel_scale,
+        packed_fp4=is_fp4_vmem,
         tile_info=tile_info,
         fuse_act=fuse_act,
         out_dtype=out_dtype,
@@ -836,14 +876,15 @@ def _fused_moe_jax(
     dequantize_int4_in_vmem = False
     use_vmem_fp8 = w1_channel_scale is not None or w2_channel_scale is not None
     if use_vmem_fp8 and (
-        w_quant_bits != 4
+        (w_quant_bits != 4 and not (w1_packed and w2_packed))
         or w1_channel_scale is None
         or w2_channel_scale is None
         or w1_bias is not None
         or w2_bias is not None
     ):
         raise ValueError(
-            "VMEM FP8 requires two channel-scale tensors, INT4 weights and no biases"
+            "VMEM FP8 requires two channel-scale tensors, INT4 or packed FP4 weights, "
+            "and no biases"
         )
     if w_quant_bits:
         assert w_quant_bits == 4, f"unsupported w_quant_bits={w_quant_bits}"
@@ -1037,7 +1078,11 @@ def _fused_moe_jax(
         is_relu2
         or compact_block_scales
         or bool(w_quant_bits)
-        or (w1_packed and activation_name.startswith("silu_and_mul_clamp:"))
+        or (
+            w1_packed
+            and not use_vmem_fp8
+            and activation_name.startswith("silu_and_mul_clamp:")
+        )
     )
     gmm1_fuse_act = None if unfused_gmm1 else _fuse_act_name(activation_name)
 
@@ -1055,8 +1100,14 @@ def _fused_moe_jax(
                 gmm1_tile_info
                 or (
                     calculate_tiling
-                    if w1_packed
-                    else _tuned_or_calculated(lhs_like, w1, w1_scale, num_experts)
+                    if w1_packed and not use_vmem_fp8
+                    else _tuned_or_calculated(
+                        lhs_like,
+                        w1,
+                        w1_scale,
+                        num_experts,
+                        vmem_fp8_fp4=use_vmem_fp8 and w1_packed,
+                    )
                 )
             )
         )
@@ -1076,7 +1127,7 @@ def _fused_moe_jax(
         and maybe_quantize_lhs
         and w1_scale is not None
         and not w_quant_bits
-        and not w1_packed
+        and (not w1_packed or use_vmem_fp8)
         and (not use_group_offset or ep_route is not None)
         and _prequant_dispatch_beneficial(m, expected_owned_rows, hidden_size)
     ):
@@ -1096,6 +1147,12 @@ def _fused_moe_jax(
             out_dtype=out_dtype,
         )
 
+    fp4_vmem = use_vmem_fp8 and w1_packed
+    if fp4_vmem and not prequant_dispatch:
+        from sglang_tpu.moe.pallas.moe_tp_decode import permute_mxfp4_last
+
+        hidden_states = permute_mxfp4_last(hidden_states)
+
     if single_token:
         x_sorted = jnp.broadcast_to(hidden_states[:1], (m * topk, hidden_size))
     elif prequant_dispatch:
@@ -1103,7 +1160,7 @@ def _fused_moe_jax(
         from sglang_tpu.moe.pallas.sparse_core.row_gather import row_gather
 
         gather_end = ep_route.num_owned.reshape(1) if ep_route is not None else None
-        x_q, x_q_scale = prequantize_lhs_fp8(hidden_states)
+        x_q, x_q_scale = prequantize_lhs_fp8(hidden_states, permute_k=fp4_vmem)
         x_sorted = row_gather(x_q, sorted_token_ids, gather_end=gather_end)
         x_scale_sorted = row_gather(x_q_scale, sorted_token_ids, gather_end=gather_end)
     elif use_dense_permute:
@@ -1269,7 +1326,14 @@ def _fused_moe_jax(
         )
     gmm2_tiling = _dividing_tile_k(
         _vmem_safe_packed_tile_n(
-            _gmm2_tile_source(gmm1_out, w2, w2_scale, num_experts, w2_packed=w2_packed)
+            _gmm2_tile_source(
+                gmm1_out,
+                w2,
+                w2_scale,
+                num_experts,
+                w2_packed=w2_packed,
+                use_vmem_fp8=use_vmem_fp8,
+            )
         )
     )
     gmm2_raw = gmm_v2(

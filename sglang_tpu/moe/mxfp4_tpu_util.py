@@ -64,10 +64,28 @@ import torch
 from torch.nn.parameter import Parameter
 
 from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
+from sglang_tpu.moe.pallas.moe_tp_decode import (
+    MXFP4_LANE_ALIGN,
+    MXFP4_PERM_BLOCKS,
+    MXFP4_PERM_GROUP,
+    MXFP4_PERM_U32_ROWS,
+    mxfp4_scale_shape,
+    permute_mxfp4_last,
+)
 
 # block size is always 32 for MXFP4
 MXFP4_BLOCK_SIZE = 32
 PACKING = 2  # two FP4 codes per uint8 byte
+# 6 * 2**13 = 49152 <= 57344 (max finite e5m2); 14 overflows to NaN.
+_MXFP4_E5M2_HEADROOM = 13
+_MXFP4_E5M2_MANTISSA_BITS = 2
+_F32_MANTISSA_BITS = 23
+_E8M0_NAN = 255
+_F32_MANTISSA_MASK = (1 << _F32_MANTISSA_BITS) - 1
+_F32_HALF_EXP_ULP = 1 << (_F32_MANTISSA_BITS - 1)
+# Accepts powers of two within 2**-13 (covers ~6e-7 device torch.exp2 drift).
+_F32_POW2_MANTISSA_TOL = 1 << 10
+_VMEM_FP8_K_GROUP = 512  # matches gmm_v2's lhs_quant_block_size
 
 
 # ---------------------------------------------------------------------------
@@ -520,3 +538,177 @@ def prepare_tpu_mxfp4_moe_weights(layer: torch.nn.Module, *, with_bias: bool) ->
     else:
         layer.w13_weight_bias = None
         layer.w2_weight_bias = None
+    for name in (
+        "w13_vmem_channel_scale",
+        "w2_vmem_channel_scale",
+        "_fmd_mxfp4_scales",
+    ):
+        if hasattr(layer, name):
+            delattr(layer, name)
+    if getattr(layer, "_fmd_routed_prepared", False):
+        layer._fmd_routed_prepared = False
+
+
+def permute_mxfp4_k(w: torch.Tensor) -> torch.Tensor:
+    """Reorder packed uint8 ``[..., K/2, N]`` so ``u32`` E5M2 shift-add is 2D-aligned."""
+    return (
+        w.reshape(
+            *w.shape[:-2],
+            w.shape[-2] // (MXFP4_PERM_GROUP // PACKING),
+            MXFP4_PERM_BLOCKS,
+            MXFP4_PERM_U32_ROWS,
+            PACKING,
+            w.shape[-1],
+        )
+        .swapaxes(-4, -3)
+        .reshape(w.shape)
+        .contiguous()
+    )
+
+
+def tp_all_ok(local_ok: bool, parallel=None) -> bool:
+    """AND ``local_ok`` across the TP group when distributed with ``tp_size > 1``."""
+    if not torch.distributed.is_initialized():
+        return local_ok
+    if parallel is None:
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+    if int(parallel.tp_size) <= 1:
+        return local_ok
+    return all(parallel.tp_group.all_gather_object(local_ok))
+
+
+def pack_mxfp4_e5m2_scales(
+    scale: torch.Tensor, *, allow_fold: bool = True
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Pack K-major CPU MXFP4 scales ``[..., K/32, N]`` (uint8 e8m0 or f32 pow2)
+    into ``(shifts_u8, exp_scale_f32)`` using one ``e_max`` per leading slice;
+    return ``None`` if any bound or zero-mixing check fails."""
+    if 0 in scale.shape[-2:]:
+        return None
+    if scale.dtype == torch.uint8:
+        e = scale.to(torch.int32)
+        valid = torch.ones_like(e, dtype=torch.bool)
+    elif scale.dtype == torch.float32:
+        if not torch.isfinite(scale).all() or (scale < 0).any():
+            return None
+        valid = scale > 0
+        if (valid.any(dim=(-2, -1), keepdim=True) & ~valid).any():
+            return None
+        bits = scale.contiguous().view(torch.int32)
+        mant = bits & _F32_MANTISSA_MASK
+        tol = _F32_POW2_MANTISSA_TOL
+        if (valid & (mant >= tol) & (mant <= _F32_MANTISSA_MASK - tol)).any():
+            return None
+        e = torch.where(
+            valid, ((bits + _F32_HALF_EXP_ULP) >> _F32_MANTISSA_BITS) & 0xFF, 0
+        )
+    else:
+        return None
+    headroom = _MXFP4_E5M2_HEADROOM
+    e_max = e.amax(dim=(-2, -1), keepdim=True)
+    if (
+        valid & ((e_max <= headroom) | (e_max == _E8M0_NAN) | (e_max - e > headroom))
+    ).any():
+        return None
+    shift = torch.where(
+        valid, (headroom - (e_max - e)) << _MXFP4_E5M2_MANTISSA_BITS, 0
+    ).to(torch.uint8)
+    kb, n = shift.shape[-2], shift.shape[-1]
+    rows, cols = mxfp4_scale_shape(kb * MXFP4_BLOCK_SIZE, n, allow_fold=allow_fold)
+    if cols != n:
+        fold = n // cols
+        shift = (
+            shift.reshape(*shift.shape[:-2], kb, fold, cols)
+            .swapaxes(-3, -2)
+            .reshape(*shift.shape[:-2], rows, cols)
+        )
+    elif rows != kb:
+        shift = torch.nn.functional.pad(shift, (0, 0, 0, rows - kb))
+    exp_scale = torch.where(
+        e_max > 0, (e_max - headroom) << _F32_MANTISSA_BITS, 0
+    ).view(torch.float32)[..., 0, 0]
+    return shift.contiguous(), exp_scale.contiguous()
+
+
+def prepare_tpu_mxfp4_vmem_fp8_scales(layer: torch.nn.Module) -> bool:
+    """Repack routed MXFP4 weights (``perm_k``) and block-32 scales into shared
+    compact uint8 E5M2 shifts + per-expert f32 scalars for ``gmm_v2`` and
+    ``moe_tp_decode``; leave ``layer`` unchanged and return ``False`` if ineligible."""
+    from sglang.srt.layers.utils import copy_or_rebind_param
+    from sglang_tpu.fp8_moe import _free_replaced_storage
+
+    pairs = (
+        ("w13_weight", "w13_weight_scale", "w13_vmem_channel_scale", False),
+        ("w2_weight", "w2_weight_scale", "w2_vmem_channel_scale", True),
+    )
+    if all(hasattr(layer, ch) for _, _, ch, _ in pairs):
+        return True
+    if any(
+        getattr(layer, b, None) is not None
+        for b in ("w13_weight_bias", "w2_weight_bias")
+    ):
+        return False
+    ws = [
+        (getattr(layer, wn, None), getattr(layer, sn, None)) for wn, sn, _, _ in pairs
+    ]
+    for w, s in ws:
+        if (
+            w is None
+            or s is None
+            or (w.dtype, s.dtype) != (torch.uint8, torch.float32)
+            or (w.ndim, s.ndim) != (3, 4)
+        ):
+            return False
+        e_dim, k, n = w.shape[0], w.shape[1] * PACKING, w.shape[2]
+        if (
+            k == 0
+            or n == 0
+            or tuple(s.shape) != (e_dim, k // MXFP4_BLOCK_SIZE, 1, n)
+            or k % MXFP4_PERM_GROUP
+            or n % MXFP4_LANE_ALIGN
+            or (k > _VMEM_FP8_K_GROUP and k % _VMEM_FP8_K_GROUP)
+        ):
+            return False
+    inter = ws[1][0].shape[1] * PACKING
+    if ws[0][0].shape[2] not in (inter, 2 * inter) or inter % MXFP4_PERM_GROUP:
+        return False
+    if ws[0][0].device.type == "tpu":
+        import jax.numpy as jnp
+
+        from sglang_tpu.pallas_export import (
+            get_tpu_info_or_none,
+            tpu_info_for_cpu_export,
+        )
+
+        with tpu_info_for_cpu_export():
+            info = get_tpu_info_or_none()
+        if info is None or not info.is_matmul_supported(
+            jnp.float8_e4m3fn, jnp.float8_e5m2
+        ):
+            return False
+    prepared: list[tuple[torch.Tensor, torch.Tensor, torch.device]] = []
+    for (_, s), (_, _, _, allow_fold) in zip(ws, pairs, strict=True):
+        s_cpu = s.data.cpu().squeeze(2)
+        if not allow_fold:
+            # inter % 256 == 0, so permute_mxfp4_last never crosses gate/up halves.
+            s_cpu = permute_mxfp4_last(s_cpu).contiguous()
+        packed = pack_mxfp4_e5m2_scales(s_cpu, allow_fold=allow_fold)
+        if packed is None:
+            break
+        prepared.append((*packed, s.device))
+    if not tp_all_ok(len(prepared) == len(pairs)):
+        return False
+    for (w_name, s_name, ch_name, allow_fold), (shift, exp_scale, dev) in zip(
+        pairs, prepared, strict=True
+    ):
+        w_cpu = permute_mxfp4_k(getattr(layer, w_name).data.cpu())
+        if not allow_fold:
+            w_cpu = permute_mxfp4_last(w_cpu).contiguous()
+        for name, val in ((w_name, w_cpu), (s_name, shift)):
+            old = getattr(layer, name).data
+            copy_or_rebind_param(layer, name, val.to(dev))
+            _free_replaced_storage(old, getattr(layer, name).data)
+        setattr(layer, ch_name, Parameter(exp_scale.to(dev), requires_grad=False))
+    return True

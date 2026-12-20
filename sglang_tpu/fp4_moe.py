@@ -716,5 +716,7 @@ def apply_tpu_nvfp4_moe(
         w1_scale=layer.w13_weight_scale,
         w2_scale=layer.w2_weight_scale,
         no_combine=no_combine,
+        w1_channel_scale=getattr(layer, "w13_vmem_channel_scale", None),
+        w2_channel_scale=getattr(layer, "w2_vmem_channel_scale", None),
     )
     return StandardCombineInput(hidden_states=output)

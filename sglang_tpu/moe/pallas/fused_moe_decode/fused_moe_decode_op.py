@@ -35,9 +35,23 @@ import torch
 
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.runtime_context import get_parallel
+from sglang_tpu.moe.mxfp4_tpu_util import (
+    MXFP4_BLOCK_SIZE,
+    PACKING,
+    pack_mxfp4_e5m2_scales,
+    permute_mxfp4_k,
+    tp_all_ok,
+)
+from sglang_tpu.moe.pallas.moe_tp_decode import (
+    MXFP4_PERM_GROUP,
+    mxfp4_scale_shape,
+    permute_mxfp4_last,
+)
 from sglang_tpu.rank_local import traced_rank
 
 logger = logging.getLogger(__name__)
+
+_SHARED_BUFFERS = ("_fmd_sw1", "_fmd_s1s", "_fmd_sw2", "_fmd_s2s")
 
 _OPS: dict[tuple, Callable] = {}
 _OPS_LOCK = Lock()
@@ -335,7 +349,7 @@ def _resolve_rank_tensor(
 
 
 def _prepare_fp8_routed_experts(layer: torch.nn.Module) -> bool:
-    """Prepare routed FP8 MoE scale & rank buffers on `layer` (`FusedMoE`)."""
+    """Prepare routed FP8 or packed MXFP4 MoE scale & rank buffers on `layer` (`FusedMoE`)."""
     if getattr(layer, "_fmd_routed_prepared", False):
         return True
     if getattr(layer, "weight_block_size", None) is not None:
@@ -347,23 +361,89 @@ def _prepare_fp8_routed_experts(layer: torch.nn.Module) -> bool:
     w2_scale = getattr(layer, "w2_weight_scale", None)
     if w13 is None or w2 is None or w13_scale is None or w2_scale is None:
         return False
-    if w13.dtype != torch.float8_e4m3fn or w2.dtype != torch.float8_e4m3fn:
+    is_mxfp4 = w13.dtype == torch.uint8 and w2.dtype == torch.uint8
+    is_fp8 = w13.dtype == torch.float8_e4m3fn and w2.dtype == torch.float8_e4m3fn
+    if not (is_mxfp4 or is_fp8):
         return False
     if w13.dim() != 3 or w2.dim() != 3:
         return False
 
-    # Keep `w13_weight_scale` / `w2_weight_scale` in bfloat16 for `gmm_v2`
-    # prefill (> max_tokens), and register float32 buffers for Pallas async DMA.
-    w1_s_f32 = _own_storage(w13_scale.data.to(torch.float32).contiguous())
-    w2_s_f32 = _own_storage(w2_scale.data.to(torch.float32).contiguous())
+    if is_mxfp4:
+        # Expect weights/scales already repacked by prepare_tpu_mxfp4_vmem_fp8_scales.
+        for w, s, ch_name, fold in (
+            (w13, w13_scale, "w13_vmem_channel_scale", False),
+            (w2, w2_scale, "w2_vmem_channel_scale", True),
+        ):
+            ch = getattr(layer, ch_name, None)
+            want = (
+                w.shape[0],
+                *mxfp4_scale_shape(w.shape[1] * PACKING, w.shape[2], allow_fold=fold),
+            )
+            if (
+                s.dtype != torch.uint8
+                or tuple(s.shape) != want
+                or ch is None
+                or ch.dtype != torch.float32
+                or tuple(ch.shape) != (w.shape[0],)
+            ):
+                return False
+    else:
+        # Keep `w13_weight_scale` / `w2_weight_scale` in bfloat16 for `gmm_v2`
+        # prefill (> max_tokens), and register float32 buffers for Pallas async DMA.
+        w1_s_f32 = _own_storage(w13_scale.data.to(torch.float32).contiguous())
+        w2_s_f32 = _own_storage(w2_scale.data.to(torch.float32).contiguous())
+        layer.register_buffer("_fmd_w1_scale", w1_s_f32, persistent=False)
+        layer.register_buffer("_fmd_w2_scale", w2_s_f32, persistent=False)
     ep_rank = int(get_parallel().moe_ep_rank)
     rank_tensor = torch.tensor([ep_rank], dtype=torch.int32, device=w13.data.device)
 
-    layer.register_buffer("_fmd_w1_scale", w1_s_f32, persistent=False)
-    layer.register_buffer("_fmd_w2_scale", w2_s_f32, persistent=False)
     layer.register_buffer("_fmd_rank", rank_tensor, persistent=False)
     layer._fmd_routed_prepared = True
     return True
+
+
+def _prepare_mxfp4_shared_expert(
+    shared: torch.nn.Module,
+) -> Optional[tuple[torch.Tensor, ...]]:
+    """K-major ``perm_k`` ``(w13, s13, w2, s2, e13, e2)`` from shared MXFP4 linears."""
+    items = []
+    for name in ("gate_up_proj", "down_proj"):
+        linear = getattr(shared, name, None)
+        packed = getattr(linear, "mxfp4_weight", None)
+        scale_u8 = getattr(linear, "mxfp4_weight_scale", None)
+        if (
+            packed is None
+            or scale_u8 is None
+            or (packed.ndim, scale_u8.ndim) != (2, 2)
+            or (packed.dtype, scale_u8.dtype) != (torch.uint8, torch.uint8)
+            or 0 in packed.shape
+            or (packed.shape[1] * PACKING) % MXFP4_PERM_GROUP
+            or tuple(scale_u8.shape)
+            != (packed.shape[0], packed.shape[1] * PACKING // MXFP4_BLOCK_SIZE)
+        ):
+            return None
+        items.append((linear, packed, scale_u8))
+    fs = items[1][1].shape[1] * PACKING
+    if items[0][1].shape[0] != 2 * fs:
+        return None
+    for linear, _, _ in items:
+        del linear.mxfp4_weight, linear.mxfp4_weight_scale
+    buffers, exp_scales = [], []
+    for (_, packed, scale_u8), is_down in zip(items, (False, True), strict=True):
+        # Round-trip via CPU to avoid torch_tpu execute_as_strided transpose views.
+        s_t = scale_u8.cpu().t()
+        if not is_down:
+            s_t = permute_mxfp4_last(s_t)
+        res = pack_mxfp4_e5m2_scales(s_t, allow_fold=is_down)
+        if res is None:
+            return None
+        packed_s, exp_s = res
+        w_t = permute_mxfp4_k(packed.cpu().t())
+        if not is_down:
+            w_t = permute_mxfp4_last(w_t).contiguous()
+        buffers.extend((w_t.to(packed.device), packed_s.to(packed.device)))
+        exp_scales.append(exp_s.reshape(1))
+    return (*buffers, *exp_scales)
 
 
 def _static_ineligibility_reason(moe_layer: torch.nn.Module) -> Optional[str]:
@@ -420,17 +500,29 @@ def prepare_moe_layer_for_fused_decode(moe_layer: torch.nn.Module) -> bool:
     experts = getattr(moe_layer, "experts", None)
     if experts is None:
         return False
+    w13 = getattr(experts, "w13_weight", None)
+    is_mxfp4 = w13 is not None and w13.dtype == torch.uint8
+    if is_mxfp4 and mode != "tp":
+        return False
     if not _prepare_fp8_routed_experts(experts):
         return False
 
-    h = int(experts.w13_weight.shape[1])
-    i_routed = int(experts.w2_weight.shape[1])
+    pack = PACKING if is_mxfp4 else 1
+    h = int(experts.w13_weight.shape[1]) * pack
+    i_routed = int(experts.w2_weight.shape[1]) * pack
     if h % 512 != 0 or h % (tp_size * 128) != 0 or i_routed % 128 != 0:
         return False
 
     shared = getattr(moe_layer, "shared_experts", None)
     has_shared = shared is not None
-    if has_shared:
+    shared_buffers = None
+    shared_exp_scales = None
+    if has_shared and is_mxfp4:
+        # Defer early return until after cross-rank agreement below.
+        shared_res = _prepare_mxfp4_shared_expert(shared)
+        if shared_res is not None:
+            shared_buffers, shared_exp_scales = shared_res[:4], shared_res[4:]
+    elif has_shared:
         gate_up = getattr(shared, "gate_up_proj", None)
         down = getattr(shared, "down_proj", None)
         if gate_up is None or down is None:
@@ -483,10 +575,10 @@ def prepare_moe_layer_for_fused_decode(moe_layer: torch.nn.Module) -> bool:
         # device clone does not avoid it); a buffer moved from the host does.
         s1s_buf = s1s_buf.cpu().to(s1s_buf.device)
         s2s_buf = s2s_buf.cpu().to(s2s_buf.device)
-        experts.register_buffer("_fmd_sw1", sw1_buf, persistent=False)
-        experts.register_buffer("_fmd_s1s", s1s_buf, persistent=False)
-        experts.register_buffer("_fmd_sw2", sw2_buf, persistent=False)
-        experts.register_buffer("_fmd_s2s", s2s_buf, persistent=False)
+        shared_buffers = (sw1_buf, s1s_buf, sw2_buf, s2s_buf)
+    if shared_buffers is not None:
+        for name, buf in zip(_SHARED_BUFFERS, shared_buffers, strict=True):
+            experts.register_buffer(name, buf, persistent=False)
 
     routed_scaling_factor = (
         1.0
@@ -501,10 +593,29 @@ def prepare_moe_layer_for_fused_decode(moe_layer: torch.nn.Module) -> bool:
 
         if not has_shared:
             return False
-        admitted = prepare_moe_tp_decode(
-            moe_layer, experts, routed_scaling_factor, swiglu_limit
+        admitted = (
+            0
+            if shared_buffers is None
+            else prepare_moe_tp_decode(
+                moe_layer, experts, routed_scaling_factor, swiglu_limit
+            )
         )
-        if admitted == 0:
+        if is_mxfp4:
+            # Shared-expert packing is value-dependent; all TP ranks must agree.
+            if not tp_all_ok(admitted > 0 and shared_exp_scales is not None, parallel):
+                for attr in (*_SHARED_BUFFERS, "_fmt_rank", "_fmd_rank"):
+                    experts._buffers.pop(attr, None)
+                experts._fmd_routed_prepared = False
+                return False
+            exp_scales = torch.cat(
+                (
+                    experts.w13_vmem_channel_scale.data.cpu(),
+                    experts.w2_vmem_channel_scale.data.cpu(),
+                    *shared_exp_scales,
+                )
+            ).to(experts.w13_weight.device)
+            experts.register_buffer("_fmd_mxfp4_scales", exp_scales, persistent=False)
+        elif admitted == 0:
             return False
         max_tokens = min(max_tokens, admitted)
     else:
@@ -532,6 +643,10 @@ def prepare_model_for_fused_moe_decode(model: torch.nn.Module) -> int:
         if getattr(module, "allow_tpu_fused_moe_decode", False):
             if prepare_moe_layer_for_fused_decode(module):
                 prepared.append(module)
+    for module in model.modules():
+        for attr in ("mxfp4_weight", "mxfp4_weight_scale"):
+            if hasattr(module, attr):
+                delattr(module, attr)
 
     if prepared:
         modes = sorted({m._tpu_fused_moe_decode_mode for m in prepared})

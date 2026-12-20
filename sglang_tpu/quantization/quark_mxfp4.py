@@ -28,6 +28,10 @@ from sglang_tpu.fp4_moe import apply_tpu_nvfp4_moe
 from sglang_tpu.moe.mxfp4_tpu_util import (
     MXFP4_BLOCK_SIZE,
     prepare_tpu_mxfp4_moe_weights,
+    prepare_tpu_mxfp4_vmem_fp8_scales,
+)
+from sglang_tpu.moe.pallas.fused_moe_decode.fused_moe_decode_op import (
+    is_fused_moe_decode_enabled,
 )
 from sglang_tpu.quantization.moe import _register_fused_moe_op
 
@@ -49,6 +53,11 @@ class TpuQuarkW4A4MXFP4(QuarkW4A4MXFP4):
             dtype=torch.bfloat16,
             block_sizes=[MXFP4_BLOCK_SIZE],
         )
+        if is_fused_moe_decode_enabled():
+            # moe_tp_decode reads the shared expert packed: it copies these
+            # K-major and drops them.
+            layer.mxfp4_weight = layer.weight.data
+            layer.mxfp4_weight_scale = layer.weight_scale.data
         layer.weight = Parameter(weight, requires_grad=False)
         layer.weight_scale = None
         # The parent's apply_weights runs a plain bf16 linear on this flag.
@@ -73,6 +82,7 @@ class TpuQuarkW4A4MXFp4MoE(QuarkW4A4MXFp4MoE):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         prepare_tpu_mxfp4_moe_weights(layer, with_bias=False)
+        prepare_tpu_mxfp4_vmem_fp8_scales(layer)
 
     def apply_weights(
         self, layer: torch.nn.Module, dispatch_output: StandardDispatchOutput
