@@ -10,6 +10,8 @@ from compressed_tensors.quantization import QuantizationArgs, QuantizationStrate
 
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8Config as DiffusionFp8Config,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8LinearMethod as DiffusionFp8LinearMethod,
 )
 from sglang.srt.layers.quantization import fp8_utils
