@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageExtraInfo,
     PoolName,
     PoolTransfer,
+    WholePrefixStorage,
     count_pool_hits,
 )
 
@@ -451,6 +452,7 @@ class HiCacheController:
     # scheduler checks this on any tree cache's controller, so the controller
     # behind TPU's HiRadixCache reports them as disabled.
     pp_prefetch_command_group = None
+    storage_backend = None
 
     def __init__(
         self,
@@ -777,6 +779,7 @@ class HiCacheController:
     # A subclass whose attach continues registering host pools after super()
     # returns fires on_host_pools_registered() itself, once.
     _registers_host_pools_after_super_attach = False
+    supports_whole_prefix_storage = False
 
     def attach_storage_backend(
         self,
@@ -869,6 +872,19 @@ class HiCacheController:
             self.storage_backend = StorageBackendFactory.create_backend(
                 storage_backend, self.storage_config, self.storage_host_pool
             )
+            if isinstance(self.storage_backend, WholePrefixStorage):
+                from sglang.srt.runtime_context import get_disagg
+
+                if (
+                    not self.supports_whole_prefix_storage
+                    or self.host_memory_mode == "buffer_only"
+                    or self.storage_config.pp_size != 1
+                    or self.storage_backend.continuation_role
+                    != get_disagg().disaggregation_mode
+                ):
+                    raise ValueError(
+                        "Whole-prefix storage needs matching P/D roles, PP1 and materialized hybrid host pools"
+                    )
             self.storage_backend.register_mem_pool_host(self.storage_host_pool)
             if not self._registers_host_pools_after_super_attach:
                 self.storage_backend.on_host_pools_registered()

@@ -211,7 +211,7 @@ class DecodeKVCacheOffloadManager:
         if token_indices.dim() == 0 or token_indices.numel() == 0:
             return False
 
-        # Prefill side offloads page-aligned origin_input_ids, decode side offloads the incremental part
+        # The backend chooses how much of the prompt prefill already persisted.
         prefill_offloaded_len = self._prefill_offloaded_len(req)
         state = self.offloaded_state.get(req)
         start = prefill_offloaded_len + (state.inc_len if state is not None else 0)
@@ -233,7 +233,7 @@ class DecodeKVCacheOffloadManager:
             self.offloaded_state[req] = state
         incremental_tokens = (
             req.origin_input_ids[start:end]
-            + req.output_ids[max(0, start - prompt_len) : end - prompt_len]
+            + req.output_ids[max(0, start - prompt_len) : max(0, end - prompt_len)]
         )
         incremental_indices = token_indices[start:end].to(torch.int64)
         device_indices, pool_transfers = self._resolve_offload_transfers(
@@ -249,11 +249,12 @@ class DecodeKVCacheOffloadManager:
         # Asynchronously offload incremental KV cache from device to host
         self.request_counter += 1
         ack_id = self.request_counter
-        host_indices = self._write_pages(device_indices, ack_id, pool_transfers)
-        if host_indices is None:
-            logger.error(f"Not enough host memory for request {req.rid}")
+        write = self._write_pages(device_indices, ack_id, pool_transfers)
+        if write is None:
+            logger.warning("Skipping decode KV backup for request %s", req.rid)
             return False
 
+        host_indices, publication_id = write
         self._mark_offload_started(req)
         self.ongoing_offload[ack_id] = (
             req,
@@ -261,14 +262,16 @@ class DecodeKVCacheOffloadManager:
             incremental_tokens,
             time.time(),
             pool_transfers,
+            publication_id,
         )
         state.inc_len += end - start
         return True
 
     def _write_pages(self, device_indices, ack_id, pool_transfers):
-        return self.cache_controller.write(
+        host_indices = self.cache_controller.write(
             device_indices=device_indices, node_id=ack_id, extra_pools=pool_transfers
         )
+        return None if host_indices is None else (host_indices, None)
 
     def _ready_writes(self):
         return len(self.cache_controller.ack_write_queue)
@@ -327,6 +330,7 @@ class DecodeKVCacheOffloadManager:
                     incremental_tokens,
                     start_time,
                     pool_transfers,
+                    publication_id,
                 ) = self.ongoing_offload.pop(ack_id)
 
                 self._mark_offload_finished(req)
@@ -342,6 +346,7 @@ class DecodeKVCacheOffloadManager:
                     start_time,
                     prior_hash,
                     pool_transfers,
+                    publication_id=publication_id,
                 )
                 if req in self.offloaded_state:
                     self.offloaded_state[req].last_hash = last_hash
@@ -384,17 +389,21 @@ class DecodeKVCacheOffloadManager:
         start_time,
         prior_hash,
         pool_transfers=(),
+        *,
+        publication_id: bytes | None = None,
     ):
         """Trigger async backup from host to storage."""
         page_hashes = self._compute_prefix_hash(req, incremental_tokens, prior_hash)
         for transfer in pool_transfers:
             page_count = transfer.device_indices.numel() // self.page_size
             transfer.keys = page_hashes[-page_count:]
+        options = {}
+        if pool_transfers:
+            options["extra_pools"] = pool_transfers
+        if publication_id is not None:
+            options["publication_id"] = publication_id
         ack_id = self.cache_controller.write_storage(
-            host_indices,
-            incremental_tokens,
-            hash_value=page_hashes,
-            **({"extra_pools": pool_transfers} if pool_transfers else {}),
+            host_indices, incremental_tokens, hash_value=page_hashes, **options
         )
         self.ongoing_backup[ack_id] = (
             req.rid,

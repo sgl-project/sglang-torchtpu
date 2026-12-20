@@ -725,6 +725,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Whether the node is the tree root."""
         return self.node_by_id(node_id) is self.root_node
 
+    def can_insert_whole_prefix(self, key: RadixKey) -> bool:
+        return (
+            bool(len(key))
+            and key.child_key(self.page_size) not in self.root_node.children
+        )
+
     supports_rotation_base = True
     supports_joint_eviction = True
 

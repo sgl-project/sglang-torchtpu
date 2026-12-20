@@ -74,6 +74,9 @@ class _PendingCopy:
     def __init__(self):
         self.done = False
 
+    def query(self):
+        return self.done
+
     def synchronize(self):
         self.done = True
 
@@ -211,7 +214,11 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         return requeue_log
 
     def _decode_req_with_pending_offload(
-        self, scheduler: Scheduler, tp_world_size: int = 1, offload: bool = True
+        self,
+        scheduler: Scheduler,
+        tp_world_size: int = 1,
+        offload: bool = True,
+        manager_cls=DecodeKVCacheOffloadManager,
     ) -> Tuple[Req, List[Tuple[str, bool]]]:
         req = Req(
             rid="run",
@@ -236,7 +243,7 @@ class TestSchedulerPauseGeneration(CustomTestCase):
 
         controller.write.side_effect = write
 
-        manager = object.__new__(DecodeKVCacheOffloadManager)
+        manager = object.__new__(manager_cls)
         # No unified window sub-pool, so offloads carry no extra SWA pool transfers.
         manager.kv_cache = None
         manager._unified_window = False
@@ -794,6 +801,138 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         self.assertIsNone(batch.beam_tail)
         # The first filter after resume finds no tail to strip.
         batch.filter_batch()
+
+    def _tpu_finished_publication(self, scheduler):
+        from sglang_tpu.decode_swa_l3 import TpuSwaDecodeOffloadManager
+
+        running, _ = self._decode_req_with_pending_offload(
+            scheduler, offload=False, manager_cls=TpuSwaDecodeOffloadManager
+        )
+        manager = scheduler.decode_offload_manager
+        manager.request_retirer = MagicMock()
+        manager.token_to_kv_pool_allocator = SimpleNamespace(
+            size_full=16, size_swa=16, translate_loc_from_full_to_swa=lambda rows: rows
+        )
+        manager.req_to_token_pool.req_to_token = torch.arange(16).reshape(2, 8)
+        manager.cache_controller.allocate_host_transfers.side_effect = (
+            lambda full, sides: (full.clone(), sides)
+        )
+        finished = self._make_req("done", finished=True)
+        finished.origin_input_ids = array("q", finished.origin_input_ids)
+        finished.kv.req_pool_idx = 1
+        finished.kv.kv_committed_len = 5
+        finished.output_ids.extend([4, 5, 6])
+        return manager, running, finished
+
+    def test_tpu_cache_opt_out_releases_without_publication(self):
+        manager, _, req = self._tpu_finished_publication(self._new_scheduler())
+        req.skip_radix_cache_insert = True
+        self.assertFalse(manager.offload_kv_cache(req))
+        self.assertNotIn(req, manager.offloaded_state)
+        manager.cache_controller.allocate_host_transfers.assert_not_called()
+        manager.cache_controller.enqueue_host_write.assert_not_called()
+        manager.cache_controller.write_storage.assert_not_called()
+        manager.finalize_release_on_finish(req)
+        manager.request_retirer.release.assert_called_once_with(req, checkpoint=False)
+
+    def test_tpu_aborted_decode_releases_without_publication(self):
+        manager, _, req = self._tpu_finished_publication(self._new_scheduler())
+        req.finished_reason = FINISH_ABORT("cancelled")
+        self.assertFalse(manager.offload_kv_cache(req))
+        manager.finalize_release_on_finish(req)
+        manager.cache_controller.allocate_host_transfers.assert_not_called()
+        manager.cache_controller.write_storage.assert_not_called()
+        manager.request_retirer.release.assert_called_once_with(req, checkpoint=False)
+
+    def _retract_during_tpu_publication(self, retract):
+        from sglang_tpu.kv_free_fence import KVFreeFence, deferred_dma_read
+
+        scheduler = self._new_scheduler()
+        manager, running, finished = self._tpu_finished_publication(scheduler)
+        controller = manager.cache_controller
+        sync = MagicMock()
+        fence = KVFreeFence(synchronize_device=sync)
+        fence.on_batch_formed()
+        fence.on_forward_launched(SimpleNamespace(copy_done=None))
+        copy = _PendingCopy()
+        issue = MagicMock(return_value=copy)
+        event = deferred_dma_read(fence, issue)
+        controller.enqueue_host_write.side_effect = lambda full, host, sides, ack: (
+            controller.ack_write_queue.append(HiCacheAck(None, event, [ack]))
+        )
+        self.assertTrue(manager.offload_kv_cache(finished))
+        manager.finalize_release_on_finish(finished)
+        manager.check_offload_progress()
+        sync.assert_not_called()
+        issue.assert_not_called()
+        manager.request_retirer.release.assert_not_called()
+
+        manager.tp_world_size = 2
+        votes = []
+        peer = _all_reduce_with_peer(votes, [1, 0], 0)
+
+        def agree(tensor, op, group):
+            self.assertTrue(copy.done)
+            if op == torch.distributed.ReduceOp.MIN:
+                manager.request_retirer.release.assert_not_called()
+            peer(tensor, op, group)
+
+        with patch.object(torch.distributed, "all_reduce", side_effect=agree):
+            retract(scheduler, running)
+        sync.assert_called_once()
+        issue.assert_called_once()
+        self.assertEqual(
+            votes, [torch.distributed.ReduceOp.MIN, torch.distributed.ReduceOp.MAX]
+        )
+        manager.request_retirer.release.assert_called_once_with(
+            finished, checkpoint=False
+        )
+        controller.write_storage.assert_called_once()
+        self.assertFalse(manager.ongoing_offload)
+
+    def test_tpu_kv_full_drains_finished_publication(self):
+        self._retract_during_tpu_publication(self._retract_by_kv_full)
+
+    def test_tpu_pause_drains_finished_publication(self):
+        self._retract_during_tpu_publication(self._retract_by_pause)
+
+    def test_tpu_retraction_refuses_asymmetric_acks(self):
+        manager, _, req = self._tpu_finished_publication(self._new_scheduler())
+        self.assertTrue(manager.offload_kv_cache(req))
+        manager.finalize_release_on_finish(req)
+        copy = _PendingCopy()
+        manager.cache_controller.ack_write_queue.append(HiCacheAck(None, copy, [1]))
+        manager.tp_world_size = 2
+        peer = _all_reduce_with_peer([], [0, 0], 0)
+        with (
+            patch.object(torch.distributed, "all_reduce", side_effect=peer),
+            self.assertRaisesRegex(RuntimeError, "refusing to retract"),
+        ):
+            manager.drain_before_retraction()
+        self.assertTrue(copy.done)
+        self.assertIn(req, manager.offloading_reqs)
+        manager.request_retirer.release.assert_not_called()
+        manager.cache_controller.write_storage.assert_not_called()
+
+    def test_tpu_retraction_cannot_force_an_unlaunched_forward(self):
+        from sglang_tpu.kv_free_fence import KVFreeFence, deferred_dma_read
+
+        manager, _, req = self._tpu_finished_publication(self._new_scheduler())
+        fence = KVFreeFence(synchronize_device=lambda: None)
+        fence.on_batch_formed()
+        issue = MagicMock(return_value=_PendingCopy())
+        event = deferred_dma_read(fence, issue)
+        self.assertTrue(manager.offload_kv_cache(req))
+        manager.finalize_release_on_finish(req)
+        manager.cache_controller.ack_write_queue.append(HiCacheAck(None, event, [1]))
+        with self.assertRaisesRegex(RuntimeError, "refusing to retract"):
+            manager.drain_before_retraction()
+        issue.assert_not_called()
+        manager.request_retirer.release.assert_not_called()
+        fence.on_forward_launched(SimpleNamespace(copy_done=None))
+        manager.drain_before_retraction()
+        issue.assert_called_once()
+        manager.request_retirer.release.assert_called_once_with(req, checkpoint=False)
 
     def test_pd_decode_retract_completes_offload_before_free(self):
         """PD decode retract must not free KV an offload copy is still reading, and

@@ -7,12 +7,14 @@ are correctly freed when a request finishes, preventing GPU memory leaks.
 Requires: torch, sglang (run in an environment with sglang installed)
 """
 
+import struct
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from weakref import WeakKeyDictionary as WeakKeyDict
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
     DecodeKVCacheOffloadManager,
@@ -176,6 +178,7 @@ class TestReleaseFinishedReq(unittest.TestCase):
         self.assertEqual(
             controller.write_storage.call_args.kwargs["hash_value"], keys[1:]
         )
+        self.assertNotIn("publication_id", controller.write_storage.call_args.kwargs)
         self.assertEqual(
             controller.write_storage.call_args.args[1], list(range(1024, 2048))
         )
@@ -271,6 +274,7 @@ class TestReleaseFinishedReq(unittest.TestCase):
             [10, 11, 12, 13],
             0.0,
             [],
+            None,
         )
         manager.cache_controller = MagicMock()
         manager.cache_controller.ack_write_queue = [
@@ -306,6 +310,7 @@ class TestReleaseFinishedReq(unittest.TestCase):
             [14, 15, 16, 17],
             0.0,
             [],
+            None,
         )
         manager.cache_controller = MagicMock()
         manager.cache_controller.ack_write_queue = [
@@ -343,6 +348,167 @@ class TestReleaseFinishedReq(unittest.TestCase):
         manager.req_to_token_pool.free.assert_not_called()
 
 
+class TestFinishedPublication(CustomTestCase):
+    def setUp(self):
+        from sglang_tpu.decode_swa_l3 import TpuSwaDecodeOffloadManager
+
+        super().setUp()
+        enter_scope(self, published_topology())
+        self.controller = MagicMock(get_hash_str=get_hash_str, ack_write_queue=[])
+        self.controller.ack_backup_queue.qsize.return_value = 0
+        self.controller.allocate_host_transfers.side_effect = lambda full, sides: (
+            full,
+            sides,
+        )
+        self.allocator = SimpleNamespace(
+            size_full=32,
+            size_swa=64,
+            get_kvcache=lambda: None,
+            translate_loc_from_full_to_swa=lambda rows: torch.where(
+                rows < 12, 0, rows + 8
+            ),
+        )
+        pool = SimpleNamespace(req_to_token=torch.arange(4, 36).reshape(2, 16))
+
+        def init_pools(manager, config):
+            manager.decode_host_mem_pool = MagicMock()
+            manager.cache_controller = self.controller
+
+        with (
+            patch.object(TpuSwaDecodeOffloadManager, "_init_host_pools", init_pools),
+            patch("torch.distributed.get_world_size", return_value=1),
+        ):
+            self.manager = TpuSwaDecodeOffloadManager(
+                pool, self.allocator, None, SimpleNamespace(page_size=4), MagicMock()
+            )
+
+    def _request(self, row=0):
+        req = _make_mock_req(row, 13, 16, origin_len=10)
+        req.output_ids = list(range(10, 18))
+        req.finished.return_value = True
+        req.skip_radix_cache_insert = False
+        return req
+
+    def test_delayed_copies_keep_their_own_complete_prefix_publication(self):
+        first, second = self._request(0), self._request(1)
+        ids = [bytes(range(16)), bytes(range(16, 32))]
+        with patch("sglang_tpu.decode_swa_l3.secrets.token_bytes", side_effect=ids):
+            self.assertTrue(self.manager.offload_kv_cache(first))
+            self.assertTrue(self.manager.offload_kv_cache(second))
+        self.manager.finalize_release_on_finish(first)
+        self.manager.finalize_release_on_finish(second)
+        self.controller.write_storage.assert_not_called()
+        first_copy, second_copy = MagicMock(), MagicMock()
+        first_copy.query.return_value = False
+        second_copy.query.return_value = True
+        self.controller.ack_write_queue.extend(
+            [HiCacheAck(None, first_copy, [1]), HiCacheAck(None, second_copy, [2])]
+        )
+        self.manager.check_offload_progress()
+        self.controller.write_storage.assert_not_called()
+        first_copy.query.return_value = True
+        self.manager.check_offload_progress()
+        saved = self.controller.write_storage.call_args_list
+        self.assertEqual([c.kwargs["publication_id"] for c in saved], ids)
+        keys = get_storage_hash_str(RadixKey(list(range(12))), page_size=4)
+        self.assertEqual(saved[0].args[1], list(range(12)))
+        self.assertEqual(saved[0].kwargs["hash_value"], keys)
+        self.assertEqual(saved[0].kwargs["extra_pools"][0].keys, keys[-1:])
+        self.assertEqual(self.manager.request_retirer.release.call_count, 2)
+
+    def test_publication_ending_inside_the_prompt_never_appends_output(self):
+        req = self._request()
+        req.kv.kv_committed_len = 10
+        self.allocator.translate_loc_from_full_to_swa = lambda rows: rows
+        self.assertTrue(self.manager.offload_kv_cache(req))
+        self.controller.ack_write_queue.append(HiCacheAck(None, _FinishedEvent(), [1]))
+        self.manager._check_offload_progress(1)
+        self.assertEqual(
+            self.controller.write_storage.call_args.args[1], list(range(8))
+        )
+
+    @parameterized.expand(
+        [
+            ("full_length", 1, 8, 4),
+            ("window_length", 1, 12, 8),
+            ("peer_full", 0, 12, 4),
+            ("peer_short", 0, 0, 0),
+        ]
+    )
+    def test_any_rank_can_veto_publication(self, _, accepted, full, swa):
+        self.manager.tp_world_size = 2
+
+        def peer_vote(vote, op, group):
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            peer = [accepted, full, -full, swa, -swa, *([65535] * 8)]
+            torch.minimum(vote, torch.tensor(peer), out=vote)
+
+        with (
+            patch("torch.distributed.get_rank", return_value=0),
+            patch("torch.distributed.all_reduce", side_effect=peer_vote),
+        ):
+            self.assertFalse(self.manager.offload_kv_cache(self._request()))
+        self.manager.decode_host_mem_pool.free.assert_called_once()
+        self.manager.decode_host_mem_pool.release_transfers.assert_called_once()
+        self.controller.enqueue_host_write.assert_not_called()
+
+    def test_rank_zero_supplies_the_publication_id(self):
+        self.manager.tp_world_size = 2
+        identity = bytes.fromhex("ffff0000123456789abcdef0ffeeddcc")
+
+        def peer_vote(vote, op, group):
+            self.assertEqual(vote.tolist(), [1, 12, -12, 4, -4] + [65535] * 8)
+            vote[5:] = torch.tensor(struct.unpack("<8H", identity))
+
+        with (
+            patch("torch.distributed.get_rank", return_value=1),
+            patch("torch.distributed.all_reduce", side_effect=peer_vote),
+            patch("sglang_tpu.decode_swa_l3.secrets.token_bytes") as random_bytes,
+        ):
+            self.assertTrue(self.manager.offload_kv_cache(self._request()))
+        random_bytes.assert_not_called()
+        self.controller.ack_write_queue.append(HiCacheAck(None, _FinishedEvent(), [1]))
+        self.manager._check_offload_progress(1)
+        self.assertEqual(
+            self.controller.write_storage.call_args.kwargs["publication_id"], identity
+        )
+
+    @parameterized.expand(
+        [
+            ("missing_row", 0),
+            ("misaligned_page", 5),
+            ("out_of_bounds", 36),
+            ("duplicate_page", 8),
+        ]
+    )
+    def test_full_row_validation_precedes_dma(self, _, start):
+        self.manager.req_to_token_pool.req_to_token[0, :4] = torch.arange(
+            start, start + 4
+        )
+        self.assertFalse(self.manager.offload_kv_cache(self._request()))
+        self.controller.allocate_host_transfers.assert_not_called()
+
+    def test_discontinuous_window_rows_veto_the_write(self):
+        self.allocator.translate_loc_from_full_to_swa = lambda rows: torch.tensor(
+            [0] * 8 + [12, 13, 42, 15]
+        )
+        self.assertFalse(self.manager.offload_kv_cache(self._request()))
+        self.controller.allocate_host_transfers.assert_not_called()
+
+    def test_short_local_request_still_participates_in_the_vote(self):
+        self.manager.tp_world_size = 2
+        req = self._request()
+        req.kv.kv_committed_len = 3
+        with (
+            patch("torch.distributed.get_rank", return_value=1),
+            patch("torch.distributed.all_reduce") as reduce,
+        ):
+            self.assertFalse(self.manager.offload_kv_cache(req))
+        self.assertEqual(reduce.call_count, 1)
+        self.assertEqual(reduce.call_args.args[0][0].item(), 0)
+        self.controller.allocate_host_transfers.assert_not_called()
+
+
 class TestSamplingMaskAbortOffload(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -362,7 +528,14 @@ class TestSamplingMaskAbortOffload(CustomTestCase):
                 processor = SimpleNamespace(decode_offload_manager=manager)
                 if inflight:
                     manager.offload_inflight[req] = 1
-                    manager.ongoing_offload[1] = (req, torch.arange(4), [1], 0.0, [])
+                    manager.ongoing_offload[1] = (
+                        req,
+                        torch.arange(4),
+                        [1],
+                        0.0,
+                        [],
+                        None,
+                    )
                     manager.cache_controller = MagicMock()
                     manager.cache_controller.ack_write_queue = [
                         HiCacheAck(None, _FinishedEvent(), [1])

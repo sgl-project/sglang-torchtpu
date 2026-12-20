@@ -118,6 +118,8 @@ class TpuDMAHybridCacheController(HybridCacheController):
     """Hybrid (multi-pool) HiCache controller whose transfers go through a
     TPU DMA backend, one all-layer call per pool entry."""
 
+    supports_whole_prefix_storage = True
+
     # Set by the scheduler for the tree's controller; see fence_hicache_backups.
     kv_free_fence: Optional[KVFreeFence] = None
     # This engine's end of the prefill DRAM offload's extension to decode

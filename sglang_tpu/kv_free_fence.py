@@ -341,12 +341,24 @@ class _DeferredDmaEvent:
         return None
 
 
+def synchronize_launched_dma_read(event) -> bool:
+    """Wait for a decode backup only if its producing forward has launched."""
+    if isinstance(event, _DeferredDmaEvent) and not event.issued:
+        event._fence.wait_for_in_flight()
+        if not event.issued:
+            # A device sync cannot cover a batch still waiting to launch.
+            # synchronize() would take the eviction-only unfenced fallback.
+            return False
+    event.synchronize()
+    return True
+
+
 def fence_hicache_backups(controller, fence: KVFreeFence) -> None:
-    """Defer the tree's HiCache engine backups behind in-flight forwards. Only
-    the tree's controller backs up pages a running forward can still write;
-    other controllers (e.g. the decode offload manager's) read finished KV and
-    stay unfenced. ``controller`` is None when the tree has no HiCache
-    controller (external linker)."""
+    """Fence tree and finished-decode backups against overlapping forwards.
+
+    The next forward may still write a request that just finished. The tree
+    has no controller when it uses an external linker.
+    """
     from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
     if controller is None:

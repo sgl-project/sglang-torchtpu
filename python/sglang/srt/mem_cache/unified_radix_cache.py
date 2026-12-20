@@ -75,6 +75,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PPPrefetchDecision,
     PrefetchOperation,
+    uses_whole_prefix_storage,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -2754,6 +2755,9 @@ class UnifiedRadixCache(BasePrefixCache):
     def write_backup_storage(self, node_id: NodeId) -> None:
         if not self.enable_storage or self.cache_controller is None:
             return
+        if uses_whole_prefix_storage(self.cache_controller):
+            # Prefill may consume publications but must never extend or rewrite them.
+            return
         spec = self.tree_core.build_storage_backup_spec(
             node_id, self.hicache_storage_pass_prefix_keys
         )
@@ -2878,6 +2882,15 @@ class UnifiedRadixCache(BasePrefixCache):
         # Prefix-covered writes justify extending a known hit to the left,
         # never beyond its confirmed right endpoint (including the SWA window).
         storage_start = len(matched_prefix_tokens or [])
+        if uses_whole_prefix_storage(self.cache_controller):
+            if (
+                buffer_mode
+                or storage_start
+                or last_hash
+                or not self.tree_core.is_root(last_host_node_id)
+            ):
+                return
+            storage_hit_end = None
         boundary_tokens = int(self.tree_core.is_eagle)
         assume_stored = (
             storage_hit_end is not None
@@ -3317,12 +3330,19 @@ class UnifiedRadixCache(BasePrefixCache):
             )
 
         fetched_key = prefetch_key[:completed_tokens]
-        insert_result = self.tree_core.insert_host(
-            last_host_node_id,
-            fetched_key,
-            host_indices[:completed_tokens],
-            hash_value[: completed_tokens // self.page_size],
-        )
+        # Another request can populate the first edge while the read is in
+        # flight. Never graft a generation onto a prefix of unknown lineage.
+        if uses_whole_prefix_storage(
+            self.cache_controller
+        ) and not self.tree_core.can_insert_whole_prefix(fetched_key):
+            insert_result = InsertResult(prefix_len=0, host_insert_dropped=True)
+        else:
+            insert_result = self.tree_core.insert_host(
+                last_host_node_id,
+                fetched_key,
+                host_indices[:completed_tokens],
+                hash_value[: completed_tokens // self.page_size],
+            )
 
         # Apply the host-insert walk's actions before the transfer commit.
         self._apply_cache_actions(insert_result.cache_actions)
