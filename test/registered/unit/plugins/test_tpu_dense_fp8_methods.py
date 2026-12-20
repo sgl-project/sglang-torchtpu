@@ -8,6 +8,10 @@ from unittest.mock import patch
 import torch
 from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
 
+from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
+    Fp8Config as DiffusionFp8Config,
+    Fp8LinearMethod as DiffusionFp8LinearMethod,
+)
 from sglang.srt.layers.quantization import fp8_utils
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8 import (
     CompressedTensorsW8A8Fp8,
@@ -248,6 +252,82 @@ class TestBlockFp8LinearDispatch(unittest.TestCase):
                     self.assertIs(linear, fp8_linear.tpu_w8a8_block_fp8_linear)
                     self.assertEqual(register.call_count, registrations)
                     backend.assert_not_called()
+
+    def test_block_fp8_constructors_register_op_before_forward(self):
+        cases = [
+            (
+                "fp8_block",
+                lambda: TpuDenseFp8LinearMethod(_config()),
+                1,
+                True,
+            ),
+            (
+                "fp8_per_tensor",
+                lambda: TpuDenseFp8LinearMethod(
+                    Fp8Config(is_checkpoint_fp8_serialized=True)
+                ),
+                0,
+                True,
+            ),
+            (
+                "compressed_tensors_block",
+                lambda: TpuCompressedTensorsW8A8Fp8(
+                    QuantizationArgs(
+                        strategy=QuantizationStrategy.BLOCK,
+                        block_structure=[128, 128],
+                    ),
+                    False,
+                ),
+                1,
+                True,
+            ),
+            (
+                "compressed_tensors_channel",
+                lambda: TpuCompressedTensorsW8A8Fp8(
+                    QuantizationArgs(strategy=QuantizationStrategy.CHANNEL),
+                    False,
+                ),
+                0,
+                False,
+            ),
+            (
+                "diffusion_block",
+                lambda: DiffusionFp8LinearMethod(
+                    DiffusionFp8Config(
+                        is_checkpoint_fp8_serialized=True,
+                        weight_block_size=[128, 128],
+                    )
+                ),
+                1,
+                True,
+            ),
+            (
+                "diffusion_per_tensor",
+                lambda: DiffusionFp8LinearMethod(
+                    DiffusionFp8Config(is_checkpoint_fp8_serialized=True)
+                ),
+                0,
+                True,
+            ),
+        ]
+        for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+            for name, build, expected_registrations, has_linear in cases:
+                with (
+                    patch.object(fp8_utils, "current_platform", platform_cls()),
+                    patch.object(
+                        fp8_linear, "register_tpu_block_fp8_linear"
+                    ) as register,
+                    patch.object(fp8_utils, "get_fp8_gemm_runner_backend") as backend,
+                ):
+                    obj = build()
+                with self.subTest(platform=platform_cls.__name__, case=name):
+                    self.assertEqual(register.call_count, expected_registrations)
+                    backend.assert_not_called()
+                    if has_linear:
+                        self.assertIs(
+                            obj.w8a8_block_fp8_linear,
+                            fp8_linear.tpu_w8a8_block_fp8_linear,
+                        )
 
 
 if __name__ == "__main__":

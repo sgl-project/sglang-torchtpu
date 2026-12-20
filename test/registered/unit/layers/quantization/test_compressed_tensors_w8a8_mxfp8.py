@@ -18,7 +18,10 @@ from types import SimpleNamespace  # noqa: E402
 from unittest import mock  # noqa: E402
 
 import torch  # noqa: E402
-from compressed_tensors.quantization import QuantizationArgs  # noqa: E402
+from compressed_tensors.quantization import (  # noqa: E402
+    QuantizationArgs,
+    QuantizationStrategy,
+)
 
 from sglang.srt.arg_groups.choices import FP8_GEMM_RUNNER_BACKEND_CHOICES  # noqa: E402
 from sglang.srt.layers.quantization import fp8_utils  # noqa: E402
@@ -416,6 +419,30 @@ class TestPlatformBlockFp8Linear(CustomTestCase):
         ):
             with self.assertRaises(LookupError):
                 fp8_utils.dispatch_w8a8_block_fp8_linear(weight_block_size=[128, 128])
+
+    def test_compressed_tensors_propagates_block_size_to_platform_and_builtin(self):
+        asked = []
+
+        class _Platform(SRTPlatform):
+            def get_w8a8_block_fp8_linear_fn(
+                self, *, weight_block_size, act_scale_ue8m0
+            ):
+                asked.append((weight_block_size, act_scale_ue8m0))
+                return None
+
+        block_args = QuantizationArgs(
+            strategy=QuantizationStrategy.BLOCK, block_structure=[128, 128]
+        )
+        with (
+            mock.patch.object(fp8_utils, "current_platform", _Platform()),
+            mock.patch.object(
+                fp8_utils, "get_fp8_gemm_runner_backend", side_effect=LookupError
+            ),
+        ):
+            with self.assertRaises(LookupError):
+                CompressedTensorsW8A8Fp8(block_args, False)
+
+        self.assertEqual(asked, [([128, 128], False)])
 
 
 class TestXpuMxfp8ScaledMmOperands(CustomTestCase):
