@@ -29,12 +29,13 @@ from typing import Any, List, Optional
 from unittest import mock
 
 from sglang.srt.managers.cache_controller import HiCacheController
-from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hicache_storage import HiCacheStorageFailureInjector, PoolName
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.storage import StorageBackendFactory
+from sglang.srt.mem_cache.unified_cache.storage_attachment import StorageAttachment
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -161,6 +162,50 @@ def _attach(
         ),
     ):
         controller.attach_storage_backend(storage_backend="dynamic", **kwargs)
+
+
+class TestHostEvictionPolicy(CustomTestCase):
+    def test_same_backend_rejects_startup_policy_before_mutating_live_policies(self):
+        controller = SimpleNamespace(
+            storage_backend_type="dynamic", write_policy="write_through"
+        )
+        cache = SimpleNamespace(
+            enable_storage=True,
+            host_memory_mode="cache",
+            token_to_kv_pool_allocator=None,
+            cache_controller=controller,
+            prefetch_stop_policy="timeout",
+            write_through_threshold=1,
+            is_write_back=False,
+        )
+        attachment = StorageAttachment(cache)
+        ok, message = attachment.attach(
+            "dynamic",
+            '{"backup_on_host_eviction":true}',
+            hicache_storage_prefetch_policy="wait_complete",
+            hicache_write_policy="write_back",
+        )
+        self.assertFalse(ok)
+        self.assertIn("startup", message)
+        self.assertEqual(cache.prefetch_stop_policy, "timeout")
+        self.assertEqual(controller.write_policy, "write_through")
+        self.assertEqual(cache.write_through_threshold, 1)
+        self.assertFalse(cache.is_write_back)
+
+        ok, message = attachment.attach("dynamic", hicache_write_policy="write_back")
+        self.assertTrue(ok, message)
+        self.assertEqual(controller.write_policy, "write_back")
+        self.assertTrue(cache.is_write_back)
+
+    def test_failure_injector_preserves_eviction_backup(self):
+        backend = mock.Mock(backup_on_host_eviction=True)
+        wrapper = HiCacheStorageFailureInjector(
+            backend, random_delay_limit=0, failure_prob=0
+        )
+        transfers = []
+        self.assertTrue(wrapper.backup_on_host_eviction)
+        wrapper.backup_host_eviction(transfers)
+        backend.backup_host_eviction.assert_called_once_with(transfers)
 
 
 class TestRegistrationBurstOrder(CustomTestCase):

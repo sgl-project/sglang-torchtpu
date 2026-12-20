@@ -697,8 +697,12 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         failure_prob: float,
     ):
         self._backend = backend
+        self.backup_on_host_eviction = backend.backup_on_host_eviction
         self._random_delay_limit = random_delay_limit
         self._failure_prob = failure_prob
+
+    def backup_host_eviction(self, transfers: List[PoolTransfer]) -> None:
+        self._backend.backup_host_eviction(transfers)
 
     def _thread_local_random(self) -> random.Random:
         # We cannot use random.uniform() or random.random() directly, because
