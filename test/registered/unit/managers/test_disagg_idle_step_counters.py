@@ -650,7 +650,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler.should_process_last_batch_early = Mock(return_value=False)
         scheduler._war_barrier_is_coarse = Mock(return_value=True)
         scheduler._apply_war_barrier = Mock()
-        scheduler.process_disagg_prefill_transfer_queue = Mock()
+        scheduler.process_disagg_prefill_transfer_queue = Mock(return_value=[])
         scheduler.launch_batch_sample_if_needed = Mock()
         scheduler.on_idle = Mock()
         return scheduler
@@ -674,7 +674,8 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
         scheduler._pp_commit_send_output_work_and_preprocess_output_tensors = Mock(
             return_value=(None, GenerationBatchResult(), Mock())
         )
-        scheduler._pp_pd_get_prefill_transferred_ids = Mock(return_value=None)
+        scheduler._pp_pd_create_transfer_votes = Mock()
+        scheduler._pp_pd_get_prefill_transferred_ids = Mock(return_value={})
         scheduler._pp_pd_get_retract_ids = Mock(return_value=None)
         scheduler._pp_pd_get_prealloc_ids = Mock(return_value=None)
         scheduler._pp_pd_get_decode_transferred_ids = Mock(return_value=None)
