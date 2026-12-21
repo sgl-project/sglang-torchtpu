@@ -18,6 +18,26 @@ def _choose_tile(K, N, tk_max, tn_max):
 # ----------------------------------------------------------------------------- weight stream
 _PACK = {jnp.dtype(jnp.bfloat16): 2, jnp.dtype(jnp.float8_e4m3fn): 4}
 
+# Pipelined 2-stage chip-pair o-proj column visit order: (chip_slot s, is_partner).
+# Starts all 3 remote partner D2D sends first (P0, P1, P2; diagonal s=0 first),
+# then their 3 own tiles (O0, O1, O2; each 3 wo tiles after its D2D start -> hides
+# D2D latency while launching O0/O1/O2 with 4/3/2 tiles of cross-chip ICI flight
+# before o_allreduce), then own-chip P3, O3 at ni=6, 7.
+PAIR_WO_SEQ = (
+    (0, True),  # ni=0: P0 (diag)
+    (1, True),  # ni=1: P1 (1-hop A)
+    (2, True),  # ni=2: P2 (1-hop B)
+    (0, False),  # ni=3: O0 (diag) -> 3 wo tiles after P0, 4 tiles before o_allreduce
+    (1, False),  # ni=4: O1 (1-hop A) -> 3 wo tiles after P1, 3 tiles before o_allreduce
+    (2, False),  # ni=5: O2 (1-hop B) -> 3 wo tiles after P2, 2 tiles before o_allreduce
+    (3, True),  # ni=6: P3 (own chip)
+    (3, False),  # ni=7: O3 (own chip)
+)
+PAIR_WO_OWN_NI = tuple(
+    next(ni for ni, (s_, p_) in enumerate(PAIR_WO_SEQ) if s_ == s and not p_)
+    for s in range(4)
+)
+
 
 def dense_plan(c):
     """(name, K, N, dtype) of every dense per-layer weight, in consumption order."""
@@ -47,13 +67,43 @@ def fold_groups(c):
     return (("wqkvg",),) * c.fold_f + (("wpool", "wrouter"),) * c.fold_o
 
 
+def _pair_fold_g1(c) -> bool:
+    """Whether pair-AG folded weights use 1-block (Hl) K tiles (G = 1).
+
+    Splitting K into single-block tiles lets mv_fold consume own, partner, and
+    all three same-core remote blocks (firing each D2D relay on arrival) before
+    waiting on any partner-relayed remote block (3 full K-blocks later, hiding
+    D2D latency without prematurely blocking on cross-chip ICI).
+    Restricted to rows <= 48 (R=32, 48): per-block compute is small enough that
+    G=2 exposes all 3 D2D relays, and T=42 tiles/layer upgrades ring_slots from
+    6 to 7 inside the 52 MiB tiled VMEM budget. At rows >= 64, per-block compute
+    already hides more of D2D while splitting T=30 -> T=42 without a deeper ring
+    adds dense DMA overhead and regresses experts.
+    """
+    return bool(
+        c.pair_ag >= 1
+        and c.tp == 8
+        and (c.fold_f or c.fold_o)
+        and c.rows <= 48
+        and c.hidden % c.hidden_local == 0
+    )
+
+
 def _fold_g(c, grp):
     """Column blocks per fold group: the widest K tile of the group, in blocks."""
     rk, rn = ring_slot_shape(c)
+    g1 = _pair_fold_g1(c)
     return max(
         1,
         max(
-            _choose_tile(K, N, rk * _PACK[jnp.dtype(dt)], rn)[0]
+            _choose_tile(
+                K,
+                N,
+                min(rk * _PACK[jnp.dtype(dt)], c.hidden_local)
+                if g1
+                else rk * _PACK[jnp.dtype(dt)],
+                rn,
+            )[0]
             for name, K, N, dt in dense_plan(c)
             if name in grp
         )
@@ -126,10 +176,14 @@ def dense_tiles(c):
     sub-blocks' tiles are waited.
     """
     rk, rn = ring_slot_shape(c)
+    folded = {n: grp for grp in fold_groups(c) for n in grp}
+    g1 = _pair_fold_g1(c)
     geo = {}
     for name, K, N, dt in dense_plan(c):
-        geo[name] = (K, N, dt) + _choose_tile(K, N, rk * _PACK[jnp.dtype(dt)], rn)
-    folded = {n: grp for grp in fold_groups(c) for n in grp}
+        tk_cap = rk * _PACK[jnp.dtype(dt)]
+        if g1 and name in folded:
+            tk_cap = min(tk_cap, c.hidden_local)
+        geo[name] = (K, N, dt) + _choose_tile(K, N, tk_cap, rn)
     tiles, done = [], set()
     for name, K, N, dt in dense_plan(c):
         if name in done:

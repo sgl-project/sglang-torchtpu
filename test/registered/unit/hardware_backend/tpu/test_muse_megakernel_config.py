@@ -13,18 +13,31 @@ from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.megakernels.muse_megakernel import ops
 from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
 from sglang_tpu.megakernels.muse_megakernel.common.moe_mode import MoeMode
-from sglang_tpu.megakernels.muse_megakernel.common.plan import fold_fits
+from sglang_tpu.megakernels.muse_megakernel.common.plan import (
+    PAIR_WO_OWN_NI,
+    PAIR_WO_SEQ,
+    _fold_g,
+    _pair_fold_g1,
+    dense_tiles,
+    fold_fits,
+    fold_groups,
+)
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _attn_p_buffers,
     _can_w2_attn_scratch,
     scratch_vmem_bytes,
 )
+from sglang_tpu.megakernels.muse_megakernel.common.stream import _pair_fold_block
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
     ep_mk_config,
     gather_plan,
 )
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.layer import _ring
-from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import swa_prefetch_slots
+from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
+    _use_swa_2req,
+    _use_swa_4req,
+    swa_prefetch_slots,
+)
 
 register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
@@ -131,21 +144,23 @@ class TestMuseMegakernelConfig(CustomTestCase):
     def test_folded_verify_steps_keep_a_deep_enough_ring(self):
         # With the dedicated fp8 KV ring (kv_ring_fp8), 24-row SAL fp8 verify steps
         # turn on pad/ysend aliasing + packed xfull to keep a 6-slot folded ring inside
-        # the 50 MiB aliased budget; 32-row steps promote to row-tiled with VMEM pads/y.
+        # the 50 MiB aliased budget; 32-row steps promote to row-tiled with VMEM pads/y
+        # and G=1 pair-AG fold (42 tiles/layer), fitting a 7-slot ring inside 52 MiB.
         for q, n_req in ((4, 6), (8, 3), (6, 4), (8, 4), (4, 8)):
             with self.subTest(q=q, n_req=n_req):
                 cfg = _config(_megakernel(), q, n_req, **_FP8_SAL)
                 self.assertTrue(cfg.kv_ring_fp8)
                 self.assertTrue(cfg.fold_f and cfg.fold_o)
                 self.assertTrue(fold_fits(cfg))
-                self.assertEqual(cfg.ring_slots, 6)
                 if cfg.rows <= ops.BASE_STEP_MAX_ROWS:
+                    self.assertEqual(cfg.ring_slots, 6)
                     self.assertEqual(cfg.row_tile, 0)
                     self.assertTrue(cfg.alias_oy and cfg.alias_p and cfg.xfull_packed)
                     self.assertLessEqual(
                         scratch_vmem_bytes(cfg), ops._OPT_BASE_VMEM_BUDGET
                     )
                 else:
+                    self.assertEqual(cfg.ring_slots, 7)
                     self.assertEqual(cfg.row_tile, 16)
                     self.assertTrue(cfg.tiled_vmem_pads and cfg.tiled_vmem_y >= 2)
                     self.assertLessEqual(
@@ -612,6 +627,95 @@ class TestMuseMegakernelV2SwaPrefetch(CustomTestCase):
                 with self.subTest(page_size=page_size, kv_sal=kv_sal, q=q, n_req=n_req):
                     cfg = _swa_config(q, n_req, page_size, kv_sal)
                     self.assertEqual(_swa_slots(cfg), slots)
+
+    def test_swa_2req_and_4req_enable_at_batch4(self):
+        # SWA batched 2-req/4-req kernels should activate at n_req == 4 for q in (4, 8)
+        # under served SAL fp8 dot=2 512-token SWA chunks, and stay off for n_req < 4.
+        with (
+            tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+            tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+        ):
+            for q, n_req, want_2req, want_4req in (
+                (4, 1, False, False),
+                (4, 4, True, True),
+                (4, 8, True, True),
+                (8, 1, False, False),
+                (8, 4, True, False),
+                (8, 8, True, False),
+            ):
+                with self.subTest(q=q, n_req=n_req):
+                    cfg = _q4_config(q=q, n_req=n_req)
+                    geo = SimpleNamespace(
+                        is_global=False,
+                        cp=cfg.swa_chunk_pages,
+                        kr=2 * cfg.swa_kv_group,
+                    )
+                    ctx = SimpleNamespace(
+                        c=cfg,
+                        hd=cfg.head_dim,
+                        hkv=cfg.kv_heads,
+                        q=cfg.rows_per_req,
+                        g=cfg.g,
+                        ps=cfg.page_size,
+                        S={"w2": SimpleNamespace(shape=(2, 64, 2048))},
+                    )
+                    self.assertEqual(_use_swa_2req(ctx, geo), want_2req)
+                    self.assertEqual(_use_swa_4req(ctx, geo), want_4req)
+
+
+class TestMuseMegakernelPairPipelines(CustomTestCase):
+    def test_pair_wo_seq_starts_all_partners_before_own(self):
+        # Starts all 3 remote partner D2D sends first (ni=0..2, diagonal s=0 first),
+        # then O0/O1/O2 (ni=3..5, 3 tiles after each D2D and 4/3/2 tiles before
+        # o_allreduce), then own-chip P3/O3 (ni=6..7); every (s, is_partner) appears once.
+        self.assertEqual(len(PAIR_WO_SEQ), 8)
+        self.assertEqual(
+            set(PAIR_WO_SEQ), {(s, p) for s in range(4) for p in (True, False)}
+        )
+        self.assertEqual(PAIR_WO_SEQ[:3], ((0, True), (1, True), (2, True)))
+        self.assertEqual(PAIR_WO_SEQ[3:6], ((0, False), (1, False), (2, False)))
+        self.assertEqual(PAIR_WO_SEQ[6:], ((3, True), (3, False)))
+        self.assertEqual(PAIR_WO_OWN_NI, (3, 4, 5, 7))
+
+    def test_pair_fold_g1_schedule_and_divisibility(self):
+        # _pair_fold_block visits own, on-chip partner, all 3 same-core remote chips,
+        # then all 3 partner-relayed remote chips (bijection over 0..7 for every rank).
+        for own in range(8):
+            seq = [int(_pair_fold_block(own, j)) for j in range(8)]
+            with self.subTest(own=own):
+                self.assertEqual(set(seq), set(range(8)))
+                self.assertEqual(seq[0], own)
+                self.assertEqual(seq[1], own ^ 1)
+                self.assertTrue(all(b % 2 == own % 2 for b in seq[2:5]))
+                self.assertTrue(all(b % 2 != own % 2 for b in seq[5:8]))
+                self.assertEqual([b ^ 1 for b in seq[2:5]], seq[5:8])
+
+        # G=1 pair-AG fold applies to tiled rows <= 48 (T=42, upgrading ring=6 -> 7),
+        # and falls back to G=2 for rows >= 64 (T=30) and untiled rows <= 24.
+        with (
+            tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+            tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+        ):
+            for q, n_req, want_g1, want_T in (
+                (4, 4, False, 30),
+                (4, 8, True, 42),
+                (8, 4, True, 42),
+                (8, 6, True, 42),
+                (8, 8, False, 30),
+                (4, 32, False, 30),
+                (8, 16, False, 30),
+            ):
+                with self.subTest(q=q, n_req=n_req):
+                    cfg = _q4_config(q=q, n_req=n_req)
+                    self.assertEqual(_pair_fold_g1(cfg), want_g1)
+                    self.assertEqual(len(dense_tiles(cfg)), want_T)
+                    want_g = 1 if want_g1 else 2
+                    for grp in fold_groups(cfg):
+                        self.assertEqual(_fold_g(cfg, grp), want_g)
+                    if cfg.rows <= 128:
+                        self.assertEqual(want_T % cfg.ring_slots, 0)
 
 
 if __name__ == "__main__":

@@ -91,6 +91,8 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     y_words,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
+    PAIR_WO_OWN_NI,
+    PAIR_WO_SEQ,
     _fold_g,
     dense_tiles,
     expert_units,
@@ -267,12 +269,26 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         o_rs_w = hl_words(c, for_rs=True)
         o_ag_w = hl_words(c, for_rs=False)
         u_w = u_words(c)
+        o_rs_bf16_w = Hl // 2
+        pair_o_rs_d2d_bf16 = bool(
+            c.row_tile
+            and c.pair_o_rs
+            and c.tp == 8
+            and c.tiled_vmem_pads
+            and o_rs_w != o_rs_bf16_w
+            and _alias_pads_into_y(c)
+            and _alias_tiled_obuf_ysend(c)
+            and yw >= o_rs_bf16_w + o_ag_w
+        )
+        o_rs_pad_stride = o_rs_bf16_w if pair_o_rs_d2d_bf16 else o_rs_w
         if _alias_pads_into_y(c):
             py3 = S["pad_y"].reshape(c.tp, R, yw)
             S["pad_o_rs"] = py3.at[:, :, pl.ds(0, o_rs_w)]
-            S["pad_o_ag"] = py3.at[:, :, pl.ds(o_rs_w, o_ag_w)]
+            if pair_o_rs_d2d_bf16:
+                S["pad_o_rs_d2d"] = py3.at[:, :, pl.ds(0, o_rs_bf16_w)]
+            S["pad_o_ag"] = py3.at[:, :, pl.ds(o_rs_pad_stride, o_ag_w)]
             if _alias_f_into_y(c):
-                S["pad_f"] = py3.at[:, :, pl.ds(o_rs_w, o_ag_w)]
+                S["pad_f"] = py3.at[:, :, pl.ds(o_rs_pad_stride, o_ag_w)]
         elif _alias_oag_into_f(c):
             S["pad_o_ag"] = S["pad_f"]
         if _alias_tiled_xfull_q(c):
@@ -319,11 +335,10 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             )
         if _alias_tiled_obuf_ysend(c):
             ob_n = 4 if (c.tiled_o_rot or c.pair_o_rs) else 2
-            S["o_buf"] = (
-                S["ysend"]
-                .reshape(ob_n, (R * K) // ob_n, yw)
-                .at[:, pl.ds(0, R), pl.ds(0, o_rs_w)]
-            )
+            ob_base = S["ysend"].reshape(ob_n, (R * K) // ob_n, yw)
+            S["o_buf"] = ob_base.at[:, pl.ds(0, R), pl.ds(0, o_rs_w)]
+            if pair_o_rs_d2d_bf16:
+                S["o_buf_d2d"] = ob_base.at[:, pl.ds(0, R), pl.ds(0, o_rs_bf16_w)]
         if _alias_pool_ysend(c):
             S["pad_pool"] = (
                 S["ysend"]
@@ -482,7 +497,12 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         can_pair_fold = bool(
             c.pair_ag >= 1
             and c.tp == 8
-            and all(_fold_g(c, g) == 2 for g in fold_groups(c))
+            and all(_fold_g(c, g) in (1, 2) for g in fold_groups(c))
+        )
+        pair_fold_g1 = bool(
+            can_pair_fold
+            and bool(fold_groups(c))
+            and all(_fold_g(c, g) == 1 for g in fold_groups(c))
         )
         if c.row_tile and c.tiled_vmem_pads and c.trim_sems:
             coll_pads = {
@@ -520,6 +540,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             pair_ssems=S.get("pair_ssems"),
             pair_rsems=S.get("pair_rsems"),
             can_pair_fold=can_pair_fold,
+            pair_fold_g1=pair_fold_g1,
             pair_ag_relay=bool(c.pair_ag_relay),
             pair_per_src_rsems=per_src_rsems or None,
         )
@@ -570,12 +591,13 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         )
         wo_col_rot = None
         if pipe_pair_o_rs or untiled_pair_o_rs:
-            # Chip order: diagonal (chip^3) at s=0, then 1-hop X/Y with opposite link
-            # parity per core at s=1..2 so both ICI axes carry 1 block in parallel
-            # (partner D2D swaps match because m_even(core) == m_odd(1 - core)), own last.
+            # Visit wo columns in PAIR_WO_SEQ order so each D2D o_pair_cp(s) flies
+            # across multiple wo tiles before its matching own tile waits on it.
+            # Chip order: diagonal (chip^3) at s=0, then 1-hop X/Y with opposite
+            # link parity per core at s=1..2, own chip last at s=3.
             def _pair_wo_col(ni):
-                s = ni // 2
-                tcore = (1 - (me % 2)) if (ni % 2 == 0) else (me % 2)
+                s, is_partner = PAIR_WO_SEQ[ni]
+                tcore = (1 - (me % 2)) if is_partner else (me % 2)
                 if s == 0:
                     dm = 3
                 elif s == 3:
@@ -620,9 +642,10 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             own = me if can_pair_fold else (tp_rank if grp == ("wqkvg",) else me)
             grp_g = _fold_g(c, grp)
             xor_sub = bool(can_pair_fold and grp_g == 2)
+            pair_seq = bool(pair_fold_g1 and grp_g == 1)
             for name, _, _, tk, _, _ in dense_tiles(c):
                 if name in grp:
-                    k_rot[name] = (own, grp_g, grp_g * Hl // tk, xor_sub)
+                    k_rot[name] = (own, grp_g, grp_g * Hl // tk, xor_sub, pair_seq)
         ws = _WeightStream(
             W,
             S["ring"],
@@ -1974,20 +1997,22 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             if not pipe_pair_o_rs:
                 return
             obuf = S["o_buf"]
+            obuf_d2d = S.get("o_buf_d2d", obuf)
+            pad_d2d = S.get("pad_o_rs_d2d", S["pad_o_rs"])
             ors_kinds = ("o_rs", "o_rs1", "o_rs2", "o_rs3")
             for s in range(3):
                 rcopy(
                     obuf.at[s],
                     S["pad_o_rs"].at[4 + s],
-                    ws.phys_col("wo", 2 * s + 1),
+                    ws.phys_col("wo", PAIR_WO_OWN_NI[s]),
                     "o_rs",
                     send_kind=ors_kinds[s],
                 ).wait_send()
             pltpu.make_async_remote_copy(
-                src_ref=obuf.at[3],
-                dst_ref=S["pad_o_rs"].at[3],
-                send_sem=S["pair_ssems"].at[6],
-                recv_sem=S["pair_rsems"].at[6],
+                src_ref=obuf_d2d.at[3],
+                dst_ref=pad_d2d.at[3],
+                send_sem=S["pair_ssems"].at[6 + 3],
+                recv_sem=S["pair_rsems"].at[6 + 3],
                 device_id=(jnp.bitwise_xor(me, 1),),
             ).wait_send()
 
@@ -2162,10 +2187,13 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         route_tiled = functools.partial(tiled_attn.route_tiled, k)
         k.route_tiled = route_tiled
 
-        def mv_tiled(l, name, nxt, smr, col_off=None, on_col=None):
+        def mv_tiled(l, name, nxt, smr, col_off=None, on_col=None, *, on_col_val=None):
             """S["lhs"] [R, K] @ W_l[name] -> S["acc"] columns (scaled fp8); on_col(ni, col) once
 
             column tile ni is final. One MXU pass per mv_rows rows per weight tile.
+            When ``on_col_val`` is provided and ``nk == 1 and MR == R``, the scaled
+            dot output is passed directly to ``on_col_val(ni, col, part)`` without
+            an intermediate ``S["acc"]`` store/reload round-trip.
             """
             assert name not in ws.k_rot
             t0, t1, tk, tn, nn, dt = ws.ranges[name]
@@ -2173,6 +2201,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             is_fp8 = jnp.dtype(dt) == jnp.dtype(jnp.float8_e4m3fn)
             MR = min(R, c.mv_rows)
             assert R % MR == 0
+            direct_val = bool(on_col_val is not None and nk == 1 and MR == R)
             for t in range(t0, t1):
                 with _scope("ring_wait"):
                     ws._copy(l, t).wait()
@@ -2180,6 +2209,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 col = ws.phys_col(name, ni)
                 c0 = ni * tn if col_off is None else col_off(ni)
                 w_ref = ws.buf.at[ws._slot(l, t)].bitcast(dt)
+                part_val = None
                 if lhs_3d:
                     assert tk % Hl == 0
                     b0 = (ki * tk) // Hl
@@ -2204,7 +2234,10 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                                 ]
                             )
                             part = part * sc_col
-                        S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] = part
+                        if direct_val:
+                            part_val = part
+                        else:
+                            S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] = part
                 else:
                     w = w_ref[pl.ds(0, tk), pl.ds(0, tn)]
                     for m0 in range(0, R, MR):
@@ -2227,9 +2260,14 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                                 ]
                             )
                             part = part * sc_col
-                        S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] = part
+                        if direct_val:
+                            part_val = part
+                        else:
+                            S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] = part
                 ws.refill(l, t, nxt)
-                if on_col is not None and ki == nk - 1:
+                if direct_val:
+                    on_col_val(ni, col, part_val)
+                elif on_col is not None and ki == nk - 1:
                     on_col(ni, col)
 
         k.mv_tiled = mv_tiled

@@ -615,9 +615,11 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
             y_r_str = 2 if Rc <= 32 else (4 if Rc <= 64 else 8)
             items += [("y_rsems", pltpu.SemaphoreType.DMA((Rc // y_r_str,)))]
         if c.tiled_pair_y or c.pair_ag or c.pair_o_rs:
+            # Slots 0..3: coll pair_ag (o_ag, pool, u, f); 4..5: pair_y;
+            # 6..9: per-chip o_pair_cp(0..3) so partner D2D sends overlap wo tiles.
             items += [
-                ("pair_ssems", pltpu.SemaphoreType.DMA((7,))),
-                ("pair_rsems", pltpu.SemaphoreType.DMA((7,))),
+                ("pair_ssems", pltpu.SemaphoreType.DMA((10,))),
+                ("pair_rsems", pltpu.SemaphoreType.DMA((10,))),
             ]
         if c.pair_ag >= 1 and c.pair_ag_relay >= 2:
             items += [("pool_per_src_rsems", pltpu.SemaphoreType.DMA((tp,)))]
@@ -886,9 +888,10 @@ def _scratch_plan_base(cfg: MKConfig):
             ),
         ]
     if c.pair_ag >= 1 or (c.pair_o_rs and c.tp == 8):
+        # Slots 0..7: coll kinds; 8..11: per-chip untiled pair_o_rs D2D (0..3).
         items += [
-            ("pair_ssems", pltpu.SemaphoreType.DMA((8,))),
-            ("pair_rsems", pltpu.SemaphoreType.DMA((8,))),
+            ("pair_ssems", pltpu.SemaphoreType.DMA((12,))),
+            ("pair_rsems", pltpu.SemaphoreType.DMA((12,))),
         ]
     if c.qblock and not c.row_tile and c.ex_opt:
         items += [("h_stream", pltpu.VMEM((R, H), jnp.float32))]
