@@ -19,6 +19,10 @@ from sglang.srt.managers.schedule_policy import (
     PrefillAdder,
     matched_prefix_len,
 )
+from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
+    PrefillChunkSharer,
+)
+from sglang.srt.mem_cache.common import match_kv_cache
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang_tpu.envs import envs
@@ -112,6 +116,117 @@ def _prefill_tokens(batch: ScheduleBatch) -> int:
     if not batch.forward_mode.is_extend():
         return 0
     return (batch.extend_num_tokens or 0) - len(batch.decoding_reqs or ())
+
+
+class PipelineChunkSharer(PrefillChunkSharer):
+    """Chunk sharing for a pipeline prefill, whose step is bound by its cost
+    and not by its tokens.
+
+    A prompt prefilled in chunks takes the whole step: behind a prefix of
+    several hundred thousand tokens one or two granules cost the step target
+    (the attention over the prefix), so the token room the token sharer
+    reserves admits no one and every other request waits for the whole prompt
+    (seen: 96% of the steps of a full queue carried one sequence, while the
+    requests that missed at most 8192 tokens needed 4% of the pipeline's
+    time). Here the chunk is cut, down to ``min_tokens`` in whole granules, to
+    what leaves the step target for the waiting requests that fit whole beside
+    it, and those are the requests that join. The step stays within the
+    target the chunk alone is sized for, and the prompt advances every step.
+
+    It reads what every stage holds alike: the queue, the matches, the agreed
+    cost model and the step limit of the pass."""
+
+    def __init__(
+        self, base: PrefillChunkSharer, *, cost: StepCostModel, step_limit
+    ) -> None:
+        super().__init__(
+            min_tokens=base._min_tokens,
+            tree_cache=base._tree_cache,
+            prefill_work=base._prefill_work,
+            scan_limit=base._scan_limit,
+        )
+        self._cost = cost
+        # () -> the step limit of this pass.
+        self._step_limit = step_limit
+        # rids that fit beside the continuing chunk of this pass.
+        self._joining: set = set()
+
+    def chunk_limit(
+        self,
+        *,
+        chunked_req: Req,
+        waiting_queue,
+        budget: int,
+        page_size: int,
+        prefix_matched: bool,
+    ) -> Optional[int]:
+        self._joining = set()
+        cost, limit = self._cost, self._step_limit()
+        candidates = list(waiting_queue)[: self._scan_limit]
+        if not prefix_matched:
+            # As the token sharer: fit is judged by uncached length, head last.
+            for req in reversed(candidates):
+                match_kv_cache(req, self._tree_cache)
+        prefix = chunked_req.prefix_len
+        remaining = len(chunked_req.full_untruncated_fill_ids) - prefix
+        alone = min(cost.chunk(prefix, remaining, 0, 0.0, 0.0, limit, 0), budget)
+        granule = cost.granularity
+        keep = -(-self._min_tokens // granule) * granule
+        if alone <= keep:
+            # The chunk is the least the prompt keeps of a pass already.
+            return None
+        waiters = []
+        for req in candidates:
+            work = self._prefill_work(req)
+            # Not a request with as much left as the chunked prompt: it
+            # keeps its queue place, as with the token sharer.
+            if work < remaining:
+                cached = len(req.origin_input_ids) + len(req.output_ids) - work
+                waiters.append((req.rid, work, cached))
+        fits = dict(budget=budget, page_size=page_size, limit=limit)
+        joined = self._joined(keep, prefix, waiters, **fits)
+        if not joined:
+            return None
+        waiters = [waiter for waiter in waiters if waiter[0] in joined]
+        # The largest chunk beside which the same requests fit.
+        for chunk in sorted({alone, *range(keep, alone, granule)}, reverse=True):
+            if chunk == keep or self._joined(chunk, prefix, waiters, **fits) == joined:
+                break
+        self._joining = joined
+        return chunk
+
+    def _joined(
+        self, chunk: int, prefix: int, waiters, *, budget: int, page_size: int, limit
+    ) -> set:
+        """rids of ``waiters`` (rid, uncached tokens, cached prefix) that fit
+        whole, in queue order, in a step that begins with ``chunk`` tokens of
+        the prompt behind ``prefix``: the adder's own sums and its own test."""
+        cost = self._cost
+        tokens, pairs, squares = chunk, float(chunk * prefix), float(chunk * chunk)
+        schedule = cost.pairs(chunk, prefix)
+        # Admission reserves whole pages of the pass's token budget.
+        room = budget - chunk
+        joined = set()
+        for rid, work, cached in waiters:
+            charge = -(-work // page_size) * page_size
+            if charge > room or (
+                cost.chunk(cached, work, tokens, pairs, squares, limit, schedule)
+                < work
+            ):
+                continue
+            joined.add(rid)
+            room -= charge
+            tokens += work
+            pairs += work * cached
+            squares += work * work
+            schedule += cost.pairs(work, cached)
+        return joined
+
+    def can_join(self, *, req: Req, rem_chunk_tokens: Optional[int]) -> bool:
+        """Only the requests the pass's chunk was cut for: the adder ends the
+        pass at a request that does not fit its step, so one that would not
+        is passed over here and keeps its queue place."""
+        return req.rid in self._joining
 
 
 class TpuPipelinePrefillAdder(PrefillAdder):

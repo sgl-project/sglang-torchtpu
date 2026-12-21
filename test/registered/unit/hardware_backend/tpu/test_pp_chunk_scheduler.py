@@ -28,7 +28,17 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.test_utils import published_topology
 from sglang_tpu import pp_chunk_scheduler, pp_profile, scheduler_extension
 from sglang_tpu.envs import envs
-from sglang_tpu.pp_chunk_scheduler import TpuPipelinePrefillAdder, profile_cost_model
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
+from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
+    PrefillChunkSharer,
+)
+from sglang_tpu.pp_chunk_scheduler import (
+    PipelineChunkSharer,
+    TpuPipelinePrefillAdder,
+    profile_cost_model,
+)
 from sglang_tpu.pp_chunks import StepCostModel
 from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
@@ -993,6 +1003,219 @@ def test_extension_sizes_pipeline_chunks_from_its_own_state():
     assert in_flight[1]["step_limit"] == 8192
     options([])
     assert extension.cached_prefix == {}
+
+
+# ---- chunk sharing by step cost -------------------------------------------
+
+
+def measured_cost():
+    """The model a PP8 prefill fitted live (step target 182 ms)."""
+    ladder = {
+        1024: 29.8,
+        2048: 38.5,
+        3072: 47.9,
+        4096: 57.1,
+        5120: 66.4,
+        6144: 75.8,
+        7168: 91.3,
+        8192: 91.9,
+    }
+    return StepCostModel(
+        sorted(ladder), ladder, 1.614e-07, 182.0, 1024, floor_counts_step=True
+    )
+
+
+def turn(rid, cached, new):
+    """A request with ``cached`` matched tokens and ``new`` tokens to prefill."""
+    return NS(
+        rid=rid,
+        origin_input_ids=range(cached + new),
+        output_ids=[],
+        prefix_len=cached,
+        num_matched_prefix_tokens=cached,
+        full_untruncated_fill_ids=range(cached + new),
+        needs_host_load_back=lambda: False,
+    )
+
+
+def token_sharer():
+    return PrefillChunkSharer(
+        min_tokens=1024,
+        tree_cache=Cache(),
+        prefill_work=lambda r: len(r.origin_input_ids) - r.num_matched_prefix_tokens,
+        scan_limit=WAITING_QUEUE_PREFIX_MATCH_MAX,
+    )
+
+
+def cost_sharer(step_limit=8192):
+    return PipelineChunkSharer(
+        token_sharer(), cost=measured_cost(), step_limit=lambda: step_limit
+    )
+
+
+def limit_of(sharer, prompt, waiting):
+    return sharer.chunk_limit(
+        chunked_req=prompt,
+        waiting_queue=waiting,
+        budget=8192,
+        page_size=256,
+        prefix_matched=True,
+    )
+
+
+def shared_adder(monkeypatch, limit):
+    """The real pipeline adder over a core stand-in that takes what the
+    adder's budget and the continuing chunk's limit leave, as the core does."""
+
+    def take(self, req, tokens):
+        req.extend_len = tokens
+        self.can_run_list.append(req)
+        self.rem_chunk_tokens -= -(-tokens // self.page_size) * self.page_size
+
+    def chunk(self, req):
+        tokens = min(self.rem_chunk_tokens, self.chunked_req_limit or math.inf)
+        take(self, req, tokens)
+        return req
+
+    def whole(self, *, req, **_):
+        tokens = len(req.full_untruncated_fill_ids) - req.prefix_len
+        assert -(-tokens // self.page_size) * self.page_size <= self.rem_chunk_tokens
+        take(self, req, tokens)
+        return AddReqResult.CONTINUE
+
+    monkeypatch.setattr(PrefillAdder, "add_chunked_req", chunk)
+    monkeypatch.setattr(PrefillAdder, "add_one_req", whole)
+    obj = adder(measured_cost())
+    obj.step_limit = obj.rem_chunk_tokens = 8192
+    obj.page_size = 256
+    obj.chunked_req_limit = limit
+    return obj
+
+
+def step_ms(obj):
+    bucket = next(b for b in obj.cost.buckets if b >= obj.step_tokens)
+    return obj.cost.step_ms(bucket, obj.step_pairs, obj.step_squares)
+
+
+def test_behind_a_long_prefix_the_token_sharer_admits_no_one(monkeypatch):
+    """What ran live: the token room it reserves is not what binds the step."""
+    prompt, short = turn("p", 600_000, 100_000), turn("a", 100_000, 1000)
+    limit = limit_of(token_sharer(), prompt, [short])
+    obj = shared_adder(monkeypatch, limit)
+    obj.add_chunked_req(prompt)
+    # The quarter-step floor: two granules, past the target by themselves.
+    assert prompt.extend_len == 2048 and step_ms(obj) > 182
+    assert obj.add_one_req(short, True, None) == AddReqResult.OTHER
+    assert obj.can_run_list == [prompt]
+
+
+def test_the_chunk_is_cut_to_what_lets_short_turns_join(monkeypatch):
+    prompt = turn("p", 600_000, 100_000)
+    short, far, tiny = (
+        turn("a", 100_000, 1000),
+        # Costs more than the step by itself: it waits, and is passed over.
+        turn("b", 500_000, 3000),
+        turn("c", 20_000, 500),
+    )
+    sharer = cost_sharer()
+    limit = limit_of(sharer, prompt, [short, far, tiny])
+    assert limit == 1024
+    joins = [sharer.can_join(req=r, rem_chunk_tokens=7168) for r in (short, far, tiny)]
+    assert joins == [True, False, True]
+    obj = shared_adder(monkeypatch, limit)
+    obj.add_chunked_req(prompt)
+    assert prompt.extend_len == 1024
+    for req in (short, tiny):
+        assert obj.add_one_req(req, True, None) == AddReqResult.CONTINUE
+    assert obj.can_run_list == [prompt, short, tiny]
+    # The prompt advanced, two turns were served, and the step kept its target.
+    assert step_ms(obj) <= 182
+    # The adder ends the pass at a request that does not fit, so the sharer
+    # must not let it through.
+    assert obj.add_one_req(far, True, None) == AddReqResult.OTHER
+
+
+def test_the_prompt_gives_up_only_what_the_joiners_need(monkeypatch):
+    prompt, short = turn("p", 0, 500_000), turn("a", 100_000, 1000)
+    sharer = cost_sharer()
+    assert measured_cost().chunk(0, 500_000, 0, 0.0, 0.0, 8192, 0) == 8192
+    limit = limit_of(sharer, prompt, [short])
+    # One granule of the pass's tokens for the turn's four pages.
+    assert limit == 7168
+    obj = shared_adder(monkeypatch, limit)
+    obj.add_chunked_req(prompt)
+    # Admitted, and with it the pass's token budget is spent.
+    assert obj.add_one_req(short, True, None) == AddReqResult.OTHER
+    assert obj.can_run_list == [prompt, short]
+    assert obj.step_tokens == 8168 and step_ms(obj) <= 182
+
+
+def test_a_chunk_is_not_cut_for_requests_that_cannot_join():
+    prompt = turn("p", 600_000, 100_000)
+    sharer = cost_sharer()
+    waiting = [
+        turn("b", 500_000, 3000),
+        # As much left as the prompt: it keeps its queue place.
+        turn("d", 0, 100_000),
+    ]
+    assert limit_of(sharer, prompt, waiting) is None
+    assert not any(sharer.can_join(req=r, rem_chunk_tokens=8192) for r in waiting)
+    assert limit_of(sharer, prompt, []) is None
+
+
+def test_the_prompt_keeps_a_granule_of_every_step():
+    """Short turns never stop the prompt: the least it keeps is the share
+    the token sharer leaves it, in whole granules."""
+    prompt = turn("p", 300_000, 100_000)
+    waiting = [turn(f"r{i}", 20_000, 900) for i in range(40)]
+    sharer = cost_sharer()
+    limit = limit_of(sharer, prompt, waiting)
+    assert limit == 1024
+    joined = [r.rid for r in waiting if sharer.can_join(req=r, rem_chunk_tokens=0)]
+    # In queue order, as many as the step target holds beside the granule.
+    assert joined == [r.rid for r in waiting[: len(joined)]] and 1 < len(joined) < 8
+    # A chunk that is a granule already is not shared out.
+    assert limit_of(cost_sharer(step_limit=1024), prompt, waiting) is None
+
+
+def test_joiners_of_one_pass_do_not_carry_over():
+    prompt, short = turn("p", 600_000, 100_000), turn("a", 100_000, 1000)
+    sharer = cost_sharer()
+    assert limit_of(sharer, prompt, [short]) == 1024
+    assert sharer.can_join(req=short, rem_chunk_tokens=7168)
+    assert limit_of(sharer, prompt, []) is None
+    assert not sharer.can_join(req=short, rem_chunk_tokens=7168)
+
+
+def test_stages_cut_the_same_chunk():
+    """Each stage decides from its own copy of the queue and the model."""
+    prompt = turn("p", 450_000, 100_000)
+    waiting = [turn(f"r{i}", 30_000 * i, 700 + 300 * i) for i in range(6)]
+    views = []
+    for _ in range(2):
+        sharer = cost_sharer()
+        limit = limit_of(sharer, prompt, list(waiting))
+        views.append((limit, sorted(sharer._joining)))
+    assert views[0] == views[1] and views[0][1]
+
+
+def test_extension_shares_a_pipeline_step_by_cost():
+    base = token_sharer()
+    assert SchedulerExtension().prefill_chunk_sharer(base) is base
+    extension = TpuSchedulerExtension()
+    # No cost model (no pipeline, or fixed chunks): the scheduler's sharer.
+    assert extension.prefill_chunk_sharer(base) is base
+    extension.chunk_cost = measured_cost()
+    # Chunk sharing off stays off.
+    assert extension.prefill_chunk_sharer(None) is None
+    sharer = extension.prefill_chunk_sharer(base)
+    assert isinstance(sharer, PipelineChunkSharer)
+    prompt, short = turn("p", 600_000, 100_000), turn("a", 100_000, 1000)
+    # The sharer reads the step limit of the pass under way.
+    extension.step_limit = 8192
+    assert limit_of(sharer, prompt, [short]) == 1024
+    extension.step_limit = 1024
+    assert limit_of(sharer, prompt, [short]) is None
 
 
 if __name__ == "__main__":

@@ -96,6 +96,12 @@ class SchedulerExtension:
         """Return the prefill adder class and its extra keyword arguments."""
         return adder_cls, {}
 
+    def prefill_chunk_sharer(self, sharer):
+        """Return the sharer that lets waiting requests join the pass of a
+        prompt prefilled in chunks, given the policy's own (None without
+        chunk sharing)."""
+        return sharer
+
     def hicache_load_page_ids(self, *, disaggregation_mode, load_indices, allocator):
         """Return the ``allocator`` pages a prefill batch loads back from host
         memory, or None."""
