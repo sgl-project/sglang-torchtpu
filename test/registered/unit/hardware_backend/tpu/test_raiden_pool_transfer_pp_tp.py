@@ -352,6 +352,7 @@ def make(
     t.pools, t.tensors, ring_pools, ring_tensors = pr.split(
         t.pools, list(t.groups.full)
     )
+    t.pipeline_pool_count = len(t.pools)
     if ring_pools:
         pr.check_support(t, ring_pools, ps.family_of(state_pools))
     t.rank = mgr.pp_rank * mgr.attn_tp_size + mgr.attn_tp_rank

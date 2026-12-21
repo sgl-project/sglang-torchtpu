@@ -214,6 +214,7 @@ def make(mode, rank, world, name, *, pp_size, tp_size=1, stage_parts=False):
     t.producer = producer
     t.lock = threading.RLock()
     t.pools, swa_pools = ps.split_manifest(pl.pool_manifest(groups))
+    t.pipeline_pool_count = len(t.pools)
     t.tensors = list(groups.full)
     t.rank = mgr.pp_rank * mgr.attn_tp_size + mgr.attn_tp_rank
     t.workers = pp_size * mgr.attn_tp_size

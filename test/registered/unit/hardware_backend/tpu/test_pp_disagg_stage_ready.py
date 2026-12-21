@@ -94,6 +94,7 @@ def _transfer(calls, *, pp_rank=0, stage_parts=False, early_close=False, swa=Fal
         make_fence=lambda output: calls.append(("fence", output)) or "fence",
         stage_ready=lambda *args: calls.append(("ready",) + args),
         close_early=lambda *args: calls.append(("close",) + args),
+        last_chunk_launched=lambda room: calls.append(("launched", room)),
     )
 
 
@@ -155,7 +156,8 @@ def test_early_close_closes_at_launch_and_on_the_last_stages_token_copy(monkeypa
     calls.clear()
     last = FinalChunks(_transfer(calls, pp_rank=1, early_close=True))
     last.launched(_scheduler(rows), 1, batch, None)
-    assert calls == []
+    assert calls == [("launched", 5), ("launched", 6)]  # no more early parts
+    calls.clear()
     last.tokens_copied(1, torch.tensor([11, 12]))
     assert calls == [("close", 5, first, [], b"3:11"), ("close", 6, second, [], b"")]
     assert not last.held
@@ -181,14 +183,14 @@ def test_last_stage_matches_tokens_to_the_batch_as_launched(monkeypatch):
     last.launched(_scheduler(rows), 0, batch, None)
     batch.reqs.remove(health)
     last.tokens_copied(0, torch.tensor([7, 11]))
-    assert calls == [("close", 5, [16, 17, 18, 19], [], b"3:11")]
+    assert calls == [("launched", 5), ("close", 5, [16, 17, 18, 19], [], b"3:11")]
     calls.clear()
     logger = Mock()
     monkeypatch.setattr(pipeline_final_chunks, "logger", logger)
     for _ in range(2):
         last.launched(_scheduler(rows), 0, SimpleNamespace(reqs=[plain]), None)
         last.tokens_copied(0, torch.tensor([7, 11]))
-    assert calls == [("close", 5, [16, 17, 18, 19], [], b"")] * 2
+    assert calls == [("launched", 5), ("close", 5, [16, 17, 18, 19], [], b"")] * 2
     logger.warning.assert_called_once()
 
 
