@@ -102,6 +102,7 @@ class TestGlm5NextTpu(unittest.TestCase):
             perf_mtp_mk,
             server,
             server_mk,
+            server_quark_mxfp4,
         )
         from benchmark.tpu.recipe.configs.glm_5_3_flash.experimental import (
             agentx_1m_pd,
@@ -112,6 +113,7 @@ class TestGlm5NextTpu(unittest.TestCase):
             "mtp": mtp.CONFIG,
             "accuracy": accuracy.CONFIG,
             "server_mk": server_mk.CONFIG,
+            "server_quark_mxfp4": server_quark_mxfp4.CONFIG,
             "mtp_mk": mtp_mk.CONFIG,
             "perf_mtp_mk": perf_mtp_mk.CONFIG,
             "pd prefill": pd.PREFILL_CONFIG,

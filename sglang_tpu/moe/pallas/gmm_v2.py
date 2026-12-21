@@ -32,8 +32,26 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.envs import envs
+from sglang_tpu.moe.pallas.moe_tp_decode import (
+    MXFP4_PERM_GROUP,
+    MXFP4_SCALE_ALIGN,
+    mxfp4_scale_shape,
+    mxfp4_shift_e5m2,
+)
 
 _FP32_MOE_SCALES = envs.SGLANG_TPU_FP8_MOE_FP32_SCALES.get()
+
+
+def _is_fp4_u8_scale(
+    packed_fp4: bool, requantize_rhs: bool, rhs_scale: jax.Array | None
+) -> bool:
+    """Whether ``rhs_scale`` carries packed ``perm_k`` uint8 E5M2 shift scales."""
+    return (
+        packed_fp4
+        and requantize_rhs
+        and rhs_scale is not None
+        and rhs_scale.dtype == jnp.uint8
+    )
 
 
 def _block_scale(ref, b_id: int):
@@ -81,6 +99,27 @@ def _pack_fp8_block(block_q):
     for i in range(1, 4):
         word = word | (u[:, 128 * i : 128 * (i + 1)] << (8 * i))
     return word
+
+
+def _pack_fp8_block_perm_k(block_q, lane):
+    """Apply ``perm_k`` within each 256-col chunk of fp8 ``[rows, 512]`` and pack to u32."""
+    r_lo, b_all, q_all = lane >> 5, (lane >> 2) & 7, lane & 3
+    src_lo = ((b_all & 3) << 5) | (r_lo << 2) | q_all
+    src_hi = ((b_all & 3) << 5) | ((r_lo + 4) << 2) | q_all
+    is_hi = (b_all & 4) != 0
+    u = pltpu.bitcast(block_q, jnp.uint8).astype(jnp.uint32)
+    parts = []
+    for half in (0, 256):
+        u0, u1 = u[:, half : half + 128], u[:, half + 128 : half + 256]
+        for src in (src_lo, src_hi):
+            parts.append(
+                jnp.where(
+                    is_hi,
+                    jnp.take_along_axis(u1, src, 1),
+                    jnp.take_along_axis(u0, src, 1),
+                )
+            )
+    return parts[0] | (parts[1] << 8) | (parts[2] << 16) | (parts[3] << 24)
 
 
 def _unpack_fp8_block(words, q_dtype):
@@ -551,6 +590,11 @@ class InputConfigs:
     # rhs_scale given as [G, num_blocks, N] instead of [G, num_blocks, 1, N]: a caller holding
     # 3-D scales then skips the unit-dim relayout copy (it pads each (1, N) tile 8x).
     scale_3d: bool = False
+    # Compact uint8 E5M2 shift scales: stored row count (folded/padded to 32), column fold
+    # factor (1 when unfolded, 4 for [G, 32, 1024] at K=256), and [G] SMEM group scale.
+    scale_rows: int = 0
+    scale_fold: int = 1
+    scalar_group_scale: bool = False
     # lhs only: the lhs arrives quantized (PrequantLhsRef) instead of in ``dtype``.
     lhs_is_quantized: bool = False
     # lhs only: u32 rows [K / 4 + 128] (byte b of word c = e4m3 element b * K / 4 + c, word K / 4
@@ -675,7 +719,7 @@ def create_rhs_spec(index_map: IndexMaps, cfgs: GmmConfigs) -> RhsRef:
     )
 
     rhs_scale_spec = rhs_bias_spec = None
-    if cfgs.rhs_cfgs.has_bias:
+    if cfgs.rhs_cfgs.has_bias and not cfgs.rhs_cfgs.scalar_group_scale:
         rhs_bias_spec = pl.BlockSpec(
             (None, 1, rhs_tile_n),
             index_map.rhs_bias_index_map,
@@ -686,9 +730,23 @@ def create_rhs_spec(index_map: IndexMaps, cfgs: GmmConfigs) -> RhsRef:
         else:
             scale_tile_n = pl.cdiv(rhs_tile_n, cfgs.rhs_cfgs.scale_block_n)
         if cfgs.rhs_cfgs.scale_3d:
+            is_u8 = (
+                cfgs.rhs_cfgs.requantize_in_vmem
+                and cfgs.rhs_cfgs.scale_dtype == jnp.uint8
+            )
+            rc = cfgs.rhs_cfgs
+            padded_or_folded = is_u8 and (
+                rc.scale_fold > 1 or rc.scale_rows != rc.num_quant_blocks
+            )
+            s_rows = (
+                rc.scale_rows if padded_or_folded else cfgs.num_quant_blocks_per_tile_k
+            )
+            s_cols = rc.scale_size_n if (is_u8 and rc.scale_fold > 1) else scale_tile_n
+            # Match rhs_weight_spec's triple buffer so uint8 scale DMA does not stall.
             rhs_scale_spec = pl.BlockSpec(
-                (None, cfgs.num_quant_blocks_per_tile_k, scale_tile_n),
+                (None, s_rows, s_cols),
                 index_map.rhs_scale_index_map_3d,
+                pipeline_mode=pl.Buffered(buffer_count=3) if is_u8 else None,
             )
         else:
             rhs_scale_spec = pl.BlockSpec(
@@ -816,6 +874,7 @@ def inner_kernel(
     metadata_ref: MetadataRef,
     *,
     cfgs: GmmConfigs,
+    group_scale_ref: jax.Array | None = None,
 ):
     """Inner kernel invoked by emit_pipeline to perform matmul.
 
@@ -858,7 +917,23 @@ def inner_kernel(
         # axis. This expands the K dimension back to tile_k.
         tiled_rhs = tiled_rhs_ref.get_weight(cfgs.rhs_cfgs.quant_dtype)
 
-        if cfgs.rhs_cfgs.dequantize_in_vmem or cfgs.rhs_cfgs.requantize_in_vmem:
+        if cfgs.rhs_cfgs.requantize_in_vmem and cfgs.rhs_cfgs.scale_dtype == jnp.uint8:
+            if isinstance(tiled_rhs_ref, FusedWeightsRef):
+                s_raw = jnp.concatenate(
+                    [tiled_rhs_ref.gate.scale[...], tiled_rhs_ref.up.scale[...]],
+                    axis=-1,
+                )
+            else:
+                s_raw = tiled_rhs_ref.scale[...]
+                fold = cfgs.rhs_cfgs.scale_fold
+                if fold > 1:
+                    kb = cfgs.num_quant_blocks_per_tile_k
+                    s_raw = jnp.concatenate(
+                        [s_raw[g * kb : (g + 1) * kb] for g in range(fold)], axis=1
+                    )
+            s_raw = s_raw[:num_quant_blocks_per_tile_k]
+            tiled_rhs = mxfp4_shift_e5m2(tiled_rhs.astype(jnp.float8_e5m2), s_raw)
+        elif cfgs.rhs_cfgs.dequantize_in_vmem or cfgs.rhs_cfgs.requantize_in_vmem:
             # Zero-stride load broadcasts each group scale over its K rows.
             group_k = cfgs.rhs_cfgs.quant_block_size
 
@@ -1093,7 +1168,10 @@ def inner_kernel(
             acc += acc_ref[...]
 
         if is_last_k_step:
-            if cfgs.rhs_cfgs.has_bias:
+            if group_scale_ref is not None:
+                g_id = metadata_ref.gm_id_to_group_id[pl.program_id(1)]
+                acc *= group_scale_ref[g_id].astype(acc.dtype)
+            elif cfgs.rhs_cfgs.has_bias:
                 tiled_rhs_bias = tiled_rhs_ref.get_bias()
                 if cfgs.rhs_cfgs.requantize_in_vmem:
                     # FP8 mode: this buffer is rhs_channel_scale, applied per column.
@@ -1388,6 +1466,7 @@ def kernel_main(
     semaphore_ref: jax.Array | None,  # [1]
     *,
     cfgs: GmmConfigs,
+    group_scale_ref: jax.Array | None = None,
 ):
     """Entry point for GMM kernel.
 
@@ -1472,7 +1551,7 @@ def kernel_main(
 
     # Execute the inner kernel.
     pipeline_fn = pltpu.emit_pipeline(
-        functools.partial(inner_kernel, cfgs=cfgs),
+        functools.partial(inner_kernel, cfgs=cfgs, group_scale_ref=group_scale_ref),
         grid=(num_n, num_gm, num_k),
         in_specs=in_specs,
         out_specs=out_specs,
@@ -1756,6 +1835,7 @@ def validate_inputs(
     lhs_prequant: bool = False,
     lhs_packed_rows: bool = False,
     lhs_row_tiles: bool = False,
+    requantize_rhs: bool = False,
 ) -> Dimensions:
     """Validates the inputs for the GMM kernel."""
 
@@ -1787,16 +1867,29 @@ def validate_inputs(
     else:
         assert lhs.shape == (size_m, size_k)
     assert rhs.shape == (size_group, size_k_raw, size_n)
+    fp4_u8_scale = _is_fp4_u8_scale(packed_fp4, requantize_rhs, rhs_scale)
     if rhs_bias is not None:
-        assert rhs_bias.shape == (size_group, 1, size_n)
+        assert rhs_bias.shape == (
+            (size_group,) if fp4_u8_scale else (size_group, 1, size_n)
+        )
     if rhs_scale is not None:
         num_quant_blocks = rhs_scale.shape[1]
-        if rhs_scale.ndim == 3:
-            assert rhs_scale.shape[:2] == (size_group, num_quant_blocks)
+        if fp4_u8_scale:
+            assert size_k % MXFP4_PERM_GROUP == 0, size_k
+            assert rhs_scale.ndim == 3 and rhs_scale.shape[0] == size_group
+            assert rhs_scale.shape[1:] in (
+                mxfp4_scale_shape(size_k, size_n, allow_fold=True),
+                mxfp4_scale_shape(size_k, size_n, allow_fold=False),
+            ), rhs_scale.shape
         else:
-            assert rhs_scale.shape[:3] == (size_group, num_quant_blocks, 1)
-        assert size_n % rhs_scale.shape[-1] == 0
-        assert size_k % num_quant_blocks == 0
+            want = (
+                (size_group, num_quant_blocks)
+                if rhs_scale.ndim == 3
+                else (size_group, num_quant_blocks, 1)
+            )
+            assert rhs_scale.shape[: len(want)] == want
+            assert size_n % rhs_scale.shape[-1] == 0
+            assert size_k % num_quant_blocks == 0
 
     assert group_offset.shape == (1,)
 
@@ -1926,8 +2019,12 @@ def make_gmm_configs(
         lhs_prequant=lhs_prequant,
         lhs_packed_rows=lhs_packed_rows,
         lhs_row_tiles=lhs_row_tiles,
+        requantize_rhs=requantize_rhs,
     )
 
+    fp4_u8_scale = _is_fp4_u8_scale(packed_fp4, requantize_rhs, rhs_scale)
+    scale_rows = 0
+    scale_fold = 1
     if rhs_scale is not None:
         has_scale = True
         # Logical rhs dtype: config decisions treat the rhs as unpacked in it.
@@ -1935,13 +2032,18 @@ def make_gmm_configs(
             rhs_quant_dtype = jnp.float4_e2m1fn.dtype
         elif rhs_quant_dtype is None:
             rhs_quant_dtype = rhs.dtype
-        num_blocks = rhs_scale.shape[1]
-        scale_size_n = rhs_scale.shape[-1]
-        block_size = dims.size_k // num_blocks
-        if rhs_scale.shape[-1] != rhs.shape[2] and rhs_scale.shape[-1] % 128 == 0:
-            scale_block_n = 128
+        scale_rows, scale_size_n = rhs_scale.shape[1], rhs_scale.shape[-1]
+        if fp4_u8_scale:
+            block_size, num_blocks, scale_block_n = 32, dims.size_k // 32, 1
+            scale_fold = rhs.shape[2] // scale_size_n
         else:
-            scale_block_n = rhs.shape[2] // rhs_scale.shape[-1]
+            num_blocks = scale_rows
+            block_size = dims.size_k // num_blocks
+            scale_block_n = (
+                128
+                if scale_size_n != rhs.shape[2] and scale_size_n % 128 == 0
+                else rhs.shape[2] // scale_size_n
+            )
         if fuse_act is not None:
             assert dims.size_n % scale_block_n == 0, (
                 f"fused activation requires the gate/up boundary "
@@ -1969,8 +2071,9 @@ def make_gmm_configs(
             f"{_PACKED_FP4_BLOCK_SIZES}, got {block_size}."
         )
 
-    # FP4 scale blocks up to 128 run W4A16 via VMEM dequantization; 256/512 run W4A8.
-    fp4_w4a16 = packed_fp4 and block_size <= 128
+    # FP4 scale blocks up to 128 run W4A16 via VMEM dequantization; 256/512
+    # (or block-32 with requantize_rhs) run W4A8.
+    fp4_w4a16 = packed_fp4 and block_size <= 128 and not requantize_rhs
     if fp4_w4a16 and scale_block_n == 1:
         # Narrow FP4 blocks would split the matmul into short-K products;
         # dequantize in VMEM and run one tile_k matmul instead.
@@ -1990,28 +2093,39 @@ def make_gmm_configs(
         dequantize_in_vmem=dequantize_rhs,
         requantize_in_vmem=requantize_rhs,
         scale_3d=has_scale and rhs_scale.ndim == 3,
+        scale_rows=scale_rows,
+        scale_fold=scale_fold,
+        scalar_group_scale=fp4_u8_scale and rhs_bias is not None,
     )
-    if requantize_rhs and has_scale and rhs_scale.ndim == 3:
+    if requantize_rhs and has_scale and rhs_scale.ndim == 3 and not fp4_u8_scale:
         raise ValueError("requantize_in_vmem reads [G, blocks, 1, N] scales; got 3-D")
 
     if requantize_rhs:
-        if dequantize_rhs or packed_fp4:
+        is_packed_int4 = rhs_quant_dtype == jnp.int4.dtype and rhs.dtype in (
+            jnp.int32,
+            jnp.uint32,
+        )
+        is_packed_fp4 = (
+            packed_fp4
+            and rhs_quant_dtype == jnp.float4_e2m1fn.dtype
+            and rhs.dtype == jnp.uint8
+        )
+        if dequantize_rhs or not (is_packed_int4 or is_packed_fp4):
             raise ValueError(
-                "INT4-to-FP8 cannot be combined with BF16 dequantization or FP4"
+                "INT4-to-FP8 cannot be combined with BF16 dequantization or unsupported dtypes"
             )
+        want_scale = jnp.uint8 if is_packed_fp4 else jnp.float32
         if (
-            rhs_quant_dtype != jnp.int4.dtype
-            or rhs.dtype not in (jnp.int32, jnp.uint32)
-            or not has_scale
+            not has_scale
             or block_size != 32
             or scale_block_n != 1
-            or rhs_scale.dtype != jnp.float32
-            or lhs.dtype != jnp.bfloat16
+            or rhs_scale.dtype != want_scale
+            or (lhs.dtype != jnp.bfloat16 and not (lhs_prequant and fp4_u8_scale))
             or not maybe_quantize_lhs
         ):
             raise ValueError(
-                "INT4-to-FP8 requires packed INT4, FP32 normalized group-32 scales, "
-                "BF16 activations and activation quantization"
+                "VMEM FP8 requires group-32 scales (FP32 for INT4, uint8 perm_k for FP4), "
+                "BF16 (or pre-quantized FP4) activations, and activation quantization"
             )
 
     if dequantize_rhs:
@@ -2040,8 +2154,13 @@ def make_gmm_configs(
                 lhs_q_dtype = jnp.int8.dtype
 
     if requantize_rhs:
-        if pltpu.get_tpu_info().fp8_ops_per_second <= 0:
+        tpu_info = pltpu.get_tpu_info()
+        if tpu_info.fp8_ops_per_second <= 0:
             raise NotImplementedError("INT4-to-FP8 requires TPU FP8 compute support")
+        if fp4_u8_scale and not tpu_info.is_matmul_supported(
+            jnp.float8_e4m3fn, jnp.float8_e5m2
+        ):
+            raise NotImplementedError("Packed FP4-to-E5M2 requires e4m3fn x e5m2 MXU")
         lhs_q_dtype = jnp.float8_e4m3fn.dtype
 
     if packed_fp4 and not fp4_w4a16 and lhs_q_dtype != jnp.float8_e4m3fn.dtype:
@@ -2063,16 +2182,17 @@ def make_gmm_configs(
     if lhs_prequant and (
         lhs_q_dtype != jnp.float8_e4m3fn.dtype
         or row_scale
-        or requantize_rhs
+        or (requantize_rhs and not fp4_u8_scale)
         or dequantize_rhs
-        or packed_fp4
+        or (packed_fp4 and not requantize_rhs)
         or lhs_quant_block_size != PREQUANT_BLOCK
         or dims.size_k % PREQUANT_BLOCK
         or dims.size_k // PREQUANT_BLOCK > PREQUANT_SCALE_LANES
     ):
         raise ValueError(
-            "A pre-quantized lhs needs an fp8 rhs whose quant blocks are multiples "
-            f"of {PREQUANT_BLOCK} and a plain per-block activation quantization"
+            "A pre-quantized lhs needs an fp8 (or VMEM-FP8 packed FP4) rhs whose "
+            f"quant blocks are multiples of {PREQUANT_BLOCK} and plain per-block "
+            "activation quantization"
         )
 
     if (lhs_packed_rows or lhs_row_tiles) and (
@@ -2161,8 +2281,26 @@ def make_gmm_configs(
 
     if requantize_rhs and tiles.tile_k % min(lhs_quant_block_size, dims.size_k):
         raise ValueError(
-            "INT4-to-FP8 tile_k must preserve activation quantization groups"
+            "VMEM FP8 requantization tile_k must preserve activation quantization groups"
         )
+
+    if fp4_u8_scale:
+        if tiles.tile_k % MXFP4_PERM_GROUP:
+            raise ValueError(
+                f"Packed FP4 perm_k requires tile_k % {MXFP4_PERM_GROUP} == 0"
+            )
+        if tiles.tile_k != dims.size_k and (
+            scale_fold > 1
+            or scale_rows != num_blocks
+            or (tiles.tile_k // block_size) % MXFP4_SCALE_ALIGN
+        ):
+            raise ValueError(
+                "Packed FP4 uint8 scales require 1024-aligned tile_k or tile_k == size_k"
+            )
+        if scale_fold > 1 and (fuse_act is not None or tiles.tile_n != dims.size_n):
+            raise ValueError(
+                "Folded packed FP4 uint8 scales require unfused full-N tiles"
+            )
 
     if (
         lhs_prequant or lhs_packed_rows or lhs_row_tiles
@@ -2301,10 +2439,11 @@ def gmm_v2(
         rhs_scale: The rhs scale of shape [size_group, num_blocks, 1, out_size], or 3-D
             [size_group, num_blocks, out_size] (no relayout copy of the unit dim).
         rhs_bias: The rhs bias of shape [size_group, 1, out_size].
-        rhs_channel_scale: Opt-in INT4-to-FP8 compute. Per-channel multipliers
-            [size_group, 1, out_size]; rhs_scale must contain FP32 group-32 scales
-            divided by these multipliers. Additive rhs_bias is unsupported in
-            this mode. Weights stay packed INT4 in HBM.
+        rhs_channel_scale: Opt-in VMEM FP8 compute. For INT4, per-channel
+            multipliers [size_group, 1, out_size] paired with FP32 normalized
+            group-32 rhs_scale. For packed FP4 (perm_k), per-group scalars
+            [size_group] paired with 3-D uint8 E5M2 shift rhs_scale. Additive
+            rhs_bias is unsupported in this mode.
         lhs_scale: Optional f32 [size_m, 128]. When given, ``lhs`` is the u32
             [size_m, size_k // 4] fp8 container of ``prequantize_lhs_fp8`` and these are
             its per-512-block scales: the kernel skips the activation quantization and
@@ -2396,13 +2535,21 @@ def gmm_v2(
         # Keep a narrow (fp8/bf16) per-block scale narrow through HBM/VMEM so its
         # stream isn't inflated to fp32; the inner kernel upcasts to the
         # accumulator dtype at multiply time (see ``block_acc *= ...astype``).
-        # fp32 scales are unchanged; any non-float scale normalizes to fp32.
-        if not jnp.issubdtype(rhs_scale.dtype, jnp.floating):
+        # fp32 scales are unchanged; non-float scales normalize to fp32 except
+        # packed FP4 perm_k uint8 E5M2 shift scales, which stay uint8 in HBM/DMA.
+        if not jnp.issubdtype(rhs_scale.dtype, jnp.floating) and not _is_fp4_u8_scale(
+            packed_fp4, requantize_rhs, rhs_scale
+        ):
             rhs_scale = rhs_scale.astype(jnp.float32)
         rhs_scale_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    group_scale = None
     if rhs_bias is not None:
         rhs_bias = rhs_bias.astype(jnp.float32)
-        rhs_bias_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+        if cfgs.rhs_cfgs.scalar_group_scale:
+            group_scale = rhs_bias
+            rhs_bias = None
+        else:
+            rhs_bias_spec = pl.BlockSpec(memory_space=pltpu.HBM)
 
     # Initialize scratch shapes.
     max_num_gm = dims.size_group + pl.cdiv(dims.size_m, tiles.tile_m) - 1
@@ -2482,8 +2629,10 @@ def gmm_v2(
             bias=rhs_bias_spec,
         ),
     ]
-    operands = (group_sizes, group_offset, lhs, rhs_weights)
-    kernel = functools.partial(kernel_main, cfgs=cfgs)
+    scalar_prefetch = (group_sizes, group_offset) + (
+        () if group_scale is None else (group_scale,)
+    )
+    operands = (*scalar_prefetch, lhs, rhs_weights)
     aliases = {}
     if out_prev is not None:
         assert out_prev.shape == out_init.shape and out_prev.dtype == out_init.dtype
@@ -2491,14 +2640,26 @@ def gmm_v2(
         operands += (out_prev,)
         in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
 
-        def kernel(gs, go, lhs_ref, rhs_ref, _prev, *refs):
-            kernel_main(gs, go, lhs_ref, rhs_ref, *refs, cfgs=cfgs)
+    if group_scale is not None or out_prev is not None:
+
+        def kernel(*refs):
+            gs, go, *rest = refs
+            gscale = rest.pop(0) if group_scale is not None else None
+            lhs_ref, rhs_ref, *tail = rest
+            if out_prev is not None:
+                tail = tail[1:]
+            kernel_main(
+                gs, go, lhs_ref, rhs_ref, *tail, cfgs=cfgs, group_scale_ref=gscale
+            )
+
+    else:
+        kernel = functools.partial(kernel_main, cfgs=cfgs)
 
     out = pl.pallas_call(
         kernel,
         out_shape=out_init,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=len(scalar_prefetch),
             in_specs=in_specs,
             out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
             scratch_shapes=scratch_shapes,
@@ -2521,19 +2682,24 @@ def prequant_supported(
     rhs_scale: jax.Array | None,
     num_lhs_groups: int,
     *,
+    rhs_channel_scale: jax.Array | None = None,
+    packed_fp4: bool = False,
     tile_info: TileSizes | TileFn = calculate_tiling,
     fuse_act: str | None = None,
     out_dtype: jnp.dtype | None = jnp.bfloat16,
 ) -> bool:
     """Whether ``gmm_v2(lhs_scale=...)`` runs this GMM (trace-time, no device work).
 
-    Builds the configs a pre-quantized lhs of ``size_m`` rows would get: fp8 rhs with
-    quant blocks of a multiple of 512, fp8 activation support, and a tiling whose
-    tile_k covers K (the kernel reads every block scale of a row from one tile).
+    Builds the configs a pre-quantized lhs of ``size_m`` rows would get: fp8 rhs
+    (or packed FP4 with VMEM FP8 requantization) with quant blocks of a multiple
+    of 512, fp8 activation support, and a tiling whose tile_k covers K.
     """
-    if rhs_scale is None or rhs.dtype != jnp.float8_e4m3fn:
+    requantize_rhs = rhs_channel_scale is not None
+    is_fp8 = not packed_fp4 and not requantize_rhs and rhs.dtype == jnp.float8_e4m3fn
+    is_fp4_vmem = packed_fp4 and requantize_rhs and rhs.dtype == jnp.uint8
+    if rhs_scale is None or not (is_fp8 or is_fp4_vmem):
         return False
-    size_k = rhs.shape[1]
+    size_k = rhs.shape[1] * 2 if packed_fp4 else rhs.shape[1]
     if size_k % PREQUANT_BLOCK:
         return False
     try:
@@ -2541,7 +2707,7 @@ def prequant_supported(
             jax.ShapeDtypeStruct((size_m, size_k // 4), jnp.uint32),
             rhs,
             rhs_scale,
-            None,
+            rhs_channel_scale,
             jax.ShapeDtypeStruct((num_lhs_groups,), jnp.int32),
             jax.ShapeDtypeStruct((1,), jnp.int32),
             tile_info=tile_info,
@@ -2551,6 +2717,8 @@ def prequant_supported(
             maybe_quantize_lhs=True,
             zero_initialize=False,
             fuse_act=fuse_act,
+            packed_fp4=packed_fp4,
+            requantize_rhs=requantize_rhs,
             lhs_prequant=True,
         )
     except (ValueError, AssertionError, NotImplementedError):
@@ -2558,7 +2726,7 @@ def prequant_supported(
     return True
 
 
-def _prequantize_kernel(x_ref, q_ref, s_ref, *, q_dtype):
+def _prequantize_kernel(x_ref, q_ref, s_ref, *, q_dtype, permute_k: bool = False):
     x = x_ref[...]
     rows, size_k = x.shape
     dtype_max = float(jnp.finfo(q_dtype).max)
@@ -2569,7 +2737,11 @@ def _prequantize_kernel(x_ref, q_ref, s_ref, *, q_dtype):
             x[:, b * PREQUANT_BLOCK : (b + 1) * PREQUANT_BLOCK], q_dtype, dtype_max
         )
         w0 = b * (PREQUANT_BLOCK // 4)
-        q_ref[:, w0 : w0 + PREQUANT_BLOCK // 4] = _pack_fp8_block(block_q)
+        q_ref[:, w0 : w0 + PREQUANT_BLOCK // 4] = (
+            _pack_fp8_block_perm_k(block_q, lane)
+            if permute_k
+            else _pack_fp8_block(block_q)
+        )
         scales = jnp.where(lane == b, block_scale.astype(jnp.float32), scales)
     s_ref[...] = scales
 
@@ -2578,8 +2750,8 @@ def _prequantize_kernel(x_ref, q_ref, s_ref, *, q_dtype):
 _PREQUANT_ROW_TILE = 256
 
 
-@jax.jit
-def prequantize_lhs_fp8(x: jax.Array):
+@functools.partial(jax.jit, static_argnames=("permute_k",))
+def prequantize_lhs_fp8(x: jax.Array, *, permute_k: bool = False):
     """Quantize bf16 activations [M, K] once per row for ``gmm_v2(lhs_scale=...)``.
 
     Same per-row, per-512-column fp8 e4m3 quantization as the GMM's in-kernel one
@@ -2594,7 +2766,9 @@ def prequantize_lhs_fp8(x: jax.Array):
     assert size_k // PREQUANT_BLOCK <= PREQUANT_SCALE_LANES, size_k
     tile_m = min(_PREQUANT_ROW_TILE, m)
     return pl.pallas_call(
-        functools.partial(_prequantize_kernel, q_dtype=jnp.float8_e4m3fn),
+        functools.partial(
+            _prequantize_kernel, q_dtype=jnp.float8_e4m3fn, permute_k=permute_k
+        ),
         out_shape=(
             jax.ShapeDtypeStruct((m, size_k // 4), jnp.uint32),
             jax.ShapeDtypeStruct((m, PREQUANT_SCALE_LANES), jnp.float32),
@@ -2606,5 +2780,5 @@ def prequantize_lhs_fp8(x: jax.Array):
             pl.BlockSpec((tile_m, PREQUANT_SCALE_LANES), lambda i: (i, 0)),
         ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-        name="prequantize_lhs_fp8",
+        name="prequantize_lhs_fp8_perm_k" if permute_k else "prequantize_lhs_fp8",
     )(x)
