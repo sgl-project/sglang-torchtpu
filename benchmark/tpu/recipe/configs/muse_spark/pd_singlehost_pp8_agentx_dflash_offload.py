@@ -43,7 +43,7 @@ SWA_FULL_TOKENS_RATIO = float(os.environ.get("SWA_FULL_TOKENS_RATIO", "0.0625"))
 # Use hicache_ratio on PP8 prefill by default so every stage (5 vs 6 SWA layers
 # and stage 7's DRAFT_SWA) gets the exact same host token capacity. Optional
 # PREFILL_HICACHE_GB overrides it explicitly (e.g. for small-cache offload tests).
-PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "2.0"))
+PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "3.0"))
 _PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
 DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "72"))
@@ -74,6 +74,7 @@ _COMMON_ARGS = {
     "hicache_io_backend": "raiden",
     "hicache_mem_layout": "page_first_fused",
     "hicache_write_policy": "write_through",
+    "enable_cache_report": True,
     "enable_metrics": True,
     "skip_server_warmup": True,
     "sampling_backend": "pytorch",
@@ -92,6 +93,13 @@ _COMMON_ENVS = {
     "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM": "1",
     "SGLANG_PP_LAYER_PARTITION": PP_LAYER_PARTITION,
     "SGLANG_HICACHE_QUIET_SYNC_EVERY": "50",
+    # context_length=None keeps Muse Spark's 1M native context, while Raiden's
+    # fallback SGLANG_RAIDEN_MAX_MODEL_LEN=8192 sizes PP8 prefill's staging
+    # arena to only 1,024 pages (262K tokens). 512 blocks under a 128 GiB host
+    # pool gives 12,800 staging pages on prefill and 9,728 on decode so 1M
+    # prompts transfer without arena exhaustion.
+    "SGLANG_RAIDEN_HOST_POOL_GB": os.environ.get("RAIDEN_HOST_POOL_GB", "128"),
+    "SGLANG_RAIDEN_MAX_BLOCKS": os.environ.get("RAIDEN_MAX_BLOCKS", "512"),
     "TPU_PREMAPPED_BUFFER_SIZE": "4294967296",
     "SGLANG_TIMEOUT_KEEP_ALIVE": "900",
     "SGLANG_SPEC_TP_SYNC": "rng",
