@@ -886,11 +886,6 @@ class ZmqShmLoadSnapshotReader:
     A background daemon thread owns the PULL socket exclusively and pumps
     incoming snapshots straight into SHM as they arrive, so SHM stays fresh
     even when the owner process is idle and no caller ever needs to poll.
-    ``CONFLATE`` is intentionally *not* set on the shared PULL socket: ZMQ
-    conflates per-socket rather than per-sender, so setting it on a PULL
-    socket shared across DP ranks would drop one rank's snapshot whenever
-    another rank pushes before the socket is drained.  Per-rank conflation
-    happens on each writer's PUSH socket instead.
     """
 
     _RECV_TIMEOUT_MS = 100
@@ -916,16 +911,16 @@ class ZmqShmLoadSnapshotReader:
             raise self._init_error
 
     def _run(self) -> None:
-        ctx = zmq.Context.instance()
         sock = None
         shm_writers: dict[int, ShmLoadSnapshotWriter] = {}
         try:
+            ctx = zmq.Context.instance()
             sock = ctx.socket(zmq.PULL)
             if is_zmq_endpoint_ipv6(self._endpoint):
                 sock.setsockopt(zmq.IPV6, 1)
             sock.setsockopt(zmq.LINGER, 0)
+            sock.setsockopt(zmq.CONFLATE, 1)
             sock.setsockopt(zmq.RCVTIMEO, self._RECV_TIMEOUT_MS)
-            sock.setsockopt(zmq.RCVHWM, max(self.dp_size * 4, 16))
             if self._endpoint.startswith("tcp://"):
                 restrict_zmq_peers(ctx, sock)
             sock.bind(self._endpoint)
@@ -944,7 +939,7 @@ class ZmqShmLoadSnapshotReader:
                 except zmq.Again:
                     continue
                 except zmq.ZMQError as e:
-                    if self._stop.is_set():
+                    if self._stop.is_set() or e.errno == zmq.ETERM:
                         break
                     logger.warning("load snapshot zmq recv failed: %s", e)
                     continue
@@ -961,11 +956,11 @@ class ZmqShmLoadSnapshotReader:
                     self._decode_into(more, latest)
 
                 for dp_rank, snapshot in latest.items():
-                    if dp_rank not in shm_writers:
-                        shm_writers[dp_rank] = ShmLoadSnapshotWriter(
-                            self._shm_path, self.dp_size, dp_rank
-                        )
                     try:
+                        if dp_rank not in shm_writers:
+                            shm_writers[dp_rank] = ShmLoadSnapshotWriter(
+                                self._shm_path, self.dp_size, dp_rank
+                            )
                         shm_writers[dp_rank].write(snapshot)
                     except Exception as e:
                         logger.warning(

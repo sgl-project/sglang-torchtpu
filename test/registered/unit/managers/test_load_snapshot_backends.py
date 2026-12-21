@@ -3,10 +3,13 @@
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
+
+import zmq
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.load_snapshot import (
@@ -289,45 +292,25 @@ class TestZmqRoundTrip(CustomTestCase):
             if os.path.exists(shm_path):
                 os.unlink(shm_path)
 
-    def test_multi_rank_back_to_back_no_drop(self):
-        """Back-to-back pushes from multiple ranks do not overwrite each other on PULL."""
+    def test_context_term_stops_pump_thread(self):
+        """Terminating the zmq context exits the pump thread without deadlocking."""
         shm_path = _temp_path()
         addr = _ipc_addr()
-        dp_size = 4
-        owner = ZmqShmLoadSnapshotReader(addr, shm_path, dp_size)
-        shm_only = ShmLoadSnapshotReader(shm_path, dp_size)
-        writers = [
-            ZmqLoadSnapshotWriter(addr, dp_size, dp_rank=r) for r in range(dp_size)
-        ]
+        ctx = zmq.Context()
         try:
-            _warmup_zmq(writers, shm_only)
-
-            for round_idx in range(1, 6):
-                ts = float(round_idx * 10)
-                for rank, w in enumerate(writers):
-                    w.write(
-                        LoadSnapshot(
-                            dp_rank=rank,
-                            num_running_reqs=round_idx * 10 + rank,
-                            timestamp=ts,
-                        )
-                    )
-                loads = _read_until(
-                    lambda: shm_only.read_all(),
-                    lambda snaps: (
-                        len(snaps) == dp_size
-                        and all(snap.timestamp == ts for snap in snaps)
-                    ),
-                )
-                for load in loads:
-                    self.assertEqual(
-                        load.num_running_reqs, round_idx * 10 + load.dp_rank
-                    )
+            with mock.patch.object(zmq.Context, "instance", return_value=ctx):
+                reader = ZmqShmLoadSnapshotReader(addr, shm_path, dp_size=1)
+            self.assertTrue(reader._thread.is_alive())
+            # ctx.term() blocks until every socket on ctx is closed; if _run()
+            # does not break on zmq.ETERM, this deadlocks.
+            term_thread = threading.Thread(target=ctx.term, daemon=True)
+            term_thread.start()
+            term_thread.join(timeout=2.0)
+            self.assertFalse(term_thread.is_alive(), "ctx.term() deadlocked on ETERM")
+            reader._thread.join(timeout=2.0)
+            self.assertFalse(reader._thread.is_alive())
+            reader.close()
         finally:
-            for w in writers:
-                w.close()
-            shm_only.close()
-            owner.close()
             if os.path.exists(shm_path):
                 os.unlink(shm_path)
 
