@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Muse Spark image/video inference on top of the TPU text decoder.
+"""Muse Spark image, video, and waveform audio inference on TPU.
 
-Adapted from sgl-project/sglang PR #44666 (26305be7f410). The vision encoder is
-replicated and images are distributed across attention TP ranks; 16 vision
-heads cannot be tensor-sharded over the 32 ranks of a four-host engine.
+Adapted from sgl-project/sglang PR #44666 (26305be7f410). The vision and audio
+encoders are replicated and media items are distributed across attention TP
+ranks; 16 vision heads cannot be tensor-sharded over the 32 ranks of a
+four-host engine.
 """
 
 import itertools
+import logging
 import re
 
 import torch
@@ -25,13 +27,17 @@ from sglang_tpu.mm_embed_tpu import embed_mm_inputs_tpu
 from sglang_tpu.mm_embedding import PaddedEmbedding
 from sglang_tpu.models.muse_spark import MuseSparkForConditionalGeneration as TextModel
 from sglang_tpu.models.muse_spark import _rms_normalize, _to_interleaved_rope
+from sglang_tpu.models.muse_spark_audio import AudioEncoder
 from sglang_tpu.models.muse_spark_vision import (
     NaViT,
     NaViTAdapter,
     prepare_vision_input,
 )
 
+logger = logging.getLogger(__name__)
+
 _VISION_PREFIX = "model.vision_"
+_AUDIO_PREFIX = "model.audio_tower."
 _QKV_RE = re.compile(r"\.(?:self_attn|attn)\.([qkv])_proj\.(?:weight|bias)$")
 
 
@@ -237,11 +243,46 @@ class _VisionWeightLoader:
             raise ValueError(f"Missing Muse Spark vision weights: {missing}")
 
 
+class _AudioWeightLoader:
+    """Loads the waveform audio tower tensors of a checkpoint."""
+
+    def __init__(self, model: nn.Module) -> None:
+        self._params = {
+            name: param
+            for name, param in model.named_parameters()
+            if name.startswith(_AUDIO_PREFIX)
+        }
+        self._loaded: set[str] = set()
+
+    def filter_text(self, weights):
+        """Load audio tensors as they stream by; yield everything else."""
+        for name, weight in weights:
+            if name.startswith(_AUDIO_PREFIX):
+                self._load(name, weight)
+            else:
+                yield name, weight
+
+    def _load(self, name: str, weight: torch.Tensor) -> None:
+        if name not in self._params:
+            raise ValueError(f"Unexpected Muse Spark audio weight: {name}")
+        default_weight_loader(self._params[name], weight)
+        self._loaded.add(name)
+
+    def finish(self) -> bool:
+        """Return True when all audio weights loaded, False when none were present."""
+        if not self._loaded:
+            return False
+        missing = sorted(set(self._params) - self._loaded)
+        if missing:
+            raise ValueError(f"Missing Muse Spark audio weights: {missing}")
+        return True
+
+
 class MuseSparkForConditionalGeneration(TextModel):
     decode_embeds_in_language_model = True
     keeps_mm_features_on_host = True
-    # The decoder's checkpoint check skips these; _VisionWeightLoader owns them.
-    tower_param_prefixes = (_VISION_PREFIX,)
+    # The decoder's checkpoint check skips these; tower loaders own them.
+    tower_param_prefixes = (_VISION_PREFIX, _AUDIO_PREFIX)
 
     def __init__(self, config, quant_config=None, prefix=""):
         super().__init__(config, quant_config, prefix)
@@ -251,10 +292,12 @@ class MuseSparkForConditionalGeneration(TextModel):
             else self.model.embed_tokens
         )
         # Only pipeline stage 0 embeds token or multimodal inputs; non-first
-        # stages receive pp_proxy_tensors and skip constructing/compiling NaViT.
+        # stages receive pp_proxy_tensors and skip constructing/compiling towers.
         self.vision_enabled = (
             bool(get_mm().enable_multimodal) and self.pp_group.is_first_rank
         )
+        self.audio_enabled = False
+        self.model.audio_tower = None
         if not self.vision_enabled:
             return
         from sglang.srt.compilation.support_torch_compile import support_torch_compile
@@ -282,6 +325,13 @@ class MuseSparkForConditionalGeneration(TextModel):
             prefix="model.vision_projection",
         )
         self.perception_emb_norm = _RMSNormWithoutScale()
+        if config.audio_config is not None:
+            if config.audio_config.out_hidden_size != self.text_config.hidden_size:
+                raise ValueError(
+                    "Muse audio output size does not match text hidden_size"
+                )
+            self.model.audio_tower = AudioEncoder(config.audio_config)
+            self.audio_enabled = True
         self.language_model = _Decoder(self)
         support_torch_compile(
             self.language_model, policy=Qwen3VLDecoderTpuCompilePolicy
@@ -331,6 +381,7 @@ class MuseSparkForConditionalGeneration(TextModel):
             data_embedding_funcs={
                 Modality.IMAGE: self.get_image_feature,
                 Modality.VIDEO: self.get_video_feature,
+                Modality.AUDIO: self.get_audio_feature,
             },
             positions=positions,
             mm_embedder=embed_mm_inputs_tpu,
@@ -397,12 +448,69 @@ class MuseSparkForConditionalGeneration(TextModel):
     def get_video_feature(self, items):
         return self._features(items)
 
+    def _normalize_audio_embeddings(self, value: torch.Tensor) -> torch.Tensor:
+        # Audio uses the text decoder's weightless embedding norm, not perception_emb_norm.
+        return _rms_normalize(value, self.text_config.rms_norm_eps).to(value.dtype)
+
+    def _encode_audio(self, waveforms: list[torch.Tensor]) -> torch.Tensor:
+        param = next(self.model.audio_tower.parameters())
+        if not waveforms:
+            return param.new_empty((0, self.text_config.hidden_size))
+        outputs = self.model.audio_tower(
+            waveforms, post=self._normalize_audio_embeddings
+        )
+        return torch.cat(outputs, dim=0)
+
+    def get_audio_feature(self, items):
+        if not self.audio_enabled or self.model.audio_tower is None:
+            raise RuntimeError(
+                "Muse Spark audio tower is not loaded for this checkpoint"
+            )
+        waveforms = []
+        for item in items:
+            value = torch.as_tensor(item.feature)
+            if value.ndim != 1 or value.numel() == 0:
+                raise ValueError(
+                    "Muse audio requires non-empty 1D waveform tensors, "
+                    f"got {tuple(value.shape)}"
+                )
+            waveforms.append(value)
+        param = next(self.model.audio_tower.parameters())
+        if not waveforms:
+            return PaddedEmbedding.from_buffer(
+                param.new_empty((0, self.text_config.hidden_size)), 0
+            )
+        patch_size = self.model.audio_tower.patch_size
+        costs = [wav.numel() for wav in waveforms]
+        counts = [-(-wav.numel() // patch_size) for wav in waveforms]
+        embedding = _run_dp_sharded_encode(
+            waveforms,
+            costs,
+            counts,
+            self._encode_audio,
+            self.text_config.hidden_size,
+            param.device,
+            param.dtype,
+        )
+        return PaddedEmbedding.from_buffer(embedding, sum(counts))
+
     def load_weights(self, weights):
         if not self.vision_enabled:
             return super().load_weights(weights)
         vision = _VisionWeightLoader(self)
-        super().load_weights(vision.filter_text(weights))
+        remaining = vision.filter_text(weights)
+        audio = _AudioWeightLoader(self) if self.audio_enabled else None
+        if audio is not None:
+            remaining = audio.filter_text(remaining)
+        super().load_weights(remaining)
         vision.finish()
+        if audio is not None and not audio.finish():
+            logger.warning(
+                "Checkpoint has no %s* weights; disabling Muse Spark audio tower.",
+                _AUDIO_PREFIX,
+            )
+            self.model.audio_tower = None
+            self.audio_enabled = False
 
     def pad_input_ids(self, input_ids, mm_inputs):
         return (
