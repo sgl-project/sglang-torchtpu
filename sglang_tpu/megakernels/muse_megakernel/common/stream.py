@@ -29,6 +29,25 @@ def _pair_fold_block(own, j: int):
     return 2 * jnp.bitwise_xor(chip, j - 4) + (1 - core)
 
 
+def _fold_square_sum(parts, paired=False):
+    """Reduce per-shard squares independently of the receiving rank.
+
+    Args:
+        parts: Partial sums in the static fold traversal order.
+        paired: Whether partner relays arrive after all same-core blocks.
+
+    XOR with the rank only swaps siblings of a balanced binary tree.
+    Restore XOR order first for the TP8 arrival-ordered relay schedule.
+    """
+    assert len(parts) > 0 and len(parts) & (len(parts) - 1) == 0
+    if paired:
+        assert len(parts) == 8
+        parts = [parts[i] for i in (0, 1, 2, 5, 3, 6, 4, 7)]
+    while len(parts) > 1:
+        parts = [a + b for a, b in zip(parts[::2], parts[1::2])]
+    return parts[0]
+
+
 class _WeightStream:
     """Every dense weight of a layer as one static tile sequence through one VMEM ring.
 
