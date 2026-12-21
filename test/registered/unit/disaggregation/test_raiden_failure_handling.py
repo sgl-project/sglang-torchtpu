@@ -290,8 +290,9 @@ class TestPrefillAbortHandling(unittest.TestCase):
         mgr = _prefill_manager()
         _populate_send_state(mgr, ROOM)
         sender = self._raiden_sender(mgr)
-        mgr._completed_send.add(str(ROOM))
-        self.assertTrue(mgr.is_send_done(ROOM))
+        # The completion is still in the engine until the next drain.
+        mgr._drain_engine = lambda: mgr._completed_send.add(str(ROOM))
+        self.assertFalse(mgr.is_send_done(ROOM))
 
         sender.abort()
 
@@ -1729,10 +1730,8 @@ class TestSenderLeases(unittest.TestCase):
         mgr = _prefill_manager()
         mgr.request_status[ROOM] = KVPoll.Transferring
         mgr._send_reads[ROOM] = {"7#0"}
-        sender = RaidenKVSender.__new__(RaidenKVSender)
-        sender.kv_mgr = mgr
-        sender.bootstrap_room = ROOM
-        sender.conclude_state = None
+        mgr._drain_engine = lambda: None  # no engine here
+        sender = _prefill_sender(mgr)
 
         sender.abort()
 
@@ -2144,6 +2143,9 @@ class TestReceiverFailureRecords(unittest.TestCase):
 
 
 def _prefill_sender(mgr):
+    # abort() polls first, which reads these.
+    mgr.is_dummy_cp_rank = False
+    mgr.bootstrap_timeout = 300
     sender = RaidenKVSender.__new__(RaidenKVSender)
     sender.kv_mgr = mgr
     sender.bootstrap_room = ROOM
@@ -2266,6 +2268,7 @@ class TestAbortKeepsTheFailureReason(unittest.TestCase):
             recv.abort()
         mgr = _prefill_manager()
         mgr.request_status[ROOM] = KVPoll.Transferring
+        mgr._drain_engine = lambda: None  # no engine here
         sender = _prefill_sender(mgr)
         sender.abort()
 
