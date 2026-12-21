@@ -661,11 +661,19 @@ class PrefillDramPrefixPuller:
 
     def _discard_plan(self, room: int, plan: DramPrefixPullPlan) -> None:
         # Until told, the decode keeps its offer pinned for a read that never
-        # starts. A pull starts its full pages' read first.
-        unstarted = len(plan.read_ids) < 1 + bool(plan.swa_remote)
-        if unstarted and plan.decode_endpoint is not None:
+        # starts. A pull starts its full pages' read first, the draft's window last.
+        window = bool(plan.swa_remote)
+        draft = window and self._draft_swa_host_pool is not None
+        started = len(plan.read_ids)
+        if plan.decode_endpoint is None or started == 1 + window + draft:
+            pass
+        elif started <= 1:
             self._channel.drop_prefix_pull(
-                plan.decode_endpoint, room, full=not plan.read_ids
+                plan.decode_endpoint, room, full=started == 0
+            )
+        else:
+            self._channel.drop_prefix_pull(
+                plan.decode_endpoint, room, full=False, window=False
             )
         unlock_host_path(self._cache, plan.locks)
         if plan.new_indices is not None:

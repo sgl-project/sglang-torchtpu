@@ -593,12 +593,17 @@ class DramOffloadChannel:
         )
         return endpoint if sent else None
 
-    def drop_prefix_pull(self, endpoint: str, room: int, *, full: bool) -> None:
+    def drop_prefix_pull(
+        self, endpoint: str, room: int, *, full: bool, window: bool = True
+    ) -> None:
         """Tell the decode this rank starts no read of what it registered for
-        the room's pull: the window pages, and the full pages with ``full``.
+        the room's pull: the draft's window, the window pages with ``window``,
+        and the full pages with ``full``.
         An abort may have dropped the room's ``decode_addr`` by now, so the
         caller keeps the ``endpoint`` it asked."""
-        self._send(endpoint=endpoint, message=PrefixDrop(room=room, full=full))
+        self._send(
+            endpoint=endpoint, message=PrefixDrop(room=room, full=full, window=window)
+        )
 
     def _on_prefix_ready(self, msg: List[bytes]) -> None:
         ready = PrefixReady.from_frames(msg)
@@ -723,7 +728,9 @@ class DramOffloadChannel:
         if self._mgr._prefill is not None:
             return
         drop = PrefixDrop.from_frames(msg)
-        dropped = [self.prefix_req_id(drop.room, swa=True)]
+        dropped = [self.prefix_req_id(drop.room, draft=True)]
+        if drop.window:
+            dropped.append(self.prefix_req_id(drop.room, swa=True))
         if drop.full:
             dropped.append(self.prefix_req_id(drop.room))
         with self._lock:
@@ -775,9 +782,7 @@ class DramOffloadChannel:
             return PrefixRegistration()
         draft_swa_uuid, draft_swa_endpoint = 0, ""
         if self._host_pools[2] is not None:
-            # The sidecar's pages of the window are the window's page ids. As
-            # above, the earlier registrations stay owned by their reads when
-            # this one is refused.
+            # The sidecar's pages of the window are the window's page ids.
             draft_swa_uuid = secrets.randbelow((1 << 63) - 1) + 1
             if not self._register_host_read_locked(
                 self.prefix_req_id(room, draft=True),
@@ -785,6 +790,9 @@ class DramOffloadChannel:
                 swa_pages,
                 draft=True,
             ):
+                # As above: the refusal starts none of the pull's reads.
+                self._withdraw_host_read_locked(self.prefix_req_id(room))
+                self._withdraw_host_read_locked(self.prefix_req_id(room, swa=True))
                 return PrefixRegistration()
             draft_swa_endpoint = self.host_control_address(draft=True)
         return PrefixRegistration(

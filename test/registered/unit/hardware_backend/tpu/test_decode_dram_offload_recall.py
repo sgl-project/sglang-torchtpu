@@ -414,6 +414,32 @@ class TestRecallLifecycle(
         self.assertEqual(puller.stats["failed"], 1)
         mgr.drop_prefix_pull.assert_called_once_with(DECODE_ADDR, ROOM, full=False)
 
+    def test_draft_window_read_that_does_not_start_drops_only_the_draft_window(self):
+        page = HYBRID_PAGE
+        mgr = recall_channel(offer_pages=4, window_pages=2, draft_window=True)
+        mgr.read_done = None
+        mgr.start_host_read.side_effect = lambda *args, swa=False, draft=False: (
+            not draft
+        )
+        cache, _ = hybrid_cache(window=2 * page)
+        puller = PrefillDramPrefixPuller(
+            offload_context(cache=cache, channel=mgr, page_size=page)
+        )
+        puller._draft_swa_host_pool = object()
+        req = SimpleNamespace(
+            bootstrap_room=ROOM,
+            origin_input_ids=list(range(5 * page)),
+            extra_key=None,
+            cache_salt=None,
+        )
+        puller.advance([req], waiting_reqs=[])
+        puller.advance([req], waiting_reqs=[])
+        self.assertNotIn(ROOM, puller._plans)
+        self.assertEqual(puller.stats["failed"], 1)
+        mgr.drop_prefix_pull.assert_called_once_with(
+            DECODE_ADDR, ROOM, full=False, window=False
+        )
+
     def test_dropped_landing_is_freed_once_the_read_settled_on_every_rank(self):
         """Host evictions depend on the free room, so the ranks' host pools
         must stay equal: a rank whose read settled keeps the landing while

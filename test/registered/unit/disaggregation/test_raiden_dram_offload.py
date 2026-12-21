@@ -325,6 +325,21 @@ class TestDraftWindowOnTheWire(DecodeOffersItsPrefixFixture, CustomTestCase):
         self.assertEqual((ready.uuid, ready.swa_uuid, ready.draft_swa_uuid), (0, 0, 0))
         self.assertEqual(ready, PrefixReady(room=ROOM, uuid=0, endpoint=""))
         self.assertFalse(mgr.is_failed(ROOM))
+        # Nothing the pull registered before the refusal stays owned.
+        self.assertFalse(mgr.room_has_active_io(ROOM))
+
+    def test_drop_withdraws_the_draft_window_with_the_reads_that_did_not_start(self):
+        """A read the prefill started keeps its registration: it still writes."""
+        for full, window in ((True, True), (False, True), (False, False)):
+            with self.subTest(full=full, window=window):
+                mgr, full_t, swa, draft = self._draft_decode()
+                self._served(mgr, 0, 4)
+                mgr._dispatch(
+                    PrefixDrop(room=ROOM, full=full, window=window).to_frames()
+                )
+                draft.withdraw_read.assert_called_once_with(f"{ROOM}#pxd")
+                self.assertEqual(swa.withdraw_read.called, window)
+                self.assertEqual(full_t.withdraw_read.called, full)
 
     def test_push_names_the_sidecar_endpoint_only_with_a_window(self):
         for swa_blocks, address in (([8, 9], "10.0.0.2:7003"), ([], "")):

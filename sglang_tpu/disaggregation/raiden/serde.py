@@ -159,12 +159,14 @@ class PrefixReady(WireMessage, omit_defaults=True):
 
 class PrefixDrop(WireMessage):
     """The prefill gave up a recall after the decode registered its pages:
-    it starts no read of the window pages, nor of the full pages with
-    ``full`` (False when that read already started)."""
+    it starts no read of the draft's window, nor of the window pages with
+    ``window``, nor of the full pages with ``full`` (each False when that read
+    already started)."""
 
     TAG: ClassVar[bytes] = MessageTag.PREFIX_DROP
     room: int
     full: bool
+    window: bool = True
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
