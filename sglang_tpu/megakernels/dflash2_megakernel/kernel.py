@@ -80,6 +80,7 @@ def _clamp_fp8(x: jax.Array) -> jax.Array:
         .astype(FP8)
     )
 
+
 # Must match sglang_tpu.experimental.speculative.spec_ops stream IDs and simulated token.
 STREAM_DRAFT = 0
 STREAM_ACCEPT = 1

@@ -1050,12 +1050,17 @@ def test_clamp_fp8_saturates_overflow_without_nan() -> None:
 
     from sglang_tpu.megakernels.dflash2_megakernel.kernel import _clamp_fp8
 
-    vals = jnp.array([-1000.0, -500.0, -448.0, -1.5, 0.0, 1.5, 448.0, 500.0, 1000.0], dtype=jnp.bfloat16)
+    vals = jnp.array(
+        [-1000.0, -500.0, -448.0, -1.5, 0.0, 1.5, 448.0, 500.0, 1000.0],
+        dtype=jnp.bfloat16,
+    )
     clamped = _clamp_fp8(vals)
     assert clamped.dtype == jnp.float8_e4m3fn
     as_f32 = clamped.astype(jnp.float32)
     assert not bool(jnp.any(jnp.isnan(as_f32)))
-    expected = jnp.array([-448.0, -448.0, -448.0, -1.5, 0.0, 1.5, 448.0, 448.0, 448.0], dtype=jnp.float32)
+    expected = jnp.array(
+        [-448.0, -448.0, -448.0, -1.5, 0.0, 1.5, 448.0, 448.0, 448.0], dtype=jnp.float32
+    )
     assert bool(jnp.all(as_f32 == expected))
     # Existing FP8 inputs pass through unchanged.
     assert bool(jnp.all(_clamp_fp8(clamped) == clamped))
@@ -1489,9 +1494,13 @@ def test_seed_dflash2_megakernel_from_pd_waits_for_hicache_reload_pools() -> Non
     )
 
     with patch.object(
-        TpuDflashDraftWorker, "full_to_swa", new_callable=lambda: property(lambda _s: None)
+        TpuDflashDraftWorker,
+        "full_to_swa",
+        new_callable=lambda: property(lambda _s: None),
     ):
-        worker.seed_dflash2_megakernel_from_pd(batch, torch.tensor([42], dtype=torch.int64))
+        worker.seed_dflash2_megakernel_from_pd(
+            batch, torch.tensor([42], dtype=torch.int64)
+        )
 
     # Distinct counters waited once each, all pools drained, strictly before ingest_pd_draft_kv.
     assert events == [
@@ -1522,7 +1531,9 @@ def test_dflash2_from_models_rejects_prefill_and_decode_draft_prefill(
             "sglang.srt.runtime_context.get_parallel",
             return_value=SimpleNamespace(tp_size=8, pp_size=1, tp_rank=0),
         ),
-        patch("sglang.srt.layers.dp_attention.is_dp_attention_enabled", return_value=False),
+        patch(
+            "sglang.srt.layers.dp_attention.is_dp_attention_enabled", return_value=False
+        ),
         patch(
             "sglang.srt.runtime_context.get_disagg",
             return_value=SimpleNamespace(disaggregation_mode=disagg_mode),

@@ -191,8 +191,7 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
             counter = pool.layer_transfer_counter
             if counter is not None:
                 if isinstance(counter, BatchDoneCounter) and (
-                    waited is None
-                    or not any(counter is prev for prev in waited)
+                    waited is None or not any(counter is prev for prev in waited)
                 ):
                     counter.wait()
                     if waited is None:
