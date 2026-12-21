@@ -251,6 +251,34 @@ def _register_ops() -> None:
         del positions, req_slots, ring_slots, ext_weights, kv
         return aux_hidden.new_empty((1,), dtype=torch.float32)
 
+    @torch.library.custom_op(
+        f"{_OP_NS}::dflash2_pd_ingest_kv", mutates_args=("kv",), device_types=["tpu"]
+    )
+    def dflash2_pd_ingest_kv_op(
+        req_slots: torch.Tensor,
+        src_slots_by_ring: torch.Tensor,
+        draft_kv_bufs: list[torch.Tensor],
+        kv: list[torch.Tensor],
+        is_sal: bool,
+        page_size: int,
+    ) -> torch.Tensor:
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        mk = _INSTANCE[0]
+        callable_ = mk.ingest_callable_for(
+            int(req_slots.shape[0]), is_sal=is_sal, page_size=page_size
+        )
+        with tpu_info_for_cpu_export():
+            outs = callable_(req_slots, src_slots_by_ring, *draft_kv_bufs, *kv)
+        return outs[0]
+
+    @dflash2_pd_ingest_kv_op.register_fake
+    def _(
+        req_slots, src_slots_by_ring, draft_kv_bufs, kv, is_sal, page_size
+    ) -> torch.Tensor:
+        del src_slots_by_ring, draft_kv_bufs, kv, is_sal, page_size
+        return req_slots.new_empty((1,), dtype=torch.float32)
+
     _REGISTERED.append(True)
 
 
@@ -435,6 +463,52 @@ def build_extend_ring_indices_cpu(
     )
 
 
+def build_pd_ingest_slots_cpu(
+    *,
+    req_pool_indices_cpu: torch.Tensor,
+    seq_lens_cpu: torch.Tensor,
+    req_to_token: torch.Tensor,
+    full_to_swa: torch.Tensor | None,
+    window: int,
+    padded_bs: int,
+) -> torch.Tensor:
+    """Build host ``[padded_bs, window]`` int32 draft-pool slots ordered by ring slot.
+
+    For each live request ``i`` with pool row ``r = req_pool_indices_cpu[i]`` and
+    sequence length ``seq_len = seq_lens_cpu[i]``, prompt positions
+    ``p in [max(0, seq_len - window), seq_len)`` map to ``ring_slot = p & (window - 1)``
+    (matching ``floor = 0`` in ``DFlash2Megakernel``). Unfilled ring slots and padded
+    batch rows point to slot ``0`` (the draft pool's zero-filled dummy page 0).
+
+    Args:
+      req_pool_indices_cpu: Host ``[live_bs]`` request pool row indices.
+      seq_lens_cpu: Host ``[live_bs]`` pre-decode sequence lengths.
+      req_to_token: Host ``[max_reqs, max_context_len]`` target token slot table.
+      full_to_swa: Host full-to-SWA slot mapping when the draft lives in an SWA
+        sub-pool, or None when the draft uses the target full slot space directly.
+      window: Circular SWA window size (power of 2).
+      padded_bs: Target batch bucket size ``bs >= live_bs``.
+
+    Returns:
+      Host int32 tensor of shape ``[padded_bs, window]``.
+    """
+    live_bs = int(seq_lens_cpu.shape[0])
+    out = torch.zeros((padded_bs, window), dtype=torch.int32)
+    mask = window - 1
+    for i in range(live_bs):
+        r = int(req_pool_indices_cpu[i])
+        seq_len = int(seq_lens_cpu[i])
+        if r <= 0 or seq_len <= 0:
+            continue
+        start = max(0, seq_len - window)
+        slots = req_to_token[r, start:seq_len]
+        if full_to_swa is not None:
+            slots = full_to_swa[slots.to(torch.int64)]
+        ring_idx = torch.arange(start, seq_len, dtype=torch.int64) & mask
+        out[i, ring_idx] = slots.to(torch.int32)
+    return out
+
+
 class DFlash2Megakernel(nn.Module):
     """Owns packed DFlash2 weights, per-request FP8 KV ring + prefetch state, and compiled ops."""
 
@@ -561,6 +635,7 @@ class DFlash2Megakernel(nn.Module):
         self._sim_i32: dict[int, torch.Tensor] = {}
         self._step_callables: dict[DFlash2MKConfig, Any] = {}
         self._extend_callables: dict[int, Any] = {}
+        self._ingest_callables: dict[tuple[int, bool, int], Any] = {}
 
     @classmethod
     def from_models(
@@ -591,9 +666,11 @@ class DFlash2Megakernel(nn.Module):
             raise NotImplementedError(
                 "SGLANG_TPU_DFLASH2_MEGAKERNEL does not support DP attention."
             )
-        if get_disagg().disaggregation_mode != "null":
+        disagg_mode = get_disagg().disaggregation_mode
+        if disagg_mode not in ("null", "decode"):
             raise NotImplementedError(
-                "SGLANG_TPU_DFLASH2_MEGAKERNEL does not support PD disaggregation."
+                "SGLANG_TPU_DFLASH2_MEGAKERNEL supports non-PD and PD decode servers "
+                f"only, got disaggregation_mode={disagg_mode!r}."
             )
         if not isinstance(draft_model, DFlash2DraftModel):
             raise NotImplementedError(
@@ -781,6 +858,37 @@ class DFlash2Megakernel(nn.Module):
         )
         self._extend_callables[num_tokens] = callable_
         logger.info("DFlash2 extend KV writer compiled: t=%d", num_tokens)
+        return callable_
+
+    def ingest_callable_for(self, bs: int, *, is_sal: bool, page_size: int):
+        """Return the exported JAX callable for PD draft KV ring ingest at batch bucket ``bs``."""
+        key = (int(bs), bool(is_sal), int(page_size))
+        cached = self._ingest_callables.get(key)
+        if cached is not None:
+            return cached
+        from sglang_tpu.megakernels.dflash2_megakernel.kernel import (
+            build_dflash2_pd_ingest_kv_jax,
+        )
+
+        cfg = self.config_for(bs=bs, q=8, sampled=False)
+        body = build_dflash2_pd_ingest_kv_jax(cfg, is_sal=is_sal, page_size=page_size)
+        state0 = 2 + self.n_layers
+        layout_tag = "sal" if is_sal else "fused"
+        callable_ = _export_dflash2_program(
+            body,
+            tp=cfg.tp,
+            n_args=state0 + 2,
+            state0=state0,
+            n_out=3,
+            tag=f"dflash2_pd_ingest_{layout_tag}_p{page_size}_b{bs}",
+        )
+        self._ingest_callables[key] = callable_
+        logger.info(
+            "DFlash2 PD draft KV ingest compiled: bs=%d layout=%s page_size=%d",
+            bs,
+            layout_tag,
+            page_size,
+        )
         return callable_
 
     def _zeros_i32(self, bs: int) -> torch.Tensor:
@@ -1023,6 +1131,45 @@ class DFlash2Megakernel(nn.Module):
             [self.kv_k, self.kv_v],
         )
 
+    def ingest_pd_draft_kv(
+        self,
+        *,
+        req_pool_indices_i32: torch.Tensor,
+        req_pool_indices_cpu: torch.Tensor,
+        seq_lens_cpu: torch.Tensor,
+        req_to_token: torch.Tensor,
+        full_to_swa: torch.Tensor | None,
+        req_generation: torch.Tensor,
+        draft_kv_bufs: list[torch.Tensor],
+        is_sal: bool,
+        page_size: int,
+    ) -> torch.Tensor:
+        """Copy PD-transferred draft KV into the per-request FP8 ring and reset ring floors."""
+        padded_bs = int(req_pool_indices_i32.shape[0])
+        live_bs = int(seq_lens_cpu.shape[0])
+        if live_bs > 0:
+            self.floors.reset(
+                req_rows=req_pool_indices_cpu[:live_bs],
+                req_generation=req_generation,
+            )
+        src_slots_cpu = build_pd_ingest_slots_cpu(
+            req_pool_indices_cpu=req_pool_indices_cpu[:live_bs],
+            seq_lens_cpu=seq_lens_cpu[:live_bs],
+            req_to_token=req_to_token,
+            full_to_swa=full_to_swa,
+            window=self.window,
+            padded_bs=padded_bs,
+        )
+        dev = self.rank_meta.device
+        return torch.ops.sglang_tpu_pallas.dflash2_pd_ingest_kv(
+            req_pool_indices_i32,
+            padded_h2d(src_slots_cpu, padded_bs, dev),
+            draft_kv_bufs,
+            [self.kv_k, self.kv_v],
+            is_sal,
+            int(page_size),
+        )
+
     def warmup(
         self,
         *,
@@ -1030,8 +1177,11 @@ class DFlash2Megakernel(nn.Module):
         verify_widths: tuple[int, ...],
         token_buckets: tuple[int, ...],
         rng_step: torch.Tensor,
+        pd_draft_kv_bufs: list[torch.Tensor] | None = None,
+        pd_draft_is_sal: bool = False,
+        pd_draft_page_size: int = 256,
     ) -> None:
-        """Pre-compile all step, seed, verify-token gather, and extend KV write buckets.
+        """Pre-compile all step, seed, verify-token gather, and extend/PD-ingest KV buckets.
 
         Warmup runs with ``req_pool_indices = 0`` and ``live_mask = False`` so no live
         request slot (``1..max_reqs-1``) is modified.
@@ -1044,6 +1194,19 @@ class DFlash2Megakernel(nn.Module):
             for bs in batch_buckets:
                 padded_h2d(torch.zeros((1,), dtype=torch.int32), bs, dev)
                 padded_h2d(torch.zeros((1,), dtype=torch.int64), bs, dev)
+                if pd_draft_kv_bufs is not None:
+                    src_w = padded_h2d(
+                        torch.zeros((bs, self.window), dtype=torch.int32), bs, dev
+                    )
+                    req_i32_w = torch.zeros((bs,), dtype=torch.int32, device=dev)
+                    torch.ops.sglang_tpu_pallas.dflash2_pd_ingest_kv(
+                        req_i32_w,
+                        src_w,
+                        pd_draft_kv_bufs,
+                        [self.kv_k, self.kv_v],
+                        pd_draft_is_sal,
+                        int(pd_draft_page_size),
+                    )
             for bs, q in itertools.product(batch_buckets, verify_widths):
                 # Keep distinct tensors per argument so TorchDynamo does not emit
                 # aliasing guards (e.g. req_pool_indices is seq_lens / bonus_tokens).

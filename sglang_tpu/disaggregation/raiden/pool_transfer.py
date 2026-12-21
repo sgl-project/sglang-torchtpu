@@ -45,6 +45,7 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     _new_transfer_state,
     group_ranks,
     head_runs,
+    is_draft_pool,
     is_last_page_pool,
     is_replicated_pool,
     is_state_pool,
@@ -118,11 +119,6 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
     (state_pools) follow the KV pools.
     """
     target_sal, draft_sal = groups.target_seq_along_lane, groups.draft_seq_along_lane
-    if draft_sal is not None and draft_sal != target_sal:
-        raise NotImplementedError(
-            "Raiden pipeline transfer needs the draft and target KV pools in one "
-            "page layout; they differ on SEQ_ALONG_LANE"
-        )
     pools = []
     per_head = []
     full_kinds = list(getattr(groups, "full_kinds", ()))
@@ -159,8 +155,12 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
                 if _kv_rank(tensor) == _BLOCK_MAJOR_KV_RANK:
                     tag += f"+{int(tensor.shape[1])}"
             pools.append(_pool(tag, tensor, index=len(pools), region="kv"))
-            if target_sal and index < num_target + num_draft:
-                pools[-1]["seq_along_lane"] = True
+            if index < num_target:
+                if target_sal:
+                    pools[-1]["seq_along_lane"] = True
+            elif index < num_target + num_draft:
+                if draft_sal:
+                    pools[-1]["seq_along_lane"] = True
             if kind == "fa" and full_shards and full_shards[index] > 1:
                 # This rank holds its 1/shards of every page (a split latent or
                 # index-key cache); tpu-sync does not read it.
@@ -275,6 +275,7 @@ def layout_fingerprint(
     ends agree on SGLANG_TPU_PD_DECODE_DRAFT_PREFILL, which the skipped pdhid
     pools cannot."""
     classes = {}
+    draft_classes = {}
     schema = "sglang-fused-kv-v2"
     for pool, tensor in zip(pools, tensors):
         # Only the last stage holds the PD hidden pool, whose pages match no target
@@ -292,10 +293,11 @@ def layout_fingerprint(
             if classes.setdefault(kind, signature) != signature:
                 raise ValueError(f"Raiden {kind} layers have differing row layouts")
             continue
+        draft_pool = is_draft_pool(pool["tag"])
         if is_replicated_pool(pool["tag"]):
             # No axis is per head: both ends hold the same page, or a rank of a
             # split cache 1/shards of its first axis, placed by byte offset.
-            schema = "sglang-split-mla-kv-v1"
+            pool_schema = "sglang-split-mla-kv-v1"
             page_shape = [int(n) for n in tensor.shape[1:]]
             shards = int(pool.get("shards", 1))
             if shards > 1:
@@ -309,17 +311,18 @@ def layout_fingerprint(
                 page_shape[0] *= shards
         elif pool_is_seq_along_lane(pool):
             # Axis 1, the per-rank 2 * kv_heads, is left out.
-            schema = "sglang-seq-along-lane-kv-v1"
+            pool_schema = "sglang-seq-along-lane-kv-v1"
             page_shape = [int(n) for n in tensor.shape[2:]]
         elif _kv_rank(tensor) == _HEAD_MAJOR_KV_RANK:
             # Axis 1, the per-rank 2 * kv_heads, is left out.
-            schema = "sglang-rpa-seq-kv-v1"
+            pool_schema = "sglang-rpa-seq-kv-v1"
             page_shape = [int(tensor.shape[2]), int(tensor.shape[3])]
         elif _kv_rank(tensor) == _BLOCK_MAJOR_KV_RANK:
             # Axis 1, the layer count, differs between stages; the tag carries it.
-            schema = "sglang-block-major-kv-v1"
+            pool_schema = "sglang-block-major-kv-v1"
             page_shape = [int(n) for n in tensor.shape[2:]]
         else:
+            pool_schema = None
             page_shape = [
                 int(tensor.shape[1]),
                 int(tensor.shape[3]),
@@ -332,9 +335,22 @@ def layout_fingerprint(
             tiles=[[int(n) for n in tile] for tile in tiles],
             element_bits=int(bits or tensor.element_size() * 8),
         )
-        # A draft page matches its target class, so a stage without the draft
-        # fingerprints like one with it.
-        kind = pool_kind(pool["tag"]).removeprefix("draft.")
+        if draft_pool:
+            # Only the last prefill stage and the decode hold draft pools, and
+            # the draft may use a different page layout/dtype from the target
+            # (e.g. BF16 fused draft alongside FP8 SEQ_ALONG_LANE target). Keep
+            # draft consistency checked locally without altering the target
+            # fingerprint shared across all PP stages.
+            draft_kind = pool_kind(pool["tag"])
+            if draft_kind in draft_classes and draft_classes[draft_kind] != signature:
+                raise ValueError(
+                    f"Raiden {draft_kind} layers have differing page layouts"
+                )
+            draft_classes[draft_kind] = signature
+            continue
+        if pool_schema is not None:
+            schema = pool_schema
+        kind = pool_kind(pool["tag"])
         if kind in classes and classes[kind] != signature:
             raise ValueError(f"Raiden {kind} layers have differing page layouts")
         classes[kind] = signature

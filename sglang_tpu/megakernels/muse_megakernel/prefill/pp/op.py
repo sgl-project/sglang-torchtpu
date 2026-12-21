@@ -71,7 +71,7 @@ class MusePPStage(torch.nn.Module):
         for i, t in enumerate(sw.experts):
             self.register_buffer(f"expert_{i}", t, persistent=False)
         self.n_experts_refs = len(sw.experts)
-        self._ops: dict[int, object] = {}
+        self._ops: dict[tuple[int, tuple[int, ...]], object] = {}
 
     @classmethod
     def from_model(cls, model) -> MusePPStage:
@@ -147,8 +147,14 @@ class MusePPStage(torch.nn.Module):
             )
         return True
 
-    def forward(self, *, stream: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """stream f32 [T, H] -> the stage's output stream f32 [T, H]."""
+    def forward(
+        self,
+        *,
+        stream: torch.Tensor,
+        positions: torch.Tensor,
+        capture_layers: tuple[int, ...] = (),
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """stream f32 [T, H] -> output stream f32 [T, H], plus bf16 [T, C * H] when capturing."""
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from sglang_tpu.attention_pallas_rpa_batched import (
             TpuPallasRpaBatchedAttnBackend,
@@ -174,6 +180,20 @@ class MusePPStage(torch.nn.Module):
             self.w_wunpool,
         ]
         experts = [self.get_buffer(f"expert_{i}") for i in range(self.n_experts_refs)]
+        if capture_layers:
+            return torch.ops.sglang_tpu_pallas.muse_pp_stage_capture(
+                positions.to(torch.int32),
+                md.kv_lens,
+                md.cu_q_lens,
+                md.distribution,
+                md.page_indices,
+                _swa_tables(md),
+                stream.float(),
+                weights,
+                experts,
+                kv,
+                list(capture_layers),
+            )
         return torch.ops.sglang_tpu_pallas.muse_pp_stage(
             positions.to(torch.int32),
             md.kv_lens,
@@ -204,33 +224,43 @@ class MusePPStage(torch.nn.Module):
                 )
         return [pool.get_fused_kv_buffer(layer) for layer in self.layers]
 
-    def callable_for(self, rows: int):
-        if rows not in self._ops:
-            self._ops[rows] = _build_callable(self, rows)
-        return self._ops[rows]
+    def callable_for(self, rows: int, capture_layers: tuple[int, ...] = ()):
+        key = (rows, tuple(capture_layers))
+        if key not in self._ops:
+            self._ops[key] = _build_callable(self, rows, key[1])
+        return self._ops[key]
 
 
-def _build_callable(stage: MusePPStage, rows: int):
+def _build_callable(
+    stage: MusePPStage, rows: int, capture_layers: tuple[int, ...] = ()
+):
     from sglang.srt.runtime_context import get_parallel
     from sglang_tpu.megakernels.muse_megakernel.ops import _export_program
 
     n = len(stage.layers)
     n_args = N_STEP_ARGS + N_DENSE_WEIGHTS + stage.n_experts_refs + n
+    n_out = (2 if capture_layers else 1) + n
+    cap_tag = (
+        f"_c{'_'.join(str(layer) for layer in capture_layers)}"
+        if capture_layers
+        else ""
+    )
     callable_ = _export_program(
-        build_stage(stage.layers, stage.kinds, stage.global_layers),
+        build_stage(stage.layers, stage.kinds, stage.global_layers, capture_layers),
         tp=1,
         n_args=n_args,
         kv0=n_args - n,
-        n_out=1 + n,
-        tag=f"muse_pp_stage_l{stage.layers[0]}_{stage.layers[-1]}_r{rows}",
+        n_out=n_out,
+        tag=f"muse_pp_stage_l{stage.layers[0]}_{stage.layers[-1]}_r{rows}{cap_tag}",
         # One device per PP stage: the world group would ask for a pp-size mesh.
         process_group=get_parallel().tp_group.device_group,
     )
     logger.info(
-        "Muse PP prefill stage program built: layers %d..%d rows %d",
+        "Muse PP prefill stage program built: layers %d..%d rows %d capture=%s",
         stage.layers[0],
         stage.layers[-1],
         rows,
+        capture_layers,
     )
     return callable_
 
@@ -266,5 +296,39 @@ def _register_op() -> None:
     @op.register_fake
     def _(pos, kv_lens, cu_q, dist, pf, psw, stream, weights, experts, kv):
         return stream.new_empty(stream.shape)
+
+    @torch.library.custom_op(
+        f"{_OP_NS}::muse_pp_stage_capture", mutates_args=("kv",), device_types=["tpu"]
+    )
+    def op_capture(
+        pos: torch.Tensor,
+        kv_lens: torch.Tensor,
+        cu_q: torch.Tensor,
+        dist: torch.Tensor,
+        pf: torch.Tensor,
+        psw: torch.Tensor,
+        stream: torch.Tensor,
+        weights: list[torch.Tensor],
+        experts: list[torch.Tensor],
+        kv: list[torch.Tensor],
+        capture_layers: list[int],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        callable_ = _INSTANCE[0].callable_for(stream.shape[0], tuple(capture_layers))
+        with tpu_info_for_cpu_export():
+            outs = callable_(
+                pos, kv_lens, cu_q, dist, pf, psw, stream, *weights, *experts, *kv
+            )
+        return outs[0], outs[1]
+
+    @op_capture.register_fake
+    def _(
+        pos, kv_lens, cu_q, dist, pf, psw, stream, weights, experts, kv, capture_layers
+    ):
+        aux_shape = (stream.shape[0], len(capture_layers) * stream.shape[1])
+        return stream.new_empty(stream.shape), stream.new_empty(
+            aux_shape, dtype=torch.bfloat16
+        )
 
     _REGISTERED.append(True)

@@ -83,18 +83,29 @@ N_DENSE_WEIGHTS = 7  # rope, smalls, wqkvg, wo, wpool, wrouter, wunpool
 
 
 def build_stage(
-    layers: Sequence[int], kinds: Sequence[str], global_layers: Sequence[int]
+    layers: Sequence[int],
+    kinds: Sequence[str],
+    global_layers: Sequence[int],
+    capture_layers: Sequence[int] = (),
 ) -> Callable[..., tuple[jax.Array, ...]]:
     """-> body(pos, kv_lens, cu_q, dist, pf, psw, stream, rope, smalls, wqkvg, wo, wpool,
-    wrouter, wunpool, *experts (4 per layer), *kv (one pool per layer)) -> (stream', *kv').
+    wrouter, wunpool, *experts (4 per layer), *kv (one pool per layer)) -> (stream', [aux',] *kv').
 
     stream f32 [T, H] (T a multiple of ROW_ALIGN); pf / psw the batched-RPA page tables of
-    the global / sliding-window pools; kv [pages, 2 * KV_HEADS, 16, 4, 256] fp8 per layer."""
+    the global / sliding-window pools; kv [pages, 2 * KV_HEADS, 16, 4, 256] fp8 per layer.
+    When capture_layers is non-empty, each listed local layer's post-FFN residual stream
+    (cast to bf16) is concatenated along the last axis and returned as aux' [T, C * H]
+    between stream' and *kv'."""
     layers = tuple(layers)
     kinds = tuple(kinds)
+    capture_layers = tuple(capture_layers)
     if len(kinds) != len(layers) or set(kinds) - {"fp4", "fp8"}:
         raise ValueError(f"expert kinds {kinds} for layers {layers}")
+    bad_capture = [l for l in capture_layers if l not in layers]
+    if bad_capture:
+        raise ValueError(f"capture layers {bad_capture} not in stage layers {layers}")
     glob = frozenset(global_layers)
+    capture_set = frozenset(capture_layers)
     n_layers = len(layers)
     gq = Q_HEADS // KV_HEADS
 
@@ -113,6 +124,7 @@ def build_stage(
         rope2 = rope_tables(jnp.take(rope, pos, axis=0))
         stream = stream.astype(F32)
         xq = None
+        captured: dict[int, jax.Array] = {}
         for i, l in enumerate(layers):
             sm = smalls[i]
             swa = l not in glob
@@ -226,6 +238,12 @@ def build_stage(
                         S_FFN_B,
                         f.astype(F32) * _row(sm, S_POST_FFN),
                     )
+            if l in capture_set:
+                # Drafts read the operator dtype, not the fp32 residual.
+                captured[l] = stream.astype(BF16)
+        if capture_layers:
+            aux_cat = jnp.concatenate([captured[l] for l in capture_layers], axis=-1)
+            return (stream, aux_cat, *kv)
         return (stream, *kv)
 
     return body

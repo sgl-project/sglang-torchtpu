@@ -185,15 +185,30 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         super().init_cuda_graphs()
         mk = self._block_draft_worker.dflash2_megakernel
         if mk is not None:
-            compile_policy = self.target_worker.model_runner.compile_policy
-            assert isinstance(compile_policy, DecoderTpuCompilePolicy)
-            assert compile_policy.t_bucketer is not None
-            mk.warmup(
-                batch_buckets=self._bucket_sizes(),
-                verify_widths=tuple(self.verify_widths()),
-                token_buckets=tuple(compile_policy.t_bucketer.buckets),
-                rng_step=self._rng_step,
-            )
+            if get_disagg().disaggregation_mode == "decode":
+                from sglang_tpu.experimental import register_pd_dflash2_mk_seeder
+
+                register_pd_dflash2_mk_seeder(self.seed_dflash2_megakernel_from_pd)
+                draft_kv_bufs, is_sal, page_size = self._pd_draft_kv_info()
+                mk.warmup(
+                    batch_buckets=self._bucket_sizes(),
+                    verify_widths=tuple(self.verify_widths()),
+                    token_buckets=(),
+                    rng_step=self._rng_step,
+                    pd_draft_kv_bufs=draft_kv_bufs,
+                    pd_draft_is_sal=is_sal,
+                    pd_draft_page_size=page_size,
+                )
+            else:
+                compile_policy = self.target_worker.model_runner.compile_policy
+                assert isinstance(compile_policy, DecoderTpuCompilePolicy)
+                assert compile_policy.t_bucketer is not None
+                mk.warmup(
+                    batch_buckets=self._bucket_sizes(),
+                    verify_widths=tuple(self.verify_widths()),
+                    token_buckets=tuple(compile_policy.t_bucketer.buckets),
+                    rng_step=self._rng_step,
+                )
             self._snapshot_warm_baseline()
             return
         # Under PP (pp_size > 1), TpuBlockSpecWorker only runs on the last stage
@@ -738,6 +753,99 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             bonus_tokens=bonus_padded,
             req_pool_indices=req_dev,
             req_pool_indices_cpu=batch.req_pool_indices_cpu,
+            live_bs=live_bs,
+            seq_lens=seq_lens_padded,
+            live_mask=live_mask,
+            q=self.num_verify_rows,
+            temperatures=temperatures,
+            top_ks=top_ks,
+            rng_step=self._rng_step,
+        )
+        return kv_fence_tail
+
+    def _pd_draft_kv_info(self) -> tuple[list[torch.Tensor], bool, int]:
+        """Return ``(draft_kv_bufs, is_sal, page_size)`` for PD decode draft-ring ingest."""
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+        from sglang_tpu.kv_pool import TpuSeqAlongLaneKVPool
+
+        pool = self._draft_runner.token_to_kv_pool
+        if isinstance(pool, SWAKVPool):
+            subpool = (
+                pool.swa_kv_pool
+                if pool.swa_kv_pool.layer_num > 0
+                else pool.full_kv_pool
+            )
+        else:
+            subpool = pool
+        mk = self._block_draft_worker.dflash2_megakernel
+        assert mk is not None
+        bufs = [pool.get_fused_kv_buffer(i) for i in range(mk.n_layers)]
+        return bufs, type(subpool) is TpuSeqAlongLaneKVPool, int(subpool.page_size)
+
+    def seed_dflash2_megakernel_from_pd(
+        self, batch: ScheduleBatch, bonus_tokens: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Ingest Raiden-transferred draft KV into ``DFlash2Megakernel`` and run seed draft.
+
+        Called from ``hooks.experimental_spec.build_disagg_block_input`` when a
+        prebuilt batch is admitted on a PD decode server running
+        ``SGLANG_TPU_DFLASH2_MEGAKERNEL=1``.
+        """
+        mk = self._block_draft_worker.dflash2_megakernel
+        if mk is None or not batch.reqs:
+            return None
+        live_bs = len(batch.reqs)
+        padded_bs = self._pad_bs(live_bs)
+        req_rows_cpu = batch.req_pool_indices_cpu[:live_bs].to(torch.int64)
+        seq_lens_cpu = batch.seq_lens_cpu[:live_bs].to(torch.int64)
+        if bonus_tokens.device.type == "cpu":
+            bonus_cpu = bonus_tokens[:live_bs].to(torch.int64)
+        else:
+            bonus_cpu = torch.tensor(
+                [req.output_ids[-1] for req in batch.reqs], dtype=torch.int64
+            )
+        req_padded_cpu = pad_rows(req_rows_cpu, padded_bs)
+        req_dev = padded_h2d(req_rows_cpu, padded_bs, self.device)
+        req_dev_i32 = padded_h2d(req_rows_cpu.to(torch.int32), padded_bs, self.device)
+        seq_lens_padded = padded_h2d(seq_lens_cpu, padded_bs, self.device)
+        bonus_padded = padded_h2d(bonus_cpu, padded_bs, self.device)
+
+        req_pool = self.target_worker.model_runner.req_to_token_pool
+        draft_kv_bufs, is_sal, page_size = self._pd_draft_kv_info()
+        mk.ingest_pd_draft_kv(
+            req_pool_indices_i32=req_dev_i32,
+            req_pool_indices_cpu=req_rows_cpu,
+            seq_lens_cpu=seq_lens_cpu,
+            req_to_token=req_pool.req_to_token,
+            full_to_swa=self._block_draft_worker.full_to_swa,
+            req_generation=req_pool.req_generation,
+            draft_kv_bufs=draft_kv_bufs,
+            is_sal=is_sal,
+            page_size=page_size,
+        )
+
+        h2d_cache = self._host_metadata_cache
+        live_mask = h2d_cache.get_by_value(
+            "live_mask", req_padded_cpu != 0, self.device
+        )
+        temperatures: torch.Tensor | None = None
+        top_ks: torch.Tensor | None = None
+        sampling_info = batch.sampling_info
+        if (
+            self._sampled_drafts
+            and sampling_info is not None
+            and not sampling_info.is_all_greedy
+        ):
+            assert is_host_padded(sampling_info)
+            params = sampling_info.host_params_at(padded_bs)
+            temperatures = h2d_cache.get_by_value(
+                "temperatures", params["temperatures"].view(-1), self.device
+            )
+            top_ks = h2d_cache.get_by_value("top_ks", params["top_ks"], self.device)
+        kv_fence_tail, self._rng_step = mk.seed(
+            bonus_tokens=bonus_padded,
+            req_pool_indices=req_dev,
+            req_pool_indices_cpu=req_rows_cpu,
             live_bs=live_bs,
             seq_lens=seq_lens_padded,
             live_mask=live_mask,

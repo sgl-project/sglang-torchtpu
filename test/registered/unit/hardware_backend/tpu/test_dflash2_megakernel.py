@@ -1039,5 +1039,201 @@ def test_dflash2_megakernel_warmup_uses_distinct_tensors_and_canonical_dtypes(
         assert tuple(t.dtype for t in tensors) == expected_dtypes
 
 
+# ---------------------------------------------------------------------------
+# 6. PD decode draft KV ring ingest and prebuilt seeder tests
+# ---------------------------------------------------------------------------
+
+
+def test_build_pd_ingest_slots_cpu_short_and_wraparound() -> None:
+    from sglang_tpu.megakernels.dflash2_megakernel.ops import (
+        build_pd_ingest_slots_cpu,
+    )
+
+    window = 16
+    req_to_token = torch.zeros((5, 40), dtype=torch.int32)
+    # Req row 2: short prompt (seq_len=6 < window), full slots 100..105
+    req_to_token[2, :6] = torch.arange(100, 106, dtype=torch.int32)
+    # Req row 4: long prompt (seq_len=25 > window), full slots 200..224
+    req_to_token[4, :25] = torch.arange(200, 225, dtype=torch.int32)
+    # Map full slots -> distinct SWA slots (slot -> slot + 1000)
+    full_to_swa = torch.arange(300, dtype=torch.int32) + 1000
+    full_to_swa[0] = 0
+
+    out = build_pd_ingest_slots_cpu(
+        req_pool_indices_cpu=torch.tensor([2, 4], dtype=torch.int64),
+        seq_lens_cpu=torch.tensor([6, 25], dtype=torch.int64),
+        req_to_token=req_to_token,
+        full_to_swa=full_to_swa,
+        window=window,
+        padded_bs=4,
+    )
+    assert out.shape == (4, window)
+    assert out.dtype == torch.int32
+    # Req 0 (row 2): positions 0..5 land at ring slots 0..5, rest 0.
+    assert out[0, :6].tolist() == [1100, 1101, 1102, 1103, 1104, 1105]
+    assert out[0, 6:].tolist() == [0] * (window - 6)
+    # Req 1 (row 4): positions 9..24 map bijectively to ring slots p & 15:
+    # ring 0..8 hold positions 16..24 (slots 1216..1224);
+    # ring 9..15 hold positions 9..15 (slots 1209..1215).
+    assert out[1, :9].tolist() == list(range(1216, 1225))
+    assert out[1, 9:].tolist() == list(range(1209, 1216))
+    # Padded rows stay 0.
+    assert torch.equal(out[2:], torch.zeros((2, window), dtype=torch.int32))
+
+
+@pytest.mark.parametrize("is_sal", [False, True])
+def test_build_dflash2_pd_ingest_kv_jax_numerical_parity(is_sal: bool) -> None:
+    import jax
+    import jax.numpy as jnp
+
+    from sglang_tpu.megakernels.dflash2_megakernel.kernel import (
+        build_dflash2_pd_ingest_kv_jax,
+    )
+
+    page_size = 8
+    window = 16
+    n_layers = 5
+    head_dim = 128
+    num_blocks = 6
+    max_reqs = 5
+    bs = 2
+    cfg = _make_cfg(bs=bs, q=4, window=window)
+    body = build_dflash2_pd_ingest_kv_jax(cfg, is_sal=is_sal, page_size=page_size)
+
+    key = jax.random.PRNGKey(42 if not is_sal else 99)
+    draft_bufs = []
+    expected_k_by_slot = []
+    expected_v_by_slot = []
+    for l_i in range(n_layers):
+        k_key, v_key, key = jax.random.split(key, 3)
+        k_flat = jax.random.normal(
+            k_key, (num_blocks * page_size, head_dim), dtype=jnp.bfloat16
+        )
+        v_flat = jax.random.normal(
+            v_key, (num_blocks * page_size, head_dim), dtype=jnp.bfloat16
+        )
+        # Zero dummy slot 0.
+        k_flat = k_flat.at[0].set(0)
+        v_flat = v_flat.at[0].set(0)
+        expected_k_by_slot.append(k_flat.astype(jnp.float8_e4m3fn))
+        expected_v_by_slot.append(v_flat.astype(jnp.float8_e4m3fn))
+        if is_sal:
+            # [num_blocks, 2, head_dim // 4, 4, page_size] fp8
+            k_sal = (
+                k_flat.astype(jnp.float8_e4m3fn)
+                .reshape(num_blocks, page_size, head_dim // 4, 4)
+                .transpose(0, 2, 3, 1)
+            )
+            v_sal = (
+                v_flat.astype(jnp.float8_e4m3fn)
+                .reshape(num_blocks, page_size, head_dim // 4, 4)
+                .transpose(0, 2, 3, 1)
+            )
+            buf = jnp.stack([k_sal, v_sal], axis=1)
+        else:
+            # [num_blocks, page_size, 1, 2, head_dim] bf16
+            buf = jnp.stack([k_flat, v_flat], axis=1).reshape(
+                num_blocks, page_size, 1, 2, head_dim
+            )
+        draft_bufs.append(buf)
+
+    req_slots = jnp.array([3, 0], dtype=jnp.int32)
+    src_slots = jnp.array(
+        [
+            [9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
+            [0] * window,
+        ],
+        dtype=jnp.int32,
+    )
+    kv_k = jnp.zeros((max_reqs, n_layers, head_dim, window), dtype=jnp.float8_e4m3fn)
+    kv_v = jnp.zeros((max_reqs, n_layers, window, head_dim), dtype=jnp.float8_e4m3fn)
+    # Sentinel on untouched row 1 must stay unmodified.
+    kv_k = kv_k.at[1].set(jnp.float8_e4m3fn(1.5))
+
+    fence, kv_k_new, kv_v_new = body(req_slots, src_slots, *draft_bufs, kv_k, kv_v)
+    assert fence.shape == (1,)
+    # Untouched row 1 preserved.
+    assert bool(jnp.all(kv_k_new[1] == jnp.float8_e4m3fn(1.5)))
+    # Live row 3 matches gathered K^T and V exactly.
+    for l_i in range(n_layers):
+        want_k = expected_k_by_slot[l_i][src_slots[0]].T  # [head_dim, window]
+        want_v = expected_v_by_slot[l_i][src_slots[0]]  # [window, head_dim]
+        assert bool(jnp.all(kv_k_new[3, l_i] == want_k)), l_i
+        assert bool(jnp.all(kv_v_new[3, l_i] == want_v)), l_i
+
+
+def test_seed_dflash2_megakernel_from_pd_wiring_and_hook() -> None:
+    from sglang_tpu.experimental import register_pd_dflash2_mk_seeder
+    from sglang_tpu.hooks import experimental_spec as exp_hooks
+
+    worker = TpuBlockSpecWorker.__new__(TpuBlockSpecWorker)
+    worker.device = "cpu"
+    worker.num_verify_rows = 4
+    worker._sampled_drafts = True
+    worker._rng_step = torch.zeros((1,), dtype=torch.int64)
+    worker._pad_bs = lambda n: 2 if n <= 2 else 4
+    worker._host_metadata_cache = SimpleNamespace(
+        get_by_value=lambda _name, tensor, _dev: tensor
+    )
+
+    mk = MagicMock()
+    mk.n_layers = 5
+    mk.window = 2048
+    mk.ingest_pd_draft_kv.return_value = torch.tensor([1.0])
+    mk.seed.return_value = (torch.tensor([3.0]), torch.tensor([1], dtype=torch.int64))
+
+    fake_bufs = [torch.zeros((2, 8, 1, 2, 128), dtype=torch.bfloat16) for _ in range(5)]
+    fake_pool = SimpleNamespace(
+        page_size=8,
+        get_fused_kv_buffer=lambda i: fake_bufs[i],
+    )
+    worker._draft_runner = SimpleNamespace(token_to_kv_pool=fake_pool)
+    worker._block_draft_worker = SimpleNamespace(
+        dflash2_megakernel=mk,
+        full_to_swa=None,
+    )
+    req_pool = SimpleNamespace(
+        req_to_token=torch.zeros((8, 64), dtype=torch.int32),
+        req_generation=torch.zeros((8,), dtype=torch.int64),
+    )
+    worker._target_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(req_to_token_pool=req_pool)
+    )
+
+    batch = SimpleNamespace(
+        reqs=[SimpleNamespace(output_ids=[42])],
+        req_pool_indices_cpu=torch.tensor([3], dtype=torch.int64),
+        req_pool_indices=torch.tensor([3], dtype=torch.int64),
+        seq_lens_cpu=torch.tensor([12], dtype=torch.int64),
+        seq_lens=torch.tensor([12], dtype=torch.int64),
+        sampling_info=SimpleNamespace(is_all_greedy=True),
+        enable_overlap=True,
+        host_pad_bs=worker._pad_bs,
+        device="cpu",
+    )
+    last_tokens = torch.tensor([42], dtype=torch.int64)
+    future_map = MagicMock()
+    try:
+        register_pd_dflash2_mk_seeder(worker.seed_dflash2_megakernel_from_pd)
+        with (
+            patch.object(exp_hooks, "_reset_pd_checkpoints"),
+            patch(
+                "sglang_tpu.experimental.pd_decode_draft_prefill", return_value=False
+            ),
+        ):
+            draft_input = exp_hooks.build_disagg_block_input(
+                MagicMock(), batch, last_tokens, future_map
+            )
+    finally:
+        register_pd_dflash2_mk_seeder(None)
+
+    mk.ingest_pd_draft_kv.assert_called_once()
+    mk.seed.assert_called_once()
+    assert mk.seed.call_args.kwargs["q"] == 4
+    assert torch.equal(draft_input.kv_fence_tail, torch.tensor([3.0]))
+    future_map.publish.assert_called_once()
+    future_map.stash.assert_called_once()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

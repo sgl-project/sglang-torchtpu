@@ -29,7 +29,7 @@ from sglang.srt.models.dspark import (
     gather_and_crop_vocab,
     project_through_lm_head,
 )
-from sglang.srt.runtime_context import get_schedule, get_spec
+from sglang.srt.runtime_context import get_disagg, get_schedule, get_spec
 from sglang.srt.speculative.dflash_utils import (
     DFlashDraftConfig,
     parse_dflash_draft_config,
@@ -105,35 +105,45 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
             )
             return
         assert memory_pool_config is not None and req_to_token_pool is not None
-        # The fused DFlash2 megakernel owns a unified per-request FP8 KV ring;
-        # allocate only a minimal placeholder XLA draft pool so runner invariants
-        # (init_attention_backends, retraction_draft_kv_pools) stay intact without
-        # reserving gigabytes of unused XLA draft KV HBM.
-        page_size = max(1, int(get_schedule().page_size))
-        # TPU hybrid-SWA pool sizing enforces an 8-page minimum (2048 tokens at
-        # page_size=256), which costs only ~2.5 MiB for 5-layer FP8 draft KV.
-        min_tokens = max(8 * page_size, 2048)
-        min_config = dataclasses.replace(
-            memory_pool_config,
-            max_total_num_tokens=min_tokens,
-            full_max_total_num_tokens=(
-                min_tokens
-                if memory_pool_config.full_max_total_num_tokens is not None
-                else None
-            ),
-            swa_max_total_num_tokens=(
-                min_tokens
-                if memory_pool_config.swa_max_total_num_tokens is not None
-                else None
-            ),
-            dflash_draft_follows_swa=False,
-        )
-        TpuDraftWorker.alloc_memory_pool(
-            self,
-            memory_pool_config=min_config,
-            req_to_token_pool=req_to_token_pool,
-            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
-        )
+        if get_disagg().disaggregation_mode == "decode":
+            # In PD decode, Raiden transfers prefill's draft KV into this pool
+            # at the target SWA/full slots; keep the full configured geometry so
+            # Raiden transfers land verbatim before DFlash2Megakernel ingests them.
+            super().alloc_memory_pool(
+                memory_pool_config=memory_pool_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            )
+        else:
+            # The fused DFlash2 megakernel owns a unified per-request FP8 KV ring;
+            # allocate only a minimal placeholder XLA draft pool so runner invariants
+            # (init_attention_backends, retraction_draft_kv_pools) stay intact without
+            # reserving gigabytes of unused XLA draft KV HBM.
+            page_size = max(1, int(get_schedule().page_size))
+            # TPU hybrid-SWA pool sizing enforces an 8-page minimum (2048 tokens at
+            # page_size=256), which costs only ~2.5 MiB for 5-layer FP8 draft KV.
+            min_tokens = max(8 * page_size, 2048)
+            min_config = dataclasses.replace(
+                memory_pool_config,
+                max_total_num_tokens=min_tokens,
+                full_max_total_num_tokens=(
+                    min_tokens
+                    if memory_pool_config.full_max_total_num_tokens is not None
+                    else None
+                ),
+                swa_max_total_num_tokens=(
+                    min_tokens
+                    if memory_pool_config.swa_max_total_num_tokens is not None
+                    else None
+                ),
+                dflash_draft_follows_swa=False,
+            )
+            TpuDraftWorker.alloc_memory_pool(
+                self,
+                memory_pool_config=min_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            )
         max_reqs = int(req_to_token_pool.req_to_token.shape[0])
         self.dflash2_megakernel = DFlash2Megakernel.from_models(
             draft_model=self._dflash_model,
