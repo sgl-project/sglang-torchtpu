@@ -927,7 +927,14 @@ class MuseMegakernel(torch.nn.Module):
         )
         ex_split = (
             4
-            if (opt and rows >= _EXPERT_SPLIT_MIN_ROWS and n_units <= _ARMS5_MAX_UNITS)
+            if (
+                opt
+                and n_units <= _ARMS5_MAX_UNITS
+                and (
+                    rows >= _EXPERT_SPLIT_MIN_ROWS
+                    or (bool(cfg.qblock) and not tiled and rows >= 16)
+                )
+            )
             else 0
         )
         use_c8 = tiled or not cfg.ex_w2_stage

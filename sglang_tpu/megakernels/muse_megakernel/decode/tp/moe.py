@@ -27,6 +27,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_qblock_ffn_staged,
     _fp4_qblock_w2_tiles,
     _fp4_qblock_w13,
+    _fp4_qblock_w13_packed,
     _fp8_dot,
     _nocomp_ffn,
 )
@@ -507,7 +508,7 @@ def moe(
             c.y_send_group_end and y_block and c.split_rows and kind == "fp4"
         )
 
-        def ebody(i, carry, part=None, slot=None):
+        def ebody(i, carry, part=None, slot=None, cnt_in=None):
             n_u = n_u_box[0]
             sl = _slot_mod(i) if slot is None else slot
             if use_uniform_issue:
@@ -909,67 +910,67 @@ def moe(
             def compact_expert(nrows):
                 # one variant per row bucket: the expanded input and the scale work scale
                 # with the rows; bucket rows past the expert's count repeat its last pair
-                bd_kc = c.blockdiag_kc
-                off, cnt = rget("ex_off", i), rget("ex_cnt", i)
-                ps_ = [
-                    rget("perm", off + jnp.minimum(j, cnt - 1)) for j in range(nrows)
-                ]
-                with _scope("ex_gather"):
-                    xc = gather_x_base(ps_)
-                if q_ffn:
-                    w2_wait()
-                    yp = _pack_y(qb_ffn(xc), c)
-                else:
-                    with _scope("bd_w13"):
-                        gu = _fp4_blockdiag_dot(
-                            xc,
+                with _scope(f"ex_c{nrows}"):
+                    bd_kc = c.blockdiag_kc
+                    off = rget("ex_off", i)
+                    cnt = rget("ex_cnt", i) if cnt_in is None else cnt_in
+                    use_packed_c = (
+                        q_ffn
+                        and not c.ex_nocomp
+                        and c.xfull_packed
+                        and nrows <= 8
+                        and He % (4 * c.qblock) == 0
+                        and Il == 512
+                    )
+                    if use_packed_c:
+                        w2_wait()
+                        rs_c = [
+                            divmod_nn(rget("perm", off + jnp.minimum(j, cnt - 1)), K)[0]
+                            for j in range(nrows)
+                        ]
+
+                        def _gather_u32_c(u0, width, rs_=rs_c):
+                            return jnp.concatenate(
+                                [
+                                    S["xfull"][pl.ds(r, 1), pl.ds(u0, width)]
+                                    for r in rs_
+                                ],
+                                axis=0,
+                            )
+
+                        hs_c = _fp4_qblock_w13_packed(
+                            _gather_u32_c,
                             W13.at[sl],
                             S["w13s"].at[sl],
                             He,
-                            2 * Il,
-                            bd_kc,
-                            kperm=False,
-                            qblock=c.qblock,
-                            fp8_lhs=False,
-                            n_tile=c.bd_n_tile,
+                            Il,
+                            c.qblock,
+                            nrows,
                         )
-                        gate, up = gu[:, :Il], gu[:, Il:]
-                        h = (gate * jax.nn.sigmoid(gate) * up).astype(jnp.bfloat16)
-                    w2_wait()
-                    with _scope("bd_w2"):
-                        yc = _fp4_blockdiag_dot(
-                            h,
+                        y_tiles_c, amax_c = _fp4_qblock_w2_tiles(
+                            hs_c,
                             W2.at[sl],
                             S["w2s"].at[sl],
-                            Il,
                             He,
-                            bd_kc,
-                            kperm=False,
-                            qblock=c.qblock,
-                            fp8_lhs=False,
-                            n_tile=c.bd_n_tile,
+                            Il,
+                            c.qblock,
+                            compute_amax=bool(c.y_quant),
                         )
-                        yp = _pack_y(yc, c)
-                with _scope("ex_scatter"):
-                    # a padded row repeats the last pair's row, so its write repeats that
-                    # pair's identical write: no branch per row
-                    for j, p in enumerate(ps_):
-                        r, k = divmod_nn(p, K)
-                        S["ysend"].at[r][pl.ds(k, 1), :] = yp[j : j + 1]
-
-            def bd_chunks():
-                bd_kc = c.blockdiag_kc
-                off, cnt = rget("ex_off", i), rget("ex_cnt", i)
-
-                def bd_step(ch, carry_):
+                        yp = _pack_y_tiles(y_tiles_c, amax_c, c)
+                        with _scope("ex_scatter"):
+                            for j in range(nrows):
+                                p = rget("perm", off + jnp.minimum(j, cnt - 1))
+                                r, k = divmod_nn(p, K)
+                                S["ysend"].at[r][pl.ds(k, 1), :] = yp[j : j + 1]
+                        return
                     ps_ = [
-                        rget("perm", off + jnp.minimum(ch * 8 + j, cnt - 1))
-                        for j in range(8)
+                        rget("perm", off + jnp.minimum(j, cnt - 1))
+                        for j in range(nrows)
                     ]
                     with _scope("ex_gather"):
                         xc = gather_x_base(ps_)
                     if q_ffn:
-                        pl.when(ch == 0)(w2_wait)
+                        w2_wait()
                         yp = _pack_y(qb_ffn(xc), c)
                     else:
                         with _scope("bd_w13"):
@@ -987,7 +988,7 @@ def moe(
                             )
                             gate, up = gu[:, :Il], gu[:, Il:]
                             h = (gate * jax.nn.sigmoid(gate) * up).astype(jnp.bfloat16)
-                        pl.when(ch == 0)(w2_wait)
+                        w2_wait()
                         with _scope("bd_w2"):
                             yc = _fp4_blockdiag_dot(
                                 h,
@@ -1003,15 +1004,126 @@ def moe(
                             )
                             yp = _pack_y(yc, c)
                     with _scope("ex_scatter"):
+                        # a padded row repeats the last pair's row, so its write repeats that
+                        # pair's identical write: no branch per row
                         for j, p in enumerate(ps_):
                             r, k = divmod_nn(p, K)
                             S["ysend"].at[r][pl.ds(k, 1), :] = yp[j : j + 1]
-                    return carry_
 
-                jax.lax.fori_loop(0, (cnt + 7) // 8, bd_step, 0)
+            def bd_chunks():
+                with _scope("ex_bd"):
+                    bd_kc = c.blockdiag_kc
+                    off = rget("ex_off", i)
+                    cnt = rget("ex_cnt", i) if cnt_in is None else cnt_in
+                    use_packed_bd = (
+                        q_ffn
+                        and not c.ex_nocomp
+                        and c.xfull_packed
+                        and He % (4 * c.qblock) == 0
+                        and Il == 512
+                    )
+
+                    def bd_step(ch, carry_):
+                        if use_packed_bd:
+                            pl.when(ch == 0)(w2_wait)
+                            rs_b = [
+                                divmod_nn(
+                                    rget(
+                                        "perm", off + jnp.minimum(ch * 8 + j, cnt - 1)
+                                    ),
+                                    K,
+                                )[0]
+                                for j in range(8)
+                            ]
+
+                            def _gather_u32_b(u0, width, rs_=rs_b):
+                                return jnp.concatenate(
+                                    [
+                                        S["xfull"][pl.ds(r, 1), pl.ds(u0, width)]
+                                        for r in rs_
+                                    ],
+                                    axis=0,
+                                )
+
+                            hs_b = _fp4_qblock_w13_packed(
+                                _gather_u32_b,
+                                W13.at[sl],
+                                S["w13s"].at[sl],
+                                He,
+                                Il,
+                                c.qblock,
+                                8,
+                            )
+                            y_tiles_b, amax_b = _fp4_qblock_w2_tiles(
+                                hs_b,
+                                W2.at[sl],
+                                S["w2s"].at[sl],
+                                He,
+                                Il,
+                                c.qblock,
+                                compute_amax=bool(c.y_quant),
+                            )
+                            yp = _pack_y_tiles(y_tiles_b, amax_b, c)
+                            with _scope("ex_scatter"):
+                                for j in range(8):
+                                    p = rget(
+                                        "perm", off + jnp.minimum(ch * 8 + j, cnt - 1)
+                                    )
+                                    r, k = divmod_nn(p, K)
+                                    S["ysend"].at[r][pl.ds(k, 1), :] = yp[j : j + 1]
+                            return carry_
+                        ps_ = [
+                            rget("perm", off + jnp.minimum(ch * 8 + j, cnt - 1))
+                            for j in range(8)
+                        ]
+                        with _scope("ex_gather"):
+                            xc = gather_x_base(ps_)
+                        if q_ffn:
+                            pl.when(ch == 0)(w2_wait)
+                            yp = _pack_y(qb_ffn(xc), c)
+                        else:
+                            with _scope("bd_w13"):
+                                gu = _fp4_blockdiag_dot(
+                                    xc,
+                                    W13.at[sl],
+                                    S["w13s"].at[sl],
+                                    He,
+                                    2 * Il,
+                                    bd_kc,
+                                    kperm=False,
+                                    qblock=c.qblock,
+                                    fp8_lhs=False,
+                                    n_tile=c.bd_n_tile,
+                                )
+                                gate, up = gu[:, :Il], gu[:, Il:]
+                                h = (gate * jax.nn.sigmoid(gate) * up).astype(
+                                    jnp.bfloat16
+                                )
+                            pl.when(ch == 0)(w2_wait)
+                            with _scope("bd_w2"):
+                                yc = _fp4_blockdiag_dot(
+                                    h,
+                                    W2.at[sl],
+                                    S["w2s"].at[sl],
+                                    Il,
+                                    He,
+                                    bd_kc,
+                                    kperm=False,
+                                    qblock=c.qblock,
+                                    fp8_lhs=False,
+                                    n_tile=c.bd_n_tile,
+                                )
+                                yp = _pack_y(yc, c)
+                        with _scope("ex_scatter"):
+                            for j, p in enumerate(ps_):
+                                r, k = divmod_nn(p, K)
+                                S["ysend"].at[r][pl.ds(k, 1), :] = yp[j : j + 1]
+                        return carry_
+
+                    jax.lax.fori_loop(0, (cnt + 7) // 8, bd_step, 0)
 
             if kind == "fp4" and c.compact_rows:
-                cnt = rget("ex_cnt", i)
+                cnt = rget("ex_cnt", i) if cnt_in is None else cnt_in
                 # (upper count bound, variant) per bucket, picked by a compare tree
                 # an expert has at most one pair per row: a bucket of R rows covers all
                 buckets = compact_buckets(c)
@@ -1101,26 +1213,39 @@ def moe(
                 issue_one_direct(i + nslot, sl)
             return y_progress(i, 1, carry)
 
+        track_y_end = bool(y_block and not group_end_send)
+
         def y_progress(i, n_new, carry):
-            if y_block and not group_end_send:
-                # carry: the next owner block to send. Block nb is final once its
-                # group's last expert is done; an empty group fires with the one before
-                # (at expert 0 if no group before it has an expert).
-                def ready(nb):
-                    end = rget("blk_end", jnp.minimum(nb, c.tp - 2))
-                    return (nb < c.tp - 1) & (end <= i + n_new)
+            if track_y_end:
+                # carry: (next owner block nb, cached blk_end[nb]). Guarding the inner
+                # while_loop behind a register-only check skips the SMEM load and loop
+                # entry on the ~85% of expert iterations that do not close a block.
+                nb, next_end = carry
 
-                def send_block(nb):
-                    owner = blk_owner(nb)
-                    src_blk = bof(owner)
-                    pl.when(src_blk * Rc < n_live)(
-                        coll.block_copy(
-                            "y", S["ysend"], owner, Rc, src_blk=src_blk
-                        ).start
-                    )
-                    return nb + 1
+                def _advance():
+                    def ready(st):
+                        nb_, end_ = st
+                        return (nb_ < c.tp - 1) & (end_ <= i + n_new)
 
-                return jax.lax.while_loop(ready, send_block, carry)
+                    def send_block(st):
+                        nb_, _ = st
+                        owner = blk_owner(nb_)
+                        src_blk = bof(owner)
+                        pl.when(src_blk * Rc < n_live)(
+                            coll.block_copy(
+                                "y", S["ysend"], owner, Rc, src_blk=src_blk
+                            ).start
+                        )
+                        nxt_nb = nb_ + 1
+                        return nxt_nb, rget("blk_end", jnp.minimum(nxt_nb, c.tp - 2))
+
+                    return jax.lax.while_loop(ready, send_block, (nb, next_end))
+
+                return jax.lax.cond(
+                    (nb < c.tp - 1) & (next_end <= i + n_new),
+                    _advance,
+                    lambda: (nb, next_end),
+                )
             return carry
 
         if use_pair and not (c.qblock and pairs):
@@ -1132,7 +1257,7 @@ def moe(
         def pair_cap(part):
             return c.split_rows if part == "few" else compact_buckets(c)[-1]
 
-        def pair_body(i, carry, part, slot=None):
+        def pair_body(i, carry, part, slot=None, cnts_in=None):
             """Experts i and i + 1 in one arm; paired DMA refill runs after B.w2 once
             both slots are dead."""
             n_u = n_u_box[0]
@@ -1153,7 +1278,11 @@ def moe(
                     wait_expert(sl0)
                     wait_expert(sl1)
             offs = [rget("ex_off", i + j) for j in range(2)]
-            cnts = [rget("ex_cnt", i + j) for j in range(2)]
+            cnts = (
+                [rget("ex_cnt", i + j) for j in range(2)]
+                if cnts_in is None
+                else cnts_in
+            )
             slots = (sl0, sl1)
 
             def arm(nrows):
@@ -1182,6 +1311,65 @@ def moe(
                                 S["ysend"].at[row_][pl.ds(k_, 1), :] = yp[r_i : r_i + 1]
                         if use_uniform_issue:
                             issue_two_direct(i + nslot, sl0, sl1)
+                        return
+                    use_w13_packed = (
+                        c.xfull_packed
+                        and nrows <= 8
+                        and He % (4 * c.qblock) == 0
+                        and Il == 512
+                    )
+                    if use_w13_packed:
+                        # Interleaved A.w13 -> B.w13 -> A.w2+pack -> B.w2+pack from packed
+                        # u32 xfull strips (zero [nrows, He] live tensor) with deferred
+                        # (r, k) decode at scatter to halve live scalars across W13.
+                        hs_pair = []
+                        for j in range(2):
+                            off_j, cnt_j = offs[j], cnts[j]
+                            rs_j = [
+                                divmod_nn(
+                                    rget("perm", off_j + jnp.minimum(r, cnt_j - 1)), K
+                                )[0]
+                                for r in range(nrows)
+                            ]
+
+                            def _gather_u32(u0, width, rs_=rs_j):
+                                return jnp.concatenate(
+                                    [
+                                        S["xfull"][pl.ds(r, 1), pl.ds(u0, width)]
+                                        for r in rs_
+                                    ],
+                                    axis=0,
+                                )
+
+                            hs_pair.append(
+                                _fp4_qblock_w13_packed(
+                                    _gather_u32,
+                                    W13.at[slots[j]],
+                                    S["w13s"].at[slots[j]],
+                                    He,
+                                    Il,
+                                    c.qblock,
+                                    nrows,
+                                )
+                            )
+                        for j in range(2):
+                            y_tiles, amax_j = _fp4_qblock_w2_tiles(
+                                hs_pair[j],
+                                W2.at[slots[j]],
+                                S["w2s"].at[slots[j]],
+                                He,
+                                Il,
+                                c.qblock,
+                                compute_amax=bool(c.y_quant),
+                            )
+                            if j == 1 and use_uniform_issue:
+                                issue_two_direct(i + nslot, sl0, sl1)
+                            yp = _pack_y_tiles(y_tiles, amax_j, c)
+                            off_j, cnt_j = offs[j], cnts[j]
+                            for r_i in range(nrows):
+                                p = rget("perm", off_j + jnp.minimum(r_i, cnt_j - 1))
+                                row_, k_ = divmod_nn(p, K)
+                                S["ysend"].at[row_][pl.ds(k_, 1), :] = yp[r_i : r_i + 1]
                         return
                     rks = []
                     hs_pair = []
@@ -1300,12 +1488,13 @@ def moe(
                     if use_uniform_issue
                     else ((jnp.bitwise_and(i, 1) == 0) & (i + 1 < hi))
                 )
+                cnt0 = rget("ex_cnt", i)
                 nxt_cnt = rget("ex_cnt", jnp.minimum(i + 1, hi - 1))
-                two = two & (jnp.maximum(rget("ex_cnt", i), nxt_cnt) <= cap)
+                two = two & (jnp.maximum(cnt0, nxt_cnt) <= cap)
                 cr = jax.lax.cond(
                     two,
-                    lambda: pair_body(i, cr, part, slot=sl),
-                    lambda: ebody(i, cr, part=part, slot=sl),
+                    lambda: pair_body(i, cr, part, slot=sl, cnts_in=(cnt0, nxt_cnt)),
+                    lambda: ebody(i, cr, part=part, slot=sl, cnt_in=cnt0),
                 )
                 step = jnp.int32(1) + two.astype(jnp.int32)
                 return i + step, cr, _slot_inc(sl, step)
@@ -1316,6 +1505,9 @@ def moe(
 
         def do_loop():
             n_u = n_u_box[0]
+            init_carry = (
+                (jnp.int32(0), rget("blk_end", 0)) if track_y_end else jnp.int32(0)
+            )
             with _scope("experts"):
                 if c.split_rows and kind == "fp4":
 
@@ -1338,9 +1530,9 @@ def moe(
                         )
                         return jnp.minimum(g_ + 1, c.tp - 1)
 
-                    jax.lax.fori_loop(0, c.tp if y_block else 1, group, jnp.int32(0))
+                    jax.lax.fori_loop(0, c.tp if y_block else 1, group, init_carry)
                 else:
-                    expert_run(0, n_u, jnp.int32(0))
+                    expert_run(0, n_u, init_carry)
 
         return do_prologue, do_loop
 
