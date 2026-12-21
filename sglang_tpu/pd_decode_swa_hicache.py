@@ -106,6 +106,13 @@ _window_host_caches: weakref.WeakSet[UnifiedRadixCache] = weakref.WeakSet()
 # The subset whose host pools store opaque pages formatted for a paired PP
 # prefill stage rather than this Decode rank's own TP-sharded HBM layout.
 _opaque_peer_host_caches: weakref.WeakSet[UnifiedRadixCache] = weakref.WeakSet()
+# Decoupled opaque PP-peer backing-store host trees, keyed by Decode's primary
+# HBM-only radix cache. Keeping the two trees separate lets Decode reuse its
+# own TP-sharded HBM prefix cache (decode_prefix_len > 0) without ever mixing
+# opaque PP-stage host pages into Decode's L1/L2 write-through/eviction invariants.
+_opaque_offload_backing_caches: weakref.WeakKeyDictionary[
+    UnifiedRadixCache, UnifiedRadixCache
+] = weakref.WeakKeyDictionary()
 # Set only while the prefix offer restores a window (swa_window_restore()). The
 # SWA load-back and the strict match run only then: a request's own restore
 # anchors at its window start, usually an SWA tombstone, which LOAD_BACK asserts on.
@@ -152,6 +159,24 @@ def uses_opaque_peer_host_cache(tree_cache: Any) -> bool:
     """Whether ``tree_cache`` holds opaque PP-peer host pages (never H2D-loaded
     into Decode's own TP-sharded HBM, only pushed by and recalled to Prefill)."""
     return tree_cache in _opaque_peer_host_caches
+
+
+def opaque_offload_cache_of(tree_cache: Any) -> Any:
+    """Return the dedicated host-only opaque PP-peer offload tree paired with
+    Decode's primary HBM radix cache, or ``tree_cache`` itself when single-tree."""
+    try:
+        return _opaque_offload_backing_caches.get(tree_cache, tree_cache)
+    except TypeError:
+        return tree_cache
+
+
+def has_separate_opaque_offload_cache(tree_cache: Any) -> bool:
+    """Whether ``tree_cache`` is Decode's HBM-only radix cache paired with a
+    separate opaque PP-peer host backing store."""
+    try:
+        return tree_cache in _opaque_offload_backing_caches
+    except TypeError:
+        return False
 
 
 def _uses_opaque_peer_offload() -> bool:
@@ -389,6 +414,7 @@ def _build_kv_cache(
 def _create_tree_cache(upstream: Callable, ctx: TreeCacheBuildContext):
     """Wraps ``create_tree_cache``: turn HiCache back on for a full-only build,
     draft KV included, and register raiden PD decode caches for the restore hold."""
+    global _is_building_full_only_host_cache
     if not _is_building_full_only_host_cache:
         cache = upstream(ctx)
         _gate_decode_restores(cache)
@@ -411,6 +437,51 @@ def _create_tree_cache(upstream: Callable, ctx: TreeCacheBuildContext):
     # build_kv_cache skips auto-sizing and draft registration with the flag
     # off. Sizing against the full + SWA device bytes leaves the full-only
     # host pool within budget.
+    if _uses_opaque_peer_offload():
+        # Decouple Decode's own TP-sharded HBM prefix cache (main_cache, pure
+        # HBM with enable_hierarchical_cache=False) from Prefill's opaque
+        # PP-stage DRAM backing store (offload_cache, host-only HiCache tree).
+        # This preserves Decode HBM prefix reuse (decode_prefix_len > 0) while
+        # keeping opaque PP-stage pages isolated from L1/L2 eviction and D2H
+        # backup invariants.
+        _is_building_full_only_host_cache = False
+        try:
+            main_cache = upstream(
+                dataclasses.replace(ctx, enable_hierarchical_cache=False)
+            )
+        finally:
+            _is_building_full_only_host_cache = True
+        if not isinstance(main_cache, UnifiedRadixCache):
+            raise ValueError(
+                "Opaque PP decode DRAM offload needs UnifiedRadixCache for "
+                f"Decode HBM prefix caching, got {type(main_cache).__name__}."
+            )
+        offload_params = (
+            dataclasses.replace(
+                ctx.params,
+                enable_metrics=False,
+                enable_kv_cache_events=False,
+            )
+            if ctx.params is not None
+            else None
+        )
+        offload_ctx = dataclasses.replace(
+            ctx, params=offload_params, enable_hierarchical_cache=True
+        )
+        with auto_size_hicache(ctx.params, draft_plan, enabled=True):
+            offload_cache = upstream(offload_ctx)
+            if not uses_opaque_peer_host_cache(offload_cache):
+                raise ValueError(
+                    "Opaque PP decode DRAM offload failed to build an opaque "
+                    f"PP-peer host stack, got {type(offload_cache).__name__}."
+                )
+        _opaque_peer_host_caches.add(main_cache)
+        _opaque_offload_backing_caches[main_cache] = offload_cache
+        logger.info(
+            "Opaque PP decode DRAM offload: decoupled Decode HBM radix cache "
+            "(device-only) from opaque PP-peer host backing store."
+        )
+        return main_cache
     with auto_size_hicache(ctx.params, draft_plan, enabled=True):
         cache = upstream(dataclasses.replace(ctx, enable_hierarchical_cache=True))
         if not uses_full_only_host_cache(cache):
@@ -1119,7 +1190,11 @@ def _match_prefix_and_lock(
     upstream: Callable, queue: DecodePreallocQueue, req: Any
 ) -> DecodePrefixMatch:
     """Wraps ``_match_prefix_and_lock``: match only up to the SWA window start,
-    or return an empty match when the host cache holds opaque PP-peer bytes."""
+    delegate pure-HBM decoupled opaque caches to upstream's HBM SWA matcher,
+    or return an empty match when a single-tree host cache holds opaque PP-peer
+    bytes."""
+    if has_separate_opaque_offload_cache(queue.tree_cache):
+        return upstream(queue, req)
     if uses_opaque_peer_host_cache(queue.tree_cache):
         # Opaque PP-peer host pools store another pipeline stage's bytes; never
         # match or H2D-restore them into Decode's own TP-sharded HBM.
@@ -1363,6 +1438,16 @@ def _process_hicache_local_restores(
 # ---------------------------------------------------------------------------
 
 
+def _check_hicache_events(upstream: Callable, cache: UnifiedRadixCache) -> None:
+    """Wraps ``UnifiedRadixCache.check_hicache_events``: no-op on Decode's
+    pure-HBM primary cache when paired with a decoupled opaque PP-peer host
+    backing store (which performs no D2H/H2D DMA and is driven by the offload
+    extension)."""
+    if has_separate_opaque_offload_cache(cache):
+        return None
+    return upstream(cache)
+
+
 def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
     """The upstream functions this module wraps, as (owner, name, wrapper).
 
@@ -1412,6 +1497,9 @@ def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
         ),
         # Record the device pages each restore fills, for the hold above.
         (TpuDMAHybridCacheController, "load", _controller_load),
+        # Decode's pure-HBM primary cache paired with a decoupled opaque host
+        # backing store has no local HiCache DMA controller to poll.
+        (UnifiedRadixCache, "check_hicache_events", _check_hicache_events),
     )
 
 

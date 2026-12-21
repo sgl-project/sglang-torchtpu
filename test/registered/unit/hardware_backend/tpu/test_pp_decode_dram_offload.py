@@ -957,6 +957,75 @@ class TestOpaquePPDecodeAndDFlashExposure(CustomTestCase):
         finally:
             pd_decode_swa_hicache._opaque_peer_host_caches.discard(cache)
 
+    def test_decoupled_opaque_decode_caches_preserve_hbm_prefix_and_host_offload(
+        self,
+    ) -> None:
+        """Decoupled opaque PP Decode routes HBM matching/inserts to main_cache
+        and offload extension / reset / check_hicache_events to offload_cache."""
+
+        class _FakeCache:
+            def __init__(self, controller=None):
+                self.cache_controller = controller
+
+        ext = SimpleNamespace(
+            landing=Mock(),
+            source=Mock(),
+        )
+        offload_ctrl = Mock(
+            spec=pd_decode_swa_hicache.TpuDMAHybridCacheController,
+            decode_dram_extension=ext,
+        )
+        main_cache = _FakeCache(controller=None)
+        offload_cache = _FakeCache(controller=offload_ctrl)
+
+        pd_decode_swa_hicache._opaque_peer_host_caches.add(main_cache)
+        pd_decode_swa_hicache._opaque_peer_host_caches.add(offload_cache)
+        pd_decode_swa_hicache._opaque_offload_backing_caches[main_cache] = offload_cache
+        try:
+            self.assertTrue(
+                pd_decode_swa_hicache.has_separate_opaque_offload_cache(main_cache)
+            )
+            self.assertIs(
+                pd_decode_swa_hicache.opaque_offload_cache_of(main_cache),
+                offload_cache,
+            )
+            self.assertIs(dram_offload_hooks._extension(main_cache), ext)
+
+            # _decode_add does NOT suppress HBM radix cache inserts for decoupled caches.
+            req = SimpleNamespace(skip_radix_cache_insert=False)
+            queue_obj = SimpleNamespace(tree_cache=main_cache)
+            upstream_add = Mock(return_value="added")
+            self.assertEqual(
+                dram_offload_hooks._decode_add(upstream_add, queue_obj, req), "added"
+            )
+            self.assertFalse(req.skip_radix_cache_insert)
+
+            # _match_prefix_and_lock delegates directly to upstream HBM SWA matcher.
+            upstream_match = Mock(return_value="hbm_match")
+            self.assertEqual(
+                pd_decode_swa_hicache._match_prefix_and_lock(
+                    upstream_match, queue_obj, req
+                ),
+                "hbm_match",
+            )
+            upstream_match.assert_called_once_with(queue_obj, req)
+
+            # _check_hicache_events is a no-op on main_cache (no local HiCache DMA).
+            upstream_check = Mock()
+            pd_decode_swa_hicache._check_hicache_events(upstream_check, main_cache)
+            upstream_check.assert_not_called()
+
+            # _reset_cache releases extension and resets BOTH offload_cache and main_cache.
+            reset_calls = []
+            dram_offload_hooks._reset_cache(lambda c: reset_calls.append(c), main_cache)
+            ext.landing.release_all.assert_called_once()
+            ext.source.release_all.assert_called_once()
+            self.assertEqual(reset_calls, [offload_cache, main_cache])
+        finally:
+            pd_decode_swa_hicache._opaque_offload_backing_caches.pop(main_cache, None)
+            pd_decode_swa_hicache._opaque_peer_host_caches.discard(main_cache)
+            pd_decode_swa_hicache._opaque_peer_host_caches.discard(offload_cache)
+
     @parameterized.expand(
         [
             ("decode_offload_on_exposes_sidecar", "decode", True, True),
