@@ -31,6 +31,26 @@ from sglang_tpu.megakernels.muse_megakernel.common.plan import PAIR_WO_SEQ
 _FP8_MAX = 448.0
 
 
+def pair_wo_col(me, ni: int):
+    """Target column-block rank for step ``ni`` of ``PAIR_WO_SEQ`` on 2x2x1 TP8.
+
+    Chip order: diagonal (``chip ^ 3``) at ``s=0``, 1-hop X/Y with opposite link
+    parity per core at ``s=1..2``, own chip last at ``s=3``.
+    """
+    s, is_partner = PAIR_WO_SEQ[ni]
+    tcore = (1 - (me % 2)) if is_partner else (me % 2)
+    if s == 0:
+        dm = 3
+    elif s == 3:
+        dm = 0
+    elif s == 1:
+        dm = jnp.where(tcore == 0, 2, 1)
+    else:
+        dm = jnp.where(tcore == 0, 1, 2)
+    tc = jnp.bitwise_xor(me // 2, dm)
+    return 2 * tc + tcore
+
+
 class Topo:
     """Rank arithmetic of tp 8 as 4 chips x 2 cores."""
 
@@ -630,6 +650,11 @@ class Coll:
 
     def reduce_scatter_cols(self, kind, src_ref, width):
         """``src_ref [R, tp*width]`` f32: device m receives everyone's columns ``[m*width, ...)``."""
+        if self.pair_o_rs and kind == "o_rs":
+            send, finish = self.reduce_scatter_cols_streamed(kind, src_ref, width)
+            for ni in range(len(PAIR_WO_SEQ)):
+                send(pair_wo_col(self.me, ni))
+            return finish()
         pad = self.pads[kind]
 
         def local():
