@@ -48,10 +48,19 @@ PREFILL_CONFIG["server_args"].update(
     chunked_prefill_size=CHUNK,
     max_prefill_tokens=CHUNK,
     tpu_compile_tokens=sorted({1024, 2048, 4096, CHUNK}),
-    # in-flight chunks feeding the 8-stage pipeline: server.py's 8 leaves it bubble-bound
+    # in-flight chunks feeding the 8-stage pipeline (about 9 iterations deep);
+    # transferring requests wait outside this cap in the extra slots below
     max_running_requests=int(
-        os.environ.get("PREFILL_MAX_RUNNING", "32" if CHUNK >= 8192 else "64")
+        os.environ.get("PREFILL_MAX_RUNNING", "10" if CHUNK >= 8192 else "64")
     ),
+)
+# A request keeps its row from its result point to the release, about one more
+# pipeline pass: twice the cap covers it.
+PREFILL_CONFIG["server_args"]["disaggregation_prefill_extra_slots"] = int(
+    os.environ.get(
+        "PREFILL_EXTRA_SLOTS",
+        2 * PREFILL_CONFIG["server_args"]["max_running_requests"],
+    )
 )
 PREFILL_CONFIG["runtime_env"].update(_COMMON_ENVS)
 

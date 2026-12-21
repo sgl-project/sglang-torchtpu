@@ -21,20 +21,23 @@ logger = logging.getLogger(__name__)
 
 
 def pp_prefill_transfer_rows() -> int:
-    """Request rows a PP disaggregated prefill adds per worker on top of
-    max_running_requests: a request past its result keeps its row until the
-    release but leaves the cap (Scheduler.get_num_allocatable_reqs). The last
-    stage reaches the result point about a pipeline pass later, so up to that
-    many admissions wait in the reserve: 2x the cap."""
-    requested = get_schedule().max_running_requests
+    """--disaggregation-prefill-extra-slots for a PP disaggregated prefill: rows
+    past max_running_requests where a request past its result keeps its row
+    while its KV transfers, outside the cap (Scheduler.get_num_allocatable_reqs).
+    0 for any other launch."""
+    disagg = get_disagg()
     if (
-        requested is None
-        or get_disagg().disaggregation_mode != "prefill"
-        or get_disagg().enable_pd_role_switch
+        disagg.disaggregation_mode != "prefill"
+        or disagg.enable_pd_role_switch
         or get_parallel().pp_size == 1
     ):
         return 0
-    return 2 * max(1, requested // get_parallel().attn_dp_size)
+    if disagg.disaggregation_prefill_extra_slots < 0:
+        raise ValueError(
+            "--disaggregation-prefill-extra-slots must be >= 0, got "
+            f"{disagg.disaggregation_prefill_extra_slots}"
+        )
+    return disagg.disaggregation_prefill_extra_slots
 
 
 def get_mamba_tracking_slots(

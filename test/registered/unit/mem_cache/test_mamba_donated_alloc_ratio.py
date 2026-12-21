@@ -716,6 +716,40 @@ class TestExtraMambaCacheSizing(CustomTestCase):
         self.assertEqual(self._size(0, draft_tokens=2), (3, 88 << 20))
         self.assertEqual(self._size(4 << 20, draft_tokens=2), (2, 80 << 20))
 
+    def _size_on_any_platform(self, **kwargs):
+        """_size with the platform's mamba pool priced from mamba_cache_per_req."""
+        from sglang.srt.mem_cache import kv_cache_configurator
+
+        pool_cls = SimpleNamespace(
+            cache_bytes_per_request=lambda params: params.mamba_cache_per_req
+        )
+        with patch.object(
+            kv_cache_configurator.current_platform,
+            "get_mamba_pool_cls",
+            return_value=pool_cls,
+        ):
+            return self._size(0, **kwargs)
+
+    def test_pp_prefill_extra_slots_refuse_hybrid_models(self):
+        """State slots, spec scratch and replay rings size for running requests
+        only, so a hybrid model refuses extra slots; 0 keeps the base size."""
+        from sglang.srt.runtime_context import get_parallel
+
+        fixed = dict(
+            disable_radix_cache=True,
+            max_running_requests=8,
+            disaggregation_mode="prefill",
+        )
+        with get_parallel().override(pp_size=2):
+            with self.assertRaisesRegex(ValueError, "hybrid"):
+                self._size_on_any_platform(
+                    disaggregation_prefill_extra_slots=4, **fixed
+                )
+            slots, _ = self._size_on_any_platform(
+                disaggregation_prefill_extra_slots=0, **fixed
+            )
+        self.assertEqual(slots, 8)
+
     def test_pd_prefill_does_not_reserve_speculative_scratch(self):
         """A PD prefill server's hybrid req pool never allocates the per-draft-token
         verify snapshots, so none of the three capacity branches may charge them."""

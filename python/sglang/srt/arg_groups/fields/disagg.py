@@ -120,6 +120,10 @@ class Disagg(msgspec.Struct):
         Optional[int],
         "Number of extra decode req_to_token slots pre-allocated for in-transfer requests (PD mode). If unset, defaults to 0 (or 2x the per-worker running batch for small batches).",
     ] = None
+    disaggregation_prefill_extra_slots: A[
+        int,
+        "Extra prefill req_to_token slots per worker for requests whose KV is still transferring (PP disaggregated prefill). Those requests leave the --max-running-requests cap at their result point and wait in these slots for the release. 0 (default) keeps every transferring request inside the cap.",
+    ] = 0
     disaggregation_decode_polling_interval: A[
         int,
         "The interval to poll requests in decode server. Can be set to >1 to reduce the overhead of this.",
