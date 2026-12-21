@@ -16,6 +16,9 @@ from sglang_tpu.disaggregation import (
     TPU_DISAGG_TRANSFER_BACKEND,
     is_tpu_sync_transfer_backend,
 )
+from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
+    decode_dram_offload_peer_pp_size,
+)
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.tpu_dma_hicache import (
     TPU_HICACHE_IO_BACKEND,
@@ -76,6 +79,58 @@ def _missing_tpu_sync_host_api() -> List[str]:
         )
         if parameter not in parameters
     ]
+
+
+def _spec_allowed_on_raiden(
+    *, scheduler: Any, tree_cache: Any, hybrid_swa: bool
+) -> bool:
+    """Whether speculative decoding is supported over Raiden DRAM offload.
+
+    Supported when either:
+    - No draft sidecar exists on this rank (e.g. non-last PP stages), or
+    - An all-SWA windowed draft sidecar (``PoolName.DRAFT_SWA`` sharing SWA page
+      ids, with no full-attention ``PoolName.DRAFT`` sidecar) is used on a
+      hybrid sliding-window model (such as Muse Spark DFlash2).
+    """
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+    from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
+
+    spec_algo = scheduler.spec_algorithm
+    if spec_algo.is_none():
+        return True
+    supports_swa = getattr(spec_algo, "supports_pd_decode_swa_hicache", None)
+    if not (callable(supports_swa) and supports_swa()):
+        return False
+    draft_worker = getattr(scheduler, "draft_worker", None)
+    if draft_worker is None:
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+            pp_size = int(parallel.pp_size)
+            pp_rank = int(parallel.pp_rank)
+        except Exception:  # noqa: BLE001 - unit tests without runtime context
+            pp_size = int(getattr(scheduler, "pp_size", 1) or 1)
+            pp_rank = int(getattr(scheduler, "pp_rank", 0) or 0)
+        return pp_size > 1 and pp_rank != pp_size - 1
+    mode = draft_worker.hicache_draft_plan.mode
+    if mode == HiCacheDraftMode.NONE:
+        return True
+    if mode != HiCacheDraftMode.SIDECAR or not hybrid_swa:
+        return False
+    host_group = getattr(tree_cache, "host_pool_group", None)
+    if host_group is not None:
+        entry_map = getattr(host_group, "entry_map", None)
+        if entry_map is not None:
+            has_full_draft = PoolName.DRAFT in entry_map
+        else:
+            try:
+                has_full_draft = host_group.get_pool(PoolName.DRAFT) is not None
+            except KeyError:
+                has_full_draft = False
+        if has_full_draft:
+            return False
+    return True
 
 
 def _problems(*, role: str, scheduler: Any) -> List[str]:
@@ -166,16 +221,55 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
             "the Python unified radix tree is required (the Rust tree core is not supported)",
         ),
         (
-            server_args.pp_size == 1,
-            f"pipeline parallelism is not supported (--pp-size {server_args.pp_size})",
+            role == "prefill" or server_args.pp_size == 1,
+            f"pipeline parallelism is not supported on decode (--pp-size {server_args.pp_size})",
         ),
         (
-            # A decode opts in to consume from a pipeline prefill with the env.
+            # Opaque PP decode backing stores (pd_decode_swa_hicache.py) are
+            # currently implemented for hybrid SWA models only; reject
+            # non-hybrid PP offload so TP-sharded decode host pools cannot be
+            # paired with PP-stage prefill host pools.
+            not (
+                (role == "prefill" and int(getattr(server_args, "pp_size", 1) or 1) > 1)
+                or (role == "decode" and decode_dram_offload_peer_pp_size() > 1)
+            )
+            or bool(getattr(model_config, "is_hybrid_swa", False)),
+            "PP decode DRAM offload currently requires a hybrid SWA model "
+            "(is_hybrid_swa=True)",
+        ),
+        (
+            # Pipeline decode pairs each attention-TP rank 1-to-1 with a
+            # prefill (pp_rank, attn_tp_rank) worker, so decode needs
+            # peer_pp_size > 1 (opaque PP backing store) dividing tp_size evenly.
             not check_raiden
             or role != "decode"
-            or not tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get(),
-            "the Raiden pipeline transfer is not supported "
-            f"({tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name} is set)",
+            or not tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+            or (
+                decode_dram_offload_peer_pp_size() > 1
+                and int(getattr(server_args, "tp_size", 1) or 1)
+                >= decode_dram_offload_peer_pp_size()
+                and int(getattr(server_args, "tp_size", 1) or 1)
+                % decode_dram_offload_peer_pp_size()
+                == 0
+            ),
+            f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}=1 on decode "
+            f"requires peer_pp_size > 1 dividing --tp-size "
+            f"({getattr(server_args, 'tp_size', 1)}) evenly "
+            f"(got peer_pp_size={decode_dram_offload_peer_pp_size()})",
+        ),
+        (
+            # Opaque PP-peer host pools store another pipeline stage's bytes
+            # and cannot stage Decode's own TP-sharded KV via host receive.
+            role != "decode"
+            or decode_dram_offload_peer_pp_size() <= 1
+            or float(
+                getattr(
+                    get_disagg(), "disaggregation_decode_host_receive_threshold", 1.0
+                )
+            )
+            >= 1.0,
+            "opaque PP decode DRAM offload requires "
+            "--disaggregation-decode-host-receive-threshold >= 1.0",
         ),
         (
             server_args.dp_size == 1 and server_args.attn_dp_size == 1,
@@ -188,6 +282,14 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
         (
             scheduler.spec_algorithm.is_none()
             or (
+                check_raiden
+                and _spec_allowed_on_raiden(
+                    scheduler=scheduler,
+                    tree_cache=tree_cache,
+                    hybrid_swa=hybrid_swa,
+                )
+            )
+            or (
                 not check_raiden
                 and supports_host_speculation(
                     backend, memory.hicache_io_backend, scheduler.spec_algorithm.name
@@ -197,7 +299,7 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
                 and scheduler.draft_worker.hicache_draft_plan.mode
                 == HiCacheDraftMode.NONE
             ),
-            "speculative decoding is not supported"
+            "speculative decoding requires an all-SWA draft sidecar or no draft sidecar"
             if check_raiden
             else "speculative decoding requires supported shared target KV without draft sidecars",
         ),
