@@ -418,7 +418,7 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
                 # odd-start pairs on the row-tiled program only (b16)
                 self.assertEqual(cfg.ex_pair_odd, bool(cfg.row_tile))
                 self.assertFalse(cfg.ex_nocomp)
-                self.assertTrue(cfg.attn_fp8_qk)
+                self.assertFalse(cfg.attn_fp8_qk)
                 self.assertTrue(cfg.attn_tail)
                 self.assertEqual(cfg.tiled_pair_y, 0)
 
@@ -560,7 +560,7 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
             ):
                 with self.subTest(q=q, n_req=n_req):
                     cfg = _q4_config(q=q, n_req=n_req)
-                    self.assertTrue(cfg.attn_fp8_qk)
+                    self.assertFalse(cfg.attn_fp8_qk)
                     self.assertTrue(cfg.attn_tail)
                     self.assertEqual(_attn_p_buffers(cfg), 1)
                     self.assertEqual(_can_w2_attn_scratch(cfg), q == 8)
