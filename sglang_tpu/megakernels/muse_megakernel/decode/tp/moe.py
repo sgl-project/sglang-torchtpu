@@ -184,11 +184,10 @@ def moe(
     chip_perm = untiled_y_chip_perm(c)
     bof = functools.partial(y_block_of_rank, chip_perm=chip_perm)
     rob = functools.partial(y_rank_of_block, chip_perm=chip_perm)
-    # Allow wunpool (2 tiles) and the next layer's first 2 wqkvg tiles to prefetch during
-    # pool_router_fold + routing while HBM is idle before expert DMAs; hold only later
-    # refills until after u_ag's remote copies are started so local HBM DMAs neither
-    # compete with expert slabs nor head-of-line block u_ag in the DMA queue.
-    ws.hold = ws.T + 2
+    # Hold wunpool + next-layer wqkvg refills until after u_ag / y_rs starts so local
+    # HBM DMAs neither head-of-line block pool_ag nor contend with expert cold-start
+    # DMAs in by_kind(0); u_ag + combine easily hide wunpool[0..1] (1.09 us) + wqkvg.
+    ws.hold = ws.ranges["wunpool"][0]
     pool_slot = me if coll.pair_ag >= 1 else tp_rank
     o_finish = None
     if pool_router is not None:
