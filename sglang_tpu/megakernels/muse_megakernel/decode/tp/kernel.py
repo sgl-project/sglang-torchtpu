@@ -59,6 +59,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.megakernels.muse_megakernel.common.coll import (
     Coll,
+    pair_wo_col,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.config import (
     MKConfig,
@@ -92,7 +93,6 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     PAIR_WO_OWN_NI,
-    PAIR_WO_SEQ,
     _fold_g,
     dense_tiles,
     expert_units,
@@ -563,7 +563,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         coll.defer_o_rs_send = bool(not c.row_tile and o_rs_streamed)
         untiled_pair_o_rs = bool(
             not c.row_tile
-            and o_rs_streamed
+            and not few
             and c.pair_o_rs
             and c.tp == 8
             and S.get("pair_ssems") is not None
@@ -591,26 +591,10 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             )
         )
         wo_col_rot = None
-        if pipe_pair_o_rs or untiled_pair_o_rs:
+        if pipe_pair_o_rs or (untiled_pair_o_rs and o_rs_streamed):
             # Visit wo columns in PAIR_WO_SEQ order so each D2D o_pair_cp(s) flies
             # across multiple wo tiles before its matching own tile waits on it.
-            # Chip order: diagonal (chip^3) at s=0, then 1-hop X/Y with opposite
-            # link parity per core at s=1..2, own chip last at s=3.
-            def _pair_wo_col(ni):
-                s, is_partner = PAIR_WO_SEQ[ni]
-                tcore = (1 - (me % 2)) if is_partner else (me % 2)
-                if s == 0:
-                    dm = 3
-                elif s == 3:
-                    dm = 0
-                elif s == 1:
-                    dm = jnp.where(tcore == 0, 2, 1)
-                else:
-                    dm = jnp.where(tcore == 0, 1, 2)
-                tc = jnp.bitwise_xor(me // 2, dm)
-                return 2 * tc + tcore
-
-            wo_col_rot = {"wo": _pair_wo_col}
+            wo_col_rot = {"wo": lambda ni: pair_wo_col(me, ni)}
         elif o_rot:
             if coll.order == "xor" and c.tp == 8:
                 # Farthest-hop-first with opposite X/Y link parity per core, own last.
