@@ -258,10 +258,78 @@ class TestZmqRoundTrip(CustomTestCase):
         ipc_path = addr[len("ipc://") :]
         reader = ZmqShmLoadSnapshotReader(addr, shm_path, dp_size=1)
         self.assertTrue(os.path.exists(ipc_path))
+        self.assertTrue(reader._thread.is_alive())
         reader.close()
+        self.assertFalse(reader._thread.is_alive())
         self.assertFalse(os.path.exists(ipc_path))
         if os.path.exists(shm_path):
             os.unlink(shm_path)
+
+    def test_idle_owner_still_populates_shm(self):
+        """Snapshots reach SHM even when the ZMQ owner never calls read()."""
+        shm_path = _temp_path()
+        addr = _ipc_addr()
+        owner = ZmqShmLoadSnapshotReader(addr, shm_path, dp_size=2)
+        shm_only = ShmLoadSnapshotReader(shm_path, dp_size=2)
+        writer = ZmqLoadSnapshotWriter(addr, dp_size=2, dp_rank=0)
+        try:
+            _warmup_zmq([writer], shm_only)
+
+            writer.write(LoadSnapshot(dp_rank=0, token_usage=0.0, timestamp=42.0))
+
+            load = _read_until(
+                lambda: shm_only.read(0),
+                lambda snap: snap is not None and snap.timestamp == 42.0,
+            )
+            self.assertEqual(load.token_usage, 0.0)
+        finally:
+            writer.close()
+            shm_only.close()
+            owner.close()
+            if os.path.exists(shm_path):
+                os.unlink(shm_path)
+
+    def test_multi_rank_back_to_back_no_drop(self):
+        """Back-to-back pushes from multiple ranks do not overwrite each other on PULL."""
+        shm_path = _temp_path()
+        addr = _ipc_addr()
+        dp_size = 4
+        owner = ZmqShmLoadSnapshotReader(addr, shm_path, dp_size)
+        shm_only = ShmLoadSnapshotReader(shm_path, dp_size)
+        writers = [
+            ZmqLoadSnapshotWriter(addr, dp_size, dp_rank=r) for r in range(dp_size)
+        ]
+        try:
+            _warmup_zmq(writers, shm_only)
+
+            for round_idx in range(1, 6):
+                ts = float(round_idx * 10)
+                for rank, w in enumerate(writers):
+                    w.write(
+                        LoadSnapshot(
+                            dp_rank=rank,
+                            num_running_reqs=round_idx * 10 + rank,
+                            timestamp=ts,
+                        )
+                    )
+                loads = _read_until(
+                    lambda: shm_only.read_all(),
+                    lambda snaps: (
+                        len(snaps) == dp_size
+                        and all(snap.timestamp == ts for snap in snaps)
+                    ),
+                )
+                for load in loads:
+                    self.assertEqual(
+                        load.num_running_reqs, round_idx * 10 + load.dp_rank
+                    )
+        finally:
+            for w in writers:
+                w.close()
+            shm_only.close()
+            owner.close()
+            if os.path.exists(shm_path):
+                os.unlink(shm_path)
 
 
 class TestFactoryFunctions(CustomTestCase):
