@@ -58,7 +58,6 @@ from sglang_tpu.megakernels.muse_megakernel.common.moe_mode import (
     MoeMode,
     resolve_moe_mode,
 )
-from sglang_tpu.megakernels.muse_megakernel.common.packing import coll_fp8_mode
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     compact_buckets,
     expert_units,
@@ -1013,7 +1012,7 @@ class MuseMegakernel(torch.nn.Module):
             and tiled
             and kv_sal_fp8
             and q in (4, 8)
-            and rows <= 128
+            and rows <= 256
         ):
             cfg = msgspec.structs.replace(cfg, bf16_collectives=True)
         if cfg.tiled_fold and tiled:
@@ -1122,11 +1121,7 @@ class MuseMegakernel(torch.nn.Module):
                         )
                         if dev_int(
                             tpu_envs.SGLANG_TPU_MUSE_MK_DEV_RING4,
-                            int(
-                                self.moe_mode != "ep"
-                                and coll_fp8_mode(cfg) >= 2
-                                and rows >= 256
-                            ),
+                            int(self.moe_mode != "ep" and rows >= 256),
                         ):
                             plans.append(
                                 (
@@ -1348,11 +1343,7 @@ class MuseMegakernel(torch.nn.Module):
                 allow_nd = bool(
                     dev_int(
                         tpu_envs.SGLANG_TPU_MUSE_MK_DEV_RING4,
-                        int(
-                            self.moe_mode != "ep"
-                            and coll_fp8_mode(cfg) >= 2
-                            and rows >= 256
-                        ),
+                        int(self.moe_mode != "ep" and rows >= 256),
                     )
                     and cap == 4
                     and budget == _Q4_TILED_VY2_D5_RING4_VMEM_BUDGET

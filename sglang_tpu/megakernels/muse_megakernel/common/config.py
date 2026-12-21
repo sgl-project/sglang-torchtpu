@@ -277,6 +277,15 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     dense_skip: tuple = ()
 
     @property
+    def fold_row_chunk(self) -> int:
+        """Rows per resident weight tile pass; zero keeps all rows together."""
+        if self.rows < 256:
+            return 0
+        # BF16 communication pads leave less room for live fold accumulators.
+        # At 256 rows, 64-row passes keep four ring slots under 63 MiB on TPU7x.
+        return 64 if self.bf16_collectives else 128
+
+    @property
     def g(self):
         return self.q_heads // self.kv_heads
 

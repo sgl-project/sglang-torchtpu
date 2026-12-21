@@ -2361,7 +2361,17 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                             fv_row = S["fold_v"][0:1, cols]
                         blk = (yv * fv_row).astype(bf16)
                     chunk_sums.append(ss_k)
-                    if len(chunk_sums) == c.tp:
+                    if R >= 256 and c.tp == 8 and not pair_fold_g1:
+                        # Stage the left subtree in fold_stage so each row chunk
+                        # needs only four live leaves (32 KiB each for 64 rows).
+                        # XOR traversal makes these the two sibling halves.
+                        if len(chunk_sums) == 4:
+                            ss_buf[r_sl, :] = _fold_square_sum(chunk_sums)
+                        elif len(chunk_sums) == 8:
+                            ss_buf[r_sl, :] = ss_buf[r_sl, :] + _fold_square_sum(
+                                chunk_sums[4:]
+                            )
+                    elif len(chunk_sums) == c.tp:
                         ss_buf[r_sl, :] = _fold_square_sum(chunk_sums, pair_fold_g1)
                 else:
                     pblk = S[pad][k] if rs is None else S[pad][k, rs]
