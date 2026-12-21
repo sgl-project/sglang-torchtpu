@@ -49,6 +49,7 @@ from sglang_tpu.allocator_tpu import (
 from sglang_tpu.kv_free_fence import (
     KVFreeFence,
     deferred_dma_read,
+    get_kv_free_fence,
     install_kv_free_fence,
 )
 
@@ -300,6 +301,31 @@ class TestKVFreeFence(CustomTestCase):
         )
         with self.assertRaises(ValueError):
             _install(generic, synchronize_device=lambda: None)
+
+    def test_get_kv_free_fence_returns_concrete_fence_or_rejects_foreign(self):
+        from contextlib import nullcontext
+
+        class _ForeignFence:
+            def forward_write_target(self):
+                return nullcontext()
+
+            def freeing_values_written_before(self, write_horizon):
+                return nullcontext()
+
+        allocator = TpuPagedTokenToKVPoolAllocator(
+            size=4 * PAGE,
+            page_size=PAGE,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        self.assertIsNone(get_kv_free_fence(allocator))
+        fence = _install(allocator, synchronize_device=lambda: None)
+        self.assertIs(get_kv_free_fence(allocator), fence)
+        allocator.kv_free_fence = _ForeignFence()
+        with self.assertRaises(TypeError):
+            get_kv_free_fence(allocator)
 
     def test_install_allows_only_spec_algorithms_whose_result_copy_follows_kv(self):
         """copy_done covers a KV write only if a copied tensor is computed after
@@ -795,6 +821,7 @@ class TestPPLoopWiring(CustomTestCase):
             return_value=(None, None, Mock())
         )
         scheduler._pp_pd_send_control = Mock(return_value=None)
+        scheduler._pp_pd_consensus_turn = Mock(return_value=False)
         scheduler._pp_pd_get_bootstrapped_ids = Mock(return_value=None)
         scheduler._pp_pd_get_prefill_transferred_ids = Mock(return_value={})
         scheduler.ingest_requests = Mock(return_value=[])
@@ -817,7 +844,6 @@ class TestPPLoopWiring(CustomTestCase):
             "increment_scheduler_iterations",
         ):
             setattr(scheduler, name, Mock())
-        scheduler.process_disagg_prefill_transfer_queue.return_value = []
 
         with get_parallel().override(
             pp_size=2, pp_async_batch_depth=0, attn_tp_size=1, attn_cp_size=1
@@ -965,15 +991,15 @@ class TestPPFenceGate(CustomTestCase):
 
 
 class TestTpuImportOrder(CustomTestCase):
-    def test_swa_allocator_imports_first_on_tpu(self):
-        # On TPU the SWA allocator imports the TPU allocator, which imports the
-        # fence; the fence must not import the unified cache components then.
+    def test_tpu_allocator_import_stays_clear_of_the_unified_cache(self):
+        # The TPU allocator imports the fence at module level; neither may import
+        # the unified cache components, which reach back into the allocators.
         script = textwrap.dedent("""
-            import sglang.srt.utils
-            sglang.srt.utils.is_tpu = lambda: True
-            import sglang.srt.mem_cache.allocator.swa
             import sys
+            import sglang_tpu.allocator_tpu
             assert "sglang_tpu.kv_free_fence" in sys.modules
+            unified = [m for m in sys.modules if m.startswith("sglang.srt.mem_cache.unified")]
+            assert not unified, unified
             """)
         completed = subprocess.run(
             [sys.executable, "-c", script],
