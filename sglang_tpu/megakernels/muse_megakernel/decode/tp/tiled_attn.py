@@ -36,6 +36,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     _fold_g,
     split_rows8,
     split_rows16,
+    tail_p8_enabled,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TS_LOCAL,
@@ -130,7 +131,8 @@ def route_tiled(
     split = c.split_rows
     split8 = split_rows8(c)
     split16 = split_rows16(c)
-    mult = 4 if split16 else (3 if split8 else (2 if split else 1))
+    subsort8 = tail_p8_enabled(c)
+    mult = 4 if split16 else (3 if (split8 or subsort8) else (2 if split else 1))
     if split16:
         sub = jnp.where(
             count > split16,
@@ -138,8 +140,9 @@ def route_tiled(
             jnp.where(count > split8, 2.0, jnp.where(count > split, 1.0, 0.0)),
         )
         key = 4 * key + sub
-    elif split8:
-        sub = jnp.where(count > split8, 2.0, jnp.where(count > split, 1.0, 0.0))
+    elif split8 or subsort8:
+        sub_hi = split8 or 8
+        sub = jnp.where(count > sub_hi, 2.0, jnp.where(count > split, 1.0, 0.0))
         key = 3 * key + sub
     elif split:
         key = 2 * key + jnp.where(count > split, 1.0, 0.0)

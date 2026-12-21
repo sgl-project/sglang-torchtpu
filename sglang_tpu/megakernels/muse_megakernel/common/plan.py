@@ -304,6 +304,28 @@ def split_rows16(c) -> int:
     )
 
 
+def tail_p8_enabled(c) -> bool:
+    """Whether ``rows < 128`` row-tiled steps pair ``<=8``-row experts in ``ex_p8``.
+
+    Sub-sorts ``5..8``-row experts before ``>8``-row experts inside each owner group's
+    busy tail (without adding a ``blk_mid8`` routing row or extra ``static_pairs`` loops)
+    so a single tail loop pairs both ``(5..8, 5..8)`` and any odd ``<=4`` tail with the
+    first ``5..8`` expert into ``ex_p8`` (``1.86 us/pair`` vs ``1.04 us/exp`` ``ex_c8``).
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    return bool(
+        c.row_tile
+        and c.ex_pair
+        and c.split_rows == 4
+        and split_rows8(c) == 0
+        and split_rows16(c) == 0
+        and c.compact_rows >= 8
+        and 8 in compact_buckets(c)
+    )
+
+
 def route_rows(c):
     """vec_route table rows: uniq, count, offset, perm fields, then n_u, blk_end (and blk_mid / blk_mid8 / blk_mid16)."""
     return (
