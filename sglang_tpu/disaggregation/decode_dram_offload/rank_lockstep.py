@@ -22,17 +22,52 @@ class RankLockstep:
     """All-reduces over the CPU group whose ranks must make the same tree
     decisions. Every rank must call the same method in the same step."""
 
+    is_pp: bool = False
+
     def __init__(self, group: Any = None) -> None:
         self._group = group
 
     @classmethod
     def of(cls, scheduler: Any) -> RankLockstep:
-        # Context parallelism is refused at startup (startup_validation.py),
-        # so the attention-TP group is the only one whose ranks must agree.
+        # Context parallelism is refused at startup (startup_validation.py).
+        # On a PP prefill, a blocking all-reduce over pp_group inside
+        # move_bootstrapped deadlocks because PP(r>0) waits for PP(r-1)'s
+        # recv_reqs before entering the step; use PPRankLockstep instead.
         group = scheduler.attn_tp_cpu_group
         if group is None or dist.get_world_size(group) == 1:
             group = None
+        pp_size = int(getattr(scheduler, "pp_size", 1) or 1)
+        if pp_size > 1:
+            from sglang_tpu.disaggregation.decode_dram_offload.pp_lockstep import (
+                PPRankLockstep,
+            )
+
+            return PPRankLockstep(
+                pp_group=scheduler.pp_group,
+                pp_rank=int(scheduler.pp_rank),
+                pp_size=pp_size,
+                attn_tp_group=group,
+                pp_async_batch_depth=int(
+                    getattr(scheduler.server_args, "pp_async_batch_depth", 0) or 0
+                ),
+            )
         return cls(group)
+
+    def report(self, key: Tuple[str, int], values: Sequence[int]) -> None:
+        """No-op outside PP lockstep (PPRankLockstep overrides to uplink)."""
+
+    def clear_report(self, key: Tuple[str, int]) -> None:
+        """No-op outside PP lockstep (PPRankLockstep overrides to clean up)."""
+
+    def has_peer_failure(self, key: Tuple[str, int], *, ok_index: int = 1) -> bool:
+        """Whether any downstream PP stage already reported failure for ``key``."""
+        return False
+
+    def reduce_keyed_min(
+        self, items: Sequence[Tuple[Optional[Tuple[str, int]], List[int]]]
+    ) -> List[List[int]]:
+        """Phase-keyed MIN reduction; on TP delegates directly to ``reduce``."""
+        return self.reduce([row for _, row in items], dist.ReduceOp.MIN)
 
     def reduce(self, rows: List[List[int]], op: Any) -> List[List[int]]:
         if self._group is None or not rows:
@@ -74,10 +109,21 @@ def alloc_host_pages_agreed(
 ) -> Optional[List[Any]]:
     """For each (pool, num_tokens): its host pages, None for zero tokens; on
     every rank, or None on every rank once any rank missed an allocation, in
-    which case a rank that got pages frees them."""
+    which case a rank that got pages frees them.
+
+    Under PP lockstep, ``lockstep.all(got)`` reflects PP0's allocation; if a
+    downstream PP stage missed locally after PP0 succeeded, it frees any
+    partial local allocations and returns ``[None, ...]`` so the caller marks
+    local failure cleanly without leaking pages.
+    """
     indices = [pool.alloc(tokens) if tokens else None for pool, tokens in pools]
     got = all(i is not None for (_, tokens), i in zip(pools, indices) if tokens)
     if lockstep.all(got):
+        if not got:
+            for (pool, _), i in zip(pools, indices):
+                if i is not None:
+                    pool.free(i)
+            return [None] * len(pools)
         return indices
     for (pool, _), i in zip(pools, indices):
         if i is not None:

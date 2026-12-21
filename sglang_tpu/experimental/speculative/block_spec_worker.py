@@ -47,6 +47,7 @@ from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolic
 from sglang_tpu.compilation.recompilation_checker import (
     snapshot_recompilation_baseline,
 )
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.experimental.speculative.base_spec_worker import (
     TpuSpecWorker,
@@ -158,10 +159,19 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
     def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
         # The ring holds no prefix and spans no target locs: nothing to back up.
-        if (
-            self._block_draft_worker.kv_ring is not None
-            or self._block_draft_worker.dflash2_megakernel is not None
-        ):
+        if self._block_draft_worker.kv_ring is not None:
+            return HiCacheDraftPlan()
+        if self._block_draft_worker.dflash2_megakernel is not None:
+            # Under PD decode DRAM offload, Decode's host RAM stores Prefill's
+            # offloaded windowed draft KV (PoolName.DRAFT_SWA) even though the
+            # megakernel reads its internal ring during decode steps. Expose
+            # the Raiden ingress draft pool so pd_decode_swa_hicache builds the
+            # matching DRAFT_SWA host pool.
+            if (
+                get_disagg().disaggregation_mode == "decode"
+                and tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
+            ):
+                return super()._build_hicache_draft_plan()
             return HiCacheDraftPlan()
         return super()._build_hicache_draft_plan()
 

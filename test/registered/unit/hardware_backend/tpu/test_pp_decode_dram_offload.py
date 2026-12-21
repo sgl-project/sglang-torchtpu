@@ -1,0 +1,915 @@
+"""CPU unit tests for PP -> TP (+ windowed draft sidecar) decode DRAM offload.
+
+Covers:
+- ``pp_lockstep.py``: async msgpack ZMQ ``PPDramUplinkStore``, non-blocking
+  ``PPRankLockstep`` forward wave, write-once phase isolation across staggered
+  PP steps, and local downstream failure recovery.
+- ``pool_transfer.py`` / ``dram_offload_channel.py`` / ``sender.py`` / ``conn.py``:
+  1-to-1 pipeline pairing with reversed ``infos``, ``pipeline_offload_refusal``,
+  bootstrap gating until the paired decode rank's ``PIPELINE_REQ``, and active
+  host-read lifetime tracking.
+- ``pd_decode_swa_hicache.py`` / ``dram_offload_hooks.py`` /
+  ``block_spec_worker.py``: ``decode_dram_offload_peer_pp_size``, opaque PP
+  backing-store pool geometry (62-layer ``7,8,8,8,8,8,8,7`` partition,
+  ``kv_pack_heads`` unpacking, rank-7 ``DRAFT_SWA``), empty decode HBM match,
+  and DFlash2 megakernel sidecar exposure.
+- ``DRAFT_SWA`` sidecar serde, channel registration/selective drop, recall, and
+  victim push/receive round-trips.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
+
+import torch
+from parameterized import parameterized
+
+from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode, HiCacheDraftPlan
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+from sglang_tpu import pd_decode_swa_hicache
+from sglang_tpu.disaggregation.decode_dram_offload import (
+    dram_offload_hooks,
+    pp_lockstep,
+    radix_host_ops,
+)
+from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_victim_receiver import (
+    DecodeDramVictimReceiver,
+)
+from sglang_tpu.disaggregation.decode_dram_offload.pp_lockstep import (
+    DRAM_OFFLOAD_PP_SYNC_TAG,
+    PPDramUplinkStore,
+    PPRankLockstep,
+)
+from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_prefix_puller import (
+    PrefillDramPrefixPuller,
+)
+from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
+    DramOffloadWorkerContext,
+    RankLockstep,
+    push_manifest,
+)
+from sglang_tpu.disaggregation.raiden import dram_offload_channel as raiden_offload
+from sglang_tpu.disaggregation.raiden import pool_transfer
+from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
+    PrefixRegistration,
+)
+from sglang_tpu.disaggregation.raiden.serde import (
+    PrefixDrop,
+    PrefixPull,
+    PrefixReady,
+    VictimPush,
+    VictimTailPush,
+)
+from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
+from sglang_tpu.testing.decode_dram_offload import (
+    DECODE_ADDR,
+    HYBRID_PAGE,
+    PREFILL_ADDR,
+    ROOM,
+    SWITCH,
+    FakeHostPool,
+    decode_manager,
+    hybrid_cache,
+    prefill_manager,
+    sent_frames,
+)
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+# ---------------------------------------------------------------------------
+# Threaded in-process PP group harness for testing PPRankLockstep & ZMQ uplink
+# ---------------------------------------------------------------------------
+
+
+class _ThreadPPGroup:
+    """Minimal multi-threaded GroupCoordinator double for ``PPDramUplinkStore``
+    and ``PPRankLockstep``: real ZMQ uplink sockets + queued P2P wave."""
+
+    def __init__(self, pp_size: int) -> None:
+        self.pp_size = pp_size
+        self._bcast_ready = threading.Event()
+        self._bcast_obj = None
+        self._links = [queue.Queue() for _ in range(pp_size)]
+
+    def for_rank(self, rank: int) -> _RankPPGroup:
+        return _RankPPGroup(self, rank)
+
+
+class _CompletedWork:
+    def wait(self) -> None:
+        return None
+
+
+class _RankPPGroup:
+    def __init__(self, shared: _ThreadPPGroup, rank: int) -> None:
+        self._shared = shared
+        self._rank = rank
+
+    def broadcast_object(self, obj, src: int = 0):
+        if self._rank == src:
+            self._shared._bcast_obj = obj
+            self._shared._bcast_ready.set()
+            return obj
+        assert self._shared._bcast_ready.wait(timeout=5.0)
+        return self._shared._bcast_obj
+
+    def send_object(self, obj, dst: int, async_send: bool = False, tag: int = 0):
+        assert dst == self._rank + 1
+        assert tag == DRAM_OFFLOAD_PP_SYNC_TAG
+        self._shared._links[dst].put(obj)
+        return [_CompletedWork()] if async_send else None
+
+    def recv_object(self, src: int, tag: int = 0):
+        assert src == self._rank - 1
+        assert tag == DRAM_OFFLOAD_PP_SYNC_TAG
+        return self._shared._links[self._rank].get(timeout=5.0)
+
+
+class _FakeUplink:
+    """In-memory deterministic uplink shared across simulated PP ranks."""
+
+    def __init__(self, pp_size: int) -> None:
+        self.pp_size = pp_size
+        self.entries: dict[int, dict[tuple[str, int], list[int]]] = {}
+
+    def view(self, rank: int) -> _FakeUplinkView:
+        return _FakeUplinkView(self, rank)
+
+
+class _FakeUplinkView:
+    def __init__(self, store: _FakeUplink, rank: int) -> None:
+        self._store = store
+        self._rank = rank
+
+    def report(self, key, values) -> None:
+        if self._rank > 0:
+            self._store.entries.setdefault(self._rank, {})[(key[0], int(key[1]))] = [
+                int(v) for v in values
+            ]
+
+    def clear_report(self, key) -> None:
+        norm = (key[0], int(key[1]))
+        if self._rank == 0:
+            for peer_map in self._store.entries.values():
+                peer_map.pop(norm, None)
+        else:
+            self._store.entries.get(self._rank, {}).pop(norm, None)
+
+    def collect_peers(self, key):
+        norm = (key[0], int(key[1]))
+        return [
+            self._store.entries.get(r, {}).get(norm)
+            for r in range(1, self._store.pp_size)
+        ]
+
+    def close(self) -> None:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# 1. PP lockstep & async ZMQ uplink
+# ---------------------------------------------------------------------------
+
+
+class TestPPLockstep(CustomTestCase):
+    @parameterized.expand([("pp2", 2), ("pp4", 4)])
+    def test_real_zmq_uplink_and_forward_wave_agree_without_blocking(
+        self, _name, pp_size
+    ) -> None:
+        """Real msgpack ZMQ PUSH->PULL uplink + PPSyncSendWindow forward wave."""
+        shared = _ThreadPPGroup(pp_size)
+        stores: list[PPDramUplinkStore | None] = [None] * pp_size
+        locksteps: list[PPRankLockstep | None] = [None] * pp_size
+
+        def init_rank(r: int) -> None:
+            grp = shared.for_rank(r)
+            with patch.object(
+                pp_lockstep, "get_local_ip_auto", return_value="127.0.0.1"
+            ):
+                store = PPDramUplinkStore(pp_size, r, grp)
+            stores[r] = store
+            locksteps[r] = PPRankLockstep(
+                pp_group=grp,
+                pp_rank=r,
+                pp_size=pp_size,
+                pp_async_batch_depth=2,
+                uplink=store,
+            )
+
+        threads = [
+            threading.Thread(target=init_rank, args=(r,)) for r in range(pp_size)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            self.assertFalse(t.is_alive())
+
+        try:
+            # Stage r>0 reports ("offer", 77) with offer length 5, swa 2; rank 1
+            # reports smaller ready value later to verify phase key isolation.
+            for r in range(1, pp_size):
+                locksteps[r].report(("offer", 77), [1, 5, -5, 2, -2])
+                locksteps[r].report(("ready", 77), [2 if r > 1 else 1, 0, 0, 0, 0])
+
+            # Wait until PP0 receives every peer's ZMQ uplink frame.
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if all(p is not None for p in stores[0].collect_peers(("ready", 77))):
+                    break
+                time.sleep(0.01)
+
+            # Run a forward wave across all ranks (PP0 enters first, downstream follow).
+            results: list = [None] * pp_size
+
+            def step_rank(r: int) -> None:
+                results[r] = locksteps[r].reduce_keyed_min(
+                    [
+                        (("offer", 77), [1, 5, -5, 2, -2]),
+                        (("ready", 77), [2, 0, 0, 0, 0]),
+                        (None, [9 if r == 0 else 1, 0, 0, 0, 0]),
+                    ]
+                )
+
+            step_threads = [
+                threading.Thread(target=step_rank, args=(r,)) for r in range(pp_size)
+            ]
+            for t in step_threads:
+                t.start()
+            for t in step_threads:
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+
+            expected = [
+                [1, 5, -5, 2, -2],
+                [1, 0, 0, 0, 0],  # MIN across rank 0 (2), rank 1 (1), others (2)
+                [9, 0, 0, 0, 0],  # key=None uses PP0's tree-deterministic row
+            ]
+            for r in range(pp_size):
+                self.assertEqual(results[r], expected)
+
+            # Deleting ("offer", 77) leaves ("ready", 77) intact (phase isolation).
+            locksteps[0].clear_report(("offer", 77))
+            self.assertTrue(
+                all(p is None for p in stores[0].collect_peers(("offer", 77)))
+            )
+            self.assertTrue(
+                all(p is not None for p in stores[0].collect_peers(("ready", 77)))
+            )
+        finally:
+            for s in stores:
+                if s is not None:
+                    s.close()
+
+    def test_pp_has_peer_failure_triggers_early_push_cancellation(self) -> None:
+        """If PP rank > 0 fails a push locally, PP0 observes has_peer_failure."""
+        shared = _ThreadPPGroup(2)
+        uplink = _FakeUplink(2)
+        ls0 = PPRankLockstep(
+            pp_group=shared.for_rank(0), pp_rank=0, pp_size=2, uplink=uplink.view(0)
+        )
+        ls1 = PPRankLockstep(
+            pp_group=shared.for_rank(1), pp_rank=1, pp_size=2, uplink=uplink.view(1)
+        )
+        self.assertFalse(ls0.has_peer_failure(("push_done", 1)))
+        ls1.report(("push_done", 1), [1, 0, 0, 0])
+        self.assertTrue(ls0.has_peer_failure(("push_done", 1)))
+        ls0.clear_report(("push_done", 1))
+        self.assertFalse(ls0.has_peer_failure(("push_done", 1)))
+
+    def test_rank_lockstep_of_selects_pp_lockstep_for_pp_gt_1(self) -> None:
+        grp = _ThreadPPGroup(2).for_rank(0)
+        scheduler = SimpleNamespace(
+            attn_tp_cpu_group=None,
+            pp_size=2,
+            pp_rank=0,
+            pp_group=grp,
+            server_args=SimpleNamespace(pp_async_batch_depth=2),
+        )
+        with patch.object(
+            pp_lockstep, "PPDramUplinkStore", return_value=_FakeUplink(2).view(0)
+        ):
+            lockstep = RankLockstep.of(scheduler)
+        self.assertIsInstance(lockstep, PPRankLockstep)
+        self.assertTrue(lockstep.is_pp)
+
+
+# ---------------------------------------------------------------------------
+# 2. Pipeline 1-to-1 pairing, refusal, bootstrap gating, active I/O
+# ---------------------------------------------------------------------------
+
+
+class TestPipelineOffloadPairingAndTransport(CustomTestCase):
+    @parameterized.expand(
+        [
+            # CommonKVReceiver reverses pp_rank order inside each tp_rank.
+            ("pp8_tp1_reversed_rank0", 8, 1, 0, 7),
+            ("pp8_tp1_reversed_rank3", 8, 1, 3, 4),
+            ("pp8_tp1_reversed_rank7", 8, 1, 7, 0),
+            # PP4 x TP2 = 8 decode ranks, reversed pp order per tp rank.
+            ("pp4_tp2_rank0_pp0_tp0", 4, 2, 0, 3),
+            ("pp4_tp2_rank1_pp0_tp1", 4, 2, 1, 7),
+            ("pp4_tp2_rank6_pp3_tp0", 4, 2, 6, 0),
+            ("pp4_tp2_rank7_pp3_tp1", 4, 2, 7, 4),
+        ]
+    )
+    def test_paired_info_index_handles_reversed_pp_order(
+        self, _name, prefill_pp, prefill_tp, decode_rank, expected_idx
+    ) -> None:
+        infos = [
+            {
+                "pp_rank": pp,
+                "attn_tp_rank": tp,
+                "rank_ip": "10.0.0.1",
+                "rank_port": 31000 + pp * prefill_tp + tp,
+            }
+            for tp in range(prefill_tp)
+            for pp in reversed(range(prefill_pp))
+        ]
+        idx = pool_transfer._pipeline_offload_paired_info_index(
+            infos,
+            decode_attn_tp_rank=decode_rank,
+            decode_attn_tp_size=prefill_pp * prefill_tp,
+        )
+        self.assertEqual(idx, expected_idx)
+        info = infos[idx]
+        worker_rank = info["pp_rank"] * prefill_tp + info["attn_tp_rank"]
+        self.assertEqual(worker_rank, decode_rank)
+
+    @parameterized.expand(
+        [
+            ("switch_both_off", False, False, 8, 8, 1, 8, None),
+            (
+                "switch_mismatch_prefill_on",
+                True,
+                False,
+                8,
+                8,
+                8,
+                8,
+                "same value on both roles",
+            ),
+            (
+                "switch_mismatch_decode_on",
+                False,
+                True,
+                8,
+                8,
+                8,
+                8,
+                "same value on both roles",
+            ),
+            (
+                "worker_count_mismatch",
+                True,
+                True,
+                4,
+                8,
+                8,
+                8,
+                "1-to-1 host-pool pairing",
+            ),
+            ("peer_pp_mismatch", True, True, 8, 8, 4, 8, "peer_pp_size=4"),
+            ("matched_pp8_tp8", True, True, 8, 8, 8, 8, None),
+        ]
+    )
+    def test_pipeline_offload_refusal(
+        self,
+        _name,
+        prefill_on,
+        decode_on,
+        decode_tp,
+        prefill_workers,
+        decode_peer_pp,
+        prefill_pp,
+        expected_substr,
+    ) -> None:
+        with SWITCH.override(prefill_on):
+            reason = raiden_offload.pipeline_offload_refusal(
+                decode_enabled=decode_on,
+                decode_attn_tp=decode_tp,
+                prefill_workers=prefill_workers,
+                decode_peer_pp_size=decode_peer_pp,
+                prefill_pp_size=prefill_pp,
+            )
+        if expected_substr is None:
+            self.assertIsNone(reason)
+        else:
+            self.assertIsNotNone(reason)
+            self.assertIn(expected_substr, reason)
+
+    @parameterized.expand(
+        [
+            ("ipv4", "tcp://10.36.47.9:31005", ("10.36.47.9", 31005)),
+            ("ipv6", "tcp://[2001:db8::1]:31005", ("2001:db8::1", 31005)),
+        ]
+    )
+    def test_parse_tcp_endpoint(self, _name, endpoint, expected) -> None:
+        self.assertEqual(pool_transfer._parse_tcp_endpoint(endpoint), expected)
+
+    def test_pipeline_prefill_waits_for_paired_decode_and_resolves_on_recall_end(
+        self,
+    ) -> None:
+        """Non-paired decode PIPELINE_REQ must not leave Bootstrapping; paired
+        decode rank opens recall, and resolve_prefix_pull finishes bootstrap."""
+        mgr = prefill_manager()
+        mgr.pp_size = 8
+        mgr.pp_rank = 3
+        mgr._pipeline = SimpleNamespace(
+            replies={ROOM: {"tcp://10.0.0.2:31000": {"attn_tp_rank": 0}}},
+            active=lambda room: False,
+        )
+        # Non-paired decode rank has replied in pipeline.replies, NOT decode_addr.
+        self.assertFalse(
+            mgr.finish_bootstrap_if_decode_requested(ROOM, allow_create=True)
+        )
+        self.assertNotIn(ROOM, mgr.request_status)
+
+        # Paired decode rank populates decode_addr and opens a prefix offer.
+        accepted = []
+        mgr.dram_offload_channel.set_on_offer_accepted(
+            lambda room, blocks, swa: accepted.append((room, blocks, swa))
+        )
+        with mgr._state_lock:
+            mgr._prefill.decode_addr[ROOM] = ("10.0.0.2", 31003)
+            mgr.dram_offload_channel.accept_prefix_offer_locked(ROOM, [1, 2], [9])
+        self.assertEqual(accepted, [(ROOM, [1, 2], [9])])
+
+        # Recall is still open -> stays in Bootstrapping.
+        self.assertFalse(
+            mgr.finish_bootstrap_if_decode_requested(ROOM, allow_create=True)
+        )
+        self.assertNotIn(ROOM, mgr.request_status)
+
+        # Resolving prefix pull automatically finishes PP bootstrap.
+        mgr.dram_offload_channel.resolve_prefix_pull(ROOM)
+        self.assertEqual(mgr.request_status.get(ROOM), KVPoll.WaitingForInput)
+
+    def test_pipeline_active_io_includes_host_reads_pending(self) -> None:
+        mgr = prefill_manager()
+        mgr._pipeline = SimpleNamespace(active=lambda room: False)
+        self.assertFalse(mgr.room_has_active_io(ROOM))
+        self.assertFalse(mgr.sender_has_active_io(ROOM))
+        with mgr._state_lock:
+            mgr.dram_offload_channel._reads[f"{ROOM}#px"] = None
+        self.assertTrue(mgr.room_has_active_io(ROOM))
+        self.assertTrue(mgr.sender_has_active_io(ROOM))
+
+
+# ---------------------------------------------------------------------------
+# 3. Opaque PP decode backing store, peer_pp_size, hooks, DFlash2 megakernel
+# ---------------------------------------------------------------------------
+
+
+class TestOpaquePPDecodeAndDFlashExposure(CustomTestCase):
+    @parameterized.expand(
+        [
+            ("offload_off", False, "1", "8", "7,8,8,8,8,8,8,7", 1),
+            ("pipeline_off", True, "0", "8", "7,8,8,8,8,8,8,7", 1),
+            ("explicit_peer_pp", True, "1", "8", "", 8),
+            ("inferred_from_partition", True, "1", "0", "7,8,8,8,8,8,8,7", 8),
+            ("default_single_stage", True, "1", "0", "", 1),
+        ]
+    )
+    def test_decode_dram_offload_peer_pp_size(
+        self, _name, switch_on, pipeline_env, peer_pp_env, partition_env, expected
+    ) -> None:
+        with (
+            SWITCH.override(switch_on),
+            patch.dict(
+                "os.environ",
+                {
+                    "SGLANG_RAIDEN_PIPELINE_TRANSFER": pipeline_env,
+                    "SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE": peer_pp_env,
+                    "SGLANG_PP_LAYER_PARTITION": partition_env,
+                },
+            ),
+        ):
+            self.assertEqual(
+                raiden_offload.decode_dram_offload_peer_pp_size(), expected
+            )
+
+    @parameterized.expand(
+        [
+            ("stage0_7layers_2full_5swa", 0, 0, 7, 2, 5, False),
+            ("stage3_8layers_2full_6swa", 3, 23, 31, 2, 6, False),
+            ("stage7_7layers_2full_5swa_plus_draft", 7, 55, 62, 2, 5, True),
+        ]
+    )
+    def test_opaque_pp_stage_layer_partition_and_draft_placement(
+        self,
+        _name,
+        decode_rank,
+        exp_start,
+        exp_end,
+        exp_full_layers,
+        exp_swa_layers,
+        exp_has_draft,
+    ) -> None:
+        """Verify Muse Spark's 62-layer 7,8,8,8,8,8,8,7 partition maps Decode
+        rank r to PP stage r with exact full/SWA counts and rank-7 DRAFT_SWA."""
+        from sglang.srt.distributed.utils import get_pp_indices
+
+        # Muse Spark full-attention global layers: 1, 5, 9, 13, ..., 61 (16 full, 46 SWA).
+        full_layers = set(range(1, 62, 4))
+        swa_layers = set(range(62)) - full_layers
+        with patch.dict("os.environ", {"SGLANG_PP_LAYER_PARTITION": "7,8,8,8,8,8,8,7"}):
+            start, end = get_pp_indices(62, decode_rank, 8)
+        self.assertEqual((start, end), (exp_start, exp_end))
+        self.assertEqual(
+            len([l for l in full_layers if start <= l < end]), exp_full_layers
+        )
+        self.assertEqual(
+            len([l for l in swa_layers if start <= l < end]), exp_swa_layers
+        )
+        self.assertEqual(decode_rank == 7, exp_has_draft)
+
+    def test_build_opaque_peer_device_pool_unpacks_kv_pack_heads(self) -> None:
+        """kv_pack_heads > 1 must divide packed head_dim back to logical head_dim."""
+        created = []
+
+        class _DummyPool:
+            def __init__(self, **kwargs):
+                created.append(kwargs)
+                self.__dict__.update(kwargs)
+
+        src = _DummyPool(
+            page_size=256,
+            store_dtype=torch.float8_e4m3fn,
+            head_num=1,
+            head_dim=128,  # packed 2x64
+            v_head_dim=128,
+            kv_pack_heads=2,
+            device="cpu",
+            allocation_label="full",
+        )
+        created.clear()
+        pd_decode_swa_hicache._build_opaque_peer_device_pool(
+            src, layer_num=2, start_layer=55, head_num=16
+        )
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]["size"], 0)
+        self.assertEqual(created[0]["head_num"], 16)
+        self.assertEqual(created[0]["head_dim"], 64)
+        self.assertEqual(created[0]["v_head_dim"], 64)
+        self.assertEqual(created[0]["layer_num"], 2)
+        self.assertEqual(created[0]["start_layer"], 55)
+        self.assertEqual(created[0]["end_layer"], 57)
+
+    def test_extract_all_swa_draft_pool_accepts_only_all_swa_sidecars(self) -> None:
+        swa_only = SimpleNamespace(layer_num=5, follows_target_swa_ids=True)
+        plan_ok = HiCacheDraftPlan(
+            mode=HiCacheDraftMode.SIDECAR, device_pools=(swa_only,)
+        )
+        self.assertIs(
+            pd_decode_swa_hicache._extract_all_swa_draft_pool(plan_ok), swa_only
+        )
+
+        full_draft = SimpleNamespace(layer_num=1, follows_target_swa_ids=False)
+        plan_full = HiCacheDraftPlan(
+            mode=HiCacheDraftMode.SIDECAR, device_pools=(full_draft,)
+        )
+        self.assertIsNone(pd_decode_swa_hicache._extract_all_swa_draft_pool(plan_full))
+
+        wrapped_swa = object.__new__(SWAKVPool)
+        wrapped_swa.full_kv_pool = SimpleNamespace(layer_num=0)
+        wrapped_swa.swa_kv_pool = SimpleNamespace(layer_num=5)
+        plan_wrapped = HiCacheDraftPlan(
+            mode=HiCacheDraftMode.SIDECAR, device_pools=(wrapped_swa,)
+        )
+        self.assertIs(
+            pd_decode_swa_hicache._extract_all_swa_draft_pool(plan_wrapped),
+            wrapped_swa.swa_kv_pool,
+        )
+
+    def test_opaque_decode_match_returns_empty_and_send_kv_metadata_still_offers(
+        self,
+    ) -> None:
+        """Opaque peer decode never H2D-matches its host tree, yet still calls
+        offer_host_prefix when decode_prefix_len == 0."""
+
+        class _FakeCache:
+            def lock(self, node):
+                return ("lock", node)
+
+        cache = _FakeCache()
+        pd_decode_swa_hicache._opaque_peer_host_caches.add(cache)
+        try:
+            self.assertTrue(pd_decode_swa_hicache.uses_opaque_peer_host_cache(cache))
+            match_res = SimpleNamespace(last_device_node="root")
+            queue_obj = SimpleNamespace(
+                tree_cache=cache,
+                _build_decode_prefix_match=lambda req, res: (req.lock, res),
+            )
+            req = SimpleNamespace(origin_input_ids=[1, 2, 3, 4])
+            with patch.object(
+                pd_decode_swa_hicache, "match_kv_cache", return_value=match_res
+            ) as m:
+                out = pd_decode_swa_hicache._match_prefix_and_lock(
+                    upstream=Mock(), queue=queue_obj, req=req
+                )
+            m.assert_called_once()
+            self.assertEqual(m.call_args.args[2], [])
+            self.assertEqual(out, (("lock", "root"), match_res))
+
+            # dram_offload_hooks._send_kv_metadata calls offer_host_prefix even
+            # with decode_prefix_len=0 for an opaque peer host cache.
+            source = Mock()
+            ext = SimpleNamespace(source=source)
+            upstream = Mock(return_value="sent")
+            with patch.object(dram_offload_hooks, "_extension", return_value=ext):
+                res = dram_offload_hooks._send_kv_metadata(
+                    upstream,
+                    queue_obj,
+                    "decode_req",
+                    "kv_idx",
+                    256,
+                    decode_prefix_len=0,
+                    destination=None,
+                )
+            self.assertEqual(res, "sent")
+            source.offer_host_prefix.assert_called_once_with("decode_req")
+        finally:
+            pd_decode_swa_hicache._opaque_peer_host_caches.discard(cache)
+
+    @parameterized.expand(
+        [
+            ("decode_offload_on_exposes_sidecar", "decode", True, True),
+            ("decode_offload_off_stays_none", "decode", False, False),
+            ("prefill_offload_on_stays_none", "prefill", True, False),
+        ]
+    )
+    def test_dflash2_megakernel_hicache_draft_plan_exposure(
+        self, _name, mode, offload_on, expect_sidecar
+    ) -> None:
+        """Under PD Decode + DRAM offload, TpuBlockSpecWorker exposes its Raiden
+        ingress draft KV pool as a SIDECAR even with dflash2_megakernel active."""
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker._block_draft_worker = SimpleNamespace(
+            kv_ring=None, dflash2_megakernel=object()
+        )
+        sentinel_plan = HiCacheDraftPlan(mode=HiCacheDraftMode.SIDECAR)
+        with (
+            SWITCH.override(offload_on),
+            patch(
+                "sglang_tpu.experimental.speculative.block_spec_worker.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode=mode),
+            ),
+            patch(
+                "sglang_tpu.experimental.speculative.base_spec_worker.TpuSpecWorker._build_hicache_draft_plan",
+                return_value=sentinel_plan,
+            ),
+        ):
+            plan = worker._build_hicache_draft_plan()
+        if expect_sidecar:
+            self.assertIs(plan, sentinel_plan)
+        else:
+            self.assertEqual(plan.mode, HiCacheDraftMode.NONE)
+
+
+# ---------------------------------------------------------------------------
+# 4. DRAFT_SWA serde, channel, recall, and victim push/receive round-trip
+# ---------------------------------------------------------------------------
+
+
+class TestDraftSwaOffloadRoundTrip(CustomTestCase):
+    def test_serde_roundtrip_with_draft_swa_fields(self) -> None:
+        ready = PrefixReady(
+            room=ROOM,
+            uuid=11,
+            endpoint="10.0.0.2:7001",
+            swa_uuid=12,
+            swa_endpoint="10.0.0.2:7002",
+            draft_swa_uuid=13,
+            draft_swa_endpoint="10.0.0.2:7003",
+            page_metadata=[b"f"],
+            swa_page_metadata=[b"s"],
+            draft_swa_page_metadata=[b"d"],
+        )
+        self.assertEqual(PrefixReady.from_frames(ready.to_frames()), ready)
+
+        drop = PrefixDrop(room=ROOM, full=False, swa=False, draft_swa=True)
+        self.assertEqual(PrefixDrop.from_frames(drop.to_frames()), drop)
+
+        push = VictimPush(
+            prefill="abc",
+            seq=1,
+            tokens=[10, 20],
+            blocks=[0],
+            address="10.0.0.1:7001",
+            ack_endpoint=PREFILL_ADDR,
+            uuid=99,
+            swa_blocks=[0],
+            swa_address="10.0.0.1:7002",
+            draft_swa_address="10.0.0.1:7003",
+            page_metadata=[b"f"],
+            swa_page_metadata=[b"s"],
+            draft_swa_page_metadata=[b"d"],
+        )
+        self.assertEqual(VictimPush.from_frames(push.to_frames()), push)
+
+        tail = VictimTailPush(
+            prefill="abc",
+            seq=2,
+            tokens=[10, 20, 30, 40],
+            blocks=[1],
+            address="10.0.0.1:7001",
+            ack_endpoint=PREFILL_ADDR,
+            uuid=100,
+            swa_blocks=[1],
+            swa_address="10.0.0.1:7002",
+            draft_swa_address="10.0.0.1:7003",
+            first_page=1,
+        )
+        self.assertEqual(VictimTailPush.from_frames(tail.to_frames()), tail)
+
+    def test_decode_channel_registers_and_selectively_drops_draft_swa(self) -> None:
+        """Rank 7 registers FULL + SWA + DRAFT_SWA under PrefixPull and
+        selectively withdraws only DRAFT_SWA when PrefixDrop(full=False, swa=False, draft_swa=True)."""
+        mgr = decode_manager()
+        full = FakeHostPool(64)
+        swa = FakeHostPool(64)
+        draft_swa = FakeHostPool(64)
+        full.transfer.host_control_address = lambda ip: f"{ip}:7001"
+        swa.transfer.host_control_address = lambda ip: f"{ip}:7002"
+        draft_swa.transfer.host_control_address = lambda ip: f"{ip}:7003"
+        ch = mgr.dram_offload_channel
+        ch.bind_host_pools(full, swa, draft_swa, retain_metadata=True)
+        self.assertTrue(ch.has_draft_swa)
+
+        ch.offer_resident_prefix(ROOM, [1, 2], [7, 8])
+        ch.set_prefill_endpoint(ROOM, PREFILL_ADDR)
+        mgr._dispatch(PrefixPull(room=ROOM, first_page=0, num_pages=2).to_frames())
+
+        endpoint, frames = sent_frames(mgr)[-1]
+        self.assertEqual(endpoint, PREFILL_ADDR)
+        ready = PrefixReady.from_frames(frames)
+        self.assertGreater(ready.uuid, 0)
+        self.assertGreater(ready.swa_uuid, 0)
+        self.assertGreater(ready.draft_swa_uuid, 0)
+        self.assertEqual(ready.draft_swa_endpoint, "10.0.0.2:7003")
+        self.assertIn(f"{ROOM}#px", full.transfer.registrations)
+        self.assertIn(f"{ROOM}#pxs", swa.transfer.registrations)
+        self.assertIn(f"{ROOM}#pxd", draft_swa.transfer.registrations)
+
+        # Selective drop withdraws ONLY draft_swa.
+        mgr._dispatch(
+            PrefixDrop(room=ROOM, full=False, swa=False, draft_swa=True).to_frames()
+        )
+        self.assertNotIn(f"{ROOM}#px", full.transfer.withdrawn)
+        self.assertNotIn(f"{ROOM}#pxs", swa.transfer.withdrawn)
+        self.assertIn(f"{ROOM}#pxd", draft_swa.transfer.withdrawn)
+
+    def test_draft_swa_host_pool_lookup(self) -> None:
+        draft_pool = FakeHostPool(64)
+        cache = SimpleNamespace(
+            host_pool_group=SimpleNamespace(
+                get_pool=lambda name: draft_pool if name == PoolName.DRAFT_SWA else None
+            )
+        )
+        self.assertIs(radix_host_ops.draft_swa_host_pool(cache), draft_pool)
+        self.assertIsNone(radix_host_ops.draft_swa_host_pool(SimpleNamespace()))
+
+    def test_rank7_victim_push_and_receive_transfer_draft_swa_with_same_manifest(
+        self,
+    ) -> None:
+        """Rank 7 sends and receives the 3rd DRAFT_SWA read while sharing the
+        exact same ``push_manifest`` as ranks 0..6 (no draft)."""
+        # Verify manifest identity between rank 0 (no draft) and rank 7 (draft).
+        tokens = list(range(HYBRID_PAGE * 2))
+        m_rank0 = push_manifest(tokens, None, None, 2, 2, 0)
+        m_rank7 = push_manifest(tokens, None, None, 2, 2, 0)
+        self.assertEqual(m_rank0, m_rank7)
+
+        # Decode receiver on rank 7 starts FULL + SWA + DRAFT_SWA host reads.
+        cache, _alloc = hybrid_cache(window=HYBRID_PAGE * 2)
+        full_pool = cache.cache_controller.host
+        swa_pool = radix_host_ops.swa_host_pool(cache)
+        ch = MagicMock()
+        ch.has_draft_swa = True
+        ch.start_host_read.return_value = True
+        ch.poll_host_reads.return_value = True
+        push = VictimPush(
+            prefill="ns",
+            seq=1,
+            tokens=tokens,
+            blocks=[10, 11],
+            address="10.0.0.1:7001",
+            ack_endpoint=PREFILL_ADDR,
+            uuid=55,
+            swa_blocks=[20, 21],
+            swa_address="10.0.0.1:7002",
+            draft_swa_address="10.0.0.1:7003",
+            page_metadata=[b"f0", b"f1"],
+            swa_page_metadata=[b"s0", b"s1"],
+            draft_swa_page_metadata=[b"d0", b"d1"],
+        )
+        ch.received_pushes.return_value = {("ns", 1): push}
+        ch.take_push.return_value = push
+
+        ctx = DramOffloadWorkerContext(
+            cache=cache,
+            host_pool=full_pool,
+            swa_host_pool=swa_pool,
+            window_tokens=HYBRID_PAGE * 2,
+            page_size=HYBRID_PAGE,
+            channel=ch,
+            lockstep=RankLockstep(None),
+        )
+        receiver = DecodeDramVictimReceiver(ctx)
+        receiver._admit_agreed_pushes()
+        # 3 host reads started: full, swa, and draft_swa.
+        self.assertEqual(ch.start_host_read.call_count, 3)
+        draft_call = ch.start_host_read.call_args_list[2]
+        self.assertTrue(draft_call.kwargs.get("draft_swa"))
+        self.assertEqual(draft_call.args[2], "10.0.0.1:7003")
+        self.assertEqual(draft_call.args[3], [20, 21])
+
+        receiver.finish_agreed_landings()
+        self.assertEqual(receiver.stats["landed"], 1)
+        # 3 metadata restores including draft_swa.
+        self.assertEqual(ch.restore_host_metadata.call_count, 3)
+        self.assertTrue(
+            ch.restore_host_metadata.call_args_list[2].kwargs.get("draft_swa")
+        )
+        ch.send_victim_ack.assert_called_once_with(
+            endpoint=PREFILL_ADDR, seq=1, stored=True, prefix_missing=False
+        )
+
+    def test_rank7_prefix_puller_starts_and_restores_draft_swa(self) -> None:
+        """On rank 7 (has_draft_swa=True), PrefillDramPrefixPuller starts the
+        3rd DRAFT_SWA read and restores draft_swa metadata."""
+        cache, _alloc = hybrid_cache(window=HYBRID_PAGE * 2)
+        full_pool = cache.cache_controller.host
+        swa_pool = radix_host_ops.swa_host_pool(cache)
+        ch = MagicMock()
+        ch.has_draft_swa = True
+        ch.filtered_offers = 0
+        ch.taken = set()
+
+        def take(room):
+            if room in ch.taken:
+                return None
+            ch.taken.add(room)
+            return [1, 2], [7, 8]
+
+        ch.take_prefix_offer.side_effect = take
+        ch.ask_prefix_pull.return_value = DECODE_ADDR
+        ch.prefix_req_id.side_effect = lambda room, swa=False, draft_swa=False: (
+            f"{room}#pxd" if draft_swa else (f"{room}#pxs" if swa else f"{room}#px")
+        )
+        ch.prefix_ready.return_value = PrefixRegistration(
+            uuid=11,
+            endpoint="10.0.0.2:7001",
+            swa_uuid=12,
+            swa_endpoint="10.0.0.2:7002",
+            draft_swa_uuid=13,
+            draft_swa_endpoint="10.0.0.2:7003",
+            page_metadata=[b"f0", b"f1"],
+            swa_page_metadata=[b"s0", b"s1"],
+            draft_swa_page_metadata=[b"d0", b"d1"],
+        )
+        ch.start_host_read.return_value = True
+        ch.poll_host_reads.return_value = True
+
+        ctx = DramOffloadWorkerContext(
+            cache=cache,
+            host_pool=full_pool,
+            swa_host_pool=swa_pool,
+            window_tokens=HYBRID_PAGE * 2,
+            page_size=HYBRID_PAGE,
+            channel=ch,
+            lockstep=RankLockstep(None),
+        )
+        puller = PrefillDramPrefixPuller(ctx)
+        req = SimpleNamespace(
+            bootstrap_room=ROOM,
+            origin_input_ids=list(range(HYBRID_PAGE * 3)),
+            extra_key=None,
+            cache_salt=None,
+        )
+        # Step 1: take offer & ask; Step 2: receive READY & start 3 reads; Step 3: settle.
+        puller.advance([req], waiting_reqs=[])
+        puller.advance([req], waiting_reqs=[])
+        self.assertEqual(ch.start_host_read.call_count, 3)
+        self.assertTrue(ch.start_host_read.call_args_list[2].kwargs.get("draft_swa"))
+        puller.advance([req], waiting_reqs=[])
+        self.assertTrue(puller.insert_recalled_host_prefix(req))
+        self.assertEqual(ch.restore_host_metadata.call_count, 3)
+        self.assertTrue(
+            ch.restore_host_metadata.call_args_list[2].kwargs.get("draft_swa")
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

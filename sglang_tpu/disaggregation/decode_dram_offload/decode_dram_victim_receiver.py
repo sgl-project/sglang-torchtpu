@@ -220,8 +220,21 @@ class DecodeDramVictimReceiver:
             reused=reused,
             locks=locks,
         )
-        started = (not push.blocks or self._start_full_read(landing)) and (
-            not push.swa_blocks or self._start_window_read(landing)
+        has_draft_swa = getattr(self._channel, "has_draft_swa", False) is True
+        draft_addr = getattr(push, "draft_swa_address", "")
+        draft_ok = (
+            not push.swa_blocks
+            or (has_draft_swa and bool(draft_addr))
+            or (not has_draft_swa and not draft_addr)
+        )
+        started = (
+            draft_ok
+            and (not push.blocks or self._start_full_read(landing))
+            and (not push.swa_blocks or self._start_window_read(landing))
+            and (
+                not (push.swa_blocks and has_draft_swa)
+                or self._start_draft_window_read(landing)
+            )
         )
         # A rank whose read started cannot release its live destination, so
         # all ranks keep their allocations until the started reads settle.
@@ -288,6 +301,23 @@ class DecodeDramVictimReceiver:
             landing.read_ids.append(read_id)
         return started
 
+    def _start_draft_window_read(self, landing: _DramLanding) -> bool:
+        """Read the pushed windowed draft sidecar pages into the landing's
+        DRAFT_SWA host pool (sharing page ids with SWA)."""
+        push = landing.push
+        read_id = victim_transfer_id(push.prefill, push.seq, draft_swa=True)
+        started = self._channel.start_host_read(
+            read_id,
+            push.uuid,
+            push.draft_swa_address,
+            list(push.swa_blocks),
+            host_page_ids(self._swa_host_pool, landing.swa_indices),
+            draft_swa=True,
+        )
+        if started:
+            landing.read_ids.append(read_id)
+        return started
+
     def finish_agreed_landings(self) -> None:
         """Insert, or free, the landings whose read settled on every rank, and
         tell the prefill; a paused engine's tick calls this alone."""
@@ -327,6 +357,14 @@ class DecodeDramVictimReceiver:
                         landing.push.swa_page_metadata,
                         swa=True,
                     )
+                    if landing.swa_indices is not None and (
+                        getattr(self._channel, "has_draft_swa", False) is True
+                    ):
+                        self._channel.restore_host_metadata(
+                            host_page_ids(self._swa_host_pool, landing.swa_indices),
+                            getattr(landing.push, "draft_swa_page_metadata", ()),
+                            draft_swa=True,
+                        )
                     restored = True
                 except Exception:  # noqa: BLE001 - decline on every rank
                     logger.exception("Cannot restore victim push host metadata")

@@ -799,6 +799,11 @@ class TpuEnvs:
     # offload does not support are refused at startup
     # (disaggregation/decode_dram_offload/startup_validation.py).
     SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM = EnvBool(False)
+    # Peer pipeline stage count for a TP decode backing a PP prefill's DRAM
+    # offload (0 = infer from SGLANG_PP_LAYER_PARTITION when pipeline transfer
+    # is enabled, else 1; >1 = build opaque per-stage host backing pools sized
+    # to the paired PP stage's layers and full KV heads).
+    SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE = EnvInt(0)
     # Muse expert layout for the megakernel: tp | ep | auto
     # (auto: ep when the server's EP size > 1). muse_megakernel/common/moe_mode.py.
     SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")

@@ -497,6 +497,10 @@ class RaidenSenderMixin:
     def _decode_asked_locked(self, room: int) -> bool:
         """Whether the decode asked to pull the room, cleared it to push, or
         requested its pipeline transfer."""
+        if self._pipeline is not None and self.dram_offload_channel is not None:
+            # Under pipeline DRAM offload, only the paired decode rank carries
+            # this prefill worker's prefix offer and populates decode_addr.
+            return room in self._prefill.decode_addr
         return (
             room in self._prefill.decode_addr
             or room in self._prefill.reshard_ready
@@ -508,6 +512,10 @@ class RaidenSenderMixin:
         request, a reshard request, or a pipeline request. Unlike
         ``_decode_asked_locked`` this counts a reshard request, which arrives
         before the prefill has anything to announce."""
+        if self._pipeline is not None and self.dram_offload_channel is not None:
+            # Wait for the paired decode rank's PIPELINE_REQ (which sets
+            # decode_addr and opens any prefix recall) before leaving Bootstrap.
+            return room in self._prefill.decode_addr
         return (
             room in self._prefill.decode_addr
             or room in self._prefill.reshard_req
@@ -710,7 +718,12 @@ class RaidenSenderMixin:
         a room the decode aborted (see _supersede_sender_reads_locked).
         """
         if self._pipeline is not None:
-            return self._pipeline.active(room)
+            if self._pipeline.active(room):
+                return True
+            if self.dram_offload_channel is not None:
+                with self._state_lock:
+                    return self.dram_offload_channel.host_read_pending_locked(room)
+            return False
         with self._state_lock:
             if self._send_reads.get(room):
                 return True

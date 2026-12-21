@@ -99,7 +99,11 @@ class _PushInFlight(msgspec.Struct):
     no_reply: bool = False
 
 
-def victim_transfer_id(prefill: str, seq: int, *, swa: bool = False) -> str:
+def victim_transfer_id(
+    prefill: str, seq: int, *, swa: bool = False, draft_swa: bool = False
+) -> str:
+    if draft_swa:
+        return f"victim:{prefill}:{seq}:draft_swa"
     return f"victim:{prefill}:{seq}" + (":swa" if swa else "")
 
 
@@ -223,6 +227,20 @@ class PrefillDramVictimPusher:
         self._channel.drain_host_reads()
         now = time.monotonic()
         pushes = list(self._pushes.values())
+        if self._lockstep.is_pp:
+            # If any downstream PP stage already failed locally (e.g. missing
+            # host backup or failed registration), cancel unposted sources on
+            # every stage immediately instead of waiting for _ACK_TIMEOUT_S.
+            cancel_flags = self._lockstep.reduce(
+                [
+                    [int(self._lockstep.has_peer_failure(("push_done", push.seq)))]
+                    for push in pushes
+                ],
+                dist.ReduceOp.MAX,
+            )
+            for push, (should_cancel,) in zip(pushes, cancel_flags):
+                if should_cancel and push.stored is None:
+                    push.stored = False
         rows = []
         for push in pushes:
             if push.stored is None:
@@ -252,7 +270,9 @@ class PrefillDramVictimPusher:
             )
         # A rank that failed makes every rank treat the push as declined, so
         # no tree diverges; the tail-push outcomes also count only on all ranks.
-        agreed = self._lockstep.reduce(rows, dist.ReduceOp.MIN)
+        agreed = self._lockstep.reduce_keyed_min(
+            [(("push_done", push.seq), row) for push, row in zip(pushes, rows)]
+        )
         for push, (settled, ok, missing, no_reply) in zip(pushes, agreed):
             if settled:
                 self.stats["stored" if ok else "declined"] += 1
@@ -271,24 +291,28 @@ class PrefillDramVictimPusher:
         prefix_missing: bool = False,
         no_reply: bool = False,
     ) -> None:
+        self._lockstep.clear_report(("push_done", push.seq))
         self._channel.forget_host_reads(push.read_ids)
         del self._pushes[push.seq]
         unlock_host_path(self._cache, push.locks)
         self._channel.forget_victim(push.seq)
         if stored:
-            self._record_held(push.leaf, push.decode)
-            # The decode holds the session now: its path here goes first in
-            # every eviction order.
-            self._victim_stamp = mark_next_victim(
-                self._cache, push.leaf.id, self._victim_stamp
-            )
+            if push.leaf is not None:
+                self._record_held(push.leaf, push.decode)
+                # The decode holds the session now: its path here goes first in
+                # every eviction order.
+                self._victim_stamp = mark_next_victim(
+                    self._cache, push.leaf.id, self._victim_stamp
+                )
         elif push.first_page and prefix_missing:
             # The decode dropped the prefix: push the session whole next time.
             self.stats["prefix_missing"] += 1
-            self._forget_held(push.leaf, push.decode)
-            self._pushed_len.pop(push.leaf, None)
+            if push.leaf is not None:
+                self._forget_held(push.leaf, push.decode)
+                self._pushed_len.pop(push.leaf, None)
         elif push.first_page and no_reply:
-            self._no_tail_pushes.add(push.decode)
+            if push.decode is not None:
+                self._no_tail_pushes.add(push.decode)
 
     def _path_nodes(self, node: Any) -> List[Any]:
         """The nodes from the root's child down to ``node``."""
@@ -356,19 +380,41 @@ class PrefillDramVictimPusher:
         if not low[0] or low[:-1] != high[:-1]:
             return
         first_page = low[-1]
-        pages = pages[first_page:]
-        # Not again at this length, stored or not.
-        self._pushed_len[leaf] = len(path)
+        if self._lockstep.is_pp:
+            target_fp = (low[1], low[2])
+            target_tokens, target_pages, target_swa_pages = low[3], low[4], low[5]
+            if picked is None or (
+                push_manifest(
+                    picked[2], picked[1].key.extra_key, picked[1].key.cache_salt
+                )
+                != target_fp
+                or len(picked[2]) != target_tokens
+                or len(picked[3]) != target_pages
+                or len(picked[4]) != target_swa_pages
+            ):
+                picked = self._find_host_leaf_by_manifest(
+                    target_fp, target_tokens, target_pages, target_swa_pages
+                )
         seq = self._next_seq
         self._next_seq += 1
         uuid = _transfer_uuid(self._namespace, seq)
+        if picked is not None:
+            decode, leaf, path, pages, swa_pages = picked
+            pages = pages[first_page:]
+            # Not again at this length, stored or not.
+            self._pushed_len[leaf] = len(path)
+            locks = lock_host_path(self._cache, leaf)
+        else:
+            decode = leaf = path = None
+            pages, swa_pages, locks = [], [], []
         push = _PushInFlight(
             seq=seq,
             leaf=leaf,
-            locks=lock_host_path(self._cache, leaf),
+            locks=locks,
             sent_at=time.monotonic(),
             decode=decode,
             first_page=first_page,
+            stored=False if picked is None else None,
         )
         self._pushes[seq] = push
         self.stats["started"] += 1
@@ -377,41 +423,64 @@ class PrefillDramVictimPusher:
             self.stats["tail_pages_skipped"] += first_page
         # Snapshot under the same host pin as the KV read. A metadata owner may
         # need to resolve an outstanding seal before the page can leave.
-        metadata = swa_metadata = None
-        try:
-            metadata = self._channel.export_host_metadata(pages)
-            swa_metadata = self._channel.export_host_metadata(swa_pages, swa=True)
-        except Exception:  # noqa: BLE001 - all ranks decline before registering
-            logger.exception("Cannot export host metadata for victim push %s", seq)
-        if not self._lockstep.all(metadata is not None and swa_metadata is not None):
+        with_draft = bool(swa_pages) and (
+            getattr(self._channel, "has_draft_swa", False) is True
+        )
+        metadata = swa_metadata = draft_swa_metadata = None
+        if picked is not None:
+            try:
+                metadata = self._channel.export_host_metadata(pages)
+                swa_metadata = self._channel.export_host_metadata(swa_pages, swa=True)
+                draft_swa_metadata = (
+                    self._channel.export_host_metadata(swa_pages, draft_swa=True)
+                    if with_draft
+                    else []
+                )
+            except Exception:  # noqa: BLE001 - all ranks decline before registering
+                logger.exception("Cannot export host metadata for victim push %s", seq)
+        local_meta_ok = (
+            picked is not None
+            and metadata is not None
+            and swa_metadata is not None
+            and draft_swa_metadata is not None
+        )
+        agreed_meta_ok = self._lockstep.all(local_meta_ok)
+        if not agreed_meta_ok:
             push.stored = False
             return
-        push.registered = self._register_leaf_pages(push, uuid, pages, swa_pages)
-        if not self._lockstep.all(push.registered) or not (
-            self._channel.send_victim_push(
-                decode=decode,
-                prefill=self._namespace,
-                seq=seq,
-                tokens=path,
-                blocks=pages,
-                swa_blocks=swa_pages,
-                uuid=uuid,
-                extra_key=leaf.key.extra_key,
-                cache_salt=leaf.key.cache_salt,
-                page_metadata=metadata,
-                swa_page_metadata=swa_metadata,
-                first_page=first_page,
-            )
-        ):
+        if local_meta_ok:
+            push.registered = self._register_leaf_pages(push, uuid, pages, swa_pages)
+        agreed_reg = self._lockstep.all(push.registered)
+        if not agreed_reg or not local_meta_ok or not push.registered:
+            push.stored = False
+            return
+        send_kwargs: Dict[str, Any] = dict(
+            decode=decode,
+            prefill=self._namespace,
+            seq=seq,
+            tokens=path,
+            blocks=pages,
+            swa_blocks=swa_pages,
+            uuid=uuid,
+            extra_key=leaf.key.extra_key,
+            cache_salt=leaf.key.cache_salt,
+            page_metadata=metadata,
+            swa_page_metadata=swa_metadata,
+            first_page=first_page,
+        )
+        if with_draft:
+            send_kwargs["draft_swa_page_metadata"] = draft_swa_metadata
+        if not self._channel.send_victim_push(**send_kwargs):
             push.stored = False
 
     def _register_leaf_pages(
         self, push: _PushInFlight, uuid: int, pages: List[int], swa_pages: List[int]
     ) -> bool:
         """Register the leaf's host pages as the sources of the decode's reads:
-        the full pages, and on a hybrid model the window pages under the same
-        UUID on their own pool. An accepted registration stays in ``read_ids``
-        when a later one is refused: it drains before the push settles."""
+        the full pages, and on a hybrid model the window pages (plus optional
+        windowed draft sidecar sharing SWA page ids) under the same UUID on
+        their own pools. An accepted registration stays in ``read_ids`` when a
+        later one is refused: it drains before the push settles."""
         for swa, part in ((False, pages), (True, swa_pages)):
             if not part:
                 continue
@@ -419,7 +488,51 @@ class PrefillDramVictimPusher:
             if not self._channel.register_host_read(read_id, uuid, part, swa=swa):
                 return False
             push.read_ids.append(read_id)
+        if swa_pages and (getattr(self._channel, "has_draft_swa", False) is True):
+            read_id = victim_transfer_id(self._namespace, push.seq, draft_swa=True)
+            if not self._channel.register_host_read(
+                read_id, uuid, swa_pages, draft_swa=True
+            ):
+                return False
+            push.read_ids.append(read_id)
         return True
+
+    def _find_host_leaf_by_manifest(
+        self,
+        target_fp: Tuple[int, int],
+        target_tokens: int,
+        target_pages: int,
+        target_swa_pages: int,
+    ) -> Optional[Tuple[Tuple[str, int], Any, List[int], List[int], List[int]]]:
+        """Resolve the exact leaf chosen by PP0 on a downstream PP stage."""
+        busy = {push.leaf for push in self._pushes.values()}
+        for node, (peer, fingerprint) in list(self._routes.items()):
+            if fingerprint != target_fp or node in busy:
+                continue
+            if not is_live_host_backed_leaf(self._cache, node):
+                continue
+            tokens = path_token_count(self._cache, node)
+            if tokens != target_tokens:
+                continue
+            swa_pages = window_host_pages(
+                self._cache,
+                self._swa_host_pool,
+                node,
+                tokens=tokens,
+                window_tokens=self._window_tokens,
+            )
+            if swa_pages is None or len(swa_pages) != target_swa_pages:
+                continue
+            pages = host_pages(self._cache, self._host_pool, node)
+            if pages is None or len(pages) != target_pages:
+                continue
+            path = path_tokens(self._cache, node)
+            if (
+                push_manifest(path, node.key.extra_key, node.key.cache_salt)
+                == target_fp
+            ):
+                return peer, node, path, pages, swa_pages
+        return None
 
     def _pick_coldest_host_leaf(
         self,

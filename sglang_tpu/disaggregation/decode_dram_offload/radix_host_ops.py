@@ -123,6 +123,19 @@ def swa_host_pool(cache: Any) -> Any:
     return cache.host_pool_group.get_pool(PoolName.SWA)
 
 
+def draft_swa_host_pool(cache: Any) -> Any:
+    """The host pool of windowed draft KV (``PoolName.DRAFT_SWA``), or None.
+
+    Only ranks that host an all-SWA draft sidecar (such as the last PP stage on
+    prefill and its paired decode rank) hold this pool. It shares page ids 1-to-1
+    with ``PoolName.SWA``.
+    """
+    group = getattr(cache, "host_pool_group", None)
+    if group is None:
+        return None
+    return group.get_pool(PoolName.DRAFT_SWA)
+
+
 def window_tokens(cache: Any, page_size: int) -> int:
     """The sliding window in tokens, rounded up to whole pages; 0 on a
     full-only model."""

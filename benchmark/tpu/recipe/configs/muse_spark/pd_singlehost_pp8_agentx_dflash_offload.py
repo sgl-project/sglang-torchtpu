@@ -1,0 +1,201 @@
+"""Muse Spark AgentX P/D with PP8 prefill + TP8 megakernel decode + DRAM offload + DFlash2.
+
+Prefill runs PP=8, TP=1, EP=1 (SGLANG_TPU_MUSE_PP_PREFILL=1) over FP8
+SEQ_ALONG_LANE target KV and BF16 fused windowed DFlash2 draft KV, with
+write-through Raiden HiCache, session-aware radix caching (X-Correlation-ID),
+and prefill-to-decode DRAM offload
+(SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM=1).
+
+Decode runs TP=8, EP=1, PP=1 with the Muse TP decode megakernel
+(SGLANG_TPU_MUSE_MEGAKERNEL=1), DFlash2 Pallas TPU megakernel
+(SGLANG_TPU_DFLASH2_MEGAKERNEL=1), Raiden pipeline transfer
+(SGLANG_RAIDEN_PIPELINE_TRANSFER=1), and opaque PP-stage backing-store host
+pools (SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE=8, matching Prefill's
+SGLANG_PP_LAYER_PARTITION="7,8,8,8,8,8,8,7"). Rank r of Decode backs stage
+PP_r of Prefill (and rank 7 backs PP7's PoolName.DRAFT_SWA sidecar).
+"""
+
+import os
+from copy import deepcopy
+
+from benchmark.tpu.recipe.configs.muse_spark.server import CONFIG as TP8_CONFIG
+from benchmark.tpu.recipe.configs.muse_spark.server_pp8 import CONFIG as PP8_CONFIG
+from benchmark.tpu.recipe.configs.muse_spark.windowed_draft import (
+    default_dir as default_windowed_draft_dir,
+)
+
+GROUP = {
+    "hosts": 1 + int(os.environ.get("NUM_DECODE_HOSTS", "1")),
+    "prefill_engines": 1,
+    "decode_engines": int(os.environ.get("NUM_DECODE_HOSTS", "1")),
+}
+
+MODEL_PATH = os.environ.get(
+    "MUSE_SPARK_MODEL", "/models/meta-models/Muse-Spark-Open-816B-A42B-NVFP4"
+)
+DRAFT_MODEL = os.environ.get("MUSE_SPARK_DRAFT_MODEL", default_windowed_draft_dir())
+CHUNK = int(os.environ.get("PREFILL_CHUNK", "8192"))
+VERIFY_WIDTH = int(os.environ.get("DFLASH_VERIFY_WIDTH", "4"))
+_CTX_ENV = os.environ.get("CONTEXT_LENGTH", "")
+CONTEXT_LENGTH = int(_CTX_ENV) if _CTX_ENV else None
+DECODE_MAX_RUNNING = int(os.environ.get("DECODE_MAX_RUNNING", "32"))
+SWA_FULL_TOKENS_RATIO = float(os.environ.get("SWA_FULL_TOKENS_RATIO", "0.0625"))
+# Use hicache_ratio on PP8 prefill by default so every stage (5 vs 6 SWA layers
+# and stage 7's DRAFT_SWA) gets the exact same host token capacity. Optional
+# PREFILL_HICACHE_GB overrides it explicitly (e.g. for small-cache offload tests).
+PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "2.0"))
+_PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "")
+PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
+DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "72"))
+HICACHE_SWA_FRACTION = float(os.environ.get("HICACHE_SWA_FRACTION", "0.3"))
+PP_LAYER_PARTITION = os.environ.get("SGLANG_PP_LAYER_PARTITION", "7,8,8,8,8,8,8,7")
+
+if CHUNK % 1024:
+    raise ValueError(f"PREFILL_CHUNK={CHUNK}: the PP stage program tiles rows by 1024")
+
+_COMMON_ARGS = {
+    "model_path": MODEL_PATH,
+    "served_model_name": os.environ.get(
+        "SERVED_MODEL_NAME", "meta-models/Muse-Spark-Open-816B-A42B-NVFP4"
+    ),
+    "host": "0.0.0.0",
+    "context_length": CONTEXT_LENGTH,
+    "attention_backend": "pallas_tpu_rpa_batched",
+    "page_size": 256,
+    "kv_cache_dtype": "fp8_e4m3",
+    "swa_full_tokens_ratio": SWA_FULL_TOKENS_RATIO,
+    "speculative_algorithm": "DFLASH",
+    "speculative_draft_model_path": DRAFT_MODEL,
+    "speculative_num_draft_tokens": VERIFY_WIDTH,
+    "speculative_draft_attention_backend": "pallas_tpu_rpa_v3",
+    "speculative_draft_kv_cache_dtype": "bfloat16",
+    "disaggregation_transfer_backend": "raiden",
+    "enable_hierarchical_cache": True,
+    "hicache_io_backend": "raiden",
+    "hicache_mem_layout": "page_first_fused",
+    "hicache_write_policy": "write_through",
+    "hicache_swa_fraction": HICACHE_SWA_FRACTION,
+    "enable_metrics": True,
+    "skip_server_warmup": True,
+    "sampling_backend": "pytorch",
+    "dist_timeout": 3600,
+    "disable_radix_cache": False,
+}
+
+_COMMON_ENVS = {
+    "FORCE_SINGLE_HOST": None,
+    "ENABLE_COMPILE_CACHE": "0",
+    "LB_PORT": os.environ.get("LB_PORT", "8000"),
+    "HEALTH_TIMEOUT": os.environ.get("WAIT_SECS", "3600"),
+    "SGLANG_RAIDEN_KV_PORT": os.environ.get("SGLANG_RAIDEN_KV_PORT", "31000"),
+    "SGLANG_TPU_USE_SEQ_ALONG_LANE_KV": "1",
+    "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER": "1",
+    "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM": "1",
+    "SGLANG_PP_LAYER_PARTITION": PP_LAYER_PARTITION,
+    "SGLANG_HICACHE_QUIET_SYNC_EVERY": "50",
+    "TPU_PREMAPPED_BUFFER_SIZE": "4294967296",
+    "SGLANG_TIMEOUT_KEEP_ALIVE": "900",
+    "SGLANG_SPEC_TP_SYNC": "rng",
+}
+
+PREFILL_CONFIG = deepcopy(PP8_CONFIG)
+PREFILL_CONFIG["server_args"].update(
+    **_COMMON_ARGS,
+    port=int(os.environ.get("PREFILL_PORT", "30000")),
+    disaggregation_mode="prefill",
+    disaggregation_bootstrap_port=int(os.environ.get("BOOTSTRAP_PORT", "8998")),
+    chunked_prefill_size=CHUNK,
+    max_prefill_tokens=CHUNK,
+    tpu_compile_tokens=sorted({1024, 2048, 4096, CHUNK}),
+    max_running_requests=int(
+        os.environ.get("PREFILL_MAX_RUNNING", "32" if CHUNK >= 8192 else "64")
+    ),
+    schedule_policy="fcfs",
+    prefill_chunk_share_min_tokens=1024,
+    hicache_ratio=PREFILL_HICACHE_RATIO,
+    **(dict(hicache_size=PREFILL_HICACHE_GB) if PREFILL_HICACHE_GB is not None else {}),
+    enable_session_radix_cache=True,
+    session_id_header="X-Correlation-ID",
+    session_leaf_at_prompt_end=True,
+    session_coverage_host_only=True,
+)
+PREFILL_CONFIG["runtime_env"].update(
+    **_COMMON_ENVS,
+    SGLANG_TPU_MUSE_PP_PREFILL="1",
+    SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE=os.environ.get(
+        "CHUNK_INSERT_STRIDE", "16384"
+    ),
+    SGLANG_TPU_RPA_EXP2_SOFTMAX="1",
+    SGLANG_TPU_RPA_ONES_V="1",
+    SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK="1",
+    SGLANG_TPU_RPA_TRANSPOSED="1",
+)
+# Offload the expert-sorted lhs gather to SparseCore under the first w13 gemm.
+_prefill_env = PREFILL_CONFIG["runtime_env"]
+_prefill_env["LIBTPU_INIT_ARGS"] = " ".join(
+    [
+        flag
+        for flag in _prefill_env["LIBTPU_INIT_ARGS"].split()
+        if not flag.startswith("--xla_tpu_offload_gather_to_sparsecore=")
+    ]
+    + ["--xla_tpu_offload_gather_to_sparsecore=true"]
+)
+
+_DECODE_BS = sorted(
+    {
+        b
+        for b in (1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64)
+        if b <= DECODE_MAX_RUNNING
+    }
+    | {DECODE_MAX_RUNNING}
+)
+DECODE_CONFIG = deepcopy(TP8_CONFIG)
+DECODE_CONFIG["server_args"].update(
+    **_COMMON_ARGS,
+    port=int(os.environ.get("DECODE_PORT", "30000")),
+    disaggregation_mode="decode",
+    disaggregation_decode_enable_radix_cache=True,
+    hicache_size=DECODE_HICACHE_GB,
+    max_running_requests=DECODE_MAX_RUNNING,
+    torch_compile_max_bs=DECODE_MAX_RUNNING,
+    tpu_compile_bs=_DECODE_BS,
+    mem_fraction_static=float(os.environ.get("DECODE_MEM_FRACTION", "0.90")),
+    scheduler_recv_interval=int(os.environ.get("DECODE_RECV_INTERVAL", "4")),
+)
+DECODE_CONFIG["runtime_env"].update(
+    **_COMMON_ENVS,
+    SGLANG_RAIDEN_PIPELINE_TRANSFER="1",
+    SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE="8",
+    SGLANG_RAIDEN_PIPELINE_COORD_WORKERS=os.environ.get(
+        "RAIDEN_PIPELINE_COORD_WORKERS", "4"
+    ),
+    SGLANG_INIT_NEW_TOKEN_RATIO="1.0",
+    SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR="1.0",
+    SGLANG_TPU_MUSE_MEGAKERNEL="1",
+    SGLANG_TPU_MUSE_MK_OPT="1",
+    SGLANG_TPU_MUSE_MK_QBLOCK=os.environ.get("MUSE_MK_QBLOCK", "256"),
+    SGLANG_TPU_MUSE_MK_EXPERT_GROUP=os.environ.get("MUSE_MK_EXPERT_GROUP", "15"),
+    SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS="512",
+    SGLANG_TPU_MK_SAL_FP8_DOT=os.environ.get("MUSE_MK_SAL_FP8_DOT", "2"),
+    SGLANG_TPU_MK_FOLD_ATTN_SCALE="1",
+    SGLANG_TPU_MUSE_MK_ATTN_COL_MASK="1",
+    SGLANG_TPU_MUSE_MK_MAX_ROWS=str(max(256, DECODE_MAX_RUNNING * VERIFY_WIDTH)),
+    SGLANG_TPU_ENABLE_NN_MODULE_GUARD_FILTER="1",
+    SGLANG_TPU_DECODE_SKIP_GUARD_EVAL="1",
+    SGLANG_TPU_ALLOW_SPEC_RECOMPILE="0",
+    SGLANG_TPU_DFLASH2_MEGAKERNEL="1",
+    SGLANG_TPU_DFLASH2_MK_WEIGHT_DTYPE=os.environ.get("DFLASH2_MK_WEIGHT_DTYPE", "fp8"),
+    SGLANG_TPU_DFLASH2_MK_TARGET_LM_DTYPE=os.environ.get(
+        "DFLASH2_MK_TARGET_LM_DTYPE", "fp8"
+    ),
+)
+if os.environ.get("SGLANG_SIMULATE_ACC_LEN"):
+    DECODE_CONFIG["runtime_env"]["SGLANG_SIMULATE_ACC_LEN"] = os.environ[
+        "SGLANG_SIMULATE_ACC_LEN"
+    ]
+    DECODE_CONFIG["runtime_env"]["SGLANG_SIMULATE_ACC_METHOD"] = os.environ.get(
+        "SGLANG_SIMULATE_ACC_METHOD", "match-expected"
+    )
+    DECODE_CONFIG["runtime_env"]["SGLANG_SIMULATE_ACC_TOKEN_MODE"] = os.environ.get(
+        "SGLANG_SIMULATE_ACC_TOKEN_MODE", "real-draft-token"
+    )

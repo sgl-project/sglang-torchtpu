@@ -106,14 +106,34 @@ class RaidenFutureEvent:
 # Above every rank's Raiden KV port block on the node (PORTS_PER_RANK ports
 # per worker, well under 64 workers).
 HOST_POOL_CONTROL_PORT_OFFSET = PORTS_PER_RANK * 64
-# A rank's full KV pool, and the sliding-window pool of a hybrid model.
-HOST_POOLS_PER_RANK = 2
+# A rank's full KV pool, the sliding-window pool of a hybrid model, and an
+# optional windowed draft sidecar pool (DRAFT_SWA).
+HOST_POOLS_PER_RANK = 3
 _host_pools_built = 0
 
 
+def _host_pool_worker_rank() -> int:
+    """Node-unique worker rank across pipeline stages and attention-TP ranks.
+
+    Under PP>1, TP=1 every stage has TP rank 0; incorporating PP rank keeps
+    each stage's host-pool control ports disjoint on a shared host.
+    """
+    tp_rank = get_tensor_model_parallel_rank()
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        pp_rank = int(parallel.pp_rank) if int(parallel.pp_size) > 1 else 0
+        tp_size = int(parallel.tp_size) if pp_rank > 0 else 1
+    except Exception:  # noqa: BLE001 - uninitialized runtime context in unit tests
+        return tp_rank
+    return pp_rank * tp_size + tp_rank
+
+
 def host_control_port_candidates():
-    """Ports for a host pool's control server: a deterministic one per TP rank
-    and host pool above the Raiden KV ports first, then free ephemeral ports.
+    """Ports for a host pool's control server: a deterministic one per worker
+    rank and host pool above the Raiden KV ports first, then free ephemeral
+    ports.
 
     A port found free by ``get_free_port`` is bound only later, by the native
     constructor, and the kernel can hand it to an outgoing connection in
@@ -126,7 +146,7 @@ def host_control_port_candidates():
     global _host_pools_built
     index, _host_pools_built = _host_pools_built, _host_pools_built + 1
     if index < HOST_POOLS_PER_RANK:
-        rank = get_tensor_model_parallel_rank()
+        rank = _host_pool_worker_rank()
         yield (
             envs.SGLANG_RAIDEN_KV_PORT.get()
             + HOST_POOL_CONTROL_PORT_OFFSET
