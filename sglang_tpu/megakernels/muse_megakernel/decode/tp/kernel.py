@@ -2018,7 +2018,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
 
         k.drain_o_rs_sends = drain_o_rs_sends
 
-        active_ycu = bool(c.row_tile and R >= 64)
+        active_ycu = bool(c.row_tile and R >= 32)
         k.active_ycu = active_ycu
         if c.row_tile and "wunpool" in ws.ranges:
             t0_u_, t1_u_end_, tk_u_, tn_u_, nn_u_, dt_u_ = ws.ranges["wunpool"]
@@ -2029,8 +2029,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 and c.pair_ag >= 1
                 and not c.pipe_ag
                 and not pipe_u
-                and Rc >= 8
-                and Rc % 8 == 0
+                and (Rc == 4 or (Rc >= 8 and Rc % 8 == 0))
                 and (t1_u_end_ - t0_u_) == 2
                 and tk_u_ == He // 2
                 and nn_u_ == 1
@@ -2046,7 +2045,11 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             if not can_fuse_u_unpool:
                 return
             ik_u = coll.kinds["u"]
-            u_src = S["pad_u"].at[me] if c.tiled_vmem_y >= 2 else S["u_send"]
+            u_src = (
+                S["pad_u"].at[me]
+                if (c.tiled_vmem_y >= 2 or _alias_u_padu(c))
+                else S["u_send"]
+            )
             partner_u = jnp.bitwise_xor(me, 1)
             for _ in range(3):
                 pltpu.make_async_remote_copy(
