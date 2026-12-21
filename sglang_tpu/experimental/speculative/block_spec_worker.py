@@ -41,6 +41,7 @@ from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolic
 from sglang_tpu.compilation.recompilation_checker import (
     snapshot_recompilation_baseline,
 )
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.speculative.base_spec_worker import (
     TpuSpecWorker,
 )
@@ -150,7 +151,27 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # The ring holds no prefix and spans no target locs: nothing to back up.
         if self._block_draft_worker.kv_ring is not None:
             return HiCacheDraftPlan()
-        return super()._build_hicache_draft_plan()
+        if getattr(self._block_draft_worker, "dflash2_megakernel", None) is not None:
+            # Under PD decode DRAM offload, Decode's host RAM stores Prefill's
+            # offloaded windowed draft KV (PoolName.DRAFT_SWA) even when a
+            # megakernel reads its internal ring during decode steps. Expose
+            # the Raiden ingress draft pool so pd_decode_swa_hicache builds the
+            # matching DRAFT_SWA host pool.
+            if not (
+                get_disagg().disaggregation_mode == "decode"
+                and tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
+            ):
+                return HiCacheDraftPlan()
+        plan = super()._build_hicache_draft_plan()
+        draft_cfg = getattr(getattr(self, "_draft_runner", None), "model_config", None)
+        if draft_cfg is not None:
+            for pool in getattr(plan, "device_pools", ()) or ():
+                if pool is not None:
+                    pool._draft_model_config = draft_cfg
+                    swa_pool = getattr(pool, "swa_kv_pool", None)
+                    if swa_pool is not None:
+                        swa_pool._draft_model_config = draft_cfg
+        return plan
 
     def init_cuda_graphs(self) -> None:
         super().init_cuda_graphs()
