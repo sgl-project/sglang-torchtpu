@@ -398,9 +398,26 @@ def _fill_fold_lhs(lhs_ref, h_ref, fold_v_ref, R: int, H: int, Hl: int = 1024):
 
 
 def _finish_combine_row(
-    ysum_tiles, is_live, smr, pw_row: int, wk_r, u_send_ref, r, c: MKConfig
+    ysum_tiles,
+    is_live,
+    smr,
+    pw_row: int,
+    wk_r,
+    u_send_ref,
+    r,
+    c: MKConfig,
+    *,
+    stage_u_ref=None,
+    stage_amax_slot0: int = 4,
 ):
-    """Apply post-expert RMSNorm, weighted top-k combine, and u_send pack on tiled ``ysum_tiles``."""
+    """Apply post-expert RMSNorm, weighted top-k combine, and u_send pack on tiled ``ysum_tiles``.
+
+    When ``stage_u_ref`` is provided (f32 ``[>= 8, 8, He]``), stages the unquantized f32 row
+    ``u`` into ``stage_u_ref[r, 0:1]`` and its per-lane ``amax`` into
+    ``stage_u_ref[stage_amax_slot0 + r, 0:1, :LANE]`` (sublane-0 aligned for dynamic ``r``)
+    so the caller can run one batched multi-row ``_pack_int8_scaled_tiles`` pass across all
+    ``Rc`` rows instead of ``Rc`` single-row packs.
+    """
     He = c.expert_hidden
     n_tiles = He // LANE
     ysc_tiles = []
@@ -431,6 +448,11 @@ def _finish_combine_row(
             u_tiles.append(ut)
             ua = jnp.abs(ut)
             u_amax = ua if u_amax is None else jnp.maximum(u_amax, ua)
+        if stage_u_ref is not None:
+            for t in range(n_tiles):
+                stage_u_ref[r, pl.ds(0, 1), pl.ds(t * LANE, LANE)] = u_tiles[t]
+            stage_u_ref[stage_amax_slot0 + r, pl.ds(0, 1), pl.ds(0, LANE)] = u_amax
+            return
         q_tiles = n_tiles // 4
         quarters = [
             jnp.concatenate(u_tiles[b * q_tiles : (b + 1) * q_tiles], axis=-1)
