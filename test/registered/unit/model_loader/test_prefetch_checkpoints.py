@@ -283,6 +283,46 @@ class TestPrefetchCheckpoints(CustomTestCase):
             )
 
     @patch("torch.distributed.is_initialized", return_value=False)
+    def test_deferred_drop_cache_waits_for_the_last_shard(self, _):
+        """With defer_drop_cache, no shard is dropped while others are still
+        being read; all of them are dropped once the last one has loaded."""
+        for name, make_iterator in (
+            (
+                "single",
+                lambda paths: safetensors_weights_iterator(
+                    paths, drop_cache_after_load=True, defer_drop_cache=True
+                ),
+            ),
+            (
+                "buffered",
+                lambda paths: buffered_multi_thread_safetensors_weights_iterator(
+                    paths,
+                    max_workers=2,
+                    drop_cache_after_load=True,
+                    defer_drop_cache=True,
+                ),
+            ),
+        ):
+            with (
+                self.subTest(iterator=name),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                paths = self._create_safetensors_files(tmpdir, num_shards=3)
+                events = []
+                with patch(
+                    "sglang.srt.model_loader.weight_utils._drop_file_cache_after_load",
+                    side_effect=lambda path: events.append(("drop", path)),
+                ):
+                    for tensor_name, _tensor in make_iterator(paths):
+                        events.append(("load", tensor_name))
+
+                loads = [i for i, (kind, _) in enumerate(events) if kind == "load"]
+                drops = [i for i, (kind, _) in enumerate(events) if kind == "drop"]
+                self.assertEqual(len(loads), 6)
+                self.assertGreater(min(drops), max(loads))
+                self.assertEqual([events[i][1] for i in drops], paths)
+
+    @patch("torch.distributed.is_initialized", return_value=False)
     def test_fastsafetensors_drops_only_the_rank_owned_file(self, _):
         events = []
         test_case = self
@@ -541,6 +581,25 @@ class TestPrefetchDispatch(CustomTestCase):
         mock_buffered.assert_called_once()
         mock_single.assert_not_called()
         self.assertEqual(self._override_notices(mock_log), [])
+
+    def test_drop_cache_is_deferred_only_while_prefetching(self):
+        for prefetch in (True, False):
+            loader = self._make_loader({"enable_multithread_load": True})
+            p_prep, p_model, p_buffered, p_single, p_log = self._patch_dispatch(
+                prefetch=prefetch, drop_cache=True
+            )
+            with (
+                self.subTest(prefetch=prefetch),
+                p_prep,
+                p_model,
+                p_buffered as mock_buffered,
+                p_single,
+                p_log,
+            ):
+                self._run(loader)
+            kwargs = mock_buffered.call_args.kwargs
+            self.assertTrue(kwargs["drop_cache_after_load"])
+            self.assertEqual(kwargs["defer_drop_cache"], prefetch)
 
     def test_startup_prefetch_reuses_existing_background_handle(self):
         """Startup commit reuses resolved shards and the active prefetch handle."""

@@ -1318,6 +1318,11 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+def _drop_files_cache_after_load(paths: List[str]) -> None:
+    for path in paths:
+        _drop_file_cache_after_load(path)
+
+
 def _ep_local_expert_reader(
     hf_weights_files: List[str],
     disable_mmap: bool,
@@ -1343,12 +1348,16 @@ def safetensors_weights_iterator(
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
     local_expert_range: Optional[Tuple[int, int]] = None,
+    defer_drop_cache: bool = False,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
     With ``disable_mmap`` and ``local_expert_range`` (see
     ``hardware_backend/tpu/ep_local_expert_reader``), indexed shards are read
     without the routed experts outside that range.
+
+    ``defer_drop_cache`` moves the ``drop_cache_after_load`` page-cache drop
+    from after each shard to after the last one (see the loader).
     """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
@@ -1383,10 +1392,12 @@ def safetensors_weights_iterator(
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
                 for name in f.keys():
                     yield name, f.get_tensor(name)
-        if drop_cache_after_load:
+        if drop_cache_after_load and not defer_drop_cache:
             _drop_file_cache_after_load(st_file)
     if prefetch_handle is not None:
         prefetch_handle.stop()
+    if drop_cache_after_load and defer_drop_cache:
+        _drop_files_cache_after_load(hf_weights_files)
     if ep_reader is not None:
         ep_reader.verify()
 
@@ -1588,13 +1599,15 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
     local_expert_range: Optional[Tuple[int, int]] = None,
+    defer_drop_cache: bool = False,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
     At most (max_workers + 1) shard files are in-flight at any time:
     max_workers loading concurrently + 1 prefetched and ready to yield.
     Peak CPU RAM ≈ (max_workers + 2) × shard_file_size.
-    ``local_expert_range``: as in ``safetensors_weights_iterator``.
+    ``local_expert_range`` and ``defer_drop_cache``: as in
+    ``safetensors_weights_iterator``.
     """
     prefetch_handle = None
     if prefetch and not disable_mmap:
@@ -1650,13 +1663,15 @@ def buffered_multi_thread_safetensors_weights_iterator(
                 for name in sorted(state_dict.keys()):
                     yield name, state_dict[name]
                 del state_dict
-                if drop_cache_after_load:
+                if drop_cache_after_load and not defer_drop_cache:
                     # DONTNEED reduces page-cache pressure after copying weights,
                     # but later mmap-backed tensor access may fault pages again.
                     _drop_file_cache_after_load(st_file)
                 pbar.update(1)
     if prefetch_handle is not None:
         prefetch_handle.stop()
+    if drop_cache_after_load and defer_drop_cache:
+        _drop_files_cache_after_load(hf_weights_files)
     if ep_reader is not None:
         ep_reader.verify()
 
