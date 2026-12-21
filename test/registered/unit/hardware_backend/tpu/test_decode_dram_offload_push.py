@@ -31,6 +31,10 @@ from sglang_tpu.disaggregation.decode_dram_offload.dram_offload_hooks import (
     DecodeDramOffloadExtension,
     PrefillDramOffloadExtension,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_prefix_puller import (
+    PrefillDramPrefixPuller,
+)
+from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import RankLockstep
 from sglang_tpu.disaggregation.raiden.serde import (
     VictimAck,
     VictimPush,
@@ -156,6 +160,33 @@ class TestPrefillPusher(PrefillPusherFixture, CustomTestCase):
             result = self.pusher._pick_coldest_host_leaf()
         self.assertIsNot(result[1], coldest)
         self.assertEqual((paged.call_count, copied.call_count), (1, 1))
+
+    def test_a_commit_tracks_its_route_without_copying_the_path(self):
+        """Every request's commit tracks its leaf on every rank, so it reads
+        only path lengths; a recalled path still records its length."""
+        tokens = list(range(400, 408))
+        insert_tokens(self.cache, self.allocator, tokens)
+        self.peers[3] = ("10.0.0.3", 5003)
+        with patch.object(
+            prefill_dram_victim_pusher, "path_tokens", wraps=radix_host_ops.path_tokens
+        ) as copied:
+            self.pusher.note_decode_of(pushed_req(room=3, tokens=tokens), recalled=True)
+        copied.assert_not_called()
+        leaf = next(n for n, peer in self.pusher._routes.items() if peer[1] == 5003)
+        self.assertEqual(self.pusher._pushed_len[leaf], len(tokens))
+
+    def test_routes_with_equal_access_stamps_are_ordered_by_fingerprint(self):
+        """Ranks break ties by the branch content, as before tracking stopped
+        fingerprinting every commit; untied routes need no fingerprint."""
+        routes = list(self.pusher._routes)
+        for node in routes:
+            node.last_access_time = 5.0
+        expected = min(routes, key=self.pusher._fingerprint)
+        self.assertIs(self.pusher._pick_coldest_host_leaf()[1], expected)
+        routes[0].last_access_time = 4.0
+        with patch.object(self.pusher, "_fingerprint") as fingerprint:
+            self.assertIs(self.pusher._pick_coldest_host_leaf()[1], routes[0])
+        fingerprint.assert_not_called()
 
     def test_stored_victim_path_evicts_in_the_same_order_on_every_rank(self):
         """A stored victim's path must take unique access stamps, each older
@@ -404,6 +435,57 @@ def _decode_end():
     return DecodeDramOffloadExtension(landing=MagicMock(), source=MagicMock())
 
 
+class TestPrefillStepAgreement(PrefillPusherFixture, CustomTestCase):
+    """The prefill end agrees on a whole step at once: queued recalls, the
+    pushes in flight and the next victim share one collective."""
+
+    def test_a_busy_step_agrees_once_and_votes_on_a_freed_slot_next(self):
+        recall = PrefillDramPrefixPuller(
+            offload_context(cache=self.cache, channel=self.mgr)
+        )
+        self.mgr.take_prefix_offer.return_value = None
+        self.mgr.prefix_ready.return_value = None
+        extension = PrefillDramOffloadExtension(recall=recall, push=self.pusher)
+        queue = SimpleNamespace(
+            queue=[pushed_req(room=7, tokens=list(range(300, 308)))],
+            scheduler=SimpleNamespace(
+                tree_cache=self.cache,
+                waiting_queue=[],
+                running_batch=SimpleNamespace(is_empty=lambda: False),
+            ),
+        )
+        lockstep = self.pusher.lockstep
+        with (
+            patch.object(dram_offload_hooks, "_extension", return_value=extension),
+            patch.object(prefill_dram_victim_pusher, "MAX_INFLIGHT", 1),
+            patch.object(lockstep, "reduce", wraps=lockstep.reduce) as reduce,
+        ):
+
+            def step():
+                reduce.reset_mock()
+                dram_offload_hooks._move_bootstrapped(
+                    MagicMock(return_value=[]), queue, []
+                )
+                return reduce.call_count
+
+            step()
+            self.assertTrue(self.pusher.has_pushes_in_flight())
+            sent = self.mgr.send_victim_push.call_args.kwargs
+            # Recall status, an unanswered push and a vote without a free slot.
+            self.assertEqual(step(), 1)
+            self.assertTrue(self.pusher.has_pushes_in_flight())
+            self.replies[sent["seq"]] = True
+            self.host.transfer.complete("sent")
+            # The push settles; the ranks voted before it did.
+            self.assertEqual(step(), 1)
+            self.assertEqual(self.pusher.stats["stored"], 1)
+            self.assertFalse(self.pusher.has_pushes_in_flight())
+            self.mgr.send_victim_push.assert_called_once()
+            # The freed slot takes the other session on the next vote.
+            step()
+            self.assertEqual(self.mgr.send_victim_push.call_count, 2)
+
+
 class TestPrefillQueueHooks(CustomTestCase):
     """The plugin's wrappers of the prefill bootstrap queue and scheduler:
     core is unchanged, so every step of the prefill's end is driven here."""
@@ -422,14 +504,31 @@ class TestPrefillQueueHooks(CustomTestCase):
             dram_offload_hooks, "_extension", return_value=extension
         )
 
+    def _agreeing(self, extension, *, recall_rows=None, settle_rows=None):
+        """The prefill end's step parts, agreed by a single rank."""
+        extension.push.lockstep = RankLockstep()
+        extension.recall.step_rows.return_value = recall_rows
+        extension.push.settle_rows.return_value = settle_rows
+        extension.push.vote_row.return_value = [0] * 7
+        extension.recall.finish_step.return_value = False
+        extension.push.retire_agreed.return_value = False
+
     def test_queue_step_is_driven_before_and_settled_after(self):
         calls = []
         extension = _prefill_end()
-        extension.recall.advance.side_effect = lambda *a, **k: (
-            calls.append("recall") or True
+        self._agreeing(
+            extension, recall_rows=[[1, 0, 0, 0]], settle_rows=[[1, 1, 0, 0]]
         )
-        extension.push._under_host_pressure.return_value = True
-        extension.push.advance.side_effect = lambda **k: calls.append("push")
+        for part, name in (
+            (extension.recall.step_rows, "recall rows"),
+            (extension.push.settle_rows, "settle rows"),
+            (extension.push.vote_row, "vote"),
+            (extension.recall.finish_step, "recall"),
+            (extension.push.retire_agreed, "retire"),
+            (extension.push.start_agreed_push, "start"),
+        ):
+            value = part.return_value
+            part.side_effect = lambda *a, _n=name, _v=value, **k: calls.append(_n) or _v
         extension.recall.insert_recalled_host_prefix.side_effect = lambda req: (
             calls.append("insert") or True
         )
@@ -440,13 +539,28 @@ class TestPrefillQueueHooks(CustomTestCase):
         with found:
             result = dram_offload_hooks._move_bootstrapped(upstream, queue, "dst")
         self.assertEqual(result, ["a"])
-        self.assertEqual(calls, ["recall", "push", "pop", "insert", "note", "drop"])
-        extension.recall.advance.assert_called_once_with(
-            queue.queue, waiting_reqs=["waiting"], push_under_pressure=True
+        self.assertEqual(
+            calls,
+            [
+                "recall rows",
+                "settle rows",
+                "vote",
+                "recall",
+                "retire",
+                "start",
+                "pop",
+                "insert",
+                "note",
+                "drop",
+            ],
         )
-        extension.push.advance.assert_called_once_with(
-            serving=True, selection_agreed=True
+        extension.recall.step_rows.assert_called_once_with(
+            queue.queue, waiting_reqs=["waiting"]
         )
+        extension.push.vote_row.assert_called_once_with(serving=True)
+        extension.recall.finish_step.assert_called_once_with([[1, 0, 0, 0]])
+        extension.push.retire_agreed.assert_called_once_with([[1, 1, 0, 0]])
+        extension.push.start_agreed_push.assert_called_once_with([0] * 7, [0] * 7)
         extension.recall.insert_recalled_host_prefix.assert_called_once_with("a")
         extension.push.note_decode_of.assert_called_once_with("a", recalled=True)
         extension.recall.drop_departed.assert_called_once_with(queue.queue)
@@ -456,14 +570,55 @@ class TestPrefillQueueHooks(CustomTestCase):
         for running in (False, True):
             with self.subTest(running=running):
                 extension = _prefill_end()
+                self._agreeing(extension)
                 queue, found = self._queue(extension, queued=False, running=running)
                 with found:
                     dram_offload_hooks._move_bootstrapped(
                         MagicMock(return_value=[]), queue, []
                     )
-                extension.push.advance.assert_called_once_with(
-                    serving=running, selection_agreed=True
+                self.assertEqual(extension.push.vote_row.called, running)
+                self.assertEqual(extension.push.start_agreed_push.called, running)
+
+    def test_parts_of_a_step_are_agreed_in_one_collective(self):
+        extension = _prefill_end()
+        self._agreeing(
+            extension, recall_rows=[[1, 0, 0, 0]], settle_rows=[[1, 1, 0, 0]]
+        )
+        extension.push.vote_row.return_value = [1, 2, 3, 4, 5, 6, 7]
+        queue, found = self._queue(extension)
+        with (
+            found,
+            patch.object(
+                extension.push.lockstep,
+                "reduce",
+                wraps=extension.push.lockstep.reduce,
+            ) as reduce,
+        ):
+            dram_offload_hooks._move_bootstrapped(MagicMock(return_value=[]), queue, [])
+        reduce.assert_called_once()
+        extension.push.start_agreed_push.assert_called_once_with(
+            [1, 2, 3, 4, 5, 6, 7], [1, 2, 3, 4, 5, 6, 7]
+        )
+
+    def test_no_push_starts_in_a_step_whose_outcomes_changed_the_pick(self):
+        """The victim is picked before the step's outcomes: a read that
+        reserves host pages or a push that settles makes the next step vote
+        again, so a session its decode now partly holds is pushed as a tail."""
+        for read_started, push_settled in ((True, False), (False, True)):
+            with self.subTest(read_started=read_started, push_settled=push_settled):
+                extension = _prefill_end()
+                self._agreeing(
+                    extension, recall_rows=[[0, 0, 0, 1]], settle_rows=[[1, 1, 0, 0]]
                 )
+                extension.recall.finish_step.return_value = read_started
+                extension.push.retire_agreed.return_value = push_settled
+                queue, found = self._queue(extension)
+                with found:
+                    dram_offload_hooks._move_bootstrapped(
+                        MagicMock(return_value=[]), queue, []
+                    )
+                extension.push.drop_vote.assert_called_once_with()
+                extension.push.start_agreed_push.assert_not_called()
 
     def test_memory_release_first_lets_go_of_the_pages_of_the_prefill_end(self):
         calls = []

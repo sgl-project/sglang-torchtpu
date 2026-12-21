@@ -24,6 +24,7 @@ import time
 from typing import Any, Callable, Optional, Union
 
 import msgspec
+import torch.distributed as dist
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeTransferQueue
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -182,6 +183,39 @@ def _decode_init_kv_manager(upstream: Callable, queue: DecodePreallocQueue) -> A
     return manager
 
 
+def _step_prefill_end(
+    extension: PrefillDramOffloadExtension, queue: Any, *, serving: bool
+) -> None:
+    """One agreement of the attention-TP ranks per step for the whole prefill
+    end: the recall status of the bootstrap queue, the outcome of each push in
+    flight and, while serving, the pick of the next victim. Each part is there
+    on every rank or on none: intake, queue moves and push outcomes are
+    synchronized across the ranks."""
+    recall, push = extension.recall, extension.push
+    recall_rows = recall.step_rows(
+        queue.queue, waiting_reqs=queue.scheduler.waiting_queue
+    )
+    settle_rows = push.settle_rows()
+    # A rank that is not under host pressure picks nothing, so no push starts.
+    vote = push.vote_row(serving=True) if serving else None
+    # MIN of a value and of its negation gives its minimum and maximum.
+    votes = None if vote is None else [vote, [-v for v in vote]]
+    status, settled, voted = push.lockstep.reduce_parts(
+        [recall_rows, settle_rows, votes], dist.ReduceOp.MIN
+    )
+    changed = status is not None and recall.finish_step(status)
+    changed = settled is not None and push.retire_agreed(settled) or changed
+    if voted is not None:
+        # The pick predates this step's outcomes: a started read may have
+        # reserved host pages, and a settled push changed what the decodes
+        # hold. The next step votes again.
+        if changed:
+            push.drop_vote()
+        else:
+            push.start_agreed_push(voted[0], [-v for v in voted[1]])
+    push.log_stats()
+
+
 def _move_bootstrapped(upstream: Callable, queue: Any, *args, **kwargs) -> Any:
     """Wraps ``PrefillBootstrapQueue.move_bootstrapped``: drive the prefill's
     end before the step, settle the requests that left bootstrap after it."""
@@ -191,19 +225,7 @@ def _move_bootstrapped(upstream: Callable, queue: Any, *args, **kwargs) -> Any:
         bool(queue.queue or scheduler.waiting_queue)
         or not scheduler.running_batch.is_empty()
     )
-    # Intake and queue moves are synchronized across attention-TP ranks. Only
-    # their shared idle state can skip selection without a pressure vote.
-    # With bootstrap requests, piggyback the vote on recall-status agreement.
-    selection_agreed = extension.recall.advance(
-        queue.queue,
-        waiting_reqs=scheduler.waiting_queue,
-        push_under_pressure=extension.push._under_host_pressure()
-        if queue.queue
-        else None,
-    )
-    extension.push.advance(
-        serving=serving, selection_agreed=selection_agreed if queue.queue else True
-    )
+    _step_prefill_end(extension, queue, serving=serving)
     bootstrapped = upstream(queue, *args, **kwargs)
     # Core all-reduces the polls, so every rank bootstraps and drops the same
     # requests in a step and the tree inserts below are in step.
