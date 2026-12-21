@@ -575,21 +575,30 @@ class PrefillDramVictimPusher:
         """Register the leaf's host pages as the sources of the decode's reads:
         the full pages, and on a hybrid model the window pages (plus optional
         windowed draft sidecar sharing SWA page ids) under the same UUID on
-        their own pools. An accepted registration stays in ``read_ids`` when a
-        later one is refused: it drains before the push settles."""
+        their own pools. Any registration accepted before a later one fails is
+        provably unpublished (VICTIM_PUSH is never sent) and withdrawn
+        immediately when the channel supports it."""
+
+        def _withdraw_on_failure() -> bool:
+            withdraw = getattr(self._channel, "withdraw_unpublished_reads", None)
+            if callable(withdraw) and push.read_ids:
+                withdraw(list(push.read_ids))
+                push.read_ids.clear()
+            return False
+
         for swa, part in ((False, pages), (True, swa_pages)):
             if not part:
                 continue
             read_id = victim_transfer_id(self._namespace, push.seq, swa=swa)
             if not self._channel.register_host_read(read_id, uuid, part, swa=swa):
-                return False
+                return _withdraw_on_failure()
             push.read_ids.append(read_id)
         if swa_pages and (getattr(self._channel, "has_draft_swa", False) is True):
             read_id = victim_transfer_id(self._namespace, push.seq, draft_swa=True)
             if not self._channel.register_host_read(
                 read_id, uuid, swa_pages, draft_swa=True
             ):
-                return False
+                return _withdraw_on_failure()
             push.read_ids.append(read_id)
         return True
 

@@ -115,9 +115,10 @@ _restore_gated_caches: weakref.WeakSet[UnifiedRadixCache] = weakref.WeakSet()
 # Owned by _build_kv_cache for the duration of one cache build. While set, the
 # tree cache factory enables HiCache and _FullOnlySwaStrategy matches.
 _is_building_full_only_host_cache = False
-# The draft HiCache plan and target model config of that build.
+# The draft HiCache plan, target model config, and draft model config of that build.
 _building_draft_plan: Optional[HiCacheDraftPlan] = None
 _building_model_config: Optional[Any] = None
+_building_draft_model_config: Optional[Any] = None
 # Device pages of each full KV load a restore-gated cache's controller issued,
 # by anchor node id. An entry is in flight while the anchor is in
 # ongoing_load_back.
@@ -203,19 +204,22 @@ def swa_window_restore() -> Iterator[None]:
 def _full_only_host_cache_build(
     draft_plan: Optional[HiCacheDraftPlan],
     model_config: Optional[Any] = None,
+    draft_model_config: Optional[Any] = None,
 ) -> Iterator[None]:
     global _is_building_full_only_host_cache, _building_draft_plan
-    global _building_model_config
+    global _building_model_config, _building_draft_model_config
     assert not _is_building_full_only_host_cache, "nested full-only cache build"
     _is_building_full_only_host_cache = True
     _building_draft_plan = draft_plan
     _building_model_config = model_config
+    _building_draft_model_config = draft_model_config
     try:
         yield
     finally:
         _is_building_full_only_host_cache = False
         _building_draft_plan = None
         _building_model_config = None
+        _building_draft_model_config = None
 
 
 def _bigram_boundary(tree_cache: UnifiedRadixCache) -> int:
@@ -368,10 +372,16 @@ def _build_kv_cache(
             else ""
         ),
     )
+    draft_worker = getattr(tp_worker, "draft_worker", None)
+    draft_model_config = getattr(
+        getattr(draft_worker, "model_runner", None), "model_config", None
+    )
     # Upstream rejects decode SWA radix + HiCache before it builds the tree.
     # _create_tree_cache turns HiCache back on for this build.
     with _full_only_host_cache_build(
-        hicache_draft_plan, model_config=other_kwargs.get("model_config")
+        hicache_draft_plan,
+        model_config=other_kwargs.get("model_config"),
+        draft_model_config=draft_model_config,
     ):
         return upstream(enable_hierarchical_cache=False, **kwargs)
 
@@ -660,6 +670,7 @@ def _build_opaque_pp_host_stack(
     params: Any,
     draft_plan: Optional[HiCacheDraftPlan],
     model_config: Optional[Any],
+    draft_model_config: Optional[Any] = None,
     **controller_kwargs,
 ) -> hybrid_pool_assembler.StackBuildResult:
     """Build Decode's opaque PP-peer backing-store host stack.
@@ -725,8 +736,10 @@ def _build_opaque_pp_host_stack(
             if kind == "full" and hasattr(model_config, "get_num_kv_heads"):
                 return int(model_config.get_num_kv_heads(peer_attn_tp))
         if kind == "draft":
-            draft_cfg = getattr(draft_plan, "model_config", None) or getattr(
-                src_pool, "model_config", None
+            draft_cfg = (
+                draft_model_config
+                or getattr(draft_plan, "model_config", None)
+                or getattr(src_pool, "model_config", None)
             )
             if draft_cfg is not None and hasattr(draft_cfg, "get_swa_num_kv_heads"):
                 return int(draft_cfg.get_swa_num_kv_heads(peer_attn_tp))
@@ -1002,6 +1015,7 @@ class _FullOnlySwaStrategy(hybrid_pool_assembler.StackStrategy):
                 params=params,
                 draft_plan=_building_draft_plan,
                 model_config=_building_model_config,
+                draft_model_config=_building_draft_model_config,
                 **controller_kwargs,
             )
         return _build_full_swa_host_stack(

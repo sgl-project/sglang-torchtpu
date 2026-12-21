@@ -341,10 +341,22 @@ def _release_memory_occupation_weights(upstream: Callable, updater: Any, recv_re
     which asserts an idle engine: first let the transfers in flight settle, in
     step on every rank."""
     scheduler = updater.scheduler
+    extension = _extension(scheduler.tree_cache)
+    if (
+        isinstance(extension, PrefillDramOffloadExtension)
+        and getattr(getattr(extension.recall, "_lockstep", None), "is_pp", False)
+        is True
+    ):
+        # On PP prefill, calling _settle_host_transfers in a nested loop
+        # opens a new PPSyncSendWindow round per tick before PP0 forwards
+        # recv_reqs to PP1, exhausting the send window. Let upstream's
+        # is_fully_idle() refuse while transfers drain on ordinary scheduler
+        # iterations instead.
+        return upstream(updater, recv_req)
     for _ in range(_RELEASE_SETTLE_STEPS):
         if not _holds_pages_outside_tree(scheduler):
             break
-        _settle_host_transfers(_extension(scheduler.tree_cache))
+        _settle_host_transfers(extension)
         time.sleep(0.05)
     return upstream(updater, recv_req)
 

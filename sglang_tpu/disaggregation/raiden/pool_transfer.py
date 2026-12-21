@@ -2296,14 +2296,16 @@ class RaidenPoolTransfer:
         )
         if refusal is not None:
             raise ValueError(refusal)
-        if is_paired:
-            decode_ip, decode_port = _parse_tcp_endpoint(endpoint)
-            prefix_blocks = [int(x) for x in consumer.get("prefix_blocks", ())]
-            prefix_swa_blocks = [int(x) for x in consumer.get("prefix_swa_blocks", ())]
-            with mgr._state_lock:
-                cleared = getattr(mgr, "_cleared_rooms", None)
-                if room in mgr._aborted or (cleared is not None and room in cleared):
-                    return
+        with mgr._state_lock:
+            cleared = getattr(mgr, "_cleared_rooms", None)
+            if room in mgr._aborted or (cleared is not None and room in cleared):
+                return
+            if is_paired:
+                decode_ip, decode_port = _parse_tcp_endpoint(endpoint)
+                prefix_blocks = [int(x) for x in consumer.get("prefix_blocks", ())]
+                prefix_swa_blocks = [
+                    int(x) for x in consumer.get("prefix_swa_blocks", ())
+                ]
                 mgr._prefill.decode_addr[room] = (decode_ip, decode_port)
                 offload_channel.accept_prefix_offer_locked(
                     room, prefix_blocks, prefix_swa_blocks

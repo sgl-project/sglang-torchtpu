@@ -481,6 +481,14 @@ class DramOffloadChannel:
         through their native completion or transfer deadline."""
         return
 
+    def withdraw_unpublished_reads(self, req_ids: Sequence[str]) -> None:
+        """Withdraw registered source reads that were never advertised to any
+        peer (for example after a partial multi-pool registration failure before
+        sending VICTIM_PUSH)."""
+        with self._lock:
+            for req_id in req_ids:
+                self._withdraw_host_read_locked(req_id)
+
     def poll_host_reads(self, req_ids: Sequence[str]) -> Optional[bool]:
         """None while the transport may still read or write any of the reads' pages,
         then whether all succeeded. A read whose record is gone did not."""
@@ -523,17 +531,24 @@ class DramOffloadChannel:
                 }
             for req_id in pending:
                 transfer = self._read_transfers[req_id]
+                synthesized_failure = False
                 try:
                     status = transfer.poll_transfer(req_id)
                 except Exception as exc:
                     status = self._poll_kept_failing(req_id, exc)
                     if status is None:
                         continue
+                    synthesized_failure = True
                 else:
                     self._poll_failing_since.pop(req_id, None)
                 if status is None:
                     continue
-                transfer.forget_transfer(req_id)
+                if synthesized_failure:
+                    # Native transfer never reported terminal; withdraw rather
+                    # than forget_transfer (which rejects active transfers).
+                    transfer.withdraw_read(req_id)
+                else:
+                    transfer.forget_transfer(req_id)
                 del self._read_transfers[req_id]
                 room = self._mgr._room_of(req_id)
                 if room is not None and (status == "sent" or room not in live_rooms):

@@ -212,6 +212,14 @@ class TestEngineRefusals(CustomTestCase):
     def test_pipeline_parallelism_is_allowed_on_prefill_and_refused_on_decode(self):
         engine = supported_engine()
         engine.scheduler.server_args.pp_size = 8
+        # Non-hybrid PP offload is refused until non-hybrid opaque decode backing exists.
+        with self.assertRaisesRegex(
+            startup_validation.UnsupportedDramOffloadConfig,
+            "hybrid SWA model",
+        ):
+            validate_engine_as(engine, role="prefill")
+        engine.scheduler.model_config.is_hybrid_swa = True
+        engine.scheduler.tree_cache.tree_core.has_swa_host_pool = True
         validate_engine_as(engine, role="prefill")
         with self.assertRaisesRegex(
             startup_validation.UnsupportedDramOffloadConfig,
@@ -221,26 +229,37 @@ class TestEngineRefusals(CustomTestCase):
 
     @parameterized.expand(
         [
-            ("pp8_tp8_ok", 8, "8", 1.0, True, ""),
-            ("pp4_tp8_ok", 8, "4", 1.0, True, ""),
-            ("pp3_tp8_bad_div", 8, "3", 1.0, False, "dividing --tp-size"),
-            ("pp8_tp4_too_small", 4, "8", 1.0, False, "dividing --tp-size"),
+            ("pp8_tp8_ok", 8, "8", 1.0, True, True, ""),
+            ("pp4_tp8_ok", 8, "4", 1.0, True, True, ""),
+            ("pp8_tp8_non_hybrid_refused", 8, "8", 1.0, False, False, "hybrid SWA"),
+            ("pp3_tp8_bad_div", 8, "3", 1.0, True, False, "dividing --tp-size"),
+            ("pp8_tp4_too_small", 4, "8", 1.0, True, False, "dividing --tp-size"),
             (
                 "pp8_tp8_low_host_recv_threshold",
                 8,
                 "8",
                 0.5,
+                True,
                 False,
                 "host-receive-threshold >= 1.0",
             ),
         ]
     )
     def test_pipeline_decode_peer_pp_and_host_receive_validation(
-        self, _name, tp_size, peer_pp, host_recv_threshold, should_pass, expected_msg
+        self,
+        _name,
+        tp_size,
+        peer_pp,
+        host_recv_threshold,
+        is_hybrid_swa,
+        should_pass,
+        expected_msg,
     ):
         engine = supported_engine()
         engine.scheduler.server_args.tp_size = tp_size
         engine.disagg.disaggregation_decode_host_receive_threshold = host_recv_threshold
+        engine.scheduler.model_config.is_hybrid_swa = is_hybrid_swa
+        engine.scheduler.tree_cache.tree_core.has_swa_host_pool = is_hybrid_swa
         with (
             SWITCH.override(True),
             patch.dict(

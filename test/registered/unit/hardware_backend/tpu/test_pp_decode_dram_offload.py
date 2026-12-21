@@ -1468,6 +1468,271 @@ class TestDraftSwaOffloadRoundTrip(CustomTestCase):
             self.assertEqual(receiver.stats["dropped"], 1)
             self.assertEqual(receiver.stats["granted"], 0)
 
+    @parameterized.expand(
+        [
+            ("zero_local_prefix", 0),
+            ("one_page_local_prefix", HYBRID_PAGE),
+        ]
+    )
+    def test_concurrent_identical_prefix_recalls_do_not_compare_tensors(
+        self, _name, local_prefix_len
+    ):
+        """Two concurrent recalls sharing identical remote/SWA pages and
+        have_indices tensors must not trigger structural tensor equality in
+        _inflight_swa_tokens()."""
+        from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_prefix_puller import (
+            DramPrefixPullPlan,
+        )
+
+        cache, _alloc = hybrid_cache(window=HYBRID_PAGE * 2)
+        full_pool = cache.cache_controller.host
+        swa_pool = radix_host_ops.swa_host_pool(cache)
+        ch = MagicMock()
+        ch.has_draft_swa = False
+        ctx = DramOffloadWorkerContext(
+            cache=cache,
+            host_pool=full_pool,
+            swa_host_pool=swa_pool,
+            window_tokens=HYBRID_PAGE * 2,
+            page_size=HYBRID_PAGE,
+            channel=ch,
+            lockstep=RankLockstep(None),
+        )
+        puller = PrefillDramPrefixPuller(ctx)
+        have_a = torch.arange(local_prefix_len, dtype=torch.int64)
+        have_b = torch.arange(local_prefix_len, dtype=torch.int64)
+        puller._plans[101] = DramPrefixPullPlan(
+            plan_id=1,
+            first_page=local_prefix_len // HYBRID_PAGE,
+            num_pages=2,
+            remote=[5, 6],
+            have_indices=have_a,
+            locks=[],
+            swa_remote=[7, 8],
+        )
+        puller._plans[102] = DramPrefixPullPlan(
+            plan_id=2,
+            first_page=local_prefix_len // HYBRID_PAGE,
+            num_pages=2,
+            remote=[5, 6],
+            have_indices=have_b,
+            locks=[],
+            swa_remote=[7, 8],
+        )
+        # Zombie with allocated swa_indices adds 2 more pages; zombie with None adds 0.
+        puller._zombies.append(
+            DramPrefixPullPlan(
+                plan_id=3,
+                first_page=0,
+                num_pages=1,
+                remote=[9],
+                have_indices=have_a,
+                locks=[],
+                swa_remote=[10, 11],
+                swa_indices=torch.arange(HYBRID_PAGE * 2, dtype=torch.int64),
+            )
+        )
+        puller._zombies.append(
+            DramPrefixPullPlan(
+                plan_id=4,
+                first_page=0,
+                num_pages=1,
+                remote=[12],
+                have_indices=have_b,
+                locks=[],
+                swa_remote=[13, 14],
+                swa_indices=None,
+            )
+        )
+        self.assertEqual(puller._inflight_swa_tokens(), HYBRID_PAGE * 6)
+
+    def test_pp_memory_release_skips_nested_settlement_loop(self):
+        """On PP prefill, _release_memory_occupation_weights must not call
+        _settle_host_transfers in a loop (which exhausts PPSyncSendWindow)."""
+        from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang_tpu.disaggregation.decode_dram_offload import dram_offload_hooks
+
+        ext = dram_offload_hooks.PrefillDramOffloadExtension(
+            recall=SimpleNamespace(
+                _lockstep=SimpleNamespace(is_pp=True),
+                holds_host_landing_pages=MagicMock(return_value=True),
+            ),
+            push=SimpleNamespace(
+                has_pushes_in_flight=MagicMock(return_value=True),
+                retire_settled_pushes=MagicMock(),
+            ),
+        )
+        scheduler = SimpleNamespace(
+            tree_cache="tree", disaggregation_mode=DisaggregationMode.PREFILL
+        )
+        updater = SimpleNamespace(scheduler=scheduler)
+        upstream = MagicMock(return_value="busy_refused")
+        with (
+            patch.object(dram_offload_hooks, "_extension", return_value=ext),
+            patch.object(dram_offload_hooks, "_settle_host_transfers") as settle,
+        ):
+            res = dram_offload_hooks._release_memory_occupation_weights(
+                upstream, updater, "req"
+            )
+        self.assertEqual(res, "busy_refused")
+        settle.assert_not_called()
+        upstream.assert_called_once_with(updater, "req")
+
+    def test_decode_receiver_caches_push_manifest_across_rounds(self):
+        """push_manifest must be computed once per received push, not rehashed
+        every _CADENCE decode iterations while waiting for PP stages."""
+        from sglang_tpu.disaggregation.decode_dram_offload import (
+            decode_dram_victim_receiver as receiver_mod,
+        )
+        from sglang_tpu.disaggregation.raiden.serde import VictimPush
+
+        cache, _alloc = hybrid_cache(window=HYBRID_PAGE * 2)
+        full_pool = cache.cache_controller.host
+        swa_pool = radix_host_ops.swa_host_pool(cache)
+        now = [100.0]
+        push = VictimPush(
+            prefill="ns-cache",
+            seq=1,
+            ack_endpoint="tcp://10.0.0.1:8000",
+            tokens=list(range(HYBRID_PAGE * 2)),
+            blocks=[0, 1],
+            uuid=77,
+            address="10.0.0.1:7001",
+            swa_blocks=[0, 1],
+            swa_address="10.0.0.1:7002",
+        )
+        pushes = {("ns-cache", 1): push}
+        ch = MagicMock()
+        ch.has_draft_swa = False
+        ch.received_pushes.side_effect = lambda: dict(pushes)
+        ch.take_push.side_effect = lambda k: pushes.pop(k, None)
+
+        class _NeverReady(RankLockstep):
+            def common_to_all_ranks(self, keys):
+                return []
+
+        ctx = DramOffloadWorkerContext(
+            cache=cache,
+            host_pool=full_pool,
+            swa_host_pool=swa_pool,
+            window_tokens=HYBRID_PAGE * 2,
+            page_size=HYBRID_PAGE,
+            channel=ch,
+            lockstep=_NeverReady(None),
+        )
+        receiver = receiver_mod.DecodeDramVictimReceiver(
+            ctx, unagreed_timeout_s=15.0, monotonic=lambda: now[0]
+        )
+        with patch.object(
+            receiver_mod, "push_manifest", wraps=receiver_mod.push_manifest
+        ) as spy:
+            for _ in range(10):
+                now[0] += 0.2
+                for _ in range(receiver_mod._CADENCE):
+                    receiver.advance()
+        self.assertEqual(spy.call_count, 1)
+
+    def test_partial_victim_registration_withdraws_unpublished_source(self):
+        """If SWA registration fails after FULL succeeds, FULL is provably
+        unpublished (VICTIM_PUSH is never sent) and withdrawn immediately."""
+        from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher import (
+            PrefillDramVictimPusher,
+            _PushInFlight,
+        )
+
+        cache, _alloc = hybrid_cache(window=HYBRID_PAGE * 2)
+        full_pool = cache.cache_controller.host
+        swa_pool = radix_host_ops.swa_host_pool(cache)
+        ch = MagicMock()
+        ch.has_draft_swa = False
+        ch.register_host_read.side_effect = [True, False]
+        ctx = DramOffloadWorkerContext(
+            cache=cache,
+            host_pool=full_pool,
+            swa_host_pool=swa_pool,
+            window_tokens=HYBRID_PAGE * 2,
+            page_size=HYBRID_PAGE,
+            channel=ch,
+            lockstep=RankLockstep(None),
+        )
+        pusher = PrefillDramVictimPusher(ctx)
+        push = _PushInFlight(seq=5, leaf=None, locks=[], sent_at=0.0)
+        ok = pusher._register_leaf_pages(push, uuid=42, pages=[1, 2], swa_pages=[3, 4])
+        self.assertFalse(ok)
+        ch.withdraw_unpublished_reads.assert_called_once()
+        self.assertEqual(len(ch.withdraw_unpublished_reads.call_args[0][0]), 1)
+        self.assertEqual(push.read_ids, [])
+
+    def test_drain_host_reads_withdraws_on_deadline_poll_exception(self):
+        """When _poll_kept_failing synthesizes failure past deadline,
+        drain_host_reads must call withdraw_read (not forget_transfer)."""
+        import threading
+
+        mgr = SimpleNamespace(
+            _state_lock=threading.Lock(),
+            _status_lock=threading.Lock(),
+            request_status={},
+            _room_of=lambda _req_id: None,
+            _monotonic=MagicMock(side_effect=[0.0, 100.0]),
+        )
+        channel = raiden_offload.DramOffloadChannel(mgr)
+        channel._poll_deadline_s = 10.0
+        transfer = MagicMock()
+        transfer.poll_transfer.side_effect = RuntimeError("poll boom")
+        channel._reads["victim:ns:1"] = None
+        channel._read_transfers["victim:ns:1"] = transfer
+
+        channel.drain_host_reads()
+        self.assertIsNone(channel._reads["victim:ns:1"])
+        channel.drain_host_reads()
+        self.assertFalse(channel._reads["victim:ns:1"])
+        transfer.withdraw_read.assert_called_once_with("victim:ns:1")
+        transfer.forget_transfer.assert_not_called()
+
+    def test_unpaired_late_pipeline_req_on_cleared_room_does_not_leak_reply(self):
+        """A late unpaired PIPELINE_REQ after room cleanup must be dropped
+        before recreating self.replies[room]."""
+        import json
+        import threading
+
+        from sglang_tpu.disaggregation.raiden.pool_transfer import RaidenPoolTransfer
+        from sglang_tpu.disaggregation.raiden.serde import MessageTag
+
+        mgr = SimpleNamespace(
+            _state_lock=threading.Lock(),
+            _aborted=set(),
+            _cleared_rooms={77},
+            _require_frames=lambda *_a, **_kw: None,
+            pp_size=8,
+            _prefill=SimpleNamespace(decode_addr={}),
+            dram_offload_channel=SimpleNamespace(
+                accept_prefix_offer_locked=MagicMock()
+            ),
+        )
+        transfer = RaidenPoolTransfer.__new__(RaidenPoolTransfer)
+        transfer.manager = mgr
+        transfer.producer = True
+        transfer.rank = 0
+        transfer.workers = 8
+        transfer.replies = {}
+        transfer.sent = {}
+        transfer.early = {}
+        transfer.stage = {}
+        transfer.stripe = None
+        payload = json.dumps(
+            {
+                "kv_offload": False,
+                "attn_tp_size": 8,
+                "attn_tp_rank": 3,
+                "offload_peer_pp_size": 1,
+            }
+        ).encode()
+        transfer._on_producer_message(
+            77,
+            [MessageTag.PIPELINE_REQ, b"77", b"tcp://10.0.0.2:9000", payload],
+        )
+        self.assertNotIn(77, transfer.replies)
+
 
 if __name__ == "__main__":
     unittest.main()

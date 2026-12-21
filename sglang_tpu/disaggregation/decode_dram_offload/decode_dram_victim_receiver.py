@@ -93,6 +93,9 @@ class DecodeDramVictimReceiver:
         self._rounds = 0
         # (round, monotonic_s) a received push was first seen at, by (prefill, seq).
         self._first_seen: Dict[Tuple[str, int], Tuple[int, float]] = {}
+        # Cached agreement manifest per received push (avoids rehashing up to
+        # 1M tokens every _CADENCE decode iterations during PP arrival skew).
+        self._manifests: Dict[Tuple[str, int], Tuple[Any, ...]] = {}
         self._landings: Dict[Tuple[str, int], _DramLanding] = {}
         self.stats = dict.fromkeys(
             (
@@ -118,6 +121,8 @@ class DecodeDramVictimReceiver:
         landing may be in flight."""
         if self._landings:
             raise RuntimeError("victim pushes are landing; the engine is not idle")
+        self._first_seen.clear()
+        self._manifests.clear()
         self._channel.clear_host_metadata()
 
     def advance(self) -> None:
@@ -142,28 +147,31 @@ class DecodeDramVictimReceiver:
         if not self._lockstep.max(int(bool(received))):
             return
         now = self._monotonic()
-        for key in received:
+        manifests: Dict[Tuple[Any, ...], Tuple[str, int]] = {}
+        for key, push in received.items():
             if key not in self._first_seen:
                 self._first_seen[key] = (self._rounds, now)
                 self.stats["received"] += 1
-        manifests = {
-            (
-                *key,
-                *push_manifest(
-                    push.tokens,
-                    push.extra_key,
-                    push.cache_salt,
-                    len(push.blocks),
-                    len(push.swa_blocks),
-                    push.first_page,
-                ),
-            ): key
-            for key, push in received.items()
-        }
+            manifest = self._manifests.get(key)
+            if manifest is None:
+                manifest = (
+                    *key,
+                    *push_manifest(
+                        push.tokens,
+                        push.extra_key,
+                        push.cache_salt,
+                        len(push.blocks),
+                        len(push.swa_blocks),
+                        push.first_page,
+                    ),
+                )
+                self._manifests[key] = manifest
+            manifests[manifest] = key
         for manifest in self._lockstep.common_to_all_ranks(list(manifests)):
             key = manifests[manifest]
             push = self._channel.take_push(key)
             self._first_seen.pop(key, None)
+            self._manifests.pop(key, None)
             outcome = (
                 "no_room"
                 if len(self._landings) >= MAX_INFLIGHT
@@ -180,6 +188,7 @@ class DecodeDramVictimReceiver:
                 and now - first_at >= self._unagreed_timeout_s
             ):
                 self._first_seen.pop(key)
+                self._manifests.pop(key, None)
                 if self._channel.take_push(key) is not None:
                     self.stats["dropped"] += 1
                     logger.warning(

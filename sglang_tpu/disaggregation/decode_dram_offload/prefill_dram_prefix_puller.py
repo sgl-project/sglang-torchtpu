@@ -66,6 +66,9 @@ class _PullProposal(msgspec.Struct, frozen=True):
     node: Any
     have_pages: int
     have_indices: List[Any]
+    # Optional wall-clock sender init_time (time.time()) for bounding PP READY
+    # timeout by the remaining bootstrap deadline.
+    bootstrap_init_time: Optional[float] = None
 
 
 class DramPrefixPullPlan(msgspec.Struct):
@@ -104,8 +107,10 @@ class DramPrefixPullPlan(msgspec.Struct):
     # Set once every rank saw the read settle: True only if it succeeded everywhere.
     agreed_done: Optional[bool] = None
     ready: Optional[PrefixRegistration] = None
-    # Monotonic timestamp when PREFIX_PULL was asked (for PP READY timeout).
+    # Monotonic timestamp when PREFIX_PULL was asked and deadline before the
+    # bootstrap timeout (for PP READY timeout fallback).
     asked_at: float = 0.0
+    ready_deadline_at: float = 0.0
     # True once _reserve_host_landing succeeded globally across ranks, so
     # every rank enqueues a zombie on discard even if a downstream PP stage
     # missed local allocation (keeping _zombies lengths identical).
@@ -323,14 +328,21 @@ class PrefillDramPrefixPuller:
             # cleanly before the bootstrap deadline so the request falls back
             # to recomputing the prompt instead of failing the room.
             if self._lockstep.is_pp and plan.asked_at > 0.0:
-                timeout = float(getattr(self._channel, "ready_timeout_s", 0.0) or 0.0)
-                if timeout <= 0.0:
-                    mgr = getattr(self._channel, "_mgr", None)
-                    timeout = max(
-                        10.0,
-                        0.5 * float(getattr(mgr, "bootstrap_timeout", 60.0) or 60.0),
+                now = time.monotonic()
+                deadline = plan.ready_deadline_at
+                if deadline <= 0.0:
+                    timeout = float(
+                        getattr(self._channel, "ready_timeout_s", 0.0) or 0.0
                     )
-                if time.monotonic() - plan.asked_at > timeout:
+                    if timeout <= 0.0:
+                        mgr = getattr(self._channel, "_mgr", None)
+                        timeout = max(
+                            10.0,
+                            0.5
+                            * float(getattr(mgr, "bootstrap_timeout", 60.0) or 60.0),
+                        )
+                    deadline = plan.asked_at + timeout
+                if now > deadline:
                     return ("ready", room), [_REFUSED, *pad1]
             ready = self._channel.prefix_ready(room)
             if ready is None:
@@ -403,12 +415,17 @@ class PrefillDramPrefixPuller:
             # The full KV is here and only the window is missing: read the
             # full pages again with it, and the insert frees the duplicates.
             node, have, have_indices = self._cache.tree_core.root_node, 0, []
+        sender = getattr(req, "disagg_kv_sender", None)
+        init_time = getattr(sender, "init_time", None)
+        if not isinstance(init_time, (int, float)):
+            init_time = None
         return _PullProposal(
             blocks=blocks,
             swa_blocks=swa_blocks,
             node=node,
             have_pages=have // page,
             have_indices=have_indices,
+            bootstrap_init_time=float(init_time) if init_time is not None else None,
         )
 
     def _window_fits_offer(self, blocks: List[int], swa_blocks: List[int]) -> bool:
@@ -496,7 +513,12 @@ class PrefillDramPrefixPuller:
                     room, plan.first_page, plan.num_pages
                 )
                 if plan.decode_endpoint is not None:
-                    plan.asked_at = time.monotonic()
+                    now_mono = time.monotonic()
+                    plan.asked_at = now_mono
+                    plan.ready_deadline_at = self._compute_ready_deadline(
+                        now_mono=now_mono,
+                        proposal=proposals.get(room),
+                    )
         sent = self._lockstep.reduce(
             [[int(self._plans[room].decode_endpoint is not None)] for room in asked],
             dist.ReduceOp.MIN,
@@ -663,12 +685,31 @@ class PrefillDramPrefixPuller:
             )
         )
 
+    def _compute_ready_deadline(
+        self, *, now_mono: float, proposal: Optional[_PullProposal]
+    ) -> float:
+        """Compute the monotonic READY fallback deadline bounded by both the
+        per-recall timeout and the room's remaining bootstrap timeout."""
+        mgr = getattr(self._channel, "_mgr", None)
+        bootstrap_timeout = float(getattr(mgr, "bootstrap_timeout", 60.0) or 60.0)
+        timeout = float(getattr(self._channel, "ready_timeout_s", 0.0) or 0.0)
+        if timeout <= 0.0:
+            timeout = max(10.0, 0.5 * bootstrap_timeout)
+        deadline = now_mono + timeout
+        init_time = proposal.bootstrap_init_time if proposal is not None else None
+        if init_time is not None:
+            headroom = min(10.0, 0.2 * bootstrap_timeout)
+            remaining = bootstrap_timeout - max(0.0, time.time() - init_time) - headroom
+            deadline = min(deadline, now_mono + max(1.0, remaining))
+        return deadline
+
     def _inflight_swa_tokens(self) -> int:
         """Window tokens reserved by pulls not yet admitted, zombies included."""
-        return self._page_size * sum(
-            len(p.swa_remote)
-            for p in (*self._plans.values(), *self._zombies)
-            if p in self._plans.values() or p.swa_indices is not None
+        # Sum active plans and zombies separately (avoiding structural equality
+        # over DramPrefixPullPlan, which compares have_indices tensors).
+        return self._page_size * (
+            sum(len(p.swa_remote) for p in self._plans.values())
+            + sum(len(p.swa_remote) for p in self._zombies if p.swa_indices is not None)
         ) + sum(p.swa_tokens for p in self._pins.values())
 
     def _reserve_host_landing(self, room: int) -> bool:

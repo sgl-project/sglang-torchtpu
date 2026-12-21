@@ -225,6 +225,19 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
             f"pipeline parallelism is not supported on decode (--pp-size {server_args.pp_size})",
         ),
         (
+            # Opaque PP decode backing stores (pd_decode_swa_hicache.py) are
+            # currently implemented for hybrid SWA models only; reject
+            # non-hybrid PP offload so TP-sharded decode host pools cannot be
+            # paired with PP-stage prefill host pools.
+            not (
+                (role == "prefill" and int(getattr(server_args, "pp_size", 1) or 1) > 1)
+                or (role == "decode" and decode_dram_offload_peer_pp_size() > 1)
+            )
+            or bool(getattr(model_config, "is_hybrid_swa", False)),
+            "PP decode DRAM offload currently requires a hybrid SWA model "
+            "(is_hybrid_swa=True)",
+        ),
+        (
             # Pipeline decode pairs each attention-TP rank 1-to-1 with a
             # prefill (pp_rank, attn_tp_rank) worker, so decode needs
             # peer_pp_size > 1 (opaque PP backing store) dividing tp_size evenly.
