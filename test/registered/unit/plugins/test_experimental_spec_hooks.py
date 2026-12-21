@@ -52,10 +52,12 @@ _WORKER_SELECTION = "sglang_tpu.experimental.speculative.worker_selection"
 
 class _LogprobBlockSpecWorker(TpuBlockSpecWorker):
     supports_logprobs = True
+    _block_draft_worker = SimpleNamespace(dflash2_megakernel=None)
 
 
 class _GrammarBlockSpecWorker(TpuBlockSpecWorker):
     supports_grammar = True
+    _block_draft_worker = SimpleNamespace(dflash2_megakernel=None)
 
 
 def _pad(bs):
@@ -170,7 +172,9 @@ class TestExperimentalSpecHooks(CustomTestCase):
         worker = object.__new__(TpuBlockSpecWorker)
         worker.num_verify_rows = 8
         worker._target_has_linear_attn = True
-        worker._block_draft_worker = SimpleNamespace(kv_ring=object())
+        worker._block_draft_worker = SimpleNamespace(
+            kv_ring=object(), dflash2_megakernel=None
+        )
         batch, rows, drafts, logits, accept, committed = [object() for _ in range(6)]
         bucket = SimpleNamespace(state=SimpleNamespace(seq_lens=object()))
         addressing = SimpleNamespace(verify_plan=object())
@@ -714,7 +718,8 @@ class TestExperimentalSpecHooks(CustomTestCase):
         worker.device = "cpu"
         worker._bucket_sizes = lambda: (4, 8)
         worker._block_draft_worker = SimpleNamespace(
-            seed_draft_state=lambda **kwargs: seeds.append(kwargs)
+            seed_draft_state=lambda **kwargs: seeds.append(kwargs),
+            dflash2_megakernel=None,
         )
         batch = SimpleNamespace(
             reqs=[None, None],
@@ -1323,7 +1328,9 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
 
         worker = object.__new__(TpuBlockSpecWorker)
-        worker._block_draft_worker = SimpleNamespace(kv_ring=None)
+        worker._block_draft_worker = SimpleNamespace(
+            kv_ring=None, dflash2_megakernel=None
+        )
         greedy = torch.ones((4, 2), dtype=torch.int64)
         worker._forward_draft_block = lambda **kwargs: (None, greedy, None)
         worker._sync_greedy_drafts = lambda tokens: tokens
@@ -1620,6 +1627,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
 
         worker = object.__new__(TpuBlockSpecWorker)
         worker._bsearch_filtering = False
+        worker._block_draft_worker = SimpleNamespace(dflash2_megakernel=None)
 
         def batch(top_k=1, top_p=1.0, custom=False):
             sampling_info = SimpleNamespace(
@@ -1856,6 +1864,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
             # capability, including an input constructed outside the worker.
             batch.return_logprob = True
             worker = object.__new__(TpuBlockSpecWorker)
+            worker._block_draft_worker = SimpleNamespace(dflash2_megakernel=None)
             with self.assertRaisesRegex(NotImplementedError, "logprobs"):
                 worker._check_supported(batch=batch, pp_proxy_tensors=None)
             draft.prepare_for_decode(batch)
@@ -1910,7 +1919,9 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 calls: list[str] = []
                 worker = object.__new__(TpuBlockSpecWorker)
                 worker._sampled_drafts = True
-                worker._block_draft_worker = SimpleNamespace(seeds_draft_state=False)
+                worker._block_draft_worker = SimpleNamespace(
+                    seeds_draft_state=False, dflash2_megakernel=None
+                )
                 worker._warmup_draft_block_inputs = lambda c=calls: c.append("block")
                 worker._warmup_draft_sampling = lambda c=calls: c.append("sampling")
                 worker._warmup_extend_draft_inputs = lambda c=calls: c.append("extend")
@@ -2034,6 +2045,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
                     full_to_swa=None,
                     swa_ring_pool=None,
                     kv_ring=object() if use_kv_ring else None,
+                    dflash2_megakernel=None,
                     seeds_draft_state=False,
                     draft_context=nullcontext,
                     write_draft_kv=lambda **kw: torch.zeros(1),

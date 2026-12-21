@@ -479,18 +479,6 @@ def build_pd_ingest_slots_cpu(
     ``p in [max(0, seq_len - window), seq_len)`` map to ``ring_slot = p & (window - 1)``
     (matching ``floor = 0`` in ``DFlash2Megakernel``). Unfilled ring slots and padded
     batch rows point to slot ``0`` (the draft pool's zero-filled dummy page 0).
-
-    Args:
-      req_pool_indices_cpu: Host ``[live_bs]`` request pool row indices.
-      seq_lens_cpu: Host ``[live_bs]`` pre-decode sequence lengths.
-      req_to_token: Host ``[max_reqs, max_context_len]`` target token slot table.
-      full_to_swa: Host full-to-SWA slot mapping when the draft lives in an SWA
-        sub-pool, or None when the draft uses the target full slot space directly.
-      window: Circular SWA window size (power of 2).
-      padded_bs: Target batch bucket size ``bs >= live_bs``.
-
-    Returns:
-      Host int32 tensor of shape ``[padded_bs, window]``.
     """
     live_bs = int(seq_lens_cpu.shape[0])
     out = torch.zeros((padded_bs, window), dtype=torch.int32)
@@ -652,6 +640,7 @@ class DFlash2Megakernel(nn.Module):
         from sglang.srt.layers.dp_attention import is_dp_attention_enabled
         from sglang.srt.models.dflash import DFlash2DraftModel
         from sglang.srt.runtime_context import get_disagg, get_parallel
+        from sglang_tpu.experimental import pd_decode_draft_prefill
 
         parallel = get_parallel()
         if parallel.tp_size != 8:
@@ -671,6 +660,11 @@ class DFlash2Megakernel(nn.Module):
             raise NotImplementedError(
                 "SGLANG_TPU_DFLASH2_MEGAKERNEL supports non-PD and PD decode servers "
                 f"only, got disaggregation_mode={disagg_mode!r}."
+            )
+        if disagg_mode == "decode" and pd_decode_draft_prefill():
+            raise NotImplementedError(
+                "SGLANG_TPU_DFLASH2_MEGAKERNEL does not support "
+                "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL=1."
             )
         if not isinstance(draft_model, DFlash2DraftModel):
             raise NotImplementedError(

@@ -114,7 +114,7 @@ def _make_cfg(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("bs", [1, 2, 4, 8, 16, 17, 32, 64])
+@pytest.mark.parametrize("bs", [1, 2, 4, 8, 16, 17, 20, 24, 32, 64])
 @pytest.mark.parametrize("q", [4, 6, 8])
 def test_batch_tile_plan_invariants(bs: int, q: int) -> None:
     n_groups, b_tile, r_chunk = batch_tile_plan(bs, q)
@@ -133,7 +133,7 @@ def test_batch_tile_plan_invariants(bs: int, q: int) -> None:
     assert cfg.r_draft >= b_tile * (q - 1)
 
 
-@pytest.mark.parametrize("bs", [1, 2, 4, 8, 16, 32, 64])
+@pytest.mark.parametrize("bs", [1, 2, 4, 8, 16, 20, 24, 32, 64])
 @pytest.mark.parametrize("q", [4, 6, 8])
 @pytest.mark.parametrize("weight_dtype", ["fp8", "nvfp4"])
 @pytest.mark.parametrize("target_lm_dtype", ["fp8", "bf16"])
@@ -1040,8 +1040,30 @@ def test_dflash2_megakernel_warmup_uses_distinct_tensors_and_canonical_dtypes(
 
 
 # ---------------------------------------------------------------------------
-# 6. PD decode draft KV ring ingest and prebuilt seeder tests
+# 6. PD decode draft KV ring ingest, FP8 overflow clamp, and HiCache reload tests
 # ---------------------------------------------------------------------------
+
+
+def test_clamp_fp8_saturates_overflow_without_nan() -> None:
+    """|x| > 464 must saturate to +-448.0 instead of turning into FP8 e4m3fn NaN."""
+    import jax.numpy as jnp
+
+    from sglang_tpu.megakernels.dflash2_megakernel.kernel import _clamp_fp8
+
+    vals = jnp.array(
+        [-1000.0, -500.0, -448.0, -1.5, 0.0, 1.5, 448.0, 500.0, 1000.0],
+        dtype=jnp.bfloat16,
+    )
+    clamped = _clamp_fp8(vals)
+    assert clamped.dtype == jnp.float8_e4m3fn
+    as_f32 = clamped.astype(jnp.float32)
+    assert not bool(jnp.any(jnp.isnan(as_f32)))
+    expected = jnp.array(
+        [-448.0, -448.0, -448.0, -1.5, 0.0, 1.5, 448.0, 448.0, 448.0], dtype=jnp.float32
+    )
+    assert bool(jnp.all(as_f32 == expected))
+    # Existing FP8 inputs pass through unchanged.
+    assert bool(jnp.all(_clamp_fp8(clamped) == clamped))
 
 
 def test_build_pd_ingest_slots_cpu_short_and_wraparound() -> None:
@@ -1162,6 +1184,160 @@ def test_build_dflash2_pd_ingest_kv_jax_numerical_parity(is_sal: bool) -> None:
         assert bool(jnp.all(kv_v_new[3, l_i] == want_v)), l_i
 
 
+@pytest.mark.parametrize("is_sal", [False, True])
+def test_build_dflash2_pd_ingest_kv_jax_clamps_fp8_overflow(is_sal: bool) -> None:
+    """PD ingest must clamp bf16 K/V with |x| > 500 to +-448.0 without producing FP8 NaNs."""
+    import jax.numpy as jnp
+
+    from sglang_tpu.megakernels.dflash2_megakernel.kernel import (
+        build_dflash2_pd_ingest_kv_jax,
+    )
+
+    page_size = 8
+    window = 16
+    n_layers = 5
+    head_dim = 128
+    num_blocks = 4
+    max_reqs = 4
+    cfg = _make_cfg(bs=2, q=4, window=window)
+    body = build_dflash2_pd_ingest_kv_jax(cfg, is_sal=is_sal, page_size=page_size)
+
+    k_flat = jnp.full((num_blocks * page_size, head_dim), 600.0, dtype=jnp.bfloat16)
+    v_flat = jnp.full((num_blocks * page_size, head_dim), -750.0, dtype=jnp.bfloat16)
+    k_flat = k_flat.at[0].set(0.0)
+    v_flat = v_flat.at[0].set(0.0)
+    draft_bufs = []
+    for _ in range(n_layers):
+        if is_sal:
+            # bf16 SAL buffer (kv_packing=2) exercising the is_sal clamp before FP8 cast.
+            k_sal = k_flat.reshape(num_blocks, page_size, head_dim // 2, 2).transpose(
+                0, 2, 3, 1
+            )
+            v_sal = v_flat.reshape(num_blocks, page_size, head_dim // 2, 2).transpose(
+                0, 2, 3, 1
+            )
+            draft_bufs.append(jnp.stack([k_sal, v_sal], axis=1))
+        else:
+            draft_bufs.append(
+                jnp.stack([k_flat, v_flat], axis=1).reshape(
+                    num_blocks, page_size, 1, 2, head_dim
+                )
+            )
+
+    req_slots = jnp.array([2, 0], dtype=jnp.int32)
+    src_slots = jnp.array([list(range(1, 1 + window)), [0] * window], dtype=jnp.int32)
+    kv_k = jnp.zeros((max_reqs, n_layers, head_dim, window), dtype=jnp.float8_e4m3fn)
+    kv_v = jnp.zeros((max_reqs, n_layers, window, head_dim), dtype=jnp.float8_e4m3fn)
+
+    _, kv_k_new, kv_v_new = body(req_slots, src_slots, *draft_bufs, kv_k, kv_v)
+    k_out = kv_k_new[2].astype(jnp.float32)
+    v_out = kv_v_new[2].astype(jnp.float32)
+    assert not bool(jnp.any(jnp.isnan(k_out)))
+    assert not bool(jnp.any(jnp.isnan(v_out)))
+    assert bool(jnp.all(k_out == jnp.float32(448.0)))
+    assert bool(jnp.all(v_out == jnp.float32(-448.0)))
+
+
+def test_build_dflash2_extend_kv_write_clamps_fp8_overflow() -> None:
+    """Extend KV writer must saturate |K|, |V| > 500 to +-448.0 with zero FP8 NaNs."""
+    import jax
+    import jax.numpy as jnp
+
+    from sglang_tpu.megakernels.dflash2_megakernel.kernel import (
+        build_dflash2_extend_kv_write_jax,
+    )
+
+    hidden = 1024
+    n_caps = 2
+    n_layers = 5
+    head_dim = 128
+    window = 16
+    max_reqs = 4
+    t_len = 4
+    cfg = DFlash2MKConfig(
+        n_layers=n_layers,
+        hidden=hidden,
+        inter=4096,
+        q_heads=8,
+        kv_heads=1,
+        head_dim=head_dim,
+        n_caps=n_caps,
+        window=window,
+        max_position=64,
+        tp=1,
+        bs=1,
+        q=4,
+        max_reqs=max_reqs,
+        weight_dtype="fp8",
+    )
+    body = build_dflash2_extend_kv_write_jax(cfg)
+
+    aux_hidden = jnp.ones((t_len, n_caps * hidden), dtype=jnp.bfloat16)
+    positions = jnp.arange(t_len, dtype=jnp.int32)
+    req_slots = jnp.full((t_len,), 2, dtype=jnp.int32)
+    ring_slots = jnp.arange(t_len, dtype=jnp.int32)
+
+    norms = jnp.ones((12, hidden), dtype=jnp.bfloat16)
+    # Large qk_norm scale forces post-RoPE K > 600.
+    qk_norms = jnp.full((10, head_dim), 800.0, dtype=jnp.bfloat16)
+    # cos=1, sin=0 -> identity RoPE.
+    rope = jnp.concatenate(
+        [jnp.ones((64, 64), dtype=jnp.float32), jnp.zeros((64, 64), dtype=jnp.float32)],
+        axis=-1,
+    )
+    wfc = jnp.ones((n_caps, hidden, hidden), dtype=jnp.float8_e4m3fn)
+    # Positive K slices and negative V slices so V overflows below -448.
+    wkv_q_cols = []
+    for _ in range(4):
+        wkv_q_cols.append(jnp.ones((hidden, 128), dtype=jnp.float8_e4m3fn))
+        wkv_q_cols.append(jnp.full((hidden, 128), -1.0, dtype=jnp.float8_e4m3fn))
+    wkv_ctx_q = jnp.concatenate(wkv_q_cols, axis=1)
+    wkv_ctx_tail = jnp.concatenate(
+        [
+            jnp.ones((hidden, 128), dtype=jnp.float8_e4m3fn),
+            jnp.full((hidden, 128), -1.0, dtype=jnp.float8_e4m3fn),
+        ],
+        axis=1,
+    )
+    # Large scales on wkv_ctx push raw V magnitude to -10 * hidden = -1280.
+    sc_fp8 = jnp.ones((8, 1024), dtype=jnp.float32)
+    sc_fp8 = sc_fp8.at[5].set(10.0)
+    sc_fp8 = sc_fp8.at[6].set(10.0)
+    kv_k = jnp.zeros((max_reqs, n_layers, head_dim, window), dtype=jnp.float8_e4m3fn)
+    kv_v = jnp.zeros((max_reqs, n_layers, window, head_dim), dtype=jnp.float8_e4m3fn)
+
+    mesh = jax.sharding.Mesh(jax.devices()[:1], ("model",))
+    with jax.set_mesh(mesh):
+        _, kv_k_new, kv_v_new = jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(jax.sharding.PartitionSpec(),) * 13,
+            out_specs=(jax.sharding.PartitionSpec(),) * 3,
+            check_vma=False,
+        )(
+            aux_hidden,
+            positions,
+            req_slots,
+            ring_slots,
+            norms,
+            qk_norms,
+            rope,
+            wfc,
+            wkv_ctx_q,
+            wkv_ctx_tail,
+            sc_fp8,
+            kv_k,
+            kv_v,
+        )
+
+    k_written = kv_k_new[2, :, :, :t_len].astype(jnp.float32)
+    v_written = kv_v_new[2, :, :t_len, :].astype(jnp.float32)
+    assert not bool(jnp.any(jnp.isnan(k_written)))
+    assert not bool(jnp.any(jnp.isnan(v_written)))
+    assert bool(jnp.all(k_written == jnp.float32(448.0)))
+    assert bool(jnp.all(v_written == jnp.float32(-448.0)))
+
+
 def test_seed_dflash2_megakernel_from_pd_wiring_and_hook() -> None:
     from sglang_tpu.experimental import register_pd_dflash2_mk_seeder
     from sglang_tpu.hooks import experimental_spec as exp_hooks
@@ -1233,6 +1409,147 @@ def test_seed_dflash2_megakernel_from_pd_wiring_and_hook() -> None:
     assert torch.equal(draft_input.kv_fence_tail, torch.tensor([3.0]))
     future_map.publish.assert_called_once()
     future_map.stash.assert_called_once()
+
+
+def test_seed_dflash2_megakernel_from_pd_waits_for_hicache_reload_pools() -> None:
+    """PD ingest must wait on distinct outer/inner SWA BatchDoneCounters and drain pending commits first."""
+    from sglang.srt.managers.cache_controller import BatchDoneCounter
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+    from sglang_tpu.experimental.speculative.dflash.dflash_draft_worker import (
+        TpuDflashDraftWorker,
+    )
+
+    events: list[str] = []
+
+    class _RecordingCounter(BatchDoneCounter):
+        def __init__(self, tag: str) -> None:
+            super().__init__()
+            self._tag = tag
+
+        def wait(self) -> None:
+            events.append(f"wait:{self._tag}")
+
+    shared_counter = _RecordingCounter("shared")
+    inner_counter = _RecordingCounter("inner_swa")
+
+    class _FakeSubPool:
+        def __init__(self, name: str, counter: BatchDoneCounter | None) -> None:
+            self._name = name
+            self.layer_num = 5
+            self.page_size = 8
+            self.layer_transfer_counter = counter
+
+        def tpu_commit_pending_loads(self) -> None:
+            events.append(f"commit:{self._name}")
+
+    fake_bufs = [torch.zeros((2, 8, 1, 2, 128), dtype=torch.bfloat16) for _ in range(5)]
+    outer_pool = object.__new__(SWAKVPool)
+    outer_pool.layer_transfer_counter = shared_counter
+    outer_pool.swa_kv_pool = _FakeSubPool("swa", inner_counter)
+    outer_pool.full_kv_pool = _FakeSubPool("full", shared_counter)
+    outer_pool.get_fused_kv_buffer = lambda i: fake_bufs[i]
+    outer_pool.tpu_commit_pending_loads = lambda: events.append("commit:outer")
+
+    mk = MagicMock()
+    mk.n_layers = 5
+    mk.window = 2048
+    mk.ingest_pd_draft_kv.side_effect = lambda **_kw: (
+        events.append("ingest_pd_draft_kv"),
+        torch.tensor([1.0]),
+    )[1]
+    mk.seed.return_value = (torch.tensor([3.0]), torch.tensor([1], dtype=torch.int64))
+
+    draft_worker = object.__new__(TpuDflashDraftWorker)
+    draft_worker._reload_pools = None
+    draft_worker.dflash2_megakernel = mk
+    draft_worker.model_runner = SimpleNamespace(
+        attn_backend=SimpleNamespace(token_to_kv_pool=outer_pool),
+        token_to_kv_pool=outer_pool,
+        token_to_kv_pool_allocator=None,
+    )
+    # Bypass full_to_swa allocator check via monkeypatch on the instance type's property.
+    worker = TpuBlockSpecWorker.__new__(TpuBlockSpecWorker)
+    worker.device = "cpu"
+    worker.num_verify_rows = 4
+    worker._sampled_drafts = False
+    worker._rng_step = torch.zeros((1,), dtype=torch.int64)
+    worker._pad_bs = lambda n: 2 if n <= 2 else 4
+    worker._host_metadata_cache = SimpleNamespace(
+        get_by_value=lambda _name, tensor, _dev: tensor
+    )
+    worker._draft_runner = draft_worker.model_runner
+    worker._block_draft_worker = draft_worker
+    req_pool = SimpleNamespace(
+        req_to_token=torch.zeros((8, 64), dtype=torch.int32),
+        req_generation=torch.zeros((8,), dtype=torch.int64),
+    )
+    worker._target_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(req_to_token_pool=req_pool)
+    )
+    batch = SimpleNamespace(
+        reqs=[SimpleNamespace(output_ids=[42])],
+        req_pool_indices_cpu=torch.tensor([3], dtype=torch.int64),
+        seq_lens_cpu=torch.tensor([12], dtype=torch.int64),
+        sampling_info=SimpleNamespace(is_all_greedy=True),
+    )
+
+    with patch.object(
+        TpuDflashDraftWorker,
+        "full_to_swa",
+        new_callable=lambda: property(lambda _s: None),
+    ):
+        worker.seed_dflash2_megakernel_from_pd(
+            batch, torch.tensor([42], dtype=torch.int64)
+        )
+
+    # Distinct counters waited once each, all pools drained, strictly before ingest_pd_draft_kv.
+    assert events == [
+        "wait:shared",
+        "commit:outer",
+        "wait:inner_swa",
+        "commit:swa",
+        "commit:full",
+        "ingest_pd_draft_kv",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("disagg_mode", "decode_draft_prefill", "match"),
+    [
+        ("prefill", False, "non-PD and PD decode"),
+        ("decode", True, "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL"),
+    ],
+)
+def test_dflash2_from_models_rejects_prefill_and_decode_draft_prefill(
+    disagg_mode: str, decode_draft_prefill: bool, match: str
+) -> None:
+    """DFlash2Megakernel.from_models must reject PD prefill and PD decode draft-prefill."""
+    from sglang_tpu.megakernels.dflash2_megakernel.ops import DFlash2Megakernel
+
+    with (
+        patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(tp_size=8, pp_size=1, tp_rank=0),
+        ),
+        patch(
+            "sglang.srt.layers.dp_attention.is_dp_attention_enabled", return_value=False
+        ),
+        patch(
+            "sglang.srt.runtime_context.get_disagg",
+            return_value=SimpleNamespace(disaggregation_mode=disagg_mode),
+        ),
+        patch(
+            "sglang_tpu.experimental.pd_decode_draft_prefill",
+            return_value=decode_draft_prefill,
+        ),
+    ):
+        with pytest.raises(NotImplementedError, match=match):
+            DFlash2Megakernel.from_models(
+                draft_model=MagicMock(),
+                target_model=MagicMock(),
+                mask_token_id=200002,
+                max_reqs=8,
+            )
 
 
 if __name__ == "__main__":

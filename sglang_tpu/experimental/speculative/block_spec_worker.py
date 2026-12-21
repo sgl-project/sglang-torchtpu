@@ -173,14 +173,16 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             ):
                 return HiCacheDraftPlan()
         plan = super()._build_hicache_draft_plan()
-        draft_cfg = getattr(getattr(self, "_draft_runner", None), "model_config", None)
+        draft_cfg = self._draft_runner.model_config
         if draft_cfg is not None:
-            for pool in getattr(plan, "device_pools", ()) or ():
-                if pool is not None:
-                    pool._draft_model_config = draft_cfg
-                    swa_pool = getattr(pool, "swa_kv_pool", None)
-                    if swa_pool is not None:
-                        swa_pool._draft_model_config = draft_cfg
+            from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+            for pool in plan.device_pools:
+                if pool is None:
+                    continue
+                pool._draft_model_config = draft_cfg
+                if isinstance(pool, SWAKVPool) and pool.swa_kv_pool is not None:
+                    pool.swa_kv_pool._draft_model_config = draft_cfg
         return plan
 
     def _check_supported(
@@ -782,7 +784,6 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         return kv_fence_tail
 
     def _pd_draft_kv_info(self) -> tuple[list[torch.Tensor], bool, int]:
-        """Return ``(draft_kv_bufs, is_sal, page_size)`` for PD decode draft-ring ingest."""
         from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
         from sglang_tpu.kv_pool import TpuSeqAlongLaneKVPool
 
@@ -803,12 +804,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     def seed_dflash2_megakernel_from_pd(
         self, batch: ScheduleBatch, bonus_tokens: torch.Tensor
     ) -> torch.Tensor | None:
-        """Ingest Raiden-transferred draft KV into ``DFlash2Megakernel`` and run seed draft.
-
-        Called from ``hooks.experimental_spec.build_disagg_block_input`` when a
-        prebuilt batch is admitted on a PD decode server running
-        ``SGLANG_TPU_DFLASH2_MEGAKERNEL=1``.
-        """
+        """Ingest Raiden-transferred draft KV into ``DFlash2Megakernel`` and run seed draft."""
         mk = self._block_draft_worker.dflash2_megakernel
         if mk is None or not batch.reqs:
             return None
@@ -830,6 +826,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
         req_pool = self.target_worker.model_runner.req_to_token_pool
         draft_kv_bufs, is_sal, page_size = self._pd_draft_kv_info()
+        if isinstance(self._block_draft_worker, TpuDflashDraftWorker):
+            self._block_draft_worker._wait_for_hicache_reload()
         mk.ingest_pd_draft_kv(
             req_pool_indices_i32=req_dev_i32,
             req_pool_indices_cpu=req_rows_cpu,
