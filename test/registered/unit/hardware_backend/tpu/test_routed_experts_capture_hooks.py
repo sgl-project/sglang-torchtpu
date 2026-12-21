@@ -1,5 +1,4 @@
-"""CPU contract for the routed-experts readback hook: a rank that traces the capture
-writes but keeps no host cache returns no rows, unless it is a PP stage."""
+"""Verify where the TPU hook reads captured expert IDs and which ranks receive them."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -46,27 +45,38 @@ class TestRoutedExpertsCaptureHooks(CustomTestCase):
             ("no_padding", 1, [8, 8], 8, False, None, 8),
             ("prior_stride", 1, [3, 3], 8, True, 6, 6),
             ("empty_rank", 1, [3, 0], 8, False, None, 8),
+            ("host_cache", 1, [3, 2], 8, False, None, 8),
+            ("pipeline", 1, [3, 2], 8, False, None, 8),
+            ("ragged", 1, [3, 2], 8, False, None, 3),
+            ("single_rank", 0, [3], 8, False, None, 0),
         ]
     )
     def test_capture_uses_decoder_stride_and_request_length(
-        self, _, rank, counts, bucket, can_run_graph, graph_batch, start
+        self, case, rank, counts, bucket, can_run_graph, graph_batch, start
     ):
+        padding = dp_attention.DpPaddingMode
         batch = types.SimpleNamespace(
-            dp_padding_mode=dp_attention.DpPaddingMode.MAX_LEN,
+            dp_padding_mode=padding.SUM_LEN if case == "ragged" else padding.MAX_LEN,
             global_num_tokens_cpu=counts,
             out_cache_loc=torch.arange(counts[rank]),
             out_cache_loc_virtual=None,
         )
         cls = routed_experts.RoutedExpertsCapturer
         capturer = object.__new__(cls)
-        capturer.host_cache = types.SimpleNamespace()
+        capturer.is_pipelined = case == "pipeline"
+        cache = torch.full((8, 1, 1), -1)
+        capturer.host_cache = (
+            None if capturer.is_pipelined else types.SimpleNamespace(buffer=cache)
+        )
         capturer.device_cache = types.SimpleNamespace(
             buffer=torch.arange(16).view(16, 1, 1)
         )
         capturer.stage_start_layer, capturer.stage_end_layer = 0, 1
         capturer.topk_size = 1
         with (
-            patch.object(dp_attention, "get_local_dp_buffer_len", return_value=bucket),
+            patch.object(
+                dp_attention, "get_local_dp_buffer_len", return_value=bucket
+            ) as stride,
             patch.object(dp_attention, "dp_slot_in", return_value=rank),
             patch.object(routed_experts, "is_dp_attention_enabled", return_value=True),
             patch.object(
@@ -79,11 +89,17 @@ class TestRoutedExpertsCaptureHooks(CustomTestCase):
                 batch,
                 can_run_graph,
                 graph_batch,
-                no_copy_to_cpu=True,
+                no_copy_to_cpu=case not in ("host_cache", "pipeline"),
             )
-        torch.testing.assert_close(
-            result.topk.flatten(), torch.arange(start, start + counts[rank])
-        )
+        if case in ("ragged", "single_rank", "prior_stride"):
+            stride.assert_not_called()
+        expected = torch.arange(start, start + counts[rank])
+        if case == "host_cache":
+            self.assertIsNone(result)
+            torch.testing.assert_close(cache[: counts[rank]].flatten(), expected)
+            self.assertTrue((cache[counts[rank] :] == -1).all())
+            return
+        torch.testing.assert_close(result.topk.flatten(), expected)
         self.assertEqual(result.out_cache_loc.shape[0], counts[rank])
 
 
