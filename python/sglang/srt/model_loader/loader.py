@@ -748,6 +748,11 @@ class DefaultModelLoader(BaseModelLoader):
             weight_loader_drop_cache_after_load = (
                 get_model().weight_loader_drop_cache_after_load
             )
+            # Prefetch fills one page cache that every local rank reads each
+            # shard from. A per-shard drop by the first rank through a shard
+            # evicts it for the rest, which then re-read it from (network)
+            # storage, so with prefetch the drop waits for the last shard.
+            defer_drop_cache = concurrent_prefetch_active
 
             # Prefetch and multi-threaded loading both read the same shards,
             # competing for I/O on shared/network storage. When prefetch is
@@ -795,6 +800,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     local_expert_range=source.local_expert_range,
+                    defer_drop_cache=defer_drop_cache,
                 )
             else:
                 weights_iterator = safetensors_weights_iterator(
@@ -804,6 +810,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     local_expert_range=source.local_expert_range,
+                    defer_drop_cache=defer_drop_cache,
                 )
 
         else:
