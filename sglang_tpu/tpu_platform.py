@@ -2721,6 +2721,13 @@ class TpuSRTPlatform(SRTPlatform):
             register_tpu_block_fp8_linear()
         return tpu_w8a8_block_fp8_linear
 
+    def get_vendor_profiler(self, activity: str, context):
+        if activity == "TPU":
+            from sglang_tpu.profiler import TpuXprofProfiler
+
+            return TpuXprofProfiler(context)
+        return super().get_vendor_profiler(activity, context)
+
 
 # Imported for its side effect: registers the TPU server-argument resolution hooks.
 import sglang_tpu.server_args_resolution  # noqa: E402, F401
