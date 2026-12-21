@@ -13,9 +13,11 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.mm_embed_policy import TpuMultimodalEmbedPolicy
 from sglang_tpu.mm_embed_tpu import embed_mm_on_host
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -247,6 +249,30 @@ class TestHostEmbedPlacement(CustomTestCase):
 
         expected = torch.zeros(ROWS, deepstack_hidden)
         expected.masked_scatter_(mask.expand_as(expected), deepstack_src)
+        self.assertTrue(torch.equal(got, expected))
+
+    def test_tpu_policy_places_on_the_host_unless_told_to_stay_on_device(self):
+        """The TPU platform's embed policy takes over core's scatter with host
+        placement; SGLANG_TPU_MM_EMBED_ON_DEVICE hands it back to core."""
+        dest = torch.randn(ROWS, HIDDEN)
+        mask = _random_mask(5)
+        src = torch.randn(5, HIDDEN)
+        kwargs = dict(
+            deepstack_shape=None,
+            modalities=[Modality.IMAGE],
+            embeddings=[src],
+            masks=[mask],
+            deepstack_embeddings=[None],
+            use_deepstack={},
+        )
+        policy = TpuMultimodalEmbedPolicy()
+        with envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.override(True):
+            self.assertIsNone(policy.place_embeddings(dest, **kwargs))
+        with envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.override(False):
+            got, deepstack = policy.place_embeddings(dest, **kwargs)
+        self.assertIsNone(deepstack)
+        expected = dest.clone()
+        expected.masked_scatter_(mask.expand_as(expected), src)
         self.assertTrue(torch.equal(got, expected))
 
 
