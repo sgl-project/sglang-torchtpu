@@ -430,6 +430,10 @@ class TpuDMAHostKVPool(HostKVCache):
         # ensures the empty stage still joins the sync_fixed_hicache_size
         # collective (contributing sys.maxsize) instead of deadlocking PP.
         sync_fixed_size: bool = False,
+        # Explicit token capacity (rounded up to whole pages), bypassing
+        # device-ratio / host_size derivation. Used by opaque PP-peer backing
+        # stores on Decode whose dummy device pool allocates a single block.
+        host_tokens: Optional[int] = None,
     ):
         del override_kv_cache_dim
         # Packed MTP draft pools share the target's page ids, so one engine
@@ -453,6 +457,7 @@ class TpuDMAHostKVPool(HostKVCache):
             device=device,
             pool_label=pool_label,
             sync_fixed_size=sync_fixed_size,
+            host_tokens=host_tokens,
         )
 
     @staticmethod
@@ -503,6 +508,7 @@ class TpuDMAHostKVPool(HostKVCache):
         device: str,
         pool_label: str,
         sync_fixed_size: bool = False,
+        host_tokens: Optional[int] = None,
     ) -> None:
         # The engine owns the host storage, so skip the base allocator setup
         # but retain its sizing and host-memory admission check.
@@ -516,21 +522,27 @@ class TpuDMAHostKVPool(HostKVCache):
         self.size_per_token = self.get_size_per_token()
         # Controller (widened) tokens the device pool holds.
         device_tokens = device_pool.size * self._dcp_pages
-        if host_size > 0 or sync_fixed_size:
-            local_tokens = (
-                int(host_size * 1e9 // self.size_per_token)
-                if self.size_per_token > 0 and host_size > 0
-                else sys.maxsize
+        if host_tokens is not None:
+            self.page_num = max(
+                1, (int(host_tokens) + self.page_size - 1) // self.page_size
             )
-            synced = sync_fixed_hicache_size(local_tokens, max(host_size, 1))
-            if synced == sys.maxsize:
-                synced = int(round(device_tokens * host_to_device_ratio))
-            self.size = synced
+            self.size = self.page_num * self.page_size
         else:
-            self.size = int(round(device_tokens * host_to_device_ratio))
-        # Align the pool up to a whole number of pages.
-        self.page_num = self.size // self.page_size + 1
-        self.size = self.page_num * self.page_size
+            if host_size > 0 or sync_fixed_size:
+                local_tokens = (
+                    int(host_size * 1e9 // self.size_per_token)
+                    if self.size_per_token > 0 and host_size > 0
+                    else sys.maxsize
+                )
+                synced = sync_fixed_hicache_size(local_tokens, max(host_size, 1))
+                if synced == sys.maxsize:
+                    synced = int(round(device_tokens * host_to_device_ratio))
+                self.size = synced
+            else:
+                self.size = int(round(device_tokens * host_to_device_ratio))
+            # Align the pool up to a whole number of pages.
+            self.page_num = self.size // self.page_size + 1
+            self.size = self.page_num * self.page_size
         self._device_page_translator: Optional[Callable[[List[int]], List[int]]] = None
         self._host_page_translator: Optional[Callable[[List[int]], List[int]]] = None
 

@@ -1,4 +1,4 @@
-"""CPU unit tests for PP -> TP decode DRAM offload lockstep and Raiden transport.
+"""CPU unit tests for PP -> TP (+ windowed draft sidecar) decode DRAM offload.
 
 Covers:
 - ``pp_lockstep.py`` and ``rank_lockstep.py``: async msgpack ZMQ
@@ -8,6 +8,11 @@ Covers:
   1-to-1 pipeline pairing with reversed ``infos``, ``pipeline_offload_refusal``,
   bootstrap gating until the paired decode rank's ``PIPELINE_REQ``, active
   host-read lifetime tracking, and ``DRAFT_SWA`` sidecar serde/channel drop.
+- ``pd_decode_swa_hicache.py`` / ``radix_host_ops.py`` /
+  ``block_spec_worker.py``: ``decode_dram_offload_peer_pp_size``, opaque PP
+  backing-store pool geometry (62-layer ``7,8,8,8,8,8,8,7`` partition,
+  ``kv_pack_heads`` unpacking, rank-7 ``DRAFT_SWA``), empty decode HBM match,
+  and DFlash2 megakernel sidecar exposure.
 """
 
 from __future__ import annotations
@@ -19,15 +24,23 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
+import torch
 import torch.distributed as dist
 from parameterized import parameterized
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode, HiCacheDraftPlan
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.disaggregation.decode_dram_offload import pp_lockstep
+from sglang_tpu import pd_decode_swa_hicache
+from sglang_tpu.disaggregation.decode_dram_offload import (
+    pp_lockstep,
+    radix_host_ops,
+)
 from sglang_tpu.disaggregation.decode_dram_offload.pp_lockstep import (
     DRAM_OFFLOAD_PP_SYNC_TAG,
     PPDramUplinkStore,
@@ -44,6 +57,7 @@ from sglang_tpu.disaggregation.raiden.serde import (
     VictimPush,
     VictimTailPush,
 )
+from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.testing.decode_dram_offload import (
     PREFILL_ADDR,
     ROOM,
@@ -520,6 +534,162 @@ class TestOpaquePPDecodeAndDFlashExposure(CustomTestCase):
                 raiden_offload.decode_dram_offload_peer_pp_size(), expected
             )
 
+    @parameterized.expand(
+        [
+            ("stage0_7layers_2full_5swa", 0, 0, 7, 2, 5, False),
+            ("stage3_8layers_2full_6swa", 3, 23, 31, 2, 6, False),
+            ("stage7_7layers_2full_5swa_plus_draft", 7, 55, 62, 2, 5, True),
+        ]
+    )
+    def test_opaque_pp_stage_layer_partition_and_draft_placement(
+        self,
+        _name,
+        decode_rank,
+        exp_start,
+        exp_end,
+        exp_full_layers,
+        exp_swa_layers,
+        exp_has_draft,
+    ) -> None:
+        """Verify Muse Spark's 62-layer 7,8,8,8,8,8,8,7 partition maps Decode
+        rank r to PP stage r with exact full/SWA counts and rank-7 DRAFT_SWA."""
+        from sglang.srt.distributed.utils import get_pp_indices
+
+        # Muse Spark full-attention global layers: 1, 5, 9, 13, ..., 61 (16 full, 46 SWA).
+        full_layers = set(range(1, 62, 4))
+        swa_layers = set(range(62)) - full_layers
+        with patch.dict("os.environ", {"SGLANG_PP_LAYER_PARTITION": "7,8,8,8,8,8,8,7"}):
+            start, end = get_pp_indices(62, decode_rank, 8)
+        self.assertEqual((start, end), (exp_start, exp_end))
+        self.assertEqual(
+            len([l for l in full_layers if start <= l < end]), exp_full_layers
+        )
+        self.assertEqual(
+            len([l for l in swa_layers if start <= l < end]), exp_swa_layers
+        )
+        self.assertEqual(decode_rank == 7, exp_has_draft)
+
+    def test_build_opaque_peer_device_pool_unpacks_kv_pack_heads(self) -> None:
+        """kv_pack_heads > 1 must divide packed head_dim back to logical head_dim."""
+        created = []
+
+        class _DummyPool:
+            def __init__(self, **kwargs):
+                created.append(kwargs)
+                self.__dict__.update(kwargs)
+
+        src = _DummyPool(
+            page_size=256,
+            store_dtype=torch.float8_e4m3fn,
+            head_num=1,
+            head_dim=128,  # packed 2x64
+            v_head_dim=128,
+            kv_pack_heads=2,
+            device="cpu",
+            allocation_label="full",
+        )
+        created.clear()
+        pd_decode_swa_hicache._build_opaque_peer_device_pool(
+            src, layer_num=2, start_layer=55, head_num=16
+        )
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]["size"], 0)
+        self.assertEqual(created[0]["head_num"], 16)
+        self.assertEqual(created[0]["head_dim"], 64)
+        self.assertEqual(created[0]["v_head_dim"], 64)
+        self.assertEqual(created[0]["layer_num"], 2)
+        self.assertEqual(created[0]["start_layer"], 55)
+        self.assertEqual(created[0]["end_layer"], 57)
+
+    def test_extract_all_swa_draft_pool_accepts_only_all_swa_sidecars(self) -> None:
+        swa_only = SimpleNamespace(layer_num=5, follows_target_swa_ids=True)
+        plan_ok = HiCacheDraftPlan(
+            mode=HiCacheDraftMode.SIDECAR, device_pools=(swa_only,)
+        )
+        self.assertIs(
+            pd_decode_swa_hicache._extract_all_swa_draft_pool(plan_ok), swa_only
+        )
+
+        full_draft = SimpleNamespace(layer_num=1, follows_target_swa_ids=False)
+        plan_full = HiCacheDraftPlan(
+            mode=HiCacheDraftMode.SIDECAR, device_pools=(full_draft,)
+        )
+        self.assertIsNone(pd_decode_swa_hicache._extract_all_swa_draft_pool(plan_full))
+
+        wrapped_swa = object.__new__(SWAKVPool)
+        wrapped_swa.full_kv_pool = SimpleNamespace(layer_num=0)
+        wrapped_swa.swa_kv_pool = SimpleNamespace(layer_num=5)
+        plan_wrapped = HiCacheDraftPlan(
+            mode=HiCacheDraftMode.SIDECAR, device_pools=(wrapped_swa,)
+        )
+        self.assertIs(
+            pd_decode_swa_hicache._extract_all_swa_draft_pool(plan_wrapped),
+            wrapped_swa.swa_kv_pool,
+        )
+
+    def test_opaque_decode_match_returns_empty(self) -> None:
+        """Opaque peer decode never H2D-matches its host tree."""
+
+        class _FakeCache:
+            def lock(self, node):
+                return ("lock", node)
+
+        cache = _FakeCache()
+        pd_decode_swa_hicache._opaque_peer_host_caches.add(cache)
+        try:
+            self.assertTrue(pd_decode_swa_hicache.uses_opaque_peer_host_cache(cache))
+            match_res = SimpleNamespace(last_device_node="root")
+            queue_obj = SimpleNamespace(
+                tree_cache=cache,
+                _build_decode_prefix_match=lambda req, res: (req.lock, res),
+            )
+            req = SimpleNamespace(origin_input_ids=[1, 2, 3, 4])
+            with patch.object(
+                pd_decode_swa_hicache, "match_kv_cache", return_value=match_res
+            ) as m:
+                out = pd_decode_swa_hicache._match_prefix_and_lock(
+                    upstream=Mock(), queue=queue_obj, req=req
+                )
+            m.assert_called_once()
+            self.assertEqual(m.call_args.args[2], [])
+            self.assertEqual(out, (("lock", "root"), match_res))
+        finally:
+            pd_decode_swa_hicache._opaque_peer_host_caches.discard(cache)
+
+    @parameterized.expand(
+        [
+            ("decode_offload_on_exposes_sidecar", "decode", True, True),
+            ("decode_offload_off_stays_none", "decode", False, False),
+            ("prefill_offload_on_stays_none", "prefill", True, False),
+        ]
+    )
+    def test_dflash2_megakernel_hicache_draft_plan_exposure(
+        self, _name, mode, offload_on, expect_sidecar
+    ) -> None:
+        """Under PD Decode + DRAM offload, TpuBlockSpecWorker exposes its Raiden
+        ingress draft KV pool as a SIDECAR even with dflash2_megakernel active."""
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker._block_draft_worker = SimpleNamespace(
+            kv_ring=None, dflash2_megakernel=object()
+        )
+        sentinel_plan = HiCacheDraftPlan(mode=HiCacheDraftMode.SIDECAR)
+        with (
+            SWITCH.override(offload_on),
+            patch(
+                "sglang_tpu.experimental.speculative.block_spec_worker.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode=mode),
+            ),
+            patch(
+                "sglang_tpu.experimental.speculative.base_spec_worker.TpuSpecWorker._build_hicache_draft_plan",
+                return_value=sentinel_plan,
+            ),
+        ):
+            plan = worker._build_hicache_draft_plan()
+        if expect_sidecar:
+            self.assertIs(plan, sentinel_plan)
+        else:
+            self.assertEqual(plan.mode, HiCacheDraftMode.NONE)
+
 
 # ---------------------------------------------------------------------------
 # 4. DRAFT_SWA serde, channel, and transport guards
@@ -614,6 +784,54 @@ class TestDraftSwaOffloadRoundTrip(CustomTestCase):
         self.assertNotIn(f"{ROOM}#pxs", swa.transfer.withdrawn)
         self.assertIn(f"{ROOM}#pxd", draft_swa.transfer.withdrawn)
 
+    def test_draft_swa_host_pool_lookup_uses_real_host_pool_group_contract(
+        self,
+    ) -> None:
+        """Regression for GPT-6.3 P0 #2: real HostPoolGroup.get_pool raises
+        KeyError for absent pools; draft_swa_host_pool must check entry_map
+        without raising."""
+        from sglang.srt.mem_cache.pool_host.group import HostPoolGroup
+
+        def _entry(name, pool):
+            return SimpleNamespace(
+                name=name,
+                host_pool=pool,
+                is_primary_index_anchor=(name == PoolName.KV),
+            )
+
+        kv_pool = SimpleNamespace(
+            layout="page_first",
+            page_size=256,
+            device="cpu",
+            size=256,
+            logical_size=256,
+            can_use_write_back_jit=False,
+        )
+        draft_pool = SimpleNamespace(
+            layout="page_first",
+            page_size=256,
+            device="cpu",
+            size=256,
+            logical_size=256,
+            can_use_write_back_jit=False,
+        )
+        group_without_draft = HostPoolGroup([_entry(PoolName.KV, kv_pool)])
+        self.assertIsNone(
+            radix_host_ops.draft_swa_host_pool(
+                SimpleNamespace(host_pool_group=group_without_draft)
+            )
+        )
+        group_with_draft_swa = HostPoolGroup(
+            [_entry(PoolName.KV, kv_pool), _entry(PoolName.DRAFT_SWA, draft_pool)]
+        )
+        self.assertIs(
+            radix_host_ops.draft_swa_host_pool(
+                SimpleNamespace(host_pool_group=group_with_draft_swa)
+            ),
+            draft_pool,
+        )
+        self.assertIsNone(radix_host_ops.draft_swa_host_pool(SimpleNamespace()))
+
     def test_drain_host_reads_works_with_non_iterable_pp_consensus_store(self) -> None:
         """Regression for GPT-6.3 P0 #4: PPConsensusStore supports `in` but not
         iteration (`set(request_status)` raised KeyError(0))."""
@@ -697,6 +915,60 @@ class TestDraftSwaOffloadRoundTrip(CustomTestCase):
             pre_pipe._on_producer_message(ROOM, msg)
         self.assertNotIn(ROOM, mgr._prefill.decode_addr)
         self.assertIsNone(mgr.dram_offload_channel.take_prefix_offer(ROOM))
+
+    @parameterized.expand(
+        [
+            ("prefill_ratio_based", 3.0, 0, None),
+            ("decode_size_based", 2.0, 72, 0.3),
+        ]
+    )
+    def test_pp_offload_hicache_swa_fraction_validator(
+        self,
+        _name: str,
+        hicache_ratio: float,
+        hicache_size: int,
+        hicache_swa_fraction: float | None,
+    ) -> None:
+        """Ratio-based PP prefill HiCache (no hicache_size, no swa_fraction) and
+        size-based decode HiCache both pass validate_hicache_swa_fraction."""
+        from sglang.srt.arg_groups.hicache_hook import validate_hicache_swa_fraction
+        from sglang.srt.server_args import ServerArgs
+
+        sa = ServerArgs(
+            model_path="meta-models/Muse-Spark-Open-816B-A42B-NVFP4",
+            enable_hierarchical_cache=True,
+            hicache_ratio=hicache_ratio,
+            hicache_size=hicache_size,
+            hicache_swa_fraction=hicache_swa_fraction,
+        )
+        validate_hicache_swa_fraction(sa)
+
+    def test_opaque_draft_heads_use_attached_draft_model_config(self):
+        """A 4-KV-head draft replicated across TP8 (head_num=1 per decode rank)
+        must size the PP7 opaque DRAFT_SWA pool to 4 heads via
+        _draft_model_config, not 1 * 8 = 8."""
+        draft_cfg = SimpleNamespace(get_num_kv_heads=lambda tp: max(1, 4 // tp))
+        swa_dev = SimpleNamespace(
+            layer_num=5,
+            start_layer=0,
+            head_num=1,
+            head_dim=128,
+            dtype=torch.bfloat16,
+            page_size=256,
+            _draft_model_config=draft_cfg,
+        )
+        wrapper = SWAKVPool.__new__(SWAKVPool)
+        wrapper.full_kv_pool = SimpleNamespace(layer_num=0)
+        wrapper.swa_kv_pool = swa_dev
+        draft_plan = HiCacheDraftPlan(
+            mode=HiCacheDraftMode.SIDECAR,
+            device_pools=(wrapper,),
+        )
+        extracted = pd_decode_swa_hicache._extract_all_swa_draft_pool(draft_plan)
+        self.assertIs(extracted, swa_dev)
+        self.assertEqual(
+            getattr(extracted, "_draft_model_config").get_num_kv_heads(1), 4
+        )
 
     def test_unpaired_late_pipeline_req_on_cleared_room_does_not_leak_reply(self):
         """A late unpaired PIPELINE_REQ after room cleanup must be dropped

@@ -32,10 +32,13 @@ import contextlib
 import dataclasses
 import functools
 import logging
+import sys
 import weakref
 from typing import Any, Callable, Iterator, Optional
 
+import numpy as np
 import torch
+import torch.distributed as dist
 
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
 from sglang.srt.disaggregation.decode_hicache_mixin import (
@@ -44,6 +47,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
     HiCacheRestoreResult,
 )
 from sglang.srt.disaggregation.utils import pre_alloc_fill_len
+from sglang.srt.distributed.utils import get_pp_indices
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.common import match_kv_cache
@@ -52,7 +56,11 @@ from sglang.srt.mem_cache.hicache_auto_size import (
     auto_size_hicache,
     register_sizeable_pool,
 )
-from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hicache_storage import (
+    PoolHitPolicy,
+    PoolName,
+    SidecarPoolSpec,
+)
 from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -69,12 +77,18 @@ from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode, HiCacheDraftPlan
+from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
 from sglang_tpu.disaggregation.decode_dram_offload.startup_validation import (
     supports_host_speculation,
 )
+from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
+    decode_dram_offload_peer_pp_size,
+)
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.kv_pool_host import tpu_dma_host_kv_pool_cls
 from sglang_tpu.tpu_dma_hicache import (
     is_tpu_dma_hicache_backend,
+    page_major_tensors,
     tpu_dma_hicache_backends,
 )
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
@@ -89,6 +103,9 @@ _is_installed = False
 _full_only_host_caches: weakref.WeakSet[UnifiedRadixCache] = weakref.WeakSet()
 # The subset that also keeps the last SWA window of each path in RAM.
 _window_host_caches: weakref.WeakSet[UnifiedRadixCache] = weakref.WeakSet()
+# The subset whose host pools store opaque pages formatted for a paired PP
+# prefill stage rather than this Decode rank's own TP-sharded HBM layout.
+_opaque_peer_host_caches: weakref.WeakSet[UnifiedRadixCache] = weakref.WeakSet()
 # Set only while the prefix offer restores a window (swa_window_restore()). The
 # SWA load-back and the strict match run only then: a request's own restore
 # anchors at its window start, usually an SWA tombstone, which LOAD_BACK asserts on.
@@ -98,8 +115,10 @@ _restore_gated_caches: weakref.WeakSet[UnifiedRadixCache] = weakref.WeakSet()
 # Owned by _build_kv_cache for the duration of one cache build. While set, the
 # tree cache factory enables HiCache and _FullOnlySwaStrategy matches.
 _is_building_full_only_host_cache = False
-# The draft HiCache plan of that build, None without speculative decoding.
+# The draft HiCache plan, target model config, and draft model config of that build.
 _building_draft_plan: Optional[HiCacheDraftPlan] = None
+_building_model_config: Optional[Any] = None
+_building_draft_model_config: Optional[Any] = None
 # Device pages of each full KV load a restore-gated cache's controller issued,
 # by anchor node id. An entry is in flight while the anchor is in
 # ongoing_load_back.
@@ -129,6 +148,39 @@ def uses_window_host_cache(tree_cache: Any) -> bool:
     return tree_cache in _window_host_caches
 
 
+def uses_opaque_peer_host_cache(tree_cache: Any) -> bool:
+    """Whether ``tree_cache`` holds opaque PP-peer host pages (never H2D-loaded
+    into Decode's own TP-sharded HBM, only pushed by and recalled to Prefill)."""
+    return tree_cache in _opaque_peer_host_caches
+
+
+def _uses_opaque_peer_offload() -> bool:
+    """Whether this Decode builds opaque PP-peer backing-store host pools."""
+    return keeps_swa_windows_in_host() and decode_dram_offload_peer_pp_size() > 1
+
+
+def _extract_all_swa_draft_pool(
+    draft_plan: Optional[HiCacheDraftPlan],
+) -> Optional[Any]:
+    """Return the all-SWA draft device sub-pool when ``draft_plan`` is a single
+    all-SWA sidecar (e.g. windowed DFlash2), else None."""
+    if draft_plan is None or draft_plan.mode != HiCacheDraftMode.SIDECAR:
+        return None
+    device_pools = getattr(draft_plan, "device_pools", ())
+    if len(device_pools) != 1:
+        return None
+    pool = device_pools[0]
+    if isinstance(pool, SWAKVPool):
+        full_layers = getattr(getattr(pool, "full_kv_pool", None), "layer_num", 0)
+        swa_pool = getattr(pool, "swa_kv_pool", None)
+        if full_layers == 0 and swa_pool is not None and swa_pool.layer_num > 0:
+            return swa_pool
+        return None
+    if getattr(pool, "follows_target_swa_ids", False) is True:
+        return pool if getattr(pool, "layer_num", 0) > 0 else None
+    return None
+
+
 def _in_window_restore(tree_cache: Any) -> bool:
     """Whether ``tree_cache`` is restoring a window right now (inside
     ``swa_window_restore``): the one time its SWA KV is matched and loaded
@@ -151,16 +203,23 @@ def swa_window_restore() -> Iterator[None]:
 @contextlib.contextmanager
 def _full_only_host_cache_build(
     draft_plan: Optional[HiCacheDraftPlan],
+    model_config: Optional[Any] = None,
+    draft_model_config: Optional[Any] = None,
 ) -> Iterator[None]:
     global _is_building_full_only_host_cache, _building_draft_plan
+    global _building_model_config, _building_draft_model_config
     assert not _is_building_full_only_host_cache, "nested full-only cache build"
     _is_building_full_only_host_cache = True
     _building_draft_plan = draft_plan
+    _building_model_config = model_config
+    _building_draft_model_config = draft_model_config
     try:
         yield
     finally:
         _is_building_full_only_host_cache = False
         _building_draft_plan = None
+        _building_model_config = None
+        _building_draft_model_config = None
 
 
 def _bigram_boundary(tree_cache: UnifiedRadixCache) -> int:
@@ -224,13 +283,18 @@ def _validate_full_only_host_cache_config(
             ),
             "EAGLE3, DFlash and DSpark draft KV must use the HiCache draft sidecar",
         ),
-        # The victim push and the host recall move FULL and SWA pages only;
-        # load-back derives DRAFT/DRAFT_SWA reads from the same host slots, so a
-        # transferred prefix would feed untransferred draft bytes to the draft
-        # model. Refuse the combination until sidecars travel with the pages.
+        # The victim push and host recall move FULL, SWA, and all-SWA windowed
+        # draft sidecars (PoolName.DRAFT_SWA over Raiden); full-attention draft
+        # sidecars (PoolName.DRAFT) are not transferred yet and stay refused.
         (
             hicache_draft_plan is None
             or not tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
+            or (
+                _extract_all_swa_draft_pool(hicache_draft_plan) is not None
+                and is_tpu_sync_transfer_backend(
+                    getattr(get_disagg(), "disaggregation_transfer_backend", "raiden")
+                )
+            )
             or (
                 hicache_draft_plan.mode == HiCacheDraftMode.NONE
                 and supports_host_speculation(
@@ -239,8 +303,9 @@ def _validate_full_only_host_cache_config(
                     spec_algorithm.name,
                 )
             ),
-            "the KV offload to decode DRAM does not transfer HiCache draft "
-            "sidecars yet; run the draft without a sidecar or unset "
+            "the KV offload to decode DRAM does not transfer full-attention "
+            "HiCache draft sidecars yet; use an all-SWA draft sidecar, run the "
+            "draft without a sidecar, or unset "
             "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM",
         ),
         # A packed draft lives inside the full KV pool, which this build does
@@ -307,9 +372,17 @@ def _build_kv_cache(
             else ""
         ),
     )
+    draft_worker = getattr(tp_worker, "draft_worker", None)
+    draft_model_config = getattr(
+        getattr(draft_worker, "model_runner", None), "model_config", None
+    )
     # Upstream rejects decode SWA radix + HiCache before it builds the tree.
     # _create_tree_cache turns HiCache back on for this build.
-    with _full_only_host_cache_build(hicache_draft_plan):
+    with _full_only_host_cache_build(
+        hicache_draft_plan,
+        model_config=other_kwargs.get("model_config"),
+        draft_model_config=draft_model_config,
+    ):
         return upstream(enable_hierarchical_cache=False, **kwargs)
 
 
@@ -345,7 +418,7 @@ def _create_tree_cache(upstream: Callable, ctx: TreeCacheBuildContext):
                 "PD decode SWA HiCache needs the unified radix tree with a "
                 f"full-attention + SWA pool, got {type(cache).__name__}."
             )
-        if draft_plan is not None:
+        if draft_plan is not None and not uses_opaque_peer_host_cache(cache):
             kv_cache_builder.maybe_register_hicache_draft(
                 tree_cache=cache, draft_plan=draft_plan
             )
@@ -526,6 +599,393 @@ def _upstream_host_pool_sizes(memory: Any, kvcache: Any) -> tuple:
     )
 
 
+def _pool_bytes_per_token(pool: Any, page_size: int) -> int:
+    """Actual padded host bytes per token for a TPU page-major device pool."""
+    page_bytes = sum(
+        int(np.prod(t.shape[1:])) * t.element_size() for t in page_major_tensors(pool)
+    )
+    return page_bytes // page_size
+
+
+def _build_opaque_peer_device_pool(
+    src_pool: Any,
+    *,
+    layer_num: int,
+    start_layer: int,
+    head_num: int,
+) -> Any:
+    """Build a 1-block dummy device pool matching a paired prefill PP stage's
+    exact page byte layout.
+
+    Args:
+        src_pool: Decode's own local fused TPU sub-pool (``full_kv_pool``,
+            ``swa_kv_pool``, or draft ``swa_kv_pool``).
+        layer_num: Number of layers owned by the paired prefill PP stage in
+            this sub-pool.
+        start_layer: First global layer id of the paired prefill PP stage.
+        head_num: Unpacked KV head count per rank on the paired prefill stage.
+    """
+    pack = int(getattr(src_pool, "kv_pack_heads", 1) or 1)
+    head_dim = int(src_pool.head_dim) // pack
+    v_head_dim = int(getattr(src_pool, "v_head_dim", src_pool.head_dim)) // pack
+    return type(src_pool)(
+        size=0,
+        page_size=int(src_pool.page_size),
+        dtype=src_pool.store_dtype,
+        head_num=head_num,
+        head_dim=head_dim,
+        v_head_dim=v_head_dim,
+        layer_num=layer_num,
+        device=src_pool.device,
+        enable_memory_saver=False,
+        start_layer=start_layer,
+        end_layer=start_layer + layer_num,
+        allocation_label=getattr(src_pool, "allocation_label", None),
+    )
+
+
+def _sync_opaque_host_tokens(
+    local_full_tokens: int,
+    local_swa_tokens: int,
+    attn_tp_group: Any,
+) -> tuple[int, int]:
+    """MIN-reduce opaque host token capacities across Decode's attention-TP
+    ranks so every rank allocates the exact same page count despite differing
+    per-stage layer counts and rank-(PP-1) DRAFT_SWA memory."""
+    if (
+        attn_tp_group is None
+        or not dist.is_initialized()
+        or dist.get_world_size(attn_tp_group) <= 1
+    ):
+        return local_full_tokens, local_swa_tokens
+    limits = torch.tensor([local_full_tokens, local_swa_tokens], dtype=torch.int64)
+    dist.all_reduce(limits, op=dist.ReduceOp.MIN, group=attn_tp_group)
+    return int(limits[0].item()), int(limits[1].item())
+
+
+def _build_opaque_pp_host_stack(
+    *,
+    cache: UnifiedRadixCache,
+    kvcache: Any,
+    params: Any,
+    draft_plan: Optional[HiCacheDraftPlan],
+    model_config: Optional[Any],
+    draft_model_config: Optional[Any] = None,
+    **controller_kwargs,
+) -> hybrid_pool_assembler.StackBuildResult:
+    """Build Decode's opaque PP-peer backing-store host stack.
+
+    When a PP>1 prefill offloads KV to a TP>1, PP=1 decode
+    (``SGLANG_RAIDEN_PIPELINE_TRANSFER=1`` and ``peer_pp_size > 1``), Decode
+    rank ``r`` pairs 1-to-1 with prefill worker
+    ``(pp_rank = r // peer_attn_tp, attn_tp_rank = r % peer_attn_tp)``.
+    Its host pools store that stage's exact opaque page bytes (layers in
+    ``[stage_start, stage_end)`` and prefill's KV head count) over 1-block
+    dummy device pools (<10 MiB HBM/rank), and rank ``peer_pp_rank ==
+    peer_pp_size - 1`` also stores the paired prefill last stage's
+    ``PoolName.DRAFT_SWA`` sidecar. Decode never H2D-loads or D2H-backs-up
+    these pools; they serve strictly as remote DRAM for prefill victim pushes
+    and prefix recalls.
+    """
+    assert not params.mtp_draft_device_pools, "packed MTP draft KV is not supported"
+    peer_pp_size = decode_dram_offload_peer_pp_size()
+    attn_tp_group = params.attn_tp_cache_group
+    if attn_tp_group is not None and dist.is_initialized():
+        decode_attn_tp = dist.get_world_size(attn_tp_group)
+        decode_rank = dist.get_rank(attn_tp_group)
+    else:
+        decode_attn_tp = peer_pp_size
+        decode_rank = 0
+    if decode_attn_tp < peer_pp_size or decode_attn_tp % peer_pp_size != 0:
+        raise ValueError(
+            f"Opaque PP decode DRAM offload requires decode attn_tp_size "
+            f"({decode_attn_tp}) to be a positive multiple of peer_pp_size "
+            f"({peer_pp_size})."
+        )
+    peer_attn_tp = decode_attn_tp // peer_pp_size
+    peer_pp_rank = decode_rank // peer_attn_tp
+    head_scale = decode_attn_tp // peer_attn_tp
+
+    full_layer_mapping, swa_layer_mapping = hybrid_pool_assembler._swa_layer_mappings(
+        kvcache
+    )
+    num_hidden_layers = max(full_layer_mapping.keys() | swa_layer_mapping.keys()) + 1
+    stage_start, stage_end = get_pp_indices(
+        num_hidden_layers, peer_pp_rank, peer_pp_size
+    )
+    peer_full_layers = [
+        layer
+        for layer in sorted(full_layer_mapping)
+        if stage_start <= layer < stage_end
+    ]
+    peer_swa_layers = [
+        layer for layer in sorted(swa_layer_mapping) if stage_start <= layer < stage_end
+    ]
+    if not peer_full_layers or not peer_swa_layers:
+        raise ValueError(
+            f"Opaque PP decode DRAM offload requires every paired prefill stage "
+            f"to own both full and SWA layers; stage {peer_pp_rank} "
+            f"[{stage_start}:{stage_end}) has {len(peer_full_layers)} full and "
+            f"{len(peer_swa_layers)} SWA layers."
+        )
+
+    def _peer_heads(src_pool: Any, *, kind: str) -> int:
+        if model_config is not None:
+            if kind == "swa" and hasattr(model_config, "get_swa_num_kv_heads"):
+                return int(model_config.get_swa_num_kv_heads(peer_attn_tp))
+            if kind == "full" and hasattr(model_config, "get_num_kv_heads"):
+                return int(model_config.get_num_kv_heads(peer_attn_tp))
+        if kind == "draft":
+            draft_cfg = (
+                draft_model_config
+                or getattr(draft_plan, "model_config", None)
+                or getattr(src_pool, "_draft_model_config", None)
+                or getattr(src_pool, "model_config", None)
+            )
+            if draft_cfg is not None and hasattr(draft_cfg, "get_swa_num_kv_heads"):
+                return int(draft_cfg.get_swa_num_kv_heads(peer_attn_tp))
+            if draft_cfg is not None and hasattr(draft_cfg, "get_num_kv_heads"):
+                return int(draft_cfg.get_num_kv_heads(peer_attn_tp))
+        pack = int(getattr(src_pool, "kv_pack_heads", 1) or 1)
+        return int(src_pool.head_num) * pack * head_scale
+
+    peer_full_dev = _build_opaque_peer_device_pool(
+        kvcache.full_kv_pool,
+        layer_num=len(peer_full_layers),
+        start_layer=stage_start,
+        head_num=_peer_heads(kvcache.full_kv_pool, kind="full"),
+    )
+    peer_swa_dev = _build_opaque_peer_device_pool(
+        kvcache.swa_kv_pool,
+        layer_num=len(peer_swa_layers),
+        start_layer=stage_start,
+        head_num=_peer_heads(kvcache.swa_kv_pool, kind="swa"),
+    )
+    draft_swa_src = (
+        _extract_all_swa_draft_pool(draft_plan)
+        if peer_pp_rank == peer_pp_size - 1
+        else None
+    )
+    peer_draft_swa_dev = (
+        _build_opaque_peer_device_pool(
+            draft_swa_src,
+            layer_num=int(draft_swa_src.layer_num),
+            start_layer=int(getattr(draft_swa_src, "start_layer", 0) or 0),
+            head_num=_peer_heads(draft_swa_src, kind="draft"),
+        )
+        if draft_swa_src is not None
+        else None
+    )
+
+    page_size = int(params.page_size)
+    memory = get_memory()
+    full_bpt = _pool_bytes_per_token(peer_full_dev, page_size)
+    swa_bpt = _pool_bytes_per_token(peer_swa_dev, page_size)
+    draft_swa_bpt = (
+        _pool_bytes_per_token(peer_draft_swa_dev, page_size)
+        if peer_draft_swa_dev is not None
+        else 0
+    )
+    effective_swa_bpt = swa_bpt + draft_swa_bpt
+    if memory.hicache_size > 0:
+        full_gb, swa_gb = _upstream_host_pool_sizes(memory, kvcache)
+        # Ranks share one host's RAM; under asymmetric PP partitions (e.g.
+        # rank 7 owning DRAFT_SWA at 30 KiB/tok vs 10-12 KiB/tok on ranks 0-6),
+        # computing the host-wide aggregate SWA+draft budget and summing
+        # effective_swa_bpt across all ranks avoids stranding ~92 GB of DRAM
+        # while keeping total host memory strictly within
+        # decode_attn_tp * (full_gb + swa_gb) and giving every rank identical
+        # logical page capacities.
+        if (
+            attn_tp_group is not None
+            and dist.is_initialized()
+            and dist.get_world_size(attn_tp_group) > 1
+        ):
+            bpt_sums = torch.tensor([full_bpt, effective_swa_bpt], dtype=torch.int64)
+            dist.all_reduce(bpt_sums, op=dist.ReduceOp.SUM, group=attn_tp_group)
+            total_full_bpt = int(bpt_sums[0].item())
+            total_swa_bpt = int(bpt_sums[1].item())
+            bpt_max = torch.tensor([full_bpt, effective_swa_bpt], dtype=torch.int64)
+            dist.all_reduce(bpt_max, op=dist.ReduceOp.MAX, group=attn_tp_group)
+            max_full_bpt = int(bpt_max[0].item())
+            max_swa_bpt = int(bpt_max[1].item())
+            full_tokens = (
+                int(full_gb * decode_attn_tp * 1e9 // total_full_bpt)
+                if total_full_bpt > 0 and full_gb > 0
+                else sys.maxsize
+            )
+            swa_tokens = (
+                int(swa_gb * decode_attn_tp * 1e9 // total_swa_bpt)
+                if total_swa_bpt > 0 and swa_gb > 0
+                else sys.maxsize
+            )
+            # Also enforce the per-rank host ceiling (full_gb + swa_gb) on the
+            # heaviest rank (e.g. rank 7 owning DRAFT_SWA) so upstream's
+            # equal-per-rank host RAM preflight never rejects tight hosts.
+            per_rank_budget_bytes = (full_gb + swa_gb) * 1e9
+            if full_tokens < sys.maxsize and max_full_bpt > 0:
+                full_tokens = min(
+                    full_tokens, int(per_rank_budget_bytes // max_full_bpt)
+                )
+            max_rank_full_bytes = (
+                full_tokens * max_full_bpt if full_tokens < sys.maxsize else 0
+            )
+            if max_swa_bpt > 0 and per_rank_budget_bytes > max_rank_full_bytes:
+                swa_cap_tokens = int(
+                    (per_rank_budget_bytes - max_rank_full_bytes) // max_swa_bpt
+                )
+                swa_tokens = min(swa_tokens, swa_cap_tokens)
+        else:
+            local_full_tokens = (
+                int(full_gb * 1e9 // full_bpt)
+                if full_bpt > 0 and full_gb > 0
+                else sys.maxsize
+            )
+            local_swa_tokens = (
+                int(swa_gb * 1e9 // effective_swa_bpt)
+                if effective_swa_bpt > 0 and swa_gb > 0
+                else sys.maxsize
+            )
+            full_tokens, swa_tokens = _sync_opaque_host_tokens(
+                local_full_tokens, local_swa_tokens, attn_tp_group
+            )
+    else:
+        ratio = float(memory.hicache_ratio)
+        local_full_tokens = int(round(kvcache.full_kv_pool.size * ratio))
+        local_swa_tokens = int(round(kvcache.swa_kv_pool.size * ratio))
+        full_tokens, swa_tokens = _sync_opaque_host_tokens(
+            local_full_tokens, local_swa_tokens, attn_tp_group
+        )
+    if full_tokens == sys.maxsize:
+        full_tokens = max(
+            page_size, int(round(kvcache.full_kv_pool.size * memory.hicache_ratio))
+        )
+    if swa_tokens == sys.maxsize:
+        swa_tokens = max(
+            page_size, int(round(kvcache.swa_kv_pool.size * memory.hicache_ratio))
+        )
+    full_tokens = max(page_size, full_tokens)
+    swa_tokens = max(page_size, swa_tokens)
+
+    host_cls = tpu_dma_host_kv_pool_cls(memory.hicache_io_backend)
+    allocator_type = hybrid_pool_assembler._get_allocator_type()
+    full_host_pool = host_cls(
+        peer_full_dev,
+        host_to_device_ratio=memory.hicache_ratio,
+        host_size=0,
+        page_size=page_size,
+        layout=memory.hicache_mem_layout,
+        allocator_type=allocator_type,
+        pool_label="full",
+        host_tokens=full_tokens,
+    )
+    swa_host_pool = host_cls(
+        peer_swa_dev,
+        host_to_device_ratio=memory.hicache_ratio,
+        host_size=0,
+        page_size=page_size,
+        layout=memory.hicache_mem_layout,
+        allocator_type=allocator_type,
+        pool_label="swa",
+        host_tokens=swa_tokens,
+    )
+    peer_full_mapping = {layer: idx for idx, layer in enumerate(peer_full_layers)}
+    peer_swa_mapping = {layer: idx for idx, layer in enumerate(peer_swa_layers)}
+    transfer_layer_id_max = stage_end
+    allocator = params.token_to_kv_pool_allocator
+    entries = [
+        hybrid_pool_assembler.build_pool_entry(
+            name=PoolName.KV,
+            host_pool=full_host_pool,
+            device_pool=peer_full_dev,
+            layer_mapping=peer_full_mapping,
+            transfer_layer_id_max=transfer_layer_id_max,
+            is_anchor=True,
+        ),
+        hybrid_pool_assembler.build_pool_entry(
+            name=PoolName.SWA,
+            host_pool=swa_host_pool,
+            device_pool=peer_swa_dev,
+            layer_mapping=peer_swa_mapping,
+            transfer_layer_id_max=transfer_layer_id_max,
+            host_evict_fn=lambda n: cache.evict_host(n, ComponentType.SWA),
+            device_evict_fn=lambda n: hybrid_pool_assembler._evict_swa_for_device_alloc(
+                cache, n
+            ),
+            **hybrid_pool_assembler._swa_allocation_callbacks(
+                allocator.swa_attn_allocator
+            ),
+        ),
+    ]
+    sidecars: list[SidecarPoolSpec] = []
+    if peer_draft_swa_dev is not None:
+        draft_swa_host_pool = host_cls(
+            peer_draft_swa_dev,
+            host_to_device_ratio=memory.hicache_ratio,
+            host_size=0,
+            page_size=page_size,
+            layout=memory.hicache_mem_layout,
+            allocator_type=allocator_type,
+            pool_label="draft_swa",
+            host_tokens=swa_host_pool.size,
+        )
+        draft_mapping = {i: i for i in range(peer_draft_swa_dev.layer_num)}
+        entries.append(
+            hybrid_pool_assembler.build_pool_entry(
+                name=PoolName.DRAFT_SWA,
+                host_pool=draft_swa_host_pool,
+                device_pool=peer_draft_swa_dev,
+                layer_mapping=draft_mapping,
+                transfer_layer_id_max=peer_draft_swa_dev.layer_num,
+            )
+        )
+        sidecars.append(
+            SidecarPoolSpec(
+                pool_name=PoolName.DRAFT_SWA,
+                indices_from_pool=PoolName.SWA,
+                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            )
+        )
+
+    host_pool_group = HostPoolGroup(entries)
+    cache_controller = _create_cache_controller(
+        params=params,
+        host_pool_group=host_pool_group,
+        transfer_layer_id_max=transfer_layer_id_max,
+        **controller_kwargs,
+    )
+    _register_decode_host_cache(cache, cache_controller)
+    _window_host_caches.add(cache)
+    _opaque_peer_host_caches.add(cache)
+    logger.info(
+        "Opaque PP decode DRAM host store (rank=%d -> prefill PP%d [%d:%d), "
+        "head_scale=%dx): full=%d pages (%d layers), swa=%d pages (%d layers)%s",
+        decode_rank,
+        peer_pp_rank,
+        stage_start,
+        stage_end,
+        head_scale,
+        full_host_pool.page_num,
+        len(peer_full_layers),
+        swa_host_pool.page_num,
+        len(peer_swa_layers),
+        f", draft_swa={peer_draft_swa_dev.layer_num} layers"
+        if peer_draft_swa_dev is not None
+        else "",
+    )
+    return hybrid_pool_assembler.StackBuildResult(
+        host_pool_group=host_pool_group,
+        cache_controller=cache_controller,
+        component_host_pools={
+            ComponentType.FULL: full_host_pool,
+            ComponentType.SWA: swa_host_pool,
+        },
+        sidecars=sidecars,
+        pools_desc=f"Opaque PP{peer_pp_rank} Full + SWA"
+        + (" + DRAFT_SWA" if peer_draft_swa_dev is not None else ""),
+    )
+
+
 class _FullOnlySwaStrategy(hybrid_pool_assembler.StackStrategy):
     """Host stack of a full-only decode cache: full-attention KV, plus the last
     SWA window of each path with the KV offload to decode DRAM on.
@@ -568,6 +1028,16 @@ class _FullOnlySwaStrategy(hybrid_pool_assembler.StackStrategy):
         if not keeps_swa_windows_in_host():
             return _build_full_only_host_stack(
                 cache=cache, kvcache=kvcache, params=params, **controller_kwargs
+            )
+        if _uses_opaque_peer_offload():
+            return _build_opaque_pp_host_stack(
+                cache=cache,
+                kvcache=kvcache,
+                params=params,
+                draft_plan=_building_draft_plan,
+                model_config=_building_model_config,
+                draft_model_config=_building_draft_model_config,
+                **controller_kwargs,
             )
         return _build_full_swa_host_stack(
             cache=cache, kvcache=kvcache, params=params, **controller_kwargs
@@ -648,7 +1118,19 @@ def _build_swa_hicache_transfers(
 def _match_prefix_and_lock(
     upstream: Callable, queue: DecodePreallocQueue, req: Any
 ) -> DecodePrefixMatch:
-    """Wraps ``_match_prefix_and_lock``: match only up to the SWA window start."""
+    """Wraps ``_match_prefix_and_lock``: match only up to the SWA window start,
+    or return an empty match when the host cache holds opaque PP-peer bytes."""
+    if uses_opaque_peer_host_cache(queue.tree_cache):
+        # Opaque PP-peer host pools store another pipeline stage's bytes; never
+        # match or H2D-restore them into Decode's own TP-sharded HBM.
+        result = match_kv_cache(
+            req,
+            queue.tree_cache,
+            req.origin_input_ids[:0],
+            cow_mamba=False,
+        )
+        req.lock = queue.tree_cache.lock(result.last_device_node)
+        return queue._build_decode_prefix_match(req, result)
     if not uses_full_only_host_cache(queue.tree_cache):
         return upstream(queue, req)
     assert queue._uses_swa_tail_prealloc(), "full-only caches need SWA tail prealloc"
