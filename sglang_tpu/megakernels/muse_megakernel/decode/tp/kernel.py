@@ -135,6 +135,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     scratch_plan,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.stream import (
+    _fold_square_sum,
     _WeightStream,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.tables import (
@@ -854,7 +855,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     prep_fold_qkvg(pslot, sm)
                 tn_q, nn_q = ws.ranges["wqkvg"][3], ws.ranges["wqkvg"][4]
                 use_vmem_q_acc = bool(c.top_k >= 2 * nn_q and yw >= tn_q)
-                sq_y_box = [jnp.zeros((R, 1), jnp.float32)]
+                sq_y_box = []
 
                 def fold_lhs_qkvg(k_blk):
                     cols = pl.ds(pl.multiple_of(k_blk * Hl, LANE), Hl)
@@ -866,9 +867,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                         ]
                     )
                     S["fold_x"][:, cols] = y_k
-                    sq_y_box[0] = sq_y_box[0] + jnp.sum(
-                        jnp.square(y_k), axis=-1, keepdims=True
-                    )
+                    sq_y_box.append(jnp.sum(jnp.square(y_k), axis=-1, keepdims=True))
                     blk = y_k * S["fold_v"][0:1, cols]
                     return jnp.concatenate([part, blk], axis=0).astype(jnp.bfloat16)
 
@@ -910,7 +909,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                         )["wqkvg"]
                 p_alpha = prow("ffn_alpha")
                 p_beta = prow("ffn_beta")
-                s_f = jax.lax.rsqrt(sq_y_box[0] * (1.0 / H) + c.post_eps)
+                s_f = jax.lax.rsqrt(_fold_square_sum(sq_y_box) * (1.0 / H) + c.post_eps)
                 sq_s = jnp.zeros((R, 1), jnp.float32)
                 for d in range(c.tp):
                     c_sl = pl.ds(d * Hl, Hl)
@@ -1018,15 +1017,13 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             if vmem_stream:
                 if not prepped:
                     prep_fold_pool_router(sm)
-                sq_a_box = [jnp.zeros((R, 1), jnp.float32)]
+                sq_a_box = []
 
                 def fold_lhs_pr(k_blk):
                     cols = pl.ds(pl.multiple_of(k_blk * Hl, LANE), Hl)
                     part = S["fold_x"][:, cols]
                     a_k = _unpack_bf16x2(S["pad_o_ag"][k_blk])
-                    sq_a_box[0] = sq_a_box[0] + jnp.sum(
-                        jnp.square(a_k), axis=-1, keepdims=True
-                    )
+                    sq_a_box.append(jnp.sum(jnp.square(a_k), axis=-1, keepdims=True))
                     blk = a_k * S["fold_v"][0:1, cols]
                     return jnp.concatenate([part, blk], axis=0).astype(jnp.bfloat16)
 
@@ -1064,7 +1061,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                             wait_block,
                             fold_lhs_pr,
                         )
-                s_a = jax.lax.rsqrt(sq_a_box[0] * (1.0 / H) + c.post_eps)
+                s_a = jax.lax.rsqrt(_fold_square_sum(sq_a_box) * (1.0 / H) + c.post_eps)
                 sq_s = jnp.zeros((R, 1), jnp.float32)
                 for d in range(c.tp):
                     c_sl = pl.ds(d * Hl, Hl)
@@ -2286,7 +2283,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             post_w_row=None,
             from_h_stream=False,
         ):
-            seen_chunks = set()
+            partials = {}
             use_int8 = bool(c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1)
             fv_packed = S["fold_v"].shape[1] == LANE
             fv_nt = Hl // LANE
@@ -2302,8 +2299,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     return S["lhs"][r_sl, cols]
                 if ss_buf is not None:
                     r_base = 0 if rs is None else rs.start
-                    first_k = r_base not in seen_chunks
-                    seen_chunks.add(r_base)
+                    chunk_sums = partials.setdefault(r_base, [])
                     if use_int8:
                         # Stream 128-col strips from packed INT8 pad so only one f32 strip
                         # is live alongside sc_tile and ss_k (avoids [rc, Hl] f32 spills).
@@ -2364,10 +2360,9 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                         else:
                             fv_row = S["fold_v"][0:1, cols]
                         blk = (yv * fv_row).astype(bf16)
-                    if first_k:
-                        ss_buf[r_sl, :] = ss_k
-                    else:
-                        ss_buf[r_sl, :] = ss_buf[r_sl, :] + ss_k
+                    chunk_sums.append(ss_k)
+                    if len(chunk_sums) == c.tp:
+                        ss_buf[r_sl, :] = _fold_square_sum(chunk_sums, pair_fold_g1)
                 else:
                     pblk = S[pad][k] if rs is None else S[pad][k, rs]
                     raw = _unpack_hl(pblk, c, for_rs=False)
