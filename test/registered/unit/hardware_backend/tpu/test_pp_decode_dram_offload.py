@@ -1,23 +1,30 @@
-"""CPU unit tests for PP -> TP decode DRAM offload lockstep.
+"""CPU unit tests for PP -> TP decode DRAM offload lockstep and Raiden transport.
 
-Covers ``pp_lockstep.py`` and ``rank_lockstep.py``: async msgpack ZMQ
-``PPDramUplinkStore``, non-blocking ``PPRankLockstep`` forward wave,
-write-once phase isolation across staggered PP steps, and step batching.
+Covers:
+- ``pp_lockstep.py`` and ``rank_lockstep.py``: async msgpack ZMQ
+  ``PPDramUplinkStore``, non-blocking ``PPRankLockstep`` forward wave,
+  write-once phase isolation across staggered PP steps, and step batching.
+- ``pool_transfer.py`` / ``dram_offload_channel.py`` / ``sender.py`` / ``conn.py``:
+  1-to-1 pipeline pairing with reversed ``infos``, ``pipeline_offload_refusal``,
+  bootstrap gating until the paired decode rank's ``PIPELINE_REQ``, active
+  host-read lifetime tracking, and ``DRAFT_SWA`` sidecar serde/channel drop.
 """
 
 from __future__ import annotations
 
 import copy
+import json
 import queue
 import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch.distributed as dist
 from parameterized import parameterized
 
+from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.decode_dram_offload import pp_lockstep
@@ -27,6 +34,25 @@ from sglang_tpu.disaggregation.decode_dram_offload.pp_lockstep import (
     PPRankLockstep,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import RankLockstep
+from sglang_tpu.disaggregation.raiden import dram_offload_channel as raiden_offload
+from sglang_tpu.disaggregation.raiden import pool_transfer
+from sglang_tpu.disaggregation.raiden.serde import (
+    MessageTag,
+    PrefixDrop,
+    PrefixPull,
+    PrefixReady,
+    VictimPush,
+    VictimTailPush,
+)
+from sglang_tpu.testing.decode_dram_offload import (
+    PREFILL_ADDR,
+    ROOM,
+    SWITCH,
+    FakeHostPool,
+    decode_manager,
+    prefill_manager,
+    sent_frames,
+)
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -297,6 +323,420 @@ class TestPPLockstep(CustomTestCase):
         self.assertEqual(len(wait_calls), 0)
         ls0.begin_step()
         self.assertEqual(len(wait_calls), 12)
+
+
+# ---------------------------------------------------------------------------
+# 2. Pipeline 1-to-1 pairing, refusal, bootstrap gating, active I/O
+# ---------------------------------------------------------------------------
+
+
+class TestPipelineOffloadPairingAndTransport(CustomTestCase):
+    @parameterized.expand(
+        [
+            # CommonKVReceiver reverses pp_rank order inside each tp_rank.
+            ("pp8_tp1_reversed_rank0", 8, 1, 0, 7),
+            ("pp8_tp1_reversed_rank3", 8, 1, 3, 4),
+            ("pp8_tp1_reversed_rank7", 8, 1, 7, 0),
+            # PP4 x TP2 = 8 decode ranks, reversed pp order per tp rank.
+            ("pp4_tp2_rank0_pp0_tp0", 4, 2, 0, 3),
+            ("pp4_tp2_rank1_pp0_tp1", 4, 2, 1, 7),
+            ("pp4_tp2_rank6_pp3_tp0", 4, 2, 6, 0),
+            ("pp4_tp2_rank7_pp3_tp1", 4, 2, 7, 4),
+        ]
+    )
+    def test_paired_info_index_handles_reversed_pp_order(
+        self, _name, prefill_pp, prefill_tp, decode_rank, expected_idx
+    ) -> None:
+        infos = [
+            {
+                "pp_rank": pp,
+                "attn_tp_rank": tp,
+                "rank_ip": "10.0.0.1",
+                "rank_port": 31000 + pp * prefill_tp + tp,
+            }
+            for tp in range(prefill_tp)
+            for pp in reversed(range(prefill_pp))
+        ]
+        idx = pool_transfer._pipeline_offload_paired_info_index(
+            infos,
+            decode_attn_tp_rank=decode_rank,
+            decode_attn_tp_size=prefill_pp * prefill_tp,
+        )
+        self.assertEqual(idx, expected_idx)
+        info = infos[idx]
+        worker_rank = info["pp_rank"] * prefill_tp + info["attn_tp_rank"]
+        self.assertEqual(worker_rank, decode_rank)
+
+    @parameterized.expand(
+        [
+            ("switch_both_off", False, False, 8, 8, 1, 8, None),
+            (
+                "switch_mismatch_prefill_on",
+                True,
+                False,
+                8,
+                8,
+                8,
+                8,
+                "same value on both roles",
+            ),
+            (
+                "switch_mismatch_decode_on",
+                False,
+                True,
+                8,
+                8,
+                8,
+                8,
+                "same value on both roles",
+            ),
+            (
+                "worker_count_mismatch",
+                True,
+                True,
+                4,
+                8,
+                8,
+                8,
+                "1-to-1 host-pool pairing",
+            ),
+            ("peer_pp_mismatch", True, True, 8, 8, 4, 8, "peer_pp_size=4"),
+            ("matched_pp8_tp8", True, True, 8, 8, 8, 8, None),
+        ]
+    )
+    def test_pipeline_offload_refusal(
+        self,
+        _name,
+        prefill_on,
+        decode_on,
+        decode_tp,
+        prefill_workers,
+        decode_peer_pp,
+        prefill_pp,
+        expected_substr,
+    ) -> None:
+        with SWITCH.override(prefill_on):
+            reason = raiden_offload.pipeline_offload_refusal(
+                decode_enabled=decode_on,
+                decode_attn_tp=decode_tp,
+                prefill_workers=prefill_workers,
+                decode_peer_pp_size=decode_peer_pp,
+                prefill_pp_size=prefill_pp,
+            )
+        if expected_substr is None:
+            self.assertIsNone(reason)
+        else:
+            self.assertIsNotNone(reason)
+            self.assertIn(expected_substr, reason)
+
+    @parameterized.expand(
+        [
+            ("ipv4", "tcp://10.36.47.9:31005", ("10.36.47.9", 31005)),
+            ("ipv6", "tcp://[2001:db8::1]:31005", ("2001:db8::1", 31005)),
+        ]
+    )
+    def test_parse_tcp_endpoint(self, _name, endpoint, expected) -> None:
+        self.assertEqual(pool_transfer._parse_tcp_endpoint(endpoint), expected)
+
+    def test_pipeline_prefill_waits_for_paired_decode_and_resolves_on_recall_end(
+        self,
+    ) -> None:
+        """Non-paired decode PIPELINE_REQ must not leave Bootstrapping; paired
+        decode rank opens recall, and resolve_prefix_pull finishes bootstrap."""
+        mgr = prefill_manager()
+        mgr.pp_size = 8
+        mgr.pp_rank = 3
+        mgr._pipeline = SimpleNamespace(
+            replies={ROOM: {"tcp://10.0.0.2:31000": {"attn_tp_rank": 0}}},
+            active=lambda room: False,
+        )
+        # Non-paired decode rank has replied in pipeline.replies, NOT decode_addr.
+        self.assertFalse(
+            mgr.finish_bootstrap_if_decode_requested(ROOM, allow_create=True)
+        )
+        self.assertNotIn(ROOM, mgr.request_status)
+
+        # Paired decode rank populates decode_addr and opens a prefix offer.
+        accepted = []
+        mgr.dram_offload_channel.set_on_offer_accepted(
+            lambda room, blocks, swa: accepted.append((room, blocks, swa))
+        )
+        with mgr._state_lock:
+            mgr._prefill.decode_addr[ROOM] = ("10.0.0.2", 31003)
+            mgr.dram_offload_channel.accept_prefix_offer_locked(ROOM, [1, 2], [9])
+        self.assertEqual(accepted, [(ROOM, [1, 2], [9])])
+
+        # Recall is still open -> stays in Bootstrapping.
+        self.assertFalse(
+            mgr.finish_bootstrap_if_decode_requested(ROOM, allow_create=True)
+        )
+        self.assertNotIn(ROOM, mgr.request_status)
+
+        # Resolving prefix pull automatically finishes PP bootstrap.
+        mgr.dram_offload_channel.resolve_prefix_pull(ROOM)
+        self.assertEqual(mgr.request_status.get(ROOM), KVPoll.WaitingForInput)
+
+    def test_pipeline_active_io_includes_host_reads_pending(self) -> None:
+        mgr = prefill_manager()
+        mgr._pipeline = SimpleNamespace(active=lambda room: False)
+        self.assertFalse(mgr.room_has_active_io(ROOM))
+        self.assertFalse(mgr.sender_has_active_io(ROOM))
+        with mgr._state_lock:
+            mgr.dram_offload_channel._reads[f"{ROOM}#px"] = None
+        self.assertTrue(mgr.room_has_active_io(ROOM))
+        self.assertTrue(mgr.sender_has_active_io(ROOM))
+
+
+# ---------------------------------------------------------------------------
+# 3. Peer PP size resolution
+# ---------------------------------------------------------------------------
+
+
+class TestOpaquePPDecodeAndDFlashExposure(CustomTestCase):
+    @parameterized.expand(
+        [
+            ("offload_off", False, "1", "8", "7,8,8,8,8,8,8,7", 1),
+            ("pipeline_off", True, "0", "8", "7,8,8,8,8,8,8,7", 1),
+            ("explicit_peer_pp", True, "1", "8", "", 8),
+            ("inferred_from_partition", True, "1", "0", "7,8,8,8,8,8,8,7", 8),
+            ("default_single_stage", True, "1", "0", "", 1),
+        ]
+    )
+    def test_decode_dram_offload_peer_pp_size(
+        self, _name, switch_on, pipeline_env, peer_pp_env, partition_env, expected
+    ) -> None:
+        with (
+            SWITCH.override(switch_on),
+            patch.dict(
+                "os.environ",
+                {
+                    "SGLANG_RAIDEN_PIPELINE_TRANSFER": pipeline_env,
+                    "SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE": peer_pp_env,
+                    "SGLANG_PP_LAYER_PARTITION": partition_env,
+                },
+            ),
+        ):
+            self.assertEqual(
+                raiden_offload.decode_dram_offload_peer_pp_size(), expected
+            )
+
+
+# ---------------------------------------------------------------------------
+# 4. DRAFT_SWA serde, channel, and transport guards
+# ---------------------------------------------------------------------------
+
+
+class TestDraftSwaOffloadRoundTrip(CustomTestCase):
+    def test_serde_roundtrip_with_draft_swa_fields(self) -> None:
+        ready = PrefixReady(
+            room=ROOM,
+            uuid=11,
+            endpoint="10.0.0.2:7001",
+            swa_uuid=12,
+            swa_endpoint="10.0.0.2:7002",
+            draft_swa_uuid=13,
+            draft_swa_endpoint="10.0.0.2:7003",
+            page_metadata=[b"f"],
+            swa_page_metadata=[b"s"],
+            draft_swa_page_metadata=[b"d"],
+        )
+        self.assertEqual(PrefixReady.from_frames(ready.to_frames()), ready)
+
+        drop = PrefixDrop(room=ROOM, full=False, swa=False, draft_swa=True)
+        self.assertEqual(PrefixDrop.from_frames(drop.to_frames()), drop)
+
+        push = VictimPush(
+            prefill="abc",
+            seq=1,
+            tokens=[10, 20],
+            blocks=[0],
+            address="10.0.0.1:7001",
+            ack_endpoint=PREFILL_ADDR,
+            uuid=99,
+            swa_blocks=[0],
+            swa_address="10.0.0.1:7002",
+            draft_swa_address="10.0.0.1:7003",
+            page_metadata=[b"f"],
+            swa_page_metadata=[b"s"],
+            draft_swa_page_metadata=[b"d"],
+        )
+        self.assertEqual(VictimPush.from_frames(push.to_frames()), push)
+
+        tail = VictimTailPush(
+            prefill="abc",
+            seq=2,
+            tokens=[10, 20, 30, 40],
+            blocks=[1],
+            address="10.0.0.1:7001",
+            ack_endpoint=PREFILL_ADDR,
+            uuid=100,
+            swa_blocks=[1],
+            swa_address="10.0.0.1:7002",
+            draft_swa_address="10.0.0.1:7003",
+            first_page=1,
+        )
+        self.assertEqual(VictimTailPush.from_frames(tail.to_frames()), tail)
+
+    def test_decode_channel_registers_and_selectively_drops_draft_swa(self) -> None:
+        """Rank 7 registers FULL + SWA + DRAFT_SWA under PrefixPull and
+        selectively withdraws only DRAFT_SWA when PrefixDrop(full=False, swa=False, draft_swa=True)."""
+        mgr = decode_manager()
+        full = FakeHostPool(64)
+        swa = FakeHostPool(64)
+        draft_swa = FakeHostPool(64)
+        full.transfer.host_control_address = lambda ip: f"{ip}:7001"
+        swa.transfer.host_control_address = lambda ip: f"{ip}:7002"
+        draft_swa.transfer.host_control_address = lambda ip: f"{ip}:7003"
+        ch = mgr.dram_offload_channel
+        ch.bind_host_pools(full, swa, draft_swa, retain_metadata=True)
+        self.assertTrue(ch.has_draft_swa)
+
+        ch.offer_resident_prefix(ROOM, [1, 2], [7, 8])
+        ch.set_prefill_endpoint(ROOM, PREFILL_ADDR)
+        mgr._dispatch(PrefixPull(room=ROOM, first_page=0, num_pages=2).to_frames())
+
+        endpoint, frames = sent_frames(mgr)[-1]
+        self.assertEqual(endpoint, PREFILL_ADDR)
+        ready = PrefixReady.from_frames(frames)
+        self.assertGreater(ready.uuid, 0)
+        self.assertGreater(ready.swa_uuid, 0)
+        self.assertGreater(ready.draft_swa_uuid, 0)
+        self.assertEqual(ready.draft_swa_endpoint, "10.0.0.2:7003")
+        self.assertIn(f"{ROOM}#px", full.transfer.registrations)
+        self.assertIn(f"{ROOM}#pxs", swa.transfer.registrations)
+        self.assertIn(f"{ROOM}#pxd", draft_swa.transfer.registrations)
+
+        # Selective drop withdraws ONLY draft_swa.
+        mgr._dispatch(
+            PrefixDrop(room=ROOM, full=False, swa=False, draft_swa=True).to_frames()
+        )
+        self.assertNotIn(f"{ROOM}#px", full.transfer.withdrawn)
+        self.assertNotIn(f"{ROOM}#pxs", swa.transfer.withdrawn)
+        self.assertIn(f"{ROOM}#pxd", draft_swa.transfer.withdrawn)
+
+    def test_drain_host_reads_works_with_non_iterable_pp_consensus_store(self) -> None:
+        """Regression for GPT-6.3 P0 #4: PPConsensusStore supports `in` but not
+        iteration (`set(request_status)` raised KeyError(0))."""
+
+        class _NonIterableStatusStore:
+            def __init__(self, rooms):
+                self._rooms = set(rooms)
+
+            def __contains__(self, room):
+                return room in self._rooms
+
+            def __getitem__(self, room):
+                if room not in self._rooms:
+                    raise KeyError(room)
+                return KVPoll.WaitingForInput
+
+        mgr = prefill_manager()
+        mgr.request_status = _NonIterableStatusStore({ROOM})
+        full = FakeHostPool(16)
+        mgr.dram_offload_channel.bind_host_pools(full)
+        self.assertTrue(
+            mgr.dram_offload_channel.register_host_read(f"{ROOM}#px", 1, [0])
+        )
+        full.transfer.complete("sent")
+        mgr.dram_offload_channel.drain_host_reads()
+        self.assertNotIn(f"{ROOM}#px", mgr.dram_offload_channel._reads)
+
+    def test_pipeline_host_geometry_mismatch_and_cleared_room_rejected(self) -> None:
+        """Regression for GPT-6.3 P1 geometry validation & cleared-room guard."""
+        with SWITCH.override(True):
+            refusal = raiden_offload.pipeline_offload_refusal(
+                decode_enabled=True,
+                decode_attn_tp=8,
+                prefill_workers=8,
+                decode_peer_pp_size=8,
+                prefill_pp_size=8,
+                decode_host_geometry=[
+                    (256, 4096, "page_first"),
+                    (256, 12288, "page_first"),
+                ],
+                prefill_host_geometry=[
+                    (256, 4096, "page_first"),
+                    (256, 10240, "page_first"),
+                ],
+            )
+            self.assertIsNotNone(refusal)
+            self.assertIn("geometry mismatch", refusal)
+
+        # Cleared room must not recreate decode_addr or accept_prefix_offer.
+        mgr = prefill_manager()
+        mgr.pp_size = 8
+        mgr._cleared_rooms = {ROOM: time.monotonic()}
+        pre_pipe = object.__new__(pool_transfer.RaidenPoolTransfer)
+        pre_pipe.manager = mgr
+        pre_pipe.producer = True
+        pre_pipe.rank = 0
+        pre_pipe.workers = 8
+        pre_pipe.replies = {}
+        pre_pipe.sent = {}
+        pre_pipe.early = {}
+        pre_pipe.stage = {}
+        pre_pipe.stripe = None
+        pre_pipe._prefix_pages = lambda room: 0
+        pre_pipe._reply = lambda room: None
+        msg = [
+            MessageTag.PIPELINE_REQ,
+            str(ROOM).encode(),
+            b"tcp://10.0.0.2:31000",
+            json.dumps(
+                {
+                    "attn_tp_size": 8,
+                    "attn_tp_rank": 0,
+                    "kv_offload": True,
+                    "offload_peer_pp_size": 8,
+                    "prefix_blocks": [1, 2],
+                    "prefix_swa_blocks": [3],
+                }
+            ).encode(),
+        ]
+        with SWITCH.override(True):
+            pre_pipe._on_producer_message(ROOM, msg)
+        self.assertNotIn(ROOM, mgr._prefill.decode_addr)
+        self.assertIsNone(mgr.dram_offload_channel.take_prefix_offer(ROOM))
+
+    def test_unpaired_late_pipeline_req_on_cleared_room_does_not_leak_reply(self):
+        """A late unpaired PIPELINE_REQ after room cleanup must be dropped
+        before recreating self.replies[room]."""
+        from sglang_tpu.disaggregation.raiden.pool_transfer import RaidenPoolTransfer
+
+        mgr = SimpleNamespace(
+            _state_lock=threading.Lock(),
+            _aborted=set(),
+            _cleared_rooms={77},
+            _require_frames=lambda *_a, **_kw: None,
+            pp_size=8,
+            _prefill=SimpleNamespace(decode_addr={}),
+            dram_offload_channel=SimpleNamespace(
+                accept_prefix_offer_locked=MagicMock()
+            ),
+        )
+        transfer = RaidenPoolTransfer.__new__(RaidenPoolTransfer)
+        transfer.manager = mgr
+        transfer.producer = True
+        transfer.rank = 0
+        transfer.workers = 8
+        transfer.replies = {}
+        transfer.sent = {}
+        transfer.early = {}
+        transfer.stage = {}
+        transfer.stripe = None
+        payload = json.dumps(
+            {
+                "kv_offload": False,
+                "attn_tp_size": 8,
+                "attn_tp_rank": 3,
+                "offload_peer_pp_size": 1,
+            }
+        ).encode()
+        transfer._on_producer_message(
+            77,
+            [MessageTag.PIPELINE_REQ, b"77", b"tcp://10.0.0.2:9000", payload],
+        )
+        self.assertNotIn(77, transfer.replies)
 
 
 if __name__ == "__main__":

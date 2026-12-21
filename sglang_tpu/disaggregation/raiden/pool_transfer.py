@@ -17,6 +17,7 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Sequence
+from urllib.parse import urlsplit
 
 import msgspec
 
@@ -24,7 +25,11 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils.network import NetworkAddress
-from sglang_tpu.disaggregation.raiden import pool_ring_engine, pool_side_engine
+from sglang_tpu.disaggregation.raiden import dram_offload_channel as raiden_offload
+from sglang_tpu.disaggregation.raiden import (
+    pool_ring_engine,
+    pool_side_engine,
+)
 from sglang_tpu.disaggregation.raiden.common import (
     _NULL_CONTEXT,
     is_profiler_enabled,
@@ -81,6 +86,44 @@ _MISSING_REGISTRATION = "Missing producer block registration"
 _EARLY_COMPLETION = "Only an empty producer registration may complete before"
 # tpu-sync plans at most 2**20 copies per transfer (pages x pools x consumer ranks).
 _TPU_SYNC_MAX_TRANSFER_COPIES = 1 << 20
+
+
+def _parse_tcp_endpoint(endpoint: str) -> tuple[str, int]:
+    """Parse ``tcp://host:port`` or ``tcp://[ipv6]:port`` into ``(host, port)``."""
+    parsed = urlsplit(endpoint)
+    if parsed.scheme != "tcp" or not parsed.hostname or parsed.port is None:
+        raise ValueError(f"Invalid Raiden TCP endpoint: {endpoint!r}")
+    return parsed.hostname, int(parsed.port)
+
+
+def _pipeline_offload_paired_info_index(
+    infos: Sequence[dict], *, decode_attn_tp_rank: int, decode_attn_tp_size: int
+) -> int | None:
+    """Index in ``infos`` of the prefill worker paired 1-to-1 with decode rank
+    ``decode_attn_tp_rank`` for DRAM offload host transfers, or None when worker
+    counts do not match.
+
+    ``CommonKVReceiver._setup_bootstrap_infos`` iterates target TP ranks outer
+    and target PP ranks in reverse order inner, populating ``info["pp_rank"]``.
+    We reconstruct ``worker_rank = pp_rank * prefill_tp_size + info_tp_rank``
+    so pairing matches ``RaidenPoolTransfer.rank`` regardless of ``infos`` order.
+    """
+    if not infos or len(infos) != decode_attn_tp_size:
+        return None
+    prefill_pp_size = max(int(info.get("pp_rank", 0)) for info in infos) + 1
+    if len(infos) % prefill_pp_size != 0:
+        return None
+    prefill_tp_size = len(infos) // prefill_pp_size
+    for idx, info in enumerate(infos):
+        info_tp_rank = (
+            int(info["attn_tp_rank"])
+            if "attn_tp_rank" in info
+            else idx // prefill_pp_size
+        )
+        worker_rank = int(info.get("pp_rank", 0)) * prefill_tp_size + info_tp_rank
+        if worker_rank == decode_attn_tp_rank:
+            return idx
+    return None
 
 
 def _pool(tag: str, tensor, *, index: int, region: str) -> dict:
@@ -2041,26 +2084,58 @@ class RaidenPoolTransfer:
         record_trace_meta(mgr, str(room), room, len(full))
         endpoint = NetworkAddress(mgr.local_ip, mgr.rank_port).to_tcp()
         page_stripes = self._page_stripes()
-        consumer = json.dumps(
-            dict(
-                attn_tp_size=mgr.attn_tp_size,
-                attn_tp_rank=mgr.attn_tp_rank,
-                page_shards=self._page_shards(),
-                **(dict(page_stripes=page_stripes) if page_stripes else {}),
-                prefix_len=int(prefix_len),
-                pool_count=len(self.pools),
-                **pool_ring_engine.consumer_fields(self),
+        offload_channel = getattr(mgr, "dram_offload_channel", None)
+        offload_enabled = offload_channel is not None
+        base_consumer = dict(
+            attn_tp_size=mgr.attn_tp_size,
+            attn_tp_rank=mgr.attn_tp_rank,
+            page_shards=self._page_shards(),
+            **(dict(page_stripes=page_stripes) if page_stripes else {}),
+            prefix_len=int(prefix_len),
+            pool_count=len(self.pools),
+            **pool_ring_engine.consumer_fields(self),
+        )
+        if offload_enabled:
+            base_consumer["kv_offload"] = True
+            base_consumer["offload_peer_pp_size"] = (
+                raiden_offload.decode_dram_offload_peer_pp_size()
             )
-        ).encode()
-        for info in infos:
+        paired_idx = (
+            _pipeline_offload_paired_info_index(
+                infos,
+                decode_attn_tp_rank=mgr.attn_tp_rank,
+                decode_attn_tp_size=mgr.attn_tp_size,
+            )
+            if offload_enabled
+            else None
+        )
+        default_consumer = json.dumps(base_consumer).encode()
+        for idx, info in enumerate(infos):
             peer = NetworkAddress(info["rank_ip"], int(info["rank_port"])).to_tcp()
+            consumer_bytes = default_consumer
+            if paired_idx is not None and idx == paired_idx:
+                with mgr._state_lock:
+                    prefix_blocks, prefix_swa_blocks = (
+                        offload_channel.offered_blocks_for_pipeline_locked(room, peer)
+                    )
+                paired_extra: dict[str, Any] = {}
+                geom_fn = getattr(offload_channel, "host_pool_geometry", None)
+                if callable(geom_fn):
+                    geom = geom_fn()
+                    if geom:
+                        paired_extra["offload_host_geometry"] = [list(g) for g in geom]
+                if prefix_blocks or prefix_swa_blocks:
+                    paired_extra["prefix_blocks"] = prefix_blocks
+                    paired_extra["prefix_swa_blocks"] = prefix_swa_blocks
+                if paired_extra:
+                    consumer_bytes = json.dumps(base_consumer | paired_extra).encode()
             self._send(
                 peer,
                 [
                     MessageTag.PIPELINE_REQ,
                     str(room).encode(),
                     endpoint.encode(),
-                    consumer,
+                    consumer_bytes,
                 ],
             )
 
@@ -2162,8 +2237,52 @@ class RaidenPoolTransfer:
         mgr._require_frames(msg, MessageTag.PIPELINE_REQ, 4)
         if not self.producer:
             raise ValueError("A pipeline request must target a prefill worker")
+        endpoint = msg[2].decode()
+        consumer = json.loads(msg[3])
+        offload_channel = getattr(mgr, "dram_offload_channel", None)
+        self_rank = getattr(self, "rank", None)
+        is_paired = (
+            offload_channel is not None
+            and self_rank is not None
+            and consumer.get("attn_tp_rank") is not None
+            and int(consumer["attn_tp_rank"]) == self_rank
+        )
+        prefill_geom = None
+        if is_paired and "offload_host_geometry" in consumer:
+            geom_fn = getattr(offload_channel, "host_pool_geometry", None)
+            if callable(geom_fn):
+                g = geom_fn()
+                if g:
+                    prefill_geom = g
+        refusal = raiden_offload.pipeline_offload_refusal(
+            decode_enabled=bool(consumer.get("kv_offload", False)),
+            decode_attn_tp=int(consumer.get("attn_tp_size", 0)),
+            prefill_workers=int(getattr(self, "workers", 0)),
+            decode_peer_pp_size=int(consumer.get("offload_peer_pp_size", 1)),
+            prefill_pp_size=int(getattr(mgr, "pp_size", 1)),
+            decode_host_geometry=consumer.get("offload_host_geometry")
+            if is_paired
+            else None,
+            prefill_host_geometry=prefill_geom,
+        )
+        if refusal is not None:
+            raise ValueError(refusal)
+        with mgr._state_lock:
+            cleared = getattr(mgr, "_cleared_rooms", None)
+            if room in mgr._aborted or (cleared is not None and room in cleared):
+                return
+            if is_paired:
+                decode_ip, decode_port = _parse_tcp_endpoint(endpoint)
+                prefix_blocks = [int(x) for x in consumer.get("prefix_blocks", ())]
+                prefix_swa_blocks = [
+                    int(x) for x in consumer.get("prefix_swa_blocks", ())
+                ]
+                mgr._prefill.decode_addr[room] = (decode_ip, decode_port)
+                offload_channel.accept_prefix_offer_locked(
+                    room, prefix_blocks, prefix_swa_blocks
+                )
         is_first = not self.replies.get(room)
-        self.replies.setdefault(room, {})[msg[2].decode()] = json.loads(msg[3])
+        self.replies.setdefault(room, {})[endpoint] = consumer
         skip = self._prefix_pages(room)
         if is_first:
             with mgr._state_lock:

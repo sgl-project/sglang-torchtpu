@@ -1736,7 +1736,12 @@ class RaidenKVManager(
         transfer deadline bounds how long this can stay true.
         """
         if self._pipeline is not None:
-            return self._pipeline.active(room)
+            if self._pipeline.active(room):
+                return True
+            if self.dram_offload_channel is not None:
+                with self._state_lock:
+                    return self.dram_offload_channel.host_read_pending_locked(room)
+            return False
         with self._state_lock:
             if (
                 self.dram_offload_channel is not None
