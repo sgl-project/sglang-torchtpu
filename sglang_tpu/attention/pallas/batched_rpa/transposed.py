@@ -365,6 +365,13 @@ def store_tile(
         # no_max drops a unit V scale; the shifted tile keeps it (unchanged lowering).
         if cfgs.serve.scale_v is not None and (cfgs.serve.scale_v != 1 or not no_max):
             o_t = o_t * cfgs.serve.scale_v
+        if cfgs.serve.out_head_norm_eps is not None:
+            o_t = utils.head_norm(
+                o_t.astype(cfgs.serve.dtype_out),
+                0,
+                cfgs.model.head_dim,
+                cfgs.serve.out_head_norm_eps,
+            )
         return o_t
 
     def store_tok():

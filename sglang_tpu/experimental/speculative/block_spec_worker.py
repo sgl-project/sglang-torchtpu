@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+from collections.abc import Callable
 
 import torch
 
@@ -24,6 +25,7 @@ from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
+    LogitsOutputMode,
     PPProxyTensors,
 )
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_spec
@@ -37,12 +39,19 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+from sglang.srt.speculative.spec_utils import (
+    SIMULATE_ACC_METHOD,
+    sample_simulated_acc_len,
+)
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.compilation.recompilation_checker import (
     snapshot_recompilation_baseline,
 )
+from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.experimental.speculative.base_spec_worker import (
     TpuSpecWorker,
+    _sampled_row_filters,
 )
 from sglang_tpu.experimental.speculative.block_draft_worker import (
     DraftLattice,
@@ -68,6 +77,7 @@ from sglang_tpu.experimental.speculative.dspark.dspark_draft_worker import (
 from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
     build_draft_block_inputs,
+    pad_state_rows,
     select_block_step,
     select_verify_rows,
 )
@@ -86,6 +96,7 @@ from sglang_tpu.experimental.speculative.spec_utils import (
     padded_h2d,
     prompt_positions,
 )
+from sglang_tpu.megakernels.dflash2_megakernel import is_dflash2_megakernel_enabled
 from sglang_tpu.sampler import distributed_top_k_candidate_width_for_model
 
 _DRAFT_WORKER_CLS: dict[SpeculativeAlgorithm, type[TpuBlockDraftWorker]] = {
@@ -150,10 +161,74 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # The ring holds no prefix and spans no target locs: nothing to back up.
         if self._block_draft_worker.kv_ring is not None:
             return HiCacheDraftPlan()
-        return super()._build_hicache_draft_plan()
+        if self._block_draft_worker.dflash2_megakernel is not None:
+            # Under PD decode DRAM offload, Decode's host RAM stores Prefill's
+            # offloaded windowed draft KV (PoolName.DRAFT_SWA) even though the
+            # megakernel reads its internal ring during decode steps. Expose
+            # the Raiden ingress draft pool so pd_decode_swa_hicache builds the
+            # matching DRAFT_SWA host pool.
+            if not (
+                get_disagg().disaggregation_mode == "decode"
+                and tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
+            ):
+                return HiCacheDraftPlan()
+        plan = super()._build_hicache_draft_plan()
+        draft_cfg = getattr(getattr(self, "_draft_runner", None), "model_config", None)
+        if draft_cfg is not None:
+            for pool in getattr(plan, "device_pools", ()) or ():
+                if pool is not None:
+                    pool._draft_model_config = draft_cfg
+                    swa_pool = getattr(pool, "swa_kv_pool", None)
+                    if swa_pool is not None:
+                        swa_pool._draft_model_config = draft_cfg
+        return plan
+
+    def _check_supported(
+        self, *, batch: ScheduleBatch, pp_proxy_tensors: PPProxyTensors | None
+    ) -> None:
+        super()._check_supported(batch=batch, pp_proxy_tensors=pp_proxy_tensors)
+        if self._block_draft_worker.dflash2_megakernel is None:
+            return
+        sampling_info = batch.sampling_info
+        if sampling_info is None or sampling_info.is_all_greedy:
+            return
+        filters = _sampled_row_filters(sampling_info)
+        if not filters["target_candidates"]:
+            raise NotImplementedError(
+                "SGLANG_TPU_DFLASH2_MEGAKERNEL supports greedy and sampled requests "
+                f"with top_p == 1.0, min_p == 0.0, and top_k <= {TARGET_CANDIDATES}."
+            )
 
     def init_cuda_graphs(self) -> None:
         super().init_cuda_graphs()
+        mk = self._block_draft_worker.dflash2_megakernel
+        if mk is not None:
+            if get_disagg().disaggregation_mode == "decode":
+                from sglang_tpu.experimental import register_pd_dflash2_mk_seeder
+
+                register_pd_dflash2_mk_seeder(self.seed_dflash2_megakernel_from_pd)
+                draft_kv_bufs, is_sal, page_size = self._pd_draft_kv_info()
+                mk.warmup(
+                    batch_buckets=self._bucket_sizes(),
+                    verify_widths=tuple(self.verify_widths()),
+                    token_buckets=(),
+                    rng_step=self._rng_step,
+                    pd_draft_kv_bufs=draft_kv_bufs,
+                    pd_draft_is_sal=is_sal,
+                    pd_draft_page_size=page_size,
+                )
+            else:
+                compile_policy = self.target_worker.model_runner.compile_policy
+                assert isinstance(compile_policy, DecoderTpuCompilePolicy)
+                assert compile_policy.t_bucketer is not None
+                mk.warmup(
+                    batch_buckets=self._bucket_sizes(),
+                    verify_widths=tuple(self.verify_widths()),
+                    token_buckets=tuple(compile_policy.t_bucketer.buckets),
+                    rng_step=self._rng_step,
+                )
+            self._snapshot_warm_baseline()
+            return
         # Under PP (pp_size > 1), TpuBlockSpecWorker only runs on the last stage
         # of a non-decode (PD prefill) server, which projects extend draft KV and
         # never drafts or samples speculative blocks. Scope this skip strictly to
@@ -173,6 +248,95 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             self._warmup_draft_state()
         # The base snapshot ran before these block-draft warmups.
         snapshot_recompilation_baseline()
+
+    def step(
+        self,
+        batch: ScheduleBatch,
+        bucket: BucketState,
+        verify_input: TpuSpecVerifyInput,
+        *,
+        grammar_barrier: Callable[[], None] | None = None,
+    ) -> tuple[CommitResult, LogitsProcessorOutput, AcceptResult]:
+        mk = self._block_draft_worker.dflash2_megakernel
+        if mk is None:
+            return super().step(
+                batch, bucket, verify_input, grammar_barrier=grammar_barrier
+            )
+        rows = self.select_step_rows(bucket, verify_input)
+        state = bucket.state
+        verify_tokens = mk.build_verify_tokens(
+            bonus_tokens=state.bonus_tokens,
+            req_pool_indices=state.req_pool_indices,
+            gamma=self.num_drafts,
+        )
+        spec_info = self.make_verify_input(
+            batch=batch, verify_tokens=verify_tokens, rows=rows
+        )
+        logits_output = self._forward_target_verify(
+            batch=batch,
+            bucket_state=state,
+            verify_tokens=verify_tokens,
+            rows=rows,
+            verify_input=verify_input,
+            spec_info=spec_info,
+            logits_output_mode=LogitsOutputMode.FULL_VOCAB,
+        )
+        target_hidden = logits_output.last_hidden_states
+        aux_hidden = logits_output.hidden_states
+        if target_hidden is None or aux_hidden is None:
+            raise RuntimeError(
+                "SGLANG_TPU_DFLASH2_MEGAKERNEL requires target verify to return "
+                "last_hidden_states and captured aux hidden_states."
+            )
+        sim_accept_len = 0
+        if self._simulate_acc_len > 0:
+            sim_accept_len = sample_simulated_acc_len(
+                self._simulate_acc_len, SIMULATE_ACC_METHOD, self.num_verify_rows
+            )
+        live_bs = int(verify_input.seq_lens_cpu.shape[0])
+        accept, self._rng_step, kv_fence_tail = mk.step(
+            target_hidden=target_hidden,
+            aux_hidden=aux_hidden,
+            req_pool_indices=state.req_pool_indices,
+            req_pool_indices_cpu=verify_input.req_pool_indices_cpu,
+            live_bs=live_bs,
+            seq_lens=state.seq_lens,
+            live_mask=bucket.live_mask,
+            q=self.num_verify_rows,
+            temperatures=bucket.temperatures if self._sampled_drafts else None,
+            top_ks=bucket.top_ks if self._sampled_drafts else None,
+            rng_step=self._rng_step,
+            sim_accept_len=sim_accept_len,
+        )
+        # Keep post-norm hidden off CPU: only the scheduler result tokens leave device.
+        logits_output.last_hidden_states = None
+        self._check_rank_agreement(accept)
+        if self._target_has_linear_attn:
+            self._commit_linear_attn_states(
+                batch=batch,
+                accept=accept,
+                pre_verify_lens=state.seq_lens,
+                verify_input=verify_input,
+            )
+        ngram = self.target_worker.model_runner.ngram_embedding_manager
+        if ngram.engram_hasher is not None:
+            ngram.update_after_verify(
+                verify_ids_2d=committed_verify_ids(
+                    state.bonus_tokens, accept.accept_tokens
+                ),
+                req_pool_indices=state.req_pool_indices,
+                commit_lens=accept.accept_lens,
+            )
+        next_state = SpecState(
+            bonus_tokens=accept.bonus_tokens,
+            seq_lens=accept.next_seq_lens,
+            req_pool_indices=state.req_pool_indices,
+        )
+        return (
+            CommitResult(state=next_state, kv_fence_tail=kv_fence_tail),
+            logits_output,
+            accept,
+        )
 
     def draft(
         self,
@@ -404,6 +568,31 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if target_hidden is None:
             raise RuntimeError("Block-draft extend requires target hidden capture.")
         assert logits_output.hidden_states_token_indices is None
+        mk = self._block_draft_worker.dflash2_megakernel
+        if mk is not None:
+            kv_fence_tail = mk.extend_write_kv(
+                aux_hidden=target_hidden,
+                req_pool_indices_cpu=batch.req_pool_indices_cpu,
+                prefix_lens=batch.prefix_lens,
+                extend_lens=batch.extend_lens,
+                req_generation=self.target_worker.model_runner.req_to_token_pool.req_generation,
+            )
+            logits_output.hidden_states = None
+            if not batch.reqs:
+                return self._idle_extend_result(result)
+            kv_fence_tail = self._seed_dflash2_megakernel_after_extend(
+                mk=mk, batch=batch, bonus_tokens=result.next_token_ids
+            )
+            next_state = SpecState(
+                bonus_tokens=result.next_token_ids,
+                seq_lens=batch.seq_lens,
+                req_pool_indices=batch.req_pool_indices,
+            )
+            result.new_seq_lens = next_state.seq_lens
+            next_draft_input = self.state_to_spec_info(next_state)
+            next_draft_input.kv_fence_tail = kv_fence_tail
+            result.next_draft_input = next_draft_input
+            return result
         # Must inject before returning: the scheduler may update radix afterward,
         # invalidating out_cache_loc.
         if self.ships_pd_hidden:
@@ -544,7 +733,153 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             ),
         )
 
+    def _seed_dflash2_megakernel_after_extend(
+        self,
+        *,
+        mk,
+        batch: ScheduleBatch,
+        bonus_tokens: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run ``seed_only`` draft on newly extended requests to populate prefetched drafts."""
+        live_bs = len(batch.reqs)
+        padded_bs = self._pad_bs(live_bs)
+        bonus_padded, seq_lens_padded, _ = pad_state_rows(
+            bonus_tokens, batch.seq_lens, None, padded_bs
+        )
+        req_rows_cpu = batch.req_pool_indices_cpu[:live_bs].to(torch.int64)
+        req_padded_cpu = pad_rows(req_rows_cpu, padded_bs)
+        h2d_cache = self._host_metadata_cache
+        req_dev = padded_h2d(req_rows_cpu, padded_bs, self.device)
+        live_mask = h2d_cache.get_by_value(
+            "live_mask", req_padded_cpu != 0, self.device
+        )
+        temperatures: torch.Tensor | None = None
+        top_ks: torch.Tensor | None = None
+        sampling_info = batch.sampling_info
+        if (
+            self._sampled_drafts
+            and sampling_info is not None
+            and not sampling_info.is_all_greedy
+        ):
+            assert is_host_padded(sampling_info)
+            params = sampling_info.host_params_at(padded_bs)
+            temperatures = h2d_cache.get_by_value(
+                "temperatures", params["temperatures"].view(-1), self.device
+            )
+            top_ks = h2d_cache.get_by_value("top_ks", params["top_ks"], self.device)
+        kv_fence_tail, self._rng_step = mk.seed(
+            bonus_tokens=bonus_padded,
+            req_pool_indices=req_dev,
+            req_pool_indices_cpu=batch.req_pool_indices_cpu,
+            live_bs=live_bs,
+            seq_lens=seq_lens_padded,
+            live_mask=live_mask,
+            q=self.num_verify_rows,
+            temperatures=temperatures,
+            top_ks=top_ks,
+            rng_step=self._rng_step,
+        )
+        return kv_fence_tail
+
+    def _pd_draft_kv_info(self) -> tuple[list[torch.Tensor], bool, int]:
+        """Return ``(draft_kv_bufs, is_sal, page_size)`` for PD decode draft-ring ingest."""
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+        from sglang_tpu.kv_pool import TpuSeqAlongLaneKVPool
+
+        pool = self._draft_runner.token_to_kv_pool
+        if isinstance(pool, SWAKVPool):
+            subpool = (
+                pool.swa_kv_pool
+                if pool.swa_kv_pool.layer_num > 0
+                else pool.full_kv_pool
+            )
+        else:
+            subpool = pool
+        mk = self._block_draft_worker.dflash2_megakernel
+        assert mk is not None
+        bufs = [pool.get_fused_kv_buffer(i) for i in range(mk.n_layers)]
+        return bufs, type(subpool) is TpuSeqAlongLaneKVPool, int(subpool.page_size)
+
+    def seed_dflash2_megakernel_from_pd(
+        self, batch: ScheduleBatch, bonus_tokens: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Ingest Raiden-transferred draft KV into ``DFlash2Megakernel`` and run seed draft.
+
+        Called from ``hooks.experimental_spec.build_disagg_block_input`` when a
+        prebuilt batch is admitted on a PD decode server running
+        ``SGLANG_TPU_DFLASH2_MEGAKERNEL=1``.
+        """
+        mk = self._block_draft_worker.dflash2_megakernel
+        if mk is None or not batch.reqs:
+            return None
+        live_bs = len(batch.reqs)
+        padded_bs = self._pad_bs(live_bs)
+        req_rows_cpu = batch.req_pool_indices_cpu[:live_bs].to(torch.int64)
+        seq_lens_cpu = batch.seq_lens_cpu[:live_bs].to(torch.int64)
+        if bonus_tokens.device.type == "cpu":
+            bonus_cpu = bonus_tokens[:live_bs].to(torch.int64)
+        else:
+            bonus_cpu = torch.tensor(
+                [req.output_ids[-1] for req in batch.reqs], dtype=torch.int64
+            )
+        req_padded_cpu = pad_rows(req_rows_cpu, padded_bs)
+        req_dev = padded_h2d(req_rows_cpu, padded_bs, self.device)
+        req_dev_i32 = padded_h2d(req_rows_cpu.to(torch.int32), padded_bs, self.device)
+        seq_lens_padded = padded_h2d(seq_lens_cpu, padded_bs, self.device)
+        bonus_padded = padded_h2d(bonus_cpu, padded_bs, self.device)
+
+        req_pool = self.target_worker.model_runner.req_to_token_pool
+        draft_kv_bufs, is_sal, page_size = self._pd_draft_kv_info()
+        mk.ingest_pd_draft_kv(
+            req_pool_indices_i32=req_dev_i32,
+            req_pool_indices_cpu=req_rows_cpu,
+            seq_lens_cpu=seq_lens_cpu,
+            req_to_token=req_pool.req_to_token,
+            full_to_swa=self._block_draft_worker.full_to_swa,
+            req_generation=req_pool.req_generation,
+            draft_kv_bufs=draft_kv_bufs,
+            is_sal=is_sal,
+            page_size=page_size,
+        )
+
+        h2d_cache = self._host_metadata_cache
+        live_mask = h2d_cache.get_by_value(
+            "live_mask", req_padded_cpu != 0, self.device
+        )
+        temperatures: torch.Tensor | None = None
+        top_ks: torch.Tensor | None = None
+        sampling_info = batch.sampling_info
+        if (
+            self._sampled_drafts
+            and sampling_info is not None
+            and not sampling_info.is_all_greedy
+        ):
+            assert is_host_padded(sampling_info)
+            params = sampling_info.host_params_at(padded_bs)
+            temperatures = h2d_cache.get_by_value(
+                "temperatures", params["temperatures"].view(-1), self.device
+            )
+            top_ks = h2d_cache.get_by_value("top_ks", params["top_ks"], self.device)
+        kv_fence_tail, self._rng_step = mk.seed(
+            bonus_tokens=bonus_padded,
+            req_pool_indices=req_dev,
+            req_pool_indices_cpu=req_rows_cpu,
+            live_bs=live_bs,
+            seq_lens=seq_lens_padded,
+            live_mask=live_mask,
+            q=self.num_verify_rows,
+            temperatures=temperatures,
+            top_ks=top_ks,
+            rng_step=self._rng_step,
+        )
+        return kv_fence_tail
+
     def verify_top_k_width(self) -> int | None:
+        if is_dflash2_megakernel_enabled() and isinstance(
+            self._draft_worker, TpuDflashDraftWorker
+        ):
+            # Target verify returns post-norm hidden states; the megakernel owns lm_head.
+            return None
         # Negotiates on every TP rank here, at init, never inside a compiled verify.
         width = distributed_top_k_candidate_width_for_model(
             self._target_worker.model_runner.model
@@ -665,9 +1000,13 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         return tuple(compile_policy.b_bucketer.buckets)
 
     def verify_swa_slot_map(self) -> torch.Tensor | None:
+        if self._block_draft_worker.dflash2_megakernel is not None:
+            return None
         return self._block_draft_worker.full_to_swa
 
     def verify_extra_candidates(self, batch: ScheduleBatch) -> torch.Tensor | None:
+        if self._block_draft_worker.dflash2_megakernel is not None:
+            return None
         ring_pool = self._block_draft_worker.swa_ring_pool
         if ring_pool is None:
             return None
@@ -679,6 +1018,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         )
 
     def _verify_plan_maps(self) -> int:
+        if self._block_draft_worker.dflash2_megakernel is not None:
+            return 1
         return 1 + (
             self._block_draft_worker.full_to_swa is not None
             or self._block_draft_worker.swa_ring_pool is not None
@@ -688,7 +1029,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         self, bucket: BucketState, verify_input: TpuSpecVerifyInput
     ) -> VerifyRows:
         """Verify rows, the SWA draft's rows, draft block inputs, and next rng_step in one op."""
-        if self._block_draft_worker.kv_ring is not None:
+        if (
+            self._block_draft_worker.kv_ring is not None
+            or self._block_draft_worker.dflash2_megakernel is not None
+        ):
             return super().select_step_rows(bucket, verify_input)
         if verify_input.verify_plan is None:
             raise ValueError("The block draft needs token-slot addressing")
@@ -716,7 +1060,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
     def warmup_step_rows(self, padded_bs: int, width: int) -> None:
         # Non-kv_ring block steps run select_block_step, warmed in _warmup_draft_block_inputs.
-        if self._block_draft_worker.kv_ring is not None:
+        if (
+            self._block_draft_worker.kv_ring is not None
+            or self._block_draft_worker.dflash2_megakernel is not None
+        ):
             super().warmup_step_rows(padded_bs, width)
 
     def _warmup_draft_block_inputs(self) -> None:

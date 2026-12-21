@@ -9,6 +9,7 @@ import pytest
 from sglang.srt.runtime_context import get_context
 from sglang_tpu.pp_chunks import (
     StepCostModel,
+    chunk_block_size,
     chunk_buckets,
     chunk_granularity,
     chunk_pairs,
@@ -59,6 +60,14 @@ def test_granularity_ignores_the_block_without_alignment_or_above_a_step():
     assert chunk_granularity(4352, 16384, False) == 2048
     assert chunk_granularity(1114112, 16384, True) == 2048
     assert chunk_granularity(8192, 4096, True) == 512
+
+
+def test_chunk_blocks_follow_the_muse_pp_stage_rows_when_it_runs(monkeypatch):
+    monkeypatch.setenv("SGLANG_TPU_MUSE_PP_PREFILL", "0")
+    assert chunk_block_size(256) == 256
+    monkeypatch.setenv("SGLANG_TPU_MUSE_PP_PREFILL", "1")
+    assert chunk_block_size(256) == 1024
+    assert chunk_granularity(chunk_block_size(256), 4096, True) == 1024
 
 
 def test_buckets_cover_every_granule_multiple():

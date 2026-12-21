@@ -17,6 +17,7 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Sequence
+from urllib.parse import urlsplit
 
 import msgspec
 
@@ -24,7 +25,11 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils.network import NetworkAddress
-from sglang_tpu.disaggregation.raiden import pool_ring_engine, pool_side_engine
+from sglang_tpu.disaggregation.raiden import dram_offload_channel as raiden_offload
+from sglang_tpu.disaggregation.raiden import (
+    pool_ring_engine,
+    pool_side_engine,
+)
 from sglang_tpu.disaggregation.raiden.common import (
     _NULL_CONTEXT,
     is_profiler_enabled,
@@ -45,6 +50,7 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     _new_transfer_state,
     group_ranks,
     head_runs,
+    is_draft_pool,
     is_last_page_pool,
     is_replicated_pool,
     is_state_pool,
@@ -54,6 +60,7 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     part_req_id,
     part_spans,
     part_uuid,
+    pool_is_seq_along_lane,
     pool_kind,
     pool_kv_heads,
     ring_req_id,
@@ -81,6 +88,44 @@ _MISSING_REGISTRATION = "Missing producer block registration"
 _EARLY_COMPLETION = "Only an empty producer registration may complete before"
 # tpu-sync plans at most 2**20 copies per transfer (pages x pools x consumer ranks).
 _TPU_SYNC_MAX_TRANSFER_COPIES = 1 << 20
+
+
+def _parse_tcp_endpoint(endpoint: str) -> tuple[str, int]:
+    """Parse ``tcp://host:port`` or ``tcp://[ipv6]:port`` into ``(host, port)``."""
+    parsed = urlsplit(endpoint)
+    if parsed.scheme != "tcp" or not parsed.hostname or parsed.port is None:
+        raise ValueError(f"Invalid Raiden TCP endpoint: {endpoint!r}")
+    return parsed.hostname, int(parsed.port)
+
+
+def _pipeline_offload_paired_info_index(
+    infos: Sequence[dict], *, decode_attn_tp_rank: int, decode_attn_tp_size: int
+) -> int | None:
+    """Index in ``infos`` of the prefill worker paired 1-to-1 with decode rank
+    ``decode_attn_tp_rank`` for DRAM offload host transfers, or None when worker
+    counts do not match.
+
+    ``CommonKVReceiver._setup_bootstrap_infos`` iterates target TP ranks outer
+    and target PP ranks in reverse order inner, populating ``info["pp_rank"]``.
+    We reconstruct ``worker_rank = pp_rank * prefill_tp_size + info_tp_rank``
+    so pairing matches ``RaidenPoolTransfer.rank`` regardless of ``infos`` order.
+    """
+    if not infos or len(infos) != decode_attn_tp_size:
+        return None
+    prefill_pp_size = max(int(info.get("pp_rank", 0)) for info in infos) + 1
+    if len(infos) % prefill_pp_size != 0:
+        return None
+    prefill_tp_size = len(infos) // prefill_pp_size
+    for idx, info in enumerate(infos):
+        info_tp_rank = (
+            int(info["attn_tp_rank"])
+            if "attn_tp_rank" in info
+            else idx // prefill_pp_size
+        )
+        worker_rank = int(info.get("pp_rank", 0)) * prefill_tp_size + info_tp_rank
+        if worker_rank == decode_attn_tp_rank:
+            return idx
+    return None
 
 
 def _pool(tag: str, tensor, *, index: int, region: str) -> dict:
@@ -112,8 +157,11 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
     its own buffers (``groups.full_kinds``) keeps those names. A block-major
     bundle is one pool whose block is the whole row,
     ``<kind>.l<first>+<count>``; it pairs only with a bundle of the same
-    layers. The state pools (state_pools) follow the KV pools.
+    layers. Target and draft KV pools carry ``seq_along_lane`` when they are
+    SEQ_ALONG_LANE; the PD hidden pool is always fused. The state pools
+    (state_pools) follow the KV pools.
     """
+    target_sal, draft_sal = groups.target_seq_along_lane, groups.draft_seq_along_lane
     pools = []
     per_head = []
     full_kinds = list(getattr(groups, "full_kinds", ()))
@@ -150,6 +198,12 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
                 if _kv_rank(tensor) == _BLOCK_MAJOR_KV_RANK:
                     tag += f"+{int(tensor.shape[1])}"
             pools.append(_pool(tag, tensor, index=len(pools), region="kv"))
+            if index < num_target:
+                if target_sal:
+                    pools[-1]["seq_along_lane"] = True
+            elif index < num_target + num_draft:
+                if draft_sal:
+                    pools[-1]["seq_along_lane"] = True
             if kind == "fa" and full_shards and full_shards[index] > 1:
                 # This rank holds its 1/shards of every page (a split latent or
                 # index-key cache); tpu-sync does not read it.
@@ -264,6 +318,7 @@ def layout_fingerprint(
     ends agree on SGLANG_TPU_PD_DECODE_DRAFT_PREFILL, which the skipped pdhid
     pools cannot."""
     classes = {}
+    draft_classes = {}
     schema = "sglang-fused-kv-v2"
     for pool, tensor in zip(pools, tensors):
         # Only the last stage holds the PD hidden pool, whose pages match no target
@@ -281,10 +336,11 @@ def layout_fingerprint(
             if classes.setdefault(kind, signature) != signature:
                 raise ValueError(f"Raiden {kind} layers have differing row layouts")
             continue
+        draft_pool = is_draft_pool(pool["tag"])
         if is_replicated_pool(pool["tag"]):
             # No axis is per head: both ends hold the same page, or a rank of a
             # split cache 1/shards of its first axis, placed by byte offset.
-            schema = "sglang-split-mla-kv-v1"
+            pool_schema = "sglang-split-mla-kv-v1"
             page_shape = [int(n) for n in tensor.shape[1:]]
             shards = int(pool.get("shards", 1))
             if shards > 1:
@@ -296,15 +352,20 @@ def layout_fingerprint(
                         "rank's share of a page in one byte range"
                     )
                 page_shape[0] *= shards
+        elif pool_is_seq_along_lane(pool):
+            # Axis 1, the per-rank 2 * kv_heads, is left out.
+            pool_schema = "sglang-seq-along-lane-kv-v1"
+            page_shape = [int(n) for n in tensor.shape[2:]]
         elif _kv_rank(tensor) == _HEAD_MAJOR_KV_RANK:
             # Axis 1, the per-rank 2 * kv_heads, is left out.
-            schema = "sglang-rpa-seq-kv-v1"
+            pool_schema = "sglang-rpa-seq-kv-v1"
             page_shape = [int(tensor.shape[2]), int(tensor.shape[3])]
         elif _kv_rank(tensor) == _BLOCK_MAJOR_KV_RANK:
             # Axis 1, the layer count, differs between stages; the tag carries it.
-            schema = "sglang-block-major-kv-v1"
+            pool_schema = "sglang-block-major-kv-v1"
             page_shape = [int(n) for n in tensor.shape[2:]]
         else:
+            pool_schema = None
             page_shape = [
                 int(tensor.shape[1]),
                 int(tensor.shape[3]),
@@ -317,9 +378,22 @@ def layout_fingerprint(
             tiles=[[int(n) for n in tile] for tile in tiles],
             element_bits=int(bits or tensor.element_size() * 8),
         )
-        # A draft page matches its target class, so a stage without the draft
-        # fingerprints like one with it.
-        kind = pool_kind(pool["tag"]).removeprefix("draft.")
+        if draft_pool:
+            # Only the last prefill stage and the decode hold draft pools, and
+            # the draft may use a different page layout/dtype from the target
+            # (e.g. BF16 fused draft alongside FP8 SEQ_ALONG_LANE target). Keep
+            # draft consistency checked locally without altering the target
+            # fingerprint shared across all PP stages.
+            draft_kind = pool_kind(pool["tag"])
+            if draft_kind in draft_classes and draft_classes[draft_kind] != signature:
+                raise ValueError(
+                    f"Raiden {draft_kind} layers have differing page layouts"
+                )
+            draft_classes[draft_kind] = signature
+            continue
+        if pool_schema is not None:
+            schema = pool_schema
+        kind = pool_kind(pool["tag"])
         if kind in classes and classes[kind] != signature:
             raise ValueError(f"Raiden {kind} layers have differing page layouts")
         classes[kind] = signature
@@ -830,14 +904,14 @@ class RaidenPoolTransfer:
         tp = self.head_shard[1]
         for pool, tensor in zip(self.pools, self.tensors):
             heads = pool_kv_heads(
-                pool["tag"],
+                pool,
                 tensor,
                 self._total_kv_heads(),
                 draft_total_kv_heads=self.draft_kv_heads,
                 draft_swa_total_kv_heads=self.draft_swa_kv_heads,
                 src_tp=tp,
             )
-            if splits_head_packs(tensor, heads, tp):
+            if splits_head_packs(pool, tensor, heads, tp):
                 raise NotImplementedError(
                     f"Raiden pipeline transfer moves whole 32-bit packs of KV, but "
                     f"{pool['tag']} packs two of its {heads} kv-heads into each "
@@ -1561,7 +1635,7 @@ class RaidenPoolTransfer:
         """The kv-head counts that shard this worker's per-head pools."""
         return {
             pool_kv_heads(
-                pool["tag"],
+                pool,
                 tensor,
                 self._total_kv_heads(),
                 draft_total_kv_heads=self.draft_kv_heads,
@@ -2041,26 +2115,58 @@ class RaidenPoolTransfer:
         record_trace_meta(mgr, str(room), room, len(full))
         endpoint = NetworkAddress(mgr.local_ip, mgr.rank_port).to_tcp()
         page_stripes = self._page_stripes()
-        consumer = json.dumps(
-            dict(
-                attn_tp_size=mgr.attn_tp_size,
-                attn_tp_rank=mgr.attn_tp_rank,
-                page_shards=self._page_shards(),
-                **(dict(page_stripes=page_stripes) if page_stripes else {}),
-                prefix_len=int(prefix_len),
-                pool_count=len(self.pools),
-                **pool_ring_engine.consumer_fields(self),
+        offload_channel = getattr(mgr, "dram_offload_channel", None)
+        offload_enabled = offload_channel is not None
+        base_consumer = dict(
+            attn_tp_size=mgr.attn_tp_size,
+            attn_tp_rank=mgr.attn_tp_rank,
+            page_shards=self._page_shards(),
+            **(dict(page_stripes=page_stripes) if page_stripes else {}),
+            prefix_len=int(prefix_len),
+            pool_count=len(self.pools),
+            **pool_ring_engine.consumer_fields(self),
+        )
+        if offload_enabled:
+            base_consumer["kv_offload"] = True
+            base_consumer["offload_peer_pp_size"] = (
+                raiden_offload.decode_dram_offload_peer_pp_size()
             )
-        ).encode()
-        for info in infos:
+        paired_idx = (
+            _pipeline_offload_paired_info_index(
+                infos,
+                decode_attn_tp_rank=mgr.attn_tp_rank,
+                decode_attn_tp_size=mgr.attn_tp_size,
+            )
+            if offload_enabled
+            else None
+        )
+        default_consumer = json.dumps(base_consumer).encode()
+        for idx, info in enumerate(infos):
             peer = NetworkAddress(info["rank_ip"], int(info["rank_port"])).to_tcp()
+            consumer_bytes = default_consumer
+            if paired_idx is not None and idx == paired_idx:
+                with mgr._state_lock:
+                    prefix_blocks, prefix_swa_blocks = (
+                        offload_channel.offered_blocks_for_pipeline_locked(room, peer)
+                    )
+                paired_extra: dict[str, Any] = {}
+                geom_fn = getattr(offload_channel, "host_pool_geometry", None)
+                if callable(geom_fn):
+                    geom = geom_fn()
+                    if geom:
+                        paired_extra["offload_host_geometry"] = [list(g) for g in geom]
+                if prefix_blocks or prefix_swa_blocks:
+                    paired_extra["prefix_blocks"] = prefix_blocks
+                    paired_extra["prefix_swa_blocks"] = prefix_swa_blocks
+                if paired_extra:
+                    consumer_bytes = json.dumps(base_consumer | paired_extra).encode()
             self._send(
                 peer,
                 [
                     MessageTag.PIPELINE_REQ,
                     str(room).encode(),
                     endpoint.encode(),
-                    consumer,
+                    consumer_bytes,
                 ],
             )
 
@@ -2162,8 +2268,50 @@ class RaidenPoolTransfer:
         mgr._require_frames(msg, MessageTag.PIPELINE_REQ, 4)
         if not self.producer:
             raise ValueError("A pipeline request must target a prefill worker")
+        endpoint = msg[2].decode()
+        consumer = json.loads(msg[3])
+        offload_channel = getattr(mgr, "dram_offload_channel", None)
+        is_paired = (
+            offload_channel is not None
+            and consumer.get("attn_tp_rank") is not None
+            and int(consumer["attn_tp_rank"]) == self.rank
+        )
+        prefill_geom = None
+        if is_paired and "offload_host_geometry" in consumer:
+            geom_fn = getattr(offload_channel, "host_pool_geometry", None)
+            if callable(geom_fn):
+                g = geom_fn()
+                if g:
+                    prefill_geom = g
+        refusal = raiden_offload.pipeline_offload_refusal(
+            decode_enabled=bool(consumer.get("kv_offload", False)),
+            decode_attn_tp=int(consumer.get("attn_tp_size", 0)),
+            prefill_workers=self.workers,
+            decode_peer_pp_size=int(consumer.get("offload_peer_pp_size", 1)),
+            prefill_pp_size=mgr.pp_size,
+            decode_host_geometry=consumer.get("offload_host_geometry")
+            if is_paired
+            else None,
+            prefill_host_geometry=prefill_geom,
+        )
+        if refusal is not None:
+            raise ValueError(refusal)
+        with mgr._state_lock:
+            cleared = getattr(mgr, "_cleared_rooms", None)
+            if room in mgr._aborted or (cleared is not None and room in cleared):
+                return
+            if is_paired:
+                decode_ip, decode_port = _parse_tcp_endpoint(endpoint)
+                prefix_blocks = [int(x) for x in consumer.get("prefix_blocks", ())]
+                prefix_swa_blocks = [
+                    int(x) for x in consumer.get("prefix_swa_blocks", ())
+                ]
+                mgr._prefill.decode_addr[room] = (decode_ip, decode_port)
+                offload_channel.accept_prefix_offer_locked(
+                    room, prefix_blocks, prefix_swa_blocks
+                )
         is_first = not self.replies.get(room)
-        self.replies.setdefault(room, {})[msg[2].decode()] = json.loads(msg[3])
+        self.replies.setdefault(room, {})[endpoint] = consumer
         skip = self._prefix_pages(room)
         if is_first:
             with mgr._state_lock:

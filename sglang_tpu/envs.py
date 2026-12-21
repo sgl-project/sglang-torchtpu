@@ -469,6 +469,17 @@ class TpuEnvs:
     # A DFlash draft whose layers all use a sliding window keeps its KV in a
     # per-request ring instead of one slot per target token.
     SGLANG_TPU_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # DFlash2: fuse target verify lm_head, lossless verification, context KV commit,
+    # 5-layer DFlash2 draft backbone, and CandidateSelector lattice walk into one
+    # Pallas TPU megakernel (megakernels/dflash2_megakernel/). Requires TP=8, PP=1,
+    # non-DP, non-PD, and DFlash2DraftModel.
+    SGLANG_TPU_DFLASH2_MEGAKERNEL = EnvBool(False)
+    # Weight dtype for DFlash2 megakernel draft projections: "fp8" (default, per-col
+    # E4M3FN) or "nvfp4" (E2M1FN, qblock=256).
+    SGLANG_TPU_DFLASH2_MK_WEIGHT_DTYPE = EnvStr("fp8")
+    # Weight dtype for the fused target verify lm_head inside the DFlash2 megakernel:
+    # "fp8" (default, reuses TpuFp8LmHeadMethod buffers when present) or "bf16".
+    SGLANG_TPU_DFLASH2_MK_TARGET_LM_DTYPE = EnvStr("fp8")
     # DFLASH under decode context parallelism (pallas_tpu_mla_sparse, the
     # experimental spec worker): target verify runs on the sparse MLA DCP
     # path, and the draft runs without DCP over an unsharded KV pool. Off
@@ -788,6 +799,11 @@ class TpuEnvs:
     # offload does not support are refused at startup
     # (disaggregation/decode_dram_offload/startup_validation.py).
     SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM = EnvBool(False)
+    # Peer pipeline stage count for a TP decode backing a PP prefill's DRAM
+    # offload (0 = infer from SGLANG_PP_LAYER_PARTITION when pipeline transfer
+    # is enabled, else 1; >1 = build opaque per-stage host backing pools sized
+    # to the paired PP stage's layers and full KV heads).
+    SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE = EnvInt(0)
     # Muse expert layout for the megakernel: tp | ep | auto
     # (auto: ep when the server's EP size > 1). muse_megakernel/common/moe_mode.py.
     SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")
@@ -837,6 +853,10 @@ class TpuEnvs:
     # and tpu_compile_tokens in multiples of 128: the model load refuses anything else (the
     # pool dtype on the first extend step).
     SGLANG_TPU_MUSE_MK_PREFILL = EnvBool(False)
+    # Muse PP prefill (tp 1 per stage, pp > 1): extend steps run each stage's layers as one JAX
+    # program (muse_megakernel/prefill/pp/). Needs fp8 SEQ_ALONG_LANE pools,
+    # pallas_tpu_rpa_batched and tpu_compile_tokens in multiples of 1024.
+    SGLANG_TPU_MUSE_PP_PREFILL = EnvBool(False)
     # Prefill program: the expert-input and post-expert-projection all-gathers in e4m3, one
     # scale per block: half their ICI bytes, ~2^-4 relative error per element.
     SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER = EnvBool(False)
@@ -865,6 +885,21 @@ class TpuEnvs:
     # fp8 q; not bit-exact with the default tile. Mixed/prefill, SEQ_ALONG_LANE,
     # head_dim <= 64, no sink / LSE / soft cap / q scale / DCP attention scopes.
     SGLANG_TPU_RPA_TRANSPOSED = EnvBool(False)
+    # Softmax without the running row max (no sink / LSE); transposed tiles stream key
+    # chunks with no alpha rescale. Only for bounded scores: Muse's weightless per-head
+    # RMS-normed q and k keep |s| small enough that exp(s) cannot overflow.
+    SGLANG_TPU_RPA_NO_MAX = EnvBool(False)
+    # With RPA_NO_MAX, transposed tiles skip a partial q block's padded queries by a loop
+    # over groups of SKIP_PAD_Q_GROUP tokens, taken only when a whole group is padding. Exact.
+    SGLANG_TPU_RPA_SKIP_PAD_Q = EnvBool(False)
+    SGLANG_TPU_RPA_SKIP_PAD_Q_GROUP = EnvInt(256)
+    # "bq:bkv" batched-RPA prefill q / k blocks for full-attention and sliding-window
+    # layers, overriding the search (a q block dividing the chunk leaves no padding).
+    SGLANG_TPU_RPA_PREFILL_BLOCKS = EnvStr(None)
+    SGLANG_TPU_RPA_SWA_PREFILL_BLOCKS = EnvStr(None)
+    # Batched RPA backend returns each head's output RMS-normalized (weightless, this
+    # eps); Muse Spark's attention then skips its own output head norm.
+    SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS = EnvFloat(None)
     # Kernel-sweep knobs (anvil --env), read here so the compile cache keys them; unset = the
     # tuned default (dev_int). Muse megakernel tile / plan knobs (ops.py).
     SGLANG_TPU_MUSE_MK_DEV_ROW_TILE = EnvInt(None)
@@ -877,8 +912,12 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_DEV_BASE_STEP_MAX_ROWS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_Y_QUANT = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_PAIR_AG = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_PAIR_AG_RELAY = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_ALIAS_U_PADU = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_PAIR_O_RS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_Y_SEND_GROUP_END = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_EX_PAIR16 = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_RING4 = EnvInt(None)
     # Expert loop knobs; unset = ops._q4_tuned (on for q4 decode/tp) else off / the base plan.
     SGLANG_TPU_MUSE_MK_DEV_EX_PAIR = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD = EnvInt(None)

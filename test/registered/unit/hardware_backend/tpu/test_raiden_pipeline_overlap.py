@@ -168,6 +168,8 @@ def make(mode, pp_rank, pp_size, controller, bus, name, heads, stage_parts=False
         swa_layer_ids=[2 * pp_rank if mode == DisaggregationMode.PREFILL else 0],
         num_draft_full=0,
         num_hidden_full=0,
+        target_seq_along_lane=False,
+        draft_seq_along_lane=None,
         num_draft_swa=0,
     )
     if mode == DisaggregationMode.DECODE:  # the decode owns every layer
@@ -967,7 +969,6 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     pages, and so their next batches, differ. Each stage holds them until the
     in-flight queue's release consensus, which needs every stage drained."""
     from sglang.srt.disaggregation import prefill
-    from sglang.srt.disaggregation.utils import pp_drain_vote_key, pp_transfer_vote_key
     from sglang.srt.managers import scheduler
     from sglang.srt.managers.scheduler_components import request_retirer
     from sglang.test.scheduler_test_utils import release_only_retirer
@@ -1017,6 +1018,8 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
         to_finish=None,
         pending_bootstrap=False,
         cache_request_handle=None,
+        pp_transfer_vote_id=0,
+        pp_drain_vote_id=1,
     )
     assert sched._retire_aborted_prefill_result(req)
     assert released == [] and sched._deferred_chunked_sender_aborts == [req]
@@ -1029,9 +1032,9 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     sched.process_disagg_prefill_transfer_queue({})
     assert released == []
     # A vote on the transfer itself is not a drain vote.
-    sched.process_disagg_prefill_transfer_queue({pp_transfer_vote_key(req): False})
+    sched.process_disagg_prefill_transfer_queue({req.pp_transfer_vote_id: False})
     assert released == []
-    sched.process_disagg_prefill_transfer_queue({pp_drain_vote_key(req): False})
+    sched.process_disagg_prefill_transfer_queue({req.pp_drain_vote_id: False})
     assert released == [req] and not sched._deferred_chunked_sender_aborts
 
 

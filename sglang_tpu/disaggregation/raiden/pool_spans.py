@@ -23,6 +23,9 @@ from sglang_tpu.disaggregation.raiden.state_sharding import (
 # index on the lane axis, so one kv-head is a single contiguous run of a page.
 # A block-major bundle (rank 6) holds every layer of a page in one row:
 #   [num_blocks, layer_num, page_size, kv_heads_packed, kv_packing, head_dim]
+# The SEQ_ALONG_LANE pool is rank 5 like the fused one, so its pool says so
+# (pool_is_seq_along_lane), never its rank:
+#   [num_blocks, 2 * kv_heads, head_dim // kv_packing, kv_packing, page_size]
 _FUSED_KV_RANK = 5
 _HEAD_MAJOR_KV_RANK = 4
 _BLOCK_MAJOR_KV_RANK = 6
@@ -74,6 +77,31 @@ def is_last_page_pool(tag: str) -> bool:
     return pool_kind(tag).removeprefix("draft.") in _LAST_PAGE_KINDS
 
 
+def pool_is_seq_along_lane(pool: dict) -> bool:
+    """Whether pool holds SEQ_ALONG_LANE pages (pool_transfer.pool_manifest)."""
+    return bool(pool.get("seq_along_lane", False))
+
+
+def seq_along_lane_head_run_bytes(tensor: Any) -> int:
+    """Bytes of one kv-head's K and V rows across a SEQ_ALONG_LANE page; head h
+    is axis-1 rows 2h and 2h + 1, so a range of heads is one contiguous run."""
+    if _kv_rank(tensor) != _FUSED_KV_RANK:
+        raise ValueError(
+            f"A SEQ_ALONG_LANE KV page tensor is rank 5, got {tuple(tensor.shape)}"
+        )
+    _, rows, hd_words, packing, page_size = (int(n) for n in tensor.shape)
+    # Host staging pads the lane (token) axis to whole 128-lane tiles, while
+    # block_stride_bytes is unpadded.
+    if page_size % 128:
+        raise ValueError(
+            "Raiden pipeline transfer of SEQ_ALONG_LANE KV needs a page size that "
+            f"is a multiple of 128, got {page_size}"
+        )
+    if rows % 2:
+        raise ValueError(f"SEQ_ALONG_LANE KV axis 1 holds K/V pairs, got {rows} rows")
+    return 2 * hd_words * packing * page_size * tensor.element_size()
+
+
 class StateShard(NamedTuple):
     """How one linear-attention state tensor, ``[rows, ...]``, is head-sharded
     over attention TP (MambaPool._iter_transfer_state_entries)."""
@@ -89,10 +117,10 @@ class StateShard(NamedTuple):
     groups: Optional[list[ConvShardGroup]] = None
 
 
-def _producer_tensor_kv_heads(tensor: Any) -> int:
+def _producer_tensor_kv_heads(tensor: Any, *, seq_along_lane: bool) -> int:
     """KV head count of a TP=1 producer page tensor when the pool omitted head_num."""
     rank = _kv_rank(tensor)
-    if rank == _HEAD_MAJOR_KV_RANK:
+    if rank == _HEAD_MAJOR_KV_RANK or seq_along_lane:
         return int(tensor.shape[1]) // 2
     if rank == _FUSED_KV_RANK:
         return int(tensor.shape[2]) * int(tensor.shape[3]) // 2
@@ -478,7 +506,7 @@ def head_runs(
 
 
 def pool_kv_heads(
-    tag: str,
+    pool: dict,
     tensor: Any,
     total_kv_heads: int,
     *,
@@ -486,13 +514,14 @@ def pool_kv_heads(
     draft_swa_total_kv_heads: int | None = None,
     src_tp: int = 1,
 ) -> int:
-    """The model kv-head count that shards pool ``tag``.
+    """The model kv-head count that shards ``pool``.
 
     A separate draft model can have fewer or more KV heads than the target
     (e.g. Muse Spark 16 KV heads with DFlash2 8 KV heads), while pdhid.* rows
     are sharded by the target's total_kv_heads. Without a draft count, a
     single-rank producer's own tensor says it; a sharded one's holds only its
     share."""
+    tag = pool["tag"]
     if not is_draft_pool(tag):
         return total_kv_heads
     draft_heads = (
@@ -507,14 +536,16 @@ def pool_kv_heads(
             f"Slicing draft pool {tag} from a tensor-parallel producer needs the "
             "draft model's kv-head count"
         )
-    return _producer_tensor_kv_heads(tensor)
+    return _producer_tensor_kv_heads(
+        tensor, seq_along_lane=pool_is_seq_along_lane(pool)
+    )
 
 
-def splits_head_packs(tensor: Any, total_kv_heads: int, tp: int) -> bool:
+def splits_head_packs(pool: dict, tensor: Any, total_kv_heads: int, tp: int) -> bool:
     """Whether a rank at attention TP ``tp`` holds part of a 32-bit pack of a
     fused page: fp8 packs two kv-heads into each word, whose bytes interleave,
-    so a span cannot take one of them."""
-    if _kv_rank(tensor) != _FUSED_KV_RANK:
+    so a span cannot take one of them. SEQ_ALONG_LANE packs along head_dim."""
+    if _kv_rank(tensor) != _FUSED_KV_RANK or pool_is_seq_along_lane(pool):
         return False
     heads, _ = _heads_per_rank(tp, total_kv_heads)
     return heads % max(1, int(tensor.shape[3]) // 2) != 0
@@ -550,7 +581,7 @@ def head_slice_spans(
                 "tensor-parallel consumer needs per-layer KV pools"
             )
         heads = pool_kv_heads(
-            tag,
+            pool,
             tensor,
             total_kv_heads,
             draft_total_kv_heads=draft_total_kv_heads,
@@ -560,9 +591,27 @@ def head_slice_spans(
         runs = head_runs(
             src_tp=src_tp, src_rank=src_rank, dst_tp=dst_attn_tp, total_kv_heads=heads
         )
-        if _kv_rank(tensor) == _HEAD_MAJOR_KV_RANK:
+        if pool_is_seq_along_lane(pool):
+            src_heads, _ = _heads_per_rank(src_tp, heads)
+            if int(tensor.shape[1]) != 2 * src_heads:
+                raise ValueError(
+                    f"Raiden pipeline pool {tag} of shape {tuple(tensor.shape)} "
+                    f"does not hold {src_heads} of {heads} kv-heads at attention "
+                    f"TP {src_tp}"
+                )
             spans = _head_major_run_spans(
-                tensor=tensor,
+                head_run=seq_along_lane_head_run_bytes(tensor),
+                num_pages=len(blocks),
+                runs=runs,
+                dst_tp=dst_attn_tp,
+                total_kv_heads=heads,
+            )
+        elif _kv_rank(tensor) == _HEAD_MAJOR_KV_RANK:
+            spans = _head_major_run_spans(
+                head_run=2
+                * int(tensor.shape[2])
+                * int(tensor.shape[3])
+                * tensor.element_size(),
                 num_pages=len(blocks),
                 runs=runs,
                 dst_tp=dst_attn_tp,
@@ -672,20 +721,19 @@ def _fused_run_spans(
 
 def _head_major_run_spans(
     *,
-    tensor: Any,
+    head_run: int,
     num_pages: int,
     runs: list[HeadRun],
     dst_tp: int,
     total_kv_heads: int,
 ) -> list[Any]:
-    """Spans of head runs over rank-4 RPA-seq pages: one span per page and run.
+    """Spans of head runs over head-major pages (rank-4 RPA-seq,
+    SEQ_ALONG_LANE): one span per page and run.
 
     ``num_heads`` heads from ``head`` are the contiguous bytes
-    ``[head * run, (head + num_heads) * run)`` of a page, with
-    ``run = 2 * head_dim_lanes * page_size * element_size``; the destination
-    page stores only that rank's heads.
+    ``[head * head_run, (head + num_heads) * head_run)`` of a page; the
+    destination page stores only that rank's heads.
     """
-    head_run = 2 * int(tensor.shape[2]) * int(tensor.shape[3]) * tensor.element_size()
     dst_heads, _ = _heads_per_rank(dst_tp, total_kv_heads)
     return [
         SimpleNamespace(

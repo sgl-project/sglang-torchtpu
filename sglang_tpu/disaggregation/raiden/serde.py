@@ -137,23 +137,32 @@ class PrefixReady(WireMessage, omit_defaults=True):
     # full-only models and on a refusal.
     swa_uuid: int = 0
     swa_endpoint: str = ""
+    # Windowed draft sidecar registration (PoolName.DRAFT_SWA, sharing SWA page
+    # ids) on ranks that host the draft; uuid 0 otherwise.
+    draft_swa_uuid: int = 0
+    draft_swa_endpoint: str = ""
     page_metadata: list[bytes] = msgspec.field(default_factory=list)
     swa_page_metadata: list[bytes] = msgspec.field(default_factory=list)
+    draft_swa_page_metadata: list[bytes] = msgspec.field(default_factory=list)
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
         require_non_negative(self.uuid, "uuid")
         require_non_negative(self.swa_uuid, "swa_uuid")
+        require_non_negative(self.draft_swa_uuid, "draft_swa_uuid")
 
 
-class PrefixDrop(WireMessage):
+class PrefixDrop(WireMessage, omit_defaults=True):
     """The prefill gave up a recall after the decode registered its pages:
-    it starts no read of the window pages, nor of the full pages with
-    ``full`` (False when that read already started)."""
+    it starts no read of the window/draft-window pages (when ``swa`` /
+    ``draft_swa`` hold), nor of the full pages with ``full`` (False when that
+    read already started)."""
 
     TAG: ClassVar[bytes] = MessageTag.PREFIX_DROP
     room: int
     full: bool
+    swa: bool = True
+    draft_swa: bool = True
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
@@ -184,10 +193,14 @@ class VictimPush(WireMessage, omit_defaults=True):
     # the producer's SWA host pool, registered under the same UUID there.
     swa_blocks: list[int] = msgspec.field(default_factory=list)
     swa_address: str = ""
+    # Windowed draft sidecar (PoolName.DRAFT_SWA, sharing swa_blocks page ids)
+    # registered under the same UUID on ranks that host the draft.
+    draft_swa_address: str = ""
     extra_key: Optional[str] = None
     cache_salt: Optional[str] = None
     page_metadata: list[bytes] = msgspec.field(default_factory=list)
     swa_page_metadata: list[bytes] = msgspec.field(default_factory=list)
+    draft_swa_page_metadata: list[bytes] = msgspec.field(default_factory=list)
     # Pages of ``tokens`` the decode already holds and ``blocks`` leave out.
     first_page: int = 0
 

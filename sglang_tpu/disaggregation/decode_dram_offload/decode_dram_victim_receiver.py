@@ -14,8 +14,9 @@ and read only the pushed pages; a prefix any rank lost declines the push.
 from __future__ import annotations
 
 import logging
+import time
 from array import array
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import msgspec
 import torch
@@ -44,10 +45,13 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
 
 logger = logging.getLogger(__name__)
 
-# Arbitrary: decode iterations between agreement rounds; a push not every
-# rank received in 8 rounds is dropped.
+# Arbitrary: decode iterations between agreement rounds. An unagreed push is
+# dropped only once it has waited past both ``_MAX_UNAGREED_ROUNDS`` rounds and
+# ``_MAX_UNAGREED_S`` seconds: a PP prefill delivers its stages staggered across
+# pipeline wave latencies (0.5-5s), which outlasts 8 idle decode rounds (~0.1s).
 _CADENCE = 16
 _MAX_UNAGREED_ROUNDS = 8
+_MAX_UNAGREED_S = 15.0
 
 
 class _DramLanding(msgspec.Struct):
@@ -69,7 +73,13 @@ class _DramLanding(msgspec.Struct):
 class DecodeDramVictimReceiver:
     """Lands the sessions prefills push into this decode's host pool."""
 
-    def __init__(self, ctx: DramOffloadWorkerContext) -> None:
+    def __init__(
+        self,
+        ctx: DramOffloadWorkerContext,
+        *,
+        unagreed_timeout_s: float = _MAX_UNAGREED_S,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._channel = ctx.channel
         self._cache = ctx.cache
         self._page_size = ctx.page_size
@@ -77,10 +87,15 @@ class DecodeDramVictimReceiver:
         self._swa_host_pool = ctx.swa_host_pool
         self._window_tokens = ctx.window_tokens
         self._lockstep = ctx.lockstep
+        self._unagreed_timeout_s = float(unagreed_timeout_s)
+        self._monotonic = monotonic
         self._iterations = 0
         self._rounds = 0
-        # Round a received push was first seen in, by (prefill, seq).
-        self._first_seen: Dict[Tuple[str, int], int] = {}
+        # (round, monotonic_s) a received push was first seen at, by (prefill, seq).
+        self._first_seen: Dict[Tuple[str, int], Tuple[int, float]] = {}
+        # Cached agreement manifest per received push (avoids rehashing up to
+        # 1M tokens every _CADENCE decode iterations during PP arrival skew).
+        self._manifests: Dict[Tuple[str, int], Tuple[Any, ...]] = {}
         self._landings: Dict[Tuple[str, int], _DramLanding] = {}
         self.stats = dict.fromkeys(
             (
@@ -106,6 +121,8 @@ class DecodeDramVictimReceiver:
         landing may be in flight."""
         if self._landings:
             raise RuntimeError("victim pushes are landing; the engine is not idle")
+        self._first_seen.clear()
+        self._manifests.clear()
         self._channel.clear_host_metadata()
 
     def advance(self) -> None:
@@ -124,27 +141,37 @@ class DecodeDramVictimReceiver:
             for key, push in self._channel.received_pushes().items()
             if key not in self._landings
         }
-        for key in received:
-            if self._first_seen.setdefault(key, self._rounds) == self._rounds:
+        # Avoid an expensive all_gather_object every _CADENCE decode iterations
+        # when no rank has received any victim push; use a single int64 MAX
+        # activity vote first.
+        if not self._lockstep.max(int(bool(received))):
+            return
+        now = self._monotonic()
+        manifests: Dict[Tuple[Any, ...], Tuple[str, int]] = {}
+        for key, push in received.items():
+            if key not in self._first_seen:
+                self._first_seen[key] = (self._rounds, now)
                 self.stats["received"] += 1
-        manifests = {
-            (
-                *key,
-                *push_manifest(
-                    push.tokens,
-                    push.extra_key,
-                    push.cache_salt,
-                    len(push.blocks),
-                    len(push.swa_blocks),
-                    push.first_page,
-                ),
-            ): key
-            for key, push in received.items()
-        }
+            manifest = self._manifests.get(key)
+            if manifest is None:
+                manifest = (
+                    *key,
+                    *push_manifest(
+                        push.tokens,
+                        push.extra_key,
+                        push.cache_salt,
+                        len(push.blocks),
+                        len(push.swa_blocks),
+                        push.first_page,
+                    ),
+                )
+                self._manifests[key] = manifest
+            manifests[manifest] = key
         for manifest in self._lockstep.common_to_all_ranks(list(manifests)):
             key = manifests[manifest]
             push = self._channel.take_push(key)
             self._first_seen.pop(key, None)
+            self._manifests.pop(key, None)
             outcome = (
                 "no_room"
                 if len(self._landings) >= MAX_INFLIGHT
@@ -155,11 +182,22 @@ class DecodeDramVictimReceiver:
                 self._ack_prefill(
                     push, stored=False, prefix_missing=outcome == "prefix_missing"
                 )
-        for key, first in list(self._first_seen.items()):
-            if self._rounds - first > _MAX_UNAGREED_ROUNDS:
+        for key, (first_round, first_at) in list(self._first_seen.items()):
+            if (
+                self._rounds - first_round > _MAX_UNAGREED_ROUNDS
+                and now - first_at >= self._unagreed_timeout_s
+            ):
                 self._first_seen.pop(key)
+                self._manifests.pop(key, None)
                 if self._channel.take_push(key) is not None:
                     self.stats["dropped"] += 1
+                    logger.warning(
+                        "[dram-offload] landing dropped unagreed push %s after "
+                        "%d rounds (%.1fs)",
+                        key,
+                        self._rounds - first_round,
+                        now - first_at,
+                    )
 
     def _ack_prefill(
         self, push: Any, *, stored: bool, prefix_missing: bool = False
@@ -220,8 +258,21 @@ class DecodeDramVictimReceiver:
             reused=reused,
             locks=locks,
         )
-        started = (not push.blocks or self._start_full_read(landing)) and (
-            not push.swa_blocks or self._start_window_read(landing)
+        has_draft_swa = getattr(self._channel, "has_draft_swa", False) is True
+        draft_addr = getattr(push, "draft_swa_address", "")
+        draft_ok = (
+            not push.swa_blocks
+            or (has_draft_swa and bool(draft_addr))
+            or (not has_draft_swa and not draft_addr)
+        )
+        started = (
+            draft_ok
+            and (not push.blocks or self._start_full_read(landing))
+            and (not push.swa_blocks or self._start_window_read(landing))
+            and (
+                not (push.swa_blocks and has_draft_swa)
+                or self._start_draft_window_read(landing)
+            )
         )
         # A rank whose read started cannot release its live destination, so
         # all ranks keep their allocations until the started reads settle.
@@ -288,6 +339,23 @@ class DecodeDramVictimReceiver:
             landing.read_ids.append(read_id)
         return started
 
+    def _start_draft_window_read(self, landing: _DramLanding) -> bool:
+        """Read the pushed windowed draft sidecar pages into the landing's
+        DRAFT_SWA host pool (sharing page ids with SWA)."""
+        push = landing.push
+        read_id = victim_transfer_id(push.prefill, push.seq, draft_swa=True)
+        started = self._channel.start_host_read(
+            read_id,
+            push.uuid,
+            push.draft_swa_address,
+            list(push.swa_blocks),
+            host_page_ids(self._swa_host_pool, landing.swa_indices),
+            draft_swa=True,
+        )
+        if started:
+            landing.read_ids.append(read_id)
+        return started
+
     def finish_agreed_landings(self) -> None:
         """Insert, or free, the landings whose read settled on every rank, and
         tell the prefill; a paused engine's tick calls this alone."""
@@ -327,6 +395,14 @@ class DecodeDramVictimReceiver:
                         landing.push.swa_page_metadata,
                         swa=True,
                     )
+                    if landing.swa_indices is not None and (
+                        getattr(self._channel, "has_draft_swa", False) is True
+                    ):
+                        self._channel.restore_host_metadata(
+                            host_page_ids(self._swa_host_pool, landing.swa_indices),
+                            getattr(landing.push, "draft_swa_page_metadata", ()),
+                            draft_swa=True,
+                        )
                     restored = True
                 except Exception:  # noqa: BLE001 - decline on every rank
                     logger.exception("Cannot restore victim push host metadata")

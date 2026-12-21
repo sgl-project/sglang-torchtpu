@@ -43,6 +43,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher im
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     anchor_host_pool,
     deletion_orphans_host_only_child,
+    draft_swa_host_pool,
     swa_host_pool,
     window_tokens,
 )
@@ -53,6 +54,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
 from sglang_tpu.disaggregation.decode_dram_offload.startup_validation import (
     validate_engine_args,
 )
+from sglang_tpu.pd_decode_swa_hicache import uses_opaque_peer_host_cache
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
 _is_installed = False
@@ -82,20 +84,38 @@ def attach_dram_offload_extension(
 ) -> DramOffloadExtension:
     """Extend the L2 controller to peer DRAM over the P/D backend's channel.
     A decode passes its transfer queue."""
-    host_pool, swa_pool = anchor_host_pool(cache), swa_host_pool(cache)
-    channel.bind_host_pools(
-        host_pool, swa_pool, retain_metadata=decode_queue is not None
-    )
+    host_pool = anchor_host_pool(cache)
+    swa_pool = swa_host_pool(cache)
+    draft_swa_pool = draft_swa_host_pool(cache)
+    bind_kwargs: dict[str, Any] = {"retain_metadata": decode_queue is not None}
+    if draft_swa_pool is not None:
+        channel.bind_host_pools(host_pool, swa_pool, draft_swa_pool, **bind_kwargs)
+    else:
+        channel.bind_host_pools(host_pool, swa_pool, **bind_kwargs)
     page_size = int(scheduler.token_to_kv_pool_allocator.page_size)
+    lockstep = RankLockstep.of(scheduler)
     ctx = DramOffloadWorkerContext(
         cache=cache,
         host_pool=host_pool,
         page_size=page_size,
         channel=channel,
-        lockstep=RankLockstep.of(scheduler),
+        lockstep=lockstep,
         swa_host_pool=swa_pool,
         window_tokens=window_tokens(cache, page_size),
     )
+    if (
+        decode_queue is None
+        and lockstep.is_pp
+        and hasattr(channel, "set_on_offer_accepted")
+    ):
+        # Report recall offers to PP0 as soon as the ZMQ listener accepts them,
+        # avoiding pipeline-depth latency on offer agreement.
+        channel.set_on_offer_accepted(
+            lambda room, blocks, swa_blocks: lockstep.report(
+                ("offer", room),
+                [1, len(blocks), -len(blocks), len(swa_blocks), -len(swa_blocks)],
+            )
+        )
     extension = (
         PrefillDramOffloadExtension(
             recall=PrefillDramPrefixPuller(ctx), push=PrefillDramVictimPusher(ctx)
@@ -122,6 +142,7 @@ def _settle_host_transfers(extension: DramOffloadExtension) -> None:
     release) must still retire the transfers in flight, or the engine never
     goes idle."""
     if isinstance(extension, PrefillDramOffloadExtension):
+        extension.recall._lockstep.begin_step()
         extension.recall.free_settled_host_landings()
         extension.push.retire_settled_pushes()
     else:
@@ -187,6 +208,7 @@ def _move_bootstrapped(upstream: Callable, queue: Any, *args, **kwargs) -> Any:
     end before the step, settle the requests that left bootstrap after it."""
     scheduler = queue.scheduler
     extension = _extension(scheduler.tree_cache)
+    extension.recall._lockstep.begin_step()
     serving = (
         bool(queue.queue or scheduler.waiting_queue)
         or not scheduler.running_batch.is_empty()
@@ -245,7 +267,10 @@ def _send_kv_metadata(
     PULL_REQ names the pages. Every rank pre-allocates the same requests in the
     same order in a step, so the host pins agree; a request the decode holds no
     page of (a host receive included) offers nothing."""
-    if kwargs["decode_prefix_len"] >= page_size:
+    if kwargs["decode_prefix_len"] >= page_size or (
+        uses_opaque_peer_host_cache(queue.tree_cache)
+        and kwargs.get("destination") is None
+    ):
         _extension(queue.tree_cache).source.offer_host_prefix(decode_req)
     return upstream(queue, decode_req, kv_indices, page_size, *args, **kwargs)
 
@@ -316,10 +341,22 @@ def _release_memory_occupation_weights(upstream: Callable, updater: Any, recv_re
     which asserts an idle engine: first let the transfers in flight settle, in
     step on every rank."""
     scheduler = updater.scheduler
+    extension = _extension(scheduler.tree_cache)
+    if (
+        isinstance(extension, PrefillDramOffloadExtension)
+        and getattr(getattr(extension.recall, "_lockstep", None), "is_pp", False)
+        is True
+    ):
+        # On PP prefill, calling _settle_host_transfers in a nested loop
+        # opens a new PPSyncSendWindow round per tick before PP0 forwards
+        # recv_reqs to PP1, exhausting the send window. Let upstream's
+        # is_fully_idle() refuse while transfers drain on ordinary scheduler
+        # iterations instead.
+        return upstream(updater, recv_req)
     for _ in range(_RELEASE_SETTLE_STEPS):
         if not _holds_pages_outside_tree(scheduler):
             break
-        _settle_host_transfers(_extension(scheduler.tree_cache))
+        _settle_host_transfers(extension)
         time.sleep(0.05)
     return upstream(updater, recv_req)
 

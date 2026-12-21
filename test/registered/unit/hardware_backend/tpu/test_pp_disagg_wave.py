@@ -162,9 +162,10 @@ def run_loop(
     scheduler.get_new_batch_prefill = plan
     scheduler.get_next_disagg_decode_batch_to_run = plan
     scheduler._pp_pd_stage_ready = Mock()
+    scheduler._pp_pd_create_transfer_votes = Mock()
+    scheduler._pp_pd_get_prefill_transferred_ids = Mock(return_value={})
     for name in (
         "_pp_pd_get_bootstrapped_ids",
-        "_pp_pd_get_prefill_transferred_ids",
         "_pp_pd_get_retract_ids",
         "_pp_pd_get_prealloc_ids",
         "_pp_pd_get_decode_transferred_ids",
@@ -221,6 +222,8 @@ def run_loop(
         pp_rank=rank,
         pp_async_batch_depth=depth,
         enable_dsa_prefill_context_parallel=False,
+        attn_tp_size=1,
+        attn_cp_size=1,
     )
     with (
         # The PP loop fences on torch.accelerator.current_stream(); CPU CI has

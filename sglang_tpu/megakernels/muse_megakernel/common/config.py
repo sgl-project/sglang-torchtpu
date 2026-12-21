@@ -140,6 +140,8 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     # ex_pair, row-tiled: pairs may start at an odd expert (its even partner issues its DMA
     # pair after the arm), so owner-block groups leave no odd-start singles
     ex_pair_odd: bool = False
+    # ex_pair, row-tiled R >= 256: also pair 9..16-row experts (staged ex_p16)
+    ex_pair16: bool = False
     # profiling only: fp4 expert arms skip their dots (y = 0), for an HBM-only expert loop
     ex_nocomp: bool = False
     # in a step of at most few_rows_max rows (n_req * rows_per_req), the o-proj all-reduce is one
@@ -231,6 +233,10 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     trim_sems: bool = True
     tiled_pair_y: int = 0
     pair_ag: int = 0
+    # per-source far-chip relay on pair_ag collectives: 0 off, 1 u_ag, 2 u_ag + pool_ag
+    pair_ag_relay: int = 0
+    # combine writes directly into pad_u[me] (drops u_send and the local copy in u_ag)
+    alias_u_padu: bool = False
     pair_o_rs: bool = False
     swa_chunk_pages: int = 0
     # global-layer SAL chunks may take their own page-shaped fp8 ring (kv_ring_fp8); the EP
@@ -442,10 +448,24 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
                 and self.swa_chunk_pages > 0
                 and self.attn_pipe
                 and self.attn_opt in (3, 4, 5)
-                and self.q_heads * self.rows_per_req <= 64
+                and (
+                    self.q_heads * self.rows_per_req <= 64
+                    or (
+                        self.attn_head_fp8 >= 1
+                        and self.kv_sal_fp8
+                        and self.sal_fp8_dot >= 2
+                        and self.attn_exp2
+                        and self.kv_heads == 2
+                        and self.head_dim == 64
+                        and self.rows_per_req * self.g <= 64
+                        and self.chunk_pages * self.page_size == 1024
+                    )
+                )
                 and self.attn_streams % 2 == 0
                 and bool(self.global_layers)
-            ), "attn_tail needs the stack2 pipelined_opt global-layer loop"
+            ), (
+                "attn_tail needs the stack2 or joint-head pipelined_opt global-layer loop"
+            )
         if self.ex_pair and "fp4" in self.expert_kinds and self.compact_rows > 0:
             assert not self.split_rows or self.split_rows in compact_buckets(self), (
                 f"ex_pair: split_rows {self.split_rows} is not a compact bucket"

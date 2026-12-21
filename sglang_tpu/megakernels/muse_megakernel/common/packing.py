@@ -3,6 +3,7 @@
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
 
 from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
 from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
@@ -15,11 +16,16 @@ def _bf16_bits(x):
 
 
 def _pack_bf16x2(x):
-    """f32 ``[..., 2n]`` -> u32 ``[..., n]``: bf16 of the first half low, of the second half high.
+    """f32/bf16 ``[..., 2n]`` -> u32 ``[..., n]``: bf16 of the first half low, of the second half high.
 
     Halves a collective payload without a 16-row bf16 tile on 8-row buffers.
+    When ``x`` is already ``bfloat16``, low 16 bits after f32 upcast are already zero, so
+    software RNE rounding is skipped (bit-identical, 3 VALU ops instead of 12).
     """
     n = x.shape[-1] // 2
+    if x.dtype == jnp.bfloat16:
+        b = jax.lax.bitcast_convert_type(x.astype(jnp.float32), jnp.uint32)
+        return (b[..., :n] >> 16) | (b[..., n:] & jnp.uint32(0xFFFF0000))
     return _bf16_bits(x[..., :n]) | (_bf16_bits(x[..., n:]) << 16)
 
 
@@ -71,15 +77,26 @@ def _quant_fp8_rows(x, nonneg: bool = False):
     return x_scaled.astype(jnp.float8_e4m3fn), sc
 
 
-def _pack_int8_scaled(x):
-    """f32/bf16 [..., 4n] -> u32 [..., n + LANE]: 4 signed int8s per u32 + per-lane (block-32) f32 scales."""
-    n = x.shape[-1] // 4
-    n_lanes = (4 * n) // LANE
-    amax = jnp.abs(x[..., :LANE]).astype(jnp.float32)
-    for k in range(1, n_lanes):
-        amax = jnp.maximum(
-            amax, jnp.abs(x[..., k * LANE : (k + 1) * LANE]).astype(jnp.float32)
-        )
+def _lane_amax_tree(x):
+    """Per-lane absmax across ``[..., 128 * k]`` -> ``[..., 128]`` f32 via balanced binary tree."""
+    n_lanes = x.shape[-1] // LANE
+    tiles = [
+        jnp.abs(x[..., k * LANE : (k + 1) * LANE]).astype(jnp.float32)
+        for k in range(n_lanes)
+    ]
+    while len(tiles) > 1:
+        tiles = [
+            jnp.maximum(tiles[2 * i], tiles[2 * i + 1])
+            if 2 * i + 1 < len(tiles)
+            else tiles[2 * i]
+            for i in range((len(tiles) + 1) // 2)
+        ]
+    return tiles[0]
+
+
+def _pack_int8_scaled_tiles(quarters, amax):
+    """4 quarter tiles ``4 x [..., n]`` + precomputed per-lane ``amax [..., 128]`` -> ``u32 [..., n + 128]``."""
+    n = quarters[0].shape[-1]
     sc = amax * jnp.float32(1.0 / 127.0)
     sc = jnp.where(amax == 0, jnp.zeros_like(sc), sc)
     inv = jnp.where(
@@ -87,16 +104,56 @@ def _pack_int8_scaled(x):
         jnp.zeros_like(amax),
         jnp.float32(127.0) / jnp.maximum(amax, jnp.float32(1e-30)),
     )
-    inv_n = inv if n == LANE else jnp.concatenate([inv] * (n // LANE), axis=-1)
-    words = None
-    for b in range(4):
-        xb = x[..., b * n : (b + 1) * n]
-        xb32 = xb if xb.dtype == jnp.float32 else xb.astype(jnp.float32)
-        qb = jnp.clip(jnp.rint(xb32 * inv_n), -127.0, 127.0).astype(jnp.int32)
-        ub = jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF)
-        words = ub if b == 0 else (words | (ub << (8 * b)))
-    sc_u32 = jax.lax.bitcast_convert_type(sc, jnp.uint32)
-    return jnp.concatenate([words, sc_u32], axis=-1)
+    cols = []
+    for c0 in range(0, n, LANE):
+        w = None
+        for b, xb in enumerate(quarters):
+            xt = xb[..., c0 : c0 + LANE]
+            xt32 = xt if xt.dtype == jnp.float32 else xt.astype(jnp.float32)
+            qb = jnp.clip(jnp.rint(xt32 * inv), -127.0, 127.0).astype(jnp.int32)
+            ub = jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF)
+            w = ub if b == 0 else (w | (ub << (8 * b)))
+        cols.append(w)
+    cols.append(jax.lax.bitcast_convert_type(sc, jnp.uint32))
+    return jnp.concatenate(cols, axis=-1)
+
+
+def _pack_int8_scaled(x, amax=None):
+    """f32/bf16 [..., 4n] -> u32 [..., n + LANE]: 4 signed int8s per u32 + per-lane (block-32) f32 scales."""
+    n = x.shape[-1] // 4
+    if amax is None:
+        amax = _lane_amax_tree(x)
+    sc = amax * jnp.float32(1.0 / 127.0)
+    sc = jnp.where(amax == 0, jnp.zeros_like(sc), sc)
+    inv = jnp.where(
+        amax == 0,
+        jnp.zeros_like(amax),
+        jnp.float32(127.0) / jnp.maximum(amax, jnp.float32(1e-30)),
+    )
+    cols = []
+    for c0 in range(0, n, LANE):
+        w = None
+        for b in range(4):
+            xb = x[..., b * n + c0 : b * n + c0 + LANE]
+            xb32 = xb if xb.dtype == jnp.float32 else xb.astype(jnp.float32)
+            qb = jnp.clip(jnp.rint(xb32 * inv), -127.0, 127.0).astype(jnp.int32)
+            ub = jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF)
+            w = ub if b == 0 else (w | (ub << (8 * b)))
+        cols.append(w)
+    cols.append(jax.lax.bitcast_convert_type(sc, jnp.uint32))
+    return jnp.concatenate(cols, axis=-1)
+
+
+def _pack_y_tiles(tiles, amax, c: MKConfig):
+    """Pack pre-tiled W2 output ``4 x [..., He // 4]`` (when He == 4096) without concat/reslice."""
+    if len(tiles) == 4:
+        if c.y_quant:
+            return _pack_int8_scaled_tiles(tiles, amax)
+        w0 = _bf16_bits(tiles[0]) | (_bf16_bits(tiles[2]) << 16)
+        w1 = _bf16_bits(tiles[1]) | (_bf16_bits(tiles[3]) << 16)
+        return jnp.concatenate([w0, w1], axis=-1)
+    y = tiles[0] if len(tiles) == 1 else jnp.concatenate(tiles, axis=-1)
+    return _pack_y(y, c)
 
 
 def _unpack_int8_scaled(w):
@@ -112,11 +169,641 @@ def _unpack_int8_scaled(w):
     return jnp.concatenate([q0, q1, q2, q3], axis=-1)
 
 
-def _pack_y(x, c: MKConfig):
+def _pack_y_staged(y_ref, row0: int, nrows_strip: int, He: int, c: MKConfig, amax=None):
+    """Pack bf16 rows ``[row0, row0 + nrows_strip)`` of VMEM ref ``y_ref`` without spilling.
+
+    ``y_ref`` may be a single ``[>= row0 + nrows_strip, He]`` bf16 ref or a
+    ``(lo_ref, hi_ref)`` pair holding the two ``He // 2`` column halves.
+    Reads one ``LANE``-wide (128-col) tile per byte-quarter for ``y_quant=1`` (peak ~24 vregs
+    for 16 rows instead of 64+) and 256-col strips for ``y_quant=0``.
+    """
+    rs = pl.ds(row0, nrows_strip)
+    half = He // 2
+    if isinstance(y_ref, tuple):
+        lo_ref, hi_ref = y_ref
+    else:
+        lo_ref = y_ref.at[:, pl.ds(0, half)]
+        hi_ref = y_ref.at[:, pl.ds(half, half)]
+
+    def _read_slice(col0: int, width: int):
+        if col0 < half:
+            return lo_ref[rs, pl.ds(col0, width)]
+        return hi_ref[rs, pl.ds(col0 - half, width)]
+
     if c.y_quant:
-        return _pack_int8_scaled(x)
-    return _pack_bf16x2(x if x.dtype == jnp.float32 else x.astype(jnp.float32))
+        n = He // 4
+        if amax is None:
+            amax = jnp.maximum(
+                _lane_amax_tree(lo_ref[rs, pl.ds(0, half)]),
+                _lane_amax_tree(hi_ref[rs, pl.ds(0, half)]),
+            )
+        sc = amax * jnp.float32(1.0 / 127.0)
+        sc = jnp.where(amax == 0, jnp.zeros_like(sc), sc)
+        inv = jnp.where(
+            amax == 0,
+            jnp.zeros_like(amax),
+            jnp.float32(127.0) / jnp.maximum(amax, jnp.float32(1e-30)),
+        )
+        cols = []
+        for c0 in range(0, n, LANE):
+            w = None
+            for b in range(4):
+                xb32 = _read_slice(b * n + c0, LANE).astype(jnp.float32)
+                qb = jnp.clip(jnp.rint(xb32 * inv), -127.0, 127.0).astype(jnp.int32)
+                ub = jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF)
+                w = ub if b == 0 else (w | (ub << (8 * b)))
+            cols.append(w)
+        cols.append(jax.lax.bitcast_convert_type(sc, jnp.uint32))
+        return jnp.concatenate(cols, axis=-1)
+    step = min(half, 256)
+    cols = []
+    for c0 in range(0, half, step):
+        lo = jax.lax.bitcast_convert_type(
+            lo_ref[rs, pl.ds(c0, step)].astype(jnp.float32), jnp.uint32
+        )
+        hi = jax.lax.bitcast_convert_type(
+            hi_ref[rs, pl.ds(c0, step)].astype(jnp.float32), jnp.uint32
+        )
+        cols.append((lo >> 16) | (hi & jnp.uint32(0xFFFF0000)))
+    return cols[0] if len(cols) == 1 else jnp.concatenate(cols, axis=-1)
+
+
+def _add_unpacked_y_tiles(ysum_tiles, w_ref, c: MKConfig):
+    """Unpack one TP source ``w_ref [K, yw]`` u32 and accumulate into ``He // LANE`` f32 tiles."""
+    He = c.expert_hidden
+    n_tiles = He // LANE
+    if ysum_tiles is None:
+        ysum_tiles = [None] * n_tiles
+    if c.y_quant:
+        n = He // 4
+        q_tiles = n // LANE
+        sc = jax.lax.bitcast_convert_type(
+            w_ref[:, pl.ds(n, LANE)], jnp.float32
+        )  # [K, LANE], 1 vreg
+        for t in range(q_tiles):
+            wd = jax.lax.bitcast_convert_type(
+                w_ref[:, pl.ds(t * LANE, LANE)], jnp.int32
+            )  # [K, LANE], 1 vreg
+            for b, lsh in ((0, 24), (1, 16), (2, 8), (3, 0)):
+                qb = ((wd << lsh) >> 24 if lsh else (wd >> 24)).astype(jnp.float32)
+                idx = b * q_tiles + t
+                val = qb * sc
+                ysum_tiles[idx] = (
+                    val if ysum_tiles[idx] is None else (ysum_tiles[idx] + val)
+                )
+        return ysum_tiles
+    half = He // 2
+    h_tiles = half // LANE
+    for t in range(h_tiles):
+        wd = w_ref[:, pl.ds(t * LANE, LANE)]  # [K, LANE] u32, 1 vreg
+        lo = jax.lax.bitcast_convert_type(wd << 16, jnp.float32)
+        hi = jax.lax.bitcast_convert_type(wd & jnp.uint32(0xFFFF0000), jnp.float32)
+        ysum_tiles[t] = lo if ysum_tiles[t] is None else (ysum_tiles[t] + lo)
+        ysum_tiles[h_tiles + t] = (
+            hi if ysum_tiles[h_tiles + t] is None else (ysum_tiles[h_tiles + t] + hi)
+        )
+    return ysum_tiles
+
+
+def _combine_row_to_yn_f32(
+    ysum_tiles, is_live, smr, pw_row: int, stage_ref, dst_row0, c: MKConfig
+):
+    """Apply post-expert RMSNorm on ``ysum_tiles`` and stage f32 ``ysc * nrm [K, He]`` in ``stage_ref``."""
+    He = c.expert_hidden
+    K = c.top_k
+    n_tiles = He // LANE
+    ysc_tiles = []
+    sq0 = sq1 = None
+    for t in range(n_tiles):
+        yt = (
+            jnp.where(is_live, ysum_tiles[t], 0.0)
+            .astype(jnp.bfloat16)
+            .astype(jnp.float32)
+        )
+        pwt = smr[pw_row : pw_row + 1, t * LANE : (t + 1) * LANE]  # [1, LANE] f32
+        ysc = yt * pwt
+        ysc_tiles.append(ysc)
+        sq = ysc * ysc
+        if t % 2 == 0:
+            sq0 = sq if sq0 is None else (sq0 + sq)
+        else:
+            sq1 = sq if sq1 is None else (sq1 + sq)
+    sq_lane = sq0 if sq1 is None else (sq0 + sq1)
+    mean_sq = jnp.sum(sq_lane, axis=-1, keepdims=True) * jnp.float32(1.0 / He)
+    nrm = jax.lax.rsqrt(mean_sq + c.post_eps)  # [K, 1] f32
+    rs_dst = pl.ds(pl.multiple_of(dst_row0, K), K)
+    for t in range(n_tiles):
+        stage_ref[rs_dst, pl.ds(t * LANE, LANE)] = ysc_tiles[t] * nrm
+
+
+def _mxu_combine_group8_pack_u(
+    stage_ref, wsel_ref, r_base, u_send_ref, u_row0, c: MKConfig
+):
+    """Cast 8 staged ``yn [8*K, He]`` rows to bf16, reduce via 2-term bf16 MXU dot, and INT8-pack ``u_send``."""
+    He = c.expert_hidden
+    K = c.top_k
+    f32 = jnp.float32
+    bf16 = jnp.bfloat16
+    w_v = wsel_ref[pl.ds(pl.multiple_of(r_base, 8), 8), :]  # [8, LANE] f32
+    r_i = jax.lax.broadcasted_iota(jnp.int32, (8, 8 * K), 0)
+    c_i = jax.lax.broadcasted_iota(jnp.int32, (8, 8 * K), 1)
+    r_base_c = jax.lax.shift_left(r_i, 3)  # r_i * 8 (K == 8)
+    w_diag = jnp.zeros((8, 8 * K), f32)
+    for kk in range(K):
+        wk = w_v[:, kk : kk + 1]
+        w_diag = jnp.where(c_i == (r_base_c + kk), wk, w_diag)
+    w_hi = w_diag.astype(bf16)
+    w_lo = (w_diag - w_hi.astype(f32)).astype(bf16)
+    w_mat = jnp.concatenate([w_hi, w_lo], axis=0)  # [16, 64] bf16
+    q_cols = He // 4
+    quarters = []
+    u_amax = None
+    for q_idx in range(4):
+        yn_q = stage_ref[pl.ds(0, 8 * K), pl.ds(q_idx * q_cols, q_cols)].astype(bf16)
+        out_q = jax.lax.dot_general(
+            w_mat,
+            yn_q,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=f32,
+        )  # [16, He // 4] f32
+        u_q = out_q[:8, :] + out_q[8:, :]  # [8, He // 4] f32
+        quarters.append(u_q)
+        qa = _lane_amax_tree(u_q)
+        u_amax = qa if u_amax is None else jnp.maximum(u_amax, qa)
+    u_send_ref[pl.ds(pl.multiple_of(u_row0, 8), 8), :] = _pack_int8_scaled_tiles(
+        quarters, u_amax
+    )
+
+
+def _fill_fold_lhs(lhs_ref, h_ref, fold_v_ref, R: int, H: int, Hl: int = 1024):
+    """Fill bf16 ``lhs = (h_stream * fold_v[1]).astype(bf16)`` at VLOAD floor.
+
+    Supports both 2D ``[R, H]`` / 3D ``[tp, R, Hl]`` ``lhs_ref`` and legacy
+    ``[>=2, H]`` or packed ``[tp * 2 * (Hl // LANE), LANE]`` ``fold_v_ref``.
+    Iterates column strips outer and 16-row blocks inner so each ``fold_v``
+    strip is loaded and sublane-broadcast once.
+    """
+    lhs_3d = lhs_ref.ndim == 3
+    fv_packed = fold_v_ref.shape[1] == LANE
+    n_t = Hl // LANE
+
+    def _fv1_row(d):
+        if fv_packed:
+            t8 = fold_v_ref[pl.ds(d * (2 * n_t) + n_t, n_t), :]
+            return jnp.concatenate([t8[ti : ti + 1, :] for ti in range(n_t)], axis=1)
+        return fold_v_ref[1:2, pl.ds(d * Hl, Hl)]
+
+    if lhs_3d:
+        for d in range(H // Hl):
+            cs = pl.ds(d * Hl, Hl)
+            fv_d = _fv1_row(d)
+            fv8 = jnp.broadcast_to(fv_d, (8, Hl))
+
+            def _row_pair_3d(t, carry_, d=d, cs=cs, fv8=fv8):
+                r0 = pl.multiple_of(t * 16, 16)
+                r1 = pl.multiple_of(r0 + 8, 8)
+                h0 = h_ref[pl.ds(r0, 8), cs] * fv8
+                h1 = h_ref[pl.ds(r1, 8), cs] * fv8
+                lhs_ref[d, pl.ds(r0, 16)] = jnp.concatenate([h0, h1], axis=0).astype(
+                    jnp.bfloat16
+                )
+                return carry_
+
+            jax.lax.fori_loop(0, R // 16, _row_pair_3d, 0)
+        return
+    strip = 2048
+    for c0 in range(0, H, strip):
+        cs = pl.ds(c0, strip)
+        if fv_packed:
+            d0 = c0 // Hl
+            fv_strip = jnp.concatenate(
+                [_fv1_row(d) for d in range(d0, d0 + strip // Hl)],
+                axis=1,
+            )
+        else:
+            fv_strip = fold_v_ref[1:2, cs]
+        fv8 = jnp.broadcast_to(fv_strip, (8, strip))
+
+        def _row_pair(t, carry_, cs=cs, fv8=fv8):
+            r0 = pl.multiple_of(t * 16, 16)
+            r1 = pl.multiple_of(r0 + 8, 8)
+            h0 = h_ref[pl.ds(r0, 8), cs] * fv8
+            h1 = h_ref[pl.ds(r1, 8), cs] * fv8
+            lhs_ref[pl.ds(r0, 16), cs] = jnp.concatenate([h0, h1], axis=0).astype(
+                jnp.bfloat16
+            )
+            return carry_
+
+        jax.lax.fori_loop(0, R // 16, _row_pair, 0)
+
+
+def _finish_combine_row(
+    ysum_tiles, is_live, smr, pw_row: int, wk_r, u_send_ref, r, c: MKConfig
+):
+    """Apply post-expert RMSNorm, weighted top-k combine, and u_send pack on tiled ``ysum_tiles``."""
+    He = c.expert_hidden
+    n_tiles = He // LANE
+    ysc_tiles = []
+    sq0 = sq1 = None
+    for t in range(n_tiles):
+        yt = (
+            jnp.where(is_live, ysum_tiles[t], 0.0)
+            .astype(jnp.bfloat16)
+            .astype(jnp.float32)
+        )
+        pwt = smr[pw_row : pw_row + 1, t * LANE : (t + 1) * LANE]  # [1, LANE] f32
+        ysc = yt * pwt
+        ysc_tiles.append(ysc)
+        sq = ysc * ysc
+        if t % 2 == 0:
+            sq0 = sq if sq0 is None else (sq0 + sq)
+        else:
+            sq1 = sq if sq1 is None else (sq1 + sq)
+    sq_lane = sq0 if sq1 is None else (sq0 + sq1)
+    mean_sq = jnp.sum(sq_lane, axis=-1, keepdims=True) * jnp.float32(1.0 / He)
+    nrm = jax.lax.rsqrt(mean_sq + c.post_eps)  # [K, 1] f32
+    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
+        u_tiles = []
+        u_amax = None
+        for t in range(n_tiles):
+            yn = (ysc_tiles[t] * nrm).astype(jnp.bfloat16).astype(jnp.float32)
+            ut = jnp.sum(yn * wk_r, axis=0, keepdims=True)
+            u_tiles.append(ut)
+            ua = jnp.abs(ut)
+            u_amax = ua if u_amax is None else jnp.maximum(u_amax, ua)
+        q_tiles = n_tiles // 4
+        quarters = [
+            jnp.concatenate(u_tiles[b * q_tiles : (b + 1) * q_tiles], axis=-1)
+            for b in range(4)
+        ]
+        u_send_ref[pl.ds(r, 1), :] = _pack_int8_scaled_tiles(quarters, u_amax)
+        return
+    h_tiles = n_tiles // 2
+    u_pack = []
+    for t in range(h_tiles):
+        yn_lo = (ysc_tiles[t] * nrm).astype(jnp.bfloat16).astype(jnp.float32)
+        u_lo = jnp.sum(yn_lo * wk_r, axis=0, keepdims=True)
+        yn_hi = (ysc_tiles[h_tiles + t] * nrm).astype(jnp.bfloat16).astype(jnp.float32)
+        u_hi = jnp.sum(yn_hi * wk_r, axis=0, keepdims=True)
+        u_pack.append(_bf16_bits(u_lo) | (_bf16_bits(u_hi) << 16))
+    packed = jnp.concatenate(u_pack, axis=-1)
+    if u_send_ref is None:
+        return packed
+    u_send_ref[pl.ds(r, 1), :] = packed
+
+
+def untiled_u_fold(c: MKConfig) -> int:
+    """Column chunks folded into the 8 VMEM sublanes for untiled ``u_send`` / ``pad_u``.
+
+    On TPU (8x128 native VMEM tiling), an ``(Rc, He // 2)`` u32 buffer with ``Rc < 8``
+    is padded to ``(8, He // 2)``, shipping ``8 // Rc``x empty padding sublanes over ICI.
+    Folding ``8 // Rc`` chunks of width ``(He // 2) // (8 // Rc)`` into the 8 sublanes
+    makes every remote DMA a dense 8-sublane tile with zero padding bloat.
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    rc = c.rows_per_dev
+    uw = c.expert_hidden // 2
+    if c.row_tile == 0 and rc < 8 and 8 % rc == 0:
+        f = 8 // rc
+        if uw % (f * LANE) == 0:
+            return f
+    return 1
+
+
+def untiled_few_fold(n_rows: int, half_w: int) -> tuple[int, int]:
+    """``(fold, folded_width)`` packing ``(n_rows, half_w)`` u32 into 8 VMEM sublanes.
+
+    Returns ``(1, half_w)`` when ``n_rows >= 8`` or ``half_w`` cannot split evenly into
+    ``LANE``-aligned chunks.
+
+    Args:
+        n_rows: Number of live rows in the few-row collective buffer (e.g. ``few_rows(c)``).
+        half_w: Width of the bf16x2-packed u32 row in uint32 words.
+    """
+    if n_rows < 8 and 8 % n_rows == 0 and half_w % LANE == 0:
+        f = min(8 // n_rows, half_w // LANE)
+        while f > 1 and half_w % (f * LANE) != 0:
+            f -= 1
+        if f > 1:
+            return f, half_w // f
+    return 1, half_w
+
+
+def untiled_y_chip_perm(c: MKConfig) -> bool:
+    """Whether untiled TP=8 interleaves logical row blocks across the 4 TPU7x chips.
+
+    Assigning logical row blocks ``0..3`` to even cores ``(0, 2, 4, 6)`` (one per chip)
+    and blocks ``4..7`` to odd cores ``(1, 3, 5, 7)`` ensures that for partial batches
+    (e.g. ``q4-b1``, ``q6-b1``, ``q7-b1``), every chip owns a live row block: even cores
+    process their local rows last and odd cores process their on-chip D2D partner last
+    (~0.88 us), hiding all cross-chip ICI ``y_rs`` sends behind the expert loop.
+    Only enabled when ``1 < n_req * rows_per_req < rows`` so full buckets keep the
+    identity mapping with zero index arithmetic.
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    max_live = c.n_req * c.rows_per_req
+    return bool(
+        c.row_tile == 0
+        and c.tp == 8
+        and c.coll_order == "xor"
+        and 1 < max_live < c.rows
+    )
+
+
+def y_rank_of_block(b, chip_perm: bool):
+    """Map logical row block ``b`` (0..7) to owning TP rank (0..7).
+
+    Args:
+        b: Logical row block index (Python int or int32 JAX array).
+        chip_perm: Whether chip-interleaved block permutation is active.
+    """
+    if not chip_perm:
+        return b
+    if isinstance(b, int):
+        return ((b & 3) << 1) | (b >> 2)
+    return jnp.bitwise_or(
+        jax.lax.shift_left(jnp.bitwise_and(b, 3), 1),
+        jax.lax.shift_right_logical(b, 2),
+    )
+
+
+def y_block_of_rank(m, chip_perm: bool):
+    """Inverse of ``y_rank_of_block``: owning TP rank ``m`` (0..7) -> logical row block.
+
+    Args:
+        m: Owning TP rank index (Python int or int32 JAX array).
+        chip_perm: Whether chip-interleaved block permutation is active.
+    """
+    if not chip_perm:
+        return m
+    if isinstance(m, int):
+        return ((m & 1) << 2) | (m >> 1)
+    return jnp.bitwise_or(
+        jax.lax.shift_left(jnp.bitwise_and(m, 1), 2),
+        jax.lax.shift_right_logical(m, 1),
+    )
+
+
+def _pack_y(x, c: MKConfig, amax=None):
+    if c.y_quant:
+        return _pack_int8_scaled(x, amax=amax)
+    return _pack_bf16x2(
+        x if x.dtype in (jnp.float32, jnp.bfloat16) else x.astype(jnp.float32)
+    )
 
 
 def _unpack_y(w, c: MKConfig):
     return _unpack_int8_scaled(w) if c.y_quant else _unpack_bf16x2(w)
+
+
+def coll_fp8_mode() -> int:
+    """Collective quantization mode for row-tiled VMEM pads (2 = INT8+bf16-scale for all pads)."""
+    return 2
+
+
+def hl_words(c: MKConfig, for_rs: bool = False) -> int:
+    """u32 words per row of o_send / f_send / pad_o_ag / pad_f (and pad_o_rs when for_rs)."""
+    m = coll_fp8_mode()
+    if c.row_tile and c.tiled_vmem_pads and ((m >= 2) if for_rs else (m >= 1)):
+        return c.hidden_local // 4 + LANE
+    return c.hidden_local // 2
+
+
+def u_words(c: MKConfig) -> int:
+    """u32 words per row of u_send / pad_u."""
+    m = coll_fp8_mode()
+    if c.row_tile and c.tiled_vmem_pads and m >= 1:
+        return c.expert_hidden // 4 + LANE
+    return c.expert_hidden // 2
+
+
+def _pack_hl(x, c: MKConfig, for_rs: bool = False):
+    m = coll_fp8_mode()
+    if c.row_tile and c.tiled_vmem_pads and ((m >= 2) if for_rs else (m >= 1)):
+        return _pack_int8_scaled(x)
+    return _pack_bf16x2(x)
+
+
+def _unpack_hl(w, c: MKConfig, for_rs: bool = False):
+    m = coll_fp8_mode()
+    if c.row_tile and c.tiled_vmem_pads and ((m >= 2) if for_rs else (m >= 1)):
+        return _unpack_int8_scaled(w)
+    return _unpack_bf16x2(w)
+
+
+def _fold_h_stream_single_pass(
+    pad_ref,
+    h_ref,
+    rs,
+    s_scale,
+    smr_ref,
+    alpha_row: int,
+    beta_row: int,
+    post_w_row: int | None,
+    c: MKConfig,
+):
+    """Single-pass tile-streamed residual fold: unpack ``pad_ref[:, rs]``, update ``h_ref[rs]``, return ``r_inv``.
+
+    Unrolls across TP shards with static column offsets for full VLD/VALU/VST pipelining,
+    pre-multiplies ``sc * s_scale`` once per shard, and broadcasts 1-row ``smr`` vectors to
+    ``(8, LANE)`` once per 128-lane tile so ``RT = 16`` halves share one ``vld ss:$0``.
+    """
+    RT = rs.size
+    Hl = c.hidden_local
+    H = c.hidden
+    f32 = jnp.float32
+    bf16 = jnp.bfloat16
+    use_int8 = bool(c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1)
+    ss0 = jnp.zeros((RT, LANE), f32)
+    ss1 = jnp.zeros((RT, LANE), f32)
+    for d in range(c.tp):
+        d_col0 = d * Hl
+        if use_int8:
+            n = Hl // 4
+            q_tiles = n // LANE
+            sc_s = (
+                jax.lax.bitcast_convert_type(pad_ref[d, rs, pl.ds(n, LANE)], f32)
+                * s_scale
+            )
+            for ti in range(q_tiles):
+                wd = jax.lax.bitcast_convert_type(
+                    pad_ref[d, rs, pl.ds(ti * LANE, LANE)], jnp.int32
+                )
+                for b, lsh in ((0, 24), (1, 16), (2, 8), (3, 0)):
+                    c_sl = pl.ds(d_col0 + (b * q_tiles + ti) * LANE, LANE)
+                    qb = ((wd << lsh) >> 24 if lsh else (wd >> 24)).astype(f32)
+                    if RT == 16:
+                        if post_w_row is not None:
+                            pw_8 = jnp.broadcast_to(
+                                smr_ref[post_w_row : post_w_row + 1, c_sl], (8, LANE)
+                            )
+                            y0 = (qb[:8, :] * sc_s[:8, :]) * pw_8
+                            y1 = (qb[8:, :] * sc_s[8:, :]) * pw_8
+                            y_bf = (
+                                jnp.concatenate([y0, y1], axis=0)
+                                .astype(bf16)
+                                .astype(f32)
+                            )
+                        else:
+                            y_bf = (qb * sc_s).astype(bf16).astype(f32)
+                        al_8 = jnp.broadcast_to(
+                            smr_ref[alpha_row : alpha_row + 1, c_sl], (8, LANE)
+                        )
+                        be_8 = jnp.broadcast_to(
+                            smr_ref[beta_row : beta_row + 1, c_sl], (8, LANE)
+                        )
+                        h_t = h_ref[rs, c_sl]
+                        s0 = al_8 * h_t[:8, :] + be_8 * y_bf[:8, :]
+                        s1 = al_8 * h_t[8:, :] + be_8 * y_bf[8:, :]
+                        s_t = jnp.concatenate([s0, s1], axis=0)
+                    else:
+                        y_s = qb * sc_s
+                        if post_w_row is not None:
+                            y_s = y_s * smr_ref[post_w_row : post_w_row + 1, c_sl]
+                        al_t = smr_ref[alpha_row : alpha_row + 1, c_sl]
+                        be_t = smr_ref[beta_row : beta_row + 1, c_sl]
+                        s_t = al_t * h_ref[rs, c_sl] + be_t * y_s.astype(bf16).astype(
+                            f32
+                        )
+                    h_ref[rs, c_sl] = s_t
+                    sq = s_t * s_t
+                    if b & 1:
+                        ss1 = ss1 + sq
+                    else:
+                        ss0 = ss0 + sq
+        else:
+            half = Hl // 2
+            h_tiles = half // LANE
+            for ti in range(h_tiles):
+                wd = pad_ref[d, rs, pl.ds(ti * LANE, LANE)]
+                lo = jax.lax.bitcast_convert_type(wd << 16, f32)
+                hi = jax.lax.bitcast_convert_type(wd & jnp.uint32(0xFFFF0000), f32)
+                for half_idx, y_t in ((0, lo), (1, hi)):
+                    c_sl = pl.ds(d_col0 + (half_idx * h_tiles + ti) * LANE, LANE)
+                    if post_w_row is not None:
+                        y_t = y_t * smr_ref[post_w_row : post_w_row + 1, c_sl]
+                    al_t = smr_ref[alpha_row : alpha_row + 1, c_sl]
+                    be_t = smr_ref[beta_row : beta_row + 1, c_sl]
+                    s_t = al_t * h_ref[rs, c_sl] + be_t * (y_t * s_scale).astype(
+                        bf16
+                    ).astype(f32)
+                    h_ref[rs, c_sl] = s_t
+                    sq = s_t * s_t
+                    if half_idx:
+                        ss1 = ss1 + sq
+                    else:
+                        ss0 = ss0 + sq
+    return jax.lax.rsqrt(
+        jnp.sum(ss0 + ss1, axis=1, keepdims=True) * jnp.float32(1.0 / H) + c.rms_eps
+    )
+
+
+def _pack_u(x, c: MKConfig):
+    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
+        return _pack_int8_scaled(x)
+    return _pack_bf16x2(x)
+
+
+def _unpack_u(w, c: MKConfig):
+    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
+        return _unpack_int8_scaled(w)
+    return _unpack_bf16x2(w)
+
+
+def _unpack_u_to_lhs(w_ref, lhs_ref, r0, r_ok, c: MKConfig):
+    """Unpack ``w_ref [M, u_words]`` directly into ``lhs_ref[r0:r0+M, :He]`` bf16 (~6 vregs).
+
+    Supports both 2D ``[R, H]`` and 3D ``[tp, R, Hl]`` (``_alias_lhs_w13``) ``lhs_ref``.
+    Processes one 128-lane u32 tile at a time to avoid materializing a full
+    ``[M, He]`` f32 intermediate (64+ vregs at M=16, He=4096) and spilling.
+    """
+    M = w_ref.shape[0]
+    He = c.expert_hidden
+    Hl = c.hidden_local
+    lhs_3d = lhs_ref.ndim == 3
+
+    def _put(col0: int, val):
+        if lhs_3d:
+            lhs_ref[col0 // Hl, pl.ds(r0, M), pl.ds(col0 % Hl, LANE)] = val
+        else:
+            lhs_ref[pl.ds(r0, M), pl.ds(col0, LANE)] = val
+
+    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
+        n = He // 4
+        q_tiles = n // LANE
+        sc = jax.lax.bitcast_convert_type(w_ref[:, pl.ds(n, LANE)], jnp.float32)
+        for t in range(q_tiles):
+            wd = jax.lax.bitcast_convert_type(
+                w_ref[:, pl.ds(t * LANE, LANE)], jnp.int32
+            )
+            for b, lsh in ((0, 24), (1, 16), (2, 8), (3, 0)):
+                qb = ((wd << lsh) >> 24 if lsh else (wd >> 24)).astype(jnp.float32) * sc
+                _put(
+                    (b * q_tiles + t) * LANE,
+                    jnp.where(r_ok, qb, 0.0).astype(jnp.bfloat16),
+                )
+        return
+    half = He // 2
+    h_tiles = half // LANE
+    for t in range(h_tiles):
+        wd = w_ref[:, pl.ds(t * LANE, LANE)]
+        lo = jax.lax.bitcast_convert_type(wd << 16, jnp.float32)
+        hi = jax.lax.bitcast_convert_type(wd & jnp.uint32(0xFFFF0000), jnp.float32)
+        _put(t * LANE, jnp.where(r_ok, lo, 0.0).astype(jnp.bfloat16))
+        _put((h_tiles + t) * LANE, jnp.where(r_ok, hi, 0.0).astype(jnp.bfloat16))
+
+
+def _unpack_u_pair8_to_lhs(w0_ref, w1_ref, lhs_ref, r0, r_ok, c: MKConfig):
+    """Unpack two 8-row ``[8, u_words]`` refs into 16-row-aligned ``lhs_ref[r0:r0+16, :He]`` bf16."""
+    He = c.expert_hidden
+    Hl = c.hidden_local
+    lhs_3d = lhs_ref.ndim == 3
+
+    def _put(col0: int, val):
+        if lhs_3d:
+            lhs_ref[col0 // Hl, pl.ds(r0, 16), pl.ds(col0 % Hl, LANE)] = val
+        else:
+            lhs_ref[pl.ds(r0, 16), pl.ds(col0, LANE)] = val
+
+    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
+        n = He // 4
+        q_tiles = n // LANE
+        sc = jax.lax.bitcast_convert_type(
+            jnp.concatenate(
+                [w0_ref[:, pl.ds(n, LANE)], w1_ref[:, pl.ds(n, LANE)]], axis=0
+            ),
+            jnp.float32,
+        )
+        for t in range(q_tiles):
+            wd = jax.lax.bitcast_convert_type(
+                jnp.concatenate(
+                    [
+                        w0_ref[:, pl.ds(t * LANE, LANE)],
+                        w1_ref[:, pl.ds(t * LANE, LANE)],
+                    ],
+                    axis=0,
+                ),
+                jnp.int32,
+            )
+            for b, lsh in ((0, 24), (1, 16), (2, 8), (3, 0)):
+                qb = ((wd << lsh) >> 24 if lsh else (wd >> 24)).astype(jnp.float32) * sc
+                _put(
+                    (b * q_tiles + t) * LANE,
+                    jnp.where(r_ok, qb, 0.0).astype(jnp.bfloat16),
+                )
+        return
+    half = He // 2
+    h_tiles = half // LANE
+    for t in range(h_tiles):
+        wd = jnp.concatenate(
+            [w0_ref[:, pl.ds(t * LANE, LANE)], w1_ref[:, pl.ds(t * LANE, LANE)]],
+            axis=0,
+        )
+        lo = jax.lax.bitcast_convert_type(wd << 16, jnp.float32)
+        hi = jax.lax.bitcast_convert_type(wd & jnp.uint32(0xFFFF0000), jnp.float32)
+        _put(t * LANE, jnp.where(r_ok, lo, 0.0).astype(jnp.bfloat16))
+        _put((h_tiles + t) * LANE, jnp.where(r_ok, hi, 0.0).astype(jnp.bfloat16))

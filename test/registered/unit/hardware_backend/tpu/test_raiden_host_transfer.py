@@ -7,6 +7,8 @@ import unittest
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+from parameterized import parameterized
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import raiden_transfer
@@ -163,13 +165,16 @@ class TestHostControlPortRace(RaidenHostTransferFixture, CustomTestCase):
         ):
             ports = list(raiden_transfer.host_control_port_candidates())
         base = 31000 + raiden_transfer.HOST_POOL_CONTROL_PORT_OFFSET
-        self.assertEqual(ports, [base + 3 * 2, 50001, 50002])
+        stride = raiden_transfer.HOST_POOLS_PER_RANK
+        self.assertEqual(stride, 3)
+        self.assertEqual(ports, [base + 3 * stride, 50001, 50002])
         self.assertGreater(ports[0], 31000 + 8 * 6)
-        self.assertLess(base + 7 * 2 + 1, 32768)
+        self.assertLess(base + 7 * stride + (stride - 1), 32768)
 
     def test_each_host_pool_of_a_rank_gets_its_own_port(self) -> None:
         """The native server binds a port another manager of the process already
-        serves; a hybrid model's full and window pools must not share one."""
+        serves; a hybrid model's full, window, and draft-window pools must not
+        share one."""
         with (
             patch("sglang_tpu.raiden_transfer.get_free_port", return_value=50001),
             patch(
@@ -179,10 +184,38 @@ class TestHostControlPortRace(RaidenHostTransferFixture, CustomTestCase):
             patch.object(raiden_transfer, "_host_pools_built", 0),
         ):
             firsts = [
-                next(raiden_transfer.host_control_port_candidates()) for _ in range(3)
+                next(raiden_transfer.host_control_port_candidates()) for _ in range(4)
             ]
         base = 31000 + raiden_transfer.HOST_POOL_CONTROL_PORT_OFFSET
-        self.assertEqual(firsts, [base + 2, base + 3, 50001])
+        self.assertEqual(firsts, [base + 3, base + 4, base + 5, 50001])
+
+    @parameterized.expand(
+        [
+            ("pp0_tp0", 0, 8, 0, 1, 0),
+            ("pp3_tp0", 3, 8, 0, 1, 3),
+            ("pp7_tp0", 7, 8, 0, 1, 7),
+            ("pp2_tp1_tp2", 2, 4, 1, 2, 5),
+        ]
+    )
+    def test_pp_stage_incorporates_pp_rank_in_worker_port(
+        self, _name, pp_rank, pp_size, tp_rank, tp_size, expected_worker
+    ) -> None:
+        """Under PP>1, stages sharing tp_rank=0 receive disjoint host control ports."""
+        parallel = SimpleNamespace(pp_rank=pp_rank, pp_size=pp_size, tp_size=tp_size)
+        with (
+            patch("sglang_tpu.raiden_transfer.get_free_port", return_value=50001),
+            patch(
+                "sglang_tpu.raiden_transfer.get_tensor_model_parallel_rank",
+                return_value=tp_rank,
+            ),
+            patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+            patch.object(raiden_transfer, "_host_pools_built", 0),
+        ):
+            port = next(raiden_transfer.host_control_port_candidates())
+        base = 31000 + raiden_transfer.HOST_POOL_CONTROL_PORT_OFFSET
+        self.assertEqual(
+            port, base + expected_worker * raiden_transfer.HOST_POOLS_PER_RANK
+        )
 
 
 # ---- Lower-priority cases: less common paths, wire round trips, wording ----

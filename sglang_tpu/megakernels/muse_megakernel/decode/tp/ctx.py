@@ -54,7 +54,17 @@ class KernelCtx:
     f32: Any
     o_rs_streamed: bool
     use_pair_o_rs: bool
+    pipe_pair_o_rs: bool
+    defer_o_rs_send: bool
     use_pair_y: bool
+    lhs_3d: bool
+    vmem_stream: bool
+    y_1phase: bool
+    active_ycu: bool
+    can_fuse_u_unpool: bool
+    defer_u_send: bool
+    drain_o_rs_sends: Fn
+    u_drain_sends: Fn
     group_lo: dict[int, int]
     layer_ex: dict[int, tuple[list[Ref], int | None]]
     tc_rmap: dict
@@ -65,7 +75,9 @@ class KernelCtx:
     KV: tuple[Ref, ...]
     emb_ref: Ref
     pf_ref: Ref
+    psw_ref: Ref
     pos_ref: Ref
+    swa_meta_ok: bool
     hid_out: Ref
     aux_out: Ref
     newkv_out: Ref
@@ -117,10 +129,12 @@ class KernelCtx:
     tsem: Fn
     u_finish: Fn
     u_start: Fn
+    unique_experts_start: Fn
     unique_experts_vec: Fn
     vpads_tiles: Fn
     wait_chunk: Fn
     y_block: Fn
+    y_owner_key: Fn
     ag_start: Fn
     ag_tile_ready: Fn
     ag_tile_sent: Fn
@@ -130,7 +144,9 @@ class KernelCtx:
     hag_sent: Fn
     hag_start: Fn
     # ---- sections (partials of the split-out modules)
+    kv_prologue_step: Fn
     request_attention_body: Fn
+    run_attention_requests: Fn
     unique_experts: Fn
     route_tiled: Fn
     attention_tiled: Fn

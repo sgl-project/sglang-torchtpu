@@ -42,17 +42,33 @@ class _WeightStream:
             t0 = self.ranges[name][0] if name in self.ranges else t
             self.ranges[name] = (t0, t + 1, tk, tn, ni + 1, dt)
         self.T = len(self.tiles)
-        if self.T % self.slots:
-            raise ValueError(
-                f"{self.T} dense tiles per layer do not divide into {self.slots} ring"
-                " slots"
-            )
         self.depth = min(depth, self.slots - 1, self.T)
+
+    def _slot(self, l, t):
+        """Ring slot index for layer ``l`` and tile ``t``.
+
+        When ``T % slots == 0``, every layer starts at slot 0 and ``t % slots`` is
+        a static Python int. Otherwise (e.g. 4-slot ring over 30 tiles/layer,
+        ``30 % 4 == 2``), slot advances monotonically across layers via
+        ``(l * T + t) % slots``.
+        """
+        if self.T % self.slots == 0:
+            return t % self.slots
+        if isinstance(l, int):
+            return (l * self.T + t) % self.slots
+        t_mod = self.T % self.slots
+        if self.slots & (self.slots - 1) == 0:
+            if t_mod == self.slots // 2:
+                return jnp.bitwise_and(
+                    jnp.bitwise_and(l, 1) * t_mod + t, self.slots - 1
+                )
+            return jnp.bitwise_and(l * t_mod + t, self.slots - 1)
+        return (l * t_mod + t) % self.slots
 
     def _copy(self, l, t):
         name, ki, ni, tk, tn, dt = self.tiles[t]
         pack = _PACK[jnp.dtype(dt)]
-        s_ = t % self.slots
+        s_ = self._slot(l, t)
         col = self.phys_col(name, ni)
         c0 = ni * tn if isinstance(col, int) else pl.multiple_of(col * tn, LANE)
         pk = self.phys_k(name, ki)
@@ -73,8 +89,13 @@ class _WeightStream:
     def phys_k(self, name, ki):
         if name not in self.k_rot:
             return ki
-        own, G, s_per = self.k_rot[name]
-        return jnp.bitwise_xor(own // G, ki // s_per) * s_per + ki % s_per
+        own, G, s_per, xor_sub = self.k_rot[name]
+        pg = jnp.bitwise_xor(own // G, ki // s_per)
+        s = ki % s_per
+        if xor_sub and s_per >= G:
+            t_per_blk = s_per // G
+            s = jnp.bitwise_xor(own % G, s // t_per_blk) * t_per_blk + (s % t_per_blk)
+        return pg * s_per + s
 
     def refill(self, l, t, next_l):
         """Issue the tile depth past tile t, which was just consumed."""
@@ -98,61 +119,173 @@ class _WeightStream:
         for l, t, next_l in held:
             self.refill(l, t, next_l)
 
-    def mv_fold(self, l, names, next_l, G, bw, wait_block, lhs_block):
+    def mv_fold(
+        self,
+        l,
+        names,
+        next_l,
+        G,
+        bw,
+        wait_block,
+        lhs_block,
+        acc0_refs=None,
+        acc1_refs=None,
+        row_chunk=0,
+    ):
         """Matvecs of the fold group names over arriving K blocks of width bw.
 
-        Group j holds the G physical blocks k = ((own // G) ^ j) * G + i; per block,
-        wait_block(k) waits for it and lhs_block(k) gives the bf16 LHS of its K rows
-        (any row
-        count). Returns name -> unscaled f32 [rows, N].
+        Group j holds the G physical blocks k = ((own // G) ^ j) * G + sub; per block,
+        wait_block(k) waits for it and lhs_block(k) (or lhs_block(k, rs) when
+        ``row_chunk > 0``) gives the bf16 LHS of its K rows (one [rc, bw] array,
+        or a (lhs0, lhs1) pair for split accumulation). Tiles are waited on their
+        first sub-block and refilled in FIFO tile order after their last sub-block
+        completes.
         """
-        own = self.k_rot[names[0]][0]
+        own, _, _, xor_sub = self.k_rot[names[0]]
         geo = {n: self.ranges[n] for n in names}
         acc = {n: [None] * geo[n][4] for n in names}
+        written = {n: [False] * geo[n][4] for n in names}
+        acc0_refs = acc0_refs or {}
+        acc1_refs = acc1_refs or {}
         t, t_end = min(geo[n][0] for n in names), max(geo[n][1] for n in names)
 
         def group_of(u):
             return self.tiles[u][1] // (G * bw // self.tiles[u][3])
 
+        def _ref_and_slice(ref_entry, ni, tn):
+            if isinstance(ref_entry, (tuple, list)):
+                return ref_entry[ni], slice(None)
+            return ref_entry, pl.ds(ni * tn, tn)
+
+        if row_chunk:
+            any_ref = next(iter(acc0_refs.values()))
+            r_total = (
+                any_ref[0].shape[0]
+                if isinstance(any_ref, (tuple, list))
+                else any_ref.shape[0]
+            )
+            assert r_total % row_chunk == 0
+            row_ranges = [pl.ds(rb, row_chunk) for rb in range(0, r_total, row_chunk)]
+        else:
+            row_ranges = [None]
+
+        def _dot_f32(x_in, w):
+            return jnp.dot(x_in, w, preferred_element_type=jnp.float32)
+
         while t < t_end:
-            # one group: the consecutive tiles of its K blocks (dense_tiles order)
             j, gt = group_of(t), []
             while t < t_end and group_of(t) == j:
                 gt.append(t)
                 t += 1
-            with _scope("ring_wait"):
-                for u in gt:
-                    self._copy(l, u).wait()
+            spans = {}
+            for u in gt:
+                _, ki, _, tk, _, _ = self.tiles[u]
+                bpt = tk // bw
+                s = ki % (G // bpt)
+                spans[u] = (s * bpt, (s + 1) * bpt - 1)
+            done = set()
+            next_refill = gt[0]
             pg = jnp.bitwise_xor(own // G, j)
             for i in range(G):
-                k = pg * G + i
+                sub = jnp.bitwise_xor(own % G, i) if xor_sub else i
+                k = pg * G + sub
                 wait_block(k)
-                lhs = lhs_block(k)
                 for u in gt:
-                    name, ki, ni, tk, tn, dt = self.tiles[u]
-                    bpt = tk // bw
-                    s = ki % (G // bpt)
-                    if i // bpt != s:
-                        continue
-                    r0 = (i % bpt) * bw
-                    w = self.buf.at[u % self.slots].bitcast(dt)[
-                        pl.ds(r0, bw), pl.ds(0, tn)
-                    ]
-                    part = jnp.dot(lhs, w, preferred_element_type=jnp.float32)
-                    acc[name][ni] = (
-                        part if acc[name][ni] is None else acc[name][ni] + part
-                    )
-            for u in gt:
-                self.refill(l, u, next_l)
+                    if spans[u][0] == i:
+                        with _scope("ring_wait"):
+                            self._copy(l, u).wait()
+                for c_idx, rs in enumerate(row_ranges):
+                    lhs = lhs_block(k) if rs is None else lhs_block(k, rs)
+                    for u in gt:
+                        lo, hi = spans[u]
+                        if not (lo <= i <= hi):
+                            continue
+                        name, ki, ni, tk, tn, dt = self.tiles[u]
+                        bpt = tk // bw
+                        if bpt > 1 and xor_sub:
+                            pack = _PACK[jnp.dtype(dt)]
+                            r0_u32 = pl.multiple_of((sub % bpt) * (bw // pack), 8)
+                            w = pltpu.bitcast(
+                                self.buf[
+                                    self._slot(l, u),
+                                    pl.ds(r0_u32, bw // pack),
+                                    pl.ds(0, tn),
+                                ],
+                                dt,
+                            )
+                        else:
+                            r0 = (i % bpt) * bw
+                            w = self.buf.at[self._slot(l, u)].bitcast(dt)[
+                                pl.ds(r0, bw), pl.ds(0, tn)
+                            ]
+                        first_w = not written[name][ni]
+                        if name in acc0_refs:
+                            ref0, c_sl0 = _ref_and_slice(acc0_refs[name], ni, tn)
+                            r_sl = slice(None) if rs is None else rs
+                            if name in acc1_refs:
+                                ref1, c_sl1 = _ref_and_slice(acc1_refs[name], ni, tn)
+                                if isinstance(lhs, tuple):
+                                    p0 = _dot_f32(lhs[0], w)
+                                    p1 = _dot_f32(lhs[1], w)
+                                else:
+                                    part = _dot_f32(lhs, w)
+                                    half = part.shape[0] // 2
+                                    p0, p1 = part[:half], part[half:]
+                                if first_w:
+                                    ref0[r_sl, c_sl0] = p0
+                                    ref1[r_sl, c_sl1] = p1
+                                else:
+                                    ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
+                                    ref1[r_sl, c_sl1] = ref1[r_sl, c_sl1] + p1
+                            elif isinstance(lhs, tuple):
+                                p0 = _dot_f32(lhs[0], w)
+                                p1 = _dot_f32(lhs[1], w)
+                                if first_w:
+                                    ref0[r_sl, c_sl0] = p0
+                                    acc[name][ni] = p1
+                                else:
+                                    ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
+                                    acc[name][ni] = acc[name][ni] + p1
+                            else:
+                                p0 = _dot_f32(lhs, w)
+                                if first_w:
+                                    ref0[r_sl, c_sl0] = p0
+                                else:
+                                    ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
+                        else:
+                            part = _dot_f32(lhs, w)
+                            acc[name][ni] = (
+                                part if acc[name][ni] is None else acc[name][ni] + part
+                            )
+                    if c_idx == len(row_ranges) - 1:
+                        for u in gt:
+                            lo, hi = spans[u]
+                            if lo <= i <= hi:
+                                name, _, ni, _, _, _ = self.tiles[u]
+                                written[name][ni] = True
+                            if i == hi:
+                                done.add(u)
+                                while next_refill in done:
+                                    self.refill(l, next_refill, next_l)
+                                    next_refill += 1
         return {
-            n: a[0] if len(a) == 1 else jnp.concatenate(a, axis=1)
+            n: None
+            if (n in acc0_refs and (n in acc1_refs or acc[n][0] is None))
+            else (
+                a
+                if n in acc0_refs
+                else (a[0] if len(a) == 1 else jnp.concatenate(a, axis=1))
+            )
             for n, a in acc.items()
         }
 
     def phys_col(self, name, ni):
         if name not in self.col_rot:
             return ni
-        return jax.lax.rem(ni + self.col_rot[name], self.ranges[name][4])
+        rot = self.col_rot[name]
+        if callable(rot):
+            return rot(ni)
+        return jax.lax.rem(ni + rot, self.ranges[name][4])
 
     def prologue(self, l):
         for t in range(self.depth):
@@ -174,7 +307,7 @@ class _WeightStream:
             with _scope("ring_wait"):
                 self._copy(l, t).wait()
             _, ki, ni, _, _, _ = self.tiles[t]
-            w = self.buf.at[t % self.slots].bitcast(dt)[pl.ds(0, tk), pl.ds(0, tn)]
+            w = self.buf.at[self._slot(l, t)].bitcast(dt)[pl.ds(0, tk), pl.ds(0, tn)]
             lhs_s = xb[:, ki * tk : (ki + 1) * tk]
             part = jnp.dot(lhs_s, w, preferred_element_type=jnp.float32)
             cols[ni] = part if cols[ni] is None else cols[ni] + part
@@ -183,18 +316,23 @@ class _WeightStream:
                 col = self.phys_col(name, ni)
                 if is_fp8 and isinstance(col, int):
                     r = SMALL[name + "_s"]
-                    cols[ni] = cols[ni] * sm[r : r + 1, ni * tn : (ni + 1) * tn]
+                    sc_col = sm[r : r + 1, ni * tn : (ni + 1) * tn]
+                    cols[ni] = cols[ni] * sc_col
                 elif (
                     is_fp8
                 ):  # a rotated column's scales: a dynamic lane window of the ref
                     r = SMALL[name + "_s"]
-                    cols[ni] = (
-                        cols[ni]
-                        * sm_ref[r : r + 1, pl.ds(pl.multiple_of(col * tn, LANE), tn)]
-                    )
+                    sc_col = sm_ref[
+                        r : r + 1, pl.ds(pl.multiple_of(col * tn, LANE), tn)
+                    ]
+                    cols[ni] = cols[ni] * sc_col
                 on_col(col, cols[ni])
+                cols[ni] = None
+        if on_col is not None:
+            return None
         out = cols[0] if nn == 1 else jnp.concatenate(cols, axis=1)
         if is_fp8 and on_col is None:
             r = SMALL[name + "_s"]
-            out = out * sm[r : r + 1, : out.shape[1]]
+            sc_col = sm[r : r + 1, : out.shape[1]]
+            out = out * sc_col
         return out

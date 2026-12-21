@@ -14,7 +14,11 @@ from sglang_tpu.megakernels.muse_megakernel import ops
 from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
 from sglang_tpu.megakernels.muse_megakernel.common.moe_mode import MoeMode
 from sglang_tpu.megakernels.muse_megakernel.common.plan import fold_fits
-from sglang_tpu.megakernels.muse_megakernel.common.scratch import scratch_vmem_bytes
+from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
+    _attn_p_buffers,
+    _can_w2_attn_scratch,
+    scratch_vmem_bytes,
+)
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
     ep_mk_config,
     gather_plan,
@@ -86,8 +90,8 @@ def _config(mk, q, n_req, **pool):
 class TestMuseMegakernelConfig(CustomTestCase):
     def test_served_shapes_fit_the_scratch_budget(self):
         # (rows per request, requests): decode and DFlash verify blocks up to the
-        # 32-row cap; 8 rows of 4 is the shape whose Mosaic temporaries set the budget.
-        for q, n_req in ((1, 1), (1, 8), (8, 1), (8, 2), (4, 8), (8, 4)):
+        # 24-row untiled cap; 32-row steps ((4, 8), (8, 4)) promote to row-tiled.
+        for q, n_req in ((1, 1), (1, 8), (8, 1), (8, 2), (4, 6), (8, 3)):
             for flags, pool in (
                 ({}, {}),
                 ({"kv_packed": False}, {}),
@@ -125,9 +129,9 @@ class TestMuseMegakernelConfig(CustomTestCase):
             self.assertEqual(ops.step_rows(tokens, 8, "ep"), rows)
 
     def test_folded_verify_steps_keep_a_deep_enough_ring(self):
-        # With the dedicated fp8 KV ring (kv_ring_fp8), 24- and 32-row SAL fp8 verify
-        # steps turn on pad/ysend aliasing + packed xfull to keep a 6-slot folded ring
-        # inside the 50 MiB aliased budget.
+        # With the dedicated fp8 KV ring (kv_ring_fp8), 24-row SAL fp8 verify steps
+        # turn on pad/ysend aliasing + packed xfull to keep a 6-slot folded ring inside
+        # the 50 MiB aliased budget; 32-row steps promote to row-tiled with VMEM pads/y.
         for q, n_req in ((4, 6), (8, 3), (6, 4), (8, 4), (4, 8)):
             with self.subTest(q=q, n_req=n_req):
                 cfg = _config(_megakernel(), q, n_req, **_FP8_SAL)
@@ -135,8 +139,18 @@ class TestMuseMegakernelConfig(CustomTestCase):
                 self.assertTrue(cfg.fold_f and cfg.fold_o)
                 self.assertTrue(fold_fits(cfg))
                 self.assertEqual(cfg.ring_slots, 6)
-                self.assertTrue(cfg.alias_oy and cfg.alias_p and cfg.xfull_packed)
-                self.assertLessEqual(scratch_vmem_bytes(cfg), ops._OPT_BASE_VMEM_BUDGET)
+                if cfg.rows <= ops.BASE_STEP_MAX_ROWS:
+                    self.assertEqual(cfg.row_tile, 0)
+                    self.assertTrue(cfg.alias_oy and cfg.alias_p and cfg.xfull_packed)
+                    self.assertLessEqual(
+                        scratch_vmem_bytes(cfg), ops._OPT_BASE_VMEM_BUDGET
+                    )
+                else:
+                    self.assertEqual(cfg.row_tile, 16)
+                    self.assertTrue(cfg.tiled_vmem_pads and cfg.tiled_vmem_y >= 2)
+                    self.assertLessEqual(
+                        scratch_vmem_bytes(cfg), ops._TILED_VY2_VMEM_BUDGET
+                    )
 
     def test_wave5_expert_split_swa_and_bd_all(self):
         groups = ops.expert_groups_of(_KINDS, 15)
@@ -145,12 +159,14 @@ class TestMuseMegakernelConfig(CustomTestCase):
         self.assertEqual(cfg_24.compact_arms, (1, 2, 4))
         self.assertEqual(cfg_24.swa_chunk_pages, 2)
         self.assertTrue(cfg_24.attn_col_mask)
+        self.assertTrue(cfg_24.ex_bd_all)
         cfg_32 = _config(_megakernel(expert_groups=groups), 4, 8, **_FP8_SAL)
+        self.assertEqual(cfg_32.row_tile, 16)
         self.assertEqual(cfg_32.expert_split, 4)
         self.assertEqual(cfg_32.compact_rows, 8)
         self.assertEqual(cfg_32.compact_arms, (1, 2, 4, 8))
-        self.assertFalse(cfg_32.ex_w2_stage)
-        self.assertTrue(cfg_32.ex_bd_all)
+        self.assertTrue(cfg_32.ex_w2_stage)
+        self.assertFalse(cfg_32.ex_bd_all)
 
     def test_row_tiled_steps(self):
         # Steps past 32 rows run the row-tiled program: rows a multiple of the row tile,
@@ -166,12 +182,10 @@ class TestMuseMegakernelConfig(CustomTestCase):
                     self.assertEqual(
                         cfg.kv_ring_fp8, cfg.rows <= ops._KV_RING_FP8_MAX_ROWS
                     )
-                    if cfg.rows < 128:
-                        self.assertTrue(cfg.fold_f and cfg.fold_o)
-                    else:
-                        # 48 MiB budget at 128 rows: a 3-slot ring, no stream depth for folds.
-                        self.assertEqual((cfg.expert_depth, cfg.ring_slots), (3, 3))
-                        self.assertFalse(cfg.fold_f or cfg.fold_o)
+                    self.assertTrue(cfg.fold_f and cfg.fold_o)
+                    if cfg.rows >= 128:
+                        # 48 MiB budget at 128 rows: INT8 collectives + scratch aliasing fit a 5-slot ring and folds.
+                        self.assertEqual((cfg.expert_depth, cfg.ring_slots), (3, 5))
                     if cfg.fold_f or cfg.fold_o:
                         self.assertTrue(fold_fits(cfg))
                     self.assertEqual(cfg.sal_fp8_dot, 0)  # env default; recipes set 2
@@ -404,41 +418,50 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
                 # odd-start pairs on the row-tiled program only (b16)
                 self.assertEqual(cfg.ex_pair_odd, bool(cfg.row_tile))
                 self.assertFalse(cfg.ex_nocomp)
-                self.assertTrue(cfg.attn_fp8_qk)
+                self.assertFalse(cfg.attn_fp8_qk)
                 self.assertTrue(cfg.attn_tail)
                 self.assertEqual(cfg.tiled_pair_y, 0)
 
-    def test_q4_b8_aliased_plan_vmem_limit(self):
+    def test_q4_b8_row_tiled_promotion(self):
         cfg = _q4_config(q=4, n_req=8)
-        self.assertFalse(cfg.row_tile)
-        self.assertEqual(cfg.vmem_limit_bytes, ops._Q4_OPT_ALIASED_VMEM_LIMIT)
+        self.assertEqual(cfg.row_tile, 16)
+        self.assertTrue(cfg.tiled_vmem_pads)
+        self.assertEqual(cfg.tiled_vmem_y, 2)
+        self.assertTrue(cfg.ex_pair and cfg.ex_pair_odd)
+        self.assertTrue(cfg.topk_xpose)
+        self.assertLessEqual(scratch_vmem_bytes(cfg), ops._Q4_TILED_VY2_VMEM_BUDGET)
 
     def test_q4_preconditions_fall_back_cleanly(self):
-        # EXPERT_GROUP=0 (62 expert units > _ARMS5_MAX_UNITS): falls back to the full base
-        # plan (no hybrid depth-5 ring / unpaired y / fp8 QK without paired arms).
-        for n_req in (4, 8, 16):
+        # EXPERT_GROUP=0 (62 expert units > _ARMS5_MAX_UNITS): falls back to unpaired
+        # experts and depth<=3 ring (no fp8 QK / attn_tail without _q4_tuned or SAL_FP8_DOT).
+        for n_req in (4, 8, 16, 32):
             with self.subTest(case="expert_group_0", n_req=n_req):
                 cfg = _q4_config(q=4, n_req=n_req, expert_group=0)
-                self._assert_base(cfg)
+                self._assert_unpaired_base(cfg)
+                self.assertTrue(cfg.y_send_group_end)
                 if cfg.row_tile:
-                    self.assertEqual(cfg.tiled_pair_y, 1)
-        # Fused KV pool: falls back to the full base plan (attn_tail needs SAL pipelined_opt).
+                    self.assertEqual(cfg.tiled_pair_y, 0 if cfg.rows <= 64 else 2)
+        # Fused KV pool and tp=4 disable SAL-only attn_fp8_qk / attn_tail while keeping
+        # QBLOCK TP stacked expert pairing.
         for n_req in (4, 8, 16):
             with self.subTest(case="fused_kv", n_req=n_req):
                 cfg = _q4_config(q=4, n_req=n_req, kv_sal=False)
-                self._assert_base(cfg)
-        # tp=4 -> q_heads=32, M = q_heads * q = 128 > 64: falls back to the full base plan.
+                self.assertTrue(cfg.ex_pair)
+                self.assertFalse(cfg.attn_fp8_qk)
+                self.assertFalse(cfg.attn_tail)
         cfg_tp4 = _q4_config(q=4, n_req=4, tp=4)
-        self._assert_base(cfg_tp4)
+        self.assertTrue(cfg_tp4.ex_pair)
+        self.assertFalse(cfg_tp4.attn_fp8_qk)
+        self.assertFalse(cfg_tp4.attn_tail)
 
     def test_validate_enforces_ex_pair_and_attn_tail_preconditions(self):
-        cfg_b8 = _q4_config(q=4, n_req=8)
+        cfg_b4 = _q4_config(q=4, n_req=4)
         cfg_b16 = _q4_config(q=4, n_req=16)
         cfg_fused = _q4_config(q=4, n_req=8, kv_sal=False)
         cfg_tp4 = _q4_config(q=4, n_req=4, tp=4)
         with self.assertRaises(AssertionError):
             msgspec.structs.replace(
-                cfg_b8, ex_pair=True, ex_issue_pairs=False
+                cfg_b4, ex_pair=True, ex_issue_pairs=False
             ).validate()
         with self.assertRaises(AssertionError):
             msgspec.structs.replace(cfg_b16, ex_pair=True, tiled_vmem_y=0).validate()
@@ -486,24 +509,61 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
                 self.assertEqual(w13.shape[0], plan.slots("fp8"))
                 self.assertEqual(w2.shape[0], plan.slots("fp8"))
 
-    def test_other_shapes_keep_the_base_plan(self):
-        shapes = [(1, 4), (1, 16), (8, 4), (8, 16), (4, 6), (4, 32)]
+    def test_other_shapes_generalize_qblock_tp_and_fall_back_without_qblock(self):
+        shapes = [(1, 4), (1, 16), (8, 4), (8, 16), (4, 6), (4, 32), (8, 32)]
         for q, n_req in shapes:
             cfg = _q4_config(q=q, n_req=n_req)
             with self.subTest(q=q, n_req=n_req, rows=cfg.rows):
-                self._assert_base(cfg)
-        self._assert_base(_q4_config(q=4, n_req=8, moe_mode="ep"))
+                self.assertTrue(cfg.ex_pair)
+                self.assertEqual(cfg.ex_pair_odd, bool(cfg.row_tile))
+                self.assertEqual(cfg.ex_pair16, bool(cfg.row_tile and cfg.rows >= 128))
+                self.assertTrue(cfg.y_send_group_end)
+                self.assertEqual(cfg.expert_depth, ops._Q4_EXPERT_DEPTH)
+                self.assertEqual(cfg.kv_ring_depth, 3)
+                self.assertEqual(cfg.alias_u_padu, bool(cfg.row_tile))
+                self.assertEqual(
+                    cfg.pair_ag_relay, 2 if (cfg.row_tile and cfg.rows >= 256) else 0
+                )
+                if (q, n_req) == (8, 32):
+                    self.assertEqual(cfg.ring_slots, 4)
+        ep_cfg = _q4_config(q=4, n_req=8, moe_mode="ep")
+        self._assert_unpaired_base(ep_cfg)
+        self.assertFalse(ep_cfg.y_send_group_end)
         with tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(0):
-            self._assert_base(_q4_config(q=4, n_req=8))
+            no_qb = _q4_config(q=4, n_req=8)
+            self._assert_unpaired_base(no_qb)
+            self.assertTrue(no_qb.y_send_group_end)
 
-    def _assert_base(self, cfg: MKConfig):
+    def _assert_unpaired_base(self, cfg: MKConfig):
         self.assertFalse(cfg.ex_pair)
         self.assertFalse(cfg.ex_pair_odd)
-        self.assertFalse(cfg.y_send_group_end)
+        self.assertFalse(cfg.ex_pair16)
         self.assertEqual(cfg.kv_ring_depth, 0)
         self.assertIn(cfg.expert_depth, (1, 3))
         self.assertFalse(cfg.attn_fp8_qk)
         self.assertFalse(cfg.attn_tail)
+
+    def test_sal_fp8_dot2_enables_attn_tail_and_single_p_buffer_across_q(self):
+        with (
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+            tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+        ):
+            for q, n_req in (
+                (1, 8),
+                (3, 16),
+                (3, 32),
+                (4, 16),
+                (4, 32),
+                (8, 8),
+                (8, 16),
+                (8, 32),
+            ):
+                with self.subTest(q=q, n_req=n_req):
+                    cfg = _q4_config(q=q, n_req=n_req)
+                    self.assertFalse(cfg.attn_fp8_qk)
+                    self.assertTrue(cfg.attn_tail)
+                    self.assertEqual(_attn_p_buffers(cfg), 1)
+                    self.assertEqual(_can_w2_attn_scratch(cfg), q == 8)
 
 
 def _swa_config(q: int, n_req: int, page_size: int, kv_sal: bool) -> MKConfig:
