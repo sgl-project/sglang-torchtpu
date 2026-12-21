@@ -14,7 +14,7 @@ from sglang_tpu.testing.utils.accuracy_base import (
 )
 
 register_tpu_ci(
-    est_time=4500,
+    est_time=2430,
     suite="nightly-tpu-accuracy-gpt-oss-120b-gpqa",
     nightly=True,
     labels=["singlehost", "gpt-oss-120b", "accuracy"],

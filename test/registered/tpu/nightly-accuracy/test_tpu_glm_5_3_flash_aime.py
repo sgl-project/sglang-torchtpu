@@ -10,7 +10,7 @@ from sglang_tpu.testing.utils.accuracy_base import (
 )
 
 register_tpu_ci(
-    est_time=6200,
+    est_time=3490,
     suite="nightly-tpu-accuracy-glm-5-3-flash-aime",
     nightly=True,
     labels=["singlehost", "glm-5.3-flash", "accuracy"],

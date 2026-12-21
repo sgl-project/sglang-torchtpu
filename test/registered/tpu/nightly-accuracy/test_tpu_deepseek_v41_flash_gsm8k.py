@@ -10,7 +10,7 @@ from sglang_tpu.testing.utils.accuracy_base import (
 )
 
 register_tpu_ci(
-    est_time=5400,
+    est_time=1990,
     suite="nightly-tpu-accuracy-deepseek-v41-flash-gsm8k",
     nightly=True,
     labels=["singlehost", "deepseek-v4.1-flash", "accuracy"],

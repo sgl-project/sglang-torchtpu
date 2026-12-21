@@ -13,7 +13,7 @@ from sglang_tpu.testing.evals import model_config_main
 from sglang_tpu.testing.utils.server_test_suite import resolve_tpu_model_path
 
 register_tpu_ci(
-    est_time=375,
+    est_time=270,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "gpt-oss-120b", "spec", "dflash"],

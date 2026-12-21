@@ -10,7 +10,7 @@ from sglang_tpu.testing.utils.accuracy_base import (
 )
 
 register_tpu_ci(
-    est_time=9000,
+    est_time=5940,
     suite="nightly-tpu-accuracy-gemma4-31b-mmmupro",
     nightly=True,
     labels=["singlehost", "gemma4-31b", "accuracy"],

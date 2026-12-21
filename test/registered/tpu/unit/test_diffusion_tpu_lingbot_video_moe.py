@@ -57,7 +57,7 @@ from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
 
 # Nightly, one job on a whole node: the parallel-state setup runs the TPU worker
 # bootstrap, which opens a chip outside a chips=1 pin.
-register_tpu_ci(est_time=120, suite="nightly-tpu-4-v7", nightly=True)
+register_tpu_ci(est_time=40, suite="nightly-tpu-4-v7", nightly=True)
 
 _TRITON_MODULE = "sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe"
 

@@ -11,7 +11,7 @@ from sglang_tpu.testing.utils.accuracy_base import (
 from sglang_tpu.testing.utils.server_test_suite import resolve_tpu_model_path
 
 register_tpu_ci(
-    est_time=7200,
+    est_time=4860,
     suite="nightly-tpu-accuracy-qwen3-8-27b-mmmupro",
     nightly=True,
     labels=["singlehost", "qwen3.8-27b", "accuracy"],

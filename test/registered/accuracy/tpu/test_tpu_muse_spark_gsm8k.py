@@ -7,7 +7,7 @@ from sglang_tpu.testing.evals import MUSE_SPARK, make_model_config, sgl_eval_run
 from sglang_tpu.testing.utils.accuracy_base import AccuracyTestCase
 
 register_tpu_ci(
-    est_time=10800,
+    est_time=3250,
     suite="nightly-tpu-accuracy-muse-spark-gsm8k",
     nightly=True,
     labels=["singlehost", "muse-spark-open-816b-a42b", "accuracy"],

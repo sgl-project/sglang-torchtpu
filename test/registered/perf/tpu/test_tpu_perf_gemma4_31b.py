@@ -33,7 +33,7 @@ from sglang_tpu.testing.evals import run_model_config
 from sglang_tpu.testing.utils.launcher_test_case import TPULauncherTestCase
 
 register_tpu_ci(
-    est_time=3600,
+    est_time=1290,
     suite="nightly-tpu-perf-gemma4-31b",
     nightly=True,
     labels=["singlehost", "gemma4-31b", "perf"],
