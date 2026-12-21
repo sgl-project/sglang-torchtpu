@@ -122,10 +122,6 @@ def _round_down(x: int, multiple: int) -> int:
     return max((x // multiple) * multiple, multiple)
 
 
-# TPU v7x VMEM per TensorCore. The kernel passes the live
-# ``get_tpu_info().vmem_capacity_bytes`` to both the block-size model and
-# Mosaic's ``vmem_limit_bytes``; this default serves CPU-side callers.
-_V7X_VMEM_CAPACITY_BYTES = 64 * 2**20
 # Live-length tiles (packed rows with trailing padding) of the running-max
 # kernel, used below _LIVE_LENGTH_LAZY_MIN_SEQ rows.
 _LIVE_LENGTH_BLOCK_Q = 2048
@@ -167,6 +163,10 @@ _LIVE_LENGTH_EXACT_CHUNK = 2048
 # Headroom for buffers the model does not count, chiefly the double-buffered
 # bf16 output block (3.1 MiB at block_q=6400).
 _VMEM_BUDGET_FRACTION = 0.93
+# Even (block_q // 256) splits QK N-tiles in lockstep across multi-MXU cores,
+# bursting exp2 work into VPU and serializing vreg reuse (measured on v7x only).
+# TODO: benchmark and calibrate lockstep penalties for other TPU generations.
+_MXU_LOCKSTEP_PENALTY: dict[int, float] = {7: 0.185}
 # Shapes where a block sweep on device beat the model's pick, keyed by
 # (q_seq, kv_seq, carry_bytes_per_q_row). Wan2.2-TI2V-5B 1280x704x121 ring
 # resume step: 2.47 vs 2.88 ms.
@@ -193,19 +193,39 @@ def _autotune_block_sizes(
     q_seq: int,
     kv_seq: int,
     head_dim: int = 128,
-    vmem_capacity_bytes: int = _V7X_VMEM_CAPACITY_BYTES,
+    vmem_capacity_bytes: int | None = None,
     carry_bytes_per_q_row: int = 0,
+    *,
+    mxus_per_core: int | None = None,
+    mxu_lockstep_penalty: float | None = None,
 ) -> tuple[int, int, int]:
-    """``(block_q, block_kv, block_kv_compute)`` of the flash kernel on TPU v7x.
+    """``(block_q, block_kv, block_kv_compute)`` of the flash kernel.
 
     Minimizes grid-cell cost under a VMEM budget, keeping at least two query
-    blocks per head. The VMEM model holds on v7x only.
+    blocks per head and penalizing even MXU N-tile splits on multi-MXU cores.
+    Unspecified hardware parameters are read from ``pltpu.get_tpu_info()``.
     ``carry_bytes_per_q_row`` is VMEM per query row beyond the score tile,
     e.g. a ring step's float32 carry blocks.
     """
     measured = _MEASURED_BLOCK_SIZES.get((q_seq, kv_seq, carry_bytes_per_q_row))
     if measured is not None:
         return measured
+    if (
+        vmem_capacity_bytes is None
+        or mxus_per_core is None
+        or mxu_lockstep_penalty is None
+    ):
+        from jax.experimental.pallas import tpu as pltpu
+
+        tpu_info = pltpu.get_tpu_info()
+        if vmem_capacity_bytes is None:
+            vmem_capacity_bytes = tpu_info.vmem_capacity_bytes
+        if mxus_per_core is None:
+            mxus_per_core = int(tpu_info.num_mxus)
+        if mxu_lockstep_penalty is None:
+            mxu_lockstep_penalty = _MXU_LOCKSTEP_PENALTY.get(
+                int(tpu_info.generation), 0.0
+            )
     mxu_dim = 256
     safe_kv_block = 2048
     vmem_budget = int(vmem_capacity_bytes * _VMEM_BUDGET_FRACTION)
@@ -242,9 +262,20 @@ def _autotune_block_sizes(
 
     cell_overhead = mxu_dim * safe_kv_block
 
-    def _cost(cand_bq: int) -> tuple[int, int]:
+    def _cost(cand_bq: int) -> tuple[float, int]:
         cells = math.ceil(q_seq / cand_bq) * math.ceil(kv_seq / block_kv)
-        return (cells * (cand_bq * block_kv + cell_overhead), -cand_bq)
+        work: float = cand_bq * block_kv
+        # Penalize even QK N-tile splits across multi-MXU cores:
+        # - Even splits run MXUs in lockstep, bursting exp2/max work into VPU
+        #   and serializing vreg reuse across tiles.
+        # - Odd splits stagger the MXUs so VPU softmax work stays pipelined.
+        if (
+            mxus_per_core >= 2
+            and mxu_lockstep_penalty > 0.0
+            and (cand_bq // mxu_dim) % mxus_per_core == 0
+        ):
+            work *= 1.0 + mxu_lockstep_penalty
+        return (cells * (work + cell_overhead), -cand_bq)
 
     best_bq = min(candidates, key=_cost)
     return best_bq, block_kv, block_kv_compute
@@ -350,7 +381,8 @@ def _flash_call(
         head_dim, f32_out=(out_dtype == jnp.float32), resume=resume
     )
     # One VMEM figure feeds both the block-size model and Mosaic's limit.
-    vmem_capacity_bytes = pltpu.get_tpu_info().vmem_capacity_bytes
+    tpu_info = pltpu.get_tpu_info()
+    vmem_capacity_bytes = tpu_info.vmem_capacity_bytes
     if rows_in and (return_lse or resume):
         raise ValueError("rows_in takes neither return_lse nor resume")
     if rows_in and not runtime_kv:
@@ -359,8 +391,15 @@ def _flash_call(
         raise ValueError("lazy_offset needs rows_in")
     if parts_in is not None and not rows_in:
         raise ValueError("parts_in needs rows_in")
+    generation = int(tpu_info.generation)
     block_q, block_kv, block_kv_compute = block_sizes or _autotune_block_sizes(
-        q_seq, kv_seq, head_dim, vmem_capacity_bytes, carry_bytes_per_q_row
+        q_seq,
+        kv_seq,
+        head_dim,
+        vmem_capacity_bytes,
+        carry_bytes_per_q_row,
+        mxus_per_core=int(tpu_info.num_mxus),
+        mxu_lockstep_penalty=_MXU_LOCKSTEP_PENALTY.get(generation, 0.0),
     )
     grid_width = pl.cdiv(kv_seq, block_kv)
     qk_scale = scale * LOG2_E
