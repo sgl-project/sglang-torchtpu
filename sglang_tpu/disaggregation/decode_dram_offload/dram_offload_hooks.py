@@ -400,10 +400,29 @@ def _reset_cache(upstream, cache):
     return upstream(cache)
 
 
+def _log_hicache_stats(upstream: Callable, reporter: Any) -> Any:
+    """Wraps ``SchedulerMetricsReporter._log_hicache_stats``: when Decode's
+    HBM radix tree is decoupled from its opaque PP-peer host backing store,
+    read host-pool occupancy from the backing store."""
+    scheduler = reporter.scheduler
+    tree_cache = getattr(scheduler, "tree_cache", None)
+    offload_cache = opaque_offload_cache_of(tree_cache)
+    if offload_cache is tree_cache:
+        return upstream(reporter)
+    scheduler.tree_cache = offload_cache
+    try:
+        return upstream(reporter)
+    finally:
+        scheduler.tree_cache = tree_cache
+
+
 def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
     # Imported here: these modules are heavy and installs run early.
     from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.metrics_reporter import (
+        SchedulerMetricsReporter,
+    )
     from sglang.srt.managers.scheduler_components.weight_updater import (
         SchedulerWeightUpdaterManager,
     )
@@ -423,6 +442,11 @@ def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
             _release_memory_occupation,
         ),
         (Scheduler, "is_fully_idle", _is_fully_idle),
+        (
+            SchedulerMetricsReporter,
+            "_log_hicache_stats",
+            _log_hicache_stats,
+        ),
         (
             SchedulerWeightUpdaterManager,
             "release_memory_occupation",

@@ -70,7 +70,9 @@ def add_swa_host_gauges(result, collector, *args, **kwargs):
 def log_swa_host_stats(result, reporter, *args, **kwargs):
     if not reporter.scheduler.enable_hierarchical_cache:
         return result
-    pool = swa_host_pool(reporter.scheduler.tree_cache)
+    from sglang_tpu.pd_decode_swa_hicache import opaque_offload_cache_of
+
+    pool = swa_host_pool(opaque_offload_cache_of(reporter.scheduler.tree_cache))
     if pool is None:
         return result
     collector = reporter.metrics_collector
