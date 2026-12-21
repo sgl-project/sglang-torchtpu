@@ -1015,6 +1015,34 @@ class TestOpaquePPDecodeAndDFlashExposure(CustomTestCase):
             pd_decode_swa_hicache._check_hicache_events(upstream_check, main_cache)
             upstream_check.assert_not_called()
 
+            # _log_hicache_stats reads host-pool stats from offload_cache and
+            # restores scheduler.tree_cache to main_cache.
+            offload_cache.token_to_kv_pool_host = SimpleNamespace(
+                logical_size=1024, available_size=lambda: 256
+            )
+            reporter = SimpleNamespace(
+                scheduler=SimpleNamespace(
+                    enable_hierarchical_cache=True, tree_cache=main_cache
+                ),
+                stats=SimpleNamespace(),
+            )
+            seen_caches = []
+
+            def _fake_upstream_log(rep):
+                seen_caches.append(rep.scheduler.tree_cache)
+                hp = getattr(rep.scheduler.tree_cache, "token_to_kv_pool_host", None)
+                assert hp is not None
+                rep.stats.hicache_host_used_tokens = (
+                    hp.logical_size - hp.available_size()
+                )
+                rep.stats.hicache_host_total_tokens = hp.logical_size
+
+            dram_offload_hooks._log_hicache_stats(_fake_upstream_log, reporter)
+            self.assertEqual(seen_caches, [offload_cache])
+            self.assertIs(reporter.scheduler.tree_cache, main_cache)
+            self.assertEqual(reporter.stats.hicache_host_used_tokens, 768)
+            self.assertEqual(reporter.stats.hicache_host_total_tokens, 1024)
+
             # _reset_cache releases extension and resets BOTH offload_cache and main_cache.
             reset_calls = []
             dram_offload_hooks._reset_cache(lambda c: reset_calls.append(c), main_cache)
