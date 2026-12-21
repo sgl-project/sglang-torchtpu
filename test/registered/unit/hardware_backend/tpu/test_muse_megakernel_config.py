@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import msgspec
+import numpy as np
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -27,7 +28,10 @@ from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _can_w2_attn_scratch,
     scratch_vmem_bytes,
 )
-from sglang_tpu.megakernels.muse_megakernel.common.stream import _pair_fold_block
+from sglang_tpu.megakernels.muse_megakernel.common.stream import (
+    _fold_square_sum,
+    _pair_fold_block,
+)
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
     ep_mk_config,
     gather_plan,
@@ -677,6 +681,20 @@ class TestMuseMegakernelPairPipelines(CustomTestCase):
         self.assertEqual(PAIR_WO_SEQ[3:6], ((0, False), (1, False), (2, False)))
         self.assertEqual(PAIR_WO_SEQ[6:], ((3, True), (3, False)))
         self.assertEqual(PAIR_WO_OWN_NI, (3, 4, 5, 7))
+
+    def test_fold_norm_matches_across_ranks(self):
+        """Different arrival orders must not change the residual normalization."""
+        # A single large shard makes sequential float32 addition lose small terms.
+        squares = np.array([2**24, 4, 1, 1, 1, 1, 1, 1], dtype=np.float32)
+        expected = np.float32(2**24 + 10)
+        xor = np.bitwise_xor.outer(np.arange(8), np.arange(8))
+        relay = np.array(
+            [[int(_pair_fold_block(rank, j)) for rank in range(8)] for j in range(8)]
+        )
+        np.testing.assert_array_equal(_fold_square_sum(squares[xor]), expected)
+        np.testing.assert_array_equal(
+            _fold_square_sum(squares[relay], paired=True), expected
+        )
 
     def test_pair_fold_g1_schedule_and_divisibility(self):
         # _pair_fold_block visits own, on-chip partner, all 3 same-core remote chips,
