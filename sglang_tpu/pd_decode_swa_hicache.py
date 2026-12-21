@@ -1417,6 +1417,8 @@ def _process_hicache_local_restores(
     A restore puts its pages in the cache before the copy lands. A request that
     reuses them looks ready to upstream, so it is held until the restore is acked.
     """
+    if has_separate_opaque_offload_cache(queue.tree_cache):
+        return None
     upstream(queue, decode_reqs)
     if queue.tree_cache not in _restore_gated_caches:
         return

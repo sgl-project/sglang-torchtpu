@@ -1010,10 +1010,17 @@ class TestOpaquePPDecodeAndDFlashExposure(CustomTestCase):
             )
             upstream_match.assert_called_once_with(queue_obj, req)
 
-            # _check_hicache_events is a no-op on main_cache (no local HiCache DMA).
+            # _check_hicache_events and _process_hicache_local_restores are
+            # no-ops on main_cache (no local L2/L3 HiCache DMA).
             upstream_check = Mock()
             pd_decode_swa_hicache._check_hicache_events(upstream_check, main_cache)
             upstream_check.assert_not_called()
+
+            upstream_restore = Mock()
+            pd_decode_swa_hicache._process_hicache_local_restores(
+                upstream_restore, queue_obj, ["decode_req"]
+            )
+            upstream_restore.assert_not_called()
 
             # _log_hicache_stats reads host-pool stats from offload_cache and
             # restores scheduler.tree_cache to main_cache.
