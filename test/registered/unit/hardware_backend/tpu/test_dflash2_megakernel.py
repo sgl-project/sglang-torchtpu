@@ -69,6 +69,7 @@ def _make_cfg(
     block_verification: bool = False,
     simulate_mode: int = SIMULATE_OFF,
     seed_only: bool = False,
+    external_verify: bool = False,
     tp: int = 8,
     window: int = 2048,
 ) -> DFlash2MKConfig:
@@ -106,6 +107,7 @@ def _make_cfg(
         block_verification=block_verification,
         simulate_mode=simulate_mode,
         seed_only=seed_only,
+        external_verify=external_verify,
     )
 
 
@@ -730,14 +732,16 @@ def test_compile_policies_honor_dflash2_megakernel_flag() -> None:
 
 
 @pytest.mark.parametrize(
-    "top_ks,top_ps,min_ps,is_all_greedy,should_raise",
+    "top_ks,top_ps,min_ps,is_all_greedy,bsearch,should_raise",
     [
-        ([1, 1], [1.0, 1.0], [0.0, 0.0], True, False),
-        ([64, 32], [1.0, 1.0], [0.0, 0.0], False, False),
-        ([1, 16], [0.8, 1.0], [0.2, 0.0], False, False),  # greedy row filters ignored
-        ([64, 32], [0.95, 1.0], [0.0, 0.0], False, True),  # top_p < 1.0 rejected
-        ([64, 32], [1.0, 1.0], [0.05, 0.0], False, True),  # min_p > 0.0 rejected
-        ([128, 32], [1.0, 1.0], [0.0, 0.0], False, True),  # top_k > 64 rejected
+        ([1, 1], [1.0, 1.0], [0.0, 0.0], True, True, False),
+        ([64, 32], [1.0, 1.0], [0.0, 0.0], False, True, False),
+        ([1, 16], [0.8, 1.0], [0.2, 0.0], False, True, False),
+        ([131072, 32], [0.95, 1.0], [0.0, 0.0], False, True, False),
+        ([64, 32], [1.0, 1.0], [0.05, 0.0], False, True, False),
+        ([128, 32], [1.0, 1.0], [0.0, 0.0], False, True, False),
+        # Without sort-free bsearch filtering, filtered sampling is rejected by base worker.
+        ([131072, 32], [0.95, 1.0], [0.0, 0.0], False, False, True),
     ],
 )
 def test_block_spec_worker_check_supported_sampling_filters(
@@ -745,10 +749,11 @@ def test_block_spec_worker_check_supported_sampling_filters(
     top_ps: list[float],
     min_ps: list[float],
     is_all_greedy: bool,
+    bsearch: bool,
     should_raise: bool,
 ) -> None:
     worker = object.__new__(TpuBlockSpecWorker)
-    worker._bsearch_filtering = True
+    worker._bsearch_filtering = bsearch
     worker._block_draft_worker = SimpleNamespace(dflash2_megakernel=object())
     sampling_info = SimpleNamespace(
         is_all_greedy=is_all_greedy,
@@ -847,6 +852,7 @@ def test_block_spec_worker_fused_step_and_slot_reordering() -> None:
         live_mask=torch.tensor([True, True]),
         temperatures=torch.tensor([0.6, 0.8], dtype=torch.float32),
         top_ks=torch.tensor([64, 32], dtype=torch.int32),
+        target_candidates=True,
     )
     verify_input = SimpleNamespace(
         seq_lens_cpu=torch.tensor([10, 20], dtype=torch.int64),
@@ -868,6 +874,9 @@ def test_block_spec_worker_fused_step_and_slot_reordering() -> None:
     )
     mk.step.assert_called_once()
     assert torch.equal(mk.step.call_args.kwargs["req_pool_indices"], req_slots)
+    assert mk.step.call_args.kwargs["external_verify"] is False
+    assert mk.step.call_args.kwargs["top_ps"] is None
+    assert mk.step.call_args.kwargs["min_ps"] is None
     assert returned_logits.last_hidden_states is None
     assert returned_accept is dummy_accept
     assert int(worker._rng_step.item()) == 6
@@ -967,14 +976,26 @@ def test_dflash2_megakernel_warmup_uses_distinct_tensors_and_canonical_dtypes(
     mk = mk_ops.DFlash2Megakernel(meta=meta, weights=weights, max_reqs=4)
 
     pack_calls: list[tuple[torch.Tensor, ...]] = []
+    fv_pack_calls: list[tuple[torch.Tensor, ...]] = []
+    ext_step_pack_calls: list[tuple[torch.Tensor, ...]] = []
     gather_calls: list[tuple[torch.Tensor, ...]] = []
 
     orig_pack = mk_ops._pack_step_meta_op
+    orig_fv_pack = mk_ops._pack_filtered_verify_inputs_op
+    orig_ext_step_pack = mk_ops._pack_external_step_inputs_op
     orig_gather = mk_ops._gather_verify_tokens_op
 
     def spy_pack(*args):
         pack_calls.append(args)
         return orig_pack(*args)
+
+    def spy_fv_pack(*args):
+        fv_pack_calls.append(args)
+        return orig_fv_pack(*args)
+
+    def spy_ext_step_pack(*args):
+        ext_step_pack_calls.append(args)
+        return orig_ext_step_pack(*args)
 
     def spy_gather(*args):
         gather_calls.append(args)
@@ -983,11 +1004,20 @@ def test_dflash2_megakernel_warmup_uses_distinct_tensors_and_canonical_dtypes(
     def fake_step(rank_meta, req_meta, *rest):
         return torch.zeros((req_meta.shape[0], 16), dtype=torch.int32)
 
+    def fake_fverify(rank_meta, req_slots, *rest):
+        return torch.zeros((req_slots.shape[0], 2), dtype=torch.int32)
+
     def fake_ext(*args):
         return torch.zeros((1,), dtype=torch.float32)
 
     with (
         patch.object(mk_ops, "_pack_step_meta_op", side_effect=spy_pack),
+        patch.object(
+            mk_ops, "_pack_filtered_verify_inputs_op", side_effect=spy_fv_pack
+        ),
+        patch.object(
+            mk_ops, "_pack_external_step_inputs_op", side_effect=spy_ext_step_pack
+        ),
         patch.object(mk_ops, "_gather_verify_tokens_op", side_effect=spy_gather),
         patch.object(
             mk_ops,
@@ -998,6 +1028,12 @@ def test_dflash2_megakernel_warmup_uses_distinct_tensors_and_canonical_dtypes(
             torch.ops.sglang_tpu_pallas,
             "dflash2_step",
             side_effect=fake_step,
+            create=True,
+        ),
+        patch.object(
+            torch.ops.sglang_tpu_pallas,
+            "dflash2_filtered_verify",
+            side_effect=fake_fverify,
             create=True,
         ),
         patch.object(
@@ -1037,6 +1073,27 @@ def test_dflash2_megakernel_warmup_uses_distinct_tensors_and_canonical_dtypes(
         tensors = call[:10]
         assert len({id(t) for t in tensors}) == len(tensors)
         assert tuple(t.dtype for t in tensors) == expected_dtypes
+
+    assert len(fv_pack_calls) == 2  # 2 batch buckets x external_verify
+    expected_fv_dtypes = (
+        torch.int32,  # base_rank_meta
+        torch.int64,  # rng_step
+        torch.int64,  # req_pool_indices
+        torch.float32,  # temperatures
+        torch.int32,  # top_ks
+        torch.float32,  # top_ps
+        torch.float32,  # min_ps
+        torch.bool,  # live_mask
+        torch.bfloat16,  # target_hidden
+    )
+    for call in fv_pack_calls:
+        assert len({id(t) for t in call}) == len(call)
+        assert tuple(t.dtype for t in call) == expected_fv_dtypes
+
+    assert len(ext_step_pack_calls) == 2
+    for call in ext_step_pack_calls:
+        tensors = call[:8]
+        assert len({id(t) for t in tensors}) == len(tensors)
 
 
 # ---------------------------------------------------------------------------
@@ -1554,3 +1611,391 @@ def test_dflash2_from_models_rejects_prefill_and_decode_draft_prefill(
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+# ---------------------------------------------------------------------------
+# 7. Filtered sampling (top_p / min_p / top_k > 64) external verify tests
+# ---------------------------------------------------------------------------
+
+
+def test_config_external_verify_and_vmem_budget() -> None:
+    for bs in (1, 4, 8, 16, 20, 24, 32):
+        for q in (4, 6, 8):
+            cfg_std = _make_cfg(bs=bs, q=q, sampled=True, external_verify=False)
+            cfg_ev = _make_cfg(bs=bs, q=q, sampled=True, external_verify=True)
+            cfg_ev.validate()
+            assert scratch_vmem_bytes(cfg_ev) < scratch_vmem_bytes(cfg_std)
+            assert scratch_vmem_bytes(cfg_ev) <= DECLARED_SCRATCH_BUDGET_BYTES
+
+    with pytest.raises(ValueError, match="seed_only and external_verify"):
+        _make_cfg(bs=1, q=8, seed_only=True, external_verify=True).validate()
+
+
+def test_block_spec_worker_step_routes_filtered_sampling_to_external_verify() -> None:
+    """Batches with top_p < 1.0 / min_p > 0.0 / top_k > 64 route to external_verify=True."""
+    bs, q, gamma, h = 2, 4, 3, 16
+    worker = object.__new__(TpuBlockSpecWorker)
+    worker.device = "cpu"
+    worker.num_drafts = gamma
+    worker.num_verify_rows = q
+    worker._simulate_acc_len = 0
+    worker._sampled_drafts = True
+    worker._target_has_linear_attn = False
+    worker._rng_step = torch.tensor([11], dtype=torch.int64)
+    worker._rank_check_interval = 0
+    worker._tp_group = SimpleNamespace(world_size=1)
+    worker._target_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            ngram_embedding_manager=SimpleNamespace(engram_hasher=None)
+        )
+    )
+
+    dummy_accept = AcceptResult(
+        num_correct_drafts=torch.tensor([1, 0], dtype=torch.int64),
+        bonus_tokens=torch.tensor([17, 23], dtype=torch.int64),
+        accept_tokens=torch.tensor(
+            [[10, 17, -1, -1], [23, -1, -1, -1]], dtype=torch.int64
+        ),
+        accept_lens=torch.tensor([2, 1], dtype=torch.int32),
+        next_seq_lens=torch.tensor([12, 21], dtype=torch.int64),
+        window_tokens=torch.zeros(bs * q, dtype=torch.int64),
+        window_seq_lens=torch.tensor([14, 24], dtype=torch.int64),
+        live_mask=torch.tensor([True, True]),
+        last_steps=torch.tensor([1, 0], dtype=torch.int64),
+    )
+    mk = MagicMock()
+    mk.build_verify_tokens.return_value = torch.arange(bs * q, dtype=torch.int64)
+    mk.step.return_value = (
+        dummy_accept,
+        torch.tensor([12], dtype=torch.int64),
+        torch.tensor([1.0], dtype=torch.float32),
+    )
+    worker._block_draft_worker = SimpleNamespace(dflash2_megakernel=mk, kv_ring=None)
+
+    rows = VerifyRows(
+        positions=torch.zeros((bs, q), dtype=torch.int64),
+        cache_locs=torch.zeros((bs, q), dtype=torch.int64),
+        flat_positions=torch.zeros((bs * q,), dtype=torch.int64),
+        flat_cache_locs=torch.zeros((bs * q,), dtype=torch.int64),
+        first_cache_locs=torch.zeros((bs,), dtype=torch.int64),
+    )
+    logits_out = LogitsProcessorOutput(
+        next_token_logits=None,
+        hidden_states=torch.zeros((bs * q, 5 * h), dtype=torch.bfloat16),
+        last_hidden_states=torch.zeros((bs * q, h), dtype=torch.bfloat16),
+    )
+    worker.select_step_rows = MagicMock(return_value=rows)
+    worker._forward_target_verify = MagicMock(return_value=logits_out)
+
+    req_slots = torch.tensor([2, 5], dtype=torch.int64)
+    state = SpecState(
+        bonus_tokens=torch.tensor([5, 8], dtype=torch.int64),
+        seq_lens=torch.tensor([10, 20], dtype=torch.int64),
+        req_pool_indices=req_slots,
+    )
+    top_ps = torch.tensor([0.95, 1.0], dtype=torch.float32)
+    min_ps = torch.tensor([0.0, 0.05], dtype=torch.float32)
+    bucket = BucketState(
+        key=req_slots,
+        state=state,
+        live_mask=torch.tensor([True, True]),
+        temperatures=torch.tensor([1.0, 0.8], dtype=torch.float32),
+        top_ks=torch.tensor([202048, 128], dtype=torch.int32),
+        top_ps=top_ps,
+        min_ps=min_ps,
+        target_candidates=False,
+    )
+    verify_input = SimpleNamespace(
+        seq_lens_cpu=torch.tensor([10, 20], dtype=torch.int64),
+        req_pool_indices_cpu=req_slots,
+    )
+    batch = SimpleNamespace(seq_lens_cpu=torch.tensor([10, 20], dtype=torch.int64))
+
+    worker.step(batch, bucket, verify_input)
+
+    mk.step.assert_called_once()
+    assert mk.step.call_args.kwargs["external_verify"] is True
+    assert mk.step.call_args.kwargs["top_ps"] is top_ps
+    assert mk.step.call_args.kwargs["min_ps"] is min_ps
+
+
+@pytest.mark.parametrize("target_lm_dtype", ["fp8", "bf16"])
+@pytest.mark.parametrize("block_verification", [False, True])
+def test_build_dflash2_filtered_verify_jax_top_p_min_p_top_k_parity(
+    target_lm_dtype: str, block_verification: bool
+) -> None:
+    """Exact full-vocab filtered verification matches reference for top_p, min_p, top_k > 64, and mixed greedy."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    from sglang_tpu.megakernels.dflash2_megakernel.kernel import (
+        STREAM_ACCEPT,
+        STREAM_BONUS,
+        build_dflash2_filtered_verify_jax,
+        hash_uniforms_u32,
+    )
+
+    bs = 4
+    q = 4
+    gamma = q - 1
+    hidden = 64
+    num_org_vocab = 1900
+    vocab_pad = 2048  # 2 LM chunks of 1024
+    lm_chunks = vocab_pad // 1024
+    max_reqs = 8
+
+    cfg = DFlash2MKConfig(
+        n_layers=5,
+        hidden=hidden,
+        inter=256,
+        q_heads=8,
+        kv_heads=1,
+        head_dim=128,
+        n_caps=5,
+        window=512,
+        vocab_size=num_org_vocab,
+        vocab_pad=vocab_pad,
+        embed_rows=vocab_pad,
+        max_position=64,
+        tp=1,
+        bs=bs,
+        q=q,
+        max_reqs=max_reqs,
+        weight_dtype="fp8",
+        target_lm_dtype=target_lm_dtype,
+        sampled=True,
+        block_verification=block_verification,
+        external_verify=True,
+    )
+    body = build_dflash2_filtered_verify_jax(cfg)
+
+    rng = np.random.default_rng(1234 if target_lm_dtype == "fp8" else 5678)
+    target_hid_np = rng.standard_normal((bs * q, hidden)).astype(np.float32)
+    target_hid = jnp.asarray(target_hid_np, dtype=jnp.bfloat16)
+
+    if target_lm_dtype == "bf16":
+        lm_w_np = (
+            rng.standard_normal((lm_chunks, 2, hidden // 2, 1024)).astype(np.float32)
+            * 0.25
+        )
+        lm_bf16 = jnp.asarray(lm_w_np, dtype=jnp.bfloat16)
+        lm_weights = [lm_bf16]
+        ref_logits = (
+            np.einsum(
+                "tih,cihv->tcv",
+                np.asarray(target_hid.astype(jnp.float32)).reshape(
+                    bs * q, 2, hidden // 2
+                ),
+                np.asarray(lm_bf16.astype(jnp.float32)),
+            )
+            .reshape(bs * q, vocab_pad)[:, :num_org_vocab]
+            .astype(np.float32)
+        )
+    else:
+        lm_fp8_raw = rng.standard_normal((lm_chunks, hidden, 1024)).astype(np.float32)
+        lm_fp8 = jnp.asarray(np.clip(lm_fp8_raw, -4.0, 4.0), dtype=jnp.float8_e4m3fn)
+        lm_fp8_s = jnp.asarray(
+            rng.uniform(0.05, 0.3, size=(8, 1024)).astype(np.float32)
+        )
+        lm_weights = [lm_fp8, lm_fp8_s]
+        ref_logits = (
+            (
+                np.einsum(
+                    "th,chv->tcv",
+                    np.asarray(target_hid.astype(jnp.float32)),
+                    np.asarray(lm_fp8.astype(jnp.float32)),
+                )
+                * np.asarray(lm_fp8_s[:lm_chunks])[None, :, :]
+            )
+            .reshape(bs * q, vocab_pad)[:, :num_org_vocab]
+            .astype(np.float32)
+        )
+
+    # Row 0: SPEED-Bench style temperature=1.0, top_p=0.95, top_k=vocab_size, min_p=0.0
+    # Row 1: top_k=128 (> 64), min_p=0.05, top_p=1.0, temperature=0.8
+    # Row 2: greedy (top_k=1) mixed into the same batch
+    # Row 3: inactive padding row (live_mask=False)
+    req_slots = jnp.array([2, 5, 3, 0], dtype=jnp.int32)
+    temperatures = jnp.array([1.0, 0.8, 0.0, 1.0], dtype=jnp.float32)
+    top_ks = jnp.array([num_org_vocab, 128, 1, 1], dtype=jnp.int32)
+    top_ps = jnp.array([0.95, 1.0, 1.0, 1.0], dtype=jnp.float32)
+    min_ps = jnp.array([0.0, 0.05, 0.0, 0.0], dtype=jnp.float32)
+    live_mask_i32 = jnp.array([1, 1, 1, 0], dtype=jnp.int32)
+    sim_accept_len = jnp.array([0], dtype=jnp.int32)
+    rng_step_val = 42
+    rank_meta = jnp.array(
+        [0, 0, num_org_vocab, 0, num_org_vocab, rng_step_val, 0, 0], dtype=jnp.int32
+    )
+
+    pref_ids = np.zeros((max_reqs, 8, 128), dtype=np.int32)
+    pref_ql = np.full((max_reqs, 8, 128), -1e30, dtype=np.float32)
+    # Seed plausible draft candidates including target top tokens so acceptances occur.
+    ref_logits_3d = ref_logits.reshape(bs, q, num_org_vocab)
+    for b_i, slot in enumerate([2, 5, 3]):
+        for r in range(gamma):
+            top16 = np.argsort(-ref_logits_3d[b_i, r])[:16].astype(np.int32)
+            pref_ids[slot, r, :16] = top16
+            pref_ql[slot, r, :16] = ref_logits_3d[b_i, r, top16] + rng.normal(
+                0.0, 0.2, size=16
+            ).astype(np.float32)
+            # Pick top-0 for greedy row 2 on slot 0 to verify partial/full greedy acceptance.
+            pref_ids[slot, 7, r] = top16[0] if (b_i == 2 and r < 2) else top16[r % 3]
+
+    mesh = jax.sharding.Mesh(jax.devices()[:1], ("model",))
+    n_args = 9 + len(lm_weights) + 2
+    with jax.set_mesh(mesh):
+        (verified_pair,) = jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(jax.sharding.PartitionSpec(),) * n_args,
+            out_specs=(jax.sharding.PartitionSpec(),),
+            check_vma=False,
+        )(
+            rank_meta,
+            req_slots,
+            temperatures,
+            top_ks,
+            top_ps,
+            min_ps,
+            live_mask_i32,
+            sim_accept_len,
+            target_hid,
+            *lm_weights,
+            jnp.asarray(pref_ids),
+            jnp.asarray(pref_ql),
+        )
+
+    got = np.asarray(verified_pair)
+    assert got.shape == (bs, 2)
+    # Padded row 3 must have accept_len == 0.
+    assert got[3, 1] == 0
+
+    # Independent NumPy reference verification.
+    temps_np = np.maximum(np.asarray(temperatures), 1e-5)
+    top_ks_np = np.asarray(top_ks)
+    top_ps_np = np.asarray(top_ps)
+    min_ps_np = np.asarray(min_ps)
+    tiny = np.float32(1.1754944e-38)
+
+    for b_i in range(3):
+        slot = int(req_slots[b_i])
+        logits_b = ref_logits_3d[b_i]  # [q, V]
+        argmax_b = np.argmax(logits_b, axis=1).astype(np.int32)
+        dtoks = pref_ids[slot, 7, :gamma]
+        if top_ks_np[b_i] <= 1:
+            n_acc = 0
+            for r in range(gamma):
+                if dtoks[r] == argmax_b[r]:
+                    n_acc += 1
+                else:
+                    break
+            want_bonus = int(argmax_b[n_acc])
+            want_len = n_acc + 1
+        else:
+            # Softmax + 30-bit float32 descent filter matching sampling_mask.py
+            sc = logits_b / temps_np[b_i]
+            sc -= np.max(sc, axis=1, keepdims=True)
+            p_raw = np.exp(sc)
+            p_raw /= np.sum(p_raw, axis=1, keepdims=True)
+            p_b = np.zeros_like(p_raw, dtype=np.float32)
+            for r in range(q):
+                bits = np.int32(0)
+                for bi in range(30):
+                    cand = np.int32(bits | (1 << (29 - bi)))
+                    thresh = cand.view(np.float32)
+                    kept = p_raw[r] >= thresh
+                    if int(kept.sum()) >= int(
+                        min(top_ks_np[b_i], num_org_vocab)
+                    ) or float(p_raw[r, kept].sum()) >= float(top_ps_np[b_i]):
+                        bits = cand
+                cutoff = max(
+                    float(bits.view(np.float32)),
+                    float(p_raw[r].max()) * float(min_ps_np[b_i]),
+                )
+                pf = np.where(p_raw[r] >= cutoff, p_raw[r], 0.0).astype(np.float32)
+                p_b[r] = pf / np.maximum(pf.sum(), np.float32(1e-30))
+
+            cids = pref_ids[slot, :gamma, :16]
+            cql = pref_ql[slot, :gamma, :16] / temps_np[b_i]
+            cql -= cql.max(axis=1, keepdims=True)
+            q_prob = np.exp(cql)
+            q_prob /= q_prob.sum(axis=1, keepdims=True)
+
+            p_draft = np.array(
+                [p_b[r, dtoks[r]] for r in range(gamma)], dtype=np.float32
+            )
+            q_draft = np.array(
+                [q_prob[r, cids[r] == dtoks[r]].sum() for r in range(gamma)],
+                dtype=np.float32,
+            )
+            u_acc = np.asarray(
+                hash_uniforms_u32(
+                    jnp.int32(rng_step_val),
+                    STREAM_ACCEPT,
+                    jnp.asarray(b_i * gamma + np.arange(gamma), dtype=jnp.uint32),
+                )
+            )
+
+            if block_verification:
+                r_col = np.zeros(gamma, dtype=np.float32)
+                pref = np.float32(1.0)
+                for r in range(gamma):
+                    pref = np.minimum(
+                        pref * (p_draft[r] / np.maximum(q_draft[r], tiny)),
+                        np.float32(1.0),
+                    )
+                    r_col[r] = pref
+                n_acc = 0
+                for r in range(gamma):
+                    length = r + 1
+                    if length == gamma or r_col[r] <= 0.0 or r_col[r] >= 1.0:
+                        h_p = r_col[r]
+                    else:
+                        q_full = np.zeros(num_org_vocab, dtype=np.float32)
+                        np.add.at(q_full, cids[r + 1], q_prob[r + 1])
+                        mass = float(
+                            np.maximum(r_col[r] * p_b[r + 1] - q_full, 0.0).sum()
+                        )
+                        h_p = mass / max(mass + 1.0 - float(r_col[r]), float(tiny))
+                    if u_acc[r] < h_p:
+                        n_acc = length
+                r_scale = float(r_col[n_acc - 1]) if n_acc > 0 else 1.0
+            else:
+                n_acc = 0
+                for r in range(gamma):
+                    if u_acc[r] * q_draft[r] < p_draft[r]:
+                        n_acc += 1
+                    else:
+                        break
+                r_scale = 1.0
+
+            p_at = p_b[n_acc]
+            if n_acc < gamma:
+                q_full = np.zeros(num_org_vocab, dtype=np.float32)
+                np.add.at(q_full, cids[n_acc], q_prob[n_acc])
+                res = np.maximum(np.float32(r_scale) * p_at - q_full, 0.0)
+                weights = res if res.sum() > 0.0 else p_at
+            else:
+                weights = p_at
+
+            u_bon = np.asarray(
+                hash_uniforms_u32(
+                    jnp.int32(rng_step_val),
+                    STREAM_BONUS,
+                    jnp.asarray(
+                        b_i * num_org_vocab + np.arange(num_org_vocab),
+                        dtype=jnp.uint32,
+                    ),
+                )
+            )
+            noise = -np.log(np.maximum(u_bon, tiny))
+            want_bonus = int(np.argmax(weights / noise))
+            want_len = n_acc + 1
+
+        assert int(got[b_i, 0]) == want_bonus, (
+            f"row {b_i} bonus mismatch: got={got[b_i, 0]} want={want_bonus}"
+        )
+        assert int(got[b_i, 1]) == want_len, (
+            f"row {b_i} accept_len mismatch: got={got[b_i, 1]} want={want_len}"
+        )

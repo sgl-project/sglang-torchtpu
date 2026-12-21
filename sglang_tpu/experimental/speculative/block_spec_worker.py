@@ -51,7 +51,6 @@ from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.experimental.speculative.base_spec_worker import (
     TpuSpecWorker,
-    _sampled_row_filters,
 )
 from sglang_tpu.experimental.speculative.block_draft_worker import (
     DraftLattice,
@@ -185,22 +184,6 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                     pool.swa_kv_pool._draft_model_config = draft_cfg
         return plan
 
-    def _check_supported(
-        self, *, batch: ScheduleBatch, pp_proxy_tensors: PPProxyTensors | None
-    ) -> None:
-        super()._check_supported(batch=batch, pp_proxy_tensors=pp_proxy_tensors)
-        if self._block_draft_worker.dflash2_megakernel is None:
-            return
-        sampling_info = batch.sampling_info
-        if sampling_info is None or sampling_info.is_all_greedy:
-            return
-        filters = _sampled_row_filters(sampling_info)
-        if not filters["target_candidates"]:
-            raise NotImplementedError(
-                "SGLANG_TPU_DFLASH2_MEGAKERNEL supports greedy and sampled requests "
-                f"with top_p == 1.0, min_p == 0.0, and top_k <= {TARGET_CANDIDATES}."
-            )
-
     def init_cuda_graphs(self) -> None:
         super().init_cuda_graphs()
         mk = self._block_draft_worker.dflash2_megakernel
@@ -296,6 +279,12 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 self._simulate_acc_len, SIMULATE_ACC_METHOD, self.num_verify_rows
             )
         live_bs = int(verify_input.seq_lens_cpu.shape[0])
+        use_sampled = (
+            self._sampled_drafts
+            and bucket.temperatures is not None
+            and bucket.top_ks is not None
+        )
+        use_external_verify = use_sampled and not bucket.target_candidates
         accept, self._rng_step, kv_fence_tail = mk.step(
             target_hidden=target_hidden,
             aux_hidden=aux_hidden,
@@ -305,8 +294,11 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             seq_lens=state.seq_lens,
             live_mask=bucket.live_mask,
             q=self.num_verify_rows,
-            temperatures=bucket.temperatures if self._sampled_drafts else None,
-            top_ks=bucket.top_ks if self._sampled_drafts else None,
+            temperatures=bucket.temperatures if use_sampled else None,
+            top_ks=bucket.top_ks if use_sampled else None,
+            top_ps=bucket.top_ps if use_external_verify else None,
+            min_ps=bucket.min_ps if use_external_verify else None,
+            external_verify=use_external_verify,
             rng_step=self._rng_step,
             sim_accept_len=sim_accept_len,
         )

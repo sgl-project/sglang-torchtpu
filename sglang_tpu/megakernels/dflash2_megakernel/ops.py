@@ -176,6 +176,7 @@ def _register_ops() -> None:
         block_verification: bool,
         simulate_mode: int,
         seed_only: bool,
+        external_verify: bool = False,
     ) -> torch.Tensor:
         from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
@@ -187,6 +188,7 @@ def _register_ops() -> None:
             block_verification=block_verification,
             simulate_mode=simulate_mode,
             seed_only=seed_only,
+            external_verify=external_verify,
         )
         callable_ = mk.step_callable_for(cfg)
         with tpu_info_for_cpu_export():
@@ -207,6 +209,7 @@ def _register_ops() -> None:
         block_verification,
         simulate_mode,
         seed_only,
+        external_verify=False,
     ) -> torch.Tensor:
         del (
             rank_meta,
@@ -220,8 +223,94 @@ def _register_ops() -> None:
             block_verification,
             simulate_mode,
             seed_only,
+            external_verify,
         )
         return req_meta.new_empty((req_meta.shape[0], 16), dtype=torch.int32)
+
+    @torch.library.custom_op(
+        f"{_OP_NS}::dflash2_filtered_verify", mutates_args=(), device_types=["tpu"]
+    )
+    def dflash2_filtered_verify_op(
+        rank_meta: torch.Tensor,
+        req_slots: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ks: torch.Tensor,
+        top_ps: torch.Tensor,
+        min_ps: torch.Tensor,
+        live_mask_i32: torch.Tensor,
+        sim_accept_len: torch.Tensor,
+        target_hid: torch.Tensor,
+        lm_weights: list[torch.Tensor],
+        pref_state: list[torch.Tensor],
+        bs: int,
+        q: int,
+        block_verification: bool,
+        simulate_mode: int,
+    ) -> torch.Tensor:
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        mk = _INSTANCE[0]
+        cfg = mk.config_for(
+            bs=bs,
+            q=q,
+            sampled=True,
+            block_verification=block_verification,
+            simulate_mode=simulate_mode,
+            seed_only=False,
+            external_verify=True,
+        )
+        callable_ = mk.verify_callable_for(cfg)
+        with tpu_info_for_cpu_export():
+            outs = callable_(
+                rank_meta,
+                req_slots,
+                temperatures,
+                top_ks,
+                top_ps,
+                min_ps,
+                live_mask_i32,
+                sim_accept_len,
+                target_hid,
+                *lm_weights,
+                *pref_state,
+            )
+        return outs[0]
+
+    @dflash2_filtered_verify_op.register_fake
+    def _(
+        rank_meta,
+        req_slots,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        live_mask_i32,
+        sim_accept_len,
+        target_hid,
+        lm_weights,
+        pref_state,
+        bs,
+        q,
+        block_verification,
+        simulate_mode,
+    ) -> torch.Tensor:
+        del (
+            rank_meta,
+            temperatures,
+            top_ks,
+            top_ps,
+            min_ps,
+            live_mask_i32,
+            sim_accept_len,
+            target_hid,
+            lm_weights,
+            pref_state,
+            bs,
+            q,
+            block_verification,
+            simulate_mode,
+        )
+        return req_slots.new_empty((req_slots.shape[0], 2), dtype=torch.int32)
 
     @torch.library.custom_op(
         f"{_OP_NS}::dflash2_extend_kv_write", mutates_args=("kv",), device_types=["tpu"]
@@ -355,6 +444,86 @@ def _pad_token_tensors_op(
         torch.cat([thid_bf, thid_bf.new_zeros((pad, thid_bf.shape[1]))], dim=0),
         torch.cat([aux_bf, aux_bf.new_zeros((pad, aux_bf.shape[1]))], dim=0),
     )
+
+
+@compiled_op()
+def _pack_filtered_verify_inputs_op(
+    base_rank_meta: torch.Tensor,
+    rng_step: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    live_mask: torch.Tensor,
+    target_hidden: torch.Tensor,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
+    """Pack inputs for ``dflash2_filtered_verify`` on device."""
+    idx = torch.arange(8, dtype=torch.int32, device=base_rank_meta.device)
+    rank_meta = torch.where(
+        idx == 5, rng_step.to(torch.int32).reshape(1).expand(8), base_rank_meta
+    )
+    bs = req_pool_indices.shape[0]
+    return (
+        rank_meta,
+        req_pool_indices.to(torch.int32).reshape(bs),
+        temperatures.to(torch.float32).reshape(bs),
+        top_ks.to(torch.int32).reshape(bs),
+        top_ps.to(torch.float32).reshape(bs),
+        min_ps.to(torch.float32).reshape(bs),
+        live_mask.to(torch.int32).reshape(bs),
+        target_hidden.to(torch.bfloat16),
+    )
+
+
+@compiled_op()
+def _pack_external_step_inputs_op(
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    row_floors: torch.Tensor,
+    live_mask: torch.Tensor,
+    top_ks: torch.Tensor,
+    temperatures: torch.Tensor,
+    verified: torch.Tensor,
+    aux: torch.Tensor,
+    req_meta_rows: int,
+    kernel_rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Assemble ``req_meta`` with external ``(bonus, accept_len)`` and pad ``aux``."""
+    bs = req_pool_indices.shape[0]
+    temp_bits = temperatures.to(torch.float32).reshape(bs).view(torch.int32)
+    cols = torch.stack(
+        [
+            req_pool_indices.to(torch.int32).reshape(bs),
+            seq_lens.to(torch.int32).reshape(bs),
+            row_floors.to(torch.int32).reshape(bs),
+            live_mask.to(torch.int32).reshape(bs),
+            top_ks.to(torch.int32).reshape(bs),
+            temp_bits,
+            verified[:, 0].to(torch.int32).reshape(bs),
+            verified[:, 1].to(torch.int32).reshape(bs),
+        ],
+        dim=1,
+    )
+    if req_meta_rows > bs:
+        cols = torch.cat([cols, cols.new_zeros((req_meta_rows - bs, 8))], dim=0)
+    aux_bf = aux.to(torch.bfloat16)
+    t_cur = aux_bf.shape[0]
+    if t_cur < kernel_rows:
+        aux_bf = torch.cat(
+            [aux_bf, aux_bf.new_zeros((kernel_rows - t_cur, aux_bf.shape[1]))],
+            dim=0,
+        )
+    return cols, aux_bf
 
 
 @compiled_op()
@@ -618,10 +787,12 @@ class DFlash2Megakernel(nn.Module):
         self.floors = DraftKvRingFloors(self.max_reqs)
         self._zero_bs_i32: dict[int, torch.Tensor] = {}
         self._zero_bs_i64: dict[int, torch.Tensor] = {}
+        self._zero_bs_f32: dict[int, torch.Tensor] = {}
         self._one_bs_i32: dict[int, torch.Tensor] = {}
         self._one_bs_f32: dict[int, torch.Tensor] = {}
         self._sim_i32: dict[int, torch.Tensor] = {}
         self._step_callables: dict[DFlash2MKConfig, Any] = {}
+        self._verify_callables: dict[DFlash2MKConfig, Any] = {}
         self._extend_callables: dict[int, Any] = {}
         self._ingest_callables: dict[tuple[int, bool, int], Any] = {}
 
@@ -726,6 +897,7 @@ class DFlash2Megakernel(nn.Module):
         block_verification: bool | None = None,
         simulate_mode: int | None = None,
         seed_only: bool = False,
+        external_verify: bool = False,
     ) -> DFlash2MKConfig:
         """Build and validate a ``DFlash2MKConfig`` for one compiled program shape."""
         m = self.meta
@@ -770,6 +942,7 @@ class DFlash2Megakernel(nn.Module):
                 self.simulate_mode if simulate_mode is None else int(simulate_mode)
             ),
             seed_only=bool(seed_only),
+            external_verify=bool(external_verify),
         ).validate()
 
     def _weight_list(self) -> list[torch.Tensor]:
@@ -777,6 +950,11 @@ class DFlash2Megakernel(nn.Module):
 
     def _ext_weight_list(self) -> list[torch.Tensor]:
         return [getattr(self, f"w_{k}") for k in self._ext_w_keys]
+
+    def _lm_weight_list(self) -> list[torch.Tensor]:
+        if self.target_lm_dtype == "bf16":
+            return [self.w_lm_bf16]
+        return [self.w_lm_fp8, self.w_lm_fp8_s]
 
     def _state_list(self) -> list[torch.Tensor]:
         return [self.kv_k, self.kv_v, self.prefetched_ids, self.prefetched_q_logits]
@@ -815,6 +993,7 @@ class DFlash2Megakernel(nn.Module):
             f"dflash2_{'seed' if cfg.seed_only else 'step'}"
             f"_{cfg.weight_dtype}_{cfg.target_lm_dtype}"
             f"_{'s' if cfg.sampled else 'g'}{'_bv' if cfg.block_verification else ''}"
+            f"{'_ev' if cfg.external_verify else ''}"
             f"_sim{cfg.simulate_mode}_b{cfg.bs}_q{cfg.q}"
         )
         callable_ = _export_dflash2_program(
@@ -827,6 +1006,35 @@ class DFlash2Megakernel(nn.Module):
         )
         self._step_callables[cfg] = callable_
         logger.info("DFlash2 megakernel compiled: %s", tag)
+        return callable_
+
+    def verify_callable_for(self, cfg: DFlash2MKConfig):
+        """Return (compiling and caching on first call) the filtered-verify JAX callable."""
+        cached = self._verify_callables.get(cfg)
+        if cached is not None:
+            return cached
+        from sglang_tpu.megakernels.dflash2_megakernel.kernel import (
+            build_dflash2_filtered_verify_jax,
+        )
+
+        body = build_dflash2_filtered_verify_jax(cfg)
+        n_lm = 1 if cfg.bf16_tlm else 2
+        n_args = 9 + n_lm + 2
+        tag = (
+            f"dflash2_fverify_{cfg.target_lm_dtype}"
+            f"{'_bv' if cfg.block_verification else ''}"
+            f"_sim{cfg.simulate_mode}_b{cfg.bs}_q{cfg.q}"
+        )
+        callable_ = _export_dflash2_program(
+            body,
+            tp=cfg.tp,
+            n_args=n_args,
+            state0=n_args,
+            n_out=1,
+            tag=tag,
+        )
+        self._verify_callables[cfg] = callable_
+        logger.info("DFlash2 filtered verify compiled: %s", tag)
         return callable_
 
     def extend_callable_for(self, num_tokens: int):
@@ -899,6 +1107,13 @@ class DFlash2Megakernel(nn.Module):
             self._zero_bs_i64[bs] = t
         return t
 
+    def _zeros_f32(self, bs: int) -> torch.Tensor:
+        t = self._zero_bs_f32.get(bs)
+        if t is None:
+            t = torch.zeros((bs,), dtype=torch.float32, device=self.rank_meta.device)
+            self._zero_bs_f32[bs] = t
+        return t
+
     def _ones_i32(self, bs: int) -> torch.Tensor:
         t = self._one_bs_i32.get(bs)
         if t is None:
@@ -958,30 +1173,28 @@ class DFlash2Megakernel(nn.Module):
         temperatures: torch.Tensor | None,
         top_ks: torch.Tensor | None,
         rng_step: torch.Tensor,
+        top_ps: torch.Tensor | None = None,
+        min_ps: torch.Tensor | None = None,
+        external_verify: bool = False,
         sim_accept_len: int = 0,
     ) -> tuple[AcceptResult, torch.Tensor, torch.Tensor]:
         """Run ONE fused verify -> commit -> draft -> sample megakernel step.
 
-        Args:
-          target_hidden: Target decoder post-norm hidden ``[pbs * q, H]`` bf16.
-          aux_hidden: Target captured aux hidden ``[pbs * q, n_caps * H]`` bf16.
-          req_pool_indices: Device ``[pbs]`` request pool indices (0 for padding).
-          req_pool_indices_cpu: Host ``[>=live_bs]`` request pool indices (for ring floors).
-          live_bs: Number of live requests in the batch.
-          seq_lens: Device ``[pbs]`` pre-verify sequence lengths.
-          live_mask: Device ``[pbs]`` bool mask (False on padded rows).
-          q: Verify/draft block width (``gamma + 1``).
-          temperatures: Device ``[pbs]`` float32 or None when all greedy.
-          top_ks: Device ``[pbs]`` int32 or None when all greedy.
-          rng_step: Device ``[1]`` int64 step counter.
-          sim_accept_len: Forced commit length in ``[1, q]`` when simulating, else 0.
-
-        Returns:
-          Tuple ``(accept_result, next_rng_step, kv_fence_tail)``.
+        When ``external_verify=True`` (for batches with ``top_p < 1.0``, ``min_p > 0.0``,
+        or ``top_k > 64``), runs exact full-vocab sharded verification via
+        ``dflash2_filtered_verify`` and feeds ``(bonus, accept_len)`` into the
+        ring-consistent ``dflash2_step(..., external_verify=True)`` Stages 2–4 kernel.
         """
         bs = int(seq_lens.shape[0])
         sampled = temperatures is not None and top_ks is not None
-        cfg = self.config_for(bs=bs, q=q, sampled=sampled, seed_only=False)
+        use_ext = bool(external_verify) and sampled
+        cfg = self.config_for(
+            bs=bs,
+            q=q,
+            sampled=sampled,
+            seed_only=False,
+            external_verify=use_ext,
+        )
         row_floors = self._row_floors_dev(req_pool_indices_cpu, live_bs, bs)
         top_ks_in = top_ks if sampled else self._ones_i32(bs)
         temps_in = temperatures if sampled else self._ones_f32(bs)
@@ -989,36 +1202,104 @@ class DFlash2Megakernel(nn.Module):
             self._sim_tensor(sim_accept_len) if sim_accept_len > 0 else self.zero_i32_1
         )
 
-        rank_meta, req_meta = _pack_step_meta_op(
-            self.rank_meta,
-            rng_step,
-            req_pool_indices,
-            seq_lens,
-            row_floors,
-            live_mask,
-            top_ks_in,
-            temps_in,
-            self._zeros_i64(bs),
-            sim_t,
-            cfg.req_meta_rows,
-        )
-        thid_in, aux_in = _pad_token_tensors_op(
-            target_hidden, aux_hidden, cfg.kernel_rows
-        )
-        out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
-            rank_meta,
-            req_meta,
-            thid_in,
-            aux_in,
-            self._weight_list(),
-            self._state_list(),
-            bs,
-            q,
-            sampled,
-            cfg.block_verification,
-            cfg.simulate_mode,
-            False,
-        )
+        if use_ext:
+            top_ps_in = top_ps if top_ps is not None else self._ones_f32(bs)
+            min_ps_in = min_ps if min_ps is not None else self._zeros_f32(bs)
+            (
+                rank_meta,
+                req_slots_i32,
+                temps_f32,
+                top_ks_i32,
+                top_ps_f32,
+                min_ps_f32,
+                live_i32,
+                thid_bf,
+            ) = _pack_filtered_verify_inputs_op(
+                self.rank_meta,
+                rng_step,
+                req_pool_indices,
+                temps_in,
+                top_ks_in,
+                top_ps_in,
+                min_ps_in,
+                live_mask,
+                target_hidden,
+            )
+            verified = torch.ops.sglang_tpu_pallas.dflash2_filtered_verify(
+                rank_meta,
+                req_slots_i32,
+                temps_f32,
+                top_ks_i32,
+                top_ps_f32,
+                min_ps_f32,
+                live_i32,
+                sim_t,
+                thid_bf,
+                self._lm_weight_list(),
+                [self.prefetched_ids, self.prefetched_q_logits],
+                bs,
+                q,
+                cfg.block_verification,
+                cfg.simulate_mode,
+            )
+            req_meta, aux_in = _pack_external_step_inputs_op(
+                req_pool_indices,
+                seq_lens,
+                row_floors,
+                live_mask,
+                top_ks_in,
+                temps_in,
+                verified,
+                aux_hidden,
+                cfg.req_meta_rows,
+                cfg.kernel_rows,
+            )
+            out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
+                rank_meta,
+                req_meta,
+                self.dummy_thid,
+                aux_in,
+                self._weight_list(),
+                self._state_list(),
+                bs,
+                q,
+                True,
+                cfg.block_verification,
+                cfg.simulate_mode,
+                False,
+                True,
+            )
+        else:
+            rank_meta, req_meta = _pack_step_meta_op(
+                self.rank_meta,
+                rng_step,
+                req_pool_indices,
+                seq_lens,
+                row_floors,
+                live_mask,
+                top_ks_in,
+                temps_in,
+                self._zeros_i64(bs),
+                sim_t,
+                cfg.req_meta_rows,
+            )
+            thid_in, aux_in = _pad_token_tensors_op(
+                target_hidden, aux_hidden, cfg.kernel_rows
+            )
+            out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
+                rank_meta,
+                req_meta,
+                thid_in,
+                aux_in,
+                self._weight_list(),
+                self._state_list(),
+                bs,
+                q,
+                sampled,
+                cfg.block_verification,
+                cfg.simulate_mode,
+                False,
+            )
         return _unpack_step_result_op(
             out_step,
             seq_lens,
@@ -1228,6 +1509,9 @@ class DFlash2Megakernel(nn.Module):
                 )
                 temps_w = torch.ones((bs,), dtype=torch.float32, device=dev)
                 top_ks_w = torch.ones((bs,), dtype=torch.int32, device=dev)
+                top_ps_w = torch.ones((bs,), dtype=torch.float32, device=dev)
+                min_ps_w = torch.zeros((bs,), dtype=torch.float32, device=dev)
+                sim_w = 1 if self.simulate_mode != SIMULATE_OFF else 0
                 for sampled in (False, True):
                     temps = temps_w if sampled else None
                     top_ks = top_ks_w if sampled else None
@@ -1244,7 +1528,7 @@ class DFlash2Megakernel(nn.Module):
                         temperatures=temps,
                         top_ks=top_ks,
                         rng_step=rng_step,
-                        sim_accept_len=1 if self.simulate_mode != SIMULATE_OFF else 0,
+                        sim_accept_len=sim_w,
                     )
                     # Warm seed program (Stages 3-4)
                     self.seed(
@@ -1259,6 +1543,24 @@ class DFlash2Megakernel(nn.Module):
                         top_ks=top_ks,
                         rng_step=rng_step,
                     )
+                # Warm filtered-verify + external_verify step (Stages 2-4)
+                self.step(
+                    target_hidden=target_hid,
+                    aux_hidden=aux,
+                    req_pool_indices=req_w,
+                    req_pool_indices_cpu=zeros_cpu,
+                    live_bs=0,
+                    seq_lens=seq_w,
+                    live_mask=live_false,
+                    q=q,
+                    temperatures=temps_w,
+                    top_ks=top_ks_w,
+                    top_ps=top_ps_w,
+                    min_ps=min_ps_w,
+                    external_verify=True,
+                    rng_step=rng_step,
+                    sim_accept_len=sim_w,
+                )
 
             for tokens in token_buckets:
                 aux_t = torch.zeros(

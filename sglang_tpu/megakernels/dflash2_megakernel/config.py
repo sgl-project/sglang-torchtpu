@@ -158,6 +158,7 @@ class DFlash2MKConfig:
     block_verification: bool = False
     simulate_mode: int = SIMULATE_OFF
     seed_only: bool = False
+    external_verify: bool = False
 
     @property
     def gamma(self) -> int:
@@ -320,6 +321,8 @@ class DFlash2MKConfig:
             )
         if self.embed_norm_eps < 0.0:
             raise ValueError(f"embed_norm_eps must be >= 0, got {self.embed_norm_eps}")
+        if self.seed_only and self.external_verify:
+            raise ValueError("seed_only and external_verify cannot both be True")
         if self.max_reqs < 2:
             raise ValueError(
                 f"max_reqs must be >= 2 (row 0 is reserved), got {self.max_reqs}"
@@ -360,7 +363,8 @@ def scratch_vmem_bytes(cfg: DFlash2MKConfig) -> int:
     total += TPU_SUBLANES * cfg.hidden * 2  # mask_emb_v bf16 (128 KiB)
     # Per-group activation & embedding staging
     if not cfg.seed_only:
-        total += r_chunk * cfg.hidden * 2  # thid_v bf16
+        if not cfg.external_verify:
+            total += r_chunk * cfg.hidden * 2  # thid_v bf16
         total += 2 * r_chunk * cfg.hidden * 2  # aux_v double-buffered bf16
         total += 16 * cfg.head_dim * 4  # rope_w_v f32
     total += (
