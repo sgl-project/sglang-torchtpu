@@ -7,7 +7,9 @@ import jax.numpy as jnp
 from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
 
 
-def _route_table(ids_list, n_live, K, Ep, NB, pair_key, n_keys, split=0):
+def _route_table(
+    ids_list, n_live, K, Ep, NB, pair_key, n_keys, split=0, on_early_uniq=None
+):
     """vec_route table ``[route_rows, LANE]`` int32 from per-slot expert ids ``K x [R, 1]``.
 
     Distinct experts are ordered by (the smallest ``pair_key`` [P, 1] of their
@@ -105,6 +107,11 @@ def _route_table(ids_list, n_live, K, Ep, NB, pair_key, n_keys, split=0):
         u_lane = jax.lax.broadcasted_iota(jnp.int32, (P, LANE), 1)
         m = (rep_c > 0) & (pos_c == u_lane)
         r0 = jnp.sum(jnp.where(m, e_c, 0.0), axis=0, keepdims=True).astype(jnp.int32)
+        n_u = jnp.sum(jnp.where(rep_c > 0, 1, 0), axis=0, keepdims=True)
+        if on_early_uniq is not None:
+            # Fire early expert prologue DMAs once sorted unique IDs and n_u are ready,
+            # overlapping them with r1..r3, blk_end/blk_mid, wk_s, pool_ag, and ex_setup.
+            on_early_uniq(r0, jnp.broadcast_to(n_u, (1, LANE)))
         r1 = jnp.sum(jnp.where(m, cnt_c, 0.0), axis=0, keepdims=True).astype(jnp.int32)
         r2 = jnp.sum(jnp.where(m, off_c, 0.0), axis=0, keepdims=True).astype(jnp.int32)
         r3 = jnp.sum(
@@ -114,7 +121,6 @@ def _route_table(ids_list, n_live, K, Ep, NB, pair_key, n_keys, split=0):
             axis=0,
             keepdims=True,
         )
-        n_u = jnp.sum(jnp.where(rep_c > 0, 1, 0), axis=0, keepdims=True)
         b_lane = u_lane.astype(f32)
         blk_end = jnp.sum(
             jnp.where((rep_c > 0) & (key_c <= mult * b_lane + mult - 1), 1, 0),

@@ -238,27 +238,35 @@ def moe(
                 / (jnp.sum(wsel, axis=1, keepdims=True) + c.router_eps)
                 * c.route_scale
             )  # [R, K]
-    with _scope("unique_experts"):
-        if c.vec_route and not c.row_tile:
-            finish_route = unique_experts_start(ids_list)
-        else:
-            finish_route = None
-            n_u = unique_experts(ids_list, l)
+    early_prol = bool(
+        c.vec_route and not c.row_tile and R >= 8 and R * K <= LANE and k.NBR == 1
+    )
+    n_u_box = [None]
 
-    # Overlap wk_s broadcast and ysend zeroing behind the route_v -> route_s SMEM DMA
-    # and pool_ag ICI flight instead of placing them on the critical path later.
-    wk = jnp.concatenate(
-        [wsel[:, k_ : k_ + 1][:, :, None] for k_ in range(K)], axis=1
-    )  # [R, K, 1]
-    S["wk_s"][...] = jnp.broadcast_to(wk, (R, K, LANE))
+    def _emit_wk_and_zero():
+        # Overlap wk_s broadcast and ysend zeroing behind the route_v -> route_s SMEM DMA
+        # and pool_ag ICI flight instead of placing them on the critical path later.
+        wk = jnp.concatenate(
+            [wsel[:, k_ : k_ + 1][:, :, None] for k_ in range(K)], axis=1
+        )  # [R, K, 1]
+        S["wk_s"][...] = jnp.broadcast_to(wk, (R, K, LANE))
 
-    @pl.when(n_live < R)
-    def _zero_ysend():
-        S["ysend"][...] = jnp.zeros((R, K, yw), jnp.uint32)
+        @pl.when(n_live < R)
+        def _zero_ysend():
+            S["ysend"][...] = jnp.zeros((R, K, yw), jnp.uint32)
 
-    if finish_route is not None:
+    finish_route = None
+    if not early_prol:
         with _scope("unique_experts"):
-            n_u = finish_route()
+            if c.vec_route and not c.row_tile:
+                finish_route = unique_experts_start(ids_list)
+            else:
+                n_u_box[0] = unique_experts(ids_list, l)
+        _emit_wk_and_zero()
+        if finish_route is not None:
+            with _scope("unique_experts"):
+                n_u_box[0] = finish_route()
+            finish_route = None
 
     def kind_fns(kind):
         """(issue the first expert DMAs, run the expert loop) for one expert kind."""
@@ -397,16 +405,17 @@ def moe(
             nxt_sl = sl + step
             return jnp.where(nxt_sl >= nslot, nxt_sl - nslot, nxt_sl)
 
-        def issue_experts(lo, hi, slot0=None):
+        def issue_experts(lo, hi, slot0=None, uniq_fn=None):
             """Distinct experts [lo, hi) in one walk; the leaf is a small loop (code size:
 
             one set of descriptors per leaf).
             """
             s0 = _slot_mod(lo) if slot0 is None else slot0
+            get_u = (lambda t: rget("uniq", t)) if uniq_fn is None else uniq_fn
 
             def leaf(refs, off):
                 def one(t, sl):
-                    expert_dmas(refs, t, sl, off=off)
+                    expert_dmas(refs, t, sl, e=get_u(t), off=off)
                     return _slot_inc(sl, 1)
 
                 jax.lax.fori_loop(lo, hi, one, s0)
@@ -431,18 +440,19 @@ def moe(
         # ex_pair: the few-row (or unsplit) loop keeps one compact bucket, so pair arms add
         # little code
         use_pair = c.ex_pair and kind == "fp4" and c.compact_rows > 0
-        # Uniform wait-then-issue for paired QBLOCK FP4 experts: waiting on the current
-        # slot(s) first and issuing unrolled 2-expert / 1-expert refills keeps the active
-        # [k, min(k + pdepth, n_u)) DMA window valid at both even and odd indices without
-        # inner 2-step fori_loops or odd-head peeling.
+        # Full-ring wait-then-end-refill for paired QBLOCK FP4 experts: prefilling all
+        # nslot slots (6 FP4 experts = 19.2 MiB in flight vs 4 = 12.8 MiB) and issuing
+        # replacements right after W2 eliminates the top-of-loop DMA-vs-W13 alias bubble
+        # while overlapping DMA issue with W2's tail and _pack_y_tiles + scatter.
         use_uniform_issue = bool(one_sem and use_pair and pairs)
-        pdepth = nslot - 2 if (use_uniform_issue or pairs) else depth
+        pdepth = nslot if use_uniform_issue else (nslot - 2 if pairs else depth)
         if use_pair and c.split_rows and c.split_rows not in compact_buckets(c):
             raise ValueError(
                 f"ex_pair: split_rows {c.split_rows} is not a compact bucket"
             )
 
         def issue_one_direct(t, sl):
+            n_u = n_u_box[0]
             e = rget("uniq", jnp.minimum(t, jnp.maximum(n_u - 1, 0)))
 
             def _leaf1(refs, off):
@@ -452,6 +462,7 @@ def moe(
             for_layer_flat(t < n_u, _leaf1)
 
         def issue_two_direct(t0, sl0, sl1):
+            n_u = n_u_box[0]
             n_clamp = jnp.maximum(n_u - 1, 0)
             e0 = rget("uniq", jnp.minimum(t0, n_clamp))
             e1 = rget("uniq", jnp.minimum(t0 + 1, n_clamp))
@@ -467,13 +478,13 @@ def moe(
             for_layer_flat(t0 < n_u, _leaf0)
             for_layer_flat((t0 + 1) < n_u, _leaf1)
 
-        def do_prologue():
+        def do_prologue(uniq_fn=None):
+            n_u = n_u_box[0]
+            get_u = (lambda t: rget("uniq", t)) if uniq_fn is None else uniq_fn
             if use_uniform_issue:
 
                 def _issue_prologue():
-                    es_p = [
-                        rget("uniq", jnp.minimum(t, n_u - 1)) for t in range(pdepth)
-                    ]
+                    es_p = [get_u(jnp.minimum(t, n_u - 1)) for t in range(pdepth)]
 
                     def _p_unrolled(refs, off):
                         for t in range(pdepth):
@@ -487,7 +498,9 @@ def moe(
 
                 pl.when(n_u > 0)(_issue_prologue)
                 return
-            issue_experts(0, jnp.minimum(pdepth, n_u), slot0=jnp.int32(0))
+            issue_experts(
+                0, jnp.minimum(pdepth, n_u), slot0=jnp.int32(0), uniq_fn=get_u
+            )
 
         # only the split expert loop has one group per owner block
         group_end_send = bool(
@@ -495,11 +508,11 @@ def moe(
         )
 
         def ebody(i, carry, part=None, slot=None):
+            n_u = n_u_box[0]
             sl = _slot_mod(i) if slot is None else slot
             if use_uniform_issue:
                 with _scope("ex_wait"):
                     wait_expert(sl, (0, 1, 2, 3))
-                issue_one_direct(i + pdepth, _slot_inc(sl, pdepth))
             else:
                 if pairs:
                     s_iss = _slot_inc(sl, pdepth)
@@ -1084,6 +1097,8 @@ def moe(
                     )
             else:
                 full_expert()
+            if use_uniform_issue:
+                issue_one_direct(i + nslot, sl)
             return y_progress(i, 1, carry)
 
         def y_progress(i, n_new, carry):
@@ -1118,8 +1133,9 @@ def moe(
             return c.split_rows if part == "few" else compact_buckets(c)[-1]
 
         def pair_body(i, carry, part, slot=None):
-            """Experts i and i + 1 in one arm; paired DMA issue (experts i + pdepth and
-            i + pdepth + 1) overwrites neither slot."""
+            """Experts i and i + 1 in one arm; paired DMA refill runs after B.w2 once
+            both slots are dead."""
+            n_u = n_u_box[0]
             sl0 = _slot_mod(i) if slot is None else slot
             sl1 = _slot_inc(sl0, 1)
             s_iss = _slot_inc(sl0, pdepth)
@@ -1127,7 +1143,6 @@ def moe(
                 with _scope("ex_wait"):
                     wait_expert(sl0)
                     wait_expert(sl1)
-                issue_two_direct(i + pdepth, s_iss, _slot_inc(sl0, pdepth + 1))
             else:
                 pl.when(i + pdepth < n_u)(
                     lambda: issue_experts(
@@ -1165,6 +1180,8 @@ def moe(
                             yp = _pack_y(y, c)
                             for r_i, (row_, k_) in enumerate(rk):
                                 S["ysend"].at[row_][pl.ds(k_, 1), :] = yp[r_i : r_i + 1]
+                        if use_uniform_issue:
+                            issue_two_direct(i + nslot, sl0, sl1)
                         return
                     rks = []
                     hs_pair = []
@@ -1197,6 +1214,8 @@ def moe(
                             c.qblock,
                             compute_amax=bool(c.y_quant),
                         )
+                        if j == 1 and use_uniform_issue:
+                            issue_two_direct(i + nslot, sl0, sl1)
                         yp = _pack_y_tiles(y_tiles, amax_j, c)
                         for r_i, (row_, k_) in enumerate(rks[j]):
                             S["ysend"].at[row_][pl.ds(k_, 1), :] = yp[r_i : r_i + 1]
@@ -1296,6 +1315,7 @@ def moe(
             )[1]
 
         def do_loop():
+            n_u = n_u_box[0]
             with _scope("experts"):
                 if c.split_rows and kind == "fp4":
 
@@ -1329,18 +1349,44 @@ def moe(
         if kind is None
         else [kind]
     )
-    fns = {k: kind_fns(k) for k in kinds_here}
+    fns = {k_: kind_fns(k_) for k_ in kinds_here}
 
-    def by_kind(j):
+    def by_kind(j, *args):
         if len(kinds_here) == 1:
-            fns[kinds_here[0]][j]()
+            fns[kinds_here[0]][j](*args)
             return
         is_fp8 = False
         for x in kind_layers["fp8"]:
             is_fp8 = jnp.logical_or(is_fp8, l == x)
-        jax.lax.cond(is_fp8, fns["fp8"][j], fns["fp4"][j])
+        jax.lax.cond(
+            is_fp8,
+            lambda: fns["fp8"][j](*args),
+            lambda: fns["fp4"][j](*args),
+        )
 
-    by_kind(0)
+    if early_prol:
+
+        def _on_early_uniq(r0, nu_row):
+            # Copy r0 (sorted unique IDs) and n_u to SMEM overlapped with wk_s/ysend
+            # prep, then fire the expert prologue before r1..r3, blk_*, and pool_ag.
+            S["route_v"][pl.ds(0, 8)] = jnp.concatenate(
+                [r0, nu_row, jnp.zeros((6, LANE), jnp.int32)], axis=0
+            )
+            cp_early = pltpu.make_async_copy(
+                S["route_v"].at[pl.ds(0, 8)],
+                S["ids_s"].at[pl.ds(0, 8)],
+                S["ids_sem"].at[0],
+            )
+            cp_early.start()
+            _emit_wk_and_zero()
+            cp_early.wait()
+            n_u_box[0] = S["ids_s"][1, 0]
+            by_kind(0, lambda t: S["ids_s"][0, t])
+
+        with _scope("unique_experts"):
+            finish_route = unique_experts_start(ids_list, on_early_uniq=_on_early_uniq)
+    else:
+        by_kind(0)
 
     pool_split_u = bool(coll.pair_ag >= 1 and c.tp == 8)
     with _scope("pool_ag"):
@@ -1450,6 +1496,9 @@ def moe(
     if o_finish is not None:
         # Drain deferred o_ag sends out of pad_o_ag (aliased in pad_y) before y_rs.
         o_finish()
+    if finish_route is not None:
+        with _scope("unique_experts"):
+            finish_route()
     by_kind(1)
     y_wait_send = lambda: None
     u_wait_send = lambda: None

@@ -86,11 +86,19 @@ from sglang_tpu.megakernels.muse_megakernel.common.trace import (
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 
-def expert_io_tiled(k: KernelCtx, l, kind, n_u):
+def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None):
     """Expert slab ring of layer l for the row-tiled expert loop (the base program's
 
-    kind_fns DMAs, stacked groups included): starts the first depth experts'
+    kind_fns DMAs, stacked groups included): starts the first pdepth experts'
     DMAs.
+
+    Args:
+        k: Kernel build context holding VMEM ring refs and DMA semaphores.
+        l: Static layer index (int) or traced layer index.
+        kind: Expert precision group key (``"fp4"`` or ``"fp8"``).
+        n_u: Traced number of distinct active experts in this layer.
+        uniq_early: Optional callback ``t -> expert_id`` reading early SMEM
+            ``S["ids_s"]`` during ``route_tiled`` before ``route_s`` lands.
     """
     He = k.He
     Il = k.Il
@@ -196,12 +204,13 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u):
             return jnp.bitwise_and(x, nslot - 1)
         return x % nslot
 
-    def issue_experts(lo, hi, slot0=None):
+    def issue_experts(lo, hi, slot0=None, uniq_fn=None):
         s0 = _slot_mod(lo) if slot0 is None else slot0
+        get_u = (lambda t: rget("uniq", t)) if uniq_fn is None else uniq_fn
 
         def leaf(refs, off):
             def one(t, sl):
-                e = rget("uniq", t)
+                e = get_u(t)
                 for j in range(4):
                     slab_copy(refs, off, e, sl, j).start()
                 return jnp.where(sl + 1 == nslot, jnp.int32(0), sl + 1)
@@ -218,16 +227,18 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u):
         and c.tiled_vmem_y >= 1
         and pairs
     )
-    # Uniform wait-then-issue for paired QBLOCK FP4 experts: waiting on the current slot(s)
-    # first and then issuing 2 experts in pair_body / 1 expert in ebody preserves the active
-    # [k, min(k + pdepth, n_u)) DMA window at both even and odd indices without dynamic
-    # 2-step fori_loops, odd-head peeling, or post-arm ex_pair_odd patchup walks.
+    # Full-ring wait-then-end-refill for paired QBLOCK FP4 experts: prefilling all
+    # nslot slots (6 FP4 experts = 19.2 MiB in flight vs 4 = 12.8 MiB) and issuing
+    # the replacement expert(s) into the just-consumed slot(s) right after W2 (before
+    # _pack_y_tiles + ysend scatter) eliminates the ~140-cycle top-of-loop DMA-vs-W13
+    # alias bubble in pair_body and 75-98-cycle bubble in ebody while overlapping
+    # predicated DMA issue with W2's tail and output packing inside one basic block.
     use_uniform_issue = bool(one_sem and use_pair_cfg)
     # Single-pair-bucket tiled plans (split_rows8 == 0) have ample instruction-cache headroom
     # to predicate all stacked layer groups flat without basic-block branches; dual-pair-bucket
     # plans (split_rows8 > 0) keep the compact compare tree.
     flat_layer = bool(use_uniform_issue and not split_rows8(c))
-    pdepth = nslot - 2 if (use_uniform_issue or pairs) else depth
+    pdepth = nslot if use_uniform_issue else (nslot - 2 if pairs else depth)
     for_layer_flat = functools.partial(
         for_layer_experts_flat, l, kind, layer_ex, kind_layers, group_lo
     )
@@ -339,10 +350,11 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u):
         for j in j_parts:
             slab_copy(trefs, toff, 0, slot, j).wait()
 
+    uniq_p = (lambda t: rget("uniq", t)) if uniq_early is None else uniq_early
     if use_uniform_issue:
 
         def _issue_prologue():
-            es_p = [rget("uniq", jnp.minimum(t, n_u - 1)) for t in range(pdepth)]
+            es_p = [uniq_p(jnp.minimum(t, n_u - 1)) for t in range(pdepth)]
 
             def _prologue_unrolled(refs, off):
                 for t in range(pdepth):
@@ -356,7 +368,7 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u):
 
         pl.when(n_u > 0)(_issue_prologue)
     else:
-        issue_experts(0, jnp.minimum(pdepth, n_u), slot0=jnp.int32(0))
+        issue_experts(0, jnp.minimum(pdepth, n_u), slot0=jnp.int32(0), uniq_fn=uniq_p)
     return (
         nslot,
         W13,
@@ -789,8 +801,39 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             topk_rows(pl.ds(0, R))
         else:
             for_tiles(lambda rows, t: topk_rows(rows))
-    with _scope("unique_experts"):
-        n_u = unique_experts(None, l)
+    early_prol = bool(c.vec_route and vpads)
+    cp_route_async = None
+    if early_prol:
+        # Start the expert prologue inside route_tiled right after sorted uniq IDs
+        # land in SMEM (before route_perm) so the 6-expert (19.2 MiB) FP4 cold-start
+        # HBM transfer overlaps with route_perm, route_dma, pool_ag, and ex_setup.
+        n_u_box = [None]
+        io_box = [None]
+
+        def _on_uniq_ready(cp_early, nu_row):
+            cp_early.wait()
+            n_u_box[0] = S["ids_s"][nu_row, 0]
+            io_box[0] = expert_io_tiled(
+                l, kind, n_u_box[0], uniq_early=lambda t: S["ids_s"][0, t]
+            )
+
+        with _scope("unique_experts"):
+            cp_route_async = k.route_tiled(
+                on_uniq_ready=_on_uniq_ready,
+                async_dma=True,
+            )
+        if io_box[0] is not None:
+            n_u = n_u_box[0]
+            io_tuple = io_box[0]
+        else:
+            cp_route_async.wait()
+            cp_route_async = None
+            n_u = S["route_s"][4 * NBR, 0]
+            io_tuple = expert_io_tiled(l, kind, n_u)
+    else:
+        with _scope("unique_experts"):
+            n_u = unique_experts(None, l)
+        io_tuple = expert_io_tiled(l, kind, n_u)
     (
         nslot,
         W13,
@@ -806,7 +849,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         use_uniform_issue,
         issue_one_direct,
         issue_two_direct,
-    ) = expert_io_tiled(l, kind, n_u)
+    ) = io_tuple
     unstrided_s = tp_unstrided_scales(c)
     pre_w = smr[SMALL["pre_expert_w"] : SMALL["pre_expert_w"] + 1, :He]
     prequant_x = bool(c.ex_lhs_fp8 >= 1 and (kind != "fp4"))
@@ -962,6 +1005,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         S["ysend"][pl.ds(t * RT, RT)] = z_rt
                 else:
                     S["ysend"][...] = jnp.zeros((R, K, yw), jnp.uint32)
+
+    if cp_route_async is not None:
+        with _scope("route_dma"):
+            cp_route_async.wait()
 
     # QBLOCK fp4: remote-self-copy in vy=0 yemit; divmod_nn applies to ALL vec_route layers (fp4 + fp8)
     q_idx = bool(c.qblock and kind == "fp4" and c.vec_route)
@@ -1181,7 +1228,15 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         return S2[slot, 0:1, :].astype(f32)
 
     def run_ffn_and_store(
-        nrows, pair_fn, slot, e, blockdiag, first, n_valid, wait_w2=True
+        nrows,
+        pair_fn,
+        slot,
+        e,
+        blockdiag,
+        first,
+        n_valid,
+        wait_w2=True,
+        on_weights_done=None,
     ):
         if c.qblock and kind == "fp4":
             # w2 waited for up front: a mid-arm DMA wait is a scheduling barrier
@@ -1324,10 +1379,14 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         )
 
                 if stream_gather:
+                    if on_weights_done is not None:
+                        on_weights_done()
                     for s0 in range(0, nrows, 16):
                         am16 = amax[s0 : s0 + 16] if amax is not None else None
                         pack_scatter_strip16(s0, am16)
                 else:
+                    if on_weights_done is not None:
+                        on_weights_done()
                     if amax is not None:
                         amax_ref[...] = amax
 
@@ -1385,6 +1444,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     Il,
                     c.qblock,
                 )
+            if on_weights_done is not None:
+                on_weights_done()
             # full arms quantize bf16 y, as their VMEM-staged path did
             yp = _pack_y(y if blockdiag else y.astype(bf16), c)
             if vy >= 1:
@@ -1712,10 +1773,12 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
     def ebody(i, carry, part=None, slot=None):
         sl = _slot_mod(i) if slot is None else slot
+        e_on_done = None
         if use_uniform_issue:
             with _scope("ex_wait"):
                 wait_expert(sl, (0, 1, 2, 3))
-            issue_one_direct(i + pdepth, _slot_inc(sl, pdepth))
+            # Refill sl with expert i + nslot once W2 finishes reading sl.
+            e_on_done = lambda: issue_one_direct(i + nslot, sl)
         else:
             start_expert(i, slot=sl)
             with _scope("ex_wait"):
@@ -1734,6 +1797,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     True,
                     off,
                     cnt,
+                    on_weights_done=e_on_done,
                 )
 
         def full_one(nrows):
@@ -1746,6 +1810,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     False,
                     off,
                     cnt,
+                    on_weights_done=e_on_done,
                 )
 
         def full():
@@ -1769,6 +1834,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             def run_chunks():
                 with _scope("ex_fch"):
                     jax.lax.fori_loop(0, (cnt + CH - 1) // CH, chunk, 0)
+                    if e_on_done is not None:
+                        e_on_done()
 
             def bd_chunk_step(ch, carry_):
                 run_ffn_and_store(
@@ -1785,6 +1852,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
             def run_bd_chunks():
                 jax.lax.fori_loop(0, (cnt + 7) // 8, bd_chunk_step, 0)
+                if e_on_done is not None:
+                    e_on_done()
 
             with _scope("ex_full"):
                 # qblock: streamed-Y plans bucket busy experts too (a pass
@@ -1893,14 +1962,18 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             with _scope("ex_wait"):
                 wait_expert(sl0)
                 wait_expert(sl1)
-            issue_two_direct(
-                i + pdepth, _slot_inc(sl0, pdepth), _slot_inc(sl0, pdepth + 1)
-            )
         else:
             start_expert(i, slot=sl0)
             with _scope("ex_wait"):
                 wait_expert(sl0)
                 wait_expert(sl1)
+
+        def _issue_pair_end():
+            if use_uniform_issue:
+                # Both sl0 and sl1 are dead after B.w2; refill them in place so DMA
+                # issue overlaps B.w2's tail and _pack_y_tiles + scatter.
+                issue_two_direct(i + nslot, sl0, sl1)
+
         offs = [rget("ex_off", i + j) for j in range(2)]
         cnts = [rget("ex_cnt", i + j) for j in range(2)]
         slots = (sl0, sl1)
@@ -2091,6 +2164,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                             if amax_j is None
                                             else jnp.maximum(amax_j, a_c)
                                         )
+                            if j == 1:
+                                _issue_pair_end()
                             yp_j = _pack_y_staged(
                                 pack_refs_p[j],
                                 0 if lhs_3d else r0_j,
@@ -2120,6 +2195,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             cnts[j],
                             wait_w2=False,
                         )
+                    _issue_pair_end()
                     return
                 # Interleaved A.w13 -> B.w13 -> A.w2+pack -> B.w2+pack:
                 # for nrows <= 8 and Il == 512, stream K-outer 512-col gate/up dots
@@ -2203,6 +2279,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         c.qblock,
                         compute_amax=bool(c.y_quant),
                     )
+                    if j == 1:
+                        _issue_pair_end()
                     yp_j = _pack_y_tiles(y_tiles, amax_j, c)
                     off_j, cnt_j = offs[j], cnts[j]
                     for r_i in range(nrows):
