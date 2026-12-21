@@ -14,8 +14,9 @@ and read only the pushed pages; a prefix any rank lost declines the push.
 from __future__ import annotations
 
 import logging
+import time
 from array import array
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import msgspec
 import torch
@@ -44,10 +45,13 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
 
 logger = logging.getLogger(__name__)
 
-# Arbitrary: decode iterations between agreement rounds; a push not every
-# rank received in 8 rounds is dropped.
+# Arbitrary: decode iterations between agreement rounds. An unagreed push is
+# dropped only once it has waited past both ``_MAX_UNAGREED_ROUNDS`` rounds and
+# ``_MAX_UNAGREED_S`` seconds: a PP prefill delivers its stages staggered across
+# pipeline wave latencies (0.5-5s), which outlasts 8 idle decode rounds (~0.1s).
 _CADENCE = 16
 _MAX_UNAGREED_ROUNDS = 8
+_MAX_UNAGREED_S = 15.0
 
 
 class _DramLanding(msgspec.Struct):
@@ -69,7 +73,13 @@ class _DramLanding(msgspec.Struct):
 class DecodeDramVictimReceiver:
     """Lands the sessions prefills push into this decode's host pool."""
 
-    def __init__(self, ctx: DramOffloadWorkerContext) -> None:
+    def __init__(
+        self,
+        ctx: DramOffloadWorkerContext,
+        *,
+        unagreed_timeout_s: float = _MAX_UNAGREED_S,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._channel = ctx.channel
         self._cache = ctx.cache
         self._page_size = ctx.page_size
@@ -77,10 +87,12 @@ class DecodeDramVictimReceiver:
         self._swa_host_pool = ctx.swa_host_pool
         self._window_tokens = ctx.window_tokens
         self._lockstep = ctx.lockstep
+        self._unagreed_timeout_s = float(unagreed_timeout_s)
+        self._monotonic = monotonic
         self._iterations = 0
         self._rounds = 0
-        # Round a received push was first seen in, by (prefill, seq).
-        self._first_seen: Dict[Tuple[str, int], int] = {}
+        # (round, monotonic_s) a received push was first seen at, by (prefill, seq).
+        self._first_seen: Dict[Tuple[str, int], Tuple[int, float]] = {}
         self._landings: Dict[Tuple[str, int], _DramLanding] = {}
         self.stats = dict.fromkeys(
             (
@@ -129,8 +141,10 @@ class DecodeDramVictimReceiver:
         # activity vote first.
         if not self._lockstep.max(int(bool(received))):
             return
+        now = self._monotonic()
         for key in received:
-            if self._first_seen.setdefault(key, self._rounds) == self._rounds:
+            if key not in self._first_seen:
+                self._first_seen[key] = (self._rounds, now)
                 self.stats["received"] += 1
         manifests = {
             (
@@ -160,11 +174,21 @@ class DecodeDramVictimReceiver:
                 self._ack_prefill(
                     push, stored=False, prefix_missing=outcome == "prefix_missing"
                 )
-        for key, first in list(self._first_seen.items()):
-            if self._rounds - first > _MAX_UNAGREED_ROUNDS:
+        for key, (first_round, first_at) in list(self._first_seen.items()):
+            if (
+                self._rounds - first_round > _MAX_UNAGREED_ROUNDS
+                and now - first_at >= self._unagreed_timeout_s
+            ):
                 self._first_seen.pop(key)
                 if self._channel.take_push(key) is not None:
                     self.stats["dropped"] += 1
+                    logger.warning(
+                        "[dram-offload] landing dropped unagreed push %s after "
+                        "%d rounds (%.1fs)",
+                        key,
+                        self._rounds - first_round,
+                        now - first_at,
+                    )
 
     def _ack_prefill(
         self, push: Any, *, stored: bool, prefix_missing: bool = False

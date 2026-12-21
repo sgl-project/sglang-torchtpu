@@ -1389,6 +1389,85 @@ class TestDraftSwaOffloadRoundTrip(CustomTestCase):
             ch.restore_host_metadata.call_args_list[2].kwargs.get("draft_swa")
         )
 
+    @parameterized.expand(
+        [
+            ("arrives_after_20_fast_rounds_within_timeout", 20, 2.0, True),
+            ("missing_rank_drops_after_timeout", 20, 20.0, False),
+        ]
+    )
+    def test_decode_receiver_tolerates_pp_wave_skew_until_wall_timeout(
+        self, _name, fast_rounds, elapsed_s, peer_arrives
+    ):
+        """PP prefill stages deliver VICTIM_PUSH staggered across pipeline wave
+        latencies (0.5-5s), outlasting _MAX_UNAGREED_ROUNDS fast decode ticks.
+        Decode must keep the push until the wall-clock timeout elapses."""
+        from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_victim_receiver import (
+            _CADENCE,
+            DecodeDramVictimReceiver,
+        )
+        from sglang_tpu.disaggregation.raiden.serde import VictimPush
+
+        cache, _alloc = hybrid_cache(window=HYBRID_PAGE * 2)
+        full_pool = cache.cache_controller.host
+        swa_pool = radix_host_ops.swa_host_pool(cache)
+        now = [100.0]
+        push = VictimPush(
+            prefill="ns-pp",
+            seq=1,
+            ack_endpoint="tcp://10.0.0.1:8000",
+            tokens=list(range(HYBRID_PAGE * 2)),
+            blocks=[0, 1],
+            uuid=99,
+            address="10.0.0.1:7001",
+            swa_blocks=[0, 1],
+            swa_address="10.0.0.1:7002",
+        )
+        pushes = {("ns-pp", 1): push}
+        ch = MagicMock()
+        ch.has_draft_swa = False
+        ch.received_pushes.side_effect = lambda: dict(pushes)
+        ch.take_push.side_effect = lambda k: pushes.pop(k, None)
+        ch.start_host_read.return_value = True
+        ch.poll_host_reads.return_value = None
+
+        common_ready = [False]
+
+        class _StaggeredLockstep(RankLockstep):
+            def common_to_all_ranks(self, keys):
+                return list(keys) if common_ready[0] else []
+
+        ctx = DramOffloadWorkerContext(
+            cache=cache,
+            host_pool=full_pool,
+            swa_host_pool=swa_pool,
+            window_tokens=HYBRID_PAGE * 2,
+            page_size=HYBRID_PAGE,
+            channel=ch,
+            lockstep=_StaggeredLockstep(None),
+        )
+        receiver = DecodeDramVictimReceiver(
+            ctx, unagreed_timeout_s=15.0, monotonic=lambda: now[0]
+        )
+        # Advance many fast decode rounds (> _MAX_UNAGREED_ROUNDS) within 1s.
+        dt = elapsed_s / fast_rounds
+        for _ in range(fast_rounds):
+            now[0] += dt
+            for _ in range(_CADENCE):
+                receiver.advance()
+
+        if peer_arrives:
+            # Push was NOT dropped prematurely; once PP7 arrives, it is granted.
+            self.assertEqual(receiver.stats["dropped"], 0)
+            common_ready[0] = True
+            for _ in range(_CADENCE):
+                receiver.advance()
+            self.assertEqual(receiver.stats["granted"], 1)
+            self.assertEqual(receiver.stats["dropped"], 0)
+        else:
+            # Missing peer past both round count and wall timeout drops cleanly.
+            self.assertEqual(receiver.stats["dropped"], 1)
+            self.assertEqual(receiver.stats["granted"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
