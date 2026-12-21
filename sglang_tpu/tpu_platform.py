@@ -2728,6 +2728,43 @@ class TpuSRTPlatform(SRTPlatform):
             return TpuXprofProfiler(context)
         return super().get_vendor_profiler(activity, context)
 
+    def supports_async_weight_loading(self) -> bool:
+        # Threaded host->device parameter copies race torch_tpu's enqueue path.
+        return False
+
+    def after_module_weights_processed(self, module: torch.nn.Module) -> None:
+        # torch_tpu frees lazily, so each module's post-processing transients
+        # (e.g. prepare_tpu_fp8_moe_weights' float32 dequant) would pile up and OOM.
+        self.synchronize()
+
+    def after_model_weights_processed(
+        self, model: torch.nn.Module, target_device: torch.device
+    ) -> None:
+        if target_device.type != "tpu":
+            return
+        from sglang_tpu.moe.pallas.fused_moe_decode.fused_moe_decode_op import (
+            prepare_model_for_fused_moe_decode,
+        )
+
+        prepare_model_for_fused_moe_decode(model)
+
+    def get_local_expert_reader_factory(self, model: torch.nn.Module):
+        from sglang_tpu.ep_local_expert_reader import (
+            EpLocalExpertReader,
+            tpu_local_routed_expert_range,
+        )
+
+        local_expert_range = tpu_local_routed_expert_range(model)
+        if local_expert_range is None:
+            return None
+
+        def _create_reader(hf_weights_files: list[str], *, disable_mmap: bool):
+            return EpLocalExpertReader.maybe_create(
+                hf_weights_files, local_expert_range, disable_mmap=disable_mmap
+            )
+
+        return _create_reader
+
 
 # Imported for its side effect: registers the TPU server-argument resolution hooks.
 import sglang_tpu.server_args_resolution  # noqa: E402, F401
