@@ -397,12 +397,13 @@ class MuseSparkForConditionalGeneration(TextModel):
     def get_video_feature(self, items):
         return self._features(items)
 
-    def load_weights(self, weights):
+    def _load_weights(self, weights, *, incremental: bool):
         if not self.vision_enabled:
-            return super().load_weights(weights)
+            return super()._load_weights(weights, incremental=incremental)
         vision = _VisionWeightLoader(self)
-        super().load_weights(vision.filter_text(weights))
-        vision.finish()
+        super()._load_weights(vision.filter_text(weights), incremental=incremental)
+        if not incremental:
+            vision.finish()
 
     def pad_input_ids(self, input_ids, mm_inputs):
         return (

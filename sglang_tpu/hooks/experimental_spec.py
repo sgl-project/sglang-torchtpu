@@ -492,7 +492,8 @@ def budget_pd_hidden_pool(result, kvc):
         or parallel.pp_rank != parallel.pp_size - 1
     ):
         return result
-    if type(result) is not DefaultPoolConfigurator:
+    # isinstance: the platform's MXINT8 pricing subclass sizes like its base.
+    if not isinstance(result, DefaultPoolConfigurator):
         raise NotImplementedError(
             "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL sizes its hidden pool in the default "
             f"KV budget only, not {type(result).__name__}; pass "
