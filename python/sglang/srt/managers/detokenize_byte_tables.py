@@ -11,9 +11,7 @@ nothing, and stray bytes keep the text ending in U+FFFD.
 ``build_byte_tables`` makes the tables once at startup and checks them against
 the tokenizer's own decode: every id, and ``CHECK_SEQUENCES`` random sequences,
 with special tokens kept and skipped. A tokenizer it does not cover, or any
-difference, yields no tables. The Rust server's detokenizer does the same
-(``rust/sglang-server/src/tokenizer_manager/byte_tables.rs``), under the same
-switch, ``SGLANG_DETOKENIZER_BYTE_TABLES``.
+difference, yields no tables, as does ``SGLANG_DETOKENIZER_BYTE_TABLES=false``.
 """
 
 from __future__ import annotations

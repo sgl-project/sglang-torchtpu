@@ -765,7 +765,6 @@ class Envs:
     # evicted. See https://github.com/sgl-project/sglang/issues/2812
     SGLANG_DETOKENIZER_MAX_STATES = EnvInt(1 << 16)
     # Byte-level BPE tokenizers decode each row's own ids (detokenize_byte_tables).
-    # The Rust server's detokenizer reads the same key (true/false), default on.
     SGLANG_DETOKENIZER_BYTE_TABLES = EnvBool(True)
 
     # ===================================================================

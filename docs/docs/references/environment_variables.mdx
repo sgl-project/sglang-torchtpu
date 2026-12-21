@@ -678,7 +678,7 @@ SGLang supports various environment variables that can be used to configure its 
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>SGLANG_DETOKENIZER_BYTE_TABLES</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>For a byte-level BPE tokenizer whose per-id byte tables pass a startup check, the detokenizer (Python and Rust server) decodes each output row's own ids instead of re-decoding a window. Set to <code>false</code> to re-decode windows for every tokenizer.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>For a byte-level BPE tokenizer whose per-id byte tables pass a startup check, the Python detokenizer decodes each output row's own ids instead of re-decoding a window. Set to <code>false</code> to re-decode windows for every tokenizer.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>true</code></td>
     </tr>
 <tr>
