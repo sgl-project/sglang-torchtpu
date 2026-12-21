@@ -1218,5 +1218,44 @@ def test_extension_shares_a_pipeline_step_by_cost():
     assert limit_of(sharer, prompt, [short]) is None
 
 
+def test_the_schedule_policy_shares_through_the_pipeline_sharer(monkeypatch):
+    """The scheduler's own calls, on a real policy: the cap of the continuing
+    chunk, and which waiting requests may try to join the pass."""
+    from sglang.srt.managers.schedule_policy import SchedulePolicy
+    from sglang.srt.mem_cache.radix_cache import RadixCache
+    from sglang.srt.runtime_context import publish, reset_context
+    from sglang.srt.server_args import ServerArgs
+
+    reset_context()
+    publish(ServerArgs(model_path="dummy"), role="test")
+    try:
+        policy = SchedulePolicy(
+            "lpf",
+            RadixCache.create_simulated(),
+            False,
+            False,
+            False,
+            prefill_chunk_share_min_tokens=1024,
+        )
+        extension = TpuSchedulerExtension()
+        extension.chunk_cost, extension.step_limit = measured_cost(), 8192
+        # As Scheduler.__init__ does once the policy exists.
+        policy._chunk_sharer = extension.prefill_chunk_sharer(policy._chunk_sharer)
+        # The policy matched the queue already (the tree's fast match).
+        monkeypatch.setattr(policy, "waiting_queue_prefix_matched", lambda queue: True)
+        prompt = turn("p", 600_000, 100_000)
+        short, far = turn("a", 100_000, 1000), turn("b", 500_000, 3000)
+        for req in (short, far):
+            req.cache_request_handle = CacheRequestHandle(req.rid, 0)
+        limit = policy.continuing_chunk_limit(
+            prompt, [far, short], 8192, 256, processed_tokens=0
+        )
+        assert limit == 1024
+        assert policy.fits_shared_chunk(short, 7168)
+        assert not policy.fits_shared_chunk(far, 7168)
+    finally:
+        reset_context()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
