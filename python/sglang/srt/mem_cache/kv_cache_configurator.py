@@ -192,9 +192,7 @@ def replayssm_ring_memory_charge(
     ``max(1, max_running_requests // attn_dp_size) + 1`` (the pool's padding slot).
     """
     if request_scoped and per_req_bytes:
-        # A PP prefill's transfer rows bind a ring slot too.
         slots = max(1, max_running_requests // attn_dp_size) + 1
-        slots += pp_prefill_transfer_rows()
         return per_req_bytes * slots, 0
     return 0, per_req_bytes
 
@@ -4062,6 +4060,13 @@ class KVCacheConfigurator:
     def _handle_max_mamba_cache(self, total_rest_memory):
         config = self.mambaish_config
         assert config is not None
+        if pp_prefill_transfer_rows():
+            # The state slots, spec scratch and replay rings are all sized for
+            # the running requests; extra rows would starve or overrun them.
+            raise ValueError(
+                "--disaggregation-prefill-extra-slots is not supported for hybrid "
+                "(mamba/linear-attention) models; set it to 0"
+            )
 
         # mamba_cache_per_req covers every mamba layer, but under PP a stage only
         # allocates its own [start_layer, end_layer) slice. Charge this stage's
@@ -4157,10 +4162,9 @@ class KVCacheConfigurator:
                     max(1, get_schedule().max_running_requests // self.attn_dp_size),
                     get_schedule().max_mamba_cache_size // ratio,
                 )
-                # The spec-state pool has a PP prefill's transfer rows too.
                 intermediate_size = (
                     stage_per_req
-                    * (capped_reqs + pp_prefill_transfer_rows() + 1)
+                    * (capped_reqs + 1)
                     * get_spec().speculative_num_draft_tokens
                 )
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
@@ -4171,8 +4175,7 @@ class KVCacheConfigurator:
                 "mamba_pool.from_max_running_requests",
                 max_mamba_cache_size=max(
                     1, get_schedule().max_running_requests // self.attn_dp_size
-                )
-                + pp_prefill_transfer_rows(),
+                ),
             )
             # Reserve intermediate memory based on capped max_num_reqs (+1: the
             # pool's padding slot). Skipped under replayssm and on PD prefill.
@@ -4226,9 +4229,7 @@ class KVCacheConfigurator:
                     max(1, get_schedule().max_running_requests // self.attn_dp_size),
                     get_schedule().max_mamba_cache_size // ratio,
                 )
-                intermediate_size = (
-                    per_req * (capped_reqs + pp_prefill_transfer_rows() + 1) * D
-                )
+                intermediate_size = per_req * (capped_reqs + 1) * D
                 total_rest_memory = total_rest_memory - (intermediate_size / (1 << 30))
             else:
                 per_slot = per_req + extra_per_slot

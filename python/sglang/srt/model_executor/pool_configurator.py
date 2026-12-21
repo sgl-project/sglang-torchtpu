@@ -36,6 +36,7 @@ from sglang.srt.configs.model_config import (
     uses_compressed_kv_attention,
     uses_minimax_m3_packed_nvfp4_kv,
 )
+from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
 from sglang.srt.mem_cache.allocation_sizing import (
@@ -1375,6 +1376,21 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         return self._solve_pool_sizes(max_total_num_tokens, page_size)
 
 
+def _pp_prefill_transfer_swa_tokens(
+    window: int, page_size: int, per_request: int
+) -> int:
+    """SWA tokens a PP prefill's transferring requests keep in its extra slots:
+    the TPU sync backend trims each to its window, others keep a running
+    request's share plus its last chunk."""
+    extra = pp_prefill_transfer_rows()
+    if extra == 0:
+        return 0
+    backend = TransferBackend(get_disagg().disaggregation_transfer_backend)
+    if backend == TransferBackend.TPU_SYNC:
+        return (window + page_size) * extra
+    return (per_request + get_schedule().chunked_prefill_size) * extra
+
+
 def compute_swa_request_cap(
     *,
     page_size: int,
@@ -1416,15 +1432,7 @@ def compute_swa_request_cap(
     else:
         return (
             per_request * num_reqs
-            # A PP prefill's transferring requests keep their trailing window,
-            # trimmed to it only by the TPU sync backend.
-            + (
-                window + page_size
-                if get_disagg().disaggregation_transfer_backend
-                in ("tpu-sync", "raiden")
-                else per_request
-            )
-            * pp_prefill_transfer_rows()
+            + _pp_prefill_transfer_swa_tokens(window, page_size, per_request)
             + _prefill_chunks_in_flight() * get_schedule().chunked_prefill_size
             + page_size
         )

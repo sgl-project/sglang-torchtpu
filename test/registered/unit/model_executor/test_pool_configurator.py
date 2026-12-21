@@ -968,10 +968,8 @@ class TestHybridSWAConfigurator(CustomTestCase):
             config = cfg.calculate_pool_sizes(available, page_size=4)
 
         # per req = 20 as above. Global prefill = 9 slots * chunk(16) + page(4)
-        # = 148. PP transfer rows = 2 * 2, each holding a running request's
-        # share (20) as no TPU sync backend trims it: 80.
-        # cap = 20 * 2 + 80 + 148 = 268.
-        self.assertEqual(config.swa_max_total_num_tokens, 268)
+        # = 148. cap = 20 * 2 + 148 = 188.
+        self.assertEqual(config.swa_max_total_num_tokens, 188)
         self.assertLessEqual(_actual_memory_used(mr, config), available)
 
     def test_ratio_pool_holds_a_chunk_per_pipeline_slot(self):
@@ -1091,13 +1089,14 @@ class TestPerWorkerRequestSplit(CustomTestCase):
 
 
 class TestPPPrefillTransferRows(CustomTestCase):
-    """A PP disaggregated prefill with an explicit --max-running-requests adds
-    two request rows per running request for KV still transferring; every pool
-    sized from the request rows takes the reserve, and only that layout does."""
+    """--disaggregation-prefill-extra-slots adds request rows for a PP
+    disaggregated prefill's transferring requests; every pool sized from the
+    request rows takes them, only that layout does, and 0 changes nothing."""
 
     def _layout(
         self,
         *,
+        extra_slots: int = 16,
         mode: str = "prefill",
         pp_size: int = 2,
         max_running_requests: Optional[int] = 8,
@@ -1112,6 +1111,7 @@ class TestPPPrefillTransferRows(CustomTestCase):
             disaggregation_mode=mode,
             enable_pd_role_switch=role_switch,
             disaggregation_decode_extra_slots=decode_extra_slots,
+            disaggregation_prefill_extra_slots=extra_slots,
             disaggregation_transfer_backend=transfer_backend,
             page_size=16,
             chunked_prefill_size=1024,
@@ -1132,13 +1132,13 @@ class TestPPPrefillTransferRows(CustomTestCase):
 
         for kwargs, expected in (
             ({}, 16),
-            (dict(max_running_requests=16, attn_dp_size=2), 16),
-            (dict(max_running_requests=1, attn_dp_size=4), 2),
+            (dict(extra_slots=5, attn_dp_size=2), 5),
+            (dict(max_running_requests=None), 16),
+            (dict(extra_slots=0), 0),
             (dict(pp_size=1), 0),
             (dict(mode="decode"), 0),
             (dict(mode="null"), 0),
             (dict(role_switch=True), 0),
-            (dict(max_running_requests=None), 0),
         ):
             with self.subTest(**kwargs), self._layout(**kwargs):
                 self.assertEqual(pp_prefill_transfer_rows(), expected)
@@ -1148,6 +1148,7 @@ class TestPPPrefillTransferRows(CustomTestCase):
 
         for kwargs, expected in (
             ({}, 16),
+            (dict(extra_slots=0), 0),
             (dict(pp_size=1), 0),
             (dict(mode="decode"), 3),
             (dict(role_switch=True), 3),
@@ -1178,72 +1179,115 @@ class TestPPPrefillTransferRows(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "enable-unified-memory"):
                 rows(False, ("ring",))
             self.assertEqual(rows(False, ())[1], 16)
-        for kwargs in (dict(pp_size=1), dict(role_switch=True), dict(mode="decode")):
+        for kwargs in (
+            dict(extra_slots=0),
+            dict(pp_size=1),
+            dict(role_switch=True),
+            dict(mode="decode"),
+        ):
             with self.subTest(**kwargs), self._layout(**kwargs):
                 rows(True, ("ring",))
 
-    def test_default_prefill_req_pool_gets_the_reserve_rows(self):
+    def _req_pool_rows(self, **kwargs) -> int:
         from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
-        for kwargs, expected_rows in (({}, 24), (dict(pp_size=1), 8)):
-            with self.subTest(**kwargs), self._layout(**kwargs):
-                built = MagicMock()
-                kvc = SimpleNamespace(
-                    mambaish_config=None, _build_default_req_pool=built
-                )
-                kvc._req_pool_pre_alloc_size = lambda: (
-                    KVCacheConfigurator._req_pool_pre_alloc_size(kvc)
-                )
-                KVCacheConfigurator._build_req_to_token_pool(kvc, max_num_reqs=8)
-                self.assertEqual(built.call_args.kwargs["max_num_reqs"], expected_rows)
+        with self._layout(**kwargs):
+            built = MagicMock()
+            kvc = SimpleNamespace(mambaish_config=None, _build_default_req_pool=built)
+            kvc._req_pool_pre_alloc_size = lambda: (
+                KVCacheConfigurator._req_pool_pre_alloc_size(kvc)
+            )
+            KVCacheConfigurator._build_req_to_token_pool(kvc, max_num_reqs=8)
+            return built.call_args.kwargs["max_num_reqs"]
 
-    def test_dsv4_req_slots_include_the_reserve(self):
+    def test_default_prefill_req_pool_gets_the_reserve_rows(self):
+        self.assertEqual(self._req_pool_rows(), 24)
+        self.assertEqual(self._req_pool_rows(pp_size=1), 8)
+
+    def _req_slots(self, **kwargs) -> int:
         from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
 
-        for kwargs, expected in (
-            ({}, 8 + 16 + 1),
-            (dict(pp_size=1), 8 + 1),
-            (dict(mode="decode"), 8 + 3 + 1),
-        ):
-            with self.subTest(**kwargs), self._layout(**kwargs):
-                cfg = SimpleNamespace(
-                    disaggregation_mode=kwargs.get("mode", "prefill"),
-                    disaggregation_decode_extra_slots=3,
-                )
-                self.assertEqual(
-                    DSV4PoolConfigurator._get_num_req_slots(cfg, 8), expected
-                )
+        with self._layout(**kwargs):
+            cfg = SimpleNamespace(
+                disaggregation_mode=kwargs.get("mode", "prefill"),
+                disaggregation_decode_extra_slots=3,
+            )
+            return DSV4PoolConfigurator._get_num_req_slots(cfg, 8)
+
+    def test_dsv4_req_slots_include_the_reserve(self):
+        self.assertEqual(self._req_slots(), 8 + 16 + 1)
+        self.assertEqual(self._req_slots(pp_size=1), 8 + 1)
+        self.assertEqual(self._req_slots(mode="decode"), 8 + 3 + 1)
+
+    def _swa_cap(self, running: int = 8, **kwargs) -> int:
+        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
+
+        with self._layout(max_running_requests=running, **kwargs):
+            return compute_swa_request_cap(
+                page_size=16, window=128, attn_dp_size=1, max_running_requests=running
+            )
 
     def test_swa_request_cap_keeps_the_transferring_windows(self):
-        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
-
-        def cap(**kwargs) -> int:
-            with self._layout(**kwargs):
-                return compute_swa_request_cap(
-                    page_size=16, window=128, attn_dp_size=1, max_running_requests=8
-                )
-
-        # Same pipeline depth (so the same prefill chunks in flight), no reserve.
-        self.assertEqual(cap() - cap(role_switch=True), (128 + 16) * 16)
-        self.assertEqual(cap(mode="decode"), cap(mode="decode", pp_size=1))
+        # extra_slots=0 keeps the pipeline depth (so the prefill chunks in flight).
+        no_reserve = self._swa_cap(extra_slots=0)
+        self.assertEqual(self._swa_cap() - no_reserve, (128 + 16) * 16)
+        # raiden is the TPU sync backend's deprecated name and trims alike.
+        self.assertEqual(self._swa_cap(transfer_backend="raiden"), self._swa_cap())
+        self.assertEqual(
+            self._swa_cap(mode="decode"), self._swa_cap(mode="decode", pp_size=1)
+        )
 
     def test_swa_request_cap_charges_untrimmed_transfers_in_full(self):
-        from sglang.srt.model_executor.pool_configurator import compute_swa_request_cap
-
-        def cap(running: int, **kwargs) -> int:
-            with self._layout(max_running_requests=running, **kwargs):
-                return compute_swa_request_cap(
-                    page_size=16,
-                    window=128,
-                    attn_dp_size=1,
-                    max_running_requests=running,
-                )
-
-        # Without the TPU sync trim a transferring request keeps a running one's share.
-        per_request = cap(9, role_switch=True) - cap(8, role_switch=True)
+        # Without the TPU sync trim a transferring request keeps a running one's
+        # share plus its last chunk (1024).
+        per_request = self._swa_cap(9, extra_slots=0) - self._swa_cap(8, extra_slots=0)
         self.assertEqual(
-            cap(8, transfer_backend="mooncake") - cap(8, role_switch=True),
-            per_request * 16,
+            self._swa_cap(transfer_backend="mooncake")
+            - self._swa_cap(transfer_backend="mooncake", extra_slots=0),
+            (per_request + 1024) * 16,
+        )
+
+    def test_swa_transfer_tokens_per_backend(self):
+        from sglang.srt.model_executor.pool_configurator import (
+            _pp_prefill_transfer_swa_tokens,
+        )
+
+        def tokens(**kwargs) -> int:
+            with self._layout(**kwargs):
+                return _pp_prefill_transfer_swa_tokens(128, 16, 40)
+
+        self.assertEqual(tokens(), (128 + 16) * 16)
+        self.assertEqual(tokens(transfer_backend="raiden"), (128 + 16) * 16)
+        self.assertEqual(tokens(transfer_backend="mooncake"), (40 + 1024) * 16)
+        for backend in ("tpu-sync", "mooncake"):
+            self.assertEqual(tokens(transfer_backend=backend, extra_slots=0), 0)
+            self.assertEqual(tokens(transfer_backend=backend, pp_size=1), 0)
+
+    def test_negative_extra_slots_raise(self):
+        from sglang.srt.mem_cache.allocation_sizing import pp_prefill_transfer_rows
+
+        with self._layout(extra_slots=-1):
+            with self.assertRaisesRegex(ValueError, "must be >= 0"):
+                pp_prefill_transfer_rows()
+
+    def test_zero_extra_slots_keep_the_base_sizes(self):
+        """The default 0 sizes a PP prefill exactly as before the option."""
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+        with self._layout(extra_slots=0):
+            self.assertEqual(
+                KVCacheConfigurator._req_pool_pre_alloc_size(SimpleNamespace()), 0
+            )
+        self.assertEqual(self._req_pool_rows(extra_slots=0), 8)
+        self.assertEqual(self._req_slots(extra_slots=0), 8 + 1)
+        # The same cap as a launch where the reserve cannot apply.
+        self.assertEqual(
+            self._swa_cap(extra_slots=0),
+            self._swa_cap(extra_slots=16, role_switch=True),
+        )
+        self.assertEqual(
+            self._swa_cap(extra_slots=0, transfer_backend="mooncake"),
+            self._swa_cap(extra_slots=0),
         )
 
 

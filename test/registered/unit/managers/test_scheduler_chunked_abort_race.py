@@ -213,9 +213,11 @@ class TestPPPrefillLoopReleasesBeforeAdmission(CustomTestCase):
     def setUp(self):
         enter_scope(self, published_topology(pp_size=2))
 
-    def test_consensus_release_runs_before_admission(self):
-        """Rows this iteration's consensus frees are free when it admits."""
+    def test_consensus_release_runs_before_admission_over_the_wave(self):
+        """Over the wave, rows this iteration's consensus frees are free when it
+        admits."""
         sched = _make_scheduler(None, chunked_req=None, running_reqs=[])
+        sched._pp_wave = Mock()
         sched.disaggregation_mode = DisaggregationMode.PREFILL
         sched.init_pp_loop_state = Mock()
         sched.pp_loop_size = 1
@@ -230,13 +232,12 @@ class TestPPPrefillLoopReleasesBeforeAdmission(CustomTestCase):
         sched.process_prefill_chunk = Mock()
         sched._process_hicache_events = Mock()
         sched.ingest_requests = Mock(return_value=[])
-        consensus = {0: False}
+        consensus = {("r0", 0): False}
         calls = Mock()
         sched._pp_pd_get_prefill_transferred_ids = calls.vote
         calls.vote.return_value = consensus
         sched.process_disagg_prefill_transfer_queue = calls.release
         calls.release.return_value = []
-        sched._pp_pd_forget_transfer_votes = calls.forget
         sched.get_new_batch_prefill = calls.admit
         # Stop the infinite loop at admission.
         calls.admit.side_effect = StopIteration
@@ -246,10 +247,9 @@ class TestPPPrefillLoopReleasesBeforeAdmission(CustomTestCase):
 
         self.assertEqual(
             [c[0] for c in calls.mock_calls],
-            ["vote", "release", "forget", "admit"],
+            ["vote", "release", "admit"],
         )
         calls.release.assert_called_once_with(consensus)
-        calls.forget.assert_called_once_with(consensus)
 
 
 class _SendBookkeeping(CommonKVManager):

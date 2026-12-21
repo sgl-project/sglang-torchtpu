@@ -597,5 +597,6 @@ POSITIONAL_FIELD_ORDER = (
     "hicache_swa_fraction",
     "prefill_chunk_share_min_tokens",
     "hicache_state_ratio",
+    "disaggregation_prefill_extra_slots",
 )
 # fmt: on

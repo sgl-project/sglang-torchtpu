@@ -13,8 +13,11 @@ import torch.distributed
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.utils import (
-    PPReleaseConsensus,
+    PPDrainVoteKey,
+    PPTransferVoteKey,
     poll_and_all_reduce_attn_cp_tp_group,
+    pp_drain_vote_key,
+    pp_transfer_vote_key,
 )
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import GroupCoordinator, P2PWork
@@ -53,6 +56,8 @@ from sglang.srt.utils.invariants import expect_host, resolve_level
 
 _is_npu = is_npu()
 logger = logging.getLogger(__name__)
+
+_VoteKey = Union[PPTransferVoteKey, PPDrainVoteKey]
 
 _PP_PD_CONSENSUS_TAG = 0x5050
 # Keeps verdicts apart from the untagged objects the stages exchange.
@@ -425,8 +430,9 @@ class SchedulerPPMixin:
 
         # PD additional state initialization
         self._pp_transfer_votes = self._pp_pd_create_transfer_votes()
-        self._pp_next_vote_id = 0
-        transferred_rids: PPReleaseConsensus = {}
+        self._pp_vote_seq = 0
+        self._pp_vote_keys: Dict[Tuple[int, str], Tuple[_VoteKey, str]] = {}
+        transferred_rids: Dict[_VoteKey, bool] = {}
         send_transfer_work = []
 
         while True:
@@ -469,9 +475,8 @@ class SchedulerPPMixin:
                 # Release before admission so this iteration may reuse the rows,
                 # and after the control send: a release may wait on the device,
                 # which the next stage's launch unblocks.
-                released = self.process_disagg_prefill_transfer_queue(transferred_rids)
-                self._pp_pd_forget_transfer_votes(transferred_rids)
-                self._pp_pd_trace_released_rows(released)
+                if self._pp_wave is not None:
+                    self._pp_pd_release(transferred_rids)
 
                 self.process_pending_chunked_abort()
                 self.process_prefill_chunk(
@@ -537,6 +542,8 @@ class SchedulerPPMixin:
                     )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
 
+                if self._pp_wave is None:
+                    self._pp_pd_release(transferred_rids)
                 control = self._pp_pd_send_control(
                     recv_reqs, [transferred_rids], before_forward=False
                 )
@@ -991,10 +998,10 @@ class SchedulerPPMixin:
 
     def _pp_pd_get_prefill_transferred_ids(
         self: Scheduler,
-    ) -> PPReleaseConsensus:
-        """Return this iteration's release consensus: {req.pp_transfer_vote_id:
+    ) -> Dict[_VoteKey, bool]:
+        """Return this iteration's release consensus: {pp_transfer_vote_key(req):
         failed} for the transfers every stage has concluded, and
-        {req.pp_drain_vote_id: failed} for the held aborts every stage drained.
+        {pp_drain_vote_key(req): failed} for the held aborts every stage drained.
 
         Each stage publishes its own conclusions to the first stage's vote store;
         the first stage decides from all of them and the decision reaches every
@@ -1008,29 +1015,25 @@ class SchedulerPPMixin:
         """
         # Aborts holding pages until their senders drain vote here too, so
         # every stage frees them in the same iteration.
-        transfer_queue = list(self.disagg_prefill_transfer_queue)
-        held = list(self._deferred_chunked_sender_aborts)
+        entries = [(req, "transfer") for req in self.disagg_prefill_transfer_queue]
+        entries += [(req, "drained") for req in self._deferred_chunked_sender_aborts]
         # Reduced across attention TP/CP, so every rank of a stage agrees.
         polls = poll_and_all_reduce_attn_cp_tp_group(
-            [req.disagg_kv_sender for req in (*transfer_queue, *held)],
+            [req.disagg_kv_sender for req, _ in entries],
             self.attn_cp_cpu_group,
             self.attn_tp_cpu_group,
         )
-        # Every stage holds the same queues in the same order, so ids assigned
-        # here on first sight match across stages. A fresh id per transfer and
-        # per drain keeps a retry reusing the rid off stale votes.
-        keys: List[int] = []
-        for req in transfer_queue:
-            if req.pp_transfer_vote_id is None:
-                req.pp_transfer_vote_id = self._pp_take_vote_id()
-            keys.append(req.pp_transfer_vote_id)
-        for req in held:
-            if req.pp_drain_vote_id is None:
-                req.pp_drain_vote_id = self._pp_take_vote_id()
-            keys.append(req.pp_drain_vote_id)
+        keyed = [self._pp_pd_vote_key(req, kind) for req, kind in entries]
         votes = self._pp_transfer_votes
+        # An entry that left without a release (none should) must not leave its
+        # slot behind for a later request reusing its id().
+        live = {(id(req), kind) for req, kind in entries}
+        for slot in [slot for slot in self._pp_vote_keys if slot not in live]:
+            _, store_key = self._pp_vote_keys.pop(slot)
+            if votes is not None:
+                votes.pop(store_key)
         if votes is not None:
-            for key, poll in zip(keys, polls, strict=True):
+            for (_, key), poll in zip(keyed, polls, strict=True):
                 # A failure after a success vote (an abort) still wins.
                 if poll == KVPoll.Failed and votes.get(key) != 1:
                     votes[key] = 1
@@ -1038,41 +1041,52 @@ class SchedulerPPMixin:
                     votes[key] = 0
         if not self.pp_group.is_first_rank:
             return self._pp_recv_pyobj_from_prev_stage()
-        consensus: PPReleaseConsensus = {}
+        consensus: Dict[_VoteKey, bool] = {}
         if votes is not None:
-            for key in keys:
+            # Entries sharing a request key (a retry reusing the rid and the
+            # bootstrap room) conclude together: once all did, failed if any did.
+            undecided = set()
+            for request_key, key in keyed:
                 stage_votes = votes.collect(key)
-                if None not in stage_votes:
-                    consensus[key] = any(stage_votes)
+                if None in stage_votes:
+                    undecided.add(request_key)
+                else:
+                    consensus[request_key] = consensus.get(request_key, False) or any(
+                        stage_votes
+                    )
+            for request_key in undecided:
+                consensus.pop(request_key, None)
         if get_parallel().attn_tp_size * get_parallel().attn_cp_size > 1:
             consensus = attn_cp_tp_broadcast_pyobj(consensus)
         return consensus
 
-    def _pp_pd_trace_released_rows(self: Scheduler, released: List[Req]) -> None:
-        """Log each released request's row-hold phases on the first stage."""
-        if not released or not envs.SGLANG_PP_PREFILL_ROW_TRACE.get():
-            return
-        if not self.pp_group.is_first_rank:
-            return
-        for req in released:
-            ts = req.time_stats
-            outcome = (
-                "aborted" if isinstance(req.finished_reason, FINISH_ABORT) else "ok"
-            )
-            logger.info(
-                "PP prefill row released rid=%s %s: launch->result %.1f ms, "
-                "result->release %.1f ms, hold %.1f ms",
-                req.rid,
-                outcome,
-                1e3 * (ts.prefill_transfer_queue_entry_time - ts.forward_entry_time),
-                1e3 * (ts.completion_time - ts.prefill_transfer_queue_entry_time),
-                1e3 * (ts.completion_time - ts.forward_entry_time),
-            )
+    def _pp_pd_vote_key(self: Scheduler, req: Req, kind: str) -> Tuple[_VoteKey, str]:
+        """The request key and the vote store key of a queue entry. Every stage
+        sees the same entries in the same order, so the sequence number given on
+        first sight matches across stages; it keeps a retry reusing the rid and
+        the bootstrap room off its predecessor's votes, and the rid keeps a
+        mismatch from deciding the wrong request."""
+        slot = (id(req), kind)
+        if slot not in self._pp_vote_keys:
+            if kind == "transfer":
+                request_key: _VoteKey = pp_transfer_vote_key(req)
+            else:
+                request_key = pp_drain_vote_key(req)
+            self._pp_vote_seq += 1
+            store_key = f"{kind}|{req.rid}|{req.bootstrap_room}|{self._pp_vote_seq}"
+            self._pp_vote_keys[slot] = (request_key, store_key)
+        return self._pp_vote_keys[slot]
 
-    def _pp_take_vote_id(self: Scheduler) -> int:
-        vote_id = self._pp_next_vote_id
-        self._pp_next_vote_id += 1
-        return vote_id
+    def _pp_pd_release(self: Scheduler, released: Dict[_VoteKey, bool]) -> None:
+        """Release this iteration's consensus and drop its votes."""
+        self.process_disagg_prefill_transfer_queue(released)
+        if not released:
+            return
+        for slot, (request_key, store_key) in list(self._pp_vote_keys.items()):
+            if request_key in released:
+                del self._pp_vote_keys[slot]
+                if self._pp_transfer_votes is not None:
+                    self._pp_transfer_votes.pop(store_key)
 
     def _pp_pd_create_transfer_votes(self: Scheduler) -> Optional[PPConsensusStore]:
         """The stage's vote store, on its attention TP/CP rank 0 only: the polls
@@ -1081,15 +1095,6 @@ class SchedulerPPMixin:
         if parallel.attn_tp_rank != 0 or parallel.attn_cp_rank != 0:
             return None
         return PPConsensusStore(parallel.pp_size, parallel.pp_rank, self.pp_group)
-
-    def _pp_pd_forget_transfer_votes(
-        self: Scheduler, released: PPReleaseConsensus
-    ) -> None:
-        """Drop this stage's votes on transfers the consensus released here."""
-        if self._pp_transfer_votes is None:
-            return
-        for key in released:
-            self._pp_transfer_votes.pop(key)
 
     def _pp_pd_begin_control_step(self: Scheduler, mb_id: int) -> None:
         """Retire the wave's control sends only when their microbatch slot is

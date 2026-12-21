@@ -2088,6 +2088,22 @@ class TestPdDecodeExtraSlots(CustomTestCase):
         self.assertEqual(self._extra_slots(max_running_requests=100, dp_size=8), 24)
 
 
+class TestPdPrefillExtraSlots(CustomTestCase):
+    def test_flag_parses_and_defaults_to_zero(self):
+        self.assertEqual(
+            prepare_server_args(
+                ["--model-path", "dummy"]
+            ).disaggregation_prefill_extra_slots,
+            0,
+        )
+        self.assertEqual(
+            prepare_server_args(
+                ["--model-path", "dummy", "--disaggregation-prefill-extra-slots", "16"]
+            ).disaggregation_prefill_extra_slots,
+            16,
+        )
+
+
 class TestSkipTokenizerInit(unittest.TestCase):
     def test_skip_tokenizer_worker_counts(self):
         # Tokenizer fanout is preserved in both modes. The Python server's

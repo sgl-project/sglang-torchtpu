@@ -12,6 +12,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers import scheduler as scheduler_module
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
@@ -24,7 +25,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -413,6 +414,63 @@ class TestPPPrefillRunningCap(CustomTestCase):
             self._allocatable(running_rows=2, transferring=3, cap=None),
             self.POOL_ROWS - 5,
         )
+
+    def test_no_cap_matches_the_base_budget(self):
+        """Without extra slots (no cap) the budget is the base one: the free rows,
+        whatever is transferring or held."""
+        for transferring, held in ((0, 0), (3, 2)):
+            with self.subTest(transferring=transferring, held=held):
+                self.assertEqual(
+                    self._allocatable(
+                        running_rows=2,
+                        transferring=transferring,
+                        held_aborts=held,
+                        cap=None,
+                    ),
+                    self.POOL_ROWS - 2 - transferring - held,
+                )
+
+
+class _MetadataSized(Exception):
+    pass
+
+
+class TestPPPrefillMetadataBuffers(CustomTestCase):
+    """Transferring requests in extra slots still hold a metadata buffer."""
+
+    def _buffer_size(self, *, extra_slots: int, pp_size: int) -> int:
+        s = Scheduler.__new__(Scheduler)
+        s.max_running_requests = 8
+        s.draft_worker = None
+        s.spec_algorithm = SimpleNamespace(carries_draft_hidden_states=lambda: False)
+        s.model_config = SimpleNamespace(hf_config=SimpleNamespace())
+        s._hosts_rust_server = lambda: False
+
+        def sized(size):
+            raise _MetadataSized(size)
+
+        with (
+            get_context().override_server_args(
+                disaggregation_mode="prefill",
+                disaggregation_transfer_backend="tpu-sync",
+                disaggregation_prefill_extra_slots=extra_slots,
+            ),
+            get_parallel().override(pp_size=pp_size),
+            patch.object(scheduler_module, "get_dsa_seed_metadata_dim", return_value=0),
+            patch.object(
+                scheduler_module, "ReqToMetadataIdxAllocator", side_effect=sized
+            ),
+            self.assertRaises(_MetadataSized) as built,
+        ):
+            s.init_disaggregation()
+        return built.exception.args[0]
+
+    def test_zero_extra_slots_keep_the_base_size(self):
+        self.assertEqual(self._buffer_size(extra_slots=0, pp_size=2), 8 * 2)
+
+    def test_extra_slots_add_their_buffers(self):
+        self.assertEqual(self._buffer_size(extra_slots=4, pp_size=2), (8 + 4) * 2)
+        self.assertEqual(self._buffer_size(extra_slots=4, pp_size=1), 8 * 2)
 
 
 if __name__ == "__main__":
