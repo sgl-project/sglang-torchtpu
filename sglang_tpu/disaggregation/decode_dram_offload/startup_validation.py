@@ -144,13 +144,18 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
         get_parallel,
     )
     from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
+    from sglang_tpu.pd_decode_swa_hicache import opaque_offload_cache_of
 
     memory = get_memory()
     server_args = scheduler.server_args
     model_config = scheduler.model_config
     tree_cache = scheduler.tree_cache
-    python_tree = isinstance(tree_cache, UnifiedRadixCache) and isinstance(
-        tree_cache.tree_core, UnifiedTreeCore
+    offload_cache = opaque_offload_cache_of(tree_cache)
+    python_tree = (
+        isinstance(tree_cache, UnifiedRadixCache)
+        and isinstance(tree_cache.tree_core, UnifiedTreeCore)
+        and isinstance(offload_cache, UnifiedRadixCache)
+        and isinstance(offload_cache.tree_core, UnifiedTreeCore)
     )
     # The pool configurator picks the hybrid pools by these predicates
     # (mem_cache/kv_cache_configurator.py), so they name exactly the engines
@@ -285,7 +290,7 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
                 check_raiden
                 and _spec_allowed_on_raiden(
                     scheduler=scheduler,
-                    tree_cache=tree_cache,
+                    tree_cache=offload_cache,
                     hybrid_swa=hybrid_swa,
                 )
             )
@@ -318,7 +323,9 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
             "a hybrid sliding-window model needs --page-size > 1",
         ),
         (
-            not hybrid_swa or not python_tree or tree_cache.tree_core.has_swa_host_pool,
+            not hybrid_swa
+            or not python_tree
+            or offload_cache.tree_core.has_swa_host_pool,
             "a hybrid sliding-window model needs a host tier of SWA windows, "
             "which this cache was built without",
         ),

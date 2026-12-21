@@ -54,7 +54,11 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
 from sglang_tpu.disaggregation.decode_dram_offload.startup_validation import (
     validate_engine_args,
 )
-from sglang_tpu.pd_decode_swa_hicache import uses_opaque_peer_host_cache
+from sglang_tpu.pd_decode_swa_hicache import (
+    has_separate_opaque_offload_cache,
+    opaque_offload_cache_of,
+    uses_opaque_peer_host_cache,
+)
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
 _is_installed = False
@@ -131,7 +135,7 @@ def attach_dram_offload_extension(
 
 
 def _extension(cache: Any) -> Optional[DramOffloadExtension]:
-    controller = cache.cache_controller
+    controller = opaque_offload_cache_of(cache).cache_controller
     if isinstance(controller, TpuDMAHybridCacheController):
         return controller.decode_dram_extension
     return None
@@ -171,8 +175,12 @@ def _release_all(extension: DramOffloadExtension) -> None:
 def _decode_add(
     upstream: Callable, queue: DecodePreallocQueue, req: Any, *args, **kwargs
 ):
-    """Wraps ``DecodePreallocQueue.add``: the decode caches only pushed sessions."""
-    req.skip_radix_cache_insert = True
+    """Wraps ``DecodePreallocQueue.add``: in single-tree decode DRAM offload,
+    the decode caches only pushed sessions; when paired with a decoupled opaque
+    PP-peer host backing store, Decode caches its own finished requests in its
+    separate HBM-only radix tree."""
+    if not has_separate_opaque_offload_cache(getattr(queue, "tree_cache", None)):
+        req.skip_radix_cache_insert = True
     return upstream(queue, req, *args, **kwargs)
 
 
@@ -195,7 +203,7 @@ def _decode_init_kv_manager(upstream: Callable, queue: DecodePreallocQueue) -> A
     validate_engine_args(role="decode", scheduler=queue.scheduler)
     manager = upstream(queue)
     attach_dram_offload_extension(
-        cache=queue.tree_cache,
+        cache=opaque_offload_cache_of(queue.tree_cache),
         channel=manager.dram_offload_channel,
         scheduler=queue.scheduler,
         decode_queue=queue.transfer_queue,
@@ -382,10 +390,13 @@ def _checkpoint(upstream, cache, req, **kwargs):
 
 def _reset_cache(upstream, cache):
     """Wraps ``UnifiedRadixCache.reset``: let go of every page held outside
-    the tree first."""
+    the tree first, and also reset a decoupled opaque PP-peer host store."""
     extension = _extension(cache)
     if extension is not None:
         _release_all(extension)
+    offload_cache = opaque_offload_cache_of(cache)
+    if offload_cache is not cache:
+        upstream(offload_cache)
     return upstream(cache)
 
 
