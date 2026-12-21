@@ -718,13 +718,20 @@ def _build_opaque_pp_host_stack(
             f"{len(peer_swa_layers)} SWA layers."
         )
 
-    def _peer_heads(src_pool: Any, *, use_target_config: bool) -> int:
-        if (
-            use_target_config
-            and model_config is not None
-            and hasattr(model_config, "get_num_kv_heads")
-        ):
-            return int(model_config.get_num_kv_heads(peer_attn_tp))
+    def _peer_heads(src_pool: Any, *, kind: str) -> int:
+        if model_config is not None:
+            if kind == "swa" and hasattr(model_config, "get_swa_num_kv_heads"):
+                return int(model_config.get_swa_num_kv_heads(peer_attn_tp))
+            if kind == "full" and hasattr(model_config, "get_num_kv_heads"):
+                return int(model_config.get_num_kv_heads(peer_attn_tp))
+        if kind == "draft":
+            draft_cfg = getattr(draft_plan, "model_config", None) or getattr(
+                src_pool, "model_config", None
+            )
+            if draft_cfg is not None and hasattr(draft_cfg, "get_swa_num_kv_heads"):
+                return int(draft_cfg.get_swa_num_kv_heads(peer_attn_tp))
+            if draft_cfg is not None and hasattr(draft_cfg, "get_num_kv_heads"):
+                return int(draft_cfg.get_num_kv_heads(peer_attn_tp))
         pack = int(getattr(src_pool, "kv_pack_heads", 1) or 1)
         return int(src_pool.head_num) * pack * head_scale
 
@@ -732,13 +739,13 @@ def _build_opaque_pp_host_stack(
         kvcache.full_kv_pool,
         layer_num=len(peer_full_layers),
         start_layer=stage_start,
-        head_num=_peer_heads(kvcache.full_kv_pool, use_target_config=True),
+        head_num=_peer_heads(kvcache.full_kv_pool, kind="full"),
     )
     peer_swa_dev = _build_opaque_peer_device_pool(
         kvcache.swa_kv_pool,
         layer_num=len(peer_swa_layers),
         start_layer=stage_start,
-        head_num=_peer_heads(kvcache.swa_kv_pool, use_target_config=True),
+        head_num=_peer_heads(kvcache.swa_kv_pool, kind="swa"),
     )
     draft_swa_src = (
         _extract_all_swa_draft_pool(draft_plan)
@@ -750,7 +757,7 @@ def _build_opaque_pp_host_stack(
             draft_swa_src,
             layer_num=int(draft_swa_src.layer_num),
             start_layer=int(getattr(draft_swa_src, "start_layer", 0) or 0),
-            head_num=_peer_heads(draft_swa_src, use_target_config=False),
+            head_num=_peer_heads(draft_swa_src, kind="draft"),
         )
         if draft_swa_src is not None
         else None
@@ -768,23 +775,53 @@ def _build_opaque_pp_host_stack(
     effective_swa_bpt = swa_bpt + draft_swa_bpt
     if memory.hicache_size > 0:
         full_gb, swa_gb = _upstream_host_pool_sizes(memory, kvcache)
-        local_full_tokens = (
-            int(full_gb * 1e9 // full_bpt)
-            if full_bpt > 0 and full_gb > 0
-            else sys.maxsize
-        )
-        local_swa_tokens = (
-            int(swa_gb * 1e9 // effective_swa_bpt)
-            if effective_swa_bpt > 0 and swa_gb > 0
-            else sys.maxsize
-        )
+        # Ranks share one host's RAM; under asymmetric PP partitions (e.g.
+        # rank 7 owning DRAFT_SWA at 30 KiB/tok vs 10-12 KiB/tok on ranks 0-6),
+        # computing the host-wide aggregate SWA+draft budget and summing
+        # effective_swa_bpt across all ranks avoids stranding ~92 GB of DRAM
+        # while keeping total host memory strictly within
+        # decode_attn_tp * (full_gb + swa_gb) and giving every rank identical
+        # logical page capacities.
+        if (
+            attn_tp_group is not None
+            and dist.is_initialized()
+            and dist.get_world_size(attn_tp_group) > 1
+        ):
+            bpt_sums = torch.tensor([full_bpt, effective_swa_bpt], dtype=torch.int64)
+            dist.all_reduce(bpt_sums, op=dist.ReduceOp.SUM, group=attn_tp_group)
+            total_full_bpt = int(bpt_sums[0].item())
+            total_swa_bpt = int(bpt_sums[1].item())
+            full_tokens = (
+                int(full_gb * decode_attn_tp * 1e9 // total_full_bpt)
+                if total_full_bpt > 0 and full_gb > 0
+                else sys.maxsize
+            )
+            swa_tokens = (
+                int(swa_gb * decode_attn_tp * 1e9 // total_swa_bpt)
+                if total_swa_bpt > 0 and swa_gb > 0
+                else sys.maxsize
+            )
+        else:
+            local_full_tokens = (
+                int(full_gb * 1e9 // full_bpt)
+                if full_bpt > 0 and full_gb > 0
+                else sys.maxsize
+            )
+            local_swa_tokens = (
+                int(swa_gb * 1e9 // effective_swa_bpt)
+                if effective_swa_bpt > 0 and swa_gb > 0
+                else sys.maxsize
+            )
+            full_tokens, swa_tokens = _sync_opaque_host_tokens(
+                local_full_tokens, local_swa_tokens, attn_tp_group
+            )
     else:
         ratio = float(memory.hicache_ratio)
         local_full_tokens = int(round(kvcache.full_kv_pool.size * ratio))
         local_swa_tokens = int(round(kvcache.swa_kv_pool.size * ratio))
-    full_tokens, swa_tokens = _sync_opaque_host_tokens(
-        local_full_tokens, local_swa_tokens, attn_tp_group
-    )
+        full_tokens, swa_tokens = _sync_opaque_host_tokens(
+            local_full_tokens, local_swa_tokens, attn_tp_group
+        )
     if full_tokens == sys.maxsize:
         full_tokens = max(
             page_size, int(round(kvcache.full_kv_pool.size * memory.hicache_ratio))

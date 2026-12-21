@@ -133,7 +133,14 @@ def draft_swa_host_pool(cache: Any) -> Any:
     group = getattr(cache, "host_pool_group", None)
     if group is None:
         return None
-    return group.get_pool(PoolName.DRAFT_SWA)
+    entry_map = getattr(group, "entry_map", None)
+    if entry_map is not None:
+        entry = entry_map.get(PoolName.DRAFT_SWA)
+        return None if entry is None else entry.host_pool
+    try:
+        return group.get_pool(PoolName.DRAFT_SWA)
+    except KeyError:
+        return None
 
 
 def window_tokens(cache: Any, page_size: int) -> int:

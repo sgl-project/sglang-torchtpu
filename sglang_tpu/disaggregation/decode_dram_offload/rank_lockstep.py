@@ -36,22 +36,43 @@ class RankLockstep:
         group = scheduler.attn_tp_cpu_group
         if group is None or dist.get_world_size(group) == 1:
             group = None
-        pp_size = int(getattr(scheduler, "pp_size", 1) or 1)
+        pp_group = getattr(scheduler, "pp_group", None)
+        pp_size = 1
+        pp_rank = 0
+        pp_async_batch_depth = int(
+            getattr(getattr(scheduler, "server_args", None), "pp_async_batch_depth", 0)
+            or 0
+        )
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+            pp_size = int(parallel.pp_size)
+            pp_rank = int(parallel.pp_rank)
+            pp_async_batch_depth = int(parallel.pp_async_batch_depth)
+        except Exception:  # noqa: BLE001 - unit tests without initialized RuntimeContext
+            if pp_group is not None and getattr(pp_group, "world_size", 1) > 1:
+                pp_size = int(pp_group.world_size)
+                pp_rank = int(getattr(pp_group, "rank_in_group", 0))
+            else:
+                pp_size = int(getattr(scheduler, "pp_size", 1) or 1)
+                pp_rank = int(getattr(scheduler, "pp_rank", 0) or 0)
         if pp_size > 1:
             from sglang_tpu.disaggregation.decode_dram_offload.pp_lockstep import (
                 PPRankLockstep,
             )
 
             return PPRankLockstep(
-                pp_group=scheduler.pp_group,
-                pp_rank=int(scheduler.pp_rank),
+                pp_group=pp_group,
+                pp_rank=pp_rank,
                 pp_size=pp_size,
                 attn_tp_group=group,
-                pp_async_batch_depth=int(
-                    getattr(scheduler.server_args, "pp_async_batch_depth", 0) or 0
-                ),
+                pp_async_batch_depth=pp_async_batch_depth,
             )
         return cls(group)
+
+    def begin_step(self) -> None:
+        """Mark the start of one scheduler iteration (used by PP send window)."""
 
     def report(self, key: Tuple[str, int], values: Sequence[int]) -> None:
         """No-op outside PP lockstep (PPRankLockstep overrides to uplink)."""
@@ -62,6 +83,11 @@ class RankLockstep:
     def has_peer_failure(self, key: Tuple[str, int], *, ok_index: int = 1) -> bool:
         """Whether any downstream PP stage already reported failure for ``key``."""
         return False
+
+    def wait_peer_values(self, key: Tuple[str, int]) -> Optional[List[List[int]]]:
+        """Return all downstream PP stages' reported rows for ``key`` on PP0,
+        or None if any downstream stage has not reported yet."""
+        return None
 
     def reduce_keyed_min(
         self, items: Sequence[Tuple[Optional[Tuple[str, int]], List[int]]]

@@ -156,6 +156,8 @@ def pipeline_offload_refusal(
     prefill_workers: int,
     decode_peer_pp_size: int,
     prefill_pp_size: int,
+    decode_host_geometry: Optional[Sequence[Sequence[Any]]] = None,
+    prefill_host_geometry: Optional[Sequence[Sequence[Any]]] = None,
 ) -> Optional[str]:
     """Why a pipeline prefill refuses a decode for DRAM offload, or None."""
     mismatch = peer_switch_mismatch(decode_enabled=decode_enabled)
@@ -175,6 +177,16 @@ def pipeline_offload_refusal(
             f"set {tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE.name}={prefill_pp_size} "
             "or matching SGLANG_PP_LAYER_PARTITION on decode"
         )
+    if decode_host_geometry is not None and prefill_host_geometry is not None:
+        dec_norm = tuple(tuple(row) for row in decode_host_geometry)
+        pre_norm = tuple(tuple(row) for row in prefill_host_geometry)
+        if dec_norm != pre_norm:
+            return (
+                f"{_SWITCH.name}=1 over Raiden pipeline transfer: paired host "
+                f"pool geometry mismatch between prefill {pre_norm} and decode "
+                f"{dec_norm} (check SGLANG_PP_LAYER_PARTITION, page size, KV "
+                "dtype, and draft sidecar config on both roles)"
+            )
     return None
 
 
@@ -383,9 +395,11 @@ class DramOffloadChannel:
         """Logical page sizes and byte layouts of the actual host landing pools."""
         with self._lock:
             return tuple(
-                (pool.page_size, pool.size_per_token, pool.layout)
+                (int(pool.page_size), int(pool.size_per_token), str(pool.layout))
                 for pool in self._host_pools
                 if pool is not None
+                and hasattr(pool, "size_per_token")
+                and hasattr(pool, "layout")
             )
 
     def _host_transfer(self, *, swa: bool = False, draft_swa: bool = False):
@@ -496,8 +510,17 @@ class DramOffloadChannel:
             pending = self.pending_host_reads_locked()
             if not pending:
                 return
+            pending_rooms = {
+                room
+                for req_id in pending
+                if (room := self._mgr._room_of(req_id)) is not None
+            }
             with self._mgr._status_lock:
-                live_rooms = set(self._mgr.request_status)
+                # PPConsensusStore supports ``__contains__`` but not iteration;
+                # check only the pending room ids with ``in``.
+                live_rooms = {
+                    room for room in pending_rooms if room in self._mgr.request_status
+                }
             for req_id in pending:
                 transfer = self._read_transfers[req_id]
                 try:

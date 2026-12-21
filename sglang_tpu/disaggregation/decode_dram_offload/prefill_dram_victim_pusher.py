@@ -97,6 +97,19 @@ class _PushInFlight(msgspec.Struct):
     first_page: int = 0
     # The decode did not answer before the timeout.
     no_reply: bool = False
+    # Under PP lockstep, pushes wait in a lightweight pre-registration stage
+    # ("push_prep", seq) until every PP stage confirms it holds the leaf and
+    # exported host metadata, avoiding Raiden source-pin leaks on partial miss.
+    awaiting_prep: bool = False
+    prep_ok: bool = False
+    prep_uuid: int = 0
+    prep_path: Optional[List[int]] = None
+    prep_pages: List[int] = msgspec.field(default_factory=list)
+    prep_swa_pages: List[int] = msgspec.field(default_factory=list)
+    prep_with_draft: bool = False
+    prep_metadata: Optional[List[bytes]] = None
+    prep_swa_metadata: Optional[List[bytes]] = None
+    prep_draft_swa_metadata: Optional[List[bytes]] = None
 
 
 def victim_transfer_id(
@@ -221,16 +234,37 @@ class PrefillDramVictimPusher:
         self._pushed_len.clear()
 
     def retire_settled_pushes(self) -> None:
-        """Retire the pushes whose outcome every rank has."""
+        """Retire the pushes whose outcome every rank has (and on PP, finish
+        async pre-registration readiness checks before registering sources)."""
         if not self._pushes:
             return
         self._channel.drain_host_reads()
         now = time.monotonic()
-        pushes = list(self._pushes.values())
         if self._lockstep.is_pp:
-            # If any downstream PP stage already failed locally (e.g. missing
-            # host backup or failed registration), cancel unposted sources on
-            # every stage immediately instead of waiting for _ACK_TIMEOUT_S.
+            prep_pushes = [p for p in self._pushes.values() if p.awaiting_prep]
+            if prep_pushes:
+                prep_items = []
+                for push in prep_pushes:
+                    timed_out = now - push.sent_at > _ACK_TIMEOUT_S
+                    ok = push.prep_ok and not timed_out
+                    prep_items.append((("push_prep", push.seq), [1, int(ok)]))
+                prep_agreed = self._lockstep.reduce_keyed_min(prep_items)
+                for push, (ready, all_ok) in zip(prep_pushes, prep_agreed):
+                    if not ready:
+                        continue
+                    push.awaiting_prep = False
+                    self._lockstep.clear_report(("push_prep", push.seq))
+                    if not all_ok:
+                        push.stored = False
+                        continue
+                    self._register_and_send_prepared_push(push)
+        pushes = [p for p in self._pushes.values() if not p.awaiting_prep]
+        if not pushes:
+            return
+        if self._lockstep.is_pp:
+            # If any downstream PP stage already failed locally (e.g. failed
+            # registration or send), cancel unposted sources on every stage
+            # immediately instead of waiting for _ACK_TIMEOUT_S.
             cancel_flags = self._lockstep.reduce(
                 [
                     [int(self._lockstep.has_peer_failure(("push_done", push.seq)))]
@@ -291,6 +325,7 @@ class PrefillDramVictimPusher:
         prefix_missing: bool = False,
         no_reply: bool = False,
     ) -> None:
+        self._lockstep.clear_report(("push_prep", push.seq))
         self._lockstep.clear_report(("push_done", push.seq))
         self._channel.forget_host_reads(push.read_ids)
         del self._pushes[push.seq]
@@ -444,6 +479,23 @@ class PrefillDramVictimPusher:
             and swa_metadata is not None
             and draft_swa_metadata is not None
         )
+        if self._lockstep.is_pp:
+            # Agree asynchronously across all PP stages BEFORE registering
+            # Raiden read sources so a downstream stage missing the leaf/backup
+            # never pins PP0..PP(k-1) host sources for the 60s transfer timeout.
+            push.awaiting_prep = True
+            push.prep_ok = local_meta_ok
+            push.prep_uuid = uuid
+            push.prep_path = path
+            push.prep_pages = pages
+            push.prep_swa_pages = swa_pages
+            push.prep_with_draft = with_draft
+            push.prep_metadata = metadata
+            push.prep_swa_metadata = swa_metadata
+            push.prep_draft_swa_metadata = draft_swa_metadata
+            push.stored = None
+            self._lockstep.report(("push_prep", seq), [1, int(local_meta_ok)])
+            return
         agreed_meta_ok = self._lockstep.all(local_meta_ok)
         if not agreed_meta_ok:
             push.stored = False
@@ -467,6 +519,50 @@ class PrefillDramVictimPusher:
             page_metadata=metadata,
             swa_page_metadata=swa_metadata,
             first_page=first_page,
+        )
+        if with_draft:
+            send_kwargs["draft_swa_page_metadata"] = draft_swa_metadata
+        if not self._channel.send_victim_push(**send_kwargs):
+            push.stored = False
+
+    def _register_and_send_prepared_push(self, push: _PushInFlight) -> None:
+        """Register host pages and send VICTIM_PUSH once all PP stages agreed."""
+        pages = push.prep_pages
+        swa_pages = push.prep_swa_pages
+        path = push.prep_path
+        metadata = push.prep_metadata
+        swa_metadata = push.prep_swa_metadata
+        draft_swa_metadata = push.prep_draft_swa_metadata
+        with_draft = push.prep_with_draft
+        # Drop references to large lists once sent or failed.
+        push.prep_path = None
+        push.prep_pages = []
+        push.prep_swa_pages = []
+        push.prep_metadata = None
+        push.prep_swa_metadata = None
+        push.prep_draft_swa_metadata = None
+        if not push.prep_ok or push.leaf is None or path is None:
+            push.stored = False
+            return
+        push.registered = self._register_leaf_pages(
+            push, push.prep_uuid, pages, swa_pages
+        )
+        if not push.registered:
+            push.stored = False
+            return
+        send_kwargs: Dict[str, Any] = dict(
+            decode=push.decode,
+            prefill=self._namespace,
+            seq=push.seq,
+            tokens=path,
+            blocks=pages,
+            swa_blocks=swa_pages,
+            uuid=push.prep_uuid,
+            extra_key=push.leaf.key.extra_key,
+            cache_salt=push.leaf.key.cache_salt,
+            page_metadata=metadata,
+            swa_page_metadata=swa_metadata,
+            first_page=push.first_page,
         )
         if with_draft:
             send_kwargs["draft_swa_page_metadata"] = draft_swa_metadata

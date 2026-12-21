@@ -103,8 +103,15 @@ def _spec_allowed_on_raiden(
         return False
     draft_worker = getattr(scheduler, "draft_worker", None)
     if draft_worker is None:
-        pp_size = int(getattr(scheduler, "pp_size", 1) or 1)
-        pp_rank = int(getattr(scheduler, "pp_rank", 0) or 0)
+        try:
+            from sglang.srt.runtime_context import get_parallel
+
+            parallel = get_parallel()
+            pp_size = int(parallel.pp_size)
+            pp_rank = int(parallel.pp_rank)
+        except Exception:  # noqa: BLE001 - unit tests without runtime context
+            pp_size = int(getattr(scheduler, "pp_size", 1) or 1)
+            pp_rank = int(getattr(scheduler, "pp_rank", 0) or 0)
         return pp_size > 1 and pp_rank != pp_size - 1
     mode = draft_worker.hicache_draft_plan.mode
     if mode == HiCacheDraftMode.NONE:
@@ -112,8 +119,17 @@ def _spec_allowed_on_raiden(
     if mode != HiCacheDraftMode.SIDECAR or not hybrid_swa:
         return False
     host_group = getattr(tree_cache, "host_pool_group", None)
-    if host_group is not None and host_group.get_pool(PoolName.DRAFT) is not None:
-        return False
+    if host_group is not None:
+        entry_map = getattr(host_group, "entry_map", None)
+        if entry_map is not None:
+            has_full_draft = PoolName.DRAFT in entry_map
+        else:
+            try:
+                has_full_draft = host_group.get_pool(PoolName.DRAFT) is not None
+            except KeyError:
+                has_full_draft = False
+        if has_full_draft:
+            return False
     return True
 
 

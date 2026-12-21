@@ -19,6 +19,8 @@ Covers:
 
 from __future__ import annotations
 
+import copy
+import json
 import queue
 import threading
 import time
@@ -27,6 +29,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
+import torch.distributed as dist
 from parameterized import parameterized
 
 from sglang.srt.disaggregation.base.conn import KVPoll
@@ -39,6 +42,8 @@ from sglang_tpu import pd_decode_swa_hicache
 from sglang_tpu.disaggregation.decode_dram_offload import (
     dram_offload_hooks,
     pp_lockstep,
+    prefill_dram_prefix_puller,
+    prefill_dram_victim_pusher,
     radix_host_ops,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_victim_receiver import (
@@ -63,6 +68,7 @@ from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
     PrefixRegistration,
 )
 from sglang_tpu.disaggregation.raiden.serde import (
+    MessageTag,
     PrefixDrop,
     PrefixPull,
     PrefixReady,
@@ -126,7 +132,9 @@ class _RankPPGroup:
     def send_object(self, obj, dst: int, async_send: bool = False, tag: int = 0):
         assert dst == self._rank + 1
         assert tag == DRAM_OFFLOAD_PP_SYNC_TAG
-        self._shared._links[dst].put(obj)
+        # Deep-copy like Gloo serialization so caller mutations (e.g. del agreed[...])
+        # cannot corrupt what the downstream rank receives.
+        self._shared._links[dst].put(copy.deepcopy(obj))
         return [_CompletedWork()] if async_send else None
 
     def recv_object(self, src: int, tag: int = 0):
@@ -288,20 +296,327 @@ class TestPPLockstep(CustomTestCase):
         self.assertFalse(ls0.has_peer_failure(("push_done", 1)))
 
     def test_rank_lockstep_of_selects_pp_lockstep_for_pp_gt_1(self) -> None:
+        """Production Scheduler exposes pp_group + RuntimeContext get_parallel(),
+        not scheduler.pp_size / scheduler.pp_rank."""
         grp = _ThreadPPGroup(2).for_rank(0)
         scheduler = SimpleNamespace(
             attn_tp_cpu_group=None,
-            pp_size=2,
-            pp_rank=0,
             pp_group=grp,
-            server_args=SimpleNamespace(pp_async_batch_depth=2),
+            server_args=SimpleNamespace(pp_async_batch_depth=0),
         )
-        with patch.object(
-            pp_lockstep, "PPDramUplinkStore", return_value=_FakeUplink(2).view(0)
+        parallel = SimpleNamespace(pp_size=8, pp_rank=0, pp_async_batch_depth=1)
+        with (
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=parallel,
+            ),
+            patch.object(
+                pp_lockstep, "PPDramUplinkStore", return_value=_FakeUplink(8).view(0)
+            ),
         ):
             lockstep = RankLockstep.of(scheduler)
         self.assertIsInstance(lockstep, PPRankLockstep)
         self.assertTrue(lockstep.is_pp)
+        self.assertEqual(lockstep._pp_size, 8)
+        self.assertEqual(lockstep._send_window.rounds, 9)
+
+    def test_pp_begin_step_batches_many_broadcasts_within_one_round(self) -> None:
+        """Regression for GPT-6.3 P0 #5: > (pp_size + async_depth) broadcasts
+        within a single scheduler step must NOT stall PPSyncSendWindow waiting
+        for PP1 before PP0 sends recv_reqs."""
+        wait_calls = []
+
+        class _BlockingWork:
+            def wait(self) -> None:
+                wait_calls.append(1)
+
+        sent = []
+        pp0_group = SimpleNamespace(
+            send_object=lambda data, dst, async_send=False, tag=0: (
+                sent.append(data),
+                [_BlockingWork()],
+            )[1]
+        )
+        ls0 = PPRankLockstep(
+            pp_group=pp0_group,
+            pp_rank=0,
+            pp_size=2,
+            pp_async_batch_depth=1,  # window rounds = 3
+            uplink=_FakeUplink(2).view(0),
+        )
+        # Single scheduler iteration issuing 12 broadcasts (e.g. 3 hybrid READY rooms).
+        ls0.begin_step()
+        for i in range(12):
+            ls0.reduce([[i]], dist.ReduceOp.MIN)
+        # No send should have been waited on during this single step!
+        self.assertEqual(len(wait_calls), 0)
+        self.assertEqual(len(sent), 12)
+        # Advancing 2 more steps stays within window=3; the 4th step drains step 1's 12 sends.
+        ls0.begin_step()
+        self.assertEqual(len(wait_calls), 0)
+        ls0.begin_step()
+        self.assertEqual(len(wait_calls), 0)
+        ls0.begin_step()
+        self.assertEqual(len(wait_calls), 12)
+
+    def test_pp_covered_offer_abort_race_stays_in_lockstep(self) -> None:
+        """Regression for GPT-6.3 P0 #6: if PP1 loses its local channel offer
+        on abort after reporting it, PP1 still drops the covered offer via
+        agreed row[1] <= covered without requesting an extra reduction wave."""
+        shared = _ThreadPPGroup(2)
+        uplink = _FakeUplink(2)
+        ls0 = PPRankLockstep(
+            pp_group=shared.for_rank(0), pp_rank=0, pp_size=2, uplink=uplink.view(0)
+        )
+        ls1 = PPRankLockstep(
+            pp_group=shared.for_rank(1), pp_rank=1, pp_size=2, uplink=uplink.view(1)
+        )
+        # Both ranks already reported offer len=1 for ROOM; PP1 then lost its local offer.
+        ls1.report(("offer", ROOM), [1, 1, -1, 0, 0])
+
+        def _make_puller(rank: int, ls: PPRankLockstep, has_offer: bool):
+            cache = SimpleNamespace(
+                match_prefix=lambda _params: SimpleNamespace(
+                    device_prefix_len=1, host_hit_length=0
+                )
+            )
+            host_pool = FakeHostPool(16)
+            ch = SimpleNamespace(
+                filtered_offers=0,
+                has_draft_swa=False,
+                take_prefix_offer=lambda room: ([0], []) if has_offer else None,
+                note_covered_prefix=lambda room, pages: None,
+                resolve_prefix_pull=lambda room: None,
+                forget_covered_prefix=lambda room: None,
+                drain_host_reads=lambda: None,
+            )
+            ctx = DramOffloadWorkerContext(
+                cache=cache,
+                host_pool=host_pool,
+                page_size=1,
+                channel=ch,
+                lockstep=ls,
+            )
+            return PrefillDramPrefixPuller(ctx)
+
+        p0 = _make_puller(0, ls0, has_offer=True)
+        p1 = _make_puller(1, ls1, has_offer=False)
+        req = SimpleNamespace(
+            bootstrap_room=ROOM,
+            origin_input_ids=[1, 2, 3],
+            extra_key=None,
+            cache_salt=None,
+        )
+        errors = []
+
+        def _run(puller, ls):
+            try:
+                ls.begin_step()
+                puller.advance([req], waiting_reqs=[])
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t0 = threading.Thread(target=_run, args=(p0, ls0))
+        t1 = threading.Thread(target=_run, args=(p1, ls1))
+        t0.start()
+        t1.start()
+        t0.join(timeout=5.0)
+        t1.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        self.assertFalse(t0.is_alive())
+        self.assertFalse(t1.is_alive())
+        self.assertEqual(p0._plans, {})
+        self.assertEqual(p1._plans, {})
+
+    def test_pp_downstream_alloc_miss_enqueues_aligned_zombie_placeholder(
+        self,
+    ) -> None:
+        """Regression for GPT-6.3 P0 #7: if PP0 reserves landing pages and PP1
+        misses local allocation, both stages enqueue a zombie on discard and
+        retire it cleanly in lockstep without leaking PP0's host pages."""
+        shared = _ThreadPPGroup(2)
+        uplink = _FakeUplink(2)
+        ls0 = PPRankLockstep(
+            pp_group=shared.for_rank(0), pp_rank=0, pp_size=2, uplink=uplink.view(0)
+        )
+        ls1 = PPRankLockstep(
+            pp_group=shared.for_rank(1), pp_rank=1, pp_size=2, uplink=uplink.view(1)
+        )
+
+        def _make_puller(ls: PPRankLockstep, cap: int):
+            pool = FakeHostPool(cap)
+            cache = SimpleNamespace(
+                evict_host=lambda n, comp: 0,
+                dec_host_lock_ref=lambda *a: None,
+            )
+            ch = SimpleNamespace(
+                has_draft_swa=False,
+                filtered_offers=0,
+                drain_host_reads=lambda: None,
+                poll_host_reads=lambda rids: True if not rids else None,
+                prefix_req_id=lambda room, swa=False, draft_swa=False: f"{room}#px",
+                drop_prefix_pull=lambda *a, **kw: None,
+                resolve_prefix_pull=lambda room: None,
+            )
+            ctx = DramOffloadWorkerContext(
+                cache=cache,
+                host_pool=pool,
+                page_size=1,
+                channel=ch,
+                lockstep=ls,
+            )
+            puller = PrefillDramPrefixPuller(ctx)
+            puller._plans[ROOM] = prefill_dram_prefix_puller.DramPrefixPullPlan(
+                plan_id=1,
+                first_page=0,
+                num_pages=4,
+                remote=[0, 1, 2, 3],
+                have_indices=torch.empty(0, dtype=torch.int64),
+                locks=[],
+                decode_endpoint=None,
+            )
+            return puller, pool
+
+        p0, pool0 = _make_puller(ls0, cap=16)
+        p1, pool1 = _make_puller(ls1, cap=0)  # PP1 allocation misses
+
+        def _reserve(puller, ls):
+            ls.begin_step()
+            ok = puller._reserve_host_landing(ROOM)
+            self.assertTrue(ok)
+            puller._discard_plan(ROOM, puller._plans.pop(ROOM))
+
+        t0 = threading.Thread(target=_reserve, args=(p0, ls0))
+        t1 = threading.Thread(target=_reserve, args=(p1, ls1))
+        t0.start()
+        t1.start()
+        t0.join(timeout=5.0)
+        t1.join(timeout=5.0)
+        self.assertEqual(len(p0._zombies), 1)
+        self.assertEqual(len(p1._zombies), 1)
+        self.assertIsNotNone(p0._zombies[0].new_indices)
+        self.assertIsNone(p1._zombies[0].new_indices)
+        self.assertEqual(pool0.used, 4)
+
+        # Two steps: step 1 uplinks PP1's settled placeholder, step 2 frees both.
+        for _ in range(2):
+            t0 = threading.Thread(
+                target=lambda: (ls0.begin_step(), p0.free_settled_host_landings())
+            )
+            t1 = threading.Thread(
+                target=lambda: (ls1.begin_step(), p1.free_settled_host_landings())
+            )
+            t0.start()
+            t1.start()
+            t0.join(timeout=5.0)
+            t1.join(timeout=5.0)
+        self.assertEqual(p0._zombies, [])
+        self.assertEqual(p1._zombies, [])
+        self.assertEqual(pool0.used, 0)
+        self.assertEqual(pool1.used, 0)
+
+    def test_pp_victim_push_prep_prevents_registration_on_downstream_miss(
+        self,
+    ) -> None:
+        """Regression for GPT-6.3 P1 pin-pressure: PP0 must NOT call
+        register_host_read until PP1 reports push_prep ready=1, ok=1."""
+        shared = _ThreadPPGroup(2)
+        uplink = _FakeUplink(2)
+        ls0 = PPRankLockstep(
+            pp_group=shared.for_rank(0), pp_rank=0, pp_size=2, uplink=uplink.view(0)
+        )
+        ls1 = PPRankLockstep(
+            pp_group=shared.for_rank(1), pp_rank=1, pp_size=2, uplink=uplink.view(1)
+        )
+        reg_calls = []
+
+        def _make_pusher(rank: int, ls: PPRankLockstep):
+            ch = SimpleNamespace(
+                has_draft_swa=False,
+                export_host_metadata=lambda pages, **kw: [b"" for _ in pages],
+                register_host_read=lambda *a, **kw: (reg_calls.append(rank), True)[1],
+                send_victim_push=lambda **kw: True,
+                drain_host_reads=lambda: None,
+                victim_reply=lambda seq: None,
+                victim_prefix_missing=lambda seq: False,
+                cancel_unposted_sources=lambda rids: None,
+                poll_host_reads=lambda rids: True if not rids else None,
+                forget_host_reads=lambda rids: None,
+                forget_victim=lambda seq: None,
+            )
+            cache = SimpleNamespace(
+                cache_controller=SimpleNamespace(
+                    mem_pool_host=SimpleNamespace(available_size=lambda: 0)
+                ),
+                tree_core=SimpleNamespace(root_node=object()),
+            )
+            ctx = DramOffloadWorkerContext(
+                cache=cache,
+                host_pool=FakeHostPool(16),
+                page_size=1,
+                channel=ch,
+                lockstep=ls,
+            )
+            return prefill_dram_victim_pusher.PrefillDramVictimPusher(ctx)
+
+        pushers = [None, None]
+        t0 = threading.Thread(
+            target=lambda: pushers.__setitem__(0, _make_pusher(0, ls0))
+        )
+        t1 = threading.Thread(
+            target=lambda: pushers.__setitem__(1, _make_pusher(1, ls1))
+        )
+        t0.start()
+        t1.start()
+        t0.join(timeout=5.0)
+        t1.join(timeout=5.0)
+        p0, p1 = pushers
+
+        class _WeakLeaf:
+            def __init__(self, leaf_id: int) -> None:
+                self.id = leaf_id
+                self.key = SimpleNamespace(extra_key=None, cache_salt=None)
+                self.parent = None
+
+        fake_leaf = _WeakLeaf(1)
+        p0._under_host_pressure = lambda: True
+        p1._under_host_pressure = lambda: False
+        p0._pick_coldest_host_leaf = lambda: (
+            ("10.0.0.2", 31000),
+            fake_leaf,
+            [10, 11],
+            [0, 1],
+            [],
+        )
+        p1._pick_coldest_host_leaf = lambda: None
+        p1._find_host_leaf_by_manifest = lambda *a: None
+
+        with (
+            patch.object(prefill_dram_victim_pusher, "lock_host_path", return_value=[]),
+            patch.object(
+                prefill_dram_victim_pusher, "unlock_host_path", return_value=None
+            ),
+        ):
+            for step in range(3):
+                if step > 0:
+                    p0._under_host_pressure = lambda: False
+                t0 = threading.Thread(
+                    target=lambda: (ls0.begin_step(), p0.advance(serving=True))
+                )
+                t1 = threading.Thread(
+                    target=lambda: (ls1.begin_step(), p1.advance(serving=True))
+                )
+                t0.start()
+                t1.start()
+                t0.join(timeout=5.0)
+                t1.join(timeout=5.0)
+
+        # Neither stage should have registered any Raiden source read!
+        self.assertEqual(reg_calls, [])
+        self.assertEqual(p0._pushes, {})
+        self.assertEqual(p1._pushes, {})
+        self.assertEqual(p0.stats["declined"], 1)
+        self.assertEqual(p1.stats["declined"], 1)
 
 
 # ---------------------------------------------------------------------------
@@ -770,15 +1085,179 @@ class TestDraftSwaOffloadRoundTrip(CustomTestCase):
         self.assertNotIn(f"{ROOM}#pxs", swa.transfer.withdrawn)
         self.assertIn(f"{ROOM}#pxd", draft_swa.transfer.withdrawn)
 
-    def test_draft_swa_host_pool_lookup(self) -> None:
-        draft_pool = FakeHostPool(64)
-        cache = SimpleNamespace(
-            host_pool_group=SimpleNamespace(
-                get_pool=lambda name: draft_pool if name == PoolName.DRAFT_SWA else None
+    def test_draft_swa_host_pool_lookup_uses_real_host_pool_group_contract(
+        self,
+    ) -> None:
+        """Regression for GPT-6.3 P0 #2: real HostPoolGroup.get_pool raises
+        KeyError for absent pools; draft_swa_host_pool and startup_validation
+        must check entry_map without raising."""
+        from sglang.srt.mem_cache.pool_host.group import HostPoolGroup
+
+        def _entry(name, pool):
+            return SimpleNamespace(
+                name=name,
+                host_pool=pool,
+                is_primary_index_anchor=(name == PoolName.KV),
+            )
+
+        kv_pool = SimpleNamespace(
+            layout="page_first",
+            page_size=256,
+            device="cpu",
+            size=256,
+            logical_size=256,
+            can_use_write_back_jit=False,
+        )
+        draft_pool = SimpleNamespace(
+            layout="page_first",
+            page_size=256,
+            device="cpu",
+            size=256,
+            logical_size=256,
+            can_use_write_back_jit=False,
+        )
+        group_without_draft = HostPoolGroup([_entry(PoolName.KV, kv_pool)])
+        self.assertIsNone(
+            radix_host_ops.draft_swa_host_pool(
+                SimpleNamespace(host_pool_group=group_without_draft)
             )
         )
-        self.assertIs(radix_host_ops.draft_swa_host_pool(cache), draft_pool)
+        group_with_draft_swa = HostPoolGroup(
+            [_entry(PoolName.KV, kv_pool), _entry(PoolName.DRAFT_SWA, draft_pool)]
+        )
+        self.assertIs(
+            radix_host_ops.draft_swa_host_pool(
+                SimpleNamespace(host_pool_group=group_with_draft_swa)
+            ),
+            draft_pool,
+        )
         self.assertIsNone(radix_host_ops.draft_swa_host_pool(SimpleNamespace()))
+
+        # startup_validation._spec_allowed_on_raiden must not crash on missing PoolName.DRAFT.
+        from sglang_tpu.disaggregation.decode_dram_offload import startup_validation
+
+        sched = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(
+                is_none=lambda: False, supports_pd_decode_swa_hicache=lambda: True
+            ),
+            draft_worker=SimpleNamespace(
+                hicache_draft_plan=HiCacheDraftPlan(mode=HiCacheDraftMode.SIDECAR)
+            ),
+        )
+        self.assertTrue(
+            startup_validation._spec_allowed_on_raiden(
+                scheduler=sched,
+                tree_cache=SimpleNamespace(host_pool_group=group_with_draft_swa),
+                hybrid_swa=True,
+            )
+        )
+
+    def test_drain_host_reads_works_with_non_iterable_pp_consensus_store(self) -> None:
+        """Regression for GPT-6.3 P0 #4: PPConsensusStore supports `in` but not
+        iteration (`set(request_status)` raised KeyError(0))."""
+
+        class _NonIterableStatusStore:
+            def __init__(self, rooms):
+                self._rooms = set(rooms)
+
+            def __contains__(self, room):
+                return room in self._rooms
+
+            def __getitem__(self, room):
+                if room not in self._rooms:
+                    raise KeyError(room)
+                return KVPoll.WaitingForInput
+
+        mgr = prefill_manager()
+        mgr.request_status = _NonIterableStatusStore({ROOM})
+        full = FakeHostPool(16)
+        mgr.dram_offload_channel.bind_host_pools(full)
+        self.assertTrue(
+            mgr.dram_offload_channel.register_host_read(f"{ROOM}#px", 1, [0])
+        )
+        full.transfer.complete("sent")
+        mgr.dram_offload_channel.drain_host_reads()
+        self.assertNotIn(f"{ROOM}#px", mgr.dram_offload_channel._reads)
+
+    def test_pipeline_host_geometry_mismatch_and_cleared_room_rejected(self) -> None:
+        """Regression for GPT-6.3 P1 geometry validation & cleared-room guard."""
+        with SWITCH.override(True):
+            refusal = raiden_offload.pipeline_offload_refusal(
+                decode_enabled=True,
+                decode_attn_tp=8,
+                prefill_workers=8,
+                decode_peer_pp_size=8,
+                prefill_pp_size=8,
+                decode_host_geometry=[
+                    (256, 4096, "page_first"),
+                    (256, 12288, "page_first"),
+                ],
+                prefill_host_geometry=[
+                    (256, 4096, "page_first"),
+                    (256, 10240, "page_first"),
+                ],
+            )
+            self.assertIsNotNone(refusal)
+            self.assertIn("geometry mismatch", refusal)
+
+        # Cleared room must not recreate decode_addr or accept_prefix_offer.
+        mgr = prefill_manager()
+        mgr.pp_size = 8
+        mgr._cleared_rooms = {ROOM: time.monotonic()}
+        pre_pipe = object.__new__(pool_transfer.RaidenPoolTransfer)
+        pre_pipe.manager = mgr
+        pre_pipe.producer = True
+        pre_pipe.rank = 0
+        pre_pipe.workers = 8
+        pre_pipe.replies = {}
+        pre_pipe.sent = {}
+        pre_pipe.early = {}
+        pre_pipe.stage = {}
+        pre_pipe.stripe = None
+        pre_pipe._prefix_pages = lambda room: 0
+        pre_pipe._reply = lambda room: None
+        msg = [
+            MessageTag.PIPELINE_REQ,
+            str(ROOM).encode(),
+            b"tcp://10.0.0.2:31000",
+            json.dumps(
+                {
+                    "attn_tp_size": 8,
+                    "attn_tp_rank": 0,
+                    "kv_offload": True,
+                    "offload_peer_pp_size": 8,
+                    "prefix_blocks": [1, 2],
+                    "prefix_swa_blocks": [3],
+                }
+            ).encode(),
+        ]
+        with SWITCH.override(True):
+            pre_pipe._on_producer_message(ROOM, msg)
+        self.assertNotIn(ROOM, mgr._prefill.decode_addr)
+        self.assertIsNone(mgr.dram_offload_channel.take_prefix_offer(ROOM))
+
+    def test_agentx_offload_recipe_passes_hicache_swa_fraction_validator(self) -> None:
+        """Regression for GPT-6.3 P0 #1: default prefill recipe uses ratio-based
+        HiCache without hicache_size and must pass validate_hicache_swa_fraction."""
+        import importlib
+
+        from sglang.srt.arg_groups.hicache_hook import validate_hicache_swa_fraction
+        from sglang.srt.server_args import ServerArgs
+
+        with patch.dict("os.environ", {"PREFILL_HICACHE_GB": ""}, clear=False):
+            import benchmark.tpu.recipe.configs.muse_spark.pd_singlehost_pp8_agentx_dflash_offload as recipe
+
+            importlib.reload(recipe)
+            for cfg in (recipe.PREFILL_CONFIG, recipe.DECODE_CONFIG):
+                args = cfg["server_args"]
+                sa = ServerArgs(
+                    model_path=args["model_path"],
+                    enable_hierarchical_cache=args["enable_hierarchical_cache"],
+                    hicache_ratio=args.get("hicache_ratio", 2.0),
+                    hicache_size=args.get("hicache_size", 0),
+                    hicache_swa_fraction=args.get("hicache_swa_fraction"),
+                )
+                validate_hicache_swa_fraction(sa)
 
     def test_rank7_victim_push_and_receive_transfer_draft_swa_with_same_manifest(
         self,

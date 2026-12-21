@@ -2149,14 +2149,17 @@ class RaidenPoolTransfer:
                     prefix_blocks, prefix_swa_blocks = (
                         offload_channel.offered_blocks_for_pipeline_locked(room, peer)
                     )
+                paired_extra: dict[str, Any] = {}
+                geom_fn = getattr(offload_channel, "host_pool_geometry", None)
+                if callable(geom_fn):
+                    geom = geom_fn()
+                    if geom:
+                        paired_extra["offload_host_geometry"] = [list(g) for g in geom]
                 if prefix_blocks or prefix_swa_blocks:
-                    consumer_bytes = json.dumps(
-                        base_consumer
-                        | dict(
-                            prefix_blocks=prefix_blocks,
-                            prefix_swa_blocks=prefix_swa_blocks,
-                        )
-                    ).encode()
+                    paired_extra["prefix_blocks"] = prefix_blocks
+                    paired_extra["prefix_swa_blocks"] = prefix_swa_blocks
+                if paired_extra:
+                    consumer_bytes = json.dumps(base_consumer | paired_extra).encode()
             self._send(
                 peer,
                 [
@@ -2267,21 +2270,40 @@ class RaidenPoolTransfer:
             raise ValueError("A pipeline request must target a prefill worker")
         endpoint = msg[2].decode()
         consumer = json.loads(msg[3])
+        offload_channel = getattr(mgr, "dram_offload_channel", None)
+        is_paired = (
+            offload_channel is not None
+            and consumer.get("attn_tp_rank") is not None
+            and int(consumer["attn_tp_rank"]) == self.rank
+        )
+        prefill_geom = None
+        if is_paired and "offload_host_geometry" in consumer:
+            geom_fn = getattr(offload_channel, "host_pool_geometry", None)
+            if callable(geom_fn):
+                g = geom_fn()
+                if g:
+                    prefill_geom = g
         refusal = raiden_offload.pipeline_offload_refusal(
             decode_enabled=bool(consumer.get("kv_offload", False)),
             decode_attn_tp=int(consumer.get("attn_tp_size", 0)),
             prefill_workers=self.workers,
             decode_peer_pp_size=int(consumer.get("offload_peer_pp_size", 1)),
             prefill_pp_size=mgr.pp_size,
+            decode_host_geometry=consumer.get("offload_host_geometry")
+            if is_paired
+            else None,
+            prefill_host_geometry=prefill_geom,
         )
         if refusal is not None:
             raise ValueError(refusal)
-        offload_channel = getattr(mgr, "dram_offload_channel", None)
-        if offload_channel is not None and int(consumer["attn_tp_rank"]) == self.rank:
+        if is_paired:
             decode_ip, decode_port = _parse_tcp_endpoint(endpoint)
             prefix_blocks = [int(x) for x in consumer.get("prefix_blocks", ())]
             prefix_swa_blocks = [int(x) for x in consumer.get("prefix_swa_blocks", ())]
             with mgr._state_lock:
+                cleared = getattr(mgr, "_cleared_rooms", None)
+                if room in mgr._aborted or (cleared is not None and room in cleared):
+                    return
                 mgr._prefill.decode_addr[room] = (decode_ip, decode_port)
                 offload_channel.accept_prefix_offer_locked(
                     room, prefix_blocks, prefix_swa_blocks

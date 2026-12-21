@@ -142,6 +142,7 @@ def _settle_host_transfers(extension: DramOffloadExtension) -> None:
     release) must still retire the transfers in flight, or the engine never
     goes idle."""
     if isinstance(extension, PrefillDramOffloadExtension):
+        extension.recall._lockstep.begin_step()
         extension.recall.free_settled_host_landings()
         extension.push.retire_settled_pushes()
     else:
@@ -207,6 +208,7 @@ def _move_bootstrapped(upstream: Callable, queue: Any, *args, **kwargs) -> Any:
     end before the step, settle the requests that left bootstrap after it."""
     scheduler = queue.scheduler
     extension = _extension(scheduler.tree_cache)
+    extension.recall._lockstep.begin_step()
     serving = (
         bool(queue.queue or scheduler.waiting_queue)
         or not scheduler.running_batch.is_empty()

@@ -14,6 +14,7 @@ staging slot on either role.
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import msgspec
@@ -103,6 +104,12 @@ class DramPrefixPullPlan(msgspec.Struct):
     # Set once every rank saw the read settle: True only if it succeeded everywhere.
     agreed_done: Optional[bool] = None
     ready: Optional[PrefixRegistration] = None
+    # Monotonic timestamp when PREFIX_PULL was asked (for PP READY timeout).
+    asked_at: float = 0.0
+    # True once _reserve_host_landing succeeded globally across ranks, so
+    # every rank enqueues a zombie on discard even if a downstream PP stage
+    # missed local allocation (keeping _zombies lengths identical).
+    landing_reserved: bool = False
 
 
 class _RecalledPrefixPin(msgspec.Struct, frozen=True):
@@ -226,8 +233,21 @@ class PrefillDramPrefixPuller:
             plan = self._plans.get(room)
             if plan is None:
                 offered = row[0]
-                if offered and not self._drop_covered_offer(room):
-                    if is_pp and (row[1] != -row[2] or row[3] != -row[4]):
+                if offered:
+                    covered = self._covered_pages.get(room)
+                    if is_pp and covered is not None and row[1] <= covered:
+                        # Decide covered-offer drop from agreed offer length
+                        # (row[1]), never local offer presence, so a downstream
+                        # stage that lost its channel state on abort still
+                        # takes the exact same branch as PP0.
+                        if self._offered.pop(room, None) is not None:
+                            self._filtered_here += 1
+                            self.stats["filtered_offers"] += 1
+                        self._channel.resolve_prefix_pull(room)
+                        self._clear_room_reports(room)
+                    elif not is_pp and self._drop_covered_offer(room):
+                        pass
+                    elif is_pp and (row[1] != -row[2] or row[3] != -row[4]):
                         self._offered.pop(room, None)
                         self._channel.resolve_prefix_pull(room)
                         self._clear_room_reports(room)
@@ -298,6 +318,20 @@ class PrefillDramPrefixPuller:
         if not plan.started:
             if plan.decode_endpoint is None:
                 return ("ready", room), [_REFUSED, *pad1]
+            # On PP, consensus polling never calls Raiden's ordinary sender
+            # poll that enforces bootstrap_timeout on an open recall. Abandon
+            # cleanly before the bootstrap deadline so the request falls back
+            # to recomputing the prompt instead of failing the room.
+            if self._lockstep.is_pp and plan.asked_at > 0.0:
+                timeout = float(getattr(self._channel, "ready_timeout_s", 0.0) or 0.0)
+                if timeout <= 0.0:
+                    mgr = getattr(self._channel, "_mgr", None)
+                    timeout = max(
+                        10.0,
+                        0.5 * float(getattr(mgr, "bootstrap_timeout", 60.0) or 60.0),
+                    )
+                if time.monotonic() - plan.asked_at > timeout:
+                    return ("ready", room), [_REFUSED, *pad1]
             ready = self._channel.prefix_ready(room)
             if ready is None:
                 return ("ready", room), [_NO_ANSWER, *pad1]
@@ -461,6 +495,8 @@ class PrefillDramPrefixPuller:
                 plan.decode_endpoint = self._channel.ask_prefix_pull(
                     room, plan.first_page, plan.num_pages
                 )
+                if plan.decode_endpoint is not None:
+                    plan.asked_at = time.monotonic()
         sent = self._lockstep.reduce(
             [[int(self._plans[room].decode_endpoint is not None)] for room in asked],
             dist.ReduceOp.MIN,
@@ -622,13 +658,17 @@ class PrefillDramPrefixPuller:
         return (
             sum(p.num_pages * self._page_size for p in self._plans.values())
             + sum(p.num_tokens for p in self._pins.values())
-            + sum(len(p.new_indices) for p in self._zombies)
+            + sum(
+                len(p.new_indices) for p in self._zombies if p.new_indices is not None
+            )
         )
 
     def _inflight_swa_tokens(self) -> int:
         """Window tokens reserved by pulls not yet admitted, zombies included."""
         return self._page_size * sum(
-            len(p.swa_remote) for p in (*self._plans.values(), *self._zombies)
+            len(p.swa_remote)
+            for p in (*self._plans.values(), *self._zombies)
+            if p in self._plans.values() or p.swa_indices is not None
         ) + sum(p.swa_tokens for p in self._pins.values())
 
     def _reserve_host_landing(self, room: int) -> bool:
@@ -648,17 +688,22 @@ class PrefillDramPrefixPuller:
             self._abandon_pull(room)
             return False
         plan.new_indices, plan.swa_indices = landings
+        plan.landing_reserved = True
         return True
 
     def _make_host_room(self, pool: Any, tokens: int, component: ComponentType) -> None:
         """Evict from ``pool`` until every rank has room for ``tokens``; full
-        pages the device still holds are reclaimed when eviction is not enough."""
+        pages the device still holds are reclaimed when eviction is not enough.
+
+        Under PP lockstep, only evict the PP0-broadcast ``short`` amount so no
+        downstream stage performs unilateral extra eviction that could diverge
+        radix-tree victim sets; if a downstream stage still lacks room after
+        the agreed eviction, ``alloc_host_pages_agreed`` returns a zero-alloc
+        placeholder and the recall declines cleanly across all stages.
+        """
         if not tokens:
             return
-        local_short = max(0, tokens - pool.available_size())
-        short = self._lockstep.max(local_short)
-        if self._lockstep.is_pp:
-            short = max(short, local_short)
+        short = self._lockstep.max(max(0, tokens - pool.available_size()))
         if not short:
             return
         freed = self._cache.evict_host(short, component)
@@ -801,8 +846,12 @@ class PrefillDramPrefixPuller:
         # starts. A pull starts its full pages' read first.
         self._drop_unstarted_decode_reads(room, plan)
         unlock_host_path(self._cache, plan.locks)
-        if plan.new_indices is not None:
+        if plan.landing_reserved or plan.new_indices is not None:
             # Freed by free_settled_host_landings once every rank's read settled.
+            # Enqueue on every stage whenever landing_reserved holds, even if a
+            # downstream PP stage missed local allocation, so _zombies lists
+            # stay aligned across PP stages and the missing stage immediately
+            # reports settled=1 via _read_still_pending([]).
             self._zombies.append(plan)
 
     def _free_landing(self, plan: DramPrefixPullPlan) -> None:

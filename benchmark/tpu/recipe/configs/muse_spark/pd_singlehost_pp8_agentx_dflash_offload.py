@@ -74,7 +74,6 @@ _COMMON_ARGS = {
     "hicache_io_backend": "raiden",
     "hicache_mem_layout": "page_first_fused",
     "hicache_write_policy": "write_through",
-    "hicache_swa_fraction": HICACHE_SWA_FRACTION,
     "enable_metrics": True,
     "skip_server_warmup": True,
     "sampling_backend": "pytorch",
@@ -113,7 +112,14 @@ PREFILL_CONFIG["server_args"].update(
     schedule_policy="fcfs",
     prefill_chunk_share_min_tokens=1024,
     hicache_ratio=PREFILL_HICACHE_RATIO,
-    **(dict(hicache_size=PREFILL_HICACHE_GB) if PREFILL_HICACHE_GB is not None else {}),
+    **(
+        dict(
+            hicache_size=PREFILL_HICACHE_GB,
+            hicache_swa_fraction=HICACHE_SWA_FRACTION,
+        )
+        if PREFILL_HICACHE_GB is not None
+        else {}
+    ),
     enable_session_radix_cache=True,
     session_id_header="X-Correlation-ID",
     session_leaf_at_prompt_end=True,
@@ -156,6 +162,7 @@ DECODE_CONFIG["server_args"].update(
     disaggregation_mode="decode",
     disaggregation_decode_enable_radix_cache=True,
     hicache_size=DECODE_HICACHE_GB,
+    hicache_swa_fraction=HICACHE_SWA_FRACTION,
     max_running_requests=DECODE_MAX_RUNNING,
     torch_compile_max_bs=DECODE_MAX_RUNNING,
     tpu_compile_bs=_DECODE_BS,

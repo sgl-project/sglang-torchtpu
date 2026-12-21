@@ -274,15 +274,28 @@ class PPRankLockstep(RankLockstep):
         self._send_window = PPSyncSendWindow(
             rounds=self._pp_size + max(0, int(pp_async_batch_depth))
         )
+        self._in_step_round = False
         self._uplink = (
             uplink
             if uplink is not None
             else PPDramUplinkStore(self._pp_size, self._pp_rank, self._pp_group)
         )
 
+    def begin_step(self) -> None:
+        """Open one ``PPSyncSendWindow`` round per scheduler iteration.
+
+        All broadcasts issued within a single ``move_bootstrapped`` or paused
+        tick share the same window slot so multi-room recall steps (which can
+        issue > ``pp_size + pp_async_batch_depth`` broadcasts in one step)
+        never block PP0 before it forwards ``recv_reqs`` to PP1.
+        """
+        self._send_window.begin_round()
+        self._in_step_round = True
+
     def _pp_broadcast(self, data: Any) -> Any:
         """Forward ``data`` from PP0 down ``PP0 -> PP1 -> ... -> PP(N-1)``."""
-        self._send_window.begin_round()
+        if not self._in_step_round:
+            self._send_window.begin_round()
         if self._pp_rank > 0:
             data = self._pp_group.recv_object(
                 src=self._pp_rank - 1,
@@ -331,6 +344,16 @@ class PPRankLockstep(RankLockstep):
             and row[ok_index] == 0
             for row in self._uplink.collect_peers(key)
         )
+
+    def wait_peer_values(self, key: PhaseKey) -> Optional[List[List[int]]]:
+        """Return all downstream stages' reported rows for ``key`` on PP0, or
+        None until every stage ``1..pp_size-1`` has reported."""
+        if self._pp_rank != 0:
+            return None
+        peers = self._uplink.collect_peers(key)
+        if any(row is None for row in peers):
+            return None
+        return [list(row) for row in peers if row is not None]
 
     def reduce_keyed_min(
         self, items: Sequence[Tuple[Optional[PhaseKey], List[int]]]

@@ -124,6 +124,11 @@ class DecodeDramVictimReceiver:
             for key, push in self._channel.received_pushes().items()
             if key not in self._landings
         }
+        # Avoid an expensive all_gather_object every _CADENCE decode iterations
+        # when no rank has received any victim push; use a single int64 MAX
+        # activity vote first.
+        if not self._lockstep.max(int(bool(received))):
+            return
         for key in received:
             if self._first_seen.setdefault(key, self._rounds) == self._rounds:
                 self.stats["received"] += 1
