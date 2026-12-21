@@ -23,6 +23,7 @@ running without the offload (``peer_switch_mismatch``, ``resharding_refusal``).
 
 from __future__ import annotations
 
+import os
 import secrets
 import time
 from typing import (
@@ -122,17 +123,88 @@ def resharding_refusal(*, decode_enabled: bool) -> Optional[str]:
     )
 
 
+def decode_dram_offload_peer_pp_size() -> int:
+    """Prefill PP stage count mirrored by a pipeline decode's DRAM offload store.
+
+    Returns 1 outside pipeline-decode DRAM offload. Otherwise:
+    - Uses ``SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE`` when explicitly set (> 0).
+    - Infers stage count from ``SGLANG_PP_LAYER_PARTITION`` when set with >1 stages.
+    - Defaults to 1 (non-PP pipeline transfer).
+    """
+    if not _SWITCH.get() or not tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get():
+        return 1
+    configured = int(tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE.get())
+    if configured < 0:
+        raise ValueError(
+            f"{tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE.name} must be >= 0, "
+            f"got {configured}"
+        )
+    if configured > 0:
+        return configured
+    raw_partition = os.getenv("SGLANG_PP_LAYER_PARTITION", "").strip()
+    if raw_partition:
+        parts = [p.strip() for p in raw_partition.split(",") if p.strip()]
+        if len(parts) > 1:
+            return len(parts)
+    return 1
+
+
+def pipeline_offload_refusal(
+    *,
+    decode_enabled: bool,
+    decode_attn_tp: int,
+    prefill_workers: int,
+    decode_peer_pp_size: int,
+    prefill_pp_size: int,
+    decode_host_geometry: Optional[Sequence[Sequence[Any]]] = None,
+    prefill_host_geometry: Optional[Sequence[Sequence[Any]]] = None,
+) -> Optional[str]:
+    """Why a pipeline prefill refuses a decode for DRAM offload, or None."""
+    mismatch = peer_switch_mismatch(decode_enabled=decode_enabled)
+    if mismatch is not None or not _SWITCH.get():
+        return mismatch
+    if decode_attn_tp != prefill_workers:
+        return (
+            f"{_SWITCH.name}=1 over Raiden pipeline transfer requires equal "
+            f"worker counts across roles for 1-to-1 host-pool pairing "
+            f"(prefill pp*attn_tp={prefill_workers}, decode attn_tp={decode_attn_tp})"
+        )
+    if decode_peer_pp_size != prefill_pp_size:
+        return (
+            f"{_SWITCH.name}=1 over Raiden pipeline transfer requires the "
+            f"decode opaque host pool to mirror the prefill's {prefill_pp_size} "
+            f"pipeline stages, but decode configured peer_pp_size={decode_peer_pp_size}; "
+            f"set {tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE.name}={prefill_pp_size} "
+            "or matching SGLANG_PP_LAYER_PARTITION on decode"
+        )
+    if decode_host_geometry is not None and prefill_host_geometry is not None:
+        dec_norm = tuple(tuple(row) for row in decode_host_geometry)
+        pre_norm = tuple(tuple(row) for row in prefill_host_geometry)
+        if dec_norm != pre_norm:
+            return (
+                f"{_SWITCH.name}=1 over Raiden pipeline transfer: paired host "
+                f"pool geometry mismatch between prefill {pre_norm} and decode "
+                f"{dec_norm} (check SGLANG_PP_LAYER_PARTITION, page size, KV "
+                "dtype, and draft sidecar config on both roles)"
+            )
+    return None
+
+
 class PrefixRegistration(msgspec.Struct, frozen=True):
     """The decode's READY reply to a pull: where the prefill reads the full
-    pages from, and the window pages of a hybrid model. ``uuid`` 0 refuses
-    the pull; ``swa_uuid`` 0 registered no window."""
+    pages from, and the window (plus optional draft-window sidecar) pages of a
+    hybrid model. ``uuid`` 0 refuses the pull; ``swa_uuid`` 0 registered no
+    window; ``draft_swa_uuid`` 0 registered no draft-window sidecar."""
 
     uuid: int = 0
     endpoint: str = ""
     swa_uuid: int = 0
     swa_endpoint: str = ""
+    draft_swa_uuid: int = 0
+    draft_swa_endpoint: str = ""
     page_metadata: List[bytes] = msgspec.field(default_factory=list)
     swa_page_metadata: List[bytes] = msgspec.field(default_factory=list)
+    draft_swa_page_metadata: List[bytes] = msgspec.field(default_factory=list)
 
     @property
     def refused(self) -> bool:
@@ -141,6 +213,10 @@ class PrefixRegistration(msgspec.Struct, frozen=True):
     @property
     def has_window(self) -> bool:
         return self.swa_uuid != 0
+
+    @property
+    def has_draft_window(self) -> bool:
+        return self.draft_swa_uuid != 0
 
 
 class _RecallState(msgspec.Struct):
@@ -179,10 +255,16 @@ class DramOffloadChannel:
         self._poll_deadline_s = float(
             tpu_envs.SGLANG_RAIDEN_CHUNK_TRANSFER_TIMEOUT_S.get()
         )
-        # The HiCache host pools whose pages move, (full, sliding window or
-        # None), bound by the L2 extension.
-        self._host_pools: Tuple[Any, Any] = (None, None)
-        self._host_metadata: Tuple[Any, Any] = (None, None)
+        # The HiCache host pools whose pages move:
+        # (full, sliding window or None, draft SWA sidecar or None), bound by
+        # the L2 extension.
+        self._host_pools: Tuple[Any, Any, Any] = (None, None, None)
+        self._host_metadata: Tuple[Any, Any, Any] = (None, None, None)
+        # Optional non-blocking listener callback invoked when a new recall
+        # offer is accepted on prefill (used by PP lockstep to uplink early).
+        self._on_offer_accepted: Optional[
+            Callable[[int, List[int], List[int]], None]
+        ] = None
         # This engine's native host reads by request id, as source or as
         # destination: None while the transport may still read or write the pages,
         # then whether the read succeeded. A room's reads outlive its cleanup
@@ -221,7 +303,11 @@ class DramOffloadChannel:
         self._recalls.pop(room, None)
         self._covered_pages.pop(room, None)
         self._offers.pop(room, None)
-        for req_id in (self.prefix_req_id(room), self.prefix_req_id(room, swa=True)):
+        for req_id in (
+            self.prefix_req_id(room),
+            self.prefix_req_id(room, swa=True),
+            self.prefix_req_id(room, draft_swa=True),
+        ):
             if self._reads.get(req_id) is not None:
                 del self._reads[req_id]
 
@@ -246,61 +332,113 @@ class DramOffloadChannel:
 
     # ----- native host reads, shared by recall and push -------------------------
 
+    @staticmethod
+    def _pool_slot(*, swa: bool = False, draft_swa: bool = False) -> int:
+        if swa and draft_swa:
+            raise ValueError("swa and draft_swa are mutually exclusive pool selectors")
+        if draft_swa:
+            return 2
+        return 1 if swa else 0
+
     def bind_host_pools(
-        self, full: Any, swa: Any = None, *, retain_metadata: bool = True
+        self,
+        full: Any,
+        swa: Any = None,
+        draft_swa: Any = None,
+        *,
+        retain_metadata: bool = True,
     ) -> None:
         with self._lock:
-            self._host_pools = (full, swa)
+            self._host_pools = (full, swa, draft_swa)
             self._host_metadata = (
                 HostPageMetadata(full, retain=retain_metadata),
                 HostPageMetadata(swa, retain=retain_metadata),
+                HostPageMetadata(draft_swa, retain=retain_metadata),
             )
 
+    @property
+    def has_draft_swa(self) -> bool:
+        return self._host_pools[2] is not None
+
+    def set_on_offer_accepted(
+        self, callback: Optional[Callable[[int, List[int], List[int]], None]]
+    ) -> None:
+        """Register a non-blocking callback invoked on prefill when a recall
+        offer is accepted (must not re-enter the manager's state lock)."""
+        with self._lock:
+            self._on_offer_accepted = callback
+
     def export_host_metadata(
-        self, pages: List[int], *, swa: bool = False
+        self, pages: List[int], *, swa: bool = False, draft_swa: bool = False
     ) -> List[bytes]:
-        return self._host_metadata[swa].export(pages) if pages else []
+        slot = self._pool_slot(swa=swa, draft_swa=draft_swa)
+        return self._host_metadata[slot].export(pages) if pages else []
 
     def restore_host_metadata(
-        self, pages: List[int], rows: List[bytes], *, swa: bool = False
+        self,
+        pages: List[int],
+        rows: List[bytes],
+        *,
+        swa: bool = False,
+        draft_swa: bool = False,
     ) -> None:
+        slot = self._pool_slot(swa=swa, draft_swa=draft_swa)
         if pages or rows:
-            self._host_metadata[swa].restore(pages, rows)
+            self._host_metadata[slot].restore(pages, rows)
 
     def clear_host_metadata(self) -> None:
         for table in self._host_metadata:
-            table.clear()
+            if table is not None:
+                table.clear()
 
     def host_pool_geometry(self) -> Tuple[Tuple[int, int, str], ...]:
         """Logical page sizes and byte layouts of the actual host landing pools."""
         with self._lock:
             return tuple(
-                (pool.page_size, pool.size_per_token, pool.layout)
+                (int(pool.page_size), int(pool.size_per_token), str(pool.layout))
                 for pool in self._host_pools
                 if pool is not None
+                and hasattr(pool, "size_per_token")
+                and hasattr(pool, "layout")
             )
 
-    def _host_transfer(self, swa: bool):
-        return self._host_pools[swa].transfer
+    def _host_transfer(self, *, swa: bool = False, draft_swa: bool = False):
+        return self._host_pools[self._pool_slot(swa=swa, draft_swa=draft_swa)].transfer
 
-    def host_control_address(self, *, swa: bool = False) -> str:
+    def host_control_address(
+        self, *, swa: bool = False, draft_swa: bool = False
+    ) -> str:
         """Where a peer reads this engine's registered host pages from."""
-        transfer = self._host_transfer(swa)
+        transfer = self._host_transfer(swa=swa, draft_swa=draft_swa)
         return transfer.host_control_address(self._mgr.local_ip)
 
     def register_host_read(
-        self, req_id: str, uuid: int, pages: List[int], *, swa: bool = False
+        self,
+        req_id: str,
+        uuid: int,
+        pages: List[int],
+        *,
+        swa: bool = False,
+        draft_swa: bool = False,
     ) -> bool:
-        """Register this engine's host ``pages`` (of its SWA pool with ``swa``)
-        as the source of a peer's read. An accepted registration keeps the
-        pages owned by the native read until it settles."""
+        """Register this engine's host ``pages`` (full, SWA, or draft-SWA
+        sidecar) as the source of a peer's read. An accepted registration keeps
+        the pages owned by the native read until it settles."""
         with self._lock:
-            return self._register_host_read_locked(req_id, uuid, pages, swa=swa)
+            return self._register_host_read_locked(
+                req_id, uuid, pages, swa=swa, draft_swa=draft_swa
+            )
 
     def _register_host_read_locked(
-        self, req_id: str, uuid: int, pages: List[int], *, swa: bool = False
+        self,
+        req_id: str,
+        uuid: int,
+        pages: List[int],
+        *,
+        swa: bool = False,
+        draft_swa: bool = False,
     ) -> bool:
-        transfer = self._host_transfer(swa)
+        transfer = self._host_transfer(swa=swa, draft_swa=draft_swa)
         try:
             transfer.register_read(req_id, uuid, pages)
         except Exception as exc:  # noqa: BLE001 - the caller declines the transfer
@@ -319,15 +457,17 @@ class DramOffloadChannel:
         local: List[int],
         *,
         swa: bool = False,
+        draft_swa: bool = False,
     ) -> bool:
         """Read a peer's registered host pages into this engine's host pages
-        (of its SWA pool with ``swa``)."""
+        (full, SWA, or draft-SWA sidecar)."""
+        slot = self._pool_slot(swa=swa, draft_swa=draft_swa)
         with self._lock:
             if self._mgr._room_of(req_id) in self._mgr._aborted:
                 return False
-            transfer = self._host_transfer(swa)
+            transfer = self._host_transfer(swa=swa, draft_swa=draft_swa)
             try:
-                discard_host_page_metadata(self._host_pools[swa], local)
+                discard_host_page_metadata(self._host_pools[slot], local)
                 transfer.start_read(req_id, uuid, endpoint, remote, local)
             except Exception as exc:  # noqa: BLE001 - the caller gives the read up
                 logger.warning("Cannot start host read %s: %s", req_id, exc)
@@ -340,6 +480,14 @@ class DramOffloadChannel:
         """An optional fast path for a declined push. Raiden registrations drain
         through their native completion or transfer deadline."""
         return
+
+    def withdraw_unpublished_reads(self, req_ids: Sequence[str]) -> None:
+        """Withdraw registered source reads that were never advertised to any
+        peer (for example after a partial multi-pool registration failure before
+        sending VICTIM_PUSH)."""
+        with self._lock:
+            for req_id in req_ids:
+                self._withdraw_host_read_locked(req_id)
 
     def poll_host_reads(self, req_ids: Sequence[str]) -> Optional[bool]:
         """None while the transport may still read or write any of the reads' pages,
@@ -370,8 +518,17 @@ class DramOffloadChannel:
             pending = self.pending_host_reads_locked()
             if not pending:
                 return
+            pending_rooms = {
+                room
+                for req_id in pending
+                if (room := self._mgr._room_of(req_id)) is not None
+            }
             with self._mgr._status_lock:
-                live_rooms = set(self._mgr.request_status)
+                # PPConsensusStore supports ``__contains__`` but not iteration;
+                # check only the pending room ids with ``in``.
+                live_rooms = {
+                    room for room in pending_rooms if room in self._mgr.request_status
+                }
             for req_id in pending:
                 transfer = self._read_transfers[req_id]
                 try:
@@ -418,8 +575,10 @@ class DramOffloadChannel:
     # ----- recall, prefill side (prefill_dram_prefix_puller.PrefillDramPrefixPuller) --------------
 
     @staticmethod
-    def prefix_req_id(room: int, *, swa: bool = False) -> str:
+    def prefix_req_id(room: int, *, swa: bool = False, draft_swa: bool = False) -> str:
         # Shaped like a chunk id so the manager's room bookkeeping covers it.
+        if draft_swa:
+            return f"{room}#pxd"
         return f"{room}#pxs" if swa else f"{room}#px"
 
     def accept_prefix_offer_locked(
@@ -433,15 +592,45 @@ class DramOffloadChannel:
             # recall, so the offer cannot hold the room in Bootstrapping.
             self.filtered_offers += 1
             return
+        blocks_copy = list(blocks)
+        swa_copy = list(swa_blocks)
         self._recalls[room] = _RecallState(
-            offered_at=time.time(), blocks=list(blocks), swa_blocks=list(swa_blocks)
+            offered_at=time.time(), blocks=blocks_copy, swa_blocks=swa_copy
         )
+        cb = self._on_offer_accepted
+        if cb is not None:
+            cb(room, blocks_copy, swa_copy)
+
+    def _finish_pp_bootstrap_if_needed(self, room: int) -> None:
+        """Advance a PP prefill stage's bootstrap status once recall settles."""
+        if (
+            getattr(self._mgr, "_pipeline", None) is not None
+            and getattr(self._mgr, "pp_size", 1) > 1
+            and self._mgr._prefill is not None
+        ):
+            self._mgr.finish_bootstrap_if_decode_requested(room, allow_create=True)
 
     def note_covered_prefix(self, room: int, pages: int) -> None:
         """Record the prompt pages ``room`` resumes from without a recall, as
-        every rank agreed (prefill_dram_prefix_puller.PrefillDramPrefixPuller)."""
+        every rank agreed (prefill_dram_prefix_puller.PrefillDramPrefixPuller).
+        If an unstarted offer is already covered, resolve it immediately so PP
+        stages that saw the offer before coverage can leave Bootstrapping."""
+        resolved_here = False
         with self._lock:
             self._covered_pages[room] = pages
+            recall = self._recalls.get(room)
+            if (
+                recall is not None
+                and not recall.resolved
+                and recall.blocks is not None
+                and len(recall.blocks) <= pages
+            ):
+                recall.resolved = True
+                recall.blocks = None
+                self.filtered_offers += 1
+                resolved_here = True
+        if resolved_here:
+            self._finish_pp_bootstrap_if_needed(room)
 
     def forget_covered_prefix(self, room: int) -> None:
         with self._lock:
@@ -490,6 +679,7 @@ class DramOffloadChannel:
             recall = self._recalls.get(room)
             if recall is not None:
                 recall.resolved = True
+        self._finish_pp_bootstrap_if_needed(room)
 
     def ask_prefix_pull(
         self, room: int, first_page: int, num_pages: int
@@ -508,12 +698,23 @@ class DramOffloadChannel:
         )
         return endpoint if sent else None
 
-    def drop_prefix_pull(self, endpoint: str, room: int, *, full: bool) -> None:
+    def drop_prefix_pull(
+        self,
+        endpoint: str,
+        room: int,
+        *,
+        full: bool,
+        swa: bool = True,
+        draft_swa: bool = True,
+    ) -> None:
         """Tell the decode this rank starts no read of what it registered for
-        the room's pull: the window pages, and the full pages with ``full``.
+        the room's pull: the full/window/draft-window halves marked True.
         An abort may have dropped the room's ``decode_addr`` by now, so the
         caller keeps the ``endpoint`` it asked."""
-        self._send(endpoint=endpoint, message=PrefixDrop(room=room, full=full))
+        self._send(
+            endpoint=endpoint,
+            message=PrefixDrop(room=room, full=full, swa=swa, draft_swa=draft_swa),
+        )
 
     def _on_prefix_ready(self, msg: List[bytes]) -> None:
         ready = PrefixReady.from_frames(msg)
@@ -526,8 +727,11 @@ class DramOffloadChannel:
                     endpoint=ready.endpoint,
                     swa_uuid=ready.swa_uuid,
                     swa_endpoint=ready.swa_endpoint,
+                    draft_swa_uuid=ready.draft_swa_uuid,
+                    draft_swa_endpoint=ready.draft_swa_endpoint,
                     page_metadata=ready.page_metadata,
                     swa_page_metadata=ready.swa_page_metadata,
+                    draft_swa_page_metadata=ready.draft_swa_page_metadata,
                 )
 
     # ----- recall, decode side (decode_dram_prefix_offerer.DecodeDramPrefixOfferer) ---------------
@@ -589,6 +793,17 @@ class DramOffloadChannel:
         )
         return offer.pages, offer.swa_pages
 
+    def offered_blocks_for_pipeline_locked(
+        self, room: int, peer_endpoint: str
+    ) -> Tuple[List[int], List[int]]:
+        """The host pages a pipeline decode rank offers to its paired prefill
+        worker ``peer_endpoint``, recording that worker as the sole puller."""
+        offer = self._offers.get(room)
+        if offer is None:
+            return [], []
+        offer.prefill_addr = peer_endpoint
+        return list(offer.pages), list(offer.swa_pages)
+
     def _on_prefix_pull(self, msg: List[bytes]) -> None:
         # Any refusal answers with uuid 0, so the prefill computes the prompt
         # at once; a prefix read never fails the decode's own room.
@@ -623,8 +838,11 @@ class DramOffloadChannel:
                 endpoint=registration.endpoint,
                 swa_uuid=registration.swa_uuid,
                 swa_endpoint=registration.swa_endpoint,
+                draft_swa_uuid=registration.draft_swa_uuid,
+                draft_swa_endpoint=registration.draft_swa_endpoint,
                 page_metadata=registration.page_metadata,
                 swa_page_metadata=registration.swa_page_metadata,
+                draft_swa_page_metadata=registration.draft_swa_page_metadata,
             ),
         )
 
@@ -634,9 +852,13 @@ class DramOffloadChannel:
         if self._mgr._prefill is not None:
             return
         drop = PrefixDrop.from_frames(msg)
-        dropped = [self.prefix_req_id(drop.room, swa=True)]
+        dropped = []
         if drop.full:
             dropped.append(self.prefix_req_id(drop.room))
+        if drop.swa:
+            dropped.append(self.prefix_req_id(drop.room, swa=True))
+        if drop.draft_swa:
+            dropped.append(self.prefix_req_id(drop.room, draft_swa=True))
         with self._lock:
             # Raiden cannot cancel the registrations: they stop holding the
             # offer here, and the transfer drops their expiry at the deadline.
@@ -654,14 +876,21 @@ class DramOffloadChannel:
     def _register_pull_locked(
         self, room: int, pages: List[int], swa_pages: List[int]
     ) -> PrefixRegistration:
-        """Register the pulled ``pages``, and the offered window with them, as
-        the sources of the prefill's reads; a refusal if either registration
-        fails. The prefill reads from the host pools' own control endpoints."""
+        """Register the pulled ``pages``, and the offered window (plus optional
+        windowed draft sidecar sharing the window page ids) with them, as the
+        sources of the prefill's reads; a refusal if any registration fails.
+        The prefill reads from the host pools' own control endpoints."""
         # Independent prefills share a decoder's native UUID map; zero means
         # no transfer, as in _announce_chunk.
+        with_draft = bool(swa_pages) and self.has_draft_swa
         try:
             metadata = self.export_host_metadata(pages)
             swa_metadata = self.export_host_metadata(swa_pages, swa=True)
+            draft_swa_metadata = (
+                self.export_host_metadata(swa_pages, draft_swa=True)
+                if with_draft
+                else []
+            )
         except Exception:  # noqa: BLE001 - refuse the recall without registering reads
             logger.exception("Cannot export prefix host metadata for room %s", room)
             return PrefixRegistration()
@@ -681,13 +910,30 @@ class DramOffloadChannel:
             # The refusal starts no read of the full pages either.
             self._withdraw_host_read_locked(self.prefix_req_id(room))
             return PrefixRegistration()
+        draft_swa_uuid = 0
+        draft_swa_endpoint = ""
+        if with_draft:
+            draft_swa_uuid = secrets.randbelow((1 << 63) - 1) + 1
+            if not self._register_host_read_locked(
+                self.prefix_req_id(room, draft_swa=True),
+                draft_swa_uuid,
+                swa_pages,
+                draft_swa=True,
+            ):
+                self._withdraw_host_read_locked(self.prefix_req_id(room))
+                self._withdraw_host_read_locked(self.prefix_req_id(room, swa=True))
+                return PrefixRegistration()
+            draft_swa_endpoint = self.host_control_address(draft_swa=True)
         return PrefixRegistration(
             uuid=uuid,
             endpoint=self.host_control_address(),
             swa_uuid=swa_uuid,
             swa_endpoint=self.host_control_address(swa=True),
+            draft_swa_uuid=draft_swa_uuid,
+            draft_swa_endpoint=draft_swa_endpoint,
             page_metadata=metadata,
             swa_page_metadata=swa_metadata,
+            draft_swa_page_metadata=draft_swa_metadata,
         )
 
     # ----- push (prefill_dram_victim_pusher.py, decode_dram_victim_receiver.py) ------------------------
@@ -711,6 +957,7 @@ class DramOffloadChannel:
         swa_blocks: Sequence[int] = (),
         page_metadata: Sequence[bytes] = (),
         swa_page_metadata: Sequence[bytes] = (),
+        draft_swa_page_metadata: Sequence[bytes] = (),
         first_page: int = 0,
     ) -> bool:
         """Offer registered host pages for decode to pull into its host pools;
@@ -718,6 +965,7 @@ class DramOffloadChannel:
         VictimTailPush). A message that cannot be sent is a declined push."""
         with self._lock:
             self._replies[seq] = None
+        with_draft = bool(swa_blocks) and self.has_draft_swa
         message_type = VictimTailPush if first_page else VictimPush
         return self._send(
             endpoint=_tcp_endpoint(ip=decode[0], port=decode[1]),
@@ -733,10 +981,16 @@ class DramOffloadChannel:
                 address=self.host_control_address(),
                 swa_blocks=list(swa_blocks),
                 swa_address=self.host_control_address(swa=True) if swa_blocks else "",
+                draft_swa_address=(
+                    self.host_control_address(draft_swa=True) if with_draft else ""
+                ),
                 extra_key=extra_key,
                 cache_salt=cache_salt,
                 page_metadata=list(page_metadata),
                 swa_page_metadata=list(swa_page_metadata),
+                draft_swa_page_metadata=(
+                    list(draft_swa_page_metadata) if with_draft else []
+                ),
                 first_page=first_page,
             ),
         )
