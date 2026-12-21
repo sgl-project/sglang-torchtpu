@@ -202,8 +202,14 @@ def _decode_init_kv_manager(upstream: Callable, queue: DecodePreallocQueue) -> A
     """Wraps ``DecodePreallocQueue._init_kv_manager``: as on the prefill."""
     validate_engine_args(role="decode", scheduler=queue.scheduler)
     manager = upstream(queue)
+    offload_cache = opaque_offload_cache_of(queue.tree_cache)
+    if offload_cache is not queue.tree_cache:
+        # Decode's primary radix tree is device-only HBM; opaque PP-stage DRAM
+        # pages live in the decoupled backing store and are never locally
+        # restored via Decode's L2/L3 HiCache load-back state machine.
+        queue.scheduler.enable_decode_hicache = False
     attach_dram_offload_extension(
-        cache=opaque_offload_cache_of(queue.tree_cache),
+        cache=offload_cache,
         channel=manager.dram_offload_channel,
         scheduler=queue.scheduler,
         decode_queue=queue.transfer_queue,
