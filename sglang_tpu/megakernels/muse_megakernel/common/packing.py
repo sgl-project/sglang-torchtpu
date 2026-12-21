@@ -439,7 +439,7 @@ def _finish_combine_row(
     sq_lane = sq0 if sq1 is None else (sq0 + sq1)
     mean_sq = jnp.sum(sq_lane, axis=-1, keepdims=True) * jnp.float32(1.0 / He)
     nrm = jax.lax.rsqrt(mean_sq + c.post_eps)  # [K, 1] f32
-    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
+    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode(c) >= 1:
         u_tiles = []
         u_amax = None
         for t in range(n_tiles):
@@ -582,14 +582,14 @@ def _unpack_y(w, c: MKConfig):
     return _unpack_int8_scaled(w) if c.y_quant else _unpack_bf16x2(w)
 
 
-def coll_fp8_mode() -> int:
-    """Collective quantization mode for row-tiled VMEM pads (2 = INT8+bf16-scale for all pads)."""
-    return 2
+def coll_fp8_mode(c: MKConfig) -> int:
+    """Use BF16 for residual and unpool exchanges, or scaled INT8 for all pads."""
+    return 0 if c.bf16_collectives else 2
 
 
 def hl_words(c: MKConfig, for_rs: bool = False) -> int:
     """u32 words per row of o_send / f_send / pad_o_ag / pad_f (and pad_o_rs when for_rs)."""
-    m = coll_fp8_mode()
+    m = coll_fp8_mode(c)
     if c.row_tile and c.tiled_vmem_pads and ((m >= 2) if for_rs else (m >= 1)):
         return c.hidden_local // 4 + LANE
     return c.hidden_local // 2
@@ -597,21 +597,21 @@ def hl_words(c: MKConfig, for_rs: bool = False) -> int:
 
 def u_words(c: MKConfig) -> int:
     """u32 words per row of u_send / pad_u."""
-    m = coll_fp8_mode()
+    m = coll_fp8_mode(c)
     if c.row_tile and c.tiled_vmem_pads and m >= 1:
         return c.expert_hidden // 4 + LANE
     return c.expert_hidden // 2
 
 
 def _pack_hl(x, c: MKConfig, for_rs: bool = False):
-    m = coll_fp8_mode()
+    m = coll_fp8_mode(c)
     if c.row_tile and c.tiled_vmem_pads and ((m >= 2) if for_rs else (m >= 1)):
         return _pack_int8_scaled(x)
     return _pack_bf16x2(x)
 
 
 def _unpack_hl(w, c: MKConfig, for_rs: bool = False):
-    m = coll_fp8_mode()
+    m = coll_fp8_mode(c)
     if c.row_tile and c.tiled_vmem_pads and ((m >= 2) if for_rs else (m >= 1)):
         return _unpack_int8_scaled(w)
     return _unpack_bf16x2(w)
@@ -639,7 +639,7 @@ def _fold_h_stream_single_pass(
     H = c.hidden
     f32 = jnp.float32
     bf16 = jnp.bfloat16
-    use_int8 = bool(c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1)
+    use_int8 = bool(c.row_tile and c.tiled_vmem_pads and coll_fp8_mode(c) >= 1)
     ss0 = jnp.zeros((RT, LANE), f32)
     ss1 = jnp.zeros((RT, LANE), f32)
     for d in range(c.tp):
@@ -725,13 +725,13 @@ def _fold_h_stream_single_pass(
 
 
 def _pack_u(x, c: MKConfig):
-    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
+    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode(c) >= 1:
         return _pack_int8_scaled(x)
     return _pack_bf16x2(x)
 
 
 def _unpack_u(w, c: MKConfig):
-    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
+    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode(c) >= 1:
         return _unpack_int8_scaled(w)
     return _unpack_bf16x2(w)
 
@@ -754,7 +754,7 @@ def _unpack_u_to_lhs(w_ref, lhs_ref, r0, r_ok, c: MKConfig):
         else:
             lhs_ref[pl.ds(r0, M), pl.ds(col0, LANE)] = val
 
-    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
+    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode(c) >= 1:
         n = He // 4
         q_tiles = n // LANE
         sc = jax.lax.bitcast_convert_type(w_ref[:, pl.ds(n, LANE)], jnp.float32)
@@ -791,7 +791,7 @@ def _unpack_u_pair8_to_lhs(w0_ref, w1_ref, lhs_ref, r0, r_ok, c: MKConfig):
         else:
             lhs_ref[pl.ds(r0, 16), pl.ds(col0, LANE)] = val
 
-    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1:
+    if c.row_tile and c.tiled_vmem_pads and coll_fp8_mode(c) >= 1:
         n = He // 4
         q_tiles = n // LANE
         sc = jax.lax.bitcast_convert_type(
