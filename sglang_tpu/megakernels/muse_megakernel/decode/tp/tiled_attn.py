@@ -47,11 +47,26 @@ from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 def route_tiled(
     k: KernelCtx,
+    *,
+    on_uniq_ready=None,
+    async_dma=False,
 ):
     """_route_table from ids_v row tile by row tile: per-expert counts and keys, then
 
     each pair's slot in perm from a running per-expert count; temporaries stay
     [RT * top_k, n_experts] instead of [R * top_k, R * top_k].
+
+    Args:
+        k: Kernel build context with routing scratch buffers.
+        on_uniq_ready: Optional callback ``(cp_early, nu_row)`` invoked before
+            ``route_perm`` once rows ``0..7`` of ``route_v`` (containing sorted
+            ``uniq[0..127]`` in row 0 and ``n_u`` in ``nu_row``) have started
+            transferring into ``S["ids_s"]`` (SMEM). Lets the caller issue
+            expert prologue DMAs ahead of ``route_perm``, ``pool_ag``, and
+            ``ex_setup``.
+        async_dma: When True, return the final ``route_v -> route_s`` async copy
+            handle without waiting so the caller can overlap it with ``pool_ag``
+            and ``ex_setup``.
     """
     K = k.K
     NBR = k.NBR
@@ -235,6 +250,22 @@ def route_tiled(
             ).astype(i32)
         n_u = jnp.sum(jnp.where(present, 1, 0), axis=1, keepdims=True)
         rv[4 * NB : 4 * NB + 1, :] = jnp.broadcast_to(n_u, (1, LANE))
+        cp_early = None
+        nu_row = None
+        if on_uniq_ready is not None and 4 * NB + 1 >= 8:
+            # Stage n_u into an unused row inside rv[0:8] (3*NB before route_perm
+            # for NB == 2, or padding row n_exp_blk for NB >= 4) and start the 4 KiB
+            # VMEM->SMEM copy before blk_* reductions (which write rows >= 4*NB + 1 >= 9).
+            if 3 * NB < 8:
+                nu_row = 3 * NB
+            elif n_exp_blk < NB and n_exp_blk < 8:
+                nu_row = n_exp_blk
+            if nu_row is not None:
+                rv[nu_row : nu_row + 1, :] = rv[4 * NB : 4 * NB + 1, :]
+                cp_early = pltpu.make_async_copy(
+                    rv.at[pl.ds(0, 8)], S["ids_s"], S["route_sem"].at[0]
+                )
+                cp_early.start()
         b_lane = jax.lax.broadcasted_iota(i32, (LANE, LANE), 1).astype(f32)
 
         def _count_key_le(rhs_lim):
@@ -300,6 +331,19 @@ def route_tiled(
             rv[2 * NB + b : 2 * NB + b + 1, :] = acc_off.astype(i32)
         n_u = jnp.sum(jnp.where(present, 1, 0), axis=1, keepdims=True)
         rv[4 * NB : 4 * NB + 1, :] = jnp.broadcast_to(n_u, (1, LANE))
+        cp_early = None
+        nu_row = None
+        if on_uniq_ready is not None and 4 * NB + 1 >= 8:
+            if 3 * NB < 8:
+                nu_row = 3 * NB
+            elif n_exp_blk < NB and n_exp_blk < 8:
+                nu_row = n_exp_blk
+            if nu_row is not None:
+                rv[nu_row : nu_row + 1, :] = rv[4 * NB : 4 * NB + 1, :]
+                cp_early = pltpu.make_async_copy(
+                    rv.at[pl.ds(0, 8)], S["ids_s"], S["route_sem"].at[0]
+                )
+                cp_early.start()
         b_lane = jax.lax.broadcasted_iota(i32, (Ep, LANE), 1).astype(f32)
         rv[4 * NB + 1 : 4 * NB + 2, :] = jnp.sum(
             jnp.where((pres_c > 0) & (key_c <= mult * b_lane + mult - 1), 1, 0),
@@ -324,6 +368,18 @@ def route_tiled(
                 axis=0,
                 keepdims=True,
             )
+    if on_uniq_ready is not None:
+        if cp_early is None and 4 * NB < 8:
+            nu_row = 4 * NB
+            cp_early = pltpu.make_async_copy(
+                rv.at[pl.ds(0, 8)], S["ids_s"], S["route_sem"].at[0]
+            )
+            cp_early.start()
+        if cp_early is not None:
+            on_uniq_ready(cp_early, nu_row)
+            if nu_row == 3 * NB:
+                # Non-MXU route_perm accumulates into rv[3*NB : 4*NB]; restore zero.
+                rv[nu_row : nu_row + 1, :] = jnp.zeros((1, LANE), i32)
     PT = RT * K
 
     # Exact 7-bit bf16-split MXU scatter: bf16 represents all integers in [0, 256]
@@ -477,6 +533,8 @@ def route_tiled(
     with _scope("route_dma"):
         cp = pltpu.make_async_copy(rv, S["route_s"], S["route_sem"].at[0])
         cp.start()
+        if async_dma:
+            return cp
         cp.wait()
     return S["route_s"][4 * NB, 0]
 

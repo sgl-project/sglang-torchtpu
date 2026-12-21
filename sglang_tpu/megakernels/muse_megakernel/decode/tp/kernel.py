@@ -1509,7 +1509,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
 
         k.rget = rget
 
-        def unique_experts_start(ids_list):
+        def unique_experts_start(ids_list, *, on_early_uniq=None):
             P = R * K
             r_of = jax.lax.broadcasted_iota(jnp.int32, (P, 1), 0) % R
             if y_block:
@@ -1519,7 +1519,15 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             else:
                 key = jnp.zeros((P, 1), jnp.int32)
             S["route_v"][...] = _route_table(
-                ids_list, n_live, K, c.n_experts_padded, NBR, key, c.tp, c.split_rows
+                ids_list,
+                n_live,
+                K,
+                c.n_experts_padded,
+                NBR,
+                key,
+                c.tp,
+                c.split_rows,
+                on_early_uniq=on_early_uniq,
             )
             cp = pltpu.make_async_copy(S["route_v"], S["route_s"], S["route_sem"].at[0])
             cp.start()
