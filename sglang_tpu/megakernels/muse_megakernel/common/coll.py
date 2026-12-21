@@ -26,6 +26,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
     _unpack_bf16x2,
 )
+from sglang_tpu.megakernels.muse_megakernel.common.plan import PAIR_WO_SEQ
 
 _FP8_MAX = 448.0
 
@@ -77,6 +78,7 @@ class Coll:
         pair_ssems=None,
         pair_rsems=None,
         can_pair_fold=False,
+        pair_fold_g1=False,
         pair_ag_relay=False,
         pair_per_src_rsems=None,
         defer_o_rs_send=False,
@@ -90,6 +92,7 @@ class Coll:
         self.pair_ssems = pair_ssems
         self.pair_rsems = pair_rsems
         self.can_pair_fold = bool(self.pair_ag and can_pair_fold)
+        self.pair_fold_g1 = bool(self.can_pair_fold and pair_fold_g1)
         self.pair_ag_relay = bool(self.pair_ag and pair_ag_relay)
         self.pair_per_src_rsems = pair_per_src_rsems or {}
         self.defer_o_rs_send = bool(defer_o_rs_send)
@@ -448,28 +451,28 @@ class Coll:
             core, chip, partner = self.topo.core, self.topo.chip, self.topo.partner
             src = pad.at[self.me] if src_in_pad else src_ref
 
-            def wait_block_pair(k):
-                pg = k // 2
-                is_self = (k % 2) == core
+            if self.pair_fold_g1:
+                step = [0]
 
-                @pl.when((pg != chip) & is_self)
-                def _():
-                    # Receive this core's half from the same-core peer on chip pg
-                    # and immediately relay it to the intra-chip partner so both
-                    # relays fly while both cores compute their own half k_self.
-                    self._block_copy_to(kind, src, k, rsems, self.me).wait_recv()
-                    pltpu.make_async_remote_copy(
-                        src_ref=pad.at[k],
-                        dst_ref=pad.at[k],
-                        send_sem=self.pair_ssems.at[ik],
-                        recv_sem=rsems.at[k],
-                        device_id=(partner,),
-                    ).start()
-
-                # Own chip's own slot (pg == chip and is_self) is already local;
-                # every partner slot (~is_self) arrives over die-to-die from partner.
-                @pl.when(~is_self)
-                def _():
+                def wait_block_pair(k):
+                    s = step[0]
+                    step[0] = s + 1
+                    if s == 0:
+                        return
+                    if 2 <= s <= 4:
+                        # Same-core remote chip far(1..3): wait cross-chip ICI and
+                        # immediately relay to partner; partner consumes it 3 full
+                        # K-blocks later (s=5..7), hiding D2D latency completely.
+                        self._block_copy_to(kind, src, k, rsems, self.me).wait_recv()
+                        pltpu.make_async_remote_copy(
+                            src_ref=pad.at[k],
+                            dst_ref=pad.at[k],
+                            send_sem=self.pair_ssems.at[ik],
+                            recv_sem=rsems.at[k],
+                            device_id=(partner,),
+                        ).start()
+                        return
+                    # s == 1 (partner from start) or s in (5, 6, 7) (relayed far(1..3)^1).
                     pltpu.make_async_remote_copy(
                         src_ref=pad.at[k],
                         dst_ref=pad.at[k],
@@ -477,6 +480,38 @@ class Coll:
                         recv_sem=rsems.at[k],
                         device_id=(self.me,),
                     ).wait_recv()
+
+            else:
+
+                def wait_block_pair(k):
+                    pg = k // 2
+                    is_self = (k % 2) == core
+
+                    @pl.when((pg != chip) & is_self)
+                    def _():
+                        # Receive this core's half from the same-core peer on chip pg
+                        # and immediately relay it to the intra-chip partner so both
+                        # relays fly while both cores compute their own half k_self.
+                        self._block_copy_to(kind, src, k, rsems, self.me).wait_recv()
+                        pltpu.make_async_remote_copy(
+                            src_ref=pad.at[k],
+                            dst_ref=pad.at[k],
+                            send_sem=self.pair_ssems.at[ik],
+                            recv_sem=rsems.at[k],
+                            device_id=(partner,),
+                        ).start()
+
+                    # Own chip's own slot (pg == chip and is_self) is already local;
+                    # every partner slot (~is_self) arrives over die-to-die from partner.
+                    @pl.when(~is_self)
+                    def _():
+                        pltpu.make_async_remote_copy(
+                            src_ref=pad.at[k],
+                            dst_ref=pad.at[k],
+                            send_sem=self.pair_ssems.at[ik],
+                            recv_sem=rsems.at[k],
+                            device_id=(self.me,),
+                        ).wait_recv()
 
             def finish_pair():
                 # Drain the own-slot partner forward and the three intra-chip
@@ -621,15 +656,16 @@ class Coll:
             ik = self.kinds["o_rs"]
             pad = self.pads["o_rs"]
             partner = self.topo.partner
-            # Drain s=3 own-chip partner D2D send (s=0..2 already waited inside send())
-            # plus the 3 cross-chip pair-sum sends (s=0..2).
-            pltpu.make_async_remote_copy(
-                src_ref=pad.at[3],
-                dst_ref=pad.at[3],
-                send_sem=self.pair_ssems.at[ik],
-                recv_sem=self.pair_rsems.at[ik],
-                device_id=(partner,),
-            ).wait_send()
+            # Drain all 4 partner D2D sends (s=0..3 on pair_ssems[8+s]) plus
+            # the 3 cross-chip pair-sum sends (s=0..2).
+            for s in range(4):
+                pltpu.make_async_remote_copy(
+                    src_ref=pad.at[s],
+                    dst_ref=pad.at[s],
+                    send_sem=self.pair_ssems.at[8 + s],
+                    recv_sem=self.pair_rsems.at[8 + s],
+                    device_id=(partner,),
+                ).wait_send()
             for s in range(3):
                 pltpu.make_async_remote_copy(
                     src_ref=pad.at[4 + s],
@@ -650,10 +686,7 @@ class Coll:
         """
         pad = self.pads[kind]
         if self.pair_o_rs and kind == "o_rs":
-            # Pipelined 2-stage chip-pair reduce-scatter in _pair_wo_col order:
-            # even ni=2s sends partner's column over D2D into pad[s]; odd ni=2s+1 waits
-            # partner's D2D into pad[s], sums the intra-chip pair in f32, and for s<3
-            # sends 1 cross-chip block to peer m into pad[4+s] (cuts ICI traffic -57%).
+            # Pipelined 2-stage chip-pair reduce-scatter in PAIR_WO_SEQ order.
             ik = self.kinds[kind]
             partner = self.topo.partner
             step = [0]
@@ -662,26 +695,26 @@ class Coll:
                 return pltpu.make_async_remote_copy(
                     src_ref=src_slice,
                     dst_ref=pad.at[s],
-                    send_sem=self.pair_ssems.at[ik],
-                    recv_sem=self.pair_rsems.at[ik],
+                    send_sem=self.pair_ssems.at[8 + s],
+                    recv_sem=self.pair_rsems.at[8 + s],
                     device_id=(partner,),
                 )
 
             def send_pair(m):
                 ni = step[0]
                 step[0] += 1
-                s = ni // 2
+                s, is_partner = PAIR_WO_SEQ[ni]
                 c0 = (
                     m * width if isinstance(m, int) else pl.multiple_of(m * width, LANE)
                 )
                 col_ref = src_ref.at[:, pl.ds(c0, width)]
-                if ni % 2 == 0:
+                if is_partner:
                     pair_cp(col_ref, s).start()
                     return
                 if s == 3:
                     # Own-chip pair sum is overlapped in finish() with cross-chip s=2.
                     return
-                pair_cp(pad.at[s], s).wait()
+                pair_cp(pad.at[s], s).wait_recv()
                 pair_sum = _unpack_bf16x2(col_ref[...]) + _unpack_bf16x2(pad[s])
                 col_ref[...] = _pack_bf16x2(pair_sum)
                 pltpu.make_async_remote_copy(

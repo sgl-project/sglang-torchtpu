@@ -463,7 +463,7 @@ def _use_swa_2req(k: KernelCtx, geo) -> bool:
         and k.hkv == 2
         and k.q in (4, 8)
         and k.g == 8
-        and c.n_req >= 8
+        and c.n_req >= 4
         and c.packed_attn
         and cpt_g == 512
         and f_sub == 2
@@ -3837,10 +3837,12 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
 
     # 8-request prologue already issued [0..7]; at j0 = 4, 8, ... requests [0..j0-1]
     # are consumed, so issuing [j0+4, min(j0+8, n_req_live)) keeps <= 48 <= 64 slots live.
-    @pl.when((j0 >= 4) & (j0 + 4 < n_req_live))
-    def _():
-        with _scope("kv_prologue"):
-            _swa_issue_requests(k, geo, l, j0 + 4, jnp.minimum(j0 + 8, n_req_live))
+    if c.n_req > 8:
+
+        @pl.when((j0 >= 4) & (j0 + 4 < n_req_live))
+        def _():
+            with _scope("kv_prologue"):
+                _swa_issue_requests(k, geo, l, j0 + 4, jnp.minimum(j0 + 8, n_req_live))
 
     r0 = pl.multiple_of(j0 * 4, 8)
     r0_hi = pl.multiple_of(r0 + 8, 8)
@@ -4238,11 +4240,14 @@ def _request_swa_pair_body(k: KernelCtx, geo, l, j0, n_req_live):
 
     pre_g = 8 if 8 * W <= KR_g else 2
     if pre_g == 8:
+        if c.n_req > 8:
 
-        @pl.when((j0 >= 4) & (jnp.bitwise_and(j0, 3) == 0) & (j0 + 4 < n_req_live))
-        def _():
-            with _scope("kv_prologue"):
-                _swa_issue_requests(k, geo, l, j0 + 4, jnp.minimum(j0 + 8, n_req_live))
+            @pl.when((j0 >= 4) & (jnp.bitwise_and(j0, 3) == 0) & (j0 + 4 < n_req_live))
+            def _():
+                with _scope("kv_prologue"):
+                    _swa_issue_requests(
+                        k, geo, l, j0 + 4, jnp.minimum(j0 + 8, n_req_live)
+                    )
 
     else:
 

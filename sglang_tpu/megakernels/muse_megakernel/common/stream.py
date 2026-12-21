@@ -11,6 +11,24 @@ from sglang_tpu.megakernels.muse_megakernel.common.plan import _PACK
 from sglang_tpu.megakernels.muse_megakernel.common.trace import _scope
 
 
+def _pair_fold_block(own, j: int):
+    """Arrival-ordered K-block for pair-AG fold (G=1, tp=8).
+
+    Visits own (j=0), on-chip partner (j=1), all three same-core remote chips
+    (j=2..4, launching each D2D relay on arrival), then all three partner-relayed
+    remote chips (j=5..7, each 3 full K-blocks after its D2D relay started).
+    """
+    chip = own // 2
+    core = own % 2
+    if j == 0:
+        return own
+    if j == 1:
+        return jnp.bitwise_xor(own, 1)
+    if j <= 4:
+        return 2 * jnp.bitwise_xor(chip, j - 1) + core
+    return 2 * jnp.bitwise_xor(chip, j - 4) + (1 - core)
+
+
 class _WeightStream:
     """Every dense weight of a layer as one static tile sequence through one VMEM ring.
 
@@ -89,7 +107,9 @@ class _WeightStream:
     def phys_k(self, name, ki):
         if name not in self.k_rot:
             return ki
-        own, G, s_per, xor_sub = self.k_rot[name]
+        own, G, s_per, xor_sub, pair_seq = self.k_rot[name]
+        if pair_seq:
+            return _pair_fold_block(own, ki)
         pg = jnp.bitwise_xor(own // G, ki // s_per)
         s = ki % s_per
         if xor_sub and s_per >= G:
@@ -141,7 +161,7 @@ class _WeightStream:
         first sub-block and refilled in FIFO tile order after their last sub-block
         completes.
         """
-        own, _, _, xor_sub = self.k_rot[names[0]]
+        own, _, _, xor_sub, pair_seq = self.k_rot[names[0]]
         geo = {n: self.ranges[n] for n in names}
         acc = {n: [None] * geo[n][4] for n in names}
         written = {n: [False] * geo[n][4] for n in names}
@@ -185,10 +205,13 @@ class _WeightStream:
                 spans[u] = (s * bpt, (s + 1) * bpt - 1)
             done = set()
             next_refill = gt[0]
-            pg = jnp.bitwise_xor(own // G, j)
+            pg = None if pair_seq else jnp.bitwise_xor(own // G, j)
             for i in range(G):
-                sub = jnp.bitwise_xor(own % G, i) if xor_sub else i
-                k = pg * G + sub
+                if pair_seq:
+                    k = _pair_fold_block(own, j)
+                else:
+                    sub = jnp.bitwise_xor(own % G, i) if xor_sub else i
+                    k = pg * G + sub
                 wait_block(k)
                 for u in gt:
                     if spans[u][0] == i:
