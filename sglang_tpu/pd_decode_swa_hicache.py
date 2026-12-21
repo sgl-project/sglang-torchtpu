@@ -739,6 +739,7 @@ def _build_opaque_pp_host_stack(
             draft_cfg = (
                 draft_model_config
                 or getattr(draft_plan, "model_config", None)
+                or getattr(src_pool, "_draft_model_config", None)
                 or getattr(src_pool, "model_config", None)
             )
             if draft_cfg is not None and hasattr(draft_cfg, "get_swa_num_kv_heads"):
@@ -804,6 +805,10 @@ def _build_opaque_pp_host_stack(
             dist.all_reduce(bpt_sums, op=dist.ReduceOp.SUM, group=attn_tp_group)
             total_full_bpt = int(bpt_sums[0].item())
             total_swa_bpt = int(bpt_sums[1].item())
+            bpt_max = torch.tensor([full_bpt, effective_swa_bpt], dtype=torch.int64)
+            dist.all_reduce(bpt_max, op=dist.ReduceOp.MAX, group=attn_tp_group)
+            max_full_bpt = int(bpt_max[0].item())
+            max_swa_bpt = int(bpt_max[1].item())
             full_tokens = (
                 int(full_gb * decode_attn_tp * 1e9 // total_full_bpt)
                 if total_full_bpt > 0 and full_gb > 0
@@ -814,6 +819,22 @@ def _build_opaque_pp_host_stack(
                 if total_swa_bpt > 0 and swa_gb > 0
                 else sys.maxsize
             )
+            # Also enforce the per-rank host ceiling (full_gb + swa_gb) on the
+            # heaviest rank (e.g. rank 7 owning DRAFT_SWA) so upstream's
+            # equal-per-rank host RAM preflight never rejects tight hosts.
+            per_rank_budget_bytes = (full_gb + swa_gb) * 1e9
+            if full_tokens < sys.maxsize and max_full_bpt > 0:
+                full_tokens = min(
+                    full_tokens, int(per_rank_budget_bytes // max_full_bpt)
+                )
+            max_rank_full_bytes = (
+                full_tokens * max_full_bpt if full_tokens < sys.maxsize else 0
+            )
+            if max_swa_bpt > 0 and per_rank_budget_bytes > max_rank_full_bytes:
+                swa_cap_tokens = int(
+                    (per_rank_budget_bytes - max_rank_full_bytes) // max_swa_bpt
+                )
+                swa_tokens = min(swa_tokens, swa_cap_tokens)
         else:
             local_full_tokens = (
                 int(full_gb * 1e9 // full_bpt)

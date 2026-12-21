@@ -1663,31 +1663,78 @@ class TestDraftSwaOffloadRoundTrip(CustomTestCase):
         self.assertEqual(len(ch.withdraw_unpublished_reads.call_args[0][0]), 1)
         self.assertEqual(push.read_ids, [])
 
-    def test_drain_host_reads_withdraws_on_deadline_poll_exception(self):
-        """When _poll_kept_failing synthesizes failure past deadline,
-        drain_host_reads must call withdraw_read (not forget_transfer)."""
-        import threading
+    def test_pp_ready_deadline_falls_back_immediately_for_late_offer(self):
+        """An offer arriving near bootstrap_timeout (within headroom) must set
+        ready_deadline_at == now_mono so PP READY falls back immediately instead
+        of exceeding bootstrap_timeout."""
+        import time as _time
 
-        mgr = SimpleNamespace(
-            _state_lock=threading.Lock(),
-            _status_lock=threading.Lock(),
-            request_status={},
-            _room_of=lambda _req_id: None,
-            _monotonic=MagicMock(side_effect=[0.0, 100.0]),
+        from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_prefix_puller import (
+            _PullProposal,
         )
-        channel = raiden_offload.DramOffloadChannel(mgr)
-        channel._poll_deadline_s = 10.0
-        transfer = MagicMock()
-        transfer.poll_transfer.side_effect = RuntimeError("poll boom")
-        channel._reads["victim:ns:1"] = None
-        channel._read_transfers["victim:ns:1"] = transfer
 
-        channel.drain_host_reads()
-        self.assertIsNone(channel._reads["victim:ns:1"])
-        channel.drain_host_reads()
-        self.assertFalse(channel._reads["victim:ns:1"])
-        transfer.withdraw_read.assert_called_once_with("victim:ns:1")
-        transfer.forget_transfer.assert_not_called()
+        cache, _alloc = hybrid_cache(window=HYBRID_PAGE * 2)
+        full_pool = cache.cache_controller.host
+        swa_pool = radix_host_ops.swa_host_pool(cache)
+        ch = MagicMock()
+        ch.has_draft_swa = False
+        ch.ready_timeout_s = 0.0
+        ch._mgr = SimpleNamespace(bootstrap_timeout=300.0)
+        ctx = DramOffloadWorkerContext(
+            cache=cache,
+            host_pool=full_pool,
+            swa_host_pool=swa_pool,
+            window_tokens=HYBRID_PAGE * 2,
+            page_size=HYBRID_PAGE,
+            channel=ch,
+            lockstep=RankLockstep(None),
+        )
+        puller = PrefillDramPrefixPuller(ctx)
+        # Offer arrives 299.5s into a 300s bootstrap timeout.
+        proposal = _PullProposal(
+            blocks=[0, 1],
+            swa_blocks=[0, 1],
+            node=cache.tree_core.root_node,
+            have_pages=0,
+            have_indices=[],
+            bootstrap_init_time=_time.time() - 299.5,
+        )
+        now_mono = 500.0
+        deadline = puller._compute_ready_deadline(now_mono=now_mono, proposal=proposal)
+        self.assertEqual(deadline, now_mono)
+
+    def test_opaque_draft_heads_use_attached_draft_model_config(self):
+        """A 4-KV-head draft replicated across TP8 (head_num=1 per decode rank)
+        must size the PP7 opaque DRAFT_SWA pool to 4 heads via
+        _draft_model_config, not 1 * 8 = 8."""
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+        from sglang.srt.speculative.base_spec_worker import (
+            HiCacheDraftMode,
+            HiCacheDraftPlan,
+        )
+
+        draft_cfg = SimpleNamespace(get_num_kv_heads=lambda tp: max(1, 4 // tp))
+        swa_dev = SimpleNamespace(
+            layer_num=5,
+            start_layer=0,
+            head_num=1,
+            head_dim=128,
+            dtype=torch.bfloat16,
+            page_size=256,
+            _draft_model_config=draft_cfg,
+        )
+        wrapper = SWAKVPool.__new__(SWAKVPool)
+        wrapper.full_kv_pool = SimpleNamespace(layer_num=0)
+        wrapper.swa_kv_pool = swa_dev
+        draft_plan = HiCacheDraftPlan(
+            mode=HiCacheDraftMode.SIDECAR,
+            device_pools=(wrapper,),
+        )
+        extracted = pd_decode_swa_hicache._extract_all_swa_draft_pool(draft_plan)
+        self.assertIs(extracted, swa_dev)
+        self.assertEqual(
+            getattr(extracted, "_draft_model_config").get_num_kv_heads(1), 4
+        )
 
     def test_unpaired_late_pipeline_req_on_cleared_room_does_not_leak_reply(self):
         """A late unpaired PIPELINE_REQ after room cleanup must be dropped

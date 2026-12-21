@@ -167,13 +167,21 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             # megakernel reads its internal ring during decode steps. Expose
             # the Raiden ingress draft pool so pd_decode_swa_hicache builds the
             # matching DRAFT_SWA host pool.
-            if (
+            if not (
                 get_disagg().disaggregation_mode == "decode"
                 and tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
             ):
-                return super()._build_hicache_draft_plan()
-            return HiCacheDraftPlan()
-        return super()._build_hicache_draft_plan()
+                return HiCacheDraftPlan()
+        plan = super()._build_hicache_draft_plan()
+        draft_cfg = getattr(getattr(self, "_draft_runner", None), "model_config", None)
+        if draft_cfg is not None:
+            for pool in getattr(plan, "device_pools", ()) or ():
+                if pool is not None:
+                    pool._draft_model_config = draft_cfg
+                    swa_pool = getattr(pool, "swa_kv_pool", None)
+                    if swa_pool is not None:
+                        swa_pool._draft_model_config = draft_cfg
+        return plan
 
     def _check_supported(
         self, *, batch: ScheduleBatch, pp_proxy_tensors: PPProxyTensors | None

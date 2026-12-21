@@ -342,7 +342,7 @@ class PrefillDramPrefixPuller:
                             * float(getattr(mgr, "bootstrap_timeout", 60.0) or 60.0),
                         )
                     deadline = plan.asked_at + timeout
-                if now > deadline:
+                if now >= deadline:
                     return ("ready", room), [_REFUSED, *pad1]
             ready = self._channel.prefix_ready(room)
             if ready is None:
@@ -700,7 +700,7 @@ class PrefillDramPrefixPuller:
         if init_time is not None:
             headroom = min(10.0, 0.2 * bootstrap_timeout)
             remaining = bootstrap_timeout - max(0.0, time.time() - init_time) - headroom
-            deadline = min(deadline, now_mono + max(1.0, remaining))
+            deadline = min(deadline, now_mono + max(0.0, remaining))
         return deadline
 
     def _inflight_swa_tokens(self) -> int:
