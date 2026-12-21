@@ -965,18 +965,26 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     yw = k.yw
     k.kv_prologue_step(is_global, l)
     qd, kd = c.q_dim, c.kv_dim
-    # Full [128, 128] packed XLU transpose path for R == 32: packs 4x32 2-head tiles per
-    # transpose (100% XLU utilization, replacing _heads_rms/_rope_roll/eye-matmul spills)
-    # and, when pend + use_vmem_acc1, combines Q/K/V on the fly directly from (acc, ys_f32)
-    # instead of round-tripping 1280 F32 columns through S["acc"] in _fold_q.
-    # R >= 64 already uses the rolled qkv_xpose fori_loop without unroll IMEM overhead.
+    # Full [128, 128] packed XLU transpose path for R in {32, 64}: stacks 4x32 or 2x64
+    # 2-head tiles per transpose (100% XLU utilization) inside a rolled fori_loop (zero
+    # IMEM bloat) and, when pend + use_vmem_acc1, combines Q/K/V on the fly directly from
+    # (acc, ys_f32) instead of round-tripping 1280 F32 columns through S["acc"] in _fold_q.
     packed_qkv_tiled = bool(
         c.kv_sal
         and hd == 64
         and hq % 2 == 0
         and hkv == 2
-        and R == 32
+        and (R == 32 or (R == 64 and c.bf16_collectives))
         and (hq // 2) % (LANE // R) == 0
+    )
+    qkv_xpose = bool(
+        not packed_qkv_tiled
+        and c.kv_sal
+        and hd == 64
+        and hq % 2 == 0
+        and hkv == 2
+        and R >= 64
+        and R % 16 == 0
     )
     fuse_fold_qkv = False
     ys_f32 = None
@@ -1192,10 +1200,15 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     s_f_n = s_f
                 capture_tile(l - 1, rs, None)
                 if fuse_fold_qkv:
-                    # Stash r_inv in dead ss_buf slot (0:LANE); only combine OG into S["acc"].
-                    # Q, K, V are combined directly inside packed_qkv_tiled (skips 56% of acc R/W).
-                    S["fold_stage"][rs, pl.ds(0, LANE)] = jnp.broadcast_to(
-                        r_inv, (RT, LANE)
+                    # Stash r_inv and s_f into dead S["attn_buf"] cols [0:256]
+                    # (disjoint from qn_s, kv_row, acc, ys_f32, and overwritten by
+                    # attention / _zero_attn_buf); only combine OG into S["acc"].
+                    # Q, K, V are combined directly inside packed_qkv_tiled
+                    # (skips 56% of acc R/W).
+                    r_inv_b = jnp.broadcast_to(r_inv, (RT, LANE))
+                    S["attn_buf"][rs, pl.ds(0, LANE)] = r_inv_b
+                    S["attn_buf"][rs, pl.ds(LANE, LANE)] = (
+                        r_inv_b * s_f if R == 32 else s_f
                     )
                     c_og = pl.ds(qd + 2 * kd, qd)
                     sc_og = smr[SMALL["wqkvg_s"] : SMALL["wqkvg_s"] + 1, c_og]
@@ -1353,18 +1366,6 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     )
             S["kv_row"][r0 + r] = jnp.concatenate(parts, axis=0).reshape(hkv, 2, pd)
 
-    # 128-lane transpose pays off once >=50% of the XLU tile is live (R >= 64); for
-    # R in {32, 64} packed_qkv_tiled fills 100% of each [128, 128] XLU tile by stacking
-    # 4 (R=32) or 2 (R=64) 2-head tiles vertically and fusing Q/K/V fold combination.
-    qkv_xpose = bool(
-        not packed_qkv_tiled
-        and c.kv_sal
-        and hd == 64
-        and hq % 2 == 0
-        and hkv == 2
-        and R >= 64
-        and R % 16 == 0
-    )
     if packed_qkv_tiled:
         pack_k = LANE // R  # 4 for R=32, 2 for R=64
         n_grp = (hq // 2) // pack_k  # 2 for R=32, 4 for R=64
@@ -1374,11 +1375,16 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             jnp.float32(-1.0),
             jnp.float32(1.0),
         )
-        if fuse_fold_qkv:
-            r_inv_all = S["fold_stage"][:, pl.ds(0, LANE)]
-            r_sf_all = r_inv_all * S["fold_stage"][:, pl.ds(LANE, LANE)]
+        # For R == 32 (4+4 vregs), keep fold scales resident in VRF; for R == 64
+        # (8+8 vregs), reload per dual-XLU iteration from dead S["attn_buf"][:, 0:256]
+        # so peak VRF stays <= 56 vregs with zero spills while saturating both XLUs.
+        if fuse_fold_qkv and R == 32:
+            r_inv_all = S["attn_buf"][:, pl.ds(0, LANE)]
+            r_sf_all = S["attn_buf"][:, pl.ds(LANE, LANE)]
+        else:
+            r_inv_all = r_sf_all = None
 
-        def _qkv_blk(col0: int):
+        def _qkv_blk_static(col0: int, r_inv_c=None, r_sf_c=None):
             c_sl = pl.ds(col0, LANE)
             if not fuse_fold_qkv:
                 return S["acc"][:, c_sl]
@@ -1387,24 +1393,69 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 ys_t = ys_f32[0, :, pl.ds(col0, LANE)]
             else:
                 ys_t = ys_f32[1, :, pl.ds(col0 - tn_q, LANE)]
-            return (r_inv_all * S["acc"][:, c_sl] + r_sf_all * ys_t) * sc_t
+            ri = r_inv_all if r_inv_c is None else r_inv_c
+            sf = r_sf_all if r_sf_c is None else r_sf_c
+            if R == 32:
+                return (ri * S["acc"][:, c_sl] + sf * ys_t) * sc_t
+            return (ri * (S["acc"][:, c_sl] + sf * ys_t)) * sc_t
+
+        def _q_blk_dyn(c_sl, r_inv_c=None, r_sf_c=None):
+            if not fuse_fold_qkv:
+                return S["acc"][:, c_sl]
+            sc_t = smr[SMALL["wqkvg_s"] : SMALL["wqkvg_s"] + 1, c_sl]
+            ri = r_inv_all if r_inv_c is None else r_inv_c
+            sf = r_sf_all if r_sf_c is None else r_sf_c
+            # All Q columns satisfy col < qd < tn_q, so acc1 always comes from ys_f32[0].
+            if R == 32:
+                return (ri * S["acc"][:, c_sl] + sf * ys_f32[0, :, c_sl]) * sc_t
+            return (ri * (S["acc"][:, c_sl] + sf * ys_f32[0, :, c_sl])) * sc_t
+
+        # For R == 64 inside the rolled layer loop (dynamic use_rope), fold the
+        # NoPE arm via cos=1, sin=0 instead of emitting two copies of the packed
+        # QKV kernel (~1,200 fewer IMEM bundles; y * 1.0 + swap(y) * 0.0 is bit-exact).
+        merge_rope_packed = bool((not isinstance(use_rope, bool)) and 3 * R > LANE)
 
         def _run_packed_qkv_tiled(do_rope: bool):
-            kv_b = _qkv_blk(qd)
-            vv_b = _qkv_blk(qd + kd)
-            kv_blocks = [kv_b, vv_b]
-            if do_rope:
-                kv_blocks.append(S["rtab"][...])
-            kv_pad = LANE - len(kv_blocks) * R
-            if kv_pad > 0:
-                kv_blocks.append(jnp.zeros((kv_pad, LANE), f32))
-            kvt = jnp.transpose(jnp.concatenate(kv_blocks, axis=0))
-            if do_rope:
-                cs_idx = jnp.broadcast_to(
-                    jnp.bitwise_and(col, R - 1) + 2 * R, (hd, LANE)
-                )
-                cos_all = jnp.take_along_axis(kvt[:hd], cs_idx, axis=1)
-                sin_all = sgn_hd * jnp.take_along_axis(kvt[hd:], cs_idx, axis=1)
+            if fuse_fold_qkv and R != 32:
+                ri_kv = S["attn_buf"][:, pl.ds(0, LANE)]
+                rsf_kv = S["attn_buf"][:, pl.ds(LANE, LANE)]
+            else:
+                ri_kv = rsf_kv = None
+            kv_b = _qkv_blk_static(qd, ri_kv, rsf_kv)
+            vv_b = _qkv_blk_static(qd + kd, ri_kv, rsf_kv)
+            if 3 * R <= LANE:
+                kv_blocks = [kv_b, vv_b]
+                if do_rope:
+                    kv_blocks.append(S["rtab"][...])
+                kv_pad = LANE - len(kv_blocks) * R
+                if kv_pad > 0:
+                    kv_blocks.append(jnp.zeros((kv_pad, LANE), f32))
+                kvt = jnp.transpose(jnp.concatenate(kv_blocks, axis=0))
+                if do_rope:
+                    cs_idx = jnp.broadcast_to(
+                        jnp.bitwise_and(col, R - 1) + 2 * R, (hd, LANE)
+                    )
+                    cos_all = jnp.take_along_axis(kvt[:hd], cs_idx, axis=1)
+                    sin_all = sgn_hd * jnp.take_along_axis(kvt[hd:], cs_idx, axis=1)
+                else:
+                    cos_all = sin_all = None
+            else:
+                # R == 64: [kv_b, vv_b] fills 100% of [128, 128]; [rtab, rtab] aligns
+                # cos/sin across both 64-row halves with zero take_along_axis vperms.
+                kvt = jnp.transpose(jnp.concatenate([kv_b, vv_b], axis=0))
+                if do_rope:
+                    rt_all = S["rtab"][...]
+                    cs_t = jnp.transpose(jnp.concatenate([rt_all, rt_all], axis=0))
+                    if merge_rope_packed:
+                        cos_all = jnp.where(use_rope, cs_t[:hd], jnp.float32(1.0))
+                        sin_all = jnp.where(
+                            use_rope, sgn_hd * cs_t[hd:], jnp.float32(0.0)
+                        )
+                    else:
+                        cos_all = cs_t[:hd]
+                        sin_all = sgn_hd * cs_t[hd:]
+                else:
+                    cos_all = sin_all = None
             ksq = kvt * kvt
             ky0 = kvt[:hd] * jax.lax.rsqrt(
                 jnp.mean(ksq[:hd], axis=0, keepdims=True) + c.rms_eps
@@ -1446,14 +1497,8 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 )
             )[:R]
             S["vb_s"][...] = vv_b.astype(c.kv_dtype).astype(bf16).astype(f32)
-            for g_i in range(n_grp):
-                p_base = g_i * pack_k
-                qt = jnp.transpose(
-                    jnp.concatenate(
-                        [_qkv_blk((p_base + u) * LANE) for u in range(pack_k)],
-                        axis=0,
-                    )
-                )
+
+            def _norm_rope_q(qt):
                 qsq = qt * qt
                 qs0 = jax.lax.rsqrt(
                     jnp.mean(qsq[:hd], axis=0, keepdims=True) + c.rms_eps
@@ -1466,14 +1511,94 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 if do_rope:
                     qy0 = qy0 * cos_all + _rope_swap_sublanes(qy0) * sin_all
                     qy1 = qy1 * cos_all + _rope_swap_sublanes(qy1) * sin_all
-                qout = jnp.transpose(jnp.concatenate([qy0, qy1], axis=0))
-                for u in range(pack_k):
-                    S["qn_s"][:, pl.ds((p_base + u) * LANE, LANE)] = qout[
-                        u * R : (u + 1) * R
-                    ]
+                return jnp.transpose(jnp.concatenate([qy0, qy1], axis=0))
+
+            if n_grp == 2:
+                # R == 32: unrolling both groups keeps XLU0 and XLU1 busy concurrently.
+                for g_i in range(2):
+                    c0 = g_i * pack_k * LANE
+                    qt = jnp.transpose(
+                        jnp.concatenate(
+                            [_qkv_blk_static(c0 + u * LANE) for u in range(pack_k)],
+                            axis=0,
+                        )
+                    )
+                    qout = _norm_rope_q(qt)
+                    for u in range(pack_k):
+                        S["qn_s"][:, pl.ds(c0 + u * LANE, LANE)] = qout[
+                            u * R : (u + 1) * R
+                        ]
+            elif n_grp % 2 == 0:
+                # R == 64 (n_grp == 4): 2 packed [128, 128] groups per rolled iteration
+                # keeps both XLU0 and XLU1 busy at 100% tile occupancy with zero IMEM bloat.
+                def _q_grp2(g2, carry_):
+                    c0 = pl.multiple_of(g2 * (2 * pack_k * LANE), LANE)
+                    c1 = c0 + pack_k * LANE
+                    if fuse_fold_qkv:
+                        ri_g = S["attn_buf"][:, pl.ds(0, LANE)]
+                        rsf_g = S["attn_buf"][:, pl.ds(LANE, LANE)]
+                    else:
+                        ri_g = rsf_g = None
+                    qt0 = jnp.transpose(
+                        jnp.concatenate(
+                            [
+                                _q_blk_dyn(pl.ds(c0 + u * LANE, LANE), ri_g, rsf_g)
+                                for u in range(pack_k)
+                            ],
+                            axis=0,
+                        )
+                    )
+                    qt1 = jnp.transpose(
+                        jnp.concatenate(
+                            [
+                                _q_blk_dyn(pl.ds(c1 + u * LANE, LANE), ri_g, rsf_g)
+                                for u in range(pack_k)
+                            ],
+                            axis=0,
+                        )
+                    )
+                    qout0 = _norm_rope_q(qt0)
+                    qout1 = _norm_rope_q(qt1)
+                    for u in range(pack_k):
+                        S["qn_s"][:, pl.ds(c0 + u * LANE, LANE)] = qout0[
+                            u * R : (u + 1) * R
+                        ]
+                        S["qn_s"][:, pl.ds(c1 + u * LANE, LANE)] = qout1[
+                            u * R : (u + 1) * R
+                        ]
+                    return carry_
+
+                jax.lax.fori_loop(0, n_grp // 2, _q_grp2, 0)
+            else:
+
+                def _q_grp(g_i, carry_):
+                    c0 = pl.multiple_of(g_i * (pack_k * LANE), LANE)
+                    ri_g = S["attn_buf"][:, pl.ds(0, LANE)] if fuse_fold_qkv else None
+                    rsf_g = (
+                        S["attn_buf"][:, pl.ds(LANE, LANE)] if fuse_fold_qkv else None
+                    )
+                    qt = jnp.transpose(
+                        jnp.concatenate(
+                            [
+                                _q_blk_dyn(pl.ds(c0 + u * LANE, LANE), ri_g, rsf_g)
+                                for u in range(pack_k)
+                            ],
+                            axis=0,
+                        )
+                    )
+                    qout = _norm_rope_q(qt)
+                    for u in range(pack_k):
+                        S["qn_s"][:, pl.ds(c0 + u * LANE, LANE)] = qout[
+                            u * R : (u + 1) * R
+                        ]
+                    return carry_
+
+                jax.lax.fori_loop(0, n_grp, _q_grp, 0)
 
         if isinstance(use_rope, bool):
             _run_packed_qkv_tiled(use_rope)
+        elif merge_rope_packed:
+            _run_packed_qkv_tiled(True)
         else:
             jax.lax.cond(
                 use_rope,
@@ -1504,6 +1629,10 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 [x, jnp.zeros((LANE - blk_rows, LANE), x.dtype)], axis=0
             )
 
+        # Fold NoPE via cos=1, sin=0 inside the rolled layer loop to avoid emitting
+        # two full copies of qkv_xpose (~1,500 fewer IMEM bundles; bit-exact).
+        merge_rope_xpose = c.bf16_collectives and not isinstance(use_rope, bool)
+
         def _run_qkv_xpose(do_rope: bool):
             def _block_at(r0_off, blk_rows):
                 def _rms_2h_t(x_b, cos_h, sin_hs, gain=1.0):
@@ -1530,8 +1659,14 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 rs_b = pl.ds(r0_off, blk_rows)
                 if do_rope:
                     cs_t = jnp.transpose(_pad_rows(S["rtab"][rs_b, :], blk_rows))
-                    cos_h = cs_t[:hd]
-                    sin_hs = sgn_hd * cs_t[hd:]
+                    if merge_rope_xpose:
+                        cos_h = jnp.where(use_rope, cs_t[:hd], jnp.float32(1.0))
+                        sin_hs = jnp.where(
+                            use_rope, sgn_hd * cs_t[hd:], jnp.float32(0.0)
+                        )
+                    else:
+                        cos_h = cs_t[:hd]
+                        sin_hs = sgn_hd * cs_t[hd:]
                 else:
                     cos_h = sin_hs = None
 
@@ -1590,15 +1725,15 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 S["kb_s"][rs_b] = jnp.transpose(kq_t.astype(bf16).astype(f32))[
                     :blk_rows
                 ]
-                vv_b = S["acc"][rs_b, pl.ds(qd + kd, LANE)]
-                vq_t = jnp.transpose(_pad_rows(vv_b, blk_rows)).astype(c.kv_dtype)
+                v_in = S["acc"][rs_b, pl.ds(qd + kd, LANE)]
+                vq_t = jnp.transpose(_pad_rows(v_in, blk_rows)).astype(c.kv_dtype)
                 S["kv_row"][pl.ds(w_hd, w_hd), rs_b] = pltpu.bitcast(
                     vq_t[:hd], jnp.uint32
                 )[:, :blk_rows]
                 S["kv_row"][pl.ds(3 * w_hd, w_hd), rs_b] = pltpu.bitcast(
                     vq_t[hd:], jnp.uint32
                 )[:, :blk_rows]
-                S["vb_s"][rs_b] = vv_b.astype(c.kv_dtype).astype(bf16).astype(f32)
+                S["vb_s"][rs_b] = v_in.astype(c.kv_dtype).astype(bf16).astype(f32)
 
             # Process full LANE-row (128) blocks first, then any trailing 64-row block
             # at a LANE-aligned offset so every S["kv_row"] column slice is 128-aligned.
@@ -1618,6 +1753,8 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
 
         if isinstance(use_rope, bool):
             _run_qkv_xpose(use_rope)
+        elif merge_rope_xpose:
+            _run_qkv_xpose(True)
         else:
             jax.lax.cond(
                 use_rope,
@@ -1695,12 +1832,12 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
 
     lhs_o = S["lhs"].at[0] if lhs_3d else S["lhs"]
     if packed_qkv_tiled:
-        for g_i in range(n_grp):
-            p_base = g_i * pack_k
+
+        def _o_one(c0):
             at = jnp.transpose(
                 jnp.concatenate(
                     [
-                        S["attn_buf"][:, pl.ds((p_base + u) * LANE, LANE)]
+                        S["attn_buf"][:, pl.ds(c0 + u * LANE, LANE)]
                         for u in range(pack_k)
                     ],
                     axis=0,
@@ -1713,12 +1850,93 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 jnp.concatenate([at[:hd] * as0, at[hd:] * as1], axis=0)
             )
             for u in range(pack_k):
-                p0 = (p_base + u) * LANE
+                p0 = c0 + u * LANE
                 attn_u = aout[u * R : (u + 1) * R].astype(bf16).astype(f32)
                 og_u = S["acc"][:, pl.ds(qd + 2 * kd + p0, LANE)]
                 lhs_o[:, pl.ds(p0, LANE)] = (
                     jax.nn.sigmoid(og_u.astype(bf16).astype(f32)) * attn_u
                 ).astype(bf16)
+
+        if n_grp == 2:
+            for g_i in range(2):
+                _o_one(g_i * pack_k * LANE)
+        elif n_grp % 2 == 0:
+            # Dual-XLU rolled loop for R == 64 (2x [128, 128] transposes per iter).
+            def _o_grp2(g2, carry_):
+                c0 = pl.multiple_of(g2 * (2 * pack_k * LANE), LANE)
+                c1 = c0 + pack_k * LANE
+                at0 = jnp.transpose(
+                    jnp.concatenate(
+                        [
+                            S["attn_buf"][:, pl.ds(c0 + u * LANE, LANE)]
+                            for u in range(pack_k)
+                        ],
+                        axis=0,
+                    )
+                )
+                at1 = jnp.transpose(
+                    jnp.concatenate(
+                        [
+                            S["attn_buf"][:, pl.ds(c1 + u * LANE, LANE)]
+                            for u in range(pack_k)
+                        ],
+                        axis=0,
+                    )
+                )
+                asq0, asq1 = at0 * at0, at1 * at1
+                aout0 = jnp.transpose(
+                    jnp.concatenate(
+                        [
+                            at0[:hd]
+                            * jax.lax.rsqrt(
+                                jnp.mean(asq0[:hd], axis=0, keepdims=True) + c.rms_eps
+                            ),
+                            at0[hd:]
+                            * jax.lax.rsqrt(
+                                jnp.mean(asq0[hd:], axis=0, keepdims=True) + c.rms_eps
+                            ),
+                        ],
+                        axis=0,
+                    )
+                )
+                aout1 = jnp.transpose(
+                    jnp.concatenate(
+                        [
+                            at1[:hd]
+                            * jax.lax.rsqrt(
+                                jnp.mean(asq1[:hd], axis=0, keepdims=True) + c.rms_eps
+                            ),
+                            at1[hd:]
+                            * jax.lax.rsqrt(
+                                jnp.mean(asq1[hd:], axis=0, keepdims=True) + c.rms_eps
+                            ),
+                        ],
+                        axis=0,
+                    )
+                )
+                for u in range(pack_k):
+                    p0 = c0 + u * LANE
+                    p1 = c1 + u * LANE
+                    attn0 = aout0[u * R : (u + 1) * R].astype(bf16).astype(f32)
+                    attn1 = aout1[u * R : (u + 1) * R].astype(bf16).astype(f32)
+                    og0 = S["acc"][:, pl.ds(qd + 2 * kd + p0, LANE)]
+                    og1 = S["acc"][:, pl.ds(qd + 2 * kd + p1, LANE)]
+                    lhs_o[:, pl.ds(p0, LANE)] = (
+                        jax.nn.sigmoid(og0.astype(bf16).astype(f32)) * attn0
+                    ).astype(bf16)
+                    lhs_o[:, pl.ds(p1, LANE)] = (
+                        jax.nn.sigmoid(og1.astype(bf16).astype(f32)) * attn1
+                    ).astype(bf16)
+                return carry_
+
+            jax.lax.fori_loop(0, n_grp // 2, _o_grp2, 0)
+        else:
+
+            def _o_grp(g_i, carry_):
+                _o_one(pl.multiple_of(g_i * (pack_k * LANE), LANE))
+                return carry_
+
+            jax.lax.fori_loop(0, n_grp, _o_grp, 0)
     elif qkv_xpose:
 
         def _o_in_at(r0_off, blk_rows):

@@ -245,10 +245,10 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None):
         for_layer_experts_flat, l, kind, layer_ex, kind_layers, group_lo
     )
 
-    def issue_one_direct(t, sl):
-        """Issue all four slabs of distinct expert ``t`` into ``sl`` when ``t < n_u``."""
+    def issue_one_direct(t, sl, cond=None):
+        """Issue all four slabs of distinct expert ``t`` into ``sl`` when ``t < n_u`` (and ``cond``)."""
         e = rget("uniq", jnp.minimum(t, jnp.maximum(n_u - 1, 0)))
-        t_ok = t < n_u
+        t_ok = (t < n_u) if cond is None else ((t < n_u) & cond)
 
         def _leaf1(refs, off):
             for j in range(4):
@@ -1005,10 +1005,14 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
             @pl.when(n_live < R)
             def _zero_ysend():
-                if c.combine_loop and R > 64:
+                if c.tile_loops and R >= RT:
                     z_rt = jnp.zeros((RT, K, yw), jnp.uint32)
-                    for t in range(R // RT):
-                        S["ysend"][pl.ds(t * RT, RT)] = z_rt
+
+                    def _zero_step(t, carry_):
+                        S["ysend"][pl.ds(pl.multiple_of(t * RT, RT), RT)] = z_rt
+                        return carry_
+
+                    jax.lax.fori_loop(0, R // RT, _zero_step, 0)
                 else:
                     S["ysend"][...] = jnp.zeros((R, K, yw), jnp.uint32)
 
@@ -1777,6 +1781,20 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         nxt_sl = sl + step
         return jnp.where(nxt_sl >= nslot, nxt_sl - nslot, nxt_sl)
 
+    use_tail_p8 = bool(
+        use_pair and kind == "fp4" and tail_p8_enabled(c) and use_uniform_issue
+    )
+    use_tail_p16 = bool(
+        use_tail_p8
+        and R == 64
+        and c.bf16_collectives
+        and c.ex_w2_stage
+        and c.qblock > 0
+        and vy >= 1
+        and (He // 2) % c.qblock == 0
+        and He <= H
+    )
+
     def ebody(i, carry, part=None, slot=None):
         sl = _slot_mod(i) if slot is None else slot
         e_on_done = None
@@ -1822,25 +1840,49 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         def full():
             can_bd = kind == "fp4"
             use_bd_chunk = c.ex_bd_all and can_bd
+            # Avoid emitting a separate full-width arm that duplicates the
+            # chunked fallback. Paired 16-row experts cover the common tail.
+            compact_code = (
+                c.bf16_collectives
+                and (kind == "fp8" or use_tail_p16)
+                and c.ex_w2_stage
+                and 32 <= R <= 128
+            )
             CH = 8 if use_bd_chunk else min(c.expert_chunk, R)
-
-            def chunk(ch, carry_):
-                run_ffn_and_store(
-                    CH,
-                    lambda j: perm_at(off + jnp.minimum(ch * CH + j, cnt - 1)),
-                    sl,
-                    e,
-                    use_bd_chunk,
-                    off + ch * CH,
-                    jnp.minimum(CH, cnt - ch * CH),
-                    wait_w2=(ch == 0),
-                )
-                return carry_
+            if compact_code:
+                CH = min(16, CH)
 
             def run_chunks():
                 with _scope("ex_fch"):
-                    jax.lax.fori_loop(0, (cnt + CH - 1) // CH, chunk, 0)
-                    if e_on_done is not None:
+                    n_ch = (cnt + CH - 1) // CH
+
+                    def chunk(ch, carry_):
+                        # Predicate replacement DMA flat on the final chunk so W2's tail
+                        # and output pack/scatter overlap refill inside one basic block.
+                        on_done_ch = (
+                            (
+                                lambda: issue_one_direct(
+                                    i + nslot, sl, cond=(ch == n_ch - 1)
+                                )
+                            )
+                            if use_uniform_issue and c.bf16_collectives
+                            else None
+                        )
+                        run_ffn_and_store(
+                            CH,
+                            lambda j: perm_at(off + jnp.minimum(ch * CH + j, cnt - 1)),
+                            sl,
+                            e,
+                            use_bd_chunk,
+                            off + ch * CH,
+                            jnp.minimum(CH, cnt - ch * CH),
+                            wait_w2=(ch == 0),
+                            on_weights_done=on_done_ch,
+                        )
+                        return carry_
+
+                    jax.lax.fori_loop(0, n_ch, chunk, 0)
+                    if not c.bf16_collectives and e_on_done is not None:
                         e_on_done()
 
             def bd_chunk_step(ch, carry_):
@@ -1874,7 +1916,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     if lo_b < R:
                         raw_fb = (8, 16, 32) if c.ex_w2_stage else (16, 24)
                         min_fb = max(lo_b, split16 if part == "many" else 0)
-                        fb = tuple(b for b in raw_fb if min_fb < b <= R)
+                        max_fb = CH - 1 if CH < R and c.bf16_collectives else R
+                        fb = tuple(b for b in raw_fb if min_fb < b <= max_fb)
                         for b in fb:
                             far.append((b, functools.partial(full_one, b)))
                         if fb and fb[-1] >= R:
@@ -1959,6 +2002,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         )
 
     def pair_cap(part):
+        if part == "tail16":
+            return 16
         if part == "mid16":
             return split16
         if part == "mid8" or part == "tail8":
@@ -2037,6 +2082,29 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 )
                                 for r in range(16)
                             ]
+                            if use_tail_p16 and He % (4 * c.qblock) == 0 and Il == 512:
+
+                                def _gather_u32_16(u0, width, rs_=rs_j):
+                                    return jnp.concatenate(
+                                        [
+                                            S["xfull"][pl.ds(r, 1), pl.ds(u0, width)]
+                                            for r in rs_
+                                        ],
+                                        axis=0,
+                                    )
+
+                                hs_p.append(
+                                    _fp4_qblock_w13_packed(
+                                        _gather_u32_16,
+                                        W13.at[slots[j]],
+                                        S["w13s"].at[slots[j]],
+                                        He,
+                                        Il,
+                                        c.qblock,
+                                        16,
+                                    )
+                                )
+                                continue
                             r0_j = 16 * j
 
                             def gather_p16(kk, block, rs_j=rs_j, r0_j=r0_j):
@@ -2377,26 +2445,41 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             (carry, sl_end),
         )[0]
 
-    use_tail_p8 = bool(
-        use_pair and kind == "fp4" and tail_p8_enabled(c) and use_uniform_issue
-    )
-
     def tail_p8_run(lo, hi, carry, sl0):
         """Run ``[lo, hi)`` (optional odd <=4 tail, then 5..8 experts, then >8 experts):
-        pairs adjacent <=8-row experts in ``ex_p8``, else runs ``ebody('tail8')``."""
+        pairs adjacent <=8-row experts in ``ex_p8`` (and 9..16-row experts in ``ex_p16``
+        when ``use_tail_p16``). Never cross the owner boundary at ``hi``."""
+        n_max = hi - 1
 
         def body(st):
             i, cr, sl = st
-            nxt_i = jnp.minimum(i + 1, hi - 1)
-            two8 = (i + 1 < hi) & (
-                jnp.maximum(rget("ex_cnt", i), rget("ex_cnt", nxt_i)) <= 8
-            )
-            cr = jax.lax.cond(
-                two8,
-                lambda: pair_body(i, cr, "tail8", slot=sl),
-                lambda: ebody(i, cr, part="tail8", slot=sl),
-            )
-            step = jnp.int32(1) + two8.astype(jnp.int32)
+            has_nxt = i + 1 < hi
+            nxt_i = jnp.minimum(i + 1, n_max)
+            cnt0 = rget("ex_cnt", i)
+            cnt1 = rget("ex_cnt", nxt_i)
+            mx = jnp.maximum(cnt0, cnt1)
+            two8 = has_nxt & (mx <= 8)
+            if use_tail_p16:
+                nxt2_i = jnp.minimum(i + 2, n_max)
+                lone_16 = (i + 2 >= hi) | (rget("ex_cnt", nxt2_i) > 16)
+                two16 = (~two8) & has_nxt & (mx <= 16) & ((cnt0 >= 9) | lone_16)
+                cr = jax.lax.cond(
+                    two8,
+                    lambda: pair_body(i, cr, "tail8", slot=sl),
+                    lambda: jax.lax.cond(
+                        two16,
+                        lambda: pair_body(i, cr, "tail16", slot=sl),
+                        lambda: ebody(i, cr, part="tail8", slot=sl),
+                    ),
+                )
+                step = jnp.int32(1) + (two8 | two16).astype(jnp.int32)
+            else:
+                cr = jax.lax.cond(
+                    two8,
+                    lambda: pair_body(i, cr, "tail8", slot=sl),
+                    lambda: ebody(i, cr, part="tail8", slot=sl),
+                )
+                step = jnp.int32(1) + two8.astype(jnp.int32)
             return i + step, cr, _slot_inc(sl, step)
 
         return jax.lax.while_loop(lambda st: st[0] < hi, body, (lo, carry, sl0))[1]
