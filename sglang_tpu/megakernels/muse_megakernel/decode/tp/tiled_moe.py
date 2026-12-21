@@ -72,6 +72,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     owner_window_rows,
     split_rows8,
     split_rows16,
+    tail_p8_enabled,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TC,
@@ -1899,6 +1900,12 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 arms = [(None, functools.partial(compact, split8))]
             elif part == "mid16":
                 arms = [(None, functools.partial(full_one, split16))]
+            elif part == "tail8":
+                # Tail of an owner group with use_tail_p8: cnt <= 8 runs ex_c8 (covers
+                # both an odd <=4 expert with no 5..8 partner and an odd 5..8 expert),
+                # and cnt > 8 runs full. Eliminates the separate ex_c4 arm.
+                arms = [a for a in arms if a[0] is None or a[0] >= 8]
+                arms[0] = (arms[0][0], functools.partial(compact, 8))
             elif part is None and use_pair:
                 # one compact bucket (the largest) before the busy path
                 arms = [a for a in arms if a[0] is None or a[0] >= buckets[-1]]
@@ -1954,8 +1961,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     def pair_cap(part):
         if part == "mid16":
             return split16
-        if part == "mid8":
-            return split8
+        if part == "mid8" or part == "tail8":
+            return 8
         return c.split_rows if part == "few" else compact_buckets(c)[-1]
 
     def pair_body(i, carry, part, slot=None):
@@ -2370,6 +2377,30 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             (carry, sl_end),
         )[0]
 
+    use_tail_p8 = bool(
+        use_pair and kind == "fp4" and tail_p8_enabled(c) and use_uniform_issue
+    )
+
+    def tail_p8_run(lo, hi, carry, sl0):
+        """Run ``[lo, hi)`` (optional odd <=4 tail, then 5..8 experts, then >8 experts):
+        pairs adjacent <=8-row experts in ``ex_p8``, else runs ``ebody('tail8')``."""
+
+        def body(st):
+            i, cr, sl = st
+            nxt_i = jnp.minimum(i + 1, hi - 1)
+            two8 = (i + 1 < hi) & (
+                jnp.maximum(rget("ex_cnt", i), rget("ex_cnt", nxt_i)) <= 8
+            )
+            cr = jax.lax.cond(
+                two8,
+                lambda: pair_body(i, cr, "tail8", slot=sl),
+                lambda: ebody(i, cr, part="tail8", slot=sl),
+            )
+            step = jnp.int32(1) + two8.astype(jnp.int32)
+            return i + step, cr, _slot_inc(sl, step)
+
+        return jax.lax.while_loop(lambda st: st[0] < hi, body, (lo, carry, sl0))[1]
+
     if o_finish is not None:
         # Drain o_ag sends out of pad_o_ag (aliased in pad_y) before experts starts
         # y_rs writes into pad_y; every peer already finished pool_router_fold before
@@ -2384,19 +2415,45 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             def group(g_, carry):
                 lo = jnp.where(g_ == 0, 0, rget("blk_end", jnp.maximum(g_ - 1, 0)))
                 mid, hi = rget("blk_mid", g_), rget("blk_end", g_)
-                carry = expert_run(lo, mid, carry, part="few")
-                if split16:
-                    mid8 = rget("blk_mid8", g_)
-                    mid16 = rget("blk_mid16", g_)
-                    carry = expert_run(mid, mid8, carry, part="mid8")
-                    carry = expert_run(mid8, mid16, carry, part="mid16")
-                    carry = expert_run(mid16, hi, carry, part="many")
-                elif split8:
-                    mid8 = rget("blk_mid8", g_)
-                    carry = expert_run(mid, mid8, carry, part="mid8")
-                    carry = expert_run(mid8, hi, carry, part="many")
+                if use_tail_p8:
+                    # Pair <=4 experts in a tight ex_p4 fori_loop, then hand any odd <=4
+                    # tail (mid - 1) together with [mid, hi) to tail_p8_run so an odd <=4
+                    # expert pairs with the first 5..8 expert in ex_p8.
+                    n_p4 = jax.lax.shift_right_logical(mid - lo, 1)
+                    tail_lo = lo + 2 * n_p4
+                    if nslot & (nslot - 1) == 0:
+                        carry = jax.lax.fori_loop(
+                            0,
+                            n_p4,
+                            lambda t, cr: pair_body(lo + 2 * t, cr, "few"),
+                            carry,
+                        )
+                        sl_tail = _slot_mod(tail_lo)
+                    else:
+
+                        def pstep4(t, st):
+                            cr, sl = st
+                            cr = pair_body(lo + 2 * t, cr, "few", slot=sl)
+                            return cr, _slot_inc(sl, 2)
+
+                        carry, sl_tail = jax.lax.fori_loop(
+                            0, n_p4, pstep4, (carry, _slot_mod(lo))
+                        )
+                    carry = tail_p8_run(tail_lo, hi, carry, sl_tail)
                 else:
-                    carry = expert_run(mid, hi, carry, part="many")
+                    carry = expert_run(lo, mid, carry, part="few")
+                    if split16:
+                        mid8 = rget("blk_mid8", g_)
+                        mid16 = rget("blk_mid16", g_)
+                        carry = expert_run(mid, mid8, carry, part="mid8")
+                        carry = expert_run(mid8, mid16, carry, part="mid16")
+                        carry = expert_run(mid16, hi, carry, part="many")
+                    elif split8:
+                        mid8 = rget("blk_mid8", g_)
+                        carry = expert_run(mid, mid8, carry, part="mid8")
+                        carry = expert_run(mid8, hi, carry, part="many")
+                    else:
+                        carry = expert_run(mid, hi, carry, part="many")
                 if group_end_send_py:
                     # group g_ closes chip block g_ (0..2 remote partner chips; 3 is own chip)
                     pl.when(g_ < 3)(
