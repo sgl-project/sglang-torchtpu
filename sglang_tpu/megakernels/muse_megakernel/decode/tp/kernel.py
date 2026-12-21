@@ -2284,7 +2284,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             from_h_stream=False,
         ):
             partials = {}
-            use_int8 = bool(c.row_tile and c.tiled_vmem_pads and coll_fp8_mode() >= 1)
+            use_int8 = bool(c.row_tile and c.tiled_vmem_pads and coll_fp8_mode(c) >= 1)
             fv_packed = S["fold_v"].shape[1] == LANE
             fv_nt = Hl // LANE
 

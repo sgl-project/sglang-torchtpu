@@ -236,10 +236,10 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None):
     # alias bubble in pair_body and 75-98-cycle bubble in ebody while overlapping
     # predicated DMA issue with W2's tail and output packing inside one basic block.
     use_uniform_issue = bool(one_sem and use_pair_cfg)
-    # Single-pair-bucket tiled plans (split_rows8 == 0) have ample instruction-cache headroom
-    # to predicate all stacked layer groups flat without basic-block branches; dual-pair-bucket
-    # plans (split_rows8 > 0) keep the compact compare tree.
-    flat_layer = bool(use_uniform_issue and not split_rows8(c))
+    # At 128 rows, predicate the layer group's DMA in the same basic block as
+    # W2 retirement so the next refill can overlap output packing. Larger plans
+    # retain the compact tree to limit instruction-cache pressure.
+    flat_layer = use_uniform_issue and (c.rows == 128 or not split_rows8(c))
     pdepth = nslot if use_uniform_issue else (nslot - 2 if pairs else depth)
     for_layer_flat = functools.partial(
         for_layer_experts_flat, l, kind, layer_ex, kind_layers, group_lo
@@ -851,7 +851,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         issue_pairs,
         one_sem,
         issue_pair_direct,
-        pdepth,
+        _pdepth,
         use_uniform_issue,
         issue_one_direct,
         issue_two_direct,
@@ -1455,8 +1455,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             # full arms quantize bf16 y, as their VMEM-staged path did
             yp = _pack_y(y if blockdiag else y.astype(bf16), c)
             if vy >= 1:
-                for j, (r, k) in enumerate(rk):
-                    S["ysend"].at[r][pl.ds(k, 1), :] = yp[j : j + 1]
+                for j, (r, choice) in enumerate(rk):
+                    S["ysend"].at[r][pl.ds(choice, 1), :] = yp[j : j + 1]
             else:
                 yemit(yp, first, n_valid)
             return
@@ -2565,7 +2565,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         and S["w2"].shape[2] >= He
         and c.row_tile
         and c.tiled_vmem_pads
-        and coll_fp8_mode() >= 1
+        and coll_fp8_mode(c) >= 1
     )
 
     def _fill_wk_s(w0_row):
@@ -2877,7 +2877,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     Rc == 4
                     and not y_stripe_pipe
                     and not stream_u_in_combine
-                    and coll_fp8_mode() >= 1
+                    and coll_fp8_mode(c) >= 1
                     and S["w2"].shape[1] >= 64
                     and S["w2"].shape[2] >= He
                 )
@@ -3094,7 +3094,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
         pad_u_flat = S["pad_u"].reshape(R, u_w) if Rc % 8 == 0 else None
         wunpool_sc = smr[SMALL["wunpool_s"] : SMALL["wunpool_s"] + 1, pl.ds(0, Hl)]
-        int8_u = bool(coll_fp8_mode() >= 1)
+        int8_u = bool(coll_fp8_mode(c) >= 1)
         # Half-pipelined u_ag -> unpool_mv only pays off when R//2 >= 128 (full MXU tile);
         # at R=128 (half_r=64), splitting w0/w1 reloads weights twice for half-width tiles.
         u_half_pipe = bool(
@@ -3576,7 +3576,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             f_slot = (
                 me if (coll.can_pair_fold if f_fold else coll.pair_ag >= 1) else tp_rank
             )
-            if c.combine_loop and (R > 64 or (R >= 32 and coll_fp8_mode() >= 1)):
+            if c.combine_loop and (R > 64 or (R >= 32 and coll_fp8_mode(c) >= 1)):
 
                 def _tile(rs, t):
                     packed = _pack_hl(
