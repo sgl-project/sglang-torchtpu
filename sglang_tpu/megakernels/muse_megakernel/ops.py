@@ -767,7 +767,20 @@ class MuseMegakernel(torch.nn.Module):
             # SAL chunks are one expert w13 slot row of tokens (the ring is a view of those slots)
             chunk_pages=chunk_pages,
             swa_chunk_pages=swa_chunk_pages,
-            allow_kv_ring_fp8=self.moe_mode != "ep" and rows <= _KV_RING_FP8_MAX_ROWS,
+            allow_kv_ring_fp8=self.moe_mode != "ep"
+            and (
+                rows <= _KV_RING_FP8_MAX_ROWS
+                or (
+                    opt
+                    and tiled
+                    and rows == 128
+                    and q in (4, 8)
+                    and self.tp_size == 8
+                    and tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get() == 256
+                    and "fp4" in self.kinds
+                    and n_units <= _ARMS5_MAX_UNITS
+                )
+            ),
             swa_window_table=_swa_window_table(
                 kv_sal, n_page_entries, 1 + (max(swa_group_map) if swa_group_map else 0)
             ),
@@ -990,6 +1003,19 @@ class MuseMegakernel(torch.nn.Module):
             and "fp4" in self.kinds
             and n_units <= _ARMS5_MAX_UNITS
         )
+        # INT8 on both the expert outputs and the residual path accumulates
+        # too much rounding error in the first verification layer. Retain INT8
+        # for the larger expert exchange only. Size the VMEM pads accordingly.
+        if (
+            qblock_tp
+            and self.tp_size == 8
+            and cfg.qblock == 256
+            and tiled
+            and kv_sal_fp8
+            and q in (4, 8)
+            and rows <= 128
+        ):
+            cfg = msgspec.structs.replace(cfg, bf16_collectives=True)
         if cfg.tiled_fold and tiled:
             do_fold = n_req * q > 2 and not (
                 cfg.single_row_coll and n_req * q <= cfg.few_rows_max
@@ -1064,6 +1090,28 @@ class MuseMegakernel(torch.nn.Module):
                                 False,
                                 _Q4_EXPERT_DEPTH,
                             ),
+                        ]
+                        if c_tl_trim.kv_ring_fp8 and rows > _KV_RING_FP8_MAX_ROWS:
+                            # R=80..128 QBLOCK TP with dedicated 8 MiB fp8 KV ring:
+                            # tile_loops + vmem_trim keeps LLO temporaries ~2.5-3.5 MiB,
+                            # so ring=6 (58.73 MiB) or ring=5 (56.48 MiB) fits under 63 MiB.
+                            b_vy2_d5_kv = (
+                                dev_int(
+                                    tpu_envs.SGLANG_TPU_MUSE_MK_DEV_TILED_VY2_BUDGET_MIB,
+                                    _Q4_TILED_VY2_D5_KV_RING_VMEM_BUDGET // 2**20,
+                                )
+                                * 2**20
+                            )
+                            plans.append(
+                                (
+                                    c_tl_trim,
+                                    b_vy2_d5_kv,
+                                    ((3, 6), (3, 5)),
+                                    False,
+                                    _Q4_EXPERT_DEPTH,
+                                )
+                            )
+                        plans.append(
                             (
                                 c_tl_trim,
                                 b_vy2_hi,
@@ -1071,12 +1119,12 @@ class MuseMegakernel(torch.nn.Module):
                                 False,
                                 _Q4_EXPERT_DEPTH,
                             ),
-                        ]
+                        )
                         if dev_int(
                             tpu_envs.SGLANG_TPU_MUSE_MK_DEV_RING4,
                             int(
                                 self.moe_mode != "ep"
-                                and coll_fp8_mode() >= 2
+                                and coll_fp8_mode(cfg) >= 2
                                 and rows >= 256
                             ),
                         ):
@@ -1302,7 +1350,7 @@ class MuseMegakernel(torch.nn.Module):
                         tpu_envs.SGLANG_TPU_MUSE_MK_DEV_RING4,
                         int(
                             self.moe_mode != "ep"
-                            and coll_fp8_mode() >= 2
+                            and coll_fp8_mode(cfg) >= 2
                             and rows >= 256
                         ),
                     )
@@ -1699,6 +1747,10 @@ _Q4_OPT_BASE_VMEM_BUDGET = 52 * 2**20
 # dense ring (52.4 MiB at R=8, 54.0 MiB at R=16) with >6-9 MiB of VMEM headroom below 63 MiB.
 _Q4_SMALL_OPT_BASE_VMEM_BUDGET = 55 * 2**20
 _Q4_TILED_VY2_VMEM_BUDGET = 56 * 2**20
+# R=80..128 QBLOCK TP with dedicated 8 MiB fp8 KV ring (kv_ring_fp8=True):
+# q8-b16 declares 58.73 MiB (ring=6) and q4-b32 declares 58.69 MiB (ring=6),
+# leaving >=4.27 MiB for tile_loops LLO temporaries under the 63 MiB v7x limit.
+_Q4_TILED_VY2_D5_KV_RING_VMEM_BUDGET = 59 * 2**20
 # 256-row QBLOCK VMEM-Y2 + depth-5 + ex_pair=1 with lhs aliased onto w13[4:6]
 # declares 59.24 MiB (3-slot ring) or 60.24 MiB (4-slot ring under int8 collectives,
 # where int8 pad_u shrinks by 0.88 MiB), leaving >=2.76 MiB for tile_loops LLO

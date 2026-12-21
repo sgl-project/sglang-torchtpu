@@ -107,6 +107,7 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     max_position: int  # rope table rows
     rows_per_req: int  # 1 at decode, the verify block at target-verify
     n_req: int  # requests in the bucket
+    bf16_collectives: bool = False  # Leave expert Y packing under y_quant.
     pool_padded_head_dim: int = 128
     # streaming
     tile_k: int = 1024

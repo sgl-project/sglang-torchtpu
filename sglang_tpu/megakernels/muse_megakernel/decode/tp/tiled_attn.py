@@ -90,12 +90,23 @@ def route_tiled(
     PT = RT * K
     big = float(c.tp + 1)
     i32 = jnp.int32
-    # Direct-compare + _gather_bias + MXU perm scatter for small row-tiled steps
-    # (R <= 64, NT <= 4, PT == LANE): avoids [128, 256] onehot, horizontal axis=1 XLU
-    # reductions, and repeated per-tile VMEM read-modify-writes on route_v.
-    use_mxu_perm = (NB >= 8) and (R * K <= 16384)
+    # Direct-compare + _gather_bias + MXU perm scatter for R <= 64 (unrolled NT <= 4)
+    # and R == 128 (2-stripe looped NT == 8, NB == 8): avoids [128, 256] onehot,
+    # 11-dot-per-tile use_mxu_perm, horizontal axis=1 XLU reductions, and repeated
+    # per-tile VMEM read-modify-writes on route_v.
+    fast_perm_128 = bool(
+        (PT == LANE)
+        and (NT == 8)
+        and (NB == 8)
+        and (Ep % LANE == 0)
+        and (R * K <= 16384)
+        and (S["acc"].shape[0] >= 16)
+        and (S["acc"].shape[1] >= Ep)
+    )
+    use_mxu_perm = (not fast_perm_128) and (NB >= 8) and (R * K <= 16384)
     fast_perm = bool(
         (not use_mxu_perm)
+        and (not fast_perm_128)
         and (PT == LANE)
         and (NT <= 4)
         and (Ep % LANE == 0)
@@ -136,7 +147,42 @@ def route_tiled(
         return count, key
 
     with _scope("route_count"):
-        if fast_perm:
+        if fast_perm_128:
+            e_lane_rt = jax.lax.broadcasted_iota(i32, (RT, Ep), 1)
+            zeros_4_ep = jnp.zeros((4, Ep), f32)
+
+            def _count_stripe_4(s, carry):
+                count, key = carry
+                stripe_cnts = []
+                for u in range(4):
+                    r0_t = pl.multiple_of((s * 4 + u) * RT, RT)
+                    ids_t = S["ids_v"][pl.ds(r0_t, RT), pl.ds(0, K)]
+                    r_t = jax.lax.broadcasted_iota(i32, (RT, 1), 0) + (s * 4 + u) * RT
+                    live_t, kr_t = r_t < n_live, key_of(r_t)
+                    hit_any = ids_t[:, 0:1] == e_lane_rt
+                    for kk in range(1, K):
+                        hit_any = hit_any | (ids_t[:, kk : kk + 1] == e_lane_rt)
+                    hit_any = hit_any & live_t
+                    cnt_t = jnp.sum(jnp.where(hit_any, 1.0, 0.0), axis=0, keepdims=True)
+                    count = count + cnt_t
+                    key = jnp.minimum(
+                        key,
+                        jnp.min(jnp.where(hit_any, kr_t, big), axis=0, keepdims=True),
+                    )
+                    stripe_cnts.append(cnt_t)
+                # Stage 4 per-tile counts per stripe into 8-row-aligned dead S["acc"][8*s : 8*s+8].
+                S["acc"][pl.ds(pl.multiple_of(s * 8, 8), 8), pl.ds(0, Ep)] = (
+                    jnp.concatenate(stripe_cnts + [zeros_4_ep], axis=0)
+                )
+                return count, key
+
+            count, key = jax.lax.fori_loop(
+                0,
+                2,
+                _count_stripe_4,
+                (jnp.zeros((1, Ep), f32), jnp.full((1, Ep), big, f32)),
+            )
+        elif fast_perm:
             count = jnp.zeros((1, Ep), f32)
             key = jnp.full((1, Ep), big, f32)
             e_lane_rt = jax.lax.broadcasted_iota(i32, (RT, Ep), 1)
@@ -662,7 +708,102 @@ def route_tiled(
         return next_run
 
     with _scope("route_perm"):
-        if fast_perm:
+        if fast_perm_128:
+            # 2-stripe direct-compare + _gather_bias + MXU scatter for R == 128 (NT=8, NB=8):
+            # 16 total [8, 128] MXU scatter dots instead of 88 dots in use_mxu_perm, keeping
+            # code size equal to the 4-tile R=64 path via a 2-iteration stripe loop.
+            q_col_1d = jax.lax.broadcasted_iota(i32, (LANE, 1), 0)
+            enc_base = (q_row % RT) * K + (q_row // RT)
+            blk_iota = jax.lax.broadcasted_iota(i32, (LANE, 8), 1)
+            zeros_col_pad = jnp.zeros((LANE, LANE - 4), i32)
+            zeros_row_pad = jnp.zeros((LANE - 4, LANE), i32)
+
+            def _perm_stripe_4(s, carry):
+                base0, perm_acc = carry
+                cnts_s = S["acc"][pl.ds(pl.multiple_of(s * 8, 8), 8), pl.ds(0, Ep)]
+                bases = [base0]
+                for u in range(1, 4):
+                    bases.append(bases[-1] + cnts_s[u - 1 : u, :])
+                next_base = bases[-1] + cnts_s[3:4, :]
+                col_e_list = []
+                for u in range(4):
+                    t = s * 4 + u
+                    ids_t = S["ids_v"][
+                        pl.ds(pl.multiple_of(t * RT, RT), RT), pl.ds(0, K)
+                    ]
+                    col_raw = jnp.concatenate(
+                        [ids_t[:, kk : kk + 1] for kk in range(K)], axis=0
+                    )
+                    live_1d = (q_col_1d % RT + t * RT) < n_live
+                    col_e_list.append(jnp.where(live_1d, col_raw, -1))
+                e_rows = jnp.transpose(
+                    jnp.concatenate(col_e_list + [zeros_col_pad], axis=1)
+                )
+                dest_rows = []
+                for u in range(4):
+                    col_e_w = jnp.broadcast_to(col_e_list[u], (LANE, LANE))
+                    row_e_u = e_rows[u : u + 1, :]
+                    live_row_u = row_e_u >= 0
+                    same = (col_e_w == row_e_u) & live_row_u
+                    rank_row_u = jnp.sum(
+                        jnp.where(same & (q_row < q_col), 1.0, 0.0),
+                        axis=0,
+                        keepdims=True,
+                    )
+                    safe_e_u = jnp.where(live_row_u, row_e_u, 0)
+                    base_row_u = _gather_bias(bases[u], safe_e_u)
+                    dest_rows.append(
+                        jnp.where(live_row_u, (base_row_u + rank_row_u).astype(i32), -1)
+                    )
+                dest_cols = jnp.transpose(
+                    jnp.concatenate(dest_rows + [zeros_row_pad], axis=0)
+                )
+                for u in range(4):
+                    t = s * 4 + u
+                    d_w = jnp.broadcast_to(dest_cols[:, u : u + 1], (LANE, LANE))
+                    live_m = d_w >= 0
+                    d_nb = d_w[:, :8]
+                    blk = jax.lax.shift_right_logical(d_nb, 7)
+                    blk_oh = jnp.where(
+                        (blk == blk_iota) & (d_nb >= 0),
+                        jnp.bfloat16(1.0),
+                        jnp.bfloat16(0.0),
+                    )
+                    lan_hit = (jnp.bitwise_and(d_w, 127) == q_col) & live_m
+                    enc_mat = enc_base + t * (RT * K)
+                    val_lo = jnp.where(
+                        lan_hit,
+                        jnp.bitwise_and(enc_mat, 127).astype(bf16),
+                        jnp.bfloat16(0.0),
+                    )
+                    val_hi = jnp.where(
+                        lan_hit,
+                        jax.lax.shift_right_logical(enc_mat, 7).astype(bf16),
+                        jnp.bfloat16(0.0),
+                    )
+                    lo_out = jax.lax.dot_general(
+                        blk_oh,
+                        val_lo,
+                        (((0,), (0,)), ((), ())),
+                        preferred_element_type=f32,
+                    )
+                    hi_out = jax.lax.dot_general(
+                        blk_oh,
+                        val_hi,
+                        (((0,), (0,)), ((), ())),
+                        preferred_element_type=f32,
+                    )
+                    perm_acc = perm_acc + lo_out + hi_out * 128.0
+                return next_base, perm_acc
+
+            _, perm_acc = jax.lax.fori_loop(
+                0,
+                2,
+                _perm_stripe_4,
+                (off_e, jnp.zeros((8, LANE), f32)),
+            )
+            rv[3 * NB : 4 * NB, :] = perm_acc.astype(i32)
+        elif fast_perm:
             # Direct-compare rank + lane-gather base offset + single-transpose MXU scatter:
             # eliminates [128, 256] onehot, horizontal axis=1 XLU reductions, and per-tile
             # VMEM read-modify-writes on route_v.
@@ -1764,7 +1905,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
 
     o_rs_w = hl_words(c, for_rs=True)
     tile_ors_pack = bool(
-        c.combine_loop and (R > 64 or (R >= 32 and coll_fp8_mode() >= 2))
+        c.combine_loop and (R > 64 or (R >= 32 and coll_fp8_mode(c) >= 2))
     )
     # Pass dot output directly into o_ship_val at R <= 32 (32 vregs -> zero spills
     # across o_pair_cp.wait() and 8-row pack/unpack strips; R >= 64 uses S["acc"]).

@@ -619,6 +619,54 @@ def _swa_issue_requests(k: KernelCtx, geo, l, j_lo, j_hi):
         _dispatch(l, k.KV, leaf, only_swa)
 
 
+_GLOBAL_SHALLOW_STRIP_TOKENS = (
+    256  # score strip width (2 lane tiles, avoids full 1024-col F32 scores)
+)
+_GLOBAL_SHALLOW_P_SLOTS = (
+    4  # static BF16 P slots in S["w2"][0] (cols 0, 1024, 2048, 3072)
+)
+
+
+def _use_global_shallow(k: KernelCtx, geo) -> bool:
+    """Whether global layers use the shallow Depth-2 BF16-Q/BF16-P single-loop pipeline.
+
+    Requires ``geo.kr == 32`` (32 chunks on serving TPU7x) so steady-state
+    KV refills maintain an 18-chunk prefetch distance over HBM3e, and ``S["w2"]``
+    shape ``>= (3, 64, 4096)`` (u32) to host 4 static 1024-token BF16 P slots
+    (``[128, 4096]`` bf16), per-row anchor/denominator scratch, and chunk-0 F32 prologue
+    scores with zero extra VMEM.
+    """
+    c = k.c
+    cpt_g = geo.cp * k.ps
+    return bool(
+        geo.is_global is True
+        and c.kv_sal
+        and c.kv_sal_fp8
+        and c.sal_fp8_dot >= 2
+        and c.attn_unshifted
+        and c.attn_exp2
+        and c.attn_col_mask
+        and c.packed_attn
+        and k.hd == 64
+        and k.hkv == 2
+        and k.g == 8
+        and (k.q == 8 or (k.q == 4 and k.R >= 64))
+        and 4 <= c.n_req <= 16
+        and c.bf16_collectives
+        and c.kv_ring_fp8
+        and not c.attn_fp8_qk
+        and cpt_g == 1024
+        and (geo.cp & (geo.cp - 1)) == 0
+        and geo.kr == 32
+        and (geo.kr & (geo.kr - 1)) == 0
+        and c.n_pages_entries >= c.n_req * c.pages_per_seq
+        and k.S["w2"].shape[0] >= 3
+        and k.S["w2"].shape[1] >= 64
+        and k.S["w2"].shape[2] >= 4096
+        and bool(c.global_layers)
+    )
+
+
 def kv_prologue_step(k: KernelCtx, is_global, l):
     """Issue initial KV prologue before ``qkvg`` (up to 8 requests under ``_use_swa_2req``).
 
@@ -643,6 +691,13 @@ def kv_prologue_step(k: KernelCtx, is_global, l):
 
 def run_attention_requests(k: KernelCtx, geo, l, n_req_live):
     """Run ``geo``'s per-request attention loop (single-req, quads for ``q=4``, pairs for ``q=8``)."""
+    if _use_global_shallow(k, geo):
+
+        def global_req_loop(j, slot_base):
+            return _request_global_shallow_body(k, geo, l, j, n_req_live, slot_base)
+
+        jax.lax.fori_loop(0, n_req_live, global_req_loop, jnp.int32(0))
+        return
     if k.c.n_req == 1:
 
         @pl.when(n_req_live > 0)
@@ -4741,3 +4796,586 @@ def _request_swa_pair_body(k: KernelCtx, geo, l, j0, n_req_live):
         _run_paired_fast4_q4 if q == 4 else _run_paired_fast4_q8,
         _fallback_two_singles,
     )
+
+
+def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base):
+    """Depth-2 single-loop BF16-Q/BF16-P global attention with cross-request KV overlap.
+
+    Args:
+        k: Active decode kernel context owning scratch refs, KV ring helpers, and geometry.
+        geo: Global KV geometry (``geo.is_global is True``, ``geo.cp * ps == 1024``,
+            ``geo.kr == 32``, typically ``32`` chunks = 8 MiB ring).
+        l: Current global layer index (static int or traced int32 in rolled loops).
+        j: Live request index in ``[0, n_req_live)``.
+        n_req_live: Number of live requests in the current step.
+        slot_base: Starting KV ring slot in ``[0, geo.kr)`` where chunk 0 of request ``j``
+            was prefetched (``0`` for ``j == 0``; ``(slot_base + n_ch) & (D - 1)`` for
+            each subsequent request so dead tail slots of ``j`` overlap ``j + 1``'s prologue).
+
+    Returns:
+        Next request's starting KV ring slot ``(slot_base + n_ch) & (geo.kr - 1)``.
+    """
+    # Twelve chunks amortize the layer dispatch while leaving 18 chunks of DMA lookahead.
+    unroll = 12
+
+    KV = k.KV
+    S = k.S
+    c = k.c
+    g = k.g
+    hd = k.hd
+    hkv = k.hkv
+    pf_ref = k.pf_ref
+    pos_ref = k.pos_ref
+    ps = k.ps
+    q = k.q
+    rows_at = k.rows_at
+    start_page = k.start_page
+    wait_chunk = k.wait_chunk
+    cpt_g = geo.cp * ps  # 1024 tokens per global KV chunk
+    cp_shift = geo.cp.bit_length() - 1  # 2 (4 pages per chunk)
+    r0 = pl.multiple_of(j * q, q)
+    qg = q * g  # 32 for q4, 64 for q8
+    M = hkv * qg  # 64 for q4, 128 for q8
+    w_hd = hd // c.sal_pack  # 16 u32 words per head (64 FP8 elements)
+    D = geo.kr  # 32 chunks on serving TPU7x (full KV ring)
+    d_mask = D - 1
+    strip = _GLOBAL_SHALLOW_STRIP_TOKENS  # 256 tokens (2 lane tiles)
+    n_strips = cpt_g // strip  # 4 strips per chunk
+    p_slot_mask = _GLOBAL_SHALLOW_P_SLOTS - 1  # 3 (4 static 1024-tok P slots)
+    cpt_shift = cpt_g.bit_length() - 1  # 10 (1024 == 1 << 10)
+    gls = sorted(c.global_layers)
+    kv_chunk_u32 = (
+        S["kv_chunk"]
+        .bitcast(jnp.uint32)
+        .reshape(c.kv_ring, cpt_g // LANE, c.sal_words, LANE)
+    )
+
+    def _kv_slot(idx):
+        return jnp.bitwise_and(slot_base + idx, d_mask)
+
+    p_lo, _, n_ch = k.req_geom(geo, j)
+    slot_base_nxt = jnp.bitwise_and(slot_base + n_ch, d_mask)
+    pos_list = [pos_ref[r0 + t] for t in range(q)]
+
+    j_ent_base = j * c.pages_per_seq
+    multi_req = c.n_req > 1
+    if multi_req:
+        has_nxt = (j + 1) < n_req_live
+        j_nxt = jnp.minimum(j + 1, c.n_req - 1)
+        nxt_ent_base = j_nxt * c.pages_per_seq
+        _, _, n_ch_nxt_raw = k.req_geom(geo, j_nxt)
+        n_pro_nxt = jnp.where(has_nxt, jnp.minimum(n_ch_nxt_raw, D), jnp.int32(0))
+        n_early = jnp.minimum(n_pro_nxt, jnp.maximum(D - n_ch, jnp.int32(0)))
+        n_ref_total = jnp.clip(n_ch - D + n_pro_nxt, jnp.int32(0), n_ch)
+    else:
+        nxt_ent_base = jnp.int32(0)
+        n_early = jnp.int32(0)
+        n_ref_total = jnp.maximum(n_ch - D, jnp.int32(0))
+
+    def _issue_next_range(v_nxt0, slot0, count):
+        """Issue ``count`` prologue chunks ``[v_nxt0, v_nxt0 + count)`` of request ``j + 1``."""
+        max_pg = c.pages_per_seq - 1
+        max_ent = c.n_pages_entries - 1
+
+        def leaf(ref):
+            def one(u, carry):
+                sl = jnp.bitwise_and(slot0 + u, d_mask)
+                pg_base = jax.lax.shift_left(v_nxt0 + u, cp_shift)
+                for pi in range(geo.cp):
+                    ent = jnp.minimum(
+                        nxt_ent_base + jnp.minimum(pg_base + pi, max_pg), max_ent
+                    )
+                    start_page(ref, pf_ref[ent], geo, sl, pi)
+                return carry
+
+            jax.lax.fori_loop(0, count, one, 0)
+
+        with _scope("kv_prologue"):
+            if isinstance(l, int):
+                leaf(KV[l])
+            elif c.kv_buf_map:
+                _dispatch(k.kv_buf_of(l), k.KV_BUFS, leaf)
+            else:
+                _dispatch(l, KV, leaf, only=gls)
+
+    # When request j uses fewer than D ring slots (e.g. context < 32k), the remaining
+    # D - n_ch slots are already idle: launch j + 1's early chunks before j's compute.
+    if multi_req:
+
+        @pl.when(n_early > 0)
+        def _issue_early_next():
+            _issue_next_range(jnp.int32(0), slot_base_nxt, n_early)
+
+    def query_rows(ref):
+        # Dynamic VMEM slices must start on an eight-row boundary.
+        if q == 8:
+            return rows_at(ref, r0, q)
+        start = pl.multiple_of(jnp.bitwise_and(r0, -8), 8)
+        pair = ref[pl.ds(start, 8), :]
+        return jnp.where((j & 1) != 0, pair[4:], pair[:4])
+
+    qrows_raw = query_rows(S["qn_s"])
+    qrows = qrows_raw * jnp.float32(c.attn_scale * LOG2E)
+    # Build block-diagonal BF16 Q in (h, gi, t) order: zero attn_stage scatter later.
+    q_h0_bf = jnp.concatenate(
+        [qrows[:, gi * hd : (gi + 1) * hd] for gi in range(g)], axis=0
+    ).astype(jnp.bfloat16)
+    q_h1_bf = jnp.concatenate(
+        [qrows[:, (g + gi) * hd : (g + gi + 1) * hd] for gi in range(g)], axis=0
+    ).astype(jnp.bfloat16)
+    z_qg = jnp.zeros((qg, hd), jnp.bfloat16)
+    q_bf16 = jnp.concatenate(
+        [
+            jnp.concatenate([q_h0_bf, z_qg], axis=1),
+            jnp.concatenate([z_qg, q_h1_bf], axis=1),
+        ],
+        axis=0,
+    )
+
+    col_qg = jax.lax.broadcasted_iota(jnp.int32, (qg, LANE), 1)
+    head0_mask = col_qg < hd
+    col_strip = jax.lax.broadcasted_iota(jnp.int32, (1, strip), 1)
+
+    def pack_heads(x):
+        return jnp.where(head0_mask, x[:qg], x[qg:])
+
+    # S["w2"] scratch layout (all idle during attention, 0 extra VMEM):
+    #   slot 0 (bf16 [128, 4096]): 4 static 1024-token P banks at cols 0, 1024, 2048, 3072
+    #   slot 1 (f32  [64,  4096]): ls0, ls1, neg0, neg1, sc0, sc1 (6 x 128 cols)
+    #   slot 2 (f32  [64,  4096]): chunk-0 F32 prologue scores (h0 [0:1024], h1 [1024:2048])
+    w2_pb = S["w2"].at[0].bitcast(jnp.bfloat16)
+    w2_ls = S["w2"].at[1].bitcast(jnp.float32)
+    w2_pro = S["w2"].at[2].bitcast(jnp.float32)
+
+    def sal_k_head(slot, h, l0, nl):
+        lt0 = l0 // LANE
+        n_lt = nl // LANE
+        return jnp.concatenate(
+            [
+                pltpu.bitcast(
+                    kv_chunk_u32[slot, lt0 + t, pl.ds(2 * h * w_hd, w_hd), :],
+                    c.kv_dtype,
+                )
+                for t in range(n_lt)
+            ],
+            axis=1,
+        )
+
+    def sal_v_head(slot, h, l0, nl):
+        lt0 = l0 // LANE
+        n_lt = nl // LANE
+        return jnp.concatenate(
+            [
+                pltpu.bitcast(
+                    kv_chunk_u32[slot, lt0 + t, pl.ds((2 * h + 1) * w_hd, w_hd), :],
+                    c.kv_dtype,
+                )
+                for t in range(n_lt)
+            ],
+            axis=1,
+        )
+
+    def sal_k_joint(slot, l0, nl):
+        return jnp.concatenate(
+            [sal_k_head(slot, 0, l0, nl), sal_k_head(slot, 1, l0, nl)], axis=0
+        )
+
+    def sal_v_joint(slot, l0, nl):
+        return jnp.concatenate(
+            [sal_v_head(slot, 0, l0, nl), sal_v_head(slot, 1, l0, nl)], axis=0
+        )
+
+    def _anchor_scale(m_col):
+        mf = jnp.ceil(jnp.clip(m_col, jnp.float32(-100.0), jnp.float32(48.0)))
+        mi = mf.astype(jnp.int32)
+        sc_ref = jax.lax.bitcast_convert_type(
+            (mi + jnp.int32(127)) << jnp.int32(23), jnp.float32
+        )
+        return -mf, sc_ref
+
+    def _shift_exp_head(s_h, neg_h):
+        # strip == 256 (2 lane tiles): shift in F32 without 8.75 clamp, BF16 exp2,
+        # and 1-level BF16 pairwise add before F32 accumulation (cuts vunpack 2x).
+        e_b = jnp.concatenate(
+            [
+                (s_h[:, :LANE] + neg_h).astype(jnp.bfloat16),
+                (s_h[:, LANE:] + neg_h).astype(jnp.bfloat16),
+            ],
+            axis=1,
+        )
+        p_b = jnp.exp2(e_b)
+        lp = (p_b[:, :LANE] + p_b[:, LANE:]).astype(jnp.float32)
+        return p_b, lp
+
+    def _qk_strips(
+        slot, ci, p_col, s_lo, s_hi, neg0, neg1, ls0_acc, ls1_acc, masked=False
+    ):
+        for s_idx in range(s_lo, s_hi):
+            l0 = s_idx * strip
+            k_sub = sal_k_joint(slot, l0, strip)
+            s_ = jax.lax.dot_general(
+                q_bf16,
+                k_sub,
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            if masked:
+                s_ = jnp.where((col_strip + (ci * cpt_g + l0)) < p_lo, s_, NEG)
+            p0, lp0 = _shift_exp_head(s_[:qg, :], neg0)
+            p1, lp1 = _shift_exp_head(s_[qg:, :], neg1)
+            c0 = (
+                (p_col + l0)
+                if isinstance(p_col, int)
+                else pl.multiple_of(p_col + l0, LANE)
+            )
+            w2_pb[pl.ds(0, qg), pl.ds(c0, strip)] = p0
+            w2_pb[pl.ds(qg, qg), pl.ds(c0, strip)] = p1
+            ls0_acc = lp0 if ls0_acc is None else (ls0_acc + lp0)
+            ls1_acc = lp1 if ls1_acc is None else (ls1_acc + lp1)
+        return ls0_acc, ls1_acc
+
+    def _qk_chunk_reg(slot, ci, p_col, neg0, neg1, ls0_acc, ls1_acc, masked=False):
+        return _qk_strips(
+            slot, ci, p_col, 0, n_strips, neg0, neg1, ls0_acc, ls1_acc, masked=masked
+        )
+
+    def _qk_chunk_w2(slot, ci, p_col, masked=False):
+        neg0 = w2_ls[pl.ds(0, qg), pl.ds(2 * LANE, LANE)]
+        neg1 = w2_ls[pl.ds(0, qg), pl.ds(3 * LANE, LANE)]
+        ls0, ls1 = _qk_chunk_reg(slot, ci, p_col, neg0, neg1, None, None, masked=masked)
+        w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] = w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] + ls0
+        w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] = (
+            w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] + ls1
+        )
+
+    def _pv_slice(slot, p_col, l0, nl, acc_pk):
+        c0 = (
+            (p_col + l0) if isinstance(p_col, int) else pl.multiple_of(p_col + l0, LANE)
+        )
+        pb = w2_pb[pl.ds(0, M), pl.ds(c0, nl)]
+        vk = sal_v_joint(slot, l0, nl)
+        dpv = jax.lax.dot_general(
+            pb, vk, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        )
+        return acc_pk + pack_heads(dpv)
+
+    def _pv_chunk(slot, p_col, acc_pk):
+        return _pv_slice(slot, p_col, 0, cpt_g, acc_pk)
+
+    def _run_prologue_chunk0(masked_pro: bool):
+        sl0 = _kv_slot(0)
+        wait_chunk(geo, sl0)
+        m0_l = None
+        m1_l = None
+        for s_idx in range(n_strips):
+            l0 = s_idx * strip
+            k_sub = sal_k_joint(sl0, l0, strip)
+            s_ = jax.lax.dot_general(
+                q_bf16,
+                k_sub,
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            if masked_pro:
+                s_ = jnp.where((col_strip + l0) < p_lo, s_, NEG)
+            s0, s1 = s_[:qg, :], s_[qg:, :]
+            w2_pro[pl.ds(0, qg), pl.ds(l0, strip)] = s0
+            w2_pro[pl.ds(0, qg), pl.ds(cpt_g + l0, strip)] = s1
+            for ci_l in range(2):
+                t0 = s0[:, ci_l * LANE : (ci_l + 1) * LANE]
+                t1 = s1[:, ci_l * LANE : (ci_l + 1) * LANE]
+                m0_l = t0 if m0_l is None else jnp.maximum(m0_l, t0)
+                m1_l = t1 if m1_l is None else jnp.maximum(m1_l, t1)
+        neg0, sc0 = _anchor_scale(jnp.max(m0_l, axis=1, keepdims=True))
+        neg1, sc1 = _anchor_scale(jnp.max(m1_l, axis=1, keepdims=True))
+        neg0_b = jnp.broadcast_to(neg0, (qg, LANE))
+        neg1_b = jnp.broadcast_to(neg1, (qg, LANE))
+        w2_ls[pl.ds(0, qg), pl.ds(2 * LANE, LANE)] = neg0_b
+        w2_ls[pl.ds(0, qg), pl.ds(3 * LANE, LANE)] = neg1_b
+        w2_ls[pl.ds(0, qg), pl.ds(4 * LANE, LANE)] = jnp.broadcast_to(sc0, (qg, LANE))
+        w2_ls[pl.ds(0, qg), pl.ds(5 * LANE, LANE)] = jnp.broadcast_to(sc1, (qg, LANE))
+        ls0 = None
+        ls1 = None
+        for s_idx in range(n_strips):
+            l0 = s_idx * strip
+            s0 = w2_pro[pl.ds(0, qg), pl.ds(l0, strip)]
+            s1 = w2_pro[pl.ds(0, qg), pl.ds(cpt_g + l0, strip)]
+            p0, lp0 = _shift_exp_head(s0, neg0_b)
+            p1, lp1 = _shift_exp_head(s1, neg1_b)
+            w2_pb[pl.ds(0, qg), pl.ds(l0, strip)] = p0
+            w2_pb[pl.ds(qg, qg), pl.ds(l0, strip)] = p1
+            ls0 = lp0 if ls0 is None else (ls0 + lp0)
+            ls1 = lp1 if ls1 is None else (ls1 + lp1)
+        w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] = ls0
+        w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] = ls1
+
+    def _step_core(n_pv0, acc_pk, u_override=None):
+        # QK runs two chunks ahead of PV. Both the main and tail groups span
+        # a multiple of four P slots, so P addresses are static across iterations.
+        u_eff = unroll if u_override is None else u_override
+
+        def _pcol(off):
+            return (off & p_slot_mask) * cpt_g
+
+        for t in range(u_eff):
+            wait_chunk(geo, _kv_slot(n_pv0 + 2 + t))
+
+        neg0 = w2_ls[pl.ds(0, qg), pl.ds(2 * LANE, LANE)]
+        neg1 = w2_ls[pl.ds(0, qg), pl.ds(3 * LANE, LANE)]
+        ls0_acc = None
+        ls1_acc = None
+
+        n_pre = u_eff - 2
+        for t in range(n_pre):
+            ls0_acc, ls1_acc = _qk_chunk_reg(
+                _kv_slot(n_pv0 + 2 + t),
+                n_pv0 + 2 + t,
+                _pcol(2 + t),
+                neg0,
+                neg1,
+                ls0_acc,
+                ls1_acc,
+                masked=False,
+            )
+            acc_pk = _pv_chunk(_kv_slot(n_pv0 + t), _pcol(t), acc_pk)
+        for t in (n_pre, n_pre + 1):
+            ls0_acc, ls1_acc = _qk_chunk_reg(
+                _kv_slot(n_pv0 + 2 + t),
+                n_pv0 + 2 + t,
+                _pcol(2 + t),
+                neg0,
+                neg1,
+                ls0_acc,
+                ls1_acc,
+                masked=False,
+            )
+        w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] = (
+            w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] + ls0_acc
+        )
+        w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] = (
+            w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] + ls1_acc
+        )
+        for t in (n_pre, n_pre + 1):
+            acc_pk = _pv_chunk(_kv_slot(n_pv0 + t), _pcol(t), acc_pk)
+        return acc_pk
+
+    def _step_d2_1chunk(n_pv, acc_pk, *, masked=False):
+        sl_pv = _kv_slot(n_pv)
+        sl_qk = _kv_slot(n_pv + 2)
+        p_pv_col = jax.lax.shift_left(jnp.bitwise_and(n_pv, p_slot_mask), cpt_shift)
+        p_qk_col = jax.lax.shift_left(jnp.bitwise_and(n_pv + 2, p_slot_mask), cpt_shift)
+        wait_chunk(geo, sl_qk)
+        _qk_chunk_w2(sl_qk, n_pv + 2, p_qk_col, masked=masked)
+        acc_pk = _pv_chunk(sl_pv, p_pv_col, acc_pk)
+        return acc_pk
+
+    def _refill_u_dispatch(n_pv0, n_rem, fast_ok):
+        """Single-copy dispatch refill for ``n_rem`` chunks starting at ``n_pv0``."""
+        max_pg = c.pages_per_seq - 1
+        max_ent = c.n_pages_entries - 1
+        all_self = (n_pv0 + unroll + D) <= n_ch
+        all_nxt = (n_pv0 + D) >= n_ch
+        contig_fast = (n_rem == unroll) & fast_ok & (all_self | all_nxt)
+        ent0_fast = (
+            jnp.where(
+                all_self,
+                j_ent_base + jax.lax.shift_left(n_pv0 + D, cp_shift),
+                nxt_ent_base + jax.lax.shift_left(n_pv0 + D - n_ch, cp_shift),
+            )
+            if multi_req
+            else (j_ent_base + jax.lax.shift_left(n_pv0 + D, cp_shift))
+        )
+        sl0_fast = _kv_slot(n_pv0)
+
+        def leaf_fast(ref):
+            # 2 live scalars (ent0_fast, sl0_fast): zero per-chunk jnp.where/spills!
+            def one_fast(u, carry):
+                sl_u = jnp.bitwise_and(sl0_fast + u, d_mask)
+                ent_u = ent0_fast + jax.lax.shift_left(u, cp_shift)
+                for pi in range(geo.cp):
+                    start_page(ref, pf_ref[ent_u + pi], geo, sl_u, pi)
+                return carry
+
+            jax.lax.fori_loop(0, unroll, one_fast, 0)
+
+        def leaf_partial(ref):
+            def one(u, carry):
+                c_idx = n_pv0 + u
+                sl_r = _kv_slot(c_idx)
+                v_r = c_idx + D
+                if multi_req:
+                    in_self = v_r < n_ch
+                    pg_base = jax.lax.shift_left(
+                        jnp.where(in_self, v_r, v_r - n_ch), cp_shift
+                    )
+                    base_e = jnp.where(in_self, j_ent_base, nxt_ent_base)
+                else:
+                    pg_base = jax.lax.shift_left(v_r, cp_shift)
+                    base_e = j_ent_base
+                for pi in range(geo.cp):
+                    ent = jnp.minimum(
+                        base_e + jnp.minimum(pg_base + pi, max_pg), max_ent
+                    )
+                    start_page(ref, pf_ref[ent], geo, sl_r, pi)
+                return carry
+
+            jax.lax.fori_loop(0, n_rem, one, 0)
+
+        def _call_leaf(fn):
+            if isinstance(l, int):
+                fn(KV[l])
+            elif c.kv_buf_map:
+                _dispatch(k.kv_buf_of(l), k.KV_BUFS, fn)
+            else:
+                _dispatch(l, KV, fn, only=gls)
+
+        with _scope("kv_refill"):
+
+            @pl.when(n_rem > 0)
+            def _do_ref():
+                jax.lax.cond(
+                    contig_fast,
+                    lambda: _call_leaf(leaf_fast),
+                    lambda: _call_leaf(leaf_partial),
+                )
+
+    def _run_cached_ge3():
+        _run_prologue_chunk0(masked_pro=False)
+        sl1 = _kv_slot(1)
+        wait_chunk(geo, sl1)
+        _qk_chunk_w2(sl1, jnp.int32(1), cpt_g, masked=False)
+        acc_pk = jnp.zeros((qg, LANE), jnp.float32)
+        max_fast = c.pages_per_seq // geo.cp
+
+        fast_ok = (n_ch <= max_fast) & (n_pro_nxt <= max_fast)
+        k_main = (n_ch - 3) // unroll
+
+        def _step_nh(it, ac):
+            n_pv0 = it * unroll
+            ac = _step_core(n_pv0, ac)
+            n_rem = jnp.clip(n_ref_total - n_pv0, jnp.int32(0), jnp.int32(unroll))
+            _refill_u_dispatch(n_pv0, n_rem, fast_ok)
+            return ac
+
+        acc_pk = jax.lax.fori_loop(0, k_main, _step_nh, acc_pk)
+        n_main_end = k_main * unroll
+        k_tail4 = jax.lax.shift_right_logical(
+            jnp.maximum(n_ch - 3 - n_main_end, jnp.int32(0)), 2
+        )
+        acc_pk = jax.lax.fori_loop(
+            0,
+            k_tail4,
+            lambda it, ac: _step_core(
+                n_main_end + jax.lax.shift_left(it, 2),
+                ac,
+                u_override=4,
+            ),
+            acc_pk,
+        )
+        n_tail4_end = n_main_end + jax.lax.shift_left(k_tail4, 2)
+        acc_pk = jax.lax.fori_loop(
+            n_tail4_end,
+            n_ch - 3,
+            functools.partial(_step_d2_1chunk, masked=False),
+            acc_pk,
+        )
+        acc_pk = _step_d2_1chunk(n_ch - 3, acc_pk, masked=True)
+        for off in (2, 1):
+            idx = n_ch - off
+            acc_pk = _pv_chunk(
+                _kv_slot(idx),
+                jax.lax.shift_left(jnp.bitwise_and(idx, p_slot_mask), cpt_shift),
+                acc_pk,
+            )
+        if multi_req:
+            c_nxt_lo = jnp.maximum(n_main_end, n_ch - D)
+            n_tail_nxt = jnp.maximum(n_ref_total - c_nxt_lo, jnp.int32(0))
+
+            @pl.when(n_tail_nxt > 0)
+            def _issue_tail_next_nh():
+                _issue_next_range(c_nxt_lo + D - n_ch, _kv_slot(c_nxt_lo), n_tail_nxt)
+
+        return acc_pk
+
+    def _run_cached_le2():
+        def _one():
+            _run_prologue_chunk0(masked_pro=True)
+            return _pv_chunk(_kv_slot(0), 0, jnp.zeros((qg, LANE), jnp.float32))
+
+        def _two():
+            _run_prologue_chunk0(masked_pro=False)
+            sl1 = _kv_slot(1)
+            wait_chunk(geo, sl1)
+            ac = _pv_chunk(_kv_slot(0), 0, jnp.zeros((qg, LANE), jnp.float32))
+            _qk_chunk_w2(sl1, jnp.int32(1), cpt_g, masked=True)
+            return _pv_chunk(sl1, cpt_g, ac)
+
+        out = jax.lax.cond(n_ch == 2, _two, _one)
+        if multi_req:
+
+            @pl.when(n_ref_total > 0)
+            def _issue_tail_next_le2():
+                _issue_next_range(D - n_ch, slot_base, n_ref_total)
+
+        return out
+
+    def _run_cached():
+        acc_pk = jax.lax.cond(n_ch >= 3, _run_cached_ge3, _run_cached_le2)
+        sc0_b = w2_ls[pl.ds(0, qg), pl.ds(4 * LANE, LANE)]
+        sc1_b = w2_ls[pl.ds(0, qg), pl.ds(5 * LANE, LANE)]
+        ls0_c = jnp.sum(
+            w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] * sc0_b, axis=1, keepdims=True
+        )
+        ls1_c = jnp.sum(
+            w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] * sc1_b, axis=1, keepdims=True
+        )
+        acc_pk_u = acc_pk * jnp.where(head0_mask, sc0_b, sc1_b)
+        return jnp.concatenate([ls0_c, ls1_c], axis=0), acc_pk_u
+
+    def _run_empty():
+        return jnp.zeros((M, 1), jnp.float32), jnp.zeros((qg, LANE), jnp.float32)
+
+    with _scope("chunk_loop"):
+        lsum_c, acc_pk = jax.lax.cond(n_ch > 0, _run_cached, _run_empty)
+
+    with _scope("own_rows"):
+        q8 = -(-q // 8) * 8
+        kn = query_rows(S["kb_s"]).astype(jnp.bfloat16)
+        vn = query_rows(S["vb_s"]).astype(jnp.bfloat16)
+        if q < q8:
+            kn = jnp.pad(kn, ((0, q8 - q), (0, 0)))
+            vn = jnp.pad(vn, ((0, q8 - q), (0, 0)))
+        nt = jax.lax.broadcasted_iota(jnp.int32, (1, q8), 1)
+        newpos = jnp.full((1, q8), 2**30, jnp.int32)
+        for t, pt in enumerate(pos_list):
+            newpos = jnp.where(nt == t, pt, newpos)
+        pos_q = jnp.concatenate(
+            [jnp.broadcast_to(pt, (1, 1)) for pt in pos_list], axis=0
+        )
+        rowpos_h = jnp.concatenate([pos_q] * g, axis=0)
+        live_new_h = newpos <= rowpos_h
+        live_new = jnp.concatenate([live_new_h, live_new_h], axis=0)
+        s_own = jax.lax.dot_general(
+            q_bf16, kn, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        )
+        p_own = jnp.exp2(jnp.where(live_new, s_own, NEG))
+        lsum_tot = lsum_c + jnp.sum(p_own, axis=1, keepdims=True)
+        dpv_own = jax.lax.dot_general(
+            p_own.astype(jnp.bfloat16),
+            vn,
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        acc_pk = acc_pk + pack_heads(dpv_own)
+        res_pk = acc_pk / jnp.maximum(pack_heads(lsum_tot), jnp.float32(1e-30))
+        out_all = jnp.concatenate(
+            [res_pk[gi * q : (gi + 1) * q, :hd] for gi in range(g)]
+            + [res_pk[gi * q : (gi + 1) * q, hd:] for gi in range(g)],
+            axis=1,
+        )
+        if q == 8:
+            S["attn_buf"][pl.ds(pl.multiple_of(r0, 8), q), :] = out_all
+        else:
+            for t in range(q):
+                S["attn_buf"][pl.ds(r0 + t, 1), :] = out_all[t : t + 1, :]
+    return slot_base_nxt
