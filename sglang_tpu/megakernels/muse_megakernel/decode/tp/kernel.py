@@ -641,7 +641,9 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             # f blocks sit in pad slots by TP rank, o blocks by mesh index
             own = me if can_pair_fold else (tp_rank if grp == ("wqkvg",) else me)
             grp_g = _fold_g(c, grp)
-            xor_sub = bool(can_pair_fold and grp_g == 2)
+            # Always XOR sub-block index with own % G when G == 2 so odd cores consume
+            # their own already-local block at i=0 instead of stalling on partner's block.
+            xor_sub = bool(grp_g == 2)
             pair_seq = bool(pair_fold_g1 and grp_g == 1)
             for name, _, _, tk, _, _ in dense_tiles(c):
                 if name in grp:
