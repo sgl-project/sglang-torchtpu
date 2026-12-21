@@ -119,8 +119,10 @@ def zmq_reader_owner(caller: str) -> bool:
         launches schedulers and waits -> nobody owns it.
       - dp_size == 1: no DataParallelController exists -> tokenizer-side owner
         owns it.
-      - dp_size > 1, load-aware method: DataParallelController polls on every
-        dispatch via refresh_load_budget() -> DataParallelController owns it.
+      - dp_size > 1, load-aware method: DataParallelController reads on every
+        dispatch via refresh_load_budget() and drains from its event loop at
+        most every 20 ms, so /v1/loads stays fresh without dispatches ->
+        DataParallelController owns it.
       - dp_size > 1, round-robin / other: DataParallelController never reads
         load data -> tokenizer-side owner owns it (polls on /v1/loads calls).
 

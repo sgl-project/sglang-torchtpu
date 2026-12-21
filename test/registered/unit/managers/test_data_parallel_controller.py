@@ -13,6 +13,9 @@ those. The abort-route test also sets `control_message_step` and builds the real
 dispatch table with `init_dispatcher`.
 """
 
+import os
+import shutil
+import tempfile
 import threading
 import time
 import unittest
@@ -21,6 +24,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import msgspec.structs
+import zmq
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -43,7 +47,12 @@ from sglang.srt.managers.io_struct import (
     ActiveRanksOutput,
     TokenizedGenerateReqInput,
 )
-from sglang.srt.managers.load_snapshot import LoadSnapshot
+from sglang.srt.managers.load_snapshot import (
+    LoadSnapshot,
+    ShmLoadSnapshotReader,
+    ZmqLoadSnapshotWriter,
+    ZmqShmLoadSnapshotReader,
+)
 from sglang.srt.managers.scheduler_components.request_receiver import (
     SchedulerRequestReceiver,
 )
@@ -118,6 +127,52 @@ def _req(
         input_ids=None if input_embeds is not None else (input_ids or []),
         input_embeds=input_embeds,
     )
+
+
+class TestControllerEventLoop(CustomTestCase):
+    def test_idle_loop_publishes_load_snapshots_without_dispatch(self):
+        """A snapshot pushed while no request arrives still reaches /v1/loads' SHM.
+
+        Otherwise an engine that stops receiving requests reports its last load
+        forever, and a router that sheds on that load never sends it another.
+        """
+        tmp = tempfile.mkdtemp(prefix="sglang_test_dpc_")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        addr = f"ipc://{tmp}/loads.sock"
+        shm_path = os.path.join(tmp, "loads.shm")
+        reader = ZmqShmLoadSnapshotReader(addr, shm_path, dp_size=1)
+        writer = ZmqLoadSnapshotWriter(addr, dp_size=1, dp_rank=0)
+        idle_socket = zmq.Context.instance().socket(zmq.PULL)
+        idle_socket.bind(f"ipc://{tmp}/tokenizer.sock")
+        shm = ShmLoadSnapshotReader(shm_path, dp_size=1)
+        ctl = _make_controller(1)
+        ctl.load_snapshot_reader = reader
+        ctl.recv_from_tokenizer = idle_socket
+        ctl._request_dispatcher = MagicMock()
+        deadline = time.monotonic() + 5
+
+        class _Published(Exception):
+            pass
+
+        def feed():
+            writer.write(LoadSnapshot(dp_rank=0, timestamp=2.0))
+            load = shm.read(0)
+            if load is not None and load.timestamp == 2.0:
+                raise _Published
+            self.assertLess(
+                time.monotonic(), deadline, "SHM never received the snapshot"
+            )
+
+        ctl.soft_watchdog = SimpleNamespace(feed=feed)
+        try:
+            with self.assertRaises(_Published):
+                ctl.event_loop()
+            ctl._request_dispatcher.assert_not_called()
+        finally:
+            shm.close()
+            writer.close()
+            reader.close()
+            idle_socket.close(linger=0)
 
 
 class TestJoinerWorkerPortAdmission(CustomTestCase):

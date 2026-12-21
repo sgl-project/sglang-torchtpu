@@ -53,7 +53,10 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
     wrap_as_pickle,
 )
-from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
+from sglang.srt.managers.load_snapshot import (
+    ZmqShmLoadSnapshotReader,
+    create_load_snapshot_reader,
+)
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
@@ -983,7 +986,16 @@ class DataParallelController:
         sock_send(self.workers[target], req)
 
     def event_loop(self):
+        load_reader = self.load_snapshot_reader
+        if not isinstance(load_reader, ZmqShmLoadSnapshotReader):
+            load_reader = None
+        next_load_drain = float("-inf")
         while True:
+            if load_reader is not None and time.perf_counter() >= next_load_drain:
+                # /v1/loads reads SHM, which only this zmq owner fills;
+                # drain every 20 ms (refresh_load_budget's floor) even with no dispatch.
+                next_load_drain = time.perf_counter() + 0.02
+                load_reader.poll()
             while True:
                 self.soft_watchdog.feed()
                 try:
