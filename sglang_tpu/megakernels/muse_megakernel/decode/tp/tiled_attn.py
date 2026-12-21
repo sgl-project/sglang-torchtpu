@@ -17,6 +17,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.hooks import (
 )
 from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
     _add_lane_sq,
+    _gather_bias,
     _heads_rms,
     _rope_roll,
     _rope_swap_sublanes,
@@ -86,8 +87,22 @@ def route_tiled(
     use_pair_y = k.use_pair_y
     y_block = k.y_block
     Ep, NB, Rc = c.n_experts_padded, NBR, c.rows_per_dev
+    PT = RT * K
     big = float(c.tp + 1)
     i32 = jnp.int32
+    # Direct-compare + _gather_bias + MXU perm scatter for small row-tiled steps
+    # (R <= 64, NT <= 4, PT == LANE): avoids [128, 256] onehot, horizontal axis=1 XLU
+    # reductions, and repeated per-tile VMEM read-modify-writes on route_v.
+    use_mxu_perm = (NB >= 8) and (R * K <= 16384)
+    fast_perm = bool(
+        (not use_mxu_perm)
+        and (PT == LANE)
+        and (NT <= 4)
+        and (Ep % LANE == 0)
+        and (R * K <= 16384)
+        and (S["acc"].shape[0] >= 8)
+        and (S["acc"].shape[1] >= Ep)
+    )
 
     def tile_ids(t):
         ids = S["ids_v"][rows_of(t), pl.ds(0, K)]  # [RT, K]
@@ -121,12 +136,37 @@ def route_tiled(
         return count, key
 
     with _scope("route_count"):
-        count, key = jax.lax.fori_loop(
-            0,
-            R // R_ct,
-            count_tile,
-            (jnp.zeros((1, Ep), f32), jnp.full((1, Ep), big, f32)),
-        )
+        if fast_perm:
+            count = jnp.zeros((1, Ep), f32)
+            key = jnp.full((1, Ep), big, f32)
+            e_lane_rt = jax.lax.broadcasted_iota(i32, (RT, Ep), 1)
+            tile_cnts = []
+            for t in range(NT):
+                ids_t, r_t = tile_ids(t)
+                live_t, kr_t = r_t < n_live, key_of(r_t)
+                hit_any = ids_t[:, 0:1] == e_lane_rt
+                for kk in range(1, K):
+                    hit_any = hit_any | (ids_t[:, kk : kk + 1] == e_lane_rt)
+                hit_any = hit_any & live_t
+                cnt_t = jnp.sum(jnp.where(hit_any, 1.0, 0.0), axis=0, keepdims=True)
+                count = count + cnt_t
+                key = jnp.minimum(
+                    key, jnp.min(jnp.where(hit_any, kr_t, big), axis=0, keepdims=True)
+                )
+                if t < NT - 1:
+                    tile_cnts.append(cnt_t)
+            if tile_cnts:
+                # Stage per-tile counts [NT-1, Ep] into dead S["acc"] (0 VRF live across rank/scatter).
+                S["acc"][0:8, pl.ds(0, Ep)] = jnp.concatenate(
+                    tile_cnts + [jnp.zeros((8 - len(tile_cnts), Ep), f32)], axis=0
+                )
+        else:
+            count, key = jax.lax.fori_loop(
+                0,
+                R // R_ct,
+                count_tile,
+                (jnp.zeros((1, Ep), f32), jnp.full((1, Ep), big, f32)),
+            )
     present = count > 0
     split = c.split_rows
     split8 = split_rows8(c)
@@ -171,7 +211,7 @@ def route_tiled(
     # Exact bf16 MXU rank + scatter: bf16 represents every integer in [0, 256] bit-exactly
     # (and 7-bit split represents integers up to 16384 bit-exactly), replacing [256, 256]
     # and [256, 128] XLU reductions and VRF spills with [8, 128] @ [128, 128] MXU dots.
-    # For R < 128 (split_rows == 0), the vertical-64 VALU path has fewer bundles than MXU setup.
+    # For R < 128, the chunked vertical-64 VALU path has lower latency than 8 MXU dots.
     use_mxu_route = (
         (R >= 128)
         and (R <= 256)
@@ -296,82 +336,193 @@ def route_tiled(
             rv[4 * NB + 4 : 4 * NB + 5, :] = _count_key_le(mult * b_lane + 2)
     else:
         # Flip comparison to [e', e] in 64-row chunks so pos_e and off_e reduce vertically
-        # along axis=0 (pure VALU, zero cross-lane XLU reductions, <= 16 vregs peak -> zero spills).
+        # along axis=0 (pure VALU, zero cross-lane XLU reductions). Pre-broadcast each
+        # 64-row chunk to [64, LANE] (8 vregs each) and reuse across both Ep//LANE halves
+        # and across all n_exp_blk scatter blocks + key_le counts to eliminate redundant
+        # vperm.lane broadcasts while staying well under 64 vregs (0 spills).
         ec_blk = 64 if Ep % 64 == 0 else Ep
-        pos_e = jnp.zeros((1, Ep), f32)
-        off_e = jnp.zeros((1, Ep), f32)
-        for e0 in range(0, Ep, ec_blk):
-            kc = key_c[e0 : e0 + ec_blk]
-            ic = id_c[e0 : e0 + ec_blk]
-            cc = cnt_c[e0 : e0 + ec_blk]
-            pc = pres_c[e0 : e0 + ec_blk] > 0
-            ear = pc & ((kc < key) | ((kc == key) & (ic < e_row)))
-            pos_e = pos_e + jnp.sum(jnp.where(ear, 1.0, 0.0), axis=0, keepdims=True)
-            off_e = off_e + jnp.sum(jnp.where(ear, cc, 0.0), axis=0, keepdims=True)
-        po_cols = jnp.transpose(
-            jnp.concatenate([pos_e, off_e, jnp.zeros((LANE - 2, Ep), f32)], axis=0)
-        )  # [Ep, LANE]
-        pos_c = po_cols[:, 0:1].astype(i32)
-        off_c = po_cols[:, 1:2]
-        ep_blk = LANE if Ep % LANE == 0 else Ep
-        for b in range(n_exp_blk):
-            u_lane = jax.lax.broadcasted_iota(i32, (ep_blk, LANE), 1) + b * LANE
-            acc_id = jnp.zeros((1, LANE), f32)
-            acc_cnt = jnp.zeros((1, LANE), f32)
-            acc_off = jnp.zeros((1, LANE), f32)
-            for e0 in range(0, Ep, ep_blk):
-                m = (pres_c[e0 : e0 + ep_blk] > 0) & (pos_c[e0 : e0 + ep_blk] == u_lane)
-                acc_id = acc_id + jnp.sum(
-                    jnp.where(m, id_c[e0 : e0 + ep_blk], 0.0), axis=0, keepdims=True
+        if Ep % LANE == 0 and ec_blk == 64:
+            n_ep_halves = Ep // LANE
+            pos_parts = [jnp.zeros((1, LANE), f32) for _ in range(n_ep_halves)]
+            off_parts = [jnp.zeros((1, LANE), f32) for _ in range(n_ep_halves)]
+            b_lane_64 = jax.lax.broadcasted_iota(i32, (64, LANE), 1).astype(f32)
+            cnt_le0 = jnp.zeros((1, LANE), i32)
+            cnt_le1 = jnp.zeros((1, LANE), i32) if split else None
+            cnt_le2 = jnp.zeros((1, LANE), i32) if split8 else None
+            cnt_le3 = jnp.zeros((1, LANE), i32) if split16 else None
+            for e0 in range(0, Ep, 64):
+                kc_w = jnp.broadcast_to(key_c[e0 : e0 + 64], (64, LANE))
+                ic_w = jnp.broadcast_to(id_c[e0 : e0 + 64], (64, LANE))
+                cc_w = jnp.broadcast_to(cnt_c[e0 : e0 + 64], (64, LANE))
+                pc_w = jnp.broadcast_to(pres_c[e0 : e0 + 64] > 0, (64, LANE))
+                for h_i in range(n_ep_halves):
+                    key_h = key[:, h_i * LANE : (h_i + 1) * LANE]
+                    erow_h = e_row[:, h_i * LANE : (h_i + 1) * LANE]
+                    ear = pc_w & ((kc_w < key_h) | ((kc_w == key_h) & (ic_w < erow_h)))
+                    pos_parts[h_i] = pos_parts[h_i] + jnp.sum(
+                        jnp.where(ear, 1.0, 0.0), axis=0, keepdims=True
+                    )
+                    off_parts[h_i] = off_parts[h_i] + jnp.sum(
+                        jnp.where(ear, cc_w, 0.0), axis=0, keepdims=True
+                    )
+                cnt_le0 = cnt_le0 + jnp.sum(
+                    jnp.where(pc_w & (kc_w <= mult * b_lane_64 + mult - 1), 1, 0),
+                    axis=0,
+                    keepdims=True,
                 )
-                acc_cnt = acc_cnt + jnp.sum(
-                    jnp.where(m, cnt_c[e0 : e0 + ep_blk], 0.0), axis=0, keepdims=True
-                )
-                acc_off = acc_off + jnp.sum(
-                    jnp.where(m, off_c[e0 : e0 + ep_blk], 0.0), axis=0, keepdims=True
-                )
-            rv[b : b + 1, :] = acc_id.astype(i32)
-            rv[NB + b : NB + b + 1, :] = acc_cnt.astype(i32)
-            rv[2 * NB + b : 2 * NB + b + 1, :] = acc_off.astype(i32)
-        n_u = jnp.sum(jnp.where(present, 1, 0), axis=1, keepdims=True)
-        rv[4 * NB : 4 * NB + 1, :] = jnp.broadcast_to(n_u, (1, LANE))
-        cp_early = None
-        nu_row = None
-        if on_uniq_ready is not None and 4 * NB + 1 >= 8:
-            if 3 * NB < 8:
-                nu_row = 3 * NB
-            elif n_exp_blk < NB and n_exp_blk < 8:
-                nu_row = n_exp_blk
-            if nu_row is not None:
-                rv[nu_row : nu_row + 1, :] = rv[4 * NB : 4 * NB + 1, :]
-                cp_early = pltpu.make_async_copy(
-                    rv.at[pl.ds(0, 8)], S["ids_s"], S["route_sem"].at[0]
-                )
-                cp_early.start()
-        b_lane = jax.lax.broadcasted_iota(i32, (Ep, LANE), 1).astype(f32)
-        rv[4 * NB + 1 : 4 * NB + 2, :] = jnp.sum(
-            jnp.where((pres_c > 0) & (key_c <= mult * b_lane + mult - 1), 1, 0),
-            axis=0,
-            keepdims=True,
-        )
-        if split:
-            rv[4 * NB + 2 : 4 * NB + 3, :] = jnp.sum(
-                jnp.where((pres_c > 0) & (key_c <= mult * b_lane), 1, 0),
+                if split:
+                    cnt_le1 = cnt_le1 + jnp.sum(
+                        jnp.where(pc_w & (kc_w <= mult * b_lane_64), 1, 0),
+                        axis=0,
+                        keepdims=True,
+                    )
+                if split8:
+                    cnt_le2 = cnt_le2 + jnp.sum(
+                        jnp.where(pc_w & (kc_w <= mult * b_lane_64 + 1), 1, 0),
+                        axis=0,
+                        keepdims=True,
+                    )
+                if split16:
+                    cnt_le3 = cnt_le3 + jnp.sum(
+                        jnp.where(pc_w & (kc_w <= mult * b_lane_64 + 2), 1, 0),
+                        axis=0,
+                        keepdims=True,
+                    )
+            pos_e = jnp.concatenate(pos_parts, axis=1)
+            off_e = jnp.concatenate(off_parts, axis=1)
+            po_cols = jnp.transpose(
+                jnp.concatenate([pos_e, off_e, jnp.zeros((LANE - 2, Ep), f32)], axis=0)
+            )  # [Ep, LANE]
+            pos_c = po_cols[:, 0:1].astype(i32)
+            off_c = po_cols[:, 1:2]
+            acc_ids = [jnp.zeros((1, LANE), f32) for _ in range(n_exp_blk)]
+            acc_cnts = [jnp.zeros((1, LANE), f32) for _ in range(n_exp_blk)]
+            acc_offs = [jnp.zeros((1, LANE), f32) for _ in range(n_exp_blk)]
+            u_iota_64 = jax.lax.broadcasted_iota(i32, (64, LANE), 1)
+            for e0 in range(0, Ep, 64):
+                pc_w = jnp.broadcast_to(pres_c[e0 : e0 + 64] > 0, (64, LANE))
+                pos_w = jnp.broadcast_to(pos_c[e0 : e0 + 64], (64, LANE))
+                ic_w = jnp.broadcast_to(id_c[e0 : e0 + 64], (64, LANE))
+                cc_w = jnp.broadcast_to(cnt_c[e0 : e0 + 64], (64, LANE))
+                oc_w = jnp.broadcast_to(off_c[e0 : e0 + 64], (64, LANE))
+                for b in range(n_exp_blk):
+                    m = pc_w & (pos_w == (u_iota_64 + b * LANE))
+                    acc_ids[b] = acc_ids[b] + jnp.sum(
+                        jnp.where(m, ic_w, 0.0), axis=0, keepdims=True
+                    )
+                    acc_cnts[b] = acc_cnts[b] + jnp.sum(
+                        jnp.where(m, cc_w, 0.0), axis=0, keepdims=True
+                    )
+                    acc_offs[b] = acc_offs[b] + jnp.sum(
+                        jnp.where(m, oc_w, 0.0), axis=0, keepdims=True
+                    )
+            for b in range(n_exp_blk):
+                rv[b : b + 1, :] = acc_ids[b].astype(i32)
+                rv[NB + b : NB + b + 1, :] = acc_cnts[b].astype(i32)
+                rv[2 * NB + b : 2 * NB + b + 1, :] = acc_offs[b].astype(i32)
+            n_u = jnp.sum(jnp.where(present, 1, 0), axis=1, keepdims=True)
+            rv[4 * NB : 4 * NB + 1, :] = jnp.broadcast_to(n_u, (1, LANE))
+            cp_early = None
+            nu_row = None
+            if on_uniq_ready is not None and 4 * NB + 1 >= 8:
+                if 3 * NB < 8:
+                    nu_row = 3 * NB
+                elif n_exp_blk < NB and n_exp_blk < 8:
+                    nu_row = n_exp_blk
+                if nu_row is not None:
+                    rv[nu_row : nu_row + 1, :] = rv[4 * NB : 4 * NB + 1, :]
+                    cp_early = pltpu.make_async_copy(
+                        rv.at[pl.ds(0, 8)], S["ids_s"], S["route_sem"].at[0]
+                    )
+                    cp_early.start()
+            rv[4 * NB + 1 : 4 * NB + 2, :] = cnt_le0
+            if split:
+                rv[4 * NB + 2 : 4 * NB + 3, :] = cnt_le1
+            if split8:
+                rv[4 * NB + 3 : 4 * NB + 4, :] = cnt_le2
+            if split16:
+                rv[4 * NB + 4 : 4 * NB + 5, :] = cnt_le3
+        else:
+            pos_e = jnp.zeros((1, Ep), f32)
+            off_e = jnp.zeros((1, Ep), f32)
+            for e0 in range(0, Ep, ec_blk):
+                kc = key_c[e0 : e0 + ec_blk]
+                ic = id_c[e0 : e0 + ec_blk]
+                cc = cnt_c[e0 : e0 + ec_blk]
+                pc = pres_c[e0 : e0 + ec_blk] > 0
+                ear = pc & ((kc < key) | ((kc == key) & (ic < e_row)))
+                pos_e = pos_e + jnp.sum(jnp.where(ear, 1.0, 0.0), axis=0, keepdims=True)
+                off_e = off_e + jnp.sum(jnp.where(ear, cc, 0.0), axis=0, keepdims=True)
+            po_cols = jnp.transpose(
+                jnp.concatenate([pos_e, off_e, jnp.zeros((LANE - 2, Ep), f32)], axis=0)
+            )  # [Ep, LANE]
+            pos_c = po_cols[:, 0:1].astype(i32)
+            off_c = po_cols[:, 1:2]
+            ep_blk = LANE if Ep % LANE == 0 else Ep
+            for b in range(n_exp_blk):
+                u_lane = jax.lax.broadcasted_iota(i32, (ep_blk, LANE), 1) + b * LANE
+                acc_id = jnp.zeros((1, LANE), f32)
+                acc_cnt = jnp.zeros((1, LANE), f32)
+                acc_off = jnp.zeros((1, LANE), f32)
+                for e0 in range(0, Ep, ep_blk):
+                    m = (pres_c[e0 : e0 + ep_blk] > 0) & (
+                        pos_c[e0 : e0 + ep_blk] == u_lane
+                    )
+                    acc_id = acc_id + jnp.sum(
+                        jnp.where(m, id_c[e0 : e0 + ep_blk], 0.0), axis=0, keepdims=True
+                    )
+                    acc_cnt = acc_cnt + jnp.sum(
+                        jnp.where(m, cnt_c[e0 : e0 + ep_blk], 0.0),
+                        axis=0,
+                        keepdims=True,
+                    )
+                    acc_off = acc_off + jnp.sum(
+                        jnp.where(m, off_c[e0 : e0 + ep_blk], 0.0),
+                        axis=0,
+                        keepdims=True,
+                    )
+                rv[b : b + 1, :] = acc_id.astype(i32)
+                rv[NB + b : NB + b + 1, :] = acc_cnt.astype(i32)
+                rv[2 * NB + b : 2 * NB + b + 1, :] = acc_off.astype(i32)
+            n_u = jnp.sum(jnp.where(present, 1, 0), axis=1, keepdims=True)
+            rv[4 * NB : 4 * NB + 1, :] = jnp.broadcast_to(n_u, (1, LANE))
+            cp_early = None
+            nu_row = None
+            if on_uniq_ready is not None and 4 * NB + 1 >= 8:
+                if 3 * NB < 8:
+                    nu_row = 3 * NB
+                elif n_exp_blk < NB and n_exp_blk < 8:
+                    nu_row = n_exp_blk
+                if nu_row is not None:
+                    rv[nu_row : nu_row + 1, :] = rv[4 * NB : 4 * NB + 1, :]
+                    cp_early = pltpu.make_async_copy(
+                        rv.at[pl.ds(0, 8)], S["ids_s"], S["route_sem"].at[0]
+                    )
+                    cp_early.start()
+            b_lane = jax.lax.broadcasted_iota(i32, (Ep, LANE), 1).astype(f32)
+            rv[4 * NB + 1 : 4 * NB + 2, :] = jnp.sum(
+                jnp.where((pres_c > 0) & (key_c <= mult * b_lane + mult - 1), 1, 0),
                 axis=0,
                 keepdims=True,
             )
-        if split8:
-            rv[4 * NB + 3 : 4 * NB + 4, :] = jnp.sum(
-                jnp.where((pres_c > 0) & (key_c <= mult * b_lane + 1), 1, 0),
-                axis=0,
-                keepdims=True,
-            )
-        if split16:
-            rv[4 * NB + 4 : 4 * NB + 5, :] = jnp.sum(
-                jnp.where((pres_c > 0) & (key_c <= mult * b_lane + 2), 1, 0),
-                axis=0,
-                keepdims=True,
-            )
+            if split:
+                rv[4 * NB + 2 : 4 * NB + 3, :] = jnp.sum(
+                    jnp.where((pres_c > 0) & (key_c <= mult * b_lane), 1, 0),
+                    axis=0,
+                    keepdims=True,
+                )
+            if split8:
+                rv[4 * NB + 3 : 4 * NB + 4, :] = jnp.sum(
+                    jnp.where((pres_c > 0) & (key_c <= mult * b_lane + 1), 1, 0),
+                    axis=0,
+                    keepdims=True,
+                )
+            if split16:
+                rv[4 * NB + 4 : 4 * NB + 5, :] = jnp.sum(
+                    jnp.where((pres_c > 0) & (key_c <= mult * b_lane + 2), 1, 0),
+                    axis=0,
+                    keepdims=True,
+                )
     if on_uniq_ready is not None:
         if cp_early is None and 4 * NB < 8:
             nu_row = 4 * NB
@@ -384,14 +535,6 @@ def route_tiled(
             if nu_row == 3 * NB:
                 # Non-MXU route_perm accumulates into rv[3*NB : 4*NB]; restore zero.
                 rv[nu_row : nu_row + 1, :] = jnp.zeros((1, LANE), i32)
-    PT = RT * K
-
-    # Exact 7-bit bf16-split MXU scatter: bf16 represents all integers in [0, 256]
-    # bit-exactly, so splitting integers in [0, 16383] into (x & 127, x >> 7) lets
-    # MXU dots replace VPU/XLU reductions across rank, dest, running-count, and perm
-    # while keeping loop-carried state at 2 vregs (base_e [1, Ep]) and outputs lane-replicated.
-    # Gate on NB >= 8 (R >= 128) because NB_p rounds up to 8 and NB == 4 VALU loop is faster.
-    use_mxu_perm = (NB >= 8) and (R * K <= 16384)
     NB_p = ((NB + 7) // 8) * 8
     ones_pt = jnp.ones((PT, LANE), bf16)
     ones_ep = jnp.ones((Ep, LANE), bf16)
@@ -519,7 +662,105 @@ def route_tiled(
         return next_run
 
     with _scope("route_perm"):
-        if use_mxu_perm:
+        if fast_perm:
+            # Direct-compare rank + lane-gather base offset + single-transpose MXU scatter:
+            # eliminates [128, 256] onehot, horizontal axis=1 XLU reductions, and per-tile
+            # VMEM read-modify-writes on route_v.
+            tile_cnts_8 = S["acc"][0:8, pl.ds(0, Ep)] if NT > 1 else None
+            bases = [off_e]
+            for t in range(1, NT):
+                bases.append(bases[-1] + tile_cnts_8[t - 1 : t, :])
+            col_e_list = []
+            q_col_1d = jax.lax.broadcasted_iota(i32, (LANE, 1), 0)
+            for t in range(NT):
+                ids_t, _ = tile_ids(t)
+                col_raw = jnp.concatenate(
+                    [ids_t[:, kk : kk + 1] for kk in range(K)], axis=0
+                )
+                live_1d = (q_col_1d % RT + t * RT) < n_live
+                col_e_list.append(jnp.where(live_1d, col_raw, -1))
+            e_rows = jnp.transpose(
+                jnp.concatenate(
+                    col_e_list + [jnp.zeros((LANE, LANE - NT), i32)], axis=1
+                )
+            )
+            dest_rows = []
+            for t in range(NT):
+                col_e_w = jnp.broadcast_to(col_e_list[t], (LANE, LANE))
+                row_e_t = e_rows[t : t + 1, :]
+                live_row_t = row_e_t >= 0
+                same = (col_e_w == row_e_t) & live_row_t
+                rank_row_t = jnp.sum(
+                    jnp.where(same & (q_row < q_col), 1.0, 0.0),
+                    axis=0,
+                    keepdims=True,
+                )
+                safe_e_t = jnp.where(live_row_t, row_e_t, 0)
+                base_row_t = _gather_bias(bases[t], safe_e_t)
+                dest_rows.append(
+                    jnp.where(live_row_t, (base_row_t + rank_row_t).astype(i32), -1)
+                )
+            dest_cols = jnp.transpose(
+                jnp.concatenate(dest_rows + [jnp.zeros((LANE - NT, LANE), i32)], axis=0)
+            )
+            enc_base = (q_row % RT) * K + (q_row // RT)
+            if NB <= 2:
+                # For NB <= 2 (R=32), direct vertical VALU scatter with pre-broadcast d_w
+                # avoids MXU push/pop latency and blk_oh padding overhead.
+                perm_bs = [jnp.zeros((1, LANE), i32) for _ in range(NB)]
+                for t in range(NT):
+                    d_w = jnp.broadcast_to(dest_cols[:, t : t + 1], (LANE, LANE))
+                    enc_mat = enc_base + t * (RT * K)
+                    for b in range(NB):
+                        perm_bs[b] = perm_bs[b] + jnp.sum(
+                            jnp.where(d_w == (q_col + b * LANE), enc_mat, 0),
+                            axis=0,
+                            keepdims=True,
+                        )
+                for b in range(NB):
+                    rv[3 * NB + b : 3 * NB + b + 1, :] = perm_bs[b]
+            else:
+                perm_acc = jnp.zeros((8, LANE), f32)
+                blk_iota = jax.lax.broadcasted_iota(i32, (LANE, 8), 1)
+                for t in range(NT):
+                    d_w = jnp.broadcast_to(dest_cols[:, t : t + 1], (LANE, LANE))
+                    live_m = d_w >= 0
+                    d_nb = d_w[:, :8]
+                    blk = jax.lax.shift_right_logical(d_nb, 7)
+                    blk_oh = jnp.where(
+                        (blk == blk_iota) & (d_nb >= 0),
+                        jnp.bfloat16(1.0),
+                        jnp.bfloat16(0.0),
+                    )
+                    lan_hit = (jnp.bitwise_and(d_w, 127) == q_col) & live_m
+                    enc_mat = enc_base + t * (RT * K)
+                    val_lo = jnp.where(
+                        lan_hit,
+                        jnp.bitwise_and(enc_mat, 127).astype(bf16),
+                        jnp.bfloat16(0.0),
+                    )
+                    val_hi = jnp.where(
+                        lan_hit,
+                        jax.lax.shift_right_logical(enc_mat, 7).astype(bf16),
+                        jnp.bfloat16(0.0),
+                    )
+                    lo_out = jax.lax.dot_general(
+                        blk_oh,
+                        val_lo,
+                        (((0,), (0,)), ((), ())),
+                        preferred_element_type=f32,
+                    )
+                    hi_out = jax.lax.dot_general(
+                        blk_oh,
+                        val_hi,
+                        (((0,), (0,)), ((), ())),
+                        preferred_element_type=f32,
+                    )
+                    perm_acc = perm_acc + lo_out + hi_out * 128.0
+                perm_i32 = perm_acc.astype(i32)
+                for b in range(NB):
+                    rv[3 * NB + b : 3 * NB + b + 1, :] = perm_i32[b : b + 1, :]
+        elif use_mxu_perm:
             _, perm_acc = jax.lax.fori_loop(
                 0,
                 NT,
