@@ -1066,7 +1066,7 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
         M_p = hkv * qg
         M_p_fp8 = -(-M_p // 32) * 32
         w2_rows_all = (c.expert_depth + 1) * (c.inter_local // FP4_PACK)
-        base_shift_fp8_ok = bool(
+        base_shift_bf16_ok = bool(
             is_global is True
             and c.kv_sal
             and c.kv_sal_fp8
@@ -1078,48 +1078,17 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             and cpt_g == 1024
             and He >= 30 * LANE
         )
-        # Borrow ysend ([R, top_k, yw] u32 = 4 * top_k * R fp8 rows) for all NS = 8
-        # global-attention P streams in float8 when ysend lives in VMEM and fits NS
-        # streams, and w2 holds rows [0:M_p] f32 + [2*M_p:4*M_p] bf16 prologue staging.
-        alias_ysend_fp8_p = bool(
-            base_shift_fp8_ok
-            and (c.row_tile == 0 or c.tiled_vmem_y >= 1)
-            and "ysend" in S
-            and (4 * c.top_k * R // M_p_fp8) >= NS
-            and cpt_g <= yw
-            and w2_rows_all >= 2 * M_p
-        )
-        # Small-batch fallback (e.g. b=1 where ysend holds < NS streams): place all NS = 8
-        # single-buffered FP8 P streams in idle S["w2"] rows past [0 : 2*M_p] f32.
-        w2_p_cols = He // cpt_g if cpt_g > 0 else 0
-        w2_p_row_blocks = -(-NS // w2_p_cols) if w2_p_cols > 0 else 0
-        w2_p_f32_rows = (w2_p_row_blocks * M_p_fp8) // 4
-        alias_w2_fp8_p = bool(
-            not alias_ysend_fp8_p
-            and base_shift_fp8_ok
-            and w2_p_cols >= 1
-            and He % cpt_g == 0
-            and M_p_fp8 % 32 == 0
-            and (8 * M_p) % 32 == 0
-            and w2_rows_all >= 2 * M_p + w2_p_f32_rows
-        )
-        alias_fp8_p = alias_ysend_fp8_p or alias_w2_fp8_p
         p_fp8_dt = jnp.float8_e4m3fn
-        p_clamp_bf = jnp.bfloat16(8.75)
-        use_p_fp8 = _use_attn_p_fp8(c) or alias_fp8_p
-        n_alias_p_eff = NS if alias_fp8_p else n_alias_p
+        use_p_fp8 = _use_attn_p_fp8(c)
 
-        def _prologue_fp8_scale(m_col):
-            """Synthesize exact integer score shift and power-of-two unscale without EUP.
+        def _prologue_bf16_scale(m_col):
+            """Synthesize exact integer score shift and power-of-two unscale for BF16 exp2.
 
-            Keeping ``neg_sh`` an integer and ``sc_ref`` an exact IEEE-754 power of two
-            avoids both ``bfloat16`` mantissa rounding in ``s_bf + neg_sh`` and ``vexp2``
-            approximation error in ``sc_ref``. With ``float8_e4m3fn`` and ``shift_i = 0``
-            for ``n_ch > NS``, the prologue max maps to ``1.0``, leaving ``8.75`` octaves
-            (``430x``) of upward spike headroom (clamped below ``448``) and ``9`` octaves
-            downward while keeping 3 mantissa bits. When ``n_ch <= NS`` the prologue sees
-            all chunks, so ``shift_i = 6`` centers weights near ``64.0`` with zero risk of
-            post-prologue overflow.
+            Shifting F32 scores by ``neg_sh = -ceil(max(m_col, -100))`` before casting to
+            ``bfloat16`` places the prologue peak in ``(-1, 0]`` (bfloat16 ULP <= 0.004,
+            ~0.28% exp2 error) while keeping full bfloat16 exponent range so post-prologue
+            score spikes never overflow or require clamping. ``sc_ref = 2^mi`` is exact
+            via IEEE-754 exponent bitcast with zero EUP ops.
 
             Args:
                 m_col: ``[M, 1]`` float32 row-wise score maximum across prologue chunks.
@@ -1130,12 +1099,11 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             """
             mf = jnp.ceil(jnp.maximum(m_col, jnp.float32(-100.0)))
             mi = mf.astype(jnp.int32)
-            shift_i = jnp.where(n_ch <= NS, jnp.int32(6), jnp.int32(0))
             sc_ref = jax.lax.bitcast_convert_type(
-                (mi + (jnp.int32(127) - shift_i)) << jnp.int32(23),
+                (mi + jnp.int32(127)) << jnp.int32(23),
                 jnp.float32,
             )
-            return shift_i.astype(jnp.float32) - mf, sc_ref
+            return -mf, sc_ref
 
         def _lane_max_tree(x):
             n_ln = x.shape[1] // LANE
@@ -1186,21 +1154,8 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             nl_e = cpt_g if nl is None else nl
             static_pt = isinstance(par, int) and isinstance(t, int)
             if use_p_fp8:
-                if alias_w2_fp8_p:
-                    w2_fp8 = S["w2"].bitcast(p_fp8_dt).reshape(w2_rows_all * 4, He)
-                    r_p = (
-                        8 * M_p + (t // w2_p_cols) * M_p_fp8
-                        if isinstance(t, int)
-                        else pl.multiple_of(8 * M_p + (t // w2_p_cols) * M_p_fp8, 32)
-                    )
-                    c0 = (
-                        (t % w2_p_cols) * cpt_g + l0
-                        if isinstance(t, int)
-                        else pl.multiple_of((t % w2_p_cols) * cpt_g + l0, LANE)
-                    )
-                    raw_p = w2_fp8[pl.ds(r_p, M_p_fp8), pl.ds(c0, nl_e)]
-                elif n_alias_p_eff < NS and t >= n_alias_p_eff:
-                    raw_p = S["attn_p"][par, t - n_alias_p_eff, :, pl.ds(l0, nl_e)]
+                if n_alias_p < NS and t >= n_alias_p:
+                    raw_p = S["attn_p"][par, t - n_alias_p, :, pl.ds(l0, nl_e)]
                 else:
                     ys_fp8 = S["ysend"].bitcast(p_fp8_dt).reshape(R * 4 * c.top_k, yw)
                     if 2 * cpt_g <= yw:
@@ -1217,14 +1172,14 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                         raw_p = ys_fp8[pl.ds(r_p, M_p_fp8), pl.ds(c0, nl_e)]
                     else:
                         r_p = (
-                            (par * n_alias_p_eff + t) * M_p_fp8
+                            (par * n_alias_p + t) * M_p_fp8
                             if static_pt
-                            else pl.multiple_of((par * n_alias_p_eff + t) * M_p_fp8, 32)
+                            else pl.multiple_of((par * n_alias_p + t) * M_p_fp8, 32)
                         )
                         raw_p = ys_fp8[pl.ds(r_p, M_p_fp8), pl.ds(l0, nl_e)]
                 return raw_p[:M_p] if M_p_fp8 > M_p else raw_p
-            if n_alias_p_eff < NS and t >= n_alias_p_eff:
-                return S["attn_p"][par, t - n_alias_p_eff, :, pl.ds(l0, nl_e)]
+            if n_alias_p < NS and t >= n_alias_p:
+                return S["attn_p"][par, t - n_alias_p, :, pl.ds(l0, nl_e)]
             if 2 * cpt_g <= yw:
                 c0 = (
                     par * cpt_g + l0
@@ -1239,9 +1194,9 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 )
             ys_bf16 = S["ysend"].bitcast(jnp.bfloat16).reshape(R * 2 * c.top_k, yw)
             r_p = (
-                (par * n_alias_p_eff + t) * M_p
+                (par * n_alias_p + t) * M_p
                 if static_pt
-                else pl.multiple_of((par * n_alias_p_eff + t) * M_p, 8)
+                else pl.multiple_of((par * n_alias_p + t) * M_p, 8)
             )
             return ys_bf16[pl.ds(r_p, M_p), pl.ds(l0, nl_e)]
 
@@ -1258,22 +1213,8 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     if M_p_fp8 > M_p
                     else pb
                 )
-                if alias_w2_fp8_p:
-                    w2_fp8 = S["w2"].bitcast(p_fp8_dt).reshape(w2_rows_all * 4, He)
-                    r_p = (
-                        8 * M_p + (t // w2_p_cols) * M_p_fp8
-                        if isinstance(t, int)
-                        else pl.multiple_of(8 * M_p + (t // w2_p_cols) * M_p_fp8, 32)
-                    )
-                    c0 = (
-                        (t % w2_p_cols) * cpt_g + l0
-                        if isinstance(t, int)
-                        else pl.multiple_of((t % w2_p_cols) * cpt_g + l0, LANE)
-                    )
-                    w2_fp8[pl.ds(r_p, M_p_fp8), pl.ds(c0, nl_e)] = pb_pad
-                    return
-                if n_alias_p_eff < NS and t >= n_alias_p_eff:
-                    S["attn_p"][par, t - n_alias_p_eff, :, pl.ds(l0, nl_e)] = pb_pad
+                if n_alias_p < NS and t >= n_alias_p:
+                    S["attn_p"][par, t - n_alias_p, :, pl.ds(l0, nl_e)] = pb_pad
                     return
                 ys_fp8 = S["ysend"].bitcast(p_fp8_dt).reshape(R * 4 * c.top_k, yw)
                 if 2 * cpt_g <= yw:
@@ -1290,14 +1231,14 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     ys_fp8[pl.ds(r_p, M_p_fp8), pl.ds(c0, nl_e)] = pb_pad
                 else:
                     r_p = (
-                        (par * n_alias_p_eff + t) * M_p_fp8
+                        (par * n_alias_p + t) * M_p_fp8
                         if static_pt
-                        else pl.multiple_of((par * n_alias_p_eff + t) * M_p_fp8, 32)
+                        else pl.multiple_of((par * n_alias_p + t) * M_p_fp8, 32)
                     )
                     ys_fp8[pl.ds(r_p, M_p_fp8), pl.ds(l0, nl_e)] = pb_pad
                 return
-            if n_alias_p_eff < NS and t >= n_alias_p_eff:
-                S["attn_p"][par, t - n_alias_p_eff, :, pl.ds(l0, nl_e)] = pb
+            if n_alias_p < NS and t >= n_alias_p:
+                S["attn_p"][par, t - n_alias_p, :, pl.ds(l0, nl_e)] = pb
                 return
             if 2 * cpt_g <= yw:
                 c0 = (
@@ -1312,9 +1253,9 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 return
             ys_bf16 = S["ysend"].bitcast(jnp.bfloat16).reshape(R * 2 * c.top_k, yw)
             r_p = (
-                (par * n_alias_p_eff + t) * M_p
+                (par * n_alias_p + t) * M_p
                 if static_pt
-                else pl.multiple_of((par * n_alias_p_eff + t) * M_p, 8)
+                else pl.multiple_of((par * n_alias_p + t) * M_p, 8)
             )
             ys_bf16[pl.ds(r_p, M_p), pl.ds(l0, nl_e)] = pb
 
@@ -1486,10 +1427,14 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 and c.attn_exp2
                 and cpt_g == 1024
             )
-            use_shift_fp8 = bool(use_fast_global and alias_fp8_p)
+            use_shift_bf16 = bool(
+                use_fast_global
+                and base_shift_bf16_ok
+                and not use_p_fp8
+                and w2_rows_all >= 3 * M
+            )
             ring_cursor_ok = bool(kr_pow2_g and (KR_g % NS == 0))
             w2_f32_all = S["w2"].bitcast(jnp.float32).reshape(w2_rows_all, He)
-            w2_bf16_all = S["w2"].bitcast(jnp.bfloat16).reshape(w2_rows_all * 2, He)
 
             def sal_k_slice(slot, l0, nl):
                 w_hd = hd // c.sal_pack
@@ -1659,14 +1604,15 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                         else (live_slot(i) if masked else g_slot(i))
                     )
                     l_idx = 2 + (t % 2)
-                    if use_shift_fp8:
-                        # Stream 2x512 sub-tiles ([128, 512] bf16 = 32 vregs, within 64-entry VRF)
-                        # using the prologue's per-row shift, bf16 vexp2 (0.5x EUP), and FP8 P.
-                        neg_sh_bf = psc_w2_get(4).astype(jnp.bfloat16)
-                        ls_b = None
-                        for sub_h in range(2):
-                            l0_s = sub_h * 512
-                            k_sub = sal_k_slice(slot, l0_s, 512)
+                    if use_shift_bf16:
+                        # 4x256 sub-tiles keep F32 scores at 32 vregs (zero VRF spills),
+                        # apply F32 prologue shift before BF16 cast + unclamped BF16 exp2
+                        # (2x EUP), store BF16 P, and accumulate lsum in F32.
+                        neg_sh_f = psc_w2_get(4)
+                        ls_f = None
+                        for sub_h in range(4):
+                            l0_s = sub_h * 256
+                            k_sub = sal_k_slice(slot, l0_s, 256)
                             with _scope("qk"):
                                 s_raw = jax.lax.dot_general(
                                     q_lhs,
@@ -1676,39 +1622,32 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                                 )
                                 if qsc_in_w2:
                                     qsc_b = w2_f32[pl.ds(0, M), pl.ds(28 * LANE, LANE)]
-                                    s_raw = jnp.concatenate(
-                                        [
-                                            s_raw[:, c_i * LANE : (c_i + 1) * LANE]
-                                            * qsc_b
-                                            for c_i in range(4)
-                                        ],
-                                        axis=1,
-                                    )
+                                    s_lo = s_raw[:, :LANE] * qsc_b
+                                    s_hi = s_raw[:, LANE:] * qsc_b
                                 elif use_fp8_q or q_sc != 1.0:
-                                    s_raw = s_raw * q_sc
+                                    s_lo = s_raw[:, :LANE] * q_sc
+                                    s_hi = s_raw[:, LANE:] * q_sc
+                                else:
+                                    s_lo, s_hi = s_raw[:, :LANE], s_raw[:, LANE:]
                                 if masked:
-                                    s_raw = col_mask_slice(s_raw, i, l0_s, 512)
+                                    s_lo = col_mask_slice(s_lo, i, l0_s, LANE)
+                                    s_hi = col_mask_slice(s_hi, i, l0_s + LANE, LANE)
                             with _scope("softmax"):
-                                s_bf = s_raw.astype(jnp.bfloat16)
                                 e_bf = jnp.concatenate(
                                     [
-                                        jnp.minimum(
-                                            s_bf[:, c_i * LANE : (c_i + 1) * LANE]
-                                            + neg_sh_bf,
-                                            p_clamp_bf,
-                                        )
-                                        for c_i in range(4)
+                                        (s_lo + neg_sh_f).astype(jnp.bfloat16),
+                                        (s_hi + neg_sh_f).astype(jnp.bfloat16),
                                     ],
                                     axis=1,
                                 )
                                 pe_b = jnp.exp2(e_bf)
-                                p_put(0, t, pe_b.astype(p_fp8_dt), l0=l0_s)
-                                part_b = _lane_sum_tree(pe_b)
-                                ls_b = part_b if ls_b is None else (ls_b + part_b)
+                                p_put(0, t, pe_b, l0=l0_s)
+                                part_f = pe_b[:, :LANE].astype(jnp.float32) + pe_b[
+                                    :, LANE:
+                                ].astype(jnp.float32)
+                                ls_f = part_f if ls_f is None else (ls_f + part_f)
                         ls_cur = w2_f32[pl.ds(0, M), pl.ds(l_idx * LANE, LANE)]
-                        w2_f32[pl.ds(0, M), pl.ds(l_idx * LANE, LANE)] = (
-                            ls_cur + ls_b.astype(jnp.float32)
-                        )
+                        w2_f32[pl.ds(0, M), pl.ds(l_idx * LANE, LANE)] = ls_cur + ls_f
                         return
                     if use_fast_global:
                         # Small-batch fallback (when ysend cannot fit NS FP8 streams): 4x256
@@ -1792,11 +1731,12 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 # When n_it >= 2, n_ch >= NS + 1, so every token in prologue chunks
                 # [0, NS) lies strictly before p_lo: skip col_mask to avoid spilling
                 # mask vectors across the prologue.
-                if use_shift_fp8:
+                if use_shift_bf16:
 
-                    def _run_pro_j_fp8(masked_pro: bool):
-                        # Unrolled 8-chunk prologue keeps all 16 sub-tile QK dots in one
-                        # scheduling region so Mosaic hides the 204-cycle MXU latency.
+                    def _run_pro_j_shift(masked_pro: bool):
+                        # Stage 8 prologue chunks in F32 inside w2_f32_all[M : 3*M]
+                        # (4x256 sub-tiles keep VRF at 32 vregs) so shifting happens in F32
+                        # before casting to BF16 for unclamped 2x-EUP BF16 exp2 + BF16 P.
                         wait_range(
                             0,
                             NS,
@@ -1810,11 +1750,11 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                                 if (ring_cursor_ok and not masked_pro)
                                 else (live_slot(t) if masked_pro else g_slot(t))
                             )
-                            r_bf = (2 + (t // 4)) * M
+                            r_f32 = (1 + (t // 4)) * M
                             c_base = (t % 4) * cpt_g
-                            for sub_h in range(2):
-                                l0_s = sub_h * 512
-                                k_sub = sal_k_slice(slot_p, l0_s, 512)
+                            for sub_h in range(4):
+                                l0_s = sub_h * 256
+                                k_sub = sal_k_slice(slot_p, l0_s, 256)
                                 with _scope("qk"):
                                     s_raw = jax.lax.dot_general(
                                         q_lhs,
@@ -1825,49 +1765,57 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                                     if use_fp8_q or q_sc != 1.0:
                                         s_raw = s_raw * q_sc
                                     if masked_pro:
-                                        s_raw = col_mask_slice(s_raw, t, l0_s, 512)
-                                s_bf = s_raw.astype(jnp.bfloat16)
-                                w2_bf16_all[
-                                    pl.ds(r_bf, M), pl.ds(c_base + l0_s, 512)
-                                ] = s_bf
-                                mp = _lane_max_tree(s_bf)
+                                        s_raw = col_mask_slice(s_raw, t, l0_s, 256)
+                                w2_f32_all[
+                                    pl.ds(r_f32, M), pl.ds(c_base + l0_s, 256)
+                                ] = s_raw
+                                mp = jnp.maximum(s_raw[:, :LANE], s_raw[:, LANE:])
                                 m_all = mp if m_all is None else jnp.maximum(m_all, mp)
-                        m_pro = jnp.max(m_all, axis=1, keepdims=True).astype(
-                            jnp.float32
-                        )
-                        neg_sh, sc_ref = _prologue_fp8_scale(m_pro)
+                        m_pro = jnp.max(m_all, axis=1, keepdims=True)
+                        neg_sh, sc_ref = _prologue_bf16_scale(m_pro)
                         psc_w2_put(4, neg_sh)
                         psc_w2_put(5, sc_ref)
-                        neg_sh_bf = neg_sh.astype(jnp.bfloat16)
+                        neg_sh_f = jnp.broadcast_to(neg_sh, (M, LANE))
                         for t in range(NS):
-                            r_bf = (2 + (t // 4)) * M
+                            r_f32 = (1 + (t // 4)) * M
                             c_base = (t % 4) * cpt_g
                             l_idx = 2 + (t % 2)
-                            ls_b = None
-                            for sub_h in range(2):
-                                l0_s = sub_h * 512
-                                s_bf = w2_bf16_all[
-                                    pl.ds(r_bf, M), pl.ds(c_base + l0_s, 512)
+                            ls_f = None
+                            for sub_h in range(4):
+                                l0_s = sub_h * 256
+                                s_sub = w2_f32_all[
+                                    pl.ds(r_f32, M), pl.ds(c_base + l0_s, 256)
                                 ]
-                                pe_b = jnp.exp2(
-                                    jnp.minimum(s_bf + neg_sh_bf, p_clamp_bf)
+                                e_bf = jnp.concatenate(
+                                    [
+                                        (s_sub[:, :LANE] + neg_sh_f).astype(
+                                            jnp.bfloat16
+                                        ),
+                                        (s_sub[:, LANE:] + neg_sh_f).astype(
+                                            jnp.bfloat16
+                                        ),
+                                    ],
+                                    axis=1,
                                 )
-                                p_put(0, t, pe_b.astype(p_fp8_dt), l0=l0_s)
-                                part_b = _lane_sum_tree(pe_b)
-                                ls_b = part_b if ls_b is None else (ls_b + part_b)
+                                pe_b = jnp.exp2(e_bf)
+                                p_put(0, t, pe_b, l0=l0_s)
+                                part_f = pe_b[:, :LANE].astype(jnp.float32) + pe_b[
+                                    :, LANE:
+                                ].astype(jnp.float32)
+                                ls_f = part_f if ls_f is None else (ls_f + part_f)
                             ls_cur = w2_f32[pl.ds(0, M), pl.ds(l_idx * LANE, LANE)]
                             w2_f32[pl.ds(0, M), pl.ds(l_idx * LANE, LANE)] = (
-                                ls_cur + ls_b.astype(jnp.float32)
+                                ls_cur + ls_f
                             )
 
                     if tail:
                         jax.lax.cond(
                             n_it >= 2,
-                            lambda: _run_pro_j_fp8(False),
-                            lambda: _run_pro_j_fp8(True),
+                            lambda: _run_pro_j_shift(False),
+                            lambda: _run_pro_j_shift(True),
                         )
                     else:
-                        _run_pro_j_fp8(False)
+                        _run_pro_j_shift(False)
                 elif tail:
 
                     def _pro_j_clean():
@@ -1990,7 +1938,7 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     w2_f32[pl.ds(0, M), pl.ds(2 * LANE, LANE)]
                     + w2_f32[pl.ds(0, M), pl.ds(3 * LANE, LANE)]
                 )
-                if use_shift_fp8:
+                if use_shift_bf16:
                     sc_ref = psc_w2_get(5)
                     acc_out = acc_out * sc_ref
                     ls_out = ls_out * sc_ref
@@ -2273,7 +2221,7 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     masked,
                     s_base_pair=s_pair,
                 )
-                if use_fp8_p and not use_shift_fp8:
+                if use_fp8_p:
                     dpv = _scale_pv(dpv, psc_get(par, 2 * u))
                 if u % 2 == 0:
                     return ac0 + dpv, ac1
@@ -2282,7 +2230,7 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             def qk_u(i0, par, u, ls0, ls1, refill=None, masked=False, s_base=None):
                 i_a, i_b = i0 + 2 * u, i0 + 2 * u + 1
                 s_pair = (s_base + 2 * u) if s_base is not None else None
-                if use_shift_fp8:
+                if use_shift_bf16:
                     slot_a = (
                         s_pair
                         if s_pair is not None
@@ -2293,56 +2241,59 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                         if s_pair is not None
                         else (live_slot(i_b) if masked else g_slot(i_b))
                     )
-                    k_cat = jnp.concatenate([chunk_k(slot_a), chunk_k(slot_b)], axis=0)
-                    if refill is not None:
-                        refill()
-                    with _scope("qk"):
-                        sb = jax.lax.dot_general(
-                            q2_blk,
-                            k_cat,
-                            (((1,), (0,)), ((), ())),
-                            preferred_element_type=jnp.float32,
+                    neg_sh_f = psc_w2_get(4)
+                    # 2x512 sub-tiles halve [128, 1024] F32 score live state (128 -> 64 vregs)
+                    # and apply F32 shift before BF16 cast + unclamped BF16 exp2 + BF16 P.
+                    for sub_h in range(2):
+                        l0_s = sub_h * 512
+                        k_cat = jnp.concatenate(
+                            [
+                                sal_k_slice(slot_a, l0_s, 512),
+                                sal_k_slice(slot_b, l0_s, 512),
+                            ],
+                            axis=0,
                         )
-                        sa, sb_ = sb[:M], sb[M:]
-                        if use_fp8_q or q_sc != 1.0:
-                            sa, sb_ = sa * q_sc, sb_ * q_sc
-                        if masked:
-                            sa, sb_ = col_mask(sa, i_a), col_mask(sb_, i_b)
-                    with _scope("softmax"):
-                        sa_bf = sa.astype(jnp.bfloat16)
-                        sb_bf = sb_.astype(jnp.bfloat16)
-                        neg_sh_bf = psc_w2_get(4).astype(jnp.bfloat16)
-                        pa_b = jnp.exp2(
-                            jnp.concatenate(
+                        if sub_h == 1 and refill is not None:
+                            refill()
+                        with _scope("qk"):
+                            sb = jax.lax.dot_general(
+                                q2_blk,
+                                k_cat,
+                                (((1,), (0,)), ((), ())),
+                                preferred_element_type=jnp.float32,
+                            )
+                            sa, sb_ = sb[:M], sb[M:]
+                            if use_fp8_q or q_sc != 1.0:
+                                sa, sb_ = sa * q_sc, sb_ * q_sc
+                            if masked:
+                                sa = col_mask_slice(sa, i_a, l0_s, 512)
+                                sb_ = col_mask_slice(sb_, i_b, l0_s, 512)
+                        with _scope("softmax"):
+                            ea_bf = jnp.concatenate(
                                 [
-                                    jnp.minimum(
-                                        sa_bf[:, c_i * LANE : (c_i + 1) * LANE]
-                                        + neg_sh_bf,
-                                        p_clamp_bf,
-                                    )
-                                    for c_i in range(cpt_g // LANE)
+                                    (
+                                        sa[:, c_i * LANE : (c_i + 1) * LANE] + neg_sh_f
+                                    ).astype(jnp.bfloat16)
+                                    for c_i in range(4)
                                 ],
                                 axis=1,
                             )
-                        )
-                        pb_b = jnp.exp2(
-                            jnp.concatenate(
+                            eb_bf = jnp.concatenate(
                                 [
-                                    jnp.minimum(
-                                        sb_bf[:, c_i * LANE : (c_i + 1) * LANE]
-                                        + neg_sh_bf,
-                                        p_clamp_bf,
-                                    )
-                                    for c_i in range(cpt_g // LANE)
+                                    (
+                                        sb_[:, c_i * LANE : (c_i + 1) * LANE] + neg_sh_f
+                                    ).astype(jnp.bfloat16)
+                                    for c_i in range(4)
                                 ],
                                 axis=1,
                             )
-                        )
-                        p_put(par, 2 * u, pa_b.astype(p_fp8_dt))
-                        p_put(par, 2 * u + 1, pb_b.astype(p_fp8_dt))
-                        ls0 = ls0 + _lane_sum_tree(pa_b).astype(jnp.float32)
-                        ls1 = ls1 + _lane_sum_tree(pb_b).astype(jnp.float32)
-                        return ls0, ls1
+                            pa_b = jnp.exp2(ea_bf)
+                            pb_b = jnp.exp2(eb_bf)
+                            p_put(par, 2 * u, pa_b, l0=l0_s)
+                            p_put(par, 2 * u + 1, pb_b, l0=l0_s)
+                            ls0 = ls0 + _lane_sum_tree(pa_b.astype(jnp.float32))
+                            ls1 = ls1 + _lane_sum_tree(pb_b.astype(jnp.float32))
+                    return ls0, ls1
                 pa, pb, psc_ab, ls0, ls1 = qk_pair(
                     i_a,
                     i_b,
@@ -2363,9 +2314,9 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
 
             # When n_it >= 2, n_ch >= NS + 1, so prologue chunks [0, NS) are 100% live:
             # skip col_mask to avoid spilling mask vectors across the prologue.
-            if use_shift_fp8:
+            if use_shift_bf16:
 
-                def _run_pro_s_fp8(masked_pro: bool):
+                def _run_pro_s_shift(masked_pro: bool):
                     wait_range(
                         0,
                         NS,
@@ -2385,57 +2336,85 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                             if (ring_cursor_ok and not masked_pro)
                             else (live_slot(i_b) if masked_pro else g_slot(i_b))
                         )
-                        k_cat = jnp.concatenate(
-                            [chunk_k(slot_a), chunk_k(slot_b)], axis=0
-                        )
-                        with _scope("qk"):
-                            sb = jax.lax.dot_general(
-                                q2_blk,
-                                k_cat,
-                                (((1,), (0,)), ((), ())),
-                                preferred_element_type=jnp.float32,
+                        r_f32 = (1 + (u // 2)) * M
+                        c_f32 = (u % 2) * (2 * cpt_g)
+                        for sub_h in range(2):
+                            l0_s = sub_h * 512
+                            k_cat = jnp.concatenate(
+                                [
+                                    sal_k_slice(slot_a, l0_s, 512),
+                                    sal_k_slice(slot_b, l0_s, 512),
+                                ],
+                                axis=0,
                             )
-                            sa, sb_ = sb[:M], sb[M:]
-                            if use_fp8_q or q_sc != 1.0:
-                                sa, sb_ = sa * q_sc, sb_ * q_sc
-                            if masked_pro:
-                                sa = col_mask(sa, i_a)
-                                sb_ = col_mask(sb_, i_b)
-                        sa_bf = sa.astype(jnp.bfloat16)
-                        sb_bf = sb_.astype(jnp.bfloat16)
-                        r_bf = (2 + (u // 2)) * M
-                        c_bf = (u % 2) * (2 * cpt_g)
-                        w2_bf16_all[pl.ds(r_bf, M), pl.ds(c_bf, cpt_g)] = sa_bf
-                        w2_bf16_all[pl.ds(r_bf, M), pl.ds(c_bf + cpt_g, cpt_g)] = sb_bf
-                        mp = jnp.maximum(_lane_max_tree(sa_bf), _lane_max_tree(sb_bf))
-                        m_all = mp if m_all is None else jnp.maximum(m_all, mp)
-                    m_pro = jnp.max(m_all, axis=1, keepdims=True).astype(jnp.float32)
-                    neg_sh, sc_ref = _prologue_fp8_scale(m_pro)
+                            with _scope("qk"):
+                                sb = jax.lax.dot_general(
+                                    q2_blk,
+                                    k_cat,
+                                    (((1,), (0,)), ((), ())),
+                                    preferred_element_type=jnp.float32,
+                                )
+                                sa, sb_ = sb[:M], sb[M:]
+                                if use_fp8_q or q_sc != 1.0:
+                                    sa, sb_ = sa * q_sc, sb_ * q_sc
+                                if masked_pro:
+                                    sa = col_mask_slice(sa, i_a, l0_s, 512)
+                                    sb_ = col_mask_slice(sb_, i_b, l0_s, 512)
+                            w2_f32_all[pl.ds(r_f32, M), pl.ds(c_f32 + l0_s, 512)] = sa
+                            w2_f32_all[
+                                pl.ds(r_f32, M), pl.ds(c_f32 + cpt_g + l0_s, 512)
+                            ] = sb_
+                            mp = jnp.maximum(_lane_max_tree(sa), _lane_max_tree(sb_))
+                            m_all = mp if m_all is None else jnp.maximum(m_all, mp)
+                    m_pro = jnp.max(m_all, axis=1, keepdims=True)
+                    neg_sh, sc_ref = _prologue_bf16_scale(m_pro)
                     psc_w2_put(4, neg_sh)
                     psc_w2_put(5, sc_ref)
-                    neg_sh_bf = neg_sh.astype(jnp.bfloat16)
+                    neg_sh_f = jnp.broadcast_to(neg_sh, (M, LANE))
                     l0_c, l1_c = zl, zl
                     for u in range(NS // 2):
-                        r_bf = (2 + (u // 2)) * M
-                        c_bf = (u % 2) * (2 * cpt_g)
-                        sa_bf = w2_bf16_all[pl.ds(r_bf, M), pl.ds(c_bf, cpt_g)]
-                        sb_bf = w2_bf16_all[pl.ds(r_bf, M), pl.ds(c_bf + cpt_g, cpt_g)]
-                        pa_b = jnp.exp2(jnp.minimum(sa_bf + neg_sh_bf, p_clamp_bf))
-                        pb_b = jnp.exp2(jnp.minimum(sb_bf + neg_sh_bf, p_clamp_bf))
-                        p_put(0, 2 * u, pa_b.astype(p_fp8_dt))
-                        p_put(0, 2 * u + 1, pb_b.astype(p_fp8_dt))
-                        l0_c = l0_c + _lane_sum_tree(pa_b).astype(jnp.float32)
-                        l1_c = l1_c + _lane_sum_tree(pb_b).astype(jnp.float32)
+                        r_f32 = (1 + (u // 2)) * M
+                        c_f32 = (u % 2) * (2 * cpt_g)
+                        for sub_h in range(2):
+                            l0_s = sub_h * 512
+                            sa = w2_f32_all[pl.ds(r_f32, M), pl.ds(c_f32 + l0_s, 512)]
+                            sb_ = w2_f32_all[
+                                pl.ds(r_f32, M), pl.ds(c_f32 + cpt_g + l0_s, 512)
+                            ]
+                            ea_bf = jnp.concatenate(
+                                [
+                                    (
+                                        sa[:, c_i * LANE : (c_i + 1) * LANE] + neg_sh_f
+                                    ).astype(jnp.bfloat16)
+                                    for c_i in range(4)
+                                ],
+                                axis=1,
+                            )
+                            eb_bf = jnp.concatenate(
+                                [
+                                    (
+                                        sb_[:, c_i * LANE : (c_i + 1) * LANE] + neg_sh_f
+                                    ).astype(jnp.bfloat16)
+                                    for c_i in range(4)
+                                ],
+                                axis=1,
+                            )
+                            pa_b = jnp.exp2(ea_bf)
+                            pb_b = jnp.exp2(eb_bf)
+                            p_put(0, 2 * u, pa_b, l0=l0_s)
+                            p_put(0, 2 * u + 1, pb_b, l0=l0_s)
+                            l0_c = l0_c + _lane_sum_tree(pa_b.astype(jnp.float32))
+                            l1_c = l1_c + _lane_sum_tree(pb_b.astype(jnp.float32))
                     return l0_c, l1_c
 
                 if tail:
                     ls0, ls1 = jax.lax.cond(
                         n_it >= 2,
-                        lambda: _run_pro_s_fp8(False),
-                        lambda: _run_pro_s_fp8(True),
+                        lambda: _run_pro_s_shift(False),
+                        lambda: _run_pro_s_shift(True),
                     )
                 else:
-                    ls0, ls1 = _run_pro_s_fp8(False)
+                    ls0, ls1 = _run_pro_s_shift(False)
             elif tail:
 
                 def _pro_s_clean():
@@ -2628,7 +2607,7 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             refill_global(i0 + KR_g, aligned_ns=ring_cursor_ok)
             ls_tot4 = ls0 + ls1
             ac_tot4 = ac0 + ac1
-            if use_shift_fp8:
+            if use_shift_bf16:
                 sc_ref4 = psc_w2_get(5)
                 ls_tot4 = ls_tot4 * sc_ref4
                 ac_tot4 = ac_tot4 * sc_ref4

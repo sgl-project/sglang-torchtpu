@@ -878,18 +878,7 @@ class MuseMegakernel(torch.nn.Module):
             attn_fp8_qk=bool(
                 dev_int(
                     tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK,
-                    int(
-                        q4
-                        or (
-                            opt
-                            and kv_sal
-                            and kv_sal_fp8
-                            and tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.get() >= 1
-                            and unshifted
-                            and attn_opt in (3, 4, 5)
-                            and bool(g.global_layers)
-                        )
-                    ),
+                    0,
                 )
             ),
             attn_tail=bool(
