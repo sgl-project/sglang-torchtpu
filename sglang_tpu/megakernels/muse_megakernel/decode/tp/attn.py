@@ -4994,17 +4994,18 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         return -mf, sc_ref
 
     def _shift_exp_head(s_h, neg_h):
-        # strip == 256 (2 lane tiles): shift in F32 without 8.75 clamp, BF16 exp2,
-        # and 1-level BF16 pairwise add before F32 accumulation (cuts vunpack 2x).
+        # Keep shifted scores in F32 through exp2. Rounding before the
+        # exponential amplified score errors on long-context verification.
+        # Sum the same BF16 probabilities consumed by PV, in F32.
         e_b = jnp.concatenate(
             [
-                (s_h[:, :LANE] + neg_h).astype(jnp.bfloat16),
-                (s_h[:, LANE:] + neg_h).astype(jnp.bfloat16),
+                (s_h[:, :LANE] + neg_h),
+                (s_h[:, LANE:] + neg_h),
             ],
             axis=1,
         )
-        p_b = jnp.exp2(e_b)
-        lp = (p_b[:, :LANE] + p_b[:, LANE:]).astype(jnp.float32)
+        p_b = jnp.exp2(e_b).astype(jnp.bfloat16)
+        lp = p_b[:, :LANE].astype(jnp.float32) + p_b[:, LANE:].astype(jnp.float32)
         return p_b, lp
 
     def _qk_strips(
