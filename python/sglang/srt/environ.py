@@ -1022,6 +1022,12 @@ class Envs:
     # in LRU order, an ancestor's (older) first, which leaves a path with all of its Full KV
     # cached and no boundary a match can end at.
     SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED = EnvBool(False)
+    # With SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED: a path also keeps the last window of every
+    # stretch of this many tokens, although a later boundary supersedes it. A prompt that
+    # repeats a long one and changes part-way (a sub-agent with its parent's context, an
+    # edited history) then computes at most about one stretch again instead of everything up
+    # to the change. Costs one window of host memory per stretch. 0: none.
+    SGLANG_HICACHE_SWA_RESUME_STRIDE = EnvInt(32768)
     # write_back: the device window walk drops a superseded slice (one no boundary needs) of
     # an internal node without a Full host copy, instead of backing the node up synchronously
     # first. The node's Full KV stays on device and is backed up when the node itself is

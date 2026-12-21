@@ -13,6 +13,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 import unittest
+from collections import defaultdict
 from array import array
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -1161,6 +1162,67 @@ class TestWriteBackCopyAhead(CustomTestCase):
                     self.assertLess(reusable[0], len(chain))
 
 
+class TestResumePoints(CustomTestCase):
+    """SGLANG_HICACHE_SWA_RESUME_STRIDE: a prompt that repeats a long one and changes
+    part-way finds a window to resume from under window pool pressure (window of 4
+    tokens, stretches of 16)."""
+
+    PROMPT = list(range(100, 148))
+
+    def _on_host(self, stride: int, ends) -> UnifiedRadixCache:
+        """PROMPT inserted up to each of ``ends`` in turn (prefill chunks or turns),
+        then moved to host, window walk first."""
+        cache, allocator = _build_swa_cache(kv_size=256, sliding_window_size=4)
+        _attach_write_back(
+            cache, host_capacity=256, swa_host_capacity=256, copy_ahead_tokens=0
+        )
+        cache.tree_core.swa_host_keep_chained = True
+        cache.tree_core.swa_resume_stride = stride
+        for end in ends:
+            _insert(cache, allocator, self.PROMPT[:end])
+        _evict_window(cache, 256)
+        cache.evict(EvictParams(num_tokens=256))
+        cache.check_hicache_events()
+        return cache
+
+    @staticmethod
+    def _squeeze(cache: UnifiedRadixCache) -> None:
+        """Pressure until no superseded slice is left, as a busy window pool ends up."""
+        swa = cache.components[SWA]
+        tracker, device_frees, host_frees = {SWA: 0, FULL: 0}, defaultdict(list), defaultdict(list)
+        swa._walk_host_lru(10**6, tracker, device_frees, host_frees, [], True)
+
+    def _resumable(self, cache: UnifiedRadixCache, change_at: int) -> int:
+        prompt = self.PROMPT[:change_at] + [7] * (len(self.PROMPT) - change_at)
+        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", prompt))))
+        return match.device_prefix_len + match.host_hit_length
+
+    def test_a_copy_that_changes_part_way_resumes_under_pressure(self):
+        for ends in (range(8, 49, 8), range(8, 49, 4)):
+            for stride in (0, 16):
+                with self.subTest(ends=list(ends), stride=stride):
+                    cache = self._on_host(stride, ends)
+                    self._squeeze(cache)
+                    resumed = self._resumable(cache, change_at=28)
+                    if stride:
+                        self.assertGreaterEqual(resumed, 28 - stride)
+                    else:
+                        self.assertEqual(resumed, 0)
+                    cache.sanity_check()
+
+    def test_the_conversation_itself_still_resumes_at_its_end(self):
+        cache = self._on_host(16, range(8, 49, 8))
+        self._squeeze(cache)
+        self.assertEqual(self._resumable(cache, change_at=48), 48)
+
+    def test_resume_points_do_not_block_a_demand(self):
+        """Pressure past the superseded slices takes resume points too."""
+        cache = self._on_host(16, range(8, 49, 8))
+        used = cache.components[SWA]._swa_kv_pool_host.used
+        self.assertGreaterEqual(cache.evict_host(used - 4, SWA), used - 4)
+        cache.sanity_check()
+
+
 class TestFreeAhead(CustomTestCase):
     """SGLANG_TPU_HICACHE_FREE_AHEAD: acked window victims are demoted early, in
     eviction order, to keep a reserve of free device tokens."""
@@ -1442,7 +1504,9 @@ class TestWindowSliceNeeded(CustomTestCase):
 
         comp = SimpleNamespace(
             tree_core=SimpleNamespace(
-                evictable_host_leaves=set(host_leaves), page_size=1
+                evictable_host_leaves=set(host_leaves),
+                page_size=1,
+                swa_resume_stride=0,
             ),
             component_type=SWA,
             sliding_window_size=4,
@@ -1452,6 +1516,10 @@ class TestWindowSliceNeeded(CustomTestCase):
         comp._boundary_below = lambda n, held, depth, top=False: (
             SWAComponent._boundary_below(comp, n, held, depth, top)
         )
+        comp._slice_reached_by_boundary = lambda n: (
+            SWAComponent._slice_reached_by_boundary(comp, n)
+        )
+        comp._is_resume_point = lambda n: SWAComponent._is_resume_point(comp, n)
         return SWAComponent._window_slice_needed(comp, node)
 
     @staticmethod

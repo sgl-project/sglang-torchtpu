@@ -572,6 +572,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             envs.SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES.get()
         )
         self.swa_host_keep_chained = envs.SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED.get()
+        self.swa_resume_stride = (
+            envs.SGLANG_HICACHE_SWA_RESUME_STRIDE.get()
+            if self.swa_host_keep_chained
+            else 0
+        )
         self.swa_skip_superseded_backup = (
             envs.SGLANG_HICACHE_SWA_SKIP_SUPERSEDED_BACKUP.get()
         )

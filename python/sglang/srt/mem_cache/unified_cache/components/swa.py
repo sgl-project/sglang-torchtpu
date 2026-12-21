@@ -1955,7 +1955,8 @@ class SWAComponent(TreeComponent):
                     and not self._window_slice_needed(x)
                 )
             else:
-                take = not (keep_needed and self._window_slice_needed(x))
+                # Resume points are taken here in LRU order: they never block a demand.
+                take = not (keep_needed and self._slice_reached_by_boundary(x))
             if take:
                 self._evict_host_node(
                     x, enabled, tracker, device_frees, host_frees, cache_actions
@@ -2021,6 +2022,35 @@ class SWAComponent(TreeComponent):
     _SLICE_NEEDED_MAX_DEPTH = 6
 
     def _window_slice_needed(self, x: UnifiedTreeNode) -> bool:
+        """Whether the window slice held by internal node ``x`` is worth a host copy: a
+        boundary below still needs it, or it is one of the path's resume points."""
+        return self._slice_reached_by_boundary(x) or self._is_resume_point(x)
+
+    def _is_resume_point(self, x: UnifiedTreeNode) -> bool:
+        """Whether ``x`` ends the last window of its ``swa_resume_stride`` stretch on some
+        path: the next node below that holds a window ends in a later stretch. Decided by
+        position alone, so a prompt growing by turns keeps one window a stretch."""
+        stride = self.tree_core.swa_resume_stride
+        if stride <= 0 or x in self.tree_core.evictable_host_leaves:
+            return False
+        ct = self.component_type
+        end, node = 0, x
+        while node is not self.tree_core.root_node:
+            end += len(node.key)
+            node = node.parent
+        stretch_end = -(-end // stride) * stride
+        stack = [(child, end) for child in self._live_children(x)]
+        while stack:
+            node, start = stack.pop()
+            node_end = start + len(node.key)
+            if node_end > stretch_end:
+                return True
+            cd = node.component_data[ct]
+            if cd.value is None and cd.host_value is None:
+                stack.extend((child, node_end) for child in self._live_children(node))
+        return False
+
+    def _slice_reached_by_boundary(self, x: UnifiedTreeNode) -> bool:
         """Whether some boundary still needs the window slice held by internal node ``x``.
 
         A match can end at a node only if the nodes above it that hold sliding-window KV
