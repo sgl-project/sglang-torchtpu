@@ -329,7 +329,7 @@ class Model(msgspec.Struct):
     ] = 4
     weight_loader_drop_cache_after_load: A[
         bool,
-        "Call posix_fadvise(DONTNEED) on each safetensors shard after loading it. With checkpoint prefetching, the shards are dropped together after the last one loads, since all local ranks read the same prefetched page cache.",
+        "Call posix_fadvise(DONTNEED) on each safetensors shard after loading it. With checkpoint prefetching or more than one rank, the shards are dropped together once every rank has loaded the last one, since local ranks read the same page cache.",
     ] = False
     remote_instance_weight_loader_seed_instance_ip: A[
         Optional[str],

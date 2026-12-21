@@ -119,6 +119,7 @@ from sglang.srt.model_loader.weight_utils import (
     buffered_multi_thread_safetensors_weights_iterator,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
+    drop_cache_after_all_ranks_load,
     fastsafetensors_weights_iterator,
     filter_duplicate_safetensors_files,
     filter_files_not_needed_for_inference,
@@ -748,11 +749,15 @@ class DefaultModelLoader(BaseModelLoader):
             weight_loader_drop_cache_after_load = (
                 get_model().weight_loader_drop_cache_after_load
             )
-            # Prefetch fills one page cache that every local rank reads each
-            # shard from. A per-shard drop by the first rank through a shard
-            # evicts it for the rest, which then re-read it from (network)
-            # storage, so with prefetch the drop waits for the last shard.
-            defer_drop_cache = concurrent_prefetch_active
+            # Local ranks read each shard from one shared page cache (filled by
+            # prefetch, or by whichever rank reads the shard first). A
+            # per-shard drop by the first rank through a shard evicts it for
+            # the rest, which then re-read it from (network) storage. So with
+            # prefetch or more than one rank, drop once after all ranks load.
+            defer_drop_cache = concurrent_prefetch_active or (
+                torch.distributed.is_initialized()
+                and torch.distributed.get_world_size() > 1
+            )
 
             # Prefetch and multi-threaded loading both read the same shards,
             # competing for I/O on shared/network storage. When prefetch is
@@ -811,6 +816,14 @@ class DefaultModelLoader(BaseModelLoader):
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     local_expert_range=source.local_expert_range,
                     defer_drop_cache=defer_drop_cache,
+                )
+            if (
+                weight_loader_drop_cache_after_load
+                and defer_drop_cache
+                and self.load_config.load_format != LoadFormat.FASTSAFETENSORS
+            ):
+                weights_iterator = drop_cache_after_all_ranks_load(
+                    weights_iterator, hf_weights_files
                 )
 
         else:

@@ -7,6 +7,7 @@
 import collections
 import concurrent.futures
 import contextlib
+import datetime
 import fnmatch
 import glob
 import hashlib
@@ -1323,6 +1324,47 @@ def _drop_files_cache_after_load(paths: List[str]) -> None:
         _drop_file_cache_after_load(path)
 
 
+_DEFERRED_DROP_BARRIER_TIMEOUT_S = 600
+
+
+def _wait_for_ranks_to_finish_loading() -> None:
+    """Best effort: a bounded barrier, so a rank that never gets here (e.g. a
+    load that runs on only some ranks) delays the drop instead of hanging."""
+    if not torch.distributed.is_initialized():
+        return
+    try:
+        torch.distributed.monitored_barrier(
+            group=get_parallel().world_group.cpu_group,
+            timeout=datetime.timedelta(seconds=_DEFERRED_DROP_BARRIER_TIMEOUT_S),
+        )
+    except Exception as e:
+        logger.warning(
+            "Not waiting for other ranks before dropping checkpoint pages: %s", e
+        )
+
+
+def drop_cache_after_all_ranks_load(
+    weights_iterator: Iterable[Tuple[str, torch.Tensor]],
+    hf_weights_files: List[str],
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    """Yield from ``weights_iterator``, then drop the page cache of every shard.
+
+    Pair with ``defer_drop_cache=True`` on the safetensors iterators. Local
+    ranks read the same shards from one page cache, so the drop waits at a
+    barrier until every rank has loaded the last shard; dropping earlier
+    evicts shards a slower rank is still reading. If loading stops early
+    (an error, or the iterator is closed), the drop runs right away without
+    the barrier, since the other ranks may never reach it.
+    """
+    try:
+        yield from weights_iterator
+    except BaseException:
+        _drop_files_cache_after_load(hf_weights_files)
+        raise
+    _wait_for_ranks_to_finish_loading()
+    _drop_files_cache_after_load(hf_weights_files)
+
+
 def _ep_local_expert_reader(
     hf_weights_files: List[str],
     disable_mmap: bool,
@@ -1356,8 +1398,9 @@ def safetensors_weights_iterator(
     ``hardware_backend/tpu/ep_local_expert_reader``), indexed shards are read
     without the routed experts outside that range.
 
-    ``defer_drop_cache`` moves the ``drop_cache_after_load`` page-cache drop
-    from after each shard to after the last one (see the loader).
+    ``defer_drop_cache`` skips the per-shard ``drop_cache_after_load`` drop;
+    the caller drops all shards at the end with
+    ``drop_cache_after_all_ranks_load``.
     """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
@@ -1396,8 +1439,6 @@ def safetensors_weights_iterator(
             _drop_file_cache_after_load(st_file)
     if prefetch_handle is not None:
         prefetch_handle.stop()
-    if drop_cache_after_load and defer_drop_cache:
-        _drop_files_cache_after_load(hf_weights_files)
     if ep_reader is not None:
         ep_reader.verify()
 
@@ -1670,8 +1711,6 @@ def buffered_multi_thread_safetensors_weights_iterator(
                 pbar.update(1)
     if prefetch_handle is not None:
         prefetch_handle.stop()
-    if drop_cache_after_load and defer_drop_cache:
-        _drop_files_cache_after_load(hf_weights_files)
     if ep_reader is not None:
         ep_reader.verify()
 

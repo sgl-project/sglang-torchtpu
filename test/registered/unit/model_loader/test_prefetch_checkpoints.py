@@ -22,6 +22,7 @@ from sglang.srt.model_loader.weight_utils import (
     CheckpointFilePrefetchHandle,
     _prefetch_all_checkpoints,
     buffered_multi_thread_safetensors_weights_iterator,
+    drop_cache_after_all_ranks_load,
     fastsafetensors_weights_iterator,
     safetensors_weights_iterator,
 )
@@ -282,11 +283,9 @@ class TestPrefetchCheckpoints(CustomTestCase):
                 paths,
             )
 
-    @patch("torch.distributed.is_initialized", return_value=False)
-    def test_deferred_drop_cache_waits_for_the_last_shard(self, _):
-        """With defer_drop_cache, no shard is dropped while others are still
-        being read; all of them are dropped once the last one has loaded."""
-        for name, make_iterator in (
+    @staticmethod
+    def _deferred_iterators():
+        return (
             (
                 "single",
                 lambda paths: safetensors_weights_iterator(
@@ -302,25 +301,66 @@ class TestPrefetchCheckpoints(CustomTestCase):
                     defer_drop_cache=True,
                 ),
             ),
-        ):
+        )
+
+    @patch("torch.distributed.is_initialized", return_value=False)
+    def test_deferred_drop_cache_waits_for_all_ranks_after_the_last_shard(self, _):
+        """With defer_drop_cache, no shard is dropped while shards are still
+        being read; after the last one, the drop waits for the other ranks
+        and then drops every shard."""
+        for name, make_iterator in self._deferred_iterators():
             with (
                 self.subTest(iterator=name),
                 tempfile.TemporaryDirectory() as tmpdir,
             ):
                 paths = self._create_safetensors_files(tmpdir, num_shards=3)
                 events = []
-                with patch(
-                    "sglang.srt.model_loader.weight_utils._drop_file_cache_after_load",
-                    side_effect=lambda path: events.append(("drop", path)),
+                with (
+                    patch(
+                        "sglang.srt.model_loader.weight_utils._drop_file_cache_after_load",
+                        side_effect=lambda path: events.append(("drop", path)),
+                    ),
+                    patch(
+                        "sglang.srt.model_loader.weight_utils._wait_for_ranks_to_finish_loading",
+                        side_effect=lambda: events.append(("barrier", None)),
+                    ),
                 ):
-                    for tensor_name, _tensor in make_iterator(paths):
+                    for tensor_name, _tensor in drop_cache_after_all_ranks_load(
+                        make_iterator(paths), paths
+                    ):
                         events.append(("load", tensor_name))
 
-                loads = [i for i, (kind, _) in enumerate(events) if kind == "load"]
-                drops = [i for i, (kind, _) in enumerate(events) if kind == "drop"]
-                self.assertEqual(len(loads), 6)
-                self.assertGreater(min(drops), max(loads))
-                self.assertEqual([events[i][1] for i in drops], paths)
+                kinds = [kind for kind, _ in events]
+                self.assertEqual(kinds, ["load"] * 6 + ["barrier"] + ["drop"] * 3)
+                self.assertEqual([p for kind, p in events if kind == "drop"], paths)
+
+    @patch("torch.distributed.is_initialized", return_value=False)
+    def test_deferred_drop_cache_on_early_close_skips_the_barrier(self, _):
+        """If loading stops before the last shard, the shards are still
+        dropped, without waiting for ranks that may never arrive."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            paths = self._create_safetensors_files(tmpdir, num_shards=3)
+            with (
+                patch(
+                    "sglang.srt.model_loader.weight_utils._drop_file_cache_after_load"
+                ) as drop_cache,
+                patch(
+                    "sglang.srt.model_loader.weight_utils._wait_for_ranks_to_finish_loading"
+                ) as barrier,
+            ):
+                it = drop_cache_after_all_ranks_load(
+                    safetensors_weights_iterator(
+                        paths, drop_cache_after_load=True, defer_drop_cache=True
+                    ),
+                    paths,
+                )
+                next(it)
+                it.close()
+
+            barrier.assert_not_called()
+            self.assertEqual(
+                [call.args[0] for call in drop_cache.call_args_list], paths
+            )
 
     @patch("torch.distributed.is_initialized", return_value=False)
     def test_fastsafetensors_drops_only_the_rank_owned_file(self, _):
@@ -582,24 +622,35 @@ class TestPrefetchDispatch(CustomTestCase):
         mock_single.assert_not_called()
         self.assertEqual(self._override_notices(mock_log), [])
 
-    def test_drop_cache_is_deferred_only_while_prefetching(self):
-        for prefetch in (True, False):
+    def test_drop_cache_is_deferred_with_prefetch_or_multiple_ranks(self):
+        for prefetch, world_size, deferred in (
+            (True, 1, True),
+            (False, 8, True),
+            (False, 1, False),
+        ):
             loader = self._make_loader({"enable_multithread_load": True})
             p_prep, p_model, p_buffered, p_single, p_log = self._patch_dispatch(
                 prefetch=prefetch, drop_cache=True
             )
             with (
-                self.subTest(prefetch=prefetch),
+                self.subTest(prefetch=prefetch, world_size=world_size),
                 p_prep,
                 p_model,
                 p_buffered as mock_buffered,
                 p_single,
                 p_log,
+                patch("torch.distributed.is_initialized", return_value=True),
+                patch("torch.distributed.get_world_size", return_value=world_size),
+                patch(
+                    "sglang.srt.model_loader.loader.drop_cache_after_all_ranks_load",
+                    side_effect=lambda it, files: it,
+                ) as mock_wrap,
             ):
                 self._run(loader)
             kwargs = mock_buffered.call_args.kwargs
             self.assertTrue(kwargs["drop_cache_after_load"])
-            self.assertEqual(kwargs["defer_drop_cache"], prefetch)
+            self.assertEqual(kwargs["defer_drop_cache"], deferred)
+            self.assertEqual(mock_wrap.called, deferred)
 
     def test_startup_prefetch_reuses_existing_background_handle(self):
         """Startup commit reuses resolved shards and the active prefetch handle."""
