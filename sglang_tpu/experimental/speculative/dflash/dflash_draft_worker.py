@@ -19,8 +19,10 @@ import torch
 from torch import nn
 
 from sglang.srt.lora.layers import unwrap_lora_layer
+from sglang.srt.managers.cache_controller import BatchDoneCounter
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.models.dflash import DFlash2DraftModel, DFlashDraftModel
@@ -29,7 +31,7 @@ from sglang.srt.models.dspark import (
     gather_and_crop_vocab,
     project_through_lm_head,
 )
-from sglang.srt.runtime_context import get_schedule, get_spec
+from sglang.srt.runtime_context import get_disagg, get_schedule, get_spec
 from sglang.srt.speculative.dflash_utils import (
     DFlashDraftConfig,
     parse_dflash_draft_config,
@@ -58,6 +60,8 @@ from sglang_tpu.megakernels.dflash2_megakernel import (
 
 
 class TpuDflashDraftWorker(TpuBlockDraftWorker):
+    _reload_pools: tuple | None = None
+
     def __init__(self, target_runner: ModelRunner) -> None:
         super().__init__(target_runner)
         draft_model = self.model_runner.model
@@ -83,6 +87,7 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
             target_vocab_size=target_runner.model_config.vocab_size,
         )
         self._dflash_model = draft_model
+        self._reload_pools: tuple | None = None
         target_model = cast(nn.Module, target_runner.model)
         # Nemotron 3.5 drafts embed with their own checkpoint table.
         if not draft_model.is_nemotron_35_draft:
@@ -105,35 +110,45 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
             )
             return
         assert memory_pool_config is not None and req_to_token_pool is not None
-        # The fused DFlash2 megakernel owns a unified per-request FP8 KV ring;
-        # allocate only a minimal placeholder XLA draft pool so runner invariants
-        # (init_attention_backends, retraction_draft_kv_pools) stay intact without
-        # reserving gigabytes of unused XLA draft KV HBM.
-        page_size = max(1, int(get_schedule().page_size))
-        # TPU hybrid-SWA pool sizing enforces an 8-page minimum (2048 tokens at
-        # page_size=256), which costs only ~2.5 MiB for 5-layer FP8 draft KV.
-        min_tokens = max(8 * page_size, 2048)
-        min_config = dataclasses.replace(
-            memory_pool_config,
-            max_total_num_tokens=min_tokens,
-            full_max_total_num_tokens=(
-                min_tokens
-                if memory_pool_config.full_max_total_num_tokens is not None
-                else None
-            ),
-            swa_max_total_num_tokens=(
-                min_tokens
-                if memory_pool_config.swa_max_total_num_tokens is not None
-                else None
-            ),
-            dflash_draft_follows_swa=False,
-        )
-        TpuDraftWorker.alloc_memory_pool(
-            self,
-            memory_pool_config=min_config,
-            req_to_token_pool=req_to_token_pool,
-            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
-        )
+        if get_disagg().disaggregation_mode == "decode":
+            # In PD decode, Raiden transfers prefill's draft KV into this pool
+            # at the target SWA/full slots; keep the full configured geometry so
+            # Raiden transfers land verbatim before DFlash2Megakernel ingests them.
+            super().alloc_memory_pool(
+                memory_pool_config=memory_pool_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            )
+        else:
+            # The fused DFlash2 megakernel owns a unified per-request FP8 KV ring;
+            # allocate only a minimal placeholder XLA draft pool so runner invariants
+            # (init_attention_backends, retraction_draft_kv_pools) stay intact without
+            # reserving gigabytes of unused XLA draft KV HBM.
+            page_size = max(1, int(get_schedule().page_size))
+            # TPU hybrid-SWA pool sizing enforces an 8-page minimum (2048 tokens at
+            # page_size=256), which costs only ~2.5 MiB for 5-layer FP8 draft KV.
+            min_tokens = max(8 * page_size, 2048)
+            min_config = dataclasses.replace(
+                memory_pool_config,
+                max_total_num_tokens=min_tokens,
+                full_max_total_num_tokens=(
+                    min_tokens
+                    if memory_pool_config.full_max_total_num_tokens is not None
+                    else None
+                ),
+                swa_max_total_num_tokens=(
+                    min_tokens
+                    if memory_pool_config.swa_max_total_num_tokens is not None
+                    else None
+                ),
+                dflash_draft_follows_swa=False,
+            )
+            TpuDraftWorker.alloc_memory_pool(
+                self,
+                memory_pool_config=min_config,
+                req_to_token_pool=req_to_token_pool,
+                token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+            )
         max_reqs = int(req_to_token_pool.req_to_token.shape[0])
         self.dflash2_megakernel = DFlash2Megakernel.from_models(
             draft_model=self._dflash_model,
@@ -143,6 +158,48 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
             block_verification=tpu_envs.SGLANG_TPU_SPEC_BLOCK_VERIFICATION.get(),
             simulate_mode=resolve_simulate_mode(),
         )
+
+    def _resolve_reload_pools(self) -> tuple:
+        candidates: list = []
+        attn_backend = self.model_runner.attn_backend
+        if attn_backend is not None:
+            candidates.append(attn_backend.token_to_kv_pool)
+        outer_pool = self.model_runner.token_to_kv_pool
+        candidates.append(outer_pool)
+        if isinstance(outer_pool, SWAKVPool):
+            if outer_pool.swa_kv_pool is not None:
+                candidates.append(outer_pool.swa_kv_pool)
+            if outer_pool.full_kv_pool is not None:
+                candidates.append(outer_pool.full_kv_pool)
+        pools: list = []
+        for pool in candidates:
+            if pool is not None and not any(pool is existing for existing in pools):
+                pools.append(pool)
+        self._reload_pools = tuple(pools)
+        return self._reload_pools
+
+    def _wait_for_hicache_reload(self) -> None:
+        # Direct draft-pool reads (e.g. DFlash2Megakernel PD ingest) bypass both
+        # CompiledForwardShim and draft attention metadata init; hybrid HiCache
+        # attaches BatchGateCounter to the inner draft SWA sub-pool, so wait and
+        # drain deferred commits across every distinct outer and inner pool.
+        pools = self._reload_pools
+        if pools is None:
+            pools = self._resolve_reload_pools()
+        waited: list[BatchDoneCounter] | None = None
+        for pool in pools:
+            counter = pool.layer_transfer_counter
+            if counter is not None:
+                if isinstance(counter, BatchDoneCounter) and (
+                    waited is None
+                    or not any(counter is prev for prev in waited)
+                ):
+                    counter.wait()
+                    if waited is None:
+                        waited = [counter]
+                    else:
+                        waited.append(counter)
+                pool.tpu_commit_pending_loads()
 
     def sample_drafts(
         self,

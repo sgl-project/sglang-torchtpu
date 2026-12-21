@@ -146,6 +146,17 @@ class DraftKvRingFloors:
         self._generation[rows[fresh]] = generation[fresh]
         self.floors[rows[fresh]] = torch.tensor(prefix_lens, dtype=torch.int64)[fresh]
 
+    def reset(
+        self,
+        *,
+        req_rows: torch.Tensor,
+        req_generation: torch.Tensor,
+    ) -> None:
+        """Reset rows to floor 0 at their current allocation generation (e.g. PD admission)."""
+        rows = req_rows.to(torch.int64)
+        self._generation[rows] = req_generation[rows]
+        self.floors[rows] = 0
+
     def of(self, req_rows: torch.Tensor) -> torch.Tensor:
         """int64 floors of req_rows."""
         return self.floors[req_rows.to(torch.int64)]

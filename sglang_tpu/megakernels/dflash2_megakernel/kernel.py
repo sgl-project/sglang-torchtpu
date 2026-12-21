@@ -57,7 +57,28 @@ from sglang_tpu.megakernels.dflash2_megakernel.config import (
 )
 
 FP8 = jnp.float8_e4m3fn
+_FP8_MIN = float(jnp.finfo(FP8).min)
+_FP8_MAX = float(jnp.finfo(FP8).max)
 _MESH = pl.DeviceIdType.MESH
+
+
+def _clamp_fp8(x: jax.Array) -> jax.Array:
+    """Saturate finite values into float8_e4m3fn range [-448, +448] before casting.
+
+    float8_e4m3fn has no Inf representation: |x| > 464 rounds to NaN and poisons
+    the persistent FP8 KV ring.
+    """
+    if x.dtype == FP8:
+        return x
+    return (
+        jnp.clip(
+            x.astype(jnp.float32),
+            jnp.float32(_FP8_MIN),
+            jnp.float32(_FP8_MAX),
+        )
+        .astype(jnp.bfloat16)
+        .astype(FP8)
+    )
 
 # Must match sglang_tpu.experimental.speculative.spec_ops stream IDs and simulated token.
 STREAM_DRAFT = 0
@@ -976,7 +997,7 @@ def build_dflash2_kernel(
                     ).astype(jnp.bfloat16)
                     bk = jnp.where(in_b & (iota_128 == (tp - blk_start)), col_r, bk)
                 S["kv_k_v"][kv_s, :, pl.ds(blk_start, 128)] = pltpu.bitcast(
-                    bk.astype(FP8), jnp.uint32
+                    _clamp_fp8(bk), jnp.uint32
                 )
                 cp = pltpu.make_async_copy(
                     S["kv_k_v"].at[kv_s, :, pl.ds(blk_start, 128)],
@@ -998,7 +1019,7 @@ def build_dflash2_kernel(
                     )
                 u0 = pl.multiple_of(blk_start // 4, 8)
                 S["kv_v_v"][kv_s, pl.ds(u0, 8), :] = pltpu.bitcast(
-                    bv.astype(FP8), jnp.uint32
+                    _clamp_fp8(bv), jnp.uint32
                 )
                 cp = pltpu.make_async_copy(
                     S["kv_v_v"].at[kv_s, pl.ds(u0, 8), :],
@@ -2425,12 +2446,12 @@ def build_dflash2_kernel(
                     kn_l = (
                         None
                         if seed_only
-                        else new_k_list[l_i].astype(FP8).astype(jnp.bfloat16)
+                        else _clamp_fp8(new_k_list[l_i]).astype(jnp.bfloat16)
                     )
                     vn_l = (
                         None
                         if seed_only
-                        else new_v_list[l_i].astype(FP8).astype(jnp.bfloat16)
+                        else _clamp_fp8(new_v_list[l_i]).astype(jnp.bfloat16)
                     )
                     pos_0 = req_meta_s[0, 1]
                     floor_0 = req_meta_s[0, 2]
@@ -2503,12 +2524,12 @@ def build_dflash2_kernel(
                     kn_all = (
                         None
                         if seed_only
-                        else new_k_list[l_i].astype(FP8).astype(jnp.bfloat16)
+                        else _clamp_fp8(new_k_list[l_i]).astype(jnp.bfloat16)
                     )
                     vn_all = (
                         None
                         if seed_only
-                        else new_v_list[l_i].astype(FP8).astype(jnp.bfloat16)
+                        else _clamp_fp8(new_v_list[l_i]).astype(jnp.bfloat16)
                     )
 
                     # Layer l_i > 0 starts prefetch of b=0 into slot 0 here (l_i == 0 started in Stage 2).
@@ -3385,9 +3406,9 @@ def build_dflash2_extend_kv_write_jax(cfg: DFlash2MKConfig):
                 kl_raw = kv_4[:, :128]
                 vl_raw = kv_4[:, 128:]
             k_layers.append(
-                _rope(_rms(kl_raw, qk_norms[5 + l_i : 6 + l_i]), cs).astype(FP8)
+                _clamp_fp8(_rope(_rms(kl_raw, qk_norms[5 + l_i : 6 + l_i]), cs))
             )
-            v_layers.append(vl_raw.astype(FP8))
+            v_layers.append(_clamp_fp8(vl_raw))
 
         # Stack to [T, L, D] for one-shot in-place scatter on donated (kv_k, kv_v).
         all_k = jnp.stack(k_layers, axis=1)
@@ -3395,6 +3416,77 @@ def build_dflash2_extend_kv_write_jax(cfg: DFlash2MKConfig):
         kv_k_new = kv_k.at[req_slots, :, :, ring_slots].set(all_k)
         kv_v_new = kv_v.at[req_slots, :, ring_slots, :].set(all_v)
         # Small fence tensor depending on the completed KV write.
+        fence = kv_k_new[0, 0, 0:1, 0].astype(jnp.float32)
+        return (fence, kv_k_new, kv_v_new)
+
+    return body
+
+
+def build_dflash2_pd_ingest_kv_jax(
+    cfg: DFlash2MKConfig,
+    *,
+    is_sal: bool = False,
+    page_size: int = 256,
+):
+    """Build the per-device ``shard_map`` body that ingests PD-transferred draft KV into the FP8 ring.
+
+    Reads each layer's local-head draft KV pool buffer (populated by Raiden on PD decode
+    at the request's SWA/full slots) at CPU-precomputed ``src_slots_by_ring [bs, WINDOW]``,
+    clamps and casts K/V to FP8 e4m3fn, lays out K as ``[bs, N_LAYERS, HEAD_DIM, WINDOW]``
+    and V as ``[bs, N_LAYERS, WINDOW, HEAD_DIM]``, and updates donated ``(kv_k, kv_v)`` in
+    place at ``req_slots [bs]``. Padded batch rows must pass ``req_slot = 0`` and
+    ``src_slots = 0``.
+    """
+    N_LAYERS = cfg.n_layers
+    HEAD_DIM = cfg.head_dim
+
+    def body(*xs: jax.Array):
+        req_slots, src_slots_by_ring = xs[0], xs[1]
+        draft_kv_bufs = xs[2 : 2 + N_LAYERS]
+        kv_k, kv_v = xs[-2], xs[-1]
+
+        k_layers, v_layers = [], []
+        if is_sal:
+            page_ids = src_slots_by_ring // jnp.int32(page_size)
+            offsets = src_slots_by_ring - page_ids * jnp.int32(page_size)
+            for l_i in range(N_LAYERS):
+                # buf: [num_blocks, 2, hd_words, kv_packing, page_size]
+                buf = draft_kv_bufs[l_i]
+                if buf.shape[1] != 2:
+                    raise ValueError(
+                        "dflash2_pd_ingest_kv requires 1 local KV head per rank "
+                        f"(axis 1 == 2), got {buf.shape}"
+                    )
+                buf_4d = buf.reshape(buf.shape[0], 2, -1, page_size)
+                # Advanced indexing with slice in the middle moves indexed axes
+                # [bs, WINDOW] to the front -> [bs, WINDOW, HEAD_DIM].
+                k_l = _clamp_fp8(buf_4d[:, 0, :HEAD_DIM, :][page_ids, :, offsets])
+                v_l = _clamp_fp8(buf_4d[:, 1, :HEAD_DIM, :][page_ids, :, offsets])
+                k_layers.append(jnp.swapaxes(k_l, 1, 2))
+                v_layers.append(v_l)
+        else:
+            for l_i in range(N_LAYERS):
+                # buf: [num_blocks, page_size, 1, kv_packing, padded_head_dim]
+                buf = draft_kv_bufs[l_i]
+                if buf.shape[2] != 1:
+                    raise ValueError(
+                        "dflash2_pd_ingest_kv requires 1 local KV head per rank "
+                        f"(axis 2 == 1), got {buf.shape}"
+                    )
+                flat = buf.reshape(
+                    buf.shape[0] * buf.shape[1], buf.shape[3], buf.shape[4]
+                )
+                # gathered: [bs, WINDOW, kv_packing, padded_head_dim]
+                gathered = flat[src_slots_by_ring]
+                k_l = _clamp_fp8(gathered[:, :, 0, :HEAD_DIM])
+                v_l = _clamp_fp8(gathered[:, :, 1, :HEAD_DIM])
+                k_layers.append(jnp.swapaxes(k_l, 1, 2))
+                v_layers.append(v_l)
+
+        all_k = jnp.stack(k_layers, axis=1)
+        all_v = jnp.stack(v_layers, axis=1)
+        kv_k_new = kv_k.at[req_slots].set(all_k)
+        kv_v_new = kv_v.at[req_slots].set(all_v)
         fence = kv_k_new[0, 0, 0:1, 0].astype(jnp.float32)
         return (fence, kv_k_new, kv_v_new)
 
