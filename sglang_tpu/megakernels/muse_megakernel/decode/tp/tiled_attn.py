@@ -1083,7 +1083,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                             ys_f32.at[ni, :, pl.ds(0, tn_q)] for ni in range(nn_q)
                         )
                     },
-                    row_chunk=128 if R >= 256 else 0,
+                    row_chunk=c.fold_row_chunk,
                 )
             elif c.tile_loops:
                 acc_q1 = ws.mv_fold(
@@ -1300,7 +1300,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     lambda k: None,
                     tiled_fold_lhs(None),
                     acc0_refs={"wqkvg": S["acc"]},
-                    row_chunk=128 if R >= 256 else 0,
+                    row_chunk=c.fold_row_chunk,
                 )
             else:
                 acc_q = ws.mv_fold(

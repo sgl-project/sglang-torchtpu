@@ -542,7 +542,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         "wpool": ys_f32.at[0, :, pl.ds(pool_off, Hel)],
                         "wrouter": ys_f32.at[1, :, pl.ds(pool_off, Ep)],
                     },
-                    row_chunk=128 if R >= 256 else 0,
+                    row_chunk=c.fold_row_chunk,
                 )
             else:
                 acc_pr = ws.mv_fold(
