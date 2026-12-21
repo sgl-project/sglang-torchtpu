@@ -32,6 +32,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     hl_words,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
+    PAIR_WO_SEQ,
     _fold_g,
     split_rows8,
     split_rows16,
@@ -1293,16 +1294,26 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
         if not c.tiled_vmem_pads:
             pl.when(me == m)(lambda: o_lc(m % 2).wait())
 
+    pipe_pair_o_rs = k.pipe_pair_o_rs
+    d2d_bf16 = bool(pipe_pair_o_rs and "o_buf_d2d" in S and "pad_o_rs_d2d" in S)
+    obuf_d2d = S["o_buf_d2d"] if d2d_bf16 else obuf
+    pad_d2d = S["pad_o_rs_d2d"] if d2d_bf16 else S["pad_o_rs"]
+
+    def _pack_d2d(x):
+        return _pack_bf16x2(x) if d2d_bf16 else _pack_hl(x, c, for_rs=True)
+
+    def _unpack_d2d(w):
+        return _unpack_bf16x2(w) if d2d_bf16 else _unpack_hl(w, c, for_rs=True)
+
     def o_pair_cp(b):
         return pltpu.make_async_remote_copy(
-            src_ref=obuf.at[b],
-            dst_ref=S["pad_o_rs"].at[b],
-            send_sem=S["pair_ssems"].at[6],
-            recv_sem=S["pair_rsems"].at[6],
+            src_ref=obuf_d2d.at[b],
+            dst_ref=pad_d2d.at[b],
+            send_sem=S["pair_ssems"].at[6 + b],
+            recv_sem=S["pair_rsems"].at[6 + b],
             device_id=(jnp.bitwise_xor(me, 1),),
         )
 
-    pipe_pair_o_rs = k.pipe_pair_o_rs
     core_o = me % 2
     chip_o = me // 2
 
@@ -1321,49 +1332,79 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     tile_ors_pack = bool(
         c.combine_loop and (R > 64 or (R >= 32 and coll_fp8_mode() >= 2))
     )
+    # Pass dot output directly into o_ship_val at R <= 32 (32 vregs -> zero spills
+    # across o_pair_cp.wait() and 8-row pack/unpack strips; R >= 64 uses S["acc"]).
+    direct_o_val = bool(
+        pipe_pair_o_rs
+        and R <= 32
+        and R <= c.mv_rows
+        and (ws.ranges["wo"][1] - ws.ranges["wo"][0]) == ws.ranges["wo"][4]
+    )
+
+    def o_ship_val(ni, m, val):
+        s, is_partner = PAIR_WO_SEQ[ni]
+        if is_partner:
+            if d2d_bf16:
+                obuf_d2d[s] = _pack_bf16x2(val)
+            else:
+                for r0 in range(0, R, 8):
+                    rs = pl.ds(r0, 8)
+                    obuf_d2d.at[s][rs] = _pack_d2d(val[r0 : r0 + 8])
+            o_pair_cp(s).start()
+            return
+        if s == 3:
+            S["acc"][:, pl.ds(0, Hl)] = val
+            return
+        o_pair_cp(s).wait()
+        dst_ref = obuf.at[s]
+        for r0 in range(0, R, 8):
+            rs = pl.ds(r0, 8)
+            mine = val[r0 : r0 + 8].astype(bf16).astype(f32)
+            dst_ref[rs] = _pack_hl(
+                mine + _unpack_d2d(pad_d2d[s, rs]),
+                c,
+                for_rs=True,
+            )
+        o_pair_cross_rc(s, m).start()
 
     def o_ship(ni, m):
         if pipe_pair_o_rs:
-            s = ni // 2
+            s, is_partner = PAIR_WO_SEQ[ni]
             ors_rt = 32 if (c.tile_loops and R >= 64 and R % 32 == 0) else RT
-            if ni % 2 == 0:
-                if tile_ors_pack:
+            if is_partner:
+                if tile_ors_pack or (d2d_bf16 and R >= 64):
                     if ors_rt != RT:
 
                         def _pack_32(t, carry_, s=s):
                             rs = pl.ds(pl.multiple_of(t * ors_rt, ors_rt), ors_rt)
-                            obuf.at[s][rs] = _pack_hl(
-                                S["acc"][rs, pl.ds(0, Hl)], c, for_rs=True
-                            )
+                            obuf_d2d.at[s][rs] = _pack_d2d(S["acc"][rs, pl.ds(0, Hl)])
                             return carry_
 
                         jax.lax.fori_loop(0, R // ors_rt, _pack_32, 0)
                     else:
 
                         def _pack_t(rs, t, s=s):
-                            obuf.at[s][rs] = _pack_hl(
-                                S["acc"][rs, pl.ds(0, Hl)], c, for_rs=True
-                            )
+                            obuf_d2d.at[s][rs] = _pack_d2d(S["acc"][rs, pl.ds(0, Hl)])
 
                         vpads_tiles(_pack_t)
                 else:
-                    obuf[s] = _pack_hl(S["acc"][:, pl.ds(0, Hl)], c, for_rs=True)
+                    obuf_d2d[s] = _pack_d2d(S["acc"][:, pl.ds(0, Hl)])
                 o_pair_cp(s).start()
             else:
                 if s == 3:
                     # Own-chip pair sum is fused into o_allreduce._tile directly from
-                    # S["acc"] + pad_o_rs[3], avoiding a redundant pack/unpack round-trip.
+                    # S["acc"] + pad_d2d[3], avoiding a redundant pack/unpack round-trip.
                     return
                 o_pair_cp(s).wait()
                 dst_ref = obuf.at[s]
-                if tile_ors_pack:
+                if tile_ors_pack or (d2d_bf16 and R >= 64):
                     if ors_rt != RT:
 
                         def _sum_32(t, carry_, s=s, dst_ref=dst_ref):
                             rs = pl.ds(pl.multiple_of(t * ors_rt, ors_rt), ors_rt)
                             mine = S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(f32)
                             dst_ref[rs] = _pack_hl(
-                                mine + _unpack_hl(S["pad_o_rs"][s, rs], c, for_rs=True),
+                                mine + _unpack_d2d(pad_d2d[s, rs]),
                                 c,
                                 for_rs=True,
                             )
@@ -1375,7 +1416,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                         def _sum_t(rs, t, s=s, dst_ref=dst_ref):
                             mine = S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(f32)
                             dst_ref[rs] = _pack_hl(
-                                mine + _unpack_hl(S["pad_o_rs"][s, rs], c, for_rs=True),
+                                mine + _unpack_d2d(pad_d2d[s, rs]),
                                 c,
                                 for_rs=True,
                             )
@@ -1384,7 +1425,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 else:
                     mine = S["acc"][:, pl.ds(0, Hl)].astype(bf16).astype(f32)
                     dst_ref[...] = _pack_hl(
-                        mine + _unpack_hl(S["pad_o_rs"][s], c, for_rs=True),
+                        mine + _unpack_d2d(pad_d2d[s]),
                         c,
                         for_rs=True,
                     )
@@ -1439,22 +1480,22 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 pl.when(me == m)(lambda: o_lc(b).start())
 
     with _scope("o_mv"):
-        mv_tiled(l, "wo", nxt, smr, col_off=lambda ni: 0, on_col=o_ship)
+        if direct_o_val:
+            mv_tiled(l, "wo", nxt, smr, col_off=lambda ni: 0, on_col_val=o_ship_val)
+        else:
+            mv_tiled(l, "wo", nxt, smr, col_off=lambda ni: 0, on_col=o_ship)
     with _scope("o_allreduce"):
         if use_pair_o_rs:
-            # Overlap own-chip pair sum with the tail cross-chip o_rs copy on R <= 64
-            # (where the extra acc write is small); R >= 128 stays single-pass in _tile.
+            # Overlap own-chip pair sum (S["acc"] + pad_d2d[3]) with the tail
+            # cross-chip o_rs copy on R <= 64 (keeps _o_ag_pack_32 spill-free at R=64).
             ors_overlap = bool(pipe_pair_o_rs and R <= 64)
             if pipe_pair_o_rs:
                 o_pair_cp(3).wait_recv()
                 if ors_overlap:
-                    # Overlap own-chip pair sum (S["acc"] + pad_o_rs[3], launched at ni=6)
-                    # with the tail cross-chip o_rs copy (s=2, launched at ni=5).
+
                     def _own_pair_sum(rs, t):
                         mine = S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(f32)
-                        S["acc"][rs, pl.ds(0, Hl)] = mine + _unpack_hl(
-                            S["pad_o_rs"][3, rs], c, for_rs=True
-                        )
+                        S["acc"][rs, pl.ds(0, Hl)] = mine + _unpack_d2d(pad_d2d[3, rs])
 
                     vpads_tiles(_own_pair_sum)
                 for d in (1, 2, 3):
@@ -1527,7 +1568,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                         else:
                             mine = S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(
                                 f32
-                            ) + _unpack_hl(S["pad_o_rs"][3, rs], c, for_rs=True)
+                            ) + _unpack_d2d(pad_d2d[3, rs])
                         for slot_o in (4, 5, 6):
                             mine = mine + _unpack_hl(
                                 S["pad_o_rs"][slot_o, rs], c, for_rs=True
@@ -1551,7 +1592,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                         else:
                             mine = S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(
                                 f32
-                            ) + _unpack_hl(S["pad_o_rs"][3, rs], c, for_rs=True)
+                            ) + _unpack_d2d(pad_d2d[3, rs])
                         for slot_o in (4, 5, 6):
                             mine = mine + _unpack_hl(
                                 S["pad_o_rs"][slot_o, rs], c, for_rs=True
