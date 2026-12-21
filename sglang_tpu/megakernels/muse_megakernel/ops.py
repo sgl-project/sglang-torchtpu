@@ -869,7 +869,7 @@ class MuseMegakernel(torch.nn.Module):
             pair_o_rs=bool(
                 dev_int(
                     tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_O_RS,
-                    int(opt and (tiled or (self.tp_size == 8 and rows >= 32))),
+                    int(opt and (tiled or (self.tp_size == 8 and rows >= 16))),
                 )
             ),
             alias_oag_f=opt and tiled,
