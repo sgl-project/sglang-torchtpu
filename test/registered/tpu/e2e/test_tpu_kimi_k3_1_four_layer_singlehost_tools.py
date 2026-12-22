@@ -9,15 +9,21 @@ path, XGrammar included, at one host's size) and checks:
   compiles the same grammar against the same tokenizer and replays the output
   ids through a matcher, and a request that stopped on its own must have ended
   the grammar;
-* the OpenAI surface: tools with tool_choice required, a named tool, none and
-  auto, streamed and not, and response_format json_schema, all answered with a
-  200; a completed call names a declared tool with arguments its schema admits;
+* the OpenAI surface: tool_choice required and a named tool, with and without
+  parallel calls, streamed and not, finish with tool_calls and calls that name a
+  declared tool with arguments its schema admits; the streamed call is the
+  non-streamed one; response_format json_schema finishes with JSON its schema
+  admits; tool_choice none and auto are answered with a 200;
 * constrained requests run in batches beside plain ones: a plain greedy request
   returns the same tokens before and after them, and a second round of the same
   traffic compiles no heavy program.
 
-The four-layer model's generations are meaningless, so the checks rest on what
-the grammar forces, not on what the model would choose.
+The four-layer model's text is meaningless: left alone it writes response text,
+or whitespace inside JSON, until max_tokens and never completes a call. The
+constrained requests therefore carry a logit_bias that steers its choice among
+the tokens the grammar admits (close the empty response, close the call index,
+take the JSON punctuation), so each grammar runs to its end. The bias picks
+nothing the grammar would refuse, and the replay above still checks every token.
 """
 
 import json
@@ -94,12 +100,31 @@ ANSWER_SCHEMA = {
     "type": "object",
     "properties": {
         "city": {"type": "string", "enum": ["Paris", "Tokyo", "Lima"]},
-        "sunny": {"type": "boolean"},
+        "sky": {"type": "string", "enum": ["clear", "cloudy"]},
     },
-    "required": ["city", "sunny"],
+    "required": ["city", "sky"],
     "additionalProperties": False,
 }
 PHONE_REGEX = r"[0-9]{3}-[0-9]{3}-[0-9]{4}"
+
+
+def steering(tokenizer) -> tuple[dict, dict]:
+    """logit_bias maps that make the meaningless model finish each grammar.
+
+    Tool calls: <|close|> first, so the optional response before the tools
+    section closes empty and a parallel tools section closes after one call; then
+    '"', which ends the call index (digits otherwise repeat until max_tokens).
+    JSON: the punctuation that ends each whitespace run in the object.
+    """
+
+    def token(text: str) -> str:
+        ids = tokenizer.encode(text, allowed_special="all")
+        assert len(ids) == 1, f"{text!r} is {ids}, not one token"
+        return str(ids[0])
+
+    calls = {token("<|close|>"): 200.0, token('"'): 100.0}
+    json_object = {token(c): 100.0 for c in ('"', ":", ",", "}")}
+    return calls, json_object
 
 
 def schema_failures(arguments: dict, schema: dict) -> list[str]:
@@ -111,8 +136,6 @@ def schema_failures(arguments: dict, schema: dict) -> list[str]:
             failures.append(f"undeclared {key}")
         elif "enum" in allowed and value not in allowed["enum"]:
             failures.append(f"{key}={value!r} not in {allowed['enum']}")
-        elif allowed.get("type") == "boolean" and not isinstance(value, bool):
-            failures.append(f"{key}={value!r} is not a boolean")
     return failures
 
 
@@ -215,6 +238,7 @@ class TestKimiK31FourLayerTools(TPULauncherTestCase):
     def setUpClass(cls):
         super().setUpClass()
         cls.replay = GrammarReplay(four_layer.MODEL_PATH, four_layer.MODEL_REVISION)
+        cls.steer_calls, cls.steer_json = steering(cls.replay.tokenizer)
         cls.plain = generate({"max_new_tokens": 32}, text="The capital of France is")
 
     def test_tool_choice_required_and_named(self):
@@ -232,12 +256,15 @@ class TestKimiK31FourLayerTools(TPULauncherTestCase):
                         tools=TOOLS,
                         tool_choice=tool_choice,
                         parallel_tool_calls=parallel,
+                        logit_bias=self.steer_calls,
                     )
                     calls = choice["message"].get("tool_calls") or []
                     print(f"[{label} parallel={parallel}] {choice['finish_reason']}: {calls}")
+                    self.assertEqual(choice["finish_reason"], "tool_calls")
+                    self.assertTrue(calls)
+                    if not parallel:
+                        self.assertEqual(len(calls), 1)
                     self.assertEqual(call_failures(calls, names), [])
-                    if choice["finish_reason"] == "tool_calls":
-                        self.assertTrue(calls)
 
     def test_tool_choice_none_and_auto(self):
         none = chat(tools=TOOLS, tool_choice="none")
@@ -249,17 +276,21 @@ class TestKimiK31FourLayerTools(TPULauncherTestCase):
         )
 
     def test_streamed_tool_call(self):
+        request = {
+            "tools": TOOLS,
+            "tool_choice": "required",
+            "parallel_tool_calls": False,
+            "logit_bias": self.steer_calls,
+        }
         response = _post(
             "/v1/chat/completions",
             {
                 "messages": MESSAGES,
                 "temperature": 0,
                 "max_tokens": MAX_TOKENS,
-                "tools": TOOLS,
-                "tool_choice": "required",
-                "parallel_tool_calls": False,
                 "stream": True,
                 **NO_THINKING,
+                **request,
             },
             stream=True,
         )
@@ -279,21 +310,31 @@ class TestKimiK31FourLayerTools(TPULauncherTestCase):
                 call["function"]["name"] += function.get("name") or ""
                 call["function"]["arguments"] += function.get("arguments") or ""
         print(f"[stream] {finish}: {calls}")
+        self.assertEqual(finish, "tool_calls")
+        self.assertEqual(len(calls), 1)
         self.assertEqual(call_failures(list(calls.values()), set(SCHEMAS)), [])
-        if finish == "tool_calls":
-            self.assertTrue(calls)
+        # Greedy, so the same request unstreamed makes the same call.
+        whole = chat(**request)["message"]["tool_calls"]
+        self.assertEqual(
+            [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in whole],
+            [
+                (c["function"]["name"], json.loads(c["function"]["arguments"]))
+                for c in calls.values()
+            ],
+        )
 
     def test_response_format_json_schema(self):
         choice = chat(
             response_format={
                 "type": "json_schema",
                 "json_schema": {"name": "answer", "schema": ANSWER_SCHEMA},
-            }
+            },
+            logit_bias=self.steer_json,
         )
         print(f"[json_schema] {choice['finish_reason']}: {choice['message']['content']!r}")
-        if choice["finish_reason"] == "stop":
-            answer = json.loads(choice["message"]["content"])
-            self.assertEqual(schema_failures(answer, ANSWER_SCHEMA), [])
+        self.assertEqual(choice["finish_reason"], "stop")
+        answer = json.loads(choice["message"]["content"])
+        self.assertEqual(schema_failures(answer, ANSWER_SCHEMA), [])
 
     def test_every_generated_token_is_admitted(self):
         """The served mask, checked token by token against a fresh matcher."""
@@ -306,16 +347,18 @@ class TestKimiK31FourLayerTools(TPULauncherTestCase):
             [Tool(**tool) for tool in TOOLS], tool_choice="required"
         ).model_dump_json(by_alias=True)
         cases = {
-            "regex": ("regex", PHONE_REGEX),
-            "json_schema": ("json_schema", json.dumps(ANSWER_SCHEMA)),
-            "structural_tag": ("structural_tag", tag),
+            "regex": ("regex", PHONE_REGEX, None),
+            "json_schema": ("json_schema", json.dumps(ANSWER_SCHEMA), self.steer_json),
+            "structural_tag": ("structural_tag", tag, self.steer_calls),
         }
         with ThreadPoolExecutor(len(cases) + 3) as pool:
             served = {
                 label: pool.submit(
-                    generate, {"max_new_tokens": MAX_TOKENS, kind: value}
+                    generate,
+                    {"max_new_tokens": MAX_TOKENS, kind: value}
+                    | ({"logit_bias": bias} if bias else {}),
                 )
-                for label, (kind, value) in cases.items()
+                for label, (kind, value, bias) in cases.items()
             }
             # Plain requests in the same batches.
             plain = [
@@ -325,20 +368,19 @@ class TestKimiK31FourLayerTools(TPULauncherTestCase):
             results = {label: future.result() for label, future in served.items()}
             for future in plain:
                 future.result()
-        for label, (kind, value) in cases.items():
+        for label, (kind, value, _) in cases.items():
             with self.subTest(case=label):
                 result = results[label]
                 meta = result["meta_info"]
                 print(f"[{label}] {meta['finish_reason']}: {result['text']!r}")
+                self.assertEqual(meta["finish_reason"]["type"], "stop")
                 self.assertEqual(
                     self.replay.failures(
                         kind, value, result["output_ids"], meta["finish_reason"]
                     ),
                     [],
                 )
-        text = results["regex"]["text"]
-        if results["regex"]["meta_info"]["finish_reason"]["type"] == "stop":
-            self.assertRegex(text, f"^{PHONE_REGEX}$")
+        self.assertRegex(results["regex"]["text"], f"^{PHONE_REGEX}$")
 
     def test_zz_plain_output_unchanged_and_no_steady_state_compiles(self):
         """Runs last: the same traffic again compiles nothing heavy."""
