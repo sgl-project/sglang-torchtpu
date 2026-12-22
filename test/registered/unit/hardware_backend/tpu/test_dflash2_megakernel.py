@@ -1103,7 +1103,7 @@ def test_dflash2_megakernel_warmup_uses_distinct_tensors_and_canonical_dtypes(
 
 def test_clamp_fp8_saturates_overflow_without_nan() -> None:
     """|x| > 464 must saturate to +-448.0 instead of turning into FP8 e4m3fn NaN."""
-    import jax.numpy as jnp
+    jnp = pytest.importorskip("jax.numpy")
 
     from sglang_tpu.megakernels.dflash2_megakernel.kernel import _clamp_fp8
 
@@ -1162,8 +1162,8 @@ def test_build_pd_ingest_slots_cpu_short_and_wraparound() -> None:
 
 @pytest.mark.parametrize("is_sal", [False, True])
 def test_build_dflash2_pd_ingest_kv_jax_numerical_parity(is_sal: bool) -> None:
-    import jax
-    import jax.numpy as jnp
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
 
     from sglang_tpu.megakernels.dflash2_megakernel.kernel import (
         build_dflash2_pd_ingest_kv_jax,
@@ -1244,7 +1244,7 @@ def test_build_dflash2_pd_ingest_kv_jax_numerical_parity(is_sal: bool) -> None:
 @pytest.mark.parametrize("is_sal", [False, True])
 def test_build_dflash2_pd_ingest_kv_jax_clamps_fp8_overflow(is_sal: bool) -> None:
     """PD ingest must clamp bf16 K/V with |x| > 500 to +-448.0 without producing FP8 NaNs."""
-    import jax.numpy as jnp
+    jnp = pytest.importorskip("jax.numpy")
 
     from sglang_tpu.megakernels.dflash2_megakernel.kernel import (
         build_dflash2_pd_ingest_kv_jax,
@@ -1297,8 +1297,8 @@ def test_build_dflash2_pd_ingest_kv_jax_clamps_fp8_overflow(is_sal: bool) -> Non
 
 def test_build_dflash2_extend_kv_write_clamps_fp8_overflow() -> None:
     """Extend KV writer must saturate |K|, |V| > 500 to +-448.0 with zero FP8 NaNs."""
-    import jax
-    import jax.numpy as jnp
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
 
     from sglang_tpu.megakernels.dflash2_megakernel.kernel import (
         build_dflash2_extend_kv_write_jax,
@@ -1609,10 +1609,6 @@ def test_dflash2_from_models_rejects_prefill_and_decode_draft_prefill(
             )
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
-
-
 # ---------------------------------------------------------------------------
 # 7. Filtered sampling (top_p / min_p / top_k > 64) external verify tests
 # ---------------------------------------------------------------------------
@@ -1725,8 +1721,8 @@ def test_build_dflash2_filtered_verify_jax_top_p_min_p_top_k_parity(
     target_lm_dtype: str, block_verification: bool
 ) -> None:
     """Exact full-vocab filtered verification matches reference for top_p, min_p, top_k > 64, and mixed greedy."""
-    import jax
-    import jax.numpy as jnp
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
     import numpy as np
 
     from sglang_tpu.megakernels.dflash2_megakernel.kernel import (
@@ -1999,3 +1995,7 @@ def test_build_dflash2_filtered_verify_jax_top_p_min_p_top_k_parity(
         assert int(got[b_i, 1]) == want_len, (
             f"row {b_i} accept_len mismatch: got={got[b_i, 1]} want={want_len}"
         )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
