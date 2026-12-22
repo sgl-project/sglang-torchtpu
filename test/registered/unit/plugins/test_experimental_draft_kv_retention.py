@@ -439,11 +439,30 @@ class TestRetainedSlotsInRadixWorld(CustomTestCase):
         self.assertEqual(world.live_unwritten(), set())
         self.assertLess(world.rows_written, world.rows_total)
 
-    def test_pd_prefill_publishes_every_chunk(self):
+    def test_pd_prefill_standard_skips_mid_chunk_and_optimistic_publishes_every_chunk(
+        self,
+    ):
+        # Standard PD prefill passes mid_prefill=True on non-final chunks and only
+        # transfers the final prefill-end DRAFT_SWA window.
         world = self._run(
-            stride=512, chunk=128, mid_prefill=False, disagg_mode="prefill"
+            stride=512, chunk=128, mid_prefill=True, disagg_mode="prefill"
         )
         self.assertEqual(world.live_unwritten(), set())
+        self.assertLess(world.rows_written, world.rows_total // 2)
+
+        # Optimistic prefill checkpoints mid-prefill chunks (mid_prefill=False),
+        # so retention must keep every chunk's published window.
+        with patch(
+            "sglang_tpu.experimental.speculative.draft_kv_retention.get_disagg",
+            return_value=SimpleNamespace(
+                optimistic_prefill_attempts=1,
+                disaggregation_decode_allocation_policy="eager",
+            ),
+        ):
+            opt_world = self._run(
+                stride=512, chunk=128, mid_prefill=False, disagg_mode="prefill"
+            )
+        self.assertEqual(opt_world.live_unwritten(), set())
 
     def test_prefill_end_only_misses_published_windows(self):
         # Guards the check itself: ignoring radix checkpoints leaves live slots unwritten.

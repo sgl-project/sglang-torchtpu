@@ -18,9 +18,10 @@ from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.alloc.demand import retained_window_tokens
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-from sglang.srt.runtime_context import get_schedule
+from sglang.srt.runtime_context import get_disagg, get_schedule
 from sglang_tpu.experimental import runs_draft_prompt_pass
 
 
@@ -102,8 +103,12 @@ def retention_for_cache(
         if (
             cache_window is None
             or tree_cache.supports_mamba()
-            # A HiCache draft sidecar backs draft KV up by its own anchoring.
-            or tree_cache.sidecar_pool_specs
+            # A HiCache sidecar indexed from PoolName.SWA (e.g. DRAFT_SWA) backs
+            # up only published SWA windows; non-SWA sidecars keep their own anchoring.
+            or any(
+                getattr(spec, "indices_from_pool", None) != PoolName.SWA
+                for spec in tree_cache.sidecar_pool_specs
+            )
             or envs.SGLANG_OPT_SWA_KEEP_PREFILL_CHUNK_WINDOWS.get()
             or not envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
         ):
@@ -113,12 +118,20 @@ def retention_for_cache(
                 page_size=page_size,
             )
         schedule = get_schedule()
+        disagg = get_disagg()
         max_chunk = (
             schedule.chunked_prefill_size
             if not schedule.enable_dynamic_chunking
             and schedule.chunked_prefill_size is not None
             and schedule.chunked_prefill_size > 0
             else None
+        )
+        # Standard PD prefill passes mid_prefill=True on non-final chunks and
+        # only transfers DRAFT_SWA for the final prefill-end window. Only
+        # optimistic prefill / prefill_complete checkpoints mid-prefill chunks.
+        publishes_every_chunk = disagg_mode == "prefill" and (
+            disagg.optimistic_prefill_attempts > 0
+            or disagg.disaggregation_decode_allocation_policy == "prefill_complete"
         )
         return DraftKvRetention(
             publishing=(
@@ -130,7 +143,7 @@ def retention_for_cache(
             page_size=page_size,
             bigram_shift=int(tree_cache.tree_core.is_eagle),
             chunk_insert_stride=envs.SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE.get(),
-            publishes_every_chunk=disagg_mode == "prefill",
+            publishes_every_chunk=publishes_every_chunk,
             max_chunk_tokens=max_chunk,
         )
     # Caches that do not share prefixes only need each request's prefill-end window.
@@ -144,7 +157,17 @@ def retention_for_cache(
     )
 
 
-def extend_request(req: Req, *, prefix_len: int, extend_len: int) -> ExtendRequest:
+def extend_request(
+    req: Req,
+    *,
+    prefix_len: int,
+    extend_len: int,
+    allow_session_radix: bool = False,
+) -> ExtendRequest:
+    is_streaming_session = getattr(req, "session", None) is not None
+    keeps_every_row = is_streaming_session or (
+        req.session_id is not None and not allow_session_radix
+    )
     return ExtendRequest(
         prefix_len=prefix_len,
         extend_len=extend_len,
@@ -152,13 +175,24 @@ def extend_request(req: Req, *, prefix_len: int, extend_len: int) -> ExtendReque
         prefill_end=max(len(req.full_untruncated_fill_ids), prefix_len + extend_len),
         swa_branch=req.swa_branching_seqlen,
         publishes=not req.skip_radix_cache_insert,
-        keeps_every_row=req.session_id is not None,
+        keeps_every_row=keeps_every_row,
     )
 
 
 def batch_extend_requests(batch: ScheduleBatch) -> list[ExtendRequest]:
+    tree_cache = getattr(batch, "tree_cache", None)
+    session_radix = bool(getattr(tree_cache, "enable_session_radix_cache", False))
+    session_mgr = getattr(tree_cache, "session", None)
     return [
-        extend_request(req, prefix_len=prefix_len, extend_len=extend_len)
+        extend_request(
+            req,
+            prefix_len=prefix_len,
+            extend_len=extend_len,
+            allow_session_radix=(
+                session_radix
+                and (session_mgr is None or session_mgr.checkpoints_into_tree(req))
+            ),
+        )
         for req, prefix_len, extend_len in zip(
             batch.reqs, batch.prefix_lens, batch.extend_lens, strict=True
         )

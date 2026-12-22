@@ -278,11 +278,49 @@ def pace_pp_buffered_empty_slots(original, scheduler):
     return recv_reqs
 
 
+def cpu_placeholder_skip_output_result(original, scheduler, batch, mb_metadata):
+    """Why: Scheduler._pp_make_skip_output_result allocates its unused
+            next_token_ids placeholder on self.device (TPU), so
+            process_batch_result_prefill's .tolist() forces a synchronous D2H
+            barrier behind the in-flight forward on every PP stage.
+    How: AROUND Scheduler._pp_make_skip_output_result; when _pp_wave is active
+         on a non-CPU device, allocate the placeholder on CPU.
+    Upstream PR or issue: none yet (pending core fix to allocate placeholder on cpu).
+    Remove when: core allocates _pp_make_skip_output_result's placeholder on CPU.
+    """
+    if getattr(scheduler, "_pp_wave", None) is None or scheduler.device == "cpu":
+        return original(scheduler, batch, mb_metadata)
+    import torch
+
+    from sglang.srt.managers.utils import GenerationBatchResult
+
+    placeholder = torch.zeros(len(batch.reqs), dtype=torch.int64, device="cpu")
+    batch_result = GenerationBatchResult(
+        logits_output=None,
+        pp_hidden_states_proxy_tensors=None,
+        next_token_ids=placeholder,
+        can_run_cuda_graph=(mb_metadata.can_run_cuda_graph if mb_metadata else False),
+        skipped_output_comm=True,
+        fpm_timing=mb_metadata.fpm_timing if mb_metadata else None,
+        forward_launch=mb_metadata.forward_launch if mb_metadata else None,
+        unified_forward_done=(
+            mb_metadata.unified_forward_done if mb_metadata else None
+        ),
+    )
+    d2h_event = scheduler._pp_result_done_event(mb_metadata, side_stream=True)
+    return None, batch_result, d2h_event
+
+
 def hook_specs() -> list[tuple]:
     return [
         (
             "sglang.srt.managers.scheduler.Scheduler._pp_result_done_event",
             reuse_forward_done_event,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.managers.scheduler.Scheduler._pp_make_skip_output_result",
+            cpu_placeholder_skip_output_result,
             HookType.AROUND,
         ),
         (

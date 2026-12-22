@@ -974,6 +974,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
         experts it reads, and before the KV pool is sized, so the budget counts them."""
         if self._pp_stage_enabled:
             self._pp_stage = MusePPStage.from_model(self)
+            if self.pp_group.is_last_rank and isinstance(self.lm_head, ParallelLMHead):
+                from sglang_tpu.fp8_lm_head import TpuFp8LmHeadMethod
+
+                # Replace the per-step bf16->fp32 full-vocab LM head cast on PP7
+                # with the weight-only FP8 Pallas LM head (f32 accumulation/logits).
+                self.lm_head.quant_method = TpuFp8LmHeadMethod(self.lm_head)
         if not self._megakernel_enabled:
             return
         from sglang_tpu.fp8_lm_head import TpuFp8LmHeadMethod

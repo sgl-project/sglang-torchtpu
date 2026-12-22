@@ -406,7 +406,7 @@ class TestHiCacheLookaheadLoadBack(CustomTestCase):
     def test_multi_step_overlap_depth_never_overwrites_or_drops_in_flight_future(self):
         counter = BatchGateCounter()
         self.assertGreaterEqual(counter.num_counters, 4)
-        self.assertEqual(counter.num_counters, 8)
+        self.assertEqual(counter.num_counters, 16)
 
         events = [_TrackedEvent(f"ev{i}", done=False) for i in range(6)]
         seqs = []
@@ -425,10 +425,10 @@ class TestHiCacheLookaheadLoadBack(CustomTestCase):
         self.assertFalse(counter.has_pending_up_to(3))
         self.assertTrue(counter.has_pending_up_to(6))
 
-        # Fill remaining 2 ring slots (6, 7), then wrap around to slot 0
+        # Fill remaining 10 ring slots (6..15), then wrap around to slot 0
         # (already synced), and continue to slot 3 (still unfinished) ->
         # update_producer must safely synchronize ev3 before reusing slot 3!
-        for i in range(6, 12):
+        for i in range(6, 20):
             ev = _TrackedEvent(f"ev{i}", done=False)
             slot = counter.update_producer()
             counter.set_event(slot, ev)
@@ -725,9 +725,12 @@ class TestHiCacheLookaheadLoadBack(CustomTestCase):
 
     def test_already_hbm_resident_warm_turns_stop_ping_pong_thrashing(self):
         ctrl = _make_controller()
-        tree = _FakeTreeCache(ctrl, full_available=4096, full_evictable=0)
+        # Tight HBM: 1000 reserve + 1600 tokens = room for 8 warm turns (200 each).
+        # Once loaded and unlocked (evictable=1600, free=1000), subtracting
+        # resident_tokens must prevent loading w_8..w_15 and evicting w_0..w_7.
+        tree = _FakeTreeCache(ctrl, full_available=2600, full_evictable=0)
         reqs = [
-            _make_req(f"w_{i}", list(range(i * 500, i * 500 + 220))) for i in range(8)
+            _make_req(f"w_{i}", list(range(i * 500, i * 500 + 220))) for i in range(16)
         ]
         for i, req in enumerate(reqs):
             tree.host_nodes[tuple(req.origin_input_ids)] = (900 + i, 200)
@@ -744,25 +747,30 @@ class TestHiCacheLookaheadLoadBack(CustomTestCase):
         with patch.object(
             tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
         ):
-            # Tick 1 loads at most _MAX_LOOKAHEAD_REQS (4) warm requests.
+            # Tick 1 loads at most _MAX_LOOKAHEAD_REQS (8) warm requests.
             hicache_lookahead_load_back.record_pre_build_seq(scheduler)
             hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
                 SimpleNamespace(batch_to_run=None), scheduler
             )
-            self.assertEqual([c[0] for c in tree.load_back_calls], [900, 901, 902, 903])
+            expected_first = [900 + i for i in range(8)]
+            self.assertEqual([c[0] for c in tree.load_back_calls], expected_first)
 
-            # Complete tick 1's H2D so nodes 900..903 are unlocked & resident in HBM.
+            # Complete tick 1's H2D so nodes 900..907 are unlocked & resident in HBM
+            # (occupying 1600 evictable tokens, leaving only full_reserve=1000 free).
             for ack in ctrl.ack_load_queue:
                 ack.finish_event.done = True
             tree.loading_check()
+            tree._full_available = 1000
+            tree._full_evictable = 1600
 
-            # Tick 2 while reqs[0..3] are still queued and resident in HBM:
-            # must count them toward the microbatch budget and NOT load 904..907.
+            # Tick 2 while reqs[0..7] are still queued and resident in HBM:
+            # subtracting resident_tokens (1600) from evictable HBM stops
+            # ping-pong loading 908..915.
             hicache_lookahead_load_back.record_pre_build_seq(scheduler)
             hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
                 SimpleNamespace(batch_to_run=None), scheduler
             )
-            self.assertEqual([c[0] for c in tree.load_back_calls], [900, 901, 902, 903])
+            self.assertEqual([c[0] for c in tree.load_back_calls], expected_first)
 
     def test_bootstrap_queue_lookahead_never_evicts_live_hbm(self):
         ctrl = _make_controller()

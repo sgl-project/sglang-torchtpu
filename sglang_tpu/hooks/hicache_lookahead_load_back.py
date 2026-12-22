@@ -49,16 +49,16 @@ from sglang_tpu.tpu_dma_hybrid_cache_controller import (
     TpuDMAHybridCacheController,
 )
 
-# Cap per-tick lookahead fan-out to one microbatch of warm requests so we merge
-# multi-request warm batches without over-evicting live HBM prefixes.
-_MAX_LOOKAHEAD_REQS = 4
+# Cap per-tick lookahead H2D loads so multi-request warm microbatches pack
+# without over-evicting live HBM prefixes.
+_MAX_LOOKAHEAD_REQS = 8
 # Scan past cold prompts ahead of warm turns (for example under
 # shortest-prefill-first before the next admission re-sorts the queue).
-_MAX_LOOKAHEAD_SCAN_REQS = 16
+_MAX_LOOKAHEAD_SCAN_REQS = 24
 # Cap bootstrap-queue lookahead fan-out more conservatively because those
 # requests have not finished Decode handshake yet.
-_MAX_BOOTSTRAP_LOOKAHEAD_REQS = 2
-_MAX_BOOTSTRAP_SCAN_REQS = 8
+_MAX_BOOTSTRAP_LOOKAHEAD_REQS = 4
+_MAX_BOOTSTRAP_SCAN_REQS = 12
 
 
 def _lookahead_context(
@@ -200,10 +200,9 @@ def _maybe_start_lookahead_load_back(
 
     chunk_size = int(getattr(scheduler, "chunked_prefill_size", 0) or 0)
     pp_max_bs = int(getattr(scheduler, "pp_max_micro_batch_size", 0) or 0)
-    max_reqs = (
-        min(pp_max_bs, _MAX_LOOKAHEAD_REQS) if pp_max_bs > 0 else _MAX_LOOKAHEAD_REQS
-    )
-    max_scan_reqs = max(max_reqs, _MAX_LOOKAHEAD_SCAN_REQS)
+    max_microbatch_reqs = pp_max_bs if pp_max_bs > 0 else _MAX_LOOKAHEAD_REQS
+    max_load_reqs = min(max_microbatch_reqs, _MAX_LOOKAHEAD_REQS)
+    max_scan_reqs = max(max_microbatch_reqs, _MAX_LOOKAHEAD_SCAN_REQS)
 
     full_remaining, swa_remaining, swa_pages_per_id = _available_deterministic_headroom(
         scheduler, tree_cache
@@ -229,13 +228,19 @@ def _maybe_start_lookahead_load_back(
     loaded_any = False
     scanned_reqs = 0
     loaded_reqs = 0
+    resident_reqs = 0
+    resident_tokens = 0
     bootstrap_scanned = 0
     bootstrap_loaded = 0
     new_tokens_accum = 0
     seen_nodes: set[object] = set()
 
     for req, is_bootstrap in _iter_lookahead_candidates(scheduler):
-        if loaded_reqs >= max_reqs or scanned_reqs >= max_scan_reqs:
+        if (
+            loaded_reqs >= max_load_reqs
+            or (resident_reqs + loaded_reqs) >= max_microbatch_reqs
+            or scanned_reqs >= max_scan_reqs
+        ):
             break
         if is_bootstrap and (
             bootstrap_loaded >= _MAX_BOOTSTRAP_LOOKAHEAD_REQS
@@ -279,10 +284,12 @@ def _maybe_start_lookahead_load_back(
         if host_hit_tokens <= 0 and swa_host_hit_tokens <= 0:
             if device_hit_tokens > 0:
                 # Already resident in HBM (e.g. promoted by an earlier lookahead
-                # tick): charge it against the next microbatch's request and
-                # token budgets so subsequent ticks stop instead of loading
-                # later requests and ping-pong evicting these hot prefixes.
-                loaded_reqs += 1
+                # tick): count against microbatch packing and subtract its
+                # unlocked resident tokens from eff_full below so later loads
+                # can pack the same microbatch when HBM has room without
+                # ping-pong evicting these hot prefixes when HBM is tight.
+                resident_reqs += 1
+                resident_tokens += device_hit_tokens
                 if is_bootstrap:
                     bootstrap_loaded += 1
                 new_tokens_accum += est_new_tokens
@@ -300,11 +307,12 @@ def _maybe_start_lookahead_load_back(
             continue
 
         # Re-read live deterministic headroom (shrinks as earlier lookahead
-        # calls lock nodes) and cap against our running per-tick budget.
+        # calls lock nodes), protect already-resident earlier warm turns from
+        # ping-pong eviction, and cap against our running per-tick budget.
         live_full, live_swa, _ = _available_deterministic_headroom(
             scheduler, tree_cache
         )
-        eff_full = min(full_remaining, live_full)
+        eff_full = min(full_remaining, max(0, live_full - resident_tokens))
         if is_bootstrap:
             eff_full = min(eff_full, bootstrap_full_budget)
         eff_swa = (
@@ -410,10 +418,22 @@ def gate_lookahead_before_run_batch(scheduler, batch, *args, **kwargs):
     # PD prefill early-send runs inside ``run_batch`` before
     # ``CompiledForwardShim`` and only clips this batch's own
     # ``hicache_load_page_ids``; wait for prior lookahead loads (``<= pre_build_seq``)
-    # so early-send never reads half-DMA'd KV pages.
+    # when any request in this batch has a cached prefix so early-send never
+    # reads half-DMA'd KV pages (purely cold batches have no cached prefix to send).
+    reqs = getattr(batch, "reqs", None)
+    prefix_lens = getattr(batch, "prefix_lens", None)
+    has_prefix_hit = (
+        reqs is None
+        or (prefix_lens is not None and any(int(p) > 0 for p in prefix_lens))
+        or (
+            prefix_lens is None
+            and any(int(getattr(r, "prefix_len", 1) or 0) > 0 for r in reqs)
+        )
+    )
     if (
         getattr(scheduler, "disaggregation_mode", None) == DisaggregationMode.PREFILL
         and pre_build_seq >= 0
+        and has_prefix_hit
     ):
         counter.wait_up_to(pre_build_seq)
 

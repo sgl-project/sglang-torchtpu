@@ -70,9 +70,9 @@ def _check_kv_page_pool(name: PoolName) -> None:
 
 
 # Slot ring depth for overlapping whole-batch HiCache H2D loads (current batch
-# load + lookahead loads across consecutive pipeline/overlap steps). Keeps
-# backpressure from overwriting or stalling an in-flight H2D future.
-_BATCH_GATE_DEFAULT_SLOTS = 8
+# load + lookahead loads across consecutive pipeline/overlap steps). 16 slots
+# prevent ring-wrap stalls under deep PP8 overlap with lookahead enabled.
+_BATCH_GATE_DEFAULT_SLOTS = 16
 
 
 class BatchGateCounter(BatchDoneCounter):

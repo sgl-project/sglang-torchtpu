@@ -14,6 +14,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu.hooks.pp_buffered_pacing import (
     _ForwardDoneEventProxy,
+    cpu_placeholder_skip_output_result,
     note_pp_prefill_batch_collected,
     pace_pp_buffered_empty_slots,
     reuse_forward_done_event,
@@ -321,3 +322,33 @@ class TestPPBufferedEmptySlotPacing:
 
         note_pp_prefill_batch_collected(None, scheduler, object(), object())
         assert scheduler._pp_wave.batches_collected == 1
+
+
+def test_cpu_placeholder_skip_output_result_avoids_device_tensor():
+    import torch
+
+    done_event = _FakeEvent()
+    scheduler = _make_scheduler()
+    scheduler.device = "tpu"
+    scheduler._pp_result_done_event = Mock(return_value=done_event)
+    batch = SimpleNamespace(reqs=[object(), object(), object()])
+    mb_metadata = SimpleNamespace(
+        can_run_cuda_graph=False,
+        fpm_timing=None,
+        forward_launch=None,
+        unified_forward_done=None,
+    )
+    original = Mock(side_effect=AssertionError("original should not run"))
+
+    handle, result, d2h_event = cpu_placeholder_skip_output_result(
+        original, scheduler, batch, mb_metadata
+    )
+
+    assert handle is None
+    assert d2h_event is done_event
+    assert result.skipped_output_comm is True
+    assert result.next_token_ids.device.type == "cpu"
+    assert result.next_token_ids.shape == (3,)
+    assert result.next_token_ids.dtype == torch.int64
+    assert result.next_token_ids.tolist() == [0, 0, 0]
+    original.assert_not_called()
