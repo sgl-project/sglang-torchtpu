@@ -1397,29 +1397,6 @@ class DFlashDraftModel(nn.Module):
             projected = self._gather_fc_columns(projected)
         return self.hidden_norm(projected)
 
-    def sample_draft_tokens_tpu(
-        self, hidden_states: torch.Tensor, input_ids: torch.Tensor
-    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
-        """Sample draft tokens on TPU using target lm_head; no candidate lattice.
-
-        Extension hook: DSpark overrides it with its markov chain, whose first
-        step conditions on the anchor token in input_ids; DFlash2 also returns
-        the candidate lattice it walked.
-        """
-        from sglang_tpu.dflash_utils_tpu import (
-            argmax_draft_tokens_tpu,
-        )
-
-        del input_ids
-        if self.lm_head is None:
-            raise ValueError("DFlash draft on TPU requires lm_head.")
-        draft_tokens = argmax_draft_tokens_tpu(
-            lm_head=self.lm_head,
-            hidden_states=hidden_states,
-            block_size=self.block_size,
-        )
-        return draft_tokens, None
-
     def _resolve_fc_tp_columns(self) -> Optional[Tuple[int, int]]:
         hidden_size = int(self.config.hidden_size)
         parallel = get_parallel()
@@ -1513,17 +1490,8 @@ class DFlashDraftModel(nn.Module):
             else:
                 hidden_states, _ = self.norm(hidden_states, residual)
 
-        if _is_tpu and hidden_states.numel() != 0:
-            next_draft_tokens, next_draft_lattice = self.sample_draft_tokens_tpu(
-                hidden_states, input_ids
-            )
-        else:
-            next_draft_tokens, next_draft_lattice = None, None
-
         return LogitsProcessorOutput(
             next_token_logits=None,
-            next_draft_tokens=next_draft_tokens,
-            next_draft_lattice=next_draft_lattice,
             hidden_states=hidden_states,
         )
 

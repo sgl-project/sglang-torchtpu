@@ -106,6 +106,7 @@ class TestTpuOOTPlatformContract(CustomTestCase):
 
         calls = MagicMock()
         with (
+            patch("sglang_tpu.kimi_k3.kda_weights.bind_packed_kda_weights", calls.pack),
             patch(
                 "sglang_tpu.hooks.attn_residual.prepare_attn_residual_kernel",
                 calls.prepare,
@@ -121,11 +122,13 @@ class TestTpuOOTPlatformContract(CustomTestCase):
             self.assertEqual(calls.mock_calls, [])
             model = KimiK3LinearForCausalLM.__new__(KimiK3LinearForCausalLM)
             self.platform.process_model_after_loading(model)
-        # The fp8 binder releases weights, so it runs after the attn-res prep;
+        # The KDA operand is packed from the weights post_load_weights bound;
+        # the fp8 binder releases weights, so it runs after the attn-res prep;
         # store_decode_params only touches the KDA o_norm weights it keeps; the
         # logits gather binder only wraps the logits processor.
         self.assertEqual(
-            [c[0] for c in calls.mock_calls], ["prepare", "bind", "logits", "store"]
+            [c[0] for c in calls.mock_calls],
+            ["pack", "prepare", "bind", "logits", "store"],
         )
         self.assertTrue(all(c.args == (model,) for c in calls.mock_calls))
         self.assertFalse(self.platform.is_cuda())
