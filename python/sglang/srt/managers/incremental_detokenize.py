@@ -15,6 +15,8 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.detokenize_byte_tables import decode_utf8
 
 if TYPE_CHECKING:
+    from tokenizers import Tokenizer
+
     from sglang.srt.managers.detokenize_byte_tables import ByteTables
     from sglang.srt.managers.schedule_batch import Req
 
@@ -22,6 +24,10 @@ logger = logging.getLogger(__name__)
 
 
 PROMPT_TAIL_LEN = 5
+
+# Amortize compaction over several characters, well beyond a UTF-8 split.
+_UTF8_MAX_BYTES = 4
+_WINDOW_LIMIT = 8 * _UTF8_MAX_BYTES
 
 DETOKENIZER_MAX_STATES = envs.SGLANG_DETOKENIZER_MAX_STATES.get()
 
@@ -151,10 +157,14 @@ class DetokenizeState(msgspec.Struct):
     decoded_text_len: int = 0
     decoded_text_chunks: List[str] = []
     # step_bytes only: the bytes of a character the last row cut; how many of
-    # the next characters decoded the context's cut bytes stand for; text held.
+    # the next characters decoded the context's cut bytes stand for.
     utf8_tail: bytes = b""
     context_chars: int = 0
+    # Stable text still waiting for a printable boundary or a stop decision.
     unsent_texts: List[str] = []
+    # Window only: the last context character may still be incomplete.
+    revisit_last: bool = False
+    filtered_until: int = 0
 
     @classmethod
     def from_header(
@@ -205,6 +215,18 @@ class DetokenizeState(msgspec.Struct):
                 raise RuntimeError(msg)
             logger.warning(msg)
 
+    def compact_skipped_ids(self, skipped: frozenset[int]) -> None:
+        if not skipped or not self.header.skip_special_tokens:
+            return
+        # Do not rescan an unbounded visible prefix on other decoders.
+        start = max(self.read_offset, self.filtered_until)
+        ids = self.decode_ids
+        if len(ids) - self.read_offset > _WINDOW_LIMIT and start < len(ids) - 1:
+            # Keep the previous visible context for spacing and the raw last
+            # ID for integer stop trimming, even if it is itself skipped.
+            ids[start:-1] = [i for i in ids[start:-1] if i not in skipped]
+            self.filtered_until = len(ids) - 1
+
     def decode_inputs(
         self, *, finished_reason: Optional[Dict], trim_matched_stop: Callable
     ) -> Tuple[List[int], List[int]]:
@@ -224,29 +246,32 @@ class DetokenizeState(msgspec.Struct):
         surr_text: str,
         finished_reason: Optional[Dict],
         trim_matched_stop: Callable,
+        byte_level: Optional[Tokenizer] = None,
     ) -> str:
         """Advance by one row's decoded texts; return the text to send."""
-        new_text = read_text[len(surr_text) :]
+        start = len(surr_text) - int(self.revisit_last)
+        new_text = read_text[start:]
         if finished_reason is None:
-            # Streaming. Invariant: sent_offset >= decoded_text_len. The
-            # gap (`pending`) is "printable but uncommitted" text emitted
-            # in a prior "�" recovery step; we skip it from this step's
-            # emission so we don't double-send.
-            pending = self.sent_offset - self.decoded_text_len
-            if new_text and not new_text.endswith("�"):
-                # Clean text: commit to decoded_text and advance offsets.
+            complete = bool(new_text) and not new_text.endswith("�")
+            printable = new_text if complete else find_printable_text(new_text)
+            # A later cut can have a shorter printable prefix. Never resend it.
+            pending = max(0, self.sent_offset - self.decoded_text_len)
+            output = printable[pending:]
+            if printable and self.unsent_texts:
+                output = "".join(self.unsent_texts) + output
+                self.unsent_texts.clear()
+            self.sent_offset += len(output)
+            if complete:
                 self.append_decoded_text(new_text)
                 self.surr_offset = self.read_offset
                 self.read_offset = len(self.decode_ids)
-                self.sent_offset = self.decoded_text_len
-                return new_text[pending:] if pending else new_text
-            else:
-                # Incomplete UTF-8: emit the printable prefix only; do not
-                # commit (token offsets stay so the next iteration retries
-                # with more tokens).
-                printable = find_printable_text(new_text)
-                self.sent_offset = self.decoded_text_len + len(printable)
-                return printable[pending:] if pending else printable
+                self.revisit_last = False
+            elif (
+                byte_level is not None
+                and len(self.decode_ids) - self.read_offset > _WINDOW_LIMIT
+            ):
+                self._roll_byte_window(byte_level, start)
+            return output
 
         # Finished: materialize once, trim the matched stop, emit the tail.
         output_str = trim_matched_stop(
@@ -257,6 +282,27 @@ class DetokenizeState(msgspec.Struct):
         incremental_output = output_str[self.sent_offset :]
         self.sent_offset = len(output_str)
         return incremental_output
+
+    def _roll_byte_window(self, backend: Tokenizer, start: int) -> None:
+        """Retire stable text without sending it ahead of a printable boundary."""
+        # Leave the last raw ID available to trim, even on an empty final row.
+        cut = len(self.decode_ids) - 1
+        context = cut - _UTF8_MAX_BYTES
+        skip = self.header.skip_special_tokens
+        # Four nonempty ByteLevel tokens cover at least the final UTF-8
+        # character, even if the first token starts inside another character.
+        if not all(backend.decode([i], skip) for i in self.decode_ids[context:cut]):
+            return
+        prefix = backend.decode(self.decode_ids[self.surr_offset : cut], skip)
+        # Only the final replacement character can change on extension.
+        self.revisit_last = prefix.endswith("�")
+        stable = prefix[start : len(prefix) - int(self.revisit_last)]
+        held = stable[max(0, self.sent_offset - self.decoded_text_len) :]
+        if held:
+            self.unsent_texts.append(held)
+        self.append_decoded_text(stable)
+        self.surr_offset = context
+        self.read_offset = cut
 
     def step_bytes(
         self,

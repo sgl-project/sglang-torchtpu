@@ -3,7 +3,16 @@ import unittest
 from array import array
 from unittest import mock
 
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from parameterized import parameterized
+from tokenizers import (
+    AddedToken,
+    Tokenizer,
+    decoders,
+    models,
+    normalizers,
+    pre_tokenizers,
+    trainers,
+)
 from transformers import PreTrainedTokenizerFast
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -20,6 +29,7 @@ from sglang.srt.managers.detokenize_byte_tables import (
 from sglang.srt.managers.detokenizer_manager import DetokenizerManager
 from sglang.srt.managers.incremental_detokenize import (
     DetokenizeHeader,
+    DetokenizeState,
     DetokenizeStateTable,
 )
 from sglang.srt.managers.io_struct import (
@@ -52,13 +62,18 @@ class _Tokenizer:
 
 
 def _header(
-    prompt_tail_ids, *, skip_special_tokens=True, ipc="worker-a", has_stop_strs=False
+    prompt_tail_ids,
+    *,
+    skip_special_tokens=True,
+    ipc="worker-a",
+    has_stop_strs=False,
+    no_stop_trim=False,
 ):
     return DetokenizeHeader(
         prompt_tail_ids=array("q", prompt_tail_ids),
         skip_special_tokens=skip_special_tokens,
         spaces_between_special_tokens=True,
-        no_stop_trim=False,
+        no_stop_trim=no_stop_trim,
         http_worker_ipc=ipc,
         has_stop_strs=has_stop_strs,
     )
@@ -393,6 +408,7 @@ def _stream(
     finished_reason=None,
     prompt_tail_ids=(),
     has_stop_strs=False,
+    no_stop_trim=False,
 ):
     """Send rows as one request's outputs; the last row finishes it."""
     sent, texts = {}, []
@@ -402,6 +418,7 @@ def _stream(
                 list(prompt_tail_ids),
                 skip_special_tokens=skip_special_tokens,
                 has_stop_strs=has_stop_strs,
+                no_stop_trim=no_stop_trim,
             )
             if i == 0
             else None
@@ -412,6 +429,141 @@ def _stream(
             obj.finished_reasons = [dict(finished_reason)]
         texts += detok.handle_batch_token_id_out(obj).output_strs
     return texts
+
+
+class TestWindowDecode(CustomTestCase):
+    def setUp(self):
+        self.enterContext(get_context().override_server_args(kv_canary="none"))
+
+    @parameterized.expand(
+        [
+            ("disabled_grouped", False, False),
+            ("disabled_scalar", False, True),
+            ("rejected_grouped", True, False),
+            ("rejected_scalar", True, True),
+        ]
+    )
+    def test_stalled_window(self, _, rejected, scalar):
+        tok = _byte_level_tokenizer()
+        if rejected:
+            # Same byte alphabet, but not a BPE model.
+            tok.backend_tokenizer.model = models.WordLevel(tok.get_vocab())
+        tok.backend_tokenizer.add_special_tokens(["<hidden>"])
+        hidden = tok.convert_tokens_to_ids("<hidden>")
+        self.assertNotIn(hidden, tok.all_special_ids)
+        detok = _detokenizer()
+        detok.tokenizer = tok
+        detok.disable_tokenizer_batch_decode = scalar
+        with envs.SGLANG_DETOKENIZER_BYTE_TABLES.override(rejected):
+            detok.byte_tables = detok._init_byte_tables()
+        self.assertIsNone(detok.byte_tables)
+
+        widths = []
+        decode_inputs = DetokenizeState.decode_inputs
+
+        def record(state, **kwargs):
+            read, context = decode_inputs(state, **kwargs)
+            widths.append(len(read))
+            return read, context
+
+        flower = [_byte_id(tok, b) for b in "🌷".encode()]
+        rows = [[_byte_id(tok, 0x80)]] * 180 + [flower[:2]] + [[hidden]] * 180
+        rows += [flower[2:], [hidden]]
+        with mock.patch.object(DetokenizeState, "decode_inputs", record):
+            texts = _stream(
+                detok, rows, finished_reason={"type": "stop", "matched": hidden}
+            )
+        self.assertEqual(
+            "".join(texts), tok.decode(sum(rows, []), skip_special_tokens=True)
+        )
+        self.assertEqual(texts[-2:], ["�" * 180 + "🌷", ""])
+        self.assertLessEqual(max(widths), 40)
+
+    @parameterized.expand([("grouped", False), ("scalar", True)])
+    def test_normalized_special_can_remain_visible(self, _, scalar):
+        tok = _byte_level_tokenizer()
+        backend = tok.backend_tokenizer
+        backend.normalizer = normalizers.Lowercase()
+        backend.add_special_tokens([AddedToken("ABC", special=True, normalized=True)])
+        added = backend.token_to_id("ABC")
+        last = _byte_id(tok, ord("y"))
+        ids = [_byte_id(tok, ord("x"))] * 31 + [added, last]
+        detok = _detokenizer()
+        detok.tokenizer = tok
+        detok.disable_tokenizer_batch_decode = scalar
+        expected = tok.decode(ids, skip_special_tokens=True)
+        self.assertEqual("".join(_stream(detok, [ids])), expected)
+        self.assertEqual(
+            "".join(
+                _stream(detok, [ids], finished_reason={"type": "stop", "matched": last})
+            ),
+            tok.decode(ids[:-1], skip_special_tokens=True),
+        )
+
+    def test_split_characters_across_window_boundaries(self):
+        detok = _detokenizer()
+        tok = detok.tokenizer = _byte_level_tokenizer()
+        ids = [_byte_id(tok, b) for b in "🌷".encode()]
+        rows = [ids[:2]] + [ids[2:] + ids[:2]] * 50 + [ids[2:]]
+        self.assertEqual(_stream(detok, rows), [""] * 51 + ["🌷" * 51])
+
+    @parameterized.expand([("trim", False), ("keep", True)])
+    def test_stop_string_spans_held_windows(self, _, keep):
+        detok = _detokenizer()
+        tok = detok.tokenizer = _byte_level_tokenizer()
+        rows = [tok.encode("ab X", add_special_tokens=False) + [_byte_id(tok, 0x80)]]
+        rows += [[_byte_id(tok, 0x80)]] * 90 + [[_byte_id(tok, ord("Y"))]]
+        stop = "X" + "�" * 91 + "Y"
+        texts = _stream(
+            detok,
+            rows,
+            has_stop_strs=True,
+            no_stop_trim=keep,
+            finished_reason={"type": "stop", "matched": stop},
+        )
+        self.assertEqual(texts, ["ab "] + [""] * 90 + [stop if keep else ""])
+
+    def test_shrinking_printable_prefix_is_not_resent(self):
+        detok = _detokenizer()
+        tok = detok.tokenizer = _byte_level_tokenizer()
+        ids = [_byte_id(tok, b) for b in "星é!é".encode()]
+        self.assertEqual(
+            _stream(detok, [ids[:4], ids[4:-1], ids[-1:]]), ["星", "", "é!é"]
+        )
+
+    @parameterized.expand([("grouped", False), ("scalar", True)])
+    def test_skipped_run_keeps_word_spacing_and_stop_id(self, _, scalar):
+        backend = Tokenizer(models.WordLevel({"red": 0, "blue": 1}))
+        backend.add_special_tokens(["<skip>"])
+        detok = _detokenizer()
+        detok.tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+        detok.disable_tokenizer_batch_decode = scalar
+        rows = [[0]] + [[2]] * 80 + [[1] + [2] * 80]
+        texts = _stream(detok, rows, finished_reason={"type": "stop", "matched": 2})
+        self.assertEqual(texts, ["red"] + [""] * 80 + [" blue"])
+
+    def test_slow_grouped_decode_uses_the_same_skip_set(self):
+        class Words:
+            is_fast = False
+            all_special_ids_set = {2}
+            all_special_ids = [1]
+
+            def decode(self, ids):
+                return " ".join(map(str, ids))
+
+        detok = _detokenizer()
+        detok.tokenizer = Words()
+        rows = [[0]] + [[2]] * 80 + [[1]]
+        self.assertEqual(_stream(detok, rows), ["0"] + [""] * 80 + [" 1"])
+
+    def test_custom_decode_keeps_context(self):
+        detok = _detokenizer()
+        tok = detok.tokenizer = _byte_level_tokenizer(
+            cls=_RewritingTokenizer,
+            rewrite=lambda text, skip: text.replace("�" * 70 + "!", "ok"),
+        )
+        rows = [[_byte_id(tok, 0x80)]] * 70 + [[_byte_id(tok, ord("!"))]]
+        self.assertEqual(_stream(detok, rows), [""] * 70 + ["ok"])
 
 
 class TestByteTables(CustomTestCase):
