@@ -8,6 +8,7 @@ Chunks are page-aligned; an optional schedule bound limits attention tasks.
 """
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from statistics import median
 
@@ -237,6 +238,23 @@ class StepCostModel:
         return self.linear_ms[padded_tokens] + self.attn_ms_per_token_pair * (
             token_pairs + token_squares / 2
         )
+
+    def batch_step_ms(
+        self, prefix_lens: Sequence[int], extend_lens: Sequence[int]
+    ) -> float:
+        """Modeled per-stage duration in ms for a batch's (prefix, extend) rows.
+
+        Args:
+            prefix_lens: Cached prefix lengths in tokens per sequence row.
+            extend_lens: Query/extend lengths in tokens per sequence row.
+        """
+        tokens = sum(extend_lens)
+        if tokens <= 0:
+            return 0.0
+        padded = next((b for b in self.buckets if b >= tokens), self.buckets[-1])
+        pairs = sum(p * t for p, t in zip(prefix_lens, extend_lens, strict=True))
+        squares = sum(t * t for t in extend_lens)
+        return self.step_ms(padded, pairs, squares)
 
     def chunk(
         self,

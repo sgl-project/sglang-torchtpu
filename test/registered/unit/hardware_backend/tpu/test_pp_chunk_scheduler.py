@@ -444,6 +444,8 @@ def test_real_admission_finishes_unaligned_prompt(tokens, has_chunked_req):
     request.retracted_stain = False
     request.host_hit_length = request.mamba_host_hit_length = 0
     request.storage_hit_length = request.host_loaded_length = 0
+    request.storage_hit_start = 0
+    request.host_hit_is_storage = False
     request.materialized_host_hit_len.return_value = 0
     request.fulfilled_storage_hit_len.return_value = 0
     request.needs_host_load_back.return_value = False
@@ -993,6 +995,532 @@ def test_extension_sizes_pipeline_chunks_from_its_own_state():
     assert in_flight[1]["step_limit"] == 8192
     options([])
     assert extension.cached_prefix == {}
+
+
+def _muse_cost(schedule=(327932, 64, 512)):
+    """Live-profiled Muse Spark PP8 tpu7x cost curve."""
+    buckets = [1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192]
+    linear_ms = {
+        1024: 29.8,
+        2048: 38.8,
+        3072: 47.9,
+        4096: 57.1,
+        5120: 66.3,
+        6144: 76.0,
+        7168: 91.4,
+        8192: 91.4,
+    }
+    attn = 1.687e-7
+    full_step = linear_ms[8192] + attn * 8192 * 8192 / 2
+    return StepCostModel(
+        buckets=buckets,
+        linear_ms=linear_ms,
+        attn_ms_per_token_pair=attn,
+        target_ms=full_step * 1.1,
+        granularity=1024,
+        schedule=schedule,
+    )
+
+
+def _real_adder(
+    model,
+    *,
+    page_size=256,
+    rem_chunk_tokens=8192,
+    step_limit=8192,
+    available_kv=2_000_000,
+    running_batch=None,
+    num_mixed_decode_tokens=0,
+):
+    cache = MagicMock()
+    cache.disable = False
+    cache.supports_mamba.return_value = False
+    cache.supports_prefix_sharing.return_value = False
+    cache.evictable_size.return_value = 0
+    cache.full_evictable_size.return_value = 0
+    cache.inc_lock_ref.return_value = IncLockRefResult()
+    cache.dec_lock_ref.return_value = DecLockRefResult()
+    cache.buffer_pipeline = None
+    cache.window_checkpoint_interval.return_value = 0
+    allocator = MagicMock()
+    allocator.page_size = page_size
+    allocator.pools_share_memory = False
+    allocator.has_window_pool = False
+    allocator.shard_spec = None
+    allocator.available_size.return_value = available_kv
+    allocator.full_available_size.return_value = available_kv
+    allocator.request_slot_reserve.return_value = 0
+    allocator.swa_req_ring = False
+    allocator.sub_pool_roles.return_value = ("kv", (), None)
+    allocator.window_pool_names.return_value = ()
+    allocator.request_allocators = ()
+    allocator.mamba_allocator = None
+    allocator.create_prefill_budget.side_effect = lambda tree_cache, **kwargs: (
+        PrefillBudget(allocator, tree_cache, **kwargs)
+    )
+    return TpuPipelinePrefillAdder(
+        page_size=page_size,
+        tree_cache=cache,
+        token_to_kv_pool_allocator=allocator,
+        running_batch=running_batch,
+        new_token_ratio=1.0,
+        rem_input_tokens=rem_chunk_tokens,
+        rem_chunk_tokens=rem_chunk_tokens,
+        num_mixed_decode_tokens=num_mixed_decode_tokens,
+        cost=model,
+        step_limit=step_limit,
+    )
+
+
+def _real_req(new_tokens, *, prefix=0, rid="r"):
+    total = prefix + new_tokens
+    request = MagicMock(spec=Req)
+    request.kv = ReqKvInfo()
+    request.rid = rid
+    request.cache_request_handle = CacheRequestHandle(rid, 0)
+    request.origin_input_ids = [0] * total
+    request.output_ids = []
+    request.prefix_len = prefix
+    request.extend_end = None
+    type(request).extend_len = property(lambda r: r.extend_end - r.prefix_len)
+    request.full_untruncated_fill_ids = [0] * total
+    request.sampling_params = NS(ignore_eos=False, max_new_tokens=16)
+    request.retracted_stain = False
+    request.host_hit_length = request.mamba_host_hit_length = 0
+    request.storage_hit_length = request.host_loaded_length = 0
+    request.storage_hit_start = 0
+    request.host_hit_is_storage = False
+    request.materialized_host_hit_len.return_value = 0
+    request.fulfilled_storage_hit_len.return_value = 0
+    request.needs_host_load_back.return_value = False
+    request.last_node = None
+    return request
+
+
+def _extend_batch(prefix_lens, extend_lens, mode=ForwardMode.EXTEND):
+    return NS(
+        extend_num_tokens=sum(extend_lens),
+        forward_mode=mode,
+        decoding_reqs=None,
+        prefix_lens=list(prefix_lens),
+        extend_lens=list(extend_lens),
+    )
+
+
+@pytest.mark.parametrize("prefix", [400_000, 500_000, 650_000])
+def test_chunk_sharing_at_long_prefix_admits_waiting_requests(prefix):
+    """At long prefixes (>=400k), trimming chunked_req to 1024 tokens must
+    transfer its yielded unshared step time so waiting short requests join
+    instead of hitting negative spare and running chunked_req alone."""
+    from sglang.srt.managers.scheduler_components.prefill_chunk_sharer import (
+        PrefillChunkSharer,
+    )
+
+    model = _muse_cost()
+    base_target = model.target_ms
+    with published_topology(pp_size=8, prefill_chunk_share_min_tokens=1024):
+        obj = _real_adder(model)
+        chunked = _real_req(100_000, prefix=prefix, rid="cold")
+        waiting = [_real_req(1000, prefix=200_000, rid=f"s{i}") for i in range(8)]
+        sharer = PrefillChunkSharer(
+            min_tokens=1024,
+            tree_cache=obj.tree_cache,
+            prefill_work=lambda r: len(r.full_untruncated_fill_ids) - r.prefix_len,
+            scan_limit=64,
+        )
+        obj.chunked_req_limit = sharer.chunk_limit(
+            chunked_req=chunked,
+            waiting_queue=waiting,
+            budget=obj.rem_chunk_tokens,
+            page_size=256,
+            prefix_matched=True,
+        )
+        assert obj.chunked_req_limit == 1024
+        assert obj.add_chunked_req(chunked) is chunked
+        assert chunked.extend_len == 1024
+        # Base model stays immutable; this step's target reflects unshared 2048-tok ms.
+        assert model.target_ms == base_target
+        assert obj.cost.target_ms > base_target
+
+        results = [
+            obj.add_one_req(w, has_chunked_req=True, truncation_align_size=None)
+            for w in waiting[:4]
+        ]
+        # At least the first two short requests join alongside the 1024-tok chunk.
+        assert results[0] == AddReqResult.CONTINUE
+        assert len(obj.can_run_list) >= 3
+        assert obj.can_run_list[0] is chunked
+
+
+@pytest.mark.parametrize(
+    "prefix, wait_tokens, expected_chunk_tokens",
+    [
+        (150_000, 512, 1536),
+        (100_000, 512, 2560),
+    ],
+)
+def test_chunk_sharing_scales_small_reservation_against_dynamic_budget(
+    prefix, wait_tokens, expected_chunk_tokens
+):
+    """When PrefillChunkSharer reserves a small slice out of static 8192 tokens,
+    add_chunked_req scales that reservation against the dynamic unshared budget
+    so the single waiting request joins in the same bucket."""
+    model = _muse_cost()
+    with published_topology(pp_size=8, prefill_chunk_share_min_tokens=1024):
+        obj = _real_adder(model)
+        chunked = _real_req(100_000, prefix=prefix, rid="cold")
+        short = _real_req(wait_tokens, prefix=prefix, rid="short")
+        # PrefillChunkSharer reserves 512 out of 8192 -> chunked_req_limit = 7680.
+        obj.chunked_req_limit = 8192 - wait_tokens
+        assert obj.add_chunked_req(chunked) is chunked
+        assert chunked.extend_len == expected_chunk_tokens
+        res = obj.add_one_req(short, has_chunked_req=True, truncation_align_size=None)
+        assert res == AddReqResult.CONTINUE
+        assert obj.can_run_list == [chunked, short]
+        assert obj.step_tokens == expected_chunk_tokens + wait_tokens
+
+
+@pytest.mark.parametrize(
+    "step_limit, chunked_rem, chunked_limit, wait_prefix, wait_tokens",
+    [
+        # Heavy head waiting req (2000 @ 600k = 203ms) behind 500k chunk.
+        (8192, 100_000, 3072, 600_000, 2000),
+        # Low pending_step_limit tail (1024) with 1 waiting 512-tok req.
+        (1024, 5000, 7680, 100_000, 512),
+    ],
+)
+def test_chunk_sharing_first_sharer_guarantee_prevents_hol(
+    step_limit, chunked_rem, chunked_limit, wait_prefix, wait_tokens
+):
+    """The first waiting sharer always makes progress when it fits rem_chunk_tokens
+    and schedule capacity, while subsequent waiting requests remain budget-gated."""
+    model = _muse_cost()
+    with published_topology(pp_size=8, prefill_chunk_share_min_tokens=1024):
+        obj = _real_adder(model, step_limit=step_limit)
+        chunked = _real_req(chunked_rem, prefix=500_000, rid="cold")
+        first = _real_req(wait_tokens, prefix=wait_prefix, rid="w1")
+        second = _real_req(2000, prefix=600_000, rid="w2")
+        obj.chunked_req_limit = chunked_limit
+        assert obj.add_chunked_req(chunked) is chunked
+        assert chunked.extend_len == 1024
+
+        res1 = obj.add_one_req(first, has_chunked_req=True, truncation_align_size=None)
+        assert res1 == AddReqResult.CONTINUE
+        assert obj.can_run_list == [chunked, first]
+
+        # Once one sharer has joined, a second heavy request is rejected by budget.
+        res2 = obj.add_one_req(second, has_chunked_req=True, truncation_align_size=None)
+        assert res2 == AddReqResult.OTHER
+        assert obj.can_run_list == [chunked, first]
+
+
+def test_chunk_sharing_first_sharer_respects_schedule_capacity():
+    """The first-sharer progress guarantee must never exceed the attention
+    kernel's static schedule pair capacity."""
+    model = _muse_cost(schedule=(16_000, 64, 512))
+    with published_topology(pp_size=8, prefill_chunk_share_min_tokens=1024):
+        obj = _real_adder(model)
+        chunked = _real_req(100_000, prefix=500_000, rid="cold")
+        # 1024 @ 500k needs ~15,648 pairs; adding 2000 @ 600k exceeds 16,000 pairs.
+        heavy = _real_req(2000, prefix=600_000, rid="heavy")
+        obj.chunked_req_limit = 1024
+        assert obj.add_chunked_req(chunked) is chunked
+        res = obj.add_one_req(heavy, has_chunked_req=True, truncation_align_size=None)
+        assert res == AddReqResult.OTHER
+        assert obj.can_run_list == [chunked]
+
+
+def test_chunk_sharing_first_sharer_propagates_kv_no_token():
+    """KV pool exhaustion on the first sharer returns NO_TOKEN without corrupting
+    step token accounting or consuming the first-sharer allowance."""
+    model = _muse_cost()
+    with published_topology(pp_size=8, prefill_chunk_share_min_tokens=1024):
+        # Enough KV for the 1024-token continuation (+ 1 rounding page = 1280)
+        # with one spare page left, but not enough for the 1024-token waiting req.
+        obj = _real_adder(model, available_kv=1536)
+        chunked = _real_req(100_000, prefix=500_000, rid="cold")
+        waiting = _real_req(1024, prefix=200_000, rid="w1")
+        obj.chunked_req_limit = 1024
+        assert obj.add_chunked_req(chunked) is chunked
+        assert obj.budget_state() == AddReqResult.CONTINUE
+        rem_after_chunk = obj.rem_chunk_tokens
+
+        res = obj.add_one_req(waiting, has_chunked_req=True, truncation_align_size=None)
+        assert res == AddReqResult.NO_TOKEN
+        assert obj.can_run_list == [chunked]
+        assert obj.step_tokens == 1024
+        assert obj.rem_chunk_tokens == rem_after_chunk
+        assert obj._shared_waiting_admitted == 0
+
+
+def test_chunk_sharing_does_not_split_finishing_chunked_tail():
+    """A continuing chunk whose tail already fits within unshared_budget and
+    chunked_req_limit must finish in one pass rather than splitting."""
+    model = _muse_cost()
+    with published_topology(pp_size=8, prefill_chunk_share_min_tokens=1024):
+        obj = _real_adder(model)
+        chunked = _real_req(1800, prefix=500_000, rid="tail")
+        obj.chunked_req_limit = 7680
+        assert obj.add_chunked_req(chunked) is None
+        assert chunked.extend_len == 1800
+        assert not obj._chunked_req_shared
+
+
+def test_chunk_sharing_with_mixed_decode_rows_prices_unshared_step():
+    """Mixed decode rows already accounted on the adder are included in the
+    unshared step duration transferred to waiting sharers."""
+    model = _muse_cost()
+    decode_req = _real_req(0, prefix=300_000, rid="dec")
+    decode_req.output_ids = [0]
+    running = NS(reqs=[decode_req] * 4)
+    with published_topology(pp_size=8, prefill_chunk_share_min_tokens=1024):
+        obj = _real_adder(
+            model,
+            running_batch=running,
+            num_mixed_decode_tokens=4,
+        )
+        chunked = _real_req(100_000, prefix=500_000, rid="cold")
+        obj.chunked_req_limit = 1024
+        # 4 mixed decode rows leave 2044 tokens inside the 2048-token granule,
+        # which page-aligns down to 1792 tokens for the unshared chunk.
+        expected_unshared_ms = obj._step_ms_with(1792, 500_000)
+        decode_free_ms = model.batch_step_ms([500_000], [1792])
+        assert obj.add_chunked_req(chunked) is chunked
+        assert chunked.extend_len == 1024
+        assert math.isclose(obj.cost.target_ms, expected_unshared_ms)
+        assert obj.cost.target_ms > decode_free_ms
+
+
+def test_wave_step_target_lifts_budget_and_unlocks_step_limit_for_heavy_inflight():
+    """A heavy extend microbatch in flight raises the next step's target to
+    _WAVE_TARGET_DECAY * inflight_ms, unlocks step_limit to the top bucket,
+    leaves extension.chunk_cost immutable, and prunes stale cached_prefix."""
+    extension = TpuSchedulerExtension()
+    base = _muse_cost()
+    extension.chunk_cost = base
+    extension.chunk_spread = 2.0
+    extension.chunked_prefill_size = 8192
+    extension.cached_prefix = {"stale": 4096, "live": 8192}
+
+    heavy = _extend_batch([650_000], [2048])
+    heavy_ms = base.batch_step_ms([650_000], [2048])
+    assert heavy_ms > base.target_ms / pp_chunk_scheduler._WAVE_TARGET_DECAY
+
+    waiting = [req(10_000, rid="live")]
+    adder_cls, kwargs = extension.prefill_adder_options(
+        PrefillAdder,
+        waiting_queue=waiting,
+        chunked_req=None,
+        mbs=[heavy] + [None] * 8,
+        last_mbs=[None] * 9,
+        tree_cache=Cache(),
+    )
+    assert adder_cls is TpuPipelinePrefillAdder
+    assert kwargs["step_limit"] == 8192
+    assert math.isclose(
+        kwargs["cost"].target_ms, pp_chunk_scheduler._WAVE_TARGET_DECAY * heavy_ms
+    )
+    assert extension.chunk_cost is base
+    assert extension.cached_prefix == {"live": 8192}
+
+
+@pytest.mark.parametrize(
+    "mbs, last_mbs, decay",
+    [
+        # Post-processed slot (batch is done).
+        (
+            [_extend_batch([650_000], [2048])],
+            None,
+            pp_chunk_scheduler._WAVE_TARGET_DECAY,
+        ),
+        # Decode batch carrying stale extend lengths.
+        (
+            [_extend_batch([650_000], [2048], mode=ForwardMode.DECODE)],
+            [None],
+            pp_chunk_scheduler._WAVE_TARGET_DECAY,
+        ),
+        # Target-verify batch.
+        (
+            [_extend_batch([650_000], [2048], mode=ForwardMode.TARGET_VERIFY)],
+            [None],
+            pp_chunk_scheduler._WAVE_TARGET_DECAY,
+        ),
+        # Stub batch without prefix_lens/extend_lens.
+        ([batch(8192)], [None], pp_chunk_scheduler._WAVE_TARGET_DECAY),
+        # Explicit decay=0 disables wave matching.
+        ([_extend_batch([650_000], [2048])], [None], 0.0),
+    ],
+)
+def test_wave_step_target_ignores_done_decode_verify_and_stub_batches(
+    mbs, last_mbs, decay
+):
+    base = _muse_cost()
+    done = mbs if last_mbs is None else last_mbs
+    assert (
+        pp_chunk_scheduler.wave_step_target_ms(
+            cost=base, mbs=mbs, last_mbs=done, decay=decay
+        )
+        == base.target_ms
+    )
+
+
+@pytest.mark.parametrize(
+    "floor_counts_step, overload_ceiling_ms",
+    [
+        # Strict target (explicit SGLANG_TPU_PP_CHUNK_TARGET_MS): zero floor
+        # overshoot, so 0.90 decay converges to base_target even under overload.
+        (True, 150.0),
+        # Default quarter-step floor mode: decays monotonically off the ~700ms
+        # spike to a bounded equilibrium (never latching at the spike), then
+        # drops straight to base_target once demand subsides.
+        (False, 370.0),
+    ],
+)
+def test_wave_step_target_decays_after_spike_without_latching(
+    floor_counts_step, overload_ceiling_ms
+):
+    """With pp_async_batch_depth=1 (pp_loop_size=9), a transient heavy spike
+    decays monotonically cycle-over-cycle instead of latching across waves."""
+    raw = _muse_cost()
+    base = StepCostModel(
+        raw.buckets,
+        raw.linear_ms,
+        raw.attn_ms_per_token_pair,
+        raw.target_ms,
+        raw.granularity,
+        raw.schedule,
+        floor_counts_step,
+    )
+    loop_size = 9  # pp_size=8 + pp_async_batch_depth=1
+    spike = _extend_batch([500_000], [7168])
+    spike_ms = base.batch_step_ms([500_000], [7168])
+    mbs = [None] * loop_size
+    last_mbs = [None] * loop_size
+    mbs[0] = spike
+
+    def run_step(step_idx: int, max_reqs: int) -> float:
+        mb_id = step_idx % loop_size
+        next_mb_id = (mb_id + 1) % loop_size
+        target_ms = pp_chunk_scheduler.wave_step_target_ms(
+            cost=base, mbs=mbs, last_mbs=last_mbs
+        )
+        step_cost = StepCostModel(
+            base.buckets,
+            base.linear_ms,
+            base.attn_ms_per_token_pair,
+            target_ms,
+            base.granularity,
+            base.schedule,
+            base.floor_counts_step,
+        )
+        step_tokens = 0
+        step_pairs = 0.0
+        step_squares = 0.0
+        plens, elens = [], []
+        while len(elens) < max_reqs:
+            cap = step_cost.chunk(
+                300_000, 800, step_tokens, step_pairs, step_squares, 8192
+            )
+            if cap < 800:
+                break
+            plens.append(300_000)
+            elens.append(800)
+            step_tokens += 800
+            step_pairs += 300_000 * 800
+            step_squares += 800 * 800
+        mbs[mb_id] = _extend_batch(plens, elens)
+        if mbs[next_mb_id] is not None:
+            last_mbs[next_mb_id] = mbs[next_mb_id]
+        return base.batch_step_ms(plens, elens)
+
+    cycle_peaks = []
+    # Run 14 full pipeline cycles under heavy overload (12 short reqs/step).
+    for step in range(1, 1 + 14 * loop_size):
+        step_ms = run_step(step, max_reqs=12)
+        if step % loop_size == 0:
+            cycle_peaks.append(step_ms)
+
+    assert spike_ms > 600.0
+    assert cycle_peaks[0] < spike_ms
+    assert cycle_peaks[0] > cycle_peaks[-1]
+    assert all(a >= b for a, b in zip(cycle_peaks, cycle_peaks[1:]))
+    assert cycle_peaks[-1] < overload_ceiling_ms
+
+    # Once waiting demand subsides (1 short req/step for one pipeline cycle),
+    # wave_step_target_ms immediately returns to base.target_ms.
+    for step in range(1 + 14 * loop_size, 1 + 15 * loop_size):
+        run_step(step, max_reqs=1)
+    assert (
+        pp_chunk_scheduler.wave_step_target_ms(cost=base, mbs=mbs, last_mbs=last_mbs)
+        == base.target_ms
+    )
+
+
+@pytest.mark.parametrize("pp_rank", list(range(8)))
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_wave_target_and_chunk_sharing_are_identical_across_pp_and_tp_ranks(
+    pp_rank, tp_rank
+):
+    """Every (pp_rank, tp_rank) given identical ring and queue inputs computes
+    the exact same wave target, step limit, and admitted token counts."""
+    base = _muse_cost()
+
+    def run_on_rank(pr, tr):
+        with published_topology(
+            pp_size=8,
+            tp_size=2,
+            prefill_chunk_share_min_tokens=1024,
+            ranks={"world_rank": pr * 2 + tr},
+        ):
+            with get_parallel().override(
+                pp_size=8,
+                pp_rank=pr,
+                tp_size=2,
+                tp_rank=tr,
+                attn_tp_size=2,
+                attn_tp_rank=tr,
+                moe_tp_size=2,
+                moe_tp_rank=tr,
+            ):
+                ext = TpuSchedulerExtension()
+                ext.chunk_cost = base
+                ext.chunk_spread = 2.0
+                ext.chunked_prefill_size = 8192
+                heavy = _extend_batch([650_000], [2048])
+                done_old = _extend_batch([500_000], [4096])
+                mbs = [done_old, heavy] + [None] * 7
+                last_mbs = [done_old] + [None] * 8
+                chunked = _real_req(100_000, prefix=500_000, rid="cold")
+                waiting = [
+                    _real_req(1000, prefix=200_000, rid=f"s{i}") for i in range(4)
+                ]
+                _, kwargs = ext.prefill_adder_options(
+                    PrefillAdder,
+                    waiting_queue=waiting,
+                    chunked_req=chunked,
+                    mbs=mbs,
+                    last_mbs=last_mbs,
+                    tree_cache=Cache(),
+                )
+                obj = _real_adder(kwargs["cost"], step_limit=kwargs["step_limit"])
+                obj.chunked_req_limit = 1024
+                obj.add_chunked_req(chunked)
+                for w in waiting:
+                    if (
+                        obj.add_one_req(
+                            w, has_chunked_req=True, truncation_align_size=None
+                        )
+                        != AddReqResult.CONTINUE
+                    ):
+                        break
+                return (
+                    kwargs["cost"].target_ms,
+                    kwargs["step_limit"],
+                    [r.extend_len for r in obj.can_run_list],
+                )
+
+    expected = run_on_rank(0, 0)
+    assert run_on_rank(pp_rank, tp_rank) == expected
 
 
 if __name__ == "__main__":
