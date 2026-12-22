@@ -13,7 +13,9 @@ size_tpu_dsa_kv_pool
        TpuSplitMLATokenToKVPool, recount the cell size from the pool's own
        bytes_per_token for the layers this runner allocates, plus the EAGLE /
        MTP draft's layers the target reserves for on the stage that hosts the
-       draft (the last PP stage; every stage when pp_size == 1).
+       draft (the last PP stage; every stage when pp_size == 1), plus a DFLASH /
+       DSPARK draft's KV per target token, charged as the configurator charges it
+       (its draft pool holds one slot per target token).
   Upstream PR or issue: sgl-project/sglang-torchtpu#1072.
   Remove when: the configurator asks the platform pool for its bytes per token.
 """
@@ -89,6 +91,29 @@ def _hosts_draft(kvc) -> bool:
     return kvc.pp_size <= 1 or kvc.pp_group.is_last_rank
 
 
+def _with_dflash_draft(configurator, kvc, cell_size: int) -> int:
+    """cell_size plus the DFLASH / DSPARK draft's KV bytes per target token, the
+    same charge DefaultPoolConfigurator adds (none where no draft is built, or for
+    a draft KV ring, which is charged as a fixed pool)."""
+    from sglang.srt.model_executor.pool_configurator import (
+        _charges_dflash_draft_kv_per_token,
+        _dflash_draft_cell_size,
+    )
+    from sglang.srt.speculative.dflash_utils import (
+        scale_kv_cell_size_per_token_for_dflash,
+    )
+
+    draft_layers = kvc.spec_aux_config.dflash_draft_num_layers
+    if not draft_layers or not _charges_dflash_draft_kv_per_token(kvc):
+        return cell_size
+    return scale_kv_cell_size_per_token_for_dflash(
+        target_cell_size_per_token=cell_size,
+        target_num_layers=len(_attention_layer_ids(kvc)),
+        draft_num_layers=int(draft_layers) * kvc.dflash_draft_loc_space_scale,
+        draft_cell_size_per_token=_dflash_draft_cell_size(configurator, kvc) or None,
+    )
+
+
 def size_tpu_dsa_kv_pool(result: None, configurator, kvc, *args, **kwargs) -> None:
     from sglang.srt.configs.model_config import is_deepseek_dsa
     from sglang.srt.mem_cache.kv_cache_configurator import draft_loc_space_scale
@@ -130,5 +155,5 @@ def size_tpu_dsa_kv_pool(result: None, configurator, kvc, *args, **kwargs) -> No
             all_index_layers=True,
             index_dcp=1 if draft_scale > 1 else None,
         )
-    configurator._cell_size = cell_size
+    configurator._cell_size = _with_dflash_draft(configurator, kvc, cell_size)
     return result
