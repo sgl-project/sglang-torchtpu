@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Kimi-K3 vision tower on TPU: host-staged inputs, compiled per patch bucket.
 
-attach_k3_vision_runner, bind_k3_vision_runner, encode_with_k3_vision_runner,
+attach_k3_vision_runner, configure_k3_vl_model, encode_with_k3_vision_runner,
 pass_through_projected_features, stage_k3_image_features_to_host
   Why: Kimi-K3's tower runs eagerly on TPU, so every new image grid compiled
        the patch embedding, position-embedding interpolation, RoPE lookup,
@@ -12,8 +12,9 @@ pass_through_projected_features, stage_k3_image_features_to_host
   How: AFTER kimi_k3_vl.MoonViT3dEncoder.__init__ attaches the runner as the
        encoder's graph_runners, where KimiK3VisionTpuCompilePolicy (declared in
        core_compile_annotations) finds and compiles it. AFTER
-       KimiK3ForConditionalGeneration.__init__ binds it the tower and the
-       projector. AROUND KimiK3VisionTower._forward_eager stages each image on
+       KimiK3ForConditionalGeneration.__init__ sets the embedding and parallelism
+       flags and binds the tower and projector if a runner is present.
+       AROUND KimiK3VisionTower._forward_eager stages each image on
        the host and runs tower + projector on the runner -- compiled per padded
        bucket under --enable-torch-compile, the same math eagerly otherwise --
        and AROUND KimiK3MultiModalProjector.forward passes those already
@@ -45,7 +46,7 @@ def attach_k3_vision_runner(result: None, encoder: Any, *args, **kwargs) -> None
     encoder.graph_runners = KimiK3VitTpuCompileRunner(encoder)
 
 
-def bind_k3_vision_runner(result: None, model: Any, *args, **kwargs) -> None:
+def configure_k3_vl_model(result: None, model: Any, *args, **kwargs) -> None:
     """AFTER KimiK3ForConditionalGeneration.__init__: configure TPU VL flags and
     bind the runner to the tower's patch embedding and the wrapper's projector."""
     # Decode / verify and text-only prefill embed inside the compiled decoder

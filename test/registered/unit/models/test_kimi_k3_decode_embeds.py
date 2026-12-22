@@ -21,7 +21,7 @@ from sglang_tpu.compilation.decoder_compile_policy import (
 from sglang_tpu.hooks.compile_boundaries import hook_specs as compile_boundary_hooks
 =======
 from sglang_tpu.hooks.kimi_k3_vision import (
-    bind_k3_vision_runner,
+    configure_k3_vl_model,
     stage_k3_image_features_to_host,
 )
 >>>>>>> c905dd7adce ([Refactor] [TPU] models/kimi_k3: Move VL TPU flags and feature staging to hooks)
@@ -156,7 +156,7 @@ class TestKimiK3CompileAnnotation(CustomTestCase):
             model = KimiK3ForConditionalGeneration(config)
             if tpu:
                 _K3_INIT_HOOK(None, model, config)
-                bind_k3_vision_runner(None, model)
+                configure_k3_vl_model(None, model)
             return model
 
     def test_unsupported_tpu_compile_setups_fail_before_loading(self):
