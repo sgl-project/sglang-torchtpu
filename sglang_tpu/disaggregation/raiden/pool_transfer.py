@@ -1391,17 +1391,12 @@ class RaidenPoolTransfer:
                 f"Raiden pipeline room {room}: the decode's prefix of {prefix_len} "
                 f"tokens does not end on a page of {align_tokens}"
             )
-        if (
-            self.early_parts
-            or self.stage_parts
-            or self.early_close
-            or self.stripe is not None
-        ):
+        if self.early_parts or self.stage_parts or self.stripe is not None:
             raise ValueError(
                 "A decode prefix (decode radix cache) moves in a pipeline-parallel "
                 "prefill's closing transfer only; unset "
-                "SGLANG_RAIDEN_PIPELINE_EARLY_PARTS, SGLANG_RAIDEN_PIPELINE_STAGE_PARTS "
-                "and SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE"
+                "SGLANG_RAIDEN_PIPELINE_EARLY_PARTS and "
+                "SGLANG_RAIDEN_PIPELINE_STAGE_PARTS"
             )
         return prefix_len // page_tokens
 
@@ -1409,15 +1404,18 @@ class RaidenPoolTransfer:
         """Make the room's closing transfer, and the parts a long one is cut
         into, from the pages after the decode's prefix. Hold the manager's
         state lock."""
+        all_full = [int(b) for b in full]
         skip = self._prefix_pages(room)
-        if skip > len(full) or (skip == len(full) > 0 and self.moves_state):
+        if skip > len(all_full) or (skip == len(all_full) > 0 and self.moves_state):
             raise ValueError(
                 f"Raiden pipeline room {room}: the decode's prefix of {skip} pages "
-                f"covers the request's {len(full)}"
+                f"covers the request's {len(all_full)}"
             )
-        full = full[skip:]
-        self._cap_closing(room, full)
-        self.sent[room] = self._closing_entry(room, full, side, aux)
+        remaining = all_full[skip:]
+        self._cap_closing(room, remaining)
+        self.sent[room] = self._closing_entry(
+            room, remaining, [int(b) for b in side], aux, skip=skip, all_full=all_full
+        )
 
     def _close_again(self, room) -> None:
         """Close the room again once its first consumer names a prefix: a
@@ -1428,12 +1426,13 @@ class RaidenPoolTransfer:
         if item is None:
             return
         self.early.pop(room, None)
-        self._close(
-            room,
-            list(self.manager._prefill.send_blocks.get(room, [])),
-            item["side"],
-            item["aux"],
-        )
+        # Prefer the full un-skipped page list captured by _close() (which is
+        # populated even when close_early() ran before send_blocks was filled
+        # at finalize), falling back to send_blocks otherwise.
+        full = item.get("all_full")
+        if full is None:
+            full = list(self.manager._prefill.send_blocks.get(room, []))
+        self._close(room, full, item["side"], item["aux"])
 
     def _dst_attn_tp(self, room) -> int:
         widths = {int(meta["attn_tp_size"]) for meta in self.replies[room].values()}
@@ -1882,7 +1881,16 @@ class RaidenPoolTransfer:
 
     # ----- producer: closing transfer --------------------------------------
 
-    def _closing_entry(self, room, full: list[int], side: list[int], aux: bytes):
+    def _closing_entry(
+        self,
+        room,
+        full: list[int],
+        side: list[int],
+        aux: bytes,
+        *,
+        skip: int = 0,
+        all_full: list[int] | None = None,
+    ):
         """The room's closing transfer: the pages its early parts left, the
         second engine's blocks (``side``) and the first-token metadata. Hold
         the manager's state lock."""
@@ -1897,6 +1905,8 @@ class RaidenPoolTransfer:
         return dict(
             full=full[start:],
             start=start,
+            skip=skip,
+            all_full=all_full,
             parts=len(state["parts"]) if state else 0,
             side=side,
             aux=aux,
@@ -1910,18 +1920,29 @@ class RaidenPoolTransfer:
     ) -> None:
         """SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE: register and announce this
         stage's share of the closing transfer before its result point. Its
-        pages may still be written: tpu-sync reads registered pages only when
-        the decode coordinates the transfer (request_block_registry.cc), which
-        it does once every stage has announced."""
+        pages may still be written: the transfer runtime reads registered pages
+        only when the decode coordinates the transfer, which it does once every
+        stage has announced."""
         self._validate_room(room)
         mgr = self.manager
+        mismatch = None
         with self.lock:
             with mgr._state_lock:
                 if room in mgr._aborted or room in self.sent or room in self.failed:
                     return
-                self.sent[room] = self._closing_entry(
-                    room, [int(b) for b in full], [int(b) for b in side], aux
-                )
+                try:
+                    self._close(room, full, side, aux)
+                except ValueError as error:
+                    mismatch = str(error)
+                    self._abort_room(room, mismatch)
+            if mismatch is not None:
+                for endpoint in self.replies.get(room, {}):
+                    mgr._reply_room_failed(
+                        room=room, endpoint=endpoint, reason=mismatch
+                    )
+                return
+            for part in self.early.get(room, {}).get("parts", []):
+                self._reply_part(room, part)
             self._reply(room)
 
     def finalize_send(self, room: int, aux_index: int | None) -> bool:
@@ -1952,15 +1973,30 @@ class RaidenPoolTransfer:
                     entry["fence"] = None
                     entry["aux"] = aux
                 elif room in self.sent:
-                    # Closed early: check its pages, and give a last-stage share
-                    # sent without first-token metadata the result point's.
+                    # Closed early: check its pages (after any decode radix
+                    # prefix ``skip`` and early/capped parts ``start``), and
+                    # give a last-stage share sent without first-token metadata
+                    # the result point's.
                     item = self.sent[room]
-                    if item["full"] != full[item["start"] :] or item["side"] != side:
+                    skip = item.get("skip", 0)
+                    expected_tail = full[skip + item["start"] :]
+                    all_full = item.get("all_full")
+                    part_mismatch = (
+                        all_full is not None
+                        and item["start"] > 0
+                        and all_full[skip : skip + item["start"]]
+                        != full[skip : skip + item["start"]]
+                    )
+                    if (
+                        item["full"] != expected_tail
+                        or part_mismatch
+                        or item["side"] != side
+                    ):
                         mismatch = (
                             f"the pages registered before the result point "
                             f"({len(item['full'])} full, {len(item['side'])} window) "
                             f"differ from the result point's "
-                            f"({len(full) - item['start']}, {len(side)})"
+                            f"({len(expected_tail)}, {len(side)})"
                         )
                         self._abort_room(room, mismatch)
                     elif not item["aux"] and aux and mgr.pp_rank == mgr.pp_size - 1:
@@ -2170,7 +2206,14 @@ class RaidenPoolTransfer:
                 ],
             )
 
-    def on_message(self, msg):
+    def on_message(self, msg) -> bool:
+        """Process one pipeline control frame.
+
+        Returns True on Decode when a ``PIPELINE_READY`` frame completes the
+        required source set for a closing transfer, early part, or stage group
+        so the listener thread can trigger ``maybe_start_pull(room)``
+        immediately without waiting for the next scheduler poll tick.
+        """
         mgr = self.manager
         room = int(msg[1])
         if msg[0] in (MessageTag.PIPELINE_RELEASE, MessageTag.PIPELINE_REQ):
@@ -2198,14 +2241,14 @@ class RaidenPoolTransfer:
                 mgr._reply_room_failed(
                     room=room, endpoint=msg[2].decode(), reason=failed_reason
                 )
-            return
+            return False
         with self.lock, mgr._state_lock:
             if room in mgr._aborted:
-                return
+                return False
             mgr._require_frames(msg, MessageTag.PIPELINE_READY, 4)
             request = self.receives.get(room)
             if request is None:
-                return
+                return False
             meta = json.loads(msg[2])
             rank = int(meta["rank"])
             if rank not in request.ranks:
@@ -2221,7 +2264,7 @@ class RaidenPoolTransfer:
                 # A stage-groups room's first-token metadata, from the last stage.
                 self._write_aux(request, msg[3])
                 request.aux_ranks.add(rank)
-                return
+                return False
             if mgr.pp_size > 1 and set(meta["pool_tags"]) != set(self._pool_tags()):
                 raise ValueError(
                     "Matching pipelines must own the same layers per stage, "
@@ -2231,17 +2274,24 @@ class RaidenPoolTransfer:
                 pool_side_engine.check_agreement(self, meta)
             if meta.get("stage"):
                 request.stage[rank] = meta
+                group_ranks_list = meta.get("group_ranks")
+                return bool(
+                    group_ranks_list
+                    and all(int(r) in request.stage for r in group_ranks_list)
+                )
             elif meta.get("part") is not None:
                 part = request.parts.setdefault(
                     int(meta["part"]), _new_transfer_state()
                 )
                 part["sources"][rank] = meta
+                return set(part["sources"]) == request.ranks
             else:
                 request.sources[rank] = meta
                 # A DP/TP decode hears every worker; of a pipeline's, only the
                 # last one holds the sampled token and the draft hidden states.
                 if mgr.pp_size > 1 or rank == workers - 1:
                     self._write_aux(request, msg[3])
+                return set(request.sources) == request.ranks
 
     def _write_aux(self, request, blob: bytes) -> None:
         mgr = self.manager
@@ -2329,10 +2379,36 @@ class RaidenPoolTransfer:
             self._reply_stage(room)
         self._reply(room)
 
+    def _room_already_failed_locked(self, room: int) -> bool:
+        """Whether ``room`` is aborted, natively failed, or already marked
+        ``KVPoll.Failed`` (for example by peer heartbeat before
+        ``receiver.poll()`` ran ``_conclude_failed()``).
+
+        Hold ``self.lock`` and ``self.manager._state_lock`` (strict lock order:
+        ``pipeline.lock -> _state_lock -> _status_lock``).
+        """
+        mgr = self.manager
+        if room in mgr._aborted or room in self.failed:
+            return True
+        is_failed_locked = getattr(mgr, "_is_failed_locked", None)
+        if callable(is_failed_locked):
+            if is_failed_locked(room):
+                return True
+        elif str(room) in getattr(mgr, "_failed", ()):
+            return True
+        check_status = getattr(mgr, "check_status", None)
+        if callable(check_status) and check_status(room) == KVPoll.Failed:
+            return True
+        return False
+
     def maybe_start_pull(self, room):
         mgr = self.manager
         with self.lock, mgr._state_lock:
-            if room in mgr._aborted:
+            # Guard against the listener thread starting a pull (and resetting
+            # status back to KVPoll.Transferring) after heartbeat or native
+            # failure marked the room Failed before receiver.poll() ran
+            # _conclude_failed() to insert ``room`` into ``mgr._aborted``.
+            if self._room_already_failed_locked(room):
                 return False
             request = self.receives.get(room)
             if request is None:

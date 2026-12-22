@@ -116,6 +116,31 @@ from sglang_tpu.unified_kv_pool import TpuUnifiedSWAKVPool
 if TYPE_CHECKING:
     from tpu_sync.api.torch.kv_cache_manager import SettledTransfer
 
+# Thread-local set of RaidenKVManager ids already drained in the current
+# batched poll pass (poll_and_all_reduce / publish_pending_metadata). None
+# outside a batch so standalone poll() calls always drain fresh.
+_BATCH_DRAIN_TLS = threading.local()
+
+
+@contextlib.contextmanager
+def batch_drain_scope():
+    """Coalesce ``RaidenKVManager._drain_engine()`` calls within one poll pass.
+
+    Inside an active scope on the current thread, the first ``_drain_engine()``
+    for each ``RaidenKVManager`` drains the native engine(s) once; subsequent
+    calls on the same manager in the same pass reuse those completion sets
+    without repeating ``_drain_lock`` or native ``poll_stats`` calls.
+    """
+    if getattr(_BATCH_DRAIN_TLS, "drained_managers", None) is not None:
+        yield
+        return
+    _BATCH_DRAIN_TLS.drained_managers = set()
+    try:
+        yield
+    finally:
+        _BATCH_DRAIN_TLS.drained_managers = None
+
+
 # Re-exported so that "from …raiden.conn import X" keeps resolving for the
 # callers and tests that predate the split into common/sender/receiver.
 __all__ = [
@@ -127,6 +152,7 @@ __all__ = [
     "RaidenKVReceiver",
     "RaidenKVSender",
     "_tcp_endpoint",
+    "batch_drain_scope",
     "get_raiden_kv_caches",
     "logger",
 ]
@@ -1022,12 +1048,25 @@ class RaidenKVManager(
 
         The scheduler's poll and the listener's stall sweep both drain here;
         the lock keeps two callers from interleaving one engine's poll with
-        the bookkeeping of another. Host reads of the DRAM offload channel
-        drain only here, on the scheduler: HiCache's wrapper owns their
-        native reports, and the listener sweep must not poll it.
+        the bookkeeping of another. Inside ``batch_drain_scope()``, each
+        manager drains once per poll pass instead of once per room.
+
+        Host reads of the DRAM offload channel drain here only when an
+        in-flight host read exists (avoiding redundant per-room lock/poll
+        overhead in steady state while still letting aborted rooms clear
+        ``room_has_active_io``).
         """
-        if self.dram_offload_channel is not None:
-            self.dram_offload_channel.drain_host_reads()
+        drained = getattr(_BATCH_DRAIN_TLS, "drained_managers", None)
+        if drained is not None:
+            mgr_id = id(self)
+            if mgr_id in drained:
+                return
+            drained.add(mgr_id)
+        channel = self.dram_offload_channel
+        if channel is not None:
+            has_pending = getattr(channel, "has_pending_host_reads", None)
+            if not callable(has_pending) or has_pending():
+                channel.drain_host_reads()
         self._last_scheduler_drain = time.monotonic()
         with self._drain_lock:
             self._drain_engine_serialized()
@@ -1583,7 +1622,14 @@ class RaidenKVManager(
                     self._pipeline_messages.append(msg)
                     return
                 pipeline = self._pipeline
-            pipeline.on_message(msg)
+            ready_to_pull = pipeline.on_message(msg)
+            if ready_to_pull and self.disaggregation_mode == DisaggregationMode.DECODE:
+                # Trigger the Raiden pull directly on the listener thread as
+                # soon as the final stage's PIPELINE_READY lands instead of
+                # waiting for the next scheduler poll pass. Lock order inside
+                # maybe_start_pull (pipeline.lock -> _state_lock ->
+                # _status_lock) matches receiver.poll() on the scheduler thread.
+                pipeline.maybe_start_pull(room)
             if (
                 msg[0] == MessageTag.PIPELINE_REQ
                 and self.pp_size > 1
