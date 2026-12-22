@@ -27,9 +27,7 @@ import triton.language as tl
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.models.utils import bind_or_assign
-from sglang.srt.utils import is_cuda, is_hip, is_npu, is_tpu
-
-_is_tpu = is_tpu()
+from sglang.srt.utils import is_cuda, is_hip, is_npu
 
 _BLOCK_H: int = 1024  # H = 7168 = 7 x 1024
 _SCORE_MAX_BLOCK_H: int = 8192  # one _score_kernel block spans H up to this
@@ -290,10 +288,8 @@ def _mix_fused(
     T, H = prefix_sum.shape
     if T == 0:
         return prefix_sum
-    if _is_tpu:
-        return aggregate_stream_torch(prefix_sum, bank, nvb, score_proj, score_norm)
-    cw = get_cw(score_proj, score_norm)
     if is_npu():
+        cw = get_cw(score_proj, score_norm)
         from sgl_kernel_npu.kimi_k3.attn_residual import mix_fused
 
         return mix_fused(
@@ -303,6 +299,9 @@ def _mix_fused(
             cw,
             score_norm.variance_epsilon,
         )
+    if not (is_cuda() or is_hip()):
+        return aggregate_stream_torch(prefix_sum, bank, nvb, score_proj, score_norm)
+    cw = get_cw(score_proj, score_norm)
     n_h_blocks = H // _BLOCK_H
 
     # Step 1: score each row (2D grid, full row-parallelism)
