@@ -43,10 +43,10 @@ SWA_FULL_TOKENS_RATIO = float(os.environ.get("SWA_FULL_TOKENS_RATIO", "0.0625"))
 # Use hicache_ratio on PP8 prefill by default so every stage (5 vs 6 SWA layers
 # and stage 7's DRAFT_SWA) gets the exact same host token capacity. Optional
 # PREFILL_HICACHE_GB overrides it explicitly (e.g. for small-cache offload tests).
-PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "4.0"))
+PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "5.2"))
 _PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
-DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "84"))
+DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "96"))
 HICACHE_SWA_FRACTION = float(os.environ.get("HICACHE_SWA_FRACTION", "0.38"))
 PP_LAYER_PARTITION = os.environ.get("SGLANG_PP_LAYER_PARTITION", "7,8,8,8,8,8,8,7")
 
@@ -143,15 +143,17 @@ PREFILL_CONFIG["server_args"].update(
 PREFILL_CONFIG["runtime_env"].update(
     **_COMMON_ENVS,
     SGLANG_TPU_MUSE_PP_PREFILL="1",
-    # Disable dynamic step-budget admission under chunk sharing: at long
-    # prefixes (e.g. 400k+), StepCostModel's default ~107ms target leaves
-    # negative spare after a 1024-token continuation chunk, rejecting every
-    # waiting request while PrefillChunkSharer still caps the chunk to 1024
-    # tokens. With static chunking, PrefillChunkSharer packs waiting short
-    # requests beside the continuing chunk up to CHUNK (8192) tokens.
-    SGLANG_TPU_PP_DYNAMIC_CHUNKS=os.environ.get(
-        "SGLANG_TPU_PP_DYNAMIC_CHUNKS", "0"
+    # Wave-balanced dynamic chunking cooperates with PrefillChunkSharer to keep
+    # PP8 stages balanced without stalling long-prefix continuations.
+    SGLANG_TPU_PP_DYNAMIC_CHUNKS=os.environ.get("SGLANG_TPU_PP_DYNAMIC_CHUNKS", "1"),
+    SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE=os.environ.get(
+        "RAIDEN_PIPELINE_EARLY_CLOSE", "1"
     ),
+    SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK=os.environ.get(
+        "HICACHE_LOOKAHEAD_LOAD_BACK", "1"
+    ),
+    SGLANG_TPU_PP_RPA_GLOBAL_BKV=os.environ.get("PP_RPA_GLOBAL_BKV", "1024"),
+    SGLANG_TPU_PP_RPA_STREAMS_FUSED=os.environ.get("PP_RPA_STREAMS_FUSED", "0"),
     SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE=os.environ.get(
         "CHUNK_INSERT_STRIDE", "16384"
     ),
@@ -192,13 +194,19 @@ DECODE_CONFIG["server_args"].update(
     tpu_compile_bs=_DECODE_BS,
     mem_fraction_static=float(os.environ.get("DECODE_MEM_FRACTION", "0.90")),
     scheduler_recv_interval=int(os.environ.get("DECODE_RECV_INTERVAL", "4")),
+    disaggregation_decode_polling_interval=int(
+        os.environ.get("DECODE_POLLING_INTERVAL", "4")
+    ),
 )
 DECODE_CONFIG["runtime_env"].update(
     **_COMMON_ENVS,
     SGLANG_RAIDEN_PIPELINE_TRANSFER="1",
     SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE="8",
     SGLANG_RAIDEN_PIPELINE_COORD_WORKERS=os.environ.get(
-        "RAIDEN_PIPELINE_COORD_WORKERS", "4"
+        "RAIDEN_PIPELINE_COORD_WORKERS", "16"
+    ),
+    SGLANG_DISAGGREGATION_POLL_CHECK_COUNT=os.environ.get(
+        "DISAGGREGATION_POLL_CHECK_COUNT", "0"
     ),
     SGLANG_INIT_NEW_TOKEN_RATIO="1.0",
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR="1.0",
