@@ -69,6 +69,9 @@ from sglang.srt.mem_cache.unified_cache.tree_core_registry import (
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode, HiCacheDraftPlan
+from sglang_tpu.disaggregation.decode_dram_offload.startup_validation import (
+    supports_host_speculation,
+)
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.tpu_dma_hicache import (
     is_tpu_dma_hicache_backend,
@@ -227,7 +230,15 @@ def _validate_full_only_host_cache_config(
         # model. Refuse the combination until sidecars travel with the pages.
         (
             hicache_draft_plan is None
-            or not tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get(),
+            or not tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
+            or (
+                hicache_draft_plan.mode == HiCacheDraftMode.NONE
+                and supports_host_speculation(
+                    get_disagg().disaggregation_transfer_backend,
+                    memory.hicache_io_backend,
+                    spec_algorithm.name,
+                )
+            ),
             "the KV offload to decode DRAM does not transfer HiCache draft "
             "sidecars yet; run the draft without a sidecar or unset "
             "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM",

@@ -31,7 +31,6 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     qwen3_5_gdn_prefill_projection_views,
 )
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
-from sglang.srt.compilation.support_torch_compile import support_torch_compile
 
 # Configs
 from sglang.srt.configs.model_config import (
@@ -99,6 +98,7 @@ from sglang.srt.layers.parameter import (
     PerTensorScaleParameter,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     bf16_gemm_dispatch,
@@ -250,7 +250,15 @@ def _layer_fusions(config: Qwen3_5TextConfig, is_nextn: bool):
 def _qwen3_5_is_moe(config: Qwen3_5TextConfig) -> bool:
     """Whether the model's layers run sparse MoE blocks rather than dense MLPs:
     every layer of either kind alike."""
+    if config.model_type == "qwen4_exp_text":
+        return config.num_experts is not None
     return config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+
+
+def _qwen3_5_is_dense(config: Qwen3_5TextConfig) -> bool:
+    if config.model_type == "qwen4_exp_text":
+        return config.num_experts is None
+    return config.model_type == "qwen3_5_text"
 
 
 def _qwen3_5_stage_facts(
@@ -302,7 +310,7 @@ if _is_npu:
 
 def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
     quant_method = getattr(linear, "quant_method", None)
-    return quant_method.__class__.__name__ == "Fp8LinearMethod" and (
+    return isinstance(quant_method, Fp8LinearMethod) and (
         getattr(quant_method, "block_quant", False)
         or getattr(quant_method, "use_mxfp8", False)
     )
@@ -1182,7 +1190,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
-        elif config.model_type == "qwen3_5_text":
+        elif _qwen3_5_is_dense(config):
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -1444,7 +1452,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             quant_config.init_kv_cache(self.attn, prefix, qkv_proj=self.qkv_proj)
 
         # Dense MLP for non-MoE variant
-        if config.model_type == "qwen3_5_text":
+        if _qwen3_5_is_dense(config):
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -1843,14 +1851,14 @@ class Qwen3_5ForCausalLM(nn.Module):
         elif module_name == "gate_up_proj":
             # MoE: shared expert uses shared_expert_intermediate_size
             # Dense: regular MLP uses intermediate_size
-            is_moe = config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+            is_moe = _qwen3_5_is_moe(config)
             if is_moe:
                 inter = config.shared_expert_intermediate_size
             else:
                 inter = config.intermediate_size
             return config.hidden_size, inter * 2
         elif module_name == "down_proj":
-            is_moe = config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+            is_moe = _qwen3_5_is_moe(config)
             if is_moe:
                 inter = config.shared_expert_intermediate_size
             else:
@@ -2488,29 +2496,6 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
             loaded_params.add(name)
 
         return loaded_params
-
-
-if current_platform.supports_torch_compile():
-    from sglang_tpu.compilation.decoder_compile_policy import (
-        Qwen3VLDecoderTpuCompilePolicy,
-    )
-
-    # Annotate the decoder boundary so TpuGraphRunner installs torch.compile on
-    # it. Both serving paths hold this same module -- Qwen3_5TextForCausalLM as
-    # `self.model`, the multimodal wrapper as `language_model_cls` -- so
-    # annotating here rather than at either wrapper is what makes both compile
-    # (Qwen3_5MoeForCausalLM inherits the attribute). Qwen3.5 does not use
-    # `Qwen3LLMModel`, the only decoder qwen3_vl annotates, so without this the
-    # decoder runs eager on both entries even with --enable-torch-compile -- the
-    # multimodal one still compiles its vision tower, the text-only one nothing.
-    #
-    # Qwen3VLDecoderTpuCompilePolicy subclasses the plain decoder policy and
-    # only diverges when the owner exposes the VL input_embeds path
-    # (`_uses_input_embeds`), so it is correct for both.
-    support_torch_compile(
-        Qwen3_5ForCausalLM,
-        policy=Qwen3VLDecoderTpuCompilePolicy,
-    )
 
 
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
@@ -3165,7 +3150,7 @@ def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
     if not _is_hip:
         return None
     text_config = getattr(hf_config, "text_config", hf_config)
-    if text_config.model_type not in _QWEN3_5_MOE_TEXT_MODEL_TYPES:
+    if not _qwen3_5_is_moe(text_config):
         return None
     if can_fuse_shared_expert(text_config, quant_config):
         return None

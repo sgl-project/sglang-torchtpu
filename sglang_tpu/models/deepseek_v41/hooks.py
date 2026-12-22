@@ -6,11 +6,12 @@ through to ``original``. They are appended after sglang_tpu/hooks/dsv4.py so
 that, on shared targets, they are the outer wrapper.
 
 build_tpu_dsv41_kv_pool, get_tpu_dsv41_bytes_per_swa_token,
-get_tpu_dsv41_bytes_per_full_token
+get_tpu_dsv41_bytes_per_full_token, get_tpu_dsv41_c2_state_fixed_bytes
   Why: KVCacheConfigurator._build_dsv4_kv_pool hardcodes DeepSeekV4TokenToKVPool
        and the V4 TPU hook rebinds it to DSV4TPUTokenToKVPool, which rejects
-       ratios 1/2; DSV4PoolConfigurator budgets FlashMLA bytes per token.
-  How: AROUND the three targets, bodies in
+       ratios 1/2; DSV4PoolConfigurator budgets FlashMLA bytes per token and
+       unpadded ratio-2 pair-state rows rather than tile-aligned TPU roots.
+  How: AROUND the four targets, bodies in
        sglang_tpu.models.deepseek_v41.memory_pool (owned by the pool module).
   Upstream PR or issue: not filed (V4.1 TPU bring-up, PR1).
   Remove when: KVCacheConfigurator and DSV4PoolConfigurator query
@@ -134,20 +135,25 @@ tpu_dsv41_hasher_forward
        is correct under attention DP.
 
 allow_tpu_dsv41_encoder_replay
-  Why: validate_deepseek_v41_features rejects --enable-encoder-swa-bounded-replay
-       on hardware other than CUDA and gfx950 with one inline check, so the TPU
-       request window and folded replay rows cannot be enabled. Every other check
-       (prefill graphs, CP, ROCm DP, PD, mixed chunk, LoRA, radix sessions) must
-       still apply.
-  How: AROUND the validator; for a V4.1 model on TPU with the flag it runs the
-       original with the module's get_platform reporting CUDA and not ROCm, the
-       only two platform facts the validator reads. Since the validator also
-       turns decoder SWA bounded replay on by default on CUDA, which the TPU
-       attention backend does not serve, an unset
-       --enable-decoder-swa-bounded-replay is declared off first.
-  Upstream PR or issue: not filed (V4.1 TPU bring-up, PR3).
-  Remove when: the validator asks current_platform whether it folds encoder
-       SWA replay.
+  Why: validate_deepseek_v41_features has two inline checks that reject
+       supported TPU V4.1 setups: (1) --enable-encoder-swa-bounded-replay is
+       restricted to CUDA and gfx950, and (2) DSpark P/D hard-codes the
+       transfer-backend allow-list to ("mooncake", "nixl", "mori"), rejecting
+       TPU's tpu-sync backend (and its deprecated raiden alias). Every other
+       check (prefill graphs, CP, DCP, ROCm DP, mixed chunk, LoRA, radix
+       sessions, and encoder replay on PD decode) must still apply.
+  How: AROUND the validator; for a V4.1 model on TPU: (1) when encoder SWA
+       replay is set, declares an unset --enable-decoder-swa-bounded-replay
+       off first (CUDA defaults it on, which DSV41TPUAttnBackend does not
+       serve) and patches the module's get_platform to report CUDA and not
+       ROCm; (2) for DSpark P/D using a tpu-sync transfer backend
+       (is_tpu_sync_transfer_backend), wraps validator.resolving_view with
+       _AsTransferBackend(..., "mooncake") so the transfer-backend allow-list
+       (the only read of disaggregation_transfer_backend in the validator)
+       passes while leaving all other checks intact.
+  Upstream PR or issue: not filed (V4.1 TPU bring-up, PR3 / PR #2760).
+  Remove when: the validator queries current_platform for encoder SWA replay
+       support and for supported DSpark P/D transfer backends.
 
 fold_tpu_dsv41_encoder_replay
   Why: encoder_swa_replay._fold_batch concatenates each hit's replay rows with
@@ -267,30 +273,69 @@ def get_tpu_dsv41_bytes_per_full_token(original, configurator) -> float:
     return _impl(original, configurator)
 
 
+class _AsTransferBackend:
+    """Proxy over a resolving ServerArgs view overriding disaggregation_transfer_backend."""
+
+    __slots__ = ("_cfg", "_backend")
+
+    def __init__(self, cfg, backend: str) -> None:
+        self._cfg = cfg
+        self._backend = backend
+
+    def __getattr__(self, name: str):
+        if name == "disaggregation_transfer_backend":
+            return self._backend
+        return getattr(self._cfg, name)
+
+
 def allow_tpu_dsv41_encoder_replay(original, server_args):
+    from contextlib import ExitStack
     from types import SimpleNamespace
     from unittest.mock import patch
 
     from sglang.srt.arg_groups import deepseek_v4_hook as validator
     from sglang.srt.arg_groups.overrides import declare_resolution
     from sglang.srt.runtime_context import get_platform
+    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
 
     cfg = validator.resolving_view(server_args)
     if (
         not get_platform().is_tpu
         or validator.model_config_of(server_args).hf_config.model_type != "deepseek_v41"
-        or not cfg.enable_encoder_swa_bounded_replay
     ):
         return original(server_args)
-    if cfg.enable_decoder_swa_bounded_replay is None:
-        # The validator's default for CUDA; DSV41TPUAttnBackend has no decoder replay.
-        declare_resolution(
-            server_args,
-            "tpu.allow_tpu_dsv41_encoder_replay",
-            enable_decoder_swa_bounded_replay=False,
+    encoder_replay = bool(getattr(cfg, "enable_encoder_swa_bounded_replay", False))
+    spec_algo = getattr(cfg, "speculative_algorithm", None)
+    dspark_raiden_pd = (
+        getattr(cfg, "disaggregation_mode", "null") != "null"
+        and spec_algo is not None
+        and str(spec_algo).upper() == "DSPARK"
+        and is_tpu_sync_transfer_backend(
+            getattr(cfg, "disaggregation_transfer_backend", None)
         )
-    cuda = SimpleNamespace(is_cuda=True, is_hip=False)
-    with patch.object(validator, "get_platform", lambda: cuda):
+    )
+    if not encoder_replay and not dspark_raiden_pd:
+        return original(server_args)
+    with ExitStack() as stack:
+        if encoder_replay:
+            if getattr(cfg, "enable_decoder_swa_bounded_replay", None) is None:
+                # The validator's default for CUDA; DSV41TPUAttnBackend has no decoder replay.
+                declare_resolution(
+                    server_args,
+                    "tpu.allow_tpu_dsv41_encoder_replay",
+                    enable_decoder_swa_bounded_replay=False,
+                )
+            cuda = SimpleNamespace(is_cuda=True, is_hip=False)
+            stack.enter_context(patch.object(validator, "get_platform", lambda: cuda))
+        if dspark_raiden_pd:
+            orig_resolving_view = validator.resolving_view
+            stack.enter_context(
+                patch.object(
+                    validator,
+                    "resolving_view",
+                    lambda sa: _AsTransferBackend(orig_resolving_view(sa), "mooncake"),
+                )
+            )
         return original(server_args)
 
 
@@ -382,6 +427,16 @@ def get_tpu_dsv41_swa_fixed_bytes(original, configurator) -> float:
     )
 
     return _impl(original, configurator)
+
+
+def get_tpu_dsv41_c2_state_fixed_bytes(
+    original, configurator, max_running_requests: int
+) -> int:
+    from sglang_tpu.models.deepseek_v41.memory_pool import (
+        get_tpu_dsv41_c2_state_fixed_bytes as _impl,
+    )
+
+    return _impl(original, configurator, max_running_requests)
 
 
 def select_tpu_dsv41_loader(result, load_config, model_config=None):
@@ -783,6 +838,11 @@ def hook_specs():
         (
             f"{cfg}._get_swa_fixed_bytes",
             get_tpu_dsv41_swa_fixed_bytes,
+            HookType.AROUND,
+        ),
+        (
+            f"{cfg}._get_c2_state_fixed_bytes",
+            get_tpu_dsv41_c2_state_fixed_bytes,
             HookType.AROUND,
         ),
         (f"{cfg}.__init__", init_tpu_dsv41_pool_configurator, HookType.AROUND),

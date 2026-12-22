@@ -119,6 +119,85 @@ def expert_moe(
     return _fp8_rows(y.astype(_F32))
 
 
+def pa_groups(c: PFConfig) -> int:
+    """Row groups of the in-kernel o proj a2a (one call each): up to PA_GROUP_ROWS own rows,
+    128-row multiples."""
+    Ts = c.rows // c.tp
+    ng = 1
+    if Ts > PA_GROUP_ROWS:
+        ng = -(-Ts // PA_GROUP_ROWS)
+        while Ts % ng or (Ts // ng) % 128:
+            ng += 1
+            if ng > Ts // 128:
+                raise ValueError(
+                    f"{c.rows} rows do not split into 128-row o proj groups"
+                )
+    return ng
+
+
+def build_attention(c: PFConfig, axis: str = "model", *, xe_tiles: bool):
+    """Layer l's SP dense path through the pool, shared by prefill/sptp and prefill/spep:
+    (l, me, stream, rope_rows, kv, kv_lens, pf, swa_tables, cu_q, dist, smalls, wqkvg, wo,
+    wrouter, wpool) -> (stream, ids [k, Ts] i32, tw [k, Ts] f32, xe8 e4m3, xs [1, Ts] f32), own
+    rows; kv (a list) gets the layer's pool back. xe8 is [Ts, He], or with xe_tiles and 2+ o
+    proj row groups the MoE's row-tiled [Ts, He / 128, 128] (no relayout after its AG)."""
+    T, tp, hd = c.rows, c.tp, c.head_dim
+    Ts = T // tp
+    if Ts % 128:
+        raise ValueError(f"{T} rows: rows / tp must be a multiple of 128")
+    gq = c.q_heads // c.kv_heads
+    # x_norm AG by in-kernel remote DMA inside qkvg, with the input norm and e4m3 row quant
+    xag_k = {r: xag_qkvg_call(c, r, axis) for r in (True, False)}
+    # the o gate on the RPA's token-major output slot, writing the a2a's [qd, T] layout
+    o_gate = o_gate_call(c)
+    pa_ng = pa_groups(c)
+    xe3d = xe_tiles and pa_ng >= 2
+    pool = pool_call(c)
+
+    def layer(
+        l, me, stream, rope_rows, kv, kv_lens, pf, swa_tables, cu_q, dist, smalls, wqkvg,
+        wo, wrouter, wpool,
+    ):  # fmt: skip
+        with _scope("sp_xag_qkvg"):
+            q, kvs, gate = xag_k[c.use_rope(l)](
+                jnp.full((1,), l, jnp.int32), stream, rope_rows, wqkvg, smalls
+            )
+        kvd = c.kv_dim
+        is_global = l in c.global_layers
+        k_in = kvs[:, :kvd].astype(jnp.float8_e4m3fn).reshape(T, c.kv_heads, hd)
+        v_in = kvs[:, kvd:].astype(jnp.float8_e4m3fn).reshape(T, c.kv_heads, hd)
+        b = c.layer_kv_buf(l)
+        o, kv[b] = rpa_prepared(
+            q.reshape(c.kv_heads, T, gq // 2, 2, 128),
+            k_in,
+            v_in,
+            kv[b],
+            kv_lens,
+            pf if is_global else swa_tables[c.layer_swa_group(l)],
+            cu_q,
+            dist,
+            num_q_heads=c.q_heads,
+            sm_scale=c.attn_scale,
+            sliding_window=None if is_global else c.window,
+        )
+        with _scope("sp_o_gate"):
+            g8, g_s = o_gate(o, gate)
+        with _scope("sp_postattn"):
+            ids = tw = xe8 = xs = None
+            for gj in range(pa_ng):
+                grp = (gj, pa_ng) if pa_ng > 1 else ()
+                pa_o = oproj_a2a_call(c, wrouter.shape[-1], SPTP_PA_COLLECTIVE_ID, grp)
+                args = (l, me, g8, g_s.reshape(1, T), stream, smalls, wo, wrouter)
+                prev = (ids, tw) if gj else ()
+                stream, ids, tw, f8, f_s = pa_o(*args, prev=prev)
+                pk = pool_call(c, grp, xe3d=xe3d) if pa_ng > 1 else pool
+                prev = (xe8, xs) if gj else ()
+                xe8, xs = pk(l, f8, f_s, smalls, wpool, prev=prev)
+        return stream, ids, tw, xe8, xs
+
+    return layer
+
+
 def build_forward(c: PFConfig, axis: str = "model"):
     """(meta, pos, kv_lens, cu_q, dist, pf, psw, emb, *weights in kernel.WEIGHT_NAMES order,
     *experts, *kv) -> (hidden, aux, *kv), dense path sequence-parallel, MoE expert-TP. kv holds
@@ -127,28 +206,13 @@ def build_forward(c: PFConfig, axis: str = "model"):
     c.validate()
     if c.sp:
         raise ValueError("prefill/sptp takes a config without sp")
-    L, T, tp, hd = c.n_layers, c.rows, c.tp, c.head_dim
+    L, T, tp = c.n_layers, c.rows, c.tp
     Ts = T // tp
     H, He = c.hidden, c.expert_hidden
-    if Ts % 128:
-        raise ValueError(f"{T} rows: rows / tp must be a multiple of 128")
     ne = n_expert_refs(c)
-    gq = c.q_heads // c.kv_heads
-    # x_norm AG by in-kernel remote DMA inside qkvg, with the input norm and e4m3 row quant
-    xag_k = {r: xag_qkvg_call(c, r, axis) for r in (True, False)}
-    # the o gate on the RPA's token-major output slot, writing the a2a's [qd, T] layout
-    o_gate = o_gate_call(c)
-    # o proj with the gated-output a2a by remote DMA, one call per row group
-    pa_ng = 1
-    if Ts > PA_GROUP_ROWS:
-        pa_ng = -(-Ts // PA_GROUP_ROWS)
-        while Ts % pa_ng or (Ts // pa_ng) % 128:
-            pa_ng += 1
-            if pa_ng > Ts // 128:
-                raise ValueError(f"{T} rows do not split into 128-row o proj groups")
     # row-group pools write the e4m3 row tiles one AG gathers (unpacked row by row)
-    pool3d = pa_ng >= 2
-    pool = pool_call(c)
+    attn_layer = build_attention(c, axis, xe_tiles=True)
+    pool3d = pa_groups(c) >= 2
 
     def forward(
         meta,
@@ -182,43 +246,10 @@ def build_forward(c: PFConfig, axis: str = "model"):
         swa_tables = psw.reshape(c.n_swa_groups, -1)
         for l in range(L):
             sm = smalls[l]
-            with _scope("sp_xag_qkvg"):
-                q, kvs, gate = xag_k[c.use_rope(l)](
-                    jnp.full((1,), l, jnp.int32), stream, rope_rows, wqkvg, smalls
-                )
-            kvd = c.kv_dim
-            is_global = l in c.global_layers
-            k_in = kvs[:, :kvd].astype(jnp.float8_e4m3fn).reshape(T, c.kv_heads, hd)
-            v_in = kvs[:, kvd:].astype(jnp.float8_e4m3fn).reshape(T, c.kv_heads, hd)
-            b = c.layer_kv_buf(l)
-            o, kv[b] = rpa_prepared(
-                q.reshape(c.kv_heads, T, gq // 2, 2, 128),
-                k_in,
-                v_in,
-                kv[b],
-                kv_lens,
-                pf if is_global else swa_tables[c.layer_swa_group(l)],
-                cu_q,
-                dist,
-                num_q_heads=c.q_heads,
-                sm_scale=c.attn_scale,
-                sliding_window=None if is_global else c.window,
-            )
-            with _scope("sp_o_gate"):
-                g8, g_s = o_gate(o, gate)
-            with _scope("sp_postattn"):
-                ids = tw = xe8 = xs = None
-                for gj in range(pa_ng):
-                    grp = (gj, pa_ng) if pa_ng > 1 else ()
-                    pa_o = oproj_a2a_call(
-                        c, wrouter.shape[-1], SPTP_PA_COLLECTIVE_ID, grp
-                    )
-                    args = (l, me, g8, g_s.reshape(1, T), stream, smalls, wo, wrouter)
-                    prev = (ids, tw) if gj else ()
-                    stream, ids, tw, f8, f_s = pa_o(*args, prev=prev)
-                    pk = pool_call(c, grp, xe3d=True) if pool3d else pool
-                    prev = (xe8, xs) if gj else ()
-                    xe8, xs = pk(l, f8, f_s, smalls, wpool, prev=prev)
+            stream, ids, tw, xe8, xs = attn_layer(
+                l, me, stream, rope_rows, kv, kv_lens, pf, swa_tables, cu_q, dist, smalls,
+                wqkvg, wo, wrouter, wpool,
+            )  # fmt: skip
             with _scope("sp_xe_ag"):
                 # lane-dense [k, Ts] / [1, Ts] kernel outputs: gather on the row axis
                 def ag1(x):

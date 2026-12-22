@@ -13,6 +13,26 @@ use crate::api_server::core::{CoreError, CoreEvent, HealthStatus, ReceivedAs};
 /// `sglang.srt.disaggregation.utils.FAKE_BOOTSTRAP_HOST`.
 const FAKE_BOOTSTRAP_HOST: &str = "2.2.2.2";
 
+/// The deep health probe's request: Python's `health_generate` request as
+/// `/generate` would normalize it (`logprob_start_len` -1 when unset), which
+/// `/generate` itself refuses from a client for its reserved rid.
+pub(crate) fn health_probe_request(rid: Rid, disaggregation: bool) -> GenerateRequest {
+    GenerateRequest {
+        rid,
+        input_ids: Some(vec![0]),
+        sampling_params: SamplingParams {
+            max_new_tokens: Some(1),
+            temperature: 0.0,
+            ..Default::default()
+        },
+        logprob_start_len: -1,
+        stream: false,
+        bootstrap_host: disaggregation.then(|| FAKE_BOOTSTRAP_HOST.into()),
+        bootstrap_room: disaggregation.then_some(0),
+        ..Default::default()
+    }
+}
+
 impl CoreHandle {
     /// Confirm that scheduler output is moving. The response heartbeat is the
     /// signal rather than this probe's own result, matching Python's
@@ -51,22 +71,7 @@ impl CoreHandle {
             body["bootstrap_room"] = 0.into();
         }
         let received = ReceivedAs::Body(self.snapshot_body(&body, None, &http::HeaderMap::new()));
-        let probe = GenerateRequest {
-            rid,
-            input_ids: Some(vec![0]),
-            sampling_params: SamplingParams {
-                max_new_tokens: Some(1),
-                temperature: 0.0,
-                ..Default::default()
-            },
-            stream: false,
-            bootstrap_host: self
-                .inner
-                .is_disaggregation
-                .then(|| FAKE_BOOTSTRAP_HOST.into()),
-            bootstrap_room: self.inner.is_disaggregation.then_some(0),
-            ..Default::default()
-        };
+        let probe = health_probe_request(rid, self.inner.is_disaggregation);
         // The probe's own result is not awaited. Its call stays alive while
         // the heartbeat is observed, then aborts on drop to clean up a probe
         // that a busy scheduler skipped without producing a terminal frame.

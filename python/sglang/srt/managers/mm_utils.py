@@ -663,18 +663,17 @@ def embed_mm_inputs(
         )
 
     # 4. scatter embeddings into input embedding
-    if _is_tpu and not envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.get():
-        from sglang_tpu.mm_embed_tpu import embed_mm_on_host
-
-        input_embeds, input_deepstack_embeds = embed_mm_on_host(
-            input_embeds=input_embeds,
-            deepstack_shape=deepstack_embedding_shape if use_deepstack else None,
-            modalities=modalities,
-            embeddings=embeddings,
-            masks=masks,
-            deepstack_embeddings=deepstack_embeddings,
-            use_deepstack=use_deepstack,
-        )
+    placed = mm_schedule.mm_embed_policy.place_embeddings(
+        input_embeds,
+        deepstack_shape=deepstack_embedding_shape if use_deepstack else None,
+        modalities=modalities,
+        embeddings=embeddings,
+        masks=masks,
+        deepstack_embeddings=deepstack_embeddings,
+        use_deepstack=use_deepstack,
+    )
+    if placed is not None:
+        input_embeds, input_deepstack_embeds = placed
         if use_deepstack:
             other_info["input_deepstack_embeds"] = input_deepstack_embeds
         return input_embeds, other_info
@@ -1929,19 +1928,32 @@ def unwrap_shm_features(obj):
     if isinstance(
         obj, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
     ) and isinstance(obj.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)):
-        for item in obj.mm_inputs.mm_items:
-            if item.feature is not None:
-                item.feature = _unwrap_tensor_or_list(item.feature)
-            if item.precomputed_embeddings is not None:
-                item.precomputed_embeddings = _unwrap_tensor_or_list(
-                    item.precomputed_embeddings
-                )
-            # Fresh dict, for the same copy.copy aliasing reason as the wrap.
-            unwrapped = None
-            for key, value in _model_specific_shm_values(item):
-                if unwrapped is None:
-                    unwrapped = dict(item.model_specific_data)
-                unwrapped[key] = value.materialize()
-            if unwrapped is not None:
-                item.model_specific_data = unwrapped
+        unwrap_shm_mm_inputs(obj.mm_inputs)
     return obj
+
+
+def unwrap_shm_mm_inputs(mm_inputs):
+    """Restore the ShmPointerMMData wrappers of one request's processed
+    multimodal inputs into tensors: ``unwrap_shm_features``'s step for a
+    generate request, and the whole of it for a request type of a caller's
+    own that carries such inputs (an in-process multimodal processing's
+    result, which rides no generate request). No transport gate, as
+    ``unwrap_shm_features`` has none."""
+    if get_serving().skip_tokenizer_init:
+        return mm_inputs
+    for item in mm_inputs.mm_items:
+        if item.feature is not None:
+            item.feature = _unwrap_tensor_or_list(item.feature)
+        if item.precomputed_embeddings is not None:
+            item.precomputed_embeddings = _unwrap_tensor_or_list(
+                item.precomputed_embeddings
+            )
+        # Fresh dict, for the same copy.copy aliasing reason as the wrap.
+        unwrapped = None
+        for key, value in _model_specific_shm_values(item):
+            if unwrapped is None:
+                unwrapped = dict(item.model_specific_data)
+            unwrapped[key] = value.materialize()
+        if unwrapped is not None:
+            item.model_specific_data = unwrapped
+    return mm_inputs

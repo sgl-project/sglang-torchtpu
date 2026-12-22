@@ -21,7 +21,6 @@ from sglang.srt.managers.scheduler_components.pool_stats_observer import (
 )
 from sglang.srt.mem_cache import common
 from sglang.srt.mem_cache import kv_cache_configurator as kvc_module
-from sglang.srt.mem_cache.allocator import swa as swa_allocator
 from sglang.srt.mem_cache.allocator.swa import (
     SWATokenToKVPoolAllocator,
     window_page_size_of,
@@ -320,9 +319,9 @@ class TestSWAWindowPage(CustomTestCase):
                 self.assertEqual(checker._check_window_pool(window)[0], leak)
 
     def test_tpu_slot_set_free_clears_the_whole_window_page(self):
-        """The TPU branch frees window pages by slot; a partial slot set must
-        clear every slot mapped into the pages it returns, or a later free of
-        the full page returns a window page twice."""
+        """The host-mapping branch (TPU) frees window pages by slot; a partial
+        slot set must clear every slot mapped into the pages it returns, or a
+        later free of the full page returns a window page twice."""
         alloc = _allocator()
         row = alloc.alloc_extend(
             prefix_lens=_i64(0),
@@ -332,7 +331,7 @@ class TestSWAWindowPage(CustomTestCase):
             last_loc=_i64(-1),
             extend_num_tokens=16,
         )
-        with mock.patch.object(swa_allocator, "_is_tpu", True):
+        with mock.patch.object(alloc, "_mapping_on_host", True):
             alloc.free_swa(row[:1])
             self.assertEqual(alloc.swa_available_size(), SWA_TOKENS - 3 * SWA_PAGE)
             self.assertTrue(

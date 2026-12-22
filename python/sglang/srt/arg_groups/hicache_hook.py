@@ -4,17 +4,14 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
-from sglang.srt.arg_groups.model_override_base import (
-    attention_backends_of,
-    model_config_of,
-    resolving_view,
-    use_mla_backend,
-)
+from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
 from sglang.srt.arg_groups.overrides import declare_resolution
-from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.platforms import current_platform
+from sglang.srt.speculative.spec_registry import supports_hicache_dcp
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +78,7 @@ def handle_hicache(server_args: Any):
 
     validate_hicache_host_memory_mode(server_args)
     validate_hicache_swa_fraction(server_args)
+    validate_hicache_state_ratio(server_args)
 
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         # The shared host pool must match KV transfer's per-layer buffers.
@@ -91,8 +89,9 @@ def handle_hicache(server_args: Any):
     # The key scheme pins the layout and I/O backend before compatibility checks.
     resolve_hicache_key_scheme(server_args)
 
-    # Step 1: Initial layout-io compatibility normalization.
-    resolve_layout_io_compatibility(server_args)
+    # Step 1: Initial layout-io compatibility normalization. Through the
+    # registry, so a plugin can check the io backends it adds first.
+    run_hook(resolve_layout_io_compatibility, server_args)
 
     # Step 2: Storage-layout normalization without changing io backend.
     resolve_storage_layout_compatibility(server_args)
@@ -151,10 +150,10 @@ def resolve_hicache_dcp_compatibility(server_args: Any):
         raise NotImplementedError(
             "HiCache L3 with DCP does not support buffer_only host memory."
         )
-    draft_supported = cfg.speculative_algorithm in (None, "DSPARK", "DFLASH")
+    draft_supported = supports_hicache_dcp(cfg.speculative_algorithm, cfg)
     if not draft_supported and not _dsa_mtp_packs_into_dcp_host(server_args):
         raise NotImplementedError(
-            "HiCache with --dcp-size > 1 only supports DSPARK and DFLASH "
+            "HiCache with --dcp-size > 1 only supports DSPARK, DFLASH and NEXTN "
             "speculative decoding, or DSA MTP on ROCm; other draft-model host "
             "pools have no DCP index translation."
         )
@@ -283,57 +282,7 @@ def resolve_hicache_key_scheme(server_args: Any):
 
 
 def resolve_layout_io_compatibility(server_args: Any):
-    from sglang_tpu.tpu_dma_hicache import is_tpu_dma_hicache_backend
-
     cfg = resolving_view(server_args)
-    tpu_dma = is_tpu_dma_hicache_backend(cfg.hicache_io_backend)
-    if cfg.hicache_io_backend == "torch_tpu" or tpu_dma:
-        # The TPU fused host pool (torch_tpu) and raiden both mirror the fused
-        # device pool, which only supports the "page_first_fused" layout.
-        if cfg.hicache_mem_layout != "page_first_fused":
-            raise ValueError(
-                f"{cfg.hicache_io_backend} io backend requires "
-                "--hicache-mem-layout page_first_fused, but got "
-                f"{cfg.hicache_mem_layout!r}. "
-                "Re-run with --hicache-mem-layout page_first_fused."
-            )
-
-        # Offload copies the device KV pool, so the pool and every attention
-        # backend reading it must support this io backend. Read through the
-        # module: plugins patch its helpers to register backends and pools.
-        from sglang_tpu import tpu_platform
-
-        tpu_platform.validate_kv_offload_pools(
-            io_backend=cfg.hicache_io_backend,
-            attention_backend=cfg.attention_backend,
-            attention_backends=attention_backends_of(cfg),
-            use_mla=use_mla_backend(server_args),
-            hybrid_linear=mambaish_config(model_config_of(server_args)) is not None,
-        )
-
-        if (
-            cfg.hicache_io_backend == "torch_tpu"
-            and model_config_of(server_args).is_hybrid_swa
-        ):
-            raise ValueError(
-                "torch_tpu KV offloading does not support hybrid "
-                "sliding-window models: its host pool mirrors only the "
-                "full-attention pool, and the SWA sub-pool has its own "
-                "page-id space with no host storage. Re-run with "
-                "--hicache-io-backend raiden (one host pool per sub-pool), "
-                "with --disable-hybrid-swa-memory (sliding layers then "
-                "share the full-size pool), or without "
-                "--enable-hierarchical-cache."
-            )
-
-    if tpu_dma and cfg.hicache_storage_backend is not None:
-        raise ValueError(
-            f"{cfg.hicache_io_backend} io backend supports only L2 (TPU<->host) "
-            "offload and has no L3 storage path. Remove --hicache-storage-backend "
-            f"({cfg.hicache_storage_backend!r}) or choose a different "
-            "--hicache-io-backend."
-        )
-
     if cfg.hicache_mem_layout == "page_unified":
         # page_unified is only ever driven by the kernel backend's relayout
         # pair; the rewrites below are about the other page layouts.
@@ -405,6 +354,12 @@ def resolve_unified_memory_layout_io(server_args: Any):
     cfg = resolving_view(server_args)
     if not cfg.enable_unified_memory or cfg.hicache_mem_layout != "page_first_direct":
         return
+    if cfg.hicache_io_backend != "direct":
+        raise ValueError(
+            "--enable-unified-memory with --hicache-mem-layout page_first_direct "
+            f"is incompatible with --hicache-io-backend {cfg.hicache_io_backend!r}; "
+            "only the 'direct' backend can be rewritten to page_first/kernel."
+        )
     declare_resolution(
         server_args,
         "_resolve_unified_memory_layout_io",
@@ -429,6 +384,22 @@ def validate_hicache_swa_fraction(server_args: Any):
         # --hicache-ratio sizes each host pool from its own device pool.
         raise ValueError(
             "--hicache-swa-fraction splits --hicache-size; pass --hicache-size."
+        )
+
+
+def validate_hicache_state_ratio(server_args: Any):
+    cfg = resolving_view(server_args)
+    ratio = cfg.hicache_state_ratio
+    if ratio is None:
+        return
+    if not (math.isfinite(ratio) and ratio > 0):
+        raise ValueError(
+            f"--hicache-state-ratio must be a finite number > 0, got {ratio}."
+        )
+    if cfg.hicache_size > 0:
+        raise ValueError(
+            "--hicache-state-ratio cannot be combined with --hicache-size "
+            "(which splits host memory by device bytes)."
         )
 
 

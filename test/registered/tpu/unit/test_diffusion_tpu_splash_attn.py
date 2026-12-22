@@ -131,11 +131,14 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
         Pallas device kind. Read without the backend's jax imports and mapping,
         a broken detection on TPU7x fails, not skips.
         """
-        from torch_tpu._internal.utils.hardware import get_tpu_device_name
+        import torch_tpu  # noqa: F401
 
         from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
 
-        chip = get_tpu_device_name()
+        try:
+            chip = torch.tpu.get_device_properties().name
+        except RuntimeError as e:
+            self.skipTest(f"No recognized TPU attached: {e}")
         if "7" not in chip:
             self.skipTest(f"Pallas kernels are TPU7x-only, this chip is {chip!r}")
         self.assertTrue(
@@ -574,7 +577,6 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
         self.assertEqual(ring.call_count, 3)
 
     def test_ring_step_under_torch_compile(self):
-        import torch_tpu._internal.compile  # noqa: F401
         from torch._dynamo.testing import CompileCounterWithBackend
 
         tsa = self._kernels()
@@ -806,7 +808,6 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
     def test_torch_compile_output_layout(self):
         # Dynamo traces the op through its fake impl, whose strides must match
         # the kernel's contiguous output for the layer's reshape to lower.
-        import torch_tpu._internal.compile  # noqa: F401
         from torch._dynamo.testing import CompileCounterWithBackend
 
         tsa = self._kernels()
@@ -876,10 +877,18 @@ class TestTpuSplashDispatch(CustomTestCase):
     Lives in the TPU lane because importing sglang_tpu needs the TPU stack.
     """
 
+    def setUp(self):
+        from jax.experimental.pallas import tpu as pltpu
+
+        self.tpu_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+        patcher = patch.object(pltpu, "get_tpu_info", lambda: self.tpu_info)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_autotune_block_sizes_fit_the_vmem_budget(self):
         from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
 
-        budget = int(tsa._V7X_VMEM_CAPACITY_BYTES * tsa._VMEM_BUDGET_FRACTION)
+        budget = int(self.tpu_info.vmem_capacity_bytes * tsa._VMEM_BUDGET_FRACTION)
         for q_seq, kv_seq in [
             (880, 3520),
             (4128, 4128),
@@ -898,7 +907,7 @@ class TestTpuSplashDispatch(CustomTestCase):
         # Pinned choices: a change here changes the compiled kernels.
         self.assertEqual(tsa._autotune_block_sizes(880, 3520), (512, 2048, 2048))
         self.assertEqual(tsa._autotune_block_sizes(4128, 4128), (2304, 2048, 2048))
-        self.assertEqual(tsa._autotune_block_sizes(8191, 8191), (4096, 2048, 2048))
+        self.assertEqual(tsa._autotune_block_sizes(8191, 8191), (4352, 2048, 2048))
         self.assertEqual(tsa._autotune_block_sizes(12800, 12800), (6400, 2048, 2048))
         self.assertEqual(tsa._autotune_block_sizes(75600, 75600), (6400, 2048, 2048))
         # The budget scales with the capacity it is given.
@@ -910,7 +919,7 @@ class TestTpuSplashDispatch(CustomTestCase):
         from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
 
         # The Wan2.2-TI2V-5B 1280x704x121 ring resume step, where a sweep on
-        # device beat the model's (4608, 2048, 2048). The same shard on the
+        # device beat the model's (4864, 2048, 2048). The same shard on the
         # first ring step or outside a ring keeps the model's pick.
         self.assertEqual(
             tsa._autotune_block_sizes(13640, 13640, 128, carry_bytes_per_q_row=2176),
@@ -921,8 +930,73 @@ class TestTpuSplashDispatch(CustomTestCase):
                 tsa._autotune_block_sizes(
                     13640, 13640, 128, carry_bytes_per_q_row=carry_bytes_per_q_row
                 ),
-                (4608, 2048, 2048),
+                (4864, 2048, 2048),
             )
+
+    def test_autotune_mxu_lockstep_prefers_odd_block_q(self):
+        from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
+
+        budget = int(self.tpu_info.vmem_capacity_bytes * tsa._VMEM_BUDGET_FRACTION)
+        for seq, odd_bq, even_bq in (
+            (4096, 2304, 2048),
+            (16384, 3328, 4096),
+            (32760, 4864, 4096),
+        ):
+            with self.subTest(seq=seq):
+                got = tsa._autotune_block_sizes(seq, seq)
+                self.assertEqual(got, (odd_bq, 2048, 2048))
+                self.assertEqual((got[0] // 256) % 2, 1)
+                self.assertLessEqual(
+                    tsa._score_tile_bytes(got[0], got[2], 128, got[1]), budget
+                )
+                self.assertEqual(
+                    tsa._autotune_block_sizes(seq, seq, mxu_lockstep_penalty=0.0),
+                    (even_bq, 2048, 2048),
+                )
+                self.assertEqual(
+                    tsa._autotune_block_sizes(seq, seq, mxus_per_core=1),
+                    (even_bq, 2048, 2048),
+                )
+
+    def test_flash_call_resolves_mxu_penalty_from_generation(self):
+        import jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
+
+        # (chip, mxus_per_core, mxu_lockstep_penalty): num_mxus comes from
+        # TpuInfo (2 on both v7x and v6e); only v7x is penalized.
+        for chip, mxus_per_core, mxu_lockstep_penalty in (
+            (pltpu.ChipVersion.TPU_7X, 2, 0.185),
+            (pltpu.ChipVersion.TPU_V6E, 2, 0.0),
+        ):
+            info = pltpu.get_tpu_info_for_chip(chip, 1)
+            with (
+                self.subTest(chip=chip.name),
+                patch.object(pltpu, "get_tpu_info", lambda info=info: info),
+                patch.object(
+                    tsa, "_autotune_block_sizes", wraps=tsa._autotune_block_sizes
+                ) as autotune,
+            ):
+                tsa._flash_call(
+                    4096,
+                    4096,
+                    128,
+                    128**-0.5,
+                    num_rows=1,
+                    heads=1,
+                    kv_heads=1,
+                    out_dtype=jnp.bfloat16,
+                )
+                autotune.assert_called_once_with(
+                    4096,
+                    4096,
+                    128,
+                    info.vmem_capacity_bytes,
+                    0,
+                    mxus_per_core=mxus_per_core,
+                    mxu_lockstep_penalty=mxu_lockstep_penalty,
+                )
 
     def test_live_length_kernel_selection(self):
         from sglang_tpu.multimodal_gen.tpu_splash_attn import _live_length_kernel
@@ -1012,6 +1086,24 @@ class TestTpuSplashDispatch(CustomTestCase):
         # Long KV: the VMEM model binds first.
         self.assertEqual(_autotune_block_sizes(75600, 75600), (6400, 2048, 2048))
         self.assertEqual(_autotune_block_sizes(18944, 1280)[0], 9472)
+
+    def test_carry_bytes_per_q_row(self):
+        from sglang_tpu.multimodal_gen.tpu_splash_attn import (
+            _autotune_block_sizes,
+            _carry_bytes_per_q_row,
+        )
+
+        # bf16 output (including tpu_attention_with_lse) fits in _VMEM_BUDGET_FRACTION headroom.
+        self.assertEqual(_carry_bytes_per_q_row(128, f32_out=False, resume=False), 0)
+        # Ring step 0 (f32 output) or short-2D final step (bf16 output, resume=True).
+        self.assertEqual(_carry_bytes_per_q_row(128, f32_out=True, resume=False), 1088)
+        self.assertEqual(_carry_bytes_per_q_row(128, f32_out=False, resume=True), 1088)
+        # Ring middle/resume step (f32 output + f32 resume input).
+        self.assertEqual(_carry_bytes_per_q_row(128, f32_out=True, resume=True), 2176)
+        self.assertEqual(
+            _autotune_block_sizes(13640, 13640, carry_bytes_per_q_row=2176),
+            (6912, 1024, 1024),
+        )
 
     def test_splash_mha_blocks(self):
         from sglang_tpu.multimodal_gen.tpu_splash_attn import (

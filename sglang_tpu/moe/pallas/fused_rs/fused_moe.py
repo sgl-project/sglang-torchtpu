@@ -300,20 +300,21 @@ def moe_gmm_local_rs_nodedup(
     my_id = group_offset[0] // num_local_experts
 
     # Compiler workaround for the non-SP fused remote-DMA graph: materialize
-    # IDs and weights from logical rank 0 in one BF16 psum and feed both
+    # IDs and weights from logical rank 0 in one psum and feed both
     # slices forward. Altering this dataflow can halt the compiled graph. This
     # should not be interpreted as evidence that routing IDs differ across
     # ranks; the ablations establish a lowering dependency, not its root cause.
-    # Backend selection limits this path to 256 experts, so IDs 0..255 are
-    # represented exactly in BF16.
+    # bf16 represents expert IDs exactly only up to 256; larger counts psum in f32.
     # TODO: Remove this block once the mixed communicating-Pallas core halt is
     # fixed at its root cause:
     # https://github.com/sgl-project/sglang-torchtpu/issues/308
     # https://github.com/google-pytorch/torch_tpu/issues/2794
     if not sp_enabled and group_sizes is None:
         route_source = my_id == 0
+        id_range = num_local_experts if expert_tp else num_experts
+        route_dtype = jnp.float32 if id_range > 256 else jnp.bfloat16
         routing = jnp.stack(
-            (topk_indices.astype(jnp.bfloat16), topk_weights.astype(jnp.bfloat16)),
+            (topk_indices.astype(route_dtype), topk_weights.astype(route_dtype)),
             axis=-1,
         )
         routing = jax.lax.psum(

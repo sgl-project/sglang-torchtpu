@@ -102,7 +102,9 @@ class RaidenKVBackup:
     def _alloc_pages(self, n: int) -> Optional[List[int]]:
         if len(self._free) < n:
             return None
-        pages, self._free = self._free[:n], self._free[n:]
+        # In place: a handle the GC frees meanwhile appends to this same list.
+        pages = self._free[:n]
+        del self._free[:n]
         return pages
 
     def _free_pages(self, pages: List[int]) -> None:

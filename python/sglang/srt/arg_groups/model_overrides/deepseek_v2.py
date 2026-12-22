@@ -3,6 +3,7 @@
 import logging
 from typing import Any, Dict
 
+from sglang.srt import platforms
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
     context_parallel_attn_dp_size,
@@ -10,6 +11,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -21,15 +23,15 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
     if cfg.enable_hisparse:
         raise ValueError("DSA DCP does not support HiSparse.")
     platform = get_platform()
-    if cfg.enable_hierarchical_cache and not platform.is_hip:
-        raise ValueError("DSA DCP supports HiCache only on ROCm.")
-    if cfg.disaggregation_mode != "null" and not platform.is_npu:
+    native_dsa_dcp = platform.is_npu or not current_platform.runs_mla_dcp_in_model()
+    if cfg.disaggregation_mode != "null" and not native_dsa_dcp:
         raise ValueError("DSA DCP does not support PD disaggregation.")
     if cfg.speculative_eagle_topk not in (None, 1):
         raise ValueError("DSA DCP requires --speculative-eagle-topk 1.")
-    # NPU has its own DSA DCP attention path; these split backends are CUDA/ROCm.
+    # NPU and platforms that run MLA DCP inside their attention backend do not
+    # use the CUDA/ROCm split backends below.
     overrides = {}
-    if not platform.is_npu:
+    if not native_dsa_dcp:
         backend = "triton" if platform.is_hip else "trtllm"
         overrides.update(
             {
@@ -115,12 +117,13 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
         if is_attention_backend_not_set(cfg):
             overrides["attention_backend"] = "dsa"
             logger.info("Use dsa attention backend for DeepSeek with DSA.")
-        # TPU keeps the operator's page size; none of the GPU defaults below apply.
+        # Platforms that resolve DSA in their own platform hook opt out via
+        # uses_gpu_deepseek_dsa_defaults().
         if (
             not get_platform().is_npu
             and not get_platform().is_xpu
-            and not get_platform().is_tpu
-        ):  # CUDA or ROCm GPU
+            and platforms.current_platform.uses_gpu_deepseek_dsa_defaults()
+        ):
             if cfg.enable_prefill_cp:
                 logger.warning(
                     "Context parallel feature is still under experiment. It has only been verified on Hopper platform."

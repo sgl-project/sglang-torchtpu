@@ -129,7 +129,6 @@ class GlmFlashMegakernel:
         import jax
         from jax.sharding import NamedSharding
         from jax.sharding import PartitionSpec as P
-        from torch_tpu._internal.pallas import get_pallas_mesh
         from torch_tpu._internal.pallas import pallas as pallas_impl
 
         from sglang.srt.runtime_context import get_parallel
@@ -154,7 +153,7 @@ class GlmFlashMegakernel:
         self.device = device
         layout = KernelLayout(spec, tp)
         small_map, small_f32_map = slab_maps(spec)
-        mesh = get_pallas_mesh((_AXIS,), (tp,))
+        mesh = torch.tpu.pallas.get_pallas_mesh((_AXIS,), (tp,))
 
         full = backend.full_attn_backend
         self._full, self._lin = full, backend.linear_attn_backend

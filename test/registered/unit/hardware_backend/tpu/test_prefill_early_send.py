@@ -12,15 +12,17 @@ A HiCache load-back has the same problem within one batch, with or without
 overlap: its pages enter the radix tree when it is queued, and a request
 admitted later in the same pass matches them as device-resident. The batch's
 forward waits for the load, but the early send runs before the forward, so it
-stops at those pages too.
+stops at those pages too. Once the batch's load-backs have landed, the loaded
+part goes out right after the forward launch.
 """
 
 import contextlib
-import unittest
+import sys
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Set, Tuple
 from unittest.mock import MagicMock, Mock, patch
 
+import pytest
 import torch
 
 from sglang.srt.disaggregation import prefill
@@ -28,8 +30,21 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.hooks.early_send_load_back import (
+    hook_specs as early_send_load_back_hook_specs,
+)
+from sglang_tpu.hooks.early_send_load_back import (
+    keep_early_send_during_load_back,
+)
+from sglang_tpu.hooks.early_send_loaded_prefix import (
+    hook_specs as early_send_loaded_prefix_hook_specs,
+)
+from sglang_tpu.hooks.early_send_loaded_prefix import (
+    send_loaded_prefix_after_launch,
+)
 from sglang_tpu.prefill_early_send import (
     _collect_prefill_write_page_ids,
     _find_safe_prefix_send_end,
@@ -38,6 +53,8 @@ from sglang_tpu.prefill_early_send import (
     tpu_hicache_load_page_ids,
     tpu_update_inflight_kv_write_pages,
 )
+from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
+from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -460,42 +477,69 @@ class TestHiCacheLoadPageIds(CustomTestCase):
     def test_uses_the_allocator_page_size(self):
         # DCP widens the allocator page beyond the radix page. Slots 0-15 are
         # pages 0-3 at the radix size 4 but pages 0-1 at the allocator size 8,
-        # the unit the early-send clips compare against.
-        scheduler = SimpleNamespace(
-            page_size=4, token_to_kv_pool_allocator=SimpleNamespace(page_size=8)
-        )
-        page_ids = tpu_hicache_load_page_ids(
-            scheduler=scheduler,
-            load_indices=[torch.arange(0, 8), torch.arange(8, 16)],
-        )
+        # the unit the early-send clips compare against. The scheduler hands the
+        # extension its allocator, so the radix page size cannot reach it.
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
+            page_ids = TpuSchedulerExtension().hicache_load_page_ids(
+                disaggregation_mode=DisaggregationMode.PREFILL,
+                load_indices=[torch.arange(0, 8), torch.arange(8, 16)],
+                allocator=SimpleNamespace(page_size=8),
+            )
         self.assertEqual(sorted(page_ids.tolist()), [0, 1])
 
     def test_deduplicates_page_ids(self):
         """Repeated page IDs must not enlarge every request's scan."""
-        scheduler = SimpleNamespace(
-            token_to_kv_pool_allocator=SimpleNamespace(page_size=64)
-        )
         page_ids = tpu_hicache_load_page_ids(
-            scheduler=scheduler,
-            load_indices=[torch.arange(64, 192), torch.arange(192, 256)],
+            page_size=64, load_indices=[torch.arange(64, 192), torch.arange(192, 256)]
         )
         # Every slot of a page maps to the same page ID, so each ID repeats 64 times;
         # each physical page needs only one entry.
         self.assertEqual(sorted(page_ids.tolist()), [1, 2, 3])
         # The IDs stay unique even if a page's slots are not adjacent in a load.
         page_ids = tpu_hicache_load_page_ids(
-            scheduler=scheduler, load_indices=[torch.tensor([0, 130, 1])]
+            page_size=64, load_indices=[torch.tensor([0, 130, 1])]
         )
         self.assertEqual(sorted(page_ids.tolist()), [0, 2])
 
 
+def _inflight_batch(s, hicache_load_page_ids=None):
+    """A launched batch writing pages 5 and 7, whose load-backs use slot 0."""
+    req = SimpleNamespace(
+        kv=SimpleNamespace(req_pool_idx=1), prefix_len=0, extend_end=8
+    )
+    s.req_to_token_pool.req_to_token[1, :8] = _slots([5, 7]).to(torch.int32)
+    return SimpleNamespace(
+        reqs=[req],
+        hicache_consumer_index=0,
+        hicache_load_page_ids=hicache_load_page_ids,
+    )
+
+
+def _pd_prefill_scheduler(controller_cls, *, enable_staging=False):
+    s = _Scheduler(enable_overlap=True)
+    s.disaggregation_mode = DisaggregationMode.PREFILL
+    s.enable_staging = enable_staging
+    s.tree_cache = SimpleNamespace(cache_controller=object.__new__(controller_cls))
+    return s
+
+
+def _update_inflight_pages(s, batch, *, pp_size=1):
+    with (
+        _platform(is_tpu=True),
+        patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(pp_size=pp_size),
+        ),
+    ):
+        tpu_update_inflight_kv_write_pages(s, batch)
+    return set(s.tpu_inflight_kv_write_page_ids.tolist())
+
+
 class TestUpdateInflightKvWritePages(CustomTestCase):
     def _batch(self, s, hicache_load_page_ids=None):
-        req = SimpleNamespace(
-            kv=SimpleNamespace(req_pool_idx=1), prefix_len=0, extend_end=8
-        )
-        s.req_to_token_pool.req_to_token[1, :8] = _slots([5, 7]).to(torch.int32)
-        return SimpleNamespace(reqs=[req], hicache_load_page_ids=hicache_load_page_ids)
+        return _inflight_batch(s, hicache_load_page_ids)
 
     def test_tracks_the_launched_batch(self):
         s = _Scheduler(enable_overlap=True)
@@ -507,11 +551,11 @@ class TestUpdateInflightKvWritePages(CustomTestCase):
     def test_tracks_the_launched_batch_hicache_load_pages(self):
         # A torch_tpu load scatters on device with the forward, so a later
         # batch must not send its pages before that forward finishes either.
-        s = _Scheduler(enable_overlap=True)
+        from sglang_tpu.tpu_cache_controller import TpuHiCacheController
+
+        s = _pd_prefill_scheduler(TpuHiCacheController)
         batch = self._batch(s, hicache_load_page_ids=torch.tensor([3, 4]))
-        with _platform(is_tpu=True):
-            tpu_update_inflight_kv_write_pages(s, batch)
-        self.assertEqual(set(s.tpu_inflight_kv_write_page_ids.tolist()), {3, 4, 5, 7})
+        self.assertEqual(_update_inflight_pages(s, batch), {3, 4, 5, 7})
 
     def test_no_inflight_batch_clears_the_write_page_ids(self):
         s = _Scheduler(enable_overlap=True)
@@ -519,6 +563,35 @@ class TestUpdateInflightKvWritePages(CustomTestCase):
         with _platform(is_tpu=True):
             tpu_update_inflight_kv_write_pages(s, None)
         self.assertIsNone(s.tpu_inflight_kv_write_page_ids)
+
+
+class TestUpdateInflightPagesAfterLandedLoads:
+    """A DMA controller's load-backs land before the forward launch returns, so
+    the next batch's early send need not avoid their pages."""
+
+    @pytest.mark.parametrize(
+        "controller_cls",
+        [TpuDMAHiCacheController, TpuDMAHybridCacheController],
+        ids=lambda cls: cls.__name__,
+    )
+    def test_landed_load_pages_are_not_held_back(self, controller_cls):
+        s = _pd_prefill_scheduler(controller_cls)
+        batch = _inflight_batch(s, hicache_load_page_ids=torch.tensor([3, 4]))
+        assert _update_inflight_pages(s, batch) == {5, 7}
+
+    @pytest.mark.parametrize("setup", ["staging", "pp", "linker"])
+    def test_without_the_post_launch_wait_load_pages_stay_held_back(self, setup):
+        s = _pd_prefill_scheduler(
+            TpuDMAHiCacheController, enable_staging=setup == "staging"
+        )
+        if setup == "linker":
+            linker_tree = object.__new__(UnifiedRadixCache)
+            linker_tree.cache_controller = s.tree_cache.cache_controller
+            linker_tree.linker = Mock()
+            s.tree_cache = linker_tree
+        batch = _inflight_batch(s, hicache_load_page_ids=torch.tensor([3, 4]))
+        pp_size = 2 if setup == "pp" else 1
+        assert _update_inflight_pages(s, batch, pp_size=pp_size) == {3, 4, 5, 7}
 
 
 class TestMaybeSendCachedPrefixChunk(CustomTestCase):
@@ -757,5 +830,328 @@ class TestEarlySendSkipsHiCacheLoadPages(CustomTestCase):
                 self.assertEqual(sent, expected, (rid, enable_overlap))
 
 
+class _ForwardLaunched(Exception):
+    pass
+
+
+class _LoadBackScheduler(SchedulerDisaggregationPrefillMixin):
+    """Just enough Scheduler state for run_batch to reach the forward launch, with
+    the plugin's early-send hook around maybe_send_cached_prefix_chunk."""
+
+    _on_step_launch = Scheduler._on_step_launch
+
+    def __init__(self):
+        self.scheduler_stage_metrics = None
+        self.metrics_reporter = SimpleNamespace(record_scheduler_active=Mock())
+        self.invariant_checker = Mock()
+        self.forward_ct = 0
+        self._sched_idled = False
+        self.processed_tokens_counter = 0
+        self.scripted_scheduler_hook = None
+        self.profiler_manager = SimpleNamespace(_profile_batch_predicate=Mock())
+        self.forward_sleep_time = None
+        self.disaggregation_mode = DisaggregationMode.PREFILL
+        self.enable_staging = False
+        self.enable_overlap = False
+        self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
+        # Two 64-token prefix pages: slots 0-63 are page 0, slots 64-127 page 1.
+        self.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(128, dtype=torch.int64).unsqueeze(0)
+        )
+        self.send_kv_chunk = Mock()
+
+    def maybe_send_cached_prefix_chunk(self, req, *args, **kwargs):
+        return keep_early_send_during_load_back(
+            SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk,
+            self,
+            req,
+            *args,
+            **kwargs,
+        )
+
+    @property
+    def is_generation(self):
+        raise _ForwardLaunched
+
+
+class TestEarlySendDuringLoadBack(CustomTestCase):
+    def _run_load_back_batch(self, *, hicache_load_page_ids, pp_size=1):
+        scheduler = _LoadBackScheduler()
+        req = SimpleNamespace(
+            prefix_len=128,
+            host_hit_length=0,
+            start_send_idx=0,
+            pending_bootstrap=False,
+            early_send_prefix_end=None,
+            kv=SimpleNamespace(req_pool_idx=0),
+        )
+        batch = SimpleNamespace(
+            reqs=[req],
+            add_inflight_step=Mock(),
+            hicache_consumer_index=0,
+            hicache_load_page_ids=hicache_load_page_ids,
+            extend_num_tokens=32,
+            forward_mode=SimpleNamespace(
+                is_prebuilt=lambda: False, is_extend=lambda: True
+            ),
+            chunked_req=None,
+        )
+        with (
+            _platform(is_tpu=True),
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(pp_size=pp_size),
+            ),
+        ):
+            with self.assertRaises(_ForwardLaunched):
+                Scheduler.run_batch(scheduler, batch)
+        return scheduler, req
+
+    def test_load_back_batch_early_sends_the_prefix_before_loading_pages(self):
+        """A batch that starts a load-back keeps the early send, but it must stop
+        before the first page a load-back is still filling (page 1 here)."""
+        scheduler, req = self._run_load_back_batch(
+            hicache_load_page_ids=torch.tensor([1], dtype=torch.int64)
+        )
+        scheduler.send_kv_chunk.assert_called_once_with(
+            req, last_chunk=False, end_idx=64
+        )
+
+    def test_load_back_batch_without_load_page_list_does_not_early_send(self):
+        """A load-back with no listed pages gives the clip nothing to stop at, so
+        the batch keeps the skip."""
+        scheduler, _ = self._run_load_back_batch(hicache_load_page_ids=None)
+        scheduler.send_kv_chunk.assert_not_called()
+
+    def test_pp_load_back_batch_does_not_early_send(self):
+        """Under PP an earlier microbatch's forward may still write matched pages,
+        which the load page list does not cover, so the batch keeps the skip."""
+        scheduler, _ = self._run_load_back_batch(
+            hicache_load_page_ids=torch.tensor([1], dtype=torch.int64), pp_size=2
+        )
+        scheduler.send_kv_chunk.assert_not_called()
+
+    def test_positional_arguments_reach_the_original(self):
+        """A caller that forwards the original's arguments positionally, as a
+        subclass calling super() may, gets the same decision as a keyword call."""
+        original = Mock()
+        pages = torch.tensor([1], dtype=torch.int64)
+        with patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(pp_size=1),
+        ):
+            keep_early_send_during_load_back(original, "sched", "req", pages, False)
+        original.assert_called_once_with("sched", "req", pages, True)
+        # A batch without a load-back keeps its send under PP too.
+        original.reset_mock()
+        with patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(pp_size=2),
+        ):
+            keep_early_send_during_load_back(original, "sched", "req", pages, True)
+        original.assert_called_once_with("sched", "req", pages, True)
+
+    def test_hook_is_registered_on_the_early_send_method(self):
+        """The hook only takes effect while the plugin registers it on the method
+        run_batch calls; a rename, a dropped registration or an override in
+        Scheduler must fail here, not silently drop the hook."""
+        import pkgutil
+
+        from sglang.srt.plugins.hook_registry import HookType
+        from sglang_tpu.hooks import HOOKS
+
+        (spec,) = early_send_load_back_hook_specs()
+        self.assertIn(spec, HOOKS)
+        self.assertIs(spec[2], HookType.AROUND)
+        self.assertIs(
+            pkgutil.resolve_name(spec[0]),
+            SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk,
+        )
+        self.assertIs(
+            Scheduler.maybe_send_cached_prefix_chunk,
+            SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk,
+        )
+
+
+class _ForwardingLoadBackScheduler(_LoadBackScheduler):
+    """Runs run_batch through an embedding forward and logs each KV send, the
+    forward and each wait on the load event, in order."""
+
+    def __init__(self, *, cache_controller, log):
+        super().__init__()
+        self.future_map = None
+        self.resolve_forward_inputs = Mock()
+        self.enable_unified_cache_external_linker = False
+        self._maybe_report_active_ranks = Mock()
+        self.tree_cache = SimpleNamespace(cache_controller=cache_controller)
+        self.tpu_inflight_kv_write_page_ids = None
+        # The overlap embedding path, without separate streams.
+        self.record_batch_in_overlap = Mock()
+        self.forward_stream_ctx = contextlib.nullcontext()
+        self.use_overlap_streams = False
+        self.enable_unified_memory = False
+
+        def send_kv_chunk(req, last_chunk, end_idx):
+            log.append(("send", end_idx))
+            req.start_send_idx = end_idx
+
+        self.send_kv_chunk = Mock(side_effect=send_kv_chunk)
+
+        def forward(batch):
+            log.append(("forward",))
+            return SimpleNamespace(embeddings=[], pooled_hidden_states=None), False
+
+        self.tp_worker = SimpleNamespace(forward_batch_embedding=forward)
+
+    @property
+    def is_generation(self):
+        return False
+
+
+def _controller(cls, log):
+    """A controller of ``cls`` whose consumer slot 0 holds the batch's load event."""
+    controller = object.__new__(cls)
+    event = SimpleNamespace(synchronize=lambda: log.append(("loads landed",)))
+    controller.layer_done_counter = SimpleNamespace(events=[event, None])
+    return controller
+
+
+class TestEarlySendLoadedPrefix:
+    """Prefix pages 0 and 1 hold 64 tokens each; the build's load-back fills page
+    1, so the early send before the forward stops at token 64."""
+
+    def _run(
+        self,
+        *,
+        controller_cls=None,
+        prefix_len=128,
+        pending_bootstrap=False,
+        enable_staging=False,
+        enable_overlap=False,
+        inflight_page_ids=None,
+        tree_cache=None,
+        pp_size=1,
+    ):
+        log = []
+        scheduler = _ForwardingLoadBackScheduler(
+            cache_controller=_controller(
+                controller_cls or TpuDMAHiCacheController, log
+            ),
+            log=log,
+        )
+        scheduler.enable_staging = enable_staging
+        scheduler.enable_overlap = enable_overlap
+        scheduler.tpu_inflight_kv_write_page_ids = inflight_page_ids
+        if tree_cache is not None:
+            scheduler.tree_cache = tree_cache
+        req = SimpleNamespace(
+            prefix_len=prefix_len,
+            host_hit_length=64,
+            start_send_idx=0,
+            pending_bootstrap=pending_bootstrap,
+            early_send_prefix_end=None,
+            kv=SimpleNamespace(req_pool_idx=0),
+        )
+        batch = SimpleNamespace(
+            reqs=[req],
+            add_inflight_step=Mock(),
+            hicache_consumer_index=0,
+            hicache_load_page_ids=torch.tensor([1], dtype=torch.int64),
+            extend_num_tokens=32,
+            forward_mode=SimpleNamespace(
+                is_prebuilt=lambda: False, is_extend=lambda: True
+            ),
+            chunked_req=None,
+        )
+        with (
+            _platform(is_tpu=True),
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(pp_size=pp_size),
+            ),
+        ):
+            send_loaded_prefix_after_launch(Scheduler.run_batch, scheduler, batch)
+        return log
+
+    @pytest.mark.parametrize(
+        "controller_cls",
+        [TpuDMAHiCacheController, TpuDMAHybridCacheController],
+        ids=lambda cls: cls.__name__,
+    )
+    def test_loaded_prefix_goes_early_once_the_loads_land(self, controller_cls):
+        """The loaded part is sent only after the forward launch and the wait on
+        the build's load event, never before the copy can have landed."""
+        assert self._run(controller_cls=controller_cls) == [
+            ("send", 64),
+            ("forward",),
+            ("loads landed",),
+            ("send", 128),
+        ]
+
+    def test_torch_tpu_controller_keeps_the_loaded_prefix_for_the_final_send(self):
+        """The torch_tpu controller's load event fires before its deferred scatter
+        writes the pages, so waiting on it does not make them safe to send."""
+        from sglang_tpu.tpu_cache_controller import TpuHiCacheController
+
+        assert self._run(controller_cls=TpuHiCacheController) == [
+            ("send", 64),
+            ("forward",),
+        ]
+
+    def test_declined_load_back_stops_at_the_device_prefix(self):
+        """A declined load-back adds nothing to prefix_len, so the send after the
+        forward covers the device prefix and never reaches into the host hit."""
+        assert self._run(prefix_len=64) == [
+            ("forward",),
+            ("loads landed",),
+            ("send", 64),
+        ]
+
+    def test_overlap_holds_back_pages_the_previous_forward_writes(self):
+        """Under overlap the previous forward may still write a matched page; the
+        send after the launch stops before it, like the send before the launch."""
+        log = self._run(
+            enable_overlap=True,
+            inflight_page_ids=torch.tensor([1], dtype=torch.int64),
+        )
+        assert log == [("send", 64), ("forward",), ("loads landed",)]
+
+    @pytest.mark.parametrize("setup", ["staging", "pp", "linker"])
+    def test_unsupported_setups_do_not_wait_or_send_after_the_forward(self, setup):
+        """Staging sends into slots fixed at the first batch, PP stages share no
+        load ordering with this send, and a cache linker numbers its own loads;
+        none of them waits on the controller or sends the loaded part early."""
+        if setup == "staging":
+            kwargs = {"enable_staging": True}
+        elif setup == "pp":
+            kwargs = {"pp_size": 2}
+        else:
+            linker_tree = object.__new__(UnifiedRadixCache)
+            linker_tree.cache_controller = _controller(TpuDMAHiCacheController, [])
+            linker_tree.linker = Mock()
+            kwargs = {"tree_cache": linker_tree}
+        log = self._run(**kwargs)
+        assert ("loads landed",) not in log
+        assert ("send", 128) not in log
+
+    def test_request_awaiting_bootstrap_is_not_sent(self):
+        """A request whose decode side has not bootstrapped has no transfer to
+        send into yet, so it gets no send before or after the forward."""
+        assert self._run(pending_bootstrap=True) == [("forward",), ("loads landed",)]
+
+    def test_hook_is_registered_on_run_batch(self):
+        """The hook only takes effect while the plugin registers it on the method
+        the event loops call; a rename or a dropped registration must fail here."""
+        import pkgutil
+
+        from sglang.srt.plugins.hook_registry import HookType
+        from sglang_tpu.hooks import HOOKS
+
+        (spec,) = early_send_loaded_prefix_hook_specs()
+        assert spec in HOOKS
+        assert spec[2] is HookType.AROUND
+        assert pkgutil.resolve_name(spec[0]) is Scheduler.run_batch
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__, "-v"]))

@@ -49,6 +49,7 @@ from sglang_tpu.allocator_tpu import (
 from sglang_tpu.kv_free_fence import (
     KVFreeFence,
     deferred_dma_read,
+    get_kv_free_fence,
     install_kv_free_fence,
 )
 
@@ -300,6 +301,31 @@ class TestKVFreeFence(CustomTestCase):
         )
         with self.assertRaises(ValueError):
             _install(generic, synchronize_device=lambda: None)
+
+    def test_get_kv_free_fence_returns_concrete_fence_or_rejects_foreign(self):
+        from contextlib import nullcontext
+
+        class _ForeignFence:
+            def forward_write_target(self):
+                return nullcontext()
+
+            def freeing_values_written_before(self, write_horizon):
+                return nullcontext()
+
+        allocator = TpuPagedTokenToKVPoolAllocator(
+            size=4 * PAGE,
+            page_size=PAGE,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        self.assertIsNone(get_kv_free_fence(allocator))
+        fence = _install(allocator, synchronize_device=lambda: None)
+        self.assertIs(get_kv_free_fence(allocator), fence)
+        allocator.kv_free_fence = _ForeignFence()
+        with self.assertRaises(TypeError):
+            get_kv_free_fence(allocator)
 
     def test_install_allows_only_spec_algorithms_whose_result_copy_follows_kv(self):
         """copy_done covers a KV write only if a copied tensor is computed after
@@ -831,20 +857,57 @@ class TestPPFenceGate(CustomTestCase):
     """The PP fence is installed only on TPU, under PP, in the loops that drive
     it, with a TPU DMA HiCache backend; every other server keeps none."""
 
-    def _scheduler(self, *, device="tpu", mode="prefill", dma=True):
+    def _scheduler(self, *, device="tpu", mode="prefill"):
         from sglang.srt.disaggregation.mode import DisaggregationMode
+        from sglang.srt.managers.scheduler_components.backend_extension import (
+            SchedulerExtension,
+        )
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
         scheduler = Scheduler.__new__(Scheduler)
-        scheduler.device = device
+        scheduler.scheduler_extension = (
+            TpuSchedulerExtension() if device == "tpu" else SchedulerExtension()
+        )
         scheduler.enable_overlap = False
+        scheduler.enable_hierarchical_cache = True
         scheduler.disaggregation_mode = DisaggregationMode(mode)
-        scheduler._uses_tpu_dma_hicache = lambda: dma
         return scheduler
 
+    @staticmethod
+    def _hicache_io_backend(name):
+        return patch(
+            "sglang_tpu.scheduler_extension.get_memory",
+            return_value=SimpleNamespace(hicache_io_backend=name),
+        )
+
     def test_gate(self):
-        def needs(pp_size=2, **kwargs):
-            with get_parallel().override(pp_size=pp_size):
-                return self._scheduler(**kwargs)._needs_kv_free_fence()
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        def needs(pp_size=2, dma=True, **kwargs):
+            with (
+                get_parallel().override(pp_size=pp_size),
+                self._hicache_io_backend("raiden" if dma else "kernel"),
+            ):
+                scheduler = self._scheduler(**kwargs)
+                inputs = dict(
+                    forward_may_outlive_scheduling=(
+                        scheduler._forward_may_outlive_scheduling()
+                    ),
+                    disaggregation_mode=scheduler.disaggregation_mode,
+                    enable_hierarchical_cache=scheduler.enable_hierarchical_cache,
+                )
+                ext = scheduler.scheduler_extension
+                if isinstance(ext, TpuSchedulerExtension):
+                    return ext._needs_kv_free_fence(**inputs)
+                # Other platforms' extensions never build the fence.
+                fence = ext.create_kv_free_fence(
+                    allocator=None,
+                    device_module=None,
+                    spec_algorithm=None,
+                    tree_cache=None,
+                    **inputs,
+                )
+                return fence is not None
 
         self.assertTrue(needs(mode="prefill"))
         self.assertTrue(needs(mode="null"))
@@ -881,14 +944,9 @@ class TestPPFenceGate(CustomTestCase):
         scheduler = self._scheduler(mode=mode)
         scheduler.token_to_kv_pool_allocator = allocator
         scheduler.spec_algorithm = spec_algorithm
-        scheduler.tpu_async_copy_worker = None
         scheduler.device_module = SimpleNamespace(synchronize=_no_device_sync)
         scheduler.tree_cache = SimpleNamespace(cache_controller=None)
-        memory = SimpleNamespace(hicache_io_backend="raiden")
-        with (
-            patch("sglang.srt.managers.scheduler.get_memory", return_value=memory),
-            get_parallel().override(pp_size=2),
-        ):
+        with self._hicache_io_backend("raiden"), get_parallel().override(pp_size=2):
             scheduler.maybe_init_kv_free_fence()
         return scheduler, allocator
 
@@ -929,15 +987,15 @@ class TestPPFenceGate(CustomTestCase):
 
 
 class TestTpuImportOrder(CustomTestCase):
-    def test_swa_allocator_imports_first_on_tpu(self):
-        # On TPU the SWA allocator imports the TPU allocator, which imports the
-        # fence; the fence must not import the unified cache components then.
+    def test_tpu_allocator_import_stays_clear_of_the_unified_cache(self):
+        # The TPU allocator imports the fence at module level; neither may import
+        # the unified cache components, which reach back into the allocators.
         script = textwrap.dedent("""
-            import sglang.srt.utils
-            sglang.srt.utils.is_tpu = lambda: True
-            import sglang.srt.mem_cache.allocator.swa
             import sys
+            import sglang_tpu.allocator_tpu
             assert "sglang_tpu.kv_free_fence" in sys.modules
+            unified = [m for m in sys.modules if m.startswith("sglang.srt.mem_cache.unified")]
+            assert not unified, unified
             """)
         completed = subprocess.run(
             [sys.executable, "-c", script],

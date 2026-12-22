@@ -346,7 +346,8 @@ def test_each_server_serves_on_the_reservation_or_binds_after_its_release(
             ServerArgs(model_path="dummy", host=HOST, port=port),
             tokenizer_manager,
             None,
-            None,
+            # Several workers unlink this instance's pushed-counts files.
+            SimpleNamespace(instance_id=f"port-reservation-{port}"),
             [{}],
             None,
             reserved_socket=reserved_socket,
@@ -423,6 +424,35 @@ def test_uvicorn_serves_on_a_bound_socket_it_did_not_listen_on():
         thread.join(timeout=60)
         reserved_socket.close()
     assert b"404 Not Found" in response
+
+
+def test_node_rank_reassignment_skips_http_port_reservation(monkeypatch):
+    """When the platform may reassign node_rank during launch, rank 0 may move
+    and bind this port for forwarding, so _reserve_http_socket leaves it unbound."""
+    port = get_free_port()
+    args = ServerArgs(
+        model_path="dummy",
+        host=HOST,
+        port=port,
+        nnodes=2,
+        node_rank=0,
+    )
+    monkeypatch.setattr(
+        http_server.current_platform, "may_reassign_node_rank", lambda _args: True
+    )
+    assert http_server._reserve_http_socket(args) is None
+    assert _bind_error(HOST, port) is None
+
+    monkeypatch.setattr(
+        http_server.current_platform, "may_reassign_node_rank", lambda _args: False
+    )
+    reserved = http_server._reserve_http_socket(args)
+    assert reserved is not None
+    try:
+        err = _bind_error(HOST, port)
+        assert err is not None and err.errno == errno.EADDRINUSE
+    finally:
+        reserved.close()
 
 
 if __name__ == "__main__":

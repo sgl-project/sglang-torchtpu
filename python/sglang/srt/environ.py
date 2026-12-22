@@ -764,6 +764,8 @@ class Envs:
     # Most per-request states the detokenizer keeps; past it, the oldest is
     # evicted. See https://github.com/sgl-project/sglang/issues/2812
     SGLANG_DETOKENIZER_MAX_STATES = EnvInt(1 << 16)
+    # Byte-level BPE tokenizers decode each row's own ids (detokenize_byte_tables).
+    SGLANG_DETOKENIZER_BYTE_TABLES = EnvBool(True)
 
     # ===================================================================
     # Overlap scheduler and pipeline parallelism
@@ -2741,9 +2743,6 @@ class Envs:
     # structural, so the VL wrappers undo the slice in _restore_full_rope_cache
     # (the config cannot tell -- the text checkpoint carries mrope_section too).
     SGLANG_TPU_ENABLE_ROPE_CACHE_SLICE = EnvBool(False)
-    # INT4 MoE kernel mode. Unset: W4A16 group dots. "vmem-bf16": dequantize in
-    # VMEM, one bf16 dot per tile. "vmem-fp8": fp8 weight tiles and activations.
-    SGLANG_TPU_INT4_MOE_MODE = EnvStr(None)
     SGLANG_TPU_REQ_TO_TOKEN_ON_HOST = EnvBool(True)
 
     # Workaround for a TPU v7 warmup crash; disable to debug the root cause.

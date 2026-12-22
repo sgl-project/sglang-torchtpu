@@ -20,6 +20,8 @@ from sglang.srt.plugins.hook_registry import HookRegistry
 from sglang_tpu.fp8_linear import (
     prepare_tpu_online_fp8_linear_weights,
 )
+from sglang_tpu.quantization.dense_fp8 import TpuDenseFp8LinearMethod
+from sglang_tpu.quantization.moe import TpuFp8MoEMethod
 from sglang_tpu.rl.fp8_reload import (
     check_reload_complete_around_postprocess,
     hook_specs,
@@ -39,7 +41,7 @@ class TestTpuFp8Reload(unittest.TestCase):
         saved_hooks = {k: list(v) for k, v in HookRegistry._hooks.items()}
         saved_patched = set(HookRegistry._patched)
         saved_attrs: list[tuple[type, str, bool, object]] = []
-        for cls in (Fp8LinearMethod, Fp8MoEMethod):
+        for cls in (Fp8LinearMethod, TpuDenseFp8LinearMethod, Fp8MoEMethod):
             for attr in (
                 "process_weights_after_loading",
                 "restore_weights_before_loading",
@@ -112,7 +114,6 @@ class TestTpuFp8Reload(unittest.TestCase):
             weight_block_size=[128, 128],
         )
         with (
-            patch.object(fp8_mod, "_is_tpu", True),
             patch.object(fp8_mod, "_is_cpu", False),
             patch.object(fp8_mod, "_is_fp8_fnuz", False),
             patch.object(fp8_mod, "dispatch_w8a8_block_fp8_linear", return_value=None),
@@ -121,7 +122,7 @@ class TestTpuFp8Reload(unittest.TestCase):
                 "sglang_tpu.fp8_linear._get_tpu_fp8_runtime", return_value="channelwise"
             ),
         ):
-            method = Fp8LinearMethod(cfg)
+            method = TpuDenseFp8LinearMethod(cfg)
             layer = nn.Module()
             layer.quant_method = method
             method.create_weights(
@@ -313,7 +314,6 @@ class TestTpuFp8Reload(unittest.TestCase):
                 param.weight_loader(param, tensor)
 
         with (
-            patch.object(fp8_mod, "_is_tpu", True),
             patch.object(fp8_mod, "_is_cpu", False),
             patch.object(fp8_mod, "_is_hip", False),
             patch.object(fp8_mod, "_use_aiter", False),
@@ -322,6 +322,10 @@ class TestTpuFp8Reload(unittest.TestCase):
             patch.object(Fp8MoEMethod, "process_weights_after_loading_block_quant"),
             patch.object(
                 fp8_mod, "get_moe_runner_backend", return_value=fake_runner_backend
+            ),
+            patch(
+                "sglang_tpu.quantization.moe.get_moe_runner_backend",
+                return_value=fake_runner_backend,
             ),
             patch(
                 "sglang_tpu.fp8_moe.get_parallel",
@@ -339,7 +343,7 @@ class TestTpuFp8Reload(unittest.TestCase):
                 "sglang_tpu.fp8_moe_fused_rs.prepare_fp8_fused_rs", return_value=False
             ),
         ):
-            method = Fp8MoEMethod(cfg)
+            method = TpuFp8MoEMethod(cfg)
             layer = nn.Module()
             layer.quant_method = method
             layer.num_local_experts = num_experts
@@ -480,6 +484,43 @@ class TestTpuFp8Reload(unittest.TestCase):
             run_session(load_skipped=False)
         run_session(load_skipped=True)
         self.assertTrue(torch.isfinite(skipped.weight.float()).all())
+
+    def _online_fp8_linear(self):
+        layer = nn.Module()
+        layer.orig_dtype = torch.bfloat16
+        layer.weight = ModelWeightParameter(
+            data=torch.randn(32, 64, dtype=torch.bfloat16),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=_loader_fn,
+        )
+        record_fp8_linear_before_process(None, layer)
+        prepare_tpu_online_fp8_linear_weights(layer, dtype=_FP8)
+        return layer
+
+    def test_restore_frees_the_old_buffer_before_reallocating(self):
+        """The served buffer is freed, not left live beside the reload buffer."""
+        layer = self._online_fp8_linear()
+        param = layer.weight
+        served = param.data
+        self.assertGreater(served.untyped_storage().nbytes(), 0)
+
+        restore_reload_params(layer)
+
+        self.assertEqual(served.untyped_storage().nbytes(), 0)
+        self.assertIs(layer.weight, param)
+        self.assertEqual(tuple(param.shape), (32, 64))
+        self.assertEqual(param.dtype, torch.bfloat16)
+
+    def test_restore_keeps_storage_another_tensor_uses(self):
+        layer = self._online_fp8_linear()
+        layer.register_buffer("alias", layer.weight.data.view(-1), persistent=False)
+        before = layer.alias.clone()
+
+        restore_reload_params(layer)
+
+        self.assertGreater(layer.alias.untyped_storage().nbytes(), 0)
+        self.assertTrue(torch.equal(layer.alias, before))
 
 
 if __name__ == "__main__":

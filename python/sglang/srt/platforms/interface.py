@@ -27,6 +27,10 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.managers.io_struct import ProfileReq
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+    from sglang.srt.mem_cache.registry import RadixCacheFactory, TreeCacheBuildContext
+    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfigurator
+    from sglang.srt.observability.profiling_session import VendorProfileContext
 
 # Re-export for convenience
 __all__ = [
@@ -75,6 +79,26 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     piecewise_graph: bool = False
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
+    # Fork-local fields below; each default is today's non-TPU behaviour, so
+    # unlike the upstream fields some default to True.
+    # DP gather/scatter supports only equal per-rank blocks (DpPaddingMode.MAX_LEN).
+    uniform_dp_padding: bool = False
+    # Compiled programs must be identical on every rank; no rank-dependent branches.
+    # Requires uniform_dp_padding: rank-uniform gather/scatter use equal slots.
+    rank_uniform_graphs: bool = False
+    # Device tensors can be sent point-to-point without a host copy.
+    device_p2p: bool = True
+    # all_reduce goes straight to the registered in-place custom op, ahead of
+    # every device communicator and fast path: Dynamo cannot trace a raw
+    # torch.distributed (c10d functional) all-reduce on the device (e.g. TPU).
+    all_reduce_via_registered_op: bool = False
+    # maybe_compile leaves free-standing tensor helpers eager instead of
+    # torch.compile-ing them.
+    eager_helpers: bool = False
+
+    def __post_init__(self):
+        if self.rank_uniform_graphs and not self.uniform_dp_padding:
+            raise ValueError("rank_uniform_graphs requires uniform_dp_padding")
 
 
 class WeightUpdateReceiver:
@@ -120,6 +144,80 @@ class SRTPlatform(DeviceMixin):
         """
         pass
 
+    def may_reassign_node_rank(self, server_args) -> bool:
+        """Whether launch-time topology normalization may reassign node_rank."""
+        return False
+
+    # ------------------------------------------------------------------
+    # Launch (the launching process on each node, or the Ray driver)
+    # ------------------------------------------------------------------
+
+    def prepare_launch(self, server_args) -> None:
+        """Prepare this node's launch before any worker process starts.
+
+        Called once per node by the process that launches the workers, after
+        the server args are resolved and checked and before they are
+        published. Unlike ``apply_server_args_defaults``, which runs whenever
+        a ServerArgs is resolved, this runs only for a real launch, so it may
+        talk to the other nodes (e.g. a topology rendezvous that reassigns
+        ``node_rank``; see ``may_reassign_node_rank``) and export environment
+        the workers inherit. Record changed fields with ``declare_resolution``.
+        """
+        pass
+
+    def get_follower_serving_context(self, server_args) -> AbstractContextManager[bool]:
+        """Context held on a ``node_rank >= 1`` node while its schedulers run.
+
+        Entered unless a node-local Rust listener owns the node's serving
+        port. Yields True when the platform serves that port itself (e.g. it
+        forwards it to the node that ``prepare_launch`` made rank 0); core then
+        binds no dummy health server. Leaving the context releases the port.
+        """
+        return nullcontext(False)
+
+    def get_ray_device_key(self) -> str:
+        """Ray resource that holds one accelerator of this platform.
+
+        ``"GPU"`` is Ray's built-in resource (``num_gpus``); any other name is
+        requested as a custom resource in the placement-group bundles and the
+        scheduler actors' ``resources``.
+        """
+        return "GPU"
+
+    def get_ray_actor_options(self, server_args) -> dict[str, Any]:
+        """Extra ``.options()`` kwargs for every Ray scheduler actor.
+
+        Ray actors do not inherit the driver's environment, so a platform
+        delivers what its workers need here, e.g.
+        ``{"runtime_env": {"env_vars": {...}}}``. The accelerator reservation
+        comes from ``get_ray_device_key``.
+        """
+        return {}
+
+    def prepare_ray_launch(self, server_args, *, nnodes: int) -> tuple[Any, int]:
+        """Called on the Ray driver before the placement group is laid out.
+
+        May inspect the live cluster, e.g. to resolve ``nnodes`` (0 asks for
+        auto-detection) or to stash values the actors need on a replaced
+        record (``ServerArgs.replace_resolved``); the driver's published config
+        is not updated. Returns the server args the actors receive and the
+        number of nodes to lay out.
+        """
+        return server_args, nnodes
+
+    def get_ray_bundle_order(
+        self, placement_group, nnodes: int
+    ) -> Optional[tuple[list[int], str]]:
+        """Map node ranks to placement-group bundles for a Ray launch.
+
+        Returns ``(bundle_for_node, rank0_node_ip)``: ``bundle_for_node[k]`` is
+        the bundle that hosts node rank ``k``, and ``rank0_node_ip`` is the IP
+        of node rank 0, which must be the Engine's node. None keeps the
+        default: the Engine's bundle is node 0, then the other bundles in
+        index order.
+        """
+        return None
+
     supports_mamba_extra_buffer: bool = False
 
     def supports_mamba_prefix_cache(self, model_config) -> bool:
@@ -152,6 +250,16 @@ class SRTPlatform(DeviceMixin):
     # Subsystem factory methods
     # ------------------------------------------------------------------
 
+    def get_vendor_profiler(self, activity: str, context: VendorProfileContext):
+        """Build an optional vendor profiler, with no work until start().
+
+        The profiler owns its artifacts and implements stop(export=...) so
+        rollback can release vendor resources without exporting a trace.
+        Set `replaces_torch_profiler = True` on the returned profiler when it
+        must run in place of the Torch collector.
+        """
+        return None
+
     def get_default_attention_backend(self) -> str:
         """Return the default attention backend name for this platform."""
         raise NotImplementedError
@@ -159,6 +267,25 @@ class SRTPlatform(DeviceMixin):
     def get_default_speculative_draft_attention_backend(self, algorithm: str) -> str:
         """Return the default draft attention backend for an algorithm."""
         raise NotImplementedError
+
+    def get_default_vision_attention_backend(self) -> Optional[str]:
+        """Default multimodal (ViT) attention backend; None keeps the built-in
+        per-device choice in ``VisionAttention._determine_attention_backend``."""
+        return None
+
+    def get_mm_embed_policy_cls(self, *, default: type) -> type:
+        """Class of the multimodal embed policy (``MultimodalEmbedPolicy``):
+        how prefill encodes multimodal items and places their embeddings.
+        ``default`` is the in-tree policy; a platform may return a subclass."""
+        return default
+
+    def get_scheduler_extension_cls(self) -> type:
+        """Class of the per-scheduler backend collaborators (SchedulerExtension)."""
+        from sglang.srt.managers.scheduler_components.backend_extension import (
+            SchedulerExtension,
+        )
+
+        return SchedulerExtension
 
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.
@@ -278,6 +405,30 @@ class SRTPlatform(DeviceMixin):
         pool from the device pool's buffer info."""
         return None
 
+    def get_hicache_controller_cls(
+        self, io_backend: str, *, default: type
+    ) -> Optional[type]:
+        """Return the HiCache controller class for ``io_backend``, or None for
+        ``default``, the class ``create_for_backend`` was called on. A backend
+        that needs its own controller (e.g. one with no device streams)
+        returns a subclass of ``HiCacheController``."""
+        return None
+
+    def get_hicache_radix_cache_factory(
+        self, ctx: TreeCacheBuildContext
+    ) -> Optional[RadixCacheFactory]:
+        """Return a factory for this platform's own HiCache prefix cache, or
+        None for the built-in selection (``UnifiedRadixCache`` with HiCache).
+
+        For an io backend whose host transfers need another tree. Asked by
+        ``default_radix_cache_factory`` when hierarchical caching is on, after
+        the LMCache, external-linker, pure-SWA, and FlexKV caches. The factory is
+        called with ``ctx``, like one given to ``register_radix_cache_backend``,
+        and registers the cache's layer transfer counter with
+        ``ctx.tp_worker`` as the built-in path does.
+        """
+        return None
+
     def get_hybrid_cache_controller_cls(self, io_backend: str) -> Optional[type]:
         """Return the hybrid HiCache controller class for ``io_backend`` when
         it needs its own (e.g. a backend with no device streams); None uses the
@@ -312,6 +463,35 @@ class SRTPlatform(DeviceMixin):
         inside ``SWATokenToKVPoolAllocator``. The in-tree allocator already
         falls back to torch-native kernels when ``capabilities.supports_triton``
         is False, so most platforms need no override.
+        """
+        return None
+
+    def get_pool_configurator_cls(
+        self,
+        kvc: KVCacheConfigurator,
+        *,
+        default: type[MemoryPoolConfigurator],
+    ) -> Optional[type[MemoryPoolConfigurator]]:
+        """Return the pool configurator class for ``kvc``, or None for ``default``.
+
+        The configurator turns the profiled KV budget into pool sizes: what a
+        token costs in each pool and what comes off the budget first.
+        ``default`` is the in-tree class chosen for ``kvc``
+        (``DefaultPoolConfigurator``, ``HybridSWAPoolConfigurator``, ...). A
+        platform whose KV pool (``get_kv_pool_cls``) stores a token in a
+        different number of bytes, or keeps fixed buffers beside it, returns a
+        subclass, usually of ``default``. ``None`` (the default) keeps
+        ``default``.
+
+        The class is constructed as ``cls(kvc)`` where a configurator sizes
+        the KV pools: the split of the profiled budget, its re-derivation
+        under a token cap, the ``max_running_requests`` finalization, and the
+        KV estimate of paged-experts auto sizing. Sizing that does not use a
+        configurator, such as the unified-memory storage plan or the replay of
+        a recorded pool configuration, does not consult it. A subclass
+        keeps the base contract: ``calculate_pool_sizes_from_max_tokens``
+        returns at most the tokens it is given, and
+        ``finalize_with_max_running_requests`` returns the final config.
         """
         return None
 
@@ -434,6 +614,31 @@ class SRTPlatform(DeviceMixin):
         to use the default config."""
         return None
 
+    def get_lm_head_row_bucket_fn(self) -> Optional[Callable[[int], int]]:
+        """Return the row count an eager LM head runs ``rows`` rows at, or None.
+
+        For platforms whose eager ops compile one program per input shape:
+        ``LogitsProcessor`` zero-pads the LM-head rows to ``fn(rows)`` outside
+        ``torch.compile`` and slices the logits back to ``rows``, so a batch
+        that drains one request at a time compiles a few programs, not one per
+        size. Read once per ``LogitsProcessor``; None keeps every row count.
+        """
+        return None
+
+    def get_w8a8_block_fp8_linear_fn(
+        self, *, weight_block_size: Optional[list[int]], act_scale_ue8m0: bool
+    ) -> Optional[Callable[..., torch.Tensor]]:
+        """Return this platform's W8A8 block-FP8 dense linear, or None to keep
+        the built-in choice.
+
+        Asked by ``dispatch_w8a8_block_fp8_linear`` once per quantization
+        method, before ``--fp8-gemm-backend`` is read. The function takes the
+        built-in kernels' arguments ``(input, weight, block_size, weight_scale,
+        input_scale=None, bias=None)``. ``weight_block_size`` is None when the
+        caller does not know the layout yet.
+        """
+        return None
+
     # ------------------------------------------------------------------
     # Speculative decoding support (safe conservative defaults)
     # ------------------------------------------------------------------
@@ -511,6 +716,18 @@ class SRTPlatform(DeviceMixin):
         is striped like DCP over the attention cp group."""
         return False
 
+    def dcp_draft_pool_uses_token_pages(self) -> bool:
+        """Whether a speculative draft's KV pool, which is unsharded and spans
+        the allocator's widened locs under decode context parallelism, pages
+        that space at ``page_size`` rather than ``page_size * attn_dcp_size``.
+        The pool then pads ``attn_dcp_size - 1`` extra pages for the allocator's
+        reserved widened page 0 (KVCacheConfigurator.pool_pad_tokens)."""
+        return False
+
+    def dcp_shards_dsa_draft(self) -> bool:
+        """Whether a DSA EAGLE/NEXTN draft shards its KV like the DCP target."""
+        return False
+
     def dcp_replicates_q_heads(self) -> bool:
         """Whether ``--dcp-replicate-q-proj`` applies to GQA/MHA attention."""
         return False
@@ -519,6 +736,14 @@ class SRTPlatform(DeviceMixin):
         """Whether the MLA model forward runs decode context parallelism itself
         (query all-gather, extend KV gather, log-sum-exp merge). False when the
         attention backend does all three inside its own forward."""
+        return True
+
+    def uses_gpu_deepseek_dsa_defaults(self) -> bool:
+        """Whether DeepSeek DSA argument resolution applies CUDA/ROCm GPU defaults.
+
+        Platforms that resolve DeepSeek DSA in their own platform hook (e.g. TPU)
+        override this to False.
+        """
         return True
 
     # TODO(yinlin09): needs an upstream seam issue; carry it as a sglang_tpu/hooks/
@@ -588,7 +813,9 @@ class SRTPlatform(DeviceMixin):
     def prepare_worker(
         self, server_args, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
     ) -> None:
-        """Configure this worker's backend coordinates before device initialization."""
+        """Bootstrap the backend in a scheduler worker process (its coordinates,
+        per-rank environment and runtime), before distributed initialization and
+        plugin loading. Every platform's worker calls it."""
         pass
 
     def on_warmup_complete(self) -> None:

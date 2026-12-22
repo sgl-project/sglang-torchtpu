@@ -9,6 +9,9 @@ passes. Traces go to SGLANG_TORCH_PROFILER_DIR.
 - Stages follow the engine's role. A PD prefill engine captures prefill only,
   a PD decode engine decode only, and any other engine both. Upstream waits
   for both stages, so a PD engine would otherwise never finish.
+- Each profiled step writes a JSON line to
+  ``batch_composition_stats_<profile_id>_<stage>_<rank parts>.json`` inside
+  the trace output directory with the same ``batch_id`` emitted on the step span.
 - After its last stage is flushed, each rank writes
   ``.xprof-done-<rank parts>`` beside the traces. The file holds the number of
   ranks in the engine, so a collector knows how many markers to wait for.
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 import functools
 import time
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 import torch
@@ -31,10 +35,13 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_disagg
+from sglang_tpu import profile_batch_stats
+from sglang_tpu import profiler as tpu_profiler
 from sglang_tpu._logging import get_logger
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.profile_metadata import clean_req_id
 
 logger = get_logger(__name__)
 
@@ -48,6 +55,8 @@ DONE_MARKER_PREFIX = ".xprof-done"
 
 # Set on a manager armed here: the stages it still has to capture.
 _PENDING_ATTR = "_tpu_profile_auto_pending"
+_BATCH_COUNTER_ATTR = "_tpu_profile_auto_batch_counter"
+_ACTIVE_STATS_PATH_ATTR = "_tpu_profile_auto_active_stats_path"
 
 # Set by install(), which runs once per scheduler process.
 _is_installed = False
@@ -97,6 +106,11 @@ def _arm(manager: SchedulerProfilerManager) -> None:
             f"SGLANG_TPU_PROFILE_AUTO_STEPS must be at least 1, got {steps}"
         )
 
+    # Fail fast on malformed SGLANG_TPU_PROFILE_OPTIONS at launch rather than
+    # logging a warning and finishing the run with missing traces.
+    if tpu_envs.SGLANG_TPU_PROFILE_OPTIONS.get():
+        tpu_profiler.resolve_tpu_profile_options()
+
     stages = _STAGES_BY_PD_ROLE.get(get_disagg().disaggregation_mode, _ALL_STAGES)
     result = manager._init_profile(
         output_dir=None,
@@ -113,12 +127,49 @@ def _arm(manager: SchedulerProfilerManager) -> None:
         return
 
     setattr(manager, _PENDING_ATTR, set(stages))
+    setattr(manager, _BATCH_COUNTER_ATTR, 0)
+    setattr(manager, _ACTIVE_STATS_PATH_ATTR, None)
+    profile_batch_stats.clear_active_steps()
     logger.info(
         "Auto profiling armed for %s, %d step(s) each. Traces will be saved to: %s",
         ", ".join(stages),
         steps,
         manager.torch_profiler_output_dir,
     )
+
+
+def _next_batch_id(manager: SchedulerProfilerManager, batch: Any) -> int:
+    forward_ct = manager.get_forward_ct()
+    if forward_ct and forward_ct > 0:
+        return int(forward_ct)
+    forward_iter = getattr(batch, "forward_iter", None)
+    if forward_iter is not None and int(forward_iter) > 0:
+        return int(forward_iter)
+    batch_ct = getattr(manager, _BATCH_COUNTER_ATTR, 0) + 1
+    setattr(manager, _BATCH_COUNTER_ATTR, batch_ct)
+    return batch_ct
+
+
+def _open_batch_stats_file(
+    manager: SchedulerProfilerManager, stage: str
+) -> Optional[Path]:
+    """Create/truncate ``batch_composition_stats_<profile_id>_<stage>_<rank parts>.json``."""
+    out_dir = getattr(manager, "torch_profiler_output_dir", None)
+    if out_dir is None:
+        return None
+    rank_suffix = "-".join(manager._rank_parts())
+    profile_id = clean_req_id(getattr(manager, "profile_id", None) or "")
+    id_part = f"_{profile_id}" if profile_id else ""
+    stats_path = (
+        out_dir / f"batch_composition_stats{id_part}_{stage}_{rank_suffix}.json"
+    )
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stats_path.write_text("", encoding="utf-8")
+    except Exception:
+        logger.warning("Failed to initialize batch composition stats", exc_info=True)
+        return None
+    return stats_path
 
 
 def _write_done_marker(manager: SchedulerProfilerManager) -> None:
@@ -148,11 +199,32 @@ def _profile_batch_predicate(
 ) -> None:
     pending = _pending_stages(self)
     stage = _stage_name(batch.forward_mode)
-    if pending is not None and stage is not None and stage not in pending:
+    if pending is None:
+        upstream(self, batch)
+        return
+
+    batch_id = _next_batch_id(self, batch)
+    if stage is not None and stage not in pending:
         # Not ours to capture. Upstream would also end a running decode
         # capture early on the first prefill batch after prefill's capture.
+        if self.profile_in_progress:
+            profile_batch_stats.enqueue_active_step(
+                batch_id, getattr(self, _ACTIVE_STATS_PATH_ATTR, None)
+            )
         return
+
+    was_starting = (
+        stage == "prefill" and getattr(self, "profiler_prefill_ct", 0) == 0
+    ) or (stage == "decode" and getattr(self, "profiler_decode_ct", 0) == 0)
     upstream(self, batch)
+    # PREBUILT is a PD-decode placeholder that returns before ModelRunner.forward,
+    # so no step span will consume a queued batch_id.
+    if self.profile_in_progress and not batch.forward_mode.is_prebuilt():
+        stats_path = getattr(self, _ACTIVE_STATS_PATH_ATTR, None)
+        if stage is not None and (was_starting or stats_path is None):
+            stats_path = _open_batch_stats_file(self, stage)
+            setattr(self, _ACTIVE_STATS_PATH_ATTR, stats_path)
+        profile_batch_stats.enqueue_active_step(batch_id, stats_path)
 
 
 def _stop_profile(
@@ -160,6 +232,8 @@ def _stop_profile(
     self: SchedulerProfilerManager,
     stage: Optional[ForwardMode] = None,
 ):
+    setattr(self, _ACTIVE_STATS_PATH_ATTR, None)
+    profile_batch_stats.clear_active_steps()
     result = upstream(self, stage=stage)
     pending = _pending_stages(self)
     if not pending or stage is None or result is None or not result.success:

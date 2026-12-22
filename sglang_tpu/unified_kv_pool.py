@@ -16,7 +16,7 @@ import logging
 import math
 import sys
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -43,8 +43,9 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
+from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.kv_free_fence import HeldPages
+from sglang_tpu.kv_free_fence import HeldPages, get_kv_free_fence
 from sglang_tpu.kv_mxint8 import GROUP_SIZE as MXINT8_DEFAULT_GROUP_SIZE
 from sglang_tpu.kv_mxint8 import cache_bytes_per_token as mxint8_cache_bytes_per_token
 from sglang_tpu.kv_pool import (
@@ -55,22 +56,6 @@ from sglang_tpu.kv_pool import (
 from sglang_tpu.tpu_dma_hicache import is_tpu_dma_hicache_backend
 
 logger = logging.getLogger(__name__)
-
-_shared_kv_spec_validators: Dict[type, Callable[[object], Optional[str]]] = {}
-
-
-def register_shared_kv_speculation(
-    algorithm_cls: type, validator: Callable[[object], Optional[str]]
-) -> None:
-    """Register speculation that borrows the target pool and allocator.
-
-    The validator returns an unsupported reason or None. Separate draft pools
-    need their own sizing and mapping support and must not use this registry.
-    """
-    previous = _shared_kv_spec_validators.get(algorithm_cls)
-    if previous is not None and previous is not validator:
-        raise ValueError(f"Shared KV speculation already registered: {algorithm_cls}")
-    _shared_kv_spec_validators[algorithm_cls] = validator
 
 
 def num_swa_groups(num_full_layers: int, num_swa_layers: int) -> int:
@@ -350,17 +335,10 @@ def _unsupported_reason(kvc) -> Optional[str]:
     disagg_backend = getattr(disagg, "disaggregation_transfer_backend", None)
     pool_cls = kvc._tpu_mha_pool_class()
     spec_algo = kvc.spec_algorithm
-    # Speculation that borrows the target pool and allocator (for example an
-    # out-of-tree algorithm that drafts in the target pool) registers a
-    # validator; it builds no separate draft pool.
-    shared_spec_validator = _shared_kv_spec_validators.get(type(spec_algo))
-    spec_reason = (
-        shared_spec_validator(kvc) if shared_spec_validator is not None else None
-    )
     supported_spec = (
         spec_algo.is_none()
         or _is_supported_draft_spec(spec_algo)
-        or shared_spec_validator is not None
+        or spec_algo.supports_tpu_unified_kv_pool()
     )
     draft_mc = _resolve_draft_model_config(kvc)
     draft_pool_cls = (
@@ -456,7 +434,6 @@ def _unsupported_reason(kvc) -> Optional[str]:
             "does not support speculative draft models whose sliding window exceeds "
             "the target sliding window.",
         ),
-        (spec_reason is not None, spec_reason or ""),
         (
             parallel.pp_size > 1 or kvc.pp_size > 1,
             "does not support pipeline parallelism.",
@@ -474,9 +451,9 @@ def _unsupported_reason(kvc) -> Optional[str]:
             f"does not support disaggregation_mode={disagg_mode!r}.",
         ),
         (
-            disagg_mode != "null" and disagg_backend != "raiden",
-            "with PD disaggregation requires --disaggregation-transfer-backend raiden, "
-            f"got {disagg_backend!r}.",
+            disagg_mode != "null" and not is_tpu_sync_transfer_backend(disagg_backend),
+            "with PD disaggregation requires --disaggregation-transfer-backend "
+            f"tpu-sync, got {disagg_backend!r}.",
         ),
         (
             getattr(disagg, "enable_pd_role_switch", False),
@@ -506,7 +483,7 @@ def _unsupported_reason(kvc) -> Optional[str]:
                 getattr(memory, "hicache_io_backend", None)
             ),
             "with --enable-hierarchical-cache requires a TPU DMA "
-            f"--hicache-io-backend (e.g. 'raiden'), got "
+            f"--hicache-io-backend (e.g. 'tpu-sync'), got "
             f"{getattr(memory, 'hicache_io_backend', None)!r}.",
         ),
         (
@@ -988,8 +965,10 @@ class _SharedPagesAllocator(TpuPagedTokenToKVPoolAllocator):
     def allocated_count(self) -> int:
         return (self.allocated_pages // self._pages_per_id) * self.page_size
 
-    def alloc(self, need_size: int):
-        return self._count_taken_pages(super().alloc, need_size)
+    def alloc(self, need_size: int, *, return_host: bool = False):
+        return self._count_taken_pages(
+            super().alloc, need_size, return_host=return_host
+        )
 
     def alloc_extend(self, *args, **kwargs):
         return self._count_taken_pages(super().alloc_extend, *args, **kwargs)
@@ -1059,6 +1038,8 @@ class _SharedPagesAllocator(TpuPagedTokenToKVPoolAllocator):
 
     def clear(self) -> None:
         super().clear()
+        # _take_group_pages assumes front-slice allocation (primary = before[:num_taken]).
+        self._contiguous_alloc = False
         self.allocated_pages = 0
 
 
@@ -1517,8 +1498,9 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             )
             self._kvcache._draft_swa_sidecar = self._draft_swa_sidecar
             self.swa_attn_allocator._sidecar = self._draft_swa_sidecar
-            if self.kv_free_fence is not None:
-                self.kv_free_fence.attach(self._draft_swa_sidecar.allocator)
+            fence = get_kv_free_fence(self)
+            if fence is not None:
+                fence.attach(self._draft_swa_sidecar.allocator)
         draft_pool.register_mapping(self._draft_swa_sidecar.mapping)
 
     def set_full_to_swa_mapping(

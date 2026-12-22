@@ -33,10 +33,10 @@ def _defers_now() -> bool:
     if torch.compiler.is_compiling():
         return False
     try:
-        from torch_tpu._internal import execution_mode
+        import torch_tpu  # noqa: F401
     except ImportError:  # a host without TorchTPU runs every op on its device
         return False
-    return execution_mode.eager_mode == execution_mode.EagerMode.DEFER_NEVER
+    return torch.tpu.eager_mode == torch.tpu.EagerMode.DEFER_NEVER
 
 
 @contextlib.contextmanager
@@ -46,9 +46,7 @@ def fused_eager_ops(enabled: bool = True) -> Iterator[bool]:
     if not (enabled and _defers_now()):
         yield False
         return
-    from torch_tpu._internal import execution_mode
-
-    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+    with torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_AND_FUSE):
         yield True
 
 

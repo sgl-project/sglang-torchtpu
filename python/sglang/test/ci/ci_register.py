@@ -453,15 +453,19 @@ def auto_partition(
     rank: int,
     size: int,
     live_est: Optional[dict] = None,
+    *,
+    chip_workers: int = 0,
 ) -> List[CIRegistry]:
-    """Partition files into `size` sublists with approximately equal sums of
-    estimated times using a greedy algorithm (LPT heuristic), and return the
-    partition for the specified rank.
+    """Partition files into `size` sublists with approximately equal estimated
+    wall times using LPT, and return the partition for `rank`.
 
-    `live_est`: optional `filename -> est seconds` overrides; missing
-    files fall back to in-source `est_time`.
+    `live_est`: optional `filename -> est seconds` overrides; missing files
+    fall back to in-source `est_time`. When `chip_workers > 1`, whole-node
+    files (`chips != 1`) run serially and `chips=1` files run in parallel, so
+    serial files are placed first at full weight and `chips=1` files fill the
+    remaining wall-time slack at `est_time / chip_workers`.
     """
-    if not files or size <= 0:
+    if not files or size <= 0 or rank < 0 or rank >= size:
         return []
 
     def est_of(f: CIRegistry) -> float:
@@ -469,22 +473,26 @@ def auto_partition(
             return live_est[f.filename]
         return f.est_time
 
-    # Sort by estimated_time descending; filename as tie-breaker for
-    # deterministic partitioning regardless of glob ordering.
-    sorted_files = sorted(files, key=lambda f: (-est_of(f), f.filename))
-
     partitions: List[List[CIRegistry]] = [[] for _ in range(size)]
-    partition_sums = [0.0] * size
+    partition_loads = [0.0] * size
 
-    # Greedily assign each file to the partition with the smallest current total time
-    for file in sorted_files:
-        min_sum_idx = min(range(size), key=partition_sums.__getitem__)
-        partitions[min_sum_idx].append(file)
-        partition_sums[min_sum_idx] += est_of(file)
+    def assign(group: List[CIRegistry], divisor: float) -> None:
+        # Filename tie-breaker keeps partitioning deterministic across glob order.
+        ordered = sorted(group, key=lambda f: (-est_of(f), f.filename))
+        for file in ordered:
+            idx = min(range(size), key=partition_loads.__getitem__)
+            partitions[idx].append(file)
+            partition_loads[idx] += est_of(file) / divisor
 
-    if rank < size:
-        return partitions[rank]
-    return []
+    if chip_workers > 1:
+        serial = [f for f in files if f.chips != 1]
+        pinned = [f for f in files if f.chips == 1]
+        assign(serial, 1.0)
+        assign(pinned, float(chip_workers))
+    else:
+        assign(files, 1.0)
+
+    return partitions[rank]
 
 
 def collect_tests(files: list[str], sanity_check: bool = True) -> List[CIRegistry]:

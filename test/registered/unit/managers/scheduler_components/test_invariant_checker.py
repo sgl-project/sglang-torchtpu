@@ -15,6 +15,7 @@ import torch
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components import invariant_checker
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
@@ -448,6 +449,34 @@ class TestShardedFullPoolInvariant(CustomTestCase):
             self.assertRaisesRegex(StateCheckError, "Full Pool Mem Leak Detected"),
         ):
             checker.run(CheckPhase.BUSY, MagicMock())
+
+    def test_busy_check_counts_rows_held_for_an_undrained_sender(self):
+        """A PD prefill abort whose sender has not drained keeps its KV row and
+        pages, in no request list, until the drain frees them."""
+        built = self._make_checker()
+        held = self._active_partial_page(built)
+        self.last_batch = SimpleNamespace(reqs=[], is_empty=lambda: True)
+        self.running_batch = self.last_batch
+        scheduler = SimpleNamespace(
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            logical_page_size=self.PAGE_SIZE,
+            tree_cache=built.tree_cache,
+            token_to_kv_pool_allocator=built.token_to_kv_pool_allocator,
+            req_to_token_pool=built.req_to_token_pool,
+            pool_stats_observer=built.pool_stats_observer,
+            request_lists=built.get_request_lists,
+            _deferred_chunked_sender_aborts=[held],
+            scheduler_stage_metrics=None,
+        )
+        Scheduler.init_invariant_checker(scheduler)
+        with (
+            envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.override(1),
+            envs.SGLANG_CHECK_KV_PAGE_INVARIANTS.override(False),
+        ):
+            scheduler.invariant_checker.run(CheckPhase.BUSY, MagicMock())
+            scheduler._deferred_chunked_sender_aborts = []
+            with self.assertRaisesRegex(StateCheckError, "Full Pool Mem Leak Detected"):
+                scheduler.invariant_checker.run(CheckPhase.BUSY, MagicMock())
 
     def test_partial_active_page_is_accounted_without_slack_exemption(self):
         checker = self._make_checker()

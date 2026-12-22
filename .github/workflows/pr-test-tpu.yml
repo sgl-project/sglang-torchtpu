@@ -65,7 +65,6 @@ jobs:
               - 'python/sglang/srt/hardware_backend/tpu/**'
               - 'python/sglang/srt/layers/attention/pallas/**'
               - 'python/sglang/srt/layers/moe/pallas/**'
-              - 'python/sglang/srt/disaggregation/tpu/**'
               - 'python/sglang/test/tpu/**'
               - 'python/sglang/multimodal_gen/runtime/platforms/tpu.py'
               - 'python/sglang/multimodal_gen/runtime/platforms/__init__.py'
@@ -210,10 +209,14 @@ jobs:
       # /tag-and-rerun-ci re-runs. Only that re-run (attempt > 1) claims a slice.
       - name: Gate on an explicit trigger and TPU relevance
         id: gate
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           if [[ "${{ steps.paths.outputs.tpu }}" != "true" && \
                 "${{ contains(fromJson(steps.pr.outputs.labels), 'tpu') }}" != "true" ]]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]]; then
+            echo "run=fork" >> "$GITHUB_OUTPUT"
           elif [[ "${{ github.run_attempt }}" == "1" ]]; then
             echo "run=needs-trigger" >> "$GITHUB_OUTPUT"
           else
@@ -246,6 +249,12 @@ jobs:
           echo "::error::TPU CI runs on demand. A user listed in .github/CI_PERMISSIONS.json must comment /tag-and-rerun-ci to trigger the required TPU checks. Repeat this after every new push, including rebases."
           exit 1
 
+      - name: Fail closed on fork PRs
+        if: steps.gate.outputs.run == 'fork'
+        run: |
+          echo "::error::TPU CI cannot run on fork PRs (fork branches cannot obtain WIF credentials). A collaborator must run TPU CI on a draft mirror PR: https://github.com/${{ github.repository }}/blob/main/CONTRIBUTING.md#tpu-ci-for-fork-prs"
+          exit 1
+
   # Build the image once (keyless WIF). Fork PRs can't get WIF secrets, so keep the
   # reserved slice for trusted branches only.
   build:
@@ -262,21 +271,35 @@ jobs:
       contents: read
       id-token: write
 
-  # Per-commit TPU suite on a single-host 2x2x1 slice (sized from topology.yaml).
+  # Per-commit TPU suite sharded across two single-host 2x2x1 slices (sized from topology.yaml).
   unit:
-    name: unit-test
+    name: unit-test (${{ matrix.label }})
     needs: build
+    strategy:
+      # Let the other shard finish so a re-run only repeats the failed one.
+      fail-fast: false
+      matrix:
+        include:
+          - partition_id: 0
+            label: "1/2"
+            run_suffix: "1-of-2"
+          - partition_id: 1
+            label: "2/2"
+            run_suffix: "2-of-2"
     uses: ./.github/workflows/_tpu-test.yml
     with:
       # PR head SHA (immutable, matches the pushed code) rather than the test-merge
       # commit, whose merge_commit_sha lags a force-push and can check out stale code.
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       image: ${{ needs.build.outputs.digest }}
-      # Unit suite (kernels/backends; each test self-contained, no model server) runs
-      # first so a broken kernel fails before the serving suite claims the slice.
       suite: stage-a-test-tpu-unit
-      # Both PR suites use a 40-minute execution budget by default.
-      execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_BUDGET_MINUTES || '40') }}
+      partition_id: ${{ matrix.partition_id }}
+      partition_size: 2
+      # Distinct per shard: _tpu-test's concurrency group keys on run_name, so a
+      # shared value would serialize the two shards instead of running in parallel.
+      run_name: stage-a-test-tpu-unit-${{ matrix.run_suffix }}
+      # 30-minute per-shard execution budget by default; the E2E suite has its own below.
+      execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_UNIT_SHARD_BUDGET_MINUTES || '30') }}
       # The PR gate runs the plugin platform (mode B); nightly lanes cover mode A.
       platform: tpu_oot
       # Most unit tests are registered chips=1 and run four at a time, each
@@ -294,16 +317,22 @@ jobs:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       image: ${{ needs.build.outputs.digest }}
       suite: stage-b-test-tpu-4-v7
-      execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_BUDGET_MINUTES || '40') }}
+      # 35-minute execution budget by default: a run on an expired tier-3 cache took 33.
+      execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_E2E_BUDGET_MINUTES || '35') }}
       platform: tpu_oot
       weights_pvc: model-weights
+      # Single-chip (tp=1) servers run four at a time, one per chip, before the
+      # whole-node files.
+      tpu_chip_workers: 4
+      # Servers load executables earlier PR runs compiled from the bucket.
+      persistent_tier3: true
     permissions:
       contents: read
       id-token: write
 
   # Aggregator finish job for branch protection / required status checks.
-  # If tests are skipped (non-TPU PR), this finishes green immediately.
-  # If tests are run, it blocks until all TPU stages finish and fails if any fail.
+  # Non-TPU PRs pass immediately; TPU PRs fail if any job fails, cancels, or is
+  # skipped (e.g. fork PRs that cannot run TPU builds).
   pr-test-tpu-finish:
     needs: [decide, build, unit, e2e]
     if: always()
@@ -312,6 +341,7 @@ jobs:
       - name: Check all TPU job statuses
         run: |
           json_needs='${{ toJson(needs) }}'
+          run_required=$(echo "$json_needs" | jq -r '.decide.outputs.run // ""')
           job_names=$(echo "$json_needs" | jq -r 'keys_unsorted[]')
 
           for job in $job_names; do
@@ -319,6 +349,10 @@ jobs:
             echo "$job: $result"
             if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
               echo "TPU CI job '$job' failed or was cancelled."
+              exit 1
+            fi
+            if [[ "$run_required" == "true" && "$result" != "success" ]]; then
+              echo "::error::TPU CI was required (decide.outputs.run=true) but job '$job' finished with '$result'. Fork PRs cannot obtain WIF credentials for TPU builds; a collaborator must run TPU CI on a draft mirror PR: https://github.com/${{ github.repository }}/blob/main/CONTRIBUTING.md#tpu-ci-for-fork-prs"
               exit 1
             fi
           done

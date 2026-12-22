@@ -17,10 +17,13 @@ import torch
 
 from sglang.srt.managers import mm_schedule
 from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.multimodal.embed_policy import MultimodalEmbedPolicy
 from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import mm_schedule_tpu
+from sglang_tpu.platform import TpuOOTPlatform
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -144,9 +147,27 @@ class TestSharedDispatch(CustomTestCase):
     def test_non_tpu_backends_keep_the_single_batched_call(self):
         embedder = _RecordingEmbedder()
         items = [_image(4752), _image(4836), _image(4784)]
-        with patch.object(mm_schedule, "_is_tpu", False):
+        with patch.object(mm_schedule, "mm_embed_policy", MultimodalEmbedPolicy()):
             mm_schedule._encode_vision_items(embedder, items)
         self.assertEqual(embedder.calls, [14372])
+
+    def test_tpu_policy_splits_by_the_patch_budget(self):
+        """Core's encoder call reaches the patch-budget split through the TPU
+        platform's policy, in-tree and out-of-tree alike."""
+        items = [_image(4752), _image(4836), _image(4784)]
+        for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+            with self.subTest(platform=platform_cls):
+                platform = platform_cls()
+                embedder = _RecordingEmbedder()
+                policy = platform.get_mm_embed_policy_cls(
+                    default=MultimodalEmbedPolicy
+                )()
+                with (
+                    patch.object(mm_schedule, "mm_embed_policy", policy),
+                    patch.object(mm_schedule_tpu, "_patch_budget", return_value=4900),
+                ):
+                    mm_schedule._encode_vision_items(embedder, items)
+                    self.assertEqual(embedder.calls, [4752, 4836, 4784])
 
 
 if __name__ == "__main__":

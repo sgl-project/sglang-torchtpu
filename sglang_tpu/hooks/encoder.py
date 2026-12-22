@@ -6,8 +6,7 @@ Why: the encode server has no Scheduler or ModelRunner, so it skips the torch_tp
      policies, and its batches can exceed the largest precompiled patch bucket.
 How: BEFORE MMEncoder.__init__ bootstraps the torch_tpu worker and requires
      --enable-torch-compile; AFTER it installs and warms the vision policies; AROUND
-     MMEncoder.encode_indices splits a batch to the patch budget; AFTER
-     MMEncoder.init_moe_gemm_config resolves the dense MoE flags; BEFORE
+     MMEncoder.encode_indices splits a batch to the patch budget; BEFORE
      launch_dp_runtime rejects encoder DP.
 Upstream PR or issue: not filed.
 Remove when: core exposes a platform seam for encoder compilation and batching.
@@ -23,7 +22,7 @@ from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessResu
 from sglang.srt.disaggregation.encoder.server import MMEncoder
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils.patch_torch import initialize_torch_tpu_worker
+from sglang_tpu.worker_env import initialize_torch_tpu_worker
 
 
 def bootstrap_encoder_worker(

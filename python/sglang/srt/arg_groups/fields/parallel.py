@@ -28,7 +28,7 @@ class Parallel(msgspec.Struct):
     # -------------------------------------------------------------------------
     nccl_port: A[
         Optional[int],
-        "The port for NCCL distributed environment setup. Defaults to a random port.",
+        "The port for NCCL distributed environment setup. Defaults to --port + 466 when that port is free and below the ephemeral range, else to --port - 466 when that port is free and >= 1024, else to a random port below the ephemeral range.",
     ] = None
     dist_timeout: A[
         Optional[int], "Set timeout for torch.distributed initialization."
@@ -302,14 +302,17 @@ class Parallel(msgspec.Struct):
     ] = None
     disable_attn_tp_gather: A[
         bool,
-        "Disable scheduler-side attn_tp_gather (the upstream SP path "
-        "that pads num_tokens to attn_tp_size and pre-allocates a gathered "
-        "buffer). Use for models that manage SP scatter/gather at the "
-        "model level (e.g., perform their own all_gather/reduce_scatter "
-        "inside attention) and do not consume the upstream gathered_buffer. "
-        "Without this, the cuda graph runner pads num_tokens to attn_tp_size, "
-        "which can cause kernel autotuners to select wrong-sized variants "
-        "at small batches.",
+        Arg(
+            help="Disable scheduler-side attn_tp_gather (the upstream SP path "
+            "that pads num_tokens to attn_tp_size and pre-allocates a gathered "
+            "buffer). Use for models that manage SP scatter/gather at the "
+            "model level (e.g., perform their own all_gather/reduce_scatter "
+            "inside attention) and do not consume the upstream gathered_buffer. "
+            "Without this, the cuda graph runner pads num_tokens to attn_tp_size, "
+            "which can cause kernel autotuners to select wrong-sized variants "
+            "at small batches.",
+            resolvable=True,
+        ),
     ] = False
     enable_p2p_check: A[
         bool,

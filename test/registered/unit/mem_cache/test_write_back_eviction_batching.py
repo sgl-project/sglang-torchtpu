@@ -11,6 +11,8 @@ from array import array
 from types import SimpleNamespace
 from unittest import mock
 
+import torch
+
 from sglang.srt.disaggregation.kv_events import BlockRemoved, BlockStored, StorageMedium
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
@@ -42,6 +44,32 @@ from sglang.test.unified_allocator_fixtures import (
 )
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+def _insert_windowed_seq(cache, allocator, seq, window):
+    """insert_hybrid_seq, freeing the SWA rows below ``seq``'s window first as a
+    request does, so the node keeps only its window's rows on device."""
+    prefix = cache.path_device_indices(match_seq(cache, seq).last_device_node)
+    prefix_len = len(prefix)
+    value = allocator.alloc_extend(
+        torch.tensor([prefix_len]),
+        torch.tensor([prefix_len]),
+        torch.tensor([len(seq)]),
+        torch.tensor([len(seq)]),
+        torch.tensor([-1]),
+        len(seq) - prefix_len,
+    ).to(torch.int64)
+    frontier = min(len(seq) - 1 - max(window, PAGE), len(seq) // PAGE * PAGE - window)
+    frontier = max(prefix_len, frontier) // PAGE * PAGE
+    if frontier > prefix_len:
+        allocator.free_swa_segment(value[: frontier - prefix_len], start_pos=0)
+    params = InsertParams(
+        key=RadixKey(array("q", seq)),
+        value=torch.cat([prefix.to(torch.int64), value]),
+        prev_prefix_len=prefix_len,
+    )
+    params.set_evicted_seqlen(ComponentType.SWA, frontier)
+    cache.insert(params)
 
 
 class _FencedController(InstantWriteBackController):
@@ -429,6 +457,43 @@ class _WriteBackBatchingSuite:
         for seq in chains:
             self.assertEqual(match_seq(cache, seq).host_hit_length, SEQ_TOKENS)
         cache.sanity_check()
+
+    def test_evicting_a_split_copies_its_device_only_window_rows(self):
+        """A split of a written-back prompt keeps its KV on host but its window
+        rows only on device. Evicting it copies just those rows (0 KV tokens),
+        which is a successful backup, so the prefix keeps its host hit."""
+        for batched in (False, True):
+            with self.subTest(batched=batched):
+                window = PAGE
+                cache, allocator, _, _ = hybrid_write_back_cache(
+                    self.tree_core_backend,
+                    device_tokens=64 * PAGE,
+                    swa_device_tokens=40 * PAGE,
+                    host_tokens=64 * PAGE,
+                    swa_host_tokens=64 * PAGE,
+                    sliding_window=window,
+                )
+                if not batched:
+                    cache._write_back_batch_tokens = lambda *args: 0
+                long_seq = list(range(1000, 1000 + 4 * PAGE))
+                _insert_windowed_seq(cache, allocator, long_seq, window)
+                cache.evict(EvictParams(num_tokens=4 * PAGE))
+                # Evicted first, so the batched walk has a copy queued before
+                # it reaches the split.
+                other = list(range(5000, 5000 + 2 * PAGE))
+                _insert_windowed_seq(cache, allocator, other, window)
+                short_seq = long_seq[: 2 * PAGE]
+                _insert_windowed_seq(cache, allocator, short_seq, window)
+                node = match_seq(cache, short_seq).last_device_node
+                self.assertTrue(cache.tree_core.is_backuped(node))
+                self.assertTrue(
+                    cache.tree_core.needs_incremental_component_backup(node)
+                )
+
+                cache.evict(EvictParams(num_tokens=4 * PAGE))
+                cache.sanity_check()
+
+                self.assertEqual(match_seq(cache, short_seq).host_hit_length, 2 * PAGE)
 
     def test_swa_backup_ack_does_not_republish_reclaimed_full_host_copy(self):
         """A delayed SWA ack must not advertise an ancestor's reclaimed Full KV."""

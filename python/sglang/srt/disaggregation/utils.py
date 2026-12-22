@@ -137,6 +137,28 @@ def poll_and_all_reduce_prefill_pp(
     return polls
 
 
+# (rid, bootstrap_room): a prefill transfer's PP release-consensus vote.
+PPTransferVoteKey = Tuple[str, Optional[int]]
+
+# ("drained", rid, bootstrap_room): a held prefill sender's PP drain vote.
+PPDrainVoteKey = Tuple[str, str, Optional[int]]
+
+
+def pp_transfer_vote_key(req: Req) -> PPTransferVoteKey:
+    """The PP release-consensus key of a prefill transfer. A retry that reuses
+    the rid has its own bootstrap room and so its own key: a consensus on the
+    earlier transfer, possibly cast before the retry was queued, never concludes
+    the retry."""
+    return (req.rid, req.bootstrap_room)
+
+
+def pp_drain_vote_key(req: Req) -> PPDrainVoteKey:
+    """The PP release-consensus key of a held prefill sender's drain vote. It is
+    apart from the transfer's own votes, which may still be in flight when the
+    transfer concludes, and from a retry that reuses the rid."""
+    return ("drained", req.rid, req.bootstrap_room)
+
+
 def get_dsa_seed_metadata_dim(hf_config) -> int:
     """Return the model-defined PD seed width, independent of local spec mode."""
     if not getattr(hf_config, "index_share_for_mtp_iteration", False):
@@ -1126,9 +1148,15 @@ class TransferBackend(Enum):
     MORI = "mori"
     NIXL = "nixl"
     ASCEND = "ascend"
-    TPU = "tpu"
-    RAIDEN = "raiden"
+    TPU_SYNC = "tpu-sync"
+    RAIDEN = "tpu-sync"  # Deprecated alias of TPU_SYNC
     FAKE = "fake"
+
+    @classmethod
+    def _missing_(cls, value: object):
+        if value == "raiden":
+            return cls.TPU_SYNC
+        return None
 
 
 class KVClassType(Enum):
@@ -1212,7 +1240,7 @@ def get_kv_class(
             KVClassType.RECEIVER: AscendKVReceiver,
             KVClassType.BOOTSTRAP_SERVER: AscendKVBootstrapServer,
         }
-    elif transfer_backend == TransferBackend.RAIDEN:
+    elif transfer_backend == TransferBackend.TPU_SYNC:
         from sglang_tpu.disaggregation.raiden import (
             RaidenKVBootstrapServer,
             RaidenKVManager,
@@ -1239,20 +1267,6 @@ def get_kv_class(
             KVClassType.SENDER: NixlKVSender,
             KVClassType.RECEIVER: NixlKVReceiver,
             KVClassType.BOOTSTRAP_SERVER: NixlKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.TPU:
-        from sglang_tpu.disaggregation.tpu import (
-            TpuKVBootstrapServer,
-            TpuKVManager,
-            TpuKVReceiver,
-            TpuKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: TpuKVManager,
-            KVClassType.SENDER: TpuKVSender,
-            KVClassType.RECEIVER: TpuKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: TpuKVBootstrapServer,
         }
     elif transfer_backend == TransferBackend.FAKE:
         from sglang.srt.disaggregation.fake import (

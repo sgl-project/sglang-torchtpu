@@ -322,7 +322,9 @@ class _DeferredDmaEvent:
             # Registered against a batch formed but not launched, which a
             # device sync cannot cover. Only a blocking write-back eviction
             # reaches this, and it takes the least recently used nodes, not
-            # the tail just inserted; issue unfenced rather than stall.
+            # the tail just inserted; issue unfenced rather than stall. The other
+            # blocking copy, a host-only state checkpoint, does read that tail,
+            # so no loop may insert into the tree between forming and launching.
             if not _DeferredDmaEvent._warned:
                 _DeferredDmaEvent._warned = True
                 logger.warning(
@@ -406,10 +408,24 @@ class HeldPages:
         return torch.cat(taken)
 
 
+def get_kv_free_fence(
+    allocator: BaseTokenToKVPoolAllocator,
+) -> Optional[KVFreeFence]:
+    """Return the TPU ``KVFreeFence`` attached to ``allocator``, if any."""
+    fence = allocator.kv_free_fence
+    if fence is None:
+        return None
+    if not isinstance(fence, KVFreeFence):
+        raise TypeError(
+            f"Expected sglang_tpu.kv_free_fence.KVFreeFence, got {type(fence).__name__}"
+        )
+    return fence
+
+
 def assert_not_forward_write_target(allocator: BaseTokenToKVPoolAllocator) -> None:
     """A DMA lands whenever it lands, so its target must never be a page an
     in-flight forward may still write: only forward allocations may borrow."""
-    fence = allocator.kv_free_fence
+    fence = get_kv_free_fence(allocator)
     assert fence is None or not fence.in_forward_write_target, (
         "A DMA target was allocated inside forward_write_target()"
     )

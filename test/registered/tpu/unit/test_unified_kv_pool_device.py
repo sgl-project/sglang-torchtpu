@@ -167,7 +167,7 @@ class TestUnifiedKVDevice(unittest.TestCase):
                     )
 
     def test_cancellation_held_pages_wait_for_real_device_completion(self):
-        pool, alloc, total = _make(1, 3)
+        pool, alloc, total = _make(1, 2)
         fence = install_kv_free_fence(
             alloc,
             synchronize_device=torch.accelerator.synchronize,

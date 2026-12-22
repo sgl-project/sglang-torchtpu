@@ -252,15 +252,15 @@ def _eager_now():
     """Run each torch_tpu op as it comes (sglang serves with DEFER_AND_FUSE, which fuses the
     weight uploads into graphs that hold extra full-size copies)."""
     import torch
-    from torch_tpu._internal import execution_mode
+    import torch_tpu  # noqa: F401
 
-    old = execution_mode.eager_mode
-    execution_mode.eager_mode = execution_mode.EagerMode.DEFER_NEVER
+    old = torch.tpu.eager_mode
+    torch.tpu.eager_mode = torch.tpu.EagerMode.DEFER_NEVER
     try:
         yield
     finally:
         torch.accelerator.synchronize()
-        execution_mode.eager_mode = old
+        torch.tpu.eager_mode = old
 
 
 # StackKernel options serving accepts from SGLANG_TPU_K3_MEGAKERNEL_KERNEL_OPTS: schedule and
@@ -610,9 +610,9 @@ class K3MegakernelRuntime:
 
     def _build(self, variant: int, args):
         import jax
+        import torch
         from jax.sharding import NamedSharding
         from jax.sharding import PartitionSpec as P
-        from torch_tpu._internal.pallas import get_pallas_mesh
         from torch_tpu._internal.pallas import pallas as pallas_impl
 
         from sglang_tpu import pallas_jax_op as pjo
@@ -626,7 +626,7 @@ class K3MegakernelRuntime:
         _check_pools(kernel, shapes)
         with tpu_info_for_cpu_export():
             call, n_out = kernel.pallas_call(shapes, alias_states=False)
-        mesh = get_pallas_mesh(("x",), (self.world,))
+        mesh = torch.tpu.pallas.get_pallas_mesh(("x",), (self.world,))
         spec = P("x")
         sharded = jax.shard_map(
             lambda *xs: call(*xs),

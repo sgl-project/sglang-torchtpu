@@ -4,6 +4,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import inspect
+import pkgutil
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -14,7 +16,6 @@ import torch
 import sglang.srt.managers.overlap_utils as overlap_utils
 import sglang.srt.speculative.dflash_info_v2 as dflash_info_v2
 import sglang_tpu.dflash_utils_tpu as dflash_utils_tpu
-from sglang.srt.managers.overlap_utils import FutureMap
 from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -26,9 +27,7 @@ from sglang_tpu.dflash_utils_tpu import (
     select_dflash_verify_cache_locs_tpu,
 )
 from sglang_tpu.experimental.speculative.spec_ops import select_verify_rows
-from sglang_tpu.overlap_utils_tpu import (
-    resolve_device_accept_seq_lens_tpu,
-)
+from sglang_tpu.future_map import TpuFutureMap
 
 BLOCK_SIZE = 4
 MAX_CTX = 64
@@ -161,7 +160,8 @@ def test_window_selection_matches_direct_lookup_for_every_commit_length(
             ]
         )
         torch.testing.assert_close(selected, expected)
-        verify = select_verify_rows(candidates, base, seq_lens, width)
+        plan = torch.cat((candidates, base[:, None]), dim=1)
+        verify = select_verify_rows(plan, seq_lens, width)
         assert torch.equal(verify.cache_locs, expected)
         assert torch.equal(verify.positions, seq_lens[:, None] + torch.arange(width))
 
@@ -214,8 +214,9 @@ def test_padded_rows_do_not_disturb_live_rows():
     torch.testing.assert_close(padded[:2], live)
 
 
-def _resolve_stub(new_seq_lens_buf: torch.Tensor) -> SimpleNamespace:
-    return SimpleNamespace(
+def _resolve_stub(new_seq_lens_buf: torch.Tensor) -> TpuFutureMap:
+    future_map = object.__new__(TpuFutureMap)
+    vars(future_map).update(
         publish_ready=None,
         new_seq_lens_buf=new_seq_lens_buf,
         spec_algo=SpeculativeAlgorithm.DFLASH,
@@ -226,6 +227,7 @@ def _resolve_stub(new_seq_lens_buf: torch.Tensor) -> SimpleNamespace:
         need_topk=False,
         tpu_direct_handoff=None,
     )
+    return future_map
 
 
 def _resolve_batch(committed_base: torch.Tensor, committed: bool):
@@ -245,17 +247,10 @@ def _run_resolve(committed: bool, committed_base: torch.Tensor):
     published = _DeviceTensor(torch.tensor([31, 42], dtype=torch.int64))
     batch = _resolve_batch(committed_base, committed=committed)
     with (
-        patch.object(overlap_utils, "_is_tpu", True),
         patch.object(overlap_utils, "_DEBUG_ASSERT", False),
-        patch.object(
-            overlap_utils,
-            "resolve_device_accept_seq_lens_tpu",
-            resolve_device_accept_seq_lens_tpu,
-            create=True,
-        ),
         TransferRecorder() as log,
     ):
-        FutureMap.resolve_seq_lens_cpu(_resolve_stub(published), batch)
+        _resolve_stub(published).resolve_seq_lens_cpu(batch)
     return batch, log
 
 
@@ -551,3 +546,82 @@ def test_sharded_draft_argmax_outside_pallas_sizes_takes_the_global_best():
             lm_head=lm_head, hidden_states=hidden, block_size=3
         )
     assert tokens.tolist() == [[1, 7]]
+
+
+def test_draft_tokens_hook_follows_dflash_draft_forward():
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.hooks import HOOKS
+    from sglang_tpu.hooks.dflash_draft_tokens import attach_draft_tokens
+
+    target = "sglang.srt.models.dflash.DFlashDraftModel.forward"
+    assert [(t, k) for t, h, k in HOOKS if h is attach_draft_tokens] == [
+        (target, HookType.AFTER)
+    ]
+    # attach_draft_tokens binds input_ids from the forward's arguments.
+    forward = pkgutil.resolve_name(target)
+    assert list(inspect.signature(forward).parameters)[:2] == ["self", "input_ids"]
+
+
+@pytest.mark.parametrize("experimental", [False, True])
+def test_draft_sampler_follows_the_model_class(experimental):
+    from sglang.srt.models.dflash import DFlash2DraftModel, DFlashDraftModel
+    from sglang.srt.models.dspark import DSparkDraftModel
+    from sglang_tpu.hooks import dflash_draft_tokens
+
+    hidden, input_ids = torch.zeros(2, 4), torch.zeros(2, dtype=torch.long)
+    expected = {
+        DFlashDraftModel: "greedy",
+        DFlash2DraftModel: "dflash2" if experimental else "greedy",
+        DSparkDraftModel: "dspark" if experimental else "greedy",
+    }
+    with (
+        patch(
+            "sglang_tpu.experimental.experimental_spec_enabled",
+            return_value=experimental,
+        ),
+        patch.object(
+            dflash_draft_tokens,
+            "sample_greedy_draft_tokens",
+            return_value=("greedy", None),
+        ),
+        patch(
+            "sglang_tpu.experimental.models.dflash2.sample_draft_tokens",
+            return_value=("dflash2", "lattice"),
+        ),
+        patch(
+            "sglang_tpu.experimental.models.dspark.sample_draft_tokens",
+            return_value=("dspark", None),
+        ),
+    ):
+        for cls, sampler in expected.items():
+            model = cls.__new__(cls)
+            tokens, _ = dflash_draft_tokens.sample_draft_tokens(
+                model, hidden, input_ids
+            )
+            assert tokens == sampler, cls.__name__
+
+
+def test_draft_tokens_attach_only_to_non_empty_hidden_states():
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang_tpu.hooks import dflash_draft_tokens
+
+    model, input_ids = object(), torch.arange(4)
+    lattice = (torch.zeros(1), torch.ones(1))
+    sample = Mock(return_value=(torch.tensor([[7]]), lattice))
+    with patch.object(dflash_draft_tokens, "sample_draft_tokens", sample):
+        empty = LogitsProcessorOutput(
+            next_token_logits=None, hidden_states=torch.zeros(0, 4)
+        )
+        assert dflash_draft_tokens.attach_draft_tokens(empty, model, input_ids) is empty
+        assert empty.next_draft_tokens is None and empty.next_draft_lattice is None
+        sample.assert_not_called()
+
+        hidden = torch.ones(4, 4)
+        result = LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
+        out = dflash_draft_tokens.attach_draft_tokens(
+            result, model, input_ids=input_ids, positions=None, forward_batch=None
+        )
+    assert out is result
+    assert result.next_draft_tokens.tolist() == [[7]]
+    assert result.next_draft_lattice is lattice
+    sample.assert_called_once_with(model, hidden, input_ids)

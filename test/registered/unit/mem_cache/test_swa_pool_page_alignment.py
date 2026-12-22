@@ -45,6 +45,7 @@ def _swa_pool_tokens(swa_tokens, *, page_multiple=8, page_size=PAGE_SIZE, device
         is_draft_worker=False,
         loc_space_scale=1,
         pool_page_size=page_size,
+        pool_pad_tokens=0,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
     )
     config = MemoryPoolConfig(

@@ -1,17 +1,25 @@
+import json
+import os
+import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import safetensors.torch
 import torch
+from parameterized import parameterized
 
 import sglang.srt.model_loader.loader as loader_mod
-from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.model_loader import utils as loader_utils
+from sglang.srt.model_loader import weight_utils
 from sglang.srt.model_loader.loader import DefaultModelLoader, ModelOptModelLoader
+from sglang.srt.platforms.device_mixin import DeviceMixin
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 class TestDefaultModelLoader(CustomTestCase):
@@ -41,6 +49,34 @@ class TestDefaultModelLoader(CustomTestCase):
             )
 
         self.assertEqual(events, ["load", "postprocess"])
+
+    def test_mistral_honors_index_opt_out(self):
+        """safetensors_index_file=None must skip the consolidated index too."""
+        with tempfile.TemporaryDirectory() as model_path:
+            files = [
+                os.path.join(model_path, f"consolidated-0000{i}.safetensors")
+                for i in (1, 2)
+            ]
+            for path in files:
+                open(path, "w").close()
+            with open(
+                os.path.join(model_path, "consolidated.safetensors.index.json"), "w"
+            ) as f:
+                json.dump({"weight_map": {"w": os.path.basename(files[0])}}, f)
+            loader = DefaultModelLoader(LoadConfig(load_format=LoadFormat.MISTRAL))
+            with patch.object(loader_mod, "get_server_args", return_value=None):
+                for index_file, expected in (
+                    ("model.safetensors.index.json", files[:1]),
+                    (None, files),
+                ):
+                    with self.subTest(index_file=index_file):
+                        _, weight_files, _ = loader._prepare_weights(
+                            model_path,
+                            None,
+                            fall_back_to_pt=False,
+                            safetensors_index_file=index_file,
+                        )
+                        self.assertEqual(sorted(weight_files), expected)
 
     def test_reload_requires_explicit_initial_load_marker(self):
         self.assertFalse(loader_mod.QuantizedRLModelLoader.is_reload_scenario(Mock()))
@@ -149,6 +185,224 @@ class TestModelOptLoaderSelection(CustomTestCase):
                     loader_mod.get_model_loader(LoadConfig(), model_config),
                     ModelOptModelLoader,
                 )
+
+
+class _RecordingPlatform(DeviceMixin):
+    def __init__(self, events, *, reader_factory=None, async_load=True):
+        self.events = events
+        self.reader_factory = reader_factory
+        self.async_load = async_load
+
+    def after_module_weights_processed(self, module):
+        self.events.append(("module_hook", module.tag))
+
+    def after_model_weights_processed(self, model, target_device):
+        self.events.append(("model_hook", target_device))
+
+    def get_local_expert_reader_factory(self, model):
+        self.events.append(("reader_factory", model))
+        return self.reader_factory
+
+    def supports_async_weight_loading(self):
+        return self.async_load
+
+
+class _QuantMethod:
+    def __init__(self, events):
+        self.events = events
+
+    def process_weights_after_loading(self, module):
+        self.events.append(("process", module.tag))
+
+
+def _quantized_model(events):
+    model = torch.nn.Module()
+    for tag in ("a", "b"):
+        layer = torch.nn.Module()
+        layer.tag = tag
+        layer.quant_method = _QuantMethod(events)
+        model.add_module(tag, layer)
+    model.load_weights = lambda weights: events.append(("load",))
+    return model
+
+
+@contextmanager
+def _recording_loader(events, platform):
+    @contextmanager
+    def device_loading_context(module, target_device):
+        events.append(("enter", module.tag))
+        yield module
+        events.append(("exit", module.tag))
+
+    with (
+        patch.object(loader_mod, "current_platform", platform),
+        patch.object(loader_mod, "device_loading_context", device_loading_context),
+        patch.object(
+            loader_mod,
+            "finalize_gfx115_weight_padding",
+            side_effect=lambda _: events.append(("finalize",)),
+        ),
+        patch.object(loader_mod, "is_cuda_alike", return_value=False),
+    ):
+        yield
+
+
+def _processed(tag):
+    return [("enter", tag), ("process", tag), ("exit", tag), ("module_hook", tag)]
+
+
+class TestPlatformWeightLoadingHooks(CustomTestCase):
+    """Each hook fires once, where the device branch it replaced ran."""
+
+    _TARGET = torch.device("meta")
+
+    def test_postprocess_hooks_follow_each_module_and_then_the_model(self):
+        events = []
+        with _recording_loader(events, _RecordingPlatform(events)):
+            DefaultModelLoader.load_weights_and_postprocess(
+                _quantized_model(events), iter(()), self._TARGET
+            )
+        self.assertEqual(
+            events,
+            [("load",)]
+            + _processed("a")
+            + _processed("b")
+            + [("model_hook", self._TARGET), ("finalize",)],
+        )
+
+    def test_quantized_rl_reload_runs_no_hook(self):
+        events = []
+        with (
+            _recording_loader(events, _RecordingPlatform(events)),
+            patch.object(
+                loader_mod.QuantizedRLModelLoader,
+                "is_reload_scenario",
+                return_value=True,
+            ),
+        ):
+            DefaultModelLoader.postprocess_weights(
+                _quantized_model(events), self._TARGET
+            )
+        self.assertEqual(events, [])
+
+    def test_cpu_quantization_load_runs_only_the_module_hook(self):
+        events = []
+        model = _quantized_model(events)
+        loader = SimpleNamespace(load_config=None, _get_all_weights=lambda *_: ())
+        with (
+            _recording_loader(events, _RecordingPlatform(events)),
+            patch.object(loader_mod, "_get_quantization_config", return_value=None),
+            patch.object(loader_mod, "_initialize_model", return_value=model),
+        ):
+            loader_mod.load_model_with_cpu_quantization(
+                loader,
+                model_config=SimpleNamespace(dtype=torch.float32),
+                device_config=SimpleNamespace(device="cpu"),
+            )
+        self.assertEqual(events, [("load",)] + _processed("a") + _processed("b"))
+
+    def test_source_takes_the_expert_reader_factory_from_the_platform(self):
+        model_config = SimpleNamespace(model_path="/dummy", revision=None)
+        model = torch.nn.Module()
+        events = []
+
+        def factory(hf_weights_files, *, disable_mmap):
+            return None
+
+        platform = _RecordingPlatform(events, reader_factory=factory)
+        with patch.object(loader_mod, "current_platform", platform):
+            source = DefaultModelLoader.Source.init_new(model_config, model)
+        self.assertIs(source.local_expert_reader_factory, factory)
+        self.assertEqual(events, [("reader_factory", model)])
+
+        with patch.object(loader_mod, "current_platform", DeviceMixin()):
+            source = DefaultModelLoader.Source.init_new(model_config, model)
+        self.assertIsNone(source.local_expert_reader_factory)
+
+    def test_default_platform_supports_async_weight_loading(self):
+        self.assertTrue(DeviceMixin().supports_async_weight_loading())
+
+    @parameterized.expand([("async", True), ("sync", False)])
+    def test_should_async_load_asks_the_platform_for_host_tensors(self, _, async_load):
+        platform = _RecordingPlatform([], async_load=async_load)
+        with patch.object(loader_utils, "current_platform", platform):
+            self.assertIs(loader_utils.should_async_load(torch.zeros(1)), async_load)
+
+
+class _Reader:
+    def __init__(self, events, handled):
+        self.events = events
+        self.handled = handled
+
+    def handles(self, st_file):
+        return st_file == self.handled
+
+    def read(self, st_file):
+        self.events.append(("read", os.path.basename(st_file)))
+        return {"from_reader": torch.zeros(1)}
+
+    def verify(self):
+        self.events.append(("verify",))
+
+
+class TestPlatformLocalExpertReader(CustomTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.files = []
+        for i in range(2):
+            path = os.path.join(tmp.name, f"shard{i}.safetensors")
+            safetensors.torch.save_file({f"w{i}": torch.full((2,), float(i))}, path)
+            self.files.append(path)
+
+    def _load(self, iterator, reader_factory):
+        if iterator == "buffered":
+            it = weight_utils.buffered_multi_thread_safetensors_weights_iterator(
+                self.files,
+                max_workers=2,
+                disable_mmap=True,
+                local_expert_reader_factory=reader_factory,
+            )
+        else:
+            it = weight_utils.safetensors_weights_iterator(
+                self.files,
+                disable_mmap=True,
+                local_expert_reader_factory=reader_factory,
+            )
+        return set(dict(it))
+
+    @parameterized.expand([("single",), ("buffered",)])
+    def test_platform_reader_serves_the_shards_it_claims(self, iterator):
+        events = []
+        reader = _Reader(events, handled=self.files[0])
+
+        def factory(hf_weights_files, *, disable_mmap):
+            events.append(("create_reader", tuple(hf_weights_files), disable_mmap))
+            return reader
+
+        loaded = self._load(iterator, factory)
+        self.assertEqual(loaded, {"from_reader", "w1"})
+        self.assertEqual(
+            events,
+            [
+                ("create_reader", tuple(self.files), True),
+                ("read", "shard0.safetensors"),
+                ("verify",),
+            ],
+        )
+
+    @parameterized.expand([("single",), ("buffered",)])
+    def test_whole_shards_without_a_factory_or_reader(self, iterator):
+        events = []
+
+        def none_factory(hf_weights_files, *, disable_mmap):
+            events.append(("create_reader", tuple(hf_weights_files), disable_mmap))
+            return None
+
+        self.assertEqual(self._load(iterator, None), {"w0", "w1"})
+        self.assertEqual(events, [])
+        self.assertEqual(self._load(iterator, none_factory), {"w0", "w1"})
+        self.assertEqual(events, [("create_reader", tuple(self.files), True)])
 
 
 if __name__ == "__main__":

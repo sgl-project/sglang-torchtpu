@@ -43,7 +43,7 @@ from sglang.srt.entrypoints.openai.serving_responses import (
     OpenAIServingResponses,
     _build_output_text_logprobs,
 )
-from sglang.srt.function_call.core_types import ToolCallItem
+from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.response_template import ResponseTemplateReasoningDetector
 from sglang.srt.parser.template_detection import ReasoningToggleConfig
@@ -1226,7 +1226,14 @@ class MultimodalRequestTestCase(CustomTestCase):
         serving.tokenizer_manager.generate_request.assert_not_called()
 
     def test_multimodal_create_responses_sends_text_and_media_to_engine(self):
-        serving = make_serving(is_multimodal=True)
+        self._assert_sends_text_and_media_to_engine(make_serving(is_multimodal=True))
+
+    def test_text_only_create_responses_sends_media_its_manager_serves(self):
+        serving = make_serving()
+        serving.tokenizer_manager.serves_media = Mock(return_value=True)
+        self._assert_sends_text_and_media_to_engine(serving)
+
+    def _assert_sends_text_and_media_to_engine(self, serving):
         captured = {}
 
         serving._process_messages = Mock(
@@ -1507,6 +1514,30 @@ class OutputItemsTestCase(CustomTestCase):
 
         self.assertEqual(len(output_items), 1)
         self.assertIsInstance(output_items[0], ResponseOutputMessage)
+
+    def test_qwen4_call_unfinished_at_a_natural_stop_raises_the_typed_error(self):
+        serving = self.serving
+        output = "On it. <tool_call>\n<function=get_weather>\n<parameter=city>\nPar"
+        with patch.object(serving, "tool_call_parser", "qwen4"):
+            with self.assertRaises(ToolCallParseError) as raised:
+                serving._make_response_output_items(
+                    self._function_tool_request(),
+                    output,
+                    tokenizer=Mock(),
+                    require_reasoning=False,
+                    finish_reason={"type": "stop", "matched": None},
+                )
+            self.assertEqual(raised.exception.error_type, "incomplete_tool_call")
+
+            output_items = serving._make_response_output_items(
+                self._function_tool_request(),
+                output,
+                tokenizer=Mock(),
+                require_reasoning=False,
+                finish_reason={"type": "length"},
+            )
+        (message,) = output_items
+        self.assertEqual(message.content[0].text, "On it. ")
 
 
 class InklingOutputItemsTestCase(CustomTestCase):
@@ -1793,7 +1824,7 @@ class ChatEncodingAdapterDispatchTestCase(CustomTestCase):
             patch.object(
                 OpenAIServingChat, "_resolve_chat_encoding_spec", return_value="inkling"
             ),
-            patch.object(serving_inkling, "_check_served_tokenizer"),
+            patch.object(serving_inkling, "check_served_tokenizer"),
             patch.object(
                 chat_encoding_adapters,
                 "build_chat_encoding_adapter",

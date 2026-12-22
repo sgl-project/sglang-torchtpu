@@ -1,6 +1,46 @@
+load("@torch_tpu//build_files:py_dist_info.bzl", "py_dist_info")
+
 package(default_visibility = ["//visibility:public"])
 
 exports_files([
     "LICENSE",
     "README.md",
 ])
+
+# //python:sglang stages the plugin's sources and metadata next to its own, so
+# both packages sit in Bazel runfiles just as they do in a Python installation.
+filegroup(
+    name = "tpu_py_files",
+    srcs = glob(["sglang_tpu/**/*.py"]),
+)
+
+filegroup(
+    name = "tpu_data_files",
+    srcs = glob(
+        ["sglang_tpu/**"],
+        exclude = ["sglang_tpu/**/*.py"],
+    ),
+)
+
+# The sglang-tpu dist: the mode-A subset of [project.entry-points] in
+# pyproject.toml (Bazel builds serve mode A only). Keep the two aligned, and
+# version with [tool.setuptools_scm].fallback_version there.
+py_dist_info(
+    name = "tpu_dist_info",
+    entry_points = {
+        "sglang.srt.platforms": ["tpu = sglang_tpu:activate_intree"],
+        "sglang.srt.plugins": ["tpu_oot_hooks = sglang_tpu.hooks:register"],
+    },
+    package_name = "sglang_tpu",
+    version = "0.0.0.dev0",
+)
+
+filegroup(
+    name = "tpu_config_test_data",
+    srcs = [
+        "docs/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro.mdx",
+        "docs/cookbook/autoregressive/Moonshotai/Kimi-K3.mdx",
+        "docs/cookbook/autoregressive/OpenAI/GPT-OSS.mdx",
+        "scripts/ci/tpu/render_recipe.py",
+    ] + glob(["test/registered/tpu/nightly-accuracy/test_*.py"]),
+)

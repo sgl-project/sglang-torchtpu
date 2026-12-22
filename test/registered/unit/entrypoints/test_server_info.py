@@ -182,7 +182,10 @@ class TestServerInfoTransportParity(CustomTestCase):
             "--api-key sk-api --admin-api-ke=sk-api admin"
         )
         scheduler = SimpleNamespace(
-            server_args=args, max_total_num_tokens=2048, max_req_input_len=1024
+            server_args=args,
+            max_total_num_tokens=2048,
+            max_req_len=1030,
+            max_req_input_len=1024,
         )
         info = rust_config._launch_server_info(scheduler)
         for secret in ("sk-api", 'admin"', "old-admin"):
@@ -235,7 +238,10 @@ class TestServerInfoTransportParity(CustomTestCase):
                 # The embedded Rust server's launch-time fields, which stamp
                 # the init info the scheduler handshake carries for Python.
                 scheduler = SimpleNamespace(
-                    server_args=args, max_total_num_tokens=2048, max_req_input_len=1024
+                    server_args=args,
+                    max_total_num_tokens=2048,
+                    max_req_len=1030,
+                    max_req_input_len=1024,
                 )
                 rust_launch = json.loads(rust_config._launch_server_info(scheduler))
                 self.assertEqual(rust_launch.pop("status"), "ready")
@@ -427,6 +433,8 @@ class TestModelInfoTransportParity(CustomTestCase):
             rust_server_tokenizer_path=lambda: "/loaded-tokenizer",
             tokenizer=None,
             max_total_num_tokens=1024,
+            max_req_len=1024,
+            max_req_input_len=1018,
             load_snapshot_writer=None,
             rust_server_endpoints=[
                 {"dp_rank": 0, "endpoint": "http://127.0.0.1:30000"}

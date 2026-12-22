@@ -25,6 +25,10 @@ from sglang_tpu.megakernels.muse_megakernel.common.trace import _scope
 _FP8_MAX = 448.0
 # rows of one rank block per tile (fp8 sublane tile: whole 32-row tiles)
 SEG = 32
+# from this many own rows: 64-row tiles (the ICI AG bounds the kernel; larger hops cost less per
+# row) and 256-column accumulators (half the spills of one [rows, nq]); fewer rows lose more to
+# the longer pipeline fill than they gain
+BIG_ROWS, SEG_BIG, NT = 1024, 64, 256
 # fp8 contraction depth per MXU pass
 KC = 512
 
@@ -142,16 +146,19 @@ def xag_qkvg_call(c: PFConfig, rope: bool, axis: str = "model"):
     so a half's epilogue (VPU) overlaps the next half's dot (MXU). q is batched RPA's query
     layout ([Hkv, T, G, 128] bytes): head g of every row goes to rows g, g + G, ... by a
     sublane-strided f32 store, then one cast."""
-    seg, kc, m_split = SEG, KC, 2
     T, H, tp, nq = c.rows, c.hidden, c.tp, c.qkvg_dim
+    big = T // c.tp >= BIG_ROWS
+    seg, kc, m_split = SEG_BIG if big else SEG, KC, 2
+    ncol = NT if big else nq
     qd, kvd, hd = c.q_dim, c.kv_dim, c.head_dim
     kvh, gq = c.kv_heads, c.q_heads // c.kv_heads
     Ts = T // tp
     tm = tp * seg
     nt = Ts // seg
-    if Ts % seg or H % kc or hd != 64:
+    if Ts % seg or H % kc or nq % ncol or hd != 64:
         raise ValueError(
-            f"{Ts} rows per rank / hidden {H} / head_dim {hd} do not tile by {seg} / {kc} / 64"
+            f"{Ts} rows per rank / hidden {H} / qkvg {nq} / head_dim {hd} do not tile by "
+            f"{seg} / {kc} / {ncol} / 64"
         )
     # a peer runs at most one stage spacing ahead per stage (post_moe's / attn_out's sizing)
     n_slots = 5
@@ -311,12 +318,12 @@ def xag_qkvg_call(c: PFConfig, rope: bool, axis: str = "model"):
             for cp in in_loads(j):
                 cp.start()
 
-        def kdot(x, w):
+        def kdot(s, r0, n, n0):
             acc = None
             for k0 in range(0, H, kc):
                 part = jnp.dot(
-                    x[:, k0 : k0 + kc],
-                    w[k0 : k0 + kc, :],
+                    pad[s, r0 : r0 + n, k0 : k0 + kc],
+                    w_v[k0 : k0 + kc, n0 : n0 + ncol],
                     preferred_element_type=jnp.float32,
                 )
                 acc = part if acc is None else acc + part
@@ -341,8 +348,16 @@ def xag_qkvg_call(c: PFConfig, rope: bool, axis: str = "model"):
             with _scope("qk_dotepi"):
                 for h in range(m_split):
                     r0 = h * hm
-                    acc = kdot(pad[s, r0 : r0 + hm, :], w_v)
-                    qkvg = acc * xs_all[r0 : r0 + hm] * small_row(sm, "wqkvg_s")[:, :nq]
+                    ws = small_row(sm, "wqkvg_s")[:, :nq]
+                    qkvg = jnp.concatenate(
+                        [
+                            kdot(s, r0, hm, n0)
+                            * xs_all[r0 : r0 + hm]
+                            * ws[:, n0 : n0 + ncol]
+                            for n0 in range(0, nq, ncol)
+                        ],
+                        axis=1,
+                    )
                     outs.append(
                         qkv_epilogue_split(
                             c, qkvg, rope_v[b, r0 : r0 + hm] if rope else None
@@ -400,7 +415,7 @@ def xag_qkvg_call(c: PFConfig, rope: bool, axis: str = "model"):
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     # served name (dma-first stages, split epilogue, 2 row halves, strided q, fused norm)
-    name = f"muse_sptp_xag_qkvg_t{T}_s{seg}_k{kc}_g0_r{int(rope)}_df_se_w0_ms2_qs_mxun_qrpa_norm"
+    name = f"muse_sptp_xag_qkvg_t{T}_s{seg}_k{kc}_g0_r{int(rope)}_df_se_w0_ms2{f'_nt{ncol}' if big else ''}_qs_mxun_qrpa_norm"
 
     def call(lyr, x, *args):
         """(lyr, stream, rope_rows, wqkvg, smalls)."""

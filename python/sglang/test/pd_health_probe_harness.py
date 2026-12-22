@@ -72,7 +72,9 @@ class PDHealthProbeTestScheduler(Scheduler):
         self.use_overlap_streams = False
         self.kv_free_fence = None
         self.decode_offload_manager = None
-        self.model_config = SimpleNamespace(vocab_size=32, is_encoder_decoder=False)
+        self.model_config = SimpleNamespace(
+            vocab_size=32, token_id_vocab_size=32, is_encoder_decoder=False
+        )
         self.req_to_token_pool = ReqToTokenPool(8, 64, "cpu", enable_memory_saver=False)
         kv = MHATokenToKVPool(64, 1, torch.float32, 1, 8, 1, "cpu", False)
         self.token_to_kv_pool_allocator = TokenToKVPoolAllocator(

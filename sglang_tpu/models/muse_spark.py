@@ -43,9 +43,8 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod, fp8_dtype
+from sglang.srt.layers.quantization.fp8 import Fp8Config, fp8_dtype
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptQuantConfig
-from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import PPMissingLayer, copy_or_rebind_param
 from sglang.srt.layers.utils.common import add_prefix
@@ -58,6 +57,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel, process_model_config
+from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang_tpu import shared_slice
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp8_moe import _free_replaced_storage
@@ -67,6 +68,7 @@ from sglang_tpu.moe.router_topk_tpu import (
     register_router_topk_op,
     sigmoid_router_topk,
 )
+from sglang_tpu.quantization.moe import TpuFp8MoEMethod, TpuUnquantizedFusedMoEMethod
 
 logger = logging.getLogger(__name__)
 
@@ -351,7 +353,7 @@ def _uses_quantized_experts(
     )
 
 
-class _HostQuantizedFp8MoEMethod(Fp8MoEMethod):
+class _HostQuantizedFp8MoEMethod(TpuFp8MoEMethod):
     """Per-expert dynamic FP8 MoE whose BF16 checkpoint weights are quantized on
     host during streaming load so single-device PP stages never hold both the
     BF16 and FP8 expert stacks in HBM."""
@@ -439,7 +441,7 @@ class _HostQuantizedFp8Config(Fp8Config):
         return super().get_quant_method(layer, prefix)
 
 
-class MuseTpuBf16MoEMethod(UnquantizedFusedMoEMethod):
+class MuseTpuBf16MoEMethod(TpuUnquantizedFusedMoEMethod):
     """Runs BF16 experts on fused-RS, which applies Muse's post-expert norm.
 
     Only expert TP is supported, because the BF16 kernel does not compile under
@@ -477,6 +479,13 @@ class MuseTpuBf16MoEMethod(UnquantizedFusedMoEMethod):
         )
 
 
+def _use_megakernel() -> bool:
+    return (
+        tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.get()
+        and get_parallel().pp_group.world_size == 1
+    )
+
+
 def _experts_quant_config(
     quant_config: Optional[QuantizationConfig], experts_prefix: str
 ) -> Optional[QuantizationConfig]:
@@ -484,6 +493,13 @@ def _experts_quant_config(
 
     Muse NVFP4 excludes only the first and last layers.
     """
+    if quant_config is None and shared_slice.spec() is not None:
+        if _use_megakernel():
+            raise ValueError(
+                "BF16 experts on SGLANG_TPU_SHARED_SLICE require "
+                "SGLANG_TPU_MUSE_MEGAKERNEL=0. The megakernel reads only FP4 or FP8."
+            )
+        return None
     if _uses_quantized_experts(quant_config, experts_prefix):
         return quant_config
     # A BF16 checkpoint has no NVFP4 layers, so the flag would reach every layer.
@@ -520,6 +536,7 @@ class MuseSparkMoE(nn.Module):
         if config.post_norm_eps != _FUSED_RS_POST_EXPERT_NORM_EPS:
             raise ValueError("The fused-RS post-expert norm assumes eps=1e-8")
         self.tp_size = parallel.tp_size
+        self.layer_idx = layer_idx
         self.moe_tp_size = parallel.moe_tp_size
         self.num_experts = config.num_local_experts
         self.top_k = config.num_experts_per_tok
@@ -671,6 +688,8 @@ class MuseSparkMoE(nn.Module):
         self, hidden_states: torch.Tensor, router_input: torch.Tensor
     ) -> torch.Tensor:
         topk_output = self._route(router_input)
+        if (cap := get_global_experts_capturer()) is not None:
+            cap.capture(layer_id=self.layer_idx, topk_indices=topk_output.topk_ids)
         expert_input, _ = self.pre_expert_proj(hidden_states)
         if self.oneshot_gather:
             expert_input = self._gather_columns(expert_input)
@@ -925,9 +944,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         # The checkpoint's output GEMM accumulates in fp32.
         self.logits_processor.use_fp32_lm_head = True
         self.capture_aux_hidden_states = False
-        self._megakernel_enabled = (
-            tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.get() and self.pp_group.world_size == 1
-        )
+        self._megakernel_enabled = _use_megakernel()
         self._megakernel = None
 
     @property
@@ -973,6 +990,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
             and pp_proxy_tensors is None
             and megakernel.handles(forward_batch, input_ids.shape[0])
         ):
+            # EP weights use a megakernel-only layout, so native decode cannot take over.
+            if get_global_experts_capturer() is not None:
+                raise RuntimeError(
+                    "Muse megakernel decode cannot return routed experts. "
+                    "Disable SGLANG_TPU_MUSE_MEGAKERNEL for routing replay."
+                )
             hidden_states, aux_hidden_states = megakernel.forward(
                 embeds=self.model.embed_tokens(input_ids),
                 positions=positions,
@@ -1166,6 +1189,14 @@ class MuseSparkForConditionalGeneration(nn.Module):
         return None
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
+        # Disk reloads and rollback still require complete, global expert stacks.
+        self._load_weights(
+            weights, incremental=isinstance(weights, shared_slice.SharedSliceBucket)
+        )
+
+    def _load_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]], *, incremental: bool
+    ) -> None:
         params = dict(self.named_parameters())
         num_layers = self.text_config.num_hidden_layers
         loaded = set()
@@ -1191,7 +1222,11 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 raise ValueError(
                     f"Checkpoint tensor {checkpoint_name} has no model parameter"
                 )
-            if ".experts.w" in name:
+            if incremental and ".experts.w" in name and param.dtype == torch.bfloat16:
+                if loaded_weight.shape != param.shape:
+                    raise ValueError(f"Expected a local expert stack for {name}")
+                param.data.copy_(loaded_weight)
+            elif ".experts.w" in name:
                 scale_name = self._load_expert_stack(params, param, loaded_weight, name)
                 if scale_name is not None:
                     loaded.add(scale_name)
@@ -1207,7 +1242,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
             and not name.endswith(("w13_input_scale", "w2_input_scale"))
             and not self._is_online_quant_scale(name)
         )
-        if missing:
+        if missing and not incremental:
             raise RuntimeError(
                 f"Muse Spark checkpoint is missing {len(missing)} tensors, "
                 f"e.g. {missing[:5]}"

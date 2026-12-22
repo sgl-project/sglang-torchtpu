@@ -11,25 +11,19 @@ from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang.srt.platforms import current_platform
-from sglang.srt.utils import is_npu, is_tpu
+from sglang.srt.utils import is_npu
 from sglang.srt.utils.device import async_h2d
 from sglang.srt.utils.invariants import Bucket, Invariant, IsTrue, expect
 
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
-_is_tpu = is_tpu()
 
 if _is_npu:
     import torch_npu
 
     from sglang.srt.hardware_backend.npu.allocator_npu import (
         NPUPagedTokenToKVPoolAllocator,
-    )
-
-if _is_tpu:
-    from sglang_tpu.allocator_tpu import (
-        TpuPagedTokenToKVPoolAllocator,
     )
 
 
@@ -43,12 +37,14 @@ _SWA_PEER_RELEASED = Invariant("swa.peer_released", Bucket.GUARD, IsTrue())
 class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     """Allocator for SWA hybrid KV cache."""
 
-    # Per-request SWA ring (BaseSWAKVPool.swa_req_ring_size). Class default so
-    # subclasses that bypass this __init__ read False.
+    # Class defaults so subclasses that bypass this __init__ read False: the
+    # per-request SWA ring (BaseSWAKVPool.swa_req_ring_size), and a host-resident
+    # full-to-SWA mapping (only this __init__ places the mapping on the host).
     _swa_req_ring = False
     # The SWA sub-allocator's page when finer than the full one; None pages
     # both sides alike (and covers subclasses that bypass this __init__).
     _swa_page_size: Optional[int] = None
+    _mapping_on_host = False
 
     @property
     def has_window_pool(self) -> bool:
@@ -106,8 +102,6 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 PagedTokenToKVPoolAllocatorClass = platform_allocator_cls
             elif _is_npu:
                 PagedTokenToKVPoolAllocatorClass = NPUPagedTokenToKVPoolAllocator
-            elif _is_tpu:
-                PagedTokenToKVPoolAllocatorClass = TpuPagedTokenToKVPoolAllocator
             else:
                 PagedTokenToKVPoolAllocatorClass = PagedTokenToKVPoolAllocator
             self.full_attn_allocator = PagedTokenToKVPoolAllocatorClass(
@@ -128,12 +122,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             )
         # Trailing -1: a last_loc of -1 (no prefix) indexes it, so alloc_extend and
         # alloc_decode see -1 on the SWA side as well.
-        # On TPU the index bookkeeping that drives this mapping (last_loc and
-        # free_index) is host-resident (#29), so keep the mapping on CPU too: the
-        # hot translate / free_swa / attention-metadata-host paths then gather
-        # without a device round-trip. Alloc writes carry device indices and align
-        # to mapping.device explicitly. NPU/CUDA keep it on the accelerator.
-        mapping_device = "cpu" if _is_tpu else device
+        # Where the index bookkeeping that drives this mapping (last_loc and
+        # free_index) is host-resident (TPU, #29), the platform keeps the mapping
+        # on CPU too: the hot translate / free_swa / attention-metadata-host paths
+        # then gather without a device round-trip. Alloc writes carry device
+        # indices and align to mapping.device explicitly. NPU/CUDA keep it on the
+        # accelerator. Read once here: every method below follows this placement.
+        self._mapping_on_host = current_platform.keeps_swa_index_mapping_on_host()
+        mapping_device = "cpu" if self._mapping_on_host else device
         self.full_to_swa_index_mapping = torch.cat(
             [
                 torch.zeros(
@@ -245,6 +241,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return (
             self.full_available_size() >= num_tokens
             and self.swa_available_size() >= swa_tokens
+        )
+
+    @property
+    def extend_indices_on_host(self) -> bool:
+        return (
+            self.full_attn_allocator.extend_indices_on_host
+            and self.swa_attn_allocator.extend_indices_on_host
+            and self.full_to_swa_index_mapping.device.type == "cpu"
         )
 
     @property
@@ -476,7 +480,13 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 **full_alloc_kwargs,
             )
 
-        swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
+        # A page-aligned prefix leaves no partial page to continue, so the inner
+        # allocator never reads last_loc; skip the translate, a D2H read when the
+        # mapping lives on the host.
+        if bool((prefix_lens_cpu % self.page_size).any()):
+            swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
+        else:
+            swa_last_loc = last_loc
         swa_alloc_kwargs = {"num_new_pages": num_new_swa_pages, **host_kwargs}
         if out_indices_cpu is not None:
             # Host SWA locations as well, so the mapping update below reads
@@ -520,12 +530,22 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         last_loc: torch.Tensor,  # last_loc for full layers
         extend_num_tokens: int,
         swa_tail_len: int,
+        return_host: bool = False,
     ):
-        """Allocate full KV for the whole extend and SWA KV only for the tail."""
+        """Allocate full KV for the whole extend and SWA KV only for the tail.
+
+        ``return_host``: return the full-attention locations on the host and
+        skip their upload, for a caller that writes them into a host-resident
+        request table. Needs allocators that compute indices on the host
+        (``extend_indices_on_host``) and no per-request SWA ring."""
         assert self.page_size > 1
         assert len(seq_lens_cpu) == 1, "SWA tail allocation currently supports bs=1"
         assert len(prefix_lens_cpu) == 1
         assert 0 <= swa_tail_len <= extend_num_tokens
+        if return_host and not self.extend_indices_on_host:
+            raise ValueError(
+                "return_host needs allocators that compute extend indices on the host"
+            )
 
         num_full_pages = get_num_new_pages(
             seq_lens=seq_lens_cpu, page_size=self.page_size, prefix_lens=prefix_lens_cpu
@@ -535,6 +555,12 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return None
 
         if self._swa_req_ring:
+            if return_host:
+                # A ring's rows are not fenced: a P/D receive into them needs
+                # the upload's read-back wait.
+                raise ValueError(
+                    "return_host is not supported with a per-request SWA ring"
+                )
             # See alloc_extend: full KV only.
             return self.full_attn_allocator.alloc_extend(
                 prefix_lens,
@@ -546,6 +572,12 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 num_new_pages=num_full_pages,
             )
 
+        # Allocators that compute indices on the host (TPU) also keep the
+        # full-to-SWA mapping there: take host indices and upload the full
+        # ones once, instead of reading device indices back for the mapping
+        # (a read-back that waits for the queued forward).
+        on_host = self.extend_indices_on_host
+        host_kwargs = {"return_host": True} if on_host else {}
         alloc_full_indices = self.full_attn_allocator.alloc_extend(
             prefix_lens,
             prefix_lens_cpu,
@@ -554,13 +586,19 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             last_loc,
             extend_num_tokens,
             num_new_pages=num_full_pages,
+            **host_kwargs,
         )
         assert alloc_full_indices is not None
+        alloc_full_indices_host = alloc_full_indices if on_host else None
+        if on_host and not return_host:
+            alloc_full_indices = alloc_full_indices_host.to(
+                self.device, non_blocking=True
+            )
 
         if swa_tail_len == 0:
             return alloc_full_indices
 
-        device = self.device
+        device = "cpu" if on_host else self.device
         swa_prefix_lens = torch.zeros((1,), dtype=torch.int64, device=device)
         swa_prefix_lens_cpu = torch.zeros((1,), dtype=torch.int64)
         swa_seq_lens = async_h2d([swa_tail_len], dtype=torch.int64, device=device)
@@ -575,13 +613,16 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             swa_last_loc,
             swa_tail_len,
             num_new_pages=num_swa_pages,
+            **host_kwargs,
         )
         assert alloc_swa_indices is not None
 
         # TPU mappings live on CPU. Slice after the copy so request-dependent
         # lengths do not accumulate native TPU slice compilations in host RAM.
-        mapping_full_indices = alloc_full_indices.to(
-            self.full_to_swa_index_mapping.device
+        mapping_full_indices = (
+            alloc_full_indices_host
+            if on_host
+            else alloc_full_indices.to(self.full_to_swa_index_mapping.device)
         )
         self.set_full_to_swa_mapping(
             mapping_full_indices[-swa_tail_len:], alloc_swa_indices
@@ -649,8 +690,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 indices_2d,
                 alloc_swa_indices.to(torch.int64),
             )
-        elif _is_tpu:
-            # TPU mapping is host-resident; align the device alloc indices to it.
+        elif self._mapping_on_host:
+            # Host-resident mapping; align the device alloc indices to it.
             mapping = self.full_to_swa_index_mapping
             mapping[alloc_full_indices.to(mapping.device, torch.int64)] = (
                 alloc_swa_indices.to(mapping.device, torch.int64)
@@ -690,8 +731,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
         assert full_indices.numel() == swa_indices.numel()
         mapping = self.full_to_swa_index_mapping
-        if _is_tpu:
-            # TPU mapping is host-resident (see __init__) while alloc indices are
+        if self._mapping_on_host:
+            # Host-resident mapping (see __init__) while alloc indices are
             # device-resident; align both operands to the mapping's device.
             # (TODO Qinghan: int64 is not native on TPU; further optimization needed)
             mapping[full_indices.to(mapping.device, torch.int64)] = swa_indices.to(
@@ -705,9 +746,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def clear_full_to_swa_mapping(self, full_indices: torch.Tensor) -> None:
         if full_indices.numel() == 0:
             return
-        if _is_tpu:
-            # TPU mapping is host-resident (see __init__) while the alloc indices
-            # are device-resident; align to the mapping's device before clearing.
+        if self._mapping_on_host:
+            # Host-resident mapping (see __init__) while the alloc indices are
+            # device-resident; align to the mapping's device before clearing.
             mapping = self.full_to_swa_index_mapping
             mapping[full_indices.to(mapping.device, torch.int64)] = 0
             return
@@ -729,9 +770,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if self._swa_req_ring or free_index.numel() == 0:
             return
 
-        if _is_tpu:
-            # TPU: mapping is host-resident and the free_index bookkeeping is
-            # host-side (#29/#107). Gather/scatter on the mapping's device using
+        if self._mapping_on_host:
+            # Host-resident mapping, and the free_index bookkeeping is host-side
+            # too (TPU, #29/#107). Gather/scatter on the mapping's device using
             # the raw (non-page-expanded) indices; free() handles placement.
             # Do NOT route through _expand_to_full_pages here — its torch.unique
             # produces a variable output shape and reintroduces the per-page TPU
@@ -789,7 +830,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def _free_swa_pages(self, free_index: torch.Tensor, start_pos: int):
         ps = self.swa_page_size
         assert start_pos % ps == 0, f"segment start {start_pos} is not page-aligned"
-        if current_platform.keeps_swa_index_mapping_on_host():
+        if self._mapping_on_host:
             # The mapping is host-resident (see __init__), and so are the kv rows
             # segment frees are cut from (the host-resident req_to_token table).
             assert free_index.device.type == "cpu", (

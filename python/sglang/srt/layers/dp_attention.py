@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.srt import platforms
 from sglang.srt.arg_groups.model_override_base import (
     ep_scale_joiner_of,
     resolving_view,
@@ -37,7 +38,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     get_stream,
 )
-from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_tpu, is_xpu
+from sglang.srt.utils import get_bool_env_var, is_cpu, is_hip, is_xpu
 from sglang.srt.utils.common import ceil_align
 
 if is_xpu():
@@ -146,7 +147,6 @@ def update_dp_attention_post_scale(new_dp_size: int, new_dp_rank: int):
 
 
 _is_hip = is_hip()
-_is_tpu = is_tpu()
 _USE_ROCM700A_WA = _is_hip and get_bool_env_var("SGLANG_USE_ROCM700A")
 _is_cpu = is_cpu()
 
@@ -167,9 +167,8 @@ class DpPaddingMode(IntEnum):
     def get_dp_padding_mode(
         cls, is_extend_in_batch, global_num_tokens: List[int]
     ) -> DpPaddingMode:
-        # TPU requires static shapes and equal-length per-rank blocks. Only
-        # MAX_LEN is compatible with that.
-        if _is_tpu:
+        # Uniform per-rank blocks require MAX_LEN padding.
+        if platforms.current_platform.capabilities.uniform_dp_padding:
             return DpPaddingMode.MAX_LEN
 
         gather_width = dp_gather_width()
@@ -716,12 +715,13 @@ def _dp_gather_via_all_reduce(
         global_tokens[:] = tensor_model_parallel_all_reduce(global_tokens)
 
 
-def _dp_gather_tpu_all_reduce(
+def _dp_gather_rank_uniform_all_reduce(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
     is_partial: bool,
 ):
-    """Combine per-group contributions with one all-reduce on TPU, instead of
+    """Combine per-group contributions with one all-reduce on platforms that
+    need rank-uniform graphs (``rank_uniform_graphs``, e.g. TPU), instead of
     fill_(0) + reduce-scatter + all-gather — which on hybrid shapes would need
     a per-rank fill_(0) conditional (divergent graphs the in-graph collectives
     can't tolerate) and each rank's local rows divisible by the attention-TP
@@ -778,12 +778,12 @@ def _dp_gather_via_all_gather(
             get_parallel().tp_group.all_gather_into_tensor(global_tokens, local_tokens)
         return
 
-    if _is_tpu:
-        # TODO: remove this branch and _dp_gather_tpu_all_reduce once torch_tpu
+    if platforms.current_platform.capabilities.rank_uniform_graphs:
+        # TODO: remove this branch and _dp_gather_rank_uniform_all_reduce once torch_tpu
         # keeps rank-divergent in-graph collectives (today it drops the
         # collective on ranks whose traced graph lacks the consumer). The
         # standard reduce-scatter + all-gather path below works once it does.
-        _dp_gather_tpu_all_reduce(global_tokens, local_tokens, is_partial)
+        _dp_gather_rank_uniform_all_reduce(global_tokens, local_tokens, is_partial)
         return
     if not is_partial:
         if get_parallel().attn_tp_rank != 0:
@@ -1146,10 +1146,10 @@ def dp_scatter(
     ``cp_shard_counts`` (as in dp_gather_partial) the rank takes back only its
     own CP shard, and the rest of ``local_tokens`` is zero."""
     _note_dp_gather_in_prefill_graph()
-    if _is_tpu:
-        # TPU supports MAX_LEN only (SUM_LEN is ragged and not supported by TPU)
+    if platforms.current_platform.capabilities.rank_uniform_graphs:
+        # Rank-uniform scatter uses equal-sized slots.
         assert forward_batch.dp_padding_mode == DpPaddingMode.MAX_LEN, (
-            "TPU DP scatter requires DpPaddingMode.MAX_LEN, got "
+            "Rank-uniform DP scatter requires DpPaddingMode.MAX_LEN, got "
             f"{forward_batch.dp_padding_mode}"
         )
         n = local_tokens.shape[0]
@@ -1494,6 +1494,52 @@ def _dp_rank_slot_mask(dp_size: int, device: torch.device) -> torch.Tensor:
     The index form it replaces writes exact zeros, and ``where`` matches that.
     """
     return torch.arange(dp_size, device=device) == _rank_tensor("attn_dp", device)
+
+
+def _rank_rows_as_data(tensor: torch.Tensor, parts: int, rank: int) -> bool:
+    """Whether attn_tp_rows selects with the attn_tp rank tensor: under
+    --use-spmd-compile one program serves every rank, so the rank must reach it
+    as data. Elsewhere a constant slice (a view) is cheaper."""
+    if parts == 1 or tensor.shape[0] % parts:
+        return False
+    from sglang.srt.runtime_context import get_exec
+
+    try:
+        use_spmd = get_exec().graph.use_spmd_compile
+    except ValueError:
+        return False
+    if not use_spmd:
+        return False
+    parallel = get_parallel()
+    # The tp-axis callers pass tp_size / tp_rank; they match the attn_tp rank
+    # tensor only when attention TP spans TP.
+    return parts == parallel.attn_tp_size and rank == parallel.attn_tp_rank
+
+
+def attn_tp_rows(tensor: torch.Tensor, parts: int, rank: int) -> torch.Tensor:
+    """``tensor.tensor_split(parts)[rank]`` for this attention-TP rank.
+
+    Under --use-spmd-compile the slice offset is the attn_tp rank tensor (a
+    runtime input), not a constant of the rank's program. The result is then a
+    copy, not a view: callers that write through the slice use attn_tp_rows_add_inplace.
+    """
+    if not _rank_rows_as_data(tensor, parts, rank):
+        return tensor.tensor_split(parts)[rank]
+    index = _rank_tensor("attn_tp", tensor.device).reshape(1)
+    rows = tensor.unflatten(0, (parts, tensor.shape[0] // parts))
+    return rows.index_select(0, index).squeeze(0)
+
+
+def attn_tp_rows_add_inplace(
+    tensor: torch.Tensor, parts: int, rank: int, value: torch.Tensor
+) -> None:
+    """``tensor.tensor_split(parts)[rank] += value``, rank as data like attn_tp_rows."""
+    if not _rank_rows_as_data(tensor, parts, rank):
+        tensor.tensor_split(parts)[rank].add_(value)
+        return
+    index = _rank_tensor("attn_tp", tensor.device).reshape(1)
+    rows = tensor.unflatten(0, (parts, tensor.shape[0] // parts))
+    rows.index_add_(0, index, value.unsqueeze(0).to(tensor.dtype))
 
 
 def attn_rank0_scale(ref: torch.Tensor) -> torch.Tensor:

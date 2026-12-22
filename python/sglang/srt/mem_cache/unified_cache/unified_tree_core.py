@@ -492,12 +492,17 @@ class _InsertWalkState(msgspec.Struct):
 
     phase: _InsertPhase
     node: UnifiedTreeNode
+    # The whole key; the walk reads it from key_offset on, without copying.
     key: RadixKey
     value: torch.Tensor
     params: InsertParams
     priority: int
     result: InsertResult
     total_prefix_length: int = 0
+    key_offset: int = 0
+    # Root-to-anchor nodes of the protected prefix, walked without matching.
+    anchor_path: Optional[list[UnifiedTreeNode]] = None
+    anchor_index: int = 0
     is_new_leaf: bool = False
     target_node: Optional[UnifiedTreeNode] = None
     overlap_node: Optional[UnifiedTreeNode] = None
@@ -711,6 +716,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def is_backuped(self, node_id: NodeId) -> bool:
         """Whether the node's KV is already backed up to host."""
         return self._node_arena[node_id].backuped
+
+    def needs_incremental_component_backup(self, node_id: NodeId) -> bool:
+        """Whether an auxiliary component has device data missing from host."""
+        return self._needs_incremental_component_backup(self.node_by_id(node_id))
 
     def is_root(self, node_id: NodeId) -> bool:
         """Whether the node is the tree root."""
@@ -1228,14 +1237,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         node = self.root_node
         matched_len = 0
         pinned_len = 0
-        while len(key) > 0:
-            child = node.children.get(key.child_key(self.page_size))
+        while len(key) > matched_len:
+            child = node.children.get(key.child_key_at(matched_len, self.page_size))
             if child is None:
                 break
             value = child.component_data[BASE_COMPONENT_TYPE].value
             if value is None:
                 break
-            prefix_len = child.key.match(key, page_size=self.page_size)
+            prefix_len = child.key.match_at(key, matched_len, page_size=self.page_size)
             if prefix_len == 0:
                 break
             matched_len += prefix_len
@@ -1243,7 +1252,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             pinned_len += len(child.key)
             if prefix_len < len(child.key):
                 break
-            key = key[prefix_len:]
         return matched_len, node.id, pinned_len
 
     def _match_post_processor(
@@ -1426,8 +1434,38 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 prefix_len=0,
                 adopted_ranges={} if params.track_adopted_ranges else None,
             ),
+            anchor_path=self._protected_anchor_path(params, len(key)),
         )
         return self._advance_insert()
+
+    def _protected_anchor_path(
+        self, params: InsertParams, key_len: int
+    ) -> Optional[list[UnifiedTreeNode]]:
+        """Root-to-anchor path of the inserting request's protected prefix, or
+        None to match from the root.
+
+        The request holds that prefix locked on the anchor, so the key's first
+        ``prev_prefix_len`` units are the path's tokens: walking it by parent
+        links visits the nodes a root walk would match in full. A split keeps
+        the anchor's id on the deeper half, so the path still ends at
+        ``prev_prefix_len``; any other shape falls back."""
+        anchor_id = params.anchor_node_id
+        protected = params.prev_prefix_len
+        if anchor_id is None or protected <= 0 or protected > key_len:
+            return None
+        node = self._node_arena.get(anchor_id)
+        path = []
+        length = 0
+        while node is not None and node is not self.root_node:
+            if node.evicted:
+                return None
+            path.append(node)
+            length += len(node.key)
+            node = node.parent
+        if node is not self.root_node or length != protected:
+            return None
+        path.reverse()
+        return path
 
     def _rotation_conflict(
         self, key: RadixKey, rotation_base: int
@@ -1459,15 +1497,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """
         node = self.root_node
         total_prefix_length = 0
-        while len(key) > 0:
-            child_key = key.child_key(self.page_size)
+        while len(key) > total_prefix_length:
+            child_key = key.child_key_at(total_prefix_length, self.page_size)
             if child_key not in node.children:
                 break
             child = node.children[child_key]
-            prefix_len = child.key.match(key, page_size=self.page_size)
+            prefix_len = child.key.match_at(
+                key, total_prefix_length, page_size=self.page_size
+            )
             node = child
             total_prefix_length += prefix_len
-            key = key[prefix_len:]
             if prefix_len < len(child.key):
                 # The walk would split here; the fragment inherits this base.
                 break
@@ -1527,24 +1566,35 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _insert_walk_step(self, state: _InsertWalkState) -> None:
         """Process one walked node, appending its barrier actions to the state."""
-        key = state.key
-        child_key = key.child_key(self.page_size) if len(key) else None
-        if child_key not in state.node.children:
-            state.phase = _InsertPhase.COMMIT
-            return
         step_actions = state.pending_actions
-        node = state.node.children[child_key]
-        # Under joint_lru an access to only the prefix keeps the suffix's recency.
-        suffix_time = node.last_access_time if self.joint_lru is not None else None
-        self._touch_node(node)
-        prefix_len = node.key.match(key, page_size=self.page_size)
-        if prefix_len < len(node.key):
-            suffix = node
-            node, action = self._split_node(node.key, node, prefix_len)
-            if suffix_time is not None:
-                suffix.last_access_time = suffix_time
-            if action is not None:
-                step_actions.append(action)
+        path = state.anchor_path
+        if path is not None and state.anchor_index < len(path):
+            # A protected-prefix node: the key matches all of it.
+            node = path[state.anchor_index]
+            state.anchor_index += 1
+            self._touch_node(node)
+            prefix_len = len(node.key)
+        else:
+            key = state.key
+            offset = state.key_offset
+            child_key = (
+                key.child_key_at(offset, self.page_size) if len(key) > offset else None
+            )
+            if child_key not in state.node.children:
+                state.phase = _InsertPhase.COMMIT
+                return
+            node = state.node.children[child_key]
+            # Under joint_lru an access to only the prefix keeps the suffix's recency.
+            suffix_time = node.last_access_time if self.joint_lru is not None else None
+            self._touch_node(node)
+            prefix_len = node.key.match_at(key, offset, page_size=self.page_size)
+            if prefix_len < len(node.key):
+                suffix = node
+                node, action = self._split_node(node.key, node, prefix_len)
+                if suffix_time is not None:
+                    suffix.last_access_time = suffix_time
+                if action is not None:
+                    step_actions.append(action)
         node.priority = max(node.priority, state.priority)
         if node.output_offset is not None:
             # This insert reads the node's tokens as prompt up to its own output.
@@ -1646,7 +1696,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             state.pending_actions.append(self._insert_backup_action(state, node))
         state.node = node
         state.total_prefix_length += prefix_len
-        state.key = state.key[prefix_len:]
+        state.key_offset += prefix_len
         state.value = state.value[prefix_len:]
         state.overlap_node = None
         state.overlap_prefix_len = 0
@@ -1658,15 +1708,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # value alone; auxiliary components (SWA, Mamba) may legitimately hold
         # only a tombstone for this span (e.g. the whole leaf is outside the SWA
         # window). Materialize it anyway so the Full KV stays cacheable.
-        if len(state.key):
+        if len(state.key) > state.key_offset:
+            tail_key = state.key[state.key_offset :]
             state.result.record_adopted_range(
                 BASE_COMPONENT_TYPE,
                 state.total_prefix_length,
-                state.total_prefix_length + len(state.key),
+                state.total_prefix_length + len(tail_key),
             )
             state.target_node = self._add_new_node(
                 state.node,
-                state.key,
+                tail_key,
                 state.value,
                 priority=state.priority,
                 session_id=state.params.session_id,
@@ -1674,7 +1725,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             )
             output_start = state.params.output_start
             if output_start is not None and output_start < (
-                state.total_prefix_length + len(state.key)
+                state.total_prefix_length + len(tail_key)
             ):
                 offset = max(0, output_start - state.total_prefix_length)
                 state.target_node.output_offset = offset
@@ -2214,12 +2265,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         ), f"D-leaf {node.id} has write {node.write_through_pending_id} in flight"
         self._begin_tracking_unbacked_tokens()
         try:
+            if is_write_back and (
+                not node.backuped or self._needs_incremental_component_backup(node)
+            ):
+                result.backup_kv = self._build_backup_kv_action(node, write_back=True)
+                return result
             if not node.backuped:
-                if is_write_back:
-                    result.backup_kv = self._build_backup_kv_action(
-                        node, write_back=True
-                    )
-                    return result
                 # Write-through: node has no backup, delete entirely.
                 self._delete_unbacked_device_leaf(
                     node,

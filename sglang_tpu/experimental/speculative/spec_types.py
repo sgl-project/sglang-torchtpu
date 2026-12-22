@@ -109,6 +109,7 @@ class VerifyRows(NamedTuple):
       cache_locs: [pbs, N + 1] int64 KV slots; dummy slot 0 on padded rows.
       flat_positions: [pbs * (N + 1)] positions as its own graph output.
       flat_cache_locs: [pbs * (N + 1)] cache_locs as its own graph output.
+      first_cache_locs: [pbs] cache_locs[:, 0] as its own graph output.
     """
 
     positions: torch.Tensor
@@ -116,6 +117,8 @@ class VerifyRows(NamedTuple):
     # A reshape view fed to direct_compile costs an eager as_strided program per bucket.
     flat_positions: torch.Tensor
     flat_cache_locs: torch.Tensor
+    # The fused draft batch's out_cache_loc; slicing it eagerly is a copy program.
+    first_cache_locs: torch.Tensor
 
 
 class DraftResult(NamedTuple):
@@ -192,18 +195,33 @@ class DraftBlockInputs(NamedTuple):
     extend_seq_lens: torch.Tensor
 
 
+class BlockStep(NamedTuple):
+    """A block-draft step's verify rows per plan map, draft inputs, and next rng_step.
+
+    Attributes:
+      rows: One VerifyRows per map packed in TpuSpecVerifyInput.verify_plan
+        (target slots at 0, draft SWA slots at 1 when verify_plan_maps == 2).
+      draft_inputs: DraftBlockInputs built from map 0's verify rows.
+      next_rng_step: [1] int64 rng_step + 1, computed inside the compiled step.
+    """
+
+    rows: tuple[VerifyRows, ...]
+    draft_inputs: DraftBlockInputs
+    next_rng_step: torch.Tensor
+
+
 class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
     """Addressing for one verify step; the scheduler's plan already padded it to the bucket.
 
     Attributes:
-      verify_cache_candidates: [pbs, 2 * capacity] device int64 KV slots of
-        [base, base + 2 * capacity); active verify rows are picked without a D2H sync.
-        None when the algorithm does not need token-slot addressing.
+      verify_plan: [pbs, 2 * capacity + 1] device int64, one upload: the KV slots
+        of [base, base + 2 * capacity), then the committed base; active verify rows
+        are picked without a D2H sync. None when the algorithm does not need
+        token-slot addressing.
       verify_cache_candidates_cpu: [bs, 2 * capacity] host copy of the live rows,
         which a hybrid-SWA draft maps to its SWA slots; None with no token slots.
-      committed_lens: [pbs] device int64 committed base, or None with no token slots.
       req_pool_indices: [pbs] device pool rows. 0 (reserved) marks padded rows
-        in all three device fields.
+        here and in verify_plan.
       req_pool_indices_cpu: [pbs] host pool rows for host-built metadata.
       seq_lens_cpu: [bs] host committed base.
       host_len_slack: Rows the host lengths may trail the device by.
@@ -211,18 +229,24 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
         first overlap relay.
     """
 
-    verify_cache_candidates: torch.Tensor | None
+    verify_plan: torch.Tensor | None
     verify_cache_candidates_cpu: torch.Tensor | None
-    committed_lens: torch.Tensor | None
     req_pool_indices: torch.Tensor
     req_pool_indices_cpu: torch.Tensor
     seq_lens_cpu: torch.Tensor
     host_len_slack: int
     future_indices: torch.Tensor | None
+    verify_plan_maps: int = 1
 
     @classmethod
     def from_batch(
-        cls, batch: ScheduleBatch, num_verify_rows: int, padded_bs: int
+        cls,
+        batch: ScheduleBatch,
+        num_verify_rows: int,
+        padded_bs: int,
+        *,
+        swa_slot_map: torch.Tensor | None = None,
+        extra_candidates: torch.Tensor | None = None,
     ) -> TpuSpecVerifyInput:
         """Convert the algorithm's batch.spec_info; raise for types without a TPU window."""
         draft_input = batch.spec_info
@@ -260,19 +284,28 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
         # commit behind the device length. Its bound is the reserved capacity,
         # since an adaptive worker may have just switched to a shorter step.
         # The plan stays on host until the forward fixes its bucket;
-        # 0 is the reserved row and slot.
+        # 0 is the reserved row and slot. When the draft uses a separate SWA
+        # table or ring, pack both maps and the committed base into one H2D.
+        if extra_candidates is not None and swa_slot_map is not None:
+            raise ValueError("Pass at most one of swa_slot_map or extra_candidates")
+        verify_plan: torch.Tensor | None = None
+        verify_plan_maps = 1
+        if draft_input.needs_verify_cache_locs:
+            assert candidates is not None
+            plan_parts = [candidates]
+            if extra_candidates is not None:
+                plan_parts.append(extra_candidates.to(candidates.dtype))
+                verify_plan_maps = 2
+            elif swa_slot_map is not None:
+                plan_parts.append(swa_slot_map[candidates].to(candidates.dtype))
+                verify_plan_maps = 2
+            plan_parts.append(committed_lens[:, None])
+            verify_plan = padded_h2d(
+                torch.cat(plan_parts, dim=1), padded_bs, batch.device
+            )
         return cls(
-            verify_cache_candidates=(
-                padded_h2d(candidates, padded_bs, batch.device)
-                if draft_input.needs_verify_cache_locs
-                else None
-            ),
+            verify_plan=verify_plan,
             verify_cache_candidates_cpu=candidates,
-            committed_lens=(
-                padded_h2d(committed_lens, padded_bs, batch.device)
-                if draft_input.needs_verify_cache_locs
-                else None
-            ),
             # The scheduler already owns device pool rows. Only padding needs
             # another upload; exact buckets can reuse them across decode steps.
             req_pool_indices=(
@@ -286,11 +319,17 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
                 verify_window_rows if draft_input.tpu_host_seq_lens_is_committed else 0
             ),
             future_indices=draft_input.future_indices,
+            verify_plan_maps=verify_plan_maps,
         )
 
     @classmethod
     def idle(
-        cls, *, verify_window_rows: int, padded_bs: int, device: str
+        cls,
+        *,
+        verify_window_rows: int,
+        padded_bs: int,
+        device: str,
+        plan_maps: int = 1,
     ) -> TpuSpecVerifyInput:
         """All-padding addressing for a DP-attention rank with no requests.
 
@@ -298,18 +337,18 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
         """
         zeros = torch.zeros((padded_bs,), dtype=torch.int64)
         return cls(
-            verify_cache_candidates=torch.zeros(
-                (padded_bs, 2 * verify_window_rows), dtype=torch.int64
+            verify_plan=torch.zeros(
+                (padded_bs, plan_maps * 2 * verify_window_rows + 1), dtype=torch.int64
             ).to(device, non_blocking=True),
             verify_cache_candidates_cpu=torch.zeros(
                 (0, 2 * verify_window_rows), dtype=torch.int64
             ),
-            committed_lens=zeros.to(device, non_blocking=True),
             req_pool_indices=zeros.to(device, non_blocking=True),
             req_pool_indices_cpu=zeros,
             seq_lens_cpu=torch.zeros((0,), dtype=torch.int64),
             host_len_slack=0,
             future_indices=None,
+            verify_plan_maps=plan_maps,
         )
 
     def kv_lens_after_rows(self, num_rows: int) -> tuple[torch.Tensor, int]:

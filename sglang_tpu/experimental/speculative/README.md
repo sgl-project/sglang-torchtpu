@@ -1,8 +1,11 @@
 # Experimental TPU spec worker
 
 Every algorithm is written as draft -> verify -> commit over static, bucketed
-shapes. It is enabled by default (set `SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0`
-to fall back to core's spec workers). It requires
+shapes. It is enabled by default. Set `SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0`
+and `SGLANG_TPU_HOST_PADDING_NO_D2H=0` to fall back to core's spec workers; EAGLE,
+MTP and EAGLE3 then run core's EAGLE driver with the TPU draft execution in
+`../../eagle_worker_tpu.py`. Neither route serves `--speculative-adaptive`: core
+warns and keeps static parameters. It requires
 overlap scheduling (except on a P/D prefill). For an example launch config, see
 `benchmark/tpu/recipe/configs/qwen3_8_27b/mtp_gate.py`.
 
@@ -80,8 +83,9 @@ Inheritance kept for reuse, not because it is-a (do not extend the pattern):
   slowdown. torch_tpu fuses the eager ops
   that feed a compiled call into one program, so fuse new eager ops into one
   warmed `compiled_op`.
-- **Plugin only.** Core reaches this code through hooks (`../../hooks/spec_worker.py`
-  selects the worker, `../../hooks/experimental_spec.py` adapts host-padded
+- **Plugin only.** Core reaches this code through the platform and hooks
+  (`TpuSRTPlatform.get_speculative_worker_cls` selects the worker in
+  `worker_selection.py`, `../../hooks/experimental_spec.py` adapts host-padded
   batches), and every hook delegates unchanged for non-experimental batches.
 
 ## Adding a drafter
@@ -125,6 +129,22 @@ even when the active width shrinks. The worker owns selector warmup because the
 generic spec-op context only knows the active width. Width-dependent worker
 warmups iterate the hook without changing runtime width state; the plugin still
 owns its adaptive policy and model compilation for those widths.
+
+## Draft steps by running requests
+
+`SGLANG_TPU_SPEC_STEPS_BY_RUNNING="1:7,5:3"` makes the chain worker (MTP,
+EAGLE3) draft 7 steps while 1-4 requests run and 3 from 5 up
+(`adaptive_steps.py`). Launch with the largest count
+(`--speculative-num-steps 7 --speculative-num-draft-tokens 8`): it sizes the
+verify window, the KV reservation and the linear-attention checkpoint windows,
+and a narrower verify writes the first rows of its window. Each decode step
+sets `num_drafts` / `num_verify_rows` from the live batch size before it plans
+the verify. Warmup compiles every (batch bucket, width) pair a live size
+reaches, so a tier boundary on a bucket boundary adds no programs; the RPA and
+GDN backends take every scheduled width as a static verify width. With
+`SGLANG_SIMULATE_ACC_LEN`, `SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS="3:3.00,7:3.93"`
+gives the length per step count (its launch-count entry must equal
+`SGLANG_SIMULATE_ACC_LEN`). Not with DP attention.
 
 ## DP attention
 
@@ -190,6 +210,7 @@ Both raiden roles serve every algorithm with the same spec flags.
   `supports_pd_decode_swa_hicache`), since its draft KV at position i is projected
   from the target hidden at i. Every DFlash-family draft keeps its KV in the
   HiCache draft sidecar.
+- Windowed (all-SWA) draft extend: projects only rows whose SWA slot outlives the extend (`draft_kv_retention.py`).
 - KV free fence: commit writes draft KV after the accept outputs the result
   copies, so commit and extend return an output of their last KV write as
   `kv_fence_tail` (MTP's draft hidden, EAGLE3's seed token, the block KV

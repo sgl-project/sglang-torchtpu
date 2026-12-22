@@ -26,6 +26,9 @@ maybe_stub_sgl_kernel()
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.schedule_batch import NextBatchPlan, Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -208,6 +211,10 @@ def _run_chunked_abort_rank(rank: int, init_file: str) -> None:
         sender.drained.side_effect = lambda: drained(sender)
         req = TestChunkedAbortNativeReadDrain._aborted_chunked_req(sender)
         scheduler = TestChunkedAbortNativeReadDrain._scheduler(req)
+        # Local: the plugin is imported only in the spawned rank.
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        scheduler.scheduler_extension = TpuSchedulerExtension()
         scheduler.attn_tp_cpu_group = tp_group
         scheduler.attn_cp_cpu_group = cp_group
 
@@ -232,10 +239,6 @@ def _run_chunked_abort_rank(rank: int, init_file: str) -> None:
             native_all_reduce(tensor, op=op, group=group)
 
         with (
-            patch(
-                "sglang.srt.managers.scheduler.current_platform",
-                SimpleNamespace(is_tpu=lambda: True),
-            ),
             patch("torch.distributed.all_reduce", side_effect=all_reduce),
             patch(
                 "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache",
@@ -319,6 +322,7 @@ class TestChunkedAbortNativeReadDrain(CustomTestCase):
     @staticmethod
     def _scheduler(req):
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.scheduler_extension = SchedulerExtension()
         scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
         move([req], scheduler.chunked_reqs)
         scheduler._pending_chunked_abort_req = req
@@ -388,11 +392,8 @@ class TestChunkedAbortNativeReadDrain(CustomTestCase):
         scheduler.attn_tp_cpu_group = object()
         scheduler.attn_cp_cpu_group = object()
 
+        # The shared extension, as on every platform without a TPU one.
         with (
-            patch(
-                "sglang.srt.managers.scheduler.current_platform",
-                SimpleNamespace(is_tpu=lambda: False),
-            ),
             patch("torch.distributed.get_world_size", return_value=2) as world_size,
             patch("torch.distributed.all_reduce") as all_reduce,
             patch(
@@ -438,6 +439,7 @@ class TestChunkedAbortNativeReadDrain(CustomTestCase):
         # is_fully_idle reads the pipeline width from the published config.
         enter_scope(self, published_topology())
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.scheduler_extension = SchedulerExtension()
         empty_request_lists(scheduler)
         scheduler.tree_cache = MagicMock()
         scheduler.request_retirer = release_only_retirer(scheduler.tree_cache)

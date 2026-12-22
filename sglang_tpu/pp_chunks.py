@@ -139,7 +139,7 @@ class StepCostModel:
     def fit(
         cls,
         stage_samples: list[list[tuple[int, int, float]]],
-        slack: float,
+        slack: float | None,
         granularity: int,
         schedule: tuple[int, int, int] | None = None,
         target_ms: float | None = None,
@@ -155,8 +155,8 @@ class StepCostModel:
         speedup that lowers the fitted ladder or slope never shrinks a chunk.
         A fixed target also makes the quarter-step floor count the step's
         tokens (see ``chunk``)."""
-        if target_ms is None and slack < 0:
-            raise ValueError(f"the chunk slack must not be negative: {slack}")
+        if target_ms is None and (slack is None or slack < 0):
+            raise ValueError(f"the chunk slack must be set and nonnegative: {slack}")
         if not stage_samples:
             raise ValueError("no stage reported step timings")
         ladders: list[dict[int, float]] = []
@@ -308,15 +308,15 @@ class StepCostModel:
         return text
 
 
-def uses_dynamic_chunks() -> bool:
-    """Whether this TPU pipeline uses profiled prefill step budgets."""
+def pipeline_prefill_is_chunked() -> bool:
+    """Whether this server chunks prefill on a TPU pipeline; set by server
+    arguments alone, so it is the same on every rank."""
     from sglang.srt.runtime_context import (
         get_device,
         get_disagg,
         get_parallel,
         get_schedule,
     )
-    from sglang_tpu.envs import envs
 
     return (
         get_device().device == "tpu"
@@ -324,5 +324,11 @@ def uses_dynamic_chunks() -> bool:
         and get_disagg().disaggregation_mode != "decode"
         and get_schedule().chunked_prefill_size is not None
         and get_schedule().chunked_prefill_size > 0
-        and envs.SGLANG_TPU_PP_DYNAMIC_CHUNKS.get()
     )
+
+
+def uses_dynamic_chunks() -> bool:
+    """Whether this TPU pipeline uses profiled prefill step budgets."""
+    from sglang_tpu.envs import envs
+
+    return pipeline_prefill_is_chunked() and envs.SGLANG_TPU_PP_DYNAMIC_CHUNKS.get()

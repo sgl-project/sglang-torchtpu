@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sglang.test.ci.ci_register import register_tpu_ci
-from sglang.test.tpu.evals.eval_support import RecipeLauncher
+from sglang_tpu.testing.evals.eval_support import RecipeLauncher
 
 register_tpu_ci(est_time=90, suite="stage-a-test-tpu-unit", chips=4)
 
@@ -74,9 +74,10 @@ class TestCollectiveCompileCache(unittest.TestCase):
     def test_cache_survives_rank_permutation(self):
         if importlib.util.find_spec("torch_tpu") is None:
             self.skipTest("requires TorchTPU and a dedicated TPU host")
-        from torch_tpu._internal.utils import hardware
+        import torch
+        import torch_tpu  # noqa: F401
 
-        if hardware.get_tpu_device_count() < 2:
+        if torch.accelerator.device_count() < 2:
             self.skipTest("requires at least two TPU devices")
 
         source = Path(__file__).resolve().parents[5] / "sglang_tpu/compile_cache.py"

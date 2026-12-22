@@ -104,6 +104,7 @@ from sglang.srt.managers.io_struct import (
     sock_recv,
     sock_send,
 )
+from sglang.srt.managers.load_snapshot import unlink_pushed_counts
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -1233,12 +1234,9 @@ class Engine(EngineScoreMixin, EngineBase):
         # publication; plugins may register parsers used by either path.
         resolve_auto_parsers(server_args)
 
-        if resolving_view(server_args).device == "tpu":
-            from sglang_tpu.node_normalization import (
-                prepare_tpu_environment,
-            )
-
-            prepare_tpu_environment(server_args)
+        # Before publish: the platform may declare launch-time fields (e.g. a
+        # topology-normalized node_rank) that the published config must carry.
+        current_platform.prepare_launch(server_args)
 
         # This publish replaces whatever was published before it, so the
         # rollback below restores that rather than clearing the process: a
@@ -1345,7 +1343,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 envs.SGLANG_RUST_SERVER.get() and node_hosts_rust_server()
             )
             try:
-                # Binds the dummy health server, or the TPU leader forwarder.
+                # Binds the dummy health server, or the platform's listener.
                 with cls._worker_serving_listener(server_args):
                     _block_until_follower_schedulers_exit(
                         scheduler_init_result,
@@ -1461,21 +1459,16 @@ class Engine(EngineScoreMixin, EngineBase):
     def _worker_serving_listener(cls, server_args):
         """Keep the worker's serving endpoint available while schedulers run.
 
-        If TPU normalization displaces input rank zero, forward its HTTP and
-        applicable PD bootstrap ports to normalized rank zero instead of binding
-        a dummy health listener. The forwarder closes its listeners and active
-        connections when this context exits. Existing Rust listeners retain
-        ownership; other workers use the dummy health server.
+        A node-local Rust listener keeps ownership of the serving port. Else
+        the platform may serve it (e.g. forward it to the node that launch-time
+        normalization made rank 0) until this context exits; other workers bind
+        the dummy health server.
         """
         with ExitStack() as stack:
             owns_base_port = envs.SGLANG_RUST_SERVER.get() and node_hosts_rust_server()
-            if not owns_base_port and get_device().device == "tpu":
-                from sglang_tpu.leader_forwarding import (
-                    forward_normalized_leader,
-                )
-
+            if not owns_base_port:
                 owns_base_port = stack.enter_context(
-                    forward_normalized_leader(server_args)
+                    current_platform.get_follower_serving_context(server_args)
                 )
             if not owns_base_port:
                 launch_dummy_health_check_server(
@@ -1570,6 +1563,7 @@ class Engine(EngineScoreMixin, EngineBase):
             except FileNotFoundError:
                 pass
             self._multi_tokenizer_shm = None
+            unlink_pushed_counts(self.port_args.instance_id)
         try:
             scheduler_init_result = getattr(self, "_scheduler_init_result", None)
             if scheduler_init_result is not None:
@@ -2139,14 +2133,20 @@ def _wait_for_scheduler_ready(
     return scheduler_infos
 
 
-def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:
+def _calculate_rank_ranges(
+    node_rank: int, *, nnodes: Optional[int] = None
+) -> Tuple[range, range, int, int]:
     """Calculate pp_rank_range and tp_rank_range for a given node.
 
     `node_rank` stays an argument because the Ray launchers size every node
-    from the driver, not just their own.
+    from the driver, not just their own. `nnodes` may also be passed by Ray
+    launchers when `prepare_ray_launch` resolved it after publish (e.g. TPU
+    auto-detect from 0) while the driver's published parallel leaf still holds
+    the pre-resolution value.
 
     Args:
         node_rank: The rank of the node to compute ranges for.
+        nnodes: Optional node count override; defaults to `get_parallel().nnodes`.
 
     Returns:
         A tuple of (pp_rank_range, tp_rank_range, pp_size_per_node, tp_size_per_node):
@@ -2156,7 +2156,8 @@ def _calculate_rank_ranges(node_rank: int) -> Tuple[range, range, int, int]:
         - tp_size_per_node: number of TP ranks per node.
     """
     parallel = get_parallel()
-    nnodes = parallel.nnodes
+    if nnodes is None:
+        nnodes = parallel.nnodes
     pp_size_per_node = max(parallel.pp_size // nnodes, 1)
     nnodes_per_pp_rank = max(nnodes // parallel.pp_size, 1)
     pp_rank_range = range(

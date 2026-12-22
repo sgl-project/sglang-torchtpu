@@ -8,11 +8,6 @@ sidecar, and what gets registered with the engine -- with the engine faked, so
 they need no TPU and no tpu_raiden. The on-device transfer itself is covered by
 ``test/manual/tpu/test_tpu_raiden_roundtrip_ondevice.py``.
 
-The companion file ``test_disagg_tpu_transfer.py`` covers the ZMQ (tpu)
-connector, which raiden is replacing. The two share very little: that one drives
-a push protocol whose frames carry the KV bytes, this one a pull handshake whose
-frames only carry block ids.
-
 Deliberately not duplicated here, because they already have dedicated tests:
 reshard geometry and placement (``test/manual/kv_transfer/test_reshard_schedule``),
 the byte-level wire helpers (``test_raiden_serde``), and host staging admission
@@ -674,7 +669,10 @@ class TestRaidenDecodeBookkeeping(RaidenRendezvousTestCase):
         ):
             with self.subTest(prefill=prefill_layout, decode=decode_layout):
                 prefill, decode = self._prefill(), self._decode()
-                prefill.kv_layout, decode.kv_layout = prefill_layout, decode_layout
+                prefill.raiden_kv_layout, decode.raiden_kv_layout = (
+                    prefill_layout,
+                    decode_layout,
+                )
                 room = 7210
                 decode.request_status[room] = KVPoll.WaitingForInput
                 decode.register_decode_request(
@@ -704,7 +702,7 @@ class TestRaidenDecodeBookkeeping(RaidenRendezvousTestCase):
         checked on the first CHUNK, before any read is queued."""
         room = 7211
         prefill, decode = self._prefill(), self._decode()
-        prefill.kv_layout = "block-major"
+        prefill.raiden_kv_layout = "block-major"
         decode.chunked_transfer = True
         decode.request_status[room] = KVPoll.WaitingForInput
         decode.register_decode_request(

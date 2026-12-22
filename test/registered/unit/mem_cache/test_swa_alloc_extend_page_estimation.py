@@ -126,6 +126,40 @@ class TestSWAAllocExtendPageEstimation(CustomTestCase):
         )
         self.assertIsNotNone(result)
 
+    def test_swa_last_loc_translated_only_for_partial_pages(self):
+        # Only a partial page makes the SWA allocator read last_loc, so the
+        # full-to-SWA translate (a D2H read on TPU) must run exactly then.
+        for prefix, seq, translated in (
+            ([0, 8, 16], [3, 12, 20], False),
+            ([8, 10], [12, 12], True),
+        ):
+            with self.subTest(prefix=prefix):
+                stub = _make_self(page_size=8, full_available=64, swa_available=64)
+                stub.translate_loc_from_full_to_swa = MagicMock(
+                    side_effect=lambda last_loc: last_loc + 100
+                )
+                last_loc = torch.tensor([p - 1 for p in prefix], dtype=torch.int64)
+                prefix_t = torch.tensor(prefix, dtype=torch.int64)
+                seq_t = torch.tensor(seq, dtype=torch.int64)
+                SWATokenToKVPoolAllocator.alloc_extend(
+                    stub,
+                    prefix_lens=prefix_t,
+                    prefix_lens_cpu=prefix_t,
+                    seq_lens=seq_t,
+                    seq_lens_cpu=seq_t,
+                    last_loc=last_loc,
+                    extend_num_tokens=int((seq_t - prefix_t).sum()),
+                )
+                swa_last_loc = stub.swa_attn_allocator.alloc_extend.call_args.args[4]
+                if translated:
+                    stub.translate_loc_from_full_to_swa.assert_called_once_with(
+                        last_loc
+                    )
+                    self.assertTrue(torch.equal(swa_last_loc, last_loc + 100))
+                else:
+                    stub.translate_loc_from_full_to_swa.assert_not_called()
+                    self.assertIs(swa_last_loc, last_loc)
+
     def test_full_pool_genuinely_insufficient(self):
         stub = _make_self(page_size=8, full_available=8, swa_available=64)
         result = _call(
