@@ -86,6 +86,9 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
     CudaIpcTensorTransportProxy,
 )
+from sglang.srt.multimodal.vision_graph_runner_registry import (
+    create_vision_graph_runner,
+)
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
@@ -100,14 +103,6 @@ if _is_npu:
     )
 
     graph_runners_dict["npu"] = ViTNpuGraphRunner
-
-if _is_tpu:
-    from sglang_tpu.graph_runner.vit_tpu_compile_runner import (
-        Qwen3VLVisionTpuCompilePolicy,
-        ViTTpuCompileRunner,
-    )
-
-    graph_runners_dict["tpu"] = ViTTpuCompileRunner
 
 
 logger = logging.getLogger(__name__)
@@ -492,7 +487,12 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         )
 
         self.tp_size = 1 if use_data_parallel else get_parallel().tp_size
-        self.graph_runners = graph_runners_dict[self.device.type](self)
+        self.graph_runners = create_vision_graph_runner(
+            "qwen3_vl",
+            self,
+            device_type=self.device.type,
+            default=graph_runners_dict[self.device.type],
+        )
 
     @property
     def dtype(self) -> torch.dtype:
@@ -1217,13 +1217,6 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         pos_embeds = self.pos_embed(idx.view(-1)).view(4, bucket_len, -1)
         x += (pos_embeds * weights.unsqueeze(-1)).sum(dim=0)
         return x, cu_seqlens, cos, sin
-
-
-if _is_tpu:
-    support_torch_compile(
-        Qwen3VLMoeVisionModel,
-        policy=Qwen3VLVisionTpuCompilePolicy,
-    )
 
 
 cached_get_processor = lru_cache(get_processor)
