@@ -9,11 +9,14 @@ pages and a new state slot. The copies go through ``HybridLinearKVPool``, as
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 from sglang.srt.configs.mamba_utils import KimiLinearCacheParams, KimiLinearStateShape
+from sglang.srt.mem_cache.common import retraction_needs_rebootstrap
+from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -175,10 +178,17 @@ class TestUnsupportedHostCopies(CustomTestCase):
             pool.load_cpu_copy([], _token_slots([1], 4))
 
     def test_state_with_checkpoint_windows_refuses(self):
-        # With speculation a slot's committed state can sit in its window.
+        # With speculation a slot's committed state can sit in its window, so
+        # a P/D decode has the prefill recompute a retracted request instead.
         pool = _mamba_pool(speculative_num_draft_tokens=2)
         with self.assertRaises(NotImplementedError):
             pool.get_cpu_copy(torch.tensor([1]))
+        for mamba, copies in ((_mamba_pool(), True), (pool, False)):
+            state = StateStorage.empty("mamba")
+            state.pool = mamba
+            allocator = SimpleNamespace(state=state, get_kvcache=lambda: object())
+            self.assertEqual(mamba.copies_slots_to_host, copies)
+            self.assertEqual(retraction_needs_rebootstrap(allocator), not copies)
 
 
 if __name__ == "__main__":

@@ -6,11 +6,17 @@ scheduler the next pass retracts while the last step still runs, so a state copy
 holds that step's input token while the KV copy stops before it, and the resumed
 request decodes the token again. The scheduler skips the pass instead; the loop
 processes the in-flight result and the next pass retracts.
+
+A state pool that cannot copy its slots to the host (TPU recurrent state in
+speculative checkpoint windows) has the prefill recompute a retracted request
+instead, so nothing waits and nothing is copied.
 """
 
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
+
+import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -26,17 +32,24 @@ from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.mem_cache.common import (  # noqa: E402
     backup_kv_cache,
+    retraction_needs_rebootstrap,
     retraction_waits_for_inflight_step,
 )
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-def _allocator(*, state=True):
+def _allocator(*, state=True, copies_slots_to_host=True):
     return SimpleNamespace(
-        state=SimpleNamespace(backs_up_state=True) if state else None,
+        state=(
+            SimpleNamespace(
+                backs_up_state=True, copies_slots_to_host=copies_slots_to_host
+            )
+            if state
+            else None
+        ),
         state_slots=SimpleNamespace(available_size=lambda: 0) if state else None,
-        get_kvcache=lambda: object(),
+        get_kvcache=lambda: SimpleNamespace(device=torch.device("cpu")),
     )
 
 
@@ -100,15 +113,40 @@ class TestRetractionWaitsForInflightStep(CustomTestCase):
         idle.offload_kv_cache.assert_called_once()
 
     def test_backup_declines_a_cache_its_pools_cannot_copy(self):
-        """A pool raising NotImplementedError (TPU recurrent state in a speculative
-        checkpoint window) has the request aborted, not the scheduler."""
+        """A pool raising NotImplementedError (a TPU DCP split-MLA pool) has the
+        request aborted, not the scheduler."""
         req = _req(0)
         req.rid = "r"
-        req.offload_kv_cache.side_effect = NotImplementedError("checkpoint windows")
+        req.offload_kv_cache.side_effect = NotImplementedError("DCP stripes")
         with self.assertLogs("sglang.srt.mem_cache.common", "WARNING"):
             self.assertFalse(
                 backup_kv_cache(req, None, None, _allocator(), "cpu_tensor")
             )
+
+
+class TestRetractionRecomputesUncopyableState(CustomTestCase):
+    def setUp(self):
+        self.allocator = _allocator(copies_slots_to_host=False)
+
+    def test_prefill_recomputes_the_request(self):
+        self.assertTrue(retraction_needs_rebootstrap(self.allocator))
+        self.assertFalse(retraction_needs_rebootstrap(_allocator()))
+        req = _req(1)
+        req.resumable_by_rebootstrap = True
+        self.assertTrue(backup_kv_cache(req, None, None, self.allocator, "cpu_tensor"))
+        req.offload_kv_cache.assert_not_called()
+
+    def test_retraction_waits_for_no_copy(self):
+        reqs = [_req(1), _req(1)]
+        self.assertFalse(
+            retraction_waits_for_inflight_step(reqs, self.allocator, "cpu_tensor")
+        )
+
+    def test_request_the_prefill_cannot_recompute_is_aborted(self):
+        req = _req(0)
+        req.resumable_by_rebootstrap = False
+        self.assertFalse(backup_kv_cache(req, None, None, self.allocator, "cpu_tensor"))
+        req.offload_kv_cache.assert_not_called()
 
 
 class TestDecodeSkipsTheRetractingPass(CustomTestCase):

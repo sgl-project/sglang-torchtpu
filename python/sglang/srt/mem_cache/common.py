@@ -306,10 +306,15 @@ def retraction_needs_rebootstrap(
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 
     # Neither a DeepSeek-V4 pool nor a HiSparse allocator can take a host copy of a
-    # retracted request's KV, so the prefill recomputes it.
-    return isinstance(
-        token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
-    ) or isinstance(token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
+    # retracted request's KV, nor a state pool that cannot copy its slots (TPU
+    # recurrent state in speculative checkpoint windows), so the prefill
+    # recomputes it.
+    state = token_to_kv_pool_allocator.state
+    return (
+        isinstance(token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator)
+        or isinstance(token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
+        or (state is not None and not state.copies_slots_to_host)
+    )
 
 
 def retraction_waits_for_inflight_step(
@@ -364,9 +369,10 @@ def backup_kv_cache(
                 draft_kv_pools=draft_kv_pools,
             )
         except NotImplementedError as error:
-            # A pool that cannot copy this request's cache (on TPU, recurrent
-            # state held in a speculative checkpoint window) declines it: the
-            # request is aborted for the client to retry, as with backend "none".
+            # A pool that cannot copy this request's cache (on TPU, a DCP
+            # split-MLA pool, whose page ids address a rank's stripe) declines
+            # it: the request is aborted for the client to retry, as with
+            # backend "none".
             logger.warning(
                 "Retracted request %s has no host backup: %s", req.rid, error
             )
