@@ -10,10 +10,12 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import dataclasses
 from contextlib import contextmanager
 from unittest.mock import patch
 
 import jax
+import jax.experimental.pallas as pl
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -21,6 +23,7 @@ import pytest
 from sglang_tpu.attention.pallas.batched_rpa import (
     configs,
     kernel,
+    schedule,
     transposed,
     transposed_streams,
 )
@@ -158,6 +161,9 @@ def test_mrb_plan_and_simulated_ring_non_overlap(bkv, piece):
     plan = transposed_streams.compute_mrb_plan(bkv, acc_rows, piece)
     assert sum(plan.macro_spans) == bkv
     assert all(s in (512, 1024) for s in plan.macro_spans)
+    assert plan.total_entries_per_mxu <= transposed_streams.ACC_TOTAL_ENTRIES
+    assert plan.total_entries_per_mxu <= 100
+    assert plan.total_units_per_mxu == plan.total_entries_per_mxu * 2
     assert plan.total_units_per_mxu <= transposed_streams.MRB_TOTAL_UNITS
     assert plan.n_qk_slots >= plan.max_active_pieces + 1
 
@@ -633,3 +639,143 @@ def test_streams_fused_math_pipeline_matches_phase1_and_f32_ref(bkv, piece, valu
         assert float(np.max(np.abs(o_p2 - o_p1))) < 2e-3
     assert cos_sim(o_p2, o_ref) > 0.9998
     assert float(np.max(np.abs(o_p2 - o_ref))) < 1e-2
+
+
+def test_pp_rpa_configs_normalizes_scalar_dtype_classes():
+    """Callers passing jnp.bfloat16 / jnp.float8_e4m3fn classes get normalized dtypes."""
+    with _tpu7x_info():
+        cfgs = pprpa.pp_rpa_configs(
+            num_q_heads=16,
+            num_kv_heads=2,
+            head_dim=64,
+            total_q_tokens=1024,
+            num_seqs=1,
+            num_page_indices=8,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+            page_size=256,
+            sm_scale=0.125,
+            sliding_window=None,
+            vmem_limit_bytes=64 * 2**20,
+            blocks=(1024, 1024),
+            streams_fused=True,
+            valu_exp2_every=3,
+            stream_piece=32,
+        )
+        assert cfgs.serve.dtype_q == jnp.dtype(jnp.bfloat16)
+        assert cfgs.serve.dtype_kv == jnp.dtype(jnp.float8_e4m3fn)
+        assert cfgs.serve.dtype_kv.itemsize == 1
+
+
+@pytest.mark.parametrize(
+    "bkv,piece,expected_entries",
+    [
+        (1024, 32, 92),
+        (1024, 64, 100),
+        (2048, 32, 92),
+    ],
+)
+def test_rpa_kernel_allocates_acc_refs_once_at_top_level(bkv, piece, expected_entries):
+    """JAX 0.11 pltpu.ACC refs are allocated once at the outermost pallas_call scope
+    with <= 100/128 entries per MXU and zero nested ACC allocations inside emit_pipeline."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    @dataclasses.dataclass(frozen=True)
+    class _FakeACC:
+        mxu: int
+
+    def _fake_push(rhs, reg=0, mxu_index=0):
+        del rhs, reg, mxu_index
+
+    def _fake_acc(slot, lhs, load_staged_rhs=None):
+        del lhs, load_staged_rhs
+        slot[...] = slot[...] + jnp.zeros(slot.shape, jnp.float32)
+
+    def _fake_pop(slot):
+        return slot[...]
+
+    create_calls = []
+    orig_create = transposed_streams.MxuAccPool.create
+
+    @classmethod
+    def _spy_create(cls, *, bkv, acc_rows, piece):
+        create_calls.append((bkv, acc_rows, piece))
+        return orig_create.__func__(cls, bkv=bkv, acc_rows=acc_rows, piece=piece)
+
+    with (
+        _tpu7x_info(),
+        patch.object(pltpu, "ACC", _FakeACC, create=True),
+        patch.object(pltpu, "reciprocal", pl.reciprocal, create=True),
+        patch.object(pltpu, "matmul_push_rhs", _fake_push, create=True),
+        patch.object(pltpu, "matmul_acc_lhs", _fake_acc, create=True),
+        patch.object(pltpu, "matmul_pop", _fake_pop, create=True),
+        patch.object(transposed_streams.MxuAccPool, "create", _spy_create),
+    ):
+        cfgs = pprpa.pp_rpa_configs(
+            num_q_heads=16,
+            num_kv_heads=2,
+            head_dim=64,
+            total_q_tokens=1024,
+            num_seqs=1,
+            num_page_indices=8,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+            page_size=256,
+            sm_scale=0.125,
+            sliding_window=None,
+            vmem_limit_bytes=64 * 2**20,
+            blocks=(1024, bkv),
+            out_head_norm_eps=1e-5,
+            streams_fused=True,
+            valu_exp2_every=3,
+            stream_piece=piece,
+        )
+        cu_q = jnp.array([0, 1024], dtype=jnp.int32)
+        kv_lens = jnp.array([1024], dtype=jnp.int32)
+        page_idx = jnp.arange(1, 9, dtype=jnp.int32)
+        sched_sd = schedule.RpaSchedule.create_shape_dtype(cfgs)
+        sched = jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype), sched_sd)
+        q = jnp.zeros((2, 1024, 4, 2, 128), dtype=jnp.bfloat16)
+        kvn = jnp.zeros((4, 16, 4, 1024), dtype=jnp.float8_e4m3fn)
+        kv_cache = jnp.zeros((10, 32, 16, 4, 256), dtype=jnp.float8_e4m3fn)
+        row0 = jnp.array([0], dtype=jnp.int32)
+
+        traced = jax.make_jaxpr(
+            lambda *a: kernel.rpa_kernel(*a, cfgs=cfgs, kv_cache_row0=row0)
+        )(cu_q, kv_lens, page_idx, sched, q, kvn, kv_cache, None)
+
+    assert len(create_calls) == 1
+    pallas_eqn = next(e for e in traced.jaxpr.eqns if e.primitive.name == "pallas_call")
+    body_jaxpr = pallas_eqn.params["jaxpr"]
+
+    top_entries = {0: 0, 1: 0}
+    nested_acc_refs = 0
+
+    def _walk_nested(obj):
+        nonlocal nested_acc_refs
+        if hasattr(obj, "jaxpr"):
+            _walk_nested(obj.jaxpr)
+        elif hasattr(obj, "eqns"):
+            for sub in obj.eqns:
+                if sub.primitive.name == "empty_ref" and isinstance(
+                    sub.params.get("memory_space"), _FakeACC
+                ):
+                    nested_acc_refs += 1
+                for val in sub.params.values():
+                    _walk_nested(val)
+        elif isinstance(obj, (tuple, list)):
+            for item in obj:
+                _walk_nested(item)
+
+    for eqn in body_jaxpr.eqns:
+        if eqn.primitive.name == "empty_ref" and isinstance(
+            eqn.params.get("memory_space"), _FakeACC
+        ):
+            m = eqn.params["memory_space"].mxu
+            top_entries[m] += eqn.params["ty"].shape[0] // 8
+        for val in eqn.params.values():
+            _walk_nested(val)
+
+    assert nested_acc_refs == 0
+    assert top_entries == {0: expected_entries, 1: expected_entries}
+    assert all(e <= transposed_streams.ACC_TOTAL_ENTRIES for e in top_entries.values())

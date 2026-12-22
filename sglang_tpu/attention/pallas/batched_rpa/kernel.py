@@ -30,6 +30,7 @@ from sglang_tpu.attention.pallas.batched_rpa import (
     schedule,
     stitch_utils,
     transposed,
+    transposed_streams,
     utils,
 )
 
@@ -295,6 +296,7 @@ def rpa_body(
     kv_lens_global_ref: jax.Ref | None,
     # Configs.
     cfgs: configs.RpaConfigs,
+    acc_pool: transposed_streams.MxuAccPool | None = None,
 ):
     if cfgs.use_transposed:
         qt_scratch_ref, qkey_scratch_ref, *extra_scratch, lse_stage_ref = (
@@ -644,6 +646,7 @@ def rpa_body(
             processed_kv_len=processed_kv_len[0],
             cfgs=cfgs,
             vt_ref=vt_scratch_ref,
+            acc_pool=acc_pool,
         )
         if transposed.skips_pad_q(cfgs):
             # A partial q block (a sequence's last) skips its padded compute blocks.
@@ -1102,6 +1105,26 @@ def rpa_kernel(
         actual_steps = schedule_hbm_ref.actual_steps[0]
         num_safe_step_iterations = pl.cdiv(actual_steps, cfgs.max_steps_ub)
 
+        # Allocate dual-MXU ACC refs once at the outermost pallas_call scope
+        # (outside @pl.with_scoped, @pl.loop, emit_pipeline, and pl.when) so
+        # every lowered copy of rpa_body reuses the same <= 100/128-entry pool.
+        use_streams_pool = (
+            cfgs.use_transposed
+            and cfgs.serve.no_max
+            and cfgs.serve.transposed_streams_fused
+            and cfgs.model.sliding_window is None
+            and cfgs.serve.skip_full_tile_mask
+        )
+        acc_pool = (
+            transposed_streams.MxuAccPool.create(
+                bkv=cfgs.bkv_sz,
+                acc_rows=cfgs.acct_scratch_shape[1],
+                piece=cfgs.serve.transposed_stream_piece,
+            )
+            if use_streams_pool
+            else None
+        )
+
         @pl.with_scoped(
             final_allocs=(q_alloc, kv_cache_alloc, o_alloc, lse_alloc),
             schedule_ref=schedule.RpaSchedule.create_shape_dtype(cfgs).scratch_shapes(),
@@ -1174,6 +1197,7 @@ def rpa_kernel(
                     body=functools.partial(
                         rpa_body,
                         cfgs=cfgs,
+                        acc_pool=acc_pool,
                         cu_q_lens_ref=cu_q_lens_ref,
                         kv_lens_ref=kv_lens_ref,
                         sink_ref=sink_ref,

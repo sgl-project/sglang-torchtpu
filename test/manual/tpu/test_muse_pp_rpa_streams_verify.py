@@ -10,7 +10,7 @@ reference, and reports steady-state kernel latency and speedup.
 Example Pod 0 invocation (single TPU7x chip, after killing any active server):
 
     PYTHONPATH=python:. python3 test/manual/tpu/test_muse_pp_rpa_streams_verify.py \
-        --bkv 2048 --valu-every 3 --piece 32 --bench-iters 10
+        --bkv 1024 --valu-every 3 --piece 32 --bench-iters 10
 """
 
 from __future__ import annotations
@@ -512,7 +512,7 @@ def main() -> int:
         help=f"Comma-separated subset of {list(DEFAULT_CASES)} or 'all'.",
     )
     parser.add_argument(
-        "--bkv", type=int, default=2048, choices=(1024, 1536, 2048, 4096)
+        "--bkv", type=int, default=1024, choices=(1024, 1536, 2048, 4096)
     )
     parser.add_argument("--valu-every", type=int, default=3)
     parser.add_argument("--piece", type=int, default=32, choices=(32, 64))

@@ -212,6 +212,7 @@ def tile(
     cfgs: configs.RpaConfigs,
     q_rows: jax.Array | None = None,
     vt_ref: jax.Ref | None = None,
+    acc_pool: transposed_streams.MxuAccPool | None = None,
 ):
     """The online-softmax transposed tile (running base-2 max), or with no_max the
     unshifted streaming tile.
@@ -232,6 +233,9 @@ def tile(
         vt_ref: Optional VMEM scratch ``[acc_rows, bkv]`` bf16 used when
             ``bkv > 1536`` (320 KiB at bkv=2048, 640 KiB at bkv=4096) so ``V^T``
             is materialized once per KV head without overflowing VREGs.
+        acc_pool: Optional top-level ``MxuAccPool`` allocated once at the outer
+            ``pallas_call`` scope so lowered copies of ``rpa_body`` share the same
+            ``pltpu.ACC`` refs without overflowing the 128-entry MXU accumulator space.
     """
     heads = cfgs.aligned_num_q_heads_per_kv_head
     bkv = cfgs.bkv_sz
@@ -285,15 +289,12 @@ def tile(
         and not grouped
         and cfgs.model.sliding_window is None
     )
-    acc_pool = (
-        transposed_streams.MxuAccPool.create(
+    if use_streams and acc_pool is None:
+        acc_pool = transposed_streams.MxuAccPool.create(
             bkv=bkv,
             acc_rows=cfgs.acct_scratch_shape[1],
             piece=cfgs.serve.transposed_stream_piece,
         )
-        if use_streams
-        else None
-    )
     stream_chunks = (
         [
             slice(b * heads, b * heads + lanes)

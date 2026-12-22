@@ -636,11 +636,6 @@ class TpuEnvs:
     # Back off TP async HiCache ready-count reduces to once every N steps
     # after a quiet (0, 0) reduce (0/1 polls every step; ignored in buffer_only).
     SGLANG_HICACHE_QUIET_SYNC_EVERY = EnvInt(0)
-    # Deterministically start async HiCache H2D load-back for the waiting_queue
-    # head right after get_new_batch_prefill so the next batch's host-hit copy
-    # overlaps the current batch's forward (and earlier PP stages). Off by
-    # default for safe A/B rollout.
-    SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK = EnvBool(False)
 
     # Multi-host node normalization (node_normalization.py)
     # Discovery store port; unset uses the --dist-init-addr port plus one.
@@ -864,8 +859,9 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_PP_PREFILL = EnvBool(False)
     # Global-layer key block size (bkv) for Muse PP prefill batched RPA (bq=1024,
     # Hkv=2, G=8, head_dim=64, page_size=256). Valid values: 1024, 1536, 2048, 4096.
-    # Peak TPU7x VMEM stays at 30.2-33.8 MiB / 64 MiB (30+ MiB headroom); 2048
-    # halves grid steps and accumulator RMWs vs 1024 with only two tri_offsets.
+    # Default 1024 keeps V^T in VREGs (use_vt_scratch=False, fastest on TPU7x);
+    # 1536/2048/4096 remain selectable for A/B experiments (all retain >= 30 MiB
+    # VMEM headroom out of 64 MiB).
     SGLANG_TPU_PP_RPA_GLOBAL_BKV = EnvInt(1024)
     # Global-layer unmasked transposed RPA tiles (no_max) for Muse PP prefill:
     # enable dual-MXU interleaved QK/PV streaming, rolled KV-head loop
@@ -877,7 +873,7 @@ class TpuEnvs:
     # 3 offloads 1/3 of pieces).
     SGLANG_TPU_PP_RPA_VALU_EXP2_EVERY = EnvInt(3)
     # With SGLANG_TPU_PP_RPA_STREAMS_FUSED=1, keys per interleaved MXU piece
-    # (32 or 64; 32 reserves 200/256 MRB units per MXU, 64 reserves 232/256).
+    # (32 or 64; 32 reserves 92/128 ACC entries per MXU, 64 reserves 100/128).
     SGLANG_TPU_PP_RPA_STREAM_PIECE = EnvInt(32)
     # Prefill program: the expert-input and post-expert-projection all-gathers in e4m3, one
     # scale per block: half their ICI bytes, ~2^-4 relative error per element.

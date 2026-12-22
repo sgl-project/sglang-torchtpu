@@ -28,7 +28,7 @@ from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa as sprpa
 #     bkv=4096 (kc=1024): 3.375 + 1.00  + 0.625  + 1.50 = 6.500  -> 33.81 MiB (30.19 MiB headroom)
 # All four choices keep >= 30 MiB VMEM headroom and <= 4 tri_offsets.
 GLOBAL_BQ = 1024
-DEFAULT_GLOBAL_BKV = 2048
+DEFAULT_GLOBAL_BKV = 1024
 VALID_GLOBAL_BKV = (1024, 1536, 2048, 4096)
 SWA_BLOCKS = (512, 1024)
 DEFAULT_VALU_EXP2_EVERY = 3

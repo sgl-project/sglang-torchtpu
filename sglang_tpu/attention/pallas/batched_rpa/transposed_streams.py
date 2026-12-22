@@ -13,13 +13,21 @@ N-th score piece's ``exp2`` from the EUP to the VALU using a 1-ULP BF16 cubic ap
 
 Hardware budgets (TPU7x):
 - MXU contraction / column width: 256.
-- MXU Result Buffer (MRB): 256 units of ``[8, 128]`` f32 per MXU.
-  - Each ``[piece, 256]`` QK pop consumes ``piece // 4`` MRB units (8 at piece=32, 16 at 64).
-  - Each ``[acc_rows, 256]`` PV accumulator consumes ``acc_rows // 4`` MRB units
-    (20 at head_dim=64 -> acc_rows=80; double-buffered = 40 units).
-  - Remaining QK ring capacity: 216 MRB units per MXU.
-- Macro-chunk cap ``MAX_STREAM_KC = 1024`` keys (``half = 512`` keys/MXU -> 128 active QK
-  MRB units, leaving 88 units of ring headroom even for ``bkv = 2048`` or ``4096``).
+- MXU accumulator space per MXU: 128 ``pltpu.ACC`` entries of ``[8, 256]`` f32 (= 256 MRB
+  units of ``[8, 128]`` f32 = 1 MiB).
+  - Each ``[piece, 256]`` QK pop consumes ``piece // 8`` ACC entries (``piece // 4`` MRB
+    units): 4 entries at piece=32, 8 entries at piece=64.
+  - Each ``[acc_rows, 256]`` PV accumulator consumes ``acc_rows // 8`` ACC entries
+    (``acc_rows // 4`` MRB units): 10 entries at head_dim=64 (acc_rows=80); double-buffered
+    = 20 ACC entries (40 MRB units).
+  - Remaining QK ring capacity: 108 ACC entries (216 MRB units) per MXU.
+- Macro-chunk cap ``MAX_STREAM_KC = 1024`` keys (``half = 512`` keys/MXU -> 64 active QK
+  ACC entries; with 2 WAR extra slots: 92/128 entries at piece=32 [28% headroom] and
+  100/128 entries at piece=64 [22% headroom], while keeping ``bkv = 1024`` as one single
+  macro-chunk with zero duplicate ``Q^T`` / ``acc_ref`` traffic).
+- Accumulator ref lifetime: ``MxuAccPool.create`` must be called once at the top level of
+  the ``pallas_call`` kernel (outside ``emit_pipeline``, loops, and conditionals) so every
+  lowered copy of the pipeline body shares the same ``<= 100/128``-entry pool per MXU.
 """
 
 from __future__ import annotations
@@ -34,16 +42,19 @@ from jax import lax
 
 from sglang_tpu.attention.pallas.batched_rpa import configs
 
-# TPU7x MXU and MRB geometry constants.
+# TPU7x MXU and accumulator geometry constants.
 MXU_WIDTH = 256
-MRB_TOTAL_UNITS = 256
+# 128 [8, 256] f32 ACC entries per MXU == 256 [8, 128] f32 MRB units (1 MiB/MXU).
+ACC_TOTAL_ENTRIES = 128
+MRB_TOTAL_UNITS = ACC_TOTAL_ENTRIES * 2
 PV_ACC_BUFFERS = 2
-# Maximum keys per dual-MXU fused macro-chunk: half=512 keys/MXU uses 128 MRB units,
-# leaving 88 units of headroom inside the 216-unit QK MRB budget for bkv=2048/4096.
+# Maximum keys per dual-MXU fused macro-chunk: half=512 keys/MXU uses 64 active QK ACC
+# entries (128 MRB units), keeping bkv=1024 as one macro-chunk with 28-36 ACC entries
+# (22-28%) of free headroom per MXU across bkv=1024/1536/2048/4096.
 MAX_STREAM_KC = 1024
 # Extra QK accumulator slots beyond active in-flight pieces to prevent pop->acc WAR stalls
-# while retaining >= 24-56 MRB units of headroom per MXU.
-QK_WAR_EXTRA_SLOTS = 4
+# while holding total usage <= 100/128 ACC entries at both piece=32 (92) and piece=64 (100).
+QK_WAR_EXTRA_SLOTS = 2
 VALID_STREAM_PIECES = (32, 64)
 
 # VALU BF16 exp2 constants:
@@ -61,28 +72,34 @@ _EXP2_CUBIC_COEFFS = (1.0, 0.69314718, 0.24022651, 0.05550411)
 
 @dataclasses.dataclass(frozen=True)
 class MrbPlan:
-    """Static MRB allocation plan and macro-chunk decomposition for one MXU.
+    """Static accumulator allocation plan and macro-chunk decomposition for one MXU.
 
     Attributes:
         macro_spans: Key counts of consecutive macro-chunks summing to ``bkv``; each span
             is either 1024 or 512 so every MXU half (512 or 256) is an exact multiple of
             ``MXU_WIDTH`` (256) and needs no partial PV zero-padding.
         piece: Keys per interleaved MXU pop/issue piece (32 or 64).
-        qk_units: MRB units per QK accumulator slot (``piece // 4``).
-        pv_units: MRB units per PV accumulator slot (``acc_rows // 4``).
+        qk_entries: ``pltpu.ACC`` entries per QK slot (``piece // 8``).
+        pv_entries: ``pltpu.ACC`` entries per PV slot (``acc_rows // 8``).
+        qk_units: MRB ``[8, 128]`` units per QK accumulator slot (``piece // 4``).
+        pv_units: MRB ``[8, 128]`` units per PV accumulator slot (``acc_rows // 4``).
         max_active_pieces: Peak simultaneously live unpopped QK pieces per MXU.
         n_qk_slots: QK accumulator ring depth per MXU.
         n_pv_slots: PV accumulator ring depth per MXU (``PV_ACC_BUFFERS``).
+        total_entries_per_mxu: Total ``pltpu.ACC`` entries reserved per MXU (must be <= 128).
         total_units_per_mxu: Total MRB units reserved on each MXU (must be <= 256).
     """
 
     macro_spans: tuple[int, ...]
     piece: int
+    qk_entries: int
+    pv_entries: int
     qk_units: int
     pv_units: int
     max_active_pieces: int
     n_qk_slots: int
     n_pv_slots: int
+    total_entries_per_mxu: int
     total_units_per_mxu: int
 
 
@@ -125,28 +142,34 @@ def compute_mrb_plan(bkv: int, acc_rows: int, piece: int) -> MrbPlan:
     if max_half % MXU_WIDTH != 0 or max_half % piece != 0:
         raise ValueError(f"Incompatible macro half={max_half} for piece={piece}.")
 
+    qk_entries = piece // 8
+    pv_entries = acc_rows // 8
     qk_units = piece // 4
     pv_units = acc_rows // 4
-    pv_budget = PV_ACC_BUFFERS * pv_units
-    qk_budget = MRB_TOTAL_UNITS - pv_budget
+    pv_entries_budget = PV_ACC_BUFFERS * pv_entries
+    qk_entries_budget = ACC_TOTAL_ENTRIES - pv_entries_budget
     max_active_pieces = max_half // piece
-    max_qk_slots = qk_budget // qk_units
+    max_qk_slots = qk_entries_budget // qk_entries
     if max_qk_slots < max_active_pieces + 1:
         raise ValueError(
-            f"MRB budget exceeded: need >= {max_active_pieces + 1} QK slots "
-            f"({(max_active_pieces + 1) * qk_units} units) + {pv_budget} PV units "
-            f"> {MRB_TOTAL_UNITS}."
+            f"ACC/MRB budget exceeded: need >= {max_active_pieces + 1} QK slots "
+            f"({(max_active_pieces + 1) * qk_entries} entries) + {pv_entries_budget} "
+            f"PV entries > {ACC_TOTAL_ENTRIES}."
         )
     n_qk_slots = min(max_active_pieces + QK_WAR_EXTRA_SLOTS, max_qk_slots)
-    total_units = n_qk_slots * qk_units + pv_budget
+    total_entries = n_qk_slots * qk_entries + pv_entries_budget
+    total_units = total_entries * 2
     return MrbPlan(
         macro_spans=spans,
         piece=piece,
+        qk_entries=qk_entries,
+        pv_entries=pv_entries,
         qk_units=qk_units,
         pv_units=pv_units,
         max_active_pieces=max_active_pieces,
         n_qk_slots=n_qk_slots,
         n_pv_slots=PV_ACC_BUFFERS,
+        total_entries_per_mxu=total_entries,
         total_units_per_mxu=total_units,
     )
 
@@ -201,7 +224,11 @@ class MxuAccPool:
 
     @classmethod
     def create(cls, *, bkv: int, acc_rows: int, piece: int) -> MxuAccPool:
-        """Allocate a fresh accumulator pool outside any KV-head loop."""
+        """Allocate a fresh accumulator pool once at the top level of ``pallas_call``.
+
+        Must be called outside ``emit_pipeline``, loops, and conditionals so JAX 0.11
+        ``pltpu.ACC`` refs are allocated once across all lowered copies of the body.
+        """
         plan = compute_mrb_plan(bkv, acc_rows, piece)
         if _uses_acc_refs():
             qk_slots = tuple(
@@ -242,6 +269,17 @@ class MxuAccPool:
             qk_rings=qk_rings,
             pv_rings=pv_rings,
         )
+
+    def reset(self) -> None:
+        """Reset slot cursors before starting a new fully-drained streaming tile."""
+        self._qk_idx = [0, 0]
+        self._pv_idx = [0, 0]
+        if self._qk_rings is not None:
+            for ring in self._qk_rings:
+                ring.next = 0
+        if self._pv_rings is not None:
+            for ring in self._pv_rings:
+                ring.next = 0
 
     def take_qk(self, mxu: int):
         if self.use_acc_refs:
@@ -369,6 +407,8 @@ def streams_fused_tile(
     piece = acc_pool.plan.piece
     ve = cfgs.serve.transposed_valu_exp2_every
     qt_pad = MXU_WIDTH - 2 * hd
+    # Every prior streaming tile drains all QK and PV accumulators before returning.
+    acc_pool.reset()
 
     def qt_of(cs: slice) -> jax.Array:
         qt = qt_ref[kv_head, :, cs]  # [2 * hd, 256] fp8 (hi, lo)

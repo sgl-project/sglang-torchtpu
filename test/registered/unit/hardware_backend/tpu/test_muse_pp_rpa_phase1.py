@@ -69,7 +69,7 @@ def _muse_pp_cfg(bkv: int, *, sliding_window: int | None = None) -> configs.RpaC
 
 def test_global_blocks_default(monkeypatch):
     monkeypatch.delenv("SGLANG_TPU_PP_RPA_GLOBAL_BKV", raising=False)
-    assert pprpa.global_blocks() == (1024, 2048)
+    assert pprpa.global_blocks() == (1024, 1024)
 
 
 @pytest.mark.parametrize("bkv", [1024, 1536, 2048, 4096])
