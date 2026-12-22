@@ -14,6 +14,7 @@ from sglang.srt.mem_cache.memory_pool import (
     MLATokenToKVPool,
 )
 from sglang.srt.mem_cache.pool_host.base import (
+    host_budget_share_scope,
     host_memory_budget_from_plain_hugetlb,
     host_memory_budget_plain_hugetlb,
     host_memory_budget_scope,
@@ -73,16 +74,24 @@ def _leaf_bytes(pool) -> int:
     return sum(sizes) if isinstance(sizes, tuple) else sizes
 
 
-def _draft_bytes(target, draft) -> int:
-    if draft.layer_router.sub_pool(
+def _follows_window(draft) -> bool:
+    """Whether a sidecar draft follows the target's sliding-window slots."""
+    return draft.layer_router.sub_pool(
         IdSpaceKind.SLIDING_WINDOW
-    ) is not None or isinstance(draft, DeepSeekV4TokenToKVPool):
+    ) is not None or isinstance(draft, DeepSeekV4TokenToKVPool)
+
+
+def _window_view(target):
+    """The target's sliding-window view; None for a target without one."""
+    if target.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None:
+        return target.layer_router.view(IdSpaceKind.SLIDING_WINDOW)
+    return getattr(target, "swa_kv_pool", None)
+
+
+def _draft_bytes(target, draft) -> int:
+    if _follows_window(draft):
         # Match sidecar construction: only SWA drafts follow target SWA slots.
-        target = (
-            target.layer_router.view(IdSpaceKind.SLIDING_WINDOW)
-            if target.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is not None
-            else target.swa_kv_pool
-        )
+        target = _window_view(target)
         draft = draft.swa_kv_pool
     # A sidecar has one host slot per target slot, however few slots the draft has.
     return _pool_bytes(draft) * target.size // draft.size
@@ -108,6 +117,86 @@ def _estimate_hicache_bytes(
     return total + sum(_draft_bytes(pool, draft) for draft in drafts)
 
 
+def _fixed_size_slot_ratio(pool, size: float, *, window: bool) -> float:
+    """Host slots per device slot of a target view when --hicache-size is
+    ``size`` bytes: --hicache-swa-fraction of it goes to the window view when
+    set, and the rest is split by device bytes."""
+    total = _pool_bytes(pool)
+    fraction = get_memory().hicache_swa_fraction
+    window_view = _window_view(pool)
+    if fraction is None or window_view is None:
+        return size / total
+    window_bytes = _pool_bytes(window_view)
+    if window:
+        return size * fraction / window_bytes
+    return size * (1 - fraction) / (total - window_bytes)
+
+
+def _fixed_size_need(
+    params: CacheInitParams, draft_plan: HiCacheDraftPlan | None
+) -> int:
+    """Upper bound of the host bytes this rank's pools take under --hicache-size.
+
+    The size covers the target pools. A sidecar draft sits beside it with one
+    host slot per host slot of the target view it follows, so it grows by the
+    host slots that view gets for each of its device slots.
+    """
+    size = get_memory().hicache_size * 1e9
+    need = size
+    if draft_plan is not None and draft_plan.mode == "sidecar":
+        pool = params.token_to_kv_pool_allocator.get_kvcache()
+        for draft in draft_plan.device_pools:
+            need += _draft_bytes(pool, draft) * _fixed_size_slot_ratio(
+                pool, size, window=_follows_window(draft)
+            )
+    return int(need)
+
+
+def _host_need(need: int) -> int:
+    """The need of every rank on this rank's host, this rank included."""
+    parallel = get_parallel()
+    needs = torch.zeros(parallel.nnodes, dtype=torch.int64)
+    needs[parallel.node_rank] = need
+    torch.distributed.all_reduce(
+        needs,
+        op=torch.distributed.ReduceOp.SUM,
+        group=parallel.world_group.cpu_group,
+    )
+    return int(needs[parallel.node_rank])
+
+
+@contextmanager
+def _fixed_size_shares(params: CacheInitParams, draft_plan: HiCacheDraftPlan | None):
+    """Split the host budget among pipeline stages by need for --hicache-size.
+
+    Every stage gets the same size for its target pools, but only a stage with
+    a sidecar draft builds one beside them. An equal split of the host budget
+    would cap the size of all stages by that one stage.
+    """
+    if (
+        params is None
+        or get_memory().hicache_size <= 0
+        or not torch.distributed.is_initialized()
+        or get_parallel().pp_size <= 1
+    ):
+        yield
+        return
+    need = _fixed_size_need(params, draft_plan)
+    # One collective before any pool is built: PP stages own different pool
+    # counts, so a per-pool collective could deadlock.
+    host_need = _host_need(need)
+    logger.info(
+        "HiCache host budget: this rank's pools need up to %.2f GB of the "
+        "%.2f GB its host's ranks need; it gets that share (%.1f%%) of the host "
+        "budget.",
+        need / 1e9,
+        host_need / 1e9,
+        100 * need / host_need,
+    )
+    with host_budget_share_scope(need, host_need):
+        yield
+
+
 @contextmanager
 def auto_size_hicache(
     params: CacheInitParams, draft_plan: HiCacheDraftPlan | None, *, enabled: bool
@@ -121,7 +210,10 @@ def auto_size_hicache(
         yield
         return
     if fraction is None:
-        with current_platform.get_hicache_explicit_size_context():
+        with (
+            _fixed_size_shares(params, draft_plan),
+            current_platform.get_hicache_explicit_size_context(),
+        ):
             yield
         return
     requested = get_memory().hicache_ratio
