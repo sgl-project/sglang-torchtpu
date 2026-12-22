@@ -10,8 +10,8 @@ How: AROUND the unquantized linear and the lm_head (matmul), the RMSNorm variant
      row runs as two), the Qwen2-MoE shared-expert gate (matmul), Sampler.forward and
      InputLogprobProcessor.forward (log-prob kernel); AFTER batched RPA calculate_block_sizes (KV block = page)
      and SamplingParams.verify and TokenizerManager._validate_one_request (refuse logit transforms and custom
-     logit processors). Not covered: TP above 1, other attention backends,
-     quantized weights.
+     logit processors). Not covered: quantized weights. TP above 1 and other attention backends are refused
+     at startup (tpu_platform._check_true_on_policy_supported).
 Upstream PR or issue: not filed (prototype).
 Remove when: core exposes batch-invariant op seams on TPU.
 """

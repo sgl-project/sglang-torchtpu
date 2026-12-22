@@ -54,6 +54,7 @@ from sglang_tpu.tpu_platform import (
     LOAD_WEIGHT_SYNC_TENSORS,
     TpuSRTPlatform,
     WeightSyncBudget,
+    _check_true_on_policy_supported,
     _validate_decode_context_parallel,
 )
 
@@ -288,6 +289,97 @@ class TestMuseSparkFreeSwaSlotsHook(CustomTestCase):
             self.assertTrue(
                 envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
             )
+
+
+class TestTrueOnPolicyStartupCheck(CustomTestCase):
+    """True on-policy mode refuses the configurations its kernels do not cover."""
+
+    _SUPPORTED = dict(
+        attention_backend="pallas_tpu_rpa_batched",
+        prefill_attention_backend=None,
+        decode_attention_backend=None,
+        tp_size=1,
+    )
+
+    def _check(self, **overrides):
+        _check_true_on_policy_supported(
+            SimpleNamespace(**{**self._SUPPORTED, **overrides})
+        )
+
+    def test_batched_rpa_at_tp_1_passes(self):
+        self._check()
+
+    def test_other_attention_backend_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "got 'pallas_tpu_rpa_v3'"):
+            self._check(attention_backend="pallas_tpu_rpa_v3")
+
+    def test_split_attention_backend_is_refused(self):
+        for phase in ("prefill_attention_backend", "decode_attention_backend"):
+            with self.assertRaisesRegex(ValueError, "got 'pallas_tpu_rpa_v3'"):
+                self._check(**{phase: "pallas_tpu_rpa_v3"})
+
+    def test_base_backend_is_refused_under_batched_phase_backends(self):
+        """The base backend picks the page-size and KV dtype defaults."""
+        with self.assertRaisesRegex(ValueError, "got 'pallas_tpu_rpa_v3'"):
+            self._check(
+                attention_backend="pallas_tpu_rpa_v3",
+                prefill_attention_backend="pallas_tpu_rpa_batched",
+                decode_attention_backend="pallas_tpu_rpa_batched",
+            )
+
+    def test_tensor_parallel_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "got --tp-size 2"):
+            self._check(tp_size=2)
+
+    def test_platform_hook_refuses_the_default_attention_backend(self):
+        args = SimpleNamespace(
+            dtype=None,
+            sampling_backend=None,
+            disable_cuda_graph=False,
+            cuda_graph_config=default_cuda_graph_config(),
+            enable_torch_compile=False,
+            disable_overlap_schedule=False,
+            mem_fraction_static=None,
+            tp_size=1,
+            dp_size=1,
+            attn_dp_size=1,
+            enable_dp_attention=False,
+            enable_dp_lm_head=False,
+            enable_dynamic_chunking=False,
+            page_size=None,
+            kv_cache_dtype="auto",
+            use_ray=False,
+            max_total_tokens=None,
+            speculative_eagle_topk=None,
+            speculative_use_rejection_sampling=False,
+            optimistic_prefill_attempts=0,
+            max_queued_requests=None,
+            enable_priority_scheduling=False,
+            disaggregation_enable_kv_checksum=False,
+            dcp_size=1,
+            attn_cp_size=1,
+            enable_prefill_cp=False,
+            tpu_compile_tracer="dynamo",
+            json_model_override_args=None,
+            enable_page_major_kv_layout=False,
+            attention_backend=None,
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            speculative_algorithm=None,
+            pp_size=1,
+            disaggregation_mode="null",
+            disaggregation_transfer_backend="mooncake",
+            enable_hierarchical_cache=False,
+            hicache_io_backend="kernel",
+            enable_unified_memory=False,
+        )
+        with patch("sglang_tpu.patches._prepare_tpu_env"):
+            # Mode off: accepted. This call also imports sglang_tpu.hooks before the mode
+            # would make that import register the TPU-only kernels.
+            TpuSRTPlatform().apply_server_args_defaults(args)
+            with tpu_envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.override(True):
+                with self.assertRaisesRegex(ValueError, "got 'pallas_tpu_rpa_v3'"):
+                    TpuSRTPlatform().apply_server_args_defaults(args)
 
 
 class TestTpuPlatformIdentity(CustomTestCase):
