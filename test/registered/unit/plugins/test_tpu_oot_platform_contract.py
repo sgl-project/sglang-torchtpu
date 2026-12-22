@@ -430,15 +430,10 @@ class TestTpuOOTPlatformContract(CustomTestCase):
         self.assertNotIn(PLUGINS_GROUP, core_bazel)
 
     def test_bazel_dist_info_matches_the_packaging_metadata(self):
-        """Bazel's sglang-tpu dist-info is the mode-A subset of pyproject.toml."""
-        from sglang_tpu import ENTRY_POINT_NAME
-
+        """Bazel's sglang-tpu dist-info matches pyproject.toml's entry points."""
         declared: dict[str, set[str]] = {}
         for ep in _declared_entry_points("pyproject.toml", "sglang-tpu"):
-            if ep.group in (PLATFORM_GROUP, PLUGINS_GROUP):
-                if (ep.group, ep.name) == (PLATFORM_GROUP, ENTRY_POINT_NAME):
-                    continue
-                declared.setdefault(ep.group, set()).add(f"{ep.name} = {ep.value}")
+            declared.setdefault(ep.group, set()).add(f"{ep.name} = {ep.value}")
 
         with open(os.path.join(_REPO_ROOT, "BUILD.bazel"), encoding="utf-8") as f:
             tree = ast.parse(f.read(), filename="BUILD.bazel")
@@ -462,6 +457,7 @@ class TestTpuOOTPlatformContract(CustomTestCase):
         self.assertIsNotNone(bazel_eps, "//:tpu_dist_info is gone")
         self.assertEqual(bazel_eps, declared)
         self.assertIn("tpu = sglang_tpu:activate_intree", bazel_eps[PLATFORM_GROUP])
+        self.assertIn("tpu_oot = sglang_tpu:activate", bazel_eps[PLATFORM_GROUP])
         self.assertIn(
             "tpu_oot_hooks = sglang_tpu.hooks:register", bazel_eps[PLUGINS_GROUP]
         )
