@@ -1478,10 +1478,19 @@ mod tests {
         use crate::message::config::{MetricsConfig, should_mount_metrics_listener};
         use std::io::{Read, Write};
 
+        // Without a config the base listener is still eligible, but the router
+        // independently requires metrics to be enabled before adding the route.
+        assert!(should_mount_metrics_listener(None, None));
+        assert!(should_mount_metrics_listener(Some(0), None));
+        assert!(!should_mount_metrics_listener(Some(1), None));
+
         for (offset, mount, expected) in [
             (None, true, "200"),
+            (Some(0), true, "200"),
             (Some(1), true, "404"),
+            (None, false, "404"),
             (Some(0), false, "404"),
+            (Some(1), false, "404"),
         ] {
             let dir =
                 std::env::temp_dir().join(format!("runtime-metrics-{}", uuid::Uuid::new_v4()));

@@ -2,9 +2,11 @@
 RayEngine launch paths with a fake (non-GPU) platform."""
 
 import importlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
+
+from parameterized import parameterized
 
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.entrypoints import engine, http_server
@@ -214,7 +216,8 @@ class TestRayLaunchHooks(CustomTestCase):
         self.ray_engine = importlib.import_module("sglang.srt.ray.engine")
         _publish(self, device="cpu", use_ray=True, tp_size=4, nnodes=2)
 
-    def test_ray_launcher_closes_metrics_reservation_on_setup_error(self):
+    @parameterized.expand([(False,), (True,)])
+    def test_ray_launcher_closes_metrics_reservation(self, fail):
         # Cover injected engine results without enabling this option for Ray.
         ray_http = importlib.import_module("sglang.srt.ray.http_server")
         sock = engine.reserve_metrics_socket("127.0.0.1", 0)
@@ -232,9 +235,11 @@ class TestRayLaunchHooks(CustomTestCase):
             patch.object(
                 http_server,
                 "_setup_and_run_http_server",
-                side_effect=RuntimeError("setup failed"),
+                side_effect=RuntimeError("setup failed") if fail else None,
             ) as setup,
-            self.assertRaisesRegex(RuntimeError, "setup failed"),
+            self.assertRaisesRegex(RuntimeError, "setup failed")
+            if fail
+            else nullcontext(),
         ):
             ray_http.launch_server(SimpleNamespace())
         self.assertIs(setup.call_args.kwargs["reserved_metrics_socket"], sock)

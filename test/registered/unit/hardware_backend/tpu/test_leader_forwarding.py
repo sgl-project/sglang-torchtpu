@@ -10,16 +10,17 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import anyio
 import httpx
+from parameterized import parameterized
 
 from sglang.srt.entrypoints import engine, server_utils
 from sglang.srt.runtime_context import get_context
-from sglang.srt.utils.network import try_bind_socket
+from sglang.srt.utils.network import get_free_port_below_ephemeral, try_bind_socket
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu import leader_forwarding
 from sglang_tpu.tpu_platform import TpuSRTPlatform
@@ -310,12 +311,34 @@ class TestLeaderForwarding(unittest.TestCase):
             metrics_server_port=metrics_port,
         )
 
-    def test_moved_leader_forwards_scrapes_on_the_reserved_socket(self):
+    @parameterized.expand([(True, [30000, 9090]), (False, [30000])])
+    def test_decode_forwards_only_enabled_ports(self, enabled, expected):
+        with (
+            get_context().override_server_args(
+                node_rank=1,
+                nnodes=2,
+                tpu_node_normalization=True,
+                host="127.0.0.2",
+                dist_init_addr="127.0.0.1:29500",
+                disaggregation_mode="decode",
+                enable_metrics=enabled,
+                metrics_server_port=9090,
+            ) as args,
+            patch.object(leader_forwarding, "_forward_ports") as forward,
+            leader_forwarding.forward_normalized_leader(args) as active,
+        ):
+            self.assertTrue(active)
+            forward.assert_called_once_with("127.0.0.2", "127.0.0.1", expected)
+
+    @parameterized.expand([("decode", False), ("decode", True), ("null", True)])
+    def test_moved_leader_forwards_scrapes(self, mode, reserved):
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.dict(os.environ, {"PROMETHEUS_MULTIPROC_DIR": directory}),
             server_utils.dedicated_metrics_server("127.0.0.1", 0) as leader,
-            server_utils.reserve_metrics_socket("127.0.0.2", leader.port) as sock,
+            server_utils.reserve_metrics_socket("127.0.0.2", leader.port)
+            if reserved
+            else nullcontext() as sock,
         ):
             subprocess.run(
                 [
@@ -325,29 +348,45 @@ class TestLeaderForwarding(unittest.TestCase):
                 ],
                 check=True,
             )
-            cfg = self._metrics_follower(0, leader.port)
-            fd = sock.fileno()
+            fd = sock.fileno() if reserved else None
             with (
-                patch.object(leader_forwarding, "resolving_view", return_value=cfg),
-                get_context().override_server_args(device="tpu"),
+                get_context().override_server_args(
+                    device="tpu",
+                    node_rank=1,
+                    nnodes=2,
+                    tpu_node_normalization=True,
+                    host="127.0.0.2",
+                    # The API bind must not take the unreserved scrape port.
+                    port=get_free_port_below_ephemeral(),
+                    dist_init_addr="127.0.0.1:29500",
+                    disaggregation_mode=mode,
+                    enable_metrics=True,
+                    metrics_server_port=leader.port,
+                ) as args,
                 patch.object(engine, "current_platform", TpuSRTPlatform()),
                 patch.object(engine.envs.SGLANG_RUST_SERVER, "get", return_value=False),
                 patch.object(engine, "dedicated_metrics_server") as local,
                 engine.Engine._worker_serving_listener(
-                    SimpleNamespace(node_rank=0), reserved_metrics_socket=sock
+                    args, reserved_metrics_socket=sock
                 ),
                 httpx.Client(
                     base_url=f"http://127.0.0.2:{leader.port}", trust_env=False
                 ) as client,
             ):
-                self.assertEqual(sock.fileno(), fd)
-                self.assertEqual(
-                    sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 1
-                )
-                self.assertIn("leader_requests_total 7.0", client.get("/metrics").text)
+                if reserved:
+                    self.assertEqual(sock.fileno(), fd)
+                    self.assertEqual(
+                        sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 1
+                    )
+                response = client.get("/metrics")
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("leader_requests_total 7.0", response.text)
                 self.assertEqual(client.get("/generate").status_code, 404)
+                self.assertEqual(client.get("/metrics/").status_code, 404)
                 local.assert_not_called()
-            self.assertEqual(sock.fileno(), -1)
+            if reserved:
+                self.assertEqual(sock.fileno(), -1)
+            try_bind_socket("127.0.0.2", leader.port, listen=True).close()
 
     def test_metrics_socket_ownership_on_decline_and_bind_failure(self):
         with (
@@ -367,8 +406,12 @@ class TestLeaderForwarding(unittest.TestCase):
                     ):
                         self.fail("expected a busy API port")
                 self.assertEqual(sock.fileno(), -1)
+                try_bind_socket(
+                    cfg.host, cfg.metrics_server_port, reuse_addr=False
+                ).close()
 
-    def test_engine_listener_ownership_and_failure_cleanup(self):
+    @parameterized.expand([(False,), (True,)])
+    def test_engine_listener_ownership_and_failure_cleanup(self, dedicated):
         for device, moved, rust in (
             ("tpu", True, False),
             ("tpu", False, False),
@@ -388,20 +431,14 @@ class TestLeaderForwarding(unittest.TestCase):
                             forward("stop")
 
                     with (
-                        get_context().override_server_args(device=device),
+                        get_context().override_server_args(
+                            device=device,
+                            host="127.0.0.1",
+                            enable_metrics=dedicated,
+                            metrics_server_port=9090 if dedicated else None,
+                        ),
                         patch.object(engine, "current_platform", TpuSRTPlatform()),
-                        patch.object(
-                            engine,
-                            "get_serving",
-                            return_value=SimpleNamespace(host="0.0.0.0", port=30000),
-                        ),
-                        patch.object(
-                            engine,
-                            "get_observability",
-                            return_value=SimpleNamespace(
-                                enable_metrics=False, metrics_server_port=None
-                            ),
-                        ),
+                        patch.object(engine, "dedicated_metrics_server") as metrics,
                         patch.object(
                             engine.envs.SGLANG_RUST_SERVER, "get", return_value=rust
                         ),
@@ -425,9 +462,27 @@ class TestLeaderForwarding(unittest.TestCase):
                             stack.enter_context(
                                 engine.Engine._worker_serving_listener(object())
                             )
+                            if dedicated and (rust or not moved):
+                                metrics.return_value.__enter__.assert_called_once()
+                                metrics.return_value.__exit__.assert_not_called()
                             if fail:
                                 raise RuntimeError("scheduler failed")
-                        self.assertEqual(dummy.call_count, int(not rust and not moved))
+                        if rust or moved:
+                            dummy.assert_not_called()
+                        else:
+                            dummy.assert_called_once_with(
+                                "127.0.0.1",
+                                30000,
+                                dedicated,
+                                mount_metrics=not dedicated,
+                            )
+                        if dedicated and (rust or not moved):
+                            metrics.assert_called_once_with(
+                                "127.0.0.1", 9090, reserved_socket=None
+                            )
+                            metrics.return_value.__exit__.assert_called_once()
+                        else:
+                            metrics.assert_not_called()
                         self.assertEqual(
                             forward.call_count, 2 if device == "tpu" and not rust else 0
                         )
