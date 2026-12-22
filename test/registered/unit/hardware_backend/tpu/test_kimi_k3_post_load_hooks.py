@@ -16,7 +16,7 @@ from sglang.srt.models.kimi_k3 import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.hooks.kimi_k3_vision import (
-    bind_k3_vision_runner,
+    configure_k3_vl_model,
     stage_k3_image_features_to_host,
 )
 from sglang_tpu.kimi_k3.post_load import bind_tpu_post_load
@@ -99,7 +99,7 @@ class TestKimiK3TpuPostLoadAndHooks(CustomTestCase):
         )
         self.assertNotIn("_cuda_only_property", moe.__dict__)
 
-    def test_bind_k3_vision_runner_sets_vl_flags_and_binds_runner(self):
+    def test_configure_k3_vl_model_binds_runner(self):
         runner = MagicMock()
         tower = SimpleNamespace(encoder=SimpleNamespace(graph_runners=runner))
         projector = object()
@@ -111,12 +111,24 @@ class TestKimiK3TpuPostLoadAndHooks(CustomTestCase):
             use_data_parallel=True,
         )
 
-        bind_k3_vision_runner(None, model)
+        configure_k3_vl_model(None, model)
 
         self.assertTrue(model.decode_embeds_in_language_model)
         self.assertTrue(model.text_prefill_in_language_model)
         self.assertFalse(model.use_data_parallel)
         runner.bind.assert_called_once_with(tower, projector)
+
+    def test_configure_k3_vl_model_sets_flags_without_runner(self):
+        model = SimpleNamespace(
+            vision_tower=SimpleNamespace(encoder=SimpleNamespace(graph_runners=None)),
+            mm_projector=object(),
+        )
+
+        configure_k3_vl_model(None, model)
+
+        self.assertTrue(model.decode_embeds_in_language_model)
+        self.assertTrue(model.text_prefill_in_language_model)
+        self.assertFalse(model.use_data_parallel)
 
     def test_stage_k3_image_features_to_host_respects_env(self):
         features = MagicMock()
@@ -140,12 +152,12 @@ class TestKimiK3TpuPostLoadAndHooks(CustomTestCase):
         registered = {
             target: fn
             for target, fn, _ in HOOKS
-            if fn in (bind_k3_vision_runner, stage_k3_image_features_to_host)
+            if fn in (configure_k3_vl_model, stage_k3_image_features_to_host)
         }
         self.assertEqual(
             registered,
             {
-                "sglang.srt.models.kimi_k3.KimiK3ForConditionalGeneration.__init__": bind_k3_vision_runner,
+                "sglang.srt.models.kimi_k3.KimiK3ForConditionalGeneration.__init__": configure_k3_vl_model,
                 "sglang.srt.models.kimi_k3.KimiK3ForConditionalGeneration.get_image_feature": stage_k3_image_features_to_host,
             },
         )
