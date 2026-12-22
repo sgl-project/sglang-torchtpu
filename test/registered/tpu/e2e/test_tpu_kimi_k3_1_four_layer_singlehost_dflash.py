@@ -1,14 +1,14 @@
 """Kimi-K3.1 DFlash at batch on TPU, on its real weights cut to four layers.
 
-kimi_k3_1/four_layer.py serves greedy references, then serves DFlash with
-kimi_k3_1/dflash.py's flags (8-token verify unless DFLASH_BLOCK is set, up to 8
-requests) and a toy draft proposing only T, a token the references emit most
-(sglang_tpu.testing.dflash_toy_draft). Batches of 1, 4 and 8 requests, with
-prompts past the DSA top-k (2048) and over several 4096-token prefill chunks,
-must return the reference tokens, except where the reference rated the DFlash
-token within MARGIN nats of its own pick (a near tie). The target must accept
-proposals, and a request asking for logprobs, a grammar, a penalty or
-logit_bias gets a 400 while the server keeps serving.
+kimi_k3_1/dflash.py's flags (8-token verify unless DFLASH_BLOCK is set) serve
+batches of 1, 4 and 8 greedy requests, with prompts past the DSA top-k (2048) and
+over several 4096-token prefill chunks, and a toy draft proposing only T
+(sglang_tpu.testing.dflash_toy_draft). kimi_k3_1/four_layer.py then generates the
+batches without speculation and scores both outputs as prompts: the gap from the
+model's top logprob to the token taken at each position. Its own outputs measure
+how far its prefill and decode differ; the DFlash gaps must stay within that. The
+target must accept proposals, and a request asking for logprobs, a grammar, a
+penalty or logit_bias gets a 400 while the server keeps serving.
 """
 
 import json
@@ -18,7 +18,6 @@ import shutil
 import sys
 import tempfile
 import unittest
-from collections import Counter
 
 import requests
 from huggingface_hub import snapshot_download
@@ -43,13 +42,23 @@ from benchmark.tpu.recipe.configs.kimi_k3_1 import dflash, four_layer  # noqa: E
 
 BASE_URL = os.environ.get("BASE_URL", "http://127.0.0.1:30000")
 BLOCK = int(os.environ.get("DFLASH_BLOCK", "8"))
-MARGIN = 0.5
+PLAIN_CONFIG = "recipe/configs/kimi_k3_1/four_layer.py"
+# The token the model's greedy outputs on these prompts emit most (100 times).
+DRAFT_TOKEN = 103175
+SLACK = 0.5
 # Prompt lengths per batch size; equal lengths are equal prompts (radix hits).
 BATCHES = {
     1: [9000],
     4: [40, 2600, 700, 9000],
     8: [17, 300, 1200, 2100, 2600, 4500, 9000, 13000],
 }
+REFUSED = (
+    ("logprobs", None, {"return_logprob": True}),
+    ("json_schema", {"json_schema": json.dumps({"type": "object"})}, {}),
+    ("regex", {"regex": "[0-9]+"}, {}),
+    ("frequency_penalty", {"frequency_penalty": 0.5}, {}),
+    ("logit_bias", {"logit_bias": {"1000": 5.0}}, {}),
+)
 
 
 def prompt(length: int) -> list[int]:
@@ -65,34 +74,55 @@ def post(input_ids, sampling=None, **body) -> requests.Response:
     return requests.post(BASE_URL + "/generate", json=body, timeout=900)
 
 
-def run_batches(**body) -> dict:
+def ok(response: requests.Response):
+    assert response.status_code == 200, f"{response.status_code}: {response.text}"
+    return response.json()
+
+
+def run_batches() -> dict:
     """One /generate per batch size, all its prompts in one request."""
-    results = {}
+    return {n: ok(post([prompt(m) for m in BATCHES[n]])) for n in BATCHES}
+
+
+def gaps(outputs: dict) -> dict:
+    """Per batch size and request, the model's top logprob minus the logprob of
+    the output token at each position, scoring prompt + output as a prompt."""
+    result = {}
     for size, lengths in BATCHES.items():
-        response = post([prompt(n) for n in lengths], **body)
-        assert response.status_code == 200, f"{response.status_code}: {response.text}"
-        results[size] = response.json()
-    return results
+        prompts = [prompt(n) for n in lengths]
+        inputs = [p + o["output_ids"] for p, o in zip(prompts, outputs[size])]
+        # The entry at the start token is None: score from the last prompt token.
+        starts = [len(p) - 1 for p in prompts]
+        body = dict(return_logprob=True, logprob_start_len=starts, top_logprobs_num=1)
+        metas = [
+            s["meta_info"] for s in ok(post(inputs, {"max_new_tokens": 1}, **body))
+        ]
+        result[size] = [
+            [
+                top[0][0] - lp[0]
+                for lp, top in zip(
+                    m["input_token_logprobs"][1:],
+                    m["input_top_logprobs"][1:],
+                    strict=True,
+                )
+            ]
+            for m in metas
+        ]
+    return result
 
 
-def divergence(reference: dict, output_ids: list):
-    """(position, gap) where output_ids first leaves the reference tokens: gap is
-    how far below its own pick the reference rated the token taken there, in nats
-    (inf outside its top 5). None if they agree."""
-    for position, (want, got) in enumerate(zip(reference["output_ids"], output_ids)):
-        if want != got:
-            top = reference["meta_info"]["output_top_logprobs"][position]
-            logprobs = {entry[1]: entry[0] for entry in top}
-            return position, logprobs[want] - logprobs.get(got, -float("inf"))
-    return None
+def summary(gaps_by_size: dict) -> tuple[float, float, float]:
+    """Worst gap, mean gap, and the share of positions on the top token."""
+    flat = [g for rows in gaps_by_size.values() for row in rows for g in row]
+    return max(flat), sum(flat) / len(flat), sum(g <= 0 for g in flat) / len(flat)
 
 
 class TestKimiK31FourLayerDflash(TPULauncherTestCase):
     base_url = BASE_URL
 
     @classmethod
-    def _serve(cls, config: str) -> None:
-        cls._launcher = cls._start_launcher(config, {})
+    def _serve(cls, config: str, envs=None) -> None:
+        cls._launcher = cls._start_launcher(config, envs or {})
         try:
             wait_for_health(BASE_URL, 3600, process=cls._launcher.process)
         except BaseException:
@@ -103,72 +133,56 @@ class TestKimiK31FourLayerDflash(TPULauncherTestCase):
     def setUpClass(cls):
         # Two servers in turn, so not TPULauncherTestCase's one.
         super(TPULauncherTestCase, cls).setUpClass()
-        cls._serve("recipe/configs/kimi_k3_1/four_layer.py")
-        cls.references = run_batches(return_logprob=True, top_logprobs_num=5)
-        cls._stop_launcher()
-
-        outputs = [r["output_ids"] for b in cls.references.values() for r in b]
-        emitted = Counter(token for ids in outputs for token in ids[1:])
         target = snapshot_download(
             four_layer.MODEL_PATH,
             revision=four_layer.MODEL_REVISION,
             allow_patterns=["*.json", "model-00001-*"],
         )
-        draft = os.environ.get("DFLASH_DRAFT_DIR")
-        if not draft:
-            draft = tempfile.mkdtemp()
-            cls.addClassCleanup(shutil.rmtree, draft)
-        for cls.token, count in emitted.most_common(5):
-            try:  # The first whose LM head row can lead from the mask embedding.
-                lead = write_draft(target, draft, constant_token=cls.token)
-                break
-            except ValueError as error:
-                print(error)
-        print(f"draft proposes {cls.token} ({count}x), logit lead {lead:.3f}")
+        draft = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, draft)
+        lead = write_draft(target, draft, constant_token=DRAFT_TOKEN)
+        print(f"draft proposes {DRAFT_TOKEN}, logit lead {lead:.3f}")
         config = dflash.with_dflash(
             four_layer.CONFIG, four_layer.CONCURRENCY, draft=draft, block=BLOCK
         )
         cls._serve(json.dumps(config))
         cls.outputs = run_batches()
+        plain = ok(post(prompt(64)))["output_ids"]
+        cls.refusals = []
+        for name, sampling, body in REFUSED:
+            status = post(prompt(64), sampling, **body).status_code
+            again = post(prompt(64))
+            same = again.status_code == 200 and again.json()["output_ids"] == plain
+            cls.refusals.append((name, status, again.status_code, same))
+        cls._stop_launcher()
 
-    def test_batches_return_the_reference_tokens(self):
-        for size, references in self.references.items():
-            for i, (reference, output) in enumerate(
-                zip(references, self.outputs[size])
-            ):
-                with self.subTest(batch=size, request=i):
-                    ids = output["output_ids"]
-                    self.assertEqual(len(ids), len(reference["output_ids"]))
-                    diverged = divergence(reference, ids)
-                    if diverged is not None:
-                        print(
-                            f"[batch {size} request {i}] differs at {diverged[0]}, "
-                            f"{diverged[1]:.3f} nats below the reference's pick"
-                        )
-                        self.assertLess(diverged[1], MARGIN)
+        cls._serve(PLAIN_CONFIG, {"SGLANG_TPU_ENABLE_PROMPT_LOGPROB": "1"})
+        cls.plain = run_batches()
+        cls.gaps = {"plain": gaps(cls.plain), "dflash": gaps(cls.outputs)}
+
+    def test_dflash_tokens_are_the_model_picks(self):
+        plain, spec = (summary(self.gaps[k]) for k in ("plain", "dflash"))
+        print(f"gaps (worst, mean, top share): plain {plain}, dflash {spec}")
+        for size, requests_ in self.gaps["dflash"].items():
+            for i, row in enumerate(requests_):
+                print(f"[batch {size} request {i}] worst {max(row):.3f} nats")
+        self.assertLessEqual(spec[0], plain[0] + SLACK)
+        self.assertLessEqual(spec[1], plain[1] + 0.05)
+        self.assertGreaterEqual(spec[2], plain[2] - 0.05)
 
     def test_target_accepts_proposals(self):
         metas = [o["meta_info"] for batch in self.outputs.values() for o in batch]
         accepted = sum(meta.get("spec_num_correct_drafts", 0) for meta in metas)
         verifies = sum(meta.get("spec_verify_ct", 0) for meta in metas)
-        print(f"accepted {accepted} proposals of {self.token} in {verifies} verifies")
+        print(f"accepted {accepted} proposals of {DRAFT_TOKEN} in {verifies} verifies")
         self.assertGreater(accepted, 0)
 
     def test_unsupported_requests_get_400_and_serving_continues(self):
-        post(prompt(64))  # Cached, as the prompt is below.
-        plain = post(prompt(64)).json()["output_ids"]
-        for name, sampling, body in (
-            ("logprobs", None, {"return_logprob": True}),
-            ("json_schema", {"json_schema": json.dumps({"type": "object"})}, {}),
-            ("regex", {"regex": "[0-9]+"}, {}),
-            ("frequency_penalty", {"frequency_penalty": 0.5}, {}),
-            ("logit_bias", {"logit_bias": {"1000": 5.0}}, {}),
-        ):
+        for name, status, again, same in self.refusals:
             with self.subTest(name):
-                self.assertEqual(post(prompt(64), sampling, **body).status_code, 400)
-                again = post(prompt(64))
-                self.assertEqual(again.status_code, 200, again.text)
-                self.assertEqual(again.json()["output_ids"], plain)
+                self.assertEqual(status, 400)
+                self.assertEqual(again, 200)
+                self.assertTrue(same)
 
 
 if __name__ == "__main__":
