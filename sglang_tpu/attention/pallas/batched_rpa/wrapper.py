@@ -215,7 +215,7 @@ def get_kv_cache_shape(
     )
 
 
-def _f32_softmax() -> bool:
+def resolve_f32_softmax() -> bool:
     """SGLANG_TPU_RPA_F32_SOFTMAX, refused with the tile flags it is not implemented for."""
     if not envs.SGLANG_TPU_RPA_F32_SOFTMAX.get():
         return False
@@ -429,7 +429,10 @@ def calculate_block_sizes(
             lse_rows = (2 + num_packed) * num_kv_heads + aligned_num_q_heads_per_kv_head
             lse_bytes = lse_rows * num_lanes * 4
             lse_bytes += (
-                num_kv_heads * aligned_num_q_heads_per_kv_head * num_lanes * out_bytes
+                num_kv_heads
+                * aligned_num_q_heads_per_kv_head
+                * num_lanes
+                * softmax_bytes
             )
             buffer_bytes += lse_bytes * bq_sz
 
@@ -469,6 +472,11 @@ def calculate_block_sizes(
             carry_lanes = aligned_kv_head_dim + (
                 0 if high_head_count else 2 * num_lanes
             )
+            # Each batch lane past the first holds its own o and l, and m with a sink
+            # (the LSE bytes above count m).
+            sink_m = model_cfgs.has_attention_sink and not serve_cfgs.return_lse
+            lane_lanes = aligned_kv_head_dim + (2 if sink_m else 1) * num_lanes
+            carry_lanes += (batch_size - 1) * lane_lanes
             total_bytes += carry_rows * carry_lanes * (4 - out_bytes)
 
         return total_bytes
@@ -950,7 +958,7 @@ def ragged_paged_attention(
             and attention_sink is None
             and not return_lse
         ),
-        f32_softmax=_f32_softmax(),
+        f32_softmax=resolve_f32_softmax(),
         ones_v=(
             envs.SGLANG_TPU_RPA_ONES_V.get()
             and kv_layout == configs.KVLayout.SEQ_ALONG_LANE

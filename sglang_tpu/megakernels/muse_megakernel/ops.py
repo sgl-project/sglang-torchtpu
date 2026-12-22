@@ -473,6 +473,11 @@ class MuseMegakernel(torch.nn.Module):
                 raise NotImplementedError(
                     f"{env.name}: not supported by the Muse megakernel"
                 )
+        # The megakernel builds its own RPA configs and would ignore the flag.
+        if tpu_envs.SGLANG_TPU_RPA_F32_SOFTMAX.get():
+            raise NotImplementedError(
+                "SGLANG_TPU_RPA_F32_SOFTMAX: not supported by the Muse megakernel"
+            )
         parallel = get_parallel()
         moe_mode = resolve_moe_mode(parallel.moe_ep_size)
         ep = moe_mode == "ep"

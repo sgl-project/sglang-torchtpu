@@ -489,6 +489,24 @@ class TestKernelBlockSizes(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "Cannot fit"):
             tiles(configs.KVLayout.HEAD_ALONG_SUBLANE, (64, 8, 64, 8), True)
 
+    def test_f32_softmax_counts_the_lse_running_max(self):
+        """The LSE bytes hold m per lane, f32 with the flag: at 19 MiB the 16 q / 2 kv
+        LSE tile fits by default and is refused with the flag (it fit uncounted)."""
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs
+
+        case = dict(
+            page_size=256,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            dtype_kv=jnp.bfloat16,
+            geometry=(16, 2, 64, 2),
+            vmem_limit_bytes=19 << 20,
+        )
+        self._block_sizes(**case)
+        with self.assertRaisesRegex(ValueError, "Cannot fit"):
+            self._block_sizes(**case, f32_softmax=True)
+
     def test_f32_softmax_stays_out_of_the_default_kernel_metadata(self):
         """An opt-in field at its default must not change existing kernels' metadata."""
         import dataclasses

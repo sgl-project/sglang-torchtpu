@@ -634,6 +634,28 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
         cases = (
             (0.025, dict(extend, seq_along_lane=True)),
             (0.025, dict(extend, seq_along_lane=False)),
+            # fp8 KV with scales and sinks: measured 0.016, bf16 scores 0.047.
+            (
+                0.025,
+                dict(
+                    extend,
+                    kv_dtype_name="float8_e4m3fn",
+                    k_scale=0.5,
+                    v_scale=0.25,
+                    use_sink=True,
+                    seq_along_lane=True,
+                ),
+            ),
+            # 32k prefix: measured 0.004; bf16 carries reach 0.063.
+            (
+                0.02,
+                dict(
+                    seqs=((32000, 500),),
+                    padded_tokens=512,
+                    head_dim=128,
+                    seq_along_lane=True,
+                ),
+            ),
             # Sinks, a window and decode lanes at the file's tolerance: they run in f32.
             (
                 None,
