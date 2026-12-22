@@ -1280,6 +1280,13 @@ class TestDecodeHotPathAndMultiDecodeSafety(CustomTestCase):
             "push_manifest",
             side_effect=AssertionError("scheduler must not compute blake2b"),
         ):
+            # Round 1 admits at most 1 agreed push per landing cadence step.
+            for _ in range(receiver_mod._CADENCE):
+                receiver.advance()
+            self.assertEqual(
+                receiver.stats["granted"] + receiver.stats["prefix_missing"], 1
+            )
+            # Round 2 admits the second agreed push without rehashing.
             for _ in range(receiver_mod._CADENCE):
                 receiver.advance()
 

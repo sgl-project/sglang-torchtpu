@@ -723,6 +723,74 @@ class TestHiCacheLookaheadLoadBack(CustomTestCase):
         self.assertEqual([c[0] for c in tree.load_back_calls], [801, 802])
         self.assertEqual(ctrl.layer_done_counter.latest_seq, 1)
 
+    def test_already_hbm_resident_warm_turns_stop_ping_pong_thrashing(self):
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(ctrl, full_available=4096, full_evictable=0)
+        reqs = [
+            _make_req(f"w_{i}", list(range(i * 500, i * 500 + 220))) for i in range(8)
+        ]
+        for i, req in enumerate(reqs):
+            tree.host_nodes[tuple(req.origin_input_ids)] = (900 + i, 200)
+
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=reqs,
+            chunked_prefill_size=1000,
+            pp_max_micro_batch_size=16,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+        )
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            # Tick 1 loads at most _MAX_LOOKAHEAD_REQS (4) warm requests.
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+            self.assertEqual([c[0] for c in tree.load_back_calls], [900, 901, 902, 903])
+
+            # Complete tick 1's H2D so nodes 900..903 are unlocked & resident in HBM.
+            for ack in ctrl.ack_load_queue:
+                ack.finish_event.done = True
+            tree.loading_check()
+
+            # Tick 2 while reqs[0..3] are still queued and resident in HBM:
+            # must count them toward the microbatch budget and NOT load 904..907.
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+            self.assertEqual([c[0] for c in tree.load_back_calls], [900, 901, 902, 903])
+
+    def test_bootstrap_queue_lookahead_never_evicts_live_hbm(self):
+        ctrl = _make_controller()
+        # Free HBM equals full_reserve (128); all remaining HBM is evictable
+        # live radix cache (4096). Bootstrap lookahead must not evict it.
+        tree = _FakeTreeCache(ctrl, full_available=128, full_evictable=4096)
+        b1 = _make_req("b1", list(range(10, 40)))
+        tree.host_nodes[tuple(b1.origin_input_ids)] = (950, 500)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[],
+            disagg_prefill_bootstrap_queue=SimpleNamespace(queue=[b1]),
+            chunked_prefill_size=128,
+            pp_max_micro_batch_size=16,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+        )
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+
+        self.assertEqual(tree.load_back_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

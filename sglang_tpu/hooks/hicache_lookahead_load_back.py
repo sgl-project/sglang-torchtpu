@@ -51,14 +51,14 @@ from sglang_tpu.tpu_dma_hybrid_cache_controller import (
 
 # Cap per-tick lookahead fan-out to one microbatch of warm requests so we merge
 # multi-request warm batches without over-evicting live HBM prefixes.
-_MAX_LOOKAHEAD_REQS = 8
-# Scan past cold or already-resident requests ahead of warm turns (for example
-# under shortest-prefill-first before the next admission re-sorts the queue).
-_MAX_LOOKAHEAD_SCAN_REQS = 32
+_MAX_LOOKAHEAD_REQS = 4
+# Scan past cold prompts ahead of warm turns (for example under
+# shortest-prefill-first before the next admission re-sorts the queue).
+_MAX_LOOKAHEAD_SCAN_REQS = 16
 # Cap bootstrap-queue lookahead fan-out more conservatively because those
 # requests have not finished Decode handshake yet.
-_MAX_BOOTSTRAP_LOOKAHEAD_REQS = 4
-_MAX_BOOTSTRAP_SCAN_REQS = 16
+_MAX_BOOTSTRAP_LOOKAHEAD_REQS = 2
+_MAX_BOOTSTRAP_SCAN_REQS = 8
 
 
 def _lookahead_context(
@@ -210,9 +210,21 @@ def _maybe_start_lookahead_load_back(
     )
     if full_remaining <= 0:
         return False
-    # Never let speculative bootstrap-queue loads consume more than half of
-    # available Full-KV headroom in a single tick.
-    bootstrap_full_budget = max(chunk_size, full_remaining // 2)
+    # Never let speculative bootstrap-queue loads evict live HBM radix prefixes:
+    # size their budget strictly from unallocated free HBM above full_reserve
+    # (capped at half of that free headroom) rather than evictable HBM.
+    allocator = tree_cache.token_to_kv_pool_allocator
+    page_size = int(getattr(tree_cache, "page_size", 1) or 1)
+    full_reserve = max(chunk_size, 2 * page_size)
+    full_alloc = getattr(allocator, "full_attn_allocator", allocator)
+    swa_alloc = getattr(allocator, "swa_attn_allocator", None)
+    unallocated_full = max(0, int(full_alloc.available_size()) - full_reserve)
+    bootstrap_full_budget = min(full_remaining, unallocated_full // 2)
+    bootstrap_swa_budget = (
+        None
+        if swa_remaining is None or swa_alloc is None
+        else max(0, int(swa_alloc.available_size()) - 2 * page_size)
+    )
 
     loaded_any = False
     scanned_reqs = 0
@@ -228,6 +240,7 @@ def _maybe_start_lookahead_load_back(
         if is_bootstrap and (
             bootstrap_loaded >= _MAX_BOOTSTRAP_LOOKAHEAD_REQS
             or bootstrap_scanned >= _MAX_BOOTSTRAP_SCAN_REQS
+            or bootstrap_full_budget <= 0
         ):
             break
         if chunk_size > 0 and new_tokens_accum >= chunk_size:
@@ -261,14 +274,22 @@ def _maybe_start_lookahead_load_back(
         host_hit_tokens = int(getattr(match, "host_hit_length", 0) or 0)
         window_hits = getattr(match, "window_host_hit_lengths", None) or {}
         swa_host_hit_tokens = sum(int(v) for v in window_hits.values())
+        est_new_tokens = max(0, len(token_ids) - device_hit_tokens - host_hit_tokens)
 
-        # Cold or already-HBM-resident prompts need no H2D lookahead; do not
-        # charge them against the warm-microbatch token budget so warm turns
-        # behind a cold prompt still overlap their host->device transfer.
         if host_hit_tokens <= 0 and swa_host_hit_tokens <= 0:
+            if device_hit_tokens > 0:
+                # Already resident in HBM (e.g. promoted by an earlier lookahead
+                # tick): charge it against the next microbatch's request and
+                # token budgets so subsequent ticks stop instead of loading
+                # later requests and ping-pong evicting these hot prefixes.
+                loaded_reqs += 1
+                if is_bootstrap:
+                    bootstrap_loaded += 1
+                new_tokens_accum += est_new_tokens
+            # Purely cold prompts need no H2D lookahead; skip without charging
+            # so warm turns behind a cold prompt still overlap their H2D load.
             continue
 
-        est_new_tokens = max(0, len(token_ids) - device_hit_tokens - host_hit_tokens)
         best_node = getattr(match, "best_match_node", None)
         node_key = getattr(best_node, "id", best_node)
         if (
@@ -291,6 +312,8 @@ def _maybe_start_lookahead_load_back(
             if swa_remaining is None or live_swa is None
             else min(swa_remaining, live_swa)
         )
+        if is_bootstrap and eff_swa is not None and bootstrap_swa_budget is not None:
+            eff_swa = min(eff_swa, bootstrap_swa_budget)
 
         if eff_swa is None and swa_pages_per_id > 0:
             need_full_equiv = host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
@@ -325,6 +348,10 @@ def _maybe_start_lookahead_load_back(
             full_remaining = max(0, full_remaining - host_hit_tokens)
             if is_bootstrap:
                 bootstrap_full_budget = max(0, bootstrap_full_budget - host_hit_tokens)
+                if bootstrap_swa_budget is not None:
+                    bootstrap_swa_budget = max(
+                        0, bootstrap_swa_budget - swa_host_hit_tokens
+                    )
             if swa_remaining is not None:
                 swa_remaining = max(0, swa_remaining - swa_host_hit_tokens)
 

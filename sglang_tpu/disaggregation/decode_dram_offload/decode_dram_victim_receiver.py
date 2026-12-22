@@ -145,11 +145,11 @@ class DecodeDramVictimReceiver:
         if self._iterations % _landing_cadence():
             return
         self._rounds += 1
-        self._admit_agreed_pushes()
-        self.finish_agreed_landings()
+        self._admit_agreed_pushes(max_admit=1)
+        self.finish_agreed_landings(max_finish=1)
         log_offload_stats(self.stats, "landing", self._last_log)
 
-    def _admit_agreed_pushes(self) -> None:
+    def _admit_agreed_pushes(self, *, max_admit: Optional[int] = None) -> None:
         received = {
             key: push
             for key, push in self._channel.received_pushes().items()
@@ -197,7 +197,15 @@ class DecodeDramVictimReceiver:
                     )
                 self._manifests[key] = manifest
             manifests[manifest] = key
-        for manifest in self._lockstep.common_to_all_ranks(list(manifests)):
+        common = self._lockstep.common_to_all_ranks(list(manifests))
+        if max_admit is not None and len(common) > max_admit:
+            # Refresh first-seen timestamps for deferred agreed pushes so they
+            # wait cleanly for the next cadence round instead of expiring while
+            # paced behind earlier admissions.
+            for deferred_manifest in common[max_admit:]:
+                self._first_seen[manifests[deferred_manifest]] = (self._rounds, now)
+            common = common[:max_admit]
+        for manifest in common:
             key = manifests[manifest]
             push = self._channel.take_push(key)
             self._first_seen.pop(key, None)
@@ -389,7 +397,7 @@ class DecodeDramVictimReceiver:
             landing.read_ids.append(read_id)
         return started
 
-    def finish_agreed_landings(self) -> None:
+    def finish_agreed_landings(self, *, max_finish: Optional[int] = None) -> None:
         """Insert, or free, the landings whose read settled on every rank, and
         tell the prefill; a paused engine's tick calls this alone."""
         if not self._landings:
@@ -407,9 +415,13 @@ class DecodeDramVictimReceiver:
                 ]
             )
         agreed = self._lockstep.reduce(rows, dist.ReduceOp.MIN)
+        finished = 0
         for key, (settled, received) in zip(keys, agreed):
             if not settled:
                 continue
+            if max_finish is not None and finished >= max_finish:
+                break
+            finished += 1
             landing = self._landings.pop(key)
             self._channel.forget_host_reads(landing.read_ids)
             if received:
