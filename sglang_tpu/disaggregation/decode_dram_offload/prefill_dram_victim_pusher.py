@@ -125,6 +125,27 @@ def _transfer_uuid(prefill: str, seq: int) -> int:
     return (int.from_bytes(digest, "little") & ((1 << 63) - 1)) or 1
 
 
+def _route_room_token(room: Optional[int]) -> int:
+    """Return a non-negative 63-bit token for the request room that bound a
+    route to its Decode instance (0 when unavailable).
+
+    Why we match on the request's ``bootstrap_room`` rather than
+    ``(decode_ip, decode_port)`` or ``decode_ip``:
+    - Each Decode TP rank binds its own ``rank_port``, so ``decode_port``
+      differs across PP0..PP(N-1) even for a single Decode instance.
+    - A multi-host Decode instance spans multiple ``decode_ip`` values across
+      its TP ranks.
+    - Every request's ``bootstrap_room`` is identical across all prefill ranks
+      (PP and TP) and maps 1-to-1 to a single Decode instance, so matching on
+      ``route_token`` prevents split pushes across Decode instances (including
+      co-located instances on the same IP) without false rejections.
+    """
+    if room is None:
+        return 0
+    digest = hashlib.blake2b(f"room:{int(room)}".encode(), digest_size=8).digest()
+    return (int.from_bytes(digest, "little") >> 1) or 1
+
+
 class PrefillDramVictimPusher:
     """Pushes host-backed sessions near eviction to their decodes."""
 
@@ -140,8 +161,8 @@ class PrefillDramVictimPusher:
         # restarts cannot alias push labels on one decode.
         epoch = self._lockstep.reduce([[secrets.randbits(62)]], dist.ReduceOp.MIN)[0][0]
         self._namespace = f"{epoch:x}"
-        # Exact cached leaf -> (decode peer, semantic fingerprint). Weak keys
-        # disappear with eviction and retain independent shared-prefix branches.
+        # Exact cached leaf -> (decode peer, semantic fingerprint, route room token).
+        # Weak keys disappear with eviction and retain independent shared-prefix branches.
         self._routes = weakref.WeakKeyDictionary()
         self._pushes: Dict[int, _PushInFlight] = {}
         # Path length last pushed, or found unpushable, per session.
@@ -175,11 +196,15 @@ class PrefillDramVictimPusher:
         peer = self._channel.decode_peer(req.bootstrap_room)
         if peer is not None:
             req._pd_victim_decode_peer = peer
+            req._pd_victim_decode_room = int(req.bootstrap_room)
         self.track_host_leaf(req, on_decode=recalled)
 
     def track_host_leaf(self, req: Any, *, on_decode: bool = False) -> None:
         # Set by note_decode_of(); a request that never reached its commit has none.
         peer = getattr(req, "_pd_victim_decode_peer", None)
+        route_room = getattr(req, "_pd_victim_decode_room", None)
+        if route_room is None:
+            route_room = getattr(req, "bootstrap_room", None)
         node_id = req.last_node
         if node_id is None:
             # Matching can split a node, so every rank matches, with a peer or
@@ -197,6 +222,7 @@ class PrefillDramVictimPusher:
             self._routes[node] = (
                 peer,
                 push_manifest(tokens, node.key.extra_key, node.key.cache_salt),
+                _route_room_token(route_room),
             )
             if on_decode:
                 # Not pushed back at the length it was recalled at.
@@ -398,16 +424,20 @@ class PrefillDramVictimPusher:
             else None
         )
         # [picked, the leaf's fingerprint (2 values), its tokens, its host
-        # pages, its window pages, the pages the decode holds]
-        row = [0, 0, 0, 0, 0, 0, 0]
+        # pages, its window pages, its decode-route token, the pages the decode
+        # holds]
+        row = [0, 0, 0, 0, 0, 0, 0, 0]
         if picked is not None:
             decode, leaf, path, pages, swa_pages = picked
+            route = self._routes.get(leaf)
+            route_token = route[2] if route is not None else 0
             row = [
                 1,
                 *push_manifest(path, leaf.key.extra_key, leaf.key.cache_salt),
                 len(path),
                 len(pages),
                 len(swa_pages),
+                route_token,
                 self._held_prefix_pages(leaf, decode, len(pages)),
             ]
         low, high = self._lockstep.min_max(row)
@@ -418,6 +448,9 @@ class PrefillDramVictimPusher:
         if self._lockstep.is_pp:
             target_fp = (low[1], low[2])
             target_tokens, target_pages, target_swa_pages = low[3], low[4], low[5]
+            target_route_token = low[6]
+            picked_route = self._routes.get(picked[1]) if picked is not None else None
+            picked_route_token = picked_route[2] if picked_route is not None else 0
             if picked is None or (
                 push_manifest(
                     picked[2], picked[1].key.extra_key, picked[1].key.cache_salt
@@ -426,9 +459,14 @@ class PrefillDramVictimPusher:
                 or len(picked[2]) != target_tokens
                 or len(picked[3]) != target_pages
                 or len(picked[4]) != target_swa_pages
+                or picked_route_token != target_route_token
             ):
                 picked = self._find_host_leaf_by_manifest(
-                    target_fp, target_tokens, target_pages, target_swa_pages
+                    target_fp,
+                    target_tokens,
+                    target_pages,
+                    target_swa_pages,
+                    target_route_token,
                 )
         seq = self._next_seq
         self._next_seq += 1
@@ -608,11 +646,20 @@ class PrefillDramVictimPusher:
         target_tokens: int,
         target_pages: int,
         target_swa_pages: int,
+        target_route_token: Optional[int] = None,
     ) -> Optional[Tuple[Tuple[str, int], Any, List[int], List[int], List[int]]]:
-        """Resolve the exact leaf chosen by PP0 on a downstream PP stage."""
+        """Resolve the exact leaf chosen by PP0 on a downstream PP stage.
+
+        When ``target_route_token`` is supplied, also require the leaf's bound
+        Decode route token to match PP0's so a session switching Decode
+        instances in multi-Decode deployments can never split one victim push
+        across two different Decode servers.
+        """
         busy = {push.leaf for push in self._pushes.values()}
-        for node, (peer, fingerprint) in list(self._routes.items()):
+        for node, (peer, fingerprint, route_token) in list(self._routes.items()):
             if fingerprint != target_fp or node in busy:
+                continue
+            if target_route_token is not None and route_token != target_route_token:
                 continue
             if not is_live_host_backed_leaf(self._cache, node):
                 continue
@@ -648,7 +695,7 @@ class PrefillDramVictimPusher:
         is a candidate again once it completed."""
         busy = {push.leaf for push in self._pushes.values()}
         candidates = []
-        for node, (peer, fingerprint) in list(self._routes.items()):
+        for node, (peer, fingerprint, _route_token) in list(self._routes.items()):
             pushable = is_live_host_backed_leaf(self._cache, node)
             if pushable is None:
                 self._routes.pop(node, None)

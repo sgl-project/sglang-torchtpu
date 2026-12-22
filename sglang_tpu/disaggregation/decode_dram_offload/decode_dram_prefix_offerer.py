@@ -96,6 +96,10 @@ class DecodeDramPrefixOfferer:
 
     def unpin_settled_host_offers(self) -> None:
         """Unpin the closed offers whose read settled on every rank."""
+        # ``_released`` changes only in rank-agreed steps, so skipping when
+        # empty avoids an unnecessary native host-read drain on every step.
+        if not self._released:
+            return
         ctx = self._ctx
         ctx.channel.drain_host_reads()
         rooms = sorted(self._released)

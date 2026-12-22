@@ -852,6 +852,16 @@ class TestHostOfferLeavesWithItsRequest(CustomTestCase):
         queue.tree_cache.dec_host_lock_ref.assert_called_once_with("node", "receipt")
         self.assertFalse(source.offers)
 
+    def test_unpin_settled_host_offers_skips_drain_and_sync_when_released_empty(self):
+        """With no closed offers awaiting settlement, unpin_settled_host_offers
+        must skip both native drain_host_reads() and lockstep.reduce()."""
+        _queue, source, _decode_req = self._queue_with_offer()
+        source._ctx.lockstep.reduce = MagicMock(
+            side_effect=AssertionError("must not sync when _released is empty")
+        )
+        source.unpin_settled_host_offers()
+        self.manager.drain_host_reads.assert_not_called()
+
     def test_cache_reset_refuses_while_an_offer_is_pinned(self):
         queue, source, decode_req = self._queue_with_offer()
         # A reset while the request is queued must refuse, not drop a pin.
