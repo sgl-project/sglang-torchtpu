@@ -221,41 +221,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
         self.assertEqual(spec_1d.global_shard_indices, [1])
         self.assertTrue(spec_1d.gather_on_tp)
 
-        # Below threshold, indivisible dim 0, tp_size == 1, and grouped experts stay unsharded on TP.
-        for name, shape, dtype, ep_size, tp_size, unroll in (
-            ("small", [1024, 511], "bfloat16", 1, 4, True),
-            ("indivisible", [1025, 1024], "bfloat16", 1, 4, True),
-            ("tp1", [1024, 512], "bfloat16", 1, 1, True),
-            (
-                "model.layers.0.mlp.experts.gate_up_proj",
-                [64, 1024, 1024],
-                "bfloat16",
-                1,
-                4,
-                True,
-            ),
-            (
-                "model.layers.0.mlp.experts.gate_up_proj",
-                [64, 1024, 1024],
-                "bfloat16",
-                4,
-                4,
-                False,
-            ),
-        ):
-            with self.subTest(name=name, shape=shape, ep_size=ep_size, tp_size=tp_size):
-                spec = tpu_sync_receiver.build_receive_spec(
-                    name,
-                    shape,
-                    dtype,
-                    ep_size=ep_size,
-                    ep_rank=0,
-                    tp_size=tp_size,
-                    tp_rank=0,
-                    unroll_grouped_experts=unroll,
-                )
-                self.assertFalse(spec.gather_on_tp)
-
+        # Invalid tp_rank is rejected for TP-sharded non-expert tensors.
         with self.assertRaisesRegex(ValueError, "tp_rank must be in"):
             tpu_sync_receiver.build_receive_spec(
                 "model.language_model.layers.0.self_attn.q_proj.weight",
@@ -267,7 +233,62 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
                 tp_rank=4,
             )
 
-    def test_tp_sharded_receiver_requires_tp_groups(self) -> None:
+    @parameterized.expand(
+        [
+            ("below_threshold", "small", [1024, 511], "bfloat16", 1, 4, True),
+            ("indivisible_dim0", "indivisible", [1025, 1024], "bfloat16", 1, 4, True),
+            ("tp1", "tp1", [1024, 512], "bfloat16", 1, 1, True),
+            (
+                "grouped_expert_ep1",
+                "model.layers.0.mlp.experts.gate_up_proj",
+                [64, 1024, 1024],
+                "bfloat16",
+                1,
+                4,
+                True,
+            ),
+            (
+                "grouped_expert_ep4_unrolled_false",
+                "model.layers.0.mlp.experts.gate_up_proj",
+                [64, 1024, 1024],
+                "bfloat16",
+                4,
+                4,
+                False,
+            ),
+        ]
+    )
+    def test_non_expert_tp_shard_fallbacks(
+        self,
+        _case: str,
+        name: str,
+        shape: list[int],
+        dtype: str,
+        ep_size: int,
+        tp_size: int,
+        unroll: bool,
+    ) -> None:
+        spec = tpu_sync_receiver.build_receive_spec(
+            name,
+            shape,
+            dtype,
+            ep_size=ep_size,
+            ep_rank=0,
+            tp_size=tp_size,
+            tp_rank=0,
+            unroll_grouped_experts=unroll,
+        )
+        self.assertFalse(spec.gather_on_tp)
+
+    @parameterized.expand(
+        [
+            ("missing_device_group", False, True),
+            ("missing_cpu_group", True, False),
+        ]
+    )
+    def test_tp_sharded_receiver_requires_tp_groups(
+        self, _case: str, has_device_group: bool, has_cpu_group: bool
+    ) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
         payload = {
             "controller_address": "127.0.0.1:50000",
@@ -276,34 +297,36 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             "weight_dtypes": {"proj.weight": "bfloat16"},
             "bind_ip": "127.0.0.1",
         }
-        for bad_group in (
-            SimpleNamespace(device_group=None, cpu_group=object()),
-            SimpleNamespace(device_group=object(), cpu_group=None),
+        bad_group = SimpleNamespace(
+            device_group=object() if has_device_group else None,
+            cpu_group=object() if has_cpu_group else None,
+        )
+        ctx = PluginWeightUpdateContext(
+            runners=[("target", SimpleNamespace(model=model))],
+            tp_rank=0,
+            tp_size=2,
+            state={},
+        )
+        with (
+            patch.object(
+                handlers, "get_parallel", return_value=_parallel(tp_group=bad_group)
+            ),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
         ):
-            ctx = PluginWeightUpdateContext(
-                runners=[("target", SimpleNamespace(model=model))],
-                tp_rank=0,
-                tp_size=2,
-                state={},
-            )
-            with (
-                patch.object(
-                    handlers, "get_parallel", return_value=_parallel(tp_group=bad_group)
-                ),
-                patch.object(handlers, "get_exec", return_value=_exec_config()),
+            with self.assertRaisesRegex(
+                ValueError, "requires both tp_device_group and tp_cpu_group"
             ):
-                with self.assertRaisesRegex(
-                    ValueError, "requires both tp_device_group and tp_cpu_group"
-                ):
-                    handlers.init_receiver(context=ctx, payload=payload)
+                handlers.init_receiver(context=ctx, payload=payload)
 
     def test_tp_sharded_receive_reconstructs_weights_and_checks_peer_errors(
         self,
     ) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
-        full_weight = torch.arange(1024 * 512, dtype=torch.float32).to(
-            torch.bfloat16
-        ).reshape(1024, 512)
+        full_weight = (
+            torch.arange(1024 * 512, dtype=torch.float32)
+            .to(torch.bfloat16)
+            .reshape(1024, 512)
+        )
         tiny_bias = torch.arange(8, dtype=torch.float32)
         dev_group = object()
         cpu_group = object()
@@ -433,6 +456,91 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
                     handlers.install(context=ctx, payload={"sync_uuid": 3})
             self.assertEqual(gathered_groups, [])
             self.assertEqual(seen_local, ["tp_rank=1: local wait timeout"])
+
+    def test_tp_sharded_receive_syncs_output_alloc_failure(self) -> None:
+        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        dev_group = object()
+        cpu_group = object()
+        ctx = PluginWeightUpdateContext(
+            runners=[("target", SimpleNamespace(model=model))],
+            tp_rank=0,
+            tp_size=2,
+            state={},
+        )
+        seen_local: list[str | None] = []
+        gathered_groups: list[object] = []
+        orig_empty = torch.empty
+
+        def _oom_on_full(size, *args, **kwargs):
+            if list(size) == [1024, 512]:
+                raise RuntimeError("simulated HBM OOM on gathered output")
+            return orig_empty(size, *args, **kwargs)
+
+        def _capture_local(outputs, obj, group):
+            self.assertIs(group, cpu_group)
+            seen_local.append(obj)
+            outputs[:] = [obj, None]
+
+        with (
+            patch.object(
+                handlers,
+                "get_parallel",
+                return_value=_parallel(
+                    tp_group=SimpleNamespace(
+                        device_group=dev_group, cpu_group=cpu_group
+                    )
+                ),
+            ),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
+            patch.object(
+                tpu_sync_receiver,
+                "_new_weight_synchronizer",
+                side_effect=lambda tensors, *, parallelism, bind_ip: _FakeSynchronizer(
+                    [[t] for t in tensors], parallelism=parallelism, bind_ip=bind_ip
+                ),
+            ),
+            patch.object(
+                tpu_sync_receiver,
+                "_controller_client",
+                return_value=_FakeControllerClient(),
+            ),
+            patch.object(
+                tpu_sync_receiver, "_unit_id", side_effect=lambda j, r: f"{j}/{r}"
+            ),
+            patch.object(
+                tpu_sync_receiver, "_variable_metadata", side_effect=lambda **kw: kw
+            ),
+            patch.object(
+                tpu_sync_receiver.dist,
+                "all_gather_into_tensor",
+                side_effect=lambda *a, **kw: gathered_groups.append(kw.get("group")),
+            ),
+            patch.object(
+                tpu_sync_receiver.dist,
+                "all_gather_object",
+                side_effect=_capture_local,
+            ),
+        ):
+            handlers.init_receiver(
+                context=ctx,
+                payload={
+                    "controller_address": "127.0.0.1:50000",
+                    "job_name": "engine-0",
+                    "weight_shapes": {"a.weight": [1024, 512]},
+                    "weight_dtypes": {"a.weight": "bfloat16"},
+                    "bind_ip": "127.0.0.1",
+                    "release_staging_hbm": True,
+                },
+            )
+            with patch.object(
+                tpu_sync_receiver.torch, "empty", side_effect=_oom_on_full
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated HBM OOM"):
+                    handlers.install(context=ctx, payload={"sync_uuid": 1})
+            self.assertEqual(gathered_groups, [])
+            self.assertEqual(
+                seen_local, ["tp_rank=0: simulated HBM OOM on gathered output"]
+            )
 
     @parameterized.expand(
         [

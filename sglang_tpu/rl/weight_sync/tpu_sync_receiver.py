@@ -390,6 +390,8 @@ class TpuSyncReceiver:
         t0 = time.perf_counter()
         local_error: BaseException | None = None
         staging: list[torch.Tensor] | None = None
+        gathered_outputs: dict[int, torch.Tensor] = {}
+        gathered_inputs: dict[int, torch.Tensor] = {}
         t_wait = t0
         t_h2d = t0
         try:
@@ -412,12 +414,30 @@ class TpuSyncReceiver:
                 # until gather/load finishes.
                 self._synchronizer.unbind_weights()
                 self._staging = None
+
+            if self._tp_gathered_count:
+                # Materialize every gathered output (and contiguous input copy, if
+                # needed) before the TP agreement so a single-rank OOM skips the
+                # ICI all_gather_into_tensor instead of hanging peers.
+                for idx, spec in enumerate(self._specs):
+                    if not spec.gather_on_tp:
+                        continue
+                    gathered_outputs[idx] = torch.empty(
+                        spec.global_shape, dtype=spec.dtype, device=self._device
+                    )
+                    src = staging[idx]
+                    gathered_inputs[idx] = (
+                        src if src.is_contiguous() else src.contiguous()
+                    )
+                self._sync_device()
         except BaseException as exc:  # noqa: BLE001 — synced across TP before all-gather
+            gathered_outputs.clear()
+            gathered_inputs.clear()
             local_error = exc
 
         if self._tp_gathered_count:
-            # Agree on pre-gather success over CPU Gloo so one failed rank cannot
-            # leave peers blocked in an ICI all_gather_into_tensor.
+            # Agree on pre-gather readiness over CPU Gloo so one failed rank
+            # cannot leave peers blocked in an ICI all_gather_into_tensor.
             errors: list[str | None] = [None] * self._tp_size
             dist.all_gather_object(
                 errors,
@@ -432,6 +452,8 @@ class TpuSyncReceiver:
                 raise local_error
             peer_errors = [err for err in errors if err is not None]
             if peer_errors:
+                gathered_outputs.clear()
+                gathered_inputs.clear()
                 raise RuntimeError(
                     "Skipping TP all_gather because peer TP rank(s) failed before "
                     f"gather: {'; '.join(peer_errors)}"
@@ -442,7 +464,6 @@ class TpuSyncReceiver:
         assert staging is not None
         staging_slots: list[torch.Tensor | None] = staging
         weights: list[tuple[str, torch.Tensor]] = []
-        gathered_any = False
         for idx, spec in enumerate(self._specs):
             tensor = staging_slots[idx]
             assert tensor is not None
@@ -453,19 +474,17 @@ class TpuSyncReceiver:
                     )
                 )
             elif spec.gather_on_tp:
-                full = torch.empty(
-                    spec.global_shape, dtype=spec.dtype, device=self._device
-                )
+                full = gathered_outputs.pop(idx)
+                gather_in = gathered_inputs.pop(idx)
                 dist.all_gather_into_tensor(
-                    full, tensor.contiguous(), group=self._tp_device_group
+                    full, gather_in, group=self._tp_device_group
                 )
                 weights.append((spec.name, full))
-                gathered_any = True
             else:
                 weights.append((spec.name, tensor))
             if self._release_staging_hbm:
                 staging_slots[idx] = None
-        if gathered_any:
+        if self._tp_gathered_count:
             self._sync_device()
         t_post = time.perf_counter()
 
