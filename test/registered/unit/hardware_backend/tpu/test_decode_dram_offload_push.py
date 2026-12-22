@@ -1124,5 +1124,383 @@ class TestTailPushWire(CustomTestCase):
             )
 
 
+class TestDecodeHotPathAndMultiDecodeSafety(CustomTestCase):
+    """Unit tests for Commit 1 decode hot-path optimizations and multi-Decode
+    victim-push consistency."""
+
+    def test_victim_receiver_default_cadence_is_64(self):
+        from sglang_tpu.disaggregation.decode_dram_offload import (
+            decode_dram_victim_receiver as receiver_mod,
+        )
+
+        self.assertEqual(receiver_mod._CADENCE, 64)
+
+    def test_receiver_lockstep_all_skips_all_gather_during_stagger_and_expires(self):
+        """When any decode rank has no pending push (PP stagger), lockstep.all
+        short-circuits before common_to_all_ranks while still expiring orphaned
+        local pushes once both round and wall-clock limits pass."""
+        from sglang_tpu.disaggregation.decode_dram_offload import (
+            decode_dram_victim_receiver as receiver_mod,
+        )
+        from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
+            DramOffloadWorkerContext,
+            RankLockstep,
+        )
+
+        cache, _alloc = full_cache(kv_size=16, host_capacity=16)
+        now = [100.0]
+        push = VictimPush(
+            prefill="ns-stagger",
+            seq=1,
+            ack_endpoint="tcp://10.0.0.1:8000",
+            tokens=[1, 2, 3, 4],
+            blocks=[0, 1, 2, 3],
+            uuid=55,
+            address="10.0.0.1:7001",
+        )
+        pushes = {("ns-stagger", 1): push}
+        ch = MagicMock()
+        ch.has_draft_swa = False
+        ch.received_pushes.side_effect = lambda: dict(pushes)
+        ch.take_push.side_effect = lambda k: pushes.pop(k, None)
+        ch.precomputed_push_manifest.return_value = None
+
+        all_ready = [False]
+        gather_calls = []
+
+        class _StaggeredAllLockstep(RankLockstep):
+            def all(self, flag):
+                return bool(flag) and all_ready[0]
+
+            def common_to_all_ranks(self, keys):
+                gather_calls.append(list(keys))
+                return list(keys)
+
+        ctx = DramOffloadWorkerContext(
+            cache=cache,
+            host_pool=cache.cache_controller.host,
+            page_size=1,
+            channel=ch,
+            lockstep=_StaggeredAllLockstep(None),
+        )
+        receiver = receiver_mod.DecodeDramVictimReceiver(
+            ctx, unagreed_timeout_s=15.0, monotonic=lambda: now[0]
+        )
+
+        # Advance past _MAX_UNAGREED_ROUNDS while wall-clock elapsed < timeout.
+        for _ in range(receiver_mod._MAX_UNAGREED_ROUNDS + 2):
+            now[0] += 0.5
+            for _ in range(receiver_mod._CADENCE):
+                receiver.advance()
+        self.assertEqual(gather_calls, [])
+        self.assertEqual(receiver.stats["dropped"], 0)
+        self.assertIn(("ns-stagger", 1), pushes)
+
+        # Advance past unagreed_timeout_s: orphaned push expires without all_gather.
+        now[0] += 20.0
+        for _ in range(receiver_mod._CADENCE):
+            receiver.advance()
+        self.assertEqual(gather_calls, [])
+        self.assertEqual(receiver.stats["dropped"], 1)
+        self.assertNotIn(("ns-stagger", 1), pushes)
+
+    def test_receiver_consumes_listener_precomputed_push_manifest_without_rehashing(
+        self,
+    ):
+        """DramOffloadChannel precomputes push_manifest on the listener path for
+        both VICTIM_PUSH and VICTIM_TAIL_PUSH so DecodeDramVictimReceiver does
+        zero blake2b hashing on the scheduler main thread."""
+        import threading
+
+        from sglang_tpu.disaggregation.decode_dram_offload import (
+            decode_dram_victim_receiver as receiver_mod,
+        )
+        from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
+            DramOffloadWorkerContext,
+            RankLockstep,
+        )
+        from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
+            DramOffloadChannel,
+        )
+
+        fake_mgr = SimpleNamespace(
+            _state_lock=threading.RLock(),
+            _status_lock=threading.Lock(),
+            _prefill=None,
+            _aborted=set(),
+            request_status={},
+            local_ip="10.0.0.2",
+            rank_port=31000,
+            attn_tp_rank=0,
+            bootstrap_timeout=300.0,
+            _monotonic=lambda: 0.0,
+            _room_of=lambda _rid: None,
+            _is_room_transfer=lambda _rid, _room: False,
+            _send_multipart_locked=MagicMock(),
+        )
+        channel = DramOffloadChannel(fake_mgr)
+        cache, _alloc = full_cache(kv_size=16, host_capacity=16)
+        channel.bind_host_pools(cache.cache_controller.host)
+
+        whole = VictimPush(
+            prefill="ns-pre",
+            seq=1,
+            ack_endpoint="tcp://10.0.0.1:8000",
+            tokens=[10, 11, 12, 13],
+            blocks=[0, 1, 2, 3],
+            uuid=71,
+            address="10.0.0.1:7001",
+        )
+        tail = VictimTailPush(
+            prefill="ns-pre",
+            seq=2,
+            ack_endpoint="tcp://10.0.0.1:8000",
+            tokens=[10, 11, 12, 13, 14, 15],
+            blocks=[4, 5],
+            uuid=72,
+            address="10.0.0.1:7001",
+            first_page=4,
+        )
+        # Listener thread ingests both messages before scheduler advance().
+        channel._on_victim_push(whole.to_frames())
+        channel._on_victim_tail_push(tail.to_frames())
+        self.assertIsInstance(channel.precomputed_push_manifest(("ns-pre", 1)), tuple)
+        self.assertIsInstance(channel.precomputed_push_manifest(("ns-pre", 2)), tuple)
+
+        ctx = DramOffloadWorkerContext(
+            cache=cache,
+            host_pool=cache.cache_controller.host,
+            page_size=1,
+            channel=channel,
+            lockstep=RankLockstep(None),
+        )
+        receiver = receiver_mod.DecodeDramVictimReceiver(ctx)
+        with patch.object(
+            receiver_mod,
+            "push_manifest",
+            side_effect=AssertionError("scheduler must not compute blake2b"),
+        ):
+            for _ in range(receiver_mod._CADENCE):
+                receiver.advance()
+
+        self.assertEqual(receiver.stats["granted"], 1)
+        self.assertEqual(receiver.stats["prefix_missing"], 1)
+        self.assertIsNone(channel.precomputed_push_manifest(("ns-pre", 1)))
+        self.assertIsNone(channel.precomputed_push_manifest(("ns-pre", 2)))
+
+    def test_pp_victim_pusher_multi_decode_route_guard(self):
+        """PP0 broadcasts the chosen leaf's route room token to downstream PP
+        stages:
+        - Same Decode instance with per-rank decode ports matches across PP0/PP1
+          and proceeds to send VICTIM_PUSH.
+        - Multi-Decode peer switch where PP0 updated to Decode B (room 202)
+          while PP1 still holds Decode A (room 101) rejects in
+          _find_host_leaf_by_manifest and aborts push_prep with zero
+          registrations and zero VICTIM_PUSH messages."""
+        import queue as _queue
+        import threading
+
+        from sglang_tpu.disaggregation.decode_dram_offload.pp_lockstep import (
+            PPRankLockstep,
+        )
+        from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
+            DramOffloadWorkerContext,
+            push_manifest,
+        )
+
+        class _PipePPGroup:
+            def __init__(self, pp_size: int) -> None:
+                self._queues = [[None for _ in range(pp_size)] for _ in range(pp_size)]
+                for src in range(pp_size - 1):
+                    self._queues[src][src + 1] = _queue.Queue()
+
+            def for_rank(self, rank: int):
+                parent = self
+
+                class _View:
+                    def send_object(self, obj, dst, async_send=False, tag=0):
+                        parent._queues[rank][dst].put(obj)
+                        return [SimpleNamespace(wait=lambda: None)]
+
+                    def recv_object(self, src, tag=0):
+                        return parent._queues[src][rank].get(timeout=5.0)
+
+                return _View()
+
+        class _FakeUplink:
+            def __init__(self) -> None:
+                self._lock = threading.Lock()
+                self._peers = {}
+
+            def view(self, rank: int):
+                parent = self
+
+                class _View:
+                    def report(self, key, values):
+                        if rank > 0:
+                            with parent._lock:
+                                parent._peers.setdefault(rank, {})[key] = list(values)
+
+                    def clear_report(self, key):
+                        with parent._lock:
+                            if rank == 0:
+                                for entries in parent._peers.values():
+                                    entries.pop(key, None)
+                            else:
+                                parent._peers.get(rank, {}).pop(key, None)
+
+                    def collect_peers(self, key):
+                        with parent._lock:
+                            return [parent._peers.get(1, {}).get(key)]
+
+                return _View()
+
+        def _build_pair(peer_for_room_pp0, peer_for_room_pp1):
+            shared = _PipePPGroup(2)
+            uplink = _FakeUplink()
+            ls0 = PPRankLockstep(
+                pp_group=shared.for_rank(0),
+                pp_rank=0,
+                pp_size=2,
+                uplink=uplink.view(0),
+            )
+            ls1 = PPRankLockstep(
+                pp_group=shared.for_rank(1),
+                pp_rank=1,
+                pp_size=2,
+                uplink=uplink.view(1),
+            )
+            sent_pushes = []
+            reg_calls = []
+
+            def _make_stage(rank: int, ls: PPRankLockstep, peer_map: dict):
+                cache, allocator = full_cache(kv_size=16, host_capacity=16)
+                tokens = [10, 11, 12, 13]
+                insert_tokens(cache, allocator, tokens)
+                cache.evict(EvictParams(num_tokens=len(tokens)))
+                ch = SimpleNamespace(
+                    has_draft_swa=False,
+                    decode_peer=lambda room: peer_map.get(room),
+                    export_host_metadata=lambda pages, **kw: [b"" for _ in pages],
+                    register_host_read=lambda *a, **kw: (reg_calls.append(rank), True)[
+                        1
+                    ],
+                    send_victim_push=lambda **kw: (
+                        sent_pushes.append((rank, kw["decode"])),
+                        True,
+                    )[1],
+                    drain_host_reads=lambda: None,
+                    victim_reply=lambda seq: True,
+                    victim_prefix_missing=lambda seq: False,
+                    cancel_unposted_sources=lambda rids: None,
+                    poll_host_reads=lambda rids: True,
+                    forget_host_reads=lambda rids: None,
+                    forget_victim=lambda seq: None,
+                )
+                ctx = DramOffloadWorkerContext(
+                    cache=cache,
+                    host_pool=cache.cache_controller.host,
+                    page_size=1,
+                    channel=ch,
+                    lockstep=ls,
+                )
+                pusher = prefill_dram_victim_pusher.PrefillDramVictimPusher(ctx)
+                pusher._under_host_pressure = lambda: True
+                return pusher, ls, tokens
+
+            stages = [None, None]
+
+            def _init_rank(idx, ls, peer_map):
+                stages[idx] = _make_stage(idx, ls, peer_map)
+
+            t0 = threading.Thread(target=_init_rank, args=(0, ls0, peer_for_room_pp0))
+            t1 = threading.Thread(target=_init_rank, args=(1, ls1, peer_for_room_pp1))
+            t0.start()
+            t1.start()
+            t0.join(timeout=5.0)
+            t1.join(timeout=5.0)
+            return stages[0], stages[1], reg_calls, sent_pushes
+
+        # Case A: Same Decode instance with per-rank decode ports (31000 vs 31006).
+        (p0, ls0, tokens), (p1, ls1, _), reg_a, sent_a = _build_pair(
+            {101: ("10.0.0.10", 31000)},
+            {101: ("10.0.0.10", 31006)},
+        )
+        p0.note_decode_of(pushed_req(room=101, tokens=tokens), recalled=False)
+        p1.note_decode_of(pushed_req(room=101, tokens=tokens), recalled=False)
+        for step in range(3):
+            if step > 0:
+                p0._under_host_pressure = lambda: False
+                p1._under_host_pressure = lambda: False
+            t0 = threading.Thread(
+                target=lambda: (ls0.begin_step(), p0.advance(serving=True))
+            )
+            t1 = threading.Thread(
+                target=lambda: (ls1.begin_step(), p1.advance(serving=True))
+            )
+            t0.start()
+            t1.start()
+            t0.join(timeout=5.0)
+            t1.join(timeout=5.0)
+        self.assertEqual(
+            sorted(sent_a),
+            [(0, ("10.0.0.10", 31000)), (1, ("10.0.0.10", 31006))],
+        )
+        self.assertEqual(p0.stats["stored"], 1)
+        self.assertEqual(p1.stats["stored"], 1)
+
+        # Case B: Multi-Decode mismatch — PP0 switched to Decode B (room 202),
+        # while PP1 still routes the same leaf to Decode A (room 101).
+        (p0, ls0, tokens), (p1, ls1, _), reg_b, sent_b = _build_pair(
+            {101: ("10.0.0.10", 31000), 202: ("10.0.0.20", 31000)},
+            {101: ("10.0.0.10", 31006)},
+        )
+        p0.note_decode_of(pushed_req(room=101, tokens=tokens), recalled=False)
+        p1.note_decode_of(pushed_req(room=101, tokens=tokens), recalled=False)
+        # Session switches to Decode B on PP0 only (e.g., PP1 missed/dropped room 202).
+        p0.note_decode_of(pushed_req(room=202, tokens=tokens), recalled=False)
+
+        # Direct _find_host_leaf_by_manifest check rejects mismatched route token.
+        fp = push_manifest(tokens, None, None)
+        self.assertIsNone(
+            p1._find_host_leaf_by_manifest(
+                fp,
+                len(tokens),
+                len(tokens),
+                0,
+                prefill_dram_victim_pusher._route_room_token(202),
+            )
+        )
+        self.assertIsNotNone(
+            p1._find_host_leaf_by_manifest(
+                fp,
+                len(tokens),
+                len(tokens),
+                0,
+                prefill_dram_victim_pusher._route_room_token(101),
+            )
+        )
+
+        # Full PP push_prep aborts before any registration or VICTIM_PUSH send.
+        for step in range(3):
+            if step > 0:
+                p0._under_host_pressure = lambda: False
+                p1._under_host_pressure = lambda: False
+            t0 = threading.Thread(
+                target=lambda: (ls0.begin_step(), p0.advance(serving=True))
+            )
+            t1 = threading.Thread(
+                target=lambda: (ls1.begin_step(), p1.advance(serving=True))
+            )
+            t0.start()
+            t1.start()
+            t0.join(timeout=5.0)
+            t1.join(timeout=5.0)
+        self.assertEqual(reg_b, [])
+        self.assertEqual(sent_b, [])
+        self.assertEqual(p0.stats["declined"], 1)
+        self.assertEqual(p1.stats["declined"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

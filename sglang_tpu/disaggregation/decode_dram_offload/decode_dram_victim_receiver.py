@@ -45,11 +45,14 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
 
 logger = logging.getLogger(__name__)
 
-# Arbitrary: decode iterations between agreement rounds. An unagreed push is
-# dropped only once it has waited past both ``_MAX_UNAGREED_ROUNDS`` rounds and
-# ``_MAX_UNAGREED_S`` seconds: a PP prefill delivers its stages staggered across
-# pipeline wave latencies (0.5-5s), which outlasts 8 idle decode rounds (~0.1s).
-_CADENCE = 16
+# Decode iterations between victim-landing agreement rounds. At ~10-20ms per
+# decode step, 64 steps is ~0.6-1.3s — well within the 60s push ACK timeout and
+# 15s unagreed timeout, while cutting steady-state Gloo all-reduce frequency 4x.
+# An unagreed push is dropped only once it has waited past both
+# ``_MAX_UNAGREED_ROUNDS`` rounds and ``_MAX_UNAGREED_S`` seconds: a PP prefill
+# delivers its stages staggered across pipeline wave latencies (0.5-5s), which
+# outlasts 8 idle decode rounds (~0.1s).
+_CADENCE = 64
 _MAX_UNAGREED_ROUNDS = 8
 _MAX_UNAGREED_S = 15.0
 
@@ -141,30 +144,46 @@ class DecodeDramVictimReceiver:
             for key, push in self._channel.received_pushes().items()
             if key not in self._landings
         }
-        # Avoid an expensive all_gather_object every _CADENCE decode iterations
-        # when no rank has received any victim push; use a single int64 MAX
-        # activity vote first.
-        if not self._lockstep.max(int(bool(received))):
-            return
         now = self._monotonic()
-        manifests: Dict[Tuple[Any, ...], Tuple[str, int]] = {}
-        for key, push in received.items():
+        # Prune local tracking for any key already removed outside this round.
+        for key in list(self._first_seen):
+            if key not in received:
+                self._first_seen.pop(key, None)
+                self._manifests.pop(key, None)
+        for key in received:
             if key not in self._first_seen:
                 self._first_seen[key] = (self._rounds, now)
                 self.stats["received"] += 1
+        # A victim push can reach consensus only when every decode rank holds
+        # at least one pending push. Voting with an int64 MIN gate
+        # (``lockstep.all``) instead of MAX avoids an expensive
+        # ``dist.all_gather_object`` across PP arrival skew, while still
+        # expiring orphaned local pushes past their deadline.
+        if not self._lockstep.all(bool(received)):
+            self._expire_unagreed_pushes(now)
+            return
+        precomputed_fn = getattr(self._channel, "precomputed_push_manifest", None)
+        manifests: Dict[Tuple[Any, ...], Tuple[str, int]] = {}
+        for key, push in received.items():
             manifest = self._manifests.get(key)
             if manifest is None:
-                manifest = (
-                    *key,
-                    *push_manifest(
-                        push.tokens,
-                        push.extra_key,
-                        push.cache_salt,
-                        len(push.blocks),
-                        len(push.swa_blocks),
-                        push.first_page,
-                    ),
-                )
+                if callable(precomputed_fn):
+                    candidate = precomputed_fn(key)
+                    # Guard against unittest MagicMock channels returning mocks.
+                    if isinstance(candidate, tuple):
+                        manifest = candidate
+                if manifest is None:
+                    manifest = (
+                        *key,
+                        *push_manifest(
+                            push.tokens,
+                            push.extra_key,
+                            push.cache_salt,
+                            len(push.blocks),
+                            len(push.swa_blocks),
+                            push.first_page,
+                        ),
+                    )
                 self._manifests[key] = manifest
             manifests[manifest] = key
         for manifest in self._lockstep.common_to_all_ranks(list(manifests)):
@@ -182,6 +201,9 @@ class DecodeDramVictimReceiver:
                 self._ack_prefill(
                     push, stored=False, prefix_missing=outcome == "prefix_missing"
                 )
+        self._expire_unagreed_pushes(now)
+
+    def _expire_unagreed_pushes(self, now: float) -> None:
         for key, (first_round, first_at) in list(self._first_seen.items()):
             if (
                 self._rounds - first_round > _MAX_UNAGREED_ROUNDS
