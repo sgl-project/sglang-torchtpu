@@ -52,9 +52,13 @@ from sglang_tpu.tpu_dma_hybrid_cache_controller import (
 # Cap per-tick lookahead fan-out to one microbatch of warm requests so we merge
 # multi-request warm batches without over-evicting live HBM prefixes.
 _MAX_LOOKAHEAD_REQS = 8
+# Scan past cold or already-resident requests ahead of warm turns (for example
+# under shortest-prefill-first before the next admission re-sorts the queue).
+_MAX_LOOKAHEAD_SCAN_REQS = 32
 # Cap bootstrap-queue lookahead fan-out more conservatively because those
 # requests have not finished Decode handshake yet.
 _MAX_BOOTSTRAP_LOOKAHEAD_REQS = 4
+_MAX_BOOTSTRAP_SCAN_REQS = 16
 
 
 def _lookahead_context(
@@ -199,6 +203,7 @@ def _maybe_start_lookahead_load_back(
     max_reqs = (
         min(pp_max_bs, _MAX_LOOKAHEAD_REQS) if pp_max_bs > 0 else _MAX_LOOKAHEAD_REQS
     )
+    max_scan_reqs = max(max_reqs, _MAX_LOOKAHEAD_SCAN_REQS)
 
     full_remaining, swa_remaining, swa_pages_per_id = _available_deterministic_headroom(
         scheduler, tree_cache
@@ -211,14 +216,19 @@ def _maybe_start_lookahead_load_back(
 
     loaded_any = False
     scanned_reqs = 0
+    loaded_reqs = 0
     bootstrap_scanned = 0
+    bootstrap_loaded = 0
     new_tokens_accum = 0
     seen_nodes: set[object] = set()
 
     for req, is_bootstrap in _iter_lookahead_candidates(scheduler):
-        if scanned_reqs >= max_reqs:
+        if loaded_reqs >= max_reqs or scanned_reqs >= max_scan_reqs:
             break
-        if is_bootstrap and bootstrap_scanned >= _MAX_BOOTSTRAP_LOOKAHEAD_REQS:
+        if is_bootstrap and (
+            bootstrap_loaded >= _MAX_BOOTSTRAP_LOOKAHEAD_REQS
+            or bootstrap_scanned >= _MAX_BOOTSTRAP_SCAN_REQS
+        ):
             break
         if chunk_size > 0 and new_tokens_accum >= chunk_size:
             break
@@ -251,12 +261,14 @@ def _maybe_start_lookahead_load_back(
         host_hit_tokens = int(getattr(match, "host_hit_length", 0) or 0)
         window_hits = getattr(match, "window_host_hit_lengths", None) or {}
         swa_host_hit_tokens = sum(int(v) for v in window_hits.values())
-        est_new_tokens = max(0, len(token_ids) - device_hit_tokens - host_hit_tokens)
-        new_tokens_accum += est_new_tokens
 
+        # Cold or already-HBM-resident prompts need no H2D lookahead; do not
+        # charge them against the warm-microbatch token budget so warm turns
+        # behind a cold prompt still overlap their host->device transfer.
         if host_hit_tokens <= 0 and swa_host_hit_tokens <= 0:
             continue
 
+        est_new_tokens = max(0, len(token_ids) - device_hit_tokens - host_hit_tokens)
         best_node = getattr(match, "best_match_node", None)
         node_key = getattr(best_node, "id", best_node)
         if (
@@ -299,6 +311,10 @@ def _maybe_start_lookahead_load_back(
             break
         seen_nodes.add(node_key)
         loaded_any = True
+        loaded_reqs += 1
+        if is_bootstrap:
+            bootstrap_loaded += 1
+        new_tokens_accum += est_new_tokens
 
         if eff_swa is None and swa_pages_per_id > 0:
             consumed = host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id

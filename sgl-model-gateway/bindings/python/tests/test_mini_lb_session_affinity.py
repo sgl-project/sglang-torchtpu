@@ -702,3 +702,41 @@ def test_rejected_selection_does_not_increment_pending():
         _select(policy, "s-reject", prefill_urls=(P1,), decode_urls=(D1,))
     assert policy.loads.get_effective(P1, "num_waiting_reqs") == 0
     assert policy.loads.get_effective(D1, "num_running_reqs") == 1
+
+
+@pytest.mark.unit
+def test_decode_keep_pin_on_spill_preserves_home_decode_for_dram_offload(monkeypatch):
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_SESSION_AFFINITY", "1")
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_SPILL_MIN_LOAD", "20")
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_SPILL_MULTIPLIER", "2.0")
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_KEEP_PIN_ON_SPILL", "1")
+    prefill_pool, decode_pool = build_pools_from_env()
+    assert decode_pool.keep_pin_on_spill is True
+
+    policy = SessionAffinityPolicy(
+        prefill_pool=prefill_pool,
+        decode_pool=decode_pool,
+        rng=random.Random(0),
+    )
+    # Initial turn pins sess-1 to D2.
+    _set_load(policy, D1, num_running_reqs=12, num_waiting_reqs=0)
+    _set_load(policy, D2, num_running_reqs=2, num_waiting_reqs=0)
+    _, decode = _select(policy, "sess-1", prefill_urls=(P1,), decode_urls=(D1, D2))
+    assert (decode.engine, decode.policy) == (D2, POLICY_NO_AFFINITY)
+
+    # Transient overload spills this one turn to D1, without overwriting D2 pin.
+    _set_load(policy, D1, num_running_reqs=4, num_waiting_reqs=0)
+    _set_load(policy, D2, num_running_reqs=12, num_waiting_reqs=12)
+    _, decode = _select(policy, "sess-1", prefill_urls=(P1,), decode_urls=(D1, D2))
+    assert (decode.engine, decode.policy) == (D1, POLICY_OVERLOADED)
+
+    # Once D2 cools down, the next turn returns to home D2 instead of staying on D1.
+    _set_load(policy, D1, num_running_reqs=4, num_waiting_reqs=0)
+    _set_load(policy, D2, num_running_reqs=10, num_waiting_reqs=0)
+    _, decode = _select(policy, "sess-1", prefill_urls=(P1,), decode_urls=(D1, D2))
+    assert (decode.engine, decode.policy) == (D2, POLICY_STICKY)
+
+    # Unreachable home decode still re-pins to the healthy peer.
+    policy.loads.mark_unreachable(D2)
+    _, decode = _select(policy, "sess-1", prefill_urls=(P1,), decode_urls=(D1, D2))
+    assert (decode.engine, decode.policy) == (D1, POLICY_NO_AFFINITY)

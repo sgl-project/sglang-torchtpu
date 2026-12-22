@@ -686,6 +686,43 @@ class TestHiCacheLookaheadLoadBack(CustomTestCase):
         self.assertEqual(len(ordering_idx), 1)
         self.assertLess(lookahead_idx[0], ordering_idx[0])
 
+    def test_cold_prompts_ahead_of_warm_turns_do_not_block_lookahead(self):
+        ev = _TrackedEvent("warm_behind_cold", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(
+            ctrl, full_available=4096, full_evictable=0, events_to_emit=[ev]
+        )
+        # 10 cold prompts (exceeding both chunk_size=100 and _MAX_LOOKAHEAD_REQS=8)
+        # followed by two warm turns sitting in host DRAM.
+        cold_reqs = [
+            _make_req(f"cold_{i}", list(range(10000 + i * 500, 10000 + i * 500 + 300)))
+            for i in range(10)
+        ]
+        warm1 = _make_req("warm_1", list(range(100, 340)))
+        warm2 = _make_req("warm_2", list(range(500, 740)))
+        tree.host_nodes[tuple(warm1.origin_input_ids)] = (801, 200)
+        tree.host_nodes[tuple(warm2.origin_input_ids)] = (802, 200)
+
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[*cold_reqs, warm1, warm2],
+            chunked_prefill_size=100,
+            pp_max_micro_batch_size=16,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+        )
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+
+        self.assertEqual([c[0] for c in tree.load_back_calls], [801, 802])
+        self.assertEqual(ctrl.layer_done_counter.latest_seq, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

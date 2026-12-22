@@ -42,6 +42,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     alloc_host_pages_agreed,
     push_manifest,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,16 @@ logger = logging.getLogger(__name__)
 _CADENCE = 64
 _MAX_UNAGREED_ROUNDS = 8
 _MAX_UNAGREED_S = 15.0
+
+
+def _landing_cadence() -> int:
+    raw = tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_DECODE_LANDING_CADENCE.get()
+    return _CADENCE if raw is None else max(1, raw)
+
+
+def _max_inflight() -> int:
+    raw = tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_MAX_INFLIGHT.get()
+    return MAX_INFLIGHT if raw is None else max(1, raw)
 
 
 class _DramLanding(msgspec.Struct):
@@ -129,9 +140,9 @@ class DecodeDramVictimReceiver:
         self._channel.clear_host_metadata()
 
     def advance(self) -> None:
-        """Every decode iteration, every rank; acts once per ``_CADENCE``."""
+        """Every decode iteration, every rank; acts once per landing cadence."""
         self._iterations += 1
-        if self._iterations % _CADENCE:
+        if self._iterations % _landing_cadence():
             return
         self._rounds += 1
         self._admit_agreed_pushes()
@@ -193,7 +204,7 @@ class DecodeDramVictimReceiver:
             self._manifests.pop(key, None)
             outcome = (
                 "no_room"
-                if len(self._landings) >= MAX_INFLIGHT
+                if len(self._landings) >= _max_inflight()
                 else self._reserve_host_pages_and_read(key, push)
             )
             if outcome != "granted":

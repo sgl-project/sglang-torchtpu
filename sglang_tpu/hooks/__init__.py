@@ -137,6 +137,9 @@ from sglang_tpu.hooks.routed_experts_capture import (
 )
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
+from sglang_tpu.hooks.session_defer_chunk_checkpoint import (
+    hook_specs as session_defer_chunk_checkpoint_hooks,
+)
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred, sampler_sync_undeferred
 from sglang_tpu.hooks.spec_worker import consult_in_tree_platform_worker
 from sglang_tpu.hooks.step_span_request_ids import append_request_ids_to_step_span
@@ -601,6 +604,7 @@ HOOKS.extend(fp8_reload_hooks())
 HOOKS.extend(raiden_batch_drain_hooks())
 HOOKS.extend(raiden_trace_request_ids_hooks())
 HOOKS.extend(pp_buffered_pacing_hooks())
+HOOKS.extend(session_defer_chunk_checkpoint_hooks())
 
 if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
     # Imported only with the mode on: the package registers its Pallas kernels at import.

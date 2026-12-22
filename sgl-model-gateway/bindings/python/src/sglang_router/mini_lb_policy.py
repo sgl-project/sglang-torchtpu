@@ -69,6 +69,10 @@ class PoolConfig(NamedTuple):
     guardrails: Tuple[Tuple[str, float], ...]
     # Pins routing keys to engines when set. None places every request by load.
     spillover_gate: Optional[SpilloverGate]
+    # When True, a transient POLICY_OVERLOADED spill serves that single turn on
+    # the less-loaded peer without overwriting the session's home pin (needed
+    # when Decode DRAM offload pins a session's cold prefix to one Decode).
+    keep_pin_on_spill: bool = False
 
 
 # Prefill pins spill at >=6 waiting requests and >3x the least loaded reference.
@@ -113,10 +117,12 @@ def build_pools_from_env() -> Tuple[PoolConfig, PoolConfig]:
             "SGLANG_MINI_LB_DECODE_LOAD_METRIC", METRIC_TOTAL_REQS
         )
         max_waiting = float(os.environ.get("SGLANG_MINI_LB_DECODE_MAX_WAITING", "128"))
+        keep_pin_on_spill = _env_flag("SGLANG_MINI_LB_DECODE_KEEP_PIN_ON_SPILL", False)
         decode = decode._replace(
             load_metric=load_metric,
             guardrails=(("num_waiting_reqs", max_waiting),),
             spillover_gate=SpilloverGate(multiplier=multiplier, min_load=min_load),
+            keep_pin_on_spill=keep_pin_on_spill,
         )
     if _env_flag("SGLANG_MINI_LB_DISABLE_GUARDRAILS", False):
         prefill = prefill._replace(guardrails=())
@@ -405,9 +411,15 @@ class SessionAffinityPolicy:
             routing_key=routing_key,
         )
         if routing_key is not None:
-            if self._prefill_pool.spillover_gate is not None:
+            if self._prefill_pool.spillover_gate is not None and not (
+                self._prefill_pool.keep_pin_on_spill
+                and prefill.policy == POLICY_OVERLOADED
+            ):
                 self._sessions.pin(routing_key, prefill.engine)
-            if self._decode_pool.spillover_gate is not None:
+            if self._decode_pool.spillover_gate is not None and not (
+                self._decode_pool.keep_pin_on_spill
+                and decode.policy == POLICY_OVERLOADED
+            ):
                 self._decode_sessions.pin(routing_key, decode.engine)
         self.loads.record_dispatch(prefill.engine)
         self.loads.record_dispatch(decode.engine)

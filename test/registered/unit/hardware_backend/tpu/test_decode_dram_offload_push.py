@@ -1501,6 +1501,43 @@ class TestDecodeHotPathAndMultiDecodeSafety(CustomTestCase):
         self.assertEqual(p0.stats["declined"], 1)
         self.assertEqual(p1.stats["declined"], 1)
 
+    def test_offload_watermark_and_cadence_env_overrides(self):
+        from sglang_tpu.disaggregation.decode_dram_offload import (
+            decode_dram_victim_receiver as receiver_mod,
+        )
+        from sglang_tpu.envs import envs as tpu_envs
+
+        self.assertEqual(
+            prefill_dram_victim_pusher._push_full_free_tokens(),
+            prefill_dram_victim_pusher._PUSH_FULL_FREE_TOKENS,
+        )
+        self.assertEqual(
+            prefill_dram_victim_pusher._push_swa_free_windows(),
+            prefill_dram_victim_pusher._PUSH_SWA_FREE_WINDOWS,
+        )
+        self.assertEqual(
+            prefill_dram_victim_pusher._max_inflight(),
+            prefill_dram_victim_pusher.MAX_INFLIGHT,
+        )
+        self.assertEqual(receiver_mod._landing_cadence(), receiver_mod._CADENCE)
+        self.assertEqual(
+            receiver_mod._max_inflight(), prefill_dram_victim_pusher.MAX_INFLIGHT
+        )
+
+        with (
+            tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS.override(1_048_576),
+            tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_PUSH_SWA_FREE_WINDOWS.override(32),
+            tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_MAX_INFLIGHT.override(8),
+            tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_DECODE_LANDING_CADENCE.override(16),
+        ):
+            self.assertEqual(
+                prefill_dram_victim_pusher._push_full_free_tokens(), 1_048_576
+            )
+            self.assertEqual(prefill_dram_victim_pusher._push_swa_free_windows(), 32)
+            self.assertEqual(prefill_dram_victim_pusher._max_inflight(), 8)
+            self.assertEqual(receiver_mod._landing_cadence(), 16)
+            self.assertEqual(receiver_mod._max_inflight(), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

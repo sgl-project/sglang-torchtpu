@@ -45,6 +45,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     DramOffloadWorkerContext,
     push_manifest,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +56,23 @@ _PUSH_FULL_FREE_TOKENS = 65536
 # Arbitrary: on a hybrid model, also once the SWA host pool could take only
 # this many more windows.
 _PUSH_SWA_FREE_WINDOWS = 4
+
+
+def _max_inflight() -> int:
+    raw = tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_MAX_INFLIGHT.get()
+    return MAX_INFLIGHT if raw is None else max(1, raw)
+
+
+def _push_full_free_tokens() -> int:
+    raw = tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS.get()
+    return _PUSH_FULL_FREE_TOKENS if raw is None else max(0, raw)
+
+
+def _push_swa_free_windows() -> int:
+    raw = tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_PUSH_SWA_FREE_WINDOWS.get()
+    return _PUSH_SWA_FREE_WINDOWS if raw is None else max(0, raw)
+
+
 # Arbitrary, well past one RAM-to-RAM push of a session and the decode's
 # agreement rounds.
 _ACK_TIMEOUT_S = 60.0
@@ -242,10 +260,10 @@ class PrefillDramVictimPusher:
 
     def _under_host_pressure(self) -> bool:
         host_free = self._cache.cache_controller.mem_pool_host.available_size()
-        return host_free < _PUSH_FULL_FREE_TOKENS or (
+        return host_free < _push_full_free_tokens() or (
             self._swa_host_pool is not None
             and self._swa_host_pool.available_size()
-            < _PUSH_SWA_FREE_WINDOWS * self._window_tokens
+            < _push_swa_free_windows() * self._window_tokens
         )
 
     def has_pushes_in_flight(self) -> bool:
@@ -419,7 +437,7 @@ class PrefillDramVictimPusher:
         picked = (
             self._pick_coldest_host_leaf()
             if serving
-            and len(self._pushes) < MAX_INFLIGHT
+            and len(self._pushes) < _max_inflight()
             and self._under_host_pressure()
             else None
         )
