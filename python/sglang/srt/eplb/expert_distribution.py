@@ -1024,7 +1024,7 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
 
         if self._first_dump:
             self._first_dump = False
-            torch.get_device_module().empty_cache()
+            torch.accelerator.empty_cache()
 
         torch.distributed.all_reduce(
             logical_count_of_buffered_step,

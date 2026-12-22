@@ -627,9 +627,10 @@ def test_worker_releases_the_probe_pool_before_the_next_request(monkeypatch):
     import sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a as ipc_a2a_module
 
     calls = []
-    fake_device = SimpleNamespace(empty_cache=lambda: calls.append("empty_cache"))
     monkeypatch.setattr(
-        gpu_worker_module.torch, "get_device_module", lambda: fake_device
+        gpu_worker_module.torch.accelerator,
+        "empty_cache",
+        lambda: calls.append("empty_cache"),
     )
     monkeypatch.setattr(type(current_platform), "is_cpu", lambda self: False)
     monkeypatch.setattr(type(current_platform), "is_mps", lambda self: False)
@@ -654,9 +655,10 @@ def test_worker_releases_the_probe_pool_before_the_next_request(monkeypatch):
 
 def test_worker_keeps_the_pool_when_no_probe_ran(monkeypatch):
     calls = []
-    fake_device = SimpleNamespace(empty_cache=lambda: calls.append("empty_cache"))
     monkeypatch.setattr(
-        gpu_worker_module.torch, "get_device_module", lambda: fake_device
+        gpu_worker_module.torch.accelerator,
+        "empty_cache",
+        lambda: calls.append("empty_cache"),
     )
     worker = GPUWorker.__new__(GPUWorker)
     worker._release_warmup_pool_before_serving = False

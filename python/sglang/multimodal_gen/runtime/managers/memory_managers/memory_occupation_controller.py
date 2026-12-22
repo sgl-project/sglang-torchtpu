@@ -121,7 +121,7 @@ class MemoryOccupationController:
         device = torch.get_device_module()
         device.synchronize()
         gc.collect()
-        device.empty_cache()
+        torch.accelerator.empty_cache()
 
     def _move_modules(self, names: list[str], device: str) -> None:
         """

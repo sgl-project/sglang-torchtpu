@@ -112,9 +112,7 @@ def _is_out_of_memory_error(error: BaseException) -> bool:
 
 
 def _empty_device_cache() -> None:
-    empty_cache = getattr(torch.get_device_module(), "empty_cache", None)
-    if empty_cache is not None:
-        empty_cache()
+    torch.accelerator.empty_cache()
 
 
 def is_fsdp_managed_module(module: nn.Module) -> bool:
