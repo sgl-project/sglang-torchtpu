@@ -994,6 +994,11 @@ class TpuEnvs:
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
 
+    # Diagnostic: log a warning whenever a disaggregated decode scheduler phase
+    # or offload/Raiden/copy sub-phase exceeds this wall-clock duration in ms.
+    # 0 (default) disables registration of the timing hooks (zero overhead).
+    SGLANG_TPU_DECODE_STALL_LOG_MS = EnvInt(0)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(

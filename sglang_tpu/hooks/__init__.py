@@ -651,6 +651,14 @@ def register() -> None:
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 
-    for target, hook, hook_type in HOOKS:
+    hooks = list(HOOKS)
+    if envs.SGLANG_TPU_DECODE_STALL_LOG_MS.get() > 0:
+        from sglang_tpu.hooks.decode_stall_profiler import (
+            hook_specs as decode_stall_profiler_hooks,
+        )
+
+        hooks.extend(decode_stall_profiler_hooks())
+
+    for target, hook, hook_type in hooks:
         HookRegistry.register(target, hook, hook_type)
-    logger.info("sglang_tpu: registered %d hook(s).", len(HOOKS))
+    logger.info("sglang_tpu: registered %d hook(s).", len(hooks))

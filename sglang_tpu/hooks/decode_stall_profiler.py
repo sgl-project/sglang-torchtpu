@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Opt-in wall-clock stall profiler for disaggregated Decode scheduler phases.
+
+Why: Multi-second Decode freezes on TPU (e.g. 2-9s pauses between Decode batch
+     logs while running requests > 0) occur across silent scheduler phases
+     (DRAM offload victim landings, Raiden engine drains, prebuilt admission,
+     radix checkpointing, or TPU result copy synchronization). Without
+     phase-level timing, logs cannot separate host control-plane stalls from
+     device stream waits.
+How: When ``SGLANG_TPU_DECODE_STALL_LOG_MS > 0``, registers ``HookType.AROUND``
+     timers on top-level disaggregated Decode scheduler loop phases and key
+     offload/Raiden/admission/copy sub-phases, logging a WARNING line whenever
+     a call exceeds the configured millisecond threshold. Zero hooks are
+     registered when unset or <= 0.
+Upstream PR or issue: none (TPU diagnostic hook).
+Remove when: core scheduler stage metrics expose sub-phase stall logging on
+             disaggregated decode queues and plugin offload paths.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from typing import Any, Callable
+
+from sglang.srt.plugins.hook_registry import HookType
+from sglang_tpu.envs import envs
+
+logger = logging.getLogger(__name__)
+
+# (phase_label, fully-qualified hook target) covering top-level disaggregated
+# Decode loop stages and the silent plugin/core sub-phases suspected of stalls.
+STALL_TARGETS: tuple[tuple[str, str], ...] = (
+    # Top-level Decode scheduler loop stages
+    ("ingest_requests", "sglang.srt.managers.scheduler.Scheduler.ingest_requests"),
+    (
+        "process_decode_queue",
+        "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.process_decode_queue",
+    ),
+    (
+        "get_next_disagg_decode_batch",
+        "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.get_next_disagg_decode_batch_to_run",
+    ),
+    ("run_batch", "sglang.srt.managers.scheduler.Scheduler.run_batch"),
+    (
+        "process_batch_result",
+        "sglang.srt.managers.scheduler.Scheduler.process_batch_result",
+    ),
+    # Disaggregated Decode queue & prebuilt admission sub-phases
+    (
+        "move_preallocated",
+        "sglang.srt.disaggregation.decode.DecodePreallocQueue.move_preallocated",
+    ),
+    (
+        "move_transferred",
+        "sglang.srt.disaggregation.decode.DecodeTransferQueue.move_transferred_with_outcomes",
+    ),
+    (
+        "resolve_deferred_releases",
+        "sglang.srt.disaggregation.decode.DecodeTransferQueue.resolve_deferred_releases",
+    ),
+    (
+        "process_prebuilt",
+        "sglang.srt.disaggregation.decode_schedule_batch_mixin.ScheduleBatchDisaggregationDecodeMixin.process_prebuilt",
+    ),
+    (
+        "radix_checkpoint",
+        "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache.checkpoint",
+    ),
+    # TPU plugin sub-phases: DFlash2 seeding, DRAM offload, Raiden, result copy
+    (
+        "seed_dflash2_mk",
+        "sglang_tpu.experimental.speculative.block_spec_worker.TpuBlockSpecWorker.seed_dflash2_megakernel_from_pd",
+    ),
+    (
+        "victim_admit",
+        "sglang_tpu.disaggregation.decode_dram_offload.decode_dram_victim_receiver.DecodeDramVictimReceiver._admit_agreed_pushes",
+    ),
+    (
+        "victim_finish",
+        "sglang_tpu.disaggregation.decode_dram_offload.decode_dram_victim_receiver.DecodeDramVictimReceiver.finish_agreed_landings",
+    ),
+    (
+        "offer_host_prefix",
+        "sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer.DecodeDramPrefixOfferer.offer_host_prefix",
+    ),
+    (
+        "raiden_host_start_read",
+        "sglang_tpu.raiden_transfer.RaidenKVTransfer.start_read",
+    ),
+    (
+        "raiden_host_poll_transfer",
+        "sglang_tpu.raiden_transfer.RaidenKVTransfer.poll_transfer",
+    ),
+    (
+        "raiden_drain_engine",
+        "sglang_tpu.disaggregation.raiden.conn.RaidenKVManager._drain_engine",
+    ),
+    (
+        "raiden_pipeline_poll",
+        "sglang_tpu.disaggregation.raiden.pool_transfer.RaidenPoolTransfer.poll",
+    ),
+    (
+        "copy_done_sync",
+        "sglang_tpu.result_copy_worker.TpuAsyncCopyEvent.synchronize",
+    ),
+)
+
+
+def make_stall_timer(
+    phase: str,
+    threshold_ms: float,
+    *,
+    clock: Callable[[], float] = time.perf_counter,
+) -> Callable[..., Any]:
+    """Build a HookType.AROUND wrapper that logs calls exceeding ``threshold_ms``."""
+    threshold_s = float(threshold_ms) / 1000.0
+
+    def _timed(original_fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        t0 = clock()
+        try:
+            return original_fn(*args, **kwargs)
+        finally:
+            dt = clock() - t0
+            if dt >= threshold_s:
+                logger.warning(
+                    "[decode-stall] phase=%s elapsed_ms=%.1f thread=%s",
+                    phase,
+                    dt * 1000.0,
+                    threading.current_thread().name,
+                )
+
+    _timed.__name__ = f"stall_timer_{phase}"
+    return _timed
+
+
+def hook_specs(
+    threshold_ms: int | None = None,
+) -> list[tuple[str, Any, HookType]]:
+    """Return AROUND timer specs when stall logging is enabled (> 0 ms)."""
+    ms = (
+        envs.SGLANG_TPU_DECODE_STALL_LOG_MS.get()
+        if threshold_ms is None
+        else int(threshold_ms)
+    )
+    if ms <= 0:
+        return []
+    return [
+        (target, make_stall_timer(phase, ms), HookType.AROUND)
+        for phase, target in STALL_TARGETS
+    ]
