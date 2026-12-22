@@ -523,7 +523,12 @@ class MiniLoadBalancer:
         self.add_worker(worker_url, new_role, bootstrap_port)
 
     async def generate(
-        self, modified_request, prefill_server, decode_server, endpoint
+        self,
+        modified_request,
+        prefill_server,
+        decode_server,
+        endpoint,
+        headers=None,
     ) -> ORJSONResponse:
         assert endpoint[0] != "/", f"Endpoint should not start with '/': {endpoint}"
 
@@ -537,6 +542,7 @@ class MiniLoadBalancer:
             prefill_req = modified_request
             decode_req = modified_request
 
+        post_kwargs = {"headers": headers} if headers else {}
         async with aiohttp.ClientSession(timeout=self._client_timeout()) as session:
             tasks = [
                 self._engine_request(
@@ -544,12 +550,14 @@ class MiniLoadBalancer:
                     session.post,
                     f"{prefill_server}/{endpoint}",
                     json=prefill_req,
+                    **post_kwargs,
                 ),
                 self._engine_request(
                     decode_server,
                     session.post,
                     f"{decode_server}/{endpoint}",
                     json=decode_req,
+                    **post_kwargs,
                 ),
             ]
 
@@ -595,7 +603,12 @@ class MiniLoadBalancer:
             )
 
     async def generate_stream(
-        self, modified_request, prefill_server, decode_server, endpoint="generate"
+        self,
+        modified_request,
+        prefill_server,
+        decode_server,
+        endpoint="generate",
+        headers=None,
     ):
 
         if self.test_external_dp_routing:
@@ -693,6 +706,7 @@ class MiniLoadBalancer:
         # accepted request, whose stream_results() closes them when the
         # stream ends; every other exit closes them here.
         streaming = False
+        post_kwargs = {"headers": headers} if headers else {}
         try:
             # Both servers answer the headers before any token is produced, so
             # a request either server rejects is known here, before the
@@ -703,12 +717,14 @@ class MiniLoadBalancer:
                     session.post,
                     f"{prefill_server}/{endpoint}",
                     json=modified_request,
+                    **post_kwargs,
                 ),
                 self._engine_request(
                     decode_server,
                     session.post,
                     f"{decode_server}/{endpoint}",
                     json=modified_request,
+                    **post_kwargs,
                 ),
             )
             responses.extend((prefill_response, decode_response))
@@ -969,15 +985,36 @@ async def get_model_info():
     return await _get_model_info_impl()
 
 
+def _build_forward_headers(
+    x_routing_key: Optional[str], x_correlation_id: Optional[str]
+) -> Optional[Dict[str, str]]:
+    headers: Dict[str, str] = {}
+    if x_correlation_id is not None:
+        headers["X-Correlation-ID"] = x_correlation_id
+    if x_routing_key is not None:
+        headers["X-Routing-Key"] = x_routing_key
+    return headers or None
+
+
 @app.post("/generate")
 async def handle_generate_request(
-    request_data: dict, x_routing_key: Optional[str] = Header(default=None)
+    request_data: dict,
+    x_routing_key: Optional[str] = Header(default=None),
+    x_correlation_id: Optional[str] = Header(default=None),
 ):
-    return await _forward_to_backend(request_data, "generate", x_routing_key)
+    return await _forward_to_backend(
+        request_data,
+        "generate",
+        x_routing_key or x_correlation_id,
+        headers=_build_forward_headers(x_routing_key, x_correlation_id),
+    )
 
 
 async def _forward_to_backend(
-    request_data: dict, endpoint_name: str, routing_key: Optional[str]
+    request_data: dict,
+    endpoint_name: str,
+    routing_key: Optional[str],
+    headers: Optional[Dict[str, str]] = None,
 ):
     batch_size = _get_request_batch_size(request_data)
     bootstrap_rooms = [
@@ -1016,6 +1053,14 @@ async def _forward_to_backend(
     )
     forward = lb.generate_stream if request_data.get("stream", False) else lb.generate
     try:
+        if headers:
+            return await forward(
+                modified_request,
+                prefill_server,
+                decode_server,
+                endpoint=endpoint_name,
+                headers=headers,
+            )
         return await forward(
             modified_request, prefill_server, decode_server, endpoint=endpoint_name
         )
@@ -1029,16 +1074,30 @@ async def _forward_to_backend(
 
 @app.post("/v1/chat/completions")
 async def handle_chat_completion_request(
-    request_data: dict, x_routing_key: Optional[str] = Header(default=None)
+    request_data: dict,
+    x_routing_key: Optional[str] = Header(default=None),
+    x_correlation_id: Optional[str] = Header(default=None),
 ):
-    return await _forward_to_backend(request_data, "v1/chat/completions", x_routing_key)
+    return await _forward_to_backend(
+        request_data,
+        "v1/chat/completions",
+        x_routing_key or x_correlation_id,
+        headers=_build_forward_headers(x_routing_key, x_correlation_id),
+    )
 
 
 @app.post("/v1/completions")
 async def handle_completion_request(
-    request_data: dict, x_routing_key: Optional[str] = Header(default=None)
+    request_data: dict,
+    x_routing_key: Optional[str] = Header(default=None),
+    x_correlation_id: Optional[str] = Header(default=None),
 ):
-    return await _forward_to_backend(request_data, "v1/completions", x_routing_key)
+    return await _forward_to_backend(
+        request_data,
+        "v1/completions",
+        x_routing_key or x_correlation_id,
+        headers=_build_forward_headers(x_routing_key, x_correlation_id),
+    )
 
 
 def _generate_bootstrap_room():

@@ -251,8 +251,20 @@ def test_routing_key_header_reaches_the_policy(monkeypatch):
             json={"messages": []},
             headers={"x-routing-key": "s-42"},
         )
+        response_corr = client.post(
+            "/v1/chat/completions",
+            json={"messages": []},
+            headers={"X-Correlation-ID": "corr-7"},
+        )
+        response_both = client.post(
+            "/v1/chat/completions",
+            json={"messages": []},
+            headers={"x-routing-key": "rk-1", "X-Correlation-ID": "corr-7"},
+        )
     assert response.status_code == 429
-    assert seen_keys == ["s-42"]
+    assert response_corr.status_code == 429
+    assert response_both.status_code == 429
+    assert seen_keys == ["s-42", "corr-7", "rk-1"]
 
 
 @pytest.mark.unit
@@ -571,3 +583,80 @@ def test_disable_guardrails_allows_single_prefill_cold_burst(monkeypatch):
     )
     assert prefill.engine == P1
     assert decode.engine == D1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("stream", [False, True])
+def test_correlation_id_routes_and_forwards_to_prefill_and_decode(monkeypatch, stream):
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_SESSION_AFFINITY", "1")
+    monkeypatch.setenv("SGLANG_MINI_LB_DISABLE_GUARDRAILS", "1")
+
+    seen_headers = {"prefill": [], "decode": []}
+
+    async def make_handler(role):
+        async def handler(request):
+            seen_headers[role].append(request.headers.get("X-Correlation-ID"))
+            if stream:
+                resp = web.StreamResponse(
+                    status=200, headers={"Content-Type": "text/event-stream"}
+                )
+                await resp.prepare(request)
+                await resp.write(b'data: {"ok": true}\n\ndata: [DONE]\n\n')
+                await resp.write_eof()
+                return resp
+            return web.json_response({"ok": True})
+
+        return handler
+
+    async def run():
+        p_app = web.Application()
+        p_app.router.add_post("/v1/chat/completions", await make_handler("prefill"))
+        d1_app = web.Application()
+        d1_app.router.add_post("/v1/chat/completions", await make_handler("decode"))
+        d2_app = web.Application()
+        d2_app.router.add_post("/v1/chat/completions", await make_handler("decode"))
+
+        async with (
+            TestServer(p_app) as p_srv,
+            TestServer(d1_app) as d1_srv,
+            TestServer(d2_app) as d2_srv,
+        ):
+            p_url = str(p_srv.make_url("")).rstrip("/")
+            d1_url = str(d1_srv.make_url("")).rstrip("/")
+            d2_url = str(d2_srv.make_url("")).rstrip("/")
+            load_balancer = _lb([p_url], [d1_url, d2_url])
+            load_balancer.affinity_policy.loads.update(
+                d1_url, {"num_running_reqs": 10, "num_waiting_reqs": 0}
+            )
+            load_balancer.affinity_policy.loads.update(
+                d2_url, {"num_running_reqs": 1, "num_waiting_reqs": 0}
+            )
+            monkeypatch.setattr(mini_lb, "lb", load_balancer)
+            monkeypatch.setattr(load_balancer, "start_load_polling", lambda: None)
+            monkeypatch.setattr(load_balancer, "start_health_polling", lambda: None)
+
+            # Call _forward_to_backend directly via FastAPI endpoint helper to stay in loop.
+            resp1 = await mini_lb.handle_chat_completion_request(
+                {"messages": [], "stream": stream},
+                x_routing_key=None,
+                x_correlation_id="corr-sess-99",
+            )
+            if stream:
+                chunks = [chunk async for chunk in resp1.body_iterator]
+                assert b"[DONE]" in b"".join(chunks)
+            else:
+                assert resp1.status_code == 200
+
+            # Flip loads: d2 is now busier (below spill gate) and corr-sess-99 must stick to d2.
+            load_balancer.affinity_policy.loads.update(
+                d1_url, {"num_running_reqs": 0, "num_waiting_reqs": 0}
+            )
+            load_balancer.affinity_policy.loads.update(
+                d2_url, {"num_running_reqs": 8, "num_waiting_reqs": 0}
+            )
+            _, _, picked_d = load_balancer.select_pair(routing_key="corr-sess-99")
+            assert picked_d == d2_url
+
+    asyncio.run(run())
+    assert seen_headers["prefill"] == ["corr-sess-99"]
+    assert seen_headers["decode"] == ["corr-sess-99"]
