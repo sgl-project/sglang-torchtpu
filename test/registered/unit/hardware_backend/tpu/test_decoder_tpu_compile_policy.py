@@ -2457,6 +2457,26 @@ class TestRunOneCallsCompiledForward(_SpecPolicyTestCase):
         self.assertEqual(batch.global_num_tokens_gpu.tolist(), [64] * 4)
         self.assertEqual(batch.global_num_tokens_for_logprob_gpu.tolist(), [4] * 4)
 
+    def test_dp_attention_uploads_both_counts_without_blocking(self):
+        self.publish_config(tp_size=4, attn_dp_size=2)
+        policy = _make_policy(_model_runner(device="meta"))
+        batch = SimpleNamespace()
+        uploads = []
+        real_to = torch.Tensor.to
+
+        def record_to(tensor, device, *, non_blocking=False):
+            self.assertEqual(tensor.device.type, "cpu")
+            self.assertEqual(tensor.dtype, torch.int64)
+            uploads.append((tensor.tolist(), non_blocking))
+            return real_to(tensor, device, non_blocking=non_blocking)
+
+        with patch.object(torch.Tensor, "to", record_to):
+            policy.set_dp_attention_metadata(batch, 16, 4, ForwardMode.TARGET_VERIFY)
+
+        self.assertEqual(uploads, [([16, 16], True), ([4, 4], True)])
+        self.assertEqual(batch.global_num_tokens_gpu.device.type, "meta")
+        self.assertEqual(batch.global_num_tokens_for_logprob_gpu.device.type, "meta")
+
     def test_materialize_out_syncs_global_top_k_and_flagged_kv_side_effects(self):
         global_top_k_logits = torch.zeros(1)
         global_top_k_token_ids = torch.zeros(1, dtype=torch.int32)
