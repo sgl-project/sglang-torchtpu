@@ -26,7 +26,7 @@ class TestKimiK3VisionHooks(CustomTestCase):
     def test_hooks_target_existing_kimi_k3_methods(self):
         # The runner's features skip the projector only when both AROUND hooks
         # apply, and apply_hooks logs and moves on when a target fails.
-        self.assertEqual(len(_VISION_HOOKS), 4)
+        self.assertEqual(len(_VISION_HOOKS), 5)
         for target, _, _ in _VISION_HOOKS:
             with self.subTest(target=target):
                 self.assertTrue(callable(pkgutil.resolve_name(target)))
