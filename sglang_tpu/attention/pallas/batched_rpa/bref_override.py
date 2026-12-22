@@ -92,17 +92,28 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
             return slice(None)
         return pl.ds(row0, self.cfgs.model.num_kv_heads * 2)
 
+    def _hbm_rows(self, row0_ref: jax.Ref | None) -> slice | pl.Slice:
+        """The kv cache rows (axis 1) this call reads and writes."""
+        if self.cfgs.serve.dynamic_kv_cache_row0:
+            assert row0_ref is not None
+            return pl.ds(row0_ref[0], self.cfgs.model.num_kv_heads * 2)
+        return self.hbm_rows
+
     def copy_in(
         self,
-        src_ref: tuple[jax.Ref, jax.Ref, schedule.RpaSchedule, jax.Ref],
+        src_ref: tuple[jax.Ref, ...],
         grid_indices: tuple[int | jax.Array, ...],
     ):
-        # src_ref: (kv_cache_hbm, new_kv_hbm, schedule_ref, page_indices_ref)
-        kv_cache_hbm, new_kv_hbm, schedule_ref, page_indices_ref = src_ref
+        # src_ref: (kv_cache_hbm, new_kv_hbm, schedule_ref, page_indices_ref[, row0_ref])
+        if self.cfgs.serve.dynamic_kv_cache_row0:
+            kv_cache_hbm, new_kv_hbm, schedule_ref, page_indices_ref, row0_ref = src_ref
+        else:
+            kv_cache_hbm, new_kv_hbm, schedule_ref, page_indices_ref = src_ref
+            row0_ref = None
         slot = self.current_copy_in_slot
         sem = self.sem_recvs.at[slot]
         block_idx = jnp.maximum(grid_indices[0], 0)
-        rows = self.hbm_rows
+        rows = self._hbm_rows(row0_ref)
 
         vmem_dst_lane = self.window_ref.at[slot]
         for b in range(self.cfgs.batch_size):
@@ -157,14 +168,18 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
 
     def copy_out(
         self,
-        dst_ref: tuple[jax.Ref, jax.Ref, schedule.RpaSchedule, jax.Ref],
+        dst_ref: tuple[jax.Ref, ...],
         grid_indices: tuple[int | jax.Array, ...],
     ):
-        kv_out_ref, _, schedule_ref, page_indices_ref = dst_ref
+        if self.cfgs.serve.dynamic_kv_cache_row0:
+            kv_out_ref, _, schedule_ref, page_indices_ref, row0_ref = dst_ref
+        else:
+            kv_out_ref, _, schedule_ref, page_indices_ref = dst_ref
+            row0_ref = None
         slot = self.current_copy_out_slot
         sem = self.sem_sends.at[slot]
         block_idx = grid_indices[0]
-        rows = self.hbm_rows
+        rows = self._hbm_rows(row0_ref)
 
         vmem_src_lane = self.window_ref.at[slot]
         for b in range(self.cfgs.batch_size):
@@ -198,10 +213,10 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
 
     def wait_in(
         self,
-        src_ref: tuple[jax.Ref, jax.Ref, schedule.RpaSchedule, jax.Ref],
+        src_ref: tuple[jax.Ref, ...],
         grid_indices: tuple[int | jax.Array, ...],
     ):
-        _, _, schedule_ref, _ = src_ref
+        schedule_ref = src_ref[2]
         slot = self.current_wait_in_slot
         sem = self.sem_recvs.at[slot]
         block_idx = grid_indices[0]
@@ -340,10 +355,10 @@ class KVBufferedRefHeadAlongSublane(_BypassRef):
 
     def wait_in(
         self,
-        src_ref: tuple[jax.Ref, jax.Ref, schedule.RpaSchedule, jax.Ref],
+        src_ref: tuple[jax.Ref, ...],
         grid_indices: tuple[int | jax.Array, ...],
     ):
-        _, _, schedule_ref, _ = src_ref
+        schedule_ref = src_ref[2]
         slot = self.current_wait_in_slot
         sem = self.sem_recvs.at[slot]
         block_idx = grid_indices[0]

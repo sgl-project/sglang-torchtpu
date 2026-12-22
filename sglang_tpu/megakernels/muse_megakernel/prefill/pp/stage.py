@@ -59,7 +59,14 @@ from sglang_tpu.megakernels.muse_megakernel.prefill.pp.kernels import (
     _row,
     rope_tables,
 )
-from sglang_tpu.megakernels.muse_megakernel.prefill.pp.rpa import rpa_group
+from sglang_tpu.megakernels.muse_megakernel.prefill.pp.rpa import (
+    DEFAULT_GLOBAL_BKV,
+    GLOBAL_BQ,
+    SWA_BLOCKS,
+    global_blocks,
+    rpa_group,
+    rpa_schedule,
+)
 
 # qkvg kernel (recipe QKVG_VARIANTS 46): 512-row sub-blocks, 1024-column tiles; sub-block 1's
 # epilogue runs under the next step's dot; new K / V written in 256-row pieces
@@ -71,8 +78,9 @@ QKVG_KNOBS: dict[str, int | bool] = {
     "qd": True,
     "kvx": 256,
 }
-# RPA (bq, bkv): global, swa (attn sweeps: swa 512:1024, global 1024:1024)
-RPA_BLOCKS = ((1024, 1024), (512, 1024))
+# Default RPA (bq, bkv): global, swa (global bkv is configurable via
+# SGLANG_TPU_PP_RPA_GLOBAL_BKV; see rpa.global_blocks() for VMEM budgets).
+RPA_BLOCKS = ((GLOBAL_BQ, DEFAULT_GLOBAL_BKV), SWA_BLOCKS)
 # _dense_pallas (tm, tn)
 DENSE_TILES = (1024, 1024)
 # rows a chunk pads to (qkvg row tile)
@@ -125,10 +133,62 @@ def build_stage(
         stream = stream.astype(F32)
         xq = None
         captured: dict[int, jax.Array] = {}
+        glob_blocks = global_blocks()
+        # Hoist RPA schedule generation out of the layer and KV-group loops: every
+        # global layer shares one schedule and every SWA layer shares one (2 calls
+        # per step instead of n_layers * N_KV_GROUPS = 64).
+        first_global = next((i for i, l in enumerate(layers) if l in glob), None)
+        first_swa = next((i for i, l in enumerate(layers) if l not in glob), None)
+        sched_global = (
+            rpa_schedule(
+                kv_lens,
+                cu_q,
+                dist,
+                num_q_heads=KV_GROUP * gq,
+                num_kv_heads=KV_GROUP,
+                head_dim=kv[first_global].shape[2] * kv[first_global].shape[3],
+                total_q_tokens=T,
+                num_page_indices=pf.shape[0],
+                dtype_q=BF16,
+                dtype_kv=kv[first_global].dtype,
+                page_size=kv[first_global].shape[4],
+                sm_scale=ATTN_SCALE,
+                sliding_window=None,
+                blocks=glob_blocks,
+                skip_zero_roll_stitch=True,
+                out_head_norm_eps=RMS_EPS,
+            )
+            if first_global is not None
+            else None
+        )
+        sched_swa = (
+            rpa_schedule(
+                kv_lens,
+                cu_q,
+                dist,
+                num_q_heads=KV_GROUP * gq,
+                num_kv_heads=KV_GROUP,
+                head_dim=kv[first_swa].shape[2] * kv[first_swa].shape[3],
+                total_q_tokens=T,
+                num_page_indices=psw.shape[0],
+                dtype_q=BF16,
+                dtype_kv=kv[first_swa].dtype,
+                page_size=kv[first_swa].shape[4],
+                sm_scale=ATTN_SCALE,
+                sliding_window=WINDOW,
+                blocks=SWA_BLOCKS,
+                skip_zero_roll_stitch=True,
+                out_head_norm_eps=RMS_EPS,
+            )
+            if first_swa is not None
+            else None
+        )
         for i, l in enumerate(layers):
             sm = smalls[i]
             swa = l not in glob
             pages = psw if swa else pf
+            sched = sched_swa if swa else sched_global
+            blocks = SWA_BLOCKS if swa else glob_blocks
             with jax.named_scope("pp_qkvg"):
                 x8, xs_ = (
                     xq
@@ -161,11 +221,12 @@ def build_stage(
                         num_q_heads=KV_GROUP * gq,
                         sm_scale=ATTN_SCALE,
                         sliding_window=WINDOW if swa else None,
-                        blocks=RPA_BLOCKS[1 if swa else 0],
+                        blocks=blocks,
                         skip_zero_roll_stitch=True,
                         # the model's weightless attention-output head norm (the o-gate
                         # has none)
                         out_head_norm_eps=RMS_EPS,
+                        sched=sched,
                     )
                     os_.append(og)
             with jax.named_scope("pp_ogate"):

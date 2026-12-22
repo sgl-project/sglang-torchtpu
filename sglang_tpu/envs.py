@@ -846,6 +846,11 @@ class TpuEnvs:
     # program (muse_megakernel/prefill/pp/). Needs fp8 SEQ_ALONG_LANE pools,
     # pallas_tpu_rpa_batched and tpu_compile_tokens in multiples of 1024.
     SGLANG_TPU_MUSE_PP_PREFILL = EnvBool(False)
+    # Global-layer key block size (bkv) for Muse PP prefill batched RPA (bq=1024,
+    # Hkv=2, G=8, head_dim=64, page_size=256). Valid values: 1024, 1536, 2048, 4096.
+    # Peak TPU7x VMEM stays at 30.2-33.8 MiB / 64 MiB (30+ MiB headroom); 2048
+    # halves grid steps and accumulator RMWs vs 1024 with only two tri_offsets.
+    SGLANG_TPU_PP_RPA_GLOBAL_BKV = EnvInt(2048)
     # Prefill program: the expert-input and post-expert-projection all-gathers in e4m3, one
     # scale per block: half their ICI bytes, ~2^-4 relative error per element.
     SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER = EnvBool(False)
