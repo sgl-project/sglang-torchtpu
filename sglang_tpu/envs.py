@@ -165,6 +165,12 @@ class TpuEnvs:
     # "high", or "medium"); restores previous precision on exit so DiT and text
     # encoders are unaffected. Unset inherits process precision.
     SGLANG_TPU_OPT_WAN_VAE_PRECISION = EnvStr(None)
+    # Wan UMT5 text encoding (multimodal_gen/wan_text_encode.py): CFG-split
+    # branch-only encoding (narrowing replica/world folding to SP so each CFG
+    # branch owns an independent TP shard), D2H-sync-free mask/postprocess
+    # handling (no padding_mask.all(), isnan(), or seq_lens.tolist() syncs),
+    # cached one-hot relative position bias, and compiled UMT5 encoder forward.
+    SGLANG_TPU_OPT_WAN_TEXT_ENCODE = EnvBool(False)
     # MiniMax-H3 (multimodal_gen/minimax_h3/patches.py): each sequence-parallel rank
     # embeds only its own video and audio rows on each DiT forward, the stock
     # _embed, instead of projecting every row into one padded-length buffer.

@@ -20,6 +20,7 @@ def install_runtime_patches() -> None:
         qwen_image21,
         rope,
         wan_animate_2,
+        wan_text_encode,
     )
     from sglang_tpu.multimodal_gen.minimax_h3 import image as minimax_h3_image
     from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
@@ -45,6 +46,7 @@ def install_runtime_patches() -> None:
     minimax_h3_ulysses_overlap.install()
     qwen_image21.install()
     wan_animate_2.install()
+    wan_text_encode.install()
     qwen_image.install()
     hunyuan_image3.install()
     lingbot_video_moe.install()
