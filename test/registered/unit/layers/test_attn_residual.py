@@ -38,7 +38,11 @@ class TestAttnResidual(unittest.TestCase):
         with torch.no_grad():
             score_proj.weight.normal_()
         prefix_sum, bank = torch.randn(T, H), torch.randn(T, nvb + 1, H)
-        with patch.object(attn_residual, "_is_tpu", True):
+        with (
+            patch.object(attn_residual, "is_cuda", return_value=False),
+            patch.object(attn_residual, "is_hip", return_value=False),
+            patch.object(attn_residual, "is_npu", return_value=False),
+        ):
             out = _aggregate(prefix_sum, bank, nvb, score_proj, score_norm, out_norm)
         expected = out_norm(
             aggregate_stream_torch(prefix_sum, bank, nvb, score_proj, score_norm)
@@ -57,7 +61,9 @@ class TestAggregateRegistry(unittest.TestCase):
 
     def setUp(self):
         enter_scope(self, patch.object(attn_residual, "_AGGREGATE_IMPLS", {}))
-        enter_scope(self, patch.object(attn_residual, "_is_tpu", True))
+        enter_scope(self, patch.object(attn_residual, "is_cuda", return_value=False))
+        enter_scope(self, patch.object(attn_residual, "is_hip", return_value=False))
+        enter_scope(self, patch.object(attn_residual, "is_npu", return_value=False))
         # Only the dispatch key: layers resolve their forward method through
         # the rest of the platform.
         enter_scope(

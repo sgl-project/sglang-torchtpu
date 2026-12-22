@@ -119,9 +119,6 @@ class TestAttnResidualHookRouting(CustomTestCase):
     T, H, NB, NVB = 4, 1024, 3, 2
 
     def setUp(self):
-        tpu = patch.object(attn_residual, "_is_tpu", True)
-        tpu.start()
-        self.addCleanup(tpu.stop)
         torch.manual_seed(0)
         self.score_proj = ReplicatedLinear(self.H, 1, bias=False)
         self.score_norm = RMSNorm(self.H)
