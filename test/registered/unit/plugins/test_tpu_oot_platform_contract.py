@@ -106,6 +106,7 @@ class TestTpuOOTPlatformContract(CustomTestCase):
 
         calls = MagicMock()
         with (
+            patch("sglang_tpu.kimi_k3.post_load.bind_tpu_post_load", calls.post_load),
             patch("sglang_tpu.kimi_k3.kda_weights.bind_packed_kda_weights", calls.pack),
             patch(
                 "sglang_tpu.hooks.attn_residual.prepare_attn_residual_kernel",
@@ -128,7 +129,7 @@ class TestTpuOOTPlatformContract(CustomTestCase):
         # logits gather binder only wraps the logits processor.
         self.assertEqual(
             [c[0] for c in calls.mock_calls],
-            ["pack", "prepare", "bind", "logits", "store"],
+            ["post_load", "pack", "prepare", "bind", "logits", "store"],
         )
         self.assertTrue(all(c.args == (model,) for c in calls.mock_calls))
         self.assertFalse(self.platform.is_cuda())
