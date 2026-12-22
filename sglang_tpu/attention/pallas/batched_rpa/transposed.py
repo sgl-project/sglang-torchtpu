@@ -156,6 +156,32 @@ def _vt(v: jax.Array, kv_head: int, cfgs: configs.RpaConfigs) -> jax.Array:
     )
 
 
+# Largest key sub-chunk streamed in registers for no_max tiles. At head_dim=64
+# and 256 query lanes, 1536 keys hold [1536, 256] f32 scores (1.5 MiB) and bf16
+# probabilities (0.75 MiB); wider bkv tiles (2048, 4096) stage V^T in VMEM and
+# stream kc=1024 key sub-chunks (1.0 MiB scores + 0.5 MiB probs).
+_NO_MAX_KEY_CHUNK_CAP = 1536
+
+
+def _key_chunk_size(bkv: int, cap: int = _NO_MAX_KEY_CHUNK_CAP) -> int:
+    """Largest divisor of ``bkv`` not exceeding ``cap`` (keys per QK/PV sub-chunk).
+
+    Args:
+        bkv: Static KV block length in tokens (multiple of page_size).
+        cap: Maximum keys per sub-chunk kept live across QK -> exp2 -> PV.
+
+    Returns:
+        Positive divisor ``kc`` of ``bkv`` with ``kc <= min(bkv, cap)``.
+        For example: 1024 -> 1024, 1536 -> 1536, 2048 -> 1024, 4096 -> 1024.
+    """
+    if bkv <= cap:
+        return bkv
+    n_chunks = (bkv + cap - 1) // cap
+    while bkv % n_chunks:
+        n_chunks += 1
+    return bkv // n_chunks
+
+
 def tile(
     step: jax.Array,
     k: jax.Array,  # [1, KV, aligned_kv_head_dim, bkv] fp8
@@ -170,10 +196,28 @@ def tile(
     apply_mask: bool,
     cfgs: configs.RpaConfigs,
     q_rows: jax.Array | None = None,
+    vt_ref: jax.Ref | None = None,
 ):
     """The online-softmax transposed tile (running base-2 max), or with no_max the
-    unshifted streaming tile. ``q_rows`` (skip_pad_q): the real queries of a partial q
-    block, whose compute blocks then run in skip_group_tokens groups up to the last."""
+    unshifted streaming tile.
+
+    Args:
+        step: Dynamic pipeline step index.
+        k: Loaded FP8 keys ``[1, Hkv, aligned_kv_head_dim, bkv]``.
+        v: Loaded FP8 values ``[1, Hkv, aligned_kv_head_dim, bkv]``.
+        schedule_ref: SMEM schedule metadata for the current chunk.
+        m_ref: VMEM running base-2 max carry ``[Hkv, 1, bq * G]`` f32.
+        acc_ref: VMEM output and row-sum accumulator ``[Hkv, acc_rows, bq * G]`` f32.
+        qt_ref: VMEM cached split-FP8 ``Q^T`` ``[Hkv, 2 * aligned_kv_head_dim, bq * G]``.
+        processed_q_len: Global token position of query 0 in this tile.
+        processed_kv_len: Global token position of key 0 in this tile.
+        apply_mask: Whether causal / sliding-window masking is active.
+        cfgs: Static RPA kernel configuration.
+        q_rows: Optional live query count for ``skip_pad_q`` partial q blocks.
+        vt_ref: Optional VMEM scratch ``[acc_rows, bkv]`` bf16 used when
+            ``bkv > 1536`` (320 KiB at bkv=2048, 640 KiB at bkv=4096) so ``V^T``
+            is materialized once per KV head without overflowing VREGs.
+    """
     heads = cfgs.aligned_num_q_heads_per_kv_head
     bkv = cfgs.bkv_sz
     lanes = cfgs.bq_c_sz * heads
@@ -207,10 +251,10 @@ def tile(
 
     # Unshifted softmax (QK-normed models: |base-2 score| <= ~64, so exp2 cannot
     # overflow bf16 / the f32 sums): stream the tile in key chunks so a chunk's scores
-    # and probabilities never leave vregs, and drop the running max, its reduction and
-    # the alpha rescale. store_tile() clears acc after each finished q block, so
-    # skipped groups keep acc == 0.
-    kc = math.gcd(bkv, min(bkv, 1536))
+    # and probabilities stay bounded in VMEM/VREGs, and drop the running max, its
+    # reduction and the alpha rescale. store_tile() clears acc after each finished
+    # q block, so skipped groups keep acc == 0.
+    kc = _key_chunk_size(bkv)
     group_tokens = skip_group_tokens(cfgs)
     per_group = group_tokens // cfgs.bq_c_sz
     n_groups = cfgs.bq_sz // group_tokens
@@ -223,7 +267,11 @@ def tile(
 
     for kv_head in range(cfgs.model.num_kv_heads):
         kq = _kq(k, kv_head, cfgs)
-        vt = _vt(v, kv_head, cfgs)
+        if vt_ref is not None:
+            vt_ref[...] = _vt(v, kv_head, cfgs)
+            vt = vt_ref
+        else:
+            vt = _vt(v, kv_head, cfgs)
 
         def q_chunk(bq_start, cs, kq=kq, vt=vt, kv_head=kv_head):
             qt = qt_ref[kv_head, :, cs]  # [2 * hd, lanes] fp8
@@ -242,8 +290,11 @@ def tile(
                         mask = jnp.logical_and(mask, diff < window + offset - bq_start)
                     s = jnp.where(mask, s, mask_value)
                 p = jnp.exp2(s)  # [kc, lanes] bf16
+                vt_slice = (
+                    vt[:, pl.ds(c0, kc)] if vt_ref is not None else vt[:, c0 : c0 + kc]
+                )
                 part = lax.dot_general(
-                    vt[:, c0 : c0 + kc],
+                    vt_slice,
                     p,
                     (((1,), (0,)), ((), ())),
                     preferred_element_type=jnp.float32,
@@ -477,15 +528,18 @@ def tile_tri(
     *,
     rel: int,
     cfgs: configs.RpaConfigs,
+    vt_ref: jax.Ref | None = None,
 ):
     """The unshifted streaming tile of a masked tile with a static first query minus first
     key (rel): each compute block scores only its visible key range, one QK and one PV
-    matmul, with an additive mask on the boundary chunks (shared static patterns)."""
+    matmul (chunked at kc when the visible span exceeds _NO_MAX_KEY_CHUNK_CAP), with an
+    additive mask on the boundary chunks (shared static patterns)."""
     assert cfgs.serve.no_max
     heads = cfgs.aligned_num_q_heads_per_kv_head
     lanes = cfgs.bq_c_sz * heads
     w = cfgs.model.sliding_window
     c = TRI_CHUNK
+    kc = _key_chunk_size(cfgs.bkv_sz)
     biases = {}
 
     def bias(d0: int) -> jax.Array:
@@ -508,32 +562,61 @@ def tile_tri(
         if rng is not None:
             blocks.append((bq_start, rng))
 
-    # V^T before K: the op order the unrolled kernel was tuned with.
-    kvs = [(_vt(v, h, cfgs), _kq(k, h, cfgs)) for h in range(cfgs.model.num_kv_heads)]
-    for kv_head, (vt, kq) in enumerate(kvs):
+    def _run_head_blocks(kv_head, kq, vt):
         for bq_start, (a, b, masked) in blocks:
             cs = slice(bq_start * heads, bq_start * heads + lanes)
-            s = lax.dot_general(
-                kq[:, a:b],
-                qt_ref[kv_head, :, cs],
-                (((0,), (0,)), ((), ())),
-                preferred_element_type=jnp.float32,
-            ).astype(jnp.bfloat16)  # [b - a, lanes]
-            if masked:
-                pieces, r = [], a
-                for m0 in masked:
-                    if m0 > r:
-                        pieces.append(s[r - a : m0 - a])
-                    pieces.append(s[m0 - a : m0 - a + c] + bias(rel + bq_start - m0))
-                    r = m0 + c
-                if r < b:
-                    pieces.append(s[r - a :])
-                s = jnp.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
-            p = jnp.exp2(s)
-            o_t = lax.dot_general(
-                vt[:, a:b],
-                p,
-                (((1,), (0,)), ((), ())),
-                preferred_element_type=jnp.float32,
-            )
+            qt = qt_ref[kv_head, :, cs]
+            if b - a <= _NO_MAX_KEY_CHUNK_CAP:
+                spans = ((a, b),)
+            else:
+                spans = tuple((s0, min(b, s0 + kc)) for s0 in range(a, b, kc))
+            o_t = None
+            for s0, s1 in spans:
+                s = lax.dot_general(
+                    kq[:, s0:s1],
+                    qt,
+                    (((0,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                ).astype(jnp.bfloat16)  # [s1 - s0, lanes]
+                sub_masked = [m0 for m0 in masked if s0 <= m0 < s1]
+                if sub_masked:
+                    pieces, r = [], s0
+                    for m0 in sub_masked:
+                        if m0 > r:
+                            pieces.append(s[r - s0 : m0 - s0])
+                        pieces.append(
+                            s[m0 - s0 : m0 - s0 + c] + bias(rel + bq_start - m0)
+                        )
+                        r = m0 + c
+                    if r < s1:
+                        pieces.append(s[r - s0 :])
+                    s = (
+                        jnp.concatenate(pieces, axis=0)
+                        if len(pieces) > 1
+                        else pieces[0]
+                    )
+                p = jnp.exp2(s)
+                vt_slice = (
+                    vt[:, pl.ds(s0, s1 - s0)] if vt_ref is not None else vt[:, s0:s1]
+                )
+                part = lax.dot_general(
+                    vt_slice,
+                    p,
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                o_t = part if o_t is None else o_t + part
             acc_ref[kv_head, :, cs] = acc_ref[kv_head, :, cs] + o_t
+
+    if vt_ref is not None:
+        # Stream one KV head at a time through the shared VMEM V^T scratch.
+        for kv_head in range(cfgs.model.num_kv_heads):
+            vt_ref[...] = _vt(v, kv_head, cfgs)
+            _run_head_blocks(kv_head, _kq(k, kv_head, cfgs), vt_ref)
+    else:
+        # V^T before K: the op order the unrolled kernel was tuned with.
+        kvs = [
+            (_vt(v, h, cfgs), _kq(k, h, cfgs)) for h in range(cfgs.model.num_kv_heads)
+        ]
+        for kv_head, (vt, kq) in enumerate(kvs):
+            _run_head_blocks(kv_head, kq, vt)

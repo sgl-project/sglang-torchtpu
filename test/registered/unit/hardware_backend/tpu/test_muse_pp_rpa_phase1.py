@@ -1,0 +1,489 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for Muse PP prefill batched RPA Phase 1 optimizations."""
+
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import torch
+
+from sglang_tpu import pp_attention_capacity as capacity
+from sglang_tpu.attention.pallas.batched_rpa import configs, kernel, transposed
+from sglang_tpu.megakernels.muse_megakernel.prefill.pp import rpa as pprpa
+from sglang_tpu.megakernels.muse_megakernel.prefill.pp import stage as ppstage
+
+
+@contextmanager
+def _tpu7x_info():
+    """Patch TPU7x Pallas hardware metadata on CPU across both JAX 0.10 and 0.11+."""
+    from jax._src.pallas.mosaic import tpu_info as mosaic_tpu_info
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu import pallas_export
+
+    chip = mosaic_tpu_info.chip_version_from_device_kind("TPU7x")
+    info = mosaic_tpu_info.get_tpu_info_for_chip(chip, 1)
+
+    @contextmanager
+    def _fake_export_ctx():
+        orig_public = pltpu.get_tpu_info
+        orig_mosaic = mosaic_tpu_info.get_tpu_info
+        pltpu.get_tpu_info = lambda: info
+        mosaic_tpu_info.get_tpu_info = lambda: info
+        try:
+            yield
+        finally:
+            pltpu.get_tpu_info = orig_public
+            mosaic_tpu_info.get_tpu_info = orig_mosaic
+
+    with patch.object(pallas_export, "tpu_info_for_cpu_export", _fake_export_ctx):
+        with _fake_export_ctx():
+            yield info
+
+
+def _muse_pp_cfg(bkv: int, *, sliding_window: int | None = None) -> configs.RpaConfigs:
+    return pprpa.pp_rpa_configs(
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim=64,
+        total_q_tokens=8192,
+        num_seqs=8,
+        num_page_indices=8 * 4096,
+        dtype_q=jnp.dtype(jnp.bfloat16),
+        dtype_kv=jnp.dtype(jnp.float8_e4m3fn),
+        page_size=256,
+        sm_scale=0.125,
+        sliding_window=sliding_window,
+        vmem_limit_bytes=64 * 2**20,
+        blocks=(1024 if sliding_window is None else 512, bkv),
+    )
+
+
+def test_global_blocks_default(monkeypatch):
+    monkeypatch.delenv("SGLANG_TPU_PP_RPA_GLOBAL_BKV", raising=False)
+    assert pprpa.global_blocks() == (1024, 2048)
+
+
+@pytest.mark.parametrize("bkv", [1024, 1536, 2048, 4096])
+def test_global_blocks_valid_values(monkeypatch, bkv):
+    monkeypatch.setenv("SGLANG_TPU_PP_RPA_GLOBAL_BKV", str(bkv))
+    assert pprpa.global_blocks() == (1024, bkv)
+
+
+@pytest.mark.parametrize("bad_bkv", [512, 768, 3072, 8192])
+def test_global_blocks_rejects_invalid_values(monkeypatch, bad_bkv):
+    monkeypatch.setenv("SGLANG_TPU_PP_RPA_GLOBAL_BKV", str(bad_bkv))
+    with pytest.raises(ValueError, match="SGLANG_TPU_PP_RPA_GLOBAL_BKV"):
+        pprpa.global_blocks()
+
+
+@pytest.mark.parametrize(
+    "bkv,expected_kc,expected_tri,expected_vt_scratch",
+    [
+        (1024, 1024, (0,), False),
+        (1536, 1536, (-512, 0, 512, 1024), False),
+        (2048, 1024, (0, 1024), True),
+        (4096, 1024, (0, 1024, 2048, 3072), True),
+    ],
+)
+def test_global_bkv_configs_vmem_and_tri_offsets(
+    bkv, expected_kc, expected_tri, expected_vt_scratch
+):
+    with _tpu7x_info() as info:
+        cfgs = _muse_pp_cfg(bkv)
+        assert cfgs.bq_sz == 1024
+        assert cfgs.bkv_sz == bkv
+        assert cfgs.serve.dynamic_kv_cache_row0 is True
+        assert cfgs.serve.kv_cache_row0 is None
+        assert cfgs.use_vt_scratch is expected_vt_scratch
+        assert cfgs.vt_scratch_shape == (80, bkv)
+        assert transposed._key_chunk_size(bkv) == expected_kc
+        assert transposed.tri_offsets(cfgs) == expected_tri
+
+        # Exact TPU7x 64 MiB VMEM accounting: every supported bkv retains >= 30 MiB headroom.
+        q_bytes = int(np.prod(cfgs.q_vmem_shape)) * 2 * cfgs.n_buffer
+        o_bytes = int(np.prod(cfgs.q_vmem_shape)) * 2 * 2
+        kv_bytes = int(np.prod(cfgs.kv_vmem_shape)) * 1 * cfgs.n_buffer
+        qt_bytes = int(np.prod(cfgs.qt_scratch_shape)) * 1
+        acc_bytes = int(np.prod(cfgs.acct_scratch_shape)) * 4
+        m_bytes = int(np.prod(cfgs.mt_scratch_shape)) * 4
+        tok_bytes = int(np.prod(cfgs.tok_scratch_shape)) * 2
+        vt_bytes = int(np.prod(cfgs.vt_scratch_shape)) * 2 if cfgs.use_vt_scratch else 0
+        loaded_kv_bytes = 2 * cfgs.model.num_kv_heads * cfgs.aligned_kv_head_dim * bkv
+        sp_temp_bytes = expected_kc * (cfgs.bq_c_sz * 8) * (4 + 2)
+        peak_bytes = (
+            q_bytes
+            + o_bytes
+            + kv_bytes
+            + qt_bytes
+            + acc_bytes
+            + m_bytes
+            + tok_bytes
+            + vt_bytes
+            + loaded_kv_bytes
+            + sp_temp_bytes
+        )
+        headroom_bytes = info.vmem_capacity_bytes - peak_bytes
+        assert headroom_bytes >= 30 * 2**20, (
+            f"bkv={bkv}: peak={peak_bytes / 2**20:.2f} MiB, "
+            f"headroom={headroom_bytes / 2**20:.2f} MiB"
+        )
+
+
+def test_dynamic_kv_cache_row0_metadata_and_validation():
+    with _tpu7x_info():
+        default_cfgs = _muse_pp_cfg(1024)
+        static_cfgs = configs.RpaConfigs(
+            block=default_cfgs.block,
+            model=default_cfgs.model,
+            serve=configs.ServingConfigs(
+                num_seqs=8,
+                page_size=256,
+                total_q_tokens=1024,
+                num_page_indices=8 * 16,
+                dtype_q=jnp.dtype(jnp.bfloat16),
+                dtype_kv=jnp.dtype(jnp.float8_e4m3fn),
+                dtype_out=jnp.dtype(jnp.bfloat16),
+                kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            ),
+            mode=configs.RpaCase.MIXED,
+            vmem_limit_bytes=64 * 2**20,
+        )
+        # Opt-in default omitted from kernel metadata so existing callers stay unchanged.
+        assert "serve.dynamic_kv_cache_row0" not in kernel.get_kernel_metadata(
+            static_cfgs
+        )
+        assert "-rowdyn" not in kernel.get_kernel_name(static_cfgs)
+
+        assert (
+            kernel.get_kernel_metadata(default_cfgs)["serve.dynamic_kv_cache_row0"]
+            is True
+        )
+        assert "-rowdyn" in kernel.get_kernel_name(default_cfgs)
+
+        # Mutually exclusive with static kv_cache_row0 and requires SEQ_ALONG_LANE.
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            configs.ServingConfigs(
+                num_seqs=1,
+                page_size=256,
+                total_q_tokens=1024,
+                num_page_indices=16,
+                dtype_q=jnp.dtype(jnp.bfloat16),
+                dtype_kv=jnp.dtype(jnp.float8_e4m3fn),
+                dtype_out=jnp.dtype(jnp.bfloat16),
+                kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+                kv_cache_row0=0,
+                dynamic_kv_cache_row0=True,
+            )
+        with pytest.raises(ValueError, match="SEQ_ALONG_LANE"):
+            configs.ServingConfigs(
+                num_seqs=1,
+                page_size=256,
+                total_q_tokens=1024,
+                num_page_indices=16,
+                dtype_q=jnp.dtype(jnp.bfloat16),
+                dtype_kv=jnp.dtype(jnp.float8_e4m3fn),
+                dtype_out=jnp.dtype(jnp.bfloat16),
+                kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+                dynamic_kv_cache_row0=True,
+            )
+
+        # validate_inputs checks int32[1] kv_cache_row0 and full-pool axis 1 >= 2 * Hkv.
+        q = jax.ShapeDtypeStruct((8192, 16, 64), jnp.bfloat16)
+        kv = jax.ShapeDtypeStruct((8192, 2, 64), jnp.float8_e4m3fn)
+        pool = jax.ShapeDtypeStruct((64, 32, 16, 4, 256), jnp.float8_e4m3fn)
+        kv_lens = jax.ShapeDtypeStruct((8,), jnp.int32)
+        pages = jax.ShapeDtypeStruct((8 * 4096,), jnp.int32)
+        cu_q = jax.ShapeDtypeStruct((9,), jnp.int32)
+        dist = jax.ShapeDtypeStruct((3,), jnp.int32)
+
+        default_cfgs.validate_inputs(
+            q,
+            kv,
+            kv,
+            pool,
+            kv_lens,
+            pages,
+            cu_q,
+            dist,
+            kv_cache_row0=jax.ShapeDtypeStruct((1,), jnp.int32),
+        )
+        with pytest.raises(ValueError, match="requires kv_cache_row0"):
+            default_cfgs.validate_inputs(q, kv, kv, pool, kv_lens, pages, cu_q, dist)
+        with pytest.raises(ValueError, match="to be \\(1,\\)"):
+            default_cfgs.validate_inputs(
+                q,
+                kv,
+                kv,
+                pool,
+                kv_lens,
+                pages,
+                cu_q,
+                dist,
+                kv_cache_row0=jax.ShapeDtypeStruct((), jnp.int32),
+            )
+
+
+@pytest.mark.parametrize(
+    "bkv_sz,bkv_valid,new_start,kv_left,expected",
+    [
+        (2048, 2048, None, None, True),
+        (2048, 1792, None, None, False),
+        (2048, 0, None, None, False),
+        (1024, 1024, -256, None, True),
+        (1024, 1024, 0, None, True),
+        (1024, 1024, 1, None, False),
+        (1024, 1024, None, 1024, True),
+        (1024, 1024, None, 1023, False),
+        (1024, 512, 0, 2048, False),
+    ],
+)
+def test_mask_invalid_v_guard_matches_exact_mask(
+    bkv_sz, bkv_valid, new_start, kv_left, expected
+):
+    token = jax.lax.broadcasted_iota(jnp.int32, (16, bkv_sz), 1)
+    valid_list = [jnp.int32(bkv_valid)]
+    new_start_list = None if new_start is None else [jnp.int32(new_start)]
+    kv_left_list = None if kv_left is None else [jnp.int32(kv_left)]
+
+    exact_mask = kernel._compute_valid_kv_mask(
+        token, 0, valid_list, new_start_list, kv_left_list
+    )
+    all_valid = kernel._all_kv_tokens_valid(
+        0, bkv_sz, valid_list, new_start_list, kv_left_list
+    )
+    assert bool(all_valid) is expected
+    assert bool(all_valid) is bool(jnp.all(exact_mask))
+
+
+def test_stage_hoists_rpa_schedule_and_shares_dynamic_head0(monkeypatch):
+    """8-layer PP stage generates 2 RPA schedules (global + SWA), not 64, and passes
+    dynamic head0 values across all 8 KV groups."""
+    monkeypatch.setenv("SGLANG_TPU_PP_RPA_GLOBAL_BKV", "2048")
+    layers = tuple(range(8))
+    kinds = ("fp8",) + ("fp4",) * 7
+    global_layers = (1, 5)
+    T, H = 1024, 8192
+
+    sched_calls = []
+    group_calls = []
+
+    def fake_schedule(*args, **kwargs):
+        tag = f"sched_{'swa' if kwargs['sliding_window'] is not None else 'global'}"
+        sched_calls.append((tag, kwargs["blocks"], kwargs["sliding_window"]))
+        return tag
+
+    def fake_group(q, kvn, kv_cache, *args, **kwargs):
+        group_calls.append(
+            (
+                kwargs["head0"],
+                kwargs["blocks"],
+                kwargs["sliding_window"],
+                kwargs["sched"],
+            )
+        )
+        return q, kv_cache
+
+    def fake_qkvg(*args, **kwargs):
+        qs = [jnp.zeros((2, T, 4, 2, 128), jnp.bfloat16) for _ in range(8)]
+        gate = jnp.zeros((T, 8192), jnp.bfloat16)
+        kvn = [jnp.zeros((4, 16, 4, T), jnp.float8_e4m3fn) for _ in range(8)]
+        return qs, gate, kvn
+
+    def fake_pre_quant(stream, row):
+        return jnp.zeros((T, H), jnp.float8_e4m3fn), jnp.ones((T, 1), jnp.float32)
+
+    def fake_ogate(os_, gate):
+        return jnp.zeros((T, H), jnp.float8_e4m3fn), jnp.ones((T, 1), jnp.float32)
+
+    def fake_dot_res(*args, **kwargs):
+        z8 = jnp.zeros((T, H), jnp.float8_e4m3fn)
+        zs = jnp.ones((T, 1), jnp.float32)
+        stream = jnp.zeros((T, H), jnp.float32)
+        if "wr" in kwargs:
+            return stream, z8, zs, jnp.zeros((T, 256), jnp.float32)
+        return stream, z8, zs
+
+    def fake_dense(*args, **kwargs):
+        if "topk" in kwargs:
+            return (
+                jnp.zeros((T, 4096), jnp.bfloat16),
+                jnp.zeros((T, 8), jnp.int32),
+                jnp.ones((T, 8), jnp.float32),
+            )
+        return jnp.zeros((T, H), jnp.bfloat16)
+
+    def fake_moe(*args, **kwargs):
+        return jnp.zeros((T, 4096), jnp.float8_e4m3fn), jnp.ones((T, 1), jnp.float32)
+
+    with (
+        patch.object(ppstage, "rpa_schedule", side_effect=fake_schedule),
+        patch.object(ppstage, "rpa_group", side_effect=fake_group),
+        patch.object(ppstage, "rope_tables", return_value=(None, None)),
+        patch.object(ppstage, "_pre_quant_pallas", side_effect=fake_pre_quant),
+        patch.object(ppstage, "_qkvg_pallas", side_effect=fake_qkvg),
+        patch.object(ppstage, "_ogate_pallas", side_effect=fake_ogate),
+        patch.object(ppstage, "_dot_res_ws_pallas", side_effect=fake_dot_res),
+        patch.object(ppstage, "_dense_pallas", side_effect=fake_dense),
+        patch.object(ppstage, "moe_fp4", side_effect=fake_moe),
+        patch.object(ppstage, "moe_fp8", side_effect=fake_moe),
+        patch.object(ppstage, "_residual", side_effect=lambda s, *a: s),
+    ):
+        body = ppstage.build_stage(layers, kinds, global_layers)
+        pos = jnp.zeros((T,), jnp.int32)
+        kv_lens = jnp.array([T], jnp.int32)
+        cu_q = jnp.array([0, T], jnp.int32)
+        dist = jnp.array([1, 1, 1], jnp.int32)
+        pf = jnp.zeros((64,), jnp.int32)
+        psw = jnp.zeros((16,), jnp.int32)
+        stream = jnp.zeros((T, H), jnp.float32)
+        rope = jnp.zeros((T, 128), jnp.float32)
+        smalls = jnp.zeros((8, 16, H), jnp.float32)
+        dummy_w = jnp.zeros((1,), jnp.float32)
+        experts = [dummy_w] * (4 * 8)
+        kv = [jnp.zeros((8, 32, 16, 4, 256), jnp.float8_e4m3fn) for _ in range(8)]
+        body(
+            pos,
+            kv_lens,
+            cu_q,
+            dist,
+            pf,
+            psw,
+            stream,
+            rope,
+            smalls,
+            dummy_w,
+            dummy_w,
+            dummy_w,
+            dummy_w,
+            dummy_w,
+            *experts,
+            *kv,
+        )
+
+    assert len(sched_calls) == 2
+    assert sched_calls == [
+        ("sched_global", (1024, 2048), None),
+        ("sched_swa", (512, 1024), 2048),
+    ]
+    assert len(group_calls) == 64
+    for layer_idx in range(8):
+        is_global = layer_idx in global_layers
+        layer_groups = group_calls[layer_idx * 8 : (layer_idx + 1) * 8]
+        assert [c[0] for c in layer_groups] == [0, 4, 8, 12, 16, 20, 24, 28]
+        assert all(
+            c[1] == ((1024, 2048) if is_global else (512, 1024)) for c in layer_groups
+        )
+        assert all(
+            c[3] == ("sched_global" if is_global else "sched_swa") for c in layer_groups
+        )
+    # Verify head0_arr is a dynamic positional argument, never in _rpa_group's static_argnames.
+    import inspect
+
+    sig = inspect.signature(pprpa._rpa_group.__wrapped__)
+    assert "head0_arr" in sig.parameters
+    assert sig.parameters["head0_arr"].kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
+    assert "head0" not in sig.parameters
+
+
+def test_rpa_group_compiles_once_across_all_8_kv_head_groups():
+    """Passing head0=0,4,...,28 traces kernel.rpa_kernel exactly once (shared Mosaic kernel)."""
+    T = 1024
+    q = jnp.zeros((2, T, 4, 2, 128), jnp.bfloat16)
+    kvn = jnp.zeros((4, 16, 4, T), jnp.float8_e4m3fn)
+    kv_cache = jnp.zeros((8, 32, 16, 4, 256), jnp.float8_e4m3fn)
+    kv_lens = jnp.array([T], jnp.int32)
+    pages = jnp.zeros((16,), jnp.int32)
+    cu_q = jnp.array([0, T], jnp.int32)
+    dist = jnp.array([1, 1, 1], jnp.int32)
+
+    trace_count = 0
+
+    def fake_rpa_kernel(*args, kv_cache_row0=None, **kwargs):
+        nonlocal trace_count
+        trace_count += 1
+        assert kv_cache_row0 is not None
+        assert kv_cache_row0.shape == (1,)
+        assert kv_cache_row0.dtype == jnp.int32
+        return q, kv_cache, None
+
+    pprpa._rpa_group.clear_cache()
+    with (
+        _tpu7x_info(),
+        patch.object(
+            pprpa.schedule,
+            "generate_rpa_metadata",
+            return_value=jnp.zeros((1,), jnp.int32),
+        ),
+        patch.object(pprpa.kernel, "rpa_kernel", side_effect=fake_rpa_kernel),
+    ):
+        for g in range(8):
+            pprpa.rpa_group(
+                q,
+                kvn,
+                kv_cache,
+                kv_lens,
+                pages,
+                cu_q,
+                dist,
+                head0=4 * g,
+                num_q_heads=16,
+                sm_scale=0.125,
+                sliding_window=None,
+                blocks=(1024, 2048),
+                skip_zero_roll_stitch=True,
+                out_head_norm_eps=1e-5,
+            )
+    assert trace_count == 1
+
+
+@pytest.mark.parametrize("global_bkv", [1024, 2048, 4096])
+def test_pp_attention_capacity_matches_muse_pp_prefill_tiles(monkeypatch, global_bkv):
+    """SGLANG_TPU_MUSE_PP_PREFILL=1 reports the actual (1024, bkv) transposed group
+    schedule capacity instead of the 32x-smaller untransposed (64, 512) fallback."""
+    capacity._capacity_for_shape.cache_clear()
+    runner = SimpleNamespace(
+        model_config=SimpleNamespace(
+            get_num_attention_heads=lambda tp: 128 // tp,
+            get_num_kv_heads=lambda tp: 16 // tp,
+            head_dim=64,
+            dtype=torch.bfloat16,
+        ),
+        token_to_kv_pool=SimpleNamespace(dtype=torch.float8_e4m3fn),
+    )
+    backend = SimpleNamespace(max_context_len=1_048_576, page_size=256)
+
+    with _tpu7x_info():
+        monkeypatch.setenv("SGLANG_TPU_USE_SEQ_ALONG_LANE_KV", "1")
+        monkeypatch.setenv("SGLANG_TPU_MUSE_PP_PREFILL", "0")
+        cap_off = capacity.capacity_for_batch(
+            runner, backend, mode="mixed", num_seqs=8, total_q_tokens=8192
+        )
+        assert cap_off[1:] == (64, 512)
+
+        monkeypatch.setenv("SGLANG_TPU_MUSE_PP_PREFILL", "1")
+        monkeypatch.setenv("SGLANG_TPU_PP_RPA_GLOBAL_BKV", str(global_bkv))
+        cap_on = capacity.capacity_for_batch(
+            runner, backend, mode="mixed", num_seqs=8, total_q_tokens=8192
+        )
+        assert cap_on[1:] == (1024, global_bkv)
+        assert cap_on[0] > 0
+
+        # Two simultaneous 700k-context 8192-token prefill chunks fit comfortably.
+        capacity.check_schedule_lengths(
+            [8192, 8192], [708_192, 708_192], cap_on, "mixed"
+        )
+
+        # Decode mode is never overridden by Muse PP prefill.
+        cap_dec = capacity.capacity_for_batch(
+            runner, backend, mode="decode", num_seqs=8, total_q_tokens=8
+        )
+        assert cap_dec[1] == 1

@@ -21,6 +21,7 @@ def _capacity_for_shape(
     dtype_q,
     dtype_kv,
     layout,
+    muse_pp_prefill_blocks: tuple[int, int] | None = None,
 ):
     import jax.numpy as jnp
     from jax.experimental.pallas import tpu as pltpu
@@ -32,6 +33,31 @@ def _capacity_for_shape(
     from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
     with tpu_info_for_cpu_export():
+        vmem = pltpu.get_tpu_info().vmem_capacity_bytes
+        if muse_pp_prefill_blocks is not None:
+            # Muse PP prefill runs transposed no_max RPA per KV_GROUP=2 heads with
+            # global blocks (1024, bkv) instead of untransposed 128-head (64, 512).
+            from sglang_tpu.megakernels.muse_megakernel.prefill.pp.rpa import (
+                pp_rpa_configs,
+            )
+
+            cfg = pp_rpa_configs(
+                num_q_heads=num_q_heads,
+                num_kv_heads=num_kv_heads,
+                head_dim=head_dim,
+                total_q_tokens=total_q_tokens,
+                num_seqs=num_seqs,
+                num_page_indices=num_seqs * pages_per_seq,
+                dtype_q=jnp.dtype(dtype_q),
+                dtype_kv=jnp.dtype(dtype_kv),
+                page_size=page_size,
+                sm_scale=head_dim**-0.5,
+                sliding_window=None,
+                vmem_limit_bytes=vmem,
+                blocks=muse_pp_prefill_blocks,
+            )
+            return _capacity_from_config(cfg, pages_per_seq, page_size)
+
         model = configs.ModelConfigs(
             num_q_heads=num_q_heads,
             num_kv_heads=num_kv_heads,
@@ -48,7 +74,6 @@ def _capacity_for_shape(
             dtype_out=jnp.dtype(dtype_q),
             kv_layout=layout,
         )
-        vmem = pltpu.get_tpu_info().vmem_capacity_bytes
         decode, mixed = calculate_block_sizes(model, serve, vmem)
         block = decode if mode == "decode" else mixed
         cfg = configs.RpaConfigs(
@@ -73,13 +98,33 @@ def capacity_for_batch(
     runner, backend, *, mode, num_seqs, total_q_tokens, attn_tp_size=1
 ):
     """Use the kernel's actual padded batch shape, dtype, layout and tile choice."""
+    from sglang_tpu.attention.pallas.batched_rpa.configs import KVLayout
     from sglang_tpu.attention_pallas_rpa_batched import kv_layout
+    from sglang_tpu.envs import envs as tpu_envs
 
     config = runner.model_config
+    num_q_heads = config.get_num_attention_heads(attn_tp_size)
+    num_kv_heads = config.get_num_kv_heads(attn_tp_size)
+    layout = kv_layout()
+    muse_pp_prefill_blocks: tuple[int, int] | None = None
+    if (
+        mode == "mixed"
+        and attn_tp_size == 1
+        and layout == KVLayout.SEQ_ALONG_LANE
+        and tpu_envs.SGLANG_TPU_MUSE_PP_PREFILL.get()
+    ):
+        from sglang_tpu.megakernels.muse_megakernel.prefill.pp.kernels import KV_GROUP
+        from sglang_tpu.megakernels.muse_megakernel.prefill.pp.rpa import global_blocks
+
+        if num_kv_heads >= KV_GROUP and num_kv_heads % KV_GROUP == 0:
+            num_q_heads = KV_GROUP * (num_q_heads // num_kv_heads)
+            num_kv_heads = KV_GROUP
+            muse_pp_prefill_blocks = global_blocks()
+
     return _capacity_for_shape(
         mode,
-        config.get_num_attention_heads(attn_tp_size),
-        config.get_num_kv_heads(attn_tp_size),
+        num_q_heads,
+        num_kv_heads,
         config.head_dim,
         num_seqs,
         total_q_tokens,
@@ -87,7 +132,8 @@ def capacity_for_batch(
         backend.page_size,
         str(config.dtype).removeprefix("torch."),
         str(runner.token_to_kv_pool.dtype).removeprefix("torch."),
-        kv_layout(),
+        layout,
+        muse_pp_prefill_blocks,
     )
 
 
