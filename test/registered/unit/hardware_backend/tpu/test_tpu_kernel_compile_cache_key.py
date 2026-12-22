@@ -177,6 +177,16 @@ class TestKernelInputsDigest(CustomTestCase):
         with tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.override(5):
             self.assertEqual(self.digest(), self.base)
 
+    def test_dp_session_port_does_not_change_the_digest(self):
+        self.write(
+            "sglang_tpu/dp_replicas.py",
+            "PORT = envs.SGLANG_TPU_DP_SESSION_PORT.get()\n",
+        )
+        with tpu_envs.SGLANG_TPU_DP_SESSION_PORT.override(50001):
+            first_digest = self.digest()
+        with tpu_envs.SGLANG_TPU_DP_SESSION_PORT.override(50002):
+            self.assertEqual(self.digest(), first_digest)
+
     def test_unkeyed_env_knobs_are_all_read_by_the_kernel_sources(self):
         # No stale entries: each unkeyed name is a real field the sources read.
         _, fields = compile_cache._scan_kernel_sources(
