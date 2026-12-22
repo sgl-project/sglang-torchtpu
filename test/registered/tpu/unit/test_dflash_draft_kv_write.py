@@ -576,6 +576,40 @@ class TestDflashMlaDraftKvWrite(CustomTestCase):
                 fused[layer], ref[layer], atol=0, rtol=0, msg=f"L{layer}"
             )
 
+    def test_verify_spills_and_skips(self):
+        """Verify writes committed rows only, splitting a commit at its page end:
+        blocks of 8 accept all (spilling into a non-adjacent page), none, up to the
+        page end, and part of a spill. The reference parks uncommitted tokens on
+        slot 0, which the fused write must leave alone."""
+        offsets, commits = torch.arange(8), torch.tensor([8, 0, 3, 5])
+        first = torch.tensor([[PAGE_SIZE - 4], [8], [PAGE_SIZE - 3], [PAGE_SIZE - 2]])
+        col = first + offsets  # row in the head page; >= PAGE_SIZE once spilled
+        head = torch.tensor([[5], [7], [3], [12]])
+        spill = torch.tensor([[9], [14], [1], [15]])  # never the page after head
+        loc2d = torch.where(col < PAGE_SIZE, head, spill) * PAGE_SIZE + col % PAGE_SIZE
+        fused, ref = _write_both(
+            draft_model=self.draft_model,
+            ref_fn=_mla_write_ref,
+            make_pool=lambda: _new_pool(
+                head_num=MLA_HEADS,
+                head_dim=MLA_NOPE + MLA_ROPE,
+                v_head_dim=MLA_V,
+                layer_num=MLA_LAYERS,
+            ),
+            hidden=MLA_HIDDEN,
+            cache_loc=torch.where(offsets < commits[:, None], loc2d, 0)
+            .reshape(-1)
+            .to(DEVICE),
+            positions=torch.arange(40000, 40032, device=DEVICE),
+            cache_loc_2d=loc2d.to(DEVICE),
+            commit_lens=commits.to(device=DEVICE, dtype=torch.int32),
+        )
+        for layer in range(MLA_LAYERS):
+            got, want = fused[layer].clone(), ref[layer].clone()
+            self.assertEqual(float(got[0, 0].abs().sum()), 0.0, f"L{layer} slot 0")
+            got[0, 0], want[0, 0] = 0, 0
+            torch.testing.assert_close(got, want, atol=0, rtol=0, msg=f"L{layer}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
