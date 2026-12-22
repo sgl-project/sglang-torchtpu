@@ -17,14 +17,11 @@ from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation.decoder_compile_policy import (
     KimiK3VLDecoderTpuCompilePolicy,
 )
-<<<<<<< HEAD
 from sglang_tpu.hooks.compile_boundaries import hook_specs as compile_boundary_hooks
-=======
 from sglang_tpu.hooks.kimi_k3_vision import (
     configure_k3_vl_model,
     stage_k3_image_features_to_host,
 )
->>>>>>> c905dd7adce ([Refactor] [TPU] models/kimi_k3: Move VL TPU flags and feature staging to hooks)
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
