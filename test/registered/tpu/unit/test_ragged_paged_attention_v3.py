@@ -727,6 +727,19 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
         # All 3 sequences are decode-only.
         self._run_and_compare(inputs, distribution=(3, 3, 3))
 
+    def test_decode_cached_page_boundaries(self):
+        # Empty, partial, and full cached pages, then a cache-only block
+        # followed by a partial page and the new token.
+        inputs = self._build_inputs(
+            [(1, 1), (10, 1), (17, 1), (38, 1)], noncontiguous_pages=True
+        )
+        self._run_and_compare(
+            inputs,
+            distribution=(4, 4, 4),
+            d_block_sizes=(1, 32, 1, 16),
+            check_live_cache=True,
+        )
+
     def test_extend_gqa(self):
         """GQA: num_q_heads=8, num_kv_heads=2 (group=4). Verifies the
         kernel's Q-heads-per-KV-head replication matches the reference's
