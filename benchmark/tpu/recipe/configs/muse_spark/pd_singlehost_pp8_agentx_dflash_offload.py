@@ -43,11 +43,11 @@ SWA_FULL_TOKENS_RATIO = float(os.environ.get("SWA_FULL_TOKENS_RATIO", "0.0625"))
 # Use hicache_ratio on PP8 prefill by default so every stage (5 vs 6 SWA layers
 # and stage 7's DRAFT_SWA) gets the exact same host token capacity. Optional
 # PREFILL_HICACHE_GB overrides it explicitly (e.g. for small-cache offload tests).
-PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "3.0"))
+PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "4.0"))
 _PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
-DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "72"))
-HICACHE_SWA_FRACTION = float(os.environ.get("HICACHE_SWA_FRACTION", "0.3"))
+DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "84"))
+HICACHE_SWA_FRACTION = float(os.environ.get("HICACHE_SWA_FRACTION", "0.38"))
 PP_LAYER_PARTITION = os.environ.get("SGLANG_PP_LAYER_PARTITION", "7,8,8,8,8,8,8,7")
 
 if CHUNK % 1024:
@@ -100,6 +100,9 @@ _COMMON_ENVS = {
     # prompts transfer without arena exhaustion.
     "SGLANG_RAIDEN_HOST_POOL_GB": os.environ.get("RAIDEN_HOST_POOL_GB", "128"),
     "SGLANG_RAIDEN_MAX_BLOCKS": os.environ.get("RAIDEN_MAX_BLOCKS", "512"),
+    "SGLANG_RAIDEN_CHUNK_TRANSFER_TIMEOUT_S": os.environ.get(
+        "SGLANG_RAIDEN_CHUNK_TRANSFER_TIMEOUT_S", "180"
+    ),
     "TPU_PREMAPPED_BUFFER_SIZE": "4294967296",
     "SGLANG_TIMEOUT_KEEP_ALIVE": "900",
     "SGLANG_SPEC_TP_SYNC": "rng",
@@ -117,6 +120,10 @@ PREFILL_CONFIG["server_args"].update(
     max_running_requests=int(
         os.environ.get("PREFILL_MAX_RUNNING", "32" if CHUNK >= 8192 else "64")
     ),
+    # Default pp_max_micro_batch_size is max_running_requests // pp_size (4),
+    # which caps each microbatch to 1 chunked + 3 short requests and leaves
+    # most of the 8192-token chunk unused during HoL-sharing passes.
+    pp_max_micro_batch_size=int(os.environ.get("PREFILL_PP_MAX_MICRO_BS", "16")),
     schedule_policy="fcfs",
     prefill_chunk_share_min_tokens=1024,
     hicache_ratio=PREFILL_HICACHE_RATIO,
@@ -136,6 +143,15 @@ PREFILL_CONFIG["server_args"].update(
 PREFILL_CONFIG["runtime_env"].update(
     **_COMMON_ENVS,
     SGLANG_TPU_MUSE_PP_PREFILL="1",
+    # Disable dynamic step-budget admission under chunk sharing: at long
+    # prefixes (e.g. 400k+), StepCostModel's default ~107ms target leaves
+    # negative spare after a 1024-token continuation chunk, rejecting every
+    # waiting request while PrefillChunkSharer still caps the chunk to 1024
+    # tokens. With static chunking, PrefillChunkSharer packs waiting short
+    # requests beside the continuing chunk up to CHUNK (8192) tokens.
+    SGLANG_TPU_PP_DYNAMIC_CHUNKS=os.environ.get(
+        "SGLANG_TPU_PP_DYNAMIC_CHUNKS", "0"
+    ),
     SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE=os.environ.get(
         "CHUNK_INSERT_STRIDE", "16384"
     ),
