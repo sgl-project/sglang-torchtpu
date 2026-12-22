@@ -622,6 +622,12 @@ class TpuEnvs:
     # bounded by the 8 hardware receive flags minus one spare). Lowering this
     # reduces landing-buffer HBM on tight stages such as the last PP stage.
     SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES = EnvInt(7)
+    # Buffered hand-off on disaggregated PP prefill: milliseconds PP0 paces each
+    # empty micro-batch slot while an earlier forward is still in flight, so PP0
+    # stays responsive to new arrivals instead of spinning straight into the
+    # output-collection barrier. Wakes immediately when new requests, bootstrap
+    # completions, PP7 outputs, or transfer-release consensus arrive. 0 disables.
+    SGLANG_TPU_PP_BUFFERED_EMPTY_SLOT_PACE_MS = EnvInt(200)
 
     # raiden KV-offload backend
     # Seconds a raiden DMA may stay pending, from each blocking wait or, when

@@ -306,7 +306,12 @@ class PPBufferedHandoff:
         self._post_count = 0
         self._post_total_s = 0.0
         self._post_max_s = 0.0
+        self._post_alloc_max_s = 0.0
+        self._post_recv_max_s = 0.0
+        self._post_max_send_phase = "idle"
         self._thread_posts = 0
+        # Diagnostic phase of the send helper thread ("idle" | "materialize" | "send").
+        self._send_phase = "idle"
         self._ones: dict[torch.dtype, torch.Tensor] = {}
         # Sends queued for the helper thread, the one in progress first.
         self._cv = threading.Condition()
@@ -415,19 +420,36 @@ class PPBufferedHandoff:
         the posting thread (for the post-time log)."""
         self._check_rows(transfer, rows)
         started = time.perf_counter()
+        send_phase = self._send_phase
         received = [
             self._transport.landing_buffer(
                 self._wire_shape(rows, width), dtype, self.device
             )
             for width, dtype in zip(self.widths, self.dtypes)
         ]
+        alloc_done = time.perf_counter()
         # The work does not wait for the data; the forward that reads the
         # tensors runs after they land.
         self._transport.recv_list(received, src=self.prev, tag=self._tag(transfer))
-        self._note_post(time.perf_counter() - started, threaded=threaded)
+        ended = time.perf_counter()
+        self._note_post(
+            ended - started,
+            threaded=threaded,
+            alloc_s=alloc_done - started,
+            recv_s=ended - alloc_done,
+            send_phase=send_phase,
+        )
         return tuple(received)
 
-    def _note_post(self, seconds: float, *, threaded: bool = False) -> None:
+    def _note_post(
+        self,
+        seconds: float,
+        *,
+        threaded: bool = False,
+        alloc_s: float = 0.0,
+        recv_s: float = 0.0,
+        send_phase: str = "idle",
+    ) -> None:
         """Track how long posting a receive takes (the allocation and a store
         round trip), on the scheduler thread or, when ``threaded``, on the
         posting thread. Every _POST_LOG_EVERY posts, log the mean and max of
@@ -436,20 +458,31 @@ class PPBufferedHandoff:
         self._post_count += 1
         self._thread_posts += int(threaded)
         self._post_total_s += seconds
-        self._post_max_s = max(self._post_max_s, seconds)
+        if seconds >= self._post_max_s:
+            self._post_max_s = seconds
+            self._post_max_send_phase = send_phase
+        self._post_alloc_max_s = max(self._post_alloc_max_s, alloc_s)
+        self._post_recv_max_s = max(self._post_recv_max_s, recv_s)
         if self._post_count % _POST_LOG_EVERY == 0:
             logger.info(
                 "buffered hand-off stage %d: %d receives posted; the last %d took "
-                "%.3f ms mean, %.3f ms max, %d of them on the posting thread",
+                "%.3f ms mean, %.3f ms max, %d of them on the posting thread "
+                "(alloc max %.3f ms, recv max %.3f ms, max_send_phase=%s)",
                 self.rank,
                 self._post_count,
                 _POST_LOG_EVERY,
                 1000 * self._post_total_s / _POST_LOG_EVERY,
                 1000 * self._post_max_s,
                 self._thread_posts,
+                1000 * self._post_alloc_max_s,
+                1000 * self._post_recv_max_s,
+                self._post_max_send_phase,
             )
             self._post_total_s = 0.0
             self._post_max_s = 0.0
+            self._post_alloc_max_s = 0.0
+            self._post_recv_max_s = 0.0
+            self._post_max_send_phase = "idle"
             self._thread_posts = 0
 
     def _note_wait(self, seconds: float) -> None:
@@ -715,10 +748,15 @@ class PPBufferedHandoff:
     def _send(self, transfer: int, outgoing: tuple[torch.Tensor, ...]) -> None:
         """Sends one transfer once its tensors exist on the device and returns
         when the copies are done; runs on the send thread."""
-        self._transport.materialize(outgoing)
-        self._transport.send_list(
-            list(outgoing), dst=self.next, tag=self._tag(transfer)
-        ).wait()
+        self._send_phase = "materialize"
+        try:
+            self._transport.materialize(outgoing)
+            self._send_phase = "send"
+            self._transport.send_list(
+                list(outgoing), dst=self.next, tag=self._tag(transfer)
+            ).wait()
+        finally:
+            self._send_phase = "idle"
 
     def _send_loop(self) -> None:
         while True:

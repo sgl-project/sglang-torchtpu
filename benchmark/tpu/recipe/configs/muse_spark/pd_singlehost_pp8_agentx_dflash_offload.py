@@ -174,6 +174,7 @@ for _opt_prefill_env in (
     "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF",
     "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH",
     "SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES",
+    "SGLANG_TPU_PP_BUFFERED_EMPTY_SLOT_PACE_MS",
 ):
     if os.environ.get(_opt_prefill_env):
         PREFILL_CONFIG["runtime_env"][_opt_prefill_env] = os.environ[_opt_prefill_env]

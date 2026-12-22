@@ -252,6 +252,11 @@ class TpuPipelineTransport:
         # the slot is reused, since the ring owns their serialized buffers.
         self.control_work: List[List[Any]] = [[] for _ in range(depth)]
         self.control_slot = 0
+        # Host-side counters for PP0 empty-slot pacing under PPBufferedHandoff.
+        self.batches_launched = 0
+        self.batches_collected = 0
+        self.outputs_sent = 0
+        self.empty_streak = 0
 
     @property
     def hands_off_after_launch(self) -> bool:
@@ -259,6 +264,11 @@ class TpuPipelineTransport:
         return getattr(self.wave, "hands_off_after_launch", False)
 
     def begin_iteration(self, has_forward: bool) -> None:
+        if has_forward:
+            self.batches_launched += 1
+            self.empty_streak = 0
+        else:
+            self.empty_streak += 1
         self.wave.begin_iteration(has_forward)
 
     def receive_batch(self, batch: ScheduleBatch):
