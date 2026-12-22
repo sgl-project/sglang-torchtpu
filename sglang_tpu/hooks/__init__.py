@@ -136,6 +136,7 @@ from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred, sampler_sync_undeferred
 from sglang_tpu.hooks.spec_worker import consult_in_tree_platform_worker
+from sglang_tpu.hooks.step_span_batch_stats import append_batch_stats_to_step_span
 from sglang_tpu.hooks.step_span_request_ids import append_request_ids_to_step_span
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
 from sglang_tpu.hooks.twolevel_allreduce import all_reduce as twolevel_all_reduce
@@ -557,6 +558,11 @@ HOOKS: list[tuple] = [
         "sglang.srt.managers.scheduler_components.profiler_manager.SchedulerProfilerManager._start_profile",
         start_tpu_profile_with_options,
         HookType.AROUND,
+    ),
+    (
+        "sglang.srt.observability.profile_utils.build_step_span_name",
+        append_batch_stats_to_step_span,
+        HookType.AFTER,
     ),
 ]
 
