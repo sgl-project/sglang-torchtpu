@@ -145,15 +145,27 @@ SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM=1
 
 Unsupported settings are refused, never run without the offload. An engine
 stops at start, naming the setting, with: a GDN/Mamba model, the unified KV
-pool, pipeline parallelism (`--pp-size` above 1) or the Raiden pipeline
-transfer, context or data parallelism,
-speculative decoding, `--sleep-on-idle`, a transfer or HiCache I/O backend
-other than `tpu-sync`, an
+pool, pipeline parallelism (`--pp-size` above 1) on decode or on non-hybrid
+models, context or data parallelism, unsupported speculative decoding (on
+Raiden, only no draft sidecar or an all-SWA windowed draft sidecar on a hybrid
+model is supported), `--sleep-on-idle`, a transfer or HiCache I/O backend
+other than `tpu-sync` or `raiden`, an
 L3 storage backend, HiCache or the radix cache off, the Rust radix tree, or a
 tpu-sync build without the host-to-host read API
 ([google/tpu-sync@32568d35](https://github.com/google/tpu-sync/commit/32568d35)
 or later). A pair fails its requests with the reason when the switch is on for
-one role only or when the roles differ in attention-TP size (resharding).
+one role only, when non-pipeline roles differ in attention-TP size (resharding),
+or when a pipeline pair mismatches worker counts, peer PP size, or paired host
+pool geometries.
+
+For PP prefill to TP decode offload over Raiden on a hybrid sliding-window
+model, enable `SGLANG_RAIDEN_PIPELINE_TRANSFER=1` on decode and set
+`SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE` to prefill's `--pp-size` (or rely on
+`SGLANG_PP_LAYER_PARTITION`, which infers it). Each decode attention-TP rank
+allocates an opaque host backing store matching its paired prefill PP stage's
+page geometry (with the last rank also backing an all-SWA windowed draft
+sidecar such as `PoolName.DRAFT_SWA` when present), and decode requires
+`--disaggregation-decode-host-receive-threshold >= 1.0`.
 
 On a hybrid sliding-window model (GPT-OSS) the offload also moves the last
 sliding window of each branch, through an SWA host pool on both roles. The

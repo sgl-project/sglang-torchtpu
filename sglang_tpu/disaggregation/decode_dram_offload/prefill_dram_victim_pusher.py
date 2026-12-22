@@ -97,15 +97,53 @@ class _PushInFlight(msgspec.Struct):
     first_page: int = 0
     # The decode did not answer before the timeout.
     no_reply: bool = False
+    # Under PP lockstep, pushes wait in a lightweight pre-registration stage
+    # ("push_prep", seq) until every PP stage confirms it holds the leaf and
+    # exported host metadata, avoiding Raiden source-pin leaks on partial miss.
+    awaiting_prep: bool = False
+    prep_ok: bool = False
+    prep_uuid: int = 0
+    prep_path: Optional[List[int]] = None
+    prep_pages: List[int] = msgspec.field(default_factory=list)
+    prep_swa_pages: List[int] = msgspec.field(default_factory=list)
+    prep_with_draft: bool = False
+    prep_metadata: Optional[List[bytes]] = None
+    prep_swa_metadata: Optional[List[bytes]] = None
+    prep_draft_swa_metadata: Optional[List[bytes]] = None
 
 
-def victim_transfer_id(prefill: str, seq: int, *, swa: bool = False) -> str:
+def victim_transfer_id(
+    prefill: str, seq: int, *, swa: bool = False, draft_swa: bool = False
+) -> str:
+    if draft_swa:
+        return f"victim:{prefill}:{seq}:draft_swa"
     return f"victim:{prefill}:{seq}" + (":swa" if swa else "")
 
 
 def _transfer_uuid(prefill: str, seq: int) -> int:
     digest = hashlib.blake2b(f"{prefill}:{seq}".encode(), digest_size=8).digest()
     return (int.from_bytes(digest, "little") & ((1 << 63) - 1)) or 1
+
+
+def _route_room_token(room: Optional[int]) -> int:
+    """Return a non-negative 63-bit token for the request room that bound a
+    route to its Decode instance (0 when unavailable).
+
+    Why we match on the request's ``bootstrap_room`` rather than
+    ``(decode_ip, decode_port)`` or ``decode_ip``:
+    - Each Decode TP rank binds its own ``rank_port``, so ``decode_port``
+      differs across PP0..PP(N-1) even for a single Decode instance.
+    - A multi-host Decode instance spans multiple ``decode_ip`` values across
+      its TP ranks.
+    - Every request's ``bootstrap_room`` is identical across all prefill ranks
+      (PP and TP) and maps 1-to-1 to a single Decode instance, so matching on
+      ``route_token`` prevents split pushes across Decode instances (including
+      co-located instances on the same IP) without false rejections.
+    """
+    if room is None:
+        return 0
+    digest = hashlib.blake2b(f"room:{int(room)}".encode(), digest_size=8).digest()
+    return (int.from_bytes(digest, "little") >> 1) or 1
 
 
 class PrefillDramVictimPusher:
@@ -123,8 +161,8 @@ class PrefillDramVictimPusher:
         # restarts cannot alias push labels on one decode.
         epoch = self._lockstep.reduce([[secrets.randbits(62)]], dist.ReduceOp.MIN)[0][0]
         self._namespace = f"{epoch:x}"
-        # Exact cached leaf -> (decode peer, semantic fingerprint). Weak keys
-        # disappear with eviction and retain independent shared-prefix branches.
+        # Exact cached leaf -> (decode peer, semantic fingerprint, route room token).
+        # Weak keys disappear with eviction and retain independent shared-prefix branches.
         self._routes = weakref.WeakKeyDictionary()
         self._pushes: Dict[int, _PushInFlight] = {}
         # Path length last pushed, or found unpushable, per session.
@@ -158,11 +196,15 @@ class PrefillDramVictimPusher:
         peer = self._channel.decode_peer(req.bootstrap_room)
         if peer is not None:
             req._pd_victim_decode_peer = peer
+            req._pd_victim_decode_room = int(req.bootstrap_room)
         self.track_host_leaf(req, on_decode=recalled)
 
     def track_host_leaf(self, req: Any, *, on_decode: bool = False) -> None:
         # Set by note_decode_of(); a request that never reached its commit has none.
         peer = getattr(req, "_pd_victim_decode_peer", None)
+        route_room = getattr(req, "_pd_victim_decode_room", None)
+        if route_room is None:
+            route_room = getattr(req, "bootstrap_room", None)
         node_id = req.last_node
         if node_id is None:
             # Matching can split a node, so every rank matches, with a peer or
@@ -180,6 +222,7 @@ class PrefillDramVictimPusher:
             self._routes[node] = (
                 peer,
                 push_manifest(tokens, node.key.extra_key, node.key.cache_salt),
+                _route_room_token(route_room),
             )
             if on_decode:
                 # Not pushed back at the length it was recalled at.
@@ -217,12 +260,47 @@ class PrefillDramVictimPusher:
         self._pushed_len.clear()
 
     def retire_settled_pushes(self) -> None:
-        """Retire the pushes whose outcome every rank has."""
+        """Retire the pushes whose outcome every rank has (and on PP, finish
+        async pre-registration readiness checks before registering sources)."""
         if not self._pushes:
             return
         self._channel.drain_host_reads()
         now = time.monotonic()
-        pushes = list(self._pushes.values())
+        if self._lockstep.is_pp:
+            prep_pushes = [p for p in self._pushes.values() if p.awaiting_prep]
+            if prep_pushes:
+                prep_items = []
+                for push in prep_pushes:
+                    timed_out = now - push.sent_at > _ACK_TIMEOUT_S
+                    ok = push.prep_ok and not timed_out
+                    prep_items.append((("push_prep", push.seq), [1, int(ok)]))
+                prep_agreed = self._lockstep.reduce_keyed_min(prep_items)
+                for push, (ready, all_ok) in zip(prep_pushes, prep_agreed):
+                    if not ready:
+                        continue
+                    push.awaiting_prep = False
+                    self._lockstep.clear_report(("push_prep", push.seq))
+                    if not all_ok:
+                        push.stored = False
+                        continue
+                    self._register_and_send_prepared_push(push)
+        pushes = [p for p in self._pushes.values() if not p.awaiting_prep]
+        if not pushes:
+            return
+        if self._lockstep.is_pp:
+            # If any downstream PP stage already failed locally (e.g. failed
+            # registration or send), cancel unposted sources on every stage
+            # immediately instead of waiting for _ACK_TIMEOUT_S.
+            cancel_flags = self._lockstep.reduce(
+                [
+                    [int(self._lockstep.has_peer_failure(("push_done", push.seq)))]
+                    for push in pushes
+                ],
+                dist.ReduceOp.MAX,
+            )
+            for push, (should_cancel,) in zip(pushes, cancel_flags):
+                if should_cancel and push.stored is None:
+                    push.stored = False
         rows = []
         for push in pushes:
             if push.stored is None:
@@ -252,7 +330,9 @@ class PrefillDramVictimPusher:
             )
         # A rank that failed makes every rank treat the push as declined, so
         # no tree diverges; the tail-push outcomes also count only on all ranks.
-        agreed = self._lockstep.reduce(rows, dist.ReduceOp.MIN)
+        agreed = self._lockstep.reduce_keyed_min(
+            [(("push_done", push.seq), row) for push, row in zip(pushes, rows)]
+        )
         for push, (settled, ok, missing, no_reply) in zip(pushes, agreed):
             if settled:
                 self.stats["stored" if ok else "declined"] += 1
@@ -271,24 +351,29 @@ class PrefillDramVictimPusher:
         prefix_missing: bool = False,
         no_reply: bool = False,
     ) -> None:
+        self._lockstep.clear_report(("push_prep", push.seq))
+        self._lockstep.clear_report(("push_done", push.seq))
         self._channel.forget_host_reads(push.read_ids)
         del self._pushes[push.seq]
         unlock_host_path(self._cache, push.locks)
         self._channel.forget_victim(push.seq)
         if stored:
-            self._record_held(push.leaf, push.decode)
-            # The decode holds the session now: its path here goes first in
-            # every eviction order.
-            self._victim_stamp = mark_next_victim(
-                self._cache, push.leaf.id, self._victim_stamp
-            )
+            if push.leaf is not None:
+                self._record_held(push.leaf, push.decode)
+                # The decode holds the session now: its path here goes first in
+                # every eviction order.
+                self._victim_stamp = mark_next_victim(
+                    self._cache, push.leaf.id, self._victim_stamp
+                )
         elif push.first_page and prefix_missing:
             # The decode dropped the prefix: push the session whole next time.
             self.stats["prefix_missing"] += 1
-            self._forget_held(push.leaf, push.decode)
-            self._pushed_len.pop(push.leaf, None)
+            if push.leaf is not None:
+                self._forget_held(push.leaf, push.decode)
+                self._pushed_len.pop(push.leaf, None)
         elif push.first_page and no_reply:
-            self._no_tail_pushes.add(push.decode)
+            if push.decode is not None:
+                self._no_tail_pushes.add(push.decode)
 
     def _path_nodes(self, node: Any) -> List[Any]:
         """The nodes from the root's child down to ``node``."""
@@ -339,16 +424,20 @@ class PrefillDramVictimPusher:
             else None
         )
         # [picked, the leaf's fingerprint (2 values), its tokens, its host
-        # pages, its window pages, the pages the decode holds]
-        row = [0, 0, 0, 0, 0, 0, 0]
+        # pages, its window pages, its decode-route token, the pages the decode
+        # holds]
+        row = [0, 0, 0, 0, 0, 0, 0, 0]
         if picked is not None:
             decode, leaf, path, pages, swa_pages = picked
+            route = self._routes.get(leaf)
+            route_token = route[2] if route is not None else 0
             row = [
                 1,
                 *push_manifest(path, leaf.key.extra_key, leaf.key.cache_salt),
                 len(path),
                 len(pages),
                 len(swa_pages),
+                route_token,
                 self._held_prefix_pages(leaf, decode, len(pages)),
             ]
         low, high = self._lockstep.min_max(row)
@@ -356,19 +445,49 @@ class PrefillDramVictimPusher:
         if not low[0] or low[:-1] != high[:-1]:
             return
         first_page = low[-1]
-        pages = pages[first_page:]
-        # Not again at this length, stored or not.
-        self._pushed_len[leaf] = len(path)
+        if self._lockstep.is_pp:
+            target_fp = (low[1], low[2])
+            target_tokens, target_pages, target_swa_pages = low[3], low[4], low[5]
+            target_route_token = low[6]
+            picked_route = self._routes.get(picked[1]) if picked is not None else None
+            picked_route_token = picked_route[2] if picked_route is not None else 0
+            if picked is None or (
+                push_manifest(
+                    picked[2], picked[1].key.extra_key, picked[1].key.cache_salt
+                )
+                != target_fp
+                or len(picked[2]) != target_tokens
+                or len(picked[3]) != target_pages
+                or len(picked[4]) != target_swa_pages
+                or picked_route_token != target_route_token
+            ):
+                picked = self._find_host_leaf_by_manifest(
+                    target_fp,
+                    target_tokens,
+                    target_pages,
+                    target_swa_pages,
+                    target_route_token,
+                )
         seq = self._next_seq
         self._next_seq += 1
         uuid = _transfer_uuid(self._namespace, seq)
+        if picked is not None:
+            decode, leaf, path, pages, swa_pages = picked
+            pages = pages[first_page:]
+            # Not again at this length, stored or not.
+            self._pushed_len[leaf] = len(path)
+            locks = lock_host_path(self._cache, leaf)
+        else:
+            decode = leaf = path = None
+            pages, swa_pages, locks = [], [], []
         push = _PushInFlight(
             seq=seq,
             leaf=leaf,
-            locks=lock_host_path(self._cache, leaf),
+            locks=locks,
             sent_at=time.monotonic(),
             decode=decode,
             first_page=first_page,
+            stored=False if picked is None else None,
         )
         self._pushes[seq] = push
         self.stats["started"] += 1
@@ -377,49 +496,195 @@ class PrefillDramVictimPusher:
             self.stats["tail_pages_skipped"] += first_page
         # Snapshot under the same host pin as the KV read. A metadata owner may
         # need to resolve an outstanding seal before the page can leave.
-        metadata = swa_metadata = None
-        try:
-            metadata = self._channel.export_host_metadata(pages)
-            swa_metadata = self._channel.export_host_metadata(swa_pages, swa=True)
-        except Exception:  # noqa: BLE001 - all ranks decline before registering
-            logger.exception("Cannot export host metadata for victim push %s", seq)
-        if not self._lockstep.all(metadata is not None and swa_metadata is not None):
+        with_draft = bool(swa_pages) and (
+            getattr(self._channel, "has_draft_swa", False) is True
+        )
+        metadata = swa_metadata = draft_swa_metadata = None
+        if picked is not None:
+            try:
+                metadata = self._channel.export_host_metadata(pages)
+                swa_metadata = self._channel.export_host_metadata(swa_pages, swa=True)
+                draft_swa_metadata = (
+                    self._channel.export_host_metadata(swa_pages, draft_swa=True)
+                    if with_draft
+                    else []
+                )
+            except Exception:  # noqa: BLE001 - all ranks decline before registering
+                logger.exception("Cannot export host metadata for victim push %s", seq)
+        local_meta_ok = (
+            picked is not None
+            and metadata is not None
+            and swa_metadata is not None
+            and draft_swa_metadata is not None
+        )
+        if self._lockstep.is_pp:
+            # Agree asynchronously across all PP stages BEFORE registering
+            # Raiden read sources so a downstream stage missing the leaf/backup
+            # never pins PP0..PP(k-1) host sources for the 60s transfer timeout.
+            push.awaiting_prep = True
+            push.prep_ok = local_meta_ok
+            push.prep_uuid = uuid
+            push.prep_path = path
+            push.prep_pages = pages
+            push.prep_swa_pages = swa_pages
+            push.prep_with_draft = with_draft
+            push.prep_metadata = metadata
+            push.prep_swa_metadata = swa_metadata
+            push.prep_draft_swa_metadata = draft_swa_metadata
+            push.stored = None
+            self._lockstep.report(("push_prep", seq), [1, int(local_meta_ok)])
+            return
+        agreed_meta_ok = self._lockstep.all(local_meta_ok)
+        if not agreed_meta_ok:
             push.stored = False
             return
-        push.registered = self._register_leaf_pages(push, uuid, pages, swa_pages)
-        if not self._lockstep.all(push.registered) or not (
-            self._channel.send_victim_push(
-                decode=decode,
-                prefill=self._namespace,
-                seq=seq,
-                tokens=path,
-                blocks=pages,
-                swa_blocks=swa_pages,
-                uuid=uuid,
-                extra_key=leaf.key.extra_key,
-                cache_salt=leaf.key.cache_salt,
-                page_metadata=metadata,
-                swa_page_metadata=swa_metadata,
-                first_page=first_page,
-            )
-        ):
+        if local_meta_ok:
+            push.registered = self._register_leaf_pages(push, uuid, pages, swa_pages)
+        agreed_reg = self._lockstep.all(push.registered)
+        if not agreed_reg or not local_meta_ok or not push.registered:
+            push.stored = False
+            return
+        send_kwargs: Dict[str, Any] = dict(
+            decode=decode,
+            prefill=self._namespace,
+            seq=seq,
+            tokens=path,
+            blocks=pages,
+            swa_blocks=swa_pages,
+            uuid=uuid,
+            extra_key=leaf.key.extra_key,
+            cache_salt=leaf.key.cache_salt,
+            page_metadata=metadata,
+            swa_page_metadata=swa_metadata,
+            first_page=first_page,
+        )
+        if with_draft:
+            send_kwargs["draft_swa_page_metadata"] = draft_swa_metadata
+        if not self._channel.send_victim_push(**send_kwargs):
+            push.stored = False
+
+    def _register_and_send_prepared_push(self, push: _PushInFlight) -> None:
+        """Register host pages and send VICTIM_PUSH once all PP stages agreed."""
+        pages = push.prep_pages
+        swa_pages = push.prep_swa_pages
+        path = push.prep_path
+        metadata = push.prep_metadata
+        swa_metadata = push.prep_swa_metadata
+        draft_swa_metadata = push.prep_draft_swa_metadata
+        with_draft = push.prep_with_draft
+        # Drop references to large lists once sent or failed.
+        push.prep_path = None
+        push.prep_pages = []
+        push.prep_swa_pages = []
+        push.prep_metadata = None
+        push.prep_swa_metadata = None
+        push.prep_draft_swa_metadata = None
+        if not push.prep_ok or push.leaf is None or path is None:
+            push.stored = False
+            return
+        push.registered = self._register_leaf_pages(
+            push, push.prep_uuid, pages, swa_pages
+        )
+        if not push.registered:
+            push.stored = False
+            return
+        send_kwargs: Dict[str, Any] = dict(
+            decode=push.decode,
+            prefill=self._namespace,
+            seq=push.seq,
+            tokens=path,
+            blocks=pages,
+            swa_blocks=swa_pages,
+            uuid=push.prep_uuid,
+            extra_key=push.leaf.key.extra_key,
+            cache_salt=push.leaf.key.cache_salt,
+            page_metadata=metadata,
+            swa_page_metadata=swa_metadata,
+            first_page=push.first_page,
+        )
+        if with_draft:
+            send_kwargs["draft_swa_page_metadata"] = draft_swa_metadata
+        if not self._channel.send_victim_push(**send_kwargs):
             push.stored = False
 
     def _register_leaf_pages(
         self, push: _PushInFlight, uuid: int, pages: List[int], swa_pages: List[int]
     ) -> bool:
         """Register the leaf's host pages as the sources of the decode's reads:
-        the full pages, and on a hybrid model the window pages under the same
-        UUID on their own pool. An accepted registration stays in ``read_ids``
-        when a later one is refused: it drains before the push settles."""
+        the full pages, and on a hybrid model the window pages (plus optional
+        windowed draft sidecar sharing SWA page ids) under the same UUID on
+        their own pools. Any registration accepted before a later one fails is
+        provably unpublished (VICTIM_PUSH is never sent) and withdrawn
+        immediately when the channel supports it."""
+
+        def _withdraw_on_failure() -> bool:
+            withdraw = getattr(self._channel, "withdraw_unpublished_reads", None)
+            if callable(withdraw) and push.read_ids:
+                withdraw(list(push.read_ids))
+                push.read_ids.clear()
+            return False
+
         for swa, part in ((False, pages), (True, swa_pages)):
             if not part:
                 continue
             read_id = victim_transfer_id(self._namespace, push.seq, swa=swa)
             if not self._channel.register_host_read(read_id, uuid, part, swa=swa):
-                return False
+                return _withdraw_on_failure()
+            push.read_ids.append(read_id)
+        if swa_pages and (getattr(self._channel, "has_draft_swa", False) is True):
+            read_id = victim_transfer_id(self._namespace, push.seq, draft_swa=True)
+            if not self._channel.register_host_read(
+                read_id, uuid, swa_pages, draft_swa=True
+            ):
+                return _withdraw_on_failure()
             push.read_ids.append(read_id)
         return True
+
+    def _find_host_leaf_by_manifest(
+        self,
+        target_fp: Tuple[int, int],
+        target_tokens: int,
+        target_pages: int,
+        target_swa_pages: int,
+        target_route_token: Optional[int] = None,
+    ) -> Optional[Tuple[Tuple[str, int], Any, List[int], List[int], List[int]]]:
+        """Resolve the exact leaf chosen by PP0 on a downstream PP stage.
+
+        When ``target_route_token`` is supplied, also require the leaf's bound
+        Decode route token to match PP0's so a session switching Decode
+        instances in multi-Decode deployments can never split one victim push
+        across two different Decode servers.
+        """
+        busy = {push.leaf for push in self._pushes.values()}
+        for node, (peer, fingerprint, route_token) in list(self._routes.items()):
+            if fingerprint != target_fp or node in busy:
+                continue
+            if target_route_token is not None and route_token != target_route_token:
+                continue
+            if not is_live_host_backed_leaf(self._cache, node):
+                continue
+            tokens = path_token_count(self._cache, node)
+            if tokens != target_tokens:
+                continue
+            swa_pages = window_host_pages(
+                self._cache,
+                self._swa_host_pool,
+                node,
+                tokens=tokens,
+                window_tokens=self._window_tokens,
+            )
+            if swa_pages is None or len(swa_pages) != target_swa_pages:
+                continue
+            pages = host_pages(self._cache, self._host_pool, node)
+            if pages is None or len(pages) != target_pages:
+                continue
+            path = path_tokens(self._cache, node)
+            if (
+                push_manifest(path, node.key.extra_key, node.key.cache_salt)
+                == target_fp
+            ):
+                return peer, node, path, pages, swa_pages
+        return None
 
     def _pick_coldest_host_leaf(
         self,
@@ -430,7 +695,7 @@ class PrefillDramVictimPusher:
         is a candidate again once it completed."""
         busy = {push.leaf for push in self._pushes.values()}
         candidates = []
-        for node, (peer, fingerprint) in list(self._routes.items()):
+        for node, (peer, fingerprint, _route_token) in list(self._routes.items()):
             pushable = is_live_host_backed_leaf(self._cache, node)
             if pushable is None:
                 self._routes.pop(node, None)

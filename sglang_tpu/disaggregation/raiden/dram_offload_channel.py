@@ -47,6 +47,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
     HostPageMetadata,
     discard_host_page_metadata,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import push_manifest
 from sglang_tpu.disaggregation.raiden import sender as raiden_sender
 from sglang_tpu.disaggregation.raiden.common import _tcp_endpoint, logger
 from sglang_tpu.disaggregation.raiden.serde import (
@@ -282,8 +283,11 @@ class DramOffloadChannel:
         self._replies: Dict[int, Optional[bool]] = {}
         # Push, prefill: the declined tail pushes whose prefix the decode lacked.
         self._prefix_missing: set = set()
-        # Push, decode: pushes received and not yet taken, by (prefill, seq).
+        # Push, decode: pushes received and not yet taken, by (prefill, seq),
+        # along with listener-precomputed blake2b agreement manifests so the
+        # decode scheduler main thread never hashes long token lists inline.
         self._pushes: Dict[Tuple[str, int], VictimPush] = {}
+        self._push_manifests: Dict[Tuple[str, int], Tuple[Any, ...]] = {}
 
     @property
     def _lock(self) -> Any:
@@ -1019,23 +1023,46 @@ class DramOffloadChannel:
                 if ack.prefix_missing:
                     self._prefix_missing.add(ack.seq)
 
-    def _on_victim_push(self, msg: List[bytes]) -> None:
-        push = VictimPush.from_frames(msg)
+    def _store_received_push(self, push: VictimPush) -> None:
+        """Precompute the agreement manifest on the ZMQ listener thread before
+        acquiring ``_lock`` (``mgr._state_lock``), then publish both atomically."""
+        key = (push.prefill, push.seq)
+        manifest = (
+            *key,
+            *push_manifest(
+                push.tokens,
+                push.extra_key,
+                push.cache_salt,
+                len(push.blocks),
+                len(push.swa_blocks),
+                push.first_page,
+            ),
+        )
         with self._lock:
-            self._pushes[(push.prefill, push.seq)] = push
+            self._pushes[key] = push
+            self._push_manifests[key] = manifest
+
+    def _on_victim_push(self, msg: List[bytes]) -> None:
+        self._store_received_push(VictimPush.from_frames(msg))
 
     def _on_victim_tail_push(self, msg: List[bytes]) -> None:
-        push = VictimTailPush.from_frames(msg)
-        with self._lock:
-            self._pushes[(push.prefill, push.seq)] = push
+        self._store_received_push(VictimTailPush.from_frames(msg))
 
     def received_pushes(self) -> Dict[Tuple[str, int], VictimPush]:
         """Pushes received and not yet taken."""
         with self._lock:
             return dict(self._pushes)
 
+    def precomputed_push_manifest(
+        self, key: Tuple[str, int]
+    ) -> Optional[Tuple[Any, ...]]:
+        """Agreement manifest precomputed on the listener thread for ``key``."""
+        with self._lock:
+            return self._push_manifests.get(key)
+
     def take_push(self, key: Tuple[str, int]) -> Optional[VictimPush]:
         with self._lock:
+            self._push_manifests.pop(key, None)
             return self._pushes.pop(key, None)
 
     def send_victim_ack(

@@ -43,6 +43,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher im
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     anchor_host_pool,
     deletion_orphans_host_only_child,
+    draft_swa_host_pool,
     swa_host_pool,
     window_tokens,
 )
@@ -52,6 +53,11 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
 )
 from sglang_tpu.disaggregation.decode_dram_offload.startup_validation import (
     validate_engine_args,
+)
+from sglang_tpu.pd_decode_swa_hicache import (
+    has_separate_opaque_offload_cache,
+    opaque_offload_cache_of,
+    uses_opaque_peer_host_cache,
 )
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
@@ -82,20 +88,38 @@ def attach_dram_offload_extension(
 ) -> DramOffloadExtension:
     """Extend the L2 controller to peer DRAM over the P/D backend's channel.
     A decode passes its transfer queue."""
-    host_pool, swa_pool = anchor_host_pool(cache), swa_host_pool(cache)
-    channel.bind_host_pools(
-        host_pool, swa_pool, retain_metadata=decode_queue is not None
-    )
+    host_pool = anchor_host_pool(cache)
+    swa_pool = swa_host_pool(cache)
+    draft_swa_pool = draft_swa_host_pool(cache)
+    bind_kwargs: dict[str, Any] = {"retain_metadata": decode_queue is not None}
+    if draft_swa_pool is not None:
+        channel.bind_host_pools(host_pool, swa_pool, draft_swa_pool, **bind_kwargs)
+    else:
+        channel.bind_host_pools(host_pool, swa_pool, **bind_kwargs)
     page_size = int(scheduler.token_to_kv_pool_allocator.page_size)
+    lockstep = RankLockstep.of(scheduler)
     ctx = DramOffloadWorkerContext(
         cache=cache,
         host_pool=host_pool,
         page_size=page_size,
         channel=channel,
-        lockstep=RankLockstep.of(scheduler),
+        lockstep=lockstep,
         swa_host_pool=swa_pool,
         window_tokens=window_tokens(cache, page_size),
     )
+    if (
+        decode_queue is None
+        and lockstep.is_pp
+        and hasattr(channel, "set_on_offer_accepted")
+    ):
+        # Report recall offers to PP0 as soon as the ZMQ listener accepts them,
+        # avoiding pipeline-depth latency on offer agreement.
+        channel.set_on_offer_accepted(
+            lambda room, blocks, swa_blocks: lockstep.report(
+                ("offer", room),
+                [1, len(blocks), -len(blocks), len(swa_blocks), -len(swa_blocks)],
+            )
+        )
     extension = (
         PrefillDramOffloadExtension(
             recall=PrefillDramPrefixPuller(ctx), push=PrefillDramVictimPusher(ctx)
@@ -111,7 +135,7 @@ def attach_dram_offload_extension(
 
 
 def _extension(cache: Any) -> Optional[DramOffloadExtension]:
-    controller = cache.cache_controller
+    controller = opaque_offload_cache_of(cache).cache_controller
     if isinstance(controller, TpuDMAHybridCacheController):
         return controller.decode_dram_extension
     return None
@@ -122,6 +146,7 @@ def _settle_host_transfers(extension: DramOffloadExtension) -> None:
     release) must still retire the transfers in flight, or the engine never
     goes idle."""
     if isinstance(extension, PrefillDramOffloadExtension):
+        extension.recall._lockstep.begin_step()
         extension.recall.free_settled_host_landings()
         extension.push.retire_settled_pushes()
     else:
@@ -150,8 +175,12 @@ def _release_all(extension: DramOffloadExtension) -> None:
 def _decode_add(
     upstream: Callable, queue: DecodePreallocQueue, req: Any, *args, **kwargs
 ):
-    """Wraps ``DecodePreallocQueue.add``: the decode caches only pushed sessions."""
-    req.skip_radix_cache_insert = True
+    """Wraps ``DecodePreallocQueue.add``: in single-tree decode DRAM offload,
+    the decode caches only pushed sessions; when paired with a decoupled opaque
+    PP-peer host backing store, Decode caches its own finished requests in its
+    separate HBM-only radix tree."""
+    if not has_separate_opaque_offload_cache(getattr(queue, "tree_cache", None)):
+        req.skip_radix_cache_insert = True
     return upstream(queue, req, *args, **kwargs)
 
 
@@ -173,8 +202,14 @@ def _decode_init_kv_manager(upstream: Callable, queue: DecodePreallocQueue) -> A
     """Wraps ``DecodePreallocQueue._init_kv_manager``: as on the prefill."""
     validate_engine_args(role="decode", scheduler=queue.scheduler)
     manager = upstream(queue)
+    offload_cache = opaque_offload_cache_of(queue.tree_cache)
+    if offload_cache is not queue.tree_cache:
+        # Decode's primary radix tree is device-only HBM; opaque PP-stage DRAM
+        # pages live in the decoupled backing store and are never locally
+        # restored via Decode's L2/L3 HiCache load-back state machine.
+        queue.scheduler.enable_decode_hicache = False
     attach_dram_offload_extension(
-        cache=queue.tree_cache,
+        cache=offload_cache,
         channel=manager.dram_offload_channel,
         scheduler=queue.scheduler,
         decode_queue=queue.transfer_queue,
@@ -187,6 +222,7 @@ def _move_bootstrapped(upstream: Callable, queue: Any, *args, **kwargs) -> Any:
     end before the step, settle the requests that left bootstrap after it."""
     scheduler = queue.scheduler
     extension = _extension(scheduler.tree_cache)
+    extension.recall._lockstep.begin_step()
     serving = (
         bool(queue.queue or scheduler.waiting_queue)
         or not scheduler.running_batch.is_empty()
@@ -245,7 +281,10 @@ def _send_kv_metadata(
     PULL_REQ names the pages. Every rank pre-allocates the same requests in the
     same order in a step, so the host pins agree; a request the decode holds no
     page of (a host receive included) offers nothing."""
-    if kwargs["decode_prefix_len"] >= page_size:
+    if kwargs["decode_prefix_len"] >= page_size or (
+        uses_opaque_peer_host_cache(queue.tree_cache)
+        and kwargs.get("destination") is None
+    ):
         _extension(queue.tree_cache).source.offer_host_prefix(decode_req)
     return upstream(queue, decode_req, kv_indices, page_size, *args, **kwargs)
 
@@ -316,10 +355,22 @@ def _release_memory_occupation_weights(upstream: Callable, updater: Any, recv_re
     which asserts an idle engine: first let the transfers in flight settle, in
     step on every rank."""
     scheduler = updater.scheduler
+    extension = _extension(scheduler.tree_cache)
+    if (
+        isinstance(extension, PrefillDramOffloadExtension)
+        and getattr(getattr(extension.recall, "_lockstep", None), "is_pp", False)
+        is True
+    ):
+        # On PP prefill, calling _settle_host_transfers in a nested loop
+        # opens a new PPSyncSendWindow round per tick before PP0 forwards
+        # recv_reqs to PP1, exhausting the send window. Let upstream's
+        # is_fully_idle() refuse while transfers drain on ordinary scheduler
+        # iterations instead.
+        return upstream(updater, recv_req)
     for _ in range(_RELEASE_SETTLE_STEPS):
         if not _holds_pages_outside_tree(scheduler):
             break
-        _settle_host_transfers(_extension(scheduler.tree_cache))
+        _settle_host_transfers(extension)
         time.sleep(0.05)
     return upstream(updater, recv_req)
 
@@ -345,17 +396,39 @@ def _checkpoint(upstream, cache, req, **kwargs):
 
 def _reset_cache(upstream, cache):
     """Wraps ``UnifiedRadixCache.reset``: let go of every page held outside
-    the tree first."""
+    the tree first, and also reset a decoupled opaque PP-peer host store."""
     extension = _extension(cache)
     if extension is not None:
         _release_all(extension)
+    offload_cache = opaque_offload_cache_of(cache)
+    if offload_cache is not cache:
+        upstream(offload_cache)
     return upstream(cache)
+
+
+def _log_hicache_stats(upstream: Callable, reporter: Any) -> Any:
+    """Wraps ``SchedulerMetricsReporter._log_hicache_stats``: when Decode's
+    HBM radix tree is decoupled from its opaque PP-peer host backing store,
+    read host-pool occupancy from the backing store."""
+    scheduler = reporter.scheduler
+    tree_cache = getattr(scheduler, "tree_cache", None)
+    offload_cache = opaque_offload_cache_of(tree_cache)
+    if offload_cache is tree_cache:
+        return upstream(reporter)
+    scheduler.tree_cache = offload_cache
+    try:
+        return upstream(reporter)
+    finally:
+        scheduler.tree_cache = tree_cache
 
 
 def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
     # Imported here: these modules are heavy and installs run early.
     from sglang.srt.disaggregation.prefill import PrefillBootstrapQueue
     from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.scheduler_components.metrics_reporter import (
+        SchedulerMetricsReporter,
+    )
     from sglang.srt.managers.scheduler_components.weight_updater import (
         SchedulerWeightUpdaterManager,
     )
@@ -375,6 +448,11 @@ def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
             _release_memory_occupation,
         ),
         (Scheduler, "is_fully_idle", _is_fully_idle),
+        (
+            SchedulerMetricsReporter,
+            "_log_hicache_stats",
+            _log_hicache_stats,
+        ),
         (
             SchedulerWeightUpdaterManager,
             "release_memory_occupation",

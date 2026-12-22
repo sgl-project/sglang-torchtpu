@@ -55,11 +55,6 @@ _UNSUPPORTED = (
         False,
         "--enable-hierarchical-cache",
     ),
-    (
-        "scheduler.server_args.pp_size",
-        2,
-        "pipeline parallelism is not supported (--pp-size 2)",
-    ),
     ("scheduler.server_args.dp_size", 2, "data parallelism"),
     ("scheduler.server_args.attn_dp_size", 2, "data parallelism"),
 )
@@ -204,7 +199,7 @@ class TestEngineRefusals(CustomTestCase):
         ):
             validate_engine_as(engine, role="decode")
 
-    def test_pipeline_transfer_env_is_refused_on_the_decode(self):
+    def test_pipeline_transfer_env_is_refused_on_the_decode_without_peer_pp(self):
         engine = supported_engine()
         with patch.dict("os.environ", {"SGLANG_RAIDEN_PIPELINE_TRANSFER": "1"}):
             validate_engine_as(engine, role="prefill")
@@ -213,6 +208,134 @@ class TestEngineRefusals(CustomTestCase):
                 "SGLANG_RAIDEN_PIPELINE_TRANSFER",
             ):
                 validate_engine_as(engine, role="decode")
+
+    def test_pipeline_parallelism_is_allowed_on_prefill_and_refused_on_decode(self):
+        engine = supported_engine()
+        engine.scheduler.server_args.pp_size = 8
+        # Non-hybrid PP offload is refused until non-hybrid opaque decode backing exists.
+        with self.assertRaisesRegex(
+            startup_validation.UnsupportedDramOffloadConfig,
+            "hybrid SWA model",
+        ):
+            validate_engine_as(engine, role="prefill")
+        engine.scheduler.model_config.is_hybrid_swa = True
+        engine.scheduler.tree_cache.tree_core.has_swa_host_pool = True
+        validate_engine_as(engine, role="prefill")
+        with self.assertRaisesRegex(
+            startup_validation.UnsupportedDramOffloadConfig,
+            r"pipeline parallelism is not supported on decode \(--pp-size 8\)",
+        ):
+            validate_engine_as(engine, role="decode")
+
+    @parameterized.expand(
+        [
+            ("pp8_tp8_ok", 8, "8", 1.0, True, True, ""),
+            ("pp4_tp8_ok", 8, "4", 1.0, True, True, ""),
+            ("pp8_tp8_non_hybrid_refused", 8, "8", 1.0, False, False, "hybrid SWA"),
+            ("pp3_tp8_bad_div", 8, "3", 1.0, True, False, "dividing --tp-size"),
+            ("pp8_tp4_too_small", 4, "8", 1.0, True, False, "dividing --tp-size"),
+            (
+                "pp8_tp8_low_host_recv_threshold",
+                8,
+                "8",
+                0.5,
+                True,
+                False,
+                "host-receive-threshold >= 1.0",
+            ),
+        ]
+    )
+    def test_pipeline_decode_peer_pp_and_host_receive_validation(
+        self,
+        _name,
+        tp_size,
+        peer_pp,
+        host_recv_threshold,
+        is_hybrid_swa,
+        should_pass,
+        expected_msg,
+    ):
+        engine = supported_engine()
+        engine.scheduler.server_args.tp_size = tp_size
+        engine.disagg.disaggregation_decode_host_receive_threshold = host_recv_threshold
+        engine.scheduler.model_config.is_hybrid_swa = is_hybrid_swa
+        engine.scheduler.tree_cache.tree_core.has_swa_host_pool = is_hybrid_swa
+        with (
+            SWITCH.override(True),
+            patch.dict(
+                "os.environ",
+                {
+                    "SGLANG_RAIDEN_PIPELINE_TRANSFER": "1",
+                    "SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE": peer_pp,
+                },
+            ),
+        ):
+            if should_pass:
+                validate_engine_as(engine, role="decode")
+            else:
+                with self.assertRaisesRegex(
+                    startup_validation.UnsupportedDramOffloadConfig,
+                    expected_msg,
+                ):
+                    validate_engine_as(engine, role="decode")
+
+    @parameterized.expand(
+        [
+            ("all_swa_sidecar_allowed", True, "sidecar", False, 1, 0, True),
+            ("full_draft_sidecar_refused", True, "sidecar", True, 1, 0, False),
+            ("non_hybrid_sidecar_refused", False, "sidecar", False, 1, 0, False),
+            ("non_last_pp_no_draft_allowed", True, None, False, 8, 3, True),
+            ("last_pp_no_draft_refused", True, None, False, 8, 7, False),
+            ("mode_none_allowed", True, "none", False, 1, 0, True),
+        ]
+    )
+    def test_raiden_speculative_validation(
+        self,
+        _name,
+        hybrid_swa,
+        draft_mode,
+        has_full_draft_pool,
+        pp_size,
+        pp_rank,
+        should_pass,
+    ):
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+        from sglang.srt.speculative.base_spec_worker import (
+            HiCacheDraftMode,
+            HiCacheDraftPlan,
+        )
+
+        engine = supported_engine()
+        engine.scheduler.model_config.is_hybrid_swa = hybrid_swa
+        engine.scheduler.tree_cache.tree_core.has_swa_host_pool = hybrid_swa
+        engine.scheduler.server_args.page_size = 64
+        engine.scheduler.server_args.pp_size = pp_size
+        engine.scheduler.pp_size = pp_size
+        engine.scheduler.pp_rank = pp_rank
+        engine.scheduler.spec_algorithm = SimpleNamespace(
+            name="DFLASH",
+            is_none=lambda: False,
+            supports_pd_decode_swa_hicache=lambda: True,
+        )
+        if draft_mode is None:
+            engine.scheduler.draft_worker = None
+        else:
+            engine.scheduler.draft_worker = SimpleNamespace(
+                hicache_draft_plan=HiCacheDraftPlan(mode=HiCacheDraftMode(draft_mode))
+            )
+        engine.scheduler.tree_cache.host_pool_group = SimpleNamespace(
+            get_pool=lambda name: (
+                object() if (name == PoolName.DRAFT and has_full_draft_pool) else None
+            )
+        )
+        if should_pass:
+            validate_engine_as(engine, role="prefill")
+        else:
+            with self.assertRaisesRegex(
+                startup_validation.UnsupportedDramOffloadConfig,
+                "speculative decoding",
+            ):
+                validate_engine_as(engine, role="prefill")
 
 
 class TestPatchActivation(CustomTestCase):
@@ -322,7 +445,7 @@ class TestEngineRefusalsExtra(CustomTestCase):
         with self.assertRaises(
             startup_validation.UnsupportedDramOffloadConfig
         ) as raised:
-            validate_engine_as(engine)
+            validate_engine_as(engine, role="decode")
         self.assertIn("--enable-unified-memory", str(raised.exception))
         self.assertIn("pipeline parallelism", str(raised.exception))
 
