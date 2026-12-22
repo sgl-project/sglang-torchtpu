@@ -21,6 +21,7 @@ from sglang.test.layer_ut_utils import init_single_process_dist
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.kda_layout import kda_packed_weights_shape
 from sglang_tpu.kimi_k3.kda_weights import bind_packed_kda_weights
+from sglang_tpu.kimi_k3.post_load import bind_tpu_post_load
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
@@ -121,6 +122,13 @@ class TestKimiK3ConstructOnTpu(CustomTestCase):
         tpu_flag = patch.object(kimi_k3, "_is_tpu", True)
         tpu_flag.start()
         cls.addClassCleanup(tpu_flag.stop)
+        post_load = patch.object(
+            kimi_k3.current_platform,
+            "process_model_after_loading",
+            side_effect=bind_tpu_post_load,
+        )
+        post_load.start()
+        cls.addClassCleanup(post_load.stop)
 
     def test_moe_hands_topk_output_to_experts(self):
         """Experts get TopK's output and keep DeepEPMoE's signature. TopK reads
