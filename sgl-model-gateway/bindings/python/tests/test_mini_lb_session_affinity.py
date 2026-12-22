@@ -14,6 +14,7 @@ from sglang_router import mini_lb
 from sglang_router.launch_router import parse_router_args
 from sglang_router.mini_lb_policy import (
     DECODE_POOL,
+    METRIC_TOTAL_REQS,
     POLICY_NO_AFFINITY,
     POLICY_OVERLOADED,
     POLICY_STICKY,
@@ -22,6 +23,7 @@ from sglang_router.mini_lb_policy import (
     EngineOverloaded,
     LoadPoller,
     SessionAffinityPolicy,
+    build_pools_from_env,
 )
 from sglang_router.router_args import RouterArgs
 
@@ -511,3 +513,61 @@ def test_empty_batch_bootstrap_arrays_stay_aligned(monkeypatch, stream):
         "bootstrap_port": [],
         "bootstrap_room": [],
     }
+
+
+@pytest.mark.unit
+def test_decode_session_affinity_sticks_and_spills_on_total_reqs(monkeypatch):
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_SESSION_AFFINITY", "1")
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_SPILL_MIN_LOAD", "20")
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_SPILL_MULTIPLIER", "2.0")
+    prefill_pool, decode_pool = build_pools_from_env()
+    assert decode_pool.load_metric == METRIC_TOTAL_REQS
+    assert decode_pool.spillover_gate is not None
+
+    policy = SessionAffinityPolicy(
+        prefill_pool=prefill_pool,
+        decode_pool=decode_pool,
+        rng=random.Random(0),
+    )
+    assert {"num_running_reqs", "num_waiting_reqs"}.issubset(policy.metric_names)
+
+    # First turn picks the less loaded decode (running + waiting).
+    _set_load(policy, D1, num_running_reqs=12, num_waiting_reqs=6)
+    _set_load(policy, D2, num_running_reqs=4, num_waiting_reqs=0)
+    _, decode = _select(policy, "sess-1", prefill_urls=(P1,), decode_urls=(D1, D2))
+    assert (decode.engine, decode.policy) == (D2, POLICY_NO_AFFINITY)
+
+    # Subsequent turn sticks to D2 while below spill gate even when D1 is lighter.
+    _set_load(policy, D1, num_running_reqs=2, num_waiting_reqs=0)
+    _set_load(policy, D2, num_running_reqs=12, num_waiting_reqs=6)
+    _, decode = _select(policy, "sess-1", prefill_urls=(P1,), decode_urls=(D1, D2))
+    assert (decode.engine, decode.policy) == (D2, POLICY_STICKY)
+
+    # Spills to D1 once D2 hits min_load (20) and > 2x D1 (total 22 > 2 * 4).
+    _set_load(policy, D1, num_running_reqs=4, num_waiting_reqs=0)
+    _set_load(policy, D2, num_running_reqs=12, num_waiting_reqs=10)
+    _, decode = _select(policy, "sess-1", prefill_urls=(P1,), decode_urls=(D1, D2))
+    assert (decode.engine, decode.policy) == (D1, POLICY_OVERLOADED)
+    assert decode.rejection == "primary:load"
+
+
+@pytest.mark.unit
+def test_disable_guardrails_allows_single_prefill_cold_burst(monkeypatch):
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_SESSION_AFFINITY", "1")
+    monkeypatch.setenv("SGLANG_MINI_LB_DISABLE_GUARDRAILS", "1")
+    prefill_pool, decode_pool = build_pools_from_env()
+    assert prefill_pool.guardrails == ()
+    assert decode_pool.guardrails == ()
+
+    policy = SessionAffinityPolicy(
+        prefill_pool=prefill_pool,
+        decode_pool=decode_pool,
+        rng=random.Random(0),
+    )
+    _set_load(policy, P1, num_waiting_uncached_tokens=5_000_000)
+    _set_load(policy, D1, num_running_reqs=12, num_waiting_reqs=40)
+    prefill, decode = _select(
+        policy, "sess-cold", prefill_urls=(P1,), decode_urls=(D1,)
+    )
+    assert prefill.engine == P1
+    assert decode.engine == D1

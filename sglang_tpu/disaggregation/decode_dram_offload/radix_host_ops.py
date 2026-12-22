@@ -457,17 +457,45 @@ def deepest_host_backed_path(
     too; with that path's host page ids and window page ids. (root, None, [])
     if there is none."""
     core = cache.tree_core
-    for node in _path_to_root(cache, core.node_by_id(node_id)):
-        pages = host_pages(cache, host_pool, node)
-        if pages:
-            window = window_host_pages(
-                cache,
-                swa_host_pool,
-                node,
-                tokens=len(pages) * page_size,
-                window_tokens=window_tokens,
-            )
-            if window is not None:
+    # Walk root -> node_id once and stop at the first node missing a settled
+    # FULL host copy: no descendant below it can have a complete backed path.
+    path_from_root = list(_path_to_root(cache, core.node_by_id(node_id)))[::-1]
+    backed_nodes: List[Any] = []
+    cumulative_tokens: List[int] = []
+    total_tokens = 0
+    for node in path_from_root:
+        data = node.component_data[_FULL]
+        if data.host_value is None or node.write_through_pending_id is not None:
+            break
+        total_tokens += len(node.key)
+        backed_nodes.append(node)
+        cumulative_tokens.append(total_tokens)
+
+    # Walk down from the deepest FULL-backed ancestor to find the deepest node
+    # whose SWA window is also whole in host RAM, converting FULL page ids once.
+    for idx in range(len(backed_nodes) - 1, -1, -1):
+        node = backed_nodes[idx]
+        if cumulative_tokens[idx] <= 0:
+            continue
+        window = window_host_pages(
+            cache,
+            swa_host_pool,
+            node,
+            tokens=cumulative_tokens[idx],
+            window_tokens=window_tokens,
+        )
+        if window is not None:
+            pages: List[int] = []
+            for ancestor in backed_nodes[: idx + 1]:
+                count = len(ancestor.key)
+                if count > 0:
+                    pages.extend(
+                        host_page_ids(
+                            host_pool,
+                            ancestor.component_data[_FULL].host_value[-count:],
+                        )
+                    )
+            if pages:
                 return node, pages, window
     return core.root_node, None, []
 

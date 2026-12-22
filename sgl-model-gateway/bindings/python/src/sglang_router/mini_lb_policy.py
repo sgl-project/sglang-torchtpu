@@ -13,6 +13,7 @@ while engine reachability excludes failing candidates.
 import asyncio
 import collections
 import logging
+import os
 import random
 from typing import (
     Callable,
@@ -34,6 +35,9 @@ logger = logging.getLogger(__name__)
 POLICY_STICKY = "sticky"
 POLICY_NO_AFFINITY = "fallback_no_affinity"
 POLICY_OVERLOADED = "fallback_overloaded"
+
+METRIC_TOTAL_REQS = "num_total_reqs"
+_TOTAL_REQS_COMPONENTS = ("num_running_reqs", "num_waiting_reqs")
 
 PREFILL_SAMPLE_SIZE = 8
 DECODE_SAMPLE_SIZE = 8
@@ -80,6 +84,41 @@ DECODE_POOL = PoolConfig(
     guardrails=(("num_waiting_reqs", 24),),
     spillover_gate=None,
 )
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def build_pools_from_env() -> Tuple[PoolConfig, PoolConfig]:
+    """Build (prefill_pool, decode_pool) honoring optional MiniLB env knobs.
+
+    Leaves upstream ``PREFILL_POOL`` and ``DECODE_POOL`` untouched when no env
+    overrides are set.
+    """
+    prefill = PREFILL_POOL
+    decode = DECODE_POOL
+    if _env_flag("SGLANG_MINI_LB_DECODE_SESSION_AFFINITY", False):
+        multiplier = float(
+            os.environ.get("SGLANG_MINI_LB_DECODE_SPILL_MULTIPLIER", "2.5")
+        )
+        min_load = float(os.environ.get("SGLANG_MINI_LB_DECODE_SPILL_MIN_LOAD", "24.0"))
+        load_metric = os.environ.get(
+            "SGLANG_MINI_LB_DECODE_LOAD_METRIC", METRIC_TOTAL_REQS
+        )
+        max_waiting = float(os.environ.get("SGLANG_MINI_LB_DECODE_MAX_WAITING", "128"))
+        decode = decode._replace(
+            load_metric=load_metric,
+            guardrails=(("num_waiting_reqs", max_waiting),),
+            spillover_gate=SpilloverGate(multiplier=multiplier, min_load=min_load),
+        )
+    if _env_flag("SGLANG_MINI_LB_DISABLE_GUARDRAILS", False):
+        prefill = prefill._replace(guardrails=())
+        decode = decode._replace(guardrails=())
+    return prefill, decode
 
 
 def _format_load(value: float) -> str:
@@ -154,6 +193,9 @@ class EngineLoads:
         return url not in self._unreachable
 
     def get(self, url: str, metric: str) -> float:
+        if metric == METRIC_TOTAL_REQS:
+            metrics = self._metrics.get(url, {})
+            return sum(metrics.get(part, 0.0) for part in _TOTAL_REQS_COMPONENTS)
         return self._metrics.get(url, {}).get(metric, 0.0)
 
 
@@ -304,9 +346,13 @@ class SessionAffinityPolicy:
         self._prefill_pool = prefill_pool
         self._decode_pool = decode_pool
         self._sessions = SessionTable(max_keys=max_session_keys)
+        self._decode_sessions = SessionTable(max_keys=max_session_keys)
         metric_names = set()
         for pool in (prefill_pool, decode_pool):
-            metric_names.add(pool.load_metric)
+            if pool.load_metric == METRIC_TOTAL_REQS:
+                metric_names.update(_TOTAL_REQS_COMPONENTS)
+            else:
+                metric_names.add(pool.load_metric)
             metric_names.update(metric for metric, _ in pool.guardrails)
         self.metric_names = frozenset(metric_names)
         self._rng = rng if rng is not None else random.Random()
@@ -325,32 +371,42 @@ class SessionAffinityPolicy:
         Raises EngineOverloaded when either pool has no engine to take it. The
         routing key is pinned only when both pools accept the request.
         """
-        prefill = self._select_prefill(urls=prefill_urls, routing_key=routing_key)
-        decode_candidates = self._eligible(
-            pool=self._decode_pool,
-            urls=decode_urls,
-            is_excluded=lambda url: not self.loads.is_reachable(url),
+        prefill = self._select_pool(
+            pool=self._prefill_pool,
+            sessions=self._sessions,
+            urls=prefill_urls,
+            routing_key=routing_key,
         )
-        decode = self._select_by_load(
-            pool=self._decode_pool, candidates=decode_candidates
+        decode = self._select_pool(
+            pool=self._decode_pool,
+            sessions=self._decode_sessions,
+            urls=decode_urls,
+            routing_key=routing_key,
         )
         if routing_key is not None:
-            self._sessions.pin(routing_key, prefill.engine)
+            if self._prefill_pool.spillover_gate is not None:
+                self._sessions.pin(routing_key, prefill.engine)
+            if self._decode_pool.spillover_gate is not None:
+                self._decode_sessions.pin(routing_key, decode.engine)
         return prefill, decode
 
-    def _select_prefill(
-        self, *, urls: List[str], routing_key: Optional[str]
+    def _select_pool(
+        self,
+        *,
+        pool: PoolConfig,
+        sessions: SessionTable,
+        urls: List[str],
+        routing_key: Optional[str],
     ) -> PoolDecision:
-        pool = self._prefill_pool
         candidates = self._eligible(
             pool=pool,
             urls=urls,
             is_excluded=lambda url: not self.loads.is_reachable(url),
         )
         pinned = None
-        # A spillover gate enables this pool's prefill affinity.
+        # A spillover gate enables this pool's session affinity.
         if routing_key is not None and pool.spillover_gate is not None:
-            pinned = self._sessions.lookup(routing_key)
+            pinned = sessions.lookup(routing_key)
         if pinned is None or pinned not in candidates:
             return self._select_by_load(pool=pool, candidates=candidates)
 

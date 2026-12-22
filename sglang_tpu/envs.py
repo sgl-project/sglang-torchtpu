@@ -999,6 +999,16 @@ class TpuEnvs:
     # 0 (default) disables registration of the timing hooks (zero overhead).
     SGLANG_TPU_DECODE_STALL_LOG_MS = EnvInt(0)
 
+    # Cap how many ready prebuilt requests disaggregated Decode admits in one
+    # scheduler step, smoothing p90 interactivity against multi-request bursts.
+    # 0 (default) disables admission pacing (upstream behavior).
+    SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP = EnvInt(0)
+
+    # Cap in-flight preallocated requests (transfer_queue + waiting_queue) on
+    # disaggregated Decode so transfer backlogs do not exhaust HBM radix cache.
+    # 0 (default) disables the prealloc in-flight cap (upstream behavior).
+    SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC = EnvInt(0)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(

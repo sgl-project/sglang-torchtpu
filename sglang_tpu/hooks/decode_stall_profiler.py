@@ -61,8 +61,40 @@ STALL_TARGETS: tuple[tuple[str, str], ...] = (
         "sglang.srt.disaggregation.decode.DecodeTransferQueue.resolve_deferred_releases",
     ),
     (
+        "get_new_prebuilt_batch",
+        "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch",
+    ),
+    (
+        "prepare_for_prebuilt",
+        "sglang.srt.disaggregation.decode_schedule_batch_mixin.ScheduleBatchDisaggregationDecodeMixin.prepare_for_prebuilt",
+    ),
+    (
         "process_prebuilt",
         "sglang.srt.disaggregation.decode_schedule_batch_mixin.ScheduleBatchDisaggregationDecodeMixin.process_prebuilt",
+    ),
+    (
+        "merge_batch",
+        "sglang.srt.managers.schedule_batch.ScheduleBatch.merge_batch",
+    ),
+    (
+        "filter_batch",
+        "sglang.srt.managers.schedule_batch.ScheduleBatch.filter_batch",
+    ),
+    (
+        "pre_alloc",
+        "sglang.srt.disaggregation.decode.DecodePreallocQueue._pre_alloc",
+    ),
+    (
+        "radix_match_prefix",
+        "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache.match_prefix",
+    ),
+    (
+        "radix_insert",
+        "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache.insert",
+    ),
+    (
+        "radix_evict",
+        "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache.evict_for_alloc",
     ),
     (
         "radix_checkpoint",

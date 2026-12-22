@@ -151,9 +151,9 @@ PREFILL_CONFIG["server_args"].update(
 PREFILL_CONFIG["runtime_env"].update(
     **_COMMON_ENVS,
     SGLANG_TPU_MUSE_PP_PREFILL="1",
-    # Wave-balanced dynamic chunking cooperates with PrefillChunkSharer to keep
-    # PP8 stages balanced without stalling long-prefix continuations.
-    SGLANG_TPU_PP_DYNAMIC_CHUNKS=os.environ.get("SGLANG_TPU_PP_DYNAMIC_CHUNKS", "1"),
+    # Default off: dynamic micro-chunks amplify PP8 wave bursts into Decode and
+    # hurt p90 bottom interactivity. Override via env when benchmarking it.
+    SGLANG_TPU_PP_DYNAMIC_CHUNKS=os.environ.get("SGLANG_TPU_PP_DYNAMIC_CHUNKS", "0"),
     SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE=os.environ.get(
         "RAIDEN_PIPELINE_EARLY_CLOSE", "1"
     ),
@@ -237,6 +237,13 @@ DECODE_CONFIG["runtime_env"].update(
         "DFLASH2_MK_TARGET_LM_DTYPE", "fp8"
     ),
 )
+for _opt_env in (
+    "SGLANG_TPU_DECODE_STALL_LOG_MS",
+    "SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP",
+    "SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC",
+):
+    if os.environ.get(_opt_env):
+        DECODE_CONFIG["runtime_env"][_opt_env] = os.environ[_opt_env]
 if os.environ.get("SGLANG_SIMULATE_ACC_LEN"):
     DECODE_CONFIG["runtime_env"]["SGLANG_SIMULATE_ACC_LEN"] = os.environ[
         "SGLANG_SIMULATE_ACC_LEN"

@@ -658,6 +658,15 @@ def register() -> None:
         )
 
         hooks.extend(decode_stall_profiler_hooks())
+    if (
+        envs.SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP.get() > 0
+        or envs.SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC.get() > 0
+    ):
+        from sglang_tpu.hooks.decode_admission_pacing import (
+            hook_specs as decode_admission_pacing_hooks,
+        )
+
+        hooks.extend(decode_admission_pacing_hooks())
 
     for target, hook, hook_type in hooks:
         HookRegistry.register(target, hook, hook_type)

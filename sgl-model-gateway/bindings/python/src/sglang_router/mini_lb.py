@@ -24,6 +24,7 @@ from sglang_router.mini_lb_policy import (
     EngineOverloaded,
     LoadPoller,
     SessionAffinityPolicy,
+    build_pools_from_env,
 )
 from sglang_router.router_args import MINI_LB_POLICY_CHOICES, RouterArgs
 
@@ -164,11 +165,14 @@ class MiniLoadBalancer:
         self.test_external_dp_routing = router_args.test_external_dp_routing
         self.prefill_dp_size = None
         self.decode_dp_size = None
-        self.affinity_policy = (
-            SessionAffinityPolicy()
-            if router_args.mini_lb_policy == "session_affinity"
-            else None
-        )
+        if router_args.mini_lb_policy == "session_affinity":
+            prefill_pool, decode_pool = build_pools_from_env()
+            self.affinity_policy = SessionAffinityPolicy(
+                prefill_pool=prefill_pool,
+                decode_pool=decode_pool,
+            )
+        else:
+            self.affinity_policy = None
         self._load_poller = (
             LoadPoller(
                 loads=self.affinity_policy.loads,
