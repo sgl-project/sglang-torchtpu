@@ -365,7 +365,7 @@ from sglang.srt.mem_cache.common import (
     storage_prefetch_end,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
-from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
+from sglang.srt.mem_cache.kv.alloc.demand import chunk_granule, window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     ForwardLaunch,
     forward_steps_of,
@@ -4816,11 +4816,16 @@ class Scheduler(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).release_state_slot(req)
 
-    def _short_head_chunk_size(self, chunked_prefill_size: Optional[int]):
+    def _short_head_chunk_size(
+        self, chunked_prefill_size: Optional[int], *, page_size: int
+    ):
         """Shrink this pass's chunk when its head request is short (see the
         SGLANG_SHORT_HEAD_PREFILL_* envs)."""
         short = envs.SGLANG_SHORT_HEAD_PREFILL_CHUNK_SIZE.get()
         if chunked_prefill_size is None or not 0 < short < chunked_prefill_size:
+            return chunked_prefill_size
+        # A smaller cap can round down to zero on every admission attempt.
+        if short < chunk_granule(page_size, self.truncation_align_size):
             return chunked_prefill_size
         head = self.chunked_req
         others = len(self.waiting_queue)
@@ -4926,7 +4931,15 @@ class Scheduler(
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
-        chunked_prefill_size = self._short_head_chunk_size(chunked_prefill_size)
+        # Use the same widened page for the short cap and prefill admission.
+        prefill_page_size = (
+            self.page_size * get_parallel().attn_dcp_size
+            if current_platform.dcp_shards_every_kv_pool()
+            else self.page_size
+        )
+        chunked_prefill_size = self._short_head_chunk_size(
+            chunked_prefill_size, page_size=prefill_page_size
+        )
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -4946,12 +4959,7 @@ class Scheduler(
         )
 
         adder = adder_cls(
-            # TPU DCP cuts prefill chunks at whole widened pages.
-            (
-                self.page_size * get_parallel().attn_dcp_size
-                if current_platform.dcp_shards_every_kv_pool()
-                else self.page_size
-            ),
+            prefill_page_size,
             self.tree_cache,
             self.token_to_kv_pool_allocator,
             running_batch,

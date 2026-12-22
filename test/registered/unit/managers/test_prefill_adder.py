@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from parameterized import parameterized
 
 import sglang.srt.managers.schedule_policy as schedule_policy
 from sglang.srt.disaggregation.prefill import (
@@ -12,6 +13,7 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
+from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.schedule_policy import (
@@ -20,6 +22,7 @@ from sglang.srt.managers.schedule_policy import (
     SchedulePolicy,
     estimate_prefill_extend_tile_metrics,
 )
+from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -228,6 +231,29 @@ class TestPrefillAdder(CustomTestCase):
         req.sampling_params = SimpleNamespace(max_new_tokens=16, ignore_eos=ignore_eos)
         req.matched_window_host_hit_lengths = {}
         return req
+
+    @parameterized.expand(
+        [
+            ("below_page", 64, 64, None, 8192),
+            ("below_alignment", 256, 128, 256, 8192),
+            ("one_aligned_chunk", 300, 256, 256, 256),
+        ]
+    )
+    def test_short_head_admission(self, _, tokens, short, align, expected):
+        req = self._continuation_candidate(tokens)
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.chunked_reqs = []
+        scheduler.waiting_queue = [req]
+        scheduler.truncation_align_size = align
+        with (
+            envs.SGLANG_SHORT_HEAD_PREFILL_CHUNK_SIZE.override(short),
+            envs.SGLANG_SHORT_HEAD_PREFILL_MAX_TOKENS.override(512),
+        ):
+            chunk = scheduler._short_head_chunk_size(8192, page_size=128)
+        adder = self._continuation_adder(rem_chunk_tokens=chunk)
+        adder.add_one_req(req, False, align)
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual(chunk, expected)
 
     def test_chunked_admission_respects_existing_continuation(self):
         for has_chunked_req in (False, True):
