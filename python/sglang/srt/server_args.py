@@ -1006,12 +1006,27 @@ class PortArgs:
         worker_ports: list[int] | None = None,
     ) -> PortArgs:
         cfg = resolving_view(server_args)
+        metrics_server_port = cfg.metrics_server_port if cfg.enable_metrics else None
         if server_args.nccl_port is None:
             # Derived from --port, so servers started together on one host never
             # draw the same port. The scheduler child binds it later.
             nccl_port = default_nccl_port(server_args.port)
+            if nccl_port == metrics_server_port:
+                # A caller may allocate ports before the metrics socket is bound.
+                for _ in range(16):
+                    nccl_port = get_free_port_below_ephemeral()
+                    if nccl_port != metrics_server_port:
+                        break
         else:
             nccl_port = server_args.nccl_port
+        if (
+            metrics_server_port is not None
+            and nccl_port == metrics_server_port
+            and not envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get()
+        ):
+            raise ValueError(
+                f"--metrics-server-port ({metrics_server_port}) collides with nccl_port ({nccl_port})"
+            )
 
         if server_args.tokenizer_worker_num == 1:
             tokenizer_worker_ipc_name = None
@@ -1105,6 +1120,39 @@ class PortArgs:
             dist_init_overridden = bool(
                 envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get()
             )
+            # SO_REUSEADDR probes can succeed alongside a bound socket that
+            # isn't listening yet. Check deterministic ports explicitly.
+            if metrics_server_port is not None:
+                internal_ports = {
+                    "port_base": port_base,
+                    "detokenizer_port": detokenizer_port,
+                    "rpc_port": rpc_port,
+                    "metrics_port": metrics_port,
+                    "scheduler_input_port": scheduler_input_port,
+                }
+                if not (is_joiner or dist_init_overridden):
+                    internal_ports["dist_init_port"] = dist_init_port
+                if cfg.nnodes > 1 or envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.get():
+                    internal_ports["load_collector_port"] = load_collector_port
+                # The controller binds this on rank zero to broadcast worker
+                # ports. Elastic primaries keep it open for later joiners.
+                if cfg.node_rank == 0 and not ep_scale_joiner_of(cfg):
+                    handshake_base = (
+                        dist_init_port if cfg.dist_init_addr is not None else cfg.port
+                    )
+                    internal_ports["worker_handshake_port"] = (
+                        handshake_base + DP_ATTENTION_HANDSHAKE_PORT_DELTA
+                    )
+                if is_rust_server and dp_rank is None:
+                    for rank in range(num_dp_ranks_of(cfg)):
+                        internal_ports[f"scheduler_input_port[{rank}]"] = (
+                            port_base + 6 + rank
+                        )
+                for name, port in internal_ports.items():
+                    if metrics_server_port == port:
+                        raise ValueError(
+                            f"--metrics-server-port ({port}) collides with internal {name} ({port})"
+                        )
             try:
                 if dp_rank is None:
                     if not (is_joiner or dist_init_overridden):

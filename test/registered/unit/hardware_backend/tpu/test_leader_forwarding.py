@@ -5,6 +5,9 @@ import signal
 import socket
 import socketserver
 import struct
+import subprocess
+import sys
+import tempfile
 import threading
 import unittest
 from contextlib import ExitStack, contextmanager
@@ -12,8 +15,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import anyio
+import httpx
 
+from sglang.srt.entrypoints import engine, server_utils
 from sglang.srt.runtime_context import get_context
+from sglang.srt.utils.network import try_bind_socket
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu import leader_forwarding
 from sglang_tpu.tpu_platform import TpuSRTPlatform
@@ -273,6 +279,8 @@ class TestLeaderForwarding(unittest.TestCase):
                     disaggregation_mode=mode,
                     enable_pd_role_switch=switch,
                     disaggregation_bootstrap_port=8998,
+                    enable_metrics=True,
+                    metrics_server_port=None,
                 )
                 with (
                     patch.object(leader_forwarding, "resolving_view", return_value=cfg),
@@ -288,9 +296,79 @@ class TestLeaderForwarding(unittest.TestCase):
                     else:
                         forward.assert_not_called()
 
-    def test_engine_listener_ownership_and_failure_cleanup(self):
-        from sglang.srt.entrypoints import engine
+    def _metrics_follower(self, port, metrics_port):
+        return SimpleNamespace(
+            node_rank=1,
+            nnodes=2,
+            tpu_node_normalization=True,
+            host="127.0.0.2",
+            port=port,
+            dist_init_addr="127.0.0.1:29500",
+            disaggregation_mode="null",
+            enable_pd_role_switch=False,
+            enable_metrics=True,
+            metrics_server_port=metrics_port,
+        )
 
+    def test_moved_leader_forwards_scrapes_on_the_reserved_socket(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"PROMETHEUS_MULTIPROC_DIR": directory}),
+            server_utils.dedicated_metrics_server("127.0.0.1", 0) as leader,
+            server_utils.reserve_metrics_socket("127.0.0.2", leader.port) as sock,
+        ):
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "from prometheus_client import Counter; Counter('leader_requests', 'Requests').inc(7)",
+                ],
+                check=True,
+            )
+            cfg = self._metrics_follower(0, leader.port)
+            fd = sock.fileno()
+            with (
+                patch.object(leader_forwarding, "resolving_view", return_value=cfg),
+                get_context().override_server_args(device="tpu"),
+                patch.object(engine, "current_platform", TpuSRTPlatform()),
+                patch.object(engine.envs.SGLANG_RUST_SERVER, "get", return_value=False),
+                patch.object(engine, "dedicated_metrics_server") as local,
+                engine.Engine._worker_serving_listener(
+                    SimpleNamespace(node_rank=0), reserved_metrics_socket=sock
+                ),
+                httpx.Client(
+                    base_url=f"http://127.0.0.2:{leader.port}", trust_env=False
+                ) as client,
+            ):
+                self.assertEqual(sock.fileno(), fd)
+                self.assertEqual(
+                    sock.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN), 1
+                )
+                self.assertIn("leader_requests_total 7.0", client.get("/metrics").text)
+                self.assertEqual(client.get("/generate").status_code, 404)
+                local.assert_not_called()
+            self.assertEqual(sock.fileno(), -1)
+
+    def test_metrics_socket_ownership_on_decline_and_bind_failure(self):
+        with (
+            try_bind_socket("127.0.0.2", 0, listen=True) as busy,
+            server_utils.reserve_metrics_socket("127.0.0.2", 0) as sock,
+        ):
+            cfg = self._metrics_follower(busy.getsockname()[1], sock.getsockname()[1])
+            with patch.object(leader_forwarding, "resolving_view", return_value=cfg):
+                with leader_forwarding.forward_normalized_leader(
+                    SimpleNamespace(node_rank=1), reserved_metrics_socket=sock
+                ) as active:
+                    self.assertFalse(active)
+                self.assertNotEqual(sock.fileno(), -1)
+                with self.assertRaises(OSError):
+                    with leader_forwarding.forward_normalized_leader(
+                        SimpleNamespace(node_rank=0), reserved_metrics_socket=sock
+                    ):
+                        self.fail("expected a busy API port")
+                self.assertEqual(sock.fileno(), -1)
+
+    def test_engine_listener_ownership_and_failure_cleanup(self):
         for device, moved, rust in (
             ("tpu", True, False),
             ("tpu", False, False),
@@ -302,7 +380,7 @@ class TestLeaderForwarding(unittest.TestCase):
                     forward = Mock()
 
                     @contextmanager
-                    def forwarding(args):
+                    def forwarding(args, *, reserved_metrics_socket=None):
                         forward("start")
                         try:
                             yield moved
@@ -320,7 +398,9 @@ class TestLeaderForwarding(unittest.TestCase):
                         patch.object(
                             engine,
                             "get_observability",
-                            return_value=SimpleNamespace(enable_metrics=False),
+                            return_value=SimpleNamespace(
+                                enable_metrics=False, metrics_server_port=None
+                            ),
                         ),
                         patch.object(
                             engine.envs.SGLANG_RUST_SERVER, "get", return_value=rust

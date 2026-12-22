@@ -7,7 +7,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.arg_groups.overrides import declare_resolution
-from sglang.srt.entrypoints import engine
+from sglang.srt.entrypoints import engine, http_server
 from sglang.srt.platforms.interface import SRTPlatform
 from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
@@ -39,7 +39,10 @@ class _FakePlatform(SRTPlatform):
         finally:
             self.events.append("exit")
 
-    def get_follower_serving_context(self, server_args):
+    def get_follower_serving_context(
+        self, server_args, *, reserved_metrics_socket=None
+    ):
+        self.metrics_socket = reserved_metrics_socket
         return self._serve_follower_port()
 
     def get_ray_device_key(self):
@@ -102,6 +105,41 @@ class TestEngineLaunchHooks(CustomTestCase):
                 self._listen(platform, fail=fail)
                 self.assertEqual(platform.events, ["enter", "exit"])
                 self.dummy.assert_not_called()
+
+    def test_platform_receives_metrics_socket_instead_of_starting_a_second_listener(
+        self,
+    ):
+        platform = _FakePlatform(owns_follower_port=True)
+        sock = object()
+        with (
+            get_context().override_server_args(
+                enable_metrics=True, metrics_server_port=9090
+            ),
+            patch.object(engine, "current_platform", platform),
+            patch.object(engine, "dedicated_metrics_server") as metrics,
+            engine.Engine._worker_serving_listener(
+                object(), reserved_metrics_socket=sock
+            ),
+        ):
+            self.assertIs(platform.metrics_socket, sock)
+            self.dummy.assert_not_called()
+            metrics.assert_not_called()
+        self.assertEqual(platform.events, ["enter", "exit"])
+
+    def test_rust_follower_keeps_local_metrics(self):
+        self.rust.return_value = True
+        platform = _FakePlatform(owns_follower_port=True)
+        with (
+            get_context().override_server_args(
+                enable_metrics=True, metrics_server_port=9090
+            ),
+            patch.object(engine, "dedicated_metrics_server") as metrics,
+        ):
+            self._listen(platform, fail=True)
+            metrics.assert_called_once()
+            metrics.return_value.__exit__.assert_called_once()
+        self.assertEqual(platform.events, [])
+        self.dummy.assert_not_called()
 
     def test_follower_port_left_to_core_binds_the_dummy_server(self):
         for platform in (SRTPlatform(), _FakePlatform(owns_follower_port=False)):
@@ -175,6 +213,32 @@ class TestRayLaunchHooks(CustomTestCase):
         enter_scope(self, patch.dict(vars(srt_package)))
         self.ray_engine = importlib.import_module("sglang.srt.ray.engine")
         _publish(self, device="cpu", use_ray=True, tp_size=4, nnodes=2)
+
+    def test_ray_launcher_closes_metrics_reservation_on_setup_error(self):
+        # Cover injected engine results without enabling this option for Ray.
+        ray_http = importlib.import_module("sglang.srt.ray.http_server")
+        sock = engine.reserve_metrics_socket("127.0.0.1", 0)
+        self.addCleanup(sock.close)
+        init = engine.SchedulerInitResult(
+            scheduler_infos=[{}], reserved_metrics_socket=sock
+        )
+        with (
+            patch.object(http_server, "_reserve_http_socket", return_value=None),
+            patch.object(
+                self.ray_engine.RayEngine,
+                "_launch_subprocesses",
+                return_value=(None, None, None, init, None, []),
+            ),
+            patch.object(
+                http_server,
+                "_setup_and_run_http_server",
+                side_effect=RuntimeError("setup failed"),
+            ) as setup,
+            self.assertRaisesRegex(RuntimeError, "setup failed"),
+        ):
+            ray_http.launch_server(SimpleNamespace())
+        self.assertIs(setup.call_args.kwargs["reserved_metrics_socket"], sock)
+        self.assertEqual(sock.fileno(), -1)
 
     def test_actor_options_reserve_the_device_key(self):
         cases = (

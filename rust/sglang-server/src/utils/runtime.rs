@@ -1471,20 +1471,31 @@ mod tests {
         drop(conn);
     }
 
-    /// Only the base listener serves the node's `/metrics`; a DP rank's
-    /// offset listener answers 404, as it would without metrics.
+    /// The base listener serves `/metrics` unless the parent takes over.
+    /// Offset listeners never mount it. All listeners still export samples.
     #[test]
     fn only_the_metrics_listener_serves_metrics() {
+        use crate::message::config::{MetricsConfig, should_mount_metrics_listener};
         use std::io::{Read, Write};
 
-        let dir = std::env::temp_dir().join(format!("runtime-metrics-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for (metrics_listener, expected) in [(true, "200"), (false, "404")] {
+        for (offset, mount, expected) in [
+            (None, true, "200"),
+            (Some(1), true, "404"),
+            (Some(0), false, "404"),
+        ] {
+            let dir =
+                std::env::temp_dir().join(format!("runtime-metrics-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
             let (addr, _) = free_loopback_addrs();
             let mut cfg = test_config(addr, None);
-            cfg.rust_server_args.metrics_listener = metrics_listener;
+            let mut metrics = MetricsConfig::for_dir(&dir);
+            assert!(metrics.mount_metrics_route);
+            metrics.mount_metrics_route = mount;
+            cfg.rust_server_args.metrics_listener =
+                should_mount_metrics_listener(offset, Some(&metrics));
             cfg.server_args = Arc::new(ServerArgs {
-                metrics: Some(crate::message::config::MetricsConfig::for_dir(&dir)),
+                metrics: Some(metrics),
+                load_snapshot_path: Some(dir.join("load.shm").to_string_lossy().into_owned()),
                 ..test_server_args()
             });
             let rt = start(cfg, None).expect("start runtime");
@@ -1493,11 +1504,29 @@ mod tests {
                 .unwrap();
             let mut response = String::new();
             conn.read_to_string(&mut response).unwrap();
-            rt.request_shutdown();
             let status = response.split(' ').nth(1).unwrap_or_default();
-            assert_eq!(status, expected, "metrics_listener={metrics_listener}");
+            assert_eq!(status, expected, "offset={offset:?}, mount={mount}");
+            if !mount {
+                // Generate a frontend observation without scraping the API port.
+                let mut loads = std::net::TcpStream::connect(addr).unwrap();
+                loads
+                    .write_all(b"GET /v1/loads HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+                response.clear();
+                loads.read_to_string(&mut response).unwrap();
+                assert_eq!(response.split(' ').nth(1), Some("200"));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !std::fs::read_dir(&dir).unwrap().flatten().any(|entry| {
+                    entry.path().extension().is_some_and(|ext| ext == "db")
+                        && entry.metadata().is_ok_and(|m| m.len() > 0)
+                }) {
+                    assert!(std::time::Instant::now() < deadline, "no frontend samples");
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            rt.request_shutdown();
+            std::fs::remove_dir_all(&dir).unwrap();
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Regression: a >2MB body must reach the JSON layer and fail on its

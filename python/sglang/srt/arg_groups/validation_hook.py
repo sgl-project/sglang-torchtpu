@@ -35,6 +35,7 @@ from sglang.srt.sampling.watermarking.config import (
     MAX_WATERMARK_CONTEXT_WINDOW,
     parse_watermark_key,
 )
+from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.runai_utils import is_runai_obj_uri
 
 logger = logging.getLogger(__name__)
@@ -493,9 +494,7 @@ def check_server_args(server_args: Any):
             f"--grpc-port ({cfg.grpc_port}) must differ from --port ({cfg.port})"
         )
 
-    # TODO: Also validate grpc_port != metrics_http_port and grpc_port != nccl_port
-    # to avoid opaque bind errors at runtime. Deferred because metrics_http_port
-    # and nccl_port have dynamic defaults that may not be resolved yet here.
+    # TODO: Check grpc_port against nccl_port once its dynamic default is known.
 
     if cfg.gc_threshold:
         if not (1 <= len(cfg.gc_threshold) <= 3):
@@ -512,6 +511,54 @@ def check_server_args(server_args: Any):
 
     check_load_publish_args(server_args)
     warn_multi_node_kv_events(server_args)
+
+
+def validate_metrics_server_port(server_args: Any) -> None:
+    """Reject conflicts before loading the model, including for dummy models."""
+    cfg = resolving_view(server_args)
+    port = cfg.metrics_server_port
+    if port is None:
+        return
+    if not 1 <= port <= 65535:
+        raise ValueError(f"--metrics-server-port ({port}) must be between 1 and 65535")
+    if not cfg.enable_metrics:
+        raise ValueError("--metrics-server-port requires --enable-metrics")
+    for enabled, mode in (
+        (cfg.encoder_only, "--encoder-only"),
+        (cfg.grpc_mode, "--grpc-mode"),
+        (cfg.use_ray, "--use-ray"),
+    ):
+        if enabled:
+            raise ValueError(f"--metrics-server-port is not supported with {mode}")
+
+    # The gRPC environment default is resolved later in the pipeline.
+    grpc_port = (
+        cfg.grpc_port if cfg.grpc_port is not None else envs.SGLANG_GRPC_PORT.get()
+    )
+    other_ports = {
+        "--port": cfg.port,
+        "--grpc-port": grpc_port,
+        "--gated-launch-port": cfg.gated_launch_port,
+        "--nccl-port": cfg.nccl_port,
+    }
+    if (
+        cfg.remote_instance_weight_loader_start_seed_via_transfer_engine
+        and cfg.node_rank == 0
+    ):
+        other_ports["--engine-info-bootstrap-port"] = cfg.engine_info_bootstrap_port
+    if cfg.disaggregation_mode != "null":
+        other_ports["--disaggregation-bootstrap-port"] = (
+            cfg.disaggregation_bootstrap_port
+        )
+    if cfg.dist_init_addr and not envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get():
+        other_ports["--dist-init-addr port"] = NetworkAddress.parse(
+            cfg.dist_init_addr
+        ).port
+    for name, other_port in other_ports.items():
+        if port == other_port:
+            raise ValueError(
+                f"--metrics-server-port ({port}) must differ from {name} ({other_port})"
+            )
 
 
 def validate_buckets_rule(arg_name: str, buckets_rule: List[str]):
