@@ -73,6 +73,8 @@ def init_receiver(
         context.state.pop(_RECEIVER_KEY, None)
         prev.shutdown()
 
+    tp_device_group = parallel.tp_group.device_group if context.tp_size > 1 else None
+    tp_cpu_group = parallel.tp_group.cpu_group if context.tp_size > 1 else None
     runner = _target_runner(context)
     context.state[_RECEIVER_KEY] = TpuSyncReceiver(
         model=runner.model,
@@ -88,6 +90,8 @@ def init_receiver(
         bind_ip=payload.get("bind_ip")
         or os.environ.get("POD_IP")
         or get_local_ip_auto(),
+        tp_device_group=tp_device_group,
+        tp_cpu_group=tp_cpu_group,
         release_staging_hbm=bool(payload.get("release_staging_hbm", True)),
         transfer_timeout_s=float(
             payload.get("transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S)

@@ -15,6 +15,7 @@ Design highlights:
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 import time
@@ -23,6 +24,7 @@ from typing import Any
 
 import msgspec
 import torch
+import torch.distributed as dist
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +38,9 @@ _PER_EXPERT_PROJECTIONS: dict[str, tuple[str, ...]] = {
 # `load_weights()`; replace this regex once an upstream sglang seam exposes it.
 _GROUPED_EXPERT_RE = re.compile(r"\.experts\.(gate_up_proj|down_proj)$")
 _GROUPED_EXPERT_BIAS_RE = re.compile(r"\.experts\.(gate_up_proj_bias|down_proj_bias)$")
+# Keep small replicated tensors (norms, biases, tiny projections) unsharded so
+# they do not incur an ICI all-gather for negligible DCN savings.
+_MIN_TP_SHARD_BYTES = 1024 * 1024
 
 
 def _accepts_grouped_expert_keys(model: torch.nn.Module) -> bool:
@@ -57,6 +62,9 @@ class ReceiveSpec(msgspec.Struct, frozen=True):
     global_shard_indices: list[int]
     # Non-None for 3D grouped MoE blocks unrolled starting at `first_expert`.
     first_expert: int | None = None
+    # True when a non-expert tensor is received as a dim-0 TP shard over DCN and
+    # reconstructed via ICI all-gather before model.load_weights().
+    gather_on_tp: bool = False
 
 
 def parse_dtype(dtype_name: str) -> torch.dtype:
@@ -74,6 +82,8 @@ def build_receive_spec(
     *,
     ep_size: int,
     ep_rank: int,
+    tp_size: int = 1,
+    tp_rank: int = 0,
     unroll_grouped_experts: bool = True,
 ) -> ReceiveSpec:
     """Describe the receive slice for `name` on this TP/EP rank."""
@@ -103,9 +113,29 @@ def build_receive_spec(
                 else None
             ),
         )
+    # Shard large dim-0-divisible non-expert tensors over TP and reconstruct them
+    # via ICI all-gather so DCN bytes do not scale with TP while load_weights()
+    # keeps full ownership of model-specific TP/packed parameter layouts.
+    if (
+        not is_grouped_expert
+        and tp_size > 1
+        and ndim >= 1
+        and global_shape[0] % tp_size == 0
+        and math.prod(global_shape) * dtype.itemsize >= _MIN_TP_SHARD_BYTES
+    ):
+        if not 0 <= tp_rank < tp_size:
+            raise ValueError(f"tp_rank must be in [0, {tp_size}), got {tp_rank}")
+        return ReceiveSpec(
+            name=name,
+            global_shape=list(global_shape),
+            local_shape=[global_shape[0] // tp_size, *global_shape[1:]],
+            dtype=dtype,
+            mesh_shape=[tp_size, *([1] * (ndim - 1))],
+            sharding_spec=["tp", *([""] * (ndim - 1))],
+            global_shard_indices=[tp_rank],
+            gather_on_tp=True,
+        )
     first_expert = 0 if (is_grouped_weight and unroll_grouped_experts) else None
-    # TODO(syangx39): Receive only this rank's TP slice for non-expert weights
-    # using SGLang's param loader layouts so DCN bytes do not scale with TP.
     return ReceiveSpec(
         name=name,
         global_shape=list(global_shape),
@@ -160,6 +190,8 @@ class TpuSyncReceiver:
         ep_size: int,
         ep_rank: int,
         bind_ip: str,
+        tp_device_group: Any = None,
+        tp_cpu_group: Any = None,
         release_staging_hbm: bool = True,
         transfer_timeout_s: float = DEFAULT_TRANSFER_TIMEOUT_S,
     ) -> None:
@@ -169,9 +201,12 @@ class TpuSyncReceiver:
             )
         self._device = next(model.parameters()).device
         self._job_name = job_name
+        self._tp_size = tp_size
         self._tp_rank = tp_rank
         self._ep_rank = ep_rank
         self._ep_size = ep_size
+        self._tp_device_group = tp_device_group
+        self._tp_cpu_group = tp_cpu_group
         self._release_staging_hbm = release_staging_hbm
         self._transfer_timeout_s = float(transfer_timeout_s)
         self._active_wait_thread: threading.Thread | None = None
@@ -187,10 +222,20 @@ class TpuSyncReceiver:
                 weight_dtypes[name],
                 ep_size=ep_size,
                 ep_rank=ep_rank,
+                tp_size=tp_size,
+                tp_rank=tp_rank,
                 unroll_grouped_experts=unroll_grouped_experts,
             )
             for name in names
         ]
+        self._tp_gathered_count = sum(spec.gather_on_tp for spec in self._specs)
+        if self._tp_gathered_count and (
+            self._tp_device_group is None or self._tp_cpu_group is None
+        ):
+            raise ValueError(
+                "TP-sharded tpu-sync receive requires both tp_device_group and "
+                "tp_cpu_group"
+            )
 
         # Keep staging bound across Sync #1 so ON_ARRIVAL / PRE_TILED tree
         # broadcast sees valid device layouts (google/tpu-sync#1723).
@@ -230,13 +275,14 @@ class TpuSyncReceiver:
             torch.Size(s.local_shape).numel() * s.dtype.itemsize for s in self._specs
         ) / (1024.0 * 1024.0)
         logger.info(
-            "tpu-sync receiver %s/%d (ep=%d/%d) registered %d tensors (%.1f MiB, release_hbm=%s) "
-            "at data=%s ctrl=%s -> %s",
+            "tpu-sync receiver %s/%d (ep=%d/%d) registered %d tensors "
+            "(tp_sharded=%d, %.1f MiB, release_hbm=%s) at data=%s ctrl=%s -> %s",
             job_name,
             tp_rank,
             ep_rank,
             ep_size,
             len(self._specs),
+            self._tp_gathered_count,
             total_mb,
             self._release_staging_hbm,
             data_addr,
@@ -342,47 +388,97 @@ class TpuSyncReceiver:
         if deadline_s <= 0:
             raise ValueError(f"timeout_s must be positive, got {deadline_s}")
         t0 = time.perf_counter()
-        self._wait_for_transfer_completion(sync_uuid, timeout_s=deadline_s)
-        t_wait = time.perf_counter()
+        local_error: BaseException | None = None
+        staging: list[torch.Tensor] | None = None
+        t_wait = t0
+        t_h2d = t0
+        try:
+            self._wait_for_transfer_completion(sync_uuid, timeout_s=deadline_s)
+            t_wait = time.perf_counter()
 
-        if self._staging is None:
-            raise RuntimeError(
-                f"tpu-sync receiver {self._job_name}/{self._tp_rank} has no bound "
-                "staging tensors; call tpu_sync.prepare_receive before the transfer"
+            if self._staging is None:
+                raise RuntimeError(
+                    f"tpu-sync receiver {self._job_name}/{self._tp_rank} has no bound "
+                    "staging tensors; call tpu_sync.prepare_receive before the transfer"
+                )
+            staging = self._staging
+
+            self._synchronizer.h2d()
+            self._sync_device()
+            t_h2d = time.perf_counter()
+
+            if self._release_staging_hbm:
+                # Release C++ HBM holds immediately; Python retains `staging` only
+                # until gather/load finishes.
+                self._synchronizer.unbind_weights()
+                self._staging = None
+        except BaseException as exc:  # noqa: BLE001 — synced across TP before all-gather
+            local_error = exc
+
+        if self._tp_gathered_count:
+            # Agree on pre-gather success over CPU Gloo so one failed rank cannot
+            # leave peers blocked in an ICI all_gather_into_tensor.
+            errors: list[str | None] = [None] * self._tp_size
+            dist.all_gather_object(
+                errors,
+                (
+                    None
+                    if local_error is None
+                    else f"tp_rank={self._tp_rank}: {local_error}"
+                ),
+                group=self._tp_cpu_group,
             )
-        staging = self._staging
+            if local_error is not None:
+                raise local_error
+            peer_errors = [err for err in errors if err is not None]
+            if peer_errors:
+                raise RuntimeError(
+                    "Skipping TP all_gather because peer TP rank(s) failed before "
+                    f"gather: {'; '.join(peer_errors)}"
+                )
+        elif local_error is not None:
+            raise local_error
 
-        self._synchronizer.h2d()
-        self._sync_device()
-        t_h2d = time.perf_counter()
-
-        if self._release_staging_hbm:
-            # Release C++ HBM holds immediately; Python retains `staging` only
-            # until SchedulerWeightUpdaterManager finishes load_weights().
-            self._synchronizer.unbind_weights()
-            self._staging = None
-
+        assert staging is not None
+        staging_slots: list[torch.Tensor | None] = staging
         weights: list[tuple[str, torch.Tensor]] = []
-        for spec, tensor in zip(self._specs, staging, strict=True):
+        gathered_any = False
+        for idx, spec in enumerate(self._specs):
+            tensor = staging_slots[idx]
+            assert tensor is not None
             if spec.first_expert is not None:
                 weights.extend(
                     unroll_grouped_expert(
                         spec.name, tensor, first_expert=spec.first_expert
                     )
                 )
+            elif spec.gather_on_tp:
+                full = torch.empty(
+                    spec.global_shape, dtype=spec.dtype, device=self._device
+                )
+                dist.all_gather_into_tensor(
+                    full, tensor.contiguous(), group=self._tp_device_group
+                )
+                weights.append((spec.name, full))
+                gathered_any = True
             else:
                 weights.append((spec.name, tensor))
-        t_unroll = time.perf_counter()
+            if self._release_staging_hbm:
+                staging_slots[idx] = None
+        if gathered_any:
+            self._sync_device()
+        t_post = time.perf_counter()
 
         if self._tp_rank == 0:
             logger.info(
                 "[tpu-sync] receiver %s/0 install staging: wait=%.3fs h2d=%.3fs "
-                "unroll=%.3fs tensors=%d (released_hbm=%s)",
+                "gather_unroll=%.3fs tensors=%d (tp_gathered=%d, released_hbm=%s)",
                 self._job_name,
                 t_wait - t0,
                 t_h2d - t_wait,
-                t_unroll - t_h2d,
+                t_post - t_h2d,
                 len(weights),
+                self._tp_gathered_count,
                 self._release_staging_hbm,
             )
         return weights
