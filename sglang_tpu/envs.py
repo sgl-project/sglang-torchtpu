@@ -154,6 +154,12 @@ class TpuEnvs:
     # halo+conv3d(+res) with 1x2 width-packed 96-ch Conv3d, shift-add conv_out,
     # and sharded math SDPA (~1e-7 fp32 rounding diff). False keeps eager decode.
     SGLANG_TPU_ENABLE_WAN_VAE_FUSED_DECODE = EnvBool(False)
+    # Wan VAE decode (multimodal_gen/wan_vae_pallas.py): run eligible Wan2.2
+    # spatial-parallel TPU decodes (v7x-2/4/8) as one 2D-sharded whole-VAE
+    # Pallas Mosaic op (BF16 weights/activations, FP32 accumulation and
+    # RMSNorm+SiLU, folded 2x2 sub-pixel upsampling, causal temporal tail
+    # padding). Unsupported shapes/topologies fall back to the fused/eager path.
+    SGLANG_TPU_ENABLE_WAN_VAE_PALLAS_DECODE = EnvBool(False)
     # Wan VAE decode (multimodal_gen/wan_vae.py): scoped
     # torch.set_float32_matmul_precision(...) for vae.decode() only ("highest",
     # "high", or "medium"); restores previous precision on exit so DiT and text

@@ -30,6 +30,10 @@ Runtime patch, tracked debt:
   FP32 TPU chunks through shared ``torch.compile`` ops (norm+silu+halo-prep,
   halo+conv3d(+res) with 1x2 width-packed 96-ch Conv3d, shift-add conv_out,
   and sharded math SDPA), keeping FP32 ~1e-7 rounding accuracy.
+  ``SGLANG_TPU_ENABLE_WAN_VAE_PALLAS_DECODE`` runs eligible Wan2.2
+  spatial-parallel TPU decodes (v7x-2/4/8) through a single 2D-sharded
+  whole-VAE Pallas Mosaic op (``wan_vae_pallas.py``), falling back to the
+  fused or eager path when a shape or topology is unsupported.
 - Upstream PR or issue: none.
 - Remove when: torch_tpu's float32 attention kernel compiles a rank's query
   block within scoped VMEM (the full-frame attention); XLA runs small-feature
@@ -88,6 +92,11 @@ def xla_options() -> dict[str, str] | None:
 def fused_decode_enabled() -> bool:
     """``SGLANG_TPU_ENABLE_WAN_VAE_FUSED_DECODE``."""
     return bool(envs.SGLANG_TPU_ENABLE_WAN_VAE_FUSED_DECODE.get())
+
+
+def pallas_decode_enabled() -> bool:
+    """``SGLANG_TPU_ENABLE_WAN_VAE_PALLAS_DECODE``."""
+    return bool(envs.SGLANG_TPU_ENABLE_WAN_VAE_PALLAS_DECODE.get())
 
 
 def vae_precision() -> str | None:
@@ -200,21 +209,35 @@ def install_full_frame_attention(vae) -> None:
             module.forward = types.MethodType(forward, module)
 
 
-def _get_fused_ops() -> dict[str, object]:
-    """Lazily compile the shared TPU ops used by fused spatial-parallel decode."""
-    global _FUSED_OPS
-    if _FUSED_OPS is not None:
-        return _FUSED_OPS
+def _run_sharded_math_attention(attn, x: torch.Tensor) -> torch.Tensor:
+    """Run sharded-query mid-block attention with math SDPA for this call only.
 
-    import torch._dynamo
+    Calls ``WanAttentionBlock.forward`` directly to bypass the full-frame
+    attention patch so each rank attends only its own height shard. That
+    sharded query shape OOMs torch_tpu's float32 SDPA kernel in scoped VMEM,
+    so ``_sgl_math_sdpa`` is coupled to this call and restored afterwards so
+    first-chunk and unfused calls stay identical across videos.
+    """
+    from sglang.multimodal_gen.runtime.models.vaes import wanvae
 
-    if torch._dynamo.config.cache_size_limit < 256:
-        torch._dynamo.config.cache_size_limit = 256
-    if torch._dynamo.config.accumulated_cache_size_limit < 1024:
-        torch._dynamo.config.accumulated_cache_size_limit = 1024
+    had_attr = hasattr(attn, "_sgl_math_sdpa")
+    prev = getattr(attn, "_sgl_math_sdpa", None)
+    attn._sgl_math_sdpa = True
+    try:
+        return wanvae.WanAttentionBlock.forward(attn, x)
+    finally:
+        if had_attr:
+            attn._sgl_math_sdpa = prev
+        else:
+            delattr(attn, "_sgl_math_sdpa")
 
-    def _compile(fn):
-        return torch.compile(fn, backend="tpu", dynamic=False)
+
+def _is_fused_device(x: torch.Tensor) -> bool:
+    return x.device.type == "tpu"
+
+
+def _build_fused_ops(compile_fn=None) -> dict[str, object]:
+    """Build the shared ops used by fused spatial-parallel decode."""
 
     def _pack_w_1x2(w: torch.Tensor, b: torch.Tensor | None):
         wp = torch.cat([F.pad(w, (0, 1)), F.pad(w, (1, 0))], dim=0)
@@ -351,12 +374,33 @@ def _get_fused_ops() -> dict[str, object]:
         xh = F.pad(xh, (1, 1))
         return _conv_out_shift_add(xh, w, b)
 
-    _FUSED_OPS = {
-        "norm_silu_prep_c2": _compile(_norm_silu_prep_c2),
-        "halo_conv3d": _compile(_halo_conv3d),
-        "halo_conv3d_res": _compile(_halo_conv3d_res),
-        "halo_conv_out": _compile(_halo_conv_out),
+    ops: dict[str, object] = {
+        "norm_silu_prep_c2": _norm_silu_prep_c2,
+        "halo_conv3d": _halo_conv3d,
+        "halo_conv3d_res": _halo_conv3d_res,
+        "halo_conv_out": _halo_conv_out,
     }
+    if compile_fn is not None:
+        ops = {name: compile_fn(fn) for name, fn in ops.items()}
+    return ops
+
+
+def _get_fused_ops() -> dict[str, object]:
+    """Lazily compile the shared TPU ops used by fused spatial-parallel decode."""
+    global _FUSED_OPS
+    if _FUSED_OPS is not None:
+        return _FUSED_OPS
+
+    import torch._dynamo
+
+    if torch._dynamo.config.cache_size_limit < 256:
+        torch._dynamo.config.cache_size_limit = 256
+    if torch._dynamo.config.accumulated_cache_size_limit < 1024:
+        torch._dynamo.config.accumulated_cache_size_limit = 1024
+
+    _FUSED_OPS = _build_fused_ops(
+        lambda fn: torch.compile(fn, backend="tpu", dynamic=False)
+    )
     return _FUSED_OPS
 
 
@@ -462,7 +506,7 @@ def install_fused_decode(decoder) -> bool:
     def fused_forward(x: torch.Tensor):
         cache_list = wanvae.feat_cache.get()
         if (
-            x.device.type != "tpu"
+            not _is_fused_device(x)
             or x.dtype != torch.float32
             or decoder.conv_out.weight.dtype != torch.float32
             or x.dim() != 5
@@ -556,8 +600,7 @@ def install_fused_decode(decoder) -> bool:
         x, idx = _run_resblock(x, mid.resnets[0], idx)
         for attn, resnet in zip(mid.attentions, mid.resnets[1:], strict=True):
             if attn is not None:
-                attn._sgl_math_sdpa = True
-                x = wanvae.WanAttentionBlock.forward(attn, x)
+                x = _run_sharded_math_attention(attn, x)
             x, idx = _run_resblock(x, resnet, idx)
 
         for ub in decoder.up_blocks:
@@ -582,7 +625,9 @@ def install_fused_decode(decoder) -> bool:
             next_r,
         )
         wanvae.feat_idx.set(idx)
-        out = parallel_conv.gather_and_trim_height(x, expected_height)
+        out = parallel_conv.gather_and_trim_height(
+            x, expected_height, parallel_group=dp_group
+        )
         if pad_t > 0:
             t_scale = out.shape[2] // (real_t + pad_t)
             out = out[:, :, : real_t * t_scale, :, :]
@@ -599,6 +644,7 @@ def install(vae) -> None:
     conv_out = conv_out_channels()
     options = xla_options()
     fused = fused_decode_enabled()
+    pallas_dec = pallas_decode_enabled()
     prec = vae_precision()
     install_full_frame_attention(vae)
     decoder = getattr(vae, "decoder", None)
@@ -612,15 +658,25 @@ def install(vae) -> None:
         logger.info(
             "Wan VAE decode: fused spatial-parallel decode enabled (non-first chunks)."
         )
-    if options or prec:
+    if options or prec or pallas_dec:
         torch_decode = vae.decode
 
         @functools.wraps(torch_decode)
         def decode(z, on_frames=None):
+            if pallas_dec:
+                from sglang_tpu.multimodal_gen import wan_vae_pallas
+
+                pallas_out = wan_vae_pallas.try_pallas_decode(
+                    vae, z, on_frames=on_frames
+                )
+                if pallas_out is not None:
+                    return pallas_out
             with _matmul_precision_scope(prec), _xla_scope(options):
                 return torch_decode(z, on_frames=on_frames)
 
         vae.decode = decode
+        if pallas_dec:
+            logger.info("Wan VAE decode: whole-VAE Pallas Mosaic decode enabled.")
         if options:
             logger.info("Wan VAE decode: XLA options %s for its programs.", options)
         if prec:
