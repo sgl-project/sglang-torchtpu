@@ -4,10 +4,6 @@ import types
 import unittest
 from unittest.mock import patch
 
-from sglang.srt.compilation.support_torch_compile import (
-    CompilePolicy,
-    get_torch_compile_policy,
-)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -29,33 +25,20 @@ class FakeTpuPlatform:
     def is_tpu(self):
         return True
 
-    def supports_torch_compile(self):
-        return True
-
     def get_default_vision_attention_backend(self):
         return "tpu"
 
 
-class FakeQwen3VLDecoderTpuCompilePolicy(CompilePolicy):
-    platform = "tpu"
-
-
-def _stub_tpu_modules():
-    decoder_policy_module = types.ModuleType(
-        "sglang_tpu.compilation.decoder_compile_policy"
-    )
-    decoder_policy_module.DecoderTpuCompilePolicy = FakeQwen3VLDecoderTpuCompilePolicy
-    decoder_policy_module.Qwen3VLDecoderTpuCompilePolicy = (
-        FakeQwen3VLDecoderTpuCompilePolicy
-    )
-
-    return {
-        decoder_policy_module.__name__: decoder_policy_module,
-    }
+def _without_the_plugin():
+    # A None entry makes importing that module raise ImportError.
+    plugin = [name for name in sys.modules if name.split(".")[0] == "sglang_tpu"]
+    return {name: None for name in ["sglang_tpu", *plugin]}
 
 
 class TestQwen3VLTpuCompileAnnotation(CustomTestCase):
-    def test_qwen3_vl_decoder_policy_is_attached_to_class_forward(self):
+    def test_qwen3_vl_imports_without_the_plugin_and_takes_the_platform_vit_backend(
+        self,
+    ):
         import sglang.srt.platforms as platforms
         import sglang.srt.utils.device as device_utils
 
@@ -74,13 +57,11 @@ class TestQwen3VLTpuCompileAnnotation(CustomTestCase):
                 patch.object(platforms, "_current_platform", fake_platform),
                 # device.is_tpu() reads the platform bound at its import.
                 patch.object(device_utils, "current_platform", fake_platform),
-                patch.dict(sys.modules, _stub_tpu_modules()),
+                # Core must not import sglang_tpu, even on TPU: the plugin
+                # attaches qwen3_vl's compile policies and ViT runner.
+                patch.dict(sys.modules, _without_the_plugin()),
             ):
-                qwen3_vl = importlib.import_module(module_name)
-
-                policy = get_torch_compile_policy(qwen3_vl.Qwen3LLMModel)
-                self.assertIs(policy, FakeQwen3VLDecoderTpuCompilePolicy)
-                self.assertEqual(policy.platform, "tpu")
+                importlib.import_module(module_name)
 
                 vision = sys.modules["sglang.srt.layers.attention.vision"]
                 attention = object.__new__(vision.VisionAttention)
