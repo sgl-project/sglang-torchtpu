@@ -33,8 +33,11 @@ HostTransferStatus = Literal["sent", "received", "failed"]
 
 
 def _transfer_parallelism() -> int:
-    """Streams per native transfer: the connector's setting, so a host pool
-    opens the same connections per rank pair as the device-engine transfers."""
+    """Streams per native host-to-host transfer; uses DRAM offload override when
+    set so background host transfers can be throttled below live KV transfers."""
+    raw = envs.SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM.get()
+    if raw is not None and raw >= 1:
+        return raw
     return envs.SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM.get()
 
 

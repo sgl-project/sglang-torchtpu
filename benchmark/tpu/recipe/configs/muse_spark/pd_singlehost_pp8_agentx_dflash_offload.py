@@ -53,9 +53,9 @@ PREFILL_SWA_FULL_TOKENS_RATIO = float(
 PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "3.5"))
 _PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
-DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "96"))
+DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "64"))
 HICACHE_SWA_FRACTION = float(os.environ.get("HICACHE_SWA_FRACTION", "0.38"))
-PP_LAYER_PARTITION = os.environ.get("SGLANG_PP_LAYER_PARTITION", "7,8,8,8,8,8,8,7")
+PP_LAYER_PARTITION = os.environ.get("SGLANG_PP_LAYER_PARTITION", "7,8,8,8,8,8,9,6")
 
 if CHUNK % 1024:
     raise ValueError(f"PREFILL_CHUNK={CHUNK}: the PP stage program tiles rows by 1024")
@@ -112,6 +112,9 @@ _COMMON_ENVS = {
     "TPU_PREMAPPED_BUFFER_SIZE": "4294967296",
     "SGLANG_TIMEOUT_KEEP_ALIVE": "900",
     "SGLANG_SPEC_TP_SYNC": "rng",
+    "SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM": os.environ.get(
+        "SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM", "1"
+    ),
     **(
         {
             "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM": os.environ[
@@ -205,6 +208,9 @@ PREFILL_CONFIG["runtime_env"].update(
     ),
     SGLANG_TPU_PP_RPA_GLOBAL_BKV=os.environ.get("PP_RPA_GLOBAL_BKV", "1024"),
     SGLANG_TPU_PP_RPA_STREAMS_FUSED=os.environ.get("PP_RPA_STREAMS_FUSED", "0"),
+    SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM=os.environ.get(
+        "SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM", "1"
+    ),
     SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE=os.environ.get(
         "CHUNK_INSERT_STRIDE", "16384"
     ),
@@ -238,7 +244,7 @@ _prefill_env["LIBTPU_INIT_ARGS"] = " ".join(
 _DECODE_BS = sorted(
     {
         b
-        for b in (1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 48, 64)
+        for b in (1, 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 48, 64)
         if b <= DECODE_MAX_RUNNING
     }
     | {DECODE_MAX_RUNNING}
@@ -306,6 +312,10 @@ for _opt_env in (
     "SGLANG_OPT_SCHEDULER_SHM_SYNC",
     "SGLANG_SET_CPU_AFFINITY",
     "SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING",
+    "SGLANG_TPU_MUSE_MK_DEV_TILED_VY2_BUDGET_MIB",
+    "SGLANG_TPU_MUSE_MK_DEV_PAIR_AG_RELAY",
+    "SGLANG_TPU_MUSE_MK_SWA_WINDOW_TABLE",
+    "SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK",
 ):
     if os.environ.get(_opt_env):
         DECODE_CONFIG["runtime_env"][_opt_env] = os.environ[_opt_env]

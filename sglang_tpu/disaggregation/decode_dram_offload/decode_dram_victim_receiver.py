@@ -68,13 +68,22 @@ def _max_inflight() -> int:
     return MAX_INFLIGHT if raw is None else max(1, raw)
 
 
+_STAGE_FULL = 0
+_STAGE_SWA = 1
+_STAGE_DRAFT_SWA = 2
+_STAGE_DONE = 3
+
+
 class _DramLanding(msgspec.Struct):
     push: Any
     indices: Any
     # Host pages reserved for the window of a hybrid model.
     swa_indices: Any = None
-    # The native reads that started, into ``indices`` and ``swa_indices``.
+    # The native reads that started for the current stage, into ``indices`` or
+    # ``swa_indices``. Stages advance sequentially (Full -> SWA -> DRAFT_SWA)
+    # so Decode never fires 3 concurrent host-pool TCP bursts at once.
     read_ids: List[str] = msgspec.field(default_factory=list)
+    stage: int = _STAGE_FULL
     # A rank's read did not start: the pages wait for the reads that did,
     # then are freed.
     failed: bool = False
@@ -142,7 +151,13 @@ class DecodeDramVictimReceiver:
     def advance(self) -> None:
         """Every decode iteration, every rank; acts once per landing cadence."""
         self._iterations += 1
-        if self._iterations % _landing_cadence():
+        cadence = _landing_cadence()
+        if self._iterations % cadence:
+            # While a staged landing is in flight (lockstep identical across all
+            # ranks), advance Full -> SWA -> DRAFT_SWA on a shorter cadence so
+            # sequential staging does not add multi-second idle waits.
+            if self._landings and self._iterations % min(cadence, 8) == 0:
+                self.finish_agreed_landings(max_finish=1)
             return
         self._rounds += 1
         self._admit_agreed_pushes(max_admit=1)
@@ -306,15 +321,17 @@ class DecodeDramVictimReceiver:
             or (has_draft_swa and bool(draft_addr))
             or (not has_draft_swa and not draft_addr)
         )
-        started = (
-            draft_ok
-            and (not push.blocks or self._start_full_read(landing))
-            and (not push.swa_blocks or self._start_window_read(landing))
-            and (
-                not (push.swa_blocks and has_draft_swa)
-                or self._start_draft_window_read(landing)
-            )
-        )
+        # Stage pool reads sequentially (Full -> SWA -> DRAFT_SWA) to prevent
+        # concurrent multi-pool host TCP bursts from stalling Decode result-copy.
+        if push.blocks:
+            landing.stage = _STAGE_FULL
+            started = draft_ok and self._start_full_read(landing)
+        elif push.swa_blocks:
+            landing.stage = _STAGE_SWA
+            started = draft_ok and self._start_window_read(landing)
+        else:
+            landing.stage = _STAGE_DONE
+            started = draft_ok
         # A rank whose read started cannot release its live destination, so
         # all ranks keep their allocations until the started reads settle.
         landing.failed = not self._lockstep.all(started)
@@ -403,6 +420,7 @@ class DecodeDramVictimReceiver:
         if not self._landings:
             return
         self._channel.drain_host_reads()
+        has_draft_swa = getattr(self._channel, "has_draft_swa", False) is True
         keys = sorted(self._landings)
         rows = []
         for key in keys:
@@ -412,12 +430,34 @@ class DecodeDramVictimReceiver:
                 [
                     int(received is not None),
                     int(received is True and not landing.failed),
+                    int(not has_draft_swa),
                 ]
             )
         agreed = self._lockstep.reduce(rows, dist.ReduceOp.MIN)
         finished = 0
-        for key, (settled, received) in zip(keys, agreed):
+        for key, (settled, received, no_rank_has_draft_swa) in zip(keys, agreed):
             if not settled:
+                continue
+            landing = self._landings[key]
+            any_has_draft_swa = no_rank_has_draft_swa == 0
+            if received and landing.stage == _STAGE_FULL and landing.push.swa_blocks:
+                self._channel.forget_host_reads(landing.read_ids)
+                landing.read_ids.clear()
+                landing.stage = _STAGE_SWA
+                started = self._start_window_read(landing)
+                landing.failed = not self._lockstep.all(started)
+                continue
+            if (
+                received
+                and landing.stage == _STAGE_SWA
+                and landing.push.swa_blocks
+                and any_has_draft_swa
+            ):
+                self._channel.forget_host_reads(landing.read_ids)
+                landing.read_ids.clear()
+                landing.stage = _STAGE_DRAFT_SWA
+                started = (not has_draft_swa) or self._start_draft_window_read(landing)
+                landing.failed = not self._lockstep.all(started)
                 continue
             if max_finish is not None and finished >= max_finish:
                 break

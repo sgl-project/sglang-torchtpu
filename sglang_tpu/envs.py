@@ -1044,13 +1044,16 @@ class TpuEnvs:
     SGLANG_TPU_DECODE_OFFER_UNPIN_CADENCE = EnvInt(16)
 
     # Prefill-to-decode DRAM victim offload tuning (unset uses module defaults:
-    # 65536 Full free tokens, 4 SWA free windows, 4 max inflight pushes, 64
+    # 65536 Full free tokens, 0 SWA free windows, 4 max inflight pushes, 64
     # decode iterations per landing agreement round). Raising watermarks starts
     # proactive async pushes before synchronous host eviction drops cold branches.
     SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS = EnvInt(None)
     SGLANG_TPU_DRAM_OFFLOAD_PUSH_SWA_FREE_WINDOWS = EnvInt(None)
     SGLANG_TPU_DRAM_OFFLOAD_MAX_INFLIGHT = EnvInt(None)
     SGLANG_TPU_DRAM_OFFLOAD_DECODE_LANDING_CADENCE = EnvInt(None)
+    # Parallelism for host-to-host Raiden DRAM offload transfers; falls back to
+    # SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM when unset.
+    SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM = EnvInt(None)
 
     @classmethod
     def names(cls) -> list[str]:

@@ -8,7 +8,7 @@ import torch
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang_tpu.experimental.speculative.draft_info import HostPaddedDraftInput
-from sglang_tpu.hooks.cpu_pinning import keep_off_main_core
+from sglang_tpu.hooks.cpu_pinning import pin_result_copy_thread
 
 
 class TpuAsyncCopyEvent:
@@ -116,7 +116,7 @@ class TPUAsyncCopyWorker:
             max_workers=1,
             thread_name_prefix="result-copy",
             # The thread starts at the first submit, in the pinned event loop.
-            initializer=keep_off_main_core,
+            initializer=pin_result_copy_thread,
         )
 
     def submit(

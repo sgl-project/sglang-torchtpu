@@ -98,6 +98,18 @@ class TestRaidenHostTransfer(RaidenHostTransferFixture, CustomTestCase):
         self.assertGreater(calls[0][1]["timeout_s"], 0)
         self.assertEqual(transfer.host_control_address("10.0.0.2"), "10.0.0.2:12345")
 
+    def test_dram_offload_parallelism_env_overrides_host_transfer_only(self) -> None:
+        """SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM caps host DRAM offload
+        RDMA threads without changing the default device transfer parallelism."""
+        with patch.dict(
+            "os.environ", {"SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM": "1"}
+        ):
+            self.transfer.start_read("recv", 12, "10.0.0.2:9000", [1, 3], [5, 6])
+        self.assertEqual(
+            self.native.started,
+            ("recv", 12, "10.0.0.2:9000", [1, 3], [5, 6], "host", 1),
+        )
+
 
 class TestHostControlPortRace(RaidenHostTransferFixture, CustomTestCase):
     """The native constructor binds the host pool's control port; a port picked
