@@ -2242,7 +2242,7 @@ class KimiK3DeltaAttention(nn.Module):
         the BF16 tiny-GEMM buffers here."""
         if not self.use_full_rank_gate:
             return
-        if _is_npu or _is_tpu:
+        if not (_is_cuda or _is_hip):
             return
         if _is_hip and self._merge_kda_inproj_weights_hip():
             # Split-path f_b GEMM still uses this when the fused in-proj
@@ -2461,7 +2461,7 @@ class KimiK3DeltaAttention(nn.Module):
             return
         layer = self.attn
         w = layer.conv_weights
-        if _is_npu or _is_tpu:
+        if not _is_cuda:
             return
         from sglang.kernels.ops.attention import kda_fused_decode
 
@@ -3392,10 +3392,8 @@ class KimiK3LinearModel(nn.Module):
         #   [0] MoE dual-stream shared-expert tail
         #   [1] DeepseekV2AttentionMLA base internals (forwarded; unused by K3)
         #   [2] MLA output-gate GEMM, overlaps the attention core
-        # Disable on HIP and TPU code paths.
-        self.alt_streams = (
-            None if _is_hip or _is_tpu else [torch.cuda.Stream() for _ in range(3)]
-        )
+        # CUDA-only alt streams.
+        self.alt_streams = [torch.cuda.Stream() for _ in range(3)] if _is_cuda else None
 
         # The attention-residual bank of one forward, which every layer's
         # stage boundaries read.
@@ -4168,7 +4166,7 @@ class KimiK3LinearForCausalLM(nn.Module):
                 layer.self_attn, KimiK3DeltaAttention
             ):
                 continue
-            if _is_npu or _is_tpu:
+            if not (_is_cuda or _is_hip):
                 continue
             from sglang.kernels.ops.attention.fla.kda import (
                 precompile_k3_recompute_w_u_kernel,
