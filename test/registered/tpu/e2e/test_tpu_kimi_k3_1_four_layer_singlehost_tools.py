@@ -188,9 +188,8 @@ class GrammarReplay:
 
     def __init__(self, model_path: str, revision: str):
         from sglang.srt.constrained.xgrammar_backend import XGrammarGrammarBackend
-        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
-
         from sglang.srt.hf_transformers.config import get_config
+        from sglang.srt.hf_transformers.tokenizer import get_tokenizer
 
         self.tokenizer = get_tokenizer(
             model_path, trust_remote_code=True, revision=revision
@@ -259,7 +258,9 @@ class TestKimiK31FourLayerTools(TPULauncherTestCase):
                         logit_bias=self.steer_calls,
                     )
                     calls = choice["message"].get("tool_calls") or []
-                    print(f"[{label} parallel={parallel}] {choice['finish_reason']}: {calls}")
+                    print(
+                        f"[{label} parallel={parallel}] {choice['finish_reason']}: {calls}"
+                    )
                     self.assertEqual(choice["finish_reason"], "tool_calls")
                     self.assertTrue(calls)
                     if not parallel:
@@ -316,7 +317,10 @@ class TestKimiK31FourLayerTools(TPULauncherTestCase):
         # Greedy, so the same request unstreamed makes the same call.
         whole = chat(**request)["message"]["tool_calls"]
         self.assertEqual(
-            [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in whole],
+            [
+                (c["function"]["name"], json.loads(c["function"]["arguments"]))
+                for c in whole
+            ],
             [
                 (c["function"]["name"], json.loads(c["function"]["arguments"]))
                 for c in calls.values()
@@ -331,7 +335,9 @@ class TestKimiK31FourLayerTools(TPULauncherTestCase):
             },
             logit_bias=self.steer_json,
         )
-        print(f"[json_schema] {choice['finish_reason']}: {choice['message']['content']!r}")
+        print(
+            f"[json_schema] {choice['finish_reason']}: {choice['message']['content']!r}"
+        )
         self.assertEqual(choice["finish_reason"], "stop")
         answer = json.loads(choice["message"]["content"])
         self.assertEqual(schema_failures(answer, ANSWER_SCHEMA), [])

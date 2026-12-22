@@ -2226,7 +2226,9 @@ class TestSpecFeatureIntakeGate(CustomTestCase):
         for feature, (sampling, req_kwargs, capability) in _SPEC_FEATURES.items():
             with self.subTest(feature=feature):
                 served = self._worker_cls(_TPU_SPEC_MODULE, **{capability: True})
-                self.assertIsNone(self._enqueue(served, sampling, req_kwargs)[0].to_finish)
+                self.assertIsNone(
+                    self._enqueue(served, sampling, req_kwargs)[0].to_finish
+                )
                 refused = self._worker_cls(_TPU_SPEC_MODULE, **{capability: False})
                 self.assertIsNotNone(
                     self._enqueue(refused, sampling, req_kwargs)[0].to_finish
