@@ -964,7 +964,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--metrics-server-port`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--enable-metrics`, serve only `GET` and `HEAD` requests to `/metrics` on a separate HTTP port on `--host` instead of the main API port. The listener does not use API authentication or TLS. Restrict access to trusted scrapers. Leave unset to keep `/metrics` on `--port`. Not supported with `--encoder-only`, `--grpc-mode`, or `--use-ray`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--enable-metrics`, serve only `GET` and `HEAD` requests to `/metrics` on a separate HTTP port on `--host` instead of the main API port. The listener does not use API authentication or TLS. On dual-stack hosts, `--host ::` exposes this port on all IPv4 and IPv6 interfaces, even if the API listener is IPv6-only. Bind a specific address or restrict both address families to trusted scrapers. Leave unset to keep `/metrics` on `--port`. Not supported with `--encoder-only`, `--grpc-mode`, or `--use-ray`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>int (e.g. `9090`)</td>
     </tr>

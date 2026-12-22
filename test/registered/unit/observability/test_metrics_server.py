@@ -118,14 +118,42 @@ def test_hostname_reservation():
 
 
 @pytest.mark.skipif(not socket.has_dualstack_ipv6(), reason="no dual-stack IPv6")
-def test_ipv6_wildcard_stays_ipv6_only():
+def test_ipv6_wildcard_accepts_both_scraper_families():
     with server_utils.reserve_metrics_socket("::", 0) as sock:
-        assert sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY) == 1
         with server_utils.dedicated_metrics_server(
             "::", 0, reserved_socket=sock
         ) as handle:
-            response = httpx.get(f"http://[::1]:{handle.port}/metrics", trust_env=False)
-            assert response.status_code == 200
+            with httpx.Client(trust_env=False) as client:
+                for host in ("[::1]", "127.0.0.1"):
+                    response = client.get(f"http://{host}:{handle.port}/metrics")
+                    assert response.status_code == 200, host
+
+
+@pytest.mark.skipif(not socket.has_dualstack_ipv6(), reason="no dual-stack IPv6")
+def test_ipv6_wildcard_rejects_an_occupied_ipv4_port():
+    with try_bind_socket(HOST, listen=True) as listener:
+        port = listener.getsockname()[1]
+        with pytest.raises(OSError, match="--metrics-server-port"):
+            with server_utils.reserve_metrics_socket("::", port):
+                pytest.fail(
+                    "the wildcard must not fall back to IPv6 on a bind conflict"
+                )
+
+
+@pytest.mark.skipif(not socket.has_dualstack_ipv6(), reason="no dual-stack IPv6")
+def test_ipv6_wildcard_warns_if_dual_stack_is_unavailable(caplog):
+    class IPv6OnlySocket(socket.socket):
+        def setsockopt(self, level, option, value):
+            if (level, option, value) == (socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0):
+                super().setsockopt(level, option, 1)
+                raise OSError("dual stack unavailable")
+            return super().setsockopt(level, option, value)
+
+    with patch.object(socket, "socket", IPv6OnlySocket):
+        with server_utils.reserve_metrics_socket("::", 0) as sock:
+            assert sock.getsockname()[1] > 0
+            assert sock.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY) == 1
+    assert "IPv4 scrapers may not reach it" in caplog.text
 
 
 @pytest.mark.parametrize("mount", [True, False])

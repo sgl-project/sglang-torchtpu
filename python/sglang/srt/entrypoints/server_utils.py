@@ -339,9 +339,14 @@ def reserve_metrics_socket(host: str, port: int) -> socket.socket:
                     family == socket.AF_INET6
                     and ipaddress.ip_address(address[0]).is_unspecified
                 ):
-                    # Match the HTTP listener: an IPv6 wildcard must not also
-                    # expose the unauthenticated metrics endpoint over IPv4.
-                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    # Let IPv4 and IPv6 scrapers share the wildcard listener.
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                    except OSError as err:
+                        logger.warning(
+                            f"Could not clear IPV6_V6ONLY on metrics socket "
+                            f"{address}: {err}; IPv4 scrapers may not reach it"
+                        )
                 sock.bind(address)
                 return sock
             except BaseException:
