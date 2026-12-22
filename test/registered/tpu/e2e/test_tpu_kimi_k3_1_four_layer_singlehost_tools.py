@@ -114,7 +114,8 @@ def steering(tokenizer) -> tuple[dict, dict]:
     Tool calls: <|close|> first, so the optional response before the tools
     section closes empty and a parallel tools section closes after one call; then
     '"', which ends the call index (digits otherwise repeat until max_tokens).
-    JSON: the punctuation that ends each whitespace run in the object.
+    JSON: the punctuation that ends each whitespace run in the object. The biases
+    dwarf any logit: at 200 the model still opened a second parallel call.
     """
 
     def token(text: str) -> str:
@@ -122,8 +123,8 @@ def steering(tokenizer) -> tuple[dict, dict]:
         assert len(ids) == 1, f"{text!r} is {ids}, not one token"
         return str(ids[0])
 
-    calls = {token("<|close|>"): 200.0, token('"'): 100.0}
-    json_object = {token(c): 100.0 for c in ('"', ":", ",", "}")}
+    calls = {token("<|close|>"): 2e4, token('"'): 1e4}
+    json_object = {token(c): 1e4 for c in ('"', ":", ",", "}")}
     return calls, json_object
 
 
