@@ -1017,6 +1017,20 @@ def _scheduler_intake_rejection(scheduler, req) -> str | None:
     return None
 
 
+def _drop_sampling_features(req) -> None:
+    """Clear the penalties, logit bias and logit processor of a request finished at
+    intake. Its 400 is sent after a one-token prefill; set_finish_with_abort drops
+    the grammar and logprobs, and with these gone that prefill asks the forward
+    (a TpuSpecWorker's _check_supported) for nothing it refuses."""
+    params = req.sampling_params
+    params.frequency_penalty = 0.0
+    params.presence_penalty = 0.0
+    params.repetition_penalty = 1.0
+    params.min_new_tokens = 0
+    params.logit_bias = None
+    req.custom_logit_processor = None
+
+
 def _patch_scheduler_reject_unservable_requests() -> None:
     """Finish requests the compiled forward cannot serve with a 400 at
     scheduler intake, instead of raising inside the forward.
@@ -1034,6 +1048,7 @@ def _patch_scheduler_reject_unservable_requests() -> None:
             rejection = _scheduler_intake_rejection(self, req)
             if rejection is not None:
                 req.set_finish_with_abort(rejection)
+                _drop_sampling_features(req)
         return original(self, req, is_retracted)
 
     _add_request_to_queue._tpu_intake_gate = True
