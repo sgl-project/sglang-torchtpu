@@ -1019,6 +1019,17 @@ class TpuEnvs:
     # 0 (default) disables the prealloc in-flight cap (upstream behavior).
     SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC = EnvInt(0)
 
+    # Reorder DecodePreallocQueue after TP-synced handshake polling so warm
+    # follow-up turns (seen session_id or short <=16k prompts) preallocate ahead
+    # of heavy cold starts, preventing FIFO prealloc HoL blocking of P0's
+    # shortest-prefill-first scheduler.
+    SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST = EnvBool(False)
+
+    # Cap simultaneous heavy cold requests (>16k tokens, unseen session_id) in
+    # Decode's transfer_queue so cold-start bursts cannot pin Decode HBM and
+    # starve warm follow-up turns. Implies warm-first ordering when > 0.
+    SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC = EnvInt(0)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(

@@ -121,6 +121,15 @@ _COMMON_ENVS = {
         if os.environ.get("SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT")
         else {}
     ),
+    **(
+        {
+            "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": os.environ[
+                "SGLANG_DISAGGREGATION_WAITING_TIMEOUT"
+            ]
+        }
+        if os.environ.get("SGLANG_DISAGGREGATION_WAITING_TIMEOUT")
+        else {}
+    ),
 }
 
 _PREFILL_SCHEDULE_POLICY = os.environ.get("PREFILL_SCHEDULE_POLICY", "fcfs")
@@ -228,6 +237,7 @@ DECODE_CONFIG["server_args"].update(
     port=int(os.environ.get("DECODE_PORT", "30000")),
     disaggregation_mode="decode",
     disaggregation_decode_enable_radix_cache=True,
+    session_id_header="X-Correlation-ID",
     hicache_size=DECODE_HICACHE_GB,
     hicache_swa_fraction=HICACHE_SWA_FRACTION,
     max_running_requests=DECODE_MAX_RUNNING,
@@ -274,6 +284,8 @@ for _opt_env in (
     "SGLANG_TPU_DECODE_STALL_LOG_MS",
     "SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP",
     "SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC",
+    "SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST",
+    "SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC",
 ):
     if os.environ.get(_opt_env):
         DECODE_CONFIG["runtime_env"][_opt_env] = os.environ[_opt_env]

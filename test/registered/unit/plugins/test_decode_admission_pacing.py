@@ -156,3 +156,222 @@ def test_budgeted_allocator_respects_underlying_shortfall():
     assert proxy.available_size() == 1
     assert proxy.alloc() == 0
     assert proxy.available_size() == 0
+
+
+class _FakeReqList:
+    def __init__(self, items=None) -> None:
+        self._items = list(items or [])
+
+    def items(self):
+        return iter(self._items)
+
+    def reorder(self, new_items) -> None:
+        self._items = list(new_items)
+
+    def remove_items(self, to_remove) -> None:
+        remove_ids = {id(x) for x in to_remove}
+        self._items = [x for x in self._items if id(x) not in remove_ids]
+
+    def __iter__(self):
+        return (dr.req for dr in self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __bool__(self) -> bool:
+        return bool(self._items)
+
+
+def _make_decode_req(
+    rid: str,
+    prompt_len: int,
+    *,
+    session_id: str | None = None,
+    waiting_for_input: bool = True,
+    finished_reason=None,
+):
+    req = SimpleNamespace(
+        rid=rid,
+        origin_input_ids=[0] * prompt_len,
+        session_id=session_id,
+        finished_reason=finished_reason,
+    )
+    return SimpleNamespace(req=req, waiting_for_input=waiting_for_input)
+
+
+def _make_fake_prealloc_queue(items, *, avail: int = 100):
+    orig_alloc = _FakeAllocator(avail=avail)
+    queue = _FakeReqList(items)
+
+    def _update_handshake_waiters(
+        rids_to_check=None, pp_good_rids=None, pp_bad_rids=None
+    ):
+        return None
+
+    return SimpleNamespace(
+        pp_size=1,
+        queue=queue,
+        scheduler=SimpleNamespace(waiting_queue=[]),
+        req_to_metadata_buffer_idx_allocator=orig_alloc,
+        _update_handshake_waiters=_update_handshake_waiters,
+    )
+
+
+def _fake_move_preallocated(self, dst, pp_good_rids=None, pp_bad_rids=None):
+    from sglang.srt.managers.req_types import FINISH_ABORT
+
+    self._update_handshake_waiters(None, pp_good_rids, pp_bad_rids)
+    items = list(self.queue.items())
+    failed = []
+    admitted = []
+    removed = []
+    for dr in items:
+        if isinstance(dr.req.finished_reason, FINISH_ABORT):
+            failed.append(dr)
+            removed.append(dr)
+    for dr in items:
+        if dr in removed or not dr.waiting_for_input:
+            continue
+        if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
+            break
+        self.req_to_metadata_buffer_idx_allocator.alloc()
+        admitted.append(dr)
+        dst._items.append(dr)
+        removed.append(dr)
+    self.queue.remove_items(removed)
+    return admitted, failed
+
+
+def test_hook_specs_registers_warm_first_and_cold_cap():
+    warm_only = hook_specs(
+        max_admit_per_step=0,
+        max_inflight_prealloc=0,
+        prealloc_warm_first=True,
+        max_cold_inflight_prealloc=0,
+    )
+    assert len(warm_only) == 1
+    assert warm_only[0][0].endswith(".move_preallocated")
+
+    cold_only = hook_specs(
+        max_admit_per_step=0,
+        max_inflight_prealloc=0,
+        prealloc_warm_first=False,
+        max_cold_inflight_prealloc=2,
+    )
+    assert len(cold_only) == 1
+    assert cold_only[0][0].endswith(".move_preallocated")
+
+
+def test_prealloc_warm_first_and_cold_cap_prevents_hol_blocking():
+    from sglang.srt.managers.req_types import FINISH_ABORT
+
+    # Step 1: prime session s-warm so it is recognized as warm.
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue(
+        [_make_decode_req("r-prime", 50000, session_id="s-warm")]
+    )
+    wrapper = make_prealloc_inflight_cap(
+        16, warm_first=True, max_cold_inflight=2, cold_token_threshold=16384
+    )
+    admitted, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted] == ["r-prime"]
+    # r-prime finishes transfer and leaves dst.
+    dst.remove_items(admitted)
+
+    # Step 2: tsunami arrives — 4 giant cold prompts ahead of warm/short/aborted/not-ready.
+    q.queue._items.extend(
+        [
+            _make_decode_req("c-huge-1", 400000, session_id="s-c1"),
+            _make_decode_req("c-huge-2", 300000, session_id="s-c2"),
+            _make_decode_req("c-med-3", 100000, session_id="s-c3"),
+            _make_decode_req("c-huge-4", 500000, session_id="s-c4"),
+            _make_decode_req("w-follow", 200000, session_id="s-warm"),
+            _make_decode_req("short-cold", 8000, session_id="s-short"),
+            _make_decode_req(
+                "w-not-ready", 10000, session_id="s-warm", waiting_for_input=False
+            ),
+            _make_decode_req(
+                "w-aborted",
+                10000,
+                session_id="s-warm",
+                finished_reason=FINISH_ABORT("aborted"),
+            ),
+        ]
+    )
+    admitted2, failed2 = wrapper(_fake_move_preallocated, q, dst)
+    # Short cold + warm follow-up go first (shortest-first), then at most 2
+    # shortest heavy cold prompts (c-med-3, c-huge-2). Neither w-not-ready nor
+    # w-aborted inflates the budget to let a 3rd heavy cold prompt sneak in.
+    assert [dr.req.rid for dr in failed2] == ["w-aborted"]
+    assert [dr.req.rid for dr in admitted2] == [
+        "short-cold",
+        "w-follow",
+        "c-med-3",
+        "c-huge-2",
+    ]
+
+    # Step 3: while c-med-3 and c-huge-2 remain in dst, another warm turn sails
+    # right through, while c-huge-1 and c-huge-4 stay gated.
+    q.queue._items.append(_make_decode_req("w-follow-2", 210000, session_id="s-warm"))
+    admitted3, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted3] == ["w-follow-2"]
+
+    # Step 4: once c-med-3 leaves dst, c-huge-1 (shortest remaining) enters, and
+    # s-c3 is now recognized as warm on its next turn.
+    dst.remove_items([dr for dr in dst.items() if dr.req.rid == "c-med-3"])
+    q.queue._items.append(_make_decode_req("s-c3-turn2", 105000, session_id="s-c3"))
+    admitted4, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted4] == ["s-c3-turn2", "c-huge-1"]
+
+
+def test_prealloc_cold_aging_prevents_starvation():
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue(
+        [_make_decode_req("r-prime", 50000, session_id="s-warm")]
+    )
+    wrapper = make_prealloc_inflight_cap(
+        2,
+        warm_first=True,
+        max_cold_inflight=1,
+        cold_token_threshold=16384,
+        max_cold_aging_skips=2,
+    )
+    admitted0, _ = wrapper(_fake_move_preallocated, q, dst)
+    dst.remove_items(admitted0)
+
+    # Queue 1 heavy cold + 4 warm turns with total limit=2: first pass takes 2
+    # warm turns (dispatch_count advances by 2 -> age hits threshold=2).
+    q.queue._items.extend(
+        [
+            _make_decode_req("c-wait", 200000, session_id="s-cold"),
+            _make_decode_req("w1", 20000, session_id="s-warm"),
+            _make_decode_req("w2", 21000, session_id="s-warm"),
+            _make_decode_req("w3", 22000, session_id="s-warm"),
+            _make_decode_req("w4", 23000, session_id="s-warm"),
+        ]
+    )
+    admitted1, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted1] == ["w1", "w2"]
+    dst.remove_items(admitted1)
+
+    # Next pass: c-wait has age >= 2 and cold_budget=1, so it is promoted ahead
+    # of w3/w4 and never starves.
+    admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted2] == ["c-wait", "w3"]
+
+
+def test_prealloc_warm_first_restores_state_on_exception():
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue([_make_decode_req("r1", 50000, session_id="s1")])
+    orig_alloc = q.req_to_metadata_buffer_idx_allocator
+    orig_waiters = q._update_handshake_waiters
+
+    def failing_move(self, target_dst, *args, **kwargs):
+        self._update_handshake_waiters(None, None, None)
+        raise RuntimeError("boom")
+
+    wrapper = make_prealloc_inflight_cap(8, warm_first=True, max_cold_inflight=2)
+    with pytest.raises(RuntimeError, match="boom"):
+        wrapper(failing_move, q, dst)
+    assert q.req_to_metadata_buffer_idx_allocator is orig_alloc
+    assert q._update_handshake_waiters is orig_waiters
