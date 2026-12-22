@@ -68,5 +68,81 @@
     "python/sglang/srt/speculative/eagle_utils.py": 3,
     "python/sglang/srt/speculative/eagle_worker_common.py": 1
   },
-  "modules": []
+  "modules": [],
+  "branches_outside_srt": {
+    "python/sglang/kernels/fused_op.py": 1,
+    "python/sglang/kernels/ops/attention/fla/fused_norm_gate.py": 3,
+    "python/sglang/kernels/ops/speculative/dflash.py": 1,
+    "python/sglang/multimodal_gen/configs/pipeline_configs/minimax_h3_vdn.py": 1,
+    "python/sglang/multimodal_gen/runtime/layers/custom_op.py": 1,
+    "python/sglang/multimodal_gen/runtime/layers/layernorm.py": 6,
+    "python/sglang/multimodal_gen/runtime/layers/vocab_parallel_embedding.py": 1,
+    "python/sglang/multimodal_gen/runtime/models/dits/hunyuan_image3.py": 1,
+    "python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/stages/denoising.py": 1,
+    "python/sglang/multimodal_gen/runtime/server_args/server_args.py": 1
+  },
+  "string_branches": {
+    "python/sglang/srt/arg_groups/overrides.py": 3,
+    "python/sglang/srt/arg_groups/platform_hook.py": 2,
+    "python/sglang/srt/arg_groups/speculative_hook.py": 3,
+    "python/sglang/srt/arg_groups/validation_hook.py": 1,
+    "python/sglang/srt/constrained/xgrammar_backend.py": 2,
+    "python/sglang/srt/disaggregation/decode.py": 1,
+    "python/sglang/srt/distributed/bootstrap.py": 1,
+    "python/sglang/srt/distributed/parallel_state.py": 2,
+    "python/sglang/srt/layers/sampler.py": 1,
+    "python/sglang/srt/managers/cache_controller.py": 2,
+    "python/sglang/srt/managers/mm_utils.py": 1,
+    "python/sglang/srt/managers/scheduler_pp_mixin.py": 1,
+    "python/sglang/srt/mem_cache/allocation.py": 1,
+    "python/sglang/srt/mem_cache/memory_pool.py": 1,
+    "python/sglang/srt/model_executor/model_runner.py": 1,
+    "python/sglang/srt/model_executor/model_runner_components/cuda_graph_setup.py": 5,
+    "python/sglang/srt/model_executor/runner/base_runner.py": 1,
+    "python/sglang/srt/model_loader/loader.py": 1,
+    "python/sglang/srt/models/bailing_mm_v3.py": 1,
+    "python/sglang/srt/models/deepseek_v2.py": 1,
+    "python/sglang/test/ci/ci_utils.py": 1,
+    "python/sglang/test/test_utils.py": 1
+  },
+  "string_imports": {
+    "python/sglang/srt/compilation/compiled_op.py": 2
+  },
+  "torch_tpu_imports": {},
+  "import_edges": {
+    "python/sglang/kernels/ops/speculative/dflash.py": [
+      "sglang_tpu.dflash_utils_tpu"
+    ],
+    "python/sglang/srt/compilation/compiled_op.py": [
+      "sglang_tpu.compilation.direct_compile",
+      "sglang_tpu.compilation.warmup_queue"
+    ],
+    "python/sglang/srt/disaggregation/decode.py": [
+      "sglang_tpu.disaggregation.raiden.conn"
+    ],
+    "python/sglang/srt/disaggregation/prefill.py": [
+      "sglang_tpu.disaggregation.raiden.conn",
+      "sglang_tpu.prefill_early_send"
+    ],
+    "python/sglang/srt/disaggregation/utils.py": [
+      "sglang_tpu.disaggregation.raiden"
+    ],
+    "python/sglang/srt/speculative/dflash_info_v2.py": [
+      "sglang_tpu.dflash_utils_tpu"
+    ],
+    "python/sglang/srt/speculative/dflash_worker_v2.py": [
+      "sglang_tpu.dflash_draft_kv_write",
+      "sglang_tpu.dflash_utils_tpu"
+    ],
+    "python/sglang/srt/speculative/eagle_info.py": [
+      "sglang_tpu.eagle_utils_tpu"
+    ],
+    "python/sglang/srt/speculative/eagle_utils.py": [
+      "sglang_tpu.eagle_utils_tpu",
+      "sglang_tpu.spec_op_warmup"
+    ],
+    "python/sglang/srt/speculative/eagle_worker_common.py": [
+      "sglang_tpu.eagle_utils_tpu"
+    ]
+  }
 }
