@@ -1585,9 +1585,9 @@ def _make_packed_up2x_op(
             eb_c[db] = jnp.where(iota128 == dl, v, eb_c[db])
 
     def _ilv_bf16(a: Any, b: Any) -> Any:
-        au = lax.bitcast_convert_type(a.T, jnp.uint16).astype(jnp.uint32)
-        bu = lax.bitcast_convert_type(b.T, jnp.uint16).astype(jnp.uint32)
-        return pltpu.bitcast(au | (bu << jnp.uint32(16)), bf16).T
+        a_u32 = lax.bitcast_convert_type(a.T, jnp.uint16).astype(jnp.uint32)
+        b_u32 = lax.bitcast_convert_type(b.T, jnp.uint16).astype(jnp.uint32)
+        return pltpu.bitcast(a_u32 | (b_u32 << jnp.uint32(16)), bf16).T
 
     def kern(
         xh,
