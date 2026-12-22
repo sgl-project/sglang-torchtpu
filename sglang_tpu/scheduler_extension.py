@@ -262,39 +262,22 @@ class TpuSchedulerExtension(SchedulerExtension):
     ):
         if self.chunk_cost is None:
             return adder_cls, {}
-        from dataclasses import replace
-
         from sglang_tpu.pp_chunk_scheduler import (
             TpuPipelinePrefillAdder,
-            pending_step_limit,
-            prune_cached_prefix,
-            wave_step_target_ms,
+            resolve_step_budget,
         )
 
-        wave_target_ms = wave_step_target_ms(
+        cost, step_limit = resolve_step_budget(
             cost=self.chunk_cost,
+            spread=self.chunk_spread,
+            chunked_prefill_size=self.chunked_prefill_size,
+            cached_prefix=self.cached_prefix,
+            waiting_queue=waiting_queue,
+            chunked_req=chunked_req,
             mbs=mbs,
             last_mbs=last_mbs,
+            tree_cache=tree_cache,
         )
-        if wave_target_ms > self.chunk_cost.target_ms:
-            prune_cached_prefix(self.cached_prefix, waiting_queue)
-            cost = replace(self.chunk_cost, target_ms=wave_target_ms)
-            # Unlock the full compiled bucket range to pack into the lockstep
-            # shadow of the heavier microbatch already in flight.
-            step_limit = self.chunk_cost.buckets[-1]
-        else:
-            cost = self.chunk_cost
-            step_limit = pending_step_limit(
-                cost=self.chunk_cost,
-                spread=self.chunk_spread,
-                chunked_prefill_size=self.chunked_prefill_size,
-                cached_prefix=self.cached_prefix,
-                waiting_queue=waiting_queue,
-                chunked_req=chunked_req,
-                mbs=mbs,
-                last_mbs=last_mbs,
-                tree_cache=tree_cache,
-            )
         return TpuPipelinePrefillAdder, {
             "cost": cost,
             "step_limit": step_limit,

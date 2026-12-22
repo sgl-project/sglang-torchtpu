@@ -46,12 +46,103 @@ logger = logging.getLogger(__name__)
 # overshoot on short requests while keeping >= 90% wave utilization.
 _WAVE_TARGET_DECAY = 0.90
 
+# Maximum multiplier applied to the profiled prefix-free base step target when
+# pending prefill work saturates the pipeline. The base target is calibrated at
+# prefix=0, so deep-context continuations otherwise clamp to the quarter-step
+# floor and pay up to 4x per-step linear/host overhead while stalling behind
+# heavier cached turns in lockstep waves. Capping at 3.0x recovers >85% of
+# linear amortization across 4k/8k/16k chunk sizes while keeping drain and
+# head-of-line queuing latency bounded.
+_CONGESTION_TARGET_MAX_MULTIPLIER = 3.0
+
+# Pending prefill backlog (in multiples of one full pipeline fill,
+# pp_size * full_step) at which the congestion target reaches
+# _CONGESTION_TARGET_MAX_MULTIPLIER. Below 1.0 fill (lone prompts and light
+# load) the base target stays at 1.0x to preserve low fill/drain latency.
+_CONGESTION_RAMP_PIPELINES = 4.0
+
 
 def prune_cached_prefix(cached_prefix: dict[str, int], waiting_queue) -> None:
     """Drop cached-prefix entries for requests that have left ``waiting_queue``."""
     waiting = {req.rid for req in waiting_queue}
     for rid in [rid for rid in cached_prefix if rid not in waiting]:
         del cached_prefix[rid]
+
+
+def _pending_prefill_tokens(
+    *,
+    max_pending: int,
+    cached_prefix: dict[str, int],
+    waiting_queue,
+    chunked_req: Optional[Req],
+    mbs,
+    last_mbs,
+    tree_cache,
+) -> int:
+    """Count unscheduled and in-flight prefill tokens, stopping prefix matches
+    once ``max_pending`` tokens have been accumulated.
+
+    Args:
+        max_pending: Saturation token ceiling where waiting-queue matching stops.
+        cached_prefix: One-time cached prefix token counts per waiting ``rid``;
+            entries for departed requests are pruned in place.
+        waiting_queue: Scheduler waiting requests (identical on every rank).
+        chunked_req: Active partial prefill request, or None.
+        mbs: Scheduler microbatch ring slots.
+        last_mbs: Last post-processed microbatch per ring slot.
+        tree_cache: Prefix cache consulted once per newly waiting request.
+    """
+    requests = list(waiting_queue)
+    if chunked_req is not None:
+        requests.append(chunked_req)
+    prune_cached_prefix(cached_prefix, waiting_queue)
+    seen = set()
+    pending = 0
+    matches_left = WAITING_QUEUE_PREFIX_MATCH_MAX
+    for req in requests:
+        if req.rid in seen:
+            continue
+        seen.add(req.rid)
+        # The policy's match counts host hits; a partial request's computed
+        # chunks extend prefix_len past that match.
+        cached = max(req.prefix_len, req.num_matched_prefix_tokens)
+        if cached == 0 and req.rid in cached_prefix:
+            cached = cached_prefix[req.rid]
+        elif cached == 0 and matches_left > 0:
+            # Matched once per waiting request; its cached prefix is not pending work,
+            # and the match refreshes that prefix's recency ahead of admission.
+            matches_left -= 1
+            cached = matched_prefix_len(tree_cache, req)
+            cached_prefix[req.rid] = cached
+        pending += max(len(req.origin_input_ids) + len(req.output_ids) - cached, 0)
+        if pending >= max_pending:
+            # The budget saturates at max_pending; the rest need no match.
+            break
+    # A micro-batch slot holds its batch until the result is processed, when
+    # the same batch is recorded as the slot's last batch.
+    for batch, done in zip(mbs, last_mbs):
+        if batch is not None and batch is not done:
+            pending += _prefill_tokens(batch)
+    return pending
+
+
+def _step_limit_from_pending(
+    *,
+    cost: StepCostModel,
+    spread: float,
+    chunked_prefill_size: int,
+    pp_size: int,
+    pending: int,
+) -> int:
+    """Bucket cap for ``pending`` prefill tokens spread across ``pp_size`` stages."""
+    top = cost.buckets[-1]
+    # A full step holds at most the admission cap; a compile bucket above it only pads.
+    full_step = min(top, chunked_prefill_size)
+    if pending >= pp_size * full_step:
+        return top
+    granule = cost.granularity
+    granules = math.ceil(pending / (pp_size * spread * granule))
+    return min(top, max(granule, granules * granule))
 
 
 def pending_step_limit(
@@ -79,44 +170,62 @@ def pending_step_limit(
     many steps; at or above it, every step takes the largest bucket.
     """
     pp_size, top = get_parallel().pp_size, cost.buckets[-1]
-    # A full step holds at most the admission cap; a compile bucket above it only pads.
     full_step = min(top, chunked_prefill_size)
-    requests = list(waiting_queue)
-    if chunked_req is not None:
-        requests.append(chunked_req)
-    prune_cached_prefix(cached_prefix, waiting_queue)
-    seen = set()
-    pending = 0
-    matches_left = WAITING_QUEUE_PREFIX_MATCH_MAX
-    for req in requests:
-        if req.rid in seen:
-            continue
-        seen.add(req.rid)
-        # The policy's match counts host hits; a partial request's computed
-        # chunks extend prefix_len past that match.
-        cached = max(req.prefix_len, req.num_matched_prefix_tokens)
-        if cached == 0 and req.rid in cached_prefix:
-            cached = cached_prefix[req.rid]
-        elif cached == 0 and matches_left > 0:
-            # Matched once per waiting request; its cached prefix is not pending work,
-            # and the match refreshes that prefix's recency ahead of admission.
-            matches_left -= 1
-            cached = matched_prefix_len(tree_cache, req)
-            cached_prefix[req.rid] = cached
-        pending += max(len(req.origin_input_ids) + len(req.output_ids) - cached, 0)
-        if pending >= pp_size * full_step:
-            # The limit saturates at a full step; the rest need no match.
-            break
-    # A micro-batch slot holds its batch until the result is processed, when
-    # the same batch is recorded as the slot's last batch.
-    for batch, done in zip(mbs, last_mbs):
-        if batch is not None and batch is not done:
-            pending += _prefill_tokens(batch)
-    if pending >= pp_size * full_step:
-        return top
-    granule = cost.granularity
-    granules = math.ceil(pending / (pp_size * spread * granule))
-    return min(top, max(granule, granules * granule))
+    pending = _pending_prefill_tokens(
+        max_pending=pp_size * full_step,
+        cached_prefix=cached_prefix,
+        waiting_queue=waiting_queue,
+        chunked_req=chunked_req,
+        mbs=mbs,
+        last_mbs=last_mbs,
+        tree_cache=tree_cache,
+    )
+    return _step_limit_from_pending(
+        cost=cost,
+        spread=spread,
+        chunked_prefill_size=chunked_prefill_size,
+        pp_size=pp_size,
+        pending=pending,
+    )
+
+
+def congestion_step_target_ms(
+    *,
+    cost: StepCostModel,
+    pending: int,
+    pp_size: int,
+    chunked_prefill_size: int,
+    max_multiplier: float = _CONGESTION_TARGET_MAX_MULTIPLIER,
+    ramp_pipelines: float = _CONGESTION_RAMP_PIPELINES,
+) -> float:
+    """Step target in ms lifted smoothly with prefill backlog above one full
+    pipeline of work.
+
+    Preserves explicit fixed step targets (``cost.floor_counts_step=True``,
+    installed by ``SGLANG_TPU_PP_CHUNK_TARGET_MS``) unchanged.
+
+    Args:
+        cost: Base profiled step cost model.
+        pending: Unscheduled plus in-flight prefill tokens.
+        pp_size: Number of pipeline stages.
+        chunked_prefill_size: Scheduler's per-step prefill token admission cap.
+        max_multiplier: Upper multiplier on ``cost.target_ms`` under saturation;
+            values ``<= 1.0`` keep the base target.
+        ramp_pipelines: Pending backlog (in multiples of ``pp_size * full_step``)
+            where the linear ramp from 1.0x reaches ``max_multiplier``.
+    """
+    if cost.floor_counts_step or max_multiplier <= 1.0:
+        return cost.target_ms
+    full_step = min(cost.buckets[-1], chunked_prefill_size)
+    pipeline_capacity = pp_size * full_step
+    if pipeline_capacity <= 0 or pending <= pipeline_capacity:
+        return cost.target_ms
+    if ramp_pipelines <= 1.0:
+        fraction = 1.0
+    else:
+        backlog_pipelines = pending / pipeline_capacity
+        fraction = min((backlog_pipelines - 1.0) / (ramp_pipelines - 1.0), 1.0)
+    return cost.target_ms * (1.0 + (max_multiplier - 1.0) * fraction)
 
 
 def _prefill_tokens(batch: ScheduleBatch) -> int:
@@ -176,6 +285,98 @@ def wave_step_target_ms(
         if batch is not None and batch is not done:
             max_inflight_ms = max(max_inflight_ms, _batch_step_ms(cost, batch))
     return max(cost.target_ms, decay * max_inflight_ms)
+
+
+def resolve_step_budget(
+    *,
+    cost: StepCostModel,
+    spread: float,
+    chunked_prefill_size: int,
+    cached_prefix: dict[str, int],
+    waiting_queue,
+    chunked_req: Optional[Req],
+    mbs,
+    last_mbs,
+    tree_cache,
+) -> tuple[StepCostModel, int]:
+    """Compute the per-step ``(cost_model, step_limit)`` combining pending
+    spread, congestion target lift, and lockstep wave-shadow packing.
+
+    Derived purely from queue and ring inputs that are identical on every PP
+    and TP rank before admission, requiring zero collectives.
+
+    Args:
+        cost: Base profiled step cost model (never mutated).
+        spread: Agreed pipeline spread factor for unsaturated pending work.
+        chunked_prefill_size: Scheduler's per-step prefill token admission cap.
+        cached_prefix: One-time cached prefix token counts per waiting ``rid``;
+            pruned and updated in place.
+        waiting_queue: Scheduler waiting requests.
+        chunked_req: Active partial prefill request, or None.
+        mbs: Scheduler microbatch ring slots.
+        last_mbs: Last post-processed microbatch per ring slot.
+        tree_cache: Prefix cache used for one-time waiting request matching.
+    """
+    pp_size = get_parallel().pp_size
+    top = cost.buckets[-1]
+    full_step = min(top, chunked_prefill_size)
+    wave_target_ms = wave_step_target_ms(cost=cost, mbs=mbs, last_mbs=last_mbs)
+
+    if cost.floor_counts_step:
+        max_pending = pp_size * full_step
+        max_congestion_ms = cost.target_ms
+    else:
+        max_pending = math.ceil(pp_size * full_step * _CONGESTION_RAMP_PIPELINES)
+        max_congestion_ms = cost.target_ms * _CONGESTION_TARGET_MAX_MULTIPLIER
+
+    # Skip waiting-queue prefix matching when an in-flight heavy microbatch
+    # already sets a wave target at or above the congestion ceiling.
+    if wave_target_ms >= max_congestion_ms and wave_target_ms > cost.target_ms:
+        prune_cached_prefix(cached_prefix, waiting_queue)
+        step_limit = top
+        effective_target_ms = wave_target_ms
+    else:
+        pending = _pending_prefill_tokens(
+            max_pending=max_pending,
+            cached_prefix=cached_prefix,
+            waiting_queue=waiting_queue,
+            chunked_req=chunked_req,
+            mbs=mbs,
+            last_mbs=last_mbs,
+            tree_cache=tree_cache,
+        )
+        congestion_target_ms = congestion_step_target_ms(
+            cost=cost,
+            pending=pending,
+            pp_size=pp_size,
+            chunked_prefill_size=chunked_prefill_size,
+        )
+        effective_target_ms = max(cost.target_ms, congestion_target_ms, wave_target_ms)
+        if wave_target_ms > cost.target_ms:
+            # Unlock the full compiled bucket range to pack into the lockstep
+            # shadow of the heavier microbatch already in flight.
+            step_limit = top
+        else:
+            step_limit = _step_limit_from_pending(
+                cost=cost,
+                spread=spread,
+                chunked_prefill_size=chunked_prefill_size,
+                pp_size=pp_size,
+                pending=pending,
+            )
+
+    if effective_target_ms > cost.target_ms:
+        # Make the quarter-step floor count tokens already admitted so extra
+        # waiting requests pack cleanly up to the lifted target without
+        # overshooting it by an additional quarter-step.
+        step_cost = replace(
+            cost,
+            target_ms=effective_target_ms,
+            floor_counts_step=True,
+        )
+    else:
+        step_cost = cost
+    return step_cost, step_limit
 
 
 class TpuPipelinePrefillAdder(PrefillAdder):

@@ -1081,11 +1081,15 @@ def _real_req(new_tokens, *, prefix=0, rid="r"):
     request.origin_input_ids = [0] * total
     request.output_ids = []
     request.prefix_len = prefix
+    request.num_matched_prefix_tokens = 0
     request.extend_end = None
     type(request).extend_len = property(lambda r: r.extend_end - r.prefix_len)
     request.full_untruncated_fill_ids = [0] * total
     request.sampling_params = NS(ignore_eos=False, max_new_tokens=16)
     request.retracted_stain = False
+    request.extra_key = None
+    request.cache_salt = None
+    request._compute_max_prefix_len = lambda length: max(length - 1, 0)
     request.host_hit_length = request.mamba_host_hit_length = 0
     request.storage_hit_length = request.host_loaded_length = 0
     request.storage_hit_start = 0
@@ -1521,6 +1525,325 @@ def test_wave_target_and_chunk_sharing_are_identical_across_pp_and_tp_ranks(
 
     expected = run_on_rank(0, 0)
     assert run_on_rank(pp_rank, tp_rank) == expected
+
+
+@pytest.mark.parametrize(
+    "pending, expected_mult",
+    [
+        (0, 1.0),
+        (32_768, 1.0),
+        # Exactly one full pipeline fill (8 * 8192 = 65,536) stays at base 1.0x
+        # so a lone 64K prompt keeps low fill/drain latency.
+        (65_536, 1.0),
+        (
+            131_072,
+            1.0 + (pp_chunk_scheduler._CONGESTION_TARGET_MAX_MULTIPLIER - 1.0) / 3.0,
+        ),
+        (
+            196_608,
+            1.0
+            + (pp_chunk_scheduler._CONGESTION_TARGET_MAX_MULTIPLIER - 1.0) * 2.0 / 3.0,
+        ),
+        (262_144, pp_chunk_scheduler._CONGESTION_TARGET_MAX_MULTIPLIER),
+        (2_800_000, pp_chunk_scheduler._CONGESTION_TARGET_MAX_MULTIPLIER),
+    ],
+)
+def test_congestion_target_ramps_smoothly_across_pipeline_backlog(
+    pending, expected_mult
+):
+    """Congestion target stays at 1.0x up to one pipeline fill, ramps linearly
+    to _CONGESTION_TARGET_MAX_MULTIPLIER across _CONGESTION_RAMP_PIPELINES
+    fills, and clamps above that ceiling."""
+    base = _muse_cost()
+    got = pp_chunk_scheduler.congestion_step_target_ms(
+        cost=base,
+        pending=pending,
+        pp_size=8,
+        chunked_prefill_size=8192,
+    )
+    assert math.isclose(got, base.target_ms * expected_mult)
+
+
+def test_congestion_target_respects_explicit_fixed_target():
+    """An explicit SGLANG_TPU_PP_CHUNK_TARGET_MS (floor_counts_step=True) is
+    never overridden by backlog congestion."""
+    raw = _muse_cost()
+    fixed = StepCostModel(
+        raw.buckets,
+        raw.linear_ms,
+        raw.attn_ms_per_token_pair,
+        150.0,
+        raw.granularity,
+        raw.schedule,
+        floor_counts_step=True,
+    )
+    assert (
+        pp_chunk_scheduler.congestion_step_target_ms(
+            cost=fixed,
+            pending=2_800_000,
+            pp_size=8,
+            chunked_prefill_size=8192,
+        )
+        == 150.0
+    )
+    ext = TpuSchedulerExtension()
+    ext.chunk_cost = fixed
+    ext.chunk_spread = 2.0
+    ext.chunked_prefill_size = 8192
+    waiting = [req(200_000, rid=f"r{i}") for i in range(8)]
+    _, kwargs = ext.prefill_adder_options(
+        PrefillAdder,
+        waiting_queue=waiting,
+        chunked_req=None,
+        mbs=[None] * 8,
+        last_mbs=[None] * 8,
+        tree_cache=Cache(),
+    )
+    assert kwargs["cost"] is fixed
+    assert kwargs["step_limit"] == 8192
+
+
+@pytest.mark.parametrize(
+    "prefix, min_expected_chunk",
+    [
+        (150_000, 7168),
+        (200_000, 6144),
+        (300_000, 4096),
+        (400_000, 3072),
+        (500_000, 3072),
+    ],
+)
+def test_congestion_target_eliminates_quarter_step_collapse_across_prefixes(
+    prefix, min_expected_chunk
+):
+    """Under saturated backlog, deep-context continuations amortize linear and
+    host step overhead with 3k-8k chunks instead of collapsing to 2048."""
+    ext = TpuSchedulerExtension()
+    base = _muse_cost()
+    ext.chunk_cost = base
+    ext.chunk_spread = 2.0
+    ext.chunked_prefill_size = 8192
+
+    chunked = _real_req(100_000, prefix=prefix, rid="cold")
+    waiting = [_real_req(200_000, prefix=0, rid=f"q{i}") for i in range(5)]
+    _, kwargs = ext.prefill_adder_options(
+        PrefillAdder,
+        waiting_queue=waiting,
+        chunked_req=chunked,
+        mbs=[None] * 8,
+        last_mbs=[None] * 8,
+        tree_cache=Cache(),
+    )
+    assert math.isclose(
+        kwargs["cost"].target_ms,
+        base.target_ms * pp_chunk_scheduler._CONGESTION_TARGET_MAX_MULTIPLIER,
+    )
+    assert kwargs["cost"].floor_counts_step is True
+    assert ext.chunk_cost is base
+
+    obj = _real_adder(kwargs["cost"], step_limit=kwargs["step_limit"])
+    assert obj.add_chunked_req(chunked) is chunked
+    assert chunked.extend_len >= min_expected_chunk
+
+
+@pytest.mark.parametrize("with_chunked_req", [False, True])
+def test_congestion_target_packs_multiple_waiting_short_requests(with_chunked_req):
+    """Under pipeline saturation, multiple waiting short cached turns pack into
+    one balanced microbatch (both standalone and beside a shared chunked_req)
+    while floor_counts_step prevents heavy tail requests from overshooting."""
+    ext = TpuSchedulerExtension()
+    base = _muse_cost()
+    ext.chunk_cost = base
+    ext.chunk_spread = 2.0
+    ext.chunked_prefill_size = 8192
+
+    chunked = (
+        _real_req(100_000, prefix=400_000, rid="cold") if with_chunked_req else None
+    )
+    short_turns = [_real_req(1000, prefix=200_000, rid=f"s{i}") for i in range(8)]
+    # Backlog behind the short turns keeps the pipeline saturated (> 4 fills).
+    backlog = [_real_req(150_000, prefix=0, rid=f"b{i}") for i in range(3)]
+    waiting = short_turns + backlog
+
+    with published_topology(pp_size=8, prefill_chunk_share_min_tokens=1024):
+        _, kwargs = ext.prefill_adder_options(
+            PrefillAdder,
+            waiting_queue=waiting,
+            chunked_req=chunked,
+            mbs=[None] * 8,
+            last_mbs=[None] * 8,
+            tree_cache=Cache(),
+        )
+        obj = _real_adder(kwargs["cost"], step_limit=kwargs["step_limit"])
+        if with_chunked_req:
+            obj.chunked_req_limit = 1024
+            assert obj.add_chunked_req(chunked) is chunked
+            assert chunked.extend_len == 1024
+
+        admitted_short = 0
+        for turn in short_turns:
+            res = obj.add_one_req(
+                turn,
+                has_chunked_req=with_chunked_req,
+                truncation_align_size=None,
+            )
+            if res != AddReqResult.CONTINUE:
+                break
+            admitted_short += 1
+
+        # At least 4 short turns pack into the lifted step, and the step stays
+        # within the lifted target (no quarter-step floor overshoot).
+        assert admitted_short >= 4
+        step_ms = base.batch_step_ms(
+            [r.prefix_len for r in obj.can_run_list],
+            [r.extend_len for r in obj.can_run_list],
+        )
+        assert step_ms <= kwargs["cost"].target_ms + 1e-3
+
+
+@pytest.mark.parametrize(
+    "prompt_tokens, expected_step_limit",
+    [
+        (16_384, 1024),
+        (32_768, 2048),
+        (65_536, 8192),
+    ],
+)
+def test_congestion_target_preserves_low_load_and_lone_prompt_spread(
+    prompt_tokens, expected_step_limit
+):
+    """Lone prompts up to one full pipeline fill (<= 65,536 tokens on PP8) keep
+    the unmodified base cost model and existing spread step limit."""
+    ext = TpuSchedulerExtension()
+    base = _muse_cost()
+    ext.chunk_cost = base
+    ext.chunk_spread = 2.0
+    ext.chunked_prefill_size = 8192
+
+    _, kwargs = ext.prefill_adder_options(
+        PrefillAdder,
+        waiting_queue=[req(prompt_tokens, rid="lone")],
+        chunked_req=None,
+        mbs=[None] * 8,
+        last_mbs=[None] * 8,
+        tree_cache=Cache(),
+    )
+    assert kwargs["cost"] is base
+    assert kwargs["step_limit"] == expected_step_limit
+
+
+@pytest.mark.parametrize(
+    "inflight_prefix, inflight_tokens, expect_wave_dominant",
+    [
+        # Moderate in-flight wave (~207ms) under saturated queue (~320ms):
+        # congestion target dominates while wave unlocks step_limit.
+        (500_000, 2048, False),
+        # Heavy in-flight wave (~627ms) exceeds the 3.0x congestion ceiling:
+        # wave target dominates and skips waiting-queue prefix matching.
+        (500_000, 7168, True),
+    ],
+)
+def test_resolve_step_budget_combines_congestion_and_wave_shadow_dominance(
+    inflight_prefix, inflight_tokens, expect_wave_dominant
+):
+    """resolve_step_budget takes max(base, congestion, wave), unlocks
+    step_limit, prunes stale cached_prefix on both paths, and skips prefix
+    matching when wave already meets or exceeds the congestion ceiling."""
+    ext = TpuSchedulerExtension()
+    base = _muse_cost()
+    ext.chunk_cost = base
+    ext.chunk_spread = 2.0
+    ext.chunked_prefill_size = 8192
+    ext.cached_prefix = {"stale": 4096}
+
+    inflight = _extend_batch([inflight_prefix], [inflight_tokens])
+    wave_ms = pp_chunk_scheduler._WAVE_TARGET_DECAY * base.batch_step_ms(
+        [inflight_prefix], [inflight_tokens]
+    )
+    congestion_max_ms = (
+        base.target_ms * pp_chunk_scheduler._CONGESTION_TARGET_MAX_MULTIPLIER
+    )
+    cache = Cache(matched=0)
+    waiting = [req(100_000, rid=f"w{i}") for i in range(4)]
+
+    _, kwargs = ext.prefill_adder_options(
+        PrefillAdder,
+        waiting_queue=waiting,
+        chunked_req=None,
+        mbs=[inflight] + [None] * 7,
+        last_mbs=[None] * 8,
+        tree_cache=cache,
+    )
+    assert kwargs["step_limit"] == 8192
+    assert kwargs["cost"].floor_counts_step is True
+    assert "stale" not in ext.cached_prefix
+    if expect_wave_dominant:
+        assert math.isclose(kwargs["cost"].target_ms, wave_ms)
+        assert cache.limits == []
+    else:
+        assert math.isclose(kwargs["cost"].target_ms, congestion_max_ms)
+        assert len(cache.limits) > 0
+
+
+@pytest.mark.parametrize("pp_rank", list(range(8)))
+@pytest.mark.parametrize("tp_rank", [0, 1])
+def test_congestion_budget_is_identical_across_pp_and_tp_ranks(pp_rank, tp_rank):
+    """Every (pp_rank, tp_rank) resolves the exact same congestion-lifted
+    budget and multi-request admission without collectives."""
+    base = _muse_cost()
+
+    def run_on_rank(pr, tr):
+        with published_topology(
+            pp_size=8,
+            tp_size=2,
+            prefill_chunk_share_min_tokens=1024,
+            ranks={"world_rank": pr * 2 + tr},
+        ):
+            with get_parallel().override(
+                pp_size=8,
+                pp_rank=pr,
+                tp_size=2,
+                tp_rank=tr,
+                attn_tp_size=2,
+                attn_tp_rank=tr,
+                moe_tp_size=2,
+                moe_tp_rank=tr,
+            ):
+                ext = TpuSchedulerExtension()
+                ext.chunk_cost = base
+                ext.chunk_spread = 2.0
+                ext.chunked_prefill_size = 8192
+                chunked = _real_req(120_000, prefix=400_000, rid="cold")
+                waiting = [
+                    _real_req(1000, prefix=200_000, rid=f"s{i}") for i in range(6)
+                ] + [_real_req(200_000, prefix=0, rid="b0")]
+                _, kwargs = ext.prefill_adder_options(
+                    PrefillAdder,
+                    waiting_queue=waiting,
+                    chunked_req=chunked,
+                    mbs=[None] * 9,
+                    last_mbs=[None] * 9,
+                    tree_cache=Cache(),
+                )
+                obj = _real_adder(kwargs["cost"], step_limit=kwargs["step_limit"])
+                obj.chunked_req_limit = 1024
+                obj.add_chunked_req(chunked)
+                for w in waiting[:6]:
+                    if (
+                        obj.add_one_req(
+                            w, has_chunked_req=True, truncation_align_size=None
+                        )
+                        != AddReqResult.CONTINUE
+                    ):
+                        break
+                return (
+                    kwargs["cost"].target_ms,
+                    kwargs["cost"].floor_counts_step,
+                    kwargs["step_limit"],
+                    [r.extend_len for r in obj.can_run_list],
+                )
+
+    assert run_on_rank(pp_rank, tp_rank) == run_on_rank(0, 0)
 
 
 if __name__ == "__main__":
