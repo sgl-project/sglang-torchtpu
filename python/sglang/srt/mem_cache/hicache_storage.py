@@ -426,6 +426,34 @@ def merge_scheduler_info_layouts(infos: Sequence[dict]) -> None:
             info["hicache_object_layout"] = layout
 
 
+class WholePrefixStorage(ABC):
+    """A generation identifies one complete, immutable publication on all ranks.
+
+    Only the publishing role may write. A reader selects an endpoint after
+    every rank has verified its local pages, then reads that generation only.
+    """
+
+    continuation_role: str
+
+    @abstractmethod
+    def query_publications(
+        self, keys: list[str], pool_transfers: list[PoolTransfer]
+    ) -> dict[int, bytes]:
+        """Map each locally restorable prefix length in pages to a 16-byte ID."""
+
+    @abstractmethod
+    def publish_prefix(
+        self, publication_id: bytes, transfers: list[PoolTransfer]
+    ) -> bool:
+        """Commit this rank's descriptor after all its data pages are stored."""
+
+    @abstractmethod
+    def restore_prefix(
+        self, publication_id: bytes, transfers: list[PoolTransfer]
+    ) -> bool:
+        """Return true only if every requested page of this generation was read."""
+
+
 class HiCacheStorage(ABC):
     """
     HiCacheStorage is a class that provides a generic key-value interface for storing and retrieving KV cache.
@@ -686,6 +714,8 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         random_delay_limit: float,
         failure_prob: float,
     ):
+        if isinstance(backend, WholePrefixStorage):
+            raise ValueError("Failure injection does not support whole-prefix storage")
         self._backend = backend
         self._random_delay_limit = random_delay_limit
         self._failure_prob = failure_prob

@@ -102,9 +102,6 @@ from sglang.srt.disaggregation.decode import (
     DecodeTransferQueue,
     SchedulerDisaggregationDecodeMixin,
 )
-from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
-    DecodeKVCacheOffloadManager,
-)
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.kv_events import uses_dynamo_format
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -3194,13 +3191,16 @@ class Scheduler(
     def maybe_init_decode_offload_manager(self) -> None:
         self.decode_offload_manager = None
         if decode_offloads_kvcache():
-            self.decode_offload_manager = DecodeKVCacheOffloadManager(
+            manager_cls = current_platform.get_decode_offload_manager_cls()
+            self.decode_offload_manager = manager_cls(
                 req_to_token_pool=self.req_to_token_pool,
                 token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
                 tp_group=self.dp_tp_cpu_group,
                 tree_cache=self.tree_cache,
                 request_retirer=self.request_retirer,
             )
+            if self.kv_free_fence is not None:
+                self.decode_offload_manager.bind_kv_free_fence(self.kv_free_fence)
 
     def init_batch_result_processor(self) -> None:
         self.batch_result_processor = SchedulerBatchResultProcessor(

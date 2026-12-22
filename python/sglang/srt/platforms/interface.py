@@ -444,6 +444,13 @@ class SRTPlatform(DeviceMixin):
         """
         return nullcontext()
 
+    def get_decode_offload_manager_cls(self) -> type:
+        from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
+            DecodeKVCacheOffloadManager,
+        )
+
+        return DecodeKVCacheOffloadManager
+
     def supports_hicache_storage_io_backend(self, io_backend: str) -> bool:
         """Whether a custom host-transfer engine exposes pages to L3 storage."""
         return False

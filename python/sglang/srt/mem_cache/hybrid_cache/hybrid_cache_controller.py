@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import struct
 import threading
 import time
 from array import array
@@ -38,6 +39,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
     PoolTransferResult,
+    WholePrefixStorage,
     count_pool_hits,
     merge_source_transfers,
 )
@@ -195,6 +197,15 @@ class StorageOperation(BaseStorageOperation):
         super().__init__(host_indices, token_ids, last_hash, hash_value, prefix_keys)
         self.pool_transfers = pool_transfers
         self.pool_storage_result = PoolTransferResult.empty()
+        self.publication_id: bytes | None = None
+
+    def publication_transfers(self) -> list[PoolTransfer]:
+        return [
+            PoolTransfer(
+                PoolName.KV, host_indices=self.host_indices, keys=self.hash_value
+            ),
+            *(self.pool_transfers or ()),
+        ]
 
 
 class PrefetchOperation(StorageOperation):
@@ -220,6 +231,7 @@ class PrefetchOperation(StorageOperation):
         # Take the whole span as present instead of querying for it; the read
         # itself is fail-soft, so a wrong guess shortens the fetch.
         self.assume_stored = assume_stored
+        self.publications: dict[int, bytes] = {}
         super().__init__(
             None,
             token_ids,
@@ -308,6 +320,12 @@ def _storage_trace_extra(operation: Any, include_request_id: bool = True) -> dic
     if span_id:
         extra_info["span_id"] = span_id
     return extra_info
+
+
+def uses_whole_prefix_storage(controller) -> bool:
+    return isinstance(controller, HybridCacheController) and isinstance(
+        controller.storage_backend, WholePrefixStorage
+    )
 
 
 class HybridCacheController(BaseHiCacheController):
@@ -771,7 +789,21 @@ class HybridCacheController(BaseHiCacheController):
         if allocation is None:
             return None
         host_indices, pool_transfers = allocation
+        self.enqueue_host_write(
+            device_indices, host_indices, pool_transfers, node_id, priority, flush
+        )
+        return host_indices
 
+    def enqueue_host_write(
+        self,
+        device_indices,
+        host_indices,
+        pool_transfers,
+        node_id,
+        priority=None,
+        flush=True,
+    ):
+        """Submit a write after the caller has reserved the anchor and side pools."""
         self.write_queue.append(
             CacheOperation(
                 host_indices,
@@ -783,7 +815,6 @@ class HybridCacheController(BaseHiCacheController):
         )
         if flush:
             self.start_writing()
-        return host_indices
 
     def _uses_shared_host_domain(
         self, extra_pools: Optional[list[PoolTransfer]]
@@ -1662,7 +1693,13 @@ class HybridCacheController(BaseHiCacheController):
         hash_value: Optional[List[str]] = None,
         prefix_keys: Optional[List[str]] = None,
         extra_pools: Optional[list[PoolTransfer]] = None,
+        *,
+        publication_id: bytes | None = None,
     ) -> int:
+        if (publication_id is not None) != uses_whole_prefix_storage(self):
+            raise ValueError(
+                "Publication ID and whole-prefix storage must be used together"
+            )
         operation = StorageOperation(
             host_indices,
             token_ids,
@@ -1670,6 +1707,7 @@ class HybridCacheController(BaseHiCacheController):
             prefix_keys=prefix_keys,
             pool_transfers=extra_pools,
         )
+        operation.publication_id = publication_id
         self.backup_queue.put(operation)
         return operation.id
 
@@ -1678,6 +1716,21 @@ class HybridCacheController(BaseHiCacheController):
             operation.token_ids, operation.last_hash, page_size=self.page_size
         )
         operation.all_hash_values = hash_value
+
+        if uses_whole_prefix_storage(self):
+            # A previous hit cannot establish the generation of this request.
+            publications = self.storage_backend.query_publications(
+                hash_value, operation.pool_transfers or []
+            )
+            if any(
+                not 0 < page <= len(hash_value)
+                or not isinstance(generation, bytes)
+                or len(generation) != 16
+                for page, generation in publications.items()
+            ):
+                raise ValueError("Malformed whole-prefix storage verdict")
+            operation.publications = publications
+            return hash_value, max(publications, default=0) * self.page_size
 
         if operation.assume_stored:
             # A prior hit on a suffix of this span proved it stored, and writes
@@ -1725,11 +1778,40 @@ class HybridCacheController(BaseHiCacheController):
             kv_hit_pages * self.page_size,
         )
 
+    def _sync_publication(
+        self, operation: PrefetchOperation, storage_hit_count: int
+    ) -> int:
+        # Every rank votes for the same request span, even on cancellation or
+        # query failure. MIN(x) == -MIN(-x) iff all ranks observed the same x.
+        # Eight unsigned 16-bit limbs and their negatives fit in signed int32.
+        pages = len(operation.token_ids) // self.page_size
+        votes = torch.zeros((pages, 17), dtype=torch.int, device="cpu")
+        for end, generation in operation.publications.items():
+            if end * self.page_size <= storage_hit_count:
+                limbs = struct.unpack(">8H", generation)
+                votes[end - 1] = torch.tensor(
+                    [1, *limbs, *(-x for x in limbs)], dtype=torch.int, device="cpu"
+                )
+        self._all_reduce(
+            votes, torch.distributed.ReduceOp.MIN, self.prefetch_hits_sync_groups
+        )
+        valid = (votes[:, 0] == 1) & (votes[:, 1:9] == -votes[:, 9:]).all(dim=1)
+        endpoints = torch.where(valid)[0]
+        if not endpoints.numel():
+            _finish_op_trace(operation)
+            return 0
+        end = int(endpoints[-1]) + 1
+        operation.publication_id = operation.publications[end]
+        operation.pool_storage_result.update_kv_hit_pages(end)
+        return end * self.page_size
+
     def _sync_prefetch_hit_query(self, operation, storage_hit_count: int) -> int:
         """One MIN collective for the folded hit count and every host pool's
         own boundary, named windows included (`_host_pool_schema`), so
         per-pool beliefs stay rank-identical. A pool omitted by any rank
         heals from the folded cut without learning presence."""
+        if uses_whole_prefix_storage(self):
+            return self._sync_publication(operation, storage_hit_count)
         if any(
             transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES
             for transfer in operation.pool_transfers or []
@@ -1899,11 +1981,41 @@ class HybridCacheController(BaseHiCacheController):
         )
 
     def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:
+        if uses_whole_prefix_storage(self):
+            self._restore_publication(operation)
+            return
         # KV pools and KV-derived pools first — determines actual completed page count
         kv_completed_pages = super()._page_transfer(operation)
 
         # Read non-KV derived sidecar pool, e.g. SWA, Mamba.
         self._page_transfer_sidecar(operation, kv_completed_pages)
+
+    def _restore_publication(self, operation: PrefetchOperation) -> None:
+        completed_tokens, pool_hits = 0, {}
+        try:
+            if not operation.is_terminated() and not self.storage_stop_event.is_set():
+                assert operation.publication_id is not None
+                self._sync_trailing_keys(
+                    operation.pool_transfers,
+                    operation.hash_value,
+                    len(operation.hash_value),
+                )
+                if self.storage_backend.restore_prefix(
+                    operation.publication_id, operation.publication_transfers()
+                ):
+                    pool_hits = {t.name: len(t.keys) for t in operation.pool_transfers}
+                    completed_tokens = len(operation.hash_value) * self.page_size
+        except Exception:
+            logger.exception("Whole-prefix restore failed for %s", operation.request_id)
+        # Even a cancelled or failed rank must take part in both ACK reductions.
+        self.prefetch_sync_queue.put(
+            PrefetchAck(
+                rid=operation.request_id,
+                operation=operation,
+                completed_tokens=completed_tokens,
+                pool_hits=pool_hits,
+            )
+        )
 
     def _page_transfer_sidecar(
         self, operation: PrefetchOperation, kv_completed_pages: int
@@ -2020,6 +2132,13 @@ class HybridCacheController(BaseHiCacheController):
             # Stopping: no new backend writes. The sidecar write below is one
             # backend call the base loop's own stop check does not see; the
             # ack carries what completed (nothing).
+            return
+        if uses_whole_prefix_storage(self):
+            assert operation.publication_id is not None
+            if self.storage_backend.publish_prefix(
+                operation.publication_id, operation.publication_transfers()
+            ):
+                operation.completed_tokens = len(operation.hash_value) * self.page_size
             return
         # Write primary KV only on its selected shard writer. Rank-sharded
         # sidecars can still need every TP rank.

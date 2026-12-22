@@ -2057,6 +2057,26 @@ class TpuSRTPlatform(SRTPlatform):
             return TpuFusedMHATokenToKVPoolHost
         return MHATokenToKVPoolHost
 
+    def get_decode_offload_manager_cls(self) -> type:
+        from sglang.srt.runtime_context import get_memory
+
+        memory = get_memory()
+        if (
+            memory.hicache_storage_backend == "dynamic"
+            and self.supports_hicache_storage_io_backend(memory.hicache_io_backend)
+        ):
+            from sglang.srt.mem_cache.hicache_storage import WholePrefixStorage
+            from sglang.srt.mem_cache.storage import StorageBackendFactory
+
+            backend = StorageBackendFactory.dynamic_backend_class(
+                json.loads(memory.hicache_storage_backend_extra_config or "{}")
+            )
+            if issubclass(backend, WholePrefixStorage):
+                from sglang_tpu.decode_swa_l3 import TpuSwaDecodeOffloadManager
+
+                return TpuSwaDecodeOffloadManager
+        return super().get_decode_offload_manager_cls()
+
     def supports_hicache_storage_io_backend(self, io_backend: str) -> bool:
         from sglang_tpu.tpu_dma_hicache import tpu_dma_hicache_supports_storage
 

@@ -265,6 +265,10 @@ class UnifiedTreeCoreInterface(ABC):
         """Whether the node is the tree root."""
         ...
 
+    def can_insert_whole_prefix(self, key: RadixKey) -> bool:
+        """Only cores that can rule out overlap may accept a whole generation."""
+        return False
+
     # Logical-page KV sharding: whether this core stamps and honors
     # UnifiedTreeNode.rotation_base. A core that does not cannot serve a
     # sharded allocator (it would never decline a cross-base graft), and
