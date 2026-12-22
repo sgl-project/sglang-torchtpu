@@ -109,6 +109,7 @@ def build_scheduler_pp_wave(
             aux_hidden=aux_hidden,
             device=torch.device(model_runner.device),
             depth=tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get(),
+            max_receives=tpu_envs.SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES.get(),
             rows_of=lambda batch: pp_forward_rows(model_runner, batch),
         )
         assert policy.t_bucketer is not None and policy.b_bucketer is not None
@@ -157,6 +158,8 @@ def buffered_handoff_reserve_bytes(
     model_dtype: torch.dtype,
     server_args: Any,
     spec_aux_config: Any,
+    pp_rank: int | None = None,
+    pp_size: int | None = None,
 ) -> int:
     """The buffered hand-off's worst-case device memory (hbm_reserve_bytes),
     from what the KV budget knows before the compile policy and the hand-off
@@ -166,6 +169,8 @@ def buffered_handoff_reserve_bytes(
     t_bucketer, b_bucketer = forward_bucketers(
         server_args, context_len=model_config.context_len
     )
+    has_prev = pp_rank is None or pp_rank > 0
+    has_next = pp_rank is None or pp_size is None or pp_rank < pp_size - 1
     return hbm_reserve_bytes(
         max_rows=max(t_bucketer.max_val, b_bucketer.max_val),
         hidden=pp_transfer_hidden_size(model_config),
@@ -173,8 +178,11 @@ def buffered_handoff_reserve_bytes(
         dtype=getattr(model, "pp_transfer_dtype", model_dtype),
         aux_dtype=model_dtype,
         depth=tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get(),
+        max_receives=tpu_envs.SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES.get(),
         zero_residual_rows=_zero_residual_rows(t_bucketer, b_bucketer),
         aux_hidden=model_config.hidden_size,
+        has_prev=has_prev,
+        has_next=has_next,
     )
 
 

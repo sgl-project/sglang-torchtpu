@@ -618,6 +618,10 @@ class TpuEnvs:
     SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF = EnvBool(False)
     # Buffered hand-off: forwards a stage may queue for sending before it blocks.
     SGLANG_TPU_PP_BUFFERED_SEND_DEPTH = EnvInt(2)
+    # Buffered hand-off: max outstanding posted receives per stage (1..7,
+    # bounded by the 8 hardware receive flags minus one spare). Lowering this
+    # reduces landing-buffer HBM on tight stages such as the last PP stage.
+    SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES = EnvInt(7)
 
     # raiden KV-offload backend
     # Seconds a raiden DMA may stay pending, from each blocking wait or, when

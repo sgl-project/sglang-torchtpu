@@ -187,23 +187,35 @@ def hbm_reserve_bytes(
     depth: int,
     zero_residual_rows: int,
     aux_hidden: int | None = None,
+    max_receives: int = _MAX_RECEIVES,
+    has_prev: bool = True,
+    has_next: bool = True,
 ) -> int:
     """An upper bound on the device memory a stage's buffered hand-off holds
-    beyond the model and the KV cache. Landing: up to _MAX_RECEIVES posted
-    receives. Outgoing: up to ``depth`` transfers queued for sending plus the
-    one end_iteration builds while it waits for room. Each is one transfer
-    of every carried tensor at ``max_rows`` rows. Zero residuals: one per
-    padded row count, ``zero_residual_rows`` rows in all. The first stage
-    posts no receives and the last sends nothing, so they hold less; the KV
-    capacity is the minimum over stages, so the bound is the same for all.
-    An aux capture slot is ``aux_hidden`` wide, ``hidden`` by default."""
+    beyond the model and the KV cache.
+
+    Args:
+        max_rows: Largest padded token/batch bucket transferred between stages.
+        hidden: Hidden width of the primary residual stream in elements.
+        num_aux: Number of aux hidden-state capture slots relayed per transfer.
+        dtype: Element dtype of the primary residual stream.
+        aux_dtype: Element dtype of each aux capture slot.
+        depth: Queued outgoing send depth (``SGLANG_TPU_PP_BUFFERED_SEND_DEPTH``).
+        zero_residual_rows: Sum of row counts across active buckets for zero
+            residuals kept on receiving stages.
+        aux_hidden: Element width of one aux capture slot (defaults to ``hidden``).
+        max_receives: Cap on simultaneously posted receive landing buffers
+            (bounded by 1..7 hardware receive flags).
+        has_prev: Whether this stage receives from a previous stage (False on PP0).
+        has_next: Whether this stage sends to a next stage (False on last stage).
+    """
     aux_hidden = hidden if aux_hidden is None else aux_hidden
     transfer = max_rows * (
         hidden * dtype.itemsize + num_aux * aux_hidden * aux_dtype.itemsize
     )
-    landing = _MAX_RECEIVES * transfer
-    outgoing = (depth + 1) * transfer
-    zero = zero_residual_rows * hidden * dtype.itemsize
+    landing = (max_receives * transfer) if has_prev else 0
+    outgoing = ((depth + 1) * transfer) if has_next else 0
+    zero = (zero_residual_rows * hidden * dtype.itemsize) if has_prev else 0
     return landing + outgoing + zero
 
 
@@ -231,6 +243,7 @@ class PPBufferedHandoff:
         aux_hidden: int | None = None,
         max_rows: int,
         depth: int = 2,
+        max_receives: int = _MAX_RECEIVES,
         rows_of: Callable[[Any], int] | None = None,
         transport: Transport | None = None,
     ) -> None:
@@ -240,9 +253,15 @@ class PPBufferedHandoff:
             raise ValueError(
                 f"the buffered hand-off needs a depth of at least 1, got {depth}"
             )
+        if not 1 <= max_receives <= _MAX_RECEIVES:
+            raise ValueError(
+                f"the buffered hand-off needs max_receives in [1, {_MAX_RECEIVES}], "
+                f"got {max_receives}"
+            )
         self.rank = int(rank)
         self.size = int(size)
         self.last = self.size - 1
+        self.max_receives = int(max_receives)
         # The global ranks of this device's column, by stage.
         self.pp_ranks = tuple(int(r) for r in pp_ranks)
         self.global_rank = self.pp_ranks[self.rank]
@@ -339,7 +358,7 @@ class PPBufferedHandoff:
         tensors are posted together). Runs on the posting thread; the
         scheduler thread appends a fence after each forward that received,
         and has launched every earlier forward before it queues a post."""
-        while self._landing and len(self._landing) + 1 > _MAX_RECEIVES:
+        while self._landing and len(self._landing) + 1 > self.max_receives:
             _, fence = self._landing.popleft()
             with torch.profiler.record_function("pp_buffered_wait_receive_flags"):
                 fence.synchronize()
@@ -495,7 +514,7 @@ class PPBufferedHandoff:
                     self._landing.popleft()
             # With the posting thread idle and a receive flag free, the post
             # needs no fence wait, so it runs here, without a thread hop.
-            inline = idle and len(self._landing) + 1 <= _MAX_RECEIVES
+            inline = idle and len(self._landing) + 1 <= self.max_receives
         if inline:
             try:
                 with torch.profiler.record_function("pp_buffered_post"):
@@ -760,6 +779,9 @@ class PPBufferedHandoff:
             depth=self.depth,
             zero_residual_rows=zero_residual_rows,
             aux_hidden=self.aux_hidden,
+            max_receives=self.max_receives,
+            has_prev=self.prev is not None,
+            has_next=self.next is not None,
         )
 
     def check_hbm(self, zero_residual_rows: int) -> int:
@@ -771,13 +793,15 @@ class PPBufferedHandoff:
         try:
             self._transport.check_free(nbytes, self.device)
         except Exception as exc:
+            num_recvs = self.max_receives if self.prev is not None else 0
+            num_sends = (self.depth + 1) if self.next is not None else 0
             raise RuntimeError(
                 f"buffered hand-off stage {self.rank}: the device cannot hold the "
                 f"hand-off's worst case of {nbytes / (1 << 30):.2f} GiB "
-                f"({_MAX_RECEIVES} receives and {self.depth + 1} sends of "
+                f"({num_recvs} receives and {num_sends} sends of "
                 f"{self.max_rows} rows) next to the KV cache. Lower "
                 "--mem-fraction-static or --max-total-tokens, or "
-                "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH."
+                "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH / SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES."
             ) from exc
         return nbytes
 
@@ -879,6 +903,7 @@ def build_pp_buffered_handoff(
     aux_hidden: int | None = None,
     device: torch.device,
     depth: int,
+    max_receives: int = _MAX_RECEIVES,
     rows_of: Callable[[Any], int],
 ) -> PPBufferedHandoff:
     """Create the stage's buffered hand-off on the device and verify the routing."""
@@ -896,6 +921,7 @@ def build_pp_buffered_handoff(
         device=device,
         max_rows=max_rows,
         depth=depth,
+        max_receives=max_receives,
         rows_of=rows_of,
     )
     ok = handoff.probe()

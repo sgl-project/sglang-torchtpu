@@ -143,7 +143,16 @@ class FakeTransport(Transport):
 
 
 def make_handoff(
-    rank, size, net, *, num_aux=0, depth=2, max_rows=64, aux_dtype=None, **kw
+    rank,
+    size,
+    net,
+    *,
+    num_aux=0,
+    depth=2,
+    max_rows=64,
+    aux_dtype=None,
+    max_receives=_MAX_RECEIVES,
+    **kw,
 ):
     return PPBufferedHandoff(
         rank=rank,
@@ -156,6 +165,7 @@ def make_handoff(
         device=torch.device("cpu"),
         max_rows=max_rows,
         depth=depth,
+        max_receives=max_receives,
         transport=FakeTransport(net, 10 + rank, **kw),
     )
 
@@ -295,6 +305,17 @@ class TestPPBufferedHandoffBounds(unittest.TestCase):
         # five fences were waited on.
         self.assertEqual(len(handoff._transport.synced), 12 - _MAX_RECEIVES)
         self.assertEqual(handoff._transport.flushed_all, 12)
+
+    def test_custom_max_receives_bounds_outstanding_posts(self):
+        net = FakeNet()
+        handoff = make_handoff(1, 2, net, max_receives=2)
+        handoff._transport.wait_landed = lambda tensor: None
+        for _ in range(8):
+            handoff.begin_iteration(True)
+            handoff.receive(8)
+            handoff.end_iteration(None)
+            self.assertLessEqual(len(handoff._landing), 2)
+        self.assertEqual(len(handoff._transport.synced), 6)
 
     def test_an_aux_transfer_takes_one_receive_flag(self):
         """Both tensors of a transfer are posted in one call, so the hidden
@@ -496,8 +517,8 @@ class TestHbmReserve(unittest.TestCase):
     def test_an_mhc_hand_off_carries_the_aux_slots_at_the_hidden_size(self):
         handoff = PPBufferedHandoff(
             rank=1,
-            size=2,
-            pp_ranks=(10, 11),
+            size=3,
+            pp_ranks=(10, 11, 12),
             hidden=4 * HIDDEN,
             aux_hidden=HIDDEN,
             num_aux=2,
@@ -508,11 +529,29 @@ class TestHbmReserve(unittest.TestCase):
             transport=FakeTransport(FakeNet(), 11),
         )
         self.assertEqual(handoff.widths, (4 * HIDDEN, 2 * HIDDEN))
-        # _MAX_RECEIVES landings + depth + 1 outgoing, each 64 rows of both.
+        # Middle stage: _MAX_RECEIVES landings + depth + 1 outgoing, each 64 rows of both.
         self.assertEqual(
             handoff.reserve_bytes(0),
             (_MAX_RECEIVES + 3) * 64 * (4 * HIDDEN + 2 * HIDDEN) * 4,
         )
+
+    def test_per_stage_and_max_receives_reserve_accounting(self):
+        net = FakeNet()
+        transfer = 64 * HIDDEN * 4
+        zero_bytes = 96 * HIDDEN * 4
+        first = make_handoff(0, 3, net, max_rows=64, depth=2, max_receives=2)
+        middle = make_handoff(1, 3, net, max_rows=64, depth=2, max_receives=2)
+        last = make_handoff(2, 3, net, max_rows=64, depth=2, max_receives=2)
+        # First stage sends only; no landing or zero residuals.
+        self.assertEqual(first.reserve_bytes(96), 3 * transfer)
+        # Middle stage holds max_receives landings + (depth + 1) sends + zero residuals.
+        self.assertEqual(middle.reserve_bytes(96), (2 + 3) * transfer + zero_bytes)
+        # Last stage receives only; zero outgoing send reservation.
+        self.assertEqual(last.reserve_bytes(96), 2 * transfer + zero_bytes)
+        with self.assertRaisesRegex(ValueError, "max_receives"):
+            make_handoff(1, 3, net, max_rows=64, max_receives=0)
+        with self.assertRaisesRegex(ValueError, "max_receives"):
+            make_handoff(1, 3, net, max_rows=64, max_receives=_MAX_RECEIVES + 1)
 
     def test_start_up_check_fails_with_the_size_it_needs(self):
         handoff = make_handoff(1, 2, FakeNet(), max_rows=64)

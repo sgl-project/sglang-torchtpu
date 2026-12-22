@@ -170,6 +170,13 @@ PREFILL_CONFIG["runtime_env"].update(
     SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK="1",
     SGLANG_TPU_RPA_TRANSPOSED="1",
 )
+for _opt_prefill_env in (
+    "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF",
+    "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH",
+    "SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES",
+):
+    if os.environ.get(_opt_prefill_env):
+        PREFILL_CONFIG["runtime_env"][_opt_prefill_env] = os.environ[_opt_prefill_env]
 # Offload the expert-sorted lhs gather to SparseCore under the first w13 gemm.
 _prefill_env = PREFILL_CONFIG["runtime_env"]
 _prefill_env["LIBTPU_INIT_ARGS"] = " ".join(
