@@ -42,8 +42,9 @@ class WarmupQueue:
                     "SPMD verification requires initialized distributed workers"
                 )
             return
-        if group is None:
-            group = get_parallel().tp_group.cpu_group
+        parallel = get_parallel() if group is None else None
+        if parallel is not None:
+            group = parallel.tp_group.cpu_group
         graph = get_exec().graph
         save_dir = graph.unsafe_save_torch_compile_bundle
         load_dir = graph.unsafe_load_torch_compile_bundle
@@ -61,6 +62,11 @@ class WarmupQueue:
         if self.verify and not use_spmd_compile:
             raise ValueError("SPMD verification requires --use-spmd-compile")
         if use_spmd_compile:
+            # Agree on flags across TP first. An attention collective can bind
+            # an executable to its subgroup's devices, so only verify and share
+            # within that subgroup unless the caller supplied a group.
+            if parallel is not None and parallel.attn_dp_size > 1:
+                group = parallel.attn_tp_group.cpu_group
             self.spmd_compiler = SPMDCompiler(group, verify_spmd_safe=self.verify)
 
     def wait(self) -> None:
