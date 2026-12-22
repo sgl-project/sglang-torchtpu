@@ -109,6 +109,12 @@ def _kernel(dst_ref, src_ref, len_ref, k_hbm, v_hbm, cos_hbm, sin_hbm, *rest):
             dim_pad = shape[4] - kv.shape[2]
             if heads_pad or dim_pad:
                 kv = jnp.pad(kv, ((0, 0), (0, heads_pad), (0, dim_pad)))
+            if (
+                jnp.issubdtype(out_vmem.dtype, jnp.floating)
+                and out_vmem.dtype.itemsize == 1
+            ):
+                finfo = jnp.finfo(out_vmem.dtype)
+                kv = jnp.clip(kv, float(finfo.min), float(finfo.max))
             out_vmem[layer] = kv.reshape(max_span_len, *shape[2:]).astype(
                 out_vmem.dtype
             )
@@ -360,6 +366,9 @@ def fused_rope_write_kv_ref(
         kv = torch.nn.functional.pad(
             kv, (0, padded_head_dim - head_dim, 0, packed * packing - 2 * heads)
         )
+        if buf.dtype.is_floating_point and buf.element_size() == 1:
+            finfo = torch.finfo(buf.dtype)
+            kv = kv.clamp(finfo.min, finfo.max)
         buf.flatten(0, 1).index_copy_(
             0,
             loc,
