@@ -226,13 +226,33 @@ class TestTpuOOTPlatformContract(CustomTestCase):
 
     # -- DSA / sparse attention -------------------------------------------
 
-    def test_dsa_kv_pool_cls_fails_with_a_tpu_specific_message(self):
-        """Mode B has no DSA pool yet; the refusal must name TPU, not be the base stub."""
+    def test_dsa_kv_pool_cls_matches_in_tree_platform(self):
+        """Mode B inherits the TPU DSA KV pool selection for both non-DCP and DCP."""
+        from types import SimpleNamespace
+
+        from sglang_tpu.kv_pool import (
+            TpuDcpSplitMLATokenToKVPool,
+            TpuSplitMLATokenToKVPool,
+        )
+
         owner = _defining_class(self.TpuOOTPlatform, "get_dsa_kv_pool_cls")
         self.assertIn(owner, self.tpu_owned)
-        with self.assertRaises(NotImplementedError) as caught:
-            self.platform.get_dsa_kv_pool_cls()
-        self.assertIn("TPU", str(caught.exception))
+
+        in_tree = self.TpuSRTPlatform()
+        for attn_dcp_size, expected in (
+            (1, TpuSplitMLATokenToKVPool),
+            (2, TpuDcpSplitMLATokenToKVPool),
+        ):
+            with (
+                self.subTest(attn_dcp_size=attn_dcp_size),
+                patch(
+                    "sglang.srt.runtime_context.get_parallel",
+                    return_value=SimpleNamespace(attn_dcp_size=attn_dcp_size),
+                ),
+            ):
+                oot_cls = self.platform.get_dsa_kv_pool_cls()
+                self.assertIs(oot_cls, expected)
+                self.assertIs(oot_cls, in_tree.get_dsa_kv_pool_cls())
 
     # -- speculative decoding ---------------------------------------------
 
@@ -261,8 +281,9 @@ class TestTpuOOTPlatformContract(CustomTestCase):
     def test_claimed_draft_backends_are_registered(self):
         from sglang_tpu.platform import _SUPPORTED_DRAFT_ATTENTION_BACKENDS
 
+        registered = self._registered_draft_backends()
         missing = _SUPPORTED_DRAFT_ATTENTION_BACKENDS - (
-            self._draft_backend_keys() | self._registered_draft_backends()
+            self._draft_backend_keys() | registered
         )
         self.assertEqual(
             missing,
@@ -270,6 +291,17 @@ class TestTpuOOTPlatformContract(CustomTestCase):
             "claimed draft backends neither draft_utils nor the plugin's draft "
             f"registry provides: {sorted(missing)}",
         )
+        for backend in (
+            "pallas_tpu_rpa_v3",
+            "pallas_tpu_rpa_batched",
+            "pallas_tpu_mla",
+        ):
+            with self.subTest(backend=backend):
+                self.assertTrue(
+                    self.platform.supports_speculative_draft_attention_backend(
+                        "DFLASH", backend
+                    )
+                )
 
     def test_default_draft_backend_matches_the_core_default(self):
         """Must match the in-tree default in speculative_hook.py."""
