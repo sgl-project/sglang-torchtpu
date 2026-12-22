@@ -636,6 +636,11 @@ class TpuEnvs:
     # Back off TP async HiCache ready-count reduces to once every N steps
     # after a quiet (0, 0) reduce (0/1 polls every step; ignored in buffer_only).
     SGLANG_HICACHE_QUIET_SYNC_EVERY = EnvInt(0)
+    # Deterministically start async HiCache H2D load-back for the waiting_queue
+    # head right after get_new_batch_prefill so the next batch's host-hit copy
+    # overlaps the current batch's forward (and earlier PP stages). Off by
+    # default for safe A/B rollout.
+    SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK = EnvBool(False)
 
     # Multi-host node normalization (node_normalization.py)
     # Discovery store port; unset uses the --dist-init-addr port plus one.
