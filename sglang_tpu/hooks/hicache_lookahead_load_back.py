@@ -1,23 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Deterministically start async HiCache H2D load-back for the waiting_queue
-head right after ``get_new_batch_prefill`` so H2D overlaps the current forward.
+"""Deterministically start async HiCache H2D load-back for upcoming queued
+requests right after ``get_new_batch_prefill`` so H2D overlaps the current
+forward and PD bootstrap wait.
 
-Why: Under PP8 and overlap scheduling, a waiting request whose prefix sits in
-     L2 host DRAM waits until admission inside ``get_new_batch_prefill`` before
-     issuing its H2D ``load_back``. That puts the full host->device DMA on the
-     critical path of the admitted batch on every PP stage. Starting the next
-     waiting request's ``load_back`` immediately after the current batch is
-     built lets the DMA overlap the current batch's TPU forward, while still
-     guaranteeing that the next step waits for completion before reading the
-     loaded pages (including PD prefill early-send).
+Why: Under PP8 and overlap scheduling, waiting requests whose prefixes sit in
+     L2 host DRAM wait until admission inside ``get_new_batch_prefill`` before
+     issuing their H2D ``load_back``. That puts the full host->device DMA on the
+     critical path of the admitted batch on every PP stage. Starting lookahead
+     ``load_back`` for the next microbatch's worth of ``waiting_queue``
+     requests — and, under PD prefill, requests waiting in the lockstep
+     ``disagg_prefill_bootstrap_queue`` — immediately after the current batch is
+     built lets one merged H2D transfer overlap the current forward and
+     bootstrap handshake, while guaranteeing the next step waits for completion
+     before reading the loaded pages (including PD prefill early-send).
 How: Gated behind ``SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK`` (default ``0``).
      BEFORE ``Scheduler.get_new_batch_prefill`` snapshots
      ``BatchGateCounter.latest_seq`` (``pre_build_seq``).
      AFTER ``Scheduler.get_new_batch_prefill`` stamps ``pre_build_seq`` and
      ``post_build_seq`` onto ``plan.batch_to_run`` and, if deterministic
-     eligibility and capacity checks pass, invokes
+     eligibility and capacity checks pass, packs eligible requests from
+     ``waiting_queue`` (and ``disagg_prefill_bootstrap_queue.queue`` under PD
+     prefill) up to one microbatch's new-token / request budget via
      ``tree_cache.load_back(best_node, mem_quota=..., req=None)`` followed by
-     ``tree_cache.ready_to_load_host_cache()`` on ``waiting_queue[0]``.
+     one merged ``tree_cache.ready_to_load_host_cache()`` call.
      Registered before ``hicache_dma_ordering`` so deferred write-through D2H
      flushes behind both the batch H2D and the lookahead H2D.
      BEFORE ``Scheduler.run_batch`` updates
@@ -44,6 +49,13 @@ from sglang_tpu.tpu_dma_hybrid_cache_controller import (
     TpuDMAHybridCacheController,
 )
 
+# Cap per-tick lookahead fan-out to one microbatch of warm requests so we merge
+# multi-request warm batches without over-evicting live HBM prefixes.
+_MAX_LOOKAHEAD_REQS = 8
+# Cap bootstrap-queue lookahead fan-out more conservatively because those
+# requests have not finished Decode handshake yet.
+_MAX_BOOTSTRAP_LOOKAHEAD_REQS = 4
+
 
 def _lookahead_context(
     scheduler,
@@ -63,21 +75,18 @@ def _lookahead_context(
     return tree_cache, controller, counter
 
 
-def _compute_deterministic_budgets(
-    scheduler, tree_cache, *, host_hit_tokens: int, swa_host_hit_tokens: int
-) -> int | None:
-    """Return Full-KV ``mem_quota`` (in tokens) if lookahead fits deterministically,
-    or ``None`` if HBM headroom would be violated.
+def _available_deterministic_headroom(
+    scheduler, tree_cache
+) -> tuple[int, int | None, int]:
+    """Return ``(full_headroom, swa_headroom_or_none_if_shared, swa_pages_per_id)``.
 
     Args:
         scheduler: Active scheduler holding ``chunked_prefill_size``.
         tree_cache: Radix cache owning device allocator and evictable counts.
-        host_hit_tokens: Full-attention host-only tokens to load (in tokens).
-        swa_host_hit_tokens: SWA window host-only tokens to load (in tokens).
 
     Uses only lockstep-identical counts (``available_size()``,
     ``full_evictable_size()``, ``window_evictable_size()``) so every TP and PP
-    rank makes the exact same admission decision.
+    rank computes the exact same headroom in tokens.
     """
     allocator = tree_cache.token_to_kv_pool_allocator
     page_size = int(getattr(tree_cache, "page_size", 1) or 1)
@@ -93,9 +102,7 @@ def _compute_deterministic_budgets(
 
     full_avail = int(full_alloc.available_size())
     full_evict = int(tree_cache.full_evictable_size())
-    full_quota = full_avail + full_evict - full_reserve
-    if full_quota <= 0:
-        return None
+    full_headroom = max(0, full_avail + full_evict - full_reserve)
 
     # Unified shared-page allocator: Full and SWA draw from one physical pool.
     if (
@@ -104,21 +111,60 @@ def _compute_deterministic_budgets(
         and full_alloc.held_pages is getattr(swa_alloc, "held_pages", None)
     ):
         swa_pages_per_id = int(getattr(swa_alloc, "_pages_per_id", 1))
-        total_full_equiv = host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
-        if total_full_equiv > full_quota:
-            return None
-        return full_quota
+        return full_headroom, None, swa_pages_per_id
 
-    if host_hit_tokens > full_quota:
+    if swa_alloc is None:
+        return full_headroom, None, 0
+
+    swa_avail = int(swa_alloc.available_size())
+    swa_evict = int(tree_cache.window_evictable_size(BaseSWAKVPool.WINDOW_SUB_POOL))
+    swa_headroom = max(0, swa_avail + swa_evict - swa_reserve)
+    return full_headroom, swa_headroom, 1
+
+
+def _compute_deterministic_budgets(
+    scheduler, tree_cache, *, host_hit_tokens: int, swa_host_hit_tokens: int
+) -> int | None:
+    """Return Full-KV ``mem_quota`` (in tokens) if lookahead fits deterministically,
+    or ``None`` if HBM headroom would be violated.
+
+    Args:
+        scheduler: Active scheduler holding ``chunked_prefill_size``.
+        tree_cache: Radix cache owning device allocator and evictable counts.
+        host_hit_tokens: Full-attention host-only tokens to load (in tokens).
+        swa_host_hit_tokens: SWA window host-only tokens to load (in tokens).
+    """
+    full_headroom, swa_headroom, swa_pages_per_id = _available_deterministic_headroom(
+        scheduler, tree_cache
+    )
+    if full_headroom <= 0:
         return None
-
-    if swa_host_hit_tokens > 0 and swa_alloc is not None:
-        swa_avail = int(swa_alloc.available_size())
-        swa_evict = int(tree_cache.window_evictable_size(BaseSWAKVPool.WINDOW_SUB_POOL))
-        if swa_host_hit_tokens > swa_avail + swa_evict - swa_reserve:
+    if swa_headroom is None and swa_pages_per_id > 0:
+        total_full_equiv = host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
+        if total_full_equiv > full_headroom:
             return None
+        return full_headroom
+    if host_hit_tokens > full_headroom:
+        return None
+    if swa_host_hit_tokens > 0 and swa_headroom is not None:
+        if swa_host_hit_tokens > swa_headroom:
+            return None
+    return full_headroom
 
-    return full_quota
+
+def _iter_lookahead_candidates(scheduler):
+    """Yield ``(req, is_bootstrap)`` in deterministic admission order across all
+    TP and PP ranks."""
+    waiting_queue = getattr(scheduler, "waiting_queue", None)
+    if waiting_queue:
+        for req in waiting_queue:
+            yield req, False
+    if getattr(scheduler, "disaggregation_mode", None) == DisaggregationMode.PREFILL:
+        bootstrap_obj = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
+        bootstrap_queue = getattr(bootstrap_obj, "queue", None)
+        if bootstrap_queue:
+            for req in bootstrap_queue:
+                yield req, True
 
 
 def _maybe_start_lookahead_load_back(
@@ -127,7 +173,9 @@ def _maybe_start_lookahead_load_back(
     controller: TpuDMAHybridCacheController,
     counter: BatchGateCounter,
 ) -> bool:
-    """Start deterministic async lookahead ``load_back`` for ``waiting_queue[0]``."""
+    """Start deterministic merged async lookahead ``load_back`` for the next
+    microbatch of queued requests (``waiting_queue``, plus lockstep
+    ``disagg_prefill_bootstrap_queue`` under PD prefill)."""
     if core_envs.SGLANG_RADIX_FORCE_MISS.get():
         return False
     if getattr(tree_cache, "buffer_pipeline", None) is not None:
@@ -146,51 +194,125 @@ def _maybe_start_lookahead_load_back(
     if len(controller.ack_load_queue) >= max(1, counter.num_counters - 1):
         return False
 
-    waiting_queue = getattr(scheduler, "waiting_queue", None)
-    if not waiting_queue:
-        return False
-    req = waiting_queue[0]
-    if (
-        getattr(req, "to_finish", None) is not None
-        or getattr(req, "positional_embed_overrides", None) is not None
-        or getattr(req, "session", None) is not None
-    ):
-        return False
-
-    token_ids = req.origin_input_ids + req.output_ids
-    if not token_ids:
-        return False
-    compute_max = getattr(req, "_compute_max_prefix_len", None)
-    max_prefix_len = compute_max(len(token_ids)) if compute_max is not None else None
-    if max_prefix_len is not None and max_prefix_len <= 0:
-        return False
-    key = _req_radix_key(tree_cache, req, token_ids, max_prefix_len=max_prefix_len)
-    match = tree_cache.match_prefix(MatchPrefixParams(key=key))
-
-    host_hit_tokens = int(getattr(match, "host_hit_length", 0) or 0)
-    window_hits = getattr(match, "window_host_hit_lengths", None) or {}
-    swa_host_hit_tokens = sum(int(v) for v in window_hits.values())
-    if host_hit_tokens <= 0 and swa_host_hit_tokens <= 0:
-        return False
-
-    best_node = getattr(match, "best_match_node", None)
-    node_key = getattr(best_node, "id", best_node)
-    if best_node is None or node_key in tree_cache.ongoing_load_back:
-        return False
-
-    mem_quota = _compute_deterministic_budgets(
-        scheduler,
-        tree_cache,
-        host_hit_tokens=host_hit_tokens,
-        swa_host_hit_tokens=swa_host_hit_tokens,
+    chunk_size = int(getattr(scheduler, "chunked_prefill_size", 0) or 0)
+    pp_max_bs = int(getattr(scheduler, "pp_max_micro_batch_size", 0) or 0)
+    max_reqs = (
+        min(pp_max_bs, _MAX_LOOKAHEAD_REQS) if pp_max_bs > 0 else _MAX_LOOKAHEAD_REQS
     )
-    if mem_quota is None:
-        return False
 
-    # Passing ``req=None`` binds locks solely to ``ongoing_load_back[best_node]``
-    # (never to ``req``), so request abort/cancellation before admission cannot
-    # leak device/host pages or refcounts.
-    if not tree_cache.load_back(best_node, mem_quota=mem_quota, req=None):
+    full_remaining, swa_remaining, swa_pages_per_id = _available_deterministic_headroom(
+        scheduler, tree_cache
+    )
+    if full_remaining <= 0:
+        return False
+    # Never let speculative bootstrap-queue loads consume more than half of
+    # available Full-KV headroom in a single tick.
+    bootstrap_full_budget = max(chunk_size, full_remaining // 2)
+
+    loaded_any = False
+    scanned_reqs = 0
+    bootstrap_scanned = 0
+    new_tokens_accum = 0
+    seen_nodes: set[object] = set()
+
+    for req, is_bootstrap in _iter_lookahead_candidates(scheduler):
+        if scanned_reqs >= max_reqs:
+            break
+        if is_bootstrap and bootstrap_scanned >= _MAX_BOOTSTRAP_LOOKAHEAD_REQS:
+            break
+        if chunk_size > 0 and new_tokens_accum >= chunk_size:
+            break
+
+        if (
+            getattr(req, "to_finish", None) is not None
+            or getattr(req, "positional_embed_overrides", None) is not None
+            or getattr(req, "session", None) is not None
+        ):
+            continue
+
+        token_ids = req.origin_input_ids + req.output_ids
+        if not token_ids:
+            continue
+        compute_max = getattr(req, "_compute_max_prefix_len", None)
+        max_prefix_len = (
+            compute_max(len(token_ids)) if compute_max is not None else None
+        )
+        if max_prefix_len is not None and max_prefix_len <= 0:
+            continue
+
+        scanned_reqs += 1
+        if is_bootstrap:
+            bootstrap_scanned += 1
+
+        key = _req_radix_key(tree_cache, req, token_ids, max_prefix_len=max_prefix_len)
+        match = tree_cache.match_prefix(MatchPrefixParams(key=key))
+
+        device_hit_tokens = int(getattr(match, "device_prefix_len", 0) or 0)
+        host_hit_tokens = int(getattr(match, "host_hit_length", 0) or 0)
+        window_hits = getattr(match, "window_host_hit_lengths", None) or {}
+        swa_host_hit_tokens = sum(int(v) for v in window_hits.values())
+        est_new_tokens = max(0, len(token_ids) - device_hit_tokens - host_hit_tokens)
+        new_tokens_accum += est_new_tokens
+
+        if host_hit_tokens <= 0 and swa_host_hit_tokens <= 0:
+            continue
+
+        best_node = getattr(match, "best_match_node", None)
+        node_key = getattr(best_node, "id", best_node)
+        if (
+            best_node is None
+            or node_key in seen_nodes
+            or node_key in tree_cache.ongoing_load_back
+        ):
+            continue
+
+        # Re-read live deterministic headroom (shrinks as earlier lookahead
+        # calls lock nodes) and cap against our running per-tick budget.
+        live_full, live_swa, _ = _available_deterministic_headroom(
+            scheduler, tree_cache
+        )
+        eff_full = min(full_remaining, live_full)
+        if is_bootstrap:
+            eff_full = min(eff_full, bootstrap_full_budget)
+        eff_swa = (
+            None
+            if swa_remaining is None or live_swa is None
+            else min(swa_remaining, live_swa)
+        )
+
+        if eff_swa is None and swa_pages_per_id > 0:
+            need_full_equiv = host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
+            if need_full_equiv > eff_full:
+                break
+        else:
+            if host_hit_tokens > eff_full:
+                break
+            if swa_host_hit_tokens > 0 and eff_swa is not None:
+                if swa_host_hit_tokens > eff_swa:
+                    break
+
+        # Passing ``req=None`` binds locks solely to
+        # ``ongoing_load_back[best_node]`` (never to ``req``), so request
+        # abort/cancellation or bootstrap failure before admission cannot leak
+        # device/host pages or refcounts.
+        if not tree_cache.load_back(best_node, mem_quota=eff_full, req=None):
+            break
+        seen_nodes.add(node_key)
+        loaded_any = True
+
+        if eff_swa is None and swa_pages_per_id > 0:
+            consumed = host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
+            full_remaining = max(0, full_remaining - consumed)
+            if is_bootstrap:
+                bootstrap_full_budget = max(0, bootstrap_full_budget - consumed)
+        else:
+            full_remaining = max(0, full_remaining - host_hit_tokens)
+            if is_bootstrap:
+                bootstrap_full_budget = max(0, bootstrap_full_budget - host_hit_tokens)
+            if swa_remaining is not None:
+                swa_remaining = max(0, swa_remaining - swa_host_hit_tokens)
+
+    if not loaded_any or not controller.load_queue:
         return False
     tree_cache.ready_to_load_host_cache()
     return True

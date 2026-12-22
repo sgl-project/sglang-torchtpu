@@ -233,7 +233,7 @@ class TestHiCacheLookaheadLoadBack(CustomTestCase):
         scheduler = SimpleNamespace(
             enable_hierarchical_cache=True,
             tree_cache=tree,
-            waiting_queue=[req1, req2],
+            waiting_queue=[req1],
             chunked_prefill_size=128,
             disaggregation_mode=DisaggregationMode.NULL,
         )
@@ -260,9 +260,9 @@ class TestHiCacheLookaheadLoadBack(CustomTestCase):
             self.assertEqual(ev1.sync_calls, 0)
 
             # Step t+1: req1 leaves waiting_queue and is admitted as an HBM hit
-            # (host_hit_length == 0 -> hicache_consumer_index == -1).
-            # Lookahead starts ev2 (seq=2) for req2.
-            scheduler.waiting_queue.pop(0)
+            # (host_hit_length == 0 -> hicache_consumer_index == -1), while req2
+            # arrives in waiting_queue. Lookahead starts ev2 (seq=2) for req2.
+            scheduler.waiting_queue[:] = [req2]
             batch_1 = SimpleNamespace(hicache_consumer_index=-1)
             plan_1 = SimpleNamespace(batch_to_run=batch_1, running_batch=None)
             hicache_lookahead_load_back.record_pre_build_seq(scheduler)
@@ -300,7 +300,7 @@ class TestHiCacheLookaheadLoadBack(CustomTestCase):
         scheduler = SimpleNamespace(
             enable_hierarchical_cache=True,
             tree_cache=tree,
-            waiting_queue=[req1, req2],
+            waiting_queue=[req1],
             chunked_prefill_size=64,
             disaggregation_mode=DisaggregationMode.PREFILL,
         )
@@ -317,8 +317,9 @@ class TestHiCacheLookaheadLoadBack(CustomTestCase):
             self.assertEqual(counter.latest_seq, 1)
 
             # Step t+1: req1 admitted alongside another req that triggers a fresh
-            # batch load (ev_batch, seq=2). Lookahead loads req2 (ev_next, seq=3).
-            scheduler.waiting_queue.pop(0)
+            # batch load (ev_batch, seq=2), while req2 arrives in waiting_queue.
+            # Lookahead loads req2 (ev_next, seq=3).
+            scheduler.waiting_queue[:] = [req2]
             hicache_lookahead_load_back.record_pre_build_seq(scheduler)
             tree.load_back(999, mem_quota=1024, req=None)
             batch_slot = tree.ready_to_load_host_cache()
@@ -552,6 +553,113 @@ class TestHiCacheLookaheadLoadBack(CustomTestCase):
         ):
             hicache_dma_ordering.flush_d2h_after_prefill_build(inner_prefill, sched2)
         self.assertEqual(fifo, ["lookahead_h2d", "d2h"])
+
+    def test_multi_request_waiting_queue_packs_microbatch_into_single_merged_dma(self):
+        ev = _TrackedEvent("merged_microbatch", done=False)
+        ctrl = _make_controller()
+        counter = ctrl.layer_done_counter
+        tree = _FakeTreeCache(
+            ctrl, full_available=4096, full_evictable=0, events_to_emit=[ev]
+        )
+        # Three warm requests with 40 new tokens each (120 >= chunk_size=100)
+        # plus a 4th request that falls into the subsequent microbatch.
+        r1 = _make_req("r1", list(range(0, 240)))
+        r2 = _make_req("r2", list(range(1000, 1240)))
+        r3 = _make_req("r3", list(range(2000, 2240)))
+        r4 = _make_req("r4", list(range(3000, 3240)))
+        tree.host_nodes[tuple(r1.origin_input_ids)] = (601, 200)
+        tree.host_nodes[tuple(r2.origin_input_ids)] = (602, 200)
+        tree.host_nodes[tuple(r3.origin_input_ids)] = (603, 200)
+        tree.host_nodes[tuple(r4.origin_input_ids)] = (604, 200)
+
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[r1, r2, r3, r4],
+            chunked_prefill_size=100,
+            pp_max_micro_batch_size=16,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+
+        # r1..r3 loaded in ONE merged ready_to_load_host_cache() batch (1 seq),
+        # while r4 waits for the next microbatch once new_tokens_accum >= 100.
+        self.assertEqual([c[0] for c in tree.load_back_calls], [601, 602, 603])
+        self.assertTrue(all(c[2] is None for c in tree.load_back_calls))
+        self.assertEqual(counter.latest_seq, 1)
+        self.assertEqual(len(ctrl.ack_load_queue), 1)
+        self.assertEqual(ctrl.ack_load_queue[0].node_ids, [601, 602, 603])
+
+    def test_pd_prefill_bootstrap_queue_lookahead_overlaps_bootstrap_wait(self):
+        ev = _TrackedEvent("bootstrap_lookahead", done=False)
+        ctrl = _make_controller()
+        counter = ctrl.layer_done_counter
+        # Headroom = 2048 + 0 - 128 = 1920 -> bootstrap budget = 960 tokens.
+        tree = _FakeTreeCache(
+            ctrl, full_available=2048, full_evictable=0, events_to_emit=[ev]
+        )
+        aborted = _make_req("r_abort", [1, 2, 3])
+        aborted.to_finish = "ABORT"
+        b1 = _make_req("b1", list(range(10, 40)))
+        b2 = _make_req("b2", list(range(50, 80)))
+        b3 = _make_req("b3", list(range(90, 120)))
+        tree.host_nodes[tuple(aborted.origin_input_ids)] = (700, 200)
+        tree.host_nodes[tuple(b1.origin_input_ids)] = (701, 500)
+        tree.host_nodes[tuple(b2.origin_input_ids)] = (702, 400)
+        # b3 (400) would push bootstrap total to 1300 > 960 cap -> stops cleanly.
+        tree.host_nodes[tuple(b3.origin_input_ids)] = (703, 400)
+
+        bootstrap_q = SimpleNamespace(queue=[aborted, b1, b2, b3])
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[],
+            disagg_prefill_bootstrap_queue=bootstrap_q,
+            chunked_prefill_size=128,
+            pp_max_micro_batch_size=16,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+        )
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            # Step t (idle waiting for Decode bootstrap): loads b1 + b2 only,
+            # skipping aborted req and respecting the 50% bootstrap cap.
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+            self.assertEqual([c[0] for c in tree.load_back_calls], [701, 702])
+            self.assertTrue(all(c[2] is None for c in tree.load_back_calls))
+            self.assertEqual(counter.latest_seq, 1)
+
+            # b2 fails bootstrap and is dropped; b1 completes bootstrap and is
+            # admitted on step t+1 as an HBM hit. PD prefill must wait on seq=1
+            # before early-send!
+            bootstrap_q.queue.clear()
+            batch_1 = SimpleNamespace(hicache_consumer_index=-1)
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=batch_1), scheduler
+            )
+            hicache_lookahead_load_back.gate_lookahead_before_run_batch(
+                scheduler, batch_1
+            )
+            self.assertEqual(ev.sync_calls, 1)
+
+        # Reaping the completed ack releases all locks (including dropped b2).
+        ev.done = True
+        tree.loading_check()
+        self.assertEqual(tree.device_lock_refs[701], 0)
+        self.assertEqual(tree.device_lock_refs[702], 0)
+        self.assertEqual(tree.ongoing_load_back, {})
 
     def test_hook_targets_resolve_and_register_before_dma_ordering(self):
         for target, _hook, _hook_type in hicache_lookahead_load_back.hook_specs():
