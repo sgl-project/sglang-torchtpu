@@ -22,11 +22,14 @@ from __future__ import annotations
 import functools
 import logging
 import weakref
-from typing import Any, Callable, List, Optional
+from collections import deque
+from typing import Any, Callable, Deque, List, Optional
 
 import torch
 
 from sglang.srt.managers.cache_controller import BatchDoneCounter, HiCacheAck
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     CacheOperation,
@@ -114,6 +117,33 @@ class _FencedDeviceToHostEngine(L2TransferEngine):
         )
 
 
+class _DeferredWriteEvent:
+    """Completion of a write-through D2H held until H2D loads enter the FIFO.
+
+    Used when no ``KVFreeFence`` is attached; fenced controllers defer through
+    ``KVFreeFence.set_defer_after_callbacks`` instead.
+    """
+
+    def __init__(self, issue: Callable[[], TransferEvent]) -> None:
+        self._issue = issue
+        self._event: Optional[TransferEvent] = None
+        self.issued = False
+
+    def issue(self) -> None:
+        if not self.issued:
+            self.issued = True
+            self._event = self._issue()
+
+    def query(self) -> bool:
+        return self._event is not None and self._event.query()
+
+    def synchronize(self) -> None:
+        if not self.issued:
+            self.issue()
+        assert self._event is not None
+        self._event.synchronize()
+
+
 class TpuDMAHybridCacheController(HybridCacheController):
     """Hybrid (multi-pool) HiCache controller whose transfers go through a
     TPU DMA backend, one all-layer call per pool entry."""
@@ -124,9 +154,17 @@ class TpuDMAHybridCacheController(HybridCacheController):
     # DRAM, set once the P/D manager exists; None without it. See
     # disaggregation/decode_dram_offload/dram_offload_hooks.py.
     decode_dram_extension: Optional[Any] = None
+    # Class-level defaults keep ``object.__new__(TpuDMAHybridCacheController)``
+    # unit tests working without calling ``__init__``.
+    _tree_cache_ref: Optional[weakref.ReferenceType[Any]] = None
+    _defer_writes: bool = False
+    _pending_writes: Optional[Deque[_DeferredWriteEvent]] = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._tree_cache_ref = None
+        self._defer_writes = False
+        self._pending_writes = deque()
         for entry in self.mem_pool_host.entries:
             _check_kv_page_pool(entry.name)
             if entry.name != PoolName.SWA:
@@ -190,10 +228,127 @@ class TpuDMAHybridCacheController(HybridCacheController):
 
     # ----- lifecycle ---------------------------------------------------------
 
+    def attach_tree_cache(self, tree_cache: Any) -> None:
+        """Bind a weak reference to the owning ``UnifiedRadixCache`` for
+        deterministic unheld-page pre-eviction before ``load()`` allocates."""
+        self._tree_cache_ref = weakref.ref(tree_cache)
+
+    def set_defer_writes(self, defer: bool) -> None:
+        """Hold unfenced D2H writes until ``flush_deferred_writes()`` runs."""
+        self._defer_writes = defer
+        if not defer:
+            self.flush_deferred_writes()
+
+    def flush_deferred_writes(self) -> None:
+        """Submit every unfenced D2H write queued while deferral was active."""
+        pending = self._pending_writes
+        if not pending:
+            return
+        while pending:
+            pending.popleft().issue()
+
+    def _pre_evict_unheld_for_load(
+        self,
+        *,
+        full_tokens: int,
+        extra_pools: Optional[list[PoolTransfer]],
+    ) -> None:
+        """Pre-evict old unheld radix pages when potentially held pages could
+        force ``KVFreeFence.wait_for_in_flight()`` to stall on a device sync.
+
+        Args:
+            full_tokens: Full-attention token count to allocate on device
+                (0 when the caller pre-supplied ``device_indices``).
+            extra_pools: Optional sidecar pool transfers (such as SWA) whose
+                ``device_indices`` will be allocated inside ``super().load()``.
+
+        Uses only ``available_size()`` and ``KVFreeFence.potential_held_*()``
+        (both strictly lockstep across TP and PP ranks, never local
+        ``copy_done.query()`` state). Skips ``write_back`` so pre-eviction
+        never triggers a blocking host backup.
+        """
+        fence = self.kv_free_fence
+        if fence is None or self.write_policy == "write_back":
+            return
+        tree_cache = (
+            self._tree_cache_ref() if self._tree_cache_ref is not None else None
+        )
+        if tree_cache is None:
+            return
+
+        full_alloc = getattr(
+            self.mem_pool_device_allocator,
+            "full_attn_allocator",
+            self.mem_pool_device_allocator,
+        )
+        swa_alloc = getattr(self.mem_pool_device_allocator, "swa_attn_allocator", None)
+        swa_tokens = sum(
+            transfer.host_indices.numel()
+            for transfer in (extra_pools or ())
+            if transfer.name == PoolName.SWA
+            and transfer.device_indices is None
+            and transfer.host_indices is not None
+        )
+
+        # Unified shared-page allocator: Full and SWA share one physical page
+        # store and one held-page queue.
+        if (
+            isinstance(full_alloc, TpuPagedTokenToKVPoolAllocator)
+            and isinstance(swa_alloc, TpuPagedTokenToKVPoolAllocator)
+            and full_alloc.held_pages is swa_alloc.held_pages
+            and hasattr(full_alloc, "_page_store")
+        ):
+            pot_held_phys = fence.potential_held_physical_pages(full_alloc)
+            if pot_held_phys <= 0:
+                return
+            full_pages = full_tokens // full_alloc.page_size
+            swa_pages_per_id = getattr(swa_alloc, "_pages_per_id", 1)
+            swa_phys = (swa_tokens // swa_alloc.page_size) * swa_pages_per_id
+            need_phys = full_pages + swa_phys
+            if need_phys <= 0:
+                return
+            avail_phys = full_alloc._page_store.num_free_pages()
+            est_unheld_phys = max(0, avail_phys - pot_held_phys)
+            shortfall_phys = max(0, need_phys - est_unheld_phys)
+            if shortfall_phys > 0:
+                tree_cache.evict(
+                    EvictParams(num_tokens=shortfall_phys * full_alloc.page_size)
+                )
+            return
+
+        full_shortfall = 0
+        if full_tokens > 0 and isinstance(full_alloc, TpuPagedTokenToKVPoolAllocator):
+            pot_held_tokens = (
+                fence.potential_held_pages(full_alloc) * full_alloc.page_size
+            )
+            if pot_held_tokens > 0:
+                est_unheld = max(0, full_alloc.available_size() - pot_held_tokens)
+                full_shortfall = max(0, full_tokens - est_unheld)
+
+        window_shortfalls: dict[str, int] = {}
+        if swa_tokens > 0 and isinstance(swa_alloc, TpuPagedTokenToKVPoolAllocator):
+            pot_held_tokens = (
+                fence.potential_held_pages(swa_alloc) * swa_alloc.page_size
+            )
+            if pot_held_tokens > 0:
+                est_unheld = max(0, swa_alloc.available_size() - pot_held_tokens)
+                swa_shortfall = max(0, swa_tokens - est_unheld)
+                if swa_shortfall > 0:
+                    window_shortfalls[BaseSWAKVPool.WINDOW_SUB_POOL] = swa_shortfall
+
+        if full_shortfall > 0 or window_shortfalls:
+            tree_cache.evict(
+                EvictParams(
+                    num_tokens=full_shortfall,
+                    window_num_tokens=window_shortfalls,
+                )
+            )
+
     def reset(self):
         # Drain outstanding DMAs before the base clears the ack queues and the
         # cache frees pages: a page the engine is still copying must not return to
         # a free list mid-DMA.
+        self.flush_deferred_writes()
         for ack in list(self.ack_write_queue) + list(self.ack_load_queue):
             ack.finish_event.synchronize()
         self.layer_done_counter.reset()
@@ -218,6 +373,10 @@ class TpuDMAHybridCacheController(HybridCacheController):
         anchor_indices: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         assert_not_forward_write_target(self.mem_pool_device_allocator)
+        self._pre_evict_unheld_for_load(
+            full_tokens=host_indices.numel() if device_indices is None else 0,
+            extra_pools=extra_pools,
+        )
         full_allocator = getattr(
             self.mem_pool_device_allocator,
             "full_attn_allocator",
@@ -421,10 +580,18 @@ class TpuDMAHybridCacheController(HybridCacheController):
         op = CacheOperation.merge_ops(self.write_queue)
         self.write_queue.clear()
 
-        finish_event = deferred_dma_read(
-            self.kv_free_fence,
-            lambda: CombinedFutureEvent(self._issue_pool_dmas(op, load=False)),
-        )
+        def issue() -> CombinedFutureEvent:
+            return CombinedFutureEvent(self._issue_pool_dmas(op, load=False))
+
+        if self.kv_free_fence is not None:
+            finish_event = deferred_dma_read(self.kv_free_fence, issue)
+        elif self._defer_writes:
+            finish_event = _DeferredWriteEvent(issue)
+            if self._pending_writes is None:
+                self._pending_writes = deque()
+            self._pending_writes.append(finish_event)
+        else:
+            finish_event = issue()
         self.ack_write_queue.append(
             HiCacheAck(
                 start_event=NOOP_EVENT,
