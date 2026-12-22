@@ -69,9 +69,69 @@ def _check_kv_page_pool(name: PoolName) -> None:
         )
 
 
+# Slot ring depth for overlapping whole-batch HiCache H2D loads (current batch
+# load + lookahead loads across consecutive pipeline/overlap steps). Keeps
+# backpressure from overwriting or stalling an in-flight H2D future.
+_BATCH_GATE_DEFAULT_SLOTS = 8
+
+
 class BatchGateCounter(BatchDoneCounter):
-    """BatchDoneCounter plus the per-layer ``wait_until`` that recurrent-state
-    accessors call once the counter is registered on the req-to-token pool."""
+    """BatchDoneCounter plus sequence-watermark gating and per-layer ``wait_until``.
+
+    In addition to ``BatchDoneCounter``'s per-batch slot (``consumer_index``),
+    tracks every submitted H2D event with a monotonic sequence number so a
+    batch that hits pages prefetched on an earlier step (``consumer_index == -1``)
+    still waits until all loads up to its watermark have landed, without
+    waiting on lookahead loads submitted after that batch was built.
+    """
+
+    def __init__(self, num_counters: int = _BATCH_GATE_DEFAULT_SLOTS) -> None:
+        super().__init__(num_counters=num_counters)
+        self._next_seq: int = 0
+        self._in_flight: Deque[tuple[int, TransferEvent]] = deque()
+        self._consumer_watermark: int = -1
+
+    @property
+    def latest_seq(self) -> int:
+        """Monotonic sequence number of the most recently recorded H2D load."""
+        return self._next_seq
+
+    def record_in_flight(self, event: TransferEvent) -> int:
+        """Register a newly submitted H2D event and return its sequence number."""
+        while self._in_flight and self._in_flight[0][1].query():
+            self._in_flight.popleft()
+        self._next_seq += 1
+        seq = self._next_seq
+        self._in_flight.append((seq, event))
+        return seq
+
+    def set_consumer_watermark(self, watermark: int) -> None:
+        """Set the maximum H2D sequence number the next forward may read."""
+        self._consumer_watermark = watermark
+
+    def has_pending_up_to(self, watermark: int) -> bool:
+        """Return True if any recorded H2D load with ``seq <= watermark`` is unfinished."""
+        if watermark < 0:
+            return False
+        for seq, event in self._in_flight:
+            if seq > watermark:
+                break
+            if not event.query():
+                return True
+        return False
+
+    def wait_up_to(self, watermark: int) -> None:
+        """Synchronize every recorded H2D load with ``seq <= watermark``."""
+        if watermark < 0:
+            return
+        while self._in_flight and self._in_flight[0][0] <= watermark:
+            _, event = self._in_flight.popleft()
+            if not event.query():
+                event.synchronize()
+
+    def wait(self) -> None:
+        super().wait()
+        self.wait_up_to(self._consumer_watermark)
 
     def wait_until(self, threshold: int) -> None:
         # The whole batch lands at once; the TPU backends read state without it.
@@ -80,6 +140,11 @@ class BatchGateCounter(BatchDoneCounter):
         if torch.compiler.is_compiling():
             return
         self.wait()
+
+    def reset(self) -> None:
+        self._in_flight.clear()
+        self._consumer_watermark = -1
+        super().reset()
 
 
 class _FencedDeviceToHostEngine(L2TransferEngine):
@@ -622,6 +687,8 @@ class TpuDMAHybridCacheController(HybridCacheController):
         # DMAs overlap whatever the scheduler runs before that forward.
         finish_event = CombinedFutureEvent(self._issue_pool_dmas(op, load=True))
         self.layer_done_counter.set_event(producer_id, finish_event)
+        if isinstance(self.layer_done_counter, BatchGateCounter):
+            self.layer_done_counter.record_in_flight(finish_event)
         self.ack_load_queue.append(
             HiCacheAck(
                 start_event=NOOP_EVENT,

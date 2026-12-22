@@ -1,0 +1,583 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for deterministic HiCache lookahead async load-back."""
+
+from __future__ import annotations
+
+import pkgutil
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers.cache_controller import HiCacheAck
+from sglang.srt.mem_cache.base_prefix_cache import MatchResult
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+from sglang_tpu import hooks as tpu_hooks
+from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.hooks import hicache_dma_ordering, hicache_lookahead_load_back
+from sglang_tpu.kv_free_fence import KVFreeFence, deferred_dma_read
+from sglang_tpu.tpu_dma_hicache import NOOP_EVENT
+from sglang_tpu.tpu_dma_hybrid_cache_controller import (
+    BatchGateCounter,
+    TpuDMAHybridCacheController,
+)
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class _TrackedEvent:
+    def __init__(self, name: str, *, done: bool = False, log: list[str] | None = None):
+        self.name = name
+        self.done = done
+        self.sync_calls = 0
+        self._log = log
+
+    def query(self) -> bool:
+        return self.done
+
+    def synchronize(self) -> None:
+        self.sync_calls += 1
+        self.done = True
+        if self._log is not None:
+            self._log.append(f"sync:{self.name}")
+
+
+def _make_req(rid: str, tokens: list[int]) -> SimpleNamespace:
+    return SimpleNamespace(
+        rid=rid,
+        origin_input_ids=list(tokens),
+        output_ids=[],
+        extra_key=None,
+        cache_salt=None,
+        to_finish=None,
+        _compute_max_prefix_len=lambda total: total,
+    )
+
+
+class _FakeTreeCache:
+    """Minimal deterministic stand-in for ``UnifiedRadixCache`` tracking locks,
+    ``ongoing_load_back``, and host->device promotion."""
+
+    def __init__(
+        self,
+        controller: TpuDMAHybridCacheController,
+        *,
+        full_available: int = 2048,
+        full_evictable: int = 2048,
+        page_size: int = 16,
+        supports_mamba: bool = False,
+        events_to_emit: list[_TrackedEvent] | None = None,
+    ) -> None:
+        self.cache_controller = controller
+        self.page_size = page_size
+        self._full_available = full_available
+        self._full_evictable = full_evictable
+        self._supports_mamba = supports_mamba
+        self.buffer_pipeline = None
+        self.linker = None
+        self.ongoing_load_back: dict[int, tuple[int, int]] = {}
+        self.device_lock_refs: dict[int, int] = {}
+        self.host_lock_refs: dict[int, int] = {}
+        self.host_nodes: dict[tuple[int, ...], tuple[int, int]] = {}
+        self.device_nodes: set[int] = set()
+        self.load_back_calls: list[tuple[int, int | None, object]] = []
+        self._events = list(events_to_emit or [])
+        self._pending_node_ids: list[int] = []
+        self.token_to_kv_pool_allocator = SimpleNamespace(
+            available_size=lambda: self._full_available,
+            full_attn_allocator=SimpleNamespace(
+                available_size=lambda: self._full_available,
+                held_pages=object(),
+            ),
+            swa_attn_allocator=None,
+        )
+
+    def supports_mamba(self) -> bool:
+        return self._supports_mamba
+
+    def full_evictable_size(self) -> int:
+        return self._full_evictable
+
+    def window_evictable_size(self, _name: str) -> int:
+        return 0
+
+    def window_reprefill_tail_tokens(self, _req) -> int:
+        return 0
+
+    def match_prefix(self, params) -> MatchResult:
+        toks = tuple(params.key.token_ids)
+        entry = self.host_nodes.get(toks)
+        if entry is None:
+            return MatchResult(
+                device_prefix_len=0,
+                last_device_node=0,
+                last_host_node=0,
+                best_match_node=0,
+                host_hit_length=0,
+            )
+        node_id, host_len = entry
+        if node_id in self.device_nodes:
+            # Already promoted to device HBM (device hit, host_hit_length == 0).
+            return MatchResult(
+                device_prefix_len=host_len,
+                last_device_node=node_id,
+                last_host_node=node_id,
+                best_match_node=node_id,
+                host_hit_length=0,
+            )
+        return MatchResult(
+            device_prefix_len=0,
+            last_device_node=0,
+            last_host_node=node_id,
+            best_match_node=node_id,
+            host_hit_length=host_len,
+        )
+
+    def load_back(self, node_id: int, mem_quota: int | None = None, req=None) -> bool:
+        self.load_back_calls.append((node_id, mem_quota, req))
+        # Commit device presence and hold device + host locks on ongoing_load_back.
+        self.device_nodes.add(node_id)
+        self.device_lock_refs[node_id] = self.device_lock_refs.get(node_id, 0) + 1
+        self.host_lock_refs[node_id] = self.host_lock_refs.get(node_id, 0) + 1
+        self.ongoing_load_back[node_id] = (1, 1)
+        self._pending_node_ids.append(node_id)
+        self.cache_controller.load_queue.append(node_id)
+        return True
+
+    def ready_to_load_host_cache(self) -> int:
+        if not self.cache_controller.load_queue:
+            return -1
+        node_ids = list(self._pending_node_ids)
+        self._pending_node_ids.clear()
+        self.cache_controller.load_queue.clear()
+        counter: BatchGateCounter = self.cache_controller.layer_done_counter
+        producer_id = counter.update_producer()
+        event = self._events.pop(0) if self._events else _TrackedEvent("auto")
+        counter.set_event(producer_id, event)
+        counter.record_in_flight(event)
+        self.cache_controller.ack_load_queue.append(
+            HiCacheAck(
+                start_event=NOOP_EVENT,
+                finish_event=event,
+                node_ids=node_ids,
+                num_tokens=128,
+            )
+        )
+        return producer_id
+
+    def loading_check(self) -> None:
+        while self.cache_controller.ack_load_queue:
+            ack = self.cache_controller.ack_load_queue[0]
+            if not ack.finish_event.query():
+                break
+            self.cache_controller.ack_load_queue.pop(0)
+            for nid in ack.node_ids:
+                receipt = self.ongoing_load_back.pop(nid, None)
+                if receipt is not None:
+                    dev_l, host_l = receipt
+                    self.device_lock_refs[nid] -= dev_l
+                    self.host_lock_refs[nid] -= host_l
+
+
+def _make_controller(num_counters: int = 8) -> TpuDMAHybridCacheController:
+    ctrl = object.__new__(TpuDMAHybridCacheController)
+    ctrl.layer_done_counter = BatchGateCounter(num_counters=num_counters)
+    ctrl.load_queue = []
+    ctrl.ack_load_queue = []
+    ctrl.write_queue = []
+    ctrl.ack_write_queue = []
+    ctrl.kv_free_fence = None
+    return ctrl
+
+
+class TestHiCacheLookaheadLoadBack(CustomTestCase):
+    def test_disabled_by_default_is_noop(self):
+        self.assertFalse(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK.get())
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(ctrl)
+        req = _make_req("r1", [1, 2, 3, 4])
+        tree.host_nodes[(1, 2, 3, 4)] = (10, 256)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[req],
+            chunked_prefill_size=64,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+        batch = SimpleNamespace(hicache_consumer_index=-1)
+        plan = SimpleNamespace(batch_to_run=batch, running_batch=None)
+
+        hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+        hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+            plan, scheduler
+        )
+        hicache_lookahead_load_back.gate_lookahead_before_run_batch(scheduler, batch)
+
+        self.assertEqual(tree.load_back_calls, [])
+        self.assertFalse(hasattr(batch, "_tpu_hicache_load_seq"))
+        self.assertEqual(ctrl.layer_done_counter.latest_seq, 0)
+
+    def test_read_before_dma_complete_wait_on_step_t_plus_1_with_zero_host_hit(self):
+        ev1 = _TrackedEvent("lookahead_req1", done=False)
+        ev2 = _TrackedEvent("lookahead_req2", done=False)
+        ctrl = _make_controller()
+        counter = ctrl.layer_done_counter
+        tree = _FakeTreeCache(ctrl, events_to_emit=[ev1, ev2])
+        req1 = _make_req("r1", [10, 11, 12, 13])
+        req2 = _make_req("r2", [20, 21, 22, 23])
+        tree.host_nodes[(10, 11, 12, 13)] = (101, 512)
+        tree.host_nodes[(20, 21, 22, 23)] = (102, 512)
+
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[req1, req2],
+            chunked_prefill_size=128,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            # Step t: batch_0 has no host hit; lookahead starts ev1 (seq=1) for req1.
+            batch_0 = SimpleNamespace(hicache_consumer_index=-1)
+            plan_0 = SimpleNamespace(batch_to_run=batch_0, running_batch=None)
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                plan_0, scheduler
+            )
+            self.assertEqual(batch_0._tpu_hicache_load_seq, 0)
+            self.assertEqual(counter.latest_seq, 1)
+
+            # Running batch_0 must NOT wait on ev1 (full overlap with batch_0 forward).
+            hicache_lookahead_load_back.gate_lookahead_before_run_batch(
+                scheduler, batch_0
+            )
+            counter.set_consumer(batch_0.hicache_consumer_index)
+            counter.wait()
+            self.assertEqual(ev1.sync_calls, 0)
+
+            # Step t+1: req1 leaves waiting_queue and is admitted as an HBM hit
+            # (host_hit_length == 0 -> hicache_consumer_index == -1).
+            # Lookahead starts ev2 (seq=2) for req2.
+            scheduler.waiting_queue.pop(0)
+            batch_1 = SimpleNamespace(hicache_consumer_index=-1)
+            plan_1 = SimpleNamespace(batch_to_run=batch_1, running_batch=None)
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                plan_1, scheduler
+            )
+            self.assertEqual(batch_1._tpu_hicache_pre_build_seq, 1)
+            self.assertEqual(batch_1._tpu_hicache_load_seq, 1)
+            self.assertEqual(counter.latest_seq, 2)
+
+            # Running batch_1 MUST wait on ev1 inside CompiledForwardShim's
+            # counter.wait() EVEN THOUGH consumer_index == -1, while NOT waiting
+            # on step t+1's new lookahead ev2!
+            hicache_lookahead_load_back.gate_lookahead_before_run_batch(
+                scheduler, batch_1
+            )
+            counter.set_consumer(batch_1.hicache_consumer_index)
+            counter.wait()
+            self.assertEqual(ev1.sync_calls, 1)
+            self.assertEqual(ev2.sync_calls, 0)
+
+    def test_pd_prefill_waits_for_prior_lookahead_before_early_send(self):
+        log: list[str] = []
+        ev_prior = _TrackedEvent("prior_lookahead", done=False, log=log)
+        ev_batch = _TrackedEvent("batch_own_load", done=False, log=log)
+        ev_next = _TrackedEvent("next_lookahead", done=False, log=log)
+        ctrl = _make_controller()
+        counter = ctrl.layer_done_counter
+        tree = _FakeTreeCache(ctrl, events_to_emit=[ev_prior, ev_batch, ev_next])
+        req1 = _make_req("r1", [1, 2])
+        req2 = _make_req("r2", [3, 4])
+        tree.host_nodes[(1, 2)] = (201, 256)
+        tree.host_nodes[(3, 4)] = (202, 256)
+
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[req1, req2],
+            chunked_prefill_size=64,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+        )
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            # Step t: lookahead loads req1 (ev_prior, seq=1).
+            batch_0 = SimpleNamespace(hicache_consumer_index=-1)
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=batch_0), scheduler
+            )
+            self.assertEqual(counter.latest_seq, 1)
+
+            # Step t+1: req1 admitted alongside another req that triggers a fresh
+            # batch load (ev_batch, seq=2). Lookahead loads req2 (ev_next, seq=3).
+            scheduler.waiting_queue.pop(0)
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            tree.load_back(999, mem_quota=1024, req=None)
+            batch_slot = tree.ready_to_load_host_cache()
+            batch_1 = SimpleNamespace(hicache_consumer_index=batch_slot)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=batch_1), scheduler
+            )
+            self.assertEqual(batch_1._tpu_hicache_pre_build_seq, 1)
+            self.assertEqual(batch_1._tpu_hicache_load_seq, 2)
+            self.assertEqual(counter.latest_seq, 3)
+
+            # BEFORE run_batch (ahead of maybe_send_cached_prefix_chunk):
+            # must synchronize ev_prior (seq <= 1), NOT ev_batch (seq=2) and
+            # NOT ev_next (seq=3).
+            hicache_lookahead_load_back.gate_lookahead_before_run_batch(
+                scheduler, batch_1
+            )
+            log.append("early_send")
+            self.assertEqual(ev_prior.sync_calls, 1)
+            self.assertEqual(ev_batch.sync_calls, 0)
+            self.assertEqual(ev_next.sync_calls, 0)
+
+            # Then CompiledForwardShim calls counter.wait(): synchronizes ev_batch
+            # (seq=2) before forward, while ev_next (seq=3) continues overlapping.
+            counter.set_consumer(batch_1.hicache_consumer_index)
+            counter.wait()
+            self.assertEqual(
+                log, ["sync:prior_lookahead", "early_send", "sync:batch_own_load"]
+            )
+            self.assertEqual(ev_next.sync_calls, 0)
+
+    def test_decode_batch_does_not_wait_on_waiting_queue_lookahead(self):
+        ev = _TrackedEvent("lookahead", done=False)
+        ctrl = _make_controller()
+        counter = ctrl.layer_done_counter
+        tree = _FakeTreeCache(ctrl, events_to_emit=[ev])
+        req = _make_req("r1", [5, 6])
+        tree.host_nodes[(5, 6)] = (301, 256)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[req],
+            chunked_prefill_size=64,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            # Prefill returned None (running decode batch active); lookahead
+            # still starts ev (seq=1) to overlap the decode forward.
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+            self.assertEqual(counter.latest_seq, 1)
+
+            # Decode batch carries no lookahead watermark -> does not wait.
+            decode_batch = SimpleNamespace(
+                hicache_consumer_index=-1, forward_mode=ForwardMode.DECODE
+            )
+            hicache_lookahead_load_back.gate_lookahead_before_run_batch(
+                scheduler, decode_batch
+            )
+            counter.set_consumer(-1)
+            counter.wait()
+            self.assertEqual(ev.sync_calls, 0)
+
+            # Even a decode batch promoted from a prior prefill ScheduleBatch
+            # (carrying a stale _tpu_hicache_load_seq) must not wait.
+            recycled_decode = SimpleNamespace(
+                hicache_consumer_index=-1,
+                forward_mode=ForwardMode.DECODE,
+                _tpu_hicache_pre_build_seq=1,
+                _tpu_hicache_load_seq=1,
+            )
+            hicache_lookahead_load_back.gate_lookahead_before_run_batch(
+                scheduler, recycled_decode
+            )
+            counter.set_consumer(-1)
+            counter.wait()
+            self.assertEqual(ev.sync_calls, 0)
+
+    def test_multi_step_overlap_depth_never_overwrites_or_drops_in_flight_future(self):
+        counter = BatchGateCounter()
+        self.assertGreaterEqual(counter.num_counters, 4)
+        self.assertEqual(counter.num_counters, 8)
+
+        events = [_TrackedEvent(f"ev{i}", done=False) for i in range(6)]
+        seqs = []
+        for ev in events:
+            slot = counter.update_producer()
+            counter.set_event(slot, ev)
+            seqs.append(counter.record_in_flight(ev))
+
+        self.assertEqual(seqs, [1, 2, 3, 4, 5, 6])
+        self.assertTrue(all(ev.sync_calls == 0 for ev in events))
+        self.assertTrue(counter.has_pending_up_to(3))
+
+        # Wait up to seq 3: only ev0..ev2 synchronize; ev3..ev5 remain in-flight.
+        counter.wait_up_to(3)
+        self.assertEqual([ev.sync_calls for ev in events], [1, 1, 1, 0, 0, 0])
+        self.assertFalse(counter.has_pending_up_to(3))
+        self.assertTrue(counter.has_pending_up_to(6))
+
+        # Fill remaining 2 ring slots (6, 7), then wrap around to slot 0
+        # (already synced), and continue to slot 3 (still unfinished) ->
+        # update_producer must safely synchronize ev3 before reusing slot 3!
+        for i in range(6, 12):
+            ev = _TrackedEvent(f"ev{i}", done=False)
+            slot = counter.update_producer()
+            counter.set_event(slot, ev)
+            counter.record_in_flight(ev)
+        self.assertEqual(events[3].sync_calls, 1)
+
+    def test_cancellation_cleanup_and_no_double_load_leave_zero_leaked_locks(self):
+        ev = _TrackedEvent("lookahead", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(ctrl, events_to_emit=[ev])
+        req = _make_req("r_cancel", [42, 43, 44])
+        tree.host_nodes[(42, 43, 44)] = (401, 256)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[req],
+            chunked_prefill_size=64,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+            self.assertEqual(len(tree.load_back_calls), 1)
+            # Load-back MUST pass req=None so req owns zero lookahead locks.
+            self.assertIsNone(tree.load_back_calls[0][2])
+            self.assertEqual(tree.device_lock_refs[401], 1)
+            self.assertEqual(tree.host_lock_refs[401], 1)
+
+            # Second tick while req is still queued: MUST NOT double-load.
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+            self.assertEqual(len(tree.load_back_calls), 1)
+
+        # Client aborts req before admission; waiting_queue drops req.
+        scheduler.waiting_queue.clear()
+
+        # Once DMA lands, loading_check reaps ack and releases all locks cleanly.
+        ev.done = True
+        tree.loading_check()
+        self.assertEqual(tree.device_lock_refs[401], 0)
+        self.assertEqual(tree.host_lock_refs[401], 0)
+        self.assertEqual(tree.ongoing_load_back, {})
+        self.assertEqual(ctrl.ack_load_queue, [])
+
+    def test_guards_skip_mamba_tight_capacity_and_order_h2d_before_d2h(self):
+        # 1. Mamba skipped.
+        ctrl = _make_controller()
+        mamba_tree = _FakeTreeCache(ctrl, supports_mamba=True)
+        req = _make_req("r1", [1, 2])
+        mamba_tree.host_nodes[(1, 2)] = (501, 256)
+        sched = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=mamba_tree,
+            waiting_queue=[req],
+            chunked_prefill_size=64,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), sched
+            )
+        self.assertEqual(mamba_tree.load_back_calls, [])
+
+        # 2. Insufficient headroom after reserving chunked_prefill_size skipped.
+        tight_tree = _FakeTreeCache(ctrl, full_available=128, full_evictable=64)
+        tight_tree.host_nodes[(1, 2)] = (502, 256)
+        sched.tree_cache = tight_tree
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), sched
+            )
+        self.assertEqual(tight_tree.load_back_calls, [])
+
+        # 3. Lookahead H2D enters DMA FIFO before hicache_dma_ordering flushes D2H.
+        fifo: list[str] = []
+        fence = KVFreeFence(synchronize_device=lambda: None)
+        fence.set_defer_after_callbacks(True)
+        deferred_dma_read(fence, lambda: (fifo.append("d2h"), NOOP_EVENT)[1])
+
+        ctrl2 = _make_controller()
+        tree2 = _FakeTreeCache(
+            ctrl2,
+            events_to_emit=[_TrackedEvent("lookahead_h2d", done=False)],
+        )
+        orig_ready = tree2.ready_to_load_host_cache
+
+        def tracked_ready():
+            fifo.append("lookahead_h2d")
+            return orig_ready()
+
+        tree2.ready_to_load_host_cache = tracked_ready
+        tree2.host_nodes[(1, 2)] = (503, 256)
+        sched2 = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree2,
+            waiting_queue=[req],
+            chunked_prefill_size=64,
+            kv_free_fence=fence,
+            pp_kv_free_fence=None,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+
+        def inner_prefill(s):
+            hicache_lookahead_load_back.record_pre_build_seq(s)
+            plan = SimpleNamespace(batch_to_run=None, running_batch=None)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(plan, s)
+            return plan
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            hicache_dma_ordering.flush_d2h_after_prefill_build(inner_prefill, sched2)
+        self.assertEqual(fifo, ["lookahead_h2d", "d2h"])
+
+    def test_hook_targets_resolve_and_register_before_dma_ordering(self):
+        for target, _hook, _hook_type in hicache_lookahead_load_back.hook_specs():
+            obj_path, attr_name = target.rsplit(".", 1)
+            obj = pkgutil.resolve_name(obj_path)
+            self.assertTrue(
+                hasattr(obj, attr_name), f"Hook target {target!r} does not exist"
+            )
+
+        lookahead_idx = [
+            i
+            for i, (t, fn, _) in enumerate(tpu_hooks.HOOKS)
+            if t == "sglang.srt.managers.scheduler.Scheduler.get_new_batch_prefill"
+            and fn
+            is hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build
+        ]
+        ordering_idx = [
+            i
+            for i, (t, fn, _) in enumerate(tpu_hooks.HOOKS)
+            if t == "sglang.srt.managers.scheduler.Scheduler.get_new_batch_prefill"
+            and fn is hicache_dma_ordering.flush_d2h_after_prefill_build
+        ]
+        self.assertEqual(len(lookahead_idx), 1)
+        self.assertEqual(len(ordering_idx), 1)
+        self.assertLess(lookahead_idx[0], ordering_idx[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
