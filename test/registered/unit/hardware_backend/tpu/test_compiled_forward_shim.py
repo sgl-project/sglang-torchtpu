@@ -22,6 +22,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.platforms.interface import SRTPlatform
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel, get_schedule
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -2233,6 +2234,30 @@ class TestSpecFeatureIntakeGate(CustomTestCase):
                 self.assertIsNotNone(
                     self._enqueue(refused, sampling, req_kwargs)[0].to_finish
                 )
+
+    def test_the_refused_request_prefills_without_its_features(self):
+        """The 400 is sent after a one-token prefill of the refused request, which
+        the server's TpuBlockSpecWorker must take without raising."""
+        from sglang_tpu.experimental.speculative.block_spec_worker import (
+            TpuBlockSpecWorker,
+        )
+
+        worker = TpuBlockSpecWorker.__new__(TpuBlockSpecWorker)
+        worker._bsearch_filtering = True
+        refusing = self._worker_cls(_TPU_SPEC_MODULE)
+        for feature, (sampling, req_kwargs, _) in _SPEC_FEATURES.items():
+            with self.subTest(feature=feature):
+                req, _ = self._enqueue(refusing, sampling, req_kwargs)
+                self.assertIsNotNone(req.to_finish)
+                self.assertIsNone(req.custom_logit_processor)
+                batch = ScheduleBatch(reqs=[req], device="cpu")
+                with get_context().override_server_args():
+                    batch.sampling_info = SamplingBatchInfo.from_schedule_batch(
+                        batch, vocab_size=16
+                    )
+                batch.has_grammar = req.grammar is not None
+                batch.return_logprob = req.return_logprob
+                worker._check_supported(batch=batch, pp_proxy_tensors=None)
 
     def test_the_400_names_every_refused_feature(self):
         req, _ = self._enqueue(
