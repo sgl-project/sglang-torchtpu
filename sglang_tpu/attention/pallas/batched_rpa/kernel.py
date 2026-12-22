@@ -673,7 +673,9 @@ def rpa_body(
             )
             pl.when(full_tile)(lambda: run_tile(apply_mask=False))
             masked = jnp.logical_not(full_tile)
-            if cfgs.serve.transposed_tri:
+            if cfgs.serve.transposed_tri and not transposed_streams.use_streams_mxu(
+                cfgs
+            ):
                 # Masked tiles of a whole q block at a static query - key offset.
                 s_tri = jnp.maximum(0, schedule_ref.s_idx[step, 0])
                 q_rows_tri = (
@@ -1108,13 +1110,7 @@ def rpa_kernel(
         # Allocate dual-MXU ACC refs once at the outermost pallas_call scope
         # (outside @pl.with_scoped, @pl.loop, emit_pipeline, and pl.when) so
         # every lowered copy of rpa_body reuses the same <= 100/128-entry pool.
-        use_streams_pool = (
-            cfgs.use_transposed
-            and cfgs.serve.no_max
-            and cfgs.serve.transposed_streams_fused
-            and cfgs.model.sliding_window is None
-            and cfgs.serve.skip_full_tile_mask
-        )
+        use_streams_pool = transposed_streams.use_streams_mxu(cfgs)
         acc_pool = (
             transposed_streams.MxuAccPool.create(
                 bkv=cfgs.bkv_sz,

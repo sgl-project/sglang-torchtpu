@@ -103,6 +103,24 @@ class MrbPlan:
     total_units_per_mxu: int
 
 
+def use_streams_mxu(cfgs: configs.RpaConfigs) -> bool:
+    """Return True when all attention matmuls in the kernel use explicit MXU ops.
+
+    Mosaic forbids mixing low-level MXU primitives (``matmul_push_rhs`` /
+    ``matmul_acc_lhs`` / ``matmul_pop``) with high-level ``lax.dot_general`` inside
+    the same ``pallas_call`` program. When this returns True, hot unmasked full tiles
+    run ``streams_fused_tile``, cold masked or partial-Q tiles run ``mxu_tile_loop``,
+    and ``tile_tri`` falls through to the masked ``mxu_tile_loop`` path.
+    """
+    return (
+        cfgs.use_transposed
+        and cfgs.serve.no_max
+        and cfgs.serve.transposed_streams_fused
+        and cfgs.model.sliding_window is None
+        and cfgs.serve.skip_full_tile_mask
+    )
+
+
 def stream_macro_spans(bkv: int) -> tuple[int, ...]:
     """Split ``bkv`` (a multiple of 512) into 1024/512-key macro-chunks."""
     if bkv < 512 or bkv % 512 != 0:
@@ -465,4 +483,116 @@ def streams_fused_tile(
                 o_t = acc_pool.pop(pa[0]) + acc_pool.pop(pa[1])
                 acc_ref[kv_head, :, cur[1]] = acc_ref[kv_head, :, cur[1]] + o_t
             cur = (nxt, chunks[c]) if nxt is not None else None
+        k0 += span
+
+
+def mxu_tile_loop(
+    kh: jax.Array,
+    vt,
+    qt_ref: jax.Ref,
+    acc_ref: jax.Ref,
+    kv_head,
+    *,
+    n_chunks,
+    cfgs: configs.RpaConfigs,
+    acc_pool: MxuAccPool,
+    vt_is_ref: bool = False,
+    apply_mask: bool = False,
+    offset: jax.Array | None = None,
+    mask_value: float = 0.0,
+):
+    """Run one KV head's masked or partial-Q tile with explicit dual-MXU ops.
+
+    Reuses the top-level ``acc_pool`` with zero ``lax.dot_general`` ops so Mosaic
+    never sees mixed low-level MXU and high-level matmul ops in the same kernel.
+    Uses exact EUP ``jnp.exp2``, a rolled ``lax.fori_loop`` over ``n_chunks``
+    compute blocks to keep IMEM compact, and a ``[piece, 256]`` int32 relative-diff
+    tile (32-64 KiB) instead of materializing a full ``[bkv, 256]`` mask tensor.
+
+    Args:
+        kh: One KV head's FP8 keys ``[hd, bkv]``.
+        vt: Either an SSA BF16 array ``[acc_rows, bkv]`` (``vt_is_ref=False``) or the
+            VMEM ``vt_scratch`` ref ``[acc_rows, bkv]`` (``vt_is_ref=True``).
+        qt_ref: VMEM cached split-FP8 ``Q^T`` ``[Hkv, 2 * hd, bq * G]``.
+        acc_ref: VMEM output and row-sum accumulator ``[Hkv, acc_rows, bq * G]`` f32.
+        kv_head: Static int or traced ``pl.loop`` KV head index.
+        n_chunks: Number of consecutive 256-lane compute blocks to run (static ``n_qc``
+            for full-Q masked tiles, or dynamic ``live_groups * per_group`` for
+            ``skip_pad_q`` partial-Q tiles).
+        cfgs: Static RPA kernel configuration (must have ``sliding_window is None``).
+        acc_pool: Top-level ``MxuAccPool`` shared with ``streams_fused_tile``.
+        vt_is_ref: True when ``vt`` is a VMEM ref sliced with ``pl.ds``.
+        apply_mask: True to apply causal masking (``key_pos <= query_pos``).
+        offset: Scalar ``processed_kv_len - processed_q_len`` when ``apply_mask`` is True.
+        mask_value: BF16-safe floor value applied to masked-out logits.
+    """
+    assert cfgs.model.sliding_window is None
+    hd = cfgs.aligned_kv_head_dim
+    heads = cfgs.aligned_num_q_heads_per_kv_head
+    piece = acc_pool.plan.piece
+    lanes = MXU_WIDTH
+    qt_pad = MXU_WIDTH - 2 * hd
+    mask_val_bf16 = jnp.bfloat16(mask_value)
+    base_diff = None
+    if apply_mask:
+        assert offset is not None
+        kv_iota = lax.broadcasted_iota(jnp.int32, (piece, lanes), 0)
+        q_iota = lax.broadcasted_iota(jnp.int32, (piece, lanes), 1) // heads
+        base_diff = q_iota - kv_iota  # [piece, 256] int32 (32-64 KiB)
+
+    k0 = 0
+    for span in acc_pool.plan.macro_spans:
+        half = span // 2
+        n_tiles = half // MXU_WIDTH
+        n_sub = MXU_WIDTH // piece
+        kht = padded_kt_hilo(kh[:, k0 : k0 + span])  # [span, 256] fp8
+
+        def _chunk_body(i, carry, *, kht=kht, k0=k0, half=half, n_tiles=n_tiles):
+            acc_pool.reset()
+            bq_start = i * cfgs.bq_c_sz
+            cs = pl.ds(pl.multiple_of(i * lanes, lanes), lanes)
+            qt = qt_ref[kv_head, :, cs]  # [2 * hd, 256] fp8
+            if qt_pad > 0:
+                qt = jnp.concatenate(
+                    [qt, jnp.zeros((qt_pad, MXU_WIDTH), qt.dtype)], axis=0
+                )
+            pa = [acc_pool.take_pv(m) for m in (0, 1)]
+            mask_base = offset - bq_start if apply_mask else None
+            for t in range(n_tiles):
+                qk_slots: list[list] = [[], []]
+                for m in (0, 1):
+                    pltpu.matmul_push_rhs(qt, 0, m)
+                    base_row = m * half + t * MXU_WIDTH
+                    for j in range(n_sub):
+                        slot = acc_pool.take_qk(m)
+                        lhs = kht[base_row + j * piece : base_row + (j + 1) * piece]
+                        acc_pool.acc_lhs(
+                            slot, lhs, load_staged_rhs=0 if j == 0 else None
+                        )
+                        qk_slots[m].append(slot)
+                for m in (0, 1):
+                    ps = []
+                    base_row = m * half + t * MXU_WIDTH
+                    for j in range(n_sub):
+                        sj = acc_pool.pop(qk_slots[m][j]).astype(jnp.bfloat16)
+                        if apply_mask:
+                            row0 = k0 + base_row + j * piece
+                            sj = jnp.where(
+                                base_diff >= mask_base + row0, sj, mask_val_bf16
+                            )
+                        ps.append(jnp.exp2(sj))
+                    p_tile = jnp.concatenate(ps, axis=0)  # [256, 256] bf16
+                    key_off = k0 + base_row
+                    v_lhs = (
+                        vt[:, pl.ds(key_off, MXU_WIDTH)]
+                        if vt_is_ref
+                        else vt[:, key_off : key_off + MXU_WIDTH]
+                    )
+                    pltpu.matmul_push_rhs(p_tile, 1, m)
+                    acc_pool.acc_lhs(pa[m], v_lhs, load_staged_rhs=1)
+            o_t = acc_pool.pop(pa[0]) + acc_pool.pop(pa[1])
+            acc_ref[kv_head, :, cs] = acc_ref[kv_head, :, cs] + o_t
+            return carry
+
+        lax.fori_loop(0, n_chunks, _chunk_body, 0, unroll=False)
         k0 += span

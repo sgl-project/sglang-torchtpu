@@ -672,12 +672,15 @@ def test_pp_rpa_configs_normalizes_scalar_dtype_classes():
     [
         (1024, 32, 92),
         (1024, 64, 100),
+        (1536, 32, 92),
         (2048, 32, 92),
+        (4096, 32, 92),
     ],
 )
 def test_rpa_kernel_allocates_acc_refs_once_at_top_level(bkv, piece, expected_entries):
     """JAX 0.11 pltpu.ACC refs are allocated once at the outermost pallas_call scope
-    with <= 100/128 entries per MXU and zero nested ACC allocations inside emit_pipeline."""
+    with <= 100/128 entries per MXU, zero nested ACC allocations, and zero high-level
+    dot_general ops anywhere inside the pallas_call jaxpr (Mosaic forbids mixing)."""
     from jax.experimental.pallas import tpu as pltpu
 
     @dataclasses.dataclass(frozen=True)
@@ -717,7 +720,7 @@ def test_rpa_kernel_allocates_acc_refs_once_at_top_level(bkv, piece, expected_en
             head_dim=64,
             total_q_tokens=1024,
             num_seqs=1,
-            num_page_indices=8,
+            num_page_indices=16,
             dtype_q=jnp.bfloat16,
             dtype_kv=jnp.float8_e4m3fn,
             page_size=256,
@@ -732,12 +735,12 @@ def test_rpa_kernel_allocates_acc_refs_once_at_top_level(bkv, piece, expected_en
         )
         cu_q = jnp.array([0, 1024], dtype=jnp.int32)
         kv_lens = jnp.array([1024], dtype=jnp.int32)
-        page_idx = jnp.arange(1, 9, dtype=jnp.int32)
+        page_idx = jnp.arange(1, 17, dtype=jnp.int32)
         sched_sd = schedule.RpaSchedule.create_shape_dtype(cfgs)
         sched = jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype), sched_sd)
         q = jnp.zeros((2, 1024, 4, 2, 128), dtype=jnp.bfloat16)
         kvn = jnp.zeros((4, 16, 4, 1024), dtype=jnp.float8_e4m3fn)
-        kv_cache = jnp.zeros((10, 32, 16, 4, 256), dtype=jnp.float8_e4m3fn)
+        kv_cache = jnp.zeros((20, 32, 16, 4, 256), dtype=jnp.float8_e4m3fn)
         row0 = jnp.array([0], dtype=jnp.int32)
 
         traced = jax.make_jaxpr(
@@ -750,6 +753,7 @@ def test_rpa_kernel_allocates_acc_refs_once_at_top_level(bkv, piece, expected_en
 
     top_entries = {0: 0, 1: 0}
     nested_acc_refs = 0
+    high_level_mxu_ops: list[str] = []
 
     def _walk_nested(obj):
         nonlocal nested_acc_refs
@@ -757,7 +761,10 @@ def test_rpa_kernel_allocates_acc_refs_once_at_top_level(bkv, piece, expected_en
             _walk_nested(obj.jaxpr)
         elif hasattr(obj, "eqns"):
             for sub in obj.eqns:
-                if sub.primitive.name == "empty_ref" and isinstance(
+                name = sub.primitive.name
+                if name == "dot_general" or "matmul" in name:
+                    high_level_mxu_ops.append(name)
+                if name == "empty_ref" and isinstance(
                     sub.params.get("memory_space"), _FakeACC
                 ):
                     nested_acc_refs += 1
@@ -768,14 +775,114 @@ def test_rpa_kernel_allocates_acc_refs_once_at_top_level(bkv, piece, expected_en
                 _walk_nested(item)
 
     for eqn in body_jaxpr.eqns:
-        if eqn.primitive.name == "empty_ref" and isinstance(
-            eqn.params.get("memory_space"), _FakeACC
-        ):
+        name = eqn.primitive.name
+        if name == "dot_general" or "matmul" in name:
+            high_level_mxu_ops.append(name)
+        if name == "empty_ref" and isinstance(eqn.params.get("memory_space"), _FakeACC):
             m = eqn.params["memory_space"].mxu
             top_entries[m] += eqn.params["ty"].shape[0] // 8
         for val in eqn.params.values():
             _walk_nested(val)
 
+    assert high_level_mxu_ops == [], (
+        f"Mosaic forbids mixing high-level MXU ops with explicit MXU ops: {high_level_mxu_ops}"
+    )
     assert nested_acc_refs == 0
     assert top_entries == {0: expected_entries, 1: expected_entries}
     assert all(e <= transposed_streams.ACC_TOTAL_ENTRIES for e in top_entries.values())
+
+
+@pytest.mark.parametrize(
+    "bkv,piece,offset,bq_start",
+    [
+        (1024, 32, 0, 0),
+        (1024, 64, 0, 128),
+        (1024, 32, -309, 64),
+        (2048, 32, -904, 256),
+    ],
+)
+def test_mxu_tile_loop_causal_mask_math_matches_phase1(bkv, piece, offset, bq_start):
+    """Verify mxu_tile_loop's [piece, 256] causal mask (base_diff >= offset - bq_start + row0)
+    matches Phase 1's full [bkv, 256] causal mask across single- and multi-span bkv."""
+    rng = np.random.default_rng(101 + bkv + piece + abs(offset) + bq_start)
+    hd, heads, lanes, sm_scale = 64, 8, 256, 0.125
+    log2e = 1.0 / np.log(2.0)
+    mask_value = float(jnp.finfo(jnp.bfloat16).min)
+    mask_val_bf16 = jnp.bfloat16(mask_value)
+
+    q_f32 = _rms_norm_rows(rng.standard_normal((lanes, hd)).astype(np.float32))
+    k_f32 = _rms_norm_rows(rng.standard_normal((bkv, hd)).astype(np.float32))
+    v_f32 = rng.standard_normal((bkv, hd)).astype(np.float32) * 0.5
+
+    q_bf16 = jnp.asarray(q_f32, dtype=jnp.bfloat16)
+    k_fp8 = jnp.asarray(k_f32.T, dtype=jnp.float8_e4m3fn)
+    v_fp8 = jnp.asarray(v_f32.T, dtype=jnp.float8_e4m3fn)
+    vt_bf16 = jnp.concatenate(
+        [v_fp8.astype(jnp.bfloat16), jnp.ones((16, bkv), jnp.bfloat16)], axis=0
+    )
+
+    qt_scaled = q_bf16.T.astype(jnp.float32) * (sm_scale * log2e)
+    fp8_info = jnp.finfo(jnp.float8_e4m3fn)
+    qt_scaled = jnp.clip(qt_scaled, float(fp8_info.min), float(fp8_info.max))
+    hi = qt_scaled.astype(jnp.float8_e4m3fn)
+    lo = (qt_scaled - hi.astype(jnp.float32)).astype(jnp.float8_e4m3fn)
+    qt_hilo = jnp.concatenate([hi, lo], axis=0)
+
+    # Phase 1 reference masked chunk (full [bkv, 256] q_kv_diff).
+    kc = transposed._key_chunk_size(bkv)
+    kq = jnp.concatenate([k_fp8, k_fp8], axis=0)
+    kv_iota_full = jax.lax.broadcasted_iota(jnp.int32, (bkv, lanes), 0)
+    q_iota_full = jax.lax.broadcasted_iota(jnp.int32, (bkv, lanes), 1) // heads
+    q_kv_diff = q_iota_full - kv_iota_full
+    acc_p1 = jnp.zeros((80, lanes), jnp.float32)
+    for c0 in range(0, bkv, kc):
+        s = jnp.matmul(
+            kq[:, c0 : c0 + kc].T.astype(jnp.float32), qt_hilo.astype(jnp.float32)
+        ).astype(jnp.bfloat16)
+        s = jnp.where(q_kv_diff[c0 : c0 + kc] >= offset - bq_start, s, mask_val_bf16)
+        p = jnp.exp2(s.astype(jnp.float32)).astype(jnp.bfloat16)
+        acc_p1 = acc_p1 + jnp.matmul(
+            vt_bf16[:, c0 : c0 + kc].astype(jnp.float32), p.astype(jnp.float32)
+        )
+
+    # Phase 2 mxu_tile_loop math ([piece, 256] base_diff + dual-MXU macro-spans).
+    plan = transposed_streams.compute_mrb_plan(bkv, 80, piece)
+    qt_pad = jnp.concatenate(
+        [qt_hilo, jnp.zeros((256 - 2 * hd, lanes), qt_hilo.dtype)], axis=0
+    )
+    base_diff = jax.lax.broadcasted_iota(
+        jnp.int32, (piece, lanes), 1
+    ) // heads - jax.lax.broadcasted_iota(jnp.int32, (piece, lanes), 0)
+    acc_p2 = jnp.zeros((80, lanes), jnp.float32)
+    k0 = 0
+    mask_base = offset - bq_start
+    for span in plan.macro_spans:
+        half = span // 2
+        n_tiles = half // 256
+        n_sub = 256 // piece
+        kht = transposed_streams.padded_kt_hilo(k_fp8[:, k0 : k0 + span])
+        pa = [jnp.zeros((80, lanes), jnp.float32), jnp.zeros((80, lanes), jnp.float32)]
+        for t in range(n_tiles):
+            for m in (0, 1):
+                ps = []
+                base_row = m * half + t * 256
+                for j in range(n_sub):
+                    lhs = kht[base_row + j * piece : base_row + (j + 1) * piece]
+                    sj = jnp.matmul(
+                        lhs.astype(jnp.float32), qt_pad.astype(jnp.float32)
+                    ).astype(jnp.bfloat16)
+                    row0 = k0 + base_row + j * piece
+                    sj = jnp.where(base_diff >= mask_base + row0, sj, mask_val_bf16)
+                    ps.append(jnp.exp2(sj.astype(jnp.float32)).astype(jnp.bfloat16))
+                p_tile = jnp.concatenate(ps, axis=0)
+                key_off = k0 + base_row
+                pa[m] = pa[m] + jnp.matmul(
+                    vt_bf16[:, key_off : key_off + 256].astype(jnp.float32),
+                    p_tile.astype(jnp.float32),
+                )
+        acc_p2 = acc_p2 + pa[0] + pa[1]
+        k0 += span
+
+    o_p1 = np.asarray(acc_p1[:hd] / jnp.maximum(acc_p1[hd : hd + 1], 1e-30)).T
+    o_p2 = np.asarray(acc_p2[:hd] / jnp.maximum(acc_p2[hd : hd + 1], 1e-30)).T
+    np.testing.assert_allclose(o_p2, o_p1, rtol=1e-4, atol=5e-4)

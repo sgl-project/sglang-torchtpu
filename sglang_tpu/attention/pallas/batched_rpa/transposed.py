@@ -244,8 +244,9 @@ def tile(
     # The scores are bf16: an f32 minimum would round to -inf (exp2 of -inf - -inf).
     mask_value = max(cfgs.model.mask_value, float(jnp.finfo(jnp.bfloat16).min))
 
+    use_mxu = transposed_streams.use_streams_mxu(cfgs)
     q_kv_diff = None
-    if apply_mask:
+    if apply_mask and not use_mxu:
         kv_iota = lax.broadcasted_iota(jnp.int32, (bkv, lanes), 0)
         q_iota = lax.broadcasted_iota(jnp.int32, (bkv, lanes), 1) // heads
         q_kv_diff = q_iota - kv_iota
@@ -283,13 +284,8 @@ def tile(
     # rolling them when there are more than 32 compute blocks keeps the hot full
     # tile unrolled and the kernel inside IMEM at bq=1024.
     mask_loop_unroll = 4 if apply_mask and n_qc * cfgs.model.num_kv_heads > 32 else 0
-    use_streams = (
-        cfgs.serve.transposed_streams_fused
-        and not apply_mask
-        and not grouped
-        and cfgs.model.sliding_window is None
-    )
-    if use_streams and acc_pool is None:
+    use_streams = use_mxu and not apply_mask and not grouped
+    if use_mxu and acc_pool is None:
         acc_pool = transposed_streams.MxuAccPool.create(
             bkv=bkv,
             acc_rows=cfgs.acct_scratch_shape[1],
@@ -305,23 +301,46 @@ def tile(
     )
 
     def head_body(kv_head):
-        if use_streams:
+        if use_mxu:
             if vt_ref is not None:
                 vt_ref[...] = _vt(v, kv_head, cfgs)
                 vt = vt_ref
             else:
                 vt = _vt(v, kv_head, cfgs)
-            transposed_streams.streams_fused_tile(
-                _head(k, kv_head),
-                vt,
-                qt_ref,
-                acc_ref,
-                kv_head,
-                stream_chunks,
-                cfgs=cfgs,
-                acc_pool=acc_pool,
-                vt_is_ref=vt_ref is not None,
-            )
+            if use_streams:
+                transposed_streams.streams_fused_tile(
+                    _head(k, kv_head),
+                    vt,
+                    qt_ref,
+                    acc_ref,
+                    kv_head,
+                    stream_chunks,
+                    cfgs=cfgs,
+                    acc_pool=acc_pool,
+                    vt_is_ref=vt_ref is not None,
+                )
+            else:
+                if grouped:
+                    live_groups = jnp.clip(
+                        (q_rows + group_tokens - 1) // group_tokens, 1, n_groups
+                    )
+                    n_chunks = live_groups * per_group
+                else:
+                    n_chunks = n_qc
+                transposed_streams.mxu_tile_loop(
+                    _head(k, kv_head),
+                    vt,
+                    qt_ref,
+                    acc_ref,
+                    kv_head,
+                    n_chunks=n_chunks,
+                    cfgs=cfgs,
+                    acc_pool=acc_pool,
+                    vt_is_ref=vt_ref is not None,
+                    apply_mask=apply_mask,
+                    offset=offset,
+                    mask_value=mask_value,
+                )
             return
 
         kq = _kq(k, kv_head, cfgs)
@@ -388,7 +407,7 @@ def tile(
             for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
                 q_chunk(bq_start, slice(bq_start * heads, bq_start * heads + lanes))
 
-    if cfgs.serve.transposed_kv_loop and not apply_mask:
+    if cfgs.serve.transposed_kv_loop and (use_mxu or not apply_mask):
         pl.loop(0, cfgs.model.num_kv_heads)(head_body)
     else:
         for kv_head in range(cfgs.model.num_kv_heads):
