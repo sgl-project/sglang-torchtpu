@@ -94,9 +94,23 @@ def _invoke_batched_kernel(
     # cu_kv_lens is not consumed by the batched kernel.
     # It builds its schedule inline and has no per-mode dispatch to skip, so
     # the argument the shared shell passes for kernels that do is
-    # discarded here. The base never widens decode for this kernel
-    # (``supports_decode_query_size`` is off), so the width is always 1.
-    del cu_kv_lens, decode_query_size
+    # discarded here.
+    del cu_kv_lens
+    if (
+        decode_query_size > 1
+        and not envs.SGLANG_TPU_RPA_BATCHED_MULTI_QUERY_DECODE.get()
+    ):
+        raise ValueError(
+            f"pallas_tpu_rpa_batched received decode_query_size={decode_query_size} "
+            "with SGLANG_TPU_RPA_BATCHED_MULTI_QUERY_DECODE=0"
+        )
+    # Multi-query decode (TARGET_VERIFY / uniform DRAFT_EXTEND) always carries
+    # a pure DECODE distribution [0, 0, n], so skip the empty MIXED launch.
+    rpa_cases = None
+    if decode_query_size > 1:
+        from sglang_tpu.attention.pallas.batched_rpa import configs
+
+        rpa_cases = (configs.RpaCase.DECODE,)
     return jax_rpa(
         queries,
         keys,
@@ -112,10 +126,12 @@ def _invoke_batched_kernel(
         soft_cap=soft_cap,
         k_scale=k_scale,
         v_scale=v_scale,
+        decode_query_size=decode_query_size,
         use_causal_mask=True,
         # The kernel owns the KV write; the backend never writes out of band.
         skip_kv_update=False,
         kv_layout=kv_layout(),
+        rpa_cases=rpa_cases,
     )
 
 
@@ -140,6 +156,10 @@ class TpuPallasRpaBatchedAttnBackend(BaseTpuPallasRpaAttnBackend):
     """Batched RPA attention backend (``--attention-backend pallas_tpu_rpa_batched``)."""
 
     kernel_spec = RPA_BATCHED_SPEC
+
+    @property
+    def _supports_decode_query_size(self) -> bool:
+        return envs.SGLANG_TPU_RPA_BATCHED_MULTI_QUERY_DECODE.get()
 
     def __init__(self, model_runner, speculative_step_id=0):
         super().__init__(model_runner, speculative_step_id)

@@ -10,6 +10,7 @@ import unittest
 import unittest.mock
 
 import numpy as np
+from parameterized import parameterized
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.ci.gate_matrix import full_matrix, sweep
@@ -1025,6 +1026,470 @@ class TestBatchedRpaSkipPadQGate(_TransposedOptInsCase):
                 ),
                 sliding_window,
             )
+
+
+@unittest.skipIf(not _has_jax_tpu(), "Requires JAX with a TPU device")
+class TestBatchedRpaMultiQueryDecode(unittest.TestCase):
+    """Compare DECODE with decode_query_size=9 against MIXED reference.
+
+    Exercises Ergo's geometry (8 q heads, 1 kv head, head_dim=128, page_size=256,
+    fp8_e4m3 SEQ_ALONG_LANE) across bs=8 mixed lengths including:
+      - page-boundary crossings (prefix_len % 256 in {248..255} so 9 new tokens
+        span two pages),
+      - short sequences with kv_len < 9 (q_len < decode_query_size) and kv_len == 9
+        (zero cached prefix),
+      - multi-page context,
+      - both global attention and SWA-512.
+    """
+
+    PAGE_SIZE = 256
+    NUM_Q_HEADS = 8
+    NUM_KV_HEADS = 1
+    HEAD_DIM = 128
+    DECODE_QUERY_SIZE = 9
+    # (prefix_len, q_len) for 8 sequences -> kv_len = prefix_len + q_len.
+    # Includes kv_len < 9 (0+5=5), kv_len == 9 (0+9=9), page-edge (247+9=256),
+    # page crossings (248+9=257, 251+9=260, 255+9=264, 509+9=518), and
+    # multi-block (1276+9=1285).
+    SEQS = (
+        (0, 5),
+        (0, 9),
+        (247, 9),
+        (248, 9),
+        (251, 9),
+        (255, 9),
+        (509, 9),
+        (1276, 9),
+    )
+
+    def _run_case(
+        self,
+        sliding_window: int | None,
+        *,
+        kv_layout_name: str = "sal",
+        kv_dtype_name: str = "fp8",
+        decode_bq_sz_override: int | None = None,
+    ):
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, wrapper
+
+        kv_layout = (
+            configs.KVLayout.SEQ_ALONG_LANE
+            if kv_layout_name == "sal"
+            else configs.KVLayout.HEAD_ALONG_SUBLANE
+        )
+        kv_dtype = jnp.float8_e4m3fn if kv_dtype_name == "fp8" else jnp.bfloat16
+        k_scale = 1.0 if kv_dtype_name == "fp8" else None
+        v_scale = 1.0 if kv_dtype_name == "fp8" else None
+
+        num_seqs = len(self.SEQS)
+        kv_lens_host = np.array([p + q for p, q in self.SEQS], dtype=np.int32)
+        q_lens_host = np.array([q for _, q in self.SEQS], dtype=np.int32)
+        cu_q_lens_host = np.concatenate(([0], np.cumsum(q_lens_host))).astype(np.int32)
+        total_q = int(cu_q_lens_host[-1])
+        # Pad token dimension past total_q (multiples of 16) as serving does.
+        padded_q = ((total_q + 15) // 16) * 16
+        pages_per_seq = int(
+            np.max((kv_lens_host + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+        )
+        total_pages = num_seqs * pages_per_seq
+
+        rng = np.random.default_rng(2026 + (sliding_window or 0))
+        q = jnp.asarray(
+            rng.standard_normal((padded_q, self.NUM_Q_HEADS, self.HEAD_DIM)),
+            dtype=jnp.bfloat16,
+        )
+        # Generate bf16 K/V first and quantize with the same clamp+cast serving
+        # runs in attention_pallas_rpa_base._quantize_kv_to_fp8 (batched_rpa
+        # validate_inputs enforces k.dtype == v.dtype == kv_cache.dtype).
+        new_k_bf16 = jnp.asarray(
+            rng.standard_normal((padded_q, self.NUM_KV_HEADS, self.HEAD_DIM)),
+            dtype=jnp.bfloat16,
+        )
+        new_v_bf16 = jnp.asarray(
+            rng.standard_normal((padded_q, self.NUM_KV_HEADS, self.HEAD_DIM)),
+            dtype=jnp.bfloat16,
+        )
+        if kv_dtype == jnp.float8_e4m3fn:
+            finfo = jnp.finfo(kv_dtype)
+            new_k = jnp.clip(
+                new_k_bf16.astype(jnp.float32) / k_scale,
+                float(finfo.min),
+                float(finfo.max),
+            ).astype(kv_dtype)
+            new_v = jnp.clip(
+                new_v_bf16.astype(jnp.float32) / v_scale,
+                float(finfo.min),
+                float(finfo.max),
+            ).astype(kv_dtype)
+        else:
+            new_k, new_v = new_k_bf16, new_v_bf16
+
+        cache_fused = np.clip(
+            rng.standard_normal(
+                (total_pages, self.PAGE_SIZE, self.NUM_KV_HEADS * 2, self.HEAD_DIM)
+            ),
+            -448.0,
+            448.0,
+        )
+        cache_dec = _kv_cache_to_kernel(cache_fused, kv_dtype, kv_layout)
+        cache_mix = _kv_cache_to_kernel(cache_fused, kv_dtype, kv_layout)
+
+        # Permuted page table so logical pages are non-contiguous in HBM.
+        page_perm = rng.permutation(total_pages).astype(np.int32)
+        page_indices = jnp.asarray(page_perm)
+        kv_lens = jnp.asarray(kv_lens_host)
+        cu_q_lens = jnp.asarray(cu_q_lens_host)
+        sm_scale = 1.0 / math.sqrt(self.HEAD_DIM)
+
+        decode_block_sizes = None
+        if decode_bq_sz_override is not None:
+            decode_block_sizes = configs.BlockSizes(
+                bq_sz=decode_bq_sz_override,
+                bq_c_sz=decode_bq_sz_override,
+                bkv_sz=512,
+                batch_size=8,
+                n_buffer=3,
+            )
+
+        # DECODE path with decode_query_size=9 (wrapper donates q, k, v, kv_cache).
+        out_dec, updated_dec = wrapper.ragged_paged_attention(
+            jnp.array(q, copy=True),
+            jnp.array(new_k, copy=True),
+            jnp.array(new_v, copy=True),
+            cache_dec,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            jnp.asarray([0, 0, num_seqs], dtype=jnp.int32),
+            sm_scale=sm_scale,
+            sliding_window=sliding_window,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            decode_block_sizes=decode_block_sizes,
+            decode_query_size=self.DECODE_QUERY_SIZE,
+            kv_layout=kv_layout,
+            rpa_cases=(configs.RpaCase.DECODE,),
+        )
+        # Verify rpa_cases=(DECODE,) is bit-identical to rpa_cases=None on a pure DECODE batch.
+        if (
+            decode_bq_sz_override is None
+            and kv_layout_name == "sal"
+            and sliding_window is None
+        ):
+            cache_dec_all = _kv_cache_to_kernel(cache_fused, kv_dtype, kv_layout)
+            out_dec_all, updated_dec_all = wrapper.ragged_paged_attention(
+                jnp.array(q, copy=True),
+                jnp.array(new_k, copy=True),
+                jnp.array(new_v, copy=True),
+                cache_dec_all,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                jnp.asarray([0, 0, num_seqs], dtype=jnp.int32),
+                sm_scale=sm_scale,
+                sliding_window=sliding_window,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                decode_query_size=self.DECODE_QUERY_SIZE,
+                kv_layout=kv_layout,
+                rpa_cases=None,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(out_dec[:total_q].astype(jnp.float32)),
+                np.asarray(out_dec_all[:total_q].astype(jnp.float32)),
+            )
+            np.testing.assert_array_equal(
+                _kv_cache_from_kernel(
+                    updated_dec, self.NUM_KV_HEADS * 2, self.HEAD_DIM, kv_layout
+                ),
+                _kv_cache_from_kernel(
+                    updated_dec_all, self.NUM_KV_HEADS * 2, self.HEAD_DIM, kv_layout
+                ),
+            )
+        # MIXED reference path (decode_query_size=1).
+        out_mix, updated_mix = wrapper.ragged_paged_attention(
+            jnp.array(q, copy=True),
+            jnp.array(new_k, copy=True),
+            jnp.array(new_v, copy=True),
+            cache_mix,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            jnp.asarray([num_seqs, num_seqs, num_seqs], dtype=jnp.int32),
+            sm_scale=sm_scale,
+            sliding_window=sliding_window,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            decode_query_size=1,
+            kv_layout=kv_layout,
+        )
+
+        # Outputs on all active query tokens must closely match MIXED.
+        dec_f32 = np.asarray(out_dec[:total_q].astype(jnp.float32))
+        mix_f32 = np.asarray(out_mix[:total_q].astype(jnp.float32))
+        self.assertTrue(np.all(np.isfinite(dec_f32)))
+        max_diff = float(np.max(np.abs(dec_f32 - mix_f32)))
+        self.assertLess(
+            max_diff,
+            0.05,
+            f"DECODE(q=9) vs MIXED max_diff={max_diff} "
+            f"(sw={sliding_window}, layout={kv_layout_name}, dtype={kv_dtype_name}, "
+            f"bq_override={decode_bq_sz_override})",
+        )
+
+        # Updated KV cache must match MIXED on every valid token slot of every seq.
+        dec_cache = _kv_cache_from_kernel(
+            updated_dec, self.NUM_KV_HEADS * 2, self.HEAD_DIM, kv_layout
+        )
+        mix_cache = _kv_cache_from_kernel(
+            updated_mix, self.NUM_KV_HEADS * 2, self.HEAD_DIM, kv_layout
+        )
+        for s_idx, (prefix_len, q_len) in enumerate(self.SEQS):
+            for tok in range(prefix_len + q_len):
+                rel_p, off = divmod(tok, self.PAGE_SIZE)
+                phys_p = int(page_perm[s_idx * pages_per_seq + rel_p])
+                np.testing.assert_array_equal(
+                    dec_cache[phys_p, off],
+                    mix_cache[phys_p, off],
+                    err_msg=(
+                        f"KV mismatch seq={s_idx} tok={tok} "
+                        f"(prefix={prefix_len}, q={q_len}, sw={sliding_window}, "
+                        f"layout={kv_layout_name})"
+                    ),
+                )
+
+    def test_decode_q9_global_fp8_sal_matches_mixed(self):
+        self._run_case(sliding_window=None, kv_layout_name="sal", kv_dtype_name="fp8")
+
+    def test_decode_q9_swa512_fp8_sal_matches_mixed(self):
+        self._run_case(sliding_window=512, kv_layout_name="sal", kv_dtype_name="fp8")
+
+    def test_decode_q9_global_bf16_has_matches_mixed(self):
+        self._run_case(sliding_window=None, kv_layout_name="has", kv_dtype_name="bf16")
+
+    def test_decode_q9_bq16_padding_matches_mixed(self):
+        self._run_case(
+            sliding_window=None,
+            kv_layout_name="sal",
+            kv_dtype_name="fp8",
+            decode_bq_sz_override=16,
+        )
+
+    @parameterized.expand([(None,), (512,)])
+    def test_decode_q9_block_sizes_and_bkv_p_new(self, sw):
+        import jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, wrapper
+
+        vmem = pltpu.get_tpu_info().vmem_capacity_bytes
+        model_cfgs = configs.ModelConfigs(
+            num_q_heads=self.NUM_Q_HEADS,
+            num_kv_heads=self.NUM_KV_HEADS,
+            head_dim=self.HEAD_DIM,
+            mask_value=float(jnp.finfo(jnp.bfloat16).min),
+            sm_scale=1.0 / math.sqrt(self.HEAD_DIM),
+            sliding_window=sw,
+        )
+        serve_q9 = configs.ServingConfigs(
+            num_seqs=16,
+            num_page_indices=16 * 4096,
+            total_q_tokens=16 * 9,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+            dtype_out=jnp.bfloat16,
+            page_size=self.PAGE_SIZE,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            decode_query_size=9,
+            guard_new_kv=True,
+        )
+        dec_q9, _ = wrapper.calculate_block_sizes(model_cfgs, serve_q9, vmem)
+        rpa_q9 = configs.RpaConfigs(
+            block=dec_q9,
+            model=model_cfgs,
+            serve=serve_q9,
+            vmem_limit_bytes=vmem,
+            mode=configs.RpaCase.DECODE,
+        )
+        self.assertEqual(dec_q9.bq_sz, 9)
+        self.assertEqual(dec_q9.bq_c_sz, 9)
+        self.assertEqual(rpa_q9.bkv_p_new, 2)
+        if sw == 512:
+            self.assertEqual(dec_q9.bkv_sz, 512)
+        else:
+            self.assertGreaterEqual(dec_q9.bkv_sz, 512)
+
+    @parameterized.expand(
+        [
+            ("bs24_decode", 24, [0, 0, 24]),
+            ("bs32_decode", 32, [0, 0, 32]),
+            ("bs32_mixed_decode", 32, [2, 2, 30]),
+        ]
+    )
+    def test_decode_smem_chunking_bitwise_matches_p2048(self, _name, bs, dist_vals):
+        """Chunking RpaCase.DECODE when page_indices exceeds the SMEM budget
+        (bs=24, 32 at pages_per_seq=4096) is bitwise identical to a
+        non-overflowing reference (pages_per_seq=2048) on both output and
+        updated KV cache, including mixed+decode distributions."""
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, wrapper
+
+        decode_q = 9
+        sm_scale = 1.0 / math.sqrt(self.HEAD_DIM)
+        total_pages = 128
+
+        # Confirm the SMEM chunking gate actually triggers for this shape at p=4096.
+        vmem = pltpu.get_tpu_info().vmem_capacity_bytes
+        model_cfgs = configs.ModelConfigs(
+            num_q_heads=self.NUM_Q_HEADS,
+            num_kv_heads=self.NUM_KV_HEADS,
+            head_dim=self.HEAD_DIM,
+            mask_value=float(jnp.finfo(jnp.bfloat16).min),
+            sm_scale=sm_scale,
+        )
+        serve_p4096 = configs.ServingConfigs(
+            num_seqs=bs,
+            num_page_indices=bs * 4096,
+            total_q_tokens=bs * decode_q,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+            dtype_out=jnp.bfloat16,
+            page_size=self.PAGE_SIZE,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            decode_query_size=decode_q,
+        )
+        dec_p4096, _ = wrapper.calculate_block_sizes(model_cfgs, serve_p4096, vmem)
+        self.assertLess(wrapper._decode_smem_chunk_seqs(serve_p4096, dec_p4096), bs)
+
+        m = bs * decode_q
+        key = jax.random.PRNGKey(100 + bs + dist_vals[0])
+        kq, kk, kv, kc = jax.random.split(key, 4)
+        q = (
+            jax.random.normal(
+                kq, (m, self.NUM_Q_HEADS, self.HEAD_DIM), dtype=jnp.bfloat16
+            )
+            * 0.2
+        ).astype(jnp.bfloat16)
+        k = (
+            jax.random.normal(
+                kk, (m, self.NUM_KV_HEADS, self.HEAD_DIM), dtype=jnp.float32
+            )
+            * 0.2
+        ).astype(jnp.float8_e4m3fn)
+        v = (
+            jax.random.normal(
+                kv, (m, self.NUM_KV_HEADS, self.HEAD_DIM), dtype=jnp.float32
+            )
+            * 0.2
+        ).astype(jnp.float8_e4m3fn)
+        kv_shape = wrapper.get_kv_cache_shape(
+            total_pages,
+            self.PAGE_SIZE,
+            self.NUM_KV_HEADS,
+            self.HEAD_DIM,
+            kv_dtype=jnp.float8_e4m3fn,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        )
+        kv_cache = jax.random.normal(kc, kv_shape, dtype=jnp.float32).astype(
+            jnp.float8_e4m3fn
+        )
+        kv_lens = jnp.array([200 + (i * 17) % 300 for i in range(bs)], dtype=jnp.int32)
+        cu_q_lens = jnp.arange(0, m + 1, decode_q, dtype=jnp.int32)
+        distribution = jnp.array(dist_vals, dtype=jnp.int32)
+
+        # Assign disjoint physical pages per sequence so writeback is deterministic.
+        def make_pi(pages_per_seq):
+            pi = np.zeros((bs, pages_per_seq), dtype=np.int32)
+            for s in range(bs):
+                pi[s, 0] = (s * 3) % total_pages
+                pi[s, 1] = (s * 3 + 1) % total_pages
+                pi[s, 2] = (s * 3 + 2) % total_pages
+            return jnp.array(pi.reshape(-1), dtype=jnp.int32)
+
+        o_ref, kvc_ref = wrapper.ragged_paged_attention(
+            q.copy(),
+            k.copy(),
+            v.copy(),
+            kv_cache.copy(),
+            kv_lens,
+            make_pi(2048),
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            decode_query_size=decode_q,
+            rpa_cases=(configs.RpaCase.DECODE,),
+            skip_kv_write=False,
+        )
+        o_chunk, kvc_chunk = wrapper.ragged_paged_attention(
+            q.copy(),
+            k.copy(),
+            v.copy(),
+            kv_cache.copy(),
+            kv_lens,
+            make_pi(4096),
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            decode_query_size=decode_q,
+            rpa_cases=(configs.RpaCase.DECODE,),
+            skip_kv_write=False,
+        )
+        jax.block_until_ready((o_ref, kvc_ref, o_chunk, kvc_chunk))
+        np.testing.assert_array_equal(
+            np.asarray(o_chunk.view(jnp.uint16)),
+            np.asarray(o_ref.view(jnp.uint16)),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(kvc_chunk.view(jnp.uint8)),
+            np.asarray(kvc_ref.view(jnp.uint8)),
+        )
+
+    def test_force_prefill_bq_override(self):
+        import jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, wrapper
+        from sglang_tpu.envs import envs
+
+        vmem = pltpu.get_tpu_info().vmem_capacity_bytes
+        model_cfgs = configs.ModelConfigs(
+            num_q_heads=self.NUM_Q_HEADS,
+            num_kv_heads=self.NUM_KV_HEADS,
+            head_dim=self.HEAD_DIM,
+            mask_value=float(jnp.finfo(jnp.bfloat16).min),
+            sm_scale=1.0 / math.sqrt(self.HEAD_DIM),
+        )
+        serve_cfgs = configs.ServingConfigs(
+            num_seqs=1,
+            num_page_indices=4096,
+            total_q_tokens=4096,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+            dtype_out=jnp.bfloat16,
+            page_size=self.PAGE_SIZE,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        )
+        _, default_pf = wrapper.calculate_block_sizes(model_cfgs, serve_cfgs, vmem)
+        with (
+            envs.SGLANG_TPU_FORCE_RPA_PREFILL_BQ.override(1024),
+            envs.SGLANG_TPU_FORCE_RPA_PREFILL_BKV.override(1024),
+        ):
+            _, forced_pf = wrapper.calculate_block_sizes(model_cfgs, serve_cfgs, vmem)
+        self.assertEqual(forced_pf.bq_sz, 1024)
+        self.assertEqual(forced_pf.bkv_sz, 1024)
+        self.assertEqual(forced_pf.bq_c_sz, math.gcd(default_pf.bq_c_sz, 1024))
+
+        # Values < 2 are clamped to 2 (bq_sz == 1 is decode).
+        with envs.SGLANG_TPU_FORCE_RPA_PREFILL_BQ.override(1):
+            _, clamped_pf = wrapper.calculate_block_sizes(model_cfgs, serve_cfgs, vmem)
+        self.assertEqual(clamped_pf.bq_sz, 2)
 
 
 if __name__ == "__main__":
