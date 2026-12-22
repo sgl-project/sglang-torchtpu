@@ -18,6 +18,7 @@ import signal
 import time
 import traceback
 from collections import defaultdict
+from functools import cached_property
 from typing import Dict, List, Optional, Tuple, Union
 
 import psutil
@@ -25,6 +26,8 @@ import pybase64
 import setproctitle
 import torch
 import zmq
+from tokenizers import Tokenizer, decoders
+from transformers import PreTrainedTokenizerFast
 
 from sglang.srt.beam_search.output import (
     decode_beam_search_output,
@@ -331,12 +334,53 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             states.append(s)
         return states
 
+    @cached_property
+    def _window_decoder(self) -> Tuple[frozenset[int], Optional[Tokenizer]]:
+        """IDs filtered before decoding, and native ByteLevel if safe to roll.
+
+        A custom decode can use special IDs as context or rewrite arbitrarily
+        far back. Its current output alone cannot certify a stable prefix.
+        """
+        tok = self.tokenizer
+        if (
+            not getattr(tok, "is_fast", False)
+            and not self.disable_tokenizer_batch_decode
+        ):
+            # Match decode_without_hf_kwargs, which filters before calling decode.
+            ids = getattr(tok, "all_special_ids_set", None)
+            if ids is None:
+                ids = getattr(tok, "all_special_ids", None)
+            return frozenset(ids or ()), None
+
+        if not isinstance(tok, PreTrainedTokenizerFast) or any(
+            getattr(getattr(tok, name), "__func__", None)
+            is not getattr(PreTrainedTokenizerFast, name)
+            for name in ("decode", "_decode", "batch_decode")
+        ):
+            return frozenset(), None
+        backend = tok._tokenizer
+        if type(backend) is not Tokenizer:
+            return frozenset(), None
+        # A normalized special can still decode as visible text. Compact only
+        # unnormalized specials, including those outside all_special_ids.
+        skipped = frozenset(
+            i
+            for i, token in backend.get_added_tokens_decoder().items()
+            if token.special and not token.normalized
+        )
+        if tok.clean_up_tokenization_spaces or not isinstance(
+            backend.decoder, decoders.ByteLevel
+        ):
+            return skipped, None
+        return skipped, backend
+
     def _decode_batch_token_id_output(
         self, recv_obj: BatchTokenIDOutput, states: List[Optional[DetokenizeState]]
     ):
         if self.byte_tables is not None:
             return self._decode_rows_from_bytes(recv_obj, states)
         bs = len(recv_obj.rids)
+        skipped, byte_level = self._window_decoder
 
         read_ids, surr_ids, skip_list, space_list = [], [], [], []
         for i, s in enumerate(states):
@@ -347,6 +391,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 skip_list.append(True)
                 space_list.append(True)
                 continue
+            s.compact_skipped_ids(skipped)
             row_read_ids, row_surr_ids = s.decode_inputs(
                 finished_reason=recv_obj.finished_reasons[i],
                 trim_matched_stop=self.trim_matched_stop,
@@ -389,6 +434,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                 s.step(
                     read_text=read_texts[i],
                     surr_text=surr_texts[i],
+                    byte_level=byte_level,
                     finished_reason=finished_reason,
                     trim_matched_stop=self.trim_matched_stop,
                 )
