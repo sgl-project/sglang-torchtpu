@@ -861,7 +861,7 @@ class TpuEnvs:
     # Hkv=2, G=8, head_dim=64, page_size=256). Valid values: 1024, 1536, 2048, 4096.
     # Peak TPU7x VMEM stays at 30.2-33.8 MiB / 64 MiB (30+ MiB headroom); 2048
     # halves grid steps and accumulator RMWs vs 1024 with only two tri_offsets.
-    SGLANG_TPU_PP_RPA_GLOBAL_BKV = EnvInt(2048)
+    SGLANG_TPU_PP_RPA_GLOBAL_BKV = EnvInt(1024)
     # Global-layer unmasked transposed RPA tiles (no_max) for Muse PP prefill:
     # enable dual-MXU interleaved QK/PV streaming, rolled KV-head loop
     # (transposed_kv_loop), and VALU BF16 exp2 offload (transposed_streams.py).
