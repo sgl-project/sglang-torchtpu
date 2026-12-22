@@ -12,6 +12,7 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import KVLayerRouter, PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.pool_host import base
+from sglang.srt.mem_cache.pool_host import common as host_common
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.platforms.interface import SRTPlatform
@@ -277,6 +278,133 @@ class TestFixedSizeHostShares(CustomTestCase):
                 base.host_budget_share_scope(need, host_need),
             ):
                 pass
+
+
+class TestFixedSizeNeedOnRealPools(CustomTestCase):
+    """The need is checked against what real host pools book: full/SWA target
+    pools sized by --hicache-size, and the window sidecar of a real draft."""
+
+    def _build(self, plan, target, need_patches):
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.kv_cache_builder import maybe_register_hicache_draft
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+        from sglang.srt.mem_cache.unified_cache.components import ComponentType
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang.srt.server_args import set_global_server_args_for_scheduler
+        from sglang.test.tree_slots import tree_slots_of
+
+        server_args = ServerArgs(
+            model_path="dummy",
+            page_size=4,
+            enable_hierarchical_cache=True,
+            hicache_io_backend="kernel",
+            hicache_mem_layout="page_first",
+            hicache_write_policy="write_through",
+        )
+        set_global_server_args_for_scheduler(server_args)
+        requests = ReqToTokenPool(
+            size=2, max_context_len=256, device="cpu", enable_memory_saver=False
+        )
+        allocator = SWATokenToKVPoolAllocator(
+            size=256,
+            size_swa=64,
+            page_size=4,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=target,
+            need_sort=False,
+        )
+        kv_storage_of(requests, allocator).bind_window_retention(8, None)
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=requests,
+            token_to_kv_pool_allocator=allocator,
+            page_size=4,
+            is_eagle=plan is not None,
+            tree_slots=tree_slots_of((ComponentType.FULL, ComponentType.SWA), window=8),
+            sliding_window_size=8,
+        )
+        booked = []
+        with (
+            get_context().override_server_args(
+                hicache_host_memory_fraction=None,
+                hicache_size=self.size / 1e9,
+                hicache_swa_fraction=0.3,
+            ),
+            need_patches[0],
+            need_patches[1],
+            need_patches[2],
+            need_patches[3],
+            patch.object(sizing, "current_platform", _CombinedBudgetPlatform()),
+            patch.object(
+                base,
+                "available_host_memory_bytes",
+                return_value=base.HICACHE_HOST_MEMORY_RESERVE_BYTES + self.plain,
+            ),
+            # Pinning the host buffers needs CUDA; the sizes do not.
+            patch.object(host_common, "_cuda_host_register"),
+            sizing.auto_size_hicache(params, plan, enabled=True),
+        ):
+            need = sizing._fixed_size_need(params, plan)
+            share, _ = base._host_memory_budget.get()
+            cache = UnifiedRadixCache(params)
+            cache.init_hicache(server_args, params)
+            self.addCleanup(cache.release_host_resources)
+            if plan is not None:
+                maybe_register_hicache_draft(tree_cache=cache, draft_plan=plan)
+            booked.append(share - base._host_memory_budget.get()[0])
+        return need, share, booked[0], cache
+
+    size = 4_000_000
+    plain = 8 * size + 2_000_000
+    # Each host pool rounds up by one padding page: 4 slots of at most 3 layers.
+    page_bytes = 4 * 3 * 2 * 2 * 64 * 2
+
+    def _pool(self, swa_layers, full_layers, size, size_swa):
+        return SWAKVPool(
+            size=size,
+            size_swa=size_swa,
+            page_size=4,
+            dtype=torch.bfloat16,
+            head_num=2,
+            head_dim=64,
+            swa_attention_layer_ids=swa_layers,
+            full_attention_layer_ids=full_layers,
+            device="cpu",
+        )
+
+    def test_real_pools_book_the_size_and_the_sidecar_within_the_need(self):
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+        from sglang.srt.speculative.base_spec_worker import (
+            HiCacheDraftMode,
+            HiCacheDraftPlan,
+        )
+
+        shares = TestFixedSizeHostShares._stages
+        # A stage without the draft: its target pools alone, within the size.
+        _, patches = shares(self, [7 * self.size])
+        need, share, booked, _ = self._build(
+            None, self._pool([0, 1], [2], 256, 64), patches
+        )
+        self.assertEqual(need, self.size)
+        self.assertLessEqual(booked, need + 2 * self.page_bytes)
+        self.assertGreater(booked, 0.95 * need)
+        # The stage with the draft: the sidecar comes on top of the size.
+        draft = self._pool([0, 1, 2], [3], 256, 64)
+        plan = HiCacheDraftPlan(mode=HiCacheDraftMode.SIDECAR, device_pools=(draft,))
+        _, patches = shares(self, [7 * self.size])
+        need, share, booked, cache = self._build(
+            plan, self._pool([0, 1], [2], 256, 64), patches
+        )
+        self.assertIn(PoolName.DRAFT_SWA, cache.host_pool_group.entry_map)
+        self.assertGreater(need, self.size)
+        self.assertGreater(booked, self.size)
+        self.assertLessEqual(booked, need + 3 * self.page_bytes)
+        self.assertGreater(booked, 0.95 * need)
+        # An equal part of this host would not have held it.
+        self.assertGreater(booked, self.plain // 8)
+        self.assertLessEqual(need, share)
 
 
 class TestHiCacheAutoSize(CustomTestCase):

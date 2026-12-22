@@ -135,11 +135,12 @@ def _fixed_size_slot_ratio(pool, size: float, *, window: bool) -> float:
 def _fixed_size_need(
     params: CacheInitParams, draft_plan: HiCacheDraftPlan | None
 ) -> int:
-    """Upper bound of the host bytes this rank's pools take under --hicache-size.
+    """Host bytes this rank's pools take under --hicache-size, padding pages aside.
 
     The size covers the target pools. A sidecar draft sits beside it with one
     host slot per host slot of the target view it follows, so it grows by the
-    host slots that view gets for each of its device slots.
+    host slots that view gets for each of its device slots. A stage whose slots
+    another stage caps (sync_fixed_hicache_size) takes less than this.
     """
     size = get_memory().hicache_size * 1e9
     need = size
