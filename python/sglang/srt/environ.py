@@ -764,6 +764,8 @@ class Envs:
     # Most per-request states the detokenizer keeps; past it, the oldest is
     # evicted. See https://github.com/sgl-project/sglang/issues/2812
     SGLANG_DETOKENIZER_MAX_STATES = EnvInt(1 << 16)
+    # Byte-level BPE tokenizers decode each row's own ids (detokenize_byte_tables).
+    SGLANG_DETOKENIZER_BYTE_TABLES = EnvBool(True)
 
     # ===================================================================
     # Overlap scheduler and pipeline parallelism
