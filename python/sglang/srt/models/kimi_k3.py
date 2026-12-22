@@ -4207,10 +4207,10 @@ class KimiK3ForConditionalGeneration(nn.Module):
 
     # Decode / verify embed inside the compiled decoder instead of an eager
     # general_mm_embed_routine in front of it; neither splices images.
-    decode_embeds_in_language_model = _is_tpu
+    decode_embeds_in_language_model = False
     # Text-only prefill takes the same direct path (the policy warms the
     # "text_ids" extend variant for it); image prefill keeps the routine.
-    text_prefill_in_language_model = _is_tpu
+    text_prefill_in_language_model = False
 
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -4232,12 +4232,9 @@ class KimiK3ForConditionalGeneration(nn.Module):
         self.config = config
         self.quant_config = quant_config
 
-        # The K3 tower is replicated (full weights on every rank). Off TPU the DP
-        # runner shards images across ranks and gathers the embeddings. On TPU an
-        # image prefill through the runner hung with on-device embeds (not
-        # retried with host embeds), so every rank encodes every image instead.
-        # TODO(chandrasekhard2): root-cause the hang and use the DP runner on TPU.
-        self.use_data_parallel = not _is_tpu
+        # The K3 tower is replicated (full weights on every rank); the DP
+        # runner shards images across ranks and gathers the embeddings.
+        self.use_data_parallel = True
 
         self.vision_tower = KimiK3VisionTower(config.vision_config)
         self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
@@ -4539,13 +4536,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         image_embeds = self.vision_tower(
             pixel_values, grid_thws_host, grid_thw_list=grid_thw_list
         )
-        image_features = self.mm_projector(image_embeds)
-        # The TPU embed merge (mm_embed_tpu._place_mm_rows) index_puts these rows
-        # into a host matrix unless SGLANG_TPU_MM_EMBED_ON_DEVICE is set, as for
-        # Gemma 4.
-        if _is_tpu and not envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.get():
-            return image_features.to("cpu")
-        return image_features
+        return self.mm_projector(image_embeds)
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
