@@ -99,6 +99,17 @@ class TestRetractionWaitsForInflightStep(CustomTestCase):
         busy.offload_kv_cache.assert_not_called()
         idle.offload_kv_cache.assert_called_once()
 
+    def test_backup_declines_a_cache_its_pools_cannot_copy(self):
+        """A pool raising NotImplementedError (TPU recurrent state in a speculative
+        checkpoint window) has the request aborted, not the scheduler."""
+        req = _req(0)
+        req.rid = "r"
+        req.offload_kv_cache.side_effect = NotImplementedError("checkpoint windows")
+        with self.assertLogs("sglang.srt.mem_cache.common", "WARNING"):
+            self.assertFalse(
+                backup_kv_cache(req, None, None, _allocator(), "cpu_tensor")
+            )
+
 
 class TestDecodeSkipsTheRetractingPass(CustomTestCase):
     def setUp(self):

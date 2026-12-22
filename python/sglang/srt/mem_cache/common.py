@@ -357,11 +357,20 @@ def backup_kv_cache(
         if state is not None and req.inflight_steps > 0:
             # See retraction_waits_for_inflight_step.
             return False
-        req.offload_kv_cache(
-            req_to_token_pool,
-            token_to_kv_pool_allocator,
-            draft_kv_pools=draft_kv_pools,
-        )
+        try:
+            req.offload_kv_cache(
+                req_to_token_pool,
+                token_to_kv_pool_allocator,
+                draft_kv_pools=draft_kv_pools,
+            )
+        except NotImplementedError as error:
+            # A pool that cannot copy this request's cache (on TPU, recurrent
+            # state held in a speculative checkpoint window) declines it: the
+            # request is aborted for the client to retry, as with backend "none".
+            logger.warning(
+                "Retracted request %s has no host backup: %s", req.rid, error
+            )
+            return False
         return True
     if backend != "host_pool":
         raise ValueError(f"Unknown retraction backup backend: {backend}")
