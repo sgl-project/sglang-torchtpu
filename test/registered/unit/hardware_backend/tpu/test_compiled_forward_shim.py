@@ -2134,6 +2134,159 @@ class TestPromptLogprobIntakeGate(CustomTestCase):
         )
 
 
+# Each request feature the experimental spec worker raises on without the
+# capability: (sampling params, Req kwargs, capability, words in the 400).
+_SPEC_FEATURES = {
+    "json_schema": ({"json_schema": '{"type": "object"}'}, {}, "supports_grammar"),
+    "regex": ({"regex": "[0-9]+"}, {}, "supports_grammar"),
+    "ebnf": ({"ebnf": 'root ::= "a"'}, {}, "supports_grammar"),
+    "structural_tag": ({"structural_tag": "{}"}, {}, "supports_grammar"),
+    "frequency_penalty": (
+        {"frequency_penalty": 0.5},
+        {},
+        "supports_additive_penalties",
+    ),
+    "presence_penalty": (
+        {"presence_penalty": -0.5},
+        {},
+        "supports_additive_penalties",
+    ),
+    "min_new_tokens": ({"min_new_tokens": 4}, {}, "supports_additive_penalties"),
+    "repetition_penalty": (
+        {"repetition_penalty": 1.1},
+        {},
+        "supports_scaling_penalties",
+    ),
+    "logit_bias": ({"logit_bias": {"7": 1.0}}, {}, "supports_logit_bias"),
+    "custom_logit_processor": (
+        {},
+        {"custom_logit_processor": "{}"},
+        "supports_custom_logit_processor",
+    ),
+    "logprobs": ({}, {"return_logprob": True}, "supports_logprobs"),
+}
+_TPU_SPEC_MODULE = "sglang_tpu.experimental.speculative.fake_worker"
+
+
+class TestSpecFeatureIntakeGate(CustomTestCase):
+    """A spec server answers a request feature its worker class does not
+    serve with a 400 at scheduler intake; the forward would raise instead."""
+
+    @staticmethod
+    def _worker_cls(module, **capabilities):
+        return type("FakeSpecWorker", (), {"__module__": module, **capabilities})
+
+    def _enqueue(self, worker_cls, sampling, req_kwargs=None):
+        req_kwargs = dict(req_kwargs or {})
+        return_logprob = req_kwargs.pop("return_logprob", False)
+        req = Req(
+            "r",
+            "",
+            array("q", [1, 2, 3, 4]),
+            SamplingParams(**sampling),
+            return_logprob,
+            **req_kwargs,
+        )
+        req.logprob_start_len = -1
+        created = []
+
+        def create_worker(server_args):
+            created.append(worker_cls)
+            return worker_cls
+
+        scheduler = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(
+                is_none=lambda: False, create_worker=create_worker
+            ),
+            server_args=None,
+        )
+        queue = MagicMock()
+        with (
+            patch.object(Scheduler, "_add_request_to_queue", queue),
+            envs.SGLANG_TPU_ENABLE_PROMPT_LOGPROB.override(False),
+            envs.SGLANG_TPU_VL_TEXT_ONLY_EXTEND.override(False),
+            get_context().override_server_args(),
+            get_parallel().override(tp_rank=0),
+        ):
+            patches._patch_scheduler_reject_unservable_requests()
+            Scheduler._add_request_to_queue(scheduler, req)
+        queue.assert_called_once()
+        return req, created
+
+    def test_tpu_spec_worker_refuses_each_feature_it_does_not_declare(self):
+        worker_cls = self._worker_cls(_TPU_SPEC_MODULE)
+        for feature, (sampling, req_kwargs, _) in _SPEC_FEATURES.items():
+            with self.subTest(feature=feature):
+                req, _ = self._enqueue(worker_cls, sampling, req_kwargs)
+                self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                self.assertEqual(req.to_finish.status_code, HTTPStatus.BAD_REQUEST)
+                self.assertIn("FakeSpecWorker", req.to_finish.message)
+
+    def test_a_declared_capability_admits_only_its_feature(self):
+        for feature, (sampling, req_kwargs, capability) in _SPEC_FEATURES.items():
+            with self.subTest(feature=feature):
+                served = self._worker_cls(_TPU_SPEC_MODULE, **{capability: True})
+                self.assertIsNone(self._enqueue(served, sampling, req_kwargs)[0].to_finish)
+                refused = self._worker_cls(_TPU_SPEC_MODULE, **{capability: False})
+                self.assertIsNotNone(
+                    self._enqueue(refused, sampling, req_kwargs)[0].to_finish
+                )
+
+    def test_the_400_names_every_refused_feature(self):
+        req, _ = self._enqueue(
+            self._worker_cls(_TPU_SPEC_MODULE, supports_logprobs=True),
+            {"regex": "[0-9]+", "repetition_penalty": 1.2, "logit_bias": {"3": -1}},
+            {"return_logprob": True},
+        )
+        message = req.to_finish.message
+        for words in ("grammar", "repetition_penalty", "logit_bias"):
+            self.assertIn(words, message)
+        self.assertNotIn("logprobs", message)
+
+    def test_upstream_workers_serve_every_feature(self):
+        # Upstream spec workers have no supports_* attributes.
+        worker_cls = self._worker_cls(__name__)
+        for feature, (sampling, req_kwargs, _) in _SPEC_FEATURES.items():
+            with self.subTest(feature=feature):
+                self.assertIsNone(
+                    self._enqueue(worker_cls, sampling, req_kwargs)[0].to_finish
+                )
+
+    def test_plain_requests_never_build_the_worker_class(self):
+        worker_cls = self._worker_cls(_TPU_SPEC_MODULE)
+        for sampling in ({}, {"temperature": 0.7, "top_p": 0.9, "top_k": 20}):
+            with self.subTest(sampling=sampling):
+                req, created = self._enqueue(worker_cls, sampling)
+                self.assertIsNone(req.to_finish)
+                self.assertEqual(created, [])
+
+    def test_shipped_workers_agree_on_every_capability(self):
+        """The PP stage worker answers as the last stage's TpuSpecWorker, so
+        every PP rank admits or refuses the same requests."""
+        from sglang_tpu.experimental.speculative.base_spec_worker import (
+            TpuSpecWorker,
+        )
+        from sglang_tpu.experimental.speculative.block_spec_worker import (
+            TpuBlockSpecWorker,
+        )
+        from sglang_tpu.experimental.speculative.pipeline_stage_worker import (
+            TpuPipelineStageWorker,
+        )
+
+        for feature, (sampling, req_kwargs, _) in _SPEC_FEATURES.items():
+            with self.subTest(feature=feature):
+                answers = {
+                    cls.__name__: self._enqueue(cls, sampling, req_kwargs)[0].to_finish
+                    is None
+                    for cls in (
+                        TpuSpecWorker,
+                        TpuBlockSpecWorker,
+                        TpuPipelineStageWorker,
+                    )
+                }
+                self.assertEqual(len(set(answers.values())), 1, answers)
+
+
 class TestPinFields(CustomTestCase):
     """Freezes logprob metadata for the compiled call and puts it back."""
 

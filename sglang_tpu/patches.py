@@ -921,6 +921,66 @@ def _patch_profile_auto() -> None:
     profile_auto.install()
 
 
+_TPU_SPEC_WORKER_PACKAGE = "sglang_tpu.experimental.speculative."
+
+
+def _spec_features_asked(req) -> list[tuple[str, str]]:
+    """(worker capability, what the request asked for) for each request feature
+    the experimental TPU spec worker serves only when its class says so."""
+    params = req.sampling_params
+    asked = []
+    if req.return_logprob:
+        asked.append(("supports_logprobs", "logprobs"))
+    if any(
+        getattr(params, name, None)
+        for name in ("json_schema", "regex", "ebnf", "structural_tag")
+    ):
+        # Tool calls under the kimi_k3 / glm47 / ... parsers carry one as well.
+        asked.append(("supports_grammar", "structured output (grammar)"))
+    if params.frequency_penalty or params.presence_penalty or params.min_new_tokens:
+        asked.append(
+            (
+                "supports_additive_penalties",
+                "frequency_penalty, presence_penalty or min_new_tokens",
+            )
+        )
+    if params.repetition_penalty != 1.0:
+        asked.append(("supports_scaling_penalties", "repetition_penalty"))
+    if params.logit_bias:
+        asked.append(("supports_logit_bias", "logit_bias"))
+    if req.custom_logit_processor:
+        asked.append(("supports_custom_logit_processor", "custom logit processors"))
+    return asked
+
+
+def _spec_worker_rejection(scheduler, req) -> str | None:
+    """The 400 for a request feature this server's spec worker does not serve.
+
+    TpuSpecWorker._check_supported raises on such a batch inside the scheduler
+    loop, which takes the server down. Ask the worker class, not
+    scheduler.draft_worker: every rank must reach the same answer, and PP
+    stages other than the last have no draft worker. The experimental TPU spec
+    workers (TpuSpecWorker, and the PP stage worker that answers as it does)
+    serve a feature only when their class sets its supports_* to True;
+    upstream workers have none of these attributes and serve every feature.
+    """
+    spec_algorithm = getattr(scheduler, "spec_algorithm", None)
+    if spec_algorithm is None or spec_algorithm.is_none():
+        return None
+    asked = _spec_features_asked(req)
+    if not asked:
+        return None
+    worker_cls = spec_algorithm.create_worker(scheduler.server_args)
+    default = not worker_cls.__module__.startswith(_TPU_SPEC_WORKER_PACKAGE)
+    refused = [what for name, what in asked if not getattr(worker_cls, name, default)]
+    if not refused:
+        return None
+    return (
+        f"Speculative decoding on this server ({worker_cls.__name__}) does not "
+        f"support {', '.join(refused)}; resend the request without them."
+    )
+
+
 def _scheduler_intake_rejection(scheduler, req) -> str | None:
     """Why this server cannot serve ``req``, or None if it can.
 
@@ -944,18 +1004,9 @@ def _scheduler_intake_rejection(scheduler, req) -> str | None:
         )
         if rejection is not None:
             return rejection
-    if req.return_logprob:
-        # The experimental TPU spec worker raises on a logprob batch. Ask the
-        # worker class, not scheduler.draft_worker: every rank must reach the
-        # same answer, and PP stages other than the last have no draft worker.
-        spec_algorithm = getattr(scheduler, "spec_algorithm", None)
-        if spec_algorithm is not None and not spec_algorithm.is_none():
-            worker_cls = spec_algorithm.create_worker(scheduler.server_args)
-            if not getattr(worker_cls, "supports_logprobs", True):
-                return (
-                    f"Speculative decoding on this server ({worker_cls.__name__}) "
-                    "does not support logprobs; resend without return_logprob."
-                )
+    rejection = _spec_worker_rejection(scheduler, req)
+    if rejection is not None:
+        return rejection
     if req.multimodal_inputs is not None and envs.SGLANG_TPU_VL_TEXT_ONLY_EXTEND.get():
         # Only the token-id EXTEND graphs are warmed and compilation is frozen
         # after warmup, so an input_embeds forward would hit fail_on_recompile.
