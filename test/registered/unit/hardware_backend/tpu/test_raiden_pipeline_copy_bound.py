@@ -17,7 +17,7 @@ import pytest
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang_tpu.disaggregation.raiden import copy_bound
+from sglang_tpu.disaggregation.raiden import copy_bound, landing_log
 from sglang_tpu.disaggregation.raiden import pool_transfer as pl
 from sglang_tpu.disaggregation.raiden.host_pool import StagingAdmission, slot_host_bytes
 
@@ -398,6 +398,100 @@ def test_a_striped_decode_counts_the_pages_that_land_on_one_rank(monkeypatch):
     assert blocks == [(pl.part_req_id(ROOM, 0), 2), (str(ROOM), 1)]
     assert all(str(ROOM) in t.manager._completed_recv for t in w.decodes)
     assert not any(t.manager._failed for t in (*w.stages, *w.decodes))
+
+
+@pytest.fixture
+def counters(monkeypatch):
+    fresh = landing_log.LandingCounters()
+    monkeypatch.setattr(landing_log, "COUNTERS", fresh)
+    return fresh
+
+
+def lines(caplog):
+    return [r.getMessage() for r in caplog.records if r.name == landing_log.__name__]
+
+
+def test_a_cut_room_counts_each_transfer_and_an_uncut_room_one(
+    monkeypatch, counters, caplog
+):
+    """Rank 0 of the decode counts what landed and rank 0 of the first stage
+    what it cut; each writes its line when one is due."""
+    caplog.set_level("INFO", logger=landing_log.__name__)
+    w = bounded_world(monkeypatch)
+    pages = 3 * CAP + 2
+    ask(w, list(range(31, 31 - pages, -1)))
+    close(w, list(range(1, 1 + pages)))
+    run(w)
+    assert (counters.rooms, counters.multi) == (1, 1)
+    assert (counters.transfers, counters.pages) == (3 + 1, pages)
+    assert counters.largest == CAP
+    assert (counters.closings, counters.cut, counters.parts) == (1, 1, 3)
+
+    w = bounded_world(monkeypatch)  # a second room, short enough for one transfer
+    ask(w, list(range(31, 31 - CAP, -1)))
+    close(w, list(range(1, 1 + CAP)))
+    run(w)
+    assert (counters.rooms, counters.multi) == (2, 1)
+    assert (counters.transfers, counters.pages) == (4 + 1, pages + CAP)
+    assert counters.largest == CAP
+    assert (counters.closings, counters.cut, counters.parts) == (2, 1, 3)
+    assert lines(caplog) == []  # no line is due yet
+
+    late = time.monotonic() + landing_log._INTERVAL_S + 1
+    monkeypatch.setattr(landing_log.time, "monotonic", lambda: late)
+    for d in w.decodes:
+        harness.poll(d)
+    assert lines(caplog) == [
+        (
+            "[raiden-landing] rooms=2 transfers=5 pages=18 largest=4 multi=1 | "
+            "restores=0 pieces=0 pages=0 largest=0"
+        )
+    ]
+    late += landing_log._INTERVAL_S + 1
+    for s in w.stages:
+        harness.poll(s)
+    assert lines(caplog)[1:] == ["[raiden-cut] closings=2 cut=1 parts=3"]
+    late += landing_log._INTERVAL_S + 1
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    assert len(lines(caplog)) == 2  # nothing landed since
+
+
+def test_the_landing_line_is_written_once_an_interval_with_the_counts_since(
+    monkeypatch, caplog
+):
+    caplog.set_level("INFO", logger=landing_log.__name__)
+    now = [1000.0]
+    monkeypatch.setattr(landing_log.time, "monotonic", lambda: now[0])
+    counters = landing_log.LandingCounters()
+    counters.transfer(7)
+    counters.room(1)
+    counters.log(producer=False)
+    assert lines(caplog) == []  # not due
+    now[0] += landing_log._INTERVAL_S
+    counters.log(producer=True)
+    assert lines(caplog) == []  # nothing to say for a prefill
+    counters.log(producer=False)
+    counters.restore(10, 4)
+    counters.restore(3, 3)
+    counters.log(producer=False)  # the line of this interval is written
+    assert lines(caplog) == [
+        (
+            "[raiden-landing] rooms=1 transfers=1 pages=7 largest=7 multi=0 | "
+            "restores=0 pieces=0 pages=0 largest=0"
+        )
+    ]
+    now[0] += landing_log._INTERVAL_S
+    counters.log(producer=False)
+    assert lines(caplog)[1:] == [
+        (
+            "[raiden-landing] rooms=0 transfers=0 pages=0 largest=0 multi=0 | "
+            "restores=2 pieces=4 pages=13 largest=4"
+        )
+    ]
+    now[0] += 10 * landing_log._INTERVAL_S
+    counters.log(producer=False)
+    assert len(lines(caplog)) == 2
 
 
 def test_copy_pages():

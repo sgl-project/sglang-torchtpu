@@ -26,6 +26,7 @@ from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils.network import NetworkAddress
 from sglang_tpu.disaggregation.raiden import (
     copy_bound,
+    landing_log,
     pool_ring_engine,
     pool_side_engine,
 )
@@ -2266,6 +2267,8 @@ class RaidenPoolTransfer:
                                 str(mgr.pp_size).encode(),
                             ],
                         )
+                if room not in self.done_recv:
+                    self._count_room_landed(room, closing=False)
                 self.done_recv.add(room)
                 return True
             paired = twin is not None or ring is not None
@@ -2734,6 +2737,8 @@ class RaidenPoolTransfer:
             state = request.parts.setdefault(index, _new_transfer_state())
             state["armed_until"] = 0.0
             if not failed:
+                if not state["done"] and self._counts_landings():
+                    landing_log.COUNTERS.transfer(self._source_pages(state["sources"]))
                 state["done"] = True
                 request.deadline = max(
                     request.deadline, time.monotonic() + self.manager._timeout_s
@@ -2859,7 +2864,30 @@ class RaidenPoolTransfer:
             for room in list(self.cleared):
                 if not self.active(room):
                     self._forget(room)
+        if self._counts_landings():
+            landing_log.COUNTERS.log(producer=self.producer)
         return sent_rooms, received_rooms, failed_rooms
+
+    def _counts_landings(self) -> bool:
+        """Whether this worker keeps the landing counters and writes their
+        line (landing_log): rank 0 of a decode, and of the first stage."""
+        mgr = self.manager
+        return mgr.attn_tp_rank == 0 and (not self.producer or mgr.pp_rank == 0)
+
+    @staticmethod
+    def _source_pages(sources: dict) -> int:
+        """Pages of the transfer the stages announced with ``sources``."""
+        return int(next(iter(sources.values()), {}).get("full", 0))
+
+    def _count_room_landed(self, room, *, closing: bool) -> None:
+        """Count a room whose KV landed, with its closing transfer or, when
+        that had nothing left to move, without one."""
+        request = self.receives.get(room)
+        if request is None or not self._counts_landings():
+            return
+        if closing:
+            landing_log.COUNTERS.transfer(self._source_pages(request.sources))
+        landing_log.COUNTERS.room(len(request.parts) + closing)
 
     def _record_native_status(self, sent, received, failed) -> None:
         mgr = self.manager
@@ -2867,6 +2895,8 @@ class RaidenPoolTransfer:
             for t in transfers:
                 room, key = parse_req_id(mgr._norm_req_id(t.req_id))
                 if key is None:
+                    if done is self.done_recv and room not in done:
+                        self._count_room_landed(room, closing=True)
                     done.add(room)
                     if room in self.receives:
                         self.receives[room].armed_until = 0.0
@@ -2894,6 +2924,9 @@ class RaidenPoolTransfer:
             if entry["done"] and entry["aux"] is not None:
                 self.done_send.add(room)
         for room in (self.done_send | self.failed) - self.retired:
+            if room in self.sent and room in self.done_send and self._counts_landings():
+                parts = self.early.get(room, {}).get("parts", [])
+                landing_log.COUNTERS.closing(sum(part["cut"] for part in parts))
             if room in self.sent:
                 # An empty registration is left to the controller: completing
                 # it could come before the decode claims the transfer.

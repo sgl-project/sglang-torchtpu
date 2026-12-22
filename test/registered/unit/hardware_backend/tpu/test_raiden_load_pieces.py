@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang_tpu.disaggregation.raiden import copy_bound
+from sglang_tpu.disaggregation.raiden import copy_bound, landing_log
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.raiden_transfer import (
     PiecewiseEvent,
@@ -181,6 +181,30 @@ def test_the_default_is_one_copy():
     assert t.load([], []) is NOOP_EVENT
     t._mgr = None
     assert t.load(host, device) is NOOP_EVENT
+
+
+def test_a_restore_is_counted_with_its_pieces(monkeypatch):
+    counters = landing_log.LandingCounters()
+    monkeypatch.setattr(landing_log, "COUNTERS", counters)
+
+    def counted():
+        return (
+            counters.restores,
+            counters.pieces,
+            counters.restore_pages,
+            counters.largest_piece,
+        )
+
+    t = transfer()
+    t.load(*pages(3 * PIECE + 2))
+    assert counted() == (1, 4, 3 * PIECE + 2, PIECE)
+    t.load(*pages(PIECE - 1))  # within one piece
+    assert counted() == (2, 5, 4 * PIECE + 1, PIECE)
+    t.load([], [])  # nothing is issued
+    assert counted() == (2, 5, 4 * PIECE + 1, PIECE)
+    whole = transfer(piece=None)  # anywhere else: one copy
+    whole.load(*pages(1000))
+    assert counted() == (3, 6, 4 * PIECE + 1001, 1000)
 
 
 def test_one_piece_event_is_its_piece():

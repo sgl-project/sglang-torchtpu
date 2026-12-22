@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, List, Literal
 
 from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
 from sglang.srt.utils.network import get_free_port
-from sglang_tpu.disaggregation.raiden import copy_bound
+from sglang_tpu.disaggregation.raiden import copy_bound, landing_log
 from sglang_tpu.disaggregation.raiden.common import PORTS_PER_RANK
 from sglang_tpu.envs import envs
 from sglang_tpu.tpu_dma_hicache import NOOP_EVENT, page_major_tensors
@@ -324,6 +324,7 @@ class RaidenKVTransfer:
         if n == 0 or self._mgr is None:
             return NOOP_EVENT
         piece = self._load_piece_pages
+        landing_log.COUNTERS.restore(n, piece if piece > 0 else n)
         if piece <= 0 or n <= piece:
             fut = self._mgr.h2d(host_page_ids, device_page_ids, [1] * n)
             return RaidenFutureEvent(fut)
