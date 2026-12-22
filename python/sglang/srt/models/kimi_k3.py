@@ -893,18 +893,6 @@ class KimiK3MoE(nn.Module):
                 "to allow online updates."
             )
 
-    def _warm_tpu_forward_properties(self) -> None:
-        """Resolve the cached properties the TPU forward reads before compilation;
-        one first evaluated inside the trace fails its own guard on the next call,
-        a serving recompile. A TPU-path read of another cached property must be
-        added here. The others gate CUDA-only paths and stay unevaluated."""
-        for name in (
-            "_eligible_for_fused_front",
-            "_ep_front_eligible",
-            "_routed_needs_reduce",
-        ):
-            getattr(self, name)
-
     @cached_property
     def _routed_needs_reduce(self):
         return self.tp_size > 1 and get_moe_a2a_backend().is_none()
@@ -2208,10 +2196,6 @@ class KimiK3DeltaAttention(nn.Module):
         )
         # KDA safe gate: checkpoint trained with gate_lower_bound=-5.0
         self.attn.lower_bound = config.linear_attn_config.get("gate_lower_bound", None)
-        if _is_tpu and self.use_full_rank_gate:
-            # forward_qkvbfg_fused hands the TPU KDA op the whole [q, k, v, g]
-            # projection; the op reads q/k/v from its leading columns.
-            self.attn.fused_qkvg = True
         # Set by _prepare_fused_decode() once weights are loaded.
         self.attn._k3_fused_decode_args = None
         self._kda_fused_decode_ready = False
@@ -2604,10 +2588,10 @@ class KimiK3DeltaAttention(nn.Module):
                 else:
                     fused_states, _ = self.fused_qkvg_proj(qkvg_in)
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
-                if _is_tpu:
-                    # The TPU KDA op reads q/k/v as the leading columns of the
-                    # fused [q, k, v, g] output (attn.fused_qkvg); a split view
-                    # would be copied whole at the op boundary.
+                if getattr(self.attn, "fused_qkvg", False):
+                    # Backends that opt into attn.fused_qkvg read q/k/v as the
+                    # leading columns of the fused [q, k, v, g] output; a split
+                    # view would be copied whole at the op boundary.
                     qkv = fused_states
         else:
             fused_states = self.fused_qkvbfg_a_proj(hidden_states)
@@ -4050,10 +4034,6 @@ class KimiK3LinearForCausalLM(nn.Module):
                     raise ValueError("Kimi-K3 MLA V projection must remain GGUF Q2_K")
                 self_attn.use_deep_gemm_bmm = False
                 continue
-            if _is_tpu:
-                # Bind before compilation: forward_prepare's lazy bind is a
-                # module setattr, which Dynamo cannot trace.
-                self_attn.attn_mha.kv_b_proj = self_attn.kv_b_proj
             kv_b_weight = _get_k3_dense_weight(self_attn.kv_b_proj)
             scale_folded_into_weight = False
             if _is_hip and kv_b_weight.dtype in (
@@ -4135,8 +4115,6 @@ class KimiK3LinearForCausalLM(nn.Module):
                 bias = layer.mlp.gate.e_score_correction_bias
                 if bias.dtype != torch.float32:
                     bias.data = bias.data.to(torch.float32)
-                if _is_tpu:
-                    layer.mlp._warm_tpu_forward_properties()
             if isinstance(layer.self_attn, KimiK3DeltaAttention):
                 layer.self_attn._merge_bfa_weights()
                 if _is_tpu:
