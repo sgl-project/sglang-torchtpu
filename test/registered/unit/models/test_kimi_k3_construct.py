@@ -179,6 +179,22 @@ class TestKimiK3ConstructOnTpu(CustomTestCase):
         model = KimiK3LinearForCausalLM(config=_tiny_config(), quant_config=None)
         self.assertIsNone(model.model.alt_streams)
 
+    def test_npu_keeps_shared_expert_overlap(self):
+        streams = [object(), object(), object()]
+        with (
+            patch.object(kimi_k3, "_is_tpu", False),
+            patch.object(kimi_k3, "_is_cuda", False),
+            patch.object(kimi_k3, "_is_npu", True),
+            patch.object(kimi_k3, "_uses_ep_a2a", return_value=True),
+            patch.object(torch.cuda, "Stream", side_effect=streams),
+        ):
+            model = KimiK3LinearForCausalLM(config=_tiny_config(), quant_config=None)
+
+        self.assertEqual(model.model.alt_streams, streams)
+        moe = next(m for m in model.modules() if isinstance(m, KimiK3MoE))
+        self.assertIs(moe.alt_stream, streams[0])
+        self.assertTrue(moe._sbo_shared_overlap)
+
     def test_mla_binds_mha_kv_b_proj_after_load(self):
         """Loading reads the unaliased kv_b_proj key; the compiled forward then
         finds attn_mha.kv_b_proj bound instead of setting it in the trace."""

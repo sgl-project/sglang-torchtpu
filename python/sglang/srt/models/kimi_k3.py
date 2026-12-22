@@ -3376,8 +3376,10 @@ class KimiK3LinearModel(nn.Module):
         #   [0] MoE dual-stream shared-expert tail
         #   [1] DeepseekV2AttentionMLA base internals (forwarded; unused by K3)
         #   [2] MLA output-gate GEMM, overlaps the attention core
-        # CUDA-only alt streams.
-        self.alt_streams = [torch.cuda.Stream() for _ in range(3)] if _is_cuda else None
+        # On NPU, transfer_to_npu maps torch.cuda.Stream to an NPU stream.
+        self.alt_streams = (
+            [torch.cuda.Stream() for _ in range(3)] if _is_cuda or _is_npu else None
+        )
 
         # The attention-residual bank of one forward, which every layer's
         # stage boundaries read.
