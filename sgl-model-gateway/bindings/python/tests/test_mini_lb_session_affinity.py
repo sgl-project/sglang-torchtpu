@@ -660,3 +660,45 @@ def test_correlation_id_routes_and_forwards_to_prefill_and_decode(monkeypatch, s
     asyncio.run(run())
     assert seen_headers["prefill"] == ["corr-sess-99"]
     assert seen_headers["decode"] == ["corr-sess-99"]
+
+
+@pytest.mark.unit
+def test_burst_dispatches_balance_across_engines_between_polls(monkeypatch):
+    """Simultaneous cold-session bursts before /v1/loads refreshes must split 50/50."""
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_SESSION_AFFINITY", "1")
+    monkeypatch.setenv("SGLANG_MINI_LB_DISABLE_GUARDRAILS", "1")
+    prefill_pool, decode_pool = build_pools_from_env()
+    policy = SessionAffinityPolicy(
+        prefill_pool=prefill_pool,
+        decode_pool=decode_pool,
+        rng=random.Random(42),
+    )
+    _set_load(policy, D1, num_running_reqs=0, num_waiting_reqs=0)
+    _set_load(policy, D2, num_running_reqs=0, num_waiting_reqs=0)
+
+    counts = {D1: 0, D2: 0}
+    for i in range(128):
+        _, decode = _select(
+            policy, f"burst-sess-{i}", prefill_urls=(P1,), decode_urls=(D1, D2)
+        )
+        counts[decode.engine] += 1
+    assert counts == {D1: 64, D2: 64}
+    assert policy.loads.get_effective(D1, METRIC_TOTAL_REQS) == 64
+    assert policy.loads.get_effective(D2, METRIC_TOTAL_REQS) == 64
+
+    # A fresh poll snapshot replaces the pending counts.
+    _set_load(policy, D1, num_running_reqs=12, num_waiting_reqs=52)
+    _set_load(policy, D2, num_running_reqs=12, num_waiting_reqs=52)
+    assert policy.loads.get_effective(D1, METRIC_TOTAL_REQS) == 64
+    assert policy.loads.get_effective(D2, METRIC_TOTAL_REQS) == 64
+
+
+@pytest.mark.unit
+def test_rejected_selection_does_not_increment_pending():
+    policy = _policy()
+    _set_load(policy, P1, num_waiting_reqs=0)
+    _set_load(policy, D1, num_running_reqs=1, num_waiting_reqs=25)
+    with pytest.raises(EngineOverloaded):
+        _select(policy, "s-reject", prefill_urls=(P1,), decode_urls=(D1,))
+    assert policy.loads.get_effective(P1, "num_waiting_reqs") == 0
+    assert policy.loads.get_effective(D1, "num_running_reqs") == 1

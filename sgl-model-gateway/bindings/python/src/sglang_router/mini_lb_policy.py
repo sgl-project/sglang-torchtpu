@@ -38,6 +38,9 @@ POLICY_OVERLOADED = "fallback_overloaded"
 
 METRIC_TOTAL_REQS = "num_total_reqs"
 _TOTAL_REQS_COMPONENTS = ("num_running_reqs", "num_waiting_reqs")
+_REQUEST_COUNT_METRICS = frozenset(
+    (METRIC_TOTAL_REQS, "num_running_reqs", "num_waiting_reqs")
+)
 
 PREFILL_SAMPLE_SIZE = 8
 DECODE_SAMPLE_SIZE = 8
@@ -180,11 +183,22 @@ class EngineLoads:
 
     def __init__(self):
         self._metrics: Dict[str, Dict[str, float]] = {}
+        self._pending: Dict[str, float] = {}
         self._unreachable: Set[str] = set()
 
     def update(self, url: str, metrics: Dict[str, float]) -> None:
         self._metrics[url] = metrics
+        self._pending.pop(url, None)
         self._unreachable.discard(url)
+
+    def record_dispatch(self, url: str) -> None:
+        """Track a request dispatched since the last successful /v1/loads poll.
+
+        Bridges the polling interval during simultaneous arrival bursts so new
+        sessions spread evenly across engines before the next /v1/loads refresh.
+        Cleared automatically on the next ``update(url, ...)``.
+        """
+        self._pending[url] = self._pending.get(url, 0.0) + 1.0
 
     def mark_unreachable(self, url: str) -> None:
         self._unreachable.add(url)
@@ -197,6 +211,13 @@ class EngineLoads:
             metrics = self._metrics.get(url, {})
             return sum(metrics.get(part, 0.0) for part in _TOTAL_REQS_COMPONENTS)
         return self._metrics.get(url, {}).get(metric, 0.0)
+
+    def get_effective(self, url: str, metric: str) -> float:
+        """Polled load plus pending dispatches for request-count load metrics."""
+        base = self.get(url, metric)
+        if metric in _REQUEST_COUNT_METRICS:
+            return base + self._pending.get(url, 0.0)
+        return base
 
 
 def _sum_over_dp_ranks(payload: dict, metric_names: FrozenSet[str]) -> Dict[str, float]:
@@ -388,6 +409,8 @@ class SessionAffinityPolicy:
                 self._sessions.pin(routing_key, prefill.engine)
             if self._decode_pool.spillover_gate is not None:
                 self._decode_sessions.pin(routing_key, decode.engine)
+        self.loads.record_dispatch(prefill.engine)
+        self.loads.record_dispatch(decode.engine)
         return prefill, decode
 
     def _select_pool(
@@ -469,7 +492,7 @@ class SessionAffinityPolicy:
     ) -> Tuple[EngineSample, ...]:
         count = min(pool.num_reference_engines, len(candidates))
         return tuple(
-            EngineSample(url, self.loads.get(url, pool.load_metric))
+            EngineSample(url, self.loads.get_effective(url, pool.load_metric))
             for url in self._rng.sample(candidates, count)
         )
 
@@ -493,7 +516,7 @@ class SessionAffinityPolicy:
         if violation is not None:
             return f"guardrail:{violation[0]}"
         gate = pool.spillover_gate
-        pinned_load = self.loads.get(pinned, pool.load_metric)
+        pinned_load = self.loads.get_effective(pinned, pool.load_metric)
         least_reference_load = min(reference.load for reference in references)
         if (
             pinned_load >= gate.min_load
@@ -535,7 +558,7 @@ class SessionAffinityPolicy:
             engine=engine,
             policy=policy,
             load_name=pool.load_metric,
-            load=self.loads.get(engine, pool.load_metric),
+            load=self.loads.get_effective(engine, pool.load_metric),
             sampled_references=references,
             rejection=rejection,
         )

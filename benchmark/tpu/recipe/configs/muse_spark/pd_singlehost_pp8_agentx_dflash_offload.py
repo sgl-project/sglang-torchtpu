@@ -112,7 +112,33 @@ _COMMON_ENVS = {
     "TPU_PREMAPPED_BUFFER_SIZE": "4294967296",
     "SGLANG_TIMEOUT_KEEP_ALIVE": "900",
     "SGLANG_SPEC_TP_SYNC": "rng",
+    **(
+        {
+            "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": os.environ[
+                "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT"
+            ]
+        }
+        if os.environ.get("SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT")
+        else {}
+    ),
 }
+
+_PREFILL_SCHEDULE_POLICY = os.environ.get("PREFILL_SCHEDULE_POLICY", "fcfs")
+if _PREFILL_SCHEDULE_POLICY == "shortest-prefill-first":
+    _PREFILL_SCHED_ARGS = {
+        "schedule_policy": "shortest-prefill-first",
+        "prefill_chunk_share_min_tokens": 0,
+        "shortest_prefill_aging_factor": float(
+            os.environ.get("PREFILL_SHORTEST_AGING_FACTOR", "0.5")
+        ),
+    }
+else:
+    _PREFILL_SCHED_ARGS = {
+        "schedule_policy": _PREFILL_SCHEDULE_POLICY,
+        "prefill_chunk_share_min_tokens": int(
+            os.environ.get("PREFILL_CHUNK_SHARE_MIN_TOKENS", "1024")
+        ),
+    }
 
 PREFILL_CONFIG = deepcopy(PP8_CONFIG)
 PREFILL_CONFIG["server_args"].update(
@@ -130,8 +156,7 @@ PREFILL_CONFIG["server_args"].update(
     # which caps each microbatch to 1 chunked + 3 short requests and leaves
     # most of the 8192-token chunk unused during HoL-sharing passes.
     pp_max_micro_batch_size=int(os.environ.get("PREFILL_PP_MAX_MICRO_BS", "16")),
-    schedule_policy="fcfs",
-    prefill_chunk_share_min_tokens=1024,
+    **_PREFILL_SCHED_ARGS,
     mem_fraction_static=PREFILL_MEM_FRACTION,
     swa_full_tokens_ratio=PREFILL_SWA_FULL_TOKENS_RATIO,
     hicache_ratio=PREFILL_HICACHE_RATIO,
