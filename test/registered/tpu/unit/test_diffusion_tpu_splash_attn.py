@@ -708,6 +708,212 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
         self.assertLess(rel, 1e-2, (total, used))
         self.assertLess(err, max_abs, (total, used))
 
+    def test_fixed_max_dense_parity(self):
+        tsa = self._kernels()
+        cases = (
+            # (batch, heads, kv_heads, q_seq, kv_seq, scale, negative_scores)
+            (1, 4, 4, 2048, 2048, 128**-0.5, False),
+            (1, 4, 4, 3000, 2500, 128**-0.5, False),
+            (1, 8, 2, 2048, 2048, 128**-0.5, False),
+            # Non-default scale must be applied inside the fixed update.
+            (1, 4, 4, 2048, 2048, 0.15, False),
+            # Strongly negative scores: verifies exp2(s - 17) stays normal without underflow.
+            (1, 4, 4, 2048, 2048, 128**-0.5, True),
+        )
+        for batch, heads, kv_heads, q_seq, kv_seq, scale, neg in cases:
+            with self.subTest(
+                q_seq=q_seq, kv_seq=kv_seq, kv_heads=kv_heads, scale=scale, neg=neg
+            ):
+                q, k, v = _inputs(
+                    batch,
+                    heads,
+                    q_seq,
+                    kv_seq,
+                    kv_heads=kv_heads,
+                    negative_scores=neg,
+                )
+                with (
+                    patch.object(
+                        tsa, "_FLASH_FIXED_MAX_OP", wraps=tsa._FLASH_FIXED_MAX_OP
+                    ) as fixed_op,
+                    patch.object(tsa, "_FLASH_OP", wraps=tsa._FLASH_OP) as online_op,
+                ):
+                    got = tsa.tpu_attention(
+                        q.to("tpu"),
+                        k.to("tpu"),
+                        v.to("tpu"),
+                        scale=scale,
+                        is_causal=False,
+                        use_fixed_max=True,
+                    ).to("cpu")
+                self.assertEqual(fixed_op.call_count, 1)
+                self.assertEqual(online_op.call_count, 0)
+                self.assertFalse(torch.isnan(got).any().item())
+                k_ref = k.repeat_interleave(heads // kv_heads, dim=1)
+                v_ref = v.repeat_interleave(heads // kv_heads, dim=1)
+                want = _reference(q, k_ref, v_ref, scale, False)
+                self.assertLess(_rel_l2(got, want), 1e-2)
+                self.assertLess((got.float() - want).abs().max().item(), 2e-2)
+
+    def test_fixed_max_live_length_parity_and_nan_padding(self):
+        tsa = self._kernels()
+        impl = tsa.TpuSplashAttentionImpl(
+            num_heads=7,
+            head_size=128,
+            causal=False,
+            softmax_scale=128**-0.5,
+            packed_trailing_padding=True,
+        )
+        from sglang_tpu.envs import envs
+
+        weights = (torch.ones(128),)
+        with envs.SGLANG_TPU_ENABLE_SPLASH_FIXED_MAX.override(True):
+            tsa.TpuSplashAttentionImpl.configure_qk_norm(
+                layers=[(impl, weights, weights)],
+                rope_dim=128,
+                rope_style="interleaved",
+            )
+        self.assertTrue(impl.use_fixed_max)
+        for total, used, nan_pad, neg in (
+            (512, 300, False, False),
+            (2560, 1500, False, False),
+            (4608, 4100, True, False),
+            # Strongly negative scores + NaN trailing padding: padded keys must neither
+            # contribute exp2(-17) nor propagate NaN.
+            (4608, 3700, True, True),
+            (4608, 1, True, False),
+            (4608, 0, True, False),
+        ):
+            with self.subTest(total=total, used=used, nan_pad=nan_pad, neg=neg):
+                q, k, v = _inputs(1, 7, total, total, negative_scores=neg)
+                q, k, v = (t[0].transpose(0, 1).contiguous() for t in (q, k, v))
+                if nan_pad:
+                    for t in (q, k, v):
+                        t[used:] = float("nan")
+                cu = torch.tensor([0, used, total], dtype=torch.int32)
+                with (
+                    patch.object(
+                        tsa,
+                        "_FLASH_LIVE_LENGTH_FIXED_MAX_OP",
+                        wraps=tsa._FLASH_LIVE_LENGTH_FIXED_MAX_OP,
+                    ) as fixed_op,
+                    patch.object(
+                        tsa,
+                        "_FLASH_LIVE_LENGTH_OP",
+                        wraps=tsa._FLASH_LIVE_LENGTH_OP,
+                    ) as online_op,
+                ):
+                    got = impl.forward_varlen(
+                        q.to("tpu"),
+                        k.to("tpu"),
+                        v.to("tpu"),
+                        cu_seqlens=cu.to("tpu"),
+                        max_seqlen=total,
+                    ).to("cpu")
+                self.assertEqual(fixed_op.call_count, 1)
+                self.assertEqual(online_op.call_count, 0)
+                self.assertTrue((got[used:] == 0).all())
+                if used > 0:
+                    live = got[:used]
+                    self.assertFalse(torch.isnan(live).any().item())
+                    want = _reference(
+                        q[None, :used].transpose(1, 2),
+                        k[None, :used].transpose(1, 2),
+                        v[None, :used].transpose(1, 2),
+                        128**-0.5,
+                        False,
+                    ).transpose(1, 2)[0]
+                    self.assertLess(_rel_l2(live, want), 1e-2)
+                    self.assertLess((live.float() - want).abs().max().item(), 2e-2)
+
+    def test_fixed_max_live_length_parts_parity(self):
+        tsa = self._kernels()
+        shards, shard_rows, heads, col = 2, 2048, 2, 1
+        seq, used = shards * shard_rows, 3500
+        q, k, v = _inputs(1, heads, seq, seq, negative_scores=True)
+        q, k, v = (t[0].transpose(0, 1).contiguous() for t in (q, k, v))
+        for t in (q, k, v):
+            t[used:] = float("nan")
+        parts = col + 3 * heads
+        buf = torch.zeros(shards, parts, shard_rows, 128, dtype=torch.bfloat16)
+        for h in range(heads):
+            for p, t in enumerate((q, k, v)):
+                buf[:, col + 3 * h + p] = t[:, h].view(shards, shard_rows, 128)
+        live = torch.tensor([used], dtype=torch.int32)
+        got = (
+            tsa._FLASH_LIVE_LENGTH_PARTS_FIXED_MAX_OP(
+                buf.to("tpu"), live.to("tpu"), 128**-0.5, heads, col
+            )
+            .to("cpu")
+            .permute(0, 2, 1, 3)
+            .reshape(seq, heads, 128)
+        )
+        self.assertTrue((got[used:] == 0).all())
+        self.assertFalse(torch.isnan(got[:used]).any().item())
+        want = _reference(
+            q[None, :used].transpose(1, 2),
+            k[None, :used].transpose(1, 2),
+            v[None, :used].transpose(1, 2),
+            128**-0.5,
+            False,
+        ).transpose(1, 2)[0]
+        self.assertLess(_rel_l2(got[:used], want), 1e-2)
+        self.assertLess((got[:used].float() - want).abs().max().item(), 2e-2)
+
+    def test_fixed_max_compile_backend_dispatch(self):
+        tsa = self._kernels()
+        impl_fixed = tsa.TpuSplashAttentionImpl(
+            num_heads=4,
+            head_size=128,
+            causal=False,
+            softmax_scale=128**-0.5,
+        )
+        from sglang_tpu.envs import envs
+
+        weights = (torch.ones(128),)
+        with envs.SGLANG_TPU_ENABLE_SPLASH_FIXED_MAX.override(True):
+            tsa.TpuSplashAttentionImpl.configure_qk_norm(
+                layers=[(impl_fixed, weights, weights)],
+                rope_dim=128,
+                rope_style="interleaved",
+            )
+        impl_online = tsa.TpuSplashAttentionImpl(
+            num_heads=4,
+            head_size=128,
+            causal=False,
+            softmax_scale=128**-0.5,
+        )
+
+        graphs = []
+        compiled_fixed = torch.compile(
+            impl_fixed.forward,
+            backend=lambda gm, ex: (graphs.append(gm), gm)[1],
+        )
+        compiled_online = torch.compile(
+            impl_online.forward,
+            backend=lambda gm, ex: (graphs.append(gm), gm)[1],
+        )
+        q, k, v = _inputs(1, 4, 2048, 2048)
+        q_bshd, k_bshd, v_bshd = (
+            t.transpose(1, 2).contiguous().to("tpu") for t in (q, k, v)
+        )
+        out_fixed = (
+            compiled_fixed(q_bshd, k_bshd, v_bshd, None).to("cpu").transpose(1, 2)
+        )
+        out_online = (
+            compiled_online(q_bshd, k_bshd, v_bshd, None).to("cpu").transpose(1, 2)
+        )
+        self.assertEqual(
+            _kernel_calls(
+                graphs,
+                ("diffusion_flash_attention_fixed_max", "diffusion_flash_attention"),
+            ),
+            (1, 1),
+        )
+        want = _reference(q, k, v, 128**-0.5, False)
+        self.assertLess(_rel_l2(out_fixed, want), 1e-2)
+        self.assertLess(_rel_l2(out_online, want), 1e-2)
+
     def test_live_length_block_layouts(self):
         # (rows, live rows): the last live key in a full KV block and at a
         # block end, a ragged last query block (5120 at 1792-row blocks),
@@ -1047,6 +1253,55 @@ class TestTpuSplashDispatch(CustomTestCase):
             tsa.tpu_attention(q, q, q, scale=-0.1)
         with self.assertRaisesRegex(NotImplementedError, "ragged causal"):
             tsa.tpu_attention(q, k, k, is_causal=True)
+
+    def test_fixed_max_flash_call_validation(self):
+        import jax.numpy as jnp
+
+        from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
+
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            tsa._flash_call(
+                2048,
+                2048,
+                128,
+                128**-0.5,
+                num_rows=4,
+                heads=4,
+                kv_heads=4,
+                out_dtype=jnp.bfloat16,
+                runtime_kv=True,
+                rows_in=True,
+                lazy_offset=True,
+                use_fixed_max=True,
+            )
+        with self.assertRaisesRegex(ValueError, "does not support resume"):
+            tsa._flash_call(
+                2048,
+                2048,
+                128,
+                128**-0.5,
+                num_rows=4,
+                heads=4,
+                kv_heads=4,
+                out_dtype=jnp.bfloat16,
+                resume=True,
+                use_fixed_max=True,
+            )
+        with patch.object(
+            tsa, "_autotune_block_sizes", wraps=tsa._autotune_block_sizes
+        ) as autotune:
+            tsa._flash_call(
+                16384,
+                16384,
+                128,
+                128**-0.5,
+                num_rows=4,
+                heads=4,
+                kv_heads=4,
+                out_dtype=jnp.bfloat16,
+                use_fixed_max=True,
+            )
+        self.assertEqual(autotune.call_args.kwargs["mxu_lockstep_penalty"], 0.0)
 
     def test_custom_kernel_selection(self):
         from sglang_tpu.multimodal_gen.tpu_splash_attn import (

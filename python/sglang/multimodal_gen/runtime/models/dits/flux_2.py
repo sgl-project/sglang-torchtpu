@@ -61,6 +61,9 @@ from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
     tail_attn_meta,
 )
 from sglang.multimodal_gen.runtime.layers.attention import USPAttention
+from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
+    QKNormBatch,
+)
 from sglang.multimodal_gen.runtime.layers.layernorm import (
     RMSNorm,
     apply_qk_norm_with_optional_rope,
@@ -1557,6 +1560,14 @@ class Flux2Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         AttentionBackendEnum.AITER_QUANT,
     }
 
+    def validate_weight_update_source(self, *, weights_path: str | None) -> None:
+        super().validate_weight_update_source(weights_path=weights_path)
+        for module in self.modules():
+            if isinstance(module, USPAttention):
+                # An override can switch back to a previously configured backend.
+                for impl in module._attn_impl_by_backend.values():
+                    impl.validate_weight_update()
+
     def post_load_weights(self) -> None:
         super().post_load_weights()
         if isinstance(getattr(self, "quant_config", None), ModelOptFp4Config):
@@ -1580,10 +1591,28 @@ class Flux2Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     param_name,
                 )
 
+        batch = QKNormBatch()
         for block in self.transformer_blocks:
+            joint = block.attn
+            batch.add(
+                joint.attn.attn_impl,
+                q_weights=(joint.norm_q.weight, joint.norm_added_q.weight),
+                k_weights=(joint.norm_k.weight, joint.norm_added_k.weight),
+                rope_dim=joint.head_dim,
+                rope_style="interleaved",
+            )
             block.configure_fp8_norm_quant()
         for block in self.single_transformer_blocks:
+            single = block.attn
+            batch.add(
+                single.attn.attn_impl,
+                q_weights=(single.norm_q.weight,),
+                k_weights=(single.norm_k.weight,),
+                rope_dim=single.head_dim,
+                rope_style="interleaved",
+            )
             block.configure_fp8_norm_quant()
+        batch.configure()
         enabled = sum(
             block._fp8_img_attn_norm_quant
             + block._fp8_txt_attn_norm_quant

@@ -19,7 +19,9 @@ scale applied to the float32 scores inside an exp2 softmax.
 import functools
 import math
 import threading
+from collections import defaultdict
 from collections.abc import Callable
+from typing import Self
 
 import numpy as np
 import torch
@@ -30,6 +32,10 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
+    QKWeights,
+    RoPEStyle,
+)
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     SDPABackend,
     SDPAImpl,
@@ -37,6 +43,10 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.multimodal_gen.attention_bounds import (
+    FIXED_M,
+    compute_fixed_max_eligibility,
+)
 
 logger = init_logger(__name__)
 
@@ -54,9 +64,12 @@ _SPLASH_AVAILABLE: bool | None = None
 _logged_sdpa_fallbacks: set[tuple] = set()
 
 _FLASH_OP = None
+_FLASH_FIXED_MAX_OP = None
 _FLASH_RING_OP = None
 _FLASH_LIVE_LENGTH_OP = None
+_FLASH_LIVE_LENGTH_FIXED_MAX_OP = None
 _FLASH_LIVE_LENGTH_PARTS_OP = None
+_FLASH_LIVE_LENGTH_PARTS_FIXED_MAX_OP = None
 _SPLASH_MHA_OP = None
 # Below 4096 rows per rank, pure-ring per-head ICI hops cost more than intra-chip D2D all_to_all + bulk ppermute.
 _SHORT_SHARD_2D_RING_MAX = 4096
@@ -336,6 +349,7 @@ def _flash_call(
     runtime_kv: bool = False,
     rows_in: bool = False,
     lazy_offset: bool = False,
+    use_fixed_max: bool = False,
     block_sizes: tuple[int, int, int] | None = None,
     cost_estimate=None,
     parts_in: tuple[int, int] | None = None,
@@ -358,6 +372,10 @@ def _flash_call(
       key count on are padding and output zeros.
     - ``lazy_offset`` (``rows_in`` and ``runtime_kv`` only): the live-length
       kernel without a per-chunk running max (``live_kernel``).
+    - ``use_fixed_max``: fixed-offset softmax ``exp2(scores - FIXED_M)`` with no
+      running max or rescaling; callers must prove ``|score| <= FIXED_BOUND``
+      in log2 units (``attention_bounds.py``). Mutually exclusive with
+      ``lazy_offset`` and ``resume``.
     - ``block_sizes``: ``(block_q, block_kv, block_kv_compute)`` instead of the
       autotuned ones.
     - ``cost_estimate``: a ``pl.CostEstimate`` for XLA's scheduler, which
@@ -389,9 +407,18 @@ def _flash_call(
         raise ValueError("rows_in needs runtime_kv")
     if lazy_offset and not rows_in:
         raise ValueError("lazy_offset needs rows_in")
+    if use_fixed_max and lazy_offset:
+        raise ValueError("use_fixed_max and lazy_offset are mutually exclusive")
+    if use_fixed_max and resume:
+        raise ValueError("use_fixed_max does not support resume")
     if parts_in is not None and not rows_in:
         raise ValueError("parts_in needs rows_in")
     generation = int(tpu_info.generation)
+    # Fixed-max has no running-max or rescale pass, so even block_q splits do
+    # not hit the online VPU lockstep burst (and avoid padded Q-tile waste).
+    lockstep_penalty = (
+        0.0 if use_fixed_max else _MXU_LOCKSTEP_PENALTY.get(generation, 0.0)
+    )
     block_q, block_kv, block_kv_compute = block_sizes or _autotune_block_sizes(
         q_seq,
         kv_seq,
@@ -399,16 +426,17 @@ def _flash_call(
         vmem_capacity_bytes,
         carry_bytes_per_q_row,
         mxus_per_core=int(tpu_info.num_mxus),
-        mxu_lockstep_penalty=_MXU_LOCKSTEP_PENALTY.get(generation, 0.0),
+        mxu_lockstep_penalty=lockstep_penalty,
     )
     grid_width = pl.cdiv(kv_seq, block_kv)
     qk_scale = scale * LOG2_E
     logger.info(
-        "TPU splash attention: q_seq=%d kv_seq=%d -> flash kernel blocks=%s%s",
+        "TPU splash attention: q_seq=%d kv_seq=%d -> flash kernel blocks=%s%s%s",
         q_seq,
         kv_seq,
         (block_q, block_kv, block_kv_compute),
         " (live length)" if rows_in else " (ring)" if runtime_kv else "",
+        " [fixed_max]" if use_fixed_max else "",
     )
 
     def store_output(o_ref, out, kv_info_ref):
@@ -428,7 +456,10 @@ def _flash_call(
         o_ref, *refs = refs
         if return_lse:
             lse_ref, *refs = refs
-        m_scratch_ref, l_scratch_ref, o_scratch_ref = refs
+        if use_fixed_max:
+            l_scratch_ref, o_scratch_ref = refs
+        else:
+            m_scratch_ref, l_scratch_ref, o_scratch_ref = refs
         float32 = jnp.float32
         sv_dims = (((0,), (0,)), ((), ()))
         j = pl.program_id(2)
@@ -444,7 +475,8 @@ def _flash_call(
             else:
                 o_scratch_ref[...] = jnp.zeros_like(o_scratch_ref)
                 l_scratch_ref[...] = jnp.zeros_like(l_scratch_ref)
-                m_scratch_ref[...] = jnp.full_like(m_scratch_ref, _MASK_VALUE)
+                if not use_fixed_max:
+                    m_scratch_ref[...] = jnp.full_like(m_scratch_ref, _MASK_VALUE)
 
         def update(slice_k, real=None):
             q_tile = q_ref[...]
@@ -459,21 +491,28 @@ def _flash_call(
                 rows = lax.broadcasted_iota(jnp.int32, (qk.shape[0], 1), 0)
                 qk = jnp.where(rows < real, qk, _MASK_VALUE)
                 v_chunk = jnp.where(rows < real, v_chunk, jnp.zeros_like(v_chunk))
-            m_prev, l_prev = m_scratch_ref[...], l_scratch_ref[...]
-            # Max of raw scores (qk_scale > 0): qk * c - m is one FMA.
-            m_curr = qk.max(axis=0)[None, :] * qk_scale
-            m_next = jnp.maximum(m_prev, m_curr)
-            s_curr = jnp.exp2(qk * qk_scale - m_next[0:1])
+            if use_fixed_max:
+                offset = FIXED_M
+            else:
+                m_prev, l_prev = m_scratch_ref[...], l_scratch_ref[...]
+                m_curr = qk.max(axis=0)[None, :] * qk_scale
+                m_next = jnp.maximum(m_prev, m_curr)
+                offset = m_next[0:1]
+            s_curr = jnp.exp2(qk * qk_scale - offset)
             l_curr = s_curr.sum(axis=0, keepdims=True)
-            alpha = jnp.exp2(m_prev - m_next)
             o_curr = lax.dot_general(
                 v_chunk,
                 s_curr.astype(jnp.bfloat16),
                 sv_dims,
                 preferred_element_type=float32,
             )
-            o_scratch_ref[:] = alpha[0:1, ...] * o_scratch_ref[:] + o_curr
-            m_scratch_ref[...], l_scratch_ref[...] = m_next, l_curr + alpha * l_prev
+            if use_fixed_max:
+                o_scratch_ref[:] = o_scratch_ref[:] + o_curr
+                l_scratch_ref[...] = l_scratch_ref[...] + l_curr
+            else:
+                alpha = jnp.exp2(m_prev - m_next)
+                o_scratch_ref[:] = alpha[0:1, ...] * o_scratch_ref[:] + o_curr
+                m_scratch_ref[...], l_scratch_ref[...] = m_next, l_curr + alpha * l_prev
 
         def compute_body(kv_compute_index, _):
             update(pl.ds(kv_compute_index * block_kv_compute, block_kv_compute))
@@ -509,15 +548,20 @@ def _flash_call(
                 & (real_keys < kv_seq)
             )
             def edge_body():
-                for c in range(block_kv // block_kv_compute):
-                    chunk_start = start + c * block_kv_compute
-
-                    @pl.when(chunk_start < real_keys)
-                    def _():
-                        update(
-                            pl.ds(c * block_kv_compute, block_kv_compute),
-                            real=real_keys - chunk_start,
+                chunk = block_kv_compute
+                if (
+                    use_fixed_max
+                    and rows_in
+                    and block_kv % _LIVE_LENGTH_EDGE_CHUNK == 0
+                ):
+                    chunk = min(chunk, _LIVE_LENGTH_EDGE_CHUNK)
+                for lo in range(0, block_kv, chunk):
+                    chunk_start = start + lo
+                    pl.when(chunk_start < real_keys)(
+                        functools.partial(
+                            update, pl.ds(lo, chunk), real=real_keys - chunk_start
                         )
+                    )
 
         elif kv_seq % block_kv == 0:
             # Every KV block is whole: one body, not a second identical copy.
@@ -546,9 +590,8 @@ def _flash_call(
             out = (o_scratch_ref[...] * l_inv).T.astype(o_ref.dtype)
             store_output(o_ref, out, kv_info_ref if runtime_kv else None)
             if return_lse:
-                lse_ref[...] = jnp.where(
-                    l > 0, m_scratch_ref[...] + jnp.log2(l_safe), _MASK_VALUE
-                )
+                offset = FIXED_M if use_fixed_max else m_scratch_ref[...]
+                lse_ref[...] = jnp.where(l > 0, offset + jnp.log2(l_safe), _MASK_VALUE)
 
     def live_kernel(
         kv_info_ref,
@@ -870,6 +913,8 @@ def _flash_call(
         pltpu.VMEM((NUM_SUBLANES, block_q), jnp.float32),
         pltpu.VMEM((head_dim, block_q), jnp.float32),
     ]
+    if use_fixed_max:
+        scratch_shapes = scratch_shapes[1:]  # No running maximum.
     if lazy_offset:
         # Redo flags, one row per chunk of a grid step.
         chunks_per_step = max(
@@ -898,9 +943,12 @@ def _flash_call(
         if runtime_kv
         else "diffusion_flash_attention"
     )
+    if use_fixed_max:
+        name = f"{name}_fixed_max"
+    body_fn = live_kernel if lazy_offset else kernel
     if runtime_kv:
         return pl.pallas_call(
-            live_kernel if lazy_offset else kernel,
+            body_fn,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
                 grid=grid,
@@ -914,7 +962,7 @@ def _flash_call(
             cost_estimate=cost_estimate,
         )
     return pl.pallas_call(
-        kernel,
+        body_fn,
         grid=grid,
         in_specs=in_specs,
         out_specs=out_specs,
@@ -925,8 +973,8 @@ def _flash_call(
     )
 
 
-def _flash_attention(q, k, v, scale):
-    """Flash attention with an online exp2 softmax on ``[B, H, S, D]`` arrays.
+def _flash_attention(q, k, v, scale, *, use_fixed_max: bool = False):
+    """Flash attention with an exp2 softmax on ``[B, H, S, D]`` arrays.
 
     Takes the unscaled query: the softmax scale is applied to the float32
     scores. Inputs are not padded; Mosaic masks the ragged query edge block and
@@ -944,6 +992,7 @@ def _flash_attention(q, k, v, scale):
         heads=heads,
         kv_heads=k.shape[1],
         out_dtype=q.dtype,
+        use_fixed_max=use_fixed_max,
     )
     return jax.vmap(call)(q, k, v)
 
@@ -1049,7 +1098,9 @@ def _live_length_parts_fit(shards: int, shard_rows: int) -> bool:
     )
 
 
-def _flash_attention_live_length_parts(qkv, live, scale, num_heads, col):
+def _flash_attention_live_length_parts(
+    qkv, live, scale, num_heads, col, *, use_fixed_max: bool = False
+):
     """:func:`_flash_attention_live_length` reading q|k|v from one array.
 
     ``qkv`` is ``[W, P, R, 128]`` with sequence row ``w * R + r``; head ``h``'s
@@ -1075,7 +1126,8 @@ def _flash_attention_live_length_parts(qkv, live, scale, num_heads, col):
         out_dtype=qkv.dtype,
         runtime_kv=True,
         rows_in=True,
-        lazy_offset=lazy_offset,
+        lazy_offset=False if use_fixed_max else lazy_offset,
+        use_fixed_max=use_fixed_max,
         block_sizes=blocks,
         cost_estimate=_live_length_cost(seq, seq, head_dim, num_heads),
         parts_in=(col, shard_rows),
@@ -1084,7 +1136,9 @@ def _flash_attention_live_length_parts(qkv, live, scale, num_heads, col):
     return call(jnp.concatenate([jnp.zeros_like(live), live]), qkv, qkv, qkv)
 
 
-def _flash_attention_live_length(q, k, v, live, scale, num_heads):
+def _flash_attention_live_length(
+    q, k, v, live, scale, num_heads, *, use_fixed_max: bool = False
+):
     """Flash attention over one packed sequence's ``[S, H * D]`` rows whose
     rows from ``live`` (int32 ``[1]``) on are padding.
 
@@ -1102,6 +1156,11 @@ def _flash_attention_live_length(q, k, v, live, scale, num_heads):
         # Zero rows past the sequence: past the live length, so masked.
         q, k, v = (jnp.pad(t, ((0, q_seq - seq), (0, 0))) for t in (q, k, v))
         kv_seq = q_seq
+    # Fixed-max has no redo scratch, so wide-KV shapes can use the
+    # autotuner's larger block_q (e.g. 4864 at 38912) instead of live_kernel's
+    # 2048 cap while keeping safe narrow block_kv for short/ragged shapes.
+    if use_fixed_max and blocks and blocks[1] == _LIVE_LENGTH_WIDE_BLOCK_KV:
+        blocks = None
     call = _flash_call(
         q_seq,
         kv_seq,
@@ -1113,7 +1172,8 @@ def _flash_attention_live_length(q, k, v, live, scale, num_heads):
         out_dtype=q.dtype,
         runtime_kv=True,
         rows_in=True,
-        lazy_offset=lazy_offset,
+        lazy_offset=False if use_fixed_max else lazy_offset,
+        use_fixed_max=use_fixed_max,
         block_sizes=blocks,
         cost_estimate=_live_length_cost(q_seq, kv_seq, head_dim, num_heads),
     )
@@ -1191,11 +1251,12 @@ def _splash_mha(q, k, v, scale, is_causal):
 def _register_ops() -> None:
     """Create the kernel ops; must run before torch.compile traces a model.
 
-    A failure marks the kernels unavailable, so callers fall back to SDPA
-    instead of retrying a half-registered ``torch.library`` op.
+    Core registration failures fall back to SDPA. Optional fixed-max export
+    failures leave the online kernels available.
     """
-    global _FLASH_OP, _FLASH_RING_OP, _FLASH_LIVE_LENGTH_OP, _SPLASH_MHA_OP
-    global _FLASH_LIVE_LENGTH_PARTS_OP
+    global _FLASH_OP, _FLASH_FIXED_MAX_OP, _FLASH_RING_OP, _SPLASH_MHA_OP
+    global _FLASH_LIVE_LENGTH_OP, _FLASH_LIVE_LENGTH_FIXED_MAX_OP
+    global _FLASH_LIVE_LENGTH_PARTS_OP, _FLASH_LIVE_LENGTH_PARTS_FIXED_MAX_OP
     global _SPLASH_AVAILABLE
     if _FLASH_OP is not None or _SPLASH_AVAILABLE is False:
         return
@@ -1211,6 +1272,11 @@ def _register_ops() -> None:
                 q: jax.Array, k: jax.Array, v: jax.Array, scale: float
             ) -> jax.Array:
                 return _flash_attention(q, k, v, scale)
+
+            def flash_fixed_max(
+                q: jax.Array, k: jax.Array, v: jax.Array, scale: float
+            ) -> jax.Array:
+                return _flash_attention(q, k, v, scale, use_fixed_max=True)
 
             def flash_ring(
                 q: jax.Array,
@@ -1235,6 +1301,18 @@ def _register_ops() -> None:
             ) -> jax.Array:
                 return _flash_attention_live_length(q, k, v, live, scale, num_heads)
 
+            def flash_live_length_fixed_max(
+                q: jax.Array,
+                k: jax.Array,
+                v: jax.Array,
+                live: jax.Array,
+                scale: float,
+                num_heads: int,
+            ) -> jax.Array:
+                return _flash_attention_live_length(
+                    q, k, v, live, scale, num_heads, use_fixed_max=True
+                )
+
             def flash_live_length_parts(
                 qkv: jax.Array,
                 live: jax.Array,
@@ -1244,6 +1322,17 @@ def _register_ops() -> None:
             ) -> jax.Array:
                 return _flash_attention_live_length_parts(
                     qkv, live, scale, num_heads, col
+                )
+
+            def flash_live_length_parts_fixed_max(
+                qkv: jax.Array,
+                live: jax.Array,
+                scale: float,
+                num_heads: int,
+                col: int,
+            ) -> jax.Array:
+                return _flash_attention_live_length_parts(
+                    qkv, live, scale, num_heads, col, use_fixed_max=True
                 )
 
             def splash_mha(
@@ -1303,6 +1392,33 @@ def _register_ops() -> None:
             )
             _SPLASH_AVAILABLE = False
             return
+        # Optional exports must not disable the online kernels.
+        try:
+            flash_fixed_max_op = cpu_export_jax_op(
+                "sglang_tpu_pallas::diffusion_flash_attention_fixed_max",
+                flash_fixed_max,
+            )
+            flash_fixed_max_op.register_fake(flash_fake)
+            flash_live_length_fixed_max_op = cpu_export_jax_op(
+                "sglang_tpu_pallas::diffusion_flash_attention_live_length_fixed_max",
+                flash_live_length_fixed_max,
+            )
+            flash_live_length_fixed_max_op.register_fake(flash_live_length_fake)
+            flash_live_length_parts_fixed_max_op = cpu_export_jax_op(
+                "sglang_tpu_pallas::diffusion_flash_attention_live_length_parts_fixed_max",
+                flash_live_length_parts_fixed_max,
+            )
+            flash_live_length_parts_fixed_max_op.register_fake(
+                flash_live_length_parts_fake
+            )
+        except (RuntimeError, ValueError, TypeError) as exc:
+            logger.warning(
+                "Fixed-max registration failed (%s); using online softmax.", exc
+            )
+        else:
+            _FLASH_LIVE_LENGTH_FIXED_MAX_OP = flash_live_length_fixed_max_op
+            _FLASH_LIVE_LENGTH_PARTS_FIXED_MAX_OP = flash_live_length_parts_fixed_max_op
+            _FLASH_FIXED_MAX_OP = flash_fixed_max_op
         _SPLASH_MHA_OP = splash_mha_op
         _FLASH_RING_OP = flash_ring_op
         _FLASH_LIVE_LENGTH_OP = flash_live_length_op
@@ -1355,6 +1471,7 @@ def tpu_attention(
     value: torch.Tensor,
     scale: float | None = None,
     is_causal: bool = False,
+    use_fixed_max: bool = False,
 ) -> torch.Tensor:
     """``[B, H, S, D]`` attention on TPU through the Pallas kernels, else SDPA.
 
@@ -1384,6 +1501,8 @@ def tpu_attention(
     if reason is None:
         q, k, v = query.contiguous(), key.contiguous(), value.contiguous()
         if _use_custom_kernel(q_seq, kv_seq, is_causal):
+            if use_fixed_max and _FLASH_FIXED_MAX_OP is not None:
+                return _FLASH_FIXED_MAX_OP(q, k, v, scale)
             return _FLASH_OP(q, k, v, scale)
         return _SPLASH_MHA_OP(q, k, v, scale, is_causal)
 
@@ -1878,6 +1997,8 @@ class TpuSplashAttentionBackend(SDPABackend):
 class TpuSplashAttentionImpl(SDPAImpl):
     """Routes eligible attention to the Pallas kernels, else to SDPA."""
 
+    supports_qk_norm_config = True
+
     def __init__(
         self,
         num_heads: int,
@@ -1949,6 +2070,8 @@ class TpuSplashAttentionImpl(SDPAImpl):
         self.trailing_padding_on_device = self.use_splash and bool(
             extra_impl_args.get("packed_trailing_padding", False)
         )
+        self.head_size = head_size
+        self.use_fixed_max = False
         # Other packed layouts stay on plain SDPA, one call per segment.
         self._sdpa = SDPAImpl(
             num_heads=num_heads,
@@ -1959,6 +2082,53 @@ class TpuSplashAttentionImpl(SDPAImpl):
             prefix=prefix,
             **extra_impl_args,
         )
+
+    def validate_weight_update(self) -> None:
+        if self.use_fixed_max:
+            raise ValueError(
+                "Fixed-max attention depends on loaded Q/K norm weights. Restart with "
+                "SGLANG_TPU_ENABLE_SPLASH_FIXED_MAX=0 before replacing DiT weights."
+            )
+
+    @classmethod
+    @torch.no_grad()
+    def configure_qk_norm(
+        cls,
+        *,
+        layers: list[tuple[Self, QKWeights, QKWeights]],
+        rope_dim: int,
+        rope_style: RoPEStyle,
+    ) -> None:
+        enabled = tpu_envs.SGLANG_TPU_ENABLE_SPLASH_FIXED_MAX.get()
+        groups = defaultdict(list)
+        for impl, q, k in layers:
+            impl.use_fixed_max = False
+            if not enabled or _FLASH_FIXED_MAX_OP is None:
+                continue
+            if not impl.use_splash or impl.causal or not q or len(q) != len(k):
+                continue
+            scale, width = impl.softmax_scale, impl.head_size
+            if not math.isfinite(scale) or scale <= 0:
+                continue
+            weights = q + k
+            device = q[0].device
+            if any(
+                w.is_meta or w.device != device or w.shape != (width,) for w in weights
+            ):
+                continue
+            groups[device, width, scale, len(q)].append((impl, weights))
+
+        for (_, width, scale, streams), group in groups.items():
+            weights = torch.stack([w for _, row in group for w in row])
+            eligible = compute_fixed_max_eligibility(
+                weights.reshape(len(group), 2, streams, width),
+                rope_dim=rope_dim,
+                rope_style=rope_style,
+                softmax_scale=scale,
+            )
+            # One host read per group, before the attention graph is captured.
+            for (impl, _), flag in zip(group, eligible.cpu().tolist(), strict=True):
+                impl.use_fixed_max = flag
 
     def forward(
         self,
@@ -2002,6 +2172,7 @@ class TpuSplashAttentionImpl(SDPAImpl):
             value.transpose(1, 2),
             scale=self.softmax_scale,
             is_causal=self.causal,
+            use_fixed_max=self.use_fixed_max,
         )
         return output.transpose(1, 2)
 
@@ -2082,7 +2253,12 @@ class TpuSplashAttentionImpl(SDPAImpl):
                 # .contiguous() pads 7 heads to 8 sublanes and the kernel's
                 # reshape then relayouts again.
                 rows = (t.reshape(t.shape[0], -1) for t in (query, key, value))
-                output = _FLASH_LIVE_LENGTH_OP(
+                op = (
+                    _FLASH_LIVE_LENGTH_FIXED_MAX_OP
+                    if self.use_fixed_max
+                    else _FLASH_LIVE_LENGTH_OP
+                )
+                output = op(
                     *rows,
                     cu_seqlens[1:2].to(torch.int32),
                     self.softmax_scale,

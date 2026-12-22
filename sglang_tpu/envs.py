@@ -138,6 +138,10 @@ class TpuEnvs:
     # Vision: run single-sequence "tpu" vision attention through block-skipping splash
     # (attention/vision_splash.py); False keeps the segment-id flash op.
     SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION = EnvBool(False)
+    # Diffusion splash attention (multimodal_gen/attention_bounds.py, tpu_splash_attn.py):
+    # statically prove per-layer QK-RMSNorm Cauchy-Schwarz score bounds at model load
+    # and route proven non-causal layers to fixed-max softmax exp2(s - 17).
+    SGLANG_TPU_ENABLE_SPLASH_FIXED_MAX = EnvBool(False)
     # Wan VAE decode: output channels the decoder's last convolution (96 -> 3)
     # computes, with zero-padded weights; the real channels are kept, each the
     # same sum of products. tpu7x ran the 3-channel convolution ~9x slower per
