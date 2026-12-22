@@ -134,6 +134,7 @@ class TestShortHeadWiring(unittest.TestCase):
 
     def _adder_chunk(self, waiting):
         s = Scheduler.__new__(Scheduler)
+        s.init_scheduler_extension()
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
         s.is_hybrid_swa = False
@@ -149,7 +150,6 @@ class TestShortHeadWiring(unittest.TestCase):
         s.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
         )
-        s._tpu_pp_chunk_cost = None
         s.page_size = 1
         s.tree_cache = SimpleNamespace(
             buffer_pipeline=None, storage_prefetch_retries=None
