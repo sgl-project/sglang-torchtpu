@@ -40,10 +40,17 @@ _CTX_ENV = os.environ.get("CONTEXT_LENGTH", "")
 CONTEXT_LENGTH = int(_CTX_ENV) if _CTX_ENV else None
 DECODE_MAX_RUNNING = int(os.environ.get("DECODE_MAX_RUNNING", "32"))
 SWA_FULL_TOKENS_RATIO = float(os.environ.get("SWA_FULL_TOKENS_RATIO", "0.0625"))
+PREFILL_MEM_FRACTION = float(os.environ.get("PREFILL_MEM_FRACTION", "0.94"))
+PREFILL_SWA_FULL_TOKENS_RATIO = float(
+    os.environ.get("PREFILL_SWA_FULL_TOKENS_RATIO", "0.04")
+)
 # Use hicache_ratio on PP8 prefill by default so every stage (5 vs 6 SWA layers
-# and stage 7's DRAFT_SWA) gets the exact same host token capacity. Optional
-# PREFILL_HICACHE_GB overrides it explicitly (e.g. for small-cache offload tests).
-PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "4.8"))
+# and stage 7's DRAFT_SWA) gets the exact same host token capacity. With
+# PREFILL_MEM_FRACTION=0.94 and PREFILL_SWA_FULL_TOKENS_RATIO=0.04, PP7 grows
+# Full KV HBM from ~2.79M to ~4.2M tokens; ratio=3.5 keeps total host HiCache
+# (~520 GiB across 8 stages) safely under v6's 535 GiB while providing ~14.7M
+# Full host tokens. Optional PREFILL_HICACHE_GB overrides it explicitly.
+PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "3.5"))
 _PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
 DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "96"))
@@ -63,7 +70,6 @@ _COMMON_ARGS = {
     "attention_backend": "pallas_tpu_rpa_batched",
     "page_size": 256,
     "kv_cache_dtype": "fp8_e4m3",
-    "swa_full_tokens_ratio": SWA_FULL_TOKENS_RATIO,
     "speculative_algorithm": "DFLASH",
     "speculative_draft_model_path": DRAFT_MODEL,
     "speculative_num_draft_tokens": VERIFY_WIDTH,
@@ -126,6 +132,8 @@ PREFILL_CONFIG["server_args"].update(
     pp_max_micro_batch_size=int(os.environ.get("PREFILL_PP_MAX_MICRO_BS", "16")),
     schedule_policy="fcfs",
     prefill_chunk_share_min_tokens=1024,
+    mem_fraction_static=PREFILL_MEM_FRACTION,
+    swa_full_tokens_ratio=PREFILL_SWA_FULL_TOKENS_RATIO,
     hicache_ratio=PREFILL_HICACHE_RATIO,
     **(
         dict(
@@ -193,6 +201,7 @@ DECODE_CONFIG["server_args"].update(
     torch_compile_max_bs=DECODE_MAX_RUNNING,
     tpu_compile_bs=_DECODE_BS,
     mem_fraction_static=float(os.environ.get("DECODE_MEM_FRACTION", "0.90")),
+    swa_full_tokens_ratio=SWA_FULL_TOKENS_RATIO,
     scheduler_recv_interval=int(os.environ.get("DECODE_RECV_INTERVAL", "4")),
     disaggregation_decode_polling_interval=int(
         os.environ.get("DECODE_POLLING_INTERVAL", "4")
