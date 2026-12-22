@@ -71,6 +71,21 @@ class TestKimiK31PdRecipe(unittest.TestCase):
         self.assertEqual(decode["disaggregation_decode_retraction_backup"], "none")
         self.assertNotIn("disaggregation_decode_retraction_backup", prefill)
 
+    def test_a_spec_decode_runs_the_async_result_copy(self):
+        """The decode's KV free fence covers draft KV writes only through the
+        copied draft tail; server.py itself keeps the copy worker off."""
+        self.assertEqual(
+            SERVER_CONFIG["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"], "0"
+        )
+        server = deepcopy(SERVER_CONFIG)
+        server["server_args"]["speculative_algorithm"] = "DFLASH"
+        prefill, decode = roles(server)
+        self.assertEqual(decode["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"], "1")
+        self.assertEqual(prefill["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"], "0")
+        self.assertEqual(
+            DECODE_CONFIG["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"], "0"
+        )
+
     def test_roles_copy_the_server_config(self):
         server = deepcopy(SERVER_CONFIG)
         prefill, decode = roles(server)

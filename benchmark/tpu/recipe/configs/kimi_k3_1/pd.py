@@ -60,6 +60,11 @@ def roles(server: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
             "disaggregation_decode_retraction_backup": "none",
         }
     )
+    if decode["server_args"].get("speculative_algorithm"):
+        # Under overlap scheduling the decode frees KV pages through the KV
+        # free fence, which covers the spec worker's draft KV writes once the
+        # result copy also copies the step's draft tail.
+        decode["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"] = "1"
     return prefill, decode
 
 
