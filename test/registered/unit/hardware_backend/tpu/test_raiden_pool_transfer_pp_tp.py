@@ -597,7 +597,9 @@ def request(w, src_pages, dst_pages, ring_page=None, prefix_len=0):
         assert t.finalize_send(ROOM, None)
     w.pump()
     for t in w.decodes:
-        assert t.maybe_start_pull(ROOM)
+        # The closing transfer starts at once unless parts were cut from it,
+        # which land first, one at a time.
+        assert t.maybe_start_pull(ROOM) or t.receives[ROOM].parts
 
 
 def ring_pages_hold(w, src_page, ring_page):
@@ -715,6 +717,7 @@ def test_a_decode_without_a_ring_gets_the_registrations_it_always_did():
                 "page_shards",
                 "prefix_len",
                 "pool_count",
+                "max_transfer_pages",
             }
             for consumer in t.replies[ROOM].values()
         )
@@ -1845,11 +1848,13 @@ def test_dcp_sharded_index_capped_transfer_and_prefix_cache():
     src_pages = list(range(1, 11))
     dst_stripes = [15, 16, 17]
     request(w, src_pages, dst_stripes, ring_page=5)
-    for t in (*w.stages, *w.decodes):
-        harness.poll(t)
-    w.pump()
-    for t in (*w.stages, *w.decodes):
-        harness.poll(t)
+    # The decode takes the two parts and the closing transfer one at a time.
+    for _ in range(4):
+        for t in (*w.stages, *w.decodes):
+            harness.poll(t)
+        w.pump()
+        for d in w.decodes:
+            d.maybe_start_pull(ROOM)
     assert all(ROOM in t.done_send for t in w.stages)
     assert all(ROOM in d.done_recv for d in w.decodes)
     for stage in w.stages:
