@@ -130,6 +130,124 @@ class TestPackedPreparation(CustomTestCase):
         self.assertIsNone(layer.w13_weight_bias)
         self.assertIsNone(layer.w2_weight_bias)
 
+    def test_32block_aligned_emits_3d_uint8_e8m0_scales(self):
+        """With SGLANG_TPU_MXFP4_COMPACT_U8_SCALES=1 and 32-block-aligned K
+        dims (multiples of 1024), native preparation keeps raw 3D uint8 e8m0
+        scales; default (env off) stays on 4D fp32."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        num_experts, hidden, inter = 2, 1024, 1024
+        g = torch.Generator().manual_seed(7)
+        w13_e8 = torch.randint(
+            0, 255, (num_experts, inter, hidden // 32), dtype=torch.uint8, generator=g
+        )
+        w2_e8 = torch.randint(
+            0, 255, (num_experts, hidden, inter // 32), dtype=torch.uint8, generator=g
+        )
+        w13_p = torch.randint(
+            0, 256, (num_experts, inter, hidden // 2), dtype=torch.uint8, generator=g
+        )
+        w2_p = torch.randint(
+            0, 256, (num_experts, hidden, inter // 2), dtype=torch.uint8, generator=g
+        )
+
+        def _make_layer():
+            layer = types.SimpleNamespace()
+            layer.w13_weight = Parameter(w13_p.clone(), requires_grad=False)
+            layer.w13_weight_scale = Parameter(w13_e8.clone(), requires_grad=False)
+            layer.w13_weight_bias = None
+            layer.w2_weight = Parameter(w2_p.clone(), requires_grad=False)
+            layer.w2_weight_scale = Parameter(w2_e8.clone(), requires_grad=False)
+            layer.w2_weight_bias = None
+            layer.moe_runner_config = types.SimpleNamespace(
+                activation="relu2", is_gated=False
+            )
+            return layer
+
+        # Default (env off): keeps 4D fp32 scales.
+        layer_default = _make_layer()
+        with tpu_envs.SGLANG_TPU_MXFP4_COMPACT_U8_SCALES.override(False):
+            prepare_tpu_mxfp4_moe_weights(layer_default, with_bias=False)
+        self.assertEqual(layer_default.w13_weight_scale.dtype, torch.float32)
+        self.assertEqual(
+            tuple(layer_default.w13_weight_scale.shape),
+            (num_experts, hidden // 32, 1, inter),
+        )
+
+        # Env on: keeps compact 3D uint8 e8m0 scales.
+        layer_u8 = _make_layer()
+        with tpu_envs.SGLANG_TPU_MXFP4_COMPACT_U8_SCALES.override(True):
+            prepare_tpu_mxfp4_moe_weights(layer_u8, with_bias=False)
+        self.assertEqual(layer_u8.w13_weight_scale.dtype, torch.uint8)
+        self.assertEqual(
+            tuple(layer_u8.w13_weight_scale.shape), (num_experts, hidden // 32, inter)
+        )
+        self.assertTrue(
+            torch.equal(layer_u8.w13_weight_scale, w13_e8.permute(0, 2, 1).contiguous())
+        )
+        self.assertEqual(layer_u8.w2_weight_scale.dtype, torch.uint8)
+        self.assertEqual(
+            tuple(layer_u8.w2_weight_scale.shape), (num_experts, inter // 32, hidden)
+        )
+        self.assertTrue(
+            torch.equal(layer_u8.w2_weight_scale, w2_e8.permute(0, 2, 1).contiguous())
+        )
+
+        # Unaligned K (inter=512 -> 16 blocks, not divisible by 32): falls back to 4D fp32.
+        inter_unaligned = 512
+        layer_fb = types.SimpleNamespace()
+        layer_fb.w13_weight = Parameter(
+            torch.randint(
+                0,
+                256,
+                (num_experts, inter_unaligned, hidden // 2),
+                dtype=torch.uint8,
+                generator=g,
+            ),
+            requires_grad=False,
+        )
+        layer_fb.w13_weight_scale = Parameter(
+            torch.randint(
+                0,
+                255,
+                (num_experts, inter_unaligned, hidden // 32),
+                dtype=torch.uint8,
+                generator=g,
+            ),
+            requires_grad=False,
+        )
+        layer_fb.w13_weight_bias = None
+        layer_fb.w2_weight = Parameter(
+            torch.randint(
+                0,
+                256,
+                (num_experts, hidden, inter_unaligned // 2),
+                dtype=torch.uint8,
+                generator=g,
+            ),
+            requires_grad=False,
+        )
+        layer_fb.w2_weight_scale = Parameter(
+            torch.randint(
+                0,
+                255,
+                (num_experts, hidden, inter_unaligned // 32),
+                dtype=torch.uint8,
+                generator=g,
+            ),
+            requires_grad=False,
+        )
+        layer_fb.w2_weight_bias = None
+        layer_fb.moe_runner_config = types.SimpleNamespace(
+            activation="relu2", is_gated=False
+        )
+        with tpu_envs.SGLANG_TPU_MXFP4_COMPACT_U8_SCALES.override(True):
+            prepare_tpu_mxfp4_moe_weights(layer_fb, with_bias=False)
+        self.assertEqual(layer_fb.w13_weight_scale.dtype, torch.float32)
+        self.assertEqual(layer_fb.w13_weight_scale.ndim, 4)
+        self.assertEqual(layer_fb.w2_weight_scale.dtype, torch.float32)
+        self.assertEqual(layer_fb.w2_weight_scale.ndim, 4)
+
     def test_misaligned_hidden_falls_back_to_bf16(self):
         """The packed path cannot pad K, so a misaligned hidden size dequantizes."""
         layer = _fake_layer(num_experts=4, activation="situ")
