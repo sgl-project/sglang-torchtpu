@@ -32,5 +32,11 @@ CONFIG["server_args"].update(
         # Back up each prefix before eviction, so the probe measures a reload
         # rather than a recompute.
         "hicache_write_policy": "write_through",
+        # A KDA state at every prefill chunk and every page of decode, so the
+        # probe's immediate re-send and each decode tail's last page are in the
+        # tree: level 2 keeps a state only at branching points and request ends,
+        # and decode tracks one every 256 tokens.
+        "hybrid_cache_checkpoints_level": 3,
+        "mamba_track_interval": 128,
     }
 )
