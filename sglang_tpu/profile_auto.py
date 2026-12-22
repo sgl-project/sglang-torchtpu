@@ -168,6 +168,7 @@ def _open_batch_stats_file(
         stats_path.write_text("", encoding="utf-8")
     except Exception:
         logger.warning("Failed to initialize batch composition stats", exc_info=True)
+        return None
     return stats_path
 
 
@@ -216,7 +217,9 @@ def _profile_batch_predicate(
         stage == "prefill" and getattr(self, "profiler_prefill_ct", 0) == 0
     ) or (stage == "decode" and getattr(self, "profiler_decode_ct", 0) == 0)
     upstream(self, batch)
-    if self.profile_in_progress:
+    # PREBUILT is a PD-decode placeholder that returns before ModelRunner.forward,
+    # so no step span will consume a queued batch_id.
+    if self.profile_in_progress and not batch.forward_mode.is_prebuilt():
         stats_path = getattr(self, _ACTIVE_STATS_PATH_ATTR, None)
         if stage is not None and (was_starting or stats_path is None):
             stats_path = _open_batch_stats_file(self, stage)

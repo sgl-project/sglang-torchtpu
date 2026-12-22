@@ -344,6 +344,9 @@ class TestBatchStatsJsonl(_ProfileAutoTestCase):
             idle = types.SimpleNamespace(
                 forward_mode=ForwardMode.IDLE, batch_size=0, spec_info=None
             )
+            prebuilt = types.SimpleNamespace(
+                forward_mode=ForwardMode.PREBUILT, batch_size=1, spec_info=None
+            )
 
             # Prefill step 1 (batch_id=11), then transition to decode (batch_id=12).
             span_p1 = _run_step(ext, ext, "step[EXTEND bs=1 toks=16]")
@@ -352,7 +355,11 @@ class TestBatchStatsJsonl(_ProfileAutoTestCase):
             # during active decode capture must stay correlated on scheduler batch_id.
             span_interleaved = _run_step(ext, ext, "step[EXTEND bs=1 toks=16]")
             span_idle = _run_step(idle, idle, "step[IDLE bs=0]")
-            # Decode step 2 (batch_id=15) and step 3 closes decode capture.
+            # PD decode PREBUILT placeholder returns before ModelRunner.forward and
+            # must not enqueue an orphan step that shifts subsequent batch_ids.
+            forward_ct[0] += 1
+            mgr._profile_batch_predicate(prebuilt)
+            # Decode step 2 (batch_id=16) and step 3 closes decode capture.
             span_d2 = _run_step(dec, dec, "step[DECODE bs=2]")
             span_closed = _run_step(dec, dec, "step[DECODE bs=2]")
             self.assertIsNone(span_closed)
@@ -378,7 +385,7 @@ class TestBatchStatsJsonl(_ProfileAutoTestCase):
         ]
         self.assertEqual([r["batch_id"] for r in prefill_rows], [11])
         self.assertEqual(self._parse_span_kv(span_p1)["batch_id"], "11")
-        self.assertEqual([r["batch_id"] for r in decode_rows], [12, 13, 14, 15])
+        self.assertEqual([r["batch_id"] for r in decode_rows], [12, 13, 14, 16])
         self.assertEqual(
             [r["phase"] for r in decode_rows],
             ["DECODE_ONLY", "PREFILL_ONLY", "UNKNOWN", "DECODE_ONLY"],
@@ -388,7 +395,7 @@ class TestBatchStatsJsonl(_ProfileAutoTestCase):
                 self._parse_span_kv(s)["batch_id"]
                 for s in (span_d1, span_interleaved, span_idle, span_d2)
             ],
-            ["12", "13", "14", "15"],
+            ["12", "13", "14", "16"],
         )
 
     def test_spec_decode_jsonl_matches_span(self):
