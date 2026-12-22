@@ -68,10 +68,17 @@ def defer_d2h_before_pp_fence_poll(scheduler, *args, **kwargs):
     if not getattr(fence, "_pp_logical_window_configured", False):
         from sglang.srt.runtime_context import get_parallel
 
+        parallel = get_parallel()
         # Cover concurrent in-flight PP microbatches deterministically across
         # every stage without consulting hardware ``copy_done.query()`` state.
-        window = max(2, get_parallel().pp_async_batch_depth + 2)
+        window = max(2, parallel.pp_async_batch_depth + 2)
         fence.set_logical_flight_window(window)
+        # Stage 0 executes each forward ``pp_size - 1`` wave steps ahead of the
+        # last stage; hold stage 0's write-through ready reports by that lead
+        # while newer forwards remain in flight so downstream stages do not
+        # block inside ``writing_check`` before executing the backed-up forward.
+        if getattr(parallel, "pp_size", 1) > 1 and getattr(parallel, "pp_rank", 0) == 0:
+            fence.set_pp_write_ack_lead(parallel.pp_size - 1)
         fence._pp_logical_window_configured = True
     fence.set_defer_after_callbacks(True)
 

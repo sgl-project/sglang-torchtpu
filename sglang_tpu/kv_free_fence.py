@@ -82,6 +82,9 @@ class KVFreeFenceStats(msgspec.Struct):
     device_syncs: int = 0
     device_sync_s: float = 0.0
     max_device_sync_s: float = 0.0
+    event_syncs: int = 0
+    event_sync_s: float = 0.0
+    max_event_sync_s: float = 0.0
     dma_reads_deferred: int = 0
     dma_reads_immediate: int = 0
 
@@ -113,6 +116,12 @@ class KVFreeFence:
         # latency-critical H2D).
         self._defer_after_callbacks = False
         self._ready_after: Deque[Callable[[], None]] = deque()
+        # Under PP, stage 0 completes forward ``s`` ``pp_size - 1`` wave steps
+        # before the last stage. Holding stage 0's write-through ``query()``
+        # until ``completed_seq >= target_seq + _pp_write_ack_lead`` (while
+        # newer forwards are still running) prevents stage 0 from broadcasting
+        # write acks before downstream stages have executed forward ``s``.
+        self._pp_write_ack_lead = 0
         # Deterministic logical in-flight tracking for pre-eviction sizing:
         # updated strictly on lockstep batch formation, forward completion, and
         # page release — never on wall-clock ``copy_done.query()`` or local
@@ -226,6 +235,28 @@ class KVFreeFence:
         logical = (phys + pages_per_id - 1) // pages_per_id
         return min(logical, allocator.available_size() // allocator.page_size)
 
+    def set_pp_write_ack_lead(self, lead: int) -> None:
+        """Set wave-step lead (in forwards) before stage 0 reports a deferred
+        write-through backup ready while newer forwards remain in flight."""
+        self._pp_write_ack_lead = max(0, int(lead))
+
+    @property
+    def pp_write_ack_lead(self) -> int:
+        return self._pp_write_ack_lead
+
+    @property
+    def completed_seq(self) -> int:
+        """Highest forward sequence known to have completed on this rank."""
+        retired = self._in_flight[0][0] - 1 if self._in_flight else self._formed
+        return max(self._device_done, retired)
+
+    def has_running_forwards(self) -> bool:
+        """Whether any launched forward is still uncompleted on this rank."""
+        return any(
+            seq > self._device_done and result is not None
+            for seq, _, result in self._in_flight
+        )
+
     def set_defer_after_callbacks(self, defer: bool) -> None:
         """Hold completed ``after_in_flight`` callbacks until flushed."""
         self._defer_after_callbacks = defer
@@ -323,8 +354,69 @@ class KVFreeFence:
         self.stats.device_syncs += 1
         self.stats.device_sync_s += elapsed
         self.stats.max_device_sync_s = max(self.stats.max_device_sync_s, elapsed)
-        self._device_done = launched
+        self._device_done = max(self._device_done, launched)
         self._release(launched)
+
+    def wait_for_seq(self, target_seq: int) -> None:
+        """Wait only for launched forwards up to ``target_seq`` instead of
+        draining newer forwards queued behind it.
+
+        Args:
+            target_seq: Forward sequence number (from ``_formed``) that must
+                complete before releasing held pages and ``after_in_flight``
+                callbacks tagged ``<= target_seq``.
+
+        Uses per-forward ``copy_done.synchronize()`` whenever every pending
+        launched forward ``<= target_seq`` exposes both ``query()`` and
+        ``synchronize()`` (e.g. TPU PP launch events). Falls back to
+        ``wait_for_in_flight()`` otherwise so non-PP overlap semantics stay
+        unchanged.
+        """
+        self.retire_completed()
+        if (
+            target_seq <= self._device_done
+            or not self._in_flight
+            or self._in_flight[0][0] > target_seq
+        ):
+            self._release(target_seq)
+            return
+
+        pending = [
+            (seq, result)
+            for seq, _, result in self._in_flight
+            if self._device_done < seq <= target_seq
+        ]
+        launched = [(seq, result) for seq, result in pending if result is not None]
+        if not launched:
+            return
+
+        def _supports_targeted_event(result) -> bool:
+            copy_done = getattr(result, "copy_done", None)
+            return (
+                copy_done is not None
+                and callable(getattr(copy_done, "query", None))
+                and callable(getattr(copy_done, "synchronize", None))
+            )
+
+        if not all(_supports_targeted_event(res) for _, res in launched):
+            self.wait_for_in_flight()
+            return
+
+        start = time.perf_counter()
+        # Synchronize the newest target event first (on TPU, TpuEvent snapshots
+        # all earlier pending futures), then verify any earlier target events.
+        launched[-1][1].copy_done.synchronize()
+        for _, res in launched[:-1]:
+            if not res.copy_done.query():
+                res.copy_done.synchronize()
+        elapsed = time.perf_counter() - start
+        self.stats.event_syncs += 1
+        self.stats.event_sync_s += elapsed
+        self.stats.max_event_sync_s = max(self.stats.max_event_sync_s, elapsed)
+        completed = launched[-1][0]
+        self._device_done = max(self._device_done, completed)
+        self._release(completed)
+        self.retire_completed()
 
     def after_in_flight(self, callback: Callable[[], None]) -> None:
         """Run ``callback`` once every forward formed so far has finished: now
@@ -366,8 +458,8 @@ class KVFreeFence:
             "KV free fence over %.0fs: pages held %d, freed idle %d, freed past "
             "write horizon %d, borrowed %d, held now %d; non-forward pool "
             "allocations %d, device syncs %d (%.3f per allocation, %.1f ms), "
-            "longest %.1f ms; %d forwards in flight; DMA reads deferred %d, "
-            "immediate %d",
+            "longest %.1f ms, event syncs %d (%.1f ms, longest %.1f ms); "
+            "%d forwards in flight; DMA reads deferred %d, immediate %d",
             window_s,
             stats.pages_held,
             stats.pages_freed_idle,
@@ -379,6 +471,9 @@ class KVFreeFence:
             stats.device_syncs / max(stats.non_forward_allocs, 1),
             stats.device_sync_s * 1e3,
             stats.max_device_sync_s * 1e3,
+            stats.event_syncs,
+            stats.event_sync_s * 1e3,
+            stats.max_event_sync_s * 1e3,
             len(self._in_flight),
             stats.dma_reads_deferred,
             stats.dma_reads_immediate,
@@ -416,9 +511,16 @@ class _DeferredDmaEvent:
 
     _warned = False
 
-    def __init__(self, fence: KVFreeFence, issue: Callable[[], object]) -> None:
+    def __init__(
+        self,
+        fence: KVFreeFence,
+        issue: Callable[[], object],
+        *,
+        target_seq: Optional[int] = None,
+    ) -> None:
         self._fence = fence
         self._issue_dma = issue
+        self._target_seq = target_seq
         self._event = None
         self.issued = False
 
@@ -428,13 +530,27 @@ class _DeferredDmaEvent:
             self._event = self._issue_dma()
 
     def query(self) -> bool:
-        return self._event is not None and self._event.query()
+        if self._event is None or not self._event.query():
+            return False
+        lead = self._fence.pp_write_ack_lead
+        if (
+            lead > 0
+            and self._target_seq is not None
+            and self._fence.has_running_forwards()
+            and self._fence.completed_seq < self._target_seq + lead
+        ):
+            return False
+        return True
 
     def synchronize(self) -> None:
         if self._event is None:
+            self._fence.retire_completed()
             self._fence.flush_ready_after()
         if self._event is None:
-            self._fence.wait_for_in_flight()
+            if self._target_seq is not None:
+                self._fence.wait_for_seq(self._target_seq)
+            else:
+                self._fence.wait_for_in_flight()
             self._fence.flush_ready_after()
         if self._event is None:
             # Registered against a batch formed but not launched, which a
@@ -480,7 +596,7 @@ def deferred_dma_read(fence: Optional[KVFreeFence], issue: Callable[[], object])
     them; returns its completion event. Without a fence, issues at once."""
     if fence is None:
         return issue()
-    event = _DeferredDmaEvent(fence, issue)
+    event = _DeferredDmaEvent(fence, issue, target_seq=fence._formed)
     fence.after_in_flight(event.issue)
     if event.issued:
         fence.stats.dma_reads_immediate += 1
@@ -509,6 +625,17 @@ class HeldPages:
             released.append(self._entries.popleft()[1])
         self.num_pages -= sum(ids.numel() for ids in released)
         return released
+
+    def seq_for_pages(self, num_pages: int) -> Optional[int]:
+        """Earliest forward tag whose release frees at least ``num_pages``."""
+        if num_pages <= 0:
+            return None
+        accum = 0
+        for tag, ids in self._entries:
+            accum += ids.numel()
+            if accum >= num_pages:
+                return tag
+        return None
 
     def borrow(self, num_pages: int) -> torch.Tensor:
         """Take ``num_pages`` held pages for a forward allocation."""
