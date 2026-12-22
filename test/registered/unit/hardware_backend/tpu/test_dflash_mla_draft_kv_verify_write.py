@@ -1,8 +1,9 @@
 """Verify-path draft KV write of the Kimi-K3.1 MLA DFlash draft at TP32, kernel in
 Pallas TPU interpret mode on CPU, against a per-token scatter of committed rows."""
 
+import unittest
 from types import SimpleNamespace
-from unittest import main, mock
+from unittest import mock
 
 import jax.numpy as jnp
 import torch
@@ -116,4 +117,4 @@ class TestDflashMlaDraftKvVerifyWrite(CustomTestCase):
 
 
 if __name__ == "__main__":
-    main()
+    unittest.main()
