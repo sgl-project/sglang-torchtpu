@@ -21,6 +21,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
 from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     DramOffloadWorkerContext,
 )
+from sglang_tpu.envs import envs
 from sglang_tpu.pd_decode_swa_hicache import swa_window_restore
 
 
@@ -37,6 +38,12 @@ class DecodeDramPrefixOfferer:
         self.offers: Dict[int, List[Any]] = {}
         # Rooms whose request left the queue; their pins wait for the read.
         self._released: set = set()
+        # Step counter for cadence-gating settle polls while _released stays
+        # non-empty; identical on every TP rank so all ranks poll in lockstep.
+        self._unpin_poll_steps: int = 0
+        self._unpin_cadence: int = max(
+            1, envs.SGLANG_TPU_DECODE_OFFER_UNPIN_CADENCE.get()
+        )
 
     def offer_host_prefix(self, decode_req: Any) -> None:
         """Pin and offer the host-held prefix of a request whose PULL_REQ is
@@ -69,9 +76,22 @@ class DecodeDramPrefixOfferer:
 
     def settle_offers(self) -> None:
         """Close the offers of departed requests and unpin those whose read
-        settled; every rank, every step."""
+        settled; every rank, every step.
+
+        Runs ``unpin_settled_host_offers`` immediately when closed offers first
+        await settlement (step 0), then cadence-gates repeat polls while reads
+        are still draining to avoid per-step TP8 Gloo barriers.
+        """
         self.close_departed_offers()
-        self.unpin_settled_host_offers()
+        if not self._released:
+            self._unpin_poll_steps = 0
+            return
+        if self._unpin_poll_steps % self._unpin_cadence == 0:
+            self.unpin_settled_host_offers()
+        if self._released:
+            self._unpin_poll_steps += 1
+        else:
+            self._unpin_poll_steps = 0
 
     def close_departed_offers(self) -> None:
         """Close the offers of requests that left the transfer queue.

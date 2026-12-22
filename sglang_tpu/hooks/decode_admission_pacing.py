@@ -83,18 +83,23 @@ class _PreallocOrderState:
     """Deterministic per-queue state shared identically across all TP ranks."""
 
     def __init__(self) -> None:
-        self.seen_sessions: OrderedDict[str, None] = OrderedDict()
+        # Maps seen session_id -> last dispatched prompt_len so compaction
+        # resets (prompt_len < prev_len) and giant uncached turns
+        # (prompt_len - prev_len > cold_threshold) are classified as heavy cold
+        # instead of bypassing the cold cap.
+        self.seen_sessions: OrderedDict[str, int] = OrderedDict()
         self.cold_rids: set[str] = set()
         self.arrival_seq: dict[str, int] = {}
         self.first_seen_dispatch: dict[str, int] = {}
         self.next_arrival = 0
         self.dispatch_count = 0
 
-    def mark_session_seen(self, session_id: str) -> None:
+    def mark_session_seen(self, session_id: str, prompt_len: int = 0) -> None:
         if session_id in self.seen_sessions:
+            self.seen_sessions[session_id] = prompt_len
             self.seen_sessions.move_to_end(session_id)
             return
-        self.seen_sessions[session_id] = None
+        self.seen_sessions[session_id] = prompt_len
         while len(self.seen_sessions) > _MAX_SEEN_SESSIONS:
             self.seen_sessions.popitem(last=False)
 
@@ -169,6 +174,7 @@ def make_prealloc_inflight_cap(
     *,
     warm_first: bool = False,
     max_cold_inflight: int = 0,
+    max_prealloc_per_step: int = 0,
     cold_token_threshold: int = _DEFAULT_COLD_TOKEN_THRESHOLD,
     max_cold_aging_skips: int = _DEFAULT_MAX_COLD_AGING_SKIPS,
 ) -> Callable[..., Any]:
@@ -179,19 +185,24 @@ def make_prealloc_inflight_cap(
             (``<= 0`` disables the total cap).
         warm_first: When True (or when ``max_cold_inflight > 0``), reorder
             ``self.queue`` after TP-synchronized ``_update_handshake_waiters``
-            so warm follow-up turns (known ``session_id``) and short prompts
+            so warm follow-up turns (known ``session_id`` with incremental
+            prompt growth ``<= cold_token_threshold``) and short prompts
             (``<= cold_token_threshold`` tokens) preallocate ahead of heavy
             cold starts, shortest prompt first within each tier.
         max_cold_inflight: Max simultaneous heavy cold requests held in
             ``transfer_queue`` (``<= 0`` disables cold-only throttling).
-        cold_token_threshold: Prompt token length above which an unseen session
-            is classified as a heavy cold request.
+        max_prealloc_per_step: Max requests preallocated within a single
+            ``move_preallocated`` call (``<= 0`` disables per-step capping).
+        cold_token_threshold: Prompt token length (or uncached delta beyond
+            the session's previous prompt length) above which a request is
+            classified as a heavy cold request.
         max_cold_aging_skips: Deterministic dispatch-count age threshold after
             which a waiting heavy cold request is promoted ahead of warm
             requests whenever a cold slot is available.
     """
     max_inflight = int(limit)
     max_cold = int(max_cold_inflight)
+    per_step_cap = max(0, int(max_prealloc_per_step))
     use_ordering = bool(warm_first) or max_cold > 0
     cold_threshold = max(0, int(cold_token_threshold))
     aging_skips = max(1, int(max_cold_aging_skips))
@@ -203,13 +214,19 @@ def make_prealloc_inflight_cap(
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        if max_inflight <= 0 and not use_ordering:
+        if max_inflight <= 0 and per_step_cap <= 0 and not use_ordering:
             return original_fn(self, dst, *args, **kwargs)
 
         total_budget: int | None = None
         if max_inflight > 0:
             inflight = len(dst) + len(self.scheduler.waiting_queue)
             total_budget = max(0, max_inflight - inflight)
+        if per_step_cap > 0:
+            total_budget = (
+                per_step_cap
+                if total_budget is None
+                else min(total_budget, per_step_cap)
+            )
 
         orig_allocator = self.req_to_metadata_buffer_idx_allocator
         proxy_allocator = _BudgetedMetadataAllocator(orig_allocator, total_budget)
@@ -266,8 +283,15 @@ def make_prealloc_inflight_cap(
                     state.first_seen_dispatch[rid] = state.dispatch_count
                 prompt_len = len(req.origin_input_ids)
                 sid = getattr(req, "session_id", None)
-                is_heavy_cold = (prompt_len > cold_threshold) and not (
-                    sid is not None and sid in state.seen_sessions
+                prev_len = state.seen_sessions.get(sid) if sid is not None else None
+                # Classify as heavy cold when prompt exceeds threshold and
+                # either the session is unseen, compacted/reset (shorter than
+                # its prior turn), or grew by more than cold_threshold uncached
+                # tokens in one turn.
+                is_heavy_cold = (prompt_len > cold_threshold) and (
+                    prev_len is None
+                    or prompt_len < prev_len
+                    or (prompt_len - prev_len) > cold_threshold
                 )
                 if is_heavy_cold:
                     heavy_cold_rids_this_pass.add(rid)
@@ -359,7 +383,10 @@ def make_prealloc_inflight_cap(
                 state.cold_rids.add(rid)
             sid = getattr(req, "session_id", None)
             if sid is not None:
-                state.mark_session_seen(sid)
+                origin_ids = getattr(req, "origin_input_ids", None)
+                state.mark_session_seen(
+                    sid, len(origin_ids) if origin_ids is not None else 0
+                )
             state.dispatch_count += 1
 
         # Clean up tracking maps for requests no longer waiting in self.queue.
@@ -384,6 +411,7 @@ def hook_specs(
     max_inflight_prealloc: int | None = None,
     prealloc_warm_first: bool | None = None,
     max_cold_inflight_prealloc: int | None = None,
+    max_prealloc_per_step: int | None = None,
 ) -> list[tuple[str, Any, HookType]]:
     """Return enabled AROUND pacing hook specs."""
     admit_limit = (
@@ -406,6 +434,11 @@ def hook_specs(
         if max_cold_inflight_prealloc is None
         else int(max_cold_inflight_prealloc)
     )
+    per_step_prealloc = (
+        envs.SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP.get()
+        if max_prealloc_per_step is None
+        else int(max_prealloc_per_step)
+    )
     specs: list[tuple[str, Any, HookType]] = []
     if admit_limit > 0:
         specs.append(
@@ -415,7 +448,7 @@ def hook_specs(
                 HookType.AROUND,
             )
         )
-    if prealloc_limit > 0 or warm_first or max_cold > 0:
+    if prealloc_limit > 0 or warm_first or max_cold > 0 or per_step_prealloc > 0:
         specs.append(
             (
                 "sglang.srt.disaggregation.decode.DecodePreallocQueue.move_preallocated",
@@ -423,6 +456,7 @@ def hook_specs(
                     prealloc_limit,
                     warm_first=warm_first,
                     max_cold_inflight=max_cold,
+                    max_prealloc_per_step=per_step_prealloc,
                 ),
                 HookType.AROUND,
             )

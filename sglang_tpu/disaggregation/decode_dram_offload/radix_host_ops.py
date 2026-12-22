@@ -204,7 +204,12 @@ def insert_host_prefix(
     backup (``adopt_received_backups``), counted in ``stats``."""
     core = cache.tree_core
     full_pool = anchor_host_pool(cache)
-    hashes = _page_hashes(core, list(key.token_ids[: len(key)]), page_size)
+    # Avoid materializing up to 600k Python ints on all TP ranks when neither
+    # L3 storage nor an external cache linker keeps page hashes.
+    if core.enable_storage or core.enable_external_cache_linker:
+        hashes = _page_hashes(core, list(key.token_ids[: len(key)]), page_size)
+    else:
+        hashes = [""] * (len(key) // page_size)
     result = core.insert_host(core.root_node.id, key, indices, hashes)
     cache._apply_cache_actions(result.cache_actions)
     node_id = None if result.host_insert_dropped else result.inserted_host_node

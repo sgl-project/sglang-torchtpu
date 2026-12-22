@@ -1025,10 +1025,23 @@ class TpuEnvs:
     # shortest-prefill-first scheduler.
     SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST = EnvBool(False)
 
-    # Cap simultaneous heavy cold requests (>16k tokens, unseen session_id) in
-    # Decode's transfer_queue so cold-start bursts cannot pin Decode HBM and
-    # starve warm follow-up turns. Implies warm-first ordering when > 0.
+    # Cap simultaneous heavy cold requests (>16k tokens, unseen session_id or
+    # >16k uncached prompt delta / compaction reset) in Decode's transfer_queue
+    # so cold-start bursts cannot pin Decode HBM and starve warm follow-up turns.
+    # Implies warm-first ordering when > 0.
     SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC = EnvInt(0)
+
+    # Cap how many requests DecodePreallocQueue.move_preallocated may preallocate
+    # in a single scheduler step, breaking multi-request prealloc bursts and
+    # downstream Raiden H2D transfer waves that cause p90 tail-latency stalls.
+    # 0 (default) disables per-step prealloc pacing.
+    SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP = EnvInt(0)
+
+    # Decode scheduler iterations between Gloo settle polls in
+    # DecodeDramPrefixOfferer.settle_offers() while closed offers remain pending.
+    # The first check runs immediately on departure; subsequent checks wait this
+    # many decode steps to avoid per-step TP8 Gloo barriers.
+    SGLANG_TPU_DECODE_OFFER_UNPIN_CADENCE = EnvInt(16)
 
     @classmethod
     def names(cls) -> list[str]:

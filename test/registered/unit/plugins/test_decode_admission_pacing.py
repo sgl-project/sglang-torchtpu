@@ -285,7 +285,7 @@ def test_prealloc_warm_first_and_cold_cap_prevents_hol_blocking():
             _make_decode_req("c-huge-2", 300000, session_id="s-c2"),
             _make_decode_req("c-med-3", 100000, session_id="s-c3"),
             _make_decode_req("c-huge-4", 500000, session_id="s-c4"),
-            _make_decode_req("w-follow", 200000, session_id="s-warm"),
+            _make_decode_req("w-follow", 54000, session_id="s-warm"),
             _make_decode_req("short-cold", 8000, session_id="s-short"),
             _make_decode_req(
                 "w-not-ready", 10000, session_id="s-warm", waiting_for_input=False
@@ -312,7 +312,7 @@ def test_prealloc_warm_first_and_cold_cap_prevents_hol_blocking():
 
     # Step 3: while c-med-3 and c-huge-2 remain in dst, another warm turn sails
     # right through, while c-huge-1 and c-huge-4 stay gated.
-    q.queue._items.append(_make_decode_req("w-follow-2", 210000, session_id="s-warm"))
+    q.queue._items.append(_make_decode_req("w-follow-2", 58000, session_id="s-warm"))
     admitted3, _ = wrapper(_fake_move_preallocated, q, dst)
     assert [dr.req.rid for dr in admitted3] == ["w-follow-2"]
 
@@ -344,10 +344,10 @@ def test_prealloc_cold_aging_prevents_starvation():
     q.queue._items.extend(
         [
             _make_decode_req("c-wait", 200000, session_id="s-cold"),
-            _make_decode_req("w1", 20000, session_id="s-warm"),
-            _make_decode_req("w2", 21000, session_id="s-warm"),
-            _make_decode_req("w3", 22000, session_id="s-warm"),
-            _make_decode_req("w4", 23000, session_id="s-warm"),
+            _make_decode_req("w1", 52000, session_id="s-warm"),
+            _make_decode_req("w2", 54000, session_id="s-warm"),
+            _make_decode_req("w3", 56000, session_id="s-warm"),
+            _make_decode_req("w4", 58000, session_id="s-warm"),
         ]
     )
     admitted1, _ = wrapper(_fake_move_preallocated, q, dst)
@@ -375,3 +375,57 @@ def test_prealloc_warm_first_restores_state_on_exception():
         wrapper(failing_move, q, dst)
     assert q.req_to_metadata_buffer_idx_allocator is orig_alloc
     assert q._update_handshake_waiters is orig_waiters
+
+
+def test_prealloc_classifies_compaction_and_large_delta_as_heavy_cold():
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue(
+        [
+            _make_decode_req("p-a", 100000, session_id="s-a"),
+            _make_decode_req("p-b", 100000, session_id="s-b"),
+            _make_decode_req("p-c", 100000, session_id="s-c"),
+        ]
+    )
+    wrapper = make_prealloc_inflight_cap(
+        16, warm_first=True, max_cold_inflight=1, cold_token_threshold=16384
+    )
+    # Prime all three sessions one by one.
+    for _ in range(3):
+        admitted, _ = wrapper(_fake_move_preallocated, q, dst)
+        assert len(admitted) == 1
+        dst.remove_items(admitted)
+
+    # Next turn:
+    # - s-a grew by +150k (giant tool output -> heavy cold)
+    # - s-b shrank to 60k (compaction/reset -> heavy cold)
+    # - s-c grew by +4k (true warm follow-up -> fast-lane)
+    q.queue._items.extend(
+        [
+            _make_decode_req("a-big-delta", 250000, session_id="s-a"),
+            _make_decode_req("b-compacted", 60000, session_id="s-b"),
+            _make_decode_req("c-warm", 104000, session_id="s-c"),
+        ]
+    )
+    admitted, _ = wrapper(_fake_move_preallocated, q, dst)
+    # c-warm goes first; between the two heavy cold turns only 1 fits cold cap
+    # (shortest: b-compacted), keeping a-big-delta gated.
+    assert [dr.req.rid for dr in admitted] == ["c-warm", "b-compacted"]
+
+
+def test_prealloc_per_step_cap_smooths_warm_bursts():
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue(
+        [
+            _make_decode_req("s1", 4000, session_id="a"),
+            _make_decode_req("s2", 5000, session_id="b"),
+            _make_decode_req("s3", 6000, session_id="c"),
+            _make_decode_req("s4", 7000, session_id="d"),
+        ]
+    )
+    wrapper = make_prealloc_inflight_cap(
+        16, warm_first=True, max_cold_inflight=2, max_prealloc_per_step=2
+    )
+    admitted1, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted1] == ["s1", "s2"]
+    admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted2] == ["s3", "s4"]
