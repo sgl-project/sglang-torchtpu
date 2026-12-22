@@ -35,7 +35,9 @@ class SpecTpSyncSite(IntEnum):
     DFLASH_TARGET = 16
 
     # -- TpuSpecWorker: shared by every algorithm --
-    SPEC_ACCEPT_GREEDY = 17
+    # 22, not 17: DSPARK_DRAFT took 17, and an IntEnum member that repeats a value
+    # becomes an alias with no slug of its own.
+    SPEC_ACCEPT_GREEDY = 22
     SPEC_ACCEPT_SAMPLE = 18
     SPEC_DRAFT_GREEDY = 19
     SPEC_DRAFT_SAMPLE = 20
