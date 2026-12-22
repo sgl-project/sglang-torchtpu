@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
+from parameterized import parameterized
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
@@ -20,10 +21,14 @@ from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.configs.model_config import mixed_sliding_layer_types
 from sglang.srt.hf_transformers.common import _CONFIG_REGISTRY
 from sglang.srt.hf_transformers.tokenizer import ErgoTokenizer, get_tokenizer
+from sglang.srt.layers.aux_hidden_states import AUX_HIDDEN_STATES_PROXY_KEY
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
+from sglang.srt.layers.utils import PPMissingLayer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.ergo import (
+    _ROUTE_EPS,
     ErgoAttention,
     ErgoBlock,
     ErgoForCausalLM,
@@ -36,8 +41,11 @@ from sglang_tpu.models.ergo import (
     ErgoRMSNorm,
     ErgoSwiGLUFeedForward,
     _belongs_to_other_pp_stage,
+    _CastEmbedding,
+    _sort_router_topk,
     _validate_quant_config,
 )
+from sglang_tpu.moe import router_topk_tpu as rt
 from sglang_tpu.moe.mxfp4_tpu_util import (
     prepare_tpu_mxfp4_moe_weights,
     process_mxfp4_moe_weights_native,
@@ -469,6 +477,7 @@ class TestErgoTokenizer(CustomTestCase):
 
 class TestErgoInterleavedRope(CustomTestCase):
     def test_long_position_parity_vs_hf_reference(self):
+        torch.manual_seed(0)
         head_dim = 128
         rope = ErgoInterleavedRope(head_dim, max_position=100_005, base=1_000_000.0)
         positions = torch.tensor([0, 1, 511, 100_000], dtype=torch.long)
@@ -482,10 +491,51 @@ class TestErgoInterleavedRope(CustomTestCase):
             positions,
             1_000_000.0,
         )
+        q_ref = q_ref.reshape(q.shape)
+        k_ref = k_ref.reshape(k.shape)
         self.assertEqual(q_out.dtype, torch.bfloat16)
         self.assertEqual(k_out.dtype, torch.bfloat16)
-        self.assertTrue(torch.equal(q_out, q_ref.reshape(q.shape)))
-        self.assertTrue(torch.equal(k_out, k_ref.reshape(k.shape)))
+        # Positions < 1024 have hi=0 (cos_hi=1, sin_hi=0), so rotation is bit-exact.
+        self.assertTrue(torch.equal(q_out[:3], q_ref[:3]))
+        self.assertTrue(torch.equal(k_out[:3], k_ref[:3]))
+        torch.testing.assert_close(q_out[3:], q_ref[3:], rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(k_out[3:], k_ref[3:], rtol=1e-2, atol=1e-2)
+
+    def test_factored_rope_1m_precision_and_memory(self):
+        head_dim = 128
+        max_pos = 1_048_576
+        base = 1_000_000.0
+        rope = ErgoInterleavedRope(head_dim, max_position=max_pos, base=base)
+
+        # Factored tables take 1.0 MiB total (vs 512 MiB flat) and drop flat cos/sin.
+        self.assertFalse(hasattr(rope, "cos"))
+        self.assertFalse(hasattr(rope, "sin"))
+        self.assertEqual(tuple(rope.cos_sin_lo.shape), (1024, head_dim))
+        self.assertEqual(tuple(rope.cos_sin_hi.shape), (1024, head_dim))
+        total_bytes = (
+            rope.cos_sin_lo.numel() * rope.cos_sin_lo.element_size()
+            + rope.cos_sin_hi.numel() * rope.cos_sin_hi.element_size()
+        )
+        self.assertEqual(total_bytes, 1 << 20)
+
+        # Verify f32 angle-addition precision against exact f64 angles up to 1M ctx.
+        gen = torch.Generator().manual_seed(12345)
+        edge_pos = torch.tensor(
+            [0, 1, 1023, 1024, 300_000, 524_287, 1_048_575], dtype=torch.long
+        )
+        rand_pos = torch.randint(0, max_pos, (10_000,), generator=gen, dtype=torch.long)
+        positions = torch.cat((edge_pos, rand_pos))
+
+        cos_got, sin_got = rope._cos_sin(positions)
+        inv_freq = (
+            1.0
+            / (base ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+        ).double()
+        angles_f64 = positions[:, None].double() * inv_freq
+        cos_ref = angles_f64.cos().float()
+        sin_ref = angles_f64.sin().float()
+        self.assertLessEqual((cos_got - cos_ref).abs().max().item(), 5e-7)
+        self.assertLessEqual((sin_got - sin_ref).abs().max().item(), 5e-7)
 
 
 class TestErgoResidual(CustomTestCase):
@@ -927,6 +977,7 @@ def _build_cpu_moe(config: ErgoConfig, dtype: torch.dtype) -> ErgoMoEFeedForward
     ff.moe_ep_size = 1
     ff.moe_tp_size = 1
     ff.moe_tp_rank = 0
+    ff.no_combine = True
     ff.num_experts = config.num_experts
     ff.top_k = config.num_experts_per_tok
     ff.rms_norm_eps = config.rms_norm_eps
@@ -954,17 +1005,21 @@ class TestErgoWeightLoadingAndParity(CustomTestCase):
     def _build_cpu_ergo_model(self, config: ErgoConfig, dtype: torch.dtype):
         """Construct a lightweight CPU-testable ErgoForCausalLM with stubbed
         distributed/attention/FusedMoE leaves so tests run without GPU/TPU."""
-        model = nn.Module()
+        model = ErgoForCausalLM.__new__(ErgoForCausalLM)
+        nn.Module.__init__(model)
         model.config = config
         model.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
-        model.start_layer = 0
-        model.end_layer = config.num_hidden_layers
+        model.capture_aux_hidden_states = False
 
-        body = nn.Module()
+        body = ErgoModel.__new__(ErgoModel)
+        nn.Module.__init__(body)
+        body.config = config
         body.pp_group = model.pp_group
         body.start_layer = 0
         body.end_layer = config.num_hidden_layers
         body.compute_dtype = dtype
+        body.layers_to_capture = []
+        body._capture_slots_by_layer = {}
         body.tok_embeddings = nn.Embedding(
             config.vocab_size, config.hidden_size, dtype=torch.float32
         )
@@ -1003,7 +1058,7 @@ class TestErgoWeightLoadingAndParity(CustomTestCase):
         body.norm = ErgoRMSNorm(config.hidden_size, config.rms_norm_eps)
         model.model = body
         model.output = _StubLinear(config.hidden_size, config.vocab_size, dtype)
-        model.post_load_weights = lambda: ErgoForCausalLM.post_load_weights(model)
+        model._draft_embedding = _CastEmbedding(body.tok_embeddings, dtype)
         return model
 
     def test_native_weight_loading_transposes_and_loaded_set(self):
@@ -1165,6 +1220,684 @@ class TestErgoWeightLoadingAndParity(CustomTestCase):
         up, gate = F.linear(x, up_gate_w).chunk(2, dim=-1)
         ref = F.linear(up * F.silu(gate), down_w)
         self.assertTrue(torch.equal(out, ref))
+
+    def test_dspark_aux_capture_layers_and_cast_embedding(self):
+        cfg = _tiny_config(num_hidden_layers=4)
+        ckpt = _make_native_checkpoint(cfg, dtype=torch.bfloat16, seed=7)
+        model = self._build_cpu_ergo_model(cfg, dtype=torch.bfloat16)
+        loaded = model.load_weights(ckpt.items())
+        self.assertEqual(len(loaded), len(ckpt))
+
+        input_ids = torch.tensor([3, 17, 5, 42, 11], dtype=torch.long)
+        positions = torch.arange(input_ids.numel(), dtype=torch.long)
+
+        # Shared draft embedding casts fp32 tok_embeddings to compute_dtype (bf16)
+        # while aliasing the exact same underlying fp32 weight tensor.
+        draft_embed = model.get_input_embeddings()
+        self.assertIsInstance(draft_embed, _CastEmbedding)
+        self.assertTrue(ErgoForCausalLM.relays_pp_aux_hidden_states)
+        self.assertEqual(draft_embed.embedding_dim, cfg.hidden_size)
+        self.assertEqual(draft_embed.num_embeddings, cfg.vocab_size)
+        self.assertEqual(draft_embed.weight.dtype, torch.float32)
+        self.assertEqual(
+            draft_embed.weight.data_ptr(), model.model.tok_embeddings.weight.data_ptr()
+        )
+        embedded = draft_embed(input_ids)
+        self.assertEqual(embedded.dtype, torch.bfloat16)
+        self.assertTrue(
+            torch.equal(
+                embedded, model.model.tok_embeddings(input_ids).to(torch.bfloat16)
+            )
+        )
+
+        # Non-first PP stage exposes PPMissingLayer unchanged.
+        non_first = ErgoForCausalLM.__new__(ErgoForCausalLM)
+        nn.Module.__init__(non_first)
+        missing = PPMissingLayer()
+        non_first._draft_embedding = missing
+        self.assertIs(non_first.get_input_embeddings(), missing)
+
+        # Validation of layer IDs (including real 64-layer Ergo-dspark IDs).
+        with self.assertRaises(ValueError):
+            model.set_dspark_layers_to_capture([])
+        with self.assertRaises(ValueError):
+            model.set_dspark_layers_to_capture([-1, 1])
+        with self.assertRaises(ValueError):
+            model.set_dspark_layers_to_capture([0, 4])
+
+        ergo64 = ErgoForCausalLM.__new__(ErgoForCausalLM)
+        nn.Module.__init__(ergo64)
+        ergo64.config = _tiny_config(num_hidden_layers=64)
+        ergo64.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        ergo64.model = ErgoModel.__new__(ErgoModel)
+        nn.Module.__init__(ergo64.model)
+        ergo64.model.start_layer = 0
+        ergo64.model.end_layer = 64
+        ergo64.set_dspark_layers_to_capture([1, 16, 31, 46, 61])
+        self.assertTrue(ergo64.capture_aux_hidden_states)
+        self.assertEqual(ergo64.model.layers_to_capture, [1, 16, 31, 46, 61])
+        self.assertEqual(
+            ergo64.model._capture_slots_by_layer,
+            {1: [0], 16: [1], 31: [2], 46: [3], 61: [4]},
+        )
+
+        # Baseline forward without capture.
+        with torch.no_grad():
+            base_hidden = model.model(input_ids, positions, None)
+
+        # Reference post-layer residuals (0-based, no +1 shift).
+        capture_ids = [0, 2, 3]
+        expected_snaps = []
+        with torch.no_grad():
+            stream = model.model.tok_embeddings(input_ids).float()
+            for layer_idx, layer in enumerate(model.model.layers):
+                stream = layer(stream, positions, None)
+                if layer_idx in capture_ids:
+                    expected_snaps.append(stream.to(torch.bfloat16))
+        expected_aux = torch.cat(expected_snaps, dim=-1)
+
+        # Capture via set_dflash_layers_to_capture (delegates to set_dspark_layers_to_capture).
+        model.set_dflash_layers_to_capture(capture_ids)
+        recorded: dict[str, torch.Tensor | None] = {}
+
+        def _fake_logits_processor(
+            _input_ids,
+            hidden_states,
+            _lm_head,
+            _forward_batch,
+            aux_hidden_states=None,
+        ):
+            recorded["hidden"] = hidden_states
+            recorded["aux"] = aux_hidden_states
+            return SimpleNamespace(
+                hidden_states=hidden_states, aux_hidden_states=aux_hidden_states
+            )
+
+        model.logits_processor = _fake_logits_processor
+        with torch.no_grad():
+            out = model(input_ids, positions, None)
+
+        self.assertTrue(torch.equal(out.hidden_states, base_hidden))
+        self.assertEqual(
+            out.aux_hidden_states.shape,
+            (input_ids.numel(), len(capture_ids) * cfg.hidden_size),
+        )
+        self.assertEqual(out.aux_hidden_states.dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(out.aux_hidden_states, expected_aux))
+        self.assertIs(recorded["aux"], out.aux_hidden_states)
+
+        # Verify 2-stage PP aux relay matches single-stage capture.
+        stage0 = self._build_cpu_ergo_model(cfg, dtype=torch.bfloat16)
+        stage1 = self._build_cpu_ergo_model(cfg, dtype=torch.bfloat16)
+        stage0.load_weights(ckpt.items())
+        stage1.load_weights(ckpt.items())
+        stage0.pp_group = stage0.model.pp_group = SimpleNamespace(
+            is_first_rank=True, is_last_rank=False
+        )
+        stage0.model.start_layer, stage0.model.end_layer = 0, 2
+        stage1.pp_group = stage1.model.pp_group = SimpleNamespace(
+            is_first_rank=False, is_last_rank=True
+        )
+        stage1.model.start_layer, stage1.model.end_layer = 2, 4
+        stage0.set_dspark_layers_to_capture(capture_ids)
+        stage1.set_dspark_layers_to_capture(capture_ids)
+        self.assertFalse(stage0.capture_aux_hidden_states)
+        self.assertTrue(stage1.capture_aux_hidden_states)
+        with torch.no_grad():
+            proxy = stage0.model(input_ids, positions, None)
+            self.assertIn(AUX_HIDDEN_STATES_PROXY_KEY, proxy.tensors)
+            pp_hidden, pp_aux = stage1.model(
+                input_ids, positions, None, pp_proxy_tensors=proxy
+            )
+        self.assertTrue(torch.equal(pp_hidden, base_hidden))
+        self.assertTrue(torch.equal(pp_aux, expected_aux))
+
+
+class TestErgoMoEOptimizations(CustomTestCase):
+    def test_route_gating_e256_and_e4_fallback(self):
+        gen = torch.Generator().manual_seed(11)
+        scale = 2.8284271247461903
+
+        def _make_router(num_experts: int, top_k: int, hidden: int = 16):
+            moe = ErgoMoEFeedForward.__new__(ErgoMoEFeedForward)
+            nn.Module.__init__(moe)
+            moe.top_k = top_k
+            moe.route_scale = scale
+            moe.gate_kernel = nn.Parameter(
+                torch.randn(num_experts, hidden, generator=gen, dtype=torch.float32)
+                * 0.1
+            )
+            moe.router_bias = nn.Parameter(
+                torch.randn(num_experts, generator=gen, dtype=torch.float32) * 0.05
+            )
+            return moe
+
+        # E=4, K=2 fallback when op is not ready.
+        moe_small = _make_router(4, 2)
+        x_small = torch.randn(3, 16, generator=gen, dtype=torch.bfloat16)
+        with (
+            patch.object(rt, "_OP_READY", False),
+            patch("sglang_tpu.models.ergo.sigmoid_router_topk") as mock_kernel,
+        ):
+            out_small = moe_small._route(x_small)
+        mock_kernel.assert_not_called()
+        logits_small = F.linear(x_small.float(), moe_small.gate_kernel)
+        ref_w, ref_ids = _sort_router_topk(
+            logits_small, moe_small.router_bias, 2, _ROUTE_EPS, scale
+        )
+        self.assertTrue(
+            torch.equal(out_small.topk_weights, ref_w.to(torch.bfloat16).float())
+        )
+        self.assertTrue(torch.equal(out_small.topk_ids, ref_ids))
+        self.assertTrue(torch.equal(out_small.router_logits, logits_small))
+
+        # E=256, K=8: empty batch falls back; non-empty batch takes fused kernel.
+        moe_256 = _make_router(256, 8)
+        x_empty = torch.empty(0, 16, dtype=torch.bfloat16)
+        with (
+            patch.object(rt, "_OP_READY", True),
+            patch("sglang_tpu.models.ergo.sigmoid_router_topk") as mock_kernel,
+        ):
+            moe_256._route(x_empty)
+        mock_kernel.assert_not_called()
+
+        x_256 = torch.randn(4, 16, generator=gen, dtype=torch.bfloat16)
+        logits_256 = F.linear(x_256.float(), moe_256.gate_kernel)
+        ref_w256, ref_ids256 = _sort_router_topk(
+            logits_256, moe_256.router_bias, 8, _ROUTE_EPS, scale
+        )
+        with (
+            patch.object(rt, "_OP_READY", True),
+            patch(
+                "sglang_tpu.models.ergo.sigmoid_router_topk",
+                return_value=(ref_w256, ref_ids256),
+            ) as mock_kernel,
+        ):
+            out_256 = moe_256._route(x_256)
+        mock_kernel.assert_called_once()
+        call_args, call_kwargs = mock_kernel.call_args
+        self.assertTrue(torch.equal(call_args[0], logits_256))
+        self.assertTrue(torch.equal(call_args[1], moe_256.router_bias))
+        self.assertEqual(call_args[2], 8)
+        self.assertEqual(call_kwargs["eps"], _ROUTE_EPS)
+        self.assertEqual(call_kwargs["scale"], scale)
+        # Keep bf16 rounding on topk_weights for HF parity.
+        self.assertTrue(
+            torch.equal(out_256.topk_weights, ref_w256.to(torch.bfloat16).float())
+        )
+        self.assertTrue(torch.equal(out_256.topk_ids, ref_ids256))
+        self.assertTrue(torch.equal(out_256.router_logits, logits_256))
+
+        # If JAX is available, also verify router_topk_jax parity at E=256, K=8.
+        try:
+            import jax
+            import jax.numpy as jnp
+            import numpy as np
+
+            from sglang_tpu.kernels.router_topk import router_topk_jax
+
+            has_tpu = any(d.platform == "tpu" for d in jax.devices())
+        except ImportError:
+            return
+
+        for tokens in (1, 4):
+            x_t = torch.randn(tokens, 16, generator=gen, dtype=torch.bfloat16)
+            logits_t = F.linear(x_t.float(), moe_256.gate_kernel)
+            ref_wt, ref_idst = _sort_router_topk(
+                logits_t, moe_256.router_bias, 8, _ROUTE_EPS, scale
+            )
+            kw, kids = router_topk_jax(
+                jnp.asarray(logits_t.detach().numpy(), jnp.float32),
+                jnp.asarray(moe_256.router_bias.detach().numpy(), jnp.float32),
+                8,
+                True,
+                _ROUTE_EPS,
+                scale,
+                interpret=not has_tpu,
+            )
+            kw_t = torch.from_numpy(np.asarray(kw)).to(torch.bfloat16).float()
+            kids_t = torch.from_numpy(np.asarray(kids))
+            self.assertTrue(torch.equal(kids_t, ref_idst))
+            self.assertTrue(
+                torch.allclose(kw_t, ref_wt.to(torch.bfloat16).float(), atol=1e-5)
+            )
+
+    @parameterized.expand([(1,), (3,)])
+    def test_pure_ep_fused_combine_all_reduce_and_parity(self, rows: int):
+        cfg = _tiny_config(hidden_size=16, num_experts=4, num_experts_per_tok=2)
+        gen = torch.Generator().manual_seed(23)
+        x = torch.randn(rows, cfg.hidden_size, generator=gen, dtype=torch.bfloat16)
+
+        routed_r0 = torch.randn(
+            rows, cfg.hidden_size, generator=gen, dtype=torch.bfloat16
+        )
+        routed_r1 = torch.randn(
+            rows, cfg.hidden_size, generator=gen, dtype=torch.bfloat16
+        )
+        shared_r0 = torch.randn(
+            rows, cfg.hidden_size, generator=gen, dtype=torch.bfloat16
+        )
+        shared_r1 = torch.randn(
+            rows, cfg.hidden_size, generator=gen, dtype=torch.bfloat16
+        )
+
+        class _FnModule(nn.Module):
+            def __init__(self, fn):
+                super().__init__()
+                self._fn = fn
+
+            def forward(self, *args):
+                return self._fn(*args)
+
+        moe = _build_cpu_moe(cfg, torch.bfloat16)
+        moe.moe_ep_size = 2
+        moe.moe_tp_size = 1
+        moe.no_combine = False
+        moe.shared_expert_output_norm.scale.data.copy_(
+            torch.ones(cfg.hidden_size, dtype=torch.float32)
+            + torch.randn(cfg.hidden_size, generator=gen, dtype=torch.float32) * 0.1
+        )
+        moe.experts = _FnModule(lambda h, _topk: routed_r0[: h.shape[0]])
+        moe.shared_up_proj = _FnModule(lambda h: (h, None))
+        moe.shared_down_proj = _FnModule(lambda h: (shared_r0[: h.shape[0]], None))
+
+        peer_merged = torch.cat((routed_r1, shared_r1), dim=-1)
+        with patch(
+            "sglang_tpu.models.ergo.tensor_model_parallel_all_reduce",
+            side_effect=lambda t, p=peer_merged: t + p,
+        ) as mock_ar:
+            ep_out = moe(x)
+        mock_ar.assert_called_once()
+        # Concatenated along dim=-1 ([rows, 2H] bf16) so bs=1 stays [1, 2H].
+        self.assertEqual(mock_ar.call_args[0][0].shape, (rows, 2 * cfg.hidden_size))
+        self.assertEqual(mock_ar.call_args[0][0].dtype, torch.bfloat16)
+
+        ref_routed = (routed_r0 + routed_r1).float()
+        ref_shared_normed = F.rms_norm(
+            (shared_r0 + shared_r1).float(),
+            moe.shared_expert_output_norm.scale.shape,
+            moe.shared_expert_output_norm.scale.float(),
+            cfg.rms_norm_eps,
+        )
+        ref_out = (ref_routed + ref_shared_normed).to(torch.bfloat16)
+        self.assertTrue(torch.equal(ep_out, ref_out))
+
+        # Single-rank (tp=1) must not call all-reduce at all.
+        moe.moe_ep_size = 1
+        with patch("sglang_tpu.models.ergo.tensor_model_parallel_all_reduce") as no_ar:
+            single_out = moe(x)
+        no_ar.assert_not_called()
+        self.assertEqual(single_out.shape, x.shape)
+
+    def test_pure_ep_unmerged_shared_all_reduce_for_prefill_tokens(self):
+        """T <= 512 keeps single merged AR; T > 512 issues AR(shared) before experts."""
+        cfg = _tiny_config(hidden_size=16, num_experts=4, num_experts_per_tok=2)
+        gen = torch.Generator().manual_seed(11)
+        max_rows = 514
+        x = torch.randn(
+            (max_rows, cfg.hidden_size), generator=gen, dtype=torch.bfloat16
+        )
+        routed_r0 = torch.randn_like(x)
+        routed_r1 = torch.randn_like(x)
+        shared_r0 = torch.randn_like(x)
+        shared_r1 = torch.randn_like(x)
+
+        events: list[str] = []
+
+        class _FnModule(nn.Module):
+            def __init__(self, fn):
+                super().__init__()
+                self._fn = fn
+
+            def forward(self, *args):
+                return self._fn(*args)
+
+        moe = _build_cpu_moe(cfg, torch.bfloat16)
+        moe.moe_ep_size = 2
+        moe.moe_tp_size = 1
+        moe.no_combine = False
+        moe.shared_expert_output_norm.scale.data.copy_(
+            torch.ones(cfg.hidden_size, dtype=torch.float32)
+            + torch.randn(cfg.hidden_size, generator=gen, dtype=torch.float32) * 0.1
+        )
+
+        def _fake_experts(h, _topk):
+            events.append("experts")
+            return routed_r0[: h.shape[0]]
+
+        moe.experts = _FnModule(_fake_experts)
+        moe.shared_up_proj = _FnModule(lambda h: (h, None))
+        moe.shared_down_proj = _FnModule(lambda h: (shared_r0[: h.shape[0]], None))
+
+        # Boundary T == 512 stays on the single merged [512, 2H] all-reduce path.
+        rows_decode = 512
+        peer_merged = torch.cat(
+            (routed_r1[:rows_decode], shared_r1[:rows_decode]), dim=-1
+        )
+        events.clear()
+        with patch(
+            "sglang_tpu.models.ergo.tensor_model_parallel_all_reduce",
+            side_effect=lambda t: (events.append("ar"), t + peer_merged)[1],
+        ) as mock_ar:
+            out_512 = moe(x[:rows_decode])
+        mock_ar.assert_called_once()
+        self.assertEqual(
+            mock_ar.call_args[0][0].shape, (rows_decode, 2 * cfg.hidden_size)
+        )
+        self.assertEqual(events, ["experts", "ar"])
+        self.assertEqual(out_512.shape, (rows_decode, cfg.hidden_size))
+
+        # Prefill T == 513 (> 512, not divisible by tp_size=2) falls back to
+        # un-merged AR(shared) before experts and stays bit-exact.
+        rows_prefill = 513
+        peer_calls = iter([shared_r1[:rows_prefill], routed_r1[:rows_prefill]])
+        events.clear()
+
+        def _unmerged_ar(t):
+            events.append("ar")
+            return t + next(peer_calls)
+
+        fake_tp2 = SimpleNamespace(world_size=2)
+        with (
+            patch("sglang_tpu.models.ergo.get_tp_group", return_value=fake_tp2),
+            patch(
+                "sglang_tpu.models.ergo.tensor_model_parallel_all_reduce",
+                side_effect=_unmerged_ar,
+            ) as mock_ar,
+        ):
+            out_513 = moe(x[:rows_prefill])
+        self.assertEqual(mock_ar.call_count, 2)
+        for call in mock_ar.call_args_list:
+            self.assertEqual(call[0][0].shape, (rows_prefill, cfg.hidden_size))
+            self.assertEqual(call[0][0].dtype, torch.bfloat16)
+        self.assertEqual(events, ["ar", "experts", "ar"])
+
+        ref_routed = (routed_r0[:rows_prefill] + routed_r1[:rows_prefill]).float()
+        ref_shared_normed = F.rms_norm(
+            (shared_r0[:rows_prefill] + shared_r1[:rows_prefill]).float(),
+            moe.shared_expert_output_norm.scale.shape,
+            moe.shared_expert_output_norm.scale.float(),
+            cfg.rms_norm_eps,
+        )
+        ref_out = (ref_routed + ref_shared_normed).to(torch.bfloat16)
+        self.assertTrue(torch.equal(out_513, ref_out))
+
+    def test_pure_ep_prefill_rs_ag_fused_norm_for_divisible_tokens(self):
+        """T=1024 (> 512, divisible by tp=8) runs RS(shared)->experts->RS(routed)->norm/add->AG."""
+        cfg = _tiny_config(hidden_size=16, num_experts=4, num_experts_per_tok=2)
+        gen = torch.Generator().manual_seed(17)
+        world_size = 8
+        rows = 1024
+        shard_rows = rows // world_size
+        x = torch.randn((rows, cfg.hidden_size), generator=gen, dtype=torch.bfloat16)
+        # Rank-0 partial vs sum of ranks 1..7 partials.
+        routed_r0 = torch.randn_like(x)
+        routed_peers = torch.randn_like(x)
+        shared_r0 = torch.randn_like(x)
+        shared_peers = torch.randn_like(x)
+        routed_total = routed_r0 + routed_peers
+        shared_total = shared_r0 + shared_peers
+
+        class _FnModule(nn.Module):
+            def __init__(self, fn):
+                super().__init__()
+                self._fn = fn
+
+            def forward(self, *args):
+                return self._fn(*args)
+
+        moe = _build_cpu_moe(cfg, torch.bfloat16)
+        moe.moe_ep_size = world_size
+        moe.moe_tp_size = 1
+        moe.no_combine = False
+        moe.shared_expert_output_norm.scale.data.copy_(
+            torch.ones(cfg.hidden_size, dtype=torch.float32)
+            + torch.randn(cfg.hidden_size, generator=gen, dtype=torch.float32) * 0.1
+        )
+
+        ref_shared_normed = F.rms_norm(
+            shared_total.float(),
+            moe.shared_expert_output_norm.scale.shape,
+            moe.shared_expert_output_norm.scale.float(),
+            cfg.rms_norm_eps,
+        )
+        ref_out = (routed_total.float() + ref_shared_normed).to(torch.bfloat16)
+
+        events: list[str] = []
+        rs_shapes: list[tuple[int, ...]] = []
+        ag_shapes: list[tuple[int, ...]] = []
+        current_rank = 0
+
+        def _fake_experts(h, _topk):
+            if current_rank == 0:
+                events.append("experts")
+            return routed_r0
+
+        moe.experts = _FnModule(_fake_experts)
+        moe.shared_up_proj = _FnModule(lambda h: (h, None))
+        moe.shared_down_proj = _FnModule(lambda h: (shared_r0, None))
+
+        # Run every rank r in 0..7 with SGLANG_TPU_ERGO_PREFILL_MOE_RS_AG=1 and
+        # verify each rank's shard + gathered output.
+        rank_shards: list[torch.Tensor] = []
+        with tpu_envs.SGLANG_TPU_ERGO_PREFILL_MOE_RS_AG.override(True):
+            for rank in range(world_size):
+                current_rank = rank
+                peer_iter = iter([shared_peers, routed_peers])
+                start = rank * shard_rows
+                end = start + shard_rows
+
+                class _FakeTPGroup:
+                    def __init__(self, ws, r_start, r_end, peers):
+                        self.world_size = ws
+                        self._start = r_start
+                        self._end = r_end
+                        self._peers = peers
+
+                    def reduce_scatter_along_dim(self, tensor, dim=0):
+                        assert dim == 0
+                        if rank == 0:
+                            events.append("rs")
+                            rs_shapes.append(tuple(tensor.shape))
+                        reduced = tensor + next(self._peers)
+                        return reduced[self._start : self._end]
+
+                    def all_gather(self, shard, dim=0):
+                        assert dim == 0
+                        if rank == 0:
+                            events.append("ag")
+                            ag_shapes.append(tuple(shard.shape))
+                        rank_shards.append(shard)
+                        return ref_out
+
+                fake_tp = _FakeTPGroup(world_size, start, end, peer_iter)
+                with (
+                    patch("sglang_tpu.models.ergo.get_tp_group", return_value=fake_tp),
+                    patch(
+                        "sglang_tpu.models.ergo.tensor_model_parallel_all_reduce"
+                    ) as no_ar,
+                ):
+                    out = moe(x)
+                no_ar.assert_not_called()
+                self.assertEqual(out.shape, (rows, cfg.hidden_size))
+
+        self.assertEqual(events, ["rs", "experts", "rs", "ag"])
+        self.assertEqual(rs_shapes, [(rows, cfg.hidden_size), (rows, cfg.hidden_size)])
+        self.assertEqual(ag_shapes, [(shard_rows, cfg.hidden_size)])
+        gathered = torch.cat(rank_shards, dim=0)
+        self.assertTrue(torch.equal(gathered, ref_out))
+
+        # Default (flag unset) stays on the K3 two-AR path even when T % tp == 0.
+        default_peers = iter([shared_peers, routed_peers])
+        with (
+            tpu_envs.SGLANG_TPU_ERGO_PREFILL_MOE_RS_AG.override(False),
+            patch(
+                "sglang_tpu.models.ergo.tensor_model_parallel_all_reduce",
+                side_effect=lambda t: t + next(default_peers),
+            ) as mock_ar,
+        ):
+            out_default = moe(x)
+        self.assertEqual(mock_ar.call_count, 2)
+        self.assertTrue(torch.equal(out_default, ref_out))
+
+        # Non-divisible T > 512 (T % tp != 0) falls back cleanly to two-AR even with RS_AG=1.
+        odd_rows = 513
+        x_odd = torch.randn(
+            (odd_rows, cfg.hidden_size), generator=gen, dtype=torch.bfloat16
+        )
+        routed_odd = torch.randn_like(x_odd)
+        shared_odd = torch.randn_like(x_odd)
+        moe.experts = _FnModule(lambda _h, _topk: routed_odd)
+        moe.shared_down_proj = _FnModule(lambda _h: (shared_odd, None))
+
+        class _NoRSGroup:
+            world_size = world_size
+
+            def reduce_scatter_along_dim(self, *args, **kwargs):
+                raise AssertionError(
+                    "reduce_scatter_along_dim must not run when T % tp != 0"
+                )
+
+            def all_gather(self, *args, **kwargs):
+                raise AssertionError("all_gather must not run when T % tp != 0")
+
+        with (
+            tpu_envs.SGLANG_TPU_ERGO_PREFILL_MOE_RS_AG.override(True),
+            patch("sglang_tpu.models.ergo.get_tp_group", return_value=_NoRSGroup()),
+            patch(
+                "sglang_tpu.models.ergo.tensor_model_parallel_all_reduce",
+                side_effect=lambda t: t,
+            ) as mock_ar_odd,
+        ):
+            out_odd = moe(x_odd)
+        self.assertEqual(mock_ar_odd.call_count, 2)
+        self.assertEqual(out_odd.shape, (odd_rows, cfg.hidden_size))
+
+    def test_pure_ep_fused_norm_hook_and_post_load_refresh(self):
+        cfg = _tiny_config(hidden_size=16, num_experts=4, num_experts_per_tok=2)
+        captured: dict[str, dict] = {}
+
+        def _fake_fused_moe(**kwargs):
+            captured["fused_moe"] = kwargs
+            return nn.Module()
+
+        def _fake_col_linear(*_args, **kwargs):
+            captured["col"] = kwargs
+            return nn.Module()
+
+        def _fake_row_linear(*_args, **kwargs):
+            captured["row"] = kwargs
+            return nn.Module()
+
+        # Pure EP (tp=2, ep=2, rank=1): no_combine=False, local norm buffer,
+        # shared_down_proj sets reduce_results=False to merge with routed all-reduce.
+        par_ep = SimpleNamespace(
+            tp_size=2,
+            moe_ep_size=2,
+            moe_ep_rank=1,
+            moe_tp_size=1,
+            moe_tp_rank=0,
+            attn_dp_size=1,
+            attn_cp_size=1,
+        )
+        with (
+            patch("sglang_tpu.models.ergo.get_parallel", return_value=par_ep),
+            patch("sglang_tpu.models.ergo.register_router_topk_op") as mock_reg,
+            patch("sglang_tpu.models.ergo.FusedMoE", side_effect=_fake_fused_moe),
+            patch(
+                "sglang_tpu.models.ergo.ColumnParallelLinear",
+                side_effect=_fake_col_linear,
+            ),
+            patch(
+                "sglang_tpu.models.ergo.RowParallelLinear",
+                side_effect=_fake_row_linear,
+            ),
+        ):
+            moe_ep = ErgoMoEFeedForward(cfg, layer_id=1, quant_config=None, prefix="m")
+        mock_reg.assert_called_once()
+        self.assertFalse(captured["fused_moe"]["no_combine"])
+        self.assertFalse(captured["row"]["reduce_results"])
+        self.assertFalse(moe_ep.no_combine)
+        self.assertEqual(moe_ep.experts.post_expert_rms_norm_eps, cfg.rms_norm_eps)
+        buf = moe_ep.experts.post_expert_rms_norm_weight
+        self.assertEqual(tuple(buf.shape), (2, cfg.hidden_size))
+        self.assertEqual(buf.dtype, torch.float32)
+        self.assertNotIn(
+            "post_expert_rms_norm_weight", dict(moe_ep.experts.named_parameters())
+        )
+        self.assertNotIn("post_expert_rms_norm_weight", moe_ep.experts.state_dict())
+
+        # post_load_weights must refresh the local slice in place (no buffer rebind).
+        ptr_before = buf.data_ptr()
+        new_scale = torch.arange(
+            cfg.num_experts * cfg.hidden_size, dtype=torch.float32
+        ).reshape(cfg.num_experts, cfg.hidden_size)
+        moe_ep.expert_output_norm.scale.data.copy_(new_scale)
+        ErgoForCausalLM.post_load_weights(moe_ep)
+        self.assertEqual(
+            moe_ep.experts.post_expert_rms_norm_weight.data_ptr(), ptr_before
+        )
+        self.assertTrue(
+            torch.equal(moe_ep.experts.post_expert_rms_norm_weight, new_scale[2:4])
+        )
+
+        # Expert TP (tp=2, ep=1, moe_tp=2): keeps no_combine=True.
+        par_tp = SimpleNamespace(
+            tp_size=2,
+            moe_ep_size=1,
+            moe_ep_rank=0,
+            moe_tp_size=2,
+            moe_tp_rank=0,
+            attn_dp_size=1,
+            attn_cp_size=1,
+        )
+        with (
+            patch("sglang_tpu.models.ergo.get_parallel", return_value=par_tp),
+            patch("sglang_tpu.models.ergo.register_router_topk_op"),
+            patch("sglang_tpu.models.ergo.FusedMoE", side_effect=_fake_fused_moe),
+            patch(
+                "sglang_tpu.models.ergo.ColumnParallelLinear",
+                side_effect=_fake_col_linear,
+            ),
+            patch(
+                "sglang_tpu.models.ergo.RowParallelLinear",
+                side_effect=_fake_row_linear,
+            ),
+        ):
+            moe_tp = ErgoMoEFeedForward(cfg, layer_id=1, quant_config=None, prefix="m")
+        self.assertTrue(captured["fused_moe"]["no_combine"])
+        self.assertTrue(captured["row"].get("reduce_results", True))
+        self.assertTrue(moe_tp.no_combine)
+        self.assertFalse(hasattr(moe_tp.experts, "post_expert_rms_norm_weight"))
+
+        # Replicated experts with TP (tp=2, ep=1, moe_tp=1): fused norm + shared AR.
+        par_rep = SimpleNamespace(
+            tp_size=2,
+            moe_ep_size=1,
+            moe_ep_rank=0,
+            moe_tp_size=1,
+            moe_tp_rank=0,
+            attn_dp_size=1,
+            attn_cp_size=1,
+        )
+        with (
+            patch("sglang_tpu.models.ergo.get_parallel", return_value=par_rep),
+            patch("sglang_tpu.models.ergo.register_router_topk_op"),
+            patch("sglang_tpu.models.ergo.FusedMoE", side_effect=_fake_fused_moe),
+            patch(
+                "sglang_tpu.models.ergo.ColumnParallelLinear",
+                side_effect=_fake_col_linear,
+            ),
+            patch(
+                "sglang_tpu.models.ergo.RowParallelLinear",
+                side_effect=_fake_row_linear,
+            ),
+        ):
+            moe_rep = ErgoMoEFeedForward(cfg, layer_id=1, quant_config=None, prefix="m")
+        self.assertFalse(captured["fused_moe"]["no_combine"])
+        self.assertTrue(captured["row"].get("reduce_results", True))
+        self.assertFalse(moe_rep.no_combine)
+        self.assertTrue(hasattr(moe_rep.experts, "post_expert_rms_norm_weight"))
 
 
 if __name__ == "__main__":

@@ -15,7 +15,8 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.srt.configs.ergo import ErgoConfig
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
+from sglang.srt.distributed import get_tp_group, tensor_model_parallel_all_reduce
+from sglang.srt.layers.aux_hidden_states import AUX_HIDDEN_STATES_PROXY_KEY
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -37,10 +38,37 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.runtime_context import get_parallel, process_model_config
+from sglang_tpu._logging import get_logger
+from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.moe.router_topk_tpu import (
+    fits_sigmoid_router_topk,
+    register_router_topk_op,
+    sigmoid_router_topk,
+)
+
+logger = get_logger(__name__)
 
 _ROUTE_EPS = 1e-20
 _ROPE_MIN_CACHE_POSITIONS = 1 << 17
+_ROPE_TABLE_BLOCK_BITS = 10
+_ROPE_TABLE_BLOCK = 1 << _ROPE_TABLE_BLOCK_BITS
 _SHARED_EXPERT_WEIGHT_SUFFIXES = (".shared_up_proj.weight", ".shared_down_proj.weight")
+_MERGED_MOE_ALL_REDUCE_MAX_TOKENS = 512
+
+
+def _sort_router_topk(
+    logits: torch.Tensor, bias: torch.Tensor, k: int, eps: float, scale: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    scores = torch.sigmoid(logits)
+    _, topk_ids = torch.topk(scores + bias, k, dim=-1)
+    topk_ids = topk_ids.to(torch.int32)
+    # One-hot select avoids TPU's slow serial row gather.
+    expert_ids = torch.arange(scores.shape[-1], device=scores.device, dtype=torch.int32)
+    topk_scores = torch.where(
+        topk_ids.unsqueeze(-1) == expert_ids, scores.unsqueeze(1), 0.0
+    ).sum(dim=-1)
+    topk_weights = topk_scores / (topk_scores.sum(dim=-1, keepdim=True) + eps) * scale
+    return topk_weights, topk_ids
 
 
 def _validate_quant_config(quant_config: QuantizationConfig | None) -> None:
@@ -80,27 +108,57 @@ class ErgoNormScale(nn.Module):
 
 
 class ErgoInterleavedRope(nn.Module):
-    """GPT-J (interleaved even/odd) RoPE with fp64 angles and fp32 rotation."""
+    """GPT-J (interleaved even/odd) RoPE with fp64-precomputed factored tables.
+
+    Stores two packed ``[N, head_dim]`` (``[cos | sin]``) fp32 tables for
+    ``pos = hi * 1024 + lo`` (~1 MiB total at 1M ctx vs 512 MiB flat) and
+    combines them via angle addition in fp32 (~3 f32 ULPs vs flat fp64 table).
+    Packing ``cos`` and ``sin`` into ``head_dim`` (128 lanes) avoids SparseCore
+    reformat transposes on TPU.
+    """
 
     def __init__(self, head_dim: int, max_position: int, base: float) -> None:
         super().__init__()
         # Match HF Ergo's float32 inv_freq promoted to float64 for angle products.
         # Compute on CPU so TPU never downcasts fp64 or allocates transient fp64 HBM.
         device = torch.empty(0).device
-        inv_freq = 1.0 / (
-            base
-            ** (
-                torch.arange(0, head_dim, 2, device="cpu", dtype=torch.float32)
-                / head_dim
+        inv_freq = (
+            1.0
+            / (
+                base
+                ** (
+                    torch.arange(0, head_dim, 2, device="cpu", dtype=torch.float32)
+                    / head_dim
+                )
             )
+        ).double()
+        lo_size = min(max_position, _ROPE_TABLE_BLOCK)
+        hi_size = max(1, (max_position + _ROPE_TABLE_BLOCK - 1) // _ROPE_TABLE_BLOCK)
+        lo_angles = (
+            torch.arange(lo_size, device="cpu", dtype=torch.float64)[:, None] * inv_freq
         )
-        angles = (
-            torch.arange(max_position, device="cpu", dtype=torch.float64)[:, None]
-            * inv_freq.double()
+        hi_angles = (
+            torch.arange(hi_size, device="cpu", dtype=torch.float64)[:, None]
+            * _ROPE_TABLE_BLOCK
+            * inv_freq
         )
-        self.register_buffer("cos", angles.cos().float().to(device), persistent=False)
-        self.register_buffer("sin", angles.sin().float().to(device), persistent=False)
+        cos_sin_lo = torch.cat((lo_angles.cos(), lo_angles.sin()), dim=-1).float()
+        cos_sin_hi = torch.cat((hi_angles.cos(), hi_angles.sin()), dim=-1).float()
+        self.register_buffer("cos_sin_lo", cos_sin_lo.to(device), persistent=False)
+        self.register_buffer("cos_sin_hi", cos_sin_hi.to(device), persistent=False)
         self.head_dim = head_dim
+
+    def _cos_sin(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        half = self.head_dim // 2
+        lo = positions & (_ROPE_TABLE_BLOCK - 1)
+        hi = positions >> _ROPE_TABLE_BLOCK_BITS
+        cs_lo = self.cos_sin_lo.index_select(0, lo)
+        cs_hi = self.cos_sin_hi.index_select(0, hi)
+        cos_lo, sin_lo = cs_lo[:, :half], cs_lo[:, half:]
+        cos_hi, sin_hi = cs_hi[:, :half], cs_hi[:, half:]
+        cos = cos_hi * cos_lo - sin_hi * sin_lo
+        sin = sin_hi * cos_lo + cos_hi * sin_lo
+        return cos, sin
 
     def _rotate(
         self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
@@ -114,8 +172,9 @@ class ErgoInterleavedRope(nn.Module):
     def forward(
         self, positions: torch.Tensor, q: torch.Tensor, k: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        cos = self.cos.index_select(0, positions).unsqueeze(1)
-        sin = self.sin.index_select(0, positions).unsqueeze(1)
+        cos, sin = self._cos_sin(positions)
+        cos = cos.unsqueeze(1)
+        sin = sin.unsqueeze(1)
         return self._rotate(q, cos, sin), self._rotate(k, cos, sin)
 
 
@@ -350,6 +409,8 @@ class ErgoMoEFeedForward(nn.Module):
         self.router_bias = nn.Parameter(
             torch.zeros(self.num_experts, dtype=torch.float32)
         )
+        register_router_topk_op()
+        self.no_combine = self.moe_tp_size > 1
         self.experts = FusedMoE(
             num_experts=self.num_experts,
             top_k=self.top_k,
@@ -362,9 +423,17 @@ class ErgoMoEFeedForward(nn.Module):
             activation="relu2",
             is_gated=False,
             inplace=False,
-            no_combine=True,
+            no_combine=self.no_combine,
         )
         self.expert_output_norm = ErgoNormScale((self.num_experts, config.hidden_size))
+        if self.use_expert_output_norm and not self.no_combine:
+            self.experts.register_buffer(
+                "post_expert_rms_norm_weight",
+                torch.ones(num_local_experts, config.hidden_size, dtype=torch.float32),
+                persistent=False,
+            )
+            self.experts.post_expert_rms_norm_eps = self.rms_norm_eps
+            self.refresh_local_expert_norm_weight()
         self.shared_up_proj = ColumnParallelLinear(
             config.hidden_size,
             config.shared_intermediate_size,
@@ -375,26 +444,34 @@ class ErgoMoEFeedForward(nn.Module):
             config.shared_intermediate_size,
             config.hidden_size,
             bias=False,
+            # Pure EP merges shared_down_proj's reduction with routed MoE below.
+            reduce_results=self.no_combine or self.moe_ep_size == 1,
             prefix=add_prefix("shared_down_proj", prefix),
         )
         self.shared_expert_output_norm = ErgoNormScale((config.hidden_size,))
 
+    def refresh_local_expert_norm_weight(self) -> None:
+        local_weight = getattr(self.experts, "post_expert_rms_norm_weight", None)
+        if local_weight is not None:
+            local_weight.copy_(
+                self.expert_output_norm.scale.data[
+                    self.first_local_expert_id : self.end_local_expert_id
+                ]
+            )
+
     def _route(self, hidden_states: torch.Tensor) -> StandardTopKOutput:
         router_logits = F.linear(hidden_states.float(), self.gate_kernel)
-        scores = torch.sigmoid(router_logits)
-        _, topk_ids = torch.topk(scores + self.router_bias, self.top_k, dim=-1)
-        topk_ids = topk_ids.to(torch.int32)
-        # One-hot select avoids TPU's slow serial row gather.
-        expert_ids = torch.arange(
-            scores.shape[-1], device=scores.device, dtype=torch.int32
+        select = (
+            sigmoid_router_topk
+            if fits_sigmoid_router_topk(router_logits.shape[0])
+            else _sort_router_topk
         )
-        topk_scores = torch.where(
-            topk_ids.unsqueeze(-1) == expert_ids, scores.unsqueeze(1), 0.0
-        ).sum(dim=-1)
-        topk_weights = (
-            topk_scores
-            / (topk_scores.sum(dim=-1, keepdim=True) + _ROUTE_EPS)
-            * self.route_scale
+        topk_weights, topk_ids = select(
+            router_logits,
+            self.router_bias,
+            self.top_k,
+            eps=_ROUTE_EPS,
+            scale=self.route_scale,
         )
         return StandardTopKOutput(
             topk_weights=topk_weights.to(hidden_states.dtype).float(),
@@ -426,13 +503,74 @@ class ErgoMoEFeedForward(nn.Module):
         return combined
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        topk_output = self._route(hidden_states)
-        slot_outputs = self.experts(hidden_states, topk_output)
-        routed = self._combine_slots(
-            slot_outputs, topk_output.topk_ids, topk_output.topk_weights
-        )
-        shared, _ = self.shared_up_proj(hidden_states)
-        shared, _ = self.shared_down_proj(F.relu(shared).square())
+        if (
+            not self.no_combine
+            and self.moe_ep_size > 1
+            and hidden_states.shape[0] > _MERGED_MOE_ALL_REDUCE_MAX_TOKENS
+        ):
+            # On large prefill chunks (T > 512), merging (routed, shared) into
+            # one [T, 2H] all-reduce serializes AR(shared) behind self.experts.
+            # Run the shared expert + its reduction first so XLA's latency
+            # hiding scheduler overlaps it with the routed MoE kernels.
+            shared, _ = self.shared_up_proj(hidden_states)
+            shared, _ = self.shared_down_proj(F.relu(shared).square())
+            if tpu_envs.SGLANG_TPU_ERGO_PREFILL_MOE_RS_AG.get():
+                tp_group = get_tp_group()
+                if (
+                    tp_group.world_size > 1
+                    and hidden_states.shape[0] % tp_group.world_size == 0
+                ):
+                    # Scatter tokens along dim=0 so shared RMSNorm and residual add
+                    # run on the [T/tp, H] shard, then gather the sum once
+                    # (2 RS + 1 AG instead of 2 AR = 2 RS + 2 AG).
+                    shared_shard = tp_group.reduce_scatter_along_dim(shared, dim=0)
+                    topk_output = self._route(hidden_states)
+                    routed = self.experts(hidden_states, topk_output)
+                    routed_shard = tp_group.reduce_scatter_along_dim(routed, dim=0)
+                    shared_normed = F.rms_norm(
+                        shared_shard.float(),
+                        self.shared_expert_output_norm.scale.shape,
+                        self.shared_expert_output_norm.scale.float(),
+                        self.rms_norm_eps,
+                    )
+                    out_shard = (routed_shard.float() + shared_normed).to(
+                        hidden_states.dtype
+                    )
+                    return tp_group.all_gather(out_shard, dim=0)
+                if tp_group.world_size > 1:
+                    logger.debug(
+                        "SGLANG_TPU_ERGO_PREFILL_MOE_RS_AG=1 falling back to "
+                        "two all-reduces because T=%d is not divisible by tp=%d",
+                        hidden_states.shape[0],
+                        tp_group.world_size,
+                    )
+            shared = tensor_model_parallel_all_reduce(shared)
+            topk_output = self._route(hidden_states)
+            routed = self.experts(hidden_states, topk_output)
+            routed = tensor_model_parallel_all_reduce(routed).float()
+        else:
+            topk_output = self._route(hidden_states)
+            routed = self.experts(hidden_states, topk_output)
+            shared, _ = self.shared_up_proj(hidden_states)
+            shared, _ = self.shared_down_proj(F.relu(shared).square())
+            if self.no_combine:
+                routed = self._combine_slots(
+                    routed,
+                    topk_output.topk_ids,
+                    topk_output.topk_weights,
+                )
+            elif self.moe_ep_size > 1:
+                # Concatenate along dim=-1 ([T, 2H] bf16) so bs=1 ([1, 16384]) stays on
+                # two-level all-reduce and c=1 verify ([9, 16384] = 288 KB) stays on
+                # two-shot all-reduce, eliminating one all-reduce per MoE layer.
+                hidden_size = routed.shape[-1]
+                merged = tensor_model_parallel_all_reduce(
+                    torch.cat((routed, shared), dim=-1)
+                )
+                routed = merged[:, :hidden_size].float()
+                shared = merged[:, hidden_size:]
+            else:
+                routed = routed.float()
         shared_normed = F.rms_norm(
             shared.float(),
             self.shared_expert_output_norm.scale.shape,
@@ -521,6 +659,31 @@ class ErgoBlock(nn.Module):
         return self.post_ffn_residual(ffn_normed, residual_stream)
 
 
+class _CastEmbedding(nn.Module):
+    """Casts Ergo's fp32 token embeddings to compute_dtype for shared draft models."""
+
+    def __init__(self, tok_embeddings: nn.Module, compute_dtype: torch.dtype) -> None:
+        super().__init__()
+        # Registered, so a draft sharing this module traces its weights as graph inputs.
+        self.tok_embeddings = tok_embeddings
+        self.compute_dtype = compute_dtype
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.tok_embeddings(input_ids).to(self.compute_dtype)
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.tok_embeddings.weight
+
+    @property
+    def embedding_dim(self) -> int:
+        return self.tok_embeddings.embedding_dim
+
+    @property
+    def num_embeddings(self) -> int:
+        return self.tok_embeddings.num_embeddings
+
+
 class ErgoModel(nn.Module):
     def __init__(
         self,
@@ -579,6 +742,35 @@ class ErgoModel(nn.Module):
             if self.pp_group.is_last_rank
             else PPMissingLayer()
         )
+        self.layers_to_capture: list[int] = []
+        self._capture_slots_by_layer: dict[int, list[int]] = {}
+
+    def _set_layers_to_capture(self, layer_ids: list[int]) -> None:
+        self.layers_to_capture = list(layer_ids)
+        slots_by_layer: dict[int, list[int]] = {}
+        for slot, layer_id in enumerate(self.layers_to_capture):
+            if self.start_layer <= layer_id < self.end_layer:
+                slots_by_layer.setdefault(layer_id, []).append(slot)
+        self._capture_slots_by_layer = slots_by_layer
+
+    def _relay_aux_hidden_states(
+        self,
+        incoming: torch.Tensor | None,
+        captured_by_slot: dict[int, torch.Tensor],
+        num_tokens: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        hidden = self.config.hidden_size
+        if incoming is None:
+            unfilled = torch.zeros(
+                (num_tokens, hidden), dtype=self.compute_dtype, device=device
+            )
+            slots = [unfilled] * len(self.layers_to_capture)
+        else:
+            slots = list(torch.split(incoming, hidden, dim=-1))
+        for slot, captured in captured_by_slot.items():
+            slots[slot] = captured
+        return torch.cat(slots, dim=-1)
 
     @torch.no_grad()
     def forward(
@@ -588,34 +780,61 @@ class ErgoModel(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor | None = None,
         pp_proxy_tensors: PPProxyTensors | None = None,
-    ) -> torch.Tensor | PPProxyTensors:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | PPProxyTensors:
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 input_embeds = self.tok_embeddings(input_ids)
             residual_stream = input_embeds.float()
+            aux_buffer = None
         else:
             assert pp_proxy_tensors is not None
             residual_stream = (
                 pp_proxy_tensors.tensors["hidden_states"].float()
                 + pp_proxy_tensors.tensors["residual"].float()
             )
+            aux_buffer = pp_proxy_tensors.tensors.get(AUX_HIDDEN_STATES_PROXY_KEY)
+
+        captured_by_slot: dict[int, torch.Tensor] = {}
         for layer_idx in range(self.start_layer, self.end_layer):
             residual_stream = self.layers[layer_idx](
                 residual_stream, positions, forward_batch
             )
+            slots = self._capture_slots_by_layer.get(layer_idx)
+            if slots is not None:
+                # Drafts read the compute dtype, not the fp32 residual stream.
+                snap = residual_stream.to(self.compute_dtype)
+                for slot in slots:
+                    captured_by_slot[slot] = snap
+
         if not self.pp_group.is_last_rank:
-            return PPProxyTensors(
-                {
-                    "hidden_states": residual_stream,
-                    "residual": torch.zeros_like(residual_stream),
-                }
-            )
-        return self.norm(residual_stream).to(self.compute_dtype)
+            proxy = {
+                "hidden_states": residual_stream,
+                "residual": torch.zeros_like(residual_stream),
+            }
+            if self.layers_to_capture:
+                proxy[AUX_HIDDEN_STATES_PROXY_KEY] = self._relay_aux_hidden_states(
+                    aux_buffer,
+                    captured_by_slot,
+                    residual_stream.shape[0],
+                    residual_stream.device,
+                )
+            return PPProxyTensors(proxy)
+
+        hidden = self.norm(residual_stream).to(self.compute_dtype)
+        if not self.layers_to_capture:
+            return hidden
+        # One tensor, not a list: packing a list happens outside the compiled
+        # graph and costs a separate eager program on every decode step.
+        aux = self._relay_aux_hidden_states(
+            aux_buffer, captured_by_slot, hidden.shape[0], hidden.device
+        )
+        return hidden, aux
 
 
 class ErgoForCausalLM(nn.Module):
     # FP32 residual stream across pipeline stages.
     pp_transfer_dtype = torch.float32
+    relays_pp_aux_hidden_states = True
 
     def __init__(
         self,
@@ -644,6 +863,12 @@ class ErgoForCausalLM(nn.Module):
         )
         self.logits_processor = LogitsProcessor(config)
         self.logits_processor.use_fp32_lm_head = True
+        self.capture_aux_hidden_states = False
+        self._draft_embedding: nn.Module = (
+            _CastEmbedding(self.model.tok_embeddings, self.model.compute_dtype)
+            if self.pp_group.is_first_rank
+            else self.model.tok_embeddings
+        )
 
     @property
     def start_layer(self) -> int:
@@ -671,17 +896,45 @@ class ErgoForCausalLM(nn.Module):
         )
         if not self.pp_group.is_last_rank:
             return hidden_states
+        aux_hidden_states = None
+        if self.capture_aux_hidden_states:
+            hidden_states, aux_hidden_states = hidden_states
         return self.logits_processor(
-            input_ids, hidden_states, self.output, forward_batch
+            input_ids,
+            hidden_states,
+            self.output,
+            forward_batch,
+            aux_hidden_states=aux_hidden_states,
         )
 
     def post_load_weights(self) -> None:
         for module in self.modules():
             if isinstance(module, ErgoResidual):
                 module.refresh_coefficients()
+            elif isinstance(module, ErgoMoEFeedForward):
+                module.refresh_local_expert_norm_weight()
 
     def get_input_embeddings(self) -> nn.Module:
-        return self.model.tok_embeddings
+        return self._draft_embedding
+
+    def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
+        if not layer_ids:
+            raise ValueError("DSPARK requires explicit layer_ids for aux capture.")
+        num_layers = self.config.num_hidden_layers
+        bad = [i for i in layer_ids if not 0 <= i < num_layers]
+        if bad:
+            raise ValueError(f"Capture layer ids {bad} outside [0, {num_layers}).")
+        self.capture_aux_hidden_states = self.pp_group.is_last_rank
+        self.model._set_layers_to_capture(layer_ids)
+        logger.info(
+            "ErgoForCausalLM configured DSpark/DFlash aux capture: "
+            "layer_ids=%s, capture_aux_hidden_states=%s",
+            list(layer_ids),
+            self.capture_aux_hidden_states,
+        )
+
+    def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
+        self.set_dspark_layers_to_capture(layer_ids)
 
     @property
     def lm_head(self) -> nn.Module:
