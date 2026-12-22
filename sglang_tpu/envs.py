@@ -937,6 +937,10 @@ class TpuEnvs:
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
 
+    # Keep MXFP4 expert block scales as raw 3-D uint8 e8m0 [E, num_blocks, N]
+    # instead of expanding to 4-D fp32 (4x smaller scale HBM, decoded in-kernel).
+    SGLANG_TPU_MXFP4_COMPACT_U8_SCALES = EnvBool(False)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(
