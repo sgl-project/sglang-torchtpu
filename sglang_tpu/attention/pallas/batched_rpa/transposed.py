@@ -44,7 +44,7 @@ import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 from jax import lax
 
-from sglang_tpu.attention.pallas.batched_rpa import configs, utils
+from sglang_tpu.attention.pallas.batched_rpa import configs, transposed_streams, utils
 
 LOG2E = 1.0 / math.log(2.0)
 
@@ -138,18 +138,33 @@ def skip_pad_q_max_rows(cfgs: configs.RpaConfigs) -> int:
     return int(groups * SKIP_PAD_Q_MAX_LIVE_FRACTION) * group_tokens
 
 
-def _kq(k: jax.Array, kv_head: int, cfgs: configs.RpaConfigs) -> jax.Array:
+def _head(x: jax.Array, kv_head) -> jax.Array:
+    """Select ``x[0, kv_head]`` from ``[1, Hkv, rows, cols]`` fp8.
+
+    When ``transposed_kv_loop`` traces ``kv_head`` inside ``pl.loop``, selects
+    among the packed uint32 words of each head.
+    """
+    if isinstance(kv_head, int):
+        return x[0, kv_head]
+    words = [pltpu.bitcast(x[0, h], jnp.uint32) for h in range(x.shape[1])]
+    out = words[0]
+    for h in range(1, len(words)):
+        out = jnp.where(kv_head == h, words[h], out)
+    return pltpu.bitcast(out, x.dtype)
+
+
+def _kq(k: jax.Array, kv_head, cfgs: configs.RpaConfigs) -> jax.Array:
     """[2 * hd, bkv] fp8 K of one head, contracted on dim 0 against Q^T (hi, lo)."""
-    kh = k[0, kv_head]
+    kh = _head(k, kv_head)
     return jnp.concatenate([kh, kh], axis=0)
 
 
-def _vt(v: jax.Array, kv_head: int, cfgs: configs.RpaConfigs) -> jax.Array:
+def _vt(v: jax.Array, kv_head, cfgs: configs.RpaConfigs) -> jax.Array:
     """[acc rows, bkv] bf16 V^T of one head with the ones rows that yield l."""
     ones_rows = cfgs.acct_scratch_shape[1] - cfgs.aligned_kv_head_dim
     return jnp.concatenate(
         [
-            v[0, kv_head].astype(jnp.bfloat16),
+            _head(v, kv_head).astype(jnp.bfloat16),
             jnp.ones((ones_rows, cfgs.bkv_sz), jnp.bfloat16),
         ],
         axis=0,
@@ -264,8 +279,50 @@ def tile(
     # rolling them when there are more than 32 compute blocks keeps the hot full
     # tile unrolled and the kernel inside IMEM at bq=1024.
     mask_loop_unroll = 4 if apply_mask and n_qc * cfgs.model.num_kv_heads > 32 else 0
+    use_streams = (
+        cfgs.serve.transposed_streams_fused
+        and not apply_mask
+        and not grouped
+        and cfgs.model.sliding_window is None
+    )
+    acc_pool = (
+        transposed_streams.MxuAccPool.create(
+            bkv=bkv,
+            acc_rows=cfgs.acct_scratch_shape[1],
+            piece=cfgs.serve.transposed_stream_piece,
+        )
+        if use_streams
+        else None
+    )
+    stream_chunks = (
+        [
+            slice(b * heads, b * heads + lanes)
+            for b in range(0, cfgs.bq_sz, cfgs.bq_c_sz)
+        ]
+        if use_streams
+        else None
+    )
 
-    for kv_head in range(cfgs.model.num_kv_heads):
+    def head_body(kv_head):
+        if use_streams:
+            if vt_ref is not None:
+                vt_ref[...] = _vt(v, kv_head, cfgs)
+                vt = vt_ref
+            else:
+                vt = _vt(v, kv_head, cfgs)
+            transposed_streams.streams_fused_tile(
+                _head(k, kv_head),
+                vt,
+                qt_ref,
+                acc_ref,
+                kv_head,
+                stream_chunks,
+                cfgs=cfgs,
+                acc_pool=acc_pool,
+                vt_is_ref=vt_ref is not None,
+            )
+            return
+
         kq = _kq(k, kv_head, cfgs)
         if vt_ref is not None:
             vt_ref[...] = _vt(v, kv_head, cfgs)
@@ -329,6 +386,12 @@ def tile(
         else:
             for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
                 q_chunk(bq_start, slice(bq_start * heads, bq_start * heads + lanes))
+
+    if cfgs.serve.transposed_kv_loop and not apply_mask:
+        pl.loop(0, cfgs.model.num_kv_heads)(head_body)
+    else:
+        for kv_head in range(cfgs.model.num_kv_heads):
+            head_body(kv_head)
 
 
 def _tile_shifted(
@@ -608,7 +671,20 @@ def tile_tri(
                 o_t = part if o_t is None else o_t + part
             acc_ref[kv_head, :, cs] = acc_ref[kv_head, :, cs] + o_t
 
-    if vt_ref is not None:
+    if cfgs.serve.transposed_kv_loop:
+
+        @pl.loop(0, cfgs.model.num_kv_heads)
+        def _(kv_head):
+            # Bias constants must be traced inside the loop body.
+            biases.clear()
+            if vt_ref is not None:
+                vt_ref[...] = _vt(v, kv_head, cfgs)
+                _run_head_blocks(kv_head, _kq(k, kv_head, cfgs), vt_ref)
+            else:
+                vt = _vt(v, kv_head, cfgs)
+                _run_head_blocks(kv_head, _kq(k, kv_head, cfgs), vt)
+
+    elif vt_ref is not None:
         # Stream one KV head at a time through the shared VMEM V^T scratch.
         for kv_head in range(cfgs.model.num_kv_heads):
             vt_ref[...] = _vt(v, kv_head, cfgs)

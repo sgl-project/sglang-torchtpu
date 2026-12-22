@@ -862,6 +862,18 @@ class TpuEnvs:
     # Peak TPU7x VMEM stays at 30.2-33.8 MiB / 64 MiB (30+ MiB headroom); 2048
     # halves grid steps and accumulator RMWs vs 1024 with only two tri_offsets.
     SGLANG_TPU_PP_RPA_GLOBAL_BKV = EnvInt(2048)
+    # Global-layer unmasked transposed RPA tiles (no_max) for Muse PP prefill:
+    # enable dual-MXU interleaved QK/PV streaming, rolled KV-head loop
+    # (transposed_kv_loop), and VALU BF16 exp2 offload (transposed_streams.py).
+    # Off by default for TPU7x A/B validation; SWA layers always stay on Phase 1.
+    SGLANG_TPU_PP_RPA_STREAMS_FUSED = EnvBool(False)
+    # With SGLANG_TPU_PP_RPA_STREAMS_FUSED=1, offload every N-th score piece's
+    # exp2 from EUP to VALU using a 1-ULP BF16 cubic (0 disables VALU offload;
+    # 3 offloads 1/3 of pieces).
+    SGLANG_TPU_PP_RPA_VALU_EXP2_EVERY = EnvInt(3)
+    # With SGLANG_TPU_PP_RPA_STREAMS_FUSED=1, keys per interleaved MXU piece
+    # (32 or 64; 32 reserves 200/256 MRB units per MXU, 64 reserves 232/256).
+    SGLANG_TPU_PP_RPA_STREAM_PIECE = EnvInt(32)
     # Prefill program: the expert-input and post-expert-projection all-gathers in e4m3, one
     # scale per block: half their ICI bytes, ~2^-4 relative error per element.
     SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER = EnvBool(False)

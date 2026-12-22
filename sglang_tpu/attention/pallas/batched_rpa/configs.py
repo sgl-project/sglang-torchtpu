@@ -120,6 +120,10 @@ OPT_IN_SERVE_DEFAULTS = {
     "skip_pad_q_group": 256,
     "transposed_tri": False,
     "transposed_out_tok": False,
+    "transposed_kv_loop": False,
+    "transposed_streams_fused": False,
+    "transposed_valu_exp2_every": 0,
+    "transposed_stream_piece": 32,
     "guard_new_kv": False,
     "kv_cache_row0": None,
     "dynamic_kv_cache_row0": False,
@@ -177,6 +181,17 @@ class ServingConfigs:
     # Transposed tile: the output's KV head 0 slot holds the q block token major,
     # o[0] = [T, Hkv * G * head_dim] (head h = kv * G + g); slot 1 is left unwritten.
     transposed_out_tok: bool = False
+    # no_max transposed tiles: roll the unmasked full tile and tile_tri across KV
+    # heads with pl.loop to halve IMEM bundle size; exact.
+    transposed_kv_loop: bool = False
+    # no_max unmasked global transposed tiles: dual-MXU interleaved QK/PV streaming
+    # (transposed_streams.py) with split-FP8 Q^T (hi + lo) and BF16 PV.
+    transposed_streams_fused: bool = False
+    # With transposed_streams_fused: offload every N-th piece's exp2 from EUP to
+    # VALU using a 1-ULP BF16 cubic (0 disables VALU offload).
+    transposed_valu_exp2_every: int = 0
+    # With transposed_streams_fused: keys per interleaved MXU piece (32 or 64).
+    transposed_stream_piece: int = 32
     # SEQ_ALONG_LANE: fetch, stitch and write back new KV only in blocks holding new
     # tokens (multi-row q blocks read wholly from the cache skip it).
     guard_new_kv: bool = False
@@ -203,6 +218,14 @@ class ServingConfigs:
             object.__setattr__(self, "cache_only", True)
         if (self.skip_pad_q or self.transposed_tri) and not self.no_max:
             raise ValueError("skip_pad_q and transposed_tri need no_max.")
+        if self.transposed_kv_loop and not self.no_max:
+            raise ValueError("transposed_kv_loop needs no_max.")
+        if self.transposed_streams_fused and not (self.no_max and self.transposed):
+            raise ValueError("transposed_streams_fused needs transposed and no_max.")
+        if self.transposed_valu_exp2_every < 0:
+            raise ValueError(f"Expected {self.transposed_valu_exp2_every=} >= 0.")
+        if self.transposed_stream_piece not in (32, 64):
+            raise ValueError(f"Expected {self.transposed_stream_piece=} in (32, 64).")
         if (
             self.kv_cache_row0 is not None
             or self.dynamic_kv_cache_row0
@@ -816,6 +839,28 @@ class RpaConfigs:
                 raise ValueError(f"Expected int32 {kv_cache_row0.shape=} to be (1,).")
         elif kv_cache_row0 is not None:
             raise ValueError("kv_cache_row0 requires dynamic_kv_cache_row0=True.")
+
+        if self.serve.transposed_streams_fused:
+            if not self.use_transposed:
+                raise ValueError(
+                    "transposed_streams_fused requires use_transposed=True."
+                )
+            if self.bkv_sz < 512 or self.bkv_sz % 512 != 0:
+                raise ValueError(
+                    "transposed_streams_fused requires bkv_sz >= 512 and a multiple"
+                    f" of 512, got {self.bkv_sz=}."
+                )
+            lanes = self.bq_c_sz * self.aligned_num_q_heads_per_kv_head
+            if lanes != 256:
+                raise ValueError(
+                    "transposed_streams_fused requires 256 query lanes per compute"
+                    f" block (bq_c_sz * aligned_num_q_heads_per_kv_head), got {lanes=}."
+                )
+            if 2 * self.aligned_kv_head_dim > 256:
+                raise ValueError(
+                    "transposed_streams_fused requires 2 * aligned_kv_head_dim <= 256,"
+                    f" got {2 * self.aligned_kv_head_dim=}."
+                )
 
         if self.serve.attention_scope == AttentionScope.STRIPED:
             if self.serve.decode_query_size != 1:

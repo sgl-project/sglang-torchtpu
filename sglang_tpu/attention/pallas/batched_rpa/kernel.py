@@ -976,6 +976,13 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
             name += "-tri"
         if cfgs.serve.transposed_out_tok:
             name += "-otok"
+        if cfgs.serve.transposed_kv_loop:
+            name += "-kvl"
+        if cfgs.serve.transposed_streams_fused:
+            name += (
+                f"-sf{cfgs.serve.transposed_stream_piece}"
+                f"v{cfgs.serve.transposed_valu_exp2_every}"
+            )
     elif cfgs.serve.no_max:
         name += "-nm"
     if cfgs.serve.guard_new_kv:

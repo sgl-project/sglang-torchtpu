@@ -61,11 +61,13 @@ from sglang_tpu.megakernels.muse_megakernel.prefill.pp.kernels import (
 )
 from sglang_tpu.megakernels.muse_megakernel.prefill.pp.rpa import (
     DEFAULT_GLOBAL_BKV,
+    DEFAULT_STREAM_PIECE,
     GLOBAL_BQ,
     SWA_BLOCKS,
     global_blocks,
     rpa_group,
     rpa_schedule,
+    streams_fused_options,
 )
 
 # qkvg kernel (recipe QKVG_VARIANTS 46): 512-row sub-blocks, 1024-column tiles; sub-block 1's
@@ -134,6 +136,9 @@ def build_stage(
         xq = None
         captured: dict[int, jax.Array] = {}
         glob_blocks = global_blocks()
+        glob_streams_fused, glob_valu_exp2_every, glob_stream_piece = (
+            streams_fused_options()
+        )
         # Hoist RPA schedule generation out of the layer and KV-group loops: every
         # global layer shares one schedule and every SWA layer shares one (2 calls
         # per step instead of n_layers * N_KV_GROUPS = 64).
@@ -157,6 +162,9 @@ def build_stage(
                 blocks=glob_blocks,
                 skip_zero_roll_stitch=True,
                 out_head_norm_eps=RMS_EPS,
+                streams_fused=glob_streams_fused,
+                valu_exp2_every=glob_valu_exp2_every,
+                stream_piece=glob_stream_piece,
             )
             if first_global is not None
             else None
@@ -227,6 +235,11 @@ def build_stage(
                         # has none)
                         out_head_norm_eps=RMS_EPS,
                         sched=sched,
+                        streams_fused=False if swa else glob_streams_fused,
+                        valu_exp2_every=0 if swa else glob_valu_exp2_every,
+                        stream_piece=(
+                            DEFAULT_STREAM_PIECE if swa else glob_stream_piece
+                        ),
                     )
                     os_.append(og)
             with jax.named_scope("pp_ogate"):

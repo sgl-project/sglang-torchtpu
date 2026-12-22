@@ -31,6 +31,9 @@ GLOBAL_BQ = 1024
 DEFAULT_GLOBAL_BKV = 2048
 VALID_GLOBAL_BKV = (1024, 1536, 2048, 4096)
 SWA_BLOCKS = (512, 1024)
+DEFAULT_VALU_EXP2_EVERY = 3
+DEFAULT_STREAM_PIECE = 32
+VALID_STREAM_PIECES = (32, 64)
 
 
 def global_blocks() -> tuple[int, int]:
@@ -43,6 +46,36 @@ def global_blocks() -> tuple[int, int]:
             f"SGLANG_TPU_PP_RPA_GLOBAL_BKV={bkv} must be one of {VALID_GLOBAL_BKV}."
         )
     return (GLOBAL_BQ, int(bkv))
+
+
+def streams_fused_options() -> tuple[bool, int, int]:
+    """Return ``(enabled, valu_exp2_every, stream_piece)`` for global PP RPA tiles.
+
+    Controlled by ``SGLANG_TPU_PP_RPA_STREAMS_FUSED`` (default False),
+    ``SGLANG_TPU_PP_RPA_VALU_EXP2_EVERY`` (default 3), and
+    ``SGLANG_TPU_PP_RPA_STREAM_PIECE`` (default 32).
+    """
+    enabled = bool(tpu_envs.SGLANG_TPU_PP_RPA_STREAMS_FUSED.get())
+    if not enabled:
+        return (False, 0, DEFAULT_STREAM_PIECE)
+    valu_every = tpu_envs.SGLANG_TPU_PP_RPA_VALU_EXP2_EVERY.get()
+    if valu_every is None:
+        valu_every = DEFAULT_VALU_EXP2_EVERY
+    valu_every = int(valu_every)
+    if valu_every < 0:
+        raise ValueError(
+            f"SGLANG_TPU_PP_RPA_VALU_EXP2_EVERY={valu_every} must be >= 0."
+        )
+    piece = tpu_envs.SGLANG_TPU_PP_RPA_STREAM_PIECE.get()
+    if piece is None:
+        piece = DEFAULT_STREAM_PIECE
+    piece = int(piece)
+    if piece not in VALID_STREAM_PIECES:
+        raise ValueError(
+            f"SGLANG_TPU_PP_RPA_STREAM_PIECE={piece} must be one of"
+            f" {VALID_STREAM_PIECES}."
+        )
+    return (True, valu_every, piece)
 
 
 def pp_rpa_configs(
@@ -62,6 +95,9 @@ def pp_rpa_configs(
     blocks: tuple[int, int],
     skip_zero_roll_stitch: bool = True,
     out_head_norm_eps: float | None = None,
+    streams_fused: bool = False,
+    valu_exp2_every: int = 0,
+    stream_piece: int = DEFAULT_STREAM_PIECE,
 ) -> configs.RpaConfigs:
     """Build the MIXED-pass ``RpaConfigs`` for one Muse PP prefill KV head group.
 
@@ -81,6 +117,11 @@ def pp_rpa_configs(
         blocks: Static ``(bq_sz, bkv_sz)`` tile dimensions in tokens.
         skip_zero_roll_stitch: Skip zero-roll new-KV stitch on page-aligned blocks.
         out_head_norm_eps: Optional weightless per-head output RMSNorm epsilon.
+        streams_fused: Enable dual-MXU fused streaming + rolled KV-head loop on
+            global unmasked tiles (ignored when ``sliding_window`` is set).
+        valu_exp2_every: VALU BF16 exp2 offload cadence when ``streams_fused`` is True.
+        stream_piece: Keys per interleaved MXU piece (32 or 64) when ``streams_fused``
+            is True.
 
     Returns:
         Configured ``RpaConfigs`` with ``dynamic_kv_cache_row0=True`` so all KV head
@@ -101,6 +142,7 @@ def pp_rpa_configs(
         vmem_limit_bytes=vmem_limit_bytes,
         blocks=blocks,
     )
+    use_streams = streams_fused and sliding_window is None
     return dataclasses.replace(
         cfgs,
         serve=dataclasses.replace(
@@ -108,6 +150,12 @@ def pp_rpa_configs(
             dynamic_kv_cache_row0=True,
             skip_zero_roll_stitch=skip_zero_roll_stitch,
             out_head_norm_eps=out_head_norm_eps,
+            transposed_kv_loop=use_streams,
+            transposed_streams_fused=use_streams,
+            transposed_valu_exp2_every=valu_exp2_every if use_streams else 0,
+            transposed_stream_piece=(
+                stream_piece if use_streams else DEFAULT_STREAM_PIECE
+            ),
         ),
     )
 
@@ -128,6 +176,9 @@ def pp_rpa_configs(
         "blocks",
         "skip_zero_roll_stitch",
         "out_head_norm_eps",
+        "streams_fused",
+        "valu_exp2_every",
+        "stream_piece",
     ),
 )
 def rpa_schedule(
@@ -148,6 +199,9 @@ def rpa_schedule(
     blocks: tuple[int, int],
     skip_zero_roll_stitch: bool = True,
     out_head_norm_eps: float | None = None,
+    streams_fused: bool = False,
+    valu_exp2_every: int = 0,
+    stream_piece: int = DEFAULT_STREAM_PIECE,
 ) -> schedule.RpaSchedule:
     """Build the hoisted RPA schedule shared across all layers and KV groups of one type.
 
@@ -170,6 +224,9 @@ def rpa_schedule(
         blocks=blocks,
         skip_zero_roll_stitch=skip_zero_roll_stitch,
         out_head_norm_eps=out_head_norm_eps,
+        streams_fused=streams_fused,
+        valu_exp2_every=valu_exp2_every,
+        stream_piece=stream_piece,
     )
     distribution = sprpa.extend_distribution(distribution)
     return schedule.generate_rpa_metadata(
@@ -192,6 +249,9 @@ def rpa_schedule(
         "blocks",
         "skip_zero_roll_stitch",
         "out_head_norm_eps",
+        "streams_fused",
+        "valu_exp2_every",
+        "stream_piece",
     ),
 )
 def _rpa_group(
@@ -211,6 +271,9 @@ def _rpa_group(
     blocks: tuple[int, int],
     skip_zero_roll_stitch: bool,
     out_head_norm_eps: float | None = None,
+    streams_fused: bool = False,
+    valu_exp2_every: int = 0,
+    stream_piece: int = DEFAULT_STREAM_PIECE,
 ) -> tuple[jax.Array, jax.Array]:
     hkv, t = q.shape[0], q.shape[1]
     head_dim = kv_cache.shape[2] * kv_cache.shape[3]
@@ -234,6 +297,9 @@ def _rpa_group(
         blocks=blocks,
         skip_zero_roll_stitch=skip_zero_roll_stitch,
         out_head_norm_eps=out_head_norm_eps,
+        streams_fused=streams_fused,
+        valu_exp2_every=valu_exp2_every,
+        stream_piece=stream_piece,
     )
     distribution = sprpa.extend_distribution(distribution)
     kv = jax.ShapeDtypeStruct((t, hkv, head_dim), kv_cache.dtype)
@@ -293,6 +359,9 @@ def rpa_group(
     skip_zero_roll_stitch: bool,
     out_head_norm_eps: float | None = None,
     sched: schedule.RpaSchedule | None = None,
+    streams_fused: bool = False,
+    valu_exp2_every: int = 0,
+    stream_piece: int = DEFAULT_STREAM_PIECE,
 ) -> tuple[jax.Array, jax.Array]:
     """Causal prefill attention of the KV heads in kv cache rows [head0, head0 + 2 * Hkv).
 
@@ -307,6 +376,9 @@ def rpa_group(
       skip_zero_roll_stitch: skip the new-KV stitch of blocks whose roll is 0 (exact).
       out_head_norm_eps: when set, each head's output is RMS-normalized (weightless, this eps).
       sched: optional hoisted ``RpaSchedule`` from ``rpa_schedule``; generated inline if None.
+      streams_fused: enable dual-MXU fused streaming + rolled KV-head loop on global tiles.
+      valu_exp2_every: VALU BF16 exp2 offload cadence when ``streams_fused`` is True.
+      stream_piece: keys per interleaved MXU piece (32 or 64) when ``streams_fused`` is True.
 
     Returns:
       (o in q's layout, o[0] token major; the updated whole pool).
@@ -328,4 +400,7 @@ def rpa_group(
         blocks=blocks,
         skip_zero_roll_stitch=skip_zero_roll_stitch,
         out_head_norm_eps=out_head_norm_eps,
+        streams_fused=streams_fused,
+        valu_exp2_every=valu_exp2_every,
+        stream_piece=stream_piece,
     )
