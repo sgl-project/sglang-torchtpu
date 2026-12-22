@@ -2260,31 +2260,35 @@ class TestSpecFeatureIntakeGate(CustomTestCase):
                 self.assertIsNone(req.to_finish)
                 self.assertEqual(created, [])
 
-    def test_shipped_workers_agree_on_every_capability(self):
-        """The PP stage worker answers as the last stage's TpuSpecWorker, so
-        every PP rank admits or refuses the same requests."""
-        from sglang_tpu.experimental.speculative.base_spec_worker import (
-            TpuSpecWorker,
-        )
-        from sglang_tpu.experimental.speculative.block_spec_worker import (
-            TpuBlockSpecWorker,
-        )
-        from sglang_tpu.experimental.speculative.pipeline_stage_worker import (
-            TpuPipelineStageWorker,
-        )
+    def test_pp_stages_answer_as_their_last_stage(self):
+        """Each PP rank's scheduler gates a request on its own worker class, so the
+        worker a stage before the last runs must admit or refuse every request as
+        the last stage's worker does; otherwise the ranks' batches diverge."""
+        from sglang_tpu.experimental.speculative import worker_selection
 
-        for feature, (sampling, req_kwargs, _) in _SPEC_FEATURES.items():
-            with self.subTest(feature=feature):
-                answers = {
-                    cls.__name__: self._enqueue(cls, sampling, req_kwargs)[0].to_finish
-                    is None
-                    for cls in (
-                        TpuSpecWorker,
-                        TpuBlockSpecWorker,
-                        TpuPipelineStageWorker,
-                    )
-                }
-                self.assertEqual(len(set(answers.values())), 1, answers)
+        def selected(algorithm, *, last):
+            stage = SimpleNamespace(pp_group=SimpleNamespace(is_last_rank=last))
+            with (
+                patch.object(
+                    worker_selection, "model_parallel_is_initialized", return_value=True
+                ),
+                patch.object(worker_selection, "get_parallel", return_value=stage),
+            ):
+                return worker_selection.select_spec_worker_cls(algorithm)
+
+        with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
+            for algorithm in ("DFLASH", "DSPARK", "EAGLE3", "NEXTN"):
+                last = selected(algorithm, last=True)
+                stage = selected(algorithm, last=False)
+                self.assertNotEqual(stage, last)
+                for feature, (sampling, req_kwargs, _) in _SPEC_FEATURES.items():
+                    with self.subTest(algorithm=algorithm, feature=feature):
+                        admitted = [
+                            self._enqueue(cls, sampling, req_kwargs)[0].to_finish
+                            is None
+                            for cls in (last, stage)
+                        ]
+                        self.assertEqual(admitted[0], admitted[1])
 
 
 class TestPinFields(CustomTestCase):
