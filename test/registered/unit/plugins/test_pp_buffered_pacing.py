@@ -331,7 +331,7 @@ def test_cpu_placeholder_skip_output_result_avoids_device_tensor():
     scheduler = _make_scheduler()
     scheduler.device = "tpu"
     scheduler._pp_result_done_event = Mock(return_value=done_event)
-    batch = SimpleNamespace(reqs=[object(), object(), object()])
+    batch = SimpleNamespace(reqs=[object(), object(), object()], spec_info=object())
     mb_metadata = SimpleNamespace(
         can_run_cuda_graph=False,
         fpm_timing=None,
@@ -347,6 +347,8 @@ def test_cpu_placeholder_skip_output_result_avoids_device_tensor():
     assert handle is None
     assert d2h_event is done_event
     assert result.skipped_output_comm is True
+    assert batch.spec_info is None
+    assert result.next_draft_input is None
     assert result.next_token_ids.device.type == "cpu"
     assert result.next_token_ids.shape == (3,)
     assert result.next_token_ids.dtype == torch.int64

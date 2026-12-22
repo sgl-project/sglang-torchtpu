@@ -294,6 +294,14 @@ def cpu_placeholder_skip_output_result(original, scheduler, batch, mb_metadata):
 
     from sglang.srt.managers.utils import GenerationBatchResult
 
+    # Middle chunked prefill batches skip output relay, so next_draft_input is
+    # None; clear any spec_info populated during the last stage's forward so
+    # process_batch_result_disagg_prefill's `batch.spec_info is
+    # result.next_draft_input` invariant holds and EAGLE does not force a D2H
+    # copy of unused hidden states.
+    if getattr(batch, "spec_info", None) is not None:
+        batch.spec_info = None
+
     placeholder = torch.zeros(len(batch.reqs), dtype=torch.int64, device="cpu")
     batch_result = GenerationBatchResult(
         logits_output=None,
