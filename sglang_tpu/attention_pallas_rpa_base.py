@@ -886,7 +886,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         # request and run on the decode schedule; non-speculative servers keep
         # single-token decode.
         self.decode_query_size = _resolve_decode_query_size(
-            supports_decode_query_size=self.kernel_spec.supports_decode_query_size,
+            supports_decode_query_size=self._supports_decode_query_size,
             spec_enabled=not model_runner.spec_algorithm.is_none(),
         )
         if self.decode_query_size > 1:
@@ -923,6 +923,11 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         position — return their own op instead of an ``RpaKernelSpec``-built one.
         """
         return _build_pallas_kernel_op(self.kernel_spec)
+
+    @property
+    def _supports_decode_query_size(self) -> bool:
+        """Whether this backend routes fixed-width verify/extend onto DECODE."""
+        return self.kernel_spec.supports_decode_query_size
 
     # ------------------------------------------------------------------ #
     # Metadata
