@@ -44,7 +44,7 @@ class TestTpuModeBGuard(CustomTestCase):
                 "tpu_oot",
                 f"TPU CI must run with SGLANG_PLATFORM=tpu_oot, got {selected!r}",
             )
-        if in_ci or selected == "tpu_oot":
+        if in_ci or selected in (None, "", "tpu_oot"):
             load_plugins()
             self.assertTrue(current_platform.is_out_of_tree())
             self.assertTrue(current_platform.is_tpu())
