@@ -43,7 +43,7 @@ SWA_FULL_TOKENS_RATIO = float(os.environ.get("SWA_FULL_TOKENS_RATIO", "0.0625"))
 # Use hicache_ratio on PP8 prefill by default so every stage (5 vs 6 SWA layers
 # and stage 7's DRAFT_SWA) gets the exact same host token capacity. Optional
 # PREFILL_HICACHE_GB overrides it explicitly (e.g. for small-cache offload tests).
-PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "5.2"))
+PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "4.8"))
 _PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
 DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "96"))
