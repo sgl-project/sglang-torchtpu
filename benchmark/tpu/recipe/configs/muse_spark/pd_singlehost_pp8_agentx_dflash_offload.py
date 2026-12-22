@@ -114,6 +114,15 @@ _COMMON_ENVS = {
     "SGLANG_SPEC_TP_SYNC": "rng",
     **(
         {
+            "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM": os.environ[
+                "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM"
+            ]
+        }
+        if os.environ.get("SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM")
+        else {}
+    ),
+    **(
+        {
             "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": os.environ[
                 "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT"
             ]

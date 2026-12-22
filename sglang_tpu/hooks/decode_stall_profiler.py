@@ -167,6 +167,59 @@ def make_stall_timer(
     return _timed
 
 
+def make_copy_done_stall_timer(
+    threshold_ms: float,
+    *,
+    clock: Callable[[], float] = time.perf_counter,
+) -> Callable[..., Any]:
+    """Build an AROUND timer for ``TpuAsyncCopyEvent.synchronize`` that splits
+    host copy-worker submission wait (``sub_ms``) from TPU event wait (``ev_ms``).
+    """
+    threshold_s = float(threshold_ms) / 1000.0
+
+    def _timed_copy_done(
+        original_fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        copy_event = args[0] if len(args) == 1 and not kwargs else None
+        submitted = getattr(copy_event, "submitted", None)
+        device_event = getattr(copy_event, "event", None)
+        if submitted is None or device_event is None:
+            t0 = clock()
+            try:
+                return original_fn(*args, **kwargs)
+            finally:
+                dt = clock() - t0
+                if dt >= threshold_s:
+                    logger.warning(
+                        "[decode-stall] phase=copy_done_sync elapsed_ms=%.1f thread=%s",
+                        dt * 1000.0,
+                        threading.current_thread().name,
+                    )
+        t0 = clock()
+        t1 = t0
+        try:
+            submitted.result()
+            t1 = clock()
+            return device_event.synchronize()
+        finally:
+            t2 = clock()
+            if t1 == t0:
+                t1 = t2
+            dt = t2 - t0
+            if dt >= threshold_s:
+                logger.warning(
+                    "[decode-stall] phase=copy_done_sync elapsed_ms=%.1f "
+                    "sub_ms=%.1f ev_ms=%.1f thread=%s",
+                    dt * 1000.0,
+                    (t1 - t0) * 1000.0,
+                    (t2 - t1) * 1000.0,
+                    threading.current_thread().name,
+                )
+
+    _timed_copy_done.__name__ = "stall_timer_copy_done_sync"
+    return _timed_copy_done
+
+
 def hook_specs(
     threshold_ms: int | None = None,
 ) -> list[tuple[str, Any, HookType]]:
@@ -179,6 +232,14 @@ def hook_specs(
     if ms <= 0:
         return []
     return [
-        (target, make_stall_timer(phase, ms), HookType.AROUND)
+        (
+            target,
+            (
+                make_copy_done_stall_timer(ms)
+                if phase == "copy_done_sync"
+                else make_stall_timer(phase, ms)
+            ),
+            HookType.AROUND,
+        )
         for phase, target in STALL_TARGETS
     ]

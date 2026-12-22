@@ -23,6 +23,7 @@ if str(_REPO_ROOT) not in sys.path:
 from sglang_tpu.hooks.decode_stall_profiler import (  # noqa: E402
     STALL_TARGETS,
     hook_specs,
+    make_copy_done_stall_timer,
     make_stall_timer,
 )
 
@@ -90,6 +91,57 @@ class TestDecodeStallProfiler(CustomTestCase):
             with self.assertRaisesRegex(RuntimeError, "boom"):
                 timer(_boom)
         self.assertIn("elapsed_ms=500.0", cm.output[0])
+
+    def test_copy_done_stall_timer_splits_submitted_and_event_waits(self):
+        class _FakeFuture:
+            def __init__(self, fail: bool = False):
+                self.fail = fail
+                self.calls = 0
+
+            def result(self):
+                self.calls += 1
+                if self.fail:
+                    raise RuntimeError("copy-worker failed")
+
+        class _FakeEvent:
+            def __init__(self):
+                self.calls = 0
+
+            def synchronize(self):
+                self.calls += 1
+
+        class _FakeCopyEvent:
+            def __init__(self, fail: bool = False):
+                self.submitted = _FakeFuture(fail=fail)
+                self.event = _FakeEvent()
+
+        times = iter([10.000, 10.120, 10.400, 20.000, 20.250])
+        timer = make_copy_done_stall_timer(200, clock=lambda: next(times))
+
+        ev = _FakeCopyEvent()
+        with self.assertLogs(
+            "sglang_tpu.hooks.decode_stall_profiler", level="WARNING"
+        ) as cm:
+            timer(lambda _self: None, ev)
+        self.assertEqual(ev.submitted.calls, 1)
+        self.assertEqual(ev.event.calls, 1)
+        self.assertIn(
+            "[decode-stall] phase=copy_done_sync elapsed_ms=400.0 "
+            "sub_ms=120.0 ev_ms=280.0",
+            cm.output[0],
+        )
+
+        bad_ev = _FakeCopyEvent(fail=True)
+        with self.assertLogs(
+            "sglang_tpu.hooks.decode_stall_profiler", level="WARNING"
+        ) as cm:
+            with self.assertRaisesRegex(RuntimeError, "copy-worker failed"):
+                timer(lambda _self: None, bad_ev)
+        self.assertEqual(bad_ev.event.calls, 0)
+        self.assertIn(
+            "elapsed_ms=250.0 sub_ms=250.0 ev_ms=0.0",
+            cm.output[0],
+        )
 
     def test_all_targets_exist_in_source_ast(self):
         """Verify every configured hook target names an actual class and method."""
