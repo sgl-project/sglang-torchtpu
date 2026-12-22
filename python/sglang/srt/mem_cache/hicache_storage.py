@@ -433,6 +433,16 @@ class HiCacheStorage(ABC):
     """
 
     supports_rank_sharded_dcp = False
+    backup_on_host_eviction = False
+
+    def backup_host_eviction(self, transfers: List[PoolTransfer]) -> None:
+        """Complete/refresh remote cache copies before the caller frees slots.
+
+        An opted-in backend must bound the wait and raise on an incomplete
+        write. It must not depend on scheduler-polled storage acknowledgments.
+        The caller retains all slots after an error, including a timeout.
+        """
+        raise NotImplementedError("Storage does not support host eviction backup")
 
     # todo, the page size of storage backend does not have to be the same as the same as host memory pool
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
@@ -687,8 +697,12 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         failure_prob: float,
     ):
         self._backend = backend
+        self.backup_on_host_eviction = backend.backup_on_host_eviction
         self._random_delay_limit = random_delay_limit
         self._failure_prob = failure_prob
+
+    def backup_host_eviction(self, transfers: List[PoolTransfer]) -> None:
+        self._backend.backup_host_eviction(transfers)
 
     def _thread_local_random(self) -> random.Random:
         # We cannot use random.uniform() or random.random() directly, because

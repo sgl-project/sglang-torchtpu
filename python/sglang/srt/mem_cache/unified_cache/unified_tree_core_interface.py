@@ -659,6 +659,10 @@ class UnifiedTreeCoreInterface(ABC):
         """Mark the host tier (HiCache) as wired."""
         ...
 
+    def enable_host_eviction_backup(self) -> None:
+        """Opt into capturing storage transfers before detaching host victims."""
+        raise NotImplementedError("This TreeCore cannot back up host evictions")
+
     @abstractmethod
     def set_host_memory_buffer_only(self) -> None:
         """Mark the host tier as buffer-only: one node staged per backup intent."""

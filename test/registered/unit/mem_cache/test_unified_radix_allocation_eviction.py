@@ -3,6 +3,8 @@
 import unittest
 from unittest.mock import MagicMock
 
+import torch
+
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.common import evict_from_tree_cache
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
@@ -16,6 +18,44 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class TestUnifiedRadixAllocationEviction(CustomTestCase):
+    def test_storage_failure_retains_the_host_victim(self):
+        from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+        from sglang.srt.mem_cache.unified_cache.cache_action import BackupHostToStorage
+        from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
+            DriveHostEvictionResult,
+        )
+
+        cache = object.__new__(UnifiedRadixCache)
+        cache.tree_core = MagicMock()
+        cache._failed_host_eviction = None
+        cache._host_eviction_stats = dict(
+            host_calls=0, failures=0, seconds=0, max_seconds=0, nonempty_calls=0
+        )
+        cache._host_eviction_rank = 0
+        cache._host_eviction_last_log = 0.0
+        cache.enable_storage = True
+        cache.cache_controller = MagicMock()
+        cache._host_eviction_storage = cache.cache_controller.storage_backend
+        cache._host_eviction_storage.backup_host_eviction.side_effect = TimeoutError(
+            "write timed out"
+        )
+        cache._all_reduce = MagicMock()
+        cache._free_values = MagicMock()
+        rows = torch.arange(4)
+        transfer = PoolTransfer(name=PoolName.KV, host_indices=rows, keys=["prefix"])
+        result = DriveHostEvictionResult()
+        result.cache_actions.append(BackupHostToStorage(transfers=[transfer]))
+        result.host_frees[ComponentType.FULL].append(rows)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "backup failed on a rank"):
+                cache._apply_eviction_result(result)
+            self.assertIs(cache._failed_host_eviction, result)
+            self.assertIs(result.host_frees[ComponentType.FULL][0], rows)
+            cache._free_values.assert_not_called()
+        finally:
+            result.host_frees.clear()
+            result.cache_actions.clear()
+
     @staticmethod
     def _build_cache(*, collateral_capacity_gain: int):
         cache = object.__new__(UnifiedRadixCache)
