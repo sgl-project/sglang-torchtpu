@@ -6,7 +6,7 @@
 import math
 from dataclasses import astuple, dataclass
 
-from jax.experimental.pallas import tpu as pltpu
+from sglang_tpu.pallas_export import get_tpu_info_or_none
 
 
 @dataclass(frozen=True)
@@ -29,13 +29,20 @@ class PagedMQAConfig:
 
 # TPU v7, H32/D128, transposed packed FP8 pages.
 PACKED_FP8_MQA_CONFIG = PagedMQAConfig(6, 65536, 10, 4)
+# Prefill query tile: 8 queries x 32 heads fill all 256 MXU rows (vs 192 at 6).
+PACKED_FP8_PREFILL_QUERY_TILE = 8
 # Bound short-output padding to one tile; 4K is the smallest measured choice.
 PACKED_FP8_DENSE_MIN_KEY_TILE = 4096
+
+_DEFAULT_MXU_COLUMNS = 256
+_DEFAULT_SUBLANES = 8
 
 
 def paged_mqa_key_tile(width: int, page_size: int, cap: int) -> int:
     """Balance tiles at the device MXU-column granularity."""
-    alignment = math.lcm(page_size, pltpu.get_tpu_info().mxu_column_size)
+    info = get_tpu_info_or_none()
+    mxu_cols = info.mxu_column_size if info is not None else _DEFAULT_MXU_COLUMNS
+    alignment = math.lcm(page_size, mxu_cols)
     cap = max(alignment, cap // alignment * alignment)
     tiles = max(1, (width + cap - 1) // cap)
     tile = (width + tiles * alignment - 1) // (tiles * alignment) * alignment
@@ -44,5 +51,7 @@ def paged_mqa_key_tile(width: int, page_size: int, cap: int) -> int:
 
 def paged_mqa_query_tile(query_size: int, heads: int) -> int:
     """Bound queries by the MXU footprint and head-reduction sublanes."""
-    info = pltpu.get_tpu_info()
+    info = get_tpu_info_or_none()
+    if info is None:
+        return min(query_size, _DEFAULT_SUBLANES, max(1, _DEFAULT_MXU_COLUMNS // heads))
     return min(query_size, info.num_sublanes, max(1, info.mxu_column_size // heads))

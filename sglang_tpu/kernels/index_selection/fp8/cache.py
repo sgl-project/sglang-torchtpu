@@ -13,6 +13,11 @@ from sglang_tpu.kernels.index_selection.fp8.pages import (
     WORD_BYTES,
     cache_layout,
 )
+from sglang_tpu.kernels.index_selection.fp8.prepare import (
+    prepare_sorted_fp8,
+    supports_sorted_fp8,
+)
+from sglang_tpu.pallas_export import get_tpu_info_or_none
 
 # Stage up to 128 touched pages, stopping at the sorted invalid-record tail.
 PACKED_FP8_WRITE_BATCH = 128
@@ -32,6 +37,51 @@ def quantize_index_rows(values: jax.Array) -> tuple[jax.Array, jax.Array, jax.Ar
     return quantized, scales, scale_bytes
 
 
+def _write_index_keys_sorted_fp8(
+    cache: jax.Array,
+    records: jax.Array,
+    keys: jax.Array,
+    *,
+    page_stride: int | None = None,
+) -> jax.Array:
+    """Fused quantize + pack + reorder path for admitted decode counts."""
+    count = records.size
+    num_pages, _, page_size, _, _ = cache_layout(
+        cache.shape,
+        cache.dtype,
+        page_stride=page_stride,
+        head_dim=keys.shape[1],
+    )
+    batch = min(count, PACKED_FP8_WRITE_BATCH)
+    steps = pl.cdiv(count, batch)
+    raw_pages = (records // page_size).astype(jnp.int32)
+    raw_columns = (records % page_size).astype(jnp.int32)
+    valid = (raw_pages >= 0) & (raw_pages < num_pages)
+    pages, columns, order = jax.lax.sort(
+        (
+            jnp.where(valid, raw_pages, num_pages),
+            raw_columns,
+            jnp.arange(count, dtype=jnp.int32),
+        ),
+        num_keys=2,
+    )
+    page_ids, page_runs, run_starts = _extract_runs(
+        pages, columns, num_pages, steps, batch
+    )
+    _, scales, _ = quantize_index_rows(keys)
+    _, values = prepare_sorted_fp8(keys, raw_columns, order, scales)
+    return _write_sorted_packed_pages(
+        cache,
+        page_ids,
+        page_runs,
+        run_starts,
+        columns,
+        values,
+        count=count,
+        page_stride=page_stride,
+    )
+
+
 def write_index_keys(
     cache: jax.Array,
     records: jax.Array,
@@ -40,6 +90,12 @@ def write_index_keys(
     page_stride: int | None = None,
 ) -> jax.Array:
     """Quantize only new keys and update their slots; valid slots are unique."""
+    if not records.size:
+        return cache
+    if supports_sorted_fp8(cache, records, keys, page_stride=page_stride):
+        return _write_index_keys_sorted_fp8(
+            cache, records, keys, page_stride=page_stride
+        )
     head_dim = keys.shape[-1] if keys.ndim >= 2 else TOKENS_PER_ROW
     _, fields, page_size, _, _ = cache_layout(
         cache.shape, cache.dtype, page_stride=page_stride, head_dim=head_dim
@@ -57,6 +113,14 @@ def write_index_keys(
         ),
         axis=1,
     )
+    if get_tpu_info_or_none() is None:
+        return _write_packed_pages_cpu(
+            cache,
+            records // page_size,
+            records % page_size,
+            values,
+            page_stride=page_stride,
+        )
     return write_packed_pages(
         cache,
         records // page_size,
@@ -64,6 +128,45 @@ def write_index_keys(
         values,
         page_stride=page_stride,
     )
+
+
+def _write_packed_pages_cpu(
+    cache: jax.Array,
+    pages: jax.Array,
+    columns: jax.Array,
+    values: jax.Array,
+    *,
+    page_stride: int | None = None,
+) -> jax.Array:
+    """Reference scatter for untargeted CPU execution (tests without a TPU target)."""
+    if not values.shape[0]:
+        return cache
+    num_pages, fields, page_size, _, row_stride = cache_layout(
+        cache.shape,
+        cache.dtype,
+        page_stride=page_stride,
+        head_dim=(values.shape[1] - 1) * WORD_BYTES,
+    )
+    valid = (pages >= 0) & (pages < num_pages) & (columns >= 0) & (columns < page_size)
+    if cache.dtype == jnp.int32:
+        flat = cache.reshape(num_pages * row_stride, TOKENS_PER_ROW)
+        word_addrs = (
+            pages[:, None] * (row_stride * TOKENS_PER_ROW)
+            + jnp.arange(fields, dtype=jnp.int32)[None, :] * page_size
+            + columns[:, None]
+        )
+        row_idx = jnp.where(valid[:, None], word_addrs // TOKENS_PER_ROW, flat.shape[0])
+        col_idx = word_addrs % TOKENS_PER_ROW
+        updated = flat.at[row_idx, col_idx].set(values, mode="drop")
+        return updated.reshape(cache.shape)
+    val_u32 = values.astype(jnp.uint32)
+    val_bytes = jnp.stack(
+        [(val_u32 >> (8 * b)) & jnp.uint32(0xFF) for b in range(WORD_BYTES)],
+        axis=-1,
+    ).astype(jnp.uint8)
+    page_idx = jnp.where(valid, pages, num_pages)
+    col_idx = jnp.where(valid, columns, 0)
+    return cache.at[page_idx, :, :, col_idx].set(val_bytes, mode="drop")
 
 
 def _extract_runs(
@@ -131,6 +234,10 @@ def write_packed_pages(
     count = values.shape[0]
     if not count:
         return cache
+    if not interpret and get_tpu_info_or_none() is None:
+        return _write_packed_pages_cpu(
+            cache, pages, columns, values, page_stride=page_stride
+        )
     num_pages, _, _, _, _ = cache_layout(
         cache.shape,
         cache.dtype,
@@ -190,6 +297,20 @@ def _write_sorted_packed_pages(
     batch = min(count, PACKED_FP8_WRITE_BATCH)
     value_lanes = values.shape[1]
     stride = None if parts == 1 else parts
+    target_shape = (num_pages * row_stride, TOKENS_PER_ROW)
+
+    # Mosaic CPU interpret rejects BitcastTransform/ReshapeTransform on HBM DMAs;
+    # materialize the 2-D int32 view around the call only when interpret=True.
+    orig_shape, orig_dtype = cache.shape, cache.dtype
+    if interpret and (cache.dtype != jnp.int32 or cache.shape != target_shape):
+        if cache.dtype == jnp.uint8:
+            cache_in = jax.lax.bitcast_convert_type(
+                jnp.transpose(cache, (0, 1, 3, 2)), jnp.int32
+            ).reshape(target_shape)
+        else:
+            cache_in = cache.reshape(target_shape)
+    else:
+        cache_in = cache
 
     def kernel(
         page_id_ref,
@@ -203,7 +324,7 @@ def _write_sorted_packed_pages(
         sem,
     ):
         raw = output if output.dtype == jnp.int32 else output.bitcast(jnp.int32)
-        words = raw.reshape(num_pages * row_stride, TOKENS_PER_ROW)
+        words = raw if raw.shape == target_shape else raw.reshape(target_shape)
         pid = pl.program_id(0)
         lanes = jnp.arange(TOKENS_PER_ROW)
 
@@ -292,9 +413,9 @@ def _write_sorted_packed_pages(
         copies(write=True, wait=False)
         copies(write=True, wait=True)
 
-    return pl.pallas_call(
+    result = pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct(cache.shape, cache.dtype),
+        out_shape=jax.ShapeDtypeStruct(cache_in.shape, cache_in.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=4,
             grid=(pl.cdiv(count, batch),),
@@ -311,4 +432,13 @@ def _write_sorted_packed_pages(
         input_output_aliases={5: 0},
         interpret=pltpu.InterpretParams() if interpret else False,
         name="write_packed_fp8_pages",
-    )(page_ids, page_runs, run_starts, columns, values, cache)
+    )(page_ids, page_runs, run_starts, columns, values, cache_in)
+
+    if cache_in is not cache:
+        if orig_dtype == jnp.uint8:
+            pages_i32 = result.reshape(num_pages, fields, page_size)
+            return jnp.transpose(
+                jax.lax.bitcast_convert_type(pages_i32, jnp.uint8), (0, 1, 3, 2)
+            )
+        return result.reshape(orig_shape)
+    return result

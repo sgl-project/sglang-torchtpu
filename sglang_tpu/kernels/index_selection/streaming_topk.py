@@ -23,6 +23,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from sglang_tpu.kernels import scheduling_group
+from sglang_tpu.pallas_export import get_tpu_info_or_none
 
 
 @dataclass(frozen=True)
@@ -118,6 +119,56 @@ def _block_visit_order(num_blocks: int) -> tuple[int, int, int]:
     return tail, stride, offset
 
 
+def unordered_visit_order(
+    width: int,
+    k: int,
+    *,
+    generation: int,
+    block_size: int = 8192,
+    lanes: int = 16,
+) -> tuple[tuple[int, int], ...]:
+    """Score-column runs (start, size) in the order `streaming_topk` scans a row.
+
+    This is the tie rule of ``unordered=True``: of the scores equal to the k-th
+    largest, the first scanned win. Radix compaction keeps candidate order, a
+    later equal score is appended behind the retained ones, and once a boundary
+    tie is seen equal scores are no longer admitted. Mirrors the scan below:
+    block 0's bootstrap prefix ascending, then each block in `_block_visit_order`
+    with its chunks from last to first, every chunk ascending.
+    """
+    config = _streaming_topk_config(generation, width, k, lanes)
+    bootstrap_width = min(block_size, config.bootstrap_multiplier * k)
+    chunk_size = math.gcd(block_size, bootstrap_width)
+    chunks = block_size // chunk_size
+    num_blocks = pl.cdiv(width, block_size)
+    tail, stride, offset = _block_visit_order(num_blocks)
+
+    def block_at(position):
+        if position == 0 or num_blocks <= 2:
+            return min(position, num_blocks - 1)
+        return 1 + ((position - 1) * stride + offset) % tail
+
+    runs = [(0, bootstrap_width)]
+    if bootstrap_width < width:
+        for position in range(num_blocks):
+            first = bootstrap_width // chunk_size if position == 0 else 0
+            block = block_at(position) * block_size
+            runs += [
+                (block + chunk * chunk_size, chunk_size)
+                for chunk in reversed(range(first, chunks))
+            ]
+    clipped = [
+        (start, min(size, width - start)) for start, size in runs if start < width
+    ]
+    merged = [clipped[0]]
+    for start, size in clipped[1:]:
+        if merged[-1][0] + merged[-1][1] == start:
+            merged[-1] = (merged[-1][0], merged[-1][1] + size)
+        else:
+            merged.append((start, size))
+    return tuple(merged)
+
+
 def _buffer_sizes(k, width, block_size, threshold, mapping_width, info, sc):
     config = _streaming_topk_config(info.generation, width, k, sc.num_lanes)
     output_width = pl.cdiv(k, info.num_lanes) * info.num_lanes
@@ -150,7 +201,9 @@ def is_supported(
     """Check lane alignment and the minimum per-subcore scratch footprint."""
     if not 0 < k <= width:
         return False
-    info = pltpu.get_tpu_info()
+    info = get_tpu_info_or_none()
+    if info is None:
+        return False
     sc = info.sparse_core
     if sc is None or any(
         value <= 0 or value % sc.num_lanes

@@ -8,13 +8,13 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.ci.gate_matrix import sweep
 
 register_tpu_ci(
-    est_time=90,
+    est_time=180,
     suite="stage-a-test-tpu-unit",
     chips=1,
     labels=["singlehost", "deepseek-v4.1-flash", "accuracy", "compile"],
 )
 register_tpu_ci(
-    est_time=150,
+    est_time=240,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "deepseek-v4.1-flash", "accuracy", "compile"],
@@ -31,13 +31,20 @@ from sglang_tpu.kernels.index_selection.fp8.cache import (
     quantize_index_rows,
     write_index_keys,
 )
+from sglang_tpu.kernels.index_selection.fp8.fused_topk import candidate_byte_table
 from sglang_tpu.kernels.index_selection.fp8.pages import cache_shape
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.candidates import (
     gather_candidate_keys,
 )
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
     prepare_candidate_keys,
+    select_fp8_prepared_topk,
     select_from_prepared_candidates,
+)
+from sglang_tpu.models.deepseek_v41.kernels.index_candidates.sparse import (
+    candidate_windows,
+    fp8_gathered_mqa_logits,
+    fp8_gathered_mqa_topk,
 )
 
 
@@ -48,12 +55,18 @@ def _sorted_ids(ids):
     return np.where(ids == limit, -1, ids)
 
 
-def _candidate_fixture(counts, short, seed=371):
+def _candidate_fixture(counts, short, seed=371, width=4096, count=128, dup_pages=0):
+    """``dup_pages``: every K page a copy of one of that many pages, so tokens at
+    one in-page offset score equal (ties at the k-th score)."""
     rng = np.random.default_rng(seed)
-    width, page_size, block, count, padding = 4096, 128, 8, 128, 3
+    page_size, block, padding = 128, 8, 3
     groups = len(counts)
     num_pages = groups * width // page_size
-    keys = jnp.asarray(rng.normal(size=(num_pages * page_size, 128)), jnp.bfloat16)
+    keys = rng.normal(size=(num_pages * page_size, 128))
+    if dup_pages:
+        keys = keys.reshape(num_pages, page_size, 128)
+        keys = keys[rng.integers(0, dup_pages, num_pages)].reshape(-1, 128)
+    keys = jnp.asarray(keys, jnp.bfloat16)
     records = jnp.arange(keys.shape[0], dtype=jnp.int32)
     cache = jax.jit(lambda c: write_index_keys(c, records, keys))(
         jnp.zeros(cache_shape(num_pages, page_size, keys.shape[-1]), jnp.uint8)
@@ -201,6 +214,131 @@ def test_candidate_scoring_matches_dense_reference_real_tpu(counts, unordered):
     )
     assert selected.shape == (f["owners"].size, k)
     _assert_top_scores(selected, scores, allowed, k, ordered=not unordered)
+
+
+@pytest.mark.parametrize(
+    "counts",
+    sweep(
+        ((1,) * 8, (2,) * 4, (3,) * 4, (6,), (6,) * 2, (6,) * 4, (1, 3, 2, 6, 5)),
+        ((6,), (6,) * 2, (1, 3, 2, 6, 5)),
+    ),
+)
+@pytest.mark.parametrize("short", [False, True])
+def test_fused_topk_matches_the_sparsecore_select_real_tpu(counts, short):
+    """SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS: the TensorCore top-k fused into
+    the gathered scorer returns what the SparseCore top-k + compact sort returns,
+    and its scores match the unfused scorer bit for bit."""
+    assert jax.default_backend() == "tpu"
+    f = _candidate_fixture(counts, short=short)
+    k, block, width = 512, f["block"], f["width"]
+    pages, owners, lengths, candidates = map(
+        jnp.asarray, (f["pages"], f["owners"], f["lengths"], f["candidates"])
+    )
+    prepared = jax.jit(
+        lambda: prepare_candidate_keys(
+            f["cache"],
+            pages,
+            candidates,
+            owners,
+            block,
+            width,
+        )
+    )()
+    sparsecore = jax.jit(
+        lambda q, w: select_from_prepared_candidates(
+            q, w, lengths, prepared, k, block, True, width
+        )
+    )
+    fused = jax.jit(
+        lambda q, w: select_fp8_prepared_topk(q, w, lengths, prepared, k, block, width)
+    )
+    for scale in (1.0, 2.0):
+        weights = f["weights"] * scale
+        np.testing.assert_array_equal(
+            np.asarray(fused(f["q"], weights)),
+            _sorted_ids(np.asarray(sparsecore(f["q"], weights))),
+        )
+    if short:
+        return
+    keys, block_ids, offsets, valid, spans = prepared
+    windows = candidate_windows(block_ids, spans, jnp.where(valid, lengths, 0), block)
+    capacity = block_ids.shape[1] * block
+    _, debug = fp8_gathered_mqa_topk(
+        f["q"],
+        keys,
+        f["weights"],
+        windows,
+        candidate_byte_table(block_ids, block),
+        query_start_loc=offsets,
+        output_width=capacity,
+        k=k,
+        block=block,
+        debug_scores=True,
+    )
+    plain = fp8_gathered_mqa_logits(
+        f["q"],
+        keys,
+        f["weights"],
+        windows,
+        query_start_loc=offsets,
+        output_width=capacity,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(debug).view(np.uint32), np.asarray(plain).view(np.uint32)
+    )
+
+
+@pytest.mark.parametrize("dup_pages", [1, 3])
+@pytest.mark.parametrize("counts", [(6,), (6,) * 2, (1, 3, 2)])
+def test_fused_topk_breaks_ties_as_the_sparsecore_select_real_tpu(counts, dup_pages):
+    """With K pages repeated, rows tie at the k-th score across all 2048 x 8
+    candidate columns (the serving width, where the SparseCore top-k scans its
+    blocks out of column order); the fused top-k still returns the SparseCore
+    top-k + sort's IDs, taking ties in streaming_topk's scan order."""
+    assert jax.default_backend() == "tpu"
+    f = _candidate_fixture(
+        counts, short=False, width=1 << 15, count=2048, dup_pages=dup_pages
+    )
+    k, block, width = 512, f["block"], f["width"]
+    pages, owners, lengths, candidates = map(
+        jnp.asarray, (f["pages"], f["owners"], f["lengths"], f["candidates"])
+    )
+    prepared = jax.jit(
+        lambda: prepare_candidate_keys(
+            f["cache"],
+            pages,
+            candidates,
+            owners,
+            block,
+            width,
+        )
+    )()
+    sparsecore = jax.jit(
+        lambda q, w: select_from_prepared_candidates(
+            q, w, lengths, prepared, k, block, True, width
+        )
+    )
+    fused = jax.jit(
+        lambda q, w: select_fp8_prepared_topk(q, w, lengths, prepared, k, block, width)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(fused(f["q"], f["weights"])),
+        _sorted_ids(np.asarray(sparsecore(f["q"], f["weights"]))),
+    )
+    keys, block_ids, offsets, valid, spans = prepared
+    windows = candidate_windows(block_ids, spans, jnp.where(valid, lengths, 0), block)
+    scores = np.asarray(
+        fp8_gathered_mqa_logits(
+            f["q"],
+            keys,
+            f["weights"],
+            windows,
+            query_start_loc=offsets,
+            output_width=block_ids.shape[1] * block,
+        )
+    )
+    kth = -np.sort(-scores, axis=1)[:, k - 1 : k]
+    assert np.any(np.sum(scores == kth, axis=1) > 1), "fixture has no tie at the k-th"
 
 
 @pytest.mark.parametrize("page_size,head_dim", [(128, 128), (256, 128), (256, 64)])

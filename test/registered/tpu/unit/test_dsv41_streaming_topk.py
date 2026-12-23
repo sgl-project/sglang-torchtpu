@@ -1,7 +1,7 @@
 # Adapted from vllm-project/vllm-torchtpu (Apache-2.0).
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Full-row prefill streaming top-k: stable ties and finite padding contract."""
+"""Full-row prefill streaming top-k: stable ties, unordered tie order and finite padding contract."""
 
 import math
 import os
@@ -10,7 +10,7 @@ import sys
 from sglang.test.ci.ci_register import register_tpu_ci
 
 register_tpu_ci(
-    est_time=30,
+    est_time=60,
     suite="stage-a-test-tpu-unit",
     chips=1,
     labels=["singlehost", "deepseek-v4.1-flash", "accuracy", "compile"],
@@ -22,10 +22,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.kernels.index_selection.streaming_topk import (
     _block_visit_order,
     streaming_topk,
+    unordered_visit_order,
 )
 
 
@@ -178,6 +180,60 @@ def test_streaming_topk_large_k_publication():
         expected = np.full(k, -1, np.int32)
         expected[: order.size] = np.sort(eligible[order])
         np.testing.assert_array_equal(actual[row], expected)
+
+
+@pytest.mark.parametrize("width", [4096, 16384, 32768, 98816])
+@pytest.mark.parametrize("distribution", ["few_values", "back_loaded", "zero_ties"])
+def test_unordered_ties_follow_the_visit_order(width, distribution):
+    """unordered=True keeps, of the scores tied at the k-th, the first in
+    unordered_visit_order; the fused TensorCore top-k (IDX_FUSED_TOPK_MAX_ROWS)
+    relies on this to pick the same IDs."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore selection requires TPU")
+    rows, k, cand_block = 16, 512, 8
+    rng = np.random.default_rng(width)
+    scores = rng.integers(0, 40, (rows, width)).astype(np.float32) / 16
+    if distribution == "back_loaded":
+        scores[:, : min(8192, width // 2)] -= 1000.0
+    if distribution == "zero_ties":
+        scores[:] = 0.0
+        scores[:, rng.integers(0, width, 300)] = 1.0
+    scores[rng.random((rows, width)) < 0.2] = -np.inf
+    lengths = rng.integers(width // 2, width + 1, rows).astype(np.int32)
+    blocks = np.stack(
+        [
+            np.sort(rng.choice(1 << 20, width // cand_block, replace=False))
+            for _ in range(rows)
+        ]
+    ).astype(np.int32)
+    selected = streaming_topk(
+        jnp.asarray(scores),
+        valid_lengths=jnp.asarray(lengths).reshape(-1, 1),
+        logical_blocks=jnp.asarray(blocks),
+        k=k,
+        exclude_neg_inf=True,
+        unordered=True,
+    )
+    info = pltpu.get_tpu_info()
+    order = unordered_visit_order(
+        width,
+        k,
+        generation=info.generation,
+        lanes=info.sparse_core.num_lanes,
+    )
+    visit = np.concatenate([np.arange(s, s + n) for s, n in order])
+    position = np.empty(width, np.int64)
+    position[visit] = np.arange(width)
+    for row in range(rows):
+        cols = np.flatnonzero(
+            np.isfinite(scores[row]) & (np.arange(width) < lengths[row])
+        )
+        picked = cols[np.lexsort((position[cols], -scores[row, cols]))[:k]]
+        want = np.sort(
+            blocks[row, picked // cand_block] * cand_block + picked % cand_block
+        )
+        got = np.asarray(selected[row])
+        np.testing.assert_array_equal(np.sort(got[got >= 0]), want, err_msg=str(row))
 
 
 if __name__ == "__main__":

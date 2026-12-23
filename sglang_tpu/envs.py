@@ -539,6 +539,17 @@ class TpuEnvs:
     # SparseCore top-k: rows longer than one slice scan the narrowest long-row
     # bucket that holds the longest row, not the full padded width. Same selection.
     SGLANG_TPU_SCTOPK_LONG_ROWS = EnvBool(True)
+    # SparseCore top-k with the short-rows path: when every row longer than the
+    # widest single-subcore slice lies within this many consecutive rows, rank
+    # that window apart (partitioned, full width) and the rest unpartitioned at
+    # that slice, instead of every row at full width whenever one row is long.
+    # 0 = off. Read at trace time.
+    SGLANG_TPU_SCTOPK_ROW_GROUPS = EnvInt(0)
+    # SparseCore top-k (dsv4/sparsecore_topk.py): when b * p fits on one
+    # SparseCore (<= 16 subcores, e.g. verify buckets b=6/12 at p=1), run on
+    # num_cores=1 instead of claiming both SparseCores. Bitwise identical and
+    # leaves the second SparseCore free for concurrent 1-core calls.
+    SGLANG_TPU_SCTOPK_SINGLE_CORE = EnvBool(False)
     # Expert-TP fused-RS as a two-level reduce-scatter: the two cores of a chip add their
     # partials on-chip, then send one chip sum per row to another chip's owner, halving
     # off-chip bytes (one extra bf16 rounding).
@@ -936,6 +947,62 @@ class TpuEnvs:
     # Use the fixed-m softmax on heads whose logit bound allows it,
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
+
+    # DeepSeek-V4.1 packed FP8 indexer optimizations.
+    # Decode / verify indexer: dense scorer emits block maxima consumed by
+    # block_topk_maxima (and folded to 16-key blocks on 1M publishing layers).
+    SGLANG_TPU_DSV41_IDX_MAXIMA = EnvBool(True)
+    # Which IDX_MAXIMA sites engage: "all", "block_topk", or "folded_1m".
+    SGLANG_TPU_DSV41_IDX_MAXIMA_SITES = EnvStr("all")
+    # Row cap for decode / verify indexer optimizations (default 384 = 64 x 6).
+    SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS = EnvInt(384)
+    # Plain and publishing decode / verify indexer layers run without the
+    # short-context lax.cond so SparseCore top-k waits can overlap TensorCore
+    # work. Bitwise identical for grouped rows.
+    SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE = EnvBool(True)
+    # Pipelined streaming top-k (extend >= 512 rows) skips compact_ids (valid
+    # prefix in scan order; same set, non-bitwise accumulation order).
+    SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT = EnvBool(False)
+    # Score chunked (prefill-sized) steps with 8-query tiles instead of 6 to
+    # fill all 256 MXU rows (head-sum grouping follows the tile).
+    SGLANG_TPU_DSV41_IDX_PREFILL_QUERY_TILE8 = EnvBool(False)
+    # Dense indexer logits: each key tile loads and waits for only the pages
+    # its query group's longest row reaches (bitwise identical; ignored with
+    # reuse_keys). Optional ..._MAX_ROWS caps the row count where skip engages.
+    SGLANG_TPU_DSV41_IDX_SKIP_PAST_PAGES = EnvBool(False)
+    SGLANG_TPU_DSV41_IDX_SKIP_PAST_PAGES_MAX_ROWS = EnvInt(None)
+    # Dense indexer scorer on verify calls (block maxima, <= 24 rows): 32768-key
+    # tiles, 6 K buffers, issue depth 12, and register-folded block maxima,
+    # keeping each fragment's head-sum path keyed to 65536-key tiles (bitwise).
+    SGLANG_TPU_DSV41_IDX_SCORER_V382 = EnvBool(False)
+    # Cooperative multi-subcore partitioning (p=2/p=4) for block_topk_maxima on
+    # small verify batches (<= 16 rows) via VMEM_SHARED (bitwise to p=1).
+    SGLANG_TPU_DSV41_IDX_BLOCK_TOPK_PAR = EnvBool(False)
+    # L20 folded index selection (dual_sc_topk.py): run SC0 folded 16-key
+    # block_topk (k=512) and SC1 8-key candidate publication (k=2048)
+    # concurrently in one 2-core SparseCore Pallas kernel for rows <= 16.
+    SGLANG_TPU_DSV41_L20_DUAL_SC_TOPK = EnvBool(False)
+    # Candidate publication top-2048 on verify programs (<= IDX_MAXIMA_MAX_ROWS):
+    # issue the widest single-subcore slice (32768 blocks, p=1) outside any
+    # conditional for TensorCore overlap; long rows run the partitioned call
+    # inside a lax.cond.
+    SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE = EnvBool(False)
+    # Candidate-consumer layers: programs of at most this many rows select with
+    # TensorCore top-k fused into fp8_gathered_mqa_topk (0 = off; bitwise ties
+    # in streaming_topk scan order).
+    SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS = EnvInt(0)
+    # Fast TensorCore top-k epilogue (batched cross-lane counts + sublane-packed
+    # MXU prefix; bit-exact to baseline fused top-k and SparseCore top-k).
+    SGLANG_TPU_DSV41_IDX_FUSED_TOPK_FAST = EnvBool(False)
+    # Accelerated/interleaved fused TensorCore top-k epilogue (2-bit packed
+    # radix bisection, direct pick, batched bitonic merge; bit-exact).
+    SGLANG_TPU_DSV41_IDX_FUSED_TOPK_INTERLEAVE = EnvBool(False)
+    # Allow fenced SparseCore consumer calls (select_prepared_fenced) to yield
+    # back to SparseCore even when IDX_FUSED_TOPK_MAX_ROWS covers that row count.
+    SGLANG_TPU_DSV41_IDX_FUSED_TOPK_YIELD_TO_FILL = EnvBool(False)
+    # Admits the fused Pallas sorted FP8 key preparation kernel for bounded
+    # decode token counts ({128, 144, 256, 288, 384, 512}) on write_index_keys.
+    SGLANG_TPU_DSV41_FP8_SORTED_ONEBANK = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:

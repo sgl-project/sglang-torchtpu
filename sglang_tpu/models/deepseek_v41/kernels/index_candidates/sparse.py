@@ -1,7 +1,7 @@
 # Adapted from vllm-project/vllm-torchtpu (Apache-2.0).
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""FP8 pair-union scoring with contiguous per-query output windows."""
+"""FP8 pair-union scoring with contiguous per-query output windows and optional fused top-k."""
 
 from dataclasses import replace
 from functools import partial, reduce
@@ -13,6 +13,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from sglang_tpu.kernels.index_selection.fp8 import fused_topk
 from sglang_tpu.kernels.index_selection.fp8.mqa_logits.utils import (
     QueryTile,
     dma_rows,
@@ -32,6 +33,18 @@ from sglang_tpu.models.deepseek_v41.kernels.index_candidates.tuned import (
 # Decode batches up to this size keep every query resident in VMEM, so no
 # per-row q DMAs queue between the large K transfers.
 _RESIDENT_QUERY_BYTES = 4 << 20
+
+_VALID_INTERLEAVE_MODES = (
+    "serial_1bit",
+    "serial_radix2",
+    "radix2_epilogue",
+    "radix2_fused_dot",
+    "radix2_all_mxu",
+    "v566_fast",
+    "v566_radix2",
+    "v566_overlap_1bit",
+    "v566_overlap_radix2",
+)
 
 
 def candidate_windows(
@@ -60,17 +73,50 @@ def candidate_windows(
 
 
 def _kernel(
-    offsets, windows, query_start, inputs, out, scratch, *, config, info, resident
+    offsets,
+    windows,
+    query_start,
+    inputs,
+    *refs,
+    config,
+    info,
+    resident,
+    topk=None,
+    block=None,
+    score_width=None,
+    tie_order=None,
+    interleave_topk=False,
 ):
-    q, weights, pool = inputs
-    queries, keys, scores, counts, read_sem, write_sem, q_sem = scratch
+    """``topk``: publish top-k logical IDs (fused_topk) of ``score_width``
+    columns instead of scores, ties at the k-th taken in ``tie_order``; a
+    second output, when present, receives the scores too (debug)."""
+    *outputs, scratch = refs
+    out, debug_out = outputs[0], outputs[1] if len(outputs) > 1 else None
+    tables = None
+    bisect_out = None
+    if topk is None:
+        q, weights, pool = inputs
+        queries, keys, scores, counts, read_sem, write_sem, q_sem = scratch
+    else:
+        q, weights, pool, tables = inputs
+        queries, keys, scores, counts, read_sem, write_sem, q_sem, ids, rank_keys = (
+            scratch[:9]
+        )
+        extra_idx = 9
+        debug_sem = None
+        if debug_out is not None:
+            debug_sem = scratch[extra_idx]
+            extra_idx += 1
+        if interleave_topk in ("v566_overlap_1bit", "v566_overlap_radix2"):
+            bisect_out = scratch[extra_idx]
     keys = pltpu.annotate(keys, no_store=True)
     weights = pltpu.annotate(weights, no_store=True)
     tokens, heads, dim = weights.shape[0], weights.shape[1], q.shape[-1]
     fields = key_fields(dim)
     q_tile, mxu, sublanes = config.query_tile, info.mxu_column_size, info.num_sublanes
     pairs = PACKED_FP8_PREPARED_PAIRS
-    begin, width = query_start[()], out.shape[1]
+    begin = query_start[()]
+    width = out.shape[1] if topk is None else score_width
     group_rows = pool.shape[0] // (offsets.shape[0] - 1)
     next_query = partial(
         next_query_tile, offsets=offsets, tile_size=q_tile, end=begin + out.shape[0]
@@ -145,8 +191,11 @@ def _kernel(
         return scores.at[slot, :, pl.ds(0, width)]
 
     def release(slot):
-        src = output(slot)
+        src = output(slot) if topk is None else ids.at[slot]
         dma_rows(src, src, write_sem.at[slot], counts[slot], wait=True)
+        if topk is not None and debug_out is not None:
+            src = output(slot)
+            dma_rows(src, src, debug_sem.at[slot], counts[slot], wait=True)
 
     def visible(row, offset):
         # Window mask in output columns; column zero is union token offset.
@@ -158,9 +207,8 @@ def _kernel(
             (positions >= split) & (positions < end2)
         )
 
-    def finish(query, slot):
-        # Rotate the second row to its window start, mask both rows and publish.
-        # Every output column is overwritten, so the buffer needs no -inf fill.
+    def masked(query, slot):
+        # Rotate the second row to its window start and mask both rows.
         query_rows = rows(query)
         start = windows[query_rows[1] * 4]
         aligned_start = start // TOKENS_PER_ROW * TOKENS_PER_ROW
@@ -175,22 +223,150 @@ def _kernel(
         rotated = pltpu.roll(window.reshape(-1, TOKENS_PER_ROW), shift, axis=1)
         rotated = jnp.where(lanes[None, :] < shift, rotated[:-1], rotated[1:])
         # Dense [pages, 128] masks cost far less than per-fragment [2, 128] ones.
-        scores[slot, 1:2, pl.ds(0, width)] = jnp.where(
-            visible(query_rows[1], start), rotated, -jnp.inf
-        ).reshape(1, -1)
+        second = jnp.where(visible(query_rows[1], start), rotated, -jnp.inf)
         first = scores[slot, 0:1, pl.ds(0, width)].reshape(-1, TOKENS_PER_ROW)
-        scores[slot, 0:1, pl.ds(0, width)] = jnp.where(
-            visible(query_rows[0], 0), first, -jnp.inf
-        ).reshape(1, -1)
+        first = jnp.where(visible(query_rows[0], 0), first, -jnp.inf)
+        return first, second
+
+    def store_scores(query, slot, rows_, sem, target):
+        # Every output column is overwritten, so the buffer needs no -inf fill.
+        for i, values in enumerate(rows_):
+            scores[slot, i : i + 1, pl.ds(0, width)] = values.reshape(1, -1)
         dma_rows(
             output(slot),
-            out,
-            write_sem.at[slot],
+            target,
+            sem.at[slot],
             query.count,
             src_start=query.start - offsets[query.page_row],
             dst_start=query.start - begin,
         )
+
+    def finish(query, slot):
+        first, second = masked(query, slot)
+        store_scores(query, slot, (first, second), write_sem, out)
         counts[slot] = query.count
+
+    def _group_meta(group):
+        splits, row_tables = [], []
+        for query in group:
+            for row in rows(query):
+                splits.append(windows[row * 4 + 1] - windows[row * 4])
+                row_tables.append(tables[row])
+        return splits, row_tables
+
+    def _prepare_topk_keys(group, step):
+        for p, query in enumerate(group):
+            slot = slot_of(step, p)
+            masked_rows = masked(query, slot)
+            if debug_out is not None:
+                store_scores(query, slot, masked_rows, debug_sem, debug_out)
+            for i, values in enumerate(masked_rows):
+                rank_keys[p * q_tile + i] = fused_topk.order_keys(values)
+
+    def _emit_topk_ids(group, step, selected):
+        for p, query in enumerate(group):
+            slot = slot_of(step, p)
+            for i in range(q_tile):
+                for c, chunk in enumerate(selected[p * q_tile + i]):
+                    at = pl.ds(c * TOKENS_PER_ROW, TOKENS_PER_ROW)
+                    ids[slot, i : i + 1, at] = chunk
+            dma_rows(
+                ids.at[slot],
+                out,
+                write_sem.at[slot],
+                query.count,
+                src_start=query.start - offsets[query.page_row],
+                dst_start=query.start - begin,
+            )
+
+    def _finish_topk_accelerated(group, step, *, active_pairs=None):
+        sub_group = group if active_pairs is None else group[:active_pairs]
+        n_rows = len(sub_group) * q_tile
+        use_radix2 = interleave_topk in (
+            "serial_radix2",
+            "radix2_epilogue",
+            "radix2_fused_dot",
+            "radix2_all_mxu",
+            "v566_radix2",
+            "v566_overlap_radix2",
+        )
+        use_direct_pick = interleave_topk in (
+            "radix2_epilogue",
+            "radix2_fused_dot",
+            "radix2_all_mxu",
+        )
+        use_fused_dot = interleave_topk in ("radix2_fused_dot", "radix2_all_mxu")
+        use_mxu_lane = interleave_topk == "radix2_all_mxu"
+
+        @pl.when(reduce(jnp.logical_or, [query.count > 0 for query in sub_group]))
+        def _sel():
+            _prepare_topk_keys(sub_group, step)
+            splits, row_tables = _group_meta(sub_group)
+            selected = fused_topk.select_rows_accelerated(
+                rank_keys,
+                splits,
+                row_tables,
+                k=topk,
+                block=block,
+                visit_order=tie_order,
+                radix2=use_radix2,
+                batched_bitonic=True,
+                active_rows=n_rows,
+                direct_pick=use_direct_pick,
+                fused_dot=use_fused_dot,
+                mxu_lane=use_mxu_lane,
+            )
+            _emit_topk_ids(sub_group, step, selected)
+
+        for p, query in enumerate(group):
+            counts[slot_of(step, p)] = query.count
+
+    def finish_topk(group, step):
+        # Top-k of the group's pairs at once: their bisections interleave.
+        @pl.when(reduce(jnp.logical_or, [query.count > 0 for query in group]))
+        def select():
+            splits, row_tables = [], []
+            for p, query in enumerate(group):
+                slot = slot_of(step, p)
+                masked_rows = masked(query, slot)
+                if debug_out is not None:
+                    store_scores(query, slot, masked_rows, debug_sem, debug_out)
+                for i, (row, values) in enumerate(zip(rows(query), masked_rows)):
+                    rank_keys[p * q_tile + i] = fused_topk.order_keys(values)
+                    # Output column where the row's second candidate run starts.
+                    splits.append(windows[row * 4 + 1] - windows[row * 4])
+                    row_tables.append(tables[row])
+            selected = fused_topk.select_rows(
+                rank_keys,
+                splits,
+                row_tables,
+                k=topk,
+                block=block,
+                visit_order=tie_order,
+            )
+            _emit_topk_ids(group, step, selected)
+
+        for p, query in enumerate(group):
+            counts[slot_of(step, p)] = query.count
+
+    def finish_group(group, step):
+        if topk is not None:
+            if interleave_topk:
+                if pairs == 2:
+                    # On the final group of odd-pair batches (e.g. 6r = 3 pairs),
+                    # pair 1 is empty: run the 2-row path to halve epilogue work.
+                    lax.cond(
+                        group[1].count > 0,
+                        lambda: _finish_topk_accelerated(group, step, active_pairs=2),
+                        lambda: _finish_topk_accelerated(group, step, active_pairs=1),
+                    )
+                else:
+                    _finish_topk_accelerated(group, step)
+                return
+            finish_topk(group, step)
+            return
+        for p, query in enumerate(group):
+            finish(query, slot_of(step, p))
 
     def key_parts(buffer, fragment):
         return [
@@ -220,8 +396,77 @@ def _kernel(
             load_keys(query, key_buffer(step + key_ahead, p))
 
         def finish_previous():
+            finish_group(previous, step - 1)
+
+        interleave_in_emit = interleave_topk in (
+            "v566_fast",
+            "v566_radix2",
+            "v566_overlap_1bit",
+            "v566_overlap_radix2",
+        )
+        prev_any = (
+            reduce(jnp.logical_or, [query.count > 0 for query in previous])
+            if (topk is not None and interleave_in_emit)
+            else None
+        )
+        overlap_bisect = interleave_topk in ("v566_overlap_1bit", "v566_overlap_radix2")
+        use_radix2 = interleave_topk in (
+            "serial_radix2",
+            "v566_radix2",
+            "v566_overlap_radix2",
+        )
+
+        def prepare_previous_topk():
+            @pl.when(prev_any)
+            def _prep():
+                _prepare_topk_keys(previous, step - 1)
+                if overlap_bisect:
+                    n_rows = pairs * q_tile
+                    keys_list = [rank_keys[r] for r in range(n_rows)]
+                    thresholds = (
+                        fused_topk.bisect_thresholds_radix2(keys_list, topk)
+                        if use_radix2
+                        else fused_topk.bisect_thresholds_1bit(keys_list, topk)
+                    )
+                    for r in range(n_rows):
+                        bisect_out[r] = thresholds[r][0, 0]
+
+        def finish_previous_interleaved_select():
+            @pl.when(prev_any)
+            def _sel():
+                n_rows = pairs * q_tile
+                splits, row_tables = _group_meta(previous)
+                if overlap_bisect:
+                    keys_list = [rank_keys[r] for r in range(n_rows)]
+                    thresholds = tuple(
+                        jnp.broadcast_to(bisect_out[r], (1, 1)) for r in range(n_rows)
+                    )
+                    selected = fused_topk.select_rows_from_thresholds(
+                        keys_list,
+                        thresholds,
+                        splits,
+                        row_tables,
+                        k=topk,
+                        block=block,
+                        visit_order=tie_order,
+                        batched_bitonic=True,
+                    )
+                else:
+                    selected = fused_topk.select_rows_accelerated(
+                        rank_keys,
+                        splits,
+                        row_tables,
+                        k=topk,
+                        block=block,
+                        visit_order=tie_order,
+                        radix2=use_radix2,
+                        batched_bitonic=True,
+                        active_rows=n_rows,
+                    )
+                _emit_topk_ids(previous, step - 1, selected)
+
             for p, query in enumerate(previous):
-                finish(query, slot_of(step - 1, p))
+                counts[slot_of(step - 1, p)] = query.count
 
         def context(p, query):
             slot, buffer = slot_of(step, p), key_buffer(step, p)
@@ -293,8 +538,13 @@ def _kernel(
                     for p, (qk, _) in enumerate(contexts):
                         pending[p, stage] = qk(stage)
                 if stage == min(count, depth) - 1:
-                    # The previous group's masks fill this group's MXU fill.
-                    finish_previous()
+                    if topk is None:
+                        # The previous group's masks fill this group's MXU fill.
+                        finish_previous()
+                    elif interleave_in_emit:
+                        # Hide previous group's masking + order_keys (and
+                        # optionally bisection) inside this group's MXU fill.
+                        prepare_previous_topk()
                 if stage >= depth:
                     for p, (_, store) in enumerate(contexts):
                         fragment = stage - depth
@@ -309,8 +559,16 @@ def _kernel(
         # Shorter pairs score stale K past their limit; their masks drop it.
         span = reduce(jnp.maximum, [limit(query) for query in group])
         live = span > 0
+        if topk is not None and not interleave_in_emit:
+            # One copy of the top-k epilogue rather than one per branch; the
+            # following groups' K loads are already in flight.
+            finish_previous()
         pl.when(live)(lambda: lax.switch(pl.cdiv(span, prefix * mxu) - 1, branches))
-        pl.when(~live)(finish_previous)
+        if topk is None:
+            pl.when(~live)(finish_previous)
+        elif interleave_in_emit:
+            pl.when(~live)(prepare_previous_topk)
+            finish_previous_interleaved_select()
         following = list(tiles[pairs:])
         for _ in range(pairs):
             following.append(next_query(following[-1]))
@@ -334,10 +592,28 @@ def _kernel(
         (tuple(tiles), zero, placeholder),
     )
     # The first iteration finished empty placeholders; finish the last group.
-    for p, query in enumerate(last):
-        finish(query, slot_of(steps - 1, p))
+    finish_group(last, steps - 1)
     for slot in range(2 * pairs):
         release(slot)
+
+
+def _resolve_interleave_topk(interleave_topk: str | bool | None) -> str | bool:
+    """Resolve interleave_topk mode; default-off via SGLANG_TPU_DSV41_IDX_FUSED_TOPK_INTERLEAVE."""
+    if interleave_topk is None:
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_INTERLEAVE.get():
+            return "radix2_epilogue"
+        return False
+    if interleave_topk is False or interleave_topk in ("", "off"):
+        return False
+    if interleave_topk is True:
+        return "radix2_epilogue"
+    if interleave_topk not in _VALID_INTERLEAVE_MODES:
+        raise ValueError(
+            f"Unsupported interleave_topk={interleave_topk!r}; expected one of {_VALID_INTERLEAVE_MODES}"
+        )
+    return interleave_topk
 
 
 @jax.jit(static_argnames=("output_width", "query_count"))
@@ -362,6 +638,92 @@ def fp8_gathered_mqa_logits(
     rows = q.shape[0] if query_count is None else query_count
     if rows == 0 or output_width == 0:
         return jnp.empty((rows, output_width), jnp.float32)
+    return _gathered_call(
+        q, keys, weights, windows, query_start_loc, output_width, query_start, rows
+    )[:, :output_width]
+
+
+@jax.jit(
+    static_argnames=(
+        "output_width",
+        "k",
+        "block",
+        "query_count",
+        "debug_scores",
+        "tie_order",
+        "interleave_topk",
+    )
+)
+def fp8_gathered_mqa_topk(
+    q: jax.Array,
+    keys: jax.Array,
+    weights: jax.Array,
+    windows: jax.Array,
+    tables: jax.Array,
+    *,
+    query_start_loc: jax.Array,
+    output_width: int,
+    k: int,
+    block: int,
+    query_start: jax.Array | int = 0,
+    query_count: int | None = None,
+    debug_scores: bool = False,
+    tie_order: tuple[tuple[int, int], ...] | None = None,
+    interleave_topk: str | bool | None = None,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """`fp8_gathered_mqa_logits` with its top-k fused: int32 [rows, k] logical
+    token IDs of each row's k highest finite scores, valid IDs ascending then
+    -1. Scores stay in VMEM.
+
+    ``tables``: `fused_topk.candidate_byte_table` of the queries' candidate
+    block IDs (``block`` tokens each). ``tie_order``: output-column runs
+    (start, size) in the order ties at the k-th score are taken, e.g.
+    `streaming_topk.unordered_visit_order`; None takes them by column.
+    ``debug_scores`` also returns the scores `fp8_gathered_mqa_logits` would.
+    """
+    rows = q.shape[0] if query_count is None else query_count
+    if k < TOKENS_PER_ROW or k % TOKENS_PER_ROW or k & (k - 1):
+        raise ValueError("Fused top-k needs k a power of two, multiple of 128")
+    if rows == 0:
+        ids = jnp.empty((rows, k), jnp.int32)
+        scores = jnp.empty((rows, output_width), jnp.float32)
+        return (ids, scores) if debug_scores else ids
+    result = _gathered_call(
+        q,
+        keys,
+        weights,
+        windows,
+        query_start_loc,
+        output_width,
+        query_start,
+        rows,
+        tables=tables,
+        topk=k,
+        block=block,
+        debug_scores=debug_scores,
+        tie_order=tie_order,
+        interleave_topk=interleave_topk,
+    )
+    return (result[0], result[1][:, :output_width]) if debug_scores else result
+
+
+def _gathered_call(
+    q,
+    keys,
+    weights,
+    windows,
+    query_start_loc,
+    output_width,
+    query_start,
+    rows,
+    *,
+    tables=None,
+    topk=None,
+    block=None,
+    debug_scores=False,
+    tie_order=None,
+    interleave_topk=None,
+):
     info = cast(pltpu.TpuInfo, pltpu.get_tpu_info())
     groups = query_start_loc.shape[0] - 1
     group_rows = keys.shape[0] // groups
@@ -389,7 +751,7 @@ def fp8_gathered_mqa_logits(
     if config.key_buffers < slots:
         raise ValueError("Pair groups need two K buffers per pair")
     resident = q.size * q.dtype.itemsize <= _RESIDENT_QUERY_BYTES
-    scratch = (
+    scratch: tuple = (
         pltpu.VMEM((slots * q_tile, heads, dim), q.dtype),
         pltpu.VMEM((config.key_buffers, padded_rows, dim), jnp.int32),
         pltpu.VMEM((slots, q_tile, tile + TOKENS_PER_ROW), jnp.float32),
@@ -399,14 +761,58 @@ def fp8_gathered_mqa_logits(
         pltpu.SemaphoreType.DMA((slots,)),
     )
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
+    scores = jax.ShapeDtypeStruct((rows, width), jnp.float32)
+    inputs: tuple = (q, weights, keys)
+    in_specs: tuple = (vmem if resident else hbm, vmem, hbm)
+    out_shape: jax.ShapeDtypeStruct | tuple[jax.ShapeDtypeStruct, ...] = scores
+    out_specs: pl.BlockSpec | tuple[pl.BlockSpec, ...] = hbm
+    name = "fp8_gathered_mqa_logits"
+    interleave_mode = (
+        _resolve_interleave_topk(interleave_topk) if topk is not None else False
+    )
+    if topk is not None:
+        per_row = TOKENS_PER_ROW // block
+        if tables.shape != (q.shape[0], 3 * per_row, width // TOKENS_PER_ROW):
+            raise ValueError("Candidate byte tables must cover every query row")
+        inputs, in_specs = inputs + (tables,), in_specs + (vmem,)
+        scratch += (
+            pltpu.VMEM((slots, q_tile, topk), jnp.int32),
+            # Order keys of one group's rows, read by every bisection step.
+            pltpu.VMEM(
+                (
+                    PACKED_FP8_PREPARED_PAIRS * q_tile,
+                    width // TOKENS_PER_ROW,
+                    TOKENS_PER_ROW,
+                ),
+                jnp.int32,
+            ),
+        )
+        ids = jax.ShapeDtypeStruct((rows, topk), jnp.int32)
+        out_shape, out_specs = ids, hbm
+        if debug_scores:
+            scratch += (pltpu.SemaphoreType.DMA((slots, q_tile)),)
+            out_shape, out_specs = (ids, scores), (hbm, hbm)
+        if interleave_mode in ("v566_overlap_1bit", "v566_overlap_radix2"):
+            scratch += (pltpu.SMEM((PACKED_FP8_PREPARED_PAIRS * q_tile,), jnp.int32),)
+        name = "fp8_gathered_mqa_topk"
     return pl.pallas_call(
-        partial(_kernel, config=config, info=info, resident=resident),
-        out_shape=jax.ShapeDtypeStruct((rows, width), jnp.float32),
+        partial(
+            _kernel,
+            config=config,
+            info=info,
+            resident=resident,
+            topk=topk,
+            block=block,
+            score_width=width,
+            tie_order=tie_order,
+            interleave_topk=interleave_mode,
+        ),
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
             grid=(1,),
-            in_specs=((vmem if resident else hbm, vmem, hbm),),
-            out_specs=hbm,
+            in_specs=(in_specs,),
+            out_specs=out_specs,
             scratch_shapes=(scratch,),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -414,11 +820,11 @@ def fp8_gathered_mqa_logits(
             vmem_limit_bytes=info.vmem_capacity_bytes,
             disable_bounds_checks=True,
         ),
-        name="fp8_gathered_mqa_logits",
+        name=name,
     )(
         query_start_loc,
         # Flatten to avoid padding each four-int row to an SMEM lane boundary.
         windows.reshape(-1),
         jnp.asarray(query_start, jnp.int32),
-        (q, weights, keys),
-    )[:, :output_width]
+        inputs,
+    )

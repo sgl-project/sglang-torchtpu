@@ -32,6 +32,7 @@ from sglang_tpu.kernels.index_selection.streaming_topk import (
     RADIX_MASK,
     ordered_bits,
 )
+from sglang_tpu.pallas_export import get_tpu_info_or_none
 
 
 class Radix:
@@ -196,7 +197,9 @@ def _plan(rows, width, block_width, k, blocks, block_size):
 
 def is_supported(rows: int, width: int, k: int, block_size: int) -> bool:
     """Lane-aligned shapes whose block maxima fit SparseCore VMEM."""
-    info = pltpu.get_tpu_info()
+    info = get_tpu_info_or_none()
+    if info is None:
+        return False
     sc = info.sparse_core
     if sc is None or rows < 1 or block_size < 1 or sc.num_lanes % block_size:
         return False
