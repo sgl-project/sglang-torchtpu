@@ -1390,9 +1390,6 @@ class TestTpuDeltaReceiver(CustomTestCase):
         stream_id = uuid.uuid4().hex
         full_shape = [256, 2048]  # 1 MiB bf16 -> meets _MIN_TP_SHARD_BYTES
         name = "model.layers.0.proj.weight"
-        shapes = {name: full_shape}
-        dtypes = {name: "bfloat16"}
-        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
 
         with tempfile.NamedTemporaryFile(delete=False) as init_file:
             init_path = init_file.name
@@ -1417,8 +1414,14 @@ class TestTpuDeltaReceiver(CustomTestCase):
         )
         proc0.start()
         proc1.start()
-        proc0.join(timeout=30)
-        proc1.join(timeout=30)
+        try:
+            proc0.join(timeout=30)
+            proc1.join(timeout=30)
+        finally:
+            for p in (proc0, proc1):
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=5)
         self.assertEqual(proc0.exitcode, 0, "rank 0 exited non-zero")
         self.assertEqual(proc1.exitcode, 0, "rank 1 exited non-zero")
         results = dict(out_q.get(timeout=5) for _ in range(2))
@@ -1430,6 +1433,80 @@ class TestTpuDeltaReceiver(CustomTestCase):
             self.assertTrue(results[r]["v3_failed_cleanly"])
             self.assertTrue(results[r]["missing_receiver_failed_cleanly"])
             self.assertEqual(results[r]["v2_chunks"], 1)
+
+    def test_init_receiver_validates_tp_shard_non_expert_before_shutdown(self) -> None:
+        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        runner = SimpleNamespace(
+            model=model,
+            model_config=SimpleNamespace(quantization=None, dtype=torch.bfloat16),
+        )
+        previous = Mock()
+        key = tpu_delta_handlers._DELTA_RECEIVER_KEY
+        ctx = PluginWeightUpdateContext(
+            runners=[("target", runner)],
+            tp_rank=0,
+            tp_size=2,
+            state={key: previous},
+        )
+        payload = {
+            "controller_address": "127.0.0.1:1234",
+            "job_name": "eng0",
+            "stream_id": uuid.uuid4().hex,
+            "weight_shapes": {"model.layers.0.w": [256, 2048]},
+            "weight_dtypes": {"model.layers.0.w": "bfloat16"},
+            "tp_shard_non_expert": "false",
+        }
+        fake_parallel = _parallel()
+        fake_parallel.tp_group = SimpleNamespace(cpu_group=object(), device_group=object())
+        with (
+            patch.object(tpu_delta_handlers, "get_parallel", return_value=fake_parallel),
+            patch.object(tpu_delta_handlers, "get_exec", return_value=_exec_config()),
+            patch.object(tpu_delta_handlers, "TpuDeltaReceiver") as create_receiver,
+        ):
+            with self.assertRaisesRegex(ValueError, "tp_shard_non_expert"):
+                tpu_delta_handlers.init_receiver(context=ctx, payload=payload)
+            previous.shutdown.assert_not_called()
+            create_receiver.assert_not_called()
+            self.assertIs(ctx.state[key], previous)
+
+            # Missing TP group fails before shutting down previous receiver.
+            fake_parallel.tp_group = SimpleNamespace(cpu_group=None, device_group=None)
+            payload_ok = {**payload, "tp_shard_non_expert": True}
+            with self.assertRaisesRegex(ValueError, "tp_device_group"):
+                tpu_delta_handlers.init_receiver(context=ctx, payload=payload_ok)
+            previous.shutdown.assert_not_called()
+            self.assertIs(ctx.state[key], previous)
+
+    def test_multi_chunk_gather_load_failure_exits_in_lockstep(self) -> None:
+        stream_id = uuid.uuid4().hex
+        with tempfile.NamedTemporaryFile(delete=False) as init_file:
+            init_path = init_file.name
+        self.addCleanup(lambda: os.path.exists(init_path) and os.unlink(init_path))
+        import multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        out_q = ctx.Queue()
+        procs = [
+            ctx.Process(target=_tp_delta_multichunk_fail_worker, args=(r, init_path, stream_id, out_q))
+            for r in (0, 1)
+        ]
+        for p in procs:
+            p.start()
+        try:
+            for p in procs:
+                p.join(timeout=30)
+        finally:
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=5)
+        for r, p in enumerate(procs):
+            self.assertEqual(p.exitcode, 0, f"rank {r} exited non-zero")
+        results = dict(out_q.get(timeout=5) for _ in range(2))
+        for r in (0, 1):
+            self.assertIsNone(results[r]["error"], f"rank {r}: {results[r]['error']}")
+            self.assertTrue(results[r]["failed_cleanly"])
+            self.assertIsNone(results[r]["committed_version"])
 
     def test_handler_parallelism_validation(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
@@ -1522,13 +1599,12 @@ class TestTpuDeltaReceiver(CustomTestCase):
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
 
-        threads = [
-            threading.Thread(target=_install, args=(i,)) for i in range(3)
-        ]
+        threads = [threading.Thread(target=_install, args=(i,)) for i in range(3)]
         for t in threads:
             t.start()
         for t in threads:
             t.join(timeout=10.0)
+            self.assertFalse(t.is_alive())
         self.assertEqual(errors, [])
         for idx in range(3):
             self.assertEqual(receivers[idx].committed_version, 1)
@@ -1577,6 +1653,272 @@ class TestTpuDeltaReceiver(CustomTestCase):
             )
         with self.assertRaisesRegex(RuntimeError, "relay_next_addr is unset"):
             receivers[1].install(target_version=3, timeout_s=2.0)
+
+    def test_ring_relay_handlers_validation_slice_and_recovery(self) -> None:
+        stream_id = uuid.uuid4().hex
+        shapes = {"w": [4, 4]}
+        dtypes = {"w": "bfloat16"}
+        r0 = _make_receiver(shapes, dtypes, stream_id=stream_id)
+        r1 = _make_receiver(shapes, dtypes, stream_id=stream_id)
+        self.addCleanup(r0.shutdown)
+        self.addCleanup(r1.shutdown)
+
+        # Invalid relay_next_addr formats and self-loop are rejected loudly.
+        for bad in (":1234", "  :1234", "127.0.0.1:1_000", "127.0.0.1:abc", r0.data_addr):
+            with self.assertRaises(ValueError):
+                r0.begin_receive(
+                    stream_id=stream_id,
+                    base_version=gap_byteplane.FULL_BASE_VERSION,
+                    target_version=1,
+                    is_full=True,
+                    expected_senders=[0],
+                    relay_next_addr=bad,
+                )
+        with self.assertRaisesRegex(ValueError, "is_full must be a bool"):
+            r0.begin_receive(
+                stream_id=stream_id,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=1,
+                is_full=0,  # type: ignore[arg-type]
+                expected_senders=[0],
+                relay_next_addr=r1.data_addr,
+            )
+        # Bracketed IPv6 parses cleanly.
+        self.assertEqual(tpu_delta_receiver._parse_host_port("[::1]:12345"), ("::1", 12345))
+
+        # Handler validates every entry before calling receiver.begin_receive.
+        ctx = PluginWeightUpdateContext(
+            runners=[("target", SimpleNamespace(model=torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)))],
+            tp_rank=0,
+            tp_size=2,
+            state={tpu_delta_handlers._DELTA_RECEIVER_KEY: r0},
+        )
+        base_payload = {
+            "stream_id": stream_id,
+            "base_version": gap_byteplane.FULL_BASE_VERSION,
+            "target_version": 1,
+            "is_full": True,
+            "expected_senders": [0],
+        }
+        with self.assertRaisesRegex(ValueError, "length tp_size=2"):
+            tpu_delta_handlers.begin_receive(
+                context=ctx, payload={**base_payload, "relay_next_by_tp": [r1.data_addr]}
+            )
+        with self.assertRaises(ValueError):
+            tpu_delta_handlers.begin_receive(
+                context=ctx,
+                payload={**base_payload, "relay_next_by_tp": [r1.data_addr, "bad"]},
+            )
+        self.assertIsNone(r0._active_sync)
+
+        # Non-contiguous dim-1 slices relay cleanly across r0 -> r1.
+        tpu_delta_handlers.begin_receive(
+            context=ctx,
+            payload={
+                **base_payload,
+                "relay_next_by_tp": [r1.data_addr, "127.0.0.1:23456"],
+            },
+        )
+        r1.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=1,
+            is_full=True,
+            expected_senders=[0],
+        )
+        sid_bytes = gap_byteplane.stream_id_to_bytes(stream_id)
+        full = torch.arange(16, dtype=torch.float32).reshape(4, 4).to(torch.bfloat16)
+        h0, p0 = r0.data_addr.rsplit(":", 1)
+        with socket.create_connection((h0, int(p0))) as sock:
+            for start in (0, 2):
+                chunk = full[:, start : start + 2].contiguous()
+                raw = _u8(chunk).tobytes()
+                meta = {
+                    "name": "w",
+                    "dtype": "bfloat16",
+                    "global_shape": [4, 4],
+                    "slice": [1, start, 2],
+                    "encoding": gap_byteplane.ENCODING_FULL_RAW,
+                    "adler32": gap_byteplane.adler32_u32(raw),
+                }
+                gap_byteplane.write_frame(
+                    sock,
+                    msg_type=gap_byteplane.MSG_RELAY_SHARD,
+                    stream_id_bytes=sid_bytes,
+                    base_version=gap_byteplane.FULL_BASE_VERSION,
+                    target_version=1,
+                    payload=gap_byteplane.encode_shard_header(
+                        meta, prefix=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
+                    ),
+                    body=raw,
+                )
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_DONE,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=1,
+                payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
+                + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 2),
+            )
+        out0 = dict(r0.install(target_version=1, timeout_s=5.0))
+        out1 = dict(r1.install(target_version=1, timeout_s=5.0))
+        self.assertTrue(torch.equal(out0["w"], full))
+        self.assertTrue(torch.equal(out1["w"], full))
+
+        # Mixing direct and relay frames in one sync fails loudly.
+        r0.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=2,
+            is_full=True,
+            expected_senders=[0],
+            relay_next_addr=r1.data_addr,
+        )
+        raw_full = _u8(full).tobytes()
+        full_meta = {
+            "name": "w",
+            "dtype": "bfloat16",
+            "global_shape": [4, 4],
+            "slice": None,
+            "encoding": gap_byteplane.ENCODING_FULL_RAW,
+            "adler32": gap_byteplane.adler32_u32(raw_full),
+        }
+        with socket.create_connection((h0, int(p0))) as sock:
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_SHARD,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=2,
+                payload=gap_byteplane.encode_shard_header(full_meta),
+                body=raw_full,
+            )
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_DONE,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=2,
+                payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
+                + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
+            )
+        with self.assertRaisesRegex(RuntimeError, "Mixing direct and relay"):
+            r0.install(target_version=2, timeout_s=2.0)
+        self.assertIsNone(r0.committed_version)
+
+        # Overlapping slice is rejected before mutating the mirror or relaying.
+        r0.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=3,
+            is_full=True,
+            expected_senders=[0],
+        )
+        half = full[:2].contiguous()
+        raw_half = _u8(half).tobytes()
+        half_meta = {
+            "name": "w",
+            "dtype": "bfloat16",
+            "global_shape": [4, 4],
+            "slice": [0, 0, 2],
+            "encoding": gap_byteplane.ENCODING_FULL_RAW,
+            "adler32": gap_byteplane.adler32_u32(raw_half),
+        }
+        with socket.create_connection((h0, int(p0))) as sock:
+            for _ in range(2):
+                gap_byteplane.write_frame(
+                    sock,
+                    msg_type=gap_byteplane.MSG_RELAY_SHARD,
+                    stream_id_bytes=sid_bytes,
+                    base_version=gap_byteplane.FULL_BASE_VERSION,
+                    target_version=3,
+                    payload=gap_byteplane.encode_shard_header(
+                        half_meta, prefix=gap_byteplane.RELAY_HOPS_STRUCT.pack(0)
+                    ),
+                    body=raw_half,
+                )
+        with self.assertRaisesRegex(RuntimeError, "Overlapping slice"):
+            r0.install(target_version=3, timeout_s=2.0)
+
+        # Relay send failure after a mutated mirror clears committed_version, and recovery full sync succeeds.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_sock:
+            closed_sock.bind(("127.0.0.1", 0))
+            dead_addr = f"127.0.0.1:{closed_sock.getsockname()[1]}"
+        r0.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=4,
+            is_full=True,
+            expected_senders=[0],
+            relay_next_addr=dead_addr,
+        )
+        with socket.create_connection((h0, int(p0))) as sock:
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_SHARD,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=4,
+                payload=gap_byteplane.encode_shard_header(
+                    full_meta, prefix=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
+                ),
+                body=raw_full,
+            )
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_DONE,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=4,
+                payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
+                + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
+            )
+        with self.assertRaises(RuntimeError):
+            r0.install(target_version=4, timeout_s=5.0)
+        self.assertIsNone(r0.committed_version)
+
+        # Recovery full sync on v=5 succeeds cleanly.
+        r0.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=5,
+            is_full=True,
+            expected_senders=[0],
+            relay_next_addr=r1.data_addr,
+        )
+        r1.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=5,
+            is_full=True,
+            expected_senders=[0],
+        )
+        with socket.create_connection((h0, int(p0))) as sock:
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_SHARD,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=5,
+                payload=gap_byteplane.encode_shard_header(
+                    full_meta, prefix=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
+                ),
+                body=raw_full,
+            )
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_DONE,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=5,
+                payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
+                + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
+            )
+        self.assertTrue(torch.equal(dict(r0.install(target_version=5, timeout_s=5.0))["w"], full))
+        self.assertTrue(torch.equal(dict(r1.install(target_version=5, timeout_s=5.0))["w"], full))
+        self.assertEqual(r0.committed_version, 5)
+        self.assertEqual(r1.committed_version, 5)
 
 
 def _tp_delta_gloo_worker(
@@ -1735,16 +2077,118 @@ def _tp_delta_gloo_worker(
             runners=[("target", SimpleNamespace(model=model, weight_updater=None))],
             tp_rank=rank,
             tp_size=2,
-            state={} if rank == 0 else {tpu_delta_handlers._DELTA_RECEIVER_KEY: receiver},
+            state={}
+            if rank == 0
+            else {tpu_delta_handlers._DELTA_RECEIVER_KEY: receiver},
         )
         fake_parallel = _parallel()
         fake_parallel.tp_group = SimpleNamespace(cpu_group=pg, device_group=pg)
-        with patch.object(tpu_delta_handlers, "get_parallel", return_value=fake_parallel):
+        with patch.object(
+            tpu_delta_handlers, "get_parallel", return_value=fake_parallel
+        ):
             try:
                 tpu_delta_handlers.install(context=ctx, payload={"target_version": 4})
                 info["missing_receiver_failed_cleanly"] = False
-            except RuntimeError:
-                info["missing_receiver_failed_cleanly"] = True
+            except RuntimeError as exc:
+                msg = str(exc)
+                info["missing_receiver_failed_cleanly"] = (
+                    "init_receiver" in msg if rank == 0 else "TP rank 0" in msg
+                )
+    except BaseException as exc:  # noqa: BLE001
+        info["error"] = repr(exc)
+    finally:
+        if receiver is not None:
+            receiver.shutdown()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        out_q.put((rank, info))
+
+
+def _tp_delta_multichunk_fail_worker(
+    rank: int, init_path: str, stream_id: str, out_q: Any
+) -> None:
+    import torch.distributed as dist
+
+    info: dict[str, Any] = {"error": None, "failed_cleanly": False, "committed_version": -1}
+    receiver = None
+    try:
+        pg = dist.init_process_group(
+            backend="gloo",
+            init_method=f"file://{init_path}",
+            rank=rank,
+            world_size=2,
+        )
+        shapes = {
+            "model.layers.0.w.weight": [256, 2048],
+            "model.layers.1.w.weight": [256, 2048],
+        }
+        dtypes = {k: "bfloat16" for k in shapes}
+        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        receiver = tpu_delta_receiver.TpuDeltaReceiver(
+            model=model,
+            controller_address="127.0.0.1:1",
+            job_name="eng0",
+            stream_id=stream_id,
+            weight_shapes=shapes,
+            weight_dtypes=dtypes,
+            tp_size=2,
+            tp_rank=rank,
+            ep_size=1,
+            ep_rank=0,
+            bind_ip="127.0.0.1",
+            tp_device_group=pg,
+            tp_cpu_group=pg,
+            tp_shard_non_expert=True,
+            register_with_controller=False,
+        )
+        receiver.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=1,
+            is_full=True,
+            expected_senders=[0],
+        )
+        host, port_s = receiver.data_addr.rsplit(":", 1)
+        shard = torch.ones(128, 2048, dtype=torch.bfloat16)
+        raw = _u8(shard).tobytes()
+        with socket.create_connection((host, int(port_s))) as sock:
+            for name in shapes:
+                _send_shard(
+                    sock,
+                    stream_id=stream_id,
+                    base_version=gap_byteplane.FULL_BASE_VERSION,
+                    target_version=1,
+                    name=name,
+                    dtype_name="bfloat16",
+                    global_shape=[256, 2048],
+                    dst_slice=None,
+                    encoding=gap_byteplane.ENCODING_FULL_RAW,
+                    body=raw,
+                    adler32=gap_byteplane.adler32_u32(raw),
+                )
+            _send_done(
+                sock,
+                stream_id=stream_id,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=1,
+                sender_rank=0,
+                shard_count=len(shapes),
+            )
+
+        def _load_chunk(_chunk: list[tuple[str, torch.Tensor]]) -> None:
+            if rank == 0:
+                raise RuntimeError("rank 0 chunk load boom")
+
+        try:
+            receiver.install(
+                target_version=1,
+                timeout_s=5.0,
+                load_chunk=_load_chunk,
+                h2d_chunk_bytes=1024 * 1024,
+            )
+        except RuntimeError as exc:
+            info["failed_cleanly"] = "rank 0 chunk load boom" in str(exc)
+        info["committed_version"] = receiver.committed_version
     except BaseException as exc:  # noqa: BLE001
         info["error"] = repr(exc)
     finally:

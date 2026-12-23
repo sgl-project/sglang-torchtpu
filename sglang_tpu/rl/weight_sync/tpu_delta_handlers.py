@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from typing import Any
 
@@ -21,7 +22,9 @@ from sglang_tpu.rl.weight_sync.tpu_delta_receiver import (
 )
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
+    _accepts_grouped_expert_keys,
     agree_across_tp,
+    build_receive_spec,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,19 +83,57 @@ def init_receiver(
         raise ValueError(
             f"tpu-delta requires a BF16 rollout model, got dtype={model_config.dtype}"
         )
+    controller_address = payload["controller_address"]
+    job_name = payload["job_name"]
+    stream_id = payload["stream_id"]
+    weight_shapes = payload["weight_shapes"]
+    weight_dtypes = payload["weight_dtypes"]
+    tp_shard_non_expert = payload.get("tp_shard_non_expert", False)
+    if not isinstance(tp_shard_non_expert, bool):
+        raise ValueError(
+            f"tp_shard_non_expert must be a bool, got {tp_shard_non_expert!r}"
+        )
+    transfer_timeout_s = payload.get("transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S)
+    if (
+        isinstance(transfer_timeout_s, bool)
+        or not isinstance(transfer_timeout_s, (int, float))
+        or not math.isfinite(transfer_timeout_s)
+        or transfer_timeout_s <= 0
+    ):
+        raise ValueError(
+            f"transfer_timeout_s must be a finite positive number, got {transfer_timeout_s!r}"
+        )
+    tp_device_group = parallel.tp_group.device_group if context.tp_size > 1 else None
+    tp_cpu_group = parallel.tp_group.cpu_group if context.tp_size > 1 else None
+    if tp_shard_non_expert and context.tp_size > 1:
+        if tp_device_group is None or tp_cpu_group is None:
+            raise ValueError(
+                "tp_shard_non_expert=True with tp_size > 1 requires both tp_device_group and tp_cpu_group"
+            )
+    unroll_grouped_experts = not _accepts_grouped_expert_keys(runner.model)
+    for name in sorted(weight_shapes):
+        build_receive_spec(
+            name,
+            list(weight_shapes[name]),
+            weight_dtypes[name],
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            tp_size=context.tp_size if tp_shard_non_expert else 1,
+            tp_rank=context.tp_rank if tp_shard_non_expert else 0,
+            unroll_grouped_experts=unroll_grouped_experts,
+        )
+
     prev: TpuDeltaReceiver | None = context.state.pop(_DELTA_RECEIVER_KEY, None)
     if prev is not None:
         prev.shutdown()
 
-    tp_device_group = parallel.tp_group.device_group if context.tp_size > 1 else None
-    tp_cpu_group = parallel.tp_group.cpu_group if context.tp_size > 1 else None
     context.state[_DELTA_RECEIVER_KEY] = TpuDeltaReceiver(
         model=runner.model,
-        controller_address=payload["controller_address"],
-        job_name=payload["job_name"],
-        stream_id=payload["stream_id"],
-        weight_shapes=payload["weight_shapes"],
-        weight_dtypes=payload["weight_dtypes"],
+        controller_address=controller_address,
+        job_name=job_name,
+        stream_id=stream_id,
+        weight_shapes=weight_shapes,
+        weight_dtypes=weight_dtypes,
         tp_size=context.tp_size,
         tp_rank=context.tp_rank,
         ep_size=ep_size,
@@ -102,10 +143,8 @@ def init_receiver(
         or get_local_ip_auto(),
         tp_device_group=tp_device_group,
         tp_cpu_group=tp_cpu_group,
-        tp_shard_non_expert=bool(payload.get("tp_shard_non_expert", False)),
-        transfer_timeout_s=payload.get(
-            "transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S
-        ),
+        tp_shard_non_expert=tp_shard_non_expert,
+        transfer_timeout_s=transfer_timeout_s,
     )
     return []
 
@@ -129,6 +168,9 @@ def begin_receive(
                 f"relay_next_by_tp must be a list of length tp_size={context.tp_size}, "
                 f"got {relay_next_by_tp!r}"
             )
+        # Validate every TP entry before mutating receiver state on any rank.
+        for addr in relay_next_by_tp:
+            receiver._validate_relay_next_addr(addr)
         relay_next_addr = relay_next_by_tp[context.tp_rank]
     receiver.begin_receive(
         stream_id=payload["stream_id"],
@@ -144,16 +186,14 @@ def begin_receive(
 def install(
     *, context: PluginWeightUpdateContext, payload: dict[str, Any]
 ) -> list[tuple[str, Any]]:
-    receiver: TpuDeltaReceiver | None = None
-    local_exc: Exception | None = None
-    try:
-        receiver = context.state.get(_DELTA_RECEIVER_KEY)
-        if receiver is None:
-            raise RuntimeError(
-                "tpu_delta.install requires tpu_delta.init_receiver to run first"
-            )
-    except Exception as exc:
-        local_exc = exc
+    receiver: TpuDeltaReceiver | None = context.state.get(_DELTA_RECEIVER_KEY)
+    local_exc: Exception | None = (
+        RuntimeError(
+            "tpu_delta.install requires tpu_delta.init_receiver to run first"
+        )
+        if receiver is None
+        else None
+    )
     if context.tp_size > 1:
         # Sync before receiver.install() enters tp_cpu_group collectives so a missing
         # receiver or mismatched TP-sharding mode fails all ranks cleanly instead of hanging.
