@@ -1084,6 +1084,217 @@ class TestTpuDeltaReceiver(CustomTestCase):
                     payload={**payload, "transfer_timeout_s": True},
                 )
 
+    def test_split_h2d_chunks_groups_by_layer_and_splits_oversized_layer(self) -> None:
+        def _spec(name: str, shape: list[int]) -> tpu_delta_receiver.ReceiveSpec:
+            return tpu_delta_receiver.ReceiveSpec(
+                name=name,
+                local_shape=shape,
+                global_shape=shape,
+                dtype=torch.bfloat16,
+                first_expert=None,
+            )
+
+        specs = {
+            "model.embed_tokens.weight": _spec(
+                "model.embed_tokens.weight", [4, 4]
+            ),  # 32B
+            "model.layers.0.q_proj.weight": _spec(
+                "model.layers.0.q_proj.weight", [4, 4]
+            ),  # 32B
+            "model.layers.0.k_proj.weight": _spec(
+                "model.layers.0.k_proj.weight", [4, 4]
+            ),  # 32B
+            "model.layers.1.mlp.gate.weight": _spec(
+                "model.layers.1.mlp.gate.weight", [4, 8]
+            ),  # 64B
+            "model.layers.1.mlp.up.weight": _spec(
+                "model.layers.1.mlp.up.weight", [4, 8]
+            ),  # 64B
+            "model.layers.2.norm.weight": _spec(
+                "model.layers.2.norm.weight", [4, 4]
+            ),  # 32B
+        }
+        chunks = tpu_delta_receiver._split_h2d_chunks(
+            sorted(specs), specs, max_chunk_bytes=96
+        )
+        # Non-layer (32B) and layer 0 (64B) fit together (96B); oversized layer 1 (128B)
+        # splits along tensor boundaries (64B, 64B); layer 2 (32B) is final.
+        self.assertEqual(
+            chunks,
+            [
+                [
+                    "model.embed_tokens.weight",
+                    "model.layers.0.k_proj.weight",
+                    "model.layers.0.q_proj.weight",
+                ],
+                ["model.layers.1.mlp.gate.weight"],
+                ["model.layers.1.mlp.up.weight"],
+                ["model.layers.2.norm.weight"],
+            ],
+        )
+
+    def test_chunked_install_loads_intermediate_chunks_and_returns_final(self) -> None:
+        stream_id = uuid.uuid4().hex
+        shapes = {
+            "model.layers.0.w": [4, 4],  # 32B
+            "model.layers.1.w": [4, 4],  # 32B
+            "model.layers.2.w": [4, 4],  # 32B
+        }
+        dtypes = {name: "bfloat16" for name in shapes}
+        receiver = _make_receiver(shapes, dtypes, stream_id=stream_id)
+        self.addCleanup(receiver.shutdown)
+        host, port_s = receiver.data_addr.rsplit(":", 1)
+        receiver.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=1,
+            is_full=True,
+            expected_senders=[0],
+        )
+        with socket.create_connection((host, int(port_s))) as sock:
+            for idx, name in enumerate(sorted(shapes), start=1):
+                raw = _u8(
+                    torch.full((4, 4), float(idx), dtype=torch.bfloat16)
+                ).tobytes()
+                _send_shard(
+                    sock,
+                    stream_id=stream_id,
+                    base_version=gap_byteplane.FULL_BASE_VERSION,
+                    target_version=1,
+                    name=name,
+                    dtype_name="bfloat16",
+                    global_shape=[4, 4],
+                    dst_slice=None,
+                    encoding=gap_byteplane.ENCODING_FULL_RAW,
+                    body=raw,
+                    adler32=gap_byteplane.adler32_u32(raw),
+                )
+            _send_done(
+                sock,
+                stream_id=stream_id,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=1,
+                sender_rank=0,
+                shard_count=3,
+            )
+
+        loaded_chunks: list[list[str]] = []
+        sync_calls: list[str] = []
+        orig_sync = receiver._sync_device
+
+        def _record_sync() -> None:
+            sync_calls.append("sync")
+            orig_sync()
+
+        def _load_chunk(chunk: list[tuple[str, torch.Tensor]]) -> None:
+            loaded_chunks.append([n for n, _ in chunk])
+            sync_calls.append("load")
+
+        with patch.object(receiver, "_sync_device", side_effect=_record_sync):
+            final = receiver.install(
+                target_version=1,
+                timeout_s=5.0,
+                load_chunk=_load_chunk,
+                h2d_chunk_bytes=32,
+            )
+        self.assertEqual(loaded_chunks, [["model.layers.0.w"], ["model.layers.1.w"]])
+        self.assertEqual([n for n, _ in final], ["model.layers.2.w"])
+        # Each intermediate chunk drains H2D before load and drains load before next chunk.
+        self.assertEqual(
+            sync_calls, ["sync", "load", "sync", "sync", "load", "sync", "sync"]
+        )
+        self.assertEqual(receiver.committed_version, 1)
+
+    def test_handler_chunked_install_and_load_failure(self) -> None:
+        stream_id = uuid.uuid4().hex
+        shapes = {"model.layers.0.w": [4, 4], "model.layers.1.w": [4, 4]}
+        dtypes = {name: "bfloat16" for name in shapes}
+        receiver = _make_receiver(shapes, dtypes, stream_id=stream_id)
+        self.addCleanup(receiver.shutdown)
+        host, port_s = receiver.data_addr.rsplit(":", 1)
+        raw = _u8(torch.ones(4, 4, dtype=torch.bfloat16)).tobytes()
+
+        class _FakeUpdater:
+            def __init__(self, result: tuple[bool, str]) -> None:
+                self._result = result
+                self.calls: list[list[str]] = []
+
+            def load_weights_from_distributed(self, chunk):
+                self.calls.append([n for n, _ in chunk])
+                return self._result
+
+        def _send_full(version: int) -> None:
+            receiver.begin_receive(
+                stream_id=stream_id,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=version,
+                is_full=True,
+                expected_senders=[0],
+            )
+            with socket.create_connection((host, int(port_s))) as sock:
+                for name in sorted(shapes):
+                    _send_shard(
+                        sock,
+                        stream_id=stream_id,
+                        base_version=gap_byteplane.FULL_BASE_VERSION,
+                        target_version=version,
+                        name=name,
+                        dtype_name="bfloat16",
+                        global_shape=[4, 4],
+                        dst_slice=None,
+                        encoding=gap_byteplane.ENCODING_FULL_RAW,
+                        body=raw,
+                        adler32=gap_byteplane.adler32_u32(raw),
+                    )
+                _send_done(
+                    sock,
+                    stream_id=stream_id,
+                    base_version=gap_byteplane.FULL_BASE_VERSION,
+                    target_version=version,
+                    sender_rank=0,
+                    shard_count=2,
+                )
+
+        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        ok_updater = _FakeUpdater((True, "ok"))
+        ctx_ok = PluginWeightUpdateContext(
+            runners=[
+                ("target", SimpleNamespace(model=model, weight_updater=ok_updater))
+            ],
+            tp_rank=0,
+            tp_size=1,
+            state={tpu_delta_handlers._DELTA_RECEIVER_KEY: receiver},
+        )
+        _send_full(1)
+        final = tpu_delta_handlers.install(
+            context=ctx_ok,
+            payload={"target_version": 1, "h2d_chunk_bytes": 32},
+        )
+        self.assertEqual(ok_updater.calls, [["model.layers.0.w"]])
+        self.assertEqual([n for n, _ in final], ["model.layers.1.w"])
+        self.assertEqual(receiver.committed_version, 1)
+
+        bad_updater = _FakeUpdater((False, "chunk boom"))
+        ctx_bad = PluginWeightUpdateContext(
+            runners=[
+                ("target", SimpleNamespace(model=model, weight_updater=bad_updater))
+            ],
+            tp_rank=0,
+            tp_size=1,
+            state={tpu_delta_handlers._DELTA_RECEIVER_KEY: receiver},
+        )
+        _send_full(2)
+        with self.assertRaisesRegex(RuntimeError, "chunk boom"):
+            tpu_delta_handlers.install(
+                context=ctx_bad,
+                payload={"target_version": 2, "h2d_chunk_bytes": 32},
+            )
+        self.assertIsNone(receiver.committed_version)
+        self.assertFalse(receiver._in_h2d)
+
+        with self.assertRaisesRegex(ValueError, "h2d_chunk_bytes"):
+            receiver.install(target_version=1, h2d_chunk_bytes=True)
+
     def test_registration_includes_stream_id(self) -> None:
         stream_id = uuid.uuid4().hex
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
