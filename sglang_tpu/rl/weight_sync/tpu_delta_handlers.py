@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+"""tpu-delta weight-update handlers served through /plugin_weight_update."""
+
+from __future__ import annotations
+
+import logging
+import os
+from typing import Any
+
+from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+from sglang.srt.managers.scheduler_components.weight_updater import (
+    PluginWeightUpdateContext,
+)
+from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.utils.network import get_local_ip_auto
+from sglang_tpu.rl.weight_sync.tpu_delta_receiver import TpuDeltaReceiver
+from sglang_tpu.rl.weight_sync.tpu_sync_receiver import DEFAULT_TRANSFER_TIMEOUT_S
+
+logger = logging.getLogger(__name__)
+
+_DELTA_RECEIVER_KEY = "tpu_delta_receiver"
+
+
+def _target_runner(context: PluginWeightUpdateContext):
+    for role, runner in context.runners:
+        if role == "target":
+            return runner
+    raise ValueError(
+        f"tpu-delta expects a 'target' runner in PluginWeightUpdateContext, got {[r for r, _ in context.runners]}"
+    )
+
+
+def init_receiver(*, context: PluginWeightUpdateContext, payload: dict[str, Any]) -> list[tuple[str, Any]]:
+    if any(role != "target" for role, _ in context.runners):
+        raise ValueError("tpu-delta weight sync does not cover speculative draft models")
+
+    parallel = get_parallel()
+    pp_size = int(parallel.pp_size)
+    if pp_size != 1:
+        raise ValueError(f"tpu-delta weight sync does not support pipeline parallelism (pp_size={pp_size})")
+    ep_size = int(parallel.moe_ep_size)
+    ep_rank = int(parallel.moe_ep_rank)
+    if ep_size not in (1, context.tp_size):
+        raise ValueError(
+            f"tpu-delta weight sync requires ep_size in (1, tp_size={context.tp_size}), got ep_size={ep_size}"
+        )
+    if get_exec().moe.ep_join_mode == "scale":
+        raise ValueError("tpu-delta weight sync does not support elastic EP scale-up join (ep_join_mode='scale')")
+    if ep_size > 1 and get_global_expert_location_metadata() is not None:
+        raise ValueError(f"tpu-delta weight sync does not support EPLB / expert location metadata with ep_size={ep_size}")
+
+    prev: TpuDeltaReceiver | None = context.state.pop(_DELTA_RECEIVER_KEY, None)
+    if prev is not None:
+        prev.shutdown()
+
+    runner = _target_runner(context)
+    context.state[_DELTA_RECEIVER_KEY] = TpuDeltaReceiver(
+        model=runner.model,
+        controller_address=payload["controller_address"],
+        job_name=payload["job_name"],
+        stream_id=payload["stream_id"],
+        weight_shapes=payload["weight_shapes"],
+        weight_dtypes=payload["weight_dtypes"],
+        tp_size=context.tp_size,
+        tp_rank=context.tp_rank,
+        ep_size=ep_size,
+        ep_rank=ep_rank,
+        bind_ip=payload.get("bind_ip") or os.environ.get("POD_IP") or get_local_ip_auto(),
+        transfer_timeout_s=float(payload.get("transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S)),
+    )
+    return []
+
+
+def begin_receive(*, context: PluginWeightUpdateContext, payload: dict[str, Any]) -> list[tuple[str, Any]]:
+    receiver: TpuDeltaReceiver | None = context.state.get(_DELTA_RECEIVER_KEY)
+    if receiver is None:
+        raise RuntimeError("tpu_delta.begin_receive requires tpu_delta.init_receiver to run first")
+    receiver.begin_receive(
+        stream_id=payload["stream_id"],
+        base_version=int(payload["base_version"]),
+        target_version=int(payload["target_version"]),
+        is_full=bool(payload["is_full"]),
+        expected_senders=[int(r) for r in payload["expected_senders"]],
+    )
+    return []
+
+
+def install(*, context: PluginWeightUpdateContext, payload: dict[str, Any]) -> list[tuple[str, Any]]:
+    receiver: TpuDeltaReceiver | None = context.state.get(_DELTA_RECEIVER_KEY)
+    if receiver is None:
+        raise RuntimeError("tpu_delta.install requires tpu_delta.init_receiver to run first")
+    raw_timeout = payload.get("timeout_s")
+    return receiver.install(
+        target_version=int(payload["target_version"]),
+        timeout_s=None if raw_timeout is None else float(raw_timeout),
+    )
+
+
+DELTA_WEIGHT_UPDATE_HANDLERS = {
+    "tpu_delta.init_receiver": init_receiver,
+    "tpu_delta.begin_receive": begin_receive,
+    "tpu_delta.install": install,
+}

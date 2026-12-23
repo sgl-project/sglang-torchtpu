@@ -13,6 +13,7 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
+from sglang_tpu.rl.weight_sync.tpu_delta_handlers import DELTA_WEIGHT_UPDATE_HANDLERS
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
     TpuSyncReceiver,
@@ -160,4 +161,5 @@ WEIGHT_UPDATE_HANDLERS = {
     "tpu_sync.init_receiver": init_receiver,
     "tpu_sync.prepare_receive": prepare_receive,
     "tpu_sync.install": install,
+    **DELTA_WEIGHT_UPDATE_HANDLERS,
 }
