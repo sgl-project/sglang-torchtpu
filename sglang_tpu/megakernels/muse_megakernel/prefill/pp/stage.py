@@ -83,6 +83,9 @@ QKVG_KNOBS: dict[str, int | bool] = {
 RPA_BLOCKS = ((GLOBAL_BQ, DEFAULT_GLOBAL_BKV), SWA_BLOCKS)
 # _dense_pallas (tm, tn)
 DENSE_TILES = (1024, 1024)
+# Fuse o-gate quant into _dot_res_ws_pallas (tm=512) once NI = T // 512 >= 8 so the
+# prologue row (i=-1) and spill expansion are amortized; T <= 2048 stays unfused.
+FUSE_OGATE_MIN_TOKENS = 4096
 # rows a chunk pads to (qkvg row tile)
 ROW_ALIGN = 1024
 # stage operands before the weights: pos, kv_lens, cu_q, dist, pf, psw, stream
@@ -229,25 +232,45 @@ def build_stage(
                         sched=sched,
                     )
                     os_.append(og)
-            with jax.named_scope("pp_ogate"):
-                a8, as_ = _ogate_pallas(os_, gate)
-            with jax.named_scope("pp_oproj"):
-                stream, f8, fs, logits = _dot_res_ws_pallas(
-                    a8,
-                    as_,
-                    wo,
-                    i,
-                    _row(sm, S_WO),
-                    stream,
-                    _row(sm, S_ATTN_A),
-                    _row(sm, S_ATTN_B),
-                    _row(sm, S_PRE_FFN),
-                    wr=wrouter[i],
-                    tm=512,
-                    tn=1024,
-                    pin=False,
-                    sv=True,
-                )
+            if stream.shape[0] >= FUSE_OGATE_MIN_TOKENS:
+                with jax.named_scope("pp_oproj"):
+                    stream, f8, fs, logits = _dot_res_ws_pallas(
+                        None,
+                        None,
+                        wo,
+                        i,
+                        _row(sm, S_WO),
+                        stream,
+                        _row(sm, S_ATTN_A),
+                        _row(sm, S_ATTN_B),
+                        _row(sm, S_PRE_FFN),
+                        wr=wrouter[i],
+                        tm=512,
+                        tn=1024,
+                        pin=False,
+                        sv=True,
+                        og=(os_, gate),
+                    )
+            else:
+                with jax.named_scope("pp_ogate"):
+                    a8, as_ = _ogate_pallas(os_, gate)
+                with jax.named_scope("pp_oproj"):
+                    stream, f8, fs, logits = _dot_res_ws_pallas(
+                        a8,
+                        as_,
+                        wo,
+                        i,
+                        _row(sm, S_WO),
+                        stream,
+                        _row(sm, S_ATTN_A),
+                        _row(sm, S_ATTN_B),
+                        _row(sm, S_PRE_FFN),
+                        wr=wrouter[i],
+                        tm=512,
+                        tn=1024,
+                        pin=False,
+                        sv=True,
+                    )
             with jax.named_scope("pp_router_pool"):
                 xe, ids, tw = _dense_pallas(
                     f8,

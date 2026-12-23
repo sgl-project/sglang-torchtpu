@@ -17,6 +17,7 @@ import torch
 
 from sglang_tpu import pp_attention_capacity as capacity
 from sglang_tpu.attention.pallas.batched_rpa import configs, kernel, transposed
+from sglang_tpu.megakernels.muse_megakernel.prefill.pp import experts as ppexperts
 from sglang_tpu.megakernels.muse_megakernel.prefill.pp import rpa as pprpa
 from sglang_tpu.megakernels.muse_megakernel.prefill.pp import stage as ppstage
 
@@ -509,3 +510,115 @@ def test_pp_attention_capacity_matches_muse_pp_prefill_tiles(monkeypatch, global
             runner, backend, mode="decode", num_seqs=8, total_q_tokens=8
         )
         assert cap_dec[1] == 1
+
+
+@pytest.mark.parametrize(
+    "n_tokens,expected_w13,expected_w2",
+    [
+        (1024, ppexperts.FP4_SMALL_W13_TILES, ppexperts.FP4_SMALL_W2_TILES),
+        (2048, ppexperts.FP4_SMALL_W13_TILES, ppexperts.FP4_SMALL_W2_TILES),
+        (4096, ppexperts.FP4_W13_TILES, ppexperts.FP4_W2_TILES),
+        (8192, ppexperts.FP4_W13_TILES, ppexperts.FP4_W2_TILES),
+    ],
+)
+def test_pp_fp4_tile_selection_and_alignment(n_tokens, expected_w13, expected_w2):
+    """Bucket-specialized FP4 MoE tiles preserve 16-row sublane packing alignment."""
+    w13_tiles, w2_tiles = ppexperts._fp4_tiles(n_tokens)
+    assert w13_tiles == expected_w13
+    assert w2_tiles == expected_w2
+    assert w13_tiles[0] % 16 == 0 and w13_tiles[3] % 16 == 0
+    assert w2_tiles[0] % 16 == 0 and w2_tiles[3] % 16 == 0
+    assert w13_tiles[0] % w13_tiles[3] == 0 and w2_tiles[0] % w2_tiles[3] == 0
+    assert ppexperts.W13_SPLIT_MIN_TOKENS == 8192
+    assert ppexperts.W2_LIVE_DMA_MAX_TOKENS == 2048
+    assert ppstage.FUSE_OGATE_MIN_TOKENS == 4096
+
+
+@pytest.mark.parametrize(
+    "sliding_window,expected_bq,expected_groups,expected_max_rows",
+    [
+        (None, 1024, 16, 512),
+        (2048, 512, 8, 256),
+    ],
+)
+def test_pp_rpa_skip_pad_q_group_64_enables_global_and_swa(
+    sliding_window, expected_bq, expected_groups, expected_max_rows
+):
+    """DEFAULT_SKIP_PAD_Q_GROUP=64 enables grouped skipping on both Global and SWA."""
+    with _tpu7x_info():
+        cfgs = _muse_pp_cfg(1024, sliding_window=sliding_window)
+        assert pprpa.DEFAULT_SKIP_PAD_Q_GROUP == 64
+        assert cfgs.bq_sz == expected_bq
+        group_tokens = transposed.skip_group_tokens(cfgs)
+        assert group_tokens == 64
+        assert cfgs.bq_sz % group_tokens == 0
+        assert group_tokens % cfgs.bq_c_sz == 0
+        assert cfgs.bq_sz // group_tokens == expected_groups
+        assert transposed.skips_pad_q(cfgs) is True
+        assert transposed.skip_pad_q_max_rows(cfgs) == expected_max_rows
+
+
+@pytest.mark.parametrize(
+    "q_rows,group_tokens,bq_sz",
+    [
+        (0, 64, 1024),
+        (1, 64, 1024),
+        (63, 64, 1024),
+        (64, 64, 1024),
+        (65, 64, 1024),
+        (127, 64, 1024),
+        (128, 64, 1024),
+        (130, 64, 1024),
+        (192, 64, 1024),
+        (254, 64, 512),
+        (256, 64, 512),
+        (320, 64, 1024),
+        (448, 64, 1024),
+        (508, 64, 1024),
+        (512, 64, 1024),
+        (65, 32, 512),
+        (130, 32, 512),
+        (256, 256, 1024),
+    ],
+)
+def test_grouped_chunk_binary_decomposition_covers_live_chunks(
+    q_rows, group_tokens, bq_sz
+):
+    """4-chunk main loop plus &2 / &1 binary tails partition [0, n_chunks) exactly."""
+    bq_c_sz = 32
+    per_group = group_tokens // bq_c_sz
+    n_groups = bq_sz // group_tokens
+    live_groups = max(1, min((q_rows + group_tokens - 1) // group_tokens, n_groups))
+    n_chunks = live_groups * per_group
+
+    n4 = n_chunks >> 2
+    visited = list(range(0, 4 * n4))
+    base = 4 * n4
+    if per_group % 4 != 0:
+        if (n_chunks & 2) != 0:
+            visited.extend(range(base, base + 2))
+        if (per_group & 1) and (n_chunks & 1) != 0:
+            tail2_off = n_chunks & 2
+            visited.append(base + tail2_off)
+
+    assert visited == list(range(n_chunks))
+    assert n_chunks * bq_c_sz >= max(q_rows, group_tokens)
+    assert n_chunks * bq_c_sz <= bq_sz
+
+
+@pytest.mark.parametrize(
+    "bq_sz,num_kv_heads,expect_roll",
+    [
+        (1024, 2, True),
+        (512, 2, True),
+        (256, 2, False),
+    ],
+)
+def test_masked_tile_roll_threshold_covers_swa_and_global(
+    bq_sz, num_kv_heads, expect_roll
+):
+    """Masked boundary rolling activates at n_qc * num_kv_heads >= 32 (SWA & Global)."""
+    bq_c_sz = 32
+    n_qc = bq_sz // bq_c_sz
+    mask_loop_unroll = 4 if n_qc * num_kv_heads >= 32 else 0
+    assert (mask_loop_unroll == 4) is expect_roll
