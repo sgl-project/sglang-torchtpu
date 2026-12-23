@@ -20,7 +20,8 @@ So both are cut to DECODE_COPY_BYTES per rank:
 
 A transfer costs a rendezvous whatever it moves, so the pieces are not made as
 small as a tensor-parallel prefill's chunks: at 1 MiB a page a 130K-token
-prompt moves as two transfers and a 740K-token one as twelve.
+prompt moves as two transfers and a 740K-token one as twelve. The size is a
+tunable (SGLANG_RAIDEN_DECODE_COPY_MIB) so that the trade can be measured.
 """
 
 from __future__ import annotations
@@ -28,8 +29,9 @@ from __future__ import annotations
 from sglang.srt.runtime_context import get_disagg
 from sglang_tpu.envs import envs
 
-# Bytes of one copy onto a decode rank's chips.
-DECODE_COPY_BYTES = 256 * 1024**2
+# Bytes of one copy onto a decode rank's chips (SGLANG_RAIDEN_DECODE_COPY_MIB,
+# 256 MiB unless set; read once, when the engine starts).
+DECODE_COPY_BYTES = max(1, int(envs.SGLANG_RAIDEN_DECODE_COPY_MIB.get())) * 1024**2
 
 
 def copy_pages(page_bytes: int) -> int:

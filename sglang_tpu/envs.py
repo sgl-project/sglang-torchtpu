@@ -565,6 +565,11 @@ class TpuEnvs:
     SGLANG_TPU_RAIDEN_STAGING_LAYERS = EnvInt(8)
     # Maximum pages per request. 0 derives the limit from the context/window.
     SGLANG_RAIDEN_MAX_BLOCKS = EnvInt(0)
+    # MiB of one copy onto a decode rank's chips behind a pipeline prefill: the
+    # size of a part of a request's closing transfer and of a piece of a
+    # host-cache restore (copy_bound). Smaller keeps the step's own inputs
+    # from waiting behind a copy; each part costs a rendezvous.
+    SGLANG_RAIDEN_DECODE_COPY_MIB = EnvInt(256)
     SGLANG_RAIDEN_SWA_MAX_BLOCKS = EnvInt(0)
     # Context length fallback when --context-length is unset.
     SGLANG_RAIDEN_MAX_MODEL_LEN = EnvInt(8192)

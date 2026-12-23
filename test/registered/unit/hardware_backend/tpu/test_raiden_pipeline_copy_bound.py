@@ -494,6 +494,28 @@ def test_the_landing_line_is_written_once_an_interval_with_the_counts_since(
     assert len(lines(caplog)) == 2
 
 
+def test_copy_size_is_a_tunable(monkeypatch):
+    """SGLANG_RAIDEN_DECODE_COPY_MIB sets the bytes of one copy when the engine
+    starts; unset, a copy is 256 MiB."""
+    import importlib
+
+    from sglang_tpu.envs import envs
+
+    mib = 1024**2
+    assert envs.SGLANG_RAIDEN_DECODE_COPY_MIB.get() == 256
+    try:
+        with envs.SGLANG_RAIDEN_DECODE_COPY_MIB.override(64):
+            importlib.reload(copy_bound)
+            assert copy_bound.DECODE_COPY_BYTES == 64 * mib
+            assert copy_bound.copy_pages(mib) == 64
+        with envs.SGLANG_RAIDEN_DECODE_COPY_MIB.override(0):
+            importlib.reload(copy_bound)
+            assert copy_bound.DECODE_COPY_BYTES == mib  # never less than 1 MiB
+    finally:
+        importlib.reload(copy_bound)
+    assert copy_bound.DECODE_COPY_BYTES == 256 * mib
+
+
 def test_copy_pages():
     mib = 1024**2
     assert copy_bound.DECODE_COPY_BYTES == 256 * mib
