@@ -201,6 +201,8 @@ class RaidenKVManager(
     _draft_swa_sidecar: Optional[Any] = None
     _draft_engine_max_blocks = 0
     draft_raiden_endpoint: Optional[str] = None
+    # The PD hidden pool's trailing full tensors (RaidenKVCacheGroups.num_hidden_full).
+    _num_hidden_full = 0
     # State engine: one row per request for GDN, or multi-page request rings for DSV4.
     _state_engine: Optional[Any] = None
     _state_kv_caches: Tuple[Any, ...] = ()
@@ -473,6 +475,18 @@ class RaidenKVManager(
         mapping pairs a decode rank with only the prefill ranks whose heads it
         holds."""
         super()._resolve_rank_mapping(info)
+        if self._num_hidden_full and not self._pipeline_enabled:
+            # Each rank holds its heads' slices of the rows (PdHiddenPool), which
+            # a page pull pairs only between equal attention-TP ranks.
+            if info.attn_tp_size != self.attn_tp_size or info.pp_size != 1:
+                raise NotImplementedError(
+                    "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL moves the draft hidden rows "
+                    "by page between equal attention TP only (prefill "
+                    f"{info.attn_tp_size} x {info.pp_size} stages, decode "
+                    f"{self.attn_tp_size}); otherwise use the Raiden pipeline "
+                    "transfer (a PP prefill, and "
+                    f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name} on the decode)."
+                )
         if (
             self._pipeline_enabled
             and self.disaggregation_mode == DisaggregationMode.DECODE
@@ -529,12 +543,7 @@ class RaidenKVManager(
             and self._committed_state_row is None
         ):
             raise RuntimeError("Raiden GDN state tensors need a committed-row mapping")
-        if kv_caches.num_hidden_full and not self._pipeline_enabled:
-            raise NotImplementedError(
-                "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL moves the draft hidden rows as a "
-                "named layer pool; it needs the Raiden pipeline transfer (a PP "
-                "prefill, and SGLANG_RAIDEN_PIPELINE_TRANSFER on the decode)."
-            )
+        self._num_hidden_full = kv_caches.num_hidden_full
         if self._pipeline_enabled:
             if self._unified_swa_pool is not None:
                 raise NotImplementedError(

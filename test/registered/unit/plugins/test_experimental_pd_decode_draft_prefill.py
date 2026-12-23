@@ -60,8 +60,9 @@ def _pool(attn_tp_size: int, group=None) -> PdHiddenPool:
 class _FakeGroup:
     """all_gather over ranks whose local tensors are given up front."""
 
-    def __init__(self, per_rank: list[torch.Tensor]) -> None:
+    def __init__(self, per_rank: list[torch.Tensor], rank_in_group: int = 0) -> None:
         self.per_rank = per_rank
+        self.rank_in_group = rank_in_group
 
     def all_gather(self, tensor: torch.Tensor, dim: int) -> torch.Tensor:
         return torch.cat(self.per_rank, dim=dim)
@@ -117,6 +118,29 @@ class TestPdHiddenPool(CustomTestCase):
         decode = _pool(attn_tp_size=tp, group=group)
         self.assertEqual(decode.buffer.shape[2], 1)
         self.assertTrue(torch.equal(decode.read(loc), hidden))
+
+    def test_tp_prefill_ranks_keep_the_slices_their_decode_ranks_read(self):
+        """At equal attention TP, Raiden's page pull hands decode rank r the
+        pages of prefill rank r, so that prefill rank keeps only its heads."""
+        slots = [1, 2, 3, 12]
+        loc = torch.tensor(slots)
+        hidden = torch.randn(len(slots) + 2, FEATURE).to(torch.bfloat16)
+        # 16 ranks over 8 heads: each pair of ranks holds one head.
+        for tp in (2, 16):
+            prefill = [
+                _pool(attn_tp_size=tp, group=_FakeGroup([], rank)) for rank in range(tp)
+            ]
+            for pool in prefill:
+                pool.write(hidden, segments=pool.write_segments(loc, hidden.shape[0]))
+            pulled = [
+                pool.buffer.flatten(0, 1)[loc].reshape(1, len(slots), -1)
+                for pool in prefill
+            ]
+            decode = _pool(attn_tp_size=tp, group=_FakeGroup(pulled))
+            decode.buffer.copy_(prefill[0].buffer)
+            self.assertTrue(
+                torch.equal(decode.read(loc), hidden[: len(slots)]), f"tp={tp}"
+            )
 
 
 class TestRaidenCarriesHiddenNotDraftKv(CustomTestCase):
@@ -185,6 +209,29 @@ class TestRaidenCarriesHiddenNotDraftKv(CustomTestCase):
                 pools, groups.full, layout, ships_pd_hidden=False
             ),
         )
+
+    def test_a_page_pull_carries_the_rows_only_between_equal_attention_tp(self):
+        """Each rank ships its heads' slices, which a page pull pairs rank to rank."""
+        from sglang.srt.disaggregation.common.conn import CommonKVManager
+        from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
+
+        def resolve(*, src_tp: int, src_pp: int = 1, hidden: int = 1) -> None:
+            mgr = object.__new__(RaidenKVManager)
+            mgr._num_hidden_full, mgr._pipeline_enabled = hidden, False
+            mgr.attn_tp_size = 8
+            info = SimpleNamespace(pp_size=src_pp, attn_tp_size=src_tp, attn_cp_size=1)
+            with patch.object(
+                CommonKVManager, "_resolve_rank_mapping", lambda self, info: None
+            ):
+                mgr._resolve_rank_mapping(info)
+
+        resolve(src_tp=8)
+        resolve(src_tp=4, hidden=0)
+        for src_tp, src_pp in ((4, 1), (16, 1), (8, 2)):
+            with self.assertRaisesRegex(
+                NotImplementedError, "SGLANG_RAIDEN_PIPELINE_TRANSFER"
+            ):
+                resolve(src_tp=src_tp, src_pp=src_pp)
 
     def test_without_the_flag_the_draft_pool_travels(self):
         target = SimpleNamespace(
