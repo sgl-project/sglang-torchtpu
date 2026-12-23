@@ -21,6 +21,8 @@ from sglang_tpu.pallas_export import get_tpu_info_or_none
 
 # Stage up to 128 touched pages, stopping at the sorted invalid-record tail.
 PACKED_FP8_WRITE_BATCH = 128
+# Cap per-call tokens so the 4 prefetched int32 SMEM arrays stay well under 1 MiB.
+PACKED_FP8_MAX_SMEM_TOKENS = 32768
 
 
 def quantize_index_rows(values: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -238,6 +240,18 @@ def write_packed_pages(
         return _write_packed_pages_cpu(
             cache, pages, columns, values, page_stride=page_stride
         )
+    if count > PACKED_FP8_MAX_SMEM_TOKENS:
+        for start in range(0, count, PACKED_FP8_MAX_SMEM_TOKENS):
+            end = min(start + PACKED_FP8_MAX_SMEM_TOKENS, count)
+            cache = write_packed_pages(
+                cache,
+                pages[start:end],
+                columns[start:end],
+                values[start:end],
+                page_stride=page_stride,
+                interpret=interpret,
+            )
+        return cache
     num_pages, _, _, _, _ = cache_layout(
         cache.shape,
         cache.dtype,

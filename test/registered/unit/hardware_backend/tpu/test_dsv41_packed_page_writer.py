@@ -212,5 +212,47 @@ def test_fused_prepare_in_exported_index_k_write(page_stride, pool_spec):
     assert "indexer_sorted_fp8_prepare" not in exported_kernels(True, 200)
 
 
+def test_write_packed_pages_chunks_above_smem_cap():
+    """Writes exceeding PACKED_FP8_MAX_SMEM_TOKENS split into SMEM-safe chunks."""
+    from jax import export
+
+    from sglang_tpu.kernels.index_selection.fp8 import cache as fp8_cache
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    rng = np.random.default_rng(7)
+    num_pages, page_size, head_dim = 8, 128, 128
+    count = 300
+    cache0 = jnp.zeros(cache_shape(num_pages, page_size, head_dim), jnp.uint8)
+    slots = rng.choice(num_pages * page_size, size=count, replace=False).astype(
+        np.int32
+    )
+    pages = jnp.asarray(slots // page_size)
+    columns = jnp.asarray(slots % page_size)
+    values = jnp.asarray(rng.integers(0, 1 << 20, size=(count, 33), dtype=np.int32))
+    expected = fp8_cache.write_packed_pages(
+        cache0, pages, columns, values, interpret=True
+    )
+    with patch.object(fp8_cache, "PACKED_FP8_MAX_SMEM_TOKENS", 128):
+        chunked = fp8_cache.write_packed_pages(
+            cache0, pages, columns, values, interpret=True
+        )
+    np.testing.assert_array_equal(np.asarray(chunked), np.asarray(expected))
+
+    # 65536 tokens (512 pages x 128) must split into 2 calls so SMEM stays < 1 MiB.
+    with (
+        patch(
+            "sglang_tpu.pallas_export.get_pallas_tpu_device_kind",
+            return_value="TPU7x",
+        ),
+        tpu_info_for_cpu_export(),
+    ):
+        ir = export.export(jax.jit(fp8_cache.write_index_keys), platforms=("tpu",))(
+            jax.ShapeDtypeStruct(cache_shape(512, 128, 128), jnp.uint8),
+            jax.ShapeDtypeStruct((65536,), jnp.int32),
+            jax.ShapeDtypeStruct((65536, 128), jnp.bfloat16),
+        ).mlir_module()
+    assert ir.count('kernel_name = "write_packed_fp8_pages"') == 2
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
