@@ -2359,7 +2359,17 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         c.qblock,
                         compute_amax=bool(c.y_quant),
                     )
-                    if j == 1:
+                    if (
+                        use_uniform_issue
+                        and (c.rows == 128 or not split_rows8(c))
+                        and use_w13_packed
+                    ):
+                        # Retire each slot immediately after its last W2/scale read:
+                        # slots[0] != slots[1] and both semaphores were consumed at
+                        # pair entry, so expert A's replacement DMA overlaps B.w2
+                        # and A's output pack/scatter with zero extra VMEM or IMEM.
+                        issue_one_direct(i + nslot + j, slots[j])
+                    elif j == 1:
                         _issue_pair_end()
                     yp_j = _pack_y_tiles(y_tiles, amax_j, c)
                     off_j, cnt_j = offs[j], cnts[j]
