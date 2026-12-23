@@ -1091,6 +1091,9 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 local_shape=shape,
                 global_shape=shape,
                 dtype=torch.bfloat16,
+                mesh_shape=[1, 1],
+                sharding_spec=["", ""],
+                global_shard_indices=[0],
                 first_expert=None,
             )
 
