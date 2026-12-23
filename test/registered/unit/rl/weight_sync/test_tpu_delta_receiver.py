@@ -9,7 +9,7 @@ import time
 import unittest
 import uuid
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import torch
@@ -499,14 +499,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 body=_u8(a0).tobytes(),
                 adler32=0xDEADBEEF,
             )
-            _send_done(
-                s0,
-                stream_id=stream_id,
-                base_version=2,
-                target_version=3,
-                sender_rank=0,
-                shard_count=1,
-            )
+            # A corrupt shard closes the connection immediately, before DONE.
         with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
             receiver.install(target_version=3, timeout_s=5.0)
         self.assertEqual(receiver.committed_version, 2)
@@ -567,14 +560,6 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 encoding=enc,
                 body=body,
                 adler32=0xDEADBEEF,
-            )
-            _send_done(
-                s1,
-                stream_id=stream_id,
-                base_version=2,
-                target_version=3,
-                sender_rank=1,
-                shard_count=1,
             )
         with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
             receiver.install(target_version=3, timeout_s=5.0)
@@ -1010,6 +995,44 @@ class TestTpuDeltaReceiver(CustomTestCase):
         self.assertEqual(receiver.committed_version, 1)
         self.assertEqual(float(receiver._mirror["scalar"].item()), 3.5)
 
+    def test_handler_validates_model_dtype_before_replacing_receiver(self) -> None:
+        previous = Mock()
+        key = tpu_delta_handlers._DELTA_RECEIVER_KEY
+        runner = SimpleNamespace(
+            model=torch.nn.Linear(4, 4, bias=False, dtype=torch.float16),
+            model_config=SimpleNamespace(quantization=None, dtype=torch.float16),
+        )
+        ctx = PluginWeightUpdateContext(
+            runners=[("target", runner)], tp_rank=0, tp_size=1, state={key: previous}
+        )
+        payload = {
+            "controller_address": "127.0.0.1:1",
+            "job_name": "eng0",
+            "stream_id": uuid.uuid4().hex,
+            "bind_ip": "127.0.0.1",
+            "weight_shapes": {"w": [4, 4], "A_log": [4]},
+            "weight_dtypes": {"w": "bfloat16", "A_log": "float32"},
+        }
+        with (
+            patch.object(tpu_delta_handlers, "get_parallel", return_value=_parallel()),
+            patch.object(tpu_delta_handlers, "get_exec", return_value=_exec_config()),
+            patch.object(tpu_delta_handlers, "TpuDeltaReceiver") as create_receiver,
+        ):
+            with self.assertRaisesRegex(ValueError, "BF16.*float16"):
+                tpu_delta_handlers.init_receiver(context=ctx, payload=payload)
+            previous.shutdown.assert_not_called()
+            create_receiver.assert_not_called()
+            self.assertIs(ctx.state[key], previous)
+
+            runner.model_config.dtype = torch.bfloat16
+            runner.model.bfloat16()
+            tpu_delta_handlers.init_receiver(context=ctx, payload=payload)
+            previous.shutdown.assert_called_once_with()
+            self.assertIs(ctx.state[key], create_receiver.return_value)
+            self.assertEqual(
+                create_receiver.call_args.kwargs["weight_dtypes"]["A_log"], "float32"
+            )
+
     def test_handler_rejects_quantized_and_bool_version(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
         runner = SimpleNamespace(
@@ -1076,7 +1099,17 @@ class TestTpuDeltaReceiver(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "transfer_timeout_s"):
                 tpu_delta_handlers.init_receiver(
                     context=PluginWeightUpdateContext(
-                        runners=[("target", SimpleNamespace(model=model))],
+                        runners=[
+                            (
+                                "target",
+                                SimpleNamespace(
+                                    model=model,
+                                    model_config=SimpleNamespace(
+                                        quantization=None, dtype=torch.bfloat16
+                                    ),
+                                ),
+                            )
+                        ],
                         tp_rank=0,
                         tp_size=1,
                         state={},

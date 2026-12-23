@@ -7,6 +7,8 @@ import logging
 import os
 from typing import Any
 
+import torch
+
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.managers.scheduler_components.weight_updater import (
     PluginWeightUpdateContext,
@@ -63,10 +65,17 @@ def init_receiver(
         )
 
     runner = _target_runner(context)
-    quantization = getattr(getattr(runner, "model_config", None), "quantization", None)
+    model_config = runner.model_config
+    quantization = model_config.quantization
     if quantization is not None:
         raise ValueError(
             f"tpu-delta requires unquantized BF16 rollout engines, got quantization={quantization!r}"
+        )
+    # The wire also carries FP32 auxiliary tensors. Check the resolved model
+    # dtype here, before tearing down a working receiver.
+    if model_config.dtype != torch.bfloat16:
+        raise ValueError(
+            f"tpu-delta requires a BF16 rollout model, got dtype={model_config.dtype}"
         )
     prev: TpuDeltaReceiver | None = context.state.pop(_DELTA_RECEIVER_KEY, None)
     if prev is not None:
