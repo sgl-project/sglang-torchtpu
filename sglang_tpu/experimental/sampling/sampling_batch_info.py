@@ -66,6 +66,14 @@ class HostPaddedSamplingInfo(SamplingBatchInfo):
             len(self) + len(other),
         )
 
+    def set_row_seeds(self, seeds: torch.Tensor) -> None:
+        """Attach [len(self)] int64 host row seeds, padded to the current bucket."""
+        rows = self.temperatures.shape[0]
+        pin = is_pin_memory_available(self.device)
+        self.sampling_seed = _pad_host_rows(
+            seeds, rows, _PARAM_FILLS["sampling_seed"], pin
+        )
+
     def _live_host_params(self) -> dict[str, torch.Tensor]:
         return {
             name: value[: self.real_batch_size]

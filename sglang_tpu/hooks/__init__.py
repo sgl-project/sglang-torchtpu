@@ -128,6 +128,7 @@ from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
 from sglang_tpu.hooks.raiden_trace_request_ids import (
     hook_specs as raiden_trace_request_ids_hooks,
 )
+from sglang_tpu.hooks.request_seeds import hook_specs as request_seeds_hooks
 from sglang_tpu.hooks.routed_experts_capture import (
     device_cache_on_every_rank,
     skip_readback_without_host_cache,
@@ -618,6 +619,8 @@ HOOKS.extend(compile_boundary_hooks())
 HOOKS.extend(qwen3_moe_qk_norm_rope_hooks())
 
 HOOKS.extend(dflash_draft_tokens_hooks())
+
+HOOKS.extend(request_seeds_hooks())
 
 _registered = False
 

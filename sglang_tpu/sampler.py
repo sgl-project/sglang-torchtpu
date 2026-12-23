@@ -30,6 +30,10 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.fused_eager import fused_eager_ops, submit
+from sglang_tpu.sampling.request_seeds import (
+    filter_probs_reference,
+    seeded_exponential_race,
+)
 from sglang_tpu.top_k import (
     PallasDistributedTopKConfig,
     TpuVocabShard,
@@ -673,6 +677,69 @@ class TpuOutputLogprobProcessor(OutputLogprobProcessor):
         )
 
 
+def _positions_at_rows(
+    positions: torch.Tensor, rows: int, device: torch.device
+) -> torch.Tensor:
+    """[rows] positions on device: live rows first, padded rows at 0.
+
+    A prefill passes the live rows' seq_lens - 1 while sampling runs at the
+    batch bucket; padded rows' draws are discarded.
+    """
+    live = positions.shape[0]
+    if live > rows:
+        positions = positions[:rows]
+    elif live < rows:
+        positions = torch.nn.functional.pad(positions, (0, rows - live))
+    return positions.to(device, non_blocking=True)
+
+
+def sample_seeded_rows(
+    probs: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    positions: torch.Tensor,
+    capture_rows: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, Optional[_SamplingMaskCapture]]:
+    """Each row draws from its seed's stream at its position (request_seeds).
+
+    TpuSampler and, through hooks/request_seeds.py, core's samplers draw
+    seeded batches here.
+
+    Every filter runs, rows that set none carrying no-op values, so a row's
+    token depends only on its own parameters, and a seeded batch is one
+    program per shape. Greedy rows (top_k 1) keep only their argmax.
+    """
+    positions = _positions_at_rows(positions, probs.shape[0], probs.device)
+    if _use_bsearch_filtering(probs):
+        from sglang_tpu.sampling_mask import tpu_filter_probs
+
+        filtered = tpu_filter_probs(
+            probs,
+            sampling_info.top_ks,
+            sampling_info.top_ps,
+            sampling_info.min_ps,
+            need_top_k=True,
+            need_top_p=True,
+            need_min_p=True,
+        )
+    else:
+        filtered = filter_probs_reference(
+            probs, sampling_info.top_ks, sampling_info.top_ps, sampling_info.min_ps
+        )
+    # The draw hashes its uniforms instead of drawing them, so the region
+    # keeps one cache key and fuses into one program.
+    with fused_eager_ops(probs.device.type == "tpu") as fused:
+        batch_next_token_ids = seeded_exponential_race(
+            filtered, sampling_info.sampling_seed, positions
+        ).to(torch.int32)
+    if fused:
+        submit((batch_next_token_ids,))
+    return batch_next_token_ids, (
+        None
+        if capture_rows is None
+        else _capture_sampling_mask(filtered, batch_next_token_ids, capture_rows)
+    )
+
+
 class TpuSampler(Sampler):
     """Consume a pre-gather global TopK for eligible TPU sampling batches.
     Every other batch delegates to the full-vocabulary sampler implementation."""
@@ -722,13 +789,6 @@ class TpuSampler(Sampler):
             )
             if padded_rows and not can_use_padded:
                 raise ValueError("This sampling mode requires live-row logits")
-            if (
-                sampling_info.sampling_seed is not None
-                and positions.shape[0] != physical_rows
-            ):
-                raise ValueError(
-                    "Seeded sampling positions must match physical logits rows"
-                )
             # The producer retains physical logits and forward metadata. Never
             # slice or re-pad them here. Only CPU parameters need materializing
             # at the producer's extent (prefill can use a fixed batch cap).
@@ -846,12 +906,12 @@ class TpuSampler(Sampler):
 
         capture_rows = sampling_info.sampling_mask_batch_indices
 
+        if sampling_info.sampling_seed is not None:
+            return sample_seeded_rows(probs, sampling_info, positions, capture_rows)
+
         if simple_sampling_case:
             batch_next_token_ids = sampling_from_probs_torch(
-                probs,
-                sampling_seed=sampling_info.sampling_seed,
-                positions=positions,
-                unseeded_sampling_fn=sample_exponential_race,
+                probs, unseeded_sampling_fn=sample_exponential_race
             )
             return batch_next_token_ids, (
                 None
@@ -867,7 +927,6 @@ class TpuSampler(Sampler):
             and 1 < top_k <= MAX_DISTRIBUTED_TOP_K
             # A Python k compiles per value; HOST_PADDED stays on the warmed tensor-k path.
             and not is_host_padded(sampling_info)
-            and sampling_info.sampling_seed is None
             and sampling_info.need_top_k_sampling
             and (not needs_top_p_or_min_p or _use_bsearch_filtering(probs))
         ):
@@ -908,7 +967,7 @@ class TpuSampler(Sampler):
                 )
             )
 
-        if sampling_info.sampling_seed is None and _use_bsearch_filtering(probs):
+        if _use_bsearch_filtering(probs):
             # Sort-free path: the torch fallback below needs a full-vocab sort
             # plus boolean-mask scatters, which run eagerly on TPU at ~415 ms
             # per decode step. The binary-search mask is one compiled program.
@@ -932,7 +991,7 @@ class TpuSampler(Sampler):
                 )
             )
 
-        # Seeded (deterministic) sampling keeps the sort-based reference path.
+        # Without the binary-search filter: core's sort-based reference path.
         sample_result = top_k_top_p_min_p_sampling_from_probs_torch(
             probs,
             sampling_info.top_ks,

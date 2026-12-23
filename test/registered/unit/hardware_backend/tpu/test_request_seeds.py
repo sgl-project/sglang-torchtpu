@@ -1,0 +1,223 @@
+"""Per-request sampling seeds: the seeded race, the batch hooks, the TPU sampler
+and the spec worker's seeded acceptance, on CPU."""
+
+import pkgutil
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
+
+import torch
+
+from sglang.srt.layers.sampler import Sampler
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.test.ci.ci_register import register_tpu_ci
+from sglang_tpu.experimental.sampling.sampling_batch_info import (
+    HostPaddedSamplingInfo,
+)
+from sglang_tpu.hooks import request_seeds as hooks
+from sglang_tpu.sampler import TpuSampler
+from sglang_tpu.sampling.request_seeds import (
+    filter_probs_reference,
+    seeded_exponential_race,
+    seeded_uniforms,
+    user_seed,
+)
+
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
+
+V = 80
+
+
+def _cpu_filter(probs, top_ks, top_ps, min_ps, **_):
+    return filter_probs_reference(probs, top_ks, top_ps, min_ps)
+
+
+def _info(rows, seeds=None, cls=SamplingBatchInfo, **extra):
+    return cls(
+        temperatures=torch.ones(rows, 1),
+        top_ps=torch.ones(rows),
+        top_ks=torch.full((rows,), TOP_K_ALL, dtype=torch.int32),
+        min_ps=torch.zeros(rows),
+        sampling_seed=seeds,
+        is_all_greedy=False,
+        is_any_greedy=False,
+        need_top_p_sampling=False,
+        need_top_k_sampling=False,
+        need_min_p_sampling=False,
+        vocab_size=V,
+        device="cpu",
+        penalizer_orchestrator=MagicMock(is_required=False),
+        **extra,
+    )
+
+
+def _host_padded(live, seeds=None):
+    info = _info(
+        4,
+        cls=HostPaddedSamplingInfo,
+        host_pad_bs=lambda n: 4 if n <= 4 else 8,
+        real_batch_size=live,
+    )
+    if seeds is not None:
+        info.set_row_seeds(torch.tensor(seeds))
+    return info
+
+
+class TestSeededRace(unittest.TestCase):
+    def test_draws_follow_the_probabilities(self):
+        p = torch.tensor([0.5, 0.3, 0.15, 0.05, 0.0])
+        n = 40000
+        for name, seeds, positions in (
+            ("over seeds", torch.arange(n), torch.full((n,), 7)),
+            ("over positions", torch.full((n,), 7), torch.arange(n)),
+        ):
+            with self.subTest(name):
+                draws = seeded_exponential_race(p.expand(n, -1), seeds, positions)
+                freq = torch.bincount(draws, minlength=5).float() / n
+                torch.testing.assert_close(freq[:4], p[:4], atol=0.012, rtol=0)
+                self.assertEqual(int(freq[4] * n), 0)
+
+    def test_a_row_depends_only_on_its_seed_position_and_probs(self):
+        torch.manual_seed(0)
+        probs = torch.softmax(torch.randn(6, V), dim=-1)
+        seeds = torch.tensor([3, 3, -9, 2**62, 0, 3])
+        positions = torch.tensor([11, 12, 11, 5, 0, 11])
+        draws = seeded_exponential_race(probs, seeds, positions)
+        order = torch.tensor([5, 2, 0, 4, 1, 3])
+        permuted = seeded_exponential_race(probs[order], seeds[order], positions[order])
+        self.assertEqual(permuted.tolist(), draws[order].tolist())
+        alone = seeded_exponential_race(probs[3:4], seeds[3:4], positions[3:4])
+        self.assertEqual(alone.tolist(), draws[3:4].tolist())
+        # Another seed or position is another stream.
+        streams = {
+            tuple(
+                seeded_uniforms(torch.tensor([s]), torch.tensor([q]), torch.arange(V))[
+                    0
+                ].tolist()
+            )
+            for s, q in ((3, 11), (4, 11), (3, 12), (-3, 11))
+        }
+        self.assertEqual(len(streams), 4)
+
+    def test_uniforms_stay_inside_the_open_interval(self):
+        seeds = torch.tensor([0, -1, 2**63 - 1, -(2**63), user_seed(-5)])
+        u = seeded_uniforms(seeds, torch.arange(5), torch.arange(4096))
+        self.assertGreater(float(u.min()), 0.0)
+        self.assertLess(float(u.max()), 1.0)
+        self.assertGreaterEqual(user_seed(-5), 0)
+
+    def test_racing_candidates_by_token_id_draws_the_full_race(self):
+        torch.manual_seed(1)
+        probs = torch.softmax(torch.randn(8, V) * 2, dim=-1)
+        top_p, top_ids = probs.topk(10, dim=-1)
+        kept = torch.zeros_like(probs).scatter(1, top_ids, top_p)
+        seeds, positions = torch.arange(8) * 977, torch.arange(8) + 40
+        full = seeded_exponential_race(kept, seeds, positions)
+        chosen = seeded_exponential_race(top_p, seeds, positions, token_ids=top_ids)
+        self.assertEqual(
+            top_ids.gather(1, chosen[:, None])[:, 0].tolist(), full.tolist()
+        )
+
+
+class TestSeedHooks(unittest.TestCase):
+    def test_attaches_seeds_only_to_batches_with_a_seeded_request(self):
+        def batch(*seeds, spec=False):
+            return SimpleNamespace(
+                reqs=[
+                    SimpleNamespace(sampling_params=SimpleNamespace(sampling_seed=s))
+                    for s in seeds
+                ],
+                spec_algorithm=SimpleNamespace(is_none=lambda: not spec),
+            )
+
+        def original(cls, batch, vocab_size, *, sampling_params_on_cpu=False):
+            return _info(len(batch.reqs))
+
+        info = hooks.attach_request_seeds(
+            original, SamplingBatchInfo, batch(None, None), V
+        )
+        self.assertIsNone(info.sampling_seed)
+        info = hooks.attach_request_seeds(
+            original, SamplingBatchInfo, batch(None, -5, 7), V
+        )
+        seeds = info.sampling_seed
+        self.assertEqual(seeds.dtype, torch.int64)
+        self.assertLess(int(seeds[0]), 0)
+        self.assertEqual(seeds[1:].tolist(), [user_seed(-5), 7])
+        info = hooks.attach_request_seeds(
+            original, SamplingBatchInfo, batch(7, spec=True), V
+        )
+        self.assertIsNone(info.sampling_seed)
+
+    def test_merge_fills_and_filter_drops_for_both_info_classes(self):
+        for name, make in (
+            ("core", lambda live, seeds=None: _info(live, seeds)),
+            ("host padded", _host_padded),
+        ):
+            with self.subTest(name):
+                seeded = make(2, torch.tensor([5, 6]) if name == "core" else [5, 6])
+                plain = make(1)
+                hooks.merge_request_seeds(SamplingBatchInfo.merge_batch, plain, seeded)
+                self.assertEqual(len(plain), 3)
+                live = plain.sampling_seed[:3]
+                self.assertLess(int(live[0]), 0)
+                self.assertEqual(live[1:].tolist(), [5, 6])
+                hooks.filter_request_seeds(
+                    SamplingBatchInfo.filter_batch, plain, [0, 2], torch.tensor([0, 2])
+                )
+                self.assertEqual(plain.sampling_seed[1].item(), 6)
+                hooks.filter_request_seeds(
+                    SamplingBatchInfo.filter_batch, plain, [0], torch.tensor([0])
+                )
+                self.assertIsNone(plain.sampling_seed)
+
+    def test_hook_targets_exist(self):
+        for target, _, _ in hooks.hook_specs():
+            self.assertTrue(callable(pkgutil.resolve_name(target)), target)
+
+
+class TestTpuSamplerSeeded(unittest.TestCase):
+    def test_tokens_follow_the_row_and_respect_its_filters(self):
+        torch.manual_seed(2)
+        probs = torch.softmax(torch.randn(4, V) * 2, dim=-1)
+        info = _info(4, torch.tensor([11, 12, 11, 13]))
+        info.top_ks = torch.tensor([TOP_K_ALL, 3, TOP_K_ALL, 1], dtype=torch.int32)
+        info.top_ps = torch.tensor([1.0, 1.0, 0.5, 1.0])
+        sampler = object.__new__(TpuSampler)
+        # Live-row positions pad to the sampled rows.
+        ids, _ = sampler._sample_from_probs(probs, info, torch.tensor([7, 7, 7]), True)
+        self.assertEqual(ids.dtype, torch.int32)
+        self.assertIn(int(ids[1]), probs[1].topk(3).indices.tolist())
+        self.assertEqual(int(ids[3]), int(probs[3].argmax()))
+        sorted_p, order = probs[2].sort(descending=True)
+        nucleus = order[: int((sorted_p.cumsum(0) - sorted_p < 0.5).sum())]
+        self.assertIn(int(ids[2]), nucleus.tolist())
+        swapped = _info(2, torch.tensor([12, 11]))
+        swapped.top_ks = torch.tensor([3, TOP_K_ALL], dtype=torch.int32)
+        again, _ = sampler._sample_from_probs(
+            probs[[1, 0]], swapped, torch.tensor([7, 7]), True
+        )
+        self.assertEqual(again.tolist(), ids[[1, 0]].tolist())
+
+    def test_core_samplers_draw_seeded_rows_as_the_tpu_sampler(self):
+        probs = torch.softmax(torch.randn(3, V), dim=-1)
+        info = _info(3, torch.tensor([5, 6, 5]))
+        positions = torch.tensor([4, 4, 9])
+        core = object.__new__(Sampler)
+        ids, _ = hooks.sample_seeded_batches(
+            Sampler._sample_from_probs, core, probs, info, positions, True
+        )
+        tpu = object.__new__(TpuSampler)
+        want, _ = tpu._sample_from_probs(probs, info, positions, True)
+        self.assertEqual(ids.tolist(), want.tolist())
+        info.sampling_seed = None
+        original = Mock(return_value="unseeded")
+        self.assertEqual(
+            hooks.sample_seeded_batches(original, core, probs, info, positions, True),
+            "unseeded",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
