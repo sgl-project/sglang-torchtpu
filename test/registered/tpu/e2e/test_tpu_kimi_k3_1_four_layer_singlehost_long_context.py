@@ -12,6 +12,13 @@ context) with input logprobs on, and for prompts of 128K, 512K and 1M tokens:
   different kernels (chunked sparse-MLA prefill with the DSA indexer token split,
   and the single-token decode with its own indexer top-k), so their agreement
   checks the MLA pages, index keys and KDA state at every length.
+
+The two paths round differently (chunked and single-token kernels, keys read back
+from the fp8 cache), so on this model a token's two logprobs differ by 0.15 nats
+on average (up to 0.79) at short contexts too, and greedy tokens flip at top-2
+margins up to 0.25.
+A corrupted DSA top-k (libtpu 0.0.50's SparseCore fault) moved them by 1.10-1.65
+nats on average and 4.4-5.9 at the worst token.
 """
 
 import os
@@ -33,7 +40,9 @@ register_tpu_ci(
 BASE_URL = os.environ.get("BASE_URL", "http://127.0.0.1:30000")
 TIMEOUT = 3600
 NEW_TOKENS = 32
-NEAR_TIE_NATS = 0.1
+NEAR_TIE_NATS = 0.3
+MEAN_NATS = 0.3
+MAX_NATS = 1.5
 # Ordinary text tokens: below the tokenizer's special tokens.
 TOKEN_RANGE = (1000, 160000)
 
@@ -114,8 +123,8 @@ class TestKimiK31FourLayerLongContext(TPULauncherTestCase):
             flush=True,
         )
         self.assertEqual(flips, [])
-        self.assertLess(mean, 0.1)
-        self.assertLess(worst, 0.5)
+        self.assertLess(mean, MEAN_NATS)
+        self.assertLess(worst, MAX_NATS)
 
     def test_a_128k(self):
         self.check_context(131072 - 77)
