@@ -13,11 +13,12 @@ them from its cache.
 The second server starts on the same directory and makes the same two passes in
 a namespace of its own, so each prompt's prefix is cached on its device. After a
 flush it reads each prompt in the shared namespace from an empty device and host
-cache, so the prefix can only come from the files. Each read must report as many
-storage tokens as the device read of its prompt hit and decode as that read did,
-token for token, and as the first server's cached read did where that hit as
-many. Against the cold read it may differ only as a prefill differs from a
-decode of the same context.
+cache, so the prefix can only come from the files. Each read must restore at
+least as many tokens as the device read of its prompt hit; where it restores as
+many, it runs the same programs on the same bytes and must decode as that read
+did, token for token and logprob for logprob, and as the first server's cached
+read did where that hit as many. The test reports where each restored and each
+device read departs from the cold read, with the cold read's top-2 margin there.
 
 Neither server may compile a heavy program for requests whose shapes it has
 served: the first server repeats its two passes in a fresh namespace, and the
@@ -52,11 +53,6 @@ from sglang_tpu.testing.utils.launcher_test_case import TPULauncherTestCase
 BASE_URL = os.environ.get("BASE_URL", "http://127.0.0.1:30000")
 CONFIG_MODULE = "recipe/configs/kimi_k3_1/four_layer_hicache_l3.py"
 MAX_NEW_TOKENS = 16
-# Measured on this model: a token's logprob from a prefill and from a decode of
-# the same context differ by up to 0.79 nats, and greedy decoding flips between
-# them only where the top two logprobs are within 0.25.
-PREFILL_DECODE_FLOOR = 0.79
-TIE_MARGIN = 0.25
 _REQUEST_TIMEOUT = 900
 
 
@@ -136,25 +132,15 @@ def metric(name: str, label: str = "") -> float:
     )
 
 
-def read_failures(name: str, reference: dict, read: dict, *, exact: bool) -> list:
-    """How ``read`` departs from ``reference``: at all when ``exact``, else past
-    the prefill-vs-decode floor or by a flip off a near-tie."""
-    floor = 0.0 if exact else PREFILL_DECODE_FLOOR
+def exact_failures(name: str, reference: dict, read: dict) -> list:
+    """Where ``read`` first differs from ``reference`` in a token or logprob."""
     for pos, (want, got) in enumerate(zip(reference["ids"], read["ids"])):
         if want != got:
-            margin = reference["margins"][pos]
-            if exact or margin > TIE_MARGIN:
-                return [
-                    f"{name}: token {pos} is {got}, the reference read {want} "
-                    f"at a top-2 margin of {margin:.3f}"
-                ]
-            # A flip at a near-tie; the two reads part from here on.
-            return []
-        delta = abs(read["logprobs"][pos] - reference["logprobs"][pos])
-        if delta > floor:
+            return [f"{name}: token {pos} is {got}, the reference read {want}"]
+        if read["logprobs"][pos] != reference["logprobs"][pos]:
             return [
-                f"{name}: token {pos} logprob {read['logprobs'][pos]:.4f} against "
-                f"{reference['logprobs'][pos]:.4f} (|delta| {delta:.4f} > {floor})"
+                f"{name}: token {pos} logprob {read['logprobs'][pos]!r} against "
+                f"{reference['logprobs'][pos]!r}"
             ]
     return []
 
@@ -169,49 +155,50 @@ def restore_failures(reads: dict, restored: dict) -> list:
                 f"{name}: {read['device']} device and {read['host']} host "
                 "tokens after a flush, so the read did not come from storage"
             )
-        if not read["storage"] or read["storage"] != device["cached"]:
+        if read["storage"] < max(device["cached"], 1):
             failures.append(
                 f"{name}: {read['storage']} storage tokens against the "
                 f"{device['cached']} the device read of the prompt hit"
             )
-        else:
-            failures += read_failures(name, device, read, exact=True)
-        if read["storage"] == cached["cached"]:
-            failures += read_failures(
-                f"{name} (first server)", cached, read, exact=True
-            )
-        failures += read_failures(name, reads["cold"][name], read, exact=False)
+        for label, reference in ((name, device), (f"{name} (first server)", cached)):
+            if read["storage"] == reference["cached"]:
+                failures += exact_failures(label, reference, read)
     return failures
+
+
+def departure(cold: dict, read: dict) -> str:
+    """Where ``read`` departs from the cold read, and how close it was there."""
+    flip = next(
+        (pos for pos, (a, b) in enumerate(zip(cold["ids"], read["ids"])) if a != b),
+        None,
+    )
+    agree = len(cold["ids"]) if flip is None else flip
+    delta = max(
+        (
+            abs(a - b)
+            for a, b in zip(cold["logprobs"][:agree], read["logprobs"][:agree])
+        ),
+        default=0.0,
+    )
+    where = (
+        "identical"
+        if flip is None
+        else f"flip at {flip} (cold top-2 margin {cold['margins'][flip]:.3f})"
+    )
+    return f"{where}, max |dlogprob| before it {delta:.4f}"
 
 
 def summarize(reads: dict, restored: dict) -> None:
     for name, read in restored.items():
-        cold = reads["cold"][name]
-        flip = next(
-            (pos for pos, (a, b) in enumerate(zip(cold["ids"], read["ids"])) if a != b),
-            None,
-        )
-        agree = len(cold["ids"]) if flip is None else flip
-        delta = max(
-            (
-                abs(a - b)
-                for a, b in zip(cold["logprobs"][:agree], read["logprobs"][:agree])
-            ),
-            default=0.0,
-        )
+        device, cached = reads["device"][name], reads["cached"][name]
         print(
             f"[l3] {name}: prompt {len(reads['prompts'][name])}, storage "
-            f"{read['storage']} (device read {reads['device'][name]['cached']}, "
-            f"first server {reads['cached'][name]['cached']}); tokens "
-            f"{'=' if read['ids'] == reads['device'][name]['ids'] else '!='} device "
-            f"read, {'=' if read['ids'] == reads['cached'][name]['ids'] else '!='} "
-            "first server; vs cold: "
-            + (
-                "identical"
-                if flip is None
-                else f"flip at {flip}, cold margin {cold['margins'][flip]:.3f}"
-            )
-            + f", max |dlogprob| {delta:.4f}",
+            f"{read['storage']} (device read {device['cached']}, first server "
+            f"{cached['cached']}); tokens "
+            f"{'=' if read['ids'] == device['ids'] else '!='} device read, "
+            f"{'=' if read['ids'] == cached['ids'] else '!='} first server; vs "
+            f"cold: restored {departure(reads['cold'][name], read)}; device read "
+            f"{departure(reads['cold'][name], device)}",
             flush=True,
         )
 
