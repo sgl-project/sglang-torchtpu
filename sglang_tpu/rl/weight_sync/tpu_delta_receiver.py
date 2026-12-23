@@ -24,9 +24,12 @@ import numpy as np
 import torch
 
 from sglang_tpu.rl.weight_sync.gap_byteplane import (
+    _MAX_META_BYTES,
+    _MAX_U32,
     ENCODING_FULL_RAW,
     ENCODING_GAP_BP_ZSTD1,
     FULL_BASE_VERSION,
+    META_LEN_STRUCT,
     MSG_SHARD,
     MSG_SYNC_DONE,
     SYNC_DONE_STRUCT,
@@ -59,7 +62,9 @@ class _SliceCoverage:
     def mark(self, dst_slice: tuple[int, int, int] | None) -> None:
         if dst_slice is None:
             if self._full or self._intervals:
-                raise ValueError("Duplicate full/partial slice received during full sync")
+                raise ValueError(
+                    "Duplicate full/partial slice received during full sync"
+                )
             self._full = True
             return
         dim, start, length = dst_slice
@@ -68,7 +73,9 @@ class _SliceCoverage:
         if self._dim is None:
             self._dim = dim
         elif self._dim != dim:
-            raise ValueError(f"Mixed shard dims ({self._dim} vs {dim}) received during full sync")
+            raise ValueError(
+                f"Mixed shard dims ({self._dim} vs {dim}) received during full sync"
+            )
         self._intervals.append((start, start + length))
 
     def is_complete(self) -> bool:
@@ -129,7 +136,9 @@ class TpuDeltaReceiver:
         register_with_controller: bool = True,
     ) -> None:
         if transfer_timeout_s <= 0:
-            raise ValueError(f"transfer_timeout_s must be positive, got {transfer_timeout_s}")
+            raise ValueError(
+                f"transfer_timeout_s must be positive, got {transfer_timeout_s}"
+            )
         self._device = next(model.parameters()).device
         self._job_name = job_name
         self._stream_id: str | None = stream_id
@@ -153,14 +162,33 @@ class TpuDeltaReceiver:
             )
             for name in names
         }
+        max_shard_bytes = max(
+            (
+                torch.Size(s.local_shape).numel() * s.dtype.itemsize
+                for s in self._specs.values()
+            ),
+            default=0,
+        )
+        self._max_payload_bytes = (
+            max_shard_bytes + _MAX_META_BYTES + META_LEN_STRUCT.size
+        )
         use_pinned = self._device.type != "cpu"
+        # Each rank mirrors its local HF/EP shard in host DRAM (tp_size * non_expert + ep_replicas * expert).
         self._mirror: dict[str, torch.Tensor] = {
-            name: torch.zeros(spec.local_shape, dtype=spec.dtype, device="cpu", pin_memory=use_pinned)
+            name: torch.zeros(
+                spec.local_shape, dtype=spec.dtype, device="cpu", pin_memory=use_pinned
+            )
             for name, spec in self._specs.items()
         }
-        self._tensor_locks: dict[str, threading.Lock] = {name: threading.Lock() for name in names}
+        # Lock order invariant: always acquire tensor lock before _cond to avoid deadlocks.
+        self._tensor_locks: dict[str, threading.Lock] = {
+            name: threading.Lock() for name in names
+        }
         self._cond = threading.Condition(threading.Lock())
         self._active_sync: _ActiveSync | None = None
+        self._clients_lock = threading.Lock()
+        self._client_sockets: set[socket.socket] = set()
+        self._shutdown = False
 
         receiver = self
 
@@ -198,10 +226,12 @@ class TpuDeltaReceiver:
                 raise
 
         total_mb = sum(
-            torch.Size(s.local_shape).numel() * s.dtype.itemsize for s in self._specs.values()
+            torch.Size(s.local_shape).numel() * s.dtype.itemsize
+            for s in self._specs.values()
         ) / (1024.0 * 1024.0)
         logger.info(
-            "tpu-delta receiver %s/%d (ep=%d/%d) listening at %s (%d tensors, %.1f MiB CPU mirror)",
+            "tpu-delta receiver %s/%d (ep=%d/%d) listening at %s "
+            "(%d tensors, %.1f MiB %s CPU mirror)",
             job_name,
             tp_rank,
             ep_rank,
@@ -209,6 +239,7 @@ class TpuDeltaReceiver:
             self._data_addr,
             len(self._specs),
             total_mb,
+            "pinned" if use_pinned else "pageable",
         )
 
     @property
@@ -223,6 +254,21 @@ class TpuDeltaReceiver:
         if self._device.type != "cpu" and torch.accelerator.is_available():
             torch.accelerator.synchronize()
 
+    def _is_shutting_down(self) -> bool:
+        with self._clients_lock:
+            return self._shutdown
+
+    def _register_client(self, sock: socket.socket) -> bool:
+        with self._clients_lock:
+            if self._shutdown:
+                return False
+            self._client_sockets.add(sock)
+            return True
+
+    def _unregister_client(self, sock: socket.socket) -> None:
+        with self._clients_lock:
+            self._client_sockets.discard(sock)
+
     def begin_receive(
         self,
         *,
@@ -232,12 +278,29 @@ class TpuDeltaReceiver:
         is_full: bool,
         expected_senders: list[int],
     ) -> None:
-        if isinstance(target_version, bool) or not isinstance(target_version, int) or target_version < 1:
-            raise ValueError(f"target_version must be an integer >= 1, got {target_version!r}")
-        if not expected_senders or len(set(expected_senders)) != len(expected_senders):
-            raise ValueError(f"expected_senders must be non-empty unique ranks, got {expected_senders!r}")
+        if type(target_version) is not int or not 1 <= target_version <= _MAX_U32:
+            raise ValueError(
+                f"target_version must be an integer in [1, {_MAX_U32}], got {target_version!r}"
+            )
+        if type(base_version) is not int or not 0 <= base_version <= _MAX_U32:
+            raise ValueError(
+                f"base_version must be an integer in [0, {_MAX_U32}], got {base_version!r}"
+            )
+        if (
+            not isinstance(expected_senders, list)
+            or not expected_senders
+            or not all(type(r) is int and r >= 0 for r in expected_senders)
+            or len(set(expected_senders)) != len(expected_senders)
+        ):
+            raise ValueError(
+                f"expected_senders must be non-empty unique non-negative ints, got {expected_senders!r}"
+            )
 
         with self._cond:
+            if self._shutdown:
+                raise RuntimeError(
+                    f"tpu-delta receiver {self._job_name}/{self._tp_rank} is shutting down"
+                )
             if self._active_sync is not None:
                 raise RuntimeError(
                     f"tpu-delta receiver {self._job_name}/{self._tp_rank} already has an active sync "
@@ -261,7 +324,12 @@ class TpuDeltaReceiver:
                         f"mirror is at version {self._committed_version}, got base_version={base_version}"
                     )
             coverage = (
-                {name: _SliceCoverage(spec.local_shape) for name, spec in self._specs.items()} if is_full else {}
+                {
+                    name: _SliceCoverage(spec.local_shape)
+                    for name, spec in self._specs.items()
+                }
+                if is_full
+                else {}
             )
             self._active_sync = _ActiveSync(
                 stream_id=stream_id,
@@ -282,10 +350,12 @@ class TpuDeltaReceiver:
                 self._cond.notify_all()
 
     def _serve_connection(self, sock: socket.socket) -> None:
+        if not self._register_client(sock):
+            return
         active_for_err: _ActiveSync | None = None
         try:
             while True:
-                frame = read_frame(sock)
+                frame = read_frame(sock, max_payload_bytes=self._max_payload_bytes)
                 if frame is None:
                     return
                 msg_type, stream_id, base_version, target_version, payload = frame
@@ -309,11 +379,23 @@ class TpuDeltaReceiver:
                     self._apply_shard(active, payload)
                 elif msg_type == MSG_SYNC_DONE:
                     self._record_sender_done(active, payload)
+                    active_for_err = None
                 else:
                     raise ValueError(f"Unknown TBD1 message type {msg_type}")
         except BaseException as exc:  # noqa: BLE001
-            logger.exception("tpu-delta receiver %s/%d connection error", self._job_name, self._tp_rank)
+            if self._is_shutting_down():
+                return
+            logger.exception(
+                "tpu-delta receiver %s/%d connection error",
+                self._job_name,
+                self._tp_rank,
+            )
+            if active_for_err is None:
+                with self._cond:
+                    active_for_err = self._active_sync
             self._record_error(active_for_err, exc)
+        finally:
+            self._unregister_client(sock)
 
     def _record_sender_done(self, active: _ActiveSync, payload: bytearray) -> None:
         if len(payload) != SYNC_DONE_STRUCT.size:
@@ -323,40 +405,87 @@ class TpuDeltaReceiver:
             if self._active_sync is not active:
                 raise RuntimeError("MSG_SYNC_DONE arrived after active sync ended")
             if sender_rank not in active.expected_senders:
-                raise ValueError(f"Unexpected sender_rank={sender_rank}, expected one of {sorted(active.expected_senders)}")
+                raise ValueError(
+                    f"Unexpected sender_rank={sender_rank}, expected one of {sorted(active.expected_senders)}"
+                )
             if sender_rank in active.done_senders:
-                raise ValueError(f"Duplicate MSG_SYNC_DONE from sender_rank={sender_rank}")
+                raise ValueError(
+                    f"Duplicate MSG_SYNC_DONE from sender_rank={sender_rank}"
+                )
             active.done_senders[sender_rank] = shard_count
             self._cond.notify_all()
 
     def _apply_shard(self, active: _ActiveSync, payload: bytearray) -> None:
         meta, body = decode_shard_payload(payload)
         name = meta["name"]
+        if not isinstance(name, str):
+            raise ValueError(f"Shard name must be a string, got {type(name).__name__}")
         spec = self._specs.get(name)
         if spec is None:
             raise KeyError(f"Unknown tensor {name!r} in TBD1 shard")
         dtype_name = meta["dtype"]
+        if not isinstance(dtype_name, str):
+            raise ValueError(
+                f"Shard dtype for {name!r} must be a string, got {type(dtype_name).__name__}"
+            )
         if dtype_name.removeprefix("torch.") != str(spec.dtype).removeprefix("torch."):
-            raise ValueError(f"Dtype mismatch for {name!r}: expected {spec.dtype}, got {dtype_name!r}")
+            raise ValueError(
+                f"Dtype mismatch for {name!r}: expected {spec.dtype}, got {dtype_name!r}"
+            )
         if meta["global_shape"] != spec.global_shape:
-            raise ValueError(f"Global shape mismatch for {name!r}: expected {spec.global_shape}, got {meta['global_shape']}")
+            raise ValueError(
+                f"Global shape mismatch for {name!r}: expected {spec.global_shape}, got {meta['global_shape']}"
+            )
 
         raw_slice = meta["slice"]
         dst_slice: tuple[int, int, int] | None = None
         if raw_slice is not None:
-            dim, start, length = (int(raw_slice[0]), int(raw_slice[1]), int(raw_slice[2]))
+            if (
+                not isinstance(raw_slice, list)
+                or len(raw_slice) != 3
+                or not all(type(x) is int for x in raw_slice)
+            ):
+                raise ValueError(
+                    f"Invalid slice {raw_slice!r} for {name!r}: expected [dim, start, length] ints"
+                )
+            dim, start, length = raw_slice
             if not 0 <= dim < len(spec.local_shape) or start < 0 or length <= 0:
-                raise ValueError(f"Invalid slice {raw_slice!r} for {name!r} shape {spec.local_shape}")
+                raise ValueError(
+                    f"Invalid slice {raw_slice!r} for {name!r} shape {spec.local_shape}"
+                )
             if start + length > spec.local_shape[dim]:
                 raise ValueError(
                     f"Slice {raw_slice!r} exceeds local shape {spec.local_shape} for {name!r}"
                 )
             dst_slice = (dim, start, length)
 
-        encoding = int(meta["encoding"])
-        expected_checksum = int(meta["adler32"])
+        encoding = meta["encoding"]
+        if type(encoding) is not int:
+            raise ValueError(
+                f"Invalid encoding {encoding!r} for {name!r}: expected int"
+            )
+        if encoding == ENCODING_GAP_BP_ZSTD1 and active.is_full:
+            raise ValueError(
+                f"GAP_BP_ZSTD1 shard forbidden during full sync for {name!r}"
+            )
+        if encoding not in (ENCODING_FULL_RAW, ENCODING_GAP_BP_ZSTD1):
+            raise ValueError(f"Unsupported TBD1 shard encoding {encoding} for {name!r}")
+
+        expected_checksum = meta["adler32"]
+        if type(expected_checksum) is not int or not 0 <= expected_checksum <= _MAX_U32:
+            raise ValueError(
+                f"Invalid adler32 checksum {expected_checksum!r} for {name!r}"
+            )
+
         mirror_tensor = self._mirror[name]
-        t_lock = self._tensor_locks[name]
+        dst_preview = (
+            mirror_tensor if dst_slice is None else mirror_tensor.narrow(*dst_slice)
+        )
+        expected_nbytes = dst_preview.numel() * dst_preview.element_size()
+        if encoding == ENCODING_FULL_RAW and len(body) != expected_nbytes:
+            raise ValueError(
+                f"FULL_RAW size mismatch for {name!r}: got {len(body)} bytes, expected {expected_nbytes}"
+            )
 
         t0 = time.perf_counter()
         actual_checksum = adler32_u32(body)
@@ -367,41 +496,47 @@ class TpuDeltaReceiver:
             )
         t_ver = time.perf_counter()
 
-        with self._cond:
-            if self._active_sync is not active:
-                raise RuntimeError(f"Shard for {name!r} arrived after active sync ended")
-            active.mirror_mutated = True
+        # Acquire t_lock before re-checking _active_sync so a stale writer from a timed-out
+        # sync cannot overwrite bytes written by a subsequent full recovery sync.
+        t_lock = self._tensor_locks[name]
         with t_lock:
-            dst = mirror_tensor if dst_slice is None else mirror_tensor.narrow(*dst_slice)
+            with self._cond:
+                if self._active_sync is not active:
+                    raise RuntimeError(
+                        f"Shard for {name!r} arrived after active sync ended"
+                    )
+                active.mirror_mutated = True
+
+            dst = (
+                mirror_tensor if dst_slice is None else mirror_tensor.narrow(*dst_slice)
+            )
             contiguous = dst.is_contiguous()
-            work = dst if contiguous else dst.contiguous()
+            if contiguous:
+                work = dst
+            elif encoding == ENCODING_FULL_RAW:
+                work = torch.empty(dst.shape, dtype=dst.dtype)
+            else:
+                work = dst.contiguous()
             work_u8 = work.reshape(-1).view(torch.uint8).numpy()
             try:
                 if encoding == ENCODING_FULL_RAW:
-                    if len(body) != work_u8.size:
-                        raise ValueError(
-                            f"FULL_RAW size mismatch for {name!r}: got {len(body)} bytes, expected {work_u8.size}"
-                        )
                     np.copyto(work_u8, np.frombuffer(body, dtype=np.uint8))
-                elif encoding == ENCODING_GAP_BP_ZSTD1:
-                    if active.is_full:
-                        raise ValueError(f"GAP_BP_ZSTD1 shard forbidden during full sync for {name!r}")
-                    apply_gap_byteplane_zstd(work_u8, body, dtype_name=dtype_name)
                 else:
-                    raise ValueError(f"Unsupported TBD1 shard encoding {encoding} for {name!r}")
+                    apply_gap_byteplane_zstd(work_u8, body, dtype_name=dtype_name)
                 if not contiguous:
                     dst.copy_(work)
             except BaseException:
                 with self._cond:
-                    self._committed_version = None
-                    active.mirror_mutated = True
+                    if self._active_sync is active:
+                        self._committed_version = None
                 raise
             t_dec = time.perf_counter()
 
         with self._cond:
             if self._active_sync is not active:
-                raise RuntimeError(f"Shard for {name!r} arrived after active sync ended")
-            active.mirror_mutated = True
+                raise RuntimeError(
+                    f"Shard for {name!r} arrived after active sync ended"
+                )
             active.shards_received += 1
             active.wire_bytes += len(payload)
             active.decode_s += t_dec - t_ver
@@ -418,8 +553,10 @@ class TpuDeltaReceiver:
         target_version: int,
         timeout_s: float | None = None,
     ) -> list[tuple[str, torch.Tensor]]:
-        if isinstance(target_version, bool) or not isinstance(target_version, int) or target_version < 1:
-            raise ValueError(f"target_version must be an integer >= 1, got {target_version!r}")
+        if type(target_version) is not int or not 1 <= target_version <= _MAX_U32:
+            raise ValueError(
+                f"target_version must be an integer in [1, {_MAX_U32}], got {target_version!r}"
+            )
         deadline_s = self._transfer_timeout_s if timeout_s is None else float(timeout_s)
         if deadline_s <= 0:
             raise ValueError(f"timeout_s must be positive, got {deadline_s}")
@@ -433,6 +570,12 @@ class TpuDeltaReceiver:
                     f"tpu_delta.install target_version={target_version} has no matching active begin_receive"
                 )
             while True:
+                if self._shutdown:
+                    self._active_sync = None
+                    self._committed_version = None
+                    raise RuntimeError(
+                        f"tpu-delta receiver {self._job_name}/{self._tp_rank} shut down during install"
+                    )
                 if active.error is not None:
                     self._active_sync = None
                     if active.mirror_mutated:
@@ -466,7 +609,11 @@ class TpuDeltaReceiver:
                 self._cond.wait(timeout=remaining)
 
             if active.is_full:
-                incomplete = [name for name, cov in active.coverage.items() if not cov.is_complete()]
+                incomplete = [
+                    name
+                    for name, cov in active.coverage.items()
+                    if not cov.is_complete()
+                ]
                 if incomplete:
                     self._active_sync = None
                     self._committed_version = None
@@ -475,12 +622,13 @@ class TpuDeltaReceiver:
                         f"{len(incomplete)} tensors missing/misaligned (e.g. {incomplete[:5]})"
                     )
 
-            self._stream_id = active.stream_id
-            self._committed_version = active.target_version
+            # Clear _committed_version before H2D so a partial/failed H2D forces a full re-anchor.
+            stream_id = active.stream_id
             dirty_names = sorted(active.dirty_names)
             wire_bytes = active.wire_bytes
             decode_s = active.decode_s
             verify_s = active.verify_s
+            self._committed_version = None
             self._active_sync = None
 
         t_wait = time.perf_counter()
@@ -489,11 +637,23 @@ class TpuDeltaReceiver:
             spec = self._specs[name]
             device_tensor = self._mirror[name].to(self._device, non_blocking=True)
             if spec.first_expert is not None:
-                weights.extend(unroll_grouped_expert(spec.name, device_tensor, first_expert=spec.first_expert))
+                weights.extend(
+                    unroll_grouped_expert(
+                        spec.name, device_tensor, first_expert=spec.first_expert
+                    )
+                )
             else:
                 weights.append((spec.name, device_tensor))
         self._sync_device()
         t_h2d = time.perf_counter()
+
+        with self._cond:
+            if self._shutdown:
+                raise RuntimeError(
+                    f"tpu-delta receiver {self._job_name}/{self._tp_rank} shut down during H2D"
+                )
+            self._stream_id = stream_id
+            self._committed_version = target_version
 
         if self._tp_rank == 0:
             logger.info(
@@ -512,6 +672,19 @@ class TpuDeltaReceiver:
         return weights
 
     def shutdown(self) -> None:
+        with self._clients_lock:
+            self._shutdown = True
+            clients = list(self._client_sockets)
+            self._client_sockets.clear()
+        for sock in clients:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
         server, self._server = self._server, None
         if server is not None:
             try:
@@ -525,13 +698,20 @@ class TpuDeltaReceiver:
         with self._cond:
             self._active_sync = None
             self._committed_version = None
+            self._cond.notify_all()
         self._mirror.clear()
 
 
-def _register_endpoint(controller_address: str, payload: dict[str, Any], *, timeout_s: float) -> None:
+def _register_endpoint(
+    controller_address: str, payload: dict[str, Any], *, timeout_s: float
+) -> None:
     url = f"http://{controller_address}/register"
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    req = urllib.request.Request(
+        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+    )
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         if resp.status != 200:
-            raise RuntimeError(f"tpu-delta registration failed at {url}: HTTP {resp.status}")
+            raise RuntimeError(
+                f"tpu-delta registration failed at {url}: HTTP {resp.status}"
+            )
