@@ -854,6 +854,9 @@ class TpuEnvs:
     # Kernel-level weight layouts (anvil / numerics only); serving raises on them.
     SGLANG_TPU_MUSE_MK_KPERM = EnvBool(False)
     SGLANG_TPU_NVFP4_E4M3_SCALES = EnvBool(False)
+    # pallas_tpu_rpa_batched only: scores and online-softmax carries in float32;
+    # refused with EXP2_SOFTMAX / ONES_V / TRANSPOSED, ring PCP, Muse, true on-policy.
+    SGLANG_TPU_RPA_F32_SOFTMAX = EnvBool(False)
     # Batched RPA prefill tiles (P/D prefill; the Muse Spark recipe sets all four).
     # Softmax exp2 with log2e folded into the q scale, one VALU op per score fewer.
     # Off with an attention sink or an LSE output, which would see base-2 m and l;
