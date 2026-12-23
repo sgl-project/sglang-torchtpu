@@ -607,10 +607,11 @@ class TestTpuDeltaReceiver(CustomTestCase):
             receiver.install(target_version=1, timeout_s=5.0)
         self.assertIsNone(receiver.committed_version)
 
-        # Overlapping slices cannot satisfy full-sync coverage.
+        # Overlapping slices are rejected immediately and cannot satisfy coverage.
         cov = tpu_delta_receiver._SliceCoverage([4, 4])
         cov.mark((0, 0, 2))
-        cov.mark((0, 0, 2))
+        with self.assertRaisesRegex(ValueError, "Overlapping slice"):
+            cov.mark((0, 0, 2))
         self.assertFalse(cov.is_complete())
 
     @parameterized.expand(
