@@ -53,9 +53,24 @@ PREFILL_SWA_FULL_TOKENS_RATIO = float(
 PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "3.5"))
 _PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
-DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "64"))
-HICACHE_SWA_FRACTION = float(os.environ.get("HICACHE_SWA_FRACTION", "0.38"))
+DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "92"))
+HICACHE_SWA_FRACTION = float(os.environ.get("HICACHE_SWA_FRACTION", "0.26"))
 PP_LAYER_PARTITION = os.environ.get("SGLANG_PP_LAYER_PARTITION", "7,8,8,8,8,8,9,6")
+
+
+def _merge_libtpu_flags(existing: str, extra: tuple[str, ...]) -> str:
+    """Append ``extra`` flags while replacing any prior setting of the same key."""
+    extra_keys = {flag.split("=", 1)[0] for flag in extra}
+    kept = [
+        flag for flag in existing.split() if flag.split("=", 1)[0] not in extra_keys
+    ]
+    return " ".join(kept + list(extra))
+
+
+_SHARED_LIBTPU_EXTRA_FLAGS = (
+    "--xla_tpu_dvfs_p_state=7",
+    "--xla_tpu_buffer_assignment_enable_fast_merge_fallback=false",
+)
 
 if CHUNK % 1024:
     raise ValueError(f"PREFILL_CHUNK={CHUNK}: the PP stage program tiles rows by 1024")
@@ -86,6 +101,8 @@ _COMMON_ARGS = {
     "sampling_backend": "pytorch",
     "dist_timeout": 3600,
     "disable_radix_cache": False,
+    "weight_loader_drop_cache_after_load": True,
+    "gc_threshold": [50000, 100, 100],
 }
 
 _COMMON_ENVS = {
@@ -197,6 +214,9 @@ PREFILL_CONFIG["server_args"].update(
 PREFILL_CONFIG["runtime_env"].update(
     **_COMMON_ENVS,
     SGLANG_TPU_MUSE_PP_PREFILL="1",
+    SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF=os.environ.get(
+        "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", "1"
+    ),
     # Default off: dynamic micro-chunks amplify PP8 wave bursts into Decode and
     # hurt p90 bottom interactivity. Override via env when benchmarking it.
     SGLANG_TPU_PP_DYNAMIC_CHUNKS=os.environ.get("SGLANG_TPU_PP_DYNAMIC_CHUNKS", "0"),
@@ -234,22 +254,19 @@ for _opt_prefill_env in (
 ):
     if os.environ.get(_opt_prefill_env):
         PREFILL_CONFIG["runtime_env"][_opt_prefill_env] = os.environ[_opt_prefill_env]
-# Offload the expert-sorted lhs gather to SparseCore under the first w13 gemm.
+# Offload the expert-sorted lhs gather to SparseCore under the first w13 gemm,
+# and keep DVFS pinned at P7 with fast-merge fallback off across both roles.
 _prefill_env = PREFILL_CONFIG["runtime_env"]
-_prefill_env["LIBTPU_INIT_ARGS"] = " ".join(
-    [
-        flag
-        for flag in _prefill_env["LIBTPU_INIT_ARGS"].split()
-        if not flag.startswith("--xla_tpu_offload_gather_to_sparsecore=")
-    ]
-    + ["--xla_tpu_offload_gather_to_sparsecore=true"]
+_prefill_env["LIBTPU_INIT_ARGS"] = _merge_libtpu_flags(
+    _prefill_env["LIBTPU_INIT_ARGS"],
+    _SHARED_LIBTPU_EXTRA_FLAGS + ("--xla_tpu_offload_gather_to_sparsecore=true",),
 )
 
 _DECODE_MIN_BS = max(1, int(os.environ.get("DECODE_MIN_BS", "1")))
 _DECODE_BS = sorted(
     {
         b
-        for b in (1, 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 48, 64)
+        for b in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 20, 24, 32, 48, 64)
         if _DECODE_MIN_BS <= b <= DECODE_MAX_RUNNING
     }
     | {DECODE_MAX_RUNNING}
@@ -285,6 +302,25 @@ DECODE_CONFIG["runtime_env"].update(
     ),
     SGLANG_INIT_NEW_TOKEN_RATIO="1.0",
     SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR="1.0",
+    SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION=os.environ.get(
+        "CLIP_MAX_NEW_TOKENS_ESTIMATION", "8"
+    ),
+    SGLANG_SET_CPU_AFFINITY=os.environ.get("SGLANG_SET_CPU_AFFINITY", "1"),
+    SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING=os.environ.get(
+        "SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING", "1"
+    ),
+    SGLANG_TPU_ALLOC_DECODE_FAST_PATH=os.environ.get(
+        "SGLANG_TPU_ALLOC_DECODE_FAST_PATH", "1"
+    ),
+    SGLANG_TPU_AOT_LEAN_RUNTIME_WRAPPER=os.environ.get(
+        "SGLANG_TPU_AOT_LEAN_RUNTIME_WRAPPER", "1"
+    ),
+    SGLANG_TPU_SPLIT_EXEC_DIRECT_CALL=os.environ.get(
+        "SGLANG_TPU_SPLIT_EXEC_DIRECT_CALL", "1"
+    ),
+    SGLANG_TPU_DYNAMO_PARAMS_AS_GRAPH_ATTRS=os.environ.get(
+        "SGLANG_TPU_DYNAMO_PARAMS_AS_GRAPH_ATTRS", "2"
+    ),
     SGLANG_TPU_MUSE_MEGAKERNEL="1",
     SGLANG_TPU_MUSE_MK_OPT="1",
     SGLANG_TPU_MUSE_MK_QBLOCK=os.environ.get("MUSE_MK_QBLOCK", "256"),
@@ -326,6 +362,11 @@ for _opt_env in (
 ):
     if os.environ.get(_opt_env):
         DECODE_CONFIG["runtime_env"][_opt_env] = os.environ[_opt_env]
+_decode_env = DECODE_CONFIG["runtime_env"]
+_decode_env["LIBTPU_INIT_ARGS"] = _merge_libtpu_flags(
+    _decode_env["LIBTPU_INIT_ARGS"],
+    _SHARED_LIBTPU_EXTRA_FLAGS,
+)
 if os.environ.get("SGLANG_SIMULATE_ACC_LEN"):
     DECODE_CONFIG["runtime_env"]["SGLANG_SIMULATE_ACC_LEN"] = os.environ[
         "SGLANG_SIMULATE_ACC_LEN"

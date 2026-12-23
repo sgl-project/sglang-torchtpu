@@ -118,6 +118,9 @@ from sglang_tpu.hooks.pp_output_copy import (
     send_copied_outputs,
     send_copied_prefill_outputs,
 )
+from sglang_tpu.hooks.pp_prefill_skip_future_map import (
+    hook_specs as pp_prefill_skip_future_map_hooks,
+)
 from sglang_tpu.hooks.profiler_options import (
     init_tpu_profile_options,
     start_tpu_profile_with_options,
@@ -604,6 +607,7 @@ HOOKS.extend(fp8_reload_hooks())
 HOOKS.extend(raiden_batch_drain_hooks())
 HOOKS.extend(raiden_trace_request_ids_hooks())
 HOOKS.extend(pp_buffered_pacing_hooks())
+HOOKS.extend(pp_prefill_skip_future_map_hooks())
 HOOKS.extend(session_defer_chunk_checkpoint_hooks())
 
 if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
