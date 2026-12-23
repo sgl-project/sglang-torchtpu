@@ -146,6 +146,9 @@ from sglang_tpu.hooks.session_defer_chunk_checkpoint import (
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred, sampler_sync_undeferred
 from sglang_tpu.hooks.spec_worker import consult_in_tree_platform_worker
 from sglang_tpu.hooks.step_span_request_ids import append_request_ids_to_step_span
+from sglang_tpu.hooks.swa_host_stale_demotion import (
+    hook_specs as swa_host_stale_demotion_hooks,
+)
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
 from sglang_tpu.hooks.twolevel_allreduce import all_reduce as twolevel_all_reduce
 from sglang_tpu.hooks.twolevel_allreduce import (
@@ -594,6 +597,7 @@ HOOKS.extend(early_send_load_back_hooks())
 HOOKS.extend(early_send_loaded_prefix_hooks())
 
 HOOKS.extend(swa_miss_metrics_hooks())
+HOOKS.extend(swa_host_stale_demotion_hooks())
 
 HOOKS.extend(hook_specs())
 

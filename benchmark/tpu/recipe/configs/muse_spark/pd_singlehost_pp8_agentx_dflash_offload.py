@@ -46,11 +46,11 @@ PREFILL_SWA_FULL_TOKENS_RATIO = float(
 )
 # Use hicache_ratio on PP8 prefill by default so every stage (5 vs 6 SWA layers
 # and stage 7's DRAFT_SWA) gets the exact same host token capacity. With
-# PREFILL_MEM_FRACTION=0.94 and PREFILL_SWA_FULL_TOKENS_RATIO=0.04, PP7 grows
-# Full KV HBM from ~2.79M to ~4.2M tokens; ratio=3.5 keeps total host HiCache
-# (~520 GiB across 8 stages) safely under v6's 535 GiB while providing ~14.7M
-# Full host tokens. Optional PREFILL_HICACHE_GB overrides it explicitly.
-PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "3.5"))
+# PREFILL_MEM_FRACTION=0.94 and PREFILL_SWA_FULL_TOKENS_RATIO=0.04, PP7 keeps
+# ~3.66M Full KV HBM tokens; ratio=4.3 gives ~15.73M Full host tokens and ~460
+# SWA host windows across 8 stages (~795 GiB total RSS on 900 GiB TPU7x hosts).
+# Optional PREFILL_HICACHE_GB overrides it explicitly.
+PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "4.3"))
 _PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
 DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "92"))
@@ -210,12 +210,22 @@ PREFILL_CONFIG["server_args"].update(
     session_id_header="X-Correlation-ID",
     session_leaf_at_prompt_end=True,
     session_coverage_host_only=True,
+    session_release_evicted_leaf=True,
 )
 PREFILL_CONFIG["runtime_env"].update(
     **_COMMON_ENVS,
     SGLANG_TPU_MUSE_PP_PREFILL="1",
     SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF=os.environ.get(
         "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", "1"
+    ),
+    SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST=os.environ.get(
+        "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST", "1"
+    ),
+    SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM=os.environ.get(
+        "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM", "8"
+    ),
+    SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS=os.environ.get(
+        "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS", "262144"
     ),
     # Default off: dynamic micro-chunks amplify PP8 wave bursts into Decode and
     # hurt p90 bottom interactivity. Override via env when benchmarking it.
@@ -295,7 +305,10 @@ DECODE_CONFIG["runtime_env"].update(
     SGLANG_RAIDEN_PIPELINE_TRANSFER="1",
     SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE="8",
     SGLANG_RAIDEN_PIPELINE_COORD_WORKERS=os.environ.get(
-        "RAIDEN_PIPELINE_COORD_WORKERS", "16"
+        "RAIDEN_PIPELINE_COORD_WORKERS", "8"
+    ),
+    SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS=os.environ.get(
+        "SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS", "4"
     ),
     SGLANG_DISAGGREGATION_POLL_CHECK_COUNT=os.environ.get(
         "DISAGGREGATION_POLL_CHECK_COUNT", "0"
