@@ -27,6 +27,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.runtime_context import restore_context, snapshot_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -253,6 +254,26 @@ class TestRankCoordination(CustomTestCase):
         and premature landing/source release when listener state differs."""
         with TemporaryDirectory() as root:
             mp.spawn(_rank_coordination_worker, args=(f"{root}/store",), nprocs=2)
+
+
+# full_cache() publishes ServerArgs (tp_size=1) process-wide; put the context
+# the module started with back once its tests ran, so later modules do not
+# inherit that topology.
+_CONTEXT_AT_START = []
+
+
+def setUpModule():
+    state = snapshot_context()
+    # The parallel stamp and overrides dicts are updated in place: keep copies.
+    state["__parallel__"] = {
+        k: dict(v) if isinstance(v, dict) else v
+        for k, v in state["__parallel__"].items()
+    }
+    _CONTEXT_AT_START.append(state)
+
+
+def tearDownModule():
+    restore_context(_CONTEXT_AT_START.pop())
 
 
 class TestRecallLifecycle(
