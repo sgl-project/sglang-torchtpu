@@ -1748,7 +1748,7 @@ _Q4_TILED_VY2_D5_KV_RING_VMEM_BUDGET = 59 * 2**20
 # temporaries under the 63 MiB scoped VMEM limit.
 _Q4_TILED_VY2_D5_LARGE_VMEM_BUDGET = 60 * 2**20
 _Q4_TILED_VY2_D5_RING4_VMEM_BUDGET = 61 * 2**20
-_Q4_TUNED_ROWS = (16, 32, 64)
+_Q4_TUNED_ROWS = (16, 32, 48, 64)
 # 32 rows of 8 at that budget needed 60.25 MiB with temporaries; scoped VMEM may go to the
 # 62 MiB v7x limit, so the aliased plan takes it rather than a smaller ring.
 _OPT_ALIASED_VMEM_LIMIT = 62 * 2**20
@@ -1858,9 +1858,9 @@ def _q4_tuned(
     attn_opt: int,
     attn_streams: int,
 ) -> bool:
-    """4-token verify TP steps of 4, 8 or 16 requests with qblock fp4 experts: paired expert
-    arms, depth-5 expert ring, group-end y sends, unpaired row-tiled y blocks, fp8 QK and the
-    pipelined attention tail (tuned and measured there only)."""
+    """4-token verify TP steps of 4, 8, 12 or 16 requests with qblock fp4 experts: paired
+    expert arms, depth-5 expert ring, group-end y sends, unpaired row-tiled y blocks, and
+    the pipelined attention tail."""
     return bool(
         opt
         and moe_mode == "tp"

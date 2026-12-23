@@ -650,7 +650,7 @@ def _use_global_shallow(k: KernelCtx, geo) -> bool:
         and k.hd == 64
         and k.hkv == 2
         and k.g == 8
-        and (k.q == 8 or (k.q == 4 and k.R >= 64))
+        and (k.q == 8 or (k.q == 4 and k.R >= 32))
         and 4 <= c.n_req <= 16
         and c.bf16_collectives
         and c.kv_ring_fp8
