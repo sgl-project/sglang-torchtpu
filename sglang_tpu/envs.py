@@ -948,6 +948,10 @@ class TpuEnvs:
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
 
+    # DeepSeek-V4.1 request window: run SWA page moves through VMEM
+    # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
+    SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
+
     # DeepSeek-V4.1 packed FP8 indexer optimizations.
     # Decode / verify indexer: dense scorer emits block maxima consumed by
     # block_topk_maxima (and folded to 16-key blocks on 1M publishing layers).
