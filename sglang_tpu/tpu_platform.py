@@ -2380,8 +2380,10 @@ class TpuSRTPlatform(SRTPlatform):
         )
         from sglang_tpu.kimi_k3.oproj_row import bind_oproj_row
         from sglang_tpu.kimi_k3.param_layout import store_decode_params
+        from sglang_tpu.kimi_k3.post_load import bind_tpu_post_load
         from sglang_tpu.kimi_k3.static_fp8 import bind_static_fp8
 
+        bind_tpu_post_load(model)
         bind_packed_kda_weights(model)
         prepare_attn_residual_kernel(model)
         bind_static_fp8(model)

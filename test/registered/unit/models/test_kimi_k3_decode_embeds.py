@@ -18,6 +18,10 @@ from sglang_tpu.compilation.decoder_compile_policy import (
     KimiK3VLDecoderTpuCompilePolicy,
 )
 from sglang_tpu.hooks.compile_boundaries import hook_specs as compile_boundary_hooks
+from sglang_tpu.hooks.kimi_k3_vision import (
+    configure_k3_vl_model,
+    stage_k3_image_features_to_host,
+)
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -149,6 +153,7 @@ class TestKimiK3CompileAnnotation(CustomTestCase):
             model = KimiK3ForConditionalGeneration(config)
             if tpu:
                 _K3_INIT_HOOK(None, model, config)
+                configure_k3_vl_model(None, model)
             return model
 
     def test_unsupported_tpu_compile_setups_fail_before_loading(self):
@@ -172,11 +177,15 @@ class TestKimiK3CompileAnnotation(CustomTestCase):
         )
         self.assertIsNone(get_torch_compile_policy(type(model.language_model)))
         self.assertFalse(model.use_data_parallel)
+        self.assertTrue(model.decode_embeds_in_language_model)
+        self.assertTrue(model.text_prefill_in_language_model)
 
     def test_other_platforms_keep_the_dp_vision_runner_uncompiled(self):
         model = self._build(tpu=False)
         self.assertIsNone(get_torch_compile_policy(model.language_model))
         self.assertTrue(model.use_data_parallel)
+        self.assertFalse(model.decode_embeds_in_language_model)
+        self.assertFalse(model.text_prefill_in_language_model)
 
 
 class TestKimiK3TpuImageFeaturePlacement(CustomTestCase):
@@ -196,11 +205,12 @@ class TestKimiK3TpuImageFeaturePlacement(CustomTestCase):
             model_specific_data={"image_grid_thw": torch.tensor([[1, 4, 4]])},
         )
         with (
-            patch.object(kimi_k3, "_is_tpu", True),
             envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.override(on_device),
             get_parallel().override(tp_size=1),
         ):
-            out = model.get_image_feature([item])
+            out = stage_k3_image_features_to_host(
+                model.get_image_feature([item]), model, [item]
+            )
         model.vision_tower.assert_called_once()
         (pixel_values, grid_thws), kwargs = model.vision_tower.call_args
         self.assertEqual(pixel_values.device.type, "meta")
