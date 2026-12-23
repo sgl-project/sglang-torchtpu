@@ -1458,9 +1458,13 @@ class TestTpuDeltaReceiver(CustomTestCase):
             "tp_shard_non_expert": "false",
         }
         fake_parallel = _parallel()
-        fake_parallel.tp_group = SimpleNamespace(cpu_group=object(), device_group=object())
+        fake_parallel.tp_group = SimpleNamespace(
+            cpu_group=object(), device_group=object()
+        )
         with (
-            patch.object(tpu_delta_handlers, "get_parallel", return_value=fake_parallel),
+            patch.object(
+                tpu_delta_handlers, "get_parallel", return_value=fake_parallel
+            ),
             patch.object(tpu_delta_handlers, "get_exec", return_value=_exec_config()),
             patch.object(tpu_delta_handlers, "TpuDeltaReceiver") as create_receiver,
         ):
@@ -1516,7 +1520,10 @@ class TestTpuDeltaReceiver(CustomTestCase):
         ctx = mp.get_context("spawn")
         out_q = ctx.Queue()
         procs = [
-            ctx.Process(target=_tp_delta_multichunk_fail_worker, args=(r, init_path, stream_id, out_q))
+            ctx.Process(
+                target=_tp_delta_multichunk_fail_worker,
+                args=(r, init_path, stream_id, out_q),
+            )
             for r in (0, 1)
         ]
         for p in procs:

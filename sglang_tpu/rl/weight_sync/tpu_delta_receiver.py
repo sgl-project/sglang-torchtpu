@@ -1251,9 +1251,7 @@ class TpuDeltaReceiver:
                         "TP ranks disagreed on tpu_delta.install chunk settings: "
                         f"h2d_chunk_bytes={chunk_bytes_set}, has_load_chunk={load_chunk_flags}"
                     )
-                agreed_gather_names = sorted(
-                    {n for s in per_rank_state for n in s[0]}
-                )
+                agreed_gather_names = sorted({n for s in per_rank_state for n in s[0]})
                 any_local = any(s[3] for s in per_rank_state)
             else:
                 if local_error is not None:
