@@ -1352,6 +1352,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
             self.addCleanup(receiver.shutdown)
         mock_reg.assert_called_once()
         self.assertEqual(mock_reg.call_args.args[1]["stream_id"], stream_id)
+        self.assertTrue(mock_reg.call_args.args[1]["supports_relay"])
 
     def test_handler_parallelism_validation(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
@@ -1377,6 +1378,128 @@ class TestTpuDeltaReceiver(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
                 tpu_delta_handlers.init_receiver(context=ctx, payload=payload)
         self.assertEqual(ctx.state, {})
+
+    def test_ring_relay_full_sync_three_engines_and_invalid_frames(self) -> None:
+        stream_id = uuid.uuid4().hex
+        shapes = {"w0": [4, 4], "w1": [4, 4]}
+        dtypes = {"w0": "bfloat16", "w1": "bfloat16"}
+        receivers = [
+            _make_receiver(shapes, dtypes, stream_id=stream_id) for _ in range(3)
+        ]
+        for r in receivers:
+            self.addCleanup(r.shutdown)
+        for idx, r in enumerate(receivers):
+            r.begin_receive(
+                stream_id=stream_id,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=1,
+                is_full=True,
+                expected_senders=[0],
+                relay_next_addr=receivers[(idx + 1) % 3].data_addr,
+            )
+
+        sid_bytes = gap_byteplane.stream_id_to_bytes(stream_id)
+        expected = {
+            "w0": torch.full((4, 4), 2.5, dtype=torch.bfloat16),
+            "w1": torch.full((4, 4), -3.0, dtype=torch.bfloat16),
+        }
+        host, port_s = receivers[0].data_addr.rsplit(":", 1)
+        with socket.create_connection((host, int(port_s))) as sock:
+            for name, tensor in expected.items():
+                raw = _u8(tensor).tobytes()
+                meta = {
+                    "name": name,
+                    "dtype": "bfloat16",
+                    "global_shape": [4, 4],
+                    "slice": None,
+                    "encoding": gap_byteplane.ENCODING_FULL_RAW,
+                    "adler32": gap_byteplane.adler32_u32(raw),
+                }
+                gap_byteplane.write_frame(
+                    sock,
+                    msg_type=gap_byteplane.MSG_RELAY_SHARD,
+                    stream_id_bytes=sid_bytes,
+                    base_version=gap_byteplane.FULL_BASE_VERSION,
+                    target_version=1,
+                    payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(2)
+                    + gap_byteplane.encode_shard_payload(meta, raw),
+                )
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_DONE,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=1,
+                payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(2)
+                + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 2),
+            )
+
+        results: list[dict[str, torch.Tensor]] = [{} for _ in range(3)]
+        errors: list[BaseException] = []
+
+        def _install(idx: int) -> None:
+            try:
+                results[idx] = dict(
+                    receivers[idx].install(target_version=1, timeout_s=5.0)
+                )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_install, args=(i,)) for i in range(3)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+        self.assertEqual(errors, [])
+        for idx in range(3):
+            self.assertEqual(receivers[idx].committed_version, 1)
+            for name, tensor in expected.items():
+                self.assertTrue(torch.equal(results[idx][name], tensor))
+
+        # Relay frames are forbidden during delta syncs.
+        receivers[0].begin_receive(
+            stream_id=stream_id,
+            base_version=1,
+            target_version=2,
+            is_full=False,
+            expected_senders=[0],
+        )
+        with socket.create_connection((host, int(port_s))) as sock:
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_DONE,
+                stream_id_bytes=sid_bytes,
+                base_version=1,
+                target_version=2,
+                payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(0)
+                + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 0),
+            )
+        with self.assertRaisesRegex(RuntimeError, "only valid for full syncs"):
+            receivers[0].install(target_version=2, timeout_s=2.0)
+
+        # hops_left > 0 requires relay_next_addr.
+        receivers[1].begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=3,
+            is_full=True,
+            expected_senders=[0],
+        )
+        h1, p1 = receivers[1].data_addr.rsplit(":", 1)
+        with socket.create_connection((h1, int(p1))) as sock:
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_DONE,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=3,
+                payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
+                + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 0),
+            )
+        with self.assertRaisesRegex(RuntimeError, "relay_next_addr is unset"):
+            receivers[1].install(target_version=3, timeout_s=2.0)
 
 
 def _run_capture(fn, out: list[BaseException]) -> None:
