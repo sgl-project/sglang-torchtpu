@@ -266,9 +266,11 @@ the variable a tensor-parallel prefill keeps the pull and push paths above.
   decode rank `r`; without DCP it sends them to every decode rank. The last
   page's raw rows go to every decode rank, and each prefill rank's share of
   the state row goes to the decode rank that holds the same heads.
-- The three overlap modes below are refused at startup. A decode that already
-  holds every page of a request (a prefix cache) fails the request, since the
-  state does not move without the pages.
+- The three overlap modes below are refused at startup. A decode prefix (the
+  decode radix cache) is left out as from a pipeline-parallel prefill: the
+  ranks count the transfer's pages from the prefix on, which on a DCP decode
+  ends on a widened page. A decode that already holds every page of a request
+  fails the request, since the state does not move without the pages.
 
 ### Tensor-parallel prefill of per-head KV
 
