@@ -10,6 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from sglang.srt.plugins.hook_registry import HookType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -169,6 +171,115 @@ class TestDecodeStallProfiler(CustomTestCase):
                     method_names,
                     f"Missing method {cls_name}.{method_name} in {src}",
                 )
+
+
+@pytest.mark.parametrize(
+    ("parent_phase", "children", "threshold_ms", "expected_breakdown"),
+    [
+        # Multiple sub-threshold children summing past 50ms parent threshold
+        # (eliminates NO_CHILD_STALL blind spots).
+        (
+            "process_decode_queue",
+            [
+                ("move_preallocated", 0.035),
+                ("publish_pending_metadata", 0.015),
+                ("resolve_deferred_releases", 0.008),
+                ("settle_offers", 0.00004),  # < 0.1ms omitted
+            ],
+            50.0,
+            "breakdown=move_preallocated:35.0,publish_pending_metadata:15.0,resolve_deferred_releases:8.0",
+        ),
+        # Repeated child calls inside move_preallocated accumulate cleanly.
+        (
+            "move_preallocated",
+            [
+                ("pre_alloc", 0.022),
+                ("publish_destination", 0.012),
+                ("pre_alloc", 0.021),
+            ],
+            50.0,
+            "breakdown=pre_alloc:43.0,publish_destination:12.0",
+        ),
+    ],
+)
+def test_parent_stall_logs_sub_threshold_child_breakdown(
+    caplog,
+    parent_phase: str,
+    children: list[tuple[str, float]],
+    threshold_ms: float,
+    expected_breakdown: str,
+) -> None:
+    now = [100.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    parent_timer = make_stall_timer(parent_phase, threshold_ms, clock=_clock)
+    child_timers = {
+        name: make_stall_timer(name, threshold_ms, clock=_clock) for name, _ in children
+    }
+
+    def _run_parent():
+        for name, dur in children:
+            child_timers[name](lambda d=dur: now.__setitem__(0, now[0] + d))
+
+    with caplog.at_level("WARNING", logger="sglang_tpu.hooks.decode_stall_profiler"):
+        parent_timer(_run_parent)
+
+    assert len(caplog.records) == 1
+    msg = caplog.records[0].getMessage()
+    assert f"phase={parent_phase}" in msg
+    assert expected_breakdown in msg
+
+
+def test_nested_breakdown_parents_do_not_double_count_grandchildren_and_survive_errors(
+    caplog,
+) -> None:
+    from sglang_tpu.hooks import decode_stall_profiler as mod
+
+    now = [10.0]
+    clock = lambda: now[0]  # noqa: E731
+
+    t_pdq = make_stall_timer("process_decode_queue", 50.0, clock=clock)
+    t_move = make_stall_timer("move_preallocated", 50.0, clock=clock)
+    t_pre = make_stall_timer("pre_alloc", 50.0, clock=clock)
+    t_pub = make_stall_timer("publish_destination", 50.0, clock=clock)
+    t_meta = make_stall_timer("publish_pending_metadata", 50.0, clock=clock)
+
+    def _advance(sec: float) -> None:
+        now[0] += sec
+
+    def _pdq():
+        def _move():
+            t_pre(_advance, 0.038)
+            t_pub(_advance, 0.016)
+            _advance(0.001)
+
+        t_move(_move)
+        t_meta(_advance, 0.010)
+
+    with caplog.at_level("WARNING", logger="sglang_tpu.hooks.decode_stall_profiler"):
+        t_pdq(_pdq)
+
+    msgs = [r.getMessage() for r in caplog.records]
+    assert len(msgs) == 2
+    assert "phase=move_preallocated" in msgs[0]
+    assert "breakdown=pre_alloc:38.0,publish_destination:16.0" in msgs[0]
+    assert "phase=process_decode_queue" in msgs[1]
+    assert "breakdown=move_preallocated:55.0,publish_pending_metadata:10.0" in msgs[1]
+    assert "pre_alloc" not in msgs[1]
+
+    # Exception inside nested child still unwinds stack cleanly.
+    def _failing_pdq():
+        def _boom():
+            _advance(0.060)
+            raise RuntimeError("boom")
+
+        t_pre(_boom)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        t_pdq(_failing_pdq)
+    assert getattr(mod._TLS, "stack", []) == []
 
 
 if __name__ == "__main__":

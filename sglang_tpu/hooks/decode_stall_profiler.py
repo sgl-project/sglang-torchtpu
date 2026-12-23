@@ -53,8 +53,28 @@ STALL_TARGETS: tuple[tuple[str, str], ...] = (
         "sglang.srt.disaggregation.decode.DecodePreallocQueue.move_preallocated",
     ),
     (
+        "update_handshake_waiters",
+        "sglang.srt.disaggregation.decode.DecodePreallocQueue._update_handshake_waiters",
+    ),
+    (
+        "reclaim_prealloc",
+        "sglang.srt.disaggregation.decode.DecodePreallocQueue._reclaim_prealloc_capacity",
+    ),
+    (
+        "publish_destination",
+        "sglang.srt.disaggregation.decode.DecodePreallocQueue._publish_destination",
+    ),
+    (
+        "publish_pending_destinations",
+        "sglang.srt.disaggregation.decode.DecodePreallocQueue.publish_pending_destinations",
+    ),
+    (
         "move_transferred",
         "sglang.srt.disaggregation.decode.DecodeTransferQueue.move_transferred_with_outcomes",
+    ),
+    (
+        "publish_pending_metadata",
+        "sglang.srt.disaggregation.decode.DecodeTransferQueue.publish_pending_metadata",
     ),
     (
         "resolve_deferred_releases",
@@ -118,6 +138,10 @@ STALL_TARGETS: tuple[tuple[str, str], ...] = (
         "sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer.DecodeDramPrefixOfferer.offer_host_prefix",
     ),
     (
+        "settle_offers",
+        "sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer.DecodeDramPrefixOfferer.settle_offers",
+    ),
+    (
         "raiden_host_start_read",
         "sglang_tpu.raiden_transfer.RaidenKVTransfer.start_read",
     ),
@@ -140,6 +164,32 @@ STALL_TARGETS: tuple[tuple[str, str], ...] = (
 )
 
 
+# Parent phases that accumulate direct-child durations in a thread-local stack
+# and append `breakdown=child1:xx.x,child2:yy.y` whenever the parent crosses
+# threshold_ms. Eliminates blind spots when several sub-threshold children sum
+# past threshold_ms without logging individual warnings.
+_BREAKDOWN_PARENTS = frozenset({"process_decode_queue", "move_preallocated"})
+_MIN_BREAKDOWN_S = 0.0001  # Omit sub-0.1ms noise from breakdown logs.
+_TLS = threading.local()
+
+
+def _breakdown_stack() -> list[dict[str, float]]:
+    stack = getattr(_TLS, "stack", None)
+    if stack is None:
+        stack = []
+        _TLS.stack = stack
+    return stack
+
+
+def _format_breakdown(frame: dict[str, float]) -> str:
+    parts = [
+        f"{name}:{sec * 1000.0:.1f}"
+        for name, sec in sorted(frame.items(), key=lambda kv: (-kv[1], kv[0]))
+        if sec >= _MIN_BREAKDOWN_S
+    ]
+    return ",".join(parts)
+
+
 def make_stall_timer(
     phase: str,
     threshold_ms: float,
@@ -148,20 +198,46 @@ def make_stall_timer(
 ) -> Callable[..., Any]:
     """Build a HookType.AROUND wrapper that logs calls exceeding ``threshold_ms``."""
     threshold_s = float(threshold_ms) / 1000.0
+    track_children = phase in _BREAKDOWN_PARENTS
 
     def _timed(original_fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        frame: dict[str, float] | None = None
+        stack: list[dict[str, float]] | None = None
+        if track_children:
+            stack = _breakdown_stack()
+            frame = {}
+            stack.append(frame)
         t0 = clock()
         try:
             return original_fn(*args, **kwargs)
         finally:
             dt = clock() - t0
+            if track_children:
+                assert stack is not None and frame is not None
+                stack.pop()
+                if stack:
+                    stack[-1][phase] = stack[-1].get(phase, 0.0) + dt
+            else:
+                active_stack = getattr(_TLS, "stack", None)
+                if active_stack:
+                    active_stack[-1][phase] = active_stack[-1].get(phase, 0.0) + dt
             if dt >= threshold_s:
-                logger.warning(
-                    "[decode-stall] phase=%s elapsed_ms=%.1f thread=%s",
-                    phase,
-                    dt * 1000.0,
-                    threading.current_thread().name,
-                )
+                breakdown = _format_breakdown(frame) if frame else ""
+                if breakdown:
+                    logger.warning(
+                        "[decode-stall] phase=%s elapsed_ms=%.1f thread=%s breakdown=%s",
+                        phase,
+                        dt * 1000.0,
+                        threading.current_thread().name,
+                        breakdown,
+                    )
+                else:
+                    logger.warning(
+                        "[decode-stall] phase=%s elapsed_ms=%.1f thread=%s",
+                        phase,
+                        dt * 1000.0,
+                        threading.current_thread().name,
+                    )
 
     _timed.__name__ = f"stall_timer_{phase}"
     return _timed
