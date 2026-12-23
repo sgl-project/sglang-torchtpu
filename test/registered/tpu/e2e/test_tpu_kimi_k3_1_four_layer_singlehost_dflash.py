@@ -6,10 +6,9 @@ over several 4096-token prefill chunks, and a toy draft proposing only T
 (sglang_tpu.testing.dflash_toy_draft). kimi_k3_1/four_layer.py then generates the
 batches without speculation and scores both outputs as prompts: the gap from the
 model's top logprob to the token taken at each position. Its own outputs measure
-how far its prefill and decode differ; the DFlash gaps must stay within that: the
-mean gap, the share of positions on the top token and the share of gaps past 1
-nat. The worst single gap of the DFlash outputs ranged from 0.94 to 2.19 nats
-across runs on the same weights, so it is printed, not bounded. The target must
+how far its prefill and decode differ; the DFlash gaps must stay within that in
+mean, share on the top token and share past 1 nat (the worst single gap ranged
+from 0.94 to 2.19 nats across DFlash runs on the same weights). The target must
 accept proposals, and a request asking for logprobs, a grammar, a penalty or
 logit_bias gets a 400 while the server keeps serving.
 """
@@ -48,7 +47,6 @@ BLOCK = int(os.environ.get("DFLASH_BLOCK", "8"))
 PLAIN_CONFIG = "recipe/configs/kimi_k3_1/four_layer.py"
 # The token the model's greedy outputs on these prompts emit most (100 times).
 DRAFT_TOKEN = 103175
-# Gaps past TAIL_NATS may exceed the plain outputs' share by TAIL_SLACK.
 TAIL_NATS = 1.0
 TAIL_SLACK = 0.005
 # Prompt lengths per batch size; equal lengths are equal prompts (radix hits).
@@ -117,15 +115,11 @@ def gaps(outputs: dict) -> dict:
 
 
 def summary(gaps_by_size: dict) -> tuple[float, float, float, float]:
-    """Worst gap, mean gap, the share of positions on the top token, and the share
-    of gaps past TAIL_NATS."""
+    """Worst and mean gap, share on the top token, share past TAIL_NATS."""
     flat = [g for rows in gaps_by_size.values() for row in rows for g in row]
-    return (
-        max(flat),
-        sum(flat) / len(flat),
-        sum(g <= 0 for g in flat) / len(flat),
-        sum(g > TAIL_NATS for g in flat) / len(flat),
-    )
+    n = len(flat)
+    tail = sum(g > TAIL_NATS for g in flat) / n
+    return max(flat), sum(flat) / n, sum(g <= 0 for g in flat) / n, tail
 
 
 class TestKimiK31FourLayerDflash(TPULauncherTestCase):
