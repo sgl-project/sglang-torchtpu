@@ -30,7 +30,7 @@ from sglang_tpu.rl.weight_sync import (
 )
 from sglang_tpu.tpu_platform import TpuSRTPlatform
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 
 def _parallel(*, pp_size: int = 1, ep_size: int = 1, ep_rank: int = 0):
@@ -1334,6 +1334,15 @@ class TestTpuDeltaReceiver(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "h2d_chunk_bytes"):
             receiver.install(target_version=1, h2d_chunk_bytes=True)
 
+        _send_full(3)
+        final_default = tpu_delta_handlers.install(
+            context=ctx_ok,
+            payload={"target_version": 3, "h2d_chunk_bytes": None},
+        )
+        self.assertEqual(
+            [n for n, _ in final_default], ["model.layers.0.w", "model.layers.1.w"]
+        )
+
     def test_registration_includes_stream_id(self) -> None:
         stream_id = uuid.uuid4().hex
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
@@ -1435,7 +1444,77 @@ class TestTpuDeltaReceiver(CustomTestCase):
             self.assertTrue(results[r]["missing_receiver_failed_cleanly"])
             self.assertEqual(results[r]["v2_chunks"], 1)
 
-    def test_init_receiver_validates_tp_shard_non_expert_before_shutdown(self) -> None:
+    @parameterized.expand(
+        [
+            (
+                "bad_tp_shard_flag",
+                {"tp_shard_non_expert": "false"},
+                None,
+                None,
+                "tp_shard_non_expert",
+            ),
+            (
+                "missing_both_groups",
+                {"tp_shard_non_expert": True},
+                None,
+                None,
+                "tp_device_group",
+            ),
+            (
+                "missing_device_group",
+                {"tp_shard_non_expert": True},
+                "cpu",
+                None,
+                "tp_device_group",
+            ),
+            (
+                "timeout_zero",
+                {"tp_shard_non_expert": True, "transfer_timeout_s": 0.0},
+                "cpu",
+                "dev",
+                "transfer_timeout_s",
+            ),
+            (
+                "timeout_neg",
+                {"tp_shard_non_expert": True, "transfer_timeout_s": -1.0},
+                "cpu",
+                "dev",
+                "transfer_timeout_s",
+            ),
+            (
+                "timeout_nan",
+                {"tp_shard_non_expert": True, "transfer_timeout_s": float("nan")},
+                "cpu",
+                "dev",
+                "transfer_timeout_s",
+            ),
+            (
+                "timeout_inf",
+                {"tp_shard_non_expert": True, "transfer_timeout_s": float("inf")},
+                "cpu",
+                "dev",
+                "transfer_timeout_s",
+            ),
+            (
+                "bogus_dtype",
+                {
+                    "tp_shard_non_expert": True,
+                    "weight_dtypes": {"model.layers.0.w": "bogus_dtype"},
+                },
+                "cpu",
+                "dev",
+                "bogus_dtype",
+            ),
+        ]
+    )
+    def test_init_receiver_validates_tp_shard_non_expert_before_shutdown(
+        self,
+        _label: str,
+        overrides: dict[str, Any],
+        cpu_group: str | None,
+        device_group: str | None,
+        pattern: str,
+    ) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
         runner = SimpleNamespace(
             model=model,
@@ -1455,11 +1534,12 @@ class TestTpuDeltaReceiver(CustomTestCase):
             "stream_id": uuid.uuid4().hex,
             "weight_shapes": {"model.layers.0.w": [256, 2048]},
             "weight_dtypes": {"model.layers.0.w": "bfloat16"},
-            "tp_shard_non_expert": "false",
+            **overrides,
         }
         fake_parallel = _parallel()
         fake_parallel.tp_group = SimpleNamespace(
-            cpu_group=object(), device_group=object()
+            cpu_group=object() if cpu_group is not None else None,
+            device_group=object() if device_group is not None else None,
         )
         with (
             patch.object(
@@ -1468,47 +1548,11 @@ class TestTpuDeltaReceiver(CustomTestCase):
             patch.object(tpu_delta_handlers, "get_exec", return_value=_exec_config()),
             patch.object(tpu_delta_handlers, "TpuDeltaReceiver") as create_receiver,
         ):
-            with self.assertRaisesRegex(ValueError, "tp_shard_non_expert"):
+            with self.assertRaisesRegex(ValueError, pattern):
                 tpu_delta_handlers.init_receiver(context=ctx, payload=payload)
             previous.shutdown.assert_not_called()
             create_receiver.assert_not_called()
             self.assertIs(ctx.state[key], previous)
-
-            # Missing TP group (both or one None), bad timeout, and spec error fail before shutdown.
-            for bad_group in (
-                SimpleNamespace(cpu_group=None, device_group=None),
-                SimpleNamespace(cpu_group=object(), device_group=None),
-            ):
-                fake_parallel.tp_group = bad_group
-                payload_ok = {**payload, "tp_shard_non_expert": True}
-                with self.assertRaisesRegex(ValueError, "tp_device_group"):
-                    tpu_delta_handlers.init_receiver(context=ctx, payload=payload_ok)
-                previous.shutdown.assert_not_called()
-                self.assertIs(ctx.state[key], previous)
-            fake_parallel.tp_group = SimpleNamespace(
-                cpu_group=object(), device_group=object()
-            )
-            for bad_timeout in (0.0, -1.0, float("nan"), float("inf")):
-                with self.assertRaisesRegex(ValueError, "transfer_timeout_s"):
-                    tpu_delta_handlers.init_receiver(
-                        context=ctx,
-                        payload={
-                            **payload,
-                            "tp_shard_non_expert": True,
-                            "transfer_timeout_s": bad_timeout,
-                        },
-                    )
-                previous.shutdown.assert_not_called()
-            with self.assertRaises(ValueError):
-                tpu_delta_handlers.init_receiver(
-                    context=ctx,
-                    payload={
-                        **payload,
-                        "tp_shard_non_expert": True,
-                        "weight_dtypes": {"model.layers.0.w": "bogus_dtype"},
-                    },
-                )
-            previous.shutdown.assert_not_called()
 
     def test_multi_chunk_gather_load_failure_exits_in_lockstep(self) -> None:
         stream_id = uuid.uuid4().hex
@@ -1691,6 +1735,31 @@ class TestTpuDeltaReceiver(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "relay_next_addr is unset"):
             receivers[1].install(target_version=3, timeout_s=2.0)
 
+    @parameterized.expand(
+        [
+            ("empty_host", ":1234"),
+            ("whitespace_host", "  :1234"),
+            ("underscore_port", "127.0.0.1:1_000"),
+            ("alpha_port", "127.0.0.1:abc"),
+            ("self_loop", None),
+        ]
+    )
+    def test_begin_receive_rejects_invalid_relay_next_addr(
+        self, _label: str, bad: str | None
+    ) -> None:
+        stream_id = uuid.uuid4().hex
+        r0 = _make_receiver({"w": [4, 4]}, {"w": "bfloat16"}, stream_id=stream_id)
+        self.addCleanup(r0.shutdown)
+        with self.assertRaises(ValueError):
+            r0.begin_receive(
+                stream_id=stream_id,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=1,
+                is_full=True,
+                expected_senders=[0],
+                relay_next_addr=r0.data_addr if bad is None else bad,
+            )
+
     def test_ring_relay_handlers_validation_slice_and_recovery(self) -> None:
         stream_id = uuid.uuid4().hex
         shapes = {"w": [4, 4]}
@@ -1700,23 +1769,6 @@ class TestTpuDeltaReceiver(CustomTestCase):
         self.addCleanup(r0.shutdown)
         self.addCleanup(r1.shutdown)
 
-        # Invalid relay_next_addr formats and self-loop are rejected loudly.
-        for bad in (
-            ":1234",
-            "  :1234",
-            "127.0.0.1:1_000",
-            "127.0.0.1:abc",
-            r0.data_addr,
-        ):
-            with self.assertRaises(ValueError):
-                r0.begin_receive(
-                    stream_id=stream_id,
-                    base_version=gap_byteplane.FULL_BASE_VERSION,
-                    target_version=1,
-                    is_full=True,
-                    expected_senders=[0],
-                    relay_next_addr=bad,
-                )
         with self.assertRaisesRegex(ValueError, "is_full must be a bool"):
             r0.begin_receive(
                 stream_id=stream_id,
@@ -2074,9 +2126,37 @@ class TestTpuDeltaReceiver(CustomTestCase):
 
         # Unbracketed multi-colon hosts and non-canonical self-loop addresses are rejected.
         with self.assertRaises(ValueError):
-            r0._validate_relay_next_addr("::1:12345")
+            r0.validate_relay_next_addr("::1:12345")
         with self.assertRaises(ValueError):
-            r0._validate_relay_next_addr(f"{h0}:0{p0}")
+            r0.validate_relay_next_addr(f"{h0}:0{p0}")
+
+        # Stray brackets in bind_ip are rejected loudly.
+        with self.assertRaisesRegex(ValueError, "Invalid bind_ip"):
+            tpu_delta_receiver.TpuDeltaReceiver(
+                model=torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16),
+                controller_address="127.0.0.1:1",
+                job_name="eng0",
+                stream_id=stream_id,
+                weight_shapes=shapes,
+                weight_dtypes=dtypes,
+                tp_size=1,
+                tp_rank=0,
+                ep_size=1,
+                ep_rank=0,
+                bind_ip="[[::1]]",
+                register_with_controller=False,
+            )
+
+        # Hyphenated uppercase UUID stream_id canonicalizes to lowercase hex.
+        hyphen_sid = str(uuid.UUID(hex=stream_id)).upper()
+        r0.begin_receive(
+            stream_id=hyphen_sid,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=7,
+            is_full=True,
+            expected_senders=[0],
+        )
+        self.assertEqual(r0._active_sync.stream_id, stream_id)
 
 
 def _tp_delta_gloo_worker(
