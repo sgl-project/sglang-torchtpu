@@ -52,6 +52,7 @@ from sglang.srt.sampling.sampling_params import (
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang.srt.utils.log_utils import print_info_once
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
@@ -160,6 +161,17 @@ class SchedulerBatchResultProcessor:
     # staging.
     prefill_launched_reqs: ReqList
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    # SGLANG_OPT_STREAM_BEFORE_RETIRE: a decode step's finished requests are
+    # released after its outputs are sent (see _defers_finished_releases).
+    stream_before_retire: bool = False
+
+    def __post_init__(self) -> None:
+        if self.stream_before_retire:
+            logger.info(
+                "site=stream_before_retire used=%s why=%s",
+                self.is_generation,
+                "decode steps" if self.is_generation else "not a generation model",
+            )
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
@@ -1184,6 +1196,9 @@ class SchedulerBatchResultProcessor:
         if batch.spec_algorithm.is_none() and logits_output is not None:
             self.beam_coordinator.commit_decode(reqs_still_in_batch, batch.forward_iter)
 
+        # (req, checkpoint) of the finished requests whose release waits for the
+        # send; None: each release runs in its row, before the send.
+        queued_releases = [] if self._defers_finished_releases(batch) else None
         for i, req in enumerate(batch.reqs):
             req: Req
 
@@ -1226,7 +1241,13 @@ class SchedulerBatchResultProcessor:
                 continue
 
             self._handle_finish_state_updated_req(
-                req, batch, result, i, logits_output, new_accept_len
+                req,
+                batch,
+                result,
+                i,
+                logits_output,
+                new_accept_len,
+                queued_releases=queued_releases,
             )
 
             if req.return_logprob:
@@ -1272,6 +1293,12 @@ class SchedulerBatchResultProcessor:
             )
 
         self.output_streamer.stream_output(reqs_still_in_batch, batch.return_logprob)
+        if queued_releases:
+            print_info_once(
+                "site=stream_before_retire used=True: a decode step released "
+                "its finished requests after sending its outputs"
+            )
+            self._release_queued(queued_releases)
         self.token_to_kv_pool_allocator.free_group_end()
 
         self.metrics_reporter.forward_ct_decode = (
@@ -1550,6 +1577,8 @@ class SchedulerBatchResultProcessor:
         i: int,
         logits_output: LogitsProcessorOutput,
         num_new_tokens: int = 1,
+        *,
+        queued_releases: Optional[List[Tuple[Req, bool]]] = None,
     ):
         lazy = get_exec().mamba.enable_mamba_extra_buffer_lazy
         known_mamba_boundary = None
@@ -1620,17 +1649,63 @@ class SchedulerBatchResultProcessor:
                 self.decode_offload_manager.offload_kv_cache(req)
                 self.decode_offload_manager.finalize_release_on_finish(req)
             else:
-                self._prepare_kv_cache_release(req)
                 checkpoint = (
                     req.mamba_lazy_checkpoint
                     if get_exec().mamba.enable_mamba_extra_buffer_lazy
                     else True
                 )
-                self.request_retirer.release(req, checkpoint=checkpoint)
+                if queued_releases is None or not self._queue_release(
+                    req, checkpoint=checkpoint, queued_releases=queued_releases
+                ):
+                    self._prepare_kv_cache_release(req)
+                    self.request_retirer.release(req, checkpoint=checkpoint)
 
             req.time_stats.set_completion_time()
 
         self._maybe_collect_customized_info(i, req, logits_output, num_new_tokens)
+
+    def _defers_finished_releases(self, batch: ScheduleBatch) -> bool:
+        """Whether this decode step releases the requests it finished after it
+        sends its outputs. Only where nothing else in the step reads what a
+        release changes: no mamba tracking, beam rows, sampling masks or decode
+        KV offload, and no held responses (a response is held after its release)."""
+        return (
+            self.stream_before_retire
+            and batch.mamba_track_mask_cpu is None
+            and not self.output_streamer.defer_outputs
+            and not get_disagg().disaggregation_decode_enable_offload_kvcache
+            and not any(
+                req.beam_group is not None
+                or req.return_sampling_mask
+                or req.kv.mamba_ping_pong_track_buffer is not None
+                for req in batch.reqs
+            )
+        )
+
+    def _queue_release(
+        self,
+        req: Req,
+        *,
+        checkpoint: bool,
+        queued_releases: List[Tuple[Req, bool]],
+    ) -> bool:
+        """Queue a finished request's release for after the step's send. False
+        when it must run now; the queued ones run first, so releases keep row order."""
+        # The send fills a None finished_len, which the release reads
+        # (owned_kv_len), and an abort's release detaches what the send reports.
+        if req.finished_len is not None and not isinstance(
+            req.finished_reason, FINISH_ABORT
+        ):
+            queued_releases.append((req, checkpoint))
+            return True
+        self._release_queued(queued_releases)
+        return False
+
+    def _release_queued(self, queued_releases: List[Tuple[Req, bool]]) -> None:
+        for req, checkpoint in queued_releases:
+            self._prepare_kv_cache_release(req)
+            self.request_retirer.release(req, checkpoint=checkpoint)
+        queued_releases.clear()
 
     def _mamba_can_cache_finished_req(
         self, req: Req, result: GenerationBatchResult, i: int

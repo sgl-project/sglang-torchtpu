@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Optional, Type
 
@@ -66,10 +67,8 @@ def _resolve_tpu_disagg_transfer_backend(server_args: ServerArgs) -> None:
       synthetic decode benchmarks.
     - Any other explicit or custom transfer backend is preserved untouched.
     """
-    from sglang.srt.arg_groups.overrides import (
-        declare_resolution,
-        resolving_view,
-    )
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
     from sglang_tpu.disaggregation import TPU_DISAGG_TRANSFER_BACKEND
 
     cfg = resolving_view(server_args)
@@ -149,10 +148,8 @@ def _resolve_tpu_hicache_io_backend(server_args: ServerArgs) -> None:
       ``tpu-sync``.
     - Any other explicit or custom backend is preserved untouched.
     """
-    from sglang.srt.arg_groups.overrides import (
-        declare_resolution,
-        resolving_view,
-    )
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
 
     cfg = resolving_view(server_args)
     backend = cfg.hicache_io_backend
@@ -335,7 +332,7 @@ def _uses_block_major_kv() -> bool:
 
 def _check_block_major_supported(server_args) -> None:
     """Refuses configurations whose consumers read the KV pool layer by layer."""
-    from sglang.srt.arg_groups.overrides import (
+    from sglang.srt.arg_groups.model_override_base import (
         attention_backends_of,
         model_config_of,
         resolving_view,
@@ -422,10 +419,8 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
     every rank's own batched RPA pool and reduces the last-token rows before
     the logits step; it exists only inside the compiled forward.
     """
-    from sglang.srt.arg_groups.overrides import (
-        declare_resolution,
-        resolving_view,
-    )
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
 
     cfg = resolving_view(server_args)
     attn_cp_size = cfg.attn_cp_size
@@ -541,10 +536,8 @@ def _validate_prefill_context_parallel_ring(
     TP may exceed 1. ``--dp-size`` replicas are already refused with any CP
     by ``validate_dp_replicas``.
     """
-    from sglang.srt.arg_groups.overrides import (
-        declare_resolution,
-        resolving_view,
-    )
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
 
     cfg = resolving_view(server_args)
     cp = cfg.attn_cp_size
@@ -591,6 +584,23 @@ def _validate_prefill_context_parallel_ring(
             "decode-context-parallel path over the same page stripes, got "
             f"--dcp-size {cfg.dcp_size}."
         )
+
+
+def _dsv41_host_pads_prompt(batch) -> bool:
+    """SGLANG_TPU_DSV41_HOST_PAD_PREP: a DeepSeek-V4.1 spec-worker (HOST_PADDED)
+    extend keeps its prompt tokens on the host until the decoder pads them."""
+    from sglang.srt.layers.cp.base import get_cp_strategy
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.experimental import uses_host_batch
+
+    return (
+        tpu_envs.SGLANG_TPU_DSV41_HOST_PAD_PREP.get()
+        and batch.forward_mode == ForwardMode.EXTEND
+        and uses_host_batch(batch)
+        and batch.model_config.hf_config.model_type == "deepseek_v41"
+        and get_cp_strategy() is None
+    )
 
 
 def _pin_req_to_token_on_host(reason: str) -> None:
@@ -741,10 +751,8 @@ def _validate_pipeline_parallel_args(server_args: ServerArgs) -> None:
     compiles a collective for its device group only), while the hand-off
     stays the one collective every stage launches.
     """
-    from sglang.srt.arg_groups.overrides import (
-        declare_resolution,
-        resolving_view,
-    )
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
 
     cfg = resolving_view(server_args)
     pp = cfg.pp_size
@@ -905,10 +913,8 @@ def _apply_page_size_default(server_args) -> None:
     width -- must not silently receive the generic default, or it fails deep
     inside the Pallas trace with a shape error that reads like a kernel bug.
     """
-    from sglang.srt.arg_groups.overrides import (
-        declare_resolution,
-        resolving_view,
-    )
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
 
     # The backend may be a declaration (record left pristine); read it back through the stash.
     cfg = resolving_view(server_args)
@@ -941,10 +947,8 @@ def _apply_kv_cache_dtype_default(server_args) -> None:
     until its accuracy is validated, and ``pallas_tpu_flash`` has no
     dequantization scale, so defaulting it to fp8 silently degrades it.
     """
-    from sglang.srt.arg_groups.overrides import (
-        declare_resolution,
-        resolving_view,
-    )
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
 
     # Same as above: the RPA default backend is a declaration, not a field.
     cfg = resolving_view(server_args)
@@ -962,7 +966,8 @@ def _apply_kv_cache_dtype_default(server_args) -> None:
 
 def _resolve_unified_kv_pool(server_args) -> None:
     """Resolve ``--enable-unified-memory`` on TPU without enabling CUDA unified memory."""
-    from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import declare_resolution
     from sglang_tpu.unified_kv_pool import UNIFIED_KV_POOL_RESOLUTION_SOURCE
 
     if not resolving_view(server_args).enable_unified_memory:
@@ -992,7 +997,7 @@ def _load_hf_config(cfg):
 
 def _validate_dsa(server_args, hf_config) -> None:
     """Reject the sparse-attention (DSA) setups that TPU cannot serve correctly."""
-    from sglang.srt.arg_groups.overrides import resolving_view
+    from sglang.srt.arg_groups.model_override_base import resolving_view
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
     if hf_config is None:
@@ -1286,7 +1291,7 @@ def _validate_decode_context_parallel(server_args) -> None:
     KV cache no other component reads -- every other attention backend,
     parallelism mode and KV consumer is refused.
     """
-    from sglang.srt.arg_groups.overrides import resolving_view
+    from sglang.srt.arg_groups.model_override_base import resolving_view
     from sglang.srt.environ import envs
 
     cfg = resolving_view(server_args)
@@ -1548,7 +1553,7 @@ class TpuSRTPlatform(SRTPlatform):
     def may_reassign_node_rank(self, server_args: ServerArgs) -> bool:
         if server_args.nnodes <= 1:
             return False
-        from sglang.srt.arg_groups.overrides import resolving_view
+        from sglang.srt.arg_groups.model_override_base import resolving_view
         from sglang_tpu.node_normalization import rewrites_host_order
 
         return rewrites_host_order(resolving_view(server_args))
@@ -1610,10 +1615,8 @@ class TpuSRTPlatform(SRTPlatform):
     def apply_server_args_defaults(self, server_args: ServerArgs) -> None:
         # Pre-publish resolution declares rather than writes, so every read below goes
         # through the live declaration view, this hook's own declarations included.
-        from sglang.srt.arg_groups.overrides import (
-            declare_resolution,
-            resolving_view,
-        )
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.arg_groups.overrides import declare_resolution
         from sglang.srt.model_executor.cuda_graph_config import (
             Backend,
             Phase,
@@ -2232,6 +2235,8 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.allocator_tpu import host_return_allocators
         from sglang_tpu.host_padding import _can_stage_forward_metadata
 
+        if _dsv41_host_pads_prompt(batch):
+            return "cpu"
         # TBO, hisparse and beam search have no TPU path, so they need no opt-out.
         allocator = batch.token_to_kv_pool_allocator
         # Pipeline stages pad prefill to the same buckets, so host-pad it too. A
@@ -2290,6 +2295,11 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.experimental import is_experimental_spec
 
         return is_experimental_spec(SpeculativeAlgorithm.from_string(algorithm))
+
+    def extend_host_fast_enabled(self) -> bool:
+        from sglang_tpu.envs import extend_host_fast_enabled
+
+        return extend_host_fast_enabled()
 
     def is_pin_memory_available(self, device=None) -> bool:
         return False
@@ -2565,6 +2575,19 @@ class TpuSRTPlatform(SRTPlatform):
         )
         from sglang_tpu.envs import envs as tpu_envs
 
+        # DSV4.1 compiled device rows serve only startup-compiled keys from now on
+        # (a no-op unless that backend is loaded and supports freezing).
+        dsv41_backend = sys.modules.get(
+            "sglang_tpu.models.deepseek_v41.attention_backend"
+        )
+        if dsv41_backend is not None and hasattr(
+            dsv41_backend, "freeze_compiled_rows"
+        ):
+            dsv41_backend.freeze_compiled_rows()
+        # Executables holding baked model tensors serve their trace-time values.
+        baked = sys.modules.get("sglang_tpu.compilation.baked_constants")
+        if baked is not None:
+            baked.check_frozen()
         if get_exec().graph.enable_torch_compile:
             arm_recompilation_checker(reset_counters=False, overwrite_baseline=False)
         # Dispatch modes are thread-local; this runs on the scheduler thread.
@@ -2602,6 +2625,16 @@ class TpuSRTPlatform(SRTPlatform):
         # Always flush when /get_internal_state is queried so post-forward eager
         # ops (e.g. TpuSampler, FutureMap) after the final forward step are captured.
         return get_recompilation_counters(flush=True)
+
+    def post_load_model(self, model) -> None:
+        super().post_load_model(model)
+        # DeepSeek-V4.1 TP8 layout: the vocab-parallel head must have engaged
+        # whatever loader ran (no-op otherwise).
+        from sglang_tpu.models.deepseek_v41.vocab_parallel_head import (
+            check_attn_tp_head_split,
+        )
+
+        check_attn_tp_head_split(model)
 
     def prepare_model_parallel_groups(self) -> None:
         from sglang.srt.runtime_context import get_parallel

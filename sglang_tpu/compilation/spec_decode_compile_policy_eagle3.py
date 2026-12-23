@@ -13,11 +13,8 @@ import torch.nn.functional as F
 import tqdm
 
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
-from sglang.srt.model_executor.forward_batch_info import (
-    CaptureHiddenMode,
-    ForwardBatch,
-    ForwardMode,
-)
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.forward_context import get_forward_context
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
@@ -648,12 +645,14 @@ class Eagle3SpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
 
     def _get_dp_peer_request_rows(self, forward_batch: ForwardBatch) -> int:
         """Return the compile-bucket request width shared by all DP ranks."""
+        from sglang_tpu.attn_tp_runtime import attn_tp_request_align
+
         if not is_dp_attention_enabled() or self.b_bucketer is None:
             return 0
         request_rows = _get_dp_peer_request_rows(
             forward_batch.global_num_tokens_cpu,
             tokens_per_request=self.speculative_eagle_topk,
-            attention_tp_size=get_parallel().attn_tp_size,
+            attention_tp_size=attn_tp_request_align(get_parallel().attn_tp_size),
         )
         return self.b_bucketer.next_bucket(request_rows) if request_rows else 0
 

@@ -685,6 +685,17 @@ class SRTPlatform(DeviceMixin):
         """
         return False
 
+    def supports_spec_mixed_verify_dp(self, algorithm: str) -> bool:
+        """Whether this platform's spec worker runs mixed prefill + verify steps
+        under DP attention (sglang.srt.speculative.mixed_verify) for the algorithm
+        when --enable-mixed-chunk is set."""
+        return False
+
+    def extend_host_fast_enabled(self) -> bool:
+        """Whether host-only extend chunk prep and long-prompt admission fast
+        paths are active for this platform."""
+        return False
+
     # ------------------------------------------------------------------
     # Distributed
     # ------------------------------------------------------------------

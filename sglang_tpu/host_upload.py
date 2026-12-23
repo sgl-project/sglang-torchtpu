@@ -7,9 +7,17 @@ has finished. In a decode round that stalls the host for the rest of the queue
 idles while the host catches up. Hot-path code uploads through these helpers.
 
 A non-blocking upload still runs in queue order, so later programs read the
-uploaded values; torch_tpu copies the host bytes during the call, so the source
-may be changed or freed afterwards. test/registered/tpu/unit/test_host_upload.py
-pins both properties.
+uploaded values. Contract for the source host tensor:
+- The caller may drop an exclusively owned source right after the call; the
+  runtime keeps what it needs until the copy is done.
+- The caller must NOT write to or recycle the source's backing storage, directly
+  or through any parent tensor, view, NumPy array or external buffer, until the
+  copy has completed (a host sync, or an event/stream wait covering this upload;
+  queueing a later device consumer is not enough). Staging buffers refilled in
+  place need a sync or a double buffer. With TPU work queued, some torch_tpu
+  builds upload bytes written after the call.
+test/registered/tpu/unit/test_host_upload.py pins the queue order and the
+drop-after-call property.
 """
 
 import torch

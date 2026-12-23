@@ -143,12 +143,26 @@ ENV_DELIVERY = frozenset({"TORCH_TPU_TIER2_NAME"})
 # covers what the packages setting selects, and the keyed env shows what the
 # unkeyed setting drops.
 ENV_STORE_SETTINGS = frozenset({ENV_SALT, ENV_UNKEYED, PACKAGES_ENV})
+# Serving-time host switches no trace reads: they choose how the host launches
+# executables the graphs already are (sglang_tpu/envs.py says why for each).
+ENV_HOST_LAUNCH = frozenset(
+    {
+        "SGLANG_TPU_DEFER_DECODE_GC",
+        "SGLANG_TPU_DSV41_C4_HOST_TAIL_BUNDLE",
+        "SGLANG_TPU_DSV41_HOST_CEILING_CUT",
+        "SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK",
+        "SGLANG_TPU_DSV41_INGEST_STRIDE",
+        "SGLANG_TPU_DSV41_HOST3_FAST",
+        "SGLANG_TPU_DSV41_EXTEND_HOST_FAST",
+    }
+)
 _UNKEYED_ENV_NAMES = (
     ENV_PER_LAUNCH
     | ENV_PER_SLICE
     | ENV_GKE_DISCOVERY
     | ENV_DELIVERY
     | ENV_STORE_SETTINGS
+    | ENV_HOST_LAUNCH
 )
 # ServerArgs fields that place, address or authenticate a process, or only
 # say where its logs and metrics go. Everything else is keyed: an unneeded
@@ -800,6 +814,9 @@ class FileLoweredGraphStore:
                 output_treespec=treedef,
                 # direct_compile publishes callback_factories itself.
                 callback_factories=NO_CALLBACKS,
+                trace_notes=tuple(
+                    (str(kind), str(payload)) for kind, payload in meta["trace_notes"]
+                ),
             ),
             executable=executable,
             fingerprint=meta["fingerprint"],
@@ -853,6 +870,7 @@ class FileLoweredGraphStore:
             "model_indices": interface.model_indices,
             "output_treespec": encoded,
             "output_treespec_str": str(interface.output_treespec),
+            "trace_notes": interface.trace_notes,
         }
         write_atomic(str(meta_path), json.dumps(meta, sort_keys=True))
         self._count("saved")

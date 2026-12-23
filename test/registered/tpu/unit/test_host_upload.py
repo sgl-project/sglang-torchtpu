@@ -142,6 +142,62 @@ class TestHostUploadDoesNotWait(CustomTestCase):
         expected[rows] = src.cpu()
         self.assertTrue(torch.equal(dest.cpu(), expected))
 
+    def test_tp_deterministic_draw(self):
+        """Bug regression: the TP-deterministic draw (TP2 / TP8 DSV4.1) uploaded
+        step and stream with a blocking ``.to``, so each extend's host waited for
+        the whole forward before launching what follows it. Runs the
+        compiled race under both tracers and checks the queued draws against the
+        CPU reference."""
+        import itertools
+        from unittest.mock import patch
+
+        from sglang.srt.compilation import compiled_op as compiled_op_module
+        from sglang.srt.compilation.compiled_op import compiled_op
+        from sglang.srt.environ import envs
+        from sglang_tpu import sampler as tpu_sampler
+
+        probs_cpu = torch.softmax(
+            torch.randn(4, 64, generator=torch.Generator().manual_seed(5)), dim=-1
+        )
+        probs = probs_cpu.to(DEV)
+        for tracer in ("direct", "dynamo"):
+            with (
+                self.subTest(tracer=tracer),
+                envs.SGLANG_ENABLE_TORCH_COMPILE.override(True),
+                patch.object(
+                    compiled_op_module,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        graph=SimpleNamespace(tpu_compile_tracer=tracer)
+                    ),
+                ),
+                patch.object(
+                    tpu_sampler,
+                    "_compiled_hashed_race",
+                    compiled_op()(tpu_sampler._hashed_race),
+                ),
+            ):
+                steps = itertools.count(100)
+                self._assert_no_wait(
+                    f"_sample_exponential_race_hashed[{tracer}]",
+                    lambda: tpu_sampler._sample_exponential_race_hashed(
+                        probs, next(steps), 3
+                    ),
+                )
+                # Queue several draws with changing (step, stream), then compare.
+                keys = [(7, 3), (8, 3), (8, 4), (123456, 1)]
+                outs = [
+                    tpu_sampler._sample_exponential_race_hashed(probs, st, sr)
+                    for st, sr in keys
+                ]
+                for (st, sr), out in zip(keys, outs):
+                    want = tpu_sampler._hashed_race(
+                        probs_cpu,
+                        torch.tensor([st], dtype=torch.int64),
+                        torch.tensor([sr], dtype=torch.int64),
+                    )
+                    self.assertTrue(torch.equal(out.cpu(), want), (tracer, st, sr))
+
     def test_async_h2d_does_not_wait(self):
         """Bug regression: without pinned memory (TPU) async_h2d copied blocking,
         so every caller waited for the TPU work already queued."""

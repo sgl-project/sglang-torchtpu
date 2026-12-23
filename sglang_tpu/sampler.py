@@ -4,6 +4,7 @@ Unsupported sampling features retain the full-vocabulary PyTorch path."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 from dataclasses import replace
@@ -27,9 +28,11 @@ from sglang.srt.layers.sampler import (
 from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.utils.async_probe import maybe_detect_nan
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
-from sglang_tpu.fused_eager import fused_eager_ops, submit
+from sglang_tpu.fused_eager import fused_eager_ops, submit, submit_pending
+from sglang_tpu.host_upload import upload
 from sglang_tpu.top_k import (
     PallasDistributedTopKConfig,
     TpuVocabShard,
@@ -74,6 +77,12 @@ def distributed_top_k_candidate_width(logits_processor, lm_head) -> Optional[int
     helper is subsequently safe to call while tracing: it only reads terminal
     TPU-owned state.
     """
+
+    # The DSV4.1 vocab-parallel FP8 head reduces each row to its top-1 itself
+    # (a load-time op, no negotiation); only eligible greedy verifies ask for
+    # it, and no non-speculative sampling batch takes a width of 1.
+    if getattr(lm_head, "head_op_fp8_top1", None) is not None:
+        return 1
 
     if getattr(logits_processor, "distributed_top_k_backend", None) is None:
         return None
@@ -325,6 +334,132 @@ def _is_speculative_batch(forward_batch) -> bool:
     return spec_algorithm is not None and not spec_algorithm.is_none()
 
 
+def can_use_greedy_top1(batch, sampling_info=None) -> bool:
+    """Return True iff a verify batch is strictly eligible for the top-1 greedy LM head.
+
+    Every active request in the batch must be greedy (temperature == 0 / top_k == 1),
+    with no logprobs, no penalties (repetition / presence / frequency / min_new_tokens),
+    no logit bias, no custom logit processors, no sampling masks / watermarks, and
+    no grammar / structured-output constraints.
+
+    Applies identically in real production serving (SGLANG_SIMULATE_ACC_LEN == 0)
+    and under simulated acceptance (SGLANG_SIMULATE_ACC_LEN > 0): any non-greedy
+    (temp > 0) or otherwise ineligible batch falls back to full logits.
+    """
+    if batch is None and sampling_info is None:
+        return False
+    info = (
+        sampling_info
+        if sampling_info is not None
+        else getattr(batch, "sampling_info", None)
+    )
+    if info is None:
+        return False
+
+    # 1. Every active request must be greedy (temperature == 0 -> top_k == 1).
+    if not getattr(info, "is_all_greedy", False):
+        return False
+    top_ks = getattr(info, "top_ks", None)
+    if isinstance(top_ks, torch.Tensor) and top_ks.device.type == "cpu":
+        n_live = getattr(info, "real_batch_size", None)
+        live_top_ks = top_ks[:n_live] if n_live is not None else top_ks
+        if live_top_ks.numel() > 0 and bool((live_top_ks > 1).any()):
+            return False
+
+    # 2. No logprobs requested (batch-level flags).
+    if getattr(batch, "return_logprob", False):
+        return False
+    top_logprobs_nums = getattr(batch, "top_logprobs_nums", None)
+    if top_logprobs_nums and any(n and n > 0 for n in top_logprobs_nums):
+        return False
+    token_ids_logprobs = getattr(batch, "token_ids_logprobs", None)
+    if token_ids_logprobs and any(x for x in token_ids_logprobs):
+        return False
+
+    # 3. No grammar / structured output / sampling mask constraints.
+    if getattr(batch, "has_grammar", False):
+        return False
+    grammars = getattr(info, "grammars", None)
+    if grammars and any(g is not None for g in grammars):
+        return False
+    if getattr(info, "sampling_mask_batch_indices", None) is not None:
+        return False
+
+    # 4. No penalties, min_new_tokens, logit_bias, custom logit processors, or watermark.
+    if getattr(info, "logit_bias", None) is not None:
+        return False
+    if getattr(info, "acc_additive_penalties", None) is not None:
+        return False
+    if getattr(info, "acc_scaling_penalties", None) is not None:
+        return False
+    orch = getattr(info, "penalizer_orchestrator", None)
+    if orch is not None and getattr(orch, "is_required", False):
+        return False
+    if getattr(info, "has_custom_logit_processor", False):
+        return False
+    if getattr(info, "custom_logit_processor", None):
+        return False
+    if getattr(info, "has_watermark_candidates", False):
+        return False
+    wm = getattr(info, "watermark_enabled", None)
+    if wm is not None:
+        if isinstance(wm, torch.Tensor):
+            if wm.device.type != "cpu" or bool(wm.any()):
+                return False
+        elif bool(wm):
+            return False
+
+    # 5. Per-request checks when batch.reqs is populated (guards against
+    #    unnormalized SamplingParams, min_new_tokens, penalties, structured
+    #    output, and logprobs even if a penalizer orchestrator was not built).
+    reqs = getattr(batch, "reqs", None)
+    if reqs:
+        for req in reqs:
+            if getattr(req, "return_logprob", False):
+                return False
+            if (getattr(req, "top_logprobs_num", 0) or 0) > 0:
+                return False
+            if getattr(req, "token_ids_logprob", None):
+                return False
+            if getattr(req, "grammar", None) is not None:
+                return False
+            if getattr(req, "custom_logit_processor", None) is not None:
+                return False
+            sp = getattr(req, "sampling_params", None)
+            if sp is not None:
+                # SamplingParams.__init__ normalizes 0 <= temp < _SAMPLING_EPS
+                # to (temperature=1.0, top_k=1), so a normalized greedy request
+                # has top_k == 1 while an unnormalized greedy mock has temp == 0.
+                sp_top_k = getattr(sp, "top_k", None)
+                sp_temp = getattr(sp, "temperature", None)
+                if sp_top_k is not None:
+                    if sp_top_k > 1:
+                        return False
+                    if sp_top_k < 1 and (sp_temp is None or sp_temp > 0.0):
+                        return False
+                elif sp_temp is not None and sp_temp > 0.0:
+                    return False
+                if (getattr(sp, "min_new_tokens", 0) or 0) > 0:
+                    return False
+                if getattr(sp, "repetition_penalty", 1.0) != 1.0:
+                    return False
+                if getattr(sp, "presence_penalty", 0.0) != 0.0:
+                    return False
+                if getattr(sp, "frequency_penalty", 0.0) != 0.0:
+                    return False
+                if getattr(sp, "logit_bias", None) is not None:
+                    return False
+                if (
+                    getattr(sp, "json_schema", None) is not None
+                    or getattr(sp, "regex", None) is not None
+                    or getattr(sp, "ebnf", None) is not None
+                    or getattr(sp, "structural_tag", None) is not None
+                ):
+                    return False
+
+    return True
+
+
 def distributed_top_k_for_batch(
     forward_batch,
     *,
@@ -472,11 +607,113 @@ def _sample_exponential_race(probs: torch.Tensor) -> torch.Tensor:
 
 
 _compiled_sample_exponential_race = compiled_op(uses_rng=True)(_sample_exponential_race)
+
+
+def _temperature_race(logits: torch.Tensor, temperatures: torch.Tensor) -> torch.Tensor:
+    """SGLANG_TPU_DSV41_FUSED_TEMPERATURE_DRAW: the base sampler's temperature
+    softmax (sampler_softmax: divide, softmax, then the copy into the logits'
+    dtype) and the exponential race on its probabilities, in one program. The
+    same ops on the same values, and the race's one draw of the probabilities'
+    shape and dtype from the generator, as the compiled race takes it."""
+    probs = torch.softmax(logits / temperatures, dim=-1).to(logits.dtype)
+    return _sample_exponential_race(probs)
+
+
+_compiled_temperature_race = compiled_op(uses_rng=True)(_temperature_race)
+_FUSED_TEMPERATURE_LOGGED = [False]
+
+
+def _log_fused_temperature_draw(rows: int) -> None:
+    """One line at the first fused draw."""
+    if _FUSED_TEMPERATURE_LOGGED[0]:
+        return
+    _FUSED_TEMPERATURE_LOGGED[0] = True
+    logger.info("[dsv41] site=fused_temperature_draw used=True rows=%d", rows)
+
+
+# (logits shape, logits dtype, temperatures shape, temperatures dtype, device) of
+# the fused temperature draws warmup_sample_draw_rows built; others fall back.
+_warmed_temperature_draws: set[tuple] = set()
+
+
+def _temperature_draw_key(logits: torch.Tensor, temperatures: torch.Tensor) -> tuple:
+    return (
+        logits.shape,
+        logits.dtype,
+        temperatures.shape,
+        temperatures.dtype,
+        logits.device,
+    )
+
+
+# TP-deterministic draws (SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC): while set, the
+# exponential race takes hash-based uniforms keyed by (step, stream) instead of the
+# device RNG, so every attention-TP rank of a DP group draws the same tokens.
+_TP_DRAW: Optional[tuple[int, int]] = None
+
+
+@contextlib.contextmanager
+def tp_deterministic_draws(step: int, stream: int):
+    """Within this block, sample_exponential_race draws from
+    hash_uniforms(step, stream) (no device RNG)."""
+    global _TP_DRAW
+    previous, _TP_DRAW = _TP_DRAW, (int(step), int(stream))
+    try:
+        yield
+    finally:
+        _TP_DRAW = previous
+
+
+def _fmix32(x: torch.Tensor) -> torch.Tensor:
+    # spec_ops._fmix32 (MurmurHash3's finalizer on int32 lanes of uint32 bits).
+    x = x ^ ((x >> 16) & 0xFFFF)
+    x = x * -2048144789  # 0x85EBCA6B as int32
+    x = x ^ ((x >> 13) & 0x7FFFF)
+    x = x * -1028477387  # 0xC2B2AE35 as int32
+    return x ^ ((x >> 16) & 0xFFFF)
+
+
+def _hashed_race(probs: torch.Tensor, step: torch.Tensor, stream: torch.Tensor):
+    """The exponential race on uniforms hashed from (step, stream, element index):
+    spec_ops.hash_uniforms with the stream as a tensor, so one compiled program
+    serves every step and DP group. The race runs in float32."""
+    key = _fmix32(
+        step.view(1).to(torch.int32) * -1640531535  # 0x9E3779B1
+        + stream.view(1).to(torch.int32) * 2135587861  # 0x7F4A7C15
+    )
+    index = torch.arange(probs.numel(), dtype=torch.int32, device=probs.device)
+    bits = _fmix32(_fmix32(index * 1663821227 + key) ^ key)  # 0x632BE5AB
+    u = (((bits >> 8) & 0xFFFFFF).to(torch.float32) * (1.0 / (1 << 24))).view(
+        probs.shape
+    )
+    e = torch.log(u.clamp_min(torch.finfo(torch.float32).tiny)).neg_()
+    return torch.argmax(probs.float() / e, dim=-1).to(torch.int32)
+
+
+_compiled_hashed_race = compiled_op()(_hashed_race)
+
+
+def _sample_exponential_race_hashed(
+    probs: torch.Tensor, step: int, stream: int
+) -> torch.Tensor:
+    """The TP-deterministic draw: step and stream are uploaded as tensors so the
+    compiled race is reused across steps and DP groups."""
+    # Non-blocking: a blocking upload waits for every queued program (the whole
+    # extend forward), stalling the host before the post-forward launches.
+    step_t = upload(torch.tensor([step], dtype=torch.int64), probs.device)
+    stream_t = upload(torch.tensor([stream], dtype=torch.int64), probs.device)
+    if torch.compiler.is_compiling() or probs.device.type != "tpu":
+        return _hashed_race(probs, step_t, stream_t)
+    return _compiled_hashed_race(probs, step_t, stream_t)
+
+
 _warmed_sampling_draws: set[tuple[torch.Size, torch.dtype, torch.device]] = set()
 
 
 @functools.wraps(_sample_exponential_race)
 def sample_exponential_race(probs: torch.Tensor, *, _warmup_async=False):
+    if _TP_DRAW is not None and not _warmup_async:
+        return _sample_exponential_race_hashed(probs, *_TP_DRAW)
     if torch.compiler.is_compiling():
         return _sample_exponential_race(probs)
     key = (probs.shape, probs.dtype, probs.device)
@@ -488,6 +725,94 @@ def sample_exponential_race(probs: torch.Tensor, *, _warmup_async=False):
     if key not in _warmed_sampling_draws:
         return _sample_exponential_race(probs)
     return _compiled_sample_exponential_race(probs)
+
+
+# SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: set by the V4.1 compile policy in the
+# deployment it validated (set_extend_sample_cut, per target policy); off, no cuts.
+_extend_sample_cut = False
+
+
+def set_extend_sample_cut(enabled: bool) -> None:
+    """Set by each target V4.1 policy at init, on or off (not an enable-only latch:
+    a later policy with the flag off must turn it off)."""
+    global _extend_sample_cut
+    _extend_sample_cut = bool(enabled)
+
+
+def extend_sample_cut_enabled() -> bool:
+    return _extend_sample_cut
+
+
+def warmup_sample_cut(sampler, sampling_info, logits_output):
+    """A sampling warmup's twin of serving's admission (the spec worker's sample
+    hook): its sample cuts the softmax when serving's would."""
+    if (
+        extend_sample_cut_enabled()
+        and isinstance(sampler, TpuSampler)
+        and sampler.admits_cut(sampling_info, logits_output)
+    ):
+        return sampler.cutting()
+    return contextlib.nullcontext()
+
+
+def cut_host_padded_probs(probs: torch.Tensor) -> None:
+    """Launch the temperature softmax that produced ``probs`` (the batch-bucket
+    rows of the forward's logits) as one program, keyed by the bucket. Under a
+    deferring eager mode it otherwise joins whatever else is pending at the draw
+    (the folded-row gather, the positions), a program per arrangement and live
+    request count that warmup never builds. The spec worker's extend sampling
+    warmup runs this same sampler, so it builds the program at every bucket."""
+    submit_pending((probs,))
+
+
+def warmup_sample_draw_rows(
+    *, device: torch.device, row_buckets, vocab_size: int
+) -> None:
+    """SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS: precompile the compiled draw at every
+    row bucket, for the full vocabulary and the gathered top-k width, so those
+    draws take the compiled program instead of the eager one, whose fused
+    program key differs between warmup and serving. Call it before the eager
+    sampler warmup, which then runs the same draw boundaries serving runs."""
+    from sglang.srt.compilation.compiled_op import warmup_compiled_op
+    from sglang_tpu.compilation.warmup_queue import current_warmup_queue
+
+    if not envs.SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS.get():
+        return
+    queue = current_warmup_queue()
+    if queue is not None and queue.verify:
+        # The verify pass compiles no rng helper: marking its shapes warmed
+        # would send serving to a draw that was never compiled.
+        return
+    widths = sorted({vocab_size, min(MAX_DISTRIBUTED_TOP_K, vocab_size)})
+    with torch.no_grad():
+        for rows in sorted(row_buckets):
+            for width in widths:
+                warmup_compiled_op(
+                    sample_exponential_race,
+                    torch.zeros((rows, width), dtype=torch.float32, device=device),
+                )
+        if envs.SGLANG_TPU_DSV41_FUSED_TEMPERATURE_DRAW.get():
+            # Only beside the compiled race it replaces: flag off draws these rows
+            # in that compiled program, the generator's same draw.
+            _warmup_temperature_draws(
+                device=device, row_buckets=row_buckets, vocab_size=vocab_size
+            )
+
+
+def _warmup_temperature_draws(*, device: torch.device, row_buckets, vocab_size: int):
+    """SGLANG_TPU_DSV41_FUSED_TEMPERATURE_DRAW: the fused temperature draw at
+    every row bucket, its logits the rows of a [cap, V] buffer as the sampler
+    receives them (base_spec_worker._warmup_extend_logits; cap the largest row
+    bucket) and [rows, 1] temperatures."""
+    from sglang.srt.compilation.compiled_op import warmup_compiled_op
+
+    cap = max(row_buckets)
+    for rows in sorted(row_buckets):
+        logits = torch.zeros((cap, vocab_size), dtype=torch.float32).to(device)
+        logits = logits if rows == cap else logits[:rows]
+        temperatures = torch.ones((rows, 1), dtype=torch.float32).to(device)
+        warmup_compiled_op(_compiled_temperature_race, logits, temperatures)
+        _warmed_temperature_draws.add(_temperature_draw_key(logits, temperatures))
 
 
 def _capture_sampling_mask(
@@ -677,10 +1002,21 @@ class TpuSampler(Sampler):
     """Consume a pre-gather global TopK for eligible TPU sampling batches.
     Every other batch delegates to the full-vocabulary sampler implementation."""
 
+    # SGLANG_TPU_DSV41_FUSED_TEMPERATURE_DRAW (__init__ reads it once).
+    _fused_temperature_draw = False
+
     def __init__(self):
         super().__init__()
         self._device_params = _DeviceParamCache()
         self.output_logprob_processor = TpuOutputLogprobProcessor()
+        # SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: set around one admitted sample
+        # (cutting(): the spec worker's sample hook in serving, warmup_cut() in its
+        # extend sampling warmup): it launches its softmax as its own program.
+        self.cut_this_sample = False
+        # SGLANG_TPU_DSV41_FUSED_TEMPERATURE_DRAW, read once per sampler (process).
+        self._fused_temperature_draw = (
+            envs.SGLANG_TPU_DSV41_FUSED_TEMPERATURE_DRAW.get()
+        )
 
     def forward(
         self,
@@ -765,6 +1101,10 @@ class TpuSampler(Sampler):
                     )
                 ).write_output_to(logits_output)
                 return token_ids
+            if self._fused_temperature_draw and self._admits_fused_temperature_draw(
+                logits_output, sampling_info, return_logprob
+            ):
+                return self._temperature_draw(logits_output, sampling_info)
             token_ids = super().forward(
                 logits_output,
                 sampling_info,
@@ -807,6 +1147,105 @@ class TpuSampler(Sampler):
             and only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs)
         )
 
+    @staticmethod
+    def admits_cut(sampling_info, logits_output) -> bool:
+        """Whether a sample's softmax may launch as its own program
+        (cut_host_padded_probs): only the sample warmup builds that program for, an
+        all-stochastic, temperature-only HOST_PADDED sample over the full
+        batch-bucket logits, its params already on the device (no greedy row,
+        top-k / top-p / min-p filter, penalty, logit bias, custom processor, seed,
+        grammar, sampling-mask or support-logprob capture)."""
+        logits = logits_output.next_token_logits
+        return (
+            sampling_info is not None
+            and is_host_padded(sampling_info)
+            and not sampling_info.sampling_params_on_cpu
+            and sampling_info.sampling_mask_batch_indices is None
+            and sampling_info.sampling_support_logprobs_capture_indices is None
+            and not sampling_info.grammars
+            and sampling_info.sampling_seed is None
+            and not sampling_info.is_any_greedy
+            and not sampling_info.need_top_k_sampling
+            and not sampling_info.need_top_p_sampling
+            and not sampling_info.need_min_p_sampling
+            and not sampling_info.has_custom_logit_processor
+            and sampling_info.logit_bias is None
+            and sampling_info.acc_additive_penalties is None
+            and sampling_info.acc_scaling_penalties is None
+            and not (
+                sampling_info.penalizer_orchestrator
+                and sampling_info.penalizer_orchestrator.is_required
+            )
+            and not logits_output.has_next_token_global_top_k
+            and isinstance(logits, torch.Tensor)
+            and logits.shape[0] == sampling_info.temperatures.shape[0]
+        )
+
+    def _admits_fused_temperature_draw(
+        self, logits_output, sampling_info, return_logprob: bool
+    ) -> bool:
+        """SGLANG_TPU_DSV41_FUSED_TEMPERATURE_DRAW: a sample the base sampler
+        would run as sampler_softmax then the unseeded exponential race and
+        nothing else: all-stochastic and temperature-only, its params on the
+        device (no greedy row, top-k / top-p / min-p filter, seed, logprob,
+        sampling-mask or support-logprob capture, penalty, logit bias, custom
+        processor, grammar), no TP-deterministic draw, the base sampler's
+        standard path, and a logits / temperatures form warmup built."""
+        logits = logits_output.next_token_logits
+        temperatures = sampling_info.temperatures
+        return (
+            not return_logprob
+            and _TP_DRAW is None
+            and not sampling_info.sampling_params_on_cpu
+            and not sampling_info.is_all_greedy
+            and not sampling_info.is_any_greedy
+            and not sampling_info.need_top_k_sampling
+            and not sampling_info.need_top_p_sampling
+            and not sampling_info.need_min_p_sampling
+            and sampling_info.sampling_seed is None
+            and sampling_info.sampling_mask_batch_indices is None
+            and sampling_info.sampling_support_logprobs_capture_indices is None
+            and not sampling_info.grammars
+            and not sampling_info.has_custom_logit_processor
+            and sampling_info.logit_bias is None
+            and sampling_info.acc_additive_penalties is None
+            and sampling_info.acc_scaling_penalties is None
+            and not (
+                sampling_info.penalizer_orchestrator
+                and sampling_info.penalizer_orchestrator.is_required
+            )
+            and not self.enable_deterministic
+            and self.rl_on_policy_target is None
+            and not self.use_ascend_backend
+            and isinstance(logits, torch.Tensor)
+            and isinstance(temperatures, torch.Tensor)
+            and _temperature_draw_key(logits, temperatures) in _warmed_temperature_draws
+        )
+
+    def _temperature_draw(self, logits_output, sampling_info) -> torch.Tensor:
+        """The base sampler's simple stochastic sample (Sampler.forward: NaN
+        probe and logits preprocessing, sampler_softmax, the race, the int64
+        tokens and their TP sync) with the softmax and the race one compiled
+        program. The probabilities are not written back into the logits: in this
+        case nothing reads them after the draw."""
+        logits = logits_output.next_token_logits
+        maybe_detect_nan(logits, "sampler: next_token_logits")
+        logits = self._preprocess_logits(logits, sampling_info)
+        token_ids = _compiled_temperature_race(logits, sampling_info.temperatures).to(
+            torch.int64
+        )
+        _log_fused_temperature_draw(int(logits.shape[0]))
+        self._sync_token_ids_across_tp(token_ids, sampling_info)
+        return token_ids
+
+    @contextlib.contextmanager
+    def cutting(self):
+        """The samples inside cut their softmax (the caller checked admits_cut)."""
+        self.cut_this_sample = True
+        try:
+            yield
+        finally:
+            self.cut_this_sample = False
     def _sync_token_ids_across_tp(
         self, batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo
     ):
@@ -844,6 +1283,8 @@ class TpuSampler(Sampler):
         the sampled token, even though distributed TopK is disabled for them.
         """
 
+        if is_host_padded(sampling_info) and self.cut_this_sample:
+            cut_host_padded_probs(probs)
         capture_rows = sampling_info.sampling_mask_batch_indices
 
         if simple_sampling_case:
@@ -932,6 +1373,14 @@ class TpuSampler(Sampler):
                 )
             )
 
+        if _TP_DRAW is not None and sampling_info.sampling_seed is None:
+            # This sort-based fallback draws with torch.multinomial (device RNG), which
+            # tp_deterministic_draws cannot key: refuse rather than diverge.
+            raise RuntimeError(
+                "SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC reached the sort-based "
+                "sampling fallback (device RNG); it needs "
+                "SGLANG_TPU_ENABLE_BSEARCH_SAMPLING=1"
+            )
         # Seeded (deterministic) sampling keeps the sort-based reference path.
         sample_result = top_k_top_p_min_p_sampling_from_probs_torch(
             probs,
