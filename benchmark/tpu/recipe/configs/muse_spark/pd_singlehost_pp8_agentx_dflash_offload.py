@@ -44,18 +44,15 @@ PREFILL_MEM_FRACTION = float(os.environ.get("PREFILL_MEM_FRACTION", "0.94"))
 PREFILL_SWA_FULL_TOKENS_RATIO = float(
     os.environ.get("PREFILL_SWA_FULL_TOKENS_RATIO", "0.04")
 )
-# Use hicache_ratio on PP8 prefill by default so every stage (5 vs 6 SWA layers
-# and stage 7's DRAFT_SWA) gets the exact same host token capacity. With
-# PREFILL_MEM_FRACTION=0.94 and PREFILL_SWA_FULL_TOKENS_RATIO=0.04, PP7 keeps
-# ~3.66M Full KV HBM tokens; ratio=4.6 gives ~16.83M Full host tokens and ~492
-# SWA host windows across 8 stages (~820 GiB total RSS on 900 GiB TPU7x hosts,
-# holding the c=128 working set of ~15.7M tokens with ~7% headroom).
-# Optional PREFILL_HICACHE_GB overrides it explicitly.
+# Default PP8 prefill host HiCache to 80 GiB with HICACHE_SWA_FRACTION=0.17:
+# gives ~1.11M SWA host tokens (> 1.096M active AgentX SWA working set) and
+# ~16.2M Full host tokens while keeping P0 cgroup peak ~881 GiB (< 900 GiB).
+# Set PREFILL_HICACHE_GB="" to fall back to ratio-based sizing.
 PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "4.6"))
-_PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "")
+_PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "80")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
 DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "92"))
-HICACHE_SWA_FRACTION = float(os.environ.get("HICACHE_SWA_FRACTION", "0.26"))
+HICACHE_SWA_FRACTION = float(os.environ.get("HICACHE_SWA_FRACTION", "0.17"))
 # Allow overriding PP8 layer partition via PREFILL_PP_LAYER_PARTITION or
 # SGLANG_PP_LAYER_PARTITION (e.g. "7,8,8,8,8,8,8,7" paired with
 # SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS=1, which drops ~7.70 GiB of
@@ -275,10 +272,10 @@ PREFILL_CONFIG["runtime_env"].update(
             "HICACHE_LOOKAHEAD_LOAD_BACK", "1"
         ),
         "SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS": os.environ.get(
-            "HICACHE_LOOKAHEAD_MAX_CHUNKS", "4"
+            "HICACHE_LOOKAHEAD_MAX_CHUNKS", "1"
         ),
         "SGLANG_TPU_HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION": os.environ.get(
-            "HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION", "0.5"
+            "HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION", "0.0"
         ),
         "SGLANG_TPU_PP_RPA_GLOBAL_BKV": os.environ.get("PP_RPA_GLOBAL_BKV", "1024"),
         "SGLANG_TPU_PP_RPA_STREAMS_FUSED": os.environ.get("PP_RPA_STREAMS_FUSED", "0"),
@@ -395,6 +392,9 @@ DECODE_CONFIG["runtime_env"].update(
         # turns flowing whenever Decode full_usage < 0.90.
         "SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP": os.environ.get(
             "SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP", "2"
+        ),
+        "SGLANG_TPU_DECODE_MAX_RUNNING_SIGMA_SEQ": os.environ.get(
+            "SGLANG_TPU_DECODE_MAX_RUNNING_SIGMA_SEQ", "2000000"
         ),
         "SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC": os.environ.get(
             "SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC", "24"
