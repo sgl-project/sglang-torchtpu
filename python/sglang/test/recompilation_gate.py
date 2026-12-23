@@ -27,23 +27,27 @@ def _post_json(url: str, payload: Mapping[str, Any], *, timeout: float = 180.0) 
 
 
 def extract_recompilation_states(payload: Any) -> list[dict[str, Any]]:
-    """Normalize a ``/get_internal_state`` response into per-rank state dicts."""
-    if isinstance(payload, Mapping) and "internal_state" in payload:
-        raw = payload["internal_state"]
-    else:
-        raw = payload
+    """Normalize the internal states of a ``/server_info`` response into state dicts.
+
+    Accepts the whole response (``internal_states``: one state per scheduler), or the
+    states themselves as a list or a single dict.
+    """
+    raw = payload
+    if isinstance(payload, Mapping):
+        for key in ("internal_states", "internal_state"):
+            if key in payload:
+                raw = payload[key]
+                break
 
     if isinstance(raw, Mapping):
         states = [dict(raw)]
     elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
         states = [dict(item) for item in raw if isinstance(item, Mapping)]
     else:
-        raise ValueError(
-            f"Unexpected /get_internal_state payload shape: {type(payload)!r}"
-        )
+        raise ValueError(f"Unexpected internal state payload shape: {type(payload)!r}")
 
     if not states:
-        raise ValueError("Empty /get_internal_state rank list")
+        raise ValueError("Empty internal state list")
 
     normalized: list[dict[str, Any]] = []
     for state in states:
@@ -79,17 +83,23 @@ def extract_recompilation_states(payload: Any) -> list[dict[str, Any]]:
 def fetch_recompilation_snapshot(
     url: str, *, timeout: float = 30.0
 ) -> list[dict[str, Any]]:
-    """Query ``{url}/get_internal_state`` and return normalized per-rank counters."""
-    endpoint = f"{url.rstrip('/')}/get_internal_state"
+    """Query ``{url}/server_info`` and return normalized per-rank counters.
+
+    The server has no route for the internal state alone: ``/server_info`` carries it.
+    """
+    endpoint = f"{url.rstrip('/')}/server_info"
     payload = _get_json(endpoint, timeout=timeout)
-    return extract_recompilation_states(payload)
+    # Without this check a response that lacks the states would read as zero compiles.
+    if not isinstance(payload, Mapping) or "internal_states" not in payload:
+        raise ValueError(f"{endpoint} returned no internal_states")
+    return extract_recompilation_states(payload["internal_states"])
 
 
 def diff_recompilation_snapshots(
     before: Sequence[Mapping[str, Any]] | None,
     after: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Compute per-rank counter deltas between two ``/get_internal_state`` snapshots."""
+    """Compute per-rank counter deltas between two internal state snapshots."""
     after_norm = extract_recompilation_states(list(after))
     if before is None:
         return after_norm
@@ -187,7 +197,7 @@ def check_no_serving_recompilation(
             ranks = diff_recompilation_snapshots(prev, after)
         except Exception as exc:
             failures.append(
-                f"{url}: failed to read /get_internal_state recompilation counters: {exc}"
+                f"{url}: failed to read /server_info recompilation counters: {exc}"
             )
             continue
 
