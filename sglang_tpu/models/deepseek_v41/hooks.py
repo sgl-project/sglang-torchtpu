@@ -246,7 +246,11 @@ tpu_dsv41_defer_engram_commit, tpu_dsv41_flush_engram_before_prebuilt
 
 from __future__ import annotations
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def build_tpu_dsv41_kv_pool(original, kvc, *args, **kwargs):
@@ -279,13 +283,88 @@ class _AsTransferBackend:
     __slots__ = ("_cfg", "_backend")
 
     def __init__(self, cfg, backend: str) -> None:
-        self._cfg = cfg
-        self._backend = backend
+        object.__setattr__(self, "_cfg", cfg)
+        object.__setattr__(self, "_backend", backend)
 
     def __getattr__(self, name: str):
         if name == "disaggregation_transfer_backend":
-            return self._backend
-        return getattr(self._cfg, name)
+            return object.__getattribute__(self, "_backend")
+        return getattr(object.__getattribute__(self, "_cfg"), name)
+
+    def __setattr__(self, name: str, value) -> None:
+        setattr(object.__getattribute__(self, "_cfg"), name, value)
+
+
+class _WithoutDecoderReplay:
+    """A resolving view that reports --enable-decoder-swa-bounded-replay off."""
+
+    def __init__(self, cfg):
+        object.__setattr__(self, "_cfg", cfg)
+
+    def __getattr__(self, name):
+        if name == "enable_decoder_swa_bounded_replay":
+            return False
+        return getattr(object.__getattribute__(self, "_cfg"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_cfg"), name, value)
+
+
+class _MixedChunkHidden:
+    """A resolving view that reports --enable-mixed-chunk off."""
+
+    def __init__(self, cfg):
+        object.__setattr__(self, "_cfg", cfg)
+
+    def __getattr__(self, name):
+        if name == "enable_mixed_chunk":
+            return False
+        return getattr(object.__getattribute__(self, "_cfg"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_cfg"), name, value)
+
+
+def _mixed_verify_config(cfg) -> bool:
+    """The mixed prefill + verify server configuration (mixed_verify_enabled
+    reads the published runtime context, which the validator runs before)."""
+    from sglang.srt.platforms import current_platform
+    from sglang.srt.runtime_context import attn_dp_enabled_of
+
+    algorithm = getattr(cfg, "speculative_algorithm", None)
+    return (
+        bool(getattr(cfg, "enable_mixed_chunk", False))
+        and algorithm is not None
+        and attn_dp_enabled_of(cfg)
+        and current_platform.supports_spec_mixed_verify_dp(str(algorithm))
+    )
+
+
+def check_tpu_dsv41_decoder_replay(cfg) -> None:
+    """TPU rules of --enable-decoder-swa-bounded-replay beyond core's."""
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+
+    cuda_graph_config = getattr(cfg, "cuda_graph_config", None)
+    if (
+        cuda_graph_config is not None
+        and cuda_graph_config.prefill.backend != Backend.DISABLED
+    ):
+        raise ValueError(
+            "--enable-decoder-swa-bounded-replay cannot be combined with the "
+            "prefill CUDA graph"
+        )
+    if getattr(cfg, "enable_mixed_chunk", False) and not _mixed_verify_config(cfg):
+        raise ValueError(
+            "--enable-decoder-swa-bounded-replay on TPU cannot be combined with "
+            "--enable-mixed-chunk"
+        )
+    if not getattr(cfg, "disable_radix_cache", False) and not getattr(
+        cfg, "enable_encoder_swa_bounded_replay", False
+    ):
+        raise ValueError(
+            "--enable-decoder-swa-bounded-replay with the radix cache requires "
+            "--enable-encoder-swa-bounded-replay on TPU"
+        )
 
 
 def allow_tpu_dsv41_encoder_replay(original, server_args):
@@ -305,6 +384,7 @@ def allow_tpu_dsv41_encoder_replay(original, server_args):
     ):
         return original(server_args)
     encoder_replay = bool(getattr(cfg, "enable_encoder_swa_bounded_replay", False))
+    decoder_replay = getattr(cfg, "enable_decoder_swa_bounded_replay", None)
     spec_algo = getattr(cfg, "speculative_algorithm", None)
     dspark_raiden_pd = (
         getattr(cfg, "disaggregation_mode", "null") != "null"
@@ -314,26 +394,46 @@ def allow_tpu_dsv41_encoder_replay(original, server_args):
             getattr(cfg, "disaggregation_transfer_backend", None)
         )
     )
-    if not encoder_replay and not dspark_raiden_pd:
+    if decoder_replay is None:
+        # Under the CUDA spoof below the validator defaults decoder replay on;
+        # TPU serves it only when asked for.
+        declare_resolution(
+            server_args,
+            "tpu.allow_tpu_dsv41_encoder_replay",
+            enable_decoder_swa_bounded_replay=False,
+        )
+    if not encoder_replay and not decoder_replay and not dspark_raiden_pd:
         return original(server_args)
     with ExitStack() as stack:
-        if encoder_replay:
-            if getattr(cfg, "enable_decoder_swa_bounded_replay", None) is None:
-                # The validator's default for CUDA; DSV41TPUAttnBackend has no decoder replay.
-                declare_resolution(
-                    server_args,
-                    "tpu.allow_tpu_dsv41_encoder_replay",
-                    enable_decoder_swa_bounded_replay=False,
-                )
-            cuda = SimpleNamespace(is_cuda=True, is_hip=False)
-            stack.enter_context(patch.object(validator, "get_platform", lambda: cuda))
-        if dspark_raiden_pd:
-            orig_resolving_view = validator.resolving_view
+        if decoder_replay:
+            check_tpu_dsv41_decoder_replay(cfg)
+            prev_view = validator.resolving_view
             stack.enter_context(
                 patch.object(
                     validator,
                     "resolving_view",
-                    lambda sa: _AsTransferBackend(orig_resolving_view(sa), "mooncake"),
+                    lambda sa, _pv=prev_view: _WithoutDecoderReplay(_pv(sa)),
+                )
+            )
+        if encoder_replay:
+            cuda = SimpleNamespace(is_cuda=True, is_hip=False)
+            stack.enter_context(patch.object(validator, "get_platform", lambda: cuda))
+            if _mixed_verify_config(cfg):
+                prev_view = validator.resolving_view
+                stack.enter_context(
+                    patch.object(
+                        validator,
+                        "resolving_view",
+                        lambda sa, _pv=prev_view: _MixedChunkHidden(_pv(sa)),
+                    )
+                )
+        if dspark_raiden_pd:
+            prev_view = validator.resolving_view
+            stack.enter_context(
+                patch.object(
+                    validator,
+                    "resolving_view",
+                    lambda sa, _pv=prev_view: _AsTransferBackend(_pv(sa), "mooncake"),
                 )
             )
         return original(server_args)
@@ -347,7 +447,19 @@ class _SlotsOnDevice:
         self._device = device
 
     def __getitem__(self, key) -> torch.Tensor:
-        return self._table[key].to(device=self._device, dtype=torch.int64)
+        # Cast where the table lives, then copy: a cast on the device after the
+        # copy is a program per replay length.
+        return self._table[key].to(torch.int64).to(self._device)
+
+
+def _host_pads_rows(batch) -> bool:
+    """SGLANG_TPU_DSV41_HOST_PAD_PREP with the prompt on the host."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return (
+        tpu_envs.SGLANG_TPU_DSV41_HOST_PAD_PREP.get()
+        and batch.input_ids.device.type == "cpu"
+    )
 
 
 def fold_tpu_dsv41_encoder_replay(original, *, batch, runner, rows):
@@ -369,6 +481,11 @@ def fold_tpu_dsv41_encoder_replay(original, *, batch, runner, rows):
     scheduled = copy(batch)
     # One cast here makes the original's per-request .long() calls no-ops.
     scheduled.out_cache_loc = loc.to(torch.int64)
+    slots_cpu = getattr(batch, "req_pool_indices_cpu", None)
+    if slots_cpu is not None:
+        # The original indexes the host req_to_token by each request's slot; a
+        # device slot would be read back (and flush the device queue) per hit.
+        scheduled.req_pool_indices = slots_cpu
     # The original reads only these three runner fields.
     view = SimpleNamespace(
         device=batch.input_ids.device,
@@ -379,22 +496,71 @@ def fold_tpu_dsv41_encoder_replay(original, *, batch, runner, rows):
             )
         ),
     )
+    host_rows = batch.engram_history is not None and _host_pads_rows(batch)
+    if host_rows:
+        scheduled.engram_history = None
     folded = original(batch=scheduled, runner=view, rows=rows)
     folded.batch.out_cache_loc = folded.batch.out_cache_loc.to(loc.dtype)
-    if folded.batch.engram_history is not None:
+    folded.batch.req_pool_indices = batch.req_pool_indices
+    if host_rows:
+        from sglang.srt.model_executor import encoder_swa_replay
+
+        folded.batch.engram_history = encoder_swa_replay._engram_history(
+            reqs=batch.reqs,
+            starts=folded.batch.prefix_lens,
+            runner=SimpleNamespace(model=runner.model, device=torch.device("cpu")),
+        )
+    elif folded.batch.engram_history is not None:
         folded.batch.engram_history = folded.batch.engram_history.to(
             runner.device, non_blocking=True
         )
 
-    def put(t: torch.Tensor) -> torch.Tensor:
-        return t.to(runner.device, non_blocking=True)
-
+    # keep_rows and row_floor stay where the fold built them (the host, with the
+    # spec worker's host-staged input_ids): the metadata reads them on the host and
+    # drop_tpu_dsv41_folded_rows builds its gather index from keep_rows there.
     return msgspec.structs.replace(
         folded,
-        keep_rows=put(folded.keep_rows),
-        scheduled_row=put(folded.scheduled_row),
-        row_floor=put(folded.row_floor),
+        scheduled_row=folded.scheduled_row.to(runner.device, non_blocking=True),
     )
+
+
+_FOLDED_ROWS_IN_WRITER = False
+
+
+def enable_folded_rows_in_writer() -> None:
+    """The draft KV writer takes the folded-row index (hidden_states_row_index)
+    from now on, in this process."""
+    global _FOLDED_ROWS_IN_WRITER
+    _FOLDED_ROWS_IN_WRITER = True
+
+
+def drop_tpu_dsv41_folded_rows(original, *, logits_output, folded, tail_lens=None):
+    """AROUND encoder_swa_replay.drop_folded_rows: keep the hidden's row count."""
+    hidden = logits_output.hidden_states
+    keep_rows = folded.keep_rows
+    if (
+        hidden is None
+        or tail_lens is not None
+        or logits_output.hidden_states_token_indices is not None
+        or keep_rows.device.type != "cpu"
+        or hidden.shape[0] < folded.num_rows
+    ):
+        if tail_lens is not None:
+            return original(
+                logits_output=logits_output, folded=folded, tail_lens=tail_lens
+            )
+        return original(logits_output=logits_output, folded=folded)
+    rows = hidden.shape[0]
+    index = torch.full((rows,), rows - 1, dtype=torch.int64)
+    index[: keep_rows.shape[0]] = keep_rows
+    index = index.to(hidden.device, non_blocking=True)
+    if _FOLDED_ROWS_IN_WRITER:
+        logits_output.hidden_states_row_index = index
+    else:
+        logits_output.hidden_states = hidden[index]
+    last = getattr(logits_output, "last_hidden_states", None)
+    if last is not None and last.shape[0] >= rows:
+        logits_output.last_hidden_states = last[index]
 
 
 def derive_tpu_dsv41_pool_sizes(original, kvc, *, config):
@@ -621,6 +787,44 @@ def tpu_dsv41_engram_gate(
     return out
 
 
+_SPEC_CONTEXT_LOGGED = [False]
+
+
+def tpu_dsv41_spec_context_headroom(original, worker, *args, **kwargs):
+    """TpModelWorker.get_worker_info with max_req_len lowered by core's speculative
+    headroom, so a request finishes ("length") before its next verify block can run
+    past the V4.1 backend's page tables, which are sized from the model context."""
+    info = original(worker, *args, **kwargs)
+    from sglang.srt.mem_cache.allocation_sizing import (
+        get_req_to_token_extra_context_len,
+    )
+    from sglang.srt.runtime_context import get_spec
+    from sglang_tpu.models.deepseek_v41.attention_backend import DSV41TPUAttnBackend
+
+    if get_spec().speculative_algorithm is None or not isinstance(
+        worker.model_runner.attn_backend, DSV41TPUAttnBackend
+    ):
+        return info
+    headroom = get_req_to_token_extra_context_len()
+    cap = int(worker.model_config.context_len) - 1 - headroom
+    if info[4] <= cap:
+        return info
+    out = list(info)
+    out[5] -= out[4] - cap
+    out[4] = cap
+    if not _SPEC_CONTEXT_LOGGED[0]:
+        _SPEC_CONTEXT_LOGGED[0] = True
+        logger.info(
+            "[dsv41] max_req_len %d -> %d: speculative headroom %d tokens below the "
+            "%d-token context, so the last verify step stays inside the page tables",
+            info[4],
+            cap,
+            headroom,
+            worker.model_config.context_len,
+        )
+    return tuple(out)
+
+
 def tpu_dsv41_engram_worker_forward(original, worker, batch, *args, **kwargs):
     """AROUND TpModelWorker.forward_batch_generation: capture host Engram inputs."""
     runner = worker.model_runner
@@ -775,6 +979,108 @@ def tpu_dsv41_dspark_compute_base_logits(original, model, x):
     return tpu_compute_base_logits(model, x)
 
 
+def tpu_dsv41_vocab_parallel_load_weights(original, model, weights, *args, **kwargs):
+    """AROUND DeepseekV4ForCausalLM.load_weights: split a V4.1 target's LM head."""
+    from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41.vocab_parallel_head import (
+        VocabParallelLMHead,
+        shard_lm_head,
+    )
+
+    if isinstance(model.lm_head, VocabParallelLMHead):
+        raise RuntimeError(
+            "Cannot reload weights: the LM head is vocab-parallel and holds only "
+            "this rank's vocab rows"
+        )
+    result = original(model, weights, *args, **kwargs)
+    is_nextn = kwargs.get("is_nextn", args[0] if args else False)
+    if (
+        torch.cuda.is_available()
+        or is_nextn
+        or model.config.model_type != "deepseek_v41"
+    ):
+        return result
+    tp8 = dsv41_tp8_layout_enabled()
+    split_on = tpu_envs.SGLANG_TPU_ENABLE_DSV41_VOCAB_PARALLEL_HEAD.get()
+    if tp8 and not split_on:
+        raise RuntimeError(
+            "DeepSeek-V4.1 attention TP needs the vocab-parallel LM head: set "
+            "SGLANG_TPU_ENABLE_DSV41_VOCAB_PARALLEL_HEAD=1"
+        )
+    if split_on and not shard_lm_head(model) and tp8:
+        raise RuntimeError(
+            "DeepSeek-V4.1 attention TP needs the vocab-parallel LM head, and the "
+            "head could not be split (see the 'LM head kept whole' log line)"
+        )
+    return result
+
+
+def tpu_dsv41_vocab_parallel_lm_head(
+    original, processor, hidden_states, lm_head, embedding_bias=None, *, out=None
+):
+    """AROUND LogitsProcessor._compute_lm_head_rows: score a split head."""
+    from sglang_tpu.models.deepseek_v41.vocab_parallel_head import (
+        VocabParallelLMHead,
+        vocab_parallel_logits,
+    )
+
+    if not isinstance(lm_head, VocabParallelLMHead):
+        return original(processor, hidden_states, lm_head, embedding_bias, out=out)
+    assert embedding_bias is None, "the vocab-parallel head has no bias"
+    return vocab_parallel_logits(lm_head, hidden_states)
+
+
+def tpu_dsv41_vocab_parallel_top1(original, processor, hidden_states, lm_head, top_k):
+    """AROUND LogitsProcessor._get_distributed_top_k: a split head's top-1."""
+    from sglang_tpu.models.deepseek_v41.vocab_parallel_head import (
+        VocabParallelLMHead,
+        vocab_parallel_top1,
+    )
+
+    if not isinstance(lm_head, VocabParallelLMHead):
+        return original(processor, hidden_states, lm_head, top_k)
+    if top_k != 1:
+        raise RuntimeError(f"the vocab-parallel head reduces to top-1, not {top_k}")
+    if processor.logit_scale is not None or processor.final_logit_softcapping:
+        raise RuntimeError(
+            "The vocab-parallel top-1 head applies no logit scale or softcapping"
+        )
+    return vocab_parallel_top1(lm_head, hidden_states)
+
+
+def tpu_dsv41_carry_mirrored_padding(original, forward_batch, *args, **kwargs):
+    """AROUND ForwardBatch._pad_inputs_to_size: keep host_input_mirror records valid."""
+    from sglang_tpu.compilation import host_input_mirror
+
+    before = {
+        name: getattr(forward_batch, name) for name in host_input_mirror.MIRRORED_FIELDS
+    }
+    result = original(forward_batch, *args, **kwargs)
+    for name, old in before.items():
+        host_input_mirror.carry_padding(forward_batch, name, old)
+    return result
+
+
+def tpu_dsv41_carry_mirror_to_loaded_batch(
+    original, runner, forward_batch, *args, **kwargs
+):
+    """AROUND EagerRunner.load_batch: keep host_input_mirror records on the copy."""
+    from sglang_tpu.compilation import host_input_mirror
+
+    loaded = original(runner, forward_batch, *args, **kwargs)
+    host_input_mirror.carry_batch(forward_batch, loaded)
+    return loaded
+
+
+def bake_small_constants_hook_specs():
+    """SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS: the weights-loaded mark and the
+    refusals of the writes that bypass the online-update check."""
+    from sglang_tpu.models.deepseek_v41 import bake_small_constants
+
+    return bake_small_constants.hook_specs()
+
+
 def tpu_dsv41_defer_engram_commit(
     original, manager, *, verify_ids_2d, req_pool_indices, commit_lens
 ):
@@ -815,6 +1121,7 @@ def hook_specs():
 
     # Declares the ForwardBatch fields the Engram hooks read.
     from sglang_tpu.models.deepseek_v41 import engram_host  # noqa: F401
+    from sglang_tpu.models.deepseek_v41 import decoder_replay_sync
 
     kvc = "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator"
     cfg = "sglang.srt.model_executor.pool_configurator.DSV4PoolConfigurator"
@@ -860,6 +1167,11 @@ def hook_specs():
         (
             "sglang.srt.model_executor.encoder_swa_replay._fold_batch",
             fold_tpu_dsv41_encoder_replay,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.model_executor.encoder_swa_replay.drop_folded_rows",
+            drop_tpu_dsv41_folded_rows,
             HookType.AROUND,
         ),
         (
@@ -913,6 +1225,11 @@ def hook_specs():
             HookType.AROUND,
         ),
         (
+            "sglang.srt.managers.tp_worker.TpModelWorker.get_worker_info",
+            tpu_dsv41_spec_context_headroom,
+            HookType.AROUND,
+        ),
+        (
             "sglang.srt.layers.engram.EngramHasher.forward",
             tpu_dsv41_hasher_forward,
             HookType.AROUND,
@@ -948,6 +1265,31 @@ def hook_specs():
             HookType.AROUND,
         ),
         (
+            "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM.load_weights",
+            tpu_dsv41_vocab_parallel_load_weights,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head_rows",
+            tpu_dsv41_vocab_parallel_lm_head,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.layers.logits_processor.LogitsProcessor._get_distributed_top_k",
+            tpu_dsv41_vocab_parallel_top1,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.model_executor.forward_batch_info.ForwardBatch._pad_inputs_to_size",
+            tpu_dsv41_carry_mirrored_padding,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.model_executor.runner.eager_runner.EagerRunner.load_batch",
+            tpu_dsv41_carry_mirror_to_loaded_batch,
+            HookType.AROUND,
+        ),
+        (
             f"{ngram}.update_after_verify",
             tpu_dsv41_defer_engram_commit,
             HookType.AROUND,
@@ -957,4 +1299,6 @@ def hook_specs():
             tpu_dsv41_flush_engram_before_prebuilt,
             HookType.AROUND,
         ),
+        *decoder_replay_sync.hook_specs(),
+        *bake_small_constants_hook_specs(),
     ]

@@ -20,6 +20,7 @@ from unittest import mock
 import torch
 from torch import nn
 
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.models.deepseek_v41 import direct_tracer
 
@@ -139,6 +140,8 @@ class TestDeepseekV4Policy(CustomTestCase):
         runner = SimpleNamespace(
             model=SimpleNamespace() if model is None else model,
             is_draft_worker=False,
+            # Read by the policy's __init__ (relay-pad refusal, 6abd122762).
+            spec_algorithm=SpeculativeAlgorithm.NONE,
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(model_type=model_type),
                 use_engram=use_engram,

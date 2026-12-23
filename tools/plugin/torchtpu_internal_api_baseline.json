@@ -93,15 +93,18 @@
   ],
   "torch_tpu._internal.distributed": [
     "test/registered/e2e/tpu/test_pallas_tier3_cache.py",
+    "test/registered/unit/hardware_backend/tpu/test_dsv41_fused_ep_mesh_check.py",
     "test/registered/unit/hardware_backend/tpu/test_node_normalization.py"
   ],
   "torch_tpu._internal.distributed.device_mesh": [
     "sglang_tpu/compilation/spmd_compiler.py",
     "test/registered/tpu/unit/test_diffusion_compile_cache_key.py",
-    "test/registered/unit/hardware_backend/tpu/test_collective_compile_cache.py"
+    "test/registered/unit/hardware_backend/tpu/test_collective_compile_cache.py",
+    "test/registered/unit/hardware_backend/tpu/test_dsv41_fused_ep_mesh_check.py"
   ],
   "torch_tpu._internal.distributed.device_mesh.get_device_assignment": [
     "sglang_tpu/compile_cache.py",
+    "sglang_tpu/models/deepseek_v41/fused_ep_mesh_check.py",
     "sglang_tpu/pp_stage_chips.py",
     "sglang_tpu/rank_local.py"
   ],
@@ -112,6 +115,7 @@
     "sglang_tpu/node_normalization.py"
   ],
   "torch_tpu._internal.distributed.tpu_distributed": [
+    "sglang_tpu/models/deepseek_v41/fused_ep_mesh_check.py",
     "sglang_tpu/node_normalization.py",
     "sglang_tpu/pp_stage_chips.py",
     "sglang_tpu/shared_slice.py",
@@ -168,6 +172,7 @@
     "sglang_tpu/pallas_jax_op.py",
     "sglang_tpu/testing/cpu_export.py",
     "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_megakernel.py",
+    "test/registered/unit/hardware_backend/tpu/test_dsv41_embed_rows.py",
     "test/registered/unit/hardware_backend/tpu/test_fused_moe_rs_op.py"
   ],
   "torch_tpu._internal.pallas.pallas.JaxCallable": [
