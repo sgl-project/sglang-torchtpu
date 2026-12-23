@@ -1710,6 +1710,25 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 ),
                 body=raw_half,
             )
+            # Wait for shard 1 to finish relaying cleanly before triggering the v=3 overlap error.
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with r0._cond:
+                    r0_done = (
+                        r0._active_sync is not None
+                        and r0._active_sync.relay_pending == 0
+                        and r0._active_sync.shards_received == 1
+                    )
+                with r1._cond:
+                    r1_done = (
+                        r1._active_sync is not None
+                        and r1._active_sync.shards_received == 1
+                    )
+                if r0_done and r1_done:
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail("Timed out waiting for shard 1 relay before overlap check")
             gap_byteplane.write_frame(
                 sock,
                 msg_type=gap_byteplane.MSG_RELAY_SHARD,
@@ -1723,7 +1742,9 @@ class TestTpuDeltaReceiver(CustomTestCase):
             )
         with self.assertRaisesRegex(RuntimeError, "Overlapping slice"):
             r0.install(target_version=3, timeout_s=2.0)
+        self.assertIsNone(r0._relay_sock_addr)
         self.assertTrue(torch.equal(r0._mirror["w"][:2], half))
+        self.assertTrue(torch.equal(r1._mirror["w"][:2], half))
         with self.assertRaises(TimeoutError):
             r1.install(target_version=3, timeout_s=0.3)
 
