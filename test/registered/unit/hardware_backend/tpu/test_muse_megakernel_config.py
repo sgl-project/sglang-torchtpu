@@ -736,5 +736,515 @@ class TestMuseMegakernelPairPipelines(CustomTestCase):
                         self.assertEqual(want_T % cfg.ring_slots, 0)
 
 
+class TestMuseMegakernelWave1Bs8To16(CustomTestCase):
+    """Guard Commits 1-4 (bs=8..16 / R=32, 48, 64 fast paths, VMEM, packing & lowering)."""
+
+    def test_config_and_vmem_sweep_across_rows_q_collectives_and_unified_kv(self):
+        vmem_hard_limit = 63 * 2**20
+        groups = ops.expert_groups_of(_KINDS, 15)
+        for sal_dot in (0, 2):
+            for qblock in (0, 256):
+                with (
+                    tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(qblock),
+                    tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(sal_dot),
+                    tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+                ):
+                    mk = _megakernel(expert_groups=groups)
+                    for unified_kv in (False, True):
+                        for q in (1, 4, 8):
+                            for R in (8, 16, 32, 48, 64, 128):
+                                if R < q or R % q != 0:
+                                    continue
+                                n_req = R // q
+                                with self.subTest(
+                                    R=R,
+                                    q=q,
+                                    qblock=qblock,
+                                    sal_dot=sal_dot,
+                                    unified_kv=unified_kv,
+                                ):
+                                    cfg = ops.MuseMegakernel.config(
+                                        mk,
+                                        rows=ops.step_rows(R, 8, "tp"),
+                                        q=q,
+                                        n_req=n_req,
+                                        n_page_entries=n_req * 4098,
+                                        page_size=256,
+                                        capture=(1, 16, 30, 44, 59),
+                                        kv_sal=True,
+                                        kv_sal_fp8=True,
+                                        unified_kv=unified_kv,
+                                    ).validate()
+                                    self.assertEqual(cfg.rows, R)
+                                    self.assertLessEqual(
+                                        scratch_vmem_bytes(cfg), vmem_hard_limit
+                                    )
+                                    # Also verify explicit INT8-collectives arm stays <= 63 MiB.
+                                    if cfg.bf16_collectives:
+                                        cfg_int8 = msgspec.structs.replace(
+                                            cfg, bf16_collectives=False
+                                        ).validate()
+                                        self.assertLessEqual(
+                                            scratch_vmem_bytes(cfg_int8),
+                                            vmem_hard_limit,
+                                        )
+
+    def test_bs8_to_16_fast_path_gates_at_r32_r48_r64(self):
+        from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
+        from sglang_tpu.megakernels.muse_megakernel.common.packing import coll_fp8_mode
+        from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
+            _use_global_shallow,
+        )
+
+        with (
+            tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+            tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+        ):
+            for n_req, want_R in (
+                (8, 32),
+                (10, 48),
+                (11, 48),
+                (12, 48),
+                (14, 64),
+                (15, 64),
+                (16, 64),
+            ):
+                with self.subTest(n_req=n_req, want_R=want_R):
+                    cfg = _q4_config(q=4, n_req=n_req)
+                    self.assertEqual(cfg.rows, want_R)
+                    self.assertTrue(cfg.bf16_collectives)
+                    self.assertEqual(coll_fp8_mode(cfg), 0)
+                    # Commit 2: _q4_tuned at R in {32, 48, 64}.
+                    self.assertTrue(cfg.ex_pair and cfg.ex_pair_odd and cfg.attn_tail)
+                    self.assertEqual(cfg.expert_depth, ops._Q4_EXPERT_DEPTH)
+                    # Commit 2: _use_global_shallow at R >= 32.
+                    k_stub = SimpleNamespace(
+                        c=cfg,
+                        R=cfg.rows,
+                        q=cfg.rows_per_req,
+                        hd=cfg.head_dim,
+                        hkv=cfg.kv_heads,
+                        g=cfg.g,
+                        ps=cfg.page_size,
+                        S={"w2": SimpleNamespace(shape=(3, 64, 4096))},
+                    )
+                    geo_global = SimpleNamespace(
+                        is_global=True,
+                        cp=cfg.chunk_pages,
+                        kr=cfg.kv_ring,
+                    )
+                    self.assertTrue(_use_global_shallow(k_stub, geo_global))
+                    # Commit 1: _use_swa_4req covers all n_req in 8..16 (rem in 0..3).
+                    geo_swa = SimpleNamespace(
+                        is_global=False,
+                        cp=cfg.swa_chunk_pages,
+                        kr=2 * cfg.swa_kv_group,
+                    )
+                    self.assertTrue(_use_swa_4req(k_stub, geo_swa))
+                    # Commit 2: can_fuse_u_unpool (Rc in {4, 6, 8}) & use_xy_y_order (R >= 32).
+                    Rc = cfg.rows_per_dev
+                    self.assertIn(Rc, (4, 6, 8))
+                    self.assertTrue(
+                        cfg.row_tile
+                        and cfg.tiled_vmem_pads
+                        and cfg.tiled_vmem_y >= 2
+                        and cfg.tp == 8
+                        and cfg.expert_hidden == 4096
+                        and (Rc in (4, 6) or (Rc >= 8 and Rc % 8 == 0))
+                    )
+                    self.assertTrue(cfg.rows >= 32)
+                    # Commit 3: packed_qkv_tiled & fuse_fold_qkv at R in {32, 48, 64}.
+                    pack_k = LANE // cfg.rows
+                    self.assertEqual(pack_k, 4 if want_R == 32 else 2)
+                    self.assertEqual(cfg.q_heads % (2 * pack_k), 0)
+                    # Commit 4: use_mxu_combine enabled even with bf16_collectives=True.
+                    self.assertTrue(
+                        cfg.tiled_vmem_y >= 2
+                        and cfg.combine_loop
+                        and cfg.rows >= 32
+                        and (Rc in (4, 6) or (Rc >= 8 and Rc % 8 == 0))
+                    )
+
+    def test_pack_bf16_pair_and_bf16x2_bit_exact_rne(self):
+        import jax
+        import jax.numpy as jnp
+
+        from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+            _pack_bf16_pair,
+            _pack_bf16x2,
+        )
+
+        def _ref_bf16_bits(x):
+            b = jax.lax.bitcast_convert_type(x, jnp.uint32)
+            return (b + jnp.uint32(0x7FFF) + ((b >> 16) & jnp.uint32(1))) >> 16
+
+        rng = np.random.default_rng(42)
+        special = np.array(
+            [0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, 1e-40, -1e-40, 1e-38, 65504.0],
+            dtype=np.float32,
+        )
+        ties = jax.lax.bitcast_convert_type(
+            jnp.array(
+                [
+                    0x3F808000,
+                    0x3F818000,
+                    0xBF808000,
+                    0xBF818000,
+                    0x00008000,
+                    0x00018000,
+                ],
+                dtype=jnp.uint32,
+            ),
+            jnp.float32,
+        )
+        vec = jnp.concatenate(
+            [
+                jnp.array(special),
+                ties,
+                jnp.array(
+                    rng.standard_normal(512 - len(special) - len(ties)).astype(
+                        np.float32
+                    )
+                ),
+            ]
+        ).reshape(2, 256)
+        ref = _ref_bf16_bits(vec[:, :128]) | (_ref_bf16_bits(vec[:, 128:]) << 16)
+        np.testing.assert_array_equal(np.asarray(_pack_bf16x2(vec)), np.asarray(ref))
+        np.testing.assert_array_equal(
+            np.asarray(_pack_bf16_pair(vec[:, :128], vec[:, 128:])), np.asarray(ref)
+        )
+
+    def test_fold_h_stream_single_pass_bf16_rt16_bit_exact(self):
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+
+        from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+            _fold_h_stream_single_pass,
+            _pack_bf16x2,
+        )
+
+        class _FakeDS:
+            def __init__(self, start, size):
+                self.start = start
+                self.size = size
+
+            def to_slice(self):
+                return slice(self.start, self.start + self.size)
+
+        class _SliceRef:
+            def __init__(self, arr):
+                self.arr = arr
+
+            def _conv(self, sl):
+                if isinstance(sl, tuple):
+                    return tuple(
+                        x.to_slice() if isinstance(x, _FakeDS) else x for x in sl
+                    )
+                return sl.to_slice() if isinstance(sl, _FakeDS) else sl
+
+            def __getitem__(self, sl):
+                return self.arr[self._conv(sl)]
+
+            def __setitem__(self, sl, val):
+                self.arr = self.arr.at[self._conv(sl)].set(val)
+
+        rng = np.random.default_rng(7)
+        c_bf16 = SimpleNamespace(
+            tp=8,
+            hidden=8192,
+            hidden_local=1024,
+            row_tile=16,
+            tiled_vmem_pads=True,
+            bf16_collectives=True,
+            f_quant=False,
+            o_quant=False,
+            rms_eps=1e-5,
+        )
+        with patch.object(pl, "ds", _FakeDS):
+            for post_w_row in (None, 2):
+                for s_scale_shape in ((16, 1), (16, 128)):
+                    with self.subTest(
+                        post_w_row=post_w_row, s_scale_shape=s_scale_shape
+                    ):
+                        h_init = jnp.array(
+                            rng.standard_normal((16, 8192)).astype(np.float32)
+                        )
+                        smr_arr = jnp.array(
+                            rng.standard_normal((4, 8192)).astype(np.float32)
+                        )
+                        s_scale = jnp.array(
+                            rng.standard_normal(s_scale_shape).astype(np.float32)
+                        )
+                        pad_arr = _pack_bf16x2(
+                            jnp.array(
+                                rng.standard_normal((8, 16, 1024)).astype(np.float32)
+                            )
+                        )
+                        h16 = _SliceRef(h_init)
+                        r16 = _fold_h_stream_single_pass(
+                            _SliceRef(pad_arr),
+                            h16,
+                            _FakeDS(0, 16),
+                            s_scale,
+                            _SliceRef(smr_arr),
+                            0,
+                            1,
+                            post_w_row,
+                            c_bf16,
+                        )
+                        h8 = _SliceRef(h_init)
+                        r8_0 = _fold_h_stream_single_pass(
+                            _SliceRef(pad_arr),
+                            h8,
+                            _FakeDS(0, 8),
+                            s_scale[:8],
+                            _SliceRef(smr_arr),
+                            0,
+                            1,
+                            post_w_row,
+                            c_bf16,
+                        )
+                        r8_1 = _fold_h_stream_single_pass(
+                            _SliceRef(pad_arr),
+                            h8,
+                            _FakeDS(8, 8),
+                            s_scale[8:],
+                            _SliceRef(smr_arr),
+                            0,
+                            1,
+                            post_w_row,
+                            c_bf16,
+                        )
+                        np.testing.assert_array_equal(
+                            np.asarray(h16.arr), np.asarray(h8.arr)
+                        )
+                        np.testing.assert_array_equal(
+                            np.asarray(r16),
+                            np.asarray(jnp.concatenate([r8_0, r8_1], axis=0)),
+                        )
+
+    def test_mxu_combine_group8_pack_u_parity_and_stale_nan_safety(self):
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+            _mxu_combine_group8_pack_u,
+            _unpack_bf16x2,
+            u_words,
+        )
+
+        class _FakeDS:
+            def __init__(self, start, size):
+                self.start = int(start)
+                self.size = int(size)
+
+            def to_slice(self):
+                return slice(self.start, self.start + self.size)
+
+        class _SliceRef:
+            def __init__(self, arr):
+                self.arr = arr
+
+            def _conv(self, sl):
+                if isinstance(sl, tuple):
+                    return tuple(
+                        x.to_slice() if isinstance(x, _FakeDS) else x for x in sl
+                    )
+                return sl.to_slice() if isinstance(sl, _FakeDS) else sl
+
+            def __getitem__(self, sl):
+                return self.arr[self._conv(sl)]
+
+            def __setitem__(self, sl, val):
+                self.arr = self.arr.at[self._conv(sl)].set(val)
+
+        rng = np.random.default_rng(123)
+        He, K = 4096, 8
+        with (
+            patch.object(pl, "ds", _FakeDS),
+            patch.object(pl, "multiple_of", lambda x, m: x),
+            patch.object(
+                pltpu, "roll", lambda x, shift, axis: jnp.roll(x, shift, axis=axis)
+            ),
+        ):
+            for n_rows in (4, 6, 8):
+                R = 8 * n_rows
+                wsel = np.zeros((R, 128), dtype=np.float32)
+                w_raw = rng.uniform(0.05, 0.5, size=(R, K)).astype(np.float32)
+                wsel[:, :K] = w_raw / w_raw.sum(axis=1, keepdims=True)
+                # Populate trailing rows with NaN to simulate stale FP4 bits in aliased S["w2"][0].
+                stage = np.full((64, He), np.nan, dtype=np.float32)
+                yn_live = rng.standard_normal((n_rows, K, He)).astype(np.float32)
+                stage[: n_rows * K] = yn_live.reshape(n_rows * K, He)
+
+                for bf16_coll in (True, False):
+                    c = SimpleNamespace(
+                        rows=R,
+                        rows_per_dev=n_rows,
+                        expert_hidden=He,
+                        top_k=K,
+                        row_tile=16,
+                        tiled_vmem_pads=True,
+                        bf16_collectives=bf16_coll,
+                        f_quant=False,
+                        o_quant=False,
+                    )
+                    uw = u_words(c)
+                    for me in range(8):
+                        with self.subTest(n_rows=n_rows, bf16_coll=bf16_coll, me=me):
+                            u_out = _SliceRef(jnp.zeros((n_rows, uw), dtype=jnp.uint32))
+                            _mxu_combine_group8_pack_u(
+                                _SliceRef(jnp.array(stage)),
+                                _SliceRef(jnp.array(wsel)),
+                                jnp.int32(me * n_rows),
+                                u_out,
+                                0,
+                                c,
+                                n_rows=n_rows,
+                            )
+                            ref = np.einsum(
+                                "rk,rkh->rh",
+                                wsel[me * n_rows : (me + 1) * n_rows, :K],
+                                yn_live,
+                            )
+                            if bf16_coll:
+                                got = np.asarray(_unpack_bf16x2(u_out.arr))
+                                self.assertTrue(np.all(np.isfinite(got)))
+                                rel_l2 = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+                                self.assertLess(rel_l2, 3e-3)
+                                self.assertLess(np.max(np.abs(got - ref)), 2e-2)
+                            else:
+                                # INT8 scaled layout: [n_rows, He//4] bytes + [n_rows, 128] f32 scales.
+                                n_q = He // 4
+                                sc = np.asarray(
+                                    jax.lax.bitcast_convert_type(
+                                        u_out.arr[:, n_q:], jnp.float32
+                                    )
+                                )
+                                wd = np.asarray(
+                                    jax.lax.bitcast_convert_type(
+                                        u_out.arr[:, :n_q], jnp.int32
+                                    )
+                                )
+                                parts = []
+                                for lsh in (24, 16, 8, 0):
+                                    qb = (
+                                        (wd << lsh) >> 24 if lsh else (wd >> 24)
+                                    ).astype(np.float32)
+                                    parts.append(qb * np.tile(sc, (1, n_q // 128)))
+                                got = np.concatenate(parts, axis=1)
+                                self.assertTrue(np.all(np.isfinite(got)))
+                                rel_l2 = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+                                self.assertLess(rel_l2, 2e-2)
+
+    def test_mosaic_tpu_lowering_r48_packed_qkv_and_mxu_combine(self):
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
+        from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+            _mxu_combine_group8_pack_u,
+            u_words,
+        )
+
+        with _mock_tpu7x():
+            # 1. R=48 packed QKV kv_row transpose + roll(LANE - 48)[:, :48]
+            def _qkv48_kern(kv_ref, vv_ref, out_ref):
+                pad = jnp.zeros((LANE - 2 * 48, LANE), jnp.float32)
+                kvt = jnp.transpose(
+                    jnp.concatenate([kv_ref[...], vv_ref[...], pad], axis=0)
+                )
+                kq0 = kvt[:64].astype(jnp.float8_e4m3fn)
+                kq1 = kvt[64:].astype(jnp.float8_e4m3fn)
+                vq0 = pltpu.roll(pltpu.bitcast(kq0, jnp.uint32), LANE - 48, axis=1)[
+                    :, :48
+                ]
+                vq1 = pltpu.roll(pltpu.bitcast(kq1, jnp.uint32), LANE - 48, axis=1)[
+                    :, :48
+                ]
+                out_ref[...] = jnp.concatenate(
+                    [
+                        pltpu.bitcast(kq0, jnp.uint32)[:, :48],
+                        vq0,
+                        pltpu.bitcast(kq1, jnp.uint32)[:, :48],
+                        vq1,
+                    ],
+                    axis=0,
+                )
+
+            f_qkv = jax.jit(
+                pl.pallas_call(
+                    _qkv48_kern,
+                    out_shape=jax.ShapeDtypeStruct((64, 48), jnp.uint32),
+                    in_specs=[
+                        pl.BlockSpec(memory_space=pltpu.VMEM),
+                        pl.BlockSpec(memory_space=pltpu.VMEM),
+                    ],
+                    out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                )
+            )
+            exp_qkv = jax.export.export(f_qkv, platforms=("tpu",))(
+                jax.ShapeDtypeStruct((48, LANE), jnp.float32),
+                jax.ShapeDtypeStruct((48, LANE), jnp.float32),
+            )
+            self.assertIn("tpu_custom_call", exp_qkv.mlir_module())
+
+            # 2. _mxu_combine_group8_pack_u across n_rows in (4, 6, 8) x BF16/INT8
+            for n_rows in (4, 6, 8):
+                R = 8 * n_rows
+                for bf16_coll in (True, False):
+                    with self.subTest(n_rows=n_rows, bf16_coll=bf16_coll):
+                        c = SimpleNamespace(
+                            rows=R,
+                            rows_per_dev=n_rows,
+                            expert_hidden=4096,
+                            top_k=8,
+                            row_tile=16,
+                            tiled_vmem_pads=True,
+                            bf16_collectives=bf16_coll,
+                            f_quant=False,
+                            o_quant=False,
+                        )
+                        uw = u_words(c)
+
+                        def _comb_kern(stage_ref, wsel_ref, me_ref, out_ref):
+                            me = me_ref[0]
+                            _mxu_combine_group8_pack_u(
+                                stage_ref,
+                                wsel_ref,
+                                me * n_rows,
+                                out_ref,
+                                0,
+                                c,
+                                n_rows=n_rows,
+                            )
+
+                        f_comb = jax.jit(
+                            pl.pallas_call(
+                                _comb_kern,
+                                out_shape=jax.ShapeDtypeStruct(
+                                    (n_rows, uw), jnp.uint32
+                                ),
+                                in_specs=[
+                                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                                    pl.BlockSpec(memory_space=pltpu.SMEM),
+                                ],
+                                out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                            )
+                        )
+                        exp_comb = jax.export.export(f_comb, platforms=("tpu",))(
+                            jax.ShapeDtypeStruct((64, 4096), jnp.float32),
+                            jax.ShapeDtypeStruct((R, LANE), jnp.float32),
+                            jax.ShapeDtypeStruct((1,), jnp.int32),
+                        )
+                        self.assertIn("tpu_custom_call", exp_comb.mlir_module())
+
+
 if __name__ == "__main__":
     unittest.main()
