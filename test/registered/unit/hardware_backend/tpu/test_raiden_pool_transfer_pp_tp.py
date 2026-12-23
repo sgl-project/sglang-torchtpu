@@ -179,13 +179,15 @@ class TpStore(Store):
     the unit its dst_unit_ordinal names, or every unit without one. The
     source units are this store's; the destination units are those of the
     store at the transfer's dst_controller_address (``stores``, by address).
-    A transfer in ``fail`` moves nothing and settles as failed."""
+    A transfer in ``fail``, or of more copies than ``max_copies`` (tpu-sync's
+    plan limit), moves nothing and settles as failed."""
 
     stores = None
 
     def __init__(self):
         super().__init__()
         self.fail = set()
+        self.max_copies = None
 
     def client(self):
         store, client = self, super().client()
@@ -202,7 +204,18 @@ class TpStore(Store):
             raise RuntimeError(f"Missing producer block registration for {req_id}")
         assert self.stores[kw["src_controller_address"]] is self
         dst_store = self.stores[kw["dst_controller_address"]]
-        if req_id in self.fail:
+        copies = sum(
+            span.count
+            * (
+                len(kw["dst_units"])
+                if getattr(span, "dst_unit_ordinal", None) is None
+                else 1
+            )
+            for unit in kw["src_units"]
+            for entry in registered[tp_test.unit_key(unit)][1]
+            for span in entry.spans
+        )
+        if req_id in self.fail or copies > (self.max_copies or copies):
             for unit in (*kw["src_units"], *kw["dst_units"]):
                 store = self if unit in kw["src_units"] else dst_store
                 store.units[tp_test.unit_key(unit)][1].failed.append(req_id)
@@ -1990,6 +2003,43 @@ def _make_tp_prefill_world(*, dcp: bool, tp: int = TP):
     return w
 
 
+def assert_tp_prefill_landed(w, src_pages, dst_stripes, stripes, starts=(0,)):
+    """Every decode rank of a _make_tp_prefill_world holds the pages of the
+    transfers starting at ``starts``: page ``g`` from prefill rank ``(g -
+    start) % TP``, at its stripe page ``g // stripes`` on rank ``g % stripes``
+    (every rank without DCP), a partial tail stripe filled from the last page,
+    and the last page's raw rows; and its heads' share of the state row."""
+    last = len(src_pages) - 1
+
+    def owner(g):
+        return w.stages[(g - max(s for s in starts if s <= g)) % TP]
+
+    for d in w.decodes:
+        d_rank = d.manager.attn_tp_rank
+        for pool, landed in zip(d.pools, d.tensors, strict=True):
+            tag = pool["tag"]
+            assert int(pool.get("stripes", 1)) == stripes, tag
+            expected = torch.zeros_like(blocks_of(landed))
+            pages = (
+                [(dst_stripes[-1], last)]
+                if pl.is_last_page_pool(tag)
+                else [
+                    (dst, min(s * stripes + d_rank % stripes, last))
+                    for s, dst in enumerate(dst_stripes)
+                ]
+            )
+            for dst, g in pages:
+                src = owner(g).tensors[owner(g)._pool_tags().index(tag)]
+                expected[dst] = blocks_of(src)[src_pages[g]]
+            assert torch.equal(blocks_of(landed), expected), (d_rank, tag)
+        # The state row is the same width on both ends: the rank's own heads,
+        # from the prefill rank that holds them.
+        holder = w.stages[d_rank]
+        for tag, landed in zip(d.side.tags, d.groups.state, strict=True):
+            row = holder.groups.state[holder.side.tags.index(tag)][2]
+            assert torch.equal(bytes_of(landed[3]), bytes_of(row)), (d_rank, tag)
+
+
 @pytest.mark.parametrize("num_pages", [11, 4, 3])
 @pytest.mark.parametrize("dcp", [True, False], ids=["dcp-decode", "tp-decode"])
 def test_tensor_parallel_prefill_feeds_a_tensor_parallel_decode(dcp, num_pages):
@@ -2014,30 +2064,7 @@ def test_tensor_parallel_prefill_feeds_a_tensor_parallel_decode(dcp, num_pages):
     assert all(str(ROOM) in t.manager._completed_send for t in w.stages)
     assert all(str(ROOM) in d.manager._completed_recv for d in w.decodes)
 
-    last = num_pages - 1
-    for d in w.decodes:
-        d_rank = d.manager.attn_tp_rank
-        for pool, landed in zip(d.pools, d.tensors, strict=True):
-            tag = pool["tag"]
-            assert int(pool.get("stripes", 1)) == stripes, tag
-            expected = torch.zeros_like(blocks_of(landed))
-            if pl.is_last_page_pool(tag):
-                owner = w.stages[last % TP]
-                src = blocks_of(owner.tensors[owner._pool_tags().index(tag)])
-                expected[dst_stripes[-1]] = src[src_pages[last]]
-            else:
-                for s, dst in enumerate(dst_stripes):
-                    g = min(s * stripes + d_rank % stripes, last)
-                    owner = w.stages[g % TP]
-                    src = blocks_of(owner.tensors[owner._pool_tags().index(tag)])
-                    expected[dst] = src[src_pages[g]]
-            assert torch.equal(blocks_of(landed), expected), (d_rank, tag)
-        # The state row is the same width on both ends: the rank's own heads,
-        # from the prefill rank that holds them.
-        holder = w.stages[d_rank]
-        for tag, landed in zip(d.side.tags, d.groups.state, strict=True):
-            row = holder.groups.state[holder.side.tags.index(tag)][2]
-            assert torch.equal(bytes_of(landed[3]), bytes_of(row)), (d_rank, tag)
+    assert_tp_prefill_landed(w, src_pages, dst_stripes, stripes)
     owners = set(range(min(TP, num_pages)))
     for t in w.stages:
         block_ids, entries = w.kv.registered[str(ROOM)][("pkv", t.rank)]
@@ -2055,6 +2082,98 @@ def test_tensor_parallel_prefill_feeds_a_tensor_parallel_decode(dcp, num_pages):
         *(ranks for blocks in w.kv.sources.values() for ranks in blocks.values())
     )
     assert page_sources == owners
+
+
+def settle_tp_parts(w, rounds=3):
+    """Polls of a _make_tp_prefill_world until its transfers have settled."""
+    for _ in range(rounds):
+        for d in w.decodes:
+            d.maybe_start_pull(ROOM)
+        for t in (*w.stages, *w.decodes):
+            harness.poll(t)
+        w.pump()
+
+
+def assert_tp_prefill_parts(w, src_pages, starts):
+    """Every prefill rank cut the request into transfers starting at
+    ``starts``, the last the closing one, and registered the pages of each
+    that it owns, page ``i`` of a transfer being rank ``i % TP``'s."""
+    assert not any(t.manager._failed for t in (*w.stages, *w.decodes))
+    assert all(str(ROOM) in t.manager._completed_send for t in w.stages)
+    assert all(str(ROOM) in d.manager._completed_recv for d in w.decodes)
+    ends = [*starts[1:], len(src_pages)]
+    for t in w.stages:
+        assert [part["start"] for part in t.early[ROOM]["parts"]] == starts[:-1]
+        assert t.sent[ROOM]["start"] == starts[-1]
+    for index, (start, end) in enumerate(zip(starts, ends)):
+        req_id = str(ROOM) if end == len(src_pages) else pl.part_req_id(ROOM, index)
+        for t in w.stages:
+            block_ids, _ = w.kv.registered[req_id][("pkv", t.rank)]
+            owns = t.rank < end - start
+            assert block_ids == (src_pages[start:end] if owns else []), (req_id, t.rank)
+
+
+@pytest.mark.parametrize(
+    "decode_asks_first", [True, False], ids=["decode-asks", "prefill-closes"]
+)
+@pytest.mark.parametrize(
+    "dcp, num_pages, cap, starts",
+    [(True, 11, 7, [0, 4, 8]), (False, 9, 2, [0, 2, 4, 6, 8])],
+    ids=["dcp-decode", "tp-decode"],
+)
+def test_a_tensor_parallel_prefill_cuts_a_long_request_into_parts(
+    dcp, num_pages, cap, starts, decode_asks_first
+):
+    """SGLANG_TEST_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES caps the pages per
+    transfer: eleven pages to the DCP decode move as parts of four (the cap of
+    seven aligned down to the DCP size) and a closing transfer of the last
+    three, with the raw rows and the state; nine pages to the TP decode as
+    parts of two, of which ranks 2 and 3 send no page, and a closing transfer
+    of one. Every prefill rank cuts the same parts, whether it closes before
+    the decode's request reaches it or after: no part before the decode's
+    stripes are known."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    with tpu_envs.SGLANG_TEST_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES.override(cap):
+        w = _make_tp_prefill_world(dcp=dcp)
+    assert all(t.max_transfer_pages == cap for t in w.stages)
+    stripes = TP if dcp else 1
+    src_pages = list(range(2, 2 + num_pages))
+    dst_stripes = [20 - i for i in range((num_pages + stripes - 1) // stripes)]
+
+    def ask():
+        for d in w.decodes:
+            d.register_decode(ROOM, list(dst_stripes), [3], None, w.infos)
+        w.pump()
+
+    def close():
+        for t in w.stages:
+            with t.manager._state_lock:
+                t.manager._prefill.send_blocks[ROOM] = list(src_pages)
+                t.manager._prefill.send_state_rows[ROOM] = [2]
+            assert t.finalize_send(ROOM, None)
+        w.pump()
+
+    for step in (ask, close) if decode_asks_first else (close, ask):
+        step()
+    settle_tp_parts(w)
+    assert_tp_prefill_parts(w, src_pages, starts)
+    assert_tp_prefill_landed(w, src_pages, dst_stripes, stripes, starts)
+
+
+def test_a_long_request_from_a_tensor_parallel_prefill_fits_the_copy_limit():
+    """tpu-sync plans at most so many copies per transfer (here those of three
+    pages to every decode rank): eleven pages move as three parts of three and
+    a closing transfer of two, each within the limit."""
+    w = _make_tp_prefill_world(dcp=False)
+    w.kv.max_copies = 3 * len(w.decodes[0].pools) * TP
+    src_pages = list(range(2, 13))
+    dst_pages = [30 - i for i in range(len(src_pages))]
+    with patch.object(pl, "_TPU_SYNC_MAX_TRANSFER_COPIES", w.kv.max_copies):
+        request(w, src_pages, dst_pages)
+        settle_tp_parts(w)
+    assert_tp_prefill_parts(w, src_pages, [0, 3, 6, 9])
+    assert_tp_prefill_landed(w, src_pages, dst_pages, 1, [0, 3, 6, 9])
 
 
 def test_a_tensor_parallel_prefill_stripes_only_whole_pages():

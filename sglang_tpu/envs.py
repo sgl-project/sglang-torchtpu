@@ -606,6 +606,10 @@ class TpuEnvs:
     # Pipeline prefill: each stage registers its share of the closing transfer
     # at the final chunk's launch, the last stage once its tokens are copied.
     SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE = EnvBool(False)
+    # Test hook, on the prefill: pages per transfer of a request cut into
+    # several (a multiple of the decode's DCP size); 0 derives the cap from
+    # tpu-sync's copy limit.
+    SGLANG_TEST_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES = EnvInt(0)
 
     # Pipeline parallelism: hand activations between stages point to point
     # (isend/irecv, pp_buffered.py) instead of the lockstep collective-permute wave.
