@@ -1694,7 +1694,13 @@ class TestTpuDeltaReceiver(CustomTestCase):
         self.addCleanup(r1.shutdown)
 
         # Invalid relay_next_addr formats and self-loop are rejected loudly.
-        for bad in (":1234", "  :1234", "127.0.0.1:1_000", "127.0.0.1:abc", r0.data_addr):
+        for bad in (
+            ":1234",
+            "  :1234",
+            "127.0.0.1:1_000",
+            "127.0.0.1:abc",
+            r0.data_addr,
+        ):
             with self.assertRaises(ValueError):
                 r0.begin_receive(
                     stream_id=stream_id,
@@ -1714,11 +1720,20 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 relay_next_addr=r1.data_addr,
             )
         # Bracketed IPv6 parses cleanly.
-        self.assertEqual(tpu_delta_receiver._parse_host_port("[::1]:12345"), ("::1", 12345))
+        self.assertEqual(
+            tpu_delta_receiver._parse_host_port("[::1]:12345"), ("::1", 12345)
+        )
 
         # Handler validates every entry before calling receiver.begin_receive.
         ctx = PluginWeightUpdateContext(
-            runners=[("target", SimpleNamespace(model=torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)))],
+            runners=[
+                (
+                    "target",
+                    SimpleNamespace(
+                        model=torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+                    ),
+                )
+            ],
             tp_rank=0,
             tp_size=2,
             state={tpu_delta_handlers._DELTA_RECEIVER_KEY: r0},
@@ -1732,7 +1747,8 @@ class TestTpuDeltaReceiver(CustomTestCase):
         }
         with self.assertRaisesRegex(ValueError, "length tp_size=2"):
             tpu_delta_handlers.begin_receive(
-                context=ctx, payload={**base_payload, "relay_next_by_tp": [r1.data_addr]}
+                context=ctx,
+                payload={**base_payload, "relay_next_by_tp": [r1.data_addr]},
             )
         with self.assertRaises(ValueError):
             tpu_delta_handlers.begin_receive(
@@ -1933,8 +1949,12 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
                 + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
             )
-        self.assertTrue(torch.equal(dict(r0.install(target_version=4, timeout_s=5.0))["w"], full))
-        self.assertTrue(torch.equal(dict(r1.install(target_version=4, timeout_s=5.0))["w"], full))
+        self.assertTrue(
+            torch.equal(dict(r0.install(target_version=4, timeout_s=5.0))["w"], full)
+        )
+        self.assertTrue(
+            torch.equal(dict(r1.install(target_version=4, timeout_s=5.0))["w"], full)
+        )
         self.assertEqual(r0.committed_version, 4)
         self.assertEqual(r1.committed_version, 4)
 
@@ -2012,8 +2032,12 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
                 + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
             )
-        self.assertTrue(torch.equal(dict(r0.install(target_version=6, timeout_s=5.0))["w"], full))
-        self.assertTrue(torch.equal(dict(r1.install(target_version=6, timeout_s=5.0))["w"], full))
+        self.assertTrue(
+            torch.equal(dict(r0.install(target_version=6, timeout_s=5.0))["w"], full)
+        )
+        self.assertTrue(
+            torch.equal(dict(r1.install(target_version=6, timeout_s=5.0))["w"], full)
+        )
         self.assertEqual(r0.committed_version, 6)
         self.assertEqual(r1.committed_version, 6)
 
