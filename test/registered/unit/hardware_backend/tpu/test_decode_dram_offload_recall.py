@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, create_autospec, patch
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -1542,6 +1543,88 @@ class TestDecodeQueueHooksExtra(DecodeQueueHooksFixture, CustomTestCase):
                 # A request can leave by abort while the queue is empty of work.
                 self.assertEqual(calls, ["pop", "release"])
                 upstream.assert_called_once_with(queue, "dst", {"b": False})
+
+
+@pytest.mark.parametrize(
+    ("raw_pages", "expected"),
+    [
+        pytest.param(
+            torch.tensor([3, 7, 11], dtype=torch.int32),
+            [3, 7, 11],
+            id="int32_tensor",
+        ),
+        pytest.param(
+            torch.tensor([1, 2, 9], dtype=torch.int64),
+            [1, 2, 9],
+            id="int64_tensor",
+        ),
+        pytest.param(torch.empty((0,), dtype=torch.int64), [], id="empty_tensor"),
+        pytest.param((4, 8, 12), [4, 8, 12], id="python_tuple"),
+        pytest.param(torch.tensor([2.0, 5.0]), [2, 5], id="float_tensor_fallback"),
+    ],
+)
+def test_host_page_ids_fast_path_and_fallbacks(raw_pages, expected) -> None:
+    pool = SimpleNamespace(_to_page_ids=lambda _idx: raw_pages)
+    result = radix_host_ops.host_page_ids(pool, "ignored")
+    assert result == expected
+    assert all(type(x) is int for x in result)
+
+
+@pytest.mark.parametrize(
+    ("cadence", "finish_on_admit_tick", "stagger_steps"),
+    [
+        pytest.param(64, False, 8, id="default_cadence_64_staggers"),
+        pytest.param(16, False, 8, id="cadence_16_staggers"),
+        pytest.param(8, True, 0, id="cadence_8_runs_both_on_cadence_tick"),
+        pytest.param(1, True, 0, id="cadence_1_runs_both_on_cadence_tick"),
+    ],
+)
+def test_victim_receiver_advance_staggers_admit_and_finish(
+    cadence: int, finish_on_admit_tick: bool, stagger_steps: int
+) -> None:
+    """When cadence > 8, admit and finish run on separate decode steps so
+    two Gloo + radix-tree rounds do not stack in one step."""
+    ctx = SimpleNamespace(
+        cache=None,
+        host_pool=None,
+        swa_host_pool=None,
+        draft_swa_host_pool=None,
+        window_tokens=0,
+        page_size=4,
+        channel=SimpleNamespace(clear_host_metadata=MagicMock()),
+        lockstep=None,
+    )
+    receiver = decode_dram_victim_receiver.DecodeDramVictimReceiver(ctx)
+    receiver._landings[("p0", 1)] = MagicMock()
+    events = []
+    with (
+        patch.object(
+            decode_dram_victim_receiver, "_landing_cadence", return_value=cadence
+        ),
+        patch.object(
+            receiver,
+            "_admit_agreed_pushes",
+            side_effect=lambda **kw: events.append((receiver._iterations, "admit")),
+        ),
+        patch.object(
+            receiver,
+            "finish_agreed_landings",
+            side_effect=lambda **kw: events.append((receiver._iterations, "finish")),
+        ),
+    ):
+        for _ in range(cadence):
+            receiver.advance()
+        admit_tick_events = [kind for it, kind in events if it == cadence]
+        if finish_on_admit_tick:
+            assert admit_tick_events == ["admit", "finish"]
+        else:
+            assert admit_tick_events == ["admit"]
+            for _ in range(stagger_steps):
+                receiver.advance()
+            stagger_events = [
+                kind for it, kind in events if it == cadence + stagger_steps
+            ]
+            assert stagger_events == ["finish"]
 
 
 if __name__ == "__main__":

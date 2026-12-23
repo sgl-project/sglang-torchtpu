@@ -155,16 +155,21 @@ class DecodeDramVictimReceiver:
         """Every decode iteration, every rank; acts once per landing cadence."""
         self._iterations += 1
         cadence = _landing_cadence()
+        stage_cadence = min(cadence, 8)
         if self._iterations % cadence:
             # While a staged landing is in flight (lockstep identical across all
             # ranks), advance Full -> SWA -> DRAFT_SWA on a shorter cadence so
             # sequential staging does not add multi-second idle waits.
-            if self._landings and self._iterations % min(cadence, 8) == 0:
+            if self._landings and self._iterations % stage_cadence == 0:
                 self.finish_agreed_landings(max_finish=1)
             return
         self._rounds += 1
         self._admit_agreed_pushes(max_admit=1)
-        self.finish_agreed_landings(max_finish=1)
+        # When cadence > stage_cadence (default 64 vs 8), staggered off-cadence
+        # ticks already advance and finish landings; avoid stacking admit +
+        # finish Gloo barriers and radix writes in the same decode step.
+        if cadence <= stage_cadence:
+            self.finish_agreed_landings(max_finish=1)
         log_offload_stats(self.stats, "landing", self._last_log)
 
     def _admit_agreed_pushes(self, *, max_admit: Optional[int] = None) -> None:

@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from sglang.srt.managers.overlap_utils import resolve_forward_inputs
@@ -796,6 +797,69 @@ class TestHostExtendAllocation(CustomTestCase):
         alloc.merge_and_sort_free()
         self.assertEqual(alloc.available_size(), (num_pages // 3) * page_size)
         self.assertTrue(bool(alloc.page_is_free[1:].all()))
+
+
+@pytest.mark.parametrize(
+    ("num_runs", "num_pages"),
+    [
+        pytest.param(30, 60, id="just_below_vectorized_threshold"),
+        pytest.param(40, 110, id="just_above_vectorized_threshold"),
+        pytest.param(200, 450, id="heavily_fragmented_200_runs"),
+        pytest.param(80, 239, id="near_full_drain_vectorized"),
+    ],
+)
+def test_try_pop_contiguous_pages_vectorized_matches_longest_first_reference(
+    num_runs: int, num_pages: int
+) -> None:
+    """Vectorized multi-run selection (m > 32) is bit-identical to the
+    longest-run-first slice reference and preserves sorted remaining pages."""
+    from sglang_tpu.allocator_tpu import _try_pop_contiguous_pages
+
+    # Build strictly-increasing fragmented runs with varying lengths (1..5).
+    runs = []
+    cursor = 10
+    for i in range(num_runs):
+        length = (i % 5) + 1
+        runs.append((cursor, length))
+        cursor += length + 2  # gap of 2 ensures disjoint runs
+    free_pages = torch.cat(
+        [torch.arange(s, s + ln, dtype=torch.int32) for s, ln in runs]
+    )
+    req = min(num_pages, int(free_pages.numel()))
+
+    picked, remaining = _try_pop_contiguous_pages(free_pages, req)
+
+    # Reference: sort runs by descending length (stable), take prefix to req.
+    run_slices = []
+    offset = 0
+    for _, ln in runs:
+        run_slices.append((offset, ln))
+        offset += ln
+    ordered = sorted(run_slices, key=lambda x: -x[1])
+    ref_picked_parts = []
+    taken_intervals = []
+    left = req
+    for s, ln in ordered:
+        take = min(ln, left)
+        ref_picked_parts.append(free_pages[s : s + take])
+        taken_intervals.append((s, s + take))
+        left -= take
+        if left == 0:
+            break
+    ref_picked = torch.cat(ref_picked_parts)
+    taken_intervals.sort()
+    ref_kept_parts = []
+    prev = 0
+    for s, e in taken_intervals:
+        if prev < s:
+            ref_kept_parts.append(free_pages[prev:s])
+        prev = e
+    if prev < free_pages.numel():
+        ref_kept_parts.append(free_pages[prev:])
+    ref_remaining = torch.cat(ref_kept_parts) if ref_kept_parts else free_pages[:0]
+
+    assert torch.equal(picked, ref_picked)
+    assert torch.equal(remaining, ref_remaining)
 
 
 if __name__ == "__main__":

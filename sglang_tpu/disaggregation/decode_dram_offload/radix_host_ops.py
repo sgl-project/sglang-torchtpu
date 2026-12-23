@@ -77,7 +77,15 @@ def path_token_count(cache: Any, leaf: Any) -> int:
 
 def host_page_ids(host_pool: Any, indices: Any) -> List[int]:
     """The host page ids of the host KV ``indices``."""
-    return [int(p) for p in host_pool._to_page_ids(indices)]
+    page_ids = host_pool._to_page_ids(indices)
+    if (
+        isinstance(page_ids, torch.Tensor)
+        and page_ids.ndim == 1
+        and page_ids.dtype
+        in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+    ):
+        return page_ids.tolist()
+    return [int(p) for p in page_ids]
 
 
 def host_pages(
