@@ -4,14 +4,19 @@
 from __future__ import annotations
 
 import gc
+import hashlib
+import tempfile
 import threading
 import time
 import unittest
 import weakref
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+import torch.distributed as dist
 from parameterized import parameterized
 
 from sglang.srt.managers.io_struct import PluginWeightUpdateReqInput
@@ -28,7 +33,7 @@ from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.rl.weight_sync import handlers, tpu_sync_receiver
 from sglang_tpu.tpu_platform import TpuSRTPlatform
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=80, suite="base-a-test-cpu")
 
 
 class _FakeSynchronizer:
@@ -78,6 +83,219 @@ class _FakeControllerClient:
                 "mesh_axes": mesh_axes,
             }
         )
+
+
+def _gloo_install_worker(
+    rank: int,
+    world: int,
+    rendezvous: str,
+    release_staging_hbm: bool,
+    mode: str,
+) -> None:
+    shapes = {
+        "model.language_model.embed_tokens.weight": [1024, 1024],
+        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": [512, 1024],
+        "model.language_model.layers.0.self_attn.k_proj.weight": [32, 1024],
+        "model.language_model.layers.0.input_layernorm.weight": [1024],
+        "model.language_model.layers.0.mlp.experts.gate_up_proj": [8, 16, 32],
+    }
+    dtypes = {name: "bfloat16" for name in shapes}
+
+    def _make_full(name: str, step: int) -> torch.Tensor:
+        seed = int.from_bytes(
+            hashlib.sha256(f"{name}:{step}".encode()).digest()[:4], "big"
+        )
+        gen = torch.Generator().manual_seed(seed)
+        return torch.randn(shapes[name], generator=gen, dtype=torch.bfloat16)
+
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=world,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        tp_cpu_group = dist.group.WORLD
+        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        ctx = PluginWeightUpdateContext(
+            runners=[("target", SimpleNamespace(model=model))],
+            tp_rank=rank,
+            tp_size=world,
+            state={},
+        )
+        parallel = _parallel(
+            ep_size=world,
+            ep_rank=rank,
+            tp_group=SimpleNamespace(device_group=tp_cpu_group, cpu_group=tp_cpu_group),
+        )
+        gather_calls = 0
+        orig_gather = tpu_sync_receiver.dist.all_gather_into_tensor
+
+        def _tracked_gather(*args, **kwargs):
+            nonlocal gather_calls
+            gather_calls += 1
+            return orig_gather(*args, **kwargs)
+
+        with (
+            patch.object(handlers, "get_parallel", return_value=parallel),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
+            patch.object(
+                tpu_sync_receiver,
+                "_new_weight_synchronizer",
+                side_effect=lambda tensors, *, parallelism, bind_ip: _FakeSynchronizer(
+                    [[t] for t in tensors], parallelism=parallelism, bind_ip=bind_ip
+                ),
+            ),
+            patch.object(
+                tpu_sync_receiver,
+                "_controller_client",
+                return_value=_FakeControllerClient(),
+            ),
+            patch.object(
+                tpu_sync_receiver, "_unit_id", side_effect=lambda j, r: f"{j}/{r}"
+            ),
+            patch.object(
+                tpu_sync_receiver, "_variable_metadata", side_effect=lambda **kw: kw
+            ),
+            patch.object(
+                tpu_sync_receiver.dist,
+                "all_gather_into_tensor",
+                side_effect=_tracked_gather,
+            ),
+        ):
+            if not (mode == "missing_receiver" and rank == 1):
+                handlers.init_receiver(
+                    context=ctx,
+                    payload={
+                        "controller_address": "127.0.0.1:50000",
+                        "job_name": "engine-0",
+                        "weight_shapes": shapes,
+                        "weight_dtypes": dtypes,
+                        "bind_ip": "127.0.0.1",
+                        "release_staging_hbm": release_staging_hbm,
+                    },
+                )
+                receiver = ctx.state[handlers._RECEIVER_KEY]
+                assert receiver.tp_gathered_count == 2, receiver.tp_gathered_count
+            else:
+                receiver = None
+
+            if mode == "ok":
+                for step in (1, 2):
+                    if release_staging_hbm or step == 1:
+                        handlers.prepare_receive(
+                            context=ctx, payload={"sync_uuid": step}
+                        )
+                    for idx, spec in enumerate(receiver._specs):
+                        full = _make_full(spec.name, step)
+                        if spec.gather_on_tp:
+                            shard = full.shape[0] // world
+                            receiver._staging[idx].copy_(
+                                full[rank * shard : (rank + 1) * shard]
+                            )
+                        elif spec.first_expert is not None:
+                            local_e = full.shape[0] // world
+                            receiver._staging[idx].copy_(
+                                full[rank * local_e : (rank + 1) * local_e]
+                            )
+                        else:
+                            receiver._staging[idx].copy_(full)
+                    got = dict(
+                        handlers.install(context=ctx, payload={"sync_uuid": step})
+                    )
+                    for name in shapes:
+                        full = _make_full(name, step)
+                        if "experts" in name:
+                            local_e = full.shape[0] // world
+                            expected = dict(
+                                tpu_sync_receiver.unroll_grouped_expert(
+                                    name,
+                                    full[rank * local_e : (rank + 1) * local_e],
+                                    first_expert=rank * local_e,
+                                )
+                            )
+                            for key, exp_t in expected.items():
+                                assert torch.equal(got[key], exp_t), key
+                        else:
+                            assert torch.equal(got[name], full), name
+                assert gather_calls == 4, gather_calls
+            else:
+                caught: Exception | None = None
+                if mode == "missing_receiver":
+                    try:
+                        handlers.install(context=ctx, payload={"sync_uuid": 1})
+                    except Exception as exc:
+                        caught = exc
+                    assert gather_calls == 0, gather_calls
+                    if rank == 1:
+                        assert isinstance(caught, RuntimeError), caught
+                        assert "init_receiver" in str(caught), caught
+                    else:
+                        assert isinstance(caught, RuntimeError), caught
+                        assert "peer TP rank" in str(caught), caught
+                        assert "tp_rank=1" in str(caught), caught
+                elif mode == "timeout":
+                    if rank == 1:
+                        with patch.object(
+                            receiver._synchronizer,
+                            "wait_for_transfer_completion",
+                            side_effect=TimeoutError("sim wait timeout"),
+                        ):
+                            try:
+                                handlers.install(context=ctx, payload={"sync_uuid": 1})
+                            except Exception as exc:
+                                caught = exc
+                        assert isinstance(caught, TimeoutError), caught
+                    else:
+                        try:
+                            handlers.install(context=ctx, payload={"sync_uuid": 1})
+                        except Exception as exc:
+                            caught = exc
+                        assert isinstance(caught, RuntimeError), caught
+                        assert "peer TP rank" in str(caught), caught
+                    assert gather_calls == 0, gather_calls
+                elif mode == "alloc_oom":
+                    if rank == 1:
+                        orig_empty = torch.empty
+
+                        def _oom(size, *args, **kwargs):
+                            if isinstance(size, (list, tuple)) and list(size) == [
+                                1024,
+                                1024,
+                            ]:
+                                raise RuntimeError("sim output OOM")
+                            return orig_empty(size, *args, **kwargs)
+
+                        with patch.object(
+                            tpu_sync_receiver.torch, "empty", side_effect=_oom
+                        ):
+                            try:
+                                handlers.install(context=ctx, payload={"sync_uuid": 1})
+                            except Exception as exc:
+                                caught = exc
+                        assert isinstance(caught, RuntimeError), caught
+                        assert "sim output OOM" in str(caught), caught
+                    else:
+                        try:
+                            handlers.install(context=ctx, payload={"sync_uuid": 1})
+                        except Exception as exc:
+                            caught = exc
+                        assert isinstance(caught, RuntimeError), caught
+                        assert "Skipping TP all_gather" in str(caught), caught
+                    assert gather_calls == 0, gather_calls
+
+            # Mirrors SchedulerWeightUpdaterManager._agree_across_tp_ranks() on the
+            # same tp_cpu_group to prove no stray/mismatched collective remains.
+            outcomes: list[tuple[int, str | None]] = [(0, None)] * world
+            dist.all_gather_object(
+                outcomes,
+                (rank, None if mode == "ok" else f"err-{rank}"),
+                group=tp_cpu_group,
+            )
+            assert [r for r, _ in outcomes] == list(range(world)), outcomes
+    finally:
+        dist.destroy_process_group()
 
 
 def _parallel(
@@ -346,7 +564,10 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
 
         def _fake_agree(outputs, obj, group):
             self.assertIs(group, cpu_group)
-            outputs[:] = [None, obj]
+            if isinstance(obj, tuple):
+                outputs[:] = [(obj[0], None), obj]
+            else:
+                outputs[:] = [None, obj]
 
         with (
             patch.object(
@@ -419,7 +640,10 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
 
             def _peer_failed(outputs, obj, group):
                 self.assertIs(group, cpu_group)
-                outputs[:] = ["tp_rank=0: timed out", obj]
+                if isinstance(obj, tuple):
+                    outputs[:] = [(obj[0], None), obj]
+                else:
+                    outputs[:] = ["tp_rank=0: timed out", obj]
 
             with patch.object(
                 tpu_sync_receiver.dist,
@@ -437,8 +661,12 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             seen_local: list[str | None] = []
 
             def _capture_local(outputs, obj, group):
-                seen_local.append(obj)
-                outputs[:] = [None, obj]
+                self.assertIs(group, cpu_group)
+                if isinstance(obj, tuple):
+                    outputs[:] = [(obj[0], None), obj]
+                else:
+                    seen_local.append(obj)
+                    outputs[:] = [None, obj]
 
             with (
                 patch.object(
@@ -478,8 +706,11 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
 
         def _capture_local(outputs, obj, group):
             self.assertIs(group, cpu_group)
-            seen_local.append(obj)
-            outputs[:] = [obj, None]
+            if isinstance(obj, tuple):
+                outputs[:] = [obj, (obj[0], None)]
+            else:
+                seen_local.append(obj)
+                outputs[:] = [obj, None]
 
         with (
             patch.object(
@@ -541,6 +772,47 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             self.assertEqual(
                 seen_local, ["tp_rank=0: simulated HBM OOM on gathered output"]
             )
+
+    @parameterized.expand(
+        [
+            ("world2_ok_release", 2, True, "ok"),
+            ("world4_ok_persistent", 4, False, "ok"),
+            ("world4_missing_receiver", 4, True, "missing_receiver"),
+            ("world4_timeout", 4, True, "timeout"),
+            ("world4_alloc_oom", 4, True, "alloc_oom"),
+        ]
+    )
+    @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
+    def test_tp_sharded_install_gloo_coordination(
+        self, _case: str, world: int, release_staging_hbm: bool, mode: str
+    ) -> None:
+        with tempfile.TemporaryDirectory(prefix="tpu-sync-tp-gloo-") as directory:
+            spawn_ctx = torch.multiprocessing.spawn(
+                _gloo_install_worker,
+                args=(
+                    world,
+                    (Path(directory) / "store").as_uri(),
+                    release_staging_hbm,
+                    mode,
+                ),
+                nprocs=world,
+                join=False,
+            )
+            deadline = time.monotonic() + 90
+            try:
+                while not spawn_ctx.join(timeout=1):
+                    if time.monotonic() >= deadline:
+                        self.fail(
+                            f"Gloo TP sync coordination ({_case}) exceeded 90 seconds"
+                        )
+            finally:
+                for process in spawn_ctx.processes:
+                    if process.is_alive():
+                        process.terminate()
+                    process.join(timeout=5)
+                    if process.is_alive():
+                        process.kill()
+                        process.join(timeout=5)
 
     @parameterized.expand(
         [
@@ -819,9 +1091,26 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             created.append(ws)
             return ws
 
+        cpu_group = object()
+
+        def _fake_entry_agree(outputs, obj, group):
+            self.assertIs(group, cpu_group)
+            outputs[:] = [obj, (obj[0], None)]
+
         with (
-            patch.object(handlers, "get_parallel", return_value=_parallel()),
+            patch.object(
+                handlers,
+                "get_parallel",
+                return_value=_parallel(
+                    tp_group=SimpleNamespace(device_group=None, cpu_group=cpu_group)
+                ),
+            ),
             patch.object(handlers, "get_exec", return_value=_exec_config()),
+            patch.object(
+                handlers.dist,
+                "all_gather_object",
+                side_effect=_fake_entry_agree,
+            ),
             patch.object(
                 tpu_sync_receiver, "_new_weight_synchronizer", side_effect=_make_ws
             ),
@@ -1135,6 +1424,10 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "timeout_s"):
                 handlers.install(
                     context=ctx, payload={"sync_uuid": 1, "timeout_s": -1.0}
+                )
+            with self.assertRaisesRegex(ValueError, "timeout_s"):
+                handlers.install(
+                    context=ctx, payload={"sync_uuid": 1, "timeout_s": float("nan")}
                 )
 
     def test_plugin_weight_update_returns_success_false_on_timeout(self) -> None:

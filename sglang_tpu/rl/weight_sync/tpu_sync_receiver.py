@@ -291,6 +291,10 @@ class TpuSyncReceiver:
         )
 
     @property
+    def tp_gathered_count(self) -> int:
+        return self._tp_gathered_count
+
+    @property
     def has_active_wait(self) -> bool:
         return (
             self._active_wait_thread is not None and self._active_wait_thread.is_alive()
@@ -378,15 +382,6 @@ class TpuSyncReceiver:
         timeout_s: float | None = None,
     ) -> list[tuple[str, torch.Tensor]]:
         """H2D transferred buffers, release C++ HBM holds, and return HF-named tensors."""
-        if (
-            isinstance(sync_uuid, bool)
-            or not isinstance(sync_uuid, int)
-            or sync_uuid < 1
-        ):
-            raise ValueError(f"sync_uuid must be an integer >= 1, got {sync_uuid!r}")
-        deadline_s = self._transfer_timeout_s if timeout_s is None else float(timeout_s)
-        if deadline_s <= 0:
-            raise ValueError(f"timeout_s must be positive, got {deadline_s}")
         t0 = time.perf_counter()
         local_error: BaseException | None = None
         staging: list[torch.Tensor] | None = None
@@ -395,6 +390,19 @@ class TpuSyncReceiver:
         t_wait = t0
         t_h2d = t0
         try:
+            if (
+                isinstance(sync_uuid, bool)
+                or not isinstance(sync_uuid, int)
+                or sync_uuid < 1
+            ):
+                raise ValueError(
+                    f"sync_uuid must be an integer >= 1, got {sync_uuid!r}"
+                )
+            deadline_s = (
+                self._transfer_timeout_s if timeout_s is None else float(timeout_s)
+            )
+            if not math.isfinite(deadline_s) or deadline_s <= 0:
+                raise ValueError(f"timeout_s must be positive, got {deadline_s}")
             self._wait_for_transfer_completion(sync_uuid, timeout_s=deadline_s)
             t_wait = time.perf_counter()
 
@@ -479,6 +487,7 @@ class TpuSyncReceiver:
                 dist.all_gather_into_tensor(
                     full, gather_in, group=self._tp_device_group
                 )
+                del gather_in
                 weights.append((spec.name, full))
             else:
                 weights.append((spec.name, tensor))
