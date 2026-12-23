@@ -429,3 +429,96 @@ def test_prealloc_per_step_cap_smooths_warm_bursts():
     assert [dr.req.rid for dr in admitted1] == ["s1", "s2"]
     admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
     assert [dr.req.rid for dr in admitted2] == ["s3", "s4"]
+
+
+def test_hook_specs_registers_prealloc_hbm_ratio():
+    hbm_only = hook_specs(
+        max_admit_per_step=0,
+        max_inflight_prealloc=0,
+        prealloc_warm_first=False,
+        max_cold_inflight_prealloc=0,
+        max_prealloc_per_step=0,
+        max_prealloc_hbm_ratio=0.30,
+    )
+    assert len(hbm_only) == 1
+    assert hbm_only[0][0].endswith(".move_preallocated")
+
+
+@pytest.mark.parametrize(
+    ("dst_len", "prealloc_tokens", "max_total_tokens", "ratio", "expected_admitted"),
+    [
+        # Below 30% cap (150k < 300k): admits normally.
+        (1, 150_000, 1_000_000, 0.30, 2),
+        # At/above 30% cap with dst non-empty: pauses new preallocations.
+        (2, 300_000, 1_000_000, 0.30, 0),
+        (2, 450_000, 1_000_000, 0.30, 0),
+        # Empty dst never deadlocks even if reported tokens >= cap.
+        (0, 500_000, 1_000_000, 0.30, 2),
+    ],
+)
+def test_prealloc_hbm_ratio_cap_gates_and_never_deadlocks(
+    dst_len: int,
+    prealloc_tokens: int,
+    max_total_tokens: int,
+    ratio: float,
+    expected_admitted: int,
+):
+    dst = _FakeReqList([_make_decode_req(f"in-{i}", 1000) for i in range(dst_len)])
+    q = _make_fake_prealloc_queue(
+        [
+            _make_decode_req("q1", 5000, session_id="s1"),
+            _make_decode_req("q2", 6000, session_id="s2"),
+        ]
+    )
+    q.scheduler.max_total_num_tokens = max_total_tokens
+    q.pre_allocated_token_counts = lambda: (prealloc_tokens, {})
+
+    wrapper = make_prealloc_inflight_cap(
+        16, warm_first=True, max_cold_inflight=2, max_prealloc_hbm_ratio=ratio
+    )
+    admitted, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert len(admitted) == expected_admitted
+
+
+def test_cold_rids_held_through_waiting_queue_and_evicted_pseudo_warm():
+    dst = _FakeReqList()
+    # Prime s-evicted at 180k so its next turn at 185k looks "warm" pre-match.
+    q = _make_fake_prealloc_queue(
+        [_make_decode_req("prime", 180_000, session_id="s-evicted")]
+    )
+    wrapper = make_prealloc_inflight_cap(
+        16, warm_first=True, max_cold_inflight=1, cold_token_threshold=16384
+    )
+    admitted0, _ = wrapper(_fake_move_preallocated, q, dst)
+    dst.remove_items(admitted0)
+
+    # Next turn for s-evicted misses Decode HBM (l1_prefix_len=0 -> 185k uncached),
+    # while a new cold request c-new waits behind it.
+    evicted_dr = _make_decode_req("evicted-turn2", 185_000, session_id="s-evicted")
+    evicted_dr.prefix_match = SimpleNamespace(l1_prefix_len=0)
+    cold_dr = _make_decode_req("c-new", 200_000, session_id="s-other")
+    cold_dr.prefix_match = SimpleNamespace(l1_prefix_len=0)
+    q.queue._items.extend([evicted_dr, cold_dr])
+
+    # Per-step cap = 1 ensures evicted-turn2 is observed before admitting c-new.
+    wrapper_step1 = make_prealloc_inflight_cap(
+        16,
+        warm_first=True,
+        max_cold_inflight=1,
+        max_prealloc_per_step=1,
+        cold_token_threshold=16384,
+    )
+    admitted1, _ = wrapper_step1(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted1] == ["evicted-turn2"]
+
+    # Move evicted-turn2 from transfer_queue (dst) into scheduler.waiting_queue
+    # (transfer finished, waiting for running_batch slot). Cold slot MUST stay held!
+    dst.remove_items(admitted1)
+    q.scheduler.waiting_queue.append(evicted_dr.req)
+    admitted2, _ = wrapper_step1(_fake_move_preallocated, q, dst)
+    assert admitted2 == []
+
+    # Once evicted-turn2 leaves waiting_queue (admitted to running_batch), c-new enters.
+    q.scheduler.waiting_queue.clear()
+    admitted3, _ = wrapper_step1(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted3] == ["c-new"]

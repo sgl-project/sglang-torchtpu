@@ -1037,6 +1037,13 @@ class TpuEnvs:
     # 0 (default) disables per-step prealloc pacing.
     SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP = EnvInt(0)
 
+    # Cap private HBM KV tokens reserved by in-flight transfers on Decode as a
+    # fraction of scheduler.max_total_num_tokens (e.g. 0.30 = 30% HBM) so cold
+    # or evicted-session bursts cannot wipe out Decode's warm HBM radix cache.
+    # Never blocks when transfer_queue is empty, so a single large prompt
+    # cannot deadlock. 0.0 (default) disables the HBM ratio cap.
+    SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO = EnvFloat(0.0)
+
     # Decode scheduler iterations between Gloo settle polls in
     # DecodeDramPrefixOfferer.settle_offers() while closed offers remain pending.
     # The first check runs immediately on departure; subsequent checks wait this

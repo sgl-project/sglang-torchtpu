@@ -109,6 +109,27 @@ def _extract_rid(item: Any) -> str | None:
     return getattr(req, "rid", None)
 
 
+def _preallocated_hbm_tokens(queue_obj: Any) -> int:
+    """Return private HBM KV tokens reserved by in-flight transfers."""
+    counts_fn = getattr(queue_obj, "pre_allocated_token_counts", None)
+    if callable(counts_fn):
+        full_tokens, _ = counts_fn()
+        return int(full_tokens)
+    return int(getattr(queue_obj, "num_tokens_pre_allocated", 0) or 0)
+
+
+def _actual_uncached_tokens(dr: Any) -> int | None:
+    """Return non-cached prompt tokens resolved during preallocation, if known."""
+    req = getattr(dr, "req", dr)
+    origin_ids = getattr(req, "origin_input_ids", None)
+    prefix_match = getattr(dr, "prefix_match", None)
+    if origin_ids is not None and prefix_match is not None:
+        l1_len = getattr(prefix_match, "l1_prefix_len", None)
+        if isinstance(l1_len, int):
+            return max(0, len(origin_ids) - l1_len)
+    return None
+
+
 def _is_aborted(req: Any) -> bool:
     reason = getattr(req, "finished_reason", None)
     if reason is None:
@@ -175,6 +196,7 @@ def make_prealloc_inflight_cap(
     warm_first: bool = False,
     max_cold_inflight: int = 0,
     max_prealloc_per_step: int = 0,
+    max_prealloc_hbm_ratio: float = 0.0,
     cold_token_threshold: int = _DEFAULT_COLD_TOKEN_THRESHOLD,
     max_cold_aging_skips: int = _DEFAULT_MAX_COLD_AGING_SKIPS,
 ) -> Callable[..., Any]:
@@ -189,10 +211,15 @@ def make_prealloc_inflight_cap(
             prompt growth ``<= cold_token_threshold``) and short prompts
             (``<= cold_token_threshold`` tokens) preallocate ahead of heavy
             cold starts, shortest prompt first within each tier.
-        max_cold_inflight: Max simultaneous heavy cold requests held in
-            ``transfer_queue`` (``<= 0`` disables cold-only throttling).
+        max_cold_inflight: Max simultaneous heavy cold requests held across
+            ``transfer_queue + waiting_queue`` (``<= 0`` disables cold-only
+            throttling).
         max_prealloc_per_step: Max requests preallocated within a single
             ``move_preallocated`` call (``<= 0`` disables per-step capping).
+        max_prealloc_hbm_ratio: Max fraction of ``scheduler.max_total_num_tokens``
+            that in-flight ``transfer_queue`` private KV allocations may occupy
+            before new preallocations pause (``<= 0.0`` disables the cap).
+            Never blocks when ``transfer_queue`` (``dst``) is empty.
         cold_token_threshold: Prompt token length (or uncached delta beyond
             the session's previous prompt length) above which a request is
             classified as a heavy cold request.
@@ -203,6 +230,7 @@ def make_prealloc_inflight_cap(
     max_inflight = int(limit)
     max_cold = int(max_cold_inflight)
     per_step_cap = max(0, int(max_prealloc_per_step))
+    hbm_ratio_cap = max(0.0, float(max_prealloc_hbm_ratio))
     use_ordering = bool(warm_first) or max_cold > 0
     cold_threshold = max(0, int(cold_token_threshold))
     aging_skips = max(1, int(max_cold_aging_skips))
@@ -214,7 +242,12 @@ def make_prealloc_inflight_cap(
         *args: Any,
         **kwargs: Any,
     ) -> Any:
-        if max_inflight <= 0 and per_step_cap <= 0 and not use_ordering:
+        if (
+            max_inflight <= 0
+            and per_step_cap <= 0
+            and hbm_ratio_cap <= 0.0
+            and not use_ordering
+        ):
             return original_fn(self, dst, *args, **kwargs)
 
         total_budget: int | None = None
@@ -227,6 +260,14 @@ def make_prealloc_inflight_cap(
                 if total_budget is None
                 else min(total_budget, per_step_cap)
             )
+        if hbm_ratio_cap > 0.0 and len(dst) > 0:
+            max_total_tokens = int(
+                getattr(self.scheduler, "max_total_num_tokens", 0) or 0
+            )
+            if max_total_tokens > 0:
+                cap_tokens = int(hbm_ratio_cap * max_total_tokens)
+                if _preallocated_hbm_tokens(self) >= cap_tokens:
+                    total_budget = 0
 
         orig_allocator = self.req_to_metadata_buffer_idx_allocator
         proxy_allocator = _BudgetedMetadataAllocator(orig_allocator, total_budget)
@@ -243,9 +284,15 @@ def make_prealloc_inflight_cap(
             state = _PreallocOrderState()
             self._tpu_prealloc_state = state
 
-        # Prune cold rids that have already left transfer_queue (dst).
-        live_dst_rids = {rid for item in dst if (rid := _extract_rid(item)) is not None}
-        state.cold_rids.intersection_update(live_dst_rids)
+        # Prune cold rids that have left both transfer_queue (dst) and
+        # waiting_queue so completed cold transfers queued behind running_batch
+        # still hold their cold slots until admitted to Decode.
+        live_rids = {rid for item in dst if (rid := _extract_rid(item)) is not None}
+        waiting_q = getattr(self.scheduler, "waiting_queue", ())
+        live_rids.update(
+            rid for item in waiting_q if (rid := _extract_rid(item)) is not None
+        )
+        state.cold_rids.intersection_update(live_rids)
 
         heavy_cold_rids_this_pass: set[str] = set()
         orig_update_waiters = getattr(self, "_update_handshake_waiters", None)
@@ -379,8 +426,15 @@ def make_prealloc_inflight_cap(
         for dr in preallocated_reqs:
             req = getattr(dr, "req", dr)
             rid = getattr(req, "rid", None)
-            if rid is not None and rid in heavy_cold_rids_this_pass:
-                state.cold_rids.add(rid)
+            if rid is not None:
+                actual_uncached = _actual_uncached_tokens(dr)
+                is_actual_cold = (
+                    actual_uncached > cold_threshold
+                    if actual_uncached is not None
+                    else rid in heavy_cold_rids_this_pass
+                )
+                if is_actual_cold:
+                    state.cold_rids.add(rid)
             sid = getattr(req, "session_id", None)
             if sid is not None:
                 origin_ids = getattr(req, "origin_input_ids", None)
@@ -412,6 +466,7 @@ def hook_specs(
     prealloc_warm_first: bool | None = None,
     max_cold_inflight_prealloc: int | None = None,
     max_prealloc_per_step: int | None = None,
+    max_prealloc_hbm_ratio: float | None = None,
 ) -> list[tuple[str, Any, HookType]]:
     """Return enabled AROUND pacing hook specs."""
     admit_limit = (
@@ -439,6 +494,11 @@ def hook_specs(
         if max_prealloc_per_step is None
         else int(max_prealloc_per_step)
     )
+    hbm_ratio = (
+        envs.SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO.get()
+        if max_prealloc_hbm_ratio is None
+        else float(max_prealloc_hbm_ratio)
+    )
     specs: list[tuple[str, Any, HookType]] = []
     if admit_limit > 0:
         specs.append(
@@ -448,7 +508,13 @@ def hook_specs(
                 HookType.AROUND,
             )
         )
-    if prealloc_limit > 0 or warm_first or max_cold > 0 or per_step_prealloc > 0:
+    if (
+        prealloc_limit > 0
+        or warm_first
+        or max_cold > 0
+        or per_step_prealloc > 0
+        or hbm_ratio > 0.0
+    ):
         specs.append(
             (
                 "sglang.srt.disaggregation.decode.DecodePreallocQueue.move_preallocated",
@@ -457,6 +523,7 @@ def hook_specs(
                     warm_first=warm_first,
                     max_cold_inflight=max_cold,
                     max_prealloc_per_step=per_step_prealloc,
+                    max_prealloc_hbm_ratio=hbm_ratio,
                 ),
                 HookType.AROUND,
             )
