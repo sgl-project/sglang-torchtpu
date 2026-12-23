@@ -100,8 +100,17 @@ def _lane_amax_tree(x):
     return tiles[0]
 
 
-def _pack_int8_scaled_tiles(quarters, amax):
-    """4 quarter tiles ``4 x [..., n]`` + precomputed per-lane ``amax [..., 128]`` -> ``u32 [..., n + 128]``."""
+def _pack_int8_scaled_tiles(quarters, amax, *, hw_pack: bool = False):
+    """4 quarter tiles ``4 x [..., n]`` + precomputed per-lane ``amax [..., 128]`` -> ``u32 [..., n + 128]``.
+
+    Args:
+        quarters: Four equal-shape float32/bfloat16 arrays ``[..., n]`` (``n`` a multiple
+            of ``LANE`` = 128) holding the four column quarters to pack into signed int8 bytes.
+        amax: Precomputed per-lane absmax ``[..., 128]`` in float32 across the four quarters.
+        hw_pack: When True, emit native ``pltpu.pack_elementwise(..., packed_dtype=jnp.int8)``
+            (1 hardware pack instruction per 4 bytes in little-endian byte order, bit-identical
+            to the mask/shift/OR fallback for values in ``[-127, 127]``).
+    """
     n = quarters[0].shape[-1]
     sc = amax * jnp.float32(1.0 / 127.0)
     sc = jnp.where(amax == 0, jnp.zeros_like(sc), sc)
@@ -112,13 +121,23 @@ def _pack_int8_scaled_tiles(quarters, amax):
     )
     cols = []
     for c0 in range(0, n, LANE):
-        w = None
-        for b, xb in enumerate(quarters):
-            xt = xb[..., c0 : c0 + LANE]
-            xt32 = xt if xt.dtype == jnp.float32 else xt.astype(jnp.float32)
-            qb = jnp.clip(jnp.rint(xt32 * inv), -127.0, 127.0).astype(jnp.int32)
-            ub = jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF)
-            w = ub if b == 0 else (w | (ub << (8 * b)))
+        if hw_pack:
+            qs = []
+            for xb in quarters:
+                xt = xb[..., c0 : c0 + LANE]
+                xt32 = xt if xt.dtype == jnp.float32 else xt.astype(jnp.float32)
+                qs.append(
+                    jnp.clip(jnp.rint(xt32 * inv), -127.0, 127.0).astype(jnp.int32)
+                )
+            w = pltpu.pack_elementwise(tuple(qs), packed_dtype=jnp.int8)
+        else:
+            w = None
+            for b, xb in enumerate(quarters):
+                xt = xb[..., c0 : c0 + LANE]
+                xt32 = xt if xt.dtype == jnp.float32 else xt.astype(jnp.float32)
+                qb = jnp.clip(jnp.rint(xt32 * inv), -127.0, 127.0).astype(jnp.int32)
+                ub = jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF)
+                w = ub if b == 0 else (w | (ub << (8 * b)))
         cols.append(w)
     cols.append(jax.lax.bitcast_convert_type(sc, jnp.uint32))
     return jnp.concatenate(cols, axis=-1)
@@ -154,7 +173,7 @@ def _pack_y_tiles(tiles, amax, c: MKConfig):
     """Pack pre-tiled W2 output ``4 x [..., He // 4]`` (when He == 4096) without concat/reslice."""
     if len(tiles) == 4:
         if c.y_quant:
-            return _pack_int8_scaled_tiles(tiles, amax)
+            return _pack_int8_scaled_tiles(tiles, amax, hw_pack=True)
         w0 = _pack_bf16_pair(tiles[0], tiles[2])
         w1 = _pack_bf16_pair(tiles[1], tiles[3])
         return jnp.concatenate([w0, w1], axis=-1)
