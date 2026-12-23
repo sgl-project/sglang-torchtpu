@@ -19,7 +19,10 @@ from sglang_tpu.rl.weight_sync.tpu_delta_receiver import (
     DEFAULT_H2D_CHUNK_BYTES,
     TpuDeltaReceiver,
 )
-from sglang_tpu.rl.weight_sync.tpu_sync_receiver import DEFAULT_TRANSFER_TIMEOUT_S
+from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
+    DEFAULT_TRANSFER_TIMEOUT_S,
+    agree_across_tp,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +84,8 @@ def init_receiver(
     if prev is not None:
         prev.shutdown()
 
+    tp_device_group = parallel.tp_group.device_group if context.tp_size > 1 else None
+    tp_cpu_group = parallel.tp_group.cpu_group if context.tp_size > 1 else None
     context.state[_DELTA_RECEIVER_KEY] = TpuDeltaReceiver(
         model=runner.model,
         controller_address=payload["controller_address"],
@@ -95,6 +100,9 @@ def init_receiver(
         bind_ip=payload.get("bind_ip")
         or os.environ.get("POD_IP")
         or get_local_ip_auto(),
+        tp_device_group=tp_device_group,
+        tp_cpu_group=tp_cpu_group,
+        tp_shard_non_expert=bool(payload.get("tp_shard_non_expert", False)),
         transfer_timeout_s=payload.get(
             "transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S
         ),
@@ -136,11 +144,36 @@ def begin_receive(
 def install(
     *, context: PluginWeightUpdateContext, payload: dict[str, Any]
 ) -> list[tuple[str, Any]]:
-    receiver: TpuDeltaReceiver | None = context.state.get(_DELTA_RECEIVER_KEY)
-    if receiver is None:
-        raise RuntimeError(
-            "tpu_delta.install requires tpu_delta.init_receiver to run first"
+    receiver: TpuDeltaReceiver | None = None
+    local_exc: Exception | None = None
+    try:
+        receiver = context.state.get(_DELTA_RECEIVER_KEY)
+        if receiver is None:
+            raise RuntimeError(
+                "tpu_delta.install requires tpu_delta.init_receiver to run first"
+            )
+    except Exception as exc:
+        local_exc = exc
+    if context.tp_size > 1:
+        # Sync before receiver.install() enters tp_cpu_group collectives so a missing
+        # receiver or mismatched TP-sharding mode fails all ranks cleanly instead of hanging.
+        counts = agree_across_tp(
+            get_parallel().tp_group.cpu_group,
+            tp_size=context.tp_size,
+            tp_rank=context.tp_rank,
+            local_error=local_exc,
+            action="tpu_delta.install",
+            state=-1 if receiver is None else receiver.tp_gathered_count,
         )
+        if len(set(counts)) != 1:
+            raise RuntimeError(
+                "Skipping tpu_delta.install because TP ranks disagree on "
+                f"tp_gathered_count: {counts}"
+            )
+    elif local_exc is not None:
+        raise local_exc
+
+    assert receiver is not None
     runner = _target_runner(context)
 
     def _load_chunk(chunk: list[tuple[str, Any]]) -> None:

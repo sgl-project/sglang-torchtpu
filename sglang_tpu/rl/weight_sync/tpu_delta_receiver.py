@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from sglang_tpu.rl.weight_sync.gap_byteplane import (
     _MAX_META_BYTES,
@@ -51,6 +52,7 @@ from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
     ReceiveSpec,
     _accepts_grouped_expert_keys,
+    agree_across_tp,
     build_receive_spec,
     unroll_grouped_expert,
 )
@@ -63,7 +65,8 @@ _LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
 
 
 def _tensor_nbytes(spec: ReceiveSpec) -> int:
-    return int(torch.Size(spec.local_shape).numel()) * spec.dtype.itemsize
+    shape = spec.global_shape if spec.gather_on_tp else spec.local_shape
+    return int(torch.Size(shape).numel()) * spec.dtype.itemsize
 
 
 def _split_h2d_chunks(
@@ -201,9 +204,16 @@ class TpuDeltaReceiver:
         ep_size: int,
         ep_rank: int,
         bind_ip: str,
+        tp_device_group: Any = None,
+        tp_cpu_group: Any = None,
+        tp_shard_non_expert: bool = False,
         transfer_timeout_s: float = DEFAULT_TRANSFER_TIMEOUT_S,
         register_with_controller: bool = True,
     ) -> None:
+        if not isinstance(tp_shard_non_expert, bool):
+            raise ValueError(
+                f"tp_shard_non_expert must be a bool, got {tp_shard_non_expert!r}"
+            )
         if (
             isinstance(transfer_timeout_s, bool)
             or not isinstance(transfer_timeout_s, (int, float))
@@ -221,6 +231,9 @@ class TpuDeltaReceiver:
         self._tp_rank = tp_rank
         self._ep_size = ep_size
         self._ep_rank = ep_rank
+        self._tp_device_group = tp_device_group
+        self._tp_cpu_group = tp_cpu_group
+        self._tp_shard_non_expert = bool(tp_shard_non_expert and tp_size > 1)
         self._transfer_timeout_s = float(transfer_timeout_s)
 
         names = sorted(weight_shapes)
@@ -232,10 +245,19 @@ class TpuDeltaReceiver:
                 weight_dtypes[name],
                 ep_size=ep_size,
                 ep_rank=ep_rank,
+                tp_size=tp_size if self._tp_shard_non_expert else 1,
+                tp_rank=tp_rank if self._tp_shard_non_expert else 0,
                 unroll_grouped_experts=unroll_grouped_experts,
             )
             for name in names
         }
+        self._tp_gathered_count = sum(s.gather_on_tp for s in self._specs.values())
+        if self._tp_gathered_count and (
+            self._tp_device_group is None or self._tp_cpu_group is None
+        ):
+            raise ValueError(
+                "TP-sharded tpu-delta receive requires both tp_device_group and tp_cpu_group"
+            )
         max_shard_bytes = max(
             (
                 torch.Size(s.local_shape).numel() * s.dtype.itemsize
@@ -250,7 +272,7 @@ class TpuDeltaReceiver:
             + RELAY_HOPS_STRUCT.size
         )
         use_pinned = self._device.type != "cpu"
-        # Each rank mirrors its local HF/EP shard in host DRAM (tp_size * non_expert + ep_replicas * expert).
+        # Each rank mirrors its local HF/EP/TP shard in host DRAM.
         self._mirror: dict[str, torch.Tensor] = {
             name: torch.zeros(
                 spec.local_shape, dtype=spec.dtype, device="cpu", pin_memory=use_pinned
@@ -308,6 +330,7 @@ class TpuDeltaReceiver:
                         "tp_size": tp_size,
                         "ep_rank": ep_rank,
                         "ep_size": ep_size,
+                        "tp_shard_non_expert": self._tp_shard_non_expert,
                         "supports_relay": True,
                         "data_addr": self._data_addr,
                     },
@@ -323,16 +346,21 @@ class TpuDeltaReceiver:
         ) / (1024.0 * 1024.0)
         logger.info(
             "tpu-delta receiver %s/%d (ep=%d/%d) listening at %s "
-            "(%d tensors, %.1f MiB %s CPU mirror)",
+            "(%d tensors, tp_sharded=%d, %.1f MiB %s CPU mirror)",
             job_name,
             tp_rank,
             ep_rank,
             ep_size,
             self._data_addr,
             len(self._specs),
+            self._tp_gathered_count,
             total_mb,
             "pinned" if use_pinned else "pageable",
         )
+
+    @property
+    def tp_gathered_count(self) -> int:
+        return self._tp_gathered_count
 
     @property
     def data_addr(self) -> str:
@@ -844,6 +872,46 @@ class TpuDeltaReceiver:
         self._sync_device()
         return weights
 
+    def _gather_chunk(self, names: list[str]) -> list[tuple[str, torch.Tensor]]:
+        """H2D local TP shards for `names`, verify allocation across TP, and ICI all-gather."""
+        gathered_outputs: dict[str, torch.Tensor] = {}
+        gathered_inputs: dict[str, torch.Tensor] = {}
+        alloc_error: BaseException | None = None
+        try:
+            for name in names:
+                spec = self._specs[name]
+                gathered_outputs[name] = torch.empty(
+                    spec.global_shape, dtype=spec.dtype, device=self._device
+                )
+                src = self._mirror[name].to(self._device, non_blocking=True)
+                gathered_inputs[name] = src if src.is_contiguous() else src.contiguous()
+            self._sync_device()
+        except BaseException as exc:  # noqa: BLE001 — synced across TP before all-gather
+            gathered_outputs.clear()
+            gathered_inputs.clear()
+            alloc_error = exc
+        try:
+            agree_across_tp(
+                self._tp_cpu_group,
+                tp_size=self._tp_size,
+                tp_rank=self._tp_rank,
+                local_error=alloc_error,
+                action="tpu_delta.all_gather",
+            )
+        except BaseException:
+            gathered_outputs.clear()
+            gathered_inputs.clear()
+            raise
+        weights: list[tuple[str, torch.Tensor]] = []
+        for name in names:
+            full = gathered_outputs.pop(name)
+            gather_in = gathered_inputs.pop(name)
+            dist.all_gather_into_tensor(full, gather_in, group=self._tp_device_group)
+            del gather_in
+            weights.append((self._specs[name].name, full))
+        self._sync_device()
+        return weights
+
     @torch.no_grad()
     def install(
         self,
@@ -877,99 +945,167 @@ class TpuDeltaReceiver:
         deadline = time.monotonic() + deadline_s
         t0 = time.perf_counter()
 
-        with self._cond:
-            active = self._active_sync
-            if active is None or active.target_version != target_version:
-                raise RuntimeError(
-                    f"tpu_delta.install target_version={target_version} has no matching active begin_receive"
-                )
-            while True:
-                if self._shutdown:
-                    self._active_sync = None
-                    self._committed_version = None
+        stream_id = ""
+        dirty_names: list[str] = []
+        wire_bytes = 0
+        decode_s = 0.0
+        verify_s = 0.0
+        entered_h2d = False
+        local_error: BaseException | None = None
+        try:
+            with self._cond:
+                active = self._active_sync
+                if active is None or active.target_version != target_version:
                     raise RuntimeError(
-                        f"tpu-delta receiver {self._job_name}/{self._tp_rank} shut down during install"
+                        f"tpu_delta.install target_version={target_version} has no matching active begin_receive"
                     )
-                if active.error is not None:
-                    self._active_sync = None
-                    if active.mirror_mutated:
-                        self._committed_version = None
-                    raise RuntimeError(
-                        f"tpu-delta receiver {self._job_name}/{self._tp_rank} failed receiving "
-                        f"version {target_version}: {active.error}"
-                    ) from active.error
-                if active.done_senders.keys() == active.expected_senders:
-                    expected_total = sum(active.done_senders.values())
-                    if (
-                        active.shards_received == expected_total
-                        and active.relay_pending == 0
-                    ):
-                        break
-                    if active.shards_received > expected_total:
+                while True:
+                    if self._shutdown:
                         self._active_sync = None
                         self._committed_version = None
                         raise RuntimeError(
-                            f"tpu-delta receiver {self._job_name}/{self._tp_rank} received "
-                            f"{active.shards_received} shards, expected {expected_total}"
+                            f"tpu-delta receiver {self._job_name}/{self._tp_rank} shut down during install"
                         )
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    self._active_sync = None
-                    if active.mirror_mutated:
+                    if active.error is not None:
+                        self._active_sync = None
+                        if active.mirror_mutated:
+                            self._committed_version = None
+                        raise RuntimeError(
+                            f"tpu-delta receiver {self._job_name}/{self._tp_rank} failed receiving "
+                            f"version {target_version}: {active.error}"
+                        ) from active.error
+                    if active.done_senders.keys() == active.expected_senders:
+                        expected_total = sum(active.done_senders.values())
+                        if (
+                            active.shards_received == expected_total
+                            and active.relay_pending == 0
+                        ):
+                            break
+                        if active.shards_received > expected_total:
+                            self._active_sync = None
+                            self._committed_version = None
+                            raise RuntimeError(
+                                f"tpu-delta receiver {self._job_name}/{self._tp_rank} received "
+                                f"{active.shards_received} shards, expected {expected_total}"
+                            )
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._active_sync = None
+                        if active.mirror_mutated:
+                            self._committed_version = None
+                        raise TimeoutError(
+                            f"tpu-delta receiver {self._job_name}/{self._tp_rank} timed out after "
+                            f"{deadline_s:.1f}s waiting for version {target_version} "
+                            f"(done={len(active.done_senders)}/{len(active.expected_senders)}, "
+                            f"shards={active.shards_received})"
+                        )
+                    self._cond.wait(timeout=remaining)
+
+                if active.is_full:
+                    incomplete = [
+                        name
+                        for name, cov in active.coverage.items()
+                        if not cov.is_complete()
+                    ]
+                    if incomplete:
+                        self._active_sync = None
                         self._committed_version = None
-                    raise TimeoutError(
-                        f"tpu-delta receiver {self._job_name}/{self._tp_rank} timed out after "
-                        f"{deadline_s:.1f}s waiting for version {target_version} "
-                        f"(done={len(active.done_senders)}/{len(active.expected_senders)}, "
-                        f"shards={active.shards_received})"
-                    )
-                self._cond.wait(timeout=remaining)
+                        raise ValueError(
+                            f"Full sync incomplete on {self._job_name}/{self._tp_rank}: "
+                            f"{len(incomplete)} tensors missing/misaligned (e.g. {incomplete[:5]})"
+                        )
 
-            if active.is_full:
-                incomplete = [
-                    name
-                    for name, cov in active.coverage.items()
-                    if not cov.is_complete()
-                ]
-                if incomplete:
-                    self._active_sync = None
-                    self._committed_version = None
-                    raise ValueError(
-                        f"Full sync incomplete on {self._job_name}/{self._tp_rank}: "
-                        f"{len(incomplete)} tensors missing/misaligned (e.g. {incomplete[:5]})"
-                    )
-
-            # Clear _committed_version before H2D so a partial/failed H2D forces a full re-anchor.
-            stream_id = active.stream_id
-            dirty_names = sorted(active.dirty_names)
-            wire_bytes = active.wire_bytes
-            decode_s = active.decode_s
-            verify_s = active.verify_s
-            self._committed_version = None
-            self._active_sync = None
-            self._in_h2d = True
+                # Clear _committed_version before H2D so a partial/failed H2D forces a full re-anchor.
+                stream_id = active.stream_id
+                dirty_names = sorted(active.dirty_names)
+                wire_bytes = active.wire_bytes
+                decode_s = active.decode_s
+                verify_s = active.verify_s
+                self._committed_version = None
+                self._active_sync = None
+                self._in_h2d = True
+                entered_h2d = True
+        except BaseException as exc:  # noqa: BLE001 — synced across TP when gather_on_tp is active
+            local_error = exc
 
         t_wait = time.perf_counter()
-        chunks = (
-            [dirty_names]
-            if load_chunk is None or not dirty_names
-            else _split_h2d_chunks(dirty_names, self._specs, h2d_chunk_bytes)
-        )
         final_weights: list[tuple[str, torch.Tensor]] = []
+        chunk_count = 0
         try:
-            for chunk_names in chunks[:-1]:
-                assert load_chunk is not None
-                chunk_weights = self._h2d_chunk(chunk_names)
-                load_chunk(chunk_weights)
-                # Drain deferred H2D/load ops so this chunk's HBM is freed before the next chunk allocates.
-                self._sync_device()
-                del chunk_weights
-            if chunks:
-                final_weights = self._h2d_chunk(chunks[-1])
+            if self._tp_gathered_count:
+                # Agree on the union of dirty gather_on_tp names so an asymmetric delta (dirty on
+                # only a subset of TP ranks) still enters every ICI all_gather_into_tensor together.
+                local_gather_dirty = [
+                    n for n in dirty_names if self._specs[n].gather_on_tp
+                ]
+                try:
+                    per_rank_gather = agree_across_tp(
+                        self._tp_cpu_group,
+                        tp_size=self._tp_size,
+                        tp_rank=self._tp_rank,
+                        local_error=local_error,
+                        action="tpu_delta.install",
+                        state=local_gather_dirty,
+                    )
+                except BaseException:
+                    # Keep every TP rank's committed_version in lockstep (None -> force full re-anchor).
+                    with self._cond:
+                        self._committed_version = None
+                    raise
+                agreed_gather_names = sorted(
+                    {n for names in per_rank_gather for n in names}
+                )
+                local_dirty_names = [
+                    n for n in dirty_names if not self._specs[n].gather_on_tp
+                ]
+            else:
+                if local_error is not None:
+                    raise local_error
+                agreed_gather_names = []
+                local_dirty_names = dirty_names
+
+            if load_chunk is None:
+                gather_chunks = [agreed_gather_names] if agreed_gather_names else []
+                local_chunks = [local_dirty_names] if local_dirty_names else []
+                chunk_count = 1 if (gather_chunks or local_chunks) else 0
+                if gather_chunks:
+                    final_weights.extend(self._gather_chunk(gather_chunks[0]))
+                if local_chunks:
+                    final_weights.extend(self._h2d_chunk(local_chunks[0]))
+            else:
+                # Run gather chunks first in lockstep across TP, then rank-local chunks independently.
+                gather_chunks = _split_h2d_chunks(
+                    agreed_gather_names, self._specs, h2d_chunk_bytes
+                )
+                local_chunks = _split_h2d_chunks(
+                    local_dirty_names, self._specs, h2d_chunk_bytes
+                )
+                all_chunks = [(True, c) for c in gather_chunks] + [
+                    (False, c) for c in local_chunks
+                ]
+                chunk_count = len(all_chunks)
+                for is_gather, chunk_names in all_chunks[:-1]:
+                    chunk_weights = (
+                        self._gather_chunk(chunk_names)
+                        if is_gather
+                        else self._h2d_chunk(chunk_names)
+                    )
+                    load_chunk(chunk_weights)
+                    # Drain deferred H2D/load ops so this chunk's HBM is freed before the next chunk allocates.
+                    self._sync_device()
+                    del chunk_weights
+                if all_chunks:
+                    is_gather, last_names = all_chunks[-1]
+                    final_weights = (
+                        self._gather_chunk(last_names)
+                        if is_gather
+                        else self._h2d_chunk(last_names)
+                    )
         finally:
-            with self._cond:
-                self._in_h2d = False
-                self._cond.notify_all()
+            if entered_h2d:
+                with self._cond:
+                    self._in_h2d = False
+                    self._cond.notify_all()
         t_h2d = time.perf_counter()
 
         with self._cond:
@@ -990,7 +1126,7 @@ class TpuDeltaReceiver:
                 t_h2d - t_wait,
                 len(dirty_names),
                 len(self._specs),
-                len(chunks),
+                chunk_count,
                 wire_bytes / 1e6,
                 decode_s,
                 verify_s,
