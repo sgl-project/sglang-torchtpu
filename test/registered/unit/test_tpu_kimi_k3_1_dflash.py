@@ -66,6 +66,7 @@ class TestKimiK31Dflash(unittest.TestCase):
             self.assertEqual(env[name], value, name)
         self.assertEqual(env["SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER"], "1")
         self.assertEqual(env["SGLANG_RAGGED_VERIFY_MODE"], "static")
+        self.assertEqual(env["SGLANG_TPU_DFLASH_DRAFT_KV_RING"], "1")
 
 
 if __name__ == "__main__":

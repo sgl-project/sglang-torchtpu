@@ -34,6 +34,7 @@ from sglang_tpu.hooks.draft_kv_pool import (
     derive_unified_draft_pool_sizes,
     draft_cell_size_per_token,
     draft_mha_pool_class,
+    price_tpu_draft_kv_ring,
     price_unified_hicache_draft_bytes,
 )
 from sglang_tpu.hooks.dsa_kv_pool import size_tpu_dsa_kv_pool
@@ -502,6 +503,11 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.speculative.dflash_utils.dflash_draft_cell_size_per_token",
         draft_cell_size_per_token,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._dflash_draft_kv_ring_bytes",
+        price_tpu_draft_kv_ring,
         HookType.AROUND,
     ),
     (

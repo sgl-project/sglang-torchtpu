@@ -11,8 +11,11 @@ The verify block per request (proposals + the anchor) follows the GPU cookbook:
 
 Memory per rank at TP32:
 - KV: the 5-layer MLA draft is served as MHA (3 heads, K and V padded to 256
-  lanes, bf16), 15,360 B per target token on top of the target's 21,504, so the
-  pool holds about 0.58x the native server's tokens (~310K of ~532K).
+  lanes, bf16), 15,360 B per position. Its layers attend the last 1024
+  positions, so each request row keeps a ring of 1280 positions
+  (SGLANG_TPU_DFLASH_DRAFT_KV_RING), charged to the KV budget: 0.31 GiB at 16
+  agents and 1.19 GiB at 64, leaving ~516K and ~473K target tokens of the
+  native server's ~532K (a draft slot per target token leaves ~310K).
 - KDA: the state pool keeps one fp32 state per verify row of every request slot,
   (N + 1) x block rows of 13.85 MiB (69 KDA layers): 85 rows (1.15 GiB) at 16
   agents, 325 (4.4 GiB) at 64. Auto sizing reserves them while N is at most a
@@ -63,6 +66,8 @@ def with_dflash(config, concurrency: int, *, draft=DRAFT, block=None) -> dict:
             "SGLANG_SPEC_TP_SYNC": "rng",
             # Shards the draft's context projection over TP (gathered output).
             "SGLANG_DFLASH_COLUMN_PARALLEL_FC": "1",
+            # The draft KV in a per-request ring (every draft layer slides).
+            "SGLANG_TPU_DFLASH_DRAFT_KV_RING": "1",
         }
     )
     return config
