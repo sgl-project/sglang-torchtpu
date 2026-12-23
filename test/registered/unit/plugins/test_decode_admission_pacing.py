@@ -813,8 +813,12 @@ def test_three_tier_classification_and_independent_tier_caps(monkeypatch):
 @pytest.mark.parametrize(
     ("prealloc_tokens", "full_usage", "expected_rids"),
     [
-        # Below 0.40 cold soft ratio & below 0.85 usage: all 3 tiers admit.
-        (350_000, 0.70, ["t0-short", "t1-warm", "t2-cold"]),
+        # Below 0.40 cold soft ratio & below 0.85 usage with projected headroom:
+        # all 3 tiers admit.
+        (300_000, 0.60, ["t0-short", "t1-warm", "t2-cold"]),
+        # Below 0.40 soft ratio, but projected step sum (350k+4k+102k+150k=606k
+        # > 600k hard cap, and 700k+256k=956k > 900k ceiling) defers t2-cold.
+        (350_000, 0.70, ["t0-short", "t1-warm"]),
         # Between 0.40 cold soft and 0.50 DRAM-warm soft: Tier 2 paused, Tier 0/1 admit.
         (420_000, 0.70, ["t0-short", "t1-warm"]),
         # Between 0.50 DRAM-warm soft and 0.60 hard cap: Tier 1/2 paused, Tier 0 admits.
@@ -1314,3 +1318,411 @@ def test_hook_specs_registers_tier0_bypass_slots():
     )
     assert len(specs) == 1
     assert specs[0][0].endswith(".move_preallocated")
+
+
+@pytest.mark.parametrize(
+    (
+        "dst_len",
+        "prealloc_tokens",
+        "full_usage",
+        "queue_spec",
+        "expected_rids",
+    ),
+    [
+        # D2 L42084 scenario: fu=0.86, pu=0.79 on 5.5M HBM (ceilings: fu<=4.95M,
+        # pu<=4.40M). Two 285k Tier-0 hits are blocked so fu/pu never blow past
+        # 0.90/0.80, while a 6k short Tier-0 turn still sails through.
+        (
+            18,
+            4_345_000,
+            0.86,
+            [
+                ("t0-big-1", 285_000, "hbm"),
+                ("t0-big-2", 285_000, "hbm"),
+                ("t0-short", 6_000, "short"),
+            ],
+            ["t0-short"],
+        ),
+        # D2 L41733 / L42188 scenario: fu=0.88 (4.84M, headroom=110k), pu=0.64.
+        # First 95k Tier-0 fits (4.935M<=4.95M); second 95k deferred (5.03M>4.95M),
+        # while a 6k short turn fits into slot 0 ahead of the 95k hit.
+        (
+            11,
+            3_520_000,
+            0.88,
+            [
+                ("t0-95k-1", 95_000, "hbm"),
+                ("t0-95k-2", 95_000, "hbm"),
+                ("t0-short", 6_000, "short"),
+            ],
+            ["t0-short", "t0-95k-1"],
+        ),
+        # Lane-C multi-request projection: pu=0.59 (3.245M), hard=0.72 (3.96M).
+        # Two 450k Lane-C Tier-1 turns under per_step_cap=2 -> 1st fits (3.695M),
+        # 2nd deferred (4.145M > 3.96M) so pu never jumps past hard_ratio.
+        (
+            10,
+            3_245_000,
+            0.65,
+            [("t1-big-1", 450_000, "dram"), ("t1-big-2", 450_000, "dram")],
+            ["t1-big-1"],
+        ),
+        # Hard Tier-0 prealloc ceiling: at pu=0.80 (4.40M), Tier-0 bypass pauses
+        # until transfers drain below 0.80.
+        (
+            18,
+            4_400_000,
+            0.82,
+            [("t0-short", 6_000, "short")],
+            [],
+        ),
+        # Empty dst never deadlocks even if reported fu/pu exceed ceilings.
+        (
+            0,
+            4_600_000,
+            0.92,
+            [("t0-big-1", 285_000, "hbm")],
+            ["t0-big-1"],
+        ),
+    ],
+)
+def test_projected_hbm_blocks_large_tier0_and_multi_req_overshoot(
+    monkeypatch,
+    dst_len: int,
+    prealloc_tokens: int,
+    full_usage: float,
+    queue_spec: list[tuple[str, int, str]],
+    expected_rids: list[str],
+):
+    import sglang_tpu.hooks.decode_admission_pacing as mod
+
+    hbm_rids = {rid for rid, _, kind in queue_spec if kind == "hbm"}
+    monkeypatch.setattr(
+        mod,
+        "_probe_hbm_prefix_len",
+        lambda _tc, req: len(req.origin_input_ids) - 1024 if req.rid in hbm_rids else 0,
+    )
+    monkeypatch.setattr(
+        mod,
+        "_resolve_offload_cache",
+        lambda _tc: "fake-offload",
+    )
+    monkeypatch.setattr(
+        mod,
+        "_probe_host_prefix_len",
+        lambda _oc, req: (
+            len(req.origin_input_ids) - 1024 if req.rid not in hbm_rids else 0
+        ),
+    )
+
+    dst = _FakeReqList([_make_decode_req(f"in-{i}", 100_000) for i in range(dst_len)])
+    q = _make_fake_prealloc_queue(
+        [
+            _make_decode_req(rid, length, session_id=f"s-{rid}")
+            for rid, length, _ in queue_spec
+        ]
+    )
+    q.scheduler.max_total_num_tokens = 5_500_000
+    q.scheduler.pool_stats_observer = SimpleNamespace(
+        get_pool_stats=lambda: SimpleNamespace(full_token_usage=full_usage)
+    )
+    q.pre_allocated_token_counts = lambda: (prealloc_tokens, {})
+
+    wrapper = make_prealloc_inflight_cap(
+        24,
+        warm_first=True,
+        max_cold_inflight=3,
+        max_dram_warm_inflight=8,
+        max_prealloc_per_step=2,
+        max_prealloc_hbm_ratio=0.60,
+        max_full_usage=0.85,
+        tier0_bypass_slots=8,
+        cold_token_threshold=16384,
+    )
+    admitted, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted] == expected_rids
+
+
+def test_stale_tier0_probe_reverified_under_hbm_pressure(monkeypatch):
+    """A large prompt cached as Tier-0 within _PROBE_RECHECK_INTERVAL must be
+    re-probed under HBM pressure (fu >= max_full_usage) so an evicted prefix
+    cannot sneak through Tier-0 bypass."""
+    import sglang_tpu.hooks.decode_admission_pacing as mod
+
+    hbm_hit = {"big-t0": True}
+    probe_calls: list[str] = []
+
+    def _probe_hbm(_tc, req):
+        probe_calls.append(req.rid)
+        return len(req.origin_input_ids) - 512 if hbm_hit.get(req.rid) else 0
+
+    monkeypatch.setattr(mod, "_probe_hbm_prefix_len", _probe_hbm)
+
+    dst = _FakeReqList([_make_decode_req("in-0", 100_000)])
+    q = _make_fake_prealloc_queue(
+        [
+            _make_decode_req("t0-short-1", 4_000, session_id="a"),
+            _make_decode_req("big-t0", 150_000, session_id="b"),
+        ]
+    )
+    q.scheduler.max_total_num_tokens = 5_500_000
+    usage = {"fu": 0.50}
+    q.scheduler.pool_stats_observer = SimpleNamespace(
+        get_pool_stats=lambda: SimpleNamespace(full_token_usage=usage["fu"])
+    )
+    q.pre_allocated_token_counts = lambda: (500_000, {})
+
+    wrapper = make_prealloc_inflight_cap(
+        24,
+        warm_first=True,
+        max_cold_inflight=3,
+        max_dram_warm_inflight=8,
+        max_prealloc_per_step=1,
+        max_prealloc_hbm_ratio=0.60,
+        max_full_usage=0.85,
+        tier0_bypass_slots=8,
+        cold_token_threshold=16384,
+    )
+    # Step 1 (healthy HBM): t0-short-1 enters (per_step=1), big-t0 is probed and
+    # cached as Tier 0 at probe_step=1.
+    admitted1, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted1] == ["t0-short-1"]
+    assert q._tpu_prealloc_state.probe_cache["big-t0"] == (0, 1)
+    probe_calls.clear()
+
+    # Step 2 (only 1 step later, well inside _PROBE_RECHECK_INTERVAL=8):
+    # big-t0 gets evicted from HBM and fu rises to 0.86 (>= 0.85).
+    hbm_hit["big-t0"] = False
+    usage["fu"] = 0.86
+    admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert probe_calls == ["big-t0"]
+    assert q._tpu_prealloc_state.probe_cache["big-t0"][0] == 3
+    assert admitted2 == []
+
+
+@pytest.mark.parametrize(
+    (
+        "scenario",
+        "age",
+        "dram_busy",
+        "full_usage",
+        "prealloc_tokens",
+        "tier0_flood",
+        "expected_rids",
+    ),
+    [
+        # Stage 1: aged 601k Tier-1 promotes ahead of younger shorter Tier-1 turns.
+        (
+            "tier1_aging_beats_shorter",
+            24,
+            0,
+            0.50,
+            500_000,
+            False,
+            ["t1-601k", "t1-short"],
+        ),
+        # Stage 2: past 2*aging_skips, 601k Tier-1 gets +1 emergency DRAM-warm slot
+        # even when max_dram_warm=1 is currently occupied.
+        ("tier1_emergency_plus_one", 48, 1, 0.50, 500_000, False, ["t1-601k"]),
+        # Stage 3: continuous Tier-0 flood with per_step_cap=2 shares slot 1 with
+        # aged 601k Tier-1 while keeping Tier-0 at slot 0.
+        ("tier0_flood_slot_sharing", 24, 0, 0.50, 500_000, True, ["t0-a", "t1-601k"]),
+        # Stage 4: high-age (>= max(64, 3*24)=72) overrides soft fu>=0.85 and
+        # pu>=0.60 caps as long as projected fu<=0.90 and pu<=0.80.
+        ("starvation_override_soft_caps", 72, 1, 0.78, 3_500_000, False, ["t1-601k"]),
+        # Stage 4 safety: starvation override STILL obeys projected 0.90 fu ceiling.
+        ("starvation_override_respects_90pct_fu", 72, 1, 0.85, 3_500_000, False, []),
+    ],
+)
+def test_tier1_aging_emergency_slot_sharing_and_soft_cap_override(
+    monkeypatch,
+    scenario: str,
+    age: int,
+    dram_busy: int,
+    full_usage: float,
+    prealloc_tokens: int,
+    tier0_flood: bool,
+    expected_rids: list[str],
+):
+    """Covers the D1 601k Tier-1 (a752b9f9) 600s starvation failure mode across
+    all four deterministic anti-starvation safeguards."""
+    import sglang_tpu.hooks.decode_admission_pacing as mod
+
+    monkeypatch.setattr(mod, "_probe_hbm_prefix_len", lambda _tc, _req: 0)
+    monkeypatch.setattr(mod, "_resolve_offload_cache", lambda _tc: "fake-offload")
+    monkeypatch.setattr(
+        mod,
+        "_probe_host_prefix_len",
+        lambda _oc, req: len(req.origin_input_ids) - 512,
+    )
+
+    dst = _FakeReqList([_make_decode_req("in-base", 100_000)])
+    q = _make_fake_prealloc_queue([])
+    q.scheduler.max_total_num_tokens = 5_500_000
+    q.scheduler.pool_stats_observer = SimpleNamespace(
+        get_pool_stats=lambda: SimpleNamespace(full_token_usage=full_usage)
+    )
+    q.pre_allocated_token_counts = lambda: (prealloc_tokens, {})
+
+    wrapper = make_prealloc_inflight_cap(
+        24,
+        warm_first=True,
+        max_cold_inflight=3,
+        max_dram_warm_inflight=1,
+        max_prealloc_per_step=2,
+        max_prealloc_hbm_ratio=0.60,
+        max_full_usage=0.85,
+        tier0_bypass_slots=8,
+        cold_token_threshold=16384,
+        max_cold_aging_skips=24,
+    )
+    # Seed state with t1-601k already waiting at dispatch_count=0.
+    state = mod._PreallocOrderState()
+    q._tpu_prealloc_state = state
+    state.arrival_seq["t1-601k"] = 0
+    state.first_seen_dispatch["t1-601k"] = 0
+    state.next_arrival = 1
+    state.dispatch_count = age
+    for i in range(dram_busy):
+        rid = f"busy-t1-{i}"
+        dst._items.append(_make_decode_req(rid, 100_000))
+        state.dram_warm_rids.add(rid)
+
+    items = [_make_decode_req("t1-601k", 601_216, session_id="s-601k")]
+    if scenario == "tier1_aging_beats_shorter":
+        items.append(_make_decode_req("t1-short", 30_000, session_id="s-short"))
+        state.dram_warm_rids.clear()
+        # Allow 2 DRAM-warm slots so both t1-601k and t1-short admit in order.
+        wrapper = make_prealloc_inflight_cap(
+            24,
+            warm_first=True,
+            max_cold_inflight=3,
+            max_dram_warm_inflight=2,
+            max_prealloc_per_step=2,
+            max_prealloc_hbm_ratio=0.60,
+            max_full_usage=0.85,
+            tier0_bypass_slots=8,
+            cold_token_threshold=16384,
+            max_cold_aging_skips=24,
+        )
+    if tier0_flood:
+        items.extend(
+            [
+                _make_decode_req("t0-a", 4_000, session_id="sa"),
+                _make_decode_req("t0-b", 5_000, session_id="sb"),
+                _make_decode_req("t0-c", 6_000, session_id="sc"),
+            ]
+        )
+    q.queue._items.extend(items)
+    admitted, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted] == expected_rids
+
+
+@pytest.mark.parametrize(
+    ("age", "expected_first"),
+    [
+        # Below aging_skips: shortest-first for fast TTFT.
+        (0, "c-100k"),
+        # At/above aging_skips: equal-age wave breaks ties FIFO by arr_seq so
+        # the earliest 581k prompt promotes first instead of starving past 600s.
+        (24, "c-581k"),
+    ],
+)
+def test_aged_cold_wave_breaks_equal_age_ties_fifo_not_by_length(
+    age: int, expected_first: str
+):
+    import sglang_tpu.hooks.decode_admission_pacing as mod
+
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue(
+        [
+            _make_decode_req("c-581k", 581_000, session_id="s1"),
+            _make_decode_req("c-293k", 293_000, session_id="s2"),
+            _make_decode_req("c-100k", 100_000, session_id="s3"),
+        ]
+    )
+    state = mod._PreallocOrderState()
+    q._tpu_prealloc_state = state
+    for idx, rid in enumerate(("c-581k", "c-293k", "c-100k")):
+        state.arrival_seq[rid] = idx
+        state.first_seen_dispatch[rid] = 0
+    state.next_arrival = 3
+    state.dispatch_count = age
+
+    wrapper = make_prealloc_inflight_cap(
+        24,
+        warm_first=True,
+        max_cold_inflight=1,
+        max_dram_warm_inflight=8,
+        max_prealloc_per_step=1,
+        tier0_bypass_slots=8,
+        cold_token_threshold=16384,
+        max_cold_aging_skips=24,
+    )
+    admitted, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted] == [expected_first]
+
+
+def test_physical_kv_fit_guard_prevents_hol_blocking_and_prunes_aborted(monkeypatch):
+    """An aged 600k cold prompt exceeding available+evictable KV (300k) must not
+    be placed at slot 0 (which would trigger core's `if not fits: break`),
+    allowing fitting Tier-0 HBM-warm (needs <=16k) and 150k Lane-C requests
+    behind it to proceed, while aborted requests are cleanly pruned."""
+    import sglang_tpu.hooks.decode_admission_pacing as mod
+    from sglang.srt.managers.req_types import FINISH_ABORT
+
+    monkeypatch.setattr(
+        mod,
+        "_probe_hbm_prefix_len",
+        lambda _tc, req: (
+            len(req.origin_input_ids) - 512 if req.rid == "t0-hbm-400k" else 0
+        ),
+    )
+
+    dst = _FakeReqList([_make_decode_req("in-0", 100_000)])
+    q = _make_fake_prealloc_queue(
+        [
+            _make_decode_req("c-600k-aged", 600_000, session_id="s-big"),
+            _make_decode_req("t0-hbm-400k", 400_000, session_id="s-hbm"),
+            _make_decode_req("c-150k-fits", 150_000, session_id="s-fit"),
+            _make_decode_req(
+                "aborted-req",
+                50_000,
+                session_id="s-abort",
+                finished_reason=FINISH_ABORT("timeout"),
+            ),
+        ]
+    )
+    # Physical KV capacity = 200k free + 100k evictable = 300k tokens.
+    q.token_to_kv_pool_allocator = SimpleNamespace(
+        full_attn_allocator=SimpleNamespace(available_size=lambda: 200_000)
+    )
+    q.tree_cache = SimpleNamespace(evictable_size=lambda: 100_000)
+
+    state = mod._PreallocOrderState()
+    q._tpu_prealloc_state = state
+    state.arrival_seq["c-600k-aged"] = 0
+    state.first_seen_dispatch["c-600k-aged"] = 0
+    state.arrival_seq["aborted-req"] = 1
+    state.first_seen_dispatch["aborted-req"] = 0
+    state.probe_cache["aborted-req"] = (3, 1)
+    state.next_arrival = 2
+    state.dispatch_count = 30
+
+    wrapper = make_prealloc_inflight_cap(
+        24,
+        warm_first=True,
+        max_cold_inflight=3,
+        max_dram_warm_inflight=8,
+        max_prealloc_per_step=2,
+        tier0_bypass_slots=8,
+        cold_token_threshold=16384,
+        max_cold_aging_skips=24,
+    )
+    admitted, failed = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in failed] == ["aborted-req"]
+    assert [dr.req.rid for dr in admitted] == ["t0-hbm-400k", "c-150k-fits"]
+    assert "aborted-req" not in state.arrival_seq
+    assert "aborted-req" not in state.first_seen_dispatch
+    assert "aborted-req" not in state.probe_cache
+    assert [dr.req.rid for dr in q.queue.items()] == ["c-600k-aged"]

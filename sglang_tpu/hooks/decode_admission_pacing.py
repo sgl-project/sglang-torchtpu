@@ -63,10 +63,17 @@ _SIGMA_PREALLOC_RESUME_MULTIPLIER = 1.25
 _SIGMA_PREALLOC_HARD_MULTIPLIER = 1.6
 # In two-lane prealloc mode, Tier-0 (HBM-warm / short <=16k) bypass slots stay
 # open until active Decode KV usage reaches 0.90 (10% HBM headroom for active
-# decode growth), while Lane C (Tier-1/2) hard-pauses at min(0.75, ratio + 0.12).
+# decode growth) and projected pre-allocated usage stays below 0.80 (>=20% HBM
+# headroom for running decode batches), while Lane C (Tier-1/2) hard-pauses at
+# min(0.75, ratio + 0.12).
 _TIER0_HARD_FULL_USAGE = 0.90
+_TIER0_HARD_PREALLOC_RATIO = 0.80
 _TWO_LANE_HARD_RATIO_OFFSET = 0.12
 _TWO_LANE_MAX_HARD_RATIO = 0.75
+# Minimum dispatch-count age before a starving Tier-1/Tier-2 request may
+# override soft HBM/usage/per-tier caps while still respecting Lane-C open,
+# projected 0.90/0.80 HBM safety ceilings, and physical KV capacity.
+_STARVATION_OVERRIDE_MIN_AGE = 64
 # Deterministic radix-tree probe caching across TP8 ranks: re-probe a queued
 # request at most once every 8 _reorder_and_budget steps (~80-130ms at steady
 # decode) and run at most 16 new tree probes per step so MainThread never stalls
@@ -204,6 +211,33 @@ def _current_full_token_usage(queue_obj: Any) -> float | None:
             kv_f = float(kv_usage)
             best = kv_f if best is None else max(best, kv_f)
     return best
+
+
+def _available_kv_capacity(queue_obj: Any) -> int | None:
+    """Return deterministic TP-lockstep free + evictable full KV token capacity,
+    or ``None`` when the queue does not expose a token allocator."""
+    alloc = getattr(queue_obj, "token_to_kv_pool_allocator", None)
+    if alloc is None:
+        return None
+    full_alloc = getattr(alloc, "full_attn_allocator", alloc)
+    avail_fn = getattr(full_alloc, "available_size", None)
+    if not callable(avail_fn):
+        return None
+    avail = avail_fn()
+    if not isinstance(avail, int):
+        return None
+    tree_cache = getattr(queue_obj, "tree_cache", None)
+    if tree_cache is None:
+        scheduler = getattr(queue_obj, "scheduler", None)
+        tree_cache = getattr(scheduler, "tree_cache", None)
+    evictable = 0
+    if tree_cache is not None:
+        evictable_fn = getattr(tree_cache, "evictable_size", None)
+        if callable(evictable_fn):
+            ev = evictable_fn()
+            if isinstance(ev, int):
+                evictable = max(0, ev)
+    return max(0, avail) + evictable
 
 
 def _resolve_offload_cache(tree_cache: Any) -> Any:
@@ -654,49 +688,57 @@ def make_prealloc_inflight_cap(
         hbm_cold_capped = False
         hbm_dram_warm_capped = False
         lane_c_hard_capped = False
-        if hbm_ratio_cap > 0.0 and len(dst) > 0:
-            max_total_tokens = int(
-                getattr(self.scheduler, "max_total_num_tokens", 0) or 0
-            )
-            if max_total_tokens > 0:
-                prealloc_tokens = _preallocated_hbm_tokens(self)
-                if not use_ordering:
-                    if prealloc_tokens >= int(hbm_ratio_cap * max_total_tokens):
-                        lane_c_hard_capped = True
-                elif use_three_tier:
-                    # 3-tier HBM gates: e.g. single-lane ratio=0.50 -> 0.40
-                    # cold soft, 0.50 DRAM-warm soft, 0.60 hard; two-lane
-                    # ratio=0.60 -> 0.50 cold soft, 0.60 DRAM-warm soft, 0.72
-                    # Lane-C hard (while Tier-0 bypass stays open < 0.90 usage).
-                    cold_ratio = max(0.0, hbm_ratio_cap - 0.10)
-                    hard_ratio = (
-                        min(
-                            _TWO_LANE_MAX_HARD_RATIO,
-                            hbm_ratio_cap + _TWO_LANE_HARD_RATIO_OFFSET,
-                        )
-                        if use_two_lane
-                        else min(0.65, hbm_ratio_cap + 0.10)
+        max_total_tokens = (
+            int(getattr(self.scheduler, "max_total_num_tokens", 0) or 0)
+            if len(dst) > 0
+            else 0
+        )
+        prealloc_tokens = 0
+        hard_ratio: float | None = None
+        if (
+            len(dst) > 0
+            and max_total_tokens > 0
+            and (hbm_ratio_cap > 0.0 or use_two_lane)
+        ):
+            prealloc_tokens = _preallocated_hbm_tokens(self)
+        if hbm_ratio_cap > 0.0 and len(dst) > 0 and max_total_tokens > 0:
+            if not use_ordering:
+                hard_ratio = hbm_ratio_cap
+                if prealloc_tokens >= int(hbm_ratio_cap * max_total_tokens):
+                    lane_c_hard_capped = True
+            elif use_three_tier:
+                # 3-tier HBM gates: e.g. single-lane ratio=0.50 -> 0.40
+                # cold soft, 0.50 DRAM-warm soft, 0.60 hard; two-lane
+                # ratio=0.60 -> 0.50 cold soft, 0.60 DRAM-warm soft, 0.72
+                # Lane-C hard (while Tier-0 bypass stays open < 0.90 usage
+                # and < 0.80 projected prealloc usage).
+                cold_ratio = max(0.0, hbm_ratio_cap - 0.10)
+                hard_ratio = (
+                    min(
+                        _TWO_LANE_MAX_HARD_RATIO,
+                        hbm_ratio_cap + _TWO_LANE_HARD_RATIO_OFFSET,
                     )
-                    if prealloc_tokens >= int(cold_ratio * max_total_tokens):
-                        hbm_cold_capped = True
-                    if prealloc_tokens >= int(hbm_ratio_cap * max_total_tokens):
-                        hbm_dram_warm_capped = True
+                    if use_two_lane
+                    else min(0.65, hbm_ratio_cap + 0.10)
+                )
+                if prealloc_tokens >= int(cold_ratio * max_total_tokens):
+                    hbm_cold_capped = True
+                if prealloc_tokens >= int(hbm_ratio_cap * max_total_tokens):
+                    hbm_dram_warm_capped = True
+                if prealloc_tokens >= int(hard_ratio * max_total_tokens):
+                    lane_c_hard_capped = True
+            else:
+                soft_cap_tokens = int(hbm_ratio_cap * max_total_tokens)
+                hard_ratio = min(0.65, max(hbm_ratio_cap * 2.0, hbm_ratio_cap + 0.20))
+                if prealloc_tokens >= soft_cap_tokens:
+                    # Pause heavy cold admissions once preallocated private
+                    # KV hits the soft ratio, while still letting warm
+                    # follow-ups (which allocate only a few tail pages)
+                    # sail through up to a hard HBM safety ceiling so they
+                    # never stall behind giant cold transfers.
+                    hbm_cold_capped = True
                     if prealloc_tokens >= int(hard_ratio * max_total_tokens):
                         lane_c_hard_capped = True
-                else:
-                    soft_cap_tokens = int(hbm_ratio_cap * max_total_tokens)
-                    if prealloc_tokens >= soft_cap_tokens:
-                        # Pause heavy cold admissions once preallocated private
-                        # KV hits the soft ratio, while still letting warm
-                        # follow-ups (which allocate only a few tail pages)
-                        # sail through up to a hard HBM safety ceiling so they
-                        # never stall behind giant cold transfers.
-                        hbm_cold_capped = True
-                        hard_ratio = min(
-                            0.65, max(hbm_ratio_cap * 2.0, hbm_ratio_cap + 0.20)
-                        )
-                        if prealloc_tokens >= int(hard_ratio * max_total_tokens):
-                            lane_c_hard_capped = True
 
         full_usage: float | None = None
         if len(dst) > 0 and (full_usage_cap > 0.0 or use_two_lane):
@@ -711,11 +753,39 @@ def make_prealloc_inflight_cap(
                 else:
                     # Pause full-KV Tier-1/Tier-2 allocations when active HBM
                     # usage is high so Decode never triggers an eviction storm;
-                    # Tier-0 HBM-warm / short turns still proceed.
+                    # Tier-0 HBM-warm / short turns still proceed within the
+                    # projected 0.90/0.80 safety ceilings.
                     hbm_cold_capped = True
                     hbm_dram_warm_capped = True
-        tier0_hbm_safe = (
-            len(dst) == 0 or full_usage is None or full_usage < _TIER0_HARD_FULL_USAGE
+
+        tier0_max_full_tokens: int | None = (
+            int(_TIER0_HARD_FULL_USAGE * max_total_tokens)
+            if len(dst) > 0 and max_total_tokens > 0 and full_usage is not None
+            else None
+        )
+        tier0_max_prealloc_tokens: int | None = (
+            int(
+                max(
+                    _TIER0_HARD_PREALLOC_RATIO,
+                    (hard_ratio + 0.08) if hard_ratio is not None else 0.0,
+                )
+                * max_total_tokens
+            )
+            if len(dst) > 0 and max_total_tokens > 0 and hbm_ratio_cap > 0.0
+            else None
+        )
+        lane_c_hard_tokens: int | None = (
+            int(hard_ratio * max_total_tokens)
+            if len(dst) > 0 and max_total_tokens > 0 and hard_ratio is not None
+            else None
+        )
+        tier0_prealloc_safe = (
+            tier0_max_prealloc_tokens is None
+            or prealloc_tokens < tier0_max_prealloc_tokens
+        )
+        tier0_hbm_safe = len(dst) == 0 or (
+            (full_usage is None or full_usage < _TIER0_HARD_FULL_USAGE)
+            and tier0_prealloc_safe
         )
 
         state: _PreallocOrderState | None = getattr(self, "_tpu_prealloc_state", None)
@@ -895,12 +965,29 @@ def make_prealloc_inflight_cap(
             # 2 = Tier 1b (seen_sessions incremental DRAM-warm, 3-tier mode only)
             # 3 = Tier 2 (true heavy cold)
             # 4 = not ready / aborted
-            cold_candidates: list[tuple[int, int, int, str]] = []
-            emergency_cold_candidates: list[tuple[int, int, int, str]] = []
-            tier0_items: list[tuple[int, int, Any]] = []
+            hbm_pressure = len(dst) > 0 and (
+                lane_c_hard_capped
+                or (
+                    full_usage_cap > 0.0
+                    and full_usage is not None
+                    and full_usage >= full_usage_cap
+                )
+            )
+            starvation_age = max(_STARVATION_OVERRIDE_MIN_AGE, aging_skips * 3)
+            # Aging candidate keys break ties by arrival sequence (FIFO), not
+            # prompt_len, so synchronized bursts never starve the longest prompt.
+            aged_tier1_candidates: list[tuple[int, int, str]] = []
+            emergency_tier1_candidates: list[tuple[int, int, str]] = []
+            cold_candidates: list[tuple[int, int, str]] = []
+            emergency_cold_candidates: list[tuple[int, int, str]] = []
+            starvation_candidates: list[tuple[int, int, int, str]] = []
+            tier0_items: list[tuple[int, int, int, Any]] = []
             tier1_items: list[tuple[int, int, int, Any]] = []
             tier2_items: list[tuple[int, int, Any]] = []
             not_ready_items: list[tuple[int, int, Any]] = []
+            age_by_rid: dict[str, int] = {}
+            arr_seq_by_rid: dict[str, int] = {}
+            dr_by_rid: dict[str, Any] = {}
 
             for dr in items:
                 req = dr.req
@@ -932,8 +1019,17 @@ def make_prealloc_inflight_cap(
                     tier = 0
                 else:
                     cached_probe = state.probe_cache.get(rid)
+                    # Under HBM pressure (active eviction), re-verify cached
+                    # Tier-0 hits on large prompts so evicted prefixes cannot
+                    # sneak through Tier-0 bypass.
+                    stale_tier0_under_pressure = (
+                        hbm_pressure
+                        and cached_probe is not None
+                        and cached_probe[0] == 0
+                    )
                     if (
                         cached_probe is not None
+                        and not stale_tier0_under_pressure
                         and (state.probe_step - cached_probe[1])
                         < _PROBE_RECHECK_INTERVAL
                     ):
@@ -977,18 +1073,44 @@ def make_prealloc_inflight_cap(
                     else:
                         tier = 3
 
+                age = state.dispatch_count - state.first_seen_dispatch[rid]
+                age_by_rid[rid] = age
+                arr_seq_by_rid[rid] = arr_seq
+                dr_by_rid[rid] = dr
+
                 if tier == 0:
-                    tier0_items.append((prompt_len, arr_seq, dr))
+                    # Promote aged large Tier-0 requests oldest-first FIFO while
+                    # keeping non-aged Tier-0 requests shortest-first.
+                    if age >= aging_skips:
+                        tier0_items.append((0, -age, arr_seq, dr))
+                    else:
+                        tier0_items.append((1, prompt_len, arr_seq, dr))
                 elif tier in (1, 2):
                     dram_warm_rids_this_pass.add(rid)
                     tier1_items.append((tier, prompt_len, arr_seq, dr))
+                    if age >= aging_skips and not lane_c_closed:
+                        if dram_warm_budget is None or dram_warm_budget > 0:
+                            aged_tier1_candidates.append((-age, arr_seq, rid))
+                        elif (
+                            age >= aging_skips * 2
+                            and not hbm_dram_warm_capped
+                            and (
+                                (
+                                    max_dram_warm > 0
+                                    and len(state.dram_warm_rids) <= max_dram_warm
+                                )
+                                or (max_dram_warm <= 0 and sigma_paused_heavy)
+                            )
+                        ):
+                            emergency_tier1_candidates.append((-age, arr_seq, rid))
+                        elif age >= starvation_age and tier0_hbm_safe:
+                            starvation_candidates.append((-age, arr_seq, 1, rid))
                 else:
                     heavy_cold_rids_this_pass.add(rid)
                     tier2_items.append((prompt_len, arr_seq, dr))
-                    age = state.dispatch_count - state.first_seen_dispatch[rid]
                     if age >= aging_skips and not lane_c_closed:
                         if cold_budget is None or cold_budget > 0:
-                            cold_candidates.append((-age, prompt_len, arr_seq, rid))
+                            cold_candidates.append((-age, arr_seq, rid))
                         elif (
                             age >= aging_skips * 2
                             and not hbm_cold_capped
@@ -1001,9 +1123,26 @@ def make_prealloc_inflight_cap(
                             # cold slot past 2x aging_skips when Lane C and
                             # HBM/usage gates are healthy (including overriding
                             # the 1.4x sigma prealloc hysteresis pause).
-                            emergency_cold_candidates.append(
-                                (-age, prompt_len, arr_seq, rid)
-                            )
+                            emergency_cold_candidates.append((-age, arr_seq, rid))
+                        elif age >= starvation_age and tier0_hbm_safe:
+                            starvation_candidates.append((-age, arr_seq, 2, rid))
+
+            effective_dram_warm_budget = dram_warm_budget
+            promoted_tier1_rids: set[str] = set()
+            if aged_tier1_candidates:
+                aged_tier1_candidates.sort()
+                t1_promote_limit = (
+                    len(aged_tier1_candidates)
+                    if effective_dram_warm_budget is None
+                    else min(effective_dram_warm_budget, len(aged_tier1_candidates))
+                )
+                promoted_tier1_rids = {
+                    c[2] for c in aged_tier1_candidates[:t1_promote_limit]
+                }
+            elif emergency_tier1_candidates:
+                emergency_tier1_candidates.sort()
+                promoted_tier1_rids = {emergency_tier1_candidates[0][2]}
+                effective_dram_warm_budget = 1
 
             effective_cold_budget = cold_budget
             promoted_cold_rids: set[str] = set()
@@ -1014,84 +1153,258 @@ def make_prealloc_inflight_cap(
                     if effective_cold_budget is None
                     else min(effective_cold_budget, len(cold_candidates))
                 )
-                promoted_cold_rids = {c[3] for c in cold_candidates[:promote_limit]}
+                promoted_cold_rids = {c[2] for c in cold_candidates[:promote_limit]}
             elif emergency_cold_candidates:
                 emergency_cold_candidates.sort()
-                promoted_cold_rids = {emergency_cold_candidates[0][3]}
+                promoted_cold_rids = {emergency_cold_candidates[0][2]}
                 effective_cold_budget = 1
 
-            tier0_items.sort(key=lambda x: (x[0], x[1]))
+            starvation_candidates.sort()
+            starvation_rids_ordered = [
+                c[3]
+                for c in starvation_candidates
+                if c[3] not in promoted_tier1_rids and c[3] not in promoted_cold_rids
+            ]
+
+            tier0_items.sort(key=lambda x: (x[0], x[1], x[2]))
             tier1_items.sort(key=lambda x: (x[0], x[1], x[2]))
             tier2_items.sort(key=lambda x: (x[0], x[1]))
             not_ready_items.sort(key=lambda x: (x[0], x[1]))
 
-            promoted_cold_drs = [
-                dr for _, _, dr in tier2_items if dr.req.rid in promoted_cold_rids
+            promoted_lane_c_rids = promoted_tier1_rids | promoted_cold_rids
+            promoted_lane_c_drs = [
+                dr_by_rid[rid] for rid in promoted_lane_c_rids if rid in dr_by_rid
             ]
-            # Order promoted cold oldest-first, matching cold_candidates order.
-            promoted_rank = {
-                c[3]: idx
-                for idx, c in enumerate(
-                    cold_candidates if cold_candidates else emergency_cold_candidates
+            promoted_lane_c_drs.sort(
+                key=lambda dr: (
+                    -age_by_rid[dr.req.rid],
+                    arr_seq_by_rid[dr.req.rid],
+                    dr.req.rid,
                 )
-            }
-            promoted_cold_drs.sort(key=lambda dr: promoted_rank[dr.req.rid])
+            )
+            starvation_drs = [
+                dr_by_rid[rid] for rid in starvation_rids_ordered if rid in dr_by_rid
+            ]
+            starvation_rid_set = set(starvation_rids_ordered)
+
+            remaining_tier1_drs = [
+                dr
+                for _, _, _, dr in tier1_items
+                if dr.req.rid not in promoted_tier1_rids
+                and dr.req.rid not in starvation_rid_set
+            ]
             remaining_tier2_drs = [
-                dr for _, _, dr in tier2_items if dr.req.rid not in promoted_cold_rids
+                dr
+                for _, _, dr in tier2_items
+                if dr.req.rid not in promoted_cold_rids
+                and dr.req.rid not in starvation_rid_set
             ]
 
-            tier0_drs = [dr for _, _, dr in tier0_items]
-            tier1_drs = [dr for _, _, _, dr in tier1_items]
+            tier0_drs = [dr for _, _, _, dr in tier0_items]
 
-            if dram_warm_budget is None:
-                tier1_admit = tier1_drs
+            if effective_dram_warm_budget is None:
+                tier1_admit = remaining_tier1_drs
                 tier1_defer: list[Any] = []
             else:
-                tier1_admit = tier1_drs[:dram_warm_budget]
-                tier1_defer = tier1_drs[dram_warm_budget:]
+                rem_t1 = max(0, effective_dram_warm_budget - len(promoted_tier1_rids))
+                tier1_admit = remaining_tier1_drs[:rem_t1]
+                tier1_defer = remaining_tier1_drs[rem_t1:]
 
             if effective_cold_budget is None:
                 tier2_admit = remaining_tier2_drs
                 tier2_defer: list[Any] = []
             else:
-                rem_cold = max(0, effective_cold_budget - len(promoted_cold_drs))
+                rem_cold = max(0, effective_cold_budget - len(promoted_cold_rids))
                 tier2_admit = remaining_tier2_drs[:rem_cold]
                 tier2_defer = remaining_tier2_drs[rem_cold:]
 
-            if use_two_lane:
-                # Two-lane isolation: Tier 0 always precedes Lane C and keeps
-                # its reserved bypass slots even when Lane C is saturated or
-                # hard-capped; aged cold requests promote only to the head of
-                # Lane C and never steal Tier-0 slots.
-                if tier0_cap is None:
-                    tier0_admit = tier0_drs
-                    tier0_defer: list[Any] = []
-                else:
-                    tier0_admit = tier0_drs[:tier0_cap]
-                    tier0_defer = tier0_drs[tier0_cap:]
+            # Projected HBM + physical KV fit accounting across this step so
+            # multi-request steps and large Tier-0 hits never blast past 0.90
+            # active usage / 0.80 prealloc usage or HOL-block core's KV fit
+            # check (`if not fits: break`).
+            avail_kv_cap = _available_kv_capacity(self)
+            proj_prealloc = prealloc_tokens
+            proj_full = (
+                int(full_usage * max_total_tokens)
+                if tier0_max_full_tokens is not None and full_usage is not None
+                else None
+            )
+            proj_kv_alloc = 0
 
-                # Tier 0 uses its reserved bypass slots first; any Tier-0
-                # admissions beyond tier0_bypass_rem borrow from Lane C so total
-                # inflight never exceeds max_inflight + tier0_bypass.
-                borrowed_from_lane_c = max(0, len(tier0_admit) - tier0_bypass_rem)
-                lane_c_rem = (
-                    None
-                    if lane_c_budget is None
-                    else max(0, lane_c_budget - borrowed_from_lane_c)
+            def _try_accept(
+                dr: Any,
+                *,
+                is_tier0: bool,
+                prealloc_ceiling: int | None,
+            ) -> bool:
+                nonlocal proj_prealloc, proj_full, proj_kv_alloc
+                req_tokens = len(dr.req.origin_input_ids)
+                needed_kv = min(req_tokens, cold_threshold) if is_tier0 else req_tokens
+                if (
+                    avail_kv_cap is not None
+                    and proj_kv_alloc + needed_kv > avail_kv_cap
+                ):
+                    return False
+                if (
+                    tier0_max_full_tokens is not None
+                    and proj_full is not None
+                    and proj_full + req_tokens > tier0_max_full_tokens
+                ):
+                    return False
+                if (
+                    prealloc_ceiling is not None
+                    and proj_prealloc + req_tokens > prealloc_ceiling
+                ):
+                    return False
+                proj_kv_alloc += needed_kv
+                if (
+                    prealloc_ceiling is not None
+                    or tier0_max_prealloc_tokens is not None
+                ):
+                    proj_prealloc += req_tokens
+                if proj_full is not None:
+                    proj_full += req_tokens
+                return True
+
+            # Build the unified aged-Lane-C queue (including at most 1 fitting
+            # anti-starvation override candidate ordered oldest-first).
+            aged_lane_c_queue = list(promoted_lane_c_drs)
+            starvation_unused: list[Any] = []
+            if starvation_drs and not lane_c_closed and tier0_hbm_safe:
+                # Merge starvation candidates oldest-first ahead of younger
+                # promoted requests; accept at most 1 override per step below.
+                aged_lane_c_queue.extend(starvation_drs)
+                aged_lane_c_queue.sort(
+                    key=lambda dr: (
+                        -age_by_rid[dr.req.rid],
+                        arr_seq_by_rid[dr.req.rid],
+                        dr.req.rid,
+                    )
                 )
-                lane_c_candidates = promoted_cold_drs + tier1_admit + tier2_admit
-                if lane_c_rem is None:
-                    lane_c_admit = lane_c_candidates
-                    lane_c_overflow: list[Any] = []
-                else:
-                    lane_c_admit = lane_c_candidates[:lane_c_rem]
-                    lane_c_overflow = lane_c_candidates[lane_c_rem:]
+            else:
+                starvation_unused = list(starvation_drs)
 
-                eligible = tier0_admit + lane_c_admit
+            step_limit: int | None = per_step_cap if per_step_cap > 0 else None
+
+            if use_two_lane:
+                # Two-lane isolation: Tier 0 always precedes Lane C (keeps slot
+                # 0 and its reserved bypass slots even when Lane C is saturated
+                # or hard-capped). When per_step_cap >= 2 and an aged Lane-C
+                # request waits while Tier 0 would fill every step slot, share
+                # slot 1 with 1 aged Lane-C request so continuous Tier-0 traffic
+                # cannot starve Lane C indefinitely.
+                tier0_admit: list[Any] = []
+                tier0_defer: list[Any] = []
+                lane_c_admit: list[Any] = []
+                lane_c_overflow: list[Any] = []
+                starvation_used = False
+
+                def _tier0_limit_reached() -> bool:
+                    if tier0_cap is not None and len(tier0_admit) >= tier0_cap:
+                        return True
+                    if (
+                        step_limit is not None
+                        and len(tier0_admit) + len(lane_c_admit) >= step_limit
+                    ):
+                        return True
+                    return False
+
+                def _lane_c_limit_reached() -> bool:
+                    borrowed = max(0, len(tier0_admit) - tier0_bypass_rem)
+                    if lane_c_budget is not None and len(lane_c_admit) >= max(
+                        0, lane_c_budget - borrowed
+                    ):
+                        return True
+                    if (
+                        step_limit is not None
+                        and len(tier0_admit) + len(lane_c_admit) >= step_limit
+                    ):
+                        return True
+                    return False
+
+                def _accept_lane_c_one(dr: Any) -> bool:
+                    nonlocal starvation_used
+                    is_starv = dr.req.rid in starvation_rid_set
+                    if is_starv and starvation_used:
+                        return False
+                    ceiling = (
+                        tier0_max_prealloc_tokens if is_starv else lane_c_hard_tokens
+                    )
+                    if _try_accept(dr, is_tier0=False, prealloc_ceiling=ceiling):
+                        lane_c_admit.append(dr)
+                        if is_starv:
+                            starvation_used = True
+                        return True
+                    return False
+
+                # Check whether we should reserve slot 1 for an aged Lane-C
+                # request under a Tier-0 burst with per_step_cap >= 2.
+                share_slot_with_aged = (
+                    per_step_cap >= 2
+                    and not lane_c_closed
+                    and bool(aged_lane_c_queue)
+                    and len(tier0_drs) >= per_step_cap
+                )
+
+                tier0_cursor = 0
+                if share_slot_with_aged:
+                    # Slot 0: admit 1 fitting Tier-0 request first.
+                    while tier0_cursor < len(tier0_drs) and not tier0_admit:
+                        dr = tier0_drs[tier0_cursor]
+                        tier0_cursor += 1
+                        if not _tier0_limit_reached() and _try_accept(
+                            dr,
+                            is_tier0=True,
+                            prealloc_ceiling=tier0_max_prealloc_tokens,
+                        ):
+                            tier0_admit.append(dr)
+                        else:
+                            tier0_defer.append(dr)
+                    # Slot 1: admit 1 fitting aged Lane-C request if Lane C has
+                    # capacity; any non-fitting aged candidates stay deferred.
+                    aged_remaining: list[Any] = []
+                    for dr in aged_lane_c_queue:
+                        if (
+                            not lane_c_admit
+                            and not _lane_c_limit_reached()
+                            and _accept_lane_c_one(dr)
+                        ):
+                            continue
+                        aged_remaining.append(dr)
+                    aged_lane_c_queue = aged_remaining
+
+                # Fill remaining Tier-0 slots.
+                for dr in tier0_drs[tier0_cursor:]:
+                    if not _tier0_limit_reached() and _try_accept(
+                        dr,
+                        is_tier0=True,
+                        prealloc_ceiling=tier0_max_prealloc_tokens,
+                    ):
+                        tier0_admit.append(dr)
+                    else:
+                        tier0_defer.append(dr)
+
+                # Fill remaining Lane-C slots in priority order: aged -> Tier 1 -> Tier 2.
+                lane_c_candidates = aged_lane_c_queue + tier1_admit + tier2_admit
+                for dr in lane_c_candidates:
+                    if not _lane_c_limit_reached() and _accept_lane_c_one(dr):
+                        continue
+                    lane_c_overflow.append(dr)
+
+                if share_slot_with_aged and tier0_admit and lane_c_admit:
+                    eligible = (
+                        [tier0_admit[0], lane_c_admit[0]]
+                        + tier0_admit[1:]
+                        + lane_c_admit[1:]
+                    )
+                else:
+                    eligible = tier0_admit + lane_c_admit
+
                 ordered = (
                     eligible
                     + tier0_defer
                     + lane_c_overflow
+                    + starvation_unused
                     + tier1_defer
                     + tier2_defer
                     + [dr for _, _, dr in not_ready_items]
@@ -1104,12 +1417,62 @@ def make_prealloc_inflight_cap(
                     effective_budget = min(effective_budget, per_step_cap)
                 proxy_allocator.set_budget(effective_budget)
             else:
-                # Single-lane mode: place all eligible requests ahead of
-                # deferred overflow requests and set the allocator budget to
-                # len(eligible) so per-tier caps are enforced independently.
-                eligible = promoted_cold_drs + tier0_drs + tier1_admit + tier2_admit
+                # Single-lane mode: aged Lane-C promotions precede Tier 0,
+                # followed by non-aged Tier 1 and Tier 2, all filtered by
+                # projected HBM and physical KV capacity.
+                eligible: list[Any] = []
+                hbm_deferred: list[Any] = []
+                starvation_used = False
+                single_limit = total_budget
+
+                def _single_limit_reached() -> bool:
+                    return single_limit is not None and len(eligible) >= single_limit
+
+                for dr in aged_lane_c_queue:
+                    is_starv = dr.req.rid in starvation_rid_set
+                    if (
+                        _single_limit_reached()
+                        or (is_starv and starvation_used)
+                        or not _try_accept(
+                            dr,
+                            is_tier0=False,
+                            prealloc_ceiling=(
+                                tier0_max_prealloc_tokens
+                                if is_starv
+                                else lane_c_hard_tokens
+                            ),
+                        )
+                    ):
+                        hbm_deferred.append(dr)
+                    else:
+                        eligible.append(dr)
+                        if is_starv:
+                            starvation_used = True
+
+                for dr in tier0_drs:
+                    if not _single_limit_reached() and _try_accept(
+                        dr,
+                        is_tier0=True,
+                        prealloc_ceiling=tier0_max_prealloc_tokens,
+                    ):
+                        eligible.append(dr)
+                    else:
+                        hbm_deferred.append(dr)
+
+                for dr in tier1_admit + tier2_admit:
+                    if not _single_limit_reached() and _try_accept(
+                        dr,
+                        is_tier0=False,
+                        prealloc_ceiling=lane_c_hard_tokens,
+                    ):
+                        eligible.append(dr)
+                    else:
+                        hbm_deferred.append(dr)
+
                 ordered = (
                     eligible
+                    + hbm_deferred
+                    + starvation_unused
                     + tier1_defer
                     + tier2_defer
                     + [dr for _, _, dr in not_ready_items]
@@ -1117,7 +1480,11 @@ def make_prealloc_inflight_cap(
                 if hasattr(queue_obj, "reorder"):
                     queue_obj.reorder(ordered)
 
-                if dram_warm_budget is not None or effective_cold_budget is not None:
+                if (
+                    dram_warm_budget is not None
+                    or effective_cold_budget is not None
+                    or hbm_deferred
+                ):
                     max_allowed = len(eligible)
                     effective_budget = (
                         max_allowed
