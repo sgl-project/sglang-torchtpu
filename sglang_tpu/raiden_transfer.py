@@ -287,7 +287,8 @@ class RaidenKVTransfer:
 
     def page_format_tag(self) -> str:
         """Names the host page byte format: each tensor's page shape, dtype,
-        host block size and materialized device layout."""
+        host block size and materialized device layout. Raises ``ValueError``
+        for a tensor whose pages are not its most major dim."""
         from sglang_tpu.disaggregation.raiden.pool_transfer import (
             materialized_storage_layout,
         )
@@ -298,12 +299,20 @@ class RaidenKVTransfer:
                 tensor, torch.tpu.get_device_layout_if_materialized
             )
             if layout is not None:
-                major, tiles, bits = layout
+                minor_to_major, tiles, bits = layout
                 layout = (
-                    [int(n) for n in major],
+                    [int(n) for n in minor_to_major],
                     [[int(n) for n in tile] for tile in tiles],
                     int(bits or 0),
                 )
+                # A block is a byte range of the buffer, so it holds one page
+                # only when the page dim is the most major.
+                if layout[0][-1] != 0:
+                    raise ValueError(
+                        f"a {tuple(tensor.shape)} {tensor.dtype} page tensor is "
+                        f"laid out with dim {layout[0][-1]} most major, so its "
+                        "raiden host blocks are not pages and cannot be stored"
+                    )
             parts.append((list(tensor.shape[1:]), str(tensor.dtype), nbytes, layout))
         return hashlib.sha256(repr(parts).encode()).hexdigest()[:16]
 

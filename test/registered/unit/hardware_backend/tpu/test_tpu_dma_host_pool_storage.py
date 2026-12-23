@@ -363,6 +363,22 @@ class TestTpuDMAHostPoolStorage(CustomTestCase):
             self.assertTrue(backend.exists("p"))
             self.assertFalse(_file_backend(tmpdir, writer, other_state).exists("p"))
 
+    def test_storage_refuses_a_tensor_whose_pages_are_not_major(self):
+        server = _Server(seed=1)
+
+        def slot_minor(t):
+            # Page dim tiled with the minor dim and the next dim most major.
+            return [t.dim() - 1, 0, *range(t.dim() - 2, 0, -1)], [[8, 128]], 16
+
+        relaid = patch.object(
+            torch,
+            "tpu",
+            SimpleNamespace(get_device_layout_if_materialized=slot_minor),
+            create=True,
+        )
+        with relaid, self.assertRaisesRegex(ValueError, "not pages"):
+            _attach_namespace(server)
+
     def test_separately_paged_draft_pool_has_no_storage_page(self):
         server = _Server(seed=1)
         server.kv.draft_transfer = Mock()
