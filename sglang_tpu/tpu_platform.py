@@ -1371,14 +1371,10 @@ def _validate_decode_context_parallel(server_args) -> None:
             from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
             algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
-            if algo.is_dflash():
-                raise ValueError(
-                    "--disaggregation-mode decode with "
-                    "--decode-context-parallel-size > 1 does not support DFLASH on "
-                    "TPU: DFLASH keeps an unsharded draft KV pool whose block count "
-                    "differs from the DCP-sharded target pool."
-                )
-            if not tpu_envs.SGLANG_TPU_DCP_SHARD_DRAFT.get():
+            # A DFLASH draft keeps its KV pool whole on every DCP rank, paged
+            # at page_size: Raiden lands each prefill page on its page there
+            # (RaidenKVCacheGroups.full_page_scale).
+            if not algo.is_dflash() and not tpu_envs.SGLANG_TPU_DCP_SHARD_DRAFT.get():
                 raise ValueError(
                     "--disaggregation-mode decode with "
                     "--decode-context-parallel-size > 1 and speculative decoding on "

@@ -45,6 +45,7 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     _new_transfer_state,
     group_ranks,
     head_runs,
+    is_draft_pool,
     is_last_page_pool,
     is_replicated_pool,
     is_state_pool,
@@ -120,6 +121,7 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
     full_shards = list(getattr(groups, "full_shards", ()))
     full_stripes = list(getattr(groups, "full_stripes", ()))
     full_ring = list(getattr(groups, "full_ring", ()))
+    full_page_scale = list(getattr(groups, "full_page_scale", ()))
     for kind, tensors, layer_ids, num_draft, num_hidden, kinds in (
         (
             "fa",
@@ -161,6 +163,10 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
             if kind == "fa" and full_ring and full_ring[index]:
                 # Blocks are ring pages by request slot, not page ids.
                 pools[-1]["ring_pages"] = int(full_ring[index])
+            if kind == "fa" and full_page_scale and full_page_scale[index] > 1:
+                # This rank holds that many pages of it per target page (a
+                # draft paged at page_size beside a DCP-striped target).
+                pools[-1]["page_scale"] = int(full_page_scale[index])
     if not groups.full and not getattr(groups, "state", ()):
         raise ValueError(
             "Raiden pipeline transfer needs full-attention KV or "
@@ -646,8 +652,11 @@ class RaidenPoolTransfer:
             )
         if ring_pools:
             # A ring half is admitted with its transfer's twin (_admit), and
-            # stages one ring page.
-            reserved += side_slots * slot_host_bytes(ring_tensors, 1)
+            # stages one ring page, or a request's draft pages.
+            reserved += side_slots * slot_host_bytes(
+                ring_tensors,
+                pool_ring_engine.staging_blocks(ring_pools, self.max_blocks),
+            )
         if self.pools:
             staging = self._plan_staging(reserved_bytes=reserved)
         else:
@@ -856,13 +865,20 @@ class RaidenPoolTransfer:
         holds whole (is_replicated_pool)."""
         return not any(is_replicated_pool(pool["tag"]) for pool in self.pools)
 
+    def _pools_are_whole(self) -> bool:
+        """Whether every KV pool of this worker holds pages every attention-TP
+        rank holds whole; a separate draft pool may be per-head KV."""
+        return all(is_replicated_pool(pool["tag"]) for pool in self.pools)
+
     def _check_pools(self, family) -> None:
         """Reject pools a tensor-parallel producer cannot move, be it the
         whole prefill or one pipeline stage of it. It holds its heads' share
         of per-head KV and of linear-attention state, and the whole of every
         other page. Its ranks either all send their heads of every per-head
-        page, or split the whole pages between them, so one producer cannot
-        hold both kinds."""
+        page, or split the whole pages between them, so one producer holds
+        both kinds only as a separate draft pool of per-head KV beside whole
+        target pages: each rank sends its heads of the draft's pages to the
+        decode rank of its index."""
         manager = self.manager
         if manager.attn_tp_size == 1 or not self.producer:
             return
@@ -900,7 +916,11 @@ class RaidenPoolTransfer:
                 f"per-head KV by layer, but {bundles[0]} is a block-major bundle; "
                 "unset SGLANG_TPU_USE_BLOCK_MAJOR_KV on the prefill"
             )
-        if per_head and len(per_head) != len(self.pools):
+        if (
+            per_head
+            and len(per_head) != len(self.pools)
+            and not all(is_draft_pool(tag) for tag in per_head)
+        ):
             whole = next(p["tag"] for p in self.pools if is_replicated_pool(p["tag"]))
             raise NotImplementedError(
                 "Raiden pipeline transfer moves from a tensor-parallel prefill "
@@ -1411,6 +1431,29 @@ class RaidenPoolTransfer:
             )
         return True
 
+    def _dst_draft_half(self, room) -> bool:
+        """Whether the room's consumers keep the draft in their third engine
+        (a DCP decode's draft paged at page_size, pool_ring_engine), so that
+        the draft's pages of the whole request move as the closing transfer's
+        ring half and in no other transfer."""
+        halves = {
+            bool(meta.get("draft_half")) for meta in self.replies.get(room, {}).values()
+        }
+        if len(halves) > 1:
+            raise ValueError(
+                "Raiden pipeline consumers of one request disagree on the "
+                "draft's engine"
+            )
+        if not halves or not halves.pop():
+            return False
+        if self.side is None or self.stage_parts:
+            raise NotImplementedError(
+                "Raiden pipeline transfer moves a DCP decode's draft with the "
+                "closing transfer of a prefill with a second engine and without "
+                "stage groups; unset SGLANG_RAIDEN_PIPELINE_STAGE_PARTS"
+            )
+        return True
+
     def _dst_page_shards(self, room) -> dict:
         splits = {
             json.dumps(meta.get("page_shards", {}), sort_keys=True)
@@ -1443,20 +1486,39 @@ class RaidenPoolTransfer:
         side: list[int],
         with_side: bool,
         start: int = 0,
+        pages: list[int] | None = None,
     ) -> bool:
         """Register one transfer's pages, sliced for the consumer's attention
         TP, and with ``with_side`` its twin over the second engine's blocks
-        ``side``; a registration that cannot be made fails the room."""
+        ``side``; a registration that cannot be made fails the room. A
+        closing transfer to a decode with the draft in its third engine has
+        the draft's spans of the request's ``pages`` as its ring half."""
         try:
             self._prefix_pages(room)  # refuses a prefix this mode cannot move
             dst_attn_tp = self._dst_attn_tp(room)
             has_pages = bool(full)
             ring = []
             to_ring = with_side and self._dst_ring(room)
+            draft_half = self._dst_draft_half(room)
+            moved = [not (draft_half and is_draft_pool(p["tag"])) for p in self.pools]
+            if self.engine is not None and draft_half and with_side:
+                ring = part_spans(
+                    [p for p, m in zip(self.pools, moved) if not m],
+                    [t for t, m in zip(self.tensors, moved) if not m],
+                    list(full if pages is None else pages),
+                    [],
+                    dst_attn_tp,
+                    self._total_kv_heads(),
+                    draft_total_kv_heads=self.draft_kv_heads,
+                    draft_swa_total_kv_heads=self.draft_swa_kv_heads,
+                    with_swa=False,
+                    stripe=self.stripe,
+                    src_shard=self.head_shard,
+                )
             if self.engine is not None:
                 spans = part_spans(
-                    self.pools,
-                    self.tensors,
+                    [p for p, m in zip(self.pools, moved) if m],
+                    [t for t, m in zip(self.tensors, moved) if m],
                     full,
                     side,
                     dst_attn_tp,
@@ -1507,9 +1569,10 @@ class RaidenPoolTransfer:
                     uuid=uuid,
                     spans=ring,
                     # Every worker on the full-attention engine registers the
-                    # ring half (empty if it holds no raw rows) so the decode
-                    # names all of them with contiguous transfer_rank 0..K-1.
-                    empty=to_ring and has_pages,
+                    # ring half (empty if it holds no raw rows or draft) so the
+                    # decode names all of them with contiguous transfer_rank
+                    # 0..K-1.
+                    empty=(to_ring or (draft_half and with_side)) and has_pages,
                 )
         except Exception as error:
             self._fail_room(
@@ -1538,14 +1601,21 @@ class RaidenPoolTransfer:
     def _owns_pages(self, full: list[int], room) -> bool:
         """Whether this worker moves any of a transfer's pages ``full``: a
         stage without full-attention pools owns none, a tensor-parallel
-        producer's rank owns none of a transfer shorter than its rank, and of a
-        pipeline stage's ranks the first owns them all. A rank holding its
-        heads' share moves its heads of every page unless the room's consumer
-        is dealt none of them (head_runs)."""
+        producer's rank owns none of a transfer shorter than its rank unless
+        it holds per-head pools too, and of a pipeline stage's ranks the first
+        owns them all. A rank holding its heads' share moves its heads of every
+        page unless the room's consumer is dealt none of them (head_runs)."""
         if not self.pools or not self._stage_sends_pages:
             return False
         if self.head_shard is not None:
             return bool(full) and self._sends_heads(room)
+        if (
+            self.stripe is not None
+            and not self._pools_are_whole()
+            and not self._dst_draft_half(room)
+        ):
+            # Its heads' share of every page goes to the decode rank of its index.
+            return bool(full)
         return self.stripe is None or len(full) > self.stripe[0]
 
     def _sends_heads(self, room) -> bool:
@@ -1828,6 +1898,9 @@ class RaidenPoolTransfer:
         return dict(
             full=full[start:],
             start=start,
+            # Every page after the decode's prefix, for a ring half that moves
+            # the request's draft (_dst_draft_half).
+            pages=list(full),
             parts=len(state["parts"]) if state else 0,
             side=side,
             aux=aux,
@@ -1975,6 +2048,7 @@ class RaidenPoolTransfer:
                 side=item["side"],
                 with_side=True,
                 start=item["start"],
+                pages=item["pages"],
             ):
                 self.retired.add(room)
                 return
@@ -2008,7 +2082,7 @@ class RaidenPoolTransfer:
         already holds (its radix cache), which the prefill then leaves out."""
         self._validate_room(room)
         mgr = self.manager
-        if ring_page is None and self.ring is not None:
+        if ring_page is None and self.ring is not None and not self.ring.draft:
             raise ValueError(f"Raiden pipeline room {room} names no raw ring page")
         endpoints = tuple(
             NetworkAddress(info["rank_ip"], int(info["rank_port"])).to_tcp()

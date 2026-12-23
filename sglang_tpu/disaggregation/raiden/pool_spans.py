@@ -367,6 +367,42 @@ def fanout_spans(
     return result
 
 
+def rank_page_spans(
+    pools: Sequence[dict], full: list[int], swa: list[int], *, rank: int
+) -> list[Any]:
+    """Every page of per-head pools whose rank ``rank`` holds the same heads
+    as the consumer rank of that index (equal attention TP), whole, to that
+    rank only."""
+    result = []
+    for pool in pools:
+        blocks = swa if is_swa_pool(pool["tag"]) else full
+        stride = pool["block_stride_bytes"]
+        spans = [
+            SimpleNamespace(
+                src_block_ordinal=index,
+                src_offset_bytes=0,
+                dst_block_index=0,
+                dst_offset_bytes=index * stride,
+                size_bytes=stride,
+                src_stride_bytes=0,
+                dst_stride_bytes=0,
+                count=1,
+                dst_unit_ordinal=rank,
+            )
+            for index in range(len(blocks))
+        ]
+        result.append(
+            SimpleNamespace(
+                tag=pool["tag"],
+                block_ids=list(blocks),
+                declared_bytes=len(spans) * stride,
+                dst_space_version=1,
+                spans=spans,
+            )
+        )
+    return result
+
+
 def last_page_spans(
     pools: Sequence[dict],
     full: list[int],
@@ -798,7 +834,8 @@ def part_spans(
     """Spans of one transfer over the full-attention pools and, when with_swa
     (a closing transfer, which holds the request's last page), the
     sliding-window pools and the last-page pools (last_page_spans);
-    ``stripe`` as for source_spans, ``page_shards`` as for fanout_spans,
+    ``stripe`` as for source_spans, of whose producer the per-head pools move
+    by rank (rank_page_spans), ``page_shards`` as for fanout_spans,
     ``src_shard`` as for head_slice_spans."""
     last = [pool for pool in pools if is_last_page_pool(pool["tag"])]
     keep = [
@@ -829,16 +866,34 @@ def part_spans(
             draft_swa_total_kv_heads=draft_swa_total_kv_heads,
             src_shard=src_shard,
         )
-    if dst_attn_tp == 1:
-        return source_spans(pools, full, swa, stripe=stripe) + last
     replicated = [is_replicated_pool(pool["tag"]) for pool in pools]
     per_head = [(p, t) for p, t, r in zip(pools, tensors, replicated) if not r]
     if stripe is not None and per_head:
-        raise ValueError(
-            "Raiden pipeline transfer stripes between a tensor-parallel "
-            "producer's ranks only pages every rank holds whole; got per-head KV "
-            f"{per_head[0][0]['tag']}"
+        # Each rank holds its heads' share of every page of these, as the
+        # consumer rank of its index does.
+        if dst_attn_tp != stripe[1]:
+            raise ValueError(
+                "Raiden pipeline transfer moves the per-head KV of a "
+                "tensor-parallel producer whose ranks stripe whole pages only to "
+                f"a consumer of its attention TP ({stripe[1]}), got {dst_attn_tp} "
+                f"for {per_head[0][0]['tag']}"
+            )
+        return (
+            fanout_spans(
+                [p for p, r in zip(pools, replicated) if r],
+                full,
+                swa,
+                dst_attn_tp,
+                page_shards,
+                page_stripes,
+                start=start,
+                stripe=stripe,
+            )
+            + rank_page_spans([p for p, _ in per_head], full, swa, rank=stripe[0])
+            + last
         )
+    if dst_attn_tp == 1:
+        return source_spans(pools, full, swa, stripe=stripe) + last
     return (
         fanout_spans(
             [p for p, r in zip(pools, replicated) if r],
@@ -884,7 +939,9 @@ def part_destination_blocks(
     it to the layers of one stage group. A last-page pool takes one page, and
     only with ``last_page`` (a closing transfer): the last of those pages. A
     decode that keeps it in a ring instead has it in another engine
-    (pool_ring_engine.destination)."""
+    (pool_ring_engine.destination). A pool of ``page_scale`` pages per page of
+    ``full`` holds page ``g`` at page ``g % page_scale`` of page ``g //
+    page_scale``."""
     tags, blocks, counts, skips = [], [], [], []
     for pool in pools:
         if only_tags is not None and pool["tag"] not in only_tags:
@@ -913,6 +970,11 @@ def part_destination_blocks(
             stripe_count = (count + stripes - 1) // stripes
             local = list(full)[stripe_start : stripe_start + stripe_count]
             remote_count = stripe_count
+        elif int(pool.get("page_scale", 1)) > 1:
+            scale = int(pool["page_scale"])
+            pages = range(start, min(start + count, len(full) * scale))
+            local = [int(full[g // scale]) * scale + g % scale for g in pages]
+            remote_count = count
         else:
             local, remote_count = list(full)[start : start + count], count
         if not local:
