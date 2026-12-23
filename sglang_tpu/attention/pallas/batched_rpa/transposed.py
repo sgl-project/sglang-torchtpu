@@ -256,14 +256,82 @@ def tile(
     # q block, so skipped groups keep acc == 0.
     kc = _key_chunk_size(bkv)
     group_tokens = skip_group_tokens(cfgs)
+    assert cfgs.bq_sz % group_tokens == 0 and group_tokens % cfgs.bq_c_sz == 0, (
+        cfgs.bq_sz,
+        group_tokens,
+        cfgs.bq_c_sz,
+    )
     per_group = group_tokens // cfgs.bq_c_sz
     n_groups = cfgs.bq_sz // group_tokens
     grouped = q_rows is not None and n_groups > 1
     n_qc = cfgs.bq_sz // cfgs.bq_c_sz
-    # Masked boundary tiles run at most 1-2 times per q block on global layers;
-    # rolling them when there are more than 32 compute blocks keeps the hot full
-    # tile unrolled and the kernel inside IMEM at bq=1024.
-    mask_loop_unroll = 4 if apply_mask and n_qc * cfgs.model.num_kv_heads > 32 else 0
+    # Roll masked tiles once n_qc * num_kv_heads >= 32 (both bq=1024 global and
+    # bq=512 SWA with 2 KV heads) to keep the hot full tile unrolled under 48K IMEM.
+    mask_loop_unroll = 4 if apply_mask and n_qc * cfgs.model.num_kv_heads >= 32 else 0
+
+    # Interleave static KV heads (<= 2 to stay under 48K IMEM) inside one grouped
+    # 4-chunk loop and 2-chunk tail when V^T stays out of shared vt_ref (bkv <= 1536).
+    if grouped and not apply_mask and vt_ref is None and cfgs.model.num_kv_heads <= 2:
+        num_kv_heads = cfgs.model.num_kv_heads
+        kqs = [_kq(k, h, cfgs) for h in range(num_kv_heads)]
+        vts = [_vt(v, h, cfgs) for h in range(num_kv_heads)]
+
+        def q_chunk_h(h, cs):
+            kq = kqs[h]
+            vt = vts[h]
+            qt = qt_ref[h, :, cs]  # [2 * hd, lanes] fp8
+            o_t = None
+            for c0 in range(0, bkv, kc):
+                s = lax.dot_general(
+                    kq[:, c0 : c0 + kc],
+                    qt,
+                    (((0,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                ).astype(jnp.bfloat16)  # [kc, lanes]
+                p = jnp.exp2(s)  # [kc, lanes] bf16
+                part = lax.dot_general(
+                    vt[:, c0 : c0 + kc],
+                    p,
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )  # [acc rows, lanes]
+                o_t = part if o_t is None else o_t + part
+            acc_ref[h, :, cs] = acc_ref[h, :, cs] + o_t
+
+        def run_head_chunks(h, base_lanes, count):
+            for j in range(count):
+                lane0 = pl.multiple_of(base_lanes + j * lanes, lanes)
+                q_chunk_h(h, pl.ds(lane0, lanes))
+
+        live_groups = jnp.clip((q_rows + group_tokens - 1) // group_tokens, 1, n_groups)
+        n_chunks = live_groups * per_group
+        n4 = n_chunks >> 2
+        sub4_lanes = 4 * lanes
+
+        def run_group4_all_heads(i, carry):
+            bl = i * sub4_lanes
+            for h in range(num_kv_heads):
+                run_head_chunks(h, bl, 4)
+            return carry
+
+        lax.fori_loop(0, n4, run_group4_all_heads, 0)
+        if per_group % 4 != 0:
+            base_lanes = n4 * sub4_lanes
+
+            @pl.when((n_chunks & 2) != 0)
+            def _():
+                for h in range(num_kv_heads):
+                    run_head_chunks(h, base_lanes, 2)
+
+            if per_group & 1:
+                tail2_off = n_chunks & 2
+
+                @pl.when((n_chunks & 1) != 0)
+                def _():
+                    for h in range(num_kv_heads):
+                        run_head_chunks(h, base_lanes + tail2_off * lanes, 1)
+
+        return
 
     for kv_head in range(cfgs.model.num_kv_heads):
         kq = _kq(k, kv_head, cfgs)
@@ -306,18 +374,66 @@ def tile(
             live_groups = jnp.clip(
                 (q_rows + group_tokens - 1) // group_tokens, 1, n_groups
             )
-            sub = math.gcd(per_group, 2 if apply_mask else 4)
-            sub_tokens = sub * cfgs.bq_c_sz
-            sub_lanes = sub * lanes
+            if not apply_mask:
+                # 4-chunk main loop + binary tails (2-chunk, optional 1-chunk) keeps
+                # 4-chunk MXU/VPU scheduling at q >= 128 when skip_pad_q_group=64.
+                n_chunks = live_groups * per_group
+                n4 = n_chunks >> 2
+                sub4_tokens = 4 * cfgs.bq_c_sz
+                sub4_lanes = 4 * lanes
 
-            def run_group(i, carry, q_chunk=q_chunk, sub=sub):
-                for j in range(sub):
-                    bq_start = i * sub_tokens + j * cfgs.bq_c_sz
-                    lane0 = pl.multiple_of(i * sub_lanes + j * lanes, lanes)
-                    q_chunk(bq_start, pl.ds(lane0, lanes))
-                return carry
+                def run_group4(i, carry, q_chunk=q_chunk):
+                    for j in range(4):
+                        bq_start = i * sub4_tokens + j * cfgs.bq_c_sz
+                        lane0 = pl.multiple_of(i * sub4_lanes + j * lanes, lanes)
+                        q_chunk(bq_start, pl.ds(lane0, lanes))
+                    return carry
 
-            lax.fori_loop(0, live_groups * (per_group // sub), run_group, 0)
+                lax.fori_loop(0, n4, run_group4, 0)
+                if per_group % 4 != 0:
+                    base_tokens = n4 * sub4_tokens
+                    base_lanes = n4 * sub4_lanes
+
+                    @pl.when((n_chunks & 2) != 0)
+                    def _(
+                        q_chunk=q_chunk,
+                        base_tokens=base_tokens,
+                        base_lanes=base_lanes,
+                    ):
+                        for j in range(2):
+                            lane0 = pl.multiple_of(base_lanes + j * lanes, lanes)
+                            q_chunk(base_tokens + j * cfgs.bq_c_sz, pl.ds(lane0, lanes))
+
+                    if per_group & 1:
+                        tail2_off = n_chunks & 2
+
+                        @pl.when((n_chunks & 1) != 0)
+                        def _(
+                            q_chunk=q_chunk,
+                            base_tokens=base_tokens,
+                            base_lanes=base_lanes,
+                            tail2_off=tail2_off,
+                        ):
+                            lane0 = pl.multiple_of(
+                                base_lanes + tail2_off * lanes, lanes
+                            )
+                            q_chunk(
+                                base_tokens + tail2_off * cfgs.bq_c_sz,
+                                pl.ds(lane0, lanes),
+                            )
+            else:
+                sub = math.gcd(per_group, 2)
+                sub_tokens = sub * cfgs.bq_c_sz
+                sub_lanes = sub * lanes
+
+                def run_group(i, carry, q_chunk=q_chunk, sub=sub):
+                    for j in range(sub):
+                        bq_start = i * sub_tokens + j * cfgs.bq_c_sz
+                        lane0 = pl.multiple_of(i * sub_lanes + j * lanes, lanes)
+                        q_chunk(bq_start, pl.ds(lane0, lanes))
+                    return carry
+
+                lax.fori_loop(0, live_groups * (per_group // sub), run_group, 0)
         elif mask_loop_unroll and n_qc > 1:
 
             def body(i, carry, q_chunk=q_chunk):

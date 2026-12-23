@@ -31,6 +31,11 @@ GLOBAL_BQ = 1024
 DEFAULT_GLOBAL_BKV = 1024
 VALID_GLOBAL_BKV = (1024, 1536, 2048, 4096)
 SWA_BLOCKS = (512, 1024)
+# Query skip granularity in tokens for partial query blocks in packed batches:
+# 64 tokens (2 compute blocks of bq_c_sz=32) enables skip_pad_q on SWA
+# (512 / 64 = 8 >= SKIP_PAD_Q_MIN_GROUPS=4; disabled at the 256 default) and
+# eliminates 4x query padding on 64-token packed global requests.
+DEFAULT_SKIP_PAD_Q_GROUP = 64
 
 
 def global_blocks() -> tuple[int, int]:
@@ -108,6 +113,7 @@ def pp_rpa_configs(
             dynamic_kv_cache_row0=True,
             skip_zero_roll_stitch=skip_zero_roll_stitch,
             out_head_norm_eps=out_head_norm_eps,
+            skip_pad_q_group=DEFAULT_SKIP_PAD_Q_GROUP,
         ),
     )
 
