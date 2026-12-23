@@ -937,6 +937,10 @@ class TpuEnvs:
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
 
+    # DeepSeek-V4.1 request window: run SWA page moves through VMEM
+    # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
+    SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
+
     # DSV4.1: the upstream Rust radix TreeCore with its native core on the host
     # (sglang_tpu/rust_tree_core.py) instead of the Python TreeCore.
     SGLANG_TPU_DSV41_RUST_TREE_CORE = EnvBool(False)
