@@ -89,6 +89,10 @@ def _parse_host_port(addr: str) -> tuple[str, int]:
     return host, port
 
 
+def _format_host_port(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def _tensor_nbytes(spec: ReceiveSpec) -> int:
     shape = spec.global_shape if spec.gather_on_tp else spec.local_shape
     return int(torch.Size(shape).numel()) * spec.dtype.itemsize
@@ -372,9 +376,19 @@ class TpuDeltaReceiver:
                 receiver._serve_connection(self.request)
 
         try:
-            self._server = _ThreadedTCPServer((bind_ip, 0), _Handler)
+            bind_host = bind_ip.strip("[]")
+            server_cls = (
+                type(
+                    "_IPv6ThreadedTCPServer",
+                    (_ThreadedTCPServer,),
+                    {"address_family": socket.AF_INET6},
+                )
+                if ":" in bind_host
+                else _ThreadedTCPServer
+            )
+            self._server = server_cls((bind_host, 0), _Handler)
             host, port = self._server.server_address[:2]
-            self._data_addr = f"{host}:{port}"
+            self._data_addr = _format_host_port(host, port)
             server_thread = threading.Thread(
                 target=self._server.serve_forever,
                 name=f"tpu-delta-tcp-{job_name}-{tp_rank}",
@@ -549,6 +563,7 @@ class TpuDeltaReceiver:
                 self._close_relay_sock()
                 return
             active = item.active
+            raw: bytes | memoryview = b""
             try:
                 with self._cond:
                     still_active = (
@@ -631,6 +646,7 @@ class TpuDeltaReceiver:
                     )
                     self._record_error(active, exc)
             finally:
+                raw = b""
                 with self._cond:
                     active.relay_pending -= 1
                     self._cond.notify_all()
