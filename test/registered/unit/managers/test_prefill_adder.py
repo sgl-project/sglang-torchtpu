@@ -213,14 +213,14 @@ class TestPrefillAdder(CustomTestCase):
         defaults["token_to_kv_pool_allocator"].swa_page_size = defaults["page_size"]
         return PrefillAdder(**defaults)
 
-    def _continuation_adder(self, rem_chunk_tokens=512):
+    def _continuation_adder(self, rem_chunk_tokens=512, *, page_size=128):
         self.mock_tree_cache.supports_mamba.return_value = False
         self.mock_tree_cache.supports_prefix_sharing.return_value = False
         self.mock_token_allocator.available_size.return_value = 65536
         self.mock_token_allocator.full_available_size.return_value = 65536
         return self.create_adder(
             self.create_running_batch(),
-            page_size=128,
+            page_size=page_size,
             rem_chunk_tokens=rem_chunk_tokens,
         )
 
@@ -254,6 +254,26 @@ class TestPrefillAdder(CustomTestCase):
         adder.add_one_req(req, False, align)
         self.assertEqual(adder.can_run_list, [req])
         self.assertEqual(chunk, expected)
+
+    @parameterized.expand([("below_floor", 256, 8192), ("at_floor", 384, 384)])
+    def test_short_head_with_late_replay_hit(self, _, short, expected):
+        req = self._continuation_candidate(448)
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.chunked_reqs = []
+        scheduler.waiting_queue = [req]
+        with (
+            get_context().override_server_args(enable_encoder_swa_bounded_replay=True),
+            envs.SGLANG_SHORT_HEAD_PREFILL_CHUNK_SIZE.override(short),
+            envs.SGLANG_SHORT_HEAD_PREFILL_MAX_TOKENS.override(512),
+        ):
+            chunk = scheduler._short_head_chunk_size(8192, page_size=256)
+            # Prefix matching can happen after the scheduler sets the cap.
+            req.prefix_len = 256
+            adder = self._continuation_adder(rem_chunk_tokens=chunk, page_size=256)
+            adder.add_one_req(req, False, None)
+            self.assertEqual(adder.can_run_list, [req])
+            self.assertEqual((req.extend_len, adder.log_replay_tokens), (192, 128))
+            self.assertEqual(chunk, expected)
 
     def test_chunked_admission_respects_existing_continuation(self):
         for has_chunked_req in (False, True):

@@ -37,7 +37,11 @@ class TestShortHeadPrefillChunk(unittest.TestCase):
         s.chunked_reqs = [] if chunked_req is None else [chunked_req]
         s.waiting_queue = list(waiting)
         a, b = _envs(short, limit)
-        with a, b:
+        with (
+            a,
+            b,
+            get_context().override_server_args(enable_encoder_swa_bounded_replay=False),
+        ):
             return s._short_head_chunk_size(full, page_size=128)
 
     # Guards: the cap only ever shrinks the chunk, and only when it is on.

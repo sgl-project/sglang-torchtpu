@@ -372,6 +372,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
+from sglang.srt.model_executor.encoder_swa_replay import MAX_REPLAY_TOKENS
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
@@ -4824,8 +4825,12 @@ class Scheduler(
         short = envs.SGLANG_SHORT_HEAD_PREFILL_CHUNK_SIZE.get()
         if chunked_prefill_size is None or not 0 < short < chunked_prefill_size:
             return chunked_prefill_size
-        # A smaller cap can round down to zero on every admission attempt.
-        if short < chunk_granule(page_size, self.truncation_align_size):
+        # A prefix hit may only be discovered after choosing the cap. Leave
+        # room for one aligned cut even after replay consumes its share.
+        min_chunk = chunk_granule(page_size, self.truncation_align_size)
+        if get_exec().features.enable_encoder_swa_bounded_replay:
+            min_chunk += MAX_REPLAY_TOKENS
+        if short < min_chunk:
             return chunked_prefill_size
         head = self.chunked_req
         others = len(self.waiting_queue)
