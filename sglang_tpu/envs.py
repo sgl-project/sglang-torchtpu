@@ -1067,6 +1067,13 @@ class TpuEnvs:
     # blocks when transfer_queue is empty. 0.0 (default) disables.
     SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE = EnvFloat(0.0)
 
+    # Reserve this many Tier-0 (HBM-warm or short <=16k) bypass slots on
+    # disaggregated Decode so warm follow-up turns are never locked out when
+    # Lane C (DRAM-warm / heavy cold) hits MAX_INFLIGHT_PREALLOC or its HBM
+    # hard cap while active Decode full_token_usage stays below 0.90.
+    # 0 (default) preserves single-lane prealloc behavior.
+    SGLANG_TPU_DECODE_PREALLOC_TIER0_BYPASS_SLOTS = EnvInt(0)
+
     # Cap summed sequence length (tokens: sum(len(origin_input_ids) + len(output_ids)))
     # across Decode's running batch when admitting new prebuilt requests, keeping
     # step time flat across short and long contexts so p50-vs-p90 interactivity gap

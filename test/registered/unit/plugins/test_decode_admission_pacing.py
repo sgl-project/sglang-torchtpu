@@ -1118,3 +1118,199 @@ def test_sigma_seq_prealloc_hysteresis_and_swa_usage_guard():
     admitted4, _ = wrapper(_fake_move_preallocated, q, dst)
     assert [dr.req.rid for dr in admitted4] == ["t1", "t2"]
     assert q._tpu_prealloc_state.sigma_prealloc_paused is False
+
+
+@pytest.mark.parametrize(
+    ("inflight_lane_c", "prealloc_tokens", "full_usage", "expected_rids"),
+    [
+        # Lane C saturated (inflight == 24) with healthy HBM: Tier-0 bypasses up
+        # to per_step_cap=2 while Tier-1/2 stay blocked.
+        (24, 300_000, 0.70, ["t0-a", "t0-b"]),
+        # Lane C HBM hard-capped (>= 0.72 at ratio=0.60): Tier-0 still sails
+        # through while Tier-1/2 pause.
+        (10, 740_000, 0.75, ["t0-a", "t0-b"]),
+        # Active full_usage >= 0.90 pauses Tier-0 bypass too (safety guard).
+        (24, 300_000, 0.91, []),
+        # Lane C open (< 24, prealloc < 0.50, usage < 0.85): Tier-0 precedes
+        # Tier-1/2 within per_step_cap=3.
+        (10, 300_000, 0.70, ["t0-a", "t0-b", "t1-warm"]),
+    ],
+)
+def test_two_lane_tier0_bypass_never_locks_out_below_90pct_usage(
+    inflight_lane_c: int,
+    prealloc_tokens: int,
+    full_usage: float,
+    expected_rids: list[str],
+):
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue(
+        [_make_decode_req("prime-s1", 100_000, session_id="s1")]
+    )
+    q.scheduler.max_total_num_tokens = 1_000_000
+    q.scheduler.pool_stats_observer = SimpleNamespace(
+        get_pool_stats=lambda: SimpleNamespace(full_token_usage=full_usage)
+    )
+    q.pre_allocated_token_counts = lambda: (prealloc_tokens, {})
+
+    per_step = 3 if inflight_lane_c == 10 and prealloc_tokens == 300_000 else 2
+    wrapper = make_prealloc_inflight_cap(
+        24,
+        warm_first=True,
+        max_cold_inflight=3,
+        max_dram_warm_inflight=8,
+        max_prealloc_per_step=per_step,
+        max_prealloc_hbm_ratio=0.60,
+        max_full_usage=0.85,
+        tier0_bypass_slots=8,
+        cold_token_threshold=16384,
+    )
+    admitted0, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted0] == ["prime-s1"]
+    dst.remove_items(admitted0)
+
+    # Seed Lane-C inflight transfers.
+    for i in range(inflight_lane_c):
+        dst._items.append(_make_decode_req(f"inflight-{i}", 100_000))
+
+    q.queue._items.extend(
+        [
+            _make_decode_req("t2-cold", 150_000, session_id="s-cold"),
+            _make_decode_req("t1-warm", 102_000, session_id="s1"),
+            _make_decode_req("t0-b", 6_000, session_id="s-b"),
+            _make_decode_req("t0-a", 4_000, session_id="s-a"),
+        ]
+    )
+    admitted, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted] == expected_rids
+
+
+def test_two_lane_aging_stays_inside_lane_c_and_tier0_cap_is_bounded():
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue(
+        [_make_decode_req("prime-s1", 100_000, session_id="s1")]
+    )
+    q.scheduler.max_total_num_tokens = 1_000_000
+    q.scheduler.pool_stats_observer = SimpleNamespace(
+        get_pool_stats=lambda: SimpleNamespace(full_token_usage=0.60)
+    )
+    q.pre_allocated_token_counts = lambda: (100_000, {})
+
+    wrapper = make_prealloc_inflight_cap(
+        4,
+        warm_first=True,
+        max_cold_inflight=1,
+        max_dram_warm_inflight=2,
+        tier0_bypass_slots=2,
+        cold_token_threshold=16384,
+        max_cold_aging_skips=2,
+    )
+    admitted0, _ = wrapper(_fake_move_preallocated, q, dst)
+    dst.remove_items(admitted0)
+
+    # Fill Lane C to its cap (4) so Lane C is closed; aged cold must NOT steal
+    # Tier-0's 2 bypass slots, and Tier-0 caps cleanly at 2 in-flight.
+    for i in range(4):
+        dst._items.append(_make_decode_req(f"lc-{i}", 100_000))
+
+    q.queue._items.extend(
+        [
+            _make_decode_req("c-aged", 200_000, session_id="s-cold"),
+            _make_decode_req("t0-1", 4_000, session_id="a"),
+            _make_decode_req("t0-2", 5_000, session_id="b"),
+            _make_decode_req("t0-3", 6_000, session_id="c"),
+        ]
+    )
+    # Artificially age c-aged past 2x aging_skips while Lane C is full.
+    admitted1, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted1] == ["t0-1", "t0-2"]
+    assert q._tpu_prealloc_state.tier0_rids == {"t0-1", "t0-2"}
+
+    # Tier-0 bypass slots are now full (2/2) and Lane C is closed -> t0-3 & c-aged wait.
+    q._tpu_prealloc_state.dispatch_count += 10
+    admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert admitted2 == []
+
+    # Free 2 Lane-C slots so Lane C reopens (2 open slots left to reach 4+2=6):
+    # Tier-0 (t0-3) still precedes aged cold (c-aged), while c-aged promotes
+    # ahead of Tier-1 (t1-warm) and total inflight stays strictly bounded at 6.
+    dst._items[:] = dst._items[2:]
+    q.queue._items.append(_make_decode_req("t1-warm", 102_000, session_id="s1"))
+    admitted3, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted3] == ["t0-3", "c-aged"]
+    assert len(dst) == 6
+
+
+def test_deterministic_probe_cache_recheck_cadence_and_scan_cap(monkeypatch):
+    import sglang_tpu.hooks.decode_admission_pacing as mod
+
+    probe_calls: list[str] = []
+
+    def _spy_hbm_probe(tree_cache, req):
+        probe_calls.append(req.rid)
+        return 0
+
+    monkeypatch.setattr(mod, "_probe_hbm_prefix_len", _spy_hbm_probe)
+
+    # 1. Cached RadixKey object is reused without rebuilding.
+    req = _make_decode_req("key-test", 1024).req
+    tree_core = SimpleNamespace(is_eagle=False)
+    k1 = mod._make_aligned_probe_key(tree_core, req, 256)
+    k2 = mod._make_aligned_probe_key(tree_core, req, 256)
+    assert k1 is k2
+
+    # 2. Occupy the single cold slot so queued cold reqs remain across 9 steps.
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue(
+        [_make_decode_req("c-active", 100_000, session_id="s-act")]
+    )
+    wrapper = make_prealloc_inflight_cap(
+        32,
+        warm_first=True,
+        max_cold_inflight=1,
+        max_dram_warm_inflight=4,
+        tier0_bypass_slots=4,
+        cold_token_threshold=16384,
+    )
+    admitted0, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted0] == ["c-active"]
+    probe_calls.clear()
+
+    # Enqueue 20 heavy cold prompts: step 1 probes at most 16 (_PROBE_MAX_SCAN_ITEMS).
+    for i in range(20):
+        q.queue._items.append(
+            _make_decode_req(f"c-{i}", 100_000 + i, session_id=f"s-{i}")
+        )
+    wrapper(_fake_move_preallocated, q, dst)
+    assert len(probe_calls) == mod._PROBE_MAX_SCAN_ITEMS
+    assert probe_calls == [f"c-{i}" for i in range(16)]
+
+    # Step 2 probes only the remaining 4 uncached prompts (the first 16 hit cache!).
+    probe_calls.clear()
+    wrapper(_fake_move_preallocated, q, dst)
+    assert probe_calls == [f"c-{i}" for i in range(16, 20)]
+
+    # Steps 3..8: zero tree probes (all 20 are within the 8-step cache window!).
+    probe_calls.clear()
+    for _ in range(6):
+        wrapper(_fake_move_preallocated, q, dst)
+    assert probe_calls == []
+
+    # Step 9 (step 1 + 8): first 16 expire deterministically and re-probe once.
+    wrapper(_fake_move_preallocated, q, dst)
+    assert len(probe_calls) == mod._PROBE_MAX_SCAN_ITEMS
+
+
+def test_hook_specs_registers_tier0_bypass_slots():
+    specs = hook_specs(
+        max_admit_per_step=0,
+        max_inflight_prealloc=0,
+        prealloc_warm_first=False,
+        max_cold_inflight_prealloc=0,
+        max_dram_warm_inflight_prealloc=0,
+        max_prealloc_per_step=0,
+        max_prealloc_hbm_ratio=0.0,
+        prealloc_max_full_usage=0.0,
+        prealloc_tier0_bypass_slots=8,
+    )
+    assert len(specs) == 1
+    assert specs[0][0].endswith(".move_preallocated")
