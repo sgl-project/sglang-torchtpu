@@ -2238,10 +2238,10 @@ class TpuSRTPlatform(SRTPlatform):
 
         # TBO, hisparse and beam search have no TPU path, so they need no opt-out.
         allocator = batch.token_to_kv_pool_allocator
-        # Pipeline stages pad prefill to the same buckets, so host-pad it too. A
-        # PD decode server's prebuilt first token keeps the device placement.
+        # Pipeline stages and DCP pad prefill to the same buckets, so host-pad it
+        # too. A PD decode server's prebuilt first token keeps the device placement.
         staged = _can_stage_forward_metadata(batch) or (
-            _can_stage_forward_metadata(batch, allow_pipeline_parallel=True)
+            _can_stage_forward_metadata(batch, prefill_placement=True)
             and batch.forward_mode == ForwardMode.EXTEND
         )
         checks = (
