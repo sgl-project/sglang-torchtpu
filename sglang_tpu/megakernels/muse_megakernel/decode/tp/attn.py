@@ -708,39 +708,72 @@ def run_attention_requests(k: KernelCtx, geo, l, n_req_live):
 
         return
     if _use_swa_4req(k, geo):
-        n_quads = jax.lax.shift_right_logical(n_req_live, 2)
+        # Single unified request loop (quad -> pair -> single) with one hoisted
+        # lookahead prefetch and one single-request fallback body. Eliminating the
+        # two duplicate single-request fallbacks inside quad/pair frees ~2,900
+        # outer-loop IMEM bundles and upgrades mixed 4+5 quads into fast pairs.
+        def _swa_cond(state):
+            j, _ = state
+            return j < n_req_live
 
-        def quad_loop(q_idx, carry):
-            _request_swa_quad_body(k, geo, l, jax.lax.shift_left(q_idx, 2), n_req_live)
-            return carry
+        def _swa_step(state):
+            j, prefetched_hi = state
+            if k.c.n_req > 8:
+                need_pre = (prefetched_hi - j <= 4) & (prefetched_hi < n_req_live)
 
-        jax.lax.fori_loop(0, n_quads, quad_loop, 0)
-        rem_lo = jax.lax.shift_left(n_quads, 2)
-        rem = n_req_live - rem_lo
+                def _do_pre():
+                    nxt_hi = jnp.minimum(prefetched_hi + 4, n_req_live)
+                    with _scope("kv_prologue"):
+                        _swa_issue_requests(k, geo, l, prefetched_hi, nxt_hi)
+                    return nxt_hi
 
-        # Every remainder request in [rem_lo, n_req_live) was already prefetched by
-        # kv_prologue_step (if n_req_live <= 8) or by quad (rem_lo // 4) - 1 >= 1
-        # (if n_req_live > 8): skip_prefetch=True avoids emitting duplicate 46-way
-        # layer dispatch trees (~4,400 static bundles each).
-        # Decompose rem in {0, 1, 2, 3} into an optional 2-request pair (rem >= 2,
-        # e.g. bs=10, 11, 14, 15) followed by an optional 1-request tail (rem & 1 != 0,
-        # at j = rem_lo for rem == 1 or j = rem_lo + 2 for rem == 3). Both rem_lo and
-        # rem_lo + 2 are even, keeping r0 = j * 4 8-row aligned for paired writes.
-        @pl.when(rem >= 2)
-        def _():
-            _request_swa_pair_body(k, geo, l, rem_lo, n_req_live, skip_prefetch=True)
+                prefetched_hi = jax.lax.cond(need_pre, _do_pre, lambda: prefetched_hi)
 
-        @pl.when(jnp.bitwise_and(rem, 1) != 0)
-        def _():
-            _request_swa_attention_body(
-                k,
-                geo,
-                l,
-                rem_lo + jnp.bitwise_and(rem, 2),
-                n_req_live,
-                skip_prefetch=True,
-            )
+            even_j = jnp.bitwise_and(j, 1) == 0
+            j_even = jnp.bitwise_and(j, -2)
+            can_quad = even_j & (j + 4 <= n_req_live)
+            can_pair = even_j & (j + 2 <= n_req_live)
 
+            def _try_quad():
+                ok = _request_swa_quad_body(
+                    k,
+                    geo,
+                    l,
+                    j_even,
+                    n_req_live,
+                    skip_prefetch=True,
+                    return_handled=True,
+                )
+                return jnp.where(ok, jnp.int32(4), jnp.int32(0))
+
+            def _try_pair():
+                ok = _request_swa_pair_body(
+                    k,
+                    geo,
+                    l,
+                    j_even,
+                    n_req_live,
+                    skip_prefetch=True,
+                    return_handled=True,
+                )
+                return jnp.where(ok, jnp.int32(2), jnp.int32(0))
+
+            step = jax.lax.cond(can_quad, _try_quad, lambda: jnp.int32(0))
+            step = jax.lax.cond((step == 0) & can_pair, _try_pair, lambda: step)
+
+            @pl.when(step == 0)
+            def _do_single():
+                _request_swa_attention_body(
+                    k, geo, l, j, n_req_live, skip_prefetch=True
+                )
+
+            step = jnp.where(step == 0, jnp.int32(1), step)
+            return j + step, prefetched_hi
+
+        init_pre = (
+            jnp.minimum(n_req_live, jnp.int32(8)) if k.c.n_req > 8 else n_req_live
+        )
+        jax.lax.while_loop(_swa_cond, _swa_step, (jnp.int32(0), init_pre))
         return
     if _use_swa_2req(k, geo):
         n_pairs = jax.lax.shift_right_logical(n_req_live, 1)
@@ -3900,7 +3933,16 @@ def _request_swa_attention_body(
                 S["attn_buf"][pl.ds(r0 + t, 1), :] = out_all[t : t + 1, :]
 
 
-def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
+def _request_swa_quad_body(
+    k: KernelCtx,
+    geo,
+    l,
+    j0,
+    n_req_live,
+    *,
+    skip_prefetch: bool = False,
+    return_handled: bool = False,
+):
     """4-request quad SAL-FP8 SWA step for ``q == 4`` (``[j0, j0 + 4)``).
 
     Waits all 16 prefetched window chunks at cycle 0, then executes 32 direct
@@ -3908,6 +3950,16 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
     barrier-free block with zero ``q2_blk`` zero-padding, pure-register chunk state
     (0 spills), overlapped per-request ``own_rows``, and merged 8-vrot ``[8, 1024]``
     ``attn_buf`` stores per pair.
+
+    Args:
+        k: KernelCtx for the active decode step.
+        geo: SWA layer geometry (chunk pages, ring depth).
+        l: Layer index.
+        j0: First request index of the quad (must be even so ``r0 = j0 * 4`` is 8-row aligned).
+        n_req_live: Number of live requests in the current step.
+        skip_prefetch: When True, omit lookahead KV DMA issue (caller handles prefetch).
+        return_handled: When True, omit the 4-single fallback and return a bool indicating
+            whether the fast 4-chunk or 5-chunk quad path executed.
     """
     S = k.S
     c = k.c
@@ -3943,7 +3995,7 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
 
     # 8-request prologue already issued [0..7]; at j0 = 4, 8, ... requests [0..j0-1]
     # are consumed, so issuing [j0+4, min(j0+8, n_req_live)) keeps <= 48 <= 64 slots live.
-    if c.n_req > 8:
+    if (not skip_prefetch) and c.n_req > 8:
 
         @pl.when((j0 >= 4) & (j0 + 4 < n_req_live))
         def _():
@@ -4348,6 +4400,26 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
         _own_and_store_pair(r0, 1536, 0, 1)
         _own_and_store_pair(r0_hi, 1664, 2, 3, ac_hi_reg=ac_cur)
 
+    if return_handled:
+
+        def _run_quad_ret(nc: int):
+            _run_quad_q4(nc)
+            return jnp.bool_(True)
+
+        if W >= 5:
+            return jax.lax.cond(
+                all4_fast_4,
+                lambda: _run_quad_ret(4),
+                lambda: jax.lax.cond(
+                    all4_fast_5,
+                    lambda: _run_quad_ret(5),
+                    lambda: jnp.bool_(False),
+                ),
+            )
+        return jax.lax.cond(
+            all4_fast_4, lambda: _run_quad_ret(4), lambda: jnp.bool_(False)
+        )
+
     if W >= 5:
         jax.lax.cond(
             all4_fast_4,
@@ -4361,7 +4433,14 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
 
 
 def _request_swa_pair_body(
-    k: KernelCtx, geo, l, j0, n_req_live, *, skip_prefetch: bool = False
+    k: KernelCtx,
+    geo,
+    l,
+    j0,
+    n_req_live,
+    *,
+    skip_prefetch: bool = False,
+    return_handled: bool = False,
 ):
     """Paired 2-request SAL-FP8 SWA step for adjacent requests ``(j0, j0 + 1)``.
 
@@ -4379,6 +4458,8 @@ def _request_swa_pair_body(
         n_req_live: Number of live requests in the current step.
         skip_prefetch: When True, skip issuing lookahead KV DMAs (used for quad-loop tail
             requests whose windows were already prefetched by the prologue or prior quad).
+        return_handled: When True, omit the 2-single fallback and return a bool indicating
+            whether the fast paired path executed.
     """
     S = k.S
     c = k.c
@@ -4958,6 +5039,30 @@ def _request_swa_pair_body(
             pos_list0,
             0,
             w2_ls[:, pl.ds(4 * LANE, LANE)],
+        )
+
+    if return_handled:
+
+        def _run_pair_ret(fn):
+            fn()
+            return jnp.bool_(True)
+
+        if q == 4 and W >= 5:
+            return jax.lax.cond(
+                both_fast_4,
+                lambda: _run_pair_ret(lambda: _run_paired_q4(4)),
+                lambda: jax.lax.cond(
+                    both_fast_5,
+                    lambda: _run_pair_ret(lambda: _run_paired_q4(5)),
+                    lambda: jnp.bool_(False),
+                ),
+            )
+        return jax.lax.cond(
+            both_fast_4,
+            lambda: _run_pair_ret(
+                (lambda: _run_paired_q4(4)) if q == 4 else _run_paired_fast4_q8
+            ),
+            lambda: jnp.bool_(False),
         )
 
     if q == 4 and W >= 5:
