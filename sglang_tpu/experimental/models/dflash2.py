@@ -11,8 +11,8 @@ from collections.abc import Callable
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.compilation.compiled_op import compiled_op
 from sglang.srt.models.dflash import CandidateSelector, DFlash2DraftModel
+from sglang_tpu.compilation.compiled_op import compiled_op
 from sglang_tpu.experimental.speculative.spec_ops import (
     STREAM_DRAFT,
     hash_uniforms,

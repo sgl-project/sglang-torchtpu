@@ -11,7 +11,6 @@ from typing import List, NamedTuple, Optional
 
 import torch
 
-from sglang.srt.compilation.compiled_op import compiled_op
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import DistributedTopKBackend
 from sglang.srt.layers.logprob_processor import LogprobResult, OutputLogprobProcessor
@@ -27,6 +26,7 @@ from sglang.srt.layers.sampler import (
 from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang_tpu.compilation.compiled_op import compiled_op
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.fused_eager import fused_eager_ops, submit
