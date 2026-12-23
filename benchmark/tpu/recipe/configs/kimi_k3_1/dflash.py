@@ -70,6 +70,11 @@ def with_dflash(config, concurrency: int, *, draft=DRAFT, block=None) -> dict:
             "SGLANG_TPU_DFLASH_DRAFT_KV_RING": "1",
         }
     )
+    if config["server_args"].get("enable_hierarchical_cache"):
+        # A host KV tier frees pages behind the KV free fence, which DFlash
+        # retires through the async copy worker's draft-tail copy
+        # (sglang_tpu/kv_free_fence.py); the server recipe turns the worker off.
+        config["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"] = "1"
     return config
 
 
