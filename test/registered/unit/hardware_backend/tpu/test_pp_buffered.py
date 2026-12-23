@@ -340,6 +340,36 @@ class TestPPBufferedHandoffBounds(unittest.TestCase):
         handoff.close()
         self.assertEqual(handoff.sent, 3)
 
+    def test_deferred_send_backpressure_allows_retirement_before_wait(self):
+        net = FakeNet()
+        gate = threading.Event()
+        handoff = make_handoff(0, 2, net, depth=2, send_gate=gate)
+        peer = FakeTransport(net, 11)
+        for transfer in range(1, 4):
+            peer.recv_list([torch.empty((8, HIDDEN))], src=10, tag=transfer)
+        queued = threading.Event()
+        retired = threading.Event()
+
+        def produce():
+            for step in range(3):
+                handoff.begin_iteration(True)
+                handoff.end_iteration(outgoing(0, step, 8, 0), wait_for_room=step < 2)
+            queued.set()
+            handoff.wait_send_slot()
+            retired.set()
+
+        producer = threading.Thread(target=produce)
+        producer.start()
+        try:
+            self.assertTrue(queued.wait(timeout=10))
+            self.assertFalse(retired.wait(timeout=0.1))
+        finally:
+            gate.set()
+            producer.join(timeout=10)
+            handoff.close()
+        self.assertTrue(retired.is_set())
+        self.assertEqual(handoff.sent, 3)
+
     def test_aux_of_another_dtype_is_refused(self):
         handoff = make_handoff(0, 2, FakeNet(), num_aux=1, aux_dtype=torch.bfloat16)
         with self.assertRaises(ValueError):

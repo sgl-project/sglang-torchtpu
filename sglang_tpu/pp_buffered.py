@@ -54,10 +54,10 @@ submits the ops that produce the outgoing tensors and queues the transfer;
 the helper waits until the tensors exist on the device (a send reads the
 device buffer as it stands), sends them and waits until the copies are done,
 keeping the tensors alive until then. A send returns only once the receiver
-has posted the matching receive. At most ``depth`` transfers wait in a
-stage's queue, the one being sent included; ``end_iteration`` blocks until
-there is room, which bounds the memory a stage that runs ahead holds for its
-outputs.
+has posted the matching receive. At most ``depth`` transfers remain in the
+queue at the next launch, including the one being sent. While retiring a
+previous result the scheduler can queue one more, using the storage already
+reserved for the forward it just launched.
 """
 
 import logging
@@ -637,10 +637,18 @@ class PPBufferedHandoff:
         # (A program's output, not clone(): see _to_wire.)
         return tuple(x if x._base is None else x * self._one(x.dtype) for x in outgoing)
 
-    def end_iteration(self, tensors: dict[str, torch.Tensor] | None) -> None:
+    def end_iteration(
+        self,
+        tensors: dict[str, torch.Tensor] | None,
+        *,
+        wait_for_room: bool = True,
+    ) -> None:
         """After the forward (``tensors`` = its outgoing activations; None
         without a forward or on the last stage): queue them for the next
-        stage."""
+        stage. When ``wait_for_room=False``, allow the already-budgeted
+        ``depth + 1``-th outgoing transfer to enter the queue immediately so
+        the caller can retire the completed earlier micro-batch before calling
+        ``wait_send_slot()``."""
         self._raise_send_failure()
         if not self._has_batch:
             if tensors is not None:
@@ -671,27 +679,43 @@ class PPBufferedHandoff:
             )
         outgoing = tuple(self._to_wire(x) for x in outgoing)
         self._transport.flush(outgoing)
-        self._queue_send(self._current, outgoing)
+        self._queue_send(self._current, outgoing, wait_for_room=wait_for_room)
 
     # -- sending --------------------------------------------------------------
-    def _queue_send(self, transfer: int, outgoing: tuple[torch.Tensor, ...]) -> None:
+    def _queue_send(
+        self,
+        transfer: int,
+        outgoing: tuple[torch.Tensor, ...],
+        *,
+        wait_for_room: bool = True,
+    ) -> None:
         if self._thread is None:
             self._thread = threading.Thread(
                 target=self._send_loop, name="pp-buffered-send", daemon=True
             )
             self._thread.start()
+        limit = self.depth if wait_for_room else self.depth + 1
         with self._cv:
-            if len(self._sends) >= self.depth and self._error is None:
-                with torch.profiler.record_function("pp_buffered_full"):
-                    self._cv.wait_for(
-                        lambda: len(self._sends) < self.depth or self._error is not None
-                    )
-            if self._error is not None:
-                raise RuntimeError(
-                    f"buffered hand-off stage {self.rank}: the send thread failed"
-                ) from self._error
+            self._wait_below(limit)
             self._sends.append((transfer, outgoing))
             self._cv.notify_all()
+
+    def _wait_below(self, limit: int) -> None:
+        """Called with the send condition held."""
+        if len(self._sends) >= limit and self._error is None:
+            with torch.profiler.record_function("pp_buffered_full"):
+                self._cv.wait_for(
+                    lambda: len(self._sends) < limit or self._error is not None
+                )
+        if self._error is not None:
+            raise RuntimeError(
+                f"buffered hand-off stage {self.rank}: the send thread failed"
+            ) from self._error
+
+    def wait_send_slot(self) -> None:
+        """Restore the depth bound before the next forward builds its output."""
+        with self._cv:
+            self._wait_below(self.depth + 1)
 
     def _send(self, transfer: int, outgoing: tuple[torch.Tensor, ...]) -> None:
         """Sends one transfer once its tensors exist on the device and returns

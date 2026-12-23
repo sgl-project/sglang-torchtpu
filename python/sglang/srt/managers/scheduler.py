@@ -5473,9 +5473,9 @@ class Scheduler(
         self.invariant_checker.run(CheckPhase.RESULT, batch)
         batch.drop_inflight_step()
         # The pages freed while the forward ran join the free lists. Every
-        # result processor has already synchronized an event recorded behind
-        # the step's `forward_done`: its `copy_done`, or on a pipeline stage its
-        # `d2h_event` (see `_pp_result_done_event`).
+        # result processor has already synchronized an event at or behind the
+        # step's `forward_done`: its `copy_done`, or on a pipeline stage its
+        # `d2h_event` (see `_pp_output_done_event`).
         forward_steps = forward_steps_of(
             getattr(self, "token_to_kv_pool_allocator", None)
         )
@@ -6058,6 +6058,16 @@ class Scheduler(
         batch_result: GenerationBatchResult,
     ) -> None:
         """Stash this iter's relay payload for next iter's resolve_forward_inputs."""
+        if (
+            self._pp_wave is not None
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+            and batch.beam_tail is None
+            and self.uocr_runtime is None
+            and batch_result.next_draft_input is None
+        ):
+            # A PD prefill worker never runs decode/mixed steps that gather from
+            # future_map.output_tokens_buf.
+            return
         if self.spec_algorithm.is_ngram():
             if batch_result.next_draft_input is not None:
                 payload = RelayPayload.from_ngram(batch_result.next_draft_input)
