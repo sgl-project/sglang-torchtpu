@@ -107,7 +107,12 @@ def summarize(path, chips):
     }
     aggregate = path / "profile_export_aiperf.json"
     if aggregate.is_file():
-        meta = json.loads(aggregate.read_text()).get("metadata") or {}
+        agg = json.loads(aggregate.read_text())
+        meta = agg.get("metadata") or {}
+        # aiperf per-user e2e tok/s; its p10 is the p90 (lower-tail) e2e-normalized interactivity.
+        summary["p90_e2e_norm_interactivity"] = (
+            agg.get("e2e_output_token_throughput") or {}
+        ).get("p10")
         summary["submission_valid"] = meta.get("submission_valid")
         if meta.get("submission_invalid_reasons"):
             summary["submission_invalid_reasons"] = meta["submission_invalid_reasons"]
