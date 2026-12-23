@@ -155,16 +155,27 @@ def _pack_int8_scaled(x, amax=None):
         jnp.zeros_like(amax),
         jnp.float32(127.0) / jnp.maximum(amax, jnp.float32(1e-30)),
     )
+    hw_pack = x.ndim == 2 and x.shape[0] % 8 == 0
     cols = []
     for c0 in range(0, n, LANE):
-        w = None
-        for b in range(4):
-            xb = x[..., b * n + c0 : b * n + c0 + LANE]
-            xb32 = xb if xb.dtype == jnp.float32 else xb.astype(jnp.float32)
-            qb = jnp.clip(jnp.rint(xb32 * inv), -127.0, 127.0).astype(jnp.int32)
-            ub = jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF)
-            w = ub if b == 0 else (w | (ub << (8 * b)))
-        cols.append(w)
+        if hw_pack:
+            qs = []
+            for b in range(4):
+                xb = x[..., b * n + c0 : b * n + c0 + LANE]
+                xb32 = xb if xb.dtype == jnp.float32 else xb.astype(jnp.float32)
+                qs.append(
+                    jnp.clip(jnp.rint(xb32 * inv), -127.0, 127.0).astype(jnp.int32)
+                )
+            cols.append(pltpu.pack_elementwise(tuple(qs), packed_dtype=jnp.int8))
+        else:
+            w = None
+            for b in range(4):
+                xb = x[..., b * n + c0 : b * n + c0 + LANE]
+                xb32 = xb if xb.dtype == jnp.float32 else xb.astype(jnp.float32)
+                qb = jnp.clip(jnp.rint(xb32 * inv), -127.0, 127.0).astype(jnp.int32)
+                ub = jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF)
+                w = ub if b == 0 else (w | (ub << (8 * b)))
+            cols.append(w)
     cols.append(jax.lax.bitcast_convert_type(sc, jnp.uint32))
     return jnp.concatenate(cols, axis=-1)
 
@@ -231,13 +242,13 @@ def _pack_y_staged(y_ref, row0: int, nrows_strip: int, He: int, c: MKConfig, ama
         )
         cols = []
         for c0 in range(0, n, LANE):
-            w = None
+            qs = []
             for b in range(4):
                 xb32 = _read_slice(b * n + c0, LANE).astype(jnp.float32)
-                qb = jnp.clip(jnp.rint(xb32 * inv), -127.0, 127.0).astype(jnp.int32)
-                ub = jax.lax.bitcast_convert_type(qb, jnp.uint32) & jnp.uint32(0xFF)
-                w = ub if b == 0 else (w | (ub << (8 * b)))
-            cols.append(w)
+                qs.append(
+                    jnp.clip(jnp.rint(xb32 * inv), -127.0, 127.0).astype(jnp.int32)
+                )
+            cols.append(pltpu.pack_elementwise(tuple(qs), packed_dtype=jnp.int8))
         cols.append(jax.lax.bitcast_convert_type(sc, jnp.uint32))
         return jnp.concatenate(cols, axis=-1)
     step = min(half, 256)
@@ -293,26 +304,45 @@ def _add_unpacked_y_tiles(ysum_tiles, w_ref, c: MKConfig):
 def _combine_row_to_yn_f32(
     ysum_tiles, is_live, smr, pw_row: int, stage_ref, dst_row0, c: MKConfig
 ):
-    """Apply post-expert RMSNorm on ``ysum_tiles`` and stage f32 ``ysc * nrm [K, He]`` in ``stage_ref``."""
+    """Apply post-expert RMSNorm on ``ysum_tiles`` and stage f32 ``ysc * nrm [K, He]`` in ``stage_ref``.
+
+    Args:
+        ysum_tiles: ``He // LANE`` float32 tiles of shape ``[K, LANE]`` summed across TP ranks.
+        is_live: Scalar bool predicate indicating whether this row is below ``n_live``.
+        smr: Small-weights VMEM ref holding ``post_expert_w`` at ``pw_row``.
+        pw_row: Row index of ``post_expert_w`` inside ``smr``.
+        stage_ref: VMEM f32 ref ``[>= dst_row0 + K, He]`` receiving normalized outputs.
+        dst_row0: Destination row offset inside ``stage_ref`` (multiple of ``K``).
+        c: Active MKConfig.
+    """
     He = c.expert_hidden
     K = c.top_k
     n_tiles = He // LANE
     ysc_tiles = []
     sq0 = sq1 = None
-    for t in range(n_tiles):
-        yt = (
-            jnp.where(is_live, ysum_tiles[t], 0.0)
-            .astype(jnp.bfloat16)
-            .astype(jnp.float32)
-        )
-        pwt = smr[pw_row : pw_row + 1, t * LANE : (t + 1) * LANE]  # [1, LANE] f32
-        ysc = yt * pwt
-        ysc_tiles.append(ysc)
-        sq = ysc * ysc
-        if t % 2 == 0:
-            sq0 = sq if sq0 is None else (sq0 + sq)
+    # Pair consecutive [K, LANE] tiles into [2*K, LANE] bf16 so each hardware
+    # vpack.c.f32.bf16 packs two tiles instead of duplicating one tile per pack.
+    for t0 in range(0, n_tiles, 2):
+        y0 = jnp.where(is_live, ysum_tiles[t0], 0.0)
+        if t0 + 1 < n_tiles:
+            y1 = jnp.where(is_live, ysum_tiles[t0 + 1], 0.0)
+            y01 = (
+                jnp.concatenate([y0, y1], axis=0)
+                .astype(jnp.bfloat16)
+                .astype(jnp.float32)
+            )
+            pair = ((t0, y01[:K]), (t0 + 1, y01[K:]))
         else:
-            sq1 = sq if sq1 is None else (sq1 + sq)
+            pair = ((t0, y0.astype(jnp.bfloat16).astype(jnp.float32)),)
+        for t, yt in pair:
+            pwt = smr[pw_row : pw_row + 1, t * LANE : (t + 1) * LANE]  # [1, LANE] f32
+            ysc = yt * pwt
+            ysc_tiles.append(ysc)
+            sq = ysc * ysc
+            if t % 2 == 0:
+                sq0 = sq if sq0 is None else (sq0 + sq)
+            else:
+                sq1 = sq if sq1 is None else (sq1 + sq)
     sq_lane = sq0 if sq1 is None else (sq0 + sq1)
     mean_sq = jnp.sum(sq_lane, axis=-1, keepdims=True) * jnp.float32(1.0 / He)
     nrm = jax.lax.rsqrt(mean_sq + c.post_eps)  # [K, 1] f32
