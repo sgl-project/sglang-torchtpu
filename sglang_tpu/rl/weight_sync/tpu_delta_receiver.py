@@ -138,11 +138,12 @@ class TpuDeltaReceiver:
     ) -> None:
         if (
             isinstance(transfer_timeout_s, bool)
+            or not isinstance(transfer_timeout_s, (int, float))
             or not math.isfinite(transfer_timeout_s)
             or transfer_timeout_s <= 0
         ):
             raise ValueError(
-                f"transfer_timeout_s must be a finite positive number, got {transfer_timeout_s}"
+                f"transfer_timeout_s must be a finite positive number, got {transfer_timeout_s!r}"
             )
         self._device = next(model.parameters()).device
         self._job_name = job_name
@@ -292,6 +293,8 @@ class TpuDeltaReceiver:
             raise ValueError(
                 f"base_version must be an integer in [0, {_MAX_U32}], got {base_version!r}"
             )
+        if not isinstance(is_full, bool):
+            raise ValueError(f"is_full must be a bool, got {is_full!r}")
         if (
             not isinstance(expected_senders, list)
             or not expected_senders
@@ -568,15 +571,19 @@ class TpuDeltaReceiver:
             raise ValueError(
                 f"target_version must be an integer in [1, {_MAX_U32}], got {target_version!r}"
             )
-        deadline_s = self._transfer_timeout_s if timeout_s is None else float(timeout_s)
-        if (
+        if timeout_s is None:
+            deadline_s = self._transfer_timeout_s
+        elif (
             isinstance(timeout_s, bool)
-            or not math.isfinite(deadline_s)
-            or deadline_s <= 0
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
         ):
             raise ValueError(
                 f"timeout_s must be a finite positive number, got {timeout_s!r}"
             )
+        else:
+            deadline_s = float(timeout_s)
         deadline = time.monotonic() + deadline_s
         t0 = time.perf_counter()
 

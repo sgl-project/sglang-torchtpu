@@ -83,8 +83,8 @@ def init_receiver(
         bind_ip=payload.get("bind_ip")
         or os.environ.get("POD_IP")
         or get_local_ip_auto(),
-        transfer_timeout_s=float(
-            payload.get("transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S)
+        transfer_timeout_s=payload.get(
+            "transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S
         ),
     )
     return []
@@ -119,7 +119,7 @@ def install(
     raw_timeout = payload.get("timeout_s")
     return receiver.install(
         target_version=payload["target_version"],
-        timeout_s=None if raw_timeout is None else float(raw_timeout),
+        timeout_s=raw_timeout,
     )
 
 
