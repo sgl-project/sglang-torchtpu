@@ -86,6 +86,16 @@ class TestKimiK31PdRecipe(unittest.TestCase):
             DECODE_CONFIG["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"], "0"
         )
 
+    def test_a_spec_server_keeps_no_draft_kv_ring(self):
+        """The TPU spec worker refuses the DFlash draft KV ring on P/D engines."""
+        server = deepcopy(SERVER_CONFIG)
+        server["server_args"]["speculative_algorithm"] = "DFLASH"
+        server["runtime_env"]["SGLANG_TPU_DFLASH_DRAFT_KV_RING"] = "1"
+        for role in roles(server):
+            self.assertEqual(
+                role["runtime_env"]["SGLANG_TPU_DFLASH_DRAFT_KV_RING"], "0"
+            )
+
     def test_roles_copy_the_server_config(self):
         server = deepcopy(SERVER_CONFIG)
         prefill, decode = roles(server)
