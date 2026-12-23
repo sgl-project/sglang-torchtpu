@@ -937,6 +937,10 @@ class TpuEnvs:
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
 
+    # DeepSeek-V4.1 request window: run SWA page moves through VMEM
+    # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
+    SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
+
     # TPU direct compile, KV handback, and compilation foundation flags
     # direct_compile: launch through torch_tpu's pre-bound C++ runner
     # (tpu_torch_compile.make_compiled_runner, built once per executable) instead
