@@ -99,6 +99,11 @@ def _gloo_install_worker(
         "model.language_model.layers.0.input_layernorm.weight": [1024],
         "model.language_model.layers.0.mlp.experts.gate_up_proj": [8, 16, 32],
     }
+    if mode == "unroll_error":
+        # Place a gathered weight after the expert, including in sorted manifests.
+        shapes["model.language_model.layers.1.self_attn.q_proj.weight"] = shapes.pop(
+            "model.language_model.embed_tokens.weight"
+        )
     dtypes = {name: "bfloat16" for name in shapes}
 
     def _make_full(name: str, step: int) -> torch.Tensor:
@@ -254,6 +259,24 @@ def _gloo_install_worker(
                             caught = exc
                         assert isinstance(caught, RuntimeError), caught
                         assert "peer TP rank" in str(caught), caught
+                    assert gather_calls == 0, gather_calls
+                elif mode == "unroll_error":
+                    with patch.object(
+                        tpu_sync_receiver,
+                        "unroll_grouped_expert",
+                        wraps=tpu_sync_receiver.unroll_grouped_expert,
+                    ) as unroll:
+                        if rank == 1:
+                            unroll.side_effect = RuntimeError("sim expert failure")
+                        try:
+                            handlers.install(context=ctx, payload={"sync_uuid": 1})
+                        except Exception as exc:
+                            caught = exc
+                    assert isinstance(caught, RuntimeError), caught
+                    expected = (
+                        "sim expert failure" if rank == 1 else "Skipping TP all_gather"
+                    )
+                    assert expected in str(caught), caught
                     assert gather_calls == 0, gather_calls
                 elif mode == "alloc_oom":
                     if rank == 1:
@@ -771,6 +794,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             ("world4_missing_receiver", 4, True, "missing_receiver"),
             ("world4_timeout", 4, True, "timeout"),
             ("world4_alloc_oom", 4, True, "alloc_oom"),
+            ("world2_unroll_error", 2, True, "unroll_error"),
         ]
     )
     @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")

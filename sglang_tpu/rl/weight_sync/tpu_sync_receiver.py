@@ -19,6 +19,7 @@ import math
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Mapping
 from typing import Any
 
@@ -412,9 +413,8 @@ class TpuSyncReceiver:
         """H2D transferred buffers, release C++ HBM holds, and return HF-named tensors."""
         t0 = time.perf_counter()
         local_error: BaseException | None = None
-        staging: list[torch.Tensor] | None = None
-        gathered_outputs: dict[int, torch.Tensor] = {}
-        gathered_inputs: dict[int, torch.Tensor] = {}
+        weights: list[tuple[str, torch.Tensor]] = []
+        gathers: deque[tuple[torch.Tensor, torch.Tensor]] = deque()
         t_wait = t0
         t_h2d = t0
         try:
@@ -451,24 +451,33 @@ class TpuSyncReceiver:
                 self._synchronizer.unbind_weights()
                 self._staging = None
 
-            if self._tp_gathered_count:
-                # Materialize every gathered output (and contiguous input copy, if
-                # needed) before the TP agreement so a single-rank OOM skips the
-                # ICI all_gather_into_tensor instead of hanging peers.
-                for idx, spec in enumerate(self._specs):
-                    if not spec.gather_on_tp:
-                        continue
-                    gathered_outputs[idx] = torch.empty(
+            # Finish rank-local work before agreement. Even unrolling an expert
+            # can fail on one rank and leave peers waiting in a later gather.
+            staging_slots: list[torch.Tensor | None] = staging
+            for idx, spec in enumerate(self._specs):
+                tensor = staging_slots[idx]
+                assert tensor is not None
+                if spec.first_expert is not None:
+                    weights.extend(
+                        unroll_grouped_expert(
+                            spec.name, tensor, first_expert=spec.first_expert
+                        )
+                    )
+                elif spec.gather_on_tp:
+                    full = torch.empty(
                         spec.global_shape, dtype=spec.dtype, device=self._device
                     )
-                    src = staging[idx]
-                    gathered_inputs[idx] = (
-                        src if src.is_contiguous() else src.contiguous()
-                    )
+                    gathers.append((full, tensor.contiguous()))
+                    weights.append((spec.name, full))
+                else:
+                    weights.append((spec.name, tensor))
+                if self._release_staging_hbm:
+                    staging_slots[idx] = None
+            if gathers:
                 self._sync_device()
         except BaseException as exc:  # noqa: BLE001 — synced across TP before all-gather
-            gathered_outputs.clear()
-            gathered_inputs.clear()
+            gathers.clear()
+            weights.clear()
             local_error = exc
 
         if self._tp_gathered_count:
@@ -481,38 +490,18 @@ class TpuSyncReceiver:
                     action="TP all_gather",
                 )
             except BaseException:
-                gathered_outputs.clear()
-                gathered_inputs.clear()
+                gathers.clear()
+                weights.clear()
                 raise
-        elif local_error is not None:
-            raise local_error
-
-        assert staging is not None
-        staging_slots: list[torch.Tensor | None] = staging
-        weights: list[tuple[str, torch.Tensor]] = []
-        for idx, spec in enumerate(self._specs):
-            tensor = staging_slots[idx]
-            assert tensor is not None
-            if spec.first_expert is not None:
-                weights.extend(
-                    unroll_grouped_expert(
-                        spec.name, tensor, first_expert=spec.first_expert
-                    )
-                )
-            elif spec.gather_on_tp:
-                full = gathered_outputs.pop(idx)
-                gather_in = gathered_inputs.pop(idx)
+            while gathers:
+                full, gather_in = gathers.popleft()
                 dist.all_gather_into_tensor(
                     full, gather_in, group=self._tp_device_group
                 )
                 del gather_in
-                weights.append((spec.name, full))
-            else:
-                weights.append((spec.name, tensor))
-            if self._release_staging_hbm:
-                staging_slots[idx] = None
-        if self._tp_gathered_count:
             self._sync_device()
+        elif local_error is not None:
+            raise local_error
         t_post = time.perf_counter()
 
         if self._tp_rank == 0:
