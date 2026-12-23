@@ -69,15 +69,25 @@ def get_tpu_generation() -> int:
 @contextmanager
 def tpu_info_for_cpu_export():
     """Ensure Pallas kernels receive physical TPU7x hardware metadata during export."""
-    from jax._src import tpu_info as core_tpu_info
     from jax._src.pallas.mosaic import tpu_info
     from jax.experimental.pallas import tpu as pltpu
+
+    try:
+        from jax._src import tpu_info as core_tpu_info
+    except ImportError:  # JAX before 0.11 keeps the metadata in the Mosaic module
+        core_tpu_info = tpu_info
+
+    from sglang_tpu.env_override import apply_pallas_fori_no_remainder
+
+    # Every exporting process lowers through here: install the lowering patch
+    # before the kernel is traced, even where worker setup did not run.
+    apply_pallas_fori_no_remainder()
 
     # Since JAX 0.11, jax._src.pallas.mosaic.tpu_info only re-exports
     # jax._src.tpu_info. Mosaic lowering reads the re-export, while tiling
     # inference and lax lowerings read the core module, so patch both.
     patched = ("get_tpu_info", "get_device_kind", "is_tpu_device")
-    modules = (tpu_info, core_tpu_info)
+    modules = (tpu_info,) if core_tpu_info is tpu_info else (tpu_info, core_tpu_info)
     with _TPU_INFO_PATCH_LOCK:
         original_public = pltpu.get_tpu_info
         originals = [

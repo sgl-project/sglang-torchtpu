@@ -14,7 +14,12 @@ from jax import tree_util
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.compilation import direct_compile, lowered_graph, spmd_compiler
+from sglang_tpu.compilation import (
+    direct_compile,
+    lowered_graph,
+    spmd_compiler,
+    trace_notes,
+)
 from sglang_tpu.compilation.graph_identity import graph_name
 
 register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
@@ -94,10 +99,13 @@ def _compiled(
     callback_factory=None,
     uses_rng=False,
     spmd_safe=False,
+    note=None,
 ):
     def fn(value):
         traces.append(tuple(value.shape))
         pool.value.add_(model.bias)
+        if note is not None:
+            trace_notes.record("test.note", note)
         if callback is not None:
             direct_compile.insert_callback(
                 value + 1, callback, callback_factory=callback_factory
@@ -130,7 +138,8 @@ def _shared_compiler(rank=0, size=2):
     compiler.submissions = {}
     compiler.mlirs = {}
     compiler.argument_layouts = {}
-    compiler._estimate = None
+    compiler._profile = None
+    compiler._planned_owner = {}
     compiler._estimated_load = [0.0] * size
     compiler.trace_seconds = {}
     compiler.directory = None
@@ -714,6 +723,43 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
                     ValueError, f"owner_{field}=.*local_{field}=.*owner=0, rank=1"
                 ):
                     submission.bind(dataclasses.replace(interface, **change))
+
+    def test_trace_notes_replay_where_the_trace_is_skipped(self):
+        """What a trace noted (trace_notes.record) is stored with the graph and
+        replayed on a store hit and on a shared-compile consumer; an entry whose
+        notes no handler replays is traced instead."""
+        seen = []
+        trace_notes.register_replay("test.note", seen.append)
+        self.addCleanup(trace_notes._REPLAY.pop, "test.note", None)
+        store = _MemoryStore()
+        with self._cpu_compile(store):
+            _compiled(_Model(), _KVPool(), [], note=[6, None])(torch.ones(2))
+        (graph,) = store.records
+        self.assertEqual(graph.interface.trace_notes, (("test.note", "[6, null]"),))
+        self.assertEqual(seen, [])
+
+        traces = []
+        with self._cpu_compile(store):
+            _compiled(_Model(), _KVPool(), traces, note=[6, None])(torch.ones(2))
+        self.assertEqual((traces, seen), ([], [[6, None]]))
+
+        compiler = _shared_compiler(rank=1)
+        compiled = _compiled(_Model(), _KVPool(), [], spmd_safe=True, note=[6, None])
+        with self._shared(store, compiler):
+            compiled.warmup_async(torch.ones(2))
+        (submission,) = compiler.submissions.values()
+        submission.bind(graph.interface)
+        self.assertEqual(seen, [[6, None]] * 2)
+
+        trace_notes._REPLAY.pop("test.note")
+        traces = []
+        with (
+            self._cpu_compile(store),
+            self.assertLogs(direct_compile.logger, "ERROR") as logs,
+        ):
+            _compiled(_Model(), _KVPool(), traces, note=[6, None])(torch.ones(2))
+        self.assertEqual(traces, [(2,)])
+        self.assertIn("no trace-note handler for test.note", logs.output[0])
 
     def test_compiled_for_default_layout_matches_a_default_layout_buffer(self):
         compiler = direct_compile.tpu_torch_compile
