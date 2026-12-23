@@ -598,5 +598,6 @@ POSITIONAL_FIELD_ORDER = (
     "prefill_chunk_share_min_tokens",
     "hicache_state_ratio",
     "metrics_server_port",
+    "disaggregation_decode_first_token_stream",
 )
 # fmt: on
