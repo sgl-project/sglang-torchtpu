@@ -1,7 +1,12 @@
 """Per-request sampling seeds: the seeded race, the batch hooks, the TPU sampler
 and the spec worker's seeded acceptance, on CPU."""
 
+import ast
+import os
 import pkgutil
+import subprocess
+import sys
+import textwrap
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -24,6 +29,7 @@ from sglang_tpu.sampling.request_seeds import (
     filter_probs_reference,
     seeded_exponential_race,
     seeded_uniforms,
+    unseeded_row_seed,
     user_seed,
 )
 
@@ -53,6 +59,20 @@ def _info(rows, seeds=None, cls=SamplingBatchInfo, **extra):
         penalizer_orchestrator=MagicMock(is_required=False),
         **extra,
     )
+
+
+def _req(rid, seed=None):
+    return SimpleNamespace(rid=rid, sampling_params=SimpleNamespace(sampling_seed=seed))
+
+
+def _batch(*reqs, spec=False):
+    return SimpleNamespace(
+        reqs=list(reqs), spec_algorithm=SimpleNamespace(is_none=lambda: not spec)
+    )
+
+
+def _from_batch(cls, batch, vocab_size, *, sampling_params_on_cpu=False):
+    return _info(len(batch.reqs))
 
 
 def _host_padded(live, seeds=None):
@@ -125,31 +145,17 @@ class TestSeededRace(unittest.TestCase):
 
 class TestSeedHooks(unittest.TestCase):
     def test_attaches_seeds_only_to_batches_with_a_seeded_request(self):
-        def batch(*seeds, spec=False):
-            return SimpleNamespace(
-                reqs=[
-                    SimpleNamespace(sampling_params=SimpleNamespace(sampling_seed=s))
-                    for s in seeds
-                ],
-                spec_algorithm=SimpleNamespace(is_none=lambda: not spec),
-            )
-
-        def original(cls, batch, vocab_size, *, sampling_params_on_cpu=False):
-            return _info(len(batch.reqs))
-
-        info = hooks.attach_request_seeds(
-            original, SamplingBatchInfo, batch(None, None), V
-        )
+        attach = hooks.attach_request_seeds
+        info = attach(_from_batch, SamplingBatchInfo, _batch(_req("a"), _req("b")), V)
         self.assertIsNone(info.sampling_seed)
-        info = hooks.attach_request_seeds(
-            original, SamplingBatchInfo, batch(None, -5, 7), V
-        )
-        seeds = info.sampling_seed
+        batch = _batch(_req("a"), _req("b", -5), _req("c", 7))
+        seeds = attach(_from_batch, SamplingBatchInfo, batch, V).sampling_seed
         self.assertEqual(seeds.dtype, torch.int64)
+        self.assertEqual(int(seeds[0]), unseeded_row_seed("a"))
         self.assertLess(int(seeds[0]), 0)
         self.assertEqual(seeds[1:].tolist(), [user_seed(-5), 7])
-        info = hooks.attach_request_seeds(
-            original, SamplingBatchInfo, batch(7, spec=True), V
+        info = attach(
+            _from_batch, SamplingBatchInfo, _batch(_req("a", 7), spec=True), V
         )
         self.assertEqual(info.sampling_seed.tolist(), [7])
 
@@ -161,10 +167,18 @@ class TestSeedHooks(unittest.TestCase):
             with self.subTest(name):
                 seeded = make(2, torch.tensor([5, 6]) if name == "core" else [5, 6])
                 plain = make(1)
-                hooks.merge_request_seeds(SamplingBatchInfo.merge_batch, plain, seeded)
+                hooks.merge_request_seeds(
+                    lambda batch, other: batch.sampling_info.merge_batch(
+                        other.sampling_info
+                    ),
+                    SimpleNamespace(sampling_info=plain, reqs=[_req("running")]),
+                    SimpleNamespace(
+                        sampling_info=seeded, reqs=[_req("x", 5), _req("y", 6)]
+                    ),
+                )
                 self.assertEqual(len(plain), 3)
                 live = plain.sampling_seed[:3]
-                self.assertLess(int(live[0]), 0)
+                self.assertEqual(int(live[0]), unseeded_row_seed("running"))
                 self.assertEqual(live[1:].tolist(), [5, 6])
                 hooks.filter_request_seeds(
                     SamplingBatchInfo.filter_batch, plain, [0, 2], torch.tensor([0, 2])
@@ -174,6 +188,40 @@ class TestSeedHooks(unittest.TestCase):
                     SamplingBatchInfo.filter_batch, plain, [0], torch.tensor([0])
                 )
                 self.assertIsNone(plain.sampling_seed)
+
+    def test_every_rank_gives_an_unseeded_row_the_same_seed(self):
+        # Each tensor-parallel rank's scheduler attaches seeds in its own process
+        # and draws the row's token on its own; seeds that differ between ranks
+        # part their tokens, and a spec worker's accept lengths, which hang them.
+        script = textwrap.dedent(
+            """
+            import sys
+
+            sys.path.insert(0, sys.argv[1])
+            from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+            from sglang_tpu.hooks import request_seeds as hooks
+            import test_request_seeds as t
+
+            batch = t._batch(t._req("a"), t._req("b", 7), t._req("c"))
+            info = hooks.attach_request_seeds(t._from_batch, SamplingBatchInfo, batch, t.V)
+            print(info.sampling_seed.tolist())
+            """
+        )
+        here = os.path.dirname(os.path.abspath(__file__))
+        ranks = [
+            subprocess.run(
+                [sys.executable, "-c", script, here],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            for _ in range(2)
+        ]
+        self.assertEqual(ranks[0], ranks[1])
+        seeds = ast.literal_eval(ranks[0])
+        self.assertEqual(seeds[1], 7)
+        self.assertNotEqual(seeds[0], seeds[2])
+        self.assertTrue(seeds[0] < 0 and seeds[2] < 0)
 
     def test_hook_targets_exist(self):
         for target, _, _ in hooks.hook_specs():
