@@ -18,13 +18,16 @@ How: Registers optional ``HookType.AROUND`` wrappers when configured (> 0):
        duration of the call so at most ``limit`` new requests enter per step.
      - ``SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC`` /
        ``SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST`` /
-       ``SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC`` wraps
+       ``SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC`` /
+       ``SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC`` /
+       ``SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE`` wraps
        ``DecodePreallocQueue.move_preallocated`` with a budgeted proxy around
-       ``req_to_metadata_buffer_idx_allocator`` and (when warm-first or cold
+       ``req_to_metadata_buffer_idx_allocator`` and (when warm-first or tier
        capping is enabled) deterministic TP-lockstep reordering after
-       ``_update_handshake_waiters`` so warm follow-up turns and short prompts
-       preallocate ahead of heavy cold starts while capping simultaneous heavy
-       cold transfers.
+       ``_update_handshake_waiters`` so HBM-warm, DRAM-warm (opaque offload
+       backing tree or incremental seen session), and short prompts preallocate
+       ahead of heavy cold starts with independent per-tier caps and HBM/usage
+       safety gates.
      Zero hooks are registered when all env vars are unset or disabled.
 Upstream PR or issue: none (TPU P/D tail-latency pacing hook; candidate seam on
                       DecodePreallocQueue / SchedulerDisaggregationDecodeMixin).
@@ -89,6 +92,7 @@ class _PreallocOrderState:
         # instead of bypassing the cold cap.
         self.seen_sessions: OrderedDict[str, int] = OrderedDict()
         self.cold_rids: set[str] = set()
+        self.dram_warm_rids: set[str] = set()
         self.arrival_seq: dict[str, int] = {}
         self.first_seen_dispatch: dict[str, int] = {}
         self.next_arrival = 0
@@ -130,6 +134,58 @@ def _actual_uncached_tokens(dr: Any) -> int | None:
     return None
 
 
+def _current_full_token_usage(queue_obj: Any) -> float | None:
+    """Return Decode's active full-attention KV usage (excluding evictable cache)."""
+    scheduler = getattr(queue_obj, "scheduler", None)
+    observer = getattr(scheduler, "pool_stats_observer", None)
+    if observer is None or not hasattr(observer, "get_pool_stats"):
+        return None
+    stats = observer.get_pool_stats()
+    usage = getattr(stats, "full_token_usage", None)
+    if isinstance(usage, (int, float)):
+        return float(usage)
+    return None
+
+
+def _resolve_offload_cache(tree_cache: Any) -> Any:
+    """Return Decode's paired opaque PP-peer offload tree if distinct, else None."""
+    if tree_cache is None:
+        return None
+    try:
+        from sglang_tpu.pd_decode_swa_hicache import opaque_offload_cache_of
+    except Exception:
+        return None
+    offload = opaque_offload_cache_of(tree_cache)
+    return offload if offload is not None and offload is not tree_cache else None
+
+
+def _make_aligned_probe_key(tree_core: Any, req: Any, page_size: int) -> Any:
+    """Build a zero-copy page-aligned RadixKey for read-only prefix probing."""
+    origin_ids = getattr(req, "origin_input_ids", None)
+    if not origin_ids:
+        return None
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+
+    key = RadixKey(
+        origin_ids,
+        getattr(req, "extra_key", None),
+        cache_salt=getattr(req, "cache_salt", None),
+    )
+    key, _ = key.maybe_to_bigram_view(bool(getattr(tree_core, "is_eagle", False)))
+    aligned_len = (len(key) // page_size) * page_size
+    if aligned_len <= 0:
+        return None
+    # Cap via ``limit`` instead of ``page_aligned()`` slicing so probing dozens
+    # of 100k-600k queued prompts on Decode MainThread stays O(1) zero-copy.
+    return RadixKey(
+        key.token_ids,
+        key.extra_key,
+        is_bigram=key.is_bigram,
+        limit=aligned_len + (1 if key.is_bigram else 0),
+        cache_salt=key.cache_salt,
+    )
+
+
 def _probe_hbm_prefix_len(tree_cache: Any, req: Any) -> int | None:
     """Read-only walk of Decode's HBM radix tree without splitting or touching LRU.
 
@@ -144,29 +200,9 @@ def _probe_hbm_prefix_len(tree_cache: Any, req: Any) -> int | None:
     page_size = getattr(tree_core, "page_size", None)
     if root is None or not isinstance(page_size, int) or page_size <= 0:
         return None
-    origin_ids = getattr(req, "origin_input_ids", None)
-    if not origin_ids:
+    key = _make_aligned_probe_key(tree_core, req, page_size)
+    if key is None:
         return 0
-    from sglang.srt.mem_cache.radix_cache import RadixKey
-
-    key = RadixKey(
-        origin_ids,
-        getattr(req, "extra_key", None),
-        cache_salt=getattr(req, "cache_salt", None),
-    )
-    key, _ = key.maybe_to_bigram_view(bool(getattr(tree_core, "is_eagle", False)))
-    aligned_len = (len(key) // page_size) * page_size
-    if aligned_len <= 0:
-        return 0
-    # Cap via ``limit`` instead of ``page_aligned()`` slicing so probing dozens
-    # of 100k-600k queued prompts on Decode MainThread stays O(1) zero-copy.
-    key = RadixKey(
-        key.token_ids,
-        key.extra_key,
-        is_bigram=key.is_bigram,
-        limit=aligned_len + (1 if key.is_bigram else 0),
-        cache_salt=key.cache_salt,
-    )
     node = root
     offset = 0
     matched = 0
@@ -174,6 +210,55 @@ def _probe_hbm_prefix_len(tree_cache: Any, req: Any) -> int | None:
         child_key = key.child_key_at(offset, page_size)
         child = node.children.get(child_key)
         if child is None or getattr(child, "evicted", False):
+            break
+        prefix_len = child.key.match_at(key, offset, page_size=page_size)
+        matched += prefix_len
+        if prefix_len < len(child.key):
+            break
+        node = child
+        offset += prefix_len
+    return matched
+
+
+def _node_has_settled_full_host_copy(node: Any) -> bool:
+    """Return True if ``node`` carries a settled FULL KV host copy."""
+    if getattr(node, "write_through_pending_id", None) is not None:
+        return False
+    comp_data = getattr(node, "component_data", None)
+    if comp_data is not None:
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+        full_cd = comp_data.get(ComponentType.FULL)
+        return full_cd is not None and getattr(full_cd, "host_value", None) is not None
+    return getattr(node, "host_value", None) is not None
+
+
+def _probe_host_prefix_len(tree_cache: Any, req: Any) -> int | None:
+    """Read-only walk of a host-backed radix tree (e.g. opaque PP offload DRAM).
+
+    Nodes in Decode's opaque offload tree have no device HBM allocation
+    (``evicted=True``) and store settled FULL host pages in
+    ``component_data[ComponentType.FULL].host_value``. Because landings and
+    evictions run under TP lockstep, this probe is deterministic across all
+    TP ranks.
+    """
+    if tree_cache is None or getattr(tree_cache, "disable", False):
+        return None
+    tree_core = getattr(tree_cache, "tree_core", tree_cache)
+    root = getattr(tree_core, "root_node", None)
+    page_size = getattr(tree_core, "page_size", None)
+    if root is None or not isinstance(page_size, int) or page_size <= 0:
+        return None
+    key = _make_aligned_probe_key(tree_core, req, page_size)
+    if key is None:
+        return 0
+    node = root
+    offset = 0
+    matched = 0
+    while offset < len(key):
+        child_key = key.child_key_at(offset, page_size)
+        child = node.children.get(child_key)
+        if child is None or not _node_has_settled_full_host_copy(child):
             break
         prefix_len = child.key.match_at(key, offset, page_size=page_size)
         matched += prefix_len
@@ -249,8 +334,10 @@ def make_prealloc_inflight_cap(
     *,
     warm_first: bool = False,
     max_cold_inflight: int = 0,
+    max_dram_warm_inflight: int = 0,
     max_prealloc_per_step: int = 0,
     max_prealloc_hbm_ratio: float = 0.0,
+    max_full_usage: float = 0.0,
     cold_token_threshold: int = _DEFAULT_COLD_TOKEN_THRESHOLD,
     max_cold_aging_skips: int = _DEFAULT_MAX_COLD_AGING_SKIPS,
 ) -> Callable[..., Any]:
@@ -259,33 +346,47 @@ def make_prealloc_inflight_cap(
     Args:
         limit: Max combined requests in ``transfer_queue + waiting_queue``
             (``<= 0`` disables the total cap).
-        warm_first: When True (or when ``max_cold_inflight > 0``), reorder
-            ``self.queue`` after TP-synchronized ``_update_handshake_waiters``
-            so warm follow-up turns (known ``session_id`` with incremental
-            prompt growth ``<= cold_token_threshold``) and short prompts
-            (``<= cold_token_threshold`` tokens) preallocate ahead of heavy
-            cold starts, shortest prompt first within each tier.
+        warm_first: When True (or when ``max_cold_inflight > 0`` or
+            ``max_dram_warm_inflight > 0``), reorder ``self.queue`` after
+            TP-synchronized ``_update_handshake_waiters`` so warm turns and
+            short prompts preallocate ahead of heavy cold starts, shortest
+            prompt first within each tier.
         max_cold_inflight: Max simultaneous heavy cold requests held across
             ``transfer_queue + waiting_queue`` (``<= 0`` disables cold-only
             throttling).
+        max_dram_warm_inflight: Max simultaneous Tier-1 DRAM-warm requests
+            (missed Decode HBM, but matched in Decode's opaque offload DRAM or
+            an incremental turn of a seen session). Setting ``> 0`` enables
+            3-tier classification (Tier 0 HBM-warm, Tier 1 DRAM-warm, Tier 2
+            true-cold); ``<= 0`` keeps legacy 2-tier classification.
         max_prealloc_per_step: Max requests preallocated within a single
             ``move_preallocated`` call (``<= 0`` disables per-step capping).
         max_prealloc_hbm_ratio: Max fraction of ``scheduler.max_total_num_tokens``
             that in-flight ``transfer_queue`` private KV allocations may occupy
-            before new preallocations pause (``<= 0.0`` disables the cap).
-            Never blocks when ``transfer_queue`` (``dst``) is empty.
+            before new preallocations pause (``<= 0.0`` disables the cap). In
+            3-tier mode, soft caps are ``ratio - 0.10`` for Tier 2 (true cold),
+            ``ratio`` for Tier 1 (DRAM-warm), and ``min(0.65, ratio + 0.10)``
+            hard cap for Tier 0. Never blocks when ``transfer_queue`` is empty.
+        max_full_usage: Max active Decode ``full_token_usage`` (excluding
+            evictable radix cache) above which Tier-1/Tier-2 heavy preallocs
+            pause to prevent HBM eviction storms (``<= 0.0`` disables). Never
+            blocks when ``transfer_queue`` is empty.
         cold_token_threshold: Prompt token length (or uncached delta beyond
-            the session's previous prompt length) above which a request is
-            classified as a heavy cold request.
+            matched prefix / previous session length) above which a request is
+            classified as heavy cold.
         max_cold_aging_skips: Deterministic dispatch-count age threshold after
             which a waiting heavy cold request is promoted ahead of warm
-            requests whenever a cold slot is available.
+            requests whenever a cold slot is available (and at ``2x`` this age,
+            grants +1 overflow slot if HBM/usage gates are clear).
     """
     max_inflight = int(limit)
     max_cold = int(max_cold_inflight)
+    max_dram_warm = int(max_dram_warm_inflight)
     per_step_cap = max(0, int(max_prealloc_per_step))
     hbm_ratio_cap = max(0.0, float(max_prealloc_hbm_ratio))
-    use_ordering = bool(warm_first) or max_cold > 0
+    full_usage_cap = max(0.0, float(max_full_usage))
+    use_three_tier = max_dram_warm > 0
+    use_ordering = bool(warm_first) or max_cold > 0 or use_three_tier
     cold_threshold = max(0, int(cold_token_threshold))
     aging_skips = max(1, int(max_cold_aging_skips))
 
@@ -300,6 +401,7 @@ def make_prealloc_inflight_cap(
             max_inflight <= 0
             and per_step_cap <= 0
             and hbm_ratio_cap <= 0.0
+            and full_usage_cap <= 0.0
             and not use_ordering
         ):
             return original_fn(self, dst, *args, **kwargs)
@@ -315,17 +417,30 @@ def make_prealloc_inflight_cap(
                 else min(total_budget, per_step_cap)
             )
         hbm_cold_capped = False
+        hbm_dram_warm_capped = False
         if hbm_ratio_cap > 0.0 and len(dst) > 0:
             max_total_tokens = int(
                 getattr(self.scheduler, "max_total_num_tokens", 0) or 0
             )
             if max_total_tokens > 0:
                 prealloc_tokens = _preallocated_hbm_tokens(self)
-                soft_cap_tokens = int(hbm_ratio_cap * max_total_tokens)
-                if prealloc_tokens >= soft_cap_tokens:
-                    if not use_ordering:
+                if not use_ordering:
+                    if prealloc_tokens >= int(hbm_ratio_cap * max_total_tokens):
                         total_budget = 0
-                    else:
+                elif use_three_tier:
+                    # 3-tier HBM gates: e.g. at ratio=0.50 -> 0.40 cold soft,
+                    # 0.50 DRAM-warm soft, 0.60 hard safety ceiling for Tier 0.
+                    cold_ratio = max(0.0, hbm_ratio_cap - 0.10)
+                    hard_ratio = min(0.65, hbm_ratio_cap + 0.10)
+                    if prealloc_tokens >= int(cold_ratio * max_total_tokens):
+                        hbm_cold_capped = True
+                    if prealloc_tokens >= int(hbm_ratio_cap * max_total_tokens):
+                        hbm_dram_warm_capped = True
+                    if prealloc_tokens >= int(hard_ratio * max_total_tokens):
+                        total_budget = 0
+                else:
+                    soft_cap_tokens = int(hbm_ratio_cap * max_total_tokens)
+                    if prealloc_tokens >= soft_cap_tokens:
                         # Pause heavy cold admissions once preallocated private
                         # KV hits the soft ratio, while still letting warm
                         # follow-ups (which allocate only a few tail pages)
@@ -337,6 +452,18 @@ def make_prealloc_inflight_cap(
                         )
                         if prealloc_tokens >= int(hard_ratio * max_total_tokens):
                             total_budget = 0
+
+        if full_usage_cap > 0.0 and len(dst) > 0:
+            full_usage = _current_full_token_usage(self)
+            if full_usage is not None and full_usage >= full_usage_cap:
+                if not use_ordering:
+                    total_budget = 0
+                else:
+                    # Pause full-KV Tier-1/Tier-2 allocations when active HBM
+                    # usage is high so Decode never triggers an eviction storm;
+                    # Tier-0 HBM-warm / short turns still proceed.
+                    hbm_cold_capped = True
+                    hbm_dram_warm_capped = True
 
         orig_allocator = self.req_to_metadata_buffer_idx_allocator
         proxy_allocator = _BudgetedMetadataAllocator(orig_allocator, total_budget)
@@ -353,17 +480,19 @@ def make_prealloc_inflight_cap(
             state = _PreallocOrderState()
             self._tpu_prealloc_state = state
 
-        # Prune cold rids that have left both transfer_queue (dst) and
-        # waiting_queue so completed cold transfers queued behind running_batch
-        # still hold their cold slots until admitted to Decode.
+        # Prune tracked rids that have left both transfer_queue (dst) and
+        # waiting_queue so completed transfers queued behind running_batch
+        # still hold their tier slots until admitted to Decode.
         live_rids = {rid for item in dst if (rid := _extract_rid(item)) is not None}
         waiting_q = getattr(self.scheduler, "waiting_queue", ())
         live_rids.update(
             rid for item in waiting_q if (rid := _extract_rid(item)) is not None
         )
         state.cold_rids.intersection_update(live_rids)
+        state.dram_warm_rids.intersection_update(live_rids)
 
         heavy_cold_rids_this_pass: set[str] = set()
+        dram_warm_rids_this_pass: set[str] = set()
         orig_update_waiters = getattr(self, "_update_handshake_waiters", None)
 
         def _reorder_and_budget(
@@ -394,12 +523,34 @@ def make_prealloc_inflight_cap(
             else:
                 cold_budget = None
 
+            dram_warm_budget: int | None
+            if not use_three_tier:
+                dram_warm_budget = None
+            elif hbm_dram_warm_capped:
+                dram_warm_budget = 0
+            else:
+                dram_warm_budget = max(0, max_dram_warm - len(state.dram_warm_rids))
+
             tree_cache = getattr(self, "tree_cache", None)
             if tree_cache is None:
                 tree_cache = getattr(self.scheduler, "tree_cache", None)
+            offload_cache = (
+                _resolve_offload_cache(tree_cache) if use_three_tier else None
+            )
 
+            # Tier tags:
+            # 0 = Tier 0 (HBM-warm or short <= cold_threshold)
+            # 1 = Tier 1a (opaque offload DRAM-warm, 3-tier mode only)
+            # 2 = Tier 1b (seen_sessions incremental DRAM-warm, 3-tier mode only)
+            # 3 = Tier 2 (true heavy cold)
+            # 4 = not ready / aborted
             cold_candidates: list[tuple[int, int, int, str]] = []
-            item_info: dict[str, tuple[bool, int, int, bool]] = {}
+            emergency_cold_candidates: list[tuple[int, int, int, str]] = []
+            tier0_items: list[tuple[int, int, Any]] = []
+            tier1_items: list[tuple[int, int, int, Any]] = []
+            tier2_items: list[tuple[int, int, Any]] = []
+            not_ready_items: list[tuple[int, int, Any]] = []
+
             for dr in items:
                 req = dr.req
                 rid = req.rid
@@ -407,6 +558,7 @@ def make_prealloc_inflight_cap(
                     state.arrival_seq[rid] = state.next_arrival
                     state.next_arrival += 1
                     state.first_seen_dispatch[rid] = state.dispatch_count
+                arr_seq = state.arrival_seq[rid]
                 prompt_len = len(req.origin_input_ids)
                 is_ready = (
                     bool(dr.waiting_for_input)
@@ -414,79 +566,142 @@ def make_prealloc_inflight_cap(
                     and (rids_to_check is None or rid in rids_to_check)
                 )
                 if not is_ready:
-                    item_info[rid] = (False, prompt_len, state.arrival_seq[rid], False)
+                    not_ready_items.append((arr_seq, prompt_len, dr))
                     continue
+
+                sid = getattr(req, "session_id", None)
+                prev_len = state.seen_sessions.get(sid) if sid is not None else None
+                is_incremental_session = (
+                    prev_len is not None
+                    and prompt_len >= prev_len
+                    and (prompt_len - prev_len) <= cold_threshold
+                )
+
                 if prompt_len <= cold_threshold:
-                    is_heavy_cold = False
+                    tier = 0
                 else:
                     hbm_prefix_len = _probe_hbm_prefix_len(tree_cache, req)
                     if hbm_prefix_len is not None:
-                        # Authoritative check against live Decode HBM radix
-                        # residency so evicted seen-sessions cannot masquerade
-                        # as warm and bypass the cold cap.
-                        is_heavy_cold = (prompt_len - hbm_prefix_len) > cold_threshold
+                        if (prompt_len - hbm_prefix_len) <= cold_threshold:
+                            tier = 0
+                        elif not use_three_tier:
+                            # Legacy 2-tier mode: evicted seen sessions are
+                            # treated as heavy cold.
+                            tier = 3
+                        else:
+                            offload_prefix_len = (
+                                _probe_host_prefix_len(offload_cache, req)
+                                if offload_cache is not None
+                                else None
+                            )
+                            if (
+                                offload_prefix_len is not None
+                                and (prompt_len - offload_prefix_len) <= cold_threshold
+                            ):
+                                tier = 1
+                            elif is_incremental_session:
+                                tier = 2
+                            else:
+                                tier = 3
                     else:
-                        sid = getattr(req, "session_id", None)
-                        prev_len = (
-                            state.seen_sessions.get(sid) if sid is not None else None
-                        )
-                        is_heavy_cold = (
-                            prev_len is None
-                            or prompt_len < prev_len
-                            or (prompt_len - prev_len) > cold_threshold
-                        )
-                if is_heavy_cold:
-                    heavy_cold_rids_this_pass.add(rid)
-                    age = state.dispatch_count - state.first_seen_dispatch[rid]
-                    if age >= aging_skips and (cold_budget is None or cold_budget > 0):
-                        cold_candidates.append(
-                            (-age, prompt_len, state.arrival_seq[rid], rid)
-                        )
-                item_info[rid] = (
-                    is_heavy_cold,
-                    prompt_len,
-                    state.arrival_seq[rid],
-                    True,
-                )
+                        if is_incremental_session:
+                            tier = 0 if not use_three_tier else 2
+                        else:
+                            tier = 3
 
+                if tier == 0:
+                    tier0_items.append((prompt_len, arr_seq, dr))
+                elif tier in (1, 2):
+                    dram_warm_rids_this_pass.add(rid)
+                    tier1_items.append((tier, prompt_len, arr_seq, dr))
+                else:
+                    heavy_cold_rids_this_pass.add(rid)
+                    tier2_items.append((prompt_len, arr_seq, dr))
+                    age = state.dispatch_count - state.first_seen_dispatch[rid]
+                    if age >= aging_skips:
+                        if cold_budget is None or cold_budget > 0:
+                            cold_candidates.append((-age, prompt_len, arr_seq, rid))
+                        elif (
+                            age >= aging_skips * 2
+                            and not hbm_cold_capped
+                            and max_cold > 0
+                            and len(state.cold_rids) <= max_cold
+                        ):
+                            # Deterministic starvation guard: allow +1 overflow
+                            # cold slot past 2x aging_skips when HBM is healthy.
+                            emergency_cold_candidates.append(
+                                (-age, prompt_len, arr_seq, rid)
+                            )
+
+            effective_cold_budget = cold_budget
             promoted_cold_rids: set[str] = set()
             if cold_candidates:
                 cold_candidates.sort()
                 promote_limit = (
                     len(cold_candidates)
-                    if cold_budget is None
-                    else min(cold_budget, len(cold_candidates))
+                    if effective_cold_budget is None
+                    else min(effective_cold_budget, len(cold_candidates))
                 )
                 promoted_cold_rids = {c[3] for c in cold_candidates[:promote_limit]}
+            elif emergency_cold_candidates:
+                emergency_cold_candidates.sort()
+                promoted_cold_rids = {emergency_cold_candidates[0][3]}
+                effective_cold_budget = 1
 
-            def _sort_key(dr: Any) -> tuple[int, int, int]:
-                rid = dr.req.rid
-                is_heavy_cold, prompt_len, arr_seq, is_ready = item_info[rid]
-                if not is_ready:
-                    return (2, arr_seq, prompt_len)
-                if rid in promoted_cold_rids:
-                    tier = -1
-                elif not is_heavy_cold:
-                    tier = 0
-                else:
-                    tier = 1
-                return (tier, prompt_len, arr_seq)
+            tier0_items.sort(key=lambda x: (x[0], x[1]))
+            tier1_items.sort(key=lambda x: (x[0], x[1], x[2]))
+            tier2_items.sort(key=lambda x: (x[0], x[1]))
+            not_ready_items.sort(key=lambda x: (x[0], x[1]))
 
-            ordered = sorted(items, key=_sort_key)
+            promoted_cold_drs = [
+                dr for _, _, dr in tier2_items if dr.req.rid in promoted_cold_rids
+            ]
+            # Order promoted cold oldest-first, matching cold_candidates order.
+            promoted_rank = {
+                c[3]: idx
+                for idx, c in enumerate(
+                    cold_candidates if cold_candidates else emergency_cold_candidates
+                )
+            }
+            promoted_cold_drs.sort(key=lambda dr: promoted_rank[dr.req.rid])
+            remaining_tier2_drs = [
+                dr for _, _, dr in tier2_items if dr.req.rid not in promoted_cold_rids
+            ]
+
+            tier0_drs = [dr for _, _, dr in tier0_items]
+            tier1_drs = [dr for _, _, _, dr in tier1_items]
+
+            if dram_warm_budget is None:
+                tier1_admit = tier1_drs
+                tier1_defer: list[Any] = []
+            else:
+                tier1_admit = tier1_drs[:dram_warm_budget]
+                tier1_defer = tier1_drs[dram_warm_budget:]
+
+            if effective_cold_budget is None:
+                tier2_admit = remaining_tier2_drs
+                tier2_defer: list[Any] = []
+            else:
+                rem_cold = max(0, effective_cold_budget - len(promoted_cold_drs))
+                tier2_admit = remaining_tier2_drs[:rem_cold]
+                tier2_defer = remaining_tier2_drs[rem_cold:]
+
+            # Place all eligible requests ahead of deferred overflow requests
+            # and set the allocator budget to len(eligible) so per-tier caps
+            # are enforced independently even when both Tier 1 and Tier 2 have
+            # backlogs in the same pass.
+            eligible = promoted_cold_drs + tier0_drs + tier1_admit + tier2_admit
+            ordered = (
+                eligible
+                + tier1_defer
+                + tier2_defer
+                + [dr for _, _, dr in not_ready_items]
+            )
             if hasattr(queue_obj, "reorder"):
                 queue_obj.reorder(ordered)
 
-            if cold_budget is not None:
-                warm_ready = sum(
-                    1
-                    for dr in ordered
-                    if item_info[dr.req.rid][3] and not item_info[dr.req.rid][0]
-                )
-                # Ordered queue places promoted cold (<= cold_budget) and all
-                # warm requests ahead of remaining heavy cold requests, so
-                # warm_ready + cold_budget admits every ready warm request plus
-                # at most cold_budget heavy cold requests.
-                max_allowed = warm_ready + cold_budget
+            if dram_warm_budget is not None or effective_cold_budget is not None:
+                max_allowed = len(eligible)
                 effective_budget = (
                     max_allowed
                     if total_budget is None
@@ -519,21 +734,38 @@ def make_prealloc_inflight_cap(
         for dr in preallocated_reqs:
             req = getattr(dr, "req", dr)
             rid = getattr(req, "rid", None)
+            sid = getattr(req, "session_id", None)
+            origin_ids = getattr(req, "origin_input_ids", None)
+            prompt_len = len(origin_ids) if origin_ids is not None else 0
+            prev_len = state.seen_sessions.get(sid) if sid is not None else None
             if rid is not None:
                 actual_uncached = _actual_uncached_tokens(dr)
-                is_actual_cold = (
+                missed_hbm = (
                     actual_uncached > cold_threshold
                     if actual_uncached is not None
-                    else rid in heavy_cold_rids_this_pass
+                    else None
                 )
-                if is_actual_cold:
-                    state.cold_rids.add(rid)
-            sid = getattr(req, "session_id", None)
+                if rid in dram_warm_rids_this_pass:
+                    # Keep DRAM-warm hits in dram_warm_rids (never cold_rids)
+                    # unless they unexpectedly hit Decode HBM.
+                    if missed_hbm is not False:
+                        state.dram_warm_rids.add(rid)
+                elif rid in heavy_cold_rids_this_pass:
+                    if missed_hbm is not False:
+                        state.cold_rids.add(rid)
+                elif missed_hbm is True:
+                    # Classified Tier 0 pre-prealloc, but actual L1 match missed
+                    # Decode HBM (e.g. evicted between probe and match).
+                    if (
+                        use_three_tier
+                        and prev_len is not None
+                        and 0 <= (prompt_len - prev_len) <= cold_threshold
+                    ):
+                        state.dram_warm_rids.add(rid)
+                    else:
+                        state.cold_rids.add(rid)
             if sid is not None:
-                origin_ids = getattr(req, "origin_input_ids", None)
-                state.mark_session_seen(
-                    sid, len(origin_ids) if origin_ids is not None else 0
-                )
+                state.mark_session_seen(sid, prompt_len)
             state.dispatch_count += 1
 
         # Clean up tracking maps for requests no longer waiting in self.queue.
@@ -558,8 +790,10 @@ def hook_specs(
     max_inflight_prealloc: int | None = None,
     prealloc_warm_first: bool | None = None,
     max_cold_inflight_prealloc: int | None = None,
+    max_dram_warm_inflight_prealloc: int | None = None,
     max_prealloc_per_step: int | None = None,
     max_prealloc_hbm_ratio: float | None = None,
+    prealloc_max_full_usage: float | None = None,
 ) -> list[tuple[str, Any, HookType]]:
     """Return enabled AROUND pacing hook specs."""
     admit_limit = (
@@ -582,6 +816,11 @@ def hook_specs(
         if max_cold_inflight_prealloc is None
         else int(max_cold_inflight_prealloc)
     )
+    max_dram_warm = (
+        envs.SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC.get()
+        if max_dram_warm_inflight_prealloc is None
+        else int(max_dram_warm_inflight_prealloc)
+    )
     per_step_prealloc = (
         envs.SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP.get()
         if max_prealloc_per_step is None
@@ -591,6 +830,11 @@ def hook_specs(
         envs.SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO.get()
         if max_prealloc_hbm_ratio is None
         else float(max_prealloc_hbm_ratio)
+    )
+    full_usage_limit = (
+        envs.SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE.get()
+        if prealloc_max_full_usage is None
+        else float(prealloc_max_full_usage)
     )
     specs: list[tuple[str, Any, HookType]] = []
     if admit_limit > 0:
@@ -605,8 +849,10 @@ def hook_specs(
         prealloc_limit > 0
         or warm_first
         or max_cold > 0
+        or max_dram_warm > 0
         or per_step_prealloc > 0
         or hbm_ratio > 0.0
+        or full_usage_limit > 0.0
     ):
         specs.append(
             (
@@ -615,8 +861,10 @@ def hook_specs(
                     prealloc_limit,
                     warm_first=warm_first,
                     max_cold_inflight=max_cold,
+                    max_dram_warm_inflight=max_dram_warm,
                     max_prealloc_per_step=per_step_prealloc,
                     max_prealloc_hbm_ratio=hbm_ratio,
+                    max_full_usage=full_usage_limit,
                 ),
                 HookType.AROUND,
             )

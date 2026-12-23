@@ -38,7 +38,7 @@ CHUNK = int(os.environ.get("PREFILL_CHUNK", "8192"))
 VERIFY_WIDTH = int(os.environ.get("DFLASH_VERIFY_WIDTH", "4"))
 _CTX_ENV = os.environ.get("CONTEXT_LENGTH", "")
 CONTEXT_LENGTH = int(_CTX_ENV) if _CTX_ENV else None
-DECODE_MAX_RUNNING = int(os.environ.get("DECODE_MAX_RUNNING", "32"))
+DECODE_MAX_RUNNING = int(os.environ.get("DECODE_MAX_RUNNING", "12"))
 SWA_FULL_TOKENS_RATIO = float(os.environ.get("SWA_FULL_TOKENS_RATIO", "0.0625"))
 PREFILL_MEM_FRACTION = float(os.environ.get("PREFILL_MEM_FRACTION", "0.94"))
 PREFILL_SWA_FULL_TOKENS_RATIO = float(
@@ -47,10 +47,11 @@ PREFILL_SWA_FULL_TOKENS_RATIO = float(
 # Use hicache_ratio on PP8 prefill by default so every stage (5 vs 6 SWA layers
 # and stage 7's DRAFT_SWA) gets the exact same host token capacity. With
 # PREFILL_MEM_FRACTION=0.94 and PREFILL_SWA_FULL_TOKENS_RATIO=0.04, PP7 keeps
-# ~3.66M Full KV HBM tokens; ratio=4.3 gives ~15.73M Full host tokens and ~460
-# SWA host windows across 8 stages (~795 GiB total RSS on 900 GiB TPU7x hosts).
+# ~3.66M Full KV HBM tokens; ratio=4.6 gives ~16.83M Full host tokens and ~492
+# SWA host windows across 8 stages (~820 GiB total RSS on 900 GiB TPU7x hosts,
+# holding the c=128 working set of ~15.7M tokens with ~7% headroom).
 # Optional PREFILL_HICACHE_GB overrides it explicitly.
-PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "4.3"))
+PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "4.6"))
 _PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
 DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "92"))
@@ -132,14 +133,11 @@ _COMMON_ENVS = {
     "SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM": os.environ.get(
         "SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM", "1"
     ),
-    **(
-        {
-            "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM": os.environ[
-                "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM"
-            ]
-        }
-        if os.environ.get("SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM")
-        else {}
+    "SGLANG_TPU_DRAM_OFFLOAD_MAX_INFLIGHT": os.environ.get(
+        "SGLANG_TPU_DRAM_OFFLOAD_MAX_INFLIGHT", "8"
+    ),
+    "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM": os.environ.get(
+        "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM", "8"
     ),
     **(
         {
@@ -213,44 +211,50 @@ PREFILL_CONFIG["server_args"].update(
     session_release_evicted_leaf=True,
 )
 PREFILL_CONFIG["runtime_env"].update(
-    **_COMMON_ENVS,
-    SGLANG_TPU_MUSE_PP_PREFILL="1",
-    SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF=os.environ.get(
-        "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", "1"
-    ),
-    SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST=os.environ.get(
-        "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST", "1"
-    ),
-    SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM=os.environ.get(
-        "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM", "8"
-    ),
-    SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS=os.environ.get(
-        "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS", "262144"
-    ),
-    # Default off: dynamic micro-chunks amplify PP8 wave bursts into Decode and
-    # hurt p90 bottom interactivity. Override via env when benchmarking it.
-    SGLANG_TPU_PP_DYNAMIC_CHUNKS=os.environ.get("SGLANG_TPU_PP_DYNAMIC_CHUNKS", "0"),
-    SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE=os.environ.get(
-        "RAIDEN_PIPELINE_EARLY_CLOSE", "1"
-    ),
-    SGLANG_TPU_PREFILL_EARLY_STREAM_HEADERS=os.environ.get(
-        "PREFILL_EARLY_STREAM_HEADERS", "1"
-    ),
-    SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK=os.environ.get(
-        "HICACHE_LOOKAHEAD_LOAD_BACK", "1"
-    ),
-    SGLANG_TPU_PP_RPA_GLOBAL_BKV=os.environ.get("PP_RPA_GLOBAL_BKV", "1024"),
-    SGLANG_TPU_PP_RPA_STREAMS_FUSED=os.environ.get("PP_RPA_STREAMS_FUSED", "0"),
-    SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM=os.environ.get(
-        "SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM", "1"
-    ),
-    SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE=os.environ.get(
-        "CHUNK_INSERT_STRIDE", "16384"
-    ),
-    SGLANG_TPU_RPA_EXP2_SOFTMAX="1",
-    SGLANG_TPU_RPA_ONES_V="1",
-    SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK="1",
-    SGLANG_TPU_RPA_TRANSPOSED="1",
+    {
+        **_COMMON_ENVS,
+        "SGLANG_TPU_MUSE_PP_PREFILL": "1",
+        "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF": os.environ.get(
+            "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", "1"
+        ),
+        "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST": os.environ.get(
+            "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST", "1"
+        ),
+        # Cut long closing transfers into 64-page (16k-token) slices so H2D KV
+        # pulls on Decode never monopolize DMA and stall D2H copy_done_sync.
+        "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES": os.environ.get(
+            "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES", "64"
+        ),
+        "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS": os.environ.get(
+            "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS", "524288"
+        ),
+        # Default off: dynamic micro-chunks amplify PP8 wave bursts into Decode
+        # and hurt p90 bottom interactivity. Override via env when benchmarking.
+        "SGLANG_TPU_PP_DYNAMIC_CHUNKS": os.environ.get(
+            "SGLANG_TPU_PP_DYNAMIC_CHUNKS", "0"
+        ),
+        "SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE": os.environ.get(
+            "RAIDEN_PIPELINE_EARLY_CLOSE", "1"
+        ),
+        "SGLANG_TPU_PREFILL_EARLY_STREAM_HEADERS": os.environ.get(
+            "PREFILL_EARLY_STREAM_HEADERS", "1"
+        ),
+        "SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK": os.environ.get(
+            "HICACHE_LOOKAHEAD_LOAD_BACK", "1"
+        ),
+        "SGLANG_TPU_PP_RPA_GLOBAL_BKV": os.environ.get("PP_RPA_GLOBAL_BKV", "1024"),
+        "SGLANG_TPU_PP_RPA_STREAMS_FUSED": os.environ.get("PP_RPA_STREAMS_FUSED", "0"),
+        "SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM": os.environ.get(
+            "SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM", "1"
+        ),
+        "SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE": os.environ.get(
+            "CHUNK_INSERT_STRIDE", "16384"
+        ),
+        "SGLANG_TPU_RPA_EXP2_SOFTMAX": "1",
+        "SGLANG_TPU_RPA_ONES_V": "1",
+        "SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK": "1",
+        "SGLANG_TPU_RPA_TRANSPOSED": "1",
+    }
 )
 for _opt_prefill_env in (
     "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF",
@@ -301,56 +305,95 @@ DECODE_CONFIG["server_args"].update(
     ),
 )
 DECODE_CONFIG["runtime_env"].update(
-    **_COMMON_ENVS,
-    SGLANG_RAIDEN_PIPELINE_TRANSFER="1",
-    SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE="8",
-    SGLANG_RAIDEN_PIPELINE_COORD_WORKERS=os.environ.get(
-        "RAIDEN_PIPELINE_COORD_WORKERS", "8"
-    ),
-    SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS=os.environ.get(
-        "SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS", "4"
-    ),
-    SGLANG_DISAGGREGATION_POLL_CHECK_COUNT=os.environ.get(
-        "DISAGGREGATION_POLL_CHECK_COUNT", "0"
-    ),
-    SGLANG_INIT_NEW_TOKEN_RATIO="1.0",
-    SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR="1.0",
-    SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION=os.environ.get(
-        "CLIP_MAX_NEW_TOKENS_ESTIMATION", "8"
-    ),
-    SGLANG_SET_CPU_AFFINITY=os.environ.get("SGLANG_SET_CPU_AFFINITY", "1"),
-    SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING=os.environ.get(
-        "SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING", "1"
-    ),
-    SGLANG_TPU_ALLOC_DECODE_FAST_PATH=os.environ.get(
-        "SGLANG_TPU_ALLOC_DECODE_FAST_PATH", "1"
-    ),
-    SGLANG_TPU_AOT_LEAN_RUNTIME_WRAPPER=os.environ.get(
-        "SGLANG_TPU_AOT_LEAN_RUNTIME_WRAPPER", "1"
-    ),
-    SGLANG_TPU_SPLIT_EXEC_DIRECT_CALL=os.environ.get(
-        "SGLANG_TPU_SPLIT_EXEC_DIRECT_CALL", "1"
-    ),
-    SGLANG_TPU_DYNAMO_PARAMS_AS_GRAPH_ATTRS=os.environ.get(
-        "SGLANG_TPU_DYNAMO_PARAMS_AS_GRAPH_ATTRS", "2"
-    ),
-    SGLANG_TPU_MUSE_MEGAKERNEL="1",
-    SGLANG_TPU_MUSE_MK_OPT="1",
-    SGLANG_TPU_MUSE_MK_QBLOCK=os.environ.get("MUSE_MK_QBLOCK", "256"),
-    SGLANG_TPU_MUSE_MK_EXPERT_GROUP=os.environ.get("MUSE_MK_EXPERT_GROUP", "15"),
-    SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS="512",
-    SGLANG_TPU_MK_SAL_FP8_DOT=os.environ.get("MUSE_MK_SAL_FP8_DOT", "2"),
-    SGLANG_TPU_MK_FOLD_ATTN_SCALE="1",
-    SGLANG_TPU_MUSE_MK_ATTN_COL_MASK="1",
-    SGLANG_TPU_MUSE_MK_MAX_ROWS=str(max(256, DECODE_MAX_RUNNING * VERIFY_WIDTH)),
-    SGLANG_TPU_ENABLE_NN_MODULE_GUARD_FILTER="1",
-    SGLANG_TPU_DECODE_SKIP_GUARD_EVAL="1",
-    SGLANG_TPU_ALLOW_SPEC_RECOMPILE="0",
-    SGLANG_TPU_DFLASH2_MEGAKERNEL="1",
-    SGLANG_TPU_DFLASH2_MK_WEIGHT_DTYPE=os.environ.get("DFLASH2_MK_WEIGHT_DTYPE", "fp8"),
-    SGLANG_TPU_DFLASH2_MK_TARGET_LM_DTYPE=os.environ.get(
-        "DFLASH2_MK_TARGET_LM_DTYPE", "fp8"
-    ),
+    {
+        **_COMMON_ENVS,
+        "SGLANG_RAIDEN_PIPELINE_TRANSFER": "1",
+        "SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE": "8",
+        # Keep Raiden H2D pulls serialized (1 worker, 1 inflight pull) alongside
+        # Prefill's 64-page slices so H2D waves never stall Decode D2H copies.
+        "SGLANG_RAIDEN_PIPELINE_COORD_WORKERS": os.environ.get(
+            "RAIDEN_PIPELINE_COORD_WORKERS",
+            os.environ.get("SGLANG_RAIDEN_PIPELINE_COORD_WORKERS", "1"),
+        ),
+        "SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS": os.environ.get(
+            "SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS", "1"
+        ),
+        "SGLANG_TPU_DRAM_OFFLOAD_DECODE_LANDING_CADENCE": os.environ.get(
+            "SGLANG_TPU_DRAM_OFFLOAD_DECODE_LANDING_CADENCE", "64"
+        ),
+        # 3-tier prealloc & admission pacing defaults (self-contained so clean
+        # launches never lose HBM protection or tail-latency smoothing).
+        "SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP": os.environ.get(
+            "SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP", "2"
+        ),
+        "SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC": os.environ.get(
+            "SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC", "16"
+        ),
+        "SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST": os.environ.get(
+            "SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST", "1"
+        ),
+        "SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC": os.environ.get(
+            "SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC", "3"
+        ),
+        "SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC": os.environ.get(
+            "SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC", "8"
+        ),
+        "SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP": os.environ.get(
+            "SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP", "2"
+        ),
+        "SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO": os.environ.get(
+            "SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO", "0.50"
+        ),
+        "SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE": os.environ.get(
+            "SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE", "0.85"
+        ),
+        "SGLANG_TPU_DECODE_STALL_LOG_MS": os.environ.get(
+            "SGLANG_TPU_DECODE_STALL_LOG_MS", "50"
+        ),
+        "SGLANG_DISAGGREGATION_POLL_CHECK_COUNT": os.environ.get(
+            "DISAGGREGATION_POLL_CHECK_COUNT", "0"
+        ),
+        "SGLANG_INIT_NEW_TOKEN_RATIO": "1.0",
+        "SGLANG_MIN_NEW_TOKEN_RATIO_FACTOR": "1.0",
+        "SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION": os.environ.get(
+            "CLIP_MAX_NEW_TOKENS_ESTIMATION", "8"
+        ),
+        "SGLANG_SET_CPU_AFFINITY": os.environ.get("SGLANG_SET_CPU_AFFINITY", "1"),
+        "SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING": os.environ.get(
+            "SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING", "1"
+        ),
+        "SGLANG_TPU_ALLOC_DECODE_FAST_PATH": os.environ.get(
+            "SGLANG_TPU_ALLOC_DECODE_FAST_PATH", "1"
+        ),
+        "SGLANG_TPU_AOT_LEAN_RUNTIME_WRAPPER": os.environ.get(
+            "SGLANG_TPU_AOT_LEAN_RUNTIME_WRAPPER", "1"
+        ),
+        "SGLANG_TPU_SPLIT_EXEC_DIRECT_CALL": os.environ.get(
+            "SGLANG_TPU_SPLIT_EXEC_DIRECT_CALL", "1"
+        ),
+        "SGLANG_TPU_DYNAMO_PARAMS_AS_GRAPH_ATTRS": os.environ.get(
+            "SGLANG_TPU_DYNAMO_PARAMS_AS_GRAPH_ATTRS", "2"
+        ),
+        "SGLANG_TPU_MUSE_MEGAKERNEL": "1",
+        "SGLANG_TPU_MUSE_MK_OPT": "1",
+        "SGLANG_TPU_MUSE_MK_QBLOCK": os.environ.get("MUSE_MK_QBLOCK", "256"),
+        "SGLANG_TPU_MUSE_MK_EXPERT_GROUP": os.environ.get("MUSE_MK_EXPERT_GROUP", "15"),
+        "SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS": "512",
+        "SGLANG_TPU_MK_SAL_FP8_DOT": os.environ.get("MUSE_MK_SAL_FP8_DOT", "2"),
+        "SGLANG_TPU_MK_FOLD_ATTN_SCALE": "1",
+        "SGLANG_TPU_MUSE_MK_ATTN_COL_MASK": "1",
+        "SGLANG_TPU_MUSE_MK_MAX_ROWS": str(max(256, DECODE_MAX_RUNNING * VERIFY_WIDTH)),
+        "SGLANG_TPU_ENABLE_NN_MODULE_GUARD_FILTER": "1",
+        "SGLANG_TPU_DECODE_SKIP_GUARD_EVAL": "1",
+        "SGLANG_TPU_ALLOW_SPEC_RECOMPILE": "0",
+        "SGLANG_TPU_DFLASH2_MEGAKERNEL": "1",
+        "SGLANG_TPU_DFLASH2_MK_WEIGHT_DTYPE": os.environ.get(
+            "DFLASH2_MK_WEIGHT_DTYPE", "fp8"
+        ),
+        "SGLANG_TPU_DFLASH2_MK_TARGET_LM_DTYPE": os.environ.get(
+            "DFLASH2_MK_TARGET_LM_DTYPE", "fp8"
+        ),
+    }
 )
 for _opt_env in (
     "SGLANG_TPU_DECODE_STALL_LOG_MS",
@@ -358,8 +401,10 @@ for _opt_env in (
     "SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC",
     "SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST",
     "SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC",
+    "SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC",
     "SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP",
     "SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO",
+    "SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE",
     "SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS",
     "SGLANG_TPU_DECODE_OFFER_UNPIN_CADENCE",
     "SGLANG_TPU_DRAM_OFFLOAD_MAX_INFLIGHT",

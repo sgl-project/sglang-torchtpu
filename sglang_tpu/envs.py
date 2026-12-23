@@ -1039,6 +1039,14 @@ class TpuEnvs:
     # Implies warm-first ordering when > 0.
     SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC = EnvInt(0)
 
+    # Cap simultaneous Tier-1 DRAM-warm requests (evicted from Decode HBM but
+    # matched in Decode's opaque offload DRAM or known incremental session_id)
+    # in Decode's transfer_queue + waiting_queue. When > 0, activates 3-tier
+    # prealloc pacing separating Tier-0 HBM-warm, Tier-1 DRAM-warm, and Tier-2
+    # true-cold starts so returning sessions evicted from Decode HBM are not
+    # throttled behind the heavy-cold cap.
+    SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC = EnvInt(0)
+
     # Cap how many requests DecodePreallocQueue.move_preallocated may preallocate
     # in a single scheduler step, breaking multi-request prealloc bursts and
     # downstream Raiden H2D transfer waves that cause p90 tail-latency stalls.
@@ -1046,11 +1054,18 @@ class TpuEnvs:
     SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP = EnvInt(0)
 
     # Cap private HBM KV tokens reserved by in-flight transfers on Decode as a
-    # fraction of scheduler.max_total_num_tokens (e.g. 0.30 = 30% HBM) so cold
+    # fraction of scheduler.max_total_num_tokens (e.g. 0.50 = 50% HBM) so cold
     # or evicted-session bursts cannot wipe out Decode's warm HBM radix cache.
     # Never blocks when transfer_queue is empty, so a single large prompt
     # cannot deadlock. 0.0 (default) disables the HBM ratio cap.
     SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO = EnvFloat(0.0)
+
+    # Pause Tier-1/Tier-2 heavy preallocations while Decode's active
+    # full_token_usage (excluding evictable radix cache) is at or above this
+    # fraction (e.g. 0.85), preventing HBM eviction storms while still letting
+    # Tier-0 HBM-warm / short turns proceed. Never blocks when transfer_queue
+    # is empty. 0.0 (default) disables.
+    SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE = EnvFloat(0.0)
 
     # Decode scheduler iterations between Gloo settle polls in
     # DecodeDramPrefixOfferer.settle_offers() while closed offers remain pending.

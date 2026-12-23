@@ -677,8 +677,10 @@ def register() -> None:
         or envs.SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC.get() > 0
         or envs.SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST.get()
         or envs.SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC.get() > 0
+        or envs.SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC.get() > 0
         or envs.SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP.get() > 0
         or envs.SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO.get() > 0.0
+        or envs.SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE.get() > 0.0
     ):
         from sglang_tpu.hooks.decode_admission_pacing import (
             hook_specs as decode_admission_pacing_hooks,

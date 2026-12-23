@@ -632,3 +632,268 @@ def test_reorder_skips_probing_when_budget_zero_or_not_ready(monkeypatch):
     admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
     assert [dr.req.rid for dr in admitted2] == ["r-1"]
     assert probed_rids == ["r-1"]
+
+
+def test_hook_specs_registers_dram_warm_and_full_usage_knobs():
+    dram_only = hook_specs(
+        max_admit_per_step=0,
+        max_inflight_prealloc=0,
+        prealloc_warm_first=False,
+        max_cold_inflight_prealloc=0,
+        max_dram_warm_inflight_prealloc=8,
+        max_prealloc_per_step=0,
+        max_prealloc_hbm_ratio=0.0,
+        prealloc_max_full_usage=0.0,
+    )
+    assert len(dram_only) == 1
+    assert dram_only[0][0].endswith(".move_preallocated")
+
+    usage_only = hook_specs(
+        max_admit_per_step=0,
+        max_inflight_prealloc=0,
+        prealloc_warm_first=False,
+        max_cold_inflight_prealloc=0,
+        max_dram_warm_inflight_prealloc=0,
+        max_prealloc_per_step=0,
+        max_prealloc_hbm_ratio=0.0,
+        prealloc_max_full_usage=0.85,
+    )
+    assert len(usage_only) == 1
+    assert usage_only[0][0].endswith(".move_preallocated")
+
+
+def test_three_tier_classification_and_independent_tier_caps(monkeypatch):
+    """3-tier mode separates Tier-0 HBM-warm, Tier-1a offload DRAM-warm,
+    Tier-1b seen-session DRAM-warm, and Tier-2 true-cold with independent caps
+    and never pollutes cold_rids with DRAM-warm requests."""
+    import sglang_tpu.hooks.decode_admission_pacing as mod
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+    page_size = 256
+
+    class _FakeHbmNode:
+        def __init__(self, token_ids=(), evicted=False):
+            self.key = RadixKey(list(token_ids))
+            self.evicted = evicted
+            self.children = {}
+
+    class _FakeHostNode:
+        def __init__(self, token_ids=(), has_host=True, pending=None):
+            self.key = RadixKey(list(token_ids))
+            self.evicted = True
+            self.write_through_pending_id = pending
+            self.component_data = {
+                ComponentType.FULL: SimpleNamespace(
+                    host_value=[0] if has_host else None
+                )
+            }
+            self.children = {}
+
+    hbm_tokens = list(range(100_000))
+    offload_tokens = list(range(1_000_000, 1_100_000))
+    seen_tokens = list(range(2_000_000, 2_100_000))
+    cold_tokens_a = list(range(3_000_000, 3_120_000))
+    cold_tokens_b = list(range(4_000_000, 4_130_000))
+
+    hbm_root = _FakeHbmNode()
+    hbm_node = _FakeHbmNode(hbm_tokens[:99_840], evicted=False)
+    hbm_root.children[hbm_node.key.child_key_at(0, page_size)] = hbm_node
+
+    offload_root = _FakeHostNode(has_host=False)
+    offload_node = _FakeHostNode(offload_tokens[:99_840], has_host=True)
+    offload_root.children[offload_node.key.child_key_at(0, page_size)] = offload_node
+
+    tree_cache = SimpleNamespace(
+        disable=False,
+        tree_core=SimpleNamespace(
+            root_node=hbm_root, page_size=page_size, is_eagle=False
+        ),
+    )
+    offload_cache = SimpleNamespace(
+        disable=False,
+        tree_core=SimpleNamespace(
+            root_node=offload_root, page_size=page_size, is_eagle=False
+        ),
+    )
+    monkeypatch.setattr(mod, "_resolve_offload_cache", lambda tc: offload_cache)
+
+    dst = _FakeReqList()
+    prime_seen = _make_decode_req("prime-seen", 100_000, session_id="s-seen")
+    prime_seen.req.origin_input_ids = list(seen_tokens)
+    q = _make_fake_prealloc_queue([prime_seen])
+    q.tree_cache = tree_cache
+
+    wrapper = make_prealloc_inflight_cap(
+        16,
+        warm_first=True,
+        max_cold_inflight=1,
+        max_dram_warm_inflight=2,
+        cold_token_threshold=16384,
+    )
+    admitted0, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted0] == ["prime-seen"]
+    dst.remove_items(admitted0)
+
+    # Enqueue all 4 tiers together:
+    # - Tier 0: short (6k) + HBM-warm (101k, 99.8k in HBM)
+    # - Tier 1a: offload DRAM-warm (102k, 99.8k in opaque offload tree, unseen sid!)
+    # - Tier 1b: two seen-session incremental turns (101k & 103k, evicted from HBM)
+    # - Tier 2: two true cold prompts (120k & 130k)
+    r_short = _make_decode_req("t0-short", 6_000, session_id="s-short")
+    r_hbm = _make_decode_req("t0-hbm", 101_000, session_id="s-hbm")
+    r_hbm.req.origin_input_ids = hbm_tokens + list(range(1000))
+    r_hbm.prefix_match = SimpleNamespace(l1_prefix_len=99_840)
+
+    r_offload = _make_decode_req("t1a-offload", 102_000, session_id="s-unseen-offload")
+    r_offload.req.origin_input_ids = offload_tokens + list(range(2000))
+    r_offload.prefix_match = SimpleNamespace(l1_prefix_len=0)
+
+    r_seen1 = _make_decode_req("t1b-seen-1", 101_000, session_id="s-seen")
+    r_seen1.req.origin_input_ids = seen_tokens + list(range(1000))
+    r_seen1.prefix_match = SimpleNamespace(l1_prefix_len=0)
+
+    r_seen2 = _make_decode_req("t1b-seen-2", 103_000, session_id="s-seen")
+    r_seen2.req.origin_input_ids = seen_tokens + list(range(3000))
+    r_seen2.prefix_match = SimpleNamespace(l1_prefix_len=0)
+
+    r_cold1 = _make_decode_req("t2-cold-1", 120_000, session_id="s-cold-a")
+    r_cold1.req.origin_input_ids = list(cold_tokens_a)
+    r_cold1.prefix_match = SimpleNamespace(l1_prefix_len=0)
+
+    r_cold2 = _make_decode_req("t2-cold-2", 130_000, session_id="s-cold-b")
+    r_cold2.req.origin_input_ids = list(cold_tokens_b)
+    r_cold2.prefix_match = SimpleNamespace(l1_prefix_len=0)
+
+    q.queue._items.extend(
+        [r_cold2, r_cold1, r_seen2, r_seen1, r_offload, r_hbm, r_short]
+    )
+    admitted1, _ = wrapper(_fake_move_preallocated, q, dst)
+    # Priority order + independent caps:
+    # Tier 0 (both), Tier 1 capped at 2 (t1a-offload ahead of t1b-seen-1; t1b-seen-2 deferred),
+    # Tier 2 capped at 1 (t2-cold-1 admitted; t2-cold-2 deferred).
+    assert [dr.req.rid for dr in admitted1] == [
+        "t0-short",
+        "t0-hbm",
+        "t1a-offload",
+        "t1b-seen-1",
+        "t2-cold-1",
+    ]
+    assert q._tpu_prealloc_state.dram_warm_rids == {"t1a-offload", "t1b-seen-1"}
+    assert q._tpu_prealloc_state.cold_rids == {"t2-cold-1"}
+    assert {dr.req.rid for dr in q.queue.items()} == {"t1b-seen-2", "t2-cold-2"}
+
+    # Once t1a-offload finishes, t1b-seen-2 enters while t2-cold-2 remains gated.
+    dst.remove_items([r_offload])
+    admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted2] == ["t1b-seen-2"]
+    assert q._tpu_prealloc_state.dram_warm_rids == {"t1b-seen-1", "t1b-seen-2"}
+    assert q._tpu_prealloc_state.cold_rids == {"t2-cold-1"}
+
+
+@pytest.mark.parametrize(
+    ("prealloc_tokens", "full_usage", "expected_rids"),
+    [
+        # Below 0.40 cold soft ratio & below 0.85 usage: all 3 tiers admit.
+        (350_000, 0.70, ["t0-short", "t1-warm", "t2-cold"]),
+        # Between 0.40 cold soft and 0.50 DRAM-warm soft: Tier 2 paused, Tier 0/1 admit.
+        (420_000, 0.70, ["t0-short", "t1-warm"]),
+        # Between 0.50 DRAM-warm soft and 0.60 hard cap: Tier 1/2 paused, Tier 0 admits.
+        (520_000, 0.70, ["t0-short"]),
+        # At/above 0.60 hard cap: all preallocs paused.
+        (600_000, 0.70, []),
+        # Full usage >= 0.85 pauses Tier 1 & Tier 2 even when prealloc ratio is low,
+        # while letting Tier 0 sail through.
+        (100_000, 0.85, ["t0-short"]),
+    ],
+)
+def test_three_tier_hbm_ratios_and_full_usage_gate(
+    prealloc_tokens: int,
+    full_usage: float,
+    expected_rids: list[str],
+):
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue(
+        [_make_decode_req("prime-s1", 100_000, session_id="s1")]
+    )
+    q.scheduler.max_total_num_tokens = 1_000_000
+    q.scheduler.pool_stats_observer = SimpleNamespace(
+        get_pool_stats=lambda: SimpleNamespace(full_token_usage=full_usage)
+    )
+    q.pre_allocated_token_counts = lambda: (prealloc_tokens, {})
+
+    wrapper = make_prealloc_inflight_cap(
+        16,
+        warm_first=True,
+        max_cold_inflight=2,
+        max_dram_warm_inflight=4,
+        max_prealloc_hbm_ratio=0.50,
+        max_full_usage=0.85,
+        cold_token_threshold=16384,
+    )
+    # Prime s1 while dst is empty (never deadlocks even at full_usage=0.85).
+    admitted0, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted0] == ["prime-s1"]
+    dst.remove_items(admitted0)
+
+    # Put 1 dummy active transfer in dst so HBM/usage gates are active.
+    dst._items.append(_make_decode_req("in-flight", 1000))
+    q.queue._items.extend(
+        [
+            _make_decode_req("t0-short", 4_000, session_id="s0"),
+            _make_decode_req("t1-warm", 102_000, session_id="s1"),
+            _make_decode_req("t2-cold", 150_000, session_id="s2"),
+        ]
+    )
+    admitted, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted] == expected_rids
+
+
+def test_emergency_cold_aging_grants_plus_one_only_when_hbm_healthy():
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue(
+        [_make_decode_req("c-busy", 120_000, session_id="s-busy")]
+    )
+    q.scheduler.max_total_num_tokens = 1_000_000
+    prealloc_state = {"tokens": 200_000}
+    q.pre_allocated_token_counts = lambda: (prealloc_state["tokens"], {})
+
+    wrapper = make_prealloc_inflight_cap(
+        16,
+        warm_first=True,
+        max_cold_inflight=1,
+        max_dram_warm_inflight=4,
+        max_prealloc_hbm_ratio=0.50,
+        cold_token_threshold=16384,
+        max_cold_aging_skips=2,
+    )
+    # Occupy the single cold slot with c-busy.
+    admitted0, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted0] == ["c-busy"]
+
+    # Enqueue waiting cold c-aged plus 4 short turns to push dispatch_count by 4
+    # (>= 2 * aging_skips = 4).
+    q.queue._items.extend(
+        [
+            _make_decode_req("c-aged", 150_000, session_id="s-aged"),
+            _make_decode_req("s1", 4_000, session_id="a"),
+            _make_decode_req("s2", 4_000, session_id="b"),
+            _make_decode_req("s3", 4_000, session_id="c"),
+            _make_decode_req("s4", 4_000, session_id="d"),
+        ]
+    )
+    admitted1, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted1] == ["s1", "s2", "s3", "s4"]
+    dst.remove_items(admitted1)
+
+    # While HBM prealloc ratio >= 0.40 (cold soft cap), emergency +1 stays blocked.
+    prealloc_state["tokens"] = 450_000
+    admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert admitted2 == []
+
+    # Once HBM drops below 0.40, emergency +1 unblocks c-aged even though c-busy
+    # still holds the normal cold slot!
+    prealloc_state["tokens"] = 200_000
+    admitted3, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted3] == ["c-aged"]
+    assert q._tpu_prealloc_state.cold_rids == {"c-busy", "c-aged"}
