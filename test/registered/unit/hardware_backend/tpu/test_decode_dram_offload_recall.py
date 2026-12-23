@@ -1278,15 +1278,23 @@ class TestHybridWindowTravelsWithTheBranch(TestPushThenRecallBetweenTwoEngines):
         for _ in range(decode_dram_victim_receiver._CADENCE):
             self._decode_step(decode)
         self.assertEqual((d.host.used, d.swa_host.used), (len(session), window))
-        for pool, status in (
-            (d.host, "received"),
-            (d.swa_host, "received"),
-            (p.host, "sent"),
-            (p.swa_host, "sent"),
-        ):
-            pool.transfer.complete(status)
-        for _ in range(decode_dram_victim_receiver._CADENCE):
+        # Decode stages pool reads sequentially (FULL -> SWA) so multi-pool
+        # host TCP bursts do not contend with live decode traffic: admission
+        # starts FULL only, and SWA starts once FULL settles.
+        self.assertEqual(len(d.host.transfer.reads), 1)
+        self.assertEqual(len(d.swa_host.transfer.reads), 0)
+        stage_cadence = min(decode_dram_victim_receiver._CADENCE, 8)
+        d.host.transfer.complete("received")
+        p.host.transfer.complete("sent")
+        for _ in range(stage_cadence):
             self._decode_step(decode)
+        self.assertEqual(len(d.swa_host.transfer.reads), 1)
+        self.assertEqual(decode.landing.stats["landed"], 0)
+        d.swa_host.transfer.complete("received")
+        p.swa_host.transfer.complete("sent")
+        for _ in range(stage_cadence):
+            self._decode_step(decode)
+        self.assertEqual(decode.landing.stats["landed"], 1)
         self._deliver(d, p)
         self._prefill_step(prefill, [])
         self.assertEqual(prefill.push.stats["stored"], 1)
