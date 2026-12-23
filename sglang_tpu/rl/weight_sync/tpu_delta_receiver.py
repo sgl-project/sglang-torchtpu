@@ -77,6 +77,8 @@ def _parse_host_port(addr: str) -> tuple[str, int]:
         port_s = addr[end_bracket + 2 :]
     else:
         host, port_s = addr.rsplit(":", 1)
+        if ":" in host:
+            raise ValueError(f"Invalid relay_next_addr={addr!r}")
     if not host or host.strip() != host or any(ch.isspace() for ch in host):
         raise ValueError(f"Invalid relay_next_addr host in {addr!r}")
     if not port_s.isascii() or not port_s.isdigit():
@@ -359,6 +361,7 @@ class TpuDeltaReceiver:
         self._shutdown = False
         self._in_h2d = False
         self._relay_thread: threading.Thread | None = None
+        self._server_thread: threading.Thread | None = None
         self._server: _ThreadedTCPServer | None = None
 
         receiver = self
@@ -372,18 +375,20 @@ class TpuDeltaReceiver:
             self._server = _ThreadedTCPServer((bind_ip, 0), _Handler)
             host, port = self._server.server_address[:2]
             self._data_addr = f"{host}:{port}"
-            self._server_thread = threading.Thread(
+            server_thread = threading.Thread(
                 target=self._server.serve_forever,
                 name=f"tpu-delta-tcp-{job_name}-{tp_rank}",
                 daemon=True,
             )
-            self._server_thread.start()
-            self._relay_thread = threading.Thread(
+            server_thread.start()
+            self._server_thread = server_thread
+            relay_thread = threading.Thread(
                 target=self._relay_loop,
                 name=f"tpu-delta-relay-{job_name}-{tp_rank}",
                 daemon=True,
             )
-            self._relay_thread.start()
+            relay_thread.start()
+            self._relay_thread = relay_thread
         except BaseException:
             self.shutdown()
             raise
@@ -460,23 +465,26 @@ class TpuDeltaReceiver:
 
     def _validate_relay_next_addr(self, relay_next_addr: Any) -> tuple[str, int]:
         host, port = _parse_host_port(relay_next_addr)
-        if hasattr(self, "_data_addr") and relay_next_addr == self._data_addr:
+        if self._server is not None and (host, port) == tuple(
+            self._server.server_address[:2]
+        ):
             raise ValueError(
                 f"relay_next_addr={relay_next_addr!r} must not equal self data_addr"
             )
         return host, port
 
     def _abort_relay_sock(self, active: _ActiveSync | None = None) -> None:
-        """Signal the relay socket with SHUT_RDWR without closing the fd out from under _relay_loop."""
+        """Shutdown the relay socket and clear its cached address under _relay_sock_lock."""
         with self._relay_sock_lock:
             if active is not None and self._relay_sock_active is not active:
                 return
             sock = self._relay_sock
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+            self._relay_sock_addr = None
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def _close_relay_sock(self) -> None:
         with self._relay_sock_lock:
@@ -495,14 +503,21 @@ class TpuDeltaReceiver:
                 pass
 
     def _get_relay_sock(self, addr: str, active: _ActiveSync) -> socket.socket:
-        with self._relay_sock_lock:
-            if self._relay_sock is not None and self._relay_sock_addr == addr:
-                self._relay_sock_active = active
-                return self._relay_sock
-            old = self._relay_sock
-            self._relay_sock = None
-            self._relay_sock_addr = None
-            self._relay_sock_active = None
+        with self._cond:
+            if (
+                self._shutdown
+                or self._active_sync is not active
+                or active.error is not None
+            ):
+                raise RuntimeError("tpu-delta relay aborted before send")
+            with self._relay_sock_lock:
+                if self._relay_sock is not None and self._relay_sock_addr == addr:
+                    self._relay_sock_active = active
+                    return self._relay_sock
+                old = self._relay_sock
+                self._relay_sock = None
+                self._relay_sock_addr = None
+                self._relay_sock_active = None
         if old is not None:
             try:
                 old.close()
@@ -513,14 +528,19 @@ class TpuDeltaReceiver:
         sock = socket.create_connection((host, port), timeout=connect_timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.settimeout(self._transfer_timeout_s)
-        with self._relay_sock_lock:
-            if self._shutdown:
+        with self._cond:
+            if (
+                self._shutdown
+                or self._active_sync is not active
+                or active.error is not None
+            ):
                 sock.close()
-                raise RuntimeError("tpu-delta receiver shutting down during relay")
-            self._relay_sock = sock
-            self._relay_sock_addr = addr
-            self._relay_sock_active = active
-            return sock
+                raise RuntimeError("tpu-delta relay aborted during connect")
+            with self._relay_sock_lock:
+                self._relay_sock = sock
+                self._relay_sock_addr = addr
+                self._relay_sock_active = active
+                return sock
 
     def _relay_loop(self) -> None:
         while True:
@@ -549,6 +569,7 @@ class TpuDeltaReceiver:
                     )
                 hops_prefix = RELAY_HOPS_STRUCT.pack(item.next_hops)
                 if isinstance(item, _RelayShard):
+                    stale = False
                     with self._tensor_locks[item.name]:
                         with self._cond:
                             if (
@@ -556,20 +577,31 @@ class TpuDeltaReceiver:
                                 or self._active_sync is not active
                                 or active.error is not None
                             ):
-                                continue
-                        mirror_tensor = self._mirror[item.name]
-                        dst = (
-                            mirror_tensor
-                            if item.dst_slice is None
-                            else mirror_tensor.narrow(*item.dst_slice)
-                        )
-                        raw = (
-                            dst.contiguous()
-                            .reshape(-1)
-                            .view(torch.uint8)
-                            .numpy()
-                            .tobytes()
-                        )
+                                stale = True
+                        if not stale:
+                            mirror_tensor = self._mirror[item.name]
+                            dst = (
+                                mirror_tensor
+                                if item.dst_slice is None
+                                else mirror_tensor.narrow(*item.dst_slice)
+                            )
+                            if dst.is_contiguous():
+                                raw: bytes | memoryview = (
+                                    dst.reshape(-1).view(torch.uint8).numpy().tobytes()
+                                )
+                            else:
+                                raw = memoryview(
+                                    dst.contiguous()
+                                    .reshape(-1)
+                                    .view(torch.uint8)
+                                    .numpy()
+                                )
+                    if stale:
+                        with self._relay_sock_lock:
+                            close_stale = self._relay_sock_active is active
+                        if close_stale:
+                            self._close_relay_sock()
+                        continue
                     header = encode_shard_header(item.meta, prefix=hops_prefix)
                     write_frame(
                         self._get_relay_sock(addr, active),
@@ -942,26 +974,28 @@ class TpuDeltaReceiver:
                 raise
             t_dec = time.perf_counter()
 
-        with self._cond:
-            if self._active_sync is not active:
-                raise RuntimeError(
-                    f"Shard for {name!r} arrived after active sync ended"
-                )
-            active.shards_received += 1
-            active.wire_bytes += len(payload)
-            active.decode_s += t_dec - t_ver
-            active.verify_s += t_ver - t0
-            active.dirty_names.add(name)
-            if active.is_full:
-                active.coverage[name].mark(dst_slice)
-            if relay_hops_left is not None and relay_hops_left > 0:
-                active.relay_pending += 1
-                self._relay_queue.put(
-                    _RelayShard(
-                        active, relay_hops_left - 1, name, dst_slice, dict(meta)
+            with self._cond:
+                if self._active_sync is not active:
+                    raise RuntimeError(
+                        f"Shard for {name!r} arrived after active sync ended"
                     )
+                active.shards_received += 1
+                active.wire_bytes += len(payload) + (
+                    RELAY_HOPS_STRUCT.size if relay_hops_left is not None else 0
                 )
-            self._cond.notify_all()
+                active.decode_s += t_dec - t_ver
+                active.verify_s += t_ver - t0
+                active.dirty_names.add(name)
+                if active.is_full:
+                    active.coverage[name].mark(dst_slice)
+                if relay_hops_left is not None and relay_hops_left > 0:
+                    active.relay_pending += 1
+                    self._relay_queue.put(
+                        _RelayShard(
+                            active, relay_hops_left - 1, name, dst_slice, dict(meta)
+                        )
+                    )
+                self._cond.notify_all()
 
     def _h2d_chunk(self, names: list[str]) -> list[tuple[str, torch.Tensor]]:
         weights: list[tuple[str, torch.Tensor]] = []
@@ -1150,38 +1184,57 @@ class TpuDeltaReceiver:
         t_wait = time.perf_counter()
         final_weights: list[tuple[str, torch.Tensor]] = []
         chunk_count = 0
+        agreed_gather_names: list[str] = []
+        any_local = False
+        already_agreed_failure = False
+        commit_error: BaseException | None = None
         try:
             if self._tp_gathered_count:
-                # Agree on the union of dirty gather_on_tp names so an asymmetric delta (dirty on
-                # only a subset of TP ranks) still enters every ICI all_gather_into_tensor together.
+                # Agree on gather names, chunk config, and whether any rank has local tensors so
+                # every TP rank enters the exact same lockstep collectives (no asymmetric hang).
                 local_gather_dirty = [
                     n for n in dirty_names if self._specs[n].gather_on_tp
                 ]
+                local_dirty_names = [
+                    n for n in dirty_names if not self._specs[n].gather_on_tp
+                ]
                 try:
-                    per_rank_gather = agree_across_tp(
+                    per_rank_state = agree_across_tp(
                         self._tp_cpu_group,
                         tp_size=self._tp_size,
                         tp_rank=self._tp_rank,
                         local_error=local_error,
                         action="tpu_delta.install",
-                        state=local_gather_dirty,
+                        state=(
+                            local_gather_dirty,
+                            h2d_chunk_bytes,
+                            load_chunk is not None,
+                            bool(local_dirty_names),
+                        ),
                     )
                 except BaseException:
+                    already_agreed_failure = True
                     # Keep every TP rank's committed_version in lockstep (None -> force full re-anchor).
                     with self._cond:
                         self._committed_version = None
                     raise
+                chunk_bytes_set = {s[1] for s in per_rank_state}
+                load_chunk_flags = {s[2] for s in per_rank_state}
+                if len(chunk_bytes_set) != 1 or len(load_chunk_flags) != 1:
+                    raise ValueError(
+                        "TP ranks disagreed on tpu_delta.install chunk settings: "
+                        f"h2d_chunk_bytes={chunk_bytes_set}, has_load_chunk={load_chunk_flags}"
+                    )
                 agreed_gather_names = sorted(
-                    {n for names in per_rank_gather for n in names}
+                    {n for s in per_rank_state for n in s[0]}
                 )
-                local_dirty_names = [
-                    n for n in dirty_names if not self._specs[n].gather_on_tp
-                ]
+                any_local = any(s[3] for s in per_rank_state)
             else:
                 if local_error is not None:
                     raise local_error
                 agreed_gather_names = []
                 local_dirty_names = dirty_names
+                any_local = bool(local_dirty_names)
 
             if load_chunk is None:
                 gather_chunks = [agreed_gather_names] if agreed_gather_names else []
@@ -1192,25 +1245,20 @@ class TpuDeltaReceiver:
                 if local_chunks:
                     final_weights.extend(self._h2d_chunk(local_chunks[0]))
             else:
-                # Run gather chunks first in lockstep across TP, then rank-local chunks independently.
+                # Run gather chunks first in lockstep across TP; if no rank has local tensors,
+                # return the last gather chunk so plugin_weight_update still receives weights.
                 gather_chunks = _split_h2d_chunks(
                     agreed_gather_names, self._specs, h2d_chunk_bytes
                 )
                 local_chunks = _split_h2d_chunks(
                     local_dirty_names, self._specs, h2d_chunk_bytes
                 )
-                all_chunks = [(True, c) for c in gather_chunks] + [
-                    (False, c) for c in local_chunks
-                ]
-                chunk_count = len(all_chunks)
-                for is_gather, chunk_names in all_chunks[:-1]:
+                chunk_count = len(gather_chunks) + len(local_chunks)
+                inline_gather = gather_chunks if any_local else gather_chunks[:-1]
+                for chunk_names in inline_gather:
                     chunk_error: BaseException | None = None
                     try:
-                        chunk_weights = (
-                            self._gather_chunk(chunk_names)
-                            if is_gather
-                            else self._h2d_chunk(chunk_names)
-                        )
+                        chunk_weights = self._gather_chunk(chunk_names)
                         load_chunk(chunk_weights)
                         # Drain deferred H2D/load ops so this chunk's HBM is freed before the next chunk allocates.
                         self._sync_device()
@@ -1218,7 +1266,6 @@ class TpuDeltaReceiver:
                     except BaseException as exc:  # noqa: BLE001 — agree across TP before next chunk
                         chunk_error = exc
                     if self._tp_gathered_count:
-                        # Keep collective count and committed_version aligned across TP on chunk failure.
                         try:
                             agree_across_tp(
                                 self._tp_cpu_group,
@@ -1228,18 +1275,27 @@ class TpuDeltaReceiver:
                                 action="tpu_delta.install_chunk",
                             )
                         except BaseException:
+                            already_agreed_failure = True
                             with self._cond:
                                 self._committed_version = None
                             raise
                     elif chunk_error is not None:
                         raise chunk_error
-                if all_chunks:
-                    is_gather, last_names = all_chunks[-1]
-                    final_weights = (
-                        self._gather_chunk(last_names)
-                        if is_gather
-                        else self._h2d_chunk(last_names)
-                    )
+                if not any_local and gather_chunks:
+                    final_weights = self._gather_chunk(gather_chunks[-1])
+                else:
+                    # Rank-local chunks run without per-chunk TP barriers so asymmetric EP counts never hang.
+                    for chunk_names in local_chunks[:-1]:
+                        chunk_weights = self._h2d_chunk(chunk_names)
+                        load_chunk(chunk_weights)
+                        self._sync_device()
+                        del chunk_weights
+                    if local_chunks:
+                        final_weights = self._h2d_chunk(local_chunks[-1])
+        except BaseException as exc:  # noqa: BLE001 — agreed across TP before committing version
+            if already_agreed_failure or not self._tp_gathered_count:
+                raise
+            commit_error = exc
         finally:
             if entered_h2d:
                 with self._cond:
@@ -1247,11 +1303,29 @@ class TpuDeltaReceiver:
                     self._cond.notify_all()
         t_h2d = time.perf_counter()
 
-        with self._cond:
-            if self._shutdown:
-                raise RuntimeError(
-                    f"tpu-delta receiver {self._job_name}/{self._tp_rank} shut down during H2D"
+        if commit_error is None:
+            with self._cond:
+                if self._shutdown:
+                    commit_error = RuntimeError(
+                        f"tpu-delta receiver {self._job_name}/{self._tp_rank} shut down during H2D"
+                    )
+        if self._tp_gathered_count:
+            try:
+                agree_across_tp(
+                    self._tp_cpu_group,
+                    tp_size=self._tp_size,
+                    tp_rank=self._tp_rank,
+                    local_error=commit_error,
+                    action="tpu_delta.install_commit",
                 )
+            except BaseException:
+                with self._cond:
+                    self._committed_version = None
+                raise
+        elif commit_error is not None:
+            raise commit_error
+
+        with self._cond:
             self._stream_id = stream_id
             self._committed_version = target_version
 
@@ -1291,11 +1365,13 @@ class TpuDeltaReceiver:
             except OSError:
                 pass
         server, self._server = self._server, None
+        server_thread, self._server_thread = self._server_thread, None
         if server is not None:
-            try:
-                server.shutdown()
-            except Exception:
-                pass
+            if server_thread is not None:
+                try:
+                    server.shutdown()
+                except Exception:
+                    pass
             try:
                 server.server_close()
             except Exception:

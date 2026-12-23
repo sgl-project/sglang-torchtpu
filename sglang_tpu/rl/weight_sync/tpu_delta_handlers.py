@@ -168,7 +168,8 @@ def begin_receive(
                 f"relay_next_by_tp must be a list of length tp_size={context.tp_size}, "
                 f"got {relay_next_by_tp!r}"
             )
-        # Validate every TP entry before mutating receiver state on any rank.
+        # Validate syntax/bounds for every TP entry up front; self-loops on peer ranks
+        # are caught by that rank (controller prevents self-loops and re-inits on failure).
         for addr in relay_next_by_tp:
             receiver._validate_relay_next_addr(addr)
         relay_next_addr = relay_next_by_tp[context.tp_rank]
@@ -187,13 +188,18 @@ def install(
     *, context: PluginWeightUpdateContext, payload: dict[str, Any]
 ) -> list[tuple[str, Any]]:
     receiver: TpuDeltaReceiver | None = context.state.get(_DELTA_RECEIVER_KEY)
-    local_exc: Exception | None = (
-        RuntimeError(
-            "tpu_delta.install requires tpu_delta.init_receiver to run first"
-        )
-        if receiver is None
-        else None
-    )
+    runner = None
+    target_version = None
+    local_exc: Exception | None = None
+    try:
+        if receiver is None:
+            raise RuntimeError(
+                "tpu_delta.install requires tpu_delta.init_receiver to run first"
+            )
+        runner = _target_runner(context)
+        target_version = payload["target_version"]
+    except Exception as exc:  # noqa: BLE001 — agree across TP before entering receiver.install()
+        local_exc = exc
     if context.tp_size > 1:
         # Sync before receiver.install() enters tp_cpu_group collectives so a missing
         # receiver or mismatched TP-sharding mode fails all ranks cleanly instead of hanging.
@@ -213,8 +219,7 @@ def install(
     elif local_exc is not None:
         raise local_exc
 
-    assert receiver is not None
-    runner = _target_runner(context)
+    assert receiver is not None and runner is not None
 
     def _load_chunk(chunk: list[tuple[str, Any]]) -> None:
         ok, message = runner.weight_updater.load_weights_from_distributed(chunk)
@@ -224,7 +229,7 @@ def install(
     # Load intermediate chunks inline to bound transient HBM; return the final chunk so
     # plugin_weight_update marks the session as loaded and coordinates TP agreement.
     return receiver.install(
-        target_version=payload["target_version"],
+        target_version=target_version,
         timeout_s=payload.get("timeout_s"),
         load_chunk=_load_chunk,
         h2d_chunk_bytes=payload.get("h2d_chunk_bytes", DEFAULT_H2D_CHUNK_BYTES),
