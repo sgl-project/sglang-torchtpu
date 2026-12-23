@@ -56,6 +56,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_y_staged,
     _pack_y_tiles,
     _scale_fp8_range,
+    _unfold_u6_from_8x768_ranks,
     _unpack_bf16x2,
     _unpack_hl,
     _unpack_u,
@@ -63,6 +64,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _unpack_u_to_lhs,
     _unpack_y,
     coll_fp8_mode,
+    tiled_u_fold6,
     tiled_y_chip_perm,
     u_words,
     y_block_of_rank,
@@ -3181,6 +3183,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
     if can_fuse_u_unpool:
         u_w = u_words(c)
+        u_fold6 = tiled_u_fold6(c)
         d1_m = jnp.where(core_u == 0, 2, 1)
         d2_m = jnp.where(core_u == 0, 1, 2)
         k1_u = 2 * jnp.bitwise_xor(chip_u, d1_m) + core_u
@@ -3351,6 +3354,14 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 MR_u = 64 if R >= 256 else R
 
                 def _padu_col(m0, col0, width):
+                    if u_fold6:
+                        off = (col0 // 1024) * 768
+                        return _unfold_u6_from_8x768_ranks(
+                            [
+                                S["pad_u"][rob(d), :, pl.ds(off, 768)]
+                                for d in range(c.tp)
+                            ]
+                        )
                     if pad_u_flat is not None:
                         return pad_u_flat[pl.ds(m0, MR_u), pl.ds(col0, width)]
                     return jnp.concatenate(
@@ -3540,6 +3551,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     else:
         if vpads:
             u_w = u_words(c)
+            u_fold6 = tiled_u_fold6(c)
             u_wait_send = None
             with _scope("u_ag"):
                 if pipe_u:
@@ -3607,9 +3619,23 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
                         jax.lax.fori_loop(0, R // 16, u_ag_pair8, 0)
                     else:
-                        S["xfull"][:, pl.ds(0, u_w)] = jnp.concatenate(
-                            [padu[rob(d)] for d in range(c.tp)], axis=0
-                        )
+                        if u_fold6:
+                            S["xfull"][:, pl.ds(0, u_w)] = jnp.concatenate(
+                                [
+                                    _unfold_u6_from_8x768_ranks(
+                                        [
+                                            padu[rob(d), :, pl.ds(off, 768)]
+                                            for d in range(c.tp)
+                                        ]
+                                    )
+                                    for off in (0, 768)
+                                ],
+                                axis=1,
+                            )
+                        else:
+                            S["xfull"][:, pl.ds(0, u_w)] = jnp.concatenate(
+                                [padu[rob(d)] for d in range(c.tp)], axis=0
+                            )
 
                         def u_ag_xfull16(ch, carry_):
                             r0 = pl.multiple_of(ch * 16, 16)
@@ -3618,7 +3644,23 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
                         jax.lax.fori_loop(0, R // 16, u_ag_xfull16, 0)
                 else:
-                    upk = jnp.concatenate([padu[rob(d)] for d in range(c.tp)], axis=0)
+                    if u_fold6:
+                        upk = jnp.concatenate(
+                            [
+                                _unfold_u6_from_8x768_ranks(
+                                    [
+                                        padu[rob(d), :, pl.ds(off, 768)]
+                                        for d in range(c.tp)
+                                    ]
+                                )
+                                for off in (0, 768)
+                            ],
+                            axis=1,
+                        )
+                    else:
+                        upk = jnp.concatenate(
+                            [padu[rob(d)] for d in range(c.tp)], axis=0
+                        )
                     r_ok = jax.lax.broadcasted_iota(jnp.int32, (R, 1), 0) < n_live
                     u_out = jnp.where(r_ok, _unpack_u(upk, c), 0.0).astype(bf16)
                     if lhs_3d:
