@@ -26,6 +26,7 @@ from sglang_tpu.experimental import runs_draft_prompt_pass
 from sglang_tpu.experimental.speculative import pd_draft_prefill, pd_hidden_pool
 from sglang_tpu.experimental.speculative.pd_draft_prefill import (
     prebuilt_extend_groups,
+    prebuilt_extend_tail,
 )
 from sglang_tpu.experimental.speculative.pd_hidden_pool import (
     PdHiddenPool,
@@ -215,6 +216,29 @@ class TestDraftPromptPassPlacement(CustomTestCase):
             prebuilt_extend_groups(
                 SimpleNamespace(extend_lens=[9000]), max_tokens=8192, max_reqs=8
             )
+
+    def test_tail_keeps_each_requests_last_rows(self):
+        """A draft KV ring takes each prompt's last ring_tokens rows."""
+        batch = SimpleNamespace(
+            prefix_lens=[0, 512, 7],
+            extend_lens=[3000, 40, 1281],
+            out_cache_loc=torch.arange(4321),
+            extend_num_tokens=4321,
+        )
+        tail = prebuilt_extend_tail(batch, 1280)
+        self.assertEqual(tail.extend_lens, [1280, 40, 1280])
+        self.assertEqual(tail.prefix_lens, [1720, 512, 8])
+        self.assertEqual(tail.extend_num_tokens, 2600)
+        want = torch.cat(
+            [
+                torch.arange(1720, 3000),
+                torch.arange(3000, 3040),
+                torch.arange(3041, 4321),
+            ]
+        )
+        self.assertTrue(torch.equal(tail.out_cache_loc, want))
+        self.assertEqual(batch.extend_lens, [3000, 40, 1281])
+        self.assertIs(prebuilt_extend_tail(tail, 1280), tail)
 
 
 def _kvc(**overrides):

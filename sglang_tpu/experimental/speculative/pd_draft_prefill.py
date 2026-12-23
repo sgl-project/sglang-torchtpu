@@ -3,11 +3,14 @@
 A PD decode receives each request's target KV and its packed target hidden rows
 (pd_hidden_pool.py) instead of a draft KV; before the first decode step it runs
 the draft over the prompt, in extend-shaped groups cut from the prebuilt batch.
+A draft that keeps its KV in a ring per request (dflash/draft_kv_ring.py) runs
+over each prompt's last ring_tokens rows only (prebuilt_extend_tail).
 """
 
 from __future__ import annotations
 
 import copy
+import itertools
 from collections.abc import Callable
 
 import torch
@@ -28,21 +31,21 @@ from sglang_tpu.experimental.speculative.pd_hidden_pool import PdHiddenPool
 PdDraftPrefiller = Callable[[ScheduleBatch], None]
 
 _pd_draft_prefiller: PdDraftPrefiller | None = None
-_pd_draft_prompt_cap: Callable[[], int] | None = None
+_pd_draft_prompt_cap: Callable[[], int | None] | None = None
 
 
 def register_pd_draft_prefiller(
-    prefiller: PdDraftPrefiller, *, max_prompt_tokens: Callable[[], int]
+    prefiller: PdDraftPrefiller, *, max_prompt_tokens: Callable[[], int | None]
 ) -> None:
     """Set the draft prompt pass a PD decode runs on each prebuilt batch, and the
-    longest prompt it takes (read once the compile policy exists)."""
+    longest prompt it takes, None for any (read once the compile policy exists)."""
     global _pd_draft_prefiller, _pd_draft_prompt_cap
     _pd_draft_prefiller = prefiller
     _pd_draft_prompt_cap = max_prompt_tokens
 
 
 def pd_draft_prompt_cap() -> int | None:
-    """The longest prompt the decode's draft prompt pass takes; None without one."""
+    """The longest prompt the decode's draft prompt pass takes; None for any."""
     return None if _pd_draft_prompt_cap is None else _pd_draft_prompt_cap()
 
 
@@ -105,7 +108,8 @@ def prebuilt_extend_groups(
     groups = []
     start = tokens = 0
     for index, length in enumerate(batch.extend_lens):
-        # Admission aborts longer prompts (reject_overlong_pd_draft_prompt).
+        # Admission aborts longer prompts (reject_overlong_pd_draft_prompt), unless
+        # a ring draft's tail cut shortened them (prebuilt_extend_tail).
         assert length <= max_tokens, (length, max_tokens)
         if index > start and (
             tokens + length > max_tokens or index - start == max_reqs
@@ -116,6 +120,28 @@ def prebuilt_extend_groups(
     if start < len(batch.extend_lens):
         groups.append(range(start, len(batch.extend_lens)))
     return groups
+
+
+def prebuilt_extend_tail(batch: ScheduleBatch, tail: int) -> ScheduleBatch:
+    """A copy of batch whose requests extend over at most their last tail rows."""
+    keep = [min(length, tail) for length in batch.extend_lens]
+    if keep == batch.extend_lens:
+        return batch
+    ends = list(itertools.accumulate(batch.extend_lens))
+    rows = torch.cat(
+        [torch.arange(end - kept, end) for end, kept in zip(ends, keep, strict=True)]
+    )
+    view = copy.copy(batch)
+    view.out_cache_loc = batch.out_cache_loc[rows]
+    view.prefix_lens = [
+        prefix + length - kept
+        for prefix, length, kept in zip(
+            batch.prefix_lens, batch.extend_lens, keep, strict=True
+        )
+    ]
+    view.extend_lens = keep
+    view.extend_num_tokens = sum(keep)
+    return view
 
 
 def prebuilt_extend_view(
