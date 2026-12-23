@@ -38,13 +38,11 @@ Measured against the fork at the wave-0 move; re-audit after every sync.
 
 Closed: hybrid-SWA MHA models (the OOT pool and allocator arms mirror the TPU
 arms); the import-time `init_backend()` call (`TpuOOTPlatform.init_backend`
-defers to the worker bootstrap); MLA pool construction (the OOT builder's
-`index_head_dim` kwarg); `get_device_memory_capacity`, which reports nothing
-for TPU in both modes.
+defers to the worker bootstrap); MLA and sparse attention (DSA) pool
+construction (`TpuOOTPlatform` inherits `TpuSRTPlatform`'s pool builders);
+`get_device_memory_capacity`, which reports nothing for TPU in both modes.
 
-Open: sparse attention (DSA) models run in mode A only. Mode B refuses them at
-pool construction (`TpuOOTPlatform.get_dsa_kv_pool_cls`), because the OOT DSA
-builder does not say which layers run their own indexer.
+Open: none.
 
 Different arm, same outcome for every configuration that runs:
 
@@ -59,10 +57,6 @@ Different arm, same outcome for every configuration that runs:
 - `SGLANG_PROFILE_V2=1` with the `"TPU"` activity: mode B records a torch
   `PrivateUse1` trace (which reaches xprof through torch_tpu's Kineto plugin
   on torch >= 2.12), while mode A records none.
-
-Unreachable today: MLA with hybrid SWA or an FP4 KV cache takes the plain OOT
-MLA builder in mode B and the generic builders in mode A; no TPU model uses
-either.
 
 ## Layout
 
