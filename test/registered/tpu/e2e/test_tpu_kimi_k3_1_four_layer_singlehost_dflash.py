@@ -6,9 +6,12 @@ over several 4096-token prefill chunks, and a toy draft proposing only T
 (sglang_tpu.testing.dflash_toy_draft). kimi_k3_1/four_layer.py then generates the
 batches without speculation and scores both outputs as prompts: the gap from the
 model's top logprob to the token taken at each position. Its own outputs measure
-how far its prefill and decode differ; the DFlash gaps must stay within that. The
-target must accept proposals, and a request asking for logprobs, a grammar, a
-penalty or logit_bias gets a 400 while the server keeps serving.
+how far its prefill and decode differ; the DFlash gaps must stay within that: the
+mean gap, the share of positions on the top token and the share of gaps past 1
+nat. The worst single gap of the DFlash outputs ranged from 0.94 to 2.19 nats
+across runs on the same weights, so it is printed, not bounded. The target must
+accept proposals, and a request asking for logprobs, a grammar, a penalty or
+logit_bias gets a 400 while the server keeps serving.
 """
 
 import json
@@ -45,7 +48,9 @@ BLOCK = int(os.environ.get("DFLASH_BLOCK", "8"))
 PLAIN_CONFIG = "recipe/configs/kimi_k3_1/four_layer.py"
 # The token the model's greedy outputs on these prompts emit most (100 times).
 DRAFT_TOKEN = 103175
-SLACK = 0.5
+# Gaps past TAIL_NATS may exceed the plain outputs' share by TAIL_SLACK.
+TAIL_NATS = 1.0
+TAIL_SLACK = 0.005
 # Prompt lengths per batch size; equal lengths are equal prompts (radix hits).
 BATCHES = {
     1: [9000],
@@ -111,10 +116,16 @@ def gaps(outputs: dict) -> dict:
     return result
 
 
-def summary(gaps_by_size: dict) -> tuple[float, float, float]:
-    """Worst gap, mean gap, and the share of positions on the top token."""
+def summary(gaps_by_size: dict) -> tuple[float, float, float, float]:
+    """Worst gap, mean gap, the share of positions on the top token, and the share
+    of gaps past TAIL_NATS."""
     flat = [g for rows in gaps_by_size.values() for row in rows for g in row]
-    return max(flat), sum(flat) / len(flat), sum(g <= 0 for g in flat) / len(flat)
+    return (
+        max(flat),
+        sum(flat) / len(flat),
+        sum(g <= 0 for g in flat) / len(flat),
+        sum(g > TAIL_NATS for g in flat) / len(flat),
+    )
 
 
 class TestKimiK31FourLayerDflash(TPULauncherTestCase):
@@ -162,13 +173,13 @@ class TestKimiK31FourLayerDflash(TPULauncherTestCase):
 
     def test_dflash_tokens_are_the_model_picks(self):
         plain, spec = (summary(self.gaps[k]) for k in ("plain", "dflash"))
-        print(f"gaps (worst, mean, top share): plain {plain}, dflash {spec}")
+        print(f"gaps (worst, mean, top share, tail): plain {plain}, dflash {spec}")
         for size, requests_ in self.gaps["dflash"].items():
             for i, row in enumerate(requests_):
                 print(f"[batch {size} request {i}] worst {max(row):.3f} nats")
-        self.assertLessEqual(spec[0], plain[0] + SLACK)
         self.assertLessEqual(spec[1], plain[1] + 0.05)
         self.assertGreaterEqual(spec[2], plain[2] - 0.05)
+        self.assertLessEqual(spec[3], plain[3] + TAIL_SLACK)
 
     def test_target_accepts_proposals(self):
         metas = [o["meta_info"] for batch in self.outputs.values() for o in batch]
