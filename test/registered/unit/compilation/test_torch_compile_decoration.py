@@ -57,9 +57,19 @@ class _StringAnnotatedMropeModel:
         return input_ids, positions, forward_batch
 
 
+def _compiled_op_module_path() -> str:
+    try:
+        spec = importlib.util.find_spec("sglang_tpu.compilation.compiled_op")
+    except ModuleNotFoundError:
+        spec = None
+    if spec is None or spec.origin is None:
+        pytest.skip("sglang_tpu is not installed")
+    return spec.origin
+
+
 def test_compiled_op_imports_and_runs_without_jax():
-    module_path = importlib.util.find_spec("sglang.srt.compilation.compiled_op").origin
-    with patch.dict(sys.modules, {"jax": None, "sglang_tpu": None}):
+    module_path = _compiled_op_module_path()
+    with patch.dict(sys.modules, {"jax": None}):
         module = runpy.run_path(module_path)
 
         @module["compiled_op"]()
@@ -73,7 +83,7 @@ def test_compiled_op_imports_and_runs_without_jax():
 
 
 def test_compiled_op_accepts_custom_ops():
-    module_path = importlib.util.find_spec("sglang.srt.compilation.compiled_op").origin
+    module_path = _compiled_op_module_path()
     module = runpy.run_path(module_path)
 
     @torch.library.custom_op("compiled_op_test::scale", mutates_args=())

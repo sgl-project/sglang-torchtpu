@@ -10,15 +10,6 @@ from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
-from sglang.srt.utils import is_tpu
-
-_is_tpu = is_tpu()
-
-if _is_tpu:
-    from sglang_tpu.eagle_utils_tpu import (
-        filter_device_accept_tpu,
-        merge_device_accept_tpu,
-    )
 
 logger = logging.getLogger(__name__)
 
@@ -48,9 +39,6 @@ class EagleVerifyInput(SpecInput):
     # The iteration's plan when the draft planned the verify window
     # (`prepared_out_cache_loc`); verify and draft extend take it.
     iteration_ids: Optional[IterationIds] = None
-
-    # TPU-selected KV locations for this verification.
-    device_accept_cache_locs: Optional[torch.Tensor] = None
 
     # Shape info for padding
     num_tokens_per_req: int = -1  # -1 auto-fills from draft_token_num.
@@ -220,15 +208,6 @@ class EagleDraftInput(SpecInput):
     future_indices: Optional[torch.Tensor] = None
     future_dsa_topk_indices_available: bool = False
 
-    # TPU overlap keeps verify acceptance on device and selects the matching
-    # pre-reserved host page-table window without a per-step D2H barrier.
-    accept_lens_device: Optional[torch.Tensor] = None
-    device_accept_candidate_locs: Optional[torch.Tensor] = None
-    device_accept_selected_cache_locs: Optional[torch.Tensor] = None
-
-    # TPU RPA KV lengths for the current fused draft step.
-    rpa_draft_kv_lens: Optional[torch.Tensor] = None
-
     # False when this input is missing model-required state for graph replay.
     # DP attention synchronizes the bit across ranks before the worker runs.
     cuda_graph_compatible: bool = True
@@ -276,8 +255,6 @@ class EagleDraftInput(SpecInput):
         new_indices: torch.Tensor,
         new_indices_cpu: Optional[List[int]] = None,
     ):
-        if _is_tpu:
-            filter_device_accept_tpu(self, new_indices)
         if self.future_indices is not None:
             self.future_indices = self.future_indices[new_indices]
             return
@@ -313,8 +290,6 @@ class EagleDraftInput(SpecInput):
             self.future_indices = torch.cat(
                 [self.future_indices, spec_info.future_indices]
             )
-            if _is_tpu:
-                merge_device_accept_tpu(self, spec_info)
             return
 
         # Detect idle stub by `topk_index` length (idle inputs have
@@ -328,14 +303,6 @@ class EagleDraftInput(SpecInput):
             self.topk_index = spec_info.topk_index
             self.draft_probs = spec_info.draft_probs
             self.dsa_topk_indices = spec_info.dsa_topk_indices
-            if _is_tpu:
-                self.accept_lens_device = spec_info.accept_lens_device
-                self.device_accept_candidate_locs = (
-                    spec_info.device_accept_candidate_locs
-                )
-                self.device_accept_selected_cache_locs = (
-                    spec_info.device_accept_selected_cache_locs
-                )
             return
         if len(spec_info.topk_index) == 0:
             return
@@ -351,8 +318,6 @@ class EagleDraftInput(SpecInput):
         )
         self.topk_p = torch.cat([self.topk_p, spec_info.topk_p])
         self.topk_index = torch.cat([self.topk_index, spec_info.topk_index])
-        if _is_tpu:
-            merge_device_accept_tpu(self, spec_info)
         if self.dsa_topk_indices is not None and spec_info.dsa_topk_indices is not None:
             self.dsa_topk_indices = torch.cat(
                 [self.dsa_topk_indices, spec_info.dsa_topk_indices]

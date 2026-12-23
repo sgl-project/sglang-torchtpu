@@ -36,7 +36,6 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 
-from sglang.srt.compilation.compiled_op import get_compiled_ops, warmup_compiled_op
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
@@ -85,6 +84,7 @@ from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_pin_memory_available
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation.bucketer import Bucketer
+from sglang_tpu.compilation.compiled_op import get_compiled_ops, warmup_compiled_op
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.compilation.recompilation_checker import (
     snapshot_recompilation_baseline,

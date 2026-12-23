@@ -1447,11 +1447,10 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
         """At attention TP 1 the target head shards over the full TP group, but these
         drafts share it inside the attention-TP group: they would draft from one shard."""
 
-        for algorithm, enabled, error in (
-            ("DFLASH", True, True),
-            ("NEXTN", True, True),
-            ("EAGLE3", True, False),
-            ("DFLASH", False, False),
+        for algorithm, error in (
+            ("DFLASH", True),
+            ("NEXTN", True),
+            ("EAGLE3", False),
         ):
             args = self._args(
                 tp_size=8,
@@ -1459,11 +1458,7 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
                 enable_dp_lm_head=False,
                 speculative_algorithm=algorithm,
             )
-            with (
-                self.subTest(algorithm=algorithm, enabled=enabled),
-                tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(enabled),
-                tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(enabled),
-            ):
+            with self.subTest(algorithm=algorithm):
                 if error:
                     with self.assertRaisesRegex(ValueError, "--enable-dp-lm-head"):
                         self._apply(args)
@@ -1870,15 +1865,6 @@ class TestDsaValidation(CustomTestCase):
         self._apply_dsa(
             **sparse, speculative_algorithm="EAGLE3", index_share_for_mtp_iteration=True
         )
-        # Either flag routes MTP to the chain worker.
-        with (
-            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-        ):
-            with self.assertRaisesRegex(
-                ValueError, "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER"
-            ):
-                self._apply_dsa(**sparse, **share)
         self._apply_dsa(**sparse, disaggregation_mode="decode", **share)
         with self.assertRaisesRegex(ValueError, "DSA models only"):
             self._apply_dsa(**sparse, index_topk=None, **share)
@@ -2031,25 +2017,18 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
             speculative_algorithm="DFLASH",
         )
         opt_in = {"SGLANG_TPU_DCP_SPEC_VERIFY": "1"}
-        with tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
-            self._validate(self._args(**sparse), env=opt_in)
-            with self.assertRaisesRegex(ValueError, "SGLANG_TPU_DCP_SPEC_VERIFY"):
-                self._validate(self._args(**sparse))
-            for overrides in (
-                dict(attention_backend="pallas_tpu_rpa_batched"),
-                dict(speculative_algorithm="EAGLE3"),
-            ):
-                with (
-                    self.subTest(**overrides),
-                    self.assertRaisesRegex(ValueError, "(?i)specul"),
-                ):
-                    self._validate(self._args(**{**sparse, **overrides}), env=opt_in)
-        with (
-            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-            self.assertRaisesRegex(ValueError, "experimental spec worker"),
+        self._validate(self._args(**sparse), env=opt_in)
+        with self.assertRaisesRegex(ValueError, "SGLANG_TPU_DCP_SPEC_VERIFY"):
+            self._validate(self._args(**sparse))
+        for overrides in (
+            dict(attention_backend="pallas_tpu_rpa_batched"),
+            dict(speculative_algorithm="EAGLE3"),
         ):
-            self._validate(self._args(**sparse), env=opt_in)
+            with (
+                self.subTest(**overrides),
+                self.assertRaisesRegex(ValueError, "(?i)specul"),
+            ):
+                self._validate(self._args(**{**sparse, **overrides}), env=opt_in)
 
     def test_accepts_a_bf16_or_fp8_kv_cache_and_refuses_the_rest(self):
         # The batched kernel dequantizes an fp8 cache on read under DCP as it

@@ -12,7 +12,6 @@ import torch_tpu  # noqa: F401
 from jax import tree_util
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from sglang.srt.compilation.compiled_op import compiled_op, warmup_compiled_op
 from sglang.srt.environ import envs
 from sglang.srt.layers import dp_attention
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -21,10 +20,6 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
-from sglang.srt.speculative.eagle_info import (
-    EagleDraftExtendInput,
-    EagleDraftInput,
-)
 from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -32,6 +27,7 @@ from sglang_tpu.compilation import decoder_compile_policy, direct_compile
 from sglang_tpu.compilation.attention_rank_inputs import (
     use_attention_rank_tensors,
 )
+from sglang_tpu.compilation.compiled_op import compiled_op, warmup_compiled_op
 from sglang_tpu.compilation.decoder_compile_policy import (
     DecoderTpuCompilePolicy,
 )
@@ -254,14 +250,14 @@ class TestDirectCompile(CustomTestCase):
                 op = compiled_op(spmd_safe=shared)(scale)
                 with (
                     patch(
-                        "sglang.srt.compilation.compiled_op.is_tpu", return_value=True
+                        "sglang_tpu.compilation.compiled_op.is_tpu", return_value=True
                     ),
                     patch(
-                        "sglang.srt.compilation.compiled_op.current_warmup_queue",
+                        "sglang_tpu.compilation.compiled_op.current_warmup_queue",
                         return_value=queue,
                     ),
                     patch(
-                        "sglang.srt.compilation.compiled_op.direct_compile",
+                        "sglang_tpu.compilation.compiled_op.direct_compile",
                         side_effect=build,
                     ) as compile_fn,
                     get_context().override_server_args(tpu_compile_tracer="direct"),
@@ -325,7 +321,7 @@ class TestDirectCompile(CustomTestCase):
                     self.subTest(enabled=enabled, tpu=tpu),
                     envs.SGLANG_ENABLE_TORCH_COMPILE.override(enabled),
                     patch(
-                        "sglang.srt.compilation.compiled_op.is_tpu", return_value=tpu
+                        "sglang_tpu.compilation.compiled_op.is_tpu", return_value=tpu
                     ),
                     patch("torch.compile", side_effect=compile_on_cpu) as compiler,
                     get_context().override_server_args(tpu_compile_tracer="dynamo"),
@@ -364,7 +360,7 @@ class TestDirectCompile(CustomTestCase):
             state = torch.random.get_rng_state()
             with (
                 envs.SGLANG_ENABLE_TORCH_COMPILE.override(True),
-                patch("sglang.srt.compilation.compiled_op.is_tpu", return_value=True),
+                patch("sglang_tpu.compilation.compiled_op.is_tpu", return_value=True),
                 patch("torch.compile", side_effect=lambda fn, **kwargs: fn),
                 get_context().override_server_args(tpu_compile_tracer="dynamo"),
                 self.assertRaisesRegex(RuntimeError, "warmup failed"),
@@ -382,9 +378,9 @@ class TestDirectCompile(CustomTestCase):
             return compiled
 
         with (
-            patch("sglang.srt.compilation.compiled_op.is_tpu", return_value=True),
+            patch("sglang_tpu.compilation.compiled_op.is_tpu", return_value=True),
             patch(
-                "sglang.srt.compilation.compiled_op.direct_compile",
+                "sglang_tpu.compilation.compiled_op.direct_compile",
                 new=compile_helper,
             ),
             get_context().override_server_args(tpu_compile_tracer="direct"),
@@ -511,7 +507,7 @@ class TestDirectCompile(CustomTestCase):
             return a * scale + b
 
         with (
-            patch("sglang.srt.compilation.compiled_op.is_tpu", return_value=True),
+            patch("sglang_tpu.compilation.compiled_op.is_tpu", return_value=True),
             patch.object(
                 direct_compile.CompiledFunction, "_compile", return_value=artifact
             ) as compile_fn,
@@ -541,8 +537,8 @@ class TestDirectCompile(CustomTestCase):
             return x * factor
 
         with (
-            patch("sglang.srt.compilation.compiled_op.is_tpu", return_value=True),
-            patch("sglang.srt.compilation.compiled_op.direct_compile", new=capture),
+            patch("sglang_tpu.compilation.compiled_op.is_tpu", return_value=True),
+            patch("sglang_tpu.compilation.compiled_op.direct_compile", new=capture),
             get_context().override_server_args(tpu_compile_tracer="direct"),
             envs.SGLANG_ENABLE_TORCH_COMPILE.override(True),
         ):
@@ -761,10 +757,10 @@ class TestDirectCompile(CustomTestCase):
 
     @unittest.skipUnless(_TPU_AVAILABLE, "requires TPU")
     def test_registered_helpers_compile_directly_and_match_eager(self):
-        from sglang.srt.compilation.compiled_op import (
+        from sglang_tpu import spec_op_precompile  # noqa: F401
+        from sglang_tpu.compilation.compiled_op import (
             get_compiled_ops,
         )
-        from sglang_tpu import spec_op_precompile  # noqa: F401
         from sglang_tpu.spec_op_warmup import SpecOpWarmupContext
 
         cases = []
@@ -789,7 +785,7 @@ class TestDirectCompile(CustomTestCase):
                         args = registered.make_warmup_args(context)
                         warmup_compiled_op(registered.op, *args)
                         cases.append((registered.op, args))
-            self.assertEqual(len(cases), 12)
+            self.assertEqual(len(cases), 2)
             with torch.compiler.set_stance("fail_on_recompile"):
                 for op, args in cases:
                     cpu_args = tree_util.tree_map(
@@ -1142,31 +1138,6 @@ class TestDirectCompile(CustomTestCase):
         runtime_inputs = execute.call_args.args[1]
         self.assertIs(runtime_inputs[0], model.weight)
         self.assertEqual(len(runtime_inputs), 2)
-
-    def test_eagle_draft_pytrees_only_expose_hidden_states(self):
-        draft_hidden_states = torch.ones((1, 2))
-        draft_extend_hidden_states = torch.ones((1, 3))
-        inputs = (
-            EagleDraftInput(
-                topk_p=torch.ones((1, 1)),
-                hidden_states=draft_hidden_states,
-            ),
-            EagleDraftExtendInput(
-                hidden_states=draft_extend_hidden_states,
-                input_ids=torch.ones(1, dtype=torch.long),
-            ),
-        )
-
-        leaves, treespec = tree_util.tree_flatten(inputs)
-        rebuilt = tree_util.tree_unflatten(treespec, leaves)
-
-        self.assertEqual(len(leaves), 2)
-        self.assertIs(leaves[0], draft_hidden_states)
-        self.assertIs(leaves[1], draft_extend_hidden_states)
-        self.assertIs(rebuilt[0].hidden_states, draft_hidden_states)
-        self.assertIsNone(rebuilt[0].topk_p)
-        self.assertIs(rebuilt[1].hidden_states, draft_extend_hidden_states)
-        self.assertIsNone(rebuilt[1].input_ids)
 
     def test_model_input_pruning_preserves_runtime_state(self):
         self._check_model_input_pruning(prune_unused_inputs=True)

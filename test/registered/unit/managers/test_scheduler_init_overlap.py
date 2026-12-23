@@ -514,7 +514,7 @@ class TestTpuSchedulerExtension(CustomTestCase):
         plain FutureMap with the same state, the TPU factory must follow it."""
         from sglang.srt.managers.overlap_utils import FutureMap
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.hooks import experimental_spec
         from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
         pool = SimpleNamespace(req_to_token=torch.zeros(8, 16))
@@ -522,9 +522,11 @@ class TestTpuSchedulerExtension(CustomTestCase):
             dict(needs_cpu_seq_lens=False, needs_confidence_relay=False),
             dict(needs_cpu_seq_lens=True, needs_confidence_relay=True),
         )
-        with (
-            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+        # Materializing the relay syncs a device, which the CPU runner lacks.
+        with patch.object(
+            experimental_spec,
+            "materialize_future_map",
+            side_effect=lambda relay, algorithm: relay,
         ):
             for algorithm in SpeculativeAlgorithm:
                 for kwargs in flag_cases:
@@ -561,7 +563,6 @@ class TestTpuSchedulerExtension(CustomTestCase):
         from sglang.srt.managers.overlap_utils import FutureMap
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
         from sglang.srt.speculative.spec_registry import _REGISTRY, CustomSpecAlgo
-        from sglang_tpu.envs import envs as tpu_envs
         from sglang_tpu.future_map import TpuFutureMap
         from sglang_tpu.hooks import experimental_spec
         from sglang_tpu.scheduler_extension import TpuSchedulerExtension
@@ -613,14 +614,11 @@ class TestTpuSchedulerExtension(CustomTestCase):
         custom_algo = SpeculativeAlgorithm.from_string(custom_name)
         plain_algo = SpeculativeAlgorithm.from_string(plain_name)
 
-        with (
-            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True),
-            patch.object(
-                experimental_spec,
-                "materialize_future_map",
-                side_effect=lambda relay, algorithm: relay,
-            ) as materialize,
-        ):
+        with patch.object(
+            experimental_spec,
+            "materialize_future_map",
+            side_effect=lambda relay, algorithm: relay,
+        ) as materialize:
             custom_relay = extension.create_future_map(
                 custom_algo,
                 "cpu",
@@ -643,29 +641,19 @@ class TestTpuSchedulerExtension(CustomTestCase):
         """The extension builds the TPU relay itself, so it also starts the plugin
         spec workers' relay buffers concrete, as their workers expect."""
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-        from sglang_tpu.envs import envs as tpu_envs
         from sglang_tpu.hooks import experimental_spec
         from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
         pool = SimpleNamespace(req_to_token=torch.zeros(8, 16))
-        for enabled in (False, True):
-            with (
-                self.subTest(enabled=enabled),
-                tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(enabled),
-                tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-                patch.object(
-                    experimental_spec,
-                    "materialize_future_map",
-                    side_effect=lambda relay, algorithm: relay,
-                ) as materialize,
-            ):
-                relay = TpuSchedulerExtension().create_future_map(
-                    SpeculativeAlgorithm.EAGLE3, "cpu", pool
-                )
-            if enabled:
-                materialize.assert_called_once_with(relay, SpeculativeAlgorithm.EAGLE3)
-            else:
-                materialize.assert_not_called()
+        with patch.object(
+            experimental_spec,
+            "materialize_future_map",
+            side_effect=lambda relay, algorithm: relay,
+        ) as materialize:
+            relay = TpuSchedulerExtension().create_future_map(
+                SpeculativeAlgorithm.EAGLE3, "cpu", pool
+            )
+        materialize.assert_called_once_with(relay, SpeculativeAlgorithm.EAGLE3)
 
     def test_host_padded_relay_needs_the_pool_bucketer(self):
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm

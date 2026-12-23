@@ -13,21 +13,13 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-import sglang.srt.managers.overlap_utils as overlap_utils
-import sglang.srt.speculative.dflash_info_v2 as dflash_info_v2
 import sglang_tpu.dflash_utils_tpu as dflash_utils_tpu
-from sglang.srt.managers.schedule_batch import ReqKvInfo
-from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang_tpu.dflash_utils_tpu import (
-    DeviceVerifyBlockSelector,
     argmax_draft_tokens_tpu,
-    build_dflash_draft_block,
     gather_dflash_candidate_window,
     select_dflash_verify_cache_locs_tpu,
 )
 from sglang_tpu.experimental.speculative.spec_ops import select_verify_rows
-from sglang_tpu.future_map import TpuFutureMap
 
 BLOCK_SIZE = 4
 MAX_CTX = 64
@@ -214,206 +206,6 @@ def test_padded_rows_do_not_disturb_live_rows():
     torch.testing.assert_close(padded[:2], live)
 
 
-def _resolve_stub(new_seq_lens_buf: torch.Tensor) -> TpuFutureMap:
-    future_map = object.__new__(TpuFutureMap)
-    vars(future_map).update(
-        publish_ready=None,
-        new_seq_lens_buf=new_seq_lens_buf,
-        spec_algo=SpeculativeAlgorithm.DFLASH,
-        needs_cpu_seq_lens=True,
-        fwd_prepare_d2h_stream=None,
-        # The EAGLE-only device-accept paths run first and read these; without
-        # them resolve raises before reaching the branch under test.
-        need_topk=False,
-        tpu_direct_handoff=None,
-    )
-    return future_map
-
-
-def _resolve_batch(committed_base: torch.Tensor, committed: bool):
-    draft = DFlashDraftInputV2.create_idle_input(device=torch.device("cpu"))
-    draft.future_indices = torch.tensor([0, 1], dtype=torch.int64)
-    draft.tpu_host_seq_lens_is_committed = committed
-    return SimpleNamespace(
-        spec_info=draft,
-        seq_lens=None,
-        seq_lens_cpu=committed_base,
-        seq_lens_sum=int(committed_base.sum()),
-        req_pool_indices_cpu=torch.tensor([0, 1], dtype=torch.int64),
-    )
-
-
-def _run_resolve(committed: bool, committed_base: torch.Tensor):
-    published = _DeviceTensor(torch.tensor([31, 42], dtype=torch.int64))
-    batch = _resolve_batch(committed_base, committed=committed)
-    with (
-        patch.object(overlap_utils, "_DEBUG_ASSERT", False),
-        TransferRecorder() as log,
-    ):
-        _resolve_stub(published).resolve_seq_lens_cpu(batch)
-    return batch, log
-
-
-def test_resolve_seq_lens_cpu_makes_no_host_transfer_on_tpu():
-    """The whole point: resolving the published length must not cross buses."""
-    committed_base = torch.tensor([28, 39], dtype=torch.int64)
-    batch, log = _run_resolve(committed=True, committed_base=committed_base)
-
-    assert log.d2h == [], f"unexpected device-to-host transfer: {log.d2h}"
-    assert log.h2d == [], f"unexpected host-to-device transfer: {log.h2d}"
-    # Device length advanced, host mirror untouched: still the committed base.
-    torch.testing.assert_close(
-        batch.seq_lens, torch.tensor([31, 42], dtype=torch.int64), check_device=False
-    )
-    assert batch.seq_lens_cpu is committed_base
-    assert batch.seq_lens_sum == int(committed_base.sum())
-
-
-def test_resolve_seq_lens_cpu_still_syncs_without_the_committed_flag():
-    """Guards the test above: without the flag the D2H really is recorded."""
-    _, log = _run_resolve(
-        committed=False, committed_base=torch.tensor([28, 39], dtype=torch.int64)
-    )
-    assert log.d2h, "recorder failed to observe the legacy host copy"
-
-
-def _prepare_batch(req_to_token: torch.Tensor):
-    reqs = [
-        SimpleNamespace(
-            kv=ReqKvInfo(kv_allocated_len=64, kv_committed_len=committed),
-            sampling_params=SimpleNamespace(top_k=1),
-            decode_batch_idx=0,
-            lora_id=None,
-        )
-        for committed in (10, 7)
-    ]
-    return SimpleNamespace(
-        batch_size=Mock(return_value=2),
-        token_to_kv_pool_allocator=SimpleNamespace(page_size=1),
-        reqs=reqs,
-        tree_cache=object(),
-        req_to_token_pool=SimpleNamespace(
-            host_resident=True, req_to_token=req_to_token
-        ),
-        req_pool_indices=torch.tensor([1, 0], dtype=torch.int64),
-        req_pool_indices_cpu=torch.tensor([1, 0], dtype=torch.int64),
-        device=torch.device("cpu"),
-        maybe_evict_swa=Mock(),
-        enable_overlap=True,
-        spec_algorithm=SpeculativeAlgorithm.DFLASH,
-        return_logprob=False,
-        has_grammar=False,
-    )
-
-
-def test_prepare_for_decode_pregathers_the_window_and_keeps_the_committed_mirror():
-    req_to_token = _req_to_token(2)
-    batch = _prepare_batch(req_to_token)
-    info = DFlashDraftInputV2.create_idle_input(device=torch.device("cpu"))
-    spec_mock = SimpleNamespace(
-        speculative_num_draft_tokens=BLOCK_SIZE, speculative_draft_window_size=None
-    )
-
-    with (
-        patch.object(dflash_info_v2, "_is_tpu", True),
-        patch.object(dflash_info_v2, "get_spec", return_value=spec_mock),
-        patch.object(dflash_info_v2, "allocate_and_assign_decode_cache", Mock()),
-    ):
-        info.prepare_for_decode(batch)
-
-    assert info.tpu_host_seq_lens_is_committed
-    assert info.tpu_verify_cache_candidates.shape == (2, 2 * BLOCK_SIZE)
-    torch.testing.assert_close(
-        info.tpu_committed_lens, torch.tensor([10, 7], dtype=torch.int64)
-    )
-    torch.testing.assert_close(
-        batch.seq_lens_cpu, torch.tensor([10, 7], dtype=torch.int64)
-    )
-    # The window must be the rows the worker will select from.
-    torch.testing.assert_close(
-        info.tpu_verify_cache_candidates[0], req_to_token[1, 10 : 10 + 2 * BLOCK_SIZE]
-    )
-    torch.testing.assert_close(
-        info.tpu_verify_cache_candidates[1], req_to_token[0, 7 : 7 + 2 * BLOCK_SIZE]
-    )
-
-
-def test_selector_pads_to_the_bucket_and_regrows():
-    """Bucket rounding and buffer reuse are the selector's only own logic.
-
-    A capacity that stops being a bucket, or rows left over from a wider
-    previous call, both surface as a mismatch against the direct op.
-    """
-    req_to_token = _req_to_token(6)
-    buckets = (4, 8)
-    selector = DeviceVerifyBlockSelector(
-        device=torch.device("cpu"),
-        block_size=BLOCK_SIZE,
-        pad_bs=lambda bs: next(b for b in buckets if b >= bs),
-    )
-
-    # Grow past the first bucket, then shrink back below it.
-    for bs in (2, 6, 1):
-        rows = torch.arange(bs, dtype=torch.int64)
-        base = torch.arange(bs, dtype=torch.int64) + 5
-        candidates = gather_dflash_candidate_window(
-            req_to_token, rows, base, BLOCK_SIZE
-        )
-        seq_lens = base + 2
-        torch.testing.assert_close(
-            selector.select(
-                candidates=candidates,
-                committed_lens=base,
-                prefix_lens=seq_lens,
-                bs=bs,
-            ),
-            select_dflash_verify_cache_locs_tpu(candidates, seq_lens, base, BLOCK_SIZE),
-        )
-
-
-def test_prepare_for_decode_stays_synchronous_when_ineligible():
-    req_to_token = _req_to_token(2)
-    batch = _prepare_batch(req_to_token)
-    batch.has_grammar = True
-    info = DFlashDraftInputV2.create_idle_input(device=torch.device("cpu"))
-    spec_mock = SimpleNamespace(
-        speculative_num_draft_tokens=BLOCK_SIZE, speculative_draft_window_size=None
-    )
-
-    with (
-        patch.object(dflash_info_v2, "_is_tpu", True),
-        patch.object(dflash_info_v2, "get_spec", return_value=spec_mock),
-        patch.object(dflash_info_v2, "allocate_and_assign_decode_cache", Mock()),
-    ):
-        info.prepare_for_decode(batch)
-
-    assert not info.tpu_host_seq_lens_is_committed
-    assert info.tpu_verify_cache_candidates is None
-
-
-def test_prepare_for_decode_uploads_the_window_without_reading_back():
-    """The window costs uploads only; nothing may travel device to host."""
-    batch = _prepare_batch(_req_to_token(2))
-    info = DFlashDraftInputV2.create_idle_input(device=torch.device("cpu"))
-    spec_mock = SimpleNamespace(
-        speculative_num_draft_tokens=BLOCK_SIZE, speculative_draft_window_size=None
-    )
-    # The published length is the one value prepare must not consult.
-    batch.seq_lens = _DeviceTensor(torch.tensor([13, 9], dtype=torch.int64))
-
-    with (
-        patch.object(dflash_info_v2, "_is_tpu", True),
-        patch.object(dflash_info_v2, "get_spec", return_value=spec_mock),
-        patch.object(dflash_info_v2, "allocate_and_assign_decode_cache", Mock()),
-        TransferRecorder() as log,
-    ):
-        info.prepare_for_decode(batch)
-
-    assert log.d2h == [], f"unexpected device-to-host transfer: {log.d2h}"
-    # Exactly the candidate window and its base; anything more is a regression.
-    assert len(log.h2d) == 2, f"expected 2 uploads, got {log.h2d}"
-
-
 def test_device_selection_makes_no_host_transfer():
     """Picking the block's slots must stay entirely on device."""
     candidates = _DeviceTensor(
@@ -432,77 +224,6 @@ def test_device_selection_makes_no_host_transfer():
 
     assert log.d2h == [], f"unexpected device-to-host transfer: {log.d2h}"
     assert log.h2d == [], f"unexpected host-to-device transfer: {log.h2d}"
-
-
-@pytest.mark.parametrize("allocated_len, num_alloc_calls", [(64, 0), (12, 1)])
-def test_skip_empty_host_decode_alloc_only_skips_steps_without_new_slots(
-    allocated_len, num_alloc_calls
-):
-    """Skipping empty host decode allocations must still allocate (and record the
-    allocation) whenever any request crosses its reserve."""
-    batch = _prepare_batch(_req_to_token(2))
-    batch.reqs[0].kv.kv_allocated_len = allocated_len
-    info = DFlashDraftInputV2.create_idle_input(device=torch.device("cpu"))
-    spec_mock = SimpleNamespace(
-        speculative_num_draft_tokens=BLOCK_SIZE, speculative_draft_window_size=None
-    )
-    alloc = Mock()
-
-    with (
-        patch.object(dflash_info_v2, "_is_tpu", True),
-        patch.object(dflash_info_v2, "get_spec", return_value=spec_mock),
-        patch.object(dflash_info_v2, "allocate_and_assign_decode_cache", alloc),
-    ):
-        info.prepare_for_decode(batch)
-
-    assert alloc.call_count == num_alloc_calls
-    # committed 10 + reserve 2 * BLOCK_SIZE
-    assert batch.reqs[0].kv.kv_allocated_len == max(allocated_len, 18)
-
-
-def test_fused_draft_block_matches_the_step_by_step_prep():
-    """The fused draft block: one graph-break-free program that equals the separate
-    block-id fill, position add, verify-slot select and embedding."""
-    req_to_token = _req_to_token(3)
-    base = torch.tensor([10, 7, 23], dtype=torch.int64)
-    candidates = gather_dflash_candidate_window(
-        req_to_token, torch.tensor([2, 0, 1], dtype=torch.int64), base, BLOCK_SIZE
-    )
-    prefix_lens = base + torch.tensor([1, 4, 2], dtype=torch.int64)
-    bonus = torch.tensor([5, 6, 7], dtype=torch.int64)
-    offsets = torch.arange(BLOCK_SIZE, dtype=torch.int64)
-    embedding = torch.nn.Embedding(16, 8)
-
-    def embed(*, block_ids):
-        return embedding(block_ids).flatten(0, 1)
-
-    fused = torch.compile(build_dflash_draft_block, fullgraph=True, backend="eager")
-    with torch.no_grad():
-        block_ids, positions, slots, embeds = fused(
-            embed=embed,
-            bonus_tokens=bonus,
-            prefix_lens=prefix_lens,
-            candidates=candidates,
-            committed_lens=base,
-            block_pos_offsets=offsets,
-            mask_token_id=15,
-            block_size=BLOCK_SIZE,
-        )
-        expected_ids = torch.full((3, BLOCK_SIZE), 15, dtype=torch.int64)
-        expected_ids[:, 0] = bonus
-        assert torch.equal(block_ids, expected_ids)
-        assert torch.equal(positions, prefix_lens[:, None] + offsets)
-        assert torch.equal(
-            slots,
-            select_dflash_verify_cache_locs_tpu(
-                candidates, prefix_lens, base, BLOCK_SIZE
-            ),
-        )
-        assert torch.equal(embeds, embed(block_ids=expected_ids))
-
-
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
 
 
 def test_sharded_draft_argmax_outside_pallas_sizes_takes_the_global_best():
@@ -562,8 +283,7 @@ def test_draft_tokens_hook_follows_dflash_draft_forward():
     assert list(inspect.signature(forward).parameters)[:2] == ["self", "input_ids"]
 
 
-@pytest.mark.parametrize("experimental", [False, True])
-def test_draft_sampler_follows_the_model_class(experimental):
+def test_draft_sampler_follows_the_model_class():
     from sglang.srt.models.dflash import DFlash2DraftModel, DFlashDraftModel
     from sglang.srt.models.dspark import DSparkDraftModel
     from sglang_tpu.hooks import dflash_draft_tokens
@@ -571,14 +291,10 @@ def test_draft_sampler_follows_the_model_class(experimental):
     hidden, input_ids = torch.zeros(2, 4), torch.zeros(2, dtype=torch.long)
     expected = {
         DFlashDraftModel: "greedy",
-        DFlash2DraftModel: "dflash2" if experimental else "greedy",
-        DSparkDraftModel: "dspark" if experimental else "greedy",
+        DFlash2DraftModel: "dflash2",
+        DSparkDraftModel: "dspark",
     }
     with (
-        patch(
-            "sglang_tpu.experimental.experimental_spec_enabled",
-            return_value=experimental,
-        ),
         patch.object(
             dflash_draft_tokens,
             "sample_greedy_draft_tokens",
@@ -625,3 +341,7 @@ def test_draft_tokens_attach_only_to_non_empty_hidden_states():
     assert result.next_draft_tokens.tolist() == [[7]]
     assert result.next_draft_lattice is lattice
     sample.assert_called_once_with(model, hidden, input_ids)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

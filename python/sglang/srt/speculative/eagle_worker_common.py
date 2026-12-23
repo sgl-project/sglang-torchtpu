@@ -19,7 +19,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import get_spec, mamba_track_grid
+from sglang.srt.runtime_context import mamba_track_grid
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import (
     build_tree_kernel_efficient,
@@ -36,7 +36,7 @@ from sglang.srt.speculative.spec_utils import (
     record_stream_each,
     record_stream_for_v2_verify,
 )
-from sglang.srt.utils import is_cpu, is_tpu
+from sglang.srt.utils import is_cpu
 from sglang.srt.utils.async_probe import (
     maybe_detect_inf,
     maybe_detect_nan,
@@ -46,14 +46,6 @@ from sglang.srt.utils.device import is_npu
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_is_tpu = is_tpu()
-
-if _is_tpu:
-    from sglang_tpu.eagle_utils_tpu import (
-        device_accept_verify_cache_locs_tpu,
-        draft_extend_positions_tpu,
-        prepare_draft_cache_locs_tpu,
-    )
 
 
 _provider_spec = import_module("sglang.kernels.plugin_kernels.nvidia.spec")
@@ -383,10 +375,6 @@ def prepare_for_draft_extend(
             )
     else:
         batch.input_ids = predict
-        if _is_tpu and not batch.forward_mode.is_idle():
-            draft_extend_input.positions = draft_extend_positions_tpu(
-                batch.seq_lens, num_window_tokens
-            )
     maybe_detect_oob(
         batch.input_ids,
         0,
@@ -507,17 +495,7 @@ def prepare_for_draft(
         # A chain draft's slots lead the iteration's window: gather the whole
         # window in the same launch.
         window_cols = num_draft_tokens if plans_window else num_steps
-        if _is_tpu and prepare_draft_cache_locs_tpu(
-            batch,
-            draft_input,
-            bs=bs,
-            topk=topk,
-            num_steps=num_steps,
-            num_verify_tokens=get_spec().speculative_num_draft_tokens,
-            host_resident=req_to_token_pool.host_resident,
-        ):
-            pass
-        elif page_size == 1 or topk == 1:
+        if page_size == 1 or topk == 1:
             batch.out_cache_loc = torch.empty(
                 (bs * topk * window_cols,),
                 dtype=torch.int64,
@@ -638,7 +616,6 @@ def build_eagle_verify_input(
     num_draft_tokens: int,
     tree_mask_mode: TreeMaskMode,
     device: str,
-    prebuilt_tree: Optional[tuple[torch.Tensor, ...]] = None,
 ) -> EagleVerifyInput:
     """Shared draft() tail: idle input, tree-mask build, EagleVerifyInput assembly.
 
@@ -658,83 +635,71 @@ def build_eagle_verify_input(
     # slots and M-RoPE positions.
     prepared_out_cache_loc = None
     prepared_mrope_positions = None
-    if prebuilt_tree is not None:
-        (
-            tree_mask,
-            position,
-            retrieve_index,
-            retrieve_next_token,
-            retrieve_next_sibling,
-            draft_tokens,
-        ) = prebuilt_tree
-        position = position.flatten()
-        draft_tokens = draft_tokens.flatten()
+    # Write straight into the backend's buffer when it owns one and this batch
+    # fits; an eager batch past the captured max_bs falls back to allocating.
+    bs = batch.seq_lens.shape[0]
+    target_attn_backend = target_worker.model_runner.attn_backend
+    verify_mask = target_attn_backend.verify_mask
+    if verify_mask is None:
+        tree_mask_buf, mask_mode, fill_mask = None, tree_mask_mode, True
     else:
-        # Write straight into the backend's buffer when it owns one and this batch
-        # fits; an eager batch past the captured max_bs falls back to allocating.
-        bs = batch.seq_lens.shape[0]
-        target_attn_backend = target_worker.model_runner.attn_backend
-        verify_mask = target_attn_backend.verify_mask
-        if verify_mask is None:
-            tree_mask_buf, mask_mode, fill_mask = None, tree_mask_mode, True
+        mask_mode, fill_mask = verify_mask.mode, verify_mask.is_read
+        tree_mask_buf = verify_mask.buffer if verify_mask.fits(bs) else None
+
+    # build_tree_kernel uses seq_lens_sum only to size the (non-preallocated)
+    # FULL_MASK tree mask; over-size is safe. Skip .sum().item() D2H via UB.
+    seq_lens_sum = batch.seq_lens_sum
+    if seq_lens_sum is None:
+        if tree_mask_buf is not None or mask_mode == TreeMaskMode.QLEN_ONLY:
+            seq_lens_sum = 0
         else:
-            mask_mode, fill_mask = verify_mask.mode, verify_mask.is_read
-            tree_mask_buf = verify_mask.buffer if verify_mask.fits(bs) else None
+            seq_lens_sum = bs * target_attn_backend.max_context_len
 
-        # build_tree_kernel uses seq_lens_sum only to size the (non-preallocated)
-        # FULL_MASK tree mask; over-size is safe. Skip .sum().item() D2H via UB.
-        seq_lens_sum = batch.seq_lens_sum
-        if seq_lens_sum is None:
-            if tree_mask_buf is not None or mask_mode == TreeMaskMode.QLEN_ONLY:
-                seq_lens_sum = 0
-            else:
-                seq_lens_sum = bs * target_attn_backend.max_context_len
-
-        if (
-            batch.seq_lens.is_cuda
-            and topk == 1
-            and num_draft_tokens == num_steps + 1
-            and draft_tokens.shape == (bs, num_steps)
-            and mask_mode == TreeMaskMode.QLEN_ONLY
-        ):
-            tree_outputs = build_chain_tree(
-                draft_input.bonus_tokens,
-                draft_tokens,
-                batch.seq_lens,
-                tree_mask_buf,
-                req_pool_indices=batch.req_pool_indices,
-                req_to_token=batch.req_to_token_pool.req_to_token,
-                with_mrope=target_worker.model_runner.model_config.model_is_mrope
-                and all(x is None for x in batch.multimodal_inputs),
-            )
-            prepared_out_cache_loc, prepared_mrope_positions = tree_outputs[6:]
-            tree_outputs = tree_outputs[:6]
-        else:
-            tree_outputs = build_tree_kernel_efficient(
-                draft_input.bonus_tokens,
-                parent_list,
-                top_scores_index,
-                draft_tokens,
-                batch.seq_lens,
-                seq_lens_sum,
-                topk,
-                num_steps,
-                num_draft_tokens,
-                mask_mode,
-                tree_mask_buf,
-                fill_prefix_mask=fill_mask,
-            )
-
-        (
-            tree_mask,
-            position,
-            retrieve_index,
-            retrieve_next_token,
-            retrieve_next_sibling,
+    if (
+        batch.seq_lens.is_cuda
+        and topk == 1
+        and num_draft_tokens == num_steps + 1
+        and draft_tokens.shape == (bs, num_steps)
+        and mask_mode == TreeMaskMode.QLEN_ONLY
+    ):
+        tree_outputs = build_chain_tree(
+            draft_input.bonus_tokens,
             draft_tokens,
-        ) = tree_outputs
+            batch.seq_lens,
+            tree_mask_buf,
+            req_pool_indices=batch.req_pool_indices,
+            req_to_token=batch.req_to_token_pool.req_to_token,
+            with_mrope=target_worker.model_runner.model_config.model_is_mrope
+            and all(x is None for x in batch.multimodal_inputs),
+        )
+        prepared_out_cache_loc, prepared_mrope_positions = tree_outputs[6:]
+        tree_outputs = tree_outputs[:6]
+    else:
+        tree_outputs = build_tree_kernel_efficient(
+            draft_input.bonus_tokens,
+            parent_list,
+            top_scores_index,
+            draft_tokens,
+            batch.seq_lens,
+            seq_lens_sum,
+            topk,
+            num_steps,
+            num_draft_tokens,
+            mask_mode,
+            tree_mask_buf,
+            fill_prefix_mask=fill_mask,
+        )
 
-    verify_input = EagleVerifyInput(
+    (
+        tree_mask,
+        position,
+        retrieve_index,
+        retrieve_next_token,
+        retrieve_next_sibling,
+        draft_tokens,
+    ) = tree_outputs
+
+    return EagleVerifyInput(
         draft_token=draft_tokens,
         custom_mask=tree_mask,
         positions=position,
@@ -752,14 +717,6 @@ def build_eagle_verify_input(
         prepared_out_cache_loc=prepared_out_cache_loc,
         prepared_mrope_positions=prepared_mrope_positions,
     )
-
-    if _is_tpu:
-        verify_input.device_accept_cache_locs = device_accept_verify_cache_locs_tpu(
-            draft_input,
-            bs=batch.seq_lens.shape[0],
-            num_verify_tokens=num_draft_tokens,
-        )
-    return verify_input
 
 
 def _finalize_accept_tree_path(
@@ -1178,8 +1135,6 @@ def run_eagle_verify(
         )
 
     next_draft_input = EagleDraftInput(bonus_tokens=bonus_tokens)
-    if _is_tpu:
-        next_draft_input.accept_lens_device = accept_lens
 
     # verify_forward_batch transitively holds verify-time GPU tensors
     # (draft_token / out_cache_loc / ...) that must outlive the imminent

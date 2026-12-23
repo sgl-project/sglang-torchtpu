@@ -57,13 +57,6 @@ EAGLE3_SERVER_ARGS = {
     "chunked_prefill_size": 64,
     "tpu_compile_tokens": [64],
 }
-# Logged by TpuEagleWorker (sglang_tpu/eagle_worker_tpu.py) when it serves.
-TPU_EAGLE_WORKER_LOG = "Speculative decoding runs TpuEagleWorker"
-# Off the plugin spec workers: core's EAGLE driver with TPU draft execution.
-CORE_EAGLE_DRIVER_ENV = {
-    "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER": "0",
-    "SGLANG_TPU_HOST_PADDING_NO_D2H": "0",
-}
 
 
 class TestTpuQwen306bSinglehostCompileTracer(CustomTestCase):
@@ -179,19 +172,8 @@ class TestTpuQwen306bSinglehostCompileTracer(CustomTestCase):
         )
 
     def test_direct_with_eagle3(self):
-        state, log = self._run_eagle3(overrides=EAGLE3_SERVER_ARGS)
+        state, _ = self._run_eagle3(overrides=EAGLE3_SERVER_ARGS)
         self.assertEqual(state["torch_compile_dynamo_frames"], 0)
-        # The default route is the plugin chain worker.
-        self.assertNotIn(TPU_EAGLE_WORKER_LOG, log)
-
-    def test_direct_with_eagle3_on_core_eagle_driver(self):
-        """The rollback route: TpuEagleWorker, without overlap scheduling."""
-        state, log = self._run_eagle3(
-            overrides={**EAGLE3_SERVER_ARGS, "disable_overlap_schedule": True},
-            env=CORE_EAGLE_DRIVER_ENV,
-        )
-        self.assertEqual(state["torch_compile_dynamo_frames"], 0)
-        self.assertIn(TPU_EAGLE_WORKER_LOG, log)
 
 
 if __name__ == "__main__":

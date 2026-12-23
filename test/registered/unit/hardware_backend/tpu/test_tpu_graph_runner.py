@@ -30,12 +30,6 @@ from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.compilation.spec_decode_compile_policy import (
     BaseSpecDecodeCompilePolicyMixin,
 )
-from sglang_tpu.compilation.spec_decode_compile_policy_dflash import (
-    DFlashSpecDecodeCompilePolicyMixin,
-)
-from sglang_tpu.compilation.spec_decode_compile_policy_eagle3 import (
-    Eagle3SpecDecodeCompilePolicyMixin,
-)
 from sglang_tpu.compilation.warmup_queue import collect_warmups
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.compilation.block_compile_policy import (
@@ -436,77 +430,28 @@ class TestTpuGraphRunner(CustomTestCase):
             )
             cls = _augment_spec_policy(DecoderTpuCompilePolicy, mr)
             self.assertTrue(issubclass(cls, TpuChainSpecDecodeCompilePolicyMixin))
-            self.assertFalse(issubclass(cls, Eagle3SpecDecodeCompilePolicyMixin))
+            self.assertTrue(issubclass(cls, BaseSpecDecodeCompilePolicyMixin))
+            self.assertTrue(issubclass(cls, DecoderTpuCompilePolicy))
+            # Idempotent: a policy that already implements spec is left untouched.
+            self.assertIs(_augment_spec_policy(cls, mr), cls)
 
     def test_experimental_worker_takes_dflash_to_the_block_policy(self):
-        mr = SimpleNamespace(
-            spec_algorithm=SpeculativeAlgorithm.DFLASH,
-            server_args=SimpleNamespace(
-                speculative_num_steps=3, speculative_algorithm="DFLASH"
-            ),
-        )
-        cls = _augment_spec_policy(DecoderTpuCompilePolicy, mr)
-        self.assertTrue(issubclass(cls, TpuBlockSpecDecodeCompilePolicyMixin))
-        self.assertFalse(issubclass(cls, TpuChainSpecDecodeCompilePolicyMixin))
-
-    def test_augment_spec_policy_mixes_spec_over_base_for_eagle3(self):
-        # EAGLE3 spec composes the Eagle3 spec mixin over the resolved policy
-        # when the experimental spec worker is disabled.
-        mr = SimpleNamespace(
-            spec_algorithm=SpeculativeAlgorithm.EAGLE3,
-            server_args=SimpleNamespace(
-                speculative_num_steps=3, speculative_algorithm="EAGLE3"
-            ),
-        )
-        with (
-            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+        for algo, name in (
+            (SpeculativeAlgorithm.DFLASH, "DFLASH"),
+            (SpeculativeAlgorithm.DSPARK, "DSPARK"),
         ):
+            mr = SimpleNamespace(
+                spec_algorithm=algo,
+                server_args=SimpleNamespace(
+                    speculative_num_steps=3, speculative_algorithm=name
+                ),
+            )
             cls = _augment_spec_policy(DecoderTpuCompilePolicy, mr)
-        self.assertTrue(issubclass(cls, Eagle3SpecDecodeCompilePolicyMixin))
-        self.assertTrue(issubclass(cls, BaseSpecDecodeCompilePolicyMixin))
-        self.assertTrue(issubclass(cls, DecoderTpuCompilePolicy))
-        # Idempotent: a policy that already implements spec is left untouched.
-        self.assertIs(_augment_spec_policy(cls, mr), cls)
-
-    def test_augment_spec_policy_mixes_spec_over_base_for_native_mtp(self):
-        # EAGLE spec composes the Eagle3 spec mixin over the resolved policy.
-        mr = SimpleNamespace(
-            spec_algorithm=SpeculativeAlgorithm.EAGLE,
-            server_args=SimpleNamespace(
-                speculative_num_steps=3, speculative_algorithm="EAGLE"
-            ),
-        )
-        with (
-            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-        ):
-            cls = _augment_spec_policy(DecoderTpuCompilePolicy, mr)
-        self.assertTrue(issubclass(cls, Eagle3SpecDecodeCompilePolicyMixin))
-        self.assertTrue(issubclass(cls, BaseSpecDecodeCompilePolicyMixin))
-        self.assertTrue(issubclass(cls, DecoderTpuCompilePolicy))
-        # Idempotent: a policy that already implements spec is left untouched.
-        self.assertIs(_augment_spec_policy(cls, mr), cls)
-
-    def test_augment_spec_policy_mixes_spec_over_base_for_dflash(self):
-        # DFLASH spec composes the DFlash spec mixin over the resolved policy
-        # when the experimental spec worker is disabled.
-        mr = SimpleNamespace(
-            spec_algorithm=SpeculativeAlgorithm.DFLASH,
-            server_args=SimpleNamespace(
-                speculative_num_steps=3, speculative_algorithm="DFLASH"
-            ),
-        )
-        with (
-            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-        ):
-            cls = _augment_spec_policy(DecoderTpuCompilePolicy, mr)
-        self.assertTrue(issubclass(cls, DFlashSpecDecodeCompilePolicyMixin))
-        self.assertFalse(issubclass(cls, TpuBlockSpecDecodeCompilePolicyMixin))
-        self.assertTrue(issubclass(cls, BaseSpecDecodeCompilePolicyMixin))
-        self.assertTrue(issubclass(cls, DecoderTpuCompilePolicy))
-        self.assertIs(_augment_spec_policy(cls, mr), cls)
+            self.assertTrue(issubclass(cls, TpuBlockSpecDecodeCompilePolicyMixin))
+            self.assertFalse(issubclass(cls, TpuChainSpecDecodeCompilePolicyMixin))
+            self.assertTrue(issubclass(cls, BaseSpecDecodeCompilePolicyMixin))
+            self.assertTrue(issubclass(cls, DecoderTpuCompilePolicy))
+            self.assertIs(_augment_spec_policy(cls, mr), cls)
 
     def test_augment_spec_policy_noop_without_spec(self):
         # No speculative decoding -> plain (unmixed) policy.
@@ -836,116 +781,6 @@ class TestDraftTorchCompileInstall(CustomTestCase):
             capture_cuda_graphs(model_runner=runner)
 
         self.assertEqual(events, ["hooks", "prefill", "decode"])
-
-
-class TestDraftPrecompileOrdering(CustomTestCase):
-    """Draft precompile must run after the policy is installed.
-
-    The scheduler runs every worker's ``init_attention_backends()`` before any
-    ``init_cuda_graphs()``, and the draft policy is installed by the latter.
-    Warming draft shapes from ``init_attention_backend`` would therefore always
-    hit ``NoopCompilePolicy``.
-    """
-
-    def test_precompile_runs_after_draft_init_cuda_graphs(self):
-        import contextlib
-
-        from sglang_tpu.eagle_worker_tpu import (
-            TpuEagleDraftWorker,
-        )
-
-        events = []
-        worker = object.__new__(TpuEagleDraftWorker)
-        worker.speculative_num_steps = 3
-        from sglang.srt.runtime_context import get_flags
-
-        # ExitStack rather than enterContext, which is 3.11+.
-        stack = contextlib.ExitStack()
-        self.addCleanup(stack.close)
-        stack.enter_context(get_flags().capture.override(enable_torch_compile=True))
-        worker.server_args = SimpleNamespace(tpu_compile_tracer="dynamo")
-        worker.parallel_layout = object()
-        worker.draft_owns_attention = False
-        worker.draft_runner = SimpleNamespace(
-            tp_group=object(),
-            canary_manager=None,
-            init_prefill_cuda_graph=MagicMock(),
-            compile_policy=SimpleNamespace(
-                precompile_draft=MagicMock(
-                    side_effect=lambda *_args: events.append("precompile")
-                )
-            ),
-        )
-        worker.draft_attn_backend = object()
-        worker.draft_extend_attn_backend = object()
-        worker.draft_worker = SimpleNamespace(
-            init_cuda_graphs=MagicMock(
-                side_effect=lambda **_kwargs: events.append("install")
-            )
-        )
-        worker._capture_cuda_graphs = MagicMock(
-            side_effect=lambda: events.append("capture")
-        )
-
-        with (
-            patch(
-                "sglang.srt.speculative.eagle_worker_v2."
-                "speculative_moe_backend_context",
-                side_effect=contextlib.nullcontext,
-            ),
-            patch(
-                "sglang.srt.speculative.eagle_worker_v2."
-                "speculative_moe_a2a_backend_context",
-                side_effect=contextlib.nullcontext,
-            ),
-            patch(
-                "sglang.srt.speculative.eagle_worker_v2.check_cuda_graph_backend",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.speculative.eagle_worker_v2.draft_pp_context",
-                side_effect=contextlib.nullcontext,
-            ),
-            patch(
-                "sglang.srt.speculative.eagle_worker_v2.draft_tp_context",
-                side_effect=lambda _layout: contextlib.nullcontext(),
-            ),
-        ):
-            worker.init_cuda_graphs()
-
-        self.assertEqual(events, ["install", "precompile", "capture"])
-        worker.draft_worker.init_cuda_graphs.assert_called_once_with(
-            capture_decode_cuda_graph=False
-        )
-        worker.draft_runner.compile_policy.precompile_draft.assert_called_once_with(
-            worker.draft_attn_backend,
-            worker.draft_extend_attn_backend,
-            worker._fused_draft_forward,
-        )
-
-    def test_fused_draft_refreshes_dp_metadata_after_spec_padding(self):
-        """The direct fused call must publish its final padded DP shape."""
-        from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
-
-        events = []
-        worker = object.__new__(EagleDraftWorker)
-        worker.draft_runner = SimpleNamespace(
-            compile_policy=SimpleNamespace(
-                prepare_spec_forward_batch=lambda _batch: events.append("spec"),
-                refresh_fused_draft_dp_metadata=lambda _batch: events.append("dp"),
-            ),
-        )
-        worker.draft_attn_backend = SimpleNamespace(
-            init_forward_metadata=lambda _batch: events.append("metadata")
-        )
-        batch = SimpleNamespace(
-            forward_mode=SimpleNamespace(is_idle=lambda: False),
-            mark_forward_metadata_ready=lambda: events.append("ready"),
-        )
-
-        worker._prepare_draft_forward_batch(batch, refresh_dp_metadata=True)
-
-        self.assertEqual(events, ["spec", "dp", "metadata", "ready"])
 
 
 class TestTorchCompileBundleTracer(CustomTestCase):

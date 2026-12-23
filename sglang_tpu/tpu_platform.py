@@ -1055,13 +1055,8 @@ def _validate_kpool_raw_ring(cfg) -> None:
 
 
 def _validate_mtp_index_share(cfg, hf_config) -> None:
-    """Reject the MTP index-sharing setups no TPU spec worker serves.
-
-    Only the experimental chain worker reuses the draft's DSA top-k across its
-    steps (TpuChainDraftWorker); core's workers would run their GPU paths.
-    """
+    """Reject the MTP index-sharing setups no TPU spec worker serves."""
     from sglang.srt.configs.model_config import is_deepseek_dsa
-    from sglang_tpu.experimental import experimental_spec_enabled
 
     # The raw flag: platform defaults run before NEXTN resolves to EAGLE.
     if cfg.speculative_algorithm not in ("EAGLE", "NEXTN"):
@@ -1075,11 +1070,6 @@ def _validate_mtp_index_share(cfg, hf_config) -> None:
     if not is_deepseek_dsa(hf_config):
         raise ValueError(
             f"TPU shares the MTP draft's indexer top-k for DSA models only; {opt_out}."
-        )
-    if not experimental_spec_enabled():
-        raise ValueError(
-            "DSA index sharing on TPU runs on the experimental spec worker; set "
-            f"SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=1 {opt_out}."
         )
 
 
@@ -1491,7 +1481,6 @@ def _validate_speculative_decode_context_parallel(cfg) -> None:
     if (
         cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
         and cfg.speculative_algorithm in ("DFLASH", "NEXTN", "EAGLE")
-        and _experimental_spec_enabled()
         and tpu_envs.SGLANG_TPU_DCP_SPEC_VERIFY.get()
     ):
         return
@@ -1500,15 +1489,8 @@ def _validate_speculative_decode_context_parallel(cfg) -> None:
         "--decode-context-parallel-size > 1 on TPU (got "
         f"{cfg.speculative_algorithm!r}), except DFLASH / NEXTN / EAGLE on "
         f"--attention-backend {_DCP_SPARSE_MLA_BACKEND} with "
-        "SGLANG_TPU_DCP_SPEC_VERIFY=1 and the experimental spec worker."
+        "SGLANG_TPU_DCP_SPEC_VERIFY=1."
     )
-
-
-def _experimental_spec_enabled() -> bool:
-    # Lazy: sglang_tpu.experimental imports spec_info, which loads after the platform.
-    from sglang_tpu.experimental import experimental_spec_enabled
-
-    return experimental_spec_enabled()
 
 
 class TpuSRTPlatform(SRTPlatform):
@@ -1794,6 +1776,10 @@ class TpuSRTPlatform(SRTPlatform):
         # Registered algorithms own their validation and backend integration.
         spec_algo = cfg.speculative_algorithm
         if spec_algo is not None:
+            if spec_algo in ("EAGLE", "EAGLE3", "NEXTN", "DFLASH", "DSPARK"):
+                from sglang_tpu.experimental import experimental_spec_enabled
+
+                experimental_spec_enabled()
             if spec_algo in ("EAGLE", "EAGLE3", "NEXTN"):
                 if cfg.speculative_use_rejection_sampling:
                     raise NotImplementedError(
@@ -1803,9 +1789,7 @@ class TpuSRTPlatform(SRTPlatform):
                     raise NotImplementedError(
                         "EAGLE-family topk > 1 is not supported on TPU yet."
                     )
-            elif spec_algo == "DFLASH":
-                pass
-            elif spec_algo == "DSPARK" and _experimental_spec_enabled():
+            elif spec_algo in ("DFLASH", "DSPARK"):
                 # Served by sglang_tpu.experimental.TpuBlockSpecWorker.
                 pass
             else:
@@ -1817,7 +1801,8 @@ class TpuSRTPlatform(SRTPlatform):
                 if spec_algo.upper() in SpeculativeAlgorithm.__members__:
                     raise NotImplementedError(
                         f"Speculative algorithm {spec_algo!r} is not supported on TPU "
-                        "yet (only EAGLE, EAGLE3, NEXTN and DFLASH among builtin algorithms)."
+                        "yet (only EAGLE, EAGLE3, NEXTN, DFLASH and DSPARK among "
+                        "builtin algorithms)."
                     )
 
         # Platform defaults run after handle_deprecated_dp_attention, so the
@@ -1832,10 +1817,11 @@ class TpuSRTPlatform(SRTPlatform):
                     f"from tp_size={cfg.tp_size} and attn_dp_size={attn_dp_size}), "
                     "--enable-dp-lm-head must be enabled."
                 )
-            if (
-                not cfg.enable_dp_lm_head
-                and spec_algo in ("EAGLE", "NEXTN", "DFLASH", "DSPARK")
-                and _experimental_spec_enabled()
+            if not cfg.enable_dp_lm_head and spec_algo in (
+                "EAGLE",
+                "NEXTN",
+                "DFLASH",
+                "DSPARK",
             ):
                 # These drafts share the target lm_head but run in the attention-TP
                 # group; a head sharded over the full TP group would draft from one shard.
