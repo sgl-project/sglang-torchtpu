@@ -171,9 +171,7 @@ from sglang_tpu.hooks.twolevel_allreduce import (
 from sglang_tpu.hooks.twolevel_allreduce import (
     row_parallel_linear_forward as twolevel_row_parallel_linear_forward,
 )
-from sglang_tpu.hooks.verify_scalar_cache import (
-    hook_specs as verify_scalar_cache_hooks,
-)
+from sglang_tpu.hooks.verify_scalar_cache import hook_specs as verify_scalar_cache_hooks
 from sglang_tpu.kv_pool_host import register_unified_hicache_strategy
 from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
 from sglang_tpu.models.deepseek_v41.parallel_prompt_encode import (

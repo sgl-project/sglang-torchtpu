@@ -198,6 +198,8 @@ def apply_pallas_fori_no_remainder() -> bool:
             f" reason={reason}" if reason else "",
         )
     return not reason
+
+
 def apply_tpu_env_overrides() -> None:
     """Apply TPU env overrides."""
     os.environ.setdefault("TORCH_TPU_ALLOW_LEGACY_DEVICE_APIS", "1")

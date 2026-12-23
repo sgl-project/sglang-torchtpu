@@ -2048,6 +2048,8 @@ class TestRebindKVState(unittest.TestCase):
         self.assertIs(kv_pool.value, pool_input)
         self.assertIs(holder[0], pool_input)
         torch.testing.assert_close(pool_input, update)
+
+
 class TestFastRunner(CustomTestCase):
     @unittest.skipUnless(_TPU_AVAILABLE, "requires TPU")
     def test_fast_runner_matches_execute_bitwise(self):

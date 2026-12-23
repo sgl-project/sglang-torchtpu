@@ -2492,12 +2492,12 @@ class Scheduler(
 
     def _sched_pack_cut_enabled(self) -> bool:
         """Whether steady-decode scheduler hot-path packing cuts are on."""
-        ext = getattr(self, "backend_extension", None)
+        ext = getattr(self, "scheduler_extension", None)
         return ext is not None and ext.sched_pack_cut_enabled()
 
     def _should_skip_steady_decode_ingest(self) -> bool:
         """Whether this steady-decode iteration skips polling ingress."""
-        ext = getattr(self, "backend_extension", None)
+        ext = getattr(self, "scheduler_extension", None)
         return ext is not None and ext.should_skip_steady_decode_ingest(self)
 
     def should_process_last_batch_early(
@@ -5974,9 +5974,7 @@ class Scheduler(
                         fwd_kwargs = {}
                         if not batch.spec_algorithm.is_none():
                             if fast_sched:
-                                cached_pub = getattr(
-                                    self, "_cached_on_publish", None
-                                )
+                                cached_pub = getattr(self, "_cached_on_publish", None)
                                 if (
                                     cached_pub is not None
                                     and cached_pub[0] is future_indices
@@ -6038,7 +6036,7 @@ class Scheduler(
                                 )
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
-                        ext = getattr(self, "backend_extension", None)
+                        ext = getattr(self, "scheduler_extension", None)
                         if ext is not None:
                             batch_result.copy_done = ext.make_result_copy_event(
                                 batch_result, self.device_module.Event

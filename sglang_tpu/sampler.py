@@ -1246,6 +1246,7 @@ class TpuSampler(Sampler):
             yield
         finally:
             self.cut_this_sample = False
+
     def _sync_token_ids_across_tp(
         self, batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo
     ):

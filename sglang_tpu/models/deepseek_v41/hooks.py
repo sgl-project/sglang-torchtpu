@@ -1114,8 +1114,8 @@ def hook_specs():
     from sglang.srt.plugins.hook_registry import HookType
 
     # Declares the ForwardBatch fields the Engram hooks read.
-    from sglang_tpu.models.deepseek_v41 import decoder_replay_sync
     from sglang_tpu.models.deepseek_v41 import engram_host  # noqa: F401
+    from sglang_tpu.models.deepseek_v41 import decoder_replay_sync
 
     kvc = "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator"
     cfg = "sglang.srt.model_executor.pool_configurator.DSV4PoolConfigurator"

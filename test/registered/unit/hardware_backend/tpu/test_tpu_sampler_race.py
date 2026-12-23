@@ -318,6 +318,8 @@ class TestSampledTokenLogprobFromProbs(unittest.TestCase):
         ]:
             with self.subTest(case=case):
                 self._check_eligibility(*case)
+
+
 class TestDrawRowBuckets(unittest.TestCase):
     """SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS: the spec-op precompile warms the compiled
     draw at every row bucket for the full vocabulary and the gathered top-k width,

@@ -2375,7 +2375,9 @@ class _CompiledArtifact:
                 mutated_start = self.output_count + len(kv_pool_inputs)
                 for path, replacement in zip(
                     self.mutated_input_paths,
-                    outputs[mutated_start : mutated_start + len(self.mutated_input_paths)],
+                    outputs[
+                        mutated_start : mutated_start + len(self.mutated_input_paths)
+                    ],
                     strict=True,
                 ):
                     target = (

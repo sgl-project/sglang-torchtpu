@@ -189,13 +189,13 @@ def test_relay_and_copy_of_the_verify_part():
     self = SimpleNamespace(
         device_module=SimpleNamespace(Event=lambda: "event"),
         _relay_forward_payload=MagicMock(),
-        _copy_batch_result_to_cpu=MagicMock(),
+        _read_back_result=MagicMock(),
     )
     Scheduler._relay_and_copy_mixed_verify(self, verify, result)
     self._relay_forward_payload.assert_called_once_with(
         verify, verify.req_pool_indices, result
     )
-    self._copy_batch_result_to_cpu.assert_called_once_with(verify, result)
+    self._read_back_result.assert_called_once_with(result, verify)
     assert result.copy_done == "event" and verify.input_ids is None
     assert verify.spec_info is draft and draft.future_indices is verify.req_pool_indices
     with pytest.raises(AssertionError):

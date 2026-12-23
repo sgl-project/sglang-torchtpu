@@ -177,6 +177,13 @@ print(p.pid, flush=True); time.sleep(60)
                 os.kill(helper, 0)
             except ProcessLookupError:
                 break
+            try:
+                with open(f"/proc/{helper}/stat") as f:
+                    stat = f.read()
+                if stat[stat.rfind(")") + 2] == "Z":
+                    break
+            except FileNotFoundError:
+                break
             time.sleep(0.1)
         else:
             os.kill(helper, signal.SIGKILL)

@@ -22,7 +22,6 @@ a single Pallas TPU kernel per TP8 rank:
 
 from __future__ import annotations
 
-import functools
 import logging
 
 import jax
@@ -138,7 +137,9 @@ def make_pallas_head_fp8_top1(
     """
     assert vocab % world == 0, f"vocab {vocab} not divisible by world {world}"
     assert tile_n % 128 == 0, f"tile_n {tile_n} must be a multiple of 128"
-    assert vmem_limit_bytes <= (62 << 20), f"vmem_limit_bytes {vmem_limit_bytes} > 62 MiB"
+    assert vmem_limit_bytes <= (62 << 20), (
+        f"vmem_limit_bytes {vmem_limit_bytes} > 62 MiB"
+    )
 
     shard = vocab // world
     v_pad = padded_vocab_shard(shard, tile_n)
@@ -302,9 +303,7 @@ def make_pallas_head_fp8_top1(
             out_id_ref[...] = g_id[:t, None]
 
         w_ring_shape = (
-            (eff_depth, width, tile_n)
-            if k_major_tiled
-            else (eff_depth, tile_n, width)
+            (eff_depth, width, tile_n) if k_major_tiled else (eff_depth, tile_n, width)
         )
         hbm = pl.BlockSpec(memory_space=pltpu.HBM)
         vmem = pl.BlockSpec(memory_space=pltpu.VMEM)

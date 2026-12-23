@@ -14,8 +14,8 @@ import tqdm
 
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.forward_context import get_forward_context
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
 from sglang.srt.speculative.eagle_info import (

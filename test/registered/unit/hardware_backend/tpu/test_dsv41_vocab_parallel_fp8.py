@@ -197,6 +197,5 @@ class TestVocabParallelFp8(CustomTestCase):
                 self.assertIsNone(reason)
 
 
-
 if __name__ == "__main__":
     unittest.main()

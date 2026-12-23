@@ -210,12 +210,16 @@ class PallasFp8LmHeadTop1Test(unittest.TestCase):
     def test_exact_argmax_parity_and_race_free(self):
         proc = _run(_PARITY)
         self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
-        self.assertIn("PALLAS_FP8_LMHEAD_TOP1_PARITY_OK", proc.stdout, proc.stderr[-3000:])
+        self.assertIn(
+            "PALLAS_FP8_LMHEAD_TOP1_PARITY_OK", proc.stdout, proc.stderr[-3000:]
+        )
 
     def test_tpu7x_mosaic_export_full_dsv41_shape(self):
         proc = _run(_EXPORT)
         self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
-        self.assertIn("PALLAS_FP8_LMHEAD_TOP1_EXPORT_OK", proc.stdout, proc.stderr[-3000:])
+        self.assertIn(
+            "PALLAS_FP8_LMHEAD_TOP1_EXPORT_OK", proc.stdout, proc.stderr[-3000:]
+        )
 
     def test_default_off_gate_and_dispatch(self):
         from sglang_tpu.envs import envs as tpu_envs
@@ -242,7 +246,9 @@ class PallasFp8LmHeadTop1Test(unittest.TestCase):
         w_pal = torch.zeros(1, 4, 4)
         s_pal = torch.ones(4)
         head = SimpleNamespace(
-            head_op_fp8_top1=lambda x, w, s: seen.append((w.shape, s.shape)) or ("v", "i"),
+            head_op_fp8_top1=lambda x, w, s: (
+                seen.append((w.shape, s.shape)) or ("v", "i")
+            ),
             weight_fp8=w_base,
             weight_fp8_scale=s_base,
             weight_fp8_top1_w=w_pal,

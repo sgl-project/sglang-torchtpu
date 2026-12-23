@@ -606,8 +606,6 @@ class TestTp8LayoutHead(CustomTestCase):
         with self.assertRaises(RuntimeError):
             run(False)
 
-
-
     def test_load_fails_closed_when_the_split_is_off_or_rejected(self):
         from sglang_tpu.envs import envs as tpu_envs
         from sglang_tpu.models.deepseek_v41.hooks import (

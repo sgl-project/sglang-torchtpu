@@ -2580,9 +2580,7 @@ class TpuSRTPlatform(SRTPlatform):
         dsv41_backend = sys.modules.get(
             "sglang_tpu.models.deepseek_v41.attention_backend"
         )
-        if dsv41_backend is not None and hasattr(
-            dsv41_backend, "freeze_compiled_rows"
-        ):
+        if dsv41_backend is not None and hasattr(dsv41_backend, "freeze_compiled_rows"):
             dsv41_backend.freeze_compiled_rows()
         # Executables holding baked model tensors serve their trace-time values.
         baked = sys.modules.get("sglang_tpu.compilation.baked_constants")

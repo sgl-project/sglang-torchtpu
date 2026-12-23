@@ -1,7 +1,7 @@
 import sys
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager
 from threading import Event, get_ident
 from types import SimpleNamespace
@@ -366,7 +366,6 @@ def test_copy_to_host_resolves_after_the_transfer_lands(monkeypatch):
     ]
 
 
-
 def _fake_tpu_device(monkeypatch):
     device_module = SimpleNamespace(
         Stream=Mock(),
@@ -485,6 +484,7 @@ def test_sync_draft_tail_needs_copy_draft_tail(monkeypatch):
         assert worker.sync_draft_tail is False
     finally:
         worker.close()
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

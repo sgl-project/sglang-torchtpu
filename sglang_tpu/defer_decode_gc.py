@@ -86,9 +86,7 @@ def _activate(scheduler) -> bool:
         return True
     if not gc.isenabled():
         scheduler._tpu_gc_deferred = False
-        logger.info(
-            "[dsv41] site=defer_decode_gc used=False why=already_disabled"
-        )
+        logger.info("[dsv41] site=defer_decode_gc used=False why=already_disabled")
         return False
     gc.disable()
     scheduler._tpu_gc_deferred = True
