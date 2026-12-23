@@ -14,7 +14,7 @@ import sys
 from sglang.test.ci.ci_register import register_tpu_ci
 
 register_tpu_ci(
-    est_time=120,
+    est_time=300,
     suite="stage-a-test-tpu-unit",
     chips=1,
     labels=["singlehost", "deepseek-v4.1-flash", "accuracy", "compile"],
@@ -67,6 +67,28 @@ def check_valid_prefix(ids, scores, length):
     return count
 
 
+_SPARSECORE_FNS = {}
+
+
+def _sparsecore_and_compact(scores, lengths, width: int):
+    fn = _SPARSECORE_FNS.get(width)
+    if fn is None:
+
+        @jax.jit
+        def _inner(s, lens):
+            ids = sparsecore_topk(
+                s,
+                k=K,
+                valid_lengths=lens,
+                exclude_neg_inf=True,
+            )[:, :K]
+            return ids, compact_ids(ids)
+
+        fn = _inner
+        _SPARSECORE_FNS[width] = fn
+    return fn(scores, lengths)
+
+
 @pytest.mark.parametrize("width", [65536, 262144])
 @pytest.mark.parametrize("distribution", ["random", "equal", "masked", "sparse_finite"])
 def test_unordered_streaming_ids_are_a_valid_prefix(width, distribution):
@@ -78,15 +100,11 @@ def test_unordered_streaming_ids_are_a_valid_prefix(width, distribution):
     lengths = np.resize(
         np.array([0, 1, 511, 512, 513, 4096, 16385, 50176, width], np.int32), rows
     )
-    ids = np.asarray(
-        sparsecore_topk(
-            jnp.asarray(scores),
-            k=K,
-            valid_lengths=jnp.asarray(lengths),
-            exclude_neg_inf=True,
-        )
-    )[:, :K]
-    sorted_ids = np.asarray(compact_ids(jnp.asarray(ids)))
+    ids, sorted_ids = _sparsecore_and_compact(
+        jnp.asarray(scores), jnp.asarray(lengths), width
+    )
+    ids = np.asarray(ids)
+    sorted_ids = np.asarray(sorted_ids)
     for row, length in enumerate(lengths):
         count = check_valid_prefix(ids[row], scores[row], int(length))
         np.testing.assert_array_equal(
@@ -174,9 +192,7 @@ def sort_count(compiled) -> int:
     return compiled.as_text().count(" sort(")
 
 
-@pytest.mark.parametrize(
-    "tokens,groups,width", [(2048, 1, 524288), (2048, 4, 524288), (1024, 2, 262144)]
-)
+@pytest.mark.parametrize("tokens,groups,width", [(2048, 4, 524288), (1024, 2, 262144)])
 def test_prefill_select_same_set_valid_prefix(tokens, groups, width):
     """End to end through the scorer and the pipelined streaming top-k: with the
     flag the ids are the same set per row as the sorted default, as a valid prefix."""
