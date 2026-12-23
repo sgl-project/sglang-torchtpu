@@ -274,6 +274,12 @@ PREFILL_CONFIG["runtime_env"].update(
         "SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK": os.environ.get(
             "HICACHE_LOOKAHEAD_LOAD_BACK", "1"
         ),
+        "SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS": os.environ.get(
+            "HICACHE_LOOKAHEAD_MAX_CHUNKS", "4"
+        ),
+        "SGLANG_TPU_HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION": os.environ.get(
+            "HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION", "0.5"
+        ),
         "SGLANG_TPU_PP_RPA_GLOBAL_BKV": os.environ.get("PP_RPA_GLOBAL_BKV", "1024"),
         "SGLANG_TPU_PP_RPA_STREAMS_FUSED": os.environ.get("PP_RPA_STREAMS_FUSED", "0"),
         "SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM": os.environ.get(
@@ -301,6 +307,9 @@ for _opt_prefill_env in (
     "SGLANG_TPU_PP_CHUNK_SPREAD",
     "SGLANG_TPU_PP_CHUNK_SLACK",
     "SGLANG_TPU_PP_SKIP_BUCKETS",
+    "SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK",
+    "SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS",
+    "SGLANG_TPU_HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION",
 ):
     if os.environ.get(_opt_prefill_env):
         PREFILL_CONFIG["runtime_env"][_opt_prefill_env] = os.environ[_opt_prefill_env]

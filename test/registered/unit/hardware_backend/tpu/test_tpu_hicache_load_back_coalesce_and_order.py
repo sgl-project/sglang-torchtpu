@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import pkgutil
 import random
+import sys
 import threading
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -1170,6 +1171,84 @@ class TestWriteHorizonHygieneAndIterativePreEvict:
             assert calls[0][1].window_num_tokens == {BaseSWAKVPool.WINDOW_SUB_POOL: 16}
         assert sc_alloc.alloc(16, return_host=True) is not None
         assert sync_calls == 0
+
+
+class TestRaidenTransferParallelismDecoupling:
+    @pytest.mark.parametrize(
+        "raiden_par,offload_par,expected_mgr_par,expected_read_par",
+        [
+            ("8", "1", 8, 1),
+            ("8", None, 8, 8),
+            ("4", "2", 4, 2),
+        ],
+        ids=[
+            "offload_throttled_local_stays_8",
+            "offload_unset_falls_back_to_8",
+            "independent_4_and_2",
+        ],
+    )
+    def test_kv_cache_manager_keeps_raiden_parallelism_while_start_read_caps_offload(
+        self, raiden_par, offload_par, expected_mgr_par, expected_read_par
+    ):
+        mgr_kwargs: list[dict] = []
+        read_calls: list[dict] = []
+
+        class _FakeNativeMgr:
+            def start_read(
+                self,
+                req_id,
+                uuid,
+                remote_endpoint,
+                remote_block_ids,
+                local_block_ids,
+                *,
+                parallelism,
+                destination,
+            ):
+                read_calls.append(
+                    {
+                        "req_id": req_id,
+                        "parallelism": parallelism,
+                        "destination": destination,
+                    }
+                )
+
+        def _factory(_caches, **kwargs):
+            mgr_kwargs.append(kwargs)
+            return _FakeNativeMgr()
+
+        native_module = ModuleType("tpu_sync.api.torch.kv_cache_manager")
+        native_module.KVCacheManager = _factory
+        buffer = SimpleNamespace(shape=(8, 4), nbytes=64)
+        pool = SimpleNamespace(
+            layer_num=1,
+            start_layer=0,
+            page_size=64,
+            page_buffers=lambda: [buffer],
+        )
+        env = {
+            "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM": raiden_par,
+            "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM": "0",
+        }
+        if offload_par is not None:
+            env["SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM"] = offload_par
+
+        with (
+            patch.dict(sys.modules, {native_module.__name__: native_module}),
+            patch.dict("os.environ", env, clear=False),
+        ):
+            if offload_par is None:
+                import os
+
+                os.environ.pop("SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM", None)
+            xfer = RaidenKVTransfer(pool, num_host_pages=8)
+            xfer.start_read("r1", 1, "10.0.0.2:9000", [1, 2], [3, 4])
+
+        assert len(mgr_kwargs) == 1
+        assert mgr_kwargs[0]["parallelism"] == expected_mgr_par
+        assert len(read_calls) == 1
+        assert read_calls[0]["parallelism"] == expected_read_par
+        assert read_calls[0]["destination"] == "host"
 
 
 if __name__ == "__main__":
