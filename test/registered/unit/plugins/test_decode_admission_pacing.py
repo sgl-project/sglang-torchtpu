@@ -669,40 +669,59 @@ def test_three_tier_classification_and_independent_tier_caps(monkeypatch):
     import sglang_tpu.hooks.decode_admission_pacing as mod
     from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
 
     page_size = 256
 
-    class _FakeHbmNode:
-        def __init__(self, token_ids=(), evicted=False):
-            self.key = RadixKey(list(token_ids))
-            self.evicted = evicted
-            self.children = {}
-
-    class _FakeHostNode:
-        def __init__(self, token_ids=(), has_host=True, pending=None):
-            self.key = RadixKey(list(token_ids))
-            self.evicted = True
-            self.write_through_pending_id = pending
-            self.component_data = {
-                ComponentType.FULL: SimpleNamespace(
-                    host_value=[0] if has_host else None
-                )
-            }
-            self.children = {}
+    def _make_real_node(
+        token_ids=(),
+        *,
+        device_val=None,
+        host_val=None,
+        pending=None,
+        parent=None,
+    ):
+        node = UnifiedTreeNode(tree_components=(ComponentType.FULL, ComponentType.SWA))
+        node.key = RadixKey(list(token_ids))
+        node.parent = parent
+        node.write_through_pending_id = pending
+        node.component_data[ComponentType.FULL].value = device_val
+        node.component_data[ComponentType.FULL].host_value = host_val
+        return node
 
     hbm_tokens = list(range(100_000))
     offload_tokens = list(range(1_000_000, 1_100_000))
+    pending_tokens = list(range(1_500_000, 1_600_000))
     seen_tokens = list(range(2_000_000, 2_100_000))
     cold_tokens_a = list(range(3_000_000, 3_120_000))
     cold_tokens_b = list(range(4_000_000, 4_130_000))
 
-    hbm_root = _FakeHbmNode()
-    hbm_node = _FakeHbmNode(hbm_tokens[:99_840], evicted=False)
+    hbm_root = _make_real_node()
+    hbm_node = _make_real_node(hbm_tokens[:99_840], device_val=[0], parent=hbm_root)
     hbm_root.children[hbm_node.key.child_key_at(0, page_size)] = hbm_node
 
-    offload_root = _FakeHostNode(has_host=False)
-    offload_node = _FakeHostNode(offload_tokens[:99_840], has_host=True)
+    offload_root = _make_real_node()
+    offload_node = _make_real_node(
+        offload_tokens[:99_840], host_val=[0], parent=offload_root
+    )
     offload_root.children[offload_node.key.child_key_at(0, page_size)] = offload_node
+    pending_node = _make_real_node(
+        pending_tokens[:99_840], host_val=[0], pending=7, parent=offload_root
+    )
+    offload_root.children[pending_node.key.child_key_at(0, page_size)] = pending_node
+    assert isinstance(offload_node.component_data, list)
+    assert (
+        mod._probe_host_prefix_len(
+            SimpleNamespace(
+                disable=False,
+                tree_core=SimpleNamespace(
+                    root_node=offload_root, page_size=page_size, is_eagle=False
+                ),
+            ),
+            SimpleNamespace(origin_input_ids=pending_tokens + list(range(500))),
+        )
+        == 0
+    )
 
     tree_cache = SimpleNamespace(
         disable=False,
@@ -897,3 +916,205 @@ def test_emergency_cold_aging_grants_plus_one_only_when_hbm_healthy():
     admitted3, _ = wrapper(_fake_move_preallocated, q, dst)
     assert [dr.req.rid for dr in admitted3] == ["c-aged"]
     assert q._tpu_prealloc_state.cold_rids == {"c-busy", "c-aged"}
+
+
+class _FakeWaitingQueue:
+    def __init__(self, items=()):
+        self._items = list(items)
+
+    def __len__(self):
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def reorder(self, new_order):
+        self._items = list(new_order)
+
+
+def _make_prebuilt_req(rid: str, prompt_len: int, out_len: int = 1, restore=None):
+    return SimpleNamespace(
+        rid=rid,
+        origin_input_ids=[0] * prompt_len,
+        output_ids=[0] * out_len,
+        kv=SimpleNamespace(restore_done_event=restore),
+        finished=lambda: False,
+    )
+
+
+def _fake_get_new_prebuilt_batch(scheduler, running_batch, *, health_check_only=False):
+    cap = max(0, scheduler.max_running_requests - running_batch.batch_size())
+    admitted = list(scheduler.waiting_queue._items[:cap])
+    scheduler.waiting_queue._items = scheduler.waiting_queue._items[cap:]
+    running_batch.reqs.extend(admitted)
+    return admitted
+
+
+@pytest.mark.parametrize(
+    ("running_lens", "waiting_spec", "budget", "expected_admitted", "expected_skips"),
+    [
+        # Normal FIFO under budget: admits consecutive fitting reqs up to max_admit.
+        (
+            [400_000],
+            [("w1", 300_000), ("w2", 200_000), ("w3", 200_000)],
+            1_000_000,
+            ["w1", "w2"],
+            {},
+        ),
+        # Solo oversize prompt never deadlocks when running_batch is empty.
+        ([], [("giant", 1_200_000)], 1_000_000, ["giant"], {}),
+        # Oversize head enters once running_sigma <= 0.25 * budget without draining to bs=0.
+        (
+            [200_000],
+            [("giant", 1_200_000), ("small", 50_000)],
+            1_000_000,
+            ["giant"],
+            {},
+        ),
+        # Oversize head waits while running_sigma > 0.25 * budget, allowing bounded backfill.
+        (
+            [400_000],
+            [("giant", 1_200_000), ("small", 50_000)],
+            1_000_000,
+            ["small"],
+            {"giant": 1},
+        ),
+        # Backfill reorders fitting reqs ahead of head and clamps strictly to k so head is NOT admitted.
+        (
+            [700_000],
+            [("head", 500_000), ("s1", 100_000), ("s2", 150_000)],
+            1_000_000,
+            ["s1", "s2"],
+            {"head": 2},
+        ),
+    ],
+)
+def test_sigma_seq_admission_and_bounded_backfill(
+    running_lens: list[int],
+    waiting_spec: list[tuple[str, int]],
+    budget: int,
+    expected_admitted: list[str],
+    expected_skips: dict[str, int],
+):
+    running_reqs = [
+        _make_prebuilt_req(f"r{i}", n, 0) for i, n in enumerate(running_lens)
+    ]
+    running_batch = SimpleNamespace(
+        reqs=running_reqs,
+        batch_size=lambda: len(running_reqs),
+    )
+    waiting = _FakeWaitingQueue(
+        [_make_prebuilt_req(rid, n, 0) for rid, n in waiting_spec]
+    )
+    scheduler = SimpleNamespace(max_running_requests=16, waiting_queue=waiting)
+
+    wrapper = make_prebuilt_admit_pacer(
+        limit=2,
+        max_running_sigma_seq=budget,
+        max_backfill_skips=8,
+    )
+    admitted = wrapper(_fake_get_new_prebuilt_batch, scheduler, running_batch)
+    assert [r.rid for r in admitted] == expected_admitted
+    assert scheduler.max_running_requests == 16
+    assert getattr(scheduler, "_tpu_sigma_skips", {}) == expected_skips
+
+
+def test_sigma_seq_backfill_stops_after_max_skips_and_admits_health_probe():
+    from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+
+    running_reqs = [_make_prebuilt_req("r0", 800_000, 0)]
+    running_batch = SimpleNamespace(
+        reqs=running_reqs,
+        batch_size=lambda: len(running_reqs),
+    )
+    waiting = _FakeWaitingQueue(
+        [
+            _make_prebuilt_req("head", 400_000, 0),
+            _make_prebuilt_req("s1", 50_000, 0),
+            _make_prebuilt_req("s2", 50_000, 0),
+            _make_prebuilt_req("s3", 50_000, 0),
+        ]
+    )
+    scheduler = SimpleNamespace(max_running_requests=16, waiting_queue=waiting)
+    wrapper = make_prebuilt_admit_pacer(
+        limit=2, max_running_sigma_seq=1_000_000, max_backfill_skips=2
+    )
+    # First pass backfills 2 short reqs, hitting max_backfill_skips=2.
+    admitted1 = wrapper(_fake_get_new_prebuilt_batch, scheduler, running_batch)
+    assert [r.rid for r in admitted1] == ["s1", "s2"]
+    assert scheduler._tpu_sigma_skips == {"head": 2}
+
+    # Second pass refuses further backfill (reserving budget for head) even though s3 fits.
+    admitted2 = wrapper(_fake_get_new_prebuilt_batch, scheduler, running_batch)
+    assert admitted2 == []
+
+    # When only a health-check probe is waiting, it passes unconditionally.
+    probe = _make_prebuilt_req(f"{HEALTH_CHECK_RID_PREFIX}_probe-1", 10, 0)
+    scheduler.waiting_queue = _FakeWaitingQueue([probe])
+    admitted_probe = wrapper(_fake_get_new_prebuilt_batch, scheduler, running_batch)
+    assert [r.rid for r in admitted_probe] == [probe.rid]
+
+
+def test_sigma_seq_prealloc_hysteresis_and_swa_usage_guard():
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue([_make_decode_req("prime", 100_000, session_id="s1")])
+    q.scheduler.max_total_num_tokens = 2_000_000
+    running_reqs = [_make_prebuilt_req("run", 1_000_000, 0)]
+    q.scheduler.running_batch = SimpleNamespace(
+        reqs=running_reqs, is_empty=lambda: len(running_reqs) == 0
+    )
+    # Verify SWA usage via get_kv_token_stats() is also honored by full_usage_cap.
+    usage_state = {"full": 0.50, "swa": 0.50}
+    q.scheduler.pool_stats_observer = SimpleNamespace(
+        get_pool_stats=lambda: SimpleNamespace(
+            full_token_usage=usage_state["full"],
+            get_kv_token_stats=lambda: (
+                0,
+                max(usage_state["full"], usage_state["swa"]),
+            ),
+        )
+    )
+    q.pre_allocated_token_counts = lambda: (100_000, {})
+
+    wrapper = make_prealloc_inflight_cap(
+        16,
+        warm_first=True,
+        max_cold_inflight=2,
+        max_dram_warm_inflight=4,
+        max_prealloc_hbm_ratio=0.50,
+        max_full_usage=0.85,
+        max_running_sigma_seq=1_000_000,
+        cold_token_threshold=16384,
+    )
+    admitted0, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted0] == ["prime"]
+    dst.remove_items(admitted0)
+
+    # Pipeline sigma = 1.0M (running) + 0.45M (transfer) = 1.45M >= 1.4M -> pause Tier-1/2.
+    dst._items.append(_make_decode_req("tx-big", 450_000))
+    q.queue._items.extend(
+        [
+            _make_decode_req("t0", 4_000, session_id="a"),
+            _make_decode_req("t1", 102_000, session_id="s1"),
+            _make_decode_req("t2", 120_000, session_id="s2"),
+        ]
+    )
+    admitted1, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted1] == ["t0"]
+    assert q._tpu_prealloc_state.sigma_prealloc_paused is True
+
+    # Hysteresis: drop pipeline to 1.30M (between 1.25M and 1.40M) -> stays paused.
+    dst._items[:] = [_make_decode_req("tx-mid", 300_000)]
+    admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert admitted2 == []
+
+    # Drop pipeline to 1.20M (<= 1.25M) -> resumes Tier-1/2, unless SWA usage >= 0.85!
+    dst._items[:] = [_make_decode_req("tx-low", 200_000)]
+    usage_state["swa"] = 0.88
+    admitted3, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert admitted3 == []
+
+    usage_state["swa"] = 0.50
+    admitted4, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted4] == ["t1", "t2"]
+    assert q._tpu_prealloc_state.sigma_prealloc_paused is False

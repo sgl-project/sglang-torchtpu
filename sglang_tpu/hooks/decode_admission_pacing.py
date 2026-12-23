@@ -49,6 +49,18 @@ _DEFAULT_COLD_TOKEN_THRESHOLD = 16384
 # Promote a waiting heavy cold request after this many other preallocations
 # complete (when a cold slot is available) so warm traffic never starves it.
 _DEFAULT_MAX_COLD_AGING_SKIPS = 24
+# Default bounded FIFO backfill skips allowed past a non-fitting waiting head
+# under the running sigma-seq admission cap.
+_DEFAULT_SIGMA_BACKFILL_SKIPS = 8
+# Oversize head prompts (L > sigma_budget) enter once running sigma drops to
+# this fraction of sigma_budget instead of draining the batch to bs=0.
+_OVERSIZE_HEAD_SIGMA_FRACTION = 0.25
+# Companion prealloc pipeline sigma hysteresis multipliers (relative to
+# max_running_sigma_seq): pause Tier-1/2 at 1.4x, resume at 1.25x, hard-pause
+# all tiers at 1.6x so parked waiting_queue KV never stalls HBM.
+_SIGMA_PREALLOC_PAUSE_MULTIPLIER = 1.4
+_SIGMA_PREALLOC_RESUME_MULTIPLIER = 1.25
+_SIGMA_PREALLOC_HARD_MULTIPLIER = 1.6
 # Bounded LRU size for seen session IDs per DecodePreallocQueue instance.
 _MAX_SEEN_SESSIONS = 8192
 
@@ -97,6 +109,7 @@ class _PreallocOrderState:
         self.first_seen_dispatch: dict[str, int] = {}
         self.next_arrival = 0
         self.dispatch_count = 0
+        self.sigma_prealloc_paused = False
 
     def mark_session_seen(self, session_id: str, prompt_len: int = 0) -> None:
         if session_id in self.seen_sessions:
@@ -134,17 +147,47 @@ def _actual_uncached_tokens(dr: Any) -> int | None:
     return None
 
 
+def _req_seq_len(item: Any) -> int:
+    """Return deterministic sequence length ``len(origin_input_ids) + len(output_ids)``."""
+    req = getattr(item, "req", item)
+    origin_ids = getattr(req, "origin_input_ids", None)
+    output_ids = getattr(req, "output_ids", None)
+    return (len(origin_ids) if origin_ids is not None else 0) + (
+        len(output_ids) if output_ids is not None else 0
+    )
+
+
+def _is_health_check(req: Any) -> bool:
+    rid = getattr(req, "rid", None)
+    if not isinstance(rid, str):
+        return False
+    from sglang.srt.constants import is_health_check_request
+
+    return is_health_check_request(rid)
+
+
+def _has_pending_host_restore(req: Any) -> bool:
+    kv = getattr(req, "kv", None)
+    return getattr(kv, "restore_done_event", None) is not None
+
+
 def _current_full_token_usage(queue_obj: Any) -> float | None:
-    """Return Decode's active full-attention KV usage (excluding evictable cache)."""
+    """Return Decode's active KV pool usage (max of full and SWA windows,
+    excluding evictable radix cache)."""
     scheduler = getattr(queue_obj, "scheduler", None)
     observer = getattr(scheduler, "pool_stats_observer", None)
     if observer is None or not hasattr(observer, "get_pool_stats"):
         return None
     stats = observer.get_pool_stats()
     usage = getattr(stats, "full_token_usage", None)
-    if isinstance(usage, (int, float)):
-        return float(usage)
-    return None
+    best = float(usage) if isinstance(usage, (int, float)) else None
+    kv_stats_fn = getattr(stats, "get_kv_token_stats", None)
+    if callable(kv_stats_fn):
+        _, kv_usage = kv_stats_fn()
+        if isinstance(kv_usage, (int, float)):
+            kv_f = float(kv_usage)
+            best = kv_f if best is None else max(best, kv_f)
+    return best
 
 
 def _resolve_offload_cache(tree_cache: Any) -> Any:
@@ -221,14 +264,25 @@ def _probe_hbm_prefix_len(tree_cache: Any, req: Any) -> int | None:
 
 
 def _node_has_settled_full_host_copy(node: Any) -> bool:
-    """Return True if ``node`` carries a settled FULL KV host copy."""
+    """Return True if ``node`` carries a settled FULL KV host copy.
+
+    ``UnifiedTreeNode.component_data`` is a ``list[ComponentData]`` indexed by
+    ``ComponentType`` (an ``int`` subclass); dict storage is also handled for
+    lightweight mocks.
+    """
     if getattr(node, "write_through_pending_id", None) is not None:
         return False
     comp_data = getattr(node, "component_data", None)
     if comp_data is not None:
         from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 
-        full_cd = comp_data.get(ComponentType.FULL)
+        full_idx = int(ComponentType.FULL)
+        if isinstance(comp_data, dict):
+            full_cd = comp_data.get(ComponentType.FULL)
+        elif isinstance(comp_data, (list, tuple)) and len(comp_data) > full_idx:
+            full_cd = comp_data[full_idx]
+        else:
+            full_cd = None
         return full_cd is not None and getattr(full_cd, "host_value", None) is not None
     return getattr(node, "host_value", None) is not None
 
@@ -278,9 +332,30 @@ def _is_aborted(req: Any) -> bool:
     return isinstance(reason, FINISH_ABORT)
 
 
-def make_prebuilt_admit_pacer(limit: int) -> Callable[..., Any]:
-    """Build an AROUND hook limiting prebuilt admissions per scheduler step."""
+def make_prebuilt_admit_pacer(
+    limit: int,
+    *,
+    max_running_sigma_seq: int = 0,
+    max_backfill_skips: int = _DEFAULT_SIGMA_BACKFILL_SKIPS,
+) -> Callable[..., Any]:
+    """Build an AROUND hook limiting prebuilt admissions per scheduler step
+    and/or summed running sequence length (``sigma_seq``).
+
+    Args:
+        limit: Max new user requests admitted per scheduler step (``<= 0``
+            disables the per-step count cap).
+        max_running_sigma_seq: Max summed sequence length (tokens) across the
+            running decode batch when admitting new prebuilt requests (``<= 0``
+            disables the sigma-seq gate). All TP ranks read identical request
+            lengths and deterministic dispatch counters (zero wall-clock /
+            rank-local checks).
+        max_backfill_skips: Max bounded FIFO backfill admissions allowed to
+            bypass a non-fitting head before reserving freed budget for it.
+    """
     max_admit = int(limit)
+    sigma_budget = max(0, int(max_running_sigma_seq))
+    backfill_skips = max(0, int(max_backfill_skips))
+    oversize_head_sigma = int(_OVERSIZE_HEAD_SIGMA_FRACTION * sigma_budget)
 
     def _pace_prebuilt_admit(
         original_fn: Callable[..., Any],
@@ -290,7 +365,7 @@ def make_prebuilt_admit_pacer(limit: int) -> Callable[..., Any]:
         health_check_only: bool = False,
         **kwargs: Any,
     ) -> Any:
-        if health_check_only or max_admit <= 0:
+        if health_check_only or (max_admit <= 0 and sigma_budget <= 0):
             return original_fn(
                 self,
                 running_batch,
@@ -313,7 +388,126 @@ def make_prebuilt_admit_pacer(limit: int) -> Callable[..., Any]:
 
         orig_max = self.max_running_requests
         curr_bs = running_batch.batch_size() - finished_probes
-        self.max_running_requests = min(orig_max, curr_bs + max_admit)
+        if sigma_budget <= 0:
+            self.max_running_requests = min(orig_max, curr_bs + max_admit)
+            try:
+                return original_fn(
+                    self,
+                    running_batch,
+                    *args,
+                    health_check_only=health_check_only,
+                    **kwargs,
+                )
+            finally:
+                self.max_running_requests = orig_max
+
+        waiting_q = getattr(self, "waiting_queue", None)
+        if waiting_q is None or len(waiting_q) == 0:
+            return original_fn(
+                self,
+                running_batch,
+                *args,
+                health_check_only=health_check_only,
+                **kwargs,
+            )
+
+        items = list(waiting_q)
+        probes = [r for r in items if _is_health_check(r)]
+        users = [r for r in items if not _is_health_check(r)]
+        # Admit health-check probes unconditionally when no user traffic waits.
+        if not users:
+            return original_fn(
+                self,
+                running_batch,
+                *args,
+                health_check_only=health_check_only,
+                **kwargs,
+            )
+
+        sigma_skips: dict[str, int] = getattr(self, "_tpu_sigma_skips", None)
+        if sigma_skips is None:
+            sigma_skips = {}
+            self._tpu_sigma_skips = sigma_skips
+        live_user_rids = {
+            rid for r in users if (rid := getattr(r, "rid", None)) is not None
+        }
+        for stale_rid in set(sigma_skips) - live_user_rids:
+            sigma_skips.pop(stale_rid, None)
+
+        slot_cap = max(0, orig_max - curr_bs)
+        if max_admit > 0:
+            slot_cap = min(slot_cap, max_admit)
+
+        running_sigma = sum(
+            _req_seq_len(r) for r in running_batch.reqs if not _is_health_check(r)
+        )
+        # Presence check on restore_done_event only (never .is_set(), which is
+        # rank-local and would break TP8 lockstep).
+        ready_users = [r for r in users if not _has_pending_host_restore(r)]
+
+        chosen: list[Any] = []
+        if slot_cap > 0 and ready_users:
+            head = ready_users[0]
+            head_len = _req_seq_len(head)
+            head_rid = getattr(head, "rid", None)
+            head_fits = (
+                curr_bs == 0
+                or running_sigma + head_len <= sigma_budget
+                or (head_len > sigma_budget and running_sigma <= oversize_head_sigma)
+            )
+            if head_fits:
+                curr_sigma = running_sigma
+                for req in ready_users:
+                    if len(chosen) >= slot_cap:
+                        break
+                    req_len = _req_seq_len(req)
+                    fits = (
+                        (curr_bs + len(chosen) == 0)
+                        or (curr_sigma + req_len <= sigma_budget)
+                        or (
+                            len(chosen) == 0
+                            and req_len > sigma_budget
+                            and curr_sigma <= oversize_head_sigma
+                        )
+                    )
+                    if not fits:
+                        break
+                    chosen.append(req)
+                    curr_sigma += req_len
+                if head_rid is not None:
+                    sigma_skips.pop(head_rid, None)
+            elif backfill_skips > 0:
+                skips_used = (
+                    sigma_skips.get(head_rid, 0)
+                    if head_rid is not None
+                    else backfill_skips
+                )
+                backfill_cap = min(slot_cap, max(0, backfill_skips - skips_used))
+                if backfill_cap > 0:
+                    curr_sigma = running_sigma
+                    for req in ready_users[1:]:
+                        if len(chosen) >= backfill_cap:
+                            break
+                        req_len = _req_seq_len(req)
+                        if curr_sigma + req_len <= sigma_budget:
+                            chosen.append(req)
+                            curr_sigma += req_len
+                    if chosen and hasattr(waiting_q, "reorder"):
+                        chosen_ids = {id(r) for r in chosen}
+                        reordered = (
+                            probes
+                            + chosen
+                            + [r for r in users if id(r) not in chosen_ids]
+                        )
+                        waiting_q.reorder(reordered)
+                        if head_rid is not None:
+                            sigma_skips[head_rid] = skips_used + len(chosen)
+                    else:
+                        chosen = []
+
+        # Clamp explicitly to curr_bs + len(chosen) so a reordered backfill pass
+        # never also admits the waiting head and violates sigma_budget.
+        self.max_running_requests = min(orig_max, curr_bs + len(chosen))
         try:
             return original_fn(
                 self,
@@ -338,6 +532,7 @@ def make_prealloc_inflight_cap(
     max_prealloc_per_step: int = 0,
     max_prealloc_hbm_ratio: float = 0.0,
     max_full_usage: float = 0.0,
+    max_running_sigma_seq: int = 0,
     cold_token_threshold: int = _DEFAULT_COLD_TOKEN_THRESHOLD,
     max_cold_aging_skips: int = _DEFAULT_MAX_COLD_AGING_SKIPS,
 ) -> Callable[..., Any]:
@@ -385,6 +580,7 @@ def make_prealloc_inflight_cap(
     per_step_cap = max(0, int(max_prealloc_per_step))
     hbm_ratio_cap = max(0.0, float(max_prealloc_hbm_ratio))
     full_usage_cap = max(0.0, float(max_full_usage))
+    sigma_budget = max(0, int(max_running_sigma_seq))
     use_three_tier = max_dram_warm > 0
     use_ordering = bool(warm_first) or max_cold > 0 or use_three_tier
     cold_threshold = max(0, int(cold_token_threshold))
@@ -402,6 +598,7 @@ def make_prealloc_inflight_cap(
             and per_step_cap <= 0
             and hbm_ratio_cap <= 0.0
             and full_usage_cap <= 0.0
+            and sigma_budget <= 0
             and not use_ordering
         ):
             return original_fn(self, dst, *args, **kwargs)
@@ -465,6 +662,59 @@ def make_prealloc_inflight_cap(
                     hbm_cold_capped = True
                     hbm_dram_warm_capped = True
 
+        state: _PreallocOrderState | None = getattr(self, "_tpu_prealloc_state", None)
+        if state is None:
+            state = _PreallocOrderState()
+            self._tpu_prealloc_state = state
+
+        # Companion sigma-seq prealloc gate with hysteresis (pause Tier-1/2 at
+        # 1.4x budget, resume at 1.25x, hard pause all tiers at 1.6x). Never
+        # blocks when both transfer_queue and waiting_queue are empty so a solo
+        # prompt cannot deadlock; deterministic cold aging still overrides 1.4x
+        # when HBM/usage gates are healthy.
+        sigma_paused_heavy = False
+        if sigma_budget > 0:
+            waiting_q_check = getattr(self.scheduler, "waiting_queue", ())
+            if len(dst) + len(waiting_q_check) == 0:
+                state.sigma_prealloc_paused = False
+            else:
+                running_b = getattr(self.scheduler, "running_batch", None)
+                running_reqs = (
+                    ()
+                    if running_b is None
+                    or getattr(running_b, "is_empty", lambda: False)()
+                    else getattr(running_b, "reqs", ())
+                )
+                pipeline_sigma = (
+                    sum(
+                        _req_seq_len(r) for r in running_reqs if not _is_health_check(r)
+                    )
+                    + sum(
+                        _req_seq_len(r)
+                        for r in waiting_q_check
+                        if not _is_health_check(r)
+                    )
+                    + sum(_req_seq_len(dr) for dr in dst)
+                )
+                if pipeline_sigma >= int(
+                    _SIGMA_PREALLOC_HARD_MULTIPLIER * sigma_budget
+                ):
+                    state.sigma_prealloc_paused = True
+                    total_budget = 0
+                elif pipeline_sigma >= int(
+                    _SIGMA_PREALLOC_PAUSE_MULTIPLIER * sigma_budget
+                ):
+                    state.sigma_prealloc_paused = True
+                elif pipeline_sigma <= int(
+                    _SIGMA_PREALLOC_RESUME_MULTIPLIER * sigma_budget
+                ):
+                    state.sigma_prealloc_paused = False
+                if state.sigma_prealloc_paused and total_budget != 0:
+                    if not use_ordering:
+                        total_budget = 0
+                    else:
+                        sigma_paused_heavy = True
+
         orig_allocator = self.req_to_metadata_buffer_idx_allocator
         proxy_allocator = _BudgetedMetadataAllocator(orig_allocator, total_budget)
         self.req_to_metadata_buffer_idx_allocator = proxy_allocator
@@ -474,11 +724,6 @@ def make_prealloc_inflight_cap(
                 return original_fn(self, dst, *args, **kwargs)
             finally:
                 self.req_to_metadata_buffer_idx_allocator = orig_allocator
-
-        state: _PreallocOrderState | None = getattr(self, "_tpu_prealloc_state", None)
-        if state is None:
-            state = _PreallocOrderState()
-            self._tpu_prealloc_state = state
 
         # Prune tracked rids that have left both transfer_queue (dst) and
         # waiting_queue so completed transfers queued behind running_batch
@@ -516,7 +761,7 @@ def make_prealloc_inflight_cap(
             )
 
             cold_budget: int | None
-            if hbm_cold_capped:
+            if hbm_cold_capped or sigma_paused_heavy:
                 cold_budget = 0
             elif max_cold > 0:
                 cold_budget = max(0, max_cold - len(state.cold_rids))
@@ -526,7 +771,7 @@ def make_prealloc_inflight_cap(
             dram_warm_budget: int | None
             if not use_three_tier:
                 dram_warm_budget = None
-            elif hbm_dram_warm_capped:
+            elif hbm_dram_warm_capped or sigma_paused_heavy:
                 dram_warm_budget = 0
             else:
                 dram_warm_budget = max(0, max_dram_warm - len(state.dram_warm_rids))
@@ -624,11 +869,15 @@ def make_prealloc_inflight_cap(
                         elif (
                             age >= aging_skips * 2
                             and not hbm_cold_capped
-                            and max_cold > 0
-                            and len(state.cold_rids) <= max_cold
+                            and (
+                                (max_cold > 0 and len(state.cold_rids) <= max_cold)
+                                or (max_cold <= 0 and sigma_paused_heavy)
+                            )
                         ):
                             # Deterministic starvation guard: allow +1 overflow
-                            # cold slot past 2x aging_skips when HBM is healthy.
+                            # cold slot past 2x aging_skips when HBM/usage gates
+                            # are healthy (including overriding the 1.4x sigma
+                            # prealloc hysteresis pause).
                             emergency_cold_candidates.append(
                                 (-age, prompt_len, arr_seq, rid)
                             )
@@ -787,6 +1036,8 @@ def make_prealloc_inflight_cap(
 def hook_specs(
     *,
     max_admit_per_step: int | None = None,
+    max_running_sigma_seq: int | None = None,
+    sigma_seq_backfill_skips: int | None = None,
     max_inflight_prealloc: int | None = None,
     prealloc_warm_first: bool | None = None,
     max_cold_inflight_prealloc: int | None = None,
@@ -800,6 +1051,16 @@ def hook_specs(
         envs.SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP.get()
         if max_admit_per_step is None
         else int(max_admit_per_step)
+    )
+    sigma_seq_limit = (
+        envs.SGLANG_TPU_DECODE_MAX_RUNNING_SIGMA_SEQ.get()
+        if max_running_sigma_seq is None
+        else int(max_running_sigma_seq)
+    )
+    backfill_skips = (
+        envs.SGLANG_TPU_DECODE_SIGMA_SEQ_BACKFILL_SKIPS.get()
+        if sigma_seq_backfill_skips is None
+        else int(sigma_seq_backfill_skips)
     )
     prealloc_limit = (
         envs.SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC.get()
@@ -837,11 +1098,15 @@ def hook_specs(
         else float(prealloc_max_full_usage)
     )
     specs: list[tuple[str, Any, HookType]] = []
-    if admit_limit > 0:
+    if admit_limit > 0 or sigma_seq_limit > 0:
         specs.append(
             (
                 "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch",
-                make_prebuilt_admit_pacer(admit_limit),
+                make_prebuilt_admit_pacer(
+                    admit_limit,
+                    max_running_sigma_seq=sigma_seq_limit,
+                    max_backfill_skips=backfill_skips,
+                ),
                 HookType.AROUND,
             )
         )
@@ -853,6 +1118,7 @@ def hook_specs(
         or per_step_prealloc > 0
         or hbm_ratio > 0.0
         or full_usage_limit > 0.0
+        or sigma_seq_limit > 0
     ):
         specs.append(
             (
@@ -865,6 +1131,7 @@ def hook_specs(
                     max_prealloc_per_step=per_step_prealloc,
                     max_prealloc_hbm_ratio=hbm_ratio,
                     max_full_usage=full_usage_limit,
+                    max_running_sigma_seq=sigma_seq_limit,
                 ),
                 HookType.AROUND,
             )

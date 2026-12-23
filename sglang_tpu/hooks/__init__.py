@@ -674,6 +674,7 @@ def register() -> None:
         hooks.extend(decode_stall_profiler_hooks())
     if (
         envs.SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP.get() > 0
+        or envs.SGLANG_TPU_DECODE_MAX_RUNNING_SIGMA_SEQ.get() > 0
         or envs.SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC.get() > 0
         or envs.SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST.get()
         or envs.SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC.get() > 0

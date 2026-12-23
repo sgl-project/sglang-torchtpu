@@ -1060,12 +1060,26 @@ class TpuEnvs:
     # cannot deadlock. 0.0 (default) disables the HBM ratio cap.
     SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO = EnvFloat(0.0)
 
-    # Pause Tier-1/Tier-2 heavy preallocations while Decode's active
-    # full_token_usage (excluding evictable radix cache) is at or above this
-    # fraction (e.g. 0.85), preventing HBM eviction storms while still letting
-    # Tier-0 HBM-warm / short turns proceed. Never blocks when transfer_queue
-    # is empty. 0.0 (default) disables.
+    # Pause Tier-1/Tier-2 heavy preallocations while Decode's active KV usage
+    # (max of full_token_usage and SWA window usage, excluding evictable radix
+    # cache) is at or above this fraction (e.g. 0.85), preventing HBM eviction
+    # storms while still letting Tier-0 HBM-warm / short turns proceed. Never
+    # blocks when transfer_queue is empty. 0.0 (default) disables.
     SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE = EnvFloat(0.0)
+
+    # Cap summed sequence length (tokens: sum(len(origin_input_ids) + len(output_ids)))
+    # across Decode's running batch when admitting new prebuilt requests, keeping
+    # step time flat across short and long contexts so p50-vs-p90 interactivity gap
+    # stays tight even at higher max_running_requests (e.g. 16). Also enables a
+    # companion prealloc pipeline hysteresis gate (pause Tier-1/2 at 1.4x budget,
+    # resume at 1.25x, hard pause all tiers at 1.6x). 0 (default) disables.
+    SGLANG_TPU_DECODE_MAX_RUNNING_SIGMA_SEQ = EnvInt(0)
+
+    # Maximum bounded FIFO backfill admissions allowed to bypass a non-fitting
+    # waiting_queue head under SGLANG_TPU_DECODE_MAX_RUNNING_SIGMA_SEQ before
+    # reserving freed budget for the head so long sessions never starve.
+    # 0 enforces strict FIFO without backfill.
+    SGLANG_TPU_DECODE_SIGMA_SEQ_BACKFILL_SKIPS = EnvInt(8)
 
     # Decode scheduler iterations between Gloo settle polls in
     # DecodeDramPrefixOfferer.settle_offers() while closed offers remain pending.
