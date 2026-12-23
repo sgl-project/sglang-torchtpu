@@ -2217,7 +2217,11 @@ def _tp_delta_multichunk_fail_worker(
 ) -> None:
     import torch.distributed as dist
 
-    info: dict[str, Any] = {"error": None, "failed_cleanly": False, "committed_version": -1}
+    info: dict[str, Any] = {
+        "error": None,
+        "failed_cleanly": False,
+        "committed_version": -1,
+    }
     receiver = None
     try:
         dist.init_process_group(
