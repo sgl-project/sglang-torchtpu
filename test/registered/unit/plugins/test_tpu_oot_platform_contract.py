@@ -372,14 +372,40 @@ class TestTpuOOTPlatformContract(CustomTestCase):
 
     # -- activation and packaging -----------------------------------------
 
-    def test_activate_declines_unless_selected_by_name(self):
-        from sglang_tpu import activate
+    def test_activate_answers_auto_discovery_and_tpu_oot(self):
+        import logging
 
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("SGLANG_PLATFORM", None)
+        from sglang_tpu import PLATFORM_CLASS_PATH, activate
+
+        for selected in (None, "", "tpu_oot"):
+            with (
+                self.subTest(platform=selected, installed=True),
+                _platform_env(selected),
+                _torch_tpu_installed(True),
+            ):
+                self.assertEqual(activate(), PLATFORM_CLASS_PATH)
+
+        with _platform_env("tpu"), _torch_tpu_installed(True):
             self.assertIsNone(activate())
-        with patch.dict(os.environ, {"SGLANG_PLATFORM": "tpu"}):
+
+        # Unset or empty SGLANG_PLATFORM on a non-TPU host must stay silent;
+        # explicit SGLANG_PLATFORM=tpu_oot warns when torch_tpu is absent.
+        for selected in (None, ""):
+            with (
+                self.subTest(platform=selected, installed=False),
+                _platform_env(selected),
+                _torch_tpu_installed(False),
+                self.assertNoLogs("sglang_tpu", level=logging.WARNING),
+            ):
+                self.assertIsNone(activate())
+
+        with (
+            _platform_env("tpu_oot"),
+            _torch_tpu_installed(False),
+            self.assertLogs("sglang_tpu", level=logging.WARNING) as logs,
+        ):
             self.assertIsNone(activate())
+        self.assertTrue(any("tpu_oot" in msg for msg in logs.output))
 
     def test_advertised_class_path_resolves_to_this_class(self):
         import pkgutil
@@ -403,8 +429,8 @@ class TestTpuOOTPlatformContract(CustomTestCase):
             "sglang_tpu:activate_intree",
         )
 
-    def test_in_tree_entry_point_serves_mode_a_whenever_torch_tpu_is_installed(self):
-        """Mode A answers auto-discovery and an explicit SGLANG_PLATFORM=tpu alike."""
+    def test_in_tree_entry_point_serves_mode_a_only_when_selected(self):
+        """Mode A answers only an explicit SGLANG_PLATFORM=tpu; mode B owns auto-discovery."""
         import pkgutil
 
         from sglang_tpu import INTREE_PLATFORM_CLASS_PATH, activate_intree
@@ -412,11 +438,14 @@ class TestTpuOOTPlatformContract(CustomTestCase):
         cls = pkgutil.resolve_name(INTREE_PLATFORM_CLASS_PATH)
         self.assertIs(cls, self.TpuSRTPlatform)
         self.assertEqual(cls._enum, self.PlatformEnum.TPU)
-        for selected in (None, "tpu", "tpu_oot"):
+        with _platform_env("tpu"):
+            with _torch_tpu_installed(True):
+                self.assertEqual(activate_intree(), INTREE_PLATFORM_CLASS_PATH)
+            with _torch_tpu_installed(False):
+                self.assertIsNone(activate_intree())
+        for selected in (None, "", "tpu_oot"):
             with self.subTest(platform=selected), _platform_env(selected):
                 with _torch_tpu_installed(True):
-                    self.assertEqual(activate_intree(), INTREE_PLATFORM_CLASS_PATH)
-                with _torch_tpu_installed(False):
                     self.assertIsNone(activate_intree())
 
     def test_core_metadata_names_no_tpu_entry_point(self):
@@ -722,7 +751,7 @@ class TestTpuPluginHooksLoad(CustomTestCase):
         from sglang_tpu.tpu_platform import TpuSRTPlatform
 
         expected = {
-            None: TpuSRTPlatform,
+            None: TpuOOTPlatform,
             "tpu": TpuSRTPlatform,
             "tpu_oot": TpuOOTPlatform,
         }

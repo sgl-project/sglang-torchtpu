@@ -24,12 +24,12 @@ after pulling a change to them, re-run both commands above.
 
 | Mode | Select with | Platform class | `is_out_of_tree()` | Status |
 |---|---|---|---|---|
-| A (default) | `SGLANG_PLATFORM=tpu` or unset | `sglang_tpu.tpu_platform.TpuSRTPlatform` (`PlatformEnum.TPU`) | False | the shipped path |
-| B | `SGLANG_PLATFORM=tpu_oot` | `sglang_tpu.platform.TpuOOTPlatform` (`PlatformEnum.OOT`, `is_tpu()` True) | True | default across all TPU CI lanes, Docker, Bazel, and test harnesses |
+| B (default) | `SGLANG_PLATFORM=tpu_oot` or unset | `sglang_tpu.platform.TpuOOTPlatform` (`PlatformEnum.OOT`, `is_tpu()` True) | True | default path and what all TPU CI lanes run |
+| A (fallback) | `SGLANG_PLATFORM=tpu` | `sglang_tpu.tpu_platform.TpuSRTPlatform` (`PlatformEnum.TPU`) | False | opt-in legacy fallback while mode B bakes |
 
 Both identities are entry points of this distribution (`pyproject.toml`):
-`tpu = sglang_tpu:activate_intree` and `tpu_oot = sglang_tpu:activate`.
-`tpu_oot` only activates when named: with `SGLANG_PLATFORM` unset the loader
+`tpu_oot = sglang_tpu:activate` and `tpu = sglang_tpu:activate_intree`.
+`tpu` only activates when named: with `SGLANG_PLATFORM` unset the loader
 calls every installed `activate()` and errors when two answer.
 
 ## Mode-B divergences (gates that take a different arm under OOT)
