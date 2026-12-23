@@ -66,6 +66,66 @@ def _spawn_background(coro) -> asyncio.Task:
     return task
 
 
+async def _aclose_iterator(iterator, *, timeout: float = 5.0) -> None:
+    """Close an async iterator safely, shielding cleanup from outer cancellation."""
+    aclose = getattr(iterator, "aclose", None)
+    if aclose is None:
+        return
+    task = asyncio.ensure_future(aclose())
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+    except BaseException:
+        if task.done():
+            if not task.cancelled():
+                task.exception()
+        else:
+            task.add_done_callback(
+                lambda done: None if done.cancelled() else done.exception()
+            )
+
+
+class _ManagedAsyncStream:
+    """Async iterator wrapper that guarantees ``on_close`` runs on ``aclose()``
+    even if the underlying async generator was never started.
+
+    In Python, calling ``aclose()`` on an unstarted async generator closes it
+    without executing its ``try ... finally`` block. Wrapping streaming
+    generators here ensures upstream aiohttp responses and sessions are still
+    closed on pre-first-send client disconnects.
+    """
+
+    def __init__(self, agen, on_close):
+        self._agen = agen
+        self._on_close = on_close
+        self._closed = False
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self._agen.__anext__()
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await self._agen.aclose()
+        finally:
+            await self._on_close()
+
+
+class _CloseOnExitStreamingResponse(StreamingResponse):
+    """StreamingResponse that always closes its ``body_iterator`` when ASGI
+    serving exits (including pre-first-send and mid-body disconnects)."""
+
+    async def __call__(self, scope, receive, send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await _aclose_iterator(self.body_iterator)
+
+
 async def _read_to_eof(response) -> None:
     async for _ in response.content.iter_chunked(AIOHTTP_STREAM_READ_CHUNK_SIZE):
         pass
@@ -700,11 +760,17 @@ class MiniLoadBalancer:
 
         session = aiohttp.ClientSession(timeout=self._client_timeout())
         responses = []
+        drain_started = False
 
         async def close_upstreams():
             for response in responses:
                 response.close()
-            await session.close()
+            if not session.closed:
+                await session.close()
+
+        async def close_if_not_draining():
+            if not drain_started:
+                await close_upstreams()
 
         async def drain_prefill_then_close():
             # The decode has answered in full, but the prefill may not have
@@ -727,6 +793,7 @@ class MiniLoadBalancer:
                 await close_upstreams()
 
         async def stream_results():
+            nonlocal drain_started
             completed = False
             upstream = prefill_server
             try:
@@ -781,12 +848,14 @@ class MiniLoadBalancer:
             finally:
                 if completed and responses:
                     _spawn_background(drain_prefill_then_close())
+                    drain_started = True
                 else:
                     await close_upstreams()
 
         # The session and both upstream responses stay open only for an
-        # accepted request, whose stream_results() closes them when the
-        # stream ends; every other exit closes them here.
+        # accepted request, whose _ManagedAsyncStream closes them when the
+        # stream ends or is closed before first yield; every other exit closes
+        # them here.
         streaming = False
         post_kwargs = {"headers": headers} if headers else {}
         try:
@@ -819,8 +888,8 @@ class MiniLoadBalancer:
                         media_type=response.content_type,
                     )
             streaming = True
-            return StreamingResponse(
-                stream_results(),
+            return _CloseOnExitStreamingResponse(
+                _ManagedAsyncStream(stream_results(), close_if_not_draining),
                 media_type="text/event-stream",
             )
         finally:
@@ -1093,17 +1162,20 @@ async def handle_generate_request(
 
 
 class _LeaseTrackedStreamingResponse(StreamingResponse):
-    """StreamingResponse that releases its decode inflight lease exactly once
-    whether consumed via ASGI ``__call__`` or directly via ``body_iterator``,
-    including pre-first-send disconnects, send failures, and cancellation
-    during upstream iterator closure."""
+    """StreamingResponse that closes its upstream iterator and releases its
+    decode inflight lease exactly once whether consumed via ASGI ``__call__``
+    or directly via ``body_iterator``, including pre-first-send disconnects,
+    send failures, and cancellation during upstream iterator closure."""
 
     def __init__(self, inner: StreamingResponse, on_close):
         self._orig_iterator = inner.body_iterator
         self._on_close = on_close
         self._released = False
+        self._upstream_closed = False
         super().__init__(
-            content=self._tracked_iterator(),
+            content=_ManagedAsyncStream(
+                self._tracked_iterator(), self._close_upstream_and_release
+            ),
             status_code=inner.status_code,
             media_type=inner.media_type,
             background=inner.background,
@@ -1117,10 +1189,9 @@ class _LeaseTrackedStreamingResponse(StreamingResponse):
 
     async def _close_upstream_and_release(self) -> None:
         try:
-            aclose = getattr(self._orig_iterator, "aclose", None)
-            if aclose is not None:
-                with contextlib.suppress(BaseException):
-                    await asyncio.wait_for(asyncio.shield(aclose()), timeout=5.0)
+            if not self._upstream_closed:
+                self._upstream_closed = True
+                await _aclose_iterator(self._orig_iterator)
         finally:
             self._release_once()
 
@@ -1135,7 +1206,10 @@ class _LeaseTrackedStreamingResponse(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self._close_upstream_and_release()
+            try:
+                await _aclose_iterator(self.body_iterator)
+            finally:
+                self._release_once()
 
 
 async def _forward_to_backend(

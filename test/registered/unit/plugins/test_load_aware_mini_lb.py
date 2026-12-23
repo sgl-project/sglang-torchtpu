@@ -611,3 +611,180 @@ def test_lease_tracked_streaming_response_always_releases_once(scenario):
     assert released == ["released"], (
         f"Expected exactly one lease release for scenario={scenario}, got {released}"
     )
+
+
+@pytest.mark.parametrize("policy", ["session_affinity", "random"])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "pre_first_send_error",
+        "pre_first_send_http_disconnect",
+        "unstarted_body_iterator_aclose",
+        "mid_body_disconnect",
+        "return_logprob_pre_first_send_error",
+        "normal_completion",
+    ],
+)
+def test_streaming_asgi_disconnect_closes_upstream_sessions_responses_and_leases(
+    monkeypatch, policy, scenario
+):
+    """Pre-first-send disconnects and unstarted iterator closure must close
+    both upstream aiohttp responses and the ClientSession (never leaking open
+    upstream handles or decode inflight leases), while normal completion still
+    lets prefill finish draining."""
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_SESSION_AFFINITY", "1")
+    monkeypatch.setenv("SGLANG_MINI_LB_DECODE_LOAD_METRIC", METRIC_KV_WEIGHTED)
+    monkeypatch.setenv("SGLANG_MINI_LB_DISABLE_GUARDRAILS", "1")
+
+    async def run():
+        sessions: list[aiohttp.ClientSession] = []
+        upstream_responses: list[aiohttp.ClientResponse] = []
+        prefill_outcome: list[str] = []
+        release_servers = asyncio.Event()
+
+        real_session_cls = aiohttp.ClientSession
+
+        def _make_tracking_session(*args, **kwargs):
+            session = real_session_cls(*args, **kwargs)
+            sessions.append(session)
+            orig_post = session.post
+
+            async def _tracked_post(*post_args, **post_kwargs):
+                resp = await orig_post(*post_args, **post_kwargs)
+                upstream_responses.append(resp)
+                return resp
+
+            session.post = _tracked_post
+            return session
+
+        async def prefill_handler(request):
+            resp = web.StreamResponse(
+                status=200, headers={"Content-Type": "text/event-stream"}
+            )
+            await resp.prepare(request)
+            await resp.write(
+                b'data: {"meta_info": {"input_token_logprobs": [[0.0, 1, null]]}}\n\n'
+            )
+            if scenario == "normal_completion":
+                await asyncio.sleep(0.05)
+                await resp.write(b"data: [DONE]\n\n")
+                await resp.write_eof()
+                prefill_outcome.append("finished")
+            else:
+                await release_servers.wait()
+            return resp
+
+        async def decode_handler(request):
+            resp = web.StreamResponse(
+                status=200, headers={"Content-Type": "text/event-stream"}
+            )
+            await resp.prepare(request)
+            await resp.write(
+                b'data: {"text": "chunk-1", "meta_info": {"input_token_logprobs": []}}\n\n'
+            )
+            if scenario == "normal_completion":
+                await resp.write(b"data: [DONE]\n\n")
+                await resp.write_eof()
+            else:
+                await release_servers.wait()
+            return resp
+
+        p_app = web.Application()
+        p_app.router.add_post("/generate", prefill_handler)
+        d_app = web.Application()
+        d_app.router.add_post("/generate", decode_handler)
+
+        monkeypatch.setattr(aiohttp, "ClientSession", _make_tracking_session)
+        try:
+            async with TestServer(p_app) as p_srv, TestServer(d_app) as d_srv:
+                p_url = str(p_srv.make_url("")).rstrip("/")
+                d_url = str(d_srv.make_url("")).rstrip("/")
+                balancer = _make_lb([p_url], [d_url], policy=policy)
+                monkeypatch.setattr(mini_lb, "lb", balancer)
+
+                req = {
+                    "input_ids": [1] * 4096,
+                    "stream": True,
+                    "return_logprob": scenario == "return_logprob_pre_first_send_error",
+                }
+                resp = await mini_lb._forward_to_backend(req, "generate", "sess-1")
+                assert resp.status_code == 200
+                if policy == "session_affinity":
+                    assert balancer.affinity_policy.loads.get_inflight(d_url) == (
+                        1.0,
+                        4096.0,
+                    )
+
+                if scenario == "unstarted_body_iterator_aclose":
+                    await resp.body_iterator.aclose()
+                else:
+                    sent = []
+                    send_started = asyncio.Event()
+
+                    async def _receive():
+                        if scenario == "pre_first_send_http_disconnect":
+                            await send_started.wait()
+                            return {"type": "http.disconnect"}
+                        await asyncio.sleep(10.0)
+                        return {"type": "http.disconnect"}
+
+                    async def _send(msg):
+                        if (
+                            scenario
+                            in (
+                                "pre_first_send_error",
+                                "return_logprob_pre_first_send_error",
+                            )
+                            and msg["type"] == "http.response.start"
+                        ):
+                            raise ConnectionResetError(
+                                "client disconnected before first send"
+                            )
+                        if (
+                            scenario == "pre_first_send_http_disconnect"
+                            and msg["type"] == "http.response.start"
+                        ):
+                            send_started.set()
+                            await asyncio.sleep(10.0)
+                        if (
+                            scenario == "mid_body_disconnect"
+                            and msg["type"] == "http.response.body"
+                            and msg.get("body")
+                        ):
+                            raise ConnectionResetError("client disconnected mid-body")
+                        sent.append(msg)
+
+                    try:
+                        await resp({"type": "http"}, _receive, _send)
+                    except (ConnectionResetError, asyncio.CancelledError):
+                        pass
+
+                if scenario == "normal_completion":
+                    # Wait for background prefill drain to complete.
+                    if mini_lb._background_tasks:
+                        await asyncio.gather(*list(mini_lb._background_tasks))
+                    assert prefill_outcome == ["finished"]
+
+                # Immediately after ASGI/iterator closure (without waiting for
+                # release_servers), every upstream response and session must be
+                # closed and every decode inflight lease must be released.
+                assert len(sessions) == 1
+                assert sessions[0].closed, (
+                    f"Leaked open aiohttp.ClientSession for policy={policy}, "
+                    f"scenario={scenario}"
+                )
+                assert len(upstream_responses) == 2
+                assert all(r.closed for r in upstream_responses), (
+                    f"Leaked open upstream aiohttp.ClientResponse for "
+                    f"policy={policy}, scenario={scenario}"
+                )
+                if policy == "session_affinity":
+                    assert balancer.affinity_policy.loads.get_inflight(d_url) == (
+                        0.0,
+                        0.0,
+                    )
+                release_servers.set()
+        finally:
+            release_servers.set()
+
+    asyncio.run(run())
