@@ -41,6 +41,7 @@ from sglang_tpu.hooks.dsv4 import hook_specs as dsv4_hooks
 from sglang_tpu.hooks.dsv4 import (
     register_tpu_dsv4_resolution_hooks,
 )
+from sglang_tpu.hooks.early_admit import hook_specs as early_admit_hooks
 from sglang_tpu.hooks.early_send_load_back import (
     hook_specs as early_send_load_back_hooks,
 )
@@ -154,6 +155,8 @@ from sglang_tpu.models.inkling2_small.hooks import (
 )
 from sglang_tpu.rl.fp8_reload import hook_specs as fp8_reload_hooks
 from sglang_tpu.rl.gpt_oss_bf16_ep import hook_specs as gpt_oss_bf16_ep_hooks
+from sglang_tpu.rust_tree_core import hook_specs as rust_tree_core_hooks
+from sglang_tpu.rust_tree_core import register_rust_tpu_tree_cores
 
 logger = logging.getLogger(__name__)
 
@@ -605,6 +608,12 @@ if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
 
 # After dsv4_hooks: the V4.1 pool hooks must be the outer wrapper.
 HOOKS.extend(dsv41_hooks())
+# DSV4.1 Rust TreeCore on the host (pass-through unless
+# SGLANG_TPU_DSV41_RUST_TREE_CORE).
+HOOKS.extend(rust_tree_core_hooks())
+# Early admission: prime the next prefill pass's radix walks in the result
+# wait (opt-in SGLANG_TPU_EARLY_ADMIT_PREMATCH, needs the held matches).
+HOOKS.extend(early_admit_hooks())
 
 HOOKS.extend(moe_fused_ep_hooks())
 
@@ -651,6 +660,7 @@ def register() -> None:
     add_attention_backend_choices(["flywheel"])
     register_tpu_dsv4_resolution_hooks()
     register_unified_hicache_strategy()
+    register_rust_tpu_tree_cores()
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 

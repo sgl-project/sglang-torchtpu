@@ -1710,6 +1710,43 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Some((device_node, device_len))
     }
 
+    /// A match's recency side effects on the path ending at `best_match_node_id`:
+    /// component LRUs, then the matched path re-stamped with fresh ticks,
+    /// newest leaf-ward. The match post-processor runs exactly this.
+    fn touch_match_path_(&mut self, best_match_node_id: NodeIdx_) {
+        for i in 0..self.components.len() {
+            // Full uses last_access ticks, not LRU.
+            if self.components[i].component_type() == BASE_COMPONENT_TYPE {
+                continue;
+            }
+            let component = Arc::clone(&self.components[i]);
+            component.refresh_lru(self, LRURefreshPhase::MatchEnd, best_match_node_id);
+        }
+
+        let mut path = Vec::new();
+        let mut cur = Some(best_match_node_id);
+        while let Some(id) = cur {
+            path.push(id);
+            cur = self.arena.node(id).try_parent();
+        }
+        let newest_tick = self
+            .arena
+            .get_and_batch_bump_access_counter(path.len() as i64);
+        for (i, id) in path.iter().enumerate() {
+            self.arena.node_mut(*id).last_access_counter = newest_tick - i as i64;
+        }
+    }
+
+    /// Apply the side effects of a match whose result is `best_match_node_id`
+    /// (the walk itself is skipped): what `match_prefix` does to the tree
+    /// after its walk when that walk splits nothing. For a caller that holds
+    /// an earlier, still-valid match result of the same key.
+    pub fn touch_match_path(&mut self, best_match_node_id: NodeId) -> Result<(), NodeAccessError> {
+        let idx = self.arena.resolve(best_match_node_id)?;
+        self.touch_match_path_(idx);
+        Ok(())
+    }
+
     /// Assemble the MatchResult from the walk outputs.
     pub fn match_post_processor_(
         &mut self,
@@ -1723,28 +1760,7 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         last_visited_node_id: Option<NodeId>,
         action: Option<UpdatePendingBackupOnNodeSplit>,
     ) -> MatchResult {
-        for i in 0..self.components.len() {
-            // Full uses last_access ticks, not LRU.
-            if self.components[i].component_type() == BASE_COMPONENT_TYPE {
-                continue;
-            }
-            let component = Arc::clone(&self.components[i]);
-            component.refresh_lru(self, LRURefreshPhase::MatchEnd, best_match_node_id);
-        }
-
-        // Re-stamp the matched path with fresh ticks, newest leaf-ward.
-        let mut path = Vec::new();
-        let mut cur = Some(best_match_node_id);
-        while let Some(id) = cur {
-            path.push(id);
-            cur = self.arena.node(id).try_parent();
-        }
-        let newest_tick = self
-            .arena
-            .get_and_batch_bump_access_counter(path.len() as i64);
-        for (i, id) in path.iter().enumerate() {
-            self.arena.node_mut(*id).last_access_counter = newest_tick - i as i64;
-        }
+        self.touch_match_path_(best_match_node_id);
 
         // last_host_node will be used as the starting node for the subsequent
         // `prefetch_from_storage` flow. We directly use best_match_node here,

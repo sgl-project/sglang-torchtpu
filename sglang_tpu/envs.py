@@ -937,6 +937,45 @@ class TpuEnvs:
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
 
+    # DSV4.1: the upstream Rust radix TreeCore with its native core on the host
+    # (sglang_tpu/rust_tree_core.py) instead of the Python TreeCore.
+    SGLANG_TPU_DSV41_RUST_TREE_CORE = EnvBool(False)
+    # Optional: a prebuilt mem_cache extension file (for the image's Python and torch)
+    # to import as the Rust TreeCore module instead of the one the image built.
+    SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION = EnvStr(None)
+    # Refuse the prebuilt extension unless its sha256 matches (pin the staged file).
+    # Required whenever _EXTENSION is set: an unpinned extension is refused.
+    SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION_SHA256 = EnvStr(None)
+    # The Rust TreeCore must serve (implies the gate): where it cannot (missing or
+    # mismatched extension, an incompatible cache, or a non-rust backend selection),
+    # startup fails instead of falling back to the Python TreeCore.
+    # For benchmark recipes that measure Rust.
+    SGLANG_TPU_DSV41_RUST_TREE_CORE_REQUIRED = EnvBool(False)
+    # Rust TreeCore: a waiting request's SchedulePolicy.calc_priority match is
+    # reused in the next pass while no tree change since can alter it; the native
+    # core applies only the match's side effects (sglang_tpu/calc_priority_held_match.py).
+    # Exact. Needs an extension with touch_match_path (else inactive, logged).
+    SGLANG_TPU_CALC_PRIORITY_HELD_MATCH = EnvBool(False)
+    # Early admission (sglang_tpu/early_admit.py): in the scheduler's
+    # idle result wait after a launch, take the radix walks the next prefill pass
+    # will need (calc_priority's and the admission loop's) through the held
+    # matches above, so the pass reuses them. Needs the held matches; the pass's
+    # decisions are unchanged (exact). Default off.
+    SGLANG_TPU_EARLY_ADMIT_PREMATCH = EnvBool(False)
+    # Prime only when the prefill-decode countdown is below this many rounds
+    # (the next prefill pass is that close); 0 primes every round.
+    SGLANG_TPU_EARLY_ADMIT_SLOTS = EnvInt(3)
+    # Time budget of a priming slot: stop before a walk that would likely end past
+    # this fraction of the recent slot lengths' q25 (0 = stop only when the result is
+    # ready).
+    SGLANG_TPU_EARLY_ADMIT_BUDGET_FRAC = EnvFloat(0.75)
+    # Bitwise host-only extend chunk prep & long-prompt admission fast path
+    # (default off; host-only Python/NumPy, unkeyed in compile_cache and
+    # lowered_graph_cache; zero compiled-graph or Pallas changes):
+    # - O(1) holds_kv prefix skip in alloc_for_extend / write_cache_indices;
+    # - zero-copy NumPy SIMD RadixKey.match_at.
+    SGLANG_TPU_DSV41_EXTEND_HOST_FAST = EnvBool(False)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(
@@ -952,3 +991,9 @@ def dev_int(field: EnvInt, default: int) -> int:
     """A kernel-sweep knob: its value if set, else the tuned default."""
     value = field.get()
     return default if value is None else value
+
+
+def extend_host_fast_enabled() -> bool:
+    """Whether ``SGLANG_TPU_DSV41_EXTEND_HOST_FAST`` (bitwise host-only extend
+    chunk prep & long-prompt admission fast path) is active. Default off."""
+    return bool(envs.SGLANG_TPU_DSV41_EXTEND_HOST_FAST.get())
