@@ -937,6 +937,10 @@ class TpuEnvs:
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
 
+    # DeepSeek-V4.1 request window: run SWA page moves through VMEM
+    # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
+    SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
+
     # Core scheduler, async copy, and PDI flags
     # Synchronous D2H for the draft kv_fence_tail in TPUAsyncCopyWorker: a
     # non_blocking copy that raises is swallowed on the stream and does not fail
