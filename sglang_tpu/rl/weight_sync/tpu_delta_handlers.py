@@ -93,6 +93,13 @@ def init_receiver(
         raise ValueError(
             f"tp_shard_non_expert must be a bool, got {tp_shard_non_expert!r}"
         )
+    if context.tp_size > 1 and not tp_shard_non_expert:
+        logger.warning(
+            "tpu-delta initialized with tp_shard_non_expert=False on tp_size=%d; "
+            "each rank will pin a full host copy of non-expert weights "
+            "(pass tp_shard_non_expert=True to shard across TP)",
+            context.tp_size,
+        )
     transfer_timeout_s = payload.get("transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S)
     if (
         isinstance(transfer_timeout_s, bool)
@@ -153,34 +160,55 @@ def begin_receive(
     *, context: PluginWeightUpdateContext, payload: dict[str, Any]
 ) -> list[tuple[str, Any]]:
     receiver: TpuDeltaReceiver | None = context.state.get(_DELTA_RECEIVER_KEY)
-    if receiver is None:
-        raise RuntimeError(
-            "tpu_delta.begin_receive requires tpu_delta.init_receiver to run first"
-        )
-    relay_next_by_tp = payload.get("relay_next_by_tp")
-    relay_next_addr = None
-    if relay_next_by_tp is not None:
-        if (
-            not isinstance(relay_next_by_tp, list)
-            or len(relay_next_by_tp) != context.tp_size
-        ):
-            raise ValueError(
-                f"relay_next_by_tp must be a list of length tp_size={context.tp_size}, "
-                f"got {relay_next_by_tp!r}"
+    target_version = payload.get("target_version")
+    began = False
+    local_exc: Exception | None = None
+    try:
+        if receiver is None:
+            raise RuntimeError(
+                "tpu_delta.begin_receive requires tpu_delta.init_receiver to run first"
             )
-        # Validate syntax/bounds for every TP entry up front; self-loops on peer ranks
-        # are caught by that rank (controller prevents self-loops and re-inits on failure).
-        for addr in relay_next_by_tp:
-            receiver.validate_relay_next_addr(addr)
-        relay_next_addr = relay_next_by_tp[context.tp_rank]
-    receiver.begin_receive(
-        stream_id=payload["stream_id"],
-        base_version=payload["base_version"],
-        target_version=payload["target_version"],
-        is_full=payload["is_full"],
-        expected_senders=payload["expected_senders"],
-        relay_next_addr=relay_next_addr,
-    )
+        relay_next_by_tp = payload.get("relay_next_by_tp")
+        relay_next_addr = None
+        if relay_next_by_tp is not None:
+            if (
+                not isinstance(relay_next_by_tp, list)
+                or len(relay_next_by_tp) != context.tp_size
+            ):
+                raise ValueError(
+                    f"relay_next_by_tp must be a list of length tp_size={context.tp_size}, "
+                    f"got {relay_next_by_tp!r}"
+                )
+            # Validate syntax/bounds up front; peer self-loops roll back via agree_across_tp.
+            for addr in relay_next_by_tp:
+                receiver.validate_relay_next_addr(addr)
+            relay_next_addr = relay_next_by_tp[context.tp_rank]
+        receiver.begin_receive(
+            stream_id=payload["stream_id"],
+            base_version=payload["base_version"],
+            target_version=payload["target_version"],
+            is_full=payload["is_full"],
+            expected_senders=payload["expected_senders"],
+            relay_next_addr=relay_next_addr,
+        )
+        began = True
+    except Exception as exc:  # noqa: BLE001 — agree across TP so peer ranks roll back
+        local_exc = exc
+    if context.tp_size > 1:
+        try:
+            agree_across_tp(
+                get_parallel().tp_group.cpu_group,
+                tp_size=context.tp_size,
+                tp_rank=context.tp_rank,
+                local_error=local_exc,
+                action="tpu_delta.begin_receive",
+            )
+        except BaseException:
+            if began and receiver is not None and type(target_version) is int:
+                receiver.abort_receive(target_version=target_version)
+            raise
+    elif local_exc is not None:
+        raise local_exc
     return []
 
 

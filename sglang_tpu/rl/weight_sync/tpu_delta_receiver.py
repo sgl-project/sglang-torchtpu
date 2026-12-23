@@ -350,7 +350,7 @@ class TpuDeltaReceiver:
             )
             for name, spec in self._specs.items()
         }
-        # Lock order invariant: always acquire tensor lock before _cond to avoid deadlocks.
+        # Lock order: tensor lock -> _cond -> _relay_sock_lock -> _clients_lock.
         self._tensor_locks: dict[str, threading.Lock] = {
             name: threading.Lock() for name in names
         }
@@ -358,6 +358,7 @@ class TpuDeltaReceiver:
         self._active_sync: _ActiveSync | None = None
         self._clients_lock = threading.Lock()
         self._client_sockets: set[socket.socket] = set()
+        self._aborted_sockets: set[socket.socket] = set()
         self._relay_sock_lock = threading.Lock()
         self._relay_sock: socket.socket | None = None
         self._relay_sock_addr: str | None = None
@@ -481,9 +482,28 @@ class TpuDeltaReceiver:
             self._client_sockets.add(sock)
             return True
 
+    def _is_client_aborted(self, sock: socket.socket) -> bool:
+        with self._clients_lock:
+            return sock in self._aborted_sockets
+
+    def _snapshot_and_mark_clients_aborted(self) -> list[socket.socket]:
+        with self._clients_lock:
+            clients = list(self._client_sockets)
+            self._aborted_sockets.update(clients)
+            return clients
+
+    @staticmethod
+    def _shutdown_sockets(clients: list[socket.socket]) -> None:
+        for sock in clients:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def _unregister_client(self, sock: socket.socket) -> None:
         with self._clients_lock:
             self._client_sockets.discard(sock)
+            self._aborted_sockets.discard(sock)
 
     def validate_relay_next_addr(self, relay_next_addr: Any) -> tuple[str, int]:
         host, port = _parse_host_port(relay_next_addr)
@@ -707,6 +727,10 @@ class TpuDeltaReceiver:
                     f"tpu-delta receiver {self._job_name}/{self._tp_rank} already has an active sync "
                     f"(target_version={self._active_sync.target_version})"
                 )
+            if self._in_h2d:
+                raise RuntimeError(
+                    f"tpu-delta receiver {self._job_name}/{self._tp_rank} is still copying weights (H2D)"
+                )
             if is_full:
                 if base_version != FULL_BASE_VERSION:
                     raise ValueError(
@@ -742,6 +766,21 @@ class TpuDeltaReceiver:
                 coverage=coverage,
                 relay_next_addr=relay_next_addr,
             )
+
+    def abort_receive(self, *, target_version: int) -> None:
+        """Roll back an active receive matching `target_version` after a peer TP failure."""
+        clients: list[socket.socket] = []
+        with self._cond:
+            active = self._active_sync
+            if active is None or active.target_version != target_version:
+                return
+            self._active_sync = None
+            if active.mirror_mutated:
+                self._committed_version = None
+            self._abort_relay_sock(active)
+            clients = self._snapshot_and_mark_clients_aborted()
+            self._cond.notify_all()
+        self._shutdown_sockets(clients)
 
     def _parse_relay_payload(
         self, active: _ActiveSync, payload: bytearray, msg_name: str
@@ -779,6 +818,7 @@ class TpuDeltaReceiver:
         if not self._register_client(sock):
             return
         active_for_err: _ActiveSync | None = None
+        saw_done = False
         try:
             while True:
                 frame = read_frame(sock, max_payload_bytes=self._max_payload_bytes)
@@ -792,6 +832,7 @@ class TpuDeltaReceiver:
                             f"Received TBD1 frame (target_version={target_version}) with no active begin_receive"
                         )
                     active_for_err = active
+                    saw_done = False
                     if (
                         stream_id != active.stream_id
                         or base_version != active.base_version
@@ -808,6 +849,7 @@ class TpuDeltaReceiver:
                     self._set_relay_mode(active, is_relay=False)
                     self._record_sender_done(active, payload)
                     active_for_err = None
+                    saw_done = True
                 elif msg_type == MSG_RELAY_SHARD:
                     self._set_relay_mode(active, is_relay=True)
                     hops_left, inner = self._parse_relay_payload(
@@ -821,10 +863,11 @@ class TpuDeltaReceiver:
                     )
                     self._record_sender_done(active, inner, relay_hops_left=hops_left)
                     active_for_err = None
+                    saw_done = True
                 else:
                     raise ValueError(f"Unknown TBD1 message type {msg_type}")
         except BaseException as exc:  # noqa: BLE001
-            if self._is_shutting_down():
+            if self._is_shutting_down() or self._is_client_aborted(sock):
                 return
             logger.exception(
                 "tpu-delta receiver %s/%d connection error",
@@ -832,6 +875,9 @@ class TpuDeltaReceiver:
                 self._tp_rank,
             )
             if active_for_err is None:
+                if saw_done:
+                    # Idle post-DONE socket reset must not abort a later sync.
+                    return
                 # Fail fast on first-frame errors from a sender connection; callers re-init on failure.
                 with self._cond:
                     active_for_err = self._active_sync
@@ -1103,6 +1149,8 @@ class TpuDeltaReceiver:
         decode_s = 0.0
         verify_s = 0.0
         entered_h2d = False
+        abort_clients: list[socket.socket] = []
+        close_relay = False
         local_error: BaseException | None = None
         try:
             if type(target_version) is not int or not 1 <= target_version <= _MAX_U32:
@@ -1142,11 +1190,16 @@ class TpuDeltaReceiver:
                         raise RuntimeError(
                             f"tpu-delta receiver {self._job_name}/{self._tp_rank} shut down during install"
                         )
+                    if self._active_sync is not active:
+                        raise RuntimeError(
+                            f"tpu-delta receiver {self._job_name}/{self._tp_rank} active sync changed during install"
+                        )
                     if active.error is not None:
                         self._active_sync = None
                         if active.mirror_mutated:
                             self._committed_version = None
                         self._abort_relay_sock(active)
+                        abort_clients = self._snapshot_and_mark_clients_aborted()
                         raise RuntimeError(
                             f"tpu-delta receiver {self._job_name}/{self._tp_rank} failed receiving "
                             f"version {target_version}: {active.error}"
@@ -1162,6 +1215,7 @@ class TpuDeltaReceiver:
                             self._active_sync = None
                             self._committed_version = None
                             self._abort_relay_sock(active)
+                            abort_clients = self._snapshot_and_mark_clients_aborted()
                             raise RuntimeError(
                                 f"tpu-delta receiver {self._job_name}/{self._tp_rank} received "
                                 f"{active.shards_received} shards, expected {expected_total}"
@@ -1172,6 +1226,7 @@ class TpuDeltaReceiver:
                         if active.mirror_mutated:
                             self._committed_version = None
                         self._abort_relay_sock(active)
+                        abort_clients = self._snapshot_and_mark_clients_aborted()
                         raise TimeoutError(
                             f"tpu-delta receiver {self._job_name}/{self._tp_rank} timed out after "
                             f"{deadline_s:.1f}s waiting for version {target_version} "
@@ -1190,6 +1245,7 @@ class TpuDeltaReceiver:
                         self._active_sync = None
                         self._committed_version = None
                         self._abort_relay_sock(active)
+                        abort_clients = self._snapshot_and_mark_clients_aborted()
                         raise ValueError(
                             f"Full sync incomplete on {self._job_name}/{self._tp_rank}: "
                             f"{len(incomplete)} tensors missing/misaligned (e.g. {incomplete[:5]})"
@@ -1201,12 +1257,19 @@ class TpuDeltaReceiver:
                 wire_bytes = active.wire_bytes
                 decode_s = active.decode_s
                 verify_s = active.verify_s
+                close_relay = active.relay_next_addr is not None
                 self._committed_version = None
                 self._active_sync = None
                 self._in_h2d = True
                 entered_h2d = True
         except BaseException as exc:  # noqa: BLE001 — synced across TP when gather_on_tp is active
             local_error = exc
+        finally:
+            if abort_clients:
+                self._shutdown_sockets(abort_clients)
+            if close_relay:
+                # Close outbound relay sockets after full syncs to avoid stale NAT resets.
+                self._close_relay_sock()
 
         t_wait = time.perf_counter()
         final_weights: list[tuple[str, torch.Tensor]] = []
@@ -1214,6 +1277,7 @@ class TpuDeltaReceiver:
         agreed_gather_names: list[str] = []
         any_local = False
         already_agreed_failure = False
+        h2d_ok = False
         commit_error: BaseException | None = None
         try:
             if self._tp_gathered_count:
@@ -1317,12 +1381,23 @@ class TpuDeltaReceiver:
                         del chunk_weights
                     if local_chunks:
                         final_weights = self._h2d_chunk(local_chunks[-1])
+            h2d_ok = True
         except BaseException as exc:  # noqa: BLE001 — agreed across TP before committing version
             if already_agreed_failure or not self._tp_gathered_count:
                 raise
             commit_error = exc
         finally:
             if entered_h2d:
+                if not h2d_ok:
+                    try:
+                        # Drain queued H2D DMAs before shutdown() frees pinned _mirror.
+                        self._sync_device()
+                    except Exception:  # noqa: BLE001
+                        logger.exception(
+                            "tpu-delta receiver %s/%d failed draining device after H2D error",
+                            self._job_name,
+                            self._tp_rank,
+                        )
                 with self._cond:
                     self._in_h2d = False
                     self._cond.notify_all()
@@ -1382,6 +1457,7 @@ class TpuDeltaReceiver:
             self._shutdown = True
             clients = list(self._client_sockets)
             self._client_sockets.clear()
+            self._aborted_sockets.clear()
         with self._relay_sock_lock:
             self._shutdown = True
         with self._cond:
@@ -1389,11 +1465,7 @@ class TpuDeltaReceiver:
             self._active_sync = None
             self._committed_version = None
             self._cond.notify_all()
-        for sock in clients:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        self._shutdown_sockets(clients)
         server, self._server = self._server, None
         server_thread, self._server_thread = self._server_thread, None
         if server is not None:
