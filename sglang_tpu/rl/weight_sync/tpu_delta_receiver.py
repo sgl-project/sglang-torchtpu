@@ -80,7 +80,11 @@ def _parse_host_port(addr: str) -> tuple[str, int]:
         host, port_s = addr.rsplit(":", 1)
         if ":" in host:
             raise ValueError(f"Invalid relay_next_addr={addr!r}")
-    if not host or host.strip() != host or any(ch.isspace() or ch in "[]" for ch in host):
+    if (
+        not host
+        or host.strip() != host
+        or any(ch.isspace() or ch in "[]" for ch in host)
+    ):
         raise ValueError(f"Invalid relay_next_addr host in {addr!r}")
     if not port_s.isascii() or not port_s.isdigit():
         raise ValueError(f"Invalid relay_next_addr port in {addr!r}")
