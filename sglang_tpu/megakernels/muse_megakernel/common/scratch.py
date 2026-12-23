@@ -16,7 +16,9 @@ from sglang_tpu.megakernels.muse_megakernel.common.consts import (
 from sglang_tpu.megakernels.muse_megakernel.common.hooks import EPHook
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     hl_words,
+    tiled_u_fold4,
     tiled_u_fold6,
+    tiled_u_stream_halves,
     u_words,
     untiled_few_fold,
     untiled_u_fold,
@@ -506,9 +508,10 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     o_rs_w = hl_words(c, for_rs=True)
     o_ag_w = hl_words(c, for_rs=False)
     u_w = u_words(c)
+    u_fold4 = tiled_u_fold4(c)
     u_fold6 = tiled_u_fold6(c)
-    u_r_buf = 8 if u_fold6 else Rc
-    u_w_buf = (u_w * 3) // 4 if u_fold6 else u_w
+    u_r_buf = 8 if (u_fold4 or u_fold6) else Rc
+    u_w_buf = u_w // 2 if u_fold4 else ((u_w * 3) // 4 if u_fold6 else u_w)
     if not _alias_tiled_obuf_ysend(c):
         items += [("o_buf", vmem((ob_n, R, o_rs_w), u32))]
     items += [
@@ -613,6 +616,8 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
         ]
         if tp > 1 and c.rows >= 32:
             items += [("u_rsems", pltpu.SemaphoreType.DMA((tp,)))]
+            if tiled_u_stream_halves(c):
+                items += [("u_rsems_h1", pltpu.SemaphoreType.DMA((tp,)))]
         if tp > 1 and vy >= 2 and Rc >= 32 and Rc % 8 == 0:
             # 2-row (72 KiB) y_rs stripes for Rc == 32, scaling to 4 / 8 rows on larger Rc
             # so stripe count stays <= 16 and every 8-row u_ag stripe lands on a boundary.

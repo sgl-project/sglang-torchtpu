@@ -360,12 +360,13 @@ def _mxu_combine_group8_pack_u(
     c: MKConfig,
     *,
     n_rows: int = 8,
+    fold_2x: bool = False,
 ):
     """Reduce ``n_rows`` staged ``yn [n_rows*K, He]`` rows via 2-term bf16 MXU dot and pack ``u_send``.
 
     Supports both scaled-INT8 (``coll_fp8_mode(c) >= 1``) and bit-exact BF16
     (``coll_fp8_mode(c) == 0``, i.e. ``bf16_collectives=True``) collective packing across
-    ``n_rows in (4, 6, 8)``. Only rows ``[0, n_rows * K)`` of ``stage_ref`` are read so
+    ``n_rows in (2, 4, 6, 8)``. Only rows ``[0, n_rows * K)`` of ``stage_ref`` are read so
     unwritten trailing rows of aliased ``S["w2"][0]`` (which may contain stale FP4 bits
     that bitcast to NaN) are never multiplied by zero.
 
@@ -373,11 +374,15 @@ def _mxu_combine_group8_pack_u(
         stage_ref: VMEM f32 ref ``[>= n_rows * K, He]`` holding post-expert RMSNorm outputs.
         wsel_ref: VMEM f32 ref ``[R, LANE]`` holding router top-k weights in columns ``0:K``.
         r_base: First global row index ``me * Rc + g_row0`` owned by this device for the group.
-        u_send_ref: VMEM u32 ref ``[Rc, u_words(c)]`` receiving the packed combine output.
+        u_send_ref: VMEM u32 ref receiving the packed combine output.
         u_row0: Row offset inside ``u_send_ref`` (multiple of 8 when ``n_rows == 8``, else 0).
         c: Active MKConfig.
-        n_rows: Number of rows in this group (``4`` for ``Rc == 4``, ``6`` for ``Rc == 6``,
+        n_rows: Number of rows in this group (``2`` for streamed ``Rc == 6`` second half,
+            ``4`` for ``Rc == 4`` or streamed first/second half, ``6`` for ``Rc == 6``,
             or ``8`` for ``Rc % 8 == 0``).
+        fold_2x: When True (BF16 collective only), fold ``n_rows == 4`` into dense
+            ``[8, 1024]`` u32 or ``n_rows == 2`` into dense ``[8, 512]`` u32 for 2-half
+            streamed ``combine -> u_ag``.
     """
     He = c.expert_hidden
     K = c.top_k
@@ -385,9 +390,9 @@ def _mxu_combine_group8_pack_u(
     bf16 = jnp.bfloat16
     if n_rows == 8:
         w_v = wsel_ref[pl.ds(pl.multiple_of(r_base, 8), 8), :]  # [8, LANE] f32
-    elif n_rows == 4:
-        # r_base = me * 4 can be 4-aligned (odd half of an 8-row VMEM tile): load the
-        # enclosing 8-row tile and roll rows 4..7 down to 0..3 when (r_base & 4) != 0.
+    elif n_rows == 4 and c.rows_per_dev % 4 == 0:
+        # r_base is 4-aligned (e.g. me * 4 or me * 8 + {0, 4}): load the enclosing
+        # 8-row tile and roll rows 4..7 down to 0..3 when (r_base & 4) != 0.
         w0 = pl.multiple_of(jnp.bitwise_and(r_base, -8), 8)
         w_blk = wsel_ref[pl.ds(w0, 8), :]
         w_v = jnp.where(
@@ -395,10 +400,11 @@ def _mxu_combine_group8_pack_u(
             pltpu.roll(w_blk, 4, axis=0),
             w_blk,
         )
-    elif n_rows == 6:
-        # r_base = me * 6 straddles 8-row boundaries on ranks 1 and 5: load an aligned
-        # 16-row window [w0, w0 + 16) containing [r_base, r_base + 6). Since w_off =
-        # r_base - w0 is even in {0, 2, 4, 6, 10}, three static rolls align w_off to 0.
+    elif n_rows == 6 or (n_rows == 4 and c.rows_per_dev % 4 != 0):
+        # r_base = me * 6 can straddle 8-row boundaries (r_base in {6, 30} for n_rows=4,
+        # or ranks 1 and 5 for n_rows=6): load an aligned 16-row window [w0, w0 + 16)
+        # containing [r_base, r_base + n_rows). Since w_off = r_base - w0 is even in
+        # {0, 2, 4, 6, 10}, three static rolls align w_off to 0.
         w0 = pl.multiple_of(jnp.minimum((r_base // 8) * 8, c.rows - 16), 8)
         w_off = r_base - w0
         w16 = wsel_ref[pl.ds(w0, 16), :]
@@ -410,12 +416,24 @@ def _mxu_combine_group8_pack_u(
             jnp.bitwise_and(w_off, 2) != 0, pltpu.roll(w16, 14, axis=0), w16
         )
         w_v = w16[:8, :]
+    elif n_rows == 2:
+        # r_base = me * 6 + 4 is even in {4, 10, 16, 22, 28, 34, 40, 46}, so
+        # [r_base, r_base + 2) lies strictly inside one 8-row VMEM tile.
+        w0 = pl.multiple_of(jnp.bitwise_and(r_base, -8), 8)
+        w_off = r_base - w0
+        w_blk = wsel_ref[pl.ds(w0, 8), :]
+        w_blk = jnp.where(
+            jnp.bitwise_and(w_off, 4) != 0, pltpu.roll(w_blk, 4, axis=0), w_blk
+        )
+        w_v = jnp.where(
+            jnp.bitwise_and(w_off, 2) != 0, pltpu.roll(w_blk, 6, axis=0), w_blk
+        )
     else:
         raise ValueError(
-            f"Unsupported n_rows={n_rows} for MXU combine (expected 4, 6, 8)"
+            f"Unsupported n_rows={n_rows} for MXU combine (expected 2, 4, 6, 8)"
         )
 
-    n_k = n_rows * K  # 32, 48, or 64 (always a multiple of 16)
+    n_k = n_rows * K  # 16, 32, 48, or 64 (always a multiple of 16)
     r_i = jax.lax.broadcasted_iota(jnp.int32, (8, n_k), 0)
     c_i = jax.lax.broadcasted_iota(jnp.int32, (8, n_k), 1)
     r_base_c = jax.lax.shift_left(r_i, 3)  # r_i * 8 (K == 8)
@@ -454,7 +472,11 @@ def _mxu_combine_group8_pack_u(
         # cols [2048:4096] = [q2, q3] in high 16 bits.
         p0 = _pack_bf16_pair(quarters[0], quarters[2])
         p1 = _pack_bf16_pair(quarters[1], quarters[3])
-        if n_rows == 6 and tiled_u_fold6(c):
+        if n_rows == 2 and fold_2x:
+            u_send_ref[...] = _fold_u2_to_8x512(p0, p1)
+        elif n_rows == 4 and (fold_2x or tiled_u_fold4(c)):
+            u_send_ref[...] = _fold_u4_to_8x1024(p0, p1)
+        elif n_rows == 6 and tiled_u_fold6(c):
             u_send_ref[...] = jnp.concatenate(
                 [_fold_u6_to_8x768(p0), _fold_u6_to_8x768(p1)], axis=-1
             )
@@ -754,14 +776,8 @@ def hl_words(c: MKConfig, for_rs: bool = False) -> int:
     return c.hidden_local // 2
 
 
-def tiled_u_fold6(c: MKConfig) -> bool:
-    """Whether row-tiled ``Rc == 6`` BF16 ``u_ag`` folds ``[6, 2048]`` into ``[8, 1536]``.
-
-    On TPU7x VMEM, ``(6, 2048)`` u32 pads its sublane axis to 8, wasting 25% of
-    ``pad_u`` VMEM (128 KiB across 8 ranks) and 25% of ``u_ag`` ICI bandwidth
-    (64 KiB vs 48 KiB per rank). Folding each 1024-column half of the 6 live rows
-    into ``[8, 768]`` u32 packs the trailing 256 columns into sublanes ``6:8``,
-    giving an exact 8-sublane-aligned ``(8, 1536)`` u32 wire layout.
+def _tiled_u_bf16_mxu_eligible(c: MKConfig) -> bool:
+    """Common eligibility gate for BF16 MXU-combine tiled ``pad_u`` layouts.
 
     Gated on ``coll_fp8_mode(c) == 0`` and ``u_words(c) == c.expert_hidden // 2``
     so scaled-INT8/FP8 ``u_ag`` paths keep their native layouts, and requires the
@@ -778,13 +794,121 @@ def tiled_u_fold6(c: MKConfig) -> bool:
         and getattr(c, "tp", 0) == 8
         and getattr(c, "pair_ag", 0) >= 1
         and not getattr(c, "pipe_ag", False)
-        and getattr(c, "rows_per_dev", 0) == 6
         and getattr(c, "top_k", 0) == 8
         and getattr(c, "expert_hidden", 0) == 4096
         and getattr(c, "inter_local", 0) // FP4_PACK >= 8 * getattr(c, "top_k", 0)
         and coll_fp8_mode(c) == 0
         and u_words(c) == c.expert_hidden // 2
     )
+
+
+def tiled_u_fold4(c: MKConfig) -> bool:
+    """Whether row-tiled ``Rc == 4`` BF16 ``u_ag`` folds ``[4, 2048]`` into ``[8, 1024]``.
+
+    On TPU7x VMEM, ``(4, 2048)`` u32 pads its sublane axis to 8, wasting 50% of
+    ``pad_u`` VMEM (256 KiB across 8 ranks) and 50% of ``u_ag`` ICI bandwidth
+    (64 KiB vs 32 KiB per rank). Stacking the two 1024-column halves of the 4 live
+    rows into sublanes ``0:4`` and ``4:8`` yields a dense 8x128-aligned
+    ``(8, 1024)`` u32 wire layout with zero extra VALU ops.
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    return bool(_tiled_u_bf16_mxu_eligible(c) and getattr(c, "rows_per_dev", 0) == 4)
+
+
+def tiled_u_fold6(c: MKConfig) -> bool:
+    """Whether row-tiled ``Rc == 6`` BF16 ``u_ag`` folds ``[6, 2048]`` into ``[8, 1536]``.
+
+    On TPU7x VMEM, ``(6, 2048)`` u32 pads its sublane axis to 8, wasting 25% of
+    ``pad_u`` VMEM (128 KiB across 8 ranks) and 25% of ``u_ag`` ICI bandwidth
+    (64 KiB vs 48 KiB per rank), giving an exact 8-sublane-aligned ``(8, 1536)``
+    u32 wire layout.
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    return bool(_tiled_u_bf16_mxu_eligible(c) and getattr(c, "rows_per_dev", 0) == 6)
+
+
+def tiled_u_stream_halves(c: MKConfig) -> bool:
+    """Whether row-tiled ``Rc in (6, 8)`` BF16 ``u_ag`` streams combine in 2 halves.
+
+    Splits ``Rc`` owned rows into Half 0 (rows ``0..3`` folded into ``[8, 1024]``
+    u32, 32 KiB, columns ``0:1024``) and Half 1 (rows ``4..7`` folded into
+    ``[8, 1024]`` u32, 32 KiB for ``Rc == 8``; or rows ``4..5`` folded into
+    ``[8, 512]`` u32, 16 KiB for ``Rc == 6``, columns ``1024:``). Launching Half 0's
+    remote ``u_ag`` DMAs immediately after row 3 overlaps Half-0 ICI flight with
+    Half-1 combine and overlaps Half-0 D2D relays with Half-1 ICI flight, keeping
+    ``pad_u`` VMEM unchanged (512 KiB for ``Rc == 8``, 384 KiB for ``Rc == 6``).
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    return bool(
+        _tiled_u_bf16_mxu_eligible(c) and getattr(c, "rows_per_dev", 0) in (6, 8)
+    )
+
+
+def _fold_u4_to_8x1024(p0, p1):
+    """Fold live rows ``0..3`` of ``p0, p1 [8, 1024]`` u32 into dense ``[8, 1024]`` u32.
+
+    Args:
+        p0: ``[8, 1024]`` uint32 VREG holding columns ``0:1024`` (live in rows ``0..3``).
+        p1: ``[8, 1024]`` uint32 VREG holding columns ``1024:2048`` (live in rows ``0..3``).
+    """
+    return jnp.concatenate([p0[:4, :], p1[:4, :]], axis=0)
+
+
+def _fold_u2_to_8x512(p0, p1):
+    """Fold live rows ``0..1`` of ``p0, p1 [8, 1024]`` u32 into dense ``[8, 512]`` u32.
+
+    Args:
+        p0: ``[8, 1024]`` uint32 VREG holding columns ``0:1024`` (live in rows ``0..1``).
+        p1: ``[8, 1024]`` uint32 VREG holding columns ``1024:2048`` (live in rows ``0..1``).
+    """
+    return jnp.concatenate(
+        [
+            p0[:2, 0:512],
+            p0[:2, 512:1024],
+            p1[:2, 0:512],
+            p1[:2, 512:1024],
+        ],
+        axis=0,
+    )
+
+
+def _unfold_u4_pair_col(h0, h1, col0: int):
+    """Combine two folded ``[8, 1024]`` 4-row halves into one 8-row ``[8, 1024]`` tile.
+
+    Args:
+        h0: First ``[8, 1024]`` u32 block (sublanes ``0:4`` = ``col0=0``, ``4:8`` = ``col0=1024``).
+        h1: Second ``[8, 1024]`` u32 block with the same layout.
+        col0: Column-half selector (``0`` or ``1024``).
+    """
+    r8 = jax.lax.broadcasted_iota(jnp.int32, (8, 1), 0)
+    if col0 == 0:
+        return jnp.where(r8 < 4, h0, pltpu.roll(h1, 4, axis=0))
+    return jnp.where(r8 < 4, pltpu.roll(h0, 4, axis=0), h1)
+
+
+def _unfold_u6_stream_col(h0_list, h1_list, col0: int):
+    """Unfold 8 ranks of 2-half streamed ``Rc == 6`` ``pad_u`` -> ``[48, 1024]`` u32.
+
+    Args:
+        h0_list: Sequence of 8 ``[8, 1024]`` u32 Half-0 buffers (rows ``0..3`` per rank).
+        h1_list: Sequence of 8 ``[8, 512]`` u32 Half-1 buffers (rows ``4..5`` per rank).
+        col0: Column-half selector (``0`` or ``1024``).
+    """
+    parts = []
+    for h0, h1 in zip(h0_list, h1_list):
+        if col0 == 0:
+            parts.append(h0[0:4, :])
+            parts.append(jnp.concatenate([h1[0:2, :], h1[2:4, :]], axis=1))
+        else:
+            parts.append(h0[4:8, :])
+            parts.append(jnp.concatenate([h1[4:6, :], h1[6:8, :]], axis=1))
+    return jnp.concatenate(parts, axis=0)
 
 
 def _fold_u6_to_8x768(p):
