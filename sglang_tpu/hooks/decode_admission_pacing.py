@@ -130,6 +130,53 @@ def _actual_uncached_tokens(dr: Any) -> int | None:
     return None
 
 
+def _probe_hbm_prefix_len(tree_cache: Any, req: Any) -> int | None:
+    """Read-only walk of Decode's HBM radix tree without splitting or touching LRU.
+
+    Returns the number of prompt tokens currently resident in Decode HBM, or
+    ``None`` when the cache backend does not expose a Python radix tree (falling
+    back to session-history heuristics). Deterministic across all TP ranks.
+    """
+    if tree_cache is None or getattr(tree_cache, "disable", False):
+        return None
+    tree_core = getattr(tree_cache, "tree_core", tree_cache)
+    root = getattr(tree_core, "root_node", None)
+    page_size = getattr(tree_core, "page_size", None)
+    if root is None or not isinstance(page_size, int) or page_size <= 0:
+        return None
+    origin_ids = getattr(req, "origin_input_ids", None)
+    if not origin_ids:
+        return 0
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+
+    key = RadixKey(
+        origin_ids,
+        getattr(req, "extra_key", None),
+        cache_salt=getattr(req, "cache_salt", None),
+    )
+    key, _ = key.maybe_to_bigram_view(bool(getattr(tree_core, "is_eagle", False)))
+    if len(key) == 0:
+        return 0
+    key = key.page_aligned(page_size)
+    if len(key) == 0:
+        return 0
+    node = root
+    offset = 0
+    matched = 0
+    while offset < len(key):
+        child_key = key.child_key_at(offset, page_size)
+        child = node.children.get(child_key)
+        if child is None or getattr(child, "evicted", False):
+            break
+        prefix_len = child.key.match_at(key, offset, page_size=page_size)
+        matched += prefix_len
+        if prefix_len < len(child.key):
+            break
+        node = child
+        offset += prefix_len
+    return matched
+
+
 def _is_aborted(req: Any) -> bool:
     reason = getattr(req, "finished_reason", None)
     if reason is None:
@@ -260,14 +307,29 @@ def make_prealloc_inflight_cap(
                 if total_budget is None
                 else min(total_budget, per_step_cap)
             )
+        hbm_cold_capped = False
         if hbm_ratio_cap > 0.0 and len(dst) > 0:
             max_total_tokens = int(
                 getattr(self.scheduler, "max_total_num_tokens", 0) or 0
             )
             if max_total_tokens > 0:
-                cap_tokens = int(hbm_ratio_cap * max_total_tokens)
-                if _preallocated_hbm_tokens(self) >= cap_tokens:
-                    total_budget = 0
+                prealloc_tokens = _preallocated_hbm_tokens(self)
+                soft_cap_tokens = int(hbm_ratio_cap * max_total_tokens)
+                if prealloc_tokens >= soft_cap_tokens:
+                    if not use_ordering:
+                        total_budget = 0
+                    else:
+                        # Pause heavy cold admissions once preallocated private
+                        # KV hits the soft ratio, while still letting warm
+                        # follow-ups (which allocate only a few tail pages)
+                        # sail through up to a hard HBM safety ceiling so they
+                        # never stall behind giant cold transfers.
+                        hbm_cold_capped = True
+                        hard_ratio = min(
+                            0.65, max(hbm_ratio_cap * 2.0, hbm_ratio_cap + 0.20)
+                        )
+                        if prealloc_tokens >= int(hard_ratio * max_total_tokens):
+                            total_budget = 0
 
         orig_allocator = self.req_to_metadata_buffer_idx_allocator
         proxy_allocator = _BudgetedMetadataAllocator(orig_allocator, total_budget)
@@ -315,9 +377,17 @@ def make_prealloc_inflight_cap(
                 else None
             )
 
-            cold_budget: int | None = (
-                max(0, max_cold - len(state.cold_rids)) if max_cold > 0 else None
-            )
+            cold_budget: int | None
+            if hbm_cold_capped:
+                cold_budget = 0
+            elif max_cold > 0:
+                cold_budget = max(0, max_cold - len(state.cold_rids))
+            else:
+                cold_budget = None
+
+            tree_cache = getattr(self, "tree_cache", None)
+            if tree_cache is None:
+                tree_cache = getattr(self.scheduler, "tree_cache", None)
 
             cold_candidates: list[tuple[int, int, int, str]] = []
             item_info: dict[str, tuple[bool, int, int]] = {}
@@ -329,17 +399,25 @@ def make_prealloc_inflight_cap(
                     state.next_arrival += 1
                     state.first_seen_dispatch[rid] = state.dispatch_count
                 prompt_len = len(req.origin_input_ids)
-                sid = getattr(req, "session_id", None)
-                prev_len = state.seen_sessions.get(sid) if sid is not None else None
-                # Classify as heavy cold when prompt exceeds threshold and
-                # either the session is unseen, compacted/reset (shorter than
-                # its prior turn), or grew by more than cold_threshold uncached
-                # tokens in one turn.
-                is_heavy_cold = (prompt_len > cold_threshold) and (
-                    prev_len is None
-                    or prompt_len < prev_len
-                    or (prompt_len - prev_len) > cold_threshold
-                )
+                if prompt_len <= cold_threshold:
+                    is_heavy_cold = False
+                else:
+                    hbm_prefix_len = _probe_hbm_prefix_len(tree_cache, req)
+                    if hbm_prefix_len is not None:
+                        # Authoritative check against live Decode HBM radix
+                        # residency so evicted seen-sessions cannot masquerade
+                        # as warm and bypass the cold cap.
+                        is_heavy_cold = (prompt_len - hbm_prefix_len) > cold_threshold
+                    else:
+                        sid = getattr(req, "session_id", None)
+                        prev_len = (
+                            state.seen_sessions.get(sid) if sid is not None else None
+                        )
+                        is_heavy_cold = (
+                            prev_len is None
+                            or prompt_len < prev_len
+                            or (prompt_len - prev_len) > cold_threshold
+                        )
                 if is_heavy_cold:
                     heavy_cold_rids_this_pass.add(rid)
                     age = state.dispatch_count - state.first_seen_dispatch[rid]

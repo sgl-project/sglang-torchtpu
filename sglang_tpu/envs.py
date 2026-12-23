@@ -609,6 +609,14 @@ class TpuEnvs:
     SGLANG_RAIDEN_PIPELINE_STAGE_GROUP = EnvInt(1)
     # Decode: threads coordinating pipeline transfers, one client each.
     SGLANG_RAIDEN_PIPELINE_COORD_WORKERS = EnvInt(1)
+    # Pipeline prefill: max full-attention pages per closing transfer part
+    # (0 = auto copy-plan cap). Values > 0 cut long non-prefix transfers into
+    # sequential parts via _cap_closing() to bound per-burst TPU H2D DMA time.
+    SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES = EnvInt(0)
+    # Pipeline decode (rank 0): max concurrent in-flight Raiden H2D pulls
+    # admitted at once (0 = staging capacity only). Values > 0 serialize bounded
+    # chunks so H2D KV waves cannot head-of-line block Decode result D2H copies.
+    SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS = EnvInt(0)
     # Pipeline prefill: each stage registers its share of the closing transfer
     # at the final chunk's launch, the last stage once its tokens are copied.
     SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE = EnvBool(False)

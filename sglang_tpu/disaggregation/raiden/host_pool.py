@@ -38,6 +38,7 @@ class StagingAdmission:
         swa_capacity: Optional[int] = None,
         state_capacity: Optional[int] = None,
         draft_capacity: Optional[int] = None,
+        max_in_flight: Optional[int] = None,
     ):
         self.capacity = max(1, int(capacity))
         self.swa_capacity = None if swa_capacity is None else max(1, int(swa_capacity))
@@ -46,6 +47,9 @@ class StagingAdmission:
         )
         self.draft_capacity = (
             None if draft_capacity is None else max(1, int(draft_capacity))
+        )
+        self.max_in_flight = (
+            None if max_in_flight is None else max(1, int(max_in_flight))
         )
         self._in_flight: Dict[Any, Tuple[int, int, int, int]] = {}
         self._waiting: Optional[Any] = None
@@ -105,7 +109,11 @@ class StagingAdmission:
         if self._waiting is not None and self._waiting != key:
             return False
         if (
-            self.pages() + pages > self.capacity
+            (
+                self.max_in_flight is not None
+                and len(self._in_flight) >= self.max_in_flight
+            )
+            or self.pages() + pages > self.capacity
             or (swa_pages > 0 and self.swa_pages() + swa_pages > self.swa_capacity)
             or (
                 state_pages > 0

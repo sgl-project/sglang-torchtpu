@@ -445,15 +445,26 @@ def test_hook_specs_registers_prealloc_hbm_ratio():
 
 
 @pytest.mark.parametrize(
-    ("dst_len", "prealloc_tokens", "max_total_tokens", "ratio", "expected_admitted"),
+    (
+        "dst_len",
+        "prealloc_tokens",
+        "max_total_tokens",
+        "ratio",
+        "warm_first",
+        "expected_rids",
+    ),
     [
-        # Below 30% cap (150k < 300k): admits normally.
-        (1, 150_000, 1_000_000, 0.30, 2),
-        # At/above 30% cap with dst non-empty: pauses new preallocations.
-        (2, 300_000, 1_000_000, 0.30, 0),
-        (2, 450_000, 1_000_000, 0.30, 0),
-        # Empty dst never deadlocks even if reported tokens >= cap.
-        (0, 500_000, 1_000_000, 0.30, 2),
+        # Below 15% soft cap (100k < 150k): both warm and heavy cold admit.
+        (1, 100_000, 1_000_000, 0.15, True, ["warm-1", "cold-1"]),
+        # Between 15% soft cap and 35% hard cap: heavy cold pauses, warm sails through.
+        (2, 150_000, 1_000_000, 0.15, True, ["warm-1"]),
+        (2, 300_000, 1_000_000, 0.15, True, ["warm-1"]),
+        # At/above 35% hard safety cap (max(0.30, 0.35)=0.35): all prealloc pauses.
+        (2, 350_000, 1_000_000, 0.15, True, []),
+        # Without ordering, ratio cap pauses everything at 15% directly.
+        (2, 150_000, 1_000_000, 0.15, False, []),
+        # Empty dst never deadlocks even if reported tokens >= hard cap.
+        (0, 500_000, 1_000_000, 0.15, True, ["warm-1", "cold-1"]),
     ],
 )
 def test_prealloc_hbm_ratio_cap_gates_and_never_deadlocks(
@@ -461,23 +472,92 @@ def test_prealloc_hbm_ratio_cap_gates_and_never_deadlocks(
     prealloc_tokens: int,
     max_total_tokens: int,
     ratio: float,
-    expected_admitted: int,
+    warm_first: bool,
+    expected_rids: list[str],
 ):
     dst = _FakeReqList([_make_decode_req(f"in-{i}", 1000) for i in range(dst_len)])
     q = _make_fake_prealloc_queue(
         [
-            _make_decode_req("q1", 5000, session_id="s1"),
-            _make_decode_req("q2", 6000, session_id="s2"),
+            _make_decode_req("warm-1", 5000, session_id="s1"),
+            _make_decode_req("cold-1", 100_000, session_id="s2"),
         ]
     )
     q.scheduler.max_total_num_tokens = max_total_tokens
     q.pre_allocated_token_counts = lambda: (prealloc_tokens, {})
 
     wrapper = make_prealloc_inflight_cap(
-        16, warm_first=True, max_cold_inflight=2, max_prealloc_hbm_ratio=ratio
+        16,
+        warm_first=warm_first,
+        max_cold_inflight=2 if warm_first else 0,
+        max_prealloc_hbm_ratio=ratio,
     )
     admitted, _ = wrapper(_fake_move_preallocated, q, dst)
-    assert len(admitted) == expected_admitted
+    assert [dr.req.rid for dr in admitted] == expected_rids
+
+
+def test_evicted_seen_session_caught_pre_prealloc_via_hbm_radix_probe():
+    """Returning sessions evicted from Decode HBM must be classified as heavy
+    cold before preallocation so they cannot bypass max_cold_inflight."""
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+
+    page_size = 256
+
+    class _FakeNode:
+        def __init__(self, token_ids=(), evicted=False):
+            self.key = RadixKey(list(token_ids))
+            self.evicted = evicted
+            self.children = {}
+
+    root = _FakeNode()
+    # Resident session prefix: 179,968 tokens (703 pages) in HBM.
+    warm_tokens = list(range(180_000))
+    warm_node = _FakeNode(warm_tokens[:179_968], evicted=False)
+    root.children[warm_node.key.child_key_at(0, page_size)] = warm_node
+
+    # Evicted session prefix: tree node marked evicted -> 0 HBM prefix tokens.
+    evicted_tokens = list(range(1_000_000, 1_180_000))
+    evicted_node = _FakeNode(evicted_tokens[:179_968], evicted=True)
+    root.children[evicted_node.key.child_key_at(0, page_size)] = evicted_node
+
+    tree_cache = SimpleNamespace(
+        disable=False,
+        tree_core=SimpleNamespace(root_node=root, page_size=page_size, is_eagle=False),
+    )
+
+    dst = _FakeReqList()
+    prime_warm = _make_decode_req("prime-w", 180_000, session_id="s-warm")
+    prime_warm.req.origin_input_ids = list(warm_tokens)
+    prime_evicted = _make_decode_req("prime-e", 180_000, session_id="s-evicted")
+    prime_evicted.req.origin_input_ids = list(evicted_tokens)
+    q = _make_fake_prealloc_queue([prime_warm, prime_evicted])
+    q.tree_cache = tree_cache
+
+    # Prime both sessions into seen_sessions, then drain dst.
+    wrapper = make_prealloc_inflight_cap(
+        16, warm_first=True, max_cold_inflight=1, cold_token_threshold=16384
+    )
+    admitted0, _ = wrapper(_fake_move_preallocated, q, dst)
+    dst.remove_items(admitted0)
+
+    # Occupy the single cold slot with an active cold transfer.
+    active_cold = _make_decode_req("active-cold", 150_000, session_id="s-cold-busy")
+    active_cold.req.origin_input_ids = list(range(2_000_000, 2_150_000))
+    q.queue._items.append(active_cold)
+    admitted1, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted1] == ["active-cold"]
+
+    # Now enqueue turn 2 of both s-evicted (+1000 tokens, evicted from HBM)
+    # and s-warm (+1000 tokens, still resident in HBM).
+    evicted_t2 = _make_decode_req("evicted-t2", 181_000, session_id="s-evicted")
+    evicted_t2.req.origin_input_ids = evicted_tokens + list(range(1000))
+    warm_t2 = _make_decode_req("warm-t2", 181_000, session_id="s-warm")
+    warm_t2.req.origin_input_ids = warm_tokens + list(range(1000))
+    q.queue._items.extend([evicted_t2, warm_t2])
+
+    # warm-t2 sails through; evicted-t2 is caught pre-prealloc and gated!
+    admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted2] == ["warm-t2"]
+    assert [dr.req.rid for dr in q.queue.items()] == ["evicted-t2"]
 
 
 def test_cold_rids_held_through_waiting_queue_and_evicted_pseudo_warm():

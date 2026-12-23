@@ -731,9 +731,22 @@ class RaidenPoolTransfer:
             # layers cover dense transfer_rank 0..full_workers-1 instead.
             staging = StagingPlan(slots=max(1, side_slots), mode="none")
         # A twin's blocks are admitted with its full-attention transfer.
+        # Only rank 0 coordinates pulls across all attention-TP ranks, so cap
+        # concurrent in-flight pulls on rank 0 while non-zero ranks keep full
+        # staging capacity and immediately register twin expectations.
+        rank0_pull_cap = (
+            self.max_inflight_pulls
+            if (
+                self.max_inflight_pulls > 0
+                and not self.producer
+                and manager.attn_tp_rank == 0
+            )
+            else None
+        )
         self.admission = StagingAdmission(
             staging.slots * self.max_blocks,
             side_slots * side_blocks if family is not None else None,
+            max_in_flight=rank0_pull_cap,
         )
         if self.pools:
             self.engine = self._start_engine(
@@ -786,7 +799,12 @@ class RaidenPoolTransfer:
         """Early-part and stage-group configuration and state, both off by default."""
         self.early_parts = envs.SGLANG_RAIDEN_PIPELINE_EARLY_PARTS.get()
         self.part_min_pages = max(1, envs.SGLANG_RAIDEN_PIPELINE_PART_PAGES.get())
-        self.max_transfer_pages = 0
+        self.max_transfer_pages = max(
+            0, envs.SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES.get()
+        )
+        self.max_inflight_pulls = max(
+            0, envs.SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS.get()
+        )
         self.stage_parts = (
             envs.SGLANG_RAIDEN_PIPELINE_STAGE_PARTS.get() and self.producer
         )

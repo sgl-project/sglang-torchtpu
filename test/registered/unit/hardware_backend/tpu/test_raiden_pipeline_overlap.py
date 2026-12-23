@@ -1233,6 +1233,51 @@ def test_early_close_with_decode_prefix_detects_tail_mismatch(world):
     world.pump()
     assert world.decode.maybe_start_pull(ROOM) is True
 
+
+def test_max_inflight_pulls_serializes_capped_closing_parts(world):
+    """max_in_flight=1 on decode's StagingAdmission serializes capped closing
+    parts so at most one bounded H2D transfer is active at a time."""
+    for s in world.stages:
+        s.early_parts = False
+        s.early_close = True
+        s.max_transfer_pages = 2
+        give_aux_buffers(s)
+    give_aux_buffers(world.decode)
+    world.decode.admission.max_in_flight = 1
+
+    all_src_full = list(range(10, 15))
+    page_size = world.stages[0].manager.kv_args.page_size
+    world.decode.register_decode(
+        ROOM, [100, 101, 102, 103], [200], 0, world.infos, prefix_len=1 * page_size
+    )
+    world.pump()
+    claim_without_landing(world)
+
+    world.stages[0].close_early(ROOM, all_src_full, [30])
+    last = world.stages[1]
+    last.close_early(ROOM, all_src_full, [30], first_token_aux(last, 55))
+    world.pump()
+
+    # First call admits only part 0; closing transfer stays queued behind it.
+    assert world.decode.maybe_start_pull(ROOM) is False
+    assert [t["req_id"] for t in world.controller.transfers] == [f"{ROOM}.p0"]
+    assert len(world.decode.admission) == 1
+
+    # Landing part 0 releases the single pull slot so the closing share starts.
+    world.decode.engine.received.append(f"{ROOM}.p0")
+    poll(world.decode)
+    assert len(world.decode.admission) == 0
+
+    assert world.decode.maybe_start_pull(ROOM) is True
+    assert [t["req_id"] for t in world.controller.transfers] == [
+        f"{ROOM}.p0",
+        str(ROOM),
+    ]
+    world.decode.engine.received.append(str(ROOM))
+    poll(world.decode)
+    assert str(ROOM) in world.decode.manager._completed_recv
+    assert len(world.decode.admission) == 0
+
     prefill_pages(world.stages[0], [10, 11, 12, 13, 99], swa=[30])
     assert world.stages[0].finalize_send(ROOM, None) is False
     assert "differ" in world.stages[0].manager.failure_records[ROOM]
