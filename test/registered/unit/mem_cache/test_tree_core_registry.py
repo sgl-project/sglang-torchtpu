@@ -659,6 +659,24 @@ class TreeCoreDefaultCompatibilityTest(CustomTestCase):
                 )
                 self.assertEqual(select_tree_core_backend(params), expected)
 
+    def test_device_gate_tolerates_params_without_the_pools(self):
+        """Partial params (a SimpleNamespace in callers' tests) fall back to
+        the allocator's device, then to the CPU."""
+        from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+            _placeholder_device,
+        )
+
+        allocator = SimpleNamespace(device="xpu:0")
+        self.assertEqual(
+            torch.device(
+                _placeholder_device(
+                    SimpleNamespace(token_to_kv_pool_allocator=allocator)
+                )
+            ),
+            torch.device("xpu:0"),
+        )
+        self.assertEqual(_placeholder_device(SimpleNamespace()), torch.device("cpu"))
+
     def test_explicit_rust_uses_the_same_compatibility_fallback(self):
         params = _cache_init_params(enable_session_radix_cache=True)
         with envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override("rust"):
