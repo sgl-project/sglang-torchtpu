@@ -214,6 +214,7 @@ class CacheAgnosticPolicy(Enum):
 
 class SchedulePolicy:
     Policy = Union[CacheAwarePolicy, CacheAgnosticPolicy]
+    chunk_cut_grid: Optional[int] = None
 
     def __init__(
         self,
@@ -726,7 +727,7 @@ class SchedulePolicy:
         if not reserved:
             return None
         # The grid keeps continuation boundaries allocator-compatible.
-        grid = self.chunk_cut_grid or page_size
+        grid = getattr(self, "chunk_cut_grid", None) or page_size
         return (budget - reserved) // grid * grid
 
     def continuing_chunk_limit(

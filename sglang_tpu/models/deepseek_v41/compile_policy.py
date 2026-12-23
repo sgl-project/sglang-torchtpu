@@ -565,6 +565,10 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             else None
         )
         self._embeds_outside_graph = get_parallel().attn_dp_size > 1
+        # SGLANG_TPU_DSV41_EMBED_ROWS: decode / verify-sized graphs (at most
+        # SGLANG_TPU_DSV41_EMBED_ROWS_MAX_TOKENS padded tokens) embed with the
+        # exact row-DMA gather instead (embed_rows_in_graph); extends keep the
+        # eager lookup, where the per-row kernel is slower than XLA's gather.
         self._embed_rows_max_tokens = 0
         self._embed_rows_pending = (
             self._embeds_outside_graph and tpu_envs.SGLANG_TPU_DSV41_EMBED_ROWS.get()

@@ -411,6 +411,7 @@ class TestShardAndRoute(CustomTestCase):
         original.assert_called_once_with("proc", hidden, head, None, out=None)
 
     def test_draft_base_logits_route_through_the_op(self):
+        from sglang.srt.runtime_context import get_spec
         from sglang_tpu.models.deepseek_v41.dspark import tpu_compute_base_logits
 
         model, _, op = self._shard()
@@ -421,12 +422,16 @@ class TestShardAndRoute(CustomTestCase):
             _use_fp32_lm_head=False,
         )
         hidden = torch.randn(10, WIDTH, dtype=torch.bfloat16)
-        logits, x_post_hc = tpu_compute_base_logits(draft, hidden)
+        with get_spec().override(speculative_dspark_lm_head_dtype=None):
+            logits, x_post_hc = tpu_compute_base_logits(draft, hidden)
         self.assertEqual(tuple(logits.shape), (10, VOCAB))
         self.assertIs(x_post_hc, hidden)
         torch.testing.assert_close(op.calls[-1][0], hidden * 2, rtol=0, atol=0)
         draft._use_fp32_lm_head = True
-        with self.assertRaises(ValueError):
+        with (
+            get_spec().override(speculative_dspark_lm_head_dtype=None),
+            self.assertRaises(ValueError),
+        ):
             tpu_compute_base_logits(draft, hidden)
 
     def test_reload_is_refused(self):

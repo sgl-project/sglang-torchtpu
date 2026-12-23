@@ -17,9 +17,9 @@ direct_compile imports torch_tpu, which CPU hosts lack. The checks run in a chil
 interpreter that stubs it, so no stub can leak into other tests in this process.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
 import json
 import os
@@ -57,6 +57,8 @@ _CHILD = textwrap.dedent(
         sys.modules["zstandard"] = mock.MagicMock(name="zstandard")
 
     import torch
+    if "tpu" not in torch._dynamo.list_backends():
+        torch._dynamo.register_backend(name="tpu")(lambda gm, ex: gm.forward)
     from torch import nn
     from jax import tree_util
     from sglang_tpu.compilation import direct_compile as dc

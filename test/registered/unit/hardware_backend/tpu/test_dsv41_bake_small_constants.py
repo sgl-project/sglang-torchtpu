@@ -24,9 +24,9 @@ Needs TPU (not covered here): make_constant_tensor itself, Mosaic operands from
 constants, and the real verify / draft input counts.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
 import functools
 import json
@@ -106,8 +106,12 @@ def _child_main() -> None:
     except ImportError:
         sys.modules["zstandard"] = mock.MagicMock(name="zstandard")
 
+    import torch
     from torch import nn
     from torch.utils._pytree import tree_leaves
+
+    if "tpu" not in torch._dynamo.list_backends():
+        torch._dynamo.register_backend(name="tpu")(lambda gm, ex: gm.forward)
 
     from sglang_tpu.compilation import baked_constants
     from sglang_tpu.compilation import direct_compile as dc

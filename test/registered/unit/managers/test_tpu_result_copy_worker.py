@@ -1,6 +1,7 @@
 import sys
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
+from collections import deque
 from contextlib import contextmanager
 from threading import Event, get_ident
 from types import SimpleNamespace

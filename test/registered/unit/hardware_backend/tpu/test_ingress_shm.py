@@ -24,9 +24,21 @@ _SMALL = ["ctrl-a", {"k": 1}]
 _LARGE = ["x" * 200_000, list(range(5000))]
 
 
+def _keep_off_tpu() -> None:
+    """These gloo workers only use the CPU. On a TPU runner torch loads torch_tpu
+    on import, and torch.distributed.barrier() calls torch._C._get_accelerator(),
+    which opens the TPU. Every worker inherits the same single pinned chip, so the
+    first one takes it and the others fail. Report no accelerator instead, so
+    barrier() picks the CPU as it does on a CPU-only host."""
+    import torch
+
+    torch._C._get_accelerator = lambda: torch.device("cpu")
+
+
 def _worker(rank, init_file, mode, out):
     import torch.distributed as dist
 
+    _keep_off_tpu()
     os.environ["TORCH_DISTRIBUTED_DEFAULT_TIMEOUT"] = "60"
     os.environ["SGLANG_TPU_INGRESS_SHM"] = "1" if mode != "off" else "0"
     dist.init_process_group(

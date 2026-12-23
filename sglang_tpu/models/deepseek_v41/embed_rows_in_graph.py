@@ -17,7 +17,6 @@ per step disappear.
 import logging
 from threading import Lock
 
-import jax
 import torch
 
 _OP_NAME = "sglang_tpu_pallas::dsv41_embed_rows"
@@ -26,16 +25,17 @@ _lock = Lock()
 logger = logging.getLogger(__name__)
 
 
-def _gather(table: jax.Array, ids: jax.Array) -> jax.Array:
-    from sglang_tpu.models.deepseek_v41.kernels.embed_rows import embed_rows
-
-    return embed_rows(table, ids)
-
-
 def embed_rows_op():
     global _op
     if _op is None:
+        import jax
+
         from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+        def _gather(table: jax.Array, ids: jax.Array) -> jax.Array:
+            from sglang_tpu.models.deepseek_v41.kernels.embed_rows import embed_rows
+
+            return embed_rows(table, ids)
 
         with _lock:
             if _op is None:
