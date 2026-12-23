@@ -32,6 +32,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher im
     log_offload_stats,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
+    covered_pages,
     host_backed_prefix,
     host_page_ids,
     insert_host_prefix,
@@ -284,13 +285,7 @@ class PrefillDramPrefixPuller:
     def _local_covered_pages(self, req: Any) -> int:
         """The prompt pages this rank resumes from without a recall: its device
         and host match up to the longest prefix a decode can offer."""
-        page = self._page_size
-        tokens = offer_limit(req=req, page_size=page)
-        if tokens <= 0:
-            return 0
-        key = prefix_radix_key(req=req, num_tokens=tokens)
-        match = self._cache.match_prefix(MatchPrefixParams(key=key))
-        return (match.device_prefix_len + match.host_hit_length) // page
+        return covered_pages(self._cache, req=req, page_size=self._page_size)
 
     def _drop_covered_offer(self, room: int) -> bool:
         """Drop a taken offer no longer than the room's agreed coverage: the

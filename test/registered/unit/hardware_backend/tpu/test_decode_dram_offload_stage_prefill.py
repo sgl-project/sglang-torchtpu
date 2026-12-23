@@ -74,6 +74,8 @@ class _Ops:
         self.begin_ok = True
         self.outcomes = {}
         self.offers = {}
+        # Room -> pages its request resumes from without a recall.
+        self.coverage = {}
         self.lacking = set()
         self.start_ok = True
         self.slow = False
@@ -106,6 +108,16 @@ class _Ops:
         self._did("finish", seq, stored)
 
     # recall
+    def covered(self, room):
+        return self.coverage.get(room, 0)
+
+    def held_offer(self, room):
+        return self.offers.get(room, 0)
+
+    def decline(self, room):
+        self._did("decline", room)
+        del self.offers[room]
+
     def offer(self, room):
         return self.offers.get(room, 0)
 

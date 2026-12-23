@@ -17,6 +17,9 @@ Recall, per request in bootstrap:
     whether its tree lacks the prefix; if any does, all pull it  ->  every
     stage's read settled: all insert the prefix, or none does and the prefill
     computes the prompt.
+    No vote for an offer no longer than what the request resumes from out of
+    the prefill's own tiers: each stage drops it by itself, from two values
+    that are the same on every stage (``StageRecallCore.votes``).
 """
 
 from __future__ import annotations
@@ -207,6 +210,15 @@ class _Recall:
 
 class StageRecallCore:
     """``ops``:
+    covered(room) -> int: pages of the room's prompt this stage resumes from
+        without a recall, as of the room's first slot in the bootstrap queue
+        (matched once, then remembered while the room is queued); from the
+        tree alone. From then on the stage drops an offer no longer than that
+        as it arrives.
+    held_offer(room) -> int: pages of the offer this stage holds for the
+        room, whether or not it can be voted on yet; 0 if none.
+    decline(room): drop the held offer; nothing was asked of the decode and
+        the room may leave bootstrap.
     offer(room) -> int: pages the decode offered this stage for the room, 0
         if none arrived (yet).
     lacks(room, pages) -> bool: whether this stage's tree does not hold the
@@ -255,10 +267,23 @@ class StageRecallCore:
 
     def votes(self, votes: Votes, rooms: Iterable[int]) -> None:
         for room in rooms:
-            if room not in self._recalls:
-                pages = self._ops.offer(room)
-                if pages:
-                    votes.all_of.add(f"recall?{room}:{pages}")
+            if room in self._recalls:
+                continue
+            # Asked in the room's first slot here, offer or not: the queue and
+            # the tree are the same on every stage at a slot, and so is this.
+            covered = self._ops.covered(room)
+            held = self._ops.held_offer(room)
+            if held and held <= covered:
+                # The request resumes at least as deep without the offer, as
+                # the tensor-parallel prefill drops it. The decode names one
+                # offer to every stage, so each stage compares the same two
+                # values, whenever the offer reached it: all drop it, none
+                # votes, and the room is not held for a ring of votes.
+                self._ops.decline(room)
+                continue
+            pages = self._ops.offer(room)
+            if pages:
+                votes.all_of.add(f"recall?{room}:{pages}")
         for room, recall in self._recalls.items():
             if not recall.late:
                 votes.all_of.add(f"recall@{room}")

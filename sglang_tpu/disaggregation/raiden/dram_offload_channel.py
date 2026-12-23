@@ -291,8 +291,14 @@ class DramOffloadChannel:
         self._read_transfers: Dict[str, Any] = {}
         self._recalls: Dict[int, _RecallState] = {}
         # Recall, prefill: the prompt pages each room resumes from without a
-        # recall, as the ranks agreed; an offer no longer than that opens none.
+        # recall, as the ranks agreed (the same on every stage of a pipeline);
+        # an offer no longer than that opens none.
         self._covered_pages: Dict[int, int] = {}
+        # Pipeline stage: the rooms whose offer was dropped as covered. Every
+        # other decode rank names the same offer in its own request, some
+        # after the room left bootstrap and its coverage was forgotten: those
+        # are dropped too, uncounted.
+        self._declined_offers: set = set()
         self.filtered_offers = 0
         self._offers: Dict[int, _OfferState] = {}
         # Push, prefill: the decode's answer by seq of this prefill's open
@@ -329,6 +335,7 @@ class DramOffloadChannel:
     def forget_room_locked(self, room: int) -> None:
         self._recalls.pop(room, None)
         self._covered_pages.pop(room, None)
+        self._declined_offers.discard(room)
         self._offers.pop(room, None)
         self._stage_offers.pop(room, None)
         # A leaf's route keeps its own reference to the peers.
@@ -719,10 +726,15 @@ class DramOffloadChannel:
             peers = self._stage_peers.setdefault(room, (ranks, {}))
             peers[1][int(consumer["attn_tp_rank"])] = endpoint
             offer = consumer.get("offer")
-            if offer and room not in self._mgr._aborted:
-                self.accept_prefix_offer_locked(
+            if (
+                offer
+                and room not in self._mgr._aborted
+                and room not in self._declined_offers
+                and self.accept_prefix_offer_locked(
                     room, offer, consumer.get("offer_window") or []
                 )
+            ):
+                self._declined_offers.add(room)
 
     def stage_decode_peers(self, room: int) -> Optional[Tuple[int, Dict[int, str]]]:
         with self._lock:
@@ -957,22 +969,43 @@ class DramOffloadChannel:
 
     def accept_prefix_offer_locked(
         self, room: int, blocks: List[int], swa_blocks: List[int]
-    ) -> None:
+    ) -> bool:
+        """Open the room's recall of the offered prefix. Returns whether the
+        offer was dropped instead, as covered."""
         if not blocks or room in self._recalls:
-            return
+            return False
         covered = self._covered_pages.get(room)
         if covered is not None and len(blocks) <= covered:
             # The prefill resumes at least this deep from its own cache: open no
             # recall, so the offer cannot hold the room in Bootstrapping.
             self.filtered_offers += 1
-            return
+            return True
         self._recalls[room] = _RecallState(
             offered_at=time.time(), blocks=list(blocks), swa_blocks=list(swa_blocks)
         )
+        return False
+
+    def decline_prefix_offer(self, room: int) -> None:
+        """Pipeline stage: drop the room's open offer, which arrived before the
+        room's coverage was noted and is no longer than it, as an offer that
+        arrives after the note is dropped. The stage asked the decode for
+        nothing, so nothing is owed to it: the decode keeps the offered pages
+        pinned only until its own queues let go of the request. The room
+        counts as bootstrapped at once, as a room that was offered nothing."""
+        with self._lock:
+            if self._recalls.pop(room, None) is None:
+                # Cleared since (an abort): nothing holds the room.
+                return
+            self.filtered_offers += 1
+            self._declined_offers.add(room)
+        self._mgr.finish_bootstrap_if_decode_requested(room, allow_create=True)
 
     def note_covered_prefix(self, room: int, pages: int) -> None:
-        """Record the prompt pages ``room`` resumes from without a recall, as
-        every rank agreed (prefill_dram_prefix_puller.PrefillDramPrefixPuller)."""
+        """Record the prompt pages ``room`` resumes from without a recall: as
+        every rank agreed (prefill_dram_prefix_puller.PrefillDramPrefixPuller),
+        or as a pipeline stage matched them in the room's first slot in the
+        bootstrap queue, where every stage's tree is the same
+        (stage_prefill_ops.StageRecallOps.covered)."""
         with self._lock:
             self._covered_pages[room] = pages
 

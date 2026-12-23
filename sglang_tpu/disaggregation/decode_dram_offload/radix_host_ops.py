@@ -13,6 +13,7 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.common import page_align_floor
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
@@ -43,6 +44,20 @@ def offer_limit(*, req: Any, page_size: int) -> int:
     """Longest prompt prefix worth offering: the prefill computes at least the
     last prompt token."""
     return page_align_floor(len(req.origin_input_ids) - 1, page_size)
+
+
+def covered_pages(cache: Any, *, req: Any, page_size: int) -> int:
+    """The prompt pages the request resumes from without a recall: this
+    engine's device and host match up to the longest prefix a decode can
+    offer. An offer no longer than that brings the request nothing. Matching
+    can split a node, so every rank, or pipeline stage, of the engine matches
+    at the same point."""
+    tokens = offer_limit(req=req, page_size=page_size)
+    if tokens <= 0:
+        return 0
+    key = prefix_radix_key(req=req, num_tokens=tokens)
+    match = cache.match_prefix(MatchPrefixParams(key=key))
+    return (match.device_prefix_len + match.host_hit_length) // page_size
 
 
 def _path_to_root(cache: Any, node: Any) -> Iterator[Any]:

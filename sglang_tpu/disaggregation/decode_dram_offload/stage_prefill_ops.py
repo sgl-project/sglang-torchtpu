@@ -35,6 +35,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher im
     victim_transfer_id,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
+    covered_pages,
     host_page_ids,
     host_pages,
     insert_host_prefix,
@@ -1306,6 +1307,9 @@ class StageRecallOps:
         self._queued = queued
         self._window_pages = ctx.window_tokens // ctx.page_size
         self._offered: Dict[int, Tuple[List[int], List[int]]] = {}
+        # Room -> the prompt pages its request resumes from without a recall,
+        # matched once, at the room's first slot in the bootstrap queue.
+        self._covered_pages: Dict[int, int] = {}
         self._pulls: Dict[int, _Pull] = {}
         # Room -> (request, node, receipt) of a committed pull.
         self._pins: Dict[int, Tuple[Any, Any, Any]] = {}
@@ -1327,6 +1331,10 @@ class StageRecallOps:
                 # votes a recall too slow shows why, with or without a trace.
                 "pull_fixed_ms",
                 "pull_page_us",
+                # Offers dropped without a vote, as covered: as they arrived
+                # (the channel's listener thread) or at the room's first slot
+                # (``decline``).
+                "filtered_offers",
             ),
             0,
         )
@@ -1344,7 +1352,21 @@ class StageRecallOps:
                 return req
         return None
 
-    def offer(self, room: int) -> int:
+    def covered(self, room: int) -> int:
+        covered = self._covered_pages.get(room)
+        if covered is None:
+            req = self._req(room)
+            covered = (
+                covered_pages(self._ctx.cache, req=req, page_size=self._ctx.page_size)
+                if req is not None
+                else 0
+            )
+            self._covered_pages[room] = covered
+            # From here on the channel drops a covered offer as it arrives.
+            self._ctx.channel.note_covered_prefix(room, covered)
+        return covered
+
+    def held_offer(self, room: int) -> int:
         if room not in self._offered:
             offer = self._ctx.channel.take_prefix_offer(room)
             if offer is None:
@@ -1357,6 +1379,28 @@ class StageRecallOps:
                     pages=len(offer[0]),
                     swa_pages=len(offer[1]),
                 )
+        return len(self._offered[room][0])
+
+    def decline(self, room: int) -> None:
+        offered = self._offered.pop(room, None)
+        if self._tracer is not None and offered is not None:
+            self._tracer.emit(
+                "recall_decision",
+                room=room,
+                pages=len(offered[0]),
+                decision="filtered",
+                covered=self._covered_pages.get(room),
+            )
+        self._ctx.channel.decline_prefix_offer(room)
+        self._count_filtered_offers()
+
+    def _count_filtered_offers(self) -> None:
+        # The channel counts the drops of both threads.
+        self.stats["filtered_offers"] = self._ctx.channel.filtered_offers
+
+    def offer(self, room: int) -> int:
+        if not self.held_offer(room):
+            return 0
         blocks, swa_blocks = self._offered[room]
         req = self._req(room)
         if req is None:
@@ -1715,6 +1759,12 @@ class StageRecallOps:
         for rooms in (self._offered, self._limit_s, self._traced_votes):
             for room in [room for room in rooms if room not in queued]:
                 del rooms[room]
+        # Matched again if the request comes back; queue membership is the
+        # same on every stage at a slot.
+        for room in [room for room in self._covered_pages if room not in queued]:
+            del self._covered_pages[room]
+            self._ctx.channel.forget_covered_prefix(room)
+        self._count_filtered_offers()
 
     def holds_host_landing_pages(self) -> bool:
         return bool(self._pulls)
@@ -1723,6 +1773,9 @@ class StageRecallOps:
         if self._pulls:
             raise RuntimeError("stage recalls are in flight; the engine is not idle")
         self._offered.clear()
+        for room in self._covered_pages:
+            self._ctx.channel.forget_covered_prefix(room)
+        self._covered_pages.clear()
         for room, (_, node, receipt) in list(self._pins.items()):
             del self._pins[room]
             self._ctx.cache.dec_host_lock_ref(node, receipt)

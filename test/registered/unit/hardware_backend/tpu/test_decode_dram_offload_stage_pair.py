@@ -814,11 +814,15 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
     def test_no_stage_pulls_what_every_stage_still_holds(self):
         pair = _Pair(self)
         self._stored_then_returning(pair, evict=False)
-        # Offer, then who lacks it, then the request's own bootstrap vote.
-        pair.ring_step(3 * LAG + 4, ready={"rid-7"})
+        # No vote: every stage drops the covered offer in the room's first
+        # slot, and the request leaves bootstrap in the next
+        # (test_decode_dram_offload_stage_covered_offer.py).
+        pair.ring_step(2, ready={"rid-7"})
         for stage in pair.stages:
             self.assertEqual(stage.host.transfer.reads, {})
-            self.assertEqual(stage.extension.workers.recall.stats["held"], 1)
+            stats = stage.extension.workers.recall.stats
+            self.assertEqual((stats["offers"], stats["held"]), (0, 0))
+            self.assertEqual(stage.extension.recall.stats["filtered_offers"], 1)
         self.assertIn((0, ["rid-7"]), pair.popped)
 
     def test_the_decodes_answer_decides_a_push_whose_registration_went_unread(self):
