@@ -9,6 +9,7 @@ dirty tensors (H2D) to SGLang's existing online weight loader.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
@@ -79,7 +80,7 @@ def _parse_host_port(addr: str) -> tuple[str, int]:
         host, port_s = addr.rsplit(":", 1)
         if ":" in host:
             raise ValueError(f"Invalid relay_next_addr={addr!r}")
-    if not host or host.strip() != host or any(ch.isspace() for ch in host):
+    if not host or host.strip() != host or any(ch.isspace() or ch in "[]" for ch in host):
         raise ValueError(f"Invalid relay_next_addr host in {addr!r}")
     if not port_s.isascii() or not port_s.isdigit():
         raise ValueError(f"Invalid relay_next_addr port in {addr!r}")
@@ -91,6 +92,13 @@ def _parse_host_port(addr: str) -> tuple[str, int]:
 
 def _format_host_port(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _canonical_host(host: str) -> str:
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return host
 
 
 def _tensor_nbytes(spec: ReceiveSpec) -> int:
@@ -479,12 +487,14 @@ class TpuDeltaReceiver:
 
     def _validate_relay_next_addr(self, relay_next_addr: Any) -> tuple[str, int]:
         host, port = _parse_host_port(relay_next_addr)
-        if self._server is not None and (host, port) == tuple(
-            self._server.server_address[:2]
-        ):
-            raise ValueError(
-                f"relay_next_addr={relay_next_addr!r} must not equal self data_addr"
-            )
+        if self._server is not None:
+            self_host, self_port = self._server.server_address[:2]
+            if port == self_port and _canonical_host(host) == _canonical_host(
+                self_host
+            ):
+                raise ValueError(
+                    f"relay_next_addr={relay_next_addr!r} must not equal self data_addr"
+                )
         return host, port
 
     def _abort_relay_sock(self, active: _ActiveSync | None = None) -> None:
