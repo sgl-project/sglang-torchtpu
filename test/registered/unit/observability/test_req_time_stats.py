@@ -50,8 +50,9 @@ class TestOutputTimeStatsKeepUnsetStamps(CustomTestCase):
         with mock.patch.object(rts, "global_diff_realtime_monotonic", 1_000_000.0):
             sent = _round_trip(stats.to_output_time_stats())
 
-        self.assertIsNone(sent.prefill_finished_time)
-        self.assertNotIn("prefill_finished_time", sent.to_meta_info())
+        for unset in ("prefill_finished_time", "decode_prebuilt_finish_time"):
+            self.assertIsNone(getattr(sent, unset))
+            self.assertNotIn(unset, sent.to_meta_info())
         self.assertAlmostEqual(sent.forward_entry_time, 1_000_123.456)
 
     def test_metrics_disabled_sends_no_time_stats(self):
