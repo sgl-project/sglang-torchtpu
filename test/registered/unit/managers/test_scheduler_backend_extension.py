@@ -115,6 +115,52 @@ class TestSchedulerExtensionDefaults(CustomTestCase):
             )
         )
 
+    def test_early_send_defaults_record_stream_event_only_under_overlap(self):
+        ext = SchedulerExtension()
+        self.assertIsNone(ext.update_early_send_inflight_writes(Mock(), None))
+        self.assertIsNone(ext.update_early_send_inflight_writes(Mock(), Mock()))
+
+        recorded = []
+
+        class _Event:
+            def record(self, stream):
+                recorded.append(stream)
+
+        stream = object()
+        device_module = Mock(Event=Mock(side_effect=_Event))
+
+        # Overlap off: no stream event recorded, cached_end unchanged.
+        sender_no_overlap = Mock(_early_send_wait_event=None)
+        req_no_overlap = Mock(disagg_kv_sender=sender_no_overlap)
+        sched_no_overlap = Mock(
+            enable_overlap=False,
+            device_module=device_module,
+            forward_stream=stream,
+        )
+        self.assertEqual(
+            ext.prepare_cached_prefix_early_send(sched_no_overlap, req_no_overlap, 32),
+            32,
+        )
+        self.assertIsNone(sender_no_overlap._early_send_wait_event)
+        self.assertEqual(recorded, [])
+
+        # Overlap on: records forward_stream event on sender, cached_end unchanged.
+        sender_overlap = Mock(_early_send_wait_event=None)
+        req_overlap = Mock(disagg_kv_sender=sender_overlap)
+        sched_overlap = Mock(
+            enable_overlap=True,
+            device_module=device_module,
+            forward_stream=stream,
+        )
+        self.assertEqual(
+            ext.prepare_cached_prefix_early_send(
+                sched_overlap, req_overlap, 64, hicache_load_page_ids=Mock()
+            ),
+            64,
+        )
+        self.assertIsInstance(sender_overlap._early_send_wait_event, _Event)
+        self.assertEqual(recorded, [stream])
+
 
 if __name__ == "__main__":
     unittest.main()
