@@ -1084,6 +1084,28 @@ class TestTpuDeltaReceiver(CustomTestCase):
                     payload={**payload, "transfer_timeout_s": True},
                 )
 
+    def test_registration_includes_stream_id(self) -> None:
+        stream_id = uuid.uuid4().hex
+        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        with patch.object(tpu_delta_receiver, "_register_endpoint") as mock_reg:
+            receiver = tpu_delta_receiver.TpuDeltaReceiver(
+                model=model,
+                controller_address="127.0.0.1:1234",
+                job_name="eng0",
+                stream_id=stream_id,
+                weight_shapes={"w": [4, 4]},
+                weight_dtypes={"w": "bfloat16"},
+                tp_size=1,
+                tp_rank=0,
+                ep_size=1,
+                ep_rank=0,
+                bind_ip="127.0.0.1",
+                register_with_controller=True,
+            )
+            self.addCleanup(receiver.shutdown)
+        mock_reg.assert_called_once()
+        self.assertEqual(mock_reg.call_args.args[1]["stream_id"], stream_id)
+
     def test_handler_parallelism_validation(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
         ctx = PluginWeightUpdateContext(
