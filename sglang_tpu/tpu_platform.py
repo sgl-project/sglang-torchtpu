@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Type
 import torch
 
 from sglang._lazy_import import LazyImport
+from sglang.srt.arg_groups.choices import add_disagg_dcp_transfer_backend_choices
 from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
 from sglang.srt.environ import envs
 from sglang.srt.platforms.device_mixin import PlatformEnum
@@ -24,6 +25,10 @@ from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 # sglang import, which loads this module before dp_replicas defines its names.
 from sglang_tpu import dp_replicas, shared_slice
 from sglang_tpu._logging import get_logger
+from sglang_tpu.disaggregation import (
+    TPU_DISAGG_TRANSFER_BACKEND,
+    is_tpu_sync_transfer_backend,
+)
 from sglang_tpu.tpu_dma_hicache import (
     TPU_HICACHE_IO_BACKEND,
     canonical_tpu_dma_hicache_backend,
@@ -70,7 +75,6 @@ def _resolve_tpu_disagg_transfer_backend(server_args: ServerArgs) -> None:
         declare_resolution,
         resolving_view,
     )
-    from sglang_tpu.disaggregation import TPU_DISAGG_TRANSFER_BACKEND
 
     cfg = resolving_view(server_args)
     backend = cfg.disaggregation_transfer_backend
@@ -135,6 +139,11 @@ def _resolve_tpu_pd_transfer_backend_hook(server_args, previous):
     if cfg.device == "tpu":
         _resolve_tpu_disagg_transfer_backend(server_args)
     previous(server_args)
+
+
+# Core checks a DCP decode's transfer backend after the hook above has turned
+# 'raiden' into 'tpu-sync'.
+add_disagg_dcp_transfer_backend_choices([TPU_DISAGG_TRANSFER_BACKEND])
 
 
 def _resolve_tpu_hicache_io_backend(server_args: ServerArgs) -> None:
@@ -377,7 +386,6 @@ def _check_block_major_supported(server_args) -> None:
 
 
 def _check_block_major_disaggregation(cfg) -> None:
-    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
     from sglang_tpu.envs import envs as tpu_envs
 
     if not is_tpu_sync_transfer_backend(cfg.disaggregation_transfer_backend):
@@ -867,8 +875,6 @@ def _validate_raiden_optimistic_prefill(
     transfer_backend: str,
     optimistic_prefill_attempts: int,
 ) -> None:
-    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
-
     if (
         disaggregation_mode == "null"
         or not is_tpu_sync_transfer_backend(transfer_backend)
@@ -1025,7 +1031,6 @@ def _validate_kpool_raw_ring(cfg) -> None:
     """The pooled indexer's raw ring (SGLANG_TPU_DSA_KPOOL_RAW_RING) keeps raw
     rows by request slot, not by page, so nothing that moves pages can carry an
     open pool's raw rows, and an unchunked prefill would overrun the ring."""
-    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
     from sglang_tpu.envs import envs as tpu_envs
 
     if not tpu_envs.SGLANG_TPU_DSA_KPOOL_RAW_RING.get():
@@ -1346,7 +1351,7 @@ def _validate_decode_context_parallel(server_args) -> None:
         sharded_index_pd = (
             cfg.disaggregation_mode == "decode"
             and cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
-            and cfg.disaggregation_transfer_backend == "raiden"
+            and is_tpu_sync_transfer_backend(cfg.disaggregation_transfer_backend)
             and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
             and tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get()
         )
@@ -1355,7 +1360,7 @@ def _validate_decode_context_parallel(server_args) -> None:
                 "--disaggregation-mode with --decode-context-parallel-size > 1 "
                 "on TPU requires --disaggregation-mode decode, "
                 f"--attention-backend {_DCP_SPARSE_MLA_BACKEND}, "
-                "--disaggregation-transfer-backend raiden, "
+                f"--disaggregation-transfer-backend {TPU_DISAGG_TRANSFER_BACKEND}, "
                 "SGLANG_RAIDEN_PIPELINE_TRANSFER=1, and "
                 "SGLANG_TPU_DCP_SHARDED_INDEX=1 "
                 f"(got mode={cfg.disaggregation_mode!r}, "

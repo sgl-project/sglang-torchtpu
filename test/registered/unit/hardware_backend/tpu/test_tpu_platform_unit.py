@@ -290,6 +290,24 @@ class TestMuseSparkFreeSwaSlotsHook(CustomTestCase):
             )
 
 
+class TestTpuPdDcpDecodeTransferBackend(CustomTestCase):
+    """A DCP decode passes core's P/D check under tpu-sync and its deprecated
+    'raiden' name, which the TPU resolution turns into tpu-sync first."""
+
+    def test_dcp_decode_resolves_to_tpu_sync(self):
+        for backend in ("tpu-sync", "raiden"):
+            with self.subTest(backend=backend):
+                args = ServerArgs(model_path="dummy", device="tpu")
+                args.disaggregation_mode = "decode"
+                args.disaggregation_transfer_backend = backend
+                args.dcp_size = 8
+                run_hook(handle_pd_disaggregation, args)
+                self.assertEqual(
+                    resolution_result(args, "disaggregation_transfer_backend"),
+                    "tpu-sync",
+                )
+
+
 class TestTpuPlatformIdentity(CustomTestCase):
     """Platform identity and capability flags."""
 
