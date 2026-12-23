@@ -636,6 +636,8 @@ def _use_global_shallow(k: KernelCtx, geo) -> bool:
     (``[128, 4096]`` bf16), per-row anchor/denominator scratch, and chunk-0 F32 prologue
     scores with zero extra VMEM.
     """
+    if tpu_envs.SGLANG_TPU_MUSE_MK_DEV_GLOBAL_SHALLOW.get() == 0:
+        return False
     c = k.c
     cpt_g = geo.cp * k.ps
     return bool(
