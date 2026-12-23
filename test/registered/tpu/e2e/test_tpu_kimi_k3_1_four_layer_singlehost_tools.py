@@ -175,6 +175,12 @@ def chat(**body) -> dict:
     return response.json()["choices"][0]
 
 
+def constrained(kind: str, value: str, bias: dict | None) -> dict:
+    return {"max_new_tokens": MAX_TOKENS, kind: value} | (
+        {"logit_bias": bias} if bias else {}
+    )
+
+
 def generate(sampling: dict, text: str = "My phone number is") -> dict:
     response = _post(
         "/generate",
@@ -343,8 +349,7 @@ class TestKimiK31FourLayerTools(TPULauncherTestCase):
         answer = json.loads(choice["message"]["content"])
         self.assertEqual(schema_failures(answer, ANSWER_SCHEMA), [])
 
-    def test_every_generated_token_is_admitted(self):
-        """The served mask, checked token by token against a fresh matcher."""
+    def constrained_cases(self) -> dict:
         from sglang.srt.entrypoints.openai.protocol import Tool
         from sglang.srt.function_call.kimik3_structural_tag import (
             get_kimik3_structural_tag,
@@ -353,18 +358,18 @@ class TestKimiK31FourLayerTools(TPULauncherTestCase):
         tag = get_kimik3_structural_tag(
             [Tool(**tool) for tool in TOOLS], tool_choice="required"
         ).model_dump_json(by_alias=True)
-        cases = {
+        return {
             "regex": ("regex", PHONE_REGEX, None),
             "json_schema": ("json_schema", json.dumps(ANSWER_SCHEMA), self.steer_json),
             "structural_tag": ("structural_tag", tag, self.steer_calls),
         }
+
+    def test_every_generated_token_is_admitted(self):
+        """The served mask, checked token by token against a fresh matcher."""
+        cases = self.constrained_cases()
         with ThreadPoolExecutor(len(cases) + 3) as pool:
             served = {
-                label: pool.submit(
-                    generate,
-                    {"max_new_tokens": MAX_TOKENS, kind: value}
-                    | ({"logit_bias": bias} if bias else {}),
-                )
+                label: pool.submit(generate, constrained(kind, value, bias))
                 for label, (kind, value, bias) in cases.items()
             }
             # Plain requests in the same batches.
@@ -390,10 +395,18 @@ class TestKimiK31FourLayerTools(TPULauncherTestCase):
         self.assertRegex(results["regex"]["text"], f"^{PHONE_REGEX}$")
 
     def test_zz_plain_output_unchanged_and_no_steady_state_compiles(self):
-        """Runs last: the same traffic again compiles nothing heavy."""
-        baseline = {BASE_URL: fetch_recompilation_snapshot(BASE_URL)}
-        self.test_every_generated_token_is_admitted()
-        self.test_tool_choice_required_and_named()
+        """Runs last: the same requests again compile nothing heavy.
+
+        A batch's programs depend on how many requests share it, and concurrent
+        requests batch differently from run to run, so every request goes alone:
+        a first pass loads or compiles its programs, the second must not compile.
+        """
+        for repeat in range(2):
+            if repeat:
+                baseline = {BASE_URL: fetch_recompilation_snapshot(BASE_URL)}
+            for kind, value, bias in self.constrained_cases().values():
+                generate(constrained(kind, value, bias))
+            self.test_tool_choice_required_and_named()
         failures = check_no_serving_recompilation(
             BASE_URL, baseline=baseline, only_heavy=True, fail_on_cache_load=False
         )
