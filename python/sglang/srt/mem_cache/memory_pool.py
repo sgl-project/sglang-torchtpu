@@ -4404,6 +4404,12 @@ class HybridLinearKVPool(KVCache):
 
     cpu_copy_carries_mamba = True
 
+    @property
+    def copies_pages_to_host(self) -> bool:
+        """Whether a retracted request's pages can be copied to host
+        (retraction_needs_rebootstrap): as its full-attention pool says."""
+        return getattr(self.full_kv_pool, "copies_pages_to_host", True)
+
     def __init__(
         self,
         size: int,
