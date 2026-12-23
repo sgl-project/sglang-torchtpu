@@ -216,11 +216,11 @@ PREFILL_CONFIG["runtime_env"].update(
         "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST": os.environ.get(
             "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST", "1"
         ),
-        # Slice long closing transfers into 128-page (32k-token) chunks alongside
-        # 2 Decode pull lanes (max 256 pages = 64k tokens in flight per Decode)
-        # to cut P0 result->release HBM hold time without stalling copy_done_sync.
+        # Cut long closing transfers into 64-page (16k-token) slices alongside
+        # serialized Decode H2D pulls (1 worker, 1 inflight pull) so H2D waves
+        # never monopolize DMA and stall Decode D2H copy_done_sync.
         "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES": os.environ.get(
-            "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES", "128"
+            "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES", "64"
         ),
         "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS": os.environ.get(
             "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS", "524288"
@@ -262,6 +262,9 @@ for _opt_prefill_env in (
     "SGLANG_TPU_DRAM_OFFLOAD_PUSH_SWA_FREE_WINDOWS",
     "SGLANG_TPU_DRAM_OFFLOAD_MAX_INFLIGHT",
     "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES",
+    "SGLANG_TPU_PP_CHUNK_TARGET_MS",
+    "SGLANG_TPU_PP_CHUNK_SPREAD",
+    "SGLANG_TPU_PP_CHUNK_SLACK",
 ):
     if os.environ.get(_opt_prefill_env):
         PREFILL_CONFIG["runtime_env"][_opt_prefill_env] = os.environ[_opt_prefill_env]
@@ -306,15 +309,15 @@ DECODE_CONFIG["runtime_env"].update(
         **_COMMON_ENVS,
         "SGLANG_RAIDEN_PIPELINE_TRANSFER": "1",
         "SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE": "8",
-        # Allow 2 concurrent Raiden H2D pull lanes (2 workers, 2 inflight pulls)
-        # paired with Prefill's 128-page slices (256 pages max in flight) so P0
-        # drains finished HBM quickly while staying well below the DMA stall wall.
+        # Keep Raiden H2D pulls serialized (1 worker, 1 inflight pull) alongside
+        # Prefill's 64-page slices: (128, 2, 2) gave zero result->release win
+        # while triggering ~400 TP0 copy_done_sync stalls (p99=141ms) on D1.
         "SGLANG_RAIDEN_PIPELINE_COORD_WORKERS": os.environ.get(
             "RAIDEN_PIPELINE_COORD_WORKERS",
-            os.environ.get("SGLANG_RAIDEN_PIPELINE_COORD_WORKERS", "2"),
+            os.environ.get("SGLANG_RAIDEN_PIPELINE_COORD_WORKERS", "1"),
         ),
         "SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS": os.environ.get(
-            "SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS", "2"
+            "SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS", "1"
         ),
         "SGLANG_TPU_DRAM_OFFLOAD_DECODE_LANDING_CADENCE": os.environ.get(
             "SGLANG_TPU_DRAM_OFFLOAD_DECODE_LANDING_CADENCE", "64"
