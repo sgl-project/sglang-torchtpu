@@ -977,6 +977,144 @@ class TpuEnvs:
     # HOST_CEILING_CUT.
     SGLANG_TPU_DSV41_INGEST_STRIDE = EnvInt(1)
 
+    # TPU prefill admission, DP/ingress SHM, sampling, and runtime hooks
+    # TpuSampler: an all-stochastic, temperature-only full-vocabulary sample (no
+    # filter, seed, logprob, mask capture, penalty, bias, processor, grammar or
+    # TP-deterministic draw) runs the temperature softmax and the exponential race
+    # as one compiled program instead of the eager divide / softmax / copy into the
+    # [cap, V] logits plus the compiled race. Needs
+    # SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS (the compiled race it
+    # replaces): warmed per extend row bucket by warmup_sample_draw_rows; other
+    # forms keep the existing path. Token ids are bitwise flag off's on CPU; on TPU
+    # the fused softmax may reduce in another order. The
+    # probabilities are no longer written back into the logits (nothing reads
+    # them in this case). Off: no change.
+    SGLANG_TPU_DSV41_FUSED_TEMPERATURE_DRAW = EnvBool(False)
+    # Precompile the exponential-race draw at every extend sampling bucket (full
+    # vocabulary and gathered top-k width) ahead of the spec worker's sampler
+    # warmup, so those draws run the compiled program instead of compiling the
+    # eager one at serving time. Same per-row distribution; different draws.
+    SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS = EnvBool(False)
+    # /metrics renders in a helper process, off the serving event loop
+    # (sglang_tpu/hooks/metrics_offloop.py). A render slower than this is answered
+    # 503 and the helper restarted.
+    SGLANG_TPU_METRICS_RENDER_TIMEOUT_S = EnvFloat(10.0)
+    # DP routing by pending uncached prompt tokens (dp_prompt_backlog.py,
+    # hooks/dp_prompt_backlog.py). 0 disables. m > 0: leave the stock rank when its
+    # backlog exceeds the least backlogged rank's by more than m x the prompt.
+    SGLANG_TPU_DP_PROMPT_BACKLOG_MARGIN = EnvFloat(0.0)
+    # Treat routed_dp_rank (X-Data-Parallel-Rank) as an affinity hint: prompts no
+    # rank holds may go to a less backlogged rank, continuations follow the rank
+    # holding them. False keeps it a hard route.
+    SGLANG_TPU_DP_PROMPT_BACKLOG_ROUTED = EnvBool(False)
+    # Unrouted prompts of >= one radix page (and >= 256 tokens) take the routed
+    # continuation rules, hinted at the rank with the fewest requests in flight
+    # (prefix affinity without X-Data-Parallel-Rank). Needs MARGIN > 0. False
+    # keeps the existing unrouted rule (stock rank plus the backlog move).
+    SGLANG_TPU_DP_PROMPT_BACKLOG_UNROUTED = EnvBool(False)
+    # Backlog router's routed-prompt index per rank, in multiples of the rank's
+    # KV pool (it records dispatches, not cache contents; larger keeps stale
+    # holders longer).
+    SGLANG_TPU_DP_PROMPT_BACKLOG_INDEX_POOL_MULT = EnvFloat(4.0)
+    # Cold placement (dp_prompt_backlog.py; needs MARGIN > 0): a new prompt with no
+    # cache on its hint moves off a rank scoring >= this many live requests
+    # (running + min(2, pending)) to one at least 1 lower. 0 disables.
+    SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_LIVE = EnvInt(0)
+    # Cold placement: a target's backlog may exceed the chosen rank's by at most
+    # this many uncached prompt tokens.
+    SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_SLACK_TOKENS = EnvInt(1024)
+    # Cold placement: at most this many pending prompts (waiting + sends since the
+    # snapshot) count toward a rank's live score; -1 counts them all.
+    SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_PENDING_CAP = EnvInt(2)
+    # Cold placement: move only to a rank with no more pending prompts than the
+    # chosen rank (keeps short new prompts off deeper queues).
+    SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_QUEUE_GUARD = EnvBool(False)
+    # Exchange the per-step DP MLP-sync rows through shared memory instead of
+    # gloo when every DP rank runs on one x86 host (dp_sync_shm.py).
+    SGLANG_TPU_DP_SYNC_SHM = EnvBool(False)
+    # Scheduler ingress under DP attention (hooks/ingress_shm.py): the control-request
+    # broadcast's empty/non-empty handshake through shared memory (same tp_group, src and
+    # result; NOT dp_attention_local_control_broadcast) and a one-poll idle check before
+    # TP0's zmq drain.
+    SGLANG_TPU_INGRESS_SHM = EnvBool(False)
+    # Prefill attention-work cap per DP rank (attn_work_cap.py,
+    # hooks/attn_work_cap.py), in token pairs: while any DP rank decodes, a
+    # rank's prefill chunks keep sum n * (ctx + n / 2) <= W. 0 disables.
+    SGLANG_DP_ATTN_WORK_CAP = EnvInt(0)
+    # Turn --schedule-policy fcfs into shortest-prefill-first (fewest uncached
+    # prompt tokens first, ties by arrival). Other policies are left alone.
+    SGLANG_PREFILL_SPF = EnvBool(False)
+    # Keep core's shortest-prefill-first hold-back of a resumed chunked request
+    # but leave out a waiting request whose hold was wasted (the chunk ran
+    # shortened, the request was not admitted) MAX_IDLE_PASSES passes in a
+    # row, and hold nothing after 2 x MAX_IDLE_PASSES wasted passes in a row,
+    # each for 16 productive passes doubling per repeat up to 256
+    # (spf_holdback.py). Off: core's hold-back. MAX_IDLE_PASSES 4 bounds the
+    # waste at about 4 x 0.4 s on an idle DP rank per window while a request
+    # refused for a passing reason (memory, a load-back) still gets retries;
+    # 0 turns the fix off.
+    SGLANG_TPU_SPF_HOLDBACK_FIX = EnvBool(False)
+    SGLANG_TPU_SPF_HOLDBACK_MAX_IDLE_PASSES = EnvInt(4)
+    # Price shortest-prefill-first's hold-back as admission will: each reserved
+    # waiting request also costs the encoder-SWA replay rows it pays when
+    # admitted, and at most prefill_max_requests - 1 requests reserve (the
+    # chunk takes one slot). With the hold-back fix above also set, the fix
+    # backs off from this pricing (spf_admission_reserve.py).
+    SGLANG_TPU_SPF_ADMISSION_RESERVE = EnvBool(False)
+    # Age promotion for shortest-prefill-first (spf_age_guard.py): a waiting
+    # request older than this many seconds moves to the front of the queue,
+    # oldest first (conditional progress, not a hard wall-clock bound). A safety
+    # guard for aging 0, not a tuning lever. 0 disables; inert with
+    # SGLANG_TPU_SRPT_PREFILL (own age guard) and when ranks share a queue.
+    SGLANG_TPU_SPF_AGE_GUARD_S = EnvFloat(0.0)
+    # With SGLANG_TPU_SPF_AGE_GUARD_S on: a waiting request with at least
+    # SGLANG_TPU_SPF_AGE_GUARD_BIG_TOKENS uncached prompt tokens is promoted
+    # already after this many seconds (a giant prompt waits behind every shorter
+    # one, then still pays its own long prefill). Same promotion, earlier
+    # deadline; all promoted requests stay oldest first. 0 disables.
+    SGLANG_TPU_SPF_AGE_GUARD_BIG_S = EnvFloat(0.0)
+    SGLANG_TPU_SPF_AGE_GUARD_BIG_TOKENS = EnvInt(150_000)
+    # Shortest-remaining-first prefill (srpt_prefill.py, hooks/srpt_prefill.py):
+    # each pass orders the waiting prompts and the chunked one by uncached
+    # tokens left; shorter whole-fit prompts run before the chunked request,
+    # whose chunk may drop to 0 (it waits, keeping its KV), and a shorter
+    # prompt that does not fit whole takes the chunk slot: the chunked request
+    # returns to the queue with its prefix locked in the tree. Needs
+    # SGLANG_PREFILL_SPF=1; replaces the SPF hold-back (and the two knobs above).
+    SGLANG_TPU_SRPT_PREFILL = EnvBool(False)
+    # Displace the chunked request only for a prompt shorter than this
+    # fraction of its remaining tokens (each displacement replays its encoder
+    # tail on resume). 1.0: any shorter prompt.
+    SGLANG_TPU_SRPT_PREFILL_DISPLACE_MAX_FRAC = EnvFloat(0.5)
+    # A partially prefilled request that made no progress this many passes in
+    # a row runs first (its slot back). 0 disables.
+    SGLANG_TPU_SRPT_PREFILL_GUARD_PASSES = EnvInt(8)
+    # ... or that was held out this many seconds in total. 0 disables.
+    SGLANG_TPU_SRPT_PREFILL_DISPLACE_CAP_S = EnvFloat(30.0)
+    # Any waiting request this many seconds past arrival runs first (when no
+    # partial is overdue). 0 disables.
+    SGLANG_TPU_SRPT_PREFILL_AGE_GUARD_S = EnvFloat(0.0)
+    # When to return a displaced chunked request: "auto" in the same pass if
+    # no launched step carries it, else park it one pass first; "two_pass"
+    # always parks one pass (a TTFT-for-interactivity trade, like a longer
+    # prefill-decode interval).
+    SGLANG_TPU_SRPT_PREFILL_RELEASE_MODE = EnvStr("auto")
+    # Rank by remaining tokens / (1 + wait / tau), so a waiting prompt gradually
+    # overtakes fresh, slightly shorter ones (tau in seconds). 0: plain remaining.
+    SGLANG_TPU_SRPT_PREFILL_AGED_KEY_TAU_S = EnvFloat(0.0)
+    # Bill every prefill admission's compute budget (the per-rank chunk budget) by
+    # the raw rows it runs and admit a request whole when its raw extend fits,
+    # not only encoder-replay hits (hooks/replay_chunk_fit.py). KV reservations
+    # stay page-ceiled and chunk cuts stay on the cut grid (SGLANG_TPU_CHUNK_GRID).
+    SGLANG_TPU_RAW_CHUNK_BILLING = EnvBool(False)
+    # Grid (tokens) that chunked-prefill cuts land on: 0 = the KV page (core).
+    # An even divisor of the page (e.g. 128) recovers the sub-page cut floor; the
+    # next chunk then resumes mid-page in its own KV page (sglang_tpu/chunk_grid.py).
+    SGLANG_TPU_CHUNK_GRID = EnvInt(0)
+    # Bitwise host-only steady-decode fast path + cross-rank NUMA/thread
+    # affinity fix (cpu_pinning and related host paths). Default off.
+    SGLANG_TPU_DSV41_HOST3_FAST = EnvBool(False)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(
@@ -1023,3 +1161,9 @@ def host_ceiling_ingest_stride() -> int:
         val = int(envs.SGLANG_TPU_DSV41_INGEST_STRIDE.get() or 0)
         return val if val >= 2 else 1
     return 1
+
+
+def host3_fast_enabled() -> bool:
+    """Whether ``SGLANG_TPU_DSV41_HOST3_FAST`` (bitwise host-only steady-decode
+    fast path + cross-rank NUMA/thread affinity fix) is active. Default off."""
+    return bool(envs.SGLANG_TPU_DSV41_HOST3_FAST.get())
