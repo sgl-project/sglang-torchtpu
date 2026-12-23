@@ -245,11 +245,12 @@ _prefill_env["LIBTPU_INIT_ARGS"] = " ".join(
     + ["--xla_tpu_offload_gather_to_sparsecore=true"]
 )
 
+_DECODE_MIN_BS = max(1, int(os.environ.get("DECODE_MIN_BS", "1")))
 _DECODE_BS = sorted(
     {
         b
         for b in (1, 2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 48, 64)
-        if b <= DECODE_MAX_RUNNING
+        if _DECODE_MIN_BS <= b <= DECODE_MAX_RUNNING
     }
     | {DECODE_MAX_RUNNING}
 )

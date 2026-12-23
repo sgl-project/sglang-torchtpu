@@ -31,8 +31,16 @@ _SWA = ComponentType.SWA
 
 def prefix_radix_key(*, req: Any, num_tokens: int) -> RadixKey:
     """The tree key of the request's first ``num_tokens`` prompt tokens of KV."""
+    origin_ids = req.origin_input_ids
+    if isinstance(origin_ids, array) and origin_ids.typecode == "q":
+        return RadixKey(
+            token_ids=origin_ids,
+            extra_key=req.extra_key,
+            limit=num_tokens,
+            cache_salt=req.cache_salt,
+        )
     return RadixKey(
-        token_ids=array("q", req.origin_input_ids[:num_tokens]),
+        token_ids=array("q", origin_ids[:num_tokens]),
         extra_key=req.extra_key,
         cache_salt=req.cache_salt,
     )

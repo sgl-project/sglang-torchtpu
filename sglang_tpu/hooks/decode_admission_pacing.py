@@ -155,11 +155,18 @@ def _probe_hbm_prefix_len(tree_cache: Any, req: Any) -> int | None:
         cache_salt=getattr(req, "cache_salt", None),
     )
     key, _ = key.maybe_to_bigram_view(bool(getattr(tree_core, "is_eagle", False)))
-    if len(key) == 0:
+    aligned_len = (len(key) // page_size) * page_size
+    if aligned_len <= 0:
         return 0
-    key = key.page_aligned(page_size)
-    if len(key) == 0:
-        return 0
+    # Cap via ``limit`` instead of ``page_aligned()`` slicing so probing dozens
+    # of 100k-600k queued prompts on Decode MainThread stays O(1) zero-copy.
+    key = RadixKey(
+        key.token_ids,
+        key.extra_key,
+        is_bigram=key.is_bigram,
+        limit=aligned_len + (1 if key.is_bigram else 0),
+        cache_salt=key.cache_salt,
+    )
     node = root
     offset = 0
     matched = 0
@@ -363,6 +370,8 @@ def make_prealloc_inflight_cap(
             pp_good_rids: Any = None,
             pp_bad_rids: Any = None,
         ) -> None:
+            if total_budget == 0:
+                return
             queue_obj = getattr(self, "queue", None)
             if not queue_obj or not hasattr(queue_obj, "items"):
                 return
@@ -390,7 +399,7 @@ def make_prealloc_inflight_cap(
                 tree_cache = getattr(self.scheduler, "tree_cache", None)
 
             cold_candidates: list[tuple[int, int, int, str]] = []
-            item_info: dict[str, tuple[bool, int, int]] = {}
+            item_info: dict[str, tuple[bool, int, int, bool]] = {}
             for dr in items:
                 req = dr.req
                 rid = req.rid
@@ -399,6 +408,14 @@ def make_prealloc_inflight_cap(
                     state.next_arrival += 1
                     state.first_seen_dispatch[rid] = state.dispatch_count
                 prompt_len = len(req.origin_input_ids)
+                is_ready = (
+                    bool(dr.waiting_for_input)
+                    and not _is_aborted(req)
+                    and (rids_to_check is None or rid in rids_to_check)
+                )
+                if not is_ready:
+                    item_info[rid] = (False, prompt_len, state.arrival_seq[rid], False)
+                    continue
                 if prompt_len <= cold_threshold:
                     is_heavy_cold = False
                 else:
@@ -421,17 +438,16 @@ def make_prealloc_inflight_cap(
                 if is_heavy_cold:
                     heavy_cold_rids_this_pass.add(rid)
                     age = state.dispatch_count - state.first_seen_dispatch[rid]
-                    if (
-                        age >= aging_skips
-                        and (cold_budget is None or cold_budget > 0)
-                        and dr.waiting_for_input
-                        and not _is_aborted(req)
-                        and (rids_to_check is None or rid in rids_to_check)
-                    ):
+                    if age >= aging_skips and (cold_budget is None or cold_budget > 0):
                         cold_candidates.append(
                             (-age, prompt_len, state.arrival_seq[rid], rid)
                         )
-                item_info[rid] = (is_heavy_cold, prompt_len, state.arrival_seq[rid])
+                item_info[rid] = (
+                    is_heavy_cold,
+                    prompt_len,
+                    state.arrival_seq[rid],
+                    True,
+                )
 
             promoted_cold_rids: set[str] = set()
             if cold_candidates:
@@ -445,7 +461,9 @@ def make_prealloc_inflight_cap(
 
             def _sort_key(dr: Any) -> tuple[int, int, int]:
                 rid = dr.req.rid
-                is_heavy_cold, prompt_len, arr_seq = item_info[rid]
+                is_heavy_cold, prompt_len, arr_seq, is_ready = item_info[rid]
+                if not is_ready:
+                    return (2, arr_seq, prompt_len)
                 if rid in promoted_cold_rids:
                     tier = -1
                 elif not is_heavy_cold:
@@ -462,10 +480,7 @@ def make_prealloc_inflight_cap(
                 warm_ready = sum(
                     1
                     for dr in ordered
-                    if not item_info[dr.req.rid][0]
-                    and dr.waiting_for_input
-                    and not _is_aborted(dr.req)
-                    and (rids_to_check is None or dr.req.rid in rids_to_check)
+                    if item_info[dr.req.rid][3] and not item_info[dr.req.rid][0]
                 )
                 # Ordered queue places promoted cold (<= cold_budget) and all
                 # warm requests ahead of remaining heavy cold requests, so

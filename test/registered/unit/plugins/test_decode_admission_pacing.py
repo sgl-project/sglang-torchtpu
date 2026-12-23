@@ -602,3 +602,33 @@ def test_cold_rids_held_through_waiting_queue_and_evicted_pseudo_warm():
     q.scheduler.waiting_queue.clear()
     admitted3, _ = wrapper_step1(_fake_move_preallocated, q, dst)
     assert [dr.req.rid for dr in admitted3] == ["c-new"]
+
+
+def test_reorder_skips_probing_when_budget_zero_or_not_ready(monkeypatch):
+    import sglang_tpu.hooks.decode_admission_pacing as mod
+
+    probed_rids: list[str] = []
+
+    def _spy_probe(tree_cache, req):
+        probed_rids.append(req.rid)
+        return 0
+
+    monkeypatch.setattr(mod, "_probe_hbm_prefix_len", _spy_probe)
+
+    # 1. Budget is 0 (inflight == limit): no probes at all.
+    dst = _FakeReqList([_make_decode_req(f"in-{i}", 1000) for i in range(4)])
+    not_ready = _make_decode_req("nr-1", 100_000, waiting_for_input=False)
+    ready = _make_decode_req("r-1", 100_000, waiting_for_input=True)
+    q = _make_fake_prealloc_queue([not_ready, ready])
+    wrapper = make_prealloc_inflight_cap(
+        4, warm_first=True, max_cold_inflight=2, cold_token_threshold=16384
+    )
+    admitted, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert admitted == []
+    assert probed_rids == []
+
+    # 2. Budget > 0: only ready requests are probed; non-ready are skipped.
+    dst.remove_items(list(dst.items()))
+    admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted2] == ["r-1"]
+    assert probed_rids == ["r-1"]

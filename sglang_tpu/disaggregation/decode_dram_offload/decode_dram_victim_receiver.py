@@ -91,6 +91,9 @@ class _DramLanding(msgspec.Struct):
     # the host locks that keep that prefix until the landing settles.
     reused: Any = None
     locks: List[Any] = msgspec.field(default_factory=list)
+    # Listener-prebuilt array('q') of push.tokens so MainThread never converts
+    # 100k-600k Python ints during victim admit or finish.
+    token_array: Any = None
 
 
 class DecodeDramVictimReceiver:
@@ -220,15 +223,25 @@ class DecodeDramVictimReceiver:
             for deferred_manifest in common[max_admit:]:
                 self._first_seen[manifests[deferred_manifest]] = (self._rounds, now)
             common = common[:max_admit]
+        precomputed_tokens_fn = getattr(
+            self._channel, "precomputed_push_token_array", None
+        )
         for manifest in common:
             key = manifests[manifest]
+            token_array = None
+            if callable(precomputed_tokens_fn):
+                candidate = precomputed_tokens_fn(key)
+                if isinstance(candidate, array) and candidate.typecode == "q":
+                    token_array = candidate
             push = self._channel.take_push(key)
             self._first_seen.pop(key, None)
             self._manifests.pop(key, None)
             outcome = (
                 "no_room"
                 if len(self._landings) >= _max_inflight()
-                else self._reserve_host_pages_and_read(key, push)
+                else self._reserve_host_pages_and_read(
+                    key, push, token_array=token_array
+                )
             )
             if outcome != "granted":
                 self.stats[outcome] += 1
@@ -265,17 +278,27 @@ class DecodeDramVictimReceiver:
             prefix_missing=prefix_missing,
         )
 
-    def _held_prefix(self, push: Any) -> Optional[Tuple[Any, torch.Tensor]]:
+    def _held_prefix(
+        self, push: Any, token_array: Optional[array] = None
+    ) -> Optional[Tuple[Any, torch.Tensor]]:
         """For a tail push, (the last node of the prefix it leaves out, this
         rank's host indices of that prefix) once every rank holds it, else
         None. The prefix usually ends inside a node; matching splits it there
         on every rank alike, as the agreed pushes run in the same order."""
         reused_tokens = push.first_page * self._page_size
-        key = RadixKey(
-            array("q", push.tokens[:reused_tokens]),
-            extra_key=push.extra_key,
-            cache_salt=push.cache_salt,
-        )
+        if token_array is not None:
+            key = RadixKey(
+                token_array,
+                extra_key=push.extra_key,
+                limit=reused_tokens,
+                cache_salt=push.cache_salt,
+            )
+        else:
+            key = RadixKey(
+                array("q", push.tokens[:reused_tokens]),
+                extra_key=push.extra_key,
+                cache_salt=push.cache_salt,
+            )
         self._cache.match_prefix(MatchPrefixParams(key=key))
         node, have, indices = host_backed_prefix(
             self._cache, key, reused_tokens, self._page_size
@@ -284,14 +307,20 @@ class DecodeDramVictimReceiver:
             return None
         return node, torch.cat(indices)[:reused_tokens]
 
-    def _reserve_host_pages_and_read(self, key: Tuple[str, int], push: Any) -> str:
+    def _reserve_host_pages_and_read(
+        self,
+        key: Tuple[str, int],
+        push: Any,
+        *,
+        token_array: Optional[array] = None,
+    ) -> str:
         """Reserve host pages for the push's full KV and, on a hybrid model,
         its window, then start the native reads into them. A tail push first
         host-locks the prefix it leaves out, so making room cannot evict it.
         Returns "granted", "no_room" or "prefix_missing"."""
         reused, locks = None, []
         if push.first_page:
-            held = self._held_prefix(push)
+            held = self._held_prefix(push, token_array=token_array)
             if held is None:
                 return "prefix_missing"
             node, reused = held
@@ -313,6 +342,7 @@ class DecodeDramVictimReceiver:
             swa_indices=swa_indices,
             reused=reused,
             locks=locks,
+            token_array=token_array,
         )
         has_draft_swa = getattr(self._channel, "has_draft_swa", False) is True
         draft_addr = getattr(push, "draft_swa_address", "")
@@ -513,10 +543,15 @@ class DecodeDramVictimReceiver:
         indices = (
             landing.indices if reused is None else torch.cat([reused, landing.indices])
         )
+        token_array = (
+            landing.token_array
+            if landing.token_array is not None
+            else array("q", push.tokens)
+        )
         inserted, prefix_len = insert_host_prefix(
             self._cache,
             RadixKey(
-                array("q", push.tokens),
+                token_array,
                 extra_key=push.extra_key,
                 cache_salt=push.cache_salt,
             ),
