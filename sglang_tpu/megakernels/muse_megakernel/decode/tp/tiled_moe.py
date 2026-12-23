@@ -63,7 +63,10 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _unpack_u_to_lhs,
     _unpack_y,
     coll_fp8_mode,
+    tiled_y_chip_perm,
     u_words,
+    y_block_of_rank,
+    y_rank_of_block,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     _fold_g,
@@ -442,6 +445,14 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     Ep = c.n_experts_padded
     vy = c.tiled_vmem_y
     vpads = c.tiled_vmem_pads
+    chip_perm = tiled_y_chip_perm(c)
+    bof = functools.partial(y_block_of_rank, chip_perm=chip_perm)
+    rob = functools.partial(y_rank_of_block, chip_perm=chip_perm)
+    my_row0 = bof(me) * Rc
+
+    def owner_live(o):
+        return bof(o) * Rc < n_live
+
     # Allow wunpool (2 tiles, 4 MiB) to prefetch during the idle HBM window of
     # pool_router_fold tail + topk + unique_experts before expert DMAs start; hold
     # next-layer wqkvg refills (>= ws.T) until after u_ag remote sends launch so
@@ -1114,7 +1125,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
     def y_block_cp(owner):
         return rcopy(
-            S["ysend"].at[pl.ds(pl.multiple_of(owner * Rc, Rc), Rc)],
+            S["ysend"].at[pl.ds(pl.multiple_of(bof(owner) * Rc, Rc), Rc)],
             pad_y.at[me],
             owner,
             "y",
@@ -1138,7 +1149,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
     def y_stripe_cp(owner, s):
         return pltpu.make_async_remote_copy(
-            src_ref=S["ysend"].at[pl.ds(owner * Rc + s * y_r_str, y_r_str)],
+            src_ref=S["ysend"].at[pl.ds(bof(owner) * Rc + s * y_r_str, y_r_str)],
             dst_ref=pad_y.at[me, pl.ds(s * y_r_str, y_r_str)],
             send_sem=S["tc_ssems"].at[tc_smap["y"]],
             recv_sem=S["y_rsems"].at[s],
@@ -1987,9 +1998,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             def send_block(nb):
                 owner = blk_owner(nb)
                 if y_stripe_pipe:
-                    pl.when(owner * Rc < n_live)(lambda: y_send_all_stripes(owner))
+                    pl.when(owner_live(owner))(lambda: y_send_all_stripes(owner))
                 else:
-                    pl.when(owner * Rc < n_live)(y_block_cp(owner).start)
+                    pl.when(owner_live(owner))(y_block_cp(owner).start)
                 return nb + 1
 
             return jax.lax.while_loop(ready, send_block, carry)
@@ -2562,11 +2573,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 # group g_ closes owner block g_ (the last group is this device's own rows)
                 owner = blk_owner(g_)
                 if y_stripe_pipe:
-                    pl.when((g_ < c.tp - 1) & (owner * Rc < n_live))(
+                    pl.when((g_ < c.tp - 1) & owner_live(owner))(
                         lambda: y_send_all_stripes(owner)
                     )
                 else:
-                    pl.when((g_ < c.tp - 1) & (owner * Rc < n_live))(
+                    pl.when((g_ < c.tp - 1) & owner_live(owner))(
                         y_block_cp(owner).start
                     )
                 return jnp.minimum(g_ + 1, c.tp - 1)
@@ -2580,7 +2591,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     can_fuse_u_unpool = k.can_fuse_u_unpool
     if not can_fuse_u_unpool:
         ws.flush()
-    my_live = me * Rc < n_live
+    my_live = my_row0 < n_live
     active_ycu = k.active_ycu
     t0_u, _, _, _, _, dt_u = ws.ranges["wunpool"]
     t1_u = t0_u + 1
@@ -2684,10 +2695,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
     if active_ycu and not use_mxu_combine:
         if win == Rc:
-            w0, w_off = pl.multiple_of(me * Rc, 8), 0
+            w0, w_off = pl.multiple_of(my_row0, 8), 0
         else:
-            w0 = pl.multiple_of(jnp.minimum((me * Rc) // 8 * 8, R - win), 8)
-            w_off = me * Rc - w0
+            w0 = pl.multiple_of(jnp.minimum(my_row0 // 8 * 8, R - win), 8)
+            w_off = my_row0 - w0
         _fill_wk_s(w0)
 
     with _scope("y_rs"):
@@ -2791,7 +2802,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 for cp in yc_cps:
                     cp.wait_recv()
         elif vy >= 1:
-            own_slice = pl.ds(pl.multiple_of(me * Rc, Rc), Rc)
+            own_slice = pl.ds(pl.multiple_of(my_row0, Rc), Rc)
             if vy >= 2:
                 if not skip_own_y_copy:
 
@@ -2808,23 +2819,23 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 if y_block and not group_end_send:
                     for g_y in range(c.tp - 1):
                         owner = blk_owner(g_y)
-                        pl.when((g_y >= nb_sent) & (owner * Rc < n_live))(
+                        pl.when((g_y >= nb_sent) & owner_live(owner))(
                             lambda owner=owner: y_send_all_stripes(owner)
                         )
                 elif not y_block:
                     for s_y in range(y_n_stripes):
                         for d in range(1, c.tp):
                             peer = coll._peer(d)
-                            pl.when(peer * Rc < n_live)(y_stripe_cp(peer, s_y).start)
+                            pl.when(owner_live(peer))(y_stripe_cp(peer, s_y).start)
             else:
                 if not y_block:
                     for d in range(1, c.tp):
                         peer = coll._peer(d)
-                        pl.when(peer * Rc < n_live)(y_block_cp(peer).start)
+                        pl.when(owner_live(peer))(y_block_cp(peer).start)
                 if not defer_y_send:
                     for d in range(1, c.tp):
                         peer = coll._peer(d)
-                        pl.when(peer * Rc < n_live)(y_block_cp(peer).wait_send)
+                        pl.when(owner_live(peer))(y_block_cp(peer).wait_send)
                 if vy == 1:
                     pl.when(my_live)(ly_cp.wait)
 
@@ -2858,10 +2869,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         pw = smr[SMALL["post_expert_w"] : SMALL["post_expert_w"] + 1, :He]
         if not active_ycu and not use_mxu_combine:
             if win == Rc:
-                w0, w_off = pl.multiple_of(me * Rc, 8), 0
+                w0, w_off = pl.multiple_of(my_row0, 8), 0
             else:
-                w0 = pl.multiple_of(jnp.minimum((me * Rc) // 8 * 8, R - win), 8)
-                w_off = me * Rc - w0
+                w0 = pl.multiple_of(jnp.minimum(my_row0 // 8 * 8, R - win), 8)
+                w_off = my_row0 - w0
             _fill_wk_s(w0)
         if vy >= 2:
             y_slabs = (
@@ -2880,7 +2891,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     r = g_row0 + sub
                     if skip_own_y_copy:
                         ysum_tiles = _add_unpacked_y_tiles(
-                            None, S["ysend"].at[me * Rc + r], c
+                            None, S["ysend"].at[my_row0 + r], c
                         )
                         for pd_ in y_peers:
                             ysum_tiles = _add_unpacked_y_tiles(
@@ -2894,7 +2905,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             )
                     _combine_row_to_yn_f32(
                         ysum_tiles,
-                        me * Rc + r < n_live,
+                        my_row0 + r < n_live,
                         smr,
                         pw_row,
                         w2_stage,
@@ -2913,7 +2924,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     _mxu_combine_group8_pack_u(
                         w2_stage,
                         S["wsel_v"],
-                        me * Rc,
+                        my_row0,
                         u_dst,
                         0,
                         c,
@@ -2942,7 +2953,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         _mxu_combine_group8_pack_u(
                             w2_stage,
                             S["wsel_v"],
-                            me * Rc + g_row0,
+                            my_row0 + g_row0,
                             u_dst,
                             g_row0,
                             c,
@@ -2965,7 +2976,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         _mxu_combine_group8_pack_u(
                             w2_stage,
                             S["wsel_v"],
-                            me * Rc + g_row0,
+                            my_row0 + g_row0,
                             u_dst,
                             g_row0,
                             c,
@@ -2998,7 +3009,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 def combine_vmem_row(r, carry_):
                     if skip_own_y_copy:
                         ysum_tiles = _add_unpacked_y_tiles(
-                            None, S["ysend"].at[me * Rc + r], c
+                            None, S["ysend"].at[my_row0 + r], c
                         )
                         for pd_ in y_peers:
                             ysum_tiles = _add_unpacked_y_tiles(
@@ -3012,7 +3023,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             )
                     _finish_combine_row(
                         ysum_tiles,
-                        me * Rc + r < n_live,
+                        my_row0 + r < n_live,
                         smr,
                         pw_row,
                         S["wk_s"][w_off + r, :, 0:1],
@@ -3077,7 +3088,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 for d in y_slabs[1:]:
                     ysum = ysum + _unpack_y(pad_y[d], c)
                 r_live = (
-                    me * Rc + jax.lax.broadcasted_iota(jnp.int32, (Rc, 1, 1), 0)
+                    my_row0 + jax.lax.broadcasted_iota(jnp.int32, (Rc, 1, 1), 0)
                 ) < n_live
                 ysum = jnp.where(r_live, ysum, 0.0).astype(bf16).astype(f32)
                 ysc = ysum * pw[None]
@@ -3200,13 +3211,20 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         # overlapping them with u_ag receive waits + unpool_mv + f_ag.
         ws.flush()
 
-        pad_u_flat = S["pad_u"].reshape(R, u_w) if Rc % 8 == 0 else None
+        pad_u_flat = (
+            S["pad_u"].reshape(R, u_w) if (Rc % 8 == 0 and not chip_perm) else None
+        )
         wunpool_sc = smr[SMALL["wunpool_s"] : SMALL["wunpool_s"] + 1, pl.ds(0, Hl)]
         int8_u = bool(coll_fp8_mode(c) >= 1)
         # Half-pipelined u_ag -> unpool_mv only pays off when R//2 >= 128 (full MXU tile);
         # at R=128 (half_r=64), splitting w0/w1 reloads weights twice for half-width tiles.
         u_half_pipe = bool(
-            int8_u and Rc % 8 == 0 and R >= 256 and Rc % RT == 0 and ws.depth >= 2
+            int8_u
+            and not chip_perm
+            and Rc % 8 == 0
+            and R >= 256
+            and Rc % RT == 0
+            and ws.depth >= 2
         )
         with _scope("u_ag"):
             if u_half_pipe:
@@ -3336,7 +3354,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     if pad_u_flat is not None:
                         return pad_u_flat[pl.ds(m0, MR_u), pl.ds(col0, width)]
                     return jnp.concatenate(
-                        [S["pad_u"][d, :, pl.ds(col0, width)] for d in range(c.tp)],
+                        [
+                            S["pad_u"][rob(d), :, pl.ds(col0, width)]
+                            for d in range(c.tp)
+                        ],
                         axis=0,
                     )
 
@@ -3529,7 +3550,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         "u",
                         u_dst,
                         me,
-                        live=lambda m: m * Rc < n_live,
+                        live=lambda m: owner_live(m),
                         src_in_pad=bool(u_in_pad or _alias_u_padu(c)),
                         defer_send=True,
                     )
@@ -3558,7 +3579,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
                             ) < n_live
                             _unpack_u_to_lhs(
-                                padu.at[d, pl.ds(sub, 16)], S["lhs"], r0, r_ok16, c
+                                padu.at[rob(d), pl.ds(sub, 16)],
+                                S["lhs"],
+                                r0,
+                                r_ok16,
+                                c,
                             )
                             return carry_
 
@@ -3571,8 +3596,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 r0 + jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
                             ) < n_live
                             _unpack_u_pair8_to_lhs(
-                                padu.at[2 * ch],
-                                padu.at[2 * ch + 1],
+                                padu.at[rob(2 * ch)],
+                                padu.at[rob(2 * ch + 1)],
                                 S["lhs"],
                                 r0,
                                 r_ok16,
@@ -3583,7 +3608,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         jax.lax.fori_loop(0, R // 16, u_ag_pair8, 0)
                     else:
                         S["xfull"][:, pl.ds(0, u_w)] = jnp.concatenate(
-                            [padu[d] for d in range(c.tp)], axis=0
+                            [padu[rob(d)] for d in range(c.tp)], axis=0
                         )
 
                         def u_ag_xfull16(ch, carry_):
@@ -3593,7 +3618,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
                         jax.lax.fori_loop(0, R // 16, u_ag_xfull16, 0)
                 else:
-                    upk = jnp.concatenate([padu[d] for d in range(c.tp)], axis=0)
+                    upk = jnp.concatenate([padu[rob(d)] for d in range(c.tp)], axis=0)
                     r_ok = jax.lax.broadcasted_iota(jnp.int32, (R, 1), 0) < n_live
                     u_out = jnp.where(r_ok, _unpack_u(upk, c), 0.0).astype(bf16)
                     if lhs_3d:
@@ -3734,4 +3759,4 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         # so one Rc-row y_block_cp wait_send per live peer drains all of its stripes.
         for d in range(1, c.tp):
             peer = coll._peer(d)
-            pl.when(peer * Rc < n_live)(y_block_cp(peer).wait_send)
+            pl.when(owner_live(peer))(y_block_cp(peer).wait_send)

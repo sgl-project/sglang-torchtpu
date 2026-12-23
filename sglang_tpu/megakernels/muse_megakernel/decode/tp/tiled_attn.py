@@ -31,6 +31,8 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _unpack_hl,
     coll_fp8_mode,
     hl_words,
+    tiled_y_chip_perm,
+    y_rank_of_block,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     PAIR_WO_SEQ,
@@ -120,12 +122,14 @@ def route_tiled(
         r = jax.lax.broadcasted_iota(i32, (RT, 1), 0) + t * RT
         return ids, r
 
+    chip_perm = tiled_y_chip_perm(c)
+
     def key_of(r):
         if stream_pair_y:
             return (3 - jnp.bitwise_xor(r // (2 * Rc), me // 2)).astype(f32)
         if not y_block or use_pair_y:
             return jnp.zeros(r.shape, f32)
-        return k.y_owner_key(r // Rc).astype(f32)
+        return k.y_owner_key(y_rank_of_block(r // Rc, chip_perm)).astype(f32)
 
     R_ct = 64 if R % 64 == 0 else (48 if R == 48 else (32 if R % 32 == 0 else RT))
 
