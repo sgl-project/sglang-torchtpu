@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import torch
 
-from sglang.srt.compilation.compiled_op import compiled_op
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.models import inkling2_mtp as upstream
 from sglang.srt.models.dflash import DFlashAttention, DFlashDecoderLayer
+from sglang_tpu.compilation.compiled_op import compiled_op
 from sglang_tpu.experimental.models.dspark import SeededDsparkDraft
 
 

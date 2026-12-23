@@ -27,7 +27,6 @@ from collections.abc import Sequence
 
 import torch
 
-from sglang.srt.compilation.compiled_op import compiled_op, warmup_compiled_op
 from sglang.srt.disaggregation.utils import get_dsa_seed_metadata_dim
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -47,6 +46,7 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+from sglang_tpu.compilation.compiled_op import compiled_op, warmup_compiled_op
 from sglang_tpu.experimental import register_pd_carry_seeder, runs_draft_prompt_pass
 from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
 from sglang_tpu.experimental.speculative.chain_draft_input import (

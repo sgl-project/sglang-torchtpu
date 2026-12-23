@@ -1,7 +1,6 @@
 {
   "branches": {
     "python/sglang/srt/arg_groups/speculative_hook.py": 1,
-    "python/sglang/srt/compilation/compiled_op.py": 1,
     "python/sglang/srt/disaggregation/decode.py": 3,
     "python/sglang/srt/disaggregation/decode_schedule_batch_mixin.py": 3,
     "python/sglang/srt/disaggregation/prefill.py": 8,

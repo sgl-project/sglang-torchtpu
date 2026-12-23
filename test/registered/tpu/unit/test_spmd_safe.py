@@ -18,12 +18,12 @@ import torch.distributed as dist
 import torch_tpu  # noqa: F401
 from torch_tpu._internal.distributed import tpu_distributed  # noqa: F401
 
-from sglang.srt.compilation.compiled_op import compiled_op, warmup_compiled_op
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation import spmd_compiler
+from sglang_tpu.compilation.compiled_op import compiled_op, warmup_compiled_op
 from sglang_tpu.compilation.direct_compile import direct_compile
 from sglang_tpu.compilation.warmup_queue import collect_warmups
 from sglang_tpu.rank_local import rank_slice

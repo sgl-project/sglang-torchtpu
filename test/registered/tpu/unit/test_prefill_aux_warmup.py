@@ -7,14 +7,14 @@ import pytest
 import torch
 import torch_tpu  # noqa: F401
 
-from sglang.srt.compilation import compiled_op as compiled_op_module
-from sglang.srt.compilation.compiled_op import warmup_compiled_op
 from sglang.srt.environ import envs
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu import sampler
+from sglang_tpu.compilation import compiled_op as compiled_op_module
 from sglang_tpu.compilation.bucketer import Bucketer
+from sglang_tpu.compilation.compiled_op import warmup_compiled_op
 from sglang_tpu.compilation.host_padding_warmup import warmup_host_relay
 from sglang_tpu.compilation.warmup_queue import collect_warmups
 from sglang_tpu.host_padding_relay import HostPaddingFutureMap
