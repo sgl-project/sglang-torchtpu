@@ -127,6 +127,18 @@ class TestSeededRace(unittest.TestCase):
         self.assertLess(float(u.max()), 1.0)
         self.assertGreaterEqual(user_seed(-5), 0)
 
+    def test_a_filtered_token_never_wins(self):
+        """Seed 7 at these positions hashes one id below Kimi-K3.1's vocabulary
+        size into the top uniform bucket; the race still draws a kept token."""
+        vocab = 163840
+        seeds, positions = torch.full((3,), 7), torch.tensor([102, 219, 394])
+        u = seeded_uniforms(seeds, positions, torch.arange(vocab))
+        self.assertLess(float(u.max()), 1.0)
+        weights = torch.zeros(3, vocab)
+        weights[:, 100:120] = torch.linspace(0.1, 1.0, 20)
+        draws = seeded_exponential_race(weights, seeds, positions)
+        self.assertTrue(((draws >= 100) & (draws < 120)).all(), draws.tolist())
+
     def test_racing_candidates_by_token_id_draws_the_full_race(self):
         torch.manual_seed(1)
         probs = torch.softmax(torch.randn(8, V) * 2, dim=-1)
