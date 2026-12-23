@@ -62,6 +62,7 @@ class TestKimiK31FourLayerLongContext(TPULauncherTestCase):
     config_module = "recipe/configs/kimi_k3_1/four_layer_long.py"
     base_url = BASE_URL
     runtime_envs = {"SGLANG_TPU_ENABLE_PROMPT_LOGPROB": "1"}
+    near_tie_nats = NEAR_TIE_NATS
 
     def check_context(self, num_tokens: int) -> None:
         prompt = prompt_ids(num_tokens)
@@ -113,7 +114,7 @@ class TestKimiK31FourLayerLongContext(TPULauncherTestCase):
             delta = abs(want[0] - got[0])
             worst, total = max(worst, delta), total + delta
             margin = want_top[0][0] - want_top[1][0]
-            if got_top[0][1] != want[1] and margin >= NEAR_TIE_NATS:
+            if got_top[0][1] != want[1] and margin >= self.near_tie_nats:
                 flips.append((step, round(margin, 3)))
         mean = total / NEW_TOKENS
         print(
