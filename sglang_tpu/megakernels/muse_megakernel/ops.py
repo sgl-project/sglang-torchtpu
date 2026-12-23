@@ -849,7 +849,7 @@ class MuseMegakernel(torch.nn.Module):
             ),
             pair_ag_relay=dev_int(
                 tpu_envs.SGLANG_TPU_MUSE_MK_DEV_PAIR_AG_RELAY,
-                2 if (opt and tiled and self.moe_mode != "ep" and rows >= 256) else 0,
+                2 if (opt and tiled and self.moe_mode != "ep" and rows >= 48) else 0,
             ),
             alias_u_padu=bool(
                 dev_int(

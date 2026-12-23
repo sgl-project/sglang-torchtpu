@@ -541,7 +541,7 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
                 self.assertEqual(cfg.kv_ring_depth, 3)
                 self.assertEqual(cfg.alias_u_padu, bool(cfg.row_tile))
                 self.assertEqual(
-                    cfg.pair_ag_relay, 2 if (cfg.row_tile and cfg.rows >= 256) else 0
+                    cfg.pair_ag_relay, 2 if (cfg.row_tile and cfg.rows >= 48) else 0
                 )
                 if (q, n_req) == (8, 32):
                     self.assertEqual(cfg.ring_slots, 4)
