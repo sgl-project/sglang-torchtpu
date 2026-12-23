@@ -85,6 +85,32 @@ class TestPositionOnHost(CustomTestCase):
             batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
             self.assertEqual(extend_metadata_device(original, batch, "meta"), "meta")
 
+    def test_dcp_extend_lengths_stay_on_host_without_staging_other_inputs(self):
+        """Under decode context parallelism prefill lengths must stay on host, or
+        the padder pads device positions at live length, one program per length."""
+        batch = SimpleNamespace(
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            mix_running_indices=None,
+            dllm_config=None,
+            input_tensor_device=None,
+            sampling_info=None,
+            model_config=SimpleNamespace(
+                is_generation=True,
+                use_ngram_embedding=False,
+                use_engram=False,
+                is_encoder_decoder=False,
+            ),
+        )
+
+        def original(batch, device):
+            return device
+
+        with get_context().override_server_args(
+            tp_size=4, dcp_size=4, enable_torch_compile=True, enable_mixed_chunk=False
+        ):
+            self.assertFalse(_can_stage_forward_metadata(batch))
+            self.assertEqual(extend_metadata_device(original, batch, "meta"), "cpu")
+
     def test_compute_position_torch_cpu_staged(self):
         cases = (
             ([7], [3], [7, 8, 9], [0]),
