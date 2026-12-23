@@ -22,7 +22,7 @@ import torch
 
 _USER_SEED_MASK = (1 << 63) - 1
 _UNSEEDED_MASK = (1 << 62) - 1
-_UNIFORM_SCALE = 1.0 / (1 << 24)
+_UNIFORM_SCALE = 1.0 / (1 << 23)
 
 
 def user_seed(seed: int) -> int:
@@ -102,8 +102,9 @@ def seeded_uniforms(
     key = key.view(key.shape + (1,) * (positions.dim() - 1))
     key = _fmix32(key + positions * _u32(0xC2B2AE3D)).unsqueeze(-1)
     bits = _fmix32(_fmix32(token_ids.to(torch.int32) * _u32(0x632BE5AB) + key) ^ key)
-    # 24 bits are exact in float32; the half step keeps u off 0 and 1.
-    return ((bits >> 8) & 0xFFFFFF).to(torch.float32) * _UNIFORM_SCALE + (
+    # 23 bits and a half step: u = (2k + 1) / 2^24 is exact in float32 and lies
+    # in (0, 1). (24 bits plus a half step round the top bucket to 1.0.)
+    return ((bits >> 9) & 0x7FFFFF).to(torch.float32) * _UNIFORM_SCALE + (
         0.5 * _UNIFORM_SCALE
     )
 
@@ -124,7 +125,10 @@ def seeded_exponential_race(
         token_ids = torch.arange(
             weights.shape[-1], dtype=torch.int32, device=weights.device
         )
+    # E stays above zero even where log rounds to 0, so a filtered entry (w = 0)
+    # scores 0 rather than NaN, which argmax would pick.
     noise = seeded_uniforms(seeds, positions, token_ids).log().neg()
+    noise = noise.clamp_min(torch.finfo(torch.float32).tiny)
     return torch.argmax(weights.float() / noise, dim=-1)
 
 
