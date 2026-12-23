@@ -1127,6 +1127,13 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
     n_clean = _sel(is_global, jnp.maximum(n_ch - 1, 0), 0)
     NS = c.attn_streams
     gls = sorted(c.global_layers)
+    gls_bufs = sorted({c.layer_kv_buf(li) for li in gls}) if c.kv_buf_map else gls
+    if isinstance(l, int):
+        single_kv_ref = KV[l]
+    elif c.kv_buf_map and len(gls_bufs) == 1:
+        single_kv_ref = k.KV_BUFS[gls_bufs[0]]
+    else:
+        single_kv_ref = None
     hoist_rows = tpu_envs.SGLANG_TPU_MUSE_MK_ATTN_HOIST_MAX_ROWS.get()
     hoist_kv = (R <= 64 or c.attn_opt == 5) if hoist_rows is None else R <= hoist_rows
     n_alias_p = _attn_p_ysend_streams(c)
@@ -5098,7 +5105,8 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
     Returns:
         Next request's starting KV ring slot ``(slot_base + n_ch) & (geo.kr - 1)``.
     """
-    # Twelve chunks amortize the layer dispatch while leaving 18 chunks of DMA lookahead.
+    # Twelve chunks amortize the layer dispatch while leaving 20 chunks of DMA
+    # lookahead across the 32-chunk KV ring (16 chunks starves HBM burst latency).
     unroll = 12
 
     KV = k.KV
@@ -5127,6 +5135,13 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
     p_slot_mask = _GLOBAL_SHALLOW_P_SLOTS - 1  # 3 (4 static 1024-tok P slots)
     cpt_shift = cpt_g.bit_length() - 1  # 10 (1024 == 1 << 10)
     gls = sorted(c.global_layers)
+    gls_bufs = sorted({c.layer_kv_buf(li) for li in gls}) if c.kv_buf_map else gls
+    if isinstance(l, int):
+        single_kv_ref = KV[l]
+    elif c.kv_buf_map and len(gls_bufs) == 1:
+        single_kv_ref = k.KV_BUFS[gls_bufs[0]]
+    else:
+        single_kv_ref = None
     kv_chunk_u32 = (
         S["kv_chunk"]
         .bitcast(jnp.uint32)
@@ -5152,6 +5167,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         n_ref_total = jnp.clip(n_ch - D + n_pro_nxt, jnp.int32(0), n_ch)
     else:
         nxt_ent_base = jnp.int32(0)
+        n_pro_nxt = jnp.int32(0)
         n_early = jnp.int32(0)
         n_ref_total = jnp.maximum(n_ch - D, jnp.int32(0))
 
@@ -5177,7 +5193,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             if isinstance(l, int):
                 leaf(KV[l])
             elif c.kv_buf_map:
-                _dispatch(k.kv_buf_of(l), k.KV_BUFS, leaf)
+                _dispatch(k.kv_buf_of(l), k.KV_BUFS, leaf, only=gls_bufs)
             else:
                 _dispatch(l, KV, leaf, only=gls)
 
@@ -5393,7 +5409,27 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] = ls0
         w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] = ls1
 
-    def _step_core(n_pv0, acc_pk, u_override=None):
+    max_pg = c.pages_per_seq - 1
+    max_ent = c.n_pages_entries - 1
+    need_ent_clamp = c.n_pages_entries < c.n_req * c.pages_per_seq
+
+    def _issue_inline_chunk(ref, c_idx):
+        sl_r = _kv_slot(c_idx)
+        v_r = c_idx + D
+        if multi_req:
+            in_self = v_r < n_ch
+            pg_base = jax.lax.shift_left(jnp.where(in_self, v_r, v_r - n_ch), cp_shift)
+            base_e = jnp.where(in_self, j_ent_base, nxt_ent_base)
+        else:
+            pg_base = jax.lax.shift_left(v_r, cp_shift)
+            base_e = j_ent_base
+        for pi in range(geo.cp):
+            ent = base_e + jnp.minimum(pg_base + pi, max_pg)
+            if need_ent_clamp:
+                ent = jnp.minimum(ent, max_ent)
+            start_page(ref, pf_ref[ent], geo, sl_r, pi)
+
+    def _step_core(n_pv0, acc_pk, u_override=None, inline_ref=None):
         # QK runs two chunks ahead of PV. Both the main and tail groups span
         # a multiple of four P slots, so P addresses are static across iterations.
         u_eff = unroll if u_override is None else u_override
@@ -5422,6 +5458,8 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                 masked=False,
             )
             acc_pk = _pv_chunk(_kv_slot(n_pv0 + t), _pcol(t), acc_pk)
+            if inline_ref is not None:
+                _issue_inline_chunk(inline_ref, n_pv0 + t)
         for t in (n_pre, n_pre + 1):
             ls0_acc, ls1_acc = _qk_chunk_reg(
                 _kv_slot(n_pv0 + 2 + t),
@@ -5441,6 +5479,8 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         )
         for t in (n_pre, n_pre + 1):
             acc_pk = _pv_chunk(_kv_slot(n_pv0 + t), _pcol(t), acc_pk)
+            if inline_ref is not None:
+                _issue_inline_chunk(inline_ref, n_pv0 + t)
         return acc_pk
 
     def _step_d2_1chunk(n_pv, acc_pk, *, masked=False):
@@ -5455,8 +5495,6 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
 
     def _refill_u_dispatch(n_pv0, n_rem, fast_ok):
         """Single-copy dispatch refill for ``n_rem`` chunks starting at ``n_pv0``."""
-        max_pg = c.pages_per_seq - 1
-        max_ent = c.n_pages_entries - 1
         all_self = (n_pv0 + unroll + D) <= n_ch
         all_nxt = (n_pv0 + D) >= n_ch
         contig_fast = (n_rem == unroll) & fast_ok & (all_self | all_nxt)
@@ -5472,15 +5510,23 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         sl0_fast = _kv_slot(n_pv0)
 
         def leaf_fast(ref):
-            # 2 live scalars (ent0_fast, sl0_fast): zero per-chunk jnp.where/spills!
-            def one_fast(u, carry):
-                sl_u = jnp.bitwise_and(sl0_fast + u, d_mask)
-                ent_u = ent0_fast + jax.lax.shift_left(u, cp_shift)
-                for pi in range(geo.cp):
-                    start_page(ref, pf_ref[ent_u + pi], geo, sl_u, pi)
+            # Unroll 4 chunks per iteration and hoist all 16 pf_ref SMEM loads before
+            # issuing DMAs so 6-cycle sld latency overlaps across chunks and DMA issue
+            # approaches 1 DMA/cycle (~10 cycles/chunk vs 34 cycles/chunk un-unrolled).
+            def one_fast4(g, carry):
+                sl_g = sl0_fast + jax.lax.shift_left(g, 2)
+                ent_g = ent0_fast + jax.lax.shift_left(g, cp_shift + 2)
+                slots = [jnp.bitwise_and(sl_g + ck, d_mask) for ck in range(4)]
+                pages = [
+                    [pf_ref[ent_g + (ck * geo.cp + pi)] for pi in range(geo.cp)]
+                    for ck in range(4)
+                ]
+                for ck in range(4):
+                    for pi in range(geo.cp):
+                        start_page(ref, pages[ck][pi], geo, slots[ck], pi)
                 return carry
 
-            jax.lax.fori_loop(0, unroll, one_fast, 0)
+            jax.lax.fori_loop(0, unroll // 4, one_fast4, 0)
 
         def leaf_partial(ref):
             def one(u, carry):
@@ -5506,10 +5552,10 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             jax.lax.fori_loop(0, n_rem, one, 0)
 
         def _call_leaf(fn):
-            if isinstance(l, int):
-                fn(KV[l])
+            if single_kv_ref is not None:
+                fn(single_kv_ref)
             elif c.kv_buf_map:
-                _dispatch(k.kv_buf_of(l), k.KV_BUFS, fn)
+                _dispatch(k.kv_buf_of(l), k.KV_BUFS, fn, only=gls_bufs)
             else:
                 _dispatch(l, KV, fn, only=gls)
 
@@ -5531,8 +5577,9 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         acc_pk = jnp.zeros((qg, LANE), jnp.float32)
         max_fast = c.pages_per_seq // geo.cp
 
-        fast_ok = (n_ch <= max_fast) & (n_pro_nxt <= max_fast)
+        fast_ok = (n_ch <= max_fast) & (n_pro_nxt <= max_fast) & (not need_ent_clamp)
         k_main = (n_ch - 3) // unroll
+        n_main_end = k_main * unroll
 
         def _step_nh(it, ac):
             n_pv0 = it * unroll
@@ -5541,8 +5588,20 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             _refill_u_dispatch(n_pv0, n_rem, fast_ok)
             return ac
 
-        acc_pk = jax.lax.fori_loop(0, k_main, _step_nh, acc_pk)
-        n_main_end = k_main * unroll
+        if single_kv_ref is not None:
+            # Single KV buffer (static layer or unified KV pool): interleave each
+            # chunk's refill directly after its PV inside _step_core for 0-cycle
+            # refill overlap without 16x IMEM replication.
+            k_ref_full = jnp.minimum(n_ref_total, n_main_end) // unroll
+            acc_pk = jax.lax.fori_loop(
+                0,
+                k_ref_full,
+                lambda it, ac: _step_core(it * unroll, ac, inline_ref=single_kv_ref),
+                acc_pk,
+            )
+            acc_pk = jax.lax.fori_loop(k_ref_full, k_main, _step_nh, acc_pk)
+        else:
+            acc_pk = jax.lax.fori_loop(0, k_main, _step_nh, acc_pk)
         k_tail4 = jax.lax.shift_right_logical(
             jnp.maximum(n_ch - 3 - n_main_end, jnp.int32(0)), 2
         )
