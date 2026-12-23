@@ -79,6 +79,9 @@ class BucketState(NamedTuple):
       target_candidates: Every sampled row filters the target to top_k <=
         spec_ops.TARGET_CANDIDATES and nothing else, so acceptance can run on
         the target's top candidates instead of the whole vocabulary.
+      sampling_seeds: [pbs] int64 row seeds (sampling.request_seeds) when some
+        sampled request is seeded; acceptance then matches the drafts against
+        the target's seeded draws.
     """
 
     key: torch.Tensor
@@ -92,6 +95,7 @@ class BucketState(NamedTuple):
     need_top_p: bool = False
     need_min_p: bool = False
     target_candidates: bool = False
+    sampling_seeds: torch.Tensor | None = None
 
     @property
     def need_filters(self) -> bool:

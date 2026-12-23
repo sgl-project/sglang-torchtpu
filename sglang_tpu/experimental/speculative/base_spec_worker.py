@@ -168,11 +168,16 @@ _DRAFT_STEPS_LOG_INTERVAL = 4096
 _SIMULATED_TOKEN = 100
 
 
-# The target sampler compiles one filter program per need_* combination.
-_SAMPLING_WARMUP_VARIANTS = [{"greedy": True}] + [
-    {"greedy": False, "top_k": top_k, "top_p": top_p, "min_p": min_p}
-    for top_k, top_p, min_p in itertools.product((False, True), repeat=3)
-]
+# The target sampler compiles one filter program per need_* combination; a
+# seeded batch runs every filter in one program.
+_SAMPLING_WARMUP_VARIANTS = (
+    [{"greedy": True}]
+    + [
+        {"greedy": False, "top_k": top_k, "top_p": top_p, "min_p": min_p}
+        for top_k, top_p, min_p in itertools.product((False, True), repeat=3)
+    ]
+    + [{"greedy": False, "seeded": True}]
+)
 
 
 def _check_draft_lm_head_group(draft_model: nn.Module, *, attn_tp_size: int) -> None:
@@ -1225,6 +1230,13 @@ class TpuSpecWorker(BaseSpecWorker):
                 if sampled
                 else None
             ),
+            sampling_seeds=(
+                h2d_cache.get_by_value(
+                    "sampling_seeds", params["sampling_seed"], self.device
+                )
+                if "sampling_seed" in params
+                else None
+            ),
             **(_sampled_row_filters(sampling_info) if sampled else {}),
         )
 
@@ -1487,6 +1499,14 @@ class TpuSpecWorker(BaseSpecWorker):
                 # ModelRunner.sample positions, then the block-draft extend trim; a
                 # target that keeps extend outputs padded samples at the cap rows.
                 materialize(torch.zeros((bs,), dtype=torch.int64).to(self.device) - 1)
+                if self._pad_bs(bs) not in (bs, cap):
+                    # Seeded sampling pads those positions to the bucket rows.
+                    materialize(
+                        torch.nn.functional.pad(
+                            torch.zeros((bs,), dtype=torch.int64).to(self.device),
+                            (0, self._pad_bs(bs) - bs),
+                        )
+                    )
                 for rows in {self._pad_bs(bs), cap}:
                     materialize(
                         torch.zeros((rows,), dtype=torch.int64, device=self.device)[:bs]
@@ -1556,6 +1576,56 @@ class TpuSpecWorker(BaseSpecWorker):
         warmup_compiled_op(
             ops.accept_sampled_filtered_step, *args, top_ps, min_ps, *tail
         )
+        self._warmup_seeded_accept(padded_bs, draft_tokens)
+
+    def _warmup_seeded_accept(self, padded_bs: int, draft_tokens: torch.Tensor) -> None:
+        """verify's seeded acceptance at padded_bs; it reads no draft q."""
+        width = draft_tokens.shape[1] + 1
+        temperatures, top_ks, top_ps, min_ps = self._sampling_param_warmup_args(
+            padded_bs
+        )
+        num_verify_drafts = torch.full(
+            (padded_bs,), width - 1, dtype=torch.int32, device=self.device
+        )
+        seeds = self._device_zeros(padded_bs)
+        tail = (
+            self._device_zeros(padded_bs),
+            torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
+            self._rng_step,
+        )
+        ops = self.verifier.ops
+        vocab_size = self.target_worker.model_runner.model_config.vocab_size
+        warmup_compiled_op(
+            ops.accept_seeded_step,
+            torch.zeros(
+                (padded_bs * width, vocab_size), dtype=torch.float32, device=self.device
+            ),
+            draft_tokens,
+            num_verify_drafts,
+            temperatures,
+            top_ks,
+            top_ps,
+            min_ps,
+            seeds,
+            *tail,
+        )
+        if self._verify_top_k_width is not None:
+            rows = padded_bs * width
+            warmup_compiled_op(
+                ops.accept_seeded_top_k_step,
+                torch.zeros(
+                    (rows, TARGET_CANDIDATES), dtype=torch.float32, device=self.device
+                ),
+                torch.zeros(
+                    (rows, TARGET_CANDIDATES), dtype=torch.int32, device=self.device
+                ),
+                draft_tokens,
+                num_verify_drafts,
+                temperatures,
+                top_ks,
+                seeds,
+                *tail,
+            )
 
     def _warmup_candidates_accept(
         self,
@@ -1564,6 +1634,7 @@ class TpuSpecWorker(BaseSpecWorker):
         draft_candidates: tuple[torch.Tensor, torch.Tensor],
     ) -> None:
         """verify's candidates acceptance at padded_bs, for drafts sending a q on candidates."""
+        self._warmup_seeded_accept(padded_bs, draft_tokens)
         vocab_size = self.target_worker.model_runner.model_config.vocab_size
         temperatures, top_ks, _, _ = self._sampling_param_warmup_args(padded_bs)
         if self._verify_top_k_width is not None:
@@ -1743,6 +1814,7 @@ class TpuSpecWorker(BaseSpecWorker):
         top_k: bool = False,
         top_p: bool = False,
         min_p: bool = False,
+        seeded: bool = False,
         params_on_cpu: bool = False,
     ) -> SamplingBatchInfo:
         top_k_value = 1 if greedy else 2 if top_k else TOP_K_ALL
@@ -1750,6 +1822,11 @@ class TpuSpecWorker(BaseSpecWorker):
         # program and would fuse into the sampler's first op.
         pin = is_pin_memory_available(self.device)
         return HostPaddedSamplingInfo(
+            sampling_seed=(
+                torch.zeros((padded_bs,), dtype=torch.int64, pin_memory=pin)
+                if seeded
+                else None
+            ),
             temperatures=torch.ones((padded_bs, 1), pin_memory=pin),
             top_ps=torch.full((padded_bs,), 0.9 if top_p else 1.0, pin_memory=pin),
             top_ks=torch.full(
@@ -1988,11 +2065,6 @@ class TpuSpecWorker(BaseSpecWorker):
         if sampling_info.has_custom_logit_processor:
             raise NotImplementedError(
                 "TpuSpecWorker does not support custom logit processors."
-            )
-        # Seeded sampling reads live-bs positions against bucket-padded seeds.
-        if sampling_info.sampling_seed is not None:
-            raise NotImplementedError(
-                "TpuSpecWorker does not support deterministic sampling."
             )
 
 

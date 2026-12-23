@@ -5,8 +5,7 @@ Why: core fills SamplingBatchInfo.sampling_seed only under
      --enable-deterministic-inference, which it refuses for the TPU attention
      backends, so a request's ``seed`` never reached the TPU sampler.
 How: AROUND SamplingBatchInfo.from_schedule_batch: attach row seeds
-     (sampling.request_seeds) when some request of a non-speculative batch is
-     seeded.
+     (sampling.request_seeds) when some request of the batch is seeded.
      AROUND SamplingBatchInfo.merge_batch: give the side without seeds random
      row seeds first, so _merge_params concatenates both. AROUND
      SamplingBatchInfo.filter_batch: drop host seeds once no seeded row remains,
@@ -49,8 +48,7 @@ def attach_request_seeds(
     info = original(
         cls, batch, vocab_size, sampling_params_on_cpu=sampling_params_on_cpu
     )
-    # The TPU spec worker refuses seeded batches; spec servers ignore seeds.
-    if info.sampling_seed is None and batch.spec_algorithm.is_none():
+    if info.sampling_seed is None:
         seeds = row_seeds(
             [req.sampling_params.sampling_seed for req in batch.reqs],
             pin_memory=is_pin_memory_available(info.device),

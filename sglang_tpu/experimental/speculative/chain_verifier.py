@@ -28,16 +28,18 @@ class SpecOps(NamedTuple):
     accept_top_k_candidates_step: Callable = spec_ops.accept_top_k_candidates_step
     accept_sampled_filtered_step: Callable = spec_ops.accept_sampled_filtered_step
     accept_sampled_step: Callable = spec_ops.accept_sampled_step
+    accept_seeded_step: Callable = spec_ops.accept_seeded_step
+    accept_seeded_top_k_step: Callable = spec_ops.accept_seeded_top_k_step
     finalize_accept: Callable = spec_ops.finalize_accept
 
 
 class ChainVerifier(msgspec.Struct, frozen=True):
     """Lossless acceptance of a draft chain against the target's verify logits.
 
-    Picks greedy, target-only, candidate or sampled acceptance per step and runs
-    it from ops, accept and finalize in one program. Ranks agree without a
-    broadcast: sampled ops draw hash_uniforms from rng_step, which every rank
-    advances identically.
+    Picks greedy, seeded, target-only, candidate or sampled acceptance per step
+    and runs it from ops, accept and finalize in one program. Ranks agree
+    without a broadcast: sampled ops draw hash_uniforms from rng_step, which
+    every rank advances identically, and seeded ops hash the rows' seeds.
     """
 
     ops: SpecOps = SpecOps()
@@ -75,6 +77,19 @@ class ChainVerifier(msgspec.Struct, frozen=True):
                     bucket.live_mask,
                 )
                 return accept, rng_step
+            if bucket.sampling_seeds is not None:
+                return ops.accept_seeded_top_k_step(
+                    top_logits,
+                    top_ids,
+                    draft_tokens,
+                    draft_result.num_verify_drafts,
+                    bucket.temperatures,
+                    bucket.top_ks,
+                    bucket.sampling_seeds,
+                    state.seq_lens,
+                    bucket.live_mask,
+                    rng_step,
+                )
             assert draft_result.draft_candidates is not None
             assert bucket.target_candidates
             draft_ids, draft_logits = draft_result.draft_candidates
@@ -105,6 +120,21 @@ class ChainVerifier(msgspec.Struct, frozen=True):
                 bucket.live_mask,
             )
             return accept, rng_step
+        if bucket.sampling_seeds is not None:
+            # A seeded row emits the target's seeded draws, whatever q is.
+            return ops.accept_seeded_step(
+                target_logits,
+                draft_tokens,
+                draft_result.num_verify_drafts,
+                bucket.temperatures,
+                bucket.top_ks,
+                bucket.top_ps,
+                bucket.min_ps,
+                bucket.sampling_seeds,
+                state.seq_lens,
+                bucket.live_mask,
+                rng_step,
+            )
         if draft_result.draft_candidates is not None:
             # The draft only sends candidates when the bucket allows it.
             assert bucket.target_candidates

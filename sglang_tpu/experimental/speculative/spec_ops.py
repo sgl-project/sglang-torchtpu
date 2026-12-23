@@ -21,6 +21,7 @@ from sglang_tpu.experimental.speculative.spec_types import (
     VerifyRows,
     map_carry,
 )
+from sglang_tpu.sampling.request_seeds import seeded_exponential_race
 from sglang_tpu.sampling_mask import tpu_filter_probs
 from sglang_tpu.spec_op_warmup import SpecOpWarmupContext
 from sglang_tpu.top_k import tpu_top_k
@@ -972,6 +973,139 @@ def accept_target_only_step(
         threshold_single,
         threshold_acc,
         rng_step,
+    )
+    accept = _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
+    return accept, rng_step + 1
+
+
+def _verify_positions(seq_lens: torch.Tensor, num_rows: int) -> torch.Tensor:
+    """[pbs, N + 1] positions of the verify rows' input tokens, as in VerifyRows."""
+    offsets = torch.arange(num_rows, dtype=seq_lens.dtype, device=seq_lens.device)
+    return seq_lens[:, None] + offsets
+
+
+def accept_drafts_seeded(
+    target_logits: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    sampling_seeds: torch.Tensor,
+    seq_lens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Target-match acceptance against the target's seeded draws (request_seeds).
+
+    Verify row j draws its token as the target sampler would, from the row's
+    seed at the row's position: d_j is accepted while it equals that draw, and
+    the bonus is the draw at the first mismatch. The emitted tokens are the
+    target's seeded samples whatever the draft proposes, so the rule is lossless
+    and a seeded request repeats itself. Rows with top_k <= 1 take the greedy
+    rule. Returns num_correct_drafts and bonus_tokens, [pbs] each.
+    """
+    bs, n = draft_tokens.shape
+    p = _filtered_target_probs(
+        target_logits, temperatures, top_ks, top_ps, min_ps, num_verify_rows=n + 1
+    ).view(bs, n + 1, -1)
+    target = torch.where(
+        (top_ks <= 1).view(-1, 1),
+        torch.argmax(target_logits.view(bs, n + 1, -1), dim=-1),
+        seeded_exponential_race(p, sampling_seeds, _verify_positions(seq_lens, n + 1)),
+    )
+    return _accept_argmax(target, draft_tokens, num_verify_drafts)
+
+
+def accept_drafts_seeded_top_k(
+    top_logits: torch.Tensor,
+    top_ids: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    sampling_seeds: torch.Tensor,
+    seq_lens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """accept_drafts_seeded on the verify's descending top TARGET_CANDIDATES.
+
+    Every sampled row keeps top_k <= TARGET_CANDIDATES and nothing else
+    (target_candidates), and the race keys its draws by token id, so racing the
+    candidates draws what the full-vocabulary race would.
+    """
+    bs, n = draft_tokens.shape
+    top_logits = top_logits.view(bs, n + 1, -1).float()
+    top_ids = top_ids.view(bs, n + 1, -1).to(torch.int32)
+    temps = temperatures.view(-1).float().clamp_min(1e-5)[:, None, None]
+    rank = torch.arange(top_ids.shape[-1], dtype=torch.int32, device=top_ids.device)
+    kept = rank[None, None, :] < top_ks.view(-1, 1, 1)
+    p = torch.softmax(torch.where(kept, top_logits / temps, float("-inf")), dim=-1)
+    chosen = seeded_exponential_race(
+        p, sampling_seeds, _verify_positions(seq_lens, n + 1), token_ids=top_ids
+    ).to(torch.int32)
+    sampled = torch.where(rank == chosen[..., None], top_ids, 0).sum(
+        -1, dtype=torch.int32
+    )
+    target = torch.where((top_ks <= 1).view(-1, 1), top_ids[..., 0], sampled)
+    # int32 compares and picks: int64 lanes are emulated on TPU.
+    num_correct, bonus = _accept_argmax(
+        target, draft_tokens.to(torch.int32), num_verify_drafts
+    )
+    return num_correct.to(torch.int64), bonus.to(draft_tokens.dtype)
+
+
+@compiled_op()
+def accept_seeded_step(
+    target_logits: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    sampling_seeds: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+    rng_step: torch.Tensor,
+) -> tuple[AcceptResult, torch.Tensor]:
+    """accept_drafts_seeded and _finalize in one program; the owner warms it."""
+    num_correct, bonus = accept_drafts_seeded(
+        target_logits,
+        draft_tokens,
+        num_verify_drafts,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        sampling_seeds,
+        seq_lens,
+    )
+    accept = _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
+    return accept, rng_step + 1
+
+
+@compiled_op()
+def accept_seeded_top_k_step(
+    top_logits: torch.Tensor,
+    top_ids: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    sampling_seeds: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+    rng_step: torch.Tensor,
+) -> tuple[AcceptResult, torch.Tensor]:
+    """accept_seeded_step on the verify's distributed top-k; the owner warms it."""
+    num_correct, bonus = accept_drafts_seeded_top_k(
+        top_logits,
+        top_ids,
+        draft_tokens,
+        num_verify_drafts,
+        temperatures,
+        top_ks,
+        sampling_seeds,
+        seq_lens,
     )
     accept = _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
     return accept, rng_step + 1
