@@ -15,7 +15,7 @@ in the interface in the TPU HiCache implementation (and add more if needed).
 
 from __future__ import annotations
 
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, runtime_checkable
 
 # Canonical ``--hicache-io-backend`` for the built-in TPU DMA (Raiden) path.
 # ``raiden`` is accepted as a deprecated alias that resolves here.
@@ -69,6 +69,25 @@ class TpuDMAKVTransfer(Protocol):
         """
 
 
+@runtime_checkable
+class TpuDMAHostPageAccess(Protocol):
+    """Optional L3 access to a completed DMA's host pages.
+
+    The cache controller must pin pages until the storage operation completes.
+    Values are CPU uint8 tensors containing every byte, including KV scales.
+    """
+
+    def host_page_format(self, device_pool: Any) -> str:
+        """Stable identity of the physical page encoding, including packing."""
+        ...
+
+    def get_host_page(self, page: int) -> Any: ...
+
+    def empty_host_page(self) -> Any: ...
+
+    def set_host_page(self, page: int, value: Any) -> None: ...
+
+
 def page_major_tensors(device_pool) -> list:
     """The device tensors a page of ``device_pool`` spans, each indexed by page on dim 0.
 
@@ -99,7 +118,10 @@ def page_major_tensors(device_pool) -> list:
 
 
 def register_tpu_dma_hicache_backend(
-    name: str, factory: Callable[[Any, int], TpuDMAKVTransfer]
+    name: str,
+    factory: Callable[[Any, int], TpuDMAKVTransfer],
+    *,
+    supports_storage: bool = False,
 ) -> None:
     """Register ``factory(device_pool, num_host_pages)`` as engine ``name``.
 
@@ -109,6 +131,12 @@ def register_tpu_dma_hicache_backend(
     if canonical in _ENGINES:
         raise ValueError(f"TPU DMA HiCache backend {name!r} is already registered")
     _ENGINES[canonical] = factory
+    if supports_storage:
+        _STORAGE_ENGINES.add(canonical)
+
+
+def tpu_dma_hicache_supports_storage(io_backend: str | None) -> bool:
+    return canonical_tpu_dma_hicache_backend(io_backend) in _STORAGE_ENGINES
 
 
 def is_tpu_dma_hicache_backend(io_backend: str | None) -> bool:
@@ -171,6 +199,7 @@ class CombinedFutureEvent:
 
 
 _ENGINES: dict[str, Callable[[Any, int], TpuDMAKVTransfer]] = {}
+_STORAGE_ENGINES: set[str] = set()
 
 
 def _raiden(

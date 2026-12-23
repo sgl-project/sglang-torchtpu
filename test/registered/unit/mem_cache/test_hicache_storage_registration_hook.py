@@ -99,7 +99,7 @@ def _group() -> HostPoolGroup:
 
 
 def _controller(cls: type, storage_host_pool: Any, mem_pool_host: Any) -> Any:
-    """Only the attributes ``attach_storage_backend`` reads."""
+    """Only the attributes used by attach and detach."""
     controller = object.__new__(cls)
     controller.enable_storage = False
     controller.storage_stop_event = threading.Event()
@@ -119,6 +119,9 @@ def _controller(cls: type, storage_host_pool: Any, mem_pool_host: Any) -> Any:
     if cls is HybridCacheController:
         controller.pp_prefetch_command_thread = None
         controller.pp_prefetch_command_group = None
+        controller.pp_prefetch_state_lock = threading.Lock()
+        controller.pp_prefetch_states = {}
+        controller.pp_prefetch_decisions = {}
         controller.extra_host_mem_release_queues = {}
     return controller
 
@@ -202,11 +205,7 @@ class TestRegistrationBurstOrder(CustomTestCase):
         self.assertFalse(controller.enable_storage)
         self.assertIsNone(controller.storage_backend)
 
-    def test_hybrid_hook_failure_propagates(self):
-        # On the hybrid path the burst continues after super() has completed;
-        # a backend failure there propagates out of attach_storage_backend,
-        # failing the attach (the post-super section has no rollback of its
-        # own, exactly as for the v2 calls themselves).
+    def test_hybrid_hook_failure_rolls_the_attach_back(self):
         order: List[str] = []
         group = _group()
         controller = _controller(
@@ -218,6 +217,75 @@ class TestRegistrationBurstOrder(CustomTestCase):
             _attach(controller, backend, order, host_pools=group.entries)
 
         self.assertEqual(order, ["v1", "threads", "v2:kv", "v2:mamba", "complete"])
+        self.assertTrue(backend.closed)
+        self.assertFalse(controller.enable_storage)
+        self.assertIsNone(controller.storage_backend)
+
+    def test_hybrid_side_pool_failure_allows_corrected_attach(self):
+        order: List[str] = []
+        group = _group()
+        controller = _controller(
+            HybridCacheController, group.anchor_entry.host_pool, group
+        )
+        backend = RecordingBackend(order)
+        with (
+            mock.patch.object(
+                backend,
+                "register_mem_host_pool_v2",
+                side_effect=[None, ValueError("side pool exceeds staging budget")],
+            ),
+            self.assertRaisesRegex(ValueError, "side pool exceeds staging budget"),
+        ):
+            _attach(controller, backend, order, host_pools=group.entries)
+
+        self.assertTrue(backend.closed)
+        self.assertFalse(controller.enable_storage)
+        self.assertIsNone(controller.storage_backend)
+        self.assertNotIn("complete", order)
+
+        corrected = RecordingBackend(order)
+        _attach(controller, corrected, order, host_pools=group.entries)
+        self.assertTrue(controller.enable_storage)
+        self.assertIs(controller.storage_backend, corrected)
+        self.assertEqual(order.count("complete"), 1)
+
+    def test_hybrid_rollback_waits_for_workers_before_closing_backend(self):
+        order: List[str] = []
+        group = _group()
+        controller = _controller(
+            HybridCacheController, group.anchor_entry.host_pool, group
+        )
+        backend = RecordingBackend(order)
+        worker = mock.Mock(ident=1)
+        worker.is_alive.return_value = True
+
+        def fail_registration():
+            controller.backup_thread = worker
+            raise ValueError("invalid pool set")
+
+        with (
+            mock.patch.object(
+                backend, "on_host_pools_registered", side_effect=fail_registration
+            ),
+            self.assertRaisesRegex(ValueError, "invalid pool set") as error,
+        ):
+            _attach(controller, backend, order, host_pools=group.entries)
+
+        self.assertIn("detach aborted", str(error.exception.__cause__))
+        self.assertTrue(controller.enable_storage)
+        self.assertTrue(controller.storage_stop_event.is_set())
+        self.assertIs(controller.storage_backend, backend)
+        self.assertFalse(backend.closed)
+        with self.assertRaisesRegex(RuntimeError, "already attached"):
+            _attach(
+                controller, RecordingBackend(order), order, host_pools=group.entries
+            )
+
+        worker.is_alive.return_value = False
+        controller.detach_storage_backend()
+        self.assertTrue(backend.closed)
+        self.assertFalse(controller.enable_storage)
+        self.assertIsNone(controller.storage_backend)
 
     def test_dynamic_sidecar_does_not_re_fire_the_hook(self):
         order: List[str] = []

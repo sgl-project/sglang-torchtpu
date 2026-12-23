@@ -4,6 +4,7 @@ import ctypes
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -140,6 +141,33 @@ def _storage_and_host(band, *, mla_draft=False):
 
 
 class TestStorageIdentity(unittest.TestCase):
+    def test_rank_sharded_dcp_requires_independent_rank_keys(self):
+        from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
+
+        cfg = HiCacheStorageConfig(
+            tp_rank=3,
+            tp_size=4,
+            pp_rank=0,
+            pp_size=1,
+            attn_cp_rank=0,
+            attn_cp_size=1,
+            is_mla_model=False,
+            enable_storage_metrics=False,
+            is_page_first_layout=False,
+            model_name="test",
+            dcp_size=2,
+            dcp_rank=1,
+            logical_page_size=8,
+            rank_sharded_dcp=True,
+        )
+        self.assertTrue(cfg.is_storage_writer)
+        with self.assertRaisesRegex(ValueError, "requires MLA"):
+            replace(cfg, rank_sharded_dcp=False)
+        with self.assertRaisesRegex(ValueError, "independent rank keys"):
+            replace(cfg, rank_replicated=True)
+        with self.assertRaisesRegex(ValueError, "independent rank keys"):
+            replace(cfg, unified_suffixes=["shared"])
+
     def test_mla_anchor_with_full_or_window_draft_keeps_rank_identity(self):
         from sglang.srt.mem_cache.hicache_storage import HiCacheFile
         from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (

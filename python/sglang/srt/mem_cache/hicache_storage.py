@@ -54,13 +54,20 @@ class HiCacheStorageConfig:
 
     # Whole-page replication can differ from the target's attention layout.
     rank_replicated: Optional[bool] = None
+    # Each TP rank persists its own opaque physical page for one logical page.
+    # Both the controller and backend must validate this layout before opting in.
+    rank_sharded_dcp: bool = False
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
             raise ValueError("Invalid DCP size or rank for HiCache storage.")
         if self.dcp_size == 1:
             return
-        if not self.is_mla_model:
+        if self.rank_sharded_dcp and (
+            self.is_rank_replicated or self.unified_suffixes is not None
+        ):
+            raise ValueError("Rank-sharded DCP storage needs independent rank keys.")
+        if not self.is_mla_model and not self.rank_sharded_dcp:
             raise ValueError("DCP storage shard identity currently requires MLA.")
         if (
             self.tp_size % self.dcp_size != 0
@@ -271,6 +278,50 @@ class PoolTransferResult:
         self.extra_pool_hit_pages.update(results)
 
 
+def prefix_hit_result(
+    keys: List[str],
+    pool_transfers: Optional[List[PoolTransfer]],
+    has_component,
+) -> PoolTransferResult:
+    """Intersect FULL-prefix and auxiliary-pool restore boundaries."""
+    # Longest contiguous KV prefix present in storage.
+    kv_pages = next(
+        (i for i in range(len(keys)) if not has_component(i, PoolName.KV)),
+        len(keys),
+    )
+
+    hit_count: dict[str, int] = {PoolName.KV: kv_pages} if kv_pages else {}
+    restorable = list(range(1, kv_pages + 1))
+
+    for transfer in pool_transfers or []:
+        if not restorable:
+            break
+        name = transfer.name
+        if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
+            boundary = next(
+                (i for i in range(kv_pages) if not has_component(i, name)), kv_pages
+            )
+            pool_restorable = set(range(1, boundary + 1))
+        elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
+            trailing = max(1, len(transfer.keys) if transfer.keys else 1)
+            pool_restorable = set()
+            for prefix_len in range(1, kv_pages + 1):
+                if all(
+                    has_component(i, name)
+                    for i in range(max(0, prefix_len - trailing), prefix_len)
+                ):
+                    pool_restorable.add(prefix_len)
+            boundary = max(pool_restorable, default=0)
+        else:
+            raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
+        if boundary:
+            hit_count[name] = boundary
+        restorable = [p for p in restorable if p in pool_restorable]
+
+    final_pages = restorable[-1] if restorable else 0
+    return PoolTransferResult(final_pages, hit_count, restorable)
+
+
 def l3_page_span(host_pool: Any) -> int:
     """Logical slots one L3 key covers for this host pool. Under DCP a key is a
     widened (logical) page backed by one physical page on each rank; pools
@@ -380,6 +431,8 @@ class HiCacheStorage(ABC):
     HiCacheStorage is a class that provides a generic key-value interface for storing and retrieving KV cache.
     It abstracts the underlying storage mechanism, allowing different implementations to be used.
     """
+
+    supports_rank_sharded_dcp = False
 
     # todo, the page size of storage backend does not have to be the same as the same as host memory pool
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
@@ -557,8 +610,9 @@ class HiCacheStorage(ABC):
                 return i
         return len(keys)
 
-    def clear(self) -> None:
-        pass
+    def clear(self) -> bool | None:
+        """Return False for failure or unsupported clearing. Legacy backends return None on success."""
+        return None
 
     def get_stats(self):
         return None
@@ -800,7 +854,7 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
             return 0
         return self._backend.batch_exists(keys, extra_info)
 
-    def clear(self) -> None:
+    def clear(self) -> bool | None:
         return self._backend.clear()
 
     def get_stats(self):
@@ -1242,42 +1296,7 @@ class HiCacheFile(HiCacheStorage):
                 for stem in self._get_component_keys(keys[page_idx], name)
             )
 
-        # Longest contiguous KV prefix present in storage.
-        kv_pages = next(
-            (i for i in range(len(keys)) if not has_component(i, PoolName.KV)),
-            len(keys),
-        )
-
-        hit_count: dict[str, int] = {PoolName.KV: kv_pages} if kv_pages else {}
-        restorable = list(range(1, kv_pages + 1))
-
-        for transfer in pool_transfers or []:
-            if not restorable:
-                break
-            name = transfer.name
-            if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                boundary = next(
-                    (i for i in range(kv_pages) if not has_component(i, name)), kv_pages
-                )
-                pool_restorable = set(range(1, boundary + 1))
-            elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                pool_restorable = set()
-                for prefix_len in range(1, kv_pages + 1):
-                    if all(
-                        has_component(i, name)
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        pool_restorable.add(prefix_len)
-                boundary = max(pool_restorable, default=0)
-            else:
-                raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
-            if boundary:
-                hit_count[name] = boundary
-            restorable = [p for p in restorable if p in pool_restorable]
-
-        final_pages = restorable[-1] if restorable else 0
-        return PoolTransferResult(final_pages, hit_count, restorable)
+        return prefix_hit_result(keys, pool_transfers, has_component)
 
     def _log_key(self, pool_name: str, key: str) -> str:
         return key if pool_name == PoolName.KV else f"{key}.{pool_name}"
