@@ -7,7 +7,7 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
-from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
+from sglang_tpu.megakernels.muse_megakernel.common.consts import FP4_PACK, LANE
 
 
 def _pack_bf16_pair(lo, hi):
@@ -415,20 +415,25 @@ def _mxu_combine_group8_pack_u(
             u_amax = qa if u_amax is None else jnp.maximum(u_amax, qa)
     if use_int8:
         packed = _pack_int8_scaled_tiles(quarters, u_amax)
+        if n_rows == 8:
+            u_send_ref[pl.ds(pl.multiple_of(u_row0, 8), 8), :] = packed
+        else:
+            u_send_ref[...] = packed[:n_rows, :]
     else:
         # Match _pack_bf16x2 layout: cols [0:2048] = [q0, q1] in low 16 bits,
         # cols [2048:4096] = [q2, q3] in high 16 bits.
-        packed = jnp.concatenate(
-            [
-                _pack_bf16_pair(quarters[0], quarters[2]),
-                _pack_bf16_pair(quarters[1], quarters[3]),
-            ],
-            axis=-1,
-        )
-    if n_rows == 8:
-        u_send_ref[pl.ds(pl.multiple_of(u_row0, 8), 8), :] = packed
-    else:
-        u_send_ref[...] = packed[:n_rows, :]
+        p0 = _pack_bf16_pair(quarters[0], quarters[2])
+        p1 = _pack_bf16_pair(quarters[1], quarters[3])
+        if n_rows == 6 and tiled_u_fold6(c):
+            u_send_ref[...] = jnp.concatenate(
+                [_fold_u6_to_8x768(p0), _fold_u6_to_8x768(p1)], axis=-1
+            )
+        elif n_rows == 8:
+            u_send_ref[pl.ds(pl.multiple_of(u_row0, 8), 8), :] = jnp.concatenate(
+                [p0, p1], axis=-1
+            )
+        else:
+            u_send_ref[...] = jnp.concatenate([p0, p1], axis=-1)[:n_rows, :]
 
 
 def _fill_fold_lhs(lhs_ref, h_ref, fold_v_ref, R: int, H: int, Hl: int = 1024):
@@ -717,6 +722,71 @@ def hl_words(c: MKConfig, for_rs: bool = False) -> int:
     if c.row_tile and c.tiled_vmem_pads and ((m >= 2) if for_rs else (m >= 1)):
         return c.hidden_local // 4 + LANE
     return c.hidden_local // 2
+
+
+def tiled_u_fold6(c: MKConfig) -> bool:
+    """Whether row-tiled ``Rc == 6`` BF16 ``u_ag`` folds ``[6, 2048]`` into ``[8, 1536]``.
+
+    On TPU7x VMEM, ``(6, 2048)`` u32 pads its sublane axis to 8, wasting 25% of
+    ``pad_u`` VMEM (128 KiB across 8 ranks) and 25% of ``u_ag`` ICI bandwidth
+    (64 KiB vs 48 KiB per rank). Folding each 1024-column half of the 6 live rows
+    into ``[8, 768]`` u32 packs the trailing 256 columns into sublanes ``6:8``,
+    giving an exact 8-sublane-aligned ``(8, 1536)`` u32 wire layout.
+
+    Gated on ``coll_fp8_mode(c) == 0`` and ``u_words(c) == c.expert_hidden // 2``
+    so scaled-INT8/FP8 ``u_ag`` paths keep their native layouts, and requires the
+    MXU combine conditions so writer and reader layouts always match.
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    return bool(
+        getattr(c, "row_tile", 0) > 0
+        and getattr(c, "tiled_vmem_pads", False)
+        and getattr(c, "tiled_vmem_y", 0) >= 2
+        and getattr(c, "combine_loop", False)
+        and getattr(c, "tp", 0) == 8
+        and getattr(c, "pair_ag", 0) >= 1
+        and not getattr(c, "pipe_ag", False)
+        and getattr(c, "rows_per_dev", 0) == 6
+        and getattr(c, "top_k", 0) == 8
+        and getattr(c, "expert_hidden", 0) == 4096
+        and getattr(c, "inter_local", 0) // FP4_PACK >= 8 * getattr(c, "top_k", 0)
+        and coll_fp8_mode(c) == 0
+        and u_words(c) == c.expert_hidden // 2
+    )
+
+
+def _fold_u6_to_8x768(p):
+    """Fold live rows ``0..5`` of ``p [8, 1024]`` u32 into packed ``[8, 768]`` u32.
+
+    Keeps rows ``0..5`` of columns ``0..768`` in place and places the three 2-row
+    strips of columns ``768..1024`` (rows ``0:2``, ``2:4``, ``4:6``) into sublanes
+    ``6:8`` of the three 256-column strips.
+
+    Args:
+        p: ``[8, 1024]`` uint32 VREG with live packed bf16x2 words in rows ``0..5``.
+    """
+    r8 = jax.lax.broadcasted_iota(jnp.int32, (8, 1), 0)
+    tail = p[:, 768:1024]
+    s0 = jnp.where(r8 < 6, p[:, 0:256], pltpu.roll(tail, 6, axis=0))
+    s1 = jnp.where(r8 < 6, p[:, 256:512], pltpu.roll(tail, 4, axis=0))
+    s2 = jnp.where(r8 < 6, p[:, 512:768], pltpu.roll(tail, 2, axis=0))
+    return jnp.concatenate([s0, s1, s2], axis=1)
+
+
+def _unfold_u6_from_8x768_ranks(fs):
+    """Inverse of ``_fold_u6_to_8x768`` across 8 TP ranks -> ``[48, 1024]`` u32.
+
+    Args:
+        fs: Sequence of 8 ``[8, 768]`` uint32 arrays in logical row-block order.
+    """
+    left = jnp.concatenate([f[:6, :] for f in fs], axis=0)
+    right = jnp.concatenate(
+        [s for f in fs for s in (f[6:8, 0:256], f[6:8, 256:512], f[6:8, 512:768])],
+        axis=0,
+    )
+    return jnp.concatenate([left, right], axis=1)
 
 
 def u_words(c: MKConfig) -> int:
