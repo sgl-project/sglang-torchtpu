@@ -220,6 +220,7 @@ class TpuDeltaReceiver:
                     controller_address,
                     {
                         "job_name": job_name,
+                        "stream_id": stream_id,
                         "tp_rank": tp_rank,
                         "tp_size": tp_size,
                         "ep_rank": ep_rank,
