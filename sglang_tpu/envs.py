@@ -901,6 +901,9 @@ class TpuEnvs:
     # fp8 x fp8 QK with per-row Q scales; the pipelined loop also takes the last chunks, masked.
     SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_ATTN_TAIL = EnvInt(None)
+    # Global-layer shallow Depth-2 BF16-Q/BF16-P attention pipeline override:
+    # 0 forces the non-shallow stack2 global loop, unset keeps the heuristic default.
+    SGLANG_TPU_MUSE_MK_DEV_GLOBAL_SHALLOW = EnvInt(None)
     # EP decode paradigm: gather (EP, rows replicated) | a2a (SP + EP, rows sharded) |
     # mixed (gather up to 128 rows, a2a above).
     SGLANG_TPU_MUSE_MK_EP_ARM = EnvStr("gather")
