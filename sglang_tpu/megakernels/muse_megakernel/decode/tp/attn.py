@@ -3918,10 +3918,15 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
         f4_23 = jnp.bitwise_and(
             S["swa_meta"][2 * c.n_req + js[2]], S["swa_meta"][2 * c.n_req + js[3]]
         )
-        all4_fast_4 = jnp.bitwise_and(jnp.bitwise_and(f4_01, f4_23), 1) != 0
+        f4_all = jnp.bitwise_and(f4_01, f4_23)
+        all4_fast_4 = jnp.bitwise_and(f4_all, 1) != 0
+        all4_fast_5 = jnp.bitwise_and(f4_all, 2) != 0
+        for jj in js:
+            all4_fast_5 = all4_fast_5 & (S["swa_meta"][c.n_req + jj] == 5)
     else:
         first_chs_l = []
         all4_fast_4 = jnp.bool_(True)
+        all4_fast_5 = jnp.bool_(True)
         for jj in js:
             r_jj = jj * 4
             p_lo_jj = pos_ref[r_jj]
@@ -3947,7 +3952,9 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
             )
             clo = jnp.clip(cf - fch, 0, nch)
             chi = jnp.clip(ce - fch, clo, nch)
-            all4_fast_4 = all4_fast_4 & (clo == 1) & (chi == 4) & (nch == 4)
+            prefix_ok = (clo == 1) & (chi == 4)
+            all4_fast_4 = all4_fast_4 & prefix_ok & (nch == 4)
+            all4_fast_5 = all4_fast_5 & prefix_ok & (nch == 5)
         first_chs = tuple(first_chs_l)
 
     def _fallback_four_singles():
@@ -4061,13 +4068,30 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
             axis=0,
         ).astype(jnp.bfloat16)
 
-    def _run_quad_fast4_q4():
+    def _run_quad_q4(nc: int):
+        """Barrier-free 4-request SWA quad for ``nc == 4`` (aligned) or ``nc == 5`` (live).
+
+        For ``window == 2048`` and ``cpt_g == 512``, consecutive positions
+        ``[p, p+1, p+2, p+3]`` have ``n_ch == 4`` only when ``p % 512 == 0``, while
+        ``508 / 512`` (99.2%) of live decode positions have ``n_ch == 5`` with clean
+        interior ``[1, 4)``. ``nc == 5`` keeps all 4 requests in one Depth-2 pipeline,
+        waits the already-prefetched 5th chunk at ring slot ``(j * W + 4) & kr_mask``,
+        applies the full single-request mask to ``loc == 4`` before FP32 ``exp2``,
+        and aligns ``u_hi``'s own-row lane sums into lanes ``0..3`` for single-equivalent
+        rounding. ``nc == 4`` preserves the existing 4-chunk lowering verbatim.
+        """
         sbases = tuple(jnp.bitwise_and(jj * W, kr_mask) for jj in js)
         e0s = tuple(jax.lax.shift_right_logical(sb, 1) for sb in sbases)
         e1s = tuple(jnp.bitwise_and(e0 + 1, er_mask) for e0 in e0s)
         s2s = tuple(jax.lax.shift_left(e1, 1) for e1 in e1s)
+        if nc == 5:
+            e2s = tuple(jnp.bitwise_and(e0 + 2, er_mask) for e0 in e0s)
+            s4s = tuple(jax.lax.shift_left(e2, 1) for e2 in e2s)
+        else:
+            e2s = ()
+            s4s = ()
 
-        # Wait all 16 prefetched window chunks at cycle 0 so all 4 requests' QK/PV/
+        # Wait all 4 * nc prefetched window chunks at cycle 0 so all 4 requests' QK/PV/
         # softmax/own_rows/epilogues form ONE barrier-free scheduling region.
         with _scope("kv_wait"):
             for u in range(4):
@@ -4075,6 +4099,8 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
                 wait_eh(e0s[u], 512, sbases[u] + 1)
                 wait_eh(e1s[u], 0, s2s[u])
                 wait_eh(e1s[u], 512, s2s[u] + 1)
+                if nc == 5:
+                    wait_eh(e2s[u], 0, s4s[u])
 
         M_q = hkv * qg  # 64
         col_512 = jax.lax.broadcasted_iota(jnp.int32, (1, 512), 1)
@@ -4090,10 +4116,17 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
         w2_pb = S["w2"].at[0].bitcast(jnp.bfloat16)
         w2_ls = S["w2"].at[1].bitcast(jnp.float32)
 
-        chunks16 = tuple(
-            (e0s[u] if loc < 2 else e1s[u], (loc % 2) * 512, loc == 0, u, loc)
+        def _chunk_entry(u: int, loc: int):
+            if loc < 2:
+                return e0s[u]
+            if loc < 4:
+                return e1s[u]
+            return e2s[u]
+
+        chunks = tuple(
+            (_chunk_entry(u, loc), (loc % 2) * 512, loc == 0, u, loc)
             for u in range(4)
-            for loc in range(4)
+            for loc in range(nc)
         )
         c0_bs = tuple(first_chs[u] * cpt_g for u in range(4))
         plists = tuple(
@@ -4105,7 +4138,7 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
         )
 
         def qk_512_w2(t, q_cur, lsum, win_lo=None):
-            entry, l0, win_mask, req_u, _ = chunks16[t]
+            entry, l0, win_mask, req_u, loc = chunks[t]
             k_sub = sal_k_e(entry, l0, 512)
             with _scope("qk"):
                 s_ = jax.lax.dot_general(
@@ -4116,6 +4149,15 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
                 )
                 if win_mask:
                     s_ = jnp.where(col_512 + c0_bs[req_u] >= win_lo, s_, NEG)
+                elif loc == 4:
+                    kp = col_512 + (c0_bs[req_u] + 4 * cpt_g)
+                    rp = _rowpos(plists[req_u])
+                    live = (
+                        (kp < plists[req_u][0])
+                        & (kp <= rp)
+                        & (kp >= rp - (c.window - 1))
+                    )
+                    s_ = jnp.where(live, s_, NEG)
             with _scope("softmax"):
                 pe = jnp.exp2(s_)
                 lp = (pe[:, :LANE] + pe[:, LANE : 2 * LANE]) + (
@@ -4128,7 +4170,7 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
             return lsum
 
         def pv_512_w2(t, ac):
-            entry, l0, _, _, loc = chunks16[t]
+            entry, l0, _, _, loc = chunks[t]
             pb_ = w2_pb[pl.ds(0, M_q), pl.ds((t % 3) * 512, 512)]
             v_sub = sal_v_e(entry, l0, 512)
             with _scope("pv"):
@@ -4172,11 +4214,23 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
                     ],
                     axis=0,
                 )
-                ls_tot = jnp.sum(
-                    ls_both + jnp.pad(p_own, ((0, 0), (0, LANE - 8))),
-                    axis=1,
-                    keepdims=True,
-                )
+                if nc == 5:
+                    # Place u_hi's own probabilities in lanes 0..3 (matching single-request
+                    # SWA) before summing into ls_both so rounding matches singles.
+                    p_own_sum = jnp.concatenate(
+                        [p_own[:M_q, :4], p_own[M_q:, 4:]], axis=0
+                    )
+                    ls_tot = jnp.sum(
+                        ls_both + jnp.pad(p_own_sum, ((0, 0), (0, LANE - 4))),
+                        axis=1,
+                        keepdims=True,
+                    )
+                else:
+                    ls_tot = jnp.sum(
+                        ls_both + jnp.pad(p_own, ((0, 0), (0, LANE - 8))),
+                        axis=1,
+                        keepdims=True,
+                    )
                 dpv_own = jax.lax.dot_general(
                     p_own.astype(jnp.bfloat16),
                     v8,
@@ -4211,8 +4265,9 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
                     cols_h0 + cols_h1, axis=1
                 )
 
-        # Continuous 16-stage Depth-2 pipeline across all 4 requests: zero RAW/WAR
+        # Continuous (4 * nc)-stage Depth-2 pipeline across all 4 requests: zero RAW/WAR
         # hazards, zero request-boundary bubbles, active q/ls/ac stay in registers.
+        n_steps = 4 * nc
         with _scope("chunk_loop"):
             qblk8_lo = S["qn_s"][pl.ds(r0, 8), :] * jnp.float32(c.attn_scale * LOG2E)
             q_cur = _build_q_m(qblk8_lo[:4])
@@ -4223,16 +4278,16 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
             ls_cur = qk_512_w2(0, q_cur, None, _rowpos(plists[0]) - (c.window - 1))
             ls_cur = qk_512_w2(1, q_cur, ls_cur)
             ac_cur = None
-            for t in range(2, 16):
+            for t in range(2, n_steps):
                 pv_t = t - 2
-                pu = pv_t // 4
+                pu = pv_t // nc
                 ac_cur = pv_512_w2(pv_t, ac_cur)
-                if pv_t % 4 == 3:
+                if pv_t % nc == nc - 1:
                     w2_ls[pl.ds(0, qg), pl.ds((4 + pu) * LANE, LANE)] = ac_cur
-                qu = t // 4
-                if t == 4:
+                qu = t // nc
+                if t == nc:
                     q_cur = w2_pb[pl.ds(M_q, M_q), pl.ds(1536, LANE)]
-                elif t == 8:
+                elif t == 2 * nc:
                     qblk8_hi = S["qn_s"][pl.ds(r0_hi, 8), :] * jnp.float32(
                         c.attn_scale * LOG2E
                     )
@@ -4240,19 +4295,28 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
                     q3_init = _build_q_m(qblk8_hi[4:])
                     w2_pb[pl.ds(0, M_q), pl.ds(1664, LANE)] = q_cur
                     w2_pb[pl.ds(M_q, M_q), pl.ds(1664, LANE)] = q3_init
-                elif t == 12:
+                elif t == 3 * nc:
                     q_cur = w2_pb[pl.ds(M_q, M_q), pl.ds(1664, LANE)]
-                w_lo = (_rowpos(plists[qu]) - (c.window - 1)) if (t % 4 == 0) else None
-                ls_cur = qk_512_w2(t, q_cur, None if t % 4 == 0 else ls_cur, w_lo)
-                if t % 4 == 3:
+                w_lo = (_rowpos(plists[qu]) - (c.window - 1)) if (t % nc == 0) else None
+                ls_cur = qk_512_w2(t, q_cur, None if t % nc == 0 else ls_cur, w_lo)
+                if t % nc == nc - 1:
                     w2_ls[pl.ds(0, M_q), pl.ds(qu * LANE, LANE)] = ls_cur
-            ac_cur = pv_512_w2(14, ac_cur)
-            ac_cur = pv_512_w2(15, ac_cur)
+            ac_cur = pv_512_w2(n_steps - 2, ac_cur)
+            ac_cur = pv_512_w2(n_steps - 1, ac_cur)
 
         _own_and_store_pair(r0, 1536, 0, 1)
         _own_and_store_pair(r0_hi, 1664, 2, 3, ac_hi_reg=ac_cur)
 
-    jax.lax.cond(all4_fast_4, _run_quad_fast4_q4, _fallback_four_singles)
+    if W >= 5:
+        jax.lax.cond(
+            all4_fast_4,
+            lambda: _run_quad_q4(4),
+            lambda: jax.lax.cond(
+                all4_fast_5, lambda: _run_quad_q4(5), _fallback_four_singles
+            ),
+        )
+    else:
+        jax.lax.cond(all4_fast_4, lambda: _run_quad_q4(4), _fallback_four_singles)
 
 
 def _request_swa_pair_body(
@@ -4340,14 +4404,14 @@ def _request_swa_pair_body(
     if k.swa_meta_ok:
         first_ch0 = S["swa_meta"][j0]
         first_ch1 = S["swa_meta"][j1]
-        both_fast_4 = (
-            jnp.bitwise_and(
-                jnp.bitwise_and(
-                    S["swa_meta"][2 * c.n_req + j0], S["swa_meta"][2 * c.n_req + j1]
-                ),
-                1,
-            )
-            != 0
+        f4_both = jnp.bitwise_and(
+            S["swa_meta"][2 * c.n_req + j0], S["swa_meta"][2 * c.n_req + j1]
+        )
+        both_fast_4 = jnp.bitwise_and(f4_both, 1) != 0
+        both_fast_5 = (
+            (jnp.bitwise_and(f4_both, 2) != 0)
+            & (S["swa_meta"][c.n_req + j0] == 5)
+            & (S["swa_meta"][c.n_req + j1] == 5)
         )
     else:
 
@@ -4387,14 +4451,11 @@ def _request_swa_pair_body(
         p_lo1, first_ch1, n_ch1 = _swa_geom(j1)
         clean_lo0, clean_hi0 = _clean_bounds(r0, p_lo0, first_ch0, n_ch0)
         clean_lo1, clean_hi1 = _clean_bounds(r0_hi, p_lo1, first_ch1, n_ch1)
-        both_fast_4 = (
-            (clean_lo0 == 1)
-            & (clean_hi0 == 4)
-            & (n_ch0 == 4)
-            & (clean_lo1 == 1)
-            & (clean_hi1 == 4)
-            & (n_ch1 == 4)
+        both_prefix = (
+            (clean_lo0 == 1) & (clean_hi0 == 4) & (clean_lo1 == 1) & (clean_hi1 == 4)
         )
+        both_fast_4 = both_prefix & (n_ch0 == 4) & (n_ch1 == 4)
+        both_fast_5 = both_prefix & (n_ch0 == 5) & (n_ch1 == 5)
 
     def _fallback_two_singles():
         def _one(u, carry):
@@ -4507,29 +4568,47 @@ def _request_swa_pair_body(
             axis=0,
         ).astype(jnp.bfloat16)
 
-    def _run_paired_fast4_q4():
+    def _run_paired_q4(nc: int):
+        """Paired 2-request ``q == 4`` SWA body for ``nc == 4`` (aligned) or ``nc == 5`` (live).
+
+        Keeps the ``rem >= 2`` pair tail (``bs = 10, 11, 14, 15``) batched on
+        non-512-aligned live decode contexts (``n_ch == 5``) without touching ``nc == 4``.
+        """
         e0_a = jax.lax.shift_right_logical(sbase0, 1)
         e1_a = jnp.bitwise_and(e0_a + 1, er_mask)
         s2_a = jax.lax.shift_left(e1_a, 1)
         e0_b = jax.lax.shift_right_logical(sbase1, 1)
         e1_b = jnp.bitwise_and(e0_b + 1, er_mask)
         s2_b = jax.lax.shift_left(e1_b, 1)
+        if nc == 5:
+            e2_a = jnp.bitwise_and(e0_a + 2, er_mask)
+            s4_a = jax.lax.shift_left(e2_a, 1)
+            e2_b = jnp.bitwise_and(e0_b + 2, er_mask)
+            s4_b = jax.lax.shift_left(e2_b, 1)
+        else:
+            e2_a = e2_b = s4_a = s4_b = None
 
         with _scope("kv_wait"):
             wait_eh(e0_a, 0, sbase0)
             wait_eh(e0_a, 512, sbase0 + 1)
             wait_eh(e1_a, 0, s2_a)
             wait_eh(e1_a, 512, s2_a + 1)
+            if nc == 5:
+                wait_eh(e2_a, 0, s4_a)
             wait_eh(e0_b, 0, sbase1)
             wait_eh(e0_b, 512, sbase1 + 1)
             wait_eh(e1_b, 0, s2_b)
             wait_eh(e1_b, 512, s2_b + 1)
+            if nc == 5:
+                wait_eh(e2_b, 0, s4_b)
 
         col_256 = jax.lax.broadcasted_iota(jnp.int32, (1, 256), 1)
         nt8 = jax.lax.broadcasted_iota(jnp.int32, (1, 8), 1)
         w2_res = S["w2"].at[1].bitcast(jnp.float32)
 
-        def qk_256(q_cur, entry, l0, lsum, c0_b, win_lo=None):
+        def qk_256(
+            q_cur, entry, l0, lsum, c0_b, win_lo=None, last_mask=False, plist=None
+        ):
             k_sub = sal_k_e(entry, l0, 256)
             with _scope("qk"):
                 s_ = jax.lax.dot_general(
@@ -4540,6 +4619,11 @@ def _request_swa_pair_body(
                 )
                 if win_lo is not None:
                     s_ = jnp.where(col_256 + (c0_b + l0) >= win_lo, s_, NEG)
+                elif last_mask:
+                    kp = col_256 + (c0_b + 4 * cpt_g + l0)
+                    rp = _rowpos(plist)
+                    live = (kp < plist[0]) & (kp <= rp) & (kp >= rp - (c.window - 1))
+                    s_ = jnp.where(live, s_, NEG)
             with _scope("softmax"):
                 pe = jnp.exp2(s_)
                 lp = pe[:, :LANE] + pe[:, LANE:]
@@ -4558,7 +4642,7 @@ def _request_swa_pair_body(
             pk = pack_heads(dpv)
             return pk if ac is None else ac + pk
 
-        def _run_half(e0, e1, fch, is_hi):
+        def _run_half(e0, e1, e2, fch, is_hi):
             r_start = r0 + (4 if is_hi else 0)
             plist = [pos_ref[r_start + t] for t in range(4)]
             qblk8 = S["qn_s"][pl.ds(r0, 8), :] * jnp.float32(c.attn_scale * LOG2E)
@@ -4566,27 +4650,38 @@ def _request_swa_pair_body(
             c0_b = fch * cpt_g
             win_lo = _rowpos(plist) - (c.window - 1)
             subs = (
-                (e0, 0, True),
-                (e0, 256, True),
-                (e0, 512, False),
-                (e0, 768, False),
-                (e1, 0, False),
-                (e1, 256, False),
-                (e1, 512, False),
-                (e1, 768, False),
+                (e0, 0, "win"),
+                (e0, 256, "win"),
+                (e0, 512, "none"),
+                (e0, 768, "none"),
+                (e1, 0, "none"),
+                (e1, 256, "none"),
+                (e1, 512, "none"),
+                (e1, 768, "none"),
             )
-            pb, ls = qk_256(q_cur, subs[0][0], subs[0][1], None, c0_b, win_lo)
+            if nc == 5:
+                subs = subs + ((e2, 0, "last"), (e2, 256, "last"))
+            pb, ls = qk_256(q_cur, subs[0][0], subs[0][1], None, c0_b, win_lo=win_lo)
             ac_e = None
             ac_o = None
-            for idx in range(1, 8):
+            for idx in range(1, len(subs)):
                 pe_e, pe_l0, _ = subs[idx - 1]
                 ne_e, ne_l0, ne_m = subs[idx]
                 if (idx - 1) % 2 == 0:
                     ac_e = pv_256(pe_e, pe_l0, pb, ac_e)
                 else:
                     ac_o = pv_256(pe_e, pe_l0, pb, ac_o)
-                pb, ls = qk_256(q_cur, ne_e, ne_l0, ls, c0_b, win_lo if ne_m else None)
-            ac_o = pv_256(subs[7][0], subs[7][1], pb, ac_o)
+                pb, ls = qk_256(
+                    q_cur,
+                    ne_e,
+                    ne_l0,
+                    ls,
+                    c0_b,
+                    win_lo=win_lo if ne_m == "win" else None,
+                    last_mask=(ne_m == "last"),
+                    plist=plist if ne_m == "last" else None,
+                )
+            ac_o = pv_256(subs[-1][0], subs[-1][1], pb, ac_o)
             with _scope("own_rows"):
                 k8 = S["kb_s"][pl.ds(r0, 8), :].astype(jnp.bfloat16)
                 v8 = S["vb_s"][pl.ds(r0, 8), :].astype(jnp.bfloat16)
@@ -4611,20 +4706,27 @@ def _request_swa_pair_body(
                     (((1,), (0,)), ((), ())),
                     preferred_element_type=jnp.float32,
                 )
-                ls_tot = jnp.sum(
-                    ls + jnp.pad(p_own, ((0, 0), (0, LANE - 8))),
-                    axis=1,
-                    keepdims=True,
-                )
+                if nc == 5 and is_hi:
+                    ls_tot = jnp.sum(
+                        ls + jnp.pad(p_own[:, 4:], ((0, 0), (0, LANE - 4))),
+                        axis=1,
+                        keepdims=True,
+                    )
+                else:
+                    ls_tot = jnp.sum(
+                        ls + jnp.pad(p_own, ((0, 0), (0, LANE - 8))),
+                        axis=1,
+                        keepdims=True,
+                    )
                 return (ac_e + ac_o + pack_heads(dpv_own)) / jnp.maximum(
                     pack_heads(ls_tot), jnp.float32(1e-30)
                 )
 
         with _scope("chunk_loop"):
             w2_res[pl.ds(0, qg), pl.ds(0, LANE)] = _run_half(
-                e0_a, e1_a, first_ch0, False
+                e0_a, e1_a, e2_a, first_ch0, False
             )
-            res1 = _run_half(e0_b, e1_b, first_ch1, True)
+            res1 = _run_half(e0_b, e1_b, e2_b, first_ch1, True)
             res0_r = w2_res[pl.ds(0, qg), pl.ds(0, LANE)]
             cols_h0 = []
             cols_h1 = []
@@ -4815,11 +4917,20 @@ def _request_swa_pair_body(
             w2_ls[:, pl.ds(4 * LANE, LANE)],
         )
 
-    jax.lax.cond(
-        both_fast_4,
-        _run_paired_fast4_q4 if q == 4 else _run_paired_fast4_q8,
-        _fallback_two_singles,
-    )
+    if q == 4 and W >= 5:
+        jax.lax.cond(
+            both_fast_4,
+            lambda: _run_paired_q4(4),
+            lambda: jax.lax.cond(
+                both_fast_5, lambda: _run_paired_q4(5), _fallback_two_singles
+            ),
+        )
+    else:
+        jax.lax.cond(
+            both_fast_4,
+            (lambda: _run_paired_q4(4)) if q == 4 else _run_paired_fast4_q8,
+            _fallback_two_singles,
+        )
 
 
 def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base):
