@@ -121,6 +121,9 @@ def begin_receive(
                 f"relay_next_by_tp must be a list of length tp_size={context.tp_size}, "
                 f"got {relay_next_by_tp!r}"
             )
+        # Validate every TP entry before mutating receiver state on any rank.
+        for addr in relay_next_by_tp:
+            receiver._validate_relay_next_addr(addr)
         relay_next_addr = relay_next_by_tp[context.tp_rank]
     receiver.begin_receive(
         stream_id=payload["stream_id"],
