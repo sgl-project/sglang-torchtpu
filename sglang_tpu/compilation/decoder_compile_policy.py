@@ -569,8 +569,8 @@ def derive_local_num_token_non_padded(batch: ForwardBatch) -> None:
 
 def _record_device_slots(forward_batch: ForwardBatch) -> None:
     """Record ``req_pool_indices_cpu`` as the host copy of slots already on the device."""
-    device_value = forward_batch.req_pool_indices
-    host = forward_batch.req_pool_indices_cpu
+    device_value = getattr(forward_batch, "req_pool_indices", None)
+    host = getattr(forward_batch, "req_pool_indices_cpu", None)
     if (
         isinstance(device_value, torch.Tensor)
         and device_value.device.type != "cpu"
