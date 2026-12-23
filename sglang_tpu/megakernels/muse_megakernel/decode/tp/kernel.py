@@ -1436,7 +1436,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         y_block = c.y_block_send and c.tp > 1 and not y_1phase
         k.y_block = y_block
         use_xy_y_order = bool(
-            coll.order == "xor" and c.tp == 8 and (c.row_tile == 0 or c.rows >= 64)
+            coll.order == "xor" and c.tp == 8 and (c.row_tile == 0 or c.rows >= 32)
         )
 
         def y_owner_key(o):
@@ -2012,7 +2012,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 and c.pair_ag >= 1
                 and not c.pipe_ag
                 and not pipe_u
-                and (Rc == 4 or (Rc >= 8 and Rc % 8 == 0))
+                and (Rc in (4, 6) or (Rc >= 8 and Rc % 8 == 0))
                 and (t1_u_end_ - t0_u_) == 2
                 and tk_u_ == He // 2
                 and nn_u_ == 1
