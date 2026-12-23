@@ -316,7 +316,29 @@ _DECODE_MIN_BS = max(1, int(os.environ.get("DECODE_MIN_BS", "1")))
 _DECODE_BS = sorted(
     {
         b
-        for b in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16, 20, 24, 32, 48, 64)
+        for b in (
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            20,
+            24,
+            32,
+            48,
+            64,
+        )
         if _DECODE_MIN_BS <= b <= DECODE_MAX_RUNNING
     }
     | {DECODE_MAX_RUNNING}
