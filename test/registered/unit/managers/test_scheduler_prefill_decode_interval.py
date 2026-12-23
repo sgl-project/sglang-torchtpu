@@ -64,6 +64,22 @@ def _make_running_batch(batch_size: int, *, prefill_only: bool = False):
     )
 
 
+class TestMixedVerifyArming(unittest.TestCase):
+    """A mixed prefill + verify step (a verify forward, then an extend) arms the
+    full interval."""
+
+    def test_arming(self):
+        scheduler = _make_scheduler(interval=4, min_bs=0)
+        scheduler._arm_prefill_decode_interval(
+            SimpleNamespace(
+                forward_mode=SimpleNamespace(is_extend=lambda: True),
+                is_extend_in_batch=True,
+                mixed_verify=SimpleNamespace(),
+            )
+        )
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 4)
+
+
 class TestPrefillDecodeIntervalMinBs(unittest.TestCase):
     def test_small_running_batch_admits_prefill_and_clears_interval(self):
         scheduler = _make_scheduler(interval=4, min_bs=8)

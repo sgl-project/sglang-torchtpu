@@ -937,6 +937,46 @@ class TpuEnvs:
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
 
+    # Core scheduler, async copy, and PDI flags
+    # Synchronous D2H for the draft kv_fence_tail in TPUAsyncCopyWorker: a
+    # non_blocking copy that raises is swallowed on the stream and does not fail
+    # the copy event, so copy_done could cover a draft KV write that never
+    # confirmed and the KV free fence could free its pages. The tail is a few
+    # int64s and the copy runs off the scheduler thread. Default off until measured.
+    SGLANG_TPU_SYNC_DRAFT_TAIL_D2H = EnvBool(False)
+    # pdi keyed on the global live decoder count (hooks/pdi_by_live.py): after an
+    # extend, re-arm SGLANG_TPU_PDI_LIVE_HIGH decode-only rounds when the last decode
+    # step's global live count >= THRESHOLD, else SGLANG_TPU_PDI_LIVE_LOW (0 keeps
+    # --prefill-decode-interval). THRESHOLD 0 = off (hook not registered).
+    SGLANG_TPU_PDI_LIVE_THRESHOLD = EnvInt(0)
+    SGLANG_TPU_PDI_LIVE_HIGH = EnvInt(0)
+    SGLANG_TPU_PDI_LIVE_LOW = EnvInt(0)
+    # Hysteresis: once HIGH, stay HIGH until the live count drops below THRESHOLD - H
+    # (switch up at >= THRESHOLD). 0 = a plain threshold.
+    SGLANG_TPU_PDI_LIVE_HYSTERESIS = EnvInt(0)
+    # With PDI_LIVE (LOW state only): pick the decode-only rounds by the expected
+    # next-pass cost, from the synced prompt-rank count of the last two extend
+    # passes: HEAVY_ROUNDS after two passes with >= HEAVY_RANKS prompt ranks,
+    # LIGHT_ROUNDS after two with <= LIGHT_RANKS while fewer than LIGHT_LIVE
+    # decode, else LOW. HIGH and the hysteresis are unchanged. Off by default.
+    SGLANG_TPU_PDI_COST_AWARE = EnvBool(False)
+    SGLANG_TPU_PDI_COST_HEAVY_RANKS = EnvInt(6)
+    SGLANG_TPU_PDI_COST_LIGHT_RANKS = EnvInt(3)
+    SGLANG_TPU_PDI_COST_LIGHT_LIVE = EnvInt(30)
+    SGLANG_TPU_PDI_COST_HEAVY_ROUNDS = EnvInt(16)
+    SGLANG_TPU_PDI_COST_LIGHT_ROUNDS = EnvInt(13)
+    # Master toggle for the bitwise steady-decode host-ceiling cuts
+    # (including SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK). Explicit per-cut
+    # overrides win. Host-side only; default off. Does NOT enable INGEST_STRIDE.
+    SGLANG_TPU_DSV41_HOST_CEILING_CUT = EnvBool(False)
+    # Cut #3a: hoist steady-decode scheduler packing / on_publish partial /
+    # NOOP_EVENT on sync main-thread packed reads.
+    SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK = EnvBool(False)
+    # Cut #3b (explicit opt-in): steady-decode ingest_requests() poll stride.
+    # Values < 2 (default 1) poll every step. Never implicitly enabled by
+    # HOST_CEILING_CUT.
+    SGLANG_TPU_DSV41_INGEST_STRIDE = EnvInt(1)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(
@@ -952,3 +992,34 @@ def dev_int(field: EnvInt, default: int) -> int:
     """A kernel-sweep knob: its value if set, else the tuned default."""
     value = field.get()
     return default if value is None else value
+
+
+def host_ceiling_cut_enabled() -> bool:
+    """Whether ``SGLANG_TPU_DSV41_HOST_CEILING_CUT`` is active."""
+    return bool(envs.SGLANG_TPU_DSV41_HOST_CEILING_CUT.get())
+
+
+def host_ceiling_cut_flag(field: EnvBool) -> bool:
+    """Resolve one of the bitwise host-ceiling cut flags, falling back to
+    ``host_ceiling_cut_enabled()`` when the per-cut flag is unset.
+
+    Explicitly setting the per-cut flag (``=1`` or ``=0``) always wins.
+    """
+    if field.get():
+        return True
+    if field.is_set():
+        return False
+    return host_ceiling_cut_enabled()
+
+
+def host_ceiling_ingest_stride() -> int:
+    """Effective steady-decode ``ingest_requests`` stride (>= 1).
+
+    Always defaults to 1 (disabled) unless ``SGLANG_TPU_DSV41_INGEST_STRIDE``
+    is explicitly set to an integer >= 2. Never implicitly enabled by
+    ``HOST_CEILING_CUT``.
+    """
+    if envs.SGLANG_TPU_DSV41_INGEST_STRIDE.is_set():
+        val = int(envs.SGLANG_TPU_DSV41_INGEST_STRIDE.get() or 0)
+        return val if val >= 2 else 1
+    return 1

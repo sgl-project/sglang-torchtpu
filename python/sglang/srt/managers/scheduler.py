@@ -31,6 +31,7 @@ from typing import (
     Any,
     Deque,
     Dict,
+    Iterable,
     List,
     Optional,
     Sequence,
@@ -271,6 +272,7 @@ from sglang.srt.managers.scheduler_components.dp_attn import (
     DRAIN_STATE_NO_LISTENER,
     MLP_SYNC_CARRIES_DRAIN_STATE,
     SchedulerDPAttnAdapter,
+    extend_mlp_rows,
     should_skip_scheduler_all_gather,
 )
 from sglang.srt.managers.scheduler_components.dynamic_chunk_sizer import (
@@ -362,6 +364,8 @@ from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
+    release_retained_prefix_lock,
+    retain_prefix_lock,
     storage_prefetch_end,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -417,6 +421,14 @@ from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
     get_draft_recurrent_hidden_state_spec_from_config,
+)
+from sglang.srt.speculative.mixed_verify import (
+    MixedVerifyPlan,
+    StepKind,
+    check_mixed_verify_limits,
+    gather_mixed_counts,
+    global_step_kind,
+    mixed_verify_enabled,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_sampling_mask import (
@@ -545,6 +557,9 @@ class Scheduler(
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
+    # Mixed prefill + verify DP steps (sglang.srt.speculative.mixed_verify);
+    # set in init_chunked_prefill.
+    enable_mixed_verify: bool = False
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
@@ -1534,6 +1549,13 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        # Rows per verify request in a mixed prefill + verify DP step.
+        self.num_verify_rows = get_spec().speculative_num_draft_tokens or 1
+        self.enable_mixed_verify = mixed_verify_enabled()
+        if self.enable_mixed_verify:
+            check_mixed_verify_limits(
+                chunk_budget=self.chunked_prefill_size, overlap=self.enable_overlap
+            )
 
         self.scheduler_extension.init_chunked_prefill(
             runner=self.tp_worker.model_runner,
@@ -2357,8 +2379,11 @@ class Scheduler(
                 break
             self.increment_scheduler_iterations()
 
-            # Receive requests
-            self.ingest_requests()
+            # Receive requests (with optional rank-identical steady-decode stride
+            # under SGLANG_TPU_DSV41_HOST_CEILING_CUT / INGEST_STRIDE).
+            skip_ingest = getattr(self, "_should_skip_steady_decode_ingest", None)
+            if skip_ingest is None or not skip_ingest():
+                self.ingest_requests()
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -2402,8 +2427,11 @@ class Scheduler(
                 break
             self.increment_scheduler_iterations()
 
-            # Receive requests
-            self.ingest_requests()
+            # Receive requests (with optional rank-identical steady-decode stride
+            # under SGLANG_TPU_DSV41_HOST_CEILING_CUT / INGEST_STRIDE).
+            skip_ingest = getattr(self, "_should_skip_steady_decode_ingest", None)
+            if skip_ingest is None or not skip_ingest():
+                self.ingest_requests()
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -2463,6 +2491,18 @@ class Scheduler(
             self.last_batch = batch
 
             self.invariant_checker.run(CheckPhase.BUSY, batch)
+
+    def _sched_pack_cut_enabled(self) -> bool:
+        """Whether steady-decode scheduler hot-path packing cuts are on."""
+        ext = getattr(self, "scheduler_extension", None)
+        fn = getattr(ext, "sched_pack_cut_enabled", None)
+        return fn is not None and fn()
+
+    def _should_skip_steady_decode_ingest(self) -> bool:
+        """Whether this steady-decode iteration skips polling ingress."""
+        ext = getattr(self, "scheduler_extension", None)
+        fn = getattr(ext, "should_skip_steady_decode_ingest", None)
+        return fn is not None and fn(self)
 
     def should_process_last_batch_early(
         self, last_batch: Optional[ScheduleBatch]
@@ -3227,6 +3267,7 @@ class Scheduler(
             uocr_runtime=self.uocr_runtime,
             prefill_launched_reqs=self.prefill_launched_reqs,
             still_in_batch=self.still_in_batch,
+            stream_before_retire=envs.SGLANG_OPT_STREAM_BEFORE_RETIRE.get(),
         )
 
     def init_internal_state(self) -> None:
@@ -4571,6 +4612,16 @@ class Scheduler(
             # Read before the merge below empties last_batch.
             staged = self.dllm_manager.staged_reqs(last_batch)
 
+        # A mixed prefill + verify step's plan lives for that step only.
+        if getattr(self, "enable_mixed_verify", False):
+            for batch in (running_batch, last_batch):
+                if (
+                    batch is not None
+                    and getattr(batch, "mixed_verify", None) is not None
+                ):
+                    batch.mixed_verify = None
+                    batch.mixed_verify_batch = None
+
         # Merge the prefill batch into the running batch
         reqs_to_exclude = set(staged)
         for req in staged:
@@ -4652,6 +4703,10 @@ class Scheduler(
             running_batch = prefill_plan.running_batch
 
         need_mlp_sync = self.require_mlp_sync
+        if need_mlp_sync and getattr(self, "enable_mixed_verify", False):
+            # Mixed prefill + verify DP steps: prefill no longer pauses decode.
+            ret, running_batch = self._mixed_verify_next_batch(new_batch, running_batch)
+            return self._finish_next_batch(ret, running_batch)
         if (
             need_mlp_sync
             and not self.spec_algorithm.is_none()
@@ -4687,6 +4742,11 @@ class Scheduler(
         # A converted running batch stays the running batch; next step it comes
         # back as last_batch and is filtered in place, not merged with itself.
         ret = self.dp_attn_adapter.maybe_convert_decode_to_extend(ret)
+        return self._finish_next_batch(ret, running_batch)
+
+    def _finish_next_batch(
+        self, ret: Optional[ScheduleBatch], running_batch: ScheduleBatch
+    ) -> NextBatchPlan:
         self._arm_prefill_decode_interval(ret)
 
         # Handle ngram embedding
@@ -4698,6 +4758,110 @@ class Scheduler(
             set_schedule_time_batch(ret)
 
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+
+    def _mixed_verify_next_batch(
+        self, new_batch: Optional[ScheduleBatch], running_batch: ScheduleBatch
+    ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        """The batch of a step that may mix prefill and verify across DP ranks.
+
+        Every rank gathers (prompt tokens, verify requests) and derives the same
+        step kind (mixed_verify.global_step_kind):
+        - DECODE (no rank prefills): this rank's running batch verifies.
+        - EXTEND (no rank verifies): this rank's prompt batch, if any.
+        - MIXED: one forward per rank holding its prompt batch and its running
+          batch's verify rows. The batch is a container of native batches
+          (mixed_verify.mixed_parts): the prompt batch carries the running batch
+          as mixed_verify_batch; a rank without prompt runs its running batch;
+          a rank with neither runs an idle batch. Each carries the plan.
+
+        The running batch is prepared for decode (KV, retraction) before the
+        gather, so the counts are what runs. A rank holding running requests
+        verifies, so its step is DECODE or MIXED and the batch always runs.
+        """
+        # Gather before preparing the running batch for decode: a step that
+        # does not verify must not prepare it (KV, retraction). The running
+        # request count bounds what verifies; retraction can only lower it.
+        can_verify = not running_batch.is_empty() and not running_batch.is_prefill_only
+        n_verify_bound = running_batch.batch_size() if can_verify else 0
+        prompt_rows = (
+            extend_mlp_rows(new_batch, self.dp_attn_adapter.model_runner)
+            if new_batch is not None
+            else 0
+        )
+        global_prompt, global_verify = gather_mixed_counts(prompt_rows, n_verify_bound)
+        kind = global_step_kind(global_prompt, global_verify)
+
+        verify_batch = None
+        if kind is not StepKind.EXTEND and can_verify:
+            # Prepared in place; None skips this step's decode (KV full while
+            # finishing requests free theirs at its end), as the non-mixed path
+            # does: the running batch keeps its requests and this rank verifies
+            # none (the gathered count is only an upper bound).
+            prepared = self.update_running_batch(running_batch)
+            if prepared is not None and not prepared.is_empty():
+                verify_batch = prepared
+        n_verify = verify_batch.batch_size() if verify_batch is not None else 0
+
+        if kind is StepKind.DECODE:
+            ret, plan = verify_batch, None
+        elif kind is StepKind.EXTEND:
+            ret, plan = new_batch, None
+        else:
+            plan = MixedVerifyPlan(
+                n_prompt_rows=(
+                    new_batch.extend_num_tokens if new_batch is not None else 0
+                ),
+                n_verify=n_verify,
+                num_verify_rows=self.num_verify_rows,
+                global_prompt_rows=tuple(global_prompt),
+                global_verify_bs=tuple(global_verify),
+            )
+            if new_batch is not None:
+                ret = new_batch
+                ret.mixed_verify_batch = verify_batch
+                if verify_batch is not None:
+                    verify_batch.mixed_verify = plan
+                    # The MLP sync below runs on the container; the verify
+                    # part's own counts would be the previous step's.
+                    verify_batch.global_num_tokens = None
+                    verify_batch.global_num_tokens_for_logprob = None
+            else:
+                ret = verify_batch
+            if ret is not None:
+                ret.mixed_verify = plan
+
+        ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret, need_sync=True)
+        if plan is not None and ret is not None and ret.forward_mode.is_idle():
+            # A rank with neither part runs the mixed step's dummy rows.
+            ret.mixed_verify = plan
+        return ret, running_batch
+
+    def _relay_and_copy_mixed_verify(self, verify_part, verify_result) -> None:
+        """A mixed step's verify part: relay, D2H and next spec_info, as for the
+        decode batch it is, keyed by its own rows."""
+        assert verify_result is not None, (
+            "a mixed prefill + verify step returns its verify part's result"
+        )
+        future_indices = verify_part.req_pool_indices
+        verify_result.copy_done = self.device_module.Event()
+        self._relay_forward_payload(verify_part, future_indices, verify_result)
+        self._read_back_result(verify_result, verify_part)
+        verify_part.input_ids = None
+        verify_part.spec_info = verify_result.next_draft_input
+        verify_part.spec_info.future_dsa_topk_indices_available = (
+            verify_part.spec_info.dsa_topk_indices is not None
+        )
+        verify_part.spec_info.future_indices = future_indices
+
+    def _mixed_decode_tokens(self, running_bs: int) -> int:
+        """Chunk-budget tokens the running requests take in a mixed step: one
+        per request for a mixed chunk, none in a mixed prefill + verify DP step."""
+        if not self.is_mixed_chunk:
+            return 0
+        if getattr(self, "enable_mixed_verify", False):
+            # Verify rows take a separate forward: the prompt keeps the whole chunk.
+            return 0
+        return running_bs
 
     def get_num_allocatable_reqs(
         self,
@@ -4726,6 +4890,50 @@ class Scheduler(
             res = min(res, row_budget // beam_width)
 
         return res
+
+    def _prefill_admission_candidates(
+        self, adder: PrefillAdder, bounded_active: bool
+    ) -> Iterable[Req]:
+        """The waiting requests a prefill pass tries, in order, with ``adder``.
+
+        Override point for platform / plugin admission policies: an override
+        may also configure ``adder`` for the pass (`skip_on_misfit_rids`,
+        `chunked_req_limit`)."""
+        if bounded_active:
+            return self.policy.admission_candidates(self.waiting_queue)
+        return self.waiting_queue
+
+    def requeue_partial_prefill(self, req: Req) -> None:
+        """Return the chunked request to the waiting queue mid-prefill.
+
+        Its computed prefix stays in the tree under a lock it holds while it
+        waits (`retain_prefix_lock`), its row goes back, and its next admission
+        matches the prefix and resumes. Preconditions: ``req`` is
+        ``self.chunked_req`` and no launched step still carries it
+        (``inflight_steps == 0``). It keeps its queue-entry time and arrival
+        counter: it is the same request, not a new arrival. The lock is
+        released when it is admitted again
+        (`PrefillAdder._commit_prefill_admission`) or when it ends."""
+        assert req is self.chunked_req, f"{req.rid} is not the chunked request"
+        assert req.inflight_steps == 0, f"{req.rid} has a step in flight"
+        retain_prefix_lock(req, self.tree_cache)
+        resumable = self.request_retirer.retract(req, offload_kv=False)
+        assert resumable, f"{req.rid} cannot resume by re-prefill"
+        # Not an out-of-memory retraction: it keeps its retraction count, stain
+        # and cached-token watermark, so the tokens it computes after resuming
+        # are first-attempt work; only the prefix it computed itself is no
+        # cache hit on re-admission (requeued_computed_len). Load reports see
+        # the prefix it keeps until it is matched again.
+        computed = req.prefix_len
+        kept = (req.retraction_count, req.retracted_stain, req.already_computed)
+        req.reset_for_retract()
+        req.retraction_count, req.retracted_stain, req.already_computed = kept
+        req.requeued_computed_len = computed
+        req.num_matched_prefix_tokens = req.retained_prefix_depth
+        req.storage_prefetch_retry_attempts = 0
+        req.storage_prefetch_last_match_len = None
+        req.staged_prefetch_plan = None
+        move([req], self.waiting_queue)
 
     def _dynamic_first_chunk_cap(self, req: Req) -> Optional[int]:
         # Predicted first-chunk size for a request behind a cached prefix, or None.
@@ -4958,7 +5166,7 @@ class Scheduler(
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
             chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            self._mixed_decode_tokens(running_bs),
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4989,7 +5197,9 @@ class Scheduler(
         # add_chunked_req parks a next chunk that does not fit: it returns the
         # request without adding it to the batch.
         memory_blocked = (
-            self.chunked_req is not None and self.chunked_req not in adder.can_run_list
+            self.chunked_req is not None
+            and self.chunked_req not in adder.can_run_list
+            and not getattr(adder, "chunked_req_policy_parked", False)
         )
 
         if self.enable_lora:
@@ -5022,19 +5232,18 @@ class Scheduler(
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # A parked chunk found no budget in this pass: admit no one ahead of it,
-        # so no batch carries a chunked request it does not run.
+        # so no batch carries a chunked request it does not run. One a caller's
+        # policy parked (`PrefillAdder.park_chunked_req`) lets the others in.
         chunk_parked = (
-            self.chunked_req is not None and self.chunked_req not in adder.can_run_list
+            self.chunked_req is not None
+            and self.chunked_req not in adder.can_run_list
+            and not getattr(adder, "chunked_req_policy_parked", False)
         )
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.policy._bounded_active
-        candidates = (
-            self.policy.admission_candidates(self.waiting_queue)
-            if bounded_active
-            else self.waiting_queue
-        )
+        candidates = self._prefill_admission_candidates(adder, bounded_active)
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
                 break
@@ -5166,6 +5375,12 @@ class Scheduler(
                     # keep the request queued forever.
                     unschedulable.append(req)
                     continue
+                if (
+                    res == AddReqResult.OTHER
+                    and not added
+                    and req.rid in getattr(adder, "skip_on_misfit_rids", ())
+                ):
+                    continue
                 break
 
         for req in unschedulable:
@@ -5244,7 +5459,8 @@ class Scheduler(
             self.model_config,
             self.enable_overlap,
             self.spec_algorithm,
-            chunked_req=self.chunked_req,
+            # Pass the chunked request only when it runs a chunk in this batch.
+            chunked_req=(self.chunked_req if self.chunked_req in can_run_set else None),
         )
 
         # A parked chunked request runs no chunk in this batch.
@@ -5284,9 +5500,11 @@ class Scheduler(
             ),
         )
 
-        # Mixed-style chunked prefill
+        # Mixed-style chunked prefill (a mixed prefill + verify DP step instead
+        # mixes after the DP decision, in _mixed_verify_next_batch).
         if (
             self.is_mixed_chunk
+            and not getattr(self, "enable_mixed_verify", False)
             and not running_batch.is_empty()
             and not (new_batch.return_logprob or running_batch.return_logprob)
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
@@ -5412,10 +5630,14 @@ class Scheduler(
         """The bookkeeping of every step launch, before its forward is issued.
         Returns the unified pool's launch record, which the step's result
         carries to `_on_step_processed`."""
-        self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
+        now_ns = time.monotonic_ns()
+        self.metrics_reporter.record_scheduler_active(now_ns)
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
-        batch.launch_ts = time.monotonic()
+        pack_cut = getattr(self, "_sched_pack_cut_enabled", None)
+        batch.launch_ts = (
+            now_ns * 1e-9 if (pack_cut is not None and pack_cut()) else time.monotonic()
+        )
         batch.after_idle_gap = self._sched_idled
         self._sched_idled = False
 
@@ -5721,6 +5943,15 @@ class Scheduler(
                 )
                 if not gpu_only_lens:
                     self.future_map.resolve_seq_lens_cpu(batch)
+                # A mixed prefill + verify step's verify part resolves as the
+                # decode batch it is (its spec_info and relay rows are its own).
+                verify_part = (
+                    getattr(batch, "mixed_verify_batch", None)
+                    if getattr(batch, "mixed_verify", None) is not None
+                    else None
+                )
+                if verify_part is not None:
+                    self.future_map.resolve_seq_lens_cpu(verify_part)
                 if self._confidence_budget_prepare is not None:
                     self._confidence_budget_prepare(batch, self.future_map)
 
@@ -5738,6 +5969,8 @@ class Scheduler(
                     input_ids_from_graph = self.resolve_forward_inputs(
                         batch, self.future_map
                     )
+                    if verify_part is not None:
+                        self.resolve_forward_inputs(verify_part, self.future_map)
 
                     with self._forward_isolation(batch, overlap=True):
                         future_indices = batch.req_pool_indices
@@ -5745,11 +5978,32 @@ class Scheduler(
                         # Spec_v2 fires on_publish mid-worker (between verify and
                         # draft_extend) so schedule prep can overlap with draft_extend.
                         # Non-spec has no later work — scheduler publishes after return.
+                        pack_cut = getattr(self, "_sched_pack_cut_enabled", None)
+                        fast_sched = pack_cut is not None and pack_cut()
                         fwd_kwargs = {}
                         if not batch.spec_algorithm.is_none():
-                            fwd_kwargs["on_publish"] = partial(
-                                self.future_map.publish, future_indices
-                            )
+                            if fast_sched:
+                                cached_pub = getattr(self, "_cached_on_publish", None)
+                                if (
+                                    cached_pub is not None
+                                    and cached_pub[0] is future_indices
+                                    and cached_pub[1] is self.future_map
+                                ):
+                                    on_pub = cached_pub[2]
+                                else:
+                                    on_pub = partial(
+                                        self.future_map.publish, future_indices
+                                    )
+                                    self._cached_on_publish = (
+                                        future_indices,
+                                        self.future_map,
+                                        on_pub,
+                                    )
+                                fwd_kwargs["on_publish"] = on_pub
+                            else:
+                                fwd_kwargs["on_publish"] = partial(
+                                    self.future_map.publish, future_indices
+                                )
                             # Grammar-overlap-capable workers advance the grammar FSM
                             # inside verify() before building the bitmask; hand them the
                             # barrier that resolves the previous batch's committed
@@ -5757,6 +6011,11 @@ class Scheduler(
                             if batch.spec_algorithm.supports_grammar_overlap():
                                 fwd_kwargs["grammar_barrier"] = (
                                     self._advance_pending_grammar
+                                )
+                            if verify_part is not None:
+                                fwd_kwargs["on_publish_verify"] = partial(
+                                    self.future_map.publish,
+                                    verify_part.req_pool_indices,
                                 )
 
                         if input_ids_from_graph:
@@ -5786,13 +6045,27 @@ class Scheduler(
                                 )
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
-                        batch_result.copy_done = self.device_module.Event()
+                        ext = getattr(self, "scheduler_extension", None)
+                        make_event = getattr(ext, "make_result_copy_event", None)
+                        if make_event is not None:
+                            batch_result.copy_done = make_event(
+                                batch_result, self.device_module.Event
+                            )
+                        else:
+                            batch_result.copy_done = self.device_module.Event()
                         if batch_result.delay_sample_func is None:
                             self._relay_forward_payload(
                                 batch, future_indices, batch_result
                             )
                             self._read_back_result(batch_result, batch)
+                            if verify_part is not None:
+                                self._relay_and_copy_mixed_verify(
+                                    verify_part, batch_result.mixed_verify_result
+                                )
                         else:
+                            assert verify_part is None, (
+                                "mixed prefill + verify steps sample in the forward"
+                            )
                             batch_result.future_indices = future_indices
 
                 # Next-iter input_ids relayed via future_map.
@@ -6212,6 +6485,15 @@ class Scheduler(
                 self.process_batch_result_disagg_prefill(batch, result)
             else:
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
+                if (
+                    getattr(batch, "mixed_verify", None) is not None
+                    and getattr(batch, "mixed_verify_batch", None) is not None
+                ):
+                    # A mixed prefill + verify step: its verify part, as the
+                    # decode batch it is.
+                    self.batch_result_processor.process_batch_result_decode(
+                        batch.mixed_verify_batch, result.mixed_verify_result
+                    )
         elif batch.forward_mode.is_prebuilt():
             # An inner idle batch ran a forward (`_run_batch_prebuilt`), and
             # its launch is this result's: the host sees that forward end
@@ -6649,6 +6931,11 @@ class Scheduler(
                         "window waited for the previous one.",
                     },
                 )
+            # A paused flush keeps the waiting queue: a request requeued
+            # mid-prefill drops its prefix lock before the tree it points into
+            # goes, and re-prefills from scratch.
+            for req in getattr(self, "waiting_queue", ()):
+                release_retained_prefix_lock(req, self.tree_cache)
             self.tree_cache.reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
