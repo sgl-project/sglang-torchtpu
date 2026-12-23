@@ -2457,6 +2457,41 @@ class TestRunOneCallsCompiledForward(_SpecPolicyTestCase):
         self.assertEqual(batch.global_num_tokens_gpu.tolist(), [64] * 4)
         self.assertEqual(batch.global_num_tokens_for_logprob_gpu.tolist(), [4] * 4)
 
+    def test_dp_attention_metadata_uploads_without_blocking(self):
+        # The host-padded spec worker sets this metadata on every DP-attention
+        # forward: a pageable torch.tensor(..., device=) would wait for the
+        # device queue on each step.
+        from sglang.srt.runtime_context import get_flags
+
+        self.publish_config(tp_size=8, attn_dp_size=4)
+        policy = _make_policy()
+        batch = SimpleNamespace()
+        uploads = []
+        real_to = torch.Tensor.to
+
+        def record_to(tensor, *args, **kwargs):
+            uploads.append(kwargs.get("non_blocking"))
+            return real_to(tensor, *args, **kwargs)
+
+        real_tensor = torch.tensor
+
+        def no_device_tensor(*args, **kwargs):
+            assert "device" not in kwargs, "blocking device upload"
+            return real_tensor(*args, **kwargs)
+
+        with (
+            get_flags().dp.override(enabled=True),
+            patch.object(torch.Tensor, "to", record_to),
+            patch(
+                "sglang_tpu.compilation.decoder_compile_policy.torch.tensor",
+                side_effect=no_device_tensor,
+            ),
+        ):
+            policy.set_dp_attention_metadata(batch, 64, 4, ForwardMode.TARGET_VERIFY)
+        self.assertEqual(uploads, [True, True])
+        self.assertEqual(batch.global_num_tokens_gpu.tolist(), [64] * 4)
+        self.assertEqual(batch.global_num_tokens_for_logprob_gpu.tolist(), [4] * 4)
+
     def test_dp_attention_uploads_both_counts_without_blocking(self):
         self.publish_config(tp_size=4, attn_dp_size=2)
         policy = _make_policy(_model_runner(device="meta"))

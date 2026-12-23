@@ -9,6 +9,8 @@ padded decoder outputs back to real request shapes.
 
 from __future__ import annotations
 
+import contextlib as _contextlib
+import contextvars as _contextvars
 import functools
 import inspect
 import time
@@ -109,6 +111,26 @@ _BS_CPU_LIST_FIELDS = (
 _REAL_Q_KEY = "_tpu_real_q"
 _REAL_B_KEY = "_tpu_real_b"
 _DEFAULT_KWARG_TYPES = (type(None), bool, int, float, str)
+
+
+# DP attention: set while a compiled model forward traces or runs. Under DP
+# attention a model forward also holds the MoE's world collectives, so
+# attention-group Pallas ops built inside it take a mesh over the whole TP
+# group; ops outside keep their attention group's own mesh.
+_IN_MODEL_FORWARD = _contextvars.ContextVar("in_model_forward", default=False)
+
+
+@_contextlib.contextmanager
+def in_model_forward():
+    token = _IN_MODEL_FORWARD.set(True)
+    try:
+        yield
+    finally:
+        _IN_MODEL_FORWARD.reset(token)
+
+
+def in_model_forward_active() -> bool:
+    return _IN_MODEL_FORWARD.get()
 
 
 def _extend_batch_cap(
@@ -1388,10 +1410,15 @@ class CompiledForwardShim:
             if skip_guards is not None and _skips_guard_eval(
                 skip_guards, forward_batch.forward_mode
             ):
-                with skip_guards:
+                with skip_guards, in_model_forward():
                     out = fn(input_ids, positions, forward_batch, *args, **kwargs)
-            else:
+            elif torch.compiler.is_compiling():
+                # Fused draft loops enter the context outside the graph. Mutating
+                # a ContextVar here would break the graph at every draft step.
                 out = fn(input_ids, positions, forward_batch, *args, **kwargs)
+            else:
+                with in_model_forward():
+                    out = fn(input_ids, positions, forward_batch, *args, **kwargs)
             if isinstance(out, PendingCall) and "logit_rows" in saved:
                 # A deferred call (direct_compile.warmup_async) reads its tensor
                 # inputs from forward_batch only when it runs, after the finally

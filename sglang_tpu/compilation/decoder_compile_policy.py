@@ -53,6 +53,7 @@ from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils.common import round_up
+from sglang.srt.utils.device import is_pin_memory_available
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation import aot_fast_runtime_wrapper
 from sglang_tpu.compilation.attention_rank_inputs import (
@@ -90,7 +91,6 @@ from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.host_padding import (
     ordinary_compiled_forward,
 )
-from sglang_tpu.host_upload import upload
 from sglang_tpu.pp_wave import num_relayed_aux_slots, pp_transfer_hidden_size
 
 logger = get_logger(__name__)
@@ -1998,20 +1998,22 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         dp_size = dp_gather_width()
         device = self.model_runner.device
         global_num_tokens = [num_tokens] * dp_size
-        logprob_counts = [bs] * dp_size
         forward_batch.dp_padding_mode = DpPaddingMode.MAX_LEN
         forward_batch.is_extend_in_batch = mode == ForwardMode.EXTEND
-        forward_batch.global_num_tokens_cpu = global_num_tokens
+        forward_batch.global_num_tokens_cpu = list(global_num_tokens)
         forward_batch.original_global_num_tokens_cpu = list(global_num_tokens)
-        forward_batch.global_num_tokens_for_logprob_cpu = logprob_counts
-        # Draft and verify also set these counts while TPU work is in flight.
-        # Building the tensors directly on the device would wait for that work.
-        forward_batch.global_num_tokens_gpu = upload(
-            torch.tensor(global_num_tokens, dtype=torch.int64, device="cpu"), device
-        )
-        forward_batch.global_num_tokens_for_logprob_gpu = upload(
-            torch.tensor(logprob_counts, dtype=torch.int64, device="cpu"), device
-        )
+        # Non-blocking uploads, as init_mlp_sync_metadata makes them: the
+        # host-padded spec worker sets this metadata on every DP-attention draft
+        # and verify forward, and a pageable torch.tensor(..., device=) waits
+        # for the device queue, so the host falls behind the device each step.
+        pin_memory = is_pin_memory_available(device)
+        forward_batch.global_num_tokens_gpu = torch.tensor(
+            global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
+        ).to(device, non_blocking=True)
+        forward_batch.global_num_tokens_for_logprob_cpu = [bs] * dp_size
+        forward_batch.global_num_tokens_for_logprob_gpu = torch.tensor(
+            [bs] * dp_size, dtype=torch.int64, pin_memory=pin_memory
+        ).to(device, non_blocking=True)
 
     def _dummy_kv_slot(self) -> int:
         """KV-pool slot for dummy ``req_pool_indices``/``out_cache_loc``."""
