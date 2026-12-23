@@ -25,7 +25,7 @@ after pulling a change to them, re-run both commands above.
 | Mode | Select with | Platform class | `is_out_of_tree()` | Status |
 |---|---|---|---|---|
 | A (default) | `SGLANG_PLATFORM=tpu` or unset | `sglang_tpu.tpu_platform.TpuSRTPlatform` (`PlatformEnum.TPU`) | False | the shipped path |
-| B | `SGLANG_PLATFORM=tpu_oot` | `sglang_tpu.platform.TpuOOTPlatform` (`PlatformEnum.OOT`, `is_tpu()` True) | True | what the PR gate and the single-host nightly run; opt-in for users until the divergences below close |
+| B | `SGLANG_PLATFORM=tpu_oot` | `sglang_tpu.platform.TpuOOTPlatform` (`PlatformEnum.OOT`, `is_tpu()` True) | True | default across all TPU CI lanes, Docker, Bazel, and test harnesses |
 
 Both identities are entry points of this distribution (`pyproject.toml`):
 `tpu = sglang_tpu:activate_intree` and `tpu_oot = sglang_tpu:activate`.
@@ -114,9 +114,10 @@ stay where they are (`test/run_suite.py` only collects `test/registered/**`).
 The e2e smoke suites honour an inherited `SGLANG_PLATFORM`, so mode B is
 `SGLANG_PLATFORM=tpu_oot python test/registered/tpu/e2e/<file>.py`.
 CI picks the mode per lane (`render_jobset.py --platform`, the `platform`
-input of `_tpu-test.yml`), so each test runs in one mode only: the PR gate
-(stage-a, stage-b) and the single-host nightly (`nightly-tpu-4-v7`) run mode B;
-the multi-host, P/D, accuracy, perf, combo and external lanes stay on mode A.
+input of `_tpu-test.yml` and `_external-tpu-test.yml`). Every TPU CI lane
+(PR gate, single-host and multi-host nightlies, P/D, accuracy, perf, combo,
+release, and external) defaults to mode B (`tpu_oot`); mode A (`tpu`) remains
+selectable via `--platform tpu` or `SGLANG_PLATFORM=tpu`.
 
 ## P/D KV offload from prefill DRAM to decode DRAM
 

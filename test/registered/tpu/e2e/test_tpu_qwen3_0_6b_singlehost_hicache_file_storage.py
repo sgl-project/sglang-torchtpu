@@ -84,7 +84,7 @@ class TestTpuQwen306bSinglehostHiCacheFileStorage(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        os.environ.setdefault("SGLANG_PLATFORM", "tpu")
+        os.environ.setdefault("SGLANG_PLATFORM", "tpu_oot")
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.storage_dir = tempfile.mkdtemp(prefix="hicache-file-")
         cls.process = cls._launch(cls.storage_dir)

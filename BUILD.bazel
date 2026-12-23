@@ -22,14 +22,23 @@ filegroup(
     ),
 )
 
-# The sglang-tpu dist: the mode-A subset of [project.entry-points] in
-# pyproject.toml (Bazel builds serve mode A only). Keep the two aligned, and
-# version with [tool.setuptools_scm].fallback_version there.
+# The sglang-tpu dist: matches [project.entry-points] in pyproject.toml so Bazel
+# builds serve both mode B (tpu_oot) and mode A (tpu) plus diffusion plugins.
+# Keep aligned with pyproject.toml and [tool.setuptools_scm].fallback_version.
 py_dist_info(
     name = "tpu_dist_info",
     entry_points = {
-        "sglang.srt.platforms": ["tpu = sglang_tpu:activate_intree"],
+        "sglang.srt.platforms": [
+            "tpu = sglang_tpu:activate_intree",
+            "tpu_oot = sglang_tpu:activate",
+        ],
         "sglang.srt.plugins": ["tpu_oot_hooks = sglang_tpu.hooks:register"],
+        "sglang.multimodal_gen.platforms": [
+            "tpu_oot = sglang_tpu.multimodal_gen:activate",
+        ],
+        "sglang.multimodal_gen.plugins": [
+            "tpu_oot_hooks = sglang_tpu.multimodal_gen.hooks:register",
+        ],
     },
     package_name = "sglang_tpu",
     version = "0.0.0.dev0",
