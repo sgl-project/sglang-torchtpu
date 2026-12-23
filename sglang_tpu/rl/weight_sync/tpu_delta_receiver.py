@@ -12,12 +12,13 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import socket
 import socketserver
 import threading
 import time
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -48,6 +49,64 @@ from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Cap transient HBM during install() independent of model size (matches layer boundaries when possible).
+DEFAULT_H2D_CHUNK_BYTES = 4 << 30
+_LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
+
+
+def _tensor_nbytes(spec: ReceiveSpec) -> int:
+    return int(torch.Size(spec.local_shape).numel()) * spec.dtype.itemsize
+
+
+def _split_h2d_chunks(
+    dirty_names: list[str],
+    specs: Mapping[str, ReceiveSpec],
+    max_chunk_bytes: int,
+) -> list[list[str]]:
+    """Group dirty tensors by layer index into chunks bounded by ``max_chunk_bytes``.
+
+    Non-layer tensors (embeddings, lm_head, final norm) stay together first. If a single
+    layer alone exceeds ``max_chunk_bytes``, split it along tensor boundaries so peak
+    transient HBM stays bounded by ``max(max_chunk_bytes, max_single_tensor_bytes)``.
+    """
+    if not dirty_names:
+        return []
+    by_layer: dict[int, list[str]] = {}
+    for name in dirty_names:
+        match = _LAYER_INDEX_RE.search(name)
+        layer_idx = int(match.group(1)) if match is not None else -1
+        by_layer.setdefault(layer_idx, []).append(name)
+
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    current_bytes = 0
+    for layer_idx in sorted(by_layer):
+        unit = by_layer[layer_idx]
+        unit_bytes = sum(_tensor_nbytes(specs[name]) for name in unit)
+        if unit_bytes > max_chunk_bytes:
+            if current:
+                chunks.append(current)
+                current, current_bytes = [], 0
+            for name in unit:
+                nbytes = _tensor_nbytes(specs[name])
+                if current and current_bytes + nbytes > max_chunk_bytes:
+                    chunks.append(current)
+                    current, current_bytes = [], 0
+                current.append(name)
+                current_bytes += nbytes
+            if current:
+                chunks.append(current)
+                current, current_bytes = [], 0
+            continue
+        if current and current_bytes + unit_bytes > max_chunk_bytes:
+            chunks.append(current)
+            current, current_bytes = [], 0
+        current.extend(unit)
+        current_bytes += unit_bytes
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 class _SliceCoverage:
@@ -561,16 +620,38 @@ class TpuDeltaReceiver:
                 active.coverage[name].mark(dst_slice)
             self._cond.notify_all()
 
+    def _h2d_chunk(self, names: list[str]) -> list[tuple[str, torch.Tensor]]:
+        weights: list[tuple[str, torch.Tensor]] = []
+        for name in names:
+            spec = self._specs[name]
+            device_tensor = self._mirror[name].to(self._device, non_blocking=True)
+            if spec.first_expert is not None:
+                weights.extend(
+                    unroll_grouped_expert(
+                        spec.name, device_tensor, first_expert=spec.first_expert
+                    )
+                )
+            else:
+                weights.append((spec.name, device_tensor))
+        self._sync_device()
+        return weights
+
     @torch.no_grad()
     def install(
         self,
         *,
         target_version: int,
         timeout_s: float | None = None,
+        load_chunk: Callable[[list[tuple[str, torch.Tensor]]], None] | None = None,
+        h2d_chunk_bytes: int = DEFAULT_H2D_CHUNK_BYTES,
     ) -> list[tuple[str, torch.Tensor]]:
         if type(target_version) is not int or not 1 <= target_version <= _MAX_U32:
             raise ValueError(
                 f"target_version must be an integer in [1, {_MAX_U32}], got {target_version!r}"
+            )
+        if type(h2d_chunk_bytes) is not int or h2d_chunk_bytes <= 0:
+            raise ValueError(
+                f"h2d_chunk_bytes must be a positive integer, got {h2d_chunk_bytes!r}"
             )
         if timeout_s is None:
             deadline_s = self._transfer_timeout_s
@@ -658,20 +739,22 @@ class TpuDeltaReceiver:
             self._in_h2d = True
 
         t_wait = time.perf_counter()
-        weights: list[tuple[str, torch.Tensor]] = []
+        chunks = (
+            [dirty_names]
+            if load_chunk is None or not dirty_names
+            else _split_h2d_chunks(dirty_names, self._specs, h2d_chunk_bytes)
+        )
+        final_weights: list[tuple[str, torch.Tensor]] = []
         try:
-            for name in dirty_names:
-                spec = self._specs[name]
-                device_tensor = self._mirror[name].to(self._device, non_blocking=True)
-                if spec.first_expert is not None:
-                    weights.extend(
-                        unroll_grouped_expert(
-                            spec.name, device_tensor, first_expert=spec.first_expert
-                        )
-                    )
-                else:
-                    weights.append((spec.name, device_tensor))
-            self._sync_device()
+            for chunk_names in chunks[:-1]:
+                assert load_chunk is not None
+                chunk_weights = self._h2d_chunk(chunk_names)
+                load_chunk(chunk_weights)
+                # Drain deferred H2D/load ops so this chunk's HBM is freed before the next chunk allocates.
+                self._sync_device()
+                del chunk_weights
+            if chunks:
+                final_weights = self._h2d_chunk(chunks[-1])
         finally:
             with self._cond:
                 self._in_h2d = False
@@ -688,19 +771,20 @@ class TpuDeltaReceiver:
 
         if self._tp_rank == 0:
             logger.info(
-                "[tpu-delta] receiver %s/0 v=%d wait=%.3fs h2d=%.3fs dirty=%d/%d wire=%.3fMB "
-                "sum_dec=%.3fs sum_adler=%.3fs",
+                "[tpu-delta] receiver %s/0 v=%d wait=%.3fs h2d=%.3fs dirty=%d/%d chunks=%d "
+                "wire=%.3fMB sum_dec=%.3fs sum_adler=%.3fs",
                 self._job_name,
                 target_version,
                 t_wait - t0,
                 t_h2d - t_wait,
                 len(dirty_names),
                 len(self._specs),
+                len(chunks),
                 wire_bytes / 1e6,
                 decode_s,
                 verify_s,
             )
-        return weights
+        return final_weights
 
     def shutdown(self) -> None:
         with self._clients_lock:

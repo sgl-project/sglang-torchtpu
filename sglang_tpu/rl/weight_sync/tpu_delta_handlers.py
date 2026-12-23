@@ -13,7 +13,10 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
-from sglang_tpu.rl.weight_sync.tpu_delta_receiver import TpuDeltaReceiver
+from sglang_tpu.rl.weight_sync.tpu_delta_receiver import (
+    DEFAULT_H2D_CHUNK_BYTES,
+    TpuDeltaReceiver,
+)
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import DEFAULT_TRANSFER_TIMEOUT_S
 
 logger = logging.getLogger(__name__)
@@ -116,10 +119,20 @@ def install(
         raise RuntimeError(
             "tpu_delta.install requires tpu_delta.init_receiver to run first"
         )
-    raw_timeout = payload.get("timeout_s")
+    runner = _target_runner(context)
+
+    def _load_chunk(chunk: list[tuple[str, Any]]) -> None:
+        ok, message = runner.weight_updater.load_weights_from_distributed(chunk)
+        if not ok:
+            raise RuntimeError(f"tpu-delta chunk load failed: {message}")
+
+    # Load intermediate chunks inline to bound transient HBM; return the final chunk so
+    # plugin_weight_update marks the session as loaded and coordinates TP agreement.
     return receiver.install(
         target_version=payload["target_version"],
-        timeout_s=raw_timeout,
+        timeout_s=payload.get("timeout_s"),
+        load_chunk=_load_chunk,
+        h2d_chunk_bytes=payload.get("h2d_chunk_bytes", DEFAULT_H2D_CHUNK_BYTES),
     )
 
 
