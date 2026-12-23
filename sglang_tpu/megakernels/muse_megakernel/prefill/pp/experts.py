@@ -35,18 +35,52 @@ from sglang_tpu.moe.pallas.gmm_v2 import TileSizes, gmm_v2
 # fp4 expert tiles (tile_m, tile_k, tile_n, row_level): spep's fp4 tiles; w2 one 4096 n tile
 FP4_W13_TILES = (320, 4096, 2048, 80)
 FP4_W2_TILES = (320, 4096, 4096, 80)
+# Small-chunk fp4 tiles specialized for padded chunk rows T <= 2048 (M = 8*T across
+# 256 experts -> mean 32..64 tok/expert): tm=192, row_level=48 gives [48, 96, 144, 192]
+# (matching 1k/2k expert counts without the rows=160 register-spill cliff).
+# T >= 4096 keeps FP4_W13_TILES / FP4_W2_TILES (tm=320, row_level=80).
+FP4_SMALL_W13_TILES = (192, 4096, 2048, 48)
+FP4_SMALL_W2_TILES = (192, 4096, 4096, 48)
 # fp8 expert tiles (prefill/spep EXPERT_TILES fp8; w13 tile_n halved like its fused silu)
 FP8_W13_TILES, FP8_W2_TILES = (256, 4096, 2048, 64), (256, 4096, 4096, 64)
 # xe pack blocks (rblk, sub, grp, unroll)
 XE_PACK = (512, 16, 32, 8)
-# w13 rows of the first segment: its gemm runs under the gather of the rest
+# w13 rows of the first segment: its gemm runs under the SparseCore gather of the rest.
+# XLA only offloads the second gather (xp[src[4096:]]) to SparseCore at T >= 8192
+# (61,440 rows); at T <= 4096 it runs synchronously on TensorCore, so a single launch
+# avoids the second kernel invocation and boundary-expert weight re-read.
 W13_SPLIT_ROWS = 4096
-# _w2_rp row buffers: a tile's row DMAs get nbuf - 1 steps
+W13_SPLIT_MIN_TOKENS = 8192
+# _w2_rp row buffers: a tile's row DMAs get nbuf - 1 steps (must be >= 2 so ps != slot)
 W2_NBUF = 3
+# Maximum padded chunk tokens T for live-row dynamic DMAs in _w2_rp.
+# At T <= 2048 (mean 32..64 live rows per 192-row tile), issuing only live rows avoids
+# 2-4x dead-row scratch HBM writes. At T >= 4096 (mean 128..256 live rows per 320-row
+# tile), static unrolled DMAs interleaved across the 16 matmul chunks avoid DMA-issue
+# loop serialization and basic-block splits inside mm(rows).
+W2_LIVE_DMA_MAX_TOKENS = 2048
 # post-expert wsum on the w2 column pairs (rsub, rblk, unroll)
 WSUM_CP = (16, 256, 8)
 # fp8 layers' wsum rows per block
 WSUM_RBLK = 256
+
+
+def _fp4_tiles(
+    n_tokens: int,
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """Select ``(w13_tiles, w2_tiles)`` for a static padded chunk of ``n_tokens`` tokens.
+
+    Args:
+        n_tokens: Static padded chunk token count ``T`` (multiple of 1024).
+
+    Returns:
+        ``((tm, tk, tn, row_level), (tm, tk, tn, row_level))`` for w13 and w2.
+        Every ``row_level`` and ``tm`` is a multiple of 16 (sublane packing width)
+        so ``_cp_pack`` half-row slices stay 8-sublane aligned.
+    """
+    if n_tokens <= 2048:
+        return FP4_SMALL_W13_TILES, FP4_SMALL_W2_TILES
+    return FP4_W13_TILES, FP4_W2_TILES
 
 
 def _sort(ids):
@@ -63,29 +97,50 @@ def moe_fp4(ids, tw, xe, pre, post, w13, s13, w2, s2):
     bf16 [E, K / 256, N]."""
     n = ids.shape[0]
     he = xe.shape[1]
+    w13_tiles, w2_tiles = _fp4_tiles(n)
+    split_w13 = n >= W13_SPLIT_MIN_TOKENS
+    live_w2_dma = n <= W2_LIVE_DMA_MAX_TOKENS
     with jax.named_scope("pp_moe_sort"):
         order, counts = _sort(ids)
         xp = _xe_pack_pallas(xe, pre, *XE_PACK)
         src = order // TOP_K
-        m0 = W13_SPLIT_ROWS
-        lhs = (xp[src[:m0]], xp[src[m0:]])
-        # expert-sorted row m -> slot-major row (k, t) of y3 (k = K: scratch rows)
-        slot_row = jnp.concatenate(
-            [
-                (order % TOP_K) * n + order // TOP_K,
-                jnp.zeros((FP4_W2_TILES[0],), jnp.int32),
-            ]
-        )
+        if split_w13:
+            m0 = W13_SPLIT_ROWS
+            lhs = (xp[src[:m0]], xp[src[m0:]])
+        else:
+            lhs = xp[src]
+        # expert-sorted row m -> slot-major row (k, t) of y3; static-DMA _w2_rp reads
+        # tm contiguous indices before masking, so pad by tm when live_w2_dma is False.
+        slot_row = (order % TOP_K) * n + order // TOP_K
+        if not live_w2_dma:
+            slot_row = jnp.pad(slot_row, (0, w2_tiles[0]))
     with jax.named_scope("pp_gmm_w13"):
         m = n * TOP_K
-        cum = jnp.cumsum(counts)
-        ca = jnp.clip(cum, 0, m0) - jnp.clip(cum - counts, 0, m0)
-        h = None
-        for x, c, off in ((lhs[0], ca, 0), (lhs[1], counts - ca, m0)):
+        if split_w13:
+            cum = jnp.cumsum(counts)
+            ca = jnp.clip(cum, 0, m0) - jnp.clip(cum - counts, 0, m0)
+            h = None
+            for x, c, off in ((lhs[0], ca, 0), (lhs[1], counts - ca, m0)):
+                h = PG.gmm_pp(
+                    x,
+                    w13,
+                    c,
+                    s13,
+                    zero_initialize=False,
+                    preferred_element_type=BF16,
+                    rhs_quant_dtype=jnp.float4_e2m1fn,
+                    maybe_quantize_lhs=True,
+                    lhs_scale_per_row=True,
+                    fuse_act="silu",
+                    lhs_packed_rows=True,
+                    tile_info=PG.PPTiles(*w13_tiles, out_off=off, out_m=m),
+                    out_prev=h,
+                )
+        else:
             h = PG.gmm_pp(
-                x,
+                lhs,
                 w13,
-                c,
+                counts,
                 s13,
                 zero_initialize=False,
                 preferred_element_type=BF16,
@@ -94,17 +149,43 @@ def moe_fp4(ids, tw, xe, pre, post, w13, s13, w2, s2):
                 lhs_scale_per_row=True,
                 fuse_act="silu",
                 lhs_packed_rows=True,
-                tile_info=PG.PPTiles(*FP4_W13_TILES, out_off=off, out_m=m),
-                out_prev=h,
+                tile_info=PG.PPTiles(*w13_tiles),
+                out_prev=None,
             )
     with jax.named_scope("pp_gmm_w2"):
-        y = _w2_rp(
-            h, counts, w2, s2, TileSizes(*FP4_W2_TILES), slot_row, (TOP_K + 1) * n
-        )
+        if live_w2_dma:
+            y = _w2_rp(
+                h,
+                counts,
+                w2,
+                s2,
+                TileSizes(*w2_tiles),
+                slot_row,
+                TOP_K * n,
+                live_dma=True,
+            )
+            wsum_slots = TOP_K
+        else:
+            # Allocate one extra trailing slot ((TOP_K + 1) * n) as the masked-row
+            # DMA sink so y.reshape(TOP_K + 1, n, he // 2) is a zero-copy view
+            # (_wsum_pallas with cp=TOP_K reads only slots 0..TOP_K - 1), avoiding
+            # a materialized HBM slice copy.
+            assert w2_tiles[0] <= n, (w2_tiles[0], n)
+            y = _w2_rp(
+                h,
+                counts,
+                w2,
+                s2,
+                TileSizes(*w2_tiles),
+                slot_row,
+                (TOP_K + 1) * n,
+                live_dma=False,
+            )
+            wsum_slots = TOP_K + 1
     with jax.named_scope("pp_wsum"):
         rsub, rblk, unroll = WSUM_CP
         return _wsum_pallas(
-            y.reshape(TOP_K + 1, n, he // 2),
+            y.reshape(wsum_slots, n, he // 2),
             tw,
             post,
             rsub=rsub,
@@ -149,12 +230,29 @@ def moe_fp8(ids, tw, xe, pre, post, w13, s13, w2, s2):
         return _wsum_pallas(y3, tw, post, rblk=WSUM_RBLK)
 
 
-def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out):
+def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out, *, live_dma: bool = True):
     """The w2 gemm (gmm_v2's quantized row-scale body per 256-column chunk: same ops in the
     same order, bit-exact) with each bf16 output row repacked to u32 column pairs (word
     128 g + l = bf16 bits of y[256 g + l] | y[256 g + 128 + l] << 16) and DMAed to row
-    slot_row[m] of u32 [n_out, N / 2]; a tile's rows of other groups go to rows
-    n_out - tile_m + r (scratch). Tile i's row DMAs are issued during tile i + 1's matmul."""
+    slot_row[m] of u32 [n_out, N / 2].
+
+    Args:
+        h: Input activations ``bf16[M, K]``.
+        counts: Per-expert row counts ``s32[E]``.
+        w2: FP4 weights ``u32[E, K // 8, N]``.
+        s2: Block-256 weight scales ``bf16[E, K // 256, N]``.
+        tiles: Static ``TileSizes(tile_m, tile_k, tile_n, row_level)``.
+        slot_row: Destination row indices, shape ``(M,)`` if ``live_dma`` else ``(M + tm,)``.
+        n_out: Output HBM rows (``M`` if ``live_dma`` else any size ``>= M + tm``,
+            e.g. ``(TOP_K + 1) * n`` so masked dead rows land in the trailing slot
+            and ``y.reshape(TOP_K + 1, n, N // 2)`` is a zero-copy view).
+        live_dma: When True (used for ``T <= W2_LIVE_DMA_MAX_TOKENS``), issue async 1-row
+            DMAs only for live tile rows ``[p_lo, p_hi)`` before ``mm(rows)`` and wait with
+            power-of-two byte-counted waits, eliminating dead-row scratch traffic. When
+            False (``T >= 4096``), issue ``tm`` static unrolled row DMAs interleaved across
+            the ``nch`` matmul chunks inside ``mm(rows)`` so DMA starts share VLIW bundles
+            with ``vmatmul`` and dead rows land in the ``tm``-row scratch tail.
+    """
     go = jnp.array([0], jnp.int32)
     vmem = G.default_vmem_limit_bytes()
     cfgs = G.make_gmm_configs(
@@ -192,12 +290,52 @@ def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out):
     q_dt = lc.quant_dtype
     nch = tn // mxu
     nbuf = W2_NBUF
+    assert nbuf >= 2, nbuf
     W = N // 2
-    assert slot_row.shape == (M + tm,), slot_row.shape
+    expected_slot_shape = (M,) if live_dma else (M + tm,)
+    assert slot_row.shape == expected_slot_shape, slot_row.shape
+    if live_dma:
+        assert n_out == M, (n_out, M)
+    else:
+        assert n_out >= M + tm, (n_out, M, tm)
     nd = tm
-    per = -(-nd // nch)  # row DMAs issued per column chunk
+    per = -(-nd // nch)  # static row DMAs issued per column chunk when not live_dma
     level = t.row_level
     sizes = list(range(level, tm, level)) + [tm] if level else [tm]
+    # Power-of-two row wait widths covering any live tile count 1..tm via
+    # byte-counted DMA semaphore waits (each started 1-row DMA transfers W*4 bytes).
+    wait_bits = []
+    bit = 1
+    while bit <= tm:
+        wait_bits.append(bit)
+        bit <<= 1
+
+    def wait_live_rows(obuf, y_hbm, sem, slot_idx, n_rows):
+        """Wait for exactly ``n_rows`` scattered 1-row DMAs on ``sem[slot_idx]``."""
+        for b in wait_bits:
+
+            @pl.when((n_rows & b) != 0)
+            def _(b=b):
+                pltpu.make_async_copy(
+                    obuf.at[slot_idx, pl.ds(0, b)],
+                    y_hbm.at[pl.ds(0, b)],
+                    sem.at[slot_idx],
+                ).wait()
+
+    def issue_live_rows(obuf, y_hbm, sem, slot_ref, buf_slot, p_off, p_lo, p_hi):
+        """Issue async 1-row DMAs only for live tile rows ``[p_lo, p_hi)``."""
+
+        def _issue(j, c):
+            dst = slot_ref[p_off + j]
+            vr = (j & 1) * (tm // 2) + (j >> 1)
+            pltpu.make_async_copy(
+                obuf.at[buf_slot, pl.ds(vr, 1)],
+                y_hbm.at[pl.ds(dst, 1)],
+                sem.at[buf_slot],
+            ).start()
+            return c
+
+        lax.fori_loop(p_lo, p_hi, _issue, 0)
 
     def body(lhs_t, rhs_t, *refs):
         partial, md, slot_ref, y_hbm, obuf, sem, stg = refs
@@ -207,26 +345,56 @@ def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out):
         # gm >= 0, so a truncating remainder equals %
         slot = lax.rem(gm, nbuf)
         ps = lax.rem(gm + nbuf - 1, nbuf)
-        gp = jnp.maximum(gm - 1, 0)
-        p_start = md.gm_id_to_m_offset[gp]
-        p_end = md.gm_id_to_m_offset[gp + 1]
-        p_off = md.gm_row_start[gp] * sub
-        p_lo = jnp.where(gm == 0, tm, p_start - p_off)
-        p_hi = jnp.where(gm == 0, 0, p_end - p_off)
 
-        @pl.when(gm >= nbuf - 1)
-        def _():  # tile gm - nbuf's rows (issued nbuf - 1 steps ago) left obuf[slot]
-            pltpu.make_async_copy(
-                obuf.at[slot, pl.ds(0, nd)], y_hbm.at[pl.ds(0, nd)], sem.at[slot]
-            ).wait()
+        if live_dma:
+            # Wait for tile gm - nbuf (whose DMAs started nbuf - 1 steps ago on
+            # obuf[slot]) before mm(rows) overwrites obuf[slot].
+            @pl.when(gm >= nbuf)
+            def _():
+                g_old = gm - nbuf
+                n_old = md.gm_id_to_m_offset[g_old + 1] - md.gm_id_to_m_offset[g_old]
+                wait_live_rows(obuf, y_hbm, sem, slot, n_old)
 
-        def issue(j):  # row j of the previous tile
-            ok = jnp.logical_and(p_lo <= j, j < p_hi)
-            dst = jnp.where(ok, slot_ref[p_off + j], n_out - tm + j)
-            vr = (j % 2) * (tm // 2) + j // 2
-            pltpu.make_async_copy(
-                obuf.at[ps, pl.ds(vr, 1)], y_hbm.at[pl.ds(dst, 1)], sem.at[ps]
-            ).start()
+            # Kick off tile gm - 1's live-row DMAs from obuf[ps] before tile gm's
+            # matmuls so all HBM writes overlap all 16 matmul chunks without dead-row
+            # scratch traffic.
+            @pl.when(gm > 0)
+            def _():
+                gp = gm - 1
+                p_start = md.gm_id_to_m_offset[gp]
+                p_end = md.gm_id_to_m_offset[gp + 1]
+                p_off = md.gm_row_start[gp] * sub
+                issue_live_rows(
+                    obuf,
+                    y_hbm,
+                    sem,
+                    slot_ref,
+                    ps,
+                    p_off,
+                    p_start - p_off,
+                    p_end - p_off,
+                )
+        else:
+            gp = jnp.maximum(gm - 1, 0)
+            p_start = md.gm_id_to_m_offset[gp]
+            p_end = md.gm_id_to_m_offset[gp + 1]
+            p_off = md.gm_row_start[gp] * sub
+            p_lo = jnp.where(gm == 0, tm, p_start - p_off)
+            p_hi = jnp.where(gm == 0, 0, p_end - p_off)
+
+            @pl.when(gm >= nbuf - 1)
+            def _():  # tile gm - nbuf's rows (issued nbuf - 1 steps ago) left obuf[slot]
+                pltpu.make_async_copy(
+                    obuf.at[slot, pl.ds(0, nd)], y_hbm.at[pl.ds(0, nd)], sem.at[slot]
+                ).wait()
+
+            def issue_static(j):  # row j of the previous tile
+                ok = jnp.logical_and(p_lo <= j, j < p_hi)
+                dst = jnp.where(ok, slot_ref[p_off + j], n_out - tm + j)
+                vr = (j % 2) * (tm // 2) + j // 2
+                pltpu.make_async_copy(
+                    obuf.at[ps, pl.ds(vr, 1)], y_hbm.at[pl.ds(dst, 1)], sem.at[ps]
+                ).start()
 
         def mm(rows):
             n_sub = rows // sub
@@ -237,9 +405,10 @@ def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out):
             lhs_q = (x * row_s_inv).astype(q_dt)
             for c in range(nch):
                 c0 = c * mxu
-                # before this chunk's obuf stores: the DMAs overlap its matmul
-                for j in range(c * per, min(nd, (c + 1) * per)):
-                    issue(j)
+                if not live_dma:
+                    # before this chunk's obuf stores: the DMAs overlap its matmul
+                    for j in range(c * per, min(nd, (c + 1) * per)):
+                        issue_static(j)
                 rhs = pltpu.bitcast(rhs_t.weight[:, c0 : c0 + mxu], rc.quant_dtype)
                 acc_n = jnp.zeros((rows, mxu), acc_dt)
                 for k0 in range(0, tk, qbs):
@@ -278,31 +447,51 @@ def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out):
             rhs_ref,
             scratches=[partial, md, slot_ref, y_hbm, obuf, sem, stg],
         )
-        # the last tile's rows, then wait for the last nbuf tiles' DMAs
+        # Flush the last tile's rows, then wait for the last min(num_gm, nbuf) tiles.
         g = num_gm - 1
         s = g % nbuf
         p_start = md.gm_id_to_m_offset[g]
         p_end = md.gm_id_to_m_offset[g + 1]
         p_off = md.gm_row_start[g] * sub
+        if live_dma:
+            issue_live_rows(
+                obuf,
+                y_hbm,
+                sem,
+                slot_ref,
+                s,
+                p_off,
+                p_start - p_off,
+                p_end - p_off,
+            )
+            for d in range(nbuf):
 
-        def last(j, c):
-            ok = jnp.logical_and(p_start - p_off <= j, j < p_end - p_off)
-            dst = jnp.where(ok, slot_ref[p_off + j], n_out - tm + j)
-            vr = (j % 2) * (tm // 2) + j // 2
-            pltpu.make_async_copy(
-                obuf.at[s, pl.ds(vr, 1)], y_hbm.at[pl.ds(dst, 1)], sem.at[s]
-            ).start()
-            return c
+                @pl.when(g >= d)
+                def _(d=d):
+                    gd = g - d
+                    q = gd % nbuf
+                    n_gd = md.gm_id_to_m_offset[gd + 1] - md.gm_id_to_m_offset[gd]
+                    wait_live_rows(obuf, y_hbm, sem, q, n_gd)
+        else:
 
-        lax.fori_loop(0, nd, last, 0)
-        for d in range(nbuf):  # flush, then the DMAs issued at steps g, g - 1, ..
-            q = (g + nbuf - d) % nbuf
-
-            @pl.when(g >= d - 1)
-            def _(q=q):
+            def last_static(j, c):
+                ok = jnp.logical_and(p_start - p_off <= j, j < p_end - p_off)
+                dst = jnp.where(ok, slot_ref[p_off + j], n_out - tm + j)
+                vr = (j % 2) * (tm // 2) + j // 2
                 pltpu.make_async_copy(
-                    obuf.at[q, pl.ds(0, nd)], y_hbm.at[pl.ds(0, nd)], sem.at[q]
-                ).wait()
+                    obuf.at[s, pl.ds(vr, 1)], y_hbm.at[pl.ds(dst, 1)], sem.at[s]
+                ).start()
+                return c
+
+            lax.fori_loop(0, nd, last_static, 0)
+            for d in range(nbuf):  # flush, then the DMAs issued at steps g, g - 1, ..
+                q = (g + nbuf - d) % nbuf
+
+                @pl.when(g >= d - 1)
+                def _(q=q):
+                    pltpu.make_async_copy(
+                        obuf.at[q, pl.ds(0, nd)], y_hbm.at[pl.ds(0, nd)], sem.at[q]
+                    ).wait()
 
     max_num_gm = dims.size_group + pl.cdiv(M, tm) - 1
     md_shape = PG.MetadataRef(
