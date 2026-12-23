@@ -110,12 +110,29 @@ def begin_receive(
         raise RuntimeError(
             "tpu_delta.begin_receive requires tpu_delta.init_receiver to run first"
         )
+    relay_next_by_tp = payload.get("relay_next_by_tp")
+    relay_next_addr = None
+    if relay_next_by_tp is not None:
+        if (
+            not isinstance(relay_next_by_tp, list)
+            or len(relay_next_by_tp) != context.tp_size
+        ):
+            raise ValueError(
+                f"relay_next_by_tp must be a list of length tp_size={context.tp_size}, "
+                f"got {relay_next_by_tp!r}"
+            )
+        # Validate syntax/bounds for every TP entry up front; self-loops on peer ranks
+        # are caught by that rank (controller prevents self-loops and re-inits on failure).
+        for addr in relay_next_by_tp:
+            receiver._validate_relay_next_addr(addr)
+        relay_next_addr = relay_next_by_tp[context.tp_rank]
     receiver.begin_receive(
         stream_id=payload["stream_id"],
         base_version=payload["base_version"],
         target_version=payload["target_version"],
         is_full=payload["is_full"],
         expected_senders=payload["expected_senders"],
+        relay_next_addr=relay_next_addr,
     )
     return []
 

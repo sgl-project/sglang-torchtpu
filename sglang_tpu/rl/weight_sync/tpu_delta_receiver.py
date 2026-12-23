@@ -9,9 +9,11 @@ dirty tensors (H2D) to SGLang's existing online weight loader.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
+import queue
 import re
 import socket
 import socketserver
@@ -32,13 +34,19 @@ from sglang_tpu.rl.weight_sync.gap_byteplane import (
     ENCODING_GAP_BP_ZSTD1,
     FULL_BASE_VERSION,
     META_LEN_STRUCT,
+    MSG_RELAY_DONE,
+    MSG_RELAY_SHARD,
     MSG_SHARD,
     MSG_SYNC_DONE,
+    RELAY_HOPS_STRUCT,
     SYNC_DONE_STRUCT,
     adler32_u32,
     apply_gap_byteplane_zstd,
     decode_shard_payload,
+    encode_shard_header,
     read_frame,
+    stream_id_to_bytes,
+    write_frame,
 )
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
@@ -53,6 +61,46 @@ logger = logging.getLogger(__name__)
 # Cap transient HBM during install() independent of model size (matches layer boundaries when possible).
 DEFAULT_H2D_CHUNK_BYTES = 4 << 30
 _LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
+_RELAY_CONNECT_TIMEOUT_S = 5.0
+
+
+def _parse_host_port(addr: str) -> tuple[str, int]:
+    """Parse ``host:port`` or ``[ipv6]:port`` with strict decimal port bounds."""
+    if not isinstance(addr, str) or ":" not in addr:
+        raise ValueError(f"Invalid relay_next_addr={addr!r}")
+    if addr.startswith("["):
+        end_bracket = addr.find("]:")
+        if end_bracket < 0:
+            raise ValueError(f"Invalid relay_next_addr={addr!r}")
+        host = addr[1:end_bracket]
+        port_s = addr[end_bracket + 2 :]
+    else:
+        host, port_s = addr.rsplit(":", 1)
+        if ":" in host:
+            raise ValueError(f"Invalid relay_next_addr={addr!r}")
+    if (
+        not host
+        or host.strip() != host
+        or any(ch.isspace() or ch in "[]" for ch in host)
+    ):
+        raise ValueError(f"Invalid relay_next_addr host in {addr!r}")
+    if not port_s.isascii() or not port_s.isdigit():
+        raise ValueError(f"Invalid relay_next_addr port in {addr!r}")
+    port = int(port_s)
+    if not 1 <= port <= 65535:
+        raise ValueError(f"Invalid relay_next_addr port in {addr!r}")
+    return host, port
+
+
+def _format_host_port(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _canonical_host(host: str) -> str:
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return host
 
 
 def _tensor_nbytes(spec: ReceiveSpec) -> int:
@@ -119,6 +167,27 @@ class _SliceCoverage:
         self._dim: int | None = None
         self._intervals: list[tuple[int, int]] = []
 
+    def check_can_mark(self, dst_slice: tuple[int, int, int] | None) -> None:
+        if dst_slice is None:
+            if self._full or self._intervals:
+                raise ValueError(
+                    "Duplicate full/partial slice received during full sync"
+                )
+            return
+        dim, start, length = dst_slice
+        if self._full:
+            raise ValueError("Received partial slice after full slice during full sync")
+        if self._dim is not None and self._dim != dim:
+            raise ValueError(
+                f"Mixed shard dims ({self._dim} vs {dim}) received during full sync"
+            )
+        new_lo, new_hi = start, start + length
+        for lo, hi in self._intervals:
+            if new_lo < hi and lo < new_hi:
+                raise ValueError(
+                    f"Overlapping slice [{new_lo}, {new_hi}) conflicts with [{lo}, {hi}) during full sync"
+                )
+
     def mark(self, dst_slice: tuple[int, int, int] | None) -> None:
         if dst_slice is None:
             if self._full or self._intervals:
@@ -152,9 +221,26 @@ class _SliceCoverage:
         return cursor == dim_size
 
 
+@dataclass(frozen=True)
+class _RelayShard:
+    active: _ActiveSync
+    next_hops: int
+    name: str
+    dst_slice: tuple[int, int, int] | None
+    meta: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _RelayDone:
+    active: _ActiveSync
+    next_hops: int
+    done_bytes: bytes
+
+
 @dataclass
 class _ActiveSync:
     stream_id: str
+    stream_bytes: bytes
     base_version: int
     target_version: int
     is_full: bool
@@ -167,6 +253,9 @@ class _ActiveSync:
     decode_s: float = 0.0
     verify_s: float = 0.0
     mirror_mutated: bool = False
+    relay_next_addr: str | None = None
+    relay_mode: bool | None = None
+    relay_pending: int = 0
     error: BaseException | None = None
 
 
@@ -235,7 +324,10 @@ class TpuDeltaReceiver:
             default=0,
         )
         self._max_payload_bytes = (
-            max_shard_bytes + _MAX_META_BYTES + META_LEN_STRUCT.size
+            max_shard_bytes
+            + _MAX_META_BYTES
+            + META_LEN_STRUCT.size
+            + RELAY_HOPS_STRUCT.size
         )
         use_pinned = self._device.type != "cpu"
         # Each rank mirrors its local HF/EP shard in host DRAM (tp_size * non_expert + ep_replicas * expert).
@@ -253,8 +345,18 @@ class TpuDeltaReceiver:
         self._active_sync: _ActiveSync | None = None
         self._clients_lock = threading.Lock()
         self._client_sockets: set[socket.socket] = set()
+        self._relay_sock_lock = threading.Lock()
+        self._relay_sock: socket.socket | None = None
+        self._relay_sock_addr: str | None = None
+        self._relay_sock_active: _ActiveSync | None = None
+        self._relay_queue: queue.SimpleQueue[_RelayShard | _RelayDone | None] = (
+            queue.SimpleQueue()
+        )
         self._shutdown = False
         self._in_h2d = False
+        self._relay_thread: threading.Thread | None = None
+        self._server_thread: threading.Thread | None = None
+        self._server: _ThreadedTCPServer | None = None
 
         receiver = self
 
@@ -263,15 +365,37 @@ class TpuDeltaReceiver:
                 self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 receiver._serve_connection(self.request)
 
-        self._server = _ThreadedTCPServer((bind_ip, 0), _Handler)
-        host, port = self._server.server_address[:2]
-        self._data_addr = f"{host}:{port}"
-        self._server_thread = threading.Thread(
-            target=self._server.serve_forever,
-            name=f"tpu-delta-tcp-{job_name}-{tp_rank}",
-            daemon=True,
-        )
-        self._server_thread.start()
+        try:
+            bind_host = bind_ip.strip("[]")
+            server_cls = (
+                type(
+                    "_IPv6ThreadedTCPServer",
+                    (_ThreadedTCPServer,),
+                    {"address_family": socket.AF_INET6},
+                )
+                if ":" in bind_host
+                else _ThreadedTCPServer
+            )
+            self._server = server_cls((bind_host, 0), _Handler)
+            host, port = self._server.server_address[:2]
+            self._data_addr = _format_host_port(host, port)
+            server_thread = threading.Thread(
+                target=self._server.serve_forever,
+                name=f"tpu-delta-tcp-{job_name}-{tp_rank}",
+                daemon=True,
+            )
+            server_thread.start()
+            self._server_thread = server_thread
+            relay_thread = threading.Thread(
+                target=self._relay_loop,
+                name=f"tpu-delta-relay-{job_name}-{tp_rank}",
+                daemon=True,
+            )
+            relay_thread.start()
+            self._relay_thread = relay_thread
+        except BaseException:
+            self.shutdown()
+            raise
 
         if register_with_controller:
             try:
@@ -284,6 +408,7 @@ class TpuDeltaReceiver:
                         "tp_size": tp_size,
                         "ep_rank": ep_rank,
                         "ep_size": ep_size,
+                        "supports_relay": True,
                         "data_addr": self._data_addr,
                     },
                     timeout_s=min(30.0, self._transfer_timeout_s),
@@ -336,6 +461,182 @@ class TpuDeltaReceiver:
         with self._clients_lock:
             self._client_sockets.discard(sock)
 
+    def _validate_relay_next_addr(self, relay_next_addr: Any) -> tuple[str, int]:
+        host, port = _parse_host_port(relay_next_addr)
+        if self._server is not None:
+            self_host, self_port = self._server.server_address[:2]
+            if port == self_port and _canonical_host(host) == _canonical_host(
+                self_host
+            ):
+                raise ValueError(
+                    f"relay_next_addr={relay_next_addr!r} must not equal self data_addr"
+                )
+        return host, port
+
+    def _abort_relay_sock(self, active: _ActiveSync | None = None) -> None:
+        """Shutdown the relay socket and clear its cached address under _relay_sock_lock."""
+        with self._relay_sock_lock:
+            if active is not None and self._relay_sock_active is not active:
+                return
+            sock = self._relay_sock
+            self._relay_sock_addr = None
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def _close_relay_sock(self) -> None:
+        with self._relay_sock_lock:
+            sock = self._relay_sock
+            self._relay_sock = None
+            self._relay_sock_addr = None
+            self._relay_sock_active = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _get_relay_sock(self, addr: str, active: _ActiveSync) -> socket.socket:
+        with self._cond:
+            if (
+                self._shutdown
+                or self._active_sync is not active
+                or active.error is not None
+            ):
+                raise RuntimeError("tpu-delta relay aborted before send")
+            with self._relay_sock_lock:
+                if self._relay_sock is not None and self._relay_sock_addr == addr:
+                    self._relay_sock_active = active
+                    return self._relay_sock
+                old = self._relay_sock
+                self._relay_sock = None
+                self._relay_sock_addr = None
+                self._relay_sock_active = None
+        if old is not None:
+            try:
+                old.close()
+            except OSError:
+                pass
+        host, port = _parse_host_port(addr)
+        connect_timeout = min(_RELAY_CONNECT_TIMEOUT_S, self._transfer_timeout_s)
+        sock = socket.create_connection((host, port), timeout=connect_timeout)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.settimeout(self._transfer_timeout_s)
+        with self._cond:
+            if (
+                self._shutdown
+                or self._active_sync is not active
+                or active.error is not None
+            ):
+                sock.close()
+                raise RuntimeError("tpu-delta relay aborted during connect")
+            with self._relay_sock_lock:
+                self._relay_sock = sock
+                self._relay_sock_addr = addr
+                self._relay_sock_active = active
+                return sock
+
+    def _relay_loop(self) -> None:
+        while True:
+            item = self._relay_queue.get()
+            if item is None:
+                self._close_relay_sock()
+                return
+            active = item.active
+            raw: bytes | memoryview = b""
+            try:
+                with self._cond:
+                    still_active = (
+                        not self._shutdown
+                        and self._active_sync is active
+                        and active.error is None
+                    )
+                if not still_active:
+                    with self._relay_sock_lock:
+                        stale_sock = self._relay_sock_active is active
+                    if stale_sock:
+                        self._close_relay_sock()
+                    continue
+                addr = active.relay_next_addr
+                if addr is None:
+                    raise RuntimeError(
+                        "tpu-delta relay frame enqueued with no relay_next_addr"
+                    )
+                hops_prefix = RELAY_HOPS_STRUCT.pack(item.next_hops)
+                if isinstance(item, _RelayShard):
+                    stale = False
+                    with self._tensor_locks[item.name]:
+                        with self._cond:
+                            if (
+                                self._shutdown
+                                or self._active_sync is not active
+                                or active.error is not None
+                            ):
+                                stale = True
+                        if not stale:
+                            mirror_tensor = self._mirror[item.name]
+                            dst = (
+                                mirror_tensor
+                                if item.dst_slice is None
+                                else mirror_tensor.narrow(*item.dst_slice)
+                            )
+                            if dst.is_contiguous():
+                                raw: bytes | memoryview = (
+                                    dst.reshape(-1).view(torch.uint8).numpy().tobytes()
+                                )
+                            else:
+                                raw = memoryview(
+                                    dst.contiguous()
+                                    .reshape(-1)
+                                    .view(torch.uint8)
+                                    .numpy()
+                                )
+                    if stale:
+                        with self._relay_sock_lock:
+                            close_stale = self._relay_sock_active is active
+                        if close_stale:
+                            self._close_relay_sock()
+                        continue
+                    header = encode_shard_header(item.meta, prefix=hops_prefix)
+                    write_frame(
+                        self._get_relay_sock(addr, active),
+                        msg_type=MSG_RELAY_SHARD,
+                        stream_id_bytes=active.stream_bytes,
+                        base_version=active.base_version,
+                        target_version=active.target_version,
+                        payload=header,
+                        body=raw,
+                    )
+                else:
+                    write_frame(
+                        self._get_relay_sock(addr, active),
+                        msg_type=MSG_RELAY_DONE,
+                        stream_id_bytes=active.stream_bytes,
+                        base_version=active.base_version,
+                        target_version=active.target_version,
+                        payload=hops_prefix + item.done_bytes,
+                    )
+            except BaseException as exc:  # noqa: BLE001
+                self._close_relay_sock()
+                if not self._is_shutting_down():
+                    logger.exception(
+                        "tpu-delta receiver %s/%d relay error",
+                        self._job_name,
+                        self._tp_rank,
+                    )
+                    self._record_error(active, exc)
+            finally:
+                raw = b""
+                with self._cond:
+                    active.relay_pending -= 1
+                    self._cond.notify_all()
+
     def begin_receive(
         self,
         *,
@@ -344,7 +645,14 @@ class TpuDeltaReceiver:
         target_version: int,
         is_full: bool,
         expected_senders: list[int],
+        relay_next_addr: str | None = None,
     ) -> None:
+        if not isinstance(is_full, bool):
+            raise ValueError(f"is_full must be a bool, got {is_full!r}")
+        if relay_next_addr is not None:
+            if not is_full:
+                raise ValueError("relay_next_addr is only supported for full syncs")
+            self._validate_relay_next_addr(relay_next_addr)
         if type(target_version) is not int or not 1 <= target_version <= _MAX_U32:
             raise ValueError(
                 f"target_version must be an integer in [1, {_MAX_U32}], got {target_version!r}"
@@ -353,8 +661,7 @@ class TpuDeltaReceiver:
             raise ValueError(
                 f"base_version must be an integer in [0, {_MAX_U32}], got {base_version!r}"
             )
-        if not isinstance(is_full, bool):
-            raise ValueError(f"is_full must be a bool, got {is_full!r}")
+        stream_bytes = stream_id_to_bytes(stream_id)
         if (
             not isinstance(expected_senders, list)
             or not expected_senders
@@ -402,12 +709,37 @@ class TpuDeltaReceiver:
             )
             self._active_sync = _ActiveSync(
                 stream_id=stream_id,
+                stream_bytes=stream_bytes,
                 base_version=base_version,
                 target_version=target_version,
                 is_full=is_full,
                 expected_senders=set(expected_senders),
                 coverage=coverage,
+                relay_next_addr=relay_next_addr,
             )
+
+    def _parse_relay_payload(
+        self, active: _ActiveSync, payload: bytearray, msg_name: str
+    ) -> tuple[int, memoryview]:
+        if not active.is_full:
+            raise ValueError(f"{msg_name} is only valid for full syncs")
+        if len(payload) < RELAY_HOPS_STRUCT.size:
+            raise ValueError(f"Truncated {msg_name} payload")
+        hops_left = RELAY_HOPS_STRUCT.unpack_from(payload, 0)[0]
+        if hops_left > 0 and active.relay_next_addr is None:
+            raise ValueError(
+                f"Received {msg_name} with hops_left={hops_left} but relay_next_addr is unset"
+            )
+        return hops_left, memoryview(payload)[RELAY_HOPS_STRUCT.size :]
+
+    def _set_relay_mode(self, active: _ActiveSync, *, is_relay: bool) -> None:
+        with self._cond:
+            if active.relay_mode is None:
+                active.relay_mode = is_relay
+            elif active.relay_mode != is_relay:
+                raise ValueError(
+                    "Mixing direct and relay TBD1 frames within one sync is not supported"
+                )
 
     def _record_error(self, active: _ActiveSync | None, exc: BaseException) -> None:
         with self._cond:
@@ -445,9 +777,24 @@ class TpuDeltaReceiver:
                             f"{active.target_version}), got ({stream_id}, {base_version}, {target_version})"
                         )
                 if msg_type == MSG_SHARD:
+                    self._set_relay_mode(active, is_relay=False)
                     self._apply_shard(active, payload)
                 elif msg_type == MSG_SYNC_DONE:
+                    self._set_relay_mode(active, is_relay=False)
                     self._record_sender_done(active, payload)
+                    active_for_err = None
+                elif msg_type == MSG_RELAY_SHARD:
+                    self._set_relay_mode(active, is_relay=True)
+                    hops_left, inner = self._parse_relay_payload(
+                        active, payload, "MSG_RELAY_SHARD"
+                    )
+                    self._apply_shard(active, inner, relay_hops_left=hops_left)
+                elif msg_type == MSG_RELAY_DONE:
+                    self._set_relay_mode(active, is_relay=True)
+                    hops_left, inner = self._parse_relay_payload(
+                        active, payload, "MSG_RELAY_DONE"
+                    )
+                    self._record_sender_done(active, inner, relay_hops_left=hops_left)
                     active_for_err = None
                 else:
                     raise ValueError(f"Unknown TBD1 message type {msg_type}")
@@ -467,7 +814,15 @@ class TpuDeltaReceiver:
         finally:
             self._unregister_client(sock)
 
-    def _record_sender_done(self, active: _ActiveSync, payload: bytearray) -> None:
+    def _record_sender_done(
+        self,
+        active: _ActiveSync,
+        payload: bytearray | memoryview,
+        *,
+        relay_hops_left: int | None = None,
+    ) -> None:
+        if relay_hops_left is not None and relay_hops_left < 0:
+            raise ValueError(f"Invalid relay_hops_left={relay_hops_left}")
         if len(payload) != SYNC_DONE_STRUCT.size:
             raise ValueError(f"Invalid MSG_SYNC_DONE payload size {len(payload)}")
         sender_rank, shard_count = SYNC_DONE_STRUCT.unpack(payload)
@@ -483,9 +838,22 @@ class TpuDeltaReceiver:
                     f"Duplicate MSG_SYNC_DONE from sender_rank={sender_rank}"
                 )
             active.done_senders[sender_rank] = shard_count
+            if relay_hops_left is not None and relay_hops_left > 0:
+                active.relay_pending += 1
+                self._relay_queue.put(
+                    _RelayDone(active, relay_hops_left - 1, bytes(payload))
+                )
             self._cond.notify_all()
 
-    def _apply_shard(self, active: _ActiveSync, payload: bytearray) -> None:
+    def _apply_shard(
+        self,
+        active: _ActiveSync,
+        payload: bytearray | memoryview,
+        *,
+        relay_hops_left: int | None = None,
+    ) -> None:
+        if relay_hops_left is not None and relay_hops_left < 0:
+            raise ValueError(f"Invalid relay_hops_left={relay_hops_left}")
         meta, body = decode_shard_payload(payload)
         name = meta["name"]
         if not isinstance(name, str):
@@ -579,6 +947,8 @@ class TpuDeltaReceiver:
                     raise RuntimeError(
                         f"Shard for {name!r} arrived after active sync ended"
                     )
+                if active.is_full:
+                    active.coverage[name].check_can_mark(dst_slice)
                 active.mirror_mutated = True
 
             dst = (
@@ -606,19 +976,28 @@ class TpuDeltaReceiver:
                 raise
             t_dec = time.perf_counter()
 
-        with self._cond:
-            if self._active_sync is not active:
-                raise RuntimeError(
-                    f"Shard for {name!r} arrived after active sync ended"
+            with self._cond:
+                if self._active_sync is not active:
+                    raise RuntimeError(
+                        f"Shard for {name!r} arrived after active sync ended"
+                    )
+                active.shards_received += 1
+                active.wire_bytes += len(payload) + (
+                    RELAY_HOPS_STRUCT.size if relay_hops_left is not None else 0
                 )
-            active.shards_received += 1
-            active.wire_bytes += len(payload)
-            active.decode_s += t_dec - t_ver
-            active.verify_s += t_ver - t0
-            active.dirty_names.add(name)
-            if active.is_full:
-                active.coverage[name].mark(dst_slice)
-            self._cond.notify_all()
+                active.decode_s += t_dec - t_ver
+                active.verify_s += t_ver - t0
+                active.dirty_names.add(name)
+                if active.is_full:
+                    active.coverage[name].mark(dst_slice)
+                if relay_hops_left is not None and relay_hops_left > 0:
+                    active.relay_pending += 1
+                    self._relay_queue.put(
+                        _RelayShard(
+                            active, relay_hops_left - 1, name, dst_slice, dict(meta)
+                        )
+                    )
+                self._cond.notify_all()
 
     def _h2d_chunk(self, names: list[str]) -> list[tuple[str, torch.Tensor]]:
         weights: list[tuple[str, torch.Tensor]] = []
@@ -686,17 +1065,22 @@ class TpuDeltaReceiver:
                     self._active_sync = None
                     if active.mirror_mutated:
                         self._committed_version = None
+                    self._abort_relay_sock(active)
                     raise RuntimeError(
                         f"tpu-delta receiver {self._job_name}/{self._tp_rank} failed receiving "
                         f"version {target_version}: {active.error}"
                     ) from active.error
                 if active.done_senders.keys() == active.expected_senders:
                     expected_total = sum(active.done_senders.values())
-                    if active.shards_received == expected_total:
+                    if (
+                        active.shards_received == expected_total
+                        and active.relay_pending == 0
+                    ):
                         break
                     if active.shards_received > expected_total:
                         self._active_sync = None
                         self._committed_version = None
+                        self._abort_relay_sock(active)
                         raise RuntimeError(
                             f"tpu-delta receiver {self._job_name}/{self._tp_rank} received "
                             f"{active.shards_received} shards, expected {expected_total}"
@@ -706,11 +1090,12 @@ class TpuDeltaReceiver:
                     self._active_sync = None
                     if active.mirror_mutated:
                         self._committed_version = None
+                    self._abort_relay_sock(active)
                     raise TimeoutError(
                         f"tpu-delta receiver {self._job_name}/{self._tp_rank} timed out after "
                         f"{deadline_s:.1f}s waiting for version {target_version} "
                         f"(done={len(active.done_senders)}/{len(active.expected_senders)}, "
-                        f"shards={active.shards_received})"
+                        f"shards={active.shards_received}, relay_pending={active.relay_pending})"
                     )
                 self._cond.wait(timeout=remaining)
 
@@ -791,25 +1176,39 @@ class TpuDeltaReceiver:
             self._shutdown = True
             clients = list(self._client_sockets)
             self._client_sockets.clear()
+        with self._relay_sock_lock:
+            self._shutdown = True
+        with self._cond:
+            self._shutdown = True
+            self._active_sync = None
+            self._committed_version = None
+            self._cond.notify_all()
         for sock in clients:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
-            except Exception:
+            except OSError:
                 pass
         server, self._server = self._server, None
+        server_thread, self._server_thread = self._server_thread, None
         if server is not None:
-            try:
-                server.shutdown()
-            except Exception:
-                pass
+            if server_thread is not None:
+                try:
+                    server.shutdown()
+                except Exception:
+                    pass
             try:
                 server.server_close()
             except Exception:
                 pass
+        self._abort_relay_sock()
+        relay_thread = self._relay_thread
+        if relay_thread is not None:
+            self._relay_queue.put(None)
+            if threading.current_thread() is not relay_thread:
+                relay_thread.join(timeout=2.0)
+            if not relay_thread.is_alive():
+                self._close_relay_sock()
         with self._cond:
-            self._active_sync = None
-            self._committed_version = None
-            self._cond.notify_all()
             while self._in_h2d:
                 self._cond.wait(timeout=0.1)
         self._mirror.clear()
