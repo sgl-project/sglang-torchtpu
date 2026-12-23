@@ -819,9 +819,9 @@ class ModelRunner:
             if get_exec().moe.is_ep_scale_joiner
             else 0
         )
-        # Skip expert-location metadata when nothing consumes it. On TPU,
-        # _compute_logical_to_all_physical_map issues many D2H copies and costs
-        # ~22s at startup; for configs without EP dispatch / EPLB / distribution
+        # Skip expert-location metadata when nothing consumes it: under EPLB its
+        # device tables take layers x experts x physical experts int64 (~60 MB
+        # for 106 x 256 x 272). For configs without EP dispatch / EPLB / distribution
         # recording, the metadata is never read (see expert_location_dispatch.py
         # and fused_moe_triton/layer.py which handle None).
         needs_expert_location_metadata = (

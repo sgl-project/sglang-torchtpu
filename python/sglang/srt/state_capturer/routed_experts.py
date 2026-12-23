@@ -14,6 +14,7 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.moe import get_moe_a2a_backend
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
@@ -68,8 +69,13 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             return None
         # The loader attaches this to every entry model, including wrappers.
         # Size from the owner, independent of which runner is currently active.
-        num_fused_shared_experts = model.shared_experts_config.num_fused_shared_experts
-        return RoutedExpertsCapturer(
+        shared_cfg = getattr(model, "shared_experts_config", None)
+        num_fused_shared_experts = (
+            shared_cfg.num_fused_shared_experts
+            if shared_cfg is not None
+            else getattr(model, "num_fused_shared_experts", 0)
+        )
+        capturer = RoutedExpertsCapturer(
             model_config,
             num_tokens=num_tokens,
             max_running_requests=max_running_requests,
@@ -78,6 +84,10 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             stage_end_layer=stage_end_layer,
             device=device,
         )
+        capturer.physical_to_logical = folded_router_logical_map(
+            model, num_layers=capturer.num_layers
+        )
+        return capturer
 
     def __init__(
         self,
@@ -123,6 +133,10 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
             allocate_device_cache=is_scheduler_io_rank() or self.is_pipelined,
         )
 
+        # [num_layers, E] host map back to logical ids for routers that emit
+        # physical ones (folded static placement); None when none does.
+        self.physical_to_logical: Optional[torch.Tensor] = None
+
         # Rebuild the full token batch before routed-expert readback.
         if _is_scattered_a2a_backend():
             attn_tp_size = (
@@ -133,6 +147,23 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
                 dtype=torch.int32,
                 device=device,
             )
+
+    def get_topk(
+        self,
+        req_pool_idx: int,
+        seqlen: int,
+        req_to_token_pool: ReqToTokenPool,
+        start_len: int = 0,
+    ) -> torch.Tensor:
+        topk = super().get_topk(
+            req_pool_idx=req_pool_idx,
+            seqlen=seqlen,
+            req_to_token_pool=req_to_token_pool,
+            start_len=start_len,
+        )
+        if self.physical_to_logical is None:
+            return topk
+        return physical_topk_to_logical(topk, self.physical_to_logical)
 
     def capture(self, layer_id: int, topk_indices: torch.Tensor):
         if self.device_cache is None and not _is_scattered_a2a_backend():
@@ -286,6 +317,41 @@ def extract_routed_experts_from_meta_info(data):
         pybase64.b64decode(routed_experts_base64.encode("utf-8")), dtype=np.int32
     )
     return routed_experts
+
+
+def folded_router_logical_map(model: Any, *, num_layers: int) -> Optional[torch.Tensor]:
+    """``[num_layers, E]`` int32 physical -> logical expert ids for the layers
+    whose router emits physical ids (a static EP placement folded into the
+    gate), identity elsewhere; None when no layer's router does."""
+    # Lazy import: ``layers.moe.topk`` imports this module.
+    from sglang.srt.layers.moe.topk import TopK
+
+    table = None
+    for module in model.modules():
+        if not isinstance(module, TopK):
+            continue
+        config = module.topk_config
+        if config.physical_to_logical_map is None:
+            continue
+        if not config.allow_routed_experts_capture or module.layer_id >= num_layers:
+            continue
+        if table is None:
+            num_experts = config.physical_to_logical_map.numel()
+            table = torch.arange(num_experts, dtype=torch.int32, device="cpu").repeat(
+                num_layers, 1
+            )
+        table[module.layer_id] = config.physical_to_logical_map.to(torch.int32)
+    return table
+
+
+def physical_topk_to_logical(
+    topk: torch.Tensor, physical_to_logical: torch.Tensor
+) -> torch.Tensor:
+    """Map host ``[tokens, num_layers, k]`` expert ids through a per-layer
+    ``[num_layers, E]`` table; negative ids pass through."""
+    layers = torch.arange(topk.shape[1], device=topk.device).view(1, -1, 1)
+    logical = physical_to_logical[layers, topk.clamp(min=0).long()]
+    return torch.where(topk < 0, topk, logical.to(topk.dtype))
 
 
 def disable_routed_experts_capture_for_draft(model: Any) -> None:

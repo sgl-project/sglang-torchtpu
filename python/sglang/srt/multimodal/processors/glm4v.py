@@ -31,6 +31,11 @@ try:
 except ImportError:
     Glm5NextForConditionalGeneration = None
 
+try:
+    from sglang.srt.models.glm_loop import GlmLoopForConditionalGeneration
+except ImportError:
+    GlmLoopForConditionalGeneration = None
+
 GLM_VIDEO_DEFAULT_FPS = 2.0
 GLM_VIDEO_DEFAULT_MAX_FRAMES = 2048
 GLM_VIDEO_PATCH_SIZE = 14
@@ -514,6 +519,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             Glm4vForConditionalGeneration,
             Glm4vMoeForConditionalGeneration,
             Glm5NextForConditionalGeneration,
+            GlmLoopForConditionalGeneration,
             GlmOcrForConditionalGeneration,
         ]
         if m is not None
