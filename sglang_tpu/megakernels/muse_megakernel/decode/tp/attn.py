@@ -3377,13 +3377,104 @@ def _request_swa_attention_body(
 
             if cpt_g == 512:
                 fast_4 = fast_4_pre
+                use_w2_pb = bool(
+                    even_pair_ring
+                    and S["w2"].shape[0] >= 1
+                    and S["w2"].shape[1] >= 64
+                    and S["w2"].shape[2] >= 1536
+                )
+
+                def _run_fast_w2(nc: int):
+                    # Wait all nc prefetched window chunks upfront, then stream nc
+                    # 512-token chunks with Depth-2 direct [M, 128] @ [128, 512] QK
+                    # overlapped with [M, 512] @ [512, 128] PV across 3 non-overlapping
+                    # w2_pb slots (zero RAW/WAR, zero spills, full dual-MXU overlap).
+                    er_mask = (KR_g // 2) - 1
+                    e0 = jax.lax.shift_right_logical(sbase, 1)
+                    e1 = jnp.bitwise_and(e0 + 1, er_mask)
+                    s2 = jax.lax.shift_left(e1, 1)
+                    if nc == 5:
+                        e2 = jnp.bitwise_and(e0 + 2, er_mask)
+                        s4 = jax.lax.shift_left(e2, 1)
+                    else:
+                        e2 = s4 = None
+                    with _scope("kv_wait"):
+                        wait_entry_half(e0, 0, sbase)
+                        wait_entry_half(e0, 512, sbase + 1)
+                        wait_entry_half(e1, 0, s2)
+                        wait_entry_half(e1, 512, s2 + 1)
+                        if nc == 5:
+                            wait_entry_half(e2, 0, s4)
+                    rp_all = make_rowpos()
+                    win_lo = rp_all - (c.window - 1)
+                    c0_base = first_ch * cpt_g
+                    w2_pb = S["w2"].at[0].bitcast(jnp.bfloat16)
+                    col_512 = jax.lax.broadcasted_iota(jnp.int32, (1, 512), 1)
+                    chunks_n = (
+                        (e0, 0, 0),
+                        (e0, 512, 1),
+                        (e1, 0, 2),
+                        (e1, 512, 3),
+                    )
+                    if nc == 5:
+                        chunks_n = chunks_n + ((e2, 0, 4),)
+
+                    def qk_512_w2(idx, lsum):
+                        entry, l0, loc = chunks_n[idx]
+                        k_sub = sal_k_entry(entry, l0, 512)
+                        with _scope("qk"):
+                            s_ = jax.lax.dot_general(
+                                q_lhs,
+                                k_sub,
+                                (((1,), (0,)), ((), ())),
+                                preferred_element_type=jnp.float32,
+                            )
+                            if loc == 0:
+                                s_ = jnp.where(
+                                    col_512 + (c0_base + l0) >= win_lo, s_, NEG
+                                )
+                            elif loc == 4:
+                                # clean_lo == 1 guarantees every key in chunk 4 is strictly
+                                # inside the lower window bound for all rows.
+                                kp = col_512 + (c0_base + 4 * cpt_g)
+                                s_ = jnp.where(
+                                    kp <= jnp.minimum(p_lo - 1, rp_all), s_, NEG
+                                )
+                        with _scope("softmax"):
+                            pe = jnp.exp2(s_)
+                            lp = (pe[:, :LANE] + pe[:, LANE : 2 * LANE]) + (
+                                pe[:, 2 * LANE : 3 * LANE] + pe[:, 3 * LANE :]
+                            )
+                            lsum = lp if lsum is None else lsum + lp
+                            w2_pb[pl.ds(0, M), pl.ds((idx % 3) * 512, 512)] = pe.astype(
+                                jnp.bfloat16
+                            )
+                        return lsum
+
+                    def pv_512_w2(idx, ac):
+                        entry, l0, _ = chunks_n[idx]
+                        pb_ = w2_pb[pl.ds(0, M), pl.ds((idx % 3) * 512, 512)]
+                        v_sub = sal_v_entry(entry, l0, 512)
+                        with _scope("pv"):
+                            dpv = jax.lax.dot_general(
+                                pb_,
+                                v_sub,
+                                (((1,), (1,)), ((), ())),
+                                preferred_element_type=jnp.float32,
+                            )
+                        pk = pack_heads(dpv)
+                        return pk if ac is None else ac + pk
+
+                    ls = qk_512_w2(0, None)
+                    ls = qk_512_w2(1, ls)
+                    ac = pv_512_w2(0, None)
+                    for idx in range(2, nc):
+                        ls = qk_512_w2(idx, ls)
+                        ac = pv_512_w2(idx - 1, ac)
+                    ac = pv_512_w2(nc - 1, ac)
+                    return ls, ac
 
                 def run_fast_4():
-                    # Wait all 4 prefetched window chunks upfront, then stream four
-                    # 512-token chunks with Depth-2 direct [M, 128] @ [128, 512] QK
-                    # (zero q2_blk zero-padding) overlapped with [M, 512] @ [512, 128]
-                    # PV across 3 non-overlapping w2_pb slots (zero RAW/WAR, zero
-                    # spills, full dual-MXU overlap).
                     if even_pair_ring:
                         e0 = jax.lax.shift_right_logical(sbase, 1)
                         e1 = jnp.bitwise_and(e0 + 1, (KR_g // 2) - 1)
@@ -3395,68 +3486,6 @@ def _request_swa_attention_body(
                             wait_entry_half(e1, 512, s2 + 1)
                         win_lo = make_rowpos() - (c.window - 1)
                         c0_base = first_ch * cpt_g
-                        if (
-                            S["w2"].shape[0] >= 1
-                            and S["w2"].shape[1] >= 64
-                            and S["w2"].shape[2] >= 1536
-                        ):
-                            w2_pb = S["w2"].at[0].bitcast(jnp.bfloat16)
-                            col_512 = jax.lax.broadcasted_iota(jnp.int32, (1, 512), 1)
-                            chunks4 = (
-                                (e0, 0, True),
-                                (e0, 512, False),
-                                (e1, 0, False),
-                                (e1, 512, False),
-                            )
-
-                            def qk_512_w2(idx, lsum):
-                                entry, l0, win_mask = chunks4[idx]
-                                k_sub = sal_k_entry(entry, l0, 512)
-                                with _scope("qk"):
-                                    s_ = jax.lax.dot_general(
-                                        q_lhs,
-                                        k_sub,
-                                        (((1,), (0,)), ((), ())),
-                                        preferred_element_type=jnp.float32,
-                                    )
-                                    if win_mask:
-                                        s_ = jnp.where(
-                                            col_512 + (c0_base + l0) >= win_lo, s_, NEG
-                                        )
-                                with _scope("softmax"):
-                                    pe = jnp.exp2(s_)
-                                    lp = (pe[:, :LANE] + pe[:, LANE : 2 * LANE]) + (
-                                        pe[:, 2 * LANE : 3 * LANE] + pe[:, 3 * LANE :]
-                                    )
-                                    lsum = lp if lsum is None else lsum + lp
-                                    w2_pb[pl.ds(0, M), pl.ds((idx % 3) * 512, 512)] = (
-                                        pe.astype(jnp.bfloat16)
-                                    )
-                                return lsum
-
-                            def pv_512_w2(idx, ac):
-                                entry, l0, _ = chunks4[idx]
-                                pb_ = w2_pb[pl.ds(0, M), pl.ds((idx % 3) * 512, 512)]
-                                v_sub = sal_v_entry(entry, l0, 512)
-                                with _scope("pv"):
-                                    dpv = jax.lax.dot_general(
-                                        pb_,
-                                        v_sub,
-                                        (((1,), (1,)), ((), ())),
-                                        preferred_element_type=jnp.float32,
-                                    )
-                                pk = pack_heads(dpv)
-                                return pk if ac is None else ac + pk
-
-                            ls = qk_512_w2(0, None)
-                            ls = qk_512_w2(1, ls)
-                            ac = pv_512_w2(0, None)
-                            ls = qk_512_w2(2, ls)
-                            ac = pv_512_w2(1, ac)
-                            ls = qk_512_w2(3, ls)
-                            ac = pv_512_w2(2, ac)
-                            ac = pv_512_w2(3, ac)
-                            return ls, ac
                         col_256 = jax.lax.broadcasted_iota(jnp.int32, (1, 256), 1)
 
                         def qk_exp_256(entry, l0, lsum, win_mask=False):
@@ -3519,9 +3548,21 @@ def _request_swa_attention_body(
                     ls, ac = pair_slots(0, 1, True, zl, za)
                     return pair_slots(2, 3, False, ls, ac)
 
-                lsum, acc_pk = jax.lax.cond(fast_4, run_fast_4, lambda: (zl, za))
+                if use_w2_pb:
+                    fast_5 = fast_4 & (n_ch == 5)
+                    lsum, acc_pk = jax.lax.cond(
+                        fast_5,
+                        lambda: _run_fast_w2(5),
+                        lambda: jax.lax.cond(
+                            fast_4, lambda: _run_fast_w2(4), lambda: (zl, za)
+                        ),
+                    )
+                    i_start = jnp.where(fast_5, 5, jnp.where(fast_4, 4, 0))
+                else:
+                    lsum, acc_pk = jax.lax.cond(fast_4, run_fast_4, lambda: (zl, za))
+                    i_start = jnp.where(fast_4, 4, 0)
                 lsum, acc_pk = jax.lax.fori_loop(
-                    jnp.where(fast_4, 4, 0),
+                    i_start,
                     n_ch,
                     functools.partial(single_chunk, clean=False),
                     (lsum, acc_pk),
@@ -4152,13 +4193,11 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
                 if win_mask:
                     s_ = jnp.where(col_512 + c0_bs[req_u] >= win_lo, s_, NEG)
                 elif loc == 4:
+                    # clean_lo == 1 guarantees every key in chunk 4 is strictly
+                    # inside the lower window bound for all rows.
                     kp = col_512 + (c0_bs[req_u] + 4 * cpt_g)
                     rp = _rowpos(plists[req_u])
-                    live = (
-                        (kp < plists[req_u][0])
-                        & (kp <= rp)
-                        & (kp >= rp - (c.window - 1))
-                    )
+                    live = kp <= jnp.minimum(plists[req_u][0] - 1, rp)
                     s_ = jnp.where(live, s_, NEG)
             with _scope("softmax"):
                 pe = jnp.exp2(s_)
@@ -4622,9 +4661,11 @@ def _request_swa_pair_body(
                 if win_lo is not None:
                     s_ = jnp.where(col_256 + (c0_b + l0) >= win_lo, s_, NEG)
                 elif last_mask:
+                    # clean_lo == 1 guarantees every key in chunk 4 is strictly
+                    # inside the lower window bound for all rows.
                     kp = col_256 + (c0_b + 4 * cpt_g + l0)
                     rp = _rowpos(plist)
-                    live = (kp < plist[0]) & (kp <= rp) & (kp >= rp - (c.window - 1))
+                    live = kp <= jnp.minimum(plist[0] - 1, rp)
                     s_ = jnp.where(live, s_, NEG)
             with _scope("softmax"):
                 pe = jnp.exp2(s_)
