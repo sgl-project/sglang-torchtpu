@@ -26,7 +26,7 @@ import re
 import subprocess
 import sys
 import warnings
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 # Files are parsed, not imported; their SyntaxWarnings are not this tool's output.
 warnings.simplefilter("ignore", SyntaxWarning)
@@ -88,7 +88,6 @@ def _is_in_scan_scope(rel_path: str) -> bool:
 
 
 def _iter_scanned_files(repo_root: str) -> Iterator[str]:
-    """Yield tracked files in ``repo_root`` (falling back to ``os.walk`` in non-git dirs)."""
     try:
         out = subprocess.check_output(
             ["git", "-C", repo_root, "ls-files", "-z"],
@@ -99,7 +98,7 @@ def _iter_scanned_files(repo_root: str) -> Iterator[str]:
             dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
             for name in sorted(filenames):
                 full = os.path.join(dirpath, name)
-                if _is_in_scan_scope(_rel(full, repo_root)):
+                if os.path.isfile(full) and _is_in_scan_scope(_rel(full, repo_root)):
                     yield full
         return
 
@@ -111,7 +110,6 @@ def _iter_scanned_files(repo_root: str) -> Iterator[str]:
 
 
 def _may_contain_torchtpu_ref(source: str) -> bool:
-    """Fast lossless C-level pre-filter before AST parsing and regex scanning."""
     return (
         "torch_tpu" in source
         or ".tpu" in source
@@ -134,8 +132,6 @@ def _attr_path(node: ast.AST) -> tuple[str, ...]:
 
 
 def _disallowed_tpu_symbol(parts: tuple[str, ...]) -> Optional[str]:
-    """Return ``torch.tpu.<...>`` if ``parts`` (segments after ``tpu``) hits a
-    deprecated top-level attr or any private non-dunder segment."""
     if not parts:
         return None
     if _is_disallowed_torch_tpu_attr(parts[0]):
@@ -146,7 +142,9 @@ def _disallowed_tpu_symbol(parts: tuple[str, ...]) -> Optional[str]:
     return None
 
 
-def _is_getattr_of(node: ast.AST, attr_name: str, obj_check) -> bool:
+def _is_getattr_of(
+    node: ast.AST, attr_name: str, obj_check: Callable[[ast.AST], bool]
+) -> bool:
     return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
@@ -158,11 +156,29 @@ def _is_getattr_of(node: ast.AST, attr_name: str, obj_check) -> bool:
     )
 
 
+def _docstring_node_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(
+                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            )
+            and node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)
+        ):
+            ids.add(id(node.body[0].value))
+    return ids
+
+
 def _scan_python_ast(source: str, filename: str = "<string>") -> set[str]:
     tree = ast.parse(source, filename=filename)
     found: set[str] = set()
     torch_aliases: set[str] = set()
     tpu_aliases: set[str] = set()
+    torch_tpu_aliases: set[str] = set()
+    tpu_sub_aliases: dict[str, tuple[str, ...]] = {}
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -170,15 +186,19 @@ def _scan_python_ast(source: str, filename: str = "<string>") -> set[str]:
                 name = alias.name
                 if name == "torch":
                     torch_aliases.add(alias.asname or "torch")
+                elif name == "torch_tpu":
+                    torch_tpu_aliases.add(alias.asname or "torch_tpu")
                 elif name == "torch.tpu":
                     (tpu_aliases if alias.asname else torch_aliases).add(
                         alias.asname or "torch"
                     )
                 elif name.startswith("torch.tpu."):
-                    sub = name[len("torch.tpu.") :].split(".", 1)[0]
-                    if _is_private_attr(sub):
+                    sub_parts = tuple(name[len("torch.tpu.") :].split("."))
+                    if any(_is_private_attr(p) for p in sub_parts):
                         found.add(name)
-                    if not alias.asname:
+                    if alias.asname:
+                        tpu_sub_aliases[alias.asname] = sub_parts
+                    else:
                         torch_aliases.add("torch")
                 elif name == _INTERNAL_PREFIX or name.startswith(
                     f"{_INTERNAL_PREFIX}."
@@ -202,6 +222,8 @@ def _scan_python_ast(source: str, filename: str = "<string>") -> set[str]:
                 for alias in node.names:
                     if _is_disallowed_torch_tpu_attr(alias.name):
                         found.add(f"torch.tpu.{alias.name}")
+                    elif alias.name != "*":
+                        tpu_sub_aliases[alias.asname or alias.name] = (alias.name,)
             elif mod.startswith("torch.tpu."):
                 sub = mod[len("torch.tpu.") :].split(".", 1)[0]
                 for alias in node.names:
@@ -218,25 +240,37 @@ def _scan_python_ast(source: str, filename: str = "<string>") -> set[str]:
             return True
         return _is_getattr_of(n, "tpu", _is_torch_expr)
 
-    # Track `tpu = getattr(torch, "tpu", None)` aliases.
-    if torch_aliases:
+    # Track `tpu = torch.tpu` and `tpu = getattr(torch, "tpu", None)` aliases.
+    if torch_aliases or tpu_aliases:
         for node in ast.walk(tree):
-            if isinstance(node, ast.Assign) and _is_getattr_of(
-                node.value, "tpu", _is_torch_expr
-            ):
+            if isinstance(node, ast.Assign) and _is_tpu_expr(node.value):
                 for target in node.targets:
                     if isinstance(target, ast.Name):
                         tpu_aliases.add(target.id)
 
-    if torch_aliases or tpu_aliases:
+    parent_attr_values = {
+        id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)
+    }
+
+    if torch_aliases or tpu_aliases or torch_tpu_aliases or tpu_sub_aliases:
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute):
                 path = _attr_path(node)
+                if (
+                    len(path) >= 2
+                    and path[0] in torch_tpu_aliases
+                    and path[1] == "_internal"
+                    and id(node) not in parent_attr_values
+                ):
+                    found.add("torch_tpu." + ".".join(path[1:]))
+                    continue
                 parts: tuple[str, ...] = ()
                 if len(path) >= 3 and path[0] in torch_aliases and path[1] == "tpu":
                     parts = path[2:]
                 elif len(path) >= 2 and path[0] in tpu_aliases:
                     parts = path[1:]
+                elif len(path) >= 2 and path[0] in tpu_sub_aliases:
+                    parts = (*tpu_sub_aliases[path[0]], *path[1:])
                 sym = _disallowed_tpu_symbol(parts)
                 if sym is not None:
                     found.add(sym)
@@ -252,11 +286,21 @@ def _scan_python_ast(source: str, filename: str = "<string>") -> set[str]:
             ):
                 found.add(f"torch.tpu.{node.args[1].value}")
 
+    # Scan non-docstring string literals so patch targets and env-var names are
+    # caught while `#` comments and docstrings in `.py` files are ignored.
+    docstrings = _docstring_node_ids(tree)
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in docstrings
+        ):
+            found.update(_scan_text(node.value, found))
+
     return found
 
 
 def _scan_text(source: str, existing: set[str]) -> set[str]:
-    """Scan raw text (including strings, comments, docstrings) for internal symbols."""
     found: set[str] = set(_INTERNAL_ENV_RE.findall(source))
     for chain in _TORCH_TPU_CHAIN_RE.findall(source):
         sym = _disallowed_tpu_symbol(tuple(chain.split(".")))
@@ -281,11 +325,9 @@ def scan_file(path: str) -> list[str]:
     source = raw.decode("utf-8", errors="replace")
     if not _may_contain_torchtpu_ref(source):
         return []
-    symbols: set[str] = set()
     if path.endswith(".py"):
-        symbols.update(_scan_python_ast(source, filename=path))
-    symbols.update(_scan_text(source, symbols))
-    return sorted(symbols)
+        return sorted(_scan_python_ast(source, filename=path))
+    return sorted(_scan_text(source, set()))
 
 
 def collect(repo_root: str, only: Optional[list[str]] = None) -> dict[str, list[str]]:
@@ -365,6 +407,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--files", nargs="*")
     args = parser.parse_args(argv)
 
+    if args.write_baseline and args.files is not None:
+        parser.error("--write-baseline cannot be combined with --files")
+
     repo_root = os.path.abspath(args.repo_root)
 
     if args.write_baseline:
@@ -381,11 +426,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     only: Optional[list[str]] = None
     checked_files: Optional[set[str]] = None
     if args.files is not None:
-        only = [
-            rel
-            for raw in args.files
-            if _is_in_scan_scope(rel := _rel(os.path.abspath(raw), repo_root))
-        ]
+        only = []
+        for raw in args.files:
+            full = (
+                os.path.abspath(raw)
+                if os.path.isabs(raw)
+                else os.path.normpath(os.path.join(repo_root, raw))
+            )
+            if os.path.commonpath([repo_root, full]) != repo_root:
+                parser.error(f"--files path is outside --repo-root: {raw}")
+            rel = _rel(full, repo_root)
+            if _is_in_scan_scope(rel):
+                only.append(rel)
         if not only:
             return 0
         checked_files = set(only)

@@ -59,21 +59,28 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
                 "sglang_tpu/sample.py",
                 "\n".join(
                     [
+                        '"""Docstring mentioning torch.tpu.set_device and TORCH_TPU_INTERNAL_DOC."""',
                         "import torch",
                         "import torch as t",
                         "import torch.tpu as tt",
                         "from torch import tpu as tp",
                         "import torch_tpu",
+                        "import torch_tpu as tt_pkg",
                         "import torch_tpu._internal.sync",
                         "from torch_tpu import _internal",
                         "from torch_tpu._internal.pallas import jax_op, get_pallas_mesh",
                         "from torch.tpu import _from_priv, set_device, __version__",
+                        "from torch.tpu import pallas as tp_pallas",
                         "from torch.tpu._priv_mod import helper",
                         "from torch.tpu.pallas import _private_helper, public_helper",
                         "torch.tpu._clear_cache()",
                         "t.tpu._get_cache_misses()",
                         "tt._via_import_alias()",
                         "tp._via_from_alias()",
+                        "tpu_ref = torch.tpu",
+                        "tpu_ref.empty_cache()",
+                        "tt_pkg._internal.via_pkg_alias()",
+                        "tp_pallas._via_sub_import()",
                         "torch.tpu.memory._snapshot()",
                         "tt.pallas._sub_priv()",
                         'tpu_mod = getattr(torch, "tpu", None)',
@@ -83,6 +90,7 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
                         "tp.synchronize()",
                         'patch("torch_tpu._internal.mocked")',
                         'val = "TORCH_TPU_INTERNAL_FOO"',
+                        "# Comments mentioning torch.tpu.is_available and TORCH_TPU_INTERNAL_COMMENT must be ignored.",
                         "# Pattern placeholders (torch.tpu._*), dunders, and public APIs must not be flagged:",
                         "torch.tpu.__name__",
                         "torch.tpu.is_initialized()",
@@ -114,9 +122,11 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
                     "torch.tpu._via_import_alias": ["sglang_tpu/sample.py"],
                     "torch.tpu.current_device": ["sglang_tpu/sample.py"],
                     "torch.tpu.device_count": ["sglang_tpu/sample.py"],
+                    "torch.tpu.empty_cache": ["sglang_tpu/sample.py"],
                     "torch.tpu.memory._snapshot": ["sglang_tpu/sample.py"],
                     "torch.tpu.pallas._private_helper": ["sglang_tpu/sample.py"],
                     "torch.tpu.pallas._sub_priv": ["sglang_tpu/sample.py"],
+                    "torch.tpu.pallas._via_sub_import": ["sglang_tpu/sample.py"],
                     "torch.tpu.set_device": ["sglang_tpu/sample.py"],
                     "torch.tpu.synchronize": ["sglang_tpu/sample.py"],
                     "torch_tpu._internal": ["sglang_tpu/sample.py"],
@@ -126,6 +136,7 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
                     ],
                     "torch_tpu._internal.pallas.jax_op": ["sglang_tpu/sample.py"],
                     "torch_tpu._internal.sync": ["sglang_tpu/sample.py"],
+                    "torch_tpu._internal.via_pkg_alias": ["sglang_tpu/sample.py"],
                 },
             )
 
@@ -166,6 +177,26 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
             rc, _, err = _run_main("--repo-root", tmp, "--files", py_a)
             self.assertEqual(rc, 1)
             self.assertIn("torch_tpu._internal.pallas.pallas", err)
+
+            # Relative --files paths resolve against --repo-root, not cwd.
+            rc, _, err = _run_main("--repo-root", tmp, "--files", "sglang_tpu/mod_a.py")
+            self.assertEqual(rc, 1)
+            self.assertIn("torch_tpu._internal.pallas.pallas", err)
+
+            # Paths outside --repo-root and combining --write-baseline with --files are rejected.
+            with self.assertRaises(SystemExit) as cm:
+                _run_main("--repo-root", tmp, "--files", "../outside.py")
+            self.assertEqual(cm.exception.code, 2)
+
+            with self.assertRaises(SystemExit) as cm:
+                _run_main(
+                    "--repo-root",
+                    tmp,
+                    "--write-baseline",
+                    "--files",
+                    "sglang_tpu/mod_a.py",
+                )
+            self.assertEqual(cm.exception.code, 2)
 
             # Unrelated clean file passes in --files mode with no false improvements.
             rc, out, err = _run_main("--repo-root", tmp, "--files", sh_b)
