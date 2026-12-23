@@ -164,6 +164,26 @@ _COMMON_ENVS = {
         if os.environ.get("SGLANG_DISAGGREGATION_WAITING_TIMEOUT")
         else {}
     ),
+    # Optional opt-in MiniLB policy & KV-weighted load-balancing knobs forwarded
+    # into the rank-0 router child environment when explicitly set.
+    **{
+        _lb_key: os.environ[_lb_key]
+        for _lb_key in (
+            "MINI_LB_POLICY",
+            "SGLANG_MINI_LB_DECODE_SESSION_AFFINITY",
+            "SGLANG_MINI_LB_DECODE_LOAD_METRIC",
+            "SGLANG_MINI_LB_DECODE_SPILL_MULTIPLIER",
+            "SGLANG_MINI_LB_DECODE_SPILL_MIN_LOAD",
+            "SGLANG_MINI_LB_DECODE_SPILL_MIN_DELTA",
+            "SGLANG_MINI_LB_DECODE_KEEP_PIN_ON_SPILL",
+            "SGLANG_MINI_LB_DECODE_MAX_WAITING",
+            "SGLANG_MINI_LB_DECODE_REQ_TOKEN_WEIGHT",
+            "SGLANG_MINI_LB_DECODE_AWAITING_WEIGHT",
+            "SGLANG_MINI_LB_LOAD_POLL_INTERVAL_SECS",
+            "SGLANG_MINI_LB_DISABLE_GUARDRAILS",
+        )
+        if os.environ.get(_lb_key)
+    },
 }
 
 _PREFILL_SCHEDULE_POLICY = os.environ.get("PREFILL_SCHEDULE_POLICY", "fcfs")
@@ -280,6 +300,7 @@ for _opt_prefill_env in (
     "SGLANG_TPU_PP_CHUNK_TARGET_MS",
     "SGLANG_TPU_PP_CHUNK_SPREAD",
     "SGLANG_TPU_PP_CHUNK_SLACK",
+    "SGLANG_TPU_PP_SKIP_BUCKETS",
 ):
     if os.environ.get(_opt_prefill_env):
         PREFILL_CONFIG["runtime_env"][_opt_prefill_env] = os.environ[_opt_prefill_env]

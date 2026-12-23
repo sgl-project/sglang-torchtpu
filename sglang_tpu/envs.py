@@ -1126,6 +1126,13 @@ class TpuEnvs:
     # SGLANG_TPU_PD_DECODE_DRAFT_PREFILL=1.
     SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS = EnvBool(False)
 
+    # Comma-separated intermediate token buckets to omit from the PP dynamic
+    # chunk ladder (e.g. "7168" to avoid a non-monotone SparseCore/MoE gather
+    # cliff on Muse Spark PP8 where 7168 costs ~89.2 ms vs 8192's ~88.8 ms).
+    # Empty (default) preserves every granularity-aligned bucket. Must match
+    # across all PP ranks and cannot remove the minimum granule or top bucket.
+    SGLANG_TPU_PP_SKIP_BUCKETS = EnvStr("")
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(
