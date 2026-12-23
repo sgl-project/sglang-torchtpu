@@ -1094,8 +1094,10 @@ def test_sigma_seq_prealloc_hysteresis_and_swa_usage_guard():
     assert [dr.req.rid for dr in admitted0] == ["prime"]
     dst.remove_items(admitted0)
 
-    # Pipeline sigma = 1.0M (running) + 0.45M (transfer) = 1.45M >= 1.4M -> pause Tier-1/2.
-    dst._items.append(_make_decode_req("tx-big", 450_000))
+    # Pipeline sigma = 1.0M (running) + 0.45M (waiting) = 1.45M >= 1.4M -> pause Tier-1/2.
+    # Keep a dummy transfer in dst so HBM/usage gates remain active.
+    dst._items.append(_make_decode_req("tx-active", 10_000))
+    q.scheduler.waiting_queue.append(_make_prebuilt_req("wait-big", 450_000, 0))
     q.queue._items.extend(
         [
             _make_decode_req("t0", 4_000, session_id="a"),
@@ -1107,13 +1109,13 @@ def test_sigma_seq_prealloc_hysteresis_and_swa_usage_guard():
     assert [dr.req.rid for dr in admitted1] == ["t0"]
     assert q._tpu_prealloc_state.sigma_prealloc_paused is True
 
-    # Hysteresis: drop pipeline to 1.30M (between 1.25M and 1.40M) -> stays paused.
-    dst._items[:] = [_make_decode_req("tx-mid", 300_000)]
+    # Hysteresis: drop running+waiting to 1.30M (between 1.25M and 1.40M) -> stays paused.
+    q.scheduler.waiting_queue[:] = [_make_prebuilt_req("wait-mid", 300_000, 0)]
     admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
     assert admitted2 == []
 
-    # Drop pipeline to 1.20M (<= 1.25M) -> resumes Tier-1/2, unless SWA usage >= 0.85!
-    dst._items[:] = [_make_decode_req("tx-low", 200_000)]
+    # Drop running+waiting to 1.20M (<= 1.25M) -> resumes Tier-1/2, unless SWA usage >= 0.85!
+    q.scheduler.waiting_queue[:] = [_make_prebuilt_req("wait-low", 200_000, 0)]
     usage_state["swa"] = 0.88
     admitted3, _ = wrapper(_fake_move_preallocated, q, dst)
     assert admitted3 == []
@@ -1122,6 +1124,85 @@ def test_sigma_seq_prealloc_hysteresis_and_swa_usage_guard():
     admitted4, _ = wrapper(_fake_move_preallocated, q, dst)
     assert [dr.req.rid for dr in admitted4] == ["t1", "t2"]
     assert q._tpu_prealloc_state.sigma_prealloc_paused is False
+
+
+@pytest.mark.parametrize(
+    (
+        "running_tokens",
+        "waiting_tokens",
+        "dst_tokens",
+        "expected_paused",
+        "expected_rids",
+    ),
+    [
+        # Healthy 1P2D transfer_queue (2.5M in dst) with running+waiting=1.3M
+        # (< 1.4x * 2.0M = 2.8M) and fu=0.45 (< 0.85): MUST NOT pause prealloc.
+        (1_000_000, 300_000, 2_500_000, False, ["t0-short", "t1-warm"]),
+        # Empty waiting_queue never pauses even with large running + large dst.
+        (3_000_000, 0, 2_500_000, False, ["t0-short", "t1-warm"]),
+        # running+waiting = 2.9M (>= 1.4x * 2.0M = 2.8M, < 1.6x = 3.2M):
+        # pauses Tier-1/2 while letting Tier-0 proceed.
+        (1_800_000, 1_100_000, 500_000, True, ["t0-short"]),
+        # running+waiting = 3.3M (>= 1.6x * 2.0M = 3.2M): hard-caps Lane C
+        # while two-lane Tier-0 bypass stays open (< 0.90 fu, < 0.80 pu).
+        (1_800_000, 1_500_000, 500_000, True, ["t0-short"]),
+    ],
+)
+def test_sigma_seq_prealloc_excludes_transfer_queue_dst(
+    running_tokens: int,
+    waiting_tokens: int,
+    dst_tokens: int,
+    expected_paused: bool,
+    expected_rids: list[str],
+):
+    """transfer_queue (dst) is bounded by HBM/usage/inflight caps and must not
+    trip sigma_prealloc_paused when running + waiting < 1.4x sigma_budget."""
+    dst = _FakeReqList()
+    q = _make_fake_prealloc_queue(
+        [_make_decode_req("prime-s1", 100_000, session_id="s1")]
+    )
+    q.scheduler.max_total_num_tokens = 5_500_000
+    running_reqs = [_make_prebuilt_req("run-0", running_tokens, 0)]
+    q.scheduler.running_batch = SimpleNamespace(
+        reqs=running_reqs, is_empty=lambda: False
+    )
+    q.scheduler.pool_stats_observer = SimpleNamespace(
+        get_pool_stats=lambda: SimpleNamespace(full_token_usage=0.45)
+    )
+    q.pre_allocated_token_counts = lambda: (dst_tokens, {})
+
+    wrapper = make_prealloc_inflight_cap(
+        24,
+        warm_first=True,
+        max_cold_inflight=3,
+        max_dram_warm_inflight=8,
+        max_prealloc_per_step=2,
+        max_prealloc_hbm_ratio=0.60,
+        max_full_usage=0.85,
+        max_running_sigma_seq=2_000_000,
+        tier0_bypass_slots=8,
+        cold_token_threshold=16384,
+    )
+    admitted0, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted0] == ["prime-s1"]
+    dst.remove_items(admitted0)
+
+    # Seed transfer_queue (dst) with 10 requests totaling dst_tokens.
+    for i in range(10):
+        dst._items.append(_make_decode_req(f"tx-{i}", dst_tokens // 10))
+    if waiting_tokens > 0:
+        q.scheduler.waiting_queue.append(
+            _make_prebuilt_req("wait-0", waiting_tokens, 0)
+        )
+    q.queue._items.extend(
+        [
+            _make_decode_req("t0-short", 6_000, session_id="s0"),
+            _make_decode_req("t1-warm", 102_000, session_id="s1"),
+        ]
+    )
+    admitted, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert q._tpu_prealloc_state.sigma_prealloc_paused is expected_paused
+    assert [dr.req.rid for dr in admitted] == expected_rids
 
 
 @pytest.mark.parametrize(

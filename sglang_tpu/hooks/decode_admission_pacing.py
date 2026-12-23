@@ -56,8 +56,11 @@ _DEFAULT_SIGMA_BACKFILL_SKIPS = 8
 # this fraction of sigma_budget instead of draining the batch to bs=0.
 _OVERSIZE_HEAD_SIGMA_FRACTION = 0.25
 # Companion prealloc pipeline sigma hysteresis multipliers (relative to
-# max_running_sigma_seq): pause Tier-1/2 at 1.4x, resume at 1.25x, hard-pause
-# all tiers at 1.6x so parked waiting_queue KV never stalls HBM.
+# max_running_sigma_seq), measured over running_batch + waiting_queue only:
+# pause Tier-1/2 at 1.4x, resume at 1.25x, hard-cap Lane C at 1.6x so parked
+# waiting_queue KV never stalls HBM. Excludes transfer_queue (dst), which is
+# bounded independently by max_prealloc_hbm_ratio, max_full_usage, and
+# max_inflight.
 _SIGMA_PREALLOC_PAUSE_MULTIPLIER = 1.4
 _SIGMA_PREALLOC_RESUME_MULTIPLIER = 1.25
 _SIGMA_PREALLOC_HARD_MULTIPLIER = 1.6
@@ -794,14 +797,17 @@ def make_prealloc_inflight_cap(
             self._tpu_prealloc_state = state
 
         # Companion sigma-seq prealloc gate with hysteresis (pause Tier-1/2 at
-        # 1.4x budget, resume at 1.25x, hard pause all tiers at 1.6x). Never
-        # blocks when both transfer_queue and waiting_queue are empty so a solo
-        # prompt cannot deadlock; deterministic cold aging still overrides 1.4x
-        # when HBM/usage gates are healthy.
+        # 1.4x budget, resume at 1.25x, hard-cap Lane C at 1.6x) measured over
+        # running_batch + waiting_queue only. Exclude transfer_queue (dst),
+        # which normally holds ~2.0-2.5M tokens on healthy 1P2D Decode and is
+        # already bounded by max_prealloc_hbm_ratio / max_full_usage /
+        # max_inflight. Never blocks when waiting_queue is empty so a solo
+        # prompt cannot deadlock; deterministic aging still overrides 1.4x when
+        # HBM/usage gates are healthy.
         sigma_paused_heavy = False
         if sigma_budget > 0:
             waiting_q_check = getattr(self.scheduler, "waiting_queue", ())
-            if len(dst) + len(waiting_q_check) == 0:
+            if len(waiting_q_check) == 0:
                 state.sigma_prealloc_paused = False
             else:
                 running_b = getattr(self.scheduler, "running_batch", None)
@@ -811,16 +817,10 @@ def make_prealloc_inflight_cap(
                     or getattr(running_b, "is_empty", lambda: False)()
                     else getattr(running_b, "reqs", ())
                 )
-                pipeline_sigma = (
-                    sum(
-                        _req_seq_len(r) for r in running_reqs if not _is_health_check(r)
-                    )
-                    + sum(
-                        _req_seq_len(r)
-                        for r in waiting_q_check
-                        if not _is_health_check(r)
-                    )
-                    + sum(_req_seq_len(dr) for dr in dst)
+                pipeline_sigma = sum(
+                    _req_seq_len(r) for r in running_reqs if not _is_health_check(r)
+                ) + sum(
+                    _req_seq_len(r) for r in waiting_q_check if not _is_health_check(r)
                 )
                 if pipeline_sigma >= int(
                     _SIGMA_PREALLOC_HARD_MULTIPLIER * sigma_budget
