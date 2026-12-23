@@ -59,7 +59,10 @@ class TestKimiK31PdRecipe(unittest.TestCase):
         self.assertEqual(prefill["disaggregation_mode"], "prefill")
         self.assertEqual(decode["disaggregation_mode"], "decode")
         for args in (prefill, decode):
-            self.assertEqual(args["disaggregation_transfer_backend"], "raiden")
+            # 'raiden' is the deprecated name of tpu-sync.
+            self.assertIn(
+                args["disaggregation_transfer_backend"], ("tpu-sync", "raiden")
+            )
             self.assertEqual(args["sampling_backend"], "pytorch")
             # The warmup request of a disaggregated engine needs its peer.
             self.assertTrue(args["skip_server_warmup"])
