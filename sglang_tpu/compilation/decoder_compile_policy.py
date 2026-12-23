@@ -91,7 +91,11 @@ from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.host_padding import (
     ordinary_compiled_forward,
 )
-from sglang_tpu.pp_wave import num_relayed_aux_slots, pp_transfer_hidden_size
+from sglang_tpu.pp_wave import (
+    num_relayed_aux_slots,
+    pp_transfer_hidden_size,
+    pp_transfer_rows,
+)
 
 logger = get_logger(__name__)
 
@@ -1195,9 +1199,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
             return buffer if buffered else buffer[: shape[0]]
 
+        transfer_rows = pp_transfer_rows(self.model_runner.model, num_tokens)
         proxy = {
-            "hidden_states": zeros((num_tokens, transfer_size), transfer_dtype),
-            "residual": zeros((num_tokens, transfer_size), transfer_dtype),
+            "hidden_states": zeros((transfer_rows, transfer_size), transfer_dtype),
+            "residual": zeros((transfer_rows, transfer_size), transfer_dtype),
         }
         # Serving hands the aux capture slots on with the activations, so
         # trace them too or the graph signature differs from the real one.
@@ -1206,7 +1211,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         )
         if num_aux:
             proxy[AUX_HIDDEN_STATES_PROXY_KEY] = zeros(
-                (num_tokens, hidden_size * num_aux), self.model_runner.dtype
+                (transfer_rows, hidden_size * num_aux), self.model_runner.dtype
             )
         return {"pp_proxy_tensors": PPProxyTensors(proxy)}
 

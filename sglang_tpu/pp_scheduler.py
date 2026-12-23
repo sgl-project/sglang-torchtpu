@@ -25,6 +25,7 @@ from sglang_tpu.pp_wave import (
     build_pp_wave,
     num_relayed_aux_slots,
     pp_transfer_hidden_size,
+    pp_transfer_rows,
 )
 
 if TYPE_CHECKING:
@@ -109,7 +110,9 @@ def build_scheduler_pp_wave(
             aux_hidden=aux_hidden,
             device=torch.device(model_runner.device),
             depth=tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get(),
-            rows_of=lambda batch: pp_forward_rows(model_runner, batch),
+            rows_of=lambda batch: pp_transfer_rows(
+                model_runner.model, pp_forward_rows(model_runner, batch)
+            ),
         )
         assert policy.t_bucketer is not None and policy.b_bucketer is not None
         wave.check_hbm(_zero_residual_rows(policy.t_bucketer, policy.b_bucketer))
@@ -128,7 +131,12 @@ def build_scheduler_pp_wave(
         )
     # A forward hands on its token bucket, or its batch bucket when decoding.
     assert policy.t_bucketer is not None and policy.b_bucketer is not None
-    wave.warmup_merge({*policy.t_bucketer.buckets, *policy.b_bucketer.buckets})
+    wave.warmup_merge(
+        {
+            pp_transfer_rows(model_runner.model, rows)
+            for rows in (*policy.t_bucketer.buckets, *policy.b_bucketer.buckets)
+        }
+    )
     comm_stream = None
     device = torch.device(model_runner.device)
     if device.type != "cpu":
