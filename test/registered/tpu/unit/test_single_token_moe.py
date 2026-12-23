@@ -7,6 +7,8 @@ register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 import unittest
 from unittest import mock
 
+from parameterized import parameterized
+
 from sglang.test.test_utils import CustomTestCase
 
 try:
@@ -322,6 +324,157 @@ class TestFewTokenMoe(CustomTestCase):
         x = jnp.asarray(rng.standard_normal((33, H)), jnp.bfloat16)
         _, ran = self._run(ids, wts, x, _weights(H, N, LOCAL), LOCAL, GLOBAL, 64)
         self.assertFalse(ran)
+
+
+def _weights_nongated_u8(h, n, local, seed=0):
+    """Random non-gated packed-MXFP4 weights with 3-D raw uint8 e8m0 scales and
+    per-expert RMSNorm weights."""
+    keys = jax.random.split(jax.random.PRNGKey(seed), 5)
+    u8 = lambda key, shape: jax.random.randint(key, shape, 0, 256, jnp.int32).astype(
+        jnp.uint8
+    )
+    e8 = lambda key, shape: jax.random.randint(key, shape, 118, 123, jnp.int32).astype(
+        jnp.uint8
+    )
+    norm_w = (1.0 + 0.1 * jax.random.normal(keys[4], (local, h), jnp.float32)).astype(
+        jnp.float32
+    )
+    return dict(
+        w1=u8(keys[0], (local, h // 2, n)),
+        w2=u8(keys[1], (local, n // 2, h)),
+        w1_scale=e8(keys[2], (local, h // 32, n)),
+        w2_scale=e8(keys[3], (local, n // 32, h)),
+        post_expert_rms_norm_weight=norm_w,
+    )
+
+
+@unittest.skipUnless(_HAS_TPU, "requires a TPU backend")
+class TestFewTokenMoeNongated(CustomTestCase):
+    """Non-gated relu2 + per-expert RMSNorm + 3-D uint8 e8m0 few-token kernel
+    (Ergo) vs the gmm_v2 + _apply_post_expert_rms_norm path."""
+
+    # K=2048, N=2048 -> tn=1024 (32-sublane aligned for 3D u8) and num_tiles=2,
+    # exercising multi-tile exp_acc_ref accumulation before per-expert RMSNorm.
+    H_NG, N_NG, LOCAL_NG, GLOBAL_NG, K_NG = 2048, 2048, 8, 32, 8
+
+    def _run(self, ids, wts, x, weights, offset, num_global, max_tokens):
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.moe.pallas import single_token_moe
+        from sglang_tpu.moe.pallas.fused_moe_op import _fused_moe_jax
+
+        def moe(x, weights, topk_weights, topk_ids):
+            return _fused_moe_jax(
+                hidden_states=x,
+                w1=weights["w1"],
+                w2=weights["w2"],
+                w1_scale=weights["w1_scale"],
+                w2_scale=weights["w2_scale"],
+                topk_weights=topk_weights,
+                topk_ids=topk_ids,
+                w1_bias=None,
+                w2_bias=None,
+                topk=ids.shape[1],
+                activation_name="relu2",
+                global_num_experts=num_global,
+                expert_group_offset=offset,
+                permute_dense_threshold=512,
+                post_expert_rms_norm_weight=weights["post_expert_rms_norm_weight"],
+                post_expert_rms_norm_eps=1e-12,
+            )
+
+        with (
+            tpu_envs.SGLANG_TPU_FEW_TOKEN_MOE_MAX_TOKENS.override(max_tokens),
+            mock.patch.object(
+                single_token_moe,
+                "few_token_moe_nongated",
+                wraps=single_token_moe.few_token_moe_nongated,
+            ) as spy,
+            mock.patch.object(single_token_moe, "validated", lambda *a: True),
+        ):
+            out = jax.jit(moe)(
+                x,
+                weights,
+                jnp.asarray(wts, jnp.bfloat16),
+                jnp.asarray(ids, jnp.int32),
+            )
+        return np.asarray(out.astype(jnp.float32)), spy.called
+
+    @parameterized.expand([(1,), (9,), (16,), (32,)])
+    def test_matches_gmm_path_with_offset_and_padding(self, tokens: int):
+        weights = _weights_nongated_u8(self.H_NG, self.N_NG, self.LOCAL_NG, seed=7)
+        rng = np.random.default_rng(100 + tokens)
+        ids = np.stack(
+            [
+                rng.choice(self.GLOBAL_NG, self.K_NG, replace=False)
+                for _ in range(tokens)
+            ]
+        )
+        if tokens >= 3:
+            # Share a local expert across rows 0 and 1, and drop the last row (-1).
+            ids[0, 0] = self.LOCAL_NG + 1
+            ids[1, 0] = self.LOCAL_NG + 1
+            ids[-1, :] = -1
+        wts = rng.random((tokens, self.K_NG)).astype(np.float32)
+        wts /= wts.sum(axis=-1, keepdims=True)
+        x = jnp.asarray(rng.standard_normal((tokens, self.H_NG)) * 0.5, jnp.bfloat16)
+        ref, ran_ref = self._run(ids, wts, x, weights, self.LOCAL_NG, self.GLOBAL_NG, 0)
+        got, ran_got = self._run(
+            ids, wts, x, weights, self.LOCAL_NG, self.GLOBAL_NG, 32
+        )
+        self.assertFalse(ran_ref)
+        self.assertTrue(ran_got)
+        np.testing.assert_allclose(got, ref, rtol=3e-2, atol=3e-2)
+        if tokens >= 3:
+            np.testing.assert_array_equal(got[-1], np.zeros(self.H_NG, np.float32))
+
+    def test_zero_local_hits_returns_exact_zeros(self):
+        weights = _weights_nongated_u8(self.H_NG, self.N_NG, self.LOCAL_NG, seed=9)
+        tokens = 9
+        # All routed experts lie outside [offset, offset + LOCAL_NG) = [8, 16).
+        ids = np.tile(np.arange(self.K_NG, dtype=np.int32), (tokens, 1))
+        wts = np.full((tokens, self.K_NG), 1.0 / self.K_NG, np.float32)
+        x = jnp.ones((tokens, self.H_NG), jnp.bfloat16)
+        got, ran = self._run(ids, wts, x, weights, self.LOCAL_NG, self.GLOBAL_NG, 32)
+        self.assertTrue(ran)
+        np.testing.assert_array_equal(got, np.zeros((tokens, self.H_NG), np.float32))
+
+    def test_ergo_validated_hit_and_kimi_miss(self):
+        from sglang_tpu.moe.pallas import single_token_moe
+
+        self.assertTrue(single_token_moe.validated(8192, 4096, 256, 8, "relu2"))
+        self.assertFalse(single_token_moe.validated(3584, 3072, 896, 16, "relu2"))
+        self.assertTrue(
+            single_token_moe.eligible_nongated(
+                jax.ShapeDtypeStruct((9, 8192), jnp.bfloat16),
+                jax.ShapeDtypeStruct((32, 4096, 4096), jnp.uint8),
+                jax.ShapeDtypeStruct((32, 2048, 8192), jnp.uint8),
+                jax.ShapeDtypeStruct((32, 256, 4096), jnp.uint8),
+                jax.ShapeDtypeStruct((32, 128, 8192), jnp.uint8),
+                None,
+                None,
+                None,
+                None,
+                jax.ShapeDtypeStruct((32, 8192), jnp.float32),
+            )
+        )
+
+    def test_nongated_non_multiple_of_8_experts_2d_norm_pad(self):
+        """2-D norm_w (8, H) block DMA pads cleanly when num_experts % 8 != 0."""
+        local_e, global_e, tokens = 6, 24, 9
+        weights = _weights_nongated_u8(self.H_NG, self.N_NG, local_e, seed=11)
+        rng = np.random.default_rng(111)
+        ids = np.stack(
+            [rng.choice(global_e, self.K_NG, replace=False) for _ in range(tokens)]
+        )
+        ids[0, 0] = local_e + 5  # last local expert (idx 5, pads to 8)
+        wts = rng.random((tokens, self.K_NG)).astype(np.float32)
+        wts /= wts.sum(axis=-1, keepdims=True)
+        x = jnp.asarray(rng.standard_normal((tokens, self.H_NG)) * 0.5, jnp.bfloat16)
+        ref, ran_ref = self._run(ids, wts, x, weights, local_e, global_e, 0)
+        got, ran_got = self._run(ids, wts, x, weights, local_e, global_e, 16)
+        self.assertFalse(ran_ref)
+        self.assertTrue(ran_got)
+        np.testing.assert_allclose(got, ref, rtol=3e-2, atol=3e-2)
 
 
 if __name__ == "__main__":

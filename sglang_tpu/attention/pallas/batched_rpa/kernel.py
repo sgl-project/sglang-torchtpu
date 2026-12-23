@@ -999,94 +999,105 @@ def rpa_kernel(
             ),
         )
         def _run(final_allocs, schedule_ref, dma_sem, scratches, lse_stage):
-            # Initialize KV cache to zeros.
-            # When performing p * v, we perform causal masking on lhs (p) by zeroing
-            # out columns that should not be processed for a given row. Even if we
-            # don't perform masking on rows of rhs (v), the output is still correct
-            # since result of multiplication will be zero thanks zero on lhs. However,
-            # this assumption does not hold if a row of rhs has NaNs. To avoid this,
-            # we initialize scratch memory with non-zero values. Even if the scratch
-            # memory is storing kv cache from previous step, as long as the data is
-            # not NaNs, there will be no numeric concerns.
+            # Skip VMEM scratch zeroing (~40 MiB) when this mode has 0 steps
+            # (e.g. empty MIXED on a pure-decode step or empty DECODE on extend).
+            @pl.when(actual_steps > 0)
+            def _run_active():
+                # Initialize KV cache to zeros.
+                # When performing p * v, we perform causal masking on lhs (p) by zeroing
+                # out columns that should not be processed for a given row. Even if we
+                # don't perform masking on rows of rhs (v), the output is still correct
+                # since result of multiplication will be zero thanks zero on lhs. However,
+                # this assumption does not hold if a row of rhs has NaNs. To avoid this,
+                # we initialize scratch memory with non-zero values. Even if the scratch
+                # memory is storing kv cache from previous step, as long as the data is
+                # not NaNs, there will be no numeric concerns.
 
-            scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
-            scratches[1][...] = jnp.zeros_like(scratches[1])
-            scratches[2][...] = jnp.zeros_like(scratches[2])
-            if cfgs.use_transposed:
-                # No (sequence, q block) owns the Q^T scratch yet.
-                scratches[4][0] = -1
-                scratches[4][1] = -1
+                scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
+                scratches[1][...] = jnp.zeros_like(scratches[1])
+                scratches[2][...] = jnp.zeros_like(scratches[2])
+                if cfgs.use_transposed:
+                    # No (sequence, q block) owns the Q^T scratch yet.
+                    scratches[4][0] = -1
+                    scratches[4][1] = -1
 
-            num_lanes = pltpu.get_tpu_info().num_lanes
-            kv_alloc = final_allocs[1]
-            kv_ref_flat = kv_alloc.window_ref.bitcast(jnp.uint32).reshape(-1, num_lanes)
-            kv_ref_flat[...] = jnp.zeros_like(kv_ref_flat)
-            # Q rows past a block's q_sz keep stale VMEM. A NaN there turns the
-            # same rows of later blocks to NaN through 0 * NaN in l/acc.
-            q_window = final_allocs[0].window_ref
-            q_ref_flat = q_window.bitcast(jnp.uint32).reshape(-1, num_lanes)
-            q_ref_flat[...] = jnp.zeros_like(q_ref_flat)
-
-            def execute_schedule_chunk(start_step, num_steps):
-                # All reads are aligned to 128 and some extra steps are copied in the
-                # process.
-                aligned_start_step = (start_step // 128) * 128
-                prefix_steps = start_step - aligned_start_step
-
-                flat_hbm = jax.tree_util.tree_leaves(schedule_hbm_ref)
-                flat_smem = jax.tree_util.tree_leaves(schedule_ref)
-                dma_list = []
-                for h, s in zip(flat_hbm, flat_smem):
-                    if jax.typeof(h).memory_space == pltpu.HBM:
-                        element_size = s.shape[0] // cfgs.max_steps_ub
-                        read_size = element_size * (num_steps + prefix_steps)
-                        read_size = utils.align_to(read_size, 1024)
-                        read_size = jnp.minimum(read_size, s.shape[0])
-
-                        src_off = element_size * aligned_start_step
-                        src_off = pl.multiple_of(src_off, 128)
-
-                        copy = pltpu.make_async_copy(
-                            h.at[pl.ds(src_off, read_size)],
-                            s.at[pl.ds(0, read_size)],
-                            dma_sem.at[0],
-                        )
-                        copy.start()
-                        dma_list.append(copy)
-                jax.tree.map(lambda x: x.wait(), dma_list)
-
-                pipeline_func = pltpu.emit_pipeline(
-                    body=functools.partial(
-                        rpa_body,
-                        cfgs=cfgs,
-                        cu_q_lens_ref=cu_q_lens_ref,
-                        kv_lens_ref=kv_lens_ref,
-                        sink_ref=sink_ref,
-                        cp_rank_ref=cp_rank_ref,
-                        kv_lens_global_ref=kv_lens_global_ref,
-                    ),
-                    grid=(num_steps + prefix_steps,),
-                    in_specs=(q_alloc.spec, kv_cache_alloc.spec),
-                    out_specs=(o_alloc.spec, lse_spec),
+                num_lanes = pltpu.get_tpu_info().num_lanes
+                kv_alloc = final_allocs[1]
+                kv_ref_flat = kv_alloc.window_ref.bitcast(jnp.uint32).reshape(
+                    -1, num_lanes
                 )
-                pipeline_func(
-                    (q_hbm_ref, schedule_ref),
-                    (kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref, page_indices_ref),
-                    (o_hbm_ref, schedule_ref),
-                    None if lse_alloc is None else (lse_hbm_ref, schedule_ref),
-                    scratches=(schedule_ref,) + scratches + (lse_stage,),
-                    allocations=final_allocs,
-                )
+                kv_ref_flat[...] = jnp.zeros_like(kv_ref_flat)
+                # Q rows past a block's q_sz keep stale VMEM. A NaN there turns the
+                # same rows of later blocks to NaN through 0 * NaN in l/acc.
+                q_window = final_allocs[0].window_ref
+                q_ref_flat = q_window.bitcast(jnp.uint32).reshape(-1, num_lanes)
+                q_ref_flat[...] = jnp.zeros_like(q_ref_flat)
 
-            @pl.loop(0, num_safe_step_iterations)
-            def loop_body(step_idx):
-                start = step_idx * cfgs.max_steps_ub
-                rem = actual_steps % cfgs.max_steps_ub
-                last_step_size = jnp.where(rem == 0, cfgs.max_steps_ub, rem)
-                is_last_step = step_idx == num_safe_step_iterations - 1
-                size = jnp.where(is_last_step, last_step_size, cfgs.max_steps_ub)
+                def execute_schedule_chunk(start_step, num_steps):
+                    # All reads are aligned to 128 and some extra steps are copied in the
+                    # process.
+                    aligned_start_step = (start_step // 128) * 128
+                    prefix_steps = start_step - aligned_start_step
 
-                execute_schedule_chunk(start, size)
+                    flat_hbm = jax.tree_util.tree_leaves(schedule_hbm_ref)
+                    flat_smem = jax.tree_util.tree_leaves(schedule_ref)
+                    dma_list = []
+                    for h, s in zip(flat_hbm, flat_smem):
+                        if jax.typeof(h).memory_space == pltpu.HBM:
+                            element_size = s.shape[0] // cfgs.max_steps_ub
+                            read_size = element_size * (num_steps + prefix_steps)
+                            read_size = utils.align_to(read_size, 1024)
+                            read_size = jnp.minimum(read_size, s.shape[0])
+
+                            src_off = element_size * aligned_start_step
+                            src_off = pl.multiple_of(src_off, 128)
+
+                            copy = pltpu.make_async_copy(
+                                h.at[pl.ds(src_off, read_size)],
+                                s.at[pl.ds(0, read_size)],
+                                dma_sem.at[0],
+                            )
+                            copy.start()
+                            dma_list.append(copy)
+                    jax.tree.map(lambda x: x.wait(), dma_list)
+
+                    pipeline_func = pltpu.emit_pipeline(
+                        body=functools.partial(
+                            rpa_body,
+                            cfgs=cfgs,
+                            cu_q_lens_ref=cu_q_lens_ref,
+                            kv_lens_ref=kv_lens_ref,
+                            sink_ref=sink_ref,
+                            cp_rank_ref=cp_rank_ref,
+                            kv_lens_global_ref=kv_lens_global_ref,
+                        ),
+                        grid=(num_steps + prefix_steps,),
+                        in_specs=(q_alloc.spec, kv_cache_alloc.spec),
+                        out_specs=(o_alloc.spec, lse_spec),
+                    )
+                    pipeline_func(
+                        (q_hbm_ref, schedule_ref),
+                        (
+                            kv_cache_hbm_ref,
+                            new_kv_hbm_ref,
+                            schedule_ref,
+                            page_indices_ref,
+                        ),
+                        (o_hbm_ref, schedule_ref),
+                        None if lse_alloc is None else (lse_hbm_ref, schedule_ref),
+                        scratches=(schedule_ref,) + scratches + (lse_stage,),
+                        allocations=final_allocs,
+                    )
+
+                @pl.loop(0, num_safe_step_iterations)
+                def loop_body(step_idx):
+                    start = step_idx * cfgs.max_steps_ub
+                    rem = actual_steps % cfgs.max_steps_ub
+                    last_step_size = jnp.where(rem == 0, cfgs.max_steps_ub, rem)
+                    is_last_step = step_idx == num_safe_step_iterations - 1
+                    size = jnp.where(is_last_step, last_step_size, cfgs.max_steps_ub)
+
+                    execute_schedule_chunk(start, size)
 
         _run()
 

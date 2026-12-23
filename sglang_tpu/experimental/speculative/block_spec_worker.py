@@ -332,7 +332,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         floors = self._block_draft_worker.kv_ring_floors
         assert floors is not None
         target_candidates = verify_input.verify_cache_candidates_cpu
-        assert target_candidates is not None and verify_input.committed_lens is not None
+        assert target_candidates is not None
         bs = target_candidates.shape[0]
         req_rows = verify_input.req_pool_indices_cpu[:bs]
         ring_candidates = kv_ring.verify_candidates(
@@ -341,9 +341,11 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             num_candidates=target_candidates.shape[1],
             floors=floors.of(req_rows),
         )
+        ring_plan = torch.cat(
+            (ring_candidates, verify_input.seq_lens_cpu[:bs, None]), dim=1
+        )
         return select_verify_rows(
-            padded_h2d(ring_candidates, rows.cache_locs.shape[0], self.device),
-            verify_input.committed_lens,
+            padded_h2d(ring_plan, rows.cache_locs.shape[0], self.device),
             seq_lens,
             self.num_verify_rows,
         )

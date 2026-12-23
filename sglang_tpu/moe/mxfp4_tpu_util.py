@@ -64,6 +64,7 @@ import torch
 from torch.nn.parameter import Parameter
 
 from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
+from sglang_tpu.envs import envs as tpu_envs
 
 # block size is always 32 for MXFP4
 MXFP4_BLOCK_SIZE = 32
@@ -254,12 +255,13 @@ def process_mxfp4_moe_weights_native(
     w13_interleaved: bool,
     is_gated: bool = True,
     align_to: int = 128,
+    compact_u8_scales: bool = False,
 ) -> tuple[
     torch.Tensor,  # w13_weight  (E, K_packed = hidden/2, out_mult*N_int_padded) uint8
-    torch.Tensor,  # w13_scale   (E, num_blocks_K, 1, out_mult*N_int_padded)     fp32
+    torch.Tensor,  # w13_scale   (E, num_blocks_K, [1,] out_mult*N_int_padded)   u8/fp32
     torch.Tensor | None,  # w13_bias    (E, 1, out_mult*N_int_padded)            fp32
     torch.Tensor,  # w2_weight   (E, K_packed = N_int_padded/2, hidden)          uint8
-    torch.Tensor,  # w2_scale    (E, num_blocks_K_padded, 1, hidden)             fp32
+    torch.Tensor,  # w2_scale    (E, num_blocks_K_padded, [1,] hidden)           u8/fp32
     torch.Tensor | None,  # w2_bias     (E, 1, hidden)                           fp32
 ]:
     """Convert HF MXFP4 MoE weights to gmm_v2's native packed-FP4 layout.
@@ -299,6 +301,16 @@ def process_mxfp4_moe_weights_native(
     pad_n = (align_to - N_int % align_to) % align_to
     N_int_padded = N_int + pad_n
     w13_out_padded = out_mult * N_int_padded
+    num_blocks_inter_padded_check = N_int_padded // MXFP4_BLOCK_SIZE
+    # 3D raw uint8 e8m0 scales [E, num_blocks, N] cut scale HBM by 4x (saving
+    # ~11.8 GiB/core on Ergo) and avoid 4D (1, N) sublane padding in Pallas DMA.
+    # Require 32-block sublane alignment (4x uint8 packing * 8 TPU sublanes) so
+    # 3D uint8 VMEM tiles need zero padding; unaligned K falls back to 4D fp32.
+    use_u8_3d = (
+        compact_u8_scales
+        and num_blocks_hidden % 32 == 0
+        and num_blocks_inter_padded_check % 32 == 0
+    )
 
     def _pad_w13_n(t: torch.Tensor) -> torch.Tensor:
         if is_gated:
@@ -311,16 +323,21 @@ def process_mxfp4_moe_weights_native(
     w13_w = w13_w.permute(0, 2, 1).contiguous()
     assert w13_w.shape == (E_w13, K_packed_w13, w13_out_padded), w13_w.shape
 
-    # --- Scales (e8m0 → fp32) ---
+    # --- Scales (3D uint8 e8m0 when 32-block aligned, else 4D fp32) ---
     w13_s = _deinterleave_axis1(w13_scale) if w13_interleaved else w13_scale
     w13_s = _pad_w13_n(w13_s)  # (E, out_mult*N_padded, num_blocks)
-    w13_s = _e8m0_to_fp32(w13_s)  # (E, out_mult*N_padded, num_blocks) fp32
-    # Unsqueeze before contiguous: torch_tpu re-materializes a rank-4 view of a
-    # rank-3 buffer on every compiled call.
-    w13_s = (
-        w13_s.permute(0, 2, 1).unsqueeze(2).contiguous()
-    )  # (E, num_blocks, 1, out_mult*N_padded)
-    assert w13_s.shape == (E_w13, num_blocks_hidden, 1, w13_out_padded)
+    if use_u8_3d:
+        w13_s = w13_s.permute(0, 2, 1).contiguous()
+        assert w13_s.shape == (E_w13, num_blocks_hidden, w13_out_padded)
+        assert w13_s.dtype == torch.uint8
+    else:
+        w13_s = _e8m0_to_fp32(w13_s)  # (E, out_mult*N_padded, num_blocks) fp32
+        # Unsqueeze before contiguous: torch_tpu re-materializes a rank-4 view of a
+        # rank-3 buffer on every compiled call.
+        w13_s = (
+            w13_s.permute(0, 2, 1).unsqueeze(2).contiguous()
+        )  # (E, num_blocks, 1, out_mult*N_padded)
+        assert w13_s.shape == (E_w13, num_blocks_hidden, 1, w13_out_padded)
 
     # --- Bias (bf16 → fp32) ---
     w13_b: torch.Tensor | None = None
@@ -367,11 +384,16 @@ def process_mxfp4_moe_weights_native(
 
     # --- Scales ---
     w2_s = _pad_last_axis(w2_scale, pad_k_num_blocks)  # (E, hidden, num_blocks_padded)
-    w2_s = _e8m0_to_fp32(w2_s)  # fp32
-    w2_s = (
-        w2_s.permute(0, 2, 1).unsqueeze(2).contiguous()
-    )  # (E, num_blocks_padded, 1, hidden)
-    assert w2_s.shape == (E_w2, num_blocks_inter_padded, 1, hidden)
+    if use_u8_3d:
+        w2_s = w2_s.permute(0, 2, 1).contiguous()
+        assert w2_s.shape == (E_w2, num_blocks_inter_padded, hidden)
+        assert w2_s.dtype == torch.uint8
+    else:
+        w2_s = _e8m0_to_fp32(w2_s)  # fp32
+        w2_s = (
+            w2_s.permute(0, 2, 1).unsqueeze(2).contiguous()
+        )  # (E, num_blocks_padded, 1, hidden)
+        assert w2_s.shape == (E_w2, num_blocks_inter_padded, 1, hidden)
 
     # --- Bias ---
     w2_b: torch.Tensor | None = None
@@ -478,6 +500,7 @@ def prepare_tpu_mxfp4_moe_weights(layer: torch.nn.Module, *, with_bias: bool) ->
                 w2_bias_in,
                 w13_interleaved=False,
                 is_gated=is_gated,
+                compact_u8_scales=tpu_envs.SGLANG_TPU_MXFP4_COMPACT_U8_SCALES.get(),
             )
         )
         w13_scale = Parameter(w13_scale, requires_grad=False)

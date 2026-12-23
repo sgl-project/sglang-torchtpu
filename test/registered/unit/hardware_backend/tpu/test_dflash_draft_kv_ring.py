@@ -18,7 +18,6 @@ from sglang_tpu.compilation.spec_decode_compile_policy import (
     BaseSpecDecodeCompilePolicyMixin,
 )
 from sglang_tpu.dflash_draft_kv_write import _extend_spans
-from sglang_tpu.experimental.speculative import block_spec_worker
 from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.experimental.speculative.dflash.dflash_draft_worker import (
     TpuDflashDraftWorker,
@@ -308,32 +307,47 @@ class TestDraftKvRingWorker(CustomTestCase):
         the floor; requests without a prefix hit keep theirs."""
         self.generation[[1, 3]] = 1
         self._extend([1, 3], [0, 3000], [40, 20])
-        verify_input = SimpleNamespace(
-            seq_lens_cpu=torch.tensor([40, 3020]),
-            req_pool_indices_cpu=torch.tensor([1, 3]),
-            verify_cache_candidates_cpu=torch.zeros((2, 2 * _WIDTH)),
-            committed_lens=torch.tensor([40, 3020]),
+        from sglang_tpu.experimental.speculative.spec_types import TpuSpecVerifyInput
+
+        verify_input = TpuSpecVerifyInput(
+            verify_plan=None,
+            verify_cache_candidates_cpu=torch.zeros((2, 2 * _WIDTH), dtype=torch.int64),
+            req_pool_indices=torch.tensor([1, 3, 0, 0], dtype=torch.int64),
+            req_pool_indices_cpu=torch.tensor([1, 3, 0, 0], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([40, 3020], dtype=torch.int64),
+            host_len_slack=_WIDTH,
+            future_indices=None,
         )
-        seq_lens = torch.tensor([41, 3021, 0, 0])
+        seq_lens = torch.tensor([41, 3021, 0, 0], dtype=torch.int64)
         self.assertEqual(
             self.worker._draft_seq_lens(seq_lens, verify_input).tolist(),
             [41, 21, 0, 0],
         )
-        with patch.object(
-            block_spec_worker, "select_verify_rows", lambda cand, *args: cand
-        ):
-            cand = self.worker._draft_kv_rows(
-                SimpleNamespace(cache_locs=torch.zeros((4, 2 * _WIDTH))),
-                verify_input,
-                seq_lens,
-            )
+        rows = self.worker._draft_kv_rows(
+            SimpleNamespace(cache_locs=torch.zeros((4, _WIDTH), dtype=torch.int64)),
+            verify_input,
+            seq_lens,
+        )
         table = self.ring.req_to_token(num_req_rows=6, width=4096).to(torch.int64)
-        self.assertEqual(cand[0].tolist(), table[1, 40 : 40 + 2 * _WIDTH].tolist())
-        self.assertEqual(cand[1].tolist(), table[3, 20 : 20 + 2 * _WIDTH].tolist())
-        self.assertEqual(cand[2:].abs().sum().item(), 0)
+        self.assertEqual(tuple(rows.cache_locs.shape), (4, _WIDTH))
+        self.assertEqual(
+            rows.cache_locs[0].tolist(), table[1, 41 : 41 + _WIDTH].tolist()
+        )
+        self.assertEqual(
+            rows.cache_locs[1].tolist(), table[3, 21 : 21 + _WIDTH].tolist()
+        )
+        self.assertEqual(rows.cache_locs[2:].abs().sum().item(), 0)
         # No prefix hit in the batch: the lengths pass through untouched.
-        verify_input.req_pool_indices_cpu = torch.tensor([1, 1])
-        self.assertIs(self.worker._draft_seq_lens(seq_lens, verify_input), seq_lens)
+        no_hit = TpuSpecVerifyInput(
+            verify_plan=None,
+            verify_cache_candidates_cpu=verify_input.verify_cache_candidates_cpu,
+            req_pool_indices=torch.tensor([1, 1, 0, 0], dtype=torch.int64),
+            req_pool_indices_cpu=torch.tensor([1, 1, 0, 0], dtype=torch.int64),
+            seq_lens_cpu=verify_input.seq_lens_cpu,
+            host_len_slack=_WIDTH,
+            future_indices=None,
+        )
+        self.assertIs(self.worker._draft_seq_lens(seq_lens, no_hit), seq_lens)
 
     def test_warmup_leaves_ring_table_intact(self):
         """The draft warmups seed req_to_token row 1 like an allocated row; once

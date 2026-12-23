@@ -154,10 +154,17 @@ def _kernel(
 
 # MoE configurations validated against the gmm_v2 path and in serving, as
 # (expert input width K, full expert intermediate, global experts, top-k,
-# activation). Kimi-K3: latent 3584, intermediate 3072, top-16 of 896, SiTU.
-# The kernel's own constraints (eligible below) are generic; this keeps other
-# packed-MXFP4 MoEs on the gmm_v2 path until they are measured.
-VALIDATED_MOE = frozenset({(3584, 3072, 896, 16, "situ")})
+# activation).
+# - Kimi-K3: latent 3584, intermediate 3072, top-16 of 896, SiTU (gated).
+# - Ergo: hidden 8192, intermediate 4096, top-8 of 256, ReLU^2 (non-gated).
+# The kernel's own constraints (eligible / eligible_nongated below) are generic;
+# this keeps other packed-MXFP4 MoEs on the gmm_v2 path until measured.
+VALIDATED_MOE = frozenset(
+    {
+        (3584, 3072, 896, 16, "situ"),
+        (8192, 4096, 256, 8, "relu2"),
+    }
+)
 
 
 def validated(k_dim, n, global_num_experts, topk, activation_name) -> bool:
@@ -331,6 +338,12 @@ def _few_kernel(
         return carry
 
     lax.fori_loop(0, num_experts, clear, 0)
+
+    def clear_uniq(u, carry):
+        uniq_ref[u] = 0
+        return carry
+
+    lax.fori_loop(0, uniq_ref.shape[0], clear_uniq, 0)
     num_uniq_ref[0] = 0
 
     def compact(s, carry):
@@ -464,4 +477,435 @@ def few_token_moe(
         ),
         name=f"few_token_moe_t{rows}_e{num_experts}_n{n}",
     )(local_ids[:tokens].reshape(slots), x, ids, wts, w1, w1_scale, w2, w2_scale)
+    return out[:tokens, :hidden_size]
+
+
+# ---------------------------------------------------------------------------
+# Non-gated packed-MXFP4 few-token kernel (e.g. Ergo: relu2 + per-expert
+# output RMSNorm + 3-D raw uint8 e8m0 scales, covering m=1..FEW_TOKENS_MAX).
+# ---------------------------------------------------------------------------
+
+_NONGATED_TILE_N = (1024, 512, 256, 128)
+_MAX_DEQUANT_SLICE_BYTES = 8 * 1024 * 1024
+
+
+def _k_and_h_splits(k_dim: int, tn: int, h_out: int) -> tuple[int, int]:
+    """Split counts along K (for w1) and H (for w2) so each bf16 dequant tile
+    stays <= _MAX_DEQUANT_SLICE_BYTES (8 MiB) and aligns to 32-row scale blocks
+    and 128-lane columns."""
+    k_splits = 1
+    while 2 * (k_dim // k_splits) * tn > _MAX_DEQUANT_SLICE_BYTES:
+        k_splits *= 2
+    h_splits = 1
+    while 2 * tn * (h_out // h_splits) > _MAX_DEQUANT_SLICE_BYTES:
+        h_splits *= 2
+    return k_splits, h_splits
+
+
+def _vmem_bytes_nongated(
+    k_dim: int, tn: int, h_out: int, scale_bytes: int, rows: int = 16
+) -> int:
+    """Working-set estimate for non-gated few-token MoE at tile width ``tn``."""
+    k_splits, h_splits = _k_and_h_splits(k_dim, tn, h_out)
+    w1 = (k_dim // 2) * tn + (k_dim // 32) * tn * scale_bytes
+    w2 = (tn // 2) * h_out + (tn // 32) * h_out * scale_bytes
+    # 2-D norm_w fetched in 8-row aligned f32 blocks (double-buffered).
+    norm_w = 8 * h_out * 4
+    dequant_peak = max(
+        2 * (k_dim // k_splits) * tn,
+        2 * tn * (h_out // h_splits),
+    )
+    # 2x double-buffered weights/scales/norm + 1 peak dequant tile + x/acc/exp_acc/out.
+    return 2 * (w1 + w2 + norm_w) + dequant_peak + 3 * rows * h_out * 4
+
+
+def _tile_n_nongated(
+    k_dim: int,
+    n: int,
+    h_out: int,
+    scale_dtype,
+    scale_3d: bool,
+    rows: int = 16,
+) -> int | None:
+    """Largest non-gated tile width dividing ``n``, aligned for 3-D uint8 scale
+    DMAs (32 sublanes along the block-K axis), and fitting the VMEM budget."""
+    scale_bytes = jnp.dtype(scale_dtype).itemsize
+    u8_3d = scale_3d and jnp.dtype(scale_dtype) == jnp.uint8
+    for tn in _NONGATED_TILE_N:
+        if n % tn != 0:
+            continue
+        if u8_3d and (tn // 32) % 32 != 0:
+            continue
+        k_splits, h_splits = _k_and_h_splits(k_dim, tn, h_out)
+        k_sub = k_dim // k_splits
+        h_sub = h_out // h_splits
+        if (
+            k_dim % k_splits != 0
+            or h_out % h_splits != 0
+            or k_sub % 256 != 0
+            or h_sub % 128 != 0
+        ):
+            continue
+        if u8_3d and (k_sub // 32) % 32 != 0:
+            continue
+        if (
+            _vmem_bytes_nongated(k_dim, tn, h_out, scale_bytes, rows) + _VMEM_HEADROOM
+            <= _VMEM_LIMIT
+        ):
+            return tn
+    return None
+
+
+def eligible_nongated(
+    hidden_states,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    w1_bias,
+    w2_bias,
+    w1_channel_scale,
+    w2_channel_scale,
+    post_expert_rms_norm_weight,
+) -> bool:
+    """Packed MXFP4 non-gated MoE (w1: [E, K/2, N], w2: [E, N/2, H]), 3-D or
+    4-D block-32 scales (uint8 e8m0, bf16, or fp32), optional per-expert
+    output RMSNorm, no biases or channel scales."""
+    if w1.dtype != jnp.uint8 or w2.dtype != jnp.uint8:
+        return False
+    if w1_scale is None or w2_scale is None:
+        return False
+    if w1_scale.ndim not in (3, 4) or w2_scale.ndim != w1_scale.ndim:
+        return False
+    if w1_scale.dtype != w2_scale.dtype:
+        return False
+    if w1_scale.dtype not in (jnp.uint8, jnp.bfloat16, jnp.float32):
+        return False
+    if any(
+        t is not None for t in (w1_bias, w2_bias, w1_channel_scale, w2_channel_scale)
+    ):
+        return False
+    k_dim = w1.shape[1] * 2
+    n = w1.shape[2]
+    h_out = w2.shape[2]
+    if post_expert_rms_norm_weight is not None and (
+        post_expert_rms_norm_weight.shape != (w1.shape[0], h_out)
+    ):
+        return False
+    rows = max(16, -(-hidden_states.shape[0] // 16) * 16)
+    return (
+        hidden_states.dtype == jnp.bfloat16
+        and hidden_states.shape[1] == k_dim
+        and w2.shape[1] * 2 == n
+        and w1_scale.shape[1] * 32 == k_dim
+        and w2_scale.shape[1] * 32 == n
+        and w1_scale.shape[-1] == n
+        and w2_scale.shape[-1] == h_out
+        and n % 128 == 0
+        and k_dim % 256 == 0
+        and h_out % 128 == 0
+        and _tile_n_nongated(
+            k_dim,
+            n,
+            h_out,
+            w1_scale.dtype,
+            w1_scale.ndim == 3,
+            rows=rows,
+        )
+        is not None
+    )
+
+
+def _dequant_slice(w_u32, s_raw, rows: int):
+    """[rows / 8, cols] u32 packed FP4 and [rows / 32, (1,) cols] scales -> [rows, cols] bf16."""
+    w = pltpu.bitcast(w_u32, jnp.float4_e2m1fn)
+    cols = w.shape[-1]
+    if s_raw.dtype == jnp.uint8:
+        s = lax.bitcast_convert_type(
+            s_raw.astype(jnp.uint32) << jnp.uint32(23), jnp.float32
+        ).astype(jnp.bfloat16)
+    else:
+        s = s_raw.astype(jnp.bfloat16)
+    if s.ndim == 2:
+        s = s[:, None, :]
+    return (w.astype(jnp.bfloat16).reshape(rows // 32, 32, cols) * s).reshape(
+        rows, cols
+    )
+
+
+def _few_kernel_nongated(
+    ids_flat_ref,
+    x_ref,
+    ids_ref,
+    w_ref,
+    w1_hbm,
+    s1_hbm,
+    w2_hbm,
+    s2_hbm,
+    norm_w_hbm,
+    o_ref,
+    acc_ref,
+    exp_acc_ref,
+    seen_ref,
+    uniq_ref,
+    num_uniq_ref,
+    *,
+    slots: int,
+    num_experts: int,
+    k_dim: int,
+    h_out: int,
+    num_tiles: int,
+    tn: int,
+    k_splits: int,
+    h_splits: int,
+    scale_3d: bool,
+    has_norm: bool,
+    rms_eps: float,
+):
+    def clear(e, carry):
+        seen_ref[e] = 0
+        return carry
+
+    lax.fori_loop(0, num_experts, clear, 0)
+
+    def clear_uniq(u, carry):
+        uniq_ref[u] = 0
+        return carry
+
+    lax.fori_loop(0, uniq_ref.shape[0], clear_uniq, 0)
+    num_uniq_ref[0] = 0
+
+    def compact(s, carry):
+        e = ids_flat_ref[s]
+
+        @pl.when((e >= 0) & (e < num_experts))
+        def _():
+            @pl.when(seen_ref[e] == 0)
+            def _():
+                seen_ref[e] = 1
+                c = num_uniq_ref[0]
+                uniq_ref[c] = e
+                num_uniq_ref[0] = c + 1
+
+        return carry
+
+    lax.fori_loop(0, slots, compact, 0)
+    acc_ref[...] = jnp.zeros_like(acc_ref)
+    x = x_ref[...]
+    ids = ids_ref[...]
+    wts = w_ref[...]
+
+    k_sub = k_dim // k_splits
+    k_sub_u32 = k_sub // 8
+    k_sub_blk = k_sub // 32
+    h_sub = h_out // h_splits
+
+    def body(w1_tile, s1_tile, w2_tile, s2_tile, norm_w_tile):
+        w1_u32 = w1_tile.bitcast(jnp.uint32)
+        up = None
+        for ks in range(k_splits):
+            w_sub = w1_u32[0, ks * k_sub_u32 : (ks + 1) * k_sub_u32, :]
+            s_sub = (
+                s1_tile[0, ks * k_sub_blk : (ks + 1) * k_sub_blk, :]
+                if scale_3d
+                else s1_tile[0, ks * k_sub_blk : (ks + 1) * k_sub_blk, :, :]
+            )
+            part = jnp.dot(
+                x[:, ks * k_sub : (ks + 1) * k_sub],
+                _dequant_slice(w_sub, s_sub, k_sub),
+                preferred_element_type=jnp.float32,
+            )
+            up = part if up is None else up + part
+
+        h = jnp.square(jax.nn.relu(up)).astype(jnp.bfloat16)
+
+        w2_u32 = w2_tile.bitcast(jnp.uint32)
+        y_parts = []
+        for hs in range(h_splits):
+            w_sub = w2_u32[0, :, hs * h_sub : (hs + 1) * h_sub]
+            s_sub = (
+                s2_tile[0, :, hs * h_sub : (hs + 1) * h_sub]
+                if scale_3d
+                else s2_tile[0, :, :, hs * h_sub : (hs + 1) * h_sub]
+            )
+            y_parts.append(
+                jnp.dot(
+                    h,
+                    _dequant_slice(w_sub, s_sub, tn),
+                    preferred_element_type=jnp.float32,
+                )
+            )
+        y = y_parts[0] if h_splits == 1 else jnp.concatenate(y_parts, axis=-1)
+
+        j = pl.program_id(1)
+
+        @pl.when(j == 0)
+        def _():
+            exp_acc_ref[...] = y
+
+        @pl.when(j != 0)
+        def _():
+            exp_acc_ref[...] += y
+
+        @pl.when(j == num_tiles - 1)
+        def _():
+            e = uniq_ref[pl.program_id(0)]
+            wt = jnp.sum(jnp.where(ids == e, wts, 0.0), axis=1, keepdims=True)
+            y_e = exp_acc_ref[...]
+            if has_norm:
+                inv_rms = lax.rsqrt(
+                    jnp.mean(jnp.square(y_e), axis=-1, keepdims=True) + rms_eps
+                )
+                row_mask = lax.broadcasted_iota(jnp.int32, (8, 1), 0) == (e % 8)
+                norm_row = jnp.sum(
+                    jnp.where(row_mask, norm_w_tile[...], 0.0),
+                    axis=0,
+                    keepdims=True,
+                )
+                y_e = (y_e * inv_rms * norm_row).astype(o_ref.dtype).astype(jnp.float32)
+            else:
+                y_e = y_e.astype(o_ref.dtype).astype(jnp.float32)
+            acc_ref[...] += wt * y_e
+
+    hit = lambda i: uniq_ref[i]
+    s1_spec = (
+        pl.BlockSpec((1, k_dim // 32, tn), lambda i, j: (hit(i), 0, j))
+        if scale_3d
+        else pl.BlockSpec((1, k_dim // 32, 1, tn), lambda i, j: (hit(i), 0, 0, j))
+    )
+    s2_spec = (
+        pl.BlockSpec((1, tn // 32, h_out), lambda i, j: (hit(i), j, 0))
+        if scale_3d
+        else pl.BlockSpec((1, tn // 32, 1, h_out), lambda i, j: (hit(i), j, 0, 0))
+    )
+    norm_spec = pl.BlockSpec(
+        (8, h_out),
+        (lambda i, j: (hit(i) // 8, 0)) if has_norm else (lambda i, j: (0, 0)),
+    )
+
+    @pl.when(num_uniq_ref[0] > 0)
+    def _():
+        pltpu.emit_pipeline(
+            body,
+            grid=(num_uniq_ref[0], num_tiles),
+            in_specs=[
+                pl.BlockSpec((1, k_dim // 2, tn), lambda i, j: (hit(i), 0, j)),
+                s1_spec,
+                pl.BlockSpec((1, tn // 2, h_out), lambda i, j: (hit(i), j, 0)),
+                s2_spec,
+                norm_spec,
+            ],
+            out_specs=[],
+        )(w1_hbm, s1_hbm, w2_hbm, s2_hbm, norm_w_hbm)
+
+    o_ref[...] = acc_ref[...].astype(o_ref.dtype)
+
+
+def few_token_moe_nongated(
+    hidden_states,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    topk_ids,
+    topk_weights,
+    *,
+    offset: int | jax.Array,
+    hidden_size: int,
+    post_expert_rms_norm_weight=None,
+    post_expert_rms_norm_eps: float = 1e-12,
+):
+    """Non-gated packed-MXFP4 MoE for 1..FEW_TOKENS_MAX tokens (relu2 + optional
+    per-expert output RMSNorm + 3-D/4-D scales). Streams each distinct local hit
+    expert once across all rows with cross-expert prefetch."""
+    tokens = hidden_states.shape[0]
+    num_experts = w1.shape[0]
+    k_dim = w1.shape[1] * 2
+    n = w1.shape[2]
+    h_out = w2.shape[2]
+    k = topk_ids.shape[1]
+    scale_3d = w1_scale.ndim == 3
+    rows = max(16, -(-tokens // 16) * 16)
+    tn = _tile_n_nongated(k_dim, n, h_out, w1_scale.dtype, scale_3d, rows=rows)
+    assert tn is not None, (
+        f"No valid VMEM tile_n for non-gated few_token_moe "
+        f"(k={k_dim}, n={n}, h={h_out}, scale={w1_scale.dtype}, 3d={scale_3d})"
+    )
+    k_splits, h_splits = _k_and_h_splits(k_dim, tn, h_out)
+    vmem_need = _vmem_bytes_nongated(
+        k_dim, tn, h_out, jnp.dtype(w1_scale.dtype).itemsize, rows=rows
+    )
+    assert vmem_need + _VMEM_HEADROOM <= _VMEM_LIMIT, (
+        f"non-gated few_token_moe VMEM estimate {vmem_need} + {_VMEM_HEADROOM} "
+        f"exceeds limit {_VMEM_LIMIT}"
+    )
+
+    x = jnp.pad(hidden_states, ((0, rows - tokens), (0, 0)))
+    local_ids = topk_ids.astype(jnp.int32) - jnp.asarray(
+        offset, dtype=jnp.int32
+    ).reshape(())
+    ids = jnp.pad(local_ids, ((0, rows - tokens), (0, 0)), constant_values=-1)
+    wts = jnp.pad(topk_weights.astype(jnp.float32), ((0, rows - tokens), (0, 0)))
+    has_norm = post_expert_rms_norm_weight is not None
+    if has_norm:
+        # Keep norm weights 2-D [E, H] (padded to 8-row HBM sublane blocks only
+        # when E % 8 != 0) to avoid XLA's 8x-padded [E, 1, H] relayout copy.
+        norm_w = post_expert_rms_norm_weight.astype(jnp.float32)
+        rem = num_experts % 8
+        if rem:
+            norm_w = jnp.pad(norm_w, ((0, 8 - rem), (0, 0)))
+    else:
+        norm_w = jnp.ones((8, h_out), dtype=jnp.float32)
+    slots = tokens * k
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    out = pl.pallas_call(
+        functools.partial(
+            _few_kernel_nongated,
+            slots=slots,
+            num_experts=num_experts,
+            k_dim=k_dim,
+            h_out=h_out,
+            num_tiles=n // tn,
+            tn=tn,
+            k_splits=k_splits,
+            h_splits=h_splits,
+            scale_3d=scale_3d,
+            has_norm=has_norm,
+            rms_eps=float(post_expert_rms_norm_eps),
+        ),
+        out_shape=jax.ShapeDtypeStruct((rows, h_out), hidden_states.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(),
+            in_specs=[vmem, vmem, vmem] + [hbm] * 5,
+            out_specs=vmem,
+            scratch_shapes=[
+                pltpu.VMEM((rows, h_out), jnp.float32),
+                pltpu.VMEM((rows, h_out), jnp.float32),
+                pltpu.SMEM((num_experts,), jnp.int32),
+                pltpu.SMEM((min(slots, num_experts),), jnp.int32),
+                pltpu.SMEM((1,), jnp.int32),
+            ],
+        ),
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=scoped_limit(
+                _VMEM_LIMIT,
+                vmem_need + _VMEM_HEADROOM,
+                ratio=1.0,
+                margin=2 * 1024 * 1024,
+            )
+        ),
+        name=f"few_token_moe_nongated_t{rows}_e{num_experts}_n{n}",
+    )(
+        local_ids[:tokens].reshape(slots),
+        x,
+        ids,
+        wts,
+        w1,
+        w1_scale,
+        w2,
+        w2_scale,
+        norm_w,
+    )
     return out[:tokens, :hidden_size]

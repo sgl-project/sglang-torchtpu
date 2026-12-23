@@ -760,6 +760,10 @@ class TpuEnvs:
     # padding lane instead of on the vector ALU. Only applies when head_dim is
     # not a multiple of 128 (e.g. 64).
     SGLANG_TPU_ENABLE_RPA_PAD_LANE_ROWSUM = EnvBool(False)
+    # Pin the RPA prefill/MIXED q-block instead of deriving it from the VMEM
+    # budget (clamped to >= 2 since bq_sz == 1 is decode; bq_c_sz re-aligned
+    # via gcd). Unset (None) means the wrapper's own search decides.
+    SGLANG_TPU_FORCE_RPA_PREFILL_BQ = EnvInt(None)
     # Hack to workaround libtpu bug in 0.0.46 and 0.0.47 causing performance
     # regression in fused MoE with reduce scatter.
     # TODO: Remove once the issue gets resolved in libtpu version > 0.0.47
@@ -870,6 +874,10 @@ class TpuEnvs:
     # fp8 q; not bit-exact with the default tile. Mixed/prefill, SEQ_ALONG_LANE,
     # head_dim <= 64, no sink / LSE / soft cap / q scale / DCP attention scopes.
     SGLANG_TPU_RPA_TRANSPOSED = EnvBool(False)
+    # Route fixed-width multi-token verify/draft-extend (decode_query_size > 1)
+    # onto batched RPA's DECODE schedule instead of MIXED. Opt-in so existing
+    # batched-RPA recipes (e.g. Muse Spark) keep their current schedule.
+    SGLANG_TPU_RPA_BATCHED_MULTI_QUERY_DECODE = EnvBool(False)
     # Kernel-sweep knobs (anvil --env), read here so the compile cache keys them; unset = the
     # tuned default (dev_int). Muse megakernel tile / plan knobs (ops.py).
     SGLANG_TPU_MUSE_MK_DEV_ROW_TILE = EnvInt(None)
@@ -936,6 +944,13 @@ class TpuEnvs:
     # Use the fixed-m softmax on heads whose logit bound allows it,
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
+
+    # Keep MXFP4 expert block scales as raw 3-D uint8 e8m0 [E, num_blocks, N]
+    # instead of expanding to 4-D fp32 (4x smaller scale HBM, decoded in-kernel).
+    SGLANG_TPU_MXFP4_COMPACT_U8_SCALES = EnvBool(False)
+    # Opt-in Ergo prefill MoE (T > 512, T % tp == 0): replace two [T, H] all-reduces
+    # with RS(shared) + RS(routed) + sharded norm/add + single AG.
+    SGLANG_TPU_ERGO_PREFILL_MOE_RS_AG = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:

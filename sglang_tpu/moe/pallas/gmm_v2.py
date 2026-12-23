@@ -571,6 +571,8 @@ class GmmConfigs:
     acc_dtype: jnp.dtype
     zero_init: bool
     fuse_act: str | None = None
+    # Elementwise post-accumulation activation (preserves N width; unlike fuse_act).
+    epilogue_act: str | None = None
     # out u32 row tiles [N / 256, 128] of bf16 pairs (a2a.pack_y)
     out_row_tiles: bool = False
     # out_row_tiles via the bf16 tile staged in acc_ref, packed per 16-row strip in a loop (whole
@@ -814,6 +816,7 @@ def inner_kernel(
     partial_out_ref: jax.Array,  # [size_lhs_sublane, tile_n]
     acc_ref: jax.Array,  # [tile_m, tile_n]
     metadata_ref: MetadataRef,
+    scale_f32_ref: jax.Array | None = None,
     *,
     cfgs: GmmConfigs,
 ):
@@ -863,12 +866,28 @@ def inner_kernel(
             group_k = cfgs.rhs_cfgs.quant_block_size
 
             def load_group_scales(ref):
-                # Mosaic strided loads need 32-bit elements; bf16 scales fall back.
+                # Mosaic strided loads need 32-bit elements. For narrow scales
+                # (bf16 or raw MXFP4 uint8 e8m0), stage once into an f32 VMEM
+                # scratch and use the same zero-stride strided load so the
+                # group_k broadcast stays free (no VPU broadcast_to or cond).
                 if ref.dtype == jnp.float32:
                     return ref[:, pl.ds(0, group_k, 0), :]
-                return jnp.broadcast_to(
-                    ref[...], (ref.shape[0], group_k, ref.shape[-1])
-                )
+                if scale_f32_ref is not None:
+                    if ref.dtype == jnp.uint8:
+                        s_f32 = lax.bitcast_convert_type(
+                            ref[...].astype(jnp.uint32) << jnp.uint32(23),
+                            jnp.float32,
+                        )
+                    else:
+                        s_f32 = ref[...].astype(jnp.float32)
+                    if s_f32.ndim == 2:
+                        s_f32 = s_f32[:, None, :]
+                    scale_f32_ref[...] = s_f32
+                    return scale_f32_ref[:, pl.ds(0, group_k, 0), :]
+                s = ref[...]
+                if s.ndim == 2:
+                    s = s[:, None, :]
+                return jnp.broadcast_to(s, (s.shape[0], group_k, s.shape[-1]))
 
             if isinstance(tiled_rhs_ref, FusedWeightsRef):
                 scales = jnp.concatenate(
@@ -1113,6 +1132,14 @@ def inner_kernel(
             m_end_local = m_end - m_offset
 
             acc = apply_act_fn(acc, cfgs.tiles.tile_n, cfgs.fuse_act)
+            if cfgs.epilogue_act is not None:
+                if cfgs.epilogue_act == "relu2":
+                    a = acc.astype(tiled_out_ref.dtype)
+                    acc = jnp.square(jnp.maximum(a, 0))
+                else:
+                    raise NotImplementedError(
+                        f"Unsupported epilogue_act: {cfgs.epilogue_act!r}"
+                    )
             iota = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
             mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
             out_shape = (n_sub,) + tuple(tiled_out_ref.shape[1:])
@@ -1384,6 +1411,7 @@ def kernel_main(
     partial_out_ref: jax.Array,  # [size_lhs_sublane, tile_n]
     acc_ref: jax.Array,  # [tile_m, tile_n]
     metadata_ref: MetadataRef,
+    scale_f32_ref: jax.Array | None,
     zero_ref: jax.Array | None,  # [tile_zero_m, num_lanes]
     semaphore_ref: jax.Array | None,  # [1]
     *,
@@ -1499,7 +1527,7 @@ def kernel_main(
     else:
         lhs_in = lhs_ref.reshape(-1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1])
     out_in = out_ref.reshape(-1, cfgs.dims.size_lhs_sublane, *out_ref.shape[1:])
-    scratches = [partial_out_ref, acc_ref, metadata_ref]
+    scratches = [partial_out_ref, acc_ref, metadata_ref, scale_f32_ref]
     if cfgs.fuse_act is not None and not act_chunk(cfgs.fuse_act):
         # Up half = sub-view of rhs_ref at column size_n.
         rhs_up_ref = WeightsRef(
@@ -1620,7 +1648,19 @@ def calculate_tiling(
     tile_n_limit = pltpu.get_tpu_info().mxu_column_size * base_tile_n_multiple
     tile_n_limit = min(tile_n_limit, dims.size_n)
 
+    scale_3d_u8_k_align = None
+    if (
+        rhs_cfgs.scale_3d
+        and rhs_cfgs.dequantize_in_vmem
+        and rhs_cfgs.scale_dtype is not None
+        and rhs_cfgs.scale_dtype != jnp.float32
+    ):
+        sublane_align = pltpu.get_tpu_info().get_sublane_tiling(rhs_cfgs.scale_dtype)
+        scale_3d_u8_k_align = rhs_cfgs.quant_block_size * sublane_align
+
     def _is_tile_k_quant_block_compatible(tk: int) -> bool:
+        if scale_3d_u8_k_align is not None and tk % scale_3d_u8_k_align != 0:
+            return False
         if tk % rhs_cfgs.quant_block_size != 0 and rhs_cfgs.quant_block_size % tk != 0:
             return False
         return True
@@ -1882,6 +1922,7 @@ def get_scope_name(cfgs: GmmConfigs) -> str:
         + ("-pq" if cfgs.lhs_cfgs.lhs_is_quantized else "")
         + ("-lt" if cfgs.lhs_cfgs.row_tiles else "")
         + ("-ot" if cfgs.out_row_tiles else "")
+        + (f"-ep_{cfgs.epilogue_act}" if cfgs.epilogue_act else "")
     )
 
 
@@ -1900,6 +1941,7 @@ def make_gmm_configs(
     maybe_quantize_lhs: bool,
     zero_initialize: bool,
     fuse_act: str | None = None,
+    epilogue_act: str | None = None,
     packed_fp4: bool = False,
     rhs_quant_dtype: jnp.dtype | None = None,
     dequantize_rhs: bool = False,
@@ -2159,6 +2201,20 @@ def make_gmm_configs(
             "VMEM dequantization requires tile_k to be a multiple of the INT4 group size"
         )
 
+    if (
+        rhs_cfgs.scale_3d
+        and rhs_cfgs.dequantize_in_vmem
+        and rhs_cfgs.scale_dtype != jnp.float32
+    ):
+        nqb = pl.cdiv(tiles.tile_k, block_size)
+        sublane_align = pltpu.get_tpu_info().get_sublane_tiling(rhs_cfgs.scale_dtype)
+        if nqb % sublane_align != 0:
+            raise ValueError(
+                f"3-D {rhs_cfgs.scale_dtype} scales with dequantize_in_vmem require "
+                f"num_quant_blocks_per_tile_k ({nqb}) to be a multiple of "
+                f"{sublane_align} (tile_k={tiles.tile_k}, block_size={block_size})"
+            )
+
     if requantize_rhs and tiles.tile_k % min(lhs_quant_block_size, dims.size_k):
         raise ValueError(
             "INT4-to-FP8 tile_k must preserve activation quantization groups"
@@ -2180,10 +2236,20 @@ def make_gmm_configs(
             " per-column rhs scales"
         )
 
+    if epilogue_act is not None:
+        if epilogue_act != "relu2":
+            raise NotImplementedError(f"Unsupported epilogue_act: {epilogue_act!r}")
+        if fuse_act is not None:
+            raise ValueError(
+                f"fuse_act={fuse_act!r} and epilogue_act={epilogue_act!r} "
+                "are mutually exclusive"
+            )
+
     if out_row_tiles and (
         out_dtype != jnp.bfloat16.dtype
         or zero_initialize
         or fuse_act is not None
+        or epilogue_act is not None
         or lhs_q_dtype is None
         or rhs_cfgs.has_bias
         or tiles.tile_k != dims.size_k
@@ -2192,9 +2258,9 @@ def make_gmm_configs(
         or dims.size_lhs_sublane != 16
     ):
         raise ValueError(
-            "out_row_tiles needs bf16 out, a quantized lhs, no zero init / fuse_act / bias,"
-            " tile_k == size_k, tile_n == size_n (a multiple of 256) and 16-row sublanes:"
-            f" {out_dtype} {tiles} {dims}"
+            "out_row_tiles needs bf16 out, a quantized lhs, no zero init / fuse_act /"
+            " epilogue_act / bias, tile_k == size_k, tile_n == size_n (a multiple of 256)"
+            f" and 16-row sublanes: {out_dtype} {tiles} {dims}"
         )
 
     if out_row_tiles_staged and (not out_row_tiles or acc_dtype != out_dtype):
@@ -2212,6 +2278,7 @@ def make_gmm_configs(
         acc_dtype=acc_dtype,
         zero_init=zero_initialize,
         fuse_act=fuse_act,
+        epilogue_act=epilogue_act,
         out_row_tiles=out_row_tiles,
         out_row_tiles_staged=out_row_tiles_staged,
     )
@@ -2251,6 +2318,7 @@ def get_metadata(cfgs: GmmConfigs):
         "maybe_quantize_lhs",
         "zero_initialize",
         "fuse_act",
+        "epilogue_act",
         "packed_fp4",
         "rhs_quant_dtype",
         "dequantize_rhs",
@@ -2276,6 +2344,7 @@ def gmm_v2(
     maybe_quantize_lhs: bool = True,
     zero_initialize: bool = True,
     fuse_act: str | None = None,
+    epilogue_act: str | None = None,
     packed_fp4: bool = False,
     rhs_quant_dtype: jnp.dtype | None = None,  # set when rhs is pre-packed
     dequantize_rhs: bool = False,
@@ -2338,7 +2407,9 @@ def gmm_v2(
             keeps activations unquantized and avoids short-K group products.
             Always on for packed FP4 with 32-wide (MXFP4) blocks.
         zero_initialize: Whether to initialize unvisited output elements to zero.
-        fuse_act: Activation function to fuse with GMM, None if no fusion.
+        fuse_act: Gated activation function to fuse with GMM (halves N), None if none.
+        epilogue_act: Elementwise activation function applied to the output epilogue
+            without changing N (e.g. "relu2"), None if none.
 
     Returns:
         Output of shape [size_m, size_n].
@@ -2376,6 +2447,7 @@ def gmm_v2(
         maybe_quantize_lhs=maybe_quantize_lhs,
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
+        epilogue_act=epilogue_act,
         packed_fp4=packed_fp4,
         rhs_quant_dtype=rhs_quant_dtype,
         dequantize_rhs=dequantize_rhs,
@@ -2393,11 +2465,21 @@ def gmm_v2(
     # Prepare block specs.
     rhs_scale_spec = rhs_bias_spec = None
     if rhs_scale is not None:
-        # Keep a narrow (fp8/bf16) per-block scale narrow through HBM/VMEM so its
-        # stream isn't inflated to fp32; the inner kernel upcasts to the
-        # accumulator dtype at multiply time (see ``block_acc *= ...astype``).
-        # fp32 scales are unchanged; any non-float scale normalizes to fp32.
-        if not jnp.issubdtype(rhs_scale.dtype, jnp.floating):
+        # Keep narrow (fp8/bf16) and MXFP4 uint8 e8m0 per-block scales narrow
+        # through HBM/VMEM so their stream isn't inflated to fp32; the inner
+        # kernel decodes/upcasts in VMEM. Any other non-float scale normalizes
+        # to fp32.
+        keep_u8_e8m0 = (
+            rhs_scale.dtype == jnp.uint8
+            and cfgs.rhs_cfgs.dequantize_in_vmem
+            and cfgs.rhs_cfgs.scale_3d
+        )
+        if rhs_scale.dtype == jnp.uint8 and not keep_u8_e8m0:
+            raise ValueError(
+                "uint8 e8m0 rhs_scale is only supported with 3-D scales and "
+                "dequantize_in_vmem=True; refusing to cast raw e8m0 bytes to float32."
+            )
+        if not jnp.issubdtype(rhs_scale.dtype, jnp.floating) and not keep_u8_e8m0:
             rhs_scale = rhs_scale.astype(jnp.float32)
         rhs_scale_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     if rhs_bias is not None:
@@ -2407,6 +2489,25 @@ def gmm_v2(
     # Initialize scratch shapes.
     max_num_gm = dims.size_group + pl.cdiv(dims.size_m, tiles.tile_m) - 1
     acc_cols = 2 * tiles.tile_n if cfgs.fuse_act is not None else tiles.tile_n
+    needs_scale_scratch = (
+        cfgs.rhs_cfgs.has_scale
+        and cfgs.rhs_cfgs.dequantize_in_vmem
+        and cfgs.rhs_cfgs.scale_3d
+        and cfgs.rhs_cfgs.scale_dtype != jnp.float32
+    )
+    if needs_scale_scratch:
+        assert cfgs.rhs_cfgs.scale_block_n == 1, (
+            f"scale_f32_scratch requires scale_block_n == 1, got "
+            f"{cfgs.rhs_cfgs.scale_block_n}"
+        )
+        chunked = act_chunk(cfgs.fuse_act) > 0
+        scale_tile_n = 2 * tiles.tile_n if chunked else tiles.tile_n
+        scale_f32_scratch = pltpu.VMEM(
+            (cfgs.num_quant_blocks_per_tile_k, 1, scale_tile_n), jnp.float32
+        )
+    else:
+        scale_f32_scratch = None
+
     scratch_shapes = [
         # partial_out_ref
         pltpu.VMEM((dims.size_lhs_sublane, tiles.tile_n), cfgs.out_dtype),
@@ -2417,6 +2518,8 @@ def gmm_v2(
             gm_id_to_group_id=pltpu.SMEM((max_num_gm,), jnp.int32),
             gm_id_to_m_offset=pltpu.SMEM((max_num_gm + 1,), jnp.int32),
         ),
+        # scale_f32_ref
+        scale_f32_scratch,
     ]
 
     num_lanes = pltpu.get_tpu_info().num_lanes

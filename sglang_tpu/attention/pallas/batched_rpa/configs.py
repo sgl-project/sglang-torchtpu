@@ -196,6 +196,10 @@ class ServingConfigs:
             )
 
     @property
+    def max_decode_bkv_p_new(self) -> int:
+        return 1 + pl.cdiv(self.decode_query_size - 1, self.page_size)
+
+    @property
     def pages_per_seq(self) -> int:
         return self.num_page_indices // self.num_seqs
 
@@ -358,8 +362,18 @@ class RpaConfigs:
 
     @property
     def bkv_p_new(self) -> int:
-        if self.mode == RpaCase.DECODE or self.block.bq_sz == 1:
+        if self.block.bq_sz == 1:
             return 1
+        if self.mode == RpaCase.DECODE:
+            # New tokens in decode can span at most max_decode_bkv_p_new pages.
+            # SEQ_ALONG_LANE also fetches source pages from new_kv_hbm, which
+            # can cross one extra page boundary relative to bkv_p.
+            cap = (
+                self.bkv_p + 1
+                if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE
+                else self.bkv_p
+            )
+            return min(self.serve.max_decode_bkv_p_new, cap)
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
             return self.bkv_p + 1
         return self.bkv_p

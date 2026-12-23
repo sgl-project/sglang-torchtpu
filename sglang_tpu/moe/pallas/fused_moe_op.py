@@ -43,8 +43,8 @@ Only ``"silu"`` (SwiGLU: ``silu(gate) * up``) is exercised today, which
 is what Qwen3-MoE uses. ``"gelu"`` is supported for parity with the
 mxfp4 path. ``"swiglu_oai"`` is supported for GPT-OSS,
 ``"situ:{beta}:{linear_beta|none}"`` (built by ``fused_moe_call``) for Kimi-K3,
-and non-gated ``"relu2"`` (unfused ``relu(x)**2`` with ``w1`` shaped
-``(g, hidden, intermediate)``) for Ergo.
+and non-gated ``"relu2"`` (fused via ``gmm_v2``'s ``epilogue_act="relu2"``
+with ``w1`` shaped ``(g, hidden, intermediate)``) for Ergo.
 """
 
 # NOTE: do *not* add ``from __future__ import annotations`` here —
@@ -334,6 +334,121 @@ def _vmem_safe_packed_tile_n(base_tile_info):
     return wrapped
 
 
+# Measured on TPU7x for Ergo EP8 MXFP4 (32 local experts, block-32 scales,
+# bf16 activations, non-gated relu2):
+# - At routed rows <= 128 (c=1 at q=9, rows=80; non-spec decode bs<=8, rows<=64),
+#   each hit expert averages ~1-4 rows, so tile_m=16 (leaving tk/tn untouched)
+#   saves ~3.1 ms/step vs 128 with bit-exact (0.00e+00) parity.
+# - At medium decode/verify batches (128 < rows <= 2304, i.e. c=4..32 at q=9),
+#   pinning GMM1 (tk=8192, tn=1024) and GMM2 (tk=4096, tn=2048) with
+#   row_level=16 eliminates GMM2's tk=2048 k-split (tolerance-class f32
+#   accumulation order) and keeps hot experts at tile_m=128 while running cold/
+#   tail experts in 16-row bodies. Measured anti-LICM TPU7x savings per layer
+#   (0-diff gmm_v2, gated ragged norm >= 2048): c=4 (m=36, 288 rows): -56.6 us
+#   (-3.57 ms/step); c=8 (m=72, 576 rows): -100.4 us (-6.33 ms/step); c=32
+#   (m=288, 2304 rows): -344.7 us (-21.7 ms/step, 1.29x faster).
+# - At prefill batches (rows > 2304, i.e. m=1024/2048/4096 -> 8192/16384/32768
+#   rows), pinning GMM1 (tm=256, tk=8192, tn=1024, rl=32) and GMM2 (tm=256,
+#   tk=4096, tn=2048, rl=32) eliminates GMM2's (tm=512, tk=2048, rl=0) default
+#   (4-16x wasted MXU rows + 2x K-split) and GMM1's tn=512 (8 N-tiles).
+#   Measured anti-LICM TPU7x savings per 63 layers (skewed / uniform):
+#   m=1024: -61.5 / -51.9 ms (1.71x); m=2048: -64.1 / -59.5 ms (1.55-1.83x);
+#   m=4096: -47.7 / -75.8 ms (1.21-1.81x).
+# Keyed on (real_k, n, num_local_experts, quant_block_size) ->
+#   (small_m_max, small_tm, med_m_max, med_row_level, prefill_tm, prefill_rl,
+#    target_tk, target_tn).
+_PACKED_FP4_ERGO_TILE_RULES: dict[
+    tuple[int, int, int, int], tuple[int, int, int, int, int, int, int, int]
+] = {
+    (8192, 4096, 32, 32): (128, 16, 2304, 16, 256, 32, 8192, 1024),  # Ergo EP8 GMM1
+    (4096, 8192, 32, 32): (128, 16, 2304, 16, 256, 32, 4096, 2048),  # Ergo EP8 GMM2
+}
+
+
+def _packed_fp4_tile_m_override(base_tile_info):
+    """Apply Ergo-shape-keyed tile overrides for packed-MXFP4 shapes.
+
+    Any shape not in ``_PACKED_FP4_ERGO_TILE_RULES`` (e.g. Kimi-K3, GPT-OSS,
+    gated or non-bf16/fp4 paths) passes through ``base_tile_info`` untouched.
+    """
+    import dataclasses
+
+    import jax.numpy as jnp
+
+    from sglang_tpu.moe.pallas.gmm_v2 import TileSizes
+
+    def wrapped(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act=None):
+        if isinstance(base_tile_info, TileSizes):
+            tiles = base_tile_info
+        else:
+            tiles = base_tile_info(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act)
+        if (
+            fuse_act is not None
+            or lhs_cfgs.dtype != jnp.bfloat16.dtype
+            or lhs_cfgs.quant_dtype is not None
+            or rhs_cfgs.quant_dtype != jnp.float4_e2m1fn.dtype
+            or not rhs_cfgs.has_scale
+        ):
+            return tiles
+        rule = _PACKED_FP4_ERGO_TILE_RULES.get(
+            (dims.size_k, dims.size_n, dims.size_group, rhs_cfgs.quant_block_size)
+        )
+        if rule is None:
+            return tiles
+        (
+            small_m_max,
+            small_tm,
+            med_m_max,
+            med_row_level,
+            prefill_tm,
+            prefill_rl,
+            target_tk,
+            target_tn,
+        ) = rule
+        if dims.size_m <= small_m_max and small_tm <= dims.size_m:
+            # Keep tk/tn untouched on the bit-exact small-m path.
+            return dataclasses.replace(tiles, tile_m=small_tm)
+        # Medium and prefill overrides pin 64 MiB TPU7x tiles (tk=8192/4096,
+        # tn=1024/2048); skip them on smaller-VMEM chips or constrained tests.
+        if vmem_limit_bytes < 48 * 1024 * 1024:
+            return tiles
+        if small_m_max < dims.size_m <= med_m_max:
+            target_tm = min(128, dims.size_m)
+            row_level = (
+                med_row_level
+                if (target_tm % med_row_level == 0 and med_row_level < target_tm)
+                else 0
+            )
+            return dataclasses.replace(
+                tiles,
+                tile_m=target_tm,
+                tile_k=target_tk,
+                tile_n=target_tn,
+                row_level=row_level,
+            )
+        if dims.size_m > med_m_max and prefill_tm > 0:
+            target_tm = min(prefill_tm, dims.size_m)
+            row_level = (
+                prefill_rl
+                if (
+                    prefill_rl > 0
+                    and target_tm % prefill_rl == 0
+                    and prefill_rl < target_tm
+                )
+                else 0
+            )
+            return dataclasses.replace(
+                tiles,
+                tile_m=target_tm,
+                tile_k=target_tk,
+                tile_n=target_tn,
+                row_level=row_level,
+            )
+        return tiles
+
+    return wrapped
+
+
 def _dividing_tile_k(base_tile_info):
     """Wrap a gmm_v2 ``tile_info`` so the resolved ``tile_k`` always divides
     ``size_k`` (mirrors the kernel's N-gate, which has no K equivalent) and
@@ -354,6 +469,9 @@ def _dividing_tile_k(base_tile_info):
     """
     import dataclasses
 
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+
     from sglang_tpu.moe.pallas.gmm_v2 import TileSizes
 
     def wrapped(dims, lhs_cfgs, rhs_cfgs, vmem_limit_bytes, fuse_act=None):
@@ -368,13 +486,26 @@ def _dividing_tile_k(base_tile_info):
             tiles = dataclasses.replace(
                 tiles, tile_k=max(tiles.tile_k, quant_block_size)
             )
-        if dims.size_k % tiles.tile_k != 0 or not _quant_block_compatible(
-            tiles.tile_k, quant_block_size
+        k_align = 128
+        if (
+            getattr(rhs_cfgs, "scale_3d", False)
+            and getattr(rhs_cfgs, "dequantize_in_vmem", False)
+            and getattr(rhs_cfgs, "scale_dtype", None) is not None
+            and rhs_cfgs.scale_dtype != jnp.float32
+        ):
+            sublane_align = pltpu.get_tpu_info().get_sublane_tiling(
+                rhs_cfgs.scale_dtype
+            )
+            k_align = max(k_align, rhs_cfgs.quant_block_size * sublane_align)
+        if (
+            dims.size_k % tiles.tile_k != 0
+            or tiles.tile_k % k_align != 0
+            or not _quant_block_compatible(tiles.tile_k, quant_block_size)
         ):
             tiles = dataclasses.replace(
                 tiles,
                 tile_k=_largest_compatible_tile_k(
-                    dims.size_k, tiles.tile_k, quant_block_size, 128
+                    dims.size_k, tiles.tile_k, quant_block_size, k_align
                 ),
             )
         return tiles
@@ -390,7 +521,8 @@ def _fuse_act_name(activation_name):
     only ``n`` columns to HBM). ``gmm_v2.apply_act_fn`` accepts
     ``silu`` / ``gelu`` / ``swigluoai`` / ``situ:{beta}:{linear_beta|none}``;
     SGLang spells the GPT-OSS one ``swiglu_oai``. Non-gated ``"relu2"`` has no
-    gate/up split and is handled unfused directly in ``_fused_moe_jax``.
+    gate/up split and is fused via ``gmm_v2``'s ``epilogue_act`` instead of
+    ``fuse_act``.
     """
     if activation_name.startswith(("situ:", "silu_and_mul_clamp:")):
         return activation_name
@@ -690,6 +822,225 @@ def _prequant_dispatch_ok(
     )
 
 
+def _ragged_post_expert_rms_norm_pallas(
+    gmm2_out: "jax.Array",
+    weight: "jax.Array",
+    eps: float,
+    local_group_sizes: "jax.Array",
+    *,
+    row_start: Any = None,
+) -> "jax.Array":
+    """Ragged Pallas per-expert RMSNorm over owned rows ``[r0, r0 + sum(gs))``.
+
+    Processes only the sublane-aligned row blocks overlapping this EP rank's
+    owned rows (saving ~7/8 HBM R/W traffic under EP8) and aliases ``gmm2_out``
+    in-place so unowned blocks are never touched (preserving zeros when
+    ``zero_init=True`` and avoiding NaN leakage from unowned garbage when
+    ``zero_init=False``).
+    """
+    import functools
+
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    n_rows, hidden = gmm2_out.shape
+    num_experts = weight.shape[0]
+    block_m = 64 if (n_rows % 64 == 0 and n_rows >= 256) else 16
+
+    w_f32 = weight.astype(jnp.float32)
+    rem = num_experts % 8
+    if rem:
+        w_f32 = jnp.pad(w_f32, ((0, 8 - rem), (0, 0)))
+
+    r0_arr = (
+        jnp.array([0], dtype=jnp.int32)
+        if row_start is None
+        else jnp.asarray(row_start, dtype=jnp.int32).reshape(1)
+    )
+    gs_i32 = local_group_sizes.astype(jnp.int32)
+    eps_f32 = float(eps)
+
+    def _kernel(
+        gs_ref,
+        r0_ref,
+        w_vmem,
+        x_hbm,
+        o_hbm,
+        starts_smem,
+        ends_smem,
+    ):
+        r0 = r0_ref[0]
+
+        def build_bounds(e, pos):
+            starts_smem[e] = pos
+            nxt = pos + gs_ref[e]
+            ends_smem[e] = nxt
+            return nxt
+
+        r1 = lax.fori_loop(0, num_experts, build_bounds, r0)
+        b_start = r0 // block_m
+        b_end = pl.cdiv(r1, block_m)
+        num_blks = jnp.where(r1 > r0, b_end - b_start, 0)
+
+        def body(x_tile, o_tile):
+            r_base = (b_start + pl.program_id(0)) * block_m
+            r_last = r_base + block_m - 1
+            rows_idx = r_base + lax.broadcasted_iota(jnp.int32, (block_m, 1), 0)
+            owned = (rows_idx >= r0) & (rows_idx < r1)
+
+            x_raw = x_tile[...]
+            # Zero unowned rows in boundary blocks before squaring so NaNs in
+            # unowned zero_init=False rows cannot poison inv_rms.
+            x_f32 = jnp.where(owned, x_raw.astype(jnp.float32), 0.0)
+            inv_rms = lax.rsqrt(
+                jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True) + eps_f32
+            )
+
+            def find_range(e, carry):
+                lo, hi = carry
+                s_e = starts_smem[e]
+                e_e = ends_smem[e]
+                overlaps = (e_e > s_e) & (e_e > r_base) & (s_e <= r_last)
+                lo = jnp.where(overlaps & (lo > e), e, lo)
+                hi = jnp.where(overlaps & (hi < e), e, hi)
+                return lo, hi
+
+            e_lo, e_hi = lax.fori_loop(0, num_experts, find_range, (num_experts, -1))
+
+            def fill_w(e, acc_w):
+                s_e = starts_smem[e]
+                e_e = ends_smem[e]
+
+                def apply_e(cur_w):
+                    e_blk = pl.multiple_of((e // 8) * 8, 8)
+                    w_blk = w_vmem[pl.ds(e_blk, 8), :]
+                    sel = lax.broadcasted_iota(jnp.int32, (8, 1), 0) == (e % 8)
+                    w_e = jnp.sum(jnp.where(sel, w_blk, 0.0), axis=0, keepdims=True)
+                    m_e = (rows_idx >= s_e) & (rows_idx < e_e)
+                    return jnp.where(m_e, w_e, cur_w)
+
+                return lax.cond(e_e > s_e, apply_e, lambda cur_w: cur_w, acc_w)
+
+            w_rows = lax.fori_loop(
+                e_lo,
+                e_hi + 1,
+                fill_w,
+                jnp.zeros((block_m, hidden), jnp.float32),
+            )
+            normed = (x_f32 * inv_rms * w_rows).astype(o_tile.dtype)
+            o_tile[...] = jnp.where(owned, normed, x_raw)
+
+        @pl.when(num_blks > 0)
+        def _():
+            blk_spec = pl.BlockSpec((block_m, hidden), lambda b: (b_start + b, 0))
+            pltpu.emit_pipeline(
+                body,
+                grid=(num_blks,),
+                in_specs=[blk_spec],
+                out_specs=blk_spec,
+            )(x_hbm, o_hbm)
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    return pl.pallas_call(
+        functools.partial(_kernel),
+        out_shape=jax.ShapeDtypeStruct(gmm2_out.shape, gmm2_out.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(),
+            in_specs=[vmem, hbm],
+            out_specs=hbm,
+            scratch_shapes=[
+                pltpu.SMEM((num_experts,), jnp.int32),
+                pltpu.SMEM((num_experts,), jnp.int32),
+            ],
+        ),
+        # Input 3 is gmm2_out (after 2 scalar prefetches + w_f32).
+        input_output_aliases={3: 0},
+        compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
+        name=f"ragged_post_expert_rms_norm_m{n_rows}_h{hidden}_e{num_experts}",
+    )(gs_i32, r0_arr, w_f32, gmm2_out)
+
+
+def _apply_post_expert_rms_norm(
+    gmm2_out: "jax.Array",
+    weight: "jax.Array",
+    eps: float,
+    group_sizes: "jax.Array",
+    *,
+    group_offset: Any = None,
+    row_start: Any = None,
+) -> "jax.Array":
+    """Apply per-expert RMSNorm in fp32 to expert-major sorted ``gmm2_out``.
+
+    ``weight`` has shape ``[num_local_experts, hidden_size]`` (this rank's
+    local slice). ``group_sizes`` is either local ``[num_local_experts]`` (when
+    ``group_offset is None``) or global ``[global_num_experts]`` (when
+    ``group_offset`` is set, with ``row_start`` marking the first owned row).
+    Rows outside the owned range keep their original values on the Pallas path
+    (in-place alias) or clamp on the XLA fallback; every combine branch masks
+    unowned rows out with a NaN-safe ``where``.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    num_local_experts = weight.shape[0]
+    if group_offset is not None:
+        offset_scalar = jnp.asarray(group_offset, dtype=jnp.int32).reshape(())
+        local_group_sizes = jax.lax.dynamic_slice_in_dim(
+            group_sizes, offset_scalar, num_local_experts, axis=0
+        )
+    else:
+        local_group_sizes = group_sizes
+
+    n_rows, hidden = gmm2_out.shape
+    e_pad = -(-num_local_experts // 8) * 8
+    # Measured on TPU7x EP8 (H=8192, E_local=32): XLA one-hot norm beats Pallas
+    # below 2048 routed rows (m<256), while ragged Pallas saves -5.4 us (c=32),
+    # -103.7 us (1K prefill, -6.5 ms/chunk), and -450.9 us (4K prefill, -28.4 ms/chunk)
+    # at n_rows >= 2048 with zero HLO alias copies.
+    if (
+        gmm2_out.dtype == jnp.bfloat16
+        and n_rows >= 2048
+        and n_rows % 16 == 0
+        and hidden % 128 == 0
+        and e_pad * hidden * 4 <= 8 * 1024 * 1024
+    ):
+        return _ragged_post_expert_rms_norm_pallas(
+            gmm2_out,
+            weight,
+            eps,
+            local_group_sizes,
+            row_start=row_start,
+        )
+
+    local_row = jnp.arange(n_rows, dtype=jnp.int32)
+    if row_start is not None:
+        local_row = local_row - jnp.asarray(row_start, dtype=jnp.int32).reshape(())
+
+    group_ends = jnp.cumsum(local_group_sizes)  # [num_local_experts]
+    local_e = jnp.sum(local_row[:, None] >= group_ends[None, :], axis=1)
+    local_e = jnp.clip(local_e, 0, num_local_experts - 1)
+
+    x_f32 = gmm2_out.astype(jnp.float32)
+    inv_rms = jax.lax.rsqrt(
+        jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True)
+        + jnp.asarray(eps, dtype=jnp.float32)
+    )
+    w_f32 = weight.astype(jnp.float32)
+    # One-hot matmul on MXU avoids XLA's serial VPU row gather w_f32[local_e]
+    # (measured -146 us/layer at m=1024 and -540 us/layer at m=4096 on TPU7x).
+    w_rows = jnp.matmul(
+        jax.nn.one_hot(local_e, num_local_experts, dtype=jnp.float32),
+        w_f32,
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    return (x_f32 * inv_rms * w_rows).astype(gmm2_out.dtype)
+
+
 def _fused_moe_jax(
     hidden_states,  # [m, k]
     w1,  # [g,k,2*n] bf16 | [g,k/2,2*n] uint8 (packed FP4) | [g,k/8,2*n] int32 (packed int4)
@@ -712,6 +1063,8 @@ def _fused_moe_jax(
     w2_channel_scale=None,
     expert_group_offset_tensor=None,
     gather_permute_with_sc_combine=0,
+    post_expert_rms_norm_weight=None,
+    post_expert_rms_norm_eps=1e-12,
 ):
     """Production fused-MoE kernel body. Exported by ``_build_fused_moe_op``.
 
@@ -746,7 +1099,12 @@ def _fused_moe_jax(
     # metadata + two gmm_v2 calls + activation + combine. It reads topk_ids
     # directly, so it does not depend on the permute path chosen below
     # (permute_dense_threshold).
-    if m == 1 and not no_combine and not is_relu2:
+    if (
+        m == 1
+        and not no_combine
+        and not is_relu2
+        and post_expert_rms_norm_weight is None
+    ):
         from sglang_tpu.moe.pallas import single_token_moe
 
         if (
@@ -788,7 +1146,12 @@ def _fused_moe_jax(
     # for every row; the decode MoE is bound by the experts' weights, not rows.
     # Off by default (0); read it before importing the kernel module.
     few_token_max = tpu_envs.SGLANG_TPU_FEW_TOKEN_MOE_MAX_TOKENS.get()
-    if 1 < m <= few_token_max and not no_combine and not is_relu2:
+    if (
+        1 < m <= few_token_max
+        and not no_combine
+        and not is_relu2
+        and post_expert_rms_norm_weight is None
+    ):
         from sglang_tpu.moe.pallas import single_token_moe
 
         if (
@@ -823,6 +1186,47 @@ def _fused_moe_jax(
                 offset=(expert_group_offset if global_num_experts > num_experts else 0),
                 act=_fuse_act_name(activation_name),
                 hidden_size=hidden_size,
+            ).astype(out_dtype)
+
+    # Non-gated packed-MXFP4 few-token path (e.g. Ergo: relu2 + per-expert
+    # output RMSNorm + 3-D uint8 e8m0 scales), covering m=1..FEW_TOKENS_MAX.
+    if 1 <= m <= few_token_max and not no_combine and is_relu2:
+        from sglang_tpu.moe.pallas import single_token_moe
+
+        if (
+            m <= single_token_moe.FEW_TOKENS_MAX
+            and single_token_moe.validated(
+                hidden_size,
+                w1.shape[2],
+                global_num_experts or num_experts,
+                topk,
+                activation_name,
+            )
+            and single_token_moe.eligible_nongated(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                w1_bias,
+                w2_bias,
+                w1_channel_scale,
+                w2_channel_scale,
+                post_expert_rms_norm_weight,
+            )
+        ):
+            return single_token_moe.few_token_moe_nongated(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_ids,
+                topk_weights,
+                offset=(expert_group_offset if global_num_experts > num_experts else 0),
+                hidden_size=hidden_size,
+                post_expert_rms_norm_weight=post_expert_rms_norm_weight,
+                post_expert_rms_norm_eps=post_expert_rms_norm_eps,
             ).astype(out_dtype)
 
     # uint8 rhs = packed FP4 (2 float4 codes/byte along K); gmm_v2 unpacks to
@@ -868,6 +1272,7 @@ def _fused_moe_jax(
         m != 1
         and not no_combine
         and not w_quant_bits
+        and post_expert_rms_norm_weight is None
         and w1_scale is not None
         and w2_scale is not None
         and w1_bias is None
@@ -897,7 +1302,10 @@ def _fused_moe_jax(
         if out is not None:
             return out
 
-    if tpu_envs.SGLANG_TPU_ENABLE_STREAMING_MOE_KERNEL.get():
+    if (
+        tpu_envs.SGLANG_TPU_ENABLE_STREAMING_MOE_KERNEL.get()
+        and post_expert_rms_norm_weight is None
+    ):
         from sglang_tpu.moe.pallas.moe_stream import maybe_moe_stream
 
         # One kernel streaming the selected experts' weights; None outside its case.
@@ -1032,14 +1440,17 @@ def _fused_moe_jax(
     # W4A16 runs GMM1 unfused: the fused gate/up split mis-applies multi-block
     # rhs scales, so the activation is applied in JAX below.
     # Packed FP4 keeps the clamped SiLU in JAX: fusing it is not measured there.
-    # Non-gated relu2 has no gate/up split, so GMM1 runs unfused.
+    # Non-gated relu2 fuses elementwise inside gmm_v2 via epilogue_act (preserving
+    # N without touching gated width/packing logic), eliminating the HBM roundtrip.
     unfused_gmm1 = (
-        is_relu2
-        or compact_block_scales
+        compact_block_scales
         or bool(w_quant_bits)
         or (w1_packed and activation_name.startswith("silu_and_mul_clamp:"))
     )
-    gmm1_fuse_act = None if unfused_gmm1 else _fuse_act_name(activation_name)
+    gmm1_fuse_act = (
+        None if (unfused_gmm1 or is_relu2) else _fuse_act_name(activation_name)
+    )
+    gmm1_epilogue_act = "relu2" if (is_relu2 and not unfused_gmm1) else None
 
     gmm1_tile_info = None
     if compact_block_scales:
@@ -1051,12 +1462,14 @@ def _fused_moe_jax(
 
     def _build_gmm1_tiling(lhs_like):
         return _dividing_tile_k(
-            _vmem_safe_packed_tile_n(
-                gmm1_tile_info
-                or (
-                    calculate_tiling
-                    if w1_packed
-                    else _tuned_or_calculated(lhs_like, w1, w1_scale, num_experts)
+            _packed_fp4_tile_m_override(
+                _vmem_safe_packed_tile_n(
+                    gmm1_tile_info
+                    or (
+                        calculate_tiling
+                        if w1_packed
+                        else _tuned_or_calculated(lhs_like, w1, w1_scale, num_experts)
+                    )
                 )
             )
         )
@@ -1243,6 +1656,7 @@ def _fused_moe_jax(
         # when fused); compact FP8 pins an unfused tile.
         tile_info=gmm1_tiling,
         fuse_act=gmm1_fuse_act,
+        epilogue_act=gmm1_epilogue_act,
         packed_fp4=w1_packed,
         maybe_quantize_lhs=maybe_quantize_lhs,
         rhs_quant_dtype=rhs_quant_dtype,
@@ -1268,8 +1682,12 @@ def _fused_moe_jax(
             "pad weights AND scales jointly at load time."
         )
     gmm2_tiling = _dividing_tile_k(
-        _vmem_safe_packed_tile_n(
-            _gmm2_tile_source(gmm1_out, w2, w2_scale, num_experts, w2_packed=w2_packed)
+        _packed_fp4_tile_m_override(
+            _vmem_safe_packed_tile_n(
+                _gmm2_tile_source(
+                    gmm1_out, w2, w2_scale, num_experts, w2_packed=w2_packed
+                )
+            )
         )
     )
     gmm2_raw = gmm_v2(
@@ -1289,6 +1707,17 @@ def _fused_moe_jax(
         dequantize_rhs=dequantize_int4_in_vmem,
     )  # [m*topk, k_padded]
     gmm2_out = gmm2_raw[:, :hidden_size]  # [m*topk, k]
+
+    apply_post_expert_norm = post_expert_rms_norm_weight is not None and not no_combine
+    if apply_post_expert_norm:
+        gmm2_out = _apply_post_expert_rms_norm(
+            gmm2_out,
+            post_expert_rms_norm_weight,
+            post_expert_rms_norm_eps,
+            group_sizes,
+            group_offset=group_offset,
+            row_start=row_start if group_offset is not None else None,
+        )
 
     # Un-permute back to token-major order. Models that apply a post-expert
     # norm ask the runner for no_combine output so they can RMSNorm each top-k
@@ -1391,10 +1820,11 @@ def _fused_moe_jax(
             # hidden_size once on the combined [m_orig, :] output.
             unsort_2d = unsort_idx[: m_orig * topk].reshape(m_orig, topk)
             w_2d = topk_weights[:m_orig].reshape(m_orig, topk).astype(jnp.float32)
+            gmm2_src = gmm2_out if apply_post_expert_norm else gmm2_raw
             acc = None
             for k_idx in range(topk):
                 wk = w_2d[:, k_idx : k_idx + 1]
-                row_k = gmm2_raw[unsort_2d[:, k_idx]].astype(jnp.float32)
+                row_k = gmm2_src[unsort_2d[:, k_idx]].astype(jnp.float32)
                 term = row_k * wk
                 acc = term if acc is None else (acc + term)
             return acc[:, :hidden_size].astype(out_dtype)
@@ -1457,6 +1887,8 @@ def _build_fused_moe_op():
         w2_channel_scale: Optional[jax.Array] = None,
         expert_group_offset_tensor: Optional[jax.Array] = None,
         gather_permute_with_sc_combine: int = 0,
+        post_expert_rms_norm_weight: Optional[jax.Array] = None,
+        post_expert_rms_norm_eps: float = 1e-12,
     ) -> jax.Array:
         return _fused_moe_jax(
             hidden_states,
@@ -1480,6 +1912,8 @@ def _build_fused_moe_op():
             w2_channel_scale,
             expert_group_offset_tensor,
             gather_permute_with_sc_combine,
+            post_expert_rms_norm_weight,
+            post_expert_rms_norm_eps,
         )
 
     custom_op = torch.tpu.pallas.jax_op(op_name, _wrapped)
@@ -1506,6 +1940,8 @@ def _build_fused_moe_op():
         w2_channel_scale: Optional[torch.Tensor] = None,
         expert_group_offset_tensor: Optional[torch.Tensor] = None,
         gather_permute_with_sc_combine: int = 0,
+        post_expert_rms_norm_weight: Optional[torch.Tensor] = None,
+        post_expert_rms_norm_eps: float = 1e-12,
     ):
         if no_combine:
             return hidden_states.new_empty(
@@ -1568,6 +2004,8 @@ def fused_moe_call(
     w2_channel_scale: Optional[torch.Tensor] = None,
     gemm1_alpha: Optional[float] = None,
     gemm1_clamp_limit: Optional[float] = None,
+    post_expert_rms_norm_weight: Optional[torch.Tensor] = None,
+    post_expert_rms_norm_eps: float = 1e-12,
 ) -> torch.Tensor:
     """Invoke the Pallas fused-MoE op.
 
@@ -1626,4 +2064,6 @@ def fused_moe_call(
         w2_channel_scale,
         expert_group_offset_tensor,
         int(tpu_envs.SGLANG_TPU_FORCE_MOE_GATHER_PERMUTE_WITH_SC_COMBINE.get()),
+        post_expert_rms_norm_weight,
+        float(post_expert_rms_norm_eps),
     )

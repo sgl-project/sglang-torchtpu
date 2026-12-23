@@ -24,6 +24,9 @@ from sglang.test.ci.ci_register import register_tpu_ci
 register_tpu_ci(est_time=25, suite="stage-a-test-tpu-unit", chips=1)
 
 import unittest
+from unittest import mock
+
+from parameterized import parameterized
 
 try:
     import jax
@@ -56,6 +59,12 @@ def _call_production_kernel(
     activation: str,
     w1_scale=None,
     w2_scale=None,
+    global_num_experts: int = 0,
+    expert_group_offset: int = 0,
+    use_sc_gather: int = 0,
+    permute_dense_threshold: int = 0,
+    post_expert_rms_norm_weight=None,
+    post_expert_rms_norm_eps: float = 1e-12,
 ):
     """Invoke the production ``_fused_moe_jax`` kernel body."""
     # Lazy import so the module loads on hosts without JAX (the
@@ -75,6 +84,12 @@ def _call_production_kernel(
         None,  # w2_bias
         topk,
         activation,
+        global_num_experts=global_num_experts,
+        expert_group_offset=expert_group_offset,
+        use_sc_gather=use_sc_gather,
+        permute_dense_threshold=permute_dense_threshold,
+        post_expert_rms_norm_weight=post_expert_rms_norm_weight,
+        post_expert_rms_norm_eps=post_expert_rms_norm_eps,
     )
 
 
@@ -118,6 +133,10 @@ def _jax_reference_moe(
     topk_weights,
     topk_ids,
     activation: str,
+    *,
+    expert_group_offset: int = 0,
+    post_expert_rms_norm_weight=None,
+    post_expert_rms_norm_eps: float = 1e-12,
 ):
     """Pure-JAX MoE reference -- dense einsum over a one-hot expert mask.
 
@@ -134,9 +153,13 @@ def _jax_reference_moe(
     w2f = w2.astype(jnp.float32)
     tw = topk_weights.astype(jnp.float32)
 
-    # one-hot mask: [m, topk, g] picks the routed expert for each
-    # (token, slot). Multiplying by it selects w1[e] / w2[e] per slot.
-    onehot = jax.nn.one_hot(topk_ids, g, dtype=jnp.float32)  # [m, topk, g]
+    local_ids = topk_ids - expert_group_offset
+    owned = (local_ids >= 0) & (local_ids < g)
+    # one-hot mask: [m, topk, g] picks the routed local expert for each
+    # (token, slot); unowned slots map to -1 (all-zero one-hot row).
+    onehot = jax.nn.one_hot(
+        jnp.where(owned, local_ids, -1), g, dtype=jnp.float32
+    )  # [m, topk, g]
 
     # gmm1[m,j,w1_n] = sum_{e} onehot[m,j,e] * (hs[m,:] @ w1[e])
     gmm1 = jnp.einsum("mjg,mk,gkn->mjn", onehot, hs, w1f)
@@ -154,6 +177,14 @@ def _jax_reference_moe(
             raise AssertionError(f"unsupported activation in reference: {activation}")
 
     gmm2 = jnp.einsum("mjg,mjn,gnk->mjk", onehot, act, w2f)  # [m, topk, k]
+    if post_expert_rms_norm_weight is not None:
+        w_norm = post_expert_rms_norm_weight.astype(jnp.float32)
+        slot_w = jnp.einsum("mjg,gk->mjk", onehot, w_norm)
+        inv_rms = jax.lax.rsqrt(
+            jnp.mean(jnp.square(gmm2), axis=-1, keepdims=True)
+            + jnp.asarray(post_expert_rms_norm_eps, dtype=jnp.float32)
+        )
+        gmm2 = jnp.where(owned[..., None], gmm2 * inv_rms * slot_w, 0.0)
     return jnp.einsum("mj,mjk->mk", tw, gmm2)
 
 
@@ -443,6 +474,613 @@ class TestFusedMoEJaxKernelVsReference(unittest.TestCase):
             max_diff,
             5e-2,
             f"Pallas MXFP4 relu2 vs dense JAX max diff = {max_diff}",
+        )
+
+    def test_relu2_packed_mxfp4_bf16_vs_fp32_scales_exact(self):
+        """Power-of-two e8m0 scales are exact in bf16; packed MXFP4 relu2
+        with bf16 scales must be bit-identical to fp32 scales."""
+        m, k, n, g, topk = 32, 128, 128, 4, 2
+        key = jax.random.PRNGKey(10)
+        kh, kw1, kw2, ks1, ks2, ktw, kids = jax.random.split(key, 7)
+        hidden = (jax.random.normal(kh, (m, k), dtype=jnp.float32) * 0.5).astype(
+            jnp.bfloat16
+        )
+        w1_u8 = jax.random.randint(kw1, (g, k // 2, n), 0, 256, dtype=jnp.uint8)
+        w2_u8 = jax.random.randint(kw2, (g, n // 2, k), 0, 256, dtype=jnp.uint8)
+        w1_scale_f32 = jnp.exp2(
+            jax.random.randint(ks1, (g, k // 32, 1, n), -6, -3, dtype=jnp.int32).astype(
+                jnp.float32
+            )
+        )
+        w2_scale_f32 = jnp.exp2(
+            jax.random.randint(ks2, (g, n // 32, 1, k), -6, -3, dtype=jnp.int32).astype(
+                jnp.float32
+            )
+        )
+        topk_ids = jax.random.randint(kids, (m, topk), 0, g, dtype=jnp.int32)
+        topk_weights = jax.nn.softmax(
+            jax.random.normal(ktw, (m, topk), dtype=jnp.float32), axis=-1
+        ).astype(jnp.bfloat16)
+
+        out_f32 = jax.block_until_ready(
+            _call_production_kernel(
+                hidden,
+                w1_u8,
+                w2_u8,
+                topk_weights,
+                topk_ids,
+                activation="relu2",
+                w1_scale=w1_scale_f32,
+                w2_scale=w2_scale_f32,
+            )
+        )
+        out_bf16 = jax.block_until_ready(
+            _call_production_kernel(
+                hidden,
+                w1_u8,
+                w2_u8,
+                topk_weights,
+                topk_ids,
+                activation="relu2",
+                w1_scale=w1_scale_f32.astype(jnp.bfloat16),
+                w2_scale=w2_scale_f32.astype(jnp.bfloat16),
+            )
+        )
+        self.assertTrue(
+            bool(jnp.array_equal(out_bf16, out_f32)),
+            f"bf16 vs fp32 MXFP4 scales max diff = "
+            f"{float(jnp.max(jnp.abs(out_bf16.astype(jnp.float32) - out_f32.astype(jnp.float32))))}",
+        )
+
+    def test_relu2_packed_mxfp4_3d_u8_and_bf16_scales_exact(self):
+        """3D raw uint8 e8m0 and 3D bf16 scales staged through gmm_v2's f32
+        VMEM scratch must be bit-identical to 4D fp32 scales, including e=0."""
+        m, k, n, g, topk = 32, 1024, 1024, 4, 2
+        key = jax.random.PRNGKey(11)
+        kh, kw1, kw2, ks1, ks2, ktw, kids = jax.random.split(key, 7)
+        hidden = (jax.random.normal(kh, (m, k), dtype=jnp.float32) * 0.25).astype(
+            jnp.bfloat16
+        )
+        w1_u8 = jax.random.randint(kw1, (g, k // 2, n), 0, 256, dtype=jnp.uint8)
+        w2_u8 = jax.random.randint(kw2, (g, n // 2, k), 0, 256, dtype=jnp.uint8)
+        w1_e8_3d = (
+            jax.random.randint(ks1, (g, k // 32, n), 120, 125, dtype=jnp.uint8)
+            .at[0, 0, :128]
+            .set(0)
+        )
+        w2_e8_3d = (
+            jax.random.randint(ks2, (g, n // 32, k), 120, 125, dtype=jnp.uint8)
+            .at[0, 0, :128]
+            .set(0)
+        )
+        w1_f32_4d = jnp.exp2(
+            w1_e8_3d[:, :, None, :].astype(jnp.int32).astype(jnp.float32) - 127.0
+        )
+        w2_f32_4d = jnp.exp2(
+            w2_e8_3d[:, :, None, :].astype(jnp.int32).astype(jnp.float32) - 127.0
+        )
+        topk_ids = jax.random.randint(kids, (m, topk), 0, g, dtype=jnp.int32)
+        topk_weights = jax.nn.softmax(
+            jax.random.normal(ktw, (m, topk), dtype=jnp.float32), axis=-1
+        ).astype(jnp.bfloat16)
+
+        out_f32 = jax.block_until_ready(
+            _call_production_kernel(
+                hidden,
+                w1_u8,
+                w2_u8,
+                topk_weights,
+                topk_ids,
+                activation="relu2",
+                w1_scale=w1_f32_4d,
+                w2_scale=w2_f32_4d,
+            )
+        )
+        out_u8_3d = jax.block_until_ready(
+            _call_production_kernel(
+                hidden,
+                w1_u8,
+                w2_u8,
+                topk_weights,
+                topk_ids,
+                activation="relu2",
+                w1_scale=w1_e8_3d,
+                w2_scale=w2_e8_3d,
+            )
+        )
+        out_bf16_3d = jax.block_until_ready(
+            _call_production_kernel(
+                hidden,
+                w1_u8,
+                w2_u8,
+                topk_weights,
+                topk_ids,
+                activation="relu2",
+                w1_scale=w1_f32_4d[:, :, 0, :].astype(jnp.bfloat16),
+                w2_scale=w2_f32_4d[:, :, 0, :].astype(jnp.bfloat16),
+            )
+        )
+        self.assertTrue(bool(jnp.array_equal(out_u8_3d, out_f32)))
+        self.assertTrue(bool(jnp.array_equal(out_bf16_3d, out_f32)))
+
+        # Verify make_gmm_configs rejects misaligned tile_k < K for 3D uint8
+        # (tile_k=512 -> nqb=16, not a multiple of uint8's 32-sublane tiling).
+        from sglang_tpu.moe.pallas import gmm_v2
+
+        with self.assertRaises(ValueError):
+            gmm_v2.make_gmm_configs(
+                jax.ShapeDtypeStruct((32, k), jnp.bfloat16),
+                jax.ShapeDtypeStruct((g, k // 2, n), jnp.uint8),
+                jax.ShapeDtypeStruct((g, k // 32, n), jnp.uint8),
+                None,
+                jax.ShapeDtypeStruct((g,), jnp.int32),
+                jax.ShapeDtypeStruct((1,), jnp.int32),
+                tile_info=gmm_v2.TileSizes(tile_m=32, tile_k=512, tile_n=128),
+                vmem_limit_bytes=gmm_v2.default_vmem_limit_bytes(),
+                out_dtype=jnp.bfloat16,
+                acc_dtype=None,
+                maybe_quantize_lhs=True,
+                zero_initialize=True,
+                packed_fp4=True,
+            )
+
+    def test_packed_fp4_small_m_tile_m_override_ergo_hit_and_kimi_miss(self):
+        """Ergo EP8 packed-MXFP4 shapes use 3-tier tiling (<=128, 129..2304, >2304)
+        when vmem >= 48 MiB; low-VMEM chips and Kimi-K3 shapes stay untouched."""
+        from sglang_tpu.moe.pallas import gmm_v2
+        from sglang_tpu.moe.pallas.fused_moe_op import (
+            _dividing_tile_k,
+            _gmm2_tile_source,
+            _packed_fp4_tile_m_override,
+            _vmem_safe_packed_tile_n,
+        )
+
+        vmem = gmm_v2.default_vmem_limit_bytes()
+
+        def resolve(
+            rows, k, n, g, *, is_gmm1, fuse_act=None, u8_3d=True, vmem_bytes=vmem
+        ):
+            lhs = jax.ShapeDtypeStruct((rows, k), jnp.bfloat16)
+            rhs = jax.ShapeDtypeStruct((g, k // 2, n), jnp.uint8)
+            scale = (
+                jax.ShapeDtypeStruct((g, k // 32, n), jnp.uint8)
+                if u8_3d
+                else jax.ShapeDtypeStruct((g, k // 32, 1, n), jnp.float32)
+            )
+            gs = jax.ShapeDtypeStruct((g,), jnp.int32)
+            go = jax.ShapeDtypeStruct((1,), jnp.int32)
+            base = (
+                gmm_v2.calculate_tiling
+                if is_gmm1
+                else _gmm2_tile_source(lhs, rhs, scale, g, w2_packed=True)
+            )
+            tile_fn = _dividing_tile_k(
+                _packed_fp4_tile_m_override(_vmem_safe_packed_tile_n(base))
+            )
+            cfgs = gmm_v2.make_gmm_configs(
+                lhs,
+                rhs,
+                scale,
+                None,
+                gs,
+                go,
+                tile_info=tile_fn,
+                vmem_limit_bytes=vmem_bytes,
+                out_dtype=jnp.bfloat16,
+                acc_dtype=jnp.float32,
+                maybe_quantize_lhs=True,
+                zero_initialize=False,
+                fuse_act=fuse_act,
+                epilogue_act="relu2" if (is_gmm1 and fuse_act is None) else None,
+                packed_fp4=True,
+            )
+            return cfgs.tiles
+
+        # Ergo EP8 GMM1 (8192, 4096, 32) & GMM2 (4096, 8192, 32):
+        # - rows <= 128: tile_m=16 only (tk/tn untouched, bit-exact)
+        # - 128 < rows <= 2304 (c=4..32): GMM1 (128, 8192, 1024, row_level=16),
+        #   GMM2 (128, 4096, 2048, row_level=16)
+        # - rows > 2304 (prefill): GMM1 (256, 8192, 1024, row_level=32),
+        #   GMM2 (256, 4096, 2048, row_level=32)
+        for rows in (64, 80, 128):
+            t1 = resolve(rows, 8192, 4096, 32, is_gmm1=True)
+            t2 = resolve(rows, 4096, 8192, 32, is_gmm1=False)
+            self.assertEqual((t1.tile_m, t1.row_level), (16, 0))
+            self.assertEqual((t2.tile_m, t2.row_level), (16, 0))
+        for rows in (129, 288, 576, 1152, 2304):
+            t1 = resolve(rows, 8192, 4096, 32, is_gmm1=True)
+            t2 = resolve(rows, 4096, 8192, 32, is_gmm1=False)
+            self.assertEqual(
+                (t1.tile_m, t1.tile_k, t1.tile_n, t1.row_level), (128, 8192, 1024, 16)
+            )
+            self.assertEqual(
+                (t2.tile_m, t2.tile_k, t2.tile_n, t2.row_level), (128, 4096, 2048, 16)
+            )
+        for rows in (2305, 8192, 16384, 32768):
+            t1_pf = resolve(rows, 8192, 4096, 32, is_gmm1=True)
+            t2_pf = resolve(rows, 4096, 8192, 32, is_gmm1=False)
+            self.assertEqual(
+                (t1_pf.tile_m, t1_pf.tile_k, t1_pf.tile_n, t1_pf.row_level),
+                (256, 8192, 1024, 32),
+            )
+            self.assertEqual(
+                (t2_pf.tile_m, t2_pf.tile_k, t2_pf.tile_n, t2_pf.row_level),
+                (256, 4096, 2048, 32),
+            )
+
+        # Constrained VMEM (< 48 MiB) skips 64 MiB TPU7x medium/prefill overrides.
+        t1_low_vmem = resolve(
+            8192, 8192, 4096, 32, is_gmm1=True, vmem_bytes=32 * 1024 * 1024
+        )
+        self.assertEqual(t1_low_vmem.row_level, 0)
+
+        # Kimi-K3 EP8 shapes (3584, 6144 gated / 3072, 3584, 112 local experts): untouched.
+        k1 = resolve(80, 3584, 6144, 112, is_gmm1=True, fuse_act="silu", u8_3d=False)
+        k2_80 = resolve(80, 3072, 3584, 112, is_gmm1=False, u8_3d=False)
+        k2_288 = resolve(288, 3072, 3584, 112, is_gmm1=False, u8_3d=False)
+        k2_8192 = resolve(8192, 3072, 3584, 112, is_gmm1=False, u8_3d=False)
+        self.assertEqual((k1.tile_m, k1.row_level), (80, 0))
+        self.assertEqual((k2_80.tile_m, k2_80.row_level), (80, 0))
+        self.assertEqual((k2_288.tile_m, k2_288.row_level), (128, 0))
+        self.assertEqual(k2_8192.row_level, 0)
+
+    def test_post_expert_rms_norm_matches_reference(self):
+        """Fused per-expert RMSNorm + combine matches dense JAX reference
+        across EP=1, EP>1 (offset>0 with unowned experts across ep_route,
+        dense_route, and argsort fallback), m=1 single-token, and packed
+        MXFP4 with bf16 scales."""
+        k, n, g_local, topk = 128, 128, 4, 2
+        eps = 1e-12
+
+        # (a) EP=1 (both TensorCore gather and SparseCore gather)
+        hidden, w1, w2, w_tk, ids = _make_inputs(
+            32, k, n, g_local, topk, seed=21, gated=False
+        )
+        norm_w = 1.0 + 0.2 * jax.random.normal(
+            jax.random.PRNGKey(22), (g_local, k), dtype=jnp.float32
+        )
+        ref_ep1 = _jax_reference_moe(
+            hidden,
+            w1,
+            w2,
+            w_tk,
+            ids,
+            "relu2",
+            post_expert_rms_norm_weight=norm_w,
+            post_expert_rms_norm_eps=eps,
+        )
+        for use_sc in (0, 1):
+            with self.subTest(case="ep1", use_sc_gather=use_sc):
+                out = jax.block_until_ready(
+                    _call_production_kernel(
+                        hidden,
+                        w1,
+                        w2,
+                        w_tk,
+                        ids,
+                        activation="relu2",
+                        use_sc_gather=use_sc,
+                        post_expert_rms_norm_weight=norm_w,
+                        post_expert_rms_norm_eps=eps,
+                    )
+                )
+                out32 = jnp.asarray(out).astype(jnp.float32)
+                self.assertTrue(bool(jnp.all(jnp.isfinite(out32))))
+                self.assertLess(float(jnp.max(jnp.abs(out32 - ref_ep1))), 5e-2)
+
+        # (b) EP>1 with expert_group_offset > 0 (global experts 0..7, rank owns 4..7)
+        global_g, offset = 8, 4
+        ids_ep = jax.random.randint(
+            jax.random.PRNGKey(23), (32, topk), 0, global_g, dtype=jnp.int32
+        )
+        ref_ep = _jax_reference_moe(
+            hidden,
+            w1,
+            w2,
+            w_tk,
+            ids_ep,
+            "relu2",
+            expert_group_offset=offset,
+            post_expert_rms_norm_weight=norm_w,
+            post_expert_rms_norm_eps=eps,
+        )
+        for label, use_sc, dense_thresh in (
+            ("argsort_tc", 0, 0),
+            ("ep_counting_sc", 1, 0),
+            ("dense_route", 0, 512),
+        ):
+            with self.subTest(case="ep_gt_1", path=label):
+                out = jax.block_until_ready(
+                    _call_production_kernel(
+                        hidden,
+                        w1,
+                        w2,
+                        w_tk,
+                        ids_ep,
+                        activation="relu2",
+                        global_num_experts=global_g,
+                        expert_group_offset=offset,
+                        use_sc_gather=use_sc,
+                        permute_dense_threshold=dense_thresh,
+                        post_expert_rms_norm_weight=norm_w,
+                        post_expert_rms_norm_eps=eps,
+                    )
+                )
+                out32 = jnp.asarray(out).astype(jnp.float32)
+                self.assertTrue(bool(jnp.all(jnp.isfinite(out32))))
+                self.assertLess(float(jnp.max(jnp.abs(out32 - ref_ep))), 5e-2)
+
+        # (c) m=1 single-token decode (with EP offset > 0 and single_token path)
+        h1, _, _, w_tk1, _ = _make_inputs(1, k, n, g_local, topk, seed=24, gated=False)
+        ids_1 = jnp.array([[2, 5]], dtype=jnp.int32)  # 2 is unowned, 5 is local 1
+        ref_1 = _jax_reference_moe(
+            h1,
+            w1,
+            w2,
+            w_tk1,
+            ids_1,
+            "relu2",
+            expert_group_offset=offset,
+            post_expert_rms_norm_weight=norm_w,
+            post_expert_rms_norm_eps=eps,
+        )
+        for dense_thresh in (0, 64):
+            with self.subTest(
+                case="single_token", permute_dense_threshold=dense_thresh
+            ):
+                out = jax.block_until_ready(
+                    _call_production_kernel(
+                        h1,
+                        w1,
+                        w2,
+                        w_tk1,
+                        ids_1,
+                        activation="relu2",
+                        global_num_experts=global_g,
+                        expert_group_offset=offset,
+                        permute_dense_threshold=dense_thresh,
+                        post_expert_rms_norm_weight=norm_w,
+                        post_expert_rms_norm_eps=eps,
+                    )
+                )
+                out32 = jnp.asarray(out).astype(jnp.float32)
+                self.assertTrue(bool(jnp.all(jnp.isfinite(out32))))
+                self.assertLess(float(jnp.max(jnp.abs(out32 - ref_1))), 5e-2)
+
+        # (d) Packed MXFP4 with bf16 scales + EP>1 + fused per-expert RMSNorm
+        key = jax.random.PRNGKey(25)
+        kw1, kw2, ks1, ks2 = jax.random.split(key, 4)
+        w1_u8 = jax.random.randint(kw1, (g_local, k // 2, n), 0, 256, dtype=jnp.uint8)
+        w2_u8 = jax.random.randint(kw2, (g_local, n // 2, k), 0, 256, dtype=jnp.uint8)
+        w1_s_f32 = jnp.exp2(
+            jax.random.randint(
+                ks1, (g_local, k // 32, 1, n), -6, -3, dtype=jnp.int32
+            ).astype(jnp.float32)
+        )
+        w2_s_f32 = jnp.exp2(
+            jax.random.randint(
+                ks2, (g_local, n // 32, 1, k), -6, -3, dtype=jnp.int32
+            ).astype(jnp.float32)
+        )
+        out_fp4 = jax.block_until_ready(
+            _call_production_kernel(
+                hidden,
+                w1_u8,
+                w2_u8,
+                w_tk,
+                ids_ep,
+                activation="relu2",
+                w1_scale=w1_s_f32.astype(jnp.bfloat16),
+                w2_scale=w2_s_f32.astype(jnp.bfloat16),
+                global_num_experts=global_g,
+                expert_group_offset=offset,
+                use_sc_gather=1,
+                post_expert_rms_norm_weight=norm_w,
+                post_expert_rms_norm_eps=eps,
+            )
+        )
+        ref_fp4 = _jax_reference_moe(
+            hidden,
+            _dequant_packed_mxfp4_jax(w1_u8, w1_s_f32),
+            _dequant_packed_mxfp4_jax(w2_u8, w2_s_f32),
+            w_tk,
+            ids_ep,
+            "relu2",
+            expert_group_offset=offset,
+            post_expert_rms_norm_weight=norm_w,
+            post_expert_rms_norm_eps=eps,
+        )
+        out_fp4_32 = jnp.asarray(out_fp4).astype(jnp.float32)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(out_fp4_32))))
+        self.assertLess(float(jnp.max(jnp.abs(out_fp4_32 - ref_fp4))), 5e-2)
+
+    def test_post_expert_rms_norm_nan_safe_on_unowned_rows(self):
+        """Rows past num_owned (zero_init=False garbage) poisoned with NaN
+        must not leak into owned rows or the dense_route combine output."""
+        from sglang_tpu.moe.pallas.fused_moe_op import (
+            _apply_post_expert_rms_norm,
+            _dense_rank_route,
+            _dense_route_combine,
+        )
+
+        m, topk, g_local, global_g, offset, hidden = 8, 2, 4, 8, 4, 128
+        key = jax.random.PRNGKey(30)
+        kg, kw, ktw, kids = jax.random.split(key, 4)
+        topk_ids = jax.random.randint(kids, (m, topk), 0, global_g, dtype=jnp.int32)
+        topk_weights = jax.nn.softmax(
+            jax.random.normal(ktw, (m, topk), dtype=jnp.float32), axis=-1
+        ).astype(jnp.bfloat16)
+        route = _dense_rank_route(topk_ids.reshape(-1), topk_weights, g_local, offset)
+        gmm2 = jax.random.normal(kg, (m * topk, hidden), dtype=jnp.float32).astype(
+            jnp.bfloat16
+        )
+        owned_mask = jnp.arange(m * topk) < route.num_owned
+        gmm2_poisoned = jnp.where(owned_mask[:, None], gmm2, jnp.nan)
+        norm_w = 1.0 + 0.2 * jax.random.normal(kw, (g_local, hidden), dtype=jnp.float32)
+
+        normed = _apply_post_expert_rms_norm(
+            gmm2_poisoned, norm_w, 1e-12, route.group_sizes
+        )
+        combined = _dense_route_combine(normed, route, m)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(combined))))
+
+    @parameterized.expand(
+        [
+            ("r32_e6_rs0_zi1", 32, 6, 0, [3, 0, 5, 2, 0, 4], True),
+            ("r32_e6_rs0_zi0", 32, 6, 0, [3, 0, 5, 2, 0, 4], False),
+            ("r48_e8_rs5_zi1", 48, 8, 5, [4, 7, 0, 12, 3, 0, 2, 1], True),
+            ("r48_e8_rs5_zi0", 48, 8, 5, [4, 7, 0, 12, 3, 0, 2, 1], False),
+            (
+                "r256_e16_rs19_zi1",
+                256,
+                16,
+                19,
+                [0, 10, 25, 0, 8, 17, 5, 0, 12, 0, 3, 9, 0, 4, 6, 2],
+                True,
+            ),
+            (
+                "r256_e16_rs19_zi0",
+                256,
+                16,
+                19,
+                [0, 10, 25, 0, 8, 17, 5, 0, 12, 0, 3, 9, 0, 4, 6, 2],
+                False,
+            ),
+            ("r256_e8_zero_zi1", 256, 8, 16, [0] * 8, True),
+            ("r256_e8_zero_zi0", 256, 8, 16, [0] * 8, False),
+        ]
+    )
+    def test_ragged_pallas_rms_norm_row_start_and_zero_init_parity(
+        self, _name, n_rows, g_local, row_start, gs_list, zero_init
+    ):
+        """Ragged Pallas RMSNorm matches fp32 reference across aligned/unaligned
+        row_start, zero_init=True (unowned zeros preserved), zero_init=False
+        (unowned NaNs isolated), and zero-owned-rows."""
+        from sglang_tpu.moe.pallas.fused_moe_op import (
+            _ragged_post_expert_rms_norm_pallas,
+        )
+
+        hidden, eps = 256, 1e-12
+        key = jax.random.PRNGKey(n_rows + row_start + int(zero_init))
+        kx, kw = jax.random.split(key)
+        x = jax.random.normal(kx, (n_rows, hidden), jnp.float32).astype(jnp.bfloat16)
+        w = 1.0 + 0.2 * jax.random.normal(kw, (g_local, hidden), jnp.float32)
+        gs = jnp.array(gs_list, dtype=jnp.int32)
+        num_owned = int(sum(gs_list))
+        idx = jnp.arange(n_rows, dtype=jnp.int32)
+        owned = (idx >= row_start) & (idx < row_start + num_owned)
+        unowned_fill = jnp.asarray(0.0 if zero_init else jnp.nan, dtype=jnp.bfloat16)
+        x_in = jnp.where(owned[:, None], x, unowned_fill)
+
+        got = jax.block_until_ready(
+            jax.jit(
+                lambda a, wt, g, rs: _ragged_post_expert_rms_norm_pallas(
+                    a, wt, eps, g, row_start=rs
+                )
+            )(x_in, w, gs, jnp.array(row_start, dtype=jnp.int32))
+        )
+
+        # Reference on owned rows.
+        if num_owned > 0:
+            local_e = jnp.clip(
+                jnp.sum(
+                    (idx - row_start)[:, None] >= jnp.cumsum(gs)[None, :],
+                    axis=1,
+                ),
+                0,
+                g_local - 1,
+            )
+            x_f32 = jnp.where(owned[:, None], x.astype(jnp.float32), 0.0)
+            inv_rms = jax.lax.rsqrt(
+                jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True) + eps
+            )
+            ref_owned = (x_f32 * inv_rms * w[local_e]).astype(jnp.bfloat16)
+            got_owned = got[row_start : row_start + num_owned].astype(jnp.float32)
+            ref_slice = ref_owned[row_start : row_start + num_owned].astype(jnp.float32)
+            self.assertTrue(bool(jnp.all(jnp.isfinite(got_owned))))
+            max_abs = float(jnp.max(jnp.abs(got_owned - ref_slice)))
+            self.assertLess(max_abs, 1e-2)
+        if zero_init:
+            unowned_vals = got[~owned].astype(jnp.float32)
+            if unowned_vals.size > 0:
+                self.assertEqual(float(jnp.max(jnp.abs(unowned_vals))), 0.0)
+
+    def test_apply_post_expert_rms_norm_pallas_dispatch_gate(self):
+        """Exercise the n_rows >= 2048 Pallas dispatch gate (called at 2048, not 2047)."""
+        from sglang_tpu.moe.pallas import fused_moe_op
+        from sglang_tpu.moe.pallas.fused_moe_op import _apply_post_expert_rms_norm
+
+        hidden, eps, g_gate = 256, 1e-12, 8
+        gs_gate = jnp.array([32, 0, 64, 16, 0, 48, 32, 64], dtype=jnp.int32)
+        num_owned_gate = int(sum(gs_gate))
+
+        # Below threshold (2047): must stay on XLA fallback (Pallas not called).
+        kx_lo, kw_lo = jax.random.split(jax.random.PRNGKey(2047))
+        x_lo = jax.random.normal(kx_lo, (2047, hidden), jnp.float32).astype(
+            jnp.bfloat16
+        )
+        w_lo = 1.0 + 0.2 * jax.random.normal(kw_lo, (g_gate, hidden), jnp.float32)
+        with mock.patch.object(
+            fused_moe_op,
+            "_ragged_post_expert_rms_norm_pallas",
+            wraps=fused_moe_op._ragged_post_expert_rms_norm_pallas,
+        ) as spy_lo:
+            jax.block_until_ready(
+                jax.jit(lambda a, wt, g: _apply_post_expert_rms_norm(a, wt, eps, g))(
+                    x_lo, w_lo, gs_gate
+                )
+            )
+        spy_lo.assert_not_called()
+
+        # At threshold (2048): must dispatch to Pallas and match reference.
+        n_rows_gate = 2048
+        kx, kw = jax.random.split(jax.random.PRNGKey(2048))
+        x_gate = jax.random.normal(kx, (n_rows_gate, hidden), jnp.float32).astype(
+            jnp.bfloat16
+        )
+        w_gate = 1.0 + 0.2 * jax.random.normal(kw, (g_gate, hidden), jnp.float32)
+        idx_gate = jnp.arange(n_rows_gate, dtype=jnp.int32)
+        owned_gate = idx_gate < num_owned_gate
+        x_gate_in = jnp.where(
+            owned_gate[:, None], x_gate, jnp.asarray(0.0, dtype=jnp.bfloat16)
+        )
+        with mock.patch.object(
+            fused_moe_op,
+            "_ragged_post_expert_rms_norm_pallas",
+            wraps=fused_moe_op._ragged_post_expert_rms_norm_pallas,
+        ) as spy_hi:
+            got_gate = jax.block_until_ready(
+                jax.jit(lambda a, wt, g: _apply_post_expert_rms_norm(a, wt, eps, g))(
+                    x_gate_in, w_gate, gs_gate
+                )
+            )
+        spy_hi.assert_called_once()
+        local_e_gate = jnp.clip(
+            jnp.sum(idx_gate[:, None] >= jnp.cumsum(gs_gate)[None, :], axis=1),
+            0,
+            g_gate - 1,
+        )
+        x_f32_gate = jnp.where(owned_gate[:, None], x_gate.astype(jnp.float32), 0.0)
+        inv_rms_gate = jax.lax.rsqrt(
+            jnp.mean(jnp.square(x_f32_gate), axis=-1, keepdims=True) + eps
+        )
+        ref_gate = (x_f32_gate * inv_rms_gate * w_gate[local_e_gate]).astype(
+            jnp.bfloat16
+        )
+        self.assertLess(
+            float(
+                jnp.max(
+                    jnp.abs(
+                        got_gate[:num_owned_gate].astype(jnp.float32)
+                        - ref_gate[:num_owned_gate].astype(jnp.float32)
+                    )
+                )
+            ),
+            1e-2,
+        )
+        self.assertEqual(
+            float(jnp.max(jnp.abs(got_gate[num_owned_gate:].astype(jnp.float32)))),
+            0.0,
         )
 
 

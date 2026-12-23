@@ -30,6 +30,7 @@ Note: batched_rpa is build on top / derived from RPA3.
 """
 
 import dataclasses
+import logging
 import math
 
 import jax
@@ -43,6 +44,8 @@ from sglang_tpu.attention.pallas.batched_rpa import (
     schedule,
     utils,
 )
+
+logger = logging.getLogger(__name__)
 from sglang_tpu.envs import envs
 
 
@@ -529,11 +532,25 @@ def calculate_block_sizes(
         )
 
         # Step 2: Increase block sizes until the kernel is unable to fit into VMEM.
+        # For multi-token decode on sliding-window layers, cap bkv_sz to the
+        # page-aligned window so schedule.py's bkv_sz-aligned window start does
+        # not fetch many pages outside the window. Gated on fixed_bq_sz > 1 so
+        # q=1 decode models remain untouched.
+        max_bkv_sz = None
+        if (
+            fixed_bq_sz is not None
+            and fixed_bq_sz > 1
+            and model_cfgs.sliding_window is not None
+        ):
+            max_bkv_sz = max(
+                bkv_stride,
+                serve_cfgs.page_size,
+                utils.align_to(model_cfgs.sliding_window, serve_cfgs.page_size),
+            )
         if fixed_bq_sz is not None or bq_stride > 0:
-            while (
-                calculate_vmem_usage(batch_size, n_buffer, bq_sz, bkv_sz)
-                < capped_vmem_limit_bytes
-            ):
+            while (max_bkv_sz is None or bkv_sz <= max_bkv_sz) and calculate_vmem_usage(
+                batch_size, n_buffer, bq_sz, bkv_sz
+            ) < capped_vmem_limit_bytes:
                 # Unless bq is a fixed value, we want to ensure bq size is the same as bkv
                 # size. When using causal masking, if bq size is larger than bkv size,
                 # entire kv tile can be masked out for some query tokens. Similarly, if
@@ -542,7 +559,7 @@ def calculate_block_sizes(
                 bkv_sz += bkv_stride
                 bq_sz += bq_stride
 
-            # Rollback one step since the last attempted value triggered OOM.
+            # Rollback one step since the last attempted value triggered OOM or cap.
             bkv_sz -= bkv_stride
             bq_sz -= bq_stride
 
@@ -680,7 +697,7 @@ def calculate_block_sizes(
         )
 
     decode_block_sizes = cover_whole_pages(
-        find_best_block_sizes(decode_batch_size, n_buffer, 1)
+        find_best_block_sizes(decode_batch_size, n_buffer, serve_cfgs.decode_query_size)
     )
     if serve_cfgs.transposed:
         prefill_block_sizes = _transposed_prefill_block_sizes(
@@ -702,7 +719,62 @@ def calculate_block_sizes(
     else:
         prefill_block_sizes = cover_whole_pages(prefill_block_sizes)
 
+    forced_bq = envs.SGLANG_TPU_FORCE_RPA_PREFILL_BQ.get()
+    if forced_bq is not None:
+        if serve_cfgs.transposed:
+            logger.warning(
+                "Ignoring SGLANG_TPU_FORCE_RPA_PREFILL_BQ=%s when transposed "
+                "prefill is enabled.",
+                forced_bq,
+            )
+        else:
+            bq = max(2, int(forced_bq))
+            prefill_block_sizes = dataclasses.replace(
+                prefill_block_sizes,
+                bq_sz=bq,
+                bq_c_sz=math.gcd(prefill_block_sizes.bq_c_sz, bq),
+            )
+
     return decode_block_sizes, prefill_block_sizes
+
+
+def _decode_smem_chunk_seqs(
+    serve_cfgs: configs.ServingConfigs,
+    decode_block_sizes: configs.BlockSizes,
+) -> int:
+    """Largest chunk size ``<= serve_cfgs.num_seqs`` whose SMEM scalar prefetch
+    fits within ``RpaConfigs.max_steps_ub``'s SMEM budget (``configs.py:298-314``).
+
+    When ``num_seqs * pages_per_seq`` exceeds the budget (e.g. ``bs=32`` at 1M
+    ctx / 4096 pages = 512 KiB), Mosaic spills SMEM and ``RPAd`` degrades 11-28x.
+    Chunking ``RpaCase.DECODE`` across ``num_seqs`` keeps each launch in SMEM
+    with identical aliasing and bit-exact outputs. Returns ``serve_cfgs.num_seqs``
+    (no chunking) when everything already fits.
+    """
+    num_seqs = serve_cfgs.num_seqs
+    if num_seqs <= 1:
+        return num_seqs
+    pages_per_seq = serve_cfgs.pages_per_seq
+    tpu_info = pltpu.get_tpu_info()
+    smem_limit_bytes = (
+        tpu_info.smem_capacity_bytes - 32 * 1024
+    ) * serve_cfgs.smem_fraction_limit_for_schedule_generation
+    # Reserve room for at least one `num_lanes`-step schedule (matching
+    # `RpaConfigs.max_steps_ub`'s lower bound in `configs.py:321-332`).
+    bkv_p_cache = max(1, decode_block_sizes.bkv_sz // serve_cfgs.page_size)
+    min_schedule_bytes = tpu_info.num_lanes * (
+        (28 + 12 * bkv_p_cache + 16) * decode_block_sizes.batch_size + 16
+    )
+    fixed_budget_bytes = max(0, smem_limit_bytes - min_schedule_bytes)
+    cp_extra = 1 if serve_cfgs.cp_group_size is not None else 0
+    per_seq_words = 2 + pages_per_seq + cp_extra
+    const_words = 5 + decode_block_sizes.batch_size + cp_extra
+    if (const_words + num_seqs * per_seq_words) * 4 <= fixed_budget_bytes:
+        return num_seqs
+    max_fit = int((fixed_budget_bytes // 4 - const_words) // per_seq_words)
+    if max_fit <= 1:
+        return 1
+    return 1 << (max_fit.bit_length() - 1)
 
 
 @jax.jit(
@@ -947,6 +1019,9 @@ def ragged_paged_attention(
             and attention_scope == configs.AttentionScope.FULL
             and cp_group_size is None
         ),
+        guard_new_kv=(
+            decode_query_size > 1 and kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+        ),
         mask_invalid_v=mask_invalid_v,
     )
 
@@ -995,48 +1070,105 @@ def ragged_paged_attention(
         else:
             effective_blocks = prefill_block_sizes or default_prefill
 
-        cfgs = configs.RpaConfigs(
-            block=effective_blocks,
-            model=model_cfgs,
-            serve=serve_cfgs,
-            vmem_limit_bytes=vmem_limit_bytes,
-            mode=mode,
-        )
-        cfgs.validate_inputs(
-            q=queries,
-            k=keys,
-            v=values,
-            kv_cache=kv_cache,
-            kv_lens=kv_lens,
-            page_indices=page_indices,
-            cu_q_lens=cu_q_lens,
-            distribution=distribution,
-            cp_rank=cp_rank,
-            kv_lens_global=kv_lens_global,
-        )
+        def _launch_one(
+            chunk_serve: configs.ServingConfigs,
+            chunk_cu_q_lens: jax.Array,
+            chunk_kv_lens: jax.Array,
+            chunk_page_indices: jax.Array,
+            chunk_distribution: jax.Array,
+            chunk_kv_lens_global: jax.Array | None,
+            o_cur: jax.Array,
+            kvc_cur: jax.Array,
+            lse_cur: jax.Array | None,
+        ):
+            cfgs = configs.RpaConfigs(
+                block=effective_blocks,
+                model=model_cfgs,
+                serve=chunk_serve,
+                vmem_limit_bytes=vmem_limit_bytes,
+                mode=mode,
+            )
+            cfgs.validate_inputs(
+                q=queries,
+                k=keys,
+                v=values,
+                kv_cache=kvc_cur,
+                kv_lens=chunk_kv_lens,
+                page_indices=chunk_page_indices,
+                cu_q_lens=chunk_cu_q_lens,
+                distribution=chunk_distribution,
+                cp_rank=cp_rank,
+                kv_lens_global=chunk_kv_lens_global,
+            )
 
-        schedule_hbm = schedule.generate_rpa_metadata(
-            cu_q_lens,
-            kv_lens,
-            distribution,
-            cfgs=cfgs,
-            skip_kv_update=skip_kv_update,
-            cp_rank=cp_rank,
-            kv_lens_global=kv_lens_global,
-        )
-        return kernel.rpa_kernel(
+            schedule_hbm = schedule.generate_rpa_metadata(
+                chunk_cu_q_lens,
+                chunk_kv_lens,
+                chunk_distribution,
+                cfgs=cfgs,
+                skip_kv_update=skip_kv_update,
+                cp_rank=cp_rank,
+                kv_lens_global=chunk_kv_lens_global,
+            )
+            return kernel.rpa_kernel(
+                chunk_cu_q_lens,
+                chunk_kv_lens,
+                chunk_page_indices,
+                schedule_hbm,
+                o_cur,
+                new_kv_hbm,
+                kvc_cur,
+                sink_table,
+                cfgs=cfgs,
+                lse_hbm=lse_cur,
+                cp_rank=cp_rank,
+                kv_lens_global=chunk_kv_lens_global,
+            )
+
+        if mode == configs.RpaCase.DECODE:
+            chunk_seqs = _decode_smem_chunk_seqs(serve_cfgs, effective_blocks)
+            if chunk_seqs < max_num_seqs:
+                pages_per_seq = serve_cfgs.pages_per_seq
+                o_cur, kvc_cur, lse_cur = o_hbm_alias_q_hbm, kv_cache, lse_hbm
+                d1 = distribution[1]
+                d2 = distribution[2]
+                for s0 in range(0, max_num_seqs, chunk_seqs):
+                    s1 = min(max_num_seqs, s0 + chunk_seqs)
+                    c_len = s1 - s0
+                    chunk_serve = dataclasses.replace(
+                        serve_cfgs,
+                        num_seqs=c_len,
+                        num_page_indices=c_len * pages_per_seq,
+                    )
+                    c_d1 = jnp.clip(d1 - s0, 0, c_len)
+                    c_d2 = jnp.clip(d2 - s0, 0, c_len)
+                    chunk_dist = jnp.array([0, c_d1, c_d2], dtype=jnp.int32)
+                    chunk_kv_global = (
+                        None if kv_lens_global is None else kv_lens_global[s0:s1]
+                    )
+                    o_cur, kvc_cur, lse_cur = _launch_one(
+                        chunk_serve,
+                        cu_q_lens[s0 : s1 + 1],
+                        kv_lens[s0:s1],
+                        page_indices[s0 * pages_per_seq : s1 * pages_per_seq],
+                        chunk_dist,
+                        chunk_kv_global,
+                        o_cur,
+                        kvc_cur,
+                        lse_cur,
+                    )
+                return o_cur, kvc_cur, lse_cur
+
+        return _launch_one(
+            serve_cfgs,
             cu_q_lens,
             kv_lens,
             page_indices,
-            schedule_hbm,
+            distribution,
+            kv_lens_global,
             o_hbm_alias_q_hbm,
-            new_kv_hbm,
             kv_cache,
-            sink_table,
-            cfgs=cfgs,
-            lse_hbm=lse_hbm,
-            cp_rank=cp_rank,
-            kv_lens_global=kv_lens_global,
+            lse_hbm,
         )
 
     if rpa_cases is None:
