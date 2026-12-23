@@ -239,11 +239,16 @@ class TestGapByteplaneCodec(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "out of bounds"):
             gap_byteplane.apply_gap_byteplane_zstd(dst, comp_oob, dtype_name="bfloat16")
 
-        # Oversized decompressed output rejected via max_output_size bound.
+        # Oversized decompressed output rejected for both embedded and unknown content sizes.
         packed_big = gap_byteplane.GAP_HEADER_STRUCT.pack(200, 4) + b"\x01" * (200 * 6)
-        comp_big = zstandard.ZstdCompressor(level=1).compress(packed_big)
-        with self.assertRaises(zstandard.ZstdError):
-            gap_byteplane.apply_gap_byteplane_zstd(dst, comp_big, dtype_name="bfloat16")
+        for write_size in (True, False):
+            comp_big = zstandard.ZstdCompressor(
+                level=1, write_content_size=write_size
+            ).compress(packed_big)
+            with self.assertRaisesRegex(ValueError, "exceeds limit"):
+                gap_byteplane.apply_gap_byteplane_zstd(
+                    dst, comp_big, dtype_name="bfloat16"
+                )
 
         # Non-contiguous 2D uint8 input rejected loudly.
         with self.assertRaisesRegex(ValueError, "1D C-contiguous uint8"):
@@ -774,15 +779,14 @@ class TestTpuDeltaReceiver(CustomTestCase):
             stale_raw,
         )
 
-        # Simulate an old writer paused right before acquiring t_lock when v=1 times out.
+        # Hold t_lock so the stale writer finishes Adler-32 and blocks right before mutation.
+        t_lock = receiver._tensor_locks["w"]
         entered_adler = threading.Event()
-        release_stale = threading.Event()
         orig_adler = tpu_delta_receiver.adler32_u32
 
-        def _paused_adler(data):
+        def _signal_adler(data):
             if bytes(data) == stale_raw:
                 entered_adler.set()
-                release_stale.wait(timeout=5.0)
             return orig_adler(data)
 
         receiver.begin_receive(
@@ -794,30 +798,37 @@ class TestTpuDeltaReceiver(CustomTestCase):
         )
         old_active = receiver._active_sync
         stale_err: list[BaseException] = []
-        with patch.object(tpu_delta_receiver, "adler32_u32", side_effect=_paused_adler):
-            t = threading.Thread(
-                target=lambda: _run_capture(
-                    lambda: receiver._apply_shard(old_active, bytearray(stale_payload)),
-                    stale_err,
+        with patch.object(tpu_delta_receiver, "adler32_u32", side_effect=_signal_adler):
+            t_lock.acquire()
+            try:
+                t = threading.Thread(
+                    target=lambda: _run_capture(
+                        lambda: receiver._apply_shard(
+                            old_active, bytearray(stale_payload)
+                        ),
+                        stale_err,
+                    )
                 )
-            )
-            t.start()
-            self.assertTrue(entered_adler.wait(timeout=2.0))
-            with self.assertRaises(TimeoutError):
-                receiver.install(target_version=1, timeout_s=0.05)
-
-            _anchor_single_tensor(
-                receiver,
-                stream_id=stream_id,
-                name="w",
-                tensor=recovered_w,
-                target_version=2,
-            )
-            release_stale.set()
+                t.start()
+                self.assertTrue(entered_adler.wait(timeout=2.0))
+                time.sleep(0.05)
+                # Pre-fix code sets mirror_mutated before acquiring t_lock.
+                self.assertFalse(old_active.mirror_mutated)
+                with self.assertRaises(TimeoutError):
+                    receiver.install(target_version=1, timeout_s=0.05)
+            finally:
+                t_lock.release()
             t.join(timeout=2.0)
 
         self.assertEqual(len(stale_err), 1)
         self.assertIsInstance(stale_err[0], RuntimeError)
+        _anchor_single_tensor(
+            receiver,
+            stream_id=stream_id,
+            name="w",
+            tensor=recovered_w,
+            target_version=2,
+        )
         self.assertTrue(torch.equal(receiver._mirror["w"], recovered_w))
         self.assertEqual(receiver.committed_version, 2)
 
@@ -876,18 +887,32 @@ class TestTpuDeltaReceiver(CustomTestCase):
             expected_senders=[0],
         )
         install_err: list[BaseException] = []
-        with socket.create_connection((host, int(port_s))) as _idle:
-            t = threading.Thread(
-                target=lambda: _run_capture(
-                    lambda: receiver.install(target_version=1, timeout_s=30.0),
-                    install_err,
+        entered_wait = threading.Event()
+        orig_wait = receiver._cond.wait
+
+        def _signal_wait(timeout=None):
+            entered_wait.set()
+            return orig_wait(timeout=timeout)
+
+        with socket.create_connection((host, int(port_s))) as idle:
+            idle.settimeout(2.0)
+            wait_deadline = time.monotonic() + 2.0
+            while not receiver._client_sockets and time.monotonic() < wait_deadline:
+                time.sleep(0.01)
+            self.assertTrue(receiver._client_sockets)
+            with patch.object(receiver._cond, "wait", side_effect=_signal_wait):
+                t = threading.Thread(
+                    target=lambda: _run_capture(
+                        lambda: receiver.install(target_version=1, timeout_s=30.0),
+                        install_err,
+                    )
                 )
-            )
-            t.start()
-            time.sleep(0.05)
-            receiver.shutdown()
-            t.join(timeout=2.0)
-            self.assertFalse(t.is_alive())
+                t.start()
+                self.assertTrue(entered_wait.wait(timeout=2.0))
+                receiver.shutdown()
+                t.join(timeout=2.0)
+                self.assertFalse(t.is_alive())
+            self.assertEqual(idle.recv(1), b"")
         self.assertEqual(len(install_err), 1)
         self.assertIn("shut down", str(install_err[0]))
 
@@ -899,15 +924,98 @@ class TestTpuDeltaReceiver(CustomTestCase):
             stream_id=stream_id,
         )
         self.addCleanup(receiver.shutdown)
-        _anchor_single_tensor(
-            receiver,
+        host, port_s = receiver.data_addr.rsplit(":", 1)
+        scalar = torch.tensor(3.5, dtype=torch.float32)
+        scalar_raw = _u8(scalar).tobytes()
+        receiver.begin_receive(
             stream_id=stream_id,
-            name="scalar",
-            tensor=torch.tensor(3.5, dtype=torch.float32),
+            base_version=gap_byteplane.FULL_BASE_VERSION,
             target_version=1,
+            is_full=True,
+            expected_senders=[0],
         )
+        with socket.create_connection((host, int(port_s))) as sock:
+            _send_shard(
+                sock,
+                stream_id=stream_id,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=1,
+                name="empty",
+                dtype_name="bfloat16",
+                global_shape=[0, 4],
+                dst_slice=None,
+                encoding=gap_byteplane.ENCODING_FULL_RAW,
+                body=b"",
+                adler32=gap_byteplane.adler32_u32(b""),
+            )
+            _send_shard(
+                sock,
+                stream_id=stream_id,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=1,
+                name="scalar",
+                dtype_name="float32",
+                global_shape=[],
+                dst_slice=None,
+                encoding=gap_byteplane.ENCODING_FULL_RAW,
+                body=scalar_raw,
+                adler32=gap_byteplane.adler32_u32(scalar_raw),
+            )
+            _send_done(
+                sock,
+                stream_id=stream_id,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=1,
+                sender_rank=0,
+                shard_count=2,
+            )
+        receiver.install(target_version=1, timeout_s=5.0)
         self.assertEqual(receiver.committed_version, 1)
         self.assertEqual(float(receiver._mirror["scalar"].item()), 3.5)
+
+    def test_handler_rejects_quantized_and_bool_version(self) -> None:
+        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        runner = SimpleNamespace(
+            model=model, model_config=SimpleNamespace(quantization="fp8")
+        )
+        ctx = PluginWeightUpdateContext(
+            runners=[("target", runner)], tp_rank=0, tp_size=1, state={}
+        )
+        payload = {
+            "controller_address": "127.0.0.1:1",
+            "job_name": "eng0",
+            "stream_id": uuid.uuid4().hex,
+            "weight_shapes": {"w": [4, 4]},
+            "weight_dtypes": {"w": "bfloat16"},
+        }
+        with (
+            patch.object(tpu_delta_handlers, "get_parallel", return_value=_parallel()),
+            patch.object(tpu_delta_handlers, "get_exec", return_value=_exec_config()),
+        ):
+            with self.assertRaisesRegex(ValueError, "unquantized BF16"):
+                tpu_delta_handlers.init_receiver(context=ctx, payload=payload)
+
+        receiver = _make_receiver(
+            {"w": [4, 4]}, {"w": "bfloat16"}, stream_id=payload["stream_id"]
+        )
+        self.addCleanup(receiver.shutdown)
+        ctx_ok = PluginWeightUpdateContext(
+            runners=[("target", SimpleNamespace(model=model))],
+            tp_rank=0,
+            tp_size=1,
+            state={tpu_delta_handlers._DELTA_RECEIVER_KEY: receiver},
+        )
+        with self.assertRaisesRegex(ValueError, "base_version"):
+            tpu_delta_handlers.begin_receive(
+                context=ctx_ok,
+                payload={
+                    "stream_id": payload["stream_id"],
+                    "base_version": True,
+                    "target_version": 1,
+                    "is_full": True,
+                    "expected_senders": [0],
+                },
+            )
 
     def test_handler_parallelism_validation(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)

@@ -30,14 +30,20 @@ def _target_runner(context: PluginWeightUpdateContext):
     )
 
 
-def init_receiver(*, context: PluginWeightUpdateContext, payload: dict[str, Any]) -> list[tuple[str, Any]]:
+def init_receiver(
+    *, context: PluginWeightUpdateContext, payload: dict[str, Any]
+) -> list[tuple[str, Any]]:
     if any(role != "target" for role, _ in context.runners):
-        raise ValueError("tpu-delta weight sync does not cover speculative draft models")
+        raise ValueError(
+            "tpu-delta weight sync does not cover speculative draft models"
+        )
 
     parallel = get_parallel()
     pp_size = int(parallel.pp_size)
     if pp_size != 1:
-        raise ValueError(f"tpu-delta weight sync does not support pipeline parallelism (pp_size={pp_size})")
+        raise ValueError(
+            f"tpu-delta weight sync does not support pipeline parallelism (pp_size={pp_size})"
+        )
     ep_size = int(parallel.moe_ep_size)
     ep_rank = int(parallel.moe_ep_rank)
     if ep_size not in (1, context.tp_size):
@@ -45,15 +51,24 @@ def init_receiver(*, context: PluginWeightUpdateContext, payload: dict[str, Any]
             f"tpu-delta weight sync requires ep_size in (1, tp_size={context.tp_size}), got ep_size={ep_size}"
         )
     if get_exec().moe.ep_join_mode == "scale":
-        raise ValueError("tpu-delta weight sync does not support elastic EP scale-up join (ep_join_mode='scale')")
+        raise ValueError(
+            "tpu-delta weight sync does not support elastic EP scale-up join (ep_join_mode='scale')"
+        )
     if ep_size > 1 and get_global_expert_location_metadata() is not None:
-        raise ValueError(f"tpu-delta weight sync does not support EPLB / expert location metadata with ep_size={ep_size}")
+        raise ValueError(
+            f"tpu-delta weight sync does not support EPLB / expert location metadata with ep_size={ep_size}"
+        )
 
+    runner = _target_runner(context)
+    quantization = getattr(getattr(runner, "model_config", None), "quantization", None)
+    if quantization is not None:
+        raise ValueError(
+            f"tpu-delta requires unquantized BF16 rollout engines, got quantization={quantization!r}"
+        )
     prev: TpuDeltaReceiver | None = context.state.pop(_DELTA_RECEIVER_KEY, None)
     if prev is not None:
         prev.shutdown()
 
-    runner = _target_runner(context)
     context.state[_DELTA_RECEIVER_KEY] = TpuDeltaReceiver(
         model=runner.model,
         controller_address=payload["controller_address"],
@@ -65,33 +80,45 @@ def init_receiver(*, context: PluginWeightUpdateContext, payload: dict[str, Any]
         tp_rank=context.tp_rank,
         ep_size=ep_size,
         ep_rank=ep_rank,
-        bind_ip=payload.get("bind_ip") or os.environ.get("POD_IP") or get_local_ip_auto(),
-        transfer_timeout_s=float(payload.get("transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S)),
+        bind_ip=payload.get("bind_ip")
+        or os.environ.get("POD_IP")
+        or get_local_ip_auto(),
+        transfer_timeout_s=float(
+            payload.get("transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S)
+        ),
     )
     return []
 
 
-def begin_receive(*, context: PluginWeightUpdateContext, payload: dict[str, Any]) -> list[tuple[str, Any]]:
+def begin_receive(
+    *, context: PluginWeightUpdateContext, payload: dict[str, Any]
+) -> list[tuple[str, Any]]:
     receiver: TpuDeltaReceiver | None = context.state.get(_DELTA_RECEIVER_KEY)
     if receiver is None:
-        raise RuntimeError("tpu_delta.begin_receive requires tpu_delta.init_receiver to run first")
+        raise RuntimeError(
+            "tpu_delta.begin_receive requires tpu_delta.init_receiver to run first"
+        )
     receiver.begin_receive(
         stream_id=payload["stream_id"],
-        base_version=int(payload["base_version"]),
-        target_version=int(payload["target_version"]),
-        is_full=bool(payload["is_full"]),
-        expected_senders=[int(r) for r in payload["expected_senders"]],
+        base_version=payload["base_version"],
+        target_version=payload["target_version"],
+        is_full=payload["is_full"],
+        expected_senders=payload["expected_senders"],
     )
     return []
 
 
-def install(*, context: PluginWeightUpdateContext, payload: dict[str, Any]) -> list[tuple[str, Any]]:
+def install(
+    *, context: PluginWeightUpdateContext, payload: dict[str, Any]
+) -> list[tuple[str, Any]]:
     receiver: TpuDeltaReceiver | None = context.state.get(_DELTA_RECEIVER_KEY)
     if receiver is None:
-        raise RuntimeError("tpu_delta.install requires tpu_delta.init_receiver to run first")
+        raise RuntimeError(
+            "tpu_delta.install requires tpu_delta.init_receiver to run first"
+        )
     raw_timeout = payload.get("timeout_s")
     return receiver.install(
-        target_version=int(payload["target_version"]),
+        target_version=payload["target_version"],
         timeout_s=None if raw_timeout is None else float(raw_timeout),
     )
 
