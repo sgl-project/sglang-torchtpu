@@ -256,8 +256,23 @@ class TpuPipelineTransport:
     def receive_batch(self, batch: ScheduleBatch):
         return self.wave.receive_batch(batch)
 
-    def end_iteration(self, tensors) -> None:
-        self.wave.end_iteration(tensors)
+    @property
+    def forwards(self) -> int:
+        return self.wave.forwards
+
+    @property
+    def sent(self) -> int:
+        return self.wave.sent
+
+    def end_iteration(self, tensors, *, wait_for_room: bool = True) -> None:
+        # Only the buffered hand-off can postpone its send-capacity wait.
+        if wait_for_room:
+            self.wave.end_iteration(tensors)
+        else:
+            self.wave.end_iteration(tensors, wait_for_room=False)
+
+    def wait_send_slot(self) -> None:
+        self.wave.wait_send_slot()
 
     def begin_control_step(
         self, slot: int, commit_work: Callable[[List[Any]], None]
