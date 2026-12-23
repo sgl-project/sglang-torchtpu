@@ -716,24 +716,28 @@ def run_attention_requests(k: KernelCtx, geo, l, n_req_live):
         rem_lo = jax.lax.shift_left(n_quads, 2)
         rem = n_req_live - rem_lo
 
-        # Every remainder request was already prefetched by kv_prologue_step (if n < 8)
-        # or by quad k = (rem_lo // 4) - 1 >= 1 (if n >= 8): skip_prefetch=True avoids
-        # emitting duplicate 46-way layer dispatch trees (~4,400 static bundles each).
-        # Pair-tail is gated to rem == 2 (e.g. bs=2, 6, 10, 14), which avoids adding
-        # a split pair+single path when rem == 3 (bs=15).
-        @pl.when(rem == 2)
+        # Every remainder request in [rem_lo, n_req_live) was already prefetched by
+        # kv_prologue_step (if n_req_live <= 8) or by quad (rem_lo // 4) - 1 >= 1
+        # (if n_req_live > 8): skip_prefetch=True avoids emitting duplicate 46-way
+        # layer dispatch trees (~4,400 static bundles each).
+        # Decompose rem in {0, 1, 2, 3} into an optional 2-request pair (rem >= 2,
+        # e.g. bs=10, 11, 14, 15) followed by an optional 1-request tail (rem & 1 != 0,
+        # at j = rem_lo for rem == 1 or j = rem_lo + 2 for rem == 3). Both rem_lo and
+        # rem_lo + 2 are even, keeping r0 = j * 4 8-row aligned for paired writes.
+        @pl.when(rem >= 2)
         def _():
             _request_swa_pair_body(k, geo, l, rem_lo, n_req_live, skip_prefetch=True)
 
-        @pl.when(rem != 2)
+        @pl.when(jnp.bitwise_and(rem, 1) != 0)
         def _():
-            def rem_loop(j, carry):
-                _request_swa_attention_body(
-                    k, geo, l, j, n_req_live, skip_prefetch=True
-                )
-                return carry
-
-            jax.lax.fori_loop(rem_lo, n_req_live, rem_loop, 0)
+            _request_swa_attention_body(
+                k,
+                geo,
+                l,
+                rem_lo + jnp.bitwise_and(rem, 2),
+                n_req_live,
+                skip_prefetch=True,
+            )
 
         return
     if _use_swa_2req(k, geo):
@@ -4261,6 +4265,15 @@ def _request_swa_pair_body(
     ``dma.hbm_to_vmem`` when ``c.kv_ring_fp8`` is active, and barrier-free spill-free
     16-stage ``q == 8`` execution (with ``q_cur`` and dual ``ac_e, ac_o`` in registers and
     single-slot ``w2`` backing for ``pb`` and row-split ``lsum``).
+
+    Args:
+        k: KernelCtx for the active decode/verify step.
+        geo: SWA layer geometry (chunk pages, ring depth).
+        l: Layer index.
+        j0: First request index of the pair (must be even so ``r0 = j0 * q`` is 8-row aligned).
+        n_req_live: Number of live requests in the current step.
+        skip_prefetch: When True, skip issuing lookahead KV DMAs (used for quad-loop tail
+            requests whose windows were already prefetched by the prologue or prior quad).
     """
     S = k.S
     c = k.c
