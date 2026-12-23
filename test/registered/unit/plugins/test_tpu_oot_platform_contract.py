@@ -226,13 +226,33 @@ class TestTpuOOTPlatformContract(CustomTestCase):
 
     # -- DSA / sparse attention -------------------------------------------
 
-    def test_dsa_kv_pool_cls_fails_with_a_tpu_specific_message(self):
-        """Mode B has no DSA pool yet; the refusal must name TPU, not be the base stub."""
+    def test_dsa_kv_pool_cls_matches_in_tree_platform(self):
+        """Mode B inherits the TPU DSA KV pool selection for both non-DCP and DCP."""
+        from types import SimpleNamespace
+
+        from sglang_tpu.kv_pool import (
+            TpuDcpSplitMLATokenToKVPool,
+            TpuSplitMLATokenToKVPool,
+        )
+
         owner = _defining_class(self.TpuOOTPlatform, "get_dsa_kv_pool_cls")
         self.assertIn(owner, self.tpu_owned)
-        with self.assertRaises(NotImplementedError) as caught:
-            self.platform.get_dsa_kv_pool_cls()
-        self.assertIn("TPU", str(caught.exception))
+
+        in_tree = self.TpuSRTPlatform()
+        for attn_dcp_size, expected in (
+            (1, TpuSplitMLATokenToKVPool),
+            (2, TpuDcpSplitMLATokenToKVPool),
+        ):
+            with (
+                self.subTest(attn_dcp_size=attn_dcp_size),
+                patch(
+                    "sglang.srt.runtime_context.get_parallel",
+                    return_value=SimpleNamespace(attn_dcp_size=attn_dcp_size),
+                ),
+            ):
+                oot_cls = self.platform.get_dsa_kv_pool_cls()
+                self.assertIs(oot_cls, expected)
+                self.assertIs(oot_cls, in_tree.get_dsa_kv_pool_cls())
 
     # -- speculative decoding ---------------------------------------------
 
@@ -261,8 +281,9 @@ class TestTpuOOTPlatformContract(CustomTestCase):
     def test_claimed_draft_backends_are_registered(self):
         from sglang_tpu.platform import _SUPPORTED_DRAFT_ATTENTION_BACKENDS
 
+        registered = self._registered_draft_backends()
         missing = _SUPPORTED_DRAFT_ATTENTION_BACKENDS - (
-            self._draft_backend_keys() | self._registered_draft_backends()
+            self._draft_backend_keys() | registered
         )
         self.assertEqual(
             missing,
@@ -270,6 +291,17 @@ class TestTpuOOTPlatformContract(CustomTestCase):
             "claimed draft backends neither draft_utils nor the plugin's draft "
             f"registry provides: {sorted(missing)}",
         )
+        for backend in (
+            "pallas_tpu_rpa_v3",
+            "pallas_tpu_rpa_batched",
+            "pallas_tpu_mla",
+        ):
+            with self.subTest(backend=backend):
+                self.assertTrue(
+                    self.platform.supports_speculative_draft_attention_backend(
+                        "DFLASH", backend
+                    )
+                )
 
     def test_default_draft_backend_matches_the_core_default(self):
         """Must match the in-tree default in speculative_hook.py."""
@@ -340,14 +372,40 @@ class TestTpuOOTPlatformContract(CustomTestCase):
 
     # -- activation and packaging -----------------------------------------
 
-    def test_activate_declines_unless_selected_by_name(self):
-        from sglang_tpu import activate
+    def test_activate_answers_auto_discovery_and_tpu_oot(self):
+        import logging
 
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("SGLANG_PLATFORM", None)
+        from sglang_tpu import PLATFORM_CLASS_PATH, activate
+
+        for selected in (None, "", "tpu_oot"):
+            with (
+                self.subTest(platform=selected, installed=True),
+                _platform_env(selected),
+                _torch_tpu_installed(True),
+            ):
+                self.assertEqual(activate(), PLATFORM_CLASS_PATH)
+
+        with _platform_env("tpu"), _torch_tpu_installed(True):
             self.assertIsNone(activate())
-        with patch.dict(os.environ, {"SGLANG_PLATFORM": "tpu"}):
+
+        # Unset or empty SGLANG_PLATFORM on a non-TPU host must stay silent;
+        # explicit SGLANG_PLATFORM=tpu_oot warns when torch_tpu is absent.
+        for selected in (None, ""):
+            with (
+                self.subTest(platform=selected, installed=False),
+                _platform_env(selected),
+                _torch_tpu_installed(False),
+                self.assertNoLogs("sglang_tpu", level=logging.WARNING),
+            ):
+                self.assertIsNone(activate())
+
+        with (
+            _platform_env("tpu_oot"),
+            _torch_tpu_installed(False),
+            self.assertLogs("sglang_tpu", level=logging.WARNING) as logs,
+        ):
             self.assertIsNone(activate())
+        self.assertTrue(any("tpu_oot" in msg for msg in logs.output))
 
     def test_advertised_class_path_resolves_to_this_class(self):
         import pkgutil
@@ -371,8 +429,8 @@ class TestTpuOOTPlatformContract(CustomTestCase):
             "sglang_tpu:activate_intree",
         )
 
-    def test_in_tree_entry_point_serves_mode_a_whenever_torch_tpu_is_installed(self):
-        """Mode A answers auto-discovery and an explicit SGLANG_PLATFORM=tpu alike."""
+    def test_in_tree_entry_point_serves_mode_a_only_when_selected(self):
+        """Mode A answers only an explicit SGLANG_PLATFORM=tpu; mode B owns auto-discovery."""
         import pkgutil
 
         from sglang_tpu import INTREE_PLATFORM_CLASS_PATH, activate_intree
@@ -380,11 +438,14 @@ class TestTpuOOTPlatformContract(CustomTestCase):
         cls = pkgutil.resolve_name(INTREE_PLATFORM_CLASS_PATH)
         self.assertIs(cls, self.TpuSRTPlatform)
         self.assertEqual(cls._enum, self.PlatformEnum.TPU)
-        for selected in (None, "tpu", "tpu_oot"):
+        with _platform_env("tpu"):
+            with _torch_tpu_installed(True):
+                self.assertEqual(activate_intree(), INTREE_PLATFORM_CLASS_PATH)
+            with _torch_tpu_installed(False):
+                self.assertIsNone(activate_intree())
+        for selected in (None, "", "tpu_oot"):
             with self.subTest(platform=selected), _platform_env(selected):
                 with _torch_tpu_installed(True):
-                    self.assertEqual(activate_intree(), INTREE_PLATFORM_CLASS_PATH)
-                with _torch_tpu_installed(False):
                     self.assertIsNone(activate_intree())
 
     def test_core_metadata_names_no_tpu_entry_point(self):
@@ -398,15 +459,10 @@ class TestTpuOOTPlatformContract(CustomTestCase):
         self.assertNotIn(PLUGINS_GROUP, core_bazel)
 
     def test_bazel_dist_info_matches_the_packaging_metadata(self):
-        """Bazel's sglang-tpu dist-info is the mode-A subset of pyproject.toml."""
-        from sglang_tpu import ENTRY_POINT_NAME
-
+        """Bazel's sglang-tpu dist-info matches pyproject.toml's entry points."""
         declared: dict[str, set[str]] = {}
         for ep in _declared_entry_points("pyproject.toml", "sglang-tpu"):
-            if ep.group in (PLATFORM_GROUP, PLUGINS_GROUP):
-                if (ep.group, ep.name) == (PLATFORM_GROUP, ENTRY_POINT_NAME):
-                    continue
-                declared.setdefault(ep.group, set()).add(f"{ep.name} = {ep.value}")
+            declared.setdefault(ep.group, set()).add(f"{ep.name} = {ep.value}")
 
         with open(os.path.join(_REPO_ROOT, "BUILD.bazel"), encoding="utf-8") as f:
             tree = ast.parse(f.read(), filename="BUILD.bazel")
@@ -430,6 +486,7 @@ class TestTpuOOTPlatformContract(CustomTestCase):
         self.assertIsNotNone(bazel_eps, "//:tpu_dist_info is gone")
         self.assertEqual(bazel_eps, declared)
         self.assertIn("tpu = sglang_tpu:activate_intree", bazel_eps[PLATFORM_GROUP])
+        self.assertIn("tpu_oot = sglang_tpu:activate", bazel_eps[PLATFORM_GROUP])
         self.assertIn(
             "tpu_oot_hooks = sglang_tpu.hooks:register", bazel_eps[PLUGINS_GROUP]
         )
@@ -694,7 +751,7 @@ class TestTpuPluginHooksLoad(CustomTestCase):
         from sglang_tpu.tpu_platform import TpuSRTPlatform
 
         expected = {
-            None: TpuSRTPlatform,
+            None: TpuOOTPlatform,
             "tpu": TpuSRTPlatform,
             "tpu_oot": TpuOOTPlatform,
         }

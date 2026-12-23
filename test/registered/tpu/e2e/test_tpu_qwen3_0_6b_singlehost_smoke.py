@@ -53,8 +53,8 @@ class TestTpuQwen306bSinglehostSmoke(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        # setdefault: mode B runs these suites with SGLANG_PLATFORM=tpu_oot.
-        os.environ.setdefault("SGLANG_PLATFORM", "tpu")
+        # setdefault: default to mode B (tpu_oot); callers may still override with tpu.
+        os.environ.setdefault("SGLANG_PLATFORM", "tpu_oot")
         cls.model = MODEL
         cls.base_url = chip_url_for_test()
         pin_env, pin_args = chip_pin_for_test()

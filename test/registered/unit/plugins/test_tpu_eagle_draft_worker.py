@@ -14,11 +14,20 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_flags
+from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.compilation.compiled_forward_shim import (
+    CompiledForwardShim,
+    in_model_forward_active,
+)
+from sglang_tpu.compilation.spec_decode_compile_policy_eagle3 import (
+    SpecDecoderTpuCompilePolicy,
+)
 from sglang_tpu.eagle_worker_tpu import (
     TpuEagleDraftWorker,
     TpuEagleWorker,
@@ -224,6 +233,80 @@ class TestTpuEagleFusedDraft(CustomTestCase):
         self.assertEqual(calls[1][4].item(), 21)
         self.assertEqual(calls[0][5].item(), 5)
         self.assertEqual(calls[1][5].item(), 6)
+
+    def test_fused_draft_compiles_as_one_graph(self):
+        # Observe the context outside the traced Python, without adding a graph break.
+        captures = []
+        executions = []
+
+        def backend(graph, example_inputs):
+            captures.append(in_model_forward_active())
+
+            def run(*args):
+                executions.append(in_model_forward_active())
+                return graph(*args)
+
+            return run
+
+        def model_forward(input_ids, positions, forward_batch):
+            # Flip each binary token, so the last proposal depends on both forwards.
+            return LogitsProcessorOutput(
+                next_token_logits=torch.stack(
+                    (input_ids, 1 - input_ids), dim=1
+                ).float(),
+                hidden_states=forward_batch.spec_info.hidden_states + 1,
+            )
+
+        worker = _make_worker(TpuEagleDraftWorker, num_steps=3, num_draft_tokens=4)
+        worker.hot_token_id = None
+        worker.draft_attn_backend = SimpleNamespace(
+            attn_backends=[SimpleNamespace(speculative_step_id=i) for i in range(2)]
+        )
+        policy = object.__new__(SpecDecoderTpuCompilePolicy)
+        policy.tracer = "dynamo"
+        policy.backend = backend
+        worker.draft_runner = policy.model_runner = SimpleNamespace(
+            compile_policy=policy,
+            is_draft_worker=True,
+            token_to_kv_pool=SimpleNamespace(layer_transfer_counter=None),
+        )
+        policy.compiled_forward_shim = CompiledForwardShim(model_forward, policy=policy)
+        worker.draft_runner.model = SimpleNamespace(
+            forward=policy.compiled_forward_shim
+        )
+        spec = EagleDraftInput(
+            topk_p=torch.ones(2, 1),
+            topk_index=torch.tensor([[0], [1]]),
+            hidden_states=torch.zeros(2, 2),
+            bonus_tokens=torch.tensor([7, 8]),
+        )
+        spec.keep_outputs_padded = True
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=2,
+            input_ids=spec.bonus_tokens,
+            req_pool_indices=torch.arange(2),
+            seq_lens=torch.tensor([5, 10]),
+            seq_lens_sum=15,
+            positions=torch.tensor([5, 10]),
+            out_cache_loc=torch.arange(6),
+            spec_info=spec,
+        )
+        self.assertFalse(in_model_forward_active())
+        tree = worker._fused_draft_forward(batch)
+        self.assertFalse(in_model_forward_active())
+        expected = (
+            torch.empty(0, dtype=torch.bool),
+            torch.tensor([[5, 6, 7, 8], [10, 11, 12, 13]]),
+            torch.arange(8).view(2, 4),
+            torch.tensor([[1, 2, 3, -1]] * 2),
+            torch.full((2, 4), -1),
+            torch.tensor([[7, 0, 1, 0], [8, 1, 0, 1]]),
+        )
+        torch.testing.assert_close(tree, expected, rtol=0, atol=0)
+        self.assertEqual(len(captures), 1)
+        self.assertEqual(captures, [True])
+        self.assertEqual(executions, [True])
 
     def test_fused_forward_builds_topk1_chain(self):
         worker = _make_worker(TpuEagleDraftWorker, num_steps=3, num_draft_tokens=4)

@@ -74,7 +74,7 @@ case "$BENCHMARK" in
     *) echo "ERROR: BENCHMARK must be gsm8k or mmlu, got '$BENCHMARK'"; exit 2 ;;
 esac
 
-export SGLANG_PLATFORM=tpu
+export SGLANG_PLATFORM="${SGLANG_PLATFORM:-tpu_oot}"
 export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
 unset TPU_VISIBLE_CHIPS TPU_CHIPS_PER_HOST_BOUNDS TPU_HOST_BOUNDS 2>/dev/null || true
 

@@ -42,9 +42,22 @@ class WarmupQueue:
                     "SPMD verification requires initialized distributed workers"
                 )
             return
-        parallel = get_parallel() if group is None else None
-        if parallel is not None:
-            group = parallel.tp_group.cpu_group
+        if group is None:
+            parallel = get_parallel()
+            # Under DP attention a shared graph may run only on its attention
+            # group's devices (a program of attention-group collectives gets
+            # that group's device assignment), so an owner's executable is
+            # valid only inside its own group: share within it.
+            group = (
+                parallel.attn_tp_group.cpu_group
+                if parallel.attn_dp_size > 1
+                else parallel.tp_group.cpu_group
+            )
+            # Verification can create a world group, so all TP ranks must agree
+            # on the mode even when they share executables in smaller groups.
+            mode_group = parallel.tp_group.cpu_group
+        else:
+            mode_group = group
         graph = get_exec().graph
         save_dir = graph.unsafe_save_torch_compile_bundle
         load_dir = graph.unsafe_load_torch_compile_bundle
@@ -55,18 +68,13 @@ class WarmupQueue:
         use_spmd_compile = graph.use_spmd_compile
         # Agree before compiler construction can enter mode-specific collectives.
         mode = (self.verify, use_spmd_compile)
-        modes = [None] * dist.get_world_size(group)
-        dist.all_gather_object(modes, mode, group=group)
+        modes = [None] * dist.get_world_size(mode_group)
+        dist.all_gather_object(modes, mode, group=mode_group)
         if any(peer != mode for peer in modes):
             raise ValueError("SPMD compilation flags differ across TPU ranks")
         if self.verify and not use_spmd_compile:
             raise ValueError("SPMD verification requires --use-spmd-compile")
         if use_spmd_compile:
-            # Agree on flags across TP first. An attention collective can bind
-            # an executable to its subgroup's devices, so only verify and share
-            # within that subgroup unless the caller supplied a group.
-            if parallel is not None and parallel.attn_dp_size > 1:
-                group = parallel.attn_tp_group.cpu_group
             self.spmd_compiler = SPMDCompiler(group, verify_spmd_safe=self.verify)
 
     def wait(self) -> None:

@@ -300,7 +300,7 @@ jobs:
       run_name: stage-a-test-tpu-unit-${{ matrix.run_suffix }}
       # 30-minute per-shard execution budget by default; the E2E suite has its own below.
       execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_UNIT_SHARD_BUDGET_MINUTES || '30') }}
-      # The PR gate runs the plugin platform (mode B); nightly lanes cover mode A.
+      # Run the PR gate on the plugin platform (mode B).
       platform: tpu_oot
       # Most unit tests are registered chips=1 and run four at a time, each
       # pinned to one chip of the slice. Whole-node tests follow sequentially.

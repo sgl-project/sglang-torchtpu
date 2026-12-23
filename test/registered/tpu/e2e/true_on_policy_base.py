@@ -52,7 +52,7 @@ class TrueOnPolicyTestCase(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        os.environ.setdefault("SGLANG_PLATFORM", "tpu")
+        os.environ.setdefault("SGLANG_PLATFORM", "tpu_oot")
         cls._env_stack = ExitStack()
         flags = [
             envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY,
