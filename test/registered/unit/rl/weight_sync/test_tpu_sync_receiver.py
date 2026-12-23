@@ -564,10 +564,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
 
         def _fake_agree(outputs, obj, group):
             self.assertIs(group, cpu_group)
-            if isinstance(obj, tuple):
-                outputs[:] = [(obj[0], None), obj]
-            else:
-                outputs[:] = [None, obj]
+            outputs[:] = [(obj[0], None), obj]
 
         with (
             patch.object(
@@ -640,10 +637,8 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
 
             def _peer_failed(outputs, obj, group):
                 self.assertIs(group, cpu_group)
-                if isinstance(obj, tuple):
-                    outputs[:] = [(obj[0], None), obj]
-                else:
-                    outputs[:] = ["tp_rank=0: timed out", obj]
+                peer_err = "tp_rank=0: timed out" if obj[0] is None else None
+                outputs[:] = [(obj[0], peer_err), obj]
 
             with patch.object(
                 tpu_sync_receiver.dist,
@@ -662,11 +657,9 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
 
             def _capture_local(outputs, obj, group):
                 self.assertIs(group, cpu_group)
-                if isinstance(obj, tuple):
-                    outputs[:] = [(obj[0], None), obj]
-                else:
-                    seen_local.append(obj)
-                    outputs[:] = [None, obj]
+                if obj[1] is not None:
+                    seen_local.append(obj[1])
+                outputs[:] = [(obj[0], None), obj]
 
             with (
                 patch.object(
@@ -706,11 +699,9 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
 
         def _capture_local(outputs, obj, group):
             self.assertIs(group, cpu_group)
-            if isinstance(obj, tuple):
-                outputs[:] = [obj, (obj[0], None)]
-            else:
-                seen_local.append(obj)
-                outputs[:] = [obj, None]
+            if obj[1] is not None:
+                seen_local.append(obj[1])
+            outputs[:] = [obj, (obj[0], None)]
 
         with (
             patch.object(
@@ -1107,7 +1098,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             ),
             patch.object(handlers, "get_exec", return_value=_exec_config()),
             patch.object(
-                handlers.dist,
+                tpu_sync_receiver.dist,
                 "all_gather_object",
                 side_effect=_fake_entry_agree,
             ),

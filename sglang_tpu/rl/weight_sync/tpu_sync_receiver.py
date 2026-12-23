@@ -173,6 +173,34 @@ def unroll_grouped_expert(
     return out
 
 
+def agree_across_tp(
+    cpu_group: Any,
+    *,
+    tp_size: int,
+    tp_rank: int,
+    local_error: BaseException | None,
+    action: str,
+    state: Any = None,
+) -> list[Any]:
+    """Exchange `(state, error)` over CPU Gloo; re-raise locally or fail peers."""
+    if cpu_group is None:
+        if local_error is not None:
+            raise local_error
+        raise ValueError(f"{action} with tp_size={tp_size} requires tp_cpu_group")
+    payloads: list[tuple[Any, str | None]] = [(None, None)] * tp_size
+    err_msg = None if local_error is None else f"tp_rank={tp_rank}: {local_error}"
+    dist.all_gather_object(payloads, (state, err_msg), group=cpu_group)
+    if local_error is not None:
+        raise local_error
+    peer_errors = [err for _, err in payloads if err is not None]
+    if peer_errors:
+        raise RuntimeError(
+            f"Skipping {action} because peer TP rank(s) failed: "
+            f"{'; '.join(peer_errors)}"
+        )
+    return [item for item, _ in payloads]
+
+
 class TpuSyncReceiver:
     """Per-rank tpu-sync receiver owned by SGLang's PluginWeightUpdateContext state."""
 
@@ -444,28 +472,18 @@ class TpuSyncReceiver:
             local_error = exc
 
         if self._tp_gathered_count:
-            # Agree on pre-gather readiness over CPU Gloo so one failed rank
-            # cannot leave peers blocked in an ICI all_gather_into_tensor.
-            errors: list[str | None] = [None] * self._tp_size
-            dist.all_gather_object(
-                errors,
-                (
-                    None
-                    if local_error is None
-                    else f"tp_rank={self._tp_rank}: {local_error}"
-                ),
-                group=self._tp_cpu_group,
-            )
-            if local_error is not None:
-                raise local_error
-            peer_errors = [err for err in errors if err is not None]
-            if peer_errors:
+            try:
+                agree_across_tp(
+                    self._tp_cpu_group,
+                    tp_size=self._tp_size,
+                    tp_rank=self._tp_rank,
+                    local_error=local_error,
+                    action="TP all_gather",
+                )
+            except BaseException:
                 gathered_outputs.clear()
                 gathered_inputs.clear()
-                raise RuntimeError(
-                    "Skipping TP all_gather because peer TP rank(s) failed before "
-                    f"gather: {'; '.join(peer_errors)}"
-                )
+                raise
         elif local_error is not None:
             raise local_error
 

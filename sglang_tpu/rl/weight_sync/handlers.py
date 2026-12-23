@@ -7,8 +7,6 @@ import logging
 import os
 from typing import Any
 
-import torch.distributed as dist
-
 from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.managers.scheduler_components.weight_updater import (
     PluginWeightUpdateContext,
@@ -18,6 +16,7 @@ from sglang.srt.utils.network import get_local_ip_auto
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
     TpuSyncReceiver,
+    agree_across_tp,
 )
 
 logger = logging.getLogger(__name__)
@@ -127,64 +126,34 @@ def install(
     """
     receiver: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)
     local_exc: Exception | None = None
-    tp_gathered_count = -1
-    sync_uuid: Any = None
-    timeout_s: float | None = None
-    try:
-        if receiver is None:
-            raise RuntimeError(
-                "tpu_sync.install requires tpu_sync.init_receiver to run first"
-            )
-        tp_gathered_count = receiver.tp_gathered_count
-        sync_uuid = payload.get("sync_uuid")
-        raw_timeout = payload.get("timeout_s")
-        timeout_s = None if raw_timeout is None else float(raw_timeout)
-    except Exception as exc:
-        local_exc = exc
-
-    if context.tp_size > 1:
-        # Agree on handler readiness on tp_cpu_group before receive_weights() runs
-        # its own pre-gather collective on the same group; otherwise a rank failing
-        # here (e.g. missing receiver after a failed init_receiver) would skip that
-        # collective and misalign _agree_across_tp_ranks() into a permanent hang.
-        tp_cpu_group = get_parallel().tp_group.cpu_group
-        if tp_cpu_group is None:
-            if local_exc is not None:
-                raise local_exc
-            raise ValueError(
-                f"tpu_sync.install with tp_size={context.tp_size} requires tp_cpu_group"
-            )
-        states: list[tuple[int, str | None]] = [(-1, None)] * context.tp_size
-        dist.all_gather_object(
-            states,
-            (
-                tp_gathered_count,
-                (
-                    None
-                    if local_exc is None
-                    else f"tp_rank={context.tp_rank}: {local_exc}"
-                ),
-            ),
-            group=tp_cpu_group,
+    if receiver is None:
+        local_exc = RuntimeError(
+            "tpu_sync.install requires tpu_sync.init_receiver to run first"
         )
-        if local_exc is not None:
-            raise local_exc
-        peer_errors = [err for _, err in states if err is not None]
-        if peer_errors:
-            raise RuntimeError(
-                "Skipping tpu_sync.install because peer TP rank(s) failed before "
-                f"receive: {'; '.join(peer_errors)}"
-            )
-        if any(count != tp_gathered_count for count, _ in states):
+    if context.tp_size > 1:
+        # Sync before receive_weights() runs its own tp_cpu_group collective so a
+        # missing receiver cannot misalign _agree_across_tp_ranks().
+        counts = agree_across_tp(
+            get_parallel().tp_group.cpu_group,
+            tp_size=context.tp_size,
+            tp_rank=context.tp_rank,
+            local_error=local_exc,
+            action="tpu_sync.install",
+            state=-1 if receiver is None else receiver.tp_gathered_count,
+        )
+        if len(set(counts)) != 1:
             raise RuntimeError(
                 "Skipping tpu_sync.install because TP ranks disagree on "
-                f"tp_gathered_count: {[count for count, _ in states]}"
+                f"tp_gathered_count: {counts}"
             )
     elif local_exc is not None:
         raise local_exc
 
     assert receiver is not None
-    return receiver.receive_weights(sync_uuid=sync_uuid, timeout_s=timeout_s)
+    return receiver.receive_weights(
+        sync_uuid=payload.get("sync_uuid"),
+        timeout_s=payload.get("timeout_s"),
+    )
 
 
 WEIGHT_UPDATE_HANDLERS = {
