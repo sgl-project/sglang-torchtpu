@@ -2635,20 +2635,19 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
     win = owner_window_rows(c)
     # All expert DMAs for this layer complete before y_rs/combine, so S["w2"][0]
-    # ([64, He] u32 = [8*K, He] f32, 8-row aligned) is free as 8-row yn staging.
+    # ([64, He] u32 = [8*K, He] f32, 8-row aligned) is free as yn staging for both
+    # INT8 and BF16 collective packing across Rc in {4, 6} and multiples of 8.
     use_mxu_combine = bool(
         vy >= 2
         and c.combine_loop
-        and Rc >= 8
-        and Rc % 8 == 0
-        and R >= 64
+        and R >= 32
+        and (Rc in (4, 6) or (Rc >= 8 and Rc % 8 == 0))
         and K == 8
         and He == 4096
         and S["w2"].shape[1] >= 8 * K
         and S["w2"].shape[2] >= He
         and c.row_tile
         and c.tiled_vmem_pads
-        and coll_fp8_mode(c) >= 1
     )
 
     def _fill_wk_s(w0_row):
@@ -2894,7 +2893,23 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     )
                     return sub_carry_
 
-                if y_stripe_pipe:
+                if Rc < 8:
+                    jax.lax.fori_loop(
+                        0,
+                        Rc,
+                        lambda sub, sc: _combine_sub_row(0, sub, sc),
+                        0,
+                    )
+                    _mxu_combine_group8_pack_u(
+                        w2_stage,
+                        S["wsel_v"],
+                        me * Rc,
+                        u_dst,
+                        0,
+                        c,
+                        n_rows=Rc,
+                    )
+                elif y_stripe_pipe:
                     stripes_per_g = 8 // y_r_str
 
                     def combine_group8_striped(g, carry_):
