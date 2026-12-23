@@ -39,7 +39,6 @@ from typing import List, Optional
 import msgspec
 import torch
 
-from sglang.srt.compilation.compiled_op import compiled_op
 from sglang.srt.configs.inkling import InklingConvStateShape
 from sglang.srt.configs.mamba_utils import (
     BaseLinearStateParams,
@@ -47,6 +46,7 @@ from sglang.srt.configs.mamba_utils import (
 )
 from sglang.srt.mem_cache.memory_pool import MambaPool, get_tensor_size_bytes
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+from sglang_tpu.compilation.compiled_op import compiled_op
 from sglang_tpu.compilation.tensor_rebind import rebind_tensor
 from sglang_tpu.host_upload import upload
 
@@ -406,7 +406,7 @@ class TpuMambaPool(MambaPool):
 
     def warmup_snapshot_checkpoints(self, batch_size: int, track_grid: int) -> None:
         """Compile and load the post-verify radix snapshot for one padded batch size."""
-        from sglang.srt.compilation.compiled_op import warmup_compiled_op
+        from sglang_tpu.compilation.compiled_op import warmup_compiled_op
         from sglang_tpu.mamba_state_copy import copy_bucket_size
 
         req_pool_indices = torch.zeros(

@@ -15,7 +15,7 @@ import time
 
 import torch
 
-from sglang.srt.compilation.compiled_op import compiled_op, warmup_compiled_op
+from sglang_tpu.compilation.compiled_op import compiled_op, warmup_compiled_op
 from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)

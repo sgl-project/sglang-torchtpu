@@ -12,7 +12,7 @@ from typing import Any
 
 import torch
 
-from sglang.srt.compilation.compiled_op import compiled_op
+from sglang_tpu.compilation.compiled_op import compiled_op
 from sglang_tpu.dflash_utils_tpu import select_dflash_verify_cache_locs_tpu
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
