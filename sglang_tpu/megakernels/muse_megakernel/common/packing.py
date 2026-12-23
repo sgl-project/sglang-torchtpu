@@ -632,6 +632,34 @@ def untiled_y_chip_perm(c: MKConfig) -> bool:
     )
 
 
+def tiled_y_chip_perm(c: MKConfig) -> bool:
+    """Whether row-tiled TP=8 interleaves logical Y row blocks across the 4 TPU7x chips.
+
+    Mirrors ``untiled_y_chip_perm`` when logical row block 6 (which maps to chip 3's
+    even core under identity ownership) is empty or partial
+    (``rows_per_req < max_live < (tp - 1) * rows_per_dev``). Placing logical blocks
+    ``0..3`` on even cores ``(0, 2, 4, 6)`` and ``4..7`` on odd cores ``(1, 3, 5, 7)``
+    gives every chip a full live block on its even core, so dead/partial odd cores end
+    their expert loop on an on-chip D2D partner send instead of exposing a 1-hop ICI
+    ``y_rs`` transfer at the tail of MoE (e.g. ``bs=9`` at ``R=48`` where both cores
+    of chip 3 were previously dead).
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    max_live = c.n_req * c.rows_per_req
+    return bool(
+        c.row_tile > 0
+        and c.tp == 8
+        and c.coll_order == "xor"
+        and not c.tiled_pair_y
+        and c.tiled_vmem_pads
+        and c.tiled_vmem_y >= 2
+        and c.rows < 256
+        and c.rows_per_req < max_live < (c.tp - 1) * c.rows_per_dev
+    )
+
+
 def y_rank_of_block(b, chip_perm: bool):
     """Map logical row block ``b`` (0..7) to owning TP rank (0..7).
 
