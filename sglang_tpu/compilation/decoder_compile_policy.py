@@ -87,6 +87,7 @@ from sglang_tpu.cp_forward import (
 from sglang_tpu.cp_layout import warmup_request_lengths
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
+from sglang_tpu.fused_eager import launch_pending
 from sglang_tpu.host_padding import (
     ordinary_compiled_forward,
 )
@@ -1255,6 +1256,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 device=self.model_runner.device,
             )
         else:
+            self._stage_host_padded_rows(forward_batch)
             real_q, real_b = _pad_forward_batch_inputs(
                 forward_batch,
                 self.t_bucketer,
@@ -1346,6 +1348,47 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                     name,
                     value.to(self.model_runner.device, non_blocking=True),
                 )
+
+    def _stage_host_padded_rows(self, forward_batch: ForwardBatch) -> None:
+        """Pad a HOST_PADDED extend's lengths and request rows on host too.
+
+        Overlap keeps them on the device at the live request count for the
+        FutureMap (hooks/host_padding.py::_stages_spec_metadata). Padding them
+        there defers one pad per field into the program that runs ahead of the
+        forward, keyed by that count. seq_lens_cpu and req_pool_indices_cpu
+        hold the same values as the device copies.
+
+        The scheduler's deferred slot bookkeeping (the request's mamba slot
+        rebind, the local token count) launches first, as its own program. A
+        fresh request's clear_slots upload and a prefix hit's state copy launch
+        it before the forward anyway; a chunk continuation's would otherwise
+        join the forward's metadata ops, a program no other prefill reuses.
+        """
+        sampling_info = forward_batch.sampling_info
+        if (
+            forward_batch.forward_mode != ForwardMode.EXTEND
+            or sampling_info is None
+            or not is_host_padded(sampling_info)
+        ):
+            return
+        launch_pending(self.model_runner.device)
+        seq_lens_cpu = forward_batch.seq_lens_cpu
+        for name, host in (
+            ("seq_lens", seq_lens_cpu),
+            ("req_pool_indices", forward_batch.req_pool_indices_cpu),
+            # No TPU path reads orig_seq_lens (_ignored_argnames); it takes the
+            # host lengths, as pd_draft_prefill's view and prebuilt decode do.
+            ("orig_seq_lens", seq_lens_cpu),
+        ):
+            value = getattr(forward_batch, name, None)
+            if (
+                isinstance(value, torch.Tensor)
+                and value.device.type != "cpu"
+                and isinstance(host, torch.Tensor)
+                and host.device.type == "cpu"
+                and host.shape == value.shape
+            ):
+                setattr(forward_batch, name, host.to(value.dtype))
 
     def _upload_host_padded_inputs(self, forward_batch: ForwardBatch) -> None:
         """HOST_PADDED inputs were padded on host above; upload them at the bucket shape."""
