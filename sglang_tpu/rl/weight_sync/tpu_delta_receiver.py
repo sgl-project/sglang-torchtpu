@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import socket
 import socketserver
 import threading
@@ -135,9 +136,13 @@ class TpuDeltaReceiver:
         transfer_timeout_s: float = DEFAULT_TRANSFER_TIMEOUT_S,
         register_with_controller: bool = True,
     ) -> None:
-        if transfer_timeout_s <= 0:
+        if (
+            isinstance(transfer_timeout_s, bool)
+            or not math.isfinite(transfer_timeout_s)
+            or transfer_timeout_s <= 0
+        ):
             raise ValueError(
-                f"transfer_timeout_s must be positive, got {transfer_timeout_s}"
+                f"transfer_timeout_s must be a finite positive number, got {transfer_timeout_s}"
             )
         self._device = next(model.parameters()).device
         self._job_name = job_name
@@ -189,6 +194,7 @@ class TpuDeltaReceiver:
         self._clients_lock = threading.Lock()
         self._client_sockets: set[socket.socket] = set()
         self._shutdown = False
+        self._in_h2d = False
 
         receiver = self
 
@@ -391,6 +397,7 @@ class TpuDeltaReceiver:
                 self._tp_rank,
             )
             if active_for_err is None:
+                # Fail fast on first-frame errors from a sender connection; callers re-init on failure.
                 with self._cond:
                     active_for_err = self._active_sync
             self._record_error(active_for_err, exc)
@@ -432,7 +439,11 @@ class TpuDeltaReceiver:
             raise ValueError(
                 f"Dtype mismatch for {name!r}: expected {spec.dtype}, got {dtype_name!r}"
             )
-        if meta["global_shape"] != spec.global_shape:
+        if (
+            not isinstance(meta["global_shape"], list)
+            or not all(type(x) is int for x in meta["global_shape"])
+            or meta["global_shape"] != spec.global_shape
+        ):
             raise ValueError(
                 f"Global shape mismatch for {name!r}: expected {spec.global_shape}, got {meta['global_shape']}"
             )
@@ -558,8 +569,14 @@ class TpuDeltaReceiver:
                 f"target_version must be an integer in [1, {_MAX_U32}], got {target_version!r}"
             )
         deadline_s = self._transfer_timeout_s if timeout_s is None else float(timeout_s)
-        if deadline_s <= 0:
-            raise ValueError(f"timeout_s must be positive, got {deadline_s}")
+        if (
+            isinstance(timeout_s, bool)
+            or not math.isfinite(deadline_s)
+            or deadline_s <= 0
+        ):
+            raise ValueError(
+                f"timeout_s must be a finite positive number, got {timeout_s!r}"
+            )
         deadline = time.monotonic() + deadline_s
         t0 = time.perf_counter()
 
@@ -630,21 +647,27 @@ class TpuDeltaReceiver:
             verify_s = active.verify_s
             self._committed_version = None
             self._active_sync = None
+            self._in_h2d = True
 
         t_wait = time.perf_counter()
         weights: list[tuple[str, torch.Tensor]] = []
-        for name in dirty_names:
-            spec = self._specs[name]
-            device_tensor = self._mirror[name].to(self._device, non_blocking=True)
-            if spec.first_expert is not None:
-                weights.extend(
-                    unroll_grouped_expert(
-                        spec.name, device_tensor, first_expert=spec.first_expert
+        try:
+            for name in dirty_names:
+                spec = self._specs[name]
+                device_tensor = self._mirror[name].to(self._device, non_blocking=True)
+                if spec.first_expert is not None:
+                    weights.extend(
+                        unroll_grouped_expert(
+                            spec.name, device_tensor, first_expert=spec.first_expert
+                        )
                     )
-                )
-            else:
-                weights.append((spec.name, device_tensor))
-        self._sync_device()
+                else:
+                    weights.append((spec.name, device_tensor))
+            self._sync_device()
+        finally:
+            with self._cond:
+                self._in_h2d = False
+                self._cond.notify_all()
         t_h2d = time.perf_counter()
 
         with self._cond:
@@ -681,10 +704,6 @@ class TpuDeltaReceiver:
                 sock.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
-            try:
-                sock.close()
-            except Exception:
-                pass
         server, self._server = self._server, None
         if server is not None:
             try:
@@ -699,6 +718,8 @@ class TpuDeltaReceiver:
             self._active_sync = None
             self._committed_version = None
             self._cond.notify_all()
+            while self._in_h2d:
+                self._cond.wait(timeout=0.1)
         self._mirror.clear()
 
 
