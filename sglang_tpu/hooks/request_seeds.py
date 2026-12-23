@@ -7,8 +7,9 @@ Why: core fills SamplingBatchInfo.sampling_seed only under
 How: AROUND SamplingBatchInfo.from_schedule_batch: attach row seeds
      (sampling.request_seeds) when some request of a non-speculative batch is
      seeded.
-     AROUND SamplingBatchInfo.merge_batch: give the side without seeds random
-     row seeds first, so _merge_params concatenates both. AROUND
+     AROUND ScheduleBatch.merge_batch: give the side without seeds its
+     requests' unseeded row seeds first, so SamplingBatchInfo._merge_params
+     concatenates both. AROUND
      SamplingBatchInfo.filter_batch: drop host seeds once no seeded row remains,
      so unseeded batches return to the unseeded sampler. AROUND
      Sampler._sample_from_probs: core's samplers (the pytorch backend that P/D
@@ -27,8 +28,8 @@ from sglang.srt.utils.device import is_pin_memory_available
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.sampling.request_seeds import (
     has_user_seed,
-    random_row_seeds,
     row_seeds,
+    unseeded_row_seeds,
 )
 
 
@@ -51,25 +52,27 @@ def attach_request_seeds(
     )
     # The TPU spec worker refuses seeded batches; spec servers ignore seeds.
     if info.sampling_seed is None and batch.spec_algorithm.is_none():
-        seeds = row_seeds(
-            [req.sampling_params.sampling_seed for req in batch.reqs],
-            pin_memory=is_pin_memory_available(info.device),
-        )
+        seeds = row_seeds(batch.reqs, pin_memory=is_pin_memory_available(info.device))
         if seeds is not None:
             _store_row_seeds(info, seeds)
     return info
 
 
-def merge_request_seeds(original, info, other):
-    if (info.sampling_seed is None) != (other.sampling_seed is None):
-        unseeded = info if info.sampling_seed is None else other
+def merge_request_seeds(original, batch, other):
+    info, other_info = batch.sampling_info, other.sampling_info
+    if (info.sampling_seed is None) != (other_info.sampling_seed is None):
+        unseeded, reqs = (
+            (info, batch.reqs)
+            if info.sampling_seed is None
+            else (other_info, other.reqs)
+        )
         _store_row_seeds(
             unseeded,
-            random_row_seeds(
-                len(unseeded), pin_memory=is_pin_memory_available(unseeded.device)
+            unseeded_row_seeds(
+                reqs, pin_memory=is_pin_memory_available(unseeded.device)
             ),
         )
-    return original(info, other)
+    return original(batch, other)
 
 
 def filter_request_seeds(original, info, keep_indices, keep_indices_device):
@@ -103,7 +106,11 @@ def hook_specs():
     info = "sglang.srt.sampling.sampling_batch_info.SamplingBatchInfo"
     return [
         (f"{info}.from_schedule_batch", attach_request_seeds, HookType.AROUND),
-        (f"{info}.merge_batch", merge_request_seeds, HookType.AROUND),
+        (
+            "sglang.srt.managers.schedule_batch.ScheduleBatch.merge_batch",
+            merge_request_seeds,
+            HookType.AROUND,
+        ),
         (f"{info}.filter_batch", filter_request_seeds, HookType.AROUND),
         (
             "sglang.srt.layers.sampler.Sampler._sample_from_probs",

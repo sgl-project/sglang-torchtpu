@@ -6,20 +6,22 @@ argmax(p / E), E = -log(u), with uniforms u hashed from the first three. A
 row's tokens therefore depend neither on the other rows of its batch nor on its
 row index or the step count, and a seeded request repeats itself.
 
-Rows carry seeds as int64: a request's seed kept non-negative, and a random
-negative seed for an unseeded request that shares a batch with a seeded one, so
-the host tensor itself tells whether a seeded row remains.
+Rows carry seeds as int64: a request's seed kept non-negative, and a negative
+seed hashed from the request id for an unseeded request that shares a batch with
+a seeded one, so the host tensor itself tells whether a seeded row remains, and
+every tensor-parallel rank, building its batches from the same requests, draws a
+row from the same seed.
 """
 
 from __future__ import annotations
 
-import random
+import hashlib
 from typing import Sequence
 
 import torch
 
 _USER_SEED_MASK = (1 << 63) - 1
-_RANDOM = random.SystemRandom()
+_UNSEEDED_MASK = (1 << 62) - 1
 _UNIFORM_SCALE = 1.0 / (1 << 24)
 
 
@@ -28,28 +30,37 @@ def user_seed(seed: int) -> int:
     return int(seed) & _USER_SEED_MASK
 
 
-def random_seed() -> int:
-    """The negative int64 an unseeded row of a seeded batch carries."""
-    return -1 - _RANDOM.getrandbits(62)
+def unseeded_row_seed(rid: str) -> int:
+    """The negative int64 an unseeded request's row carries in a seeded batch.
+
+    A hash of the request id, so every rank draws the row from the same seed:
+    seeds drawn on each rank part the ranks' tokens for the row (and a spec
+    worker's accept lengths, which then hang the ranks' collectives)."""
+    digest = hashlib.blake2b(str(rid).encode(), digest_size=8).digest()
+    return -1 - (int.from_bytes(digest, "little") & _UNSEEDED_MASK)
 
 
-def row_seeds(
-    seeds: Sequence[int | None], *, pin_memory: bool = False
-) -> torch.Tensor | None:
-    """[len(seeds)] int64 host row seeds when some request is seeded, else None."""
+def row_seeds(reqs: Sequence, *, pin_memory: bool = False) -> torch.Tensor | None:
+    """[len(reqs)] int64 host row seeds when some request is seeded, else None."""
+    seeds = [req.sampling_params.sampling_seed for req in reqs]
     if all(seed is None for seed in seeds):
         return None
     return torch.tensor(
-        [random_seed() if seed is None else user_seed(seed) for seed in seeds],
+        [
+            unseeded_row_seed(req.rid) if seed is None else user_seed(seed)
+            for req, seed in zip(reqs, seeds)
+        ],
         dtype=torch.int64,
         pin_memory=pin_memory,
     )
 
 
-def random_row_seeds(rows: int, *, pin_memory: bool = False) -> torch.Tensor:
-    """[rows] int64 host seeds for unseeded rows joining a seeded batch."""
+def unseeded_row_seeds(reqs: Sequence, *, pin_memory: bool = False) -> torch.Tensor:
+    """[len(reqs)] int64 host seeds for unseeded requests joining a seeded batch."""
     return torch.tensor(
-        [random_seed() for _ in range(rows)], dtype=torch.int64, pin_memory=pin_memory
+        [unseeded_row_seed(req.rid) for req in reqs],
+        dtype=torch.int64,
+        pin_memory=pin_memory,
     )
 
 
