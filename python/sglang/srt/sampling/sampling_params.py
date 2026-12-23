@@ -13,6 +13,7 @@
 # ==============================================================================
 """Sampling parameters for text generation."""
 
+import copy
 import logging
 import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Union
@@ -149,6 +150,38 @@ def validate_n(n: Any) -> int:
         bound = f"in [1, {max_n}]" if max_n >= 0 else ">= 1"
         raise ValueError(f"n must be an integer {bound}, got {n!r}.")
     return n
+
+
+_U64_MASK = (1 << 64) - 1
+
+
+def parallel_sample_seed(seed: int, index: int) -> int:
+    """The seed of a seeded request's ``index``-th parallel sample (n > 1).
+
+    Sample 0 keeps the request's seed, so n = 1 and the first of n samples
+    agree; the others take a SplitMix64 mix of (seed, index), kept within the
+    signed 64-bit range sampling_seed accepts.
+    """
+    if index == 0:
+        return seed
+    x = (seed + index * 0x9E3779B97F4A7C15) & _U64_MASK
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _U64_MASK
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _U64_MASK
+    x ^= x >> 31
+    return x - (1 << 64) if x >= 1 << 63 else x
+
+
+def parallel_sample_params(params: "SamplingParams", index: int) -> "SamplingParams":
+    """A request's params for its ``index``-th parallel sample (n > 1).
+
+    A seeded request gives each sample its own seed (parallel_sample_seed), so
+    its n samples differ from one another and repeat together.
+    """
+    if params.sampling_seed is None or index == 0:
+        return params
+    params = copy.copy(params)
+    params.sampling_seed = parallel_sample_seed(params.sampling_seed, index)
+    return params
 
 
 class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):

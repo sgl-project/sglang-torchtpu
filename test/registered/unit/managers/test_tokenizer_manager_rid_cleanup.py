@@ -53,6 +53,7 @@ from sglang.srt.observability.req_time_stats import (  # noqa: E402
     SchedulerReqTimeStats,
 )
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import parallel_sample_seed
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -1354,7 +1355,7 @@ class TestGenerateRequestCleanupOnDispatchFailure(CustomTestCase):
         )
         tokenized = MagicMock()
         tokenized.mm_inputs = None
-        tokenized.sampling_params = MagicMock()
+        tokenized.sampling_params = MagicMock(sampling_seed=None)
         tm._tokenize_one_request = AsyncMock(return_value=tokenized)
         tm._send_one_request = Mock(side_effect=RuntimeError("dispatch failed"))
 
@@ -1384,7 +1385,7 @@ class TestGenerateRequestCleanupOnDispatchFailure(CustomTestCase):
         obj = GenerateReqInput(input_ids=[[1, 2, 3], [4, 5]], sampling_params={"n": 2})
         tokenized = MagicMock()
         tokenized.mm_inputs = None
-        tokenized.sampling_params = MagicMock()
+        tokenized.sampling_params = MagicMock(sampling_seed=None)
         tm._tokenize_one_request = AsyncMock(return_value=tokenized)
         unsent_at_send = []
         tm._dispatch_to_scheduler = lambda _: unsent_at_send.append(
@@ -1842,7 +1843,7 @@ class TestLoRARequestLifecycle(CustomTestCase):
             with self.subTest(status_code=status_code):
                 asyncio.run(drive(status_code, expected_exception))
 
-    async def _drive_parallel_request(self, fail_second_warmup=False):
+    async def _drive_parallel_request(self, fail_second_warmup=False, seed=None):
         tm = _make_tm_for_generate(self, enable_lora=True)
         obj = GenerateReqInput(
             text=["first", "second"],
@@ -1856,7 +1857,7 @@ class TestLoRARequestLifecycle(CustomTestCase):
                 input_ids=[1],
                 mm_inputs=None,
                 time_stats=tm.rid_to_state[req.rid].time_stats,
-                sampling_params=SimpleNamespace(max_new_tokens=4),
+                sampling_params=SimpleNamespace(max_new_tokens=4, sampling_seed=seed),
             )
         )
         sent = asyncio.Queue()
@@ -1891,14 +1892,19 @@ class TestLoRARequestLifecycle(CustomTestCase):
             else:
                 await asyncio.gather(*tm._lora_release_tasks)
                 self.assertEqual(tm.lora_registry._counters["adapter"].value(), 4)
+                seeds = []
                 for remaining in (3, 2, 1, 0):
                     sample = await asyncio.wait_for(sent.get(), timeout=1)
+                    seeds.append(sample.sampling_params.sampling_seed)
                     await tm._handle_batch_output(_make_batch_str_output(sample.rid))
                     await asyncio.gather(*tm._lora_release_tasks)
                     self.assertEqual(
                         tm.lora_registry._counters["adapter"].value(), remaining
                     )
                 self.assertEqual(len(await response), 4)
+                # Each prompt's samples: the request's seed, then a derived one.
+                expected = [seed, parallel_sample_seed(seed, 1)] if seed else [None] * 2
+                self.assertEqual(seeds, expected * 2)
 
             await asyncio.gather(*tm._lora_release_tasks)
             self.assertEqual(tm.lora_registry._counters["adapter"].value(), 0)
@@ -1911,6 +1917,9 @@ class TestLoRARequestLifecycle(CustomTestCase):
     def test_parallel_warmups_do_not_release_sample_references(self):
         """Prefix warmups must not let an adapter unload while samples use it."""
         asyncio.run(self._drive_parallel_request())
+
+    def test_seeded_parallel_samples_get_their_own_seeds(self):
+        asyncio.run(self._drive_parallel_request(seed=42))
 
     def test_second_parallel_warmup_failure_releases_all_references(self):
         """A failed warmup must return references even after earlier warmups finish."""
