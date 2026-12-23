@@ -160,21 +160,26 @@ def _zero_residual_rows(t_bucketer: Any, b_bucketer: Any) -> int:
 
 def buffered_handoff_reserve_bytes(
     *,
+    pp_rank: int,
+    pp_size: int,
     model: nn.Module,
     model_config: Any,
     model_dtype: torch.dtype,
     server_args: Any,
     spec_aux_config: Any,
 ) -> int:
-    """The buffered hand-off's worst-case device memory (hbm_reserve_bytes),
-    from what the KV budget knows before the compile policy and the hand-off
-    exist; the hand-off checks the same bound at start-up (check_hbm)."""
+    """The worst-case device memory of the buffered hand-off of stage
+    ``pp_rank`` of ``pp_size`` (hbm_reserve_bytes), from what the KV budget
+    knows before the compile policy and the hand-off exist; the hand-off
+    checks the same bound at start-up (check_hbm)."""
     from sglang_tpu.compilation.decoder_compile_policy import forward_bucketers
 
     t_bucketer, b_bucketer = forward_bucketers(
         server_args, context_len=model_config.context_len
     )
     return hbm_reserve_bytes(
+        rank=pp_rank,
+        size=pp_size,
         max_rows=max(t_bucketer.max_val, b_bucketer.max_val),
         hidden=pp_transfer_hidden_size(model_config),
         num_aux=num_relayed_aux_slots(spec_aux_config, model),
