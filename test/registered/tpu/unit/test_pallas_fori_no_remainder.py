@@ -33,18 +33,21 @@ from sglang_tpu.env_override import (
 from sglang_tpu.envs import envs as tpu_envs
 
 
-def _dynamic_loop_kernel(n_ref, x_ref, o_ref, *, unroll=1):
+def _dynamic_loop_kernel(n_ref, x_ref, o_ref, *, unroll=1, static_trips=None):
     def body(i, acc):
         return acc + x_ref[...] * i.astype(jnp.float32)
 
+    upper = static_trips if static_trips is not None else n_ref[0]
     o_ref[...] = jax.lax.fori_loop(
-        0, n_ref[0], body, jnp.zeros_like(x_ref[...]), unroll=unroll
+        0, upper, body, jnp.zeros_like(x_ref[...]), unroll=unroll
     )
 
 
-def _call(n, x, unroll=1):
+def _call(n, x, unroll=1, static_trips=None):
     return pl.pallas_call(
-        functools.partial(_dynamic_loop_kernel, unroll=unroll),
+        functools.partial(
+            _dynamic_loop_kernel, unroll=unroll, static_trips=static_trips
+        ),
         out_shape=jax.ShapeDtypeStruct((8, 128), jnp.float32),
         in_specs=[
             pl.BlockSpec(memory_space=pltpu.SMEM),
@@ -195,19 +198,29 @@ class PallasForiNoRemainderTest(CustomTestCase):
     @unittest.skipUnless(_on_tpu(), "needs a TPU device")
     def test_results_bit_identical_on_tpu(self):
         x = jnp.asarray(np.random.default_rng(0).normal(size=(8, 128)), jnp.float32)
-        cases = ((37, 1), (0, 1), (37, 2))  # trips, unroll (2 keeps its own path)
-        call = jax.jit(_call, static_argnums=2)
+        # Dynamic bounds allow unroll=1/None; unroll=2 requires static bounds
+        # in JAX >= 0.11 and still exercises the unroll > 1 lowering branch.
+        cases = (
+            (37, 1, None),
+            (0, 1, None),
+            (37, None, None),
+            (37, 2, 37),
+        )
+        call = jax.jit(_call, static_argnums=(2, 3))
 
         def run():
             jax.clear_caches()
-            return [np.asarray(call(jnp.array([n], jnp.int32), x, u)) for n, u in cases]
+            return [
+                np.asarray(call(jnp.array([n], jnp.int32), x, u, s))
+                for n, u, s in cases
+            ]
 
         off = run()
         with tpu_envs.SGLANG_TPU_PALLAS_FORI_NO_REMAINDER.override(True):
             self.assertTrue(apply_pallas_fori_no_remainder())
             on = run()
-        for (n, u), a, b in zip(cases, off, on):
-            with self.subTest(trips=n, unroll=u):
+        for (n, u, s), a, b in zip(cases, off, on):
+            with self.subTest(trips=n, unroll=u, static_trips=s):
                 np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
                 np.testing.assert_allclose(
                     b, np.asarray(x) * (n * (n - 1) / 2), rtol=1e-5
