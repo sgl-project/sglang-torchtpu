@@ -112,10 +112,12 @@ def steering(tokenizer) -> tuple[dict, dict]:
     """logit_bias maps that make the meaningless model finish each grammar.
 
     Tool calls: <|close|> first, so the optional response before the tools
-    section closes empty and a parallel tools section closes after one call; then
-    '"', which ends the call index (digits otherwise repeat until max_tokens).
-    JSON: the punctuation that ends each whitespace run in the object. The biases
-    dwarf any logit: at 200 the model still opened a second parallel call.
+    section closes empty and a parallel tools section closes after one call; the
+    special <|sep|>, as a <|sep|> spelled in text ends in the token '><', which
+    starts the next marker in text where <|close|> cannot follow; then '"', which
+    ends the call index (digits otherwise repeat until max_tokens). JSON: the
+    punctuation that ends each whitespace run in the object. The biases dwarf any
+    logit.
     """
 
     def token(text: str) -> str:
@@ -123,7 +125,7 @@ def steering(tokenizer) -> tuple[dict, dict]:
         assert len(ids) == 1, f"{text!r} is {ids}, not one token"
         return str(ids[0])
 
-    calls = {token("<|close|>"): 2e4, token('"'): 1e4}
+    calls = {token("<|close|>"): 2e4, token("<|sep|>"): 1e4, token('"'): 1e4}
     json_object = {token(c): 1e4 for c in ('"', ":", ",", "}")}
     return calls, json_object
 
