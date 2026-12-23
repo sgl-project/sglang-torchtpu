@@ -1697,7 +1697,10 @@ class TestTpuDeltaReceiver(CustomTestCase):
         }
         half_bad = (half + 1).contiguous()
         raw_half_bad = _u8(half_bad).tobytes()
-        half_bad_meta = {**half_meta, "adler32": gap_byteplane.adler32_u32(raw_half_bad)}
+        half_bad_meta = {
+            **half_meta,
+            "adler32": gap_byteplane.adler32_u32(raw_half_bad),
+        }
         with socket.create_connection((h0, int(p0))) as sock:
             gap_byteplane.write_frame(
                 sock,
