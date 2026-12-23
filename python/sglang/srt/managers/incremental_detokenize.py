@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 from array import array
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, AbstractSet, Callable, Dict, List, Optional, Tuple
 
 import msgspec
 
@@ -24,6 +24,12 @@ logger = logging.getLogger(__name__)
 
 
 PROMPT_TAIL_LEN = 5
+
+# Try a prefix commit when a stalled tail (empty or ending in U+FFFD)
+# exceeds this many IDs before the character still being completed.
+MAX_UNCOMMITTED_IDS = 16
+# A character's continuation bytes span at most 3 more byte tokens.
+MAX_CHAR_CONTINUATION_IDS = 3
 
 # Amortize compaction over several characters, well beyond a UTF-8 split.
 _UTF8_MAX_BYTES = 4
@@ -151,6 +157,10 @@ class DetokenizeState(msgspec.Struct):
     # Output ids received so far; a non-beam row's completion_tokens is this
     # plus the row's output ids.
     num_received_ids: int = 0
+    # The last row's text ended incomplete, so offsets did not advance.
+    stalled: bool = False
+    # Extra IDs held back after a proposed cut split a character.
+    cut_backoff: int = 0
     # Offset that's sent to tokenizer for incremental update.
     sent_offset: int = 0
     decoded_text: str = ""
@@ -164,6 +174,7 @@ class DetokenizeState(msgspec.Struct):
     unsent_texts: List[str] = []
     # Window only: the last context character may still be incomplete.
     revisit_last: bool = False
+    # First ID not yet checked for compaction, including the previous raw tail.
     filtered_until: int = 0
 
     @classmethod
@@ -215,17 +226,29 @@ class DetokenizeState(msgspec.Struct):
                 raise RuntimeError(msg)
             logger.warning(msg)
 
-    def compact_skipped_ids(self, skipped: frozenset[int]) -> None:
-        if not skipped or not self.header.skip_special_tokens:
+    def compact_skipped_ids(self, skipped_ids: AbstractSet[int]) -> None:
+        """Drop invisible IDs from the active window, keeping the raw stop ID."""
+        if not self.header.skip_special_tokens or not skipped_ids:
             return
-        # Do not rescan an unbounded visible prefix on other decoders.
-        start = max(self.read_offset, self.filtered_until)
         ids = self.decode_ids
-        if len(ids) - self.read_offset > _WINDOW_LIMIT and start < len(ids) - 1:
-            # Keep the previous visible context for spacing and the raw last
-            # ID for integer stop trimming, even if it is itself skipped.
-            ids[start:-1] = [i for i in ids[start:-1] if i not in skipped]
-            self.filtered_until = len(ids) - 1
+        start = max(self.surr_offset, self.filtered_until)
+        # Leave the last ID for integer stop trimming, even on an empty final
+        # row. Revisit it only once a later row supplies a new last ID.
+        last = len(ids) - 1
+        if start >= last:
+            return
+        write = start
+        removed_before_read = 0
+        for i in range(start, last):
+            if ids[i] in skipped_ids:
+                removed_before_read += i < self.read_offset
+            else:
+                if write != i:
+                    ids[write] = ids[i]
+                write += 1
+        del ids[write:last]
+        self.filtered_until = write
+        self.read_offset -= removed_before_read
 
     def decode_inputs(
         self, *, finished_reason: Optional[Dict], trim_matched_stop: Callable
@@ -239,6 +262,27 @@ class DetokenizeState(msgspec.Struct):
         surr_ids = self.decode_ids[self.surr_offset : self.read_offset]
         return read_ids, surr_ids
 
+    def stalled_commit_cut(self, skipped_ids: AbstractSet[int]) -> Optional[int]:
+        """Where to commit a long stalled tail, or None.
+
+        The cut sits before the last MAX_CHAR_CONTINUATION_IDS ids that decode to
+        bytes (skipped special tokens do not count), so a character still being
+        completed is left out of the commit."""
+        if not self.stalled:
+            return None
+        cut, kept = len(self.decode_ids), 0
+        for i in range(len(self.decode_ids) - 1, self.read_offset - 1, -1):
+            if self.decode_ids[i] not in skipped_ids:
+                cut, kept = i, kept + 1
+                if kept == MAX_CHAR_CONTINUATION_IDS:
+                    break
+        # Fixed-width updates can land on the same incomplete character
+        # boundary forever. Try a nearby earlier cut on the next update.
+        cut -= self.cut_backoff
+        if cut - self.read_offset <= MAX_UNCOMMITTED_IDS:
+            return None
+        return cut
+
     def step(
         self,
         *,
@@ -247,21 +291,49 @@ class DetokenizeState(msgspec.Struct):
         finished_reason: Optional[Dict],
         trim_matched_stop: Callable,
         byte_level: Optional[Tokenizer] = None,
+        stalled_commit: Optional[Tuple[int, str]] = None,
     ) -> str:
         """Advance by one row's decoded texts; return the text to send."""
         start = len(surr_text) - int(self.revisit_last)
         new_text = read_text[start:]
         if finished_reason is None:
             complete = bool(new_text) and not new_text.endswith("�")
-            printable = new_text if complete else find_printable_text(new_text)
+            self.stalled = not complete
             # A later cut can have a shorter printable prefix. Never resend it.
             pending = max(0, self.sent_offset - self.decoded_text_len)
+            if self.stalled and stalled_commit is not None:
+                cut, cut_text = stalled_commit
+                # For UTF-8 byte decoders only the final U+FFFD may still
+                # change. Empty IDs can leave it at the cut despite the three
+                # reserved IDs, so require a strict prefix of the stalled read.
+                if len(cut_text) < len(read_text) and read_text.startswith(cut_text):
+                    # Keep the successful alignment until this stall ends.
+                    committed = cut_text[start:]
+                    self.surr_offset = self.read_offset
+                    self.read_offset = cut
+                    if self.header.has_stop_strs:
+                        # The committed text may still begin a matched stop.
+                        self._hold_text(committed)
+                        return ""
+                    self.append_decoded_text(committed)
+                    self.sent_offset = max(self.sent_offset, self.decoded_text_len)
+                    return committed[pending:]
+                self.cut_backoff = (self.cut_backoff + 1) % _UTF8_MAX_BYTES
+            # A split character can hide a stop prefix from the scheduler.
+            # As in step_bytes, hold the entire incomplete row until it resolves.
+            if complete:
+                printable = new_text
+            elif self.header.has_stop_strs:
+                printable = ""
+            else:
+                printable = find_printable_text(new_text)
             output = printable[pending:]
             if printable and self.unsent_texts:
                 output = "".join(self.unsent_texts) + output
                 self.unsent_texts.clear()
             self.sent_offset += len(output)
             if complete:
+                self.cut_backoff = 0
                 self.append_decoded_text(new_text)
                 self.surr_offset = self.read_offset
                 self.read_offset = len(self.decode_ids)
@@ -297,12 +369,15 @@ class DetokenizeState(msgspec.Struct):
         # Only the final replacement character can change on extension.
         self.revisit_last = prefix.endswith("�")
         stable = prefix[start : len(prefix) - int(self.revisit_last)]
+        self._hold_text(stable)
+        self.surr_offset = context
+        self.read_offset = cut
+
+    def _hold_text(self, stable: str) -> None:
         held = stable[max(0, self.sent_offset - self.decoded_text_len) :]
         if held:
             self.unsent_texts.append(held)
         self.append_decoded_text(stable)
-        self.surr_offset = context
-        self.read_offset = cut
 
     def step_bytes(
         self,
