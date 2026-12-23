@@ -239,17 +239,6 @@ class TestGapByteplaneCodec(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "out of bounds"):
             gap_byteplane.apply_gap_byteplane_zstd(dst, comp_oob, dtype_name="bfloat16")
 
-        # Oversized decompressed output rejected for both embedded and unknown content sizes.
-        packed_big = gap_byteplane.GAP_HEADER_STRUCT.pack(200, 4) + b"\x01" * (200 * 6)
-        for write_size in (True, False):
-            comp_big = zstandard.ZstdCompressor(
-                level=1, write_content_size=write_size
-            ).compress(packed_big)
-            with self.assertRaisesRegex(ValueError, "exceeds limit"):
-                gap_byteplane.apply_gap_byteplane_zstd(
-                    dst, comp_big, dtype_name="bfloat16"
-                )
-
         # Non-contiguous 2D uint8 input rejected loudly.
         with self.assertRaisesRegex(ValueError, "1D C-contiguous uint8"):
             gap_byteplane.encode_gap_byteplane_zstd(
@@ -257,6 +246,34 @@ class TestGapByteplaneCodec(CustomTestCase):
                 np.zeros((2, 4), dtype=np.uint8),
                 dtype_name="bfloat16",
             )
+
+    @parameterized.expand(
+        [
+            ("with_content_size", True, "exceeds limit"),
+            ("unknown_content_size", False, "content size"),
+        ]
+    )
+    def test_oversized_or_unsized_gap_payload_rejected(
+        self, _label: str, write_size: bool, pattern: str
+    ) -> None:
+        import zstandard
+
+        dst = np.zeros(32, dtype=np.uint8)
+        packed_big = gap_byteplane.GAP_HEADER_STRUCT.pack(200, 4) + b"\x01" * (200 * 6)
+        comp_big = zstandard.ZstdCompressor(
+            level=1, write_content_size=write_size
+        ).compress(packed_big)
+        with self.assertRaisesRegex(ValueError, pattern):
+            gap_byteplane.apply_gap_byteplane_zstd(dst, comp_big, dtype_name="bfloat16")
+
+    def test_trailing_bytes_after_gap_frame_rejected(self) -> None:
+        import zstandard
+
+        dst = np.zeros(32, dtype=np.uint8)
+        packed = gap_byteplane.GAP_HEADER_STRUCT.pack(1, 1) + bytes([0, 1, 0])
+        comp = zstandard.ZstdCompressor(level=1).compress(packed) + b"junk"
+        with self.assertRaises(zstandard.ZstdError):
+            gap_byteplane.apply_gap_byteplane_zstd(dst, comp, dtype_name="bfloat16")
 
 
 class TestTpuDeltaReceiver(CustomTestCase):
@@ -528,6 +545,16 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 sender_rank=0,
                 shard_count=1,
             )
+            # Ensure s0 mutates the mirror before s1 triggers the checksum error.
+            wait_deadline = time.monotonic() + 2.0
+            while (
+                receiver._active_sync is not None
+                and receiver._active_sync.shards_received < 1
+                and time.monotonic() < wait_deadline
+            ):
+                time.sleep(0.01)
+            self.assertIsNotNone(receiver._active_sync)
+            self.assertEqual(receiver._active_sync.shards_received, 1)
             _send_shard(
                 s1,
                 stream_id=stream_id,
@@ -644,121 +671,130 @@ class TestTpuDeltaReceiver(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, pattern):
             receiver.install(target_version=1, timeout_s=2.0)
 
-    def test_shard_validation_errors(self) -> None:
+    @parameterized.expand(
+        [
+            (
+                "unknown_tensor",
+                "unknown",
+                "bfloat16",
+                gap_byteplane.ENCODING_FULL_RAW,
+                False,
+                None,
+                "Unknown tensor",
+            ),
+            (
+                "dtype_mismatch",
+                "w",
+                "float32",
+                gap_byteplane.ENCODING_FULL_RAW,
+                False,
+                None,
+                "Dtype mismatch",
+            ),
+            (
+                "gap_on_full",
+                "w",
+                "bfloat16",
+                gap_byteplane.ENCODING_GAP_BP_ZSTD1,
+                False,
+                None,
+                "forbidden during full sync",
+            ),
+            (
+                "full_raw_size",
+                "w",
+                "bfloat16",
+                gap_byteplane.ENCODING_FULL_RAW,
+                True,
+                None,
+                "FULL_RAW size mismatch",
+            ),
+            (
+                "bool_slice",
+                "w",
+                "bfloat16",
+                gap_byteplane.ENCODING_FULL_RAW,
+                False,
+                [True, 0, 1],
+                "Invalid slice",
+            ),
+        ]
+    )
+    def test_shard_validation_error(
+        self,
+        _label: str,
+        name: str,
+        dtype_name: str,
+        encoding: int,
+        truncate_body: bool,
+        dst_slice: list | None,
+        pattern: str,
+    ) -> None:
         stream_id = uuid.uuid4().hex
         receiver = _make_receiver({"w": [4, 4]}, {"w": "bfloat16"}, stream_id=stream_id)
         self.addCleanup(receiver.shutdown)
         host, port_s = receiver.data_addr.rsplit(":", 1)
-        w = torch.zeros(4, 4, dtype=torch.bfloat16)
-        raw = _u8(w).tobytes()
-        ck = gap_byteplane.adler32_u32(raw)
-
-        cases = [
-            (
-                {
-                    "name": "unknown",
-                    "dtype": "bfloat16",
-                    "global_shape": [4, 4],
-                    "slice": None,
-                    "encoding": gap_byteplane.ENCODING_FULL_RAW,
-                    "adler32": ck,
-                },
-                raw,
-                "Unknown tensor",
-            ),
-            (
-                {
-                    "name": "w",
-                    "dtype": "float32",
-                    "global_shape": [4, 4],
-                    "slice": None,
-                    "encoding": gap_byteplane.ENCODING_FULL_RAW,
-                    "adler32": ck,
-                },
-                raw,
-                "Dtype mismatch",
-            ),
-            (
-                {
-                    "name": "w",
-                    "dtype": "bfloat16",
-                    "global_shape": [4, 4],
-                    "slice": None,
-                    "encoding": gap_byteplane.ENCODING_GAP_BP_ZSTD1,
-                    "adler32": ck,
-                },
-                raw,
-                "forbidden during full sync",
-            ),
-            (
-                {
-                    "name": "w",
-                    "dtype": "bfloat16",
-                    "global_shape": [4, 4],
-                    "slice": None,
-                    "encoding": gap_byteplane.ENCODING_FULL_RAW,
-                    "adler32": gap_byteplane.adler32_u32(raw[:-2]),
-                },
-                raw[:-2],
-                "FULL_RAW size mismatch",
-            ),
-            (
-                {
-                    "name": "w",
-                    "dtype": "bfloat16",
-                    "global_shape": [4, 4],
-                    "slice": [True, 0, 1],
-                    "encoding": gap_byteplane.ENCODING_FULL_RAW,
-                    "adler32": ck,
-                },
-                raw,
-                "Invalid slice",
-            ),
-        ]
-        for meta, body, pattern in cases:
-            receiver.begin_receive(
-                stream_id=stream_id,
+        raw = _u8(torch.zeros(4, 4, dtype=torch.bfloat16)).tobytes()
+        body = raw[:-2] if truncate_body else raw
+        meta = {
+            "name": name,
+            "dtype": dtype_name,
+            "global_shape": [4, 4],
+            "slice": dst_slice,
+            "encoding": encoding,
+            "adler32": gap_byteplane.adler32_u32(body),
+        }
+        receiver.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=1,
+            is_full=True,
+            expected_senders=[0],
+        )
+        with socket.create_connection((host, int(port_s))) as s0:
+            gap_byteplane.write_frame(
+                s0,
+                msg_type=gap_byteplane.MSG_SHARD,
+                stream_id_bytes=gap_byteplane.stream_id_to_bytes(stream_id),
                 base_version=gap_byteplane.FULL_BASE_VERSION,
                 target_version=1,
-                is_full=True,
-                expected_senders=[0],
+                payload=gap_byteplane.encode_shard_payload(meta, body),
             )
-            with socket.create_connection((host, int(port_s))) as s0:
-                gap_byteplane.write_frame(
+        with self.assertRaisesRegex(RuntimeError, pattern):
+            receiver.install(target_version=1, timeout_s=2.0)
+
+    @parameterized.expand(
+        [
+            ("unexpected_sender", [0], [1], "Unexpected sender_rank"),
+            ("duplicate_sender", [0, 1], [0, 0], "Duplicate MSG_SYNC_DONE"),
+        ]
+    )
+    def test_sync_done_validation_error(
+        self, _label: str, senders: list[int], done_ranks: list[int], pattern: str
+    ) -> None:
+        stream_id = uuid.uuid4().hex
+        receiver = _make_receiver({"w": [4, 4]}, {"w": "bfloat16"}, stream_id=stream_id)
+        self.addCleanup(receiver.shutdown)
+        host, port_s = receiver.data_addr.rsplit(":", 1)
+        receiver.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=1,
+            is_full=True,
+            expected_senders=senders,
+        )
+        with socket.create_connection((host, int(port_s))) as s0:
+            for r in done_ranks:
+                _send_done(
                     s0,
-                    msg_type=gap_byteplane.MSG_SHARD,
-                    stream_id_bytes=gap_byteplane.stream_id_to_bytes(stream_id),
+                    stream_id=stream_id,
                     base_version=gap_byteplane.FULL_BASE_VERSION,
                     target_version=1,
-                    payload=gap_byteplane.encode_shard_payload(meta, body),
+                    sender_rank=r,
+                    shard_count=0,
                 )
-            with self.assertRaisesRegex(RuntimeError, pattern):
-                receiver.install(target_version=1, timeout_s=2.0)
-
-        # Duplicate and unexpected MSG_SYNC_DONE rejected.
-        for senders, done_ranks, pattern in (
-            ([0], [1], "Unexpected sender_rank"),
-            ([0, 1], [0, 0], "Duplicate MSG_SYNC_DONE"),
-        ):
-            receiver.begin_receive(
-                stream_id=stream_id,
-                base_version=gap_byteplane.FULL_BASE_VERSION,
-                target_version=1,
-                is_full=True,
-                expected_senders=senders,
-            )
-            with socket.create_connection((host, int(port_s))) as s0:
-                for r in done_ranks:
-                    _send_done(
-                        s0,
-                        stream_id=stream_id,
-                        base_version=gap_byteplane.FULL_BASE_VERSION,
-                        target_version=1,
-                        sender_rank=r,
-                        shard_count=0,
-                    )
-            with self.assertRaisesRegex(RuntimeError, pattern):
-                receiver.install(target_version=1, timeout_s=2.0)
+        with self.assertRaisesRegex(RuntimeError, pattern):
+            receiver.install(target_version=1, timeout_s=2.0)
 
     def test_stale_shard_cannot_overwrite_recovery_sync(self) -> None:
         stream_id = uuid.uuid4().hex
@@ -819,6 +855,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
             finally:
                 t_lock.release()
             t.join(timeout=2.0)
+            self.assertFalse(t.is_alive())
 
         self.assertEqual(len(stale_err), 1)
         self.assertIsInstance(stale_err[0], RuntimeError)
@@ -1016,6 +1053,36 @@ class TestTpuDeltaReceiver(CustomTestCase):
                     "expected_senders": [0],
                 },
             )
+        with self.assertRaisesRegex(ValueError, "is_full"):
+            tpu_delta_handlers.begin_receive(
+                context=ctx_ok,
+                payload={
+                    "stream_id": payload["stream_id"],
+                    "base_version": gap_byteplane.FULL_BASE_VERSION,
+                    "target_version": 1,
+                    "is_full": "false",
+                    "expected_senders": [0],
+                },
+            )
+        with self.assertRaisesRegex(ValueError, "timeout_s"):
+            tpu_delta_handlers.install(
+                context=ctx_ok,
+                payload={"target_version": 1, "timeout_s": True},
+            )
+        with (
+            patch.object(tpu_delta_handlers, "get_parallel", return_value=_parallel()),
+            patch.object(tpu_delta_handlers, "get_exec", return_value=_exec_config()),
+        ):
+            with self.assertRaisesRegex(ValueError, "transfer_timeout_s"):
+                tpu_delta_handlers.init_receiver(
+                    context=PluginWeightUpdateContext(
+                        runners=[("target", SimpleNamespace(model=model))],
+                        tp_rank=0,
+                        tp_size=1,
+                        state={},
+                    ),
+                    payload={**payload, "transfer_timeout_s": True},
+                )
 
     def test_handler_parallelism_validation(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
