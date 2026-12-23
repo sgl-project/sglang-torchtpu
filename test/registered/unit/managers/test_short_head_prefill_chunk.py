@@ -1,6 +1,6 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -37,8 +37,12 @@ class TestShortHeadPrefillChunk(unittest.TestCase):
         s.chunked_reqs = [] if chunked_req is None else [chunked_req]
         s.waiting_queue = list(waiting)
         a, b = _envs(short, limit)
-        with a, b:
-            return s._short_head_chunk_size(full)
+        with (
+            a,
+            b,
+            get_context().override_server_args(enable_encoder_swa_bounded_replay=False),
+        ):
+            return s._short_head_chunk_size(full, page_size=128)
 
     # Guards: the cap only ever shrinks the chunk, and only when it is on.
     def test_off_by_default(self):
@@ -132,7 +136,7 @@ class _Queue(list):
 class TestShortHeadWiring(unittest.TestCase):
     """The batch builder hands the capped chunk to the prefill adder."""
 
-    def _adder_chunk(self, waiting):
+    def _adder_chunk(self, waiting, *, page_size=1, short=SHORT):
         s = Scheduler.__new__(Scheduler)
         s.init_scheduler_extension()
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
@@ -150,7 +154,7 @@ class TestShortHeadWiring(unittest.TestCase):
         s.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(attn_backend=SimpleNamespace())
         )
-        s.page_size = 1
+        s.page_size = page_size
         s.tree_cache = SimpleNamespace(
             buffer_pipeline=None, storage_prefetch_retries=None
         )
@@ -171,7 +175,7 @@ class TestShortHeadWiring(unittest.TestCase):
         s.request_retirer = None
         s.disagg_prefill_transfer_queue = None
         s.get_prefill_adder_class = lambda: _Adder
-        a, b = _envs(SHORT, LIMIT)
+        a, b = _envs(short, LIMIT)
         with (
             a,
             b,
@@ -183,6 +187,20 @@ class TestShortHeadWiring(unittest.TestCase):
                     running_batch=ScheduleBatch(reqs=[]),
                 )
         return captured.exception.args[0]
+
+    def test_short_cap_below_widened_page_is_ignored(self):
+        module = "sglang.srt.managers.scheduler"
+        parallel = SimpleNamespace(
+            pp_size=1, pp_max_micro_batch_size=64, attn_dcp_size=2
+        )
+        with (
+            patch(
+                f"{module}.current_platform.dcp_shards_every_kv_pool", return_value=True
+            ),
+            patch(f"{module}.get_parallel", return_value=parallel),
+        ):
+            chunk = self._adder_chunk([_req(128)], page_size=128, short=128)
+        self.assertEqual(chunk, FULL)
 
     def test_short_head_reaches_the_adder(self):
         self.assertEqual(self._adder_chunk([_req(1024), _req(8192)]), SHORT)
