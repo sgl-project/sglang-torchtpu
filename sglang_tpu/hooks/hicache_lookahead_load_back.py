@@ -13,24 +13,31 @@ Why: Under PP8 and overlap scheduling, waiting requests whose prefixes sit in
      built lets one merged H2D transfer overlap the current forward and
      bootstrap handshake, while guaranteeing the next step waits for completion
      before reading the loaded pages (including PD prefill early-send).
-How: Gated behind ``SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK`` (default ``0``).
+How: Gated behind ``SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK`` (default ``0``),
+     with ``SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS`` (default ``1``) scaling
+     multi-microbatch lookahead depth and
+     ``SGLANG_TPU_HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION`` (default ``0.0``)
+     controlling opt-in excess evictable HBM reuse for bootstrap lookahead.
      BEFORE ``Scheduler.get_new_batch_prefill`` snapshots
      ``BatchGateCounter.latest_seq`` (``pre_build_seq``).
      AFTER ``Scheduler.get_new_batch_prefill`` stamps ``pre_build_seq`` and
      ``post_build_seq`` onto ``plan.batch_to_run`` and, if deterministic
      eligibility and capacity checks pass, packs eligible requests from
      ``waiting_queue`` (and ``disagg_prefill_bootstrap_queue.queue`` under PD
-     prefill) up to one microbatch's new-token / request budget via
+     prefill) up to ``max_chunks`` microbatches' new-token / request budget via
      ``tree_cache.load_back(best_node, mem_quota=..., req=None)`` followed by
      one merged ``tree_cache.ready_to_load_host_cache()`` call.
      Registered before ``hicache_dma_ordering`` so deferred write-through D2H
      flushes behind both the batch H2D and the lookahead H2D.
-     BEFORE ``Scheduler.run_batch`` updates
-     ``BatchGateCounter.set_consumer_watermark(post_build_seq)`` so
-     ``CompiledForwardShim`` waits on prior lookahead loads even when
-     ``batch.hicache_consumer_index == -1``, and under PD prefill waits up to
-     ``pre_build_seq`` before ``maybe_send_cached_prefix_chunk`` can read
-     previously lookahead-loaded pages.
+     BEFORE ``Scheduler.run_batch`` extracts host-resident prefix KV/SWA/
+     DRAFT_SWA page IDs for ``batch`` (falling back to unscoped waits if
+     incomplete or non-CPU), updates
+     ``BatchGateCounter.set_consumer_watermark(post_build_seq, page_ids_by_pool=...)``
+     so ``CompiledForwardShim`` waits only on overlapping prior lookahead loads
+     even when ``batch.hicache_consumer_index == -1`` while COLD and disjoint
+     WARM_HBM/CONT batches continue overlapping, and under PD prefill waits on
+     overlapping loads ``<= pre_build_seq`` before
+     ``maybe_send_cached_prefix_chunk`` can read lookahead-loaded pages.
 Upstream PR or issue: none yet (TPU-only lookahead DMA overlap).
 Remove when: upstream scheduler adds a native deterministic lookahead
      load-back hook with watermark-gated read-before-DMA-complete waits.
@@ -38,14 +45,21 @@ Remove when: upstream scheduler adds a native deterministic lookahead
 
 from __future__ import annotations
 
+import math
+
+import torch
+
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs as core_envs
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.common import _req_radix_key
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.tpu_dma_hybrid_cache_controller import (
+    _KV_PAGE_POOLS,
     BatchGateCounter,
+    PageIdsByPool,
     TpuDMAHybridCacheController,
 )
 
@@ -198,28 +212,40 @@ def _maybe_start_lookahead_load_back(
     if len(controller.ack_load_queue) >= max(1, counter.num_counters - 1):
         return False
 
+    max_chunks = max(1, int(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS.get()))
+    bootstrap_evict_frac = min(
+        1.0,
+        max(
+            0.0,
+            float(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION.get()),
+        ),
+    )
+
     chunk_size = int(getattr(scheduler, "chunked_prefill_size", 0) or 0)
+    token_budget = chunk_size * max_chunks if chunk_size > 0 else 0
     pp_max_bs = int(getattr(scheduler, "pp_max_micro_batch_size", 0) or 0)
-    max_microbatch_reqs = pp_max_bs if pp_max_bs > 0 else _MAX_LOOKAHEAD_REQS
-    max_load_reqs = min(max_microbatch_reqs, _MAX_LOOKAHEAD_REQS)
-    max_scan_reqs = max(max_microbatch_reqs, _MAX_LOOKAHEAD_SCAN_REQS)
+    base_microbatch_reqs = pp_max_bs if pp_max_bs > 0 else _MAX_LOOKAHEAD_REQS
+    max_microbatch_reqs = base_microbatch_reqs * max_chunks
+    max_load_reqs = min(max_microbatch_reqs, _MAX_LOOKAHEAD_REQS * max_chunks)
+    max_scan_reqs = max(max_microbatch_reqs, _MAX_LOOKAHEAD_SCAN_REQS * max_chunks)
+    max_bootstrap_reqs = _MAX_BOOTSTRAP_LOOKAHEAD_REQS * max_chunks
+    max_bootstrap_scan = _MAX_BOOTSTRAP_SCAN_REQS * max_chunks
 
     full_remaining, swa_remaining, swa_pages_per_id = _available_deterministic_headroom(
         scheduler, tree_cache
     )
     if full_remaining <= 0:
         return False
-    # Never let speculative bootstrap-queue loads evict live HBM radix prefixes:
-    # size their budget strictly from unallocated free HBM above full_reserve
-    # (capped at half of that free headroom) rather than evictable HBM.
+    # Size speculative bootstrap-queue lookahead from half of unallocated HBM
+    # above full_reserve plus an opt-in fraction (default 0.0) of excess
+    # evictable HBM beyond already-resident waiting_queue prefixes.
     allocator = tree_cache.token_to_kv_pool_allocator
     page_size = int(getattr(tree_cache, "page_size", 1) or 1)
     full_reserve = max(chunk_size, 2 * page_size)
     full_alloc = getattr(allocator, "full_attn_allocator", allocator)
     swa_alloc = getattr(allocator, "swa_attn_allocator", None)
     unallocated_full = max(0, int(full_alloc.available_size()) - full_reserve)
-    bootstrap_full_budget = min(full_remaining, unallocated_full // 2)
-    bootstrap_swa_budget = (
+    unallocated_swa = (
         None
         if swa_remaining is None or swa_alloc is None
         else max(0, int(swa_alloc.available_size()) - 2 * page_size)
@@ -232,6 +258,8 @@ def _maybe_start_lookahead_load_back(
     resident_tokens = 0
     bootstrap_scanned = 0
     bootstrap_loaded = 0
+    bootstrap_full_used = 0
+    bootstrap_swa_used = 0
     new_tokens_accum = 0
     seen_nodes: set[object] = set()
 
@@ -243,12 +271,11 @@ def _maybe_start_lookahead_load_back(
         ):
             break
         if is_bootstrap and (
-            bootstrap_loaded >= _MAX_BOOTSTRAP_LOOKAHEAD_REQS
-            or bootstrap_scanned >= _MAX_BOOTSTRAP_SCAN_REQS
-            or bootstrap_full_budget <= 0
+            bootstrap_loaded >= max_bootstrap_reqs
+            or bootstrap_scanned >= max_bootstrap_scan
         ):
             break
-        if chunk_size > 0 and new_tokens_accum >= chunk_size:
+        if token_budget > 0 and new_tokens_accum >= token_budget:
             break
 
         if (
@@ -313,33 +340,48 @@ def _maybe_start_lookahead_load_back(
             scheduler, tree_cache
         )
         eff_full = min(full_remaining, max(0, live_full - resident_tokens))
-        if is_bootstrap:
-            eff_full = min(eff_full, bootstrap_full_budget)
         eff_swa = (
             None
             if swa_remaining is None or live_swa is None
             else min(swa_remaining, live_swa)
         )
-        if is_bootstrap and eff_swa is not None and bootstrap_swa_budget is not None:
-            eff_swa = min(eff_swa, bootstrap_swa_budget)
+        if is_bootstrap:
+            live_full_evict = int(tree_cache.full_evictable_size())
+            excess_evict_full = max(0, live_full_evict - resident_tokens)
+            bootstrap_full_cap = unallocated_full // 2 + int(
+                bootstrap_evict_frac * excess_evict_full
+            )
+            bootstrap_full_avail = max(0, bootstrap_full_cap - bootstrap_full_used)
+            if bootstrap_full_avail <= 0:
+                break
+            eff_full = min(eff_full, bootstrap_full_avail)
+            if eff_swa is not None and unallocated_swa is not None:
+                live_swa_evict = int(
+                    tree_cache.window_evictable_size(BaseSWAKVPool.WINDOW_SUB_POOL)
+                )
+                bootstrap_swa_cap = unallocated_swa + int(
+                    bootstrap_evict_frac * live_swa_evict
+                )
+                bootstrap_swa_avail = max(0, bootstrap_swa_cap - bootstrap_swa_used)
+                eff_swa = min(eff_swa, bootstrap_swa_avail)
 
         if eff_swa is None and swa_pages_per_id > 0:
             need_full_equiv = host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
             if need_full_equiv > eff_full:
-                break
+                continue
         else:
             if host_hit_tokens > eff_full:
-                break
+                continue
             if swa_host_hit_tokens > 0 and eff_swa is not None:
                 if swa_host_hit_tokens > eff_swa:
-                    break
+                    continue
 
         # Passing ``req=None`` binds locks solely to
         # ``ongoing_load_back[best_node]`` (never to ``req``), so request
         # abort/cancellation or bootstrap failure before admission cannot leak
         # device/host pages or refcounts.
         if not tree_cache.load_back(best_node, mem_quota=eff_full, req=None):
-            break
+            continue
         seen_nodes.add(node_key)
         loaded_any = True
         loaded_reqs += 1
@@ -351,15 +393,12 @@ def _maybe_start_lookahead_load_back(
             consumed = host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
             full_remaining = max(0, full_remaining - consumed)
             if is_bootstrap:
-                bootstrap_full_budget = max(0, bootstrap_full_budget - consumed)
+                bootstrap_full_used += consumed
         else:
             full_remaining = max(0, full_remaining - host_hit_tokens)
             if is_bootstrap:
-                bootstrap_full_budget = max(0, bootstrap_full_budget - host_hit_tokens)
-                if bootstrap_swa_budget is not None:
-                    bootstrap_swa_budget = max(
-                        0, bootstrap_swa_budget - swa_host_hit_tokens
-                    )
+                bootstrap_full_used += host_hit_tokens
+                bootstrap_swa_used += swa_host_hit_tokens
             if swa_remaining is not None:
                 swa_remaining = max(0, swa_remaining - swa_host_hit_tokens)
 
@@ -395,6 +434,127 @@ def stamp_and_lookahead_after_prefill_build(result, scheduler, *args, **kwargs):
     return None
 
 
+def _batch_prefix_page_ids(scheduler, tree_cache, batch) -> PageIdsByPool | None:
+    """Extract the host-resident KV page IDs read by ``batch``'s cached prefix
+    (across Full KV, SWA, and DRAFT_SWA pools) without any device-to-host read.
+
+    Returns:
+        - ``{pool: frozenset()}`` for every KV page pool when every request in
+          ``batch`` is purely cold (``prefix_len == 0``), allowing cold batches
+          to skip waiting on unrelated in-flight lookahead DMAs.
+        - A per-pool mapping of read page IDs when ``req_to_token`` and any
+          active SWA/sidecar mappings are host-resident.
+        - ``None`` when metadata is incomplete or non-CPU, forcing a
+          conservative unscoped watermark wait on ``BatchGateCounter``.
+    """
+    reqs = getattr(batch, "reqs", None)
+    if reqs is None:
+        return None
+    prefix_lens = getattr(batch, "prefix_lens", None)
+    if prefix_lens is not None:
+        if len(prefix_lens) != len(reqs):
+            return None
+        resolved_prefix_lens = [int(p) for p in prefix_lens]
+    else:
+        resolved_prefix_lens = []
+        for req in reqs:
+            p_len = getattr(req, "prefix_len", None)
+            if p_len is None:
+                return None
+            resolved_prefix_lens.append(int(p_len))
+
+    if not any(p > 0 for p in resolved_prefix_lens):
+        return {pool: frozenset() for pool in _KV_PAGE_POOLS}
+
+    req_to_token_pool = getattr(scheduler, "req_to_token_pool", None)
+    req_to_token = getattr(req_to_token_pool, "req_to_token", None)
+    if not isinstance(req_to_token, torch.Tensor) or req_to_token.device.type != "cpu":
+        return None
+
+    allocator = getattr(tree_cache, "token_to_kv_pool_allocator", None)
+    page_size = int(getattr(tree_cache, "page_size", 0) or 0)
+    if allocator is None or page_size <= 0:
+        return None
+
+    swa_alloc = getattr(allocator, "swa_attn_allocator", None)
+    full_to_swa = None
+    swa_page_size = page_size
+    sidecar = None
+    if swa_alloc is not None:
+        full_to_swa = getattr(allocator, "full_to_swa_index_mapping", None)
+        swa_page_size = int(getattr(swa_alloc, "page_size", page_size) or page_size)
+        if (
+            not isinstance(full_to_swa, torch.Tensor)
+            or full_to_swa.device.type != "cpu"
+            or swa_page_size <= 0
+        ):
+            return None
+        sidecar = getattr(allocator, "draft_swa_sidecar", None)
+        if sidecar is not None:
+            sc_mapping = getattr(sidecar, "mapping", None)
+            if sc_mapping is not None and (
+                not isinstance(sc_mapping, torch.Tensor)
+                or sc_mapping.device.type != "cpu"
+            ):
+                return None
+
+    step = math.gcd(page_size, swa_page_size) if swa_alloc is not None else page_size
+    if step <= 0:
+        return None
+
+    full_pages: set[int] = set()
+    swa_pages: set[int] = set()
+    draft_swa_pages: set[int] = set()
+
+    for req, p_len in zip(reqs, resolved_prefix_lens, strict=True):
+        if p_len <= 0:
+            continue
+        req_kv = getattr(req, "kv", None)
+        row = getattr(req_kv, "req_pool_idx", None) if req_kv is not None else None
+        if row is None:
+            row = getattr(req, "req_pool_idx", None)
+        if row is None or int(row) < 0:
+            return None
+        slots = req_to_token[int(row), :p_len:step]
+        full_slots = slots[slots > 0]
+        if full_slots.numel() == 0:
+            continue
+        full_pages.update((full_slots // page_size).tolist())
+
+        if full_to_swa is not None:
+            swa_slots = full_to_swa[full_slots]
+            valid_swa = swa_slots[swa_slots > 0]
+            swa_page_ids = (
+                valid_swa // swa_page_size if valid_swa.numel() > 0 else valid_swa
+            )
+            if swa_page_ids.numel() > 0:
+                swa_pages.update(swa_page_ids.tolist())
+            if sidecar is not None:
+                sc_mapping = getattr(sidecar, "mapping", None)
+                sc_page_size = int(
+                    getattr(sidecar, "page_size", swa_page_size) or swa_page_size
+                )
+                if sc_mapping is not None and sc_page_size > 0:
+                    sc_slots = sc_mapping[full_slots]
+                    valid_sc = sc_slots[sc_slots > 0]
+                    if valid_sc.numel() > 0:
+                        draft_swa_pages.update((valid_sc // sc_page_size).tolist())
+                translate_pages = getattr(sidecar, "translate_pages", None)
+                if translate_pages is not None and swa_page_ids.numel() > 0:
+                    tr = translate_pages(swa_page_ids)
+                    valid_tr = tr[tr > 0]
+                    if valid_tr.numel() > 0:
+                        draft_swa_pages.update(valid_tr.tolist())
+            elif swa_page_ids.numel() > 0:
+                draft_swa_pages.update(swa_page_ids.tolist())
+
+    result: PageIdsByPool = {PoolName.KV: frozenset(full_pages)}
+    if swa_alloc is not None:
+        result[PoolName.SWA] = frozenset(swa_pages)
+        result[PoolName.DRAFT_SWA] = frozenset(draft_swa_pages)
+    return result
+
+
 def gate_lookahead_before_run_batch(scheduler, batch, *args, **kwargs):
     del args, kwargs
     if not tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK.get():
@@ -402,7 +562,7 @@ def gate_lookahead_before_run_batch(scheduler, batch, *args, **kwargs):
     ctx = _lookahead_context(scheduler)
     if ctx is None:
         return
-    _, _, counter = ctx
+    tree_cache, _, counter = ctx
     forward_mode = getattr(batch, "forward_mode", None)
     if forward_mode is not None and forward_mode.is_decode():
         # Decode batches only read already-resident KV pages and may reuse a
@@ -411,15 +571,18 @@ def gate_lookahead_before_run_batch(scheduler, batch, *args, **kwargs):
         return
     pre_build_seq = getattr(batch, "_tpu_hicache_pre_build_seq", -1)
     post_build_seq = getattr(batch, "_tpu_hicache_load_seq", -1)
+    batch_pages = _batch_prefix_page_ids(scheduler, tree_cache, batch)
     # CompiledForwardShim calls ``counter.wait()`` before every forward, which
-    # waits up to ``post_build_seq`` even when ``hicache_consumer_index == -1``.
-    # Decode batches carry ``-1`` and never wait on waiting-queue lookahead.
-    counter.set_consumer_watermark(post_build_seq)
+    # waits on overlapping loads up to ``post_build_seq`` even when
+    # ``hicache_consumer_index == -1``. Decode batches carry ``-1`` and never
+    # wait on waiting-queue lookahead.
+    counter.set_consumer_watermark(post_build_seq, page_ids_by_pool=batch_pages)
     # PD prefill early-send runs inside ``run_batch`` before
     # ``CompiledForwardShim`` and only clips this batch's own
-    # ``hicache_load_page_ids``; wait for prior lookahead loads (``<= pre_build_seq``)
-    # when any request in this batch has a cached prefix so early-send never
-    # reads half-DMA'd KV pages (purely cold batches have no cached prefix to send).
+    # ``hicache_load_page_ids``; wait for overlapping prior lookahead loads
+    # (``<= pre_build_seq``) when any request in this batch has a cached prefix
+    # so early-send never reads half-DMA'd KV pages (purely cold batches have no
+    # cached prefix to send).
     reqs = getattr(batch, "reqs", None)
     prefix_lens = getattr(batch, "prefix_lens", None)
     has_prefix_hit = (
@@ -435,7 +598,7 @@ def gate_lookahead_before_run_batch(scheduler, batch, *args, **kwargs):
         and pre_build_seq >= 0
         and has_prefix_hit
     ):
-        counter.wait_up_to(pre_build_seq)
+        counter.wait_up_to(pre_build_seq, page_ids_by_pool=batch_pages)
 
 
 def hook_specs():

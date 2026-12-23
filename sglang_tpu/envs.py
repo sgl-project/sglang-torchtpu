@@ -659,6 +659,14 @@ class TpuEnvs:
     # overlaps the current batch's forward (and earlier PP stages). Off by
     # default for safe A/B rollout.
     SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK = EnvBool(False)
+    # Number of prefill microbatch chunks ahead that lookahead H2D load-back
+    # may pack per scheduler tick (1 = one chunk ahead; > 1 lets deep pipelines
+    # such as PP8 hide multi-hundred-ms host reloads across overlapping steps).
+    SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS = EnvInt(1)
+    # Fraction [0.0, 1.0] of excess evictable HBM (evictable minus resident
+    # waiting_queue prefixes) that PD prefill bootstrap-queue lookahead may
+    # reclaim (0.0 disables live-HBM eviction for bootstrap lookahead).
+    SGLANG_TPU_HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION = EnvFloat(0.0)
 
     # Multi-host node normalization (node_normalization.py)
     # Discovery store port; unset uses the --dist-init-addr port plus one.

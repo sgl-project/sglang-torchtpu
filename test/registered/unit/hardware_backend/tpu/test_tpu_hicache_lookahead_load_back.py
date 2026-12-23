@@ -8,9 +8,13 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+import torch
+
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.managers.cache_controller import HiCacheAck
+from sglang.srt.managers.cache_controller import CacheOperation, HiCacheAck
 from sglang.srt.mem_cache.base_prefix_cache import MatchResult
+from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -20,6 +24,7 @@ from sglang_tpu.hooks import hicache_dma_ordering, hicache_lookahead_load_back
 from sglang_tpu.kv_free_fence import KVFreeFence, deferred_dma_read
 from sglang_tpu.tpu_dma_hicache import NOOP_EVENT
 from sglang_tpu.tpu_dma_hybrid_cache_controller import (
+    _KV_PAGE_POOLS,
     BatchGateCounter,
     TpuDMAHybridCacheController,
 )
@@ -798,6 +803,540 @@ class TestHiCacheLookaheadLoadBack(CustomTestCase):
             )
 
         self.assertEqual(tree.load_back_calls, [])
+
+
+class _FakeDraftSwaSidecar:
+    def __init__(self, target_to_draft_page: dict[int, int], *, page_size: int = 16):
+        self.page_size = page_size
+        self.target_to_draft_page = torch.zeros(256, dtype=torch.int64)
+        for target_p, draft_p in target_to_draft_page.items():
+            self.target_to_draft_page[target_p] = draft_p
+        self.mapping = torch.zeros(256 * page_size, dtype=torch.int64)
+
+    def translate_pages(self, target_swa_pages: torch.Tensor) -> torch.Tensor:
+        pages = target_swa_pages.to(device="cpu", dtype=torch.int64)
+        return torch.where(
+            pages > 0,
+            self.target_to_draft_page[pages.clamp(min=0)],
+            torch.zeros_like(pages),
+        )
+
+    def translate_page_list(self, pages: list[int]) -> list[int]:
+        return self.translate_pages(torch.as_tensor(pages, dtype=torch.int64)).tolist()
+
+
+class TestSelectivePageGatedLookaheadAndMultiChunk:
+    @pytest.mark.parametrize(
+        "entry_pages,consumer_pages,expect_sync",
+        [
+            (
+                {PoolName.KV: frozenset({10, 11})},
+                {
+                    PoolName.KV: frozenset({11, 20}),
+                    PoolName.SWA: frozenset(),
+                    PoolName.DRAFT_SWA: frozenset(),
+                },
+                True,
+            ),
+            (
+                {PoolName.KV: frozenset({10}), PoolName.SWA: frozenset({30})},
+                {
+                    PoolName.KV: frozenset({99}),
+                    PoolName.SWA: frozenset({30}),
+                    PoolName.DRAFT_SWA: frozenset(),
+                },
+                True,
+            ),
+            (
+                {
+                    PoolName.KV: frozenset({10}),
+                    PoolName.SWA: frozenset({30}),
+                    PoolName.DRAFT_SWA: frozenset({77}),
+                },
+                {
+                    PoolName.KV: frozenset({99}),
+                    PoolName.SWA: frozenset({88}),
+                    PoolName.DRAFT_SWA: frozenset({77}),
+                },
+                True,
+            ),
+            (
+                {PoolName.KV: frozenset({10}), PoolName.SWA: frozenset({30})},
+                {pool: frozenset() for pool in _KV_PAGE_POOLS},
+                False,
+            ),
+            (
+                {
+                    PoolName.KV: frozenset({10}),
+                    PoolName.SWA: frozenset({30}),
+                    PoolName.DRAFT_SWA: frozenset({77}),
+                },
+                {
+                    PoolName.KV: frozenset({50}),
+                    PoolName.SWA: frozenset({60}),
+                    PoolName.DRAFT_SWA: frozenset({80}),
+                },
+                False,
+            ),
+            (
+                None,
+                {pool: frozenset() for pool in _KV_PAGE_POOLS},
+                True,
+            ),
+            (
+                {PoolName.KV: frozenset({10})},
+                None,
+                True,
+            ),
+            (
+                {PoolName.DRAFT: frozenset({42})},
+                {PoolName.KV: frozenset({99})},
+                True,
+            ),
+        ],
+        ids=[
+            "full_hit",
+            "swa_only_hit",
+            "draft_swa_only_hit",
+            "cold_batch_skips",
+            "disjoint_warm_hbm_skips",
+            "unscoped_entry_waits",
+            "unscoped_consumer_waits",
+            "missing_pool_key_waits",
+        ],
+    )
+    def test_batch_gate_counter_selective_page_filtering(
+        self, entry_pages, consumer_pages, expect_sync
+    ):
+        counter = BatchGateCounter()
+        ev = _TrackedEvent("load_1", done=False)
+        seq = counter.record_in_flight(ev, page_ids_by_pool=entry_pages)
+
+        assert (
+            counter.has_pending_up_to(seq, page_ids_by_pool=consumer_pages)
+            is expect_sync
+        )
+        counter.wait_up_to(seq, page_ids_by_pool=consumer_pages)
+        assert ev.sync_calls == (1 if expect_sync else 0)
+
+        if not expect_sync:
+            # Disjoint entry MUST remain in _in_flight so the actual reader
+            # still synchronizes it on a later step.
+            assert counter.has_pending_up_to(seq, page_ids_by_pool=entry_pages)
+            counter.wait_up_to(seq, page_ids_by_pool=entry_pages)
+            assert ev.sync_calls == 1
+
+    @pytest.mark.parametrize(
+        "extra_pool_name,expect_scoped",
+        [
+            (PoolName.DRAFT_SWA, True),
+            (PoolName.MAMBA, False),
+        ],
+        ids=["kv_swa_draft_swa_scoped", "mamba_state_slot_unscoped"],
+    )
+    def test_controller_extract_load_page_ids_and_start_loading(
+        self, extra_pool_name, expect_scoped
+    ):
+        page_size = 16
+        sidecar = _FakeDraftSwaSidecar({5: 41, 6: 42}, page_size=page_size)
+        ev = _TrackedEvent("dma", done=False)
+
+        def _make_pool(translator=None):
+            return SimpleNamespace(
+                page_size=page_size,
+                _device_page_translator=translator,
+                load_all_layer=lambda *_a, **_kw: ev,
+            )
+
+        kv_entry = SimpleNamespace(
+            name=PoolName.KV, host_pool=_make_pool(), device_pool=object()
+        )
+        swa_entry = SimpleNamespace(
+            name=PoolName.SWA, host_pool=_make_pool(), device_pool=object()
+        )
+        extra_entry = SimpleNamespace(
+            name=extra_pool_name,
+            host_pool=_make_pool(
+                sidecar.translate_page_list
+                if extra_pool_name == PoolName.DRAFT_SWA
+                else None
+            ),
+            device_pool=object(),
+        )
+        ctrl = _make_controller()
+        ctrl.mem_pool_host = SimpleNamespace(
+            anchor_entry=kv_entry,
+            entry_map={
+                PoolName.KV: kv_entry,
+                PoolName.SWA: swa_entry,
+                extra_pool_name: extra_entry,
+            },
+        )
+        ctrl._num_tokens_by_pool = lambda _op: {}
+        ctrl._transfer_num_bytes = lambda _op: 0
+
+        op = CacheOperation(
+            host_indices=torch.arange(16, 48, dtype=torch.int64),
+            device_indices=torch.cat(
+                [
+                    torch.arange(10 * page_size, 11 * page_size, dtype=torch.int64),
+                    torch.arange(12 * page_size, 13 * page_size, dtype=torch.int64),
+                ]
+            ),
+            node_id=1,
+            pool_transfers=[
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    host_indices=torch.arange(16, 48, dtype=torch.int64),
+                    device_indices=torch.cat(
+                        [
+                            torch.arange(
+                                5 * page_size, 6 * page_size, dtype=torch.int64
+                            ),
+                            torch.arange(
+                                6 * page_size, 7 * page_size, dtype=torch.int64
+                            ),
+                        ]
+                    ),
+                ),
+                PoolTransfer(
+                    name=extra_pool_name,
+                    host_indices=torch.arange(16, 48, dtype=torch.int64),
+                    device_indices=torch.cat(
+                        [
+                            torch.arange(
+                                5 * page_size, 6 * page_size, dtype=torch.int64
+                            ),
+                            torch.arange(
+                                6 * page_size, 7 * page_size, dtype=torch.int64
+                            ),
+                        ]
+                    ),
+                ),
+            ],
+        )
+        ctrl.load_queue.append(op)
+        ctrl.start_loading()
+
+        assert ctrl.layer_done_counter.latest_seq == 1
+        _seq, _event, recorded_pages = ctrl.layer_done_counter._in_flight[0]
+        if expect_scoped:
+            assert recorded_pages == {
+                PoolName.KV: frozenset({10, 12}),
+                PoolName.SWA: frozenset({5, 6}),
+                PoolName.DRAFT_SWA: frozenset({41, 42}),
+            }
+        else:
+            assert recorded_pages is None
+
+    @pytest.mark.parametrize(
+        "mode,batch_kind,expect_sync",
+        [
+            (DisaggregationMode.PREFILL, "cold", False),
+            (DisaggregationMode.PREFILL, "disjoint_warm_hbm", False),
+            (DisaggregationMode.PREFILL, "overlap_kv", True),
+            (DisaggregationMode.PREFILL, "overlap_swa", True),
+            (DisaggregationMode.PREFILL, "overlap_draft_swa", True),
+            (DisaggregationMode.PREFILL, "missing_req_to_token", True),
+            (DisaggregationMode.NULL, "cold", False),
+            (DisaggregationMode.NULL, "disjoint_warm_hbm", False),
+            (DisaggregationMode.NULL, "overlap_kv", True),
+        ],
+        ids=[
+            "pd_cold_skips",
+            "pd_disjoint_warm_skips",
+            "pd_overlap_kv_waits",
+            "pd_overlap_swa_waits",
+            "pd_overlap_draft_swa_waits",
+            "pd_missing_metadata_waits",
+            "null_cold_skips",
+            "null_disjoint_warm_skips",
+            "null_overlap_kv_waits",
+        ],
+    )
+    def test_gate_lookahead_before_run_batch_selective_waits(
+        self, mode, batch_kind, expect_sync
+    ):
+        page_size = 16
+        ctrl = _make_controller()
+        counter = ctrl.layer_done_counter
+        ev_lookahead = _TrackedEvent("lookahead_A", done=False)
+        counter.record_in_flight(
+            ev_lookahead,
+            page_ids_by_pool={
+                PoolName.KV: frozenset({10}),
+                PoolName.SWA: frozenset({20}),
+                PoolName.DRAFT_SWA: frozenset({30}),
+            },
+        )
+
+        # Build host-resident req_to_token + full_to_swa + draft_swa_sidecar.
+        req_to_token = torch.zeros((4, 64), dtype=torch.int64)
+        full_to_swa = torch.zeros(256 * page_size, dtype=torch.int64)
+        sidecar = _FakeDraftSwaSidecar({20: 30, 21: 31, 22: 30}, page_size=page_size)
+
+        if batch_kind == "disjoint_warm_hbm":
+            # Full page 50 -> SWA page 21 -> DRAFT_SWA page 31 (all disjoint).
+            req_to_token[0, :page_size] = torch.arange(50 * page_size, 51 * page_size)
+            full_to_swa[50 * page_size : 51 * page_size] = torch.arange(
+                21 * page_size, 22 * page_size
+            )
+            sidecar.mapping[50 * page_size : 51 * page_size] = torch.arange(
+                31 * page_size, 32 * page_size
+            )
+        elif batch_kind == "overlap_kv":
+            req_to_token[0, :page_size] = torch.arange(10 * page_size, 11 * page_size)
+            full_to_swa[10 * page_size : 11 * page_size] = torch.arange(
+                21 * page_size, 22 * page_size
+            )
+        elif batch_kind == "overlap_swa":
+            req_to_token[0, :page_size] = torch.arange(50 * page_size, 51 * page_size)
+            full_to_swa[50 * page_size : 51 * page_size] = torch.arange(
+                20 * page_size, 21 * page_size
+            )
+        elif batch_kind == "overlap_draft_swa":
+            # Full page 50 -> SWA page 22 (disjoint) -> DRAFT_SWA page 30 (overlap!).
+            req_to_token[0, :page_size] = torch.arange(50 * page_size, 51 * page_size)
+            full_to_swa[50 * page_size : 51 * page_size] = torch.arange(
+                22 * page_size, 23 * page_size
+            )
+            sidecar.mapping[50 * page_size : 51 * page_size] = torch.arange(
+                30 * page_size, 31 * page_size
+            )
+
+        tree = _FakeTreeCache(ctrl, page_size=page_size)
+        tree.token_to_kv_pool_allocator = SimpleNamespace(
+            full_attn_allocator=SimpleNamespace(page_size=page_size),
+            swa_attn_allocator=SimpleNamespace(page_size=page_size),
+            full_to_swa_index_mapping=full_to_swa,
+            draft_swa_sidecar=sidecar,
+        )
+        req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0))
+        batch = SimpleNamespace(
+            hicache_consumer_index=-1,
+            forward_mode=ForwardMode.EXTEND,
+            reqs=[req],
+            prefix_lens=[0 if batch_kind == "cold" else page_size],
+            _tpu_hicache_pre_build_seq=1,
+            _tpu_hicache_load_seq=1,
+        )
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            disaggregation_mode=mode,
+            req_to_token_pool=(
+                None
+                if batch_kind == "missing_req_to_token"
+                else SimpleNamespace(req_to_token=req_to_token)
+            ),
+        )
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            hicache_lookahead_load_back.gate_lookahead_before_run_batch(
+                scheduler, batch
+            )
+            if mode == DisaggregationMode.PREFILL:
+                assert ev_lookahead.sync_calls == (1 if expect_sync else 0)
+            counter.set_consumer(-1)
+            counter.wait()
+            assert ev_lookahead.sync_calls == (1 if expect_sync else 0)
+
+            if not expect_sync:
+                # Subsequent batch that ACTUALLY reads page 10 must still wait!
+                req_to_token[1, :page_size] = torch.arange(
+                    10 * page_size, 11 * page_size
+                )
+                req_b = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=1))
+                batch_b = SimpleNamespace(
+                    hicache_consumer_index=-1,
+                    forward_mode=ForwardMode.EXTEND,
+                    reqs=[req_b],
+                    prefix_lens=[page_size],
+                    _tpu_hicache_pre_build_seq=1,
+                    _tpu_hicache_load_seq=1,
+                )
+                hicache_lookahead_load_back.gate_lookahead_before_run_batch(
+                    scheduler, batch_b
+                )
+                counter.set_consumer(-1)
+                counter.wait()
+                assert ev_lookahead.sync_calls == 1
+
+    @pytest.mark.parametrize(
+        "max_chunks,expected_count",
+        [(1, 3), (4, 10)],
+        ids=["default_1_chunk", "deep_4_chunks"],
+    )
+    def test_max_chunks_scales_multi_microbatch_lookahead_packing(
+        self, max_chunks, expected_count
+    ):
+        ev = _TrackedEvent("deep_pack", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(
+            ctrl, full_available=16384, full_evictable=0, events_to_emit=[ev]
+        )
+        # 14 warm requests, each with 40 new tokens (chunk_size=100 -> 3 reqs/chunk).
+        reqs = []
+        for i in range(14):
+            req = _make_req(f"r_{i}", list(range(i * 500, i * 500 + 240)))
+            tree.host_nodes[tuple(req.origin_input_ids)] = (1000 + i, 200)
+            reqs.append(req)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=reqs,
+            chunked_prefill_size=100,
+            pp_max_micro_batch_size=16,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+        )
+
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS,
+                "get",
+                return_value=max_chunks,
+            ),
+        ):
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+
+        assert len(tree.load_back_calls) == expected_count
+        assert ctrl.layer_done_counter.latest_seq == 1
+
+    @pytest.mark.parametrize(
+        "failure_mode",
+        ["oversized_head", "load_back_returns_false"],
+        ids=["skip_oversized_candidate", "skip_failed_load_back"],
+    )
+    def test_continue_past_unfit_or_failed_candidate(self, failure_mode):
+        ev = _TrackedEvent("skip_head", done=False)
+        ctrl = _make_controller()
+        # Headroom = 1024 - 128 = 896 tokens.
+        tree = _FakeTreeCache(
+            ctrl, full_available=1024, full_evictable=0, events_to_emit=[ev]
+        )
+        r_head = _make_req("head", list(range(10, 50)))
+        r_next = _make_req("next", list(range(100, 140)))
+        if failure_mode == "oversized_head":
+            tree.host_nodes[tuple(r_head.origin_input_ids)] = (1101, 2000)
+        else:
+            tree.host_nodes[tuple(r_head.origin_input_ids)] = (1101, 200)
+            orig_load_back = tree.load_back
+
+            def _fail_first(node_id, mem_quota=None, req=None):
+                if node_id == 1101:
+                    return False
+                return orig_load_back(node_id, mem_quota=mem_quota, req=req)
+
+            tree.load_back = _fail_first
+
+        tree.host_nodes[tuple(r_next.origin_input_ids)] = (1102, 300)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[r_head, r_next],
+            chunked_prefill_size=128,
+            pp_max_micro_batch_size=16,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+        )
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+
+        assert [c[0] for c in tree.load_back_calls] == [1102]
+        assert ctrl.layer_done_counter.latest_seq == 1
+
+    @pytest.mark.parametrize(
+        "evict_frac,waiting_resident_tokens,expected_nodes",
+        [
+            (0.0, 0, []),
+            (0.5, 0, [1201, 1202]),
+            (0.5, 3600, []),
+        ],
+        ids=[
+            "default_zero_evicts_nothing",
+            "half_evict_loads_bootstrap_up_to_cap",
+            "protects_waiting_queue_resident_prefixes",
+        ],
+    )
+    def test_bootstrap_evict_fraction_reclaims_excess_and_protects_waiting_resident(
+        self, evict_frac, waiting_resident_tokens, expected_nodes
+    ):
+        ev = _TrackedEvent("boot_evict", done=False)
+        ctrl = _make_controller()
+        # Free HBM == full_reserve (128), evictable == 4000.
+        # At evict_frac=0.5, waiting_resident=0 -> cap = 2000 -> b1 (1000) + b2 (900) fit, b3 (500) skipped.
+        # At evict_frac=0.5, waiting_resident=3600 -> excess=400, cap=200 -> b1 (1000) skipped!
+        tree = _FakeTreeCache(
+            ctrl, full_available=128, full_evictable=4000, events_to_emit=[ev]
+        )
+        waiting = []
+        if waiting_resident_tokens > 0:
+            w = _make_req("w_resident", list(range(1, 20)))
+            tree.host_nodes[tuple(w.origin_input_ids)] = (1200, waiting_resident_tokens)
+            tree.device_nodes.add(1200)
+            waiting.append(w)
+
+        b1 = _make_req("b1", list(range(100, 120)))
+        b2 = _make_req("b2", list(range(200, 220)))
+        b3 = _make_req("b3", list(range(300, 320)))
+        tree.host_nodes[tuple(b1.origin_input_ids)] = (1201, 1000)
+        tree.host_nodes[tuple(b2.origin_input_ids)] = (1202, 900)
+        tree.host_nodes[tuple(b3.origin_input_ids)] = (1203, 500)
+
+        bootstrap_q = SimpleNamespace(queue=[b1, b2, b3])
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=waiting,
+            disagg_prefill_bootstrap_queue=bootstrap_q,
+            chunked_prefill_size=128,
+            pp_max_micro_batch_size=16,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+        )
+
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION,
+                "get",
+                return_value=evict_frac,
+            ),
+        ):
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+
+        assert [c[0] for c in tree.load_back_calls] == expected_nodes
+        assert all(c[2] is None for c in tree.load_back_calls)
+
+        # Aborting all bootstrap requests before admission leaves zero leaked locks.
+        bootstrap_q.queue.clear()
+        ev.done = True
+        tree.loading_check()
+        for nid in expected_nodes:
+            assert tree.device_lock_refs[nid] == 0
+            assert tree.host_lock_refs[nid] == 0
+        assert tree.ongoing_load_back == {}
 
 
 if __name__ == "__main__":
