@@ -1070,6 +1070,13 @@ class TpuEnvs:
     # SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM when unset.
     SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM = EnvInt(None)
 
+    # Emit HTTP 200 headers immediately (via a standard SSE comment frame) on
+    # disaggregated Prefill streaming /v1/chat/completions requests instead of
+    # blocking headers behind prefill completion. Prevents routers awaiting both
+    # upstream headers (e.g. MiniLB) from buffering early Decode tokens under
+    # EARLY_CLOSE=1.
+    SGLANG_TPU_PREFILL_EARLY_STREAM_HEADERS = EnvBool(False)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(

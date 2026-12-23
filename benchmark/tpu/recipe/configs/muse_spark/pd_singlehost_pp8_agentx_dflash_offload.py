@@ -203,6 +203,9 @@ PREFILL_CONFIG["runtime_env"].update(
     SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE=os.environ.get(
         "RAIDEN_PIPELINE_EARLY_CLOSE", "1"
     ),
+    SGLANG_TPU_PREFILL_EARLY_STREAM_HEADERS=os.environ.get(
+        "PREFILL_EARLY_STREAM_HEADERS", "1"
+    ),
     SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK=os.environ.get(
         "HICACHE_LOOKAHEAD_LOAD_BACK", "1"
     ),

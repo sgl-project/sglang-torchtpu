@@ -678,6 +678,13 @@ def register() -> None:
 
         hooks.extend(decode_admission_pacing_hooks())
 
+    if envs.SGLANG_TPU_PREFILL_EARLY_STREAM_HEADERS.get():
+        from sglang_tpu.hooks.prefill_streaming_headers import (
+            hook_specs as prefill_streaming_headers_hooks,
+        )
+
+        hooks.extend(prefill_streaming_headers_hooks())
+
     for target, hook, hook_type in hooks:
         HookRegistry.register(target, hook, hook_type)
     logger.info("sglang_tpu: registered %d hook(s).", len(hooks))
