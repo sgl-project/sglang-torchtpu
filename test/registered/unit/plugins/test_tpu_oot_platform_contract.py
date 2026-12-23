@@ -801,14 +801,18 @@ class TestTpuDebtRatchet(CustomTestCase):
         )
 
     def test_shims_are_not_debt(self):
-        """Shims import the plugin by design."""
-        self.assertTrue(
-            tpu_debt._is_shim("python/sglang/srt/hardware_backend/tpu/kv_pool.py")
+        """All vacated shims are retired; _is_shim still honours SHIM_PATHS."""
+        self.assertEqual(tpu_debt.SHIM_PATHS, ())
+        self.assertFalse(
+            tpu_debt._is_shim("python/sglang/srt/layers/attention/pallas/__init__.py")
         )
-        self.assertTrue(
-            tpu_debt._is_shim("python/sglang/srt/model_executor/tpu_graph_runner.py")
-        )
-        self.assertFalse(tpu_debt._is_shim("python/sglang/srt/speculative/x.py"))
+        with patch.object(
+            tpu_debt,
+            "SHIM_PATHS",
+            ("python/sglang/srt/example_shim/",),
+        ):
+            self.assertTrue(tpu_debt._is_shim("python/sglang/srt/example_shim/x.py"))
+            self.assertFalse(tpu_debt._is_shim("python/sglang/srt/speculative/x.py"))
 
     def test_imports_are_not_counted_as_branches(self):
         source = "from sglang.srt.utils import is_tpu\nimport sglang.srt.utils as u\n"
