@@ -1564,13 +1564,17 @@ class TpuSRTPlatform(SRTPlatform):
         prepare_tpu_environment(server_args)
 
     def get_follower_serving_context(
-        self, server_args: ServerArgs
+        self, server_args: ServerArgs, *, reserved_metrics_socket=None
     ) -> AbstractContextManager[bool]:
         if _launch_device().device != "tpu":
-            return super().get_follower_serving_context(server_args)
+            return super().get_follower_serving_context(
+                server_args, reserved_metrics_socket=reserved_metrics_socket
+            )
         from sglang_tpu.leader_forwarding import forward_normalized_leader
 
-        return forward_normalized_leader(server_args)
+        return forward_normalized_leader(
+            server_args, reserved_metrics_socket=reserved_metrics_socket
+        )
 
     def get_ray_device_key(self) -> str:
         if _launch_device().device != "tpu":

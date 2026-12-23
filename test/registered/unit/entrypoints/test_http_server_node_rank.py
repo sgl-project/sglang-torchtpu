@@ -28,7 +28,9 @@ class TestHttpServerNodeRank(unittest.TestCase):
     def check_launch(self, initial_rank, final_rank, rust, custom_engine):
         server_args = SimpleNamespace(node_rank=initial_rank)
         resolved = SimpleNamespace(node_rank=initial_rank)
-        scheduler = Mock(scheduler_infos=[{}], rust_listener_procs=[])
+        scheduler = Mock(
+            scheduler_infos=[{}], rust_listener_procs=[], reserved_metrics_socket=None
+        )
         tokenizer, template, ports, watchdog = (object() for _ in range(4))
 
         def launch(**kwargs):
@@ -47,6 +49,13 @@ class TestHttpServerNodeRank(unittest.TestCase):
                 http_server,
                 "get_serving",
                 return_value=SimpleNamespace(skip_server_warmup=False),
+            ),
+            patch.object(
+                http_server,
+                "get_observability",
+                return_value=SimpleNamespace(
+                    enable_metrics=False, metrics_server_port=None
+                ),
             ),
             patch.object(http_server.envs.SGLANG_RUST_SERVER, "get", return_value=rust),
             patch.object(http_server, "_setup_and_run_http_server") as serve,
@@ -90,6 +99,7 @@ class TestHttpServerNodeRank(unittest.TestCase):
                 execute_warmup_func=http_server._execute_server_warmup,
                 launch_callback=callback,
                 reserved_socket=None,
+                reserved_metrics_socket=None,
             )
             warmup.assert_not_called()
             callback.assert_not_called()
