@@ -171,7 +171,7 @@ def begin_receive(
         # Validate syntax/bounds for every TP entry up front; self-loops on peer ranks
         # are caught by that rank (controller prevents self-loops and re-inits on failure).
         for addr in relay_next_by_tp:
-            receiver._validate_relay_next_addr(addr)
+            receiver.validate_relay_next_addr(addr)
         relay_next_addr = relay_next_by_tp[context.tp_rank]
     receiver.begin_receive(
         stream_id=payload["stream_id"],
@@ -228,11 +228,14 @@ def install(
 
     # Load intermediate chunks inline to bound transient HBM; return the final chunk so
     # plugin_weight_update marks the session as loaded and coordinates TP agreement.
+    raw_chunk_bytes = payload.get("h2d_chunk_bytes")
     return receiver.install(
         target_version=target_version,
         timeout_s=payload.get("timeout_s"),
         load_chunk=_load_chunk,
-        h2d_chunk_bytes=payload.get("h2d_chunk_bytes", DEFAULT_H2D_CHUNK_BYTES),
+        h2d_chunk_bytes=(
+            DEFAULT_H2D_CHUNK_BYTES if raw_chunk_bytes is None else raw_chunk_bytes
+        ),
     )
 
 

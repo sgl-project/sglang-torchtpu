@@ -46,6 +46,7 @@ from sglang_tpu.rl.weight_sync.gap_byteplane import (
     decode_shard_payload,
     encode_shard_header,
     read_frame,
+    stream_id_from_bytes,
     stream_id_to_bytes,
     write_frame,
 )
@@ -192,22 +193,12 @@ class _SliceCoverage:
                 )
 
     def mark(self, dst_slice: tuple[int, int, int] | None) -> None:
+        self.check_can_mark(dst_slice)
         if dst_slice is None:
-            if self._full or self._intervals:
-                raise ValueError(
-                    "Duplicate full/partial slice received during full sync"
-                )
             self._full = True
             return
         dim, start, length = dst_slice
-        if self._full:
-            raise ValueError("Received partial slice after full slice during full sync")
-        if self._dim is None:
-            self._dim = dim
-        elif self._dim != dim:
-            raise ValueError(
-                f"Mixed shard dims ({self._dim} vs {dim}) received during full sync"
-            )
+        self._dim = dim
         self._intervals.append((start, start + length))
 
     def is_complete(self) -> bool:
@@ -388,7 +379,12 @@ class TpuDeltaReceiver:
                 receiver._serve_connection(self.request)
 
         try:
-            bind_host = bind_ip.strip("[]")
+            if bind_ip.startswith("[") and bind_ip.endswith("]"):
+                bind_host = bind_ip[1:-1]
+            else:
+                bind_host = bind_ip
+            if not bind_host or any(ch.isspace() or ch in "[]" for ch in bind_host):
+                raise ValueError(f"Invalid bind_ip={bind_ip!r}")
             server_cls = (
                 type(
                     "_IPv6ThreadedTCPServer",
@@ -489,7 +485,7 @@ class TpuDeltaReceiver:
         with self._clients_lock:
             self._client_sockets.discard(sock)
 
-    def _validate_relay_next_addr(self, relay_next_addr: Any) -> tuple[str, int]:
+    def validate_relay_next_addr(self, relay_next_addr: Any) -> tuple[str, int]:
         host, port = _parse_host_port(relay_next_addr)
         if self._server is not None:
             self_host, self_port = self._server.server_address[:2]
@@ -680,7 +676,7 @@ class TpuDeltaReceiver:
         if relay_next_addr is not None:
             if not is_full:
                 raise ValueError("relay_next_addr is only supported for full syncs")
-            self._validate_relay_next_addr(relay_next_addr)
+            self.validate_relay_next_addr(relay_next_addr)
         if type(target_version) is not int or not 1 <= target_version <= _MAX_U32:
             raise ValueError(
                 f"target_version must be an integer in [1, {_MAX_U32}], got {target_version!r}"
@@ -690,6 +686,7 @@ class TpuDeltaReceiver:
                 f"base_version must be an integer in [0, {_MAX_U32}], got {base_version!r}"
             )
         stream_bytes = stream_id_to_bytes(stream_id)
+        stream_id = stream_id_from_bytes(stream_bytes)
         if (
             not isinstance(expected_senders, list)
             or not expected_senders
