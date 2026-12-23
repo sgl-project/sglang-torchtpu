@@ -56,7 +56,18 @@ _PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
 DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "92"))
 HICACHE_SWA_FRACTION = float(os.environ.get("HICACHE_SWA_FRACTION", "0.26"))
-PP_LAYER_PARTITION = os.environ.get("SGLANG_PP_LAYER_PARTITION", "7,8,8,8,8,8,9,6")
+# Allow overriding PP8 layer partition via PREFILL_PP_LAYER_PARTITION or
+# SGLANG_PP_LAYER_PARTITION (e.g. "7,8,8,8,8,8,8,7" paired with
+# SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS=1, which drops ~7.70 GiB of
+# unused draft submodules on PP7 to remove the 9-layer PP6 bottleneck while
+# gaining ~+1.50 GiB min-stage KV HBM; hold host RSS near baseline via
+# PREFILL_HICACHE_RATIO when HBM KV capacity increases). Propagated via
+# _COMMON_ENVS so P0/D1/D2 mirrored DRAM offload cuts always stay identical.
+PP_LAYER_PARTITION = (
+    os.environ.get("PREFILL_PP_LAYER_PARTITION")
+    or os.environ.get("SGLANG_PP_LAYER_PARTITION")
+    or "7,8,8,8,8,8,9,6"
+)
 
 
 def _merge_libtpu_flags(existing: str, extra: tuple[str, ...]) -> str:
@@ -235,6 +246,10 @@ PREFILL_CONFIG["runtime_env"].update(
         ),
         "SGLANG_TPU_PREFILL_EARLY_STREAM_HEADERS": os.environ.get(
             "PREFILL_EARLY_STREAM_HEADERS", "1"
+        ),
+        "SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS": os.environ.get(
+            "PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS",
+            os.environ.get("SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS", "0"),
         ),
         "SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK": os.environ.get(
             "HICACHE_LOOKAHEAD_LOAD_BACK", "1"

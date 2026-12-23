@@ -1113,6 +1113,19 @@ class TpuEnvs:
     # EARLY_CLOSE=1.
     SGLANG_TPU_PREFILL_EARLY_STREAM_HEADERS = EnvBool(False)
 
+    # PP>1 disaggregated Prefill-only DFlash/DFlash2 HBM optimization: drop
+    # references to draft submodules never executed during prefill extend KV
+    # materialization (layer MLPs, attention o_proj, grouped convs, candidate
+    # selector) at the end of TpuDflashDraftWorker.__init__ before KV pool
+    # sizing, leaving qkv_proj intact and never mutating storage in place.
+    # Unreferences ~7.70 GiB on Muse Spark PP7 (reclaimed by core's post-load
+    # GC/drain) so balanced 7,8,8,8,8,8,8,7 PP8 partitioning gains min-stage KV
+    # HBM instead of losing it. Restricted to restart-only PP>1 prefill;
+    # automatically skipped on pp_size==1, non-prefill roles, PD role switch,
+    # MLA/DSpark, DFlash2 megakernel, FP8 draft rewrite, and
+    # SGLANG_TPU_PD_DECODE_DRAFT_PREFILL=1.
+    SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS = EnvBool(False)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(
