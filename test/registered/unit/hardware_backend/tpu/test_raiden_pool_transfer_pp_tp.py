@@ -298,6 +298,7 @@ def make(
     dsa_layers=None,
     page_tokens=PAGE_TOKENS,
     replica="",
+    tp_prefill=False,
 ):
     """A RaidenPoolTransfer with its state link: stage ``rank`` of the prefill,
     or attention-TP rank ``rank`` of the decode, with ``split`` on a split
@@ -305,10 +306,23 @@ def make(
     ``stage_tp`` > 1 the prefill worker is attention-TP rank ``tp_rank`` of
     stage ``rank``; ``tp`` is the decode's attention TP. A prefill
     ``replica`` (an attention-DP rank) names its own controllers and holds
-    its own bytes."""
+    its own bytes. With ``tp_prefill`` the prefill worker is attention-TP rank
+    ``rank`` of a ``tp``-rank prefill without stages: every layer's pages
+    whole, random per rank, and its heads' share of every state row."""
     producer = mode == PREFILL
     t = object.__new__(pl.RaidenPoolTransfer)
-    if producer:
+    if producer and tp_prefill:
+        mgr = harness.Manager(mode, 0, 1, w.bus, name)
+        mgr.attn_tp_size, mgr.attn_tp_rank = tp, rank
+        groups = pools(
+            range(8),
+            tp,
+            draft=True,
+            seed=100 + rank,
+            dsa_layers=dsa_layers,
+            page_tokens=page_tokens,
+        )
+    elif producer:
         mgr = harness.Manager(mode, rank, len(stages), w.bus, name)
         draft = rank == len(stages) - 1
         groups = pools(
@@ -359,6 +373,8 @@ def make(
         pr.check_support(t, ring_pools, ps.family_of(state_pools))
     t.rank = mgr.pp_rank * mgr.attn_tp_size + mgr.attn_tp_rank
     t.workers = mgr.pp_size * mgr.attn_tp_size
+    if producer and tp_prefill:
+        t._split_among_ranks()
     t.client_type = w.client_type
     t._init_overlap_state()
     t.executor = harness.SyncExecutor()
@@ -1926,6 +1942,128 @@ def test_dcp_sharded_index_capped_transfer_and_prefix_cache():
             ring_page=6,
             prefix_len=2 * PAGE_TOKENS,
         )
+
+
+def _make_tp_prefill_world(*, dcp: bool, tp: int = TP):
+    """A tensor-parallel prefill without stages (dcp=1) -> a decode of the same
+    attention TP: with ``dcp`` TP+DCP with TpuDcpSplitMLATokenToKVPool and
+    SGLANG_TPU_DCP_SHARDED_INDEX=1, as Kimi-K3.1 serves P/D with a DCP decode.
+    ``w.stages`` are the prefill's attention-TP ranks."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kv_pool import TpuDcpSplitMLATokenToKVPool
+
+    w = SimpleNamespace(
+        bus={"queue": []}, kv=TpStore(), state=TpStore(), ringkv=TpStore()
+    )
+    w.split, w.ring = False, False
+    TpStore.stores = w.stores = dict(
+        pkv=w.kv, dkv=w.kv, pstate=w.state, dstate=w.state, dring=w.ringkv
+    )
+    w.client_type = lambda address: w.stores[address].client()
+    w.stages = [
+        make(w, PREFILL, rank, f"p{rank}", tp=tp, tp_prefill=True) for rank in range(tp)
+    ]
+    parallel_ctx = SimpleNamespace(attn_dcp_size=tp)
+    with (
+        tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(dcp),
+        patch("sglang.srt.runtime_context.get_parallel", return_value=parallel_ctx),
+        patch(
+            f"{__name__}.TpuSplitMLATokenToKVPool",
+            TpuDcpSplitMLATokenToKVPool if dcp else TpuSplitMLATokenToKVPool,
+        ),
+    ):
+        w.decodes = [make(w, DECODE, rank, f"d{rank}", tp=tp) for rank in range(tp)]
+    actors = {f"p{r}": t for r, t in enumerate(w.stages)}
+    actors |= {f"d{r}": t for r, t in enumerate(w.decodes)}
+
+    def pump():
+        while w.bus["queue"]:
+            name, frames = w.bus["queue"].pop(0)
+            actors[name].on_message(frames)
+
+    w.pump = pump
+    # As the bootstrap lists a tensor-parallel prefill: every rank, pp_rank 0.
+    w.infos = [
+        dict(pp_rank=0, rank_ip=t.manager.local_ip, rank_port=t.manager.rank_port)
+        for t in w.stages
+    ]
+    return w
+
+
+@pytest.mark.parametrize("num_pages", [11, 4, 3])
+@pytest.mark.parametrize("dcp", [True, False], ids=["dcp-decode", "tp-decode"])
+def test_tensor_parallel_prefill_feeds_a_tensor_parallel_decode(dcp, num_pages):
+    """P: TP4 -> D: TP4 + DCP4, or TP4. Every prefill rank holds every page
+    whole and page g moves from prefill rank g % 4: to the decode rank holding
+    its stripe (rank g % 4, stripe page g // 4), a partial tail stripe (11
+    pages) or a request shorter than the DCP group (3 pages) filled from the
+    last page; or to every decode rank. The owner of the last page sends its
+    raw rows to every decode rank, and each prefill rank sends its heads' share
+    of the state rows to the decode rank holding those heads."""
+    w = _make_tp_prefill_world(dcp=dcp)
+    stripes = TP if dcp else 1
+    src_pages = list(range(2, 2 + num_pages))
+    dst_stripes = [20 - i for i in range((num_pages + stripes - 1) // stripes)]
+    request(w, src_pages, dst_stripes)
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    w.pump()
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    assert not any(t.manager._failed for t in (*w.stages, *w.decodes))
+    assert all(str(ROOM) in t.manager._completed_send for t in w.stages)
+    assert all(str(ROOM) in d.manager._completed_recv for d in w.decodes)
+
+    last = num_pages - 1
+    for d in w.decodes:
+        d_rank = d.manager.attn_tp_rank
+        for pool, landed in zip(d.pools, d.tensors, strict=True):
+            tag = pool["tag"]
+            assert int(pool.get("stripes", 1)) == stripes, tag
+            expected = torch.zeros_like(blocks_of(landed))
+            if pl.is_last_page_pool(tag):
+                owner = w.stages[last % TP]
+                src = blocks_of(owner.tensors[owner._pool_tags().index(tag)])
+                expected[dst_stripes[-1]] = src[src_pages[last]]
+            else:
+                for s, dst in enumerate(dst_stripes):
+                    g = min(s * stripes + d_rank % stripes, last)
+                    owner = w.stages[g % TP]
+                    src = blocks_of(owner.tensors[owner._pool_tags().index(tag)])
+                    expected[dst] = src[src_pages[g]]
+            assert torch.equal(blocks_of(landed), expected), (d_rank, tag)
+        # The state row is the same width on both ends: the rank's own heads,
+        # from the prefill rank that holds them.
+        holder = w.stages[d_rank]
+        for tag, landed in zip(d.side.tags, d.groups.state, strict=True):
+            row = holder.groups.state[holder.side.tags.index(tag)][2]
+            assert torch.equal(bytes_of(landed[3]), bytes_of(row)), (d_rank, tag)
+    owners = set(range(min(TP, num_pages)))
+    for t in w.stages:
+        block_ids, entries = w.kv.registered[str(ROOM)][("pkv", t.rank)]
+        if t.rank in owners:
+            assert block_ids == src_pages
+            assert {span.dst_unit_ordinal for e in entries for span in e.spans} <= set(
+                range(TP)
+            )
+        else:
+            assert (block_ids, entries) == ([], [])
+        rows, entries = w.state.registered[f"state:{ROOM}"][("pstate", t.rank)]
+        assert rows == [2]
+        assert {span.dst_unit_ordinal for e in entries for span in e.spans} == {t.rank}
+    page_sources = set().union(
+        *(ranks for blocks in w.kv.sources.values() for ranks in blocks.values())
+    )
+    assert page_sources == owners
+
+
+def test_a_tensor_parallel_prefill_stripes_only_whole_pages():
+    """A producer whose ranks stripe whole pages cannot also hold per-head KV
+    for a tensor-parallel consumer."""
+    pools_ = [dict(tag="fa.l0", block_stride_bytes=8)]
+    tensors = [torch.zeros((4, 4, 2, 2, 8))]
+    with pytest.raises(ValueError, match="only pages every rank holds whole"):
+        pl.part_spans(pools_, tensors, [1, 2], [], 4, 4, with_swa=False, stripe=(0, 4))
 
 
 def test_dcp_raw_ring_page_and_platform_validation():
