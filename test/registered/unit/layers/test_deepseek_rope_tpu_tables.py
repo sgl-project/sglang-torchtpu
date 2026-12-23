@@ -91,6 +91,22 @@ class TestDeepseekRopeTpuTables(CustomTestCase):
                 torch.testing.assert_close(q_tpu, q_ref, atol=0, rtol=0)
                 torch.testing.assert_close(k_tpu, k_ref, atol=0, rtol=0)
 
+    def test_2d_positions_without_mrope_keep_the_plain_lookup(self):
+        """A rope built without mrope_section must not take the GLM MRoPE branch
+        for 2-D positions: [B, 1] (the ROCm MLA manual test) still broadcasts
+        through the plain table lookup, the same on the TPU and native paths."""
+        torch.manual_seed(1)
+        for dtype in (torch.float32, torch.bfloat16):
+            rope = _make(64, 64, False, dtype)
+            positions = torch.randint(0, 900, (4, 1))
+            q = torch.randn(4, 4, 64, dtype=dtype)
+            k = torch.randn(4, 1, 64, dtype=dtype)
+            q_ref, k_ref = _reference(rope, positions, q, k, None)
+            q_tpu, k_tpu = rope._forward_tpu(positions, q, k)
+            self.assertEqual(tuple(q_tpu.shape), (4, 4, 4, 64))
+            torch.testing.assert_close(q_tpu, q_ref, atol=0, rtol=0)
+            torch.testing.assert_close(k_tpu, k_ref, atol=0, rtol=0)
+
     def test_tables_are_non_persistent_buffers(self):
         rope = _make(64, 64, True, torch.bfloat16)
         names = dict(rope.named_buffers())

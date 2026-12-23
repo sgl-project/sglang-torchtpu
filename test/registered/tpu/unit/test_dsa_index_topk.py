@@ -13,6 +13,8 @@ wrong without raising an error:
   token, and nothing else may change. Padded batch rows must not be stored.
 * The selection. Keys must be ranked by the indexer's score, and a query may
   only select keys at or before its own position.
+* The indexer query prep kernel (rope + FP8 query quantize in one pass) must
+  leave the step's rows and cache exactly as the separate rope and quantizer do.
 * Speculative verify. With ``decode_query_size`` every decode-range request
   has that many query rows and runs on the kernel's decode passes; a batch
   whose rows are not all that wide must fall back to the mixed pass.
@@ -106,13 +108,15 @@ def _build_step(
     padded_q_len=1,
     seed=0,
     reference_scores=True,
+    key_exponents=None,
 ):
     """Build a step. ``lens`` has one ``(q_len, kv_len)`` per real request;
     ``kv_len`` already counts the ``q_len`` new tokens. Padded rows have
     ``padded_q_len`` query tokens each. Token rows past the requests (when
     ``token_bucket`` is larger) are bucket padding, as in a last prefill
     chunk. ``reference_scores=False`` skips the NumPy scores (``scores`` is
-    empty), for prefill-sized steps."""
+    empty), for prefill-sized steps. ``key_exponents`` (lo, hi) scales every
+    key, prefix keys included, by 2**randint(lo, hi)."""
     rng = np.random.default_rng(seed)
     num_active = len(lens)
     pages_needed = [-(-kv_len // _PAGE_SIZE) for _, kv_len in lens]
@@ -126,7 +130,7 @@ def _build_step(
     # Give each query head and each key a different magnitude. Then a bug that
     # ignores the query scale or the key scale changes the ranking.
     query *= np.exp2(rng.integers(-3, 4, size=(token_bucket, _NUM_HEADS, 1)))
-    key *= np.exp2(rng.integers(-3, 4, size=(token_bucket, 1)))
+    key *= np.exp2(rng.integers(*(key_exponents or (-3, 4)), size=(token_bucket, 1)))
     head_weights = rng.uniform(0.25, 1.75, size=(token_bucket, _NUM_HEADS))
     query, key, head_weights = (
         a.astype(np.float32) for a in (query, key, head_weights)
@@ -151,6 +155,8 @@ def _build_step(
 
         prefix_len = kv_len - q_len
         prefix = rng.normal(size=(prefix_len, INDEX_HEAD_DIM)).astype(np.float32)
+        if key_exponents:
+            prefix *= np.exp2(rng.integers(*key_exponents, size=(prefix_len, 1)))
         p_fp8, p_scale, p_byte = _quantize(prefix)
         records[rows[:prefix_len], :INDEX_HEAD_DIM] = p_fp8.view(np.uint8)
         records[rows[:prefix_len], INDEX_HEAD_DIM] = p_byte[:, 0]
@@ -220,6 +226,10 @@ def _run(
         row_count=row_count,
     )
     return np.asarray(rows), np.asarray(cache)
+
+
+def _double_plus_one(x):
+    return x * 2 + 1
 
 
 def _run_token_split(step, tp, segments="all", topk=_TOPK):
@@ -440,6 +450,248 @@ class TestDsaIndexTopk(CustomTestCase):
         )
         self._assert_token_split_exact(step, tp=2)
 
+    def test_flat_pipelined_and_wide_block_topk_keep_rows_and_order(self):
+        # SGLANG_TPU_SCTOPK_FLAT_SCORES reads the [T, lanes / 128, 128] table as
+        # flat words, which must be the same words in the same order as the
+        # 2-D [T, lanes] view; SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS then runs
+        # long rows chunk by chunk outside the width switch, which must pick the
+        # same branch; SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES only regroups the
+        # scoring blocks. The attention sums keys in row order.
+        cases = {
+            "partitioned": dict(lens=[(64, 40000), (64, 300)], token_bucket=128),
+            "short_rows": dict(lens=[(48, 700), (48, 120), (32, 32)], token_bucket=128),
+        }
+        arms = {
+            "flat": {"SGLANG_TPU_SCTOPK_FLAT_SCORES": "1"},
+            "pipelined": {
+                "SGLANG_TPU_SCTOPK_FLAT_SCORES": "1",
+                "SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS": "32",
+            },
+            "pipelined_wide_blocks": {
+                "SGLANG_TPU_SCTOPK_FLAT_SCORES": "1",
+                "SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS": "32",
+                "SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES": "16",
+            },
+        }
+        for name, kw in cases.items():
+            step = _build_step(is_decode=False, reference_scores=False, **kw)
+            base_rows, base_cache = _run(step, segments="mixed")
+            for arm, env in arms.items():
+                with self.subTest(case=name, arm=arm):
+                    os.environ.update(env)
+                    try:
+                        rows, cache = _run(step, segments="mixed")
+                    finally:
+                        for var in env:
+                            del os.environ[var]
+                    np.testing.assert_array_equal(rows, base_rows)
+                    np.testing.assert_array_equal(cache, base_cache)
+
+    def test_mxu_key_scales_and_wide_query_blocks_keep_rows(self):
+        # SGLANG_TPU_DSA_INDEX_MXU_KEY_SCALES reads the scale bytes through an FP8
+        # matmul; these keys' bytes include 0x7F (an FP8 NaN), 0x80 (-0 before
+        # the flip) and the FP8-subnormal 0x81..0x87.
+        # SGLANG_TPU_DSA_INDEX_MIXED_QUERIES regroups the query blocks.
+        step = _build_step(
+            lens=[(200, 3000), (56, 700)],
+            token_bucket=256,
+            is_decode=False,
+            key_exponents=(-3, 17),
+        )
+        scale_bytes = set(step.expected_cache[..., INDEX_HEAD_DIM].ravel().tolist())
+        self.assertTrue({0x7F, 0x80, 0x81, 0x87} <= scale_bytes, sorted(scale_bytes))
+        base = {
+            "SGLANG_TPU_SCTOPK_FLAT_SCORES": "1",
+            "SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES": "16",
+        }
+        arms = {
+            "base": {},
+            "mxu_key_scales": {"SGLANG_TPU_DSA_INDEX_MXU_KEY_SCALES": "1"},
+            "queries_256": {"SGLANG_TPU_DSA_INDEX_MIXED_QUERIES": "256"},
+            "both": {
+                "SGLANG_TPU_DSA_INDEX_MXU_KEY_SCALES": "1",
+                "SGLANG_TPU_DSA_INDEX_MIXED_QUERIES": "256",
+            },
+        }
+        results = {}
+        for arm, env in arms.items():
+            os.environ.update({**base, **env})
+            try:
+                results[arm] = _run(step, segments="mixed")
+            finally:
+                for var in {**base, **env}:
+                    del os.environ[var]
+        base_rows, base_cache = results["base"]
+        np.testing.assert_array_equal(base_cache, step.expected_cache)
+        self._assert_selection(step, base_rows)
+        for arm in ("mxu_key_scales", "queries_256", "both"):
+            with self.subTest(arm=arm):
+                rows, cache = results[arm]
+                np.testing.assert_array_equal(rows, base_rows)
+                np.testing.assert_array_equal(cache, base_cache)
+
+    def test_tc_block_maxima_keep_rows(self):
+        # SGLANG_TPU_DSA_INDEX_TC_BLOCK_MAXIMA: the scoring kernel leaves the
+        # lane-wise maxima of every 16 score rows and the compact SparseCore
+        # top-k takes its candidate bound from them, not from its own pass. KV
+        # blocks of 1, 2 and 4 maxima rows, and 8-query blocks (the unblocked
+        # scoring step). 320 pages per sequence: whole 16-row groups.
+        step = _build_step(
+            lens=[(64, 40800), (64, 300)],
+            token_bucket=128,
+            is_decode=False,
+            reference_scores=False,
+        )
+        base = {
+            "SGLANG_TPU_SCTOPK_FLAT_SCORES": "1",
+            "SGLANG_TPU_SCTOPK_COMPACT": "1",
+            "SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS": "32",
+        }
+        arms = {
+            "pages_16": {"SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES": "16"},
+            "pages_32": {"SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES": "32"},
+            "pages_64": {"SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES": "64"},
+            "queries_8": {
+                "SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES": "16",
+                "SGLANG_TPU_DSA_INDEX_MIXED_QUERIES": "8",
+            },
+        }
+        maxima = {"SGLANG_TPU_DSA_INDEX_TC_BLOCK_MAXIMA": "1"}
+        for arm, env in arms.items():
+            results = []
+            for extra in ({}, maxima):
+                os.environ.update({**base, **env, **extra})
+                try:
+                    results.append(_run(step, segments="mixed"))
+                finally:
+                    for var in {**base, **env, **extra}:
+                        del os.environ[var]
+            with self.subTest(arm=arm):
+                (base_rows, base_cache), (rows, cache) = results
+                np.testing.assert_array_equal(base_cache, step.expected_cache)
+                np.testing.assert_array_equal(rows, base_rows)
+                np.testing.assert_array_equal(cache, base_cache)
+
+    def test_tail_work_keeps_rows_and_cache_in_every_branch(self):
+        # tail_work runs inside the long-row branch, after the last scores
+        # (under the last top-k): it must not change the rows or the cache, and
+        # it must return its own result whichever branch, or neither, runs.
+        cases = {
+            "pipelined": dict(lens=[(64, 40000), (64, 300)], token_bucket=128),
+            "one_chunk": dict(lens=[(48, 700), (48, 120), (32, 32)], token_bucket=128),
+        }
+        chunked = {
+            "SGLANG_TPU_SCTOPK_FLAT_SCORES": "1",
+            "SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS": "32",
+        }
+        side = jnp.arange(8 * 128, dtype=jnp.float32).reshape(8, 128)
+        for name, kw in cases.items():
+            step = _build_step(is_decode=False, reference_scores=False, **kw)
+            for arm, env in {"chunked": chunked, "unchunked": {}}.items():
+                os.environ.update(env)
+                try:
+                    base_rows, base_cache = _run(step, segments="mixed")
+                    rows, cache, tail = dsa_indexer_step(
+                        jnp.asarray(step.query),
+                        jnp.asarray(step.key),
+                        jnp.asarray(step.head_weights),
+                        jnp.asarray(step.cache),
+                        jnp.asarray(step.kv_lens),
+                        jnp.asarray(step.page_indices),
+                        jnp.asarray(step.cu_q_lens),
+                        jnp.asarray(step.distribution),
+                        None,
+                        weight_scale=_WEIGHT_SCALE,
+                        topk=_TOPK,
+                        segments="mixed",
+                        tail_work=_double_plus_one,
+                        tail_args=(side,),
+                    )
+                finally:
+                    for var in env:
+                        del os.environ[var]
+                with self.subTest(case=name, arm=arm):
+                    np.testing.assert_array_equal(np.asarray(rows), base_rows)
+                    np.testing.assert_array_equal(np.asarray(cache), base_cache)
+                    np.testing.assert_array_equal(
+                        np.asarray(tail), np.asarray(side) * 2 + 1
+                    )
+
+    def test_tail_query_same_bits_as_the_separate_ops(self):
+        # SGLANG_TPU_DSA_INDEX_TAIL_QUERY's tail (q_b_query_heads) in the long-row
+        # branch gives the bits of the q_b and head-major query ops run on their own.
+        import jax
+
+        from sglang_tpu.attention.pallas.mla_sparse.query_prep import (
+            absorbed_padded_query_heads,
+            q_b_query_heads,
+        )
+        from sglang_tpu.kernels.fp8_quantize_rows import fp8_quantize_rows
+        from sglang_tpu.kernels.mla_vc_o_proj import fp8_group_gemm
+
+        step = _build_step(
+            is_decode=False,
+            reference_scores=False,
+            lens=[(64, 40000), (64, 300)],
+            token_bucket=128,
+        )
+        tokens, heads, half = step.query.shape[0], 64, 32
+        keys = jax.random.split(jax.random.PRNGKey(0), 6)
+        rot = jnp.zeros((2 * half, 2 * half), jnp.bfloat16)
+        rot = rot.at[jnp.arange(half), jnp.arange(half) + half].set(-1)
+        rot = rot.at[jnp.arange(half) + half, jnp.arange(half)].set(1)
+        args = (
+            jax.random.normal(keys[0], (tokens, 2048)).astype(jnp.bfloat16),
+            (jax.random.normal(keys[1], (2048, heads * 256)) * 64).astype(
+                jnp.float8_e4m3fn
+            ),
+            jax.random.uniform(keys[2], (heads * 256,), minval=1e-4, maxval=2e-4),
+            (jax.random.normal(keys[3], (heads, 192, 512)) * 0.07).astype(jnp.bfloat16),
+            jax.random.uniform(keys[4], (tokens, 4 * half), minval=-1, maxval=1).astype(
+                jnp.bfloat16
+            ),
+            rot,
+            jax.random.normal(keys[5], (tokens, 2 * half)).astype(jnp.bfloat16),
+        )
+        q_lora, w_qb, w_scale, w_kc, cos_sin, _, k_pe = args
+        # As serving runs them: fp8_linear's two ops, then the query op.
+        x_q, x_scale = jax.jit(fp8_quantize_rows)(q_lora)
+        q = jax.jit(fp8_group_gemm)(x_q, w_qb, x_scale.reshape(1, -1, 1), w_scale)
+        want = jax.jit(absorbed_padded_query_heads, static_argnames="with_key")(
+            q, w_kc, cos_sin, rot, k_pe, with_key=True
+        )
+        env = {
+            "SGLANG_TPU_SCTOPK_FLAT_SCORES": "1",
+            "SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS": "32",
+        }
+        os.environ.update(env)
+        try:
+            _, _, got = jax.jit(
+                lambda *a: dsa_indexer_step(
+                    jnp.asarray(step.query),
+                    jnp.asarray(step.key),
+                    jnp.asarray(step.head_weights),
+                    jnp.asarray(step.cache),
+                    jnp.asarray(step.kv_lens),
+                    jnp.asarray(step.page_indices),
+                    jnp.asarray(step.cu_q_lens),
+                    jnp.asarray(step.distribution),
+                    None,
+                    weight_scale=_WEIGHT_SCALE,
+                    topk=_TOPK,
+                    segments="mixed",
+                    tail_work=q_b_query_heads,
+                    tail_args=a,
+                )
+            )(*args)
+        finally:
+            for var in env:
+                del os.environ[var]
+        for g, w in zip(got, want):
+            np.testing.assert_array_equal(
+                np.asarray(g.astype(jnp.float32)), np.asarray(w.astype(jnp.float32))
+            )
+
     # Prefill-bucket shapes of the multi-chip runs where the split was not
     # exact: T=4096 (chunked_prefill_size=4096), tp=32 (93L TP32, 128
     # rows/rank) and tp=8 (13L TP8, 512 rows/rank), Kimi-K3.1's top-k of 2048.
@@ -523,6 +775,72 @@ class TestDsaIndexTopk(CustomTestCase):
                     reference_scores=False,
                 )
                 self._assert_prefill_split_exact(step, tps=(32, 8))
+
+    def test_query_prep_kernel_gives_the_same_rows_and_cache(self):
+        """SGLANG_TPU_DSA_INDEX_QUERY_PREP: the query prep kernel's FP8 query (its
+        scale moved into the head weights) and roped key give the rows and cache of
+        the torch rope plus the step's own quantizer, bit for bit. Also all-zero and
+        FP8-range-edge heads, which only the pass-through lanes carry."""
+        from sglang_tpu.attention.pallas.dsa_index_query import rope_quantize_query
+
+        step = _build_step(
+            lens=[(48, 700), (48, 120), (32, 32)], token_bucket=128, is_decode=False
+        )
+        rope = 64
+        rng = np.random.default_rng(7)
+        query = step.query.astype(ml_dtypes.bfloat16)
+        query[5, 3] = 0.0
+        query[6, 4, rope:] = 0.0
+        query[6, 4, rope + 1] = _FP8_MAX * 4
+        query[7, 9, rope:] = 0.0
+        query[7, 9, rope + 2] = -_FP8_MAX * 2
+        key = step.key.astype(ml_dtypes.bfloat16)
+        angle = rng.uniform(0, 6.3, size=(query.shape[0], rope // 2))
+        cos_sin = np.concatenate(
+            [np.cos(angle), np.cos(angle), np.sin(angle), np.sin(angle)], -1
+        ).astype(ml_dtypes.bfloat16)
+        rot = np.zeros((rope, rope), np.float32)
+        i = np.arange(rope // 2)
+        rot[i + rope // 2, i], rot[i, i + rope // 2] = -1.0, 1.0
+        rot, cos_sin = jnp.asarray(rot, jnp.bfloat16), jnp.asarray(cos_sin)
+        cos, sin = cos_sin[:, :rope], cos_sin[:, rope:]
+
+        def torch_rope(x, c, s):
+            # rope_query_key / DeepseekScalingRotaryEmbedding._forward_tpu's ops.
+            x_rot = x[..., :rope]
+            roped = x_rot * c + (x_rot @ rot) * s
+            return jnp.concatenate([roped, x[..., rope:]], -1)
+
+        ref_query = torch_rope(jnp.asarray(query), cos[:, None], sin[:, None])
+        ref_key = torch_rope(jnp.asarray(key), cos, sin)
+        q8, q_scale, got_key = rope_quantize_query(
+            jnp.asarray(query.reshape(query.shape[0], -1)), jnp.asarray(key),
+            cos_sin, rot, heads=_NUM_HEADS,
+        )  # fmt: skip
+        np.testing.assert_array_equal(np.asarray(got_key), np.asarray(ref_key))
+        want_q8, want_scale, _ = quantize_fp8_ue8m0(ref_query)
+        np.testing.assert_array_equal(
+            np.asarray(q8).view(np.uint8), np.asarray(want_q8).view(np.uint8)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(q_scale), np.asarray(want_scale)[..., 0]
+        )
+        self.assertEqual(float(q_scale[5, 3]), 1.0)
+        self.assertEqual([float(q_scale[6, 4]), float(q_scale[7, 9])], [4.0, 2.0])
+
+        ref = msgspec.structs.replace(
+            step, query=np.asarray(ref_query), key=np.asarray(ref_key)
+        )
+        prepped = msgspec.structs.replace(
+            step,
+            query=np.asarray(q8),
+            key=np.asarray(got_key),
+            head_weights=step.head_weights * np.asarray(q_scale),
+        )
+        want_rows, want_cache = _run(ref)
+        rows, cache = _run(prepped)
+        np.testing.assert_array_equal(rows, want_rows)
+        np.testing.assert_array_equal(cache, want_cache)
 
 
 if __name__ == "__main__":

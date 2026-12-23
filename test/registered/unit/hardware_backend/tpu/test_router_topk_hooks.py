@@ -52,14 +52,19 @@ class TestRouterTopkHooks(CustomTestCase):
         self.original.assert_not_called()
 
     def test_prefill_batches_take_the_kernel(self):
-        """The gridded kernel has no token cap: GLM-5.3-Flash and Kimi-K3
-        prefill chunks route through it as decode does."""
-        for tokens, experts in ((4096, 288), (65, E)):
+        """The gridded kernel has no token cap: GLM-5.3-Flash, GLM-5.4, and
+        Kimi-K3 prefill chunks route through it as decode does."""
+        for tokens, experts in ((4096, 288), (4096, 256), (65, E)):
             with self.subTest(tokens=tokens, experts=experts):
                 logits = _logits(tokens=tokens, experts=experts)
                 self.assertEqual(
                     self._grouped(logits=logits, bias=_bias(experts)), self.kernel_out
                 )
+        self.original.assert_not_called()
+
+    def test_256_experts_take_the_kernel_past_one_token(self):
+        out = self._grouped(logits=_logits(tokens=2, experts=256), bias=_bias(256))
+        self.assertEqual(out, self.kernel_out)
         self.original.assert_not_called()
 
     def test_everything_else_keeps_the_sort(self):
@@ -71,6 +76,9 @@ class TestRouterTopkHooks(CustomTestCase):
             "per-token bias rows": dict(bias=torch.randn(1, E)),
             "several groups": dict(num_expert_group=8, topk_group=4),
             "no tokens (empty grid)": dict(logits=_logits(tokens=0)),
+            "one token over 256 experts": dict(
+                logits=_logits(tokens=1, experts=256), bias=_bias(256)
+            ),
         }
         for name, case in cases.items():
             with self.subTest(name):

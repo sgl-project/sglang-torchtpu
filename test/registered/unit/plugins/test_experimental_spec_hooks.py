@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import pkgutil
 import subprocess
 import sys
@@ -207,6 +208,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
             accept=accept,
             pre_verify_lens=bucket.state.seq_lens,
             verify_input=addressing,
+            width=8,
         )
         calls.commit.assert_called_once_with(
             batch, bucket.state, rows, addressing, logits, accept
@@ -1643,14 +1645,14 @@ class TestExperimentalSpecHooks(CustomTestCase):
             check(batch=penalized, pp_proxy_tensors=None)
         worker.supports_additive_penalties = True
         check(batch=penalized, pp_proxy_tensors=None)
-        for name, value in (
-            ("acc_scaling_penalties", torch.ones(2, 32)),
-            ("logit_bias", torch.zeros(2, 32)),
-            ("penalizer_orchestrator", SimpleNamespace(is_required=True)),
+        for name, value, message in (
+            ("acc_scaling_penalties", torch.ones(2, 32), "penalties"),
+            ("logit_bias", torch.zeros(2, 32), "logit_bias"),
+            ("penalizer_orchestrator", SimpleNamespace(is_required=True), "penalties"),
         ):
             with self.subTest(unsupported=name):
                 with patch.object(penalized.sampling_info, name, value):
-                    with self.assertRaisesRegex(NotImplementedError, "penalties"):
+                    with self.assertRaisesRegex(NotImplementedError, message):
                         check(batch=penalized, pp_proxy_tensors=None)
 
     def test_block_draft_input_relays_through_the_future_map(self):

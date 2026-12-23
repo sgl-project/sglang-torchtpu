@@ -619,6 +619,149 @@ class TestUpdateActiveRanks(CustomTestCase):
         self.assertEqual(ctl._active_workers, before_active)
 
 
+class TestDPBudgetPendingDispatch(CustomTestCase):
+    """SGLANG_DP_BUDGET_PENDING_DISPATCH_S: requests newer than a snapshot stay counted."""
+
+    def test_off_by_default_snapshot_replaces_increments(self):
+        budget = DPBudget(num_dp_ranks=2)
+        self.assertEqual(budget.pending_dispatch_s, 0.0)
+        budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
+        self.assertEqual(len(budget.pending[0]), 0)
+        budget.update_budget([_load(dp_rank=0, timestamp=time.time())])
+        self.assertEqual(budget.total_requests, [0, 0])
+
+    def test_snapshot_older_than_dispatch_keeps_the_request(self):
+        budget = DPBudget(num_dp_ranks=2, pending_dispatch_s=30.0)
+        now = time.time()
+        budget.total_requests[0] += 1
+        budget.note_dispatch(0, tokens=100, now=now)
+        # Published before the request was sent: it cannot include it.
+        budget.update_budget([_load(dp_rank=0, timestamp=now - 1.0)])
+        self.assertEqual(budget.total_requests, [1, 0])
+        self.assertEqual(budget.total_tokens, [100, 0])
+
+    def test_snapshot_newer_than_dispatch_replaces_it(self):
+        budget = DPBudget(num_dp_ranks=2, pending_dispatch_s=30.0)
+        now = time.time()
+        budget.note_dispatch(0, tokens=100, now=now - 5.0)
+        budget.update_budget(
+            [_load(dp_rank=0, timestamp=now, num_waiting_reqs=1, num_total_tokens=100)]
+        )
+        self.assertEqual(budget.total_requests, [1, 0])
+        self.assertEqual(budget.total_tokens, [100, 0])
+        self.assertEqual(len(budget.pending[0]), 0)
+
+    def test_pending_request_expires(self):
+        budget = DPBudget(num_dp_ranks=1, pending_dispatch_s=2.0)
+        now = time.time()
+        budget.note_dispatch(0, now=now - 3.0)
+        budget.update_budget([_load(dp_rank=0, timestamp=now - 10.0)])
+        self.assertEqual(budget.total_requests, [0])
+
+    def test_slow_burst_spreads_across_ranks_despite_refreshes(self):
+        # Each dispatch is preceded by a fresh snapshot that predates the burst.
+        budget = DPBudget(num_dp_ranks=4, pending_dispatch_s=30.0)
+        start = time.time()
+        targets = []
+        for i in range(8):
+            budget.update_budget(
+                [_load(dp_rank=r, timestamp=start - 1.0 + 1e-3 * i) for r in range(4)]
+            )
+            targets.append(budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS))
+        self.assertEqual(sorted(targets), [0, 0, 1, 1, 2, 2, 3, 3])
+
+    def test_slow_burst_without_the_flag_piles_up(self):
+        budget = DPBudget(num_dp_ranks=4)
+        start = time.time()
+        targets = []
+        for i in range(8):
+            budget.update_budget(
+                [_load(dp_rank=r, timestamp=start - 1.0 + 1e-3 * i) for r in range(4)]
+            )
+            targets.append(budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS))
+        self.assertEqual(targets, [0] * 8)
+
+
+class TestDPBudgetCountReceived(CustomTestCase):
+    """SGLANG_DP_BUDGET_COUNT_RECEIVED: sent minus received per rank."""
+
+    @staticmethod
+    def _budget(num_dp_ranks=2, pending_dispatch_s=30.0):
+        with patch.dict("os.environ", {"SGLANG_DP_BUDGET_COUNT_RECEIVED": "1"}):
+            return DPBudget(
+                num_dp_ranks=num_dp_ranks, pending_dispatch_s=pending_dispatch_s
+            )
+
+    def test_needs_the_pending_flag(self):
+        with patch.dict("os.environ", {"SGLANG_DP_BUDGET_COUNT_RECEIVED": "1"}):
+            self.assertFalse(DPBudget(num_dp_ranks=1).count_received)
+        self.assertTrue(self._budget().count_received)
+
+    def test_unreceived_request_stays_whatever_the_snapshot_time(self):
+        budget = self._budget()
+        now = time.time()
+        budget.note_dispatch(0, tokens=100, now=now - 5.0)
+        # Much newer snapshot, but the rank has not received anything yet.
+        budget.update_budget([_load(dp_rank=0, timestamp=now, num_received_reqs=0)])
+        self.assertEqual(budget.total_requests, [1, 0])
+        self.assertEqual(budget.total_tokens, [100, 0])
+
+    def test_received_request_is_counted_once(self):
+        budget = self._budget()
+        now = time.time()
+        budget.note_dispatch(0, tokens=100, now=now)
+        budget.note_dispatch(0, tokens=200, now=now)
+        budget.update_budget(
+            [
+                _load(
+                    dp_rank=0,
+                    timestamp=now - 1.0,
+                    num_received_reqs=1,
+                    num_waiting_reqs=1,
+                    num_total_tokens=100,
+                )
+            ]
+        )
+        # One received (in the snapshot), the newer one still on its way.
+        self.assertEqual(budget.total_requests, [2, 0])
+        self.assertEqual(budget.total_tokens, [300, 0])
+        self.assertEqual(len(budget.pending[0]), 1)
+
+    def test_uncounted_dispatch_is_ignored(self):
+        budget = self._budget()
+        budget.note_dispatch(0, tokens=100, counted=False)
+        self.assertEqual(budget.sent, [0, 0])
+        self.assertEqual(len(budget.pending[0]), 0)
+
+    def test_lost_request_is_forgotten_after_the_cap(self):
+        budget = self._budget(num_dp_ranks=1, pending_dispatch_s=2.0)
+        now = time.time()
+        budget.note_dispatch(0, now=now - 3.0)
+        budget.update_budget([_load(dp_rank=0, timestamp=now, num_received_reqs=0)])
+        self.assertEqual(budget.total_requests, [0])
+        self.assertEqual(budget.forgotten, [1])
+        # A later request is tracked against the adjusted count.
+        budget.note_dispatch(0, now=time.time())
+        budget.update_budget(
+            [_load(dp_rank=0, timestamp=time.time() + 1, num_received_reqs=0)]
+        )
+        self.assertEqual(budget.total_requests, [1])
+
+    def test_burst_with_lagging_receipts_spreads_evenly(self):
+        budget = self._budget(num_dp_ranks=4)
+        targets = []
+        for i in range(16):
+            # Fresh snapshots every time; nothing received yet.
+            budget.update_budget(
+                [
+                    _load(dp_rank=r, timestamp=time.time() + i, num_received_reqs=0)
+                    for r in range(4)
+                ]
+            )
+            targets.append(budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS))
+        self.assertEqual(sorted(targets), sorted(list(range(4)) * 4))
+
+
 class TestRefreshLoadBudgetThrottle(CustomTestCase):
     @staticmethod
     def _controller_with_reader(num_dp_ranks, snapshots):

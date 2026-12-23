@@ -71,6 +71,66 @@ class TestTwoLevelAllReduce(CustomTestCase):
         for local in sorted({world, world // 2, 2, 1}):
             self._run((7168,), local, seed=local)
 
+    def test_multi_row(self):
+        """[M, H] decode batches / verify rows (SGLANG_TPU_TWOLEVEL_ALLREDUCE_MAX_ROWS):
+        every row reduced on its own, the same sum on every rank."""
+        from jax.sharding import Mesh
+        from jax.sharding import PartitionSpec as P
+
+        from sglang_tpu.twolevel_allreduce import twolevel_all_reduce_local
+
+        world = len(_DEVICES)
+        mesh = Mesh(np.array(_DEVICES), ("model",))
+        for rows, width in ((6, 6144), (32, 6144)):
+            rng = np.random.default_rng(rows)
+            x = jnp.asarray(rng.standard_normal((world * rows, width)), jnp.bfloat16)
+            fn = jax.jit(
+                jax.shard_map(
+                    functools.partial(
+                        twolevel_all_reduce_local, world=world, local=world // 2
+                    ),
+                    mesh=mesh, in_specs=P("model"), out_specs=P("model"),
+                    check_vma=False,
+                )
+            )  # fmt: skip
+            got = np.asarray(fn(x), np.float32).reshape(world, rows, width)
+            want = np.asarray(x, np.float32).reshape(world, rows, width).sum(axis=0)
+            err = np.abs(got - want[None]).max() / np.abs(want).max()
+            self.assertLess(err, 2e-2, f"rows={rows}")
+            np.testing.assert_array_equal(got, np.broadcast_to(got[0], got.shape))
+
+    def test_twoshot_multi_row(self):
+        """The flat two-shot kernel the TP all-reduce hook sends 2-48 rows to
+        (SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS): the same result on every rank, equal
+        to the bf16 rounding of the exact f32 sum. 6 rows is not a multiple of the
+        bf16 sublane tile."""
+        from jax.sharding import Mesh
+        from jax.sharding import PartitionSpec as P
+
+        from sglang_tpu.kernels.twoshot_all_reduce import twoshot_all_reduce
+
+        world, width = len(_DEVICES), 6144
+        mesh = Mesh(np.array(_DEVICES), ("model",))
+        fn = jax.jit(
+            jax.shard_map(
+                functools.partial(twoshot_all_reduce, world_size=world),
+                mesh=mesh, in_specs=P("model"), out_specs=P("model"),
+                check_vma=False,
+            )
+        )  # fmt: skip
+        for rows in (2, 6):
+            rng = np.random.default_rng(200 + rows)
+            x = jnp.asarray(rng.standard_normal((world * rows, width)), jnp.bfloat16)
+            got = np.asarray(fn(x).astype(jnp.float32)).reshape(world, rows, width)
+            exact = np.asarray(x, np.float64).reshape(world, rows, width).sum(axis=0)
+            want = np.asarray(
+                jnp.asarray(exact.astype(np.float32))
+                .astype(jnp.bfloat16)
+                .astype(jnp.float32)
+            )
+            for rank in range(world):
+                np.testing.assert_array_equal(got[rank], want, f"rows={rows}")
+
     def test_packed_pair(self):
         # Kimi-K3 TP32: routed latent (3584) + shared-expert output (7168).
         world = len(_DEVICES)

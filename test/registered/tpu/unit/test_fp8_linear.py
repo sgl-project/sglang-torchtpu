@@ -33,6 +33,7 @@ from sglang_tpu.quantization.dense_fp8 import (
 )
 
 _SMALL_M_KERNEL = tpu_envs.SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL
+_SMALL_M_MAX_TOKENS = tpu_envs.SGLANG_TPU_FP8_LINEAR_SMALL_M_MAX_TOKENS
 
 
 class _FakeBlockFp8Config:
@@ -137,11 +138,11 @@ class TestTpuFp8Linear(CustomTestCase):
         def run_small_m(x, weight, weight_scale):
             return apply_tpu_fp8_linear(x, weight, weight_scale)
 
-        with _SMALL_M_KERNEL.override(True):
+        with _SMALL_M_KERNEL.override(True), _SMALL_M_MAX_TOKENS.override(64):
             compiled = torch.compile(
                 run_small_m, backend="tpu", fullgraph=True, dynamic=False
             )
-            for tokens in (1, 16):
+            for tokens in (1, 16, 64):
                 with self.subTest(tokens=tokens):
                     x, w, ws = self._small_m_inputs(gen, tokens, 4096, 2048)
                     actual = compiled(x, w, ws).cpu()
@@ -150,6 +151,9 @@ class TestTpuFp8Linear(CustomTestCase):
     def test_fp8_linear_small_m_declines_unsupported_shapes(self):
         self.assertTrue(_small_m_supports(16, 4096, 512))
         self.assertFalse(_small_m_supports(17, 4096, 512))
+        with _SMALL_M_MAX_TOKENS.override(64):
+            self.assertTrue(_small_m_supports(64, 4096, 512))
+            self.assertFalse(_small_m_supports(65, 4096, 512))
         self.assertFalse(_small_m_supports(1, 4096, 100))
         self.assertFalse(_small_m_supports(1, 4000, 512))
         # No N tile whose double-buffered FP8 block fits the VMEM budget.

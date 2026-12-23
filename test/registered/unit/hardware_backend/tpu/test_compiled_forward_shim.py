@@ -1,6 +1,7 @@
 """Unit tests for the TPU compiled-forward shim."""
 
 import inspect
+import itertools
 import unittest
 from array import array
 from functools import partial
@@ -2035,8 +2036,19 @@ class TestPromptLogprobIntakeGate(CustomTestCase):
         multimodal=False,
         text_only=False,
         scheduler=None,
+        sampling_params=None,
+        custom_logit_processor=None,
+        enable_custom_logit_processor=False,
+        core_abort=None,
     ):
-        req = Req("r", "", array("q", [1, 2, 3, 4]), SamplingParams(), return_logprob)
+        req = Req(
+            "r",
+            "",
+            array("q", [1, 2, 3, 4]),
+            sampling_params or SamplingParams(),
+            return_logprob,
+            custom_logit_processor=custom_logit_processor,
+        )
         req.logprob_start_len = logprob_start_len
         if multimodal:
             req.multimodal_inputs = MagicMock()
@@ -2045,9 +2057,14 @@ class TestPromptLogprobIntakeGate(CustomTestCase):
             patch.object(Scheduler, "_add_request_to_queue", queue),
             envs.SGLANG_TPU_ENABLE_PROMPT_LOGPROB.override(flag),
             envs.SGLANG_TPU_VL_TEXT_ONLY_EXTEND.override(text_only),
-            get_context().override_server_args(),
+            get_context().override_server_args(
+                enable_custom_logit_processor=enable_custom_logit_processor
+            ),
             get_parallel().override(tp_rank=0),
         ):
+            if core_abort is not None:
+                # Core's own abort before intake (input too long, grammar backend none).
+                req.set_finish_with_abort(core_abort)
             patches._patch_scheduler_reject_unservable_requests()
             Scheduler._add_request_to_queue(scheduler or SimpleNamespace(), req)
         queue.assert_called_once()
@@ -2124,6 +2141,151 @@ class TestPromptLogprobIntakeGate(CustomTestCase):
             scheduler=self._spec_scheduler(supports_logprobs=False),
         )
         self.assertIsNone(req.to_finish)
+
+    def test_spec_sampling_params_refused_by_a_worker_without_them(self):
+        """A spec worker raises on these inside the scheduler (all ranks die), so
+        intake answers 400 instead; seed stays accepted (and ignored)."""
+        from sglang_tpu.experimental.speculative.chain_spec_worker import (
+            TpuChainSpecWorker,
+            TpuChainSpecWorkerWithRequestFeatures,
+        )
+
+        algorithm_for = lambda cls: SimpleNamespace(  # noqa: E731
+            spec_algorithm=SimpleNamespace(
+                is_none=lambda: False, create_worker=lambda server_args: cls
+            ),
+            server_args=None,
+        )
+        cases = {
+            "frequency_penalty": dict(frequency_penalty=0.5),
+            "presence_penalty": dict(presence_penalty=-0.5),
+            "min_new_tokens": dict(min_new_tokens=4),
+            "repetition_penalty": dict(repetition_penalty=1.2),
+            "logit_bias": dict(logit_bias={"7": 5.0}),
+            "json_schema": dict(json_schema='{"type": "object"}'),
+            "regex": dict(regex="[a-z]+"),
+        }
+        for param, kwargs in cases.items():
+            with self.subTest(param=param):
+                req = self._enqueue(
+                    logprob_start_len=-1,
+                    flag=False,
+                    return_logprob=False,
+                    sampling_params=SamplingParams(**kwargs),
+                    scheduler=algorithm_for(TpuChainSpecWorker),
+                )
+                self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                self.assertEqual(req.to_finish.status_code, HTTPStatus.BAD_REQUEST)
+                self.assertIn(param, req.to_finish.message)
+                # The feature-serving worker admits it.
+                req = self._enqueue(
+                    logprob_start_len=-1,
+                    flag=False,
+                    return_logprob=False,
+                    sampling_params=SamplingParams(**kwargs),
+                    scheduler=algorithm_for(TpuChainSpecWorkerWithRequestFeatures),
+                )
+                self.assertIsNone(req.to_finish)
+        for kwargs in (
+            dict(sampling_seed=7),
+            dict(logit_bias={}),
+            dict(logit_bias={"7": 0.0}),
+            dict(repetition_penalty=1.0),
+        ):
+            with self.subTest(neutral=kwargs):
+                req = self._enqueue(
+                    logprob_start_len=-1,
+                    flag=False,
+                    return_logprob=False,
+                    sampling_params=SamplingParams(**kwargs),
+                    scheduler=algorithm_for(TpuChainSpecWorker),
+                )
+                self.assertIsNone(req.to_finish)
+
+    def test_a_refused_request_prefills_without_its_unserved_params(self):
+        """A request finished at intake (by this gate or earlier by core) still runs
+        a one-token prefill; its batch must not build the penalizers or bias the
+        spec worker raises on (every rank died)."""
+        from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+        from sglang_tpu.experimental.speculative.chain_spec_worker import (
+            TpuChainSpecWorker,
+        )
+
+        scheduler = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(
+                is_none=lambda: False,
+                create_worker=lambda server_args: TpuChainSpecWorker,
+            ),
+            server_args=None,
+        )
+        worker = object.__new__(TpuChainSpecWorker)
+        worker._bsearch_filtering = True
+        for kwargs, core_abort in itertools.product(
+            (
+                dict(frequency_penalty=0.5),
+                dict(presence_penalty=0.5),
+                dict(repetition_penalty=1.2),
+                dict(min_new_tokens=4),
+                dict(logit_bias={"7": -100.0}),
+            ),
+            (None, "Input length too long"),
+        ):
+            with self.subTest(core_abort=core_abort, **kwargs):
+                req = self._enqueue(
+                    logprob_start_len=-1,
+                    flag=False,
+                    return_logprob=False,
+                    sampling_params=SamplingParams(**kwargs),
+                    scheduler=scheduler,
+                    core_abort=core_abort,
+                )
+                self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                with get_context().override_server_args():
+                    batch = ScheduleBatch.init_new(
+                        [req],
+                        SimpleNamespace(device="cpu"),
+                        None,
+                        None,
+                        SimpleNamespace(is_encoder_decoder=False, vocab_size=32),
+                        enable_overlap=True,
+                        spec_algorithm=SpeculativeAlgorithm.EAGLE,
+                    )
+                    info = SamplingBatchInfo.from_schedule_batch(batch, 32)
+                # The forward copy the spec worker checks.
+                forward_batch = SimpleNamespace(
+                    has_grammar=False,
+                    return_logprob=req.return_logprob,
+                    sampling_info=info.copy_for_forward(),
+                    forward_mode=SimpleNamespace(is_extend=lambda: True),
+                )
+                worker._check_supported(batch=forward_batch, pp_proxy_tensors=None)
+
+    def test_custom_logit_processor_refused_only_when_the_server_runs_them(self):
+        from sglang_tpu.experimental.speculative.chain_spec_worker import (
+            TpuChainSpecWorkerWithRequestFeatures,
+        )
+
+        scheduler = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(
+                is_none=lambda: False,
+                create_worker=lambda server_args: TpuChainSpecWorkerWithRequestFeatures,
+            ),
+            server_args=None,
+        )
+        for enabled in (False, True):
+            with self.subTest(enable_custom_logit_processor=enabled):
+                req = self._enqueue(
+                    logprob_start_len=-1,
+                    flag=False,
+                    return_logprob=False,
+                    scheduler=scheduler,
+                    custom_logit_processor="processor",
+                    enable_custom_logit_processor=enabled,
+                )
+                if enabled:
+                    self.assertIn("custom_logit_processor", req.to_finish.message)
+                else:
+                    self.assertIsNone(req.to_finish)
 
     def test_text_only_flag_leaves_text_and_default_servers_alone(self):
         self.assertIsNone(
