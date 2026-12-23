@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Two-level Pallas all-reduce for single-token TP decode tensors (opt-in).
+"""Pallas all-reduces for single-token and few-row TP decode tensors (opt-in).
 
 all_reduce
   Why: XLA's all-reduce of a [1, H] bf16 decode activation over a multi-host
        TP group is latency bound (tpu7x 2x2x4, TP32: 21 us at H=7168); a
-       host-then-cross-host one-shot Pallas exchange takes 13 us.
+       host-then-cross-host one-shot Pallas exchange takes 13 us. A few-row
+       [M, H] all-reduce (MTP verify, small decode batches) is latency bound
+       too: on tpu7x 2x2x2 TP16 the flat two-shot Pallas all-reduce takes
+       10.4 us at 8 rows vs 14.2 us for XLA's.
   How: AROUND GroupCoordinator.all_reduce; the TP group's eligible tensors go
        to sglang_tpu.twolevel_allreduce when SGLANG_TPU_ENABLE_TWOLEVEL_ALLREDUCE
-       registered the op (every rank on, a measured topology), everything else
-       calls the original. With TP on one host, decode-sized bf16 TP
-       all-reduces (up to 512 KB per rank) go to the two-shot kernel instead.
+       registered the op (every rank on, a measured topology): one row to the
+       two-level kernel, up to SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS rows to the
+       two-shot kernel; with TP on one host, decode-sized bf16 TP all-reduces
+       (up to 512 KB per rank) go to the two-shot kernel; everything else calls
+       the original.
   Upstream PR or issue: sgl-project/sglang-torchtpu#1444 (platform all-reduce
        provider).
   Remove when: GroupCoordinator takes a platform all-reduce provider, per #1444.

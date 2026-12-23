@@ -641,6 +641,9 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
         Returns:
           DFlashVerifyInput with CaptureHiddenMode.FULL.
         """
+        return self.verify_spec_info_at(self.draft_token_num)
+
+    def verify_spec_info_at(self, width: int) -> DFlashVerifyInput:
         return DFlashVerifyInput(
             draft_token=torch.empty(
                 0, device=self.model_runner.device, dtype=torch.int64
@@ -648,7 +651,7 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             positions=torch.empty(
                 0, device=self.model_runner.device, dtype=torch.int64
             ),
-            draft_token_num=self.draft_token_num,
+            draft_token_num=width,
             capture_hidden_mode=CaptureHiddenMode.FULL,
         )
 

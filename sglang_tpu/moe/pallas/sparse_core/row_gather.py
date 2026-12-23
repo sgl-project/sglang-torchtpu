@@ -246,3 +246,66 @@ def row_gather(
         name="sc_row_gather",
     )(*kernel_args)
     return out if exact else out[:n]
+
+
+@functools.partial(
+    jax.jit, static_argnames=("num_row_subchunks", "num_streams", "max_chunk_words")
+)
+def row_gather_ragged(
+    x: jax.Array,
+    indices: jax.Array,
+    end: jax.Array,
+    num_row_subchunks: int = 8,
+    num_streams: int = 2,
+    max_chunk_words: int = 768,
+) -> jax.Array:
+    """``row_gather`` of rows ``[0, end)`` only; rows past ``end`` hold garbage.
+
+    ``end`` is an i32 scalar or [1] in ``[0, len(indices)]``. The DMA work follows
+    ``end``: whole blocks of ``16 * num_row_subchunks * 32`` rows past it are not
+    gathered, and the rest of the last block holds rows of ``x`` at the (valid)
+    padded indices. Callers read only the first ``end`` rows; the EP route gathers
+    its owned prefix this way (``ragged_gather_v2``'s start / end for bf16 rows).
+    """
+    assert x.ndim == 2 and indices.ndim == 1, (x.shape, indices.shape)
+    assert jax.dtypes.itemsize_bits(x.dtype) == 32, x.dtype
+    width = x.shape[1]
+    assert width % 128 == 0, width
+    sc = pltpu.get_tpu_info().sparse_core
+    if sc is None:
+        return x[indices]
+    lanes = sc.num_lanes
+    num_cores = sc.num_cores * sc.num_subcores
+    n = indices.shape[0]
+    block = lanes * num_row_subchunks * num_cores
+    pad = -n % block
+    if pad:
+        indices = jnp.pad(indices, (0, pad), mode="wrap")
+    mesh = plsc.VectorSubcoreMesh(
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+        num_cores=sc.num_cores,
+        num_subcores=sc.num_subcores,
+    )
+    out = pl.kernel(
+        functools.partial(
+            _row_gather_bounded_kernel,
+            num_row_subchunks=num_row_subchunks,
+            num_streams=num_streams,
+            col_chunks=_col_chunks(width, max_chunk_words),
+            exact_rows=None,
+        ),
+        out_type=jax.ShapeDtypeStruct((n + pad, width), x.dtype),
+        mesh=mesh,
+        scratch_types=[
+            pltpu.VMEM((16,), jnp.int32),
+            pltpu.SemaphoreType.DMA((num_streams,)),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            use_tc_tiling_on_sc=True,
+            needs_layout_passes=True,
+            disable_bounds_checks=True,
+        ),
+        name="sc_row_gather_ragged",
+    )(x, indices.astype(jnp.int32), jnp.asarray(end, jnp.int32).reshape(1))
+    return out[:n] if pad else out

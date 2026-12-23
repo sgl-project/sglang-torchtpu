@@ -2,7 +2,10 @@
 #   tpu_inference/kernels/sparse_core/ragged_gather_reduce_v2.py @ 4367dcff1 (2026-07-19).
 # Local changes: a group continuing into the next row block is written only
 # there (the race vllm-torchtpu #453 fixed by masking the earlier block's last
-# sub-chunk; tpu-inference still has it); one garbage row per subcore.
+# sub-chunk; tpu-inference still has it); one garbage row per subcore; emitted
+# with pl.kernel, not core_map_helper.kernel, whose aliased `lax.empty` output
+# XLA copied before every call in a GLM LoopLM EP serving graph (copy
+# f32[8224, 6144], 0.19-0.23 ms per layer on tpu7x), as ragged_gather_v2 does.
 
 import dataclasses
 import functools
@@ -13,8 +16,6 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
-
-from sglang_tpu.moe.pallas.sparse_core import core_map_helper
 
 
 @dataclasses.dataclass(frozen=True)
@@ -733,7 +734,7 @@ def ragged_gather_reduce(
     )
 
     # The output gets one extra row per subcore: the garbage scatter destinations.
-    out = core_map_helper.kernel(
+    out = pl.kernel(
         functools.partial(main_kernel, cfg=cfg),
         out_type=jax.ShapeDtypeStruct(
             (padded_input_size // reduce_group_size + num_cores, aligned_hidden_size),

@@ -501,28 +501,39 @@ def _patch_compute_position_torch() -> None:
     def compute_position_torch_cpu_staged(
         extend_prefix_lens: torch.Tensor, extend_seq_lens: torch.Tensor
     ):
-        device = extend_prefix_lens.device
-        prefix_lens = extend_prefix_lens.tolist()
-        seq_lens = extend_seq_lens.tolist()
-        positions_cpu = torch.cat(
-            [
-                torch.arange(p, p + s, device="cpu")
-                for p, s in zip(prefix_lens, seq_lens)
-            ],
-            axis=0,
-        ).to(torch.int64)
-        # Reuse the host lists from the readbacks above. Computing this on the
-        # input tensors would compile zeros/cumsum/view updates on TPU.
-        extend_start_loc_cpu = torch.zeros_like(extend_seq_lens, device="cpu")
-        if len(seq_lens) > 1:
-            extend_start_loc_cpu[1:] = torch.cumsum(
-                torch.tensor(seq_lens[:-1], dtype=torch.int32, device="cpu"),
-                dim=0,
-                dtype=torch.int32,
-            )
-        return positions_cpu.to(device), extend_start_loc_cpu.to(device)
+        return positions_from_host_lens(
+            prefix_lens=extend_prefix_lens.tolist(),
+            seq_lens=extend_seq_lens.tolist(),
+            device=extend_prefix_lens.device,
+            start_dtype=extend_seq_lens.dtype,
+            non_blocking=False,
+        )
 
     forward_batch_info.compute_position_torch = compute_position_torch_cpu_staged
+
+
+def positions_from_host_lens(*, prefix_lens, seq_lens, device, start_dtype, non_blocking: bool):
+    """Extend positions and start offsets built on the host from length lists,
+    then uploaded once (compute_position_torch's outputs, without device reads)."""
+    import torch
+
+    positions_cpu = torch.cat(
+        [torch.arange(p, p + s, device="cpu") for p, s in zip(prefix_lens, seq_lens)],
+        axis=0,
+    ).to(torch.int64)
+    # From the host lists: on the input tensors this would compile zeros/cumsum/view updates on TPU.
+    extend_start_loc_cpu = torch.zeros(len(seq_lens), dtype=start_dtype, device="cpu")
+    if len(seq_lens) > 1:
+        extend_start_loc_cpu[1:] = torch.cumsum(
+            torch.tensor(seq_lens[:-1], dtype=torch.int32, device="cpu"),
+            dim=0,
+            dtype=torch.int32,
+        )
+    # A blocking CPU->TPU copy waits for all queued device work (torch_tpu EventSnapshot::Synchronize).
+    return (
+        positions_cpu.to(device, non_blocking=non_blocking),
+        extend_start_loc_cpu.to(device, non_blocking=non_blocking),
+    )
 
 
 _torch_native_attn_backend_patched = False
@@ -822,6 +833,16 @@ def _install_hybrid_linear_hicache() -> None:
     hybrid_linear_hicache.install()
 
 
+def _install_split_mla_hicache() -> None:
+    """Offload a plain sparse-MLA model's KV through a TPU DMA engine (opt-in).
+
+    Registers a host stack strategy; see ``split_mla_hicache``.
+    """
+    from sglang_tpu import split_mla_hicache
+
+    split_mla_hicache.install()
+
+
 def _patch_pd_decode_swa_hicache() -> None:
     """Allow PD decode prefix cache + RAM offload on sliding-window models.
 
@@ -921,6 +942,77 @@ def _patch_profile_auto() -> None:
     profile_auto.install()
 
 
+def _spec_request_needs(req) -> tuple[tuple[str, str, bool], ...]:
+    """(worker capability, request parameters, whether req uses them)."""
+    from sglang.srt.runtime_context import get_exec
+
+    params = req.sampling_params
+    return (
+        ("supports_logprobs", "logprobs (return_logprob)", req.return_logprob),
+        (
+            "supports_additive_penalties",
+            "frequency_penalty / presence_penalty / min_new_tokens",
+            params.frequency_penalty != 0.0
+            or params.presence_penalty != 0.0
+            or params.min_new_tokens > 0,
+        ),
+        (
+            "supports_scaling_penalties",
+            "repetition_penalty",
+            params.repetition_penalty != 1.0,
+        ),
+        # An empty or all-zero bias is dropped before the forward.
+        (
+            "supports_logit_bias",
+            "logit_bias",
+            any(value != 0 for value in (params.logit_bias or {}).values()),
+        ),
+        (
+            "supports_grammar",
+            "structured output (json_schema / regex / ebnf / structural_tag)",
+            any(
+                value is not None
+                for value in (
+                    params.json_schema,
+                    params.regex,
+                    params.ebnf,
+                    params.structural_tag,
+                )
+            ),
+        ),
+        (
+            "supports_custom_logit_processor",
+            "custom_logit_processor",
+            # Core ignores processors unless the server enables them.
+            bool(req.custom_logit_processor)
+            and get_exec().features.enable_custom_logit_processor,
+        ),
+    )
+
+
+def _spec_request_rejection(scheduler, req) -> str | None:
+    """The request parameters this server's TPU spec worker raises on, as a 400.
+
+    Ask the worker class, not scheduler.draft_worker: every rank must reach the
+    same answer, and PP stages other than the last have no draft worker. Upstream
+    workers have no supports_* attributes and serve everything.
+    """
+    spec_algorithm = getattr(scheduler, "spec_algorithm", None)
+    if spec_algorithm is None or spec_algorithm.is_none():
+        return None
+    needs = [(cap, what) for cap, what, used in _spec_request_needs(req) if used]
+    if not needs:
+        return None
+    worker_cls = spec_algorithm.create_worker(scheduler.server_args)
+    unsupported = [what for cap, what in needs if not getattr(worker_cls, cap, True)]
+    if not unsupported:
+        return None
+    return (
+        f"Speculative decoding on this server ({worker_cls.__name__}) does not "
+        f"support {', '.join(unsupported)}; resend without them."
+    )
+
+
 def _scheduler_intake_rejection(scheduler, req) -> str | None:
     """Why this server cannot serve ``req``, or None if it can.
 
@@ -944,18 +1036,9 @@ def _scheduler_intake_rejection(scheduler, req) -> str | None:
         )
         if rejection is not None:
             return rejection
-    if req.return_logprob:
-        # The experimental TPU spec worker raises on a logprob batch. Ask the
-        # worker class, not scheduler.draft_worker: every rank must reach the
-        # same answer, and PP stages other than the last have no draft worker.
-        spec_algorithm = getattr(scheduler, "spec_algorithm", None)
-        if spec_algorithm is not None and not spec_algorithm.is_none():
-            worker_cls = spec_algorithm.create_worker(scheduler.server_args)
-            if not getattr(worker_cls, "supports_logprobs", True):
-                return (
-                    f"Speculative decoding on this server ({worker_cls.__name__}) "
-                    "does not support logprobs; resend without return_logprob."
-                )
+    rejection = _spec_request_rejection(scheduler, req)
+    if rejection is not None:
+        return rejection
     if req.multimodal_inputs is not None and envs.SGLANG_TPU_VL_TEXT_ONLY_EXTEND.get():
         # Only the token-id EXTEND graphs are warmed and compilation is frozen
         # after warmup, so an input_embeds forward would hit fail_on_recompile.
@@ -964,6 +1047,23 @@ def _scheduler_intake_rejection(scheduler, req) -> str | None:
             "multimodal inputs are not supported."
         )
     return None
+
+
+def _drop_unservable_sampling_params(req) -> None:
+    """Neutral sampling parameters for a request finished at intake.
+
+    set_finish_with_abort clears the grammar and return_logprob, but the aborted
+    request still runs a one-token prefill, and its batch would build penalizers
+    or a logit bias from these parameters, which the spec worker raises on.
+    """
+    params = req.sampling_params
+    params.frequency_penalty = 0.0
+    params.presence_penalty = 0.0
+    params.repetition_penalty = 1.0
+    params.min_new_tokens = 0
+    params.logit_bias = None
+    params.json_schema = params.regex = params.ebnf = params.structural_tag = None
+    req.custom_logit_processor = None
 
 
 def _patch_scheduler_reject_unservable_requests() -> None:
@@ -979,10 +1079,15 @@ def _patch_scheduler_reject_unservable_requests() -> None:
         return
 
     def _add_request_to_queue(self, req, is_retracted: bool = False):
-        if not is_retracted and req.to_finish is None:
-            rejection = _scheduler_intake_rejection(self, req)
-            if rejection is not None:
-                req.set_finish_with_abort(rejection)
+        if not is_retracted:
+            if req.to_finish is None:
+                rejection = _scheduler_intake_rejection(self, req)
+                if rejection is not None:
+                    req.set_finish_with_abort(rejection)
+            if req.to_finish is not None:
+                # Finished here or earlier by core (input too long, grammar
+                # backend none, ...): it still prefills one token.
+                _drop_unservable_sampling_params(req)
         return original(self, req, is_retracted)
 
     _add_request_to_queue._tpu_intake_gate = True
@@ -1010,6 +1115,7 @@ def apply_tpu_patches() -> None:
     _patch_prefill_transfer_finish_from_raiden()
     _patch_pd_decode_swa_hicache()
     _install_hybrid_linear_hicache()
+    _install_split_mla_hicache()
     _patch_hicache_write_back_copy_ahead()
     _patch_hicache_async_ready_counts()
     _patch_pd_decode_async_prefill_info()

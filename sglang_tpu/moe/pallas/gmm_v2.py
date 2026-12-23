@@ -248,8 +248,6 @@ class _RowTileOut(NamedTuple):
             jnp.zeros_like(self.partial_ref),
             jnp.concatenate(cols, axis=1),
         )
-
-
 # Util.
 
 
@@ -576,6 +574,7 @@ class GmmConfigs:
     # out_row_tiles via the bf16 tile staged in acc_ref, packed per 16-row strip in a loop (whole
     # tile stores, no strided ones in the matmul's schedule)
     out_row_tiles_staged: bool = False
+    out_pack_u32: bool = False
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -786,17 +785,159 @@ def generate_block_specs(
             lambda n_id, gm_id, k_id: index_map.out_index_map(n_id, gm_id, k_id) + (0,),
         )
     else:
+        out_tile_n = cfgs.tiles.tile_n // 2 if cfgs.out_pack_u32 else cfgs.tiles.tile_n
         out_block_spec = pl.BlockSpec(
             (
                 bounded_slice_gm,
                 cfgs.dims.size_lhs_sublane,
-                cfgs.tiles.tile_n,
+                out_tile_n,
             ),
             index_map.out_index_map,
         )
 
     in_specs = (lhs_block_spec, rhs_block_spec)
     return in_specs, out_block_spec
+
+
+class GatherRefs(NamedTuple):
+    """Refs of the lhs row gather (``gmm_v2(lhs_gather_rows=...)``)."""
+
+    rows: Any  # SMEM i32[size_m]: lhs row of each GMM row
+    lhs: PrequantLhsRef  # HBM, rows in source order
+    data_buf: Any  # VMEM [2, tile_m, size_k // 4]: one slot per in-flight tile
+    scale_buf: Any  # VMEM f32[2, tile_m, 128]
+    sems: Any  # DMA semaphores [2 slots, (data, scale)]
+
+
+class CombineRefs(NamedTuple):
+    """Refs of the weighted row combine (``gmm_v2(combine_rows=...)``)."""
+
+    rows: Any  # SMEM i32[size_m]: output row of each GMM row
+    weights: Any  # SMEM f32[size_m]
+    acc: Any  # VMEM f32[num_n, combine_num_rows, tile_n], live for the whole grid
+    stage: Any  # VMEM f32[tile_m, tile_n]: one tile's rows for dynamic row reads
+
+
+def _start_row_gather(gather: GatherRefs, metadata_ref, gm_id, slot, *, sublane):
+    """One data and one scale DMA per row of gm tile ``gm_id`` into ``slot``."""
+    m_start = metadata_ref.gm_id_to_m_offset[gm_id]
+    m_end = metadata_ref.gm_id_to_m_offset[gm_id + 1]
+    # Buffer row i holds GMM row m_start - m_start % sublane + i, as the lhs tile does.
+    local = m_start % sublane
+
+    def start_row(i, carry):
+        src = gather.rows[m_start + i]
+        dst = pl.ds(local + i, 1)
+        pltpu.make_async_copy(
+            gather.lhs.data.at[pl.ds(src, 1)],
+            gather.data_buf.at[slot, dst],
+            gather.sems.at[slot, 0],
+        ).start()
+        pltpu.make_async_copy(
+            gather.lhs.scale.at[pl.ds(src, 1)],
+            gather.scale_buf.at[slot, dst],
+            gather.sems.at[slot, 1],
+        ).start()
+        return carry
+
+    lax.fori_loop(0, m_end - m_start, start_row, 0)
+
+
+def _wait_row_gather(gather: GatherRefs, metadata_ref, gm_id, slot):
+    """Waits for the tile's row DMAs: their byte count as static row blocks at row 0."""
+    num_rows = (
+        metadata_ref.gm_id_to_m_offset[gm_id + 1]
+        - metadata_ref.gm_id_to_m_offset[gm_id]
+    )
+    # Mosaic slices a tiled dim only at aligned offsets with static sizes.
+    for bit in range(gather.data_buf.shape[1].bit_length()):
+        rows = pl.ds(0, 1 << bit)
+
+        @pl.when((num_rows >> bit) & 1 == 1)
+        def _():
+            for kind, buf in enumerate((gather.data_buf, gather.scale_buf)):
+                pltpu.make_async_copy(
+                    buf.at[slot, rows], buf.at[slot, rows], gather.sems.at[slot, kind]
+                ).wait()
+
+
+def _gathered_lhs_tile(gather: GatherRefs, metadata_ref, *, cfgs: GmmConfigs):
+    """This tile's gathered lhs; the next tile's rows are fetched while it runs."""
+    gm_id = pl.program_id(1)
+    num_gm = pl.num_programs(1)
+    # Tiles run n-major: after the last gm tile comes gm 0 of the next n.
+    step = pl.program_id(0) * num_gm + gm_id
+    slot = step % 2
+    sublane = cfgs.dims.size_lhs_sublane
+
+    @pl.when(pl.program_id(2) == 0)
+    def _():
+        # Tile 0's rows were started before the pipeline (kernel_main).
+        @pl.when(step + 1 < pl.num_programs(0) * num_gm)
+        def _():
+            next_gm = jnp.where(gm_id + 1 < num_gm, gm_id + 1, 0)
+            _start_row_gather(gather, metadata_ref, next_gm, 1 - slot, sublane=sublane)
+
+        _wait_row_gather(gather, metadata_ref, gm_id, slot)
+
+    return PrequantLhsRef(
+        data=gather.data_buf.at[slot], scale=gather.scale_buf.at[slot]
+    )
+
+
+def _combine_tile_rows(
+    acc, *, m_offset, m_start_local, m_end_local, combine: CombineRefs, cfgs
+):
+    """out_acc[rows[r]] += weights[r] * out_dtype(acc[r]) for this tile's rows, in f32."""
+    n_id = pl.program_id(0)
+    # Rounded as the unfused kernel writes its output.
+    combine.stage[...] = acc.astype(cfgs.out_dtype).astype(jnp.float32)
+
+    # The n pass's first tile; the grid is sequential, so acc lives across tiles.
+    @pl.when(pl.program_id(1) == 0)
+    def _():
+        combine.acc[n_id] = jnp.zeros(combine.acc.shape[1:], jnp.float32)
+
+    def add_row(i, carry):
+        row = m_offset + i
+        combine.acc[n_id, pl.ds(combine.rows[row], 1), :] += (
+            combine.stage[pl.ds(i, 1), :] * combine.weights[row]
+        )
+        return carry
+
+    lax.fori_loop(m_start_local, m_end_local, add_row, 0)
+
+
+def _fused_inner_kernel(
+    *refs, cfgs, gather: GatherRefs | None, combine: CombineRefs | None
+):
+    """``inner_kernel`` with the lhs from the row gather and/or no pipelined output."""
+    refs = list(refs)
+    metadata_ref = refs[-1]
+    if gather is None:
+        tiled_lhs_ref = refs.pop(0)
+    else:
+        tiled_lhs_ref = _gathered_lhs_tile(gather, metadata_ref, cfgs=cfgs)
+    tiled_rhs_ref = refs.pop(0)
+    tiled_out_ref = refs.pop(0) if combine is None else None
+    inner_kernel(
+        tiled_lhs_ref, tiled_rhs_ref, tiled_out_ref, *refs, cfgs=cfgs, combine=combine
+    )
+
+
+def _write_combined(combine: CombineRefs, out_ref, num_gm, *, cfgs: GmmConfigs):
+    """Casts the f32 combine accumulator into the output once, after the grid."""
+
+    # No tile ran (no rows in any group): every output row is zero.
+    @pl.when(num_gm == 0)
+    def _():
+        combine.acc[...] = jnp.zeros(combine.acc.shape, jnp.float32)
+
+    tile_n = cfgs.tiles.tile_n
+    for n_id in range(combine.acc.shape[0]):
+        out_ref[:, n_id * tile_n : (n_id + 1) * tile_n] = combine.acc[n_id].astype(
+            out_ref.dtype
+        )
 
 
 # Define kernels.
@@ -816,6 +957,7 @@ def inner_kernel(
     metadata_ref: MetadataRef,
     *,
     cfgs: GmmConfigs,
+    combine: CombineRefs | None = None,
 ):
     """Inner kernel invoked by emit_pipeline to perform matmul.
 
@@ -845,6 +987,10 @@ def inner_kernel(
         lhs_is_quantized = cfgs.lhs_cfgs.lhs_is_quantized
         if cfgs.lhs_cfgs.row_tiles:
             tiled_lhs = None  # unpacked straight from the tiles below
+        elif lhs_is_quantized and len(tiled_lhs_ref.data.shape) == 2:
+            # Gathered rows: [tile_m, tile_k // 4] and [tile_m, 128] slot views.
+            tiled_lhs = tiled_lhs_ref.data[:tile_m]
+            tiled_lhs_scale = tiled_lhs_ref.scale[:tile_m]
         elif lhs_is_quantized:
             tiled_lhs = tiled_lhs_ref.data[:n_sub].reshape(-1, cfgs.tiles.tile_k // 4)
             tiled_lhs_scale = tiled_lhs_ref.scale[:n_sub].reshape(
@@ -1112,41 +1258,57 @@ def inner_kernel(
             m_start_local = m_start - m_offset
             m_end_local = m_end - m_offset
 
+            if combine is not None:
+                _combine_tile_rows(
+                    acc,
+                    m_offset=m_offset,
+                    m_start_local=m_start_local,
+                    m_end_local=m_end_local,
+                    combine=combine,
+                    cfgs=cfgs,
+                )
+                return
+
             acc = apply_act_fn(acc, cfgs.tiles.tile_n, cfgs.fuse_act)
             iota = lax.broadcasted_iota(jnp.int32, acc.shape, 0)
             mask = jnp.logical_and(m_start_local <= iota, iota < m_end_local)
-            out_shape = (n_sub,) + tuple(tiled_out_ref.shape[1:])
-            acc_masked = jnp.where(mask, acc, 0).reshape(out_shape)
-            # Write the final output to the output ref; rows past a short body's rows are past the
-            # group and get written by a later tile (or are never read).
-            tiled_out_ref[:n_sub] = acc_masked.astype(tiled_out_ref.dtype)
-
-            # If this is the first tile for grid[n_id, :, :], we initialize the
-            # partial out to zeros. Otherwise, partial out from last tile of
-            # grid[n_id-1, :, :] can be used and cause numeric issues.
+            sub = cfgs.dims.size_lhs_sublane
+            bf_shape = (n_sub, sub, cfgs.tiles.tile_n)
+            acc_masked = jnp.where(mask, acc, 0).reshape(bf_shape)
             partial_out_zeros = jnp.zeros_like(partial_out_ref)
-
-            # Accumulate the partial output from the previous step.
-            tiled_out_ref[0] += jnp.where(
-                gm_id == 0, partial_out_zeros, partial_out_ref[...]
-            )
-
-            # Consider following case where size_lhs_sublane = 4, number denotes group
-            # id and | denotes boundaries between sublanes:
-            # | 0 0 1 2 | 2 2 2 2 | 3 3 4 4 |
-            #
-            # Assuming group id of current step is 1, current step will not completely
-            # fill size_lhs_sublane rows and will be revisited at the next step. By
-            # storing the partial rows into the partial_out_ref, the next step can
-            # read them and accumulate to them.  Additionally, for group id of 2,
-            # since it completely fills the size_lhs_sublane rows, we need to zero out
-            # partial_out_ref to avoid numeric error for group 3.
-            last_row = m_end_local // cfgs.dims.size_lhs_sublane
-            partial_out_ref[...] = jnp.where(
-                m_end_local % cfgs.dims.size_lhs_sublane == 0,
-                partial_out_zeros,
-                tiled_out_ref[last_row],
-            )
+            last_row = m_end_local // sub
+            if cfgs.out_pack_u32:
+                bf = acc_masked.astype(jnp.bfloat16)
+                prev = jnp.where(gm_id == 0, partial_out_zeros, partial_out_ref[...])
+                # Pack directly to u32 in tiled_out_ref, then add prev into row-block 0 and read last_row from tiled_out_ref (ZERO f32 reduction!)
+                half = cfgs.tiles.tile_n // 2
+                lo = lax.bitcast_convert_type(bf[:, :, :half], jnp.uint16).astype(jnp.uint32)
+                hi = lax.bitcast_convert_type(bf[:, :, half:], jnp.uint16).astype(jnp.uint32)
+                tiled_out_ref[:n_sub] = lax.bitwise_or(lo, lax.shift_left(hi, jnp.uint32(16)))
+                u0 = tiled_out_ref[0]
+                b0_lo = lax.bitcast_convert_type(lax.shift_left(u0, jnp.uint32(16)), jnp.float32).astype(jnp.bfloat16) + prev[:, :half]
+                b0_hi = lax.bitcast_convert_type(lax.bitwise_and(u0, jnp.uint32(0xFFFF0000)), jnp.float32).astype(jnp.bfloat16) + prev[:, half:]
+                tiled_out_ref[0] = lax.bitwise_or(
+                    lax.bitcast_convert_type(b0_lo, jnp.uint16).astype(jnp.uint32),
+                    lax.shift_left(lax.bitcast_convert_type(b0_hi, jnp.uint16).astype(jnp.uint32), jnp.uint32(16)),
+                )
+                ul = tiled_out_ref[last_row]
+                bl_lo = lax.bitcast_convert_type(lax.shift_left(ul, jnp.uint32(16)), jnp.float32).astype(jnp.bfloat16)
+                bl_hi = lax.bitcast_convert_type(lax.bitwise_and(ul, jnp.uint32(0xFFFF0000)), jnp.float32).astype(jnp.bfloat16)
+                last_block = jnp.concatenate([bl_lo, bl_hi], axis=-1)
+                partial_out_ref[...] = jnp.where(m_end_local % sub == 0, partial_out_zeros, last_block)
+            else:
+                # Write the final output to the output ref; rows past a short body's rows are past the
+                # group and get written by a later tile (or are never read).
+                tiled_out_ref[:n_sub] = acc_masked.astype(tiled_out_ref.dtype)
+                tiled_out_ref[0] += jnp.where(
+                    gm_id == 0, partial_out_zeros, partial_out_ref[...]
+                )
+                partial_out_ref[...] = jnp.where(
+                    m_end_local % sub == 0,
+                    partial_out_zeros,
+                    tiled_out_ref[last_row],
+                )
         else:
             acc_ref[...] = acc
 
@@ -1333,7 +1495,7 @@ def zero_out_start(
         dma_size = dma_end - dma_start
 
         # Static loop. Will be unrolled during compile time.
-        for n_start in range(0, dims.size_n, num_lanes):
+        for n_start in range(0, out_ref.shape[-1], num_lanes):
             n_end = n_start + num_lanes
             pltpu.make_async_copy(
                 src_ref=zero_dma.at[pl.ds(0, dma_size)],
@@ -1388,6 +1550,8 @@ def kernel_main(
     semaphore_ref: jax.Array | None,  # [1]
     *,
     cfgs: GmmConfigs,
+    gather: GatherRefs | None = None,
+    combine: CombineRefs | None = None,
 ):
     """Entry point for GMM kernel.
 
@@ -1459,6 +1623,23 @@ def kernel_main(
     )
 
     in_specs, out_specs = generate_block_specs(metadata_ref, cfgs)
+    body = functools.partial(inner_kernel, cfgs=cfgs)
+    if gather is not None or combine is not None:
+        body = functools.partial(
+            _fused_inner_kernel, cfgs=cfgs, gather=gather, combine=combine
+        )
+        if gather is not None:
+            in_specs = in_specs[1:]
+        if combine is not None:
+            out_specs = ()
+
+    if gather is not None:
+        # Overlaps the pipeline's first weight fetch.
+        @pl.when(num_gm > 0)
+        def _():
+            _start_row_gather(
+                gather, metadata_ref, 0, 0, sublane=cfgs.dims.size_lhs_sublane
+            )
 
     if cfgs.zero_init:
         zero_size = zero_out_start(
@@ -1472,7 +1653,7 @@ def kernel_main(
 
     # Execute the inner kernel.
     pipeline_fn = pltpu.emit_pipeline(
-        functools.partial(inner_kernel, cfgs=cfgs),
+        body,
         grid=(num_n, num_gm, num_k),
         in_specs=in_specs,
         out_specs=out_specs,
@@ -1480,7 +1661,9 @@ def kernel_main(
 
     # Bounded slice requires second last dim to be aligned to the sublane size.
     # rhs_ref uses static tiling thus reshape is not needed.
-    if cfgs.lhs_cfgs.row_tiles:
+    if gather is not None:
+        lhs_in = None
+    elif cfgs.lhs_cfgs.row_tiles:
         lhs_in = PrequantLhsRef(
             data=lhs_ref.data.reshape(
                 -1, cfgs.dims.size_lhs_sublane, *lhs_ref.data.shape[1:]
@@ -1498,7 +1681,8 @@ def kernel_main(
         )
     else:
         lhs_in = lhs_ref.reshape(-1, cfgs.dims.size_lhs_sublane, lhs_ref.shape[-1])
-    out_in = out_ref.reshape(-1, cfgs.dims.size_lhs_sublane, *out_ref.shape[1:])
+    if combine is None:
+        out_in = out_ref.reshape(-1, cfgs.dims.size_lhs_sublane, *out_ref.shape[1:])
     scratches = [partial_out_ref, acc_ref, metadata_ref]
     if cfgs.fuse_act is not None and not act_chunk(cfgs.fuse_act):
         # Up half = sub-view of rhs_ref at column size_n.
@@ -1520,7 +1704,15 @@ def kernel_main(
         rhs_inner_ref = FusedWeightsRef(gate=rhs_ref, up=rhs_up_ref)
     else:
         rhs_inner_ref = rhs_ref
-    pipeline_fn(lhs_in, rhs_inner_ref, out_in, scratches=scratches)
+    if gather is None and combine is None:
+        pipeline_fn(lhs_in, rhs_inner_ref, out_in, scratches=scratches)
+    else:
+        pipeline_refs = ([] if gather is not None else [lhs_in]) + [rhs_inner_ref]
+        if combine is None:
+            pipeline_refs.append(out_in)
+        pipeline_fn(*pipeline_refs, scratches=scratches)
+        if combine is not None:
+            _write_combined(combine, out_ref, num_gm, cfgs=cfgs)
 
     if cfgs.zero_init:
         zero_out_end(out_ref, semaphore_ref, zero_size, dims=cfgs.dims)
@@ -1756,10 +1948,13 @@ def validate_inputs(
     lhs_prequant: bool = False,
     lhs_packed_rows: bool = False,
     lhs_row_tiles: bool = False,
+    num_gathered_rows: int | None = None,
 ) -> Dimensions:
     """Validates the inputs for the GMM kernel."""
 
-    size_m = lhs.shape[0]
+    # A gathered lhs has any row count; the GMM runs over the gathered rows.
+    lhs_rows = lhs.shape[0]
+    size_m = lhs_rows if num_gathered_rows is None else num_gathered_rows
     size_group, size_k_raw, size_n = rhs.shape
     if packed_fp4:
         # uint8-packed float4: 2 codes per byte, so real K = shape[1] * 2.
@@ -1774,18 +1969,18 @@ def validate_inputs(
     assert size_group <= size_lhs_group
     if lhs_row_tiles:
         assert lhs.dtype in (jnp.uint32, jnp.int32), lhs.dtype
-        assert lhs.shape == (size_m, size_k // 512, 128), (lhs.shape, size_k)
+        assert lhs.shape == (lhs_rows, size_k // 512, 128), (lhs.shape, size_k)
     elif lhs_packed_rows:
         assert lhs.dtype in (jnp.uint32, jnp.int32), lhs.dtype
-        assert lhs.shape == (size_m, size_k // 4 + PREQUANT_SCALE_LANES), (
+        assert lhs.shape == (lhs_rows, size_k // 4 + PREQUANT_SCALE_LANES), (
             lhs.shape,
             size_k,
         )
     elif lhs_prequant:
         assert lhs.dtype in (jnp.uint32, jnp.int32), lhs.dtype
-        assert lhs.shape == (size_m, size_k // 4), (lhs.shape, size_k)
+        assert lhs.shape == (lhs_rows, size_k // 4), (lhs.shape, size_k)
     else:
-        assert lhs.shape == (size_m, size_k)
+        assert lhs.shape == (lhs_rows, size_k)
     assert rhs.shape == (size_group, size_k_raw, size_n)
     if rhs_bias is not None:
         assert rhs_bias.shape == (size_group, 1, size_n)
@@ -1910,6 +2105,8 @@ def make_gmm_configs(
     lhs_row_tiles: bool = False,
     out_row_tiles: bool = False,
     out_row_tiles_staged: bool = False,
+    num_gathered_rows: int | None = None,
+    out_pack_u32: bool = False,
 ):
     """Fills the GMM config for the GMM kernel."""
 
@@ -1926,6 +2123,7 @@ def make_gmm_configs(
         lhs_prequant=lhs_prequant,
         lhs_packed_rows=lhs_packed_rows,
         lhs_row_tiles=lhs_row_tiles,
+        num_gathered_rows=num_gathered_rows,
     )
 
     if rhs_scale is not None:
@@ -2214,6 +2412,7 @@ def make_gmm_configs(
         fuse_act=fuse_act,
         out_row_tiles=out_row_tiles,
         out_row_tiles_staged=out_row_tiles_staged,
+        out_pack_u32=out_pack_u32,
     )
 
 
@@ -2241,6 +2440,108 @@ def get_metadata(cfgs: GmmConfigs):
     return ret
 
 
+def _check_fused_args(
+    *,
+    lhs,
+    lhs_scale,
+    rhs,
+    lhs_gather_rows,
+    combine_rows,
+    combine_weights,
+    combine_num_rows,
+    fuse_act,
+):
+    size_m = lhs.shape[0]
+    if lhs_gather_rows is not None:
+        if lhs_scale is None:
+            # Row DMAs need 32-bit rows; packed bf16 rows share words.
+            raise ValueError("lhs_gather_rows needs a pre-quantized lhs (lhs_scale)")
+        if lhs_gather_rows.ndim != 1:
+            raise ValueError(f"lhs_gather_rows must be 1-D: {lhs_gather_rows.shape}")
+        size_m = lhs_gather_rows.shape[0]
+    if combine_rows is None:
+        return
+    if combine_weights is None or combine_num_rows is None:
+        raise ValueError("combine_rows needs combine_weights and combine_num_rows")
+    if combine_rows.shape != (size_m,) or combine_weights.shape != (size_m,):
+        raise ValueError(
+            f"combine rows / weights must be [{size_m}]: "
+            f"{combine_rows.shape} / {combine_weights.shape}"
+        )
+    if fuse_act is not None:
+        raise ValueError("combine_rows does not take a fused activation")
+    if rhs.shape[2] % pltpu.get_tpu_info().num_lanes:
+        raise ValueError(f"combine_rows needs a lane-aligned N: {rhs.shape[2]}")
+
+
+def _combine_vmem_bytes(*, size_m, size_n, combine_num_rows, out_dtype) -> int:
+    """VMEM of the combine: f32 accumulator, resident output, f32 stage of a tile."""
+    out_bytes = jnp.dtype(out_dtype).itemsize
+    # 256 rows is calculate_tiling's largest tile_m.
+    return combine_num_rows * size_n * (4 + out_bytes) + min(256, size_m) * size_n * 4
+
+
+def _fused_scratch_shapes(cfgs: GmmConfigs, *, lhs_dtype, combine_num_rows):
+    """Scratch of the row gather (``lhs_dtype`` set) and the combine; [] for neither."""
+    tiles, dims = cfgs.tiles, cfgs.dims
+    shapes = []
+    if lhs_dtype is not None:
+        shapes += [
+            pltpu.VMEM((2, tiles.tile_m, dims.size_k // 4), lhs_dtype),
+            pltpu.VMEM((2, tiles.tile_m, PREQUANT_SCALE_LANES), jnp.float32),
+            pltpu.SemaphoreType.DMA((2, 2)),
+        ]
+    if combine_num_rows is not None:
+        num_n = dims.size_n // tiles.tile_n
+        shapes += [
+            pltpu.VMEM((num_n, combine_num_rows, tiles.tile_n), jnp.float32),
+            pltpu.VMEM((tiles.tile_m, tiles.tile_n), jnp.float32),
+        ]
+    return shapes
+
+
+def _fused_kernel_entry(
+    lhs_group_sizes_ref, group_offset_ref, *refs, cfgs, gather: bool, combine: bool
+):
+    """``kernel_main`` with the gather / combine scalar prefetch and scratch refs."""
+    refs = list(refs)
+    gather_rows = refs.pop(0) if gather else None
+    combine_rows = refs.pop(0) if combine else None
+    combine_weights = refs.pop(0) if combine else None
+    (lhs_ref, rhs_ref, out_ref, partial_out_ref, acc_ref, metadata_ref) = refs[:6]
+    zero_ref, semaphore_ref, *extra = refs[6:]
+    gather_refs = combine_refs = None
+    if gather:
+        data_buf, scale_buf, sems, *extra = extra
+        gather_refs = GatherRefs(
+            rows=gather_rows,
+            lhs=lhs_ref,
+            data_buf=data_buf,
+            scale_buf=scale_buf,
+            sems=sems,
+        )
+    if combine:
+        combine_acc, stage = extra
+        combine_refs = CombineRefs(
+            rows=combine_rows, weights=combine_weights, acc=combine_acc, stage=stage
+        )
+    kernel_main(
+        lhs_group_sizes_ref,
+        group_offset_ref,
+        lhs_ref,
+        rhs_ref,
+        out_ref,
+        partial_out_ref,
+        acc_ref,
+        metadata_ref,
+        zero_ref,
+        semaphore_ref,
+        cfgs=cfgs,
+        gather=gather_refs,
+        combine=combine_refs,
+    )
+
+
 @jax.jit(
     static_argnames=[
         "tile_info",
@@ -2258,6 +2559,8 @@ def get_metadata(cfgs: GmmConfigs):
         "lhs_packed_rows",
         "out_row_tiles",
         "out_row_tiles_staged",
+        "combine_num_rows",
+        "out_pack_u32",
     ]
 )
 def gmm_v2(
@@ -2287,6 +2590,11 @@ def gmm_v2(
     out_row_tiles: bool = False,
     out_prev: jax.Array | None = None,
     out_row_tiles_staged: bool = False,
+    lhs_gather_rows: jax.Array | None = None,
+    combine_rows: jax.Array | None = None,
+    combine_weights: jax.Array | None = None,
+    combine_num_rows: int | None = None,
+    out_pack_u32: bool = False,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -2339,6 +2647,14 @@ def gmm_v2(
             Always on for packed FP4 with 32-wide (MXFP4) blocks.
         zero_initialize: Whether to initialize unvisited output elements to zero.
         fuse_act: Activation function to fuse with GMM, None if no fusion.
+        lhs_gather_rows: Optional i32 [size_m]. GMM row r reads lhs row
+            lhs_gather_rows[r], fetched by DMA per row of each computed tile, so ``lhs``
+            (with ``lhs_scale``, required) keeps any row count and only computed rows move.
+        combine_rows: Optional i32 [size_m], with ``combine_weights`` (f32 [size_m]) and
+            ``combine_num_rows``. Returns [combine_num_rows, size_n]: output row t is the
+            f32 sum over computed GMM rows r with combine_rows[r] == t of
+            combine_weights[r] * (row r as the plain kernel writes it), cast once.
+            Rows with no computed GMM row are zero. Requires fuse_act None.
 
     Returns:
         Output of shape [size_m, size_n].
@@ -2362,6 +2678,31 @@ def gmm_v2(
     if vmem_limit_bytes is None:
         vmem_limit_bytes = default_vmem_limit_bytes()
 
+    gather = lhs_gather_rows is not None
+    combine = combine_rows is not None
+    tiling_vmem_bytes = vmem_limit_bytes
+    if gather or combine:
+        _check_fused_args(
+            lhs=lhs,
+            lhs_scale=lhs_scale,
+            rhs=rhs,
+            lhs_gather_rows=lhs_gather_rows,
+            combine_rows=combine_rows,
+            combine_weights=combine_weights,
+            combine_num_rows=combine_num_rows,
+            fuse_act=fuse_act,
+        )
+    if combine:
+        # No [size_m, size_n] output to zero.
+        zero_initialize = False
+        # Tiles leave room for the combine accumulator, output and stage.
+        tiling_vmem_bytes -= _combine_vmem_bytes(
+            size_m=lhs.shape[0],
+            size_n=rhs.shape[2],
+            combine_num_rows=combine_num_rows,
+            out_dtype=preferred_element_type or lhs.dtype,
+        )
+
     cfgs = make_gmm_configs(
         lhs,
         rhs,
@@ -2370,7 +2711,7 @@ def gmm_v2(
         group_sizes,
         group_offset,
         tile_info=tile_info,
-        vmem_limit_bytes=vmem_limit_bytes,
+        vmem_limit_bytes=tiling_vmem_bytes,
         out_dtype=preferred_element_type,
         acc_dtype=acc_dtype,
         maybe_quantize_lhs=maybe_quantize_lhs,
@@ -2386,6 +2727,8 @@ def gmm_v2(
         lhs_row_tiles=lhs_row_scales is not None,
         out_row_tiles=out_row_tiles,
         out_row_tiles_staged=out_row_tiles_staged,
+        num_gathered_rows=lhs_gather_rows.shape[0] if gather else None,
+        out_pack_u32=out_pack_u32,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles
@@ -2434,25 +2777,39 @@ def gmm_v2(
         # (which is smallest allowed column size for DMA) and reuse the buffer by
         # size_n//num_lanes times in a single tile, we can significantly increase
         # tile_zero_m without triggering OOM.
-        out_bytes = jnp.dtype(cfgs.out_dtype).itemsize
+        z_dtype = jnp.uint32 if cfgs.out_pack_u32 else cfgs.out_dtype
+        out_bytes = jnp.dtype(z_dtype).itemsize
         tile_zero_m = target_zero_ref_bytes // num_lanes // out_bytes
         tile_zero_m = min(tile_zero_m, dims.size_m)
 
         scratch_shapes += [
-            pltpu.VMEM((tile_zero_m, num_lanes), cfgs.out_dtype),
+            pltpu.VMEM((tile_zero_m, num_lanes), z_dtype),
             pltpu.SemaphoreType.DMA((1,)),
         ]
     else:
         scratch_shapes += [None, None]
+    scratch_shapes += _fused_scratch_shapes(
+        cfgs,
+        lhs_dtype=lhs.dtype if gather else None,
+        combine_num_rows=combine_num_rows if combine else None,
+    )
 
     aligned_n = align_to(dims.size_n, num_lanes)
-    out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
     if out_row_tiles:
         out_init = jax.ShapeDtypeStruct(
             (dims.size_m, dims.size_n // (2 * num_lanes), num_lanes), jnp.uint32
         )
     elif out_prev is not None:
         raise ValueError("out_prev needs out_row_tiles")
+    elif cfgs.out_pack_u32:
+        assert (
+            cfgs.out_dtype == jnp.bfloat16
+            and cfgs.tiles.tile_n == dims.size_n
+            and (dims.size_n // 2) % num_lanes == 0
+        )
+        out_init = jax.ShapeDtypeStruct((dims.size_m, dims.size_n // 2), jnp.uint32)
+    else:
+        out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
     rhs_weights = WeightsRef(
         weight=rhs,
         scale=rhs_scale,
@@ -2470,7 +2827,7 @@ def gmm_v2(
         lhs = PrequantLhsRef(data=lhs, scale=lhs)
         lhs_spec = PrequantLhsRef(data=lhs_spec, scale=lhs_spec)
     elif lhs_scale is not None:
-        assert lhs_scale.shape == (dims.size_m, PREQUANT_SCALE_LANES), lhs_scale.shape
+        assert lhs_scale.shape == (lhs.shape[0], PREQUANT_SCALE_LANES), lhs_scale.shape
         lhs = PrequantLhsRef(data=lhs, scale=lhs_scale.astype(jnp.float32))
         lhs_spec = PrequantLhsRef(data=lhs_spec, scale=lhs_spec)
 
@@ -2482,8 +2839,32 @@ def gmm_v2(
             bias=rhs_bias_spec,
         ),
     ]
-    operands = (group_sizes, group_offset, lhs, rhs_weights)
+    scalar_prefetch = [group_sizes, group_offset]
+    out_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    name = get_scope_name(cfgs)
+    metadata = get_metadata(cfgs)
     kernel = functools.partial(kernel_main, cfgs=cfgs)
+    if gather or combine:
+        kernel = functools.partial(
+            _fused_kernel_entry, cfgs=cfgs, gather=gather, combine=combine
+        )
+        if gather:
+            scalar_prefetch.append(lhs_gather_rows.astype(jnp.int32))
+            name += "-gather"
+            metadata["lhs_gather"] = True
+        if combine:
+            scalar_prefetch += [
+                combine_rows.astype(jnp.int32),
+                combine_weights.astype(jnp.float32),
+            ]
+            # Whole output resident in VMEM; written back once after the kernel.
+            out_init = jax.ShapeDtypeStruct(
+                (combine_num_rows, dims.size_n), cfgs.out_dtype
+            )
+            out_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
+            name += "-combine"
+            metadata["combine_num_rows"] = combine_num_rows
+    operands = (*scalar_prefetch, lhs, rhs_weights)
     aliases = {}
     if out_prev is not None:
         assert out_prev.shape == out_init.shape and out_prev.dtype == out_init.dtype
@@ -2498,9 +2879,9 @@ def gmm_v2(
         kernel,
         out_shape=out_init,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=len(scalar_prefetch),
             in_specs=in_specs,
-            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            out_specs=out_spec,
             scratch_shapes=scratch_shapes,
         ),
         input_output_aliases=aliases,
@@ -2508,11 +2889,13 @@ def gmm_v2(
             vmem_limit_bytes=vmem_limit_bytes,
             disable_bounds_checks=True,
         ),
-        name=get_scope_name(cfgs),
+        name=name,
         cost_estimate=get_cost_estimate(cfgs),
-        metadata=get_metadata(cfgs),
+        metadata=metadata,
     )(*operands)
-    return out if out_row_tiles else out[:, : dims.size_n]
+    if out_row_tiles:
+        return out
+    return out[:, : (dims.size_n // 2 if cfgs.out_pack_u32 else dims.size_n)]
 
 
 def prequant_supported(
@@ -2524,6 +2907,7 @@ def prequant_supported(
     tile_info: TileSizes | TileFn = calculate_tiling,
     fuse_act: str | None = None,
     out_dtype: jnp.dtype | None = jnp.bfloat16,
+    vmem_limit_bytes: int | None = None,
 ) -> bool:
     """Whether ``gmm_v2(lhs_scale=...)`` runs this GMM (trace-time, no device work).
 
@@ -2536,6 +2920,8 @@ def prequant_supported(
     size_k = rhs.shape[1]
     if size_k % PREQUANT_BLOCK:
         return False
+    if vmem_limit_bytes is None:
+        vmem_limit_bytes = default_vmem_limit_bytes()
     try:
         make_gmm_configs(
             jax.ShapeDtypeStruct((size_m, size_k // 4), jnp.uint32),
@@ -2545,7 +2931,7 @@ def prequant_supported(
             jax.ShapeDtypeStruct((num_lhs_groups,), jnp.int32),
             jax.ShapeDtypeStruct((1,), jnp.int32),
             tile_info=tile_info,
-            vmem_limit_bytes=default_vmem_limit_bytes(),
+            vmem_limit_bytes=vmem_limit_bytes,
             out_dtype=out_dtype,
             acc_dtype=None,
             maybe_quantize_lhs=True,
@@ -2558,8 +2944,11 @@ def prequant_supported(
     return True
 
 
-def _prequantize_kernel(x_ref, q_ref, s_ref, *, q_dtype):
+def _prequantize_kernel(x_ref, q_ref, s_ref, *, q_dtype, zero_non_finite=False):
     x = x_ref[...]
+    if zero_non_finite:
+        # NaN and +-inf fail the compare.
+        x = jnp.where(jnp.abs(x) <= jnp.finfo(x.dtype).max, x, 0)
     rows, size_k = x.shape
     dtype_max = float(jnp.finfo(q_dtype).max)
     lane = lax.broadcasted_iota(jnp.int32, (rows, PREQUANT_SCALE_LANES), 1)
@@ -2578,13 +2967,16 @@ def _prequantize_kernel(x_ref, q_ref, s_ref, *, q_dtype):
 _PREQUANT_ROW_TILE = 256
 
 
-@jax.jit
-def prequantize_lhs_fp8(x: jax.Array):
+@functools.partial(jax.jit, static_argnames=("tile_m", "zero_non_finite"))
+def prequantize_lhs_fp8(
+    x: jax.Array, tile_m: int = _PREQUANT_ROW_TILE, zero_non_finite: bool = False
+):
     """Quantize bf16 activations [M, K] once per row for ``gmm_v2(lhs_scale=...)``.
 
     Same per-row, per-512-column fp8 e4m3 quantization as the GMM's in-kernel one
     (``_quantize_lhs_block``), so quantizing before a row gather gives bit-identical GMM
     results while the gather moves half the bytes and the GMM skips the quantization.
+    ``zero_non_finite`` quantizes NaN and +-inf elements as zeros.
 
     Returns (u32 [M, K // 4] fp8 container, f32 [M, 128] scales in lanes 0..K/512-1).
     """
@@ -2592,9 +2984,12 @@ def prequantize_lhs_fp8(x: jax.Array):
     assert x.dtype == jnp.bfloat16, x.dtype
     assert size_k % PREQUANT_BLOCK == 0, size_k
     assert size_k // PREQUANT_BLOCK <= PREQUANT_SCALE_LANES, size_k
-    tile_m = min(_PREQUANT_ROW_TILE, m)
+    tile_m = min(tile_m, m)
+    kernel = functools.partial(_prequantize_kernel, q_dtype=jnp.float8_e4m3fn)
+    if zero_non_finite:
+        kernel = functools.partial(kernel, zero_non_finite=True)
     return pl.pallas_call(
-        functools.partial(_prequantize_kernel, q_dtype=jnp.float8_e4m3fn),
+        kernel,
         out_shape=(
             jax.ShapeDtypeStruct((m, size_k // 4), jnp.uint32),
             jax.ShapeDtypeStruct((m, PREQUANT_SCALE_LANES), jnp.float32),

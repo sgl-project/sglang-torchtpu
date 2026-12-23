@@ -435,6 +435,17 @@ def update_sparse_mla_kv_cache(
         query_start_loc,
         nope_spec.page_size,
     )
+    if write_rope and _rope_group_store(rope_spec):
+        kv_cache_rope = _scatter_rope_groups(
+            kv_cache_rope,
+            rope_spec,
+            k_pe,
+            page=page,
+            slot=slot,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+        )
+        write_rope = False
     return _scatter_caches(
         kv_cache_nope,
         kv_cache_rope,
@@ -445,6 +456,108 @@ def update_sparse_mla_kv_cache(
         nope_spec,
         rope_spec,
         write_rope=write_rope,
+    )
+
+
+def _rope_group_store(rope_spec: SparseMLAKVCacheSpec) -> bool:
+    """SGLANG_TPU_DSA_ROPE_GROUP_STORE, for the rope/TENSORCORE layout it covers."""
+    from sglang_tpu.envs import envs
+
+    return (
+        envs.SGLANG_TPU_DSA_ROPE_GROUP_STORE.get()
+        and rope_spec.layout is KVCacheLayout.TENSORCORE
+        and rope_spec.token_bytes == TILE_LANE_BYTES
+        and rope_spec.kv_packing == WORD_BYTES
+    )
+
+
+def _scatter_rope_groups(
+    cache: jax.Array,  # u8[num_pages, page_size // 4, 4, 128]
+    spec: SparseMLAKVCacheSpec,
+    values: jax.Array,  # [num_tokens, rope_dim]
+    *,
+    page: jax.Array,
+    slot: jax.Array,
+    seq_lens: jax.Array,
+    query_start_loc: jax.Array,
+) -> jax.Array:
+    """Rope/TENSORCORE write through scatter_slot_groups."""
+    from sglang_tpu.envs import envs
+
+    return scatter_slot_groups(
+        cache,
+        as_token_bytes(values, spec.token_bytes),
+        page=page,
+        slot=slot,
+        seq_lens=seq_lens,
+        query_start_loc=query_start_loc,
+        name=f"scatter_{spec.cache_type.value}_{spec.layout.value}_groups",
+        words=envs.SGLANG_TPU_DSA_STORE_WORD_ROWS.get(),
+    )
+
+
+def pack_group_words(rows: jax.Array, pack: int) -> jax.Array:
+    """u8[T, W] token rows -> i32[T, W]: word l of row t holds byte l of tokens
+    t .. t + pack - 1, token t + j in byte j (a TC-tiled cache row's word fold)."""
+    num_tokens = rows.shape[0]
+    padded = jnp.pad(rows, ((0, pack - 1), (0, 0))).astype(jnp.uint32)
+    words = padded[:num_tokens]
+    for j in range(1, pack):
+        words = words | (padded[j : j + num_tokens] << (8 * j))
+    return jax.lax.bitcast_convert_type(words, jnp.int32)
+
+
+def scatter_slot_groups(
+    cache: jax.Array,  # u8[num_pages, page_size // pack, pack, W]
+    src: jax.Array,  # u8[num_tokens, W]
+    *,
+    page: jax.Array,
+    slot: jax.Array,
+    seq_lens: jax.Array,
+    query_start_loc: jax.Array,
+    name: str,
+    words: bool = False,
+) -> jax.Array:
+    """Write each token's row at (page, slot) of a TC-tiled cache that folds ``pack``
+    consecutive slots into one word row: a group whose ``pack`` tokens are all new
+    is one SparseCore row write; the up to (pack - 1) * 2 tokens of a request's
+    partial first/last group go through XLA. ``words``: the SparseCore source is
+    pack_group_words' i32 rows (no u8 relayout copy; any ``W``), else u8 slot rows
+    (``W`` = 128)."""
+    from sglang_tpu.attention.pallas.mla_sparse import scatter_utils
+
+    pack = cache.shape[-2]
+    num_tokens = src.shape[0]
+    tok, seq_id, _, valid = _row_positions(num_tokens, seq_lens, query_start_loc)
+    start, end = query_start_loc[seq_id], query_start_loc[seq_id + 1]
+    lane = slot % pack
+    first = tok - lane  # the token in lane 0 of this token's group
+    full = valid & (first >= start) & (first + pack <= end)
+    leader = full & (lane == 0)
+    rows_per_page = cache.shape[1]
+    dst = jnp.where(leader, page * rows_per_page + slot // pack, SKIP_ROW)
+
+    # Partial groups: per request its first and last pack - 1 tokens, if not full.
+    num_seqs = query_start_loc.shape[0] - 1
+    offs = jnp.arange(pack - 1, dtype=jnp.int32)
+    starts, ends = query_start_loc[:-1, None], query_start_loc[1:, None]
+    cand = jnp.concatenate([starts + offs, ends - 1 - offs], axis=1).reshape(-1)
+    owner = jnp.repeat(jnp.arange(num_seqs, dtype=jnp.int32), 2 * (pack - 1))
+    in_req = (cand >= query_start_loc[owner]) & (cand < query_start_loc[owner + 1])
+    cand = jnp.clip(cand, 0, num_tokens - 1)
+    keep = in_req & valid[cand] & ~full[cand]
+    c_page = jnp.where(keep, page[cand], jnp.int32(OOB_PAGE))
+    c_slot = slot[cand]
+    cache = cache.at[c_page, c_slot // pack, c_slot % pack].set(src[cand])
+    if words:
+        return scatter_utils.scatter_word_rows(
+            cache, pack_group_words(src, pack), dst, name=name
+        )
+    # Row t of `groups` is tokens t .. t+3: a leader's group in lane order.
+    padded = jnp.pad(src, ((0, pack - 1), (0, 0)))
+    groups = jnp.stack([padded[j : j + num_tokens] for j in range(pack)], axis=1)
+    return scatter_utils.scatter_rows(
+        cache, groups.reshape(num_tokens, pack * src.shape[-1]), dst, name=name
     )
 
 

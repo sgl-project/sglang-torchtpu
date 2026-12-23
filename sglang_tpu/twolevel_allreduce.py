@@ -15,7 +15,9 @@ Measured on that slice: 13.0 us at H=7168, 15.3 us at H=10752.
 Opt-in via SGLANG_TPU_ENABLE_TWOLEVEL_ALLREDUCE. It applies to the TP group
 only, when TP spans the whole world (no DP / PP / extra ranks) so TP ranks are
 host-major, for bf16 [1, H] tensors with H a multiple of 128; everything else
-keeps the original all-reduce.
+keeps the original all-reduce. With SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS the
+same hook sends bf16 [M, H] TP all-reduces of more rows than this kernel takes,
+up to that bound, to the flat two-shot kernel (kernels/twoshot_all_reduce.py).
 """
 
 import functools
@@ -24,7 +26,10 @@ import logging
 import torch
 
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.kernels.twoshot_all_reduce import TWOSHOT_ALL_REDUCE_MAX_BYTES
+from sglang_tpu.kernels.twoshot_all_reduce import (
+    TWOSHOT_ALL_REDUCE_MAX_BYTES,
+    TWOSHOT_ALL_REDUCE_VMEM_MAX_BYTES,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +45,15 @@ _COLLECTIVE_ID = 1
 _OPS: dict = {}
 # Plain bool, not dict truthiness: Dynamo traces the eligibility checks.
 _READY = False
-# TP world size the two-shot op was built for; 0 = off. Plain int for Dynamo.
+# TP world size the single-host two-shot op was built for; 0 = off. Plain int for Dynamo.
 _TWOSHOT_WORLD = 0
+# Plain int read once: Dynamo traces it as a constant.
+_MAX_ROWS = tpu_envs.SGLANG_TPU_TWOLEVEL_ALLREDUCE_MAX_ROWS.get()
+# Rows above _MAX_ROWS up to this many take the flat two-shot all-reduce
+# (SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS; 0 = off). Read once like _MAX_ROWS.
+_TWOSHOT_MAX_ROWS = tpu_envs.SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS.get()
+# TP world of the registered ops (0 before register()).
+_WORLD = 0
 # Set (while Dynamo traces / Python runs the decode forward) when a tagged
 # attention o_proj skipped its all-reduce so that the following attention-residual
 # aggregation runs it fused (all_reduce_attn_res); consumed by that aggregation.
@@ -447,10 +459,12 @@ def _build(world: int, local: int, n: int, split_barrier: bool = False, norm=Fal
 # all-reduce, bf16 [1, 7168]:
 # - tpu7x 2x2x4, TP32 = 4 hosts x 8 ranks: 13.0 vs 21.0 us;
 # - one tpu7x host, TP8 = 1 host x 8 ranks (host-local phase only): 10.2 vs
-#   15.0 us.
+#   15.0 us;
+# - tpu7x 2x2x2, TP16 = 2 hosts x 8 ranks: correct end to end (a TP16 build
+#   at GSM8K-50 0.98); its own gain over XLA was not isolated.
 # A one-shot phase with more peers approaches the flat one-shot that measured
 # slower than XLA, so other shapes keep XLA's all-reduce until measured.
-VALIDATED_TOPOLOGIES = frozenset({(4, 8), (1, 8)})
+VALIDATED_TOPOLOGIES = frozenset({(4, 8), (2, 8), (1, 8)})
 
 
 def _check_ranks_agree(enabled: bool) -> None:
@@ -480,12 +494,24 @@ def _check_ranks_agree(enabled: bool) -> None:
         raise RuntimeError(
             f"SGLANG_TPU_TWOLEVEL_ALLREDUCE_SPLIT_BARRIER differs between ranks: {seen}"
         )
+    if not enabled:
+        return
+    # So must the row ranges each kernel takes, or ranks would enter different
+    # collectives for the same all-reduce.
+    dist.all_gather_object(
+        seen, (_MAX_ROWS, _TWOSHOT_MAX_ROWS), group=world_group.cpu_group
+    )
+    if len(set(seen)) > 1:
+        raise RuntimeError(
+            "SGLANG_TPU_TWOLEVEL_ALLREDUCE_MAX_ROWS / SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS "
+            f"differ between ranks: {seen}"
+        )
 
 
 def register(world: int, local: int) -> None:
     """Build the ops; must run before torch.compile traces the model. Called
     once, from prepare_model_parallel_groups."""
-    global _READY
+    global _READY, _WORLD
     # All ops share one barrier semaphore, so all use the same barrier (_comm).
     split = tpu_envs.SGLANG_TPU_TWOLEVEL_ALLREDUCE_SPLIT_BARRIER.get()
     _OPS.update({n: _build(world, local, n, split) for n in (1, 2)})
@@ -493,6 +519,13 @@ def register(world: int, local: int) -> None:
         _OPS["2n"] = _build(world, local, 2, split, norm=True)
     if tpu_envs.SGLANG_TPU_TWOLEVEL_ALLREDUCE_FUSE_ATTN_RES.get():
         _OPS["ar1r"] = _build_ar_res(world, local, split)
+    if _TWOSHOT_MAX_ROWS > _MAX_ROWS:
+        from sglang_tpu.twoshot_all_reduce import get_twoshot_all_reduce_op
+
+        # Its own barrier namespace (collective_id 7), so it never shares
+        # this kernel's barrier semaphore.
+        _OPS["twoshot"] = get_twoshot_all_reduce_op(world)
+    _WORLD = world
     _READY = True
 
 
@@ -578,6 +611,14 @@ def _register_twolevel_from_parallel_state() -> None:
         world // local,
         local,
     )
+    if "twoshot" in _OPS:
+        logger.info(
+            "Two-shot Pallas all-reduce on: bf16 [M, H] TP all-reduces with "
+            "%d < M <= %d rows and <= %d bytes per rank.",
+            _MAX_ROWS,
+            _TWOSHOT_MAX_ROWS,
+            TWOSHOT_ALL_REDUCE_VMEM_MAX_BYTES,
+        )
     compile_bs = server_args.tpu_compile_bs
     if compile_bs and 1 not in compile_bs:
         logger.warning(
@@ -588,24 +629,39 @@ def _register_twolevel_from_parallel_state() -> None:
 
 
 def eligible(t: torch.Tensor) -> bool:
-    # One decode token only: at 4 rows XLA's all-reduce measured faster.
+    # One decode token by default: at 4 rows XLA's all-reduce measured faster
+    # (TP32 Kimi-K3); SGLANG_TPU_TWOLEVEL_ALLREDUCE_MAX_ROWS raises the bound.
     return (
         t.dim() == 2
-        and t.shape[0] == 1
+        and 0 < t.shape[0] <= _MAX_ROWS
         and t.dtype == torch.bfloat16
         and t.shape[1] % 128 == 0
         and t.numel() <= MAX_ELEMS
     )
 
 
-def twoshot_eligible(t: torch.Tensor, world: int) -> bool:
-    """A bf16 [rows, cols] payload within the size cap whose columns split into
-    128-lane chunks per rank (the kernel's reduce-scatter unit)."""
+def twoshot_eligible(t: torch.Tensor, world: int | None = None) -> bool:
+    """Whether ``t`` takes the two-shot all-reduce.
+
+    With explicit ``world`` (single-host TP path): any bf16 [rows, cols] payload
+    within TWOSHOT_ALL_REDUCE_MAX_BYTES whose columns split into 128-lane chunks
+    per rank. Without ``world`` (two-level hook's SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS
+    path): _MAX_ROWS < M <= _TWOSHOT_MAX_ROWS and <= TWOSHOT_ALL_REDUCE_VMEM_MAX_BYTES.
+    """
+    if world is not None:
+        return (
+            t.dim() == 2
+            and t.dtype == torch.bfloat16
+            and t.shape[1] % (128 * world) == 0
+            and 0 < t.numel() * t.element_size() <= TWOSHOT_ALL_REDUCE_MAX_BYTES
+        )
     return (
-        t.dim() == 2
+        "twoshot" in _OPS
+        and t.dim() == 2
+        and _MAX_ROWS < t.shape[0] <= _TWOSHOT_MAX_ROWS
         and t.dtype == torch.bfloat16
-        and t.shape[1] % (128 * world) == 0
-        and 0 < t.numel() * t.element_size() <= TWOSHOT_ALL_REDUCE_MAX_BYTES
+        and t.shape[1] % (128 * _WORLD) == 0
+        and t.numel() * t.element_size() <= TWOSHOT_ALL_REDUCE_VMEM_MAX_BYTES
     )
 
 
@@ -617,6 +673,8 @@ def all_reduce_around(original, group, input_: torch.Tensor) -> torch.Tensor:
         return original(group, input_)
     if _READY and eligible(input_):
         return _OPS[1](input_)
+    if _READY and twoshot_eligible(input_):
+        return _OPS["twoshot"](input_)
     if _TWOSHOT_WORLD and twoshot_eligible(input_, _TWOSHOT_WORLD):
         from sglang_tpu.twoshot_all_reduce import get_twoshot_all_reduce_op
 
@@ -654,7 +712,8 @@ def merged_moe_all_reduce_around(original, latent, shared, norm=None):
             return original(latent, shared)
         return original(latent, shared, norm)
     if norm is not None:
-        if "2n" in _OPS and _fusable_norm(norm, latent):
+        # The fused norm reshapes its [H] weight to the packed rows: one row only.
+        if "2n" in _OPS and latent.shape[0] == 1 and _fusable_norm(norm, latent):
             return _OPS["2n"](
                 latent,
                 shared,

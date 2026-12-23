@@ -20,6 +20,7 @@ expert-parallel mesh axis: quantize, dispatch, kernel, combine.
 """
 
 import functools
+import logging
 import threading
 from typing import cast
 
@@ -28,6 +29,8 @@ import jax.numpy as jnp
 from jax import lax
 
 from sglang_tpu._logging import get_logger
+from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.moe.pallas.fused_moe_v2.host import q4_dest_ranges
 from sglang_tpu.moe.pallas.fused_moe_v2.host import (
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
@@ -60,11 +63,14 @@ from sglang_tpu.moe.pallas.fused_moe_v2.host import (
     weight_format_of_dtype,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.kernel import (
+    Q4_DISPATCH_FOLD,
     build_combine_kernel,
     build_fused_ep_moe_kernel,
     combine_prefetch_bytes,
     combine_step_tokens,
     combine_tables_fit,
+    decode_rows_int4_fp8,
+    encode_rows_int4,
     rowquant_fp8,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.preprocessing import PreprocessTopology
@@ -178,6 +184,8 @@ def _combine_arrivals(
     mirror_pos,
     topk_weights,
     out_dtype,
+    fuse_scales=False,
+    q4=False,
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
 
@@ -204,6 +212,10 @@ def _combine_arrivals(
     Both paths fold the arrival row's scale and the router weight into one
     coefficient over K * t_local values, so each of the K * t_local * hidden
     elements is multiplied once rather than twice.
+
+    ``fuse_scales`` (kernel path only) looks the scales up and forms the
+    coefficients inside the kernel, as the push dispatch's combine does: no
+    XLA gather of the scale mirror. Same f32 products.
     """
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
@@ -215,9 +227,21 @@ def _combine_arrivals(
     rows = jnp.minimum(pos, recv_rows - 1)
     shift = pow2_shift(scale_lanes, "the mirror's lane count")
     scl = jnp.minimum(mirror_pos, scale_rows * scale_lanes - 1)
+    step_tokens = combine_step_tokens(t_local)
+    if fuse_scales and step_tokens and combine_tables_fit(t_local, topk):
+        combine = build_combine_kernel(
+            fuse_scales=True,
+            q4=q4,
+            t_local=t_local,
+            topk=topk,
+            hidden=hidden,
+            lane_blocks=lane_blocks,
+            wire_dtype=arrivals.dtype,
+            out_dtype=out_dtype,
+        )
+        return combine(arrivals, arrival_scales, scl, topk_weights, rows)
     row_scales = _lookup_row_scales(arrival_scales, scl, shift)
     coef = row_scales * topk_weights.astype(jnp.float32)
-    step_tokens = combine_step_tokens(t_local)
     if step_tokens and combine_tables_fit(t_local, topk):
         combine = build_combine_kernel(
             t_local=t_local,
@@ -448,6 +472,10 @@ def fused_ep_moe_v2(
     push_options=None,
     shared_expert=None,
     shared_limit=None,
+    shared_rows=None,
+    combine_fuse_scales=False,
+    gather_device_order=False,
+    x_scale=None,
 ):
     """Run fused EP MoE with all-gather or push dispatch.
 
@@ -482,6 +510,17 @@ def fused_ep_moe_v2(
     dispatch="push" supports the fused stage only and takes explicit
     push_options from push_fused_moe.PUSH_OPTIONS. Optional replicated FP8
     shared_expert=(w13, s13, w2, s2) appends a separate shared output.
+
+    shared_rows [T, H] (all-gather dispatch, fused stage) is added to the
+    output; it is tied to the row all-gather, so the caller's shared expert that
+    made it runs while the rows are on the wire. Same bits as adding it after.
+    combine_fuse_scales (all-gather dispatch) forms the combine's coefficients
+    inside its kernel (_combine_arrivals); same bits.
+    gather_device_order (all-gather dispatch, fused stage) gathers the rows in
+    device-id order and indexes them through gather_positions; same bits.
+    x_scale [T, 1] f32 (all-gather dispatch, fused stage, FP8 activations) says
+    ``x`` is already per-row FP8 with these scales, so the layer ships it as is
+    instead of quantizing; the output is bf16.
     See README.md for placement, padding and caller-owned state contracts."""
     push_kw = _check_dispatch(
         dispatch,
@@ -493,6 +532,8 @@ def fused_ep_moe_v2(
         gather_positions=gather_positions,
     )
     if push_kw is not None:
+        if shared_rows is not None or x_scale is not None:
+            raise ValueError('shared_rows and x_scale need dispatch="all_gather"')
         from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import fused_ep_moe_push
 
         return fused_ep_moe_push(
@@ -616,6 +657,24 @@ def fused_ep_moe_v2(
         raise ValueError(f"stage must be fused, route or compute; got {stage!r}")
     if (routed is not None) != (stage == "compute"):
         raise ValueError('routed is passed exactly when stage == "compute"')
+    has_shared_rows = shared_rows is not None
+    if has_shared_rows and (stage != "fused" or shared_rows.shape != x.shape):
+        raise ValueError(
+            f"shared_rows must be [T, H] {tuple(x.shape)} on the fused stage; got "
+            f"{tuple(shared_rows.shape)} on {stage!r}"
+        )
+    has_x_scale = x_scale is not None
+    if has_x_scale and (
+        stage != "fused"
+        or not form.quantized_activations
+        or x.dtype != jnp.float8_e4m3fn
+        or x_scale.shape != (x.shape[0], 1)
+    ):
+        raise ValueError(
+            "x_scale needs FP8 activations, an FP8 x and [T, 1] scales on the fused "
+            f"stage; got x {x.dtype}, x_scale {tuple(x_scale.shape)} on {stage!r}"
+        )
+    out_dtype = jnp.bfloat16 if has_x_scale else x.dtype
     if gather_positions is not None:
         gather_positions = tuple(int(i) for i in gather_positions)
         if stage != "compute" or tuple(sorted(gather_positions)) != tuple(range(ep)):
@@ -623,6 +682,15 @@ def fused_ep_moe_v2(
                 "gather_positions must be a permutation of "
                 f"range({ep}) on the compute stage; got {gather_positions}"
             )
+    # Mesh indices in device-id order: XLA's TPU all-gather runs slower over a
+    # group whose order does not follow the device ids (a permuted rank map).
+    gather_order = None
+    if gather_device_order and stage == "fused" and preprocess_topology is None:
+        ids = [int(d.id) for d in mesh.devices.reshape(-1)]
+        order = tuple(sorted(range(ep), key=ids.__getitem__))
+        if order != tuple(range(ep)):
+            gather_order = order
+            gather_positions = tuple(order.index(r) for r in range(ep))
     g_local = e_total // ep
     # Global experts the router scores; without a layout, one slot each.
     e_router = gating.shape[1] if expert_slot is not None else e_total
@@ -706,7 +774,44 @@ def fused_ep_moe_v2(
                 "hash_topk_ids are expert ids and must be an integer dtype; "
                 f"got {jnp.dtype(hash_topk_ids.dtype).name}"
             )
+    one_commit = tpu_envs.SGLANG_TPU_FUSED_EP_MOE_ONE_COMMIT.get()
+    fence_quantized_input = tpu_envs.SGLANG_TPU_FUSED_EP_MOE_FENCE_QUANTIZED_INPUT.get()
+    q4_ranges = None
+    q4_hosts = tpu_envs.SGLANG_TPU_FUSED_EP_MOE_XHOST_FP4.get()
+    if q4_hosts:
+        # Device ids number the hosts' devices in contiguous blocks.
+        ids = [int(d.id) for d in mesh.devices.reshape(-1)]
+        if (
+            combine_fuse_scales
+            and stage == "fused"
+            and combine_step_tokens(t_local)
+            and sorted(ids) == list(range(ep))
+            and ep % q4_hosts == 0
+        ):
+            q4_ranges = q4_dest_ranges([i // (ep // q4_hosts) for i in ids])
+        if q4_ranges is None:
+            logging.getLogger(__name__).warning(
+                "fused EP MoE: 4-bit cross-host rows need two hosts contiguous in "
+                "mesh order, the fused stage and the fused-scale kernel combine; "
+                "off (device ids %s)",
+                ids,
+            )
+    dispatch_q4 = tpu_envs.SGLANG_TPU_FUSED_EP_MOE_DISPATCH_INT4.get()
+    if dispatch_q4 and not (
+        stage == "fused" and form.quantized_activations and hidden % 768 == 0
+    ):
+        logging.getLogger(__name__).warning(
+            "fused EP MoE: 4-bit dispatch rows need the fused stage, fp8 rows and "
+            "hidden % 768 == 0; off"
+        )
+        dispatch_q4 = 0
     kfn = build_fused_ep_moe_kernel(
+        lhs_q4=dispatch_q4 == 1,
+        q4_ranges=q4_ranges,
+        one_commit=one_commit,
+        push_rotate=tpu_envs.SGLANG_TPU_FUSED_EP_MOE_PUSH_ROTATE.get(),
+        early_push=tpu_envs.SGLANG_TPU_FUSED_EP_MOE_EARLY_PUSH.get(),
+        weight_ring=tpu_envs.SGLANG_TPU_FUSED_EP_MOE_WEIGHT_RING.get(),
         g_local=g_local,
         capacity=capacity,
         hidden=hidden,
@@ -721,6 +826,7 @@ def fused_ep_moe_v2(
         pad_scale_rows=pad_scale_rows,
         logical_intermediate_size=logical_intermediate_size,
     )
+    q4_ranges = kfn.q4_ranges
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
     wire_width = _exchange_layout(t_wire, topk, e_total, form.quantized_activations)[-1]
@@ -760,8 +866,9 @@ def fused_ep_moe_v2(
             operands,
         )
 
-    def quantize_local(x_l, rank_l, gate_l, hash_l):
-        """Split this shard's rows out of a replica group and quantize them.
+    def quantize_local(x_l, rank_l, gate_l, hash_l, x_scale_l=None):
+        """Split this shard's rows out of a replica group and quantize them
+        (``x_scale_l``: the rows arrive quantized with these scales).
 
         Returns the split gate and hash ids, the wire rows [t_local, lane
         blocks, 128] and their row scale (None where unquantized).
@@ -778,13 +885,24 @@ def fused_ep_moe_v2(
             # Slicing fused into rowquant changes BF16 rounding on TPU.
             # Keep this boundary only for quantized replicated inputs.
             x_l = lax.optimization_barrier(x_l)
-        rows_bf16 = x_l.astype(jnp.bfloat16)
-        if form.quantized_activations:
-            q_l, row_scale_l = rowquant_fp8(rows_bf16)
+        if dispatch_q4:
+            # Lossy int4 words; rows that arrive as FP8 are dequantized first.
+            rows = x_l.astype(jnp.float32)
+            if x_scale_l is not None:
+                rows = rows * token_layout.split(x_scale_l, me)
+            words, rs = encode_rows_int4(rows)
+            return gate_l, hash_l, words, jnp.abs(rs) * (1.0 / Q4_DISPATCH_FOLD)
+        if x_scale_l is not None:
+            if fence_quantized_input:
+                # One copy of the rows for every reader, not a re-quantize per layout.
+                x_l = lax.optimization_barrier(x_l)
+            q_l, row_scale_l = x_l, token_layout.split(x_scale_l, me)
+        elif form.quantized_activations:
+            q_l, row_scale_l = rowquant_fp8(x_l.astype(jnp.bfloat16))
         else:
             # The rows go on the wire as they arrived. There is no scale to
             # carry, so nothing downstream builds or ships one.
-            q_l, row_scale_l = rows_bf16, None
+            q_l, row_scale_l = x_l.astype(jnp.bfloat16), None
         q_l = q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
         return gate_l, hash_l, q_l, row_scale_l
 
@@ -939,6 +1057,8 @@ def fused_ep_moe_v2(
         expert_load_l=None,
     ):
         """Plan, kernel and combine over the gathered rows and payload."""
+        if dispatch_q4 == 2:
+            q_g = decode_rows_int4_fp8(q_g, axis=1)
         me = rank_l[0, 0]
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
             exchange, layout, t_local, topk, e_total
@@ -980,7 +1100,7 @@ def fused_ep_moe_v2(
         else:
             routing = build_routing_tables(pairs_g.reshape(T, topk), **plan_kw)
         block_tables = shard_transport_tables_in_blocks(
-            routing, me, e_total=e_total, ep=ep
+            routing, me, e_total=e_total, ep=ep, expert_major=one_commit
         )
         row_tables = shard_push_tables_in_rows(routing, me, e_total=e_total, ep=ep)
         # Both slab tables scatter onto this shard's own slab. The rows of
@@ -1070,7 +1190,9 @@ def fused_ep_moe_v2(
         visit, _ = expert_visit_list(expert_rows, g_local)
         # One pass builds every count the kernel needs, still spread over
         # the expert-parallel axis; the kernel's scalar core closes them.
-        counts = shard_count_vector(routing, expert_rows, me, e_total=e_total, ep=ep)
+        counts = shard_count_vector(
+            routing, expert_rows, me, e_total=e_total, ep=ep, q4_ranges=q4_ranges
+        )
 
         # The kernel takes four of the seven transport tables and one of the
         # three push tables. The two totals are rows of `counts`, and three
@@ -1126,6 +1248,8 @@ def fused_ep_moe_v2(
             mirror_pos,
             topk_weights,
             out_dtype,
+            fuse_scales=combine_fuse_scales,
+            q4=q4_ranges is not None,
         )
         # A row that routed nowhere read arrival rows nobody wrote; its weight is
         # zero, but zero times an unwritten NaN is not.
@@ -1152,6 +1276,11 @@ def fused_ep_moe_v2(
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """One shard's half of the layer: route, dispatch, kernel, combine."""
+        shared_l = x_scale_l = None
+        if has_x_scale:
+            *scales_gating_biases, x_scale_l = scales_gating_biases
+        if has_shared_rows:
+            *scales_gating_biases, shared_l = scales_gating_biases
         (
             w1s_l,
             w2s_l,
@@ -1162,7 +1291,9 @@ def fused_ep_moe_v2(
             expert_load_l,
             bias_it,
         ) = unpack_operands(scales_gating_biases)
-        gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
+        gate_l, hash_l, q_l, row_scale_l = quantize_local(
+            x_l, rank_l, gate_l, hash_l, x_scale_l
+        )
         if use_split_sc:
             from jax.experimental.compute_on import compute_on
 
@@ -1187,14 +1318,24 @@ def fused_ep_moe_v2(
                     compiler_options={"sparse_core_config": {"core_ids": [0]}},
                 )(packed).reshape(ep, layout[-1])
         else:
-            q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
+            q_g = lax.all_gather(
+                q_l,
+                ax,
+                axis=0,
+                tiled=True,
+                axis_index_groups=None if gather_order is None else [gather_order],
+            )
+            if shared_l is not None:
+                # The shared rows are due when the gathered rows are, so their
+                # producer is scheduled while the all-gather is in flight.
+                q_g, shared_l = lax.optimization_barrier((q_g, shared_l))
             topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
                 gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
             )
             exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(
                 ep, layout[-1]
             )
-        return compute_local(
+        out = compute_local(
             q_g,
             exchange,
             local_blocks,
@@ -1207,9 +1348,14 @@ def fused_ep_moe_v2(
             w1s_l,
             w2s_l,
             bias_it,
-            x_l.dtype,
+            out_dtype,
             expert_load_l,
         )
+        if shared_l is None:
+            return out
+        if expert_load_l is not None:
+            return out[0] + shared_l, out[1]
+        return out + shared_l
 
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """stage="route": the wire rows, router weights and payload."""
@@ -1310,6 +1456,12 @@ def fused_ep_moe_v2(
     if routed is not None:
         args += tuple(routed)
         in_specs += (P(ax),) * len(routed)
+    if has_shared_rows:
+        args += (shared_rows,)
+        in_specs += (P(ax),)
+    if has_x_scale:
+        args += (x_scale,)
+        in_specs += (P(ax),)
     NS = jax.sharding.NamedSharding
     args = tuple(jax.device_put(a, NS(mesh, sp)) for a, sp in zip(args, in_specs))
     # local_fn closes over config-static values only -- the per-call data
@@ -1351,6 +1503,10 @@ def fused_ep_moe_v2(
         stage,
         gather_positions,
         logical_intermediate_size,
+        has_shared_rows,
+        bool(combine_fuse_scales),
+        q4_ranges,
+        has_x_scale,
     )
     body, out_specs = {
         "fused": (local_fn, (P(ax), P()) if has_expert_load else P(ax)),

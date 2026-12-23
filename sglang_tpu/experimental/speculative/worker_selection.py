@@ -27,12 +27,28 @@ def select_spec_worker_cls(algorithm: str) -> type[BaseSpecWorker] | None:
     if not chain and not is_experimental_spec_worker(spec_algorithm):
         return _eagle_driver_cls(spec_algorithm)
     if not _runs_last_pp_stage():
+        from sglang_tpu.envs import envs as tpu_envs
         from sglang_tpu.experimental.speculative.pipeline_stage_worker import (
             TpuPipelineStageWorker,
+            pipeline_stage_worker_cls,
         )
 
+        if chain and tpu_envs.SGLANG_TPU_SPEC_REQUEST_FEATURES.get():
+            from sglang_tpu.experimental.speculative.request_features import (
+                TpuChainSpecWorkerWithRequestFeatures,
+            )
+
+            return pipeline_stage_worker_cls(TpuChainSpecWorkerWithRequestFeatures)
         return TpuPipelineStageWorker
     if chain:
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if tpu_envs.SGLANG_TPU_SPEC_REQUEST_FEATURES.get():
+            from sglang_tpu.experimental.speculative.request_features import (
+                TpuChainSpecWorkerWithRequestFeatures,
+            )
+
+            return TpuChainSpecWorkerWithRequestFeatures
         from sglang_tpu.experimental.speculative.chain_spec_worker import (
             TpuChainSpecWorker,
         )

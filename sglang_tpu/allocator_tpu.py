@@ -30,12 +30,30 @@ The fix only affects the TPU subclass; the parent
 
 from __future__ import annotations
 
+import contextlib
+
 import torch
 
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_free_fence import HeldPages, get_kv_free_fence
+
+# Inside host_alloc_indices(), TpuPagedTokenToKVPoolAllocator.alloc returns the CPU indices it builds.
+_alloc_returns_host = False
+
+
+@contextlib.contextmanager
+def host_alloc_indices():
+    """Scope in which bulk alloc() skips its H2D: for callers that read the indices back on the host,
+    where that read waits for the forward in flight."""
+    global _alloc_returns_host
+    prev, _alloc_returns_host = _alloc_returns_host, True
+    try:
+        yield
+    finally:
+        _alloc_returns_host = prev
+
 
 # Decode steps where no request starts a new page compute out_cache_loc as
 # last_loc + 1 directly (skips ~8 tiny host torch ops). Identical values.
@@ -248,11 +266,9 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             out_pages[:, None] * self.page_size
             + torch.arange(self.page_size, dtype=torch.int32)
         ).reshape(-1)
-        return (
-            out_indices
-            if return_host
-            else out_indices.to(self.device, non_blocking=True)
-        )
+        if return_host or _alloc_returns_host:
+            return out_indices
+        return out_indices.to(self.device, non_blocking=True)
 
     def alloc_extend(
         self,

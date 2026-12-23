@@ -33,6 +33,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import get_disagg, get_spec
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang_tpu._logging import get_logger
+from sglang_tpu.compilation.recompilation_checker import recompilation_point
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental import (
     experimental_spec_enabled,
     get_host_batch_padder,
@@ -375,9 +377,16 @@ def sample_host_padded_grammar(original, model_runner, logits_output, forward_ba
     if (
         sampling_info is None
         or not is_host_padded(sampling_info)
-        or not sampling_info.grammars
         or forward_batch.forward_mode != ForwardMode.EXTEND
     ):
+        return original(model_runner, logits_output, forward_batch)
+    if tpu_envs.SGLANG_TPU_SPEC_REQUEST_FEATURES.get() and _has_request_features(
+        sampling_info, forward_batch
+    ):
+        return _sample_request_features(
+            original, model_runner, logits_output, forward_batch
+        )
+    if not sampling_info.grammars:
         return original(model_runner, logits_output, forward_batch)
 
     # Grammar and the sampler consume live rows, while either the target head
@@ -400,6 +409,107 @@ def sample_host_padded_grammar(original, model_runner, logits_output, forward_ba
         forward_batch.sampling_info = sampling_info
 
 
+def _has_request_features(sampling_info, forward_batch) -> bool:
+    return (
+        any(sampling_info.grammars or ())
+        or sampling_info.logit_bias is not None
+        or sampling_info.acc_additive_penalties is not None
+        or sampling_info.acc_scaling_penalties is not None
+        or forward_batch.return_logprob
+    )
+
+
+def _sample_request_features(original, model_runner, logits_output, forward_batch):
+    """Prefill sampling of a featured batch at its physical logits rows.
+
+    The features' warmed programs adjust the extend output's [cap, V] buffer and
+    take logprobs of its first rows; the plain padded sampler, already warmed per
+    bucket, samples those rows. The live-row path would compile per live count.
+    """
+    from sglang_tpu.experimental.speculative.request_features import (
+        attach_token_logprobs,
+        logit_adjustments,
+        logprob_rows,
+        without_request_features,
+    )
+
+    sampling_info = forward_batch.sampling_info
+    padded_bs = sampling_info.host_pad_bs(len(sampling_info))
+    logits = logits_output.next_token_logits
+    if logits.shape[0] < padded_bs:
+        # An eager outer logits processor emits live rows, as TpuSampler pads.
+        logits = torch.nn.functional.pad(logits, (0, 0, 0, padded_bs - logits.shape[0]))
+        logits_output.next_token_logits = logits
+    rows = logits.shape[0]
+    base = _extend_buffer(logits)
+    has_grammar = any(sampling_info.grammars or ())
+    # Request rows upload at the batch bucket; the programs leave the buffer's
+    # other rows as they are.
+    adjustments = logit_adjustments(
+        reqs=None,
+        sampling_info=sampling_info,
+        rows=padded_bs,
+        verify_tokens=None,
+        has_grammar=has_grammar,
+    )
+    recompilation_point("featured prefill: uploads")
+    if adjustments is not None:
+        # Adjusted on the whole buffer: one program at the extend cap, and the
+        # sampler gets rows of a buffer it alone holds, as its warmup does.
+        base = adjustments.apply(base, width=1)
+        logits = base if rows == base.shape[0] else base[:rows]
+        logits_output.next_token_logits = logits
+    return_logprob = forward_batch.return_logprob
+    logprobs = None
+    if return_logprob:
+        # Before sampling: the sampler turns its logits into probabilities in place.
+        # On the whole buffer, never a view of it: one input layout per buffer,
+        # whichever bucket the batch fills.
+        logprobs = logprob_rows(
+            logits_output=logits_output,
+            logits=base,
+            temperatures=sampling_info.device_temperatures(base.shape[0]),
+            width=1,
+            top_logprobs_nums=forward_batch.top_logprobs_nums,
+            token_ids_logprobs=forward_batch.token_ids_logprobs,
+        )
+    recompilation_point("featured prefill: adjust + logprob matrix")
+    del logits, base
+    forward_batch.sampling_info = without_request_features(sampling_info)
+    forward_batch.return_logprob = False
+    try:
+        next_token_ids = original(model_runner, logits_output, forward_batch)
+    finally:
+        forward_batch.sampling_info = sampling_info
+        forward_batch.return_logprob = return_logprob
+    recompilation_point("featured prefill: sampler")
+    if has_grammar:
+        # Core syncs grammar samples across TP ranks: a rank that drew another
+        # first token would walk its grammar, and every later mask, apart.
+        model_runner.sampler._sync_token_ids_across_tp(next_token_ids, sampling_info)
+    if logprobs is not None:
+        assert next_token_ids.shape == (rows,), (next_token_ids.shape, rows)
+        attach_token_logprobs(
+            logits_output=logits_output, logprobs=logprobs, tokens=next_token_ids
+        )
+    recompilation_point("featured prefill: token sync + token logprobs")
+    return next_token_ids
+
+
+def _extend_buffer(logits: torch.Tensor) -> torch.Tensor:
+    """The extend output's whole [extend cap, V] buffer when logits are its first
+    rows, else logits (an eager outer processor's padded rows)."""
+    base = logits._base
+    if (
+        base is None
+        or base.dim() != 2
+        or base.shape[1] != logits.shape[1]
+        or logits.data_ptr() != base.data_ptr()
+        or not base.is_contiguous()
+        or logits.stride() != base.stride()
+    ):
+        return logits
+    return base
 def supports_kv_free_fence(original, spec_algorithm, *, copies_draft_tail):
     if is_experimental_spec(spec_algorithm):
         # commit writes draft KV after the accept tensors the result copies;

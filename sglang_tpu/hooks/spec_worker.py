@@ -15,8 +15,6 @@ Remove when: TPU runs only as the tpu_oot platform.
 from __future__ import annotations
 
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-
-
 def consult_in_tree_platform_worker(
     result: type | None, algorithm: SpeculativeAlgorithm
 ) -> type | None:

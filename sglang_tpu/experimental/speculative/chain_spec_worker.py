@@ -7,7 +7,8 @@ draft:  one compiled program per batch bucket: d_1 from the carried hidden g
 verify: shared TpuSpecWorker.verify over [r, d_1, ..., d_gamma].
 commit: one draft forward over the N + 1 verify rows, row j reading (target
         feature of row j, accepted token j), rewrites their draft KV; g := the
-        draft hidden of the last accepted row.
+        draft hidden of the last accepted row. Steps without drafts at buckets
+        >= SGLANG_TPU_CHAIN_SPEC_SKIP_COMMIT_MIN_BS skip it (g and draft KV go stale).
 extend: target forward on the prompt, then a draft forward on the prompt
         shifted by one token (the sampled token, or the next prompt token of a
         chunked request, closes each request); g := its last row.
@@ -47,7 +48,15 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+from sglang_tpu.compilation.recompilation_checker import recompilation_point
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental import register_pd_carry_seeder, runs_draft_prompt_pass
+from sglang_tpu.experimental.speculative.accept_hist import AcceptHistogram
+from sglang_tpu.experimental.speculative.adaptive_width import (
+    AdaptiveVerifyWidth,
+    adaptive_verify_width,
+    skips_draft_commit,
+)
 from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
 from sglang_tpu.experimental.speculative.chain_draft_input import (
     chain_draft_forward_input,
@@ -80,7 +89,10 @@ from sglang_tpu.experimental.speculative.spec_types import (
     TpuSpecVerifyInput,
     VerifyRows,
 )
-from sglang_tpu.experimental.speculative.spec_utils import pad_rows, padded_h2d
+from sglang_tpu.experimental.speculative.spec_utils import (
+    pad_rows,
+    padded_h2d,
+)
 
 _DRAFT_WORKER_CLS: dict[SpeculativeAlgorithm, type[TpuChainDraftWorker]] = {
     # MTP: core resolves NEXTN to EAGLE.
@@ -145,8 +157,16 @@ class TpuChainSpecWorker(TpuSpecWorker):
         if self._disagg_mode == "decode":
             register_pd_carry_seeder(self._seed_carry)
         self._pd_seed_placeholder: torch.Tensor | None = None
+        # Built with the batch buckets in init_cuda_graphs; None drafts every step.
+        self._adaptive_width: AdaptiveVerifyWidth | None = None
+        interval = tpu_envs.SGLANG_TPU_SPEC_ACCEPT_HIST_INTERVAL.get()
+        self._accept_hist = AcceptHistogram(interval) if interval > 0 else None
+        self._last_width = self.num_verify_rows
 
     def init_cuda_graphs(self) -> None:
+        self._adaptive_width = adaptive_verify_width(
+            buckets=self._b_bucketer().buckets, num_drafts=self.num_drafts
+        )
         super().init_cuda_graphs()
         # A PD prefill server never decodes.
         if self._disagg_mode != "prefill":
@@ -167,6 +187,33 @@ class TpuChainSpecWorker(TpuSpecWorker):
         # The base snapshot ran before these chain-draft warmups.
         self._snapshot_warm_baseline()
 
+    def verify_widths(self) -> tuple[int, ...]:
+        if self._adaptive_width is None:
+            return (self.num_verify_rows,)
+        return self._adaptive_width.widths
+
+    def verify_cases(self, buckets: Sequence[int]) -> list[tuple[int, int]]:
+        if self._adaptive_width is None:
+            return super().verify_cases(buckets)
+        widths = self._adaptive_width.widths_by_bucket
+        return [(width, pbs) for pbs in buckets for width in widths[pbs]]
+
+    def step_verify_width(self, padded_bs: int) -> int:
+        if self._adaptive_width is None:
+            return self.num_verify_rows
+        self._last_width = self._adaptive_width.width(padded_bs)
+        return self._last_width
+
+    def on_verify_complete_cpu(
+        self, num_correct_drafts_per_req: list[int], batch_size: int = 0
+    ) -> None:
+        if self._accept_hist is not None and num_correct_drafts_per_req:
+            self._accept_hist.add(num_correct_drafts_per_req, self._last_width)
+        if self._adaptive_width is not None:
+            self._adaptive_width.on_verify_complete(
+                num_correct_drafts_per_req, batch_size
+            )
+
     def draft(
         self,
         batch: ScheduleBatch,
@@ -175,6 +222,14 @@ class TpuChainSpecWorker(TpuSpecWorker):
         verify_input: TpuSpecVerifyInput,
     ) -> DraftResult:
         del batch
+        if rows.positions.shape[1] == 1:
+            # No drafts: verify only the bonus row; commit still feeds it to the draft.
+            return DraftResult(
+                draft_tokens=None,
+                draft_logits=None,
+                num_verify_drafts=None,
+                verify_tokens=bucket.state.bonus_tokens,
+            )
         # Host KV bound past the last draft row; RPA reads the exact length per step.
         seq_lens_cpu, _ = verify_input.padded_kv_lens_after_rows(self.num_drafts)
         sampled = self._sampled_drafts
@@ -269,7 +324,18 @@ class TpuChainSpecWorker(TpuSpecWorker):
         target_hidden = logits_output.hidden_states
         assert target_hidden is not None
         padded_bs = state.seq_lens.shape[0]
-        width = self.num_verify_rows
+        # Verify rows per request: the step's width, 1 without drafts.
+        width = target_hidden.shape[0] // padded_bs
+        next_state = SpecState(
+            bonus_tokens=accept.bonus_tokens,
+            seq_lens=accept.next_seq_lens,
+            req_pool_indices=state.req_pool_indices,
+        )
+        if skips_draft_commit(padded_bs, width):
+            # No draft forward: the verify forward wrote the step's last KV, and
+            # the accept is computed from its logits (accept_lens is not carried
+            # into the next step's state).
+            return CommitResult(state=next_state, kv_fence_tail=accept.accept_lens)
         drafter = self._chain_draft_worker
         shares_dsa_topk = drafter.dsa_seed_topk_width is not None
         # Rows past the bonus carry token 0; their draft KV is past the new seq_lens.
@@ -306,11 +372,6 @@ class TpuChainSpecWorker(TpuSpecWorker):
             seed_table=drafter.dsa_seed_topk_table,
             rows_topk=rows_topk,
         )
-        next_state = SpecState(
-            bonus_tokens=accept.bonus_tokens,
-            seq_lens=accept.next_seq_lens,
-            req_pool_indices=state.req_pool_indices,
-        )
         # The draft rows' forward writes the step's last KV; last_hidden is its output.
         return CommitResult(state=next_state, kv_fence_tail=last_hidden)
 
@@ -322,7 +383,9 @@ class TpuChainSpecWorker(TpuSpecWorker):
             capture_hidden_mode=CaptureHiddenMode.FULL,
             pp_proxy_tensors=pp_proxy_tensors,
         )
+        recompilation_point("chain extend: target forward + sample")
         result.next_token_ids = self.sync_target_tokens(result.next_token_ids)
+        recompilation_point("chain extend: sync_target_tokens")
         if not batch.reqs:
             # A DP-attention rank without prompts (DP padding relabels its batch)
             # still issues the draft prefill's collectives.
@@ -389,6 +452,7 @@ class TpuChainSpecWorker(TpuSpecWorker):
         draft_ids = self._draft_prompt_ids(
             batch, padded_tokens=padded_tokens, bucket_tokens=bucket_tokens
         )
+        recompilation_point("chain extend: draft prompt ids")
         drafter = self._chain_draft_worker
         with drafter.draft_context(), torch.no_grad():
             forward_batch = self._draft_prompt_batch(
@@ -406,6 +470,7 @@ class TpuChainSpecWorker(TpuSpecWorker):
                 forward_batch.input_embeds = self._draft_prompt_embeds(
                     batch, mm_input_embeds=mm_input_embeds, draft_ids=draft_ids
                 )
+            recompilation_point("chain extend: draft prompt batch")
             draft_out = self._draft_runner.forward(forward_batch).logits_output
         _, tail_hidden = _draft_logits_and_hidden(draft_out)
         # LAST capture keeps one row per request at the extend cap; padded rows hit pool row 0.
@@ -678,7 +743,7 @@ class TpuChainSpecWorker(TpuSpecWorker):
         return DFlashVerifyInput(
             draft_token=verify_tokens,
             positions=rows.flat_positions,
-            draft_token_num=self.num_verify_rows,
+            draft_token_num=rows.positions.shape[1],
             custom_mask=None,
             capture_hidden_mode=CaptureHiddenMode.FULL,
             live_seq_lens_cpu=batch.seq_lens_cpu,
@@ -706,8 +771,12 @@ class TpuChainSpecWorker(TpuSpecWorker):
         """Eager draft/commit ops around the compiled draft programs, per batch bucket."""
         drafter = self._chain_draft_worker
         with torch.no_grad():
-            for width, pbs in self._bucket_widths(self._b_bucketer().buckets):
-                self._warmup_draft_chain(pbs, width)
+            for width, pbs in self.verify_cases(self._b_bucketer().buckets):
+                if width > 1:
+                    self._warmup_draft_chain(pbs, width)
+                if skips_draft_commit(pbs, width):
+                    # commit returns before these ops.
+                    continue
                 rows = _dummy_verify_rows(pbs, width, self.device)
                 accept_tokens = torch.zeros(
                     (pbs, width), dtype=torch.int64, device=self.device
@@ -818,7 +887,7 @@ class TpuChainSpecWorker(TpuSpecWorker):
             return torch.zeros(shape, dtype=torch.int64).to(self.device)
 
         with torch.no_grad():
-            for width, padded_bs in self._bucket_widths(self._b_bucketer().buckets):
+            for width, padded_bs in self.verify_cases(self._b_bucketer().buckets):
                 # make_verify_input hands over select_verify_rows' flat positions.
                 rows = select_verify_rows(
                     upload(padded_bs, 2 * self.verify_window_rows + 1),
@@ -993,3 +1062,11 @@ def _dummy_verify_rows(pbs: int, width: int, device: torch.device) -> VerifyRows
         flat_cache_locs=zeros(pbs * width),
         first_cache_locs=zeros(pbs),
     )
+
+
+class TpuChainSpecWorkerWithRequestFeatures(TpuChainSpecWorker):
+    """TpuChainSpecWorker serving request features (SGLANG_TPU_SPEC_REQUEST_FEATURES)."""
+
+    request_features_enabled = True
+    supports_logprobs = supports_grammar = supports_logit_bias = True
+    supports_additive_penalties = supports_scaling_penalties = True

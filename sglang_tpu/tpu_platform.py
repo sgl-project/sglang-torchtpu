@@ -668,8 +668,11 @@ def validate_kv_offload_pools(
     take ``io_backend``'s reloads."""
     backends = tuple(dict.fromkeys((attention_backend, *attention_backends)))
     if use_mla:
+        from sglang_tpu.envs import envs as tpu_envs
+
+        # A plain sparse-MLA model (no recurrent state) only by opt-in.
         if (
-            hybrid_linear
+            (hybrid_linear or tpu_envs.SGLANG_TPU_SPLIT_MLA_KV_OFFLOAD.get())
             and is_tpu_dma_hicache_backend(io_backend)
             and backends == (_KV_OFFLOAD_MLA_BACKEND,)
         ):
@@ -1018,7 +1021,94 @@ def _validate_dsa(server_args, hf_config) -> None:
             "DSA on TPU does not support index_init_tokens or index_local_tokens "
             f"yet; the checkpoint sets them to {init_tokens} and {local_tokens}."
         )
+    _validate_mla_kv_shards(cfg, hf_config)
+    _validate_index_key_shards(cfg, hf_config)
     _validate_kpool_raw_ring(cfg)
+
+
+def _validate_index_key_shards(cfg, hf_config) -> None:
+    """SGLANG_TPU_DSA_INDEX_KEY_SHARDS: index keys sharded like the latent over the
+    whole attention-TP group; a rank's merged top-k rows hold only its own pages."""
+    from sglang.srt.configs.model_config import get_dsa_index_kpool
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSA_INDEX_KEY_SHARDS.get():
+        return
+    shards = tpu_envs.SGLANG_TPU_DSA_MLA_KV_SHARDS.get()
+    if (
+        shards <= 1
+        or cfg.tp_size % shards != 0
+        or (shards & (shards - 1)) != 0
+        or get_dsa_index_kpool(hf_config) > 1
+    ):
+        raise ValueError(
+            "SGLANG_TPU_DSA_INDEX_KEY_SHARDS needs SGLANG_TPU_DSA_MLA_KV_SHARDS "
+            f"to be a power of two > 1 dividing TP size (got {shards} and tp {cfg.tp_size}) "
+            "and a plain DSA indexer (no index kpool)."
+        )
+    if getattr(hf_config, "index_share_for_mtp_iteration", False):
+        raise ValueError(
+            "SGLANG_TPU_DSA_INDEX_KEY_SHARDS: decode top-k rows are rank-local, so "
+            "the MTP draft cannot share them; keep a per-step indexer with "
+            "--json-model-override-args index_share_for_mtp_iteration=false."
+        )
+
+
+def _qk_rope_head_dim(hf_config):
+    """qk_rope_head_dim on the config or, for a multimodal one, its text_config;
+    None when neither sets it."""
+    rope_dim = getattr(hf_config, "qk_rope_head_dim", None)
+    if rope_dim is None:
+        text_config = getattr(hf_config, "text_config", None) or hf_config
+        rope_dim = getattr(text_config, "qk_rope_head_dim", None)
+    return rope_dim
+
+
+def _validate_mla_kv_shards(cfg, hf_config) -> None:
+    """A sparse-MLA latent cache sharded by page (SGLANG_TPU_DSA_MLA_KV_SHARDS):
+    a model with RoPE dims, groups of consecutive attention-TP ranks, attention
+    TP only, and nothing that addresses the latent cache by page id or decodes
+    outside the backend. Index-key shards need these latent shards too."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    shards = tpu_envs.SGLANG_TPU_DSA_MLA_KV_SHARDS.get()
+    if shards <= 1:
+        return
+    if _qk_rope_head_dim(hf_config) == 0:
+        raise ValueError(
+            f"SGLANG_TPU_DSA_MLA_KV_SHARDS={shards} (and the index-key shards on top "
+            "of it) needs a model with RoPE dims: without them the pool keeps a "
+            "one-row RoPE placeholder that is not sharded, while the shard ops read "
+            "the RoPE cache by page."
+        )
+    tp, attn_cp = cfg.tp_size, cfg.attn_cp_size
+    if shards & (shards - 1):
+        raise ValueError(
+            f"SGLANG_TPU_DSA_MLA_KV_SHARDS={shards} must be a power of two: the "
+            "kernels split page ids with a mask and a shift."
+        )
+    if tp % shards or attn_cp > 1 or cfg.attn_dp_size > 1 or cfg.pp_size > 1:
+        raise ValueError(
+            f"SGLANG_TPU_DSA_MLA_KV_SHARDS={shards} needs attention TP alone with a "
+            f"multiple of {shards} ranks (got tp {tp}, attention CP {attn_cp}, "
+            f"attention DP {cfg.attn_dp_size}, PP {cfg.pp_size})."
+        )
+    refused = {
+        "--enable-hierarchical-cache": cfg.enable_hierarchical_cache,
+        "--disaggregation-mode": cfg.disaggregation_mode != "null",
+        "--enable-prefill-cp": cfg.enable_prefill_cp,
+        "SGLANG_TPU_GLM_FLASH_MEGAKERNEL": tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.get(),
+        # The torch later-cycle path reads the cache by allocator page id.
+        "SGLANG_TPU_GLM_LOOP_PALLAS_DUAL_BANK=0": (
+            not tpu_envs.SGLANG_TPU_GLM_LOOP_PALLAS_DUAL_BANK.get()
+        ),
+    }
+    on = [name for name, active in refused.items() if active]
+    if on:
+        raise ValueError(
+            f"SGLANG_TPU_DSA_MLA_KV_SHARDS={shards} does not support {', '.join(on)}: "
+            "the sharded latent cache is not addressed by page id."
+        )
 
 
 def _validate_kpool_raw_ring(cfg) -> None:
@@ -2542,6 +2632,17 @@ class TpuSRTPlatform(SRTPlatform):
                 from sglang_tpu.fp8_linear import register_fp8_linear_small_m_op
 
                 register_fp8_linear_small_m_op()
+            if tpu_envs.SGLANG_TPU_FP8_LINEAR_PALLAS_QUANT_MIN_TOKENS.get() > 0:
+                from sglang_tpu.fp8_linear import register_fp8_quantize_rows_op
+
+                register_fp8_quantize_rows_op()
+            if (
+                tpu_envs.SGLANG_TPU_MLA_FUSED_VC_O_PROJ_MIN_TOKENS.get() > 0
+                or tpu_envs.SGLANG_TPU_FP8_LINEAR_PALLAS_GEMM_MIN_TOKENS.get() > 0
+            ):
+                from sglang_tpu.fp8_linear import register_mla_vc_o_proj_ops
+
+                register_mla_vc_o_proj_ops()
             if shared is not None:
                 shared_slice.join(shared, job)
             # Set before registering: importing the model registry imports model_runner,

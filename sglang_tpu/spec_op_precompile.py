@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import torch
 
@@ -34,20 +34,25 @@ def precompile_spec_v2_ops(
     draft_vocab_size: int,
     hidden_size: int,
     hidden_dtype: torch.dtype,
+    verify_widths_at: Callable[[int], Sequence[int]] | None = None,
 ) -> None:
-    """Warm up Spec V2 helper graphs for every physical batch bucket."""
+    """Warm up Spec V2 helper graphs for every physical batch bucket, at
+    num_verify_tokens and at each other drafting width from the draft-step
+    schedule or verify_widths_at(bucket)."""
     schedule = draft_step_schedule()
-    # (bucket, verify width); a draft-step schedule's widths per bucket when set.
-    widths = [
-        (physical_bs, width)
-        for physical_bs in physical_batch_buckets
-        for width in (
-            (num_verify_tokens,)
-            if schedule is None
-            else schedule.widths_for_bucket(physical_bs, physical_batch_buckets)
-        )
-    ]
-    shapes = tuple((physical_bs, physical_bs * width) for physical_bs, width in widths)
+    widths: list[tuple[int, int]] = []
+    for physical_bs in physical_batch_buckets:
+        if schedule is not None:
+            bucket_widths = set(
+                schedule.widths_for_bucket(physical_bs, physical_batch_buckets)
+            )
+        else:
+            bucket_widths = {num_verify_tokens}
+        if verify_widths_at is not None:
+            bucket_widths.update(w for w in verify_widths_at(physical_bs) if w > 1)
+        for width in sorted(bucket_widths, reverse=True):
+            widths.append((physical_bs, width))
+    shapes = tuple(widths)
     if not shapes:
         return
 
@@ -81,7 +86,7 @@ def precompile_spec_v2_ops(
             torch.accelerator.synchronize()
             snapshot_recompilation_baseline()
         logger.info(
-            "[spec op precompile] precompiled %d ops for shapes %s in %.1fs",
+            "[spec op precompile] precompiled %d ops for (bs, width) %s in %.1fs",
             len(registered_ops),
             shapes,
             time.perf_counter() - start,
@@ -91,3 +96,15 @@ def precompile_spec_v2_ops(
         finish()
     else:
         queue.completions.append(finish)
+
+
+def _verify_widths(
+    physical_bs: int,
+    num_verify_tokens: int,
+    verify_widths_at: Callable[[int], Sequence[int]] | None,
+) -> tuple[int, ...]:
+    """num_verify_tokens plus the bucket's other widths that carry drafts (> 1)."""
+    widths = {num_verify_tokens}
+    if verify_widths_at is not None:
+        widths.update(w for w in verify_widths_at(physical_bs) if w > 1)
+    return tuple(sorted(widths, reverse=True))

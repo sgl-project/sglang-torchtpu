@@ -20,11 +20,18 @@ from transformers import PretrainedConfig
 from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.dspark import gather_and_crop_vocab, project_through_lm_head
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.pp_draft_embedding import resolve_draft_embed_and_head
 from sglang_tpu.attention_pallas_mla_sparse import topk_row_width
+from sglang_tpu.dp_greedy_argmax import (
+    dp_greedy_argmax,
+    dp_greedy_head_shard,
+    dp_greedy_unsupported_reason,
+)
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.speculative.chain_draft_worker import (
     TpuChainDraftWorker,
 )
@@ -33,6 +40,8 @@ from sglang_tpu.experimental.speculative.chain_draft_worker import (
 # normed hidden, the logits input of its lm_head.
 MTP_DRAFT_MODELS = (Qwen3_5ForCausalLMMTP, DeepseekV3ForCausalLMNextN)
 _MtpDraftModel = Qwen3_5ForCausalLMMTP | DeepseekV3ForCausalLMNextN
+# Draft-model buffer holding this DP rank's vocab rows of the shared head.
+_DP_GREEDY_SHARD = "dp_greedy_head_shard"
 
 
 class TpuMtpDraftWorker(TpuChainDraftWorker):
@@ -61,6 +70,45 @@ class TpuMtpDraftWorker(TpuChainDraftWorker):
         # The fused draft is shared by all TP ranks, so shard bounds come from a rank buffer.
         draft_model.model.embed_tokens.lift_rank_to_input()
         self._draft_model = draft_model
+        self._greedy_org_vocab = 0
+        if tpu_envs.SGLANG_TPU_DP_GREEDY_LM_HEAD.get():
+            self._attach_dp_greedy_head(draft_model)
+
+    def _attach_dp_greedy_head(self, draft_model: _MtpDraftModel) -> None:
+        if not isinstance(draft_model, DeepseekV3ForCausalLMNextN):
+            raise ValueError(
+                "SGLANG_TPU_DP_GREEDY_LM_HEAD: no hidden-only forward for "
+                f"{type(draft_model).__name__}"
+            )
+        reason = dp_greedy_unsupported_reason(draft_model.lm_head)
+        if reason is not None:
+            raise ValueError(f"SGLANG_TPU_DP_GREEDY_LM_HEAD: {reason}")
+        # A buffer, so the fused draft lifts each rank's shard as an input.
+        draft_model.register_buffer(
+            _DP_GREEDY_SHARD,
+            dp_greedy_head_shard(draft_model.lm_head),
+            persistent=False,
+        )
+        self._greedy_org_vocab = int(draft_model.lm_head.org_vocab_size)
+        self.greedy_from_hidden = True
+
+    def greedy_tokens(self, hidden: torch.Tensor) -> torch.Tensor:
+        return dp_greedy_argmax(
+            hidden,
+            shard=getattr(self._draft_model, _DP_GREEDY_SHARD),
+            org_vocab_size=self._greedy_org_vocab,
+        )
+
+    def draft_hidden(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        # The draft forward minus its logits processor, whose FULL capture stores this hidden.
+        model = self._draft_model
+        assert isinstance(model, DeepseekV3ForCausalLMNextN)
+        return model.model(input_ids, positions, forward_batch)
 
     def first_draft_logits(self, carry: torch.Tensor) -> torch.Tensor:
         # The carry is the logits input the draft's final norm already produced.

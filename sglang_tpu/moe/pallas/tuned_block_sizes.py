@@ -521,6 +521,10 @@ GMM_V2_TUNED_BLOCK_SIZES = {
     # 8192 / 16384 rows: calculate_tiling's tile_m 128 measured as fast or faster.
     (32768, 4096, 512, 288, 288, "bfloat16", "float8_e4m3fn", 4096): (256, 4096, 512),
     (32768, 256, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 256): (256, 256, 4096),
+    # 8192 tokens x top-8 over 256 experts of 128 per rank (tpu7x, bit-exact vs calculate_tiling):
+    # gmm1 0.787 -> 0.683 ms, gmm2 0.777 -> 0.727 ms.
+    (65536, 6144, 256, 256, 256, "bfloat16", "float8_e4m3fn", 6144): (256, 6144, 256),
+    (65536, 128, 6144, 256, 256, "bfloat16", "float8_e4m3fn", 128): (256, 128, 6144),
 }
 
 

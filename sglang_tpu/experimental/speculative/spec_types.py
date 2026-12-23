@@ -128,20 +128,22 @@ class DraftResult(NamedTuple):
     as LogitsProcessorOutput rows [pbs * (N + 1), ...].
 
     Attributes:
-      draft_tokens: [pbs, N].
+      draft_tokens: [pbs, N]; None for a step without drafts, which verifies
+        only the bonus row (verify_tokens is then bonus_tokens).
       draft_logits: [pbs, N, V] logits q was sampled from (before temperature);
         None only when the batch is all greedy.
       num_verify_drafts: [pbs] int32 in [0, N]; only the first k drafts are
-        verified (DSpark budget). Equals N when no pruning applies.
+        verified (DSpark budget). Equals N when no pruning applies; None
+        without drafts.
       verify_tokens: Optional flat [pbs * (N + 1)] [r, d_1, ..., d_N] rows when
         the draft already built them; verify concatenates them otherwise.
       draft_candidates: Optional (ids, logits), [pbs, N, K] each, when q is
         supported on K candidates per draft; draft_logits is None then.
     """
 
-    draft_tokens: torch.Tensor
+    draft_tokens: torch.Tensor | None
     draft_logits: torch.Tensor | None
-    num_verify_drafts: torch.Tensor
+    num_verify_drafts: torch.Tensor | None
     verify_tokens: torch.Tensor | None = None
     draft_candidates: tuple[torch.Tensor, torch.Tensor] | None = None
 

@@ -45,6 +45,11 @@ from sglang_tpu.experimental import runs_draft_prompt_pass
 from sglang_tpu.experimental.compilation.spec_compile_policy import (
     TpuSpecDecodeCompilePolicyMixin,
 )
+from sglang_tpu.experimental.speculative.adaptive_steps import draft_step_schedule
+from sglang_tpu.experimental.speculative.adaptive_width import (
+    adaptive_verify_width,
+    skips_draft_commit,
+)
 from sglang_tpu.experimental.speculative.chain_draft_input import (
     chain_draft_forward_input,
     dsa_seed_topk_buffer,
@@ -82,6 +87,39 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
         self._eager_backbone_forward: Callable[..., Any] | None = None
         self._eager_model_forward: Callable[..., Any] | None = None
         self._eager_logits_forward: Callable[..., Any] | None = None
+        self._widths_by_bucket: dict[int, tuple[int, ...]] | None = None
+
+    def verify_widths_at(self, bs: int) -> tuple[int, ...]:
+        """N + 1, or each width the bucket reaches under --speculative-adaptive
+        or SGLANG_TPU_SPEC_STEPS_BY_RUNNING."""
+        if self._widths_by_bucket is None:
+            assert self.b_bucketer is not None
+            buckets = list(self.b_bucketer.buckets)
+            router = adaptive_verify_width(
+                buckets=buckets, num_drafts=self.draft_token_num - 1
+            )
+            if router is not None:
+                self._widths_by_bucket = router.widths_by_bucket
+            else:
+                schedule = draft_step_schedule()
+                self._widths_by_bucket = {
+                    pbs: (
+                        (self.draft_token_num,)
+                        if schedule is None
+                        else tuple(schedule.widths_for_bucket(pbs, buckets))
+                    )
+                    for pbs in buckets
+                }
+        return self._widths_by_bucket[bs]
+
+    def verify_bucket_widths(self) -> list[tuple[int, int]]:
+        """(verify width, bs) pairs the chain worker runs."""
+        assert self.b_bucketer is not None
+        return [
+            (width, bs)
+            for bs in self.b_bucketer.buckets
+            for width in self.verify_widths_at(bs)
+        ]
 
     def install(self) -> bool:
         """Keep the draft's eager forwards; the draft programs trace them inline."""
@@ -263,7 +301,7 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
         *,
         model_extra_tensor_attrs: tuple[str, ...] = (),
     ) -> Callable[..., Any]:
-        """One program per (batch bucket, sampled, draft count) for the whole draft chain."""
+        """One program per (batch bucket, width, sampled) for the whole draft chain."""
         if self.tracer != "direct":
             return torch.compile(
                 fn,
@@ -287,8 +325,8 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
         def specialization_key(
             _attention_metadata: Any, forward_batch: ForwardBatch, *args: Any, **_: Any
         ) -> tuple[Any, ...]:
-            # args[2] is positions [pbs, N + 1]; args[5] is temperatures, None if all greedy.
-            return (forward_batch.batch_size, args[5] is None, args[2].shape[1])
+            # args[2] is positions [bs, width]; args[5] is temperatures: None when greedy.
+            return (forward_batch.batch_size, args[2].shape[1], args[5] is None)
 
         call = self._direct_compile_draft(
             trace,
@@ -375,24 +413,27 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
         self, fused_draft_warmup: Callable[[int, bool, int], None]
     ) -> None:
         assert self.b_bucketer is not None
+        # Widths that draft (> 1) per bucket; buckets that never draft skip the chain program.
+        drafting = [
+            (bs, width)
+            for bs in self.b_bucketer.buckets
+            for width in self.verify_widths_at(bs)
+            if width > 1
+        ]
         shapes = [
-            (bs, sampled, width)
-            for width, bs in self.verify_bucket_widths()
-            for sampled in (False, True)
+            (bs, width, sampled) for bs, width in drafting for sampled in (False, True)
         ]
         logger.info(
-            "[spec compile policy] %s FUSED DRAFT: %d shapes (bs=%s, verify rows=%s, "
-            "greedy and sampled)",
+            "[spec compile policy] %s FUSED DRAFT: %d shapes (bs x width=%s, greedy and sampled)",
             self.algo_label,
             len(shapes),
-            list(self.b_bucketer.buckets),
-            sorted({width for _, _, width in shapes}),
+            drafting,
         )
 
-        def run(shape: tuple[int, bool, int]) -> str:
-            bs, sampled, width = shape
+        def run(shape: tuple[int, int, bool]) -> str:
+            bs, width, sampled = shape
             fused_draft_warmup(bs, sampled, width)
-            return f"bs={bs}, sampled={sampled}, rows={width}"
+            return f"bs={bs}, width={width}, sampled={sampled}"
 
         self._precompile_shapes(f"{self.algo_label} FUSED DRAFT", shapes, run)
 
@@ -403,19 +444,24 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
         target_feature_size: int,
         dsa_seed_topk_width: int | None,
     ) -> None:
-        """commit's draft forward over the N + 1 verify rows on target features."""
+        """commit's draft forward over each step's verify rows on target features."""
         assert self.b_bucketer is not None
-        shapes = self.verify_bucket_widths()
+        # Steps whose commit skips the draft forward never run its program.
+        shapes = [
+            (bs, width)
+            for bs in self.b_bucketer.buckets
+            for width in self.verify_widths_at(bs)
+            if not skips_draft_commit(bs, width)
+        ]
         logger.info(
-            "[spec compile policy] %s DRAFT ROWS: %d shapes (bs=%s, verify rows=%s)",
+            "[spec compile policy] %s DRAFT ROWS: %d shapes (bs x verify rows=%s)",
             self.algo_label,
             len(shapes),
-            list(self.b_bucketer.buckets),
-            sorted({width for width, _ in shapes}),
+            shapes,
         )
 
         def run(shape: tuple[int, int]) -> str:
-            width, bs = shape
+            bs, width = shape
             self._run_one(
                 num_tokens=bs * width,
                 bs=bs,

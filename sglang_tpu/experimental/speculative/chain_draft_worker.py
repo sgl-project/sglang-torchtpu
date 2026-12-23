@@ -21,6 +21,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang_tpu.compilation.compiled_forward_shim import in_model_forward
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.compilation.chain_compile_policy import (
     TpuChainSpecDecodeCompilePolicyMixin,
 )
@@ -28,6 +29,7 @@ from sglang_tpu.experimental.speculative.chain_draft_input import (
     ChainDraftForwardInput,
     chain_draft_forward_input,
 )
+from sglang_tpu.experimental.speculative.draft_forward import set_bucket_dp_metadata
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
 from sglang_tpu.experimental.speculative.spec_ops import STREAM_DRAFT, hash_uniforms
 from sglang_tpu.host_upload import device_scalar
@@ -61,6 +63,8 @@ class TpuChainDraftWorker(TpuDraftWorker):
     target_feature_size: int
     dsa_seed_topk_width: int | None = None
     fused_draft_tensor_attrs: tuple[str, ...] = ()
+    # Greedy drafts pick tokens with greedy_tokens from the hidden, skipping logits.
+    greedy_from_hidden: bool = False
 
     def __init__(self, target_runner: ModelRunner) -> None:
         super().__init__(target_runner)
@@ -73,6 +77,19 @@ class TpuChainDraftWorker(TpuDraftWorker):
     @abstractmethod
     def first_draft_logits(self, carry: torch.Tensor) -> torch.Tensor:
         """Draft-vocab logits [pbs, V_d] of d_1 from the carried [pbs, carry_size] hidden."""
+
+    def greedy_tokens(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Greedy target tokens [pbs] from the logits-input [pbs, carry_size] hidden."""
+        raise NotImplementedError
+
+    def draft_hidden(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """One draft forward's logits-input hidden, without the LM head."""
+        raise NotImplementedError
 
     @abstractmethod
     def target_tokens(self, draft_ids: torch.Tensor) -> torch.Tensor:
@@ -176,7 +193,7 @@ class TpuChainDraftWorker(TpuDraftWorker):
                 device=self.model_runner.device,
             )
             self._hidden_placeholders[bs] = hidden
-        return ForwardBatch(
+        forward_batch = ForwardBatch(
             forward_mode=ForwardMode.DECODE,
             out_cache_loc_is_physical=True,
             batch_size=bs,
@@ -200,6 +217,22 @@ class TpuChainDraftWorker(TpuDraftWorker):
             ),
             global_num_token_non_padded_cpu=bs,
         )
+        if tpu_envs.SGLANG_TPU_DRAFT_TARGET_PLACEMENT.get():
+            # The draft's MoE spans the DP ranks: it needs the bucket's DP counts.
+            set_bucket_dp_metadata(
+                forward_batch,
+                runner=self.model_runner,
+                num_tokens=bs,
+                bs=bs,
+                mode=ForwardMode.DECODE,
+            )
+            from sglang_tpu.compilation.compiled_forward_shim import (
+                _dp_attn_apply_bucket_metadata,
+            )
+
+            # The DP gather buffer sized for this bucket, as the target's shim sets it.
+            _dp_attn_apply_bucket_metadata(forward_batch, bs, bs)
+        return forward_batch
 
     def run_fused_draft(
         self,
@@ -254,8 +287,9 @@ class TpuChainDraftWorker(TpuDraftWorker):
         rng_step: torch.Tensor | None,
         dsa_seed_topk_table: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        """Traced once per (batch bucket, sampled, N): d_1 from the carry, then N - 1 draft forwards."""
-        # N from the verify rows: a draft-step schedule runs several per bucket.
+        """Traced once per (batch bucket, width, sampled): d_1 from the carry, then
+        N - 1 draft forwards (N = width - 1; the bucket's adaptive or scheduled steps)."""
+        # N from the verify rows: adaptive width or a draft-step schedule runs several per bucket.
         num_drafts = positions.shape[1] - 1
         # Every rank holds the same rng_step, so ranks draw alike without a broadcast.
         uniforms = (
@@ -266,8 +300,9 @@ class TpuChainDraftWorker(TpuDraftWorker):
         spec_info = forward_batch.spec_info
         assert isinstance(spec_info, ChainDraftForwardInput)
         model = self.model_runner.model
+        from_hidden = self.greedy_from_hidden and temperatures is None
         hidden = carry.index_select(0, req_pool_indices)
-        logits = self.first_draft_logits(hidden)
+        logits = None if from_hidden else self.first_draft_logits(hidden)
         shares_dsa_topk = dsa_seed_topk_table is not None
         if shares_dsa_topk:
             # Every draft step attends over the indexer top-k of the last committed
@@ -287,19 +322,27 @@ class TpuChainDraftWorker(TpuDraftWorker):
                 forward_batch.input_ids = tokens[-1]
                 forward_batch.positions = positions[:, step - 1]
                 forward_batch.out_cache_loc = cache_locs[:, step - 1]
-                logits_output = model.forward(
-                    tokens[-1], positions[:, step - 1], forward_batch
+                if from_hidden:
+                    hidden = self.draft_hidden(
+                        tokens[-1], positions[:, step - 1], forward_batch
+                    )
+                else:
+                    logits_output = model.forward(
+                        tokens[-1], positions[:, step - 1], forward_batch
+                    )
+                    logits, hidden = (
+                        logits_output.next_token_logits,
+                        logits_output.hidden_states,
+                    )
+            if from_hidden:
+                token, dense = self.greedy_tokens(hidden), None
+            else:
+                token, dense = self._choose_token(
+                    logits,
+                    temperatures=temperatures,
+                    top_ks=top_ks,
+                    uniforms=None if uniforms is None else uniforms[:, step],
                 )
-                logits, hidden = (
-                    logits_output.next_token_logits,
-                    logits_output.hidden_states,
-                )
-            token, dense = self._choose_token(
-                logits,
-                temperatures=temperatures,
-                top_ks=top_ks,
-                uniforms=None if uniforms is None else uniforms[:, step],
-            )
             tokens.append(token)
             if dense is not None:
                 dense_logits.append(dense)
@@ -338,7 +381,7 @@ class TpuChainDraftWorker(TpuDraftWorker):
         return token, dense
 
     def _warmup_fused_draft(self, bs: int, sampled: bool, width: int) -> None:
-        """One fused draft call per (batch bucket, sampled, verify width) on the dummy KV slot."""
+        """One fused draft call per (batch bucket, width, sampled) on the dummy KV slot."""
         device = self.model_runner.device
         # Pool row 1 and slot 1 are the policies' dummy request and KV slot.
         self.model_runner.req_to_token_pool.req_to_token[1, :width] = 1
