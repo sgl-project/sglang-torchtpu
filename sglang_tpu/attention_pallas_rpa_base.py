@@ -1482,6 +1482,10 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             needed_pages = (max_kv_len + page_size - 1) // page_size + 4
             if needed_pages < pages_per_seq:
                 active_pages = max(1, needed_pages)
+        # A backend may have a tighter bound that also covers hybrid SWA.
+        active_pages = min(
+            active_pages, self._host_used_pages(forward_batch, pages_per_seq)
+        )
         page_indices, page_indices_dev = self._get_page_indices_metadata(
             req_to_token=req_to_token,
             req_pool_indices=req_pool_indices,
@@ -1502,17 +1506,38 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 "has not been registered yet — did the allocator finish init?"
             )
             # The mapping uses token slots, so look up each page's first token.
-            full_token_starts = page_indices.to(torch.int64) * self._page_stride
-            swa_pages = full_to_swa[full_token_starts] // self._page_stride
+            if active_pages < pages_per_seq:
+                # Translate the pages below the bound only; the rest stay page 0.
+                live = page_indices.view(bs, pages_per_seq)[:, :active_pages]
+                swa_table = torch.zeros((bs, pages_per_seq), dtype=full_to_swa.dtype)
+                swa_table[:, :active_pages] = (
+                    full_to_swa[live.to(torch.int64) * self._page_stride]
+                    // self._page_stride
+                )
+                swa_pages = swa_table.reshape(bs * pages_per_seq)
+            else:
+                full_token_starts = page_indices.to(torch.int64) * self._page_stride
+                swa_pages = full_to_swa[full_token_starts] // self._page_stride
             swa_page_indices = self._value_metadata(
                 name="swa_page_indices",
                 value=swa_pages.to(torch.int32),
                 device=device,
             )
             if self._swa_group_pages is not None:
+                if active_pages < pages_per_seq:
+                    groups = self._swa_group_pages.shape[0]
+                    group_table = torch.zeros(
+                        (groups, bs, pages_per_seq), dtype=self._swa_group_pages.dtype
+                    )
+                    group_table[:, :, :active_pages] = self._swa_group_pages[
+                        :, swa_table[:, :active_pages]
+                    ]
+                    group_pages = group_table.reshape(groups, bs * pages_per_seq)
+                else:
+                    group_pages = self._swa_group_pages[:, swa_pages]
                 swa_group_page_indices = self._value_metadata(
                     name="swa_group_page_indices",
-                    value=self._swa_group_pages[:, swa_pages],
+                    value=group_pages,
                     device=device,
                 )
 
@@ -1638,6 +1663,15 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             h2d_cache,
         )
         return page_indices, page_indices_dev
+
+    def _host_used_pages(self, forward_batch, pages_per_seq: int) -> int:
+        """Return the number of leading pages per row to gather and translate.
+
+        A subclass may narrow this only if every page-table consumer stays
+        within the prefix. A wider cached gather can retain pages beyond it.
+        """
+        del forward_batch
+        return pages_per_seq
 
     def _host_page_columns(self, pages_per_seq: int, page_size: int) -> torch.Tensor:
         """Cached ``[pages_per_seq]`` req_to_token columns, one per page."""

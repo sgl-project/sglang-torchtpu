@@ -676,9 +676,9 @@ def fp8_gathered_mqa_topk(
     -1. Scores stay in VMEM.
 
     ``tables``: `fused_topk.candidate_byte_table` of the queries' candidate
-    block IDs (``block`` tokens each). ``tie_order``: output-column runs
-    (start, size) in the order ties at the k-th score are taken, e.g.
-    `streaming_topk.unordered_visit_order`; None takes them by column.
+    block IDs (``block`` tokens each). ``tie_order``: optional output-column
+    runs (start, size) in the order ties at the k-th score are taken; None
+    takes them by ascending column index (matching ``sparsecore_topk``).
     ``debug_scores`` also returns the scores `fp8_gathered_mqa_logits` would.
     """
     rows = q.shape[0] if query_count is None else query_count

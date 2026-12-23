@@ -292,9 +292,8 @@ def test_fused_topk_matches_the_sparsecore_select_real_tpu(counts, short):
 @pytest.mark.parametrize("counts", [(6,), (6,) * 2, (1, 3, 2)])
 def test_fused_topk_breaks_ties_as_the_sparsecore_select_real_tpu(counts, dup_pages):
     """With K pages repeated, rows tie at the k-th score across all 2048 x 8
-    candidate columns (the serving width, where the SparseCore top-k scans its
-    blocks out of column order); the fused top-k still returns the SparseCore
-    top-k + sort's IDs, taking ties in streaming_topk's scan order."""
+    candidate columns; the fused top-k still returns the SparseCore top-k +
+    sort's IDs, taking ties in ascending column order matching sparsecore_topk."""
     assert jax.default_backend() == "tpu"
     f = _candidate_fixture(
         counts, short=False, width=1 << 15, count=2048, dup_pages=dup_pages

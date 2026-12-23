@@ -960,8 +960,8 @@ class TpuEnvs:
     # short-context lax.cond so SparseCore top-k waits can overlap TensorCore
     # work. Bitwise identical for grouped rows.
     SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE = EnvBool(True)
-    # Pipelined streaming top-k (extend >= 512 rows) skips compact_ids (valid
-    # prefix in scan order; same set, non-bitwise accumulation order).
+    # Pipelined sparsecore_topk (extend >= 512 rows) skips compact_ids (already
+    # ascending valid winners followed by -1).
     SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT = EnvBool(False)
     # Score chunked (prefill-sized) steps with 8-query tiles instead of 6 to
     # fill all 256 MXU rows (head-sum grouping follows the tile).
@@ -989,7 +989,7 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE = EnvBool(False)
     # Candidate-consumer layers: programs of at most this many rows select with
     # TensorCore top-k fused into fp8_gathered_mqa_topk (0 = off; bitwise ties
-    # in streaming_topk scan order).
+    # in column order matching sparsecore_topk).
     SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS = EnvInt(0)
     # Fast TensorCore top-k epilogue (batched cross-lane counts + sublane-packed
     # MXU prefix; bit-exact to baseline fused top-k and SparseCore top-k).

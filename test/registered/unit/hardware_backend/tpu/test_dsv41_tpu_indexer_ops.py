@@ -29,7 +29,7 @@ if _HAS_JAX:
     import jax
     import jax.numpy as jnp
 
-    from sglang_tpu.kernels.index_selection import selection, streaming_topk
+    from sglang_tpu.kernels.index_selection import selection
     from sglang_tpu.models.deepseek_v41.ops import indexer
 
 
@@ -107,19 +107,6 @@ def test_even_untiled_rows(tokens, limit, chunk, expected):
     assert got == expected
     if got is not None:
         assert tokens % got == 0 and got % chunk == 0 and got <= limit
-
-
-@needs_jax
-@pytest.mark.parametrize("width", [65536, 524288, 1048576, 131072])
-def test_streaming_topk_config_wide_contexts(width):
-    cfg = streaming_topk._streaming_topk_config(7, width, 512, 16)
-    assert cfg == streaming_topk.StreamingTopKConfig(4, 8, True)
-
-
-@needs_jax
-def test_streaming_topk_config_bounds_bitonic_for_large_k():
-    cfg = streaming_topk._streaming_topk_config(7, 131072, 2048, 16)
-    assert cfg == streaming_topk.StreamingTopKConfig(4, 8, False)
 
 
 @needs_jax
@@ -636,7 +623,16 @@ def test_fused_select_rows_takes_ties_in_the_sparsecore_visit_order():
     from sglang_tpu.kernels.index_selection.fp8 import fused_topk
 
     rows, width, k, block = 2, 2048 * 8, 512, 8
-    order = streaming_topk.unordered_visit_order(width, k, generation=7)
+    order = (
+        (0, 2048),
+        (6144, 2048),
+        (4096, 2048),
+        (2048, 2048),
+        (14336, 2048),
+        (12288, 2048),
+        (10240, 2048),
+        (8192, 2048),
+    )
     rng = np.random.default_rng(3)
     scores = rng.integers(0, 40, (rows, width)).astype(np.float32) / 8
     scores[:, :8192] -= 1000.0

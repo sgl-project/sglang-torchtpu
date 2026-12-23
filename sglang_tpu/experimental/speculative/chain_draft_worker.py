@@ -20,6 +20,7 @@ from sglang.srt.model_executor.forward_context import ForwardContext, forward_co
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang_tpu.compilation.compiled_forward_shim import in_model_forward
 from sglang_tpu.experimental.compilation.chain_compile_policy import (
     TpuChainSpecDecodeCompilePolicyMixin,
 )
@@ -226,7 +227,7 @@ class TpuChainDraftWorker(TpuDraftWorker):
         backend = self.model_runner.attn_backend
         backend.init_forward_metadata(forward_batch)
         forward_batch.mark_forward_metadata_ready()
-        with forward_context(ForwardContext(attn_backend=backend)):
+        with forward_context(ForwardContext(attn_backend=backend)), in_model_forward():
             return self._fused_draft(
                 forward_batch,
                 self.carry,

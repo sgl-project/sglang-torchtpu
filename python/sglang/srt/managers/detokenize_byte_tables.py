@@ -22,6 +22,7 @@ import random
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import msgspec
+from tokenizers import Tokenizer
 from transformers import PreTrainedTokenizerFast
 
 # Random id sequences checked at startup, on top of every single id.
@@ -92,9 +93,28 @@ def build_byte_tables(tokenizer: Any) -> Tuple[Optional[ByteTables], str]:
         return None, f"the byte-table check raised {e!r}"
 
 
+def has_standard_fast_decode(tokenizer: PreTrainedTokenizerFast) -> bool:
+    # Sampling cannot rule out a custom rewrite triggered by a longer sequence.
+    if type(tokenizer._tokenizer) is not Tokenizer:
+        return False
+    methods = ("decode", "_decode", "batch_decode")
+    if tokenizer.clean_up_tokenization_spaces:
+        methods += ("clean_up_tokenization",)
+    for name in methods:
+        method = getattr(tokenizer, name)
+        # Cleanup is a static method in some versions of transformers.
+        if getattr(method, "__func__", method) is not getattr(
+            PreTrainedTokenizerFast, name
+        ):
+            return False
+    return True
+
+
 def _build_byte_tables(tokenizer: Any) -> Tuple[Optional[ByteTables], str]:
     if not isinstance(tokenizer, PreTrainedTokenizerFast):
         return None, "the tokenizer is not a fast Hugging Face tokenizer"
+    if not has_standard_fast_decode(tokenizer):
+        return None, "the tokenizer uses a custom decode"
     spec = json.loads(tokenizer.backend_tokenizer.to_str())
     if (spec.get("decoder") or {}).get("type") != "ByteLevel":
         return None, "the tokenizer decoder is not ByteLevel"

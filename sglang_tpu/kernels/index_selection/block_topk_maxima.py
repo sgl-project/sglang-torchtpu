@@ -26,13 +26,13 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from sglang_tpu.kernels import scheduling_group
-from sglang_tpu.kernels.index_selection.block_topk import default_blocks
-from sglang_tpu.kernels.index_selection.streaming_topk import (
+from sglang_tpu.kernels.index_selection.block_topk import (
     FP32_BITS,
     ORDERED_NEG_INF,
     RADIX_BITS,
     RADIX_BUCKETS,
     RADIX_MASK,
+    default_blocks,
     ordered_bits,
 )
 from sglang_tpu.pallas_export import get_tpu_info_or_none

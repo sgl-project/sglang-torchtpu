@@ -4,9 +4,10 @@
 """Packed FP8 index selection: dense scoring with top-k.
 
 Layers score the paged cache with ``fp8_paged_mqa_logits``; prefill bounds the
-score buffer by query chunks pipelined against streaming top-k. ``TileBlocks``
-also returns each row's highest-scoring key blocks, which model-specific
-candidate selection builds on. Torch op registration stays with the model layer.
+score buffer by query chunks pipelined against ``sparsecore_topk``.
+``TileBlocks`` also returns each row's highest-scoring key blocks, which
+model-specific candidate selection builds on. Torch op registration stays with
+the model layer.
 """
 
 import functools
@@ -25,7 +26,7 @@ from sglang_tpu.kernels.index_selection import (
     block_topk,
     block_topk_maxima,
     dual_sc_topk,
-    streaming_topk,
+    sparsecore_topk,
 )
 from sglang_tpu.kernels.index_selection.fp8.mqa_logits.dense import (
     fp8_paged_mqa_logits,
@@ -188,8 +189,8 @@ def _pipeline_score_topk_looped(num_tiles, prepare, score, select, write, output
 
 
 _INDEX_UNTILED_SCORE_ELEMENTS = 1 << 27
-# Keys per block maximum that block top-k reduces on SparseCore when the caller
-# asks for no top blocks: one maximum per half 16-lane vector.
+# Keys per block maximum that block_topk_maxima uses when the caller asks for
+# no top blocks: one maximum per half 16-lane vector.
 _BLOCK_TOPK_BLOCK = 8
 
 # The smallest extend token bucket; decode / verify programs stay below it.
@@ -207,10 +208,11 @@ def stream_skips_compact(
     prefill: bool,
 ) -> bool:
     """SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT: the pipelined path's ids skip
-    compact_ids when they come from streaming top-k (a valid prefix: winners,
-    then -1). Only with ``compact`` where the caller does not sort again; only
-    for extend-sized programs (``prefill``: at least STREAM_NO_COMPACT_MIN_ROWS
-    rows); never on the block top-k paths (already ascending)."""
+    compact_ids when they come from ``sparsecore_topk`` (already ascending
+    winners, then -1). Only with ``compact`` where the caller does not sort
+    again; only for extend-sized programs (``prefill``: at least
+    STREAM_NO_COMPACT_MIN_ROWS rows); never on the block top-k paths (already
+    marked ascending)."""
     return bool(enabled and compact and prefill and stream_select and not block_compact)
 
 
@@ -415,21 +417,16 @@ def _select_topk_indices(
     # Trailing padding rows, tile padding included, belong to the last request.
     query_offsets = jnp.minimum(query_start_loc.astype(jnp.int32), tokens)
     query_offsets = query_offsets.at[-1].set(padded)
-    stream_select = unordered and streaming_topk.is_supported(
-        width,
-        topk,
-        reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(topk),
+    stream_select = (
+        unordered and topk <= width and sparsecore_topk.is_supported(capacity, topk)
     )
     select_topk = functools.partial(
-        streaming_topk.streaming_topk,
+        sparsecore_topk.sparsecore_topk,
         k=topk,
         exclude_neg_inf=True,
-        reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(topk),
-        # Attention re-sorts the records; skip ID tie-breaks and output sorting.
-        unordered=unordered,
     )
-    # Decode top-k scans only the blocks that can hold a winner. Callers asking
-    # for top blocks rank the same SparseCore block maxima for them.
+    # Decode top-k with IDX_MAXIMA scans only the blocks that can hold a winner.
+    # Callers asking for top blocks rank the same block maxima for them.
     select_block = blocks.block_size if with_blocks else _BLOCK_TOPK_BLOCK
     decode_tiles = stream_select and prefill_chunk_rows is None
     from sglang_tpu.envs import envs as tpu_envs
@@ -468,11 +465,15 @@ def _select_topk_indices(
         _log_maxima("block_topk", chunk_rows, capacity, given_select)
         if with_blocks:
             _log_maxima("folded_1m", chunk_rows, capacity, folded_select)
+    # When IDX_MAXIMA does not engage and callers also publish top blocks,
+    # block top-k ranks block maxima and top-k in one SparseCore pass;
+    # otherwise sparsecore_topk is faster.
     block_select = (
         stream_select
+        and with_blocks
         and prefill_chunk_rows is None
         and not (given_select or folded_select)
-        and block_topk.is_supported(chunk_rows, capacity, topk, select_block)
+        and block_topk.is_supported(chunk_rows, capacity, topk, blocks.block_size)
     )
     skip_past_pages = _skip_past_pages(tokens)
     if skip_past_pages:
@@ -614,14 +615,15 @@ def _select_topk_indices(
                 scheduling_group_id=group,
             )
         if block_select:
+            assert blocks is not None
             # One SparseCore pass ranks the block maxima for both outputs.
             return block_topk.block_topk(
                 scores,
                 row_lengths,
                 k=topk,
-                block_size=select_block,
-                top_blocks=blocks.count if with_blocks else 0,
-                force_last_block=with_blocks and blocks.force_last_block,
+                block_size=blocks.block_size,
+                top_blocks=blocks.count,
+                force_last_block=blocks.force_last_block,
                 scheduling_group_id=group,
             )
         selected = select_topk(

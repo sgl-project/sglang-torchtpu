@@ -15,13 +15,23 @@ from jax.experimental.pallas import tpu as pltpu
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.kernels.index_selection import (
-    block_topk_maxima,
-    streaming_topk,
-)
+from sglang_tpu.kernels.index_selection import block_topk_maxima
 from sglang_tpu.kernels.index_selection.fp8 import fused_topk
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates import sparse
 from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+# Non-column 128-aligned visit order exercising custom tie-order boundaries at
+# 8192 and 12288 alongside the default column-order path (visit_order=None).
+_NON_COLUMN_VISIT_16K = (
+    (0, 2048),
+    (6144, 2048),
+    (4096, 2048),
+    (2048, 2048),
+    (14336, 2048),
+    (12288, 2048),
+    (10240, 2048),
+    (8192, 2048),
+)
 
 register_tpu_ci(
     est_time=60,
@@ -39,7 +49,7 @@ def _sc_reference_topk(
     k: int = 512,
     block: int = 8,
 ) -> np.ndarray:
-    """Exact SparseCore streaming_topk(unordered=True) reference sorted ascending."""
+    """Exact tie-ordered top-k reference sorted ascending."""
     flat = scores_2d.reshape(-1)
     bits = flat.astype(np.float32).view(np.int32)
     keys = np.where(bits < 0, bits ^ np.int32(0x7FFFFFFF), bits)
@@ -268,103 +278,108 @@ class TestIndexerScCut3AndV566(unittest.TestCase):
             self.assertIn("block_topk_p4", ir_p4)
 
     def test_fused_topk_accelerated_bit_exact_vs_sc(self):
-        visit_16k = streaming_topk.unordered_visit_order(16384, 512, generation=7)
+        visit_16k = _NON_COLUMN_VISIT_16K
         order_idx = np.concatenate(
             [np.arange(s, s + sz, dtype=np.int32) for s, sz in visit_16k]
         )
         scan_pos = np.empty(16384, dtype=np.int32)
         scan_pos[order_idx] = np.arange(16384, dtype=np.int32)
+        col_pos = np.arange(16384, dtype=np.int32)
 
         rng = np.random.default_rng(20261216)
         orig_roll = pltpu.roll
         try:
             pltpu.roll = lambda x, shift, axis: jnp.roll(x, shift, axis=axis)
-            for active_rows in (4, 2):
-                for radix2, direct_pick in (
-                    (False, False),
-                    (True, False),
-                    (True, True),
-                ):
-
-                    @jax.jit
-                    def run(
-                        scores_4,
-                        splits_4,
-                        bids_4,
-                        radix2=radix2,
-                        direct_pick=direct_pick,
-                        active_rows=active_rows,
+            for visit_order, pos in ((visit_16k, scan_pos), (None, col_pos)):
+                for active_rows in (4, 2):
+                    for radix2, direct_pick in (
+                        (False, False),
+                        (True, False),
+                        (True, True),
                     ):
-                        kb = fused_topk.order_keys(scores_4)
-                        tbl = fused_topk.candidate_byte_table(bids_4, 8)
-                        out = fused_topk.select_rows_accelerated(
-                            kb,
-                            [splits_4[r] for r in range(active_rows)],
-                            [tbl[r] for r in range(active_rows)],
-                            k=512,
-                            block=8,
-                            visit_order=visit_16k,
+
+                        @jax.jit
+                        def run(
+                            scores_4,
+                            splits_4,
+                            bids_4,
                             radix2=radix2,
-                            batched_bitonic=True,
-                            active_rows=active_rows,
                             direct_pick=direct_pick,
-                        )
-                        return jnp.stack(
-                            [
-                                jnp.concatenate([ch.reshape(-1) for ch in rc])
-                                for rc in out
-                            ]
-                        )
-
-                    for dist in ("cont", "bf16", "boundary_ties", "edges"):
-                        bids = np.full((4, 2048), -1, dtype=np.int32)
-                        splits = np.zeros((4,), dtype=np.int32)
-                        for r in range(4):
-                            n1 = int(rng.integers(200, 1200))
-                            n2 = int(rng.integers(200, 2048 - n1 + 1))
-                            pool = np.sort(
-                                rng.choice(16384, size=n1 + n2, replace=False)
+                            active_rows=active_rows,
+                            visit_order=visit_order,
+                        ):
+                            kb = fused_topk.order_keys(scores_4)
+                            tbl = fused_topk.candidate_byte_table(bids_4, 8)
+                            out = fused_topk.select_rows_accelerated(
+                                kb,
+                                [splits_4[r] for r in range(active_rows)],
+                                [tbl[r] for r in range(active_rows)],
+                                k=512,
+                                block=8,
+                                visit_order=visit_order,
+                                radix2=radix2,
+                                batched_bitonic=True,
+                                active_rows=active_rows,
+                                direct_pick=direct_pick,
                             )
-                            bids[r, :n1] = pool[:n1]
-                            bids[r, n1 : n1 + n2] = pool[n1 : n1 + n2]
-                            splits[r] = n1 * 8
-
-                        if dist == "cont":
-                            scores = rng.standard_normal((4, 128, 128)).astype(
-                                np.float32
+                            return jnp.stack(
+                                [
+                                    jnp.concatenate([ch.reshape(-1) for ch in rc])
+                                    for rc in out
+                                ]
                             )
-                        elif dist == "bf16":
-                            scores = np.asarray(
-                                jnp.asarray(
-                                    rng.standard_normal((4, 128, 128)), jnp.float32
+
+                        for dist in ("cont", "bf16", "boundary_ties", "edges"):
+                            bids = np.full((4, 2048), -1, dtype=np.int32)
+                            splits = np.zeros((4,), dtype=np.int32)
+                            for r in range(4):
+                                n1 = int(rng.integers(200, 1200))
+                                n2 = int(rng.integers(200, 2048 - n1 + 1))
+                                pool = np.sort(
+                                    rng.choice(16384, size=n1 + n2, replace=False)
                                 )
-                                .astype(jnp.bfloat16)
-                                .astype(jnp.float32)
-                            )
-                        elif dist == "boundary_ties":
-                            scores = np.full((4, 128, 128), -1.0, dtype=np.float32)
-                            scores[:, 0:2, :] = 3.5
-                            scores[:, 63:66, :] = 2.0
-                            scores[:, 95:98, :] = 2.0
-                        else:
-                            scores = np.full((4, 128, 128), -np.inf, dtype=np.float32)
-                            scores[0] = 0.0
-                            scores[1] = -np.inf
-                            scores[2, 0:2, :] = rng.standard_normal((2, 128)).astype(
-                                np.float32
-                            )
-                            scores[3, :10, :] = np.float32(-0.0)
-                            scores[3, 10:12, :] = np.float32(+0.0)
+                                bids[r, :n1] = pool[:n1]
+                                bids[r, n1 : n1 + n2] = pool[n1 : n1 + n2]
+                                splits[r] = n1 * 8
 
-                        masked = scores.copy()
-                        for r in range(4):
-                            valid = np.repeat(bids[r] >= 0, 8).reshape(128, 128)
-                            masked[r] = np.where(valid, masked[r], -np.inf)
+                            if dist == "cont":
+                                scores = rng.standard_normal((4, 128, 128)).astype(
+                                    np.float32
+                                )
+                            elif dist == "bf16":
+                                scores = np.asarray(
+                                    jnp.asarray(
+                                        rng.standard_normal((4, 128, 128)), jnp.float32
+                                    )
+                                    .astype(jnp.bfloat16)
+                                    .astype(jnp.float32)
+                                )
+                            elif dist == "boundary_ties":
+                                scores = np.full((4, 128, 128), -1.0, dtype=np.float32)
+                                scores[:, 0:2, :] = 3.5
+                                scores[:, 63:66, :] = 2.0
+                                scores[:, 95:98, :] = 2.0
+                            else:
+                                scores = np.full(
+                                    (4, 128, 128), -np.inf, dtype=np.float32
+                                )
+                                scores[0] = 0.0
+                                scores[1] = -np.inf
+                                scores[2, 0:2, :] = rng.standard_normal(
+                                    (2, 128)
+                                ).astype(np.float32)
+                                scores[3, :10, :] = np.float32(-0.0)
+                                scores[3, 10:12, :] = np.float32(+0.0)
 
-                        got = np.asarray(run(masked, splits, bids))
-                        for r in range(active_rows):
-                            ref = _sc_reference_topk(masked[r], bids[r], scan_pos)
-                            np.testing.assert_array_equal(got[r], ref)
+                            masked = scores.copy()
+                            for r in range(4):
+                                valid = np.repeat(bids[r] >= 0, 8).reshape(128, 128)
+                                masked[r] = np.where(valid, masked[r], -np.inf)
+
+                            got = np.asarray(run(masked, splits, bids))
+                            for r in range(active_rows):
+                                ref = _sc_reference_topk(masked[r], bids[r], pos)
+                                np.testing.assert_array_equal(got[r], ref)
         finally:
             pltpu.roll = orig_roll
 
@@ -373,7 +388,7 @@ class TestIndexerScCut3AndV566(unittest.TestCase):
         f"jax {jax.__version__}: the TPU7x export targets jax >= 0.11 (pltpu.annotate)",
     )
     def test_v566_tpu7x_export_invariance_and_mosaic_ir(self):
-        visit_16k = streaming_topk.unordered_visit_order(16384, 512, generation=7)
+        visit_16k = _NON_COLUMN_VISIT_16K
         rows, groups = 12, 6
         q_s = jax.ShapeDtypeStruct((rows, 32, 128), jnp.float8_e4m3fn)
         k_s = jax.ShapeDtypeStruct((groups * 128 * 33, 128), jnp.int32)

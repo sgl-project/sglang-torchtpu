@@ -165,13 +165,17 @@ class SRTPlatform(DeviceMixin):
         """
         pass
 
-    def get_follower_serving_context(self, server_args) -> AbstractContextManager[bool]:
+    def get_follower_serving_context(
+        self, server_args, *, reserved_metrics_socket=None
+    ) -> AbstractContextManager[bool]:
         """Context held on a ``node_rank >= 1`` node while its schedulers run.
 
         Entered unless a node-local Rust listener owns the node's serving
         port. Yields True when the platform serves that port itself (e.g. it
         forwards it to the node that ``prepare_launch`` made rank 0); core then
-        binds no dummy health server. Leaving the context releases the port.
+        binds no dummy health server. A platform yielding True also serves
+        the dedicated metrics port, adopting the pre-bound socket if supplied.
+        Otherwise leave it open for core. Exit releases all adopted listeners.
         """
         return nullcontext(False)
 

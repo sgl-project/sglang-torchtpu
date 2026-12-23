@@ -22,7 +22,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from sglang_tpu.kernels.index_selection import block_topk, streaming_topk
+from sglang_tpu.kernels.index_selection import block_topk, sparsecore_topk
 from sglang_tpu.kernels.index_selection.fp8.cache import quantize_index_rows
 from sglang_tpu.kernels.index_selection.fp8.mqa_logits.dense import (
     fp8_paged_mqa_logits,
@@ -167,13 +167,11 @@ def test_score_readers_ignore_positions_past_lengths(poison):
             )
 
     stream = jax.jit(
-        lambda s, n: streaming_topk.streaming_topk(
+        lambda s, n: sparsecore_topk.sparsecore_topk(
             s,
-            valid_lengths=n.reshape(-1, 1),
             k=topk,
+            valid_lengths=n,
             exclude_neg_inf=True,
-            unordered=True,
-            reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(topk),
         )
     )
     same_sets(stream(clean, n), stream(poisoned, n))

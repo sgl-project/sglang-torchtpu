@@ -78,6 +78,8 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
         seqs,
         *,
         seed: int = 0,
+        use_numpy_rng: bool = False,
+        pad_tokens: bool = True,
         num_q_heads: Optional[int] = None,
         num_kv_heads: Optional[int] = None,
         noncontiguous_pages: bool = False,
@@ -122,9 +124,9 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
         kv_dtype = kv_dtype if kv_dtype is not None else dtype
         is_fp8 = kv_dtype in (jnp.float8_e4m3fn, jnp.float8_e5m2)
         total_q_tokens = sum(q for _, q in seqs)
-        # Pad max_num_tokens to a multiple of 8 so the kernel's tile shapes
-        # are happy; the real q region is total_q_tokens.
-        max_num_tokens = max(8, ((total_q_tokens + 7) // 8) * 8)
+        max_num_tokens = total_q_tokens
+        if pad_tokens:
+            max_num_tokens = max(8, ((total_q_tokens + 7) // 8) * 8)
 
         def _maybe_quant(t, scale):
             """Quantize bf16 -> kv_dtype if fp8, else pass through.
@@ -142,44 +144,29 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
             s = jnp.clip(s, float(finfo.min), float(finfo.max))
             return s.astype(kv_dtype)
 
-        key = jax.random.PRNGKey(seed)
-        k_q, k_new_k, k_new_v, k_kpages, k_vpages = jax.random.split(key, 5)
+        if use_numpy_rng:
+            rng = np.random.default_rng(seed)
 
-        q = jax.random.normal(
-            k_q, (max_num_tokens, num_q_heads, self.HEAD_DIM), dtype=dtype
-        )
-        new_k = _maybe_quant(
-            jax.random.normal(
-                k_new_k, (max_num_tokens, num_kv_heads, self.HEAD_DIM), dtype=dtype
-            ),
-            k_scale,
-        )
-        new_v = _maybe_quant(
-            jax.random.normal(
-                k_new_v, (max_num_tokens, num_kv_heads, self.HEAD_DIM), dtype=dtype
-            ),
-            v_scale,
-        )
+            def normal(shape):
+                return jnp.asarray(rng.standard_normal(shape), dtype)
+
+        else:
+            keys = iter(jax.random.split(jax.random.PRNGKey(seed), 5))
+
+            def normal(shape):
+                return jax.random.normal(next(keys), shape, dtype=dtype)
+
+        q = normal((max_num_tokens, num_q_heads, self.HEAD_DIM))
+        kv_shape = (max_num_tokens, num_kv_heads, self.HEAD_DIM)
+        new_k = _maybe_quant(normal(kv_shape), k_scale)
+        new_v = _maybe_quant(normal(kv_shape), v_scale)
 
         # Unpacked KV pages for the reference. The kernel will write its new
         # K / V into the cache itself; we pre-populate the reference's pages
         # at the same slots so both impls attend over the same KV state.
-        k_pages = _maybe_quant(
-            jax.random.normal(
-                k_kpages,
-                (self.TOTAL_NUM_PAGES, self.PAGE_SIZE, num_kv_heads, self.HEAD_DIM),
-                dtype=dtype,
-            ),
-            k_scale,
-        )
-        v_pages = _maybe_quant(
-            jax.random.normal(
-                k_vpages,
-                (self.TOTAL_NUM_PAGES, self.PAGE_SIZE, num_kv_heads, self.HEAD_DIM),
-                dtype=dtype,
-            ),
-            v_scale,
-        )
+        page_shape = (self.TOTAL_NUM_PAGES, self.PAGE_SIZE, num_kv_heads, self.HEAD_DIM)
+        k_pages = _maybe_quant(normal(page_shape), k_scale)
+        v_pages = _maybe_quant(normal(page_shape), v_scale)
 
         # 2D ref page table [num_seqs, pages_per_seq] with disjoint, contiguous
         # absolute pages per seq.
@@ -270,6 +257,7 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
         distribution,
         tolerance=None,
         check_live_cache=False,
+        sm_scale=None,
         **kernel_kwargs,
     ):
         """Run kernel + reference with matching kwargs and assert close.
@@ -283,7 +271,8 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
             ref_ragged_paged_attention,
         )
 
-        sm_scale = 1.0 / float(np.sqrt(self.HEAD_DIM))
+        if sm_scale is None:
+            sm_scale = 1.0 / float(np.sqrt(self.HEAD_DIM))
         # ``ref_ragged_paged_attention`` accepts a subset of the kernel
         # kwargs; forward only those it understands.
         ref_kwargs = {
@@ -342,6 +331,8 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
             float(diff), tol, f"max abs diff {float(diff)} >= tolerance {tol}"
         )
 
+        return kernel_out, ref_out
+
     def _assert_live_cache_matches_reference(self, inputs, updated_cache):
         """Every live K/V slot equals the reference's post-write pages."""
         cache = (
@@ -355,18 +346,15 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
             )
             .astype(np.float32)
         )
+        # Copy the reference once rather than synchronizing per live token.
+        indices = np.asarray(inputs["ref_page_indices"])
+        keys = np.asarray(inputs["ref_kpages"], dtype=np.float32)
+        values = np.asarray(inputs["ref_vpages"], dtype=np.float32)
         for row, length in enumerate(np.asarray(inputs["kv_lens"])):
-            for token in range(int(length)):
-                page = int(inputs["ref_page_indices"][row, token // self.PAGE_SIZE])
-                slot = token % self.PAGE_SIZE
-                np.testing.assert_array_equal(
-                    cache[page, slot, :, 0],
-                    np.asarray(inputs["ref_kpages"][page, slot]).astype(np.float32),
-                )
-                np.testing.assert_array_equal(
-                    cache[page, slot, :, 1],
-                    np.asarray(inputs["ref_vpages"][page, slot]).astype(np.float32),
-                )
+            page, slot = divmod(np.arange(length), self.PAGE_SIZE)
+            page = indices[row, page]
+            np.testing.assert_array_equal(cache[page, slot, :, 0], keys[page, slot])
+            np.testing.assert_array_equal(cache[page, slot, :, 1], values[page, slot])
 
     # ------------------------------------------------------------------ #
     # Fixed-width verification on the DECODE range (decode_query_size > 1).
@@ -738,6 +726,32 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
             distribution=(4, 4, 4),
             d_block_sizes=(1, 32, 1, 16),
             check_live_cache=True,
+        )
+
+    def test_decode_partial_and_multi_page_block(self):
+        # The four rows fetch 0, 1, 1 and 3 cached pages. The third row
+        # appends at the start of a new page.
+        self.PAGE_SIZE = 128
+        inputs = self._build_inputs(
+            [(1, 1), (64, 1), (129, 1), (300, 1)],
+            seed=42,
+            use_numpy_rng=True,
+            pad_tokens=False,
+            num_q_heads=8,
+        )
+        out, ref = self._run_and_compare(
+            inputs,
+            distribution=(4, 4, 4),
+            sm_scale=0.125,
+            d_block_sizes=(1, 512, 1, 512),
+            vmem_limit_bytes=64 * 1024 * 1024,
+            check_live_cache=True,
+        )
+        np.testing.assert_allclose(
+            np.asarray(out, dtype=np.float32),
+            np.asarray(ref, dtype=np.float32),
+            rtol=2e-2,
+            atol=2e-2,
         )
 
     def test_extend_gqa(self):

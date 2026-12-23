@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Device contract behind SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT.
 
-The prefill indexer's pipelined path takes streaming_topk(unordered=True) ids
-and, with the flag, skips compact_ids. CSA2's prepare_main_records needs a
-valid prefix: every id >= 0 before any -1, ids in range and unique, the count
-= min(k, eligible keys). The flag keeps the kernel's set unchanged (the sort
-only reorders it), so this checks the prefix contract on the SparseCore kernel
+The prefill indexer's pipelined path takes ``sparsecore_topk`` ids and, with
+the flag, skips ``compact_ids``. CSA2's ``prepare_main_records`` needs a valid
+prefix: every id >= 0 before any -1, ids in range and unique, the count =
+min(k, eligible keys). This checks the prefix contract on ``sparsecore_topk``
 at prefill shapes.
 """
 
@@ -32,10 +31,7 @@ from sglang_tpu.kernels.index_selection.selection import (
     compact_ids,
     select_topk_indices,
 )
-from sglang_tpu.kernels.index_selection.streaming_topk import (
-    streaming_topk,
-    topk_reconstruction_threshold,
-)
+from sglang_tpu.kernels.index_selection.sparsecore_topk import sparsecore_topk
 
 K = 512
 
@@ -83,13 +79,11 @@ def test_unordered_streaming_ids_are_a_valid_prefix(width, distribution):
         np.array([0, 1, 511, 512, 513, 4096, 16385, 50176, width], np.int32), rows
     )
     ids = np.asarray(
-        streaming_topk(
+        sparsecore_topk(
             jnp.asarray(scores),
-            valid_lengths=jnp.asarray(lengths),
             k=K,
+            valid_lengths=jnp.asarray(lengths),
             exclude_neg_inf=True,
-            unordered=True,
-            reconstruct_threshold=topk_reconstruction_threshold(K),
         )
     )[:, :K]
     sorted_ids = np.asarray(compact_ids(jnp.asarray(ids)))

@@ -17,7 +17,8 @@ import jax
 import jax.numpy as jnp
 
 from sglang_tpu.kernels import scheduling_group
-from sglang_tpu.kernels.index_selection import streaming_topk
+from sglang_tpu.kernels.index_selection import sparsecore_topk
+from sglang_tpu.kernels.index_selection.block_topk import ordered_bits
 from sglang_tpu.kernels.index_selection.fp8.fused_topk import candidate_byte_table
 from sglang_tpu.kernels.index_selection.fp8.tuned import PACKED_FP8_MQA_CONFIG
 from sglang_tpu.kernels.index_selection.selection import (
@@ -40,7 +41,6 @@ from sglang_tpu.models.deepseek_v41.kernels.index_candidates.sparse import (
     fp8_gathered_mqa_logits,
     fp8_gathered_mqa_topk,
 )
-from sglang_tpu.pallas_export import get_tpu_info_or_none
 
 
 def _select_candidate_tokens(
@@ -56,24 +56,21 @@ def _select_candidate_tokens(
     """Select compact scores and map winners to logical token IDs."""
     if k == 0:
         return jnp.empty((scores.shape[0], 0), jnp.int32)
-    if unordered and streaming_topk.is_supported(
-        scores.shape[1],
-        k,
-        reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(k),
-        logical_block_count=candidates.shape[1],
-    ):
-        return streaming_topk.streaming_topk(
+    if unordered and sparsecore_topk.is_supported(scores.shape[1], k):
+        slots = sparsecore_topk.sparsecore_topk(
             scores,
-            valid_lengths=(
-                None if valid_lengths is None else valid_lengths.reshape(-1, 1)
-            ),
-            logical_blocks=candidates,
             k=k,
+            valid_lengths=valid_lengths,
             exclude_neg_inf=True,
-            unordered=True,
-            reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(k),
             scheduling_group_id=scheduling_group_id,
         )
+        safe_slots = jnp.maximum(slots, 0)
+        logical = (
+            jnp.take_along_axis(candidates, safe_slots // block_size, axis=1)
+            * block_size
+            + safe_slots % block_size
+        )
+        return jnp.where(slots >= 0, logical, -1)
     if unordered:
         values, slots = jax.lax.top_k(scores, k)
         logical = (
@@ -87,7 +84,7 @@ def _select_candidate_tokens(
         + slots % block_size
     )
     _, logical, slots = jax.lax.sort(
-        (~streaming_topk.ordered_bits(scores), logical, slots), dimension=1, num_keys=2
+        (~ordered_bits(scores), logical, slots), dimension=1, num_keys=2
     )
     logical, slots = logical[:, :k], slots[:, :k]
     values = jnp.take_along_axis(scores, slots, axis=1)
@@ -345,31 +342,13 @@ def select_from_prepared_candidates(
     )
 
 
-def _candidate_tie_order(width: int, k: int, logical_block_count: int):
-    """Column runs in the order ``_select_candidate_tokens`` (unordered) takes
-    ties at the k-th score: the SparseCore top-k's scan order, or None (by
-    column, as lax.top_k) where that path falls back."""
-    if not streaming_topk.is_supported(
-        width,
-        k,
-        reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(k),
-        logical_block_count=logical_block_count,
-    ):
-        return None
-    info = get_tpu_info_or_none()
-    if info is None or info.sparse_core is None:
-        return None
-    return streaming_topk.unordered_visit_order(
-        width, k, generation=info.generation, lanes=info.sparse_core.num_lanes
-    )
-
-
 def _score_and_select_fused(
     q, weights, lengths, gathered_candidates, topk, block, context_width, tables
 ):
     """``_score_and_select_candidates`` with the top-k fused into the scorer
     (one call for all rows); IDs come back valid-ascending then -1, ties at
-    the k-th score resolved as the SparseCore top-k resolves them."""
+    the k-th score resolved by lowest column index (matching both
+    ``sparsecore_topk`` and ``lax.top_k``)."""
     keys, block_ids, offsets, valid_queries, block_spans = gathered_candidates
     capacity = block_ids.shape[1] * block
     k = min(topk, context_width, capacity)
@@ -387,7 +366,7 @@ def _score_and_select_fused(
         output_width=capacity,
         k=k,
         block=block,
-        tie_order=_candidate_tie_order(capacity, k, block_ids.shape[1]),
+        tie_order=None,
     )
     return jnp.pad(
         selected, ((0, 0), (0, min(topk, context_width) - k)), constant_values=-1

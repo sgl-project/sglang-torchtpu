@@ -19,7 +19,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.kernels.index_selection import streaming_topk
+from sglang_tpu.kernels.index_selection import sparsecore_topk
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.tuned import (
     PUBLISH_BLOCK_MAX_CLAMPED_CONFIG,
     PUBLISH_BLOCK_MAX_CONFIG,
@@ -292,13 +292,12 @@ def publish_candidate_blocks(
             scheduling_group_id=scheduling_group_id,
             short_slice=_publish_slice(rows),
         ).astype(jnp.int32)
-    elif unordered and blocks >= 2048 and streaming_topk.is_supported(blocks, cand_k):
-        published = streaming_topk.streaming_topk(
+    elif unordered and blocks >= 2048 and sparsecore_topk.is_supported(blocks, cand_k):
+        published = sparsecore_topk.sparsecore_topk(
             block_scores,
-            valid_lengths=jnp.minimum(pl.cdiv(lengths, block_size), blocks),
             k=cand_k,
+            valid_lengths=jnp.minimum(pl.cdiv(lengths, block_size), blocks),
             exclude_neg_inf=True,
-            unordered=False,
             scheduling_group_id=scheduling_group_id,
         )
     else:

@@ -15,11 +15,23 @@ from jax.experimental.pallas import tpu as pltpu
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.kernels.index_selection import streaming_topk
 from sglang_tpu.kernels.index_selection.fp8 import fused_topk
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates import sparse
 from sglang_tpu.models.deepseek_v41.ops import indexer as indexer_ops
 from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+# Non-column 128-aligned visit order exercising custom tie-order boundaries at
+# 8192 and 12288 alongside the default column-order path (visit_order=None).
+_NON_COLUMN_VISIT_16K = (
+    (0, 2048),
+    (6144, 2048),
+    (4096, 2048),
+    (2048, 2048),
+    (14336, 2048),
+    (12288, 2048),
+    (10240, 2048),
+    (8192, 2048),
+)
 
 register_tpu_ci(
     est_time=60,
@@ -37,7 +49,7 @@ def _sc_reference_topk(
     k: int = 512,
     block: int = 8,
 ) -> np.ndarray:
-    """Exact SparseCore streaming_topk(unordered=True) reference sorted ascending."""
+    """Exact tie-ordered top-k reference sorted ascending."""
     flat = scores_2d.reshape(-1)
     bits = flat.astype(np.float32).view(np.int32)
     keys = np.where(bits < 0, bits ^ np.int32(0x7FFFFFFF), bits)
@@ -83,14 +95,14 @@ class TestFusedTopkFast(unittest.TestCase):
             )
 
     def test_v612_bit_exact_vs_sc_and_v324(self):
-        visit_16k = streaming_topk.unordered_visit_order(16384, 512, generation=7)
+        visit_16k = _NON_COLUMN_VISIT_16K
         order_idx = np.concatenate(
             [np.arange(s, s + sz, dtype=np.int32) for s, sz in visit_16k]
         )
         scan_pos = np.empty(16384, dtype=np.int32)
         scan_pos[order_idx] = np.arange(16384, dtype=np.int32)
 
-        def make_runner(fast: bool):
+        def make_runner(fast: bool, visit_order=visit_16k):
             @jax.jit
             def run(scores_4, splits_4, block_ids_4):
                 kb = fused_topk.order_keys(scores_4)
@@ -101,7 +113,7 @@ class TestFusedTopkFast(unittest.TestCase):
                     [tbl[r] for r in range(4)],
                     k=512,
                     block=8,
-                    visit_order=visit_16k,
+                    visit_order=visit_order,
                     fast=fast,
                 )
                 return jnp.stack(
@@ -158,24 +170,30 @@ class TestFusedTopkFast(unittest.TestCase):
         orig_roll = pltpu.roll
         try:
             pltpu.roll = lambda x, shift, axis: jnp.roll(x, shift, axis=axis)
-            run_v324 = make_runner(False)
-            run_v612 = make_runner(True)
-            for name, scores in cases:
-                bids, splits = make_blocks_and_splits()
-                masked = scores.copy()
-                for r in range(4):
-                    valid_cols = np.repeat(bids[r] >= 0, 8).reshape(128, 128)
-                    masked[r] = np.where(valid_cols, masked[r], -np.inf)
-                got_v324 = np.asarray(run_v324(masked, splits, bids))
-                got_v612 = np.asarray(run_v612(masked, splits, bids))
-                for r in range(4):
-                    ref = _sc_reference_topk(masked[r], bids[r], scan_pos)
-                    np.testing.assert_array_equal(
-                        got_v324[r], ref, err_msg=f"V-324 mismatch on {name} row {r}"
-                    )
-                    np.testing.assert_array_equal(
-                        got_v612[r], ref, err_msg=f"V-612 mismatch on {name} row {r}"
-                    )
+            col_pos = np.arange(16384, dtype=np.int32)
+            for visit_order, pos in ((visit_16k, scan_pos), (None, col_pos)):
+                run_v324 = make_runner(False, visit_order=visit_order)
+                run_v612 = make_runner(True, visit_order=visit_order)
+                for name, scores in cases:
+                    bids, splits = make_blocks_and_splits()
+                    masked = scores.copy()
+                    for r in range(4):
+                        valid_cols = np.repeat(bids[r] >= 0, 8).reshape(128, 128)
+                        masked[r] = np.where(valid_cols, masked[r], -np.inf)
+                    got_v324 = np.asarray(run_v324(masked, splits, bids))
+                    got_v612 = np.asarray(run_v612(masked, splits, bids))
+                    for r in range(4):
+                        ref = _sc_reference_topk(masked[r], bids[r], pos)
+                        np.testing.assert_array_equal(
+                            got_v324[r],
+                            ref,
+                            err_msg=f"V-324 mismatch on {name} row {r}",
+                        )
+                        np.testing.assert_array_equal(
+                            got_v612[r],
+                            ref,
+                            err_msg=f"V-612 mismatch on {name} row {r}",
+                        )
         finally:
             pltpu.roll = orig_roll
 
@@ -184,7 +202,7 @@ class TestFusedTopkFast(unittest.TestCase):
         f"jax {jax.__version__}: the TPU7x export targets jax >= 0.11 (pltpu.annotate)",
     )
     def test_tpu7x_export_invariance_and_mosaic_ir(self):
-        visit_16k = streaming_topk.unordered_visit_order(16384, 512, generation=7)
+        visit_16k = _NON_COLUMN_VISIT_16K
         rows = 12
         groups = 6
         q_s = jax.ShapeDtypeStruct((rows, 32, 128), jnp.float8_e4m3fn)

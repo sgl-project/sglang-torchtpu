@@ -35,7 +35,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from sglang_tpu.kernels import scheduling_group
-from sglang_tpu.kernels.index_selection.streaming_topk import (
+from sglang_tpu.kernels.index_selection.block_topk import (
     FP32_BITS,
     ORDERED_NEG_INF,
     RADIX_BITS,
