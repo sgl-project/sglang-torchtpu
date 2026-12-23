@@ -354,20 +354,41 @@ class TestTpuHiCacheIoBackend(CustomTestCase):
                 ):
                     handle_hicache(args)
 
-    def test_dma_backend_refuses_l3_storage(self):
+    @staticmethod
+    def _storage_args(io_backend: str, storage_backend: str) -> ServerArgs:
+        args = _hicache_args(
+            enable_hierarchical_cache=True,
+            hicache_io_backend=io_backend,
+            hicache_mem_layout="page_first_fused",
+            hicache_storage_backend=storage_backend,
+        )
+        # Short-circuit model_config_of(); the pool check is not under test.
+        args._model_config = MagicMock(is_hybrid_swa=False)
+        return args
+
+    def test_dma_backend_serves_file_storage(self):
         for io_backend in ("tpu-sync", "raiden"):
             with self.subTest(io_backend=io_backend):
-                args = _hicache_args(
-                    enable_hierarchical_cache=True,
-                    hicache_io_backend=io_backend,
-                    hicache_mem_layout="page_first_fused",
-                    hicache_storage_backend="file",
+                args = self._storage_args(io_backend, "file")
+                with patch("sglang_tpu.tpu_platform.validate_kv_offload_pools"):
+                    handle_hicache(args)
+                self.assertEqual(
+                    resolution_result(args, "hicache_storage_backend"), "file"
                 )
-                # Short-circuit model_config_of(); the pool check is not under test.
-                args._model_config = MagicMock(is_hybrid_swa=False)
+
+    def test_dma_backend_refuses_storage_it_cannot_serve(self):
+        from sglang_tpu import tpu_dma_hicache
+
+        for io_backend, storage_backend, error in (
+            ("raiden", "mooncake", "only with --hicache-storage-backend file"),
+            ("l2-only", "file", "does not expose its host pages"),
+        ):
+            with self.subTest(io_backend=io_backend, storage=storage_backend):
+                args = self._storage_args(io_backend, storage_backend)
                 with (
+                    patch.dict(tpu_dma_hicache._ENGINES, {"l2-only": MagicMock()}),
                     patch("sglang_tpu.tpu_platform.validate_kv_offload_pools"),
-                    self.assertRaisesRegex(ValueError, "no L3 storage path"),
+                    self.assertRaisesRegex(ValueError, error),
                 ):
                     handle_hicache(args)
 

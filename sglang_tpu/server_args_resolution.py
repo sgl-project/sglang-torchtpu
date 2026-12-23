@@ -89,7 +89,10 @@ def _check_tpu_layout_io(server_args: Any) -> None:
         use_mla_backend,
     )
     from sglang.srt.configs.hybrid_arch import mambaish_config
-    from sglang_tpu.tpu_dma_hicache import is_tpu_dma_hicache_backend
+    from sglang_tpu.tpu_dma_hicache import (
+        is_tpu_dma_hicache_backend,
+        tpu_dma_hicache_has_host_page_access,
+    )
 
     cfg = resolving_view(server_args)
     tpu_dma = is_tpu_dma_hicache_backend(cfg.hicache_io_backend)
@@ -133,12 +136,21 @@ def _check_tpu_layout_io(server_args: Any) -> None:
             )
 
     if tpu_dma and cfg.hicache_storage_backend is not None:
-        raise ValueError(
-            f"{cfg.hicache_io_backend} io backend supports only L2 (TPU<->host) "
-            "offload and has no L3 storage path. Remove --hicache-storage-backend "
-            f"({cfg.hicache_storage_backend!r}) or choose a different "
-            "--hicache-io-backend."
-        )
+        if not tpu_dma_hicache_has_host_page_access(cfg.hicache_io_backend):
+            raise ValueError(
+                f"{cfg.hicache_io_backend} io backend does not expose its host "
+                "pages, so it supports only L2 (TPU<->host) offload. Remove "
+                f"--hicache-storage-backend ({cfg.hicache_storage_backend!r}) or "
+                "choose a different --hicache-io-backend."
+            )
+        if cfg.hicache_storage_backend != "file":
+            # The zero-copy backends address host pages by pointer into a
+            # torch host buffer; a DMA engine's host memory is not one.
+            raise ValueError(
+                f"{cfg.hicache_io_backend} io backend supports L3 storage only "
+                "with --hicache-storage-backend file, got "
+                f"{cfg.hicache_storage_backend!r}."
+            )
 
 
 def _check_host_pool_retraction_io(server_args: Any) -> None:

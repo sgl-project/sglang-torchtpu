@@ -20,6 +20,7 @@ thread and returns poll-only future-events, which serve as the acks and feed a
 from __future__ import annotations
 
 import functools
+import hashlib
 import logging
 import weakref
 from typing import Any, Callable, List, Optional
@@ -174,6 +175,21 @@ class TpuDMAHybridCacheController(HybridCacheController):
         raise NotImplementedError(
             "MTP draft KV offload is not supported on the TPU hybrid HiCache path."
         )
+
+    # ----- storage -------------------------------------------------------------
+
+    def attach_storage_backend(self, *args, **kwargs):
+        # Storage keys carry only the anchor pool's format tag, and the
+        # recurrent-state and other sidecar pages are keyed under it too. Name
+        # every pool's page format there, so a page persisted in another format
+        # misses instead of loading.
+        tags = "|".join(
+            entry.host_pool.page_format_tag() for entry in self.mem_pool_host.entries
+        )
+        self.storage_host_pool.storage_format_tag = (
+            "tpudma-" + hashlib.sha256(tags.encode()).hexdigest()[:16]
+        )
+        super().attach_storage_backend(*args, **kwargs)
 
     # ----- sidecar registration ----------------------------------------------
 
