@@ -75,6 +75,8 @@ def _parse_host_port(addr: str) -> tuple[str, int]:
         port_s = addr[end_bracket + 2 :]
     else:
         host, port_s = addr.rsplit(":", 1)
+        if ":" in host:
+            raise ValueError(f"Invalid relay_next_addr={addr!r}")
     if not host or host.strip() != host or any(ch.isspace() for ch in host):
         raise ValueError(f"Invalid relay_next_addr host in {addr!r}")
     if not port_s.isascii() or not port_s.isdigit():
@@ -337,6 +339,7 @@ class TpuDeltaReceiver:
         self._shutdown = False
         self._in_h2d = False
         self._relay_thread: threading.Thread | None = None
+        self._server_thread: threading.Thread | None = None
         self._server: _ThreadedTCPServer | None = None
 
         receiver = self
@@ -350,18 +353,20 @@ class TpuDeltaReceiver:
             self._server = _ThreadedTCPServer((bind_ip, 0), _Handler)
             host, port = self._server.server_address[:2]
             self._data_addr = f"{host}:{port}"
-            self._server_thread = threading.Thread(
+            server_thread = threading.Thread(
                 target=self._server.serve_forever,
                 name=f"tpu-delta-tcp-{job_name}-{tp_rank}",
                 daemon=True,
             )
-            self._server_thread.start()
-            self._relay_thread = threading.Thread(
+            server_thread.start()
+            self._server_thread = server_thread
+            relay_thread = threading.Thread(
                 target=self._relay_loop,
                 name=f"tpu-delta-relay-{job_name}-{tp_rank}",
                 daemon=True,
             )
-            self._relay_thread.start()
+            relay_thread.start()
+            self._relay_thread = relay_thread
         except BaseException:
             self.shutdown()
             raise
@@ -432,23 +437,26 @@ class TpuDeltaReceiver:
 
     def _validate_relay_next_addr(self, relay_next_addr: Any) -> tuple[str, int]:
         host, port = _parse_host_port(relay_next_addr)
-        if hasattr(self, "_data_addr") and relay_next_addr == self._data_addr:
+        if self._server is not None and (host, port) == tuple(
+            self._server.server_address[:2]
+        ):
             raise ValueError(
                 f"relay_next_addr={relay_next_addr!r} must not equal self data_addr"
             )
         return host, port
 
     def _abort_relay_sock(self, active: _ActiveSync | None = None) -> None:
-        """Signal the relay socket with SHUT_RDWR without closing the fd out from under _relay_loop."""
+        """Shutdown the relay socket and clear its cached address under _relay_sock_lock."""
         with self._relay_sock_lock:
             if active is not None and self._relay_sock_active is not active:
                 return
             sock = self._relay_sock
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+            self._relay_sock_addr = None
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
     def _close_relay_sock(self) -> None:
         with self._relay_sock_lock:
@@ -467,14 +475,21 @@ class TpuDeltaReceiver:
                 pass
 
     def _get_relay_sock(self, addr: str, active: _ActiveSync) -> socket.socket:
-        with self._relay_sock_lock:
-            if self._relay_sock is not None and self._relay_sock_addr == addr:
-                self._relay_sock_active = active
-                return self._relay_sock
-            old = self._relay_sock
-            self._relay_sock = None
-            self._relay_sock_addr = None
-            self._relay_sock_active = None
+        with self._cond:
+            if (
+                self._shutdown
+                or self._active_sync is not active
+                or active.error is not None
+            ):
+                raise RuntimeError("tpu-delta relay aborted before send")
+            with self._relay_sock_lock:
+                if self._relay_sock is not None and self._relay_sock_addr == addr:
+                    self._relay_sock_active = active
+                    return self._relay_sock
+                old = self._relay_sock
+                self._relay_sock = None
+                self._relay_sock_addr = None
+                self._relay_sock_active = None
         if old is not None:
             try:
                 old.close()
@@ -485,14 +500,19 @@ class TpuDeltaReceiver:
         sock = socket.create_connection((host, port), timeout=connect_timeout)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.settimeout(self._transfer_timeout_s)
-        with self._relay_sock_lock:
-            if self._shutdown:
+        with self._cond:
+            if (
+                self._shutdown
+                or self._active_sync is not active
+                or active.error is not None
+            ):
                 sock.close()
-                raise RuntimeError("tpu-delta receiver shutting down during relay")
-            self._relay_sock = sock
-            self._relay_sock_addr = addr
-            self._relay_sock_active = active
-            return sock
+                raise RuntimeError("tpu-delta relay aborted during connect")
+            with self._relay_sock_lock:
+                self._relay_sock = sock
+                self._relay_sock_addr = addr
+                self._relay_sock_active = active
+                return sock
 
     def _relay_loop(self) -> None:
         while True:
@@ -521,6 +541,7 @@ class TpuDeltaReceiver:
                     )
                 hops_prefix = RELAY_HOPS_STRUCT.pack(item.next_hops)
                 if isinstance(item, _RelayShard):
+                    stale = False
                     with self._tensor_locks[item.name]:
                         with self._cond:
                             if (
@@ -528,20 +549,31 @@ class TpuDeltaReceiver:
                                 or self._active_sync is not active
                                 or active.error is not None
                             ):
-                                continue
-                        mirror_tensor = self._mirror[item.name]
-                        dst = (
-                            mirror_tensor
-                            if item.dst_slice is None
-                            else mirror_tensor.narrow(*item.dst_slice)
-                        )
-                        raw = (
-                            dst.contiguous()
-                            .reshape(-1)
-                            .view(torch.uint8)
-                            .numpy()
-                            .tobytes()
-                        )
+                                stale = True
+                        if not stale:
+                            mirror_tensor = self._mirror[item.name]
+                            dst = (
+                                mirror_tensor
+                                if item.dst_slice is None
+                                else mirror_tensor.narrow(*item.dst_slice)
+                            )
+                            if dst.is_contiguous():
+                                raw: bytes | memoryview = (
+                                    dst.reshape(-1).view(torch.uint8).numpy().tobytes()
+                                )
+                            else:
+                                raw = memoryview(
+                                    dst.contiguous()
+                                    .reshape(-1)
+                                    .view(torch.uint8)
+                                    .numpy()
+                                )
+                    if stale:
+                        with self._relay_sock_lock:
+                            close_stale = self._relay_sock_active is active
+                        if close_stale:
+                            self._close_relay_sock()
+                        continue
                     header = encode_shard_header(item.meta, prefix=hops_prefix)
                     write_frame(
                         self._get_relay_sock(addr, active),
@@ -914,26 +946,28 @@ class TpuDeltaReceiver:
                 raise
             t_dec = time.perf_counter()
 
-        with self._cond:
-            if self._active_sync is not active:
-                raise RuntimeError(
-                    f"Shard for {name!r} arrived after active sync ended"
-                )
-            active.shards_received += 1
-            active.wire_bytes += len(payload)
-            active.decode_s += t_dec - t_ver
-            active.verify_s += t_ver - t0
-            active.dirty_names.add(name)
-            if active.is_full:
-                active.coverage[name].mark(dst_slice)
-            if relay_hops_left is not None and relay_hops_left > 0:
-                active.relay_pending += 1
-                self._relay_queue.put(
-                    _RelayShard(
-                        active, relay_hops_left - 1, name, dst_slice, dict(meta)
+            with self._cond:
+                if self._active_sync is not active:
+                    raise RuntimeError(
+                        f"Shard for {name!r} arrived after active sync ended"
                     )
+                active.shards_received += 1
+                active.wire_bytes += len(payload) + (
+                    RELAY_HOPS_STRUCT.size if relay_hops_left is not None else 0
                 )
-            self._cond.notify_all()
+                active.decode_s += t_dec - t_ver
+                active.verify_s += t_ver - t0
+                active.dirty_names.add(name)
+                if active.is_full:
+                    active.coverage[name].mark(dst_slice)
+                if relay_hops_left is not None and relay_hops_left > 0:
+                    active.relay_pending += 1
+                    self._relay_queue.put(
+                        _RelayShard(
+                            active, relay_hops_left - 1, name, dst_slice, dict(meta)
+                        )
+                    )
+                self._cond.notify_all()
 
     def _h2d_chunk(self, names: list[str]) -> list[tuple[str, torch.Tensor]]:
         weights: list[tuple[str, torch.Tensor]] = []
@@ -1125,11 +1159,13 @@ class TpuDeltaReceiver:
             except OSError:
                 pass
         server, self._server = self._server, None
+        server_thread, self._server_thread = self._server_thread, None
         if server is not None:
-            try:
-                server.shutdown()
-            except Exception:
-                pass
+            if server_thread is not None:
+                try:
+                    server.shutdown()
+                except Exception:
+                    pass
             try:
                 server.server_close()
             except Exception:

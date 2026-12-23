@@ -1653,8 +1653,16 @@ class TestTpuDeltaReceiver(CustomTestCase):
             r0.install(target_version=2, timeout_s=2.0)
         self.assertIsNone(r0.committed_version)
 
-        # Overlapping slice is rejected before mutating the mirror or relaying.
+        # Overlapping slice is rejected before marking coverage or relaying downstream.
         r0.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=3,
+            is_full=True,
+            expected_senders=[0],
+            relay_next_addr=r1.data_addr,
+        )
+        r1.begin_receive(
             stream_id=stream_id,
             base_version=gap_byteplane.FULL_BASE_VERSION,
             target_version=3,
@@ -1671,21 +1679,80 @@ class TestTpuDeltaReceiver(CustomTestCase):
             "encoding": gap_byteplane.ENCODING_FULL_RAW,
             "adler32": gap_byteplane.adler32_u32(raw_half),
         }
+        half_bad = (half + 1).contiguous()
+        raw_half_bad = _u8(half_bad).tobytes()
+        half_bad_meta = {**half_meta, "adler32": gap_byteplane.adler32_u32(raw_half_bad)}
         with socket.create_connection((h0, int(p0))) as sock:
-            for _ in range(2):
-                gap_byteplane.write_frame(
-                    sock,
-                    msg_type=gap_byteplane.MSG_RELAY_SHARD,
-                    stream_id_bytes=sid_bytes,
-                    base_version=gap_byteplane.FULL_BASE_VERSION,
-                    target_version=3,
-                    payload=gap_byteplane.encode_shard_header(
-                        half_meta, prefix=gap_byteplane.RELAY_HOPS_STRUCT.pack(0)
-                    ),
-                    body=raw_half,
-                )
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_SHARD,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=3,
+                payload=gap_byteplane.encode_shard_header(
+                    half_meta, prefix=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
+                ),
+                body=raw_half,
+            )
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_SHARD,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=3,
+                payload=gap_byteplane.encode_shard_header(
+                    half_bad_meta, prefix=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
+                ),
+                body=raw_half_bad,
+            )
         with self.assertRaisesRegex(RuntimeError, "Overlapping slice"):
             r0.install(target_version=3, timeout_s=2.0)
+        self.assertTrue(torch.equal(r0._mirror["w"][:2], half))
+        with self.assertRaises(TimeoutError):
+            r1.install(target_version=3, timeout_s=0.3)
+
+        # Recovery immediately after relaying shard 1 to r1 and failing locally must reconnect cleanly
+        # to the SAME r1.data_addr (regression: _abort_relay_sock must clear _relay_sock_addr).
+        r0.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=4,
+            is_full=True,
+            expected_senders=[0],
+            relay_next_addr=r1.data_addr,
+        )
+        r1.begin_receive(
+            stream_id=stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=4,
+            is_full=True,
+            expected_senders=[0],
+        )
+        with socket.create_connection((h0, int(p0))) as sock:
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_SHARD,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=4,
+                payload=gap_byteplane.encode_shard_header(
+                    full_meta, prefix=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
+                ),
+                body=raw_full,
+            )
+            gap_byteplane.write_frame(
+                sock,
+                msg_type=gap_byteplane.MSG_RELAY_DONE,
+                stream_id_bytes=sid_bytes,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=4,
+                payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
+                + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
+            )
+        self.assertTrue(torch.equal(dict(r0.install(target_version=4, timeout_s=5.0))["w"], full))
+        self.assertTrue(torch.equal(dict(r1.install(target_version=4, timeout_s=5.0))["w"], full))
+        self.assertEqual(r0.committed_version, 4)
+        self.assertEqual(r1.committed_version, 4)
 
         # Relay send failure after a mutated mirror clears committed_version, and recovery full sync succeeds.
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_sock:
@@ -1694,7 +1761,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
         r0.begin_receive(
             stream_id=stream_id,
             base_version=gap_byteplane.FULL_BASE_VERSION,
-            target_version=4,
+            target_version=5,
             is_full=True,
             expected_senders=[0],
             relay_next_addr=dead_addr,
@@ -1705,7 +1772,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 msg_type=gap_byteplane.MSG_RELAY_SHARD,
                 stream_id_bytes=sid_bytes,
                 base_version=gap_byteplane.FULL_BASE_VERSION,
-                target_version=4,
+                target_version=5,
                 payload=gap_byteplane.encode_shard_header(
                     full_meta, prefix=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
                 ),
@@ -1716,19 +1783,19 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 msg_type=gap_byteplane.MSG_RELAY_DONE,
                 stream_id_bytes=sid_bytes,
                 base_version=gap_byteplane.FULL_BASE_VERSION,
-                target_version=4,
+                target_version=5,
                 payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
                 + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
             )
         with self.assertRaises(RuntimeError):
-            r0.install(target_version=4, timeout_s=5.0)
+            r0.install(target_version=5, timeout_s=5.0)
         self.assertIsNone(r0.committed_version)
 
-        # Recovery full sync on v=5 succeeds cleanly.
+        # Recovery full sync on v=6 succeeds cleanly.
         r0.begin_receive(
             stream_id=stream_id,
             base_version=gap_byteplane.FULL_BASE_VERSION,
-            target_version=5,
+            target_version=6,
             is_full=True,
             expected_senders=[0],
             relay_next_addr=r1.data_addr,
@@ -1736,7 +1803,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
         r1.begin_receive(
             stream_id=stream_id,
             base_version=gap_byteplane.FULL_BASE_VERSION,
-            target_version=5,
+            target_version=6,
             is_full=True,
             expected_senders=[0],
         )
@@ -1746,7 +1813,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 msg_type=gap_byteplane.MSG_RELAY_SHARD,
                 stream_id_bytes=sid_bytes,
                 base_version=gap_byteplane.FULL_BASE_VERSION,
-                target_version=5,
+                target_version=6,
                 payload=gap_byteplane.encode_shard_header(
                     full_meta, prefix=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
                 ),
@@ -1757,14 +1824,20 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 msg_type=gap_byteplane.MSG_RELAY_DONE,
                 stream_id_bytes=sid_bytes,
                 base_version=gap_byteplane.FULL_BASE_VERSION,
-                target_version=5,
+                target_version=6,
                 payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
                 + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
             )
-        self.assertTrue(torch.equal(dict(r0.install(target_version=5, timeout_s=5.0))["w"], full))
-        self.assertTrue(torch.equal(dict(r1.install(target_version=5, timeout_s=5.0))["w"], full))
-        self.assertEqual(r0.committed_version, 5)
-        self.assertEqual(r1.committed_version, 5)
+        self.assertTrue(torch.equal(dict(r0.install(target_version=6, timeout_s=5.0))["w"], full))
+        self.assertTrue(torch.equal(dict(r1.install(target_version=6, timeout_s=5.0))["w"], full))
+        self.assertEqual(r0.committed_version, 6)
+        self.assertEqual(r1.committed_version, 6)
+
+        # Unbracketed multi-colon hosts and non-canonical self-loop addresses are rejected.
+        with self.assertRaises(ValueError):
+            r0._validate_relay_next_addr("::1:12345")
+        with self.assertRaises(ValueError):
+            r0._validate_relay_next_addr(f"{h0}:0{p0}")
 
 
 def _run_capture(fn, out: list[BaseException]) -> None:
