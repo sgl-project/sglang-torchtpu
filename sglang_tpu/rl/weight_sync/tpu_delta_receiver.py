@@ -1326,6 +1326,11 @@ class TpuDeltaReceiver:
             raise commit_error
 
         with self._cond:
+            if self._shutdown:
+                self._committed_version = None
+                raise RuntimeError(
+                    f"tpu-delta receiver {self._job_name}/{self._tp_rank} shut down during H2D"
+                )
             self._stream_id = stream_id
             self._committed_version = target_version
 
