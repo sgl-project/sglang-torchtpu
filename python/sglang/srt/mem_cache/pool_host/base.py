@@ -410,6 +410,11 @@ class HostKVCache(abc.ABC):
     # Names this pool's page byte format in storage keys when it has one of its
     # own, so pages persisted in another format miss instead of loading.
     storage_format_tag: Optional[str] = None
+    # Under decode context parallelism, whether get_data_page and
+    # set_from_flat_data_page take a logical page start and move this rank's
+    # own page of it (or its state slot), so L3 keys it by the rank's shard
+    # without the MLA host pool's physical translation.
+    stores_dcp_rank_pages = False
 
     def __init__(
         self,

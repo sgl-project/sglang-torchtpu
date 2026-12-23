@@ -408,6 +408,10 @@ class TpuDMAHostKVPool(HostKVCache):
     _dcp_pages: int = 1
     draft_transfer: Optional[TpuDMAKVTransfer] = None
     _storage_tag: Optional[str] = None
+    # A storage page is the engine's host page: under decode context
+    # parallelism this rank's stripe of the widened page (a recurrent-state
+    # pool's slot), which L3 keys by the rank's shard.
+    stores_dcp_rank_pages = True
 
     def __init__(
         self,
@@ -754,16 +758,18 @@ class TpuDMAHostKVPool(HostKVCache):
         self._storage_tag = tag
 
     def page_format_tag(self) -> str:
+        """Raises ``NotImplementedError`` when the pool has no storage page.
+        Storage names the format when it attaches, so that refuses it there."""
+        if self.draft_transfer is not None:
+            # An unsharded draft under decode context parallelism keeps its
+            # widened page in dcp_size pages of its own engine.
+            raise NotImplementedError(
+                "L3 storage does not cover a separately paged draft pool"
+            )
         return f"tpudma-{self.io_backend}-{self.transfer.page_format_tag()}"
 
     def _storage_page(self, index) -> int:
         """A storage page's first host token index -> its engine host page."""
-        if self.draft_transfer is not None:
-            # Separately paged drafts exist only under decode context
-            # parallelism, where core keeps L3 storage off this pool.
-            raise NotImplementedError(
-                "L3 storage does not cover a separately paged draft pool"
-            )
         page = int(index) // self.page_size
         if self._host_page_translator is not None:
             (page,) = self._host_page_translator([page])

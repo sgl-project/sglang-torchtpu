@@ -401,8 +401,9 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
     """Reject a host pool that HiCache L3 cannot store under DCP.
 
     The DCP L3 path stores one physical page per logical page on each rank, so
-    every pool besides the MLA anchor must be either per-slot state or sharded
-    by the same DCP rows as the anchor.
+    every pool besides the MLA anchor must be either per-slot state, sharded
+    by the same DCP rows as the anchor, or a pool that stores its own rank's
+    pages (``HostKVCache.stores_dcp_rank_pages``).
     """
     from sglang.srt.layers.dcp.layout import dsa_shards_index_k
     from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
@@ -410,7 +411,7 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
     from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 
     pool = entry.host_pool
-    if pool is anchor:
+    if pool is anchor or getattr(pool, "stores_dcp_rank_pages", False):
         return
     if entry.name == PoolName.MAMBA and isinstance(pool, MambaPoolHost):
         return  # KDA state: one slot per key
@@ -814,7 +815,9 @@ class HiCacheController:
                 raise NotImplementedError(
                     "HiCache L3 with DCP requires file or Mooncake storage."
                 )
-            if (
+            # A pool that pages its own rank's share needs no MLA translation.
+            rank_pages = getattr(self.storage_host_pool, "stores_dcp_rank_pages", False)
+            if not rank_pages and (
                 not isinstance(self.storage_host_pool, MLATokenToKVPoolHost)
                 or self.storage_host_pool.kv_buffer is None
             ):
@@ -824,7 +827,7 @@ class HiCacheController:
             if self.mem_pool_host is not self.storage_host_pool:
                 for entry in self.mem_pool_host.entries:
                     check_dcp_l3_extra_pool(entry, self.storage_host_pool)
-            if self.storage_host_pool.layout not in (
+            if not rank_pages and self.storage_host_pool.layout not in (
                 "layer_first",
                 "page_first",
                 "page_first_direct",
