@@ -670,15 +670,16 @@ class TestDSV4TPUPatches(CustomTestCase):
         self.assertFalse(torch.equal(plain[1], x[1]))
 
     def test_encoder_replay_hook_keeps_decoder_replay_off(self):
-        """The validator runs with get_platform reporting CUDA, where it turns
-        decoder SWA bounded replay on by default; the TPU attention backend has
-        none, so an unset flag is declared off first and an explicit one kept."""
+        """Under the CUDA spoof the validator defaults decoder SWA bounded
+        replay on; TPU declares an unset flag off, and hides an explicit flag
+        from the CUDA validator while keeping it set on the server args."""
         from unittest import mock
 
         from sglang.srt.arg_groups import deepseek_v4_hook as validator
         from sglang_tpu.models.deepseek_v41.hooks import allow_tpu_dsv41_encoder_replay
 
         seen = []
+        resolved = []
 
         def original(server_args):
             cfg = validator.resolving_view(server_args)
@@ -701,7 +702,11 @@ class TestDSV4TPUPatches(CustomTestCase):
                     enable_decoder_swa_bounded_replay=decoder,
                 )
                 allow_tpu_dsv41_encoder_replay(original, args)
-        self.assertEqual(seen, [(True, False), (True, True)])
+                resolved.append(
+                    validator.resolving_view(args).enable_decoder_swa_bounded_replay
+                )
+        self.assertEqual(seen, [(True, False), (True, False)])
+        self.assertEqual(resolved, [False, True])
 
     def test_hc_split_sinkhorn_runs_the_torch_reference_off_cuda(self):
         """Off CUDA the TileLang sinkhorn is replaced by the torch reference with

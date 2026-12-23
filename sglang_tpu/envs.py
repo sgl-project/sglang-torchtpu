@@ -25,6 +25,20 @@ __all__ = ["TpuEnvs", "envs"]
 EnvField._allow_set_name = True
 
 
+class _MegaV4BundledEnvBool(EnvBool):
+    """EnvBool that falls back to SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE when unset.
+
+    Explicitly setting the individual env var to 0 or 1 always takes precedence.
+    """
+
+    def get(self) -> bool:
+        if super().get():
+            return True
+        if self.is_set():
+            return False
+        return bool(envs.SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE.get())
+
+
 class TpuEnvs:
     # Parent-selected rendezvous port for the host-wide DP replica process group.
     SGLANG_TPU_DP_SESSION_PORT = EnvInt(None)
@@ -1240,6 +1254,157 @@ class TpuEnvs:
     # compiled-graph or Pallas changes).
     SGLANG_TPU_DSV41_EXTEND_HOST_FAST = EnvBool(False)
 
+    # DeepSeek-V4.1 modeling, compile policy, and kernel foundation flags
+    # DSV4.1 direct tracer: bake the allow-listed small (< 64 KB) static model
+    # tensors (mHC base/scale, norm weights, attention sinks, per-channel scales,
+    # router bias) into every compiled graph as constants, so launches stop
+    # binding them (bake_small_constants.py). Refuses online weight updates.
+    SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS = EnvBool(False)
+    # DeepSeek-V4.1 under attention DP at attention TP 1: split the LM head over
+    # the vocab across the ranks (models/deepseek_v41/vocab_parallel_head.py),
+    # equal up to BF16 rounding; setups it cannot serve keep the whole head.
+    SGLANG_TPU_ENABLE_DSV41_VOCAB_PARALLEL_HEAD = EnvBool(False)
+    # With the vocab-parallel head: hold the slice also in FP8 e4m3 with one FP32
+    # scale per vocab row (quantized at load) and score per-row FP8-quantized head
+    # rows against it (target verify + DSpark draft heads; the Markov head keeps
+    # the BF16 slice). Halves the slice's streamed bytes. Numerics change (FP8):
+    # needs an accuracy check.
+    # Under the TP8 layout the FP8 head scores the TP group's first rank's rows, as
+    # the BF16 head does.
+    SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8 = EnvBool(False)
+    # With VOCAB_PARALLEL_FP8, eligible greedy target verifies (real serving and
+    # simulated acceptance alike; all requests greedy with no logprobs, penalties,
+    # logit_bias, custom logit processors, or grammar) return only each row's
+    # top-1 token. Non-greedy or ineligible batches fall back to full logits.
+    # False disables the top-1 verify op altogether.
+    SGLANG_TPU_DSV41_VERIFY_TOP1 = EnvBool(True)
+    # With VERIFY_TOP1: True takes the top-1 verify in real serving as well, for
+    # eligible greedy batches only, with the attention-DP vote on whether any rank
+    # samples and the width-1 greedy accept warmup. False (default) keeps the
+    # top-1 verify to simulated real-draft-token acceptance, where every verify
+    # of the width-1 head reads only the top-1.
+    SGLANG_TPU_DSV41_VERIFY_TOP1_PRODUCTION = EnvBool(False)
+    # DSV4.1 FP8 vocab-parallel head: score each row group with one 3-D
+    # dot_general straight into [groups, rows, V/W] instead of a 2-D dot plus a
+    # reshape, whose vocab-major output XLA copies. Same contraction and scale
+    # order (bitwise). Read at trace time.
+    SGLANG_TPU_DSV41_VOCAB_HEAD_3D_DOT = EnvBool(False)
+    # With VOCAB_PARALLEL_FP8 under the TP8 layout (one attention-TP group over the
+    # world), the verify's top-1 head scores this rank's own FP8 head rows instead
+    # of all-to-alling every rank's rows and scales to keep rank 0's copy. Bitwise
+    # equal while every rank holds the same head rows (the TP8 residual is
+    # replicated); other layouts ignore it. Read at load; the op name carries it.
+    SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS = EnvBool(False)
+    # With VOCAB_PARALLEL_FP8 + VERIFY_TOP1 + HEAD_TOP1_LOCAL_ROWS under TP8 (tp == world):
+    # run the fused Pallas FP8 LM head with online (max, argmax) reduction in Vregs
+    # (zero HBM logit write) and 96B in-kernel remote DMA exchange across the 8 TP8 ranks.
+    # Default off; inert unless HEAD_TOP1_LOCAL_ROWS is active.
+    SGLANG_TPU_DSV41_HEAD_TOP1_PALLAS = EnvBool(False)
+    # DSV4.1 TP8 layout: the prompt's first token (extend / mixed-prompt sampling)
+    # is drawn from hash-based uniforms keyed by a per-worker extend counter and the
+    # DP group (every rank of the TP group holds both), instead of each rank's
+    # device RNG, so the group agrees without the SPEC_TARGET broadcast, which is
+    # then skipped on every rank (default off; the rank check still detects a
+    # divergence).
+    SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC = EnvBool(False)
+    # Under a server-wide deferring eager mode (DEFER_AND_FUSE), launch a forward's
+    # prep (local non-padded count, padding, DP counts, id clamp, embedding) as one
+    # program at the end of prepare_forward_batch (only its still-deferred outputs),
+    # instead of whatever else is pending at the forward's execute. Graph precompile
+    # replays it: it launches its dummy batch's source fields (serving's are
+    # buffers, not folded constants), then derives the rest in serving's order, so
+    # startup compiles the prep programs serving runs.
+    SGLANG_TPU_DSV41_LAUNCH_PREP_CUT = EnvBool(False)
+    # A HOST_PADDED (spec worker) extend keeps its prompt tokens on the host and
+    # pads its per-request rows from their host mirrors (orig_seq_lens, which
+    # direct compile ignores, is dropped), so the device sees bucket shapes only,
+    # not programs keyed by the prompt length or request count. Graph precompile
+    # takes the same host path for its extend dummies.
+    SGLANG_TPU_DSV41_HOST_PAD_PREP = EnvBool(False)
+    # DSV4.1 attention DP: run the id clamp of a decode / spec forward's outside-graph
+    # embedding as one program, not 5, so the eager programs between the verify and
+    # the drafter stay under PJRT's 32 in flight. The embedding gather stays apart.
+    SGLANG_TPU_DSV41_FUSED_ID_CLAMP = EnvBool(False)
+    # With FUSED_ID_CLAMP: an extend's (or MIXED step's) id clamp runs as one
+    # program too, when its ids are already a padded buffer (per-op mode: the
+    # padding launched), so the program is keyed by the token bucket, not the
+    # prompt length. Each bucket is compiled by the EXTEND warmup; after warmup
+    # only warmed buckets fuse. Same ids. Read at policy init.
+    SGLANG_TPU_DSV41_FUSED_ID_CLAMP_EXTEND = EnvBool(False)
+    # DeepSeek-V4.1 under attention DP: gather token embeddings inside the compiled
+    # target and draft forwards with an exact row-DMA kernel instead of an eager
+    # embedding program before each forward. Bitwise. Read at policy init.
+    SGLANG_TPU_DSV41_EMBED_ROWS = EnvBool(False)
+    # Validation: at install, compare the row-gather kernel with an eager gather on
+    # the real table on every rank and log mismatching rows.
+    SGLANG_TPU_DSV41_EMBED_ROWS_CHECK = EnvBool(False)
+    # EMBED_ROWS applies to graphs of at most this many (padded) tokens: decode /
+    # verify buckets; larger extends keep the eager lookup.
+    SGLANG_TPU_DSV41_EMBED_ROWS_MAX_TOKENS = EnvInt(384)
+    # With ACCEPT_IN_WRITER (DSpark, DSV4.1 direct tracer, no relay pad): a busy
+    # decode step's draft KV writer (fused accept, KV write, packed result) runs
+    # at the end of the target verify program (the split cut's tail) instead of
+    # as its own program: one program boundary per busy step fewer. The same op
+    # bodies on the same values, so the same results; one more verify form per
+    # (variant, bucket) at boot. Rank-check steps, unfusable accepts and idle
+    # steps keep the separate writer. Off: no change (call structure, keys,
+    # warmups, metadata pytree).
+    SGLANG_TPU_DSV41_WRITER_IN_TAIL = EnvBool(False)
+    # Decoder SWA bounded replay row rule (models/deepseek_v41/decoder_replay.py):
+    # "chunk" (default: each extend's last window, core late_layer_tail_layout,
+    # as GPU SGLang) or "prompt" (each prompt's last window, as in CED prefill).
+    SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS = EnvStr("chunk")
+    # Decoder SWA bounded replay: bring the decoder rows back to the full layout
+    # by a gather over a host-built inverse map (default) rather than a scatter.
+    # 0 keeps the scatter (for A/B only).
+    SGLANG_TPU_DSV41_TAIL_GATHER_SCATTER = EnvBool(True)
+    # Decoder SWA bounded replay: above 512 tokens the decoder row bucket is
+    # never the token bucket (no "decT" program). The decoder layers' gathered
+    # candidate K grows ~4.33 MB per decoder row; decT at 4096 tokens is 17.7 GB,
+    # over the SparseCore 16 GiB per-tensor cap. Such buckets use 128/256/512
+    # only and raise above 512 rows; boot requires --prefill-max-requests <= 4
+    # (<= 128 decoder rows per request).
+    SGLANG_TPU_DSV41_DECODER_TAIL_CAP = EnvBool(False)
+    # Decoder SWA bounded replay: start the decoder tail at the last kv_source layer
+    # (core's boundary) instead of after it. That layer's compressed KV
+    # and index K are written for every row first (write_tail_source_kv); its
+    # attention, selection, MoE and mHC then run on the tail rows only. Read at
+    # plugin load (it registers the HcState.materialized hook) and at model init;
+    # set it before the plugin loads (model init refuses it otherwise).
+    SGLANG_TPU_DSV41_TAIL_AT_SOURCE = EnvBool(False)
+    # DeepSeek-V4.1 decoder tail (DecoderTail.rows): gather the rows of a 3-D
+    # tensor (the [T, 4, D] residual) on its flat [T, 4 * D] view, then view the
+    # result as [rows, 4, D]. The residual is a 3-D view of a 2-D buffer; gathering
+    # the 3-D view makes TorchTPU copy the whole residual into a 3-D layout first.
+    # A row gather: bitwise.
+    SGLANG_TPU_DSV41_MHC_TAIL_GATHER_FLAT = EnvBool(False)
+    # DSV4.1 Pallas mesh check (fused_ep_mesh_check; every get_pallas_mesh builder): 0 off,
+    # 1 log, 2 raise when the mesh is not rank-aligned (a device listed twice, mesh
+    # position i not the runtime's device for rank i, not world-sized) or a chip-grouped
+    # site's mesh splits a chip. A non-ascending placement is valid and only logged.
+    SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK = EnvInt(0)
+    # DeepSeek-V4.1 chat prompts: encode each long text segment as pieces cut where
+    # the pre-tokenizer provably splits (a newline followed by an ASCII letter), all
+    # pieces in one encode_batch_fast call, so one long prompt encodes on several
+    # cores instead of one (bitwise-identical ids; parallel_prompt_encode.py). A
+    # version gate and a startup self-check can still turn it off (logged as
+    # site=parallel_prompt_encode used=False). Read when the plugin hooks are built;
+    # False registers nothing.
+    SGLANG_TPU_DSV41_PARALLEL_PROMPT_ENCODE = EnvBool(False)
+    # Target piece size in characters: a piece ends at the first safe cut at or
+    # after this many characters (a segment with no such cut stays whole).
+    SGLANG_TPU_DSV41_PARALLEL_PROMPT_ENCODE_CHUNK_CHARS = EnvInt(8192)
+    # With SGLANG_TPU_DP_SYNC_SHM: build, exchange and read the scheduler's MLP-sync
+    # rows as Python ints instead of torch tensors (hooks/mlp_sync_pyints.py). The
+    # gathered values and the exchanges are the same; only the host glue changes.
+    SGLANG_TPU_DSV41_MLP_SYNC_PYINTS = EnvBool(False)
+    # Preset enabling the verified bitwise mega-v4/v5 kernel wins in one env var
+    # (including SGLANG_TPU_DSV41_HEAD_TOP1_PALLAS). Individual flags explicitly
+    # set to 0 or 1 take precedence over the bundle. Does NOT enable
+    # HOST_CEILING_CUT or INGEST_STRIDE. Keyed in compile_cache and
+    # lowered_graph_cache (changes compiled kernels). Default off.
+    SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE = EnvBool(False)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(
@@ -1255,6 +1420,20 @@ def dev_int(field: EnvInt, default: int) -> int:
     """A kernel-sweep knob: its value if set, else the tuned default."""
     value = field.get()
     return default if value is None else value
+
+
+def mega_v4_bitwise_flag(field: EnvBool) -> bool:
+    """Resolve one of the verified bitwise kernel switches, falling back to
+    ``SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE`` when the individual flag is
+    unset.
+
+    Explicitly setting the individual flag (``=1`` or ``=0``) always wins.
+    """
+    if field.get():
+        return True
+    if field.is_set():
+        return False
+    return bool(envs.SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE.get())
 
 
 def host_ceiling_cut_enabled() -> bool:

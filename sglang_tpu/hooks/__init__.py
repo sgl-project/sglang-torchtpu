@@ -112,6 +112,7 @@ from sglang_tpu.hooks.mhc import (
     wire_hc_ffn_post_pre,
 )
 from sglang_tpu.hooks.mlp_sync_cache import hook_specs as mlp_sync_cache_hooks
+from sglang_tpu.hooks.mlp_sync_pyints import hook_specs as mlp_sync_pyints_hooks
 from sglang_tpu.hooks.moe_fused_ep import hook_specs as moe_fused_ep_hooks
 from sglang_tpu.hooks.moe_topk import (
     biased_grouped_topk,
@@ -172,6 +173,9 @@ from sglang_tpu.hooks.twolevel_allreduce import (
 from sglang_tpu.hooks.verify_scalar_cache import hook_specs as verify_scalar_cache_hooks
 from sglang_tpu.kv_pool_host import register_unified_hicache_strategy
 from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
+from sglang_tpu.models.deepseek_v41.parallel_prompt_encode import (
+    hook_specs as dsv41_parallel_prompt_encode_hooks,
+)
 from sglang_tpu.models.inkling2_small.hooks import (
     inkling2_attn_backend,
     inkling2_swa_kv_pool,
@@ -631,6 +635,9 @@ HOOKS.extend(chunk_grid_hooks())
 # DP routing by pending uncached prompt tokens (pass-through unless
 # SGLANG_TPU_DP_PROMPT_BACKLOG_MARGIN > 0).
 HOOKS.extend(dp_prompt_backlog_hooks())
+# DSV4.1 chat prompts: parallel prompt encode (only with
+# SGLANG_TPU_DSV41_PARALLEL_PROMPT_ENCODE).
+HOOKS.extend(dsv41_parallel_prompt_encode_hooks())
 # Prefill attention-work cap while any DP rank decodes, and shortest-prefill-first
 # (pass-through unless SGLANG_DP_ATTN_WORK_CAP > 0 / SGLANG_PREFILL_SPF=1).
 HOOKS.extend(attn_work_cap_hooks())
@@ -673,6 +680,10 @@ if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
 
 # After dsv4_hooks: the V4.1 pool hooks must be the outer wrapper.
 HOOKS.extend(dsv41_hooks())
+# MLP-sync rows on Python ints (only with SGLANG_TPU_DSV41_MLP_SYNC_PYINTS). After
+# dsv41_hooks: it wraps decoder_replay_sync's AFTER hook on all_gather and sets
+# that hook's field itself.
+HOOKS.extend(mlp_sync_pyints_hooks())
 # Cheaper Scheduler._forward_isolation (opt-in SGLANG_TPU_LEAN_FORWARD_ISOLATION).
 HOOKS.extend(lean_forward_isolation_hooks())
 
