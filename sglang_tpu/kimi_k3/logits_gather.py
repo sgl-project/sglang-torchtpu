@@ -38,8 +38,8 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-# One decode token's logits shard; larger payloads keep the wrapped gatherer.
-_MAX_SHARD_BYTES = 256 * 1024
+# Up to 48 DFlash verify rows (e.g. bs=6xW=8 or bs=12xW=4: 48 * 5120 * 2B = 480 KB); larger payloads keep the wrapped gatherer.
+_MAX_SHARD_BYTES = 512 * 1024
 
 
 class _AllReduceLogitsGatherer:
@@ -76,7 +76,7 @@ class _OneshotLogitsGatherer:
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         if not (
             x.dim() == 2
-            and x.shape[0] == 1
+            and 1 <= x.shape[0] <= 48
             and x.dtype == torch.bfloat16
             and x.shape[1] % 128 == 0
             and x.numel() * x.element_size() <= _MAX_SHARD_BYTES
@@ -84,13 +84,16 @@ class _OneshotLogitsGatherer:
             return self.orig(x)
         from sglang_tpu.oneshot_collectives import oneshot_all_gather
 
+        m, n = x.shape
         out = oneshot_all_gather(
             x.contiguous(),
             rank_input=self.holder._tpu_logits_tp_rank,
             world_size=self.world,
         )
-        # [world, 1, n] in TP-rank order -> [1, world * n] (gather along dim -1).
-        return out.reshape(1, self.world * x.shape[1])
+        # [world * m, n] in TP-rank order -> [m, world * n] (gather along dim -1).
+        if m == 1:
+            return out.reshape(1, self.world * n)
+        return out.reshape(self.world, m, n).permute(1, 0, 2).reshape(m, self.world * n)
 
 
 def plain_tp_logits_gather(lp) -> bool:
