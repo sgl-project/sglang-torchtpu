@@ -373,7 +373,8 @@ def scratch_vmem_bytes(cfg: DFlash2MKConfig) -> int:
     rope_batch = 1 if cfg.bs == 1 else min(b_tile, 16)
     b_per_ar = 1 if cfg.bs == 1 else (r_chunk // TPU_SUBLANES)
     pref_slots = 1 if cfg.bs == 1 else b_tile
-    walk_wave = 1 if cfg.bs == 1 else min(b_tile, 4)
+    walk_wave = 1 if cfg.bs == 1 else min(b_tile, 8)
+    r_chunk_pad16 = ((r_chunk + 15) // 16) * 16
 
     total = 0
     # 4-slot weight ring: (4, 2048, 1024) uint32 = 32 MiB
@@ -417,14 +418,16 @@ def scratch_vmem_bytes(cfg: DFlash2MKConfig) -> int:
             total += 2 * (cfg.head_dim // 4) * 128 * 4  # kv_wk_v u32
             total += 2 * 8 * cfg.head_dim * 4  # kv_wv_v u32
         total += (r_draft + TPU_SUBLANES) * cfg.sel_rank * 4  # h_proj_v f32
-    # CandidateSelector parallel gather staging
+    # CandidateSelector parallel gather staging.
+    # bs > 1 uses 8-row bf16 tiles with WALK_WAVE=min(B_TILE, 8) to halve
+    # per-token VLOADs and wave barriers while saving 64 KiB VMEM.
     if cfg.bs == 1:
         total += 16 * cfg.sel_rank * 2  # sel_pred_v bf16
         total += cfg.sel_topk * 16 * cfg.sel_rank * 2  # sel_succ_v bf16
     else:
-        total += b_tile * 16 * cfg.sel_rank * 2  # sel_pred_v bf16 (lockstep wave)
+        total += b_tile * 8 * cfg.sel_rank * 2  # sel_pred_v bf16 (lockstep wave)
         total += (
-            2 * walk_wave * cfg.sel_topk * 16 * cfg.sel_rank * 2
+            2 * walk_wave * cfg.sel_topk * 8 * cfg.sel_rank * 2
         )  # sel_succ_v bf16 (2 ping-pong banks of walk_wave requests)
         total += TPU_SUBLANES * TPU_LANES * 4  # walk_tok_v i32 bridge
     # Top-K staging (logits_v only kept in VMEM at bs == 1; bs > 1 re-streams on overflow)
@@ -441,8 +444,8 @@ def scratch_vmem_bytes(cfg: DFlash2MKConfig) -> int:
     # Ping-pong remote-DMA collective pads
     total += 2 * cfg.tp * r_chunk * (cfg.hl // 2) * 4  # pad_hid u32
     total += 2 * cfg.tp * r_chunk * (cfg.hl // 2) * 4  # send_hid u32
-    total += 2 * cfg.tp * r_chunk * TPU_LANES * 4  # pad_d0 f32
-    total += 2 * r_chunk * TPU_LANES * 4  # send_d0 f32
+    total += 2 * cfg.tp * r_chunk_pad16 * TPU_LANES * 2  # pad_d0 bf16
+    total += 2 * r_chunk_pad16 * TPU_LANES * 2  # send_d0 bf16
     total += 2 * cfg.tp * r_chunk * TPU_LANES * 4  # pad_meta u32
     total += 2 * r_chunk * TPU_LANES * 4  # send_meta u32
     # VMEM <-> SMEM scalar bridge (out_step lives in SMEM)
