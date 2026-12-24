@@ -1466,35 +1466,44 @@ class DeepseekV2MoE(nn.Module):
                     pre_quant_input=pre_quant_input,
                 )
             # router_logits: (num_tokens, n_experts)
-            if _is_hip:
-                router_logits, router_logits_partials = _hip_moe.forward_gate(
-                    self,
-                    hidden_states,
-                    gemm_output_zero_allocator,
-                    fused_gate=not use_vision_topk,
+            topk_output = None
+            fused_gate_topk = getattr(self, "_fused_gate_topk", None)
+            if (
+                fused_gate_topk is not None
+                and not use_vision_topk
+                and not getattr(self, "is_hash", False)
+            ):
+                topk_output = fused_gate_topk(hidden_states)
+            if topk_output is None:
+                if _is_hip:
+                    router_logits, router_logits_partials = _hip_moe.forward_gate(
+                        self,
+                        hidden_states,
+                        gemm_output_zero_allocator,
+                        fused_gate=not use_vision_topk,
+                    )
+                else:
+                    router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+                    router_logits_partials = None
+                topk_kwargs = (
+                    {"input_ids": input_ids_global}
+                    if getattr(self, "is_hash", False)
+                    else {}
                 )
-            else:
-                router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-                router_logits_partials = None
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            if router_logits_partials is not None:
-                topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
-                topk_output = vision_topk(
-                    self,
-                    router_logits,
-                    input_ids_global,
-                )
-            else:
-                topk_output = self.topk(
-                    hidden_states,
-                    router_logits,
-                    **topk_kwargs,
-                )
+                if router_logits_partials is not None:
+                    topk_kwargs["router_logits_partials"] = router_logits_partials
+                if use_vision_topk:
+                    topk_output = vision_topk(
+                        self,
+                        router_logits,
+                        input_ids_global,
+                    )
+                else:
+                    topk_output = self.topk(
+                        hidden_states,
+                        router_logits,
+                        **topk_kwargs,
+                    )
         else:
             pre_quant_input = None
             shared_output = None

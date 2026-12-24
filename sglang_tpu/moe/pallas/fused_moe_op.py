@@ -220,6 +220,9 @@ def _lookup_tile_info(
     )
     if tiles is None:
         return None
+    if len(tiles) == 4:
+        tm, tk, tn, row_level = tiles
+        return TileSizes(tile_m=tm, tile_k=tk, tile_n=tn, row_level=row_level)
     tm, tk, tn = tiles
     return TileSizes(tile_m=tm, tile_k=tk, tile_n=tn)
 
