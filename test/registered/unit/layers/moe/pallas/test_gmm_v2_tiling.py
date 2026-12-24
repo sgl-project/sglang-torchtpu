@@ -31,7 +31,10 @@ except ImportError:  # pragma: no cover - JAX is absent on some CPU CI agents
 # Deliberately outside the try: once JAX is present, a failure to import the
 # pallas chain is a real breakage and must surface, not silently skip the suite.
 if _HAS_GMM:
+    from jax.experimental import pallas as pl
+
     from sglang_tpu.moe.pallas import gmm_v2
+    from sglang_tpu.moe.pallas.fused_rs import gmm_v2_gather_scatter as frs_gmm
 
 _SKIP_REASON = "Requires JAX"
 
@@ -274,6 +277,230 @@ class TestPadSizeNToFewestTiles(CustomTestCase):
                     if not ok:
                         violations.append((fuse_act, size_k, size_n, padded))
         self.assertEqual(violations, [])
+
+
+@unittest.skipUnless(_HAS_GMM, _SKIP_REASON)
+class TestRhsPipelineBufferCount(CustomTestCase):
+    """RHS weight, scale, and bias BlockSpecs must share triple buffering."""
+
+    @staticmethod
+    def _gmm_v2_cfgs(
+        *,
+        has_scale: bool = True,
+        scale_3d: bool = False,
+        scale_block_n: int = 1,
+        has_bias: bool = False,
+        fuse_act: str | None = None,
+    ):
+        size_n = 2048 if fuse_act else 4096
+        dims = gmm_v2.Dimensions(
+            size_m=8192,
+            size_k=4096,
+            size_n=size_n,
+            size_group=256,
+            size_lhs_group=256,
+            size_lhs_sublane=16,
+        )
+        tiles = gmm_v2.TileSizes(tile_m=192, tile_k=4096, tile_n=size_n)
+        lhs = gmm_v2.InputConfigs(
+            quant_dtype=jnp.float8_e4m3fn,
+            quant_block_size=4096,
+            dtype=jnp.bfloat16,
+        )
+        rhs = gmm_v2.InputConfigs(
+            quant_dtype=jnp.float4_e2m1fn,
+            quant_block_size=256,
+            dtype=jnp.float4_e2m1fn,
+            has_bias=has_bias,
+            has_scale=has_scale,
+            packing=8,
+            num_quant_blocks=16,
+            scale_block_n=scale_block_n,
+            scale_size_n=size_n // scale_block_n,
+            scale_3d=scale_3d,
+            scale_dtype=jnp.bfloat16,
+        )
+        return gmm_v2.GmmConfigs(
+            tiles=tiles,
+            dims=dims,
+            lhs_cfgs=lhs,
+            rhs_cfgs=rhs,
+            out_dtype=jnp.bfloat16,
+            acc_dtype=jnp.float32,
+            zero_init=False,
+            fuse_act=fuse_act,
+        )
+
+    def _assert_rhs_buffers(self, rhs_spec, *, expect_scale: bool, expect_bias: bool):
+        expected = pl.Buffered(buffer_count=gmm_v2.RHS_BUFFER_COUNT)
+        self.assertEqual(rhs_spec.weight.pipeline_mode, expected)
+        if expect_scale:
+            self.assertIsNotNone(rhs_spec.scale)
+            self.assertEqual(rhs_spec.scale.pipeline_mode, expected)
+        else:
+            self.assertIsNone(rhs_spec.scale)
+        if expect_bias:
+            self.assertIsNotNone(rhs_spec.bias)
+            self.assertEqual(rhs_spec.bias.pipeline_mode, expected)
+        else:
+            self.assertIsNone(rhs_spec.bias)
+
+    def test_create_rhs_spec_scale_3d(self):
+        cfgs = self._gmm_v2_cfgs(has_scale=True, scale_3d=True, has_bias=False)
+        idx = gmm_v2.IndexMaps(None, cfgs)
+        rhs = gmm_v2.create_rhs_spec(idx, cfgs)
+        self.assertIsInstance(rhs, gmm_v2.WeightsRef)
+        self._assert_rhs_buffers(rhs, expect_scale=True, expect_bias=False)
+
+    def test_create_rhs_spec_scale_4d_and_bias(self):
+        cfgs = self._gmm_v2_cfgs(
+            has_scale=True, scale_3d=False, scale_block_n=128, has_bias=True
+        )
+        idx = gmm_v2.IndexMaps(None, cfgs)
+        rhs = gmm_v2.create_rhs_spec(idx, cfgs)
+        self.assertIsInstance(rhs, gmm_v2.WeightsRef)
+        self._assert_rhs_buffers(rhs, expect_scale=True, expect_bias=True)
+
+    def test_create_rhs_spec_fused_silu(self):
+        cfgs = self._gmm_v2_cfgs(
+            has_scale=True, scale_3d=True, has_bias=True, fuse_act="silu"
+        )
+        idx = gmm_v2.IndexMaps(None, cfgs)
+        rhs = gmm_v2.create_rhs_spec(idx, cfgs)
+        self.assertIsInstance(rhs, gmm_v2.FusedWeightsRef)
+        self._assert_rhs_buffers(rhs.gate, expect_scale=True, expect_bias=True)
+        self._assert_rhs_buffers(rhs.up, expect_scale=True, expect_bias=True)
+
+    def test_create_rhs_spec_chunked_silu(self):
+        cfgs = self._gmm_v2_cfgs(
+            has_scale=True, scale_3d=False, has_bias=False, fuse_act="silu_chunks:512"
+        )
+        idx = gmm_v2.IndexMaps(None, cfgs)
+        rhs = gmm_v2.create_rhs_spec(idx, cfgs)
+        self.assertIsInstance(rhs, gmm_v2.WeightsRef)
+        self._assert_rhs_buffers(rhs, expect_scale=True, expect_bias=False)
+
+    def test_fused_rs_generate_block_specs_triple_buffered(self):
+        dims = frs_gmm.Dimensions(
+            size_m=4096,
+            size_k=4096,
+            size_n=4096,
+            size_group=32,
+            size_lhs_group=32,
+            size_lhs_sublane=16,
+        )
+        tiles = gmm_v2.TileSizes(tile_m=128, tile_k=4096, tile_n=2048)
+        lhs = frs_gmm.InputConfigs(
+            quant_dtype=jnp.float8_e4m3fn,
+            quant_block_size=512,
+            dtype=jnp.bfloat16,
+        )
+        rhs = frs_gmm.InputConfigs(
+            quant_dtype=jnp.float4_e2m1fn,
+            quant_block_size=256,
+            dtype=jnp.float4_e2m1fn,
+            has_bias=True,
+            has_scale=True,
+            packing=8,
+            num_quant_blocks=16,
+        )
+        cfgs = frs_gmm.GmmConfigs(
+            tiles=tiles,
+            dims=dims,
+            lhs_cfgs=lhs,
+            rhs_cfgs=rhs,
+            out_dtype=jnp.bfloat16,
+            acc_dtype=jnp.float32,
+            zero_init=False,
+        )
+        (_, rhs_spec), _ = frs_gmm.generate_block_specs(None, cfgs)
+        self._assert_rhs_buffers(rhs_spec, expect_scale=True, expect_bias=True)
+
+
+@unittest.skipUnless(_HAS_GMM, _SKIP_REASON)
+class TestResolveRowSizes(CustomTestCase):
+    """Non-uniform TileSizes.row_sizes validation and scope-name encoding."""
+
+    def setUp(self):
+        super().setUp()
+        tpu7x_fp8_info = SimpleNamespace(
+            mxu_column_size=256,
+            num_lanes=128,
+            vmem_capacity_bytes=64 * _MiB,
+            fp8_ops_per_second=1,
+            get_sublane_tiling=lambda dtype: 16,
+        )
+        patcher = mock.patch.object(
+            gmm_v2.pltpu, "get_tpu_info", return_value=tpu7x_fp8_info
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_resolve_row_sizes_valid(self):
+        cases = (
+            (
+                gmm_v2.TileSizes(384, 4096, 2048, 0, (80, 176, 272, 384)),
+                16,
+                [80, 176, 272, 384],
+            ),
+            (gmm_v2.TileSizes(320, 4096, 4096, 80), 16, [80, 160, 240, 320]),
+            (gmm_v2.TileSizes(256, 4096, 2048, 0), 16, [256]),
+        )
+        for tiles, sublane, expected in cases:
+            with self.subTest(tiles=tiles, sublane=sublane):
+                self.assertEqual(gmm_v2.resolve_row_sizes(tiles, sublane), expected)
+
+    def test_resolve_row_sizes_invalid_value_raises(self):
+        bad_cases = (
+            (0, 176, 384),
+            (176, 80, 384),
+            (80, 80, 384),
+            (88, 176, 384),
+            (80, 176, 320),
+        )
+        for bad_row_sizes in bad_cases:
+            with (
+                self.subTest(bad_row_sizes=bad_row_sizes),
+                self.assertRaises(ValueError),
+            ):
+                gmm_v2.resolve_row_sizes(
+                    gmm_v2.TileSizes(384, 4096, 2048, 0, bad_row_sizes), 16
+                )
+
+    def test_resolve_row_sizes_invalid_type_raises(self):
+        for bad_row_sizes in ((80.0, 176, 272, 384), (True, 384)):
+            with (
+                self.subTest(bad_row_sizes=bad_row_sizes),
+                self.assertRaises(TypeError),
+            ):
+                gmm_v2.resolve_row_sizes(
+                    gmm_v2.TileSizes(384, 4096, 2048, 0, bad_row_sizes), 16
+                )
+
+    def test_scope_name_encodes_row_sizes(self):
+        lhs = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)
+        rhs = jax.ShapeDtypeStruct((256, 512, 8192), jnp.int32)
+        rhs_scale = jax.ShapeDtypeStruct((256, 16, 8192), jnp.bfloat16)
+        group_sizes = jax.ShapeDtypeStruct((256,), jnp.int32)
+        group_offset = jax.ShapeDtypeStruct((1,), jnp.int32)
+        cfgs = gmm_v2.make_gmm_configs(
+            lhs,
+            rhs,
+            rhs_scale,
+            None,
+            group_sizes,
+            group_offset,
+            tile_info=gmm_v2.TileSizes(384, 4096, 2048, 0, (80, 176, 272, 384)),
+            vmem_limit_bytes=64 * _MiB,
+            out_dtype=jnp.bfloat16,
+            acc_dtype=None,
+            maybe_quantize_lhs=True,
+            zero_initialize=False,
+            rhs_quant_dtype=jnp.float4_e2m1fn,
+            lhs_scale_per_row=True,
+            fuse_act="silu",
+        )
+        self.assertIn("-rs_80_176_272_384", gmm_v2.get_scope_name(cfgs))
 
 
 if __name__ == "__main__":

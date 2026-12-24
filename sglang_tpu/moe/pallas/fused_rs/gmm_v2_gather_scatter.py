@@ -11,7 +11,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.envs import envs
-from sglang_tpu.moe.pallas.gmm_v2 import TileSizes, recover_quant_block_size
+from sglang_tpu.moe.pallas.gmm_v2 import (
+    RHS_BUFFER_COUNT,
+    TileSizes,
+    recover_quant_block_size,
+)
 
 # Hack to workaround libtpu bug in 0.0.46 and 0.0.47 that causes
 # online-quantized LHS to be recomputed per use.
@@ -233,21 +237,24 @@ def generate_block_specs(
         index_map.lhs_index_map,
     )
 
+    rhs_pipeline_mode = pl.Buffered(buffer_count=RHS_BUFFER_COUNT)
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k // cfgs.rhs_cfgs.packing, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=rhs_pipeline_mode,
     )
     rhs_scale_block_spec = rhs_bias_block_spec = None
     if cfgs.rhs_cfgs.has_bias:
         rhs_bias_block_spec = pl.BlockSpec(
             (None, 1, cfgs.tiles.tile_n),
             index_map.rhs_bias_index_map,
+            pipeline_mode=rhs_pipeline_mode,
         )
     if cfgs.rhs_cfgs.has_scale:
         rhs_scale_block_spec = pl.BlockSpec(
             (None, cfgs.num_quant_blocks_per_tile_k, 1, cfgs.tiles.tile_n),
             index_map.rhs_scale_index_map,
+            pipeline_mode=rhs_pipeline_mode,
         )
 
     rhs_block_spec = WeightsRef(
@@ -1654,7 +1661,7 @@ def calculate_tiling(
     rhs_vmem_budget = max(vmem_limit_bytes - _overhead, vmem_limit_bytes // 2)
 
     # Calculate vmem limit for a single rhs buffer when using triple buffers.
-    num_rhs_buffers = 3
+    num_rhs_buffers = RHS_BUFFER_COUNT
     rhs_vmem_target = rhs_vmem_budget // num_rhs_buffers
     base_rhs_size_bytes = dims.size_k * dims.size_n * rhs_bits // 8
 
