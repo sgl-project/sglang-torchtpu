@@ -433,6 +433,62 @@ def _mxu_combine_group8_pack_u(
             f"Unsupported n_rows={n_rows} for MXU combine (expected 2, 4, 6, 8)"
         )
 
+    use_int8 = bool(coll_fp8_mode(c) >= 1)
+    dense_fold2 = (not use_int8) and n_rows == 2 and fold_2x and K == 8 and He == 4096
+    dense_fold4 = (
+        (not use_int8)
+        and n_rows == 4
+        and (fold_2x or tiled_u_fold4(c))
+        and K == 8
+        and He == 4096
+    )
+    if dense_fold2 or dense_fold4:
+        # Pack all 4 (n_rows==2) or 2 (n_rows==4) output column slices of each
+        # He/2 half into a single full-8-row [16, 64] @ [64, 512|1024] MXU dot.
+        # Eliminates 75%/50% dead MXU sublanes, halves/quarters MXU + pack ops,
+        # and lands directly in the dense [8, 512] / [8, 1024] fold_2x layout.
+        r8 = jax.lax.broadcasted_iota(jnp.int32, (8, 1), 0)
+        if dense_fold2:
+            w4 = jnp.where(r8 < 2, w_v, pltpu.roll(w_v, 2, axis=0))
+            w_rep = jnp.where(r8 < 4, w4, pltpu.roll(w4, 4, axis=0))
+            n_blk, blk_w = 4, He // 8  # 4 x 512 cols per He/2 half
+        else:
+            w_rep = jnp.where(r8 < 4, w_v, pltpu.roll(w_v, 4, axis=0))
+            n_blk, blk_w = 2, He // 4  # 2 x 1024 cols per He/2 half
+        n_k_full = n_blk * (n_rows * K)  # 64
+        r_i = jax.lax.broadcasted_iota(jnp.int32, (8, n_k_full), 0)
+        c_i = jax.lax.broadcasted_iota(jnp.int32, (8, n_k_full), 1)
+        r_base_c = jax.lax.shift_left(r_i, 3)
+        w_diag = jnp.zeros((8, n_k_full), f32)
+        for kk in range(K):
+            wk = w_rep[:, kk : kk + 1]
+            w_diag = jnp.where(c_i == (r_base_c + kk), wk, w_diag)
+        w_hi = w_diag.astype(bf16)
+        w_lo = (w_diag - w_hi.astype(f32)).astype(bf16)
+        w_mat = jnp.concatenate([w_hi, w_lo], axis=0)  # [16, 64] bf16
+        n_k_sub = n_rows * K
+
+        def _half_dot(col_start: int):
+            yn_h = jnp.concatenate(
+                [
+                    stage_ref[pl.ds(0, n_k_sub), pl.ds(col_start + b * blk_w, blk_w)]
+                    for b in range(n_blk)
+                ],
+                axis=0,
+            ).astype(bf16)
+            out_h = jax.lax.dot_general(
+                w_mat,
+                yn_h,
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=f32,
+            )
+            return out_h[:8, :] + out_h[8:, :]
+
+        u_lo = _half_dot(0)
+        u_hi = _half_dot(He // 2)
+        u_send_ref[...] = _pack_bf16_pair(u_lo, u_hi)
+        return
+
     n_k = n_rows * K  # 16, 32, 48, or 64 (always a multiple of 16)
     r_i = jax.lax.broadcasted_iota(jnp.int32, (8, n_k), 0)
     c_i = jax.lax.broadcasted_iota(jnp.int32, (8, n_k), 1)
@@ -444,7 +500,6 @@ def _mxu_combine_group8_pack_u(
     w_hi = w_diag.astype(bf16)
     w_lo = (w_diag - w_hi.astype(f32)).astype(bf16)
     w_mat = jnp.concatenate([w_hi, w_lo], axis=0)  # [16, n_k] bf16
-    use_int8 = bool(coll_fp8_mode(c) >= 1)
     q_cols = He // 4
     quarters = []
     u_amax = None
@@ -832,21 +887,25 @@ def tiled_u_fold6(c: MKConfig) -> bool:
 
 
 def tiled_u_stream_halves(c: MKConfig) -> bool:
-    """Whether row-tiled ``Rc in (6, 8)`` BF16 ``u_ag`` streams combine in 2 halves.
+    """Whether row-tiled ``Rc in (4, 6, 8)`` BF16 ``u_ag`` streams combine in 2 halves.
 
-    Splits ``Rc`` owned rows into Half 0 (rows ``0..3`` folded into ``[8, 1024]``
-    u32, 32 KiB, columns ``0:1024``) and Half 1 (rows ``4..7`` folded into
-    ``[8, 1024]`` u32, 32 KiB for ``Rc == 8``; or rows ``4..5`` folded into
-    ``[8, 512]`` u32, 16 KiB for ``Rc == 6``, columns ``1024:``). Launching Half 0's
-    remote ``u_ag`` DMAs immediately after row 3 overlaps Half-0 ICI flight with
-    Half-1 combine and overlaps Half-0 D2D relays with Half-1 ICI flight, keeping
-    ``pad_u`` VMEM unchanged (512 KiB for ``Rc == 8``, 384 KiB for ``Rc == 6``).
+    Splits ``Rc`` owned rows into two non-overlapping column halves of ``pad_u[me]``:
+    - ``Rc == 4``: two 2-row halves folded into ``[8, 512]`` u32 (16 KiB + 16 KiB,
+      cols ``0:512`` and ``512:1024``).
+    - ``Rc == 6``: 4-row Half 0 folded into ``[8, 1024]`` u32 (32 KiB, cols ``0:1024``)
+      and 2-row Half 1 folded into ``[8, 512]`` u32 (16 KiB, cols ``1024:1536``).
+    - ``Rc == 8``: two 4-row halves folded into ``[8, 1024]`` u32 (32 KiB + 32 KiB,
+      cols ``0:1024`` and ``1024:2048``).
+
+    Launching Half 0's remote ``u_ag`` DMAs immediately after finishing Half 0 overlaps
+    Half-0 ICI flight with Half-1 combine and overlaps Half-0 D2D relays with Half-1 ICI
+    flight while keeping ``pad_u`` VMEM unchanged (256 / 384 / 512 KiB for ``Rc=4/6/8``).
 
     Args:
         c: MKConfig for the compiled decode/verify step.
     """
     return bool(
-        _tiled_u_bf16_mxu_eligible(c) and getattr(c, "rows_per_dev", 0) in (6, 8)
+        _tiled_u_bf16_mxu_eligible(c) and getattr(c, "rows_per_dev", 0) in (4, 6, 8)
     )
 
 
@@ -890,6 +949,46 @@ def _unfold_u4_pair_col(h0, h1, col0: int):
     if col0 == 0:
         return jnp.where(r8 < 4, h0, pltpu.roll(h1, 4, axis=0))
     return jnp.where(r8 < 4, pltpu.roll(h0, 4, axis=0), h1)
+
+
+def _unfold_u4_stream_col(h0_list, h1_list, col0: int):
+    """Unfold 8 ranks of 2-half streamed ``Rc == 4`` ``pad_u`` -> ``[32, 1024]`` u32.
+
+    Pairs adjacent ranks ``(2*p, 2*p+1)`` into 8-row VREGs using pure 8-sublane rolls
+    and selects (zero sublane-padded 2-row slices).
+
+    Args:
+        h0_list: Sequence of 8 ``[8, 512]`` u32 Half-0 buffers (rows ``0..1`` per rank).
+        h1_list: Sequence of 8 ``[8, 512]`` u32 Half-1 buffers (rows ``2..3`` per rank).
+        col0: Column-half selector (``0`` or ``1024``).
+    """
+    r8 = jax.lax.broadcasted_iota(jnp.int32, (8, 1), 0)
+    pairs = []
+    for p in range(len(h0_list) // 2):
+        a0, a1 = h0_list[2 * p], h1_list[2 * p]
+        b0, b1 = h0_list[2 * p + 1], h1_list[2 * p + 1]
+        if col0 == 0:
+            l_a = jnp.where(r8 < 2, a0, pltpu.roll(a1, 2, axis=0))
+            l_b = jnp.where(
+                r8 < 6, pltpu.roll(b0, 4, axis=0), pltpu.roll(b1, 6, axis=0)
+            )
+            r_a = jnp.where(r8 < 2, pltpu.roll(a0, 6, axis=0), a1)
+            r_b = jnp.where(
+                r8 < 6, pltpu.roll(b0, 2, axis=0), pltpu.roll(b1, 4, axis=0)
+            )
+        else:
+            l_a = jnp.where(
+                r8 < 2, pltpu.roll(a0, 4, axis=0), pltpu.roll(a1, 6, axis=0)
+            )
+            l_b = jnp.where(r8 < 6, b0, pltpu.roll(b1, 2, axis=0))
+            r_a = jnp.where(
+                r8 < 2, pltpu.roll(a0, 2, axis=0), pltpu.roll(a1, 4, axis=0)
+            )
+            r_b = jnp.where(r8 < 6, pltpu.roll(b0, 6, axis=0), b1)
+        left = jnp.where(r8 < 4, l_a, l_b)
+        right = jnp.where(r8 < 4, r_a, r_b)
+        pairs.append(jnp.concatenate([left, right], axis=1))
+    return jnp.concatenate(pairs, axis=0)
 
 
 def _unfold_u6_stream_col(h0_list, h1_list, col0: int):

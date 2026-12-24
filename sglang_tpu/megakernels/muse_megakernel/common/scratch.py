@@ -615,9 +615,10 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
             ("coll_rsems", pltpu.SemaphoreType.DMA((n_coll_sems,))),
         ]
         if tp > 1 and c.rows >= 32:
-            items += [("u_rsems", pltpu.SemaphoreType.DMA((tp,)))]
             if tiled_u_stream_halves(c):
-                items += [("u_rsems_h1", pltpu.SemaphoreType.DMA((tp,)))]
+                items += [("u_rsems", pltpu.SemaphoreType.DMA((2, tp)))]
+            else:
+                items += [("u_rsems", pltpu.SemaphoreType.DMA((tp,)))]
         if tp > 1 and vy >= 2 and Rc >= 32 and Rc % 8 == 0:
             # 2-row (72 KiB) y_rs stripes for Rc == 32, scaling to 4 / 8 rows on larger Rc
             # so stripe count stays <= 16 and every 8-row u_ag stripe lands on a boundary.

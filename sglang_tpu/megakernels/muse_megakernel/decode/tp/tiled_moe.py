@@ -57,6 +57,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_y_tiles,
     _scale_fp8_range,
     _unfold_u4_pair_col,
+    _unfold_u4_stream_col,
     _unfold_u6_from_8x768_ranks,
     _unfold_u6_stream_col,
     _unpack_bf16x2,
@@ -2642,22 +2643,26 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     device_id=(2 * jnp.bitwise_xor(chip_u, d) + core_u,),
                 ).start()
 
-        def u_half_start(h: int):
+        def u_half_start(h):
             # TPU DMA send semaphores accumulate byte counts, so splitting each
             # peer send into two non-overlapping column halves (half0_bytes +
             # half1_bytes == pad_u[me].nbytes) drains cleanly with k.u_drain_sends()
             # (3 * slot_bytes on coll_ssems[ik_u], 4 * slot_bytes on pair_ssems[ik_u]).
-            c0 = 0 if h == 0 else 1024
-            cw = 1024 if (h == 0 or Rc == 8) else 512
-            cs_u = pl.ds(c0, cw)
-            rsem = S["u_rsems"] if h == 0 else S["u_rsems_h1"]
+            if Rc in (4, 8):
+                cw = 512 if Rc == 4 else 1024
+                cs_u = pl.ds(pl.multiple_of(h * cw, LANE), cw)
+            else:
+                c0 = 0 if h == 0 else 1024
+                cw = 1024 if h == 0 else 512
+                cs_u = pl.ds(c0, cw)
+            rsem_me = S["u_rsems"].at[h, me]
             if not (u_in_pad or _alias_u_padu(c)):
                 S["pad_u"][me, :, cs_u] = S["u_send"][:, cs_u]
             pltpu.make_async_remote_copy(
                 src_ref=u_dst.at[:, cs_u],
                 dst_ref=S["pad_u"].at[me, :, cs_u],
                 send_sem=S["pair_ssems"].at[ik_u],
-                recv_sem=rsem.at[me],
+                recv_sem=rsem_me,
                 device_id=(partner_u,),
             ).start()
             for d in coll._pair_far_order():
@@ -2665,7 +2670,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     src_ref=u_dst.at[:, cs_u],
                     dst_ref=S["pad_u"].at[me, :, cs_u],
                     send_sem=S["coll_ssems"].at[ik_u],
-                    recv_sem=rsem.at[me],
+                    recv_sem=rsem_me,
                     device_id=(2 * jnp.bitwise_xor(chip_u, d) + core_u,),
                 ).start()
 
@@ -2949,44 +2954,72 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     return sub_carry_
 
                 if u_stream_h:
-                    # Half 0: rows 0..3 -> pad_u[me, :, 0:1024] (32 KiB) -> start ICI+D2D early.
-                    jax.lax.fori_loop(
-                        0,
-                        4,
-                        lambda sub, sc: _combine_sub_row(0, sub, sc),
-                        0,
-                    )
-                    _mxu_combine_group8_pack_u(
-                        w2_stage,
-                        S["wsel_v"],
-                        my_row0,
-                        u_dst.at[:, pl.ds(0, 1024)],
-                        0,
-                        c,
-                        n_rows=4,
-                        fold_2x=True,
-                    )
-                    u_half_start(0)
-                    # Half 1: rows 4..Rc-1 (4 rows for Rc==8, 2 rows for Rc==6) overlap Half-0 flight.
-                    h1_rows = Rc - 4
-                    h1_w = 1024 if h1_rows == 4 else 512
-                    jax.lax.fori_loop(
-                        0,
-                        h1_rows,
-                        lambda sub, sc: _combine_sub_row(4, sub, sc),
-                        0,
-                    )
-                    _mxu_combine_group8_pack_u(
-                        w2_stage,
-                        S["wsel_v"],
-                        my_row0 + 4,
-                        u_dst.at[:, pl.ds(1024, h1_w)],
-                        0,
-                        c,
-                        n_rows=h1_rows,
-                        fold_2x=True,
-                    )
-                    u_half_start(1)
+                    if Rc in (4, 8):
+                        # Equal halves (2+2 rows -> 16+16 KiB for Rc==4; 4+4 rows ->
+                        # 32+32 KiB for Rc==8): roll into one 2-iteration loop to avoid
+                        # duplicating combine+pack bundles and VREG spills.
+                        h_rows = Rc // 2
+                        h_w = 512 if Rc == 4 else 1024
+
+                        def _combine_half(h, carry_):
+                            h_row0 = h * h_rows
+                            cs_u = pl.ds(pl.multiple_of(h * h_w, LANE), h_w)
+                            jax.lax.fori_loop(
+                                0,
+                                h_rows,
+                                lambda sub, sc: _combine_sub_row(h_row0, sub, sc),
+                                0,
+                            )
+                            _mxu_combine_group8_pack_u(
+                                w2_stage,
+                                S["wsel_v"],
+                                my_row0 + h_row0,
+                                u_dst.at[:, cs_u],
+                                0,
+                                c,
+                                n_rows=h_rows,
+                                fold_2x=True,
+                            )
+                            u_half_start(h)
+                            return carry_
+
+                        jax.lax.fori_loop(0, 2, _combine_half, 0)
+                    else:
+                        # Rc == 6: Half 0 (rows 0..3 -> 32 KiB) + Half 1 (rows 4..5 -> 16 KiB).
+                        jax.lax.fori_loop(
+                            0,
+                            4,
+                            lambda sub, sc: _combine_sub_row(0, sub, sc),
+                            0,
+                        )
+                        _mxu_combine_group8_pack_u(
+                            w2_stage,
+                            S["wsel_v"],
+                            my_row0,
+                            u_dst.at[:, pl.ds(0, 1024)],
+                            0,
+                            c,
+                            n_rows=4,
+                            fold_2x=True,
+                        )
+                        u_half_start(0)
+                        jax.lax.fori_loop(
+                            0,
+                            2,
+                            lambda sub, sc: _combine_sub_row(4, sub, sc),
+                            0,
+                        )
+                        _mxu_combine_group8_pack_u(
+                            w2_stage,
+                            S["wsel_v"],
+                            my_row0 + 4,
+                            u_dst.at[:, pl.ds(1024, 512)],
+                            0,
+                            c,
+                            n_rows=2,
+                            fold_2x=True,
+                        )
+                        u_half_start(1)
                 elif Rc < 8:
                     jax.lax.fori_loop(
                         0,
@@ -3280,29 +3313,30 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 device_id=(partner_u,),
             ).start()
 
-        def u_wait_recv_h(h: int, rk):
+        def _u_half_cs(h: int):
+            if Rc == 4:
+                return pl.ds(0 if h == 0 else 512, 512)
             c0 = 0 if h == 0 else 1024
             cw = 1024 if (h == 0 or Rc == 8) else 512
-            cs_u = pl.ds(c0, cw)
-            rsem = S["u_rsems"] if h == 0 else S["u_rsems_h1"]
+            return pl.ds(c0, cw)
+
+        def u_wait_recv_h(h: int, rk):
+            cs_u = _u_half_cs(h)
             pltpu.make_async_remote_copy(
                 src_ref=S["pad_u"].at[rk, :, cs_u],
                 dst_ref=S["pad_u"].at[rk, :, cs_u],
                 send_sem=S["coll_ssems"].at[ik_u],
-                recv_sem=rsem.at[rk],
+                recv_sem=S["u_rsems"].at[h, rk],
                 device_id=(me,),
             ).wait_recv()
 
         def u_relay_start_h(h: int, rk):
-            c0 = 0 if h == 0 else 1024
-            cw = 1024 if (h == 0 or Rc == 8) else 512
-            cs_u = pl.ds(c0, cw)
-            rsem = S["u_rsems"] if h == 0 else S["u_rsems_h1"]
+            cs_u = _u_half_cs(h)
             pltpu.make_async_remote_copy(
                 src_ref=S["pad_u"].at[rk, :, cs_u],
                 dst_ref=S["pad_u"].at[rk, :, cs_u],
                 send_sem=S["pair_ssems"].at[ik_u],
-                recv_sem=rsem.at[rk],
+                recv_sem=S["u_rsems"].at[h, rk],
                 device_id=(partner_u,),
             ).start()
 
@@ -3469,19 +3503,19 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 MR_u = 64 if R >= 256 else R
 
                 def _padu_col(m0, col0, width):
-                    if u_fold4:
-                        return jnp.concatenate(
-                            [
-                                _unfold_u4_pair_col(
-                                    S["pad_u"][rob(2 * p)],
-                                    S["pad_u"][rob(2 * p + 1)],
-                                    col0,
-                                )
-                                for p in range(c.tp // 2)
-                            ],
-                            axis=0,
-                        )
                     if u_stream_h:
+                        if Rc == 4:
+                            return _unfold_u4_stream_col(
+                                [
+                                    S["pad_u"][rob(d), :, pl.ds(0, 512)]
+                                    for d in range(c.tp)
+                                ],
+                                [
+                                    S["pad_u"][rob(d), :, pl.ds(512, 512)]
+                                    for d in range(c.tp)
+                                ],
+                                col0,
+                            )
                         if Rc == 8:
                             return jnp.concatenate(
                                 [
@@ -3504,6 +3538,18 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 for d in range(c.tp)
                             ],
                             col0,
+                        )
+                    if u_fold4:
+                        return jnp.concatenate(
+                            [
+                                _unfold_u4_pair_col(
+                                    S["pad_u"][rob(2 * p)],
+                                    S["pad_u"][rob(2 * p + 1)],
+                                    col0,
+                                )
+                                for p in range(c.tp // 2)
+                            ],
+                            axis=0,
                         )
                     if u_fold6:
                         off = (col0 // 1024) * 768
