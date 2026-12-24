@@ -22,6 +22,28 @@ from benchmark.tpu.recipe.configs import base, config_eval
 from benchmark.tpu.recipe.configs.base import CONFIG as BASE_CONFIG
 from benchmark.tpu.recipe.configs.qwen3_0_6b import CONFIG
 from scripts.ci.tpu import render_recipe
+from sglang.srt.disaggregation.registry import (
+    TransferBackend,
+    unregister_transfer_backend,
+)
+from sglang_tpu.disaggregation import register_tpu_transfer_backend
+
+_REGISTERED_TPU_TRANSFER_BACKEND = False
+
+
+def setUpModule():
+    global _REGISTERED_TPU_TRANSFER_BACKEND
+    try:
+        TransferBackend("tpu-sync")
+        _REGISTERED_TPU_TRANSFER_BACKEND = False
+    except ValueError:
+        register_tpu_transfer_backend()
+        _REGISTERED_TPU_TRANSFER_BACKEND = True
+
+
+def tearDownModule():
+    if _REGISTERED_TPU_TRANSFER_BACKEND:
+        unregister_transfer_backend("tpu-sync")
 
 
 def _server_argv(command):

@@ -28,6 +28,9 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.schedule_batch import NextBatchPlan, Req, ScheduleBatch
 from sglang.srt.managers.schedule_policy import SchedulePolicy
 from sglang.srt.managers.scheduler import Scheduler, _dispatch_event_loop_once
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
 )
@@ -183,6 +186,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
         self.result_processes = Counter()
         self.depths = []
         self.scheduler_stage_metrics = None
+        self.scheduler_extension = SchedulerExtension()
         self.disaggregation_mode = DisaggregationMode.PREFILL
         self.spec_algorithm = SpeculativeAlgorithm.NONE
         self.is_generation = True
@@ -1477,6 +1481,7 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_staging = False
         self.enable_overlap = False
         self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
+        self.scheduler_extension = SchedulerExtension()
         self.send_kv_chunk = Mock()
 
     @property
