@@ -331,11 +331,11 @@ def build_dflash2_kernel(
         ("topk_i", pltpu.VMEM((R_CHUNK + TPU_SUBLANES, TPU_LANES), jnp.int32)),
         ("pad_hid", pltpu.VMEM((2, TP, R_CHUNK, HL // 2), jnp.uint32)),
         ("send_hid", pltpu.VMEM((2, TP, R_CHUNK, HL // 2), jnp.uint32)),
-        ("hid_ssems", pltpu.SemaphoreType.DMA((2,))),
-        ("hid_rsems", pltpu.SemaphoreType.DMA((2,))),
-        ("hid_ag_rsems", pltpu.SemaphoreType.DMA((2, 3))),
-        ("hid_pair_ssems", pltpu.SemaphoreType.DMA((2,))),
-        ("hid_pair_rsems", pltpu.SemaphoreType.DMA((2,))),
+        ("hid_ssems", pltpu.SemaphoreType.DMA((2, 2))),
+        ("hid_rsems", pltpu.SemaphoreType.DMA((2, 2))),
+        ("hid_ag_rsems", pltpu.SemaphoreType.DMA((2, 2, 3))),
+        ("hid_pair_ssems", pltpu.SemaphoreType.DMA((2, 2))),
+        ("hid_pair_rsems", pltpu.SemaphoreType.DMA((2, 2))),
         ("pad_d0", pltpu.VMEM((2, TP, R_CHUNK_PAD16, TPU_LANES), jnp.bfloat16)),
         ("send_d0", pltpu.VMEM((2, R_CHUNK_PAD16, TPU_LANES), jnp.bfloat16)),
         ("d0_ssems", pltpu.SemaphoreType.DMA((2,))),
@@ -391,6 +391,14 @@ def build_dflash2_kernel(
             # writeback overlaps with next-request prefetch and SWA FlashAttention.
             scratch.append(("kv_wk_v", pltpu.VMEM((2, HEAD_DIM // 4, 128), jnp.uint32)))
             scratch.append(("kv_wv_v", pltpu.VMEM((2, 8, HEAD_DIM), jnp.uint32)))
+            # Stage-2 context KV staging (enables rolled middle Stage-3 layers
+            # and frees 10 cross-layer SSA tensors; 80-160 KiB).
+            scratch.append(
+                (
+                    "s2_kv_v",
+                    pltpu.VMEM((N_LAYERS, R_CHUNK_PAD16, 2 * HEAD_DIM), jnp.bfloat16),
+                )
+            )
         scratch.append(
             ("h_proj_v", pltpu.VMEM((R_DRAFT + TPU_SUBLANES, SEL_RANK), jnp.float32))
         )
@@ -447,6 +455,14 @@ def build_dflash2_kernel(
 
         peers_all = _peer_order(me)
         peers_remote = peers_all[:-1]
+
+        def _peer_at(p_i: jax.Array) -> jax.Array:
+            """Dynamic-index peer lookup matching ``peers_all[0..TP-2]`` in 6 SALU selects."""
+            p = peers_all[0]
+            for idx in range(1, TP - 1):
+                p = jnp.where(p_i == jnp.int32(idx), peers_all[idx], p)
+            return p
+
         # TP=8 2x2x1 chip/core pair topology: ranks 2c and 2c+1 share chip c.
         core = jnp.bitwise_and(me, jnp.int32(1))
         chip = jax.lax.shift_right_logical(me, jnp.int32(1))
@@ -518,10 +534,26 @@ def build_dflash2_kernel(
             cps.start()
             return (cpw, cps)
 
-        def _start_draft_w(slot: int, w_ref, s_ref=None):
+        def _start_draft_w(slot, w_ref, s_ref=None):
             if use_fp4:
                 return _start_fp4(slot, w_ref, s_ref)
             return _start_w(slot, w_ref.bitcast(jnp.uint32))
+
+        def _wait_draft_w(slot, w_ref, s_ref=None):
+            w_u32 = w_ref.bitcast(jnp.uint32)
+            rr, cc = w_u32.shape
+            pltpu.make_async_copy(
+                w_u32,
+                w_ring.at[slot, pl.ds(0, rr), pl.ds(0, cc)],
+                w_sems.at[slot],
+            ).wait()
+            if use_fp4:
+                sr, sc = s_ref.shape
+                pltpu.make_async_copy(
+                    s_ref,
+                    S["s_ring"].at[slot, pl.ds(0, sr), pl.ds(0, sc)],
+                    S["s_sems"].at[slot],
+                ).wait()
 
         def _wait_w(handle):
             if isinstance(handle, tuple):
@@ -533,6 +565,15 @@ def build_dflash2_kernel(
         def _sc_row(row_idx: int, ncols: int) -> jax.Array:
             blk = S["sc_v"][pl.ds((row_idx // 8) * 8, 8), pl.ds(0, ncols)]
             return blk[row_idx % 8 : row_idx % 8 + 1, :]
+
+        def _sc_row_dyn(row_dyn, ncols: int) -> jax.Array:
+            base = _align_down_pow2(row_dyn, 8)
+            blk = S["sc_v"][pl.ds(base, 8), pl.ds(0, ncols)]
+            return jnp.sum(
+                jnp.where(iota_8_col == (row_dyn & 7), blk, jnp.float32(0.0)),
+                axis=0,
+                keepdims=True,
+            )
 
         def _lm_sc_dyn(c_dyn) -> jax.Array:
             base = _align_down_pow2(c_dyn, 8)
@@ -638,19 +679,37 @@ def build_dflash2_kernel(
             K: int,
             N: int,
             sc: jax.Array,
-            k_off: int = 0,
+            k_off: int | jax.Array = 0,
             x_col_off: int = 0,
             n_rows: int | None = None,
+            roll_k: bool = False,
         ) -> jax.Array:
             w_f8 = w_ring.at[slot].bitcast(FP8)
             step = 1024 if K >= 1024 else K
+            dyn_k = not isinstance(k_off, int)
+            if roll_k and not dyn_k and step == 1024 and K % 1024 == 0:
+                n_r = n_rows if n_rows is not None else x_ref.shape[0]
+                acc0 = jnp.zeros((n_r, N), jnp.float32)
+
+                def _k_step(ki, acc_c):
+                    k0 = pl.multiple_of(ki * jnp.int32(1024), 128)
+                    xt = x_ref[:, pl.ds(x_col_off + k0, 1024)]
+                    if n_rows is not None and xt.shape[0] != n_rows:
+                        xt = xt[:n_rows, :]
+                    wt = w_f8[pl.ds(k_off + k0, 1024), pl.ds(0, N)]
+                    return acc_c + jnp.dot(xt, wt, preferred_element_type=jnp.float32)
+
+                return jax.lax.fori_loop(0, K // 1024, _k_step, acc0) * sc
             acc = None
             for k0 in range(0, K, step):
                 bk = min(step, K - k0)
                 xt = x_ref[:, pl.ds(x_col_off + k0, bk)]
                 if n_rows is not None and xt.shape[0] != n_rows:
                     xt = xt[:n_rows, :]
-                wt = w_f8[pl.ds(k_off + k0, bk), pl.ds(0, N)]
+                w_k0 = (
+                    pl.multiple_of(k_off + jnp.int32(k0), 32) if dyn_k else (k_off + k0)
+                )
+                wt = w_f8[pl.ds(w_k0, bk), pl.ds(0, N)]
                 p = jnp.dot(xt, wt, preferred_element_type=jnp.float32)
                 acc = p if acc is None else (acc + p)
             return acc * sc
@@ -680,31 +739,74 @@ def build_dflash2_kernel(
             slot: int,
             K: int,
             N: int,
-            k_word_off: int = 0,
-            s_row_off: int = 0,
+            k_word_off: int | jax.Array = 0,
+            s_row_off: int | jax.Array = 0,
             x_col_off: int = 0,
             n_rows: int | None = None,
         ) -> jax.Array:
             tn_step = min(1024, N)
             n_blocks = K // NVFP4_QBLOCK
             bw = NVFP4_QBLOCK // NVFP4_PACK
+            dyn_off = not isinstance(k_word_off, int)
             cols = []
             for n0 in range(0, N, tn_step):
                 tn = min(tn_step, N - n0)
                 acc = None
                 s_blk = None
                 s_blk_base = -1
+                if dyn_off and (
+                    n_blocks == 16 or (n_blocks < 16 and 16 % n_blocks == 0)
+                ):
+                    # Dynamic rolled wo (n_blocks=4, s_row_off=j*4) and wd
+                    # (n_blocks=16, s_row_off=j*16) never cross a 16-row s_ring tile.
+                    s_bbase = _align_down_pow2(s_row_off, 16)
+                    s_blk = S["s_ring"][slot, pl.ds(s_bbase, 16), pl.ds(n0, tn)].astype(
+                        jnp.float32
+                    )
+                    s_rel = s_row_off & jnp.int32(15)
                 for g_i in range(n_blocks):
-                    sg = s_row_off + g_i
-                    bbase = (sg // 16) * 16
-                    if bbase != s_blk_base or s_blk is None:
-                        s_blk = S["s_ring"][
-                            slot, pl.ds(bbase, 16), pl.ds(n0, tn)
-                        ].astype(jnp.float32)
-                        s_blk_base = bbase
-                    s_row = s_blk[sg % 16 : sg % 16 + 1, :]
+                    if dyn_off:
+                        if n_blocks == 16:
+                            s_row = s_blk[g_i : g_i + 1, :]
+                        elif n_blocks < 16 and 16 % n_blocks == 0:
+                            s_row = jnp.sum(
+                                jnp.where(
+                                    iota_16 == (s_rel + jnp.int32(g_i)),
+                                    s_blk,
+                                    jnp.float32(0.0),
+                                ),
+                                axis=0,
+                                keepdims=True,
+                            )
+                        else:
+                            sg_d = s_row_off + jnp.int32(g_i)
+                            sb_d = S["s_ring"][
+                                slot,
+                                pl.ds(_align_down_pow2(sg_d, 16), 16),
+                                pl.ds(n0, tn),
+                            ].astype(jnp.float32)
+                            s_row = jnp.sum(
+                                jnp.where(
+                                    iota_16 == (sg_d & jnp.int32(15)),
+                                    sb_d,
+                                    jnp.float32(0.0),
+                                ),
+                                axis=0,
+                                keepdims=True,
+                            )
+                        kw_i = pl.multiple_of(k_word_off + jnp.int32(g_i * bw), 32)
+                    else:
+                        sg = s_row_off + g_i
+                        bbase = (sg // 16) * 16
+                        if bbase != s_blk_base or s_blk is None:
+                            s_blk = S["s_ring"][
+                                slot, pl.ds(bbase, 16), pl.ds(n0, tn)
+                            ].astype(jnp.float32)
+                            s_blk_base = bbase
+                        s_row = s_blk[sg % 16 : sg % 16 + 1, :]
+                        kw_i = k_word_off + g_i * bw
                     w_f8 = pltpu.bitcast(
-                        w_ring[slot, pl.ds(k_word_off + g_i * bw, bw), pl.ds(n0, tn)],
+                        w_ring[slot, pl.ds(kw_i, bw), pl.ds(n0, tn)],
                         jnp.float4_e2m1fn,
                     ).astype(FP8)
                     xt = x_ref[:, pl.ds(x_col_off + g_i * NVFP4_QBLOCK, NVFP4_QBLOCK)]
@@ -717,27 +819,36 @@ def build_dflash2_kernel(
 
         def _dot_draft_ref(
             x_ref,
-            slot: int,
+            slot,
             K: int,
             N: int,
             sc_row_idx: int | jax.Array,
-            k_off: int = 0,
-            s_row_off: int = 0,
+            k_off: int | jax.Array = 0,
+            s_row_off: int | jax.Array = 0,
             x_col_off: int = 0,
             n_rows: int | None = None,
         ) -> jax.Array:
             if use_fp4:
+                k_word_off = (
+                    k_off // NVFP4_PACK
+                    if isinstance(k_off, int)
+                    else jax.lax.shift_right_logical(k_off, jnp.int32(3))
+                )
                 return _dot_fp4_ref(
                     x_ref,
                     slot,
                     K,
                     N,
-                    k_off // NVFP4_PACK,
+                    k_word_off,
                     s_row_off,
                     x_col_off=x_col_off,
                     n_rows=n_rows,
                 )
-            sc = _sc_row(sc_row_idx, N)
+            sc = (
+                _sc_row(sc_row_idx, N)
+                if isinstance(sc_row_idx, int)
+                else _sc_row_dyn(sc_row_idx, N)
+            )
             return _dot_fp8_ref(
                 x_ref,
                 slot,
@@ -749,27 +860,50 @@ def build_dflash2_kernel(
                 n_rows=n_rows,
             )
 
+        def _select_row_16(
+            tile16: jax.Array,
+            row_idx: int | jax.Array,
+            row_mask: jax.Array | None = None,
+        ) -> jax.Array:
+            """Return ``[1, D]`` float32 row ``row_idx`` from a 16-row tile."""
+            if isinstance(row_idx, int):
+                row = tile16[row_idx : row_idx + 1, :]
+                return row if row.dtype == jnp.float32 else row.astype(jnp.float32)
+            t32 = tile16 if tile16.dtype == jnp.float32 else tile16.astype(jnp.float32)
+            mask = (iota_16 == row_idx) if row_mask is None else row_mask
+            return jnp.sum(
+                jnp.where(mask, t32, jnp.float32(0.0)), axis=0, keepdims=True
+            )
+
         def _rms(x: jax.Array, w_norm: jax.Array) -> jax.Array:
             xf = x.astype(jnp.float32)
             sq = jnp.mean(xf * xf, axis=-1, keepdims=True)
             inv = jax.lax.rsqrt(sq + jnp.float32(RMS_EPS))
             return (xf * inv * w_norm.astype(jnp.float32)).astype(jnp.bfloat16)
 
-        def _rms_from_pad_hid(ag_slot: int, dst_aux: int, norm_row: int) -> None:
+        def _rms_from_pad_hid(
+            ag_slot: int,
+            dst_aux: int,
+            norm_row: int | jax.Array,
+            row_start: int = 0,
+            row_end: int | None = None,
+        ) -> None:
             """Bit-exact low-spill RMSNorm from packed ``pad_hid[ag_slot]`` -> ``aux_v[dst_aux]``.
 
-            Statically unrolled across ``TP`` ranks for full LLO VLOAD/VALU/VSTORE
-            software pipelining, with per-tile (128-lane) unpack so peak live state
-            stays <= 34 VREGs and strict left-to-right FP32 accumulation order matches
-            Mosaic's ``jnp.mean(xf * xf, -1)``.
+            Rolled across ``TP`` ranks via ``fori_loop`` to keep static IMEM footprint
+            below TPU7x's overlay ceiling while preserving strict left-to-right
+            ``r = 0..TP-1`` FP32 accumulation order and ``<= 34`` live VREGs.
             """
+            r_end = R_CHUNK if row_end is None else row_end
+            full_rows = row_start == 0 and r_end == R_CHUNK
             n_u32_tiles = (HL // 2) // TPU_LANES
+            norm_mask = None if isinstance(norm_row, int) else (iota_16 == norm_row)
             inv_parts = []
-            for r0 in range(0, R_CHUNK, 32):
-                step = min(32, R_CHUNK - r0)
-                acc_128 = jnp.zeros((step, TPU_LANES), jnp.float32)
-                for r in range(TP):
-                    w_u32 = S["pad_hid"][ag_slot, r, pl.ds(r0, step), :]
+            for r0 in range(row_start, r_end, 32):
+                step = min(32, r_end - r0)
+
+                def _acc_rank(r, acc_128, _r0=r0, _step=step):
+                    w_u32 = S["pad_hid"][ag_slot, r, pl.ds(_r0, _step), :]
                     for t in range(n_u32_tiles):
                         wt = w_u32[:, t * TPU_LANES : (t + 1) * TPU_LANES]
                         lt = jax.lax.bitcast_convert_type(
@@ -782,6 +916,11 @@ def build_dflash2_kernel(
                             wt & jnp.uint32(0xFFFF0000), jnp.float32
                         )
                         acc_128 = acc_128 + ht * ht
+                    return acc_128
+
+                acc_128 = jax.lax.fori_loop(
+                    0, TP, _acc_rank, jnp.zeros((step, TPU_LANES), jnp.float32)
+                )
                 sq_r0 = jnp.sum(acc_128, axis=-1, keepdims=True) * jnp.float32(
                     1.0 / HIDDEN
                 )
@@ -792,31 +931,38 @@ def build_dflash2_kernel(
                 else jnp.concatenate(inv_parts, axis=0)
             )
             half_hl = HL // 2
-            for r in range(TP):
-                r_base = r * HL
+            row_slice = (
+                slice(None) if full_rows else pl.ds(row_start, r_end - row_start)
+            )
+
+            def _norm_rank(r, _):
+                r_base = r * jnp.int32(HL)
                 for t in range(n_u32_tiles):
                     c0 = t * TPU_LANES
-                    w_u32 = S["pad_hid"][ag_slot, r, :, pl.ds(c0, TPU_LANES)]
+                    w_u32 = S["pad_hid"][ag_slot, r, row_slice, pl.ds(c0, TPU_LANES)]
                     lo = jax.lax.bitcast_convert_type(
                         w_u32 << jnp.uint32(16), jnp.float32
                     )
-                    c_lo = r_base + c0
-                    w_lo = S["norms_v"][:, pl.ds(c_lo, TPU_LANES)][
-                        norm_row : norm_row + 1, :
-                    ].astype(jnp.float32)
-                    S["aux_v"][dst_aux, :, pl.ds(c_lo, TPU_LANES)] = (
+                    c_lo = pl.multiple_of(r_base + jnp.int32(c0), TPU_LANES)
+                    w_lo = _select_row_16(
+                        S["norms_v"][:, pl.ds(c_lo, TPU_LANES)], norm_row, norm_mask
+                    )
+                    S["aux_v"][dst_aux, row_slice, pl.ds(c_lo, TPU_LANES)] = (
                         lo * inv * w_lo
                     ).astype(jnp.bfloat16)
                     hi = jax.lax.bitcast_convert_type(
                         w_u32 & jnp.uint32(0xFFFF0000), jnp.float32
                     )
-                    c_hi = r_base + half_hl + c0
-                    w_hi = S["norms_v"][:, pl.ds(c_hi, TPU_LANES)][
-                        norm_row : norm_row + 1, :
-                    ].astype(jnp.float32)
-                    S["aux_v"][dst_aux, :, pl.ds(c_hi, TPU_LANES)] = (
+                    c_hi = pl.multiple_of(r_base + jnp.int32(half_hl + c0), TPU_LANES)
+                    w_hi = _select_row_16(
+                        S["norms_v"][:, pl.ds(c_hi, TPU_LANES)], norm_row, norm_mask
+                    )
+                    S["aux_v"][dst_aux, row_slice, pl.ds(c_hi, TPU_LANES)] = (
                         hi * inv * w_hi
                     ).astype(jnp.bfloat16)
+                return None
+
+            jax.lax.fori_loop(0, TP, _norm_rank, None)
 
         def _rms_from_aux(src_aux: int, dst_aux: int, norm_row: int) -> None:
             """Bit-exact low-spill RMSNorm from ``aux_v[src_aux]`` -> ``aux_v[dst_aux]`` (in-place safe)."""
@@ -837,14 +983,17 @@ def build_dflash2_kernel(
                     jnp.bfloat16
                 )
 
-        def _grouped_conv_2tap(x, d_t0, d_t1, b_t0, b_t1) -> jax.Array:
+        def _grouped_conv_2tap(
+            x, d_t0, d_t1, b_t0, b_t1, not_blk_mask: jax.Array | None = None
+        ) -> jax.Array:
             xf = x.astype(jnp.float32)
             xs = jnp.concatenate(
                 [jnp.zeros((1, xf.shape[1]), xf.dtype), xf[:-1]], axis=0
             )
             if BS > 1:
                 # Prevent request b-1's last token from bleeding into request b's first token.
-                xs = jnp.where(not_blk_start_rc, xs, jnp.float32(0.0))
+                mask = not_blk_start_rc if not_blk_mask is None else not_blk_mask
+                xs = jnp.where(mask, xs, jnp.float32(0.0))
             return (
                 (b_t0.astype(jnp.float32) + d_t0) * xf
                 + (b_t1.astype(jnp.float32) + d_t1) * xs
@@ -1167,7 +1316,12 @@ def build_dflash2_kernel(
                 cp.wait_recv()
             return [*cross_cps, own_pair_cp, *far_pair_cps]
 
-        def _ag_d0_and_conv(slot: int, d0_f32: jax.Array, b0_row: int):
+        def _ag_d0_and_conv(
+            slot: int,
+            d0_f32: jax.Array,
+            b0_row: int | jax.Array,
+            overlap_fn=None,
+        ):
             """Half-size bf16 ``_ag_d0`` with per-source early D2D relay + zero-spill grouped conv -> ``aux_v[1]``."""
             d0_bf = d0_f32.astype(jnp.bfloat16)
             S["pad_d0"][slot, me] = _pad16_d0(d0_bf)
@@ -1197,12 +1351,16 @@ def build_dflash2_kernel(
             for cp in cross_cps:
                 cp.start()
 
-            b0_blk = (b0_row // 16) * 16
-            b0_off = b0_row - b0_blk
+            dyn_b0 = not isinstance(b0_row, int)
+            b0_blk = 0 if dyn_b0 else (b0_row // 16) * 16
+            b0_off = b0_row if dyn_b0 else (b0_row - b0_blk)
+            b0_m0 = (iota_16 == b0_off) if dyn_b0 else None
+            b0_m1 = (iota_16 == (b0_off + jnp.int32(1))) if dyn_b0 else None
             exp_f8_ref = S["expand_v"].bitcast(FP8)
 
-            # Statically unrolled 256-col tiles fit in <=48 VREGs at all R_CHUNK
-            # (zero spills) while preserving full LLO VLOAD/MXU/VALU pipelining.
+            # Statically unrolled 256-col tiles and rank loops fit in <=48 VREGs
+            # at all R_CHUNK (zero spills) while preserving full LLO VLOAD/MXU/VALU
+            # pipelining across ranks (~30 us faster than nested fori_loop).
             def _conv_rank(r_dyn, d0_override: jax.Array | None = None):
                 d0_r = (
                     d0_override
@@ -1214,7 +1372,8 @@ def build_dflash2_kernel(
                     col_off = pl.multiple_of(r_col_base + jnp.int32(c0), 128)
                     xf = S["aux_v"][0, :, pl.ds(col_off, 256)].astype(jnp.float32)
                     bt = S["base0_v"][pl.ds(b0_blk, 16), pl.ds(col_off, 256)]
-                    b_t0 = bt[b0_off : b0_off + 1].astype(jnp.float32)
+                    bt_src = bt.astype(jnp.float32) if dyn_b0 else bt
+                    b_t0 = _select_row_16(bt_src, b0_off, b0_m0)
                     e_t0 = jnp.dot(
                         d0_r,
                         exp_f8_ref[:, pl.ds(c0, 256)],
@@ -1225,7 +1384,7 @@ def build_dflash2_kernel(
                         [jnp.zeros((1, 256), jnp.float32), xf[:-1]], axis=0
                     )
                     xs = jnp.where(not_blk_start_rc, xs, jnp.float32(0.0))
-                    b_t1 = bt[b0_off + 1 : b0_off + 2].astype(jnp.float32)
+                    b_t1 = _select_row_16(bt_src, b0_off + 1, b0_m1)
                     e_t1 = jnp.dot(
                         d0_r,
                         exp_f8_ref[:, pl.ds(HL + c0, 256)],
@@ -1235,8 +1394,11 @@ def build_dflash2_kernel(
                         term0 + (b_t1 + e_t1) * xs
                     ).astype(jnp.bfloat16)
 
-            # Overlap rank me's conv (1/8) with the 3 cross-chip ICI sends.
+            # Overlap rank me's conv (1/8) and optional MXU work (e.g. e1_a
+            # hoist into idle send_hid[ag_slot]) with the 3 cross-chip sends.
             _conv_rank(me, d0_bf)
+            if overlap_fn is not None:
+                overlap_fn()
 
             # Wait and launch partner D2D relay in arrival order: 1-hop (k=1, 2)
             # immediately overlap their D2D relay with the 2-hop diagonal (k=0).
@@ -1269,44 +1431,73 @@ def build_dflash2_kernel(
                 )
             return [*cross_cps, own_pair_cp, *far_pair_cps]
 
-        def _ag_hid_no_unpack(
-            slot: int, local_bf16: jax.Array | None = None
-        ) -> list[Any]:
-            """Copy-only pair-route AG with per-source early D2D relay (zero unpack spills)."""
-            if local_bf16 is not None:
-                S["pad_hid"][slot, me] = _pack_bf16x2(local_bf16)
+        def _hid_row_ref(ref, r0: int, rn: int):
+            if r0 == 0 and rn == R_CHUNK:
+                return ref
+            return ref.at[pl.ds(r0, rn), :]
+
+        def _make_ag_cc_cps(
+            slot: int,
+            wave: int = 0,
+            r0: int = 0,
+            rn: int | None = None,
+        ) -> tuple[Any, list[Any]]:
+            """Build pair-route AG Phase 1 descriptors (without starting them)."""
+            n_r = R_CHUNK if rn is None else rn
+            src = _hid_row_ref(S["pad_hid"].at[slot, me], r0, n_r)
             own_pair_cp = pltpu.make_async_remote_copy(
-                src_ref=S["pad_hid"].at[slot, me],
-                dst_ref=S["pad_hid"].at[slot, me],
-                send_sem=S["hid_pair_ssems"].at[slot],
-                recv_sem=S["hid_pair_rsems"].at[slot],
+                src_ref=src,
+                dst_ref=src,
+                send_sem=S["hid_pair_ssems"].at[slot, wave],
+                recv_sem=S["hid_pair_rsems"].at[slot, wave],
                 device_id=(partner,),
                 device_id_type=_MESH,
             )
-            own_pair_cp.start()
             cross_cps = [
                 pltpu.make_async_remote_copy(
-                    src_ref=S["pad_hid"].at[slot, me],
-                    dst_ref=S["pad_hid"].at[slot, me],
-                    send_sem=S["hid_ssems"].at[slot],
-                    recv_sem=S["hid_ag_rsems"].at[slot, k],
+                    src_ref=src,
+                    dst_ref=src,
+                    send_sem=S["hid_ssems"].at[slot, wave],
+                    recv_sem=S["hid_ag_rsems"].at[slot, wave, k],
                     device_id=(rk,),
                     device_id_type=_MESH,
                 )
                 for k, rk in enumerate(far_order)
             ]
+            return own_pair_cp, cross_cps
+
+        def _ag_hid_start_cc(
+            slot: int,
+            wave: int = 0,
+            r0: int = 0,
+            rn: int | None = None,
+        ) -> tuple[Any, list[Any]]:
+            """Start pair-route AG Phase 1: own-partner D2D + 3 cross-chip same-core sends."""
+            own_pair_cp, cross_cps = _make_ag_cc_cps(slot, wave=wave, r0=r0, rn=rn)
+            own_pair_cp.start()
             for cp in cross_cps:
                 cp.start()
-            # Relay 1-hop arrivals (k=1, 2) to partner immediately while 2-hop
-            # diagonal (k=0) is still in flight across ICI.
+            return own_pair_cp, cross_cps
+
+        def _ag_hid_finish_d2d(
+            slot: int,
+            own_pair_cp: Any,
+            cross_cps: list[Any],
+            wave: int = 0,
+            r0: int = 0,
+            rn: int | None = None,
+        ) -> list[Any]:
+            """Finish pair-route AG Phase 2: early 1-hop -> 2-hop D2D relays + wait."""
+            n_r = R_CHUNK if rn is None else rn
             far_pair_cps = []
             for k in (1, 2, 0):
                 cross_cps[k].wait_recv()
+                rel_ref = _hid_row_ref(S["pad_hid"].at[slot, far_order[k]], r0, n_r)
                 cp_rel = pltpu.make_async_remote_copy(
-                    src_ref=S["pad_hid"].at[slot, far_order[k]],
-                    dst_ref=S["pad_hid"].at[slot, far_order[k]],
-                    send_sem=S["hid_pair_ssems"].at[slot],
-                    recv_sem=S["hid_pair_rsems"].at[slot],
+                    src_ref=rel_ref,
+                    dst_ref=rel_ref,
+                    send_sem=S["hid_pair_ssems"].at[slot, wave],
+                    recv_sem=S["hid_pair_rsems"].at[slot, wave],
                     device_id=(partner,),
                     device_id_type=_MESH,
                 )
@@ -1317,24 +1508,60 @@ def build_dflash2_kernel(
                 cp.wait_recv()
             return [*cross_cps, own_pair_cp, *far_pair_cps]
 
+        def _ag_hid_no_unpack(
+            slot: int,
+            local_bf16: jax.Array | None = None,
+            wave: int = 0,
+            r0: int = 0,
+            rn: int | None = None,
+        ) -> list[Any]:
+            """Copy-only pair-route AG with per-source early D2D relay (zero unpack spills)."""
+            n_r = R_CHUNK if rn is None else rn
+            if local_bf16 is not None:
+                if r0 == 0 and n_r == R_CHUNK:
+                    S["pad_hid"][slot, me] = _pack_bf16x2(local_bf16)
+                else:
+                    S["pad_hid"][slot, me, pl.ds(r0, n_r), :] = _pack_bf16x2(local_bf16)
+            own_pair_cp, cross_cps = _ag_hid_start_cc(slot, wave=wave, r0=r0, rn=n_r)
+            return _ag_hid_finish_d2d(
+                slot, own_pair_cp, cross_cps, wave=wave, r0=r0, rn=n_r
+            )
+
         def _hoist_e1_to_send_hid(ag_slot: int, d1_f32: jax.Array) -> None:
             """Compute ``d1 @ expand_128`` in 4 zero-spill 512-col tiles into idle ``send_hid[ag_slot, 0..3]``."""
             d1_bf = d1_f32.astype(jnp.bfloat16)
             exp_f8_ref = S["expand_v"].bitcast(FP8)
-            for t in range(4):
+
+            def _e1_tile(t, _):
+                col = pl.multiple_of(t * jnp.int32(512), 128)
                 S["send_hid"].at[ag_slot, t].bitcast(jnp.float32)[...] = jnp.dot(
                     d1_bf,
-                    exp_f8_ref[:, pl.ds(t * 512, 512)],
+                    exp_f8_ref[:, pl.ds(col, 512)],
                     preferred_element_type=jnp.float32,
                 )
+                return None
 
-        def _finish_rs_conv_resid_and_ag(
-            rs_slot: int, ag_slot: int, b0_blk: int, b0_off: int
-        ) -> list[Any]:
-            """Zero-spill bit-exact RS reduction + 2-tap conv + residual add + pair-route AG."""
+            jax.lax.fori_loop(0, 4, _e1_tile, None)
+
+        def _rs_reduce_conv_resid(
+            rs_slot: int,
+            ag_slot: int,
+            b0_blk: int,
+            b0_off: int | jax.Array,
+            r0: int = 0,
+            rn: int | None = None,
+        ) -> None:
+            """Zero-spill bit-exact RS reduction + 2-tap conv + residual add on ``[r0, r0+rn)``."""
             # Process the 512 uint32 packed columns (= 1024 bf16 columns) in four
             # 128-word tiles via nested fori_loop (peak <= 48 VREGs at R_CHUNK=64
             # -> zero spills and ~25K fewer static LLO bundles across 10 sublayers).
+            n_r = R_CHUNK if rn is None else rn
+            full_rows = r0 == 0 and n_r == R_CHUNK
+            row_sl = slice(None) if full_rows else pl.ds(r0, n_r)
+            nb_mask = not_blk_start_rc if full_rows else not_blk_start_rc[r0 : r0 + n_r]
+            dyn_b0 = not isinstance(b0_off, int)
+            b0_m0 = (iota_16 == b0_off) if dyn_b0 else None
+            b0_m1 = (iota_16 == (b0_off + jnp.int32(1))) if dyn_b0 else None
             e1_0 = S["send_hid"].at[ag_slot, 0].bitcast(jnp.float32)
             e1_1 = S["send_hid"].at[ag_slot, 1].bitcast(jnp.float32)
             e1_2 = S["send_hid"].at[ag_slot, 2].bitcast(jnp.float32)
@@ -1345,7 +1572,7 @@ def build_dflash2_kernel(
                 c0 = pl.multiple_of(ci * jnp.int32(128), 128)
                 # Start from local partial (stored in pad_hid[rs_slot, me]), then add
                 # r=0..TP-1 skipping me -> exact same FP32 add order as o_local + peers.
-                w_me = S["pad_hid"][rs_slot, me, :, pl.ds(c0, 128)]
+                w_me = S["pad_hid"][rs_slot, me, row_sl, pl.ds(c0, 128)]
                 lo_sum = jax.lax.bitcast_convert_type(
                     w_me << jnp.uint32(16), jnp.float32
                 )
@@ -1355,7 +1582,7 @@ def build_dflash2_kernel(
 
                 def _acc_rs(r, carry):
                     lo_s, hi_s = carry
-                    w_r = S["pad_hid"][rs_slot, r, :, pl.ds(c0, 128)]
+                    w_r = S["pad_hid"][rs_slot, r, row_sl, pl.ds(c0, 128)]
                     r_lo = jax.lax.bitcast_convert_type(
                         w_r << jnp.uint32(16), jnp.float32
                     )
@@ -1373,25 +1600,29 @@ def build_dflash2_kernel(
                 lo_bf = lo_sum.astype(jnp.bfloat16)
                 hi_bf = hi_sum.astype(jnp.bfloat16)
                 b1_lo = S["base1_v"][pl.ds(b0_blk, 16), pl.ds(c0, 128)]
+                b1_lo_src = b1_lo.astype(jnp.float32) if dyn_b0 else b1_lo
                 o_lo = _grouped_conv_2tap(
                     lo_bf,
-                    e1_0[:, pl.ds(c0, 128)],
-                    e1_2[:, pl.ds(c0, 128)],
-                    b1_lo[b0_off : b0_off + 1],
-                    b1_lo[b0_off + 1 : b0_off + 2],
+                    e1_0[row_sl, pl.ds(c0, 128)],
+                    e1_2[row_sl, pl.ds(c0, 128)],
+                    _select_row_16(b1_lo_src, b0_off, b0_m0),
+                    _select_row_16(b1_lo_src, b0_off + 1, b0_m1),
+                    not_blk_mask=nb_mask,
                 )
                 b1_hi = S["base1_v"][
                     pl.ds(b0_blk, 16),
                     pl.ds(pl.multiple_of(jnp.int32(half_hl) + c0, 128), 128),
                 ]
+                b1_hi_src = b1_hi.astype(jnp.float32) if dyn_b0 else b1_hi
                 o_hi = _grouped_conv_2tap(
                     hi_bf,
-                    e1_1[:, pl.ds(c0, 128)],
-                    e1_3[:, pl.ds(c0, 128)],
-                    b1_hi[b0_off : b0_off + 1],
-                    b1_hi[b0_off + 1 : b0_off + 2],
+                    e1_1[row_sl, pl.ds(c0, 128)],
+                    e1_3[row_sl, pl.ds(c0, 128)],
+                    _select_row_16(b1_hi_src, b0_off, b0_m0),
+                    _select_row_16(b1_hi_src, b0_off + 1, b0_m1),
+                    not_blk_mask=nb_mask,
                 )
-                old_u32 = S["send_hid"][0, 7, :, pl.ds(c0, 128)]
+                old_u32 = S["send_hid"][0, 7, row_sl, pl.ds(c0, 128)]
                 old_lo = jax.lax.bitcast_convert_type(
                     old_u32 << jnp.uint32(16), jnp.float32
                 )
@@ -1407,11 +1638,17 @@ def build_dflash2_kernel(
                     jax.lax.bitcast_convert_type(new_hi.astype(jnp.float32), jnp.uint32)
                     & jnp.uint32(0xFFFF0000)
                 )
-                S["send_hid"][0, 7, :, pl.ds(c0, 128)] = new_u32
-                S["pad_hid"][ag_slot, me, :, pl.ds(c0, 128)] = new_u32
+                S["send_hid"][0, 7, row_sl, pl.ds(c0, 128)] = new_u32
+                S["pad_hid"][ag_slot, me, row_sl, pl.ds(c0, 128)] = new_u32
                 return None
 
             jax.lax.fori_loop(0, half_hl // 128, _rs_col_tile, None)
+
+        def _finish_rs_conv_resid_and_ag(
+            rs_slot: int, ag_slot: int, b0_blk: int, b0_off: int | jax.Array
+        ) -> list[Any]:
+            """Zero-spill bit-exact RS reduction + 2-tap conv + residual add + pair-route AG."""
+            _rs_reduce_conv_resid(rs_slot, ag_slot, b0_blk, b0_off)
             return _ag_hid_no_unpack(ag_slot)
 
         def _ag_hid(slot: int, local_bf16: jax.Array) -> tuple[jax.Array, list[Any]]:
@@ -1423,8 +1660,8 @@ def build_dflash2_kernel(
                     pltpu.make_async_remote_copy(
                         src_ref=S["send_hid"].at[slot, 0],
                         dst_ref=S["pad_hid"].at[slot, me],
-                        send_sem=S["hid_ssems"].at[slot],
-                        recv_sem=S["hid_rsems"].at[slot],
+                        send_sem=S["hid_ssems"].at[slot, 0],
+                        recv_sem=S["hid_rsems"].at[slot, 0],
                         device_id=(p,),
                         device_id_type=_MESH,
                     )
@@ -1444,8 +1681,8 @@ def build_dflash2_kernel(
             own_pair_cp = pltpu.make_async_remote_copy(
                 src_ref=S["pad_hid"].at[slot, me],
                 dst_ref=S["pad_hid"].at[slot, me],
-                send_sem=S["hid_pair_ssems"].at[slot],
-                recv_sem=S["hid_pair_rsems"].at[slot],
+                send_sem=S["hid_pair_ssems"].at[slot, 0],
+                recv_sem=S["hid_pair_rsems"].at[slot, 0],
                 device_id=(partner,),
                 device_id_type=_MESH,
             )
@@ -1454,8 +1691,8 @@ def build_dflash2_kernel(
                 pltpu.make_async_remote_copy(
                     src_ref=S["pad_hid"].at[slot, me],
                     dst_ref=S["pad_hid"].at[slot, me],
-                    send_sem=S["hid_ssems"].at[slot],
-                    recv_sem=S["hid_rsems"].at[slot],
+                    send_sem=S["hid_ssems"].at[slot, 0],
+                    recv_sem=S["hid_rsems"].at[slot, 0],
                     device_id=(rk,),
                     device_id_type=_MESH,
                 )
@@ -1469,8 +1706,8 @@ def build_dflash2_kernel(
                 pltpu.make_async_remote_copy(
                     src_ref=S["pad_hid"].at[slot, rk],
                     dst_ref=S["pad_hid"].at[slot, rk],
-                    send_sem=S["hid_pair_ssems"].at[slot],
-                    recv_sem=S["hid_pair_rsems"].at[slot],
+                    send_sem=S["hid_pair_ssems"].at[slot, 0],
+                    recv_sem=S["hid_pair_rsems"].at[slot, 0],
                     device_id=(partner,),
                     device_id_type=_MESH,
                 )
@@ -1506,8 +1743,8 @@ def build_dflash2_kernel(
             cp_pair = pltpu.make_async_remote_copy(
                 src_ref=S["send_hid"].at[slot, 0],
                 dst_ref=S["pad_hid"].at[slot, 4],
-                send_sem=S["hid_pair_ssems"].at[slot],
-                recv_sem=S["hid_pair_rsems"].at[slot],
+                send_sem=S["hid_pair_ssems"].at[slot, 0],
+                recv_sem=S["hid_pair_rsems"].at[slot, 0],
                 device_id=(partner,),
                 device_id_type=_MESH,
             )
@@ -1521,8 +1758,8 @@ def build_dflash2_kernel(
                 pltpu.make_async_remote_copy(
                     src_ref=S["send_hid"].at[slot, 1],
                     dst_ref=S["pad_hid"].at[slot, chip],
-                    send_sem=S["hid_ssems"].at[slot],
-                    recv_sem=S["hid_rsems"].at[slot],
+                    send_sem=S["hid_ssems"].at[slot, 0],
+                    recv_sem=S["hid_rsems"].at[slot, 0],
                     device_id=(rk,),
                     device_id_type=_MESH,
                 )
@@ -1786,6 +2023,7 @@ def build_dflash2_kernel(
                             1024,
                             _lm_sc_dyn(c),
                             n_rows=n_rows,
+                            roll_k=True,
                         )
                         if is_ref
                         else _dot_fp8(h_for_fallback, 0, HIDDEN, 1024, _lm_sc_dyn(c))
@@ -2181,6 +2419,65 @@ def build_dflash2_kernel(
                         cp.wait_send()
                     pending_d0_sends[slot] = None
 
+            def _wait_send_d0_pair_route(slot: int):
+                """Drain pending ``_ag_d0_and_conv(slot, ...)`` sends inside a rolled loop."""
+                for k, rk in enumerate(far_order):
+                    pltpu.make_async_remote_copy(
+                        src_ref=S["pad_d0"].at[slot, me].bitcast(jnp.uint32),
+                        dst_ref=S["pad_d0"].at[slot, me].bitcast(jnp.uint32),
+                        send_sem=S["d0_ssems"].at[slot],
+                        recv_sem=S["d0_ag_rsems"].at[slot, k],
+                        device_id=(rk,),
+                        device_id_type=_MESH,
+                    ).wait_send()
+                pltpu.make_async_remote_copy(
+                    src_ref=S["pad_d0"].at[slot, me].bitcast(jnp.uint32),
+                    dst_ref=S["pad_d0"].at[slot, me].bitcast(jnp.uint32),
+                    send_sem=S["d0_pair_ssems"].at[slot],
+                    recv_sem=S["d0_pair_rsems"].at[slot],
+                    device_id=(partner,),
+                    device_id_type=_MESH,
+                ).wait_send()
+                for k in (1, 2, 0):
+                    pltpu.make_async_remote_copy(
+                        src_ref=S["pad_d0"].at[slot, far_order[k]].bitcast(jnp.uint32),
+                        dst_ref=S["pad_d0"].at[slot, far_order[k]].bitcast(jnp.uint32),
+                        send_sem=S["d0_pair_ssems"].at[slot],
+                        recv_sem=S["d0_pair_rsems"].at[slot],
+                        device_id=(partner,),
+                        device_id_type=_MESH,
+                    ).wait_send()
+
+            def _wait_send_ag_hid(slot: int, wave: int, r0: int, rn: int):
+                """Drain pending pair-route ``pad_hid`` AG sends inside a rolled loop."""
+                own_cp, cross_cps = _make_ag_cc_cps(slot, wave=wave, r0=r0, rn=rn)
+                for cp in cross_cps:
+                    cp.wait_send()
+                own_cp.wait_send()
+                for k in (1, 2, 0):
+                    rel_ref = _hid_row_ref(S["pad_hid"].at[slot, far_order[k]], r0, rn)
+                    pltpu.make_async_remote_copy(
+                        src_ref=rel_ref,
+                        dst_ref=rel_ref,
+                        send_sem=S["hid_pair_ssems"].at[slot, wave],
+                        recv_sem=S["hid_pair_rsems"].at[slot, wave],
+                        device_id=(partner,),
+                        device_id_type=_MESH,
+                    ).wait_send()
+
+            def _wait_send_rs_hid(slot: int, wave: int, r0: int, rn: int):
+                """Drain pending 7-peer ``send_hid`` RS sends inside a rolled loop."""
+                wcp = pltpu.make_async_remote_copy(
+                    src_ref=_hid_row_ref(S["send_hid"].at[slot, 0], r0, rn),
+                    dst_ref=_hid_row_ref(S["pad_hid"].at[slot, me], r0, rn),
+                    send_sem=S["hid_ssems"].at[slot, wave],
+                    recv_sem=S["hid_rsems"].at[slot, wave],
+                    device_id=(peers_all[0],),
+                    device_id_type=_MESH,
+                )
+                for _ in range(TP - 1):
+                    wcp.wait_send()
+
             def _start_pref_all(with_ql: bool):
                 """Hoist all live pref_ids (/ pref_ql) HBM reads into prev_*_v[0..B_TILE-1]."""
 
@@ -2488,27 +2785,25 @@ def build_dflash2_kernel(
                         if BS > 1:
                             _start_pref_all(with_ql=False)
 
-                        aux_cp0 = pltpu.make_async_copy(
+                        pltpu.make_async_copy(
                             aux_hbm.at[pl.ds(row_start, R_CHUNK), pl.ds(0, HIDDEN)],
                             S["aux_v"].at[0],
                             S["aux_sems"].at[0],
-                        )
-                        aux_cp1 = pltpu.make_async_copy(
+                        ).start()
+                        pltpu.make_async_copy(
                             aux_hbm.at[
                                 pl.ds(row_start, R_CHUNK), pl.ds(HIDDEN, HIDDEN)
                             ],
                             S["aux_v"].at[1],
                             S["aux_sems"].at[1],
-                        )
-                        aux_cp0.start()
-                        aux_cp1.start()
-                        fc_h0 = _start_draft_w(
+                        ).start()
+                        _start_draft_w(
                             0, w["wfc"].at[0], w["s_wfc"].at[0] if use_fp4 else None
                         )
-                        fc_h1 = _start_draft_w(
+                        _start_draft_w(
                             1, w["wfc"].at[1], w["s_wfc"].at[1] if use_fp4 else None
                         )
-                        fc_h2 = _start_draft_w(
+                        _start_draft_w(
                             2, w["wfc"].at[2], w["s_wfc"].at[2] if use_fp4 else None
                         )
 
@@ -2909,27 +3204,25 @@ def build_dflash2_kernel(
                         # free for Stage 2 prefetch; at bs > 1, certify globally first so w_ring
                         # stays free if the ~5e-6 global overflow re-stream triggers.
                         if BS == 1:
-                            aux_cp0 = pltpu.make_async_copy(
+                            pltpu.make_async_copy(
                                 aux_hbm.at[pl.ds(row_start, R_CHUNK), pl.ds(0, HIDDEN)],
                                 S["aux_v"].at[0],
                                 S["aux_sems"].at[0],
-                            )
-                            aux_cp1 = pltpu.make_async_copy(
+                            ).start()
+                            pltpu.make_async_copy(
                                 aux_hbm.at[
                                     pl.ds(row_start, R_CHUNK), pl.ds(HIDDEN, HIDDEN)
                                 ],
                                 S["aux_v"].at[1],
                                 S["aux_sems"].at[1],
-                            )
-                            aux_cp0.start()
-                            aux_cp1.start()
-                            fc_h0 = _start_draft_w(
+                            ).start()
+                            _start_draft_w(
                                 0, w["wfc"].at[0], w["s_wfc"].at[0] if use_fp4 else None
                             )
-                            fc_h1 = _start_draft_w(
+                            _start_draft_w(
                                 1, w["wfc"].at[1], w["s_wfc"].at[1] if use_fp4 else None
                             )
-                            fc_h2 = _start_draft_w(
+                            _start_draft_w(
                                 2, w["wfc"].at[2], w["s_wfc"].at[2] if use_fp4 else None
                             )
 
@@ -3042,21 +3335,34 @@ def build_dflash2_kernel(
                                     jax.lax.bitcast_convert_type(ex_i_l, jnp.uint32),
                                     R_CHUNK,
                                 )
-                                ex_rv = [
-                                    jax.lax.bitcast_convert_type(
+                                # Rolled 8-rank merge on the cold overflow path cuts
+                                # ~4K static IMEM bundles with zero fast-path impact
+                                # and exact same descending Top-64 (tie-break: min idx).
+                                ex_gv0 = jax.lax.bitcast_convert_type(
+                                    S["pad_meta"][0, 0, pl.ds(0, R_CHUNK)], jnp.float32
+                                )
+                                ex_gi0 = jax.lax.bitcast_convert_type(
+                                    S["pad_meta"][1, 0, pl.ds(0, R_CHUNK)], jnp.int32
+                                )
+
+                                def _merge_r_fb(r, carry):
+                                    gv_c, gi_c = carry
+                                    rv_r = jax.lax.bitcast_convert_type(
                                         S["pad_meta"][0, r, pl.ds(0, R_CHUNK)],
                                         jnp.float32,
                                     )
-                                    for r in range(TP)
-                                ]
-                                ex_ri = [
-                                    jax.lax.bitcast_convert_type(
+                                    ri_r = jax.lax.bitcast_convert_type(
                                         S["pad_meta"][1, r, pl.ds(0, R_CHUNK)],
                                         jnp.int32,
                                     )
-                                    for r in range(TP)
-                                ]
-                                ex_gv, ex_gi = _merge_8_top64(ex_rv, ex_ri)
+                                    rev_v, rev_i = _reverse_64_to_hi(rv_r, ri_r)
+                                    return _bitonic_merge_top64(
+                                        gv_c, gi_c, rev_v, rev_i, out_asc=False
+                                    )
+
+                                ex_gv, ex_gi = jax.lax.fori_loop(
+                                    1, TP, _merge_r_fb, (ex_gv0, ex_gi0)
+                                )
                                 S["topk_v"][pl.ds(0, R_CHUNK)] = ex_gv
                                 S["topk_i"][pl.ds(0, R_CHUNK)] = ex_gi
 
@@ -3065,27 +3371,25 @@ def build_dflash2_kernel(
                         # fc_h0..2 (24 MiB) to avoid HBM HoL stalls.
                         if BS > 1:
                             _wait_pref_all(with_ql=True)
-                            aux_cp0 = pltpu.make_async_copy(
+                            pltpu.make_async_copy(
                                 aux_hbm.at[pl.ds(row_start, R_CHUNK), pl.ds(0, HIDDEN)],
                                 S["aux_v"].at[0],
                                 S["aux_sems"].at[0],
-                            )
-                            aux_cp1 = pltpu.make_async_copy(
+                            ).start()
+                            pltpu.make_async_copy(
                                 aux_hbm.at[
                                     pl.ds(row_start, R_CHUNK), pl.ds(HIDDEN, HIDDEN)
                                 ],
                                 S["aux_v"].at[1],
                                 S["aux_sems"].at[1],
-                            )
-                            aux_cp0.start()
-                            aux_cp1.start()
-                            fc_h0 = _start_draft_w(
+                            ).start()
+                            _start_draft_w(
                                 0, w["wfc"].at[0], w["s_wfc"].at[0] if use_fp4 else None
                             )
-                            fc_h1 = _start_draft_w(
+                            _start_draft_w(
                                 1, w["wfc"].at[1], w["s_wfc"].at[1] if use_fp4 else None
                             )
-                            fc_h2 = _start_draft_w(
+                            _start_draft_w(
                                 2, w["wfc"].at[2], w["s_wfc"].at[2] if use_fp4 else None
                             )
 
@@ -3648,34 +3952,58 @@ def build_dflash2_kernel(
 
                     _start_rope_wave(0, min(ROPE_BATCH, B_TILE), False)
 
-                fc_handles = [fc_h0, fc_h1, fc_h2, None, None]
-                aux_cps = [aux_cp0, aux_cp1, None, None, None]
-                c_part = None
                 with _scope("s2_ctx_fc"):
-                    for k in range(N_CAPS):
+
+                    def _fc_step(k, acc):
                         s = k & 3
-                        if k + 3 < N_CAPS:
+                        a_s = k & 1
+
+                        @pl.when(k + 3 < N_CAPS)
+                        def _():
                             ns = (k + 3) & 3
-                            fc_handles[k + 3] = _start_draft_w(
+                            _start_draft_w(
                                 ns,
                                 w["wfc"].at[k + 3],
                                 w["s_wfc"].at[k + 3] if use_fp4 else None,
                             )
-                        _wait_w(fc_handles[k])
-                        aux_cps[k].wait()
-                        part = _dot_draft_ref(S["aux_v"].at[k & 1], s, HIDDEN, HL, k)
-                        if k + 2 < N_CAPS:
+
+                        _wait_draft_w(
+                            s,
+                            w["wfc"].at[k],
+                            w["s_wfc"].at[k] if use_fp4 else None,
+                        )
+                        k_col = pl.multiple_of(k * jnp.int32(HIDDEN), 128)
+                        pltpu.make_async_copy(
+                            aux_hbm.at[
+                                pl.ds(row_start, R_CHUNK),
+                                pl.ds(k_col, HIDDEN),
+                            ],
+                            S["aux_v"].at[a_s],
+                            S["aux_sems"].at[a_s],
+                        ).wait()
+                        part = _dot_draft_ref(S["aux_v"].at[a_s], s, HIDDEN, HL, k)
+
+                        @pl.when(k + 2 < N_CAPS)
+                        def _():
                             na = (k + 2) & 1
-                            aux_cps[k + 2] = pltpu.make_async_copy(
+                            nk_col = pl.multiple_of((k + 2) * jnp.int32(HIDDEN), 128)
+                            pltpu.make_async_copy(
                                 aux_hbm.at[
                                     pl.ds(row_start, R_CHUNK),
-                                    pl.ds((k + 2) * HIDDEN, HIDDEN),
+                                    pl.ds(nk_col, HIDDEN),
                                 ],
                                 S["aux_v"].at[na],
                                 S["aux_sems"].at[na],
-                            )
-                            aux_cps[k + 2].start()
-                        c_part = part if c_part is None else (c_part + part)
+                            ).start()
+
+                        return jnp.where(k == 0, part, acc + part)
+
+                    c_part = jax.lax.fori_loop(
+                        0,
+                        N_CAPS,
+                        _fc_step,
+                        jnp.zeros((R_CHUNK, HL), jnp.float32),
+                    )
 
                 h_kvq = _start_draft_w(
                     2, w["wkv_ctx_q"], w["s_wkv_ctx_q"] if use_fp4 else None
@@ -3764,12 +4092,32 @@ def build_dflash2_kernel(
                     else:
                         kl_raw = kv_4[:, :128]
                         vl_raw = kv_4[:, 128:]
-                    new_k_list.append(
-                        _apply_rope_1h(
-                            _rms(kl_raw, qkn_all[5 + l_i : 6 + l_i, :]), cs_w
-                        )
+                    nk_l = _apply_rope_1h(
+                        _rms(kl_raw, qkn_all[5 + l_i : 6 + l_i, :]), cs_w
                     )
-                    new_v_list.append(vl_raw)
+                    if BS > 1:
+                        kv_s2_l = jnp.concatenate(
+                            [
+                                _clamp_fp8(nk_l).astype(jnp.bfloat16),
+                                _clamp_fp8(vl_raw).astype(jnp.bfloat16),
+                            ],
+                            axis=1,
+                        )
+                        if R_CHUNK_PAD16 != R_CHUNK:
+                            kv_s2_l = jnp.concatenate(
+                                [
+                                    kv_s2_l,
+                                    jnp.zeros(
+                                        (R_CHUNK_PAD16 - R_CHUNK, 2 * HEAD_DIM),
+                                        jnp.bfloat16,
+                                    ),
+                                ],
+                                axis=0,
+                            )
+                        S["s2_kv_v"][l_i] = kv_s2_l
+                    else:
+                        new_k_list.append(nk_l)
+                        new_v_list.append(vl_raw)
                 if BS > 1:
                     cs_b = jnp.zeros((R_CHUNK, HEAD_DIM), jnp.float32)
                     cs_b = _wait_rope_wave(0, min(ROPE_BATCH, B_TILE), True, cs_b)
@@ -3968,13 +4316,9 @@ def build_dflash2_kernel(
                     f"Expected <=2 embed AR rounds, got {n_ar_rounds}"
                 )
                 with _scope("s3_embed_ar"):
-                    for ar_r in range(n_ar_rounds):
-                        b_lo = ar_r * B_PER_AR
-                        b_hi = min(b_lo + B_PER_AR, B_TILE)
-                        b_cnt = b_hi - b_lo
-                        ar_slot = (ar_r + 1) & 1
 
-                        def _start_emb_dma(k, _, _b_lo=b_lo):
+                    def _launch_emb_dmas(b_lo_i: int, b_cnt_i: int):
+                        def _start_emb_dma(k, _, _b_lo=b_lo_i):
                             bi = _b_lo + k
                             live_bi = req_meta_s[req_start + bi, 3] != 0
                             tok_bi = jnp.clip(
@@ -3997,7 +4341,15 @@ def build_dflash2_kernel(
 
                             return None
 
-                        jax.lax.fori_loop(0, b_cnt, _start_emb_dma, None)
+                        jax.lax.fori_loop(0, b_cnt_i, _start_emb_dma, None)
+
+                    _launch_emb_dmas(0, min(B_PER_AR, B_TILE))
+                    for ar_r in range(n_ar_rounds):
+                        b_lo = ar_r * B_PER_AR
+                        b_hi = min(b_lo + B_PER_AR, B_TILE)
+                        b_cnt = b_hi - b_lo
+                        ar_slot = (ar_r + 1) & 1
+
                         _drain_hid(ar_slot)
 
                         def _extract_emb_row(k, _, _b_lo=b_lo, _slot=ar_slot):
@@ -4070,6 +4422,12 @@ def build_dflash2_kernel(
                             S["send_hid"][
                                 ar_slot, 0, pl.ds(b_cnt * 8, R_CHUNK - b_cnt * 8), :
                             ] = jnp.zeros((R_CHUNK - b_cnt * 8, HL // 2), jnp.uint32)
+                        if ar_r + 1 < n_ar_rounds:
+                            # bonus_emb_v and batch_sems are now idle after round ar_r
+                            # waits; overlap round ar_r+1 HBM gathers with round ar_r ICI.
+                            next_lo = (ar_r + 1) * B_PER_AR
+                            next_cnt = min(B_PER_AR, B_TILE - next_lo)
+                            _launch_emb_dmas(next_lo, next_cnt)
                         if ar_r == n_ar_rounds - 1:
                             # Launch Layer 0 wkp[0,0] (2 MiB) + wq[0] (8 MiB) ONLY
                             # after all cs_w/cs_b/embed HBM reads have drained so no
@@ -4229,17 +4587,86 @@ def build_dflash2_kernel(
             # =================================================================
             # STAGE 3: 5-Layer DFlash2 Backbone (4-slot w_ring, zero exposed ICI)
             # =================================================================
-            for l_i in range(N_LAYERS):
+            roll_wgu = use_aux_vmem and N_WGU >= 4
+            wkp1_slot = 1 if roll_wgu else 2
+            wgu0_slot = 2 if roll_wgu else 1
+            # 2-wave row-split s3_attn + s3_wo_rs overlap (100% bit-exact):
+            # Keep wo_r0 = wo_b0 * Q a strict multiple of 16 (bf16 VMEM tile) and
+            # ensure at least 3 (wo_r0=16) or 5 (wo_r0=32) Wave-1a attention blocks
+            # follow wo0 so RS0 finishes before Wave-0 reduce + AG0 cross-chip.
+            # Using wo_b0=4 for B_TILE<=11 (bs=8..11) eliminates the RS0 wait on
+            # bs=11 AND balances s3_wd_ag (wo_r0=16 <= wo_r1=32); for B_TILE>=12
+            # (bs=12..16), 4..5 Wave-1a blocks hide RS0(32) while wo_r1=16..32
+            # minimizes Wave-1 wo1 + RMSNorm work.
+            if use_aux_vmem and Q == 4 and B_TILE >= 8:
+                wo_b0 = 4 if B_TILE <= 11 else 8
+                wo_r0 = wo_b0 * Q
+                wo_r1 = R_CHUNK - wo_r0
+                wo_b_mid = min(wo_b0 + (3 if wo_r0 == 16 else 5), B_TILE)
+                split_wo = True
+            elif use_aux_vmem and Q == 8 and B_TILE >= 4:
+                wo_b0 = ((B_TILE // 2) // 2) * 2
+                wo_r0 = wo_b0 * Q
+                wo_r1 = R_CHUNK - wo_r0
+                wo_b_mid = min(wo_b0 + max(2, wo_b0 // 2), B_TILE)
+                split_wo = 0 < wo_b0 < B_TILE and wo_r1 >= 16
+            else:
+                split_wo = False
+                wo_b0 = wo_r0 = wo_r1 = wo_b_mid = 0
+            # 2-wave wd AG + Wave-0 next-sublayer RMSNorm overlap pays off once
+            # R_CHUNK >= 40 (bs >= 9); keep Wave-1 >= 20 rows (so Wave-1 reduce
+            # hides AG0 cross-chip and Wave-0 RMSNorm fits inside AG1 cross-chip).
+            wd_r0 = wo_r0 if wo_r1 >= 20 else ((R_CHUNK // 2) // 16) * 16
+            wd_r1 = R_CHUNK - wd_r0
+            split_wd_ag = split_wo and R_CHUNK >= 40 and wd_r0 >= 16 and wd_r1 >= 16
+
+            # Roll the middle layers (l_i = 1..N_LAYERS-2) into a single
+            # fori_loop when max rolled conv row (N_LAYERS - 2) * 4 + 3 < 16
+            # fits in base*_v[0:16], saving ~30K IMEM bundles below the cliff.
+            roll_mid_layers = (
+                split_wo
+                and roll_wgu
+                and (not seed_only)
+                and N_LAYERS >= 3
+                and ((N_LAYERS - 2) * 4 + 3 < 16)
+            )
+
+            def _run_stage3_layer(
+                l_i,
+                is_first: bool,
+                is_last: bool,
+                rolled: bool,
+                wb_in,
+                hid_slot_fixed: int = 0,
+            ):
+                nonlocal resid, resid_l, h_wkp0, h_wq, hid_slot, last_ag_slot, d0_slot
+                wb_out = wb_in
+                cur_hid_slot = hid_slot_fixed if rolled else hid_slot
+                cur_ag_slot = (hid_slot_fixed ^ 1) if rolled else last_ag_slot
                 # ---------------- Attention sublayer ----------------
-                b0_row = (l_i * 2 + 0) * 2
-                b0_blk = (b0_row // 16) * 16
-                b0_off = b0_row - b0_blk
+                if rolled:
+                    b0_row = l_i * jnp.int32(4)
+                    b0_blk = 0
+                    b0_off = b0_row
+                else:
+                    b0_row = (l_i * 2 + 0) * 2
+                    b0_blk = (b0_row // 16) * 16
+                    b0_off = b0_row - b0_blk
                 if use_aux_vmem:
-                    if l_i == 0:
+                    if is_first:
                         _rms_from_aux(0, 0, 0)
+                    elif split_wd_ag:
+                        _rms_from_pad_hid(cur_ag_slot, 0, l_i, wd_r0, R_CHUNK)
                     else:
-                        _rms_from_pad_hid(last_ag_slot, 0, l_i)
-                    _wait_w(h_wkp0)
+                        _rms_from_pad_hid(cur_ag_slot, 0, l_i)
+                    if roll_wgu:
+                        _wait_draft_w(
+                            0,
+                            w["wkp"].at[l_i, 0],
+                            w["s_wkp"].at[l_i, 0] if use_fp4 else None,
+                        )
+                    else:
+                        _wait_w(h_wkp0)
                     kp_a = _dot_draft_ref(
                         S["aux_v"].at[0],
                         0,
@@ -4250,7 +4677,9 @@ def build_dflash2_kernel(
                     d0_a, d1_a = kp_a[:, :128], kp_a[:, 128:]
 
                     h_wkv = _start_draft_w(
-                        2, w["wkv"].at[l_i], w["s_wkv"].at[l_i] if use_fp4 else None
+                        2,
+                        w["wkv"].at[l_i],
+                        w["s_wkv"].at[l_i] if use_fp4 else None,
                     )
                     h_wo0 = _start_draft_w(
                         3,
@@ -4262,12 +4691,43 @@ def build_dflash2_kernel(
                         w["wo"].at[l_i, 1],
                         w["s_wo"].at[l_i, 1] if use_fp4 else None,
                     )
-                    _drain_d0(d0_slot)
-                    cps_d0_a = _ag_d0_and_conv(d0_slot, d0_a, b0_row)
-                    pending_d0_sends[d0_slot] = cps_d0_a
-                    d0_slot ^= 1
 
-                    _wait_w(h_wq)
+                    # When split_wo is active, overlap e1_a = d1_a @ expand_f8
+                    # (4x512 MXU dots into idle send_hid[cur_hid_slot^1, 0..3])
+                    # with d0_a cross-chip ICI flight and free d1_a VREGs before
+                    # Q/KV projections and FlashAttention.
+                    def _hoist_e1_a_overlap():
+                        ag_sl_a = cur_hid_slot ^ 1
+                        if rolled:
+                            if split_wd_ag:
+                                _wait_send_ag_hid(ag_sl_a, 0, 0, wd_r0)
+                                _wait_send_ag_hid(ag_sl_a, 1, wd_r0, wd_r1)
+                            else:
+                                _wait_send_ag_hid(ag_sl_a, 0, 0, R_CHUNK)
+                        else:
+                            _drain_hid(ag_sl_a)
+                        _hoist_e1_to_send_hid(ag_sl_a, d1_a)
+
+                    e1_overlap = _hoist_e1_a_overlap if split_wo else None
+                    if rolled:
+                        _wait_send_d0_pair_route(0)
+                        _ag_d0_and_conv(0, d0_a, b0_row, overlap_fn=e1_overlap)
+                    else:
+                        _drain_d0(d0_slot)
+                        cps_d0_a = _ag_d0_and_conv(
+                            d0_slot, d0_a, b0_row, overlap_fn=e1_overlap
+                        )
+                        pending_d0_sends[d0_slot] = cps_d0_a
+                        d0_slot ^= 1
+
+                    if roll_wgu:
+                        _wait_draft_w(
+                            1,
+                            w["wq"].at[l_i],
+                            w["s_wq"].at[l_i] if use_fp4 else None,
+                        )
+                    else:
+                        _wait_w(h_wq)
                     q_raw = _dot_draft_ref(
                         S["aux_v"].at[1],
                         1,
@@ -4352,10 +4812,10 @@ def build_dflash2_kernel(
                         )
 
                 k_blk = _apply_rope_1h(
-                    _rms(kv_raw[:, :HEAD_DIM], qkn_all[5 + l_i : 6 + l_i, :]), cs_b
+                    _rms(kv_raw[:, :HEAD_DIM], _select_row_16(qkn_all, 5 + l_i)), cs_b
                 )
                 v_blk = kv_raw[:, HEAD_DIM:]
-                qn_l = qkn_all[l_i : l_i + 1, :]
+                qn_l = _select_row_16(qkn_all, l_i)
 
                 if BS == 1:
                     ql_attn = jnp.concatenate(
@@ -4471,6 +4931,21 @@ def build_dflash2_kernel(
                         )
                 else:
                     # Multi-batch SWA FlashAttention with ping-pong across requests b=0..B_TILE-1.
+                    # Stage Q and K/V into 16-row-aligned VMEM windows so each request
+                    # extracts a 16-row (or 32-row) tile instead of reducing all R_CHUNK rows.
+                    def _pad16(arr: jax.Array) -> jax.Array:
+                        if R_CHUNK_PAD16 == R_CHUNK:
+                            return arr
+                        return jnp.concatenate(
+                            [
+                                arr,
+                                jnp.zeros(
+                                    (R_CHUNK_PAD16 - R_CHUNK, arr.shape[1]), arr.dtype
+                                ),
+                            ],
+                            axis=0,
+                        )
+
                     q_rope_all = jnp.concatenate(
                         [
                             _apply_rope_1h(
@@ -4484,47 +4959,23 @@ def build_dflash2_kernel(
                         ],
                         axis=1,
                     )
-                    kn_all = (
-                        None
-                        if seed_only
-                        else _clamp_fp8(new_k_list[l_i]).astype(jnp.bfloat16)
-                    )
-                    vn_all = (
-                        None
-                        if seed_only
-                        else _clamp_fp8(new_v_list[l_i]).astype(jnp.bfloat16)
-                    )
-
-                    # Stage Q and K/V into 16-row-aligned VMEM windows so each request
-                    # extracts a 16-row (or 32-row) tile instead of reducing all R_CHUNK rows.
-                    r_chunk_pad16 = ((R_CHUNK + 15) // 16) * 16
-
-                    def _pad16(arr: jax.Array) -> jax.Array:
-                        if r_chunk_pad16 == R_CHUNK:
-                            return arr
-                        return jnp.concatenate(
-                            [
-                                arr,
-                                jnp.zeros(
-                                    (r_chunk_pad16 - R_CHUNK, arr.shape[1]), arr.dtype
-                                ),
-                            ],
-                            axis=0,
-                        )
-
-                    S["q_in_v"][pl.ds(0, r_chunk_pad16), :] = _pad16(q_rope_all)
+                    S["q_in_v"][pl.ds(0, R_CHUNK_PAD16), :] = _pad16(q_rope_all)
                     if seed_only:
-                        kv_pack = jnp.concatenate([k_blk, v_blk], axis=1)
-                    else:
-                        kv_pack = jnp.concatenate(
-                            [k_blk, v_blk, kn_all, vn_all], axis=1
+                        S["kv_in_v"][pl.ds(0, R_CHUNK_PAD16), :] = _pad16(
+                            jnp.concatenate([k_blk, v_blk], axis=1)
                         )
-                    S["kv_in_v"][pl.ds(0, r_chunk_pad16), :] = _pad16(kv_pack)
+                    else:
+                        S["kv_in_v"][
+                            pl.ds(0, R_CHUNK_PAD16), pl.ds(0, 2 * HEAD_DIM)
+                        ] = _pad16(jnp.concatenate([k_blk, v_blk], axis=1))
+                        S["kv_in_v"][
+                            pl.ds(0, R_CHUNK_PAD16), pl.ds(2 * HEAD_DIM, 2 * HEAD_DIM)
+                        ] = S["s2_kv_v"][l_i]
 
                     # Drain prior layer's last 2 async KV writebacks (already overlapped
                     # with wo + MLP + this layer's QKV) before reusing kv_wk_v/kv_wv_v.
-                    if l_i > 0 and not seed_only:
-                        _drain_wb_state(prev_wb_state, l_i - 1)
+                    if (not is_first) and (not seed_only):
+                        _drain_wb_state(wb_in, l_i - 1)
 
                     iota_ao = jax.lax.broadcasted_iota(jnp.int32, (ao_win, 1), 0)
 
@@ -4681,197 +5132,471 @@ def build_dflash2_kernel(
                             jnp.where(upd1, gb, gb1),
                         )
 
-                    with _scope("s3_attn"):
-                        if seed_only:
-                            jax.lax.fori_loop(0, B_TILE, _attn_req_b, None)
-                        else:
-                            prev_wb_state = jax.lax.fori_loop(
-                                0, B_TILE, _attn_req_b, wb_init
+                    if split_wo:
+
+                        def _make_rs_wait_cp(
+                            rs_sl: int, wave: int, r0_w: int, rn_w: int
+                        ):
+                            return pltpu.make_async_remote_copy(
+                                src_ref=S["send_hid"].at[
+                                    rs_sl, 0, pl.ds(r0_w, rn_w), :
+                                ],
+                                dst_ref=S["pad_hid"].at[
+                                    rs_sl, me, pl.ds(r0_w, rn_w), :
+                                ],
+                                send_sem=S["hid_ssems"].at[rs_sl, wave],
+                                recv_sem=S["hid_rsems"].at[rs_sl, wave],
+                                device_id=(peers_all[0],),
+                                device_id_type=_MESH,
                             )
-                    # Prefetch next layer's b_i=0 KV ring into kv_k_v[0]/kv_v_v[0]
-                    # immediately so its HBM read overlaps wo + MLP + next QKV.
-                    if l_i + 1 < N_LAYERS:
 
-                        @pl.when(live_0)
-                        def _():
-                            pltpu.make_async_copy(
-                                kv_k_hbm.at[slot_first, l_i + 1].bitcast(jnp.uint32),
-                                S["kv_k_v"].at[0],
-                                S["kv_sems"].at[0],
-                            ).start()
-                            pltpu.make_async_copy(
-                                kv_v_hbm.at[slot_first, l_i + 1].bitcast(jnp.uint32),
-                                S["kv_v_v"].at[0],
-                                S["kv_sems"].at[1],
-                            ).start()
+                        def _launch_wo_wave(
+                            rs_sl: int,
+                            wave: int,
+                            r0_w: int,
+                            rn_w: int,
+                            ao_pad_rn: int,
+                            wait_wo: bool,
+                            release_wgu: bool,
+                        ):
+                            ao_ref = S["ao_v"].at[pl.ds(r0_w, ao_pad_rn)]
+                            sc_wo_base = sc_layer_row(l_i, 4, N_WGU, TP)
+                            if wait_wo:
+                                _wait_draft_w(
+                                    3,
+                                    w["wo"].at[l_i, 0],
+                                    w["s_wo"].at[l_i, 0] if use_fp4 else None,
+                                )
+                            # Unroll 4 peers/half inside the 3 compiled layer
+                            # instances (l_i=0, rolled 1..3, l_i=4): static
+                            # k_off/peer avoids dynamic SMEM lookup and lets
+                            # LLO overlap peer j remote RS start with peer j+1
+                            # MXU dot.
+                            for j in range(4):
+                                o_p = _dot_draft_ref(
+                                    ao_ref,
+                                    3,
+                                    Q_DIM,
+                                    HL,
+                                    sc_wo_base + j,
+                                    k_off=j * Q_DIM,
+                                    s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
+                                    n_rows=rn_w,
+                                )
+                                S["send_hid"][rs_sl, j, pl.ds(r0_w, rn_w), :] = (
+                                    _pack_bf16x2(o_p)
+                                )
+                                pltpu.make_async_remote_copy(
+                                    src_ref=S["send_hid"].at[
+                                        rs_sl, j, pl.ds(r0_w, rn_w), :
+                                    ],
+                                    dst_ref=S["pad_hid"].at[
+                                        rs_sl, me, pl.ds(r0_w, rn_w), :
+                                    ],
+                                    send_sem=S["hid_ssems"].at[rs_sl, wave],
+                                    recv_sem=S["hid_rsems"].at[rs_sl, wave],
+                                    device_id=(peers_all[j],),
+                                    device_id_type=_MESH,
+                                ).start()
+                            h1 = (
+                                _start_draft_w(
+                                    3,
+                                    w["wgu"].at[l_i, 1],
+                                    w["s_wgu"].at[l_i, 1] if use_fp4 else None,
+                                )
+                                if release_wgu
+                                else None
+                            )
+                            if wait_wo:
+                                _wait_draft_w(
+                                    0,
+                                    w["wo"].at[l_i, 1],
+                                    w["s_wo"].at[l_i, 1] if use_fp4 else None,
+                                )
+                            for j in range(4):
+                                p_i = 4 + j
+                                o_p = _dot_draft_ref(
+                                    ao_ref,
+                                    0,
+                                    Q_DIM,
+                                    HL,
+                                    sc_wo_base + p_i,
+                                    k_off=j * Q_DIM,
+                                    s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
+                                    n_rows=rn_w,
+                                )
+                                packed = _pack_bf16x2(o_p)
+                                if p_i < TP - 1:
+                                    S["send_hid"][rs_sl, p_i, pl.ds(r0_w, rn_w), :] = (
+                                        packed
+                                    )
+                                    pltpu.make_async_remote_copy(
+                                        src_ref=S["send_hid"].at[
+                                            rs_sl, p_i, pl.ds(r0_w, rn_w), :
+                                        ],
+                                        dst_ref=S["pad_hid"].at[
+                                            rs_sl, me, pl.ds(r0_w, rn_w), :
+                                        ],
+                                        send_sem=S["hid_ssems"].at[rs_sl, wave],
+                                        recv_sem=S["hid_rsems"].at[rs_sl, wave],
+                                        device_id=(peers_all[p_i],),
+                                        device_id_type=_MESH,
+                                    ).start()
+                                else:
+                                    S["pad_hid"][rs_sl, me, pl.ds(r0_w, rn_w), :] = (
+                                        packed
+                                    )
+                            h2 = (
+                                _start_draft_w(
+                                    0,
+                                    w["wgu"].at[l_i, 2],
+                                    w["s_wgu"].at[l_i, 2] if use_fp4 else None,
+                                )
+                                if release_wgu
+                                else None
+                            )
+                            return h1, h2
 
-                    if not use_aux_vmem:
-                        ao = S["ao_v"][pl.ds(0, R_CHUNK_PAD16), :][:R_CHUNK, :]
+                        rs_slot = cur_hid_slot
+                        ag_slot = cur_hid_slot ^ 1
+                        if rolled:
+                            _wait_send_rs_hid(rs_slot, 0, 0, R_CHUNK)
+                        else:
+                            _drain_hid(rs_slot)
+
+                        def _attn_and_wo_b(b_i, wb_state):
+                            wb_next = _attn_req_b(b_i, wb_state)
+
+                            @pl.when(b_i == jnp.int32(wo_b0 - 1))
+                            def _():
+                                _launch_wo_wave(
+                                    rs_slot,
+                                    0,
+                                    0,
+                                    wo_r0,
+                                    wo_r0,
+                                    wait_wo=True,
+                                    release_wgu=False,
+                                )
+
+                            if wo_b_mid < B_TILE:
+
+                                @pl.when(b_i == jnp.int32(wo_b_mid - 1))
+                                def _():
+                                    rs0_wcp = _make_rs_wait_cp(rs_slot, 0, 0, wo_r0)
+                                    for _ in range(TP - 1):
+                                        rs0_wcp.wait_recv()
+                                    _rs_reduce_conv_resid(
+                                        rs_slot, ag_slot, b0_blk, b0_off, 0, wo_r0
+                                    )
+                                    _ag_hid_start_cc(ag_slot, wave=0, r0=0, rn=wo_r0)
+
+                            return wb_next
+
+                        # Single unified s3_attn loop avoids 3x static IMEM
+                        # duplication of _attn_req_b across Wave 0 / 1a / 1b.
+                        with _scope("s3_attn_wo0"):
+                            wb_out = jax.lax.fori_loop(
+                                0, B_TILE, _attn_and_wo_b, wb_init
+                            )
+
+                        # Prefetch next layer's b_i=0 KV ring into kv_k_v[0]/kv_v_v[0]
+                        # immediately so its HBM read overlaps wo1 + MLP + next QKV.
+                        if not is_last:
+
+                            @pl.when(live_0)
+                            def _():
+                                pltpu.make_async_copy(
+                                    kv_k_hbm.at[slot_first, l_i + 1].bitcast(
+                                        jnp.uint32
+                                    ),
+                                    S["kv_k_v"].at[0],
+                                    S["kv_sems"].at[0],
+                                ).start()
+                                pltpu.make_async_copy(
+                                    kv_v_hbm.at[slot_first, l_i + 1].bitcast(
+                                        jnp.uint32
+                                    ),
+                                    S["kv_v_v"].at[0],
+                                    S["kv_sems"].at[1],
+                                ).start()
+
+                        with _scope("s3_wo_w1"):
+                            h_wkp1 = _start_draft_w(
+                                wkp1_slot,
+                                w["wkp"].at[l_i, 1],
+                                w["s_wkp"].at[l_i, 1] if use_fp4 else None,
+                            )
+                            h_wgu0 = _start_draft_w(
+                                wgu0_slot,
+                                w["wgu"].at[l_i, 0],
+                                w["s_wgu"].at[l_i, 0] if use_fp4 else None,
+                            )
+                            rs0_wait_cp = _make_rs_wait_cp(rs_slot, 0, 0, wo_r0)
+                            rs1_wait_cp = _make_rs_wait_cp(rs_slot, 1, wo_r0, wo_r1)
+                            if wo_b_mid == B_TILE:
+                                # Zero-a1b boundary case (bs=12, 13: Wave-1a
+                                # reaches B_TILE): finish Wave-0 reduce + start
+                                # AG0 cross-chip before wo1 streams RS1.
+                                for _ in range(TP - 1):
+                                    rs0_wait_cp.wait_recv()
+                                _rs_reduce_conv_resid(
+                                    rs_slot, ag_slot, b0_blk, b0_off, 0, wo_r0
+                                )
+                                ag0_own_cp, ag0_cross_cps = _ag_hid_start_cc(
+                                    ag_slot, wave=0, r0=0, rn=wo_r0
+                                )
+                            else:
+                                ag0_own_cp, ag0_cross_cps = _make_ag_cc_cps(
+                                    ag_slot, wave=0, r0=0, rn=wo_r0
+                                )
+                            h_wgu1, h_wgu2 = _launch_wo_wave(
+                                rs_slot,
+                                1,
+                                wo_r0,
+                                wo_r1,
+                                R_CHUNK_PAD16 - wo_r0,
+                                wait_wo=False,
+                                release_wgu=True,
+                            )
+                            # Overlap AG0 intra-chip D2D relays + Wave-0 MLP
+                            # RMSNorm completely inside RS1 remote ICI flight.
+                            ag0_cps = _ag_hid_finish_d2d(
+                                ag_slot,
+                                ag0_own_cp,
+                                ag0_cross_cps,
+                                wave=0,
+                                r0=0,
+                                rn=wo_r0,
+                            )
+                            _rms_from_pad_hid(ag_slot, 0, 5 + l_i, 0, wo_r0)
+                            for _ in range(TP - 1):
+                                rs1_wait_cp.wait_recv()
+                            _rs_reduce_conv_resid(
+                                rs_slot, ag_slot, b0_blk, b0_off, wo_r0, wo_r1
+                            )
+                            ag1_cps = _ag_hid_no_unpack(
+                                ag_slot, wave=1, r0=wo_r0, rn=wo_r1
+                            )
+                            if not rolled:
+                                pending_hid_sends[rs_slot] = [
+                                    *([rs0_wait_cp] * (TP - 1)),
+                                    *([rs1_wait_cp] * (TP - 1)),
+                                ]
+                                pending_hid_sends[ag_slot] = [*ag0_cps, *ag1_cps]
+                                last_ag_slot = ag_slot
+                            cur_ag_slot = ag_slot
+                    else:
+                        with _scope("s3_attn"):
+                            if seed_only:
+                                jax.lax.fori_loop(0, B_TILE, _attn_req_b, None)
+                            else:
+                                wb_out = jax.lax.fori_loop(
+                                    0, B_TILE, _attn_req_b, wb_init
+                                )
+                        # Prefetch next layer's b_i=0 KV ring into kv_k_v[0]/kv_v_v[0]
+                        # immediately so its HBM read overlaps wo + MLP + next QKV.
+                        if not is_last:
+
+                            @pl.when(live_0)
+                            def _():
+                                pltpu.make_async_copy(
+                                    kv_k_hbm.at[slot_first, l_i + 1].bitcast(
+                                        jnp.uint32
+                                    ),
+                                    S["kv_k_v"].at[0],
+                                    S["kv_sems"].at[0],
+                                ).start()
+                                pltpu.make_async_copy(
+                                    kv_v_hbm.at[slot_first, l_i + 1].bitcast(
+                                        jnp.uint32
+                                    ),
+                                    S["kv_v_v"].at[0],
+                                    S["kv_sems"].at[1],
+                                ).start()
+
+                        if not use_aux_vmem:
+                            ao = S["ao_v"][pl.ds(0, R_CHUNK_PAD16), :][:R_CHUNK, :]
 
                 # Coalesced wo (2 halves x 4 peers in pre-permuted diagonal-first order) + overlapped RS.
-                with _scope("s3_wo_rs"):
-                    if BS > 1:
-                        # Deferred past s3_attn so 10 MiB of wgu0+wkp1 never HoL-block
-                        # per-request KV ring reads; launch compact wkp1 (2 MiB) first.
-                        h_wkp1 = _start_draft_w(
-                            2,
-                            w["wkp"].at[l_i, 1],
-                            w["s_wkp"].at[l_i, 1] if use_fp4 else None,
-                        )
-                        h_wgu0 = _start_draft_w(
-                            1,
-                            w["wgu"].at[l_i, 0],
-                            w["s_wgu"].at[l_i, 0] if use_fp4 else None,
-                        )
-                    rs_slot = hid_slot
-                    hid_slot ^= 1
-                    _drain_hid(rs_slot)
-                    rs_cps = []
-                    _wait_w(h_wo0)
-                    for j in range(4):
-                        if use_aux_vmem:
-                            o_p = _dot_draft_ref(
-                                S["ao_v"].at[pl.ds(0, R_CHUNK_PAD16)],
-                                3,
-                                Q_DIM,
-                                HL,
-                                sc_layer_row(l_i, 4 + j, N_WGU, TP),
-                                k_off=j * Q_DIM,
-                                s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
-                                n_rows=R_CHUNK,
+                if not split_wo:
+                    with _scope("s3_wo_rs"):
+                        if BS > 1:
+                            # Deferred past s3_attn so 10 MiB of wgu0+wkp1 never HoL-block
+                            # per-request KV ring reads; launch compact wkp1 (2 MiB) first.
+                            h_wkp1 = _start_draft_w(
+                                wkp1_slot,
+                                w["wkp"].at[l_i, 1],
+                                w["s_wkp"].at[l_i, 1] if use_fp4 else None,
                             )
-                        else:
-                            o_p = _dot_draft(
-                                ao,
-                                3,
-                                Q_DIM,
-                                HL,
-                                sc_layer_row(l_i, 4 + j, N_WGU, TP),
-                                k_off=j * Q_DIM,
-                                s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
+                            h_wgu0 = _start_draft_w(
+                                wgu0_slot,
+                                w["wgu"].at[l_i, 0],
+                                w["s_wgu"].at[l_i, 0] if use_fp4 else None,
                             )
-                        S["send_hid"][rs_slot, j] = _pack_bf16x2(o_p)
-                        cp = pltpu.make_async_remote_copy(
-                            src_ref=S["send_hid"].at[rs_slot, j],
-                            dst_ref=S["pad_hid"].at[rs_slot, me],
-                            send_sem=S["hid_ssems"].at[rs_slot],
-                            recv_sem=S["hid_rsems"].at[rs_slot],
-                            device_id=(peers_all[j],),
-                            device_id_type=_MESH,
-                        )
-                        cp.start()
-                        rs_cps.append(cp)
-                    h_wgu1 = _start_draft_w(
-                        3,
-                        w["wgu"].at[l_i, 1],
-                        w["s_wgu"].at[l_i, 1] if use_fp4 else None,
-                    )
-
-                    _wait_w(h_wo1)
-                    o_local_f32 = None
-                    for j in range(4):
-                        p_i = 4 + j
-                        if use_aux_vmem:
-                            o_p = _dot_draft_ref(
-                                S["ao_v"].at[pl.ds(0, R_CHUNK_PAD16)],
-                                0,
-                                Q_DIM,
-                                HL,
-                                sc_layer_row(l_i, 4 + p_i, N_WGU, TP),
-                                k_off=j * Q_DIM,
-                                s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
-                                n_rows=R_CHUNK,
-                            )
-                        else:
-                            o_p = _dot_draft(
-                                ao,
-                                0,
-                                Q_DIM,
-                                HL,
-                                sc_layer_row(l_i, 4 + p_i, N_WGU, TP),
-                                k_off=j * Q_DIM,
-                                s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
-                            )
-                        if p_i < TP - 1:
-                            S["send_hid"][rs_slot, p_i] = _pack_bf16x2(o_p)
+                        rs_slot = hid_slot
+                        hid_slot ^= 1
+                        _drain_hid(rs_slot)
+                        rs_cps = []
+                        _wait_w(h_wo0)
+                        for j in range(4):
+                            if use_aux_vmem:
+                                o_p = _dot_draft_ref(
+                                    S["ao_v"].at[pl.ds(0, R_CHUNK_PAD16)],
+                                    3,
+                                    Q_DIM,
+                                    HL,
+                                    sc_layer_row(l_i, 4 + j, N_WGU, TP),
+                                    k_off=j * Q_DIM,
+                                    s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
+                                    n_rows=R_CHUNK,
+                                )
+                            else:
+                                o_p = _dot_draft(
+                                    ao,
+                                    3,
+                                    Q_DIM,
+                                    HL,
+                                    sc_layer_row(l_i, 4 + j, N_WGU, TP),
+                                    k_off=j * Q_DIM,
+                                    s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
+                                )
+                            S["send_hid"][rs_slot, j] = _pack_bf16x2(o_p)
                             cp = pltpu.make_async_remote_copy(
-                                src_ref=S["send_hid"].at[rs_slot, p_i],
+                                src_ref=S["send_hid"].at[rs_slot, j],
                                 dst_ref=S["pad_hid"].at[rs_slot, me],
-                                send_sem=S["hid_ssems"].at[rs_slot],
-                                recv_sem=S["hid_rsems"].at[rs_slot],
-                                device_id=(peers_all[p_i],),
+                                send_sem=S["hid_ssems"].at[rs_slot, 0],
+                                recv_sem=S["hid_rsems"].at[rs_slot, 0],
+                                device_id=(peers_all[j],),
                                 device_id_type=_MESH,
                             )
                             cp.start()
                             rs_cps.append(cp)
-                        elif use_aux_vmem:
-                            S["pad_hid"][rs_slot, me] = _pack_bf16x2(o_p)
-                        else:
-                            o_local_f32 = o_p.astype(jnp.bfloat16).astype(jnp.float32)
-                    h_wgu2 = _start_draft_w(
-                        0,
-                        w["wgu"].at[l_i, 2],
-                        w["s_wgu"].at[l_i, 2] if use_fp4 else None,
-                    )
-
-                    if use_aux_vmem:
-                        ag_slot = hid_slot
-                        _drain_hid(ag_slot)
-                        # Overlap e1_a = d1_a @ expand_f8 (4x512 cols -> idle
-                        # send_hid[ag_slot, 0..3]) with RS remote ICI flight.
-                        _hoist_e1_to_send_hid(ag_slot, d1_a)
-                        for cp in rs_cps:
-                            cp.wait_recv()
-                        pending_hid_sends[rs_slot] = rs_cps
-                        pending_hid_sends[ag_slot] = _finish_rs_conv_resid_and_ag(
-                            rs_slot, ag_slot, b0_blk, b0_off
+                        h_wgu1 = _start_draft_w(
+                            3,
+                            w["wgu"].at[l_i, 1],
+                            w["s_wgu"].at[l_i, 1] if use_fp4 else None,
                         )
-                        last_ag_slot = ag_slot
-                        hid_slot ^= 1
-                    else:
-                        for cp in rs_cps:
-                            cp.wait_recv()
-                        o_sum = o_local_f32
-                        for r in range(TP):
-                            o_sum = jnp.where(
-                                me == r,
-                                o_sum,
-                                o_sum + _unpack_bf16x2(S["pad_hid"][rs_slot, r]),
+
+                        _wait_w(h_wo1)
+                        o_local_f32 = None
+                        for j in range(4):
+                            p_i = 4 + j
+                            if use_aux_vmem:
+                                o_p = _dot_draft_ref(
+                                    S["ao_v"].at[pl.ds(0, R_CHUNK_PAD16)],
+                                    0,
+                                    Q_DIM,
+                                    HL,
+                                    sc_layer_row(l_i, 4 + p_i, N_WGU, TP),
+                                    k_off=j * Q_DIM,
+                                    s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
+                                    n_rows=R_CHUNK,
+                                )
+                            else:
+                                o_p = _dot_draft(
+                                    ao,
+                                    0,
+                                    Q_DIM,
+                                    HL,
+                                    sc_layer_row(l_i, 4 + p_i, N_WGU, TP),
+                                    k_off=j * Q_DIM,
+                                    s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
+                                )
+                            if p_i < TP - 1:
+                                S["send_hid"][rs_slot, p_i] = _pack_bf16x2(o_p)
+                                cp = pltpu.make_async_remote_copy(
+                                    src_ref=S["send_hid"].at[rs_slot, p_i],
+                                    dst_ref=S["pad_hid"].at[rs_slot, me],
+                                    send_sem=S["hid_ssems"].at[rs_slot, 0],
+                                    recv_sem=S["hid_rsems"].at[rs_slot, 0],
+                                    device_id=(peers_all[p_i],),
+                                    device_id_type=_MESH,
+                                )
+                                cp.start()
+                                rs_cps.append(cp)
+                            elif use_aux_vmem:
+                                S["pad_hid"][rs_slot, me] = _pack_bf16x2(o_p)
+                            else:
+                                o_local_f32 = o_p.astype(jnp.bfloat16).astype(
+                                    jnp.float32
+                                )
+                        h_wgu2 = _start_draft_w(
+                            0,
+                            w["wgu"].at[l_i, 2],
+                            w["s_wgu"].at[l_i, 2] if use_fp4 else None,
+                        )
+
+                        if use_aux_vmem:
+                            ag_slot = hid_slot
+                            _drain_hid(ag_slot)
+                            # Overlap e1_a = d1_a @ expand_f8 (4x512 cols -> idle
+                            # send_hid[ag_slot, 0..3]) with RS remote ICI flight.
+                            _hoist_e1_to_send_hid(ag_slot, d1_a)
+                            for cp in rs_cps:
+                                cp.wait_recv()
+                            pending_hid_sends[rs_slot] = rs_cps
+                            pending_hid_sends[ag_slot] = _finish_rs_conv_resid_and_ag(
+                                rs_slot, ag_slot, b0_blk, b0_off
                             )
-                        pending_hid_sends[rs_slot] = rs_cps
-                        o_l = o_sum.astype(jnp.bfloat16)
+                            last_ag_slot = ag_slot
+                            cur_ag_slot = ag_slot
+                            hid_slot ^= 1
+                        else:
+                            for cp in rs_cps:
+                                cp.wait_recv()
+                            o_sum = o_local_f32
+                            for r in range(TP):
+                                o_sum = jnp.where(
+                                    me == r,
+                                    o_sum,
+                                    o_sum + _unpack_bf16x2(S["pad_hid"][rs_slot, r]),
+                                )
+                            pending_hid_sends[rs_slot] = rs_cps
+                            o_l = o_sum.astype(jnp.bfloat16)
 
-                        e1_a = jnp.dot(
-                            d1_a.astype(jnp.bfloat16),
-                            expand_f8,
-                            preferred_element_type=jnp.float32,
-                        )
-                        b1_a = S["base1_v"][pl.ds(b0_blk, 16), :]
-                        o_fin_l = _grouped_conv_2tap(
-                            o_l,
-                            e1_a[:, :HL],
-                            e1_a[:, HL:],
-                            b1_a[b0_off : b0_off + 1],
-                            b1_a[b0_off + 1 : b0_off + 2],
-                        )
-                        resid_l = (
-                            resid_l.astype(jnp.float32) + o_fin_l.astype(jnp.float32)
-                        ).astype(jnp.bfloat16)
-                        _drain_hid(hid_slot)
-                        resid, pending_hid_sends[hid_slot] = _ag_hid(hid_slot, resid_l)
-                        hid_slot ^= 1
+                            e1_a = jnp.dot(
+                                d1_a.astype(jnp.bfloat16),
+                                expand_f8,
+                                preferred_element_type=jnp.float32,
+                            )
+                            b1_a = S["base1_v"][pl.ds(b0_blk, 16), :]
+                            o_fin_l = _grouped_conv_2tap(
+                                o_l,
+                                e1_a[:, :HL],
+                                e1_a[:, HL:],
+                                b1_a[b0_off : b0_off + 1],
+                                b1_a[b0_off + 1 : b0_off + 2],
+                            )
+                            resid_l = (
+                                resid_l.astype(jnp.float32)
+                                + o_fin_l.astype(jnp.float32)
+                            ).astype(jnp.bfloat16)
+                            _drain_hid(hid_slot)
+                            resid, pending_hid_sends[hid_slot] = _ag_hid(
+                                hid_slot, resid_l
+                            )
+                            hid_slot ^= 1
 
                 # ---------------- MLP sublayer ----------------
                 with _scope("s3_mlp_gu"):
-                    b0_rm = (l_i * 2 + 1) * 2
-                    b0_blkm = (b0_rm // 16) * 16
-                    b0_offm = b0_rm - b0_blkm
+                    if rolled:
+                        b0_rm = l_i * jnp.int32(4) + jnp.int32(2)
+                        b0_blkm = 0
+                        b0_offm = b0_rm
+                    else:
+                        b0_rm = (l_i * 2 + 1) * 2
+                        b0_blkm = (b0_rm // 16) * 16
+                        b0_offm = b0_rm - b0_blkm
                     if use_aux_vmem:
-                        _rms_from_pad_hid(last_ag_slot, 0, 5 + l_i)
+                        if split_wo:
+                            _rms_from_pad_hid(cur_ag_slot, 0, 5 + l_i, wo_r0, R_CHUNK)
+                        else:
+                            _rms_from_pad_hid(cur_ag_slot, 0, 5 + l_i)
                         _wait_w(h_wkp1)
                         kp_m = _dot_draft_ref(
                             S["aux_v"].at[0],
-                            2,
+                            wkp1_slot,
                             HIDDEN,
                             256,
                             sc_layer_row(l_i, 1, N_WGU, TP),
@@ -4879,14 +5604,18 @@ def build_dflash2_kernel(
                         d0_m, d1_m = kp_m[:, :128], kp_m[:, 128:]
 
                         h_wgu3 = _start_draft_w(
-                            2,
+                            wkp1_slot,
                             w["wgu"].at[l_i, 3],
                             w["s_wgu"].at[l_i, 3] if use_fp4 else None,
                         )
-                        _drain_d0(d0_slot)
-                        cps_d0_m = _ag_d0_and_conv(d0_slot, d0_m, b0_rm)
-                        pending_d0_sends[d0_slot] = cps_d0_m
-                        d0_slot ^= 1
+                        if rolled:
+                            _wait_send_d0_pair_route(1)
+                            _ag_d0_and_conv(1, d0_m, b0_rm)
+                        else:
+                            _drain_d0(d0_slot)
+                            cps_d0_m = _ag_d0_and_conv(d0_slot, d0_m, b0_rm)
+                            pending_d0_sends[d0_slot] = cps_d0_m
+                            d0_slot ^= 1
                     else:
                         xn2 = _rms(resid, norms_all[5 + l_i : 6 + l_i, :])
                         _wait_w(h_wkp1)
@@ -4924,149 +5653,383 @@ def build_dflash2_kernel(
                         d0_slot ^= 1
                         xm = jnp.concatenate(xm_parts, axis=1)
 
-                    gu_slots = (1, 3, 0, 2)
-                    gu_handles = [h_wgu0, h_wgu1, h_wgu2, h_wgu3] + [None] * (N_WGU - 4)
-                    wd_handles = [None, None, None, None]
-                    act_parts = []
-                    for c in range(N_WGU):
-                        s = gu_slots[c & 3]
-                        _wait_w(gu_handles[c])
-                        if use_aux_vmem:
+                    if roll_wgu:
+                        # Single rolled fori_loop(0, N_WGU) with cyclic slot map
+                        # s(c) = (c + 2) & 3 -> (2, 3, 0, 1) eliminates duplicate
+                        # K=8192 matmul codegen across wgu/wd prefetch regimes.
+                        gu_slots = (2, 3, 0, 1)
+                        sc_gu_base = jnp.int32(sc_layer_row(l_i, 4 + TP, N_WGU, TP))
+
+                        def _gu_body(c, _):
+                            s = (c + jnp.int32(2)) & jnp.int32(3)
+                            _wait_draft_w(
+                                s,
+                                w["wgu"].at[l_i, c],
+                                w["s_wgu"].at[l_i, c] if use_fp4 else None,
+                            )
                             gu_c = _dot_draft_ref(
                                 S["aux_v"].at[1],
                                 s,
                                 HIDDEN,
                                 1024,
-                                sc_layer_row(l_i, 4 + TP + c, N_WGU, TP),
+                                sc_gu_base + c,
                             )
-                        else:
-                            gu_c = _dot_draft(
-                                xm,
-                                s,
-                                HIDDEN,
-                                1024,
-                                sc_layer_row(l_i, 4 + TP + c, N_WGU, TP),
-                            )
-                        if c + 4 < N_WGU:
-                            gu_handles[c + 4] = _start_draft_w(
-                                s,
-                                w["wgu"].at[l_i, c + 4],
-                                w["s_wgu"].at[l_i, c + 4] if use_fp4 else None,
-                            )
-                        else:
-                            wi = c - (N_WGU - 4)
-                            if wi < 4:
-                                wd_handles[wi] = _start_draft_w(
+                            if N_WGU > 4:
+
+                                @pl.when(c < jnp.int32(N_WGU - 4))
+                                def _():
+                                    _start_draft_w(
+                                        s,
+                                        w["wgu"].at[l_i, c + jnp.int32(4)],
+                                        w["s_wgu"].at[l_i, c + jnp.int32(4)]
+                                        if use_fp4
+                                        else None,
+                                    )
+
+                            @pl.when(c >= jnp.int32(N_WGU - 4))
+                            def _():
+                                wi = c - jnp.int32(N_WGU - 4)
+                                _start_draft_w(
                                     s,
                                     w["wd"].at[l_i, wi],
                                     w["s_wd"].at[l_i, wi] if use_fp4 else None,
                                 )
-                        g_c, u_c = (
-                            gu_c[:, :WGU_HALF_COLS],
-                            gu_c[:, WGU_HALF_COLS:],
+
+                            g_c, u_c = (
+                                gu_c[:, :WGU_HALF_COLS],
+                                gu_c[:, WGU_HALF_COLS:],
+                            )
+                            act_c = (g_c * jax.nn.sigmoid(g_c) * u_c).astype(
+                                jnp.bfloat16
+                            )
+                            col_c = pl.multiple_of(c * jnp.int32(WGU_HALF_COLS), 128)
+                            S["aux_v"][0, :, pl.ds(col_c, WGU_HALF_COLS)] = act_c
+                            return None
+
+                        jax.lax.fori_loop(0, N_WGU, _gu_body, None)
+                        wd_handles = None
+                        act = None
+                    else:
+                        gu_slots = (1, 3, 0, 2)
+                        gu_handles = [h_wgu0, h_wgu1, h_wgu2, h_wgu3] + [None] * (
+                            N_WGU - 4
                         )
-                        act_c = (g_c * jax.nn.sigmoid(g_c) * u_c).astype(jnp.bfloat16)
-                        if use_aux_vmem:
-                            S["aux_v"][
-                                0, :, pl.ds(c * WGU_HALF_COLS, WGU_HALF_COLS)
-                            ] = act_c
-                        else:
-                            act_parts.append(act_c)
-                    act = None if use_aux_vmem else jnp.concatenate(act_parts, axis=1)
+                        wd_handles = [None, None, None, None]
+                        act_parts = []
+                        for c in range(N_WGU):
+                            s = gu_slots[c & 3]
+                            _wait_w(gu_handles[c])
+                            if use_aux_vmem:
+                                gu_c = _dot_draft_ref(
+                                    S["aux_v"].at[1],
+                                    s,
+                                    HIDDEN,
+                                    1024,
+                                    sc_layer_row(l_i, 4 + TP + c, N_WGU, TP),
+                                )
+                            else:
+                                gu_c = _dot_draft(
+                                    xm,
+                                    s,
+                                    HIDDEN,
+                                    1024,
+                                    sc_layer_row(l_i, 4 + TP + c, N_WGU, TP),
+                                )
+                            if c + 4 < N_WGU:
+                                gu_handles[c + 4] = _start_draft_w(
+                                    s,
+                                    w["wgu"].at[l_i, c + 4],
+                                    w["s_wgu"].at[l_i, c + 4] if use_fp4 else None,
+                                )
+                            else:
+                                wi = c - (N_WGU - 4)
+                                if wi < 4:
+                                    wd_handles[wi] = _start_draft_w(
+                                        s,
+                                        w["wd"].at[l_i, wi],
+                                        w["s_wd"].at[l_i, wi] if use_fp4 else None,
+                                    )
+                            g_c, u_c = (
+                                gu_c[:, :WGU_HALF_COLS],
+                                gu_c[:, WGU_HALF_COLS:],
+                            )
+                            act_c = (g_c * jax.nn.sigmoid(g_c) * u_c).astype(
+                                jnp.bfloat16
+                            )
+                            if use_aux_vmem:
+                                S["aux_v"][
+                                    0, :, pl.ds(c * WGU_HALF_COLS, WGU_HALF_COLS)
+                                ] = act_c
+                            else:
+                                act_parts.append(act_c)
+                        act = (
+                            None if use_aux_vmem else jnp.concatenate(act_parts, axis=1)
+                        )
 
                 with _scope("s3_mlp_wd_rs"):
                     wd_slots = tuple(gu_slots[(N_WGU - 4 + wi) & 3] for wi in range(4))
-                    rs_slot = hid_slot
-                    hid_slot ^= 1
-                    _drain_hid(rs_slot)
+                    if rolled:
+                        rs_slot = cur_hid_slot
+                        _wait_send_rs_hid(rs_slot, 0, 0, wo_r0)
+                        _wait_send_rs_hid(rs_slot, 1, wo_r0, wo_r1)
+                    else:
+                        rs_slot = hid_slot
+                        hid_slot ^= 1
+                        _drain_hid(rs_slot)
                     rs_cps = []
                     d_local_f32 = None
-                    for pair_i in range(4):
-                        s = wd_slots[pair_i]
-                        _wait_w(wd_handles[pair_i])
-                        for j in range(2):
-                            p_i = pair_i * 2 + j
-                            if use_aux_vmem:
-                                d_p = _dot_draft_ref(
-                                    S["aux_v"].at[0],
-                                    s,
-                                    IL,
-                                    HL,
-                                    sc_layer_row(l_i, 4 + TP + N_WGU + p_i, N_WGU, TP),
-                                    k_off=j * IL,
-                                    s_row_off=j * (IL // NVFP4_QBLOCK),
-                                )
-                            else:
-                                d_p = _dot_draft(
-                                    act,
-                                    s,
-                                    IL,
-                                    HL,
-                                    sc_layer_row(l_i, 4 + TP + N_WGU + p_i, N_WGU, TP),
-                                    k_off=j * IL,
-                                    s_row_off=j * (IL // NVFP4_QBLOCK),
-                                )
-                            if p_i < TP - 1:
-                                S["send_hid"][rs_slot, p_i] = _pack_bf16x2(d_p)
-                                cp = pltpu.make_async_remote_copy(
-                                    src_ref=S["send_hid"].at[rs_slot, p_i],
+                    if roll_wgu:
+                        sc_wd_base = jnp.int32(
+                            sc_layer_row(l_i, 4 + TP + N_WGU, N_WGU, TP)
+                        )
+
+                        def _wd_pair_body(pair_i, _):
+                            s = (jnp.int32(N_WGU - 2) + pair_i) & jnp.int32(3)
+                            _wait_draft_w(
+                                s,
+                                w["wd"].at[l_i, pair_i],
+                                w["s_wd"].at[l_i, pair_i] if use_fp4 else None,
+                            )
+
+                            # Unroll the 2-iteration peer pair (j=0, 1) inside
+                            # the rolled 4-pair loop: static k_off=0 / k_off=IL,
+                            # zero pl.when on j=0 (always p_i <= 6), and full
+                            # VLIW overlap between j=0 RS send and j=1 MXU dot.
+                            p0 = pair_i * jnp.int32(2)
+                            d_p0 = _dot_draft_ref(
+                                S["aux_v"].at[0],
+                                s,
+                                IL,
+                                HL,
+                                sc_wd_base + p0,
+                                k_off=0,
+                                s_row_off=0,
+                            )
+                            S["send_hid"][rs_slot, p0] = _pack_bf16x2(d_p0)
+                            pltpu.make_async_remote_copy(
+                                src_ref=S["send_hid"].at[rs_slot, p0],
+                                dst_ref=S["pad_hid"].at[rs_slot, me],
+                                send_sem=S["hid_ssems"].at[rs_slot, 0],
+                                recv_sem=S["hid_rsems"].at[rs_slot, 0],
+                                device_id=(_peer_at(p0),),
+                                device_id_type=_MESH,
+                            ).start()
+
+                            p1 = p0 + jnp.int32(1)
+                            d_p1 = _dot_draft_ref(
+                                S["aux_v"].at[0],
+                                s,
+                                IL,
+                                HL,
+                                sc_wd_base + p1,
+                                k_off=IL,
+                                s_row_off=IL // NVFP4_QBLOCK,
+                            )
+                            packed1 = _pack_bf16x2(d_p1)
+
+                            @pl.when(p1 < jnp.int32(TP - 1))
+                            def _():
+                                S["send_hid"][rs_slot, p1] = packed1
+                                pltpu.make_async_remote_copy(
+                                    src_ref=S["send_hid"].at[rs_slot, p1],
                                     dst_ref=S["pad_hid"].at[rs_slot, me],
-                                    send_sem=S["hid_ssems"].at[rs_slot],
-                                    recv_sem=S["hid_rsems"].at[rs_slot],
-                                    device_id=(peers_all[p_i],),
+                                    send_sem=S["hid_ssems"].at[rs_slot, 0],
+                                    recv_sem=S["hid_rsems"].at[rs_slot, 0],
+                                    device_id=(_peer_at(p1),),
                                     device_id_type=_MESH,
-                                )
-                                cp.start()
-                                rs_cps.append(cp)
-                            elif use_aux_vmem:
-                                S["pad_hid"][rs_slot, me] = _pack_bf16x2(d_p)
-                            else:
-                                d_local_f32 = d_p.astype(jnp.bfloat16).astype(
-                                    jnp.float32
-                                )
-                        # Release w_ring slots 0 and 1 immediately after their 2 wd dots
-                        # so next layer's wkp0/wq (or Stage-4 lm[0..1]) overlap wd RS + AG.
-                        if s == 0:
-                            if l_i + 1 < N_LAYERS:
-                                h_wkp0 = _start_draft_w(
-                                    0,
-                                    w["wkp"].at[l_i + 1, 0],
-                                    w["s_wkp"].at[l_i + 1, 0] if use_fp4 else None,
-                                )
-                            elif fp4_dlm:
-                                lm_fp4_32 = w["lm_fp4"].bitcast(jnp.uint32)
-                                _start_fp4(0, lm_fp4_32.at[0], w["lm_fp4_s"].at[0])
-                            else:
-                                lm_f8_32 = w["lm_fp8"].bitcast(jnp.uint32)
-                                _start_w(0, lm_f8_32.at[0])
-                        elif s == 1:
-                            if l_i + 1 < N_LAYERS:
-                                h_wq = _start_draft_w(
-                                    1,
-                                    w["wq"].at[l_i + 1],
-                                    w["s_wq"].at[l_i + 1] if use_fp4 else None,
-                                )
-                            elif LM_CHUNKS > 1:
-                                if fp4_dlm:
+                                ).start()
+
+                            @pl.when(p1 == jnp.int32(TP - 1))
+                            def _():
+                                S["pad_hid"][rs_slot, me] = packed1
+
+                            @pl.when(s == jnp.int32(0))
+                            def _():
+                                if not is_last:
+                                    _start_draft_w(
+                                        0,
+                                        w["wkp"].at[l_i + 1, 0],
+                                        w["s_wkp"].at[l_i + 1, 0] if use_fp4 else None,
+                                    )
+                                elif fp4_dlm:
                                     lm_fp4_32 = w["lm_fp4"].bitcast(jnp.uint32)
-                                    _start_fp4(1, lm_fp4_32.at[1], w["lm_fp4_s"].at[1])
+                                    _start_fp4(0, lm_fp4_32.at[0], w["lm_fp4_s"].at[0])
                                 else:
                                     lm_f8_32 = w["lm_fp8"].bitcast(jnp.uint32)
-                                    _start_w(1, lm_f8_32.at[1])
+                                    _start_w(0, lm_f8_32.at[0])
+
+                            @pl.when(s == jnp.int32(1))
+                            def _():
+                                if not is_last:
+                                    _start_draft_w(
+                                        1,
+                                        w["wq"].at[l_i + 1],
+                                        w["s_wq"].at[l_i + 1] if use_fp4 else None,
+                                    )
+                                elif LM_CHUNKS > 1:
+                                    if fp4_dlm:
+                                        lm_fp4_32 = w["lm_fp4"].bitcast(jnp.uint32)
+                                        _start_fp4(
+                                            1, lm_fp4_32.at[1], w["lm_fp4_s"].at[1]
+                                        )
+                                    else:
+                                        lm_f8_32 = w["lm_fp8"].bitcast(jnp.uint32)
+                                        _start_w(1, lm_f8_32.at[1])
+
+                            return None
+
+                        jax.lax.fori_loop(0, 4, _wd_pair_body, None)
+                        wd_rs_wcp = pltpu.make_async_remote_copy(
+                            src_ref=S["send_hid"].at[rs_slot, 0],
+                            dst_ref=S["pad_hid"].at[rs_slot, me],
+                            send_sem=S["hid_ssems"].at[rs_slot, 0],
+                            recv_sem=S["hid_rsems"].at[rs_slot, 0],
+                            device_id=(peers_all[0],),
+                            device_id_type=_MESH,
+                        )
+                        rs_cps = [wd_rs_wcp] * (TP - 1)
+                    else:
+                        for pair_i in range(4):
+                            s = wd_slots[pair_i]
+                            _wait_w(wd_handles[pair_i])
+                            for j in range(2):
+                                p_i = pair_i * 2 + j
+                                if use_aux_vmem:
+                                    d_p = _dot_draft_ref(
+                                        S["aux_v"].at[0],
+                                        s,
+                                        IL,
+                                        HL,
+                                        sc_layer_row(
+                                            l_i, 4 + TP + N_WGU + p_i, N_WGU, TP
+                                        ),
+                                        k_off=j * IL,
+                                        s_row_off=j * (IL // NVFP4_QBLOCK),
+                                    )
+                                else:
+                                    d_p = _dot_draft(
+                                        act,
+                                        s,
+                                        IL,
+                                        HL,
+                                        sc_layer_row(
+                                            l_i, 4 + TP + N_WGU + p_i, N_WGU, TP
+                                        ),
+                                        k_off=j * IL,
+                                        s_row_off=j * (IL // NVFP4_QBLOCK),
+                                    )
+                                if p_i < TP - 1:
+                                    S["send_hid"][rs_slot, p_i] = _pack_bf16x2(d_p)
+                                    cp = pltpu.make_async_remote_copy(
+                                        src_ref=S["send_hid"].at[rs_slot, p_i],
+                                        dst_ref=S["pad_hid"].at[rs_slot, me],
+                                        send_sem=S["hid_ssems"].at[rs_slot, 0],
+                                        recv_sem=S["hid_rsems"].at[rs_slot, 0],
+                                        device_id=(peers_all[p_i],),
+                                        device_id_type=_MESH,
+                                    )
+                                    cp.start()
+                                    rs_cps.append(cp)
+                                elif use_aux_vmem:
+                                    S["pad_hid"][rs_slot, me] = _pack_bf16x2(d_p)
+                                else:
+                                    d_local_f32 = d_p.astype(jnp.bfloat16).astype(
+                                        jnp.float32
+                                    )
+                            # Release w_ring slots 0 and 1 immediately after their 2 wd
+                            # dots so next layer's wkp0/wq (or Stage-4 lm[0..1]) overlap
+                            # wd RS + AG.
+                            if s == 0:
+                                if l_i + 1 < N_LAYERS:
+                                    h_wkp0 = _start_draft_w(
+                                        0,
+                                        w["wkp"].at[l_i + 1, 0],
+                                        w["s_wkp"].at[l_i + 1, 0] if use_fp4 else None,
+                                    )
+                                elif fp4_dlm:
+                                    lm_fp4_32 = w["lm_fp4"].bitcast(jnp.uint32)
+                                    _start_fp4(0, lm_fp4_32.at[0], w["lm_fp4_s"].at[0])
+                                else:
+                                    lm_f8_32 = w["lm_fp8"].bitcast(jnp.uint32)
+                                    _start_w(0, lm_f8_32.at[0])
+                            elif s == 1:
+                                if l_i + 1 < N_LAYERS:
+                                    h_wq = _start_draft_w(
+                                        1,
+                                        w["wq"].at[l_i + 1],
+                                        w["s_wq"].at[l_i + 1] if use_fp4 else None,
+                                    )
+                                elif LM_CHUNKS > 1:
+                                    if fp4_dlm:
+                                        lm_fp4_32 = w["lm_fp4"].bitcast(jnp.uint32)
+                                        _start_fp4(
+                                            1, lm_fp4_32.at[1], w["lm_fp4_s"].at[1]
+                                        )
+                                    else:
+                                        lm_f8_32 = w["lm_fp8"].bitcast(jnp.uint32)
+                                        _start_w(1, lm_f8_32.at[1])
 
                     if use_aux_vmem:
-                        ag_slot = hid_slot
-                        _drain_hid(ag_slot)
+                        if rolled:
+                            ag_slot = cur_hid_slot ^ 1
+                            _wait_send_ag_hid(ag_slot, 0, 0, wo_r0)
+                            _wait_send_ag_hid(ag_slot, 1, wo_r0, wo_r1)
+                        else:
+                            ag_slot = hid_slot
+                            _drain_hid(ag_slot)
                         # Overlap e1_m = d1_m @ expand_f8 with RS remote ICI flight.
                         _hoist_e1_to_send_hid(ag_slot, d1_m)
                         for cp in rs_cps:
                             cp.wait_recv()
-                        pending_hid_sends[rs_slot] = rs_cps
-                        pending_hid_sends[ag_slot] = _finish_rs_conv_resid_and_ag(
-                            rs_slot, ag_slot, b0_blkm, b0_offm
-                        )
-                        last_ag_slot = ag_slot
-                        hid_slot ^= 1
+                        if not rolled:
+                            pending_hid_sends[rs_slot] = rs_cps
+                        if split_wd_ag:
+                            with _scope("s3_wd_ag"):
+                                # 2-wave row-split post-RS reduce + AG:
+                                # overlap Wave-1 reduce with AG0 cross-chip, and
+                                # overlap AG0 D2D + next sublayer Wave-0 RMSNorm
+                                # with AG1 cross-chip (zero extra MXU/VMEM).
+                                _rs_reduce_conv_resid(
+                                    rs_slot, ag_slot, b0_blkm, b0_offm, 0, wd_r0
+                                )
+                                ag0_own_cp, ag0_cc = _ag_hid_start_cc(
+                                    ag_slot, wave=0, r0=0, rn=wd_r0
+                                )
+                                _rs_reduce_conv_resid(
+                                    rs_slot, ag_slot, b0_blkm, b0_offm, wd_r0, wd_r1
+                                )
+                                ag1_own_cp, ag1_cc = _ag_hid_start_cc(
+                                    ag_slot, wave=1, r0=wd_r0, rn=wd_r1
+                                )
+                                ag0_cps = _ag_hid_finish_d2d(
+                                    ag_slot,
+                                    ag0_own_cp,
+                                    ag0_cc,
+                                    wave=0,
+                                    r0=0,
+                                    rn=wd_r0,
+                                )
+                                next_norm_row = (l_i + 1) if (not is_last) else 10
+                                _rms_from_pad_hid(ag_slot, 0, next_norm_row, 0, wd_r0)
+                                ag1_cps = _ag_hid_finish_d2d(
+                                    ag_slot,
+                                    ag1_own_cp,
+                                    ag1_cc,
+                                    wave=1,
+                                    r0=wd_r0,
+                                    rn=wd_r1,
+                                )
+                                if not rolled:
+                                    pending_hid_sends[ag_slot] = [*ag0_cps, *ag1_cps]
+                        else:
+                            ag_full_cps = _finish_rs_conv_resid_and_ag(
+                                rs_slot, ag_slot, b0_blkm, b0_offm
+                            )
+                            if not rolled:
+                                pending_hid_sends[ag_slot] = ag_full_cps
+                        if not rolled:
+                            last_ag_slot = ag_slot
+                            hid_slot ^= 1
                     else:
                         for cp in rs_cps:
                             cp.wait_recv()
@@ -5100,6 +6063,53 @@ def build_dflash2_kernel(
                         resid, pending_hid_sends[hid_slot] = _ag_hid(hid_slot, resid_l)
                         hid_slot ^= 1
 
+                return wb_out
+
+            if roll_mid_layers:
+                prev_wb_state = _run_stage3_layer(
+                    0,
+                    is_first=True,
+                    is_last=False,
+                    rolled=False,
+                    wb_in=prev_wb_state,
+                )
+                if d0_slot != 0 or last_ag_slot != (hid_slot ^ 1):
+                    raise RuntimeError(
+                        "Rolled middle layers require invariant slot parity, got "
+                        f"d0_slot={d0_slot}, hid_slot={hid_slot}, "
+                        f"last_ag_slot={last_ag_slot}"
+                    )
+                hid_slot_mid = hid_slot
+                prev_wb_state = jax.lax.fori_loop(
+                    1,
+                    N_LAYERS - 1,
+                    lambda li, st: _run_stage3_layer(
+                        li,
+                        is_first=False,
+                        is_last=False,
+                        rolled=True,
+                        wb_in=st,
+                        hid_slot_fixed=hid_slot_mid,
+                    ),
+                    prev_wb_state,
+                )
+                prev_wb_state = _run_stage3_layer(
+                    N_LAYERS - 1,
+                    is_first=False,
+                    is_last=True,
+                    rolled=False,
+                    wb_in=prev_wb_state,
+                )
+            else:
+                for l_i in range(N_LAYERS):
+                    prev_wb_state = _run_stage3_layer(
+                        l_i,
+                        is_first=(l_i == 0),
+                        is_last=(l_i + 1 == N_LAYERS),
+                        rolled=False,
+                        wb_in=prev_wb_state,
+                    )
+
             # Drain deferred Stage-3 d0 sends now so pad_d0[0] is idle if cold
             # s4_fb runs, and wait remaining overlapped KV writebacks.
             _drain_d0(0)
@@ -5120,8 +6130,13 @@ def build_dflash2_kernel(
             # STAGE 4: final_norm + Draft FP8 lm_head + CandidateSelector + Prefetch
             # =================================================================
             if use_aux_vmem:
-                _rms_from_pad_hid(last_ag_slot, 0, 10)
-                for c0 in range(0, HIDDEN, 256):
+                if split_wd_ag:
+                    _rms_from_pad_hid(last_ag_slot, 0, 10, wd_r0, R_CHUNK)
+                else:
+                    _rms_from_pad_hid(last_ag_slot, 0, 10)
+
+                def _pack_s4_slots(ci, _):
+                    c0 = pl.multiple_of(ci * jnp.int32(256), 128)
                     hd_c = S["aux_v"][0, :, pl.ds(c0, 256)]
                     slot_parts = [
                         hd_c[bi * Q + 1 : bi * Q + Q, :] for bi in range(B_TILE)
@@ -5133,6 +6148,9 @@ def build_dflash2_kernel(
                     S["aux_v"][1, :, pl.ds(c0, 256)] = jnp.concatenate(
                         slot_parts, axis=0
                     )
+                    return None
+
+                jax.lax.fori_loop(0, HIDDEN // 256, _pack_s4_slots, None)
                 h_slots = None
             else:
                 h_draft = _rms(resid, norms_all[10:11, :])
@@ -5241,7 +6259,7 @@ def build_dflash2_kernel(
                 v_next_s4_max = jnp.max(v_next_s4_l, axis=1, keepdims=True)
 
             # Drain Stage-1 meta + Stage-3 hid send semaphores (all completed
-            # >=45 us ago during s4_dlm) before reusing pad_meta / pad_hid[0].
+            # >=45 us ago during s4_dlm) before s4_ag reuses pad_meta.
             if pending_s1_meta_cps is not None:
                 for cp in pending_s1_meta_cps:
                     cp.wait_send()

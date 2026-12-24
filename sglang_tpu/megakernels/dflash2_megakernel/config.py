@@ -417,6 +417,9 @@ def scratch_vmem_bytes(cfg: DFlash2MKConfig) -> int:
             # 2-slot ping-pong KV writeback staging (32 KiB K + 8 KiB V).
             total += 2 * (cfg.head_dim // 4) * 128 * 4  # kv_wk_v u32
             total += 2 * 8 * cfg.head_dim * 4  # kv_wv_v u32
+            # Stage-2 context KV staging (enables rolled middle Stage-3 layers
+            # and frees 10 cross-layer SSA tensors; 80-160 KiB).
+            total += cfg.n_layers * r_chunk_pad16 * 2 * cfg.head_dim * 2  # s2_kv_v bf16
         total += (r_draft + TPU_SUBLANES) * cfg.sel_rank * 4  # h_proj_v f32
     # CandidateSelector parallel gather staging.
     # bs > 1 uses 8-row bf16 tiles with WALK_WAVE=min(B_TILE, 8) to halve

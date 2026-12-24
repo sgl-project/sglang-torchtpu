@@ -116,7 +116,9 @@ def _make_cfg(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("bs", [1, 2, 4, 8, 16, 17, 20, 24, 32, 64])
+@pytest.mark.parametrize(
+    "bs", [1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 24, 32, 64]
+)
 @pytest.mark.parametrize("q", [4, 6, 8])
 def test_batch_tile_plan_invariants(bs: int, q: int) -> None:
     n_groups, b_tile, r_chunk = batch_tile_plan(bs, q)
@@ -135,7 +137,9 @@ def test_batch_tile_plan_invariants(bs: int, q: int) -> None:
     assert cfg.r_draft >= b_tile * (q - 1)
 
 
-@pytest.mark.parametrize("bs", [1, 2, 4, 8, 12, 14, 16, 20, 24, 32, 64])
+@pytest.mark.parametrize(
+    "bs", [1, 2, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 64]
+)
 @pytest.mark.parametrize("q", [4, 6, 8])
 @pytest.mark.parametrize("weight_dtype", ["fp8", "nvfp4"])
 @pytest.mark.parametrize("target_lm_dtype", ["fp8", "bf16"])
@@ -159,6 +163,55 @@ def test_scratch_vmem_within_budget(
     ).validate()
     vmem = scratch_vmem_bytes(cfg)
     assert 0 < vmem <= DECLARED_SCRATCH_BUDGET_BYTES < KERNEL_VMEM_LIMIT_BYTES
+
+
+@pytest.mark.parametrize("bs", [8, 9, 10, 11, 12, 13, 14, 15, 16, 32])
+@pytest.mark.parametrize("draft_lm_dtype", ["fp8", "nvfp4"])
+def test_wave2e_s2_kv_v_scratch_budget_and_odd_bs(bs: int, draft_lm_dtype: str) -> None:
+    cfg_step = DFlash2MKConfig(
+        n_layers=5,
+        hidden=8192,
+        inter=24576,
+        q_heads=8,
+        kv_heads=1,
+        head_dim=128,
+        n_caps=5,
+        window=2048,
+        vocab_size=131072,
+        vocab_pad=131072,
+        embed_rows=16384,
+        max_position=131072,
+        mask_token_id=131071,
+        conv_taps=2,
+        conv_group_size=16,
+        sel_rank=256,
+        sel_topk=16,
+        is_causal=False,
+        rms_eps=1e-6,
+        target_output_mult=1.0,
+        target_softcap=0.0,
+        draft_output_mult=1.0,
+        draft_softcap=0.0,
+        tp=8,
+        bs=bs,
+        q=4,
+        max_reqs=128,
+        weight_dtype="fp8",
+        target_lm_dtype="fp8",
+        draft_lm_dtype=draft_lm_dtype,
+        sampled=True,
+        seed_only=False,
+    ).validate()
+    cfg_seed = DFlash2MKConfig(**{**cfg_step.__dict__, "seed_only": True}).validate()
+    vmem_step = scratch_vmem_bytes(cfg_step)
+    vmem_seed = scratch_vmem_bytes(cfg_seed)
+    _, _, r_chunk = cfg_step.tile_plan
+    r_chunk_pad16 = ((r_chunk + 15) // 16) * 16
+    s2_kv_bytes = cfg_step.n_layers * r_chunk_pad16 * 2 * cfg_step.head_dim * 2
+    assert vmem_step <= DECLARED_SCRATCH_BUDGET_BYTES
+    assert vmem_seed <= DECLARED_SCRATCH_BUDGET_BYTES
+    # Step mode includes s2_kv_v (plus Stage-1/2 buffers absent from seed_only).
+    assert vmem_step - vmem_seed >= s2_kv_bytes
 
 
 @pytest.mark.parametrize(
