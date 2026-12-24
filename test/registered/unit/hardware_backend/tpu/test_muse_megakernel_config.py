@@ -163,7 +163,7 @@ class TestMuseMegakernelConfig(CustomTestCase):
         # With the dedicated fp8 KV ring (kv_ring_fp8), 24-row SAL fp8 verify steps
         # turn on pad/ysend aliasing + packed xfull to keep a 6-slot folded ring inside
         # the 50 MiB aliased budget; 32-row steps promote to row-tiled with VMEM pads/y
-        # and G=1 pair-AG fold (42 tiles/layer), fitting a 7-slot ring inside 52 MiB.
+        # and compact G=1 pair-AG fold (44 tiles/layer), fitting an 11-slot ring inside 52 MiB.
         for q, n_req in ((4, 6), (8, 3), (6, 4), (8, 4), (4, 8)):
             with self.subTest(q=q, n_req=n_req):
                 cfg = _config(_megakernel(), q, n_req, **_FP8_SAL)
@@ -178,7 +178,7 @@ class TestMuseMegakernelConfig(CustomTestCase):
                         scratch_vmem_bytes(cfg), ops._OPT_BASE_VMEM_BUDGET
                     )
                 else:
-                    self.assertEqual(cfg.ring_slots, 7)
+                    self.assertEqual(cfg.ring_slots, 11)
                     self.assertEqual(cfg.row_tile, 16)
                     self.assertTrue(cfg.tiled_vmem_pads and cfg.tiled_vmem_y >= 2)
                     self.assertLessEqual(
@@ -723,8 +723,8 @@ class TestMuseMegakernelPairPipelines(CustomTestCase):
                 self.assertTrue(all(b % 2 != own % 2 for b in seq[5:8]))
                 self.assertEqual([b ^ 1 for b in seq[2:5]], seq[5:8])
 
-        # G=1 pair-AG fold applies to tiled rows <= 48 (T=42, upgrading ring=6 -> 7),
-        # and falls back to G=2 for rows >= 64 (T=30) and untiled rows <= 24.
+        # Compact G=1 pair-AG fold applies to tiled rows <= 64 (T=44, ring=11),
+        # and falls back to G=2 for rows > 64 (T=30) and untiled rows <= 24.
         with (
             tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
             tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
@@ -732,10 +732,10 @@ class TestMuseMegakernelPairPipelines(CustomTestCase):
         ):
             for q, n_req, want_g1, want_T in (
                 (4, 4, False, 30),
-                (4, 8, True, 42),
-                (8, 4, True, 42),
-                (8, 6, True, 42),
-                (8, 8, False, 30),
+                (4, 8, True, 44),
+                (8, 4, True, 44),
+                (8, 6, True, 44),
+                (8, 8, True, 44),
                 (4, 32, False, 30),
                 (8, 16, False, 30),
             ):
@@ -1462,10 +1462,10 @@ class TestMuseMegakernelWaves2To4Bs8To16:
         "q,n_req,use_ysend,want_ring_slots",
         [
             (4, 1, True, None),
-            (4, 8, True, 7),
-            (4, 12, True, 7),
-            (4, 16, True, 6),
-            (4, 16, False, 6),
+            (4, 8, True, 11),
+            (4, 12, True, 11),
+            (4, 16, True, 11),
+            (4, 16, False, 11),
             (8, 32, True, 4),
         ],
     )
@@ -1576,11 +1576,12 @@ def test_v12_11_qblock_vmem_and_feature_coexistence(n_req: int):
         tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
     ):
         cfg = _q4_config(q=4, n_req=n_req)
-    assert scratch_vmem_bytes(cfg) <= 60 * 2**20
+    assert scratch_vmem_bytes(cfg) <= 50 * 2**20
     assert coll_fp8_mode(cfg) == 0
     assert hl_compact_e8m0(cfg)
     assert _alias_pads_into_w13(cfg)
-    assert cfg.ring_slots == (6 if cfg.rows == 64 else 7)
+    assert cfg.ring_slots == 11
+    assert cfg.stream_depth == 10
     assert cfg.early_qkvg_flush == 1
     assert cfg.dead_row_trim == 1
     assert cfg.u_live_gate is True
@@ -1869,6 +1870,41 @@ def test_u_live_gate_chip_perm_owner_bijection(n_req: int):
     if perm:
         for ch in range(4):
             assert (2 * ch) in live_ranks
+
+
+@pytest.mark.parametrize("n_req", (*range(8, 17), 32))
+def test_compact_g1_ring_layout_and_vmem(n_req: int):
+    """Compact half-height G=1 ring packs T=44 into 11 slots for R <= 64 and falls back for R=128."""
+    from sglang_tpu.megakernels.muse_megakernel.common.plan import (
+        _compact_g1_ring,
+        ring_slot_shape,
+    )
+
+    with (
+        tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+        tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+        tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+    ):
+        cfg = _q4_config(q=4, n_req=n_req)
+    tiles = dense_tiles(cfg)
+    if n_req <= 16:
+        assert _compact_g1_ring(cfg)
+        assert ring_slot_shape(cfg) == (256, 1152)
+        assert len(tiles) == 44
+        assert cfg.ring_slots == 11
+        assert cfg.stream_depth == 10
+        assert fold_fits(cfg)
+        assert scratch_vmem_bytes(cfg) <= 50 * 2**20
+        wunpool = [t for t in tiles if t[0] == "wunpool"]
+        wrouter = [t for t in tiles if t[0] == "wrouter"]
+        assert len(wunpool) == 4
+        assert all((t[3], t[4]) == (1024, 1024) for t in wunpool)
+        assert len(wrouter) == 8
+        assert all((t[3], t[4]) == (1024, 256) for t in wrouter)
+    else:
+        assert not _compact_g1_ring(cfg)
+        assert ring_slot_shape(cfg) == (512, 1152)
+        assert len(tiles) == 30
 
 
 if __name__ == "__main__":

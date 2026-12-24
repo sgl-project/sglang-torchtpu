@@ -57,9 +57,55 @@ def dense_plan(c):
     )
 
 
+# Pair-AG G=1 (1-block K tiles, T=44 with compact half-height slots) fits rows <= 64
+# at 11 ring slots (stream_depth=10, 12.375 MiB ring VMEM); above 64 rows, larger
+# per-block compute hides D2D under G=2 without splitting dense tiles.
+_PAIR_FOLD_G1_MAX_ROWS = 64
+
+
+def _compact_g1_ring(c) -> bool:
+    """Whether G=1 dense weights use compact half-height ``(256, 1152)`` u32 ring slots.
+
+    In G=1 (``T = 42``), ``wqkvg``/``wo``/``wpool`` are 256 u32 rows tall and
+    ``wrouter`` is ``(512, 256)`` u32 (0.5 MiB), so a ``(512, 1152)`` (2.25 MiB) slot
+    leaves 50-78% empty solely for 2-tile ``wunpool``. Halving slot height to
+    ``(256, 1152)`` u32 (1.125 MiB, storing ``wrouter``'s two ``(256, 256)`` halves
+    side-by-side in columns ``0:256`` and ``256:512`` without reshaping the ring) and
+    tiling ``wunpool`` into 4 ``(256, 1024)`` u32 tiles gives ``T = 44`` with static
+    ``ring_slots = 11`` (``stream_depth = 10``) in 12.375 MiB total VMEM.
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    return bool(
+        _pair_fold_g1(c)
+        and c.tile_k == 1024
+        and c.tile_n == 1152
+        and c.hidden_local == 1024
+        and 2 * c.n_experts_padded <= c.tile_n
+        and c.expert_hidden % 1024 == 0
+    )
+
+
 def ring_slot_shape(c):
-    """u32 words per ring slot: one [tile_k, tile_n] bf16 tile."""
+    """u32 words per ring slot: one [tile_k, tile_n] bf16 tile (or compact G=1 slot)."""
+    if _compact_g1_ring(c):
+        return (c.tile_k // 4, c.tile_n)
     return (c.tile_k // 2, c.tile_n)
+
+
+def _weight_tile_caps(c, name, N, dt, rk, rn, g1, is_folded):
+    """Return ``(tk_cap, tn_cap)`` for one dense weight inside ``ring_slot_shape(c)``."""
+    pack = _PACK[jnp.dtype(dt)]
+    if _compact_g1_ring(c) and jnp.dtype(dt) == jnp.dtype(jnp.bfloat16) and 2 * N <= rn:
+        tk_cap = 2 * rk * pack
+        tn_cap = rn // 2
+    else:
+        tk_cap = rk * pack
+        tn_cap = min(rn, c.tile_n)
+    if g1 and is_folded:
+        tk_cap = min(tk_cap, c.hidden_local)
+    return tk_cap, tn_cap
 
 
 def fold_groups(c):
@@ -74,17 +120,15 @@ def _pair_fold_g1(c) -> bool:
     all three same-core remote blocks (firing each D2D relay on arrival) before
     waiting on any partner-relayed remote block (3 full K-blocks later, hiding
     D2D latency without prematurely blocking on cross-chip ICI).
-    Restricted to rows <= 48 (R=32, 48): per-block compute is small enough that
-    G=2 exposes all 3 D2D relays, and T=42 tiles/layer upgrades ring_slots from
-    6 to 7 inside the 52 MiB tiled VMEM budget. At rows >= 64, per-block compute
-    already hides more of D2D while splitting T=30 -> T=42 without a deeper ring
-    adds dense DMA overhead and regresses experts.
+    Active for rows <= 64 (R=32, 48, 64), where compact half-height ring slots
+    pack T=44 tiles/layer into an 11-slot ring (stream_depth=10, 12.375 MiB).
+    Above 64 rows, larger per-block compute already hides D2D under G=2.
     """
     return bool(
         c.pair_ag >= 1
         and c.tp == 8
         and (c.fold_f or c.fold_o)
-        and c.rows <= 48
+        and c.rows <= _PAIR_FOLD_G1_MAX_ROWS
         and c.hidden % c.hidden_local == 0
     )
 
@@ -99,10 +143,7 @@ def _fold_g(c, grp):
             _choose_tile(
                 K,
                 N,
-                min(rk * _PACK[jnp.dtype(dt)], c.hidden_local)
-                if g1
-                else rk * _PACK[jnp.dtype(dt)],
-                rn,
+                *_weight_tile_caps(c, name, N, dt, rk, rn, g1, is_folded=True),
             )[0]
             for name, K, N, dt in dense_plan(c)
             if name in grp
@@ -180,10 +221,10 @@ def dense_tiles(c):
     g1 = _pair_fold_g1(c)
     geo = {}
     for name, K, N, dt in dense_plan(c):
-        tk_cap = rk * _PACK[jnp.dtype(dt)]
-        if g1 and name in folded:
-            tk_cap = min(tk_cap, c.hidden_local)
-        geo[name] = (K, N, dt) + _choose_tile(K, N, tk_cap, rn)
+        tk_cap, tn_cap = _weight_tile_caps(
+            c, name, N, dt, rk, rn, g1, is_folded=(name in folded)
+        )
+        geo[name] = (K, N, dt) + _choose_tile(K, N, tk_cap, tn_cap)
     tiles, done = [], set()
     for name, K, N, dt in dense_plan(c):
         if name in done:
