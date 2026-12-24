@@ -624,6 +624,20 @@ class TpuEnvs:
     # admitted at once (0 = staging capacity only). Values > 0 serialize bounded
     # chunks so H2D KV waves cannot head-of-line block Decode result D2H copies.
     SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS = EnvInt(0)
+    # Pipeline decode (rank 0): pull scheduling policy across ready rooms when
+    # concurrent pulls are capped ("fifo" = legacy admission latch, "wspt" =
+    # Smith's rule p0_held_pages / remaining_pull_cost with aging promotion).
+    SGLANG_RAIDEN_PIPELINE_PULL_SCHEDULE = EnvStr("fifo")
+    # Pipeline decode (rank 0): dedicated single-writer pull pump interval in
+    # milliseconds while any pipeline pull is in flight (0 disables the pump
+    # thread and dispatches on PIPELINE_READY / scheduler poll ticks).
+    SGLANG_RAIDEN_PIPELINE_PULL_PUMP_MS = EnvFloat(0.0)
+    # Pipeline decode (rank 0, wspt): fixed controller-RPC cost per transfer
+    # part expressed in equivalent full-attention pages for Smith's rule.
+    SGLANG_RAIDEN_PIPELINE_PULL_RPC_EQUIV_PAGES = EnvInt(64)
+    # Pipeline decode (rank 0, wspt): aging multiplier for anti-starvation; a
+    # room waiting past aging_factor * estimated_pull_time promotes to aged tier.
+    SGLANG_RAIDEN_PIPELINE_PULL_AGING_FACTOR = EnvFloat(2.0)
     # Pipeline prefill: each stage registers its share of the closing transfer
     # at the final chunk's launch, the last stage once its tokens are copied.
     SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE = EnvBool(False)

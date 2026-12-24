@@ -856,9 +856,13 @@ def resume_twin(transfer, request, *, key: tuple) -> None:
 
 def _submit(transfer, state: dict) -> None:
     kwargs = state["kwargs"]
-    state["future"] = transfer.side.executor.submit(
+    future = transfer.side.executor.submit(
         transfer._coordinate, kwargs["src_controller_address"], **kwargs
     )
+    on_done = getattr(transfer, "_on_pull_future_done", None)
+    if callable(on_done):
+        future.add_done_callback(on_done)
+    state["future"] = future
 
 
 # ----- lifetime ----------------------------------------------------------
