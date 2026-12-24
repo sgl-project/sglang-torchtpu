@@ -422,11 +422,28 @@ class Glm5NextLinearAttention(nn.Module):
         projection_size = self.head_dim * self.num_heads
         self.conv_size = config.linear_attn_config["short_conv_kernel_size"]
 
-        self.do_fuse_qkvbfg = self._can_fuse_proj(
-            quant_config, prefix, "fused_qkvbfg_a_proj", "fused_fg_b_proj"
+        # When a backend opts out of unaligned fused qkv+beta+fg_a projections
+        # (e.g. unsharded linear-attention heads where 3 * projection_size is
+        # 128-lane aligned but appending beta + fg_a is not), keep qkv_proj and
+        # the b/f/g projections separate so each matmul stays 128-lane aligned.
+        skip_unaligned_fusion = (
+            getattr(self, "_avoid_unaligned_qkvbfg_fusion", False)
+            and head_shard_size == 1
+            and (3 * projection_size) % 128 == 0
+            and (3 * projection_size + self.num_heads + 2 * self.head_dim) % 128 != 0
         )
-        self.fuse_bfg = not self.do_fuse_qkvbfg and self._can_fuse_proj(
-            quant_config, prefix, "fused_bfg_a_proj", "fused_fg_b_proj"
+        self.do_fuse_qkvbfg = (
+            not skip_unaligned_fusion
+            and self._can_fuse_proj(
+                quant_config, prefix, "fused_qkvbfg_a_proj", "fused_fg_b_proj"
+            )
+        )
+        self.fuse_bfg = (
+            not skip_unaligned_fusion
+            and not self.do_fuse_qkvbfg
+            and self._can_fuse_proj(
+                quant_config, prefix, "fused_bfg_a_proj", "fused_fg_b_proj"
+            )
         )
         if self.do_fuse_qkvbfg:
             self.qkvb_sizes = [
@@ -678,9 +695,29 @@ class Glm5NextLinearAttention(nn.Module):
     def forward_qkvbfg_fused(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ):
-        fused_states = self.fused_qkvbfg_a_proj(hidden_states)
-
-        qkv, beta, fg_a_states = torch.split(fused_states, self.split_sizes, dim=-1)
+        # Post-load static-input-scale W8A8 FP8 projection for decode / MTP
+        # verify / draft sized calls; larger prefill chunks keep BF16 matmul.
+        static_fp8 = getattr(self, "_tpu_static_fp8_qkvbfg", None)
+        if (
+            static_fp8 is not None
+            and hidden_states.dim() == 2
+            and 0 < hidden_states.shape[0] <= static_fp8.max_tokens
+        ):
+            fused_states = static_fp8(hidden_states)
+            if getattr(static_fp8, "aligned_qkv_fg_beta", False):
+                qkv_sz, beta_sz, fg_sz = self.split_sizes
+                qkv = fused_states[:, :qkv_sz]
+                fg_a_states = fused_states[:, qkv_sz : qkv_sz + fg_sz]
+                beta = fused_states[:, qkv_sz + fg_sz : qkv_sz + fg_sz + beta_sz]
+            else:
+                qkv, beta, fg_a_states = torch.split(
+                    fused_states, self.split_sizes, dim=-1
+                )
+        else:
+            fused_states = self.fused_qkvbfg_a_proj(hidden_states)
+            qkv, beta, fg_a_states = torch.split(
+                fused_states, self.split_sizes, dim=-1
+            )
 
         forget_gate, g_proj_states = self.fused_fg_b_proj(
             fg_a_states.view(-1, 2, self.head_dim).transpose(0, 1)
@@ -723,10 +760,15 @@ class Glm5NextLinearAttention(nn.Module):
             forget_gate = forget_gate.unsqueeze(0)
         beta = beta.unsqueeze(0)
 
-        # Offer the output-norm gate to the fused decode kernel (the same
+        # Offer the output-norm gate to the fused kernel (the same
         # attempt-and-verify handoff as Kimi-K3); an unconsumed stash means the
         # backend ran the unfused chain and o_norm is applied here.
-        fused_onorm = (
+        packed_fused_onorm = getattr(self.attn, "packed_has_onorm", False) and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+            or forward_batch.forward_mode.is_extend()
+        )
+        fused_onorm = packed_fused_onorm or (
             forward_batch.forward_mode.is_decode()
             and mixed_qkv.shape[0] < self._kda_fused_decode_max_tokens
         )

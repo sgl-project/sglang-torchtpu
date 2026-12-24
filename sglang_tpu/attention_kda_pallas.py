@@ -40,6 +40,27 @@ class TpuKDAAttnBackend(TpuGDNAttnBackend):
         # projections pass split views, and the op reads raw buffers, so make
         # every input dense.
         state_rows, read_offsets = self._state_rows()
+        packed_weights = getattr(layer, "packed_kernel_weights", None)
+        onorm_gate = None
+        onorm_eps = None
+        if (
+            packed_weights is not None
+            and getattr(layer, "packed_has_onorm", False)
+            and layer.bias is None
+        ):
+            gate = getattr(layer, "_k3_onorm_gate", None)
+            eps = getattr(layer, "onorm_eps", None)
+            if (
+                gate is not None
+                and eps is not None
+                and gate.numel() == num_tokens * n_v * d_v
+            ):
+                if self._is_decode:
+                    onorm_gate = gate.reshape(num_tokens, n_v, d_v).contiguous()
+                else:
+                    onorm_gate = gate.reshape(num_tokens, n_v * d_v).contiguous()
+                onorm_eps = float(eps)
+                layer._k3_onorm_consumed = True
         out = self._op(
             mixed_qkv.contiguous(),
             b.reshape(num_tokens, n_v).contiguous(),
@@ -67,12 +88,14 @@ class TpuKDAAttnBackend(TpuGDNAttnBackend):
             # Kimi-K3 passes its fused [q, k, v, g] projection as mixed_qkv.
             fused_qkvg=getattr(layer, "fused_qkvg", False),
             # Kimi-K3 packs conv / dt_bias / A_log into one f32 operand post-load.
-            packed_weights=getattr(layer, "packed_kernel_weights", None),
+            packed_weights=packed_weights,
             # Radix snapshot plan; None with the radix cache off.
             track_indices=self._track_indices,
             track_end=self._track_end,
             read_offsets=read_offsets,
             num_spec_tokens=self._num_spec_tokens,
+            onorm_gate=onorm_gate,
+            onorm_eps=onorm_eps,
         )
         # Keep the batch axis: the model squeezes dim 0 after o_norm, which would
         # eat the token axis of a one-token decode.
