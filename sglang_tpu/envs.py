@@ -947,6 +947,26 @@ class TpuEnvs:
             name for name, field in vars(cls).items() if isinstance(field, EnvField)
         )
 
+    # Sparse MLA per-query kernel: native FP8 QK and PV (Q quantized per query row in
+    # VMEM, P scaled to the FP8 range; softmax and accumulation stay FP32). Calls with
+    # fewer than 32 heads keep the BF16 path. Not bit-exact with it.
+    SGLANG_TPU_DSA_FP8_QK_PV = EnvBool(False)
+    # Sparse MLA per-query kernel: chunk i + 1's SparseCore gather must finish before
+    # chunk i's attention starts, so the gather overlaps chunk i - 1's attention.
+    SGLANG_TPU_DSA_GATHER_AHEAD = EnvBool(False)
+    # Sparse MLA TensorCore rope cache: store whole 4-token word rows with the
+    # SparseCore writer, only a request's partial head/tail groups by XLA scatter.
+    # Same bits. Off by default.
+    SGLANG_TPU_DSA_ROPE_GROUP_STORE = EnvBool(False)
+    # TC-tiled sparse-MLA cache stores (nope tokens, ROPE_GROUP_STORE's rope groups)
+    # hand the SparseCore i32 word rows packed in XLA, not u8 rows that need a
+    # relayout copy. Same bits.
+    SGLANG_TPU_DSA_STORE_WORD_ROWS = EnvBool(False)
+    # Experimental: shard the sparse-MLA latent cache by page across groups of this
+    # many attention-TP ranks (page g on rank g % shards, at page g // shards); each
+    # rank attends its own pages and the group merges partials. 1 = replicated.
+    SGLANG_TPU_DSA_MLA_KV_SHARDS = EnvInt(1)
+
 
 envs = TpuEnvs()
 EnvField._allow_set_name = False
