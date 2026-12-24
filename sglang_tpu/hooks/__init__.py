@@ -69,6 +69,9 @@ from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
 from sglang_tpu.hooks.hicache_dma_ordering import (
     hook_specs as hicache_dma_ordering_hooks,
 )
+from sglang_tpu.hooks.hicache_lookahead_load_back import (
+    hook_specs as hicache_lookahead_load_back_hooks,
+)
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
 from sglang_tpu.hooks.hyperconnection import eager_gated_residual
@@ -588,6 +591,10 @@ HOOKS.extend(qwen4_ngram_shift_hooks())
 HOOKS.extend(qwen4_ple_batch_hooks())
 
 HOOKS.extend(hicache_swa_metrics_hooks())
+
+# Before hicache_dma_ordering_hooks: lookahead must queue H2D inside
+# get_new_batch_prefill before hicache_dma_ordering flushes deferred D2H.
+HOOKS.extend(hicache_lookahead_load_back_hooks())
 
 HOOKS.extend(hicache_dma_ordering_hooks())
 
