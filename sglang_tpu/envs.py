@@ -489,6 +489,9 @@ class TpuEnvs:
     # "fp8" (default, reuses Stage-1 lm_fp8) or "nvfp4" (E2M1FN, qblock=256; halves
     # Stage-4 LM head HBM traffic while keeping Stage-1 target verify strictly lossless).
     SGLANG_TPU_DFLASH2_MK_DRAFT_LM_DTYPE = EnvStr("fp8")
+    # Profiling only: emit jax.named_scope per-stage spans inside the DFlash2 megakernel
+    # (visible in XProf with LIBTPU_INIT_ARGS=--xla_enable_custom_call_region_trace=true).
+    SGLANG_TPU_DFLASH2_MK_TRACE = EnvBool(False)
     # DFLASH under decode context parallelism (pallas_tpu_mla_sparse, the
     # experimental spec worker): target verify runs on the sparse MLA DCP
     # path, and the draft runs without DCP over an unsharded KV pool. Off

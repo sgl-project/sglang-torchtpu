@@ -368,8 +368,11 @@ def scratch_vmem_bytes(cfg: DFlash2MKConfig) -> int:
     Returns:
       Declared VMEM scratch allocation in bytes (excluding compiler temporaries).
     """
-    _, _, r_chunk = cfg.tile_plan
+    _, b_tile, r_chunk = cfg.tile_plan
     r_draft = cfg.r_draft
+    rope_batch = 1 if cfg.bs == 1 else min(b_tile, 16)
+    b_per_ar = 1 if cfg.bs == 1 else (r_chunk // TPU_SUBLANES)
+    pref_slots = 1 if cfg.bs == 1 else 2
 
     total = 0
     # 4-slot weight ring: (4, 2048, 1024) uint32 = 32 MiB
@@ -387,15 +390,16 @@ def scratch_vmem_bytes(cfg: DFlash2MKConfig) -> int:
         if not cfg.external_verify:
             total += r_chunk * cfg.hidden * 2  # thid_v bf16
         total += 2 * r_chunk * cfg.hidden * 2  # aux_v double-buffered bf16
-        total += 16 * cfg.head_dim * 4  # rope_w_v f32
+        if cfg.bs == 1:
+            total += 16 * cfg.head_dim * 4  # rope_w_v f32 (bs > 1 reuses rope_b_v)
     total += (
-        TPU_SUBLANES * TPU_LANES * 4
-    )  # prev_ids_v i32 (Stage 1 read + Stage 4 writeback)
+        pref_slots * TPU_SUBLANES * TPU_LANES * 4
+    )  # prev_ids_v i32 (Stage 1 ping-pong read + Stage 4 double-buffered writeback)
     total += (
-        TPU_SUBLANES * TPU_LANES * 4
-    )  # prev_ql_v f32 (Stage 1 read + Stage 4 writeback)
-    total += TPU_SUBLANES * cfg.hidden * 2  # bonus_emb_v bf16 (128 KiB)
-    total += 16 * cfg.head_dim * 4  # rope_b_v f32
+        pref_slots * TPU_SUBLANES * TPU_LANES * 4
+    )  # prev_ql_v f32 (Stage 1 ping-pong read + Stage 4 double-buffered writeback)
+    total += b_per_ar * TPU_SUBLANES * cfg.hidden * 2  # bonus_emb_v bf16
+    total += rope_batch * 16 * cfg.head_dim * 4  # rope_b_v f32
     # Ping-pong FP8 KV ring staging (2 slots x K + V)
     total += 2 * (cfg.head_dim // 4) * cfg.window * 4  # kv_k_v u32 (512 KiB)
     total += 2 * (cfg.window // 4) * cfg.head_dim * 4  # kv_v_v u32 (512 KiB)

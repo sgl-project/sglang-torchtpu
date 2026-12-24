@@ -1427,7 +1427,19 @@ class DFlash2Megakernel(nn.Module):
     def _row_floors_dev(
         self, req_pool_indices_cpu: torch.Tensor, live_bs: int, padded_bs: int
     ) -> torch.Tensor:
-        row_floors_cpu = self.floors.of(req_pool_indices_cpu[:live_bs])
+        # Preserve exact sparse row positions when req_pool_indices_cpu covers the
+        # padded batch (dead rows carry slot 0, whose floor is 0); still accepts
+        # callers passing only dense live_bs rows.
+        n_rows = min(int(req_pool_indices_cpu.shape[0]), padded_bs)
+        rows_cpu = req_pool_indices_cpu[:n_rows]
+        if live_bs > 1 and n_rows > 1:
+            live_slots = [int(x) for x in rows_cpu.tolist() if int(x) != 0]
+            if len(live_slots) != len(set(live_slots)):
+                raise ValueError(
+                    "Duplicate live request pool slots in DFlash2 megakernel batch "
+                    f"(would alias per-request KV/prefetch state): {live_slots}"
+                )
+        row_floors_cpu = self.floors.of(rows_cpu)
         if not bool(row_floors_cpu.any()):
             return self._zeros_i32(padded_bs)
         return padded_h2d(
