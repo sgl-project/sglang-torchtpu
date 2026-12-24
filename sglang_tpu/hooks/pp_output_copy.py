@@ -9,7 +9,9 @@ How: AROUND Scheduler._pp_launch_batch starts the copy of the queued outputs'
      device tensors on a TPUAsyncCopyWorker. AROUND
      Scheduler._pp_send_output_to_next_stage and
      Scheduler._pp_pd_send_deferred_output put the host copies in place of the
-     outputs the send pops. A send skipped as a pure chunk starts no copy; one
+     outputs the send pops (and publish last-stage output completion to the
+     transfer-vote store under PPBufferedHandoff so PP0's empty-slot pacer
+     wakes immediately). A send skipped as a pure chunk starts no copy; one
      skipped for a prebuilt batch waits for its copies and drops them.
 Upstream PR or issue: not filed; the wave and its deferred send are TPU only.
 Remove when: the deferred send moves into sglang_tpu with the wave.
@@ -127,11 +129,27 @@ def send_copied_outputs(
     )
 
 
+PP_BUFFERED_OUTPUTS_SENT_KEY = "__pp_buffered_outputs_sent__"
+
+
 def send_copied_prefill_outputs(original, scheduler: Scheduler, mb_id):
     copies = _active_copies(scheduler)
-    target = scheduler.mbs[mb_id] if copies is not None else None
-    if target is not None and scheduler.last_rank_comm_queue:
+    target = scheduler.mbs[mb_id] if scheduler._pp_output_send_deferred() else None
+    if copies is not None and target is not None and scheduler.last_rank_comm_queue:
         # The prefill send copies the tokens whenever the send is not skipped.
         sent = not scheduler_pp_mixin._pp_can_skip_output_comm(target)
         copies.take(scheduler.last_rank_comm_queue[0][1], sent=sent)
-    return original(scheduler, mb_id)
+    result = original(scheduler, mb_id)
+    # Publish last-stage output completion over the existing transfer-vote store
+    # so PP0's empty-slot pacer wakes immediately when an in-flight batch lands.
+    wave = getattr(scheduler, "_pp_wave", None)
+    votes = getattr(scheduler, "_pp_transfer_votes", None)
+    if (
+        target is not None
+        and wave is not None
+        and getattr(wave, "hands_off_after_launch", False)
+        and votes is not None
+    ):
+        wave.outputs_sent = getattr(wave, "outputs_sent", 0) + 1
+        votes[PP_BUFFERED_OUTPUTS_SENT_KEY] = wave.outputs_sent
+    return result

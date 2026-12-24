@@ -37,7 +37,13 @@ def reserve_pp_buffered_handoff(original, kvc, *args, **kwargs) -> int:
         or kvc.is_draft_worker
     ):
         return available
+    from sglang.srt.runtime_context import get_parallel
     from sglang_tpu.pp_scheduler import buffered_handoff_reserve_bytes
+
+    try:
+        pp_rank = get_parallel().pp_rank
+    except (RuntimeError, ValueError):
+        pp_rank = None
 
     reserved = buffered_handoff_reserve_bytes(
         model=kvc.model,
@@ -45,6 +51,8 @@ def reserve_pp_buffered_handoff(original, kvc, *args, **kwargs) -> int:
         model_dtype=kvc.model_dtype,
         server_args=kvc.server_args,
         spec_aux_config=kvc.spec_aux_config,
+        pp_rank=pp_rank,
+        pp_size=kvc.pp_size,
     )
     logger.info(
         "Reserving %.2f GB of the KV budget for the buffered PP hand-off.",

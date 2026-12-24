@@ -2,11 +2,15 @@
 in-process transport."""
 
 import contextlib
+import gc
 import threading
 import time
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+import pytest
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -143,7 +147,17 @@ class FakeTransport(Transport):
 
 
 def make_handoff(
-    rank, size, net, *, num_aux=0, depth=2, max_rows=64, aux_dtype=None, **kw
+    rank,
+    size,
+    net,
+    *,
+    num_aux=0,
+    depth=2,
+    max_rows=64,
+    aux_dtype=None,
+    max_receives=_MAX_RECEIVES,
+    live_receives=None,
+    **kw,
 ):
     return PPBufferedHandoff(
         rank=rank,
@@ -156,6 +170,8 @@ def make_handoff(
         device=torch.device("cpu"),
         max_rows=max_rows,
         depth=depth,
+        max_receives=max_receives,
+        live_receives=live_receives,
         transport=FakeTransport(net, 10 + rank, **kw),
     )
 
@@ -295,6 +311,17 @@ class TestPPBufferedHandoffBounds(unittest.TestCase):
         # five fences were waited on.
         self.assertEqual(len(handoff._transport.synced), 12 - _MAX_RECEIVES)
         self.assertEqual(handoff._transport.flushed_all, 12)
+
+    def test_custom_max_receives_bounds_outstanding_posts(self):
+        net = FakeNet()
+        handoff = make_handoff(1, 2, net, max_receives=2)
+        handoff._transport.wait_landed = lambda tensor: None
+        for _ in range(8):
+            handoff.begin_iteration(True)
+            handoff.receive(8)
+            handoff.end_iteration(None)
+            self.assertLessEqual(len(handoff._landing), 2)
+        self.assertEqual(len(handoff._transport.synced), 6)
 
     def test_an_aux_transfer_takes_one_receive_flag(self):
         """Both tensors of a transfer are posted in one call, so the hidden
@@ -526,8 +553,8 @@ class TestHbmReserve(unittest.TestCase):
     def test_an_mhc_hand_off_carries_the_aux_slots_at_the_hidden_size(self):
         handoff = PPBufferedHandoff(
             rank=1,
-            size=2,
-            pp_ranks=(10, 11),
+            size=3,
+            pp_ranks=(10, 11, 12),
             hidden=4 * HIDDEN,
             aux_hidden=HIDDEN,
             num_aux=2,
@@ -538,11 +565,29 @@ class TestHbmReserve(unittest.TestCase):
             transport=FakeTransport(FakeNet(), 11),
         )
         self.assertEqual(handoff.widths, (4 * HIDDEN, 2 * HIDDEN))
-        # _MAX_RECEIVES landings + depth + 1 outgoing, each 64 rows of both.
+        # Middle stage: _MAX_RECEIVES landings + depth + 1 outgoing, each 64 rows of both.
         self.assertEqual(
             handoff.reserve_bytes(0),
             (_MAX_RECEIVES + 3) * 64 * (4 * HIDDEN + 2 * HIDDEN) * 4,
         )
+
+    def test_per_stage_and_max_receives_reserve_accounting(self):
+        net = FakeNet()
+        transfer = 64 * HIDDEN * 4
+        zero_bytes = 96 * HIDDEN * 4
+        first = make_handoff(0, 3, net, max_rows=64, depth=2, max_receives=2)
+        middle = make_handoff(1, 3, net, max_rows=64, depth=2, max_receives=2)
+        last = make_handoff(2, 3, net, max_rows=64, depth=2, max_receives=2)
+        # First stage sends only; no landing or zero residuals.
+        self.assertEqual(first.reserve_bytes(96), 3 * transfer)
+        # Middle stage holds max_receives landings + (depth + 1) sends + zero residuals.
+        self.assertEqual(middle.reserve_bytes(96), (2 + 3) * transfer + zero_bytes)
+        # Last stage receives only; zero outgoing send reservation.
+        self.assertEqual(last.reserve_bytes(96), 2 * transfer + zero_bytes)
+        with self.assertRaisesRegex(ValueError, "max_receives"):
+            make_handoff(1, 3, net, max_rows=64, max_receives=0)
+        with self.assertRaisesRegex(ValueError, "max_receives"):
+            make_handoff(1, 3, net, max_rows=64, max_receives=_MAX_RECEIVES + 1)
 
     def test_start_up_check_fails_with_the_size_it_needs(self):
         handoff = make_handoff(1, 2, FakeNet(), max_rows=64)
@@ -926,6 +971,9 @@ class TestBufferedHandoffWiring(unittest.TestCase):
         self.assertEqual(kwargs["dtype"], torch.float32)
         self.assertEqual(kwargs["aux_dtype"], torch.bfloat16)
         self.assertEqual(kwargs["depth"], 2)
+        self.assertEqual(kwargs["max_receives"], _MAX_RECEIVES)
+        # rank_in_group=1, world_size=2 is the last PP stage: defaults to 2 live receives.
+        self.assertEqual(kwargs["live_receives"], 2)
         self.assertTrue(callable(kwargs["rows_of"]))
         # The start-up memory check covers one zero residual per bucket.
         handoff.return_value.check_hbm.assert_called_once_with(64 + 256 + 1 + 32)
@@ -986,6 +1034,459 @@ class TestBufferedHandoffWiring(unittest.TestCase):
             self.assertEqual(buffered_proxy[name].dtype, torch.float32)
             # The wave warms row views of its full-height buffer.
             self.assertIsNotNone(wave_proxy[name]._base)
+
+
+@pytest.mark.parametrize(
+    (
+        "batch_depth",
+        "max_receives",
+        "env_send_depth",
+        "warn",
+        "expected_depth",
+        "expect_send_warn",
+        "expect_recv_warn",
+    ),
+    [
+        (1, 7, 2, True, 2, False, False),
+        (2, 7, 2, True, 2, False, False),
+        (3, 7, 2, True, 2, True, False),
+        (3, 7, 3, True, 3, False, False),
+        (4, 7, 2, True, 2, True, False),
+        (4, 7, 4, True, 4, False, False),
+        (4, 7, 2, False, 2, False, False),
+        (8, 7, 7, True, 7, True, True),
+        (8, 7, 8, True, 8, False, True),
+    ],
+)
+def test_resolve_buffered_send_depth(
+    caplog,
+    batch_depth,
+    max_receives,
+    env_send_depth,
+    warn,
+    expected_depth,
+    expect_send_warn,
+    expect_recv_warn,
+):
+    with (
+        tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.override(env_send_depth),
+        caplog.at_level("WARNING", logger=pp_scheduler.__name__),
+    ):
+        got = pp_scheduler.resolve_buffered_send_depth(
+            pp_async_batch_depth=batch_depth,
+            max_receives=max_receives,
+            warn=warn,
+        )
+    assert got == expected_depth
+    messages = "\n".join(r.getMessage() for r in caplog.records)
+    assert ("is smaller than pp_async_batch_depth" in messages) is expect_send_warn
+    assert ("exceeds SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES" in messages) is (
+        expect_recv_warn
+    )
+
+
+@pytest.mark.parametrize(
+    ("pp_rank", "pp_size", "send_depth", "expected_sends"),
+    [
+        (0, 8, 2, 3),
+        (0, 8, 4, 5),
+        (3, 8, 2, 3),
+        (3, 8, 4, 5),
+        (7, 8, 2, 0),
+        (7, 8, 4, 0),
+    ],
+)
+def test_buffered_handoff_reserve_bytes_last_stage_invariant_to_send_depth(
+    pp_rank, pp_size, send_depth, expected_sends
+):
+    buckets = (
+        Bucketer(name="Token", buckets=[64, 256]),
+        Bucketer(name="Bs", buckets=[1, 32]),
+    )
+    model = SimpleNamespace(pp_transfer_dtype=torch.float32)
+    model_config = SimpleNamespace(context_len=4096, hidden_size=16)
+    server_args = SimpleNamespace(pp_async_batch_depth=send_depth)
+    with (
+        tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.override(send_depth),
+        patch(
+            "sglang_tpu.compilation.decoder_compile_policy.forward_bucketers",
+            return_value=buckets,
+        ),
+    ):
+        got = pp_scheduler.buffered_handoff_reserve_bytes(
+            model=model,
+            model_config=model_config,
+            model_dtype=torch.bfloat16,
+            server_args=server_args,
+            spec_aux_config=SpecAuxHiddenStateConfig(),
+            pp_rank=pp_rank,
+            pp_size=pp_size,
+        )
+    has_prev = pp_rank > 0
+    recvs = _MAX_RECEIVES if has_prev else 0
+    zeros = (64 + 256 + 1 + 32) if has_prev else 0
+    assert got == (recvs + expected_sends) * 256 * 16 * 4 + zeros * 16 * 4
+
+
+@pytest.mark.parametrize(
+    ("live_receives", "expected_syncs"),
+    [
+        (1, 11),
+        (2, 10),
+        (3, 9),
+        (4, 8),
+    ],
+)
+def test_live_receives_decoupled_from_max_receives_bounds_posts(
+    live_receives, expected_syncs
+):
+    net = FakeNet()
+    handoff = make_handoff(
+        1, 2, net, max_rows=64, max_receives=_MAX_RECEIVES, live_receives=live_receives
+    )
+    handoff._transport.wait_landed = lambda tensor: None
+    for _ in range(12):
+        handoff.begin_iteration(True)
+        handoff.receive(8)
+        handoff.end_iteration(None)
+        assert len(handoff._landing) <= live_receives
+    assert len(handoff._transport.synced) == expected_syncs
+    assert handoff.max_receives == _MAX_RECEIVES
+    assert handoff.live_receives == live_receives
+
+
+@pytest.mark.parametrize(
+    ("pp_rank", "live_receives", "expected_recv_transfers", "expected_send_transfers"),
+    [
+        # PP0 sends only (depth=4 -> 5 outgoing transfers, zero receives).
+        (0, 2, 0, 5),
+        # PP3 (intermediate): max(7, 2*2)=7 recv + 5 send = 12 transfers.
+        (3, 2, 7, 5),
+        # PP3 with live=4: max(7, 4*2)=8 recv (accounts for _from_wire) + 5 send.
+        (3, 4, 8, 5),
+        # PP7 (last stage): K=2 and K=3 preserve the 7-transfer floor (zero KV shrinkage).
+        (7, 2, 7, 0),
+        (7, 3, 7, 0),
+        # PP7 with K=4 or K=5 expands automatically to cover landing + _from_wire.
+        (7, 4, 8, 0),
+        (7, 5, 10, 0),
+    ],
+)
+def test_hbm_reserve_bytes_pp8_unpacked_and_parity(
+    pp_rank, live_receives, expected_recv_transfers, expected_send_transfers
+):
+    # hidden=8192 fp32 + 5x8192 bf16 aux -> 896 MiB/transfer at 8192 rows.
+    hidden = 8192
+    num_aux = 5
+    max_rows = 8192
+    buckets = (
+        Bucketer(name="Token", buckets=[1024, 2048, 3072, 4096, 5120, 6144, 8192]),
+        Bucketer(name="Bs", buckets=[1]),
+    )
+    zero_rows = sum({1024, 2048, 3072, 4096, 5120, 6144, 8192, 1})
+    transfer = max_rows * (hidden * 4 + num_aux * hidden * 2)
+    assert transfer == 896 * (1 << 20)
+    has_prev = pp_rank > 0
+    has_next = pp_rank < 7
+    expected = (expected_recv_transfers + expected_send_transfers) * transfer + (
+        zero_rows * hidden * 4 if has_prev else 0
+    )
+
+    model = SimpleNamespace(
+        pp_transfer_dtype=torch.float32,
+        relays_pp_aux_hidden_states=True,
+    )
+    model_config = SimpleNamespace(context_len=131072, hidden_size=hidden)
+    server_args = SimpleNamespace(pp_async_batch_depth=4)
+    spec_aux_config = SpecAuxHiddenStateConfig(
+        dflash_use_aux_hidden_state=True,
+        dflash_target_layer_ids=[10, 20, 30, 40, 59],
+    )
+    env_override = (
+        tpu_envs.SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES.override(live_receives)
+        if not has_next
+        else tpu_envs.SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES.override(live_receives)
+    )
+    with (
+        tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.override(4),
+        tpu_envs.SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES.override(7),
+        env_override,
+        patch(
+            "sglang_tpu.compilation.decoder_compile_policy.forward_bucketers",
+            return_value=buckets,
+        ),
+    ):
+        kv_reserved = pp_scheduler.buffered_handoff_reserve_bytes(
+            model=model,
+            model_config=model_config,
+            model_dtype=torch.bfloat16,
+            server_args=server_args,
+            spec_aux_config=spec_aux_config,
+            pp_rank=pp_rank,
+            pp_size=8,
+        )
+    assert kv_reserved == expected
+    # Exact byte-for-byte parity with PPBufferedHandoff.reserve_bytes().
+    handoff = PPBufferedHandoff(
+        rank=pp_rank,
+        size=8,
+        pp_ranks=tuple(range(8)),
+        hidden=hidden,
+        aux_hidden=hidden,
+        num_aux=num_aux,
+        dtype=torch.float32,
+        aux_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        max_rows=max_rows,
+        depth=4,
+        max_receives=7,
+        live_receives=live_receives,
+        transport=FakeTransport(FakeNet(), pp_rank),
+    )
+    assert handoff.reserve_bytes(zero_rows) == expected
+
+
+def test_hbm_reserve_bytes_skips_unpacked_when_wire_shape_matches():
+    # 16 x 4 = 64 elements (not a multiple of 128), so _wire_shape == (16, 4)
+    # and _from_wire returns the landing tensor directly without a second buffer.
+    transfer = 16 * 4 * 4
+    got = hbm_reserve_bytes(
+        max_rows=16,
+        hidden=4,
+        num_aux=0,
+        dtype=torch.float32,
+        aux_dtype=torch.float32,
+        depth=2,
+        zero_residual_rows=0,
+        max_receives=3,
+        live_receives=3,
+        has_prev=True,
+        has_next=False,
+    )
+    assert got == 3 * transfer
+
+
+@pytest.mark.parametrize(
+    ("max_receives", "bad_live"),
+    [(7, 0), (7, 8), (4, 5), (2, -1)],
+)
+def test_live_receives_rejects_out_of_range(max_receives, bad_live):
+    with pytest.raises(ValueError, match="live_receives"):
+        hbm_reserve_bytes(
+            max_rows=64,
+            hidden=4,
+            num_aux=0,
+            dtype=torch.float32,
+            aux_dtype=torch.float32,
+            depth=2,
+            zero_residual_rows=0,
+            max_receives=max_receives,
+            live_receives=bad_live,
+        )
+    with pytest.raises(ValueError, match="live_receives"):
+        make_handoff(1, 2, FakeNet(), max_receives=max_receives, live_receives=bad_live)
+
+
+@pytest.mark.parametrize(
+    ("max_receives", "has_next", "global_env", "expected"),
+    [
+        # Default unset LAST_STAGE_LIVE_RECEIVES: None on non-last, 2 on last.
+        (7, True, None, None),
+        (7, False, None, 2),
+        # Lowering MAX_RECEIVES=1 clamps the unset default 2 to 1 without error.
+        (1, False, None, 1),
+        # Tighter global LIVE_RECEIVES=1 also clamps the unset last-stage default.
+        (7, False, 1, 1),
+        # Looser global LIVE_RECEIVES=4 still keeps the tighter default 2 on last stage.
+        (7, True, 4, 4),
+        (7, False, 4, 2),
+    ],
+)
+def test_resolve_buffered_live_receives_defaults(
+    monkeypatch, max_receives, has_next, global_env, expected
+):
+    monkeypatch.delenv("SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES", raising=False)
+    monkeypatch.delenv("SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES", raising=False)
+    ctx = (
+        tpu_envs.SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES.override(global_env)
+        if global_env is not None
+        else contextlib.nullcontext()
+    )
+    with ctx:
+        got = pp_scheduler.resolve_buffered_live_receives(
+            max_receives=max_receives,
+            has_next=has_next,
+        )
+    assert got == expected
+
+
+@pytest.mark.parametrize(
+    ("max_receives", "has_next", "global_env", "last_env", "expected"),
+    [
+        (7, True, None, None, None),
+        (7, False, None, None, None),
+        (7, True, 4, 2, 4),
+        (7, False, 4, 2, 2),
+        (7, False, 4, None, 4),
+        (7, False, None, 3, 3),
+        (7, False, None, 7, 7),
+    ],
+)
+def test_resolve_buffered_live_receives_explicit_overrides(
+    max_receives, has_next, global_env, last_env, expected
+):
+    with (
+        tpu_envs.SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES.override(global_env),
+        tpu_envs.SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES.override(last_env),
+    ):
+        got = pp_scheduler.resolve_buffered_live_receives(
+            max_receives=max_receives,
+            has_next=has_next,
+        )
+    assert got == expected
+
+
+@pytest.mark.parametrize(
+    ("has_next", "global_env", "last_env", "match"),
+    [
+        (True, 0, None, "SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES=0"),
+        (True, 8, None, "SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES=8"),
+        (False, None, 0, "SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES=0"),
+        (False, 4, 8, "SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES=8"),
+    ],
+)
+def test_resolve_buffered_live_receives_rejects_invalid(
+    has_next, global_env, last_env, match
+):
+    with (
+        tpu_envs.SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES.override(global_env),
+        tpu_envs.SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES.override(last_env),
+        pytest.raises(ValueError, match=match),
+    ):
+        pp_scheduler.resolve_buffered_live_receives(
+            max_receives=7,
+            has_next=has_next,
+        )
+
+
+@pytest.mark.parametrize(
+    ("mem_info", "need_bytes", "should_pass"),
+    [
+        ((12 << 30, 95 << 30), 7 << 30, True),
+        ({"free": 12 << 30, "total": 95 << 30}, 7 << 30, True),
+        ((6 << 30, 95 << 30), 7 << 30, False),
+        ({"free": 6 << 30, "total": 95 << 30}, 7 << 30, False),
+    ],
+)
+def test_transport_check_free_uses_get_memory_info_without_allocating(
+    mem_info, need_bytes, should_pass
+):
+    transport = Transport()
+    with (
+        patch("torch.accelerator.get_memory_info", return_value=mem_info) as mock_info,
+        patch(
+            "torch.zeros",
+            side_effect=AssertionError("check_free must not allocate torch.zeros"),
+        ),
+    ):
+        if should_pass:
+            transport.check_free(need_bytes, torch.device("cpu"))
+        else:
+            with pytest.raises(RuntimeError, match="below required"):
+                transport.check_free(need_bytes, torch.device("cpu"))
+    mock_info.assert_called_once_with(torch.device("cpu"))
+
+
+def test_transport_check_free_does_not_fallback_to_zeros_on_query_error():
+    transport = Transport()
+    with (
+        patch(
+            "torch.accelerator.get_memory_info",
+            side_effect=RuntimeError("PJRT query unavailable"),
+        ),
+        patch(
+            "torch.zeros",
+            side_effect=AssertionError("must not fall back to monolithic torch.zeros"),
+        ),
+        pytest.raises(RuntimeError, match="PJRT query unavailable"),
+    ):
+        transport.check_free(1 << 30, torch.device("cpu"))
+
+
+def test_wait_releases_wire_landing_tensors_while_callable_is_retained():
+    """event_loop_pp_disagg_prefill keeps the wait callable in pp_proxy_tensors
+    across deferred output waits and subsequent empty iterations; the wire
+    landing buffers must drop to refcount 0 once wait() unpacks them."""
+
+    class _EphemeralTransport(Transport):
+        def __init__(self):
+            super().__init__()
+            self.wire_refs: list[weakref.ref] = []
+
+        def landing_buffer(self, shape, dtype, device):
+            buf = torch.zeros(shape, dtype=dtype, device=device)
+            self.wire_refs.append(weakref.ref(buf))
+            return buf
+
+        def recv_list(self, tensors, src, tag):
+            return _Done()
+
+        def wait_landed(self, tensor):
+            pass
+
+        def flush_all(self):
+            pass
+
+        def fence(self):
+            return FakeFence([])
+
+    transport = _EphemeralTransport()
+    handoff = PPBufferedHandoff(
+        rank=1,
+        size=2,
+        pp_ranks=(10, 11),
+        hidden=HIDDEN,
+        num_aux=1,
+        dtype=torch.float32,
+        aux_dtype=torch.bfloat16,
+        device=torch.device("cpu"),
+        max_rows=64,
+        depth=2,
+        transport=transport,
+    )
+    handoff.begin_iteration(True)
+    # 64 * 4 = 256 elements -> wire shape (2, 128), distinct from (64, 4) so
+    # _from_wire produces fresh unpacked tensors and releases the wire buffers.
+    pending = handoff.post_receive(64)
+    assert len(transport.wire_refs) == 2
+    assert all(ref() is not None for ref in transport.wire_refs)
+    unpacked = pending()
+    assert tuple(unpacked["hidden_states"].shape) == (64, HIDDEN)
+    assert tuple(unpacked[AUX_HIDDEN_STATES_PROXY_KEY].shape) == (64, HIDDEN)
+    # Even while ``pending`` stays strongly referenced (as pp_proxy_tensors),
+    # the wire landing tensors must already be reclaimable.
+    gc.collect()
+    assert all(ref() is None for ref in transport.wire_refs)
+    with pytest.raises(RuntimeError, match="already awaited"):
+        pending()
+
+
+def test_warmup_merge_sorts_buckets_and_preallocates_zero_residuals():
+    first = make_handoff(0, 3, FakeNet(), max_rows=64)
+    last = make_handoff(2, 3, FakeNet(), max_rows=64)
+    flushed_rows: list[int] = []
+    last._transport.flush = lambda tensors: flushed_rows.append(
+        int(tensors[0].shape[0])
+    )
+    # Unsorted bucket input with an out-of-range bucket (128 > max_rows=64).
+    first.warmup_merge([64, 16, 32, 128])
+    last.warmup_merge([64, 16, 32, 128])
+    assert flushed_rows == [16, 32, 64]
+    assert first._zero_residuals == {}
+    assert sorted(last._zero_residuals) == [16, 32, 64]
+    for rows, zero in last._zero_residuals.items():
+        assert tuple(zero.shape) == (rows, HIDDEN)
+        assert zero._base is None
 
 
 if __name__ == "__main__":
