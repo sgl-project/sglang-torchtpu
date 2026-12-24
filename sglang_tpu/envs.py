@@ -646,6 +646,18 @@ class TpuEnvs:
     # target also makes the quarter-step chunk floor count the tokens already in
     # the step.
     SGLANG_TPU_PP_CHUNK_TARGET_MS = EnvFloat(None)
+    # Deterministic head-of-line (HOL) bypass for waiting_queue on PD prefill:
+    # when waiting_queue[0] does not fit the stage-agreed KV memory budget,
+    # promote a smaller fitting request ahead of it at most MAX_SKIPS times
+    # (0 disables the hook completely).
+    SGLANG_TPU_PREFILL_HOL_BYPASS_MAX_SKIPS = EnvInt(0)
+    # Maximum cumulative new-KV token demand of requests promoted ahead of one
+    # blocked head request, expressed as a fraction of the head's own new-KV
+    # demand (prevents bypassing requests from thrashing HBM and delaying head).
+    SGLANG_TPU_PREFILL_HOL_BYPASS_HEAD_RATIO = EnvFloat(0.25)
+    # Maximum number of waiting_queue entries after head scanned per step for a
+    # fitting HOL bypass candidate (bounds prefix-match work deterministically).
+    SGLANG_TPU_PREFILL_HOL_BYPASS_SCAN_LIMIT = EnvInt(16)
 
     # Compilation, kernels, sampling and profiling
     SGLANG_TPU_CHECK_RECOMPILATION = EnvBool(False)
