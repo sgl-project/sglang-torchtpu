@@ -36,6 +36,7 @@ or beyond ``row_lengths`` are never selected. NaNs are unsupported.
 """
 
 import functools
+import math
 from typing import Any, cast
 
 import jax
@@ -53,6 +54,9 @@ NUM_BUCKETS = 256
 # memory). Parts up to this long are double-buffered across waves; a longer part
 # (up to twice this) fills the whole buffer and is fetched single-buffered.
 MAX_SLICE_WORDS = 32 * 1024
+# Largest slice whose key, column and block-max copies fit tile memory beside two
+# slice buffers.
+COMPACT_MAX_SLICE_WORDS = 26 * 1024
 # Width step of the short-row buckets.
 SHORT_ROW_BUCKET = 4096
 # Long-row bucket widths are 3 * 2**m and 4 * 2**m times this.
@@ -97,6 +101,9 @@ def _topk_body(
     meta_vmem,
     slices_vmem,
     slice_sems,
+    cand_vmem,
+    cols_vmem,
+    maxv_vmem,
     *,
     b: int,
     n: int,
@@ -106,10 +113,16 @@ def _topk_body(
     num_waves: int,
     write_empty: bool,
     return_scores: bool,
+    compact: bool = False,
     local_idxs_hbm: Any = None,
     row_stride: int | None = None,
+    maxima_hbm: Any = None,
+    maxima_slice: int = 0,  # maxima_hbm words per slice
 ):
     dcp_merge = local_idxs_hbm is not None
+    # The slice that writes the row out: the last one, usually the least full,
+    # when the candidate buffers can stage all p lists.
+    merger = p - 1 if compact and p > 1 and slice_len >= p * k else 0
     num_subcores = 16
     num_sc_cores = 2
     core = lax.axis_index("core")
@@ -213,12 +226,163 @@ def _topk_body(
 
         return plsc.parallel_loop(0, bound, unroll=2, carry=jnp.int32(0))(body)
 
+    def block_maxima(scores_vmem, walk_chunks):
+        """Lane-wise maxima of the keys over blocks of 16 chunks, to maxv_vmem.
+
+        Each lane of a block is the largest of 16 keys no other lane or block sees.
+        """
+        num_blocks = jnp.right_shift(walk_chunks + 15, 4)
+
+        def pad(c):
+            scores_vmem[pl.ds(c * LANES, LANES)] = jnp.full(
+                (LANES,), BITS_NEG_INF, jnp.int32
+            )
+
+        plsc.parallel_loop(walk_chunks, num_blocks * 16)(pad)
+
+        def body(j):
+            # Float max on the raw words: same order as the keys (NaNs unsupported).
+            vals = [
+                lax.bitcast_convert_type(
+                    scores_vmem[pl.ds((j * 16 + u) * LANES, LANES)], jnp.float32
+                )
+                for u in range(16)
+            ]
+            while len(vals) > 1:
+                vals = [jnp.maximum(a, b) for a, b in zip(vals[::2], vals[1::2])]
+            maxv_vmem[pl.ds(j * LANES, LANES)] = monotone_key(
+                lax.bitcast_convert_type(vals[0], jnp.int32)
+            )
+
+        plsc.parallel_loop(0, num_blocks, unroll=2)(body)
+        return num_blocks
+
+    def candidate_bound(num_blocks, active, first, src=None):
+        """A key below the row's k-th largest, from the k-th largest block maximum.
+
+        k block maxima are k distinct keys at or above it; the bound is the low
+        edge of its 17-bit prefix, or -inf when the row has fewer than k blocks.
+        The first wave finds the prefix in two byte levels; later waves in one,
+        over 256 17-bit units around the previous wave's (a miss above loosens
+        the bound, a miss below drops it to -inf). ``src`` holds raw float maxima
+        to read in place of maxv_vmem's keys.
+        """
+        hint_off = _cdiv(slice_len, 16)
+        hint = vec_at(maxv_vmem, hint_off)
+        near_lo = hint - jnp.int32(NUM_BUCKETS // 2)
+        hist_bound = NUM_BUCKETS // LANES
+
+        def hist(to_bucket, lo_excl, hi_incl, on):
+            def body(j):
+                if src is None:
+                    key = maxv_vmem[pl.ds(j * LANES, LANES)]
+                else:
+                    key = monotone_key(src[pl.ds(j * LANES, LANES)])
+                hist_add(to_bucket(key), (key > lo_excl) & (key <= hi_incl))
+
+            zero_hist(jnp.where(on, hist_bound, 0))
+            plsc.parallel_loop(0, jnp.where(on, num_blocks, 0), unroll=2)(body)
+
+        def first_bucket(key):
+            top_byte = jnp.right_shift(key, L0_SHIFT) + jnp.int32(NUM_BUCKETS // 2)
+            near = jnp.clip(jnp.right_shift(key, 17) - near_lo, 0, NUM_BUCKETS - 1)
+            return jnp.where(first, top_byte, near)
+
+        top = jnp.int32(np.iinfo(np.int32).max)
+        hist(first_bucket, neg_inf_key, top, jnp.bool_(True))
+        sync_and_reduce_hist(0, active)
+        total = scan_glob(hist_bound)
+        b0 = find_bucket(hist_bound, total - k)
+        quota = k - (total - vec_at(glob_vmem, b0))
+        prefix = b0 - jnp.int32(NUM_BUCKETS // 2)
+        lo_excl, hi_incl = key_window(prefix, jnp.int32(L0_SHIFT))
+        hist(
+            lambda key: jnp.bitwise_and(jnp.right_shift(key, 16), 0xFF),
+            lo_excl,
+            hi_incl,
+            first,
+        )
+        sync_and_reduce_hist(1, active & first)
+        sub_total = scan_glob(jnp.where(first, hist_bound, 0))
+        b1 = find_bucket(jnp.where(first, hist_bound, 0), sub_total - quota)
+        p17 = jnp.where(
+            first,
+            jnp.right_shift(jnp.left_shift(prefix, 8) | b1, 1),
+            near_lo + b0,
+        )
+        new_hint = jnp.where(
+            first | ((b0 > 0) & (b0 < NUM_BUCKETS - 1)),
+            p17,
+            jnp.where(b0 == 0, near_lo, hint + jnp.int32(NUM_BUCKETS // 2)),
+        )
+        maxv_vmem[pl.ds(hint_off, LANES)] = jnp.broadcast_to(
+            jnp.where(first | (total >= k), new_hint, hint), (LANES,)
+        )
+        bound, _ = key_window(p17, jnp.int32(17))
+        return jnp.where((total >= k) & (first | (b0 > 0)), bound, neg_inf_key)
+
+    def compact_candidates(scores_vmem, walk_chunks, bound, lo):
+        """Copies the keys above bound, in order, to cand_vmem and their columns
+        to cols_vmem; returns the chunk count. Later passes walk only these."""
+        col0 = 0 if p == 1 else lo
+        # Float compare against the next key up: a superset (+0 >= -0) is fine.
+        fbound = lax.bitcast_convert_type(
+            monotone_key(jnp.full((LANES,), bound + 1, jnp.int32)), jnp.float32
+        )
+
+        def body(i, woff):
+            raw = scores_vmem[pl.ds(i * LANES, LANES)]
+            sel = lax.bitcast_convert_type(raw, jnp.float32) >= fbound
+            plsc.store_compressed(cand_vmem.at[pl.ds(woff, LANES)], raw, mask=sel)
+            plsc.store_compressed(
+                cols_vmem.at[pl.ds(woff, LANES)], col0 + i * LANES + lane_iota, mask=sel
+            )
+            return woff + plsc.all_reduce_population_count(sel)[0]
+
+        m = plsc.parallel_loop(0, walk_chunks, unroll=SCAN_UNROLL, carry=jnp.int32(0))(
+            body
+        )
+        tail = jnp.right_shift(m, 4) * LANES
+
+        @pl.when(jnp.bitwise_and(m, LANES - 1) != 0)
+        def _():
+            cand_vmem[pl.ds(tail, LANES)] = jnp.where(
+                tail + lane_iota < m,
+                cand_vmem[pl.ds(tail, LANES)],
+                jnp.int32(BITS_NEG_INF),
+            )
+
+        return _cdiv_dyn(m)
+
+    def candidate_hist0(walk_chunks, bound, rel):
+        """Turns the candidates into keys and takes their first histogram.
+
+        With rel, bucket j < 255 holds the keys j 16-bit units above the bound and
+        bucket 255 everything from 255 units up; else the usual top-byte buckets.
+        """
+        base = bound + 1
+
+        def body(i):
+            key = monotone_key(cand_vmem[pl.ds(i * LANES, LANES)])
+            cand_vmem[pl.ds(i * LANES, LANES)] = key
+            units = lax.shift_right_logical(key - base, jnp.int32(16))
+            bucket = jnp.where(
+                rel,
+                jnp.minimum(units, NUM_BUCKETS - 1),
+                jnp.right_shift(key, L0_SHIFT) + jnp.int32(NUM_BUCKETS // 2),
+            )
+            hist_add(bucket, key > bound)
+
+        zero_hist(NUM_BUCKETS // LANES)
+        plsc.parallel_loop(0, walk_chunks, unroll=SCAN_UNROLL)(body)
+
     def _run_step(
         scores_vmem,
         len_slice_vmem,
         out_vmem: Any = None,
         keys_vmem: Any = None,
         local_idxs_vmem: Any = None,
+        maxima_vmem: Any = None,
         *,
         w: Any = None,
         row_len: Any = None,
@@ -269,7 +433,29 @@ def _topk_body(
                 bucket = jnp.right_shift(key, L0_SHIFT) + jnp.int32(NUM_BUCKETS // 2)
                 hist_add(bucket, key > neg_inf_key)
 
-            plsc.parallel_loop(0, walk_chunks, unroll=SCAN_UNROLL)(hist0_body)
+            if not compact:
+                plsc.parallel_loop(0, walk_chunks, unroll=SCAN_UNROLL)(hist0_body)
+
+        if compact:
+            # The radix select below then runs on the keys above a lower bound of
+            # the k-th largest: same counts above it, so the same selection.
+            if maxima_vmem is None:
+                bound = candidate_bound(
+                    block_maxima(scores_vmem, walk_chunks), active, first=w == 0
+                )
+            else:
+                # Only the 2048-key blocks (8 vectors) wholly inside the row count.
+                full = jnp.right_shift(row_eff_len, 11) * 8 - s * (maxima_slice // 16)
+                bound = candidate_bound(
+                    jnp.clip(full, 0, maxima_slice // 16),
+                    active,
+                    first=w == 0,
+                    src=maxima_vmem,
+                )
+            walk_chunks = compact_candidates(scores_vmem, walk_chunks, bound, lo)
+            scores_vmem = cand_vmem
+            rel = (bound > neg_inf_key) & (jnp.bitwise_and(bound + 1, 0xFFFF) == 0)
+            candidate_hist0(walk_chunks, bound, rel)
 
         sync_and_reduce_hist(0, active)
 
@@ -286,12 +472,30 @@ def _topk_body(
         prefix = b_star - jnp.int32(NUM_BUCKETS // 2)
         shift = jnp.int32(L0_SHIFT)
         done = keep_all | (quota == cnt)
-
-        for lvl_idx, (lvl_shift, lvl_mask) in enumerate(REFINEMENT_LEVELS, start=1):
-            hist_bound = jnp.where(done, 0, NUM_BUCKETS // LANES)
-            zero_hist(hist_bound)
-            active_walk = jnp.where(done, 0, walk_chunks)
+        top_key = jnp.int32(np.iinfo(np.int32).max)
+        lo_excl, hi_incl = key_window(prefix, shift)
+        floor_excl = neg_inf_key
+        levels = [
+            (lvl_shift, lvl_mask, True) for lvl_shift, lvl_mask in REFINEMENT_LEVELS
+        ]
+        if compact:
+            # Relative buckets: below 255 a 16-bit prefix, else the window from 255
+            # units up, refined from its top byte (an extra level, skipped otherwise).
+            clamp = rel & (b_star == NUM_BUCKETS - 1)
+            prefix = jnp.where(rel, jnp.right_shift(bound + 1, 16) + b_star, prefix)
+            shift = jnp.where(rel, jnp.int32(16), shift)
+            floor_excl = jnp.where(clamp, bound + (b_star << 16), bound)
             lo_excl, hi_incl = key_window(prefix, shift)
+            lo_excl = jnp.maximum(lo_excl, floor_excl)
+            hi_incl = jnp.where(clamp, top_key, hi_incl)
+            levels = [(L0_SHIFT, 0xFF, clamp), (16, 0xFF, clamp | ~rel)] + levels[1:]
+
+        for lvl_idx, (lvl_shift, lvl_mask, needed) in enumerate(levels, start=1):
+            on = needed & ~done
+            hist_bound = jnp.where(on, NUM_BUCKETS // LANES, 0)
+            zero_hist(hist_bound)
+            active_walk = jnp.where(on, walk_chunks, 0)
+            top_byte = lvl_shift == L0_SHIFT
 
             def ref_body(
                 i,
@@ -299,17 +503,23 @@ def _topk_body(
                 lvl_mask=lvl_mask,
                 lo_excl=lo_excl,
                 hi_incl=hi_incl,
+                top_byte=top_byte,
             ):
                 key = scores_vmem[pl.ds(i * LANES, LANES)]
                 match = (key > lo_excl) & (key <= hi_incl)
-                bucket = jnp.bitwise_and(
-                    jnp.right_shift(key, lvl_shift), jnp.int32(lvl_mask)
-                )
+                if top_byte:
+                    bucket = jnp.right_shift(key, L0_SHIFT) + jnp.int32(
+                        NUM_BUCKETS // 2
+                    )
+                else:
+                    bucket = jnp.bitwise_and(
+                        jnp.right_shift(key, lvl_shift), jnp.int32(lvl_mask)
+                    )
                 hist_add(bucket, match)
 
             plsc.parallel_loop(0, active_walk, unroll=SCAN_UNROLL)(ref_body)
 
-            sync_and_reduce_hist(lvl_idx % 2, ~done)
+            sync_and_reduce_hist(lvl_idx % 2, on)
 
             sub_total = scan_glob(hist_bound)
             b2 = find_bucket(hist_bound, sub_total - quota)
@@ -319,16 +529,21 @@ def _topk_body(
             cnt2 = cum_at2 - cum_lo2
             quota2 = quota - c_above2
 
-            width = shift - lvl_shift
-            new_prefix = jnp.left_shift(prefix, width) | b2
-            new_done = done | (quota2 == cnt2) | (quota2 == 0)
+            if top_byte:
+                new_prefix = b2 - jnp.int32(NUM_BUCKETS // 2)
+            else:
+                new_prefix = jnp.left_shift(prefix, shift - lvl_shift) | b2
+            new_lo, new_hi = key_window(new_prefix, jnp.int32(lvl_shift))
+            new_done = (quota2 == cnt2) | (quota2 == 0)
 
-            prefix = jnp.where(done, prefix, new_prefix)
-            shift = jnp.where(done, shift, jnp.int32(lvl_shift))
-            c_hi = jnp.where(done, c_hi, c_hi + c_above2)
-            quota = jnp.where(done, quota, quota2)
-            cnt = jnp.where(done, cnt, cnt2)
-            done = new_done
+            prefix = jnp.where(on, new_prefix, prefix)
+            shift = jnp.where(on, jnp.int32(lvl_shift), shift)
+            lo_excl = jnp.where(on, jnp.maximum(new_lo, floor_excl), lo_excl)
+            hi_incl = jnp.where(on, new_hi, hi_incl)
+            c_hi = jnp.where(on, c_hi + c_above2, c_hi)
+            quota = jnp.where(on, quota2, quota)
+            cnt = jnp.where(on, cnt2, cnt)
+            done = done | (on & new_done)
 
         def fill_body(i):
             rowbuf_vmem[pl.ds(i * LANES, LANES)] = jnp.full((LANES,), -1, jnp.int32)
@@ -342,10 +557,9 @@ def _topk_body(
                 k // LANES if dcp_merge else jnp.where(total < k, k // LANES, 0)
             )
         else:
-            fill_bound = jnp.where((s == 0) & (total < k), k // LANES, 0)
+            fill_bound = jnp.where((s == merger) & (total < k), k // LANES, 0)
         plsc.parallel_loop(0, fill_bound, unroll=4)(fill_body)
 
-        lo_excl, hi_incl = key_window(prefix, shift)
         if p == 1:
             my_take = jnp.where(keep_all, 0, quota)
             take_all_ties = keep_all | (my_take >= cnt)
@@ -405,6 +619,8 @@ def _topk_body(
             if dcp_merge:
                 col_offset = local_idxs_vmem[pl.ds(i * LANES, LANES)]
                 sel = sel & (col_offset >= 0)
+            elif compact:
+                col_offset = cols_vmem[pl.ds(i * LANES, LANES)]
             else:
                 col_offset = (
                     i * LANES + lane_iota if p == 1 else lo + i * LANES + lane_iota
@@ -485,7 +701,7 @@ def _topk_body(
             chunks_s = _cdiv_dyn(m_s)
             aligned_m_s = pl.multiple_of(chunks_s * LANES, LANES)
 
-            @pl.when(active & (s > 0) & (chunks_s > 0))
+            @pl.when(active & (s != merger) & (chunks_s > 0))
             def _():
                 base_off = pl.multiple_of((w_slot * num_subcores + sub) * k, LANES)
                 pltpu.sync_copy(
@@ -502,7 +718,7 @@ def _topk_body(
 
             should_write = active & (jnp.bool_(write_empty) | (row_eff_len > 0))
 
-            @pl.when((s == 0) & should_write)
+            @pl.when((s == merger) & should_write)
             def _():
                 grp_cnt_off = pl.multiple_of(
                     (w_slot * num_subcores + group_base) * LANES, LANES
@@ -513,6 +729,84 @@ def _topk_body(
                 )
 
                 all_true = jnp.ones((LANES,), dtype=jnp.bool_)
+
+                def append(src_idx, src_key, m_t, woff):
+                    full_chunks = jnp.right_shift(m_t, 4)
+
+                    def append_full(c):
+                        dst = pl.ds(woff + c * LANES, LANES)
+                        src = pl.ds(c * LANES, LANES)
+                        plsc.store_compressed(
+                            rowbuf_vmem.at[dst], src_idx[src], mask=all_true
+                        )
+                        if return_scores:
+                            plsc.store_compressed(
+                                keybuf_vmem.at[dst], src_key[src], mask=all_true
+                            )
+
+                    plsc.parallel_loop(0, full_chunks, unroll=4)(append_full)
+                    tail_sel = lane_iota < jnp.bitwise_and(m_t, LANES - 1)
+                    dst = pl.ds(woff + full_chunks * LANES, LANES)
+                    src = pl.ds(full_chunks * LANES, LANES)
+                    plsc.store_compressed(
+                        rowbuf_vmem.at[dst], src_idx[src], mask=tail_sel
+                    )
+                    if return_scores:
+                        plsc.store_compressed(
+                            keybuf_vmem.at[dst], src_key[src], mask=tail_sel
+                        )
+
+                def gather_all_at_once():
+                    """Every slice's picks staged in the candidate buffers (dead by
+                    now), the peers' with DMAs in flight together, then appended in
+                    slice order."""
+                    counts = [vec_at(peer_hist_vmem, t * LANES) for t in range(p)]
+
+                    def stage_own(c):
+                        own = pl.ds(merger * k + c * LANES, LANES)
+                        cand_vmem[own] = rowbuf_vmem[pl.ds(c * LANES, LANES)]
+                        if return_scores:
+                            cols_vmem[own] = keybuf_vmem[pl.ds(c * LANES, LANES)]
+
+                    plsc.parallel_loop(0, _cdiv_dyn(m_s), unroll=4)(stage_own)
+
+                    @functools.partial(pl.run_scoped, sem=pltpu.SemaphoreType.DMA(()))
+                    def _(sem):
+                        copies = []
+                        for t, m_t in enumerate(counts):
+                            if t == merger:
+                                continue
+                            n_t = pl.multiple_of(_cdiv_dyn(m_t) * LANES, LANES)
+                            src = pl.ds(
+                                pl.multiple_of(
+                                    (w_slot * num_subcores + group_base + t) * k, LANES
+                                ),
+                                n_t,
+                            )
+                            dst = pl.ds(t * k, n_t)
+                            pairs = [(shared_idx_vmem, cand_vmem)]
+                            if return_scores:
+                                pairs.append((shared_key_vmem, cols_vmem))
+                            for src_ref, dst_ref in pairs:
+                                copy = pltpu.make_async_copy(
+                                    src_ref.at[src], dst_ref.at[dst], sem
+                                )
+                                copies.append((m_t > 0, copy))
+                        for live, copy in copies:
+                            pl.when(live)(copy.start)
+                        for live, copy in copies:
+                            pl.when(live)(copy.wait)
+
+                    woff = jnp.int32(0)
+                    for t, m_t in enumerate(counts):
+                        off = t * k
+                        append(
+                            cand_vmem.at[pl.ds(off, k + LANES)],
+                            cols_vmem.at[pl.ds(off, k + LANES)],
+                            m_t,
+                            woff,
+                        )
+                        woff = woff + m_t
 
                 def gather_peer(t, woff):
                     m_t = vec_at(peer_hist_vmem, t * LANES)
@@ -568,7 +862,10 @@ def _topk_body(
 
                     return woff + m_t
 
-                plsc.parallel_loop(1, p, unroll=1, carry=m_s)(gather_peer)
+                if merger:
+                    gather_all_at_once()
+                else:
+                    plsc.parallel_loop(1, p, unroll=1, carry=m_s)(gather_peer)
 
                 out_off = pl.multiple_of(row * k, LANES)
                 pltpu.sync_copy(
@@ -634,6 +931,37 @@ def _topk_body(
         pltpu.sync_copy(rowbuf_vmem.at[pl.ds(0, k)], out_hbm.at[pl.ds(out_off, k)])
         if return_scores:
             pltpu.sync_copy(keybuf_vmem.at[pl.ds(0, k)], keys_hbm.at[pl.ds(out_off, k)])
+
+    if maxima_hbm is not None:
+        buf_count = 1 if (num_waves == 1 or slice_len > MAX_SLICE_WORDS) else 2
+
+        def pipeline_step_coop(scores_vmem, len_slice_vmem, maxima_vmem):
+            _run_step(scores_vmem, len_slice_vmem, None, None, None, maxima_vmem)
+
+        in_specs = (
+            pl.BlockSpec(
+                (slice_len,),
+                lambda w: (w * cores_per_chip + flat,),
+                pipeline_mode=pl.Buffered(buf_count),
+            ),
+            pl.BlockSpec(
+                (LANES,),
+                lambda w: (w * cores_per_chip + flat,),
+                pipeline_mode=pl.Buffered(buf_count),
+            ),
+            pl.BlockSpec(
+                (maxima_slice,),
+                lambda w: (w * cores_per_chip + flat,),
+                pipeline_mode=pl.Buffered(buf_count),
+            ),
+        )
+        pltpu.emit_pipeline(
+            pipeline_step_coop,
+            grid=(num_waves,),
+            in_specs=in_specs,
+            out_specs=(),
+        )(scores_hbm, lengths_hbm, maxima_hbm)
+        return
 
     # Each row is split over its group's p subcores by its OWN length, not by
     # the width of the score matrix: rows are usually far shorter than
@@ -769,6 +1097,8 @@ def _sc_topk_direct(
     return_scores: bool = True,
     scheduling_group_id: int | None = None,
     width: int | None = None,
+    compact: bool | None = None,
+    block_maxima: jax.Array | None = None,  # f32 | i32[b, >= n // 16]
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Single-stage SparseCore top-k on 32 subcores.
 
@@ -777,12 +1107,20 @@ def _sc_topk_direct(
     process a row using a shared global histogram in ``VMEM_SHARED``.
 
     ``scores`` may be f32 or the same values already bitcast to i32; the kernel
-    compares raw bits either way.
+    compares raw bits either way. A 3-D ``[b, n // 128, 128]`` table is read as
+    its flat words when it needs no padding, with no 2-D relayout.
 
     ``width`` < n: top-k over each row's first ``width`` words, read in place at
     the row stride ``n`` (no XLA slice of the rows; see strided_reads_fit).
+
+    ``block_maxima`` (used by the compact path only): word ``128 * j + l`` of a
+    row is at most the largest of the row's keys ``2048 * j + 128 * m + l``
+    (m < 16), as the scoring kernel can leave them; the candidate bound then
+    reads these instead of a pass over the scores. Blocks reaching past the row
+    length are skipped, so a row may carry padding words past ``n // 16``; its
+    width must split into ``p`` slices of whole 16-word vectors.
     """
-    b, row_stride = scores.shape
+    b, row_stride = scores.shape[0], math.prod(scores.shape[1:])
     n = row_stride if width is None else width
     info = pltpu.get_tpu_info()
     sc = info.sparse_core
@@ -798,6 +1136,15 @@ def _sc_topk_direct(
     slice_len = _align_to(n // p, LANES)
     num_waves = _cdiv(b, groups_per_chip)
     padded_b = num_waves * groups_per_chip
+    # Off for unpartitioned rows (too few blocks for the bound), slices past
+    # COMPACT_MAX_SLICE_WORDS and the DCP merge.
+    compact = (
+        (_compact_candidates() if compact is None else compact)
+        and local_idxs is None
+        and p > 1
+        and slice_len <= COMPACT_MAX_SLICE_WORDS
+        and slice_len % (16 * 16) == 0
+    )
     strided = width is not None
     if strided:
         assert local_idxs is None and strided_reads_fit(row_stride, width, p)
@@ -807,14 +1154,26 @@ def _sc_topk_direct(
         pad_b = 0 if (p == 1 and local_idxs is None) else (padded_b - b)
         pad_n = slice_len * p - n
         if pad_b > 0 or pad_n > 0:
-            words = jnp.pad(words, ((0, pad_b), (0, pad_n)))
+            words = jnp.pad(words.reshape(b, n), ((0, pad_b), (0, pad_n)))
+    maxima_words = None
+    if compact and block_maxima is not None and not strided:
+        maxima_words = block_maxima.reshape(b, -1)
+        m_words = maxima_words.shape[1]
+        assert m_words >= n // 16 and m_words % (p * LANES) == 0, block_maxima.shape
+        if maxima_words.dtype != jnp.int32:
+            maxima_words = jax.lax.bitcast_convert_type(maxima_words, jnp.int32)
+        if pad_b > 0:
+            maxima_words = jnp.pad(maxima_words, ((0, pad_b), (0, 0)))
+        maxima_words = maxima_words.reshape(-1)
 
     lengths = jnp.pad(row_lengths.astype(jnp.int32), (0, padded_b - b))
-    wave_loop = local_idxs is None
+    wave_loop = local_idxs is None and maxima_words is None
     if wave_loop:
         # One flat copy, padded for the 16-lane reads at its end.
         lengths_in = jnp.pad(lengths, (0, LANES))
     else:
+        if p > 1:
+            lengths = jnp.repeat(lengths, p)
         lengths_in = jnp.pad(lengths[:, None], ((0, 0), (0, LANES - 1))).reshape(-1)
 
     extra_inputs = ()
@@ -863,6 +1222,11 @@ def _sc_topk_direct(
         if wave_loop
         else None,  # slices_vmem
         pltpu.SemaphoreType.DMA((2,)) if wave_loop else None,  # slice_sems
+        pltpu.VMEM((slice_len + LANES,), jnp.int32) if compact else None,  # cand_vmem
+        pltpu.VMEM((slice_len + LANES,), jnp.int32) if compact else None,  # cols_vmem
+        pltpu.VMEM((_cdiv(slice_len, 16) + LANES,), jnp.int32)
+        if compact
+        else None,  # maxv_vmem
     )
 
     body_fn = functools.partial(
@@ -876,12 +1240,23 @@ def _sc_topk_direct(
         write_empty=write_empty,
         return_scores=return_scores,
         row_stride=row_stride if strided else None,
+        compact=compact,
     )
     if local_idxs is not None:
         orig_body = body_fn
 
         def body_fn(scores, lengths, idx, *rest):
             return orig_body(scores, lengths, *rest, local_idxs_hbm=idx)
+
+    elif maxima_words is not None:
+        orig_body = body_fn
+
+        def body_fn(scores, lengths, maxima, *rest):
+            return orig_body(
+                scores, lengths, *rest, maxima_hbm=maxima, maxima_slice=m_words // p
+            )
+
+        extra_inputs = (maxima_words,)
 
     out = pl.kernel(
         body_fn,
@@ -969,13 +1344,19 @@ def sparsecore_topk(
     width branch. A caller that selects a slice of a larger batch's rows
     passes the larger batch's longest row, so every row runs the same branch
     (same width, same tie-breaking) as in the unsliced call.
+
+    ``scores`` may also be ``[b, n // 128, 128]`` as a TensorCore kernel writes
+    it: the partitioned path then reads its flat words without a 2-D relayout.
     """
     del stage2_scheduling_group_id
-    if scores.ndim != 2:
-        raise ValueError(f"scores must be 2D, got {scores.shape}")
+    if scores.ndim == 3 and scores.shape[-1] == 128:
+        b, n = scores.shape[0], scores.shape[1] * 128
+    elif scores.ndim == 2:
+        b, n = scores.shape
+    else:
+        raise ValueError(f"scores must be 2D or [b, n // 128, 128], got {scores.shape}")
     if scores.dtype not in (jnp.float32, jnp.int32):
         raise ValueError(f"scores must be f32 or i32, got {scores.dtype}")
-    b, n = scores.shape
     if n % LANES != 0:
         raise ValueError(f"{n=} must be a multiple of {LANES}")
     if k % LANES != 0 or not 0 < k <= 4096:
@@ -1053,6 +1434,13 @@ def _width_buckets(b: int, n: int, k: int) -> list[tuple[int, int]]:
             if MAX_SLICE_WORDS < c * LONG_ROW_BUCKET << m <= n - MAX_SLICE_WORDS
         )
     return [(w, _pick_partition(b, w, k)) for w in widths]
+
+
+def _compact_candidates() -> bool:
+    # Read at trace time; a process keeps one value.
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_SCTOPK_COMPACT.get()
 
 
 def _short_rows_fast_path() -> bool:
