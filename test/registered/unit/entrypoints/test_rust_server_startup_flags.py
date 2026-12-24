@@ -28,17 +28,37 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class _FakeListener:
-    """Stands in for the Rust listener: records `/generate` bodies and answers
-    them with `status`, or never within a test (`hang`). With `api_key`,
-    `/generate` answers 401 without `Authorization: Bearer <api_key>`, as the
-    listener's auth layer does."""
+    """Stands in for the Rust listener: records `/generate` and
+    `/abort_request` bodies, and answers `/generate` with `status`, or never
+    within a test (`hang`); a streamed one with `events` as server-sent
+    events, then `[DONE]` unless `done` is false; `/server_info` with
+    `server_info`. `statuses` sets other paths' statuses. With `api_key`,
+    `/generate` and `/server_info` answer 401 without
+    `Authorization: Bearer <api_key>`, and `/abort_request` without the
+    admin key, else the API key, as the listener's auth layer does."""
 
-    def __init__(self, api_key=None, status=200, hang=False):
+    def __init__(
+        self,
+        api_key=None,
+        admin_api_key=None,
+        status=200,
+        hang=False,
+        events=(),
+        done=True,
+        server_info=None,
+        statuses=None,
+    ):
         self.generated = []
+        self.aborted = []
         self.authorizations = []
         self.api_key = api_key
+        self.admin_api_key = admin_api_key
         self.status = status
         self.hang = hang
+        self.events = events
+        self.done = done
+        self.server_info = server_info
+        self.statuses = statuses or {}
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -51,18 +71,46 @@ class _FakeListener:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _authorized(self):
+                authorization = self.headers.get("Authorization")
+                owner.authorizations.append((self.path, authorization))
+                key = owner.api_key
+                if self.path == "/abort_request":
+                    key = owner.admin_api_key or owner.api_key
+                if key and authorization != f"Bearer {key}":
+                    self._reply(401, b'{"error": "Unauthorized"}')
+                    return False
+                return True
+
+            def do_GET(self):
+                if self._authorized():
+                    self._reply(
+                        owner.statuses.get(self.path, 200),
+                        json.dumps(owner.server_info).encode(),
+                    )
+
             def do_POST(self):
                 length = int(self.headers["Content-Length"])
                 body = json.loads(self.rfile.read(length))
-                authorization = self.headers.get("Authorization")
-                owner.authorizations.append(authorization)
-                if owner.api_key and authorization != f"Bearer {owner.api_key}":
-                    self._reply(401, b'{"error": "Unauthorized"}')
+                if not self._authorized():
+                    return
+                if self.path == "/abort_request":
+                    owner.aborted.append(body)
+                    self._reply(owner.statuses.get(self.path, 200))
                     return
                 owner.generated.append(body)
                 if owner.hang:
                     time.sleep(5)
-                self._reply(owner.status, b'{"text": ""}')
+                if not body.get("stream") or owner.status != 200:
+                    self._reply(owner.status, b'{"text": ""}')
+                    return
+                # No Content-Length: the body ends when the connection closes.
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                events = [json.dumps(event) for event in owner.events]
+                for event in events + (["[DONE]"] if owner.done else []):
+                    self.wfile.write(f"data: {event}\n\n".encode())
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.httpd.server_address[1]
@@ -93,6 +141,9 @@ def registered_warmup():
         warmup_registry._rust_server_warmups.discard(name)
 
 
+_CONTEXT_LEN = 4096
+
+
 def _launch(
     port,
     parallel=None,
@@ -110,7 +161,9 @@ def _launch(
     follows the launch."""
     scheduler = SimpleNamespace(
         server_args=SimpleNamespace(),
-        model_config=SimpleNamespace(is_multimodal=False, is_generation=True),
+        model_config=SimpleNamespace(
+            is_multimodal=False, is_generation=True, context_len=_CONTEXT_LEN
+        ),
     )
     with (
         get_context().override_server_args(host="127.0.0.1", port=port, **overrides),
@@ -213,21 +266,29 @@ def test_warmups_release_health_on_the_wrapped_base_server(listener, registered_
 
 
 @pytest.mark.parametrize(
-    ("api_key", "admin_api_key"), [("sk-api", None), (None, "sk-admin")]
+    ("api_key", "admin_api_key"),
+    [("sk-api", None), (None, "sk-admin"), ("sk-api", "sk-admin")],
 )
 def test_warmups_pass_the_api_key_auth(registered_warmup, api_key, admin_api_key):
-    """`/generate` needs `--api-key` (the admin key does not unlock it), so a
-    warmup without the key would get 401 and hold health forever."""
+    """`/generate` and `/server_info` need `--api-key` (the admin key does not
+    unlock them), and `/abort_request` the admin key when there is one, so a
+    warmup without the right key would get 401 and hold health forever."""
 
     async def one(mode, tokenizer_manager):
         await tokenizer_manager.generate_request(
             GenerateReqInput(input_ids=[1]), None
         ).__anext__()
+        await tokenizer_manager.get_internal_state()
+        tokenizer_manager.abort_request("rid-1")
 
     registered_warmup("rust_test_auth", one, rust_server=True)
-    listener = _FakeListener(api_key=api_key)
+    listener = _FakeListener(
+        api_key=api_key,
+        admin_api_key=admin_api_key,
+        server_info={"internal_states": []},
+    )
     try:
-        server_cls, _ = _launch(
+        server_cls, fail_startup = _launch(
             listener.port,
             warmups="rust_test_auth",
             api_key=api_key,
@@ -236,9 +297,96 @@ def test_warmups_pass_the_api_key_auth(registered_warmup, api_key, admin_api_key
     finally:
         listener.close()
 
+    fail_startup.assert_not_called()
     assert listener.generated == [{"input_ids": [1]}]
-    assert listener.authorizations == [f"Bearer {api_key}" if api_key else None]
+    assert listener.aborted == [{"rid": "rid-1", "abort_all": False}]
+    bearer = lambda key: f"Bearer {key}" if key else None
+    assert listener.authorizations == [
+        ("/generate", bearer(api_key)),
+        ("/server_info", bearer(api_key)),
+        ("/abort_request", bearer(admin_api_key or api_key)),
+    ]
     server_cls.return_value.finish_custom_warmups.assert_called_once_with()
+
+
+def test_streamed_warmup_requests_yield_each_event(listener, registered_warmup):
+    """A streamed request reaches `/generate` with its rid and logprob fields
+    and yields each server-sent event until `[DONE]`, an event larger than
+    aiohttp's line limit included."""
+    listener.events = [{"text": "a"}, {"text": "b" * 300_000}, {"text": "c"}]
+    chunks = []
+
+    async def streamed(mode, tokenizer_manager):
+        request = GenerateReqInput(
+            rid="warmup-1",
+            input_ids=[1, 2],
+            sampling_params={"max_new_tokens": 3, "stream_interval": 1},
+            stream=True,
+            return_logprob=True,
+            top_logprobs_num=3,
+        )
+        async for chunk in tokenizer_manager.generate_request(request, None):
+            chunks.append(chunk)
+
+    registered_warmup("rust_test_stream", streamed, rust_server=True)
+    server_cls, fail_startup = _launch(listener.port, warmups="rust_test_stream")
+
+    fail_startup.assert_not_called()
+    assert listener.generated == [
+        {
+            "rid": "warmup-1",
+            "input_ids": [1, 2],
+            "sampling_params": {"max_new_tokens": 3, "stream_interval": 1},
+            "stream": True,
+            "return_logprob": True,
+            "top_logprobs_num": 3,
+        }
+    ]
+    assert chunks == listener.events
+    server_cls.return_value.finish_custom_warmups.assert_called_once_with()
+
+
+def test_warmups_read_the_tokenizer_managers_model_facts(listener, registered_warmup):
+    """The client stands in for `TokenizerManager`'s model facts and its
+    internal state: each DP rank's `/server_info` state over the top-level
+    server arguments, as Python's internal state carries both."""
+    listener.server_info = {
+        "page_size": 64,
+        "max_total_num_tokens": 1000,
+        "internal_states": [
+            {"effective_max_running_requests_per_dp": 8, "memory_usage": {"a": 1}},
+            {"effective_max_running_requests_per_dp": 4, "page_size": 32},
+        ],
+    }
+    seen = {}
+
+    async def facts(mode, tokenizer_manager):
+        seen["states"] = await tokenizer_manager.get_internal_state()
+        seen["facts"] = (
+            tokenizer_manager.is_generation,
+            tokenizer_manager.context_len,
+            tokenizer_manager.num_reserved_tokens,
+        )
+
+    registered_warmup("rust_test_facts", facts, rust_server=True)
+    with patch.object(rust_warmups, "compute_num_reserved_tokens", return_value=7):
+        _, fail_startup = _launch(listener.port, warmups="rust_test_facts")
+
+    fail_startup.assert_not_called()
+    assert seen["facts"] == (True, _CONTEXT_LEN, 7)
+    assert seen["states"] == [
+        {
+            "page_size": 64,
+            "max_total_num_tokens": 1000,
+            "effective_max_running_requests_per_dp": 8,
+            "memory_usage": {"a": 1},
+        },
+        {
+            "page_size": 32,
+            "max_total_num_tokens": 1000,
+            "effective_max_running_requests_per_dp": 4,
+        },
+    ]
 
 
 def test_warmups_bypass_the_proxy_env(listener, registered_warmup, monkeypatch):
@@ -266,16 +414,25 @@ def test_warmups_bypass_the_proxy_env(listener, registered_warmup, monkeypatch):
     fail_startup.assert_not_called()
 
 
+_STREAMED = GenerateReqInput(input_ids=[1], stream=True)
+
+
 @pytest.mark.parametrize(
-    ("request_input", "listener_kwargs"),
+    ("request_input", "listener_kwargs", "error"),
     [
-        (GenerateReqInput(text="x", return_logprob=True), {}),
-        (GenerateReqInput(input_ids=[1]), {"status": 500}),
-        (GenerateReqInput(input_ids=[1]), {"hang": True}),
+        (GenerateReqInput(text="x", return_hidden_states=True), {}, "forward"),
+        (GenerateReqInput(input_ids=[1]), {"status": 500}, "500"),
+        (GenerateReqInput(input_ids=[1]), {"hang": True}, "Timeout"),
         # The listener answers a batch 200 even when an item failed.
-        (GenerateReqInput(input_ids=[[1], [2]]), {}),
+        (GenerateReqInput(input_ids=[[1], [2]]), {}, "batch"),
         # Not an Exception: it would escape the runner and hold health.
-        (asyncio.CancelledError(), {}),
+        (asyncio.CancelledError(), {}, "CancelledError"),
+        (_STREAMED, {"status": 500}, "500"),
+        (_STREAMED, {"events": [{"error": {"message": "overloaded"}}]}, "overloaded"),
+        (_STREAMED, {"events": [{"text": "a"}], "done": False}, "without [DONE]"),
+        (_STREAMED, {"hang": True}, "Timeout"),
+        ("abort", {"statuses": {"/abort_request": 500}}, "abort failed: 500"),
+        ("server_info", {"statuses": {"/server_info": 500}}, "server_info failed: 500"),
     ],
     ids=[
         "unforwarded-field",
@@ -283,10 +440,16 @@ def test_warmups_bypass_the_proxy_env(listener, registered_warmup, monkeypatch):
         "listener-hangs",
         "batch",
         "base-exception",
+        "stream-listener-error",
+        "stream-error-event",
+        "stream-ends-without-done",
+        "stream-hangs",
+        "abort-error",
+        "server-info-error",
     ],
 )
 def test_failed_warmup_takes_the_server_down(
-    registered_warmup, request_input, listener_kwargs
+    registered_warmup, request_input, listener_kwargs, error
 ):
     """A warmup that fails, or whose request outlives SGLANG_WARMUP_TIMEOUT,
     takes the server down as a failed startup warmup does, rather than leave
@@ -295,7 +458,13 @@ def test_failed_warmup_takes_the_server_down(
     async def boom(mode, tokenizer_manager):
         if isinstance(request_input, BaseException):
             raise request_input
-        await tokenizer_manager.generate_request(request_input, None).__anext__()
+        if request_input == "abort":
+            tokenizer_manager.abort_request("rid-1")
+        elif request_input == "server_info":
+            await tokenizer_manager.get_internal_state()
+        else:
+            async for _ in tokenizer_manager.generate_request(request_input, None):
+                pass
 
     async def after(mode, tokenizer_manager):
         raise AssertionError("ran after a failed warmup")
@@ -315,6 +484,7 @@ def test_failed_warmup_takes_the_server_down(
 
     fail_startup.assert_called_once()
     assert "rust_test_boom" in fail_startup.call_args.args[0]
+    assert error in fail_startup.call_args.args[0]
     server_cls.return_value.finish_custom_warmups.assert_not_called()
 
 
@@ -448,7 +618,9 @@ def test_warmups_wait_for_the_scheduler_loop(listener, registered_warmup):
                     SimpleNamespace(
                         server_args=SimpleNamespace(),
                         model_config=SimpleNamespace(
-                            is_multimodal=False, is_generation=True
+                            is_multimodal=False,
+                            is_generation=True,
+                            context_len=_CONTEXT_LEN,
                         ),
                     )
                 )
@@ -488,7 +660,9 @@ def test_launch_keeps_its_core_partition(listener):
         instance = rust_server.RustServer.launch(
             SimpleNamespace(
                 server_args=SimpleNamespace(),
-                model_config=SimpleNamespace(is_multimodal=False, is_generation=True),
+                model_config=SimpleNamespace(
+                    is_multimodal=False, is_generation=True, context_len=_CONTEXT_LEN
+                ),
             ),
             frontend_cpu_share=(1, 2),
         )

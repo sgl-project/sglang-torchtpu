@@ -116,11 +116,23 @@ def _pp_exchange_outputs_before_forward(
     spec_relay: bool,
     is_last_rank: bool,
     async_batch_depth: int,
+    buffered_handoff: bool,
 ) -> bool:
     """Extend microbatches launch first: they need nothing from the relay, and
     exchanging first caps every stage at (pp_size - 1) / pp_size. A verify round
-    must exchange first or the ring deadlocks on its tree rebuild."""
-    if async_batch_depth > 0:
+    must exchange first or the ring deadlocks on its tree rebuild.
+
+    Over the lockstep wave, depth 1 exchanges first: a stage's forward waits on
+    collective-permute launches the other stages issue at the top of their next
+    iteration (tpu_platform._validate_pipeline_parallel_args). The buffered
+    hand-off pairs no launches, so it takes the order above. Exchanging first
+    there holds every launch until the last stage's outputs of the oldest
+    micro-batch in flight (k - pp_size at depth 1) arrive, about when this
+    stage's previous forward ends: the host never runs a forward ahead, and
+    the input copies and the launch fall in an idle gap after each forward.
+    Processing those outputs after the launch waits only for that
+    micro-batch's own forward (_pp_output_done_event)."""
+    if async_batch_depth > 0 and not buffered_handoff:
         return True
     if not spec_relay or is_last_rank or cur_batch is None:
         return False
@@ -239,6 +251,7 @@ class SchedulerPPMixin:
                     spec_relay=self._pp_spec_relay,
                     is_last_rank=self.pp_group.is_last_rank,
                     async_batch_depth=get_parallel().pp_async_batch_depth,
+                    buffered_handoff=self._pp_hands_off_after_launch(),
                 )
                 if exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -259,8 +272,9 @@ class SchedulerPPMixin:
                     )
                     self._pp_kv_fence_launched()
                 send_after_launch = self._pp_hands_off_after_launch()
-                if send_after_launch:
-                    self._pp_send_proxy(result if cur_batch else None)
+                deferred_wait = send_after_launch and self._pp_handoff_after_launch(
+                    mb_id, next_mb_id, result if cur_batch else None
+                )
                 if exchange_outputs_before_forward:
                     self._pp_send_deferred_output(next_first_rank_mb_id)
                 if not exchange_outputs_before_forward:
@@ -284,6 +298,8 @@ class SchedulerPPMixin:
                             next_batch_result,
                         )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+                    if deferred_wait:
+                        self._pp_wave.wait_send_slot()
                 if not send_after_launch:
                     self._pp_send_proxy(result if cur_batch else None)
                 self._pp_process_freeze_gc(recv_reqs)
@@ -343,18 +359,47 @@ class SchedulerPPMixin:
         if requests:
             self.process_input_requests(requests)
 
+    def _pp_handoff_after_launch(
+        self: Scheduler,
+        mb_id: int,
+        next_mb_id: int,
+        result: Optional[GenerationBatchResult],
+    ) -> bool:
+        """Return whether the scheduler owes a capacity wait after retirement."""
+        defer = False
+        if result is not None and not self.pp_group.is_last_rank:
+            # Empty turns don't advance the FIFO. Match the retiring slot to
+            # its forward, excluding the hand-off's startup self-test.
+            self._pp_send_ordinals[mb_id] = self._pp_wave.forwards
+            # A failed send wakes a capacity wait but cannot interrupt an
+            # output receive that needs that send. Keep the original wait
+            # until the worker has completed the retiring forward's send.
+            defer = (
+                self.mbs[next_mb_id] is not None
+                and self._pp_wave.sent >= self._pp_send_ordinals[next_mb_id]
+            )
+        self._pp_send_proxy(result, defer_backpressure=defer)
+        return defer
+
     def _pp_send_proxy(
-        self: Scheduler, result: Optional[GenerationBatchResult]
+        self: Scheduler,
+        result: Optional[GenerationBatchResult],
+        *,
+        defer_backpressure: bool = False,
     ) -> None:
         """Hand this iteration's forward output (None without a forward) to
         the next stage."""
         if self._pp_wave is not None:
+            tensors = (
+                result.pp_hidden_states_proxy_tensors.tensors
+                if result is not None and not self.pp_group.is_last_rank
+                else None
+            )
             with torch.profiler.record_function("pp_wave_send"):
-                self._pp_wave.end_iteration(
-                    result.pp_hidden_states_proxy_tensors.tensors
-                    if result is not None and not self.pp_group.is_last_rank
-                    else None
-                )
+                if defer_backpressure and tensors is not None:
+                    self._pp_wave.end_iteration(tensors, wait_for_room=False)
+                else:
+                    self._pp_wave.end_iteration(tensors)
             return
         if result is None or self.pp_group.is_last_rank:
             return
@@ -522,8 +567,9 @@ class SchedulerPPMixin:
                     self._pp_kv_fence_launched()
                     self._pp_pd_stage_ready(mb_id, cur_batch, result)
                 send_after_launch = self._pp_hands_off_after_launch()
-                if send_after_launch:
-                    self._pp_send_proxy(result if cur_batch else None)
+                deferred_wait = send_after_launch and self._pp_handoff_after_launch(
+                    mb_id, next_mb_id, result if cur_batch else None
+                )
                 if get_parallel().pp_async_batch_depth > 0:
                     self._pp_pd_send_deferred_output(next_first_rank_mb_id)
                 if get_parallel().pp_async_batch_depth == 0:
@@ -541,6 +587,8 @@ class SchedulerPPMixin:
                         next_batch_result,
                     )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+                    if deferred_wait:
+                        self._pp_wave.wait_send_slot()
 
                 if self._pp_wave is None:
                     self._pp_pd_release(transferred_rids)
@@ -861,6 +909,7 @@ class SchedulerPPMixin:
             get_parallel().pp_size + get_parallel().pp_async_batch_depth
         )
         self.mbs = [None] * self.pp_loop_size
+        self._pp_send_ordinals = [0] * self.pp_loop_size
         self.last_mbs = [None] * self.pp_loop_size
         self.running_mbs = [
             ScheduleBatch(reqs=[], batch_is_full=False)
@@ -1575,7 +1624,18 @@ class SchedulerPPMixin:
         mb_metadata: Optional[PPBatchMetadata],
     ):
         bs = len(batch.reqs)
-        placeholder = torch.zeros(bs, dtype=torch.int64, device=self.device)
+        if self._pp_wave is not None:
+            # TPU single-queue hand-off: keep the unused placeholder on CPU and
+            # retire directly on this micro-batch's own forward_done.
+            placeholder = torch.zeros(bs, dtype=torch.int64, device="cpu")
+            d2h_event = (
+                mb_metadata.forward_done
+                if mb_metadata is not None and mb_metadata.forward_done is not None
+                else self._pp_result_done_event(mb_metadata, side_stream=True)
+            )
+        else:
+            placeholder = torch.zeros(bs, dtype=torch.int64, device=self.device)
+            d2h_event = self._pp_result_done_event(mb_metadata, side_stream=True)
         # next_pp_outputs = None so non-last ranks skip forwarding
         # (pp_outputs is None gate). Placeholder carried in
         # batch_result.next_token_ids for process_batch_result_prefill.
@@ -1593,8 +1653,33 @@ class SchedulerPPMixin:
                 mb_metadata.unified_forward_done if mb_metadata else None
             ),
         )
-        d2h_event = self._pp_result_done_event(mb_metadata, side_stream=True)
         return None, batch_result, d2h_event
+
+    def _pp_output_done_event(
+        self: Scheduler,
+        mb_metadata: Optional[PPBatchMetadata],
+        batch_result: GenerationBatchResult,
+    ) -> torch.Event:
+        """The event processing a received result waits for. The TPU hand-offs
+        keep the relayed outputs on the host. With no logits, no spec relay and no
+        routed-experts rows, preparing the result queues no device-to-host copy
+        the host then reads (its host-to-device copies run in queue order before
+        anything that uses them), so it waits for the micro-batch's own
+        forward_done: torch_tpu runs all device work on one queue, and a new event
+        there would follow every forward launched since (with the forward
+        launched before the exchange, the whole next forward). Anything else,
+        including the async copy of the routed-experts slots, records the usual
+        event."""
+        forward_done = mb_metadata.forward_done if mb_metadata else None
+        if (
+            forward_done is not None
+            and self._pp_wave is not None
+            and batch_result.logits_output is None
+            and batch_result.routed_experts_output is None
+            and not self._pp_spec_relay
+        ):
+            return forward_done
+        return self._pp_result_done_event(mb_metadata)
 
     def _pp_result_done_event(
         self: Scheduler,
@@ -1718,7 +1803,10 @@ class SchedulerPPMixin:
             )
             if key in pp_outputs.tensors
         }
-        if self._pp_wave is not None and get_disagg().disaggregation_mode != "prefill":
+        host_prefill = (
+            self._pp_wave is not None and get_disagg().disaggregation_mode == "prefill"
+        )
+        if self._pp_wave is not None and not host_prefill:
             # The relayed outputs stay on the host, and pp_outputs is relayed on
             # as is; decode reads its input IDs and the draft state from device.
             # A PD prefill only ships them, so they stay on the host there.
@@ -1787,10 +1875,13 @@ class SchedulerPPMixin:
                         num_draft_tokens=get_spec().speculative_num_draft_tokens,
                     ),
                 )
-        else:
+        elif not host_prefill:
             # PP rank 0 also relays into output_tokens_buf so the next iter's
             # resolve_forward_inputs finds these tokens for the decode portion
             # of mixed-chunk batches (which gather via mix_running_indices).
+            # A PD prefill worker never runs decode or mixed-chunk steps, so
+            # stashing here would only launch dead index_copy_ ops (and
+            # runtime PJRT compiles per unpadded live batch size on TPU).
             self.future_map.stash(
                 batch.req_pool_indices,
                 RelayPayload(
@@ -2201,7 +2292,9 @@ class SchedulerPPMixin:
                 batch_result = self._pp_prep_batch_result(
                     target, mb_metadata[next_mb_id], next_pp_outputs
                 )
-                d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
+                d2h_event = self._pp_output_done_event(
+                    mb_metadata[next_mb_id], batch_result
+                )
                 if (
                     batch_result.logits_output is not None
                     and batch_result.logits_output.sampling_mask_output is not None

@@ -297,12 +297,15 @@ def make(
     tp=TP,
     dsa_layers=None,
     page_tokens=PAGE_TOKENS,
+    replica="",
 ):
     """A RaidenPoolTransfer with its state link: stage ``rank`` of the prefill,
     or attention-TP rank ``rank`` of the decode, with ``split`` on a split
     cache and ``ring`` with a raw ring, in a ring engine of its own. With
     ``stage_tp`` > 1 the prefill worker is attention-TP rank ``tp_rank`` of
-    stage ``rank``; ``tp`` is the decode's attention TP."""
+    stage ``rank``; ``tp`` is the decode's attention TP. A prefill
+    ``replica`` (an attention-DP rank) names its own controllers and holds
+    its own bytes."""
     producer = mode == PREFILL
     t = object.__new__(pl.RaidenPoolTransfer)
     if producer:
@@ -312,7 +315,7 @@ def make(
             stages[rank],
             1,
             draft=draft,
-            seed=100 + rank,
+            seed=100 + rank + (1000 * (1 + int(replica)) if replica else 0),
             dsa_layers=dsa_layers,
             page_tokens=page_tokens,
         )
@@ -363,7 +366,7 @@ def make(
     t.sent, t.replies, t.release_requests, t.receives = {}, {}, {}, {}
     t.cleared, t.done_send, t.done_recv, t.failed, t.retired = (set() for _ in range(5))
     role = "p" if producer else "d"
-    t.controller = f"{role}kv"
+    t.controller = f"{role}kv{replica}"
 
     def fields(replica, controller):
         return dict(
@@ -385,9 +388,11 @@ def make(
         family=ps.STATE,
         pools=state_pools,
         tensors=list(t.groups.state),
-        controller=f"{role}state",
-        unit_fields=fields(t.rank, f"{role}state"),
-        dst_units=[SimpleNamespace(**fields(r, f"{role}state")) for r in ranks],
+        controller=f"{role}state{replica}",
+        unit_fields=fields(t.rank, f"{role}state{replica}"),
+        dst_units=[
+            SimpleNamespace(**fields(r, f"{role}state{replica}")) for r in ranks
+        ],
         max_blocks=1,
         slots=4,
         hold_undeclared=not producer,
@@ -1104,14 +1109,18 @@ def test_producer_notifies_peer_on_prefix_error():
     assert "prefix" in failed[0]["reason"]
 
 
-def test_pd_configs_reject_dp_prefill_to_tp_decode_and_scale_max_tokens(monkeypatch):
+def test_pd_configs_pair_dp_prefill_with_tp_decode_and_scale_max_tokens(monkeypatch):
     from pathlib import Path
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[5]))
     from benchmark.tpu.recipe.configs.glm_5_3_flash import pd, pd_pp8_tp8
 
-    with pytest.raises(ValueError, match="prefill_dp=True with decode_dp=False"):
-        pd.roles(prefill_dp=True, decode_dp=False)
+    # Attention TP differs, so both engines move the request as a pool transfer.
+    prefill, decode = pd.roles(prefill_dp=True, decode_dp=False)
+    assert prefill["server_args"]["enable_dp_attention"]
+    assert "enable_dp_attention" not in decode["server_args"]
+    for role in (prefill, decode):
+        assert role["runtime_env"]["SGLANG_RAIDEN_PIPELINE_TRANSFER"] == "1"
     for cfg in (pd_pp8_tp8.PREFILL_CONFIG, pd_pp8_tp8.DECODE_CONFIG):
         assert (
             cfg["server_args"]["max_total_tokens"]
@@ -1651,10 +1660,13 @@ def test_state_shares_reach_only_a_multiple_of_the_stage_width():
         )
 
 
-def _support_checked(mode, *, pp_size, attn_tp_size):
+def _support_checked(mode, *, pp_size, attn_tp_size, attn_dp_size=1):
     t = object.__new__(pl.RaidenPoolTransfer)
     t.manager = SimpleNamespace(
-        attn_cp_size=1, attn_tp_size=attn_tp_size, pp_size=pp_size
+        attn_cp_size=1,
+        attn_tp_size=attn_tp_size,
+        attn_dp_size=attn_dp_size,
+        pp_size=pp_size,
     )
     t.producer = mode == PREFILL
     fields = SimpleNamespace(fields_by_name={"wire_pool_indices": None})

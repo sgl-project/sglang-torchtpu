@@ -34,6 +34,7 @@ from sglang_tpu import profiler as tpu_profiler
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.hooks import HOOKS
 from sglang_tpu.hooks import profiler_options as hook_mod
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 _BASE = (
     "sglang.srt.managers.scheduler_components.profiler_manager.SchedulerProfilerManager"
@@ -111,6 +112,9 @@ class TestProfilerOptionsHook(CustomTestCase):
 
         self.enterContext(patch.object(scheduler_profiler, "_is_tpu", True))
         self.enterContext(
+            patch.object(scheduler_profiler, "current_platform", TpuSRTPlatform())
+        )
+        self.enterContext(
             patch.object(
                 torch.profiler.ProfilerActivity,
                 "TPU",
@@ -176,6 +180,9 @@ class TestProfilerOptionsHook(CustomTestCase):
         forward_ct = [0]
         self.enterContext(patch.object(scheduler_profiler, "_is_tpu", True))
         self.enterContext(
+            patch.object(scheduler_profiler, "current_platform", TpuSRTPlatform())
+        )
+        self.enterContext(
             patch.object(
                 torch.profiler.ProfilerActivity,
                 "TPU",
@@ -207,7 +214,7 @@ class TestProfilerOptionsHook(CustomTestCase):
         with self.assertLogs("sglang_tpu.hooks.profiler_options", level="ERROR") as cm:
             out = mgr._profile(req)
         self.assertFalse(out.success)
-        self.assertIsNone(mgr.tpu_profiler)
+        self.assertEqual(mgr.vendor_profilers, [])
         self.assertFalse(mgr.profile_in_progress)
         self.assertIsNone(mgr.profiler_start_forward_ct)
         self.assertIsNone(mgr.profiler_target_forward_ct)
@@ -221,6 +228,53 @@ class TestProfilerOptionsHook(CustomTestCase):
                 types.SimpleNamespace(forward_mode=ForwardMode.DECODE)
             )
             mock_stop.assert_not_called()
+
+    def test_failed_tpu_start_followed_by_cpu_only_start_and_stop(self):
+        self.enterContext(patch.object(scheduler_profiler, "_is_tpu", True))
+        self.enterContext(
+            patch.object(scheduler_profiler, "current_platform", TpuSRTPlatform())
+        )
+        mgr = self._make_manager()
+
+        # A comma in output_dir triggers ValueError in start_tpu_profile.
+        comma_dir = Path(self.tmp) / "bad,dir"
+        with self.assertLogs("sglang_tpu.hooks.profiler_options", level="ERROR"):
+            failed = mgr._profile(
+                ProfileReq(
+                    req_type=ProfileReqType.START_PROFILE,
+                    output_dir=str(comma_dir),
+                    activities=["CPU", "TPU"],
+                    profile_id="failed-tpu",
+                )
+            )
+        self.assertFalse(failed.success)
+        self.assertEqual(mgr.vendor_profilers, [])
+        self.assertFalse(mgr.profile_in_progress)
+
+        # A subsequent CPU-only capture on the same manager must start and stop
+        # cleanly without hitting a stale TPU profiler adapter.
+        fake_cpu_prof = types.SimpleNamespace(
+            start=lambda: None,
+            stop=lambda: None,
+            export_chrome_trace=lambda path: None,
+        )
+        with (
+            patch("torch.profiler.profile", return_value=fake_cpu_prof),
+            patch("torch.distributed.barrier"),
+        ):
+            started = mgr._profile(
+                ProfileReq(
+                    req_type=ProfileReqType.START_PROFILE,
+                    output_dir=str(self.tmp),
+                    activities=["CPU"],
+                    profile_id="cpu-after-fail",
+                )
+            )
+            self.assertTrue(started.success, started.message)
+            stopped = mgr._profile(ProfileReq(req_type=ProfileReqType.STOP_PROFILE))
+            self.assertTrue(stopped.success, stopped.message)
+        self.assertEqual(mgr.vendor_profilers, [])
+        self.assertFalse(mgr.profile_in_progress)
 
     def test_v2_rejects_profiler_kwargs_explicitly(self):
         with (

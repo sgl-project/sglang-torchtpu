@@ -224,12 +224,21 @@ class TestHostStagedPrefillInputs(CustomTestCase):
                 batch.forward_mode = ForwardMode.PREBUILT
                 self.assertIsNone(platform.get_batch_input_device(batch))
                 batch.forward_mode = ForwardMode.EXTEND
+            # Decode context parallelism pads prefill to the same buckets too; its
+            # PD decode prebuilt token keeps the device placement.
+            with get_context().override_server_args(
+                enable_torch_compile=True, tp_size=4, dcp_size=4
+            ):
+                self.assertEqual(platform.get_batch_input_device(batch), "cpu")
+                batch.forward_mode = ForwardMode.PREBUILT
+                self.assertIsNone(platform.get_batch_input_device(batch))
+                batch.forward_mode = ForwardMode.EXTEND
             with get_context().override_server_args(
                 enable_torch_compile=True, pp_size=2, tp_size=2, attn_dp_size=2
             ):
                 self.assertFalse(
                     ordinary_compiled_forward(
-                        batch.model_config, allow_pipeline_parallel=True
+                        batch.model_config, prefill_placement=True
                     )
                 )
                 self.assertIsNone(platform.get_batch_input_device(batch))

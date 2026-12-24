@@ -44,6 +44,7 @@ def launch_server(
         execute_warmup_func = _execute_server_warmup
 
     reserved_socket = _reserve_http_socket(server_args)
+    reserved_metrics_socket = None
     try:
         (
             tokenizer_manager,
@@ -59,6 +60,7 @@ def launch_server(
             run_detokenizer_process_func=run_detokenizer_process_func,
         )
 
+        reserved_metrics_socket = scheduler_init_result.reserved_metrics_socket
         _setup_and_run_http_server(
             server_args,
             tokenizer_manager,
@@ -69,7 +71,10 @@ def launch_server(
             execute_warmup_func=execute_warmup_func,
             launch_callback=launch_callback,
             reserved_socket=reserved_socket,
+            reserved_metrics_socket=reserved_metrics_socket,
         )
     finally:
         if reserved_socket is not None:
             reserved_socket.close()
+        if reserved_metrics_socket is not None:
+            reserved_metrics_socket.close()

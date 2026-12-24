@@ -67,7 +67,7 @@ class TpuDsparkDraftWorker(TpuBlockDraftWorker):
             speculative_num_draft_tokens=get_spec().speculative_num_draft_tokens,
             target_vocab_size=target_runner.model_config.vocab_size,
         )
-        # The draft graph's markov chain (sample_draft_tokens_tpu) uses the config gamma.
+        # The draft graph's markov chain (hooks.dflash_draft_tokens) uses the config gamma.
         if draft_model.gamma != runtime_config.gamma:
             raise ValueError(
                 f"Draft config gamma={draft_model.gamma} != runtime gamma={runtime_config.gamma}."

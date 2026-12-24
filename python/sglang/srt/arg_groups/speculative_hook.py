@@ -187,7 +187,7 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     )
 
     # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
-    # EAGLE/NEXTN to FROZEN_KV_MTP.
+    # EAGLE/NEXTN to FROZEN_KV_MTP. A registered algorithm opts in itself.
     if (
         cfg.disaggregation_mode == "decode"
         and cfg.disaggregation_decode_enable_radix_cache

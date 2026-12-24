@@ -122,6 +122,7 @@ OPT_IN_SERVE_DEFAULTS = {
     "transposed_out_tok": False,
     "guard_new_kv": False,
     "kv_cache_row0": None,
+    "dynamic_kv_cache_row0": False,
     "skip_zero_roll_stitch": False,
     "out_head_norm_eps": None,
 }
@@ -182,6 +183,9 @@ class ServingConfigs:
     # SEQ_ALONG_LANE: this call covers kv cache rows [kv_cache_row0, kv_cache_row0 +
     # 2 * num_kv_heads) of a larger pool, read and written in place (head-group calls).
     kv_cache_row0: int | None = None
+    # SEQ_ALONG_LANE: same head-group slice as kv_cache_row0, supplied at runtime as
+    # an int32[1] scalar prefetch so all head groups share one compiled Mosaic kernel.
+    dynamic_kv_cache_row0: bool = False
     # SEQ_ALONG_LANE multi-row q blocks: skip the new-KV stitch when its roll is 0
     # (new keys already in place, e.g. page-aligned chunks); exact.
     skip_zero_roll_stitch: bool = False
@@ -200,10 +204,17 @@ class ServingConfigs:
         if (self.skip_pad_q or self.transposed_tri) and not self.no_max:
             raise ValueError("skip_pad_q and transposed_tri need no_max.")
         if (
-            self.kv_cache_row0 is not None or self.skip_zero_roll_stitch
+            self.kv_cache_row0 is not None
+            or self.dynamic_kv_cache_row0
+            or self.skip_zero_roll_stitch
         ) and self.kv_layout != KVLayout.SEQ_ALONG_LANE:
             raise ValueError(
-                "kv_cache_row0 and skip_zero_roll_stitch need SEQ_ALONG_LANE."
+                "kv_cache_row0, dynamic_kv_cache_row0 and skip_zero_roll_stitch"
+                " need SEQ_ALONG_LANE."
+            )
+        if self.dynamic_kv_cache_row0 and self.kv_cache_row0 is not None:
+            raise ValueError(
+                "dynamic_kv_cache_row0 and static kv_cache_row0 are mutually exclusive."
             )
         if self.kv_cache_row0 is not None and (
             self.kv_cache_row0 < 0 or self.kv_cache_row0 % 2
@@ -321,6 +332,8 @@ class RpaConfigs:
         fixed_bytes += 1  # actual_steps
         if self.serve.cp_group_size is not None:
             fixed_bytes += self.serve.num_seqs + 1  # kv_lens_global, cp_rank
+        if self.serve.dynamic_kv_cache_row0:
+            fixed_bytes += 1  # kv_cache_row0 scalar prefetch
 
         word_size_bytes = 4
         fixed_bytes *= word_size_bytes
@@ -587,6 +600,24 @@ class RpaConfigs:
         )
 
     @property
+    def use_vt_scratch(self) -> bool:
+        """Stage bf16 V^T [acc_rows, bkv] in VMEM when bkv > 1536 on no_max tiles.
+
+        Above 1536 keys (e.g. bkv=2048 -> 320 KiB, bkv=4096 -> 640 KiB for head_dim=64),
+        V^T exceeds the VPU register file and is staged once per KV head in VMEM so each
+        key sub-chunk slices directly without repeated fp8->bf16 casts or VREG spills.
+        """
+        return self.use_transposed and self.serve.no_max and self.bkv_sz > 1536
+
+    @property
+    def vt_scratch_shape(self) -> tuple[int, int]:
+        num_sublanes = pltpu.get_tpu_info().num_sublanes
+        return (
+            self.aligned_kv_head_dim + 2 * num_sublanes,
+            self.block.bkv_sz,
+        )
+
+    @property
     def max_schedule_size_multiplier(self) -> int:
         """HBM schedule length, in SMEM schedules of ``max_steps_ub`` steps."""
         # The schedule kernel writes a whole SMEM schedule to HBM each time it
@@ -634,6 +665,7 @@ class RpaConfigs:
         distribution: jax.Array,
         cp_rank: jax.Array | None = None,
         kv_lens_global: jax.Array | None = None,
+        kv_cache_row0: jax.Array | None = None,
     ):
         """Validate inputs to the RPA kernel statically."""
 
@@ -666,6 +698,13 @@ class RpaConfigs:
                     raise ValueError(
                         f"Expected {kv_cache.shape=} to hold kv cache rows"
                         f" [{self.serve.kv_cache_row0}, {self.kv_cache_row_end})."
+                    )
+                kv_rows = kv_cache.shape[1]
+            elif self.serve.dynamic_kv_cache_row0:
+                if kv_cache.ndim != 5 or kv_cache.shape[1] < kv_rows:
+                    raise ValueError(
+                        f"Expected {kv_cache.shape=} to hold at least {kv_rows}"
+                        " kv cache rows for dynamic_kv_cache_row0."
                     )
                 kv_rows = kv_cache.shape[1]
             expected_kv_cache_shape = (
@@ -769,6 +808,14 @@ class RpaConfigs:
             raise ValueError("AttentionScope.STRIPED requires cp_group_size.")
         elif cp_rank is not None or kv_lens_global is not None:
             raise ValueError("cp_rank and kv_lens_global require cp_group_size.")
+
+        if self.serve.dynamic_kv_cache_row0:
+            if kv_cache_row0 is None:
+                raise ValueError("dynamic_kv_cache_row0 requires kv_cache_row0.")
+            if kv_cache_row0.shape != (1,) or kv_cache_row0.dtype != jnp.int32:
+                raise ValueError(f"Expected int32 {kv_cache_row0.shape=} to be (1,).")
+        elif kv_cache_row0 is not None:
+            raise ValueError("kv_cache_row0 requires dynamic_kv_cache_row0=True.")
 
         if self.serve.attention_scope == AttentionScope.STRIPED:
             if self.serve.decode_query_size != 1:

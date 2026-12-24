@@ -163,21 +163,34 @@ class SchedulerBatchResultProcessor:
 
     def process_batch_result_prebuilt(self, batch: ScheduleBatch):
         assert self.disaggregation_mode == DisaggregationMode.DECODE
-        use_free_group = get_disagg().disaggregation_decode_enable_radix_cache
+        disagg = get_disagg()
+        use_free_group = disagg.disaggregation_decode_enable_radix_cache
+        stream_on_admission = (
+            disagg.disaggregation_decode_first_token_stream == "admission"
+        )
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_begin()
+        stream_reqs = []
         for req in batch.reqs:
             req.time_stats.set_decode_prebuilt_finish_time()
             req.update_finish_state()
             if req.finished():
                 req.time_stats.set_quick_finish_time()
                 self.request_retirer.release(req, checkpoint=True)
+                stream_reqs.append(req)
+            elif (
+                stream_on_admission
+                # Restored requests also pass through prebuilt admission.
+                and len(req.output_ids) == 1
+                and req.send_token_offset == 0
+                # The streamer only holds back literal stop prefixes. Even when
+                # keeping a regex match, the frontend must trim text after it.
+                and not req.sampling_params.stop_regex_strs
+            ):
+                stream_reqs.append(req)
 
-        # Running requests send the prefill token with their first decode output.
         # Note: Logprobs should be handled on the prefill engine.
-        self.output_streamer.stream_output(
-            [req for req in batch.reqs if req.finished()], batch.return_logprob
-        )
+        self.output_streamer.stream_output(stream_reqs, batch.return_logprob)
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_end()
 
