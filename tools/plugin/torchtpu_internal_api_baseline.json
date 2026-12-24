@@ -155,10 +155,6 @@
   "torch_tpu._internal.pallas.custom_jax_kernel": [
     "test/registered/unit/hardware_backend/tpu/test_pallas_export.py"
   ],
-  "torch_tpu._internal.pallas.get_pallas_mesh": [
-    "sglang_tpu/multimodal_gen/qwen_image21_ulysses_attention.py",
-    "sglang_tpu/multimodal_gen/tpu_splash_attn.py"
-  ],
   "torch_tpu._internal.pallas.pallas": [
     "sglang_tpu/attention/pallas/mla_sparse/kv_cache_utils.py",
     "sglang_tpu/attention_pallas_rpa_pcp.py",
