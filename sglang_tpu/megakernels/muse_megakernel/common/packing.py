@@ -100,6 +100,62 @@ def _lane_amax_tree(x):
     return tiles[0]
 
 
+def _pack_i8x4(q0, q1, q2, q3, *, hw_pack: bool = True):
+    """Pack four int32 tensors (values in [-127, 127]) into one uint32 tensor (bytes 0..3)."""
+    if hw_pack:
+        return pltpu.pack_elementwise((q0, q1, q2, q3), packed_dtype=jnp.int8)
+    u0 = jax.lax.bitcast_convert_type(q0, jnp.uint32) & jnp.uint32(0xFF)
+    u1 = jax.lax.bitcast_convert_type(q1, jnp.uint32) & jnp.uint32(0xFF)
+    u2 = jax.lax.bitcast_convert_type(q2, jnp.uint32) & jnp.uint32(0xFF)
+    u3 = jax.lax.bitcast_convert_type(q3, jnp.uint32) & jnp.uint32(0xFF)
+    return u0 | (u1 << 8) | (u2 << 16) | (u3 << 24)
+
+
+def _pack_u8x4(e0, e1, e2, e3, *, hw_pack: bool = True):
+    """Pack four int32 tensors (values in [0, 255]) into one uint32 tensor (bytes 0..3)."""
+    if hw_pack:
+        return pltpu.pack_elementwise((e0, e1, e2, e3), packed_dtype=jnp.uint8)
+    u0 = jax.lax.bitcast_convert_type(e0, jnp.uint32) & jnp.uint32(0xFF)
+    u1 = jax.lax.bitcast_convert_type(e1, jnp.uint32) & jnp.uint32(0xFF)
+    u2 = jax.lax.bitcast_convert_type(e2, jnp.uint32) & jnp.uint32(0xFF)
+    u3 = jax.lax.bitcast_convert_type(e3, jnp.uint32) & jnp.uint32(0xFF)
+    return u0 | (u1 << 8) | (u2 << 16) | (u3 << 24)
+
+
+def _e8m0_quant_params(amax):
+    """Compute unsigned biased exponent ``e8`` (i32 in [0, 253]) and exact ``inv = 2^(127-e8)``.
+
+    Avoids float reciprocal/division and ``float8_e8m0fnu`` hardware quirks:
+    ``e8 == 0`` maps to exact ``+0.0`` on both quantize (``inv = 0``) and decode
+    (``bitcast(0 << 23, f32) = +0.0``), while ``1 <= e8 <= 253`` produces exact normal
+    powers of two with ``amax / 127.0 <= 2^(e8 - 127) < 2 * amax / 127.0``.
+    """
+    t = amax * jnp.float32(1.0 / 127.0)
+    bits = jax.lax.bitcast_convert_type(t, jnp.uint32)
+    e_ceil = ((bits + jnp.uint32(0x007FFFFF)) >> jnp.uint32(23)).astype(jnp.int32)
+    e8 = jnp.clip(jnp.where(amax == 0, jnp.int32(0), e_ceil), 0, 253)
+    inv_bits = jnp.where(
+        e8 == 0,
+        jnp.uint32(0),
+        (jnp.int32(254) - e8).astype(jnp.uint32) << jnp.uint32(23),
+    )
+    return e8, jax.lax.bitcast_convert_type(inv_bits, jnp.float32)
+
+
+def _e8m0_byte_to_f32(w_u32, byte_idx: int):
+    """Decode unsigned e8m0 exponent byte ``byte_idx`` (0..3) of u32 ``w_u32`` -> exact f32."""
+    exp_mask = jnp.uint32(0x7F800000)
+    if byte_idx == 0:
+        bits = (w_u32 << jnp.uint32(23)) & exp_mask
+    elif byte_idx == 1:
+        bits = (w_u32 << jnp.uint32(15)) & exp_mask
+    elif byte_idx == 2:
+        bits = (w_u32 << jnp.uint32(7)) & exp_mask
+    else:
+        bits = (w_u32 >> jnp.uint32(1)) & exp_mask
+    return jax.lax.bitcast_convert_type(bits, jnp.float32)
+
+
 def _pack_int8_scaled_tiles(quarters, amax, *, hw_pack: bool = False):
     """4 quarter tiles ``4 x [..., n]`` + precomputed per-lane ``amax [..., 128]`` -> ``u32 [..., n + 128]``.
 
@@ -823,8 +879,85 @@ def coll_fp8_mode(c: MKConfig) -> int:
     return 0 if c.bf16_collectives else 2
 
 
+def hl_compact_e8m0(c: MKConfig, for_rs: bool = False) -> bool:
+    """Whether ``hidden_local`` collectives use compact per-lane e8m0+INT8 aliased in ``w13[4:6]``.
+
+    Active on row-tiled TP=8 QBLOCK steps (``R <= 64``, 6-slot expert ring
+    ``expert_depth + 1 >= 6``, ``kv_slots <= 4``) where ``w13[4:6]`` holds all
+    compact ``(pad_rows, 256)`` u32 residual pads at zero extra VMEM and halves
+    ``o_rs``/``o_ag``/``f_ag`` wire bytes vs BF16 while leaving ``pad_u``
+    untouched so BF16 ``pad_u`` layouts stay active.
+
+    Args:
+        c: Static MKConfig for the compiled step.
+        for_rs: Unused; kept for signature parity with ``hl_words``.
+    """
+    del for_rs
+    if not getattr(c, "compact_hl_e8m0", False):
+        return False
+    kv_slots = (c.kv_ring_depth or c.expert_depth) + 1
+    return bool(
+        c.row_tile > 0
+        and c.tiled_vmem_pads
+        and c.vmem_trim
+        and c.tile_loops
+        and not c.pipe_ag
+        and not c.dense_skip
+        and c.expert_depth + 1 >= 6
+        and kv_slots <= 4
+        and c.rows <= 64
+        and c.rows % 16 == 0
+        and c.tp == 8
+        and c.hidden_local == 1024
+        and c.expert_hidden // FP4_PACK == 512
+        and 2 * c.inter_local == c.hidden_local
+    )
+
+
+def hl_compact_tail_row(c: MKConfig) -> int:
+    """Starting row of the 8-row byte-packed e8m0 scale tail in compact pads.
+
+    When row trimming is active (``coll_row_limit < rows`` on VMEM pads without
+    ``pipe_ag`` or EP ``dense_skip``), placing the 8-row tail right after the
+    8-row-aligned live prefix ``ceil8(coll_row_limit)`` shrinks ``o_rs``,
+    ``o_ag``, and ``f_ag`` remote transfers from ``R + 8`` down to
+    ``tail_row + 8`` rows (e.g. ``56 -> 48`` at ``bs=9,10`` and ``72 -> 64`` at
+    ``bs=13,14``). Scale bytes for dead rows ``>= tail_row`` are forced to
+    ``0x00`` (exact ``+0.0``) by the sender so un-transferred payload rows
+    ``[tail_row, R)`` always unpack to finite ``+0.0``.
+
+    Args:
+        c: Static MKConfig for the compiled step.
+    """
+    if (
+        c.row_tile
+        and c.tiled_vmem_pads
+        and not c.pipe_ag
+        and not c.dense_skip
+        and c.coll_row_limit < c.rows
+    ):
+        return min(c.rows, -(-c.coll_row_limit // 8) * 8)
+    return c.rows
+
+
+def hl_compact_pad_rows(c: MKConfig) -> int:
+    """Total VMEM rows allocated for a compact e8m0 collective pad.
+
+    At least ``c.rows`` so full-``R`` readers (``qkvg_fold``,
+    ``pool_router_fold``, ``_fold_h_stream_single_pass``) can read ``[0, R)``
+    payload rows on 16-row-aligned bf16 tiles without masked stores, and at
+    least ``tail_row + 8`` to hold the 8-row scale tail.
+
+    Args:
+        c: Static MKConfig for the compiled step.
+    """
+    return max(c.rows, hl_compact_tail_row(c) + 8)
+
+
 def hl_words(c: MKConfig, for_rs: bool = False) -> int:
     """u32 words per row of o_send / f_send / pad_o_ag / pad_f (and pad_o_rs when for_rs)."""
+    if hl_compact_e8m0(c, for_rs=for_rs):
+        return c.hidden_local // 4
     m = coll_fp8_mode(c)
     if c.row_tile and c.tiled_vmem_pads and ((m >= 2) if for_rs else (m >= 1)):
         return c.hidden_local // 4 + LANE
@@ -1098,6 +1231,170 @@ def _unpack_hl(w, c: MKConfig, for_rs: bool = False):
     return _unpack_bf16x2(w)
 
 
+def _for_hl_write_blocks(n_rows: int, fn):
+    """Run ``fn(r0, m)`` over ``[0, n_rows)`` in 32-row blocks plus an 8/16/24-row tail.
+
+    Matches the 32-row-per-u32-word packing of the compact e8m0 tail so each
+    ``(8, 128)`` tail word is written once without read-modify-write.
+
+    Args:
+        n_rows: Number of 8-row-aligned live payload rows to pack (e.g. ``32, 40, 48, 56, 64``).
+        fn: Callback ``(r0, m)`` packing ``m`` rows starting at ``r0``.
+    """
+    if n_rows == 64:
+        jax.lax.fori_loop(
+            0, 2, lambda b, cr: (fn(pl.multiple_of(b * 32, 32), 32), cr)[1], 0
+        )
+        return
+    for r0 in range(0, n_rows, 32):
+        fn(r0, min(32, n_rows - r0))
+
+
+def _pack_hl_ref_strips(
+    dst_ref,
+    make_x_strip,
+    r0,
+    m: int,
+    c: MKConfig,
+    *,
+    for_rs: bool = False,
+    n_live=None,
+    hw_pack: bool = True,
+):
+    """Stream 16-row (plus 8-row tail) strips from ``make_x_strip(rs)`` into compact e8m0 ``dst_ref``.
+
+    Keeps peak VRF low (zero spills) while writing each ``(8, 128)`` byte-packed
+    e8m0 tail word once per 32-row (or 8/16/24-row tail) block. Dead rows
+    ``>= n_live`` are zeroed before ``amax`` and have their e8m0 scale byte
+    forced to ``0x00`` (exact ``+0.0``) so trimmed dead rows always unpack finite.
+
+    Args:
+        dst_ref: Destination 2D VMEM ref ``(pad_rows, 256)`` u32.
+        make_x_strip: Callback ``rs -> [s, Hl]`` float32/bfloat16 activation strip.
+        r0: Starting row offset (multiple of 32).
+        m: Block row count in ``(8, 16, 24, 32)``.
+        c: Static MKConfig for the compiled step.
+        for_rs: Unused; kept for parity with ``_pack_hl``.
+        n_live: Optional dynamic/static live row count; rows ``>= n_live`` are zeroed.
+        hw_pack: Use native ``pltpu.pack_elementwise`` (set ``False`` on CPU tests).
+    """
+    del for_rs
+    assert m in (8, 16, 24, 32), f"unsupported compact e8m0 block rows: {m}"
+    tail_row = hl_compact_tail_row(c)
+    n = c.hidden_local // 4
+    e_slices = []
+    for sr in range(0, m, 16):
+        s = min(16, m - sr)
+        rs_s = pl.ds(r0 + sr if isinstance(r0, int) else pl.multiple_of(r0 + sr, s), s)
+        xs = make_x_strip(rs_s)
+        x32 = xs if xs.dtype == jnp.float32 else xs.astype(jnp.float32)
+        row_ok = None
+        if n_live is not None:
+            row_ok = (r0 + sr + jax.lax.broadcasted_iota(jnp.int32, (s, 1), 0)) < n_live
+            x32 = jnp.where(row_ok, x32, jnp.float32(0.0))
+        amax = _lane_amax_tree(x32)
+        e8, inv = _e8m0_quant_params(amax)
+        if row_ok is not None:
+            e8 = jnp.where(row_ok, e8, jnp.int32(0))
+        for c0 in range(0, n, LANE):
+            qs = []
+            for b in range(4):
+                xb = x32[:, b * n + c0 : b * n + c0 + LANE]
+                qs.append(jnp.clip(jnp.rint(xb * inv), -127.0, 127.0).astype(jnp.int32))
+            dst_ref[rs_s, pl.ds(c0, LANE)] = _pack_i8x4(
+                qs[0], qs[1], qs[2], qs[3], hw_pack=hw_pack
+            )
+        e_slices.append(e8[0:8])
+        if s == 16:
+            e_slices.append(e8[8:16])
+    if len(e_slices) < 4:
+        z8 = jnp.zeros((8, LANE), jnp.int32)
+        while len(e_slices) < 4:
+            e_slices.append(z8)
+    if isinstance(r0, int):
+        tail_col = (r0 // 32) * LANE
+    elif c.rows <= 32:
+        tail_col = 0
+    else:
+        tail_col = pl.multiple_of(jax.lax.shift_right_logical(r0, 5) * LANE, LANE)
+    dst_ref[pl.ds(tail_row, 8), pl.ds(tail_col, LANE)] = _pack_u8x4(
+        e_slices[0], e_slices[1], e_slices[2], e_slices[3], hw_pack=hw_pack
+    )
+    if tail_row <= 32 and c.rows > 32 and isinstance(r0, int) and r0 == 0:
+        # Upper tail half [128:256] encodes rows [32, R); zero it explicitly
+        # when all live rows fit in [0, 32) so dead rows unpack to exact +0.0.
+        dst_ref[pl.ds(tail_row, 8), pl.ds(LANE, LANE)] = jnp.zeros(
+            (8, LANE), jnp.uint32
+        )
+
+
+def _read_e8m0_scale(src_ref, rs, c: MKConfig):
+    """Read decoded f32 per-lane e8m0 scales ``[M, LANE]`` from ``src_ref``'s 8-row tail."""
+    R = c.rows
+    tail_row = hl_compact_tail_row(c)
+    if rs is None or rs.size == R:
+        w0 = src_ref[pl.ds(tail_row, 8), pl.ds(0, LANE)]
+        parts = [_e8m0_byte_to_f32(w0, b) for b in range(4)]
+        if R == 32:
+            return jnp.concatenate(parts, axis=0)
+        w1 = src_ref[pl.ds(tail_row, 8), pl.ds(LANE, LANE)]
+        n_hi = (R - 32) // 8
+        parts.extend(_e8m0_byte_to_f32(w1, b) for b in range(n_hi))
+        return jnp.concatenate(parts, axis=0)
+    r0, m = rs.start, rs.size
+    if isinstance(r0, int):
+        col_off = (r0 // 32) * LANE
+        w = src_ref[pl.ds(tail_row, 8), pl.ds(col_off, LANE)]
+        if m == 32:
+            return jnp.concatenate([_e8m0_byte_to_f32(w, b) for b in range(4)], axis=0)
+        b0 = (r0 % 32) // 8
+        if m == 16:
+            return jnp.concatenate(
+                [_e8m0_byte_to_f32(w, b0), _e8m0_byte_to_f32(w, b0 + 1)], axis=0
+            )
+        if m == 8:
+            return _e8m0_byte_to_f32(w, b0)
+        raise ValueError(f"unsupported compact e8m0 slice size: {m}")
+    col_off = (
+        0
+        if R <= 32
+        else pl.multiple_of(jax.lax.shift_right_logical(r0, 5) * LANE, LANE)
+    )
+    w = src_ref[pl.ds(tail_row, 8), pl.ds(col_off, LANE)]
+    if m == 32:
+        return jnp.concatenate([_e8m0_byte_to_f32(w, b) for b in range(4)], axis=0)
+    if m == 16:
+        hi = jnp.bitwise_and(r0, 16) != 0
+        w_lo = jnp.where(hi, w >> jnp.uint32(16), w)
+        return jnp.concatenate(
+            [_e8m0_byte_to_f32(w_lo, 0), _e8m0_byte_to_f32(w_lo, 1)], axis=0
+        )
+    if m == 8:
+        sh = jnp.bitwise_and(r0, 24).astype(jnp.uint32)
+        return _e8m0_byte_to_f32(w >> sh, 0)
+    raise ValueError(f"unsupported dynamic compact e8m0 slice size: {m}")
+
+
+def _unpack_hl_ref(src_ref, rs, c: MKConfig, *, for_rs: bool = False):
+    """Unpack slice ``rs`` (or all ``R`` rows if ``None``) from 2D VMEM ref ``src_ref`` -> ``[M, Hl]`` f32."""
+    if not hl_compact_e8m0(c, for_rs=for_rs):
+        w = src_ref[...] if rs is None else src_ref[rs]
+        return _unpack_hl(w, c, for_rs=for_rs)
+    r_sl = pl.ds(0, c.rows) if rs is None else rs
+    sc_tile = _read_e8m0_scale(src_ref, rs, c)
+    n = c.hidden_local // 4
+    q_tiles = n // LANE
+    tiles = [None] * (c.hidden_local // LANE)
+    for ti in range(q_tiles):
+        wd = jax.lax.bitcast_convert_type(
+            src_ref[r_sl, pl.ds(ti * LANE, LANE)], jnp.int32
+        )
+        for b, lsh in ((0, 24), (1, 16), (2, 8), (3, 0)):
+            qb = ((wd << lsh) >> 24 if lsh else (wd >> 24)).astype(jnp.float32)
+            tiles[b * q_tiles + ti] = qb * sc_tile
+    return jnp.concatenate(tiles, axis=-1)
+
+
 def _fold_h_stream_single_pass(
     pad_ref,
     h_ref,
@@ -1120,7 +1417,10 @@ def _fold_h_stream_single_pass(
     H = c.hidden
     f32 = jnp.float32
     bf16 = jnp.bfloat16
-    use_int8 = bool(c.row_tile and c.tiled_vmem_pads and coll_fp8_mode(c) >= 1)
+    use_compact = hl_compact_e8m0(c, for_rs=False)
+    use_int8 = use_compact or bool(
+        c.row_tile and c.tiled_vmem_pads and coll_fp8_mode(c) >= 1
+    )
     ss0 = jnp.zeros((RT, LANE), f32)
     ss1 = jnp.zeros((RT, LANE), f32)
     for d in range(c.tp):
@@ -1128,10 +1428,13 @@ def _fold_h_stream_single_pass(
         if use_int8:
             n = Hl // 4
             q_tiles = n // LANE
-            sc_s = (
-                jax.lax.bitcast_convert_type(pad_ref[d, rs, pl.ds(n, LANE)], f32)
-                * s_scale
-            )
+            if use_compact:
+                sc_s = _read_e8m0_scale(pad_ref.at[d], rs, c) * s_scale
+            else:
+                sc_s = (
+                    jax.lax.bitcast_convert_type(pad_ref[d, rs, pl.ds(n, LANE)], f32)
+                    * s_scale
+                )
             for ti in range(q_tiles):
                 wd = jax.lax.bitcast_convert_type(
                     pad_ref[d, rs, pl.ds(ti * LANE, LANE)], jnp.int32
@@ -1139,39 +1442,12 @@ def _fold_h_stream_single_pass(
                 for b, lsh in ((0, 24), (1, 16), (2, 8), (3, 0)):
                     c_sl = pl.ds(d_col0 + (b * q_tiles + ti) * LANE, LANE)
                     qb = ((wd << lsh) >> 24 if lsh else (wd >> 24)).astype(f32)
-                    if RT == 16:
-                        if post_w_row is not None:
-                            pw_8 = jnp.broadcast_to(
-                                smr_ref[post_w_row : post_w_row + 1, c_sl], (8, LANE)
-                            )
-                            y0 = (qb[:8, :] * sc_s[:8, :]) * pw_8
-                            y1 = (qb[8:, :] * sc_s[8:, :]) * pw_8
-                            y_bf = (
-                                jnp.concatenate([y0, y1], axis=0)
-                                .astype(bf16)
-                                .astype(f32)
-                            )
-                        else:
-                            y_bf = (qb * sc_s).astype(bf16).astype(f32)
-                        al_8 = jnp.broadcast_to(
-                            smr_ref[alpha_row : alpha_row + 1, c_sl], (8, LANE)
-                        )
-                        be_8 = jnp.broadcast_to(
-                            smr_ref[beta_row : beta_row + 1, c_sl], (8, LANE)
-                        )
-                        h_t = h_ref[rs, c_sl]
-                        s0 = al_8 * h_t[:8, :] + be_8 * y_bf[:8, :]
-                        s1 = al_8 * h_t[8:, :] + be_8 * y_bf[8:, :]
-                        s_t = jnp.concatenate([s0, s1], axis=0)
-                    else:
-                        y_s = qb * sc_s
-                        if post_w_row is not None:
-                            y_s = y_s * smr_ref[post_w_row : post_w_row + 1, c_sl]
-                        al_t = smr_ref[alpha_row : alpha_row + 1, c_sl]
-                        be_t = smr_ref[beta_row : beta_row + 1, c_sl]
-                        s_t = al_t * h_ref[rs, c_sl] + be_t * y_s.astype(bf16).astype(
-                            f32
-                        )
+                    y_s = qb * sc_s
+                    if post_w_row is not None:
+                        y_s = y_s * smr_ref[post_w_row : post_w_row + 1, c_sl]
+                    al_t = smr_ref[alpha_row : alpha_row + 1, c_sl]
+                    be_t = smr_ref[beta_row : beta_row + 1, c_sl]
+                    s_t = al_t * h_ref[rs, c_sl] + be_t * y_s.astype(bf16).astype(f32)
                     h_ref[rs, c_sl] = s_t
                     sq = s_t * s_t
                     if b & 1:

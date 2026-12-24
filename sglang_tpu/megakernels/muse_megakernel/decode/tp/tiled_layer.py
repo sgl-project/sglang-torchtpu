@@ -22,7 +22,8 @@ from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
     _rms,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
-    _unpack_hl,
+    _unpack_hl_ref,
+    hl_compact_e8m0,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TS_AUX,
@@ -141,7 +142,7 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
                     hag_ready("o_ag", S["pad_o_ag"], t, S["oag_ptsems"])
                 ss_a = jnp.zeros((RT, LANE), f32)
                 for d in range(c.tp):
-                    a_d = _unpack_hl(S["pad_o_ag"][d, rs], c, for_rs=False)
+                    a_d = _unpack_hl_ref(S["pad_o_ag"].at[d], rs, c, for_rs=False)
                     for kk in range(Hl // LANE):
                         tk = a_d[:, kk * LANE : (kk + 1) * LANE]
                         ss_a = ss_a + tk * tk
@@ -152,7 +153,7 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
                 ss_s = jnp.zeros((RT, LANE), f32)
                 for d in range(c.tp):
                     cs = pl.ds(d * Hl, Hl)
-                    a_d = _unpack_hl(S["pad_o_ag"][d, rs], c, for_rs=False)
+                    a_d = _unpack_hl_ref(S["pad_o_ag"].at[d], rs, c, for_rs=False)
                     al_d = smr[SMALL["attn_alpha"] : SMALL["attn_alpha"] + 1, cs]
                     be_d = smr[SMALL["attn_beta"] : SMALL["attn_beta"] + 1, cs]
                     s_d = al_d * S["h_stream"][rs, cs] + be_d * (a_d * inv_a).astype(
@@ -238,7 +239,7 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
 
         if not (c.fold_f and nxt is not None):
             if c.tiled_vmem_pads:
-                if k.coll_r_zero < k.R:
+                if k.coll_r_zero < k.R and not hl_compact_e8m0(c):
                     z_dead_f = jnp.zeros(
                         (k.R - k.coll_r_zero, S["pad_f"].shape[2]), S["pad_f"].dtype
                     )
@@ -259,7 +260,10 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
                     for d in range(c.tp):
                         cs = pl.ds(d * Hl, Hl)
                         pfw_d = smr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
-                        y_d = _unpack_hl(S["pad_f"][d, rs], c, for_rs=False) * pfw_d
+                        y_d = (
+                            _unpack_hl_ref(S["pad_f"].at[d], rs, c, for_rs=False)
+                            * pfw_d
+                        )
                         for kk in range(Hl // LANE):
                             tk = y_d[:, kk * LANE : (kk + 1) * LANE]
                             ss_f = ss_f + tk * tk
@@ -272,7 +276,10 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
                         pfw_d = smr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
                         al_d = smr[SMALL["ffn_alpha"] : SMALL["ffn_alpha"] + 1, cs]
                         be_d = smr[SMALL["ffn_beta"] : SMALL["ffn_beta"] + 1, cs]
-                        y_d = _unpack_hl(S["pad_f"][d, rs], c, for_rs=False) * pfw_d
+                        y_d = (
+                            _unpack_hl_ref(S["pad_f"].at[d], rs, c, for_rs=False)
+                            * pfw_d
+                        )
                         S["h_stream"][rs, cs] = al_d * S["h_stream"][rs, cs] + be_d * (
                             y_d * inv_f
                         ).astype(bf16).astype(f32)

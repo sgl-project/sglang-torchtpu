@@ -47,9 +47,11 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _fill_fold_lhs,
     _finish_combine_row,
     _fold_h_stream_single_pass,
+    _for_hl_write_blocks,
     _mxu_combine_group8_pack_u,
     _pack_bf16x2,
     _pack_hl,
+    _pack_hl_ref_strips,
     _pack_int8_scaled_tiles,
     _pack_u,
     _pack_y,
@@ -61,12 +63,14 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _unfold_u6_from_8x768_ranks,
     _unfold_u6_stream_col,
     _unpack_bf16x2,
-    _unpack_hl,
+    _unpack_hl_ref,
     _unpack_u,
     _unpack_u_pair8_to_lhs,
     _unpack_u_to_lhs,
     _unpack_y,
     coll_fp8_mode,
+    hl_compact_e8m0,
+    hl_compact_tail_row,
     tiled_u_fold4,
     tiled_u_fold6,
     tiled_u_stream_halves,
@@ -89,6 +93,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TC,
     _TS_LOCAL,
     Y_XFULL_ROW0,
+    _alias_pads_into_w13,
     _alias_u_padu,
     tp_unstrided_scales,
     yrow_ring,
@@ -99,7 +104,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.trace import (
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 
-def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None):
+def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None, before_slot4=None):
     """Expert slab ring of layer l for the row-tiled expert loop (the base program's
 
     kind_fns DMAs, stacked groups included): starts the first pdepth experts'
@@ -364,7 +369,52 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None):
             slab_copy(trefs, toff, 0, slot, j).wait()
 
     uniq_p = (lambda t: rget("uniq", t)) if uniq_early is None else uniq_early
-    if use_uniform_issue:
+    if before_slot4 is not None:
+        # Slots [0, safe_slots) target w13[0:4], disjoint from compact e8m0 pads in
+        # w13[4:6]. Launch safe slots first so HBM DMAs overlap before_slot4()
+        # (draining o_ag sends), then launch the remaining prologue slots in w13[4:6].
+        safe_slots = min(4 if kind == "fp4" else 2, pdepth)
+        if use_uniform_issue:
+
+            def _issue_prologue_range(t_lo: int, t_hi: int):
+                es_p = [uniq_p(jnp.minimum(t, n_u - 1)) for t in range(t_lo, t_hi)]
+
+                def _prologue_unrolled(refs, off):
+                    for idx, t in enumerate(range(t_lo, t_hi)):
+
+                        @pl.when(t < n_u)
+                        def _(e=es_p[idx], t=t):
+                            for j in range(4):
+                                slab_copy(refs, off, e, t, j).start()
+
+                for_layer(_prologue_unrolled)
+
+            if safe_slots > 0:
+                pl.when(n_u > 0)(lambda: _issue_prologue_range(0, safe_slots))
+            before_slot4()
+            if pdepth > safe_slots:
+                pl.when(n_u > safe_slots)(
+                    lambda: _issue_prologue_range(safe_slots, pdepth)
+                )
+        else:
+            if safe_slots > 0:
+                issue_experts(
+                    0,
+                    jnp.minimum(safe_slots, n_u),
+                    slot0=jnp.int32(0),
+                    uniq_fn=uniq_p,
+                )
+            before_slot4()
+            if pdepth > safe_slots:
+                pl.when(n_u > safe_slots)(
+                    lambda: issue_experts(
+                        safe_slots,
+                        jnp.minimum(pdepth, n_u),
+                        slot0=jnp.int32(safe_slots),
+                        uniq_fn=uniq_p,
+                    )
+                )
+    elif use_uniform_issue:
 
         def _issue_prologue():
             es_p = [uniq_p(jnp.minimum(t, n_u - 1)) for t in range(pdepth)]
@@ -529,7 +579,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             # acc1_refs into ysend; peers already finished o_rs wait_recv before o_ag.
             k.drain_o_rs_sends()
         wait_block, o_finish = o_blocks()
-        if c.tiled_vmem_pads and k.coll_r_zero < R:
+        if c.tiled_vmem_pads and k.coll_r_zero < R and not hl_compact_e8m0(c):
             # Zero the 8-sublane-aligned dead suffix [coll_r_zero, R) of pad_o_ag,
             # which is disjoint from incoming [0, coll_r_trim) o_ag remote DMAs and
             # clears stale/uninitialized bytes before pool_router_fold reads R rows.
@@ -600,7 +650,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         def _stream_fold_pr_scales(rs):
             ss_a = jnp.zeros((RT, LANE), f32)
             for d in range(c.tp):
-                a_d = _unpack_hl(S["pad_o_ag"][d, rs], c, for_rs=False)
+                a_d = _unpack_hl_ref(S["pad_o_ag"].at[d], rs, c, for_rs=False)
                 ss_a = _add_lane_sq(ss_a, a_d)
             s_a = jax.lax.rsqrt(
                 jnp.sum(ss_a, axis=1, keepdims=True) * jnp.float32(1.0 / H) + c.post_eps
@@ -610,7 +660,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 cs = pl.ds(d * Hl, Hl)
                 al_d = smr[SMALL["attn_alpha"] : SMALL["attn_alpha"] + 1, cs]
                 be_d = smr[SMALL["attn_beta"] : SMALL["attn_beta"] + 1, cs]
-                a_d = _unpack_hl(S["pad_o_ag"][d, rs], c, for_rs=False)
+                a_d = _unpack_hl_ref(S["pad_o_ag"].at[d], rs, c, for_rs=False)
                 s_d = al_d * S["h_stream"][rs, cs] + be_d * (a_d * s_a).astype(
                     bf16
                 ).astype(f32)
@@ -649,7 +699,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 else:
                     ss_a = jnp.zeros((RT, LANE), f32)
                     for d in range(c.tp):
-                        a_d = _unpack_hl(S["pad_o_ag"][d, rs], c, for_rs=False)
+                        a_d = _unpack_hl_ref(S["pad_o_ag"].at[d], rs, c, for_rs=False)
                         ss_a = _add_lane_sq(ss_a, a_d)
                     s_a = jax.lax.rsqrt(
                         jnp.sum(ss_a, axis=1, keepdims=True) * jnp.float32(1.0 / H)
@@ -695,7 +745,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 else:
                     ss_a = jnp.zeros((RT, LANE), f32)
                     for d in range(c.tp):
-                        a_d = _unpack_hl(S["pad_o_ag"][d, rs], c, for_rs=False)
+                        a_d = _unpack_hl_ref(S["pad_o_ag"].at[d], rs, c, for_rs=False)
                         ss_a = _add_lane_sq(ss_a, a_d)
                     s_a = jax.lax.rsqrt(
                         jnp.sum(ss_a, axis=1, keepdims=True) * jnp.float32(1.0 / H)
@@ -847,6 +897,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             for_tiles(lambda rows, t: topk_rows(rows))
     early_prol = bool(c.vec_route and vpads)
     cp_route_async = None
+    ex_before_slot4 = (
+        o_finish if (_alias_pads_into_w13(c) and o_finish is not None) else None
+    )
     if early_prol:
         # Start the expert prologue inside route_tiled right after sorted uniq IDs
         # land in SMEM (before route_perm) so the 6-expert (19.2 MiB) FP4 cold-start
@@ -858,7 +911,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             cp_early.wait()
             n_u_box[0] = S["ids_s"][nu_row, 0]
             io_box[0] = expert_io_tiled(
-                l, kind, n_u_box[0], uniq_early=lambda t: S["ids_s"][0, t]
+                l,
+                kind,
+                n_u_box[0],
+                uniq_early=lambda t: S["ids_s"][0, t],
+                before_slot4=ex_before_slot4,
             )
 
         with _scope("unique_experts"):
@@ -873,11 +930,13 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             cp_route_async.wait()
             cp_route_async = None
             n_u = S["route_s"][4 * NBR, 0]
-            io_tuple = expert_io_tiled(l, kind, n_u)
+            io_tuple = expert_io_tiled(l, kind, n_u, before_slot4=ex_before_slot4)
     else:
         with _scope("unique_experts"):
             n_u = unique_experts(None, l)
-        io_tuple = expert_io_tiled(l, kind, n_u)
+        io_tuple = expert_io_tiled(l, kind, n_u, before_slot4=ex_before_slot4)
+    if ex_before_slot4 is not None:
+        o_finish = None
     (
         nslot,
         W13,
@@ -3433,6 +3492,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         # at R=128 (half_r=64), splitting w0/w1 reloads weights twice for half-width tiles.
         u_half_pipe = bool(
             int8_u
+            and not hl_compact_e8m0(c)
             and not chip_perm
             and Rc % 8 == 0
             and R >= 256
@@ -3808,7 +3868,24 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             S["acc"][ms, pl.ds(0, Hl)] = part
                     ws.refill(l, t1_u, nxt)
 
-                    if c.tile_loops and R == 32:
+                    if hl_compact_e8m0(c, for_rs=False):
+                        _for_hl_write_blocks(
+                            hl_compact_tail_row(c),
+                            lambda r0, m_b: _pack_hl_ref_strips(
+                                S["pad_f"].at[f_slot],
+                                lambda rs_s: (
+                                    (S["acc"][rs_s, pl.ds(0, Hl)] * wunpool_sc)
+                                    .astype(bf16)
+                                    .astype(f32)
+                                ),
+                                r0,
+                                m_b,
+                                c,
+                                for_rs=False,
+                                n_live=n_live,
+                            ),
+                        )
+                    elif c.tile_loops and R == 32:
                         S["pad_f"][f_slot] = _pack_hl(
                             (S["acc"][:, pl.ds(0, Hl)] * wunpool_sc)
                             .astype(bf16)
@@ -3843,6 +3920,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
                         vpads_tiles(_pack_f_int8)
                 else:
+                    f_compact = hl_compact_e8m0(c, for_rs=False)
                     for k0 in (0, 1024):
                         for m0 in range(0, R, MR_u):
                             ms = pl.ds(m0, MR_u)
@@ -3854,7 +3932,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             part = S["acc"][ms, pl.ds(0, Hl)] + jnp.dot(
                                 hi, w1_k, preferred_element_type=f32
                             )
-                            if k0 == 0:
+                            if k0 == 0 or f_compact:
                                 S["acc"][ms, pl.ds(0, Hl)] = part
                             else:
                                 pack_r = min(MR_u, 64)
@@ -3869,6 +3947,23 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                         )
                                     )
                     ws.refill(l, t1_u, nxt)
+                    if f_compact:
+                        _for_hl_write_blocks(
+                            hl_compact_tail_row(c),
+                            lambda r0, m_b: _pack_hl_ref_strips(
+                                S["pad_f"].at[f_slot],
+                                lambda rs_s: (
+                                    (S["acc"][rs_s, pl.ds(0, Hl)] * wunpool_sc)
+                                    .astype(bf16)
+                                    .astype(f32)
+                                ),
+                                r0,
+                                m_b,
+                                c,
+                                for_rs=False,
+                                n_live=n_live,
+                            ),
+                        )
 
         if f_fold:
             coll.all_gather_blocks_start(
@@ -4113,7 +4208,23 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             f_slot = (
                 me if (coll.can_pair_fold if f_fold else coll.pair_ag >= 1) else tp_rank
             )
-            if c.combine_loop and (R > 64 or (R >= 32 and coll_fp8_mode(c) >= 1)):
+            if hl_compact_e8m0(c, for_rs=False):
+                assert not c.pipe_ag
+                _for_hl_write_blocks(
+                    hl_compact_tail_row(c),
+                    lambda r0, m_b: _pack_hl_ref_strips(
+                        S["pad_f"].at[f_slot],
+                        lambda rs_s: (
+                            S["acc"][rs_s, pl.ds(0, Hl)].astype(bf16).astype(f32)
+                        ),
+                        r0,
+                        m_b,
+                        c,
+                        for_rs=False,
+                        n_live=n_live,
+                    ),
+                )
+            elif c.combine_loop and (R > 64 or (R >= 32 and coll_fp8_mode(c) >= 1)):
 
                 def _tile(rs, t):
                     packed = _pack_hl(

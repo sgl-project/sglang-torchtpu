@@ -25,11 +25,16 @@ from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _fill_fold_lhs,
     _fold_h_stream_single_pass,
+    _for_hl_write_blocks,
     _pack_bf16x2,
     _pack_hl,
+    _pack_hl_ref_strips,
     _unpack_bf16x2,
     _unpack_hl,
+    _unpack_hl_ref,
     coll_fp8_mode,
+    hl_compact_e8m0,
+    hl_compact_tail_row,
     hl_words,
     tiled_y_chip_perm,
     y_rank_of_block,
@@ -1058,7 +1063,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
 
                 vpads_tiles(_fold_lhs)
         wait_block, f_finish = f_blocks()
-        if c.tiled_vmem_pads and k.coll_r_zero < R:
+        if c.tiled_vmem_pads and k.coll_r_zero < R and not hl_compact_e8m0(c):
             # Zero the 8-sublane-aligned dead suffix [coll_r_zero, R) of pad_f,
             # which is disjoint from incoming [0, coll_r_trim) f_ag remote DMAs
             # and clears stale aliased pad_y INT8 bytes before qkvg_fold reads R rows.
@@ -1134,7 +1139,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             for d in range(c.tp):
                 cs = pl.ds(d * Hl, Hl)
                 pfw_d = psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
-                y_d = _unpack_hl(S["pad_f"][d, rs], c, for_rs=False) * pfw_d
+                y_d = _unpack_hl_ref(S["pad_f"].at[d], rs, c, for_rs=False) * pfw_d
                 ss_f = _add_lane_sq(ss_f, y_d)
             s_f = jax.lax.rsqrt(
                 jnp.sum(ss_f, axis=1, keepdims=True) * jnp.float32(1.0 / H) + c.post_eps
@@ -1145,7 +1150,7 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 pfw_d = psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
                 al_d = psmr[SMALL["ffn_alpha"] : SMALL["ffn_alpha"] + 1, cs]
                 be_d = psmr[SMALL["ffn_beta"] : SMALL["ffn_beta"] + 1, cs]
-                y_d = _unpack_hl(S["pad_f"][d, rs], c, for_rs=False) * pfw_d
+                y_d = _unpack_hl_ref(S["pad_f"].at[d], rs, c, for_rs=False) * pfw_d
                 s_d = al_d * S["h_stream"][rs, cs] + be_d * (y_d * s_f).astype(
                     bf16
                 ).astype(f32)
@@ -1195,7 +1200,9 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     for d in range(c.tp):
                         cs = pl.ds(d * Hl, Hl)
                         pf_d = psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
-                        y_d = _unpack_hl(S["pad_f"][d, rs], c, for_rs=False) * pf_d
+                        y_d = (
+                            _unpack_hl_ref(S["pad_f"].at[d], rs, c, for_rs=False) * pf_d
+                        )
                         ss_y = _add_lane_sq(ss_y, y_d)
                     s_f = jax.lax.rsqrt(
                         jnp.sum(ss_y, axis=1, keepdims=True) * jnp.float32(1.0 / H)
@@ -1258,7 +1265,9 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     for d in range(c.tp):
                         cs = pl.ds(d * Hl, Hl)
                         pf_d = psmr[SMALL["post_ffn_w"] : SMALL["post_ffn_w"] + 1, cs]
-                        y_d = _unpack_hl(S["pad_f"][d, rs], c, for_rs=False) * pf_d
+                        y_d = (
+                            _unpack_hl_ref(S["pad_f"].at[d], rs, c, for_rs=False) * pf_d
+                        )
                         ss_y = _add_lane_sq(ss_y, y_d)
                     s_f = jax.lax.rsqrt(
                         jnp.sum(ss_y, axis=1, keepdims=True) * jnp.float32(1.0 / H)
@@ -2125,9 +2134,25 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     def _unpack_d2d(w):
         return _unpack_bf16x2(w) if d2d_bf16 else _unpack_hl(w, c, for_rs=True)
 
-    o_r_trim = k.coll_r_trim if (pipe_pair_o_rs and c.tiled_vmem_pads) else R
-    o_r8 = k.coll_r_zero if (pipe_pair_o_rs and c.tiled_vmem_pads) else R
-    o_r_sl = pl.ds(0, o_r_trim) if o_r_trim < R else None
+    def _unpack_d2d_ref(src_ref, rs):
+        if d2d_bf16:
+            return _unpack_bf16x2(src_ref[rs])
+        return _unpack_hl_ref(src_ref, rs, c, for_rs=True)
+
+    o_compact_rs = hl_compact_e8m0(c, for_rs=True)
+    o_compact_ag = hl_compact_e8m0(c, for_rs=False)
+    if o_compact_rs and pipe_pair_o_rs and c.tiled_vmem_pads:
+        o_r8 = hl_compact_tail_row(c)
+        o_r_cross_sl = pl.ds(0, o_r8 + 8) if o_r8 + 8 < obuf.shape[1] else None
+        o_r_d2d_sl = (
+            (pl.ds(0, o_r8) if o_r8 < R else None) if d2d_bf16 else o_r_cross_sl
+        )
+    else:
+        o_r_trim = k.coll_r_trim if (pipe_pair_o_rs and c.tiled_vmem_pads) else R
+        o_r8 = k.coll_r_zero if (pipe_pair_o_rs and c.tiled_vmem_pads) else R
+        o_r_cross_sl = pl.ds(0, o_r_trim) if o_r_trim < R else None
+        o_r_d2d_sl = o_r_cross_sl
+    o_r8_ag = hl_compact_tail_row(c) if o_compact_ag else o_r8
 
     def _for_o_row_blocks(n_rows, fn):
         """Run ``fn(rs)`` over ``[0, n_rows)`` in RT-row rolled tiles plus an 8-row tail."""
@@ -2144,8 +2169,8 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             fn(pl.ds(pl.multiple_of(n_rt * RT, 8), rem))
 
     def o_pair_cp(b):
-        src = obuf_d2d.at[b] if o_r_sl is None else obuf_d2d.at[b, o_r_sl]
-        dst = pad_d2d.at[b] if o_r_sl is None else pad_d2d.at[b, o_r_sl]
+        src = obuf_d2d.at[b] if o_r_d2d_sl is None else obuf_d2d.at[b, o_r_d2d_sl]
+        dst = pad_d2d.at[b] if o_r_d2d_sl is None else pad_d2d.at[b, o_r_d2d_sl]
         return pltpu.make_async_remote_copy(
             src_ref=src,
             dst_ref=dst,
@@ -2160,11 +2185,11 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     def o_pair_cross_rc(s, peer):
         # s in {0, 1, 2} uses symmetric chip XOR masks (3, d1(core), d2(core)) between
         # same-core peers, so each remote chip lands in a static slot pad_o_rs[4 + s].
-        src = obuf.at[s] if o_r_sl is None else obuf.at[s, o_r_sl]
+        src = obuf.at[s] if o_r_cross_sl is None else obuf.at[s, o_r_cross_sl]
         dst = (
             S["pad_o_rs"].at[4 + s]
-            if o_r_sl is None
-            else S["pad_o_rs"].at[4 + s, o_r_sl]
+            if o_r_cross_sl is None
+            else S["pad_o_rs"].at[4 + s, o_r_cross_sl]
         )
         return rcopy(
             src,
@@ -2195,6 +2220,19 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     obuf_d2d[s, pl.ds(0, o_r8)] = _pack_bf16x2(val[:o_r8])
                 else:
                     obuf_d2d[s] = _pack_bf16x2(val)
+            elif o_compact_rs:
+                _for_hl_write_blocks(
+                    o_r8,
+                    lambda r0, m_b, s=s: _pack_hl_ref_strips(
+                        obuf_d2d.at[s],
+                        lambda rs_s: val[rs_s.start : rs_s.start + rs_s.size],
+                        r0,
+                        m_b,
+                        c,
+                        for_rs=True,
+                        n_live=n_live,
+                    ),
+                )
             else:
                 for r0 in range(0, o_r8, 8):
                     rs = pl.ds(r0, 8)
@@ -2206,14 +2244,33 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             return
         o_pair_cp(s).wait()
         dst_ref = obuf.at[s]
-        for r0 in range(0, o_r8, 8):
-            rs = pl.ds(r0, 8)
-            mine = val[r0 : r0 + 8].astype(bf16).astype(f32)
-            dst_ref[rs] = _pack_hl(
-                mine + _unpack_d2d(pad_d2d[s, rs]),
-                c,
-                for_rs=True,
+        if o_compact_rs:
+            _for_hl_write_blocks(
+                o_r8,
+                lambda r0, m_b, s=s, dst_ref=dst_ref: _pack_hl_ref_strips(
+                    dst_ref,
+                    lambda rs_s: (
+                        val[rs_s.start : rs_s.start + rs_s.size]
+                        .astype(bf16)
+                        .astype(f32)
+                        + _unpack_d2d_ref(pad_d2d.at[s], rs_s)
+                    ),
+                    r0,
+                    m_b,
+                    c,
+                    for_rs=True,
+                    n_live=n_live,
+                ),
             )
+        else:
+            for r0 in range(0, o_r8, 8):
+                rs = pl.ds(r0, 8)
+                mine = val[r0 : r0 + 8].astype(bf16).astype(f32)
+                dst_ref[rs] = _pack_hl(
+                    mine + _unpack_d2d(pad_d2d[s, rs]),
+                    c,
+                    for_rs=True,
+                )
         o_pair_cross_rc(s, m).start()
 
     def o_ship(ni, m):
@@ -2221,7 +2278,20 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
             s, is_partner = PAIR_WO_SEQ[ni]
             ors_rt = 32 if (c.tile_loops and R >= 64 and R % 32 == 0) else RT
             if is_partner:
-                if o_r8 < R:
+                if o_compact_rs and not d2d_bf16:
+                    _for_hl_write_blocks(
+                        o_r8,
+                        lambda r0, m_b, s=s: _pack_hl_ref_strips(
+                            obuf_d2d.at[s],
+                            lambda rs_s: S["acc"][rs_s, pl.ds(0, Hl)],
+                            r0,
+                            m_b,
+                            c,
+                            for_rs=True,
+                            n_live=n_live,
+                        ),
+                    )
+                elif o_r8 < R:
                     _for_o_row_blocks(
                         o_r8,
                         lambda rs, s=s: obuf_d2d.at[s].__setitem__(
@@ -2253,7 +2323,23 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                     return
                 o_pair_cp(s).wait()
                 dst_ref = obuf.at[s]
-                if o_r8 < R:
+                if o_compact_rs:
+                    _for_hl_write_blocks(
+                        o_r8,
+                        lambda r0, m_b, s=s, dst_ref=dst_ref: _pack_hl_ref_strips(
+                            dst_ref,
+                            lambda rs_s: (
+                                S["acc"][rs_s, pl.ds(0, Hl)].astype(bf16).astype(f32)
+                                + _unpack_d2d_ref(pad_d2d.at[s], rs_s)
+                            ),
+                            r0,
+                            m_b,
+                            c,
+                            for_rs=True,
+                            n_live=n_live,
+                        ),
+                    )
+                elif o_r8 < R:
 
                     def _sum_trim(rs, s=s, dst_ref=dst_ref):
                         mine = S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(f32)
@@ -2363,8 +2449,8 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
 
                         def _own_pair_sum_trim(rs):
                             mine = S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(f32)
-                            S["acc"][rs, pl.ds(0, Hl)] = mine + _unpack_d2d(
-                                pad_d2d[3, rs]
+                            S["acc"][rs, pl.ds(0, Hl)] = mine + _unpack_d2d_ref(
+                                pad_d2d.at[3], rs
                             )
 
                         _for_o_row_blocks(o_r8, _own_pair_sum_trim)
@@ -2372,8 +2458,8 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
 
                         def _own_pair_sum(rs, t):
                             mine = S["acc"][rs, pl.ds(0, Hl)].astype(bf16).astype(f32)
-                            S["acc"][rs, pl.ds(0, Hl)] = mine + _unpack_d2d(
-                                pad_d2d[3, rs]
+                            S["acc"][rs, pl.ds(0, Hl)] = mine + _unpack_d2d_ref(
+                                pad_d2d.at[3], rs
                             )
 
                         vpads_tiles(_own_pair_sum)
@@ -2384,11 +2470,13 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                         c.tile_loops and c.tiled_vmem_pads and R <= 64
                     )
                     k.fill_fold_v_pool_router(smr, prep_lhs=not fuse_fold_lhs_o)
-                src_wait = obuf.at[0] if o_r_sl is None else obuf.at[0, o_r_sl]
+                src_wait = (
+                    obuf.at[0] if o_r_cross_sl is None else obuf.at[0, o_r_cross_sl]
+                )
                 dst_wait = (
                     S["pad_o_rs"].at[4]
-                    if o_r_sl is None
-                    else S["pad_o_rs"].at[4, o_r_sl]
+                    if o_r_cross_sl is None
+                    else S["pad_o_rs"].at[4, o_r_cross_sl]
                 )
                 for d in (1, 2, 3):
                     rcopy(
@@ -2450,7 +2538,34 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 # aliases pad_f); every peer already finished qkvg_fold before o_rs.
                 f_finish()
 
-            if o_r8 < R and pipe_pair_o_rs and not c.pipe_ag:
+            if (o_compact_ag or o_compact_rs) and pipe_pair_o_rs and not c.pipe_ag:
+
+                def _o_ag_pack_e8m0(r0, m_b):
+                    def _make_x16(rs16):
+                        if ors_overlap:
+                            mine = S["acc"][rs16, pl.ds(0, Hl)]
+                        else:
+                            mine = S["acc"][rs16, pl.ds(0, Hl)].astype(bf16).astype(
+                                f32
+                            ) + _unpack_d2d_ref(pad_d2d.at[3], rs16)
+                        for slot_o in (4, 5, 6):
+                            mine = mine + _unpack_hl_ref(
+                                S["pad_o_rs"].at[slot_o], rs16, c, for_rs=True
+                            )
+                        return mine
+
+                    _pack_hl_ref_strips(
+                        S["pad_o_ag"].at[me],
+                        _make_x16,
+                        r0,
+                        m_b,
+                        c,
+                        for_rs=False,
+                        n_live=n_live,
+                    )
+
+                _for_hl_write_blocks(o_r8_ag, _o_ag_pack_e8m0)
+            elif o_r8 < R and pipe_pair_o_rs and not c.pipe_ag:
 
                 def _o_ag_pack_trim(rs):
                     if ors_overlap:
@@ -2546,7 +2661,31 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 f_finish()
 
             if c.tiled_vmem_pads:
-                if not c.pipe_ag and c.tile_loops and R >= 64 and R % 32 == 0:
+                if (o_compact_ag or o_compact_rs) and not c.pipe_ag:
+
+                    def _o_ag_pack_e8m0_np(r0, m_b):
+                        def _make_x16(rs16):
+                            mine = _unpack_hl_ref(
+                                S["pad_o_rs"].at[0], rs16, c, for_rs=True
+                            )
+                            for d in range(1, c.tp):
+                                mine = mine + _unpack_hl_ref(
+                                    S["pad_o_rs"].at[d], rs16, c, for_rs=True
+                                )
+                            return mine
+
+                        _pack_hl_ref_strips(
+                            S["pad_o_ag"].at[me],
+                            _make_x16,
+                            r0,
+                            m_b,
+                            c,
+                            for_rs=False,
+                            n_live=n_live,
+                        )
+
+                    _for_hl_write_blocks(o_r8_ag, _o_ag_pack_e8m0_np)
+                elif not c.pipe_ag and c.tile_loops and R >= 64 and R % 32 == 0:
 
                     def _o_ag_pack_32(t, carry_):
                         rs = pl.ds(pl.multiple_of(t * 32, 32), 32)
