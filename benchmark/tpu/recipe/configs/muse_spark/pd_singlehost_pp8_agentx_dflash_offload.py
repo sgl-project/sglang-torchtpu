@@ -44,30 +44,29 @@ PREFILL_MEM_FRACTION = float(os.environ.get("PREFILL_MEM_FRACTION", "0.94"))
 PREFILL_SWA_FULL_TOKENS_RATIO = float(
     os.environ.get("PREFILL_SWA_FULL_TOKENS_RATIO", "0.04")
 )
-# Default PP8 prefill host HiCache to 78 GiB with PREFILL_HICACHE_SWA_FRACTION=0.175:
-# gives ~1.11M SWA host tokens (> 1.096M active AgentX SWA working set) and
-# ~15.7M Full host tokens while keeping P0 cgroup peak safely below 900 GiB.
+# Default PP8 prefill host HiCache to 80 GiB with PREFILL_HICACHE_SWA_FRACTION=0.17:
+# gives ~1.11M SWA host tokens and ~16.2M Full host tokens while keeping P0
+# cgroup peak safely below 900 GiB.
 # Set PREFILL_HICACHE_GB="" to fall back to ratio-based sizing.
-# Decode keeps its own DECODE_HICACHE_SWA_FRACTION=0.28 at 98 GiB (~894k SWA
-# host tokens and ~17.2M Full host tokens per Decode host, +1.25M Full headroom)
-# so dormant sessions stay resident for DRAM recall without starving Decode's
-# SWA pool or exceeding cgroup RAM. Setting legacy HICACHE_SWA_FRACTION
-# overrides both when role-specific vars are unset.
+# Decode keeps its own DECODE_HICACHE_SWA_FRACTION=0.32 at 100 GiB (~1.04M SWA
+# host tokens and ~16.6M Full host tokens per Decode host) so dormant sessions
+# stay resident for DRAM recall without pinning Decode's SWA pool at 99%+.
+# Setting legacy HICACHE_SWA_FRACTION overrides both when role-specific vars are unset.
 PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "4.6"))
-_PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "78")
+_PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "80")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
-DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "98"))
+DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "100"))
 _LEGACY_HICACHE_SWA_FRACTION = os.environ.get("HICACHE_SWA_FRACTION")
 PREFILL_HICACHE_SWA_FRACTION = float(
     os.environ.get(
         "PREFILL_HICACHE_SWA_FRACTION",
-        _LEGACY_HICACHE_SWA_FRACTION or "0.175",
+        _LEGACY_HICACHE_SWA_FRACTION or "0.17",
     )
 )
 DECODE_HICACHE_SWA_FRACTION = float(
     os.environ.get(
         "DECODE_HICACHE_SWA_FRACTION",
-        _LEGACY_HICACHE_SWA_FRACTION or "0.28",
+        _LEGACY_HICACHE_SWA_FRACTION or "0.32",
     )
 )
 # Default PP8 layer partition to balanced "7,8,8,8,8,8,8,7" paired with
@@ -294,21 +293,20 @@ PREFILL_CONFIG["runtime_env"].update(
         ),
         "SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS": os.environ.get(
             "HICACHE_LOOKAHEAD_MAX_CHUNKS",
-            os.environ.get("SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS", "2"),
+            os.environ.get("SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS", "1"),
         ),
         "SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_HOST_TOKENS": os.environ.get(
             "HICACHE_LOOKAHEAD_MAX_HOST_TOKENS",
-            os.environ.get("SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_HOST_TOKENS", "262144"),
+            os.environ.get("SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_HOST_TOKENS", "0"),
         ),
         "SGLANG_TPU_HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION": os.environ.get(
             "HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION", "0.0"
         ),
-        # Cap multi-request (ns>=2) prefill batches to 262,144 host-hit tokens
-        # so two ~350k warm-host requests never pack into one step and stall
-        # PP0-PP4 on a 24+ GB synchronous PCIe H2D wave.
+        # Default 0 (disabled): v12.12 showed capping host_hit with shared-chunk
+        # break triggers 30-41s solo cold-chunk HOL lockouts.
         "SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS": os.environ.get(
             "PREFILL_MAX_BATCH_HOST_HIT_TOKENS",
-            os.environ.get("SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS", "262144"),
+            os.environ.get("SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS", "0"),
         ),
         # Opt-in deterministic waiting_queue HOL admission bypass (0 = off so
         # Raiden WSPT pull pump can be A/B validated independently; set to 4 to
@@ -484,14 +482,14 @@ DECODE_CONFIG["runtime_env"].update(
         "SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP": os.environ.get(
             "SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP", "2"
         ),
-        # Cap Lane-C heavy preallocs to 1 per active decode step and stagger
-        # _preallocate_new_requests onto iter % 4 == 1 so move_transferred,
-        # move_preallocated, victim offload, and settle_offers never stack.
+        # Default 0 (disabled): v12.12 showed capping/staggering preallocs
+        # inflated move_preallocated/move_transferred on D2 while settle_offers
+        # phase-stagger already runs unconditionally in dram_offload_hooks.
         "SGLANG_TPU_DECODE_MAX_HEAVY_PREALLOC_PER_STEP": os.environ.get(
-            "SGLANG_TPU_DECODE_MAX_HEAVY_PREALLOC_PER_STEP", "1"
+            "SGLANG_TPU_DECODE_MAX_HEAVY_PREALLOC_PER_STEP", "0"
         ),
         "SGLANG_TPU_DECODE_STAGGER_PREALLOC": os.environ.get(
-            "SGLANG_TPU_DECODE_STAGGER_PREALLOC", "1"
+            "SGLANG_TPU_DECODE_STAGGER_PREALLOC", "0"
         ),
         "SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO": os.environ.get(
             "SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO", "0.60"
