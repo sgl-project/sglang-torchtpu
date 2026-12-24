@@ -69,15 +69,137 @@ def _check_kv_page_pool(name: PoolName) -> None:
         )
 
 
+# Slot ring depth for overlapping whole-batch HiCache H2D loads (current batch
+# load + lookahead loads across consecutive pipeline/overlap steps). 16 slots
+# prevent ring-wrap stalls under deep PP8 overlap with lookahead enabled.
+_BATCH_GATE_DEFAULT_SLOTS = 16
 # Maximum deterministic pre-eviction passes before a load allocation when a
 # first eviction pass frees a mix of held and unheld pages. Each pass stops
 # immediately if no additional unheld capacity is gained.
 _MAX_PRE_EVICT_PASSES = 4
 
+PageIdsByPool = dict[PoolName, frozenset[int]]
+
+
+def _pages_overlap(
+    entry_pages: Optional[PageIdsByPool],
+    consumer_pages: Optional[PageIdsByPool],
+) -> bool:
+    """Return True if an in-flight H2D load may overlap the pages read by a
+    consuming batch (conservatively True when either side is unscoped or when
+    the consumer omits a pool written by the load)."""
+    if entry_pages is None or consumer_pages is None:
+        return True
+    for pool_name, loaded_pages in entry_pages.items():
+        if not loaded_pages:
+            continue
+        needed_pages = consumer_pages.get(pool_name)
+        if needed_pages is None:
+            return True
+        if not loaded_pages.isdisjoint(needed_pages):
+            return True
+    return False
+
 
 class BatchGateCounter(BatchDoneCounter):
-    """BatchDoneCounter plus the per-layer ``wait_until`` that recurrent-state
-    accessors call once the counter is registered on the req-to-token pool."""
+    """BatchDoneCounter plus sequence-watermark gating, selective per-pool
+    page-ID filtering, and per-layer ``wait_until``.
+
+    In addition to ``BatchDoneCounter``'s per-batch slot (``consumer_index``),
+    tracks every submitted H2D event with a monotonic sequence number and
+    optional destination ``page_ids_by_pool`` so:
+    - A batch hitting pages prefetched on an earlier step
+      (``consumer_index == -1``) waits until every overlapping load up to its
+      watermark has landed.
+    - A COLD batch or a WARM_HBM/CONT batch reading disjoint HBM pages skips
+      synchronizing unrelated in-flight lookahead DMAs while keeping those
+      pending entries in ``_in_flight`` for the later batch that reads them.
+    """
+
+    def __init__(self, num_counters: int = _BATCH_GATE_DEFAULT_SLOTS) -> None:
+        super().__init__(num_counters=num_counters)
+        self._next_seq: int = 0
+        self._in_flight: Deque[tuple[int, TransferEvent, Optional[PageIdsByPool]]] = (
+            deque()
+        )
+        self._consumer_watermark: int = -1
+        self._consumer_page_ids: Optional[PageIdsByPool] = None
+
+    @property
+    def latest_seq(self) -> int:
+        """Monotonic sequence number of the most recently recorded H2D load."""
+        return self._next_seq
+
+    def record_in_flight(
+        self,
+        event: TransferEvent,
+        *,
+        page_ids_by_pool: Optional[PageIdsByPool] = None,
+    ) -> int:
+        """Register a newly submitted H2D event and return its sequence number."""
+        while self._in_flight and self._in_flight[0][1].query():
+            self._in_flight.popleft()
+        self._next_seq += 1
+        seq = self._next_seq
+        self._in_flight.append((seq, event, page_ids_by_pool))
+        return seq
+
+    def set_consumer_watermark(
+        self,
+        watermark: int,
+        *,
+        page_ids_by_pool: Optional[PageIdsByPool] = None,
+    ) -> None:
+        """Set the maximum H2D sequence number and read page set for the next forward."""
+        self._consumer_watermark = watermark
+        self._consumer_page_ids = page_ids_by_pool
+
+    def has_pending_up_to(
+        self,
+        watermark: int,
+        *,
+        page_ids_by_pool: Optional[PageIdsByPool] = None,
+    ) -> bool:
+        """Return True if any unfinished H2D load with ``seq <= watermark`` may
+        overlap ``page_ids_by_pool``."""
+        if watermark < 0:
+            return False
+        for seq, event, entry_pages in self._in_flight:
+            if seq > watermark:
+                break
+            if not event.query() and _pages_overlap(entry_pages, page_ids_by_pool):
+                return True
+        return False
+
+    def wait_up_to(
+        self,
+        watermark: int,
+        *,
+        page_ids_by_pool: Optional[PageIdsByPool] = None,
+    ) -> None:
+        """Synchronize every unfinished H2D load with ``seq <= watermark`` that
+        may overlap ``page_ids_by_pool``, keeping disjoint pending entries for
+        later consumers."""
+        if watermark < 0 or not self._in_flight:
+            return
+        remaining: Deque[tuple[int, TransferEvent, Optional[PageIdsByPool]]] = deque()
+        while self._in_flight:
+            entry = self._in_flight.popleft()
+            seq, event, entry_pages = entry
+            if event.query():
+                continue
+            if seq <= watermark and _pages_overlap(entry_pages, page_ids_by_pool):
+                event.synchronize()
+                continue
+            remaining.append(entry)
+        self._in_flight = remaining
+
+    def wait(self) -> None:
+        super().wait()
+        self.wait_up_to(
+            self._consumer_watermark,
+            page_ids_by_pool=self._consumer_page_ids,
+        )
 
     def wait_until(self, threshold: int) -> None:
         # The whole batch lands at once; the TPU backends read state without it.
@@ -86,6 +208,12 @@ class BatchGateCounter(BatchDoneCounter):
         if torch.compiler.is_compiling():
             return
         self.wait()
+
+    def reset(self) -> None:
+        self._in_flight.clear()
+        self._consumer_watermark = -1
+        self._consumer_page_ids = None
+        super().reset()
 
 
 class _FencedDeviceToHostEngine(L2TransferEngine):
@@ -686,6 +814,62 @@ class TpuDMAHybridCacheController(HybridCacheController):
             )
         )
 
+    @staticmethod
+    def _indices_to_page_ids(
+        host_pool: Any, device_indices: Optional[torch.Tensor]
+    ) -> Optional[frozenset[int]]:
+        """Extract device page IDs written by one host-pool H2D transfer.
+
+        Returns ``None`` if indices are absent/non-CPU or ``page_size`` is
+        unavailable so callers fall back to an unscoped conservative wait
+        without performing any device-to-host read.
+        """
+        if device_indices is None:
+            return None
+        if device_indices.numel() == 0:
+            return frozenset()
+        if device_indices.device.type != "cpu":
+            return None
+        page_size = int(getattr(host_pool, "page_size", 0) or 0)
+        if page_size <= 0:
+            return None
+        pages = (device_indices[::page_size] // page_size).tolist()
+        translator = getattr(host_pool, "_device_page_translator", None)
+        if translator is not None:
+            pages = translator(pages)
+        return frozenset(int(p) for p in pages if int(p) > 0)
+
+    def _extract_load_page_ids(self, op: CacheOperation) -> Optional[PageIdsByPool]:
+        """Collect per-pool destination KV page IDs for an H2D ``CacheOperation``.
+
+        Returns ``None`` if any transfer targets a non-KV-page pool (such as
+        Mamba recurrent state) or lacks host-resident indices, forcing an
+        unscoped wait on ``BatchGateCounter``.
+        """
+        mem_pool_host = getattr(self, "mem_pool_host", None)
+        if mem_pool_host is None:
+            return None
+        anchor = mem_pool_host.anchor_entry
+        if anchor.name not in _KV_PAGE_POOLS:
+            return None
+        anchor_pages = self._indices_to_page_ids(anchor.host_pool, op.device_indices)
+        if anchor_pages is None:
+            return None
+        pages_by_pool: dict[PoolName, set[int]] = {anchor.name: set(anchor_pages)}
+        for transfer in op.pool_transfers or ():
+            entry = mem_pool_host.entry_map.get(transfer.name)
+            if entry is None or entry is anchor:
+                continue
+            if transfer.name not in _KV_PAGE_POOLS:
+                return None
+            pool_pages = self._indices_to_page_ids(
+                entry.host_pool, transfer.device_indices
+            )
+            if pool_pages is None:
+                return None
+            pages_by_pool.setdefault(transfer.name, set()).update(pool_pages)
+        return {name: frozenset(pids) for name, pids in pages_by_pool.items()}
+
     def start_loading(self) -> int:
         if not self.load_queue:
             return -1
@@ -705,6 +889,11 @@ class TpuDMAHybridCacheController(HybridCacheController):
         # DMAs overlap whatever the scheduler runs before that forward.
         finish_event = CombinedFutureEvent(self._issue_pool_dmas(op, load=True))
         self.layer_done_counter.set_event(producer_id, finish_event)
+        if isinstance(self.layer_done_counter, BatchGateCounter):
+            self.layer_done_counter.record_in_flight(
+                finish_event,
+                page_ids_by_pool=self._extract_load_page_ids(op),
+            )
         self.ack_load_queue.append(
             HiCacheAck(
                 start_event=NOOP_EVENT,
