@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import time
+from array import array
 from collections.abc import Callable
 from typing import Any
 
@@ -108,11 +109,49 @@ def _is_prefill_disagg() -> bool:
     return get_disagg().disaggregation_mode == "prefill"
 
 
+def _req_token_ids(req: Any) -> array:
+    """Return ``origin_input_ids + output_ids`` as ``array('q')`` for ``RadixKey``.
+
+    ``RadixKey.match_at`` asserts exact container type equality against tree
+    node keys (``array('q')`` in ``UnifiedRadixCache`` / ``RadixCache``).
+    Returns ``origin_input_ids`` directly without an O(context) copy when
+    ``output_ids`` is empty and ``origin_input_ids`` is already ``array('q')``.
+    """
+    origin = req.origin_input_ids
+    output = req.output_ids
+    if not output:
+        if isinstance(origin, array) and origin.typecode == "q":
+            return origin
+        return array("q", origin)
+    if (
+        isinstance(origin, array)
+        and origin.typecode == "q"
+        and isinstance(output, array)
+        and output.typecode == "q"
+    ):
+        return origin + output
+    combined = array("q", origin)
+    combined.extend(output)
+    return combined
+
+
 def _match_req_prefix(tree_cache: Any, req: Any) -> MatchResult:
     """Match ``req`` against ``tree_cache`` without mutating ``req``."""
-    token_ids = list(req.origin_input_ids) + list(req.output_ids)
+    if getattr(req, "positional_embed_overrides", None) is not None:
+        token_ids = array("q")
+        max_prefix_len = None
+    else:
+        token_ids = _req_token_ids(req)
+        compute_max = getattr(req, "_compute_max_prefix_len", None)
+        max_prefix_len = (
+            int(compute_max(len(token_ids))) if callable(compute_max) else None
+        )
     match_result = tree_cache.match_prefix(
-        MatchPrefixParams(key=_req_radix_key(tree_cache, req, token_ids))
+        MatchPrefixParams(
+            key=_req_radix_key(
+                tree_cache, req, token_ids, max_prefix_len=max_prefix_len
+            )
+        )
     )
     if core_envs.SGLANG_RADIX_FORCE_MISS.get():
         match_result = zero_match_result(
