@@ -75,6 +75,10 @@ def with_dflash(config, concurrency: int, *, draft=DRAFT, block=None) -> dict:
         # retires through the async copy worker's draft-tail copy
         # (sglang_tpu/kv_free_fence.py); the server recipe turns the worker off.
         config["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"] = "1"
+    if config["server_args"].get("dcp_size", 1) > 1:
+        # Under decode context parallelism the TPU platform serves DFlash only
+        # with target verify on the sparse MLA DCP forward, behind this switch.
+        config["runtime_env"]["SGLANG_TPU_DCP_SPEC_VERIFY"] = "1"
     return config
 
 

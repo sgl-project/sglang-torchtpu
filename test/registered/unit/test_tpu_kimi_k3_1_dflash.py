@@ -77,6 +77,14 @@ class TestKimiK31Dflash(unittest.TestCase):
         env = dflash.with_dflash(SERVER_CONFIG, 4)["runtime_env"]
         self.assertEqual(env["SGLANG_TPU_ASYNC_COPY_WORKER"], "0")
 
+    def test_a_dcp_target_turns_dcp_verify_on(self):
+        dcp = deepcopy(SERVER_CONFIG)
+        dcp["server_args"]["dcp_size"] = 8
+        env = dflash.with_dflash(dcp, 4)["runtime_env"]
+        self.assertEqual(env["SGLANG_TPU_DCP_SPEC_VERIFY"], "1")
+        env = dflash.with_dflash(SERVER_CONFIG, 4)["runtime_env"]
+        self.assertNotIn("SGLANG_TPU_DCP_SPEC_VERIFY", env)
+
 
 if __name__ == "__main__":
     unittest.main()
