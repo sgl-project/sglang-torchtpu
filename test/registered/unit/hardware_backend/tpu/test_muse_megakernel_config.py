@@ -226,7 +226,7 @@ class TestMuseMegakernelConfig(CustomTestCase):
                         self.assertEqual((cfg.expert_depth, cfg.ring_slots), (3, 5))
                     if cfg.fold_f or cfg.fold_o:
                         self.assertTrue(fold_fits(cfg))
-                    self.assertEqual(cfg.sal_fp8_dot, 0)  # env default; recipes set 2
+                    self.assertEqual(cfg.sal_fp8_dot, 2)
                     budget = (
                         ops._TILED_VY2_VMEM_BUDGET
                         if cfg.tiled_vmem_y >= 2
@@ -471,32 +471,44 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
 
     def test_q4_preconditions_fall_back_cleanly(self):
         # EXPERT_GROUP=0 (62 expert units > _ARMS5_MAX_UNITS): falls back to unpaired
-        # experts and depth<=3 ring (no fp8 QK / attn_tail without _q4_tuned or SAL_FP8_DOT).
+        # experts and depth<=3 ring; with default SAL_FP8_DOT=2, attn_tail remains valid
+        # on FP8 SAL shapes while falling back to False when SAL_FP8_DOT=0.
         for n_req in (4, 8, 16, 32):
             with self.subTest(case="expert_group_0", n_req=n_req):
                 cfg = _q4_config(q=4, n_req=n_req, expert_group=0)
-                self._assert_unpaired_base(cfg)
+                self._assert_unpaired_base(cfg, expect_attn_tail=True)
                 self.assertTrue(cfg.y_send_group_end)
                 if cfg.row_tile:
                     self.assertEqual(cfg.tiled_pair_y, 0 if cfg.rows <= 64 else 2)
-        # Fused KV pool and tp=4 disable SAL-only attn_fp8_qk / attn_tail while keeping
-        # QBLOCK TP stacked expert pairing.
+        with tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(0):
+            cfg_no_dot = _q4_config(q=4, n_req=8, expert_group=0)
+            self._assert_unpaired_base(cfg_no_dot, expect_attn_tail=False)
+            cfg_tp4_no_dot = _q4_config(q=4, n_req=4, tp=4)
+            self.assertFalse(cfg_tp4_no_dot.attn_tail)
+        # Fused KV pool disables SAL-only attn_fp8_qk / attn_tail while keeping
+        # QBLOCK TP stacked expert pairing; tp=4 q=8 exceeds joint-head q*g <= 64.
         for n_req in (4, 8, 16):
             with self.subTest(case="fused_kv", n_req=n_req):
                 cfg = _q4_config(q=4, n_req=n_req, kv_sal=False)
                 self.assertTrue(cfg.ex_pair)
+                self.assertEqual(cfg.sal_fp8_dot, 0)
                 self.assertFalse(cfg.attn_fp8_qk)
                 self.assertFalse(cfg.attn_tail)
         cfg_tp4 = _q4_config(q=4, n_req=4, tp=4)
         self.assertTrue(cfg_tp4.ex_pair)
         self.assertFalse(cfg_tp4.attn_fp8_qk)
-        self.assertFalse(cfg_tp4.attn_tail)
+        self.assertTrue(cfg_tp4.attn_tail)
+        cfg_tp4_q8 = _q4_config(q=8, n_req=4, tp=4)
+        self.assertTrue(cfg_tp4_q8.ex_pair)
+        self.assertFalse(cfg_tp4_q8.attn_fp8_qk)
+        self.assertFalse(cfg_tp4_q8.attn_tail)
 
     def test_validate_enforces_ex_pair_and_attn_tail_preconditions(self):
         cfg_b4 = _q4_config(q=4, n_req=4)
         cfg_b16 = _q4_config(q=4, n_req=16)
         cfg_fused = _q4_config(q=4, n_req=8, kv_sal=False)
         cfg_tp4 = _q4_config(q=4, n_req=4, tp=4)
+        cfg_tp4_q8 = _q4_config(q=8, n_req=4, tp=4)
         with self.assertRaises(AssertionError):
             msgspec.structs.replace(
                 cfg_b4, ex_pair=True, ex_issue_pairs=False
@@ -508,7 +520,9 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
         with self.assertRaises(AssertionError):
             msgspec.structs.replace(cfg_fused, attn_tail=True).validate()
         with self.assertRaises(AssertionError):
-            msgspec.structs.replace(cfg_tp4, attn_tail=True).validate()
+            msgspec.structs.replace(cfg_tp4, sal_fp8_dot=0, attn_tail=True).validate()
+        with self.assertRaises(AssertionError):
+            msgspec.structs.replace(cfg_tp4_q8, attn_tail=True).validate()
 
     def test_expert_depth_and_kv_ring_depth_invariants(self):
         cfg_b8 = _q4_config(q=4, n_req=8)
@@ -565,21 +579,45 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
                 if (q, n_req) == (8, 32):
                     self.assertEqual(cfg.ring_slots, 4)
         ep_cfg = _q4_config(q=4, n_req=8, moe_mode="ep")
-        self._assert_unpaired_base(ep_cfg)
+        self._assert_unpaired_base(ep_cfg, expect_attn_tail=True)
         self.assertFalse(ep_cfg.y_send_group_end)
         with tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(0):
             no_qb = _q4_config(q=4, n_req=8)
-            self._assert_unpaired_base(no_qb)
+            self._assert_unpaired_base(no_qb, expect_attn_tail=True)
             self.assertTrue(no_qb.y_send_group_end)
 
-    def _assert_unpaired_base(self, cfg: MKConfig):
+    def _assert_unpaired_base(self, cfg: MKConfig, *, expect_attn_tail: bool = False):
         self.assertFalse(cfg.ex_pair)
         self.assertFalse(cfg.ex_pair_odd)
         self.assertFalse(cfg.ex_pair16)
         self.assertEqual(cfg.kv_ring_depth, 0)
         self.assertIn(cfg.expert_depth, (1, 3))
         self.assertFalse(cfg.attn_fp8_qk)
-        self.assertFalse(cfg.attn_tail)
+        self.assertEqual(cfg.attn_tail, expect_attn_tail)
+
+    def test_zero_side_effect_env_defaults_and_guards(self):
+        # Strictly lossless defaults are ON; side-effect switches stay OFF by default.
+        self.assertEqual(tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.default, 2)
+        self.assertTrue(tpu_envs.SGLANG_TPU_MK_FOLD_ATTN_SCALE.default)
+        self.assertTrue(tpu_envs.SGLANG_TPU_MUSE_MK_ATTN_COL_MASK.default)
+        self.assertFalse(tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.default)
+        self.assertEqual(tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.default, 0)
+        self.assertEqual(tpu_envs.SGLANG_TPU_MUSE_MK_EXPERT_GROUP.default, 0)
+        self.assertEqual(tpu_envs.SGLANG_TPU_MUSE_MK_MAX_ROWS.default, 32)
+        self.assertEqual(tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.default, 0)
+        self.assertIsNone(tpu_envs.SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK.default)
+        # SAL_FP8_DOT=2 is a no-op on BF16 SAL and non-SAL pools.
+        cfg_bf16_sal = _config(_megakernel(), 4, 4, kv_sal=True, kv_sal_fp8=False)
+        self.assertEqual(cfg_bf16_sal.sal_fp8_dot, 0)
+        cfg_fused = _config(_megakernel(), 4, 4, kv_sal=False, kv_sal_fp8=False)
+        self.assertEqual(cfg_fused.sal_fp8_dot, 0)
+        self.assertFalse(cfg_fused.attn_col_mask)
+        # FOLD_ATTN_SCALE=True is guarded by power-of-two attn_scale.
+        geo_non_pow2 = SimpleNamespace(**{**vars(_GEOMETRY), "attn_scale": 0.1})
+        mk_non_pow2 = _megakernel()
+        mk_non_pow2.geo = geo_non_pow2
+        cfg_non_pow2 = _config(mk_non_pow2, 4, 4, **_FP8_SAL)
+        self.assertFalse(cfg_non_pow2.fold_attn_scale)
 
     def test_sal_fp8_dot2_enables_attn_tail_and_single_p_buffer_across_q(self):
         with (
