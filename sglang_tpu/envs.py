@@ -156,6 +156,11 @@ class TpuEnvs:
     # deployment that compiles its prompt lengths at startup, the per-shard
     # form runs requests faster, and the server takes longer to start.
     SGLANG_TPU_OPT_H3_SHARD_EMBEDDING = EnvBool(False)
+    # MiniMax-H3 (multimodal_gen): replace the 6 per-block AdaLN index_select
+    # gathers with fused Pallas modulation ops at quality "lossless" / "high"
+    # ("exact" keeps index_select). Set to 0 to revert to index_select for
+    # regression bisecting.
+    SGLANG_TPU_OPT_H3_INDEXED_ADALN = EnvBool(True)
     # MiniMax-H3 (multimodal_gen): every DiT block of a denoise step as one
     # Pallas megakernel call over the Ulysses group (multimodal_gen/minimax_h3/megakernel/).
     # Needs TPU, Ulysses over the whole world, ring 1, TP 1 and resident bf16
@@ -923,6 +928,10 @@ class TpuEnvs:
     # sc_prepush=2, tc_exchange=True).
     SGLANG_TPU_MOE_FUSED_EP_PUSH_SC_PREPUSH = EnvInt(None)
     SGLANG_TPU_MOE_FUSED_EP_PUSH_TC_EXCHANGE = EnvBool(None)
+    # INT4 MoE kernel mode (moe/int4_mode.py). Unset: W4A16 group dots.
+    # "vmem-bf16": dequantize in VMEM, one bf16 dot per tile. "vmem-fp8": fp8
+    # weight tiles and activations.
+    SGLANG_TPU_INT4_MOE_MODE = EnvStr(None)
 
     # Diffusion ring attention
     # Run ring attention on the Pallas paths (ICI-DMA kernel, short-shard 2D ring);
@@ -931,6 +940,10 @@ class TpuEnvs:
     # Use the fixed-m softmax on heads whose logit bound allows it,
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
+
+    # DeepSeek-V4.1 request window: run SWA page moves through VMEM
+    # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
+    SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:

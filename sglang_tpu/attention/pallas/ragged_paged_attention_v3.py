@@ -712,10 +712,10 @@ def _ragged_paged_attention_kernel_loop(
             # Make sure the current bkv buffer is safe to overwrite.
             wait_update_kv_cache(bkv_sem_idx)
 
-            for i in range(bkv_p):
-                sz = jnp.clip(kv_left_frm_cache - i * page_size, 0, page_size)
-                # Pages past the sequence's cached KV copy sz == 0 tokens;
-                # clamp them to its own last page, not the next sequence's.
+            num_cache_pages = cdiv(bkv_sz_frm_cache, page_size)
+
+            def fetch_cache_page(i, _):
+                sz = jnp.minimum(kv_left_frm_cache - i * page_size, page_size)
                 page_idx = jnp.minimum(page_indices_offset + i, last_kv_page_idx)
                 _async_copy(
                     cache_hbm_ref.at[pl.ds(page_indices_ref[page_idx] * page_size, sz)],
@@ -724,13 +724,17 @@ def _ragged_paged_attention_kernel_loop(
                     wait=False,
                 )
 
-            new_kv_len_start = q_end - kv_left_frm_new
-            _async_copy(
-                kv_hbm_ref.at[pl.ds(new_kv_len_start, bkv_sz_frm_new)],
-                vmem_ref.at[pl.ds(bkv_sz_frm_cache, bkv_sz_frm_new)],
-                sem,
-                wait,
-            )
+            lax.fori_loop(0, num_cache_pages, fetch_cache_page, None, unroll=False)
+
+            @pl.when(bkv_sz_frm_new > 0)
+            def _():
+                new_kv_len_start = q_end - kv_left_frm_new
+                _async_copy(
+                    kv_hbm_ref.at[pl.ds(new_kv_len_start, bkv_sz_frm_new)],
+                    vmem_ref.at[pl.ds(bkv_sz_frm_cache, bkv_sz_frm_new)],
+                    sem,
+                    wait=False,
+                )
         else:
             dst = vmem_ref.at[pl.ds(0, bkv_sz_frm_cache + bkv_sz_frm_new)]
             _async_copy(

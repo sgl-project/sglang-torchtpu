@@ -20,6 +20,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.kda_layout import kda_packed_weights_shape
+from sglang_tpu.kimi_k3.kda_weights import bind_packed_kda_weights
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
@@ -80,6 +81,9 @@ class TestKimiK3ConstructOnTpu(CustomTestCase):
                 for param in (kda.qkv_conv1d.weight, kda.dt_bias, kda.A_log):
                     param.copy_(torch.randn(param.shape))
         model.post_load_weights()
+        # The TPU platform's process_model_after_loading step; the CPU platform
+        # this test runs on leaves it out.
+        bind_packed_kda_weights(model)
         for kda in kdas:
             attn = kda.attn
             # forward_qkvbfg_fused passes the whole [q, k, v, g] projection.

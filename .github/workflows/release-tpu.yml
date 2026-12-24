@@ -344,8 +344,17 @@ jobs:
           want_sglang = os.environ["SGLANG_VERSION"]
           assert version("sglang") == want_sglang, (version("sglang"), want_sglang)
           assert version("sglang-tpu") == want, (version("sglang-tpu"), want)
-          names = {ep.name for ep in entry_points(group="sglang.srt.platforms")}
-          assert "tpu_oot" in names, names
+          def dist(ep):
+              return re.sub(r"[-_.]+", "-", ep.dist.name).lower()
+
+          platforms = {ep.name: dist(ep) for ep in entry_points(group="sglang.srt.platforms")}
+          names = set(platforms)
+          # Both TPU identities ship in the plugin; the fork's wheel declares no plugin entry point.
+          assert platforms.get("tpu") == "sglang-tpu", platforms
+          assert platforms.get("tpu_oot") == "sglang-tpu", platforms
+          for group in ("sglang.srt.platforms", "sglang.srt.plugins"):
+              owners = {dist(ep) for ep in entry_points(group=group)}
+              assert "sglang" not in owners, (group, owners)
           # Compare normalized names: the pin may be spelled torch-tpu or torch_tpu.
           deps = {re.split(r"[^A-Za-z0-9._-]", r, maxsplit=1)[0].lower().replace("_", "-")
                   for r in requires("sglang") or []}

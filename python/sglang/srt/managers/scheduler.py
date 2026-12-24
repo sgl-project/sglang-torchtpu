@@ -365,13 +365,14 @@ from sglang.srt.mem_cache.common import (
     storage_prefetch_end,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
-from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
+from sglang.srt.mem_cache.kv.alloc.demand import chunk_granule, window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     ForwardLaunch,
     forward_steps_of,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
+from sglang.srt.model_executor.encoder_swa_replay import MAX_REPLAY_TOKENS
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
@@ -4816,6 +4817,37 @@ class Scheduler(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).release_state_slot(req)
 
+    def _short_head_chunk_size(
+        self, chunked_prefill_size: Optional[int], *, page_size: int
+    ):
+        """Shrink this pass's chunk when its head request is short (see the
+        SGLANG_SHORT_HEAD_PREFILL_* envs)."""
+        short = envs.SGLANG_SHORT_HEAD_PREFILL_CHUNK_SIZE.get()
+        if chunked_prefill_size is None or not 0 < short < chunked_prefill_size:
+            return chunked_prefill_size
+        # A prefix hit may only be discovered after choosing the cap. Leave
+        # room for one aligned cut even after replay consumes its share.
+        min_chunk = chunk_granule(page_size, self.truncation_align_size)
+        if get_exec().features.enable_encoder_swa_bounded_replay:
+            min_chunk += MAX_REPLAY_TOKENS
+        if short < min_chunk:
+            return chunked_prefill_size
+        head = self.chunked_req
+        others = len(self.waiting_queue)
+        if head is None:
+            if not self.waiting_queue:
+                return chunked_prefill_size
+            head = self.waiting_queue[0]
+            others -= 1
+        left = len(head.origin_input_ids) + len(head.output_ids)
+        left -= head.prefix_len
+        # The larger limit only for a lone request: with others waiting, the
+        # full chunk fills with them instead of padding.
+        limit = short
+        if not others:
+            limit = max(short, envs.SGLANG_SHORT_HEAD_PREFILL_MAX_TOKENS.get())
+        return short if left <= limit else chunked_prefill_size
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -4904,6 +4936,15 @@ class Scheduler(
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
+        # Use the same widened page for the short cap and prefill admission.
+        prefill_page_size = (
+            self.page_size * get_parallel().attn_dcp_size
+            if current_platform.dcp_shards_every_kv_pool()
+            else self.page_size
+        )
+        chunked_prefill_size = self._short_head_chunk_size(
+            chunked_prefill_size, page_size=prefill_page_size
+        )
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -4923,12 +4964,7 @@ class Scheduler(
         )
 
         adder = adder_cls(
-            # TPU DCP cuts prefill chunks at whole widened pages.
-            (
-                self.page_size * get_parallel().attn_dcp_size
-                if current_platform.dcp_shards_every_kv_pool()
-                else self.page_size
-            ),
+            prefill_page_size,
             self.tree_cache,
             self.token_to_kv_pool_allocator,
             running_batch,
@@ -5437,9 +5473,9 @@ class Scheduler(
         self.invariant_checker.run(CheckPhase.RESULT, batch)
         batch.drop_inflight_step()
         # The pages freed while the forward ran join the free lists. Every
-        # result processor has already synchronized an event recorded behind
-        # the step's `forward_done`: its `copy_done`, or on a pipeline stage its
-        # `d2h_event` (see `_pp_result_done_event`).
+        # result processor has already synchronized an event at or behind the
+        # step's `forward_done`: its `copy_done`, or on a pipeline stage its
+        # `d2h_event` (see `_pp_output_done_event`).
         forward_steps = forward_steps_of(
             getattr(self, "token_to_kv_pool_allocator", None)
         )
@@ -6022,6 +6058,16 @@ class Scheduler(
         batch_result: GenerationBatchResult,
     ) -> None:
         """Stash this iter's relay payload for next iter's resolve_forward_inputs."""
+        if (
+            self._pp_wave is not None
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+            and batch.beam_tail is None
+            and self.uocr_runtime is None
+            and batch_result.next_draft_input is None
+        ):
+            # A PD prefill worker never runs decode/mixed steps that gather from
+            # future_map.output_tokens_buf.
+            return
         if self.spec_algorithm.is_ngram():
             if batch_result.next_draft_input is not None:
                 payload = RelayPayload.from_ngram(batch_result.next_draft_input)
