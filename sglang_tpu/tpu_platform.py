@@ -400,6 +400,31 @@ def _check_block_major_disaggregation(cfg) -> None:
         )
 
 
+def _uses_true_on_policy() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get()
+
+
+def _check_true_on_policy_supported(server_args) -> None:
+    """Refuses configurations the batch-invariant kernels do not cover."""
+    from sglang.srt.arg_groups.overrides import attention_backends_of, resolving_view
+
+    cfg = resolving_view(server_args)
+    # Only batched RPA takes the pinned KV block (rl/true_on_policy/hooks.py pin_kv_block).
+    for backend in (cfg.attention_backend, *attention_backends_of(cfg)):
+        if backend != "pallas_tpu_rpa_batched":
+            raise ValueError(
+                "SGLANG_TPU_ENABLE_TRUE_ON_POLICY requires the pallas_tpu_rpa_batched "
+                f"attention backend for prefill and decode; got {backend!r}."
+            )
+    if cfg.tp_size != 1:
+        raise ValueError(
+            "SGLANG_TPU_ENABLE_TRUE_ON_POLICY serves --tp-size 1 only; got "
+            f"--tp-size {cfg.tp_size}."
+        )
+
+
 def _uses_seq_along_lane_kv() -> bool:
     """Ask the backend, so the pool cannot disagree with the kernel."""
     from sglang_tpu.attention_pallas_rpa_batched import (
@@ -1857,6 +1882,8 @@ class TpuSRTPlatform(SRTPlatform):
             _pin_req_to_token_on_host("--attention-backend flywheel")
         if _uses_block_major_kv():
             _check_block_major_supported(server_args)
+        if _uses_true_on_policy():
+            _check_true_on_policy_supported(server_args)
         _resolve_unified_kv_pool(server_args)
 
     # ------------------------------------------------------------------
