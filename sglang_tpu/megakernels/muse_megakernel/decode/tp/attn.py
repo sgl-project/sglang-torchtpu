@@ -4283,6 +4283,7 @@ def _request_swa_quad_body(
     js = (j0, j0 + 1, j0 + 2, jnp.where(has_u3, j0 + 3, j0 + 2))
     if k.swa_meta_ok:
         first_chs = tuple(S["swa_meta"][jj] for jj in js)
+        nchs = tuple(S["swa_meta"][c.n_req + jj] for jj in js)
         f4_01 = jnp.bitwise_and(
             S["swa_meta"][2 * c.n_req + js[0]], S["swa_meta"][2 * c.n_req + js[1]]
         )
@@ -4291,13 +4292,16 @@ def _request_swa_quad_body(
         )
         f4_all = jnp.bitwise_and(f4_01, f4_23)
         all4_fast_4 = jnp.bitwise_and(f4_all, 1) != 0
-        all4_fast_5 = jnp.bitwise_and(f4_all, 2) != 0
-        for jj in js:
-            all4_fast_5 = all4_fast_5 & (S["swa_meta"][c.n_req + jj] == 5)
+        all4_fast_45 = jnp.bitwise_and(f4_all, 2) != 0
+        for nch_u in nchs:
+            all4_fast_45 = all4_fast_45 & (jax.lax.shift_right_logical(nch_u, 1) == 2)
+        has_ch4s = tuple(nch_u == 5 for nch_u in nchs)
+        all4_has_ch4 = has_ch4s[0] & has_ch4s[1] & has_ch4s[2] & has_ch4s[3]
     else:
         first_chs_l = []
+        has_ch4_l = []
         all4_fast_4 = jnp.bool_(True)
-        all4_fast_5 = jnp.bool_(True)
+        all4_fast_45 = jnp.bool_(True)
         for jj in js:
             r_jj = jj * 4
             p_lo_jj = pos_ref[r_jj]
@@ -4309,6 +4313,7 @@ def _request_swa_quad_body(
                 jnp.logical_and(r_jj < k.n_live, p_lo_jj > 0), lch - fch + 1, 0
             )
             first_chs_l.append(fch)
+            has_ch4_l.append(nch == 5)
             plist = [pos_ref[r_jj + t] for t in range(4)]
             mn = plist[0]
             mx = plist[0]
@@ -4325,8 +4330,10 @@ def _request_swa_quad_body(
             chi = jnp.clip(ce - fch, clo, nch)
             prefix_ok = (clo == 1) & (chi == 4)
             all4_fast_4 = all4_fast_4 & prefix_ok & (nch == 4)
-            all4_fast_5 = all4_fast_5 & prefix_ok & (nch == 5)
+            all4_fast_45 = all4_fast_45 & prefix_ok & ((nch == 4) | (nch == 5))
         first_chs = tuple(first_chs_l)
+        has_ch4s = tuple(has_ch4_l)
+        all4_has_ch4 = has_ch4s[0] & has_ch4s[1] & has_ch4s[2] & has_ch4s[3]
 
     def _fallback_four_singles():
         def _one(u, carry):
@@ -4495,20 +4502,52 @@ def _request_swa_quad_body(
         """
         sbases = tuple(jnp.bitwise_and(jj * W, kr_mask) for jj in js)
         if flat_swa_ring:
-            slots_u = tuple(
+            slots_raw = tuple(
                 tuple(jnp.bitwise_and(sbases[u] + loc, kr_mask) for loc in range(nc))
                 for u in range(4)
             )
             with _scope("kv_wait"):
                 for u in range(3):
-                    for loc in range(nc):
-                        wait_flat_slot(slots_u[u][loc])
+                    for loc in range(min(nc, 4)):
+                        wait_flat_slot(slots_raw[u][loc])
 
                 @pl.when(has_u3)
                 def _wait_u3():
-                    for loc in range(nc):
-                        wait_flat_slot(slots_u[3][loc])
+                    for loc in range(min(nc, 4)):
+                        wait_flat_slot(slots_raw[3][loc])
 
+                if nc == 5:
+
+                    def _wait_all_ch4():
+                        for u in range(3):
+                            wait_flat_slot(slots_raw[u][4])
+                        pl.when(has_u3)(lambda: wait_flat_slot(slots_raw[3][4]))
+
+                    def _wait_some_ch4():
+                        for u in range(3):
+                            pl.when(has_ch4s[u])(
+                                lambda sl=slots_raw[u][4]: wait_flat_slot(sl)
+                            )
+                        pl.when(has_u3 & has_ch4s[3])(
+                            lambda: wait_flat_slot(slots_raw[3][4])
+                        )
+
+                    jax.lax.cond(all4_has_ch4, _wait_all_ch4, _wait_some_ch4)
+
+            # When n_ch == 4 (p_lo % 512 == 0), chunk 4 was not prefetched; redirect
+            # loc == 4 to already-waited live slot 3 (all 512 cols are masked to NEG,
+            # giving exp2(NEG) == 0.0 and bit-exact 0.0 PV contribution).
+            slots_u = tuple(
+                tuple(
+                    (
+                        jnp.where(has_ch4s[u], slots_raw[u][4], slots_raw[u][3])
+                        if loc == 4
+                        else slots_raw[u][loc]
+                    )
+                    for loc in range(nc)
+                )
+                for u in range(4)
+            )
             chunks = tuple(
                 (slots_u[u][loc], 0, loc == 0, u, loc)
                 for u in range(4)
@@ -4519,9 +4558,13 @@ def _request_swa_quad_body(
             e1s = tuple(jnp.bitwise_and(e0 + 1, er_mask) for e0 in e0s)
             s2s = tuple(jax.lax.shift_left(e1, 1) for e1 in e1s)
             if nc == 5:
-                e2s = tuple(jnp.bitwise_and(e0 + 2, er_mask) for e0 in e0s)
-                s4s = tuple(jax.lax.shift_left(e2, 1) for e2 in e2s)
+                e2s_raw = tuple(jnp.bitwise_and(e0 + 2, er_mask) for e0 in e0s)
+                s4s = tuple(jax.lax.shift_left(e2, 1) for e2 in e2s_raw)
+                e2s = tuple(
+                    jnp.where(has_ch4s[u], e2s_raw[u], e1s[u]) for u in range(4)
+                )
             else:
+                e2s_raw = ()
                 e2s = ()
                 s4s = ()
 
@@ -4537,7 +4580,9 @@ def _request_swa_quad_body(
                     wait_eh(e1s[u], 0, s2s[u])
                     wait_eh(e1s[u], 512, s2s[u] + 1)
                     if nc == 5:
-                        wait_eh(e2s[u], 0, s4s[u])
+                        pl.when(has_ch4s[u])(
+                            lambda e=e2s_raw[u], s=s4s[u]: wait_eh(e, 0, s)
+                        )
 
                 @pl.when(has_u3)
                 def _wait_u3():
@@ -4546,7 +4591,7 @@ def _request_swa_quad_body(
                     wait_eh(e1s[3], 0, s2s[3])
                     wait_eh(e1s[3], 512, s2s[3] + 1)
                     if nc == 5:
-                        wait_eh(e2s[3], 0, s4s[3])
+                        pl.when(has_ch4s[3])(lambda: wait_eh(e2s_raw[3], 0, s4s[3]))
 
             def _chunk_entry(u: int, loc: int):
                 if loc < 2:
@@ -4792,26 +4837,16 @@ def _request_swa_quad_body(
 
         if W >= 5:
             return jax.lax.cond(
-                all4_fast_4,
-                lambda: _run_quad_ret(4),
-                lambda: jax.lax.cond(
-                    all4_fast_5,
-                    lambda: _run_quad_ret(5),
-                    lambda: jnp.bool_(False),
-                ),
+                all4_fast_45,
+                lambda: _run_quad_ret(5),
+                lambda: jnp.bool_(False),
             )
         return jax.lax.cond(
             all4_fast_4, lambda: _run_quad_ret(4), lambda: jnp.bool_(False)
         )
 
     if W >= 5:
-        jax.lax.cond(
-            all4_fast_4,
-            lambda: _run_quad_q4(4),
-            lambda: jax.lax.cond(
-                all4_fast_5, lambda: _run_quad_q4(5), _fallback_four_singles
-            ),
-        )
+        jax.lax.cond(all4_fast_45, lambda: _run_quad_q4(5), _fallback_four_singles)
     else:
         jax.lax.cond(all4_fast_4, lambda: _run_quad_q4(4), _fallback_four_singles)
 
@@ -4932,15 +4967,18 @@ def _request_swa_pair_body(
     if k.swa_meta_ok:
         first_ch0 = S["swa_meta"][j0]
         first_ch1 = S["swa_meta"][j1]
+        n_ch0 = S["swa_meta"][c.n_req + j0]
+        n_ch1 = S["swa_meta"][c.n_req + j1]
         f4_both = jnp.bitwise_and(
             S["swa_meta"][2 * c.n_req + j0], S["swa_meta"][2 * c.n_req + j1]
         )
         both_fast_4 = jnp.bitwise_and(f4_both, 1) != 0
-        both_fast_5 = (
+        both_fast_45 = (
             (jnp.bitwise_and(f4_both, 2) != 0)
-            & (S["swa_meta"][c.n_req + j0] == 5)
-            & (S["swa_meta"][c.n_req + j1] == 5)
+            & ((n_ch0 == 4) | (n_ch0 == 5))
+            & ((n_ch1 == 4) | (n_ch1 == 5))
         )
+        has_ch4_p = (n_ch0 == 5, n_ch1 == 5)
     else:
 
         def _swa_geom(jj):
@@ -4983,7 +5021,10 @@ def _request_swa_pair_body(
             (clean_lo0 == 1) & (clean_hi0 == 4) & (clean_lo1 == 1) & (clean_hi1 == 4)
         )
         both_fast_4 = both_prefix & (n_ch0 == 4) & (n_ch1 == 4)
-        both_fast_5 = both_prefix & (n_ch0 == 5) & (n_ch1 == 5)
+        both_fast_45 = (
+            both_prefix & ((n_ch0 == 4) | (n_ch0 == 5)) & ((n_ch1 == 4) | (n_ch1 == 5))
+        )
+        has_ch4_p = (n_ch0 == 5, n_ch1 == 5)
 
     def _fallback_two_singles():
         def _one(u, carry):
@@ -5148,14 +5189,29 @@ def _request_swa_pair_body(
         """
         sbases = (sbase0, sbase1)
         if flat_swa_ring:
-            slots_u = tuple(
+            slots_raw = tuple(
                 tuple(jnp.bitwise_and(sbases[u] + loc, kr_mask) for loc in range(nc))
                 for u in range(2)
             )
             with _scope("kv_wait"):
                 for u in range(2):
-                    for loc in range(nc):
-                        wait_flat_slot(slots_u[u][loc])
+                    for loc in range(min(nc, 4)):
+                        wait_flat_slot(slots_raw[u][loc])
+                    if nc == 5:
+                        pl.when(has_ch4_p[u])(
+                            lambda sl=slots_raw[u][4]: wait_flat_slot(sl)
+                        )
+            slots_u = tuple(
+                tuple(
+                    (
+                        jnp.where(has_ch4_p[u], slots_raw[u][4], slots_raw[u][3])
+                        if loc == 4
+                        else slots_raw[u][loc]
+                    )
+                    for loc in range(nc)
+                )
+                for u in range(2)
+            )
             chunks = tuple(
                 (slots_u[u][loc], 0, loc == 0, u, loc)
                 for u in range(2)
@@ -5166,9 +5222,13 @@ def _request_swa_pair_body(
             e1s = tuple(jnp.bitwise_and(e0 + 1, er_mask) for e0 in e0s)
             s2s = tuple(jax.lax.shift_left(e1, 1) for e1 in e1s)
             if nc == 5:
-                e2s = tuple(jnp.bitwise_and(e0 + 2, er_mask) for e0 in e0s)
-                s4s = tuple(jax.lax.shift_left(e2, 1) for e2 in e2s)
+                e2s_raw = tuple(jnp.bitwise_and(e0 + 2, er_mask) for e0 in e0s)
+                s4s = tuple(jax.lax.shift_left(e2, 1) for e2 in e2s_raw)
+                e2s = tuple(
+                    jnp.where(has_ch4_p[u], e2s_raw[u], e1s[u]) for u in range(2)
+                )
             else:
+                e2s_raw = ()
                 e2s = ()
                 s4s = ()
             with _scope("kv_wait"):
@@ -5178,7 +5238,9 @@ def _request_swa_pair_body(
                     wait_eh(e1s[u], 0, s2s[u])
                     wait_eh(e1s[u], 512, s2s[u] + 1)
                     if nc == 5:
-                        wait_eh(e2s[u], 0, s4s[u])
+                        pl.when(has_ch4_p[u])(
+                            lambda e=e2s_raw[u], s=s4s[u]: wait_eh(e, 0, s)
+                        )
 
             def _chunk_entry(u: int, loc: int):
                 if loc < 2:
@@ -5554,13 +5616,9 @@ def _request_swa_pair_body(
 
         if q == 4 and W >= 5:
             return jax.lax.cond(
-                both_fast_4,
-                lambda: _run_pair_ret(lambda: _run_paired_q4(4)),
-                lambda: jax.lax.cond(
-                    both_fast_5,
-                    lambda: _run_pair_ret(lambda: _run_paired_q4(5)),
-                    lambda: jnp.bool_(False),
-                ),
+                both_fast_45,
+                lambda: _run_pair_ret(lambda: _run_paired_q4(5)),
+                lambda: jnp.bool_(False),
             )
         return jax.lax.cond(
             both_fast_4,
@@ -5571,13 +5629,7 @@ def _request_swa_pair_body(
         )
 
     if q == 4 and W >= 5:
-        jax.lax.cond(
-            both_fast_4,
-            lambda: _run_paired_q4(4),
-            lambda: jax.lax.cond(
-                both_fast_5, lambda: _run_paired_q4(5), _fallback_two_singles
-            ),
-        )
+        jax.lax.cond(both_fast_45, lambda: _run_paired_q4(5), _fallback_two_singles)
     else:
         jax.lax.cond(
             both_fast_4,
