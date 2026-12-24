@@ -2050,5 +2050,212 @@ def test_build_dflash2_filtered_verify_jax_top_p_min_p_top_k_parity(
         )
 
 
+@pytest.mark.parametrize("fp8_only", [False, True])
+def test_pack_draft_lm_head_nvfp4_weight_and_fp8_only(fp8_only: bool) -> None:
+    from sglang_tpu.megakernels.dflash2_megakernel.packing import (
+        pack_draft_lm_head_nvfp4,
+    )
+
+    torch.manual_seed(17)
+    h, shard_v = 256, 1000
+    lm_head = SimpleNamespace(
+        shard_indices=SimpleNamespace(
+            org_vocab_start_index=1000, num_org_elements=shard_v
+        ),
+        org_vocab_size=8000,
+    )
+    if fp8_only:
+        lm_head.fp8_w8k = torch.randn(h, shard_v).to(torch.float8_e4m3fn)
+        lm_head.fp8_scale = torch.rand(1, shard_v, dtype=torch.float32) + 0.1
+        with pytest.raises(ValueError, match="target_lm_dtype='bf16'"):
+            pack_lm_head_weights(lm_head, target_lm_dtype="bf16")
+    else:
+        lm_head.weight = nn.Parameter(torch.randn(shard_v, h, dtype=torch.bfloat16))
+
+    lm_fp4, lm_fp4_s = pack_draft_lm_head_nvfp4(lm_head)
+    assert lm_fp4.shape == (1, h // 8, LM_TILE_COLS)
+    assert lm_fp4.dtype == torch.int32
+    assert lm_fp4_s.shape == (1, h // 256, LM_TILE_COLS)
+    assert lm_fp4_s.dtype == torch.bfloat16
+    assert int(lm_fp4[0, :, shard_v:].abs().sum()) == 0
+    assert float(lm_fp4_s[0, :, shard_v:].float().abs().sum()) == 0.0
+
+
+def test_row_floors_dev_rejects_duplicate_live_slots_and_preserves_sparse_rows() -> (
+    None
+):
+    from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import (
+        DraftKvRingFloors,
+    )
+    from sglang_tpu.megakernels.dflash2_megakernel.ops import DFlash2Megakernel
+
+    mk = DFlash2Megakernel.__new__(DFlash2Megakernel)
+    nn.Module.__init__(mk)
+    mk.register_buffer("rank_meta", torch.zeros((8,), dtype=torch.int32))
+    mk.floors = DraftKvRingFloors(16)
+    gen = torch.zeros((16,), dtype=torch.int64)
+    mk.floors.record(
+        req_rows=torch.tensor([3, 7], dtype=torch.int64),
+        prefix_lens=[12, 24],
+        req_generation=gen,
+    )
+    mk._zero_bs_i32 = {}
+
+    sparse_rows = torch.tensor([0, 3, 0, 7], dtype=torch.int64)
+    floors_dev = mk._row_floors_dev(sparse_rows, live_bs=2, padded_bs=4)
+    assert floors_dev.tolist() == [0, 12, 0, 24]
+
+    dup_rows = torch.tensor([3, 0, 3, 0], dtype=torch.int64)
+    with pytest.raises(ValueError, match="Duplicate live request pool slots"):
+        mk._row_floors_dev(dup_rows, live_bs=2, padded_bs=4)
+
+
+def test_pad_guards_reject_excess_token_rows() -> None:
+    from sglang_tpu.megakernels.dflash2_megakernel.ops import (
+        _pack_external_step_inputs_op,
+        _pad_token_tensors_op,
+    )
+
+    with pytest.raises(ValueError, match="exceeding kernel_rows=8"):
+        _pad_token_tensors_op(
+            torch.zeros((12, 16), dtype=torch.bfloat16),
+            torch.zeros((12, 32), dtype=torch.bfloat16),
+            kernel_rows=8,
+        )
+
+    with pytest.raises(ValueError, match="exceeding kernel_rows=8"):
+        _pack_external_step_inputs_op(
+            req_pool_indices=torch.ones((2,), dtype=torch.int64),
+            seq_lens=torch.ones((2,), dtype=torch.int64),
+            row_floors=torch.zeros((2,), dtype=torch.int32),
+            live_mask=torch.ones((2,), dtype=torch.bool),
+            top_ks=torch.ones((2,), dtype=torch.int32),
+            temperatures=torch.ones((2,), dtype=torch.float32),
+            verified=torch.ones((2, 2), dtype=torch.int32),
+            aux=torch.zeros((12, 32), dtype=torch.bfloat16),
+            req_meta_rows=8,
+            kernel_rows=8,
+        )
+
+
+@pytest.mark.parametrize("external_verify", [False, True])
+def test_direct_compile_state_pool_and_step_dispatch(external_verify: bool) -> None:
+    from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import (
+        DraftKvRingFloors,
+    )
+    from sglang_tpu.megakernels.dflash2_megakernel.ops import (
+        DFlash2Megakernel,
+        _DFlash2StatePool,
+        _make_direct_specialization_key,
+    )
+
+    bs, q, h = 2, 4, 8192
+    mk = DFlash2Megakernel.__new__(DFlash2Megakernel)
+    nn.Module.__init__(mk)
+    mk.meta = {
+        "n_layers": 5,
+        "hidden": h,
+        "inter": 24576,
+        "q_heads": 8,
+        "kv_heads": 1,
+        "head_dim": 128,
+        "n_caps": 5,
+        "window": 2048,
+        "vocab_size": 131072,
+        "vocab_pad": 131072,
+        "embed_rows": 16384,
+        "max_position": 131072,
+        "mask_token_id": 131071,
+        "conv_taps": 2,
+        "conv_group_size": 16,
+        "sel_rank": 256,
+        "sel_topk": 16,
+        "is_causal": False,
+        "rms_eps": 1e-6,
+        "embed_norm_eps": 0.0,
+        "target_output_mult": 1.0,
+        "target_softcap": 0.0,
+        "draft_output_mult": 1.0,
+        "draft_softcap": 0.0,
+    }
+    mk.max_reqs = 8
+    mk.tp_size = 8
+    mk.block_verification = False
+    mk.simulate_mode = SIMULATE_OFF
+    mk.weight_dtype = "fp8"
+    mk.target_lm_dtype = "fp8"
+    mk.draft_lm_dtype = "nvfp4"
+    mk.register_buffer("rank_meta", torch.zeros((8,), dtype=torch.int32))
+    mk.register_buffer("kv_k", torch.zeros((4, 1, 8, 8), dtype=torch.float8_e4m3fn))
+    mk.register_buffer("kv_v", torch.zeros((4, 1, 8, 8), dtype=torch.float8_e4m3fn))
+    mk.register_buffer("prefetched_ids", torch.zeros((4, 8, 128), dtype=torch.int32))
+    mk.register_buffer(
+        "prefetched_q_logits", torch.zeros((4, 8, 128), dtype=torch.float32)
+    )
+    mk.register_buffer("dummy_thid", torch.zeros((8, 4), dtype=torch.bfloat16))
+    mk.register_buffer("zero_i32_1", torch.zeros((1,), dtype=torch.int32))
+    mk.floors = DraftKvRingFloors(8)
+    mk._zero_bs_i32 = {}
+    mk._zero_bs_i64 = {}
+    mk._zero_bs_f32 = {}
+    mk._one_bs_i32 = {}
+    mk._one_bs_f32 = {}
+    mk._sim_i32 = {}
+    mk._state_pool = _DFlash2StatePool(mk)
+    mk._weight_list = lambda: []
+    mk._lm_weight_list = lambda: []
+    mk._use_direct_compile = lambda: True
+
+    key_fn = _make_direct_specialization_key(mk._state_pool)
+    k1 = key_fn(torch.zeros((2, 4)), bs)
+    k2 = key_fn(torch.ones((2, 4)), bs)
+    assert k1 == k2
+    assert len(mk._state_pool.get_state()) == 4
+
+    called: list[str] = []
+
+    def _fake_out(name: str):
+        def _fn(*args):
+            called.append(name)
+            return (
+                torch.zeros((bs,), dtype=torch.int64),
+                torch.ones((bs,), dtype=torch.int64),
+                torch.full((bs, q), -1, dtype=torch.int64),
+                torch.ones((bs,), dtype=torch.int32),
+                torch.ones((bs,), dtype=torch.int64),
+                torch.zeros((bs * q,), dtype=torch.int64),
+                torch.full((bs,), q, dtype=torch.int64),
+                torch.zeros((bs,), dtype=torch.int64),
+                torch.ones((1,), dtype=torch.float32),
+                torch.tensor([1], dtype=torch.int32),
+            )
+
+        return _fn
+
+    mk._get_direct_step_op = lambda: _fake_out("step")
+    mk._get_direct_ext_step_op = lambda: _fake_out("ext_step")
+
+    accept, next_rng, fence = mk.step(
+        target_hidden=torch.zeros((bs * q, 4), dtype=torch.bfloat16),
+        aux_hidden=torch.zeros((bs * q, 4), dtype=torch.bfloat16),
+        req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
+        req_pool_indices_cpu=torch.tensor([1, 2], dtype=torch.int64),
+        live_bs=2,
+        seq_lens=torch.tensor([4, 5], dtype=torch.int64),
+        live_mask=torch.tensor([True, True], dtype=torch.bool),
+        q=q,
+        temperatures=torch.ones((bs,), dtype=torch.float32),
+        top_ks=torch.full((bs,), 16, dtype=torch.int32),
+        top_ps=torch.full((bs,), 0.9, dtype=torch.float32),
+        min_ps=torch.zeros((bs,), dtype=torch.float32),
+        external_verify=external_verify,
+        rng_step=torch.zeros((1,), dtype=torch.int32),
+    )
+    assert called == ["ext_step" if external_verify else "step"]
+    assert int(next_rng.item()) == 1
+    assert accept.accept_lens.tolist() == [1, 1]
+    assert fence.shape == (1,)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
