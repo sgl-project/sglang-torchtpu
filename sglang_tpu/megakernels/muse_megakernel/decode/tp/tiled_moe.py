@@ -400,6 +400,57 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None):
     )
 
 
+def fill_fold_v_pool_router(k: KernelCtx, smr, *, prep_lhs: bool = False):
+    """Fill ``S['fold_v']`` (and optionally ``S['lhs']``) for a folded pool/router pass."""
+    c, S, H, Hl, R = k.c, k.S, k.H, k.Hl, k.R
+    bf16, lhs_3d, vpads_tiles = k.bf16, k.lhs_3d, k.vpads_tiles
+    vpads = c.tiled_vmem_pads
+    fv_packed = S["fold_v"].shape[1] == LANE
+    fv_nt = Hl // LANE
+    for d in range(c.tp):
+        cs = pl.ds(d * Hl, Hl)
+        g_d = smr[SMALL["pre_ffn_w"] : SMALL["pre_ffn_w"] + 1, cs]
+        a_d = smr[SMALL["attn_alpha"] : SMALL["attn_alpha"] + 1, cs]
+        b_d = smr[SMALL["attn_beta"] : SMALL["attn_beta"] + 1, cs]
+        fv0 = b_d * g_d
+        fv1 = a_d * g_d
+        if fv_packed:
+            S["fold_v"][pl.ds(d * (2 * fv_nt), fv_nt), :] = jnp.concatenate(
+                [fv0[:, ti * LANE : (ti + 1) * LANE] for ti in range(fv_nt)],
+                axis=0,
+            )
+            S["fold_v"][pl.ds(d * (2 * fv_nt) + fv_nt, fv_nt), :] = jnp.concatenate(
+                [fv1[:, ti * LANE : (ti + 1) * LANE] for ti in range(fv_nt)],
+                axis=0,
+            )
+        else:
+            S["fold_v"][0:1, cs] = fv0
+            S["fold_v"][1:2, cs] = fv1
+    if not prep_lhs:
+        return
+    if c.tile_loops and vpads and R % 16 == 0 and H % 2048 == 0:
+        _fill_fold_lhs(S["lhs"], S["h_stream"], S["fold_v"], R, H, Hl)
+        return
+
+    def _fold_lhs_o(rs, t):
+        for d in range(c.tp):
+            cs = pl.ds(d * Hl, Hl)
+            if fv_packed:
+                t8 = S["fold_v"][pl.ds(d * (2 * fv_nt) + fv_nt, fv_nt), :]
+                fv1_d = jnp.concatenate(
+                    [t8[ti : ti + 1, :] for ti in range(fv_nt)], axis=1
+                )
+            else:
+                fv1_d = S["fold_v"][1:2, cs]
+            out_d = (fv1_d * S["h_stream"][rs, cs]).astype(bf16)
+            if lhs_3d:
+                S["lhs"][d, rs] = out_d
+            else:
+                S["lhs"][rs, cs] = out_d
+
+    vpads_tiles(_fold_lhs_o)
+
+
 def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     """Leaves the ffn branch all-gathered in pad_f (or in flight)."""
     H = k.H
@@ -470,51 +521,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     pool_slot = me if coll.pair_ag >= 1 else tp_rank
     o_finish = None
     if c.fold_o:
-        fv_packed = S["fold_v"].shape[1] == LANE
-        fv_nt = Hl // LANE
-        for d in range(c.tp):
-            cs = pl.ds(d * Hl, Hl)
-            g_d = smr[SMALL["pre_ffn_w"] : SMALL["pre_ffn_w"] + 1, cs]
-            a_d = smr[SMALL["attn_alpha"] : SMALL["attn_alpha"] + 1, cs]
-            b_d = smr[SMALL["attn_beta"] : SMALL["attn_beta"] + 1, cs]
-            fv0 = b_d * g_d
-            fv1 = a_d * g_d
-            if fv_packed:
-                S["fold_v"][pl.ds(d * (2 * fv_nt), fv_nt), :] = jnp.concatenate(
-                    [fv0[:, ti * LANE : (ti + 1) * LANE] for ti in range(fv_nt)],
-                    axis=0,
-                )
-                S["fold_v"][pl.ds(d * (2 * fv_nt) + fv_nt, fv_nt), :] = jnp.concatenate(
-                    [fv1[:, ti * LANE : (ti + 1) * LANE] for ti in range(fv_nt)],
-                    axis=0,
-                )
-            else:
-                S["fold_v"][0:1, cs] = fv0
-                S["fold_v"][1:2, cs] = fv1
-
         fuse_fold_lhs_o = bool(c.tile_loops and vpads and R <= 64)
-        if not fuse_fold_lhs_o:
-            if c.tile_loops and vpads and R % 16 == 0 and H % 2048 == 0:
-                _fill_fold_lhs(S["lhs"], S["h_stream"], S["fold_v"], R, H, Hl)
-            else:
-
-                def _fold_lhs_o(rs, t):
-                    for d in range(c.tp):
-                        cs = pl.ds(d * Hl, Hl)
-                        if fv_packed:
-                            t8 = S["fold_v"][pl.ds(d * (2 * fv_nt) + fv_nt, fv_nt), :]
-                            fv1_d = jnp.concatenate(
-                                [t8[ti : ti + 1, :] for ti in range(fv_nt)], axis=1
-                            )
-                        else:
-                            fv1_d = S["fold_v"][1:2, cs]
-                        out_d = (fv1_d * S["h_stream"][rs, cs]).astype(bf16)
-                        if lhs_3d:
-                            S["lhs"][d, rs] = out_d
-                        else:
-                            S["lhs"][rs, cs] = out_d
-
-                vpads_tiles(_fold_lhs_o)
+        if not k.prep_o_fold_in_ors:
+            fill_fold_v_pool_router(k, smr, prep_lhs=not fuse_fold_lhs_o)
         if k.defer_o_rs_send:
             # Drain o_rs sends out of o_buf (aliased in ysend) before mv_fold writes
             # acc1_refs into ysend; peers already finished o_rs wait_recv before o_ag.

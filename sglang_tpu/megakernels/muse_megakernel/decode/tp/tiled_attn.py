@@ -2377,6 +2377,13 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                             )
 
                         vpads_tiles(_own_pair_sum)
+                if k.prep_o_fold_in_ors:
+                    # Overlap pool_router_fold prep (fold_v + optional lhs) with the
+                    # 3 cross-chip o_rs ICI waits while S["fold_v"]/S["lhs"] are dead.
+                    fuse_fold_lhs_o = bool(
+                        c.tile_loops and c.tiled_vmem_pads and R <= 64
+                    )
+                    k.fill_fold_v_pool_router(smr, prep_lhs=not fuse_fold_lhs_o)
                 src_wait = obuf.at[0] if o_r_sl is None else obuf.at[0, o_r_sl]
                 dst_wait = (
                     S["pad_o_rs"].at[4]

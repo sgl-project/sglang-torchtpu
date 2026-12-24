@@ -48,6 +48,70 @@ def _fold_square_sum(parts, paired=False):
     return parts[0]
 
 
+def _stream_fold_square_step(
+    state: dict,
+    ss_k,
+    ss_buf,
+    s_tmp,
+    r_sl,
+    paired: bool = False,
+):
+    """Stream one TP8 shard's lane-squares into ``(ss_buf, s_tmp)`` bit-exact with
+    ``_fold_square_sum(parts, paired=paired)``.
+
+    Args:
+        state: Per-row-chunk mutable dict ``{"i": int, "saved": list}`` held across
+            the 8 K-blocks of one ``mv_fold`` call.
+        ss_k: Current shard's ``[rc, LANE]`` f32 lane-square sum.
+        ss_buf: Destination VMEM ref ``[R, LANE]`` f32 (``fold_stage[:, 0:LANE]``).
+        s_tmp: Scratch VMEM ref ``[R, LANE]`` f32 (``fold_stage[:, LANE:2*LANE]``),
+            dead until after ``mv_fold`` completes.
+        r_sl: Row slice into ``ss_buf`` / ``s_tmp`` (``slice(None)`` or ``pl.ds(...)``).
+        paired: ``True`` for the arrival-ordered ``G=1`` TP8 relay schedule
+            ``(0, 1, 2, 5, 3, 6, 4, 7)``; ``False`` for XOR-ordered groups.
+    """
+    idx = state["i"]
+    state["i"] = idx + 1
+    saved = state["saved"]
+    if not paired:
+        # Exact tree: ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+        if idx == 0:
+            ss_buf[r_sl, :] = ss_k
+        elif idx == 1:
+            ss_buf[r_sl, :] = ss_buf[r_sl, :] + ss_k
+        elif idx == 2:
+            s_tmp[r_sl, :] = ss_k
+        elif idx == 3:
+            ss_buf[r_sl, :] = ss_buf[r_sl, :] + (s_tmp[r_sl, :] + ss_k)
+        elif idx == 4:
+            s_tmp[r_sl, :] = ss_k
+        elif idx == 5:
+            s_tmp[r_sl, :] = s_tmp[r_sl, :] + ss_k
+        elif idx == 6:
+            saved.append(ss_k)
+        elif idx == 7:
+            s6 = saved.pop()
+            ss_buf[r_sl, :] = ss_buf[r_sl, :] + (s_tmp[r_sl, :] + (s6 + ss_k))
+        return
+    # Paired exact tree: ((s0 + s1) + (s2 + s5)) + ((s3 + s6) + (s4 + s7))
+    if idx == 0:
+        ss_buf[r_sl, :] = ss_k
+    elif idx == 1:
+        ss_buf[r_sl, :] = ss_buf[r_sl, :] + ss_k
+    elif idx == 2:
+        s_tmp[r_sl, :] = ss_k
+    elif idx == 3 or idx == 4:
+        saved.append(ss_k)
+    elif idx == 5:
+        ss_buf[r_sl, :] = ss_buf[r_sl, :] + (s_tmp[r_sl, :] + ss_k)
+    elif idx == 6:
+        s3 = saved.pop(0)
+        s_tmp[r_sl, :] = s3 + ss_k
+    elif idx == 7:
+        s4 = saved.pop(0)
+        ss_buf[r_sl, :] = ss_buf[r_sl, :] + (s_tmp[r_sl, :] + (s4 + ss_k))
+
+
 class _WeightStream:
     """Every dense weight of a layer as one static tile sequence through one VMEM ring.
 
@@ -278,26 +342,38 @@ class _WeightStream:
                             if name in acc1_refs:
                                 ref1, c_sl1 = _ref_and_slice(acc1_refs[name], ni, tn)
                                 if isinstance(lhs, tuple):
+                                    # Store p0 before computing p1 so only one
+                                    # fold-half accumulator is live in VRF at a time.
                                     p0 = _dot_f32(lhs[0], w)
+                                    if first_w:
+                                        ref0[r_sl, c_sl0] = p0
+                                    else:
+                                        ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
                                     p1 = _dot_f32(lhs[1], w)
+                                    if first_w:
+                                        ref1[r_sl, c_sl1] = p1
+                                    else:
+                                        ref1[r_sl, c_sl1] = ref1[r_sl, c_sl1] + p1
                                 else:
                                     part = _dot_f32(lhs, w)
                                     half = part.shape[0] // 2
                                     p0, p1 = part[:half], part[half:]
-                                if first_w:
-                                    ref0[r_sl, c_sl0] = p0
-                                    ref1[r_sl, c_sl1] = p1
-                                else:
-                                    ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
-                                    ref1[r_sl, c_sl1] = ref1[r_sl, c_sl1] + p1
+                                    if first_w:
+                                        ref0[r_sl, c_sl0] = p0
+                                        ref1[r_sl, c_sl1] = p1
+                                    else:
+                                        ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
+                                        ref1[r_sl, c_sl1] = ref1[r_sl, c_sl1] + p1
                             elif isinstance(lhs, tuple):
                                 p0 = _dot_f32(lhs[0], w)
-                                p1 = _dot_f32(lhs[1], w)
                                 if first_w:
                                     ref0[r_sl, c_sl0] = p0
-                                    acc[name][ni] = p1
                                 else:
                                     ref0[r_sl, c_sl0] = ref0[r_sl, c_sl0] + p0
+                                p1 = _dot_f32(lhs[1], w)
+                                if first_w:
+                                    acc[name][ni] = p1
+                                else:
                                     acc[name][ni] = acc[name][ni] + p1
                             else:
                                 p0 = _dot_f32(lhs, w)
