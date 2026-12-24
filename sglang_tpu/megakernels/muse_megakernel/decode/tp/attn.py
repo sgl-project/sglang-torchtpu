@@ -702,7 +702,6 @@ def _use_global_shallow(k: KernelCtx, geo) -> bool:
         and 4 <= c.n_req <= 16
         and c.bf16_collectives
         and c.kv_ring_fp8
-        and not c.attn_fp8_qk
         and cpt_g == 1024
         and (geo.cp & (geo.cp - 1)) == 0
         and geo.kr == 32
@@ -746,12 +745,18 @@ def kv_prologue_step(k: KernelCtx, is_global, l):
 def run_attention_requests(k: KernelCtx, geo, l, n_req_live):
     """Run ``geo``'s per-request attention loop (single-req, quads for ``q=4``, pairs for ``q=8``)."""
     if _use_global_shallow(k, geo):
-        q_tmp = _global_q_tmp_ref(k)
+        use_fp8_q = bool(k.c.attn_fp8_qk)
+        q_tmp = _global_q_tmp_ref(k, fp8=use_fp8_q)
         if q_tmp is not None:
 
             @pl.when(n_req_live > 0)
             def _init_global_q0():
-                q_tmp[:, :] = _build_global_q_bf16(k, jnp.int32(0))
+                if use_fp8_q:
+                    q_tmp[:, :] = pltpu.bitcast(
+                        _build_global_q_fp8(k, jnp.int32(0)), jnp.uint32
+                    )
+                else:
+                    q_tmp[:, :] = _build_global_q_bf16(k, jnp.int32(0))
 
         def global_req_loop(j, slot_base):
             return _request_global_shallow_body(k, geo, l, j, n_req_live, slot_base)
@@ -5671,8 +5676,53 @@ def _build_global_q_bf16(k: KernelCtx, j):
     )
 
 
-def _global_q_tmp_ref(k: KernelCtx):
-    """Return a zero-extra-VMEM BF16 ``(M, LANE)`` staging slice disjoint from ``S["w2"]``.
+def _build_global_q_fp8(k: KernelCtx, j):
+    """Build block-diagonal unscaled FP8 query ``[hkv*q*g, 128]`` in ``(h, gi, t)`` order.
+
+    Muse Spark applies unit-RMS per-head QK-Norm with ``scale_query_by = 5.473``, so
+    ``qrows * (attn_scale * LOG2E)`` has RMS ~1.0 — dead-center in ``float8_e4m3fn``'s
+    normal range ``[2^-6, 448]`` (full 3-bit mantissa without per-score rescaling).
+    Using scale 1.0 eliminates all 692 ``vmul.f32`` instructions per 12-chunk ``u12``
+    step (TPU7x VALU has no vector FMA). Clipping to ``[-448, 448]`` prevents
+    ``float8_e4m3fn`` NaN on rare outliers.
+
+    Args:
+        k: Active decode kernel context owning ``S["qn_s"]`` and query geometry.
+        j: Request index in ``[0, n_req_live)``.
+    """
+    q, g, hd, c = k.q, k.g, k.hd, k.c
+    qg = q * g
+    r0 = pl.multiple_of(j * q, q)
+    if q == 8:
+        qrows_raw = k.rows_at(k.S["qn_s"], r0, q)
+    else:
+        start = pl.multiple_of(jnp.bitwise_and(r0, -8), 8)
+        pair = k.S["qn_s"][pl.ds(start, 8), :]
+        qrows_raw = jnp.where((j & 1) != 0, pair[4:], pair[:4])
+    qrows = jnp.clip(
+        qrows_raw * jnp.float32(c.attn_scale * LOG2E),
+        jnp.float32(-448.0),
+        jnp.float32(448.0),
+    )
+    q_h0 = jnp.concatenate(
+        [qrows[:, gi * hd : (gi + 1) * hd] for gi in range(g)], axis=0
+    )
+    q_h1 = jnp.concatenate(
+        [qrows[:, (g + gi) * hd : (g + gi + 1) * hd] for gi in range(g)], axis=0
+    )
+    z_qg = jnp.zeros((qg, hd), jnp.float32)
+    q_128 = jnp.concatenate(
+        [
+            jnp.concatenate([q_h0, z_qg], axis=1),
+            jnp.concatenate([z_qg, q_h1], axis=1),
+        ],
+        axis=0,
+    )
+    return q_128.astype(jnp.float8_e4m3fn)
+
+
+def _global_q_tmp_ref(k: KernelCtx, *, fp8: bool = False):
+    """Return a zero-extra-VMEM query staging slice disjoint from ``S["w2"]``.
 
     Aliases dead ``S["ysend"]`` (when in VMEM: untiled or ``tiled_vmem_y >= 1``) or
     ``S["o_buf"]`` (when ``tiled_vmem_y == 0``). Both are strictly dead throughout
@@ -5681,16 +5731,20 @@ def _global_q_tmp_ref(k: KernelCtx):
 
     Args:
         k: Active decode kernel context.
+        fp8: When True, return a ``uint32`` ref of shape ``(M // 4, LANE)`` holding
+            bitcast ``float8_e4m3fn`` query tiles (2 VREGs for ``q=4``).
 
     Returns:
-        A 2D Pallas VMEM ``Ref`` of shape ``(hkv * q * g, LANE)`` and dtype ``bfloat16``,
-        or ``None`` if ``c.n_req <= 1`` or no compatible dead VMEM buffer is available.
+        A 2D Pallas VMEM ``Ref`` of shape ``(M, LANE)`` (``bfloat16``) or
+        ``(M // 4, LANE)`` (``uint32`` when ``fp8=True``), or ``None`` if
+        ``c.n_req <= 1`` or no compatible dead VMEM buffer is available.
     """
     S = k.S
     c = k.c
     if c.n_req <= 1:
         return None
     M = k.hkv * k.q * k.g
+    M_u32 = M // 4
     if "ysend" in S and (c.row_tile == 0 or c.tiled_vmem_y >= 1):
         ys = S["ysend"]
         if (
@@ -5698,6 +5752,12 @@ def _global_q_tmp_ref(k: KernelCtx):
             and 2 * ys.shape[0] * ys.shape[1] >= M
             and ys.shape[2] >= LANE
         ):
+            if fp8:
+                return (
+                    ys.bitcast(jnp.uint32)
+                    .reshape(ys.shape[0] * ys.shape[1], ys.shape[2])
+                    .at[pl.ds(0, M_u32), pl.ds(0, LANE)]
+                )
             return (
                 ys.bitcast(jnp.bfloat16)
                 .reshape(ys.shape[0] * 2 * ys.shape[1], ys.shape[2])
@@ -5706,6 +5766,8 @@ def _global_q_tmp_ref(k: KernelCtx):
     if "o_buf" in S:
         ob = S["o_buf"]
         if len(ob.shape) == 3 and 2 * ob.shape[1] >= M and ob.shape[2] >= LANE:
+            if fp8:
+                return ob.at[0].bitcast(jnp.uint32).at[pl.ds(0, M_u32), pl.ds(0, LANE)]
             return ob.at[0].bitcast(jnp.bfloat16).at[pl.ds(0, M), pl.ds(0, LANE)]
     return None
 
@@ -5919,8 +5981,16 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
     w2_ls = S["w2"].at[1].bitcast(jnp.float32)
     w2_pro = S["w2"].at[2].bitcast(jnp.float32)
 
-    q_tmp = _global_q_tmp_ref(k)
-    q_bf16 = q_tmp[:, :] if q_tmp is not None else _build_global_q_bf16(k, j)
+    use_fp8_q = bool(c.attn_fp8_qk)
+    q_tmp = _global_q_tmp_ref(k, fp8=use_fp8_q)
+    if use_fp8_q:
+        q_lhs = (
+            pltpu.bitcast(q_tmp[:, :], jnp.float8_e4m3fn)
+            if q_tmp is not None
+            else _build_global_q_fp8(k, j)
+        )
+    else:
+        q_lhs = q_tmp[:, :] if q_tmp is not None else _build_global_q_bf16(k, j)
 
     col_qg = jax.lax.broadcasted_iota(jnp.int32, (qg, LANE), 1)
     head0_mask = col_qg < hd
@@ -5998,7 +6068,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             l0 = s_idx * strip
             k_sub = sal_k_joint(slot, l0, strip)
             s_ = jax.lax.dot_general(
-                q_bf16,
+                q_lhs,
                 k_sub,
                 (((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
@@ -6055,7 +6125,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             l0 = s_idx * strip
             k_sub = sal_k_joint(sl0, l0, strip)
             s_ = jax.lax.dot_general(
-                q_bf16,
+                q_lhs,
                 k_sub,
                 (((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
@@ -6291,8 +6361,9 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             rowpos_h = jnp.concatenate([pos_q] * g, axis=0)
             live_new_h = newpos <= rowpos_h
             live_new = jnp.concatenate([live_new_h, live_new_h], axis=0)
+            q_own = _build_global_q_bf16(k, j) if use_fp8_q else q_lhs
             s_own = jax.lax.dot_general(
-                q_bf16,
+                q_own,
                 kn,
                 (((1,), (1,)), ((), ())),
                 preferred_element_type=jnp.float32,
@@ -6470,7 +6541,10 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         # S["w2"] aliasing against w2_ls (j_nxt is clamped in-bounds for the last req).
         lsum_own, dpv_own_pk = _compute_own_rows()
         if q_tmp is not None and multi_req:
-            q_tmp[:, :] = _build_global_q_bf16(k, j_nxt)
+            if use_fp8_q:
+                q_tmp[:, :] = pltpu.bitcast(_build_global_q_fp8(k, j_nxt), jnp.uint32)
+            else:
+                q_tmp[:, :] = _build_global_q_bf16(k, j_nxt)
 
         for off in (2, 1):
             idx = n_ch - off
@@ -6508,7 +6582,10 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         )
         lsum_own, dpv_own_pk = _compute_own_rows()
         if q_tmp is not None and multi_req:
-            q_tmp[:, :] = _build_global_q_bf16(k, j_nxt)
+            if use_fp8_q:
+                q_tmp[:, :] = pltpu.bitcast(_build_global_q_fp8(k, j_nxt), jnp.uint32)
+            else:
+                q_tmp[:, :] = _build_global_q_bf16(k, j_nxt)
 
         return lsum_c + lsum_own, acc_pk_u + dpv_own_pk, jnp.int32(0)
 
