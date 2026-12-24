@@ -44,26 +44,40 @@ PREFILL_MEM_FRACTION = float(os.environ.get("PREFILL_MEM_FRACTION", "0.94"))
 PREFILL_SWA_FULL_TOKENS_RATIO = float(
     os.environ.get("PREFILL_SWA_FULL_TOKENS_RATIO", "0.04")
 )
-# Default PP8 prefill host HiCache to 80 GiB with HICACHE_SWA_FRACTION=0.17:
-# gives ~1.11M SWA host tokens (> 1.096M active AgentX SWA working set) and
-# ~16.2M Full host tokens while keeping P0 cgroup peak ~881 GiB (< 900 GiB).
+# Default PP8 prefill host HiCache to 80 GiB with PREFILL_HICACHE_SWA_FRACTION=0.17:
+# gives ~1.107M SWA host tokens (> 1.096M active AgentX SWA working set) and
+# ~16.21M Full host tokens while keeping P0 cgroup peak ~881 GiB (< 900 GiB).
 # Set PREFILL_HICACHE_GB="" to fall back to ratio-based sizing.
+# Decode keeps its own DECODE_HICACHE_SWA_FRACTION=0.26 at 90 GiB (~762k SWA
+# host tokens and ~16.26M Full host tokens per Decode host) so dormant sessions
+# stay resident for DRAM recall without starving Decode's SWA pool. Setting
+# legacy HICACHE_SWA_FRACTION overrides both when role-specific vars are unset.
 PREFILL_HICACHE_RATIO = float(os.environ.get("PREFILL_HICACHE_RATIO", "4.6"))
 _PREFILL_GB_ENV = os.environ.get("PREFILL_HICACHE_GB", "80")
 PREFILL_HICACHE_GB = int(_PREFILL_GB_ENV) if _PREFILL_GB_ENV else None
-DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "92"))
-HICACHE_SWA_FRACTION = float(os.environ.get("HICACHE_SWA_FRACTION", "0.17"))
-# Allow overriding PP8 layer partition via PREFILL_PP_LAYER_PARTITION or
-# SGLANG_PP_LAYER_PARTITION (e.g. "7,8,8,8,8,8,8,7" paired with
-# SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS=1, which drops ~7.70 GiB of
-# unused draft submodules on PP7 to remove the 9-layer PP6 bottleneck while
-# gaining ~+1.50 GiB min-stage KV HBM; hold host RSS near baseline via
-# PREFILL_HICACHE_RATIO when HBM KV capacity increases). Propagated via
-# _COMMON_ENVS so P0/D1/D2 mirrored DRAM offload cuts always stay identical.
+DECODE_HICACHE_GB = int(os.environ.get("DECODE_HICACHE_GB", "90"))
+_LEGACY_HICACHE_SWA_FRACTION = os.environ.get("HICACHE_SWA_FRACTION")
+PREFILL_HICACHE_SWA_FRACTION = float(
+    os.environ.get(
+        "PREFILL_HICACHE_SWA_FRACTION",
+        _LEGACY_HICACHE_SWA_FRACTION or "0.17",
+    )
+)
+DECODE_HICACHE_SWA_FRACTION = float(
+    os.environ.get(
+        "DECODE_HICACHE_SWA_FRACTION",
+        _LEGACY_HICACHE_SWA_FRACTION or "0.26",
+    )
+)
+# Default PP8 layer partition to balanced "7,8,8,8,8,8,8,7" paired with
+# SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS=1, dropping ~7.70 GiB of unused
+# draft submodules on PP7 to remove the 9-layer PP6 bottleneck while gaining
+# ~+1.50 GiB min-stage KV HBM. Propagated via _COMMON_ENVS so P0/D1/D2 mirrored
+# DRAM offload cuts always stay identical.
 PP_LAYER_PARTITION = (
     os.environ.get("PREFILL_PP_LAYER_PARTITION")
     or os.environ.get("SGLANG_PP_LAYER_PARTITION")
-    or "7,8,8,8,8,8,9,6"
+    or "7,8,8,8,8,8,8,7"
 )
 
 
@@ -136,7 +150,7 @@ _COMMON_ENVS = {
         "SGLANG_RAIDEN_CHUNK_TRANSFER_TIMEOUT_S", "180"
     ),
     "TPU_PREMAPPED_BUFFER_SIZE": "4294967296",
-    "SGLANG_TIMEOUT_KEEP_ALIVE": "900",
+    "SGLANG_TIMEOUT_KEEP_ALIVE": os.environ.get("SGLANG_TIMEOUT_KEEP_ALIVE", "900"),
     "SGLANG_SPEC_TP_SYNC": "rng",
     "SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM": os.environ.get(
         "SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM", "1"
@@ -147,19 +161,13 @@ _COMMON_ENVS = {
     "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM": os.environ.get(
         "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM", "8"
     ),
-    # Raise default bootstrap wait ceiling to 600s as insurance against bursty
-    # long-context waves while two-lane prealloc prevents Tier-0 lockout.
+    # Raise default bootstrap & waiting ceilings to 900s as insurance against
+    # bursty long-context waves while two-lane prealloc prevents Tier-0 lockout.
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": os.environ.get(
-        "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT", "600"
+        "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT", "900"
     ),
-    **(
-        {
-            "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": os.environ[
-                "SGLANG_DISAGGREGATION_WAITING_TIMEOUT"
-            ]
-        }
-        if os.environ.get("SGLANG_DISAGGREGATION_WAITING_TIMEOUT")
-        else {}
+    "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": os.environ.get(
+        "SGLANG_DISAGGREGATION_WAITING_TIMEOUT", "900"
     ),
     # Optional opt-in MiniLB policy & KV-weighted load-balancing knobs forwarded
     # into the rank-0 router child environment when explicitly set.
@@ -196,7 +204,7 @@ else:
     _PREFILL_SCHED_ARGS = {
         "schedule_policy": _PREFILL_SCHEDULE_POLICY,
         "prefill_chunk_share_min_tokens": int(
-            os.environ.get("PREFILL_CHUNK_SHARE_MIN_TOKENS", "1024")
+            os.environ.get("PREFILL_CHUNK_SHARE_MIN_TOKENS", "4096")
         ),
     }
 
@@ -223,7 +231,7 @@ PREFILL_CONFIG["server_args"].update(
     **(
         dict(
             hicache_size=PREFILL_HICACHE_GB,
-            hicache_swa_fraction=HICACHE_SWA_FRACTION,
+            hicache_swa_fraction=PREFILL_HICACHE_SWA_FRACTION,
         )
         if PREFILL_HICACHE_GB is not None
         else {}
@@ -253,10 +261,20 @@ PREFILL_CONFIG["runtime_env"].update(
         "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS": os.environ.get(
             "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS", "524288"
         ),
-        # Default off: dynamic micro-chunks amplify PP8 wave bursts into Decode
-        # and hurt p90 bottom interactivity. Override via env when benchmarking.
+        # Dynamic PP chunks pace high-context steps to ~220ms across 7 compile
+        # buckets [1024, 2048, 3072, 4096, 5120, 6144, 8192] (skipping 7168),
+        # eliminating 450-824ms bkt=8192 PP drain bubbles and ns=1 HoL stalls.
         "SGLANG_TPU_PP_DYNAMIC_CHUNKS": os.environ.get(
-            "SGLANG_TPU_PP_DYNAMIC_CHUNKS", "0"
+            "SGLANG_TPU_PP_DYNAMIC_CHUNKS", "1"
+        ),
+        "SGLANG_TPU_PP_CHUNK_TARGET_MS": os.environ.get(
+            "SGLANG_TPU_PP_CHUNK_TARGET_MS", "220"
+        ),
+        "SGLANG_TPU_PP_CHUNK_SPREAD": os.environ.get(
+            "SGLANG_TPU_PP_CHUNK_SPREAD", "1.0"
+        ),
+        "SGLANG_TPU_PP_SKIP_BUCKETS": os.environ.get(
+            "SGLANG_TPU_PP_SKIP_BUCKETS", "7168"
         ),
         "SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE": os.environ.get(
             "RAIDEN_PIPELINE_EARLY_CLOSE", "1"
@@ -266,7 +284,7 @@ PREFILL_CONFIG["runtime_env"].update(
         ),
         "SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS": os.environ.get(
             "PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS",
-            os.environ.get("SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS", "0"),
+            os.environ.get("SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS", "1"),
         ),
         "SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK": os.environ.get(
             "HICACHE_LOOKAHEAD_LOAD_BACK", "1"
@@ -278,7 +296,10 @@ PREFILL_CONFIG["runtime_env"].update(
             "HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION", "0.0"
         ),
         "SGLANG_TPU_PP_RPA_GLOBAL_BKV": os.environ.get("PP_RPA_GLOBAL_BKV", "1024"),
-        "SGLANG_TPU_PP_RPA_STREAMS_FUSED": os.environ.get("PP_RPA_STREAMS_FUSED", "0"),
+        "SGLANG_TPU_PP_RPA_STREAMS_FUSED": os.environ.get(
+            "SGLANG_TPU_PP_RPA_STREAMS_FUSED",
+            os.environ.get("PP_RPA_STREAMS_FUSED", "0"),
+        ),
         "SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM": os.environ.get(
             "SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM", "1"
         ),
@@ -357,7 +378,7 @@ DECODE_CONFIG["server_args"].update(
     disaggregation_decode_enable_radix_cache=True,
     session_id_header="X-Correlation-ID",
     hicache_size=DECODE_HICACHE_GB,
-    hicache_swa_fraction=HICACHE_SWA_FRACTION,
+    hicache_swa_fraction=DECODE_HICACHE_SWA_FRACTION,
     max_running_requests=DECODE_MAX_RUNNING,
     torch_compile_max_bs=DECODE_MAX_RUNNING,
     tpu_compile_bs=_DECODE_BS,
@@ -387,9 +408,10 @@ DECODE_CONFIG["runtime_env"].update(
             "SGLANG_TPU_DRAM_OFFLOAD_DECODE_LANDING_CADENCE", "64"
         ),
         # Two-lane 3-tier prealloc & admission pacing defaults: Lane C holds up
-        # to 24 in-flight requests (8 DRAM-warm, 3 true-cold, hard_ratio=0.72 at
-        # ratio=0.60), while 8 reserved Tier-0 bypass slots keep HBM-warm / short
-        # turns flowing whenever Decode full_usage < 0.90.
+        # to 16 in-flight requests (6 DRAM-warm, 2 true-cold, hard_ratio=0.72 at
+        # ratio=0.60), while 4 reserved Tier-0 bypass slots keep HBM-warm / short
+        # turns flowing whenever Decode full_usage < 0.90 without flooding P0
+        # handshakes or pinning Decode HBM at 86-89%.
         "SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP": os.environ.get(
             "SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP", "2"
         ),
@@ -397,19 +419,19 @@ DECODE_CONFIG["runtime_env"].update(
             "SGLANG_TPU_DECODE_MAX_RUNNING_SIGMA_SEQ", "2000000"
         ),
         "SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC": os.environ.get(
-            "SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC", "24"
+            "SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC", "16"
         ),
         "SGLANG_TPU_DECODE_PREALLOC_TIER0_BYPASS_SLOTS": os.environ.get(
-            "SGLANG_TPU_DECODE_PREALLOC_TIER0_BYPASS_SLOTS", "8"
+            "SGLANG_TPU_DECODE_PREALLOC_TIER0_BYPASS_SLOTS", "4"
         ),
         "SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST": os.environ.get(
             "SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST", "1"
         ),
         "SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC": os.environ.get(
-            "SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC", "3"
+            "SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC", "2"
         ),
         "SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC": os.environ.get(
-            "SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC", "8"
+            "SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC", "6"
         ),
         "SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP": os.environ.get(
             "SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP", "2"
