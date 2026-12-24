@@ -2295,6 +2295,11 @@ class TpuSRTPlatform(SRTPlatform):
 
         return is_experimental_spec(SpeculativeAlgorithm.from_string(algorithm))
 
+    def extend_host_fast_enabled(self) -> bool:
+        from sglang_tpu.envs import extend_host_fast_enabled
+
+        return extend_host_fast_enabled()
+
     def is_pin_memory_available(self, device=None) -> bool:
         return False
 

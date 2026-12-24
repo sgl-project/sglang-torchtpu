@@ -689,6 +689,11 @@ class SRTPlatform(DeviceMixin):
         """
         return False
 
+    def extend_host_fast_enabled(self) -> bool:
+        """Whether host-only extend chunk prep and long-prompt admission fast
+        paths are active for this platform."""
+        return False
+
     # ------------------------------------------------------------------
     # Distributed
     # ------------------------------------------------------------------
