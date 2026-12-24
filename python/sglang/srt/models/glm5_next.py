@@ -18,6 +18,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
 )
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from sglang.srt.configs.model_config import is_deepseek_dsa
+from sglang.srt.distributed import get_pp_indices
 from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import (
@@ -145,6 +146,56 @@ _MHC_POST_MULT_VALUE = 2.0
 # hidden_size=4096 the fusion wins to 16 tokens and reaches parity at 24, with
 # 17-23 unmeasured. Past it the pre-norm GEMM drops mhc_pre's split-K kernel.
 _MHC_FUSED_BOUNDARY_MAX_TOKENS = 16
+
+
+def _can_pp_intra_stage_mhc_fuse(config, *, is_nextn: bool = False) -> bool:
+    """Whether PP intra-stage cross-layer mHC post+pre seam fusion is active.
+
+    Restricted strictly to pure pipeline-parallel stages (pp_size > 1,
+    tp_size == 1, attn_dp_size == 1, attn_cp_size == 1) on non-NextN mHC layers
+    when a backend registers ``Glm5NextDecoderLayer._pp_intra_stage_mhc_fusion_fn``.
+    """
+    enabled_fn = getattr(
+        Glm5NextDecoderLayer, "_pp_intra_stage_mhc_fusion_fn", None
+    )
+    if (
+        is_nextn
+        or not getattr(config, "mhc", False)
+        or enabled_fn is None
+        or not enabled_fn()
+    ):
+        return False
+    try:
+        parallel = get_parallel()
+    except Exception:
+        return False
+    return (
+        parallel.pp_size > 1
+        and parallel.tp_size == 1
+        and parallel.attn_dp_size == 1
+        and parallel.attn_cp_size == 1
+    )
+
+
+def _defer_pp_mhc_ffn_post(config, layer_id: int, *, is_nextn: bool = False) -> bool:
+    """Whether ``layer_id`` defers its FFN hc_post into the next layer's
+    attention hc_pre on the same pipeline stage.
+
+    Shared by ``Glm5NextDecoderLayer.__init__`` and ``stage_facts`` so
+    ``check_declared_stages`` and remote PP stage binding agree on every rank.
+    All pipeline stage exits (including the terminal layer) return False so
+    they flush ``hc_post`` before ``to_pp`` / ``final_norm``.
+    """
+    if not _can_pp_intra_stage_mhc_fuse(config, is_nextn=is_nextn):
+        return False
+    pp_size = get_parallel().pp_size
+    num_hidden_layers = getattr(config, "num_hidden_layers", None)
+    if not num_hidden_layers or num_hidden_layers < pp_size:
+        return False
+    stage_ends = {
+        get_pp_indices(num_hidden_layers, r, pp_size)[1] - 1 for r in range(pp_size)
+    }
+    return layer_id not in stage_ends
 
 # Measured at 8 and 16 KDA heads per rank: on H200 the fused decode kernel wins
 # below this many (token, head) blocks and the unfused packed chain streams the
@@ -870,6 +921,7 @@ class Glm5NextDecoderLayer(nn.Module):
             )
 
         terminal = layer_id == (1 if is_nextn else config.num_hidden_layers) - 1
+        defer_ffn_post = _defer_pp_mhc_ffn_post(config, layer_id, is_nextn=is_nextn)
         mhc = None
         if self.config.mhc:
             mhc = MHCState(
@@ -882,6 +934,8 @@ class Glm5NextDecoderLayer(nn.Module):
                     if is_cross_layer_mhc_fusion_enabled()
                     else None
                 ),
+                hc_attn_post_pre=None,
+                defer_ffn_post=defer_ffn_post,
                 is_last_layer=terminal,
             ).residual_ops()
         attn, ffn = self.stage_facts(config, layer_id, is_nextn=is_nextn, mhc=mhc)
@@ -907,7 +961,14 @@ class Glm5NextDecoderLayer(nn.Module):
         layer's own reads and updates of them; without it, the stages
         declare what those do."""
         if config.mhc:
-            residual = MHCState.facts() if mhc is None else mhc
+            if mhc is None:
+                residual = MHCState.facts(
+                    defer_ffn_post=_defer_pp_mhc_ffn_post(
+                        config, layer_id, is_nextn=is_nextn
+                    )
+                )
+            else:
+                residual = mhc
         else:
             residual = PLAIN_RESIDUAL_OPS
         return (
@@ -967,12 +1028,21 @@ class Glm5NextDecoderLayer(nn.Module):
             out_norm_eps,
         )
 
-    def hc_ffn_post_pre(
-        self, hidden_states, residual, h_res, h_post, out_norm_weight, out_norm_eps
+    def _hc_post_pre(
+        self,
+        hc_fn,
+        hc_scale,
+        hc_base,
+        hidden_states,
+        residual,
+        h_res,
+        h_post,
+        out_norm_weight,
+        out_norm_eps,
     ):
         # Fuses hc_post into the pre-norm GEMM; the mhc_pre big-fuse stage
         # still launches separately, so this is two launches instead of three.
-        assert self.config.mhc, "hc_ffn_post_pre is only valid when config.mhc=True"
+        assert self.config.mhc, "hc_post_pre is only valid when config.mhc=True"
         num_tokens, hidden_size = hidden_states.shape
         if num_tokens > _MHC_FUSED_BOUNDARY_MAX_TOKENS:
             return None
@@ -982,9 +1052,9 @@ class Glm5NextDecoderLayer(nn.Module):
             residual=residual.view(num_tokens, hc_mult, hidden_size),
             post=h_post.view(num_tokens, hc_mult),
             comb=h_res.view(num_tokens, hc_mult, hc_mult),
-            hc_fn=self.hc_ffn_fn,
-            hc_scale=self.hc_ffn_scale,
-            hc_base=self.hc_ffn_base,
+            hc_fn=hc_fn,
+            hc_scale=hc_scale,
+            hc_base=hc_base,
             hc_mult=hc_mult,
             rms_eps=self.config.rms_norm_eps,
             hc_eps=self.config.hc_eps,
@@ -1005,6 +1075,36 @@ class Glm5NextDecoderLayer(nn.Module):
             comb.reshape(num_tokens, hc_mult * hc_mult),
             post.reshape(num_tokens, hc_mult),
             norm_fused,
+        )
+
+    def hc_attn_post_pre(
+        self, hidden_states, residual, h_res, h_post, out_norm_weight, out_norm_eps
+    ):
+        return self._hc_post_pre(
+            self.hc_attn_fn,
+            self.hc_attn_scale,
+            self.hc_attn_base,
+            hidden_states,
+            residual,
+            h_res,
+            h_post,
+            out_norm_weight,
+            out_norm_eps,
+        )
+
+    def hc_ffn_post_pre(
+        self, hidden_states, residual, h_res, h_post, out_norm_weight, out_norm_eps
+    ):
+        return self._hc_post_pre(
+            self.hc_ffn_fn,
+            self.hc_ffn_scale,
+            self.hc_ffn_base,
+            hidden_states,
+            residual,
+            h_res,
+            h_post,
+            out_norm_weight,
+            out_norm_eps,
         )
 
     def hc_post(self, hidden_states, residual, h_res, h_post):
