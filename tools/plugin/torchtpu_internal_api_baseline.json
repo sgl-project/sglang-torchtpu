@@ -198,6 +198,9 @@
     "test/registered/unit/hardware_backend/tpu/test_pp_profile.py",
     "test/registered/unit/hardware_backend/tpu/test_raiden_pipeline.py"
   ],
+  "torch_tpu._internal.sync.sync.is_materializing": [
+    "sglang_tpu/fused_eager.py"
+  ],
   "torch_tpu._internal.sync.sync.synchronize": [
     "sglang_tpu/compilation/decoder_compile_policy.py",
     "sglang_tpu/compilation/direct_compile.py",

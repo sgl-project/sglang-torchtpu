@@ -941,6 +941,129 @@ class TpuEnvs:
     # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
     SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
 
+    # TPU direct compile, KV handback, and compilation foundation flags
+    # direct_compile: launch through torch_tpu's pre-bound C++ runner
+    # (tpu_torch_compile.make_compiled_runner, built once per executable) instead
+    # of tpu_torch_compile.execute. Same executable and outputs; skips the per-call
+    # pybind dispatch. RNG-updating graphs keep execute.
+    SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER = EnvBool(False)
+    # direct_compile: hand KV outputs back by replacing the pool's references
+    # (set_state) for every tensor nothing but the pool holds; others still take
+    # the copy_ path. Same pool contents; no per-tensor TPU dispatch.
+    SGLANG_TPU_DIRECT_COMPILE_KV_SWAP = EnvBool(False)
+    # With SGLANG_TPU_DIRECT_COMPILE_KV_SWAP: a leaner per-call handback (one timing
+    # pair per call, weak references without callbacks) and, for pools that support
+    # it, a cached list of state slots instead of rebuilding it in every
+    # get_state/set_state. Same swap decisions and pool contents.
+    SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN = EnvBool(False)
+    # direct_compile launch plan: use the artifact's model-input tuple as the
+    # launch's static prefix instead of copying it into a fresh list each call,
+    # and resolve the per-call tensor leaves with getters prebuilt from their key
+    # paths (same type and shape checks). Keyed on the identity of that tuple,
+    # which release/refresh/bind replace. KV state is re-read from the pool every
+    # call. The same tensors reach the executable in the same order; RNG-updating
+    # graphs keep the list path.
+    SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE = EnvBool(False)
+    # After the scheduler's post-warmup freeze (handle_freeze_gc), serve EnvField
+    # reads of every plugin field and the hot compiled-op core fields from a memo
+    # validated against the os.environ value object on each read; any Python
+    # write to os.environ re-parses (env_freeze.py). Same values; read once.
+    SGLANG_TPU_DSV41_FREEZE_ENV_READS = EnvBool(False)
+    # Pallas lowering: a dynamic-bound fori_loop with unroll=1 lowers without
+    # its zero-trip remainder scf.for, a second copy of the loop body that JAX
+    # 0.11 emits next to a main loop that already covers every trip
+    # (env_override.apply_pallas_fori_no_remainder). Same results bit for bit;
+    # smaller kernels. Kernels recompile once since their Mosaic bodies change.
+    SGLANG_TPU_PALLAS_FORI_NO_REMAINDER = EnvBool(False)
+    # ScheduleBatch.prepare_for_extend: slice each request's extend tokens straight
+    # out of full_untruncated_fill_ids instead of copying its whole fill
+    # (get_fill_ids) and slicing that copy; the same array either way
+    # (hooks/extend_fill_slice.py).
+    SGLANG_TPU_PREPARE_EXTEND_FILL_SLICE = EnvBool(False)
+    # DSV4.1 spec slot tables: the draft and target prepares of one spec step
+    # (back to back, nothing writes req_to_token between them) validate the
+    # slots' page starts once; the second compares the cached starts with the
+    # first's instead of re-reading req_to_token. Bitwise.
+    SGLANG_TPU_DSV41_SLOT_TABLE_REVALIDATE_MEMO = EnvBool(False)
+    # Spec step: build the slot-only attention metadata of the draft and verify
+    # forwards before the blocking length read / draft-token read (slot_metadata.py).
+    SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA = EnvBool(False)
+    # Cache hybrid_arch.mambaish_config per model config instead of re-probing the
+    # hybrid configs on every forward (hooks/config_probe_cache.py).
+    SGLANG_TPU_MAMBAISH_CONFIG_CACHE = EnvBool(False)
+    # Keep one device copy per DP token-count row of the bucket-padded spec
+    # forwards instead of uploading two per forward (decoder_compile_policy.py).
+    SGLANG_TPU_DP_COUNT_CACHE = EnvBool(False)
+    # Build the attention-DP device token counts of a bucket-padded decode / spec
+    # forward inside its padding program (compiled_forward_shim), not as two more.
+    SGLANG_TPU_FUSED_DP_COUNTS = EnvBool(False)
+    # The attention-DP device token counts of a bucket-padded forward
+    # (_dp_attn_device_counts: [dp] int64 filled with the padded count, a
+    # function of the bucket only) are uploaded once per (field, count, dp,
+    # device) and reused, instead of a device fill per forward: a spec step's
+    # draft and verify then launch no padding program at all (the fills were
+    # the program's only ops at the bucket shape). A cached tensor written in
+    # place (its _version moved) is replaced. Same values.
+    SGLANG_TPU_DP_DEVICE_COUNTS_CACHE = EnvBool(False)
+    # DSV4.1 spec forwards: skip prepare_mlp_sync_batch's two DP-count uploads into
+    # the DP_COUNT_CACHE tensors, which already hold those values; a host check falls
+    # back to the upload on any difference (hooks/skip_dead_dp_uploads.py).
+    SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS = EnvBool(False)
+    # Spec verify forward: skip init_new's two dead DP-count uploads and reuse the
+    # host sources of prepare_mlp_sync_batch's count copies (hooks/mlp_sync_cache.py).
+    SGLANG_TPU_NATIVE_MLP_SYNC_CACHE = EnvBool(False)
+    # With the above: one device copy per verify bucket's global
+    # num_token_non_padded instead of an upload per verify (hooks/mlp_sync_cache.py).
+    SGLANG_TPU_NATIVE_MLP_SYNC_SCALAR_CACHE = EnvBool(False)
+    # With SGLANG_TPU_NATIVE_MLP_SYNC_CACHE: a MIXED step's verify half takes the same
+    # path as a plain verify (no dead DP-count uploads; the cached bucket scalar with
+    # the scalar cache) instead of skipping it (hooks/mlp_sync_cache.py).
+    SGLANG_TPU_NATIVE_MLP_SYNC_CACHE_MIXED = EnvBool(False)
+    # The same per-bucket device copy of the verify's global num_token_non_padded
+    # without attention DP (TP8 layout), where the scalar cache above never engages
+    # (hooks/verify_scalar_cache.py). Same values.
+    SGLANG_TPU_DSV41_VERIFY_SCALAR_CACHE = EnvBool(False)
+    # Launch input assembly: packed_bases from the fields' leaves alone (no lifted
+    # values or view specs, which only a flatten reads), and with
+    # SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE each shared key path prefix of the
+    # launch's tensor leaves read once per call. The same tensors in the same order.
+    SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST = EnvBool(False)
+    # DeepSeek-V4.1 TP8 layout, attention side (default off): attention
+    # TP8 over the whole host with no DP attention (tp 8, dp 1, attn_tp 8).
+    SGLANG_TPU_DSV41_TP8_LAYOUT = EnvBool(False)
+    # compiled_op serving calls: a learned fingerprint of the raw arguments skips
+    # the bind / canonicalise / specialization-key / cache lookup and calls the
+    # same artifact with the same arguments (hooks/compiled_op_fast_call.py).
+    # Same artifacts, keys, launches and compile counts; read once at plugin load.
+    SGLANG_TPU_DSV41_COMPILED_OP_FAST_CALL = EnvBool(False)
+    # Defer automatic CPython cyclic GC out of the decode critical path after
+    # post-warmup handle_freeze_gc (defer_decode_gc.py): disable automatic GC
+    # once warmed up, run deterministic lockstep collections at the start of
+    # process_batch_result (overlapping device execution) and full collections
+    # on scheduler on_idle, and re-enable on shutdown. Bitwise identical;
+    # host-side only. Default off.
+    SGLANG_TPU_DEFER_DECODE_GC = EnvBool(False)
+    # Scheduler._forward_isolation from a per-class attrgetter: one shared field
+    # snapshot (also the overlap record) and on exit only fields that no longer
+    # hold their snapshot object are set back. Same state and record buffer;
+    # scheduler-thread Python only (hooks/lean_forward_isolation.py).
+    SGLANG_TPU_LEAN_FORWARD_ISOLATION = EnvBool(False)
+    # ScheduleBatch.copy (the result-queue snapshot) without the full __init__:
+    # defaults plus the copied fields set directly; same values, identities
+    # and __dict__ order (hooks/lean_batch_copy.py).
+    SGLANG_TPU_LEAN_BATCH_COPY = EnvBool(False)
+    # Preset enabling the winning bitwise host-tail switches in one env var
+    # (including SGLANG_TPU_DEFER_DECODE_GC). Individual flags explicitly set
+    # to 0 or 1 take precedence over the bundle. Host-side only; default off.
+    SGLANG_TPU_DSV41_C4_HOST_TAIL_BUNDLE = EnvBool(False)
+    # Bitwise host-only steady-decode fast path (direct_compile, kv_handback,
+    # slot_metadata, lean_forward_isolation). Default off.
+    SGLANG_TPU_DSV41_HOST3_FAST = EnvBool(False)
+    # Bitwise host-only extend chunk prep fast path (default off; host-only
+    # Python/NumPy, unkeyed in compile_cache and lowered_graph_cache; zero
+    # compiled-graph or Pallas changes).
+    SGLANG_TPU_DSV41_EXTEND_HOST_FAST = EnvBool(False)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(
@@ -956,3 +1079,41 @@ def dev_int(field: EnvInt, default: int) -> int:
     """A kernel-sweep knob: its value if set, else the tuned default."""
     value = field.get()
     return default if value is None else value
+
+
+def c4_host_tail_flag(field: EnvBool) -> bool:
+    """Resolve one of the winning bitwise host-tail flags, falling back to
+    ``SGLANG_TPU_DSV41_C4_HOST_TAIL_BUNDLE`` when the individual flag is unset.
+
+    Explicitly setting the individual flag (``=1`` or ``=0``) always wins.
+    """
+    if field.get():
+        return True
+    if field.is_set():
+        return False
+    return bool(envs.SGLANG_TPU_DSV41_C4_HOST_TAIL_BUNDLE.get())
+
+
+def host3_fast_enabled() -> bool:
+    """Whether ``SGLANG_TPU_DSV41_HOST3_FAST`` (bitwise host-only steady-decode
+    fast path) is active. Default off."""
+    return bool(envs.SGLANG_TPU_DSV41_HOST3_FAST.get())
+
+
+def extend_host_fast_enabled() -> bool:
+    """Whether ``SGLANG_TPU_DSV41_EXTEND_HOST_FAST`` (bitwise host-only extend
+    chunk prep fast path) is active. Default off."""
+    return bool(envs.SGLANG_TPU_DSV41_EXTEND_HOST_FAST.get())
+
+
+def extend_host_fast_flag(field: EnvBool) -> bool:
+    """Resolve one of the bitwise extend-host switches, falling back to
+    ``SGLANG_TPU_DSV41_EXTEND_HOST_FAST`` when the individual flag is unset.
+
+    Explicitly setting the individual flag (``=1`` or ``=0``) always wins.
+    """
+    if field.get():
+        return True
+    if field.is_set():
+        return False
+    return extend_host_fast_enabled()

@@ -373,15 +373,13 @@ def _select_verify_cache_locs(
       Slot ids, [bs, block_size].
     """
     device = candidates.device
+    rows = torch.arange(candidates.shape[0], device=device, dtype=torch.int64)
+    arange = torch.arange(block_size, device=device, dtype=torch.int64)
+    raw = seq_lens.to(torch.int64) - committed_lens.to(torch.int64)
     # Binds only on the zero-filled bucket-padding rows; live rows stay inside
     # [0, capacity] by the one-commit lag, even after a shorter adaptive step.
-    offsets = (seq_lens.to(torch.int64) - committed_lens.to(torch.int64)).clamp_(
-        0, candidates.shape[1] // 2
-    )
-    columns = offsets[:, None] + torch.arange(
-        block_size, device=device, dtype=torch.int64
-    )
-    rows = torch.arange(candidates.shape[0], device=device, dtype=torch.int64)
+    offsets = raw.clamp_(0, candidates.shape[1] // 2)
+    columns = offsets[:, None] + arange
     return candidates[rows[:, None], columns]
 
 
