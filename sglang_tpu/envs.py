@@ -947,6 +947,26 @@ class TpuEnvs:
             name for name, field in vars(cls).items() if isinstance(field, EnvField)
         )
 
+    # SparseCore top-k: bound the k-th largest from below by the k-th largest of
+    # the 16-key block maxima, copy each slice's keys above it (and their columns)
+    # aside, and run the radix select and the emit on those. Same indices in the
+    # same order. Partitioned rows only. Off by default.
+    SGLANG_TPU_SCTOPK_COMPACT = EnvBool(False)
+    # DSA indexer: hand the score table to the partitioned SparseCore top-k as the
+    # flat words the scoring kernel wrote ([T, lanes / 128, 128] i32), not as a 2-D
+    # [T, lanes] view that costs three layout conversions of the table. Same kernel,
+    # same rows in the same order. Off by default.
+    SGLANG_TPU_SCTOPK_FLAT_SCORES = EnvBool(False)
+    # DSA indexer: the StreamIndex mixed pass reads the keys' scale bytes into
+    # lanes with a one-row FP8 matmul, not a transpose; the transpose's result pops
+    # share the MXU's pop slots, so it and every scale multiply and score store
+    # behind it ran after the block's last matmul. Same scores.
+    SGLANG_TPU_DSA_INDEX_MXU_KEY_SCALES = EnvBool(False)
+    # DSA indexer, long-row chunks on the compact SparseCore top-k: the scoring
+    # kernel also writes lane-wise maxima of every 16 score rows, so the top-k's
+    # candidate bound skips its own max pass over the scores. Same rows.
+    SGLANG_TPU_DSA_INDEX_TC_BLOCK_MAXIMA = EnvBool(False)
+
 
 envs = TpuEnvs()
 EnvField._allow_set_name = False

@@ -190,6 +190,16 @@ def _scores(kind: str, b: int, n: int, rng: np.random.Generator) -> np.ndarray:
         return rng.integers(0, 17, size=(b, n), dtype=np.int8).astype(np.float32)
     if kind == "all_neg_inf":
         return np.full((b, n), -np.inf, np.float32)
+    if kind == "row_scaled":
+        # Neighbouring rows 1000x apart in scale: state carried from one row
+        # to the next must only ever change the speed.
+        scale = np.float32(10.0) ** (3 * (np.arange(b) % 3) - 3).astype(np.float32)
+        return rng.standard_normal((b, n), dtype=np.float32) * scale[:, None]
+    if kind == "neg_denormal":
+        # Distinct negative denormals: a flushed float max or compare would
+        # rank them wrongly.
+        tiny = np.float32(1.4e-45)
+        return np.repeat(-np.arange(1, n + 1, dtype=np.float32)[None, :] * tiny, b, 0)
     raise ValueError(kind)
 
 
@@ -706,3 +716,54 @@ def test_in_place_rows_equal_sliced_rows(b, width):
     sliced = jax.jit(lambda s, l: run(s[:, :width], row_lengths=l))(scores, lengths)
     for got, want in zip(in_place, sliced):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+
+
+def _run_direct(scores, k, row_lengths, *, p, compact, return_scores):
+    fn = jax.jit(
+        functools.partial(
+            sc_module._sc_topk_direct,
+            k=k,
+            p=p,
+            compact=compact,
+            return_scores=return_scores,
+        )
+    )
+    out = fn(jnp.asarray(scores), row_lengths=jnp.asarray(row_lengths))
+    return [np.asarray(x) for x in jax.block_until_ready(jax.tree.leaves(out))]
+
+
+@pytest.mark.parametrize(
+    "b,n,k,p",
+    [(40, N_SHORT, 2048, 1), (16, N_128K, 2048, 8), (24, 102400, 2048, 4)],
+    ids=["p1", "p8", "p4-two-waves"],
+)
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "strict_desc",
+        "random",
+        "heavy_ties",
+        "all_neg_inf",
+        "row_scaled",
+        "neg_denormal",
+    ],
+)
+def test_candidate_compaction_returns_the_same_slots(b, n, k, p, kind):
+    """Walking only the keys above a lower bound of the k-th returns the same
+    index in every output slot (and the same score, with return_scores),
+    ragged rows included."""
+    assert n // p <= sc_module.COMPACT_MAX_SLICE_WORDS
+    rng = np.random.default_rng(SEED)
+    scores = _scores(kind, b, n, rng)
+    edges = (n, 0, 1, k - 1, k, n // p - 1, n // p + 17, n - 5)
+    row_lengths = np.array([edges[i % len(edges)] for i in range(b)], np.int32)
+    for return_scores in (False, True):
+        off, on = (
+            _run_direct(
+                scores, k, row_lengths, p=p, compact=c, return_scores=return_scores
+            )
+            for c in (False, True)
+        )
+        for a, c in zip(off, on):
+            np.testing.assert_array_equal(a, c)
+    assert _mismatch(scores, on[0], k, row_lengths) is None
