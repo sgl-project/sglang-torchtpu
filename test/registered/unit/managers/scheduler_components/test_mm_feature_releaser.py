@@ -28,6 +28,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.observability.scheduler_stage_metrics import (
+    SchedulerStageMetricsRecorder,
+)
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -285,6 +288,13 @@ class TestSchedulerHooks(CustomTestCase):
         object.__setattr__(processor, "is_generation", True)
         object.__setattr__(processor, "token_to_kv_pool_allocator", MagicMock())
         object.__setattr__(processor, "still_in_batch", lambda req: True)
+        object.__setattr__(
+            processor,
+            "metrics_reporter",
+            SimpleNamespace(
+                scheduler_stage_metrics=SchedulerStageMetricsRecorder(enabled=False)
+            ),
+        )
         methods = (
             processor.process_batch_result_prefill,
             processor.process_batch_result_decode,
