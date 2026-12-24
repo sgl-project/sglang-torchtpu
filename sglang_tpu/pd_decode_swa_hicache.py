@@ -85,6 +85,10 @@ from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
     decode_dram_offload_peer_pp_size,
 )
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.hicache_budget import (
+    pp_hicache_budget_weight_context,
+    redistributed_explicit_budget_scope,
+)
 from sglang_tpu.kv_pool_host import tpu_dma_host_kv_pool_cls
 from sglang_tpu.tpu_dma_hicache import (
     is_tpu_dma_hicache_backend,
@@ -357,7 +361,15 @@ def _build_kv_cache(
         enable_hierarchical_cache=enable_hierarchical_cache,
         is_hybrid_swa=tp_worker.is_hybrid_swa,
     ):
-        return upstream(enable_hierarchical_cache=enable_hierarchical_cache, **kwargs)
+        with pp_hicache_budget_weight_context(
+            enable_hierarchical_cache=enable_hierarchical_cache,
+            tp_worker=tp_worker,
+            page_size=page_size,
+            hicache_draft_plan=hicache_draft_plan,
+        ):
+            return upstream(
+                enable_hierarchical_cache=enable_hierarchical_cache, **kwargs
+            )
     _validate_full_only_host_cache_config(
         page_size=page_size,
         spec_algorithm=spec_algorithm,
@@ -867,85 +879,100 @@ def _build_opaque_pp_host_stack(
     full_tokens = max(page_size, full_tokens)
     swa_tokens = max(page_size, swa_tokens)
 
+    # Re-partition the host-local group's preflight budget across Decode ranks
+    # by exact planned host bytes so rank 7 (which carries PP7's BF16 DRAFT_SWA
+    # sidecar) is not rejected by equal-per-rank plain // 8 splitting while the
+    # 8-rank sum stays strictly within the host cgroup headroom.
+    full_host_pages = max(1, (int(full_tokens) + page_size - 1) // page_size)
+    swa_host_pages = max(1, (int(swa_tokens) + page_size - 1) // page_size)
+    local_planned_bytes = (
+        full_host_pages * page_size * full_bpt
+        + swa_host_pages * page_size * effective_swa_bpt
+    )
+
     host_cls = tpu_dma_host_kv_pool_cls(memory.hicache_io_backend)
     allocator_type = hybrid_pool_assembler._get_allocator_type()
-    full_host_pool = host_cls(
-        peer_full_dev,
-        host_to_device_ratio=memory.hicache_ratio,
-        host_size=0,
-        page_size=page_size,
-        layout=memory.hicache_mem_layout,
-        allocator_type=allocator_type,
-        pool_label="full",
-        host_tokens=full_tokens,
-    )
-    swa_host_pool = host_cls(
-        peer_swa_dev,
-        host_to_device_ratio=memory.hicache_ratio,
-        host_size=0,
-        page_size=page_size,
-        layout=memory.hicache_mem_layout,
-        allocator_type=allocator_type,
-        pool_label="swa",
-        host_tokens=swa_tokens,
-    )
-    peer_full_mapping = {layer: idx for idx, layer in enumerate(peer_full_layers)}
-    peer_swa_mapping = {layer: idx for idx, layer in enumerate(peer_swa_layers)}
-    transfer_layer_id_max = stage_end
-    allocator = params.token_to_kv_pool_allocator
-    entries = [
-        hybrid_pool_assembler.build_pool_entry(
-            name=PoolName.KV,
-            host_pool=full_host_pool,
-            device_pool=peer_full_dev,
-            layer_mapping=peer_full_mapping,
-            transfer_layer_id_max=transfer_layer_id_max,
-            is_anchor=True,
-        ),
-        hybrid_pool_assembler.build_pool_entry(
-            name=PoolName.SWA,
-            host_pool=swa_host_pool,
-            device_pool=peer_swa_dev,
-            layer_mapping=peer_swa_mapping,
-            transfer_layer_id_max=transfer_layer_id_max,
-            host_evict_fn=lambda n: cache.evict_host(n, ComponentType.SWA),
-            device_evict_fn=lambda n: hybrid_pool_assembler._evict_swa_for_device_alloc(
-                cache, n
-            ),
-            **hybrid_pool_assembler._swa_allocation_callbacks(
-                allocator.swa_attn_allocator
-            ),
-        ),
-    ]
-    sidecars: list[SidecarPoolSpec] = []
-    if peer_draft_swa_dev is not None:
-        draft_swa_host_pool = host_cls(
-            peer_draft_swa_dev,
+    with redistributed_explicit_budget_scope(
+        local_weight=local_planned_bytes,
+        group=attn_tp_group,
+    ):
+        full_host_pool = host_cls(
+            peer_full_dev,
             host_to_device_ratio=memory.hicache_ratio,
             host_size=0,
             page_size=page_size,
             layout=memory.hicache_mem_layout,
             allocator_type=allocator_type,
-            pool_label="draft_swa",
-            host_tokens=swa_host_pool.size,
+            pool_label="full",
+            host_tokens=full_tokens,
         )
-        draft_mapping = {i: i for i in range(peer_draft_swa_dev.layer_num)}
-        entries.append(
+        swa_host_pool = host_cls(
+            peer_swa_dev,
+            host_to_device_ratio=memory.hicache_ratio,
+            host_size=0,
+            page_size=page_size,
+            layout=memory.hicache_mem_layout,
+            allocator_type=allocator_type,
+            pool_label="swa",
+            host_tokens=swa_tokens,
+        )
+        peer_full_mapping = {layer: idx for idx, layer in enumerate(peer_full_layers)}
+        peer_swa_mapping = {layer: idx for idx, layer in enumerate(peer_swa_layers)}
+        transfer_layer_id_max = stage_end
+        allocator = params.token_to_kv_pool_allocator
+        entries = [
             hybrid_pool_assembler.build_pool_entry(
-                name=PoolName.DRAFT_SWA,
-                host_pool=draft_swa_host_pool,
-                device_pool=peer_draft_swa_dev,
-                layer_mapping=draft_mapping,
-                transfer_layer_id_max=peer_draft_swa_dev.layer_num,
+                name=PoolName.KV,
+                host_pool=full_host_pool,
+                device_pool=peer_full_dev,
+                layer_mapping=peer_full_mapping,
+                transfer_layer_id_max=transfer_layer_id_max,
+                is_anchor=True,
+            ),
+            hybrid_pool_assembler.build_pool_entry(
+                name=PoolName.SWA,
+                host_pool=swa_host_pool,
+                device_pool=peer_swa_dev,
+                layer_mapping=peer_swa_mapping,
+                transfer_layer_id_max=transfer_layer_id_max,
+                host_evict_fn=lambda n: cache.evict_host(n, ComponentType.SWA),
+                device_evict_fn=lambda n: (
+                    hybrid_pool_assembler._evict_swa_for_device_alloc(cache, n)
+                ),
+                **hybrid_pool_assembler._swa_allocation_callbacks(
+                    allocator.swa_attn_allocator
+                ),
+            ),
+        ]
+        sidecars: list[SidecarPoolSpec] = []
+        if peer_draft_swa_dev is not None:
+            draft_swa_host_pool = host_cls(
+                peer_draft_swa_dev,
+                host_to_device_ratio=memory.hicache_ratio,
+                host_size=0,
+                page_size=page_size,
+                layout=memory.hicache_mem_layout,
+                allocator_type=allocator_type,
+                pool_label="draft_swa",
+                host_tokens=swa_host_pool.size,
             )
-        )
-        sidecars.append(
-            SidecarPoolSpec(
-                pool_name=PoolName.DRAFT_SWA,
-                indices_from_pool=PoolName.SWA,
-                hit_policy=PoolHitPolicy.TRAILING_PAGES,
+            draft_mapping = {i: i for i in range(peer_draft_swa_dev.layer_num)}
+            entries.append(
+                hybrid_pool_assembler.build_pool_entry(
+                    name=PoolName.DRAFT_SWA,
+                    host_pool=draft_swa_host_pool,
+                    device_pool=peer_draft_swa_dev,
+                    layer_mapping=draft_mapping,
+                    transfer_layer_id_max=peer_draft_swa_dev.layer_num,
+                )
             )
-        )
+            sidecars.append(
+                SidecarPoolSpec(
+                    pool_name=PoolName.DRAFT_SWA,
+                    indices_from_pool=PoolName.SWA,
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+            )
 
     host_pool_group = HostPoolGroup(entries)
     cache_controller = _create_cache_controller(

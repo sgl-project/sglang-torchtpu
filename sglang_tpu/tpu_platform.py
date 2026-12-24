@@ -2027,16 +2027,15 @@ class TpuSRTPlatform(SRTPlatform):
         return TpuMambaPool
 
     def get_hicache_explicit_size_context(self) -> AbstractContextManager[None]:
-        from sglang.srt.mem_cache.pool_host.base import (
-            host_memory_budget_plain_hugetlb,
-            host_memory_budget_scope,
-        )
         from sglang.srt.runtime_context import get_memory
+        from sglang_tpu.hicache_budget import explicit_hicache_budget_context
 
         if not is_tpu_dma_hicache_backend(get_memory().hicache_io_backend):
             return super().get_hicache_explicit_size_context()
-        # Full, SWA, and draft pools must fit within one combined RAM budget.
-        return host_memory_budget_scope(host_memory_budget_plain_hugetlb())
+        # Full, SWA, and draft pools share one combined RAM budget; asymmetric
+        # single-host topologies redistribute the group's aggregate share by
+        # planned rank weight without exceeding the host headroom cap.
+        return explicit_hicache_budget_context()
 
     def get_mha_kv_pool_host_cls(self, device_pool) -> type:
         from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
