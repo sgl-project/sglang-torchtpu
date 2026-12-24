@@ -53,6 +53,15 @@ def _check_aux_capture_relay(model: nn.Module) -> None:
         )
 
 
+def _can_predict_pp_rows() -> bool:
+    """Whether every stage derives the same padded forward row count from its
+    own batch (false under DP attention or prefill context parallelism)."""
+    from sglang.srt.layers.cp.base import get_cp_strategy
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+
+    return not is_dp_attention_enabled() and get_cp_strategy() is None
+
+
 def _check_buffered_supported() -> None:
     """Raise for configurations whose forwards pad to a shape a stage cannot
     derive from its own batch, which the buffered hand-off's receives must know first."""
@@ -128,6 +137,15 @@ def build_scheduler_pp_wave(
             aux_dtype=model_runner.dtype,
             aux_hidden=aux_hidden,
             device=torch.device(model_runner.device),
+            rows_of=(
+                (
+                    lambda batch: pp_transfer_rows(
+                        model_runner.model, pp_forward_rows(model_runner, batch)
+                    )
+                )
+                if _can_predict_pp_rows()
+                else None
+            ),
         )
     # A forward hands on its token bucket, or its batch bucket when decoding.
     assert policy.t_bucketer is not None and policy.b_bucketer is not None
