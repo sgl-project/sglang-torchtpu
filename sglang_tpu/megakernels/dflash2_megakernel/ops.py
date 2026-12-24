@@ -386,7 +386,6 @@ def _gather_verify_tokens_op(
     )
 
 
-@compiled_op()
 def _pack_step_meta_op(
     base_rank_meta: torch.Tensor,
     rng_step: torch.Tensor,
@@ -427,7 +426,6 @@ def _pack_step_meta_op(
     return rank_meta, cols
 
 
-@compiled_op()
 def _pad_token_tensors_op(
     target_hid: torch.Tensor,
     aux: torch.Tensor,
@@ -446,7 +444,6 @@ def _pad_token_tensors_op(
     )
 
 
-@compiled_op()
 def _pack_filtered_verify_inputs_op(
     base_rank_meta: torch.Tensor,
     rng_step: torch.Tensor,
@@ -485,7 +482,6 @@ def _pack_filtered_verify_inputs_op(
     )
 
 
-@compiled_op()
 def _pack_external_step_inputs_op(
     req_pool_indices: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -526,6 +522,46 @@ def _pack_external_step_inputs_op(
     return cols, aux_bf
 
 
+def _unpack_step_result_tensors(
+    out_step: torch.Tensor,
+    seq_lens: torch.Tensor,
+    rng_step: torch.Tensor,
+    bs: int,
+    q: int,
+    advance_rng: bool,
+) -> tuple[torch.Tensor, ...]:
+    """Unpack ``out_step [req_meta_rows, 16]`` into non-aliasing output tensors.
+
+    Omits pass-through inputs (``live_mask`` and un-incremented ``rng_step``) from
+    the compiled return tuple so AOTAutograd sees ``num_outputs_aliased == 0`` and
+    remains eligible for ``SGLANG_TPU_AOT_LEAN_RUNTIME_WRAPPER`` (single
+    ``_foreach_copy_`` epilogue).
+    """
+    rows = out_step[:bs]
+    num_correct_drafts = rows[:, 0].to(torch.int64)
+    bonus_tokens = rows[:, 1].to(torch.int64)
+    accept_lens = rows[:, 2].to(torch.int32)
+    accept_tokens = rows[:, 8 : 8 + q].to(torch.int64)
+    next_seq_lens = seq_lens.to(torch.int64) + accept_lens.to(torch.int64)
+    window_tokens = accept_tokens.clamp_min(0).reshape(-1)
+    window_seq_lens = seq_lens.to(torch.int64) + q
+    last_steps = accept_lens.to(torch.int64) - 1
+    # Tiny fence tensor strictly data-dependent on the completed step output.
+    kv_fence_tail = rows[0:1, 2].to(torch.float32)
+    base = (
+        num_correct_drafts,
+        bonus_tokens,
+        accept_tokens,
+        accept_lens,
+        next_seq_lens,
+        window_tokens,
+        window_seq_lens,
+        last_steps,
+        kv_fence_tail,
+    )
+    return (*base, rng_step + 1) if advance_rng else base
+
+
 @compiled_op()
 def _unpack_step_result_op(
     out_step: torch.Tensor,
@@ -537,15 +573,20 @@ def _unpack_step_result_op(
     advance_rng: bool,
 ) -> tuple[AcceptResult, torch.Tensor, torch.Tensor]:
     """Convert SMEM ``out_step [req_meta_rows, 16]`` int32 into exact ``AcceptResult``."""
-    rows = out_step[:bs]
-    num_correct_drafts = rows[:, 0].to(torch.int64)
-    bonus_tokens = rows[:, 1].to(torch.int64)
-    accept_lens = rows[:, 2].to(torch.int32)
-    accept_tokens = rows[:, 8 : 8 + q].to(torch.int64)
-    next_seq_lens = seq_lens.to(torch.int64) + accept_lens.to(torch.int64)
-    window_tokens = accept_tokens.clamp_min(0).reshape(-1)
-    window_seq_lens = seq_lens.to(torch.int64) + q
-    last_steps = accept_lens.to(torch.int64) - 1
+    unpacked = _unpack_step_result_tensors(
+        out_step, seq_lens, rng_step, bs, q, advance_rng
+    )
+    (
+        num_correct_drafts,
+        bonus_tokens,
+        accept_tokens,
+        accept_lens,
+        next_seq_lens,
+        window_tokens,
+        window_seq_lens,
+        last_steps,
+        kv_fence_tail,
+    ) = unpacked[:9]
     accept = AcceptResult(
         num_correct_drafts=num_correct_drafts,
         bonus_tokens=bonus_tokens,
@@ -557,9 +598,7 @@ def _unpack_step_result_op(
         live_mask=live_mask,
         last_steps=last_steps,
     )
-    next_rng = rng_step + 1 if advance_rng else rng_step
-    # Tiny fence tensor strictly data-dependent on the completed step output.
-    kv_fence_tail = rows[0:1, 2].to(torch.float32)
+    next_rng = unpacked[9] if advance_rng else rng_step
     return accept, next_rng, kv_fence_tail
 
 
@@ -572,6 +611,216 @@ def _unpack_seed_result_op(
     """Return ``(kv_fence_tail, next_rng_step)`` from a ``seed_only`` megakernel call."""
     next_rng = rng_step + 1 if advance_rng else rng_step
     return out_step[0:1, 1].to(torch.float32), next_rng
+
+
+@compiled_op()
+def _fused_dflash2_step_op(
+    base_rank_meta: torch.Tensor,
+    rng_step: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    row_floors: torch.Tensor,
+    live_mask: torch.Tensor,
+    top_ks: torch.Tensor,
+    temperatures: torch.Tensor,
+    seed_bonus: torch.Tensor,
+    sim_accept_len: torch.Tensor,
+    target_hid: torch.Tensor,
+    aux: torch.Tensor,
+    weights: list[torch.Tensor],
+    state: list[torch.Tensor],
+    req_meta_rows: int,
+    kernel_rows: int,
+    bs: int,
+    q: int,
+    sampled: bool,
+    block_verification: bool,
+    simulate_mode: int,
+) -> tuple[torch.Tensor, ...]:
+    """Fused pack -> pad -> ``dflash2_step`` -> unpack inside one compiled graph.
+
+    Running ``dflash2_step`` (``mutates_args=("state",)``) inside ``@compiled_op()``
+    lets AOTAutograd functionalize the 4 state mutations (``kv_k``, ``kv_v``,
+    ``prefetched_ids``, ``prefetched_q_logits``) and lets XLA donate/alias them
+    directly from input to output (eliminating the 8 eager full-buffer HBM copies).
+    """
+    rank_meta, req_meta = _pack_step_meta_op(
+        base_rank_meta,
+        rng_step,
+        req_pool_indices,
+        seq_lens,
+        row_floors,
+        live_mask,
+        top_ks,
+        temperatures,
+        seed_bonus,
+        sim_accept_len,
+        req_meta_rows,
+    )
+    thid_in, aux_in = _pad_token_tensors_op(target_hid, aux, kernel_rows)
+    out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
+        rank_meta,
+        req_meta,
+        thid_in,
+        aux_in,
+        weights,
+        state,
+        bs,
+        q,
+        sampled,
+        block_verification,
+        simulate_mode,
+        False,
+    )
+    return _unpack_step_result_tensors(out_step, seq_lens, rng_step, bs, q, sampled)
+
+
+@compiled_op()
+def _fused_dflash2_ext_step_op(
+    base_rank_meta: torch.Tensor,
+    rng_step: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    row_floors: torch.Tensor,
+    live_mask: torch.Tensor,
+    top_ks: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    sim_accept_len: torch.Tensor,
+    target_hid: torch.Tensor,
+    dummy_thid: torch.Tensor,
+    aux: torch.Tensor,
+    lm_weights: list[torch.Tensor],
+    weights: list[torch.Tensor],
+    state: list[torch.Tensor],
+    req_meta_rows: int,
+    kernel_rows: int,
+    bs: int,
+    q: int,
+    block_verification: bool,
+    simulate_mode: int,
+) -> tuple[torch.Tensor, ...]:
+    """Fused filtered-verify -> ``dflash2_step(external_verify=True)`` -> unpack."""
+    (
+        rank_meta,
+        req_slots_i32,
+        temps_f32,
+        top_ks_i32,
+        top_ps_f32,
+        min_ps_f32,
+        live_i32,
+        thid_bf,
+    ) = _pack_filtered_verify_inputs_op(
+        base_rank_meta,
+        rng_step,
+        req_pool_indices,
+        temperatures,
+        top_ks,
+        top_ps,
+        min_ps,
+        live_mask,
+        target_hid,
+    )
+    verified = torch.ops.sglang_tpu_pallas.dflash2_filtered_verify(
+        rank_meta,
+        req_slots_i32,
+        temps_f32,
+        top_ks_i32,
+        top_ps_f32,
+        min_ps_f32,
+        live_i32,
+        sim_accept_len,
+        thid_bf,
+        lm_weights,
+        [state[2], state[3]],
+        bs,
+        q,
+        block_verification,
+        simulate_mode,
+    )
+    req_meta, aux_in = _pack_external_step_inputs_op(
+        req_pool_indices,
+        seq_lens,
+        row_floors,
+        live_mask,
+        top_ks,
+        temperatures,
+        verified,
+        aux,
+        req_meta_rows,
+        kernel_rows,
+    )
+    out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
+        rank_meta,
+        req_meta,
+        dummy_thid,
+        aux_in,
+        weights,
+        state,
+        bs,
+        q,
+        True,
+        block_verification,
+        simulate_mode,
+        False,
+        True,
+    )
+    return _unpack_step_result_tensors(out_step, seq_lens, rng_step, bs, q, True)
+
+
+@compiled_op()
+def _fused_dflash2_seed_op(
+    base_rank_meta: torch.Tensor,
+    rng_step: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    row_floors: torch.Tensor,
+    live_mask: torch.Tensor,
+    top_ks: torch.Tensor,
+    temperatures: torch.Tensor,
+    bonus_tokens: torch.Tensor,
+    sim_accept_len: torch.Tensor,
+    dummy_thid: torch.Tensor,
+    dummy_aux: torch.Tensor,
+    weights: list[torch.Tensor],
+    state: list[torch.Tensor],
+    req_meta_rows: int,
+    bs: int,
+    q: int,
+    sampled: bool,
+    block_verification: bool,
+) -> tuple[torch.Tensor, ...]:
+    """Fused pack -> ``dflash2_step(seed_only=True)`` -> unpack inside one compiled graph."""
+    rank_meta, req_meta = _pack_step_meta_op(
+        base_rank_meta,
+        rng_step,
+        req_pool_indices,
+        seq_lens,
+        row_floors,
+        live_mask,
+        top_ks,
+        temperatures,
+        bonus_tokens,
+        sim_accept_len,
+        req_meta_rows,
+    )
+    out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
+        rank_meta,
+        req_meta,
+        dummy_thid,
+        dummy_aux,
+        weights,
+        state,
+        bs,
+        q,
+        sampled,
+        block_verification,
+        SIMULATE_OFF,
+        True,
+    )
+    kv_fence_tail = out_step[0:1, 1].to(torch.float32)
+    return (kv_fence_tail, rng_step + 1) if sampled else (kv_fence_tail,)
 
 
 def build_extend_ring_indices_cpu(
@@ -761,6 +1010,7 @@ class DFlash2Megakernel(nn.Module):
             ),
             persistent=False,
         )
+        self._assert_canonical_state_buffers()
         # Tiny dummy activation buffers passed to seed_only calls (never read by Stage 3/4).
         self.register_buffer(
             "dummy_thid",
@@ -795,6 +1045,35 @@ class DFlash2Megakernel(nn.Module):
         self._verify_callables: dict[DFlash2MKConfig, Any] = {}
         self._extend_callables: dict[int, Any] = {}
         self._ingest_callables: dict[tuple[int, bool, int], Any] = {}
+
+    def _assert_canonical_state_buffers(self) -> None:
+        """Ensure mutable state buffers match ``compiled_op._canonical_tensor`` without cloning.
+
+        If a mutated state tensor ever had a non-zero storage offset or non-canonical
+        stride (e.g. a view or stride-0 singleton dim), ``compiled_op`` would clone it
+        before invocation and silently discard in-place state updates.
+        """
+        seen_storages: set[int] = set()
+        for name in ("kv_k", "kv_v", "prefetched_ids", "prefetched_q_logits"):
+            buf = getattr(self, name)
+            strides, step = [], 1
+            for size in reversed(buf.shape):
+                strides.append(step)
+                step *= max(size, 1)
+            expected_stride = tuple(reversed(strides))
+            if buf.storage_offset() != 0 or buf.stride() != expected_stride:
+                raise RuntimeError(
+                    f"DFlash2 state buffer {name!r} is non-canonical: "
+                    f"shape={tuple(buf.shape)} stride={buf.stride()} "
+                    f"expected={expected_stride} offset={buf.storage_offset()}"
+                )
+            data_ptr = int(buf.untyped_storage().data_ptr())
+            if data_ptr != 0:
+                if data_ptr in seen_storages:
+                    raise RuntimeError(
+                        f"DFlash2 state buffer {name!r} aliases another state storage."
+                    )
+                seen_storages.add(data_ptr)
 
     @classmethod
     def from_models(
@@ -1205,72 +1484,33 @@ class DFlash2Megakernel(nn.Module):
         if use_ext:
             top_ps_in = top_ps if top_ps is not None else self._ones_f32(bs)
             min_ps_in = min_ps if min_ps is not None else self._zeros_f32(bs)
-            (
-                rank_meta,
-                req_slots_i32,
-                temps_f32,
-                top_ks_i32,
-                top_ps_f32,
-                min_ps_f32,
-                live_i32,
-                thid_bf,
-            ) = _pack_filtered_verify_inputs_op(
+            unpacked = _fused_dflash2_ext_step_op(
                 self.rank_meta,
                 rng_step,
-                req_pool_indices,
-                temps_in,
-                top_ks_in,
-                top_ps_in,
-                min_ps_in,
-                live_mask,
-                target_hidden,
-            )
-            verified = torch.ops.sglang_tpu_pallas.dflash2_filtered_verify(
-                rank_meta,
-                req_slots_i32,
-                temps_f32,
-                top_ks_i32,
-                top_ps_f32,
-                min_ps_f32,
-                live_i32,
-                sim_t,
-                thid_bf,
-                self._lm_weight_list(),
-                [self.prefetched_ids, self.prefetched_q_logits],
-                bs,
-                q,
-                cfg.block_verification,
-                cfg.simulate_mode,
-            )
-            req_meta, aux_in = _pack_external_step_inputs_op(
                 req_pool_indices,
                 seq_lens,
                 row_floors,
                 live_mask,
                 top_ks_in,
                 temps_in,
-                verified,
-                aux_hidden,
-                cfg.req_meta_rows,
-                cfg.kernel_rows,
-            )
-            out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
-                rank_meta,
-                req_meta,
+                top_ps_in,
+                min_ps_in,
+                sim_t,
+                target_hidden,
                 self.dummy_thid,
-                aux_in,
+                aux_hidden,
+                self._lm_weight_list(),
                 self._weight_list(),
                 self._state_list(),
+                cfg.req_meta_rows,
+                cfg.kernel_rows,
                 bs,
                 q,
-                True,
                 cfg.block_verification,
                 cfg.simulate_mode,
-                False,
-                True,
             )
         else:
-            rank_meta, req_meta = _pack_step_meta_op(
+            unpacked = _fused_dflash2_step_op(
                 self.rank_meta,
                 rng_step,
                 req_pool_indices,
@@ -1281,34 +1521,42 @@ class DFlash2Megakernel(nn.Module):
                 temps_in,
                 self._zeros_i64(bs),
                 sim_t,
-                cfg.req_meta_rows,
-            )
-            thid_in, aux_in = _pad_token_tensors_op(
-                target_hidden, aux_hidden, cfg.kernel_rows
-            )
-            out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
-                rank_meta,
-                req_meta,
-                thid_in,
-                aux_in,
+                target_hidden,
+                aux_hidden,
                 self._weight_list(),
                 self._state_list(),
+                cfg.req_meta_rows,
+                cfg.kernel_rows,
                 bs,
                 q,
                 sampled,
                 cfg.block_verification,
                 cfg.simulate_mode,
-                False,
             )
-        return _unpack_step_result_op(
-            out_step,
-            seq_lens,
-            live_mask,
-            rng_step,
-            bs,
-            q,
-            sampled,
+        (
+            num_correct_drafts,
+            bonus_tokens,
+            accept_tokens,
+            accept_lens,
+            next_seq_lens,
+            window_tokens,
+            window_seq_lens,
+            last_steps,
+            kv_fence_tail,
+        ) = unpacked[:9]
+        next_rng = unpacked[9] if sampled else rng_step
+        accept = AcceptResult(
+            num_correct_drafts=num_correct_drafts,
+            bonus_tokens=bonus_tokens,
+            accept_tokens=accept_tokens,
+            accept_lens=accept_lens,
+            next_seq_lens=next_seq_lens,
+            window_tokens=window_tokens,
+            window_seq_lens=window_seq_lens,
+            live_mask=live_mask,
+            last_steps=last_steps,
         )
+        return accept, next_rng, kv_fence_tail
 
     def seed(
         self,
@@ -1336,7 +1584,7 @@ class DFlash2Megakernel(nn.Module):
         top_ks_in = top_ks if sampled else self._ones_i32(bs)
         temps_in = temperatures if sampled else self._ones_f32(bs)
 
-        rank_meta, req_meta = _pack_step_meta_op(
+        out = _fused_dflash2_seed_op(
             self.rank_meta,
             rng_step,
             req_pool_indices,
@@ -1347,23 +1595,19 @@ class DFlash2Megakernel(nn.Module):
             temps_in,
             bonus_tokens,
             self.zero_i32_1,
-            cfg.req_meta_rows,
-        )
-        out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
-            rank_meta,
-            req_meta,
             self.dummy_thid,
             self.dummy_aux,
             self._weight_list(),
             self._state_list(),
+            cfg.req_meta_rows,
             bs,
             q,
             sampled,
             cfg.block_verification,
-            SIMULATE_OFF,
-            True,
         )
-        return _unpack_seed_result_op(out_step, rng_step, sampled)
+        kv_fence_tail = out[0]
+        next_rng = out[1] if sampled else rng_step
+        return kv_fence_tail, next_rng
 
     def extend_write_kv(
         self,

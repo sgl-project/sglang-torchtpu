@@ -220,17 +220,24 @@ def build_dflash2_kernel(
     seed_only = cfg.seed_only
     external_verify = cfg.external_verify
 
-    # Outputs: 1 tiny SMEM step-summary table + 4 in-place aliased HBM state tensors.
+    # Compact per-step outputs written by the collective megakernel; a trailing
+    # non-collective state-write kernel scatters them into the aliased state pools
+    # so XLA never copies the full-capacity HBM pools for collective memory.
     # out_step[gb]:
     #   col 0: n_acc, col 1: bonus, col 2: accept_len, col 3: next_pos,
     #   cols 8..8+Q-1: accept_tokens[0..Q-1] (-1 padded past n_acc).
-    out_shapes = [
+    step_out_shapes = [
         jax.ShapeDtypeStruct((REQ_META_ROWS, 16), jnp.int32),
-        jax.ShapeDtypeStruct((cfg.max_reqs, N_LAYERS, HEAD_DIM, WINDOW), FP8),
-        jax.ShapeDtypeStruct((cfg.max_reqs, N_LAYERS, WINDOW, HEAD_DIM), FP8),
-        jax.ShapeDtypeStruct((cfg.max_reqs, TPU_SUBLANES, TPU_LANES), jnp.int32),
-        jax.ShapeDtypeStruct((cfg.max_reqs, TPU_SUBLANES, TPU_LANES), jnp.float32),
+        jax.ShapeDtypeStruct((BS, TPU_SUBLANES, TPU_LANES), jnp.int32),
+        jax.ShapeDtypeStruct((BS, TPU_SUBLANES, TPU_LANES), jnp.float32),
     ]
+    if not seed_only:
+        step_out_shapes.extend(
+            [
+                jax.ShapeDtypeStruct((BS, N_LAYERS, 2, HEAD_DIM, 128), FP8),
+                jax.ShapeDtypeStruct((BS, N_LAYERS, 2, 32, HEAD_DIM), FP8),
+            ]
+        )
 
     # Declared VMEM/SMEM scratch matching config.scratch_vmem_bytes(cfg).
     scratch: list[tuple[str, Any]] = [
@@ -337,10 +344,19 @@ def build_dflash2_kernel(
         *rest,
     ):
         w = {k: rest[i] for i, k in enumerate(w_keys)}
-        outs = rest[n_w : n_w + len(out_shapes)]
-        S = {n: rest[n_w + len(out_shapes) + i] for i, n in enumerate(s_names)}
-        out_step, kv_k_out, kv_v_out, pref_ids_out, pref_ql_out = outs
-        del kv_k_hbm, kv_v_hbm, pref_ids_hbm, pref_ql_hbm
+        outs = rest[n_w : n_w + len(step_out_shapes)]
+        S = {n: rest[n_w + len(step_out_shapes) + i] for i, n in enumerate(s_names)}
+        if seed_only:
+            out_step, new_pref_ids_out, new_pref_ql_out = outs
+            new_kv_k_out = new_kv_v_out = None
+        else:
+            (
+                out_step,
+                new_pref_ids_out,
+                new_pref_ql_out,
+                new_kv_k_out,
+                new_kv_v_out,
+            ) = outs
 
         # Per-rank SMEM metadata:
         #   [0]: tp_rank, [1]: vocab_start, [2]: num_org_vocab,
@@ -952,12 +968,12 @@ def build_dflash2_kernel(
                 )
                 entry_cps.append(
                     pltpu.make_async_copy(
-                        pref_ids_out.at[slot0], S["prev_ids_v"], msems.at[12]
+                        pref_ids_hbm.at[slot0], S["prev_ids_v"], msems.at[12]
                     )
                 )
                 entry_cps.append(
                     pltpu.make_async_copy(
-                        pref_ql_out.at[slot0], S["prev_ql_v"], msems.at[13]
+                        pref_ql_hbm.at[slot0], S["prev_ql_v"], msems.at[13]
                     )
                 )
             if bf16_tlm:
@@ -979,7 +995,7 @@ def build_dflash2_kernel(
             )
             entry_cps.append(
                 pltpu.make_async_copy(
-                    pref_ids_out.at[slot0], S["prev_ids_v"], msems.at[12]
+                    pref_ids_hbm.at[slot0], S["prev_ids_v"], msems.at[12]
                 )
             )
 
@@ -997,7 +1013,7 @@ def build_dflash2_kernel(
 
         # Helper for per-request KV ring writeback (used in Stage 3).
         def _kv_writeback(
-            req_slot,
+            gb,
             layer_i: int,
             kv_s,
             kn_8: jax.Array,
@@ -1019,7 +1035,7 @@ def build_dflash2_kernel(
             v_b0 = pl.multiple_of((t0_ring // 32) * 32, 32)
             v_b1 = pl.multiple_of((v_b0 + 32) & (WINDOW - 1), 32)
 
-            def _upd_k(blk_start, sem_idx, staged: bool):
+            def _upd_k(blk_start, blk_idx: int, sem_idx, staged: bool):
                 bk = kk_f8[:, pl.ds(blk_start, 128)].astype(jnp.bfloat16)
                 for r in range(Q):
                     tp = (t0_ring + r) & (WINDOW - 1)
@@ -1041,15 +1057,13 @@ def build_dflash2_kernel(
                     src_ref = S["kv_k_v"].at[kv_s, :, pl.ds(blk_start, 128)]
                 cp = pltpu.make_async_copy(
                     src_ref,
-                    kv_k_out.at[req_slot, layer_i]
-                    .bitcast(jnp.uint32)
-                    .at[:, pl.ds(blk_start, 128)],
+                    new_kv_k_out.at[gb, layer_i, blk_idx].bitcast(jnp.uint32),
                     S["kv_wsems"].at[sem_idx],
                 )
                 cp.start()
                 return cp
 
-            def _upd_v(blk_start, sem_idx, staged: bool):
+            def _upd_v(blk_start, blk_idx: int, sem_idx, staged: bool):
                 bv = vv_f8[pl.ds(blk_start, 32), :].astype(jnp.bfloat16)
                 for r in range(Q):
                     tp = (t0_ring + r) & (WINDOW - 1)
@@ -1067,24 +1081,22 @@ def build_dflash2_kernel(
                     src_ref = S["kv_v_v"].at[kv_s, pl.ds(u0, 8), :]
                 cp = pltpu.make_async_copy(
                     src_ref,
-                    kv_v_out.at[req_slot, layer_i]
-                    .bitcast(jnp.uint32)
-                    .at[pl.ds(u0, 8), :],
+                    new_kv_v_out.at[gb, layer_i, blk_idx].bitcast(jnp.uint32),
                     S["kv_wsems"].at[sem_idx],
                 )
                 cp.start()
                 return cp
 
-            cp_k0 = _upd_k(k_b0, kv_s * 2, use_staging)
-            cp_v0 = _upd_v(v_b0, kv_s * 2 + 1, use_staging)
+            cp_k0 = _upd_k(k_b0, 0, kv_s * 2, use_staging)
+            cp_v0 = _upd_v(v_b0, 0, kv_s * 2 + 1, use_staging)
 
             @pl.when((t0_ring & 127) + Q > 128)
             def _():
-                _upd_k(k_b1, 4, False).wait()
+                _upd_k(k_b1, 1, 4, False).wait()
 
             @pl.when((t0_ring & 31) + Q > 32)
             def _():
-                _upd_v(v_b1, 5, False).wait()
+                _upd_v(v_b1, 1, 5, False).wait()
 
             if wait_now:
                 cp_k0.wait()
@@ -1094,24 +1106,18 @@ def build_dflash2_kernel(
 
         def _drain_wb_state(wb_st, layer_i: int):
             """Drain pending ping-pong KV writeback slots for ``layer_i``."""
-            p0, s0, kb0, u0, p1, s1, kb1, u1 = wb_st
-            kb0_a = pl.multiple_of(kb0, 128)
-            u0_a = pl.multiple_of(u0, 8)
-            kb1_a = pl.multiple_of(kb1, 128)
-            u1_a = pl.multiple_of(u1, 8)
+            p0, gb0, p1, gb1 = wb_st
 
             @pl.when(p0 != 0)
             def _():
                 pltpu.make_async_copy(
                     S["kv_wk_v"].at[0],
-                    kv_k_out.at[s0, layer_i]
-                    .bitcast(jnp.uint32)
-                    .at[:, pl.ds(kb0_a, 128)],
+                    new_kv_k_out.at[gb0, layer_i, 0].bitcast(jnp.uint32),
                     S["kv_wsems"].at[0],
                 ).wait()
                 pltpu.make_async_copy(
                     S["kv_wv_v"].at[0],
-                    kv_v_out.at[s0, layer_i].bitcast(jnp.uint32).at[pl.ds(u0_a, 8), :],
+                    new_kv_v_out.at[gb0, layer_i, 0].bitcast(jnp.uint32),
                     S["kv_wsems"].at[1],
                 ).wait()
 
@@ -1119,14 +1125,12 @@ def build_dflash2_kernel(
             def _():
                 pltpu.make_async_copy(
                     S["kv_wk_v"].at[1],
-                    kv_k_out.at[s1, layer_i]
-                    .bitcast(jnp.uint32)
-                    .at[:, pl.ds(kb1_a, 128)],
+                    new_kv_k_out.at[gb1, layer_i, 0].bitcast(jnp.uint32),
                     S["kv_wsems"].at[2],
                 ).wait()
                 pltpu.make_async_copy(
                     S["kv_wv_v"].at[1],
-                    kv_v_out.at[s1, layer_i].bitcast(jnp.uint32).at[pl.ds(u1_a, 8), :],
+                    new_kv_v_out.at[gb1, layer_i, 0].bitcast(jnp.uint32),
                     S["kv_wsems"].at[3],
                 ).wait()
 
@@ -1297,7 +1301,7 @@ def build_dflash2_kernel(
                         )
                         if BS > 1:
                             cp_p = pltpu.make_async_copy(
-                                pref_ids_out.at[slot_b], S["prev_ids_v"], msems.at[12]
+                                pref_ids_hbm.at[slot_b], S["prev_ids_v"], msems.at[12]
                             )
                             cp_p.start()
                             cp_p.wait()
@@ -1575,7 +1579,7 @@ def build_dflash2_kernel(
                             def _do_verify_greedy():
                                 if BS > 1:
                                     cp_p = pltpu.make_async_copy(
-                                        pref_ids_out.at[slot_b],
+                                        pref_ids_hbm.at[slot_b],
                                         S["prev_ids_v"],
                                         msems.at[12],
                                     )
@@ -1922,12 +1926,12 @@ def build_dflash2_kernel(
 
                                 if BS > 1:
                                     cp_p = pltpu.make_async_copy(
-                                        pref_ids_out.at[slot_b],
+                                        pref_ids_hbm.at[slot_b],
                                         S["prev_ids_v"],
                                         msems.at[12],
                                     )
                                     cp_q = pltpu.make_async_copy(
-                                        pref_ql_out.at[slot_b],
+                                        pref_ql_hbm.at[slot_b],
                                         S["prev_ql_v"],
                                         msems.at[13],
                                     )
@@ -2473,12 +2477,12 @@ def build_dflash2_kernel(
                 live_first = req_meta_s[req_start, 3] != 0
                 if BS == 1:
                     c_kvk0 = pltpu.make_async_copy(
-                        kv_k_out.at[slot_first, 0].bitcast(jnp.uint32),
+                        kv_k_hbm.at[slot_first, 0].bitcast(jnp.uint32),
                         S["kv_k_v"].at[0],
                         S["kv_sems"].at[0],
                     )
                     c_kvv0 = pltpu.make_async_copy(
-                        kv_v_out.at[slot_first, 0].bitcast(jnp.uint32),
+                        kv_v_hbm.at[slot_first, 0].bitcast(jnp.uint32),
                         S["kv_v_v"].at[0],
                         S["kv_sems"].at[1],
                     )
@@ -2490,12 +2494,12 @@ def build_dflash2_kernel(
                     @pl.when(live_first)
                     def _():
                         pltpu.make_async_copy(
-                            kv_k_out.at[slot_first, 0].bitcast(jnp.uint32),
+                            kv_k_hbm.at[slot_first, 0].bitcast(jnp.uint32),
                             S["kv_k_v"].at[0],
                             S["kv_sems"].at[0],
                         ).start()
                         pltpu.make_async_copy(
-                            kv_v_out.at[slot_first, 0].bitcast(jnp.uint32),
+                            kv_v_hbm.at[slot_first, 0].bitcast(jnp.uint32),
                             S["kv_v_v"].at[0],
                             S["kv_sems"].at[1],
                         ).start()
@@ -2617,12 +2621,12 @@ def build_dflash2_kernel(
                 live_first = req_meta_s[req_start, 3] != 0
                 if BS == 1:
                     c_kvk0 = pltpu.make_async_copy(
-                        kv_k_out.at[slot_first, 0].bitcast(jnp.uint32),
+                        kv_k_hbm.at[slot_first, 0].bitcast(jnp.uint32),
                         S["kv_k_v"].at[0],
                         S["kv_sems"].at[0],
                     )
                     c_kvv0 = pltpu.make_async_copy(
-                        kv_v_out.at[slot_first, 0].bitcast(jnp.uint32),
+                        kv_v_hbm.at[slot_first, 0].bitcast(jnp.uint32),
                         S["kv_v_v"].at[0],
                         S["kv_sems"].at[1],
                     )
@@ -2634,12 +2638,12 @@ def build_dflash2_kernel(
                     @pl.when(live_first)
                     def _():
                         pltpu.make_async_copy(
-                            kv_k_out.at[slot_first, 0].bitcast(jnp.uint32),
+                            kv_k_hbm.at[slot_first, 0].bitcast(jnp.uint32),
                             S["kv_k_v"].at[0],
                             S["kv_sems"].at[0],
                         ).start()
                         pltpu.make_async_copy(
-                            kv_v_out.at[slot_first, 0].bitcast(jnp.uint32),
+                            kv_v_hbm.at[slot_first, 0].bitcast(jnp.uint32),
                             S["kv_v_v"].at[0],
                             S["kv_sems"].at[1],
                         ).start()
@@ -2742,7 +2746,7 @@ def build_dflash2_kernel(
 
             kv_cps = [(c_kvk0, c_kvv0), (None, None)]
             kv_wcps = [(None, None), (None, None)]
-            wb_init = (jnp.int32(0),) * 8
+            wb_init = (jnp.int32(0),) * 4
             prev_wb_state = wb_init
             hid_slot = 0
             d0_slot = 0
@@ -2843,12 +2847,12 @@ def build_dflash2_kernel(
                                 kv_wcps[nkv_s][1].wait()
 
                         c_nk = pltpu.make_async_copy(
-                            kv_k_out.at[slot_first, l_i + 1].bitcast(jnp.uint32),
+                            kv_k_hbm.at[slot_first, l_i + 1].bitcast(jnp.uint32),
                             S["kv_k_v"].at[nkv_s],
                             S["kv_sems"].at[nkv_s * 2],
                         )
                         c_nv = pltpu.make_async_copy(
-                            kv_v_out.at[slot_first, l_i + 1].bitcast(jnp.uint32),
+                            kv_v_hbm.at[slot_first, l_i + 1].bitcast(jnp.uint32),
                             S["kv_v_v"].at[nkv_s],
                             S["kv_sems"].at[nkv_s * 2 + 1],
                         )
@@ -2889,7 +2893,7 @@ def build_dflash2_kernel(
                         @pl.when(live_0)
                         def _():
                             _kv_writeback(
-                                slot_first,
+                                jnp.int32(0),
                                 l_i,
                                 kv_s,
                                 kn_l,
@@ -2906,16 +2910,12 @@ def build_dflash2_kernel(
                         kv_wcps[kv_s] = (
                             pltpu.make_async_copy(
                                 S["kv_k_v"].at[kv_s, :, pl.ds(k_b0_0, 128)],
-                                kv_k_out.at[slot_first, l_i]
-                                .bitcast(jnp.uint32)
-                                .at[:, pl.ds(k_b0_0, 128)],
+                                new_kv_k_out.at[0, l_i, 0].bitcast(jnp.uint32),
                                 S["kv_wsems"].at[kv_s * 2],
                             ),
                             pltpu.make_async_copy(
                                 S["kv_v_v"].at[kv_s, pl.ds(u0_0, 8), :],
-                                kv_v_out.at[slot_first, l_i]
-                                .bitcast(jnp.uint32)
-                                .at[pl.ds(u0_0, 8), :],
+                                new_kv_v_out.at[0, l_i, 0].bitcast(jnp.uint32),
                                 S["kv_wsems"].at[kv_s * 2 + 1],
                             ),
                         )
@@ -2982,12 +2982,12 @@ def build_dflash2_kernel(
                         @pl.when(live_0)
                         def _():
                             pltpu.make_async_copy(
-                                kv_k_out.at[slot_first, l_i].bitcast(jnp.uint32),
+                                kv_k_hbm.at[slot_first, l_i].bitcast(jnp.uint32),
                                 S["kv_k_v"].at[0],
                                 S["kv_sems"].at[0],
                             ).start()
                             pltpu.make_async_copy(
-                                kv_v_out.at[slot_first, l_i].bitcast(jnp.uint32),
+                                kv_v_hbm.at[slot_first, l_i].bitcast(jnp.uint32),
                                 S["kv_v_v"].at[0],
                                 S["kv_sems"].at[1],
                             ).start()
@@ -3007,12 +3007,12 @@ def build_dflash2_kernel(
                         @pl.when(live_b)
                         def _():
                             pltpu.make_async_copy(
-                                kv_k_out.at[slot_b, l_i].bitcast(jnp.uint32),
+                                kv_k_hbm.at[slot_b, l_i].bitcast(jnp.uint32),
                                 S["kv_k_v"].at[kv_s],
                                 S["kv_sems"].at[kv_s * 2],
                             ).wait()
                             pltpu.make_async_copy(
-                                kv_v_out.at[slot_b, l_i].bitcast(jnp.uint32),
+                                kv_v_hbm.at[slot_b, l_i].bitcast(jnp.uint32),
                                 S["kv_v_v"].at[kv_s],
                                 S["kv_sems"].at[kv_s * 2 + 1],
                             ).wait()
@@ -3026,12 +3026,12 @@ def build_dflash2_kernel(
                             def _():
                                 nslot = req_meta_s[gb + 1, 0]
                                 pltpu.make_async_copy(
-                                    kv_k_out.at[nslot, l_i].bitcast(jnp.uint32),
+                                    kv_k_hbm.at[nslot, l_i].bitcast(jnp.uint32),
                                     S["kv_k_v"].at[nkv_s],
                                     S["kv_sems"].at[nkv_s * 2],
                                 ).start()
                                 pltpu.make_async_copy(
-                                    kv_v_out.at[nslot, l_i].bitcast(jnp.uint32),
+                                    kv_v_hbm.at[nslot, l_i].bitcast(jnp.uint32),
                                     S["kv_v_v"].at[nkv_s],
                                     S["kv_sems"].at[nkv_s * 2 + 1],
                                 ).start()
@@ -3085,27 +3085,25 @@ def build_dflash2_kernel(
                             S["ao_v"][pl.ds(base, ao_win), :] = cur_ao
 
                             if not seed_only:
-                                p0, s0, kb0, u0, p1, s1, kb1, u1 = wb_state
+                                p0, gb0, p1, gb1 = wb_state
                                 is_s0 = kv_s == jnp.int32(0)
                                 p_cur = jnp.where(is_s0, p0, p1)
-                                s_cur = jnp.where(is_s0, s0, s1)
-                                kb_cur = pl.multiple_of(jnp.where(is_s0, kb0, kb1), 128)
-                                u_cur = pl.multiple_of(jnp.where(is_s0, u0, u1), 8)
+                                gb_cur = jnp.where(is_s0, gb0, gb1)
 
                                 @pl.when(p_cur != 0)
                                 def _():
                                     pltpu.make_async_copy(
                                         S["kv_wk_v"].at[kv_s],
-                                        kv_k_out.at[s_cur, l_i]
-                                        .bitcast(jnp.uint32)
-                                        .at[:, pl.ds(kb_cur, 128)],
+                                        new_kv_k_out.at[gb_cur, l_i, 0].bitcast(
+                                            jnp.uint32
+                                        ),
                                         S["kv_wsems"].at[kv_s * 2],
                                     ).wait()
                                     pltpu.make_async_copy(
                                         S["kv_wv_v"].at[kv_s],
-                                        kv_v_out.at[s_cur, l_i]
-                                        .bitcast(jnp.uint32)
-                                        .at[pl.ds(u_cur, 8), :],
+                                        new_kv_v_out.at[gb_cur, l_i, 0].bitcast(
+                                            jnp.uint32
+                                        ),
                                         S["kv_wsems"].at[kv_s * 2 + 1],
                                     ).wait()
 
@@ -3113,7 +3111,7 @@ def build_dflash2_kernel(
                                     WINDOW - 1
                                 )
                                 _kv_writeback(
-                                    slot_b,
+                                    gb,
                                     l_i,
                                     kv_s,
                                     kn_8,
@@ -3126,23 +3124,14 @@ def build_dflash2_kernel(
 
                         if seed_only:
                             return None
-                        p0, s0, kb0, u0, p1, s1, kb1, u1 = wb_state
-                        t0_rb = jnp.maximum(pos_b - floor_b, jnp.int32(0)) & (
-                            WINDOW - 1
-                        )
-                        k_b0_new = (t0_rb // 128) * 128
-                        u0_new = ((t0_rb // 32) * 32) // 4
+                        p0, gb0, p1, gb1 = wb_state
                         upd0 = live_b & (kv_s == jnp.int32(0))
                         upd1 = live_b & (kv_s != jnp.int32(0))
                         return (
                             jnp.where(upd0, jnp.int32(1), p0),
-                            jnp.where(upd0, slot_b, s0),
-                            jnp.where(upd0, k_b0_new, kb0),
-                            jnp.where(upd0, u0_new, u0),
+                            jnp.where(upd0, gb, gb0),
                             jnp.where(upd1, jnp.int32(1), p1),
-                            jnp.where(upd1, slot_b, s1),
-                            jnp.where(upd1, k_b0_new, kb1),
-                            jnp.where(upd1, u0_new, u1),
+                            jnp.where(upd1, gb, gb1),
                         )
 
                     if seed_only:
@@ -3723,10 +3712,10 @@ def build_dflash2_kernel(
                         S["prev_ids_v"][...] = pref_ids_b
                         S["prev_ql_v"][...] = q_logits_out
                         cp_wi = pltpu.make_async_copy(
-                            S["prev_ids_v"], pref_ids_out.at[slot_b], msems.at[14]
+                            S["prev_ids_v"], new_pref_ids_out.at[gb], msems.at[14]
                         )
                         cp_wq = pltpu.make_async_copy(
-                            S["prev_ql_v"], pref_ql_out.at[slot_b], msems.at[15]
+                            S["prev_ql_v"], new_pref_ql_out.at[gb], msems.at[15]
                         )
                         cp_wi.start()
                         cp_wq.start()
@@ -3762,15 +3751,17 @@ def build_dflash2_kernel(
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
 
-    # Inputs:
+    # Collective kernel inputs:
     #   0: rank_meta (SMEM), 1: req_meta (SMEM),
     #   2: target_hid (HBM), 3: aux (HBM),
-    #   4: kv_k (HBM), 5: kv_v (HBM), 6: pref_ids (HBM), 7: pref_ql (HBM),
+    #   4: kv_k (HBM, read-only), 5: kv_v (HBM, read-only),
+    #   6: pref_ids (HBM, read-only), 7: pref_ql (HBM, read-only),
     #   8..: weights (HBM).
-    # Outputs:
-    #   0: out_step (SMEM),
-    #   1: kv_k_out (alias 4), 2: kv_v_out (alias 5),
-    #   3: pref_ids_out (alias 6), 4: pref_ql_out (alias 7).
+    # Collective kernel outputs (compact per-step updates; no input_output_aliases
+    # so XLA never copies the full-capacity HBM state pools for collective memory):
+    #   0: out_step (SMEM), 1: new_pref_ids (HBM), 2: new_pref_ql (HBM),
+    #   [if not seed_only] 3: new_kv_k (HBM), 4: new_kv_v (HBM).
+    step_out_specs = [smem] + [hbm] * (len(step_out_shapes) - 1)
     tag = (
         f"dflash2_{'seed' if seed_only else 'step'}"
         f"_{cfg.weight_dtype}_{cfg.target_lm_dtype}"
@@ -3778,6 +3769,217 @@ def build_dflash2_kernel(
         f"{'_ev' if external_verify else ''}"
         f"_b{BS}_q{Q}"
     )
+
+    def _build_state_write_call():
+        """Scatter per-step KV ring and prefetch updates in place without collective_id."""
+        chunk_bs = min(BS, 16)
+        n_prim_per_req = 2 if seed_only else (2 + N_LAYERS * 2)
+        n_wrap_sems = 0 if seed_only else (N_LAYERS * 2)
+        n_sems = chunk_bs * n_prim_per_req + n_wrap_sems
+
+        if seed_only:
+
+            def _sw_kernel(
+                req_meta_s,
+                new_pi_hbm,
+                new_pq_hbm,
+                pi_in,
+                pq_in,
+                pi_out,
+                pq_out,
+                sems,
+            ):
+                del pi_in, pq_in
+                for g0 in range(0, BS, chunk_bs):
+                    g_end = min(g0 + chunk_bs, BS)
+                    cps = []
+                    for local_i, gb in enumerate(range(g0, g_end)):
+                        live = req_meta_s[gb, 3] != 0
+                        slot = jnp.where(live, req_meta_s[gb, 0], jnp.int32(0))
+                        s0 = local_i * 2
+                        cp_i = pltpu.make_async_copy(
+                            new_pi_hbm.at[gb], pi_out.at[slot], sems.at[s0]
+                        )
+                        cp_q = pltpu.make_async_copy(
+                            new_pq_hbm.at[gb], pq_out.at[slot], sems.at[s0 + 1]
+                        )
+
+                        @pl.when(live)
+                        def _(ci=cp_i, cq=cp_q):
+                            ci.start()
+                            cq.start()
+
+                        cps.append((live, cp_i, cp_q))
+                    for live, cp_i, cp_q in cps:
+
+                        @pl.when(live)
+                        def _(ci=cp_i, cq=cp_q):
+                            ci.wait()
+                            cq.wait()
+
+            def _sw_call(req_meta, new_pi, new_pq, pref_ids, pref_ql):
+                return pl.pallas_call(
+                    _sw_kernel,
+                    out_shape=[
+                        jax.ShapeDtypeStruct(pref_ids.shape, pref_ids.dtype),
+                        jax.ShapeDtypeStruct(pref_ql.shape, pref_ql.dtype),
+                    ],
+                    in_specs=[smem, hbm, hbm, hbm, hbm],
+                    out_specs=[hbm, hbm],
+                    scratch_shapes=[pltpu.SemaphoreType.DMA((n_sems,))],
+                    input_output_aliases={3: 0, 4: 1},
+                    compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
+                    name=f"{tag}_state_write",
+                )(req_meta, new_pi, new_pq, pref_ids, pref_ql)
+
+            return _sw_call
+
+        def _sw_kernel(
+            req_meta_s,
+            new_pi_hbm,
+            new_pq_hbm,
+            new_kk_hbm,
+            new_kv_hbm,
+            kk_in,
+            kv_in,
+            pi_in,
+            pq_in,
+            kk_out,
+            kv_out,
+            pi_out,
+            pq_out,
+            sems,
+        ):
+            del kk_in, kv_in, pi_in, pq_in
+            wrap_k_base = chunk_bs * n_prim_per_req
+            wrap_v_base = wrap_k_base + N_LAYERS
+            for g0 in range(0, BS, chunk_bs):
+                g_end = min(g0 + chunk_bs, BS)
+                prim_cps = []
+                wrap_info = []
+                for local_i, gb in enumerate(range(g0, g_end)):
+                    live = req_meta_s[gb, 3] != 0
+                    slot = jnp.where(live, req_meta_s[gb, 0], jnp.int32(0))
+                    pos = req_meta_s[gb, 1]
+                    floor = req_meta_s[gb, 2]
+                    t0 = jnp.maximum(pos - floor, jnp.int32(0)) & (WINDOW - 1)
+                    k_b0 = pl.multiple_of((t0 // 128) * 128, 128)
+                    k_b1 = pl.multiple_of((k_b0 + 128) & (WINDOW - 1), 128)
+                    v_b0 = (t0 // 32) * 32
+                    v_b1 = (v_b0 + 32) & (WINDOW - 1)
+                    u0 = pl.multiple_of(v_b0 // 4, 8)
+                    u1 = pl.multiple_of(v_b1 // 4, 8)
+
+                    s_base = local_i * n_prim_per_req
+                    req_cps = [
+                        pltpu.make_async_copy(
+                            new_pi_hbm.at[gb], pi_out.at[slot], sems.at[s_base]
+                        ),
+                        pltpu.make_async_copy(
+                            new_pq_hbm.at[gb], pq_out.at[slot], sems.at[s_base + 1]
+                        ),
+                    ]
+                    for l_i in range(N_LAYERS):
+                        req_cps.append(
+                            pltpu.make_async_copy(
+                                new_kk_hbm.at[gb, l_i, 0].bitcast(jnp.uint32),
+                                kk_out.at[slot, l_i]
+                                .bitcast(jnp.uint32)
+                                .at[:, pl.ds(k_b0, 128)],
+                                sems.at[s_base + 2 + l_i * 2],
+                            )
+                        )
+                        req_cps.append(
+                            pltpu.make_async_copy(
+                                new_kv_hbm.at[gb, l_i, 0].bitcast(jnp.uint32),
+                                kv_out.at[slot, l_i]
+                                .bitcast(jnp.uint32)
+                                .at[pl.ds(u0, 8), :],
+                                sems.at[s_base + 2 + l_i * 2 + 1],
+                            )
+                        )
+
+                    @pl.when(live)
+                    def _(cps=req_cps):
+                        for cp in cps:
+                            cp.start()
+
+                    prim_cps.append((live, req_cps))
+                    wrap_info.append((gb, slot, live, t0, k_b1, u1))
+
+                for gb, slot, live, t0, k_b1, u1 in wrap_info:
+
+                    @pl.when(live & ((t0 & 127) + Q > 128))
+                    def _(gb=gb, slot=slot, k_b1=k_b1):
+                        wk = [
+                            pltpu.make_async_copy(
+                                new_kk_hbm.at[gb, l_i, 1].bitcast(jnp.uint32),
+                                kk_out.at[slot, l_i]
+                                .bitcast(jnp.uint32)
+                                .at[:, pl.ds(k_b1, 128)],
+                                sems.at[wrap_k_base + l_i],
+                            )
+                            for l_i in range(N_LAYERS)
+                        ]
+                        for cp in wk:
+                            cp.start()
+                        for cp in wk:
+                            cp.wait()
+
+                    @pl.when(live & ((t0 & 31) + Q > 32))
+                    def _(gb=gb, slot=slot, u1=u1):
+                        wv = [
+                            pltpu.make_async_copy(
+                                new_kv_hbm.at[gb, l_i, 1].bitcast(jnp.uint32),
+                                kv_out.at[slot, l_i]
+                                .bitcast(jnp.uint32)
+                                .at[pl.ds(u1, 8), :],
+                                sems.at[wrap_v_base + l_i],
+                            )
+                            for l_i in range(N_LAYERS)
+                        ]
+                        for cp in wv:
+                            cp.start()
+                        for cp in wv:
+                            cp.wait()
+
+                for live, req_cps in prim_cps:
+
+                    @pl.when(live)
+                    def _(cps=req_cps):
+                        for cp in cps:
+                            cp.wait()
+
+        def _sw_call(
+            req_meta,
+            new_pi,
+            new_pq,
+            new_kk,
+            new_kv,
+            kv_k,
+            kv_v,
+            pref_ids,
+            pref_ql,
+        ):
+            return pl.pallas_call(
+                _sw_kernel,
+                out_shape=[
+                    jax.ShapeDtypeStruct(kv_k.shape, kv_k.dtype),
+                    jax.ShapeDtypeStruct(kv_v.shape, kv_v.dtype),
+                    jax.ShapeDtypeStruct(pref_ids.shape, pref_ids.dtype),
+                    jax.ShapeDtypeStruct(pref_ql.shape, pref_ql.dtype),
+                ],
+                in_specs=[smem] + [hbm] * 8,
+                out_specs=[hbm] * 4,
+                scratch_shapes=[pltpu.SemaphoreType.DMA((n_sems,))],
+                input_output_aliases={5: 0, 6: 1, 7: 2, 8: 3},
+                compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
+                name=f"{tag}_state_write",
+            )(req_meta, new_pi, new_pq, new_kk, new_kv, kv_k, kv_v, pref_ids, pref_ql)
+
+        return _sw_call
+
+    state_write_call = _build_state_write_call()
 
     def call(
         rank_meta,
@@ -3790,13 +3992,12 @@ def build_dflash2_kernel(
         pref_ql,
         *w_args,
     ):
-        return pl.pallas_call(
+        step_outs = pl.pallas_call(
             kernel,
-            out_shape=out_shapes,
+            out_shape=step_out_shapes,
             in_specs=[smem, smem, hbm, hbm, hbm, hbm, hbm, hbm] + [hbm] * n_w,
-            out_specs=[smem, hbm, hbm, hbm, hbm],
+            out_specs=step_out_specs,
             scratch_shapes=s_specs,
-            input_output_aliases={4: 1, 5: 2, 6: 3, 7: 4},
             compiler_params=pltpu.CompilerParams(
                 vmem_limit_bytes=KERNEL_VMEM_LIMIT_BYTES,
                 collective_id=0,
@@ -3814,6 +4015,25 @@ def build_dflash2_kernel(
             pref_ql,
             *w_args,
         )
+        if seed_only:
+            out_step, new_pref_ids, new_pref_ql = step_outs
+            pref_ids_out, pref_ql_out = state_write_call(
+                req_meta, new_pref_ids, new_pref_ql, pref_ids, pref_ql
+            )
+            return (out_step, kv_k, kv_v, pref_ids_out, pref_ql_out)
+        out_step, new_pref_ids, new_pref_ql, new_kv_k, new_kv_v = step_outs
+        kv_k_out, kv_v_out, pref_ids_out, pref_ql_out = state_write_call(
+            req_meta,
+            new_pref_ids,
+            new_pref_ql,
+            new_kv_k,
+            new_kv_v,
+            kv_k,
+            kv_v,
+            pref_ids,
+            pref_ql,
+        )
+        return (out_step, kv_k_out, kv_v_out, pref_ids_out, pref_ql_out)
 
     return call
 
