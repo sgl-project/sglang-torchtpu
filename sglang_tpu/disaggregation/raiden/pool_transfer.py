@@ -63,6 +63,12 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     stage_req_id,
     stage_uuid,
 )
+from sglang_tpu.disaggregation.raiden.pull_scheduler import (
+    VALID_PULL_SCHEDULES,
+    PullCandidate,
+    PullTelemetry,
+    select_next_wspt_candidate,
+)
 from sglang_tpu.disaggregation.raiden.serde import (
     MessageTag,
     read_aux_blob,
@@ -537,6 +543,14 @@ class Receive(msgspec.Struct):
     twins: dict[tuple, dict] = {}
     # Ring halves (pool_ring_engine) of the same transfers, likewise.
     rings: dict[tuple, dict] = {}
+    # Total full-attention pages held on the prefill worker for this room
+    # (decode prefix pages + pages transferred), used by WSPT pull scheduling.
+    p0_held_pages: int = 0
+    # Per-room monotonic timestamps (seconds) for Decode rank-0 pull telemetry.
+    first_ready_at: float = 0.0
+    first_dispatch_at: float = 0.0
+    last_landed_at: float = 0.0
+    telemetry_recorded: bool = False
 
 
 class StagingPlan(msgspec.Struct, frozen=True):
@@ -626,6 +640,9 @@ class RaidenPoolTransfer:
         self.replies = {}
         self.release_requests = {}
         self.receives: dict[int, Receive] = {}
+        # Per-room [full_pages, side_pages] actually registered for native
+        # transfer on this producer (post decode-prefix skip and striping).
+        self._transferred_page_counts: dict[int, list[int]] = {}
         self.cleared = set()
         self.done_send = set()
         self.done_recv = set()
@@ -673,9 +690,22 @@ class RaidenPoolTransfer:
             # layers cover dense transfer_rank 0..full_workers-1 instead.
             staging = StagingPlan(slots=max(1, side_slots), mode="none")
         # A twin's blocks are admitted with its full-attention transfer.
+        # Only rank 0 coordinates pulls across all attention-TP ranks, so cap
+        # concurrent in-flight pulls on rank 0 while non-zero ranks keep full
+        # staging capacity and immediately register twin expectations.
+        rank0_pull_cap = (
+            self.max_inflight_pulls
+            if (
+                self.max_inflight_pulls > 0
+                and not self.producer
+                and manager.attn_tp_rank == 0
+            )
+            else None
+        )
         self.admission = StagingAdmission(
             staging.slots * self.max_blocks,
             side_slots * side_blocks if family is not None else None,
+            max_in_flight=rank0_pull_cap,
         )
         if self.pools:
             self.engine = self._start_engine(
@@ -728,7 +758,30 @@ class RaidenPoolTransfer:
         """Early-part and stage-group configuration and state, both off by default."""
         self.early_parts = envs.SGLANG_RAIDEN_PIPELINE_EARLY_PARTS.get()
         self.part_min_pages = max(1, envs.SGLANG_RAIDEN_PIPELINE_PART_PAGES.get())
-        self.max_transfer_pages = 0
+        self.max_transfer_pages = max(
+            0, envs.SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES.get()
+        )
+        self.max_inflight_pulls = max(
+            0, envs.SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS.get()
+        )
+        self.pull_schedule = (
+            envs.SGLANG_RAIDEN_PIPELINE_PULL_SCHEDULE.get().strip().lower()
+        )
+        if self.pull_schedule not in VALID_PULL_SCHEDULES:
+            raise ValueError(
+                "SGLANG_RAIDEN_PIPELINE_PULL_SCHEDULE must be one of "
+                f"{VALID_PULL_SCHEDULES}, got {self.pull_schedule!r}"
+            )
+        self.pull_rpc_equiv_pages = max(
+            1, int(envs.SGLANG_RAIDEN_PIPELINE_PULL_RPC_EQUIV_PAGES.get())
+        )
+        self.pull_aging_factor = max(
+            0.0, float(envs.SGLANG_RAIDEN_PIPELINE_PULL_AGING_FACTOR.get())
+        )
+        self.pull_min_aging_wait_s = max(
+            0.0, float(envs.SGLANG_RAIDEN_PIPELINE_PULL_MIN_AGING_WAIT_S.get())
+        )
+        self._pull_telemetry = PullTelemetry()
         self.stage_parts = (
             envs.SGLANG_RAIDEN_PIPELINE_STAGE_PARTS.get() and self.producer
         )
@@ -1191,6 +1244,8 @@ class RaidenPoolTransfer:
         logger.info(
             "Raiden pipeline ready: mode=%s pp=%d/%d tp=%d/%d local_rank=%d "
             "page_tokens=%d staging=%s slots=%d native_slot_bytes=%d mirror_peak_bytes=%d "
+            "max_transfer_pages=%d max_inflight_pulls=%d pull_schedule=%s "
+            "pull_aging_factor=%.2f pull_min_aging_wait_s=%.2f "
             "layout_fingerprint=%s pools=%s",
             "prefill" if self.producer else "decode",
             manager.pp_rank,
@@ -1203,6 +1258,11 @@ class RaidenPoolTransfer:
             staging.slots,
             staging.native_slot_bytes,
             staging.mirror_peak,
+            self.max_transfer_pages,
+            self.max_inflight_pulls,
+            self.pull_schedule,
+            self.pull_aging_factor,
+            self.pull_min_aging_wait_s,
             fingerprint,
             json.dumps(self.pools, sort_keys=True),
         )
@@ -1338,17 +1398,12 @@ class RaidenPoolTransfer:
                 f"Raiden pipeline room {room}: the decode's prefix of {prefix_len} "
                 f"tokens does not end on a page of {align_tokens}"
             )
-        if (
-            self.early_parts
-            or self.stage_parts
-            or self.early_close
-            or self.stripe is not None
-        ):
+        if self.early_parts or self.stage_parts or self.stripe is not None:
             raise ValueError(
                 "A decode prefix (decode radix cache) moves in a pipeline-parallel "
                 "prefill's closing transfer only; unset "
-                "SGLANG_RAIDEN_PIPELINE_EARLY_PARTS, SGLANG_RAIDEN_PIPELINE_STAGE_PARTS "
-                "and SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE"
+                "SGLANG_RAIDEN_PIPELINE_EARLY_PARTS and "
+                "SGLANG_RAIDEN_PIPELINE_STAGE_PARTS"
             )
         return prefix_len // page_tokens
 
@@ -1356,15 +1411,18 @@ class RaidenPoolTransfer:
         """Make the room's closing transfer, and the parts a long one is cut
         into, from the pages after the decode's prefix. Hold the manager's
         state lock."""
+        all_full = [int(b) for b in full]
         skip = self._prefix_pages(room)
-        if skip > len(full) or (skip == len(full) > 0 and self.moves_state):
+        if skip > len(all_full) or (skip == len(all_full) > 0 and self.moves_state):
             raise ValueError(
                 f"Raiden pipeline room {room}: the decode's prefix of {skip} pages "
-                f"covers the request's {len(full)}"
+                f"covers the request's {len(all_full)}"
             )
-        full = full[skip:]
-        self._cap_closing(room, full)
-        self.sent[room] = self._closing_entry(room, full, side, aux)
+        remaining = all_full[skip:]
+        self._cap_closing(room, remaining)
+        self.sent[room] = self._closing_entry(
+            room, remaining, [int(b) for b in side], aux, skip=skip, all_full=all_full
+        )
 
     def _close_again(self, room) -> None:
         """Close the room again once its first consumer names a prefix: a
@@ -1375,12 +1433,13 @@ class RaidenPoolTransfer:
         if item is None:
             return
         self.early.pop(room, None)
-        self._close(
-            room,
-            list(self.manager._prefill.send_blocks.get(room, [])),
-            item["side"],
-            item["aux"],
-        )
+        # Prefer the full un-skipped page list captured by _close() (which is
+        # populated even when close_early() ran before send_blocks was filled
+        # at finalize), falling back to send_blocks otherwise.
+        full = item.get("all_full")
+        if full is None:
+            full = list(self.manager._prefill.send_blocks.get(room, []))
+        self._close(room, full, item["side"], item["aux"])
 
     def _dst_attn_tp(self, room) -> int:
         widths = {int(meta["attn_tp_size"]) for meta in self.replies[room].values()}
@@ -1449,6 +1508,33 @@ class RaidenPoolTransfer:
             )
         return json.loads(stripes.pop())
 
+    @staticmethod
+    def _owned_page_count(pages: list[int], stripe: tuple[int, int] | None) -> int:
+        """Number of pages in ``pages`` owned by this worker under ``stripe``."""
+        if not pages:
+            return 0
+        if stripe is None:
+            return len(pages)
+        rank, workers = stripe
+        return len(range(rank, len(pages), workers))
+
+    def take_transferred_page_counts(self, room: int) -> tuple[int, int]:
+        """Pop and return ``(full_pages, side_pages)`` actually registered for
+        native transfer of ``room`` on this producer.
+
+        Returns ``(0, 0)`` if the room closed or aborted without registering
+        any pages (for example before ``PIPELINE_REQ`` arrived or when the
+        decode prefix skipped every full page and no side pages moved).
+        """
+        with self.lock:
+            counts_map = self.__dict__.get("_transferred_page_counts")
+            if not counts_map:
+                return (0, 0)
+            counts = counts_map.pop(room, None)
+            if counts is None:
+                return (0, 0)
+            return (int(counts[0]), int(counts[1]))
+
     def _register_blocks(
         self,
         room,
@@ -1469,6 +1555,9 @@ class RaidenPoolTransfer:
             has_pages = bool(full)
             ring = []
             to_ring = with_side and self._dst_ring(room)
+            registered_full = 0
+            registered_side = 0
+            owns_primary = False
             if self.engine is not None:
                 spans = part_spans(
                     self.pools,
@@ -1486,7 +1575,8 @@ class RaidenPoolTransfer:
                     start=start,
                     src_shard=self.head_shard,
                 )
-                if not self._owns_pages(full, room):
+                owns_primary = self._owns_pages(full, room)
+                if not owns_primary:
                     # A share without a page registers nothing: the controller
                     # then plans no transfer from this worker.
                     full, spans = [], []
@@ -1512,10 +1602,20 @@ class RaidenPoolTransfer:
                         block_ids=full,
                         pool_spans=spans,
                     )
+                registered_full = self._owned_page_count(full, self.stripe)
             if with_side:
                 pool_side_engine.register_twin(
                     self, req_id=req_id, uuid=uuid, blocks=side, dst_attn_tp=dst_attn_tp
                 )
+                if side:
+                    if self.side is not None:
+                        registered_side = len(side)
+                    elif (
+                        owns_primary
+                        and self.engine is not None
+                        and any(is_swa_pool(pool["tag"]) for pool in self.pools)
+                    ):
+                        registered_side = self._owned_page_count(side, self.stripe)
             if self.engine is not None:
                 pool_ring_engine.register(
                     self,
@@ -1532,6 +1632,10 @@ class RaidenPoolTransfer:
                 room, f"Raiden pipeline registration of {req_id} failed: {error}"
             )
             return False
+        counts_map = self.__dict__.setdefault("_transferred_page_counts", {})
+        counts = counts_map.setdefault(room, [0, 0])
+        counts[0] += registered_full
+        counts[1] += registered_side
         return True
 
     @property
@@ -1829,7 +1933,16 @@ class RaidenPoolTransfer:
 
     # ----- producer: closing transfer --------------------------------------
 
-    def _closing_entry(self, room, full: list[int], side: list[int], aux: bytes):
+    def _closing_entry(
+        self,
+        room,
+        full: list[int],
+        side: list[int],
+        aux: bytes,
+        *,
+        skip: int = 0,
+        all_full: list[int] | None = None,
+    ):
         """The room's closing transfer: the pages its early parts left, the
         second engine's blocks (``side``) and the first-token metadata. Hold
         the manager's state lock."""
@@ -1844,6 +1957,8 @@ class RaidenPoolTransfer:
         return dict(
             full=full[start:],
             start=start,
+            skip=skip,
+            all_full=all_full,
             parts=len(state["parts"]) if state else 0,
             side=side,
             aux=aux,
@@ -1857,18 +1972,29 @@ class RaidenPoolTransfer:
     ) -> None:
         """SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE: register and announce this
         stage's share of the closing transfer before its result point. Its
-        pages may still be written: tpu-sync reads registered pages only when
-        the decode coordinates the transfer (request_block_registry.cc), which
-        it does once every stage has announced."""
+        pages may still be written: the transfer runtime reads registered pages
+        only when the decode coordinates the transfer, which it does once every
+        stage has announced."""
         self._validate_room(room)
         mgr = self.manager
+        mismatch = None
         with self.lock:
             with mgr._state_lock:
                 if room in mgr._aborted or room in self.sent or room in self.failed:
                     return
-                self.sent[room] = self._closing_entry(
-                    room, [int(b) for b in full], [int(b) for b in side], aux
-                )
+                try:
+                    self._close(room, full, side, aux)
+                except ValueError as error:
+                    mismatch = str(error)
+                    self._abort_room(room, mismatch)
+            if mismatch is not None:
+                for endpoint in self.replies.get(room, {}):
+                    mgr._reply_room_failed(
+                        room=room, endpoint=endpoint, reason=mismatch
+                    )
+                return
+            for part in self.early.get(room, {}).get("parts", []):
+                self._reply_part(room, part)
             self._reply(room)
 
     def finalize_send(self, room: int, aux_index: int | None) -> bool:
@@ -1899,15 +2025,30 @@ class RaidenPoolTransfer:
                     entry["fence"] = None
                     entry["aux"] = aux
                 elif room in self.sent:
-                    # Closed early: check its pages, and give a last-stage share
-                    # sent without first-token metadata the result point's.
+                    # Closed early: check its pages (after any decode radix
+                    # prefix ``skip`` and early/capped parts ``start``), and
+                    # give a last-stage share sent without first-token metadata
+                    # the result point's.
                     item = self.sent[room]
-                    if item["full"] != full[item["start"] :] or item["side"] != side:
+                    skip = item.get("skip", 0)
+                    expected_tail = full[skip + item["start"] :]
+                    all_full = item.get("all_full")
+                    part_mismatch = (
+                        all_full is not None
+                        and item["start"] > 0
+                        and all_full[skip : skip + item["start"]]
+                        != full[skip : skip + item["start"]]
+                    )
+                    if (
+                        item["full"] != expected_tail
+                        or part_mismatch
+                        or item["side"] != side
+                    ):
                         mismatch = (
                             f"the pages registered before the result point "
                             f"({len(item['full'])} full, {len(item['side'])} window) "
                             f"differ from the result point's "
-                            f"({len(full) - item['start']}, {len(side)})"
+                            f"({len(expected_tail)}, {len(side)})"
                         )
                         self._abort_room(room, mismatch)
                     elif not item["aux"] and aux and mgr.pp_rank == mgr.pp_size - 1:
@@ -2041,6 +2182,10 @@ class RaidenPoolTransfer:
             ranks = set(range(len(infos)))
         if len(ranks) != len(infos) or len(set(endpoints)) != len(infos):
             raise ValueError("Raiden pipeline sources must be distinct workers")
+        page_tokens = max(
+            1, int(getattr(getattr(mgr, "kv_args", None), "page_size", 1) or 1)
+        )
+        p0_held_pages = max(1, (int(prefix_len) // page_tokens) + len(full))
         with self.lock:
             self.receives[room] = Receive(
                 full=list(full),
@@ -2051,6 +2196,7 @@ class RaidenPoolTransfer:
                 deadline=time.monotonic() + mgr._timeout_s,
                 endpoints=endpoints,
                 ring_page=ring_page,
+                p0_held_pages=p0_held_pages,
             )
         if prefix_len and mgr.attn_tp_rank == 0:
             logger.info(
@@ -2085,7 +2231,14 @@ class RaidenPoolTransfer:
                 ],
             )
 
-    def on_message(self, msg):
+    def on_message(self, msg) -> bool:
+        """Process one pipeline control frame.
+
+        Returns True on Decode when a ``PIPELINE_READY`` frame completes the
+        required source set for a closing transfer, early part, or stage group
+        so the listener thread can trigger ``maybe_start_pull(room)``
+        immediately without waiting for the next scheduler poll tick.
+        """
         mgr = self.manager
         room = int(msg[1])
         if msg[0] in (MessageTag.PIPELINE_RELEASE, MessageTag.PIPELINE_REQ):
@@ -2113,14 +2266,14 @@ class RaidenPoolTransfer:
                 mgr._reply_room_failed(
                     room=room, endpoint=msg[2].decode(), reason=failed_reason
                 )
-            return
+            return False
         with self.lock, mgr._state_lock:
             if room in mgr._aborted:
-                return
+                return False
             mgr._require_frames(msg, MessageTag.PIPELINE_READY, 4)
             request = self.receives.get(room)
             if request is None:
-                return
+                return False
             meta = json.loads(msg[2])
             rank = int(meta["rank"])
             if rank not in request.ranks:
@@ -2136,7 +2289,7 @@ class RaidenPoolTransfer:
                 # A stage-groups room's first-token metadata, from the last stage.
                 self._write_aux(request, msg[3])
                 request.aux_ranks.add(rank)
-                return
+                return False
             if mgr.pp_size > 1 and set(meta["pool_tags"]) != set(self._pool_tags()):
                 raise ValueError(
                     "Matching pipelines must own the same layers per stage, "
@@ -2146,17 +2299,27 @@ class RaidenPoolTransfer:
                 pool_side_engine.check_agreement(self, meta)
             if meta.get("stage"):
                 request.stage[rank] = meta
+                group_ranks_list = meta.get("group_ranks")
+                ready = bool(
+                    group_ranks_list
+                    and all(int(r) in request.stage for r in group_ranks_list)
+                )
             elif meta.get("part") is not None:
                 part = request.parts.setdefault(
                     int(meta["part"]), _new_transfer_state()
                 )
                 part["sources"][rank] = meta
+                ready = set(part["sources"]) == request.ranks
             else:
                 request.sources[rank] = meta
                 # A DP/TP decode hears every worker; of a pipeline's, only the
                 # last one holds the sampled token and the draft hidden states.
                 if mgr.pp_size > 1 or rank == workers - 1:
                     self._write_aux(request, msg[3])
+                ready = set(request.sources) == request.ranks
+            if ready and request.first_ready_at == 0.0:
+                request.first_ready_at = time.monotonic()
+            return ready
 
     def _write_aux(self, request, blob: bytes) -> None:
         mgr = self.manager
@@ -2202,33 +2365,456 @@ class RaidenPoolTransfer:
             self._reply_stage(room)
         self._reply(room)
 
-    def maybe_start_pull(self, room):
+    def _room_already_failed_locked(self, room: int) -> bool:
+        """Whether ``room`` is aborted, natively failed, or already marked
+        ``KVPoll.Failed`` (for example by peer heartbeat before
+        ``receiver.poll()`` ran ``_conclude_failed()``).
+
+        Hold ``self.lock`` and ``self.manager._state_lock`` (strict lock order:
+        ``pipeline.lock -> _state_lock -> _status_lock``).
+        """
         mgr = self.manager
-        with self.lock, mgr._state_lock:
-            if room in mgr._aborted:
+        if room in mgr._aborted or room in self.failed:
+            return True
+        is_failed_locked = getattr(mgr, "_is_failed_locked", None)
+        if callable(is_failed_locked):
+            if is_failed_locked(room):
+                return True
+        elif str(room) in getattr(mgr, "_failed", ()):
+            return True
+        check_status = getattr(mgr, "check_status", None)
+        if callable(check_status) and check_status(room) == KVPoll.Failed:
+            return True
+        return False
+
+    def _room_started_locked(self, room: int) -> bool:
+        """Whether ``room`` has admitted its closing transfer (or all stage
+        groups), matching ``_maybe_start_pull_room_locked``'s return contract.
+        Hold ``self.lock`` and ``self.manager._state_lock``."""
+        if room in self.done_recv:
+            return True
+        request = self.receives.get(room)
+        if request is None:
+            return False
+        if request.stage:
+            if set(request.stage) != request.ranks:
                 return False
-            request = self.receives.get(room)
-            if request is None:
-                return False
-            if not self._start_parts(room, request):
-                return False
-            if request.stage:
-                return self._start_stages(room, request)
-            if set(request.sources) != request.ranks:
-                return False
+            groups = {int(meta["group"]) for meta in request.stage.values()}
+            return bool(groups) and all(
+                (state := request.groups.get(group)) is not None
+                and (state["accepted"] or state["future"] is not None or state["done"])
+                for group in groups
+            )
+        return bool(request.accepted or request.future is not None)
+
+    def _submit_part_locked(
+        self,
+        room: int,
+        request: Receive,
+        index: int,
+        *,
+        start: int,
+        count: int,
+        sources: list[dict],
+        aged: bool = False,
+        concurrent_multipart: int = 0,
+    ) -> bool:
+        mgr = self.manager
+        part = request.parts[index]
+        if not self._admit(room, request, ("p", index)):
+            return False
+        if mgr.attn_tp_rank != 0:
+            part["accepted"] = True
+            return True
+        if request.first_dispatch_at == 0.0:
+            request.first_dispatch_at = time.monotonic()
+        self._pull_telemetry.record_dispatch(
+            room,
+            is_nonfinal_part=True,
+            aged=aged,
+            concurrent_multipart=concurrent_multipart,
+        )
+        part["future"] = self._submit_pull(
+            sources,
+            range(self._source_workers(sources[0])),
+            req_id=part_req_id(room, index),
+            uuid=part_uuid(room, index),
+            args=part_destination_blocks(
+                self.pools,
+                request.full,
+                request.side,
+                start=start,
+                count=count,
+                source_swa_count=None,
+            ),
+        )
+        return True
+
+    def _submit_closing_locked(
+        self,
+        room: int,
+        request: Receive,
+        *,
+        sources: list[dict],
+        args: dict,
+        twin: dict | None,
+        ring: dict | None,
+        aged: bool = False,
+        concurrent_multipart: int = 0,
+    ) -> bool:
+        mgr = self.manager
+        paired = twin is not None or ring is not None
+        if not self._admit(room, request, twin=paired):
+            return False
+        mgr.update_status(room, KVPoll.Transferring)
+        ranks = list(range(self._source_workers(sources[0])))
+        pool_side_engine.start_twin(
+            self,
+            room,
+            request,
+            key=(),
+            twin=twin,
+            metas=sources,
+            ranks=ranks,
+            ring=ring is not None,
+        )
+        pool_ring_engine.start(self, room, request, key=(), ring=ring, metas=sources)
+        if mgr.attn_tp_rank != 0:
+            # Rank 0 plans one transfer into every attention-TP rank's
+            # engine; this rank's engine reports its own landing.
+            request.accepted = True
+            return True
+        if request.first_dispatch_at == 0.0:
+            request.first_dispatch_at = time.monotonic()
+        self._pull_telemetry.record_dispatch(
+            room,
+            is_nonfinal_part=False,
+            aged=aged,
+            concurrent_multipart=concurrent_multipart,
+        )
+        request.future = self._submit_pull(
+            sources, ranks, req_id=str(room), uuid=room, args=args
+        )
+        return True
+
+    def _submit_stage_group_locked(
+        self,
+        room: int,
+        request: Receive,
+        group: int,
+        *,
+        metas: list[dict],
+        ranks: list[int],
+        args: dict,
+        twin: dict | None,
+        ring: dict | None,
+        is_nonfinal: bool,
+        aged: bool = False,
+        concurrent_multipart: int = 0,
+    ) -> bool:
+        mgr = self.manager
+        state = request.groups.setdefault(group, _new_transfer_state())
+        paired = twin is not None or ring is not None
+        if not self._admit(room, request, ("g", group), twin=paired):
+            return False
+        metas = sorted(metas, key=lambda m: int(m["rank"]))
+        pool_side_engine.start_twin(
+            self,
+            room,
+            request,
+            key=("g", group),
+            twin=twin,
+            metas=metas,
+            ranks=ranks,
+            ring=ring is not None,
+        )
+        pool_ring_engine.start(
+            self, room, request, key=("g", group), ring=ring, metas=metas
+        )
+        full_metas = [meta for meta in metas if meta.get("full_engine", True)]
+        if not full_metas or not args["transfer_pool_tags"]:
+            state["accepted"] = True
+            if twin is not None and self.side is not None:
+                self.side.book.feed(stage_req_id(room, group), "fa", "received")
+            else:
+                state["done"] = True
+            return True
+        if mgr.attn_tp_rank != 0:
+            state["accepted"] = True
+            return True
+        if request.first_dispatch_at == 0.0:
+            request.first_dispatch_at = time.monotonic()
+        self._pull_telemetry.record_dispatch(
+            room,
+            is_nonfinal_part=is_nonfinal,
+            aged=aged,
+            concurrent_multipart=concurrent_multipart,
+        )
+        state["future"] = self._submit_pull(
+            full_metas,
+            ranks,
+            req_id=stage_req_id(room, group),
+            uuid=stage_uuid(room, group),
+            args=args,
+        )
+        if set(request.stage) == request.ranks:
+            mgr.update_status(room, KVPoll.Transferring)
+        return True
+
+    def _build_wspt_candidate_locked(
+        self, room: int, request: Receive, *, now: float
+    ) -> tuple[PullCandidate, tuple] | None:
+        """Build the next runnable WSPT transfer candidate for ``room``, or None."""
+        p0_held_pages = max(1, request.p0_held_pages or len(request.full))
+        total_transfer_pages = len(request.full)
+        closing_ready = set(request.sources) == request.ranks
+        closing_pages = 0
+        if closing_ready:
+            first_src = next(iter(request.sources.values()))
+            closing_pages = int(first_src.get("full", 0))
+
+        # 1. Next runnable early part (ascending index order within the room).
+        undone_parts = 0
+        undone_part_pages = 0
+        next_part: tuple[int, int, int, list[dict]] | None = None
+        for index in sorted(request.parts):
+            part = request.parts[index]
+            if part["done"]:
+                continue
+            undone_parts += 1
+            if part["sources"]:
+                undone_part_pages += int(
+                    next(iter(part["sources"].values())).get("full", 0)
+                )
+            if (
+                next_part is None
+                and not (part["accepted"] or part["future"] is not None)
+                and set(part["sources"]) == request.ranks
+                and now >= part["next_attempt"]
+            ):
+                sources = [part["sources"][r] for r in sorted(request.ranks)]
+                addresses = {s["controller"] for s in sources}
+                geometries = {(s["start"], s["full"]) for s in sources}
+                if len(addresses) != 1 or len(geometries) != 1:
+                    raise ValueError(
+                        "Raiden pipeline sources disagree on an early part's pages"
+                    )
+                start, count = geometries.pop()
+                next_part = (index, start, count, sources)
+
+        if next_part is not None:
+            index, start, count, sources = next_part
+            if not self.admission.has_capacity(self.max_blocks):
+                return None
+            total_parts = (
+                request.expected_parts
+                if request.expected_parts is not None
+                else len(request.parts)
+            )
+            rem_transfers = undone_parts + (0 if room in self.done_recv else 1)
+            rem_pages = undone_part_pages + (
+                0 if room in self.done_recv else closing_pages
+            )
+            return (
+                PullCandidate(
+                    room=room,
+                    kind="part",
+                    index=index,
+                    p0_held_pages=p0_held_pages,
+                    remaining_transfers=max(1, rem_transfers),
+                    remaining_pages=rem_pages,
+                    total_transfers=max(1, total_parts + 1),
+                    total_transfer_pages=total_transfer_pages,
+                    closing_ready=closing_ready,
+                    first_ready_at=request.first_ready_at,
+                    deadline=request.deadline,
+                    twin=False,
+                ),
+                (index, start, count, sources),
+            )
+
+        # 2. Stage-group transfers (when stage_parts is active on producer).
+        if request.stage:
+            parts_set = {int(meta["parts"]) for meta in request.stage.values()}
+            if len(parts_set) != 1:
+                raise ValueError("Raiden pipeline stages disagree on early part count")
+            request.expected_parts = parts_set.pop()
+            by_group: dict[int, list[dict]] = {}
+            for meta in request.stage.values():
+                by_group.setdefault(int(meta["group"]), []).append(meta)
+            undone_groups = 0
+            chosen_group = None
+            for group, metas in sorted(by_group.items()):
+                state = request.groups.setdefault(group, _new_transfer_state())
+                if state["done"]:
+                    state["accepted"] = True
+                    continue
+                undone_groups += 1
+                if (
+                    chosen_group is not None
+                    or state["accepted"]
+                    or state["future"] is not None
+                    or now < state["next_attempt"]
+                ):
+                    continue
+                ranks = sorted(int(m["rank"]) for m in metas)
+                if ranks != sorted(int(r) for r in metas[0]["group_ranks"]):
+                    continue
+                side_key = pool_side_engine.count_key(self)
+                geometries = {
+                    (int(m["start"]), int(m["full"]), int(m[side_key])) for m in metas
+                }
+                if len(geometries) != 1:
+                    raise ValueError(
+                        "Raiden pipeline stages of a group disagree on pages"
+                    )
+                start, count, side_count = geometries.pop()
+                group_tags = set().union(*(set(m["pool_tags"]) for m in metas))
+                args = part_destination_blocks(
+                    self.pools,
+                    request.full,
+                    request.side,
+                    start=start,
+                    count=count,
+                    source_swa_count=side_count,
+                    only_tags=group_tags,
+                    last_page=True,
+                )
+                twin = pool_side_engine.twin_destination(
+                    self, request, count=side_count, only_tags=group_tags
+                )
+                ring = pool_ring_engine.destination(
+                    self, request, start=start, count=count, only_tags=group_tags
+                )
+                reason = pool_side_engine.unplaceable(self, args, twin)
+                if reason is not None:
+                    self._fail_room_held(room, f"group {group}: {reason}")
+                    return None
+                paired = twin is not None or ring is not None
+                twin_blocks = self.side.max_blocks if paired else 0
+                if not self.admission.has_capacity(self.max_blocks, twin_blocks):
+                    continue
+                chosen_group = (group, metas, ranks, args, twin, ring, count, paired)
+            if chosen_group is None:
+                return None
+            group, metas, ranks, args, twin, ring, count, paired = chosen_group
+            rem_transfers = max(1, undone_parts + undone_groups)
+            return (
+                PullCandidate(
+                    room=room,
+                    kind="stage",
+                    index=group,
+                    p0_held_pages=p0_held_pages,
+                    remaining_transfers=rem_transfers,
+                    remaining_pages=undone_part_pages + count * max(1, undone_groups),
+                    total_transfers=max(1, len(by_group) + len(request.parts)),
+                    total_transfer_pages=total_transfer_pages,
+                    closing_ready=(set(request.stage) == request.ranks),
+                    first_ready_at=request.first_ready_at,
+                    deadline=request.deadline,
+                    twin=paired,
+                ),
+                (group, metas, ranks, args, twin, ring, undone_groups > 1),
+            )
+
+        # 3. Closing transfer (once all ready early parts are started/done).
+        if (
+            not closing_ready
+            or request.accepted
+            or request.future is not None
+            or now < request.next_attempt
+        ):
+            return None
+        sources, args, twin, ring = self._plan_closing(room, request)
+        reason = pool_side_engine.unplaceable(self, args, twin)
+        if reason is not None:
+            self._fail_room_held(room, reason)
+            return None
+        if not args["transfer_pool_tags"]:
+            # Zero-page closing transfer: release prefill immediately without
+            # consuming a staging slot.
+            for endpoint in request.endpoints:
+                self._send(
+                    endpoint,
+                    [
+                        MessageTag.PIPELINE_RELEASE,
+                        str(room).encode(),
+                        str(self.manager.pp_size).encode(),
+                    ],
+                )
+            self.done_recv.add(room)
+            return None
+        paired = twin is not None or ring is not None
+        twin_blocks = self.side.max_blocks if paired else 0
+        if not self.admission.has_capacity(self.max_blocks, twin_blocks):
+            return None
+        total_parts = (
+            request.expected_parts
+            if request.expected_parts is not None
+            else len(request.parts)
+        )
+        return (
+            PullCandidate(
+                room=room,
+                kind="closing",
+                index=None,
+                p0_held_pages=p0_held_pages,
+                remaining_transfers=max(1, undone_parts + 1),
+                remaining_pages=undone_part_pages + closing_pages,
+                total_transfers=max(1, total_parts + 1),
+                total_transfer_pages=total_transfer_pages,
+                closing_ready=True,
+                first_ready_at=request.first_ready_at,
+                deadline=request.deadline,
+                twin=paired,
+            ),
+            (sources, args, twin, ring),
+        )
+
+    def _dispatch_wspt_locked(self, *, catch_value_errors: bool = False) -> None:
+        """Dispatch ready pulls in Smith's-rule (WSPT) + aging order on Decode
+        rank 0 without latching FIFO head-of-line reservations. Hold
+        ``self.lock`` and ``self.manager._state_lock``."""
+        mgr = self.manager
+        now = time.monotonic()
+
+        # Pass 1: resume any pending twin/ring retries on already-accepted rooms
+        # and retire zero-page closing transfers that need no staging slot.
+        for room, request in list(self.receives.items()):
+            if room in self.done_recv or room in self.cleared:
+                continue
+            if self._room_already_failed_locked(room):
+                continue
             if request.accepted or request.future is not None:
                 pool_side_engine.resume_twin(self, request, key=())
                 pool_ring_engine.resume(self, request, key=())
-                return True
-            if time.monotonic() < request.next_attempt:
-                return False
-            sources, args, twin, ring = self._plan_closing(room, request)
-            reason = pool_side_engine.unplaceable(self, args, twin)
-            if reason is not None:
-                self._fail_room_held(room, reason)
-                return False
-            if not args["transfer_pool_tags"]:
-                if mgr.attn_tp_rank == 0:
+            for group, state in request.groups.items():
+                if state["accepted"] or state["future"] is not None:
+                    pool_side_engine.resume_twin(self, request, key=("g", group))
+                    pool_ring_engine.resume(self, request, key=("g", group))
+            if (
+                not request.stage
+                and not request.accepted
+                and request.future is None
+                and set(request.sources) == request.ranks
+                and now >= request.next_attempt
+                and all(
+                    p["accepted"] or p["future"] is not None or p["done"]
+                    for p in request.parts.values()
+                )
+            ):
+                try:
+                    _sources, args, twin, _ring = self._plan_closing(room, request)
+                except ValueError as exc:
+                    if not catch_value_errors:
+                        raise
+                    self._fail_room_held(room, str(exc))
+                    continue
+                reason = pool_side_engine.unplaceable(self, args, twin)
+                if reason is not None:
+                    self._fail_room_held(room, reason)
+                    continue
+                if not args["transfer_pool_tags"]:
                     for endpoint in request.endpoints:
                         self._send(
                             endpoint,
@@ -2238,35 +2824,149 @@ class RaidenPoolTransfer:
                                 str(mgr.pp_size).encode(),
                             ],
                         )
-                self.done_recv.add(room)
-                return True
-            paired = twin is not None or ring is not None
-            if not self._admit(room, request, twin=paired):
-                return False
-            mgr.update_status(room, KVPoll.Transferring)
-            ranks = list(range(self._source_workers(sources[0])))
-            pool_side_engine.start_twin(
-                self,
-                room,
-                request,
-                key=(),
-                twin=twin,
-                metas=sources,
-                ranks=ranks,
-                ring=ring is not None,
+                    self.done_recv.add(room)
+
+        # Pass 2: select and admit the highest-WSPT runnable transfer while
+        # staging capacity remains.
+        while self.admission.has_capacity(self.max_blocks):
+            now = time.monotonic()
+            candidates: list[PullCandidate] = []
+            payloads: dict[int, tuple] = {}
+            for room, request in list(self.receives.items()):
+                if room in self.done_recv or room in self.cleared:
+                    continue
+                if self._room_already_failed_locked(room):
+                    continue
+                try:
+                    built = self._build_wspt_candidate_locked(room, request, now=now)
+                except ValueError as exc:
+                    if not catch_value_errors:
+                        raise
+                    self._fail_room_held(room, str(exc))
+                    continue
+                if built is not None:
+                    cand, payload = built
+                    candidates.append(cand)
+                    payloads[room] = payload
+            chosen, was_aged = select_next_wspt_candidate(
+                candidates,
+                now=now,
+                rpc_equiv_pages=self.pull_rpc_equiv_pages,
+                aging_factor=self.pull_aging_factor,
+                timeout_s=mgr._timeout_s,
+                min_aging_wait_s=self.pull_min_aging_wait_s,
             )
-            pool_ring_engine.start(
-                self, room, request, key=(), ring=ring, metas=sources
-            )
-            if mgr.attn_tp_rank != 0:
-                # Rank 0 plans one transfer into every attention-TP rank's
-                # engine; this rank's engine reports its own landing.
-                request.accepted = True
-                return True
-            request.future = self._submit_pull(
-                sources, ranks, req_id=str(room), uuid=room, args=args
-            )
+            if chosen is None:
+                break
+            concurrent_multipart = sum(1 for c in candidates if c.total_transfers > 1)
+            request = self.receives[chosen.room]
+            payload = payloads[chosen.room]
+            if chosen.kind == "part":
+                index, start, count, sources = payload
+                ok = self._submit_part_locked(
+                    chosen.room,
+                    request,
+                    index,
+                    start=start,
+                    count=count,
+                    sources=sources,
+                    aged=was_aged,
+                    concurrent_multipart=concurrent_multipart,
+                )
+            elif chosen.kind == "stage":
+                group, metas, ranks, args, twin, ring, is_nonfinal = payload
+                ok = self._submit_stage_group_locked(
+                    chosen.room,
+                    request,
+                    group,
+                    metas=metas,
+                    ranks=ranks,
+                    args=args,
+                    twin=twin,
+                    ring=ring,
+                    is_nonfinal=is_nonfinal,
+                    aged=was_aged,
+                    concurrent_multipart=concurrent_multipart,
+                )
+            else:
+                sources, args, twin, ring = payload
+                ok = self._submit_closing_locked(
+                    chosen.room,
+                    request,
+                    sources=sources,
+                    args=args,
+                    twin=twin,
+                    ring=ring,
+                    aged=was_aged,
+                    concurrent_multipart=concurrent_multipart,
+                )
+            if not ok:
+                break
+
+    def maybe_start_pull(self, room):
+        mgr = self.manager
+        with self.lock, mgr._state_lock:
+            if (
+                self.pull_schedule == "wspt"
+                and not self.producer
+                and mgr.attn_tp_rank == 0
+            ):
+                if self._room_already_failed_locked(room):
+                    return False
+                if room not in self.receives:
+                    return False
+                # Isolate malformed candidate geometry to the failing room so a
+                # bad peer room cannot abort an innocent caller's poll pass.
+                self._dispatch_wspt_locked(catch_value_errors=True)
+                if self._room_already_failed_locked(room):
+                    return False
+                return self._room_started_locked(room)
+            return self._maybe_start_pull_room_locked(room)
+
+    def _maybe_start_pull_room_locked(self, room) -> bool:
+        mgr = self.manager
+        # Guard against the listener thread starting a pull (and resetting
+        # status back to KVPoll.Transferring) after heartbeat or native
+        # failure marked the room Failed before receiver.poll() ran
+        # _conclude_failed() to insert ``room`` into ``mgr._aborted``.
+        if self._room_already_failed_locked(room):
+            return False
+        request = self.receives.get(room)
+        if request is None:
+            return False
+        if not self._start_parts(room, request):
+            return False
+        if request.stage:
+            return self._start_stages(room, request)
+        if set(request.sources) != request.ranks:
+            return False
+        if request.accepted or request.future is not None:
+            pool_side_engine.resume_twin(self, request, key=())
+            pool_ring_engine.resume(self, request, key=())
             return True
+        if time.monotonic() < request.next_attempt:
+            return False
+        sources, args, twin, ring = self._plan_closing(room, request)
+        reason = pool_side_engine.unplaceable(self, args, twin)
+        if reason is not None:
+            self._fail_room_held(room, reason)
+            return False
+        if not args["transfer_pool_tags"]:
+            if mgr.attn_tp_rank == 0:
+                for endpoint in request.endpoints:
+                    self._send(
+                        endpoint,
+                        [
+                            MessageTag.PIPELINE_RELEASE,
+                            str(room).encode(),
+                            str(mgr.pp_size).encode(),
+                        ],
+                    )
+            self.done_recv.add(room)
+            return True
+        return self._submit_closing_locked(
+            room, request, sources=sources, args=args, twin=twin, ring=ring
+        )
 
     def _plan_closing(
         self, room, request
@@ -2354,6 +3054,20 @@ class RaidenPoolTransfer:
         if key in request.admitted_keys:
             return True
         twin_blocks = self.side.max_blocks if twin else 0
+        if (
+            self.pull_schedule == "wspt"
+            and not self.producer
+            and self.manager.attn_tp_rank != 0
+        ):
+            # Under WSPT interleaving, rank 0 may dispatch rooms out of FIFO
+            # arrival order while bounding global concurrent in-flight transfers
+            # across every attention-TP rank via its own StagingAdmission.
+            # Charging announced-but-unscheduled early parts on non-zero ranks
+            # would fill all local slots (e.g. 46 parts > 30 slots) and latch
+            # _waiting, blocking TwinBook.expect() for interleaved rooms. Still
+            # validate single-transfer pool bounds loudly.
+            self.admission.validate_transfer(key, self.max_blocks, twin_blocks)
+            return True
         if not self.admission.admit(key, self.max_blocks, twin_blocks):
             return False
         request.admitted_keys.add(key)
@@ -2378,7 +3092,6 @@ class RaidenPoolTransfer:
     def _start_parts(self, room, request) -> bool:
         """Start every early part all stages have announced. False only when
         staging admission has to be retried."""
-        mgr = self.manager
         for index in sorted(request.parts):
             part = request.parts[index]
             if part["accepted"] or part["future"] is not None:
@@ -2399,25 +3112,10 @@ class RaidenPoolTransfer:
                     "Raiden pipeline sources disagree on an early part's pages"
                 )
             start, count = geometries.pop()
-            if not self._admit(room, request, ("p", index)):
+            if not self._submit_part_locked(
+                room, request, index, start=start, count=count, sources=sources
+            ):
                 return False
-            if mgr.attn_tp_rank != 0:
-                part["accepted"] = True
-                continue
-            part["future"] = self._submit_pull(
-                sources,
-                range(self._source_workers(sources[0])),
-                req_id=part_req_id(room, index),
-                uuid=part_uuid(room, index),
-                args=part_destination_blocks(
-                    self.pools,
-                    request.full,
-                    request.side,
-                    start=start,
-                    count=count,
-                    source_swa_count=None,
-                ),
-            )
         return True
 
     def _coordinate(self, address: str, **kwargs):
@@ -2783,6 +3481,18 @@ class RaidenPoolTransfer:
                 for room in self.done_recv
                 if room in self.receives and self._receive_settled(self.receives[room])
             }
+            if not self.producer and mgr.attn_tp_rank == 0 and received_rooms:
+                now = time.monotonic()
+                for room_str in received_rooms:
+                    request = self.receives.get(int(room_str))
+                    if request is not None and not request.telemetry_recorded:
+                        request.telemetry_recorded = True
+                        self._pull_telemetry.record_room_settled(
+                            first_ready_at=request.first_ready_at,
+                            first_dispatch_at=request.first_dispatch_at,
+                            last_landed_at=request.last_landed_at or now,
+                            settled_at=now,
+                        )
             failed_rooms = {str(room) for room in self.failed}
             for room in list(self.cleared):
                 if not self.active(room):
@@ -2791,6 +3501,7 @@ class RaidenPoolTransfer:
 
     def _record_native_status(self, sent, received, failed) -> None:
         mgr = self.manager
+        now = time.monotonic()
         for transfers, done in ((sent, self.done_send), (received, self.done_recv)):
             for t in transfers:
                 room, key = parse_req_id(mgr._norm_req_id(t.req_id))
@@ -2798,10 +3509,15 @@ class RaidenPoolTransfer:
                     done.add(room)
                     if room in self.receives:
                         self.receives[room].armed_until = 0.0
+                        self.receives[room].last_landed_at = now
                 elif isinstance(key, tuple):
                     self._stage_landed(room, key[1])
+                    if room in self.receives:
+                        self.receives[room].last_landed_at = now
                 else:
                     self._part_landed(room, key)
+                    if room in self.receives:
+                        self.receives[room].last_landed_at = now
         for t in failed:
             room, key = parse_req_id(mgr._norm_req_id(t.req_id))
             self.failed.add(room)
@@ -2934,6 +3650,9 @@ class RaidenPoolTransfer:
         self.stage.pop(room, None)
         self.replies.pop(room, None)
         self.release_requests.pop(room, None)
+        counts_map = self.__dict__.get("_transferred_page_counts")
+        if counts_map is not None:
+            counts_map.pop(room, None)
         request = self.receives.pop(room, None)
         if request is not None:
             self._release_all_admission(room, request)

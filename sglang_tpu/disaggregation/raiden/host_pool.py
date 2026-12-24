@@ -38,6 +38,7 @@ class StagingAdmission:
         swa_capacity: Optional[int] = None,
         state_capacity: Optional[int] = None,
         draft_capacity: Optional[int] = None,
+        max_in_flight: Optional[int] = None,
     ):
         self.capacity = max(1, int(capacity))
         self.swa_capacity = None if swa_capacity is None else max(1, int(swa_capacity))
@@ -46,6 +47,9 @@ class StagingAdmission:
         )
         self.draft_capacity = (
             None if draft_capacity is None else max(1, int(draft_capacity))
+        )
+        self.max_in_flight = (
+            None if max_in_flight is None else max(1, int(max_in_flight))
         )
         self._in_flight: Dict[Any, Tuple[int, int, int, int]] = {}
         self._waiting: Optional[Any] = None
@@ -73,19 +77,18 @@ class StagingAdmission:
     def draft_pages(self) -> int:
         return sum(draft_pages for _, _, _, draft_pages in self._in_flight.values())
 
-    def admit(
+    def validate_transfer(
         self,
         key: Any,
         pages: int,
         swa_pages: int = 0,
         state_pages: int = 0,
         draft_pages: int = 0,
-    ) -> bool:
-        """Reserves ``pages`` of the pool (``swa_pages`` of the sliding-window
-        pool, ``state_pages`` of the GDN state pool, plus any draft pool) for
-        ``key``. False means try again later."""
-        if key in self._in_flight:
-            return True
+    ) -> Tuple[int, int, int, int]:
+        """Validate that a single read fits within each configured pool capacity.
+
+        Raises ``ValueError`` when any dimension exceeds its pool size.
+        """
         pages = int(pages)
         swa_pages = int(swa_pages)
         state_pages = int(state_pages)
@@ -102,20 +105,62 @@ class StagingAdmission:
                 f"more than the pool holds ({self.capacity}, {self.swa_capacity}, "
                 f"{self.state_capacity} and {self.draft_capacity})"
             )
-        if self._waiting is not None and self._waiting != key:
+        return pages, swa_pages, state_pages, draft_pages
+
+    def has_capacity(
+        self,
+        pages: int,
+        swa_pages: int = 0,
+        state_pages: int = 0,
+        draft_pages: int = 0,
+    ) -> bool:
+        """Whether a read of the given size can be admitted right now without
+        modifying ``_waiting`` or reserving pages."""
+        pages = int(pages)
+        swa_pages = int(swa_pages)
+        state_pages = int(state_pages)
+        draft_pages = int(draft_pages)
+        if (
+            pages > self.capacity
+            or _exceeds(swa_pages, self.swa_capacity)
+            or _exceeds(state_pages, self.state_capacity)
+            or _exceeds(draft_pages, self.draft_capacity)
+        ):
             return False
         if (
-            self.pages() + pages > self.capacity
-            or (swa_pages > 0 and self.swa_pages() + swa_pages > self.swa_capacity)
-            or (
-                state_pages > 0
-                and self.state_pages() + state_pages > self.state_capacity
-            )
-            or (
-                draft_pages > 0
-                and self.draft_pages() + draft_pages > self.draft_capacity
-            )
+            self.max_in_flight is not None
+            and len(self._in_flight) >= self.max_in_flight
         ):
+            return False
+        if self.pages() + pages > self.capacity:
+            return False
+        if swa_pages > 0 and self.swa_pages() + swa_pages > self.swa_capacity:
+            return False
+        if state_pages > 0 and self.state_pages() + state_pages > self.state_capacity:
+            return False
+        if draft_pages > 0 and self.draft_pages() + draft_pages > self.draft_capacity:
+            return False
+        return True
+
+    def admit(
+        self,
+        key: Any,
+        pages: int,
+        swa_pages: int = 0,
+        state_pages: int = 0,
+        draft_pages: int = 0,
+    ) -> bool:
+        """Reserves ``pages`` of the pool (``swa_pages`` of the sliding-window
+        pool, ``state_pages`` of the GDN state pool, plus any draft pool) for
+        ``key``. False means try again later."""
+        if key in self._in_flight:
+            return True
+        pages, swa_pages, state_pages, draft_pages = self.validate_transfer(
+            key, pages, swa_pages, state_pages, draft_pages
+        )
+        if self._waiting is not None and self._waiting != key:
+            return False
+        if not self.has_capacity(pages, swa_pages, state_pages, draft_pages):
             self._waiting = key
             return False
         self._waiting = None
