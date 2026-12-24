@@ -1083,6 +1083,22 @@ class TpuEnvs:
     # 0 (default) disables per-step prealloc pacing.
     SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP = EnvInt(0)
 
+    # Cap how many heavy Lane-C (Tier-1 DRAM-warm / Tier-2 true-cold / aged)
+    # requests DecodePreallocQueue.move_preallocated may preallocate in a single
+    # step while running_batch is active, preventing two large pre_alloc +
+    # radix_evict + offer_host_prefix calls from stacking into a single-step
+    # stall while keeping Tier-0 bypass, aged slot-1 sharing, and empty-batch
+    # startup drain uncapped. 0 (default) disables.
+    SGLANG_TPU_DECODE_MAX_HEAVY_PREALLOC_PER_STEP = EnvInt(0)
+
+    # Phase-stagger Decode's process_decode_queue so move_transferred always
+    # runs ahead of _preallocate_new_requests, and defer _preallocate_new_requests
+    # by one non-polling step when polling_interval > 1 and running_batch is
+    # active. Eliminates stacked move_transferred + move_preallocated + offload
+    # control-plane collisions without changing kv_free_fence or run_batch
+    # ordering. False (default) preserves upstream order.
+    SGLANG_TPU_DECODE_STAGGER_PREALLOC = EnvBool(False)
+
     # Cap private HBM KV tokens reserved by in-flight transfers on Decode as a
     # fraction of scheduler.max_total_num_tokens (e.g. 0.50 = 50% HBM) so cold
     # or evicted-session bursts cannot wipe out Decode's warm HBM radix cache.

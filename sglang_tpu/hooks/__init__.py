@@ -696,8 +696,11 @@ def _collect_runtime_hooks() -> list[tuple[str, object, HookType]]:
         or envs.SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC.get() > 0
         or envs.SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC.get() > 0
         or envs.SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP.get() > 0
+        or envs.SGLANG_TPU_DECODE_MAX_HEAVY_PREALLOC_PER_STEP.get() > 0
         or envs.SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO.get() > 0.0
         or envs.SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE.get() > 0.0
+        or envs.SGLANG_TPU_DECODE_PREALLOC_TIER0_BYPASS_SLOTS.get() > 0
+        or envs.SGLANG_TPU_DECODE_STAGGER_PREALLOC.get()
     ):
         from sglang_tpu.hooks.decode_admission_pacing import (
             hook_specs as decode_admission_pacing_hooks,

@@ -151,24 +151,51 @@ class DecodeDramVictimReceiver:
         self._manifests.clear()
         self._channel.clear_host_metadata()
 
+    @staticmethod
+    def _phase_offsets(cadence: int) -> Tuple[int, int, int]:
+        """Return ``(stage_cadence, admit_phase, finish_phase)`` for ``cadence``.
+
+        When ``cadence > 8`` (e.g. default 64 or 16), place ``victim_admit`` at
+        ``cadence - 6`` (mod 4 == 2, mod 8 == 2) and ``victim_finish`` at ``6``
+        (mod 4 == 2, mod 8 == 6). Both stay completely off Decode's 4-step
+        polling/prealloc/unpin slots (mod 4 == 0, 1, 3) and never collide with
+        each other while still cleaning up failed-to-start landings within one
+        cadence window.
+        """
+        stage_cadence = min(cadence, 8)
+        if cadence > 8:
+            return stage_cadence, cadence - 6, 6
+        return stage_cadence, 0, 0
+
+    def will_act_next_step(self) -> bool:
+        """Deterministic TP-lockstep prediction of whether the next ``advance``
+        call will run ``_admit_agreed_pushes`` or ``finish_agreed_landings``."""
+        next_iter = self._iterations + 1
+        cadence = _landing_cadence()
+        stage_cadence, admit_phase, finish_phase = self._phase_offsets(cadence)
+        if next_iter % cadence == admit_phase:
+            return True
+        return bool(self._landings) and (next_iter % stage_cadence == finish_phase)
+
     def advance(self) -> None:
         """Every decode iteration, every rank; acts once per landing cadence."""
         self._iterations += 1
         cadence = _landing_cadence()
-        stage_cadence = min(cadence, 8)
-        if self._iterations % cadence:
+        stage_cadence, admit_phase, finish_phase = self._phase_offsets(cadence)
+        if self._iterations % cadence != admit_phase:
             # While a staged landing is in flight (lockstep identical across all
             # ranks), advance Full -> SWA -> DRAFT_SWA on a shorter cadence so
             # sequential staging does not add multi-second idle waits.
-            if self._landings and self._iterations % stage_cadence == 0:
+            if self._landings and self._iterations % stage_cadence == finish_phase:
                 self.finish_agreed_landings(max_finish=1)
             return
         self._rounds += 1
         self._admit_agreed_pushes(max_admit=1)
-        # When cadence > stage_cadence (default 64 vs 8), staggered off-cadence
-        # ticks already advance and finish landings; avoid stacking admit +
-        # finish Gloo barriers and radix writes in the same decode step.
-        if cadence <= stage_cadence:
+        # When cadence <= stage_cadence and admit/finish share phase 0 (tiny
+        # cadences < 8), run finish on the admit step; otherwise staggered
+        # off-cadence ticks already advance and finish landings without stacking
+        # admit + finish Gloo barriers and radix writes in the same decode step.
+        if cadence <= stage_cadence and admit_phase == finish_phase:
             self.finish_agreed_landings(max_finish=1)
         log_offload_stats(self.stats, "landing", self._last_log)
 

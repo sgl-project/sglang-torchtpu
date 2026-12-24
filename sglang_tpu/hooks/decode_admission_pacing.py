@@ -661,6 +661,7 @@ def make_prealloc_inflight_cap(
     max_cold_inflight: int = 0,
     max_dram_warm_inflight: int = 0,
     max_prealloc_per_step: int = 0,
+    max_heavy_prealloc_per_step: int = 0,
     max_prealloc_hbm_ratio: float = 0.0,
     max_full_usage: float = 0.0,
     max_running_sigma_seq: int = 0,
@@ -721,6 +722,7 @@ def make_prealloc_inflight_cap(
     max_cold = int(max_cold_inflight)
     max_dram_warm = int(max_dram_warm_inflight)
     per_step_cap = max(0, int(max_prealloc_per_step))
+    heavy_per_step = max(0, int(max_heavy_prealloc_per_step))
     hbm_ratio_cap = max(0.0, float(max_prealloc_hbm_ratio))
     full_usage_cap = max(0.0, float(max_full_usage))
     sigma_budget = max(0, int(max_running_sigma_seq))
@@ -741,6 +743,7 @@ def make_prealloc_inflight_cap(
         if (
             max_inflight <= 0
             and per_step_cap <= 0
+            and heavy_per_step <= 0
             and hbm_ratio_cap <= 0.0
             and full_usage_cap <= 0.0
             and sigma_budget <= 0
@@ -1353,6 +1356,18 @@ def make_prealloc_inflight_cap(
                 starvation_unused = list(starvation_drs)
 
             step_limit: int | None = per_step_cap if per_step_cap > 0 else None
+            # Cap heavy Lane-C preallocations per step while Decode is actively
+            # generating tokens so two large pre_alloc + radix_evict +
+            # offer_host_prefix calls never stack into a single-step TPOT spike,
+            # while empty-batch cold startups drain at full per_step_cap.
+            running_b_heavy = getattr(self.scheduler, "running_batch", None)
+            decode_active = (
+                running_b_heavy is not None
+                and not getattr(running_b_heavy, "is_empty", lambda: True)()
+            )
+            heavy_step_cap: int | None = (
+                heavy_per_step if (heavy_per_step > 0 and decode_active) else None
+            )
 
             if use_two_lane:
                 # Two-lane isolation: Tier 0 always precedes Lane C (keeps slot
@@ -1378,6 +1393,11 @@ def make_prealloc_inflight_cap(
                     return False
 
                 def _lane_c_limit_reached() -> bool:
+                    if (
+                        heavy_step_cap is not None
+                        and len(lane_c_admit) >= heavy_step_cap
+                    ):
+                        return True
                     borrowed = max(0, len(tier0_admit) - tier0_bypass_rem)
                     if lane_c_budget is not None and len(lane_c_admit) >= max(
                         0, lane_c_budget - borrowed
@@ -1491,15 +1511,22 @@ def make_prealloc_inflight_cap(
                 eligible: list[Any] = []
                 hbm_deferred: list[Any] = []
                 starvation_used = False
+                heavy_admitted = 0
                 single_limit = total_budget
 
                 def _single_limit_reached() -> bool:
                     return single_limit is not None and len(eligible) >= single_limit
 
+                def _heavy_limit_reached() -> bool:
+                    return (
+                        heavy_step_cap is not None and heavy_admitted >= heavy_step_cap
+                    )
+
                 for dr in aged_lane_c_queue:
                     is_starv = dr.req.rid in starvation_rid_set
                     if (
                         _single_limit_reached()
+                        or _heavy_limit_reached()
                         or (is_starv and starvation_used)
                         or not _try_accept(
                             dr,
@@ -1514,6 +1541,7 @@ def make_prealloc_inflight_cap(
                         hbm_deferred.append(dr)
                     else:
                         eligible.append(dr)
+                        heavy_admitted += 1
                         if is_starv:
                             starvation_used = True
 
@@ -1528,12 +1556,17 @@ def make_prealloc_inflight_cap(
                         hbm_deferred.append(dr)
 
                 for dr in tier1_admit + tier2_admit:
-                    if not _single_limit_reached() and _try_accept(
-                        dr,
-                        is_tier0=False,
-                        prealloc_ceiling=lane_c_hard_tokens,
+                    if (
+                        not _single_limit_reached()
+                        and not _heavy_limit_reached()
+                        and _try_accept(
+                            dr,
+                            is_tier0=False,
+                            prealloc_ceiling=lane_c_hard_tokens,
+                        )
                     ):
                         eligible.append(dr)
+                        heavy_admitted += 1
                     else:
                         hbm_deferred.append(dr)
 
@@ -1643,6 +1676,73 @@ def make_prealloc_inflight_cap(
     return _cap_prealloc_inflight
 
 
+def make_stagger_decode_prealloc_hook() -> Callable[..., Any]:
+    """Build an AROUND hook for ``SchedulerDisaggregationDecodeMixin.process_decode_queue``.
+
+    Keeps the ``move_transferred`` fast-path ahead of
+    ``_preallocate_new_requests`` (``move_preallocated``) so ready KV transfers
+    enter ``waiting_queue`` and free transfer slots first. When
+    ``polling_interval > 1`` and ``running_batch`` is active, defers
+    ``_preallocate_new_requests`` by one non-polling step (step ``4k + 1``) so
+    ``move_transferred`` (``4k + 0``), ``move_preallocated`` (``4k + 1``),
+    ``victim_admit``/``victim_finish`` (``4k + 2``), and ``settle_offers``
+    (``4k + 3``) never stack in the same decode iteration. Always returns
+    ``False`` to ``event_loop_overlap_disagg_decode`` so ``kv_free_fence`` and
+    ``run_batch`` launch ordering stay unchanged.
+    """
+
+    def _stagger_decode_prealloc(
+        original_fn: Callable[..., Any],
+        self: Any,
+        defer_prealloc: bool = False,
+        *args: Any,
+        **kwargs: Any,
+    ) -> bool:
+        from sglang.srt.runtime_context import get_disagg
+
+        if (
+            defer_prealloc
+            or getattr(self, "enable_hisparse", False)
+            or get_disagg().disaggregation_decode_host_receive_threshold != 1
+        ):
+            return original_fn(self, defer_prealloc=defer_prealloc, *args, **kwargs)
+
+        pending_prealloc = bool(getattr(self, "_tpu_pending_prealloc", False))
+        # Pass defer_prealloc=True so core runs move_transferred first and
+        # returns True iff preallocation was due on this polling step. While
+        # pending_prealloc is True, _tpu_pending_prealloc remains set during
+        # original_fn so resolve_deferred_releases defers settle_offers off
+        # this step.
+        try:
+            prealloc_due = bool(original_fn(self, defer_prealloc=True, *args, **kwargs))
+        finally:
+            if pending_prealloc:
+                self._tpu_pending_prealloc = False
+
+        if pending_prealloc:
+            prealloc_q = getattr(self, "disagg_decode_prealloc_queue", None)
+            retracted = getattr(prealloc_q, "retracted_queue", ())
+            if len(retracted) == 0:
+                self._preallocate_new_requests()
+            return False
+
+        if prealloc_due:
+            polling_interval = int(getattr(self, "polling_interval", 1) or 1)
+            running_b = getattr(self, "running_batch", None)
+            decode_active = (
+                running_b is not None
+                and not getattr(running_b, "is_empty", lambda: True)()
+            )
+            if polling_interval > 1 and decode_active:
+                self._tpu_pending_prealloc = True
+            else:
+                self._preallocate_new_requests()
+        return False
+
+    _stagger_decode_prealloc.__name__ = "stagger_decode_prealloc"
+    return _stagger_decode_prealloc
+
+
 def hook_specs(
     *,
     max_admit_per_step: int | None = None,
@@ -1653,9 +1753,11 @@ def hook_specs(
     max_cold_inflight_prealloc: int | None = None,
     max_dram_warm_inflight_prealloc: int | None = None,
     max_prealloc_per_step: int | None = None,
+    max_heavy_prealloc_per_step: int | None = None,
     max_prealloc_hbm_ratio: float | None = None,
     prealloc_max_full_usage: float | None = None,
     prealloc_tier0_bypass_slots: int | None = None,
+    stagger_decode_prealloc: bool | None = None,
 ) -> list[tuple[str, Any, HookType]]:
     """Return enabled AROUND pacing hook specs."""
     admit_limit = (
@@ -1698,6 +1800,11 @@ def hook_specs(
         if max_prealloc_per_step is None
         else int(max_prealloc_per_step)
     )
+    heavy_per_step_prealloc = (
+        envs.SGLANG_TPU_DECODE_MAX_HEAVY_PREALLOC_PER_STEP.get()
+        if max_heavy_prealloc_per_step is None
+        else int(max_heavy_prealloc_per_step)
+    )
     hbm_ratio = (
         envs.SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO.get()
         if max_prealloc_hbm_ratio is None
@@ -1713,7 +1820,20 @@ def hook_specs(
         if prealloc_tier0_bypass_slots is None
         else int(prealloc_tier0_bypass_slots)
     )
+    stagger_prealloc = (
+        envs.SGLANG_TPU_DECODE_STAGGER_PREALLOC.get()
+        if stagger_decode_prealloc is None
+        else bool(stagger_decode_prealloc)
+    )
     specs: list[tuple[str, Any, HookType]] = []
+    if stagger_prealloc:
+        specs.append(
+            (
+                "sglang.srt.disaggregation.decode.SchedulerDisaggregationDecodeMixin.process_decode_queue",
+                make_stagger_decode_prealloc_hook(),
+                HookType.AROUND,
+            )
+        )
     if admit_limit > 0 or sigma_seq_limit > 0:
         specs.append(
             (
@@ -1732,6 +1852,7 @@ def hook_specs(
         or max_cold > 0
         or max_dram_warm > 0
         or per_step_prealloc > 0
+        or heavy_per_step_prealloc > 0
         or hbm_ratio > 0.0
         or full_usage_limit > 0.0
         or sigma_seq_limit > 0
@@ -1746,6 +1867,7 @@ def hook_specs(
                     max_cold_inflight=max_cold,
                     max_dram_warm_inflight=max_dram_warm,
                     max_prealloc_per_step=per_step_prealloc,
+                    max_heavy_prealloc_per_step=heavy_per_step_prealloc,
                     max_prealloc_hbm_ratio=hbm_ratio,
                     max_full_usage=full_usage_limit,
                     max_running_sigma_seq=sigma_seq_limit,

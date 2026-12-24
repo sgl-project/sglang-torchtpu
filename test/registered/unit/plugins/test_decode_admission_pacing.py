@@ -1935,3 +1935,331 @@ def test_physical_kv_fit_guard_prevents_hol_blocking_and_prunes_aborted(monkeypa
     assert "aborted-req" not in state.first_seen_dispatch
     assert "aborted-req" not in state.probe_cache
     assert [dr.req.rid for dr in q.queue.items()] == ["c-600k-aged"]
+
+
+@pytest.mark.parametrize(
+    "decode_active, max_heavy, tier0_bypass, queue_spec, expected_rids",
+    [
+        # Active decode + heavy_cap=1 (two-lane): only 1 heavy Tier-1 preallocates
+        # per step so two 350k pre_alloc+radix_evict+offer_host_prefix never stack.
+        (
+            True,
+            1,
+            4,
+            [("t1-a", 350_000, "dram"), ("t1-b", 350_000, "dram")],
+            ["t1-a"],
+        ),
+        # Active decode + heavy_cap=1 (two-lane): Tier-0 still fills both slots.
+        (
+            True,
+            1,
+            4,
+            [("t0-a", 6_000, "short"), ("t0-b", 6_000, "short")],
+            ["t0-a", "t0-b"],
+        ),
+        # Active decode + heavy_cap=1 (two-lane): 1 Tier-0 + 1 heavy Lane-C pack!
+        (
+            True,
+            1,
+            4,
+            [
+                ("t0-a", 6_000, "short"),
+                ("t1-a", 350_000, "dram"),
+                ("t1-b", 350_000, "dram"),
+            ],
+            ["t0-a", "t1-a"],
+        ),
+        # Empty running_batch (cold startup): heavy_cap does NOT throttle drain.
+        (
+            False,
+            1,
+            4,
+            [("t1-a", 350_000, "dram"), ("t1-b", 350_000, "dram")],
+            ["t1-a", "t1-b"],
+        ),
+        # Single-lane mode + active decode + heavy_cap=1: caps heavy Lane-C to 1.
+        (
+            True,
+            1,
+            0,
+            [
+                ("t0-a", 6_000, "short"),
+                ("t1-a", 350_000, "dram"),
+                ("t1-b", 350_000, "dram"),
+            ],
+            ["t0-a", "t1-a"],
+        ),
+    ],
+    ids=[
+        "active_decode_caps_two_heavy_to_one",
+        "active_decode_allows_two_tier0",
+        "active_decode_allows_tier0_plus_one_heavy",
+        "idle_decode_drains_two_heavy",
+        "single_lane_caps_heavy_to_one",
+    ],
+)
+def test_max_heavy_prealloc_per_step_prevents_double_heavy_stall(
+    monkeypatch,
+    decode_active: bool,
+    max_heavy: int,
+    tier0_bypass: int,
+    queue_spec: list[tuple[str, int, str]],
+    expected_rids: list[str],
+):
+    import sglang_tpu.hooks.decode_admission_pacing as mod
+
+    monkeypatch.setattr(mod, "_probe_hbm_prefix_len", lambda _tc, _req: 0)
+    monkeypatch.setattr(mod, "_resolve_offload_cache", lambda _tc: "fake-offload")
+    monkeypatch.setattr(
+        mod,
+        "_probe_host_prefix_len",
+        lambda _oc, req: len(req.origin_input_ids) - 1024,
+    )
+
+    dst = _FakeReqList([])
+    q = _make_fake_prealloc_queue(
+        [
+            _make_decode_req(rid, length, session_id=f"s-{rid}")
+            for rid, length, _ in queue_spec
+        ]
+    )
+    q.scheduler.running_batch = SimpleNamespace(
+        is_empty=lambda: not decode_active,
+        reqs=[_make_decode_req("run-0", 10_000).req] if decode_active else [],
+    )
+    wrapper = make_prealloc_inflight_cap(
+        16,
+        warm_first=True,
+        max_cold_inflight=2,
+        max_dram_warm_inflight=6,
+        max_prealloc_per_step=2,
+        max_heavy_prealloc_per_step=max_heavy,
+        tier0_bypass_slots=tier0_bypass,
+        cold_token_threshold=16384,
+    )
+    admitted, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted] == expected_rids
+
+
+@pytest.mark.parametrize(
+    "polling_interval, decode_active, retracted_on_next, expected_trace",
+    [
+        # Active decode, polling_interval=4: step 4 runs move_transferred only;
+        # step 5 runs deferred _preallocate_new_requests.
+        (
+            4,
+            True,
+            False,
+            {
+                4: ["resolve", "move_transferred"],
+                5: ["resolve", "preallocate"],
+                8: ["resolve", "move_transferred"],
+            },
+        ),
+        # Idle decode, polling_interval=4: move_transferred still runs FIRST,
+        # followed immediately by _preallocate_new_requests (zero idle delay).
+        (
+            4,
+            False,
+            False,
+            {
+                4: ["resolve", "move_transferred", "preallocate"],
+                8: ["resolve", "move_transferred", "preallocate"],
+            },
+        ),
+        # polling_interval=1: runs move_transferred then preallocate every step.
+        (
+            1,
+            True,
+            False,
+            {
+                1: ["resolve", "move_transferred", "preallocate"],
+                2: ["resolve", "move_transferred", "preallocate"],
+            },
+        ),
+        # Retraction arriving before deferred step 5 suppresses preallocate cleanly.
+        (
+            4,
+            True,
+            True,
+            {
+                4: ["resolve", "move_transferred"],
+                5: ["resolve"],
+            },
+        ),
+    ],
+    ids=[
+        "active_decode_staggers_prealloc_to_next_step",
+        "idle_decode_runs_transferred_before_prealloc_immediately",
+        "polling_interval_1_runs_transferred_then_prealloc",
+        "retracted_queue_blocks_deferred_prealloc",
+    ],
+)
+def test_stagger_decode_prealloc_runs_move_transferred_first_and_separates_steps(
+    monkeypatch,
+    polling_interval: int,
+    decode_active: bool,
+    retracted_on_next: bool,
+    expected_trace: dict[int, list[str]],
+):
+    from sglang.srt import runtime_context
+    from sglang_tpu.hooks.decode_admission_pacing import (
+        make_stagger_decode_prealloc_hook,
+    )
+
+    monkeypatch.setattr(
+        runtime_context,
+        "get_disagg",
+        lambda: SimpleNamespace(disaggregation_decode_host_receive_threshold=1),
+    )
+
+    hook = make_stagger_decode_prealloc_hook()
+    step_events: dict[int, list[str]] = {}
+    cur_step = [0]
+
+    retracted: list[object] = []
+
+    class _FakeScheduler:
+        enable_hisparse = False
+        polling_count = 0
+
+        def __init__(self):
+            self.polling_interval = polling_interval
+            self.running_batch = SimpleNamespace(is_empty=lambda: not decode_active)
+            self.disagg_decode_prealloc_queue = SimpleNamespace(
+                retracted_queue=retracted
+            )
+
+        def _preallocate_new_requests(self):
+            step_events[cur_step[0]].append("preallocate")
+
+    sched = _FakeScheduler()
+
+    def _orig_process_decode_queue(self, defer_prealloc: bool = False) -> bool:
+        step_events[cur_step[0]].append("resolve")
+        self.polling_count = (self.polling_count + 1) % self.polling_interval
+        prealloc_deferred = False
+        if self.polling_count % self.polling_interval == 0:
+            if len(self.disagg_decode_prealloc_queue.retracted_queue) == 0:
+                if defer_prealloc:
+                    prealloc_deferred = True
+                else:
+                    self._preallocate_new_requests()
+            step_events[cur_step[0]].append("move_transferred")
+        return prealloc_deferred
+
+    for step in range(1, max(expected_trace) + 1):
+        cur_step[0] = step
+        step_events[step] = []
+        if retracted_on_next and step == 5:
+            retracted.append("r")
+        ret = hook(_orig_process_decode_queue, sched, defer_prealloc=False)
+        assert ret is False
+
+    for step, expected in expected_trace.items():
+        assert step_events[step] == expected
+
+
+def test_four_phase_decode_queue_staggering_has_zero_collisions(monkeypatch):
+    """Across 128 active decode steps with polling_interval=4, cadence=64,
+    stage_cadence=8, and unpin_cadence=16, none of the 5 control-plane phases
+    (move_transferred, move_preallocated, victim_admit, victim_finish,
+    unpin_settled_host_offers) ever collide in the same decode step."""
+    from sglang.srt import runtime_context
+    from sglang_tpu.disaggregation.decode_dram_offload import (
+        decode_dram_victim_receiver,
+        dram_offload_hooks,
+    )
+    from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer import (
+        DecodeDramPrefixOfferer,
+    )
+    from sglang_tpu.disaggregation.decode_dram_offload.dram_offload_hooks import (
+        DecodeDramOffloadExtension,
+    )
+    from sglang_tpu.hooks.decode_admission_pacing import (
+        make_stagger_decode_prealloc_hook,
+    )
+
+    monkeypatch.setattr(
+        runtime_context,
+        "get_disagg",
+        lambda: SimpleNamespace(disaggregation_decode_host_receive_threshold=1),
+    )
+
+    per_step_ops: list[list[str]] = []
+    cur_ops: list[str] = []
+
+    class _FakeCtx:
+        channel = SimpleNamespace(
+            drain_host_reads=lambda: None,
+            host_prefix_pending=lambda _r: False,
+            release_prefix_offer=lambda _r: None,
+        )
+        cache = SimpleNamespace()
+        page_size = 256
+        host_pool = None
+        swa_host_pool = None
+        window_tokens = 0
+        lockstep = SimpleNamespace()
+
+    transfer_q = SimpleNamespace(
+        tree_cache="tree",
+        queue=SimpleNamespace(items=lambda: []),
+        _deferred_releases={},
+        scheduler=None,
+    )
+    source = DecodeDramPrefixOfferer(_FakeCtx(), transfer_q)
+    source.unpin_settled_host_offers = lambda: (
+        cur_ops.append("settle_unpin"),
+        source._released.clear(),
+    )
+    receiver = decode_dram_victim_receiver.DecodeDramVictimReceiver(_FakeCtx())
+    receiver._landings[("p", 1)] = object()
+    receiver._admit_agreed_pushes = lambda max_admit=1: cur_ops.append("victim_admit")
+    receiver.finish_agreed_landings = lambda max_finish=1: cur_ops.append(
+        "victim_finish"
+    )
+    extension = DecodeDramOffloadExtension(source=source, landing=receiver)
+
+    class _Sched:
+        enable_hisparse = False
+        polling_count = 0
+        polling_interval = 4
+        running_batch = SimpleNamespace(is_empty=lambda: False)
+        disagg_decode_prealloc_queue = SimpleNamespace(retracted_queue=[])
+
+        def _preallocate_new_requests(self):
+            cur_ops.append("move_preallocated")
+
+    sched = _Sched()
+    transfer_q.scheduler = sched
+    stagger = make_stagger_decode_prealloc_hook()
+
+    def _orig_pdq(self, defer_prealloc: bool = False) -> bool:
+        dram_offload_hooks._resolve_deferred_releases(lambda _q: None, transfer_q)
+        self.polling_count = (self.polling_count + 1) % self.polling_interval
+        deferred = False
+        if self.polling_count % self.polling_interval == 0:
+            deferred = defer_prealloc
+            cur_ops.append("move_transferred")
+            # Simulate a request departing transfer_queue on every polling step
+            # so settle_offers constantly wants to run its Gloo barrier!
+            source._released.add(len(per_step_ops))
+        return deferred
+
+    monkeypatch.setattr(dram_offload_hooks, "_extension", lambda _tc: extension)
+
+    for _ in range(128):
+        cur_ops = []
+        assert stagger(_orig_pdq, sched, defer_prealloc=False) is False
+        assert len(cur_ops) <= 1, (
+            f"Collision at step {len(per_step_ops) + 1}: {cur_ops}"
+        )
+        per_step_ops.append(cur_ops)
+
+    all_ops = [op for ops in per_step_ops for op in ops]
+    assert all_ops.count("move_transferred") == 32
+    assert all_ops.count("move_preallocated") == 31
+    assert all_ops.count("victim_admit") == 2
+    assert all_ops.count("victim_finish") == 16
+    assert all_ops.count("settle_unpin") >= 31

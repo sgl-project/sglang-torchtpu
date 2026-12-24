@@ -1614,17 +1614,22 @@ def test_victim_receiver_advance_staggers_admit_and_finish(
     ):
         for _ in range(cadence):
             receiver.advance()
-        admit_tick_events = [kind for it, kind in events if it == cadence]
         if finish_on_admit_tick:
+            admit_tick_events = [kind for it, kind in events if it == cadence]
             assert admit_tick_events == ["admit", "finish"]
         else:
+            admit_tick = cadence - 6
+            assert admit_tick % 4 == 2
+            admit_tick_events = [kind for it, kind in events if it == admit_tick]
             assert admit_tick_events == ["admit"]
+            finish_ticks = [it for it, kind in events if kind == "finish"]
+            assert finish_ticks
+            assert all(it % 4 == 2 and it != admit_tick for it in finish_ticks)
+            events.clear()
             for _ in range(stagger_steps):
                 receiver.advance()
-            stagger_events = [
-                kind for it, kind in events if it == cadence + stagger_steps
-            ]
-            assert stagger_events == ["finish"]
+            stagger_events = [(it, kind) for it, kind in events]
+            assert stagger_events == [(cadence + 6, "finish")]
 
 
 if __name__ == "__main__":
