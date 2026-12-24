@@ -63,9 +63,11 @@ class KernelCtx:
     active_ycu: bool
     can_fuse_u_unpool: bool
     defer_u_send: bool
+    prep_o_fold_in_ors: bool = False
     coll_r_trim: int = 0
     coll_r_zero: int = 0
     drain_o_rs_sends: Fn
+    fill_fold_v_pool_router: Fn
     u_drain_sends: Fn
     group_lo: dict[int, int]
     layer_ex: dict[int, tuple[list[Ref], int | None]]

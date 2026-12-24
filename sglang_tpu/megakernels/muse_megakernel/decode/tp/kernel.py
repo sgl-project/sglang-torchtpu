@@ -138,6 +138,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
 )
 from sglang_tpu.megakernels.muse_megakernel.common.stream import (
     _fold_square_sum,
+    _stream_fold_square_step,
     _WeightStream,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.tables import (
@@ -2343,7 +2344,6 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     return S["lhs"][r_sl, cols]
                 if ss_buf is not None:
                     r_base = 0 if rs is None else rs.start
-                    chunk_sums = partials.setdefault(r_base, [])
                     if use_int8:
                         # Stream 128-col strips from packed INT8 pad so only one f32 strip
                         # is live alongside sc_tile and ss_k (avoids [rc, Hl] f32 spills).
@@ -2404,19 +2404,31 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                         else:
                             fv_row = S["fold_v"][0:1, cols]
                         blk = (yv * fv_row).astype(bf16)
-                    chunk_sums.append(ss_k)
-                    if R >= 256 and c.tp == 8 and not pair_fold_g1:
-                        # Stage the left subtree in fold_stage so each row chunk
-                        # needs only four live leaves (32 KiB each for 64 rows).
-                        # XOR traversal makes these the two sibling halves.
-                        if len(chunk_sums) == 4:
-                            ss_buf[r_sl, :] = _fold_square_sum(chunk_sums)
-                        elif len(chunk_sums) == 8:
-                            ss_buf[r_sl, :] = ss_buf[r_sl, :] + _fold_square_sum(
-                                chunk_sums[4:]
-                            )
-                    elif len(chunk_sums) == c.tp:
-                        ss_buf[r_sl, :] = _fold_square_sum(chunk_sums, pair_fold_g1)
+                    if c.tp == 8 and "fold_stage" in S:
+                        # Stream each shard's lane-squares into fold_stage (both halves:
+                        # ss_buf = [:, 0:LANE], s_tmp = [:, LANE:2*LANE]) using the exact
+                        # _fold_square_sum binary tree, cutting live chunk_sums VREGs
+                        # from 32-64 down to 0-12 with zero extra VMEM.
+                        s_tmp = S["fold_stage"].at[:, pl.ds(LANE, LANE)]
+                        st = partials.setdefault(r_base, {"i": 0, "saved": []})
+                        _stream_fold_square_step(
+                            st, ss_k, ss_buf, s_tmp, r_sl, paired=pair_fold_g1
+                        )
+                    else:
+                        chunk_sums = partials.setdefault(r_base, [])
+                        chunk_sums.append(ss_k)
+                        if R >= 256 and c.tp == 8 and not pair_fold_g1:
+                            # Stage the left subtree in fold_stage so each row chunk
+                            # needs only four live leaves (32 KiB each for 64 rows).
+                            # XOR traversal makes these the two sibling halves.
+                            if len(chunk_sums) == 4:
+                                ss_buf[r_sl, :] = _fold_square_sum(chunk_sums)
+                            elif len(chunk_sums) == 8:
+                                ss_buf[r_sl, :] = ss_buf[r_sl, :] + _fold_square_sum(
+                                    chunk_sums[4:]
+                                )
+                        elif len(chunk_sums) == c.tp:
+                            ss_buf[r_sl, :] = _fold_square_sum(chunk_sums, pair_fold_g1)
                 else:
                     pblk = S[pad][k] if rs is None else S[pad][k, rs]
                     raw = _unpack_hl(pblk, c, for_rs=False)
@@ -2466,6 +2478,12 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
 
         attention_tiled = functools.partial(tiled_attn.attention_tiled, k)
         k.attention_tiled = attention_tiled
+        k.fill_fold_v_pool_router = functools.partial(
+            tiled_moe.fill_fold_v_pool_router, k
+        )
+        k.prep_o_fold_in_ors = bool(
+            ep is None and c.fold_o and pipe_pair_o_rs and c.tiled_vmem_pads
+        )
 
         expert_io_tiled = functools.partial(tiled_moe.expert_io_tiled, k)
         k.expert_io_tiled = expert_io_tiled
