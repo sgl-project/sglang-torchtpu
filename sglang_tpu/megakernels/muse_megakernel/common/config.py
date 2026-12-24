@@ -236,6 +236,11 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     pair_ag: int = 0
     # per-source far-chip relay on pair_ag collectives: 0 off, 1 u_ag, 2 u_ag + pool_ag
     pair_ag_relay: int = 0
+    # gate dead ranks (y_block_of_rank(rank) * Rc >= n_live) out of combine and u_ag
+    u_live_gate: bool = True
+    # trim dead padded rows from row-major collectives (o_rs, o_ag, pool, f):
+    # 0 off (full R), 1 R8 = ceil(live_max / 8) * 8 (TPU 8-sublane aligned)
+    dead_row_trim: int = 1
     # combine writes directly into pad_u[me] (drops u_send and the local copy in u_ag)
     alias_u_padu: bool = False
     pair_o_rs: bool = False
@@ -275,6 +280,17 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     qblock: int = 0
     # dense weights left out of the ring (an FFN-section hook streams its own copies)
     dense_skip: tuple = ()
+
+    @property
+    def coll_row_limit(self) -> int:
+        """Static row count transferred by row-major collectives (o_rs, o_ag, pool, f)."""
+        if self.dead_row_trim <= 0:
+            return self.rows
+        live_max = self.n_req * self.rows_per_req
+        if self.dead_row_trim == 1:
+            # Align up to TPU's 8-sublane VREG/DMA granularity.
+            return min(self.rows, -(-live_max // 8) * 8)
+        return min(self.rows, live_max)
 
     @property
     def fold_row_chunk(self) -> int:

@@ -520,6 +520,16 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             # acc1_refs into ysend; peers already finished o_rs wait_recv before o_ag.
             k.drain_o_rs_sends()
         wait_block, o_finish = o_blocks()
+        if c.tiled_vmem_pads and k.coll_r_zero < R:
+            # Zero the 8-sublane-aligned dead suffix [coll_r_zero, R) of pad_o_ag,
+            # which is disjoint from incoming [0, coll_r_trim) o_ag remote DMAs and
+            # clears stale/uninitialized bytes before pool_router_fold reads R rows.
+            z_dead_o = jnp.zeros(
+                (R - k.coll_r_zero, S["pad_o_ag"].shape[2]), S["pad_o_ag"].dtype
+            )
+            dead_o_sl = pl.ds(k.coll_r_zero, R - k.coll_r_zero)
+            for d_z in range(c.tp):
+                S["pad_o_ag"][d_z, dead_o_sl] = z_dead_o
         names = ("wpool", "wrouter")
         # Stage the second fold half in ysend columns past pad_pool (0..Hel//2),
         # keeping it disjoint from early peer pool_ag writes under inter-rank skew.
@@ -1024,14 +1034,18 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
             @pl.when(n_live < R)
             def _zero_ysend():
+                # Every live row r < (n_live // RT) * RT <= n_live has all K distinct
+                # experts overwritten in expert_run, so only tiles from n_live // RT
+                # onward (covering every padded row [n_live, R)) need zeroing.
                 if c.tile_loops and R >= RT:
                     z_rt = jnp.zeros((RT, K, yw), jnp.uint32)
+                    t_start = jnp.clip(n_live // RT, 0, R // RT)
 
                     def _zero_step(t, carry_):
                         S["ysend"][pl.ds(pl.multiple_of(t * RT, RT), RT)] = z_rt
                         return carry_
 
-                    jax.lax.fori_loop(0, R // RT, _zero_step, 0)
+                    jax.lax.fori_loop(t_start, R // RT, _zero_step, 0)
                 else:
                     S["ysend"][...] = jnp.zeros((R, K, yw), jnp.uint32)
 
@@ -2624,6 +2638,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         can_fuse_u_unpool and vy >= 2 and c.combine_loop and Rc > 8
     )
     u_stream_h = bool(can_fuse_u_unpool and tiled_u_stream_halves(c))
+    u_gate = bool(c.u_live_gate and not use_pair_y)
     defer_y_send = bool(vy >= 1 and not use_pair_y)
     skip_own_y_copy = bool(active_ycu and vy >= 2 and not use_pair_y and c.combine_loop)
 
@@ -2918,161 +2933,274 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 if (use_pair_y and c.tiled_pair_y >= 2)
                 else ((4, 5, 6, 7) if use_pair_y else tuple(range(c.tp)))
             )
-            if use_mxu_combine:
-                pw_row = SMALL["post_expert_w"]
-                w2_stage = S["w2"].at[0].bitcast(f32)
-                y_peers = (
-                    [coll._peer(d) for d in range(1, c.tp)] if skip_own_y_copy else None
-                )
 
-                def _combine_sub_row(g_row0, sub, sub_carry_):
-                    r = g_row0 + sub
-                    if skip_own_y_copy:
-                        ysum_tiles = _add_unpacked_y_tiles(
-                            None, S["ysend"].at[my_row0 + r], c
-                        )
-                        for pd_ in y_peers:
-                            ysum_tiles = _add_unpacked_y_tiles(
-                                ysum_tiles, pad_y.at[pd_, r], c
-                            )
-                    else:
-                        ysum_tiles = None
-                        for d in y_slabs:
-                            ysum_tiles = _add_unpacked_y_tiles(
-                                ysum_tiles, pad_y.at[d, r], c
-                            )
-                    _combine_row_to_yn_f32(
-                        ysum_tiles,
-                        my_row0 + r < n_live,
-                        smr,
-                        pw_row,
-                        w2_stage,
-                        sub * K,
-                        c,
+            def _combine_vy2():
+                if use_mxu_combine:
+                    pw_row = SMALL["post_expert_w"]
+                    w2_stage = S["w2"].at[0].bitcast(f32)
+                    y_peers = (
+                        [coll._peer(d) for d in range(1, c.tp)]
+                        if skip_own_y_copy
+                        else None
                     )
-                    return sub_carry_
 
-                if u_stream_h:
-
-                    def _combine_half_rows(g_row0, n_r, s0):
-                        assert n_r % 2 == 0, f"expected even half rows, got {n_r}"
-                        if y_stripe_pipe:
-                            n_sub = n_r // y_r_str
-
-                            def _one_y_stripe(sub_s, sc_):
-                                s_y = s0 + sub_s
-
-                                @pl.when(my_live)
-                                def _():
-                                    cp = y_stripe_wait_cp(s_y)
-                                    for _ in range(c.tp - 1):
-                                        cp.wait_recv()
-
-                                sub0 = sub_s * y_r_str
-                                # Unroll the y_r_str (2) sub-rows inside each
-                                # rolled stripe so consecutive rows overlap
-                                # VMEM/VPU work without an inner loop barrier
-                                # while emitting only one wait_recv block.
-                                for s_off in range(y_r_str):
-                                    _combine_sub_row(g_row0, sub0 + s_off, 0)
-                                return sc_
-
-                            if n_sub == 1:
-                                _one_y_stripe(0, 0)
-                            else:
-                                jax.lax.fori_loop(0, n_sub, _one_y_stripe, 0)
+                    def _combine_sub_row(g_row0, sub, sub_carry_):
+                        r = g_row0 + sub
+                        if skip_own_y_copy:
+                            ysum_tiles = _add_unpacked_y_tiles(
+                                None, S["ysend"].at[my_row0 + r], c
+                            )
+                            for pd_ in y_peers:
+                                ysum_tiles = _add_unpacked_y_tiles(
+                                    ysum_tiles, pad_y.at[pd_, r], c
+                                )
                         else:
-                            # Unroll 2 sub-rows per iteration (matching y_stripe_pipe)
-                            # so consecutive RMSNorm rsqrt/VPU chains overlap without
-                            # inner loop-latch drains on bs=8, 11, 12, 15, 16.
-                            n_pairs = n_r // 2
+                            ysum_tiles = None
+                            for d in y_slabs:
+                                ysum_tiles = _add_unpacked_y_tiles(
+                                    ysum_tiles, pad_y.at[d, r], c
+                                )
+                        _combine_row_to_yn_f32(
+                            ysum_tiles,
+                            my_row0 + r < n_live,
+                            smr,
+                            pw_row,
+                            w2_stage,
+                            sub * K,
+                            c,
+                        )
+                        return sub_carry_
 
-                            def _one_pair(p, sc_):
-                                sub0 = p * 2
-                                _combine_sub_row(g_row0, sub0, 0)
-                                _combine_sub_row(g_row0, sub0 + 1, 0)
-                                return sc_
+                    if u_stream_h:
 
-                            if n_pairs == 1:
-                                _one_pair(0, 0)
+                        def _combine_half_rows(g_row0, n_r, s0):
+                            assert n_r % 2 == 0, f"expected even half rows, got {n_r}"
+                            if y_stripe_pipe:
+                                n_sub = n_r // y_r_str
+
+                                def _one_y_stripe(sub_s, sc_):
+                                    s_y = s0 + sub_s
+
+                                    @pl.when(my_live)
+                                    def _():
+                                        cp = y_stripe_wait_cp(s_y)
+                                        for _ in range(c.tp - 1):
+                                            cp.wait_recv()
+
+                                    sub0 = sub_s * y_r_str
+                                    # Unroll the y_r_str (2) sub-rows inside each
+                                    # rolled stripe so consecutive rows overlap
+                                    # VMEM/VPU work without an inner loop barrier
+                                    # while emitting only one wait_recv block.
+                                    for s_off in range(y_r_str):
+                                        _combine_sub_row(g_row0, sub0 + s_off, 0)
+                                    return sc_
+
+                                if n_sub == 1:
+                                    _one_y_stripe(0, 0)
+                                else:
+                                    jax.lax.fori_loop(0, n_sub, _one_y_stripe, 0)
                             else:
-                                jax.lax.fori_loop(0, n_pairs, _one_pair, 0)
+                                # Unroll 2 sub-rows per iteration (matching y_stripe_pipe)
+                                # so consecutive RMSNorm rsqrt/VPU chains overlap without
+                                # inner loop-latch drains on bs=8, 11, 12, 15, 16.
+                                n_pairs = n_r // 2
 
-                    if Rc in (4, 8):
-                        # Equal halves (2+2 rows -> 16+16 KiB for Rc==4; 4+4 rows ->
-                        # 32+32 KiB for Rc==8): roll into one 2-iteration loop to avoid
-                        # duplicating combine+pack bundles and VREG spills.
-                        h_rows = Rc // 2
-                        h_w = 512 if Rc == 4 else 1024
-                        h_stripes = h_rows // y_r_str if y_stripe_pipe else 0
+                                def _one_pair(p, sc_):
+                                    sub0 = p * 2
+                                    _combine_sub_row(g_row0, sub0, 0)
+                                    _combine_sub_row(g_row0, sub0 + 1, 0)
+                                    return sc_
 
-                        def _combine_half(h, carry_):
-                            h_row0 = h * h_rows
-                            cs_u = pl.ds(pl.multiple_of(h * h_w, LANE), h_w)
-                            _combine_half_rows(h_row0, h_rows, h * h_stripes)
+                                if n_pairs == 1:
+                                    _one_pair(0, 0)
+                                else:
+                                    jax.lax.fori_loop(0, n_pairs, _one_pair, 0)
+
+                        if Rc in (4, 8):
+                            # Equal halves (2+2 rows -> 16+16 KiB for Rc==4; 4+4 rows ->
+                            # 32+32 KiB for Rc==8): roll into one 2-iteration loop to avoid
+                            # duplicating combine+pack bundles and VREG spills.
+                            h_rows = Rc // 2
+                            h_w = 512 if Rc == 4 else 1024
+                            h_stripes = h_rows // y_r_str if y_stripe_pipe else 0
+
+                            def _combine_half(h, carry_):
+                                h_row0 = h * h_rows
+                                cs_u = pl.ds(pl.multiple_of(h * h_w, LANE), h_w)
+                                _combine_half_rows(h_row0, h_rows, h * h_stripes)
+                                _mxu_combine_group8_pack_u(
+                                    w2_stage,
+                                    S["wsel_v"],
+                                    my_row0 + h_row0,
+                                    u_dst.at[:, cs_u],
+                                    0,
+                                    c,
+                                    n_rows=h_rows,
+                                    fold_2x=True,
+                                )
+                                u_half_start(h)
+                                return carry_
+
+                            jax.lax.fori_loop(0, 2, _combine_half, 0)
+                        else:
+                            # Rc == 6: Half 0 (rows 0..3 -> 32 KiB) + Half 1 (rows 4..5 -> 16 KiB).
+                            _combine_half_rows(0, 4, 0)
                             _mxu_combine_group8_pack_u(
                                 w2_stage,
                                 S["wsel_v"],
-                                my_row0 + h_row0,
-                                u_dst.at[:, cs_u],
+                                my_row0,
+                                u_dst.at[:, pl.ds(0, 1024)],
                                 0,
                                 c,
-                                n_rows=h_rows,
+                                n_rows=4,
                                 fold_2x=True,
                             )
-                            u_half_start(h)
-                            return carry_
-
-                        jax.lax.fori_loop(0, 2, _combine_half, 0)
-                    else:
-                        # Rc == 6: Half 0 (rows 0..3 -> 32 KiB) + Half 1 (rows 4..5 -> 16 KiB).
-                        _combine_half_rows(0, 4, 0)
+                            u_half_start(0)
+                            _combine_half_rows(
+                                4, 2, 4 // y_r_str if y_stripe_pipe else 0
+                            )
+                            _mxu_combine_group8_pack_u(
+                                w2_stage,
+                                S["wsel_v"],
+                                my_row0 + 4,
+                                u_dst.at[:, pl.ds(1024, 512)],
+                                0,
+                                c,
+                                n_rows=2,
+                                fold_2x=True,
+                            )
+                            u_half_start(1)
+                    elif Rc < 8:
+                        jax.lax.fori_loop(
+                            0,
+                            Rc,
+                            lambda sub, sc: _combine_sub_row(0, sub, sc),
+                            0,
+                        )
                         _mxu_combine_group8_pack_u(
                             w2_stage,
                             S["wsel_v"],
                             my_row0,
-                            u_dst.at[:, pl.ds(0, 1024)],
+                            u_dst,
                             0,
                             c,
-                            n_rows=4,
-                            fold_2x=True,
+                            n_rows=Rc,
                         )
-                        u_half_start(0)
-                        _combine_half_rows(4, 2, 4 // y_r_str if y_stripe_pipe else 0)
-                        _mxu_combine_group8_pack_u(
-                            w2_stage,
-                            S["wsel_v"],
-                            my_row0 + 4,
-                            u_dst.at[:, pl.ds(1024, 512)],
-                            0,
-                            c,
-                            n_rows=2,
-                            fold_2x=True,
-                        )
-                        u_half_start(1)
-                elif Rc < 8:
-                    jax.lax.fori_loop(
-                        0,
-                        Rc,
-                        lambda sub, sc: _combine_sub_row(0, sub, sc),
-                        0,
-                    )
-                    _mxu_combine_group8_pack_u(
-                        w2_stage,
-                        S["wsel_v"],
-                        my_row0,
-                        u_dst,
-                        0,
-                        c,
-                        n_rows=Rc,
-                    )
-                elif y_stripe_pipe:
-                    stripes_per_g = 8 // y_r_str
+                    elif y_stripe_pipe:
+                        stripes_per_g = 8 // y_r_str
 
-                    def combine_group8_striped(g, carry_):
-                        g_row0 = pl.multiple_of(g * 8, 8)
-                        for sub_s in range(stripes_per_g):
-                            s_y = g * stripes_per_g + sub_s
+                        def combine_group8_striped(g, carry_):
+                            g_row0 = pl.multiple_of(g * 8, 8)
+                            for sub_s in range(stripes_per_g):
+                                s_y = g * stripes_per_g + sub_s
+
+                                @pl.when(my_live)
+                                def _(s_y=s_y):
+                                    cp = y_stripe_wait_cp(s_y)
+                                    for _ in range(c.tp - 1):
+                                        cp.wait_recv()
+
+                                jax.lax.fori_loop(
+                                    sub_s * y_r_str,
+                                    (sub_s + 1) * y_r_str,
+                                    lambda sub, sc: _combine_sub_row(g_row0, sub, sc),
+                                    0,
+                                )
+                            _mxu_combine_group8_pack_u(
+                                w2_stage,
+                                S["wsel_v"],
+                                my_row0 + g_row0,
+                                u_dst,
+                                g_row0,
+                                c,
+                            )
+                            if stream_u_in_combine:
+                                u_stripe_start(g)
+                            return carry_
+
+                        jax.lax.fori_loop(0, Rc // 8, combine_group8_striped, 0)
+                    else:
+
+                        def combine_group8(g, carry_):
+                            g_row0 = pl.multiple_of(g * 8, 8)
+                            jax.lax.fori_loop(
+                                0,
+                                8,
+                                lambda sub, sc: _combine_sub_row(g_row0, sub, sc),
+                                0,
+                            )
+                            _mxu_combine_group8_pack_u(
+                                w2_stage,
+                                S["wsel_v"],
+                                my_row0 + g_row0,
+                                u_dst,
+                                g_row0,
+                                c,
+                            )
+                            if stream_u_in_combine:
+                                u_stripe_start(g)
+                            return carry_
+
+                        jax.lax.fori_loop(0, Rc // 8, combine_group8, 0)
+                elif c.combine_loop:
+                    pw_row = SMALL["post_expert_w"]
+                    y_peers = (
+                        [coll._peer(d) for d in range(1, c.tp)]
+                        if skip_own_y_copy
+                        else None
+                    )
+
+                    batch_pack_u4 = bool(
+                        Rc == 4
+                        and not y_stripe_pipe
+                        and not stream_u_in_combine
+                        and coll_fp8_mode(c) >= 1
+                        and S["w2"].shape[1] >= 64
+                        and S["w2"].shape[2] >= He
+                    )
+                    w2_u_stage = (
+                        S["w2"].at[0].bitcast(f32).reshape(8, 8, He)
+                        if batch_pack_u4
+                        else None
+                    )
+
+                    def combine_vmem_row(r, carry_):
+                        if skip_own_y_copy:
+                            ysum_tiles = _add_unpacked_y_tiles(
+                                None, S["ysend"].at[my_row0 + r], c
+                            )
+                            for pd_ in y_peers:
+                                ysum_tiles = _add_unpacked_y_tiles(
+                                    ysum_tiles, pad_y.at[pd_, r], c
+                                )
+                        else:
+                            ysum_tiles = None
+                            for d in y_slabs:
+                                ysum_tiles = _add_unpacked_y_tiles(
+                                    ysum_tiles, pad_y.at[d, r], c
+                                )
+                        _finish_combine_row(
+                            ysum_tiles,
+                            my_row0 + r < n_live,
+                            smr,
+                            pw_row,
+                            S["wk_s"][w_off + r, :, 0:1],
+                            u_dst,
+                            r,
+                            c,
+                            stage_u_ref=w2_u_stage,
+                        )
+                        if stream_u_in_combine and (not y_stripe_pipe or y_r_str > 8):
+                            pl.when(jnp.bitwise_and(r, 7) == 7)(
+                                lambda: u_stripe_start(
+                                    jax.lax.shift_right_logical(r, 3)
+                                )
+                            )
+                        return carry_
+
+                    if y_stripe_pipe:
+                        for s_y in range(y_n_stripes):
 
                             @pl.when(my_live)
                             def _(s_y=s_y):
@@ -3081,167 +3209,69 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                     cp.wait_recv()
 
                             jax.lax.fori_loop(
-                                sub_s * y_r_str,
-                                (sub_s + 1) * y_r_str,
-                                lambda sub, sc: _combine_sub_row(g_row0, sub, sc),
+                                s_y * y_r_str,
+                                (s_y + 1) * y_r_str,
+                                combine_vmem_row,
                                 0,
                             )
-                        _mxu_combine_group8_pack_u(
-                            w2_stage,
-                            S["wsel_v"],
-                            my_row0 + g_row0,
-                            u_dst,
-                            g_row0,
-                            c,
-                        )
-                        if stream_u_in_combine:
-                            u_stripe_start(g)
-                        return carry_
-
-                    jax.lax.fori_loop(0, Rc // 8, combine_group8_striped, 0)
-                else:
-
-                    def combine_group8(g, carry_):
-                        g_row0 = pl.multiple_of(g * 8, 8)
-                        jax.lax.fori_loop(
-                            0,
-                            8,
-                            lambda sub, sc: _combine_sub_row(g_row0, sub, sc),
-                            0,
-                        )
-                        _mxu_combine_group8_pack_u(
-                            w2_stage,
-                            S["wsel_v"],
-                            my_row0 + g_row0,
-                            u_dst,
-                            g_row0,
-                            c,
-                        )
-                        if stream_u_in_combine:
-                            u_stripe_start(g)
-                        return carry_
-
-                    jax.lax.fori_loop(0, Rc // 8, combine_group8, 0)
-            elif c.combine_loop:
-                pw_row = SMALL["post_expert_w"]
-                y_peers = (
-                    [coll._peer(d) for d in range(1, c.tp)] if skip_own_y_copy else None
-                )
-
-                batch_pack_u4 = bool(
-                    Rc == 4
-                    and not y_stripe_pipe
-                    and not stream_u_in_combine
-                    and coll_fp8_mode(c) >= 1
-                    and S["w2"].shape[1] >= 64
-                    and S["w2"].shape[2] >= He
-                )
-                w2_u_stage = (
-                    S["w2"].at[0].bitcast(f32).reshape(8, 8, He)
-                    if batch_pack_u4
-                    else None
-                )
-
-                def combine_vmem_row(r, carry_):
-                    if skip_own_y_copy:
-                        ysum_tiles = _add_unpacked_y_tiles(
-                            None, S["ysend"].at[my_row0 + r], c
-                        )
-                        for pd_ in y_peers:
-                            ysum_tiles = _add_unpacked_y_tiles(
-                                ysum_tiles, pad_y.at[pd_, r], c
+                            if stream_u_in_combine and ((s_y + 1) * y_r_str) % 8 == 0:
+                                u_stripe_start(((s_y + 1) * y_r_str) // 8 - 1)
+                    elif batch_pack_u4:
+                        # Stage 4 f32 rows in dead S["w2"][0] (reshaped [8, 8, He] so every
+                        # row lands at sublane 0 for dynamic r) and run one 4-row INT8 pack
+                        # (4x fewer vcvt / rounding ops than 4 separate single-row packs).
+                        jax.lax.fori_loop(0, Rc, combine_vmem_row, 0)
+                        q_cols = He // 4
+                        quarters = [
+                            jnp.concatenate(
+                                [
+                                    w2_u_stage[
+                                        r_i, pl.ds(0, 1), pl.ds(q_i * q_cols, q_cols)
+                                    ]
+                                    for r_i in range(4)
+                                ],
+                                axis=0,
                             )
-                    else:
-                        ysum_tiles = None
-                        for d in y_slabs:
-                            ysum_tiles = _add_unpacked_y_tiles(
-                                ysum_tiles, pad_y.at[d, r], c
-                            )
-                    _finish_combine_row(
-                        ysum_tiles,
-                        my_row0 + r < n_live,
-                        smr,
-                        pw_row,
-                        S["wk_s"][w_off + r, :, 0:1],
-                        u_dst,
-                        r,
-                        c,
-                        stage_u_ref=w2_u_stage,
-                    )
-                    if stream_u_in_combine and (not y_stripe_pipe or y_r_str > 8):
-                        pl.when(jnp.bitwise_and(r, 7) == 7)(
-                            lambda: u_stripe_start(jax.lax.shift_right_logical(r, 3))
-                        )
-                    return carry_
-
-                if y_stripe_pipe:
-                    for s_y in range(y_n_stripes):
-
-                        @pl.when(my_live)
-                        def _(s_y=s_y):
-                            cp = y_stripe_wait_cp(s_y)
-                            for _ in range(c.tp - 1):
-                                cp.wait_recv()
-
-                        jax.lax.fori_loop(
-                            s_y * y_r_str,
-                            (s_y + 1) * y_r_str,
-                            combine_vmem_row,
-                            0,
-                        )
-                        if stream_u_in_combine and ((s_y + 1) * y_r_str) % 8 == 0:
-                            u_stripe_start(((s_y + 1) * y_r_str) // 8 - 1)
-                elif batch_pack_u4:
-                    # Stage 4 f32 rows in dead S["w2"][0] (reshaped [8, 8, He] so every
-                    # row lands at sublane 0 for dynamic r) and run one 4-row INT8 pack
-                    # (4x fewer vcvt / rounding ops than 4 separate single-row packs).
-                    jax.lax.fori_loop(0, Rc, combine_vmem_row, 0)
-                    q_cols = He // 4
-                    quarters = [
-                        jnp.concatenate(
+                            for q_i in range(4)
+                        ]
+                        u_amax4 = jnp.concatenate(
                             [
-                                w2_u_stage[
-                                    r_i, pl.ds(0, 1), pl.ds(q_i * q_cols, q_cols)
-                                ]
+                                w2_u_stage[4 + r_i, pl.ds(0, 1), pl.ds(0, LANE)]
                                 for r_i in range(4)
                             ],
                             axis=0,
                         )
-                        for q_i in range(4)
-                    ]
-                    u_amax4 = jnp.concatenate(
-                        [
-                            w2_u_stage[4 + r_i, pl.ds(0, 1), pl.ds(0, LANE)]
-                            for r_i in range(4)
-                        ],
-                        axis=0,
-                    )
-                    u_dst[...] = _pack_int8_scaled_tiles(quarters, u_amax4)
+                        u_dst[...] = _pack_int8_scaled_tiles(quarters, u_amax4)
+                    else:
+                        jax.lax.fori_loop(0, Rc, combine_vmem_row, 0)
                 else:
-                    jax.lax.fori_loop(0, Rc, combine_vmem_row, 0)
-            else:
-                ysum = _unpack_y(pad_y[y_slabs[0]], c)  # [Rc, K, He]
-                for d in y_slabs[1:]:
-                    ysum = ysum + _unpack_y(pad_y[d], c)
-                r_live = (
-                    my_row0 + jax.lax.broadcasted_iota(jnp.int32, (Rc, 1, 1), 0)
-                ) < n_live
-                ysum = jnp.where(r_live, ysum, 0.0).astype(bf16).astype(f32)
-                ysc = ysum * pw[None]
-                nrm = jax.lax.rsqrt(
-                    jnp.mean(jnp.square(ysc), axis=-1, keepdims=True) + c.post_eps
-                )
-                ynorm = (ysc * nrm).astype(bf16).astype(f32)
-                wk_rc = (
-                    S["wk_s"][:, :, 0:1]
-                    if win == Rc
-                    else jnp.concatenate(
-                        [S["wk_s"][w_off + r, :, 0:1][None] for r in range(Rc)],
-                        axis=0,
+                    ysum = _unpack_y(pad_y[y_slabs[0]], c)  # [Rc, K, He]
+                    for d in y_slabs[1:]:
+                        ysum = ysum + _unpack_y(pad_y[d], c)
+                    r_live = (
+                        my_row0 + jax.lax.broadcasted_iota(jnp.int32, (Rc, 1, 1), 0)
+                    ) < n_live
+                    ysum = jnp.where(r_live, ysum, 0.0).astype(bf16).astype(f32)
+                    ysc = ysum * pw[None]
+                    nrm = jax.lax.rsqrt(
+                        jnp.mean(jnp.square(ysc), axis=-1, keepdims=True) + c.post_eps
                     )
-                )
-                u = jnp.sum(ynorm * wk_rc, axis=1)  # [Rc, He]
-                u_dst[...] = _pack_u(u, c)
+                    ynorm = (ysc * nrm).astype(bf16).astype(f32)
+                    wk_rc = (
+                        S["wk_s"][:, :, 0:1]
+                        if win == Rc
+                        else jnp.concatenate(
+                            [S["wk_s"][w_off + r, :, 0:1][None] for r in range(Rc)],
+                            axis=0,
+                        )
+                    )
+                    u = jnp.sum(ynorm * wk_rc, axis=1)  # [Rc, He]
+                    u_dst[...] = _pack_u(u, c)
+
+            if u_gate:
+                pl.when(my_live)(_combine_vy2)
+            else:
+                _combine_vy2()
         else:
             # pad_y rows stream through a ring of NB buffers of YP parts per row (tp / YP
             # sources each), NB - 1 parts in flight: one row ahead left the DMA latency
@@ -3371,7 +3401,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             ).start()
 
         if not (stream_u_in_combine or u_stream_h):
-            u_whole_start()
+            if u_gate:
+                pl.when(my_live)(u_whole_start)
+            else:
+                u_whole_start()
         # Release next-layer wqkvg refills now that u_ag remote sends are in flight,
         # overlapping them with u_ag receive waits + unpool_mv + f_ag.
         ws.flush()
@@ -3393,8 +3426,60 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             and Rc % RT == 0
             and ws.depth >= 2
         )
+
+        def _u_recv_relay(rk):
+            u_wait_recv(rk)
+            u_relay_start(rk)
+
+        def _u_recv_relay_h(h, rk):
+            u_wait_recv_h(h, rk)
+            u_relay_start_h(h, rk)
+
         with _scope("u_ag"):
-            if u_half_pipe:
+            if u_gate:
+                # Zero dead pad_u owner slots locally while live u_ag transfers are in
+                # flight; dead slots receive no remote writes and unpool_mv reads all R rows.
+                @pl.when(n_live < R)
+                def _zero_dead_pad_u():
+                    first_dead = (n_live + Rc - 1) // Rc
+                    z_slot = jnp.zeros(S["pad_u"].shape[1:], S["pad_u"].dtype)
+
+                    def _z_u(b, carry_):
+                        S["pad_u"][rob(b)] = z_slot
+                        return carry_
+
+                    jax.lax.fori_loop(first_dead, c.tp, _z_u, 0)
+
+                if u_stream_h:
+                    for h in (0, 1):
+                        for rk in (k1_u, k2_u, k3_u):
+                            pl.when(owner_live(rk))(
+                                functools.partial(_u_recv_relay_h, h, rk)
+                            )
+                    for h in (0, 1):
+                        for rk_p in (
+                            partner_u,
+                            jnp.bitwise_xor(k1_u, 1),
+                            jnp.bitwise_xor(k2_u, 1),
+                            jnp.bitwise_xor(k3_u, 1),
+                        ):
+                            pl.when(owner_live(rk_p))(
+                                functools.partial(u_wait_recv_h, h, rk_p)
+                            )
+                else:
+                    for rk in (k1_u, k2_u, k3_u):
+                        pl.when(owner_live(rk))(functools.partial(_u_recv_relay, rk))
+                    if not u_half_pipe:
+                        for rk_p in (
+                            partner_u,
+                            jnp.bitwise_xor(k1_u, 1),
+                            jnp.bitwise_xor(k2_u, 1),
+                            jnp.bitwise_xor(k3_u, 1),
+                        ):
+                            pl.when(owner_live(rk_p))(
+                                functools.partial(u_wait_recv, rk_p)
+                            )
+            elif u_half_pipe:
                 # Receive our 3 cross-chip peers in arrival order and launch the 3 D2D
                 # relays; overlap those relays with the first half of unpool_mv on our
                 # 4 already-ready same-core slots.
@@ -3517,10 +3602,16 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             )
 
                 _unpool_half(core_u)
-                u_wait_recv(partner_u)
-                u_wait_recv(jnp.bitwise_xor(k1_u, 1))
-                u_wait_recv(jnp.bitwise_xor(k2_u, 1))
-                u_wait_recv(jnp.bitwise_xor(k3_u, 1))
+                for rk_p in (
+                    partner_u,
+                    jnp.bitwise_xor(k1_u, 1),
+                    jnp.bitwise_xor(k2_u, 1),
+                    jnp.bitwise_xor(k3_u, 1),
+                ):
+                    if u_gate:
+                        pl.when(owner_live(rk_p))(functools.partial(u_wait_recv, rk_p))
+                    else:
+                        u_wait_recv(rk_p)
                 _unpool_half(other_u)
                 ws.refill(l, t0_u, nxt)
                 ws.refill(l, t1_u, nxt)
@@ -3786,11 +3877,16 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     u_finish()
                     padu = S["pad_u"]
                 else:
+                    u_live_fn = (
+                        (lambda m: owner_live(m))
+                        if (not coll.pair_ag or u_gate)
+                        else None
+                    )
                     padu, u_wait_send = coll.all_gather(
                         "u",
                         u_dst,
                         me,
-                        live=lambda m: owner_live(m),
+                        live=u_live_fn,
                         src_in_pad=bool(u_in_pad or _alias_u_padu(c)),
                         defer_send=True,
                     )

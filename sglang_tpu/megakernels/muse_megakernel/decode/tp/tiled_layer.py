@@ -238,6 +238,13 @@ def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):
 
         if not (c.fold_f and nxt is not None):
             if c.tiled_vmem_pads:
+                if k.coll_r_zero < k.R:
+                    z_dead_f = jnp.zeros(
+                        (k.R - k.coll_r_zero, S["pad_f"].shape[2]), S["pad_f"].dtype
+                    )
+                    dead_f_sl = pl.ds(k.coll_r_zero, k.R - k.coll_r_zero)
+                    for d_z in range(c.tp):
+                        S["pad_f"][d_z, dead_f_sl] = z_dead_f
                 if c.pipe_ag:
                     f_ag_args = ("f", S["f_send"], S["pad_f"], S["fag_tsems"])
                     hag_forward(*f_ag_args, 0, S["fag_ptsems"])
