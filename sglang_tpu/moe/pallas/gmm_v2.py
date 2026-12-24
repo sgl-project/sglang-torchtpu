@@ -478,6 +478,50 @@ class TileSizes:
     # > 0: also compile bodies for tile_m rounded down in steps of row_level rows; a tile runs the
     # smallest body covering its group's rows (ragged expert tails). Needs a single k step.
     row_level: int = 0
+    # Optional explicit sorted row tiers (in rows, each a multiple of size_lhs_sublane, ending at
+    # tile_m). Overrides uniform row_level stepping when non-empty so callers can pick tiers that
+    # avoid VREG spill cliffs (e.g. (80, 176, 272, 384)).
+    row_sizes: tuple[int, ...] = ()
+
+
+def resolve_row_sizes(tiles: TileSizes, size_lhs_sublane: int) -> list[int]:
+    """Return validated sorted M-tier row counts for single-K-step ragged dispatch.
+
+    Args:
+        tiles: Static GMM tile configuration (``tile_m``, ``row_level``, ``row_sizes``).
+        size_lhs_sublane: LHS sublane packing width in rows (e.g. 16 for bf16, 32 for fp8).
+
+    Returns:
+        Strictly increasing positive row counts ending at ``tiles.tile_m``; a
+        single-element ``[tiles.tile_m]`` means no ragged row-tier dispatch.
+    """
+    if tiles.row_sizes:
+        prev = 0
+        for r in tiles.row_sizes:
+            if not isinstance(r, int) or isinstance(r, bool):
+                raise TypeError(
+                    f"TileSizes.row_sizes entries must be ints, got {r!r} in {tiles.row_sizes}"
+                )
+            if r <= prev:
+                raise ValueError(
+                    f"TileSizes.row_sizes must be strictly increasing positive ints, got {tiles.row_sizes}"
+                )
+            if r % size_lhs_sublane != 0:
+                raise ValueError(
+                    f"TileSizes.row_sizes entry {r} must be a multiple of "
+                    f"size_lhs_sublane={size_lhs_sublane}"
+                )
+            prev = r
+        if tiles.row_sizes[-1] != tiles.tile_m:
+            raise ValueError(
+                f"TileSizes.row_sizes must end at tile_m={tiles.tile_m}, got {tiles.row_sizes}"
+            )
+        return list(tiles.row_sizes)
+    if tiles.row_level > 0:
+        return list(range(tiles.row_level, tiles.tile_m, tiles.row_level)) + [
+            tiles.tile_m
+        ]
+    return [tiles.tile_m]
 
 
 def recover_quant_block_size(size_k: int, num_blocks: int) -> int:
@@ -1164,15 +1208,14 @@ def inner_kernel(
     # Define matmul wrapper functions.
     @jax.named_scope("matmul_first_last")
     def matmul_first_last():
-        level = cfgs.tiles.row_level
-        if not level:
+        sizes = resolve_row_sizes(cfgs.tiles, cfgs.dims.size_lhs_sublane)
+        if len(sizes) == 1:
             _matmul(is_first_k_step=True, is_last_k_step=True)
             return
         gm_id = pl.program_id(1)
         m_start = metadata_ref.gm_id_to_m_offset[gm_id]
         m_end = metadata_ref.gm_id_to_m_offset[gm_id + 1]
         m_end_local = m_end - (m_start - m_start % cfgs.dims.size_lhs_sublane)
-        sizes = list(range(level, cfgs.tiles.tile_m, level)) + [cfgs.tiles.tile_m]
         for i, r in enumerate(sizes):
             lo = sizes[i - 1] if i else 0
             cond = (
@@ -1886,10 +1929,16 @@ def get_cost_estimate(cfgs: GmmConfigs):
 def get_scope_name(cfgs: GmmConfigs) -> str:
     dims = cfgs.dims
     tiles = cfgs.tiles
+    if tiles.row_sizes:
+        row_tag = f"-rs_{'_'.join(map(str, tiles.row_sizes))}"
+    elif tiles.row_level:
+        row_tag = f"-rl_{tiles.row_level}"
+    else:
+        row_tag = ""
     return (
         f"gmm_v2-g_{dims.size_group}-m_{dims.size_m}-k_{dims.size_k}-act_{cfgs.fuse_act}"
         f"-n_{dims.size_n}-tm_{tiles.tile_m}-tk_{tiles.tile_k}-tn_{tiles.tile_n}"
-        + (f"-rl_{tiles.row_level}" if tiles.row_level else "")
+        + row_tag
         + ("-pq" if cfgs.lhs_cfgs.lhs_is_quantized else "")
         + ("-lt" if cfgs.lhs_cfgs.row_tiles else "")
         + ("-ot" if cfgs.out_row_tiles else "")
@@ -2150,6 +2199,8 @@ def make_gmm_configs(
     tile_n = _dividing_tile_n(dims.size_n, tiles.tile_n)
     if tile_n != tiles.tile_n:
         tiles = dataclasses.replace(tiles, tile_n=tile_n)
+    # Fail-fast static validation of TileSizes.row_sizes / row_level.
+    resolve_row_sizes(tiles, dims.size_lhs_sublane)
     # A non-128-multiple N (e.g. GPT-OSS hidden = 2880) needs no caller padding:
     # the output is over-allocated to a 128-aligned width and sliced back (see
     # ``aligned_n`` below), and the partial final N tile's out-of-bounds RHS read

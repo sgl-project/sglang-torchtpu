@@ -417,5 +417,91 @@ class TestRhsPipelineBufferCount(CustomTestCase):
         self._assert_rhs_buffers(rhs_spec, expect_scale=True, expect_bias=True)
 
 
+@unittest.skipUnless(_HAS_GMM, _SKIP_REASON)
+class TestResolveRowSizes(CustomTestCase):
+    """Non-uniform TileSizes.row_sizes validation and scope-name encoding."""
+
+    def setUp(self):
+        super().setUp()
+        tpu7x_fp8_info = SimpleNamespace(
+            mxu_column_size=256,
+            num_lanes=128,
+            vmem_capacity_bytes=64 * _MiB,
+            fp8_ops_per_second=1,
+            get_sublane_tiling=lambda dtype: 16,
+        )
+        patcher = mock.patch.object(
+            gmm_v2.pltpu, "get_tpu_info", return_value=tpu7x_fp8_info
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_resolve_row_sizes_valid(self):
+        cases = (
+            (
+                gmm_v2.TileSizes(384, 4096, 2048, 0, (80, 176, 272, 384)),
+                16,
+                [80, 176, 272, 384],
+            ),
+            (gmm_v2.TileSizes(320, 4096, 4096, 80), 16, [80, 160, 240, 320]),
+            (gmm_v2.TileSizes(256, 4096, 2048, 0), 16, [256]),
+        )
+        for tiles, sublane, expected in cases:
+            with self.subTest(tiles=tiles, sublane=sublane):
+                self.assertEqual(gmm_v2.resolve_row_sizes(tiles, sublane), expected)
+
+    def test_resolve_row_sizes_invalid_value_raises(self):
+        bad_cases = (
+            (0, 176, 384),
+            (176, 80, 384),
+            (80, 80, 384),
+            (88, 176, 384),
+            (80, 176, 320),
+        )
+        for bad_row_sizes in bad_cases:
+            with (
+                self.subTest(bad_row_sizes=bad_row_sizes),
+                self.assertRaises(ValueError),
+            ):
+                gmm_v2.resolve_row_sizes(
+                    gmm_v2.TileSizes(384, 4096, 2048, 0, bad_row_sizes), 16
+                )
+
+    def test_resolve_row_sizes_invalid_type_raises(self):
+        for bad_row_sizes in ((80.0, 176, 272, 384), (True, 384)):
+            with (
+                self.subTest(bad_row_sizes=bad_row_sizes),
+                self.assertRaises(TypeError),
+            ):
+                gmm_v2.resolve_row_sizes(
+                    gmm_v2.TileSizes(384, 4096, 2048, 0, bad_row_sizes), 16
+                )
+
+    def test_scope_name_encodes_row_sizes(self):
+        lhs = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)
+        rhs = jax.ShapeDtypeStruct((256, 512, 8192), jnp.int32)
+        rhs_scale = jax.ShapeDtypeStruct((256, 16, 8192), jnp.bfloat16)
+        group_sizes = jax.ShapeDtypeStruct((256,), jnp.int32)
+        group_offset = jax.ShapeDtypeStruct((1,), jnp.int32)
+        cfgs = gmm_v2.make_gmm_configs(
+            lhs,
+            rhs,
+            rhs_scale,
+            None,
+            group_sizes,
+            group_offset,
+            tile_info=gmm_v2.TileSizes(384, 4096, 2048, 0, (80, 176, 272, 384)),
+            vmem_limit_bytes=64 * _MiB,
+            out_dtype=jnp.bfloat16,
+            acc_dtype=None,
+            maybe_quantize_lhs=True,
+            zero_initialize=False,
+            rhs_quant_dtype=jnp.float4_e2m1fn,
+            lhs_scale_per_row=True,
+            fuse_act="silu",
+        )
+        self.assertIn("-rs_80_176_272_384", gmm_v2.get_scope_name(cfgs))
+
+
 if __name__ == "__main__":
     unittest.main()
