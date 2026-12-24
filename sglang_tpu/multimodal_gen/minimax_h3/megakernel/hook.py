@@ -85,6 +85,7 @@ from torch import nn
 
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang_tpu.envs import envs
+from sglang_tpu.multimodal_gen import sp_adaln_shard
 from sglang_tpu.multimodal_gen.minimax_h3.megakernel import bounds, layout, pack
 
 logger = init_logger(__name__)
@@ -617,13 +618,7 @@ def _all_gather_tables(
     ``GroupCoordinator.all_gather``'s device path (dim 0), without its CPU
     shared-memory branch. ``out``: the ``[ranks * k, ...]`` result buffer,
     else a new one."""
-    from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
-
-    group = _shard_group()
-    if out is None:
-        out = local.new_empty((group.world_size * local.shape[0], *local.shape[1:]))
-    all_gather_single(out, local, group=group.device_group)
-    return out
+    return sp_adaln_shard.all_gather_sp(local, out, group=_shard_group())
 
 
 def _shard_probe(proj) -> torch.Tensor:
@@ -663,15 +658,9 @@ def _shard_adaln_projs(blocks, devices: int):
         tables = pack.adaln_tables([block.adaln_proj for block in blocks], probe)
     # No copy into a weight may still be running when its memory goes.
     pack._sync(probe.device)
-    kept = freed = 0
-    for index, block in enumerate(blocks):
-        for param in block.adaln_proj.parameters():
-            size = param.numel() * param.element_size()
-            if first <= index < end:
-                kept += size
-            else:
-                freed += size
-                param.data = torch.empty(0, dtype=param.dtype, device=param.device)
+    kept, freed = sp_adaln_shard.free_unowned_params(
+        [block.adaln_proj for block in blocks], first, end
+    )
     with torch.no_grad():
         local = pack.adaln_share(
             [block.adaln_proj for block in blocks[first:end]],
