@@ -44,7 +44,12 @@ from sglang_tpu.kv_free_fence import (
     assert_not_forward_write_target,
     deferred_dma_read,
 )
-from sglang_tpu.tpu_dma_hicache import NOOP_EVENT, CombinedFutureEvent, TransferEvent
+from sglang_tpu.tpu_dma_hicache import (
+    NOOP_EVENT,
+    CombinedFutureEvent,
+    TransferEvent,
+    page_major_tensors,
+)
 from sglang_tpu.unified_kv_pool import _SharedPagesAllocator
 
 logger = logging.getLogger(__name__)
@@ -64,6 +69,24 @@ def _check_kv_page_pool(name: PoolName) -> None:
         raise NotImplementedError(
             f"The TPU hybrid HiCache path does not offload the {name.value} pool."
         )
+
+
+def _page_unsharded_draft_sidecar(entry, host_group) -> None:
+    """Under decode context parallelism a draft that does not run DCP (DFlash
+    with its KV ring off) keeps an unsharded pool over the widened locs, while
+    its sidecar takes the target's page ids: page its host pool that way. The
+    page count tells it from a draft sharded like the target, as for packed
+    drafts."""
+    from sglang_tpu.kv_pool_host import TpuDMAHostKVPool
+
+    host = entry.host_pool
+    if entry.name != PoolName.DRAFT or not isinstance(host, TpuDMAHostKVPool):
+        return
+    draft = page_major_tensors(entry.device_pool)
+    target = page_major_tensors(host_group.anchor_entry.device_pool)
+    if draft and target and draft[0].shape[0] == target[0].shape[0]:
+        return
+    host.page_as_unsharded_draft(host_group.logical_size // host.page_size)
 
 
 class BatchGateCounter(BatchDoneCounter):
@@ -179,6 +202,7 @@ class TpuDMAHybridCacheController(HybridCacheController):
 
     def register_host_pool_entry(self, entry) -> None:
         _check_kv_page_pool(entry.name)
+        _page_unsharded_draft_sidecar(entry, self.mem_pool_host)
         super().register_host_pool_entry(entry)
         # Draft sidecar KV is consumed by the draft model's forward, whose
         # CompiledForwardShim gates on the draft pool's own transfer counter.

@@ -3113,6 +3113,76 @@ class TestDcpDraftHostPoolPartitioning(unittest.TestCase):
             list(range(16, 24)), list(range(24, 32))
         )
 
+    def _register_draft_sidecar(self, *, draft_pages: int):
+        """The target's host pool, then a DFlash draft sidecar as core builds it
+        (its own host pool over the target's logical size), registered on the
+        TPU hybrid controller."""
+        from unittest.mock import MagicMock, patch
+
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+        from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+        from sglang_tpu.kv_pool_host import TpuDMAHostKVPool
+        from sglang_tpu.tpu_dma_hybrid_cache_controller import (
+            TpuDMAHybridCacheController,
+        )
+
+        target = self._make_pool(num_pages=33, page_size=16, layers=2)
+        draft = self._make_pool(num_pages=draft_pages, page_size=16, layers=1)
+        draft.register_layer_transfer_counter = MagicMock()
+        engines = {}
+
+        def fake_create(io_backend, dev_pool, page_num, *, draft_pools=()):
+            engines[id(dev_pool)] = MagicMock()
+            return engines[id(dev_pool)]
+
+        with (
+            patch(
+                "sglang_tpu.kv_pool_host.create_tpu_dma_kv_transfer",
+                side_effect=fake_create,
+            ),
+            patch(
+                "sglang_tpu.kv_pool_host.host_memory_preflight",
+                return_value=(0, 10**12),
+            ),
+        ):
+            kw = dict(host_size=0, page_size=128, layout="page_first_fused")
+            target_host = TpuDMAHostKVPool(target, host_to_device_ratio=2.0, **kw)
+            group = HostPoolGroup(
+                [PoolEntry(PoolName.KV, target_host, target, lambda x: x, True)]
+            )
+            draft_host = TpuDMAHostKVPool(
+                draft,
+                host_to_device_ratio=group.logical_size / draft.size,
+                pool_label="draft",
+                **kw,
+            )
+        controller = object.__new__(TpuDMAHybridCacheController)
+        controller.mem_pool_host = group
+        controller.enable_storage = False
+        controller.storage_backend = None
+        controller.extra_host_mem_release_queues = {}
+        controller.layer_done_counter = object()
+        controller.register_host_pool_entry(
+            PoolEntry(PoolName.DRAFT, draft_host, draft, lambda x: x)
+        )
+        return draft_host, draft, engines[id(draft)]
+
+    def test_unsharded_dcp_draft_sidecar_copies_each_widened_pages_token_pages(self):
+        host, draft, engine = self._register_draft_sidecar(draft_pages=33 * 8)
+        dev_idx = torch.arange(2 * 128, 3 * 128)
+        host_idx = torch.arange(3 * 128, 4 * 128)
+        host.backup_from_device_all_layer(draft, host_idx, dev_idx, "raiden")
+        engine.backup.assert_called_once_with(list(range(16, 24)), list(range(24, 32)))
+        host.load_all_layer(draft, host_idx, torch.arange(5 * 128, 6 * 128))
+        engine.load.assert_called_once_with(list(range(24, 32)), list(range(40, 48)))
+
+    def test_sharded_dcp_draft_sidecar_keeps_the_target_pages(self):
+        host, draft, engine = self._register_draft_sidecar(draft_pages=33)
+        dev_idx = torch.arange(2 * 128, 3 * 128)
+        host_idx = torch.arange(3 * 128, 4 * 128)
+        host.backup_from_device_all_layer(draft, host_idx, dev_idx, "raiden")
+        engine.backup.assert_called_once_with([2], [3])
+
 
 if __name__ == "__main__":
     unittest.main()

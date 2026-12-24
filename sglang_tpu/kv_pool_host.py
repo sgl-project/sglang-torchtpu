@@ -407,6 +407,8 @@ class TpuDMAHostKVPool(HostKVCache):
     # and the packed drafts' own engine when their pages differ from the target's.
     _dcp_pages: int = 1
     draft_transfer: Optional[TpuDMAKVTransfer] = None
+    # The device pool is itself an unsharded draft (page_as_unsharded_draft).
+    _unsharded_draft: bool = False
 
     def __init__(
         self,
@@ -491,6 +493,34 @@ class TpuDMAHostKVPool(HostKVCache):
         """Widened page ids -> the draft's token page ids, in order."""
         f = self._dcp_pages
         return [page * f + j for page in pages for j in range(f)]
+
+    def page_as_unsharded_draft(self, target_host_pages: int) -> None:
+        """Copy the device pool as an unsharded draft.
+
+        A HiCache draft sidecar (DFlash with its KV ring off) takes the target's
+        host and device page ids, but under decode context parallelism its own
+        device pool pages the widened locs at the physical page size: like a
+        packed unsharded draft, each widened page is dcp_size of its token pages
+        on both sides (``_draft_pages``).
+        """
+        if self._dcp_pages <= 1:
+            return
+        if self.page_num < target_host_pages * self._dcp_pages:
+            raise ValueError(
+                f"HiCache {self.pool_label} host pool holds {self.page_num} token "
+                f"pages, fewer than the {target_host_pages * self._dcp_pages} of the "
+                f"target's {target_host_pages} widened host pages."
+            )
+        self._unsharded_draft = True
+        logger.info(
+            "HiCache %s host pool copies %d token pages per widened page.",
+            self.pool_label,
+            self._dcp_pages,
+        )
+
+    def _own_pages(self, pages: List[int]) -> List[int]:
+        """Widened page ids -> the device pool's own engine page ids."""
+        return self._draft_pages(pages) if self._unsharded_draft else pages
 
     def _init_pages(
         self,
@@ -690,7 +720,9 @@ class TpuDMAHostKVPool(HostKVCache):
             device_pages = self._device_page_translator(device_pages)
         if self._host_page_translator is not None:
             host_pages = self._host_page_translator(host_pages)
-        event = self.transfer.backup(device_pages, host_pages)
+        event = self.transfer.backup(
+            self._own_pages(device_pages), self._own_pages(host_pages)
+        )
         if self.draft_transfer is None:
             return event
         draft = self.draft_transfer.backup(
@@ -710,7 +742,9 @@ class TpuDMAHostKVPool(HostKVCache):
             host_pages = self._host_page_translator(host_pages)
         if self._device_page_translator is not None:
             device_pages = self._device_page_translator(device_pages)
-        event = self.transfer.load(host_pages, device_pages)
+        event = self.transfer.load(
+            self._own_pages(host_pages), self._own_pages(device_pages)
+        )
         if self.draft_transfer is None:
             return event
         draft = self.draft_transfer.load(
