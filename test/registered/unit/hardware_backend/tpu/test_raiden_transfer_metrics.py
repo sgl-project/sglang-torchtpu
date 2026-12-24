@@ -1,9 +1,13 @@
 """CPU tests for Raiden KV transfer metrics."""
 
 import inspect
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
+
+import pytest
+import torch
 
 import sglang.srt.observability.req_time_stats as rts
 from sglang.srt.disaggregation.base.conn import KVPoll, KVTransferMetric
@@ -11,7 +15,9 @@ from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixi
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import patches
-from sglang_tpu.disaggregation.raiden.conn import RaidenKVSender
+from sglang_tpu.disaggregation.raiden.common import RaidenKVCacheGroups
+from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager, RaidenKVSender
+from sglang_tpu.disaggregation.raiden.pool_transfer import RaidenPoolTransfer
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -176,6 +182,376 @@ class TestPrefillTransferStageEndsAtRaidenFinish(CustomTestCase):
         falls back to the poll time."""
         source = inspect.getsource(self.shared_poll)
         self.assertIn("req.time_stats.set_prefill_kv_transfer_finish_time()", source)
+
+
+def _make_minimal_pipeline_transfer(
+    *,
+    page_size: int = 256,
+    max_transfer_pages: int = 64,
+    stripe=None,
+    has_side: bool = True,
+    owns_pages: bool = True,
+):
+    transfer = object.__new__(RaidenPoolTransfer)
+    transfer.lock = threading.RLock()
+    transfer.admission = Mock()
+    transfer.producer = True
+    transfer.rank = 0
+    transfer.workers = 8
+    transfer.stage_tp = 1
+    transfer.head_shard = None
+    transfer.stripe = stripe
+    transfer.early_parts = False
+    transfer.stage_parts = False
+    transfer.max_transfer_pages = max_transfer_pages
+    transfer.pools = [{"tag": "fa.l0", "block_stride_bytes": 1 << 20}]
+    transfer.tensors = [torch.empty((4, 1 << 18), dtype=torch.float32)]
+    transfer.draft_kv_heads = None
+    transfer.draft_swa_kv_heads = None
+    transfer.engine = object()
+    transfer.unit = SimpleNamespace(data_name="prefill")
+    transfer.unit_fields = {"data_name": "prefill"}
+    transfer.controller = "127.0.0.1:9000"
+    transfer.client = Mock()
+    transfer.ring = None
+    transfer.side = (
+        SimpleNamespace(
+            family=SimpleNamespace(
+                count_key="swa",
+                controller_key="swa_controller",
+                unit_key="swa_unit",
+                twin_req_id=lambda req_id: f"swa:{req_id}",
+                twin_uuid=lambda req_id: 99,
+                spans=lambda *_args, **_kwargs: [],
+                label="sliding-window",
+            ),
+            controller="127.0.0.1:9001",
+            unit=SimpleNamespace(data_name="prefill-swa"),
+            unit_fields={"data_name": "prefill-swa"},
+            client=Mock(),
+            tags=["swa.l0"],
+            registered=set(),
+            ring_registered=set(),
+            ring_empty=set(),
+            settled=set(),
+            book=Mock(),
+        )
+        if has_side
+        else None
+    )
+    transfer.sent = {}
+    transfer.early = {}
+    transfer.stage = {}
+    transfer.replies = {}
+    transfer.release_requests = {}
+    transfer.receives = {}
+    transfer.cleared = set()
+    transfer.done_send = set()
+    transfer.done_recv = set()
+    transfer.failed = set()
+    transfer.retired = set()
+    transfer._transferred_page_counts = {}
+    mgr = Mock()
+    mgr.pp_rank = 0
+    mgr.pp_size = 8
+    mgr.attn_tp_rank = 0
+    mgr.attn_tp_size = 1
+    mgr._timeout_s = 60.0
+    mgr._state_lock = threading.Lock()
+    mgr._aborted = set()
+    mgr.kv_args = SimpleNamespace(page_size=page_size, total_kv_head_num=8)
+    mgr._send_multipart_locked = Mock()
+    transfer.manager = mgr
+    transfer._owns_pages = lambda full, room: bool(full) and owns_pages
+    return transfer
+
+
+def _make_pipeline_mgr(
+    transfer: RaidenPoolTransfer,
+    *,
+    kv_item_lens_sum: int = 1 << 20,
+    state_item_lens_sum: int = 3 << 20,
+) -> RaidenKVManager:
+    mgr = object.__new__(RaidenKVManager)
+    mgr._pipeline = transfer
+    mgr._status_lock = threading.Lock()
+    mgr.request_status = {}
+    mgr.failure_lock = threading.Lock()
+    mgr.failure_records = {}
+    mgr.deferred_bootstrap = None
+    mgr._staging_ctx = None
+    mgr._maybe_ack_drained_abort = lambda r: None
+    mgr.kv_item_lens_sum = kv_item_lens_sum
+    mgr.state_item_lens_sum = state_item_lens_sum
+    mgr.get_kv_replica_factor = lambda: 1
+    mgr.mark_room_cleared = lambda r: None
+    mgr.clear_room = lambda r: transfer.clear(r)
+    return mgr
+
+
+@pytest.mark.parametrize(
+    ("total_full", "prefix_pages", "max_transfer_pages", "side_pages", "expected_full"),
+    [
+        # Cold miss: all 150 pages sliced into 64 + 64 + 22 closing.
+        (150, 0, 64, 9, 150),
+        # Partial decode radix hit: skip 100 pages, move 50 closing pages.
+        (150, 100, 64, 9, 50),
+        # Partial hit still exceeding part cap: skip 50, move 150 (64 + 64 + 22).
+        (200, 50, 64, 9, 150),
+        # 100% decode full-KV hit: 0 full pages, 9 SWA pages still move.
+        (150, 150, 64, 9, 0),
+    ],
+)
+def test_pipeline_transfer_metric_counts_post_skip_pages_after_clear(
+    total_full, prefix_pages, max_transfer_pages, side_pages, expected_full
+):
+    room = 42
+    page_size = 256
+    transfer = _make_minimal_pipeline_transfer(
+        page_size=page_size, max_transfer_pages=max_transfer_pages
+    )
+    transfer.replies[room] = {
+        "tcp://127.0.0.1:40000": {
+            "attn_tp_size": 8,
+            "prefix_len": prefix_pages * page_size,
+            "ring": False,
+        }
+    }
+    full_blocks = list(range(total_full))
+    side_blocks = list(range(side_pages))
+
+    with (
+        patch(
+            "sglang_tpu.disaggregation.raiden.pool_transfer.part_spans",
+            return_value=[],
+        ),
+        patch(
+            "sglang_tpu.disaggregation.raiden.pool_transfer.pool_side_engine.register_twin"
+        ),
+        patch(
+            "sglang_tpu.disaggregation.raiden.pool_transfer.pool_ring_engine.register"
+        ),
+        patch(
+            "sglang_tpu.disaggregation.raiden.pool_transfer.pool_side_engine.settle_half",
+            return_value=False,
+        ),
+    ):
+        transfer.close_early(room, full_blocks, side_blocks)
+
+    mgr = _make_pipeline_mgr(
+        transfer, kv_item_lens_sum=1 << 20, state_item_lens_sum=3 << 20
+    )
+
+    sender = object.__new__(RaidenKVSender)
+    sender.kv_mgr = mgr
+    sender.bootstrap_room = room
+    sender.conclude_state = KVPoll.Success
+    sender._transfer_metric = KVTransferMetric()
+    # Simulate pre-skip count recorded during RaidenKVSender.send().
+    sender._transfer_num_kv_indices = total_full
+    sender._transfer_num_state_indices = side_pages
+    sender._transfer_start_time = None
+
+    # Scheduler clears sender BEFORE reading get_transfer_metric() (prefill.py:1517-1543).
+    sender.clear()
+    metric = sender.get_transfer_metric()
+    assert metric.transfer_total_bytes == (
+        expected_full * (1 << 20) + side_pages * (3 << 20)
+    )
+    # Subsequent clear() / take is idempotent and does not clobber latched counts.
+    sender.clear()
+    assert sender.get_transfer_metric().transfer_total_bytes == (
+        expected_full * (1 << 20) + side_pages * (3 << 20)
+    )
+
+
+@pytest.mark.parametrize("call_poll_first", [False, True])
+def test_pipeline_sender_snapshot_idempotent_across_poll_and_clear(call_poll_first):
+    room = 99
+    transfer = _make_minimal_pipeline_transfer()
+    transfer._transferred_page_counts[room] = [12, 8]
+
+    mgr = _make_pipeline_mgr(
+        transfer, kv_item_lens_sum=1 << 20, state_item_lens_sum=5 << 20
+    )
+    mgr.is_dummy_cp_rank = False
+    mgr._drain_engine = lambda: None
+    mgr.check_status = lambda r: KVPoll.Transferring
+    mgr.is_failed = lambda r: False
+    mgr.is_send_done = lambda r: True
+    mgr.send_done_time = lambda r: 15.0
+
+    sender = object.__new__(RaidenKVSender)
+    sender.kv_mgr = mgr
+    sender.bootstrap_room = room
+    sender.conclude_state = None
+    sender._transfer_metric = KVTransferMetric()
+    sender._transfer_num_kv_indices = 300
+    sender._transfer_num_state_indices = 8
+    sender._transfer_start_time = 10.0
+
+    if call_poll_first:
+        assert sender.poll() == KVPoll.Success
+    sender.clear()
+    metric = sender.get_transfer_metric()
+    assert metric.transfer_total_bytes == 12 * (1 << 20) + 8 * (5 << 20)
+
+
+def test_pipeline_aborted_before_registration_reports_zero_bytes():
+    room = 77
+    transfer = _make_minimal_pipeline_transfer()
+    mgr = _make_pipeline_mgr(
+        transfer, kv_item_lens_sum=1 << 20, state_item_lens_sum=3 << 20
+    )
+
+    sender = object.__new__(RaidenKVSender)
+    sender.kv_mgr = mgr
+    sender.bootstrap_room = room
+    sender.conclude_state = KVPoll.Failed
+    sender._transfer_metric = KVTransferMetric()
+    sender._transfer_num_kv_indices = 400
+    sender._transfer_num_state_indices = 9
+    sender._transfer_start_time = None
+
+    sender.clear()
+    assert sender.get_transfer_metric().transfer_total_bytes == 0
+
+
+@pytest.mark.parametrize(
+    ("stripe", "owns_pages", "num_pages", "expected_full"),
+    [
+        (None, True, 10, 10),
+        (None, False, 10, 0),
+        ((0, 4), True, 10, 3),
+        ((1, 4), True, 10, 3),
+        ((2, 4), True, 10, 2),
+        ((3, 4), True, 10, 2),
+    ],
+)
+def test_pipeline_register_blocks_respects_stripe_and_ownership(
+    stripe, owns_pages, num_pages, expected_full
+):
+    room = 55
+    transfer = _make_minimal_pipeline_transfer(
+        stripe=stripe, has_side=False, owns_pages=owns_pages
+    )
+    transfer.replies[room] = {
+        "tcp://127.0.0.1:40000": {"attn_tp_size": 1, "prefix_len": 0, "ring": False}
+    }
+    with (
+        patch(
+            "sglang_tpu.disaggregation.raiden.pool_transfer.part_spans",
+            return_value=[],
+        ),
+        patch(
+            "sglang_tpu.disaggregation.raiden.pool_transfer.pool_ring_engine.register"
+        ),
+    ):
+        ok = transfer._register_blocks(
+            room,
+            req_id=str(room),
+            uuid=room,
+            full=list(range(num_pages)),
+            side=[],
+            with_side=False,
+        )
+    assert ok is True
+    assert transfer.take_transferred_page_counts(room) == (expected_full, 0)
+
+
+@pytest.mark.parametrize(
+    ("num_target_swa", "num_draft_swa", "expected_state_item_lens_sum"),
+    [
+        # PP0: 5 target FP8 SWA layers (0.5 MiB/page each) -> 2.5 MiB/page.
+        (5, 0, 5 * (512 << 10)),
+        # PP1..PP6: 6 target FP8 SWA layers -> 3.0 MiB/page.
+        (6, 0, 6 * (512 << 10)),
+        # PP7: 5 target FP8 SWA + 5 draft BF16 SWA (1.0 MiB/page each) -> 7.5 MiB/page.
+        (5, 5, 5 * (512 << 10) + 5 * (1 << 20)),
+    ],
+)
+def test_set_kv_caches_state_item_lens_sum_includes_draft_swa_without_double_count(
+    num_target_swa, num_draft_swa, expected_state_item_lens_sum
+):
+    mgr = object.__new__(RaidenKVManager)
+    mgr._pipeline_enabled = False
+    mgr._pipeline = None
+    mgr._engine = object()
+    mgr.kv_item_lens_sum = 2 * (512 << 10)
+    # Upstream kv_args.state_item_lens only includes target SWA layers.
+    mgr.state_item_lens_sum = num_target_swa * (512 << 10)
+
+    target_swa = [
+        torch.empty((2, 512 << 10), dtype=torch.uint8) for _ in range(num_target_swa)
+    ]
+    draft_swa = [
+        torch.empty((2, 1 << 20), dtype=torch.uint8) for _ in range(num_draft_swa)
+    ]
+    full = [torch.empty((2, 512 << 10), dtype=torch.uint8) for _ in range(2)]
+    groups = RaidenKVCacheGroups(
+        full=full,
+        swa=target_swa + draft_swa,
+        full_layer_ids=[0, 1],
+        swa_layer_ids=list(range(num_target_swa)) + list(range(num_draft_swa)),
+        num_draft_swa=num_draft_swa,
+    )
+    with patch(
+        "sglang_tpu.disaggregation.raiden.conn.kv_layout_of", return_value="fused"
+    ):
+        mgr.set_kv_caches(groups)
+
+    assert mgr.state_item_lens_sum == expected_state_item_lens_sum
+    # Outside pipeline mode, take_pipeline_transferred_page_counts returns None.
+    assert mgr.take_pipeline_transferred_page_counts(123) is None
+
+
+def test_pipeline_close_early_before_pipeline_req_counts_post_skip_after_close_again():
+    """PP stages commonly call close_early() before Decode's PIPELINE_REQ
+    arrives; _close_again() must re-slice by prefix_len before _register_blocks
+    records transferred pages."""
+    room = 108
+    page_size = 256
+    transfer = _make_minimal_pipeline_transfer(
+        page_size=page_size, max_transfer_pages=64
+    )
+    full_blocks = list(range(180))
+    side_blocks = list(range(9))
+
+    # Stage closes early before Decode sends PIPELINE_REQ -> nothing registered yet.
+    transfer.close_early(room, full_blocks, side_blocks)
+    assert transfer._transferred_page_counts == {}
+
+    # Decode arrives naming a 100-page prefix -> _close_again re-slices to 80 pages
+    # (one 64-page part + 16-page closing transfer).
+    transfer.replies[room] = {
+        "tcp://127.0.0.1:40000": {
+            "attn_tp_size": 8,
+            "prefix_len": 100 * page_size,
+            "ring": False,
+        }
+    }
+    with (
+        patch(
+            "sglang_tpu.disaggregation.raiden.pool_transfer.part_spans",
+            return_value=[],
+        ),
+        patch(
+            "sglang_tpu.disaggregation.raiden.pool_transfer.pool_side_engine.register_twin"
+        ),
+        patch(
+            "sglang_tpu.disaggregation.raiden.pool_transfer.pool_ring_engine.register"
+        ),
+        patch(
+            "sglang_tpu.disaggregation.raiden.pool_transfer.pool_side_engine.settle_half",
+            return_value=False,
+        ),
+    ):
+        transfer._close_again(room)
+        for part in transfer.early.get(room, {}).get("parts", []):
+            transfer._reply_part(room, part)
+        transfer._reply(room)
+
+    assert transfer.take_transferred_page_counts(room) == (80, 9)
 
 
 if __name__ == "__main__":

@@ -360,12 +360,18 @@ class DramOffloadChannel:
             for req_id, done in self._reads.items()
         )
 
+    def has_pending_host_reads(self) -> bool:
+        """Fast check for whether any native host read is currently in flight."""
+        return bool(self._read_transfers)
+
     def pending_host_reads_locked(self) -> List[str]:
         return [req_id for req_id, done in self._reads.items() if done is None]
 
     def drain_host_reads(self) -> None:
         # HiCache's wrapper is the sole native-report owner; it caches reports
         # for push and recall alike. Never poll its manager directly.
+        if not self._read_transfers:
+            return
         with self._lock:
             pending = self.pending_host_reads_locked()
             if not pending:
