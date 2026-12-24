@@ -64,8 +64,16 @@ TOL_MEAN_REL = (6e-3, 1.3e-2)  # mean of the per-row relative errors
 # this step's K/V read back from the pool; fp8 pools flip a rounding when the input moves
 TOL_KV_REL = {"fused": (1e-3, 1e-2), "sal": (1e-3, 1e-2), "sal_fp8": (1e-2, 6e-2)}
 TOL_HID_REL = 1e-2  # final norm, computed from the captured last-layer stream
-# biased router scores closer than this to the top-k boundary may legitimately flip
-NEAR_TIE = 2e-3
+# Biased router scores closer than this to the top-k boundary may legitimately flip. The
+# kernel routes on its own post-attention stream. With the SAL KV pools (sal, sal_fp8) it
+# dropped experts up to 3.0e-3 inside the boundary for one up to 1.5e-3 outside (measured
+# on the c2q8 cases, layer 4).
+NEAR_TIE = 5e-3
+# Near-tie flips are rare: at most 3 of 16 checked rows in a layer, 25 flips over the 50
+# layer records of a run (measured). A router score that drifts as a whole flips most rows
+# that have a candidate inside the window, so a layer may explain at most this many rows
+# as flips, or a quarter of its checked rows if that is more.
+MAX_ROUTE_FLIPS = 3
 # --ep: the EP megakernel and its weight layout (set once by main, before any weight is built)
 _EP = False
 # where the reference dequantizes and runs the experts (the prefill test: the rank's TPU)
@@ -1305,12 +1313,14 @@ def check_layer(
         "ref_rms": float(want.pow(2).mean().sqrt()),
         "kv_max_rel": float(kv_rel.max()),
         "route_flips": len(flips),
+        "route_flip_budget": max(MAX_ROUTE_FLIPS, len(rows) // 4),
         "route_double_flips": double_flips,  # rows two near-tie swaps explain
         "route_unexplained": unexplained,
         "ref_s": round(time.time() - t0, 1),
     }
     res["ok"] = bool(
         not unexplained
+        and res["route_flips"] <= res["route_flip_budget"]
         and res["max_row_rel"] <= tol_row
         and res["mean_row_rel"] <= TOL_MEAN_REL[forced]
         and res["kv_max_rel"] <= TOL_KV_REL[case.kv][forced]
