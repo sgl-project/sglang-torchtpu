@@ -526,7 +526,9 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             }
         per_src_rsems = {}
         if "u_rsems" in S:
-            per_src_rsems["u"] = S["u_rsems"]
+            per_src_rsems["u"] = (
+                S["u_rsems"].at[0] if S["u_rsems"].ndim == 2 else S["u_rsems"]
+            )
         if "pool_per_src_rsems" in S:
             per_src_rsems["pool"] = S["pool_per_src_rsems"]
         coll = Coll(
@@ -2034,12 +2036,17 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 else S["u_send"]
             )
             partner_u = jnp.bitwise_xor(me, 1)
+            u_rsem_me = (
+                S["u_rsems"].at[0, me]
+                if S["u_rsems"].ndim == 2
+                else S["u_rsems"].at[me]
+            )
             for _ in range(3):
                 pltpu.make_async_remote_copy(
                     src_ref=u_src,
                     dst_ref=S["pad_u"].at[me],
                     send_sem=S["coll_ssems"].at[ik_u],
-                    recv_sem=S["u_rsems"].at[me],
+                    recv_sem=u_rsem_me,
                     device_id=(me,),
                 ).wait_send()
             for _ in range(4):
@@ -2047,7 +2054,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     src_ref=u_src,
                     dst_ref=S["pad_u"].at[me],
                     send_sem=S["pair_ssems"].at[ik_u],
-                    recv_sem=S["u_rsems"].at[me],
+                    recv_sem=u_rsem_me,
                     device_id=(partner_u,),
                 ).wait_send()
 
