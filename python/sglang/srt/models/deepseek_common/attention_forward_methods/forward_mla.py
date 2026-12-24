@@ -152,12 +152,24 @@ def _apply_attention_output_gate(module, attn_output, gate):
     )
 
 
-def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_indices):
-    if attention_output_gate is not None:
-        attn_bmm_output = _apply_attention_output_gate(
-            module, attn_bmm_output, attention_output_gate
-        )
-    output, _ = module.o_proj(attn_bmm_output)
+def _finish_absorb_output(
+    module,
+    attn_bmm_output,
+    attention_output_gate,
+    topk_indices,
+    *,
+    fused_output: Optional[torch.Tensor] = None,
+):
+    if fused_output is not None:
+        output = fused_output
+    else:
+        if attention_output_gate is not None:
+            attn_bmm_output = _apply_attention_output_gate(
+                module, attn_bmm_output, attention_output_gate
+            )
+        output, _ = module.o_proj(attn_bmm_output)
+    if getattr(module, "loop_return_topk", False):
+        return output, topk_indices
     if module.next_skip_topk is None:
         return output
     return output, topk_indices if module.next_skip_topk else None
@@ -440,6 +452,24 @@ class DeepseekMLAForwardMixin:
         q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
         return q, q_pe, k, k_pe
 
+    def _padded_q_backend(
+        self: DeepseekV2AttentionMLA, forward_batch: ForwardBatch, num_tokens: int
+    ):
+        """Seam: the attention backend iff it builds this batch's query itself.
+
+        Such a backend's ``build_padded_query_and_key`` ropes the raw q_pe and absorbs
+        W_UK into a zero-padded query in its own layout, so the bmm and the q rope below
+        are skipped; k_pe is roped as usual unless it returns k_pe roped. None here; a
+        platform plugin hooks in.
+        """
+        return None
+
+    def _try_fused_vc_o_proj(
+        self: DeepseekV2AttentionMLA, attn_output: torch.Tensor
+    ) -> Optional[torch.Tensor]:
+        """Seam: fused W_UV + o_proj on platforms whose plugin registers one."""
+        return None
+
     def forward_absorb_prepare(
         self: DeepseekV2AttentionMLA,
         positions: torch.Tensor,
@@ -697,6 +727,14 @@ class DeepseekMLAForwardMixin:
             born_q_backend = self._q8kv8_born_fp8_q_backend(
                 forward_batch, llama_4_scaling
             )
+        padded_q_backend = None
+        if (
+            q_nope_out_alt is None
+            and fusion_plan is None
+            and not q_replicate_active
+            and born_q_backend is None
+        ):
+            padded_q_backend = self._padded_q_backend(forward_batch, q_nope.shape[0])
         if q_nope_out_alt is not None:
             q_nope_out = q_nope_out_alt
         elif q_replicate_active:
@@ -723,6 +761,9 @@ class DeepseekMLAForwardMixin:
             # Born-fp8 q: skip the bf16 absorbed bmm entirely; the fused
             # bmm+concat+cast kernel (launched after rope below) writes the
             # fp8 q directly into the q8kv8 backend buffer.
+            q_nope_out = None
+        elif padded_q_backend is not None:
+            # Built with the q rope, after it below.
             q_nope_out = None
         else:
             kv_b_lora = kv_b_lora_correction(self)
@@ -802,7 +843,23 @@ class DeepseekMLAForwardMixin:
                 )
 
         fuse_rope_for_trtllm_mla = self._fuse_rope_for_trtllm_mla(forward_batch)
-        if (
+        if padded_q_backend is not None:
+            q_nope_out, roped_k_pe = padded_q_backend.build_padded_query_and_key(
+                q=q,
+                k_pe=k_pe,
+                w_kc=self.w_kc,
+                positions=positions,
+                rotary_emb=self.rotary_emb,
+            )
+            if roped_k_pe is None:
+                # rotary_emb ropes k_pe; its roped q_pe is unused (the kernel ropes q).
+                _, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+            else:
+                k_pe = roped_k_pe
+            q_pe = q_nope_out[
+                ..., self.kv_lora_rank : self.kv_lora_rank + self.qk_rope_head_dim
+            ]
+        elif (
             self.rotary_emb is not None
             and not fuse_rope_for_trtllm_mla
             # Already applied at the q-prep/indexer overlap fork.
@@ -1117,6 +1174,21 @@ class DeepseekMLAForwardMixin:
             from sglang.srt.lora.dense import mla_correction
 
             _kvb_v = mla_correction.prepare_v_correction(self, attn_output)
+
+        if (
+            attention_output_gate is None
+            and kv_b_lora is None
+            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+        ):
+            fused_o_proj = self._try_fused_vc_o_proj(attn_output)
+            if fused_o_proj is not None:
+                return _finish_absorb_output(
+                    self,
+                    None,
+                    attention_output_gate,
+                    topk_indices,
+                    fused_output=fused_o_proj,
+                )
 
         attn_bmm_output = self.project_mla_values(attn_output, zero_allocator)
         if _SGLANG_EXPERIMENTAL_LORA_OPTI:

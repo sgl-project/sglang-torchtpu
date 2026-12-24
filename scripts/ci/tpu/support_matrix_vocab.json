@@ -100,6 +100,9 @@
     "glm-5.3-flash": {
       "name": "GLM-5.3-Flash"
     },
+    "glm-loop": {
+      "name": "GLM LoopLM (glm_loop)"
+    },
     "wan2.2-ti2v-5b": {
       "name": "Wan2.2-TI2V-5B"
     }

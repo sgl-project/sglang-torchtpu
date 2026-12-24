@@ -209,6 +209,8 @@ def is_deepseek_dsa(config) -> bool:
             "GlmMoeDsaForCausalLMNextN",
             "Glm5NextForConditionalGenerationNextN",
             "Glm5NextForConditionalGeneration",
+            "GlmLoopForConditionalGeneration",
+            "GlmLoopForConditionalGenerationNextN",
             "LongcatFlashForCausalLM",
             "LongcatFlashForCausalLMNextN",
             "Xing4_0ForCausalLM",
@@ -1236,6 +1238,14 @@ class ModelConfig:
             self.hf_text_config.num_nextn_predict_layers = 1
             self.hf_text_config.linear_attn_config = None
 
+        if (
+            is_draft_model
+            and self.hf_config.architectures[0] == "GlmLoopForConditionalGeneration"
+        ):
+            self.hf_config.architectures[0] = "GlmLoopForConditionalGenerationNextN"
+            self.hf_text_config.architectures = list(self.hf_config.architectures)
+            self.hf_text_config.num_nextn_predict_layers = 1
+
         if is_draft_model and self.hf_config.architectures[0] in [
             "GlmOcrForConditionalGeneration",
         ]:
@@ -1569,6 +1579,8 @@ class ModelConfig:
             or "GlmMoeDsaForCausalLMNextN" in self.hf_config.architectures
             or "Glm5NextForConditionalGeneration" in self.hf_config.architectures
             or "Glm5NextForConditionalGenerationNextN" in self.hf_config.architectures
+            or "GlmLoopForConditionalGeneration" in self.hf_config.architectures
+            or "GlmLoopForConditionalGenerationNextN" in self.hf_config.architectures
             or "LongcatFlashForCausalLM" in self.hf_config.architectures
             or "LongcatFlashForCausalLMNextN" in self.hf_config.architectures
             or "HYV4ForCausalLM" in self.hf_config.architectures
@@ -2634,6 +2646,7 @@ multimodal_model_archs = [
     "Glm4vForConditionalGeneration",
     "Glm4vMoeForConditionalGeneration",
     "Glm5NextForConditionalGeneration",
+    "GlmLoopForConditionalGeneration",
     "GlmOcrForConditionalGeneration",
     "GlmAsrForConditionalGeneration",
     "GlmImageForConditionalGeneration",

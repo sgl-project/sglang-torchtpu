@@ -371,6 +371,10 @@ def _modules_with_quant_method(model: nn.Module):
         # LoRA wrappers forward quant_method but do not own the packed params
         if isinstance(module, BaseLayerWithLoRA):
             continue
+        # A module sharing another's Parameters must not re-run the postprocess
+        # over that storage; its owner re-points it.
+        if getattr(module, "quantized_parameters_are_shared", False) is True:
+            continue
         quant_method = getattr(module, "quant_method", None)
         if quant_method is not None:
             yield module, quant_method
@@ -1153,6 +1157,11 @@ class DefaultModelLoader(BaseModelLoader):
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
             current_platform.after_module_weights_processed(module)
+        # The postprocess may replace an owner's Parameters and add scale
+        # buffers; a model whose modules share them re-points the sharers.
+        rebind = getattr(model, "rebind_shared_parameters", None)
+        if callable(rebind):
+            rebind()
         current_platform.after_model_weights_processed(model, target_device)
         finalize_gfx115_weight_padding(model)
 

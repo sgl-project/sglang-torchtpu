@@ -130,6 +130,9 @@ class AttentionBackend(ABC):
     # DeepSeek-V4.1 encoder SWA replay: True if the backend floors the window and
     # skips cached-row compression for replay rows folded into the extend.
     folds_encoder_swa_replay: bool = False
+    # True if the backend attends RadixAttention.loop_prefix_layer_id / loop_window;
+    # a model with such looped layers refuses a backend without it.
+    supports_loop_prefix_attention: bool = False
     # Compute / KV-cache dtype. Only backends that need them (MLA/MHA fp8
     # fuse-rope checks) set these in __init__; declared here as None so callers
     # can read them off ANY backend — including hybrid wrappers that don't set

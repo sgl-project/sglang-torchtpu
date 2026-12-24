@@ -308,8 +308,13 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        input_embeds: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        hidden_states = self.model(input_ids, positions, forward_batch)
+        # A runner may hand the draft prompt its embeds already built (a
+        # multimodal target's merged rows, shifted, with each tail re-embedded).
+        hidden_states = self.model(
+            input_ids, positions, forward_batch, input_embeds=input_embeds
+        )
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch
         )

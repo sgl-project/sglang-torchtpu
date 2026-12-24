@@ -411,6 +411,8 @@ def _split_pool(pool):
 class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     """``pallas_tpu_mla`` with sparse attention: it runs the DSA indexer too."""
 
+    # Later loop cycles attend their paired prefix layer (_forward_loop_later_cycle).
+    supports_loop_dual_bank = True
     # Set by _build_kernel_op under the q-block opt-in.
     _prefill_op = None
     # Set by _init_dcp_sharded_index under SGLANG_TPU_DCP_SHARDED_INDEX.
@@ -1393,6 +1395,16 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             f"layer {layer.layer_id} reached pallas_tpu_mla_sparse without the "
             "indexer's top-k rows."
         )
+        if layer.loop_prefix_layer_id is not None:
+            return self._forward_loop_later_cycle(
+                q=q,
+                k=k,
+                layer=layer,
+                forward_batch=forward_batch,
+                q_rope=q_rope,
+                k_rope=k_rope,
+                topk_indices=topk_indices,
+            )
         if self._zero_rope:
             # The zero-rope ops are exact only for a zero rope lane, which
             # _mla_kernel_args builds when the layer has no rope dims.
@@ -1442,6 +1454,58 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         else:
             out = self._op(*args, topk_indices)
         # TODO(sglang-torchtpu#1072): avoid this reshape, as in pallas_tpu_mla.
+        return out.reshape(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
+
+    def _forward_loop_later_cycle(
+        self,
+        *,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        layer: "RadixAttention",
+        forward_batch: ForwardBatch,
+        q_rope: Optional[torch.Tensor],
+        k_rope: Optional[torch.Tensor],
+        topk_indices: torch.Tensor,
+    ) -> torch.Tensor:
+        from sglang_tpu.glm_loop_attention import loop_dual_bank_attention
+
+        prefix_layer = layer.loop_prefix_layer_id
+        assert prefix_layer is not None and layer.loop_window > 0
+        args = self._mla_kernel_args(
+            q=q,
+            k=k,
+            layer=layer,
+            forward_batch=forward_batch,
+            q_rope=q_rope,
+            k_rope=k_rope,
+        )
+        ql_nope, q_pe = args[0], args[1]
+        kv_lens, page_indices, cu_q_lens, distribution, sm_scale, k_scale = args[6:12]
+        pool = forward_batch.token_to_kv_pool
+        # Store this slot's latents in its own cache; the op's attention over
+        # the cycle-0 rows of this slot's cache is not the loop's and is unused.
+        self._op(*args, topk_indices)
+        out = loop_dual_bank_attention(
+            ql_nope=ql_nope,
+            q_pe=q_pe,
+            prefix_cache=(
+                pool.get_nope_cache(prefix_layer),
+                pool.get_rope_cache(prefix_layer),
+            ),
+            current_cache=(
+                pool.get_nope_cache(layer.layer_id),
+                pool.get_rope_cache(layer.layer_id),
+            ),
+            topk_positions=topk_indices,
+            window=layer.loop_window,
+            kv_lens=kv_lens,
+            page_indices=page_indices,
+            cu_q_lens=cu_q_lens,
+            num_real_seqs=distribution[2],
+            page_size=self.page_size,
+            sm_scale=sm_scale,
+            k_scale=1.0 if k_scale is None else k_scale,
+        )
         return out.reshape(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
 
     def _forward_mla_token_split(

@@ -117,7 +117,15 @@ _CONFIDENCE = Invariant(
 def gather_and_crop_vocab(
     local_logits: torch.Tensor, lm_head: nn.Module
 ) -> torch.Tensor:
-    full_logits = tensor_model_parallel_all_gather(local_logits, dim=-1)
+    if lm_head.use_attn_tp_group:
+        # --enable-dp-lm-head: the head shards over attention TP; rows are DP-rank local.
+        full_logits = (
+            get_parallel().attn_tp_group.all_gather(local_logits, dim=-1)
+            if lm_head.tp_size > 1
+            else local_logits
+        )
+    else:
+        full_logits = tensor_model_parallel_all_gather(local_logits, dim=-1)
     return full_logits[..., : int(lm_head.org_vocab_size)]
 
 
