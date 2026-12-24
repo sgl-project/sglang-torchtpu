@@ -88,6 +88,7 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
                         'getattr(getattr(torch, "tpu", None), "_via_getattr", None)',
                         "torch.tpu.current_device()",
                         "tp.synchronize()",
+                        'patch("torch_tpu._internal.mocked.sub")',
                         'patch("torch_tpu._internal.mocked")',
                         'val = "TORCH_TPU_INTERNAL_FOO"',
                         "# Comments mentioning torch.tpu.is_available and TORCH_TPU_INTERNAL_COMMENT must be ignored.",
@@ -131,6 +132,7 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
                     "torch.tpu.synchronize": ["sglang_tpu/sample.py"],
                     "torch_tpu._internal": ["sglang_tpu/sample.py"],
                     "torch_tpu._internal.mocked": ["sglang_tpu/sample.py"],
+                    "torch_tpu._internal.mocked.sub": ["sglang_tpu/sample.py"],
                     "torch_tpu._internal.pallas.get_pallas_mesh": [
                         "sglang_tpu/sample.py"
                     ],
