@@ -28,9 +28,10 @@ import logging
 import math
 import sys
 import threading
+from bisect import bisect_left, bisect_right
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Iterator, List, Optional, Sequence
 
 import numpy as np
 import torch
@@ -386,6 +387,237 @@ class TpuFusedMHATokenToKVPoolHost(HostKVCache):
         self.kv_buffer[self._page_id(index)] = data_page.reshape(self._page_dims())
 
 
+# Multi-page host allocations (>= 4 pages) claim first-fit contiguous runs
+# from the low end (or longest runs when fragmented) to maximize DMA
+# coalescing; 1-3 page allocations use best-fit so small gaps are filled
+# instead of splitting large contiguous runs. Threshold matches
+# ``_MIN_CONTIGUOUS_PAGES`` in ``sglang_tpu/allocator_tpu.py``.
+_MIN_CONTIGUOUS_HOST_PAGES = 4
+
+
+class _ContiguousFreePagePool:
+    """Sorted, coalesced free-interval pool for host KV page IDs.
+
+    Maintains non-overlapping, non-adjacent half-open intervals ``[(start, end), ...]``
+    in strictly ascending order so page frees coalesce back into contiguous runs
+    instead of fragmenting in FIFO eviction order. All tie-breaking is
+    deterministic across TP and PP ranks.
+    """
+
+    def __init__(self, page_num: int = 0) -> None:
+        self._runs: list[tuple[int, int]] = []
+        self._num_pages: int = 0
+        self.reset(page_num)
+
+    def reset(self, page_num: int) -> None:
+        """Reset free pool to a single contiguous run ``[0, page_num)``."""
+        if page_num > 0:
+            self._runs = [(0, page_num)]
+            self._num_pages = page_num
+        else:
+            self._runs = []
+            self._num_pages = 0
+
+    def __len__(self) -> int:
+        return self._num_pages
+
+    def __bool__(self) -> bool:
+        return self._num_pages > 0
+
+    def num_runs(self) -> int:
+        """Number of disjoint contiguous free intervals currently tracked."""
+        return len(self._runs)
+
+    def __iter__(self) -> Iterator[int]:
+        for start, end in self._runs:
+            yield from range(start, end)
+
+    def __contains__(self, page_id: object) -> bool:
+        if not isinstance(page_id, int):
+            return False
+        idx = bisect_right(self._runs, (page_id, sys.maxsize)) - 1
+        if idx < 0:
+            return False
+        start, end = self._runs[idx]
+        return start <= page_id < end
+
+    def pop_runs(self, num_pages: int) -> Optional[list[tuple[int, int]]]:
+        """Allocate ``num_pages`` pages as ascending half-open runs ``[(s, e), ...]``.
+
+        Args:
+            num_pages: Number of host pages to allocate (in pages, non-negative).
+
+        Returns:
+            Sorted list of ``(start, end)`` intervals covering exactly
+            ``num_pages`` pages, or ``None`` if fewer than ``num_pages`` remain.
+        """
+        if num_pages < 0:
+            raise ValueError(f"num_pages must be non-negative, got {num_pages}")
+        if num_pages == 0:
+            return []
+        if num_pages > self._num_pages:
+            return None
+
+        if num_pages < _MIN_CONTIGUOUS_HOST_PAGES:
+            # Best-fit single run (tie-breaking by lowest start) so small
+            # 1-3 page allocations consume existing small gaps rather than
+            # splitting large contiguous runs, while a fresh pool still
+            # allocates from page 0.
+            best_idx: Optional[int] = None
+            best_len = sys.maxsize
+            for idx, (start, end) in enumerate(self._runs):
+                length = end - start
+                if length >= num_pages and length < best_len:
+                    best_idx = idx
+                    best_len = length
+                    if length == num_pages:
+                        break
+            if best_idx is not None:
+                start, end = self._runs[best_idx]
+                taken_end = start + num_pages
+                if taken_end == end:
+                    self._runs.pop(best_idx)
+                else:
+                    self._runs[best_idx] = (taken_end, end)
+                self._num_pages -= num_pages
+                return [(start, taken_end)]
+
+            # No single run fits (e.g. only 1-page islands left for a 2-3 page
+            # request): take from the low end in ascending order.
+            picked: list[tuple[int, int]] = []
+            remaining = num_pages
+            while remaining > 0:
+                start, end = self._runs[0]
+                length = end - start
+                if length > remaining:
+                    taken_end = start + remaining
+                    self._runs[0] = (taken_end, end)
+                    picked.append((start, taken_end))
+                    remaining = 0
+                else:
+                    self._runs.pop(0)
+                    picked.append((start, end))
+                    remaining -= length
+            self._num_pages -= num_pages
+            return picked
+
+        # First-fit single contiguous run from the low end.
+        for idx, (start, end) in enumerate(self._runs):
+            if end - start >= num_pages:
+                taken_end = start + num_pages
+                if taken_end == end:
+                    self._runs.pop(idx)
+                else:
+                    self._runs[idx] = (taken_end, end)
+                self._num_pages -= num_pages
+                return [(start, taken_end)]
+
+        # No single run fits: take the minimum prefix of longest runs
+        # (tie-breaking by lowest start for SPMD determinism), then emit
+        # picked runs in ascending page-ID order.
+        order = sorted(
+            range(len(self._runs)),
+            key=lambda i: (-(self._runs[i][1] - self._runs[i][0]), self._runs[i][0]),
+        )
+        chosen: dict[int, int] = {}
+        remaining = num_pages
+        for idx in order:
+            length = self._runs[idx][1] - self._runs[idx][0]
+            if length >= remaining:
+                chosen[idx] = remaining
+                remaining = 0
+                break
+            chosen[idx] = length
+            remaining -= length
+
+        picked = []
+        new_runs: list[tuple[int, int]] = []
+        for idx, (start, end) in enumerate(self._runs):
+            take = chosen.get(idx)
+            if take is None:
+                new_runs.append((start, end))
+            else:
+                taken_end = start + take
+                picked.append((start, taken_end))
+                if taken_end < end:
+                    new_runs.append((taken_end, end))
+        self._runs = new_runs
+        self._num_pages -= num_pages
+        return picked
+
+    def pop_pages(self, num_pages: int) -> Optional[list[int]]:
+        """Allocate ``num_pages`` pages as an ascending list of page IDs."""
+        runs = self.pop_runs(num_pages)
+        if runs is None:
+            return None
+        pages: list[int] = []
+        for start, end in runs:
+            pages.extend(range(start, end))
+        return pages
+
+    def push_pages(self, page_ids: Sequence[int]) -> None:
+        """Return ``page_ids`` to the pool, coalescing adjacent intervals."""
+        if not page_ids:
+            return
+        sorted_ids = sorted(int(p) for p in page_ids)
+        incoming: list[tuple[int, int]] = []
+        run_start = sorted_ids[0]
+        run_end = run_start + 1
+        for pid in sorted_ids[1:]:
+            if pid <= run_end:
+                if pid == run_end:
+                    run_end += 1
+            else:
+                incoming.append((run_start, run_end))
+                run_start = pid
+                run_end = pid + 1
+        incoming.append((run_start, run_end))
+
+        if len(incoming) == 1:
+            s, e = incoming[0]
+            idx = bisect_left(self._runs, (s, s))
+            lo = idx
+            merged_s, merged_e = s, e
+            if lo > 0 and self._runs[lo - 1][1] >= merged_s:
+                lo -= 1
+                merged_s = self._runs[lo][0]
+                if self._runs[lo][1] > merged_e:
+                    merged_e = self._runs[lo][1]
+            hi = idx
+            n_runs = len(self._runs)
+            while hi < n_runs and self._runs[hi][0] <= merged_e:
+                if self._runs[hi][1] > merged_e:
+                    merged_e = self._runs[hi][1]
+                hi += 1
+            old_pages = sum(re - rs for rs, re in self._runs[lo:hi])
+            self._runs[lo:hi] = [(merged_s, merged_e)]
+            self._num_pages += (merged_e - merged_s) - old_pages
+            return
+
+        merged: list[tuple[int, int]] = []
+        i = 0
+        j = 0
+        n_cur = len(self._runs)
+        n_inc = len(incoming)
+        total = 0
+        while i < n_cur or j < n_inc:
+            if j == n_inc or (i < n_cur and self._runs[i][0] <= incoming[j][0]):
+                s, e = self._runs[i]
+                i += 1
+            else:
+                s, e = incoming[j]
+                j += 1
+            if merged and s <= merged[-1][1]:
+                if e > merged[-1][1]:
+                    total += e - merged[-1][1]
+                    merged[-1] = (merged[-1][0], e)
+            else:
+                merged.append((s, e))
+                total += e - s
+        self._runs = merged
+        self._num_pages = total
+
+
 class TpuDMAHostKVPool(HostKVCache):
     """Page-granular host KV pool whose storage + transfer live in an engine.
 
@@ -631,8 +863,8 @@ class TpuDMAHostKVPool(HostKVCache):
     def clear(self) -> None:
         with self.lock:
             discard_host_page_metadata(self)
-            # Free list of host *pages*. Page 0..page_num-1.
-            self.free_pages = deque(range(self.page_num))
+            # Sorted, coalesced free intervals of host *pages* in [0, page_num).
+            self.free_pages = _ContiguousFreePagePool(self.page_num)
 
     def available_size(self) -> int:
         return len(self.free_pages) * self.page_size
@@ -647,21 +879,30 @@ class TpuDMAHostKVPool(HostKVCache):
             "host alloc size must be a multiple of page_size"
         )
         num_pages = need_size // self.page_size
+        if num_pages == 0:
+            return torch.empty(0, dtype=torch.int64)
         with self.lock:
-            if num_pages > len(self.free_pages):
-                return None
-            pages = [self.free_pages.popleft() for _ in range(num_pages)]
-        base = np.repeat(
-            np.array(pages, dtype=np.int64) * self.page_size, self.page_size
+            runs = self.free_pages.pop_runs(num_pages)
+        if runs is None:
+            return None
+        ps = self.page_size
+        if len(runs) == 1:
+            start, end = runs[0]
+            return torch.arange(start * ps, end * ps, dtype=torch.int64)
+        return torch.cat(
+            [
+                torch.arange(start * ps, end * ps, dtype=torch.int64)
+                for start, end in runs
+            ]
         )
-        offsets = np.tile(np.arange(self.page_size, dtype=np.int64), num_pages)
-        return torch.from_numpy(base + offsets)
 
     def free(self, indices: torch.Tensor) -> int:
+        if indices.numel() == 0:
+            return 0
         page_ids = torch.unique(indices.cpu() // self.page_size).tolist()
         with self.lock:
             discard_host_page_metadata(self, page_ids)
-            self.free_pages.extend(page_ids)
+            self.free_pages.push_pages(page_ids)
         return len(indices)
 
     # ------------------------------------------------------------------ #
@@ -904,7 +1145,7 @@ class _SharedUnifiedDMAHostState:
 
         self.transfer = create_tpu_dma_kv_transfer(io_backend, backing, self.page_num)
         self.lock = threading.RLock()
-        self.free_pages: deque[int] = deque(range(self.page_num))
+        self.free_pages = _ContiguousFreePagePool(self.page_num)
         self._compact_swa_free: deque[int] = deque(
             range(self.page_num // self.num_swa_groups)
         )
@@ -1010,22 +1251,26 @@ class _SharedUnifiedDMAHostState:
                     out.append(torch.empty(0, dtype=torch.int64))
                     continue
                 side = self.sides[label]
-                primaries = [self.free_pages.popleft() for _ in range(num_logical)]
                 if side.pages_per_logical > 1:
-                    extra = side.pages_per_logical - 1
+                    step = side.pages_per_logical
+                    # Allocate each logical SWA page's primary and companion
+                    # physical pages together so ``_expand_pages`` interleaves
+                    # them into one contiguous physical run for DMA coalescing.
+                    phys = self.free_pages.pop_pages(num_logical * step)
+                    assert phys is not None
+                    primaries = phys[::step]
                     companions = [
-                        self.free_pages.popleft() for _ in range(num_logical * extra)
+                        phys[i * step + 1 : (i + 1) * step] for i in range(num_logical)
                     ]
-                    comp_tensor = (
-                        torch.tensor(companions, dtype=torch.int32)
-                        .reshape(num_logical, extra)
-                        .T
-                    )
+                    comp_tensor = torch.tensor(companions, dtype=torch.int32).T
                     self.swa_group_pages[:, primaries] = comp_tensor
                     for pid in primaries:
                         self._host_to_compact_swa[pid] = (
                             self._compact_swa_free.popleft()
                         )
+                else:
+                    primaries = self.free_pages.pop_pages(num_logical)
+                    assert primaries is not None
                 side.live_pages.update(primaries)
                 page_ids = torch.tensor(primaries, dtype=torch.int64)
                 out.append((page_ids[:, None] * self.page_size + offsets).reshape(-1))
@@ -1045,35 +1290,40 @@ class _SharedUnifiedDMAHostState:
         page_ids = torch.unique(indices.cpu() // self.page_size).tolist()
         with self.lock:
             side = self.sides[label]
+            freed: list[int] = []
             for pid in page_ids:
                 side.live_pages.remove(pid)
-                self.free_pages.append(pid)
+                freed.append(pid)
                 if side.pages_per_logical > 1:
-                    self.free_pages.extend(self.swa_group_pages[:, pid].tolist())
+                    freed.extend(self.swa_group_pages[:, pid].tolist())
                     self.swa_group_pages[:, pid] = 0
                     cid = self._host_to_compact_swa.pop(pid, None)
                     if cid is not None:
                         self._compact_swa_free.append(cid)
+            self.free_pages.push_pages(freed)
         return len(indices)
 
     def clear(self, label: str) -> None:
         with self.lock:
             side = self.sides[label]
+            freed: list[int] = []
             for pid in sorted(side.live_pages):
-                self.free_pages.append(pid)
+                freed.append(pid)
                 if side.pages_per_logical > 1:
-                    self.free_pages.extend(self.swa_group_pages[:, pid].tolist())
+                    freed.extend(self.swa_group_pages[:, pid].tolist())
                     self.swa_group_pages[:, pid] = 0
                     cid = self._host_to_compact_swa.pop(pid, None)
                     if cid is not None:
                         self._compact_swa_free.append(cid)
             side.live_pages.clear()
             if all(not s.live_pages for s in self.sides.values()):
-                self.free_pages = deque(range(self.page_num))
+                self.free_pages.reset(self.page_num)
                 self._host_to_compact_swa.clear()
                 self._compact_swa_free = deque(
                     range(self.page_num // self.num_swa_groups)
                 )
+            elif freed:
+                self.free_pages.push_pages(freed)
 
 
 class TpuDMAUnifiedHostKVPool(TpuDMAHostKVPool):
