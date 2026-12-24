@@ -3,6 +3,7 @@
 import importlib
 import json
 import os
+import shlex
 import sys
 import unittest
 from copy import deepcopy
@@ -329,6 +330,22 @@ class TestRenderedCookbookCommands(unittest.TestCase):
         "docs/cookbook/autoregressive/Moonshotai/Kimi-K3.mdx",
         "docs/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro.mdx",
     )
+
+    def test_a_selected_engine_command_exports_the_engine_env(self):
+        from benchmark.tpu.recipe.configs.kimi_k3_1.pd import DECODE_CONFIG
+
+        block = render_recipe.render(
+            "recipe/configs/kimi_k3_1/pd.py:DECODE_CONFIG", "long_128k_c64"
+        )
+        env = render_recipe.extra_runtime_env(DECODE_CONFIG["runtime_env"])
+        self.assertIn("LIBTPU_INIT_ARGS", env)
+        for name, value in env.items():
+            with self.subTest(name=name):
+                self.assertIn(f"export {name}={shlex.quote(str(value))}\n", block)
+        # The recipe launcher's own settings are not the server's.
+        for name in ("HEALTH_TIMEOUT", "LB_PORT"):
+            self.assertIn(name, DECODE_CONFIG["runtime_env"])
+            self.assertNotIn(f"export {name}=", block)
 
     def test_generated_blocks_parse_as_server_args(self):
         import argparse
