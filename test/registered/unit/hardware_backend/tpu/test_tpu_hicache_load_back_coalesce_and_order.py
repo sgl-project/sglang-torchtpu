@@ -406,8 +406,9 @@ class TestKVFreeFencePreEvictAndD2HOrdering(CustomTestCase):
         self.assertIsNotNone(reused)
         self.assertEqual(sync_calls, 0)
 
-        # Now repeat while forward is STILL running: MUST synchronize before
-        # handing out held pages so a DMA never overwrites an in-flight forward.
+        # Now repeat while forward is STILL running: MUST synchronize the
+        # target forward event before handing out held pages so a DMA never
+        # overwrites an in-flight forward, without issuing a full device sync.
         fence.on_batch_formed()
         cd2 = _PollCopyDone(done=False)
         fence.on_forward_launched(SimpleNamespace(copy_done=cd2))
@@ -415,6 +416,24 @@ class TestKVFreeFencePreEvictAndD2HOrdering(CustomTestCase):
         self.assertEqual(alloc.held_pages.num_pages, 4)
         reused2 = alloc.alloc(16, return_host=True)
         self.assertIsNotNone(reused2)
+        self.assertEqual(cd2.sync_calls, 1)
+        self.assertEqual(fence.stats.event_syncs, 1)
+        self.assertEqual(sync_calls, 0)
+
+        # Preserve #3069's delayed-sampling unrecorded-event guard: even when
+        # copy_done exposes query() and synchronize(), a pending
+        # delay_sample_func must fall back to full device sync rather than
+        # polling or waiting on an unrecorded event.
+        fence.on_batch_formed()
+        cd3 = _PollCopyDone(done=True)
+        fence.on_forward_launched(
+            SimpleNamespace(copy_done=cd3, delay_sample_func=lambda: None)
+        )
+        alloc.free(reused2)
+        self.assertEqual(alloc.held_pages.num_pages, 4)
+        reused3 = alloc.alloc(16, return_host=True)
+        self.assertIsNotNone(reused3)
+        self.assertEqual(cd3.sync_calls, 0)
         self.assertEqual(sync_calls, 1)
 
     def test_pre_evict_unheld_for_load_avoids_device_sync_and_skips_write_back(self):
@@ -626,6 +645,122 @@ class TestKVFreeFencePreEvictAndD2HOrdering(CustomTestCase):
             ctrl.ack_write_queue[-1].finish_event.synchronize()
             self.assertEqual(fifo, ["h2d", "d2h", "d2h"])
             ctrl.set_defer_writes(False)
+
+    def test_wait_until_only_syncs_target_forward_not_newer_in_flight_forwards(self):
+        device_syncs = 0
+
+        def full_device_sync():
+            nonlocal device_syncs
+            device_syncs += 1
+
+        alloc = _make_device_allocator(num_pages=8, page_size=4)
+        fence = KVFreeFence(synchronize_device=full_device_sync)
+        fence.attach(alloc)
+
+        # Launch 6 in-flight forwards (mirrors PP1..PP6 wave queue depth).
+        events = []
+        tok_a = alloc.alloc(16, return_host=True)  # 4 pages
+        tok_b = alloc.alloc(16, return_host=True)  # 4 pages
+
+        fence.on_batch_formed()
+        ev0 = _PollCopyDone(done=False)
+        fence.on_forward_launched(SimpleNamespace(copy_done=ev0))
+        events.append(ev0)
+        # Queue a deferred D2H backup AND free 4 pages after forward 1.
+        dma_issued = []
+        dma_ev = deferred_dma_read(
+            fence, lambda: (dma_issued.append("d2h_seq1"), NOOP_EVENT)[1]
+        )
+        alloc.free(tok_a)
+
+        # Launch 5 newer forwards (seq 2..6) and free 4 more pages at seq 6.
+        for _ in range(5):
+            fence.on_batch_formed()
+            ev = _PollCopyDone(done=False)
+            fence.on_forward_launched(SimpleNamespace(copy_done=ev))
+            events.append(ev)
+        alloc.free(tok_b)
+        self.assertEqual(alloc.held_pages.num_pages, 8)
+
+        # Blocking on seq 1's deferred D2H MUST wait ONLY on ev0 (seq 1),
+        # leaving seq 2..6 pipelined with ZERO full device syncs.
+        dma_ev.synchronize()
+        self.assertEqual(dma_issued, ["d2h_seq1"])
+        self.assertEqual(ev0.sync_calls, 1)
+        self.assertEqual([ev.sync_calls for ev in events[1:]], [0, 0, 0, 0, 0])
+        self.assertEqual(device_syncs, 0)
+        self.assertEqual(fence.stats.event_syncs, 1)
+        # Seq 1's 4 held pages were released too, while seq 6's 4 remain held.
+        self.assertEqual(alloc.held_pages.num_pages, 4)
+
+        # Allocating 4 pages reuses seq 1's released pages without touching seq 2..6.
+        reused = alloc.alloc(16, return_host=True)
+        self.assertIsNotNone(reused)
+        self.assertEqual([ev.sync_calls for ev in events[1:]], [0, 0, 0, 0, 0])
+        self.assertEqual(device_syncs, 0)
+
+    def test_pp0_write_ack_lead_holds_ready_until_wave_finishes_or_drains_idle(self):
+        fence0 = KVFreeFence(synchronize_device=lambda: None)
+        fence1 = KVFreeFence(synchronize_device=lambda: None)
+        sched0 = SimpleNamespace(pp_kv_free_fence=fence0)
+        sched1 = SimpleNamespace(pp_kv_free_fence=fence1)
+
+        with patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(pp_async_batch_depth=1, pp_size=8, pp_rank=0),
+        ):
+            hicache_dma_ordering.defer_d2h_before_pp_fence_poll(sched0)
+        with patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(pp_async_batch_depth=1, pp_size=8, pp_rank=1),
+        ):
+            hicache_dma_ordering.defer_d2h_before_pp_fence_poll(sched1)
+
+        self.assertEqual(fence0.pp_write_ack_lead, 7)
+        self.assertEqual(fence1.pp_write_ack_lead, 0)
+        fence0.set_defer_after_callbacks(False)
+
+        # Forward 1 finishes on PP0, backup issues and finishes immediately on PP0,
+        # while newer forwards 2..8 are still running on the PP8 wave.
+        ev1 = _PollCopyDone(done=True)
+        fence0.on_batch_formed()
+        fence0.on_forward_launched(SimpleNamespace(copy_done=ev1))
+        fence0.retire_completed()
+        dma_done = _PollCopyDone(done=True)
+        ack1 = deferred_dma_read(fence0, lambda: dma_done)
+        self.assertTrue(ack1.issued)
+
+        wave_evs = []
+        for _ in range(7):  # forwards 2..8
+            fence0.on_batch_formed()
+            ev = _PollCopyDone(done=False)
+            fence0.on_forward_launched(SimpleNamespace(copy_done=ev))
+            wave_evs.append(ev)
+
+        # While forwards 2..7 complete (completed_seq <= 7 < 1 + 7 = 8) and
+        # forward 8 is still running, PP0 holds ack1.query() == False so PP1..PP7
+        # do not stall before finishing forward 1.
+        for i in range(6):
+            wave_evs[i].done = True
+            fence0.retire_completed()
+            self.assertFalse(ack1.query())
+
+        # Launch forward 9 so wave stays busy, then complete forward 8
+        # (completed_seq == 8 == 1 + 7): ack1 now reports ready!
+        fence0.on_batch_formed()
+        ev9 = _PollCopyDone(done=False)
+        fence0.on_forward_launched(SimpleNamespace(copy_done=ev9))
+        wave_evs[6].done = True
+        fence0.retire_completed()
+        self.assertTrue(ack1.query())
+
+        # End-of-burst idle drain: forward 9 completes with no further launches;
+        # a backup tagged at seq 9 reports ready immediately once idle.
+        ack9 = deferred_dma_read(fence0, lambda: _PollCopyDone(done=True))
+        self.assertFalse(ack9.query())
+        ev9.done = True
+        fence0.retire_completed()
+        self.assertTrue(ack9.query())
 
     def test_hicache_dma_ordering_hook_targets_resolve(self):
         for target, _hook, _hook_type in hicache_dma_ordering.hook_specs():

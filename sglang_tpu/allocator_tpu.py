@@ -212,13 +212,21 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             )
         else:
             # Non-blocking poll first: completed forwards may already have
-            # released enough held pages without a blocking device sync.
+            # released enough held pages without a blocking wait.
             fence.retire_completed()
             self.merge_and_sort_free()
             if num_pages > len(self.free_pages):
                 # Other allocations may be DMA targets, which are not ordered
-                # after the forward that may still write these.
-                fence.wait_for_in_flight()
+                # after the forward that may still write these. Wait only up to
+                # the earliest forward whose held pages cover the shortfall so
+                # newer queued forwards stay pipelined.
+                target_seq = self.held_pages.seq_for_pages(
+                    num_pages - len(self.free_pages)
+                )
+                if target_seq is not None:
+                    fence.wait_until(target_seq, require_query=True)
+                else:
+                    fence.wait_for_in_flight()
                 self.merge_and_sort_free()
         return num_pages <= len(self.free_pages)
 
