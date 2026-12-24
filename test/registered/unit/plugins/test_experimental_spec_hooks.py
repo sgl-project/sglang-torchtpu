@@ -544,15 +544,9 @@ class TestExperimentalSpecHooks(CustomTestCase):
         torch.testing.assert_close(draft.bonus_tokens, state.bonus_tokens)
         torch.testing.assert_close(draft.new_seq_lens, state.seq_lens)
 
-    def test_model_hook_uses_anchor_width_without_changing_parent(self):
-        from sglang.srt.models.dflash import DFlashDraftModel
-        from sglang.srt.models.dspark import DSparkDraftModel
-        from sglang_tpu.hooks.experimental_spec import sample_draft_tokens
+    def test_dspark_draft_sampler_uses_anchor_width(self):
+        from sglang_tpu.experimental.models.dspark import sample_draft_tokens
 
-        self.assertIsNot(
-            DSparkDraftModel.sample_draft_tokens_tpu,
-            DFlashDraftModel.sample_draft_tokens_tpu,
-        )
         for anchor in (True, False):
             width = 2 if anchor else 3
             hidden = torch.arange(2 * width * 4, dtype=torch.float32).view(-1, 4)
@@ -577,23 +571,13 @@ class TestExperimentalSpecHooks(CustomTestCase):
                     step_logits_dtype=lambda dtype: dtype,
                 ),
             )
-            result, lattice = DSparkDraftModel.sample_draft_tokens_tpu(
-                model, hidden, tokens
-            )
+            result, lattice = sample_draft_tokens(model, hidden, tokens)
             torch.testing.assert_close(result, torch.full((2, 2), 3, dtype=torch.int64))
             self.assertIsNone(lattice)
             torch.testing.assert_close(seen[0][0], torch.tensor([0, width]))
             torch.testing.assert_close(seen[1][0], torch.full((2,), 3))
             for step, (_, step_hidden) in enumerate(seen):
                 torch.testing.assert_close(step_hidden, expected[:, step])
-        with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-        ):
-            sentinel = object()
-            self.assertIs(
-                sample_draft_tokens(lambda *args: sentinel, None, None, None), sentinel
-            )
 
     def test_markov_walk_matches_the_vanilla_step_rule(self):
         from sglang.srt.models.dspark import VanillaMarkov

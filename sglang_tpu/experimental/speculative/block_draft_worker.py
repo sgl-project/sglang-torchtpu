@@ -218,7 +218,7 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         """Sampled [pbs, gamma] drafts and the [pbs, gamma, V] logits q was drawn from.
 
         block_hidden is the flat [pbs * block_width, H] draft block output. The greedy
-        drafts come from the draft graph itself (sample_draft_tokens_tpu).
+        drafts come from the draft graph itself (hooks.dflash_draft_tokens).
         """
 
     def seed_draft_state(

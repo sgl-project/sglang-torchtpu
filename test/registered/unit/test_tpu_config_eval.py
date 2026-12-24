@@ -39,11 +39,14 @@ class TestTpuConfigEval(unittest.TestCase):
         self.assertEqual(list(BASE_CONFIG["runtime_env"]), ["SGLANG_PLATFORM"])
 
     def test_inherited_platform_reaches_recipe_servers(self):
-        """A mode-B run (SGLANG_PLATFORM=tpu_oot) must launch mode-B servers;
-        the recipe pinned "tpu", which silently ran them in mode A."""
+        """Recipes default to mode B (tpu_oot) and forward any inherited override."""
         env = {k: v for k, v in os.environ.items() if k != "SGLANG_PLATFORM"}
         try:
-            for inherited, expected in ((None, "tpu"), ("tpu_oot", "tpu_oot")):
+            for inherited, expected in (
+                (None, "tpu_oot"),
+                ("tpu", "tpu"),
+                ("tpu_oot", "tpu_oot"),
+            ):
                 case = (
                     env if inherited is None else {**env, "SGLANG_PLATFORM": inherited}
                 )

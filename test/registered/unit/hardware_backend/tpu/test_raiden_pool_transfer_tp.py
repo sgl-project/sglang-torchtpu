@@ -459,6 +459,7 @@ def test_a_prefill_rank_builds_a_state_engine_beside_the_page_engine():
         attn_tp_size=TP,
         attn_tp_rank=5,
         attn_cp_size=1,
+        attn_dp_size=1,
         pp_size=1,
         pp_rank=0,
         local_ip="10.0.0.1",

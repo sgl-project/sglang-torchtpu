@@ -112,6 +112,8 @@ def _make_model_runner(
     mr.dp_size = 1
     mr.page_size = page_size
     mr.pool_page_size = page_size
+    mr.swa_widening = 1
+    mr.swa_alloc_page_size = page_size
     mr.kv_full_layout = None
     mr.mambaish_config = mambaish_config
     mr.is_hybrid_swa = is_hybrid_swa
@@ -381,6 +383,7 @@ class TestDefaultConfigurator(CustomTestCase):
             SimpleNamespace(
                 get_mha_kv_bytes_per_token=padded_bytes,
                 create_memory_pool_configurator=lambda *_: None,
+                get_pool_configurator_cls=lambda kvc, *, default: None,
             ),
         ):
             mr, _, config = self._run(available)
@@ -740,6 +743,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
                     get_mha_kv_bytes_per_token=padded_bytes,
                     dcp_shards_every_kv_pool=lambda: False,
                     create_memory_pool_configurator=lambda *_: None,
+                    get_pool_configurator_cls=lambda kvc, *, default: None,
                 ),
             ),
         ):
@@ -1984,12 +1988,30 @@ class TestDflashDraftKvBudget(CustomTestCase):
 
 
 class TestMixedKVFormats(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        # MXINT8 KV is priced by the platform that stores it (TPU), through the
+        # configurator class it chooses.
+        from sglang.srt.model_executor import pool_configurator
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        patcher = patch.object(
+            pool_configurator.current_platform,
+            "get_pool_configurator_cls",
+            TpuSRTPlatform().get_pool_configurator_cls,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_mxint8_draft_layout_and_replication(self):
         from sglang.srt.model_executor.pool_configurator import (
+            MemoryPoolConfigurator,
             _dflash_draft_cell_size,
             _mxint8_draft_per_token,
         )
+        from sglang_tpu.mxint8_pool_configurator import mxint8_pool_configurator_cls
 
+        pricing = mxint8_pool_configurator_cls(MemoryPoolConfigurator)()
         mr = _make_model_runner(self)
         mr.server_args = SimpleNamespace(
             tpu_mxint8_group_size=32, tpu_mxint8_full_kv_layout="blocked"
@@ -2021,19 +2043,21 @@ class TestMixedKVFormats(CustomTestCase):
                     ),
                     get_spec().override(speculative_draft_kv_cache_dtype="mxint8"),
                 ):
-                    self.assertEqual(_mxint8_draft_per_token(mr, 3, 64), expected)
                     self.assertEqual(
-                        _mxint8_draft_per_token(mr, 3, 64, is_swa=True), 416
+                        _mxint8_draft_per_token(pricing, mr, 3, 64), expected
                     )
                     self.assertEqual(
-                        _dflash_draft_cell_size(mr), 2 * expected * dcp_size
+                        _mxint8_draft_per_token(pricing, mr, 3, 64, is_swa=True), 416
+                    )
+                    self.assertEqual(
+                        _dflash_draft_cell_size(pricing, mr), 2 * expected * dcp_size
                     )
         mr.spec_aux_config.draft_model_config = None
         with get_spec().override(speculative_draft_kv_cache_dtype="mxint8"):
             with self.assertRaisesRegex(
                 ValueError, "resolved DFLASH draft KV geometry"
             ):
-                _dflash_draft_cell_size(mr)
+                _dflash_draft_cell_size(pricing, mr)
 
     def test_dflash_resolver_preserves_draft_geometry(self):
         from sglang.srt.model_executor.model_runner_components import (
@@ -2812,6 +2836,8 @@ class TestOutOfTreeHybridSwaRouting(CustomTestCase):
             _build_mtp_kv_shard_pool=MagicMock(return_value=None),
             _page_major_enabled=lambda: False,
             _resolve_kv_pool_class=lambda *, kind, default: default,
+            swa_widening=1,
+            swa_alloc_page_size=64,
         )
 
     def _sizes(self):

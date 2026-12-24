@@ -53,6 +53,7 @@ from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils.common import round_up
+from sglang.srt.utils.device import is_pin_memory_available
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation import aot_fast_runtime_wrapper
 from sglang_tpu.compilation.attention_rank_inputs import (
@@ -90,7 +91,11 @@ from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.host_padding import (
     ordinary_compiled_forward,
 )
-from sglang_tpu.pp_wave import num_relayed_aux_slots, pp_transfer_hidden_size
+from sglang_tpu.pp_wave import (
+    num_relayed_aux_slots,
+    pp_transfer_hidden_size,
+    pp_transfer_rows,
+)
 
 logger = get_logger(__name__)
 
@@ -886,6 +891,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             warmup_async=warmup_async,
         )
         self.model_runner.compile_policy = self
+        if not self.model_runner.is_draft_worker:
+            from sglang_tpu import profile_batch_stats
+
+            profile_batch_stats.set_target_compile_policy(self)
 
         if is_dp_attention_enabled():
             self._install_dp_idle_as_decode()
@@ -1192,9 +1201,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
             return buffer if buffered else buffer[: shape[0]]
 
+        transfer_rows = pp_transfer_rows(self.model_runner.model, num_tokens)
         proxy = {
-            "hidden_states": zeros((num_tokens, transfer_size), transfer_dtype),
-            "residual": zeros((num_tokens, transfer_size), transfer_dtype),
+            "hidden_states": zeros((transfer_rows, transfer_size), transfer_dtype),
+            "residual": zeros((transfer_rows, transfer_size), transfer_dtype),
         }
         # Serving hands the aux capture slots on with the activations, so
         # trace them too or the graph signature differs from the real one.
@@ -1203,7 +1213,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         )
         if num_aux:
             proxy[AUX_HIDDEN_STATES_PROXY_KEY] = zeros(
-                (num_tokens, hidden_size * num_aux), self.model_runner.dtype
+                (transfer_rows, hidden_size * num_aux), self.model_runner.dtype
             )
         return {"pp_proxy_tensors": PPProxyTensors(proxy)}
 
@@ -1999,13 +2009,18 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         forward_batch.is_extend_in_batch = mode == ForwardMode.EXTEND
         forward_batch.global_num_tokens_cpu = list(global_num_tokens)
         forward_batch.original_global_num_tokens_cpu = list(global_num_tokens)
+        # Non-blocking uploads, as init_mlp_sync_metadata makes them: the
+        # host-padded spec worker sets this metadata on every DP-attention draft
+        # and verify forward, and a pageable torch.tensor(..., device=) waits
+        # for the device queue, so the host falls behind the device each step.
+        pin_memory = is_pin_memory_available(device)
         forward_batch.global_num_tokens_gpu = torch.tensor(
-            global_num_tokens, dtype=torch.int64, device=device
-        )
+            global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
+        ).to(device, non_blocking=True)
         forward_batch.global_num_tokens_for_logprob_cpu = [bs] * dp_size
         forward_batch.global_num_tokens_for_logprob_gpu = torch.tensor(
-            [bs] * dp_size, dtype=torch.int64, device=device
-        )
+            [bs] * dp_size, dtype=torch.int64, pin_memory=pin_memory
+        ).to(device, non_blocking=True)
 
     def _dummy_kv_slot(self) -> int:
         """KV-pool slot for dummy ``req_pool_indices``/``out_cache_loc``."""

@@ -409,26 +409,6 @@ def sample_host_padded_grammar(original, model_runner, logits_output, forward_ba
         forward_batch.sampling_info = sampling_info
 
 
-def sample_draft_tokens(original, model, hidden_states, input_ids):
-    from sglang_tpu.experimental import experimental_spec_enabled
-
-    if not experimental_spec_enabled():
-        return original(model, hidden_states, input_ids)
-    from sglang_tpu.experimental.models.dspark import sample_draft_tokens as sample
-
-    return sample(model, hidden_states, input_ids)
-
-
-def sample_dflash2_draft_tokens(original, model, hidden_states, input_ids):
-    from sglang_tpu.experimental import experimental_spec_enabled
-
-    if not experimental_spec_enabled():
-        return original(model, hidden_states, input_ids)
-    from sglang_tpu.experimental.models.dflash2 import sample_draft_tokens as sample
-
-    return sample(model, hidden_states, input_ids)
-
-
 def supports_kv_free_fence(original, spec_algorithm, *, copies_draft_tail):
     if is_experimental_spec(spec_algorithm):
         # commit writes draft KV after the accept tensors the result copies;
@@ -501,7 +481,8 @@ def budget_pd_hidden_pool(result, kvc):
         or parallel.pp_rank != parallel.pp_size - 1
     ):
         return result
-    if type(result) is not DefaultPoolConfigurator:
+    # isinstance: the platform's MXINT8 pricing subclass sizes like its base.
+    if not isinstance(result, DefaultPoolConfigurator):
         raise NotImplementedError(
             "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL sizes its hidden pool in the default "
             f"KV budget only, not {type(result).__name__}; pass "
@@ -548,16 +529,6 @@ def hook_specs():
         (
             "sglang.srt.arg_groups.kimi_k3_hook.apply_kimi_k3_spec_backend_defaults",
             kimi_spec_defaults,
-            HookType.AROUND,
-        ),
-        (
-            "sglang.srt.models.dspark.DSparkDraftModel.sample_draft_tokens_tpu",
-            sample_draft_tokens,
-            HookType.AROUND,
-        ),
-        (
-            "sglang.srt.models.dflash.DFlash2DraftModel.sample_draft_tokens_tpu",
-            sample_dflash2_draft_tokens,
             HookType.AROUND,
         ),
         (

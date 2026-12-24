@@ -92,9 +92,6 @@ tpu:
       - 'sglang_tpu/**'
       # The sglang-tpu dist's metadata, which declares both TPU platform entry points.
       - 'pyproject.toml'
-      - 'python/sglang/srt/hardware_backend/tpu/**'
-      - 'python/sglang/srt/layers/attention/pallas/**'
-      - 'python/sglang/srt/layers/moe/pallas/**'
       - 'python/sglang/test/tpu/**'
       - 'python/sglang/multimodal_gen/runtime/platforms/tpu.py'
       - 'python/sglang/multimodal_gen/runtime/platforms/__init__.py'

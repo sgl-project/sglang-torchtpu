@@ -38,4 +38,8 @@ RUN python -c "from importlib.metadata import entry_points; \
 eps = {ep.name: ep.dist.name for ep in entry_points(group='sglang.srt.platforms')}; \
 assert eps.get('tpu') == eps.get('tpu_oot') == 'sglang-tpu', eps"
 
+# Run in Mode B (out-of-tree plugin platform) by default, overriding older
+# base images until sglang-tpu-base is rebuilt.
+ENV SGLANG_PLATFORM=tpu_oot
+
 CMD ["/bin/bash"]

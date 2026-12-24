@@ -36,9 +36,10 @@ class _FakeKda(nn.Module):
         )
         self.packs = 0
 
-    def _pack_tpu_kda_weights(self):
-        self.packs += 1
-        return torch.full((3,), float(self.packs))
+
+def _count_pack(kda):
+    kda.packs += 1
+    return torch.full((3,), float(kda.packs))
 
 
 class TestKimiK3KdaWeightRehome(CustomTestCase):
@@ -65,6 +66,10 @@ class TestKimiK3KdaWeightRehome(CustomTestCase):
         with (
             patch("sglang.srt.models.kimi_k3.KimiK3DeltaAttention", _FakeKda),
             patch("sglang_tpu.hooks.kda_weights._rehome", side_effect=rehomed.append),
+            patch(
+                "sglang_tpu.kimi_k3.kda_weights.pack_kda_layer_weights",
+                side_effect=_count_pack,
+            ),
         ):
             rehome_kimi_k3_kda_weights(None, causal_lm)
 

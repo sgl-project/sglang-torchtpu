@@ -829,8 +829,8 @@ class Glm5NextDecoderLayer(nn.Module):
                 is_nextn=is_nextn,
                 reduce_results=False,
             )
-            # forward() passes use_tpu_fused_moe_decode() as summed_by_compute.
-            self.mlp.allow_tpu_fused_moe_decode = True
+            # forward() passes output_summed_by_compute() as summed_by_compute.
+            self.mlp.allow_summed_by_compute = True
         else:
             mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
             self.mlp = Glm5NextMLP(
@@ -1073,10 +1073,10 @@ class Glm5NextDecoderLayer(nn.Module):
         else:
             _mlp_ctx = nullcontext()
 
-        # The TPU fused MoE decode kernel returns an already-summed output.
+        # A registered SummedMoEForward returns an already-summed output.
         summed_by_compute = isinstance(
             self.mlp, Glm5NextMoE
-        ) and self.mlp.use_tpu_fused_moe_decode(hidden_states, forward_batch)
+        ) and self.mlp.output_summed_by_compute(hidden_states, forward_batch)
 
         with _mlp_ctx:
             hidden_states = self.mlp(

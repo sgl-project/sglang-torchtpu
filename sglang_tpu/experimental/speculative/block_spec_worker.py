@@ -352,7 +352,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         num_verify_drafts = self._all_drafts[bs]
         temperatures, top_ks = bucket.temperatures, bucket.top_ks
         if temperatures is None or top_ks is None or not self._sampled_drafts:
-            # The draft graph already drafted greedily (sample_draft_tokens_tpu).
+            # The draft graph already drafted greedily (hooks.dflash_draft_tokens).
             return DraftResult(
                 draft_tokens=self._sync_greedy_drafts(graph_draft_tokens),
                 draft_logits=None,
