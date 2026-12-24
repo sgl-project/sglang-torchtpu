@@ -35,6 +35,7 @@ from sglang.srt.layers.cp.utils import (
     prepare_cp_forward,
 )
 from sglang.srt.layers.dp_attention import get_eager_max_batch_size, require_mlp_sync
+from sglang.srt.layers.logits_processor import get_distributed_top_k_backend
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput
 from sglang.srt.model_executor.cuda_graph_buffer_registry import build_eager_registry
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -77,6 +78,9 @@ class EagerRunner(BaseRunner):
         super().__init__(model_runner)
         mr = model_runner
         sa = mr.server_args
+        self._distributed_top_k_backend = get_distributed_top_k_backend(
+            get_exec().kernel.sampling_backend
+        )
         # Built first so the cg runners coalesce onto its buffers via the shared
         # input pool; size to the largest tokens/req across modes the worker hits.
         num_tokens_per_req = 1
@@ -224,14 +228,12 @@ class EagerRunner(BaseRunner):
             raise ValueError(f"Invalid forward mode for eager runner: {mode}")
 
     def _set_logits_output_mode(self, forward_batch: ForwardBatch) -> None:
-        if not _is_tpu:
+        if self._distributed_top_k_backend is None:
             return
-        from sglang_tpu.sampler import (
-            select_logits_output_mode,
-        )
-
-        forward_batch.logits_output_mode = select_logits_output_mode(
-            forward_batch, self.model_runner.model
+        forward_batch.logits_output_mode = (
+            self._distributed_top_k_backend.select_logits_output_mode(
+                forward_batch, self.model_runner.model
+            )
         )
 
     def _execute_decode(

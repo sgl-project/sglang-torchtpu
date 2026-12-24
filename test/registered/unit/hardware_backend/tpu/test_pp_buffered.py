@@ -43,6 +43,7 @@ from sglang_tpu.pp_buffered import (  # noqa: E402
     Transport,
     hbm_reserve_bytes,
 )
+from sglang_tpu.scheduler_extension import TpuSchedulerExtension  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -337,6 +338,36 @@ class TestPPBufferedHandoffBounds(unittest.TestCase):
         producer.join(timeout=10)
         self.assertEqual(queued, [0, 1, 2])
         handoff.close()
+        self.assertEqual(handoff.sent, 3)
+
+    def test_deferred_send_backpressure_allows_retirement_before_wait(self):
+        net = FakeNet()
+        gate = threading.Event()
+        handoff = make_handoff(0, 2, net, depth=2, send_gate=gate)
+        peer = FakeTransport(net, 11)
+        for transfer in range(1, 4):
+            peer.recv_list([torch.empty((8, HIDDEN))], src=10, tag=transfer)
+        queued = threading.Event()
+        retired = threading.Event()
+
+        def produce():
+            for step in range(3):
+                handoff.begin_iteration(True)
+                handoff.end_iteration(outgoing(0, step, 8, 0), wait_for_room=step < 2)
+            queued.set()
+            handoff.wait_send_slot()
+            retired.set()
+
+        producer = threading.Thread(target=produce)
+        producer.start()
+        try:
+            self.assertTrue(queued.wait(timeout=10))
+            self.assertFalse(retired.wait(timeout=0.1))
+        finally:
+            gate.set()
+            producer.join(timeout=10)
+            handoff.close()
+        self.assertTrue(retired.is_set())
         self.assertEqual(handoff.sent, 3)
 
     def test_aux_of_another_dtype_is_refused(self):
@@ -801,7 +832,9 @@ class TestReceiveProxy(unittest.TestCase):
         scheduler.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(compile_policy=policy)
         )
-        handoff.rows_of = lambda batch: pp_scheduler.pp_forward_rows(scheduler, batch)
+        handoff.rows_of = lambda batch: pp_scheduler.pp_forward_rows(
+            scheduler.tp_worker.model_runner, batch
+        )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             reqs=[object(), object()],
@@ -824,11 +857,7 @@ class TestReceiveProxy(unittest.TestCase):
     def test_decode_rows_follow_the_batch_size(self):
         policy = Mock()
         policy.forward_rows.return_value = 8
-        scheduler = SimpleNamespace(
-            tp_worker=SimpleNamespace(
-                model_runner=SimpleNamespace(compile_policy=policy)
-            ),
-        )
+        model_runner = SimpleNamespace(compile_policy=policy)
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             reqs=[object()] * 5,
@@ -836,7 +865,7 @@ class TestReceiveProxy(unittest.TestCase):
             extend_num_tokens=None,
             spec_info=None,
         )
-        self.assertEqual(pp_scheduler.pp_forward_rows(scheduler, batch), 8)
+        self.assertEqual(pp_scheduler.pp_forward_rows(model_runner, batch), 8)
         policy.forward_rows.assert_called_once_with(ForwardMode.DECODE, 5, 5, None)
 
 
@@ -867,6 +896,8 @@ class TestBufferedHandoffWiring(unittest.TestCase):
             )
         )
         policy.model_runner = scheduler.tp_worker.model_runner
+        scheduler.scheduler_extension = TpuSchedulerExtension()
+        scheduler.pp_loop_size = 2
         return scheduler, policy
 
     def _no_cross_rank_padding(self):

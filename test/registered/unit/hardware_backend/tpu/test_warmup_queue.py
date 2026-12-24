@@ -5,6 +5,7 @@ import contextvars
 import sys
 import weakref
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -86,7 +87,9 @@ class _Store:
         self.events.append("finish")
 
 
-def _distributed_queue(monkeypatch, *, save=None, tracer="direct"):
+def _distributed_queue(
+    monkeypatch, *, save=None, tracer="direct", use_spmd_compile=False
+):
     """A one-rank distributed warmup; returns the calls to the store's
     ``create_lowered_graph_store``, replaced so the store (which needs
     TorchTPU) isn't imported."""
@@ -94,7 +97,7 @@ def _distributed_queue(monkeypatch, *, save=None, tracer="direct"):
         tpu_compile_tracer=tracer,
         unsafe_save_torch_compile_bundle=save,
         unsafe_load_torch_compile_bundle=None,
-        use_spmd_compile=False,
+        use_spmd_compile=use_spmd_compile,
     )
     monkeypatch.setattr(warmup_queue.dist, "is_initialized", lambda: True)
     monkeypatch.setattr(warmup_queue.dist, "get_world_size", lambda group=None: 1)
@@ -112,6 +115,36 @@ def _distributed_queue(monkeypatch, *, save=None, tracer="direct"):
 
     monkeypatch.setattr(warmup_queue, "create_lowered_graph_store", create)
     return created
+
+
+@pytest.mark.parametrize(
+    ("attn_dp_size", "explicit_group", "mode_group", "compile_group"),
+    [
+        (1, None, "tp", "tp"),
+        (2, None, "tp", "attn_tp"),
+        (2, "custom", "custom", "custom"),
+    ],
+)
+def test_spmd_warmup_groups(
+    monkeypatch, attn_dp_size, explicit_group, mode_group, compile_group
+):
+    _distributed_queue(monkeypatch, use_spmd_compile=True)
+    monkeypatch.delenv("VERIFY_SPMD_SAFE", raising=False)
+    parallel = SimpleNamespace(
+        attn_dp_size=attn_dp_size,
+        tp_group=SimpleNamespace(cpu_group="tp"),
+        attn_tp_group=SimpleNamespace(cpu_group="attn_tp"),
+    )
+    monkeypatch.setattr(warmup_queue, "get_parallel", lambda: parallel)
+    gather = Mock(wraps=warmup_queue.dist.all_gather_object)
+    monkeypatch.setattr(warmup_queue.dist, "all_gather_object", gather)
+    compiler = Mock()
+    monkeypatch.setattr(warmup_queue, "SPMDCompiler", compiler)
+
+    with collect_warmups(group=explicit_group) as queue:
+        assert queue.spmd_compiler is compiler.return_value
+    assert gather.call_args.kwargs["group"] == mode_group
+    compiler.assert_called_once_with(compile_group, verify_spmd_safe=False)
 
 
 @pytest.mark.parametrize("fail", [False, True])

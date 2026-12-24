@@ -83,6 +83,7 @@ def _installed():
             (dit, "_minimax_h3_attention_core_bcg"),
             (dit.MiniMaxH3DiTModel, "_compile_conditions"),
             (dit.MiniMaxH3DiTModel, "_embed"),
+            (dit.MiniMaxH3MLP, "forward"),
         ):
             stack.enter_context(patch.object(target, name, getattr(target, name)))
         minimax_h3.install()
@@ -652,6 +653,179 @@ def _image_branch(text_len, latent_h, latent_w, blocks):
         "text_token_tags": torch.ones(text_len, dtype=torch.long),
     }
     return denoising._image_branch_inputs(embedding, blocks, latent_h, latent_w)
+
+
+def _meta_fc1():
+    _init_parallel_state()
+    with torch.device("meta"):
+        return dit.MiniMaxH3MLP(_tiny_arch(), quant_config=None, prefix="test.mlp").fc1
+
+
+def _lora_fc1(base, *, merged, disable_lora=False, has_lora_output_offset=False):
+    """A LoRA wrapper around ``base`` in one adapter state, without adapters."""
+    from sglang.multimodal_gen.runtime.layers.lora.linear import (
+        MergedColumnParallelLinearWithLoRA,
+    )
+
+    wrapper = object.__new__(MergedColumnParallelLinearWithLoRA)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.base_layer = base
+    wrapper.merged = merged
+    wrapper.disable_lora = disable_lora
+    wrapper.has_lora_output_offset = has_lora_output_offset
+    return wrapper
+
+
+class TestSplittableFc1(CustomTestCase):
+    """The fc1 states the SwiGLU split takes; the rest keep the stock forward."""
+
+    def test_plain_fc1_splits(self):
+        fc1 = _meta_fc1()
+        self.assertIs(minimax_h3._splittable_fc1(fc1), fc1)
+
+    def test_quantized_fc1_stays_stock(self):
+        from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
+
+        class _QuantMethodStub(UnquantizedLinearMethod):
+            pass
+
+        fc1 = _meta_fc1()
+        fc1.quant_method = _QuantMethodStub()
+        self.assertIsNone(minimax_h3._splittable_fc1(fc1))
+
+    def test_pre_hooked_fc1_stays_stock(self):
+        fc1 = _meta_fc1()
+        fc1.register_forward_pre_hook(lambda mod, args: args)
+        self.assertIsNone(minimax_h3._splittable_fc1(fc1))
+
+    def test_post_hooked_fc1_stays_stock(self):
+        fc1 = _meta_fc1()
+        fc1.register_forward_hook(lambda mod, args, out: out)
+        self.assertIsNone(minimax_h3._splittable_fc1(fc1))
+
+    def test_merged_lora_unwraps_to_base_layer(self):
+        fc1 = _meta_fc1()
+        wrapper = _lora_fc1(fc1, merged=True)
+        self.assertIs(minimax_h3._splittable_fc1(wrapper), fc1)
+
+    def test_disabled_lora_unwraps_to_base_layer(self):
+        fc1 = _meta_fc1()
+        wrapper = _lora_fc1(fc1, merged=False, disable_lora=True)
+        self.assertIs(minimax_h3._splittable_fc1(wrapper), fc1)
+
+    def test_active_unmerged_lora_stays_stock(self):
+        wrapper = _lora_fc1(_meta_fc1(), merged=False)
+        self.assertIsNone(minimax_h3._splittable_fc1(wrapper))
+
+    def test_merged_lora_with_output_offset_stays_stock(self):
+        wrapper = _lora_fc1(_meta_fc1(), merged=True, has_lora_output_offset=True)
+        self.assertIsNone(minimax_h3._splittable_fc1(wrapper))
+
+    def test_post_hooked_lora_wrapper_stays_stock(self):
+        wrapper = _lora_fc1(_meta_fc1(), merged=True)
+        wrapper.register_forward_hook(lambda mod, args, out: out)
+        self.assertIsNone(minimax_h3._splittable_fc1(wrapper))
+
+    def test_post_hooked_lora_base_layer_stays_stock(self):
+        fc1 = _meta_fc1()
+        fc1.register_forward_hook(lambda mod, args, out: out)
+        wrapper = _lora_fc1(fc1, merged=True)
+        self.assertIsNone(minimax_h3._splittable_fc1(wrapper))
+
+
+class TestSwiGLUEpiloguePatch(CustomTestCase):
+    # Compiled split dots vs the eager fused fc1: bf16 rounding differences.
+    RTOL = 1.6e-2
+    ATOL = 1e-2
+    SPLIT_LINEARS = 3  # gate, up, fc2
+    STOCK_LINEARS = 2  # fc1, fc2
+
+    def _tpu_mlp(self):
+        import torch_tpu  # noqa: F401
+
+        _init_parallel_state()
+        TpuOOTPlatform.set_device(TpuOOTPlatform.get_local_torch_device())
+        torch.manual_seed(0)
+        mlp = dit.MiniMaxH3MLP(_tiny_arch(), quant_config=None, prefix="test.mlp").to(
+            "tpu"
+        )
+        for p in mlp.parameters():
+            p.data.normal_(0.0, 0.05)
+        return mlp
+
+    def _eager_and_compiled(self, mlp, rows):
+        """Eager and compiled outputs on ``rows`` rows, and the graph's targets."""
+        from torch._dynamo.backends.registry import lookup_backend
+
+        x = torch.randn(rows, 256, dtype=torch.bfloat16, device="tpu")
+        targets = []
+        tpu_backend = lookup_backend("tpu")
+
+        def recording_backend(gm, example_inputs):
+            targets.extend(str(node.target) for node in gm.graph.nodes)
+            return tpu_backend(gm, example_inputs)
+
+        with _installed(), torch.no_grad():
+            eager_out = mlp(x)
+            compiled = torch.compile(
+                mlp, backend=recording_backend, dynamic=False, fullgraph=True
+            )
+            compiled_out = compiled(x)
+        return eager_out.cpu(), compiled_out.cpu(), targets
+
+    def _assert_graph(self, eager_out, compiled_out, targets, *, split):
+        torch.testing.assert_close(
+            compiled_out, eager_out, rtol=self.RTOL, atol=self.ATOL
+        )
+        linears = [t for t in targets if "linear" in t]
+        expected = self.SPLIT_LINEARS if split else self.STOCK_LINEARS
+        self.assertEqual(len(linears), expected, targets)
+        barrier = any("optimization_barrier" in t for t in targets)
+        self.assertEqual(barrier, split, targets)
+
+    def test_install_wraps_mlp_forward_idempotently(self):
+        stock = dit.MiniMaxH3MLP.__dict__["forward"]
+        with _installed():
+            wrapped = dit.MiniMaxH3MLP.__dict__["forward"]
+            self.assertIsNot(wrapped, stock)
+            self.assertTrue(getattr(wrapped, "__wrapped_by_sglang_tpu__", False))
+        self.assertIs(dit.MiniMaxH3MLP.__dict__["forward"], stock)
+
+    def test_tuple_input_delegates_to_stock_forward(self):
+        # The pre-quantized (h_fp8, h_scales) input of the FP8 block path.
+        calls = []
+
+        def stock(mlp, x):
+            calls.append(x)
+            return "stock"
+
+        mlp_forward = minimax_h3._swiglu_epilogue_forward(stock)
+        x = (torch.zeros(4, 256), torch.ones(4, 1))
+        with patch.object(torch.compiler, "is_compiling", return_value=True):
+            self.assertEqual(mlp_forward(None, x), "stock")
+        self.assertEqual(calls, [x])
+
+    def test_compiled_mlp_splits_fc1_and_emits_optimization_barrier(self):
+        mlp = self._tpu_mlp()
+        eager_out, compiled_out, targets = self._eager_and_compiled(
+            mlp, minimax_h3._MIN_SWIGLU_EPILOGUE_ROWS
+        )
+        self._assert_graph(eager_out, compiled_out, targets, split=True)
+
+    def test_compiled_mlp_below_min_rows_keeps_stock_forward(self):
+        mlp = self._tpu_mlp()
+        eager_out, compiled_out, targets = self._eager_and_compiled(
+            mlp, minimax_h3._MIN_SWIGLU_EPILOGUE_ROWS // 2
+        )
+        self._assert_graph(eager_out, compiled_out, targets, split=False)
+
+    def test_compiled_merged_lora_fc1_uses_split_path(self):
+        mlp = self._tpu_mlp()
+        mlp.fc1 = _lora_fc1(mlp.fc1, merged=True)
+        eager_out, compiled_out, targets = self._eager_and_compiled(
+            mlp, minimax_h3._MIN_SWIGLU_EPILOGUE_ROWS
+        )
+        self._assert_graph(eager_out, compiled_out, targets, split=True)
 
 
 class TestMiniMaxH3FullLoopPlatform(CustomTestCase):

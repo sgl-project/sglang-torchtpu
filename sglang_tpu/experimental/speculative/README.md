@@ -1,8 +1,11 @@
 # Experimental TPU spec worker
 
 Every algorithm is written as draft -> verify -> commit over static, bucketed
-shapes. It is enabled by default (set `SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0`
-to fall back to core's spec workers). It requires
+shapes. It is enabled by default. Set `SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0`
+and `SGLANG_TPU_HOST_PADDING_NO_D2H=0` to fall back to core's spec workers; EAGLE,
+MTP and EAGLE3 then run core's EAGLE driver with the TPU draft execution in
+`../../eagle_worker_tpu.py`. Neither route serves `--speculative-adaptive`: core
+warns and keeps static parameters. It requires
 overlap scheduling (except on a P/D prefill). For an example launch config, see
 `benchmark/tpu/recipe/configs/qwen3_8_27b/mtp_gate.py`.
 
@@ -207,6 +210,7 @@ Both raiden roles serve every algorithm with the same spec flags.
   `supports_pd_decode_swa_hicache`), since its draft KV at position i is projected
   from the target hidden at i. Every DFlash-family draft keeps its KV in the
   HiCache draft sidecar.
+- Windowed (all-SWA) draft extend: projects only rows whose SWA slot outlives the extend (`draft_kv_retention.py`).
 - KV free fence: commit writes draft KV after the accept outputs the result
   copies, so commit and extend return an output of their last KV write as
   `kv_fence_tail` (MTP's draft hidden, EAGLE3's seed token, the block KV

@@ -20,6 +20,10 @@ from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
+    ScheduleBatchDisaggregationDecodeMixin,
+)
+from sglang.srt.utils.device import async_h2d, async_h2d_stack
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -137,6 +141,66 @@ class TestHostUploadDoesNotWait(CustomTestCase):
         expected = torch.full((8, 4), -1.0, dtype=torch.bfloat16)
         expected[rows] = src.cpu()
         self.assertTrue(torch.equal(dest.cpu(), expected))
+
+    def test_async_h2d_does_not_wait(self):
+        """Bug regression: without pinned memory (TPU) async_h2d copied blocking,
+        so every caller waited for the TPU work already queued."""
+        out = self._assert_no_wait(
+            "async_h2d", lambda: async_h2d([7, 9, 11], dtype=torch.int64, device=DEV)
+        )
+        self.assertEqual(out.cpu().tolist(), [7, 9, 11])
+
+    def test_async_h2d_stack_does_not_wait(self):
+        """Bug regression: async_h2d_stack copied its stacked host tensors
+        blocking without pinned memory, as async_h2d did."""
+        rows = [torch.full((4,), i, dtype=torch.int32) for i in range(3)]
+        out = self._assert_no_wait(
+            "async_h2d_stack", lambda: async_h2d_stack(rows, device=DEV)
+        )
+        self.assertEqual(out.cpu().tolist(), [[i] * 4 for i in range(3)])
+
+    def test_process_prebuilt_does_not_wait(self):
+        """Bug regression: a PD decode prebuilt batch's last tokens went through
+        a blocking upload, so process_prebuilt waited for the decode step in
+        flight, with the TPU idle behind it (about 30 ms per admitted batch on a
+        PD decode server before async_h2d became non-blocking on TPU). Also
+        catches process_prebuilt moving to another blocking upload."""
+
+        def call():
+            # The batch fields process_prebuilt and the TPU platform's input
+            # placement read. A speculative batch, so the last tokens become
+            # its draft input (the draft builder hands them back).
+            batch = SimpleNamespace(
+                reqs=[
+                    SimpleNamespace(
+                        output_ids=[token],
+                        swa_branching_seqlen=None,
+                        grammar=None,
+                        finished=lambda: False,
+                        skip_radix_cache_insert=True,  # no tree to checkpoint into
+                        prefix_len=4,
+                        extend_end=4,
+                    )
+                    for token in (7, 9)
+                ],
+                tree_cache=None,
+                device=DEV,
+                spec_algorithm=SimpleNamespace(
+                    is_none=lambda: False,
+                    build_disagg_draft_input=lambda batch, last, future_map: last,
+                ),
+                token_to_kv_pool_allocator=SimpleNamespace(page_size=4),
+                req_to_token_pool=SimpleNamespace(
+                    req_to_token=torch.zeros(1, 16, dtype=torch.int32, device=DEV)
+                ),
+            )
+            ScheduleBatchDisaggregationDecodeMixin.process_prebuilt(batch, None)
+            return batch.spec_info
+
+        out = self._assert_no_wait("process_prebuilt", call)
+        self.assertEqual(out.device.type, DEV.type)
+        self.assertEqual(out.dtype, torch.int64)
+        self.assertEqual(out.cpu().tolist(), [7, 9])
 
     def test_upload_copies_host_bytes_at_call_time(self):
         from sglang_tpu.host_upload import upload

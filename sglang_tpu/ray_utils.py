@@ -120,7 +120,7 @@ def _resolve_bundle_order_from_probes(
     is the bundle index whose physical ``TPU_WORKER_ID == k``, so scheduler node
     ``k`` lands on physical worker ``k`` -- matching the slicebuilder endpoint
     list and ``MASTER_ADDR`` (both ordered by ``TPU_WORKER_ID``; see
-    ``discover_tpu_worker_hostnames`` / ``initialize_torch_tpu_worker``). Ray does
+    ``discover_tpu_worker_hostnames`` / ``monkey_patch_torch_tpu_env``). Ray does
     not guarantee bundle indices follow ``TPU_WORKER_ID`` order, so relying on
     numeric bundle order silently misplaces ranks for nnodes >= 3.
 
@@ -305,3 +305,106 @@ def tpu_actor_runtime_env(server_args) -> dict:
     if not env_vars:
         return {}
     return {"runtime_env": {"env_vars": env_vars}}
+
+
+def prepare_tpu_ray_launch(server_args, nnodes: int) -> tuple:
+    """Driver-side TPU Ray launch plan: ``TpuSRTPlatform.prepare_ray_launch``.
+
+    Honors the configured nnodes, discovering the pre-ordered host list from
+    the live cluster; nnodes=0 opts into auto-detecting the count. The computed
+    TPU env is stashed on the returned record (tpu_worker_hostnames /
+    torch_tpu_slicebuilder_addresses / torch_tpu_topology) and injected into
+    every scheduler actor via runtime_env (``tpu_actor_runtime_env``) -- the
+    only channel Ray propagates, since it does NOT forward the driver's
+    os.environ. runtime_env also carries a curated allowlist of the driver's
+    launcher-set config env that the actor would otherwise lose (see
+    ``_forwarded_driver_env``).
+    """
+    from sglang.srt.runtime_context import get_parallel
+
+    if not ray.is_initialized():
+        ray.init(address="auto", ignore_reinit_error=True)
+
+    # Log (once, here on the driver -- not per actor) the launcher-set config
+    # env we forward to every scheduler actor via runtime_env, since Ray
+    # would otherwise drop it (actors inherit only the raylet env). Values
+    # included so the full LIBTPU_INIT_ARGS / flags are visible in one line.
+    forwarded_env = _forwarded_driver_env()
+    if forwarded_env:
+        logger.info(
+            "Ray TPU: forwarding %d driver env var(s) to scheduler actors "
+            "via runtime_env: %s",
+            len(forwarded_env),
+            redact_env_for_log(forwarded_env),
+        )
+
+    # Detect nnodes if not specified. This is needed for TPU multihost.
+    if nnodes == 0:
+        detected = detect_tpu_nnodes()
+        nnodes = max(detected, 1)
+        logger.info(
+            "Ray discovery: nnodes=0 (auto); detected %d TPU node(s), using nnodes=%d",
+            detected,
+            nnodes,
+        )
+        server_args = server_args.replace_resolved(
+            "ray.tpu_nnodes_autodetect", nnodes=nnodes
+        )
+        # Run the (tp_size * pp_size) % nnodes check that
+        # check_server_args deferred for nnodes=0. A non-divisor
+        # under-provisions the placement group and the launch hangs
+        # forever -- fail loud instead.
+        ranks = get_parallel().tp_size * get_parallel().pp_size
+        if ranks % nnodes != 0:
+            raise ValueError(
+                f"Auto-detected {nnodes} TPU node(s), but "
+                f"tp_size * pp_size = {ranks} is not "
+                f"divisible by {nnodes}. The placement group would be "
+                "under-provisioned and the launch would hang. Pass "
+                "--nnodes explicitly to match your TPU slice topology."
+            )
+
+    # Single vs multi host stay separate (not merged) because the
+    # slicebuilder is built differently. Single-host: nnodes==1 forces a
+    # STRICT_PACK 1-bundle placement group, so all tp actors -- and the
+    # co-located Engine (enforced by _find_engine_bundle) -- live on ONE
+    # node; the endpoints are random free localhost ports picked ONCE on
+    # the driver and injected so every same-node actor agrees on the port
+    # list (Ray doesn't auto-propagate the driver's os.environ, and "localhost"
+    # resolves to each actor's own loopback -- valid precisely because
+    # they share the node). Multi-host: endpoints are deterministic
+    # (host:base_port+i), so the driver only stashes the physically-
+    # ordered host list and each actor rebuilds them itself.
+    if nnodes <= 1:
+        from sglang_tpu.patches import (
+            compute_single_host_tpu_env,
+        )
+
+        single_host_env = compute_single_host_tpu_env(
+            get_parallel().tp_size * get_parallel().pp_size
+        )
+        server_args = server_args.replace_resolved(
+            "ray.tpu_single_host_env",
+            # Force TPU_WORKER_HOSTNAMES="" into every actor. On a
+            # multi-host GKE slice each pod inherits the slice-wide
+            # value from `ray start`; without overriding it, the actor's
+            # worker environment preparation would see
+            # len(hosts) > 1, take the multihost branch, discard the
+            # injected single-host slicebuilder, and hang at rendezvous.
+            tpu_worker_hostnames="",
+            torch_tpu_slicebuilder_addresses=single_host_env[
+                "TORCH_TPU_SLICEBUILDER_ADDRESSES"
+            ],
+            torch_tpu_topology=single_host_env.get("TORCH_TPU_TOPOLOGY"),
+        )
+    else:
+        tpu_worker_hostnames = discover_tpu_worker_hostnames(nnodes)
+        if tpu_worker_hostnames:
+            # Multihost: stash the physically-ordered (TPU_WORKER_ID) host
+            # list. Actors rebuild the slicebuilder deterministically from it
+            # (see _prepare_tpu_env), so the port list is identical everywhere.
+            server_args = server_args.replace_resolved(
+                "ray.tpu_worker_hostnames",
+                tpu_worker_hostnames=tpu_worker_hostnames,
+            )
+    return server_args, nnodes

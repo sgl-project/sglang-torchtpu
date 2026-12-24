@@ -15,11 +15,11 @@ from sglang.test.test_utils import (
     CustomTestCase,
     popen_launch_server,
 )
-from sglang.test.tpu.utils.server_test_suite import (
+from sglang_tpu.envs import envs
+from sglang_tpu.testing.utils.server_test_suite import (
     chip_pin_for_test,
     chip_url_for_test,
 )
-from sglang_tpu.envs import envs
 
 # Every file under test/registered carries a registration.
 register_tpu_ci(
@@ -52,7 +52,7 @@ class TrueOnPolicyTestCase(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        os.environ.setdefault("SGLANG_PLATFORM", "tpu")
+        os.environ.setdefault("SGLANG_PLATFORM", "tpu_oot")
         cls._env_stack = ExitStack()
         flags = [
             envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY,

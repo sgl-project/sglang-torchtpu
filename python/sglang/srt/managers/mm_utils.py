@@ -663,18 +663,17 @@ def embed_mm_inputs(
         )
 
     # 4. scatter embeddings into input embedding
-    if _is_tpu and not envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.get():
-        from sglang_tpu.mm_embed_tpu import embed_mm_on_host
-
-        input_embeds, input_deepstack_embeds = embed_mm_on_host(
-            input_embeds=input_embeds,
-            deepstack_shape=deepstack_embedding_shape if use_deepstack else None,
-            modalities=modalities,
-            embeddings=embeddings,
-            masks=masks,
-            deepstack_embeddings=deepstack_embeddings,
-            use_deepstack=use_deepstack,
-        )
+    placed = mm_schedule.mm_embed_policy.place_embeddings(
+        input_embeds,
+        deepstack_shape=deepstack_embedding_shape if use_deepstack else None,
+        modalities=modalities,
+        embeddings=embeddings,
+        masks=masks,
+        deepstack_embeddings=deepstack_embeddings,
+        use_deepstack=use_deepstack,
+    )
+    if placed is not None:
+        input_embeds, input_deepstack_embeds = placed
         if use_deepstack:
             other_info["input_deepstack_embeds"] = input_deepstack_embeds
         return input_embeds, other_info

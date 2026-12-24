@@ -45,7 +45,7 @@ from sglang.srt.runtime_context import (
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
 from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.kv_free_fence import HeldPages
+from sglang_tpu.kv_free_fence import HeldPages, get_kv_free_fence
 from sglang_tpu.kv_mxint8 import GROUP_SIZE as MXINT8_DEFAULT_GROUP_SIZE
 from sglang_tpu.kv_mxint8 import cache_bytes_per_token as mxint8_cache_bytes_per_token
 from sglang_tpu.kv_pool import (
@@ -1498,8 +1498,9 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             )
             self._kvcache._draft_swa_sidecar = self._draft_swa_sidecar
             self.swa_attn_allocator._sidecar = self._draft_swa_sidecar
-            if self.kv_free_fence is not None:
-                self.kv_free_fence.attach(self._draft_swa_sidecar.allocator)
+            fence = get_kv_free_fence(self)
+            if fence is not None:
+                fence.attach(self._draft_swa_sidecar.allocator)
         draft_pool.register_mapping(self._draft_swa_sidecar.mapping)
 
     def set_full_to_swa_mapping(

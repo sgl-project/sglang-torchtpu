@@ -15,6 +15,7 @@ from sglang.srt.managers.scheduler_components import (
     profiler_manager as scheduler_profiler,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.observability.profiling_session import VendorProfileContext
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope
 from sglang_tpu import profiler as tpu_profiler
@@ -25,6 +26,7 @@ from sglang_tpu.profiler import (
     start_tpu_profile,
     stop_tpu_profile,
 )
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 # Pure-logic tests. torch_tpu is faked via sys.modules and ProfilerActivity.TPU
 # is aliased to PrivateUse1 the way torch_tpu does it, so this runs on the CPU
@@ -96,9 +98,11 @@ class TestResolveTpuProfileOptions(CustomTestCase):
             ),
         )
 
-        # Normal prefixes with ':' or ';' stay untouched unless prefixed with 'opts:'.
-        colon_name, _ = resolve_tpu_profile_options("run:1")
-        self.assertEqual(colon_name, "run:1")
+        # Plain prefix without ':' or ';' stays untouched; trailing ';' is stripped.
+        name, _ = resolve_tpu_profile_options("decode_run1")
+        self.assertEqual(name, "decode_run1")
+        stripped_name, _ = resolve_tpu_profile_options("decode;")
+        self.assertEqual(stripped_name, "decode")
 
         # Narrowing keys <= 0 drop the key so libtpu traces all chips/cores.
         with (
@@ -134,9 +138,22 @@ class TestResolveTpuProfileOptions(CustomTestCase):
                 "tpu_num_sparse_core_tiles_to_trace", opts.experimental_options
             )
 
-            # Options in both opts:-prefixed profile_prefix and profiler_kwargs -> profiler_kwargs wins
+            # Combined <prefix>;key:value;... preserves filename prefix and parses options.
+            name_pref, opts_pref = resolve_tpu_profile_options(
+                "decode_run2;host_tracer_level:2;tpu_perf_counters:true"
+            )
+            self.assertEqual(name_pref, "decode_run2")
+            self.assertEqual(opts_pref.host_tracer_level, 2)
+            self.assertIs(opts_pref.experimental_options["tpu_perf_counters"], True)
+
+            # Bare single option (no ';') clears prefix to None.
+            name_bare, opts_bare = resolve_tpu_profile_options("host_tracer_level:2")
+            self.assertIsNone(name_bare)
+            self.assertEqual(opts_bare.host_tracer_level, 2)
+
+            # Options in both profile_prefix and profiler_kwargs -> profiler_kwargs wins.
             name2, opts2 = resolve_tpu_profile_options(
-                "opts:host_tracer_level:2;tpu_perf_counters:true",
+                "host_tracer_level:2;tpu_perf_counters:true",
                 profiler_kwargs={
                     "host_tracer_level": 0,
                     "python_tracer_level": 1,
@@ -148,10 +165,17 @@ class TestResolveTpuProfileOptions(CustomTestCase):
             self.assertIs(opts2.experimental_options["tpu_perf_counters"], True)
 
     def test_resolve_invalid_options(self):
+        # Legacy 'opts:' marker from #2499 is rejected upfront.
+        with self.assertRaisesRegex(ValueError, "opts:"):
+            resolve_tpu_profile_options("opts:host_tracer_level:2")
         with self.assertRaises(ValueError):
-            resolve_tpu_profile_options("opts:host_tracer_level-3;")
+            resolve_tpu_profile_options("my;run")
         with self.assertRaises(ValueError):
-            resolve_tpu_profile_options("opts:tpu_trace_mode:bad$val")
+            resolve_tpu_profile_options(
+                "run1;host_tracer_level-3;device_tracer_level:1"
+            )
+        with self.assertRaises(ValueError):
+            resolve_tpu_profile_options("run1;tpu_trace_mode:bad$val")
         with self.assertRaises(ValueError):
             resolve_tpu_profile_options(
                 "run1", profiler_kwargs={"tpu_trace_mode": "A,B"}
@@ -162,7 +186,7 @@ class TestResolveTpuProfileOptions(CustomTestCase):
             )
         # Reserved keys (run_dir, worker_rank) cannot be overridden by callers.
         with self.assertRaisesRegex(ValueError, "run_dir"):
-            resolve_tpu_profile_options("opts:run_dir:/tmp/other")
+            resolve_tpu_profile_options("run1;run_dir:/tmp/other")
         with self.assertRaisesRegex(ValueError, "worker_rank"):
             resolve_tpu_profile_options("run1", profiler_kwargs={"worker_rank": "0"})
         # Narrowing keys must be integers (not bool or str).
@@ -172,7 +196,7 @@ class TestResolveTpuProfileOptions(CustomTestCase):
                 profiler_kwargs={"tpu_num_chips_to_profile_per_task": True},
             )
         with self.assertRaisesRegex(ValueError, "tpu_num_sparse_cores_to_trace"):
-            resolve_tpu_profile_options("opts:tpu_num_sparse_cores_to_trace:all")
+            resolve_tpu_profile_options("run1;tpu_num_sparse_cores_to_trace:all")
         # Trailing newlines cannot bypass reserved/level keys; empty or control
         # whitespace values are rejected.
         for bad_kwargs in (
@@ -423,6 +447,115 @@ class TestRealTorchProfilerOnCpu(CustomTestCase):
         self.assertEqual(len(list(output_dir.glob("*.pt.trace.json.gz"))), 1)
 
 
+class TestTpuXprofVendorProfiler(CustomTestCase):
+    """TpuSRTPlatform.get_vendor_profiler("TPU", context) adapter tests."""
+
+    def test_tpu_only_and_cpu_plus_tpu_with_fork_context(self):
+        _clean_profile_env(self)
+        tmpdir = Path(enter_scope(self, tempfile.TemporaryDirectory()))
+        for activities, expected_host_level, expect_cpu in (
+            (("TPU",), 0, False),
+            (("CPU", "TPU"), 2, True),
+        ):
+            with self.subTest(activities=activities):
+                captured = {}
+
+                def _fake_config(**kwargs):
+                    captured["config"] = kwargs
+                    return types.SimpleNamespace(**kwargs)
+
+                fake_prof = MagicMock()
+
+                def _fake_profile(**kwargs):
+                    captured["profile"] = kwargs
+                    return fake_prof
+
+                context = VendorProfileContext(
+                    output_dir=str(tmpdir),
+                    cpu_group=None,
+                    tp_rank=0,
+                    first_rank_in_node=True,
+                    capture_stem="profile-pid-TP-0",
+                    activities=activities,
+                )
+                profiler = TpuSRTPlatform().get_vendor_profiler("TPU", context)
+                self.assertTrue(profiler.replaces_torch_profiler)
+                with (
+                    patch.object(
+                        _ProfilerActivity,
+                        "TPU",
+                        _ProfilerActivity.PrivateUse1,
+                        create=True,
+                    ),
+                    patch.object(
+                        tpu_profiler,
+                        "_tpu_profiler_config_cls",
+                        return_value=_fake_config,
+                    ),
+                    patch("torch.profiler.profile", side_effect=_fake_profile),
+                    patch("torch.profiler.tensorboard_trace_handler"),
+                ):
+                    profiler.start()
+                    profiler.stop(export=True)
+
+                self.assertEqual(
+                    captured["config"]["run_dir"], tmpdir / "profile-pid-TP-0"
+                )
+                self.assertEqual(
+                    captured["config"]["host_tracer_level"], expected_host_level
+                )
+                has_cpu = _ProfilerActivity.CPU in captured["profile"]["activities"]
+                self.assertEqual(has_cpu, expect_cpu)
+                fake_prof.start.assert_called_once_with()
+                fake_prof.stop.assert_called_once_with()
+
+    def test_four_field_upstream_context_preserves_host_and_distinct_ranks(self):
+        _clean_profile_env(self)
+        tmpdir = Path(enter_scope(self, tempfile.TemporaryDirectory()))
+        run_dirs = []
+        for rank in (0, 1):
+            captured = {}
+
+            def _fake_config(**kwargs):
+                captured["config"] = kwargs
+                return types.SimpleNamespace(**kwargs)
+
+            # Upstream sgl-project/sglang#55916 four-field VendorProfileContext.
+            upstream_ctx = types.SimpleNamespace(
+                output_dir=str(tmpdir),
+                cpu_group=None,
+                tp_rank=rank,
+                first_rank_in_node=(rank == 0),
+            )
+            profiler = TpuSRTPlatform().get_vendor_profiler("TPU", upstream_ctx)
+            with (
+                patch.object(
+                    _ProfilerActivity,
+                    "TPU",
+                    _ProfilerActivity.PrivateUse1,
+                    create=True,
+                ),
+                patch.object(
+                    tpu_profiler,
+                    "_tpu_profiler_config_cls",
+                    return_value=_fake_config,
+                ),
+                patch("torch.profiler.profile", return_value=MagicMock()),
+                patch("torch.profiler.tensorboard_trace_handler"),
+            ):
+                profiler.start()
+                profiler.stop(export=True)
+
+            self.assertEqual(captured["config"]["host_tracer_level"], 2)
+            run_dirs.append(captured["config"]["run_dir"])
+
+        self.assertEqual(len(set(run_dirs)), 2)
+        self.assertEqual(
+            run_dirs,
+            [tmpdir / "profile-TP-0", tmpdir / "profile-TP-1"],
+        )
+
+
 class TestStopProfileSynchronization(CustomTestCase):
     """A staged TPU stop must drain the device before xprof stops.
 
@@ -435,6 +568,17 @@ class TestStopProfileSynchronization(CustomTestCase):
         self.addCleanup(self._tmp.cleanup)
 
     def _stopping_manager(self, trace):
+        profiler = None
+        if trace is not None:
+            context = VendorProfileContext(
+                output_dir=self._tmp.name,
+                cpu_group=None,
+                tp_rank=0,
+                first_rank_in_node=True,
+                activities=("TPU",),
+            )
+            profiler = TpuSRTPlatform().get_vendor_profiler("TPU", context)
+            profiler._trace = trace
         with (
             envs.SGLANG_PROFILE_V2.override(False),
             patch.object(
@@ -447,7 +591,7 @@ class TestStopProfileSynchronization(CustomTestCase):
                 get_forward_ct=lambda: 0
             )
         manager.profile_in_progress = True
-        manager.tpu_profiler = trace
+        manager.vendor_profilers = [profiler] if profiler is not None else []
         manager.torch_profiler_output_dir = Path(self._tmp.name)
         manager.profiler_activities = ["TPU"]
         manager.profile_prefix = ""
@@ -455,10 +599,12 @@ class TestStopProfileSynchronization(CustomTestCase):
 
     def _stop_and_record(self, manager, **stop_kwargs):
         calls = []
+        platform = TpuSRTPlatform()
         with (
             envs.SGLANG_PROFILE_V2.override(False),
+            patch.object(scheduler_profiler, "current_platform", platform),
             patch.object(
-                scheduler_profiler.current_platform,
+                platform,
                 "synchronize",
                 side_effect=lambda: calls.append("synchronize"),
             ),
