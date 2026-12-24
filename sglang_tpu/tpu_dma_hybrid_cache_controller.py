@@ -55,7 +55,8 @@ _KV_PAGE_POOLS = frozenset(
     (PoolName.KV, PoolName.SWA, PoolName.DRAFT, PoolName.DRAFT_SWA)
 )
 # Recurrent-state slots: the fence does not hold freed slots, so a load into one
-# waits for the in-flight forwards instead (see start_loading).
+# waits for the in-flight forwards when a target slot may still be written
+# (see start_loading).
 _STATE_SLOT_POOLS = frozenset((PoolName.MAMBA,))
 
 
@@ -96,6 +97,20 @@ class _FencedDeviceToHostEngine(L2TransferEngine):
     def submit_device_to_host(self, transfers: list[L2Transfer]) -> TransferCompletion:
         # The DMA engine takes pool rows as they are; the base engine would translate.
         assert all(transfer.device_translate is None for transfer in transfers)
+        fence = self._controller.kv_free_fence
+        if fence is not None and fence._host_write_owners:
+            for transfer in transfers:
+                if (
+                    transfer.host_indices is not None
+                    and transfer.host_indices.numel() > 0
+                    and TpuDMAHybridCacheController._is_tracked_dma_host_pool(
+                        transfer.host_pool
+                    )
+                ):
+                    fence.wait_pending_host_writes(
+                        id(transfer.host_pool),
+                        transfer.host_pool._to_page_ids(transfer.host_indices),
+                    )
 
         def issue() -> CombinedFutureEvent:
             return CombinedFutureEvent(
@@ -158,6 +173,9 @@ class TpuDMAHybridCacheController(HybridCacheController):
             for draft_pool in entry.packed_draft_device_pools:
                 draft_pool.register_layer_transfer_counter(self.layer_done_counter)
         self.l2_transfer_engine = _FencedDeviceToHostEngine(self)
+        # Footprints for in-flight write-through acks (id(ack) -> footprint or
+        # None when an untracked pool/translator requires synchronous ack wait).
+        self._ack_write_footprints: dict[int, Optional[tuple]] = {}
 
     # ----- draft registration guards -----------------------------------------
 
@@ -194,6 +212,8 @@ class TpuDMAHybridCacheController(HybridCacheController):
         # Drain outstanding DMAs before the base clears the ack queues and the
         # cache frees pages: a page the engine is still copying must not return to
         # a free list mid-DMA.
+        self.drain_deferred_write_acks()
+        self._ack_write_footprints.clear()
         for ack in list(self.ack_write_queue) + list(self.ack_load_queue):
             ack.finish_event.synchronize()
         self.layer_done_counter.reset()
@@ -415,26 +435,211 @@ class TpuDMAHybridCacheController(HybridCacheController):
                 )
         return events
 
+    def _resolve_tracked_kv_allocator(
+        self, pool_name: PoolName
+    ) -> Optional[TpuPagedTokenToKVPoolAllocator]:
+        """Return the concrete ``TpuPagedTokenToKVPoolAllocator`` for
+        ``pool_name`` if it is attached to ``self.kv_free_fence``, else None."""
+        fence = self.kv_free_fence
+        if fence is None:
+            return None
+        if pool_name == PoolName.KV:
+            alloc = getattr(
+                self.mem_pool_device_allocator,
+                "full_attn_allocator",
+                self.mem_pool_device_allocator,
+            )
+        elif pool_name == PoolName.SWA:
+            alloc = getattr(
+                self.mem_pool_device_allocator, "swa_attn_allocator", None
+            )
+        else:
+            return None
+        if (
+            type(alloc) is TpuPagedTokenToKVPoolAllocator
+            and alloc.kv_free_fence is fence
+        ):
+            return alloc
+        return None
+
+    @staticmethod
+    def _is_tracked_dma_host_pool(host_pool: Any) -> bool:
+        from sglang_tpu.kv_pool_host import TpuDMAHostKVPool
+
+        return (
+            isinstance(host_pool, TpuDMAHostKVPool)
+            and host_pool._host_page_translator is None
+            and host_pool._device_page_translator is None
+            and getattr(host_pool, "shared_allocation_domain", None) is None
+        )
+
+    def _extract_write_footprint(self, op: CacheOperation) -> Optional[tuple]:
+        """Extract exact device/host page/slot sets for a merged write-through
+        op so it can retire asynchronously behind ``KVFreeFence`` hazard
+        guards. Returns None when any pool uses an untracked allocator or
+        translator (falling back conservatively to synchronous ack waits)."""
+        fence = self.kv_free_fence
+        if fence is None or self.decode_dram_extension is not None:
+            return None
+
+        dev_kv_pages_by_alloc: dict[int, set[int]] = {}
+        dev_mamba_slots: set[int] = set()
+        host_pages_by_pool: dict[int, set[int]] = {}
+
+        anchor = self.mem_pool_host.anchor_entry
+        if op.device_indices.numel() > 0 or op.host_indices.numel() > 0:
+            if not self._is_tracked_dma_host_pool(anchor.host_pool):
+                return None
+            kv_alloc = self._resolve_tracked_kv_allocator(anchor.name)
+            if kv_alloc is None or kv_alloc.page_size != anchor.host_pool.page_size:
+                return None
+            if op.device_indices.numel() > 0:
+                dev_kv_pages_by_alloc.setdefault(id(kv_alloc), set()).update(
+                    anchor.host_pool._to_page_ids(op.device_indices)
+                )
+            if op.host_indices.numel() > 0:
+                host_pages_by_pool.setdefault(id(anchor.host_pool), set()).update(
+                    anchor.host_pool._to_page_ids(op.host_indices)
+                )
+
+        for transfer in op.pool_transfers or ():
+            entry = self.mem_pool_host.entry_map.get(transfer.name)
+            if entry is None or entry is anchor:
+                continue
+            has_dev = (
+                transfer.device_indices is not None
+                and transfer.device_indices.numel() > 0
+            )
+            has_host = (
+                transfer.host_indices is not None
+                and transfer.host_indices.numel() > 0
+            )
+            if not has_dev and not has_host:
+                continue
+            if not self._is_tracked_dma_host_pool(entry.host_pool):
+                return None
+            if entry.name == PoolName.MAMBA:
+                if not fence._state_slots_stamped:
+                    return None
+                if has_dev:
+                    dev_mamba_slots.update(
+                        transfer.device_indices.reshape(-1).tolist()
+                    )
+                if has_host:
+                    host_pages_by_pool.setdefault(id(entry.host_pool), set()).update(
+                        entry.host_pool._to_page_ids(transfer.host_indices)
+                    )
+            else:
+                kv_alloc = self._resolve_tracked_kv_allocator(entry.name)
+                if kv_alloc is None or kv_alloc.page_size != entry.host_pool.page_size:
+                    return None
+                if has_dev:
+                    dev_kv_pages_by_alloc.setdefault(id(kv_alloc), set()).update(
+                        entry.host_pool._to_page_ids(transfer.device_indices)
+                    )
+                if has_host:
+                    host_pages_by_pool.setdefault(id(entry.host_pool), set()).update(
+                        entry.host_pool._to_page_ids(transfer.host_indices)
+                    )
+
+        return (
+            {k: frozenset(v) for k, v in dev_kv_pages_by_alloc.items() if v},
+            frozenset(dev_mamba_slots),
+            {k: frozenset(v) for k, v in host_pages_by_pool.items() if v},
+        )
+
+    def _wait_pending_host_writes_for_op(self, op: CacheOperation) -> None:
+        """Ensure no retired write-through backup is still writing any host
+        page that ``op`` is about to read (H2D load) or overwrite (new D2H)."""
+        fence = self.kv_free_fence
+        if fence is None or not fence._host_write_owners:
+            return
+        anchor = self.mem_pool_host.anchor_entry
+        if op.host_indices is not None and op.host_indices.numel() > 0:
+            if self._is_tracked_dma_host_pool(anchor.host_pool):
+                fence.wait_pending_host_writes(
+                    id(anchor.host_pool),
+                    anchor.host_pool._to_page_ids(op.host_indices),
+                )
+        for transfer in op.pool_transfers or ():
+            entry = self.mem_pool_host.entry_map.get(transfer.name)
+            if entry is None or entry is anchor:
+                continue
+            if transfer.host_indices is None or transfer.host_indices.numel() == 0:
+                continue
+            if self._is_tracked_dma_host_pool(entry.host_pool):
+                fence.wait_pending_host_writes(
+                    id(entry.host_pool),
+                    entry.host_pool._to_page_ids(transfer.host_indices),
+                )
+
+    def _prune_stale_write_footprints(self) -> None:
+        if len(self._ack_write_footprints) <= len(self.ack_write_queue):
+            return
+        live_ids = {id(a) for a in self.ack_write_queue}
+        for ack_id in list(self._ack_write_footprints):
+            if ack_id not in live_ids:
+                del self._ack_write_footprints[ack_id]
+
+    def retire_write_ack_async(self, ack: HiCacheAck) -> bool:
+        """Retire a write-through ack without blocking when all its pools are
+        covered by ``KVFreeFence`` hazard guards. Returns False if the caller
+        must fall back to synchronous ``ack.finish_event.synchronize()``."""
+        footprint = self._ack_write_footprints.pop(id(ack), None)
+        fence = self.kv_free_fence
+        if ack.finish_event.query():
+            if fence is not None:
+                fence.prune_deferred_writes()
+            return True
+        if (
+            footprint is None
+            or fence is None
+            or self.decode_dram_extension is not None
+        ):
+            return False
+        dev_kv_pages_by_alloc, dev_mamba_slots, host_pages_by_pool = footprint
+        fence.register_deferred_write(
+            ack.finish_event,
+            dev_kv_pages_by_alloc=dev_kv_pages_by_alloc,
+            dev_mamba_slots=dev_mamba_slots,
+            host_pages_by_pool=host_pages_by_pool,
+        )
+        return True
+
+    def prune_deferred_write_acks(self) -> None:
+        self._prune_stale_write_footprints()
+        if self.kv_free_fence is not None:
+            self.kv_free_fence.prune_deferred_writes()
+
+    def drain_deferred_write_acks(self) -> None:
+        self._prune_stale_write_footprints()
+        if self.kv_free_fence is not None:
+            self.kv_free_fence.drain_deferred_writes()
+
     def start_writing(self) -> None:
         if not self.write_queue:
             return
         op = CacheOperation.merge_ops(self.write_queue)
         self.write_queue.clear()
 
+        self._wait_pending_host_writes_for_op(op)
+        footprint = self._extract_write_footprint(op)
+
         finish_event = deferred_dma_read(
             self.kv_free_fence,
             lambda: CombinedFutureEvent(self._issue_pool_dmas(op, load=False)),
         )
-        self.ack_write_queue.append(
-            HiCacheAck(
-                start_event=NOOP_EVENT,
-                finish_event=finish_event,
-                node_ids=op.node_ids,
-                num_tokens=len(op.device_indices),
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
-            )
+        ack = HiCacheAck(
+            start_event=NOOP_EVENT,
+            finish_event=finish_event,
+            node_ids=op.node_ids,
+            num_tokens=len(op.device_indices),
+            num_tokens_by_pool=self._num_tokens_by_pool(op),
+            num_bytes=self._transfer_num_bytes(op),
         )
+        self.ack_write_queue.append(ack)
+        self._ack_write_footprints[id(ack)] = footprint
+        self._prune_stale_write_footprints()
 
     def start_loading(self) -> int:
         if not self.load_queue:
@@ -442,12 +647,24 @@ class TpuDMAHybridCacheController(HybridCacheController):
         producer_id = self.layer_done_counter.update_producer()
         op = CacheOperation.merge_ops(self.load_queue)
         self.load_queue.clear()
+        self._wait_pending_host_writes_for_op(op)
         # A request that finished one step ago may still be writing its freed
-        # state slot in the in-flight forward, and that slot can be this load's target.
-        if self.kv_free_fence is not None and any(
-            t.name in _STATE_SLOT_POOLS for t in op.pool_transfers or ()
-        ):
-            self.kv_free_fence.wait_for_in_flight()
+        # state slot in the in-flight forward, and that slot can be this load's
+        # target. The fence stamps every freed state slot with the forward that
+        # may still write it; wait only when a target slot carries a stamp of a
+        # forward that has not finished. Slots come back FIFO, so with free
+        # slots to spare a target was almost always freed long ago.
+        if self.kv_free_fence is not None:
+            state_slot_targets = [
+                t.device_indices
+                for t in op.pool_transfers or ()
+                if t.name in _STATE_SLOT_POOLS
+            ]
+            if (
+                state_slot_targets
+                and self.kv_free_fence.state_slot_load_needs_sync(state_slot_targets)
+            ):
+                self.kv_free_fence.wait_for_in_flight()
 
         # All pools' H2d; each future-event comes back before its DMA lands.
         # The consuming forward's CompiledForwardShim wait() polls the combined

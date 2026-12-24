@@ -145,11 +145,31 @@ class RadixKey:
         preview = self.token_ids[:10]
         return f"RadixKey(extra_key={self.extra_key!r}, cache_salt={self.cache_salt!r}, token_ids={preview}{'...' if len(self.token_ids) > 10 else ''}, is_bigram={self.is_bigram})"
 
-    def page_aligned(self, page_size: int) -> RadixKey:
+    def page_aligned(self, page_size: int, zero_copy: bool = False) -> RadixKey:
         if page_size == 1:
             return self
-        aligned_len = len(self) // page_size * page_size
-        return self[:aligned_len]
+        cur_len = len(self)
+        aligned_len = cur_len // page_size * page_size
+        if not zero_copy:
+            return self[:aligned_len]
+        if aligned_len == 0:
+            return RadixKey(
+                self.token_ids,
+                self.extra_key,
+                is_bigram=self.is_bigram,
+                limit=0,
+                cache_salt=self.cache_salt,
+            )
+        if aligned_len == cur_len:
+            return self
+        raw_limit = aligned_len + 1 if self.is_bigram else aligned_len
+        return RadixKey(
+            self.token_ids,
+            self.extra_key,
+            is_bigram=self.is_bigram,
+            limit=raw_limit,
+            cache_salt=self.cache_salt,
+        )
 
     def maybe_to_bigram_view(
         self,
@@ -416,7 +436,7 @@ class RadixCache(BasePrefixCache):
         if self.disable or len(key) == 0:
             return self._empty_match_result
 
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned(self.page_size, zero_copy=True)
 
         if len(key) == 0:
             return self._empty_match_result
@@ -433,7 +453,7 @@ class RadixCache(BasePrefixCache):
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
         if self.disable or len(key) == 0:
             return
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned(self.page_size, zero_copy=True)
         if len(key) == 0:
             return
         self._match_prefix_helper(self.root_node, key)
@@ -667,13 +687,15 @@ class RadixCache(BasePrefixCache):
         access_time = time.monotonic()
         node.last_access_time = access_time
 
-        child_key = key.child_key(self.page_size)
+        key_offset = 0
+        key_len = len(key)
+        child_key = key.child_key_at(key_offset, self.page_size)
 
         value = []
-        while len(key) > 0 and child_key in node.children.keys():
+        while key_offset < key_len and child_key in node.children.keys():
             child = node.children[child_key]
             child.last_access_time = access_time
-            prefix_len = child.key.match(key, page_size=self.page_size)
+            prefix_len = child.key.match_at(key, key_offset, page_size=self.page_size)
             if prefix_len < len(child.key):
                 new_node = self._split_node(child.key, child, prefix_len)
                 value.append(new_node.value)
@@ -682,10 +704,10 @@ class RadixCache(BasePrefixCache):
             else:
                 value.append(child.value)
                 node = child
-                key = key[prefix_len:]
+                key_offset += prefix_len
 
-                if len(key):
-                    child_key = key.child_key(self.page_size)
+                if key_offset < key_len:
+                    child_key = key.child_key_at(key_offset, self.page_size)
 
         return value, node
 

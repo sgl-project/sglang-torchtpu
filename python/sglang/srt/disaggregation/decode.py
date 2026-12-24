@@ -4312,9 +4312,9 @@ class SchedulerDisaggregationDecodeMixin:
     def event_loop_overlap_disagg_decode(self: Scheduler):
         self.result_queue = deque()
         self.last_batch: Optional[ScheduleBatch] = None
-        defer_prealloc = (
+        defer_prealloc = envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get() and (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
-            and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
+            or self.kv_free_fence is not None
         )
 
         def pop_and_process():
@@ -4361,17 +4361,24 @@ class SchedulerDisaggregationDecodeMixin:
             # Launch the current batch
             if batch:
                 batch_result = self.run_batch(batch)
+                # Mark the forward launched before deferred preallocation so a
+                # fence wait_for_in_flight() inside prealloc covers this forward
+                # and releases any pages evicted with its tag.
+                if self.kv_free_fence is not None:
+                    self.kv_free_fence.on_forward_launched(batch_result)
                 # Allocation may read page indices back to the host. Submit it
                 # before the scheduler's WAR wait, after launching this forward.
                 if prealloc_deferred:
                     self._preallocate_new_requests()
+                    self.disagg_decode_prealloc_queue.publish_pending_destinations()
+                    self.disagg_decode_transfer_queue.publish_pending_metadata()
                 self._apply_war_barrier()
                 self.result_queue.append((batch.copy(), batch_result))
-                if self.kv_free_fence is not None:
-                    self.kv_free_fence.on_forward_launched(batch_result)
             else:
                 if prealloc_deferred:
                     self._preallocate_new_requests()
+                    self.disagg_decode_prealloc_queue.publish_pending_destinations()
+                    self.disagg_decode_transfer_queue.publish_pending_metadata()
                 batch_result = None
                 self._sched_idled = True
 
