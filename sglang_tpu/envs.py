@@ -848,9 +848,10 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_PP_PREFILL = EnvBool(False)
     # Global-layer key block size (bkv) for Muse PP prefill batched RPA (bq=1024,
     # Hkv=2, G=8, head_dim=64, page_size=256). Valid values: 1024, 1536, 2048, 4096.
-    # Peak TPU7x VMEM stays at 30.2-33.8 MiB / 64 MiB (30+ MiB headroom); 2048
-    # halves grid steps and accumulator RMWs vs 1024 with only two tri_offsets.
-    SGLANG_TPU_PP_RPA_GLOBAL_BKV = EnvInt(2048)
+    # Default 1024 keeps V^T in VREGs (use_vt_scratch=False, fastest on TPU7x);
+    # 1536/2048/4096 remain selectable for A/B experiments (all retain >= 30 MiB
+    # VMEM headroom out of 64 MiB).
+    SGLANG_TPU_PP_RPA_GLOBAL_BKV = EnvInt(1024)
     # Prefill program: the expert-input and post-expert-projection all-gathers in e4m3, one
     # scale per block: half their ICI bytes, ~2^-4 relative error per element.
     SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER = EnvBool(False)

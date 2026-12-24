@@ -69,7 +69,29 @@ def _muse_pp_cfg(bkv: int, *, sliding_window: int | None = None) -> configs.RpaC
 
 def test_global_blocks_default(monkeypatch):
     monkeypatch.delenv("SGLANG_TPU_PP_RPA_GLOBAL_BKV", raising=False)
-    assert pprpa.global_blocks() == (1024, 2048)
+    assert pprpa.global_blocks() == (1024, 1024)
+
+
+def test_pp_rpa_configs_normalizes_scalar_dtype_classes():
+    with _tpu7x_info():
+        cfgs = pprpa.pp_rpa_configs(
+            num_q_heads=16,
+            num_kv_heads=2,
+            head_dim=64,
+            total_q_tokens=1024,
+            num_seqs=1,
+            num_page_indices=8,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+            page_size=256,
+            sm_scale=0.125,
+            sliding_window=None,
+            vmem_limit_bytes=64 * 2**20,
+            blocks=(1024, 1024),
+        )
+        assert cfgs.serve.dtype_q == jnp.dtype(jnp.bfloat16)
+        assert cfgs.serve.dtype_kv == jnp.dtype(jnp.float8_e4m3fn)
+        assert cfgs.serve.dtype_kv.itemsize == 1
 
 
 @pytest.mark.parametrize("bkv", [1024, 1536, 2048, 4096])

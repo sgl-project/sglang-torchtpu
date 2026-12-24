@@ -28,7 +28,7 @@ from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa as sprpa
 #     bkv=4096 (kc=1024): 3.375 + 1.00  + 0.625  + 1.50 = 6.500  -> 33.81 MiB (30.19 MiB headroom)
 # All four choices keep >= 30 MiB VMEM headroom and <= 4 tri_offsets.
 GLOBAL_BQ = 1024
-DEFAULT_GLOBAL_BKV = 2048
+DEFAULT_GLOBAL_BKV = 1024
 VALID_GLOBAL_BKV = (1024, 1536, 2048, 4096)
 SWA_BLOCKS = (512, 1024)
 
@@ -93,8 +93,8 @@ def pp_rpa_configs(
         total_q_tokens=total_q_tokens,
         num_seqs=num_seqs,
         num_page_indices=num_page_indices,
-        dtype_q=dtype_q,
-        dtype_kv=dtype_kv,
+        dtype_q=jnp.dtype(dtype_q),
+        dtype_kv=jnp.dtype(dtype_kv),
         page_size=page_size,
         sm_scale=sm_scale,
         sliding_window=sliding_window,
@@ -161,8 +161,8 @@ def rpa_schedule(
         total_q_tokens=total_q_tokens,
         num_seqs=kv_lens.shape[0],
         num_page_indices=num_page_indices,
-        dtype_q=dtype_q,
-        dtype_kv=dtype_kv,
+        dtype_q=jnp.dtype(dtype_q),
+        dtype_kv=jnp.dtype(dtype_kv),
         page_size=page_size,
         sm_scale=sm_scale,
         sliding_window=sliding_window,
