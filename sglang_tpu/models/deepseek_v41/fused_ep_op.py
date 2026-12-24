@@ -87,6 +87,13 @@ the rows of an expert over its slots. Gate logits, the score bias and the top-k
 stay in logical order. Layers that do not load by the metadata (draft layers)
 keep the unplaced op, its name and its cache key; a layer that loads by it and
 has no row in it is refused.
+
+Expert distribution recorder. A fused layer never runs the layer's TopK, where
+SGLang counts routed experts. With ``--expert-distribution-recorder-mode stat``
+a placed layer's op is the ``_load`` variant: it also returns the rows this
+call sent to each physical slot (the kernel's ``expert_load``, from zero), and
+``fused_ep.record_expert_load`` hands them to SGLang's recorder after every
+execute. Unset, the op, its name and the compiled programs are unchanged.
 """
 
 import contextlib
@@ -105,6 +112,7 @@ from sglang_tpu.moe.fused_ep import (
     FusedEpImpl,
     expert_slot_replicas,
     expert_slot_table,
+    record_expert_load,
     unmet_global_requirements,
 )
 
@@ -115,6 +123,8 @@ logger = logging.getLogger(__name__)
 READY_ATTR = "_tpu_dsv41_fused_ep_ready"
 _KEY_ATTR = "_tpu_dsv41_fused_ep_key"
 _RANK_ATTR = "_tpu_dsv41_fused_ep_ep_rank"
+# Set on a prepared layer whose op is the ``_load`` variant.
+_LOAD_ATTR = "_tpu_dsv41_fused_ep_returns_load"
 
 # Buffers registered on the FusedMoE (``moe.experts``).
 W1, W2, W1_SCALE, W2_SCALE, RANK = (
@@ -189,16 +199,19 @@ def _op_name(
     push_options: tuple = (),
     push_max_rows: int = 0,
     placed: bool = False,
+    load: bool = False,
 ) -> str:
     """One torch custom-op name per closure configuration (the kernel's other
     settings are module constants of fused_ep and part of the name too). A
-    placed op takes the expert slot table as one more operand."""
+    placed op takes the expert slot table as one more operand; a ``load`` op
+    also returns the rows sent to each slot."""
     return (
         f"sglang_tpu_pallas::dsv41_fused_ep_ep{ep}_k{topk}_r{int(renormalize)}"
         f"_s{_tag(routed_scaling_factor)}_i{logical_intermediate_size}"
         f"_c{fe.CAPACITY}_q{fe.RHS_QB}_{axis_name}"
         f"{_dispatch_tag(dispatch, push_options, push_max_rows)}"
         f"{'_placed' if placed else ''}"
+        f"{'_load' if load else ''}"
     )
 
 
@@ -206,6 +219,11 @@ def is_placed(experts: torch.nn.Module) -> bool:
     """Whether a prepared layer's op takes the ``expert_slot`` table: only a
     placed layer registers the ``EXPERT_SLOT`` buffer."""
     return getattr(experts, EXPERT_SLOT, None) is not None
+
+
+def returns_load(moe: torch.nn.Module) -> bool:
+    """Whether a prepared layer runs the ``_load`` op (placed, recorder on)."""
+    return bool(getattr(moe, _LOAD_ATTR, False))
 
 
 def _make_jax_fn(
@@ -220,6 +238,7 @@ def _make_jax_fn(
     push_options: tuple = (),
     push_max_rows: int = 0,
     placed: bool = False,
+    load: bool = False,
 ):
     """The exported JAX body, its input and its output partition specs.
 
@@ -227,10 +246,16 @@ def _make_jax_fn(
     weights and scales, and the rank vector are sharded on the EP axis (each
     rank's torch tensor is its shard); the correction bias is replicated, as
     it is indexed by global expert id. A placed op also takes the replicated
-    int32 [E, R] logical -> physical slot table.
+    int32 [E, R] logical -> physical slot table. A ``load`` op (placed only)
+    also returns the replicated int32 [physical slots] rows this call sent to
+    each slot.
     """
     import jax
+    import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
+
+    if load and not placed:
+        raise ValueError("a load op is a placed op: slots come from the table")
 
     moe = fe.make_fused_ep_moe(
         mesh,
@@ -273,8 +298,36 @@ def _make_jax_fn(
     ) -> jax.Array:
         return moe(x, gating, w1, w2, w1_scale, w2_scale, score_bias, rank, expert_slot)
 
+    def dsv41_fused_ep_placed_load(
+        x: jax.Array,
+        gating: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        score_bias: jax.Array,
+        rank: jax.Array,
+        expert_slot: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        # The kernel adds this call's rows to the counter it is given.
+        zero_load = jnp.zeros((w1.shape[0],), jnp.int32)
+        return moe(
+            x,
+            gating,
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            score_bias,
+            rank,
+            expert_slot,
+            zero_load,
+        )
+
     rows = P(axis_name)
     in_specs = (rows,) * 6 + (P(), rows)
+    if load:
+        return dsv41_fused_ep_placed_load, in_specs + (P(),), (rows, P())
     if placed:
         return dsv41_fused_ep_placed, in_specs + (P(),), (rows,)
     return dsv41_fused_ep, in_specs, (rows,)
@@ -285,6 +338,15 @@ def _fake_like_x(x, *_args):
     # dtype. Registered over cpu_export_jax_op's export-based fake so that a
     # Dynamo trace does not lower the Pallas kernel once per MoE layer.
     return torch.empty_like(x)
+
+
+def _fake_with_load(ep: int):
+    def fake(x, _gating, w1, *_args):
+        # w1 is this rank's shard: one row per local slot.
+        slots = int(w1.shape[0]) * ep
+        return torch.empty_like(x), x.new_empty((slots,), dtype=torch.int32)
+
+    return fake
 
 
 def _build_op(
@@ -298,6 +360,7 @@ def _build_op(
     push_options: tuple = (),
     push_max_rows: int = 0,
     placed: bool = False,
+    load: bool = False,
 ) -> Callable:
     mesh = _get_mesh(ep, axis_name)
     fn, in_specs, out_specs = _make_jax_fn(
@@ -312,6 +375,7 @@ def _build_op(
         push_options,
         push_max_rows,
         placed,
+        load,
     )
     op = _export_op(
         _op_name(
@@ -325,6 +389,7 @@ def _build_op(
             push_options,
             push_max_rows,
             placed,
+            load,
         ),
         fn,
         mesh=mesh,
@@ -332,7 +397,7 @@ def _build_op(
         output_partition_specs=out_specs,
     )
     if hasattr(op, "register_fake"):
-        op.register_fake(_fake_like_x)
+        op.register_fake(_fake_with_load(ep) if load else _fake_like_x)
     return op
 
 
@@ -347,6 +412,7 @@ def _get_op(
     push_options: tuple = (),
     push_max_rows: int = 0,
     placed: bool = False,
+    load: bool = False,
 ) -> Callable:
     key = (
         int(ep),
@@ -359,7 +425,9 @@ def _get_op(
         tuple(push_options),
         int(push_max_rows),
     )
-    if placed:
+    if load:
+        key += (bool(placed), True)
+    elif placed:
         # An unplaced op's key stays the nine fields above.
         key += (True,)
     op = _OPS.get(key)
@@ -652,13 +720,15 @@ def prepare_moe_layer_for_fused_ep(
     multimodal_enabled: Optional[bool],
     impl: FusedEpImpl,
     replicas: Optional[int] = None,
+    record_load: bool = False,
 ) -> bool:
     """Replace one layer's gmm-layout expert tensors by the kernel operands,
     build its op and set its DP_LOCAL_FORWARD_ATTR. Returns False for a layer
     that keeps the gmm_v2 path; raises when the switch cannot be honored.
     A layer that loads by the expert location metadata also gets its slot
     table; ``replicas`` is the table width shared by all layers (default: the
-    metadata's)."""
+    metadata's). With ``record_load`` such a layer's op also returns the rows
+    sent to each slot, for the expert distribution recorder."""
     if getattr(moe, READY_ATTR, False):
         return True
     reason = layer_skip_reason(moe)
@@ -693,11 +763,15 @@ def prepare_moe_layer_for_fused_ep(
     )
     metadata = _placing_metadata(moe)
     slot_table = None
+    load = False
     if metadata is not None:
         key += (True,)
         if replicas is None:
             replicas = expert_slot_replicas(metadata)
         slot_table = expert_slot_table(metadata, int(moe.layer_id), replicas)
+        if record_load:
+            key += (True,)
+            load = True
     # Build the op first (outside Dynamo): a failure leaves the gmm-layout weights.
     _get_op(*key)
 
@@ -718,6 +792,7 @@ def prepare_moe_layer_for_fused_ep(
 
     setattr(moe, _KEY_ATTR, key)
     setattr(moe, _RANK_ATTR, int(ep_rank))
+    setattr(moe, _LOAD_ATTR, load)
     # Read by the _run_moe_ffn_dp_sync hook: from now on this layer runs on
     # local rows only (the gmm_v2 tensors are gone).
     setattr(moe, DP_LOCAL_FORWARD_ATTR, functools.partial(forward_fused_ep_moe, moe))
@@ -744,15 +819,19 @@ def prepare_model_for_fused_ep(model: torch.nn.Module, *, impl: FusedEpImpl) -> 
     from sglang.srt.runtime_context import get_exec, get_parallel
 
     parallel = get_parallel()
-    # Layers that load by the expert location get their slot table below.
+    exec_ctx = get_exec()
+    # Layers that load by the expert location get their slot table below (and,
+    # with the recorder on, return their row counts).
     unmet = unmet_global_requirements(
         parallel,
-        get_exec(),
+        exec_ctx,
         get_moe_a2a_backend(),
         require_trivial_expert_location=False,
+        records_expert_load=True,
     )
     if unmet:
         raise ValueError(f"{IMPL_ENV}={impl.name} needs " + "; ".join(unmet))
+    record_load = exec_ctx.moe.expert_distribution_recorder_mode is not None
     ep = int(parallel.moe_ep_size)
     ep_rank = int(parallel.moe_ep_rank)
     _TRACED_RANK = _resolve_traced_rank()
@@ -771,8 +850,24 @@ def prepare_model_for_fused_ep(model: torch.nn.Module, *, impl: FusedEpImpl) -> 
             multimodal_enabled=multimodal,
             impl=impl,
             replicas=replicas,
+            record_load=record_load,
         )
     ]
+    if record_load:
+        # A placed layer that keeps gmm_v2 (hash-routed) would be missing from
+        # the dump, so it is refused.
+        unrecorded = [
+            m.layer_id
+            for m in layers
+            if m not in prepared and _placing_metadata(m) is not None
+        ]
+        if unrecorded:
+            raise ValueError(
+                f"{IMPL_ENV}={impl.name} with --expert-distribution-recorder-mode: "
+                f"MoE layers {unrecorded} keep gmm_v2, and the recorder is only "
+                "supported when every layer that loads by the expert location "
+                "runs fused EP"
+            )
     if prepared:
         key = getattr(prepared[0], _KEY_ATTR)
         logger.info(
@@ -830,7 +925,7 @@ def check_equal_dp_rows(t_local: int, forward_batch, ep: int) -> None:
             )
 
 
-def real_row_count(forward_batch) -> Optional[torch.Tensor]:
+def real_row_count(forward_batch, *, count_live_requests: bool = False):
     """This rank's real rows as a device scalar, or None (treat all as real).
 
     ``num_token_non_padded`` is the LOCAL count derived from the batch's own
@@ -840,7 +935,15 @@ def real_row_count(forward_batch) -> Optional[torch.Tensor]:
     extend tokens past the real prompt chunk and every row of an idle rank
     (count 0) are padding. It is a tensor, so the compiled graph does not
     specialize on it.
+
+    A target-verify batch is built at its batch bucket, so that count includes
+    the padded requests' rows. With ``count_live_requests`` the count is
+    instead the live requests (pool row != 0, the plan's padding row) times
+    the rows each verifies: the live requests are the head of the bucket.
     """
+    if count_live_requests and forward_batch.forward_mode.is_target_verify():
+        live = (forward_batch.req_pool_indices != 0).sum(dtype=torch.int32)
+        return live * int(forward_batch.spec_info.draft_token_num)
     return forward_batch.num_token_non_padded
 
 
@@ -891,6 +994,10 @@ def apply_fused_ep(
     ]
     if is_placed(experts):
         args.append(getattr(experts, EXPERT_SLOT))
+    if returns_load(moe):
+        out, load = op(*args)
+        record_expert_load(load, int(moe.layer_id))
+        return out
     return op(*args)
 
 
@@ -913,7 +1020,9 @@ def forward_fused_ep_moe(
     if t_local == 0:
         # Every rank has 0 rows (counts are equal), so no rank enters the op.
         return hidden_states.new_zeros(hidden_states.shape)
-    gating = local_gating_logits(moe, hidden_states, real_row_count(forward_batch))
+    # Only a layer whose counts are recorded needs the exact verify rows.
+    num_real = real_row_count(forward_batch, count_live_requests=returns_load(moe))
+    gating = local_gating_logits(moe, hidden_states, num_real)
     out = apply_fused_ep(moe, hidden_states, gating)
     shared = moe._forward_shared_experts(hidden_states)
     if shared is not None:
