@@ -348,7 +348,11 @@ def rpa_body(
         safe_s_idx = jnp.maximum(0, s_idx)
         q_idx = schedule_ref.q_idx[step, b_idx]
         k_idx = schedule_ref.k_idx[step, b_idx]
-        k_id = jnp.where(is_valid, k_idx * cfgs.bkv_sz, 0)
+        if schedule.use_swa_page_phase(cfgs):
+            k_tok_start = k_idx << cfgs.serve.page_size_log2
+        else:
+            k_tok_start = k_idx * cfgs.bkv_sz
+        k_id = jnp.where(is_valid, k_tok_start, 0)
         kv_len = jnp.where(is_valid, kv_lens_ref[safe_s_idx], 0)
         q_start = jnp.where(is_valid, cu_q_lens_ref[safe_s_idx], 0)
         q_end = jnp.where(is_valid, cu_q_lens_ref[safe_s_idx + 1], 0)

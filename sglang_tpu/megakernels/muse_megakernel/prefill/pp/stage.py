@@ -249,6 +249,7 @@ def build_stage(
                         tn=1024,
                         pin=False,
                         sv=True,
+                        dsplit=2,
                         og=(os_, gate),
                     )
             else:
@@ -311,6 +312,31 @@ def build_stage(
                         ry=True,
                     )
                     xq = (x8, xs_)
+                elif stream.shape[0] >= FUSE_OGATE_MIN_TOKENS:
+                    # Fuse the final layer's unpool dot + post-FFN residual into one
+                    # streaming kernel emitting the f32 PP hand-off stream directly
+                    # (T <= 2048 stays unfused so small-chunk weight-DMA bandwidth is unchanged).
+                    stream = _dot_res_ws_pallas(
+                        u8,
+                        us,
+                        wunpool,
+                        i,
+                        _row(sm, S_WUNPOOL),
+                        stream,
+                        _row(sm, S_FFN_A),
+                        _row(sm, S_FFN_B),
+                        _row(sm, S_PRE_ATTN),
+                        post=_row(sm, S_POST_FFN),
+                        tm=512,
+                        tn=2048,
+                        rsub=32,
+                        ry=False,
+                        sv=True,
+                        pin=False,
+                        il=True,
+                        last=True,
+                        last_f32=True,
+                    )
                 else:
                     f = _dense_pallas(
                         u8, us, wunpool, i, _row(sm, S_WUNPOOL, HIDDEN), *DENSE_TILES

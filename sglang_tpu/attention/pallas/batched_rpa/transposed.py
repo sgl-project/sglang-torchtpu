@@ -217,12 +217,19 @@ def refresh_qt(
 
 
 # skip_pad_q's grouped tile runs its groups in a rolled loop, which costs more per row
-# than the unrolled full tile. Measured on v7x (16 q / 2 KV heads, head_dim 64): it lost
-# whenever a q block had only 2 groups (bq 512) or more than half of its groups were live.
-# Groups per q block for the grouped tile to be compiled at all.
+# than the unrolled full tile. Measured on TPU7x (16 q / 2 KV heads, head_dim 64):
+# - Fewer than 4 groups per q block always loses, so require at least 4 groups.
+# - For Global attention (sliding_window is None) with bq_sz >= 1024 and fine groups
+#   (groups >= 16, e.g. 16 groups of 64), the 4-chunk interleaved grouped loop beats
+#   the full tile up to 75% live rows (768/1024; 832..896 rows run faster on the
+#   unrolled full tile).
+# - Smaller q blocks (512 SWA, 256), sliding-window configs, and coarser group counts
+#   (e.g. 4 groups of 256) keep the 50% cap.
 SKIP_PAD_Q_MIN_GROUPS = 4
-# Most live groups, as a fraction of the block's, for a partial block to take it.
 SKIP_PAD_Q_MAX_LIVE_FRACTION = 0.5
+SKIP_PAD_Q_LARGE_BQ_MIN_TOKENS = 1024
+SKIP_PAD_Q_LARGE_BQ_MIN_GROUPS = 16
+SKIP_PAD_Q_LARGE_BQ_MAX_LIVE_FRACTION = 0.75
 
 
 def skip_group_tokens(cfgs: configs.RpaConfigs) -> int:
@@ -242,10 +249,24 @@ def skips_pad_q(cfgs: configs.RpaConfigs) -> bool:
 
 
 def skip_pad_q_max_rows(cfgs: configs.RpaConfigs) -> int:
-    """The most real queries a partial q block may hold to take the grouped tile."""
+    """The most real queries a partial q block may hold to take the grouped tile.
+
+    Args:
+        cfgs: Static batched-RPA kernel configuration.
+    """
     group_tokens = skip_group_tokens(cfgs)
     groups = cfgs.bq_sz // group_tokens
-    return int(groups * SKIP_PAD_Q_MAX_LIVE_FRACTION) * group_tokens
+    if (
+        cfgs.model.sliding_window is None
+        and cfgs.bq_sz >= SKIP_PAD_Q_LARGE_BQ_MIN_TOKENS
+        and groups >= SKIP_PAD_Q_LARGE_BQ_MIN_GROUPS
+    ):
+        max_live_fraction = SKIP_PAD_Q_LARGE_BQ_MAX_LIVE_FRACTION
+    else:
+        max_live_fraction = SKIP_PAD_Q_MAX_LIVE_FRACTION
+    max_rows = int(groups * max_live_fraction) * group_tokens
+    assert max_rows % group_tokens == 0
+    return max_rows
 
 
 def _kq(k: jax.Array, kv_head: int, cfgs: configs.RpaConfigs) -> jax.Array:

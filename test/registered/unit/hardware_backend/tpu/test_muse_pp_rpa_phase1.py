@@ -5,6 +5,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import dataclasses
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,10 +17,17 @@ import pytest
 import torch
 
 from sglang_tpu import pp_attention_capacity as capacity
-from sglang_tpu.attention.pallas.batched_rpa import configs, kernel, transposed
+from sglang_tpu.attention.pallas.batched_rpa import (
+    configs,
+    kernel,
+    schedule,
+    transposed,
+)
 from sglang_tpu.megakernels.muse_megakernel.prefill.pp import experts as ppexperts
+from sglang_tpu.megakernels.muse_megakernel.prefill.pp import kernels as ppkernels
 from sglang_tpu.megakernels.muse_megakernel.prefill.pp import rpa as pprpa
 from sglang_tpu.megakernels.muse_megakernel.prefill.pp import stage as ppstage
+from sglang_tpu.moe.pallas import gmm_v2
 
 
 @contextmanager
@@ -526,9 +534,10 @@ def test_pp_fp4_tile_selection_and_alignment(n_tokens, expected_w13, expected_w2
     w13_tiles, w2_tiles = ppexperts._fp4_tiles(n_tokens)
     assert w13_tiles == expected_w13
     assert w2_tiles == expected_w2
-    assert w13_tiles[0] % 16 == 0 and w13_tiles[3] % 16 == 0
-    assert w2_tiles[0] % 16 == 0 and w2_tiles[3] % 16 == 0
-    assert w13_tiles[0] % w13_tiles[3] == 0 and w2_tiles[0] % w2_tiles[3] == 0
+    w13_sizes = gmm_v2.resolve_row_sizes(gmm_v2.TileSizes(*w13_tiles), 16)
+    w2_sizes = gmm_v2.resolve_row_sizes(gmm_v2.TileSizes(*w2_tiles), 16)
+    assert w13_sizes[-1] == w13_tiles[0] and all(r % 16 == 0 for r in w13_sizes)
+    assert w2_sizes[-1] == w2_tiles[0] and all(r % 16 == 0 for r in w2_sizes)
     assert ppexperts.W13_SPLIT_MIN_TOKENS == 8192
     assert ppexperts.W2_LIVE_DMA_MAX_TOKENS == 2048
     assert ppstage.FUSE_OGATE_MIN_TOKENS == 4096
@@ -537,7 +546,7 @@ def test_pp_fp4_tile_selection_and_alignment(n_tokens, expected_w13, expected_w2
 @pytest.mark.parametrize(
     "sliding_window,expected_bq,expected_groups,expected_max_rows",
     [
-        (None, 1024, 16, 512),
+        (None, 1024, 16, 768),
         (2048, 512, 8, 256),
     ],
 )
@@ -555,6 +564,43 @@ def test_pp_rpa_skip_pad_q_group_64_enables_global_and_swa(
         assert group_tokens % cfgs.bq_c_sz == 0
         assert cfgs.bq_sz // group_tokens == expected_groups
         assert transposed.skips_pad_q(cfgs) is True
+        assert transposed.skip_pad_q_max_rows(cfgs) == expected_max_rows
+
+
+@pytest.mark.parametrize(
+    "bq_sz,sliding_window,skip_pad_q_group,expected_max_rows",
+    [
+        (256, 2048, 64, 128),
+        (512, 2048, 64, 256),
+        (1024, None, 64, 768),
+        (1024, 2048, 64, 512),
+        (1024, None, 256, 512),
+    ],
+)
+def test_skip_pad_q_max_rows_fraction_by_bq(
+    bq_sz, sliding_window, skip_pad_q_group, expected_max_rows
+):
+    """Global bq>=1024 with >=16 groups uses 0.75 cap; SWA, small bq, and coarse groups keep 0.5."""
+    with _tpu7x_info():
+        cfgs = pprpa.pp_rpa_configs(
+            num_q_heads=16,
+            num_kv_heads=2,
+            head_dim=64,
+            total_q_tokens=8192,
+            num_seqs=8,
+            num_page_indices=8 * 4096,
+            dtype_q=jnp.dtype(jnp.bfloat16),
+            dtype_kv=jnp.dtype(jnp.float8_e4m3fn),
+            page_size=256,
+            sm_scale=0.125,
+            sliding_window=sliding_window,
+            vmem_limit_bytes=64 * 2**20,
+            blocks=(bq_sz, 1024),
+        )
+        cfgs = dataclasses.replace(
+            cfgs,
+            serve=dataclasses.replace(cfgs.serve, skip_pad_q_group=skip_pad_q_group),
+        )
         assert transposed.skip_pad_q_max_rows(cfgs) == expected_max_rows
 
 
@@ -783,3 +829,377 @@ def test_grouped_masked_prefix_dead_bounds_cover_all_live_keys(
         assert bool(dead_after_2) is (not bool(np.any(causal_only[:, 2 * kc_m :])))
     else:
         assert dead_after_2 is None
+
+
+@pytest.mark.parametrize(
+    "sliding_window,bq_sz,bkv_sz,page_size,cp_size,cache_only,scope,expected",
+    [
+        # Muse Spark SWA geometry: enabled
+        (2048, 512, 1024, 256, None, False, configs.AttentionScope.FULL, True),
+        # Multi-page bkv with matching window & bq divisibility: enabled
+        (4096, 256, 1024, 256, None, False, configs.AttentionScope.FULL, True),
+        # Global attention (no sliding window): disabled
+        (None, 1024, 1024, 256, None, False, configs.AttentionScope.FULL, False),
+        # Window not divisible by bkv_sz (W=1536, bkv=1024 counterexample): disabled
+        (1536, 512, 1024, 256, None, False, configs.AttentionScope.FULL, False),
+        # bkv_sz not divisible by bq_sz: disabled
+        (2048, 384, 1024, 256, None, False, configs.AttentionScope.FULL, False),
+        # bkv_sz == page_size (already single-page): disabled
+        (2048, 256, 256, 256, None, False, configs.AttentionScope.FULL, False),
+        # Decode (bq_sz == 1): disabled
+        (2048, 1, 1024, 256, None, False, configs.AttentionScope.FULL, False),
+        # Context parallelism: disabled
+        (2048, 512, 1024, 256, 2, False, configs.AttentionScope.FULL, False),
+        # cache_only: disabled
+        (2048, 512, 1024, 256, None, True, configs.AttentionScope.FULL, False),
+        # Non-FULL scopes (NEW_TOKENS_ONLY, CACHE_ONLY, STRIPED): disabled
+        (
+            2048,
+            512,
+            1024,
+            256,
+            None,
+            False,
+            configs.AttentionScope.NEW_TOKENS_ONLY,
+            False,
+        ),
+        (
+            2048,
+            512,
+            1024,
+            256,
+            None,
+            False,
+            configs.AttentionScope.CACHE_ONLY,
+            False,
+        ),
+        (
+            2048,
+            512,
+            1024,
+            256,
+            None,
+            False,
+            configs.AttentionScope.STRIPED,
+            False,
+        ),
+    ],
+)
+def test_use_swa_page_phase_geometry_gate(
+    sliding_window, bq_sz, bkv_sz, page_size, cp_size, cache_only, scope, expected
+):
+    """use_swa_page_phase gates strictly on valid SWA divisibility and non-CP full prefill."""
+    with _tpu7x_info():
+        cfgs = configs.RpaConfigs(
+            block=configs.BlockSizes(
+                bq_sz=bq_sz,
+                bq_c_sz=min(32, bq_sz),
+                bkv_sz=bkv_sz,
+                batch_size=1,
+                n_buffer=2,
+            ),
+            model=configs.ModelConfigs(
+                num_q_heads=16,
+                num_kv_heads=2,
+                head_dim=64,
+                mask_value=-1e9,
+                sm_scale=0.125,
+                sliding_window=sliding_window,
+            ),
+            serve=configs.ServingConfigs(
+                total_q_tokens=2048,
+                num_seqs=8,
+                num_page_indices=8 * 256,
+                dtype_q=jnp.dtype(jnp.bfloat16),
+                dtype_kv=jnp.dtype(jnp.float8_e4m3fn),
+                dtype_out=jnp.dtype(jnp.bfloat16),
+                page_size=page_size,
+                kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE
+                if cache_only
+                else configs.KVLayout.SEQ_ALONG_LANE,
+                cp_group_size=cp_size,
+                cache_only=cache_only,
+                attention_scope=scope,
+            ),
+            mode=configs.RpaCase.DECODE if bq_sz == 1 else configs.RpaCase.MIXED,
+            vmem_limit_bytes=64 * 2**20,
+        )
+        assert schedule.use_swa_page_phase(cfgs) is expected
+
+
+@pytest.mark.parametrize(
+    "kv_layout",
+    [configs.KVLayout.SEQ_ALONG_LANE, configs.KVLayout.HEAD_ALONG_SUBLANE],
+)
+@pytest.mark.parametrize("skip_kv_update", [False, True])
+@pytest.mark.parametrize(
+    "ql_list,ct_list,pages_per_seq",
+    [
+        # All 4 page phases {0, 256, 512, 768}
+        ([512, 512, 512, 512], [32768, 33024, 33280, 33536], 256),
+        # Boundary: <W, ==W, W+256, non-page-aligned fallback
+        ([512, 512, 512, 512], [1792, 2048, 2304, 33000], 256),
+        # Odd q_lens incl. 1, 255, 513 + empty padded seq slot
+        ([1, 255, 256, 512, 513, 0], [2304, 33024, 33280, 33536, 32768, 0], 256),
+        # Exact-capacity shifted tail (ctx + q_len == pages_per_seq * 256 == 65536)
+        ([256, 512, 256, 1024], [65280, 65024, 64768, 64512], 256),
+    ],
+)
+def test_swa_page_phase_schedule_invariants(
+    kv_layout, skip_kv_update, ql_list, ct_list, pages_per_seq
+):
+    """generate_rpa_metadata with SWA page-phase preserves key coverage, writeback order, and DMA bounds."""
+    page_size = 256
+    window = 2048
+    bq_sz = 512
+    bkv_sz = 1024
+    num_seqs = 8
+    total_q = max(1024, sum(ql_list))
+    num_page_indices = num_seqs * pages_per_seq
+    with _tpu7x_info():
+        cfgs = configs.RpaConfigs(
+            block=configs.BlockSizes(
+                bq_sz=bq_sz, bq_c_sz=32, bkv_sz=bkv_sz, batch_size=1, n_buffer=3
+            ),
+            model=configs.ModelConfigs(
+                num_q_heads=16,
+                num_kv_heads=2,
+                head_dim=64,
+                mask_value=-1e9,
+                sm_scale=0.125,
+                sliding_window=window,
+            ),
+            serve=configs.ServingConfigs(
+                total_q_tokens=total_q,
+                num_seqs=num_seqs,
+                num_page_indices=num_page_indices,
+                dtype_q=jnp.dtype(jnp.bfloat16),
+                dtype_kv=jnp.dtype(jnp.float8_e4m3fn),
+                dtype_out=jnp.dtype(jnp.bfloat16),
+                page_size=page_size,
+                kv_layout=kv_layout,
+            ),
+            mode=configs.RpaCase.MIXED,
+            vmem_limit_bytes=64 * 2**20,
+        )
+        assert schedule.use_swa_page_phase(cfgs) is True
+
+        cu_q = np.zeros((num_seqs + 1,), dtype=np.int32)
+        kv_lens = np.zeros((num_seqs,), dtype=np.int32)
+        acc = 0
+        for s, (ql, ct) in enumerate(zip(ql_list, ct_list)):
+            kv_lens[s] = ct + ql
+            acc += ql
+            cu_q[s + 1] = acc
+        cu_q[len(ql_list) + 1 :] = acc
+        dist = np.array([len(ql_list), len(ql_list), len(ql_list)], dtype=np.int32)
+
+        sched = schedule.generate_rpa_metadata(
+            jnp.asarray(cu_q),
+            jnp.asarray(kv_lens),
+            jnp.asarray(dist),
+            cfgs=cfgs,
+            interpret=True,
+            skip_kv_update=skip_kv_update,
+        )
+        steps = int(sched.actual_steps[0])
+        assert steps <= cfgs.max_steps_ub * cfgs.max_schedule_size_multiplier
+
+        s_arr = np.asarray(sched.s_idx.data).reshape(sched.s_idx.shape)[:steps, 0]
+        q_arr = np.asarray(sched.q_idx.data).reshape(sched.q_idx.shape)[:steps, 0]
+        k_arr = np.asarray(sched.k_idx.data).reshape(sched.k_idx.shape)[:steps, 0]
+        wb_arr = np.asarray(sched.do_writeback.data).reshape(sched.do_writeback.shape)[
+            :steps, 0
+        ]
+        cache_dma = np.asarray(sched.dma_kv_cache.data).reshape(
+            sched.dma_kv_cache.shape
+        )[:steps, 0]
+        new_dma = np.asarray(sched.dma_kv_new.data).reshape(
+            -1, cfgs.batch_size, cfgs.bkv_p_new, cfgs.dma_kv_new_size
+        )[:steps, 0]
+
+        # Check all DMA page addresses are strictly in bounds.
+        assert np.all(
+            (cache_dma[:, :, 0] >= 0) & (cache_dma[:, :, 0] < num_page_indices)
+        )
+        if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+            wb_hbm_pages = new_dma[:, :, 2]
+        else:
+            wb_hbm_pages = new_dma[:, :, 0] >> cfgs.serve.page_size_log2
+        assert np.all((wb_hbm_pages >= 0) & (wb_hbm_pages < num_page_indices))
+
+        # Per-(s, q) key coverage and per-(s, k) writeback ordering checks.
+        for s, (ql, ct) in enumerate(zip(ql_list, ct_list)):
+            if ql == 0:
+                assert not np.any(s_arr == s)
+                continue
+            k_len = ct + ql
+            num_q = (ql + bq_sz - 1) // bq_sz
+            shifted = (ct >= window) and (ct % page_size == 0)
+            expected_phase = (ct % bkv_sz) if shifted else 0
+
+            # Map k_tok_start -> list of (q_idx, do_writeback)
+            visits_by_k: dict[int, list[tuple[int, int]]] = {}
+            for q_idx in range(num_q):
+                mask = (s_arr == s) & (q_arr == q_idx)
+                ks = [int(kp) << cfgs.serve.page_size_log2 for kp in k_arr[mask]]
+                wbs = [int(w) for w in wb_arr[mask]]
+                assert len(ks) == len(set(ks)), (
+                    f"duplicate k block for s={s}, q={q_idx}"
+                )
+                if shifted:
+                    assert all(k % bkv_sz == expected_phase for k in ks)
+                    assert len(ks) <= window // bkv_sz + 1
+
+                q0 = ct + q_idx * bq_sz
+                q1 = min(k_len, q0 + bq_sz)
+                need_lo = max(0, q0 - window + 1)
+                need_hi = q1  # exclusive
+                # Every needed key must lie in exactly one visited [k, k + bkv_sz).
+                covered = set()
+                for k_start, wb in zip(ks, wbs):
+                    visits_by_k.setdefault(k_start, []).append((q_idx, wb))
+                    for tok in range(
+                        max(k_start, need_lo), min(k_start + bkv_sz, need_hi)
+                    ):
+                        covered.add(tok)
+                assert covered == set(range(need_lo, need_hi)), (
+                    f"key coverage mismatch for s={s}, q={q_idx}: ct={ct}, ql={ql}"
+                )
+
+            for k_start, visits in visits_by_k.items():
+                has_new = (k_start + bkv_sz > ct) and (k_start < k_len)
+                wb_qs = [q for q, wb in visits if wb == 1]
+                if skip_kv_update or not has_new:
+                    assert wb_qs == []
+                else:
+                    max_q = max(q for q, _ in visits)
+                    assert wb_qs == [max_q], (
+                        f"writeback mismatch for s={s}, k={k_start}: got {wb_qs}, expected [{max_q}]"
+                    )
+
+
+@pytest.mark.parametrize(
+    "tiles,sublane,expected",
+    [
+        (
+            gmm_v2.TileSizes(384, 4096, 2048, 0, (80, 176, 272, 384)),
+            16,
+            [80, 176, 272, 384],
+        ),
+        (gmm_v2.TileSizes(320, 4096, 4096, 80), 16, [80, 160, 240, 320]),
+        (gmm_v2.TileSizes(256, 4096, 2048, 0), 16, [256]),
+    ],
+)
+def test_gmm_v2_resolve_row_sizes_valid(tiles, sublane, expected):
+    assert gmm_v2.resolve_row_sizes(tiles, sublane) == expected
+
+
+@pytest.mark.parametrize(
+    "bad_row_sizes",
+    [
+        (0, 176, 384),
+        (176, 80, 384),
+        (80, 80, 384),
+        (88, 176, 384),
+        (80, 176, 320),
+    ],
+)
+def test_gmm_v2_resolve_row_sizes_invalid_raises(bad_row_sizes):
+    with pytest.raises(ValueError):
+        gmm_v2.resolve_row_sizes(
+            gmm_v2.TileSizes(384, 4096, 2048, 0, bad_row_sizes), 16
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_row_sizes",
+    [
+        (80.0, 176, 272, 384),
+        (True, 384),
+    ],
+)
+def test_gmm_v2_resolve_row_sizes_invalid_type_raises(bad_row_sizes):
+    with pytest.raises(TypeError):
+        gmm_v2.resolve_row_sizes(
+            gmm_v2.TileSizes(384, 4096, 2048, 0, bad_row_sizes), 16
+        )
+
+
+def test_gmm_v2_scope_name_encodes_row_sizes():
+    with _tpu7x_info():
+        lhs = jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16)
+        rhs = jax.ShapeDtypeStruct((256, 512, 8192), jnp.int32)
+        rhs_scale = jax.ShapeDtypeStruct((256, 16, 8192), jnp.bfloat16)
+        group_sizes = jax.ShapeDtypeStruct((256,), jnp.int32)
+        group_offset = jax.ShapeDtypeStruct((1,), jnp.int32)
+        cfgs = gmm_v2.make_gmm_configs(
+            lhs,
+            rhs,
+            rhs_scale,
+            None,
+            group_sizes,
+            group_offset,
+            tile_info=gmm_v2.TileSizes(384, 4096, 2048, 0, (80, 176, 272, 384)),
+            vmem_limit_bytes=64 * 2**20,
+            out_dtype=jnp.bfloat16,
+            acc_dtype=None,
+            maybe_quantize_lhs=True,
+            zero_initialize=False,
+            rhs_quant_dtype=jnp.float4_e2m1fn,
+            lhs_scale_per_row=True,
+            fuse_act="silu",
+        )
+        assert "-rs_80_176_272_384" in gmm_v2.get_scope_name(cfgs)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"direct_fp8": True, "two": 1024, "rsub": 32, "rblk": 128},
+        {"direct_fp8": True, "rsub": 8, "rblk": 128},
+        {"direct_fp8": True, "rsub": 32, "rblk": 96},
+        {"direct_fp8": True, "rsub": 48, "rblk": 128},
+    ],
+)
+def test_wsum_pallas_direct_fp8_guards(kwargs):
+    y = jnp.zeros((8, 1024, 2048), jnp.uint32)
+    tw = jnp.zeros((1024, 8), jnp.float32)
+    post = jnp.ones((1, 4096), jnp.float32)
+    with pytest.raises(AssertionError):
+        ppkernels._wsum_pallas(y, tw, post, tw_rows=True, cp=8, **kwargs)
+
+
+def test_wsum_pallas_direct_fp8_rejects_into():
+    y = jnp.zeros((8, 1024, 2048), jnp.uint32)
+    tw = jnp.zeros((1024, 8), jnp.float32)
+    post = jnp.ones((1, 4096), jnp.float32)
+    into = (
+        jnp.zeros((1024, 4096), jnp.float8_e4m3fn),
+        jnp.zeros((1024, 1), jnp.float32),
+    )
+    with pytest.raises(AssertionError):
+        ppkernels._wsum_pallas(
+            y,
+            tw,
+            post,
+            rsub=32,
+            rblk=128,
+            tw_rows=True,
+            cp=8,
+            into=into,
+            direct_fp8=True,
+        )
+
+
+def test_dot_res_ws_pallas_last_f32_requires_last():
+    x8 = jnp.zeros((1024, 4096), jnp.float8_e4m3fn)
+    xs = jnp.ones((1024, 1), jnp.float32)
+    w = jnp.zeros((1, 4096, 8192), jnp.float8_e4m3fn)
+    cs = jnp.ones((1, 8192), jnp.float32)
+    stream = jnp.zeros((1024, 8192), jnp.float32)
+    row = jnp.ones((1, 8192), jnp.float32)
+    with pytest.raises(AssertionError):
+        ppkernels._dot_res_ws_pallas(
+            x8, xs, w, 0, cs, stream, row, row, row, last=False, last_f32=True
+        )
