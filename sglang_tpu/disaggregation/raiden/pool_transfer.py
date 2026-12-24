@@ -94,6 +94,13 @@ _MISSING_REGISTRATION = "Missing producer block registration"
 _EARLY_COMPLETION = "Only an empty producer registration may complete before"
 # tpu-sync plans at most 2**20 copies per transfer (pages x pools x consumer ranks).
 _TPU_SYNC_MAX_TRANSFER_COPIES = 1 << 20
+# Minimum active fallback wait interval (25 ms -> max 40 Hz) for the opt-in
+# Decode rank-0 pull pump thread. Native TPU H2D DMA completes 40-80 ms after
+# coordinate_transfer returns without an async DMA callback; polling at 500 Hz
+# (2 ms) contends on Chip-0 locks and skews TP0/TP1 run_batch latency, while
+# event-driven wakeups (_on_pull_future_done, PIPELINE_READY, slot release)
+# still wake the pump immediately with timeout=None when idle.
+_PUMP_ACTIVE_FALLBACK_MIN_S = 0.025
 
 
 def _parse_tcp_endpoint(endpoint: str) -> tuple[str, int]:
@@ -836,11 +843,28 @@ class RaidenPoolTransfer:
         self.pull_pump_interval_s = max(
             0.0, float(envs.SGLANG_RAIDEN_PIPELINE_PULL_PUMP_MS.get()) / 1000.0
         )
+        if 0.0 < self.pull_pump_interval_s < _PUMP_ACTIVE_FALLBACK_MIN_S:
+            logger.warning(
+                "SGLANG_RAIDEN_PIPELINE_PULL_PUMP_MS=%.1f ms is below the %.1f ms "
+                "Chip-0 contention floor; clamping active fallback poll interval "
+                "to %.1f ms (event wakeups remain immediate)",
+                self.pull_pump_interval_s * 1000.0,
+                _PUMP_ACTIVE_FALLBACK_MIN_S * 1000.0,
+                _PUMP_ACTIVE_FALLBACK_MIN_S * 1000.0,
+            )
+        self.pull_pump_effective_interval_s = (
+            max(self.pull_pump_interval_s, _PUMP_ACTIVE_FALLBACK_MIN_S)
+            if self.pull_pump_interval_s > 0.0
+            else 0.0
+        )
         self.pull_rpc_equiv_pages = max(
             1, int(envs.SGLANG_RAIDEN_PIPELINE_PULL_RPC_EQUIV_PAGES.get())
         )
         self.pull_aging_factor = max(
             0.0, float(envs.SGLANG_RAIDEN_PIPELINE_PULL_AGING_FACTOR.get())
+        )
+        self.pull_min_aging_wait_s = max(
+            0.0, float(envs.SGLANG_RAIDEN_PIPELINE_PULL_MIN_AGING_WAIT_S.get())
         )
         self._pump_stop: threading.Event | None = None
         self._pump_wake: threading.Event | None = None
@@ -1305,6 +1329,7 @@ class RaidenPoolTransfer:
             "Raiden pipeline ready: mode=%s pp=%d/%d tp=%d/%d local_rank=%d "
             "page_tokens=%d staging=%s slots=%d native_slot_bytes=%d mirror_peak_bytes=%d "
             "max_transfer_pages=%d max_inflight_pulls=%d pull_schedule=%s pull_pump_ms=%.1f "
+            "pull_aging_factor=%.2f pull_min_aging_wait_s=%.2f "
             "layout_fingerprint=%s pools=%s",
             "prefill" if self.producer else "decode",
             manager.pp_rank,
@@ -1320,7 +1345,9 @@ class RaidenPoolTransfer:
             self.max_transfer_pages,
             self.max_inflight_pulls,
             self.pull_schedule,
-            self.pull_pump_interval_s * 1000.0,
+            self.pull_pump_effective_interval_s * 1000.0,
+            self.pull_aging_factor,
+            self.pull_min_aging_wait_s,
             fingerprint,
             json.dumps(self.pools, sort_keys=True),
         )
@@ -2517,6 +2544,17 @@ class RaidenPoolTransfer:
             and self.manager.attn_tp_rank == 0
         )
 
+    def _pump_fallback_timeout_s(self) -> float:
+        """Active fallback poll timeout (seconds) when a pull is in flight.
+
+        Floors small positive ``SGLANG_RAIDEN_PIPELINE_PULL_PUMP_MS`` values at
+        ``_PUMP_ACTIVE_FALLBACK_MIN_S`` (25 ms = 40 Hz) so an opt-in pump never
+        burns Chip-0 CPU polling native completion at 500 Hz while event wakeups
+        (``_on_pull_future_done``, ``PIPELINE_READY``, slot release) remain
+        immediate.
+        """
+        return max(_PUMP_ACTIVE_FALLBACK_MIN_S, self.pull_pump_interval_s)
+
     def _pump_loop(self) -> None:
         """Single-writer Decode rank-0 pull loop.
 
@@ -2530,7 +2568,7 @@ class RaidenPoolTransfer:
         stop = self._pump_stop
         wake = self._pump_wake
         mgr_stop = getattr(mgr, "_stop_listener", None)
-        interval = max(0.0005, self.pull_pump_interval_s)
+        interval = self._pump_fallback_timeout_s()
         while stop is not None and not stop.is_set():
             if mgr_stop is not None and mgr_stop.is_set():
                 break
@@ -2648,6 +2686,7 @@ class RaidenPoolTransfer:
         count: int,
         sources: list[dict],
         aged: bool = False,
+        concurrent_multipart: int = 0,
     ) -> bool:
         mgr = self.manager
         part = request.parts[index]
@@ -2658,7 +2697,12 @@ class RaidenPoolTransfer:
             return True
         if request.first_dispatch_at == 0.0:
             request.first_dispatch_at = time.monotonic()
-        self._pull_telemetry.record_dispatch(room, is_nonfinal_part=True, aged=aged)
+        self._pull_telemetry.record_dispatch(
+            room,
+            is_nonfinal_part=True,
+            aged=aged,
+            concurrent_multipart=concurrent_multipart,
+        )
         part["future"] = self._submit_pull(
             sources,
             range(self._source_workers(sources[0])),
@@ -2685,6 +2729,7 @@ class RaidenPoolTransfer:
         twin: dict | None,
         ring: dict | None,
         aged: bool = False,
+        concurrent_multipart: int = 0,
     ) -> bool:
         mgr = self.manager
         paired = twin is not None or ring is not None
@@ -2708,7 +2753,12 @@ class RaidenPoolTransfer:
             return True
         if request.first_dispatch_at == 0.0:
             request.first_dispatch_at = time.monotonic()
-        self._pull_telemetry.record_dispatch(room, is_nonfinal_part=False, aged=aged)
+        self._pull_telemetry.record_dispatch(
+            room,
+            is_nonfinal_part=False,
+            aged=aged,
+            concurrent_multipart=concurrent_multipart,
+        )
         request.future = self._submit_pull(
             sources, ranks, req_id=str(room), uuid=room, args=args
         )
@@ -2727,6 +2777,7 @@ class RaidenPoolTransfer:
         ring: dict | None,
         is_nonfinal: bool,
         aged: bool = False,
+        concurrent_multipart: int = 0,
     ) -> bool:
         mgr = self.manager
         state = request.groups.setdefault(group, _new_transfer_state())
@@ -2761,7 +2812,10 @@ class RaidenPoolTransfer:
         if request.first_dispatch_at == 0.0:
             request.first_dispatch_at = time.monotonic()
         self._pull_telemetry.record_dispatch(
-            room, is_nonfinal_part=is_nonfinal, aged=aged
+            room,
+            is_nonfinal_part=is_nonfinal,
+            aged=aged,
+            concurrent_multipart=concurrent_multipart,
         )
         state["future"] = self._submit_pull(
             full_metas,
@@ -2779,6 +2833,7 @@ class RaidenPoolTransfer:
     ) -> tuple[PullCandidate, tuple] | None:
         """Build the next runnable WSPT transfer candidate for ``room``, or None."""
         p0_held_pages = max(1, request.p0_held_pages or len(request.full))
+        total_transfer_pages = len(request.full)
         closing_ready = set(request.sources) == request.ranks
         closing_pages = 0
         if closing_ready:
@@ -2836,6 +2891,7 @@ class RaidenPoolTransfer:
                     remaining_transfers=max(1, rem_transfers),
                     remaining_pages=rem_pages,
                     total_transfers=max(1, total_parts + 1),
+                    total_transfer_pages=total_transfer_pages,
                     closing_ready=closing_ready,
                     first_ready_at=request.first_ready_at,
                     deadline=request.deadline,
@@ -2919,6 +2975,7 @@ class RaidenPoolTransfer:
                     remaining_transfers=rem_transfers,
                     remaining_pages=undone_part_pages + count * max(1, undone_groups),
                     total_transfers=max(1, len(by_group) + len(request.parts)),
+                    total_transfer_pages=total_transfer_pages,
                     closing_ready=(set(request.stage) == request.ranks),
                     first_ready_at=request.first_ready_at,
                     deadline=request.deadline,
@@ -2972,6 +3029,7 @@ class RaidenPoolTransfer:
                 remaining_transfers=max(1, undone_parts + 1),
                 remaining_pages=undone_part_pages + closing_pages,
                 total_transfers=max(1, total_parts + 1),
+                total_transfer_pages=total_transfer_pages,
                 closing_ready=True,
                 first_ready_at=request.first_ready_at,
                 deadline=request.deadline,
@@ -3063,9 +3121,11 @@ class RaidenPoolTransfer:
                 rpc_equiv_pages=self.pull_rpc_equiv_pages,
                 aging_factor=self.pull_aging_factor,
                 timeout_s=mgr._timeout_s,
+                min_aging_wait_s=self.pull_min_aging_wait_s,
             )
             if chosen is None:
                 break
+            concurrent_multipart = sum(1 for c in candidates if c.total_transfers > 1)
             request = self.receives[chosen.room]
             payload = payloads[chosen.room]
             if chosen.kind == "part":
@@ -3078,6 +3138,7 @@ class RaidenPoolTransfer:
                     count=count,
                     sources=sources,
                     aged=was_aged,
+                    concurrent_multipart=concurrent_multipart,
                 )
             elif chosen.kind == "stage":
                 group, metas, ranks, args, twin, ring, is_nonfinal = payload
@@ -3092,6 +3153,7 @@ class RaidenPoolTransfer:
                     ring=ring,
                     is_nonfinal=is_nonfinal,
                     aged=was_aged,
+                    concurrent_multipart=concurrent_multipart,
                 )
             else:
                 sources, args, twin, ring = payload
@@ -3103,6 +3165,7 @@ class RaidenPoolTransfer:
                     twin=twin,
                     ring=ring,
                     aged=was_aged,
+                    concurrent_multipart=concurrent_multipart,
                 )
             if not ok:
                 break
@@ -3129,7 +3192,11 @@ class RaidenPoolTransfer:
                     return False
                 if room not in self.receives:
                     return False
-                self._dispatch_wspt_locked(catch_value_errors=False)
+                # Isolate malformed candidate geometry to the failing room so a
+                # bad peer room cannot abort an innocent caller's poll pass.
+                self._dispatch_wspt_locked(catch_value_errors=True)
+                if self._room_already_failed_locked(room):
+                    return False
                 return self._room_started_locked(room)
             return self._maybe_start_pull_room_locked(room)
 

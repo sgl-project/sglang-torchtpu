@@ -2,9 +2,9 @@
 """Priority pull scheduling and telemetry for Raiden pipeline Decode rank 0.
 
 Under a single-in-flight H2D pull cap (``MAX_INFLIGHT_PULLS=1``), FIFO pull
-admission lets a multi-part cold request (for example 23–46 parts taking 1–4 s)
+admission lets a multi-part cold request (for example 23–46 parts taking 1–5 s)
 head-of-line block single-part warm requests that hold 120k–580k tokens of
-prefill HBM and need only ~35 ms to finish. Because prefill releases a room's
+prefill HBM and need only ~50 ms to finish. Because prefill releases a room's
 HBM only after its last transfer lands, minimizing total prefill HBM
 token-seconds held is a single-machine weighted completion time problem
 (Smith's rule, WSPT): prioritize rooms with the highest
@@ -20,14 +20,20 @@ from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
-# Conservative per-transfer duration estimate (seconds) on TPU7x used only for
-# computing the aging wait threshold: ~25 ms controller RPC + ~20 ms H2D DMA.
-_EST_TRANSFER_SECONDS = 0.045
+# Page-scaled per-room uncontended transfer duration model (seconds) on TPU7x
+# used for computing the WSPT anti-starvation aging threshold:
+#   est_pull_s = total_transfers * _EST_RPC_SECONDS
+#                + total_transfer_pages * _EST_DMA_SECONDS_PER_PAGE
+# Calibrated against live 1P2D telemetry (106-123 ms per 128-page slice;
+# ~75-85 ms per 64-page slice) so multi-part cold rooms never self-age before
+# finishing their own uncontended transfers.
+_EST_RPC_SECONDS = 0.045  # 45 ms fixed controller RPC + poll-boundary overhead
+_EST_DMA_SECONDS_PER_PAGE = 0.000625  # 40 ms per 64 full-attention pages (80 ms / 128p)
 
-# Floor on the aging wait threshold (seconds) so small 1-part rooms are never
-# starved indefinitely by larger warm rooms while still allowing bursts of
-# high-value warm completions to drain first.
-_MIN_AGING_WAIT_SECONDS = 0.50
+# Default floor on the aging wait threshold (seconds) so small 1-part rooms are
+# never starved indefinitely by larger warm rooms while still letting bursts of
+# high-value warm completions drain without prematurely collapsing WSPT to FIFO.
+_DEFAULT_MIN_AGING_WAIT_SECONDS = 1.50
 
 # Promote any room entering the final quarter (capped at 15 s) of its transfer
 # deadline so aging guarantees completion well ahead of native timeout.
@@ -56,7 +62,11 @@ class PullCandidate:
         remaining_pages: Total unlanded full-attention pages remaining for this
             room across its remaining transfers.
         total_transfers: Total transfer count for this room (early parts + 1
-            closing, or total stage groups).
+            closing, or total stage groups). Constant over room lifetime.
+        total_transfer_pages: Total post-prefix full-attention pages transferred
+            for this room across all transfers. Constant over room lifetime so
+            the aging threshold never shrinks as parts land (0 is valid for
+            SWA-only or state-only transfers).
         closing_ready: Whether the room's closing transfer (or full stage set)
             has already been announced by prefill, so draining its remaining
             transfers releases prefill HBM immediately.
@@ -73,10 +83,35 @@ class PullCandidate:
     remaining_transfers: int
     remaining_pages: int
     total_transfers: int
+    total_transfer_pages: int
     closing_ready: bool
     first_ready_at: float
     deadline: float
     twin: bool = False
+
+
+def estimate_room_pull_seconds(candidate: PullCandidate) -> float:
+    """Estimate uncontended wall-clock transfer duration for a room in seconds.
+
+    Uses constant room-level totals (``total_transfers`` and
+    ``total_transfer_pages``) rather than ``remaining_*`` so a room's aging
+    threshold stays invariant as transfers progress.
+
+    Args:
+        candidate: Runnable transfer candidate for one room.
+
+    Returns:
+        Estimated uncontended transfer duration in seconds.
+    """
+    if candidate.total_transfer_pages < 0:
+        raise ValueError(
+            "PullCandidate.total_transfer_pages must be non-negative, "
+            f"got {candidate.total_transfer_pages}"
+        )
+    return (
+        max(1, candidate.total_transfers) * _EST_RPC_SECONDS
+        + candidate.total_transfer_pages * _EST_DMA_SECONDS_PER_PAGE
+    )
 
 
 def wspt_score(candidate: PullCandidate, *, rpc_equiv_pages: int) -> float:
@@ -99,8 +134,25 @@ def is_candidate_aged(
     now: float,
     aging_factor: float,
     timeout_s: float,
+    min_aging_wait_s: float = _DEFAULT_MIN_AGING_WAIT_SECONDS,
 ) -> bool:
-    """Whether ``candidate`` must be promoted to the anti-starvation tier."""
+    """Whether ``candidate`` must be promoted to the anti-starvation tier.
+
+    Args:
+        candidate: Runnable transfer candidate for one room.
+        now: Current monotonic timestamp in seconds.
+        aging_factor: Multiple of ``estimate_room_pull_seconds(candidate)``
+            before wait-based aging promotes the room (0 disables wait-based
+            aging while keeping the deadline guard active).
+        timeout_s: Configured Raiden transfer timeout in seconds.
+        min_aging_wait_s: Minimum wait floor in seconds before wait-based aging
+            can trigger.
+
+    Returns:
+        True when ``candidate`` is inside the deadline guard or has waited at
+        least ``max(min_aging_wait_s, aging_factor * est_pull_s)`` since
+        ``first_ready_at``.
+    """
     deadline_margin = min(
         _DEADLINE_GUARD_MAX_SECONDS,
         _DEADLINE_GUARD_FRACTION * max(1.0, float(timeout_s)),
@@ -109,8 +161,8 @@ def is_candidate_aged(
         return True
     if aging_factor <= 0.0 or candidate.first_ready_at <= 0.0:
         return False
-    est_pull_s = max(1, candidate.total_transfers) * _EST_TRANSFER_SECONDS
-    threshold_s = max(_MIN_AGING_WAIT_SECONDS, aging_factor * est_pull_s)
+    est_pull_s = estimate_room_pull_seconds(candidate)
+    threshold_s = max(max(0.0, float(min_aging_wait_s)), aging_factor * est_pull_s)
     return (now - candidate.first_ready_at) >= threshold_s
 
 
@@ -121,6 +173,7 @@ def select_next_wspt_candidate(
     rpc_equiv_pages: int,
     aging_factor: float,
     timeout_s: float,
+    min_aging_wait_s: float = _DEFAULT_MIN_AGING_WAIT_SECONDS,
 ) -> tuple[PullCandidate | None, bool]:
     """Select the next transfer candidate using Smith's rule plus aging.
 
@@ -131,6 +184,8 @@ def select_next_wspt_candidate(
         aging_factor: Multiple of estimated room pull duration before aging
             promotion (0 disables wait-based aging; deadline guard stays active).
         timeout_s: Configured Raiden transfer timeout in seconds.
+        min_aging_wait_s: Minimum wait floor in seconds before wait-based aging
+            can trigger.
 
     Returns:
         ``(chosen_candidate, was_aged)`` or ``(None, False)`` when empty.
@@ -142,7 +197,13 @@ def select_next_wspt_candidate(
     aged = [
         c
         for c in items
-        if is_candidate_aged(c, now=now, aging_factor=aging_factor, timeout_s=timeout_s)
+        if is_candidate_aged(
+            c,
+            now=now,
+            aging_factor=aging_factor,
+            timeout_s=timeout_s,
+            min_aging_wait_s=min_aging_wait_s,
+        )
     ]
     if aged:
         chosen = min(
@@ -177,6 +238,9 @@ class PullTelemetry:
         self.interleaves_after_part = 0
         self.aged_promotions = 0
         self.rooms_completed = 0
+        self._window_dispatches = 0
+        self._window_aged = 0
+        self._window_max_concurrent_multipart = 0
         self._last_dispatched_room: int | None = None
         self._last_dispatched_nonfinal_part = False
         self._window_ready_to_dispatch_ms: list[float] = []
@@ -184,11 +248,20 @@ class PullTelemetry:
         self._window_ready_to_settle_ms: list[float] = []
 
     def record_dispatch(
-        self, room: int, *, is_nonfinal_part: bool, aged: bool = False
+        self,
+        room: int,
+        *,
+        is_nonfinal_part: bool,
+        aged: bool = False,
+        concurrent_multipart: int = 0,
     ) -> None:
         self.dispatches_total += 1
+        self._window_dispatches += 1
         if aged:
             self.aged_promotions += 1
+            self._window_aged += 1
+        if concurrent_multipart > self._window_max_concurrent_multipart:
+            self._window_max_concurrent_multipart = concurrent_multipart
         if (
             self._last_dispatched_nonfinal_part
             and self._last_dispatched_room is not None
@@ -235,15 +308,23 @@ class PullTelemetry:
         r2d_avg, r2d_p90 = _stats(self._window_ready_to_dispatch_ms)
         d2l_avg, d2l_p90 = _stats(self._window_dispatch_to_land_ms)
         r2s_avg, r2s_p90 = _stats(self._window_ready_to_settle_ms)
+        aged_ratio_pct = (
+            100.0 * self._window_aged / self._window_dispatches
+            if self._window_dispatches > 0
+            else 0.0
+        )
         logger.info(
             "Raiden pull scheduler summary | rooms=%d dispatches=%d "
-            "interleaves_after_part=%d aged_promotions=%d "
+            "interleaves_after_part=%d aged_promotions=%d aged_ratio=%.1f%% "
+            "max_concurrent_multipart=%d "
             "ready->first_disp=%.1f/%.1fms first_disp->land=%.1f/%.1fms "
             "ready->settle=%.1f/%.1fms (avg/p90)",
             self.rooms_completed,
             self.dispatches_total,
             self.interleaves_after_part,
             self.aged_promotions,
+            aged_ratio_pct,
+            self._window_max_concurrent_multipart,
             r2d_avg,
             r2d_p90,
             d2l_avg,
@@ -251,6 +332,9 @@ class PullTelemetry:
             r2s_avg,
             r2s_p90,
         )
+        self._window_dispatches = 0
+        self._window_aged = 0
+        self._window_max_concurrent_multipart = 0
         self._window_ready_to_dispatch_ms.clear()
         self._window_dispatch_to_land_ms.clear()
         self._window_ready_to_settle_ms.clear()

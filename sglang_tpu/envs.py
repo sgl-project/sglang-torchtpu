@@ -636,8 +636,13 @@ class TpuEnvs:
     # part expressed in equivalent full-attention pages for Smith's rule.
     SGLANG_RAIDEN_PIPELINE_PULL_RPC_EQUIV_PAGES = EnvInt(64)
     # Pipeline decode (rank 0, wspt): aging multiplier for anti-starvation; a
-    # room waiting past aging_factor * estimated_pull_time promotes to aged tier.
-    SGLANG_RAIDEN_PIPELINE_PULL_AGING_FACTOR = EnvFloat(2.0)
+    # room waiting past max(PULL_MIN_AGING_WAIT_S, aging_factor * est_pull_s)
+    # promotes to the aged tier.
+    SGLANG_RAIDEN_PIPELINE_PULL_AGING_FACTOR = EnvFloat(4.0)
+    # Pipeline decode (rank 0, wspt): minimum wait floor in seconds before a
+    # room can age-promote ahead of higher-WSPT rooms (guards small 1-part rooms
+    # against burst-induced FIFO collapse).
+    SGLANG_RAIDEN_PIPELINE_PULL_MIN_AGING_WAIT_S = EnvFloat(1.5)
     # Pipeline prefill: each stage registers its share of the closing transfer
     # at the final chunk's launch, the last stage once its tokens are copied.
     SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE = EnvBool(False)
