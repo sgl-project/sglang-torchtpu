@@ -282,5 +282,133 @@ def test_nested_breakdown_parents_do_not_double_count_grandchildren_and_survive_
     assert getattr(mod._TLS, "stack", []) == []
 
 
+@pytest.mark.parametrize(
+    "inner_short_circuits, expected_order, expected_result",
+    [
+        (
+            False,
+            ["outer_enter", "inner_enter", "orig", "inner_exit", "outer_exit"],
+            "orig_val",
+        ),
+        (
+            True,
+            ["outer_enter", "inner_enter", "inner_short", "outer_exit"],
+            "short_val",
+        ),
+    ],
+    ids=["delegates_inner_to_orig", "outer_still_runs_when_inner_short_circuits"],
+)
+def test_compose_around_hooks_preserves_order_and_never_bypasses_outer(
+    inner_short_circuits: bool,
+    expected_order: list[str],
+    expected_result: str,
+) -> None:
+    from sglang_tpu.hooks import _compose_around_hooks
+
+    events: list[str] = []
+
+    def _inner(orig, *args, **kwargs):
+        events.append("inner_enter")
+        if inner_short_circuits:
+            events.append("inner_short")
+            return "short_val"
+        res = orig(*args, **kwargs)
+        events.append("inner_exit")
+        return res
+
+    def _outer(orig, *args, **kwargs):
+        events.append("outer_enter")
+        try:
+            return orig(*args, **kwargs)
+        finally:
+            events.append("outer_exit")
+
+    composed = _compose_around_hooks(
+        [
+            ("pkg.Mod.fn", _inner, HookType.AROUND),
+            ("pkg.Mod.fn", _outer, HookType.AROUND),
+        ]
+    )
+    assert len(composed) == 1
+    target, merged, hook_type = composed[0]
+    assert target == "pkg.Mod.fn"
+    assert hook_type == HookType.AROUND
+
+    def _orig():
+        events.append("orig")
+        return "orig_val"
+
+    assert merged(_orig) == expected_result
+    assert events == expected_order
+
+
+def test_collect_runtime_hooks_has_no_duplicate_around_targets_and_profiles_outermost(
+    caplog,
+) -> None:
+    """When decode_stall_profiler and decode_admission_pacing are both enabled,
+    every target receives at most one AROUND hook (zero 'Multiple AROUND hooks'
+    warnings), and the stall timer wraps OUTSIDE admission pacing."""
+    from collections import Counter
+
+    from sglang.srt.plugins.hook_registry import HookRegistry
+    from sglang_tpu.hooks import _collect_runtime_hooks
+
+    env_overrides = {
+        "SGLANG_TPU_DECODE_STALL_LOG_MS": "20",
+        "SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC": "16",
+        "SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP": "2",
+        "SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST": "1",
+    }
+    with mock.patch.dict(os.environ, env_overrides, clear=False):
+        specs = _collect_runtime_hooks()
+
+    around_counts = Counter(target for target, _, ht in specs if ht == HookType.AROUND)
+    duplicates = {t: c for t, c in around_counts.items() if c > 1}
+    assert duplicates == {}, f"Unexpected duplicate AROUND targets: {duplicates}"
+
+    by_target = {target: fn for target, fn, ht in specs if ht == HookType.AROUND}
+    move_target = (
+        "sglang.srt.disaggregation.decode.DecodePreallocQueue.move_preallocated"
+    )
+    prebuilt_target = (
+        "sglang.srt.disaggregation.decode."
+        "SchedulerDisaggregationDecodeMixin._get_new_prebuilt_batch"
+    )
+    # Composed name encodes outer_around_inner: stall_timer wraps pacing.
+    assert by_target[move_target].__name__.startswith(
+        "stall_timer_move_preallocated_around_"
+    )
+    assert by_target[prebuilt_target].__name__.startswith(
+        "stall_timer_get_new_prebuilt_batch_around_"
+    )
+
+    # Registering a composed pair through HookRegistry emits no warning.
+    dummy_mod = sys.modules[__name__]
+    dummy_mod._dummy_target_fn = lambda x: x + 1
+    orig_hooks = dict(HookRegistry._hooks)
+    orig_patched = set(HookRegistry._patched)
+    orig_sub = set(HookRegistry._substituted)
+    try:
+        HookRegistry.reset()
+        with caplog.at_level("WARNING", logger="sglang.srt.plugins.hook_registry"):
+            HookRegistry.register(
+                f"{__name__}._dummy_target_fn",
+                by_target[move_target],
+                HookType.AROUND,
+            )
+            HookRegistry.apply_hooks()
+        assert not any(
+            "Multiple AROUND hooks" in r.getMessage() for r in caplog.records
+        )
+    finally:
+        HookRegistry._hooks.clear()
+        HookRegistry._hooks.update(orig_hooks)
+        HookRegistry._patched.clear()
+        HookRegistry._patched.update(orig_patched)
+        HookRegistry._substituted.clear()
+        HookRegistry._substituted.update(orig_sub)
+        delattr(dummy_mod, "_dummy_target_fn")
+
+
 if __name__ == "__main__":
     unittest.main()
