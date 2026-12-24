@@ -417,7 +417,14 @@ class TestKernelBlockSizes(CustomTestCase):
     GEOMETRIES = ((16, 2, 64, 2), (64, 8, 64, 8), (8, 1, 64, None), (4, 1, 128, None))
 
     def _block_sizes(
-        self, *, page_size, kv_layout, dtype_kv, geometry, vmem_limit_bytes=1 << 26
+        self,
+        *,
+        page_size,
+        kv_layout,
+        dtype_kv,
+        geometry,
+        vmem_limit_bytes=1 << 26,
+        f32_softmax=False,
     ):
         import jax.numpy as jnp
 
@@ -445,8 +452,95 @@ class TestKernelBlockSizes(CustomTestCase):
                 skip_kv_write=cp_group_size is not None,
                 return_lse=cp_group_size is not None,
                 cp_group_size=cp_group_size,
+                f32_softmax=f32_softmax,
             )
             return wrapper.calculate_block_sizes(model, serve, vmem_limit_bytes)
+
+    def test_f32_softmax_never_grows_a_tile(self):
+        """The search counts the f32 scores and carries: a tile is at most the default
+        one, and a geometry whose smallest tile no longer fits is refused."""
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs
+
+        def tiles(layout, geometry, f32_softmax):
+            blocks = self._block_sizes(
+                page_size=256,
+                kv_layout=layout,
+                dtype_kv=jnp.bfloat16,
+                geometry=geometry,
+                f32_softmax=f32_softmax,
+            )
+            return [b.batch_size * b.bq_sz * b.bkv_sz for b in blocks]
+
+        shrunk = 0
+        for layout, geometry in itertools.product(
+            (configs.KVLayout.HEAD_ALONG_SUBLANE, configs.KVLayout.SEQ_ALONG_LANE),
+            ((8, 1, 64, None), (4, 1, 128, None), (32, 8, 128, None)),
+        ):
+            with self.subTest(kv_layout=layout.name, geometry=geometry):
+                for default, f32 in zip(
+                    tiles(layout, geometry, False), tiles(layout, geometry, True)
+                ):
+                    self.assertLessEqual(f32, default)
+                    shrunk += f32 < default
+        self.assertGreater(shrunk, 0)
+        # 64 query heads over 8 KV heads with LSE: the default 256 x 256 tile is the floor.
+        with self.assertRaisesRegex(ValueError, "Cannot fit"):
+            tiles(configs.KVLayout.HEAD_ALONG_SUBLANE, (64, 8, 64, 8), True)
+
+    def test_f32_softmax_counts_the_lse_running_max(self):
+        """The LSE bytes hold m per lane, f32 with the flag: at 19 MiB the 16 q / 2 kv
+        LSE tile fits by default and is refused with the flag (it fit uncounted)."""
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs
+
+        case = dict(
+            page_size=256,
+            kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+            dtype_kv=jnp.bfloat16,
+            geometry=(16, 2, 64, 2),
+            vmem_limit_bytes=19 << 20,
+        )
+        self._block_sizes(**case)
+        with self.assertRaisesRegex(ValueError, "Cannot fit"):
+            self._block_sizes(**case, f32_softmax=True)
+
+    def test_f32_softmax_stays_out_of_the_default_kernel_metadata(self):
+        """An opt-in field at its default must not change existing kernels' metadata."""
+        import dataclasses
+
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, kernel
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        with tpu_info_for_cpu_export():
+            cfgs = configs.RpaConfigs(
+                model=configs.ModelConfigs(
+                    num_q_heads=8, num_kv_heads=1, head_dim=64, mask_value=-1e30
+                ),
+                serve=configs.ServingConfigs(
+                    num_seqs=1,
+                    num_page_indices=4,
+                    total_q_tokens=16,
+                    dtype_q=jnp.dtype(jnp.bfloat16),
+                    dtype_kv=jnp.dtype(jnp.bfloat16),
+                    dtype_out=jnp.dtype(jnp.bfloat16),
+                    page_size=256,
+                ),
+                block=configs.BlockSizes(
+                    bq_sz=16, bq_c_sz=16, bkv_sz=256, batch_size=1, n_buffer=3
+                ),
+                mode=configs.RpaCase.MIXED,
+                vmem_limit_bytes=1 << 26,
+            )
+            self.assertNotIn("serve.f32_softmax", kernel.get_kernel_metadata(cfgs))
+            on = dataclasses.replace(
+                cfgs, serve=dataclasses.replace(cfgs.serve, f32_softmax=True)
+            )
+            self.assertIs(kernel.get_kernel_metadata(on)["serve.f32_softmax"], True)
 
     def test_searched_k_blocks_cover_whole_pages(self):
         """A k block over cached pages covers whole pages; a partial one attends

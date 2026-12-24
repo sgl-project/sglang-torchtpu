@@ -81,7 +81,7 @@ def flash_attention_qk_softmax(
             dimension_numbers=(([2], [2]), ([0], [0])),
             preferred_element_type=jnp.float32,
         )
-    qk = qk.astype(cfgs.serve.dtype_out).reshape(b, k_heads, tq, s)
+    qk = qk.astype(cfgs.serve.softmax_dtype).reshape(b, k_heads, tq, s)
 
     if not fold_sm_scale:
         qk *= score_scale
@@ -246,7 +246,9 @@ def _softmax_stats(
         # The PV matmul produces the row sums (ones rows in V); l is unused.
         b = qk.shape[0]
         return p, alpha_list, m_prev, jnp.stack([l_prev] * b, axis=0), m_next, l_prev
-    p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=cfgs.serve.dtype_out)
+    p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=cfgs.serve.softmax_dtype)
+    # The PV matmul operand stays in dtype_out; f32_softmax took the row sum in f32.
+    p = p.astype(cfgs.serve.dtype_out)
 
     l_next_list = []
     for b_idx in range(cfgs.block.batch_size):
@@ -297,7 +299,7 @@ def flash_attention_pv(
             dimension_numbers=(([2], [1]), ([0], [0])),
             preferred_element_type=jnp.float32,
         )
-    pv = pv.astype(cfgs.serve.dtype_out).reshape(b, k_heads, tq, h_size)
+    pv = pv.astype(cfgs.serve.softmax_dtype).reshape(b, k_heads, tq, h_size)
 
     if cfgs.serve.scale_v is not None:
         if cfgs.serve.ones_v:

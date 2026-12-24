@@ -14,7 +14,7 @@ import numpy as np
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.ci.gate_matrix import full_matrix, sweep
 
-register_tpu_ci(est_time=310, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=370, suite="stage-a-test-tpu-unit", chips=1)
 # Every geometry and tile variant is its own compile. The gate runs a subset
 # that still covers each feature; the nightly runs every case.
 register_tpu_ci(
@@ -622,6 +622,67 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
                     sliding_window=sliding_window,
                     seq_along_lane=seq_along_lane,
                 )
+
+    def test_f32_softmax_leaves_only_output_rounding(self):
+        """SGLANG_TPU_RPA_F32_SOFTMAX: scores stay in f32, so a plain extend is within
+        bf16 output rounding of the reference. Measured 0.016; bf16 scores reach 0.047."""
+        import jax
+
+        from sglang_tpu.envs import envs as tpu_envs
+
+        extend = dict(seqs=self.EXTEND_SEQS, padded_tokens=self.EXTEND_TOKENS)
+        cases = (
+            (0.025, dict(extend, seq_along_lane=True)),
+            (0.025, dict(extend, seq_along_lane=False)),
+            # fp8 KV with scales and sinks: measured 0.016, bf16 scores 0.047.
+            (
+                0.025,
+                dict(
+                    extend,
+                    kv_dtype_name="float8_e4m3fn",
+                    k_scale=0.5,
+                    v_scale=0.25,
+                    use_sink=True,
+                    seq_along_lane=True,
+                ),
+            ),
+            # 32k prefix: measured 0.004; bf16 carries reach 0.063.
+            (
+                0.02,
+                dict(
+                    seqs=((32000, 500),),
+                    padded_tokens=512,
+                    head_dim=128,
+                    seq_along_lane=True,
+                ),
+            ),
+            # Sinks, a window and decode lanes at the file's tolerance: they run in f32.
+            (
+                None,
+                dict(extend, seq_along_lane=True, use_sink=True, sliding_window=128),
+            ),
+            (
+                None,
+                dict(
+                    seqs=((3000, 1), (437, 1), (9000, 1)),
+                    padded_tokens=8,
+                    decode=True,
+                    use_sink=True,
+                    seq_along_lane=True,
+                ),
+            ),
+        )
+        with unittest.mock.patch.dict(os.environ, {"SGLANG_TPU_RPA_F32_SOFTMAX": "1"}):
+            self.assertTrue(tpu_envs.SGLANG_TPU_RPA_F32_SOFTMAX.get())
+            for tolerance, case in cases:
+                with self.subTest(**{k: v for k, v in case.items() if k != "seqs"}):
+                    self.__dict__.pop("TOLERANCE", None)
+                    if tolerance is not None:
+                        self.TOLERANCE = tolerance
+                    # The wrapper reads the flag while tracing; drop cached traces.
+                    jax.clear_caches()
+                    self._check(**case)
+        jax.clear_caches()
 
     def _check_prefill_tiles(self, variants):
         """Runs the fp8 SEQ_ALONG_LANE extend batch under each (env, sliding windows,

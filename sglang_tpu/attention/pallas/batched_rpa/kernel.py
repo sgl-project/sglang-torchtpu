@@ -209,6 +209,7 @@ def calculate_and_store_out(
         if (
             cfgs.serve.dtype_out == jnp.float32
             or cfgs.serve.dtype_out == batch_l.dtype == jnp.bfloat16
+            or cfgs.serve.f32_softmax
         ):
             result = lax.div(batch_acc, batch_l)
         else:
@@ -762,7 +763,7 @@ def _carry_scratch_shapes(cfgs: configs.RpaConfigs):
         )
     # ones_v carries l in acc: a bf16 l stops growing once it exceeds ~256x a
     # tile's row sum.
-    dtype = jnp.float32 if cfgs.serve.ones_v else cfgs.serve.dtype_out
+    dtype = jnp.float32 if cfgs.serve.ones_v else cfgs.serve.softmax_dtype
     return (
         pltpu.VMEM(cfgs.lm_scratch_shape, dtype=dtype),  # m
         pltpu.VMEM(cfgs.lm_scratch_shape, dtype=dtype),  # l
