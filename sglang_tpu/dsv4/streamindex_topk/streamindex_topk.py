@@ -19,6 +19,7 @@
 import dataclasses
 import functools
 import math
+from collections.abc import Callable
 from typing import Any
 
 import jax
@@ -31,6 +32,10 @@ from jax.sharding import PartitionSpec as P
 
 from sglang_tpu.dsv4.sparsecore_topk import (
     BITS_NEG_INF,
+    MAX_SLICE_WORDS,
+    _compact_candidates,
+    _pick_partition,
+    _sc_topk_direct,
     sparsecore_topk,
     sparsecore_topk_dcp_merge,
 )
@@ -174,6 +179,39 @@ class _BlockedPrefillConfig:
         )
 
 
+def _mxu_scale_row(scale_tile: jax.Array) -> jax.Array:
+    """f32[1, n] e8m0 scales of the bytes in column 0 of u8[n, 128] `scale_tile`.
+
+    A one-row FP8 matmul moves the column into lanes. Each byte is XORed with
+    0x80 first, so the 0x80 byte (scale 2) does not come back as -0, which the
+    MXU sum turns into +0; 0x7F (scale 1) is an FP8 NaN and comes back as NaN.
+    """
+    words = pltpu.bitcast(scale_tile, jnp.uint32)
+    lane = lax.broadcasted_iota(jnp.int32, words.shape, 1)
+    words = jnp.where(lane == 0, words ^ jnp.uint32(0x80808080), jnp.uint32(0))
+    ones = pltpu.bitcast(  # FP8 1.0 = 0x38
+        jnp.full((8, scale_tile.shape[1]), 0x38383838, jnp.uint32),
+        jnp.float8_e4m3fn,
+    )
+    v = jnp.einsum(
+        "nd,md->nm",
+        ones,
+        pltpu.bitcast(words, jnp.float8_e4m3fn),
+        preferred_element_type=jnp.float32,
+    )[0:1]
+    # The FP8 byte from its exact f32 value: normal, subnormal, NaN.
+    bits = pltpu.bitcast(v, jnp.int32)
+    mag = bits & 0x7FFFFFFF
+    exp = mag >> 23
+    byte = jnp.where(
+        exp >= 121,
+        ((exp - 120) << 3) | ((mag >> 20) & 7),
+        (jnp.abs(v) * 512.0).astype(jnp.int32),
+    )
+    byte = jnp.where(mag > 0x7F800000, 0xFF, byte | ((bits >> 24) & 0x80)) ^ 0x80
+    return pltpu.bitcast(byte << 23, jnp.float32)
+
+
 def kernel(
     *refs,
     page_table_in_hbm: bool,
@@ -184,6 +222,8 @@ def kernel(
     kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE,
     chunk_idx: int = 0,
     page_group: int = 0,
+    mxu_key_scales: bool = False,
+    block_maxima: bool = False,
 ):
     """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K.
 
@@ -202,6 +242,11 @@ def kernel(
     [chunk_tokens, num_sublanes_total, 128] as (out,) or (donated_in, out) after
     the first pass (only the last is ever read), and, with the table in HBM, an
     SMEM scratch holding one page-table row per sequence in flight.
+
+    With ``block_maxima`` every score table comes with a maxima table
+    [chunk_tokens, num_sublanes_total // 16 rounded up to 8, 128], aliased the
+    same way: row ``16 * j + m`` of the scores folds into row ``j`` lane by lane
+    (KV blocks of a multiple of 2048 keys); the padding rows stay unwritten.
     """
     if page_table_in_hbm:
         (
@@ -233,7 +278,10 @@ def kernel(
         ) = refs
         page_rows_ref = None
         pages_per_seq = page_table_ref.shape[0] // seq_lens_ref.shape[0]
-    scores_hbm_ref = score_refs[-1]
+    if block_maxima:
+        scores_hbm_ref, maxima_hbm_ref = score_refs[-2:]
+    else:
+        scores_hbm_ref, maxima_hbm_ref = score_refs[-1], None
     buffer_cnt = buffer_count
     seq_along_lane = kv_layout == KVLayout.SEQ_ALONG_LANE
 
@@ -374,6 +422,31 @@ def kernel(
         seq_batch_size=seq_batch_size,
         chunk_idx=chunk_idx,
     )
+    # Maxima rows per KV block, one per 16 score rows; a token's rows sit at a
+    # whole-tile pitch, 8 mod 16 so the strided accesses split in 2 pieces.
+    groups_bkv = num_sublanes_bkv // 16
+    maxima_pitch = align_to(groups_bkv, 8)
+    if maxima_pitch % 16 == 0:
+        maxima_pitch += 8
+    m_allocs = ()
+    if block_maxima:
+        assert num_sublanes_bkv % 16 == 0, bkv_sz
+        m_allocs = (
+            bref_override.StreamIndexOBufferedRef.output(
+                spec=pl.BlockSpec(
+                    (pl.BoundedSlice(seq_batch_size * bq_sz), maxima_pitch, 128),
+                    out_spec.index_map,
+                    pipeline_mode=pl.Buffered(buffer_count=2, use_lookahead=False),
+                ),
+                dtype_or_type=maxima_hbm_ref,
+                buffer_count=2,
+                use_lookahead=False,
+                bq_sz=bq_sz,
+                num_sublanes=groups_bkv,
+                seq_batch_size=seq_batch_size,
+                chunk_idx=chunk_idx,
+            ),
+        )
 
     num_lane_tiles_bkv = bkv_sz // 128
 
@@ -468,7 +541,9 @@ def kernel(
             ret.append(s_summed.reshape(-1, num_sublanes_bkv, 128))
         return jnp.concatenate(ret, axis=0)
 
-    def step_body(q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref=None):
+    def step_body(
+        q_vmem, weights_vmem, bkv_vmem, scores_vmem, maxima_vmem=None, q_hm_ref=None
+    ):
         bkv_idx = bkv_block(pl.program_id(0))
 
         if q_hm_ref is not None:
@@ -532,9 +607,24 @@ def kernel(
             q_is_head_major=q_hm_ref is not None or bq_sz > 1,
         )
         scores_vmem[...] = pltpu.bitcast(scores, jnp.int32)
+        if maxima_vmem is not None:
+            n_tok = scores.shape[0]
+            maxima_rows = maxima_vmem.reshape(n_tok * maxima_pitch, 128)
+            for g in range(groups_bkv):
+                maxima_rows[pl.ds(g, n_tok, stride=maxima_pitch)] = pltpu.bitcast(
+                    jnp.max(scores[:, g * 16 : (g + 1) * 16, :], axis=1), jnp.int32
+                )
 
     def blocked_prefill_step(
-        q_vmem, weights_vmem, bkv_vmem, scores_vmem, q_hm_ref, wb_ref
+        q_vmem,
+        weights_vmem,
+        bkv_vmem,
+        scores_vmem,
+        maxima_vmem=None,
+        *,
+        q_hm_ref,
+        wb_ref,
+        run_max_ref=None,
     ):
         """Scores one (q block, kv block) step of the multi-token path."""
         bkv_idx = bkv_block(pl.program_id(0))
@@ -596,6 +686,8 @@ def kernel(
                 blk = bkv_vmem[0, pl.ds(c * groups_per_chunk, groups_per_chunk)]
                 flat = blk.reshape(lane_chunk, blk.shape[-1])
                 keys = pltpu.bitcast(flat[:, :head_dim], jnp.float8_e4m3fn)
+                if mxu_key_scales:
+                    return keys, _mxu_scale_row(flat[:, head_dim : head_dim + 128])
                 scales = pltpu.bitcast(
                     flat[:, head_dim : head_dim + 1].T, jnp.float8_e8m0fnu
                 ).astype(jnp.float32)
@@ -629,6 +721,27 @@ def kernel(
             if prefill_cfg.strided_score_store
             else None
         )
+        maxima_rows = (
+            None
+            if maxima_vmem is None
+            else maxima_vmem.reshape(bq_sz * maxima_pitch, 128)
+        )
+
+        def fold_maxima(acc, c, tb):
+            """Lane-wise max of this chunk's score rows into the token block's
+            running max (contiguous); the group's last chunk stores it strided."""
+            m = acc[:, :128]
+            for jj in range(1, tiles_per_chunk):
+                m = jnp.maximum(m, acc[:, jj * 128 : (jj + 1) * 128])
+            g, pos = divmod(c * tiles_per_chunk, 16)
+            if pos:
+                m = jnp.maximum(m, run_max_ref[tb])
+            if pos + tiles_per_chunk < 16:
+                run_max_ref[tb] = m
+                return
+            rows = pl.ds(tb * tok_blk * maxima_pitch + g, tok_blk, stride=maxima_pitch)
+            maxima_rows[rows] = pltpu.bitcast(m, jnp.int32)
+
         chunk_scores = []
         for c in range(num_lane_chunks):
             keys, scales = load_chunk(c)
@@ -639,6 +752,8 @@ def kernel(
             tb_scores = []
             for tb in range(num_tok_blks):
                 acc = reduce_token_block(sts, tb) * scales
+                if maxima_rows is not None:
+                    fold_maxima(acc, c, tb)
                 if scores_rows is None:
                     tb_scores.append(acc)
                     continue
@@ -660,22 +775,29 @@ def kernel(
                 s_summed.reshape(bq_sz, num_sublanes_bkv, 128), jnp.int32
             )
 
-    def _run_all(q_hm_ref=None, wb_ref=None):
+    def _run_all(q_hm_ref=None, wb_ref=None, run_max_ref=None):
         if prefill_cfg.enabled:
             body = functools.partial(
-                blocked_prefill_step, q_hm_ref=q_hm_ref, wb_ref=wb_ref
+                blocked_prefill_step,
+                q_hm_ref=q_hm_ref,
+                wb_ref=wb_ref,
+                run_max_ref=run_max_ref,
             )
         else:
             body = functools.partial(step_body, q_hm_ref=q_hm_ref)
 
-        @pl.with_scoped(final_allocs=(q_alloc, weights_alloc, kv_alloc, o_alloc))
+        @pl.with_scoped(
+            final_allocs=(q_alloc, weights_alloc, kv_alloc, o_alloc, *m_allocs)
+        )
         def _run_pipeline(final_allocs):
-            q_buf, weights_buf, kv_buf, o_buf = final_allocs
+            q_buf, weights_buf, kv_buf, o_buf, *m_bufs = final_allocs
             pipeline_fn = pltpu.emit_pipeline(
                 body,
                 grid=(metadata_ref.num_steps[chunk_idx],),
                 in_specs=(q_buf.spec, weights_buf.spec, kv_buf.spec),
-                out_specs=o_buf.spec,
+                out_specs=(
+                    (o_buf.spec, *(m.spec for m in m_bufs)) if m_bufs else o_buf.spec
+                ),
             )
             window_refs = (cu_q_lens_ref, metadata_ref, start_end_seq_idx_ref)
             pipeline_fn(
@@ -683,7 +805,8 @@ def kernel(
                 (indexer_weights_hbm_ref, *window_refs),
                 (cache_kv_hbm_ref, page_table_ref, metadata_ref, page_rows_ref),
                 (scores_hbm_ref, *window_refs),
-                allocations=(q_buf, weights_buf, kv_buf, o_buf),
+                *((maxima_hbm_ref, *window_refs) for _ in m_bufs),
+                allocations=(q_buf, weights_buf, kv_buf, o_buf, *m_bufs),
             )
 
         _run_pipeline()
@@ -700,6 +823,17 @@ def kernel(
                     128,
                 ),
                 prefill_cfg.wb_dtype,
+            ),
+            # Running maxima rows of the KV block, one per token block.
+            *(
+                (
+                    pltpu.VMEM(
+                        (prefill_cfg.num_tok_blks, prefill_cfg.tok_blk, 128),
+                        jnp.float32,
+                    ),
+                )
+                if block_maxima
+                else ()
             ),
         )
     elif seq_batch_size == 1 and bq_sz > 1:
@@ -901,6 +1035,11 @@ def page_group_starts(page_table: jax.Array, *, num_pages: int) -> jax.Array:
         "segments",
         "row_count",
         "page_table_in_hbm",
+        "flat_scores",
+        "long_rows_chunk_tokens",
+        "mxu_key_scales",
+        "tc_block_maxima",
+        "tail_work",
     ),
 )
 def streamindex_topk(
@@ -934,8 +1073,43 @@ def streamindex_topk(
     row_start: jax.Array | None = None,
     row_count: int | None = None,
     page_table_in_hbm: bool = False,
+    row_lengths: jax.Array | None = None,
+    flat_scores: bool = False,
+    long_rows_chunk_tokens: int | None = None,
+    mxu_key_scales: bool = False,
+    tc_block_maxima: bool = False,
+    tail_work: Callable | None = None,
+    tail_args: tuple = (),
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """StreamIndex Top-K retrieval.
+
+    ``flat_scores`` hands each score table to the SparseCore top-k as the
+    kernel wrote it (SGLANG_TPU_SCTOPK_FLAT_SCORES); same rows, same order.
+
+    ``long_rows_chunk_tokens`` (with ``flat_scores``): when the longest row
+    takes the partitioned top-k, score the rows in chunks of this many and run
+    each chunk's top-k while the next chunk is scored; same rows, same order.
+    The SparseCore call is outside the width switch there, which otherwise
+    holds the TensorCore until the top-k ends.
+
+    ``mxu_key_scales``: the blocked multi-token pass reads the keys' scale
+    bytes into lanes with a one-row matmul instead of a transpose
+    (SGLANG_TPU_DSA_INDEX_MXU_KEY_SCALES); same scores.
+
+    ``tc_block_maxima`` (with ``long_rows_chunk_tokens`` chunks on the compact
+    SparseCore top-k): the scoring kernel also leaves lane-wise maxima of every
+    16 score rows, and the top-k takes its candidate bound from them instead of
+    a pass over the scores (SGLANG_TPU_DSA_INDEX_TC_BLOCK_MAXIMA); same rows.
+
+    ``tail_work`` (static) runs ``tail_work(*tail_args)`` inside the long-row
+    branch after the last chunk's scores, so it can run under the last SparseCore
+    top-k (a branch holds the TensorCore until its top-k ends); returns
+    ``(rows, tail output)``. Outside that branch it runs after the selection.
+
+    ``row_lengths`` (i32[max_num_tokens]) replaces the visible key count of each
+    row that the causal rule derives from ``seq_lens``: a caller whose page table
+    lists a subset of each sequence's pages (a page-sharded cache) states the
+    rows' limits in that subset's positions.
 
     ``page_table_in_hbm`` keeps the page table in HBM and copies one sequence's
     row into SMEM at its first KV block. Off, the table is a scalar-prefetch
@@ -977,6 +1151,7 @@ def streamindex_topk(
     ``chunk_tokens``, ``cp_size > 1``, ``return_scores`` and early exit.
     """
     kv_layout = KVLayout.parse(kv_layout)
+    row_lengths_override = row_lengths
     if row_count is not None:
         if row_start is None:
             raise ValueError("row_count needs row_start.")
@@ -1156,6 +1331,8 @@ def streamindex_topk(
         chunk_tokens=None,
         scheduling_group_id=None,
         chunk_idx=0,
+        maxima_init=None,
+        with_maxima=False,
     ):
         max_num_tokens, num_q_heads, head_dim = q.shape
         if seq_batch_size > 1:
@@ -1174,7 +1351,9 @@ def streamindex_topk(
         in_specs = [hbm_spec] * (4 if page_table_in_hbm else 3)
         if aliased:
             in_specs.append(hbm_spec)  # scores_init, aliased to out
-        out_specs = hbm_spec
+        if aliased and with_maxima:
+            in_specs.append(hbm_spec)  # maxima_init, aliased to out 1
+        out_specs = (hbm_spec, hbm_spec) if with_maxima else hbm_spec
 
         chunk_start = 0 if chunk_token_start is None else chunk_token_start
         scalar_prefetches = (
@@ -1200,6 +1379,19 @@ def streamindex_topk(
         input_output_aliases = (
             {num_flat_prefetches + len(in_specs) - 1: 0} if aliased else {}
         )
+        if aliased and with_maxima:
+            input_output_aliases = {
+                num_flat_prefetches + len(in_specs) - 2: 0,
+                num_flat_prefetches + len(in_specs) - 1: 1,
+            }
+        scores_type = jax.ShapeDtypeStruct(
+            shape=(chunk_tokens, num_sublanes_total, 128), dtype=out_dtype
+        )
+        # Whole (8, 128) tiles per row, so the top-k reads it flat with no copy.
+        maxima_type = jax.ShapeDtypeStruct(
+            shape=(chunk_tokens, align_to(num_sublanes_total // 16, 8), 128),
+            dtype=out_dtype,
+        )
 
         layout_tag = "" if kv_layout == KVLayout.HEAD_ALONG_SUBLANE else "-sal"
         scope_name = f"StreamIdxTC-{case.symbol}-bq_{bq_sz}-bkvp_{bkv_p}{layout_tag}"
@@ -1217,6 +1409,8 @@ def streamindex_topk(
                     kv_layout=kv_layout,
                     chunk_idx=chunk_idx,
                     page_group=_PAGE_GROUP if group_starts is not None else 0,
+                    mxu_key_scales=mxu_key_scales,
+                    block_maxima=with_maxima,
                 ),
                 grid_spec=pltpu.PrefetchScalarGridSpec(
                     num_scalar_prefetch=num_scalar_prefetch,
@@ -1230,10 +1424,7 @@ def streamindex_topk(
                     vmem_limit_bytes=vmem_limit_bytes,
                     disable_bounds_checks=True,
                 ),
-                out_shape=jax.ShapeDtypeStruct(
-                    shape=(chunk_tokens, num_sublanes_total, 128),
-                    dtype=out_dtype,
-                ),
+                out_shape=(scores_type, maxima_type) if with_maxima else scores_type,
                 input_output_aliases=input_output_aliases,
                 name=scope_name,
             )
@@ -1245,10 +1436,14 @@ def streamindex_topk(
             cache_kv,
             *hbm_inputs,
             *((scores_init,) if aliased else ()),
+            *((maxima_init,) if aliased and with_maxima else ()),
         )
         if scheduling_group_id is not None:
-            scores = xla_metadata.set_xla_metadata(
-                scores, _scheduling_group_id=scheduling_group_id
+            scores = jax.tree.map(
+                lambda x: xla_metadata.set_xla_metadata(
+                    x, _scheduling_group_id=scheduling_group_id
+                ),
+                scores,
             )
         return scores
 
@@ -1341,11 +1536,14 @@ def streamindex_topk(
         chunk_tokens,
         out_dtype,
         scheduling_group_id,
+        with_maxima=False,
     ):
-        """Scores for one window of the flat token axis, in a private buffer."""
-        scores = None
+        """Scores for one window of the flat token axis, in a private buffer
+        (with ``with_maxima``, (scores, maxima))."""
+        out = None
         for spec, pass_meta in passes:
-            scores = run_scores_kernel(
+            scores, maxima = out if with_maxima and out is not None else (out, None)
+            out = run_scores_kernel(
                 q,
                 prepared_indexer_weights,
                 cache_kv,
@@ -1359,9 +1557,87 @@ def streamindex_topk(
                 chunk_tokens=chunk_tokens,
                 out_dtype=out_dtype,
                 scheduling_group_id=scheduling_group_id,
+                maxima_init=maxima,
+                with_maxima=with_maxima,
                 **spec,
             )
-        return scores
+        return out
+
+    tail_out = []
+
+    def _tail(scores):
+        # tail_work after the last scores: under the last top-k, inside the branch.
+        _, args = lax.optimization_barrier((scores, tail_args))
+        return tail_work(*args)
+
+    def _long_rows_pipelined(specs, eff_row_lengths, out_dtype):
+        """One-chunk rows, but long rows go through chunked scoring + top-k."""
+        max_num_tokens = q.shape[0]
+        n = num_sublanes_total * 128
+
+        def one_chunk(_):
+            passes = tuple(
+                (spec, _pass_metadata(spec, (None,), max_num_tokens)) for spec in specs
+            )
+            scores = _scores_for_chunk(passes, 0, None, max_num_tokens, out_dtype, None)
+            out = sparsecore_topk(
+                scores, k, row_lengths=eff_row_lengths, write_empty_rows=True
+            )[:, :k]
+            return (out, _tail(scores)) if tail_work else out
+
+        def pipelined(_):
+            rows_per_chunk = long_rows_chunk_tokens
+            num = max_num_tokens // rows_per_chunk
+            starts = tuple(m * rows_per_chunk for m in range(num))
+            passes = tuple(
+                (spec, _pass_metadata(spec, starts, rows_per_chunk)) for spec in specs
+            )
+            # The unchunked call's partition, so ties break the same way.
+            p = _pick_partition(max_num_tokens, n, k)
+            # Maxima rows need KV blocks of whole 16-row groups on every pass.
+            with_maxima = (
+                tc_block_maxima
+                and _compact_candidates()
+                and num_sublanes_total % 16 == 0
+                and all(
+                    page_size * s["num_kv_pages_per_block"] % 2048 == 0 for s in specs
+                )
+            )
+            outs = []
+            for m in range(num):
+                out = _scores_for_chunk(
+                    passes, m, starts[m], rows_per_chunk, out_dtype, None, with_maxima
+                )
+                scores, maxima = out if with_maxima else (out, None)
+                if tail_work and m == num - 1:
+                    side = _tail(scores)
+                outs.append(
+                    _sc_topk_direct(
+                        scores,
+                        k,
+                        eff_row_lengths[m * rows_per_chunk : (m + 1) * rows_per_chunk],
+                        p=p,
+                        write_empty=True,
+                        return_scores=False,
+                        block_maxima=(
+                            None
+                            if maxima is None
+                            else maxima.reshape(rows_per_chunk, -1)
+                        ),
+                    )
+                )
+            out = jnp.concatenate(outs)[:, :k]
+            return (out, side) if tail_work else out
+
+        # The same test sparsecore_topk's width switch makes for its long branch.
+        out = lax.cond(
+            jnp.max(eff_row_lengths) > MAX_SLICE_WORDS, pipelined, one_chunk, None
+        )
+        if not tail_work:
+            return out
+        out, side = out
+        tail_out.append(side)
+        return out
 
     def _common_path(_):
         out_dtype = jnp.int32
@@ -1407,18 +1683,23 @@ def streamindex_topk(
                 specs = specs[-1:]
 
         num_positions = max(num_sublanes_total * 128, k)
-        eff_row_lengths = _effective_row_lengths(
-            seq_lens=seq_lens,
-            cu_q_lens=cu_q_lens,
-            distribution=distribution,
-            num_tokens=max_num_tokens,
-            num_positions=num_positions,
-            compression_ratio=compression_ratio,
-            cp_rank=cp_rank,
-            cp_size=cp_size,
-            interleave_c=interleave_c,
-            causal_offset=causal_offset,
-        )
+        if row_lengths_override is not None:
+            eff_row_lengths = jnp.minimum(
+                row_lengths_override.astype(jnp.int32), num_positions
+            )
+        else:
+            eff_row_lengths = _effective_row_lengths(
+                seq_lens=seq_lens,
+                cu_q_lens=cu_q_lens,
+                distribution=distribution,
+                num_tokens=max_num_tokens,
+                num_positions=num_positions,
+                compression_ratio=compression_ratio,
+                cp_rank=cp_rank,
+                cp_size=cp_size,
+                interleave_c=interleave_c,
+                causal_offset=causal_offset,
+            )
 
         windowed = row_count is not None
         if windowed:
@@ -1434,6 +1715,7 @@ def streamindex_topk(
         )
 
         need_scores = cp_size > 1 or return_scores
+        flat_scores_on = flat_scores and num_sublanes_total * 128 >= k
 
         if windowed:
             # One chunk at a run-time start: the kernel and its schedule read
@@ -1464,6 +1746,17 @@ def streamindex_topk(
                 else tuple(m * chunk_len for m in range(num_chunks))
             )
             branch_max_len = None
+        if (
+            long_rows_chunk_tokens
+            and flat_scores_on
+            and num_chunks == 1
+            and not windowed
+            and not need_scores
+            and max_num_tokens % long_rows_chunk_tokens == 0
+            and max_num_tokens > long_rows_chunk_tokens
+            and num_sublanes_total * 128 > MAX_SLICE_WORDS
+        ):
+            return _long_rows_pipelined(specs, eff_row_lengths, out_dtype)
         passes = tuple(
             (spec, _pass_metadata(spec, chunk_starts, chunk_len)) for spec in specs
         )
@@ -1485,8 +1778,9 @@ def streamindex_topk(
                 out_dtype,
                 tc_group,
             )
-            scores = scores.reshape(chunk_len, -1)
-            if scores.shape[1] < k:
+            if not flat_scores_on:
+                scores = scores.reshape(chunk_len, -1)
+            if not flat_scores_on and scores.shape[1] < k:
                 scores = jnp.pad(
                     scores,
                     ((0, 0), (0, k - scores.shape[1])),
@@ -1550,6 +1844,11 @@ def streamindex_topk(
         s_idx = jnp.arange(k, dtype=jnp.int32)[None, :]
         return jnp.where(s_idx < row_lengths[:, None], s_idx, -1)
 
+    if tail_work:
+        if enable_early_exit:
+            raise ValueError("tail_work needs enable_early_exit off")
+        out = _common_path(None)
+        return out, (tail_out[0] if tail_out else tail_work(*tail_args))
     if not enable_early_exit:
         return _common_path(None)
     return jax.lax.cond(
