@@ -909,6 +909,40 @@ def tiled_u_stream_halves(c: MKConfig) -> bool:
     )
 
 
+def tiled_y_stripe_rows(c: MKConfig) -> int:
+    """Row stripe height for stripe-pipelined ``y_rs -> combine`` (0 = monolithic).
+
+    Returns a positive divisor of ``rows_per_dev`` in two regimes:
+    - Large buckets (``Rc >= 32``, divisible by 8): 2-row (72 KiB) stripes at
+      ``Rc == 32`` scaling to 4 / 8 rows on larger ``Rc`` so ``y_rs`` overlaps
+      ``combine`` once ICI payload exceeds 1.15 MiB/peer.
+    - Partial ``u_stream_h`` buckets with at least one dead rank (``Rc in (6, 8)``
+      and ``n_req * rows_per_req <= (tp - 1) * Rc``, i.e. ``bs = 9, 10, 13, 14``
+      at ``q = 4``): 2-row (128 KiB) stripes so a dead rank's final remote group
+      (``g_ = 6``, its on-chip D2D partner) delivers stripe 0 in ~0.30 us instead
+      of stalling partner ``combine`` (and all 7 peers in ``u_ag``) behind a
+      monolithic 384-512 KiB D2D transfer.
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    vy = getattr(c, "tiled_vmem_y", 0)
+    Rc = getattr(c, "rows_per_dev", 0)
+    if not (
+        vy >= 2
+        and not getattr(c, "tiled_pair_y", 0)
+        and getattr(c, "combine_loop", False)
+        and getattr(c, "tp", 0) == 8
+    ):
+        return 0
+    if Rc >= 32 and Rc % 8 == 0:
+        return 2 if Rc <= 32 else (4 if Rc <= 64 else 8)
+    max_live = c.n_req * c.rows_per_req
+    if tiled_u_stream_halves(c) and Rc in (6, 8) and max_live <= (c.tp - 1) * Rc:
+        return 2
+    return 0
+
+
 def _fold_u4_to_8x1024(p0, p1):
     """Fold live rows ``0..3`` of ``p0, p1 [8, 1024]`` u32 into dense ``[8, 1024]`` u32.
 
