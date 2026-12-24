@@ -700,6 +700,12 @@ def kv_prologue_step(k: KernelCtx, is_global, l):
 def run_attention_requests(k: KernelCtx, geo, l, n_req_live):
     """Run ``geo``'s per-request attention loop (single-req, quads for ``q=4``, pairs for ``q=8``)."""
     if _use_global_shallow(k, geo):
+        q_tmp = _global_q_tmp_ref(k)
+        if q_tmp is not None:
+
+            @pl.when(n_req_live > 0)
+            def _init_global_q0():
+                q_tmp[:, :] = _build_global_q_bf16(k, jnp.int32(0))
 
         def global_req_loop(j, slot_base):
             return _request_global_shallow_body(k, geo, l, j, n_req_live, slot_base)
@@ -5260,6 +5266,78 @@ def _request_swa_pair_body(
         )
 
 
+def _build_global_q_bf16(k: KernelCtx, j):
+    """Build block-diagonal BF16 query matrix ``[hkv*q*g, 128]`` in ``(h, gi, t)`` order.
+
+    Args:
+        k: Active decode kernel context owning ``S["qn_s"]`` and query geometry.
+        j: Request index in ``[0, n_req_live)``.
+    """
+    q, g, hd, c = k.q, k.g, k.hd, k.c
+    qg = q * g
+    r0 = pl.multiple_of(j * q, q)
+    if q == 8:
+        qrows_raw = k.rows_at(k.S["qn_s"], r0, q)
+    else:
+        start = pl.multiple_of(jnp.bitwise_and(r0, -8), 8)
+        pair = k.S["qn_s"][pl.ds(start, 8), :]
+        qrows_raw = jnp.where((j & 1) != 0, pair[4:], pair[:4])
+    qrows = qrows_raw * jnp.float32(c.attn_scale * LOG2E)
+    q_h0_bf = jnp.concatenate(
+        [qrows[:, gi * hd : (gi + 1) * hd] for gi in range(g)], axis=0
+    ).astype(jnp.bfloat16)
+    q_h1_bf = jnp.concatenate(
+        [qrows[:, (g + gi) * hd : (g + gi + 1) * hd] for gi in range(g)], axis=0
+    ).astype(jnp.bfloat16)
+    z_qg = jnp.zeros((qg, hd), jnp.bfloat16)
+    return jnp.concatenate(
+        [
+            jnp.concatenate([q_h0_bf, z_qg], axis=1),
+            jnp.concatenate([z_qg, q_h1_bf], axis=1),
+        ],
+        axis=0,
+    )
+
+
+def _global_q_tmp_ref(k: KernelCtx):
+    """Return a zero-extra-VMEM BF16 ``(M, LANE)`` staging slice disjoint from ``S["w2"]``.
+
+    Aliases dead ``S["ysend"]`` (when in VMEM: untiled or ``tiled_vmem_y >= 1``) or
+    ``S["o_buf"]`` (when ``tiled_vmem_y == 0``). Both are strictly dead throughout
+    ``attn_core`` (``qkvg_fold`` finishes before ``attn_core``; ``o_mv`` writes
+    ``o_buf`` after ``attn_core``; peer ``pad_pool`` writes happen after ``o_ag``).
+
+    Args:
+        k: Active decode kernel context.
+
+    Returns:
+        A 2D Pallas VMEM ``Ref`` of shape ``(hkv * q * g, LANE)`` and dtype ``bfloat16``,
+        or ``None`` if ``c.n_req <= 1`` or no compatible dead VMEM buffer is available.
+    """
+    S = k.S
+    c = k.c
+    if c.n_req <= 1:
+        return None
+    M = k.hkv * k.q * k.g
+    if "ysend" in S and (c.row_tile == 0 or c.tiled_vmem_y >= 1):
+        ys = S["ysend"]
+        if (
+            len(ys.shape) == 3
+            and 2 * ys.shape[0] * ys.shape[1] >= M
+            and ys.shape[2] >= LANE
+        ):
+            return (
+                ys.bitcast(jnp.bfloat16)
+                .reshape(ys.shape[0] * 2 * ys.shape[1], ys.shape[2])
+                .at[pl.ds(0, M), pl.ds(0, LANE)]
+            )
+    if "o_buf" in S:
+        ob = S["o_buf"]
+        if len(ob.shape) == 3 and 2 * ob.shape[1] >= M and ob.shape[2] >= LANE:
+            return ob.at[0].bitcast(jnp.bfloat16).at[pl.ds(0, M), pl.ds(0, LANE)]
+    return None
+
+
 def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base):
     """Depth-2 single-loop BF16-Q/BF16-P global attention with cross-request KV overlap.
 
@@ -5385,23 +5463,17 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         pair = ref[pl.ds(start, 8), :]
         return jnp.where((j & 1) != 0, pair[4:], pair[:4])
 
-    qrows_raw = query_rows(S["qn_s"])
-    qrows = qrows_raw * jnp.float32(c.attn_scale * LOG2E)
-    # Build block-diagonal BF16 Q in (h, gi, t) order: zero attn_stage scatter later.
-    q_h0_bf = jnp.concatenate(
-        [qrows[:, gi * hd : (gi + 1) * hd] for gi in range(g)], axis=0
-    ).astype(jnp.bfloat16)
-    q_h1_bf = jnp.concatenate(
-        [qrows[:, (g + gi) * hd : (g + gi + 1) * hd] for gi in range(g)], axis=0
-    ).astype(jnp.bfloat16)
-    z_qg = jnp.zeros((qg, hd), jnp.bfloat16)
-    q_bf16 = jnp.concatenate(
-        [
-            jnp.concatenate([q_h0_bf, z_qg], axis=1),
-            jnp.concatenate([z_qg, q_h1_bf], axis=1),
-        ],
-        axis=0,
-    )
+    # S["w2"] scratch layout (all idle during attention, 0 extra VMEM):
+    #   slot 0 (bf16 [128, 4096]): 4 static 1024-token P banks at cols 0, 1024, 2048, 3072
+    #   slot 1 (f32  [64,  4096]): ls0, ls1, neg0, neg1, sc0, sc1 (cols 0..768)
+    #   slot 2 (f32  [64,  4096]): chunk-0 F32 prologue scores (h0 [0:1024], h1 [1024:2048])
+    # Pre-built BF16 Q lives in disjoint dead ysend/o_buf (0 extra VMEM, no w2_ls alias).
+    w2_pb = S["w2"].at[0].bitcast(jnp.bfloat16)
+    w2_ls = S["w2"].at[1].bitcast(jnp.float32)
+    w2_pro = S["w2"].at[2].bitcast(jnp.float32)
+
+    q_tmp = _global_q_tmp_ref(k)
+    q_bf16 = q_tmp[:, :] if q_tmp is not None else _build_global_q_bf16(k, j)
 
     col_qg = jax.lax.broadcasted_iota(jnp.int32, (qg, LANE), 1)
     head0_mask = col_qg < hd
@@ -5409,14 +5481,6 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
 
     def pack_heads(x):
         return jnp.where(head0_mask, x[:qg], x[qg:])
-
-    # S["w2"] scratch layout (all idle during attention, 0 extra VMEM):
-    #   slot 0 (bf16 [128, 4096]): 4 static 1024-token P banks at cols 0, 1024, 2048, 3072
-    #   slot 1 (f32  [64,  4096]): ls0, ls1, neg0, neg1, sc0, sc1 (6 x 128 cols)
-    #   slot 2 (f32  [64,  4096]): chunk-0 F32 prologue scores (h0 [0:1024], h1 [1024:2048])
-    w2_pb = S["w2"].at[0].bitcast(jnp.bfloat16)
-    w2_ls = S["w2"].at[1].bitcast(jnp.float32)
-    w2_pro = S["w2"].at[2].bitcast(jnp.float32)
 
     def sal_k_head(slot, h, l0, nl):
         lt0 = l0 // LANE
@@ -5741,7 +5805,53 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                     lambda: _call_leaf(leaf_partial),
                 )
 
-    def _run_cached_ge3():
+    def _compute_own_rows():
+        with _scope("own_rows"):
+            q8 = -(-q // 8) * 8
+            kn = query_rows(S["kb_s"]).astype(jnp.bfloat16)
+            vn = query_rows(S["vb_s"]).astype(jnp.bfloat16)
+            if q < q8:
+                kn = jnp.pad(kn, ((0, q8 - q), (0, 0)))
+                vn = jnp.pad(vn, ((0, q8 - q), (0, 0)))
+            nt = jax.lax.broadcasted_iota(jnp.int32, (1, q8), 1)
+            newpos = jnp.full((1, q8), 2**30, jnp.int32)
+            for t, pt in enumerate(pos_list):
+                newpos = jnp.where(nt == t, pt, newpos)
+            pos_q = jnp.concatenate(
+                [jnp.broadcast_to(pt, (1, 1)) for pt in pos_list], axis=0
+            )
+            rowpos_h = jnp.concatenate([pos_q] * g, axis=0)
+            live_new_h = newpos <= rowpos_h
+            live_new = jnp.concatenate([live_new_h, live_new_h], axis=0)
+            s_own = jax.lax.dot_general(
+                q_bf16,
+                kn,
+                (((1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            p_own = jnp.exp2(jnp.where(live_new, s_own, NEG))
+            lsum_own = jnp.sum(p_own, axis=1, keepdims=True)
+            dpv_own = jax.lax.dot_general(
+                p_own.astype(jnp.bfloat16),
+                vn,
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            return lsum_own, pack_heads(dpv_own)
+
+    def _finish_cached(acc_pk):
+        sc0_b = w2_ls[pl.ds(0, qg), pl.ds(4 * LANE, LANE)]
+        sc1_b = w2_ls[pl.ds(0, qg), pl.ds(5 * LANE, LANE)]
+        ls0_c = jnp.sum(
+            w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] * sc0_b, axis=1, keepdims=True
+        )
+        ls1_c = jnp.sum(
+            w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] * sc1_b, axis=1, keepdims=True
+        )
+        acc_pk_u = acc_pk * jnp.where(head0_mask, sc0_b, sc1_b)
+        return jnp.concatenate([ls0_c, ls1_c], axis=0), acc_pk_u
+
+    def _run_cached_ge3_full():
         _run_prologue_chunk0(masked_pro=False)
         sl1 = _kv_slot(1)
         wait_chunk(geo, sl1)
@@ -5795,6 +5905,15 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             acc_pk,
         )
         acc_pk = _step_d2_1chunk(n_ch - 3, acc_pk, masked=True)
+        # Overlap own_rows (2 small MXU dots + exp2 + XLU sum) and request j + 1's
+        # BF16 Q construction (XLU/VALU vrot/vpack chain) unconditionally inside the
+        # same straight-line block as the final 2 1024-token PV chunks. Writing into
+        # disjoint dead ysend/o_buf avoids both control-flow pipeline drains and
+        # S["w2"] aliasing against w2_ls (j_nxt is clamped in-bounds for the last req).
+        lsum_own, dpv_own_pk = _compute_own_rows()
+        if q_tmp is not None and multi_req:
+            q_tmp[:, :] = _build_global_q_bf16(k, j_nxt)
+
         for off in (2, 1):
             idx = n_ch - off
             acc_pk = _pv_chunk(
@@ -5810,7 +5929,8 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             def _issue_tail_next_nh():
                 _issue_next_range(c_nxt_lo + D - n_ch, _kv_slot(c_nxt_lo), n_tail_nxt)
 
-        return acc_pk
+        lsum_c, acc_pk_u = _finish_cached(acc_pk)
+        return lsum_c + lsum_own, acc_pk_u + dpv_own_pk
 
     def _run_cached_le2():
         def _one():
@@ -5834,54 +5954,25 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
 
         return out
 
-    def _run_cached():
-        acc_pk = jax.lax.cond(n_ch >= 3, _run_cached_ge3, _run_cached_le2)
-        sc0_b = w2_ls[pl.ds(0, qg), pl.ds(4 * LANE, LANE)]
-        sc1_b = w2_ls[pl.ds(0, qg), pl.ds(5 * LANE, LANE)]
-        ls0_c = jnp.sum(
-            w2_ls[pl.ds(0, qg), pl.ds(0, LANE)] * sc0_b, axis=1, keepdims=True
-        )
-        ls1_c = jnp.sum(
-            w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] * sc1_b, axis=1, keepdims=True
-        )
-        acc_pk_u = acc_pk * jnp.where(head0_mask, sc0_b, sc1_b)
-        return jnp.concatenate([ls0_c, ls1_c], axis=0), acc_pk_u
-
     def _run_empty():
         return jnp.zeros((M, 1), jnp.float32), jnp.zeros((qg, LANE), jnp.float32)
 
+    def _run_short_or_empty():
+        lsum_c, acc_pk_u = jax.lax.cond(
+            n_ch > 0, lambda: _finish_cached(_run_cached_le2()), _run_empty
+        )
+        lsum_own, dpv_own_pk = _compute_own_rows()
+        if q_tmp is not None and multi_req:
+            q_tmp[:, :] = _build_global_q_bf16(k, j_nxt)
+
+        return lsum_c + lsum_own, acc_pk_u + dpv_own_pk
+
     with _scope("chunk_loop"):
-        lsum_c, acc_pk = jax.lax.cond(n_ch > 0, _run_cached, _run_empty)
+        lsum_tot, acc_pk = jax.lax.cond(
+            n_ch >= 3, _run_cached_ge3_full, _run_short_or_empty
+        )
 
     with _scope("own_rows"):
-        q8 = -(-q // 8) * 8
-        kn = query_rows(S["kb_s"]).astype(jnp.bfloat16)
-        vn = query_rows(S["vb_s"]).astype(jnp.bfloat16)
-        if q < q8:
-            kn = jnp.pad(kn, ((0, q8 - q), (0, 0)))
-            vn = jnp.pad(vn, ((0, q8 - q), (0, 0)))
-        nt = jax.lax.broadcasted_iota(jnp.int32, (1, q8), 1)
-        newpos = jnp.full((1, q8), 2**30, jnp.int32)
-        for t, pt in enumerate(pos_list):
-            newpos = jnp.where(nt == t, pt, newpos)
-        pos_q = jnp.concatenate(
-            [jnp.broadcast_to(pt, (1, 1)) for pt in pos_list], axis=0
-        )
-        rowpos_h = jnp.concatenate([pos_q] * g, axis=0)
-        live_new_h = newpos <= rowpos_h
-        live_new = jnp.concatenate([live_new_h, live_new_h], axis=0)
-        s_own = jax.lax.dot_general(
-            q_bf16, kn, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
-        )
-        p_own = jnp.exp2(jnp.where(live_new, s_own, NEG))
-        lsum_tot = lsum_c + jnp.sum(p_own, axis=1, keepdims=True)
-        dpv_own = jax.lax.dot_general(
-            p_own.astype(jnp.bfloat16),
-            vn,
-            (((1,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
-        acc_pk = acc_pk + pack_heads(dpv_own)
         res_pk = acc_pk / jnp.maximum(pack_heads(lsum_tot), jnp.float32(1e-30))
         out_all = jnp.concatenate(
             [res_pk[gi * q : (gi + 1) * q, :hd] for gi in range(g)]
@@ -5890,6 +5981,21 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         )
         if q == 8:
             S["attn_buf"][pl.ds(pl.multiple_of(r0, 8), q), :] = out_all
+        elif q == 4 and k.R % 8 == 0:
+            r8 = pl.multiple_of(jnp.bitwise_and(r0, -8), 8)
+
+            def _store_even():
+                S["attn_buf"][pl.ds(r8, 8), :] = jnp.concatenate(
+                    [out_all, jnp.zeros_like(out_all)], axis=0
+                )
+
+            def _store_odd():
+                prev8 = S["attn_buf"][pl.ds(r8, 8), :]
+                S["attn_buf"][pl.ds(r8, 8), :] = jnp.concatenate(
+                    [prev8[:4, :], out_all], axis=0
+                )
+
+            jax.lax.cond((j & 1) == 0, _store_even, _store_odd)
         else:
             for t in range(q):
                 S["attn_buf"][pl.ds(r0 + t, 1), :] = out_all[t : t + 1, :]
