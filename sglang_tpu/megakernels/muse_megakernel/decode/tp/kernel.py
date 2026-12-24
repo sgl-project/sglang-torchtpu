@@ -143,6 +143,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     scratch_plan,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.stream import (
+    _dot_tile,
     _fold_square_sum,
     _stream_fold_square_step,
     _WeightStream,
@@ -2076,6 +2077,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         k.active_ycu = active_ycu
         if c.row_tile and "wunpool" in ws.ranges:
             t0_u_, t1_u_end_, tk_u_, tn_u_, nn_u_, dt_u_ = ws.ranges["wunpool"]
+            nk_u_ = t1_u_end_ - t0_u_
             can_fuse_u_unpool = bool(
                 active_ycu
                 and c.tiled_vmem_pads
@@ -2084,8 +2086,8 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 and not c.pipe_ag
                 and not pipe_u
                 and (Rc in (4, 6) or (Rc >= 8 and Rc % 8 == 0))
-                and (t1_u_end_ - t0_u_) == 2
-                and tk_u_ == He // 2
+                and nk_u_ in (2, 4)
+                and tk_u_ == He // nk_u_
                 and nn_u_ == 1
                 and tn_u_ == Hl
                 and jnp.dtype(dt_u_) == jnp.dtype(jnp.float8_e4m3fn)
@@ -2298,18 +2300,22 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 _, ki, ni, _, _, _ = ws.tiles[t]
                 col = ws.phys_col(name, ni)
                 c0 = ni * tn if col_off is None else col_off(ni)
-                w_ref = ws.buf.at[ws._slot(l, t)].bitcast(dt)
                 part_val = None
                 if lhs_3d:
                     assert tk % Hl == 0
                     b0 = (ki * tk) // Hl
                     nb = tk // Hl
+                    w_split = ws.tile_val(l, t) if nb == 1 else None
+                    w_ref = None if w_split is not None else ws.tile_ref(l, t)
                     for m0 in range(0, R, MR):
                         part = None
                         for bi in range(nb):
                             lhs_b = S["lhs"][b0 + bi, pl.ds(m0, MR)]
-                            w_b = w_ref[pl.ds(bi * Hl, Hl), pl.ds(0, tn)]
-                            p_b = jnp.dot(lhs_b, w_b, preferred_element_type=f32)
+                            if w_split is not None:
+                                p_b = _dot_tile(lhs_b, w_split)
+                            else:
+                                w_b = w_ref[pl.ds(bi * Hl, Hl), pl.ds(0, tn)]
+                                p_b = jnp.dot(lhs_b, w_b, preferred_element_type=f32)
                             part = p_b if part is None else part + p_b
                         if ki > 0:
                             part = S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] + part
@@ -2329,14 +2335,10 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                         else:
                             S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] = part
                 else:
-                    w = w_ref[pl.ds(0, tk), pl.ds(0, tn)]
+                    w = ws.tile_val(l, t)
                     for m0 in range(0, R, MR):
                         lhs_sub = S["lhs"][pl.ds(m0, MR), pl.ds(ki * tk, tk)]
-                        part = jnp.dot(
-                            lhs_sub,
-                            w,
-                            preferred_element_type=f32,
-                        )
+                        part = _dot_tile(lhs_sub, w)
                         if ki > 0:
                             part = S["acc"][pl.ds(m0, MR), pl.ds(c0, tn)] + part
                         if ki == nk - 1 and is_fp8:

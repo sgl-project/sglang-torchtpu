@@ -2700,7 +2700,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         ws.flush_prefix(c.early_qkvg_flush)
     my_live = my_row0 < n_live
     active_ycu = k.active_ycu
-    t0_u, _, _, _, _, dt_u = ws.ranges["wunpool"]
+    t0_u, t1_u_end, _, _, _, dt_u = ws.ranges["wunpool"]
+    nk_u = t1_u_end - t0_u
     t1_u = t0_u + 1
     defer_u_send = k.defer_u_send
     u_drain_sends = k.u_drain_sends
@@ -3497,7 +3498,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             and Rc % 8 == 0
             and R >= 256
             and Rc % RT == 0
-            and ws.depth >= 2
+            and ws.depth >= nk_u
         )
 
         def _u_recv_relay(rk):
@@ -3594,7 +3595,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         )
         with _scope("unpool_mv"):
             if u_half_pipe:
-                # Both w0 (t0_u) and w1 (t1_u) are already prefetched in ws.buf (depth >= 2).
+                # All wunpool tiles (2 x 2048 or 4 x 1024) are already prefetched in ws.buf.
                 # Running all 4 K-chunks + pack_f on our 4 already-ready same-core slots
                 # overlaps the entire first half of unpool_mv with the 3 D2D relays and
                 # partner skew, while accumulating contiguously into S["acc"][:R//2].
@@ -3603,24 +3604,33 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 half_r = R // 2
                 other_u = 1 - core_u
                 with _scope("ring_wait"):
-                    ws._copy(l, t0_u).wait()
-                    ws._copy(l, t1_u).wait()
-                w0_ref = ws.buf.at[ws._slot(l, t0_u)].bitcast(dt_u)
-                w1_ref = ws.buf.at[ws._slot(l, t1_u)].bitcast(dt_u)
+                    for t_u in range(t0_u, t1_u_end):
+                        ws._copy(l, t_u).wait()
+                w_refs_u = [
+                    ws.buf.at[ws._slot(l, t_u)].bitcast(dt_u)
+                    for t_u in range(t0_u, t1_u_end)
+                ]
+                if nk_u == 4:
+                    hp_steps = (
+                        (w_refs_u[0], 0, 24),
+                        (w_refs_u[1], 0, 16),
+                        (w_refs_u[2], 0, 8),
+                        (w_refs_u[3], 0, 0),
+                    )
+                else:
+                    hp_steps = (
+                        (w_refs_u[0], 0, 24),
+                        (w_refs_u[0], 1024, 16),
+                        (w_refs_u[1], 0, 8),
+                        (w_refs_u[1], 1024, 0),
+                    )
 
                 def _unpool_half(c_parity):
                     # Chunk by 2 chips (64 rows at R=256) so unpacked [64, 1024] bf16
                     # and [64, 1024] f32 dot temporaries fit inside the ~2.7 MiB VMEM
                     # headroom left by ring=4 + depth-5 at 63 MiB.
                     ch_step = 2 if half_r > 64 else 4
-                    for step_idx, (w_ref_u, k0, lsh) in enumerate(
-                        (
-                            (w0_ref, 0, 24),
-                            (w0_ref, 1024, 16),
-                            (w1_ref, 0, 8),
-                            (w1_ref, 1024, 0),
-                        )
-                    ):
+                    for step_idx, (w_ref_u, k0, lsh) in enumerate(hp_steps):
                         for ch0 in range(0, 4, ch_step):
                             ms = pl.ds(ch0 * Rc, ch_step * Rc)
                             sc_h = jax.lax.bitcast_convert_type(
@@ -3686,12 +3696,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     else:
                         u_wait_recv(rk_p)
                 _unpool_half(other_u)
-                ws.refill(l, t0_u, nxt)
-                ws.refill(l, t1_u, nxt)
+                for t_u in range(t0_u, t1_u_end):
+                    ws.refill(l, t_u, nxt)
             else:
-                with _scope("ring_wait"):
-                    ws._copy(l, t0_u).wait()
-                w0_ref = ws.buf.at[ws._slot(l, t0_u)].bitcast(dt_u)
                 # Chunk rows at R >= 256 so [MR_u, 1024] unpacked bf16 / f32 dots stay
                 # within the ~2.7 MiB VMEM headroom left by ring=4 + depth-5 at 63 MiB.
                 MR_u = 64 if R >= 256 else R
@@ -3763,6 +3770,21 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         axis=0,
                     )
 
+                if nk_u == 4:
+                    u_steps = (
+                        (t0_u, 0, True, True),
+                        (t0_u + 1, 0, True, True),
+                        (t0_u + 2, 0, True, True),
+                        (t0_u + 3, 0, True, True),
+                    )
+                else:
+                    u_steps = (
+                        (t0_u, 0, True, False),
+                        (t0_u, 1024, False, True),
+                        (t1_u, 0, True, False),
+                        (t1_u, 1024, False, True),
+                    )
+
                 if int8_u:
                     # INT8 scaled pad_u layout: [R, He//4] packed 4x i8 bytes + [R, LANE] per-lane f32 scale.
                     n_q = He // 4
@@ -3772,59 +3794,13 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         if MR_u == R
                         else None
                     )
-                    for k0, lsh in ((0, 24), (1024, 16)):
-                        for m0 in range(0, R, MR_u):
-                            ms = pl.ds(m0, MR_u)
-                            sc_u = (
-                                sc_u_all
-                                if sc_u_all is not None
-                                else jax.lax.bitcast_convert_type(
-                                    _padu_col(m0, n_q, LANE), f32
-                                )
-                            )
-                            qb = jnp.concatenate(
-                                [
-                                    (
-                                        (
-                                            (
-                                                jax.lax.bitcast_convert_type(
-                                                    _padu_col(m0, t * LANE, LANE),
-                                                    jnp.int32,
-                                                )
-                                                << lsh
-                                            )
-                                            >> 24
-                                        ).astype(f32)
-                                        * sc_u
-                                    ).astype(bf16)
-                                    for t in range(q_tiles)
-                                ],
-                                axis=1,
-                            )
-                            w0_k = w0_ref[pl.ds(k0, 1024), pl.ds(0, Hl)]
-                            part = jnp.dot(qb, w0_k, preferred_element_type=f32)
-                            if k0 > 0:
-                                part = S["acc"][ms, pl.ds(0, Hl)] + part
-                            S["acc"][ms, pl.ds(0, Hl)] = part
-                else:
-                    for k0 in (0, 1024):
-                        for m0 in range(0, R, MR_u):
-                            ms = pl.ds(m0, MR_u)
-                            w0_k = w0_ref[pl.ds(k0, 1024), pl.ds(0, Hl)]
-                            wu = _padu_col(m0, k0, 1024)
-                            lo = jax.lax.bitcast_convert_type(wu << 16, f32).astype(
-                                bf16
-                            )
-                            part = jnp.dot(lo, w0_k, preferred_element_type=f32)
-                            if k0 > 0:
-                                part = S["acc"][ms, pl.ds(0, Hl)] + part
-                            S["acc"][ms, pl.ds(0, Hl)] = part
-                ws.refill(l, t0_u, nxt)
-                with _scope("ring_wait"):
-                    ws._copy(l, t1_u).wait()
-                w1_ref = ws.buf.at[ws._slot(l, t1_u)].bitcast(dt_u)
-                if int8_u:
-                    for k0, lsh in ((0, 8), (1024, 0)):
+                    w_ref_cur = None
+                    for step_idx, (t_u, w_k0, do_wait, do_refill) in enumerate(u_steps):
+                        lsh = (24, 16, 8, 0)[step_idx]
+                        if do_wait:
+                            with _scope("ring_wait"):
+                                ws._copy(l, t_u).wait()
+                            w_ref_cur = ws.buf.at[ws._slot(l, t_u)].bitcast(dt_u)
                         for m0 in range(0, R, MR_u):
                             ms = pl.ds(m0, MR_u)
                             sc_u = (
@@ -3861,12 +3837,13 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 ],
                                 axis=1,
                             )
-                            w1_k = w1_ref[pl.ds(k0, 1024), pl.ds(0, Hl)]
-                            part = S["acc"][ms, pl.ds(0, Hl)] + jnp.dot(
-                                qb, w1_k, preferred_element_type=f32
-                            )
+                            w_k = w_ref_cur[pl.ds(w_k0, 1024), pl.ds(0, Hl)]
+                            part = jnp.dot(qb, w_k, preferred_element_type=f32)
+                            if step_idx > 0:
+                                part = S["acc"][ms, pl.ds(0, Hl)] + part
                             S["acc"][ms, pl.ds(0, Hl)] = part
-                    ws.refill(l, t1_u, nxt)
+                        if do_refill:
+                            ws.refill(l, t_u, nxt)
 
                     if hl_compact_e8m0(c, for_rs=False):
                         _for_hl_write_blocks(
@@ -3921,18 +3898,30 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         vpads_tiles(_pack_f_int8)
                 else:
                     f_compact = hl_compact_e8m0(c, for_rs=False)
-                    for k0 in (0, 1024):
+                    w_ref_cur = None
+                    for step_idx, (t_u, w_k0, do_wait, do_refill) in enumerate(u_steps):
+                        if do_wait:
+                            with _scope("ring_wait"):
+                                ws._copy(l, t_u).wait()
+                            w_ref_cur = ws.buf.at[ws._slot(l, t_u)].bitcast(dt_u)
+                        col_k0 = (step_idx % 2) * 1024
+                        is_hi = step_idx >= 2
                         for m0 in range(0, R, MR_u):
                             ms = pl.ds(m0, MR_u)
-                            w1_k = w1_ref[pl.ds(k0, 1024), pl.ds(0, Hl)]
-                            wu = _padu_col(m0, k0, 1024)
-                            hi = jax.lax.bitcast_convert_type(
-                                wu & jnp.uint32(0xFFFF0000), f32
-                            ).astype(bf16)
-                            part = S["acc"][ms, pl.ds(0, Hl)] + jnp.dot(
-                                hi, w1_k, preferred_element_type=f32
-                            )
-                            if k0 == 0 or f_compact:
+                            w_k = w_ref_cur[pl.ds(w_k0, 1024), pl.ds(0, Hl)]
+                            wu = _padu_col(m0, col_k0, 1024)
+                            if is_hi:
+                                xb = jax.lax.bitcast_convert_type(
+                                    wu & jnp.uint32(0xFFFF0000), f32
+                                ).astype(bf16)
+                            else:
+                                xb = jax.lax.bitcast_convert_type(wu << 16, f32).astype(
+                                    bf16
+                                )
+                            part = jnp.dot(xb, w_k, preferred_element_type=f32)
+                            if step_idx > 0:
+                                part = S["acc"][ms, pl.ds(0, Hl)] + part
+                            if step_idx < 3 or f_compact:
                                 S["acc"][ms, pl.ds(0, Hl)] = part
                             else:
                                 pack_r = min(MR_u, 64)
@@ -3946,7 +3935,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                             for_rs=False,
                                         )
                                     )
-                    ws.refill(l, t1_u, nxt)
+                        if do_refill:
+                            ws.refill(l, t_u, nxt)
                     if f_compact:
                         _for_hl_write_blocks(
                             hl_compact_tail_row(c),

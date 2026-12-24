@@ -11,6 +11,38 @@ from sglang_tpu.megakernels.muse_megakernel.common.plan import _PACK
 from sglang_tpu.megakernels.muse_megakernel.common.trace import _scope
 
 
+class _CopyPair:
+    """Two half-height async DMAs sharing one ring-slot semaphore.
+
+    TPU DMA semaphores accumulate byte counts, so launching both 256 KiB halves
+    on ``self.sems.at[s_]`` and awaiting both handles ensures all 512 KiB have
+    landed before consumers read the slot.
+    """
+
+    def __init__(self, cp0, cp1):
+        self.cp0 = cp0
+        self.cp1 = cp1
+
+    def start(self):
+        self.cp0.start()
+        self.cp1.start()
+
+    def wait(self):
+        self.cp0.wait()
+        self.cp1.wait()
+
+
+def _dot_tile(lhs_x, w_tile):
+    """BF16/FP8 dot supporting a side-by-side split K-tile ``(w_lo, w_hi)``."""
+    if isinstance(w_tile, tuple):
+        w_lo, w_hi = w_tile
+        hk = w_lo.shape[0]
+        return jnp.dot(
+            lhs_x[:, :hk], w_lo, preferred_element_type=jnp.float32
+        ) + jnp.dot(lhs_x[:, hk:], w_hi, preferred_element_type=jnp.float32)
+    return jnp.dot(lhs_x, w_tile, preferred_element_type=jnp.float32)
+
+
 def _pair_fold_block(own, j: int):
     """Arrival-ordered K-block for pair-AG fold (G=1, tp=8).
 
@@ -166,26 +198,59 @@ class _WeightStream:
             return jnp.bitwise_and(l * t_mod + t, self.slots - 1)
         return (l * t_mod + t) % self.slots
 
+    def tile_ref(self, l, t):
+        """Return the bitcast VMEM slice ref for a standard-height tile ``t``."""
+        _, _, _, tk, _, dt = self.tiles[t]
+        pack = _PACK[jnp.dtype(dt)]
+        assert tk // pack <= self.buf.shape[1]
+        return self.buf.at[self._slot(l, t)].bitcast(dt)
+
+    def tile_val(self, l, t):
+        """Read tile ``t`` from VMEM, returning ``(w_lo, w_hi)`` for side-by-side split tiles."""
+        _, _, _, tk, tn, dt = self.tiles[t]
+        pack = _PACK[jnp.dtype(dt)]
+        r_u32 = tk // pack
+        b_ref = self.buf.at[self._slot(l, t)].bitcast(dt)
+        if r_u32 > self.buf.shape[1]:
+            assert r_u32 == 2 * self.buf.shape[1]
+            hk = self.buf.shape[1] * pack
+            return (
+                b_ref[pl.ds(0, hk), pl.ds(0, tn)],
+                b_ref[pl.ds(0, hk), pl.ds(tn, tn)],
+            )
+        return b_ref[pl.ds(0, tk), pl.ds(0, tn)]
+
     def _copy(self, l, t):
         name, ki, ni, tk, tn, dt = self.tiles[t]
         pack = _PACK[jnp.dtype(dt)]
+        r_u32 = tk // pack
         s_ = self._slot(l, t)
         col = self.phys_col(name, ni)
         c0 = ni * tn if isinstance(col, int) else pl.multiple_of(col * tn, LANE)
         pk = self.phys_k(name, ki)
-        r0 = (
-            pk * (tk // pack)
-            if isinstance(pk, int)
-            else pl.multiple_of(pk * (tk // pack), 8)
-        )
-        src = (
-            self.W[name].bitcast(jnp.uint32).at[l, pl.ds(r0, tk // pack), pl.ds(c0, tn)]
-        )
-        return pltpu.make_async_copy(
-            src,
-            self.buf.at[s_, pl.ds(0, tk // pack), pl.ds(0, tn)],
+        r0 = pk * r_u32 if isinstance(pk, int) else pl.multiple_of(pk * r_u32, 8)
+        w_u32 = self.W[name].bitcast(jnp.uint32)
+        h_u32 = self.buf.shape[1]
+        if r_u32 <= h_u32:
+            src = w_u32.at[l, pl.ds(r0, r_u32), pl.ds(c0, tn)]
+            return pltpu.make_async_copy(
+                src,
+                self.buf.at[s_, pl.ds(0, r_u32), pl.ds(0, tn)],
+                self.sems.at[s_],
+            )
+        assert r_u32 == 2 * h_u32 and 2 * tn <= self.buf.shape[2]
+        r1 = r0 + h_u32 if isinstance(pk, int) else pl.multiple_of(r0 + h_u32, 8)
+        cp0 = pltpu.make_async_copy(
+            w_u32.at[l, pl.ds(r0, h_u32), pl.ds(c0, tn)],
+            self.buf.at[s_, pl.ds(0, h_u32), pl.ds(0, tn)],
             self.sems.at[s_],
         )
+        cp1 = pltpu.make_async_copy(
+            w_u32.at[l, pl.ds(r1, h_u32), pl.ds(c0, tn)],
+            self.buf.at[s_, pl.ds(0, h_u32), pl.ds(tn, tn)],
+            self.sems.at[s_],
+        )
+        return _CopyPair(cp0, cp1)
 
     def phys_k(self, name, ki):
         if name not in self.k_rot:
@@ -284,7 +349,7 @@ class _WeightStream:
             row_ranges = [None]
 
         def _dot_f32(x_in, w):
-            return jnp.dot(x_in, w, preferred_element_type=jnp.float32)
+            return _dot_tile(x_in, w)
 
         while t < t_end:
             j, gt = group_of(t), []
@@ -319,8 +384,11 @@ class _WeightStream:
                             continue
                         name, ki, ni, tk, tn, dt = self.tiles[u]
                         bpt = tk // bw
-                        if bpt > 1 and xor_sub:
-                            pack = _PACK[jnp.dtype(dt)]
+                        pack = _PACK[jnp.dtype(dt)]
+                        if tk // pack > self.buf.shape[1]:
+                            assert bpt == 1
+                            w = self.tile_val(l, u)
+                        elif bpt > 1 and xor_sub:
                             r0_u32 = pl.multiple_of((sub % bpt) * (bw // pack), 8)
                             w = pltpu.bitcast(
                                 self.buf[
@@ -436,9 +504,9 @@ class _WeightStream:
             with _scope("ring_wait"):
                 self._copy(l, t).wait()
             _, ki, ni, _, _, _ = self.tiles[t]
-            w = self.buf.at[self._slot(l, t)].bitcast(dt)[pl.ds(0, tk), pl.ds(0, tn)]
+            w = self.tile_val(l, t)
             lhs_s = xb[:, ki * tk : (ki + 1) * tk]
-            part = jnp.dot(lhs_s, w, preferred_element_type=jnp.float32)
+            part = _dot_tile(lhs_s, w)
             cols[ni] = part if cols[ni] is None else cols[ni] + part
             self.refill(l, t, next_l)
             if on_col is not None and ki == nk - 1:
