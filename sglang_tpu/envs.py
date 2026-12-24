@@ -809,7 +809,7 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS = EnvInt(0)
     # Megakernel attention: with SWA chunks set, a full-attention layer's last chunk is
     # masked by key column only (MKConfig.attn_col_mask).
-    SGLANG_TPU_MUSE_MK_ATTN_COL_MASK = EnvBool(False)
+    SGLANG_TPU_MUSE_MK_ATTN_COL_MASK = EnvBool(True)
     # pages_swa windows DMA'd into SMEM instead of the whole table: "auto" (when the two page
     # tables exceed the SMEM budget), "1" or "0" (forced, e.g. to A/B the two paths)
     SGLANG_TPU_MUSE_MK_SWA_WINDOW_TABLE = EnvStr("auto")
@@ -817,7 +817,7 @@ class TpuEnvs:
     # instead of widening each chunk to bf16 on the VPU first. 0 = off, 1 = K only, 2 = K and V
     # (exact). With the 2026-10-27 megakernel, 2 saves 0.09 / 0.20 / 0.40 ms per q = 1 step at
     # 128k / 256k / 512k and nothing at q = 8.
-    SGLANG_TPU_MK_SAL_FP8_DOT = EnvInt(0)
+    SGLANG_TPU_MK_SAL_FP8_DOT = EnvInt(2)
     # Profiling only: name the megakernel's in-kernel regions for xprof (needs libtpu
     # --xla_enable_custom_call_region_trace=true and a device tracer level above 1): 1 per
     # phase; 2 also per chunk / expert, which distorts the timing they show. The H3
@@ -826,7 +826,7 @@ class TpuEnvs:
     SGLANG_TPU_MK_TRACE_REGIONS = EnvInt(0)
     # Megakernel attention: fold a power-of-two attn_scale into the bf16 queries instead of
     # scaling every score (exact).
-    SGLANG_TPU_MK_FOLD_ATTN_SCALE = EnvBool(False)
+    SGLANG_TPU_MK_FOLD_ATTN_SCALE = EnvBool(True)
     # Muse megakernel: fold the f / o all-gathers into the next qkvg and the pool + router
     # matvecs (not bit-exact: the matvec input rounding moves; verify steps only).
     SGLANG_TPU_MUSE_MK_FOLD = EnvBool(True)
@@ -882,8 +882,12 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_DEV_BASE_STEP_MAX_ROWS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_Y_QUANT = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_PAIR_AG = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_PAIR_AG_RELAY = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_ALIAS_U_PADU = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_PAIR_O_RS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_Y_SEND_GROUP_END = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_EX_PAIR16 = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_RING4 = EnvInt(None)
     # Expert loop knobs; unset = ops._q4_tuned (on for q4 decode/tp) else off / the base plan.
     SGLANG_TPU_MUSE_MK_DEV_EX_PAIR = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD = EnvInt(None)
@@ -893,10 +897,15 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_DEV_OPT_VMEM_LIMIT_KIB = EnvInt(None)
     # Profiling only: fp4 expert arms skip their dots (wrong output), HBM-only expert loop.
     SGLANG_TPU_MUSE_MK_DEV_EX_NOCOMP = EnvInt(None)
-    # Global-layer attention of the stack2 loop; unset = on for q4 decode/tp (ops._q4_tuned):
-    # fp8 x fp8 QK with per-row Q scales; the pipelined loop also takes the last chunks, masked.
+    # Global-layer attention of the stack2 loop: fp8 x fp8 QK with per-row Q scales;
+    # unset = 0 (off).
     SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK = EnvInt(None)
+    # Global-layer pipelined attention loop takes the last chunks masked; unset = on for
+    # q4 decode/tp (ops._q4_tuned) and opted FP8 SAL dot >= 2.
     SGLANG_TPU_MUSE_MK_DEV_ATTN_TAIL = EnvInt(None)
+    # Global-layer shallow Depth-2 BF16-Q/BF16-P attention pipeline override:
+    # 0 forces the non-shallow stack2 global loop, unset keeps the heuristic default.
+    SGLANG_TPU_MUSE_MK_DEV_GLOBAL_SHALLOW = EnvInt(None)
     # EP decode paradigm: gather (EP, rows replicated) | a2a (SP + EP, rows sharded) |
     # mixed (gather up to 128 rows, a2a above).
     SGLANG_TPU_MUSE_MK_EP_ARM = EnvStr("gather")
