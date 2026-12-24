@@ -258,6 +258,8 @@ def _materialize_out(out: Any, attn_backend: Any, token_to_kv_pool: Any) -> None
             "next_token_global_top_k_logits",
             "next_token_global_top_k_token_ids",
             "next_draft_tokens",
+            "last_hidden_states",
+            "hidden_states",
         ):
             value = getattr(out, field, None)
             if isinstance(value, torch.Tensor):

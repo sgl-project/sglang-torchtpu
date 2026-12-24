@@ -221,7 +221,10 @@ def build_disagg_block_input(
     # the PD transfer of the draft pool, or comes from the shipped hidden rows.
     if not uses_host_batch(batch):
         return original(batch, last_tokens_tensor, future_map)
-    from sglang_tpu.experimental import pd_decode_draft_prefill
+    from sglang_tpu.experimental import (
+        get_pd_dflash2_mk_seeder,
+        pd_decode_draft_prefill,
+    )
     from sglang_tpu.experimental.speculative.block_info import (
         HostPaddedBlockDraftInput,
     )
@@ -232,10 +235,16 @@ def build_disagg_block_input(
     if pd_decode_draft_prefill():
         # The prefill shipped target hidden rows; project them into the draft KV here.
         get_pd_draft_prefiller()(batch)
+    mk_seeder = get_pd_dflash2_mk_seeder()
+    kv_fence_tail = (
+        mk_seeder(batch, last_tokens_tensor) if mk_seeder is not None else None
+    )
     draft_input = HostPaddedBlockDraftInput(
         bonus_tokens=last_tokens_tensor,
         new_seq_lens=batch.seq_lens.to(torch.int64),
     )
+    if kv_fence_tail is not None:
+        draft_input.kv_fence_tail = kv_fence_tail
     return _relay_disagg_seed(batch, draft_input, future_map)
 
 

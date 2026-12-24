@@ -474,6 +474,24 @@ class TpuEnvs:
     # A DFlash draft whose layers all use a sliding window keeps its KV in a
     # per-request ring instead of one slot per target token.
     SGLANG_TPU_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # DFlash2: fuse target verify lm_head, lossless verification, context KV commit,
+    # 5-layer DFlash2 draft backbone, and CandidateSelector lattice walk into one
+    # Pallas TPU megakernel (megakernels/dflash2_megakernel/). Requires TP=8, PP=1,
+    # non-DP, non-PD, and DFlash2DraftModel.
+    SGLANG_TPU_DFLASH2_MEGAKERNEL = EnvBool(False)
+    # Weight dtype for DFlash2 megakernel draft projections: "fp8" (default, per-col
+    # E4M3FN) or "nvfp4" (E2M1FN, qblock=256).
+    SGLANG_TPU_DFLASH2_MK_WEIGHT_DTYPE = EnvStr("fp8")
+    # Weight dtype for the fused target verify lm_head inside the DFlash2 megakernel:
+    # "fp8" (default, reuses TpuFp8LmHeadMethod buffers when present) or "bf16".
+    SGLANG_TPU_DFLASH2_MK_TARGET_LM_DTYPE = EnvStr("fp8")
+    # Weight dtype for the fused Stage-4 draft lm_head inside the DFlash2 megakernel:
+    # "fp8" (default, reuses Stage-1 lm_fp8) or "nvfp4" (E2M1FN, qblock=256; halves
+    # Stage-4 LM head HBM traffic while keeping Stage-1 target verify strictly lossless).
+    SGLANG_TPU_DFLASH2_MK_DRAFT_LM_DTYPE = EnvStr("fp8")
+    # Profiling only: emit jax.named_scope per-stage spans inside the DFlash2 megakernel
+    # (visible in XProf with LIBTPU_INIT_ARGS=--xla_enable_custom_call_region_trace=true).
+    SGLANG_TPU_DFLASH2_MK_TRACE = EnvBool(False)
     # DFLASH under decode context parallelism (pallas_tpu_mla_sparse, the
     # experimental spec worker): target verify runs on the sparse MLA DCP
     # path, and the draft runs without DCP over an unsharded KV pool. Off

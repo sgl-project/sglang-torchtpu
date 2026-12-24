@@ -10,9 +10,12 @@ from sglang_tpu.envs import envs as tpu_envs
 # (host req_pool_indices [bs], host draft hidden [bs, H],
 #  host DSA top-k seeds [bs, W] or None) -> None.
 PdCarrySeeder = Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], None]
+# (prebuilt ScheduleBatch, bonus_tokens [live_bs]) -> kv_fence_tail or None.
+PdDFlash2MkSeeder = Callable[[object, torch.Tensor], torch.Tensor | None]
 
 _host_batch_padder: Callable[[int], int] | None = None
 _pd_carry_seeder: PdCarrySeeder | None = None
+_pd_dflash2_mk_seeder: PdDFlash2MkSeeder | None = None
 
 
 def register_host_batch_padder(padder: Callable[[int], int]) -> None:
@@ -32,6 +35,17 @@ def get_pd_carry_seeder() -> PdCarrySeeder:
     if _pd_carry_seeder is None:
         raise RuntimeError("No TpuChainSpecWorker registered a PD carry seeder.")
     return _pd_carry_seeder
+
+
+def register_pd_dflash2_mk_seeder(seeder: PdDFlash2MkSeeder | None) -> None:
+    """Set the PD decode callback that ingests transferred draft KV into DFlash2Megakernel."""
+    global _pd_dflash2_mk_seeder
+    _pd_dflash2_mk_seeder = seeder
+
+
+def get_pd_dflash2_mk_seeder() -> PdDFlash2MkSeeder | None:
+    """The PD decode DFlash2Megakernel seeder, or None when inactive."""
+    return _pd_dflash2_mk_seeder
 
 
 def pd_decode_draft_prefill() -> bool:

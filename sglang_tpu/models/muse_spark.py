@@ -39,7 +39,7 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -973,6 +973,19 @@ class MuseSparkForConditionalGeneration(nn.Module):
     def get_attention_sliding_window_size(self) -> Optional[int]:
         return self.text_config.sliding_window - 1
 
+    def skip_target_verify_lm_head(self, forward_batch: ForwardBatch) -> bool:
+        """True when the DFlash2 megakernel computes target verify ``lm_head`` itself.
+
+        Returning post-norm ``last_hidden_states`` + captured ``hidden_states`` lets
+        the target verify forward skip its full-vocab GEMM and all-gather.
+        """
+        return (
+            tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL.get()
+            and self.pp_group.world_size == 1
+            and self.capture_aux_hidden_states
+            and forward_batch.forward_mode.is_target_verify()
+        )
+
     @torch.no_grad()
     def forward(
         self,
@@ -1006,6 +1019,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
                     else ()
                 ),
             )
+            if self.skip_target_verify_lm_head(forward_batch):
+                return LogitsProcessorOutput(
+                    next_token_logits=None,
+                    hidden_states=aux_hidden_states,
+                    last_hidden_states=hidden_states,
+                )
             return self.logits_processor(
                 input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
             )
@@ -1028,6 +1047,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
+        if self.skip_target_verify_lm_head(forward_batch):
+            return LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=aux_hidden_states,
+                last_hidden_states=hidden_states,
+            )
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
         )
