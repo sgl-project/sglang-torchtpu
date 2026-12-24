@@ -15,6 +15,8 @@ from sglang_tpu.megakernels.muse_megakernel.common.consts import (
 )
 from sglang_tpu.megakernels.muse_megakernel.common.hooks import EPHook
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+    hl_compact_e8m0,
+    hl_compact_pad_rows,
     hl_words,
     tiled_u_fold4,
     tiled_u_fold6,
@@ -161,10 +163,25 @@ def _alias_attn_p_ysend(c: MKConfig) -> bool:
     return c.attn_pipe and _attn_p_ysend_streams(c) == c.attn_streams
 
 
+def _alias_pads_into_w13(c: MKConfig) -> bool:
+    """Temporal-alias compact e8m0+INT8 residual pads onto expert w13 slots [4:6].
+
+    When ``hl_compact_e8m0(c)`` is active on ``R <= 64`` with 6 FP4 expert slots
+    (``kv_slots <= 4`` so attention never touches ``w13[4:6]``), ``w13[4:6]``
+    reshaped to ``(tp, 128, 1024)`` u32 holds ``pad_o_rs_d2d`` (slots 0..3, cols
+    0..512), ``pad_o_rs`` (slots 4..6, cols 0..256), ``pad_o_ag`` / ``pad_f``
+    (all 8 slots, cols 512..768), and ``o_send`` / ``f_send`` (slot 0, cols
+    768..1024), all with ``R + 8 <= 72 <= 128`` rows and zero extra VMEM.
+    """
+    return bool(hl_compact_e8m0(c) and not _alias_lhs_w13(c))
+
+
 def _alias_pads_into_y(c: MKConfig) -> bool:
     """Whether pad_o_rs and pad_o_ag can borrow pad_y (pool_ag + f_ag separate lifetimes)."""
     return (
         c.alias_oy
+        and not hl_compact_e8m0(c)
+        and not _alias_pads_into_w13(c)
         and (
             (c.row_tile == 0 and c.ex_opt)
             or (c.row_tile > 0 and c.tiled_vmem_pads and c.tiled_vmem_y >= 2)
@@ -196,6 +213,7 @@ def _alias_oag_into_f(c: MKConfig) -> bool:
         and c.row_tile > 0
         and c.tiled_vmem_pads
         and not _alias_pads_into_y(c)
+        and not _alias_pads_into_w13(c)
     )
 
 
@@ -311,6 +329,8 @@ def _alias_tiled_osend_xfull(c: MKConfig) -> bool:
     """vmem_trim: o_send (and pool_send, f_send) in xfull's first columns."""
     return bool(
         c.vmem_trim
+        and not _alias_pads_into_w13(c)
+        and not hl_compact_e8m0(c)
         and c.row_tile > 0
         and c.tiled_vmem_pads
         and max(hl_words(c, for_rs=False), c.expert_hidden_local // 2)
@@ -400,12 +420,13 @@ def _alias_tiled_route_attn_stage(c: MKConfig) -> bool:
 
 def _alias_tiled_obuf_ysend(c: MKConfig) -> bool:
     ob_n = 4 if (c.tiled_o_rot or c.pair_o_rs) else 2
+    ob_rows = hl_compact_pad_rows(c) if hl_compact_e8m0(c, for_rs=True) else c.rows
     return bool(
         c.row_tile
         and c.alias_tiled_temps
         and c.tiled_vmem_y >= 1
         and (c.rows * c.top_k) % (ob_n * 8) == 0
-        and (c.rows * c.top_k) // ob_n >= c.rows
+        and (c.rows * c.top_k) // ob_n >= ob_rows
         and y_words(c) >= hl_words(c, for_rs=True)
     )
 
@@ -464,6 +485,9 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     vpads = c.tiled_vmem_pads
     vy = c.tiled_vmem_y
     alias_oy = _alias_pads_into_y(c)
+    alias_w13_pads = _alias_pads_into_w13(c)
+    o_rs_rows = hl_compact_pad_rows(c) if hl_compact_e8m0(c, for_rs=True) else R
+    o_ag_rows = hl_compact_pad_rows(c) if hl_compact_e8m0(c, for_rs=False) else R
     pmem = vmem if vpads else hbm
     ob_n = 4 if (c.tiled_o_rot or c.pair_o_rs) else 2
     alias_kv_row = _alias_tiled_kv_row_xfull(c)
@@ -514,11 +538,19 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     u_r_buf = 8 if (u_fold4 or u_fold6) else Rc
     u_w_buf = u_w // 2 if u_fold4 else ((u_w * 3) // 4 if u_fold6 else u_w)
     if not _alias_tiled_obuf_ysend(c):
-        items += [("o_buf", vmem((ob_n, R, o_rs_w), u32))]
+        items += [("o_buf", vmem((ob_n, o_rs_rows, o_rs_w), u32))]
     items += [
-        *([] if _alias_tiled_osend_xfull(c) else [("o_send", vmem((R, o_ag_w), u32))]),
+        *(
+            []
+            if (_alias_tiled_osend_xfull(c) or alias_w13_pads)
+            else [("o_send", vmem((o_ag_rows, o_ag_w), u32))]
+        ),
         # vmem_trim: f_send is o_send (both all-gathers wait for their sends)
-        *([] if c.vmem_trim else [("f_send", vmem((R, o_ag_w), u32))]),
+        *(
+            []
+            if (c.vmem_trim or alias_w13_pads)
+            else [("f_send", vmem((o_ag_rows, o_ag_w), u32))]
+        ),
         *(
             []
             if (_alias_u_xfull(c) or _alias_u_padu(c))
@@ -553,10 +585,10 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     ]
     if not (c.vec_route and c.trim_sems):
         items += [("ids_sem", pltpu.SemaphoreType.DMA((1,)))]
-    if not alias_oy:
-        items += [("pad_o_rs", pmem((tp, R, o_rs_w), u32))]
+    if not (alias_oy or alias_w13_pads):
+        items += [("pad_o_rs", pmem((tp, o_rs_rows, o_rs_w), u32))]
         if not _alias_oag_into_f(c):
-            items += [("pad_o_ag", pmem((tp, R, o_ag_w), u32))]
+            items += [("pad_o_ag", pmem((tp, o_ag_rows, o_ag_w), u32))]
     n_tc_s = len(_TC_VPADS_S) if (vpads and c.trim_sems) else len(_TC)
     n_tc_r = len(_TC_VPADS_R) if (vpads and c.trim_sems) else len(_TC)
     items += [
@@ -569,7 +601,11 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
             "pad_u",
             vmem((tp, u_r_buf, u_w_buf), u32) if vpads else hbm((R, He // 2), u32),
         ),
-        *([] if _alias_f_into_y(c) else [("pad_f", pmem((tp, R, o_ag_w), u32))]),
+        *(
+            []
+            if (_alias_f_into_y(c) or alias_w13_pads)
+            else [("pad_f", pmem((tp, o_ag_rows, o_ag_w), u32))]
+        ),
         ("tc_ssems", pltpu.SemaphoreType.DMA((n_tc_s,))),
         ("tc_rsems", pltpu.SemaphoreType.DMA((n_tc_r,))),
     ]

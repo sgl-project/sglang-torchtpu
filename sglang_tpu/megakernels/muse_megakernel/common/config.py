@@ -244,6 +244,10 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     # flush the first N held next-layer wqkvg refills right after expert_run (during the
     # HBM-idle y_rs + combine window) when fused u_ag + fold_f holds next-layer refills
     early_qkvg_flush: int = 1
+    # compact per-lane e8m0+INT8 residual collectives (o_rs, o_ag, f_ag) aliased in
+    # w13[4:6] on row-tiled R <= 64 TP=8 QBLOCK steps (halves wire bytes vs BF16
+    # at zero extra VMEM while keeping pad_u layouts untouched)
+    compact_hl_e8m0: bool = True
     # combine writes directly into pad_u[me] (drops u_send and the local copy in u_ag)
     alias_u_padu: bool = False
     pair_o_rs: bool = False

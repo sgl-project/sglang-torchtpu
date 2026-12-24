@@ -1554,5 +1554,322 @@ class TestMuseMegakernelWaves2To4Bs8To16:
             assert per_page[-1] == max_pg and len(set(per_page)) < cp
 
 
+@pytest.mark.parametrize("n_req", range(8, 17))
+def test_v12_11_qblock_vmem_and_feature_coexistence(n_req: int):
+    """All bs=8..16 (including odd 9/11/13/15) fit <=60 MiB with CQ7 + BF16 pad_u."""
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        coll_fp8_mode,
+        hl_compact_e8m0,
+        hl_compact_pad_rows,
+        hl_compact_tail_row,
+        tiled_u_fold4,
+        tiled_u_fold6,
+        tiled_u_stream_halves,
+    )
+    from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
+        _alias_pads_into_w13,
+    )
+
+    with (
+        tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+        tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+        tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+    ):
+        cfg = _q4_config(q=4, n_req=n_req)
+    assert scratch_vmem_bytes(cfg) <= 60 * 2**20
+    assert coll_fp8_mode(cfg) == 0
+    assert hl_compact_e8m0(cfg)
+    assert _alias_pads_into_w13(cfg)
+    assert cfg.ring_slots == (6 if cfg.rows == 64 else 7)
+    assert cfg.early_qkvg_flush == 1
+    assert cfg.dead_row_trim == 1
+    assert cfg.u_live_gate is True
+    assert tiled_u_fold4(cfg) == (cfg.rows == 32)
+    assert tiled_u_fold6(cfg) == (cfg.rows == 48)
+    assert tiled_u_stream_halves(cfg) == (cfg.rows in (32, 48, 64))
+    want_tail = min(cfg.rows, -(-(4 * n_req) // 8) * 8)
+    assert hl_compact_tail_row(cfg) == want_tail
+    assert hl_compact_pad_rows(cfg) == max(cfg.rows, want_tail + 8)
+
+
+@pytest.mark.parametrize("paired", (False, True))
+@pytest.mark.parametrize("rows", (32, 48, 64))
+def test_stream_fold_square_step_bit_exact(paired: bool, rows: int):
+    """Streaming square-sum accumulator is bit-identical to _fold_square_sum."""
+    import jax.numpy as jnp
+
+    from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
+    from sglang_tpu.megakernels.muse_megakernel.common.stream import (
+        _stream_fold_square_step,
+    )
+
+    class _ArrayRef:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def __getitem__(self, sl):
+            return self.arr[sl]
+
+        def __setitem__(self, sl, val):
+            self.arr = self.arr.at[sl].set(val)
+
+    rng = np.random.default_rng(100 + rows + int(paired))
+    shards = rng.uniform(0.5, 5.0, size=(8, rows, LANE)).astype(np.float32)
+    # Inject a huge shard so any reduction-order change alters float32 rounding.
+    shards[0, :, :8] = np.float32(2**24)
+    shards[1:, :, :8] = np.float32(1.0)
+    shards[1, :, :8] = np.float32(4.0)
+    parts = [jnp.array(shards[i]) for i in range(8)]
+    ref = _fold_square_sum(parts, paired=paired)
+
+    ss_buf = _ArrayRef(jnp.zeros((rows, LANE), jnp.float32))
+    s_tmp = _ArrayRef(jnp.zeros((rows, LANE), jnp.float32))
+    chunk = 16
+    for r0 in range(0, rows, chunk):
+        sl = slice(r0, r0 + chunk)
+        state = {"i": 0, "saved": []}
+        for i in range(8):
+            _stream_fold_square_step(
+                state, parts[i][sl], ss_buf, s_tmp, sl, paired=paired
+            )
+    np.testing.assert_array_equal(np.asarray(ss_buf.arr), np.asarray(ref))
+
+
+@pytest.mark.parametrize("n_req", range(8, 17))
+def test_compact_e8m0_pack_unpack_and_dead_row_nan_safety(n_req: int):
+    """CQ7 e8m0+INT8 pack/unpack preserves live accuracy and forces dead rows to +0.0."""
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        _fold_h_stream_single_pass,
+        _for_hl_write_blocks,
+        _pack_hl_ref_strips,
+        _unpack_hl_ref,
+        hl_compact_pad_rows,
+        hl_compact_tail_row,
+    )
+
+    class _FakeDS:
+        def __init__(self, start, size):
+            self.start = int(start)
+            self.size = int(size)
+
+        def to_slice(self):
+            return slice(self.start, self.start + self.size)
+
+    class _SliceRef:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def _conv(self, sl):
+            if isinstance(sl, tuple):
+                return tuple(x.to_slice() if isinstance(x, _FakeDS) else x for x in sl)
+            return sl.to_slice() if isinstance(sl, _FakeDS) else sl
+
+        def __getitem__(self, sl):
+            return self.arr[self._conv(sl)]
+
+        def __setitem__(self, sl, val):
+            self.arr = self.arr.at[self._conv(sl)].set(val)
+
+        @property
+        def at(self):
+            parent = self
+
+            class _At:
+                def __getitem__(self, d):
+                    return _SliceRef(parent.arr[d])
+
+            return _At()
+
+    with (
+        tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+        tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+        tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+    ):
+        cfg = _q4_config(q=4, n_req=n_req)
+    R = cfg.rows
+    n_live = 4 * n_req
+    pad_rows = hl_compact_pad_rows(cfg)
+    tail_row = hl_compact_tail_row(cfg)
+    rng = np.random.default_rng(700 + n_req)
+    x_np = rng.standard_normal((R, cfg.hidden_local)).astype(np.float32)
+    if n_live < R:
+        x_np[n_live:] = np.nan
+    x_in = jnp.array(x_np)
+
+    # Pre-fill with 0xFFFFFFFF to simulate stale bits in aliased w13[4:6].
+    dst = _SliceRef(jnp.full((pad_rows, cfg.hidden_local // 4), 0xFFFFFFFF, jnp.uint32))
+    with (
+        patch.object(pl, "ds", _FakeDS),
+        patch.object(pl, "multiple_of", lambda x, m: x),
+    ):
+        # Use explicit loop when tail_row == 64 because _FakeDS requires Python int.
+        if tail_row == 64:
+            for r0 in (0, 32):
+                _pack_hl_ref_strips(
+                    dst,
+                    lambda rs_s: x_in[rs_s.start : rs_s.start + rs_s.size],
+                    r0,
+                    32,
+                    cfg,
+                    n_live=n_live,
+                    hw_pack=False,
+                )
+        else:
+            _for_hl_write_blocks(
+                tail_row,
+                lambda r0, m_b: _pack_hl_ref_strips(
+                    dst,
+                    lambda rs_s: x_in[rs_s.start : rs_s.start + rs_s.size],
+                    r0,
+                    m_b,
+                    cfg,
+                    n_live=n_live,
+                    hw_pack=False,
+                ),
+            )
+        full = np.asarray(_unpack_hl_ref(dst, None, cfg))
+        tiled = np.concatenate(
+            [
+                np.asarray(_unpack_hl_ref(dst, _FakeDS(r0, 16), cfg))
+                for r0 in range(0, R, 16)
+            ],
+            axis=0,
+        )
+        np.testing.assert_array_equal(full, tiled)
+        assert np.all(np.isfinite(full))
+        rel_l2 = np.linalg.norm(full[:n_live] - x_np[:n_live]) / np.linalg.norm(
+            x_np[:n_live]
+        )
+        assert rel_l2 < 2.5e-2
+        if n_live < R:
+            np.testing.assert_array_equal(full[n_live:], np.zeros_like(full[n_live:]))
+
+        # Verify _fold_h_stream_single_pass matches explicit unpack + residual update.
+        pad8 = _SliceRef(jnp.stack([dst.arr] * 8, axis=0))
+        h_init = jnp.array(rng.standard_normal((16, cfg.hidden)).astype(np.float32))
+        smr = jnp.array(rng.standard_normal((4, cfg.hidden)).astype(np.float32))
+        s_scale = jnp.array(rng.uniform(0.1, 2.0, size=(16, 1)).astype(np.float32))
+        h_sp = _SliceRef(h_init)
+        r_sp = _fold_h_stream_single_pass(
+            pad8, h_sp, _FakeDS(0, 16), s_scale, _SliceRef(smr), 0, 1, 2, cfg
+        )
+        h_ref = np.array(h_init)
+        for d in range(8):
+            sl = slice(d * cfg.hidden_local, (d + 1) * cfg.hidden_local)
+            y_d = full[:16] * np.asarray(s_scale) * np.asarray(smr[2:3, sl])
+            y_bf = np.asarray(jnp.array(y_d, jnp.bfloat16).astype(jnp.float32))
+            h_ref[:, sl] = (
+                np.asarray(smr[0:1, sl]) * h_ref[:, sl]
+                + np.asarray(smr[1:2, sl]) * y_bf
+            )
+        np.testing.assert_allclose(np.asarray(h_sp.arr), h_ref, rtol=1e-6, atol=1e-6)
+        assert np.all(np.isfinite(np.asarray(r_sp)))
+
+
+@pytest.mark.parametrize("n_req", (8, 9, 12, 13, 16))
+def test_compact_e8m0_pallas_tpu_lowering(n_req: int):
+    """CQ7 hw_pack=True (pltpu.pack_elementwise) and unpack lower cleanly to TPU7x MLIR."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        _for_hl_write_blocks,
+        _pack_hl_ref_strips,
+        _unpack_hl_ref,
+        hl_compact_pad_rows,
+        hl_compact_tail_row,
+    )
+
+    with (
+        tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+        tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+        tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+    ):
+        cfg = _q4_config(q=4, n_req=n_req)
+    R = cfg.rows
+    pad_rows = hl_compact_pad_rows(cfg)
+    tail_row = hl_compact_tail_row(cfg)
+
+    with _mock_tpu7x():
+
+        def _cq7_kern(x_ref, nlive_ref, pad_ref, out_ref):
+            nl = nlive_ref[0]
+            _for_hl_write_blocks(
+                tail_row,
+                lambda r0, m_b: _pack_hl_ref_strips(
+                    pad_ref,
+                    lambda rs_s: x_ref[rs_s],
+                    r0,
+                    m_b,
+                    cfg,
+                    n_live=nl,
+                    hw_pack=True,
+                ),
+            )
+            out_ref[...] = _unpack_hl_ref(pad_ref, None, cfg)
+
+        f_cq7 = jax.jit(
+            pl.pallas_call(
+                _cq7_kern,
+                out_shape=[
+                    jax.ShapeDtypeStruct((pad_rows, cfg.hidden_local // 4), jnp.uint32),
+                    jax.ShapeDtypeStruct((R, cfg.hidden_local), jnp.float32),
+                ],
+                in_specs=[
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.SMEM),
+                ],
+                out_specs=[
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                ],
+            )
+        )
+        exp = jax.export.export(f_cq7, platforms=("tpu",))(
+            jax.ShapeDtypeStruct((R, cfg.hidden_local), jnp.float32),
+            jax.ShapeDtypeStruct((1,), jnp.int32),
+        )
+        assert "tpu_custom_call" in exp.mlir_module()
+
+
+@pytest.mark.parametrize("n_req", range(8, 17))
+def test_u_live_gate_chip_perm_owner_bijection(n_req: int):
+    """Chip-interleaved Y ownership is a bijection and gives every chip a live even core."""
+    import jax.numpy as jnp
+
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        tiled_y_chip_perm,
+        y_block_of_rank,
+        y_rank_of_block,
+    )
+
+    with (
+        tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+        tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+        tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+    ):
+        cfg = _q4_config(q=4, n_req=n_req)
+    perm = tiled_y_chip_perm(cfg)
+    for r in range(8):
+        b = y_block_of_rank(r, perm)
+        assert y_rank_of_block(b, perm) == r
+        b_j = int(y_block_of_rank(jnp.int32(r), perm))
+        assert b_j == b
+        assert int(y_rank_of_block(jnp.int32(b_j), perm)) == r
+    n_live = 4 * n_req
+    live_ranks = [
+        r for r in range(8) if y_block_of_rank(r, perm) * cfg.rows_per_dev < n_live
+    ]
+    assert len(live_ranks) == -(-n_live // cfg.rows_per_dev)
+    if perm:
+        for ch in range(4):
+            assert (2 * ch) in live_ranks
+
+
 if __name__ == "__main__":
     unittest.main()

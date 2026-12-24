@@ -81,9 +81,14 @@ from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
 )
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
+    _read_e8m0_scale,
     _unpack_bf16x2,
     _unpack_hl,
+    _unpack_hl_ref,
     coll_fp8_mode,
+    hl_compact_e8m0,
+    hl_compact_pad_rows,
+    hl_compact_tail_row,
     hl_words,
     tiled_y_chip_perm,
     u_words,
@@ -119,6 +124,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _alias_f_into_y,
     _alias_lhs_w13,
     _alias_oag_into_f,
+    _alias_pads_into_w13,
     _alias_pads_into_y,
     _alias_pool_ysend,
     _alias_tiled_fold_stage_xfull,
@@ -274,18 +280,29 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         o_ag_w = hl_words(c, for_rs=False)
         u_w = u_words(c)
         o_rs_bf16_w = Hl // 2
+        alias_w13_pads = _alias_pads_into_w13(c)
         pair_o_rs_d2d_bf16 = bool(
             c.row_tile
             and c.pair_o_rs
             and c.tp == 8
             and c.tiled_vmem_pads
             and o_rs_w != o_rs_bf16_w
-            and _alias_pads_into_y(c)
             and _alias_tiled_obuf_ysend(c)
-            and yw >= o_rs_bf16_w + o_ag_w
+            and (
+                alias_w13_pads or (_alias_pads_into_y(c) and yw >= o_rs_bf16_w + o_ag_w)
+            )
         )
         o_rs_pad_stride = o_rs_bf16_w if pair_o_rs_d2d_bf16 else o_rs_w
-        if _alias_pads_into_y(c):
+        if alias_w13_pads:
+            w13_tail = S["w13"].at[pl.ds(4, 2)].reshape(c.tp, 128, Hl)
+            o_rows_c = hl_compact_pad_rows(c)
+            S["pad_o_rs"] = w13_tail.at[:, pl.ds(0, o_rows_c), pl.ds(0, o_rs_w)]
+            if pair_o_rs_d2d_bf16:
+                S["pad_o_rs_d2d"] = w13_tail.at[:, pl.ds(0, R), pl.ds(0, o_rs_bf16_w)]
+            S["pad_o_ag"] = w13_tail.at[:, pl.ds(0, o_rows_c), pl.ds(512, o_ag_w)]
+            S["pad_f"] = S["pad_o_ag"]
+            S["o_send"] = w13_tail.at[0, pl.ds(0, o_rows_c), pl.ds(768, o_ag_w)]
+        elif _alias_pads_into_y(c):
             py3 = S["pad_y"].reshape(c.tp, R, yw)
             S["pad_o_rs"] = py3.at[:, :, pl.ds(0, o_rs_w)]
             if pair_o_rs_d2d_bf16:
@@ -325,7 +342,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             pl_w = c.expert_hidden_local // 2
             S["pool_send"] = (
                 S["xfull"].at[:, pl.ds(0, pl_w)]
-                if _alias_tiled_osend_xfull(c)
+                if (_alias_tiled_osend_xfull(c) or alias_w13_pads)
                 else S["o_send"].at[:, pl.ds(0, pl_w)]
             )
         if _alias_u_xfull(c):
@@ -340,7 +357,8 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         if _alias_tiled_obuf_ysend(c):
             ob_n = 4 if (c.tiled_o_rot or c.pair_o_rs) else 2
             ob_base = S["ysend"].reshape(ob_n, (R * K) // ob_n, yw)
-            S["o_buf"] = ob_base.at[:, pl.ds(0, R), pl.ds(0, o_rs_w)]
+            ob_rows = hl_compact_pad_rows(c) if hl_compact_e8m0(c, for_rs=True) else R
+            S["o_buf"] = ob_base.at[:, pl.ds(0, ob_rows), pl.ds(0, o_rs_w)]
             if pair_o_rs_d2d_bf16:
                 S["o_buf_d2d"] = ob_base.at[:, pl.ds(0, R), pl.ds(0, o_rs_bf16_w)]
         if _alias_pool_ysend(c):
@@ -542,11 +560,24 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         coll_r_zero = min(R, -(-coll_r_trim // 8) * 8)
         k.coll_r_trim = coll_r_trim
         k.coll_r_zero = coll_r_zero
-        coll_row_limits = (
-            {"o_ag": coll_r_trim, "f": coll_r_trim, "pool": coll_r_trim}
-            if coll_r_trim < R
-            else None
-        )
+        if coll_r_trim < R:
+            if hl_compact_e8m0(c):
+                # Compact e8m0 pads place the 8-row scale tail at [tail_row : tail_row+8].
+                # When tail_row + 8 == hl_compact_pad_rows(c) (bs=9,10 -> 48; bs=13,14 -> 64),
+                # the pad shape itself is already trimmed; slice only when strictly smaller.
+                compact_tx = hl_compact_tail_row(c) + 8
+                coll_row_limits = {"pool": coll_r_trim}
+                if compact_tx < hl_compact_pad_rows(c):
+                    coll_row_limits["o_ag"] = compact_tx
+                    coll_row_limits["f"] = compact_tx
+            else:
+                coll_row_limits = {
+                    "o_ag": coll_r_trim,
+                    "f": coll_r_trim,
+                    "pool": coll_r_trim,
+                }
+        else:
+            coll_row_limits = None
         coll = Coll(
             c.tp,
             me,
@@ -2002,13 +2033,25 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             obuf_d2d = S.get("o_buf_d2d", obuf)
             pad_d2d = S.get("pad_o_rs_d2d", S["pad_o_rs"])
             ors_kinds = ("o_rs", "o_rs1", "o_rs2", "o_rs3")
-            r_sl = pl.ds(0, coll_r_trim) if coll_r_trim < R else None
+            if hl_compact_e8m0(c, for_rs=True):
+                tail_r = hl_compact_tail_row(c)
+                r_sl_cross = (
+                    pl.ds(0, tail_r + 8) if tail_r + 8 < obuf.shape[1] else None
+                )
+                r_sl_d2d = (
+                    (pl.ds(0, tail_r) if tail_r < R else None)
+                    if "o_buf_d2d" in S
+                    else r_sl_cross
+                )
+            else:
+                r_sl_cross = pl.ds(0, coll_r_trim) if coll_r_trim < R else None
+                r_sl_d2d = r_sl_cross
             for s in range(3):
-                src_s = obuf.at[s] if r_sl is None else obuf.at[s, r_sl]
+                src_s = obuf.at[s] if r_sl_cross is None else obuf.at[s, r_sl_cross]
                 dst_s = (
                     S["pad_o_rs"].at[4 + s]
-                    if r_sl is None
-                    else S["pad_o_rs"].at[4 + s, r_sl]
+                    if r_sl_cross is None
+                    else S["pad_o_rs"].at[4 + s, r_sl_cross]
                 )
                 rcopy(
                     src_s,
@@ -2017,8 +2060,8 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                     "o_rs",
                     send_kind=ors_kinds[s],
                 ).wait_send()
-            src_d2d = obuf_d2d.at[3] if r_sl is None else obuf_d2d.at[3, r_sl]
-            dst_d2d = pad_d2d.at[3] if r_sl is None else pad_d2d.at[3, r_sl]
+            src_d2d = obuf_d2d.at[3] if r_sl_d2d is None else obuf_d2d.at[3, r_sl_d2d]
+            dst_d2d = pad_d2d.at[3] if r_sl_d2d is None else pad_d2d.at[3, r_sl_d2d]
             pltpu.make_async_remote_copy(
                 src_ref=src_d2d,
                 dst_ref=dst_d2d,
@@ -2329,13 +2372,16 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             from_h_stream=False,
         ):
             partials = {}
-            use_int8 = bool(c.row_tile and c.tiled_vmem_pads and coll_fp8_mode(c) >= 1)
+            use_compact = hl_compact_e8m0(c, for_rs=False)
+            use_int8 = use_compact or bool(
+                c.row_tile and c.tiled_vmem_pads and coll_fp8_mode(c) >= 1
+            )
             fv_packed = S["fold_v"].shape[1] == LANE
             fv_nt = Hl // LANE
 
             def lhs(k, rs=None):
                 cols = pl.ds(pl.multiple_of(k * Hl, LANE), Hl)
-                r_sl = slice(None) if rs is None else rs
+                r_sl = pl.ds(0, R) if rs is None else rs
                 fv0_sl = pl.ds(pl.multiple_of(k * (2 * fv_nt), 8), fv_nt)
                 fv1_sl = pl.ds(pl.multiple_of(k * (2 * fv_nt) + fv_nt, 8), fv_nt)
                 if pad is None:
@@ -2349,9 +2395,12 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                         # is live alongside sc_tile and ss_k (avoids [rc, Hl] f32 spills).
                         n = Hl // 4
                         q_tiles = n // LANE
-                        sc_tile = jax.lax.bitcast_convert_type(
-                            S[pad][k, r_sl, pl.ds(n, LANE)], f32
-                        )
+                        if use_compact:
+                            sc_tile = _read_e8m0_scale(S[pad].at[k], rs, c)
+                        else:
+                            sc_tile = jax.lax.bitcast_convert_type(
+                                S[pad][k, r_sl, pl.ds(n, LANE)], f32
+                            )
                         fv0_8 = S["fold_v"][fv0_sl, :] if fv_packed else None
                         ss_k = None
                         blk_tiles = [None] * (Hl // LANE)
@@ -2384,8 +2433,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                                 blk_tiles[col_idx] = (yv * fv_t).astype(bf16)
                         blk = jnp.concatenate(blk_tiles, axis=1)
                     else:
-                        pblk = S[pad][k] if rs is None else S[pad][k, rs]
-                        raw = _unpack_hl(pblk, c, for_rs=False)
+                        raw = _unpack_hl_ref(S[pad].at[k], rs, c, for_rs=False)
                         yv = (
                             raw * post_w_smr[post_w_row : post_w_row + 1, cols]
                             if post_w_smr is not None
@@ -2430,8 +2478,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                         elif len(chunk_sums) == c.tp:
                             ss_buf[r_sl, :] = _fold_square_sum(chunk_sums, pair_fold_g1)
                 else:
-                    pblk = S[pad][k] if rs is None else S[pad][k, rs]
-                    raw = _unpack_hl(pblk, c, for_rs=False)
+                    raw = _unpack_hl_ref(S[pad].at[k], rs, c, for_rs=False)
                     if fv_packed:
                         fv0_8 = S["fold_v"][fv0_sl, :]
                         fv_row = jnp.concatenate(
