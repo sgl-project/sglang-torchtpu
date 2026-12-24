@@ -21,6 +21,7 @@ from sglang_tpu.hooks.all_gather_via_all_reduce import (
 from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
 from sglang_tpu.hooks.attn_tp import device_supports_input_scattered
 from sglang_tpu.hooks.compile_boundaries import hook_specs as compile_boundary_hooks
+from sglang_tpu.hooks.core_sampler_draws import hook_specs as core_sampler_draws_hooks
 from sglang_tpu.hooks.cpu_pinning import bind_rank_cpu_set, pin_scheduler_main_thread
 from sglang_tpu.hooks.dflash_draft_tokens import hook_specs as dflash_draft_tokens_hooks
 from sglang_tpu.hooks.dflash_mla import (
@@ -589,6 +590,8 @@ HOOKS.extend(swa_miss_metrics_hooks())
 HOOKS.extend(hook_specs())
 
 HOOKS.extend(padded_logits_sampling_hooks())
+
+HOOKS.extend(core_sampler_draws_hooks())
 
 HOOKS.extend(logprob_grid_hooks())
 

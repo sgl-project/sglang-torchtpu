@@ -695,7 +695,8 @@ class TpuEnvs:
     SGLANG_TPU_DISTRIBUTED_TOP_K_MIN_BATCH_SIZE = EnvInt(64)
     # Filter top-k/top-p/min-p with the sort-free binary-search cutoff instead
     # of the full-vocabulary torch sort. Disable to A/B the sampled
-    # distribution against the reference path.
+    # distribution against the reference path; core's Sampler then also keeps
+    # its own draws (hooks/core_sampler_draws.py).
     SGLANG_TPU_ENABLE_BSEARCH_SAMPLING = EnvBool(True)
     # Vision-encoder precompile ladder. Unset uses the computed square-grid
     # ladder (Kimi-K3 with vision splash attention defaults to a ladder up to
