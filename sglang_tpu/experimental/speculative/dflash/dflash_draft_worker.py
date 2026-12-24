@@ -11,6 +11,7 @@ Not supported: LiLiCorr, Domino projector and trained mask embeddings
 
 from __future__ import annotations
 
+import gc
 import os
 from typing import cast
 
@@ -19,17 +20,23 @@ from torch import nn
 
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.models.dflash import DFlash2DraftModel, DFlashDraftModel
+from sglang.srt.models.dflash import (
+    DFlash2DraftModel,
+    DFlashDraftModel,
+    DFlashMLAAttention,
+)
 from sglang.srt.models.dspark import (
     DSparkDraftModel,
     gather_and_crop_vocab,
     project_through_lm_head,
 )
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import (
     DFlashDraftConfig,
     parse_dflash_draft_config,
 )
+from sglang_tpu._logging import get_logger
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.models.dflash2 import (
     build_lattice,
 )
@@ -44,6 +51,170 @@ from sglang_tpu.experimental.speculative.block_draft_worker import (
     TpuBlockDraftWorker,
     target_input_embedding,
 )
+
+logger = get_logger(__name__)
+
+
+def _tensor_nbytes(tensor: torch.Tensor) -> int:
+    return int(tensor.numel()) * int(tensor.element_size())
+
+
+def _module_tensor_storage_ptrs(module: nn.Module | None) -> dict[int, int]:
+    """Return ``{storage_data_ptr: nbytes}`` for all non-meta tensors in ``module``."""
+    if module is None or not isinstance(module, nn.Module):
+        return {}
+    ptrs: dict[int, int] = {}
+    for tensor in (*module.parameters(), *module.buffers()):
+        if not isinstance(tensor, torch.Tensor) or tensor.is_meta:
+            continue
+        nbytes = _tensor_nbytes(tensor)
+        if nbytes == 0:
+            continue
+        ptr = int(tensor.untyped_storage().data_ptr())
+        if ptr != 0:
+            ptrs[ptr] = max(ptrs.get(ptr, 0), nbytes)
+    return ptrs
+
+
+def should_prune_prefill_unused_dflash_weights() -> bool:
+    """Whether this worker may drop DFlash draft submodules unused on PP PD prefill.
+
+    Restricted to restart-only disaggregated prefill on PP>1 last stage
+    (matching ``TpuBlockSpecWorker.init_cuda_graphs``, which skips draft block
+    and sampling warmup only when ``pp_size > 1`` and ``disaggregation_mode !=
+    "decode"``), with role switch, decode-side draft prefill, and FP8 draft
+    linear rewrites all disabled.
+    """
+    if not tpu_envs.SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS.get():
+        return False
+    disagg = get_disagg()
+    if disagg.disaggregation_mode != "prefill":
+        return False
+    if getattr(disagg, "enable_pd_role_switch", False):
+        return False
+    if get_parallel().pp_size <= 1:
+        return False
+    if tpu_envs.SGLANG_TPU_PD_DECODE_DRAFT_PREFILL.get():
+        return False
+    if tpu_envs.SGLANG_TPU_DFLASH_FP8_DRAFT.get():
+        return False
+    return True
+
+
+def prune_prefill_unused_dflash_weights(draft_model: DFlashDraftModel) -> int:
+    """Drop references to DFlash/DFlash2 submodules never touched on PP PD prefill.
+
+    On disaggregated prefill under PP>1 (without PD role switch,
+    ``SGLANG_TPU_PD_DECODE_DRAFT_PREFILL``, or ``SGLANG_TPU_DFLASH_FP8_DRAFT``),
+    the last PP stage never executes ``draft_model.forward()`` or draft
+    block/sampling warmup; it only runs ``dflash_write_draft_kv`` using ``fc``,
+    ``hidden_norm``, per-layer ``input_layernorm``, ``qkv_proj`` (kept whole so
+    QKV projection layout and bias handling stay untouched), ``k_norm``, and
+    ``rotary_emb``.
+
+    Drops whole submodule references (``mlp``, ``o_proj``, ``attention_conv``,
+    ``mlp_conv``, ``candidate_selector``) without shrinking underlying storages
+    (never ``resize_(0)``), after validating that no candidate shares storage
+    with any retained or target-shared module. Core's existing post-load GC and
+    TPU drain in ``kv_cache_configurator`` then reclaims the unreferenced device
+    buffers (~7.70 GiB on Muse Spark PP7) before KV pool sizing.
+
+    Args:
+        draft_model: Loaded dense ``DFlashDraftModel`` (or ``DFlash2DraftModel``).
+
+    Returns:
+        Total unique bytes owned by dropped submodules (0 when ineligible or if
+        any candidate aliases a retained/target-shared storage).
+    """
+    if not isinstance(draft_model, DFlashDraftModel) or isinstance(
+        draft_model, DSparkDraftModel
+    ):
+        return 0
+    if not getattr(draft_model, "supports_fused_context_kv", True):
+        return 0
+    layers = getattr(draft_model, "layers", None)
+    if not layers:
+        return 0
+    for layer in layers:
+        attn = getattr(layer, "self_attn", None)
+        if attn is None or isinstance(attn, DFlashMLAAttention):
+            return 0
+
+    # Collect storage pointers of every kept or target-shared submodule first.
+    protected_ptrs: set[int] = set()
+    for kept_attr in ("lm_head", "embed_tokens", "fc", "hidden_norm", "norm"):
+        protected_ptrs.update(
+            _module_tensor_storage_ptrs(getattr(draft_model, kept_attr, None))
+        )
+    for layer in layers:
+        attn = layer.self_attn
+        for kept_mod in (
+            getattr(layer, "input_layernorm", None),
+            getattr(layer, "post_attention_layernorm", None),
+            getattr(attn, "qkv_proj", None),
+            getattr(attn, "q_norm", None),
+            getattr(attn, "k_norm", None),
+            getattr(attn, "rotary_emb", None),
+        ):
+            protected_ptrs.update(_module_tensor_storage_ptrs(kept_mod))
+
+    # Build the complete drop plan and verify zero storage aliasing before any
+    # attribute mutation (fail-closed).
+    drop_targets: list[tuple[nn.Module, str, nn.Module]] = []
+    candidate_ptrs: dict[int, int] = {}
+    for layer in layers:
+        for owner, attr in (
+            (layer, "mlp"),
+            (layer.self_attn, "o_proj"),
+            (layer, "attention_conv"),
+            (layer, "mlp_conv"),
+        ):
+            mod = getattr(owner, attr, None)
+            if mod is None:
+                continue
+            mod_ptrs = _module_tensor_storage_ptrs(mod)
+            if protected_ptrs.intersection(mod_ptrs):
+                logger.warning(
+                    "Skipping prefill DFlash weight pruning: %s.%s aliases "
+                    "retained/target storage.",
+                    type(owner).__name__,
+                    attr,
+                )
+                return 0
+            drop_targets.append((owner, attr, mod))
+            for ptr, nbytes in mod_ptrs.items():
+                candidate_ptrs[ptr] = max(candidate_ptrs.get(ptr, 0), nbytes)
+
+    selector = getattr(draft_model, "candidate_selector", None)
+    if selector is not None:
+        sel_ptrs = _module_tensor_storage_ptrs(selector)
+        if protected_ptrs.intersection(sel_ptrs):
+            logger.warning(
+                "Skipping prefill DFlash weight pruning: candidate_selector "
+                "aliases retained/target storage."
+            )
+            return 0
+        drop_targets.append((draft_model, "candidate_selector", selector))
+        for ptr, nbytes in sel_ptrs.items():
+            candidate_ptrs[ptr] = max(candidate_ptrs.get(ptr, 0), nbytes)
+
+    if not drop_targets:
+        return 0
+
+    for owner, attr, _ in drop_targets:
+        setattr(owner, attr, None)
+    # Release helper-local references before running Python GC; core's post-load
+    # barrier and TPU drain in kv_cache_configurator reclaims device HBM.
+    drop_targets.clear()
+    freed_bytes = sum(candidate_ptrs.values())
+    if freed_bytes > 0:
+        gc.collect()
+        logger.info(
+            "Dropped unused PP disaggregated-prefill DFlash draft submodules: "
+            "%.2f GiB unreferenced (qkv_proj preserved intact)",
+            freed_bytes / (1024**3),
+        )
+    return freed_bytes
 
 
 class TpuDflashDraftWorker(TpuBlockDraftWorker):
@@ -79,6 +250,8 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
             if embedding is not None:
                 draft_model.embed_tokens = embedding
         draft_model.lm_head = unwrap_lora_layer(target_model.lm_head)
+        if should_prune_prefill_unused_dflash_weights():
+            prune_prefill_unused_dflash_weights(draft_model)
 
     def sample_drafts(
         self,

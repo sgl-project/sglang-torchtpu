@@ -96,6 +96,11 @@ def _quantize_rows(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return w8k, scale
 
 
+# Cap rows per Pallas call so (m, H=8192) bf16 + (m, 512) f32 stays well under
+# the 32 MiB VMEM limit even when return_logprob=True sends an entire chunk.
+_MAX_M_PER_CALL = 512
+
+
 class TpuFp8LmHeadMethod:
     """``lm_head.quant_method``: fp8 e4m3 weights with per-row scales, f32 logits."""
 
@@ -114,7 +119,18 @@ class TpuFp8LmHeadMethod:
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         x2 = x.reshape(-1, x.shape[-1])
-        logits = self._op(x2, layer.fp8_w8k, layer.fp8_scale)[:, : self.vocab_rows]
+        if x2.shape[0] <= _MAX_M_PER_CALL:
+            logits = self._op(x2, layer.fp8_w8k, layer.fp8_scale)[:, : self.vocab_rows]
+        else:
+            logits = torch.cat(
+                [
+                    self._op(chunk, layer.fp8_w8k, layer.fp8_scale)[
+                        :, : self.vocab_rows
+                    ]
+                    for chunk in x2.split(_MAX_M_PER_CALL, dim=0)
+                ],
+                dim=0,
+            )
         if bias is not None:
             logits = logits + bias
         return logits.reshape(*x.shape[:-1], self.vocab_rows)
