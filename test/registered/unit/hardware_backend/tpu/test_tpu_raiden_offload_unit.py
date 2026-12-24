@@ -1117,14 +1117,17 @@ class TestRaidenHostPoolPaging(CustomTestCase):
         self.assertIsNotNone(pool.alloc(12))
 
     def test_to_page_ids_after_fragmentation(self):
-        # Free a middle page, re-alloc, and confirm page ids stay whole/aligned.
+        # Free a page, re-alloc, and confirm page ids stay whole/aligned and
+        # sorted free-interval allocation reclaims the lowest free page first.
         pool = _make_host_pool(page_size=4, page_num=3)
         a = pool.alloc(4)  # page 0
         b = pool.alloc(4)  # page 1
-        pool.free(a)  # page 0 back to the tail of the free list
-        c = pool.alloc(4)  # page 2 (front of free list), then page 0 next
+        pool.free(a)  # sorted free intervals: [(0, 1), (2, 3)]
+        c = pool.alloc(4)  # lowest best-fit free page: page 0
+        d = pool.alloc(4)  # remaining free page: page 2
         self.assertEqual(pool._to_page_ids(b), [1])
-        self.assertEqual(pool._to_page_ids(c), [2])
+        self.assertEqual(pool._to_page_ids(c), [0])
+        self.assertEqual(pool._to_page_ids(d), [2])
 
     def test_backup_converts_token_indices_to_page_ids(self):
         pool = _make_host_pool(page_size=4, page_num=8)
