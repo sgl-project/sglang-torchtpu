@@ -1846,5 +1846,108 @@ def test_congestion_budget_is_identical_across_pp_and_tp_ranks(pp_rank, tp_rank)
     assert run_on_rank(pp_rank, tp_rank) == run_on_rank(0, 0)
 
 
+def _real_host_req(new_tokens, *, prefix=0, host_hit=0, rid="r"):
+    r = _real_req(new_tokens + host_hit, prefix=prefix, rid=rid)
+    r.host_hit_length = host_hit
+    r.window_host_hit_lengths = {}
+    r.best_match_node = object() if host_hit > 0 else None
+    r.needs_host_load_back.return_value = host_hit > 0
+    return r
+
+
+@pytest.mark.parametrize(
+    "cap, req_specs, expected_admitted, expected_deferred_at",
+    [
+        # Disabled (0): packs two huge 350k host-hit requests together.
+        (0, [(0, 350_000, 1024), (0, 350_000, 1024)], ["r0", "r1"], None),
+        # Solo huge request (400k > 262144 cap): NEVER blocked when batch empty.
+        (262_144, [(0, 400_000, 1024)], ["r0"], None),
+        # Two 350k host-hit requests: r0 runs solo, r1 deferred cleanly.
+        (262_144, [(0, 350_000, 1024), (0, 350_000, 1024)], ["r0"], "r1"),
+        # Two moderate 100k host-hit requests (200k <= 262144): both pack.
+        (262_144, [(0, 100_000, 1024), (0, 100_000, 1024)], ["r0", "r1"], None),
+        # Three 100k host-hit requests: r0+r1 pack (200k), r2 (300k > 262k) defers.
+        (
+            262_144,
+            [(0, 100_000, 1024), (0, 100_000, 1024), (0, 100_000, 1024)],
+            ["r0", "r1"],
+            "r2",
+        ),
+        # HBM-warm (host=0) followed by huge 350k host-hit: r1 defers to solo step.
+        (262_144, [(300_000, 0, 1024), (0, 350_000, 1024)], ["r0"], "r1"),
+        # Huge 350k host-hit followed by HBM-warm/cold (host=0): r1 still packs.
+        (262_144, [(0, 350_000, 1024), (0, 0, 1024)], ["r0", "r1"], None),
+    ],
+    ids=[
+        "disabled_zero_packs_both",
+        "solo_above_cap_never_blocked",
+        "two_huge_host_hits_split",
+        "two_moderate_host_hits_pack",
+        "third_host_hit_exceeds_cumulative_cap",
+        "hbm_warm_plus_huge_host_hit_defers",
+        "huge_host_hit_plus_cold_packs",
+    ],
+)
+def test_prefill_adder_batch_host_hit_cap(
+    cap, req_specs, expected_admitted, expected_deferred_at
+):
+    """SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS prevents packing multiple
+    huge host-hit reloads into one microbatch without starving solo prompts."""
+    # Generous target_ms ensures StepCostModel alone would admit every pair,
+    # isolating the host-hit batch cap in both should_defer and add_one_req.
+    model = StepCostModel(
+        [1024, 2048, 4096, 8192],
+        {1024: 10.0, 2048: 15.0, 4096: 20.0, 8192: 30.0},
+        0.0,
+        500.0,
+        1024,
+    )
+    reqs = [
+        _real_host_req(nt, prefix=pf, host_hit=hh, rid=f"r{i}")
+        for i, (pf, hh, nt) in enumerate(req_specs)
+    ]
+    with envs.SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS.override(cap):
+        obj = _real_adder(model, rem_chunk_tokens=8192, step_limit=8192)
+        obj.tree_cache.init_load_back.side_effect = lambda params: (
+            params.host_hit_length,
+            params.best_match_node,
+        )
+        deferred_rid = None
+        for r in reqs:
+            if obj.should_defer(r):
+                deferred_rid = r.rid
+                # Direct add_one_req callers also enforce the same budget.
+                assert (
+                    obj.add_one_req(
+                        r, has_chunked_req=False, truncation_align_size=None
+                    )
+                    == AddReqResult.OTHER
+                )
+                break
+            res = obj.add_one_req(r, has_chunked_req=False, truncation_align_size=None)
+            assert res == AddReqResult.CONTINUE
+        assert [r.rid for r in obj.can_run_list] == expected_admitted
+        assert deferred_rid == expected_deferred_at
+
+
+def test_prefill_adder_host_hit_cap_blocks_huge_chunk_sharer():
+    """Chunk sharing (allow_first_sharer) must not bypass the host-hit cap and
+    piggyback a 350k host-hit sharer onto a continuing chunk."""
+    model = _muse_cost()
+    chunked = _real_req(60_000, prefix=100_000, rid="chunked")
+    sharer = _real_host_req(1024, prefix=0, host_hit=350_000, rid="huge_host")
+    with envs.SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS.override(262_144):
+        obj = _real_adder(model, rem_chunk_tokens=8192, step_limit=8192)
+        obj.chunked_req_limit = 4096
+        obj.add_chunked_req(chunked)
+        assert obj._chunked_req_shared is True
+        assert obj.should_defer(sharer) is True
+        assert (
+            obj.add_one_req(sharer, has_chunked_req=True, truncation_align_size=None)
+            == AddReqResult.OTHER
+        )
+        assert [r.rid for r in obj.can_run_list] == ["chunked"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

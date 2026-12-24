@@ -674,6 +674,18 @@ class TpuEnvs:
     # waiting_queue prefixes) that PD prefill bootstrap-queue lookahead may
     # reclaim (0.0 disables live-HBM eviction for bootstrap lookahead).
     SGLANG_TPU_HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION = EnvFloat(0.0)
+    # Per-tick cap on cumulative host_hit tokens queued by HiCache lookahead
+    # load-back when packing multiple requests (0 disables). Always admits at
+    # least one lookahead request per tick so a single long prompt still
+    # overlaps H2D while preventing LOOKAHEAD_MAX_CHUNKS > 1 from flooding the
+    # PCIe bus with multi-hundred-k token bursts in one tick.
+    SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_HOST_TOKENS = EnvInt(0)
+    # Per-microbatch cap on cumulative HiCache host-load-back tokens when
+    # packing a 2nd+ prefill request into TpuPipelinePrefillAdder (0 disables).
+    # Solo (bs == 1) requests are never blocked so huge prompts cannot starve;
+    # prevents ns >= 2 microbatches from stacking two multi-hundred-k H2D loads
+    # on one PCIe bus and stalling PP0..PP4 with multi-second drain bubbles.
+    SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS = EnvInt(0)
 
     # Multi-host node normalization (node_normalization.py)
     # Discovery store port; unset uses the --dist-init-addr port plus one.

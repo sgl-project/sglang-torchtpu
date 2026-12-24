@@ -1338,6 +1338,72 @@ class TestSelectivePageGatedLookaheadAndMultiChunk:
             assert tree.host_lock_refs[nid] == 0
         assert tree.ongoing_load_back == {}
 
+    @pytest.mark.parametrize(
+        "max_chunks, max_host_tokens, host_hits, expected_nodes",
+        [
+            # Disabled (0) with max_chunks=2: loads all 3 requests across 2 chunks.
+            (2, 0, [350_000, 350_000, 350_000], [1301, 1302, 1303]),
+            # Capped at 262144: solo head (350k > cap) still loads, 2nd stops FIFO.
+            (2, 262_144, [350_000, 350_000, 100_000], [1301]),
+            # Capped at 262144: two 100k requests pack (200k <= 262k), 3rd stops.
+            (2, 262_144, [100_000, 100_000, 100_000], [1301, 1302]),
+            # Capped at 262144: first 200k + second 200k (> 262k) -> strict FIFO stop.
+            (2, 262_144, [200_000, 200_000, 50_000], [1301]),
+        ],
+        ids=[
+            "uncapped_loads_all",
+            "solo_huge_head_still_loads",
+            "moderate_requests_pack_up_to_cap",
+            "strict_fifo_stop_on_second_overflow",
+        ],
+    )
+    def test_lookahead_max_host_tokens_bounds_multi_chunk_pcie_bursts(
+        self, max_chunks, max_host_tokens, host_hits, expected_nodes
+    ):
+        ev = _TrackedEvent("host_cap", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(
+            ctrl, full_available=2_000_000, full_evictable=0, events_to_emit=[ev]
+        )
+        waiting = []
+        for idx, hit in enumerate(host_hits):
+            r = _make_req(f"r{idx}", list(range(idx * 100 + 1, idx * 100 + 65)))
+            tree.host_nodes[tuple(r.origin_input_ids)] = (1301 + idx, hit)
+            waiting.append(r)
+
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=waiting,
+            chunked_prefill_size=256,
+            pp_max_micro_batch_size=16,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS,
+                "get",
+                return_value=max_chunks,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_HOST_TOKENS,
+                "get",
+                return_value=max_host_tokens,
+            ),
+        ):
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+
+        assert [c[0] for c in tree.load_back_calls] == expected_nodes
+
 
 if __name__ == "__main__":
     unittest.main()

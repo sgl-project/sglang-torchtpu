@@ -384,6 +384,8 @@ class TpuPipelinePrefillAdder(PrefillAdder):
 
     # Class-level defaults keep __new__-constructed unit-test doubles valid.
     chunk_share_min_tokens: Optional[int] = None
+    max_batch_host_hit_tokens: Optional[int] = None
+    step_host_hit_tokens: int = 0
     _chunked_req_shared: bool = False
     _shared_waiting_admitted: int = 0
 
@@ -397,6 +399,7 @@ class TpuPipelinePrefillAdder(PrefillAdder):
         self.step_pairs = 0.0
         self.step_squares = 0.0
         self.step_schedule = 0
+        self.step_host_hit_tokens = 0
         self._chunked_req_shared = False
         self._shared_waiting_admitted = 0
         mixed = kwargs.get("num_mixed_decode_tokens", args[7] if len(args) > 7 else 0)
@@ -583,6 +586,39 @@ class TpuPipelinePrefillAdder(PrefillAdder):
                 self.cost = replace(self.cost, target_ms=unshared_ms)
         return result
 
+    def _max_batch_host_hit_tokens(self) -> int:
+        """Per-microbatch cap on cumulative host-load-back tokens (0 = off)."""
+        limit = self.max_batch_host_hit_tokens
+        if limit is None:
+            limit = envs.SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS.get()
+        return max(0, int(limit or 0))
+
+    @staticmethod
+    def _pending_host_hit_tokens(req: Req) -> int:
+        """Host prefix tokens that admitting ``req`` will H2D load-back."""
+        needs_fn = getattr(req, "needs_host_load_back", None)
+        if needs_fn is not None and needs_fn():
+            return max(0, int(getattr(req, "host_hit_length", 0) or 0))
+        return 0
+
+    def _exceeds_batch_host_hit_budget(self, req: Req) -> bool:
+        """Return True when packing ``req`` into a non-empty microbatch would
+        exceed the per-step host-load-back token cap.
+
+        Never blocks a solo (``can_run_list`` empty) request so a single prompt
+        whose host prefix exceeds the cap still makes forward progress.
+        """
+        limit = self._max_batch_host_hit_tokens()
+        if limit <= 0 or not self.can_run_list:
+            return False
+        cand_host_hit = self._pending_host_hit_tokens(req)
+        return cand_host_hit > 0 and (self.step_host_hit_tokens + cand_host_hit) > limit
+
+    def should_defer(self, req: Req) -> bool:
+        if self._exceeds_batch_host_hit_budget(req):
+            return True
+        return super().should_defer(req)
+
     def add_one_req(
         self,
         req: Req,
@@ -590,7 +626,10 @@ class TpuPipelinePrefillAdder(PrefillAdder):
         truncation_align_size: Optional[int],
         chunk_tokens_cap: Optional[int] = None,
     ) -> AddReqResult:
+        if self._exceeds_batch_host_hit_budget(req):
+            return AddReqResult.OTHER
         before = len(self.can_run_list)
+        cand_host_hit = self._pending_host_hit_tokens(req)
         allow_first_sharer = (
             has_chunked_req
             and self._chunked_req_shared
@@ -610,8 +649,14 @@ class TpuPipelinePrefillAdder(PrefillAdder):
                 truncation_align_size=truncation_align_size,
                 chunk_tokens_cap=chunk_tokens_cap,
             )
-        if len(self.can_run_list) > before and self._chunked_req_shared:
-            self._shared_waiting_admitted += 1
+        if len(self.can_run_list) > before:
+            loaded_host_hit = max(
+                cand_host_hit,
+                int(getattr(req, "host_loaded_length", 0) or 0),
+            )
+            self.step_host_hit_tokens += loaded_host_hit
+            if self._chunked_req_shared:
+                self._shared_waiting_admitted += 1
         if self.new_chunked_req is not None:
             return AddReqResult.OTHER
         return self.budget_state() if len(self.can_run_list) > before else result

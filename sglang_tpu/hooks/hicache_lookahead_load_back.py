@@ -213,6 +213,9 @@ def _maybe_start_lookahead_load_back(
         return False
 
     max_chunks = max(1, int(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS.get()))
+    max_host_tokens = max(
+        0, int(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_HOST_TOKENS.get())
+    )
     bootstrap_evict_frac = min(
         1.0,
         max(
@@ -261,6 +264,7 @@ def _maybe_start_lookahead_load_back(
     bootstrap_full_used = 0
     bootstrap_swa_used = 0
     new_tokens_accum = 0
+    host_tokens_accum = 0
     seen_nodes: set[object] = set()
 
     for req, is_bootstrap in _iter_lookahead_candidates(scheduler):
@@ -376,6 +380,16 @@ def _maybe_start_lookahead_load_back(
                 if swa_host_hit_tokens > eff_swa:
                     continue
 
+        if (
+            max_host_tokens > 0
+            and loaded_reqs > 0
+            and (host_tokens_accum + host_hit_tokens) > max_host_tokens
+        ):
+            # Preserve strict FIFO lookahead order and prevent multi-chunk
+            # lookahead from flooding PCIe with multiple huge H2D loads in one
+            # tick, while still letting a solo huge head request prefetch.
+            break
+
         # Passing ``req=None`` binds locks solely to
         # ``ongoing_load_back[best_node]`` (never to ``req``), so request
         # abort/cancellation or bootstrap failure before admission cannot leak
@@ -385,6 +399,7 @@ def _maybe_start_lookahead_load_back(
         seen_nodes.add(node_key)
         loaded_any = True
         loaded_reqs += 1
+        host_tokens_accum += host_hit_tokens
         if is_bootstrap:
             bootstrap_loaded += 1
         new_tokens_accum += est_new_tokens
