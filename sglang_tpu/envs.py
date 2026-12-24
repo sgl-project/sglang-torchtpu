@@ -273,6 +273,9 @@ class TpuEnvs:
     SGLANG_TPU_OPT_WAN_MEGAKERNEL_MASK_SCORES = EnvBool(False)
     SGLANG_TPU_OPT_WAN_MEGAKERNEL_ZERO_AHEAD = EnvBool(False)
     SGLANG_TPU_OPT_WAN_MEGAKERNEL_UP_ROW_CHUNKS = EnvInt(1)
+    # PP disaggregated prefill: one log line per released request on the first
+    # stage's attention rank 0 with its row-hold phases.
+    SGLANG_TPU_PP_PREFILL_ROW_TRACE = EnvBool(True)
     # Launch-time xprof capture (see profile_auto.py): each stage once, without
     # /start_profile. Keep the step count small: each chip's trace is hundreds
     # of MB.

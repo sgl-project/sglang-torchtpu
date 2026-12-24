@@ -41,6 +41,7 @@ import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
+from sglang.srt.mem_cache.allocation_sizing import pp_prefill_transfer_rows
 from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     CompressStatePool,
     KVAndScore,
@@ -1123,12 +1124,17 @@ def get_tpu_dsv41_swa_fixed_bytes(original, configurator) -> float:
         or not configurator.encoder_replay
     ):
         return fixed
+    # A PP prefill's transfer rows (pp_prefill_transfer_rows) hold a window too.
+    slots = (
+        configurator.requested_max_running_requests_per_worker
+        + 1
+        + pp_prefill_transfer_rows()
+    )
     tpu_window = window_bytes(
-        num_slots=configurator.requested_max_running_requests_per_worker + 1,
+        num_slots=slots,
         chunk_tokens=get_schedule().chunked_prefill_size,
         num_layers=configurator.num_layers_total,
     )
-    slots = configurator.requested_max_running_requests_per_worker + 1
     draft_ring = (
         (RESERVED_PAGES + RING_PAGES * slots)
         * SWA_PAGE_TOKENS

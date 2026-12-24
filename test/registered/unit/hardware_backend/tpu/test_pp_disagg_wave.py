@@ -77,6 +77,7 @@ def run_loop(
     depth=1,
     handoff="wave",
     trace=False,
+    trace_release=False,
     size=4,
     unified=False,
     setup=None,
@@ -178,6 +179,8 @@ def run_loop(
     scheduler._on_step_processed = Mock()
 
     def plan(running_batch):
+        if trace_release:
+            record("admit")
         return SimpleNamespace(
             batch_to_run=schedule[step[0]], running_batch=running_batch
         )
@@ -188,9 +191,10 @@ def run_loop(
     scheduler.get_new_batch_prefill = plan
     scheduler.get_next_disagg_decode_batch_to_run = plan
     scheduler._pp_pd_stage_ready = Mock()
+    scheduler._pp_pd_create_transfer_votes = Mock()
+    scheduler._pp_pd_get_prefill_transferred_ids = Mock(return_value={})
     for name in (
         "_pp_pd_get_bootstrapped_ids",
-        "_pp_pd_get_prefill_transferred_ids",
         "_pp_pd_get_retract_ids",
         "_pp_pd_get_prealloc_ids",
         "_pp_pd_get_decode_transferred_ids",
@@ -204,6 +208,10 @@ def run_loop(
         "process_disagg_prefill_transfer_queue",
     ):
         setattr(scheduler, name, Mock(return_value=[]))
+    if trace_release:
+        scheduler.process_disagg_prefill_transfer_queue.side_effect = lambda *a: (
+            record("release") or []
+        )
     scheduler._pp_recv_pyobj_from_prev_stage = Mock(return_value=[])
     scheduler._pp_send_pyobj_to_next_stage = Mock(return_value=[])
     scheduler._pp_recv_proxy_tensors = Mock(return_value=PPProxyTensors({}))
@@ -247,6 +255,8 @@ def run_loop(
         pp_rank=rank,
         pp_async_batch_depth=depth,
         enable_dsa_prefill_context_parallel=False,
+        attn_tp_size=1,
+        attn_cp_size=1,
     )
     with (
         # The PP loop fences on torch.accelerator.current_stream(); CPU CI has
@@ -567,6 +577,35 @@ class TestDisaggregatedWave(unittest.TestCase):
                 first = [name for step, name, _ in events if step == 0]
                 self.assertEqual(first, ["launch", "preprocess"])
                 scheduler._pp_send_output_to_next_stage.assert_not_called()
+
+    def test_prefill_release_order_follows_the_channel(self):
+        """Over the wave the release precedes admission, so rows this iteration's
+        consensus frees can be admitted at once; on the host channel it stays
+        after result processing."""
+        schedule = [batch(ForwardMode.EXTEND)] * 3 + [None] * 9
+        for use_wave in (True, False):
+            with self.subTest(use_wave=use_wave):
+                _, _, _, events = run_loop(
+                    DisaggregationMode.PREFILL,
+                    schedule,
+                    1,
+                    use_wave=use_wave,
+                    trace=True,
+                    trace_release=True,
+                )
+                steps = {}
+                for index, (step, name, _) in enumerate(events):
+                    if name in ("admit", "release", "process"):
+                        steps.setdefault(step, {})[name] = index
+                self.assertTrue(
+                    all({"admit", "release"} <= set(s) for s in steps.values())
+                )
+                processed = [s for s in steps.values() if "process" in s]
+                self.assertTrue(processed)
+                for order in steps.values():
+                    self.assertEqual(order["release"] < order["admit"], use_wave)
+                for order in processed:
+                    self.assertEqual(order["process"] < order["release"], not use_wave)
 
     def test_other_backends_retain_proxy_transport_and_output_copy_fence(self):
         for mode, forward in (

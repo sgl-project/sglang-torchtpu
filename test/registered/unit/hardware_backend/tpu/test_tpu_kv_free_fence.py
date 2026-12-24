@@ -919,7 +919,7 @@ class TestPPLoopWiring(CustomTestCase):
         scheduler._pp_pd_send_control = Mock(return_value=None)
         scheduler._pp_pd_consensus_turn = Mock(return_value=False)
         scheduler._pp_pd_get_bootstrapped_ids = Mock(return_value=None)
-        scheduler._pp_pd_get_prefill_transferred_ids = Mock(return_value=None)
+        scheduler._pp_pd_get_prefill_transferred_ids = Mock(return_value={})
         scheduler.ingest_requests = Mock(return_value=[])
         for name in (
             "_pp_pd_begin_control_step",
@@ -934,12 +934,16 @@ class TestPPLoopWiring(CustomTestCase):
             "_pp_send_proxy",
             "_pp_process_freeze_gc",
             "process_bootstrapped_queue",
+            "process_disagg_prefill_transfer_queue",
+            "_pp_pd_create_transfer_votes",
             "on_idle",
             "increment_scheduler_iterations",
         ):
             setattr(scheduler, name, Mock())
 
-        with get_parallel().override(pp_size=2, pp_async_batch_depth=0):
+        with get_parallel().override(
+            pp_size=2, pp_async_batch_depth=0, attn_tp_size=1, attn_cp_size=1
+        ):
             with self.assertRaises(_StopLoop):
                 Scheduler.event_loop_pp_disagg_prefill(scheduler)
         # Chunk 1 is still running at the second checkpoint; the poll ahead of

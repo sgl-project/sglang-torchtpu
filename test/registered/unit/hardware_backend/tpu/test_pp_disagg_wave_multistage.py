@@ -148,6 +148,8 @@ def stage(fabric, rank, mode, schedule, depth):
         pp_rank=rank,
         pp_async_batch_depth=depth,
         enable_dsa_prefill_context_parallel=False,
+        attn_tp_size=1,
+        attn_cp_size=1,
     )
     scheduler.pp_group = SimpleNamespace(
         rank_in_group=rank,
@@ -229,6 +231,7 @@ def stage(fabric, rank, mode, schedule, depth):
         return get
 
     scheduler._pp_pd_stage_ready = Mock()
+    scheduler._pp_pd_create_transfer_votes = Mock()
     scheduler._pp_pd_get_prefill_transferred_ids = votes("transfer")
     scheduler._pp_pd_get_retract_ids = votes("retract")
     scheduler._pp_pd_get_prealloc_ids = votes("prealloc")
@@ -243,7 +246,11 @@ def stage(fabric, rank, mode, schedule, depth):
 
     # Bootstrap admission takes no cross-stage vote.
     scheduler.process_bootstrapped_queue = Mock()
-    scheduler.process_disagg_prefill_transfer_queue = released("transfer")
+    release_transfers = released("transfer")
+    # The prefill loop gets the released requests back: none here.
+    scheduler.process_disagg_prefill_transfer_queue = lambda data: (
+        release_transfers(data) and []
+    )
     scheduler.process_retract_queue = released("retract")
     scheduler.process_prealloc_queue = released("prealloc")
     scheduler.process_decode_transfer_queue = released("transfer")
@@ -400,9 +407,14 @@ class TestMultiStageDisaggregatedWave(unittest.TestCase):
                 self.assertEqual(fabric.errors, [])
                 self.assertEqual(fabric.done, set(range(8)))
                 self.assertEqual(len(set(fabric.counts)), 1)
-                packets_per_step = 5 if mode == DisaggregationMode.PREFILL else 7
+                # Requests + consensus; stage 0 decides, so the last stage sends none.
+                prefill = mode == DisaggregationMode.PREFILL
+                packets_per_step = 2 if prefill else 7
                 for rank, (scheduler, _) in enumerate(stages):
-                    self.assertGreater(fabric.control_waits[rank], 0)
+                    if prefill and rank == fabric.size - 1:
+                        self.assertEqual(fabric.control_sends[rank], 0)
+                    else:
+                        self.assertGreater(fabric.control_waits[rank], 0)
                     self.assertLessEqual(
                         fabric.max_pending_controls[rank],
                         scheduler.pp_loop_size * packets_per_step,

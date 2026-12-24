@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, List
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.capacity import tokens_fit
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_parallel,
     get_schedule,
     get_spec,
@@ -17,6 +18,26 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 logger = logging.getLogger(__name__)
+
+
+def pp_prefill_transfer_rows() -> int:
+    """--disaggregation-prefill-extra-slots for a PP disaggregated prefill: rows
+    past max_running_requests where a request past its result keeps its row
+    while its KV transfers, outside the cap (Scheduler.get_num_allocatable_reqs).
+    0 for any other launch."""
+    disagg = get_disagg()
+    if (
+        disagg.disaggregation_mode != "prefill"
+        or disagg.enable_pd_role_switch
+        or get_parallel().pp_size == 1
+    ):
+        return 0
+    if disagg.disaggregation_prefill_extra_slots < 0:
+        raise ValueError(
+            "--disaggregation-prefill-extra-slots must be >= 0, got "
+            f"{disagg.disaggregation_prefill_extra_slots}"
+        )
+    return disagg.disaggregation_prefill_extra_slots
 
 
 def get_mamba_tracking_slots(

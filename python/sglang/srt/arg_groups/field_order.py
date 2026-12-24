@@ -599,5 +599,6 @@ POSITIONAL_FIELD_ORDER = (
     "hicache_state_ratio",
     "metrics_server_port",
     "disaggregation_decode_first_token_stream",
+    "disaggregation_prefill_extra_slots",
 )
 # fmt: on

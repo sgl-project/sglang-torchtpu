@@ -36,9 +36,13 @@ from sglang.srt.configs.model_config import (
     uses_compressed_kv_attention,
     uses_minimax_m3_packed_nvfp4_kv,
 )
+from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
-from sglang.srt.mem_cache.allocation_sizing import get_alloc_len_per_decode
+from sglang.srt.mem_cache.allocation_sizing import (
+    get_alloc_len_per_decode,
+    pp_prefill_transfer_rows,
+)
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     collect_sources_by_ratio,
     get_compress_state_write_pad,
@@ -1399,6 +1403,21 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         return self._solve_pool_sizes(max_total_num_tokens, page_size)
 
 
+def _pp_prefill_transfer_swa_tokens(
+    window: int, page_size: int, per_request: int
+) -> int:
+    """SWA tokens a PP prefill's transferring requests keep in its extra slots:
+    the TPU sync backend trims each to its window, others keep a running
+    request's share plus its last chunk."""
+    extra = pp_prefill_transfer_rows()
+    if extra == 0:
+        return 0
+    backend = TransferBackend(get_disagg().disaggregation_transfer_backend)
+    if backend == TransferBackend.TPU_SYNC:
+        return (window + page_size) * extra
+    return (per_request + get_schedule().chunked_prefill_size) * extra
+
+
 def compute_swa_request_cap(
     *,
     page_size: int,
@@ -1440,6 +1459,7 @@ def compute_swa_request_cap(
     else:
         return (
             per_request * num_reqs
+            + _pp_prefill_transfer_swa_tokens(window, page_size, per_request)
             + _prefill_chunks_in_flight() * get_schedule().chunked_prefill_size
             + page_size
         )
@@ -2041,7 +2061,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     def _get_num_req_slots(self, max_running_requests: int) -> int:
         if self.disaggregation_mode == "decode":
             return max_running_requests + self.disaggregation_decode_extra_slots + 1
-        return max_running_requests + 1
+        return max_running_requests + pp_prefill_transfer_rows() + 1
 
     def _get_c128_state_fixed_bytes(self, max_running_requests: int) -> int:
         num_layers = self.num_layers(128)

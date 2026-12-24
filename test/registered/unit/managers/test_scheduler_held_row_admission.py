@@ -3,6 +3,7 @@ and a parked chunked request lets no one be admitted ahead of it."""
 
 import unittest
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import Mock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -11,6 +12,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.managers import scheduler as scheduler_module
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policy import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
@@ -23,7 +25,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
@@ -141,6 +143,7 @@ class TestHeldRowAdmission(CustomTestCase):
         s.priority_scheduling_preemption_threshold = 0
         s.max_prefill_bs = 0
         s.max_running_requests = NUM_ROWS
+        s.pp_prefill_running_cap = None
         s.dllm_config = None
         s.enable_lora = False
         s.disaggregation_mode = disaggregation_mode
@@ -328,6 +331,146 @@ class TestBoundedV2SkippedAdmission(TestHeldRowAdmission):
                 self.assertTrue(
                     all(req not in blocked for req in built.exception.args[0])
                 )
+
+
+class TestPPPrefillRunningCap(CustomTestCase):
+    """A PP disaggregated prefill has rows past max_running_requests for requests
+    past their result; the cap counts only the rows of requests before it."""
+
+    POOL_ROWS = 16
+    CAP = 4
+
+    def _allocatable(
+        self,
+        *,
+        running_rows: int,
+        transferring: int = 0,
+        held_aborts: int = 0,
+        num_held_rows: int = 0,
+        pool_rows: int = POOL_ROWS,
+        pre_alloc_rows: int = 0,
+        cap: Optional[int] = CAP,
+    ) -> int:
+        s = Scheduler.__new__(Scheduler)
+        s.pp_prefill_running_cap = cap
+        s.disagg_prefill_transfer_queue = [object()] * transferring
+        s._deferred_chunked_sender_aborts = [object()] * held_aborts
+        used = running_rows + transferring + held_aborts
+        # A plain pool has every row in size; a RequestTable keeps the reserve
+        # in pre_alloc_size.
+        s.req_to_token_pool = SimpleNamespace(
+            size=pool_rows,
+            pre_alloc_size=pre_alloc_rows,
+            available_size=lambda: pool_rows + pre_alloc_rows - used,
+        )
+        s.running_batch = None
+        s.beam_coordinator = SimpleNamespace(
+            pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
+        )
+        with get_context().override_server_args(pp_max_micro_batch_size=64):
+            return s.get_num_allocatable_reqs(0, num_held_rows=num_held_rows)
+
+    def test_cap_bounds_an_empty_pool(self):
+        self.assertEqual(self._allocatable(running_rows=0), self.CAP)
+
+    def test_running_rows_count_toward_the_cap(self):
+        self.assertEqual(self._allocatable(running_rows=3), 1)
+        self.assertEqual(self._allocatable(running_rows=self.CAP), 0)
+
+    def test_transferring_and_held_rows_leave_the_cap(self):
+        self.assertEqual(
+            self._allocatable(running_rows=2, transferring=3, held_aborts=2), 2
+        )
+        self.assertEqual(
+            self._allocatable(transferring=self.CAP, held_aborts=1, running_rows=0),
+            self.CAP,
+        )
+
+    def test_continuing_chunk_is_not_counted_twice(self):
+        # The chunk holds one of the cap's rows and is admitted again.
+        self.assertEqual(self._allocatable(running_rows=self.CAP, num_held_rows=1), 1)
+
+    def test_free_rows_still_bound_it(self):
+        self.assertEqual(
+            self._allocatable(
+                running_rows=0, transferring=3, held_aborts=3, pool_rows=8
+            ),
+            2,
+        )
+
+    def test_reserve_kept_in_pre_alloc_size(self):
+        table = dict(pool_rows=self.CAP, pre_alloc_rows=self.CAP)
+        self.assertEqual(self._allocatable(running_rows=0, **table), self.CAP)
+        self.assertEqual(self._allocatable(running_rows=2, transferring=3, **table), 2)
+        self.assertEqual(
+            self._allocatable(running_rows=1, transferring=self.CAP, **table), 3
+        )
+        self.assertEqual(
+            self._allocatable(running_rows=3, transferring=self.CAP, **table), 1
+        )
+
+    def test_no_cap_leaves_the_free_rows(self):
+        self.assertEqual(
+            self._allocatable(running_rows=2, transferring=3, cap=None),
+            self.POOL_ROWS - 5,
+        )
+
+    def test_no_cap_matches_the_base_budget(self):
+        """Without extra slots (no cap) the budget is the base one: the free rows,
+        whatever is transferring or held."""
+        for transferring, held in ((0, 0), (3, 2)):
+            with self.subTest(transferring=transferring, held=held):
+                self.assertEqual(
+                    self._allocatable(
+                        running_rows=2,
+                        transferring=transferring,
+                        held_aborts=held,
+                        cap=None,
+                    ),
+                    self.POOL_ROWS - 2 - transferring - held,
+                )
+
+
+class _MetadataSized(Exception):
+    pass
+
+
+class TestPPPrefillMetadataBuffers(CustomTestCase):
+    """Transferring requests in extra slots still hold a metadata buffer."""
+
+    def _buffer_size(self, *, extra_slots: int, pp_size: int) -> int:
+        s = Scheduler.__new__(Scheduler)
+        s.max_running_requests = 8
+        s.draft_worker = None
+        s.spec_algorithm = SimpleNamespace(carries_draft_hidden_states=lambda: False)
+        s.model_config = SimpleNamespace(hf_config=SimpleNamespace())
+        s._hosts_rust_server = lambda: False
+
+        def sized(size):
+            raise _MetadataSized(size)
+
+        with (
+            get_context().override_server_args(
+                disaggregation_mode="prefill",
+                disaggregation_transfer_backend="tpu-sync",
+                disaggregation_prefill_extra_slots=extra_slots,
+            ),
+            get_parallel().override(pp_size=pp_size),
+            patch.object(scheduler_module, "get_dsa_seed_metadata_dim", return_value=0),
+            patch.object(
+                scheduler_module, "ReqToMetadataIdxAllocator", side_effect=sized
+            ),
+            self.assertRaises(_MetadataSized) as built,
+        ):
+            s.init_disaggregation()
+        return built.exception.args[0]
+
+    def test_zero_extra_slots_keep_the_base_size(self):
+        self.assertEqual(self._buffer_size(extra_slots=0, pp_size=2), 8 * 2)
+
+    def test_extra_slots_add_their_buffers(self):
+        self.assertEqual(self._buffer_size(extra_slots=4, pp_size=2), (8 + 4) * 2)
+        self.assertEqual(self._buffer_size(extra_slots=4, pp_size=1), 8 * 2)
 
 
 if __name__ == "__main__":

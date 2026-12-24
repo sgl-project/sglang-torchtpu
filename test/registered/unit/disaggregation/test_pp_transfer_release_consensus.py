@@ -1,8 +1,10 @@
 """PP prefill: every stage releases a consensus-concluded transfer the same way."""
 
+import contextlib
 import logging
 import unittest
 from types import SimpleNamespace
+from typing import Optional
 from unittest.mock import Mock, patch
 
 from parameterized import parameterized
@@ -31,6 +33,34 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+# The release consensus: {pp_transfer_vote_key / pp_drain_vote_key: failed}.
+Consensus = dict[tuple, bool]
+
+
+class _Votes:
+    """PPConsensusStore for in-process stages: one map per stage, collected
+    by the first stage."""
+
+    def __init__(self, maps: list[dict[str, int]], rank: int):
+        self.maps = maps
+        self.rank = rank
+        self.local = maps[rank]
+
+    def __contains__(self, key: str) -> bool:
+        return key in self.local
+
+    def get(self, key: str) -> Optional[int]:
+        return self.local.get(key)
+
+    def __setitem__(self, key: str, value: int) -> None:
+        self.local[key] = value
+
+    def pop(self, key: str) -> Optional[int]:
+        return self.local.pop(key, None)
+
+    def collect(self, key: str) -> list[Optional[int]]:
+        return [stage_map.get(key) for stage_map in self.maps]
+
 
 class _Stage(SchedulerDisaggregationPrefillMixin):
     """One PP stage with only what the transfer-queue conclusion touches."""
@@ -40,13 +70,41 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
     _pp_pd_get_prefill_transferred_ids = (
         SchedulerPPMixin._pp_pd_get_prefill_transferred_ids
     )
+    _pp_pd_vote_key = SchedulerPPMixin._pp_pd_vote_key
+    _pp_pd_release = SchedulerPPMixin._pp_pd_release
 
-    def __init__(self, reqs, *, retirer=None, prev_stage=None):
+    def __init__(
+        self,
+        reqs,
+        *,
+        retirer=None,
+        prev_stage=None,
+        num_stages=1,
+        tp_rank: int = 0,
+        tp_size: int = 1,
+        broadcast: Optional[dict[str, Consensus]] = None,
+    ):
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
         move(reqs, self.disagg_prefill_transfer_queue)
         self._deferred_chunked_sender_aborts = []
         self.pp_group = SimpleNamespace(is_first_rank=prev_stage is None)
         self._pp_recv_pyobj_from_prev_stage = lambda: prev_stage.vote()
+        if prev_stage is None:
+            self.maps: list[dict[str, int]] = [{} for _ in range(num_stages)]
+            self.pp_rank = 0
+        else:
+            self.maps = prev_stage.maps
+            self.pp_rank = prev_stage.pp_rank + 1
+        # Only attention TP rank 0 owns a vote store.
+        self._pp_transfer_votes = (
+            _Votes(self.maps, self.pp_rank) if tp_rank == 0 else None
+        )
+        self.tp_rank = tp_rank
+        self.tp_size = tp_size
+        # One stage's TP group: rank 0 broadcasts, the other ranks receive.
+        self.broadcast = {} if broadcast is None else broadcast
+        self._pp_vote_seq = 0
+        self._pp_vote_keys = {}
         self.attn_cp_cpu_group = None
         self.attn_tp_cpu_group = None
         self.request_retirer = retirer or Mock()
@@ -60,27 +118,56 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
         self.scheduler_stage_metrics = None
 
     def conclude(self, *, local_poll, rids_to_check):
-        with (
+        with self._local_polls(local_poll):
+            return self.process_disagg_prefill_transfer_queue(rids_to_check)
+
+    def release(self, *, local_poll, consensus):
+        """The PP loop's release: conclude the consensus, then drop its votes."""
+        with self._local_polls(local_poll):
+            self._pp_pd_release(consensus)
+
+    def _local_polls(self, local_poll):
+        stack = contextlib.ExitStack()
+        stack.enter_context(
             patch.object(
                 prefill_module,
                 "poll_and_all_reduce_attn_cp_tp_group",
                 return_value=[local_poll] * len(self.disagg_prefill_transfer_queue),
-            ),
-            patch.object(prefill_module, "maybe_release_metadata_buffer"),
-            get_parallel().override(tp_rank=0, pp_rank=1, pp_size=2),
-        ):
-            return self.process_disagg_prefill_transfer_queue(rids_to_check)
+            )
+        )
+        stack.enter_context(
+            patch.object(prefill_module, "maybe_release_metadata_buffer")
+        )
+        stack.enter_context(get_parallel().override(tp_rank=0, pp_rank=1, pp_size=2))
+        return stack
+
+    def store_key(self, req, kind="transfer") -> str:
+        return self._pp_pd_vote_key(req, kind)[1]
 
     def vote(self):
-        """This stage's release-consensus votes: its senders' polls through the
-        drain gate of a single-rank attention group."""
+        """Publish this stage's senders' polls (through the drain gate of a
+        single-rank attention group) and return the first stage's consensus."""
 
         def poll(pollers, *groups):
             polls = [poller.poll() for poller in pollers]
             return disagg_utils._gate_group_failure_on_drain(polls, pollers, [])
 
-        with patch.object(
-            scheduler_pp_mixin, "poll_and_all_reduce_attn_cp_tp_group", side_effect=poll
+        def broadcast(obj: Consensus) -> Consensus:
+            if self.tp_rank == 0:
+                self.broadcast["sent"] = obj
+            return self.broadcast["sent"]
+
+        parallel = SimpleNamespace(attn_tp_size=self.tp_size, attn_cp_size=1)
+        with (
+            patch.object(
+                scheduler_pp_mixin,
+                "poll_and_all_reduce_attn_cp_tp_group",
+                side_effect=poll,
+            ),
+            patch.object(scheduler_pp_mixin, "get_parallel", return_value=parallel),
+            patch.object(
+                scheduler_pp_mixin, "attn_cp_tp_broadcast_pyobj", side_effect=broadcast
+            ),
         ):
             return self._pp_pd_get_prefill_transferred_ids()
 
@@ -201,13 +288,16 @@ class TestPPTransferReleaseConsensus(CustomTestCase):
             ("in_flight_then_failure", (KVPoll.Transferring, KVPoll.Failed), {}),
         ]
     )
-    def test_transfers_sharing_a_vote_key_vote_once_all_concluded(
+    def test_transfers_sharing_a_vote_key_conclude_together(
         self, name, polls, expected
     ):
-        """Queued transfers sharing a rid and a bootstrap room are concluded by one
-        vote: none while either is in flight, failed if either failed, in either
-        queue order."""
-        self.assertEqual(_Stage(_polled_reqs(polls, rooms=(0, 0))).vote(), expected)
+        """Queued transfers sharing a rid and a bootstrap room are released by one
+        request key: none while either is undecided, failed if either failed, in
+        either queue order. Each still votes under its own store key."""
+        stage = _Stage(_polled_reqs(polls, rooms=(0, 0)))
+        self.assertEqual(stage.vote(), expected)
+        first, second = stage.disagg_prefill_transfer_queue
+        self.assertNotEqual(stage.store_key(first), stage.store_key(second))
 
     @parameterized.expand(
         [
@@ -232,9 +322,9 @@ class TestPPTransferReleaseConsensus(CustomTestCase):
     def test_a_consensus_never_concludes_a_retry_queued_after_the_vote(
         self, name, first_poll
     ):
-        """The PP loop votes, then processes batch results, which can queue a retry
-        reusing the rid and start its send, then applies the consensus. The
-        consensus on the earlier transfer leaves the running retry alone."""
+        """The host-channel PP loop votes, then processes batch results, which can
+        queue a retry reusing the rid and start its send, then applies the
+        consensus. The consensus on the earlier transfer leaves the retry alone."""
         (first,) = _polled_reqs((first_poll,), rooms=(0,))
         stage = _Stage([first], retirer=_retirer())
         consensus = stage.vote()
@@ -248,6 +338,156 @@ class TestPPTransferReleaseConsensus(CustomTestCase):
         self.assertEqual(list(stage.disagg_prefill_transfer_queue), [retry])
         retry.disagg_kv_sender.abort.assert_not_called()
         self.assertIsNone(retry.finished_reason)
+
+    def test_stale_votes_never_conclude_a_retry_after_the_release(self):
+        """A retry reusing the rid and the bootstrap room, queued once the earlier
+        transfer was released, votes under a fresh store key: a later stage's old
+        vote, its delete not yet replicated, does not conclude it."""
+        stage0 = _Stage(
+            _polled_reqs((KVPoll.Success,), rooms=(0,)),
+            retirer=_retirer(),
+            num_stages=2,
+        )
+        stage1 = _Stage(
+            _polled_reqs((KVPoll.Success,), rooms=(0,)),
+            retirer=_retirer(),
+            prev_stage=stage0,
+        )
+        stages = (stage0, stage1)
+        old = stage1.vote()
+        self.assertEqual(old, {R0: False})
+        old_key = stage0.store_key(stage0.disagg_prefill_transfer_queue[0])
+        with patch.object(request_retirer, "release_kv_cache") as free:
+            stage0.release(local_poll=KVPoll.Success, consensus=old)
+            # Stage 1 concluded too, but its vote is still in the store.
+            stage1.conclude(local_poll=KVPoll.Success, rids_to_check=old)
+            for stage in stages:
+                self.assertEqual(list(stage.disagg_prefill_transfer_queue), [])
+            self.assertEqual(stage0.maps, [{}, {old_key: 0}])
+            self.assertEqual(stage0._pp_vote_keys, {})
+
+            retries = []
+            for stage, poll in zip(stages, (KVPoll.Success, KVPoll.Transferring)):
+                (retry,) = _polled_reqs((poll,), rooms=(0,))
+                move([retry], stage.disagg_prefill_transfer_queue)
+                retries.append(retry)
+            self.assertEqual(stage1.vote(), {})
+            new_keys = [stage.store_key(r) for stage, r in zip(stages, retries)]
+            self.assertEqual(new_keys[0], new_keys[1])
+            self.assertNotEqual(new_keys[0], old_key)
+            for stage in stages:
+                self.assertEqual(
+                    stage.conclude(local_poll=KVPoll.Success, rids_to_check={}), []
+                )
+        self.assertEqual(free.call_count, 2)
+
+    def test_release_drops_only_the_released_votes_and_slots(self):
+        stage0 = _Stage(
+            _polled_reqs((KVPoll.Success, KVPoll.Success), rooms=(0, 1)),
+            num_stages=2,
+        )
+        stage1 = _Stage(
+            _polled_reqs((KVPoll.Success, KVPoll.Transferring), rooms=(0, 1)),
+            prev_stage=stage0,
+        )
+        consensus = stage1.vote()
+        self.assertEqual(consensus, {R0: False})
+        kept = [
+            stage.store_key(stage.disagg_prefill_transfer_queue[1])
+            for stage in (stage0, stage1)
+        ]
+        for stage in (stage0, stage1):
+            stage.release(local_poll=KVPoll.Success, consensus=consensus)
+            self.assertEqual(
+                [request_key for request_key, _ in stage._pp_vote_keys.values()],
+                [("r0", 1)],
+            )
+        self.assertEqual(stage0.maps, [{kept[0]: 0}, {}])
+        self.assertEqual(kept[0], kept[1])
+
+    def test_failure_after_a_success_vote_wins(self):
+        """An abort after a stage voted success turns its vote into a failure, and
+        a later success poll does not turn it back."""
+        stage0 = _Stage(_polled_reqs((KVPoll.Success,), rooms=(0,)), num_stages=3)
+        stage1 = _Stage(_polled_reqs((KVPoll.Success,), rooms=(0,)), prev_stage=stage0)
+        (last,) = _polled_reqs((KVPoll.Transferring,), rooms=(0,))
+        stage2 = _Stage([last], prev_stage=stage1)
+        self.assertEqual(stage2.vote(), {})
+        stage1.disagg_prefill_transfer_queue[
+            0
+        ].disagg_kv_sender.poll.return_value = KVPoll.Failed
+        last.disagg_kv_sender.poll.return_value = KVPoll.Success
+        self.assertEqual(stage2.vote(), {R0: True})
+        stage1.disagg_prefill_transfer_queue[
+            0
+        ].disagg_kv_sender.poll.return_value = KVPoll.Success
+        self.assertEqual(stage2.vote(), {R0: True})
+
+    def test_every_stage_votes_under_its_own_rank(self):
+        """Three stages: the first decides only once the last one voted too."""
+        stage0 = _Stage(_polled_reqs((KVPoll.Success,), rooms=(0,)), num_stages=3)
+        stage1 = _Stage(_polled_reqs((KVPoll.Success,), rooms=(0,)), prev_stage=stage0)
+        (last,) = _polled_reqs((KVPoll.Transferring,), rooms=(0,))
+        stage2 = _Stage([last], prev_stage=stage1)
+        self.assertEqual(
+            [stage._pp_transfer_votes.rank for stage in (stage0, stage1, stage2)],
+            [0, 1, 2],
+        )
+        self.assertEqual(stage2.vote(), {})
+        key = stage0.store_key(stage0.disagg_prefill_transfer_queue[0])
+        self.assertEqual(key, "transfer|r0|0|1")
+        self.assertEqual(stage0.maps, [{key: 0}, {key: 0}, {}])
+        last.disagg_kv_sender.poll.return_value = KVPoll.Success
+        self.assertEqual(stage2.vote(), {R0: False})
+
+    def test_every_attention_tp_rank_releases_the_same_requests(self):
+        """Under attention TP 2 only rank 0 of a stage votes; PP0 broadcasts its
+        decision, so every rank of every stage frees the same requests alike."""
+        polls = {
+            0: (KVPoll.Success, KVPoll.Success),
+            1: (KVPoll.Success, KVPoll.Failed),
+        }
+        stages: list[list[_Stage]] = []
+        for pp_rank in range(2):
+            broadcast: dict[str, Consensus] = {}
+            stages.append(
+                [
+                    _Stage(
+                        _polled_reqs(polls[pp_rank], rooms=(0, 1)),
+                        prev_stage=stages[0][tp_rank] if stages else None,
+                        num_stages=2,
+                        tp_rank=tp_rank,
+                        tp_size=2,
+                        broadcast=broadcast,
+                    )
+                    for tp_rank in range(2)
+                ]
+            )
+        decisions = [stage.vote() for stage in stages[1]]
+        decisions = [stage.vote() for stage in stages[0]] + decisions
+        self.assertEqual(decisions, [{("r0", 0): False, ("r0", 1): True}] * 4)
+        for pp_stages in stages:
+            self.assertIsNone(pp_stages[1]._pp_transfer_votes)
+        keys = ["transfer|r0|0|1", "transfer|r0|1|2"]
+        self.assertEqual(
+            stages[0][0].maps, [{keys[0]: 0, keys[1]: 0}, {keys[0]: 0, keys[1]: 1}]
+        )
+        for pp_stages, pp_decisions in zip(stages, (decisions[:2], decisions[2:])):
+            for stage, decision in zip(pp_stages, pp_decisions):
+                stage.release(local_poll=KVPoll.Success, consensus=decision)
+                self.assertEqual(_release_checkpoints(stage), [True, False])
+                self.assertEqual(stage._pp_vote_keys, {})
+        self.assertEqual(stages[0][0].maps, [{}, {}])
+
+    def test_first_stage_concludes_once_every_stage_voted(self):
+        """The first stage decides from every stage's vote, and every stage gets
+        that decision in the same iteration, a failure on any stage winning."""
+        stage0 = _Stage(_polled_reqs((KVPoll.Success,), rooms=(0,)), num_stages=2)
+        (later,) = _polled_reqs((KVPoll.Transferring,), rooms=(0,))
+        stage1 = _Stage([later], prev_stage=stage0)
+        self.assertEqual(stage1.vote(), {})
+        later.disagg_kv_sender.poll.return_value = KVPoll.Failed
+        self.assertEqual(stage1.vote(), {R0: True})
 
     def test_unlisted_rid_is_left_in_flight(self):
         stage = _Stage([_req()])
@@ -331,12 +571,13 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
         read. The combined vote frees nothing until both have drained."""
         reqs = [_req(sender=_drain_gated_sender(drained=True)), _req()]
         reqs[1].disagg_kv_sender = _drain_gated_sender()
-        stage0 = _Stage([reqs[0]], retirer=_retirer())
+        stage0 = _Stage([reqs[0]], retirer=_retirer(), num_stages=2)
         stage1 = _Stage([reqs[1]], retirer=_retirer(), prev_stage=stage0)
         with patch.object(request_retirer, "release_kv_cache") as free:
             stage0.conclude(local_poll=KVPoll.Failed, rids_to_check={R0: True})
             stage1.conclude(local_poll=KVPoll.Transferring, rids_to_check={R0: True})
-            self.assertEqual(stage0.vote(), {pp_drain_vote_key(reqs[0]): True})
+            # Stage 1 has not voted yet.
+            self.assertEqual(stage0.vote(), {})
 
             consensus = stage1.vote()
             self.assertEqual(consensus, {})
@@ -346,9 +587,14 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
 
             reqs[1].disagg_kv_sender.drained.return_value = True
             consensus = stage1.vote()
+            self.assertEqual(consensus, {pp_drain_vote_key(reqs[0]): True})
+            # The drain votes under its own key, apart from the transfer's.
+            self.assertEqual(stage0.store_key(reqs[0], "drained"), "drained|r0|0|1")
             for stage in (stage0, stage1):
-                stage.conclude(local_poll=KVPoll.Failed, rids_to_check=consensus)
+                stage.release(local_poll=KVPoll.Failed, consensus=consensus)
+                self.assertEqual(stage._pp_vote_keys, {})
             self.assertEqual([c.args[0] for c in free.call_args_list], reqs)
+            self.assertEqual(stage0.maps, [{}, {}])
 
     def test_retry_reusing_the_rid_neither_frees_nor_waits_on_the_held_abort(self):
         """A client may retry a failed rid once its abort is delivered, while the

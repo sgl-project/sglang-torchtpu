@@ -765,6 +765,53 @@ def _patch_raiden_is_load_back_event_done() -> None:
 _prefill_transfer_finish_from_raiden_patched = False
 
 
+_pp_prefill_row_trace_patched = False
+
+
+def _patch_pp_prefill_row_trace() -> None:
+    """Log each request a PP disaggregated prefill releases with its row-hold
+    phases (launch -> result point -> release), on the first stage's attention
+    rank 0 only, under SGLANG_TPU_PP_PREFILL_ROW_TRACE."""
+    global _pp_prefill_row_trace_patched
+    if _pp_prefill_row_trace_patched or not envs.SGLANG_TPU_PP_PREFILL_ROW_TRACE.get():
+        return
+    _pp_prefill_row_trace_patched = True
+    from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
+    from sglang.srt.managers.req_types import FINISH_ABORT
+    from sglang.srt.runtime_context import get_parallel
+
+    orig = SchedulerDisaggregationPrefillMixin.process_disagg_prefill_transfer_queue
+
+    def process_disagg_prefill_transfer_queue(self, rids_to_check=None):
+        released = orig(self, rids_to_check)
+        parallel = get_parallel()
+        # Only the PP consensus passes rids_to_check.
+        if (
+            rids_to_check is None
+            or not released
+            or not self.pp_group.is_first_rank
+            or parallel.attn_tp_rank != 0
+            or parallel.attn_cp_rank != 0
+        ):
+            return released
+        for req in released:
+            ts = req.time_stats
+            logger.info(
+                "PP prefill row released rid=%s %s: launch->result %.1f ms, "
+                "result->release %.1f ms, hold %.1f ms",
+                req.rid,
+                "aborted" if isinstance(req.finished_reason, FINISH_ABORT) else "ok",
+                1e3 * (ts.prefill_transfer_queue_entry_time - ts.forward_entry_time),
+                1e3 * (ts.completion_time - ts.prefill_transfer_queue_entry_time),
+                1e3 * (ts.completion_time - ts.forward_entry_time),
+            )
+        return released
+
+    SchedulerDisaggregationPrefillMixin.process_disagg_prefill_transfer_queue = (
+        process_disagg_prefill_transfer_queue
+    )
+
+
 def _patch_prefill_transfer_finish_from_raiden() -> None:
     """End the ``prefill_transfer_kv_cache`` stage at raiden's transfer finish
     time instead of the (later) scheduler poll time.
@@ -1008,6 +1055,7 @@ def apply_tpu_patches() -> None:
     _patch_tpu_torch_pallas_register_positional()
     _patch_raiden_is_load_back_event_done()
     _patch_prefill_transfer_finish_from_raiden()
+    _patch_pp_prefill_row_trace()
     _patch_pd_decode_swa_hicache()
     _install_hybrid_linear_hicache()
     _patch_hicache_write_back_copy_ahead()
