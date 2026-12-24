@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers import tp_worker as tp_worker_module
@@ -52,6 +53,7 @@ from sglang_tpu.compilation.compiled_forward_shim import (
     build_bucketers,
     needs_input_logprob,
     reconcile_tpu_batch_limits,
+    warmup_batch_field_pads,
 )
 from sglang_tpu.compilation.decoder_compile_policy import (
     DecoderTpuCompilePolicy,
@@ -433,6 +435,60 @@ class TestZeroPadDim0(CustomTestCase):
         self.assertEqual(out.shape, (5, 4))
         self.assertTrue(torch.equal(out[:3], x))
         self.assertTrue(torch.equal(out[3:], torch.zeros((2, 4), dtype=torch.float32)))
+
+
+class TestWarmupBatchFieldPads(CustomTestCase):
+    def _record_pads(self):
+        """Patch ``_zero_pad_dim0`` to record (live rows, dtype, target) of each
+        pad that adds rows, as the eager program it runs is keyed."""
+        from sglang_tpu.compilation import compiled_forward_shim as shim
+
+        seen = set()
+        original = shim._zero_pad_dim0
+
+        def record(t, target_size):
+            if t.shape[0] < target_size:
+                seen.add((tuple(t.shape), t.dtype, target_size))
+            return original(t, target_size)
+
+        return seen, patch.object(shim, "_zero_pad_dim0", side_effect=record)
+
+    @parameterized.expand([(None,), (4,)])
+    def test_warmup_covers_every_live_count_an_extend_batch_pads(self, extend_bs):
+        """Every pad a served extend batch of 1..cap-1 requests runs on its
+        per-request fields (padded to the extend cap) is one the warm-up ran,
+        with and without a prefill request cap below the largest bucket."""
+        tokens, bs = _bucketer("Token", [64]), _bucketer("Bs", [1, 2, 4, 8])
+        cap = _extend_batch_cap(tokens, bs, extend_bs)
+        self.assertEqual(cap, extend_bs or 8)
+        served, recorder = self._record_pads()
+        with recorder:
+            for real_b in range(1, cap):
+                fb = _forward_batch(4 * real_b, real_b)
+                _pad_forward_batch_inputs(fb, tokens, bs, extend_bs=extend_bs)
+        served = {key for key in served if key[2] == cap}
+        self.assertEqual({key[0][0] for key in served}, set(range(1, cap)))
+        warmed, recorder = self._record_pads()
+        with recorder:
+            warmup_batch_field_pads("cpu", cap, range(1, cap))
+        self.assertLessEqual(served, warmed)
+
+    def test_warmup_pads_each_live_count_from_its_own_buffer(self):
+        """Counts at or past the target pad nothing; each input is a tensor of
+        its own (no view of a larger buffer), as a served field is."""
+        warmed, recorder = self._record_pads()
+        with recorder as pad:
+            warmup_batch_field_pads("cpu", 4, [0, 3, 1, 4, 5, 3])
+        self.assertEqual(
+            warmed,
+            {
+                ((rows,), dtype, 4)
+                for rows in (1, 3)
+                for dtype in (torch.int32, torch.int64)
+            },
+        )
+        for call in pad.call_args_list:
+            self.assertIsNone(call.args[0]._base)
 
 
 class TestPadForwardBatchInputs(CustomTestCase):
