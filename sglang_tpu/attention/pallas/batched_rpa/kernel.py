@@ -908,6 +908,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
         name += "-zrs"
     if cfgs.serve.kv_cache_row0 is not None:
         name += f"-row{cfgs.serve.kv_cache_row0}"
+    if cfgs.serve.kv_cache_row_dynamic:
+        name += "-rowd"
     return name
 
 
@@ -945,6 +947,7 @@ def rpa_kernel(
     lse_hbm: jax.Array | None = None,
     cp_rank: jax.Array | None = None,
     kv_lens_global: jax.Array | None = None,
+    kv_cache_row0: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Perform batched ragged paged attention with scheduler data.
 
@@ -973,6 +976,8 @@ def rpa_kernel(
             return_lse, else None. Lane g holds aligned q head g.
         cp_rank: [1] with cp_group_size, else None.
         kv_lens_global: [max_num_seqs] with cp_group_size, else None.
+        kv_cache_row0: scalar with serve.kv_cache_row_dynamic, else None. First kv
+            cache row (axis 1) of this call's 2 * num_kv_heads rows.
 
     Returns:
         out: [max_num_tokens, num_q_heads, head_dim]. Output of self attention.
@@ -1117,6 +1122,13 @@ def rpa_kernel(
 
         _run()
 
+    if cfgs.serve.kv_cache_row_dynamic != (kv_cache_row0 is not None):
+        raise ValueError("kv_cache_row0 is passed exactly with kv_cache_row_dynamic.")
+    if kv_cache_row0 is not None:
+        # Rides behind the page table (entry num_page_indices): no new operand, and
+        # the row offset stays out of the kernel's constants.
+        row0 = jnp.asarray(kv_cache_row0, page_indices.dtype).reshape(1)
+        page_indices = jnp.concatenate([page_indices, row0])
     scalar_prefetches = (cu_q_lens, kv_lens, page_indices)
     kernel = ragged_paged_attention_pipeline
     if cfgs.serve.cp_group_size is None:

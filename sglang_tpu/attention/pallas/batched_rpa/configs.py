@@ -122,6 +122,7 @@ OPT_IN_SERVE_DEFAULTS = {
     "transposed_out_tok": False,
     "guard_new_kv": False,
     "kv_cache_row0": None,
+    "kv_cache_row_dynamic": False,
     "skip_zero_roll_stitch": False,
     "out_head_norm_eps": None,
 }
@@ -182,6 +183,10 @@ class ServingConfigs:
     # SEQ_ALONG_LANE: this call covers kv cache rows [kv_cache_row0, kv_cache_row0 +
     # 2 * num_kv_heads) of a larger pool, read and written in place (head-group calls).
     kv_cache_row0: int | None = None
+    # As kv_cache_row0, but the first row is rpa_kernel's run-time kv_cache_row0
+    # operand: the head-group calls of a layer then share one kernel instead of one
+    # per group.
+    kv_cache_row_dynamic: bool = False
     # SEQ_ALONG_LANE multi-row q blocks: skip the new-KV stitch when its roll is 0
     # (new keys already in place, e.g. page-aligned chunks); exact.
     skip_zero_roll_stitch: bool = False
@@ -200,11 +205,15 @@ class ServingConfigs:
         if (self.skip_pad_q or self.transposed_tri) and not self.no_max:
             raise ValueError("skip_pad_q and transposed_tri need no_max.")
         if (
-            self.kv_cache_row0 is not None or self.skip_zero_roll_stitch
+            self.kv_cache_row0 is not None
+            or self.kv_cache_row_dynamic
+            or self.skip_zero_roll_stitch
         ) and self.kv_layout != KVLayout.SEQ_ALONG_LANE:
             raise ValueError(
                 "kv_cache_row0 and skip_zero_roll_stitch need SEQ_ALONG_LANE."
             )
+        if self.kv_cache_row_dynamic and self.kv_cache_row0 is not None:
+            raise ValueError("kv_cache_row_dynamic excludes a static kv_cache_row0.")
         if self.kv_cache_row0 is not None and (
             self.kv_cache_row0 < 0 or self.kv_cache_row0 % 2
         ):
@@ -661,7 +670,7 @@ class RpaConfigs:
                     f" tile alignment, but got {self.serve.page_size=}"
                 )
             kv_rows = self.model.num_kv_heads * 2
-            if self.serve.kv_cache_row0 is not None:
+            if self.serve.kv_cache_row0 is not None or self.serve.kv_cache_row_dynamic:
                 if kv_cache.ndim != 5 or kv_cache.shape[1] < self.kv_cache_row_end:
                     raise ValueError(
                         f"Expected {kv_cache.shape=} to hold kv cache rows"

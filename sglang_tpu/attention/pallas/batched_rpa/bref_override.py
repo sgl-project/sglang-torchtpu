@@ -84,13 +84,16 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
             },
         )
 
-    @property
-    def hbm_rows(self) -> slice | pl.Slice:
+    def hbm_rows(self, page_indices_ref: jax.Ref) -> slice | pl.Slice:
         """The kv cache rows (axis 1) this call reads and writes."""
+        rows = self.cfgs.model.num_kv_heads * 2
+        if self.cfgs.serve.kv_cache_row_dynamic:
+            # rpa_kernel appends the run-time first row to the page table operand.
+            return pl.ds(page_indices_ref[self.cfgs.serve.num_page_indices], rows)
         row0 = self.cfgs.serve.kv_cache_row0
         if row0 is None:
             return slice(None)
-        return pl.ds(row0, self.cfgs.model.num_kv_heads * 2)
+        return pl.ds(row0, rows)
 
     def copy_in(
         self,
@@ -102,7 +105,7 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         slot = self.current_copy_in_slot
         sem = self.sem_recvs.at[slot]
         block_idx = jnp.maximum(grid_indices[0], 0)
-        rows = self.hbm_rows
+        rows = self.hbm_rows(page_indices_ref)
 
         vmem_dst_lane = self.window_ref.at[slot]
         for b in range(self.cfgs.batch_size):
@@ -164,7 +167,7 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         slot = self.current_copy_out_slot
         sem = self.sem_sends.at[slot]
         block_idx = grid_indices[0]
-        rows = self.hbm_rows
+        rows = self.hbm_rows(page_indices_ref)
 
         vmem_src_lane = self.window_ref.at[slot]
         for b in range(self.cfgs.batch_size):

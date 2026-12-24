@@ -145,7 +145,7 @@ def build_stage(
                         pages,
                         cu_q,
                         dist,
-                        head0=2 * KV_GROUP * g,
+                        jnp.int32(2 * KV_GROUP * g),
                         num_q_heads=KV_GROUP * gq,
                         sm_scale=ATTN_SCALE,
                         sliding_window=WINDOW if swa else None,

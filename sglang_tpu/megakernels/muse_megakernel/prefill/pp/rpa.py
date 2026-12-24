@@ -17,7 +17,6 @@ from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa as sprpa
 @functools.partial(
     jax.jit,
     static_argnames=(
-        "head0",
         "num_q_heads",
         "sm_scale",
         "sliding_window",
@@ -34,8 +33,8 @@ def rpa_group(
     page_indices: jax.Array,
     cu_q_lens: jax.Array,
     distribution: jax.Array,
+    head0: jax.Array,
     *,
-    head0: int,
     num_q_heads: int,
     sm_scale: float,
     sliding_window: int | None,
@@ -49,7 +48,8 @@ def rpa_group(
       q: [Hkv, T, G / pack, pack, D128] bf16 in the kernel's layout (pad lanes zero).
       kvn: [2 * Hkv, D / kv_pack, kv_pack, Tp] new K / V (sptp rpa.new_kv's layout).
       kv_cache: the layer's whole pool [pages, 2 * num_kv_heads, D / kv_pack, kv_pack, page].
-      head0: first kv cache row (axis 1) of the group, 2 * its first KV head.
+      head0: first kv cache row (axis 1) of the group, 2 * its first KV head. A run-time
+        scalar, so the groups of a layer share one kernel.
       num_q_heads: q heads of this group (Hkv * G).
       blocks: prefill (bq, bkv).
       skip_zero_roll_stitch: skip the new-KV stitch of blocks whose roll is 0 (exact).
@@ -83,7 +83,7 @@ def rpa_group(
         cfgs,
         serve=dataclasses.replace(
             cfgs.serve,
-            kv_cache_row0=head0,
+            kv_cache_row_dynamic=True,
             skip_zero_roll_stitch=skip_zero_roll_stitch,
             out_head_norm_eps=out_head_norm_eps,
         ),
@@ -122,5 +122,6 @@ def rpa_group(
         lse_hbm=None,
         cp_rank=None,
         kv_lens_global=None,
+        kv_cache_row0=head0,
     )
     return o, kv_cache
