@@ -240,6 +240,9 @@ class RaidenKVCacheGroups:
     # one), are SEQ_ALONG_LANE; the pipeline transfer slices heads by them.
     target_seq_along_lane: bool = False
     draft_seq_along_lane: Optional[bool] = None
+    # Pool-reported sliding window when the scheduler has no paged SWA allocator
+    # (e.g. --enable-encoder-swa-bounded-replay keeps SWA in a request window).
+    sliding_window_size: Optional[int] = None
 
 
 def _is_seq_along_lane_pool(pool: Optional[KVCache]) -> bool:
@@ -504,6 +507,16 @@ def get_raiden_kv_caches(
             draft = list(draft_groups.swa if draft_is_swa else draft_groups.full)
             draft_swa_sidecar = groups.unified_swa_pool.draft_swa_sidecar
             _assert_root_buffers("unified draft KV", draft)
+        elif hasattr(pool, "raiden_full_buffers"):
+            if draft_groups.full:
+                raise RuntimeError(
+                    "Raiden DSV4.1 draft KV transfer supports SWA-only drafts; "
+                    f"got {len(draft_groups.full)} full-attention draft buffers."
+                )
+            draft_is_swa = bool(draft_groups.swa)
+            draft = list(draft_groups.swa)
+            _assert_root_buffers("DSV4.1 draft SWA KV", draft)
+            _assert_tpu_page_tile_aligned("DSV4.1 draft SWA KV", draft)
         else:
             num_draft_full, num_draft_swa = (
                 len(draft_groups.full),
@@ -545,6 +558,14 @@ def get_raiden_kv_caches(
         _assert_tpu_page_tile_aligned("DSV4.1 pair state", state)
         state_type = StateType.DSV4_REQUEST_STATE
         state_max_blocks = int(getattr(pool, "raiden_state_max_blocks", 1))
+        if (
+            draft_pool is not None
+            and state
+            and getattr(draft_pool, "swa_valid_from", None) is not None
+            and hasattr(draft_pool, "pack_swa_valid_from")
+        ):
+            read_state_meta = draft_pool.pack_swa_valid_from
+            write_state_meta = draft_pool.unpack_swa_valid_from
     elif isinstance(pool, DSV4TPUTokenToKVPool):
         state = [
             p.state_buffer
@@ -582,7 +603,7 @@ def get_raiden_kv_caches(
         ("full KV", paged_full),
         ("SWA KV", swa),
         ("GDN state", state),
-        ("unified draft KV", draft),
+        ("draft KV", draft),
     ):
         block_counts = {int(buf.shape[0]) for buf in group}
         if len(block_counts) > 1:
@@ -590,6 +611,12 @@ def get_raiden_kv_caches(
                 f"Raiden requires uniform {name} block counts; got "
                 f"{sorted(block_counts)}"
             )
+    sliding_window_size = (
+        getattr(pool, "sliding_window", None)
+        or getattr(pool, "sliding_window_size", None)
+        or getattr(draft_pool, "sliding_window", None)
+        or getattr(draft_pool, "sliding_window_size", None)
+    )
     return RaidenKVCacheGroups(
         full=full,
         swa=swa,
@@ -618,4 +645,7 @@ def get_raiden_kv_caches(
         seq_along_lane=target_seq_along_lane or bool(draft_seq_along_lane),
         target_seq_along_lane=target_seq_along_lane,
         draft_seq_along_lane=draft_seq_along_lane,
+        sliding_window_size=(
+            int(sliding_window_size) if sliding_window_size is not None else None
+        ),
     )

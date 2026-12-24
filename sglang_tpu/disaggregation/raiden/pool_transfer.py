@@ -117,7 +117,8 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
     SEQ_ALONG_LANE; the PD hidden pool is always fused. The state pools
     (state_pools) follow the KV pools.
     """
-    target_sal, draft_sal = groups.target_seq_along_lane, groups.draft_seq_along_lane
+    target_sal = bool(getattr(groups, "target_seq_along_lane", False))
+    draft_sal = getattr(groups, "draft_seq_along_lane", None)
     if draft_sal is not None and draft_sal != target_sal:
         raise NotImplementedError(
             "Raiden pipeline transfer needs the draft and target KV pools in one "
@@ -805,10 +806,15 @@ class RaidenPoolTransfer:
         manager = self.manager
         if manager.attn_cp_size != 1:
             raise ValueError("Raiden pipeline transfer requires attention CP=1")
-        if self.producer and manager.attn_tp_size == 1 and manager.pp_size <= 1:
-            raise ValueError(
-                "Raiden pipeline transfer requires a pipeline producer with "
-                "attention TP=1, or a tensor-parallel one"
+        # Each attention-DP rank of a prefill is a producer of its own: it holds
+        # its requests' KV whole, hosts its own controller, and the decode
+        # hears only the rank that served the request (the common rank
+        # mapping). A pipeline of attention-DP ranks has no such mapping.
+        if self.producer and manager.attn_dp_size > 1 and manager.pp_size > 1:
+            raise NotImplementedError(
+                "Raiden pipeline transfer does not move from a pipeline-parallel "
+                "prefill with attention DP; run the prefill with --pp-size 1 or "
+                "without --enable-dp-attention"
             )
         if manager.attn_tp_size != 1 and manager.pp_size != 1 and not self.producer:
             raise ValueError(

@@ -20,7 +20,9 @@ from sglang_tpu.hooks.all_gather_via_all_reduce import (
 )
 from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
 from sglang_tpu.hooks.attn_tp import device_supports_input_scattered
+from sglang_tpu.hooks.compile_boundaries import hook_specs as compile_boundary_hooks
 from sglang_tpu.hooks.cpu_pinning import bind_rank_cpu_set, pin_scheduler_main_thread
+from sglang_tpu.hooks.dflash_draft_tokens import hook_specs as dflash_draft_tokens_hooks
 from sglang_tpu.hooks.dflash_mla import (
     dflash_mla_head_dims,
     select_dflash_mla_attention,
@@ -118,6 +120,9 @@ from sglang_tpu.hooks.profiler_options import (
 )
 from sglang_tpu.hooks.qsa_dense import hook_specs as qsa_dense_hooks
 from sglang_tpu.hooks.qwen3_5 import hook_specs as qwen3_5_hooks
+from sglang_tpu.hooks.qwen3_moe_qk_norm_rope import (
+    hook_specs as qwen3_moe_qk_norm_rope_hooks,
+)
 from sglang_tpu.hooks.qwen4_ngram_shift import hook_specs as qwen4_ngram_shift_hooks
 from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
 from sglang_tpu.hooks.raiden_trace_request_ids import (
@@ -131,6 +136,7 @@ from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred, sampler_sync_undeferred
 from sglang_tpu.hooks.spec_worker import consult_in_tree_platform_worker
+from sglang_tpu.hooks.step_span_batch_stats import append_batch_stats_to_step_span
 from sglang_tpu.hooks.step_span_request_ids import append_request_ids_to_step_span
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
 from sglang_tpu.hooks.twolevel_allreduce import all_reduce as twolevel_all_reduce
@@ -553,6 +559,11 @@ HOOKS: list[tuple] = [
         start_tpu_profile_with_options,
         HookType.AROUND,
     ),
+    (
+        "sglang.srt.observability.profile_utils.build_step_span_name",
+        append_batch_stats_to_step_span,
+        HookType.AFTER,
+    ),
 ]
 
 HOOKS.extend(dsv4_hooks())
@@ -601,6 +612,12 @@ HOOKS.extend(expert_location_hooks())
 
 HOOKS.extend(qwen3_5_hooks())
 HOOKS.extend(gpt_oss_bf16_ep_hooks())
+
+HOOKS.extend(compile_boundary_hooks())
+
+HOOKS.extend(qwen3_moe_qk_norm_rope_hooks())
+
+HOOKS.extend(dflash_draft_tokens_hooks())
 
 _registered = False
 

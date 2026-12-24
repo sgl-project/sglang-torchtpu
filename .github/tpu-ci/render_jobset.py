@@ -181,8 +181,8 @@ def main():
         help="KSA for the pod; Workload Identity uses it to read weights from GCS.",
     )
     ap.add_argument("--name", default="")  # multi-host run label
-    # SGLANG_PLATFORM for the pods: tpu (mode A, in-tree) or tpu_oot (mode B, plugin).
-    ap.add_argument("--platform", choices=("tpu", "tpu_oot"), default="tpu")
+    # SGLANG_PLATFORM for the pods: tpu_oot (mode B, plugin) or tpu (mode A, in-tree).
+    ap.add_argument("--platform", choices=("tpu", "tpu_oot"), default="tpu_oot")
     ap.add_argument("--dir", default=".github/tpu-ci")
     ap.add_argument("--tests-dir", default="test/registered")
     ap.add_argument(
@@ -256,10 +256,6 @@ def main():
             ap.error("P/D mode needs both --pd-prefill-hosts and --pd-decode-hosts")
         if not a.exec_cmd:
             ap.error("P/D mode needs --exec")
-        if a.platform != "tpu":
-            ap.error(
-                "P/D mode runs mode A only; jobset-tpu-pd.yaml pins SGLANG_PLATFORM=tpu"
-            )
         # The pod script announces --files and reports the run's verdict against
         # them in TIMINGS format, which is the only thing that gives a P/D run a
         # test name on the dashboard. Without it the run lands there named after
@@ -299,6 +295,7 @@ def main():
         pvc = a.weights_pvc
         vals = {
             "IMAGE": a.image,
+            "PLATFORM": a.platform,
             "ACTIVE_DEADLINE": str(_PD_ACTIVE_DEADLINE),
             "EXEC_CMD": a.exec_cmd,
             "TEST_FILES": a.files,

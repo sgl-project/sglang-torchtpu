@@ -2298,26 +2298,6 @@ class KimiK3DeltaAttention(nn.Module):
             self.A_log.detach().reshape(-1).clone(), requires_grad=False
         )
         self.attn.dt_bias = self.dt_bias
-        # The kernel reads one packed f32 copy of conv / dt_bias / A_log, so
-        # dt_bias is copied too. The packed operand has no conv bias, and
-        # qkv_conv1d is built without one.
-        assert self.attn.bias is None, "packed KDA weights carry no conv bias"
-        self.attn.packed_kernel_weights = self._pack_tpu_kda_weights()
-
-    def _pack_tpu_kda_weights(self) -> torch.Tensor:
-        """conv, dt_bias and A_log in one f32 operand (kda_layout): XLA stages
-        every small kernel operand with its own copy."""
-        from sglang_tpu.kda_layout import pack_kda_weights
-
-        attn = self.attn
-        packed = pack_kda_weights(
-            attn.conv_weights,
-            attn.dt_bias,
-            attn.A_log,
-            attn.num_v_heads,
-            attn.head_k_dim,
-        )
-        return packed.to(attn.conv_weights.device)
 
     def _merge_kda_inproj_weights_hip(self) -> bool:
         """ROCm only: append the [f_a | b] tail to the wide [q,k,v,g] buffer so
@@ -4171,10 +4151,10 @@ class KimiK3LinearForCausalLM(nn.Module):
                 layer.self_attn.indexer.prepare_merged_k_gate()
                 layer.self_attn.indexer.tp_split_min_rows = 1024
         if _is_tpu and self.config.linear_layer_ids:
-            # The TPU KDA kernel reads copies of the conv weight, dt_bias and
-            # A_log made by _bind_tpu_attn_weights (packed_kernel_weights);
+            # The TPU KDA kernel reads a packed copy of the conv weight, dt_bias
+            # and A_log that _bind_tpu_attn_weights bound (packed_kernel_weights);
             # writes that skip post-load (load_format="direct", custom loaders)
-            # would leave them stale. The updater's derived-cache guard rejects
+            # would leave it stale. The updater's derived-cache guard rejects
             # every update path. Published on the model from the config so every
             # PP stage rejects alike, with or without KDA layers.
             self._derived_weight_cache_error = (
@@ -4302,32 +4282,6 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 config.text_config,
                 quant_config,
                 prefix=language_prefix,
-            )
-
-        # Compile the language model with its logits processor; the vision
-        # tower and the multimodal embed merge stay eager. The text-only entry
-        # (KimiK3LinearForCausalLM) keeps the generic decoder policy.
-        if _is_tpu and self.language_model is not None:
-            graph = get_exec().graph
-            if graph.enable_torch_compile and (
-                graph.tpu_compile_tracer == "direct" or get_parallel().pp_size > 1
-            ):
-                # Fail before the weight load: the shared VL policy has no
-                # later-stage warmup and no input_ids-only direct-tracer key.
-                raise ValueError(
-                    "Kimi-K3's multimodal model does not support pipeline "
-                    "parallelism or --tpu-compile-tracer direct with "
-                    "--enable-torch-compile on TPU yet."
-                )
-            from sglang.srt.compilation.support_torch_compile import (
-                support_torch_compile,
-            )
-            from sglang_tpu.compilation.decoder_compile_policy import (
-                KimiK3VLDecoderTpuCompilePolicy,
-            )
-
-            support_torch_compile(
-                self.language_model, policy=KimiK3VLDecoderTpuCompilePolicy
             )
 
     @property

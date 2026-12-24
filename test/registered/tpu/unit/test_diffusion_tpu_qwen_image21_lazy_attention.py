@@ -12,7 +12,6 @@ that leaks into the softmax fails the case.
 
 import importlib.util
 import os
-import types
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -97,7 +96,7 @@ def _pair(ring_step, q, kp, vp, k, v, prefix_real, target_real):
 
 class TestLazySteps(CustomTestCase):
     def setUp(self):
-        tpu_info = types.SimpleNamespace(vmem_capacity_bytes=64 << 20)
+        tpu_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
         for target in (
             patch.object(pl, "pallas_call", _interpret_call),
             patch.object(pltpu, "get_tpu_info", lambda: tpu_info),
