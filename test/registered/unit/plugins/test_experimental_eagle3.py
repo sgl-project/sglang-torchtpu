@@ -23,6 +23,7 @@ from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation.bucketer import Bucketer
+from sglang_tpu.compilation.compiled_forward_shim import in_model_forward_active
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.eagle_worker_tpu import TpuEagleWorker
 from sglang_tpu.envs import envs
@@ -1158,6 +1159,16 @@ class TestExperimentalEagle3(CustomTestCase):
             top_ks=None,
             rng_step=None,
         )
+
+    def test_fused_draft_restores_forward_context_on_error(self):
+        def fail(calls):
+            self.assertTrue(in_model_forward_active())
+            raise RuntimeError("draft failed")
+
+        drafter, _ = self._fused_drafter(fail)
+        with self.assertRaisesRegex(RuntimeError, "draft failed"):
+            self._run_fused(drafter)
+        self.assertFalse(in_model_forward_active())
 
     def test_fused_draft_runs_as_a_decode_program(self):
         """The fused draft guards on is_extend_in_batch; a stale True from the last

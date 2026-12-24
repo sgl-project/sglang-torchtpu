@@ -104,6 +104,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_RAIDEN_DMA_TIMEOUT_S",
         # Multi-host discovery port, derived from --dist-init-addr per launch.
         "SGLANG_TPU_TOPOLOGY_BOOTSTRAP_PORT",
+        # DP replicas use this port only for rendezvous; it can change each launch.
+        "SGLANG_TPU_DP_SESSION_PORT",
         # Which vision shapes are precompiled; each shape is in its graph.
         "SGLANG_TPU_VIT_MAX_PRECOMPILE_PATCHES",
         "SGLANG_TPU_VIT_NUM_PRECOMPILE_BUCKETS",

@@ -41,6 +41,8 @@ class _FakeReq(FakeReq):
             skip_special_tokens=True,
             spaces_between_special_tokens=True,
             no_stop_trim=False,
+            stop_strs=[],
+            stop_regex_strs=[],
         )
         self.output_ids = []
         self.output_ids_through_stop = []
@@ -54,7 +56,9 @@ class _FakeReq(FakeReq):
         self.retraction_count = 0
         self.request_stats_retraction_count = None
         self.time_stats = SimpleNamespace(
-            prefill_finished_time=0.0, enable_metrics=False
+            prefill_finished_time=0.0,
+            decode_prebuilt_finish_time=0.0,
+            enable_metrics=False,
         )
         self.weight_version_events = []
         self.prefill_weight_versions = None

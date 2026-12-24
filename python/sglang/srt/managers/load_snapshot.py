@@ -51,12 +51,14 @@ import logging
 import mmap
 import os
 import struct
+import threading
 from contextlib import contextmanager
 from typing import Iterator, Optional
 
 import msgspec
 import msgspec.msgpack
 import msgspec.structs
+import zmq
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import num_input_tokens, tokenized_requests
@@ -119,10 +121,12 @@ def zmq_reader_owner(caller: str) -> bool:
         launches schedulers and waits -> nobody owns it.
       - dp_size == 1: no DataParallelController exists -> tokenizer-side owner
         owns it.
-      - dp_size > 1, load-aware method: DataParallelController polls on every
-        dispatch via refresh_load_budget() -> DataParallelController owns it.
-      - dp_size > 1, round-robin / other: DataParallelController never reads
-        load data -> tokenizer-side owner owns it (polls on /v1/loads calls).
+      - dp_size > 1, load-aware method: DataParallelController owns it.
+      - dp_size > 1, round-robin / other: tokenizer-side owner owns it.
+
+    The owner's ``ZmqShmLoadSnapshotReader`` runs a background daemon thread
+    that pumps incoming snapshots into SHM immediately, so SHM stays fresh
+    whether or not requests are being dispatched.
 
     The tokenizer-side owner is the ``"MultiTokenizerRouter"`` caller in
     multi-tokenizer mode, otherwise the ``"TokenizerManager"`` caller. Which of
@@ -879,92 +883,121 @@ class ShmLoadSnapshotReader:
 class ZmqShmLoadSnapshotReader:
     """Receives snapshots via zmq PULL from writers, writes to SHM, reads from SHM.
 
-    Transparently wraps a ShmLoadSnapshotReader.  Every read() / read_all()
-    first drains the PULL socket into SHM so callers always see fresh data.
+    A background daemon thread owns the PULL socket exclusively and pumps
+    incoming snapshots straight into SHM as they arrive, so SHM stays fresh
+    even when the owner process is idle and no caller ever needs to poll.
     """
 
+    _RECV_TIMEOUT_MS = 100
+
     def __init__(self, endpoint: str, shm_path: str, dp_size: int):
-        import zmq as _zmq
-
-        self._zmq = _zmq
-        self._ctx = _zmq.Context.instance()
-        self._socket = self._ctx.socket(_zmq.PULL)
-        if is_zmq_endpoint_ipv6(endpoint):
-            self._socket.setsockopt(_zmq.IPV6, 1)
-        self._socket.setsockopt(_zmq.LINGER, 0)
-        self._socket.setsockopt(_zmq.CONFLATE, 1)
-        if endpoint.startswith("tcp://"):
-            restrict_zmq_peers(self._ctx, self._socket)
-        self._socket.bind(endpoint)
-
         self._endpoint = endpoint
         self._shm_path = shm_path
         self.dp_size = dp_size
         self._shm_reader = ShmLoadSnapshotReader(shm_path, dp_size)
-        self._shm_writers: dict[int, ShmLoadSnapshotWriter] = {}
 
-    def _poll(self) -> None:
-        """Drain zmq messages and write latest per dp_rank to SHM."""
-        latest: dict[int, LoadSnapshot] = {}
-        while True:
-            try:
-                data = self._socket.recv(self._zmq.NOBLOCK)
-            except self._zmq.Again:
-                break
-            try:
-                snapshot = snapshot_decoder.decode(data)
-                if 0 <= snapshot.dp_rank < self.dp_size:
-                    latest[snapshot.dp_rank] = snapshot
-            except Exception as e:
-                logger.warning("load snapshot zmq decode failed: %s", e)
+        self._stop = threading.Event()
+        self._ready = threading.Event()
+        self._init_error: Optional[BaseException] = None
+        self._thread = threading.Thread(
+            target=self._run,
+            name="load-snapshot-zmq-pump",
+            daemon=True,
+        )
+        self._thread.start()
+        self._ready.wait()
+        if self._init_error is not None:
+            self._shm_reader.close()
+            raise self._init_error
 
-        for dp_rank, snapshot in latest.items():
-            if dp_rank not in self._shm_writers:
-                self._shm_writers[dp_rank] = ShmLoadSnapshotWriter(
-                    self._shm_path, self.dp_size, dp_rank
-                )
-            try:
-                self._shm_writers[dp_rank].write(snapshot)
-            except Exception as e:
-                logger.warning(
-                    "load snapshot shm write failed for rank %d: %s", dp_rank, e
-                )
+    def _run(self) -> None:
+        sock = None
+        shm_writers: dict[int, ShmLoadSnapshotWriter] = {}
+        try:
+            ctx = zmq.Context.instance()
+            sock = ctx.socket(zmq.PULL)
+            if is_zmq_endpoint_ipv6(self._endpoint):
+                sock.setsockopt(zmq.IPV6, 1)
+            sock.setsockopt(zmq.LINGER, 0)
+            sock.setsockopt(zmq.CONFLATE, 1)
+            sock.setsockopt(zmq.RCVTIMEO, self._RECV_TIMEOUT_MS)
+            if self._endpoint.startswith("tcp://"):
+                restrict_zmq_peers(ctx, sock)
+            sock.bind(self._endpoint)
+        except BaseException as e:
+            self._init_error = e
+            if sock is not None:
+                sock.close()
+            self._ready.set()
+            return
 
-    def fileno(self) -> int:
-        """Edge-triggered fd that becomes readable when zmq messages arrive.
+        self._ready.set()
+        try:
+            while not self._stop.is_set():
+                try:
+                    data = sock.recv()
+                except zmq.Again:
+                    continue
+                except zmq.ZMQError as e:
+                    if self._stop.is_set() or e.errno == zmq.ETERM:
+                        break
+                    logger.warning("load snapshot zmq recv failed: %s", e)
+                    continue
 
-        Lets an owner process register the reader with an event loop and drain
-        it via ``poll()`` instead of polling on a timer.
-        """
-        return self._socket.getsockopt(self._zmq.FD)
+                latest: dict[int, LoadSnapshot] = {}
+                self._decode_into(data, latest)
+                while not self._stop.is_set():
+                    try:
+                        more = sock.recv(zmq.NOBLOCK)
+                    except zmq.Again:
+                        break
+                    except zmq.ZMQError:
+                        break
+                    self._decode_into(more, latest)
 
-    def poll(self) -> None:
-        """Drain the zmq PULL socket into SHM.
+                for dp_rank, snapshot in latest.items():
+                    try:
+                        if dp_rank not in shm_writers:
+                            shm_writers[dp_rank] = ShmLoadSnapshotWriter(
+                                self._shm_path, self.dp_size, dp_rank
+                            )
+                        shm_writers[dp_rank].write(snapshot)
+                    except Exception as e:
+                        logger.warning(
+                            "load snapshot shm write failed for rank %d: %s",
+                            dp_rank,
+                            e,
+                        )
+        finally:
+            for w in shm_writers.values():
+                w.close()
+            shm_writers.clear()
+            sock.close()
+            if self._endpoint.startswith("ipc://"):
+                try:
+                    os.unlink(self._endpoint[len("ipc://") :])
+                except OSError:
+                    pass
 
-        Public entry point so an owner process (e.g. MultiTokenizerRouter) can
-        keep SHM fresh without touching internals.
-        """
-        self._poll()
+    def _decode_into(self, data: bytes, latest: dict[int, LoadSnapshot]) -> None:
+        try:
+            snapshot = snapshot_decoder.decode(data)
+            if 0 <= snapshot.dp_rank < self.dp_size:
+                latest[snapshot.dp_rank] = snapshot
+        except Exception as e:
+            logger.warning("load snapshot zmq decode failed: %s", e)
 
     def read(self, dp_rank: int) -> Optional[LoadSnapshot]:
-        self._poll()
         return self._shm_reader.read(dp_rank)
 
     def read_all(self) -> list[LoadSnapshot]:
-        self._poll()
         return self._shm_reader.read_all()
 
     def close(self) -> None:
-        for w in self._shm_writers.values():
-            w.close()
-        self._shm_writers.clear()
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
         self._shm_reader.close()
-        self._socket.close()
-        if self._endpoint.startswith("ipc://"):
-            try:
-                os.unlink(self._endpoint[len("ipc://") :])
-            except OSError:
-                pass
 
 
 # ---------------------------------------------------------------------------

@@ -264,11 +264,20 @@ def test_real_server_args_are_keyed_by_field_without_the_bundle_flags():
     from sglang.srt.server_args import ServerArgs
 
     def server_args(**overrides):
-        fields = dict(model_path="/mnt/ckpt", tp_size=16, port=30000, host="10.0.0.1")
+        fields = dict(
+            model_path="/mnt/ckpt",
+            tp_size=16,
+            port=30000,
+            host="10.0.0.1",
+            enable_metrics=True,
+            metrics_server_port=9090,
+        )
         return ServerArgs(**{**fields, **overrides})
 
     seed = server_args(unsafe_save_torch_compile_bundle="/dev/shm/c/lowered")
-    consumer = server_args(unsafe_load_torch_compile_bundle="/dev/shm/c/lowered")
+    consumer = server_args(
+        unsafe_load_torch_compile_bundle="/dev/shm/c/lowered", metrics_server_port=9091
+    )
     fields = {field.name for field in msgspec.structs.fields(seed)}
 
     keyed, unstable = cache.keyed_server_args(seed)

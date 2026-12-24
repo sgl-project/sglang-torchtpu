@@ -1,7 +1,7 @@
 """DFlash drafter: one block forward, each draft read off the target lm_head on its own.
 
 draft: d_j ~ softmax(lm_head(h_j) / T) independently per row, so q_j is that
-       softmax; greedy drafts are the in-graph argmax (sample_draft_tokens_tpu).
+       softmax; greedy drafts are the in-graph argmax (hooks.dflash_draft_tokens).
 DFlash2 instead walks its candidate selector (models/dflash2.py): q_j is the
        softmax over the K candidates of the row d_{j-1} selects, -inf elsewhere.
 

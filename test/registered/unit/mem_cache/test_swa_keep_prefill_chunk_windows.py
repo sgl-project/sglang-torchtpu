@@ -38,8 +38,8 @@ class PrefillWorld(KVWorld):
     every chunk, decode steps (one KV slot per token), release_kv_cache at the
     finish. Every slot gets the cold value of its token."""
 
-    def __init__(self, *, keep: bool, full_tokens=8192, swa_tokens=4096):
-        super().__init__(full_tokens=full_tokens, swa_tokens=swa_tokens)
+    def __init__(self, *, keep: bool, full_tokens=8192, swa_tokens=4096, **kwargs):
+        super().__init__(full_tokens=full_tokens, swa_tokens=swa_tokens, **kwargs)
         self.keep = keep
 
     def _env(self):

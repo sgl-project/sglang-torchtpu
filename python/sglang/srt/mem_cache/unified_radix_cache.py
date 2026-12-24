@@ -1784,6 +1784,7 @@ class UnifiedRadixCache(BasePrefixCache):
             priority=req.priority or 0,
             session_id=req.session_id,
             rotation_base=req.kv_rotation_base,
+            anchor_node_id=req.last_node if req.kv.cache_protected_len > 0 else None,
         )
         effective_cache_len = len(token_ids)
         for comp in self._components_tuple:
