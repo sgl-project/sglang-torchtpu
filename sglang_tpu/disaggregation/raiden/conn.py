@@ -544,6 +544,20 @@ class RaidenKVManager(
                 page_bytes * self._unified_swa_pool.layout.num_swa_groups
                 + (draft_bytes if self._draft_is_swa else 0)
             )
+        elif self._swa_kv_caches and not kv_caches.state:
+            # Single source of truth for hybrid SWA pools: kv_caches.swa holds
+            # every SWA layer moved on the wire (target SWA plus any draft SWA
+            # appended in raiden/common.py), whereas kv_args.state_item_lens
+            # omits draft SWA layers.
+            self.state_item_lens_sum = sum(
+                int(buf[0].nbytes) for buf in self._swa_kv_caches
+            )
+        elif kv_caches.num_draft_swa > 0:
+            draft_swa_bytes = sum(
+                int(buf[0].nbytes)
+                for buf in self._swa_kv_caches[-kv_caches.num_draft_swa :]
+            )
+            self.state_item_lens_sum += draft_swa_bytes
         self._state_kv_caches = tuple(kv_caches.state)
         self._state_type = kv_caches.state_type
         self._state_max_blocks = kv_caches.state_max_blocks
@@ -1807,6 +1821,15 @@ class RaidenKVManager(
                 ):
                     return True
         return False
+
+    def take_pipeline_transferred_page_counts(
+        self, room: int
+    ) -> Optional[Tuple[int, int]]:
+        """Pop and return ``(full_pages, side_pages)`` actually registered on
+        the pipeline producer for ``room``, or ``None`` outside pipeline mode."""
+        if self._pipeline is None:
+            return None
+        return self._pipeline.take_transferred_page_counts(room)
 
     def clear_room(self, room: int) -> None:
         """Forget the room's transfer state.

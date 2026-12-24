@@ -705,6 +705,9 @@ class RaidenPoolTransfer:
         self.replies = {}
         self.release_requests = {}
         self.receives: dict[int, Receive] = {}
+        # Per-room [full_pages, side_pages] actually registered for native
+        # transfer on this producer (post decode-prefix skip and striping).
+        self._transferred_page_counts: dict[int, list[int]] = {}
         self.cleared = set()
         self.done_send = set()
         self.done_recv = set()
@@ -1593,6 +1596,33 @@ class RaidenPoolTransfer:
             )
         return json.loads(stripes.pop())
 
+    @staticmethod
+    def _owned_page_count(pages: list[int], stripe: tuple[int, int] | None) -> int:
+        """Number of pages in ``pages`` owned by this worker under ``stripe``."""
+        if not pages:
+            return 0
+        if stripe is None:
+            return len(pages)
+        rank, workers = stripe
+        return len(range(rank, len(pages), workers))
+
+    def take_transferred_page_counts(self, room: int) -> tuple[int, int]:
+        """Pop and return ``(full_pages, side_pages)`` actually registered for
+        native transfer of ``room`` on this producer.
+
+        Returns ``(0, 0)`` if the room closed or aborted without registering
+        any pages (for example before ``PIPELINE_REQ`` arrived or when the
+        decode prefix skipped every full page and no side pages moved).
+        """
+        with self.lock:
+            counts_map = self.__dict__.get("_transferred_page_counts")
+            if not counts_map:
+                return (0, 0)
+            counts = counts_map.pop(room, None)
+            if counts is None:
+                return (0, 0)
+            return (int(counts[0]), int(counts[1]))
+
     def _register_blocks(
         self,
         room,
@@ -1613,6 +1643,9 @@ class RaidenPoolTransfer:
             has_pages = bool(full)
             ring = []
             to_ring = with_side and self._dst_ring(room)
+            registered_full = 0
+            registered_side = 0
+            owns_primary = False
             if self.engine is not None:
                 spans = part_spans(
                     self.pools,
@@ -1630,7 +1663,8 @@ class RaidenPoolTransfer:
                     start=start,
                     src_shard=self.head_shard,
                 )
-                if not self._owns_pages(full, room):
+                owns_primary = self._owns_pages(full, room)
+                if not owns_primary:
                     # A share without a page registers nothing: the controller
                     # then plans no transfer from this worker.
                     full, spans = [], []
@@ -1656,10 +1690,20 @@ class RaidenPoolTransfer:
                         block_ids=full,
                         pool_spans=spans,
                     )
+                registered_full = self._owned_page_count(full, self.stripe)
             if with_side:
                 pool_side_engine.register_twin(
                     self, req_id=req_id, uuid=uuid, blocks=side, dst_attn_tp=dst_attn_tp
                 )
+                if side:
+                    if self.side is not None:
+                        registered_side = len(side)
+                    elif (
+                        owns_primary
+                        and self.engine is not None
+                        and any(is_swa_pool(pool["tag"]) for pool in self.pools)
+                    ):
+                        registered_side = self._owned_page_count(side, self.stripe)
             if self.engine is not None:
                 pool_ring_engine.register(
                     self,
@@ -1676,6 +1720,10 @@ class RaidenPoolTransfer:
                 room, f"Raiden pipeline registration of {req_id} failed: {error}"
             )
             return False
+        counts_map = self.__dict__.setdefault("_transferred_page_counts", {})
+        counts = counts_map.setdefault(room, [0, 0])
+        counts[0] += registered_full
+        counts[1] += registered_side
         return True
 
     @property
@@ -3939,6 +3987,9 @@ class RaidenPoolTransfer:
         self.stage.pop(room, None)
         self.replies.pop(room, None)
         self.release_requests.pop(room, None)
+        counts_map = self.__dict__.get("_transferred_page_counts")
+        if counts_map is not None:
+            counts_map.pop(room, None)
         request = self.receives.pop(room, None)
         if request is not None:
             self._release_all_admission(room, request)
