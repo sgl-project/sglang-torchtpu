@@ -82,10 +82,10 @@ def _lb(prefill_urls, decode_urls, policy="random", **health_args):
     )
 
 
-def _selected(load_balancer):
+def _selected(load_balancer, *, picks=_PICKS):
     """Prefill and decode URLs chosen over many select_pair calls."""
     prefills, decodes = set(), set()
-    for _ in range(_PICKS):
+    for _ in range(picks):
         prefill, _, decode = load_balancer.select_pair()
         prefills.add(prefill)
         decodes.add(decode)
@@ -139,7 +139,12 @@ def test_unhealthy_decode_is_skipped_until_it_recovers(policy, failure):
             return
         backends.status[sick] = 200
         await load_balancer.probe_backend_health()
-        assert _selected(load_balancer) == (set(prefill_urls), {healthy, sick})
+        # Pending dispatch accounting sends the first _PICKS to the recovered
+        # backend before both engines balance again without a /v1/loads poll.
+        assert _selected(load_balancer, picks=2 * _PICKS) == (
+            set(prefill_urls),
+            {healthy, sick},
+        )
 
     _run(test)
 
