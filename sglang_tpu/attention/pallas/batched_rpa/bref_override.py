@@ -84,16 +84,19 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
             },
         )
 
-    def hbm_rows(self, page_indices_ref: jax.Ref) -> slice | pl.Slice:
-        """The kv cache rows (axis 1) this call reads and writes."""
-        rows = self.cfgs.model.num_kv_heads * 2
+    def hbm_row0(self, page_indices_ref: jax.Ref) -> int | jax.Array | None:
+        """First kv cache row (axis 1) of this call; None when it covers every row."""
         if self.cfgs.serve.kv_cache_row_dynamic:
             # rpa_kernel appends the run-time first row to the page table operand.
-            return pl.ds(page_indices_ref[self.cfgs.serve.num_page_indices], rows)
-        row0 = self.cfgs.serve.kv_cache_row0
+            return page_indices_ref[self.cfgs.serve.num_page_indices]
+        return self.cfgs.serve.kv_cache_row0
+
+    def hbm_rows(self, page_indices_ref: jax.Ref) -> slice | pl.Slice:
+        """The kv cache rows (axis 1) this call reads and writes."""
+        row0 = self.hbm_row0(page_indices_ref)
         if row0 is None:
             return slice(None)
-        return pl.ds(row0, rows)
+        return pl.ds(row0, self.cfgs.model.num_kv_heads * 2)
 
     def copy_in(
         self,
@@ -136,6 +139,22 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
                     src_new_off = pl.multiple_of(src_new_off, 128)
                     dst_vmem_off = pl.multiple_of(dst_vmem_off, 128)
                     sz = pl.multiple_of(sz, 128)
+                    if self.cfgs.serve.new_kv_words:
+                        # new_kv_hbm: u32 (groups, num_kv_heads * 2,
+                        # kv_head_dim // packing, total_new_tokens); the same bytes
+                        # land through the buffer's 32-bit view (its packing axis
+                        # becomes 1).
+                        group = self.hbm_row0(page_indices_ref) // (
+                            self.cfgs.model.num_kv_heads * 2
+                        )
+                        pltpu.make_async_copy(
+                            new_kv_hbm.at[group, :, :, pl.ds(src_new_off, sz)],
+                            vmem_dst_lane.bitcast(jnp.uint32).at[
+                                b, :, :, 0, pl.ds(dst_vmem_off, sz)
+                            ],
+                            sem,
+                        ).start()
+                        continue
                     # new_kv_hbm: (num_kv_heads * 2, kv_head_dim // packing, packing, total_new_tokens)
                     # vmem_dst_lane: (batch_size, num_kv_heads * 2, kv_head_dim // packing, packing, page_size)
                     pltpu.make_async_copy(

@@ -123,6 +123,7 @@ OPT_IN_SERVE_DEFAULTS = {
     "guard_new_kv": False,
     "kv_cache_row0": None,
     "kv_cache_row_dynamic": False,
+    "new_kv_words": False,
     "skip_zero_roll_stitch": False,
     "out_head_norm_eps": None,
 }
@@ -187,6 +188,11 @@ class ServingConfigs:
     # operand: the head-group calls of a layer then share one kernel instead of one
     # per group.
     kv_cache_row_dynamic: bool = False
+    # With kv_cache_row_dynamic: the new-KV operand is every head group's tokens as
+    # 32-bit words, u32 [groups, 2 * num_kv_heads, head_dim / packing, tokens] (the
+    # bytes of the per-group fp8 operand, so no relayout between its producer and this
+    # kernel); the call reads group kv_cache_row0 // (2 * num_kv_heads).
+    new_kv_words: bool = False
     # SEQ_ALONG_LANE multi-row q blocks: skip the new-KV stitch when its roll is 0
     # (new keys already in place, e.g. page-aligned chunks); exact.
     skip_zero_roll_stitch: bool = False
@@ -214,6 +220,8 @@ class ServingConfigs:
             )
         if self.kv_cache_row_dynamic and self.kv_cache_row0 is not None:
             raise ValueError("kv_cache_row_dynamic excludes a static kv_cache_row0.")
+        if self.new_kv_words and not self.kv_cache_row_dynamic:
+            raise ValueError("new_kv_words needs kv_cache_row_dynamic.")
         if self.kv_cache_row0 is not None and (
             self.kv_cache_row0 < 0 or self.kv_cache_row0 % 2
         ):

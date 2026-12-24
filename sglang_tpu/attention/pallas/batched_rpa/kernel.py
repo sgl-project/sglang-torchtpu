@@ -910,6 +910,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
         name += f"-row{cfgs.serve.kv_cache_row0}"
     if cfgs.serve.kv_cache_row_dynamic:
         name += "-rowd"
+    if cfgs.serve.new_kv_words:
+        name += "-kvw"
     return name
 
 

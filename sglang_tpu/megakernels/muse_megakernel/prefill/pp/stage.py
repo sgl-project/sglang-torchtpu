@@ -139,7 +139,7 @@ def build_stage(
                 for g in range(N_KV_GROUPS):
                     og, kv[i] = rpa_group(
                         qs[g],
-                        kvn[g],
+                        kvn,
                         kv[i],
                         kv_lens,
                         pages,

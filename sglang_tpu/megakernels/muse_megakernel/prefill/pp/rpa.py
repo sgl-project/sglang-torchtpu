@@ -8,6 +8,7 @@ import dataclasses
 import functools
 
 import jax
+import jax.numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.attention.pallas.batched_rpa import kernel, schedule
@@ -46,7 +47,9 @@ def rpa_group(
 
     Args:
       q: [Hkv, T, G / pack, pack, D128] bf16 in the kernel's layout (pad lanes zero).
-      kvn: [2 * Hkv, D / kv_pack, kv_pack, Tp] new K / V (sptp rpa.new_kv's layout).
+      kvn: u32 [groups, 2 * Hkv, D / kv_pack, Tp] new K / V of every group as 32-bit
+        words (kv_pack fp8 head lanes of one token per word: the bytes of sptp
+        rpa.new_kv's layout). The kernel reads group head0 // (2 * Hkv).
       kv_cache: the layer's whole pool [pages, 2 * num_kv_heads, D / kv_pack, kv_pack, page].
       head0: first kv cache row (axis 1) of the group, 2 * its first KV head. A run-time
         scalar, so the groups of a layer share one kernel.
@@ -60,9 +63,9 @@ def rpa_group(
     """
     hkv, t = q.shape[0], q.shape[1]
     head_dim = kv_cache.shape[2] * kv_cache.shape[3]
-    if kvn.shape != (2 * hkv, *kv_cache.shape[2:4], t):
+    if kvn.dtype != jnp.uint32 or kvn.shape[1:] != (2 * hkv, kv_cache.shape[2], t):
         raise ValueError(
-            f"Expected {kvn.shape=} == {(2 * hkv, *kv_cache.shape[2:4], t)}."
+            f"Expected u32 {kvn.shape=} == {('groups', 2 * hkv, kv_cache.shape[2], t)}."
         )
     cfgs = sprpa.rpa_configs(
         num_q_heads=num_q_heads,
@@ -84,6 +87,7 @@ def rpa_group(
         serve=dataclasses.replace(
             cfgs.serve,
             kv_cache_row_dynamic=True,
+            new_kv_words=True,
             skip_zero_roll_stitch=skip_zero_roll_stitch,
             out_head_norm_eps=out_head_norm_eps,
         ),

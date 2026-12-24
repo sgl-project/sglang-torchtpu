@@ -1694,12 +1694,9 @@ def _qkvg_pallas(
         + ("t" if q3 else "")
         + ("d" if qd else ""),
     )
-    if kv_direct:  # -> (qs, gate, new-KV operands)
-        kvn = [
-            jax.lax.bitcast_convert_type(res[N_KV_GROUPS + 1][g], FP8).swapaxes(-1, -2)
-            for g in range(N_KV_GROUPS)
-        ]
-        return list(res[:N_KV_GROUPS]), res[N_KV_GROUPS], kvn
+    if kv_direct:
+        # -> (qs, gate, new-KV words of every group: rpa_group reads them as is)
+        return list(res[:N_KV_GROUPS]), res[N_KV_GROUPS], res[N_KV_GROUPS + 1]
     return (
         list(res[:N_KV_GROUPS]),
         res[N_KV_GROUPS],
