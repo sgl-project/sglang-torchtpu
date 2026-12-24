@@ -653,9 +653,19 @@ class TpuEnvs:
     # Buffered hand-off: forwards a stage may queue for sending before it blocks.
     SGLANG_TPU_PP_BUFFERED_SEND_DEPTH = EnvInt(2)
     # Buffered hand-off: max outstanding posted receives per stage (1..7,
-    # bounded by the 8 hardware receive flags minus one spare). Lowering this
-    # reduces landing-buffer HBM on tight stages such as the last PP stage.
+    # bounded by the 8 hardware receive flags minus one spare). Also sets the
+    # KV-budget receive reservation floor (SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES).
     SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES = EnvInt(7)
+    # Buffered hand-off: optional runtime cap (1..MAX_RECEIVES) on
+    # simultaneously live posted receives per receiving stage, decoupled from
+    # SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES so dynamic HBM pressure can be bounded
+    # without shrinking the KV reservation floor. Unset: uses MAX_RECEIVES.
+    SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES = EnvInt(None)
+    # Buffered hand-off: optional runtime live-receive cap (1..MAX_RECEIVES)
+    # specifically for the last PP stage, which carries lm_head / draft KV /
+    # draft programs and has no outgoing send-queue backpressure when pure
+    # chunks skip output comm. Unset: falls back to LIVE_RECEIVES or MAX_RECEIVES.
+    SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES = EnvInt(None)
     # Buffered hand-off on disaggregated PP prefill: milliseconds PP0 paces each
     # empty micro-batch slot while an earlier forward is still in flight, so PP0
     # stays responsive to new arrivals instead of spinning straight into the

@@ -96,6 +96,48 @@ def resolve_buffered_send_depth(
     return send_depth
 
 
+def resolve_buffered_live_receives(
+    *,
+    max_receives: int,
+    has_next: bool,
+) -> int | None:
+    """Resolve the optional runtime cap on simultaneously live posted receives.
+
+    Decoupling runtime live receives from ``SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES``
+    lets a memory-tight last pipeline stage (carrying ``lm_head``, draft
+    weights/KV/programs, and lacking outgoing send-queue backpressure when pure
+    chunks skip output comm) bound dynamic landing + ``_from_wire`` HBM without
+    shrinking the conservative KV reservation floor.
+
+    Args:
+        max_receives: Hardware/KV-budget receive cap (``1..7``).
+        has_next: Whether this stage sends to a downstream stage
+            (``False`` on the last PP stage).
+
+    Returns:
+        An integer in ``[1, max_receives]`` when either live-receive env knob
+        is set for this stage, or ``None`` to preserve legacy un-decoupled
+        behavior (``live_receives == max_receives``).
+    """
+    recv_cap = int(max_receives)
+    source_name = "SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES"
+    raw = tpu_envs.SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES.get()
+    if not has_next:
+        last_stage_raw = tpu_envs.SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES.get()
+        if last_stage_raw is not None:
+            raw = last_stage_raw
+            source_name = "SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES"
+    if raw is None:
+        return None
+    live = int(raw)
+    if not 1 <= live <= recv_cap:
+        raise ValueError(
+            f"{source_name}={live} must be within [1, {recv_cap}] "
+            "(bounded by SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES)"
+        )
+    return live
+
+
 def _check_aux_capture_relay(model: nn.Module) -> None:
     """Raise when Eagle3 or DFlash/DSpark capture layers sit before the last
     stage of a model whose forward does not relay them through PPProxyTensors."""
@@ -165,11 +207,29 @@ def build_scheduler_pp_wave(
         _check_buffered_supported()
         max_receives = tpu_envs.SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES.get()
         server_args = getattr(model_runner, "server_args", None)
+        batch_depth = getattr(server_args, "pp_async_batch_depth", 1) or 1
+        has_prev = pp_group.rank_in_group > 0
+        has_next = pp_group.rank_in_group < pp_group.world_size - 1
         send_depth = resolve_buffered_send_depth(
-            pp_async_batch_depth=getattr(server_args, "pp_async_batch_depth", 1) or 1,
+            pp_async_batch_depth=batch_depth,
             max_receives=max_receives,
             warn=getattr(pp_group, "rank", 0) == 0,
         )
+        live_receives = resolve_buffered_live_receives(
+            max_receives=max_receives,
+            has_next=has_next,
+        )
+        if has_prev and live_receives is not None and live_receives < batch_depth:
+            logger.info(
+                "buffered hand-off stage %d/%d: capping live posted receives to "
+                "%d (max_receives=%d, pp_async_batch_depth=%d) to bound dynamic "
+                "landing + _from_wire HBM while keeping the KV reservation floor",
+                pp_group.rank_in_group,
+                pp_group.world_size,
+                live_receives,
+                max_receives,
+                batch_depth,
+            )
         wave = build_pp_buffered_handoff(
             pp_group=pp_group,
             world_group=world_group,
@@ -182,6 +242,7 @@ def build_scheduler_pp_wave(
             device=torch.device(model_runner.device),
             depth=send_depth,
             max_receives=max_receives,
+            live_receives=live_receives,
             rows_of=lambda batch: pp_forward_rows(model_runner, batch),
         )
         assert policy.t_bucketer is not None and policy.b_bucketer is not None
@@ -207,6 +268,19 @@ def build_scheduler_pp_wave(
     if device.type != "cpu":
         # torch_tpu compiles asynchronously; the checker must not count the warmups.
         torch.accelerator.synchronize()
+        try:
+            info = torch.accelerator.get_memory_info(device)
+            free_b = int(info["free"] if isinstance(info, dict) else info[0])
+            total_b = int(info["total"] if isinstance(info, dict) else info[1])
+            logger.info(
+                "PP stage %d/%d hand-off ready: free HBM %.2f GiB / %.2f GiB",
+                pp_group.rank_in_group,
+                pp_group.world_size,
+                free_b / (1 << 30),
+                total_b / (1 << 30),
+            )
+        except Exception:
+            pass
         # Blocking CPU copies synchronize their stream. Keep PP output copies
         # off the stream that has already queued the next forward and wave.
         comm_stream = torch.get_device_module(device).Stream(
@@ -249,6 +323,10 @@ def buffered_handoff_reserve_bytes(
         max_receives=max_receives,
         warn=False,
     )
+    live_receives = resolve_buffered_live_receives(
+        max_receives=max_receives,
+        has_next=has_next,
+    )
     return hbm_reserve_bytes(
         max_rows=max(t_bucketer.max_val, b_bucketer.max_val),
         hidden=pp_transfer_hidden_size(model_config),
@@ -257,6 +335,7 @@ def buffered_handoff_reserve_bytes(
         aux_dtype=model_dtype,
         depth=send_depth,
         max_receives=max_receives,
+        live_receives=live_receives,
         zero_residual_rows=_zero_residual_rows(t_bucketer, b_bucketer),
         aux_hidden=model_config.hidden_size,
         has_prev=has_prev,

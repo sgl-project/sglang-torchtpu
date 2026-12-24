@@ -57,6 +57,35 @@ if not 1 <= PREFILL_PP_ASYNC_BATCH_DEPTH <= _PREFILL_BUFFERED_MAX_RECEIVES:
         f"PREFILL_PP_ASYNC_BATCH_DEPTH={PREFILL_PP_ASYNC_BATCH_DEPTH} must be "
         f"within [1, {_PREFILL_BUFFERED_MAX_RECEIVES}] (hardware receive-flag cap)"
     )
+# Cap live posted receives on PP7 (lm_head + DFlash2 draft weights/KV/programs,
+# ~9.5 GiB tighter than PP1..PP6 and no outgoing send-queue backpressure when
+# pure chunks skip output comm) to 2 by default while keeping MAX_RECEIVES=7
+# as the KV reservation floor: bounds PP7 dynamic landing+_from_wire HBM to
+# <= 2 * 2 * 0.875 = 3.50 GiB without shrinking P0's 3.72M Full KV tokens.
+_PREFILL_BUFFERED_LIVE_RECEIVES_ENV = os.environ.get(
+    "SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES", ""
+)
+if _PREFILL_BUFFERED_LIVE_RECEIVES_ENV:
+    _live_val = int(_PREFILL_BUFFERED_LIVE_RECEIVES_ENV)
+    if not 1 <= _live_val <= _PREFILL_BUFFERED_MAX_RECEIVES:
+        raise ValueError(
+            f"SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES={_live_val} must be "
+            f"within [1, {_PREFILL_BUFFERED_MAX_RECEIVES}]"
+        )
+_PREFILL_BUFFERED_LAST_STAGE_LIVE_RECEIVES_ENV = os.environ.get(
+    "SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES", ""
+)
+PREFILL_BUFFERED_LAST_STAGE_LIVE_RECEIVES = (
+    int(_PREFILL_BUFFERED_LAST_STAGE_LIVE_RECEIVES_ENV)
+    if _PREFILL_BUFFERED_LAST_STAGE_LIVE_RECEIVES_ENV
+    else min(2, _PREFILL_BUFFERED_MAX_RECEIVES)
+)
+if not 1 <= PREFILL_BUFFERED_LAST_STAGE_LIVE_RECEIVES <= _PREFILL_BUFFERED_MAX_RECEIVES:
+    raise ValueError(
+        "SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES="
+        f"{PREFILL_BUFFERED_LAST_STAGE_LIVE_RECEIVES} must be within "
+        f"[1, {_PREFILL_BUFFERED_MAX_RECEIVES}]"
+    )
 # Prefill cuts long closing transfers into bounded page parts; Decode only pulls
 # 1 part at a time (MAX_INFLIGHT_PULLS=1). Role-specific Decode staging sizing
 # (40 GiB / 128 blocks -> 30 slots x (128 MiB Full + 31.5 MiB SWA) = 37.38 GiB)
@@ -290,6 +319,9 @@ PREFILL_CONFIG["runtime_env"].update(
         "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF": os.environ.get(
             "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", "1"
         ),
+        "SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES": str(
+            PREFILL_BUFFERED_LAST_STAGE_LIVE_RECEIVES
+        ),
         **(
             {
                 "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH": str(
@@ -393,6 +425,8 @@ for _opt_prefill_env in (
     "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF",
     "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH",
     "SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES",
+    "SGLANG_TPU_PP_BUFFERED_LIVE_RECEIVES",
+    "SGLANG_TPU_PP_BUFFERED_LAST_STAGE_LIVE_RECEIVES",
     "SGLANG_TPU_PP_BUFFERED_EMPTY_SLOT_PACE_MS",
     "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS",
     "SGLANG_TPU_DRAM_OFFLOAD_PUSH_SWA_FREE_WINDOWS",
