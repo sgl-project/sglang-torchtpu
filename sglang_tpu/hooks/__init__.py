@@ -715,6 +715,13 @@ def _collect_runtime_hooks() -> list[tuple[str, object, HookType]]:
 
         hooks.extend(prefill_streaming_headers_hooks())
 
+    if envs.SGLANG_TPU_PREFILL_HOL_BYPASS_MAX_SKIPS.get() > 0:
+        from sglang_tpu.hooks.prefill_hol_bypass import (
+            hook_specs as prefill_hol_bypass_hooks,
+        )
+
+        hooks.extend(prefill_hol_bypass_hooks())
+
     if envs.SGLANG_TPU_DECODE_STALL_LOG_MS.get() > 0:
         from sglang_tpu.hooks.decode_stall_profiler import (
             hook_specs as decode_stall_profiler_hooks,
