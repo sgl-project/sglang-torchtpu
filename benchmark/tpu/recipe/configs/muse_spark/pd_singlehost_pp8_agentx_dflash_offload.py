@@ -253,11 +253,13 @@ PREFILL_CONFIG["runtime_env"].update(
         "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST": os.environ.get(
             "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST", "1"
         ),
-        # Cut long closing transfers into 64-page (16k-token) slices alongside
-        # serialized Decode H2D pulls (1 worker, 1 inflight pull) so H2D waves
-        # never monopolize DMA and stall Decode D2H copy_done_sync.
+        # Cut long closing transfers into 128-page (32k-token) slices alongside
+        # Decode's serialized single-writer WSPT pull pump (1 worker, 1 inflight
+        # pull): halves controller RPCs on 738k cold prompts (46 -> 23) at zero
+        # extra host RAM (SGLANG_RAIDEN_MAX_BLOCKS=512 already reserves slots)
+        # while allowing 1-part warm rooms to interleave between cold slices.
         "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES": os.environ.get(
-            "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES", "64"
+            "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES", "128"
         ),
         "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS": os.environ.get(
             "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS", "524288"
@@ -308,6 +310,21 @@ PREFILL_CONFIG["runtime_env"].update(
             "PREFILL_MAX_BATCH_HOST_HIT_TOKENS",
             os.environ.get("SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS", "262144"),
         ),
+        # Opt-in deterministic waiting_queue HOL admission bypass (0 = off so
+        # Raiden WSPT pull pump can be A/B validated independently; set to 4 to
+        # let small fitting warm turns bypass a memory-blocked cold head).
+        "SGLANG_TPU_PREFILL_HOL_BYPASS_MAX_SKIPS": os.environ.get(
+            "PREFILL_HOL_BYPASS_MAX_SKIPS",
+            os.environ.get("SGLANG_TPU_PREFILL_HOL_BYPASS_MAX_SKIPS", "0"),
+        ),
+        "SGLANG_TPU_PREFILL_HOL_BYPASS_HEAD_RATIO": os.environ.get(
+            "PREFILL_HOL_BYPASS_HEAD_RATIO",
+            os.environ.get("SGLANG_TPU_PREFILL_HOL_BYPASS_HEAD_RATIO", "0.25"),
+        ),
+        "SGLANG_TPU_PREFILL_HOL_BYPASS_SCAN_LIMIT": os.environ.get(
+            "PREFILL_HOL_BYPASS_SCAN_LIMIT",
+            os.environ.get("SGLANG_TPU_PREFILL_HOL_BYPASS_SCAN_LIMIT", "16"),
+        ),
         "SGLANG_TPU_PP_RPA_GLOBAL_BKV": os.environ.get("PP_RPA_GLOBAL_BKV", "1024"),
         "SGLANG_TPU_PP_RPA_STREAMS_FUSED": os.environ.get(
             "SGLANG_TPU_PP_RPA_STREAMS_FUSED",
@@ -343,6 +360,9 @@ for _opt_prefill_env in (
     "SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_HOST_TOKENS",
     "SGLANG_TPU_HICACHE_LOOKAHEAD_BOOTSTRAP_EVICT_FRACTION",
     "SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS",
+    "SGLANG_TPU_PREFILL_HOL_BYPASS_MAX_SKIPS",
+    "SGLANG_TPU_PREFILL_HOL_BYPASS_HEAD_RATIO",
+    "SGLANG_TPU_PREFILL_HOL_BYPASS_SCAN_LIMIT",
 ):
     if os.environ.get(_opt_prefill_env):
         PREFILL_CONFIG["runtime_env"][_opt_prefill_env] = os.environ[_opt_prefill_env]
@@ -409,15 +429,28 @@ DECODE_CONFIG["runtime_env"].update(
         **_COMMON_ENVS,
         "SGLANG_RAIDEN_PIPELINE_TRANSFER": "1",
         "SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE": "8",
-        # Keep Raiden H2D pulls serialized (1 worker, 1 inflight pull) alongside
-        # Prefill's 64-page slices: (128, 2, 2) gave zero result->release win
-        # while triggering ~400 TP0 copy_done_sync stalls (p99=141ms) on D1.
+        # Keep Raiden H2D pulls strictly serialized (1 worker, 1 inflight pull)
+        # to protect Decode D2H copy_done_sync, while running the single-writer
+        # WSPT+aging pull pump so multi-part transfers chain with zero poll-tick
+        # idle gaps and 1-part warm rooms interleave cleanly between cold slices.
         "SGLANG_RAIDEN_PIPELINE_COORD_WORKERS": os.environ.get(
             "RAIDEN_PIPELINE_COORD_WORKERS",
             os.environ.get("SGLANG_RAIDEN_PIPELINE_COORD_WORKERS", "1"),
         ),
         "SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS": os.environ.get(
             "SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS", "1"
+        ),
+        "SGLANG_RAIDEN_PIPELINE_PULL_SCHEDULE": os.environ.get(
+            "SGLANG_RAIDEN_PIPELINE_PULL_SCHEDULE", "wspt"
+        ),
+        "SGLANG_RAIDEN_PIPELINE_PULL_PUMP_MS": os.environ.get(
+            "SGLANG_RAIDEN_PIPELINE_PULL_PUMP_MS", "2"
+        ),
+        "SGLANG_RAIDEN_PIPELINE_PULL_RPC_EQUIV_PAGES": os.environ.get(
+            "SGLANG_RAIDEN_PIPELINE_PULL_RPC_EQUIV_PAGES", "64"
+        ),
+        "SGLANG_RAIDEN_PIPELINE_PULL_AGING_FACTOR": os.environ.get(
+            "SGLANG_RAIDEN_PIPELINE_PULL_AGING_FACTOR", "2.0"
         ),
         "SGLANG_TPU_DRAM_OFFLOAD_DECODE_LANDING_CADENCE": os.environ.get(
             "SGLANG_TPU_DRAM_OFFLOAD_DECODE_LANDING_CADENCE", "64"
@@ -530,6 +563,10 @@ for _opt_env in (
     "SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO",
     "SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE",
     "SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS",
+    "SGLANG_RAIDEN_PIPELINE_PULL_SCHEDULE",
+    "SGLANG_RAIDEN_PIPELINE_PULL_PUMP_MS",
+    "SGLANG_RAIDEN_PIPELINE_PULL_RPC_EQUIV_PAGES",
+    "SGLANG_RAIDEN_PIPELINE_PULL_AGING_FACTOR",
     "SGLANG_TPU_DECODE_OFFER_UNPIN_CADENCE",
     "SGLANG_TPU_DRAM_OFFLOAD_MAX_INFLIGHT",
     "SGLANG_TPU_DRAM_OFFLOAD_DECODE_LANDING_CADENCE",
