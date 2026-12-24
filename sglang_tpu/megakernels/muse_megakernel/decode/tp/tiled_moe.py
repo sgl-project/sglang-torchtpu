@@ -2626,6 +2626,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     can_fuse_u_unpool = k.can_fuse_u_unpool
     if not can_fuse_u_unpool:
         ws.flush()
+    elif c.fold_f and nxt is not None and c.early_qkvg_flush > 0:
+        # Start prefetching the first held next-layer QKVG tile(s) during the HBM-idle
+        # y_rs + combine window (after expert DMAs have finished and before u_ag sends).
+        ws.flush_prefix(c.early_qkvg_flush)
     my_live = my_row0 < n_live
     active_ycu = k.active_ycu
     t0_u, _, _, _, _, dt_u = ws.ranges["wunpool"]

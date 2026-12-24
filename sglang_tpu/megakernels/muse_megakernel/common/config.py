@@ -241,6 +241,9 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     # trim dead padded rows from row-major collectives (o_rs, o_ag, pool, f):
     # 0 off (full R), 1 R8 = ceil(live_max / 8) * 8 (TPU 8-sublane aligned)
     dead_row_trim: int = 1
+    # flush the first N held next-layer wqkvg refills right after expert_run (during the
+    # HBM-idle y_rs + combine window) when fused u_ag + fold_f holds next-layer refills
+    early_qkvg_flush: int = 1
     # combine writes directly into pad_u[me] (drops u_send and the local copy in u_ag)
     alias_u_padu: bool = False
     pair_o_rs: bool = False
