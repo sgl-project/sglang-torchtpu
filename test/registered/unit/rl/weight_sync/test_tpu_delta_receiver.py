@@ -35,7 +35,7 @@ from sglang_tpu.rl.weight_sync import (
 )
 from sglang_tpu.tpu_platform import TpuSRTPlatform
 
-register_cpu_ci(est_time=50, suite="base-a-test-cpu")
+register_cpu_ci(est_time=75, suite="base-a-test-cpu")
 
 
 def _parallel(*, pp_size: int = 1, ep_size: int = 1, ep_rank: int = 0):
@@ -2641,22 +2641,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
             weight_updater=weight_updater,
         )
         platform_handlers = TpuSRTPlatform.get_weight_update_handlers(SimpleNamespace())
-        manager = SchedulerWeightUpdaterManager(
-            tp_worker=SimpleNamespace(
-                model_runner=target,
-                weight_update_runners=lambda: [("target", target)],
-                deserialize_own_rank=lambda payloads: [],
-            ),
-            draft_worker=None,
-            memory_saver_adapter=None,
-            flush_cache=lambda **kwargs: True,
-            is_fully_idle=lambda **kwargs: True,
-            scheduler=SimpleNamespace(
-                record_weight_version_change=lambda new_version: None,
-                wait_for_launched_forward=lambda: None,
-            ),
-        )
-        manager._session = _WeightUpdateSession(selector="all")
+        manager = None
         try:
             with (
                 get_parallel().override(
@@ -2680,6 +2665,22 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 ),
                 patch.object(tpu_delta_receiver, "_register_endpoint"),
             ):
+                manager = SchedulerWeightUpdaterManager(
+                    tp_worker=SimpleNamespace(
+                        model_runner=target,
+                        weight_update_runners=lambda: [("target", target)],
+                        deserialize_own_rank=lambda payloads: [],
+                    ),
+                    draft_worker=None,
+                    memory_saver_adapter=None,
+                    flush_cache=lambda **kwargs: True,
+                    is_fully_idle=lambda **kwargs: True,
+                    scheduler=SimpleNamespace(
+                        record_weight_version_change=lambda new_version: None,
+                        wait_for_launched_forward=lambda: None,
+                    ),
+                )
+                manager._session = _WeightUpdateSession(selector="all")
                 init_out = manager.plugin_weight_update(
                     PluginWeightUpdateReqInput(
                         handler="tpu_delta.init_receiver",
@@ -2766,11 +2767,12 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 self.assertIn("timed out", timeout_out.message)
                 self.assertEqual(timeout_out.received_tensor_counts, [])
         finally:
-            receiver = manager._plugin_state.pop(
-                tpu_delta_handlers._DELTA_RECEIVER_KEY, None
-            )
-            if receiver is not None:
-                receiver.shutdown()
+            if manager is not None:
+                receiver = manager._plugin_state.pop(
+                    tpu_delta_handlers._DELTA_RECEIVER_KEY, None
+                )
+                if receiver is not None:
+                    receiver.shutdown()
 
 
 def _tp_delta_gloo_worker(
