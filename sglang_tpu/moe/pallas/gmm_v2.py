@@ -73,6 +73,13 @@ def _quantize_lhs_block(block_lhs, lhs_q_dtype, dtype_max):
 PREQUANT_BLOCK = 512
 PREQUANT_SCALE_LANES = 128
 
+# Triple-buffered RHS operands. Weight, scale, and bias must share the same
+# pipeline buffer depth: emit_pipeline advances an iteration's input prefetches
+# together, so leaving scale or bias at the default 2 buffers stalls the whole
+# RHS prefetch FIFO down to 1 tile ahead and exposes HBM weight-load latency on
+# short expert tiles.
+RHS_BUFFER_COUNT = 3
+
 
 def _pack_fp8_block(block_q):
     """Pack fp8 [rows, 512] -> u32 [rows, 128] (cols j, +128, +256, +384 per word)."""
@@ -668,10 +675,11 @@ def create_rhs_spec(index_map: IndexMaps, cfgs: GmmConfigs) -> RhsRef:
     """
     chunked = act_chunk(cfgs.fuse_act) > 0
     rhs_tile_n = 2 * cfgs.tiles.tile_n if chunked else cfgs.tiles.tile_n
+    rhs_pipeline_mode = pl.Buffered(buffer_count=RHS_BUFFER_COUNT)
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k // cfgs.rhs_cfgs.packing, rhs_tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=rhs_pipeline_mode,
     )
 
     rhs_scale_spec = rhs_bias_spec = None
@@ -679,6 +687,7 @@ def create_rhs_spec(index_map: IndexMaps, cfgs: GmmConfigs) -> RhsRef:
         rhs_bias_spec = pl.BlockSpec(
             (None, 1, rhs_tile_n),
             index_map.rhs_bias_index_map,
+            pipeline_mode=rhs_pipeline_mode,
         )
     if cfgs.rhs_cfgs.has_scale:
         if cfgs.rhs_cfgs.scale_block_n != 1 and cfgs.rhs_cfgs.scale_size_n >= 128:
@@ -689,6 +698,7 @@ def create_rhs_spec(index_map: IndexMaps, cfgs: GmmConfigs) -> RhsRef:
             rhs_scale_spec = pl.BlockSpec(
                 (None, cfgs.num_quant_blocks_per_tile_k, scale_tile_n),
                 index_map.rhs_scale_index_map_3d,
+                pipeline_mode=rhs_pipeline_mode,
             )
         else:
             rhs_scale_spec = pl.BlockSpec(
@@ -699,6 +709,7 @@ def create_rhs_spec(index_map: IndexMaps, cfgs: GmmConfigs) -> RhsRef:
                     scale_tile_n,
                 ),
                 index_map.rhs_scale_index_map,
+                pipeline_mode=rhs_pipeline_mode,
             )
 
     rhs_block_spec = WeightsRef(
@@ -1557,7 +1568,7 @@ def calculate_tiling(
     tile_m = min(tile_m, dims.size_m)
 
     # Per-buffer VMEM target for triple-buffered RHS.
-    num_rhs_buffers = 3
+    num_rhs_buffers = RHS_BUFFER_COUNT
     base_rhs_size_bytes = (
         dims.size_k * dims.size_n * rhs_bits // 8 * base_rhs_bytes_multiplier
     )
