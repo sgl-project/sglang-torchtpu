@@ -714,15 +714,27 @@ def run_attention_requests(k: KernelCtx, geo, l, n_req_live):
 
         jax.lax.fori_loop(0, n_quads, quad_loop, 0)
         rem_lo = jax.lax.shift_left(n_quads, 2)
+        rem = n_req_live - rem_lo
 
         # Every remainder request was already prefetched by kv_prologue_step (if n < 8)
         # or by quad k = (rem_lo // 4) - 1 >= 1 (if n >= 8): skip_prefetch=True avoids
-        # emitting a duplicate 46-way layer dispatch tree (~4,400 static bundles).
-        def rem_loop(j, carry):
-            _request_swa_attention_body(k, geo, l, j, n_req_live, skip_prefetch=True)
-            return carry
+        # emitting duplicate 46-way layer dispatch trees (~4,400 static bundles each).
+        # Pair-tail is gated to rem == 2 (e.g. bs=2, 6, 10, 14), which avoids adding
+        # a split pair+single path when rem == 3 (bs=15).
+        @pl.when(rem == 2)
+        def _():
+            _request_swa_pair_body(k, geo, l, rem_lo, n_req_live, skip_prefetch=True)
 
-        jax.lax.fori_loop(rem_lo, n_req_live, rem_loop, 0)
+        @pl.when(rem != 2)
+        def _():
+            def rem_loop(j, carry):
+                _request_swa_attention_body(
+                    k, geo, l, j, n_req_live, skip_prefetch=True
+                )
+                return carry
+
+            jax.lax.fori_loop(rem_lo, n_req_live, rem_loop, 0)
+
         return
     if _use_swa_2req(k, geo):
         n_pairs = jax.lax.shift_right_logical(n_req_live, 1)
@@ -4239,7 +4251,9 @@ def _request_swa_quad_body(k: KernelCtx, geo, l, j0, n_req_live):
     jax.lax.cond(all4_fast_4, _run_quad_fast4_q4, _fallback_four_singles)
 
 
-def _request_swa_pair_body(k: KernelCtx, geo, l, j0, n_req_live):
+def _request_swa_pair_body(
+    k: KernelCtx, geo, l, j0, n_req_live, *, skip_prefetch: bool = False
+):
     """Paired 2-request SAL-FP8 SWA step for adjacent requests ``(j0, j0 + 1)``.
 
     Uses layer-invariant SMEM ``swa_meta``, batched 4-request (2-pair) prefetch per 46-way
@@ -4285,23 +4299,28 @@ def _request_swa_pair_body(k: KernelCtx, geo, l, j0, n_req_live):
     sbase0 = jnp.bitwise_and(j0 * W, kr_mask)
     sbase1 = jnp.bitwise_and(j1 * W, kr_mask)
 
-    pre_g = 8 if 8 * W <= KR_g else 2
-    if pre_g == 8:
-        if c.n_req > 8:
+    if not skip_prefetch:
+        pre_g = 8 if 8 * W <= KR_g else 2
+        if pre_g == 8:
+            if c.n_req > 8:
 
-            @pl.when((j0 >= 4) & (jnp.bitwise_and(j0, 3) == 0) & (j0 + 4 < n_req_live))
+                @pl.when(
+                    (j0 >= 4) & (jnp.bitwise_and(j0, 3) == 0) & (j0 + 4 < n_req_live)
+                )
+                def _():
+                    with _scope("kv_prologue"):
+                        _swa_issue_requests(
+                            k, geo, l, j0 + 4, jnp.minimum(j0 + 8, n_req_live)
+                        )
+
+        else:
+
+            @pl.when(j0 + 2 < n_req_live)
             def _():
                 with _scope("kv_prologue"):
                     _swa_issue_requests(
-                        k, geo, l, j0 + 4, jnp.minimum(j0 + 8, n_req_live)
+                        k, geo, l, j0 + 2, jnp.minimum(j0 + 4, n_req_live)
                     )
-
-    else:
-
-        @pl.when(j0 + 2 < n_req_live)
-        def _():
-            with _scope("kv_prologue"):
-                _swa_issue_requests(k, geo, l, j0 + 2, jnp.minimum(j0 + 4, n_req_live))
 
     r0 = pl.multiple_of(j0 * q, 8)  # j0 is even and q in (4, 8) -> multiple of 8!
     r0_hi = pl.multiple_of(r0 + 8, 8) if q == 8 else r0 + q
