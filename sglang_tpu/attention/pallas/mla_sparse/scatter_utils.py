@@ -85,10 +85,15 @@ def _scatter_kernel(
     subcore_axis_name: str,
     plan: Plan,
     tc_tiled: bool,
+    word_rows: bool = False,
 ) -> None:
     core_index = lax.axis_index((core_axis_name, subcore_axis_name))
 
-    if tc_tiled:
+    if word_rows:
+        # src is already words; a [WORD_BYTES, W] cache row folds to [1, W].
+        src_words = src_ref
+        cache_words = cache_ref.bitcast(jnp.int32)
+    elif tc_tiled:
         src_words = src_ref.bitcast(jnp.int32)
         cache_words = cache_ref.bitcast(jnp.int32)
     else:
@@ -113,7 +118,7 @@ def _scatter_kernel(
             row = jnp.clip(dst, 0, num_rows - 1)
             copy = pltpu.make_async_copy(
                 src_buf.at[pl.ds(i, 1)],
-                cache_words.at[pl.ds(row, 1)],
+                cache_words.at[row] if word_rows else cache_words.at[pl.ds(row, 1)],
                 sem.at[i],
             )
             copies.append((write, copy))
@@ -180,6 +185,47 @@ def scatter_rows(
         f" token must be {tc_row_bytes}B (got {src.shape[-1]}B)"
     )
 
+    # A TC-tiled token is WORD_BYTES uint8 rows the kernel folds back into one.
+    row_width = kv_cache_utils.TILE_LANE_BYTES if tc_tiled else src.shape[-1]
+    return _run_scatter(
+        cache.reshape(-1, row_width),
+        src.reshape(src.shape[0], -1),
+        dst_rows,
+        name=name,
+        tc_tiled=tc_tiled,
+        row_width=row_width,
+    ).reshape(cache.shape)
+
+
+def scatter_word_rows(
+    cache: jax.Array,
+    words: jax.Array,
+    dst_rows: jax.Array,
+    name: str = "scatter_word_rows",
+) -> jax.Array:
+    """Writes word row t of ``words`` i32[num_rows, W] into row ``dst_rows[t]`` of
+    ``cache``, a TC-tiled u8[..., WORD_BYTES, W] whose rows fold their WORD_BYTES
+    slots into one word row (byte j of a word is slot j). Negative or out of range
+    ``dst_rows`` drop the row. Returns the updated cache."""
+    width = cache.shape[-1]
+    assert cache.dtype == jnp.uint8 and cache.shape[-2] == kv_cache_utils.WORD_BYTES
+    assert words.dtype == jnp.int32 and words.shape[-1] == width, words.shape
+    return _run_scatter(
+        cache.reshape(-1, kv_cache_utils.WORD_BYTES, width),
+        words,
+        dst_rows,
+        name=name,
+        tc_tiled=True,
+        row_width=width,
+        word_rows=True,
+    ).reshape(cache.shape)
+
+
+def _run_scatter(
+    cache_view, src, dst_rows, *, name, tc_tiled, row_width, word_rows=False
+):
+    """_scatter_kernel over ``cache_view``; ``src`` holds one row per token, fed to
+    the kernel as ``[-1, row_width]``."""
     sc_info = pltpu.get_tpu_info().sparse_core
     assert sc_info is not None, "SparseCore info is missing."
     num_cores = sc_info.num_cores * sc_info.num_subcores
@@ -191,10 +237,7 @@ def scatter_rows(
             dst_rows, (0, pad_tokens), constant_values=kv_cache_utils.SKIP_ROW
         )
         src = jnp.pad(src, ((0, pad_tokens), (0, 0)))
-
-    # A TC-tiled token is WORD_BYTES uint8 rows the kernel folds back into one.
-    row_width = kv_cache_utils.TILE_LANE_BYTES if tc_tiled else src.shape[-1]
-    cache_ref = jax.new_ref(cache.reshape(-1, row_width))
+    cache_ref = jax.new_ref(cache_view)
 
     vector_mesh = plsc.VectorSubcoreMesh(
         num_cores=sc_info.num_cores,
@@ -209,6 +252,7 @@ def scatter_rows(
             subcore_axis_name=vector_mesh.subcore_axis_name,
             plan=plan,
             tc_tiled=tc_tiled,
+            word_rows=word_rows,
         ),
         out_type=(),
         scratch_types=(pltpu.SemaphoreType.DMA((plan.lanes_per_block,)),),
@@ -221,4 +265,4 @@ def scatter_rows(
         name=name,
     )(dst_rows, src.reshape(-1, row_width), cache_ref)
 
-    return jax.freeze(cache_ref).reshape(cache.shape)
+    return jax.freeze(cache_ref)

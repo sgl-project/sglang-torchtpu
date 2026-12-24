@@ -1,16 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Batched Ragged Sparse Attention for DCP (width <= 4096).
-In DCP, each query token has a different number of KV tokens (ragged).
+"""Ragged Sparse MLA attention kernels:
 
-1. Global sort tokens by KV length bucket so in a batch contain multiple
-same query tokens with same KV length bucket.
-2. Run SparseCore `dsa_gather` per chunk (a chunk may contain queries from
-   different buckets).
-3. Run batched single-pass sparse attention per non-empty bucket inside each
-   chunk, sharing one 32-block (4,096-row) VMEM buffer.
+1. Batched Ragged Sparse Attention for DCP (width <= 4096): global sort by KV
+   length bucket, SparseCore ``dsa_gather`` per chunk, batched single-pass
+   sparse attention per bucket (``bucketed_attention_kernel``).
+2. Ragged per-row candidate counts for decode on a page-sharded latent cache
+   (``kv_shard.py``): gather live blocks per bank via ``prepare_ragged_bank`` /
+   ``ragged_row_plan`` and attend one or two banks in one softmax
+   (``bucket_attention_kernel``).
 """
 
 import functools
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -28,8 +29,15 @@ from sglang_tpu.attention.pallas.mla_sparse.kernel import (
 )
 
 CHUNK_ROWS = DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE
-
+# Gather subchunks per subcore (multiples of 4 = the gather's streams): 4 spreads a
+# packed live prefix of a few thousand rows over all subcores. Read at trace time.
+GATHER_SUBCHUNKS = 4
 _F32_MIN = float(jnp.finfo(jnp.float32).min)
+# Rows whose block DMAs are in flight ahead of the row being attended (row-bucket
+# kernel): one row's compute (~0.3 us) is shorter than a DMA's latency.
+ROW_PREFETCH = 7
+# Rows of the kernel's table (i32[ROW_TABLE_ROWS, T]).
+_R_TOKEN, _R_SRC0, _R_N0, _R_SRC1, _R_N1, _R_LEN0, _R_LEN1, ROW_TABLE_ROWS = range(8)
 
 
 def _live_blocks(kv_lens, token_end, block):
@@ -481,7 +489,7 @@ def _attend_chunk_bucketed(
     )
 
 
-def sparse_attention_ragged(
+def _sparse_attention_ragged_dcp(
     q: jax.Array,  # [T, H, head_dim]
     cache_nope: jax.Array,
     cache_rope: jax.Array,
@@ -538,3 +546,400 @@ def sparse_attention_ragged(
     out = jnp.where(live[:, None, None], qp[:, :num_heads, :head_dim], 0)
     lse_out = jnp.where(live[:, None], lse[:, :num_heads, 0], _F32_MIN)
     return out.astype(q.dtype), lse_out
+
+
+def row_tables(
+    bank_lens: list[jax.Array],  # per bank: i32[T] live slots per row
+    token_end: jax.Array,
+    *,
+    block: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Rows with a live block, in row order: ``(table i32[ROW_TABLE_ROWS, T],
+    attended bool[T], rows i32)``; per row its token, each bank's first packed
+    block (ragged_schedule order), block count and live slots."""
+    num_rows = bank_lens[0].shape[0]
+    zeros = jnp.zeros((num_rows,), jnp.int32)
+    counts = [_live_blocks(lens, token_end, block) for lens in bank_lens]
+    lens = list(bank_lens) + [zeros] * (2 - len(bank_lens))
+    counts += [zeros] * (2 - len(counts))
+    starts = [jnp.cumsum(c, dtype=jnp.int32) - c for c in counts]
+    attended = (counts[0] + counts[1]) > 0
+    dest = jnp.where(attended, jnp.cumsum(attended, dtype=jnp.int32) - 1, num_rows)
+    cols = jnp.stack(
+        [jnp.arange(num_rows, dtype=jnp.int32), starts[0], counts[0], starts[1],
+         counts[1], lens[0], lens[1]]
+    ).astype(jnp.int32)  # fmt: skip
+    table = jnp.zeros((ROW_TABLE_ROWS, num_rows), jnp.int32)
+    table = table.at[:, dest].set(cols, mode="drop")
+    return table, attended, jnp.sum(attended.astype(jnp.int32))
+
+
+def _bucket_kernel(
+    table_ref,  # i32[ROW_TABLE_ROWS, T]
+    rows_ref,  # i32[1]: rows with a live block
+    q_hbm_ref,
+    nope0_hbm_ref,
+    rope0_hbm_ref,
+    nope1_hbm_ref,
+    rope1_hbm_ref,
+    o_hbm_ref,
+    lse_hbm_ref,
+    nbuf,  # u8[S, max_blocks * block * WORD_BYTES, 128]; S = ROW_PREFETCH + 1 slots
+    rbuf,  # u8[S, max_blocks * block, 128]
+    q_ref,  # [S, H, D]
+    o_ref,  # [S, H, D]
+    lse_ref,  # f32[S, H, 1]
+    sems,  # DMA[5, S]: kv nope, kv rope, q, o, lse
+    *,
+    block: int,
+    buckets: tuple[int, ...],
+    sm_scale: float,
+    k_scale: float,
+):
+    _, num_heads, head_dim = q_hbm_ref.shape
+    nope_dim = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
+    rows_b4 = block * kv_cache_utils.WORD_BYTES
+    q_dtype = q_hbm_ref.dtype
+    num_live = rows_ref[0]
+    num_slots = nbuf.shape[0]
+
+    def block_copies(bank, src, slot, j):
+        nope, rope = (
+            (nope0_hbm_ref, rope0_hbm_ref)
+            if bank == 0
+            else (nope1_hbm_ref, rope1_hbm_ref)
+        )
+        return (
+            pltpu.make_async_copy(nope.at[src], nbuf.at[slot, pl.ds(j * rows_b4, rows_b4)], sems.at[0, slot]),
+            pltpu.make_async_copy(rope.at[src], rbuf.at[slot, pl.ds(j * block, block)], sems.at[1, slot]),
+        )  # fmt: skip
+
+    def q_copy(row, slot):
+        return pltpu.make_async_copy(
+            q_hbm_ref.at[row], q_ref.at[slot], sems.at[2, slot]
+        )
+
+    def out_copies(row, slot):
+        return (
+            pltpu.make_async_copy(o_ref.at[slot], o_hbm_ref.at[row], sems.at[3, slot]),
+            pltpu.make_async_copy(lse_ref.at[slot], lse_hbm_ref.at[row], sems.at[4, slot]),
+        )  # fmt: skip
+
+    def issue(k, slot):
+        n0 = table_ref[_R_N0, k]
+
+        def bank_blocks(bank, src0, offset):
+            def one(j, carry):
+                for cp in block_copies(bank, src0 + j, slot, offset + j):
+                    cp.start()
+                return carry
+
+            return one
+
+        lax.fori_loop(0, n0, bank_blocks(0, table_ref[_R_SRC0, k], 0), 0)
+        lax.fori_loop(
+            0, table_ref[_R_N1, k], bank_blocks(1, table_ref[_R_SRC1, k], n0), 0
+        )
+        q_copy(table_ref[_R_TOKEN, k], slot).start()
+
+    def wait(k, slot):
+        def one(j, carry):
+            for cp in block_copies(0, 0, slot, 0):  # waits count bytes
+                cp.wait()
+            return carry
+
+        lax.fori_loop(0, table_ref[_R_N0, k] + table_ref[_R_N1, k], one, 0)
+        q_copy(0, slot).wait()
+
+    def attend(k, slot, width):
+        n0 = table_ref[_R_N0, k]
+        len0 = table_ref[_R_LEN0, k]
+        len1 = table_ref[_R_LEN1, k]
+        start1 = n0 * block
+
+        def live(pos):  # bank 0's slots first, bank 1's from its first block
+            return (pos < len0) | ((pos >= start1) & (pos - start1 < len1))
+
+        nope = nbuf[slot, pl.ds(0, width * kv_cache_utils.WORD_BYTES)].reshape(
+            width, nope_dim
+        )
+        nope = pltpu.bitcast(nope, jnp.float8_e4m3fn)
+        rope = pltpu.bitcast(rbuf[slot, pl.ds(0, width)], jnp.float8_e4m3fn)
+        kv = jnp.concatenate([nope, rope], axis=-1)
+        if kv.shape[-1] < head_dim:
+            kv = jnp.pad(kv, ((0, 0), (0, head_dim - kv.shape[-1])))
+        kv = jnp.where(live(lax.broadcasted_iota(jnp.int32, kv.shape, 0)), kv, 0)
+        q = q_ref[slot]
+        s = jnp.einsum("nd,md->nm", q, kv, preferred_element_type=jnp.float32)
+        s *= sm_scale
+        if k_scale != 1.0:
+            s *= k_scale
+        s = jnp.where(live(lax.broadcasted_iota(jnp.int32, s.shape, 1)), s, _F32_MIN)
+        m = jnp.max(s, axis=1, keepdims=True)
+        p = jnp.exp(s - m)
+        l_sum = jnp.sum(p, axis=1, keepdims=True)
+        pv = jnp.einsum("nm,md->nd", p, kv, preferred_element_type=jnp.float32)
+        if k_scale != 1.0:
+            pv *= k_scale
+        o_ref[slot] = (pv * pltpu.reciprocal(l_sum, approx=True)).astype(q_dtype)
+        lse_ref[slot] = m + jnp.log(l_sum)
+
+    def body(k, carry):
+        slot = lax.rem(k, num_slots)
+        ahead = k + num_slots - 1
+
+        @pl.when(ahead < num_live)
+        def _prefetch():
+            issue(ahead, lax.rem(ahead, num_slots))
+
+        wait(k, slot)
+
+        @pl.when(k >= num_slots)
+        def _slot_free():
+            for cp in out_copies(0, slot):
+                cp.wait()
+
+        blocks = table_ref[_R_N0, k] + table_ref[_R_N1, k]
+        lower = 0
+        for bucket in buckets:
+            pl.when((blocks > lower) & (blocks <= bucket))(
+                functools.partial(attend, k, slot, bucket * block)
+            )
+            lower = bucket
+        for cp in out_copies(table_ref[_R_TOKEN, k], slot):
+            cp.start()
+        return carry
+
+    @pl.when(num_live > 0)
+    def _run():
+        for j in range(num_slots - 1):
+            pl.when(j < num_live)(functools.partial(issue, j, j))
+        lax.fori_loop(0, num_live, body, 0)
+        # Each used slot still has its last row's output copies in flight.
+        for j in range(num_slots):
+
+            @pl.when(j < num_live)
+            def _drain():
+                for cp in out_copies(0, j):
+                    cp.wait()
+
+
+def bucket_attention_kernel(
+    q: jax.Array,  # [T, H, D], D a multiple of 128
+    banks: list[tuple[jax.Array, jax.Array]],  # per bank: gathered (nope, rope)
+    table: jax.Array,  # row_tables
+    rows: jax.Array,  # i32
+    *,
+    block: int,
+    max_blocks: int,
+    sm_scale: float,
+    k_scale: float,
+    vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
+) -> tuple[jax.Array, jax.Array]:
+    """``(out [T, H, D], lse f32[T, H, 1])``: one softmax per table row over a
+    bucket of its blocks; rows with no block are left unwritten (the caller masks
+    them)."""
+    num_rows, num_heads, head_dim = q.shape
+    nope0, rope0 = banks[0]
+    nope1, rope1 = banks[-1]
+    buckets = tuple(sorted({b for b in (1, 2, 4, 8) if b < max_blocks} | {max_blocks}))
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    slots = ROW_PREFETCH + 1
+    scratch = [
+        pltpu.VMEM((slots, max_blocks * nope0.shape[1], nope0.shape[2]), nope0.dtype),
+        pltpu.VMEM((slots, max_blocks * rope0.shape[1], rope0.shape[2]), rope0.dtype),
+        pltpu.VMEM((slots, num_heads, head_dim), q.dtype),
+        pltpu.VMEM((slots, num_heads, head_dim), q.dtype),
+        pltpu.VMEM((slots, num_heads, 1), jnp.float32),
+        pltpu.SemaphoreType.DMA((5, slots)),
+    ]
+    name = f"MLA-ragged-rows-b{block}-k{len(banks)}-m{max_blocks}-s{slots}"
+    return pl.pallas_call(
+        functools.partial(
+            _bucket_kernel,
+            block=block,
+            buckets=buckets,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+        ),  # fmt: skip
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(1,),
+            in_specs=[hbm] * 5,
+            out_specs=[hbm, hbm],
+            scratch_shapes=scratch,
+        ),
+        out_shape=[
+            jax.ShapeDtypeStruct(q.shape, q.dtype),
+            jax.ShapeDtypeStruct((num_rows, num_heads, 1), jnp.float32),
+        ],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=vmem_limit_bytes,
+            disable_bounds_checks=True,
+        ),
+        name=name,
+    )(
+        table,
+        jnp.reshape(rows, (1,)).astype(jnp.int32),
+        q,
+        nope0,
+        rope0,
+        nope1,
+        rope1,
+    )
+
+
+def gather_ragged_blocks(
+    cache_nope: jax.Array,  # u8[pages, page_size, 4, 128]
+    cache_rope: jax.Array,  # u8[pages, page_size // 4, 4, 128]
+    rows: jax.Array,  # i32[C * block]; RaggedPrep.rows
+    total: jax.Array,  # i32: live blocks
+    *,
+    block: int,
+    gather_rope: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+    """The scheduled blocks' rows, packed: (u8[C, block * 4, 128], u8[C, block, 128])."""
+    capacity = rows.shape[0] // block
+    nope, rope = dsa_gather.dsa_gather(
+        cache_nope,
+        cache_rope,
+        rows,
+        num_valid_indices=total * block,
+        num_row_subchunks=GATHER_SUBCHUNKS,
+        gather_rope=gather_rope,
+    )
+    return (
+        nope.reshape(capacity, block * kv_cache_utils.WORD_BYTES, -1),
+        rope.reshape(capacity, block, -1),
+    )
+
+
+class RaggedPrep(NamedTuple):
+    """One bank's gather plan (``prepare_ragged_bank``). It depends only on the
+    bank's rows and page table, so layers attending the same rows can share one."""
+
+    kv_lens: jax.Array  # i32[T]: live slots per row
+    rows: jax.Array  # i32[C * block]: cache rows of the scheduled blocks, packed
+    total: jax.Array  # i32: live blocks
+
+
+class RowPlan(NamedTuple):
+    """The attention kernel's rows over a call's banks (``ragged_row_plan``)."""
+
+    table: jax.Array  # i32[ROW_TABLE_ROWS, T]
+    attended: jax.Array  # bool[T]: rows with a live block
+    rows: jax.Array  # i32: rows with a live block
+
+
+class RaggedBank(NamedTuple):
+    """One bank: a TensorCore-layout cache and its packed rows (RaggedPrep)."""
+
+    cache_nope: jax.Array  # u8[pages, page_size, 4, 128]
+    cache_rope: jax.Array  # u8[pages, page_size // 4, 4, 128]
+    rows: jax.Array  # i32[C * block]
+    total: jax.Array  # i32: live blocks
+    gather_rope: bool = True
+
+
+def prepare_ragged_bank(
+    rows: jax.Array,  # i32[T, width]: positions, -1 padded
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    page_size: int,
+    total_num_pages: int,
+    block: int,
+    kv_shards: tuple[int, int] | None = None,
+    kv_shard_role: jax.Array | None = None,
+) -> RaggedPrep:
+    """The gather plan of one bank whose rows index ``page_indices``."""
+    num_rows, width = rows.shape
+    if width % block:
+        raise ValueError(f"row width {width} is not a multiple of block {block}")
+    kv_lens, physical = prepare_gather_indices(
+        rows,
+        page_indices,
+        cu_q_lens,
+        page_size=page_size,
+        total_num_pages=total_num_pages,
+        kv_shards=kv_shards,
+        kv_shard_role=kv_shard_role,
+    )
+    # Materialize: without it XLA fused the [T, width] row count into each of the
+    # schedule's T * width / block entries (a 36 us fusion at T = 64).
+    kv_lens, physical = jax.lax.optimization_barrier(
+        (kv_lens.astype(jnp.int32), physical)
+    )
+    block_row, block_index, _, total = ragged_schedule(
+        kv_lens, cu_q_lens[distribution[2]], block=block, width=width
+    )
+    per_row = width // block
+    packed = physical.reshape(num_rows * per_row, block)[
+        block_row * per_row + block_index
+    ]
+    return RaggedPrep(kv_lens, packed.reshape(-1), total)
+
+
+def ragged_row_plan(
+    bank_lens: list[jax.Array],  # per bank: RaggedPrep.kv_lens
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    block: int,
+) -> RowPlan:
+    return RowPlan(*row_tables(bank_lens, cu_q_lens[distribution[2]], block=block))
+
+
+def _sparse_attention_ragged_banks(
+    q: jax.Array,  # [T, H, head_dim]
+    banks: list[RaggedBank],  # 1 or 2; one softmax over all of them
+    plan: RowPlan,
+    *,
+    sm_scale: float,
+    k_scale: float,
+    block: int,
+) -> tuple[jax.Array, jax.Array]:
+    """``sparse_ragged_paged_attention(..., return_lse=True)`` for a decode-sized
+    batch, gathering and attending only each row's live blocks of every bank.
+
+    Returns ``(out [T, H, head_dim], lse f32[T, H])``. A row with no live entry
+    gets out 0 and lse at the f32 floor, as the per-query kernel gives it.
+    """
+    num_rows, num_heads, head_dim = q.shape
+    gathered = [
+        gather_ragged_blocks(
+            bank.cache_nope,
+            bank.cache_rope,
+            bank.rows,
+            bank.total,
+            block=block,
+            gather_rope=bank.gather_rope,
+        )
+        for bank in banks
+    ]
+    max_blocks = sum(bank.rows.shape[0] // (num_rows * block) for bank in banks)
+    out, lse = bucket_attention_kernel(
+        prepare_q_inputs(q), gathered, plan.table, plan.rows, block=block,
+        max_blocks=max_blocks, sm_scale=sm_scale, k_scale=k_scale,
+    )  # fmt: skip
+    out = jnp.where(plan.attended[:, None, None], out[:, :num_heads, :head_dim], 0)
+    lse = jnp.where(plan.attended[:, None], lse[:, :num_heads, 0], _F32_MIN)
+    return out.astype(q.dtype), lse
+
+
+def sparse_attention_ragged(
+    q: jax.Array,
+    *args,
+    **kwargs,
+) -> tuple[jax.Array, jax.Array]:
+    """Dispatch between the page-sharded multi-bank ragged kernel and the DCP
+    bucketed ragged kernel."""
+    if (
+        (args and isinstance(args[0], (list, tuple)))
+        or "banks" in kwargs
+        or "plan" in kwargs
+    ):
+        return _sparse_attention_ragged_banks(q, *args, **kwargs)
+    return _sparse_attention_ragged_dcp(q, *args, **kwargs)

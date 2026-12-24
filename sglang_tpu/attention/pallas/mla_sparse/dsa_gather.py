@@ -255,7 +255,9 @@ def main_kernel(
     )(indices_hbm_ref, valid_indices_ref)
 
 
-@functools.partial(jax.jit, static_argnames=("num_row_subchunks", "gather_rope"))
+@functools.partial(
+    jax.jit, static_argnames=("num_row_subchunks", "gather_rope", "num_streams")
+)
 def dsa_gather(
     nope_cache: jax.Array,
     rope_cache: jax.Array,
@@ -263,6 +265,7 @@ def dsa_gather(
     num_valid_indices: jax.Array | None = None,
     num_row_subchunks: int | None = None,
     gather_rope: bool = True,
+    num_streams: int = 4,
 ) -> tuple[jax.Array, jax.Array]:
     """Fused SparseCore gather of the nope and rope caches.
 
@@ -283,6 +286,8 @@ def dsa_gather(
       gather_rope: False skips the rope cache reads and writes zero rope rows,
         for a model whose rope lane is identically zero. Halves the gather's
         indirect reads and drops the rope unpacking.
+      num_streams: independent indirect gathers per pipeline step (each double
+        buffered), i.e. the gather DMAs in flight per subcore.
 
     The kernel walks whole blocks, so the index list is padded to a multiple
     of the block size. When N is a multiple of one pipeline step's rows
@@ -332,16 +337,18 @@ def dsa_gather(
     # `num_streams` independent `pl.Indirect` gathers are issued per
     # pipeline step to keep multiple gather DMAs in flight.
     # See `outer_pipeline` for details.
-    num_streams = NUM_STREAMS
     if num_row_subchunks is None:
-        # Each subcore owns num_row_subchunks * num_lanes consecutive rows, so
-        # a block bigger than out_size leaves subcores idle: with 32 subchunks a
-        # decode step's 2048 rows would all land on 4 of the 32 subcores.
-        num_row_subchunks = num_streams
-        while num_row_subchunks < 32 and (
-            row_subchunk_size * num_row_subchunks * num_cores < out_size
-        ):
-            num_row_subchunks *= 2
+        # Each subcore owns num_row_subchunks * num_lanes consecutive rows of a
+        # block. Take the fewest blocks of at most 32 subchunks, then the fewest
+        # subchunks that cover out_size: every subcore of both SparseCores then
+        # works in every block (32 at 12 x 2048 rows left half of them idle in
+        # the second block).
+        block_rows = row_subchunk_size * num_cores
+        num_blocks = pl.cdiv(out_size, block_rows * 32)
+        num_row_subchunks = (
+            pl.cdiv(pl.cdiv(out_size, block_rows * num_blocks), num_streams)
+            * num_streams
+        )
     assert num_row_subchunks % num_streams == 0, (
         f"{num_streams=} must divide {num_row_subchunks=}."
     )
