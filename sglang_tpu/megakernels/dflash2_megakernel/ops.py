@@ -138,9 +138,7 @@ def _export_dflash2_program(
     jit_fn = jax.jit(
         fn, donate_argnums=donate, keep_unused=True, out_shardings=out_shardings
     )
-    trace_key = pallas_impl._get_kernel_invocation_key(
-        f"{tag}_{id(fn)}", [], {"donate": donate}
-    )
+    trace_key = pallas_impl._get_kernel_invocation_key(tag, [], {"donate": donate})
     callable_ = _CpuExportJaxCallable(
         name=f"jax_{tag}",
         jit_fn=jit_fn,
@@ -435,6 +433,11 @@ def _pad_token_tensors_op(
     t_cur = target_hid.shape[0]
     if t_cur == kernel_rows:
         return target_hid.to(torch.bfloat16), aux.to(torch.bfloat16)
+    if t_cur > kernel_rows:
+        raise ValueError(
+            f"DFlash2 megakernel received {t_cur} token rows, exceeding "
+            f"kernel_rows={kernel_rows}."
+        )
     pad = kernel_rows - t_cur
     thid_bf = target_hid.to(torch.bfloat16)
     aux_bf = aux.to(torch.bfloat16)
@@ -514,6 +517,11 @@ def _pack_external_step_inputs_op(
         cols = torch.cat([cols, cols.new_zeros((req_meta_rows - bs, 8))], dim=0)
     aux_bf = aux.to(torch.bfloat16)
     t_cur = aux_bf.shape[0]
+    if t_cur > kernel_rows:
+        raise ValueError(
+            f"DFlash2 megakernel received {t_cur} aux rows, exceeding "
+            f"kernel_rows={kernel_rows}."
+        )
     if t_cur < kernel_rows:
         aux_bf = torch.cat(
             [aux_bf, aux_bf.new_zeros((kernel_rows - t_cur, aux_bf.shape[1]))],
@@ -915,6 +923,57 @@ def build_pd_ingest_slots_cpu(
     return out
 
 
+def _make_direct_specialization_key(state_pool: _DFlash2StatePool):
+    """Build a ``direct_compile`` specialization key including state-pool shapes."""
+
+    def _key(*args, **kwargs):
+        from torch.utils._pytree import tree_flatten
+
+        leaves, structure = tree_flatten((args, kwargs))
+        arg_key = tuple(
+            (tuple(value.shape), value.dtype, str(value.device))
+            if isinstance(value, torch.Tensor)
+            else (type(value).__name__, value)
+            for value in leaves
+        )
+        state_key = tuple(
+            (tuple(buf.shape), buf.dtype, str(buf.device))
+            for buf in state_pool.get_state()
+        )
+        return (structure, arg_key, state_key)
+
+    return _key
+
+
+class _DFlash2StatePool:
+    """Expose ``DFlash2Megakernel`` state buffers as a ``direct_compile`` ``KVPool``.
+
+    Passing the 4 mutable HBM state buffers (``kv_k``, ``kv_v``, ``prefetched_ids``,
+    ``prefetched_q_logits``) through ``direct_compile(..., kv_pool=...)`` marks them
+    as XLA ``donated_inputs`` and updates them via zero-copy ``rebind_tensor`` instead
+    of ``direct_compile``'s ``mutated_input_paths`` ``.copy_()`` fallback.
+    """
+
+    def __init__(self, mk: DFlash2Megakernel) -> None:
+        self._mk = mk
+
+    def get_state(self) -> list[torch.Tensor]:
+        return [
+            self._mk.kv_k,
+            self._mk.kv_v,
+            self._mk.prefetched_ids,
+            self._mk.prefetched_q_logits,
+        ]
+
+    def set_state(self, state: list[torch.Tensor]) -> None:
+        (
+            self._mk.kv_k,
+            self._mk.kv_v,
+            self._mk.prefetched_ids,
+            self._mk.prefetched_q_logits,
+        ) = state
+
+
 class DFlash2Megakernel(nn.Module):
     """Owns packed DFlash2 weights, per-request FP8 KV ring + prefetch state, and compiled ops."""
 
@@ -1046,6 +1105,255 @@ class DFlash2Megakernel(nn.Module):
         self._verify_callables: dict[DFlash2MKConfig, Any] = {}
         self._extend_callables: dict[int, Any] = {}
         self._ingest_callables: dict[tuple[int, bool, int], Any] = {}
+        self._state_pool = _DFlash2StatePool(self)
+        self._direct_step_op: Any | None = None
+        self._direct_ext_step_op: Any | None = None
+        self._direct_seed_op: Any | None = None
+
+    def _use_direct_compile(self) -> bool:
+        """Return True when ``direct_compile`` is active for TPU compiled ops."""
+        from sglang.srt.environ import envs
+        from sglang.srt.runtime_context import get_exec
+        from sglang.srt.utils.device import is_tpu
+
+        if torch.compiler.is_compiling():
+            return False
+        if not is_tpu() or not envs.SGLANG_ENABLE_TORCH_COMPILE.get():
+            return False
+        return get_exec().graph.tpu_compile_tracer == "direct"
+
+    def _get_direct_step_op(self):
+        """Lazily build the zero-copy ``direct_compile`` wrapper for ``step``."""
+        if self._direct_step_op is None:
+            from sglang_tpu.compilation.direct_compile import direct_compile
+
+            def _direct_step_body(
+                base_rank_meta: torch.Tensor,
+                rng_step: torch.Tensor,
+                req_pool_indices: torch.Tensor,
+                seq_lens: torch.Tensor,
+                row_floors: torch.Tensor,
+                live_mask: torch.Tensor,
+                top_ks: torch.Tensor,
+                temperatures: torch.Tensor,
+                seed_bonus: torch.Tensor,
+                sim_accept_len: torch.Tensor,
+                target_hid: torch.Tensor,
+                aux: torch.Tensor,
+                weights: list[torch.Tensor],
+                req_meta_rows: int,
+                kernel_rows: int,
+                bs: int,
+                q: int,
+                sampled: bool,
+                block_verification: bool,
+                simulate_mode: int,
+            ) -> tuple[torch.Tensor, ...]:
+                rank_meta, req_meta = _pack_step_meta_op(
+                    base_rank_meta,
+                    rng_step,
+                    req_pool_indices,
+                    seq_lens,
+                    row_floors,
+                    live_mask,
+                    top_ks,
+                    temperatures,
+                    seed_bonus,
+                    sim_accept_len,
+                    req_meta_rows,
+                )
+                thid_in, aux_in = _pad_token_tensors_op(target_hid, aux, kernel_rows)
+                out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
+                    rank_meta,
+                    req_meta,
+                    thid_in,
+                    aux_in,
+                    weights,
+                    self._state_list(),
+                    bs,
+                    q,
+                    sampled,
+                    block_verification,
+                    simulate_mode,
+                    False,
+                )
+                return _unpack_step_result_tensors(
+                    out_step, seq_lens, rng_step, bs, q, sampled
+                )
+
+            self._direct_step_op = direct_compile(
+                torch.no_grad()(_direct_step_body),
+                specialization_key=_make_direct_specialization_key(self._state_pool),
+                kv_pool=self._state_pool,
+            )
+        return self._direct_step_op
+
+    def _get_direct_ext_step_op(self):
+        """Lazily build the zero-copy ``direct_compile`` wrapper for ``external_verify``."""
+        if self._direct_ext_step_op is None:
+            from sglang_tpu.compilation.direct_compile import direct_compile
+
+            def _direct_ext_step_body(
+                base_rank_meta: torch.Tensor,
+                rng_step: torch.Tensor,
+                req_pool_indices: torch.Tensor,
+                seq_lens: torch.Tensor,
+                row_floors: torch.Tensor,
+                live_mask: torch.Tensor,
+                top_ks: torch.Tensor,
+                temperatures: torch.Tensor,
+                top_ps: torch.Tensor,
+                min_ps: torch.Tensor,
+                sim_accept_len: torch.Tensor,
+                target_hid: torch.Tensor,
+                dummy_thid: torch.Tensor,
+                aux: torch.Tensor,
+                lm_weights: list[torch.Tensor],
+                weights: list[torch.Tensor],
+                req_meta_rows: int,
+                kernel_rows: int,
+                bs: int,
+                q: int,
+                block_verification: bool,
+                simulate_mode: int,
+            ) -> tuple[torch.Tensor, ...]:
+                (
+                    rank_meta,
+                    req_slots_i32,
+                    temps_f32,
+                    top_ks_i32,
+                    top_ps_f32,
+                    min_ps_f32,
+                    live_i32,
+                    thid_bf,
+                ) = _pack_filtered_verify_inputs_op(
+                    base_rank_meta,
+                    rng_step,
+                    req_pool_indices,
+                    temperatures,
+                    top_ks,
+                    top_ps,
+                    min_ps,
+                    live_mask,
+                    target_hid,
+                )
+                state = self._state_list()
+                verified = torch.ops.sglang_tpu_pallas.dflash2_filtered_verify(
+                    rank_meta,
+                    req_slots_i32,
+                    temps_f32,
+                    top_ks_i32,
+                    top_ps_f32,
+                    min_ps_f32,
+                    live_i32,
+                    sim_accept_len,
+                    thid_bf,
+                    lm_weights,
+                    [state[2], state[3]],
+                    bs,
+                    q,
+                    block_verification,
+                    simulate_mode,
+                )
+                req_meta, aux_in = _pack_external_step_inputs_op(
+                    req_pool_indices,
+                    seq_lens,
+                    row_floors,
+                    live_mask,
+                    top_ks,
+                    temperatures,
+                    verified,
+                    aux,
+                    req_meta_rows,
+                    kernel_rows,
+                )
+                out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
+                    rank_meta,
+                    req_meta,
+                    dummy_thid,
+                    aux_in,
+                    weights,
+                    state,
+                    bs,
+                    q,
+                    True,
+                    block_verification,
+                    simulate_mode,
+                    False,
+                    True,
+                )
+                return _unpack_step_result_tensors(
+                    out_step, seq_lens, rng_step, bs, q, True
+                )
+
+            self._direct_ext_step_op = direct_compile(
+                torch.no_grad()(_direct_ext_step_body),
+                specialization_key=_make_direct_specialization_key(self._state_pool),
+                kv_pool=self._state_pool,
+            )
+        return self._direct_ext_step_op
+
+    def _get_direct_seed_op(self):
+        """Lazily build the zero-copy ``direct_compile`` wrapper for ``seed``."""
+        if self._direct_seed_op is None:
+            from sglang_tpu.compilation.direct_compile import direct_compile
+
+            def _direct_seed_body(
+                base_rank_meta: torch.Tensor,
+                rng_step: torch.Tensor,
+                req_pool_indices: torch.Tensor,
+                seq_lens: torch.Tensor,
+                row_floors: torch.Tensor,
+                live_mask: torch.Tensor,
+                top_ks: torch.Tensor,
+                temperatures: torch.Tensor,
+                bonus_tokens: torch.Tensor,
+                sim_accept_len: torch.Tensor,
+                dummy_thid: torch.Tensor,
+                dummy_aux: torch.Tensor,
+                weights: list[torch.Tensor],
+                req_meta_rows: int,
+                bs: int,
+                q: int,
+                sampled: bool,
+                block_verification: bool,
+            ) -> tuple[torch.Tensor, ...]:
+                rank_meta, req_meta = _pack_step_meta_op(
+                    base_rank_meta,
+                    rng_step,
+                    req_pool_indices,
+                    seq_lens,
+                    row_floors,
+                    live_mask,
+                    top_ks,
+                    temperatures,
+                    bonus_tokens,
+                    sim_accept_len,
+                    req_meta_rows,
+                )
+                out_step = torch.ops.sglang_tpu_pallas.dflash2_step(
+                    rank_meta,
+                    req_meta,
+                    dummy_thid,
+                    dummy_aux,
+                    weights,
+                    self._state_list(),
+                    bs,
+                    q,
+                    sampled,
+                    block_verification,
+                    SIMULATE_OFF,
+                    True,
+                )
+                kv_fence_tail = out_step[0:1, 1].to(torch.float32)
+                return (kv_fence_tail, rng_step + 1) if sampled else (kv_fence_tail,)
+
+            self._direct_seed_op = direct_compile(
+                torch.no_grad()(_direct_seed_body),
+                specialization_key=_make_direct_specialization_key(self._state_pool),
+                kv_pool=self._state_pool,
+            )
+        return self._direct_seed_op
 
     def _assert_canonical_state_buffers(self) -> None:
         """Ensure mutable state buffers match ``compiled_op._canonical_tensor`` without cloning.
@@ -1504,31 +1812,96 @@ class DFlash2Megakernel(nn.Module):
         if use_ext:
             top_ps_in = top_ps if top_ps is not None else self._ones_f32(bs)
             min_ps_in = min_ps if min_ps is not None else self._zeros_f32(bs)
-            unpacked = _fused_dflash2_ext_step_op(
-                self.rank_meta,
-                rng_step,
-                req_pool_indices,
-                seq_lens,
-                row_floors,
-                live_mask,
-                top_ks_in,
-                temps_in,
-                top_ps_in,
-                min_ps_in,
-                sim_t,
-                target_hidden,
-                self.dummy_thid,
-                aux_hidden,
-                self._lm_weight_list(),
-                self._weight_list(),
-                self._state_list(),
-                cfg.req_meta_rows,
-                cfg.kernel_rows,
-                bs,
-                q,
-                cfg.block_verification,
-                cfg.simulate_mode,
+            if self._use_direct_compile():
+                from torch.utils._pytree import tree_map
+
+                from sglang.srt.compilation.compiled_op import _canonical_tensor
+
+                ext_step_args = tree_map(
+                    _canonical_tensor,
+                    (
+                        self.rank_meta,
+                        rng_step,
+                        req_pool_indices,
+                        seq_lens,
+                        row_floors,
+                        live_mask,
+                        top_ks_in,
+                        temps_in,
+                        top_ps_in,
+                        min_ps_in,
+                        sim_t,
+                        target_hidden,
+                        self.dummy_thid,
+                        aux_hidden,
+                        self._lm_weight_list(),
+                        self._weight_list(),
+                        cfg.req_meta_rows,
+                        cfg.kernel_rows,
+                        bs,
+                        q,
+                        cfg.block_verification,
+                        cfg.simulate_mode,
+                    ),
+                )
+                unpacked = self._get_direct_ext_step_op()(*ext_step_args)
+            else:
+                unpacked = _fused_dflash2_ext_step_op(
+                    self.rank_meta,
+                    rng_step,
+                    req_pool_indices,
+                    seq_lens,
+                    row_floors,
+                    live_mask,
+                    top_ks_in,
+                    temps_in,
+                    top_ps_in,
+                    min_ps_in,
+                    sim_t,
+                    target_hidden,
+                    self.dummy_thid,
+                    aux_hidden,
+                    self._lm_weight_list(),
+                    self._weight_list(),
+                    self._state_list(),
+                    cfg.req_meta_rows,
+                    cfg.kernel_rows,
+                    bs,
+                    q,
+                    cfg.block_verification,
+                    cfg.simulate_mode,
+                )
+        elif self._use_direct_compile():
+            from torch.utils._pytree import tree_map
+
+            from sglang.srt.compilation.compiled_op import _canonical_tensor
+
+            step_args = tree_map(
+                _canonical_tensor,
+                (
+                    self.rank_meta,
+                    rng_step,
+                    req_pool_indices,
+                    seq_lens,
+                    row_floors,
+                    live_mask,
+                    top_ks_in,
+                    temps_in,
+                    self._zeros_i64(bs),
+                    sim_t,
+                    target_hidden,
+                    aux_hidden,
+                    self._weight_list(),
+                    cfg.req_meta_rows,
+                    cfg.kernel_rows,
+                    bs,
+                    q,
+                    sampled,
+                    cfg.block_verification,
+                    cfg.simulate_mode,
+                ),
             )
+            unpacked = self._get_direct_step_op()(*step_args)
         else:
             unpacked = _fused_dflash2_step_op(
                 self.rank_meta,
@@ -1604,27 +1977,57 @@ class DFlash2Megakernel(nn.Module):
         top_ks_in = top_ks if sampled else self._ones_i32(bs)
         temps_in = temperatures if sampled else self._ones_f32(bs)
 
-        out = _fused_dflash2_seed_op(
-            self.rank_meta,
-            rng_step,
-            req_pool_indices,
-            seq_lens,
-            row_floors,
-            live_mask,
-            top_ks_in,
-            temps_in,
-            bonus_tokens,
-            self.zero_i32_1,
-            self.dummy_thid,
-            self.dummy_aux,
-            self._weight_list(),
-            self._state_list(),
-            cfg.req_meta_rows,
-            bs,
-            q,
-            sampled,
-            cfg.block_verification,
-        )
+        if self._use_direct_compile():
+            from torch.utils._pytree import tree_map
+
+            from sglang.srt.compilation.compiled_op import _canonical_tensor
+
+            seed_args = tree_map(
+                _canonical_tensor,
+                (
+                    self.rank_meta,
+                    rng_step,
+                    req_pool_indices,
+                    seq_lens,
+                    row_floors,
+                    live_mask,
+                    top_ks_in,
+                    temps_in,
+                    bonus_tokens,
+                    self.zero_i32_1,
+                    self.dummy_thid,
+                    self.dummy_aux,
+                    self._weight_list(),
+                    cfg.req_meta_rows,
+                    bs,
+                    q,
+                    sampled,
+                    cfg.block_verification,
+                ),
+            )
+            out = self._get_direct_seed_op()(*seed_args)
+        else:
+            out = _fused_dflash2_seed_op(
+                self.rank_meta,
+                rng_step,
+                req_pool_indices,
+                seq_lens,
+                row_floors,
+                live_mask,
+                top_ks_in,
+                temps_in,
+                bonus_tokens,
+                self.zero_i32_1,
+                self.dummy_thid,
+                self.dummy_aux,
+                self._weight_list(),
+                self._state_list(),
+                cfg.req_meta_rows,
+                bs,
+                q,
+                sampled,
+                cfg.block_verification,
+            )
         kv_fence_tail = out[0]
         next_rng = out[1] if sampled else rng_step
         return kv_fence_tail, next_rng
