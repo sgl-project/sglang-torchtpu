@@ -135,7 +135,7 @@ def test_batch_tile_plan_invariants(bs: int, q: int) -> None:
     assert cfg.r_draft >= b_tile * (q - 1)
 
 
-@pytest.mark.parametrize("bs", [1, 2, 4, 8, 16, 20, 24, 32, 64])
+@pytest.mark.parametrize("bs", [1, 2, 4, 8, 12, 14, 16, 20, 24, 32, 64])
 @pytest.mark.parametrize("q", [4, 6, 8])
 @pytest.mark.parametrize("weight_dtype", ["fp8", "nvfp4"])
 @pytest.mark.parametrize("target_lm_dtype", ["fp8", "bf16"])

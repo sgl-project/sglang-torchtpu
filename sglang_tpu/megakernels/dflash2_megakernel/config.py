@@ -382,7 +382,14 @@ def scratch_vmem_bytes(cfg: DFlash2MKConfig) -> int:
         # bf16 VMEM dynamic slices require 16-row alignment on TPU7x.
         ao_win = 16 if (16 % cfg.q == 0) else 32
         ao_rows = ((r_chunk - 1) // 16) * 16 + ao_win
+        kv_in_cols = (2 if cfg.seed_only else 4) * cfg.head_dim
         total += ao_rows * cfg.q_dim * 2  # ao_v bf16
+        total += ao_rows * cfg.q_dim * 2  # q_in_v bf16
+        total += ao_rows * kv_in_cols * 2  # kv_in_v bf16
+        if not cfg.seed_only:
+            # 2-slot ping-pong KV writeback staging (32 KiB K + 8 KiB V).
+            total += 2 * (cfg.head_dim // 4) * 128 * 4  # kv_wk_v u32
+            total += 2 * 8 * cfg.head_dim * 4  # kv_wv_v u32
         total += (r_draft + TPU_SUBLANES) * cfg.sel_rank * 4  # h_proj_v f32
     # CandidateSelector parallel gather staging
     total += 16 * cfg.sel_rank * 2  # sel_pred_v bf16
