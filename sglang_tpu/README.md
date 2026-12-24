@@ -322,7 +322,8 @@ adds:
   instead of an 8-D permute whose layout conversion is slow at unaligned latent
   sizes.
 - Runtime patches applied at worker init (`multimodal_gen/worker.py`), each with
-  the debt header: `rope.py` (RoPE without stride-2 lane access), `noise.py`
+  the debt header: `rope.py` (RoPE without stride-2 lane access, and Z-Image's
+  without complex arithmetic), `noise.py`
   (bfloat16/float16 `torch.randn` on TPU devices drawn in float32 and rounded),
   `tpu_splash_attn.py` (unmasked `USPAttention` ring calls routed to
   `TpuSplashAttentionImpl.forward_ring` for the Pallas ring kernels, falling
