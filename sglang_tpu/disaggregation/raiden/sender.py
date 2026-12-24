@@ -1695,6 +1695,11 @@ class RaidenKVSender(CommonKVSender):
         stage / push lease has settled; the normal poll path then publishes
         Failed. A room that already failed keeps its reason.
         """
+        # The decode may already have the KV (the client left after the decode
+        # answered): the finished transfer stays a success. poll() drains the
+        # engine's completions first, which is_send_done() alone would miss.
+        if self.poll() == KVPoll.Success:
+            return
         with self.kv_mgr._state_lock:
             self.kv_mgr._mark_aborted_locked(self.bootstrap_room)
             self.kv_mgr._fail_room_unless_failed_locked(

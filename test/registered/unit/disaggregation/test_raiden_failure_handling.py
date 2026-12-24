@@ -270,6 +270,55 @@ class TestPrefillAbortHandling(unittest.TestCase):
         # must stay rejected. It ages out on its own.
         self.assertTrue(mgr.is_aborted(ROOM))
 
+    def _raiden_sender(self, mgr):
+        mgr._drain_engine = lambda: None
+        mgr.is_dummy_cp_rank = False
+        mgr.bootstrap_timeout = 300
+        sender = RaidenKVSender.__new__(RaidenKVSender)
+        sender.kv_mgr = mgr
+        sender.bootstrap_room = ROOM
+        sender.conclude_state = None
+        sender.init_time = time.time()
+        sender._decode_told = False
+        sender._transfer_metric = KVTransferMetric()
+        sender._transfer_start_time = None
+        return sender
+
+    def test_abort_after_the_send_finished_keeps_it_a_success(self):
+        """A client leaving after the decode answered must not fail a transfer
+        whose KV already arrived."""
+        mgr = _prefill_manager()
+        _populate_send_state(mgr, ROOM)
+        sender = self._raiden_sender(mgr)
+        # The completion is still in the engine until the next drain.
+        mgr._drain_engine = lambda: mgr._completed_send.add(str(ROOM))
+        self.assertFalse(mgr.is_send_done(ROOM))
+
+        sender.abort()
+
+        self.assertFalse(mgr.is_failed(ROOM))
+        self.assertEqual(sender.poll(), KVPoll.Success)
+
+    def test_abort_after_a_success_poll_is_a_no_op(self):
+        mgr = _prefill_manager()
+        _populate_send_state(mgr, ROOM)
+        sender = self._raiden_sender(mgr)
+        sender.conclude_state = KVPoll.Success
+
+        sender.abort()
+
+        self.assertFalse(mgr.is_failed(ROOM))
+        self.assertEqual(sender.poll(), KVPoll.Success)
+
+    def test_abort_before_the_send_finished_still_fails_it(self):
+        mgr = _prefill_manager()
+        _populate_send_state(mgr, ROOM)
+        sender = self._raiden_sender(mgr)
+
+        sender.abort()
+
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+
     def test_peeked_failure_keeps_the_room_until_its_clear(self):
         """A held abort reports its reason before its sender drains, so reading
         it must neither conclude nor clear the sender; the later clear drops
@@ -1681,10 +1730,8 @@ class TestSenderLeases(unittest.TestCase):
         mgr = _prefill_manager()
         mgr.request_status[ROOM] = KVPoll.Transferring
         mgr._send_reads[ROOM] = {"7#0"}
-        sender = RaidenKVSender.__new__(RaidenKVSender)
-        sender.kv_mgr = mgr
-        sender.bootstrap_room = ROOM
-        sender.conclude_state = None
+        mgr._drain_engine = lambda: None  # no engine here
+        sender = _prefill_sender(mgr)
 
         sender.abort()
 
@@ -2096,6 +2143,9 @@ class TestReceiverFailureRecords(unittest.TestCase):
 
 
 def _prefill_sender(mgr):
+    # abort() polls first, which reads these.
+    mgr.is_dummy_cp_rank = False
+    mgr.bootstrap_timeout = 300
     sender = RaidenKVSender.__new__(RaidenKVSender)
     sender.kv_mgr = mgr
     sender.bootstrap_room = ROOM
@@ -2218,6 +2268,7 @@ class TestAbortKeepsTheFailureReason(unittest.TestCase):
             recv.abort()
         mgr = _prefill_manager()
         mgr.request_status[ROOM] = KVPoll.Transferring
+        mgr._drain_engine = lambda: None  # no engine here
         sender = _prefill_sender(mgr)
         sender.abort()
 
