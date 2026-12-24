@@ -152,11 +152,13 @@ def _wsum_pallas(
     cp=0,
     pwin=False,
     two=0,
+    direct_fp8=False,
 ):
     """(e4m3 u [T, He], f32 [T, 1] scales) of sum_k tw[t, k] * rms(post * y3[k, t]) over the
     slot-major y3 [K, T, He] bf16, in one pass (slots summed in order). tw_rows: read tw [T, K]
     as is (no slot-major relayout copy). into: (u, s) of more rows, written in place at rows
-    [0, T)."""
+    [0, T). direct_fp8: use log-depth tree reductions (_rsum/_rmax), fused scalar multiply
+    rsqrt * twk, and direct fp8 output stores per rsub piece (no rblk f32 VMEM staging buffer)."""
 
     if rt:  # y3 u32 row tiles [K, T, He / 256, 128] (gmm_v2 out_row_tiles rows)
         K_, T_, ng = y3.shape[:3]
@@ -166,10 +168,16 @@ def _wsum_pallas(
         K_, T_, He_ = cp, y3.shape[1], 2 * y3.shape[2]
     else:
         K_, T_, He_ = y3.shape
+    if direct_fp8:
+        assert not two and into is None, (two, into)
+        assert T_ % rblk == 0 and rblk % rsub == 0 and rsub >= 16, (T_, rblk, rsub)
     tw3 = tw.astype(F32) if tw_rows else tw.astype(F32).T.reshape(K_, T_, 1)
 
     def kernel(y_ref, tw_ref, post_ref, *refs):
-        if two:
+        if direct_fp8:
+            u_ref, s_ref = refs[-2:]
+            q_ref = None
+        elif two:
             u_ref, s_ref, q_ref, xsc = refs[-4:]
         else:
             u_ref, s_ref, q_ref = refs[-3:]
@@ -249,23 +257,35 @@ def _wsum_pallas(
                 else:
                     xk = y_ref[k, pl.ds(r0, rsub), :].astype(F32)
                 x = xk * (post_ref[...] if pw is None else pw)
-                ms = jnp.sum(x * x, axis=-1, keepdims=True) * (1.0 / He_)
                 twk = (
                     tw_ref[pl.ds(r0, rsub), k : k + 1]
                     if tw_rows
                     else tw_ref[k, pl.ds(r0, rsub), :]
                 )
-                z = x * jax.lax.rsqrt(ms + POST_EPS) * twk
+                if direct_fp8:
+                    ms = _rsum(x * x) * (1.0 / He_)
+                    z = x * (jax.lax.rsqrt(ms + POST_EPS) * twk)
+                else:
+                    ms = jnp.sum(x * x, axis=-1, keepdims=True) * (1.0 / He_)
+                    z = x * jax.lax.rsqrt(ms + POST_EPS) * twk
                 acc = z if acc is None else acc + z
-            sc = jnp.maximum(jnp.max(jnp.abs(acc), axis=1, keepdims=True), 1e-30) * (
-                1.0 / 448.0
-            )
-            q_ref[pl.ds(r0, rsub), :] = acc / sc
+            if direct_fp8:
+                sc = jnp.maximum(_rmax(jnp.abs(acc)), 1e-30) * (1.0 / 448.0)
+                # Clamp before e4m3fn cast so reciprocal rounding cannot push max abs past 448.
+                u_ref[pl.ds(r0, rsub), :] = jnp.clip(
+                    acc * (1.0 / sc), -448.0, 448.0
+                ).astype(FP8)
+            else:
+                sc = jnp.maximum(
+                    jnp.max(jnp.abs(acc), axis=1, keepdims=True), 1e-30
+                ) * (1.0 / 448.0)
+                q_ref[pl.ds(r0, rsub), :] = acc / sc
             s_ref[pl.ds(r0, rsub), :] = sc
             return c
 
         jax.lax.fori_loop(0, rblk // rsub, sub2 if two else sub, 0, unroll=unroll)
-        u_ref[...] = q_ref[...].astype(FP8)
+        if not direct_fp8:
+            u_ref[...] = q_ref[...].astype(FP8)
 
     Tout = into[0].shape[0] if into is not None else T_
     tw_spec = (
@@ -298,8 +318,12 @@ def _wsum_pallas(
             pl.BlockSpec((rblk, He_), lambda i: (i, 0)),
             pl.BlockSpec((rblk, 1), lambda i: (i, 0)),
         ),
-        scratch_shapes=[pltpu.VMEM((rblk, He_), F32)]
-        + ([pltpu.VMEM((K_, rsub, He_), F32)] if two else []),
+        scratch_shapes=(
+            []
+            if direct_fp8
+            else [pltpu.VMEM((rblk, He_), F32)]
+            + ([pltpu.VMEM((K_, rsub, He_), F32)] if two else [])
+        ),
         input_output_aliases={3: 0, 4: 1} if into is not None else {},
         compiler_params=_cp(
             dimension_semantics=("parallel",), vmem_limit_bytes=48 * 1024 * 1024
@@ -494,6 +518,7 @@ def _dot_res_ws_pallas(
     bias=None,
     dsplit=1,
     last=False,
+    last_f32=False,
     og=None,
     osub=32,
 ):
@@ -511,11 +536,11 @@ def _dot_res_ws_pallas(
     LLO list scheduler interleaves the epilogue with the MXU stream instead of after it.
     bias (with wr): also the router top-k (ids, weights) of each router row block. dsplit: the
     step's dot as dsplit column sub-dots (smaller live result sets). last (the stage's last
-    layer): only stream' as bf16 (no next-layer rows; pre unused). og (the RPA outputs, gate;
-    x8 / xs None): the o-gate quant (_ogate_pallas, bit-exact) of block i + 1 runs in step
-    (i, j)'s basic block (osub-row pieces of its rows [j * er, (j + 1) * er)) into a VMEM
-    e4m3 buffer the dot of block i + 1 reads: grid row -1 runs only block 0's o-gate.
-    -> (stream', z8, zs[, logits]) or bf16 stream'."""
+    layer): only stream' (no next-layer rows; pre unused), as f32 when last_f32 else bf16.
+    og (the RPA outputs, gate; x8 / xs None): the o-gate quant (_ogate_pallas, bit-exact) of
+    block i + 1 runs in step (i, j)'s basic block (osub-row pieces of its rows [j * er,
+    (j + 1) * er)) into a VMEM e4m3 buffer the dot of block i + 1 reads: grid row -1 runs only
+    block 0's o-gate. -> (stream', z8, zs[, logits]) or stream'."""
 
     T_, Kd = og[1].shape if og is not None else x8.shape
     H_ = w_all.shape[2]
@@ -531,6 +556,7 @@ def _dot_res_ws_pallas(
     ogh = KV_GROUP * Q_HEADS // KV_HEADS  # o-gate: 16 heads per RPA group
     orows = ogh // 4  # u32 rows per token
     assert not last or (wr is None and not ys and rsub >= 16)
+    assert not last_f32 or last
     E_ = wr.shape[1] if wr is not None else 0
     tk = bias is not None
     zc = rsub < 16  # e4m3 rows of fewer than 16 rows do not store; stage them in f32
@@ -677,7 +703,7 @@ def _dot_res_ws_pallas(
                     :, cs(c)
                 ] * _bf(d * r1)
                 if last:
-                    so_ref[re, cs(c)] = x.astype(BF16)
+                    so_ref[re, cs(c)] = x if last_f32 else x.astype(BF16)
                     continue
                 so_ref[re, cs(c)] = x
                 v = _rsum(x * x)
@@ -865,7 +891,10 @@ def _dot_res_ws_pallas(
     ]
     out_specs = [blk, blk, pl.BlockSpec((er, 1), sh(ep))]
     if last:
-        out_shape, out_specs = [jax.ShapeDtypeStruct((T_, H_), BF16)], [blk]
+        out_shape, out_specs = (
+            [jax.ShapeDtypeStruct((T_, H_), F32 if last_f32 else BF16)],
+            [blk],
+        )
     dt = F32 if ry else BF16
     scratch = [pltpu.VMEM((tm, H_), dt), pltpu.VMEM((tm, H_), dt)]
     if sv:

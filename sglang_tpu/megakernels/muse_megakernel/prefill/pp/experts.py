@@ -32,13 +32,18 @@ from sglang_tpu.megakernels.muse_megakernel.prefill.pp.kernels import (
 from sglang_tpu.moe.pallas import gmm_v2 as G
 from sglang_tpu.moe.pallas.gmm_v2 import TileSizes, gmm_v2
 
-# fp4 expert tiles (tile_m, tile_k, tile_n, row_level): spep's fp4 tiles; w2 one 4096 n tile
-FP4_W13_TILES = (320, 4096, 2048, 80)
+# fp4 expert tiles for T > 2048 (currently padded buckets 4096 and 8192):
+# - w13 uses tm=384 with non-uniform row tiers (80, 176, 272, 384) to eliminate
+#   the 2nd tile split on experts with 321..384-row sublane-aligned spans (at
+#   T=8192, mean 256 tok/expert) while keeping each tier 16-sublane aligned and
+#   within 48K IMEM.
+# - w2 stays on tm=320 with row_level=80 (33.2K IMEM; tm=384 gave <0.05 ms/8L).
+FP4_W13_TILES = (384, 4096, 2048, 0, (80, 176, 272, 384))
 FP4_W2_TILES = (320, 4096, 4096, 80)
 # Small-chunk fp4 tiles specialized for padded chunk rows T <= 2048 (M = 8*T across
 # 256 experts -> mean 32..64 tok/expert): tm=192, row_level=48 gives [48, 96, 144, 192]
 # (matching 1k/2k expert counts without the rows=160 register-spill cliff).
-# T >= 4096 keeps FP4_W13_TILES / FP4_W2_TILES (tm=320, row_level=80).
+# T > 2048 uses FP4_W13_TILES / FP4_W2_TILES.
 FP4_SMALL_W13_TILES = (192, 4096, 2048, 48)
 FP4_SMALL_W2_TILES = (192, 4096, 4096, 48)
 # fp8 expert tiles (prefill/spep EXPERT_TILES fp8; w13 tile_n halved like its fused silu)
@@ -59,24 +64,30 @@ W2_NBUF = 3
 # tile), static unrolled DMAs interleaved across the 16 matmul chunks avoid DMA-issue
 # loop serialization and basic-block splits inside mm(rows).
 W2_LIVE_DMA_MAX_TOKENS = 2048
-# post-expert wsum on the w2 column pairs (rsub, rblk, unroll)
-WSUM_CP = (16, 256, 8)
+# post-expert wsum on the w2 column pairs (rsub, rblk, unroll): 32-row sub-tiles
+# quantized directly to fp8 inside the loop (unroll=1 avoids IMEM bloat and
+# eliminates the rblk-row f32 VMEM staging buffer).
+WSUM_CP = (32, 128, 1)
 # fp8 layers' wsum rows per block
 WSUM_RBLK = 256
 
 
 def _fp4_tiles(
     n_tokens: int,
-) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+) -> tuple[
+    tuple[int | tuple[int, ...], ...],
+    tuple[int | tuple[int, ...], ...],
+]:
     """Select ``(w13_tiles, w2_tiles)`` for a static padded chunk of ``n_tokens`` tokens.
 
     Args:
         n_tokens: Static padded chunk token count ``T`` (multiple of 1024).
 
     Returns:
-        ``((tm, tk, tn, row_level), (tm, tk, tn, row_level))`` for w13 and w2.
-        Every ``row_level`` and ``tm`` is a multiple of 16 (sublane packing width)
-        so ``_cp_pack`` half-row slices stay 8-sublane aligned.
+        ``(w13_tiles, w2_tiles)`` positional argument tuples for ``TileSizes`` /
+        ``PPTiles`` (``(tm, tk, tn, row_level[, row_sizes])``). Every resolved
+        row tier and ``tm`` is a multiple of 16 (sublane packing width) so
+        ``_cp_pack`` half-row slices stay 8-sublane aligned.
     """
     if n_tokens <= 2048:
         return FP4_SMALL_W13_TILES, FP4_SMALL_W2_TILES
@@ -193,6 +204,7 @@ def moe_fp4(ids, tw, xe, pre, post, w13, s13, w2, s2):
             tw_rows=True,
             unroll=unroll,
             cp=TOP_K,
+            direct_fp8=True,
         )
 
 
@@ -300,8 +312,7 @@ def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out, *, live_dma: bool = True):
         assert n_out >= M + tm, (n_out, M, tm)
     nd = tm
     per = -(-nd // nch)  # static row DMAs issued per column chunk when not live_dma
-    level = t.row_level
-    sizes = list(range(level, tm, level)) + [tm] if level else [tm]
+    sizes = G.resolve_row_sizes(t, sub)
     # Power-of-two row wait widths covering any live tile count 1..tm via
     # byte-counted DMA semaphore waits (each started 1-row DMA transfers W*4 bytes).
     wait_bits = []
