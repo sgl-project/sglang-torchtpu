@@ -4,8 +4,9 @@
 # Adapted from vllm: https://github.com/vllm-project/vllm/blob/v0.7.3/vllm/attention/backends/abstract.py
 
 from abc import ABC, abstractmethod
+from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, Self, TypeVar
 
 import torch
 
@@ -99,7 +100,13 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         raise NotImplementedError
 
 
+QKWeights = tuple[torch.Tensor, ...]
+RoPEStyle = Literal["neox", "interleaved"]
+
+
 class AttentionImpl(ABC, Generic[T]):
+    supports_qk_norm_config = False
+
     # forward_varlen reads a packed [0, used, total] layout's live length from
     # cu_seqlens on device, so callers may pass no host bounds.
     trailing_padding_on_device: bool = False
@@ -116,6 +123,19 @@ class AttentionImpl(ABC, Generic[T]):
         **extra_impl_args,
     ) -> None:
         raise NotImplementedError
+
+    @classmethod
+    def configure_qk_norm(
+        cls,
+        *,
+        layers: list[tuple[Self, QKWeights, QKWeights]],
+        rope_dim: int,
+        rope_style: RoPEStyle,
+    ) -> None:
+        """Specialize a group of (implementation, Q weights, K weights) before first use."""
+
+    def validate_weight_update(self) -> None:
+        """Reject replacement if this implementation requires static weights."""
 
     def preprocess_qkv(self, qkv: torch.Tensor, attn_metadata: T) -> torch.Tensor:
         """Preprocess QKV tensor before performing attention operation.
@@ -223,6 +243,36 @@ class AttentionImpl(ABC, Generic[T]):
     @classmethod
     def supports_ring_resume(cls) -> bool:
         return cls.forward_ring_resume is not AttentionImpl.forward_ring_resume
+
+
+class QKNormBatch:
+    """Collect loaded per-head RMSNorm multipliers for one initialization pass."""
+
+    def __init__(self) -> None:
+        self._groups: defaultdict[
+            tuple[type[AttentionImpl], int, RoPEStyle],
+            list[tuple[AttentionImpl, QKWeights, QKWeights]],
+        ] = defaultdict(list)
+
+    def add(
+        self,
+        impl: AttentionImpl,
+        *,
+        q_weights: QKWeights,
+        k_weights: QKWeights,
+        rope_dim: int,
+        rope_style: RoPEStyle,
+    ) -> None:
+        """Include every stream's effective multipliers before norm-preserving RoPE."""
+        if impl.supports_qk_norm_config:
+            self._groups[type(impl), rope_dim, rope_style].append(
+                (impl, q_weights, k_weights)
+            )
+
+    def configure(self) -> None:
+        for (backend, dim, style), layers in self._groups.items():
+            backend.configure_qk_norm(layers=layers, rope_dim=dim, rope_style=style)
+        self._groups.clear()
 
 
 def wrap_attention_impl_forward(attn_impl: AttentionImpl) -> AttentionImpl:

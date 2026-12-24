@@ -175,6 +175,12 @@ def _exchange_attend(attention, cu_seqlens, *, world, rows, sizes, first, combin
     from sglang_tpu.multimodal_gen import tpu_splash_attn
 
     impl = attention._attention_impl
+    if getattr(impl, "use_fixed_max", False):
+        parts_op = tpu_splash_attn._FLASH_LIVE_LENGTH_PARTS_FIXED_MAX_OP
+        rows_op = tpu_splash_attn._FLASH_LIVE_LENGTH_FIXED_MAX_OP
+    else:
+        parts_op = tpu_splash_attn._FLASH_LIVE_LENGTH_PARTS_OP
+        rows_op = tpu_splash_attn._FLASH_LIVE_LENGTH_OP
     live = cu_seqlens[1:2].to(torch.int32)
     groups = len(sizes)
     in_place = _blocks_divide(rows, world)
@@ -185,9 +191,7 @@ def _exchange_attend(attention, cu_seqlens, *, world, rows, sizes, first, combin
         rows, d]``; returns ``[source rank, size, rows, d]``."""
         if in_place:
             # source rank w's rows are the gathered sequence's rows w * rows ..
-            return tpu_splash_attn._FLASH_LIVE_LENGTH_PARTS_OP(
-                buffer, live, impl.softmax_scale, size, col
-            )
+            return parts_op(buffer, live, impl.softmax_scale, size, col)
         # A kernel block straddles source ranks: copy each part out into the
         # gathered sequence's [S, size * d] rows, as the full call reads them.
         d = buffer.shape[-1]
@@ -200,9 +204,7 @@ def _exchange_attend(attention, cu_seqlens, *, world, rows, sizes, first, combin
             )
             for p in range(3)
         )
-        out = tpu_splash_attn._FLASH_LIVE_LENGTH_OP(
-            q_g, k_g, v_g, live, impl.softmax_scale, size
-        )[: world * rows]
+        out = rows_op(q_g, k_g, v_g, live, impl.softmax_scale, size)[: world * rows]
         return out.view(world, rows, size, d).permute(0, 2, 1, 3)
 
     # group -> (received buffer, column block where its q|k|v start)
