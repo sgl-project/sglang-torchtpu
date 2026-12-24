@@ -58,12 +58,6 @@
   "torch.tpu._get_cache_stats": [
     "sglang_tpu/compilation/recompilation_checker.py"
   ],
-  "torch.tpu.device_count": [
-    "test/registered/tpu/unit/test_diffusion_tpu_hunyuan_image3.py",
-    "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_vae_kernels_tpu.py",
-    "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_vae_opt_tpu.py",
-    "test/registered/tpu/unit/test_diffusion_tpu_qwen_image.py"
-  ],
   "torch.tpu.empty_cache": [
     "test/registered/tpu/unit/test_diffusion_tpu_platform.py"
   ],

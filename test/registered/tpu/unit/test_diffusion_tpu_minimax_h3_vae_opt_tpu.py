@@ -37,10 +37,13 @@ from sglang_tpu.multimodal_gen.minimax_h3 import vae_opt as vo  # noqa: E402
 
 
 def _has_tpu() -> bool:
-    # torch_tpu adds torch.tpu where it finds a TPU.
-    tpu = getattr(torch, "tpu", None)
     try:
-        return tpu is not None and tpu.device_count() > 0
+        acc = torch.accelerator.current_accelerator(check_available=True)
+        return (
+            acc is not None
+            and acc.type == "tpu"
+            and torch.accelerator.device_count() > 0
+        )
     except RuntimeError:
         return False
 

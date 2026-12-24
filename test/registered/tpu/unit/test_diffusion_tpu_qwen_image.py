@@ -268,7 +268,12 @@ def _has_tpu() -> bool:
     if importlib.util.find_spec("torch_tpu") is None:
         return False
     try:
-        return torch.tpu.device_count() > 0
+        acc = torch.accelerator.current_accelerator(check_available=True)
+        return (
+            acc is not None
+            and acc.type == "tpu"
+            and torch.accelerator.device_count() > 0
+        )
     except Exception:
         return False
 
