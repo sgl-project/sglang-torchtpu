@@ -192,7 +192,7 @@ class TestUnifiedSpecRaidenPD(_raiden_ut.RaidenRendezvousTestCase):
         )
         for mode in ("prefill", "decode"):
             with ctx(
-                disaggregation_mode=mode, disaggregation_transfer_backend="raiden"
+                disaggregation_mode=mode, disaggregation_transfer_backend="tpu-sync"
             ):
                 self.assertTrue(ukp.unified_kv_pool_enabled(kvc))
 

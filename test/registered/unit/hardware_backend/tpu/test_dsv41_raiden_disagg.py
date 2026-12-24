@@ -256,7 +256,7 @@ def _make_dsv41_pool(
     swa_pages: int = 7,
     bootstrap_port: int = 8998,
     disaggregation_mode: str = "null",
-    disaggregation_transfer_backend: str = "raiden",
+    disaggregation_transfer_backend: str = "tpu-sync",
     enable_encoder_swa_bounded_replay: bool = False,
     chunked_prefill_size: int = 8192,
     speculative_algorithm: str | None = None,
@@ -465,7 +465,7 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
             swa_pages=swa_pages,
             bootstrap_port=bootstrap_port,
             disaggregation_mode="prefill",
-            disaggregation_transfer_backend="raiden",
+            disaggregation_transfer_backend="tpu-sync",
         )
         decode_pool = _make_dsv41_pool(
             self,
@@ -474,7 +474,7 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
             swa_pages=swa_pages,
             bootstrap_port=bootstrap_port,
             disaggregation_mode="decode",
-            disaggregation_transfer_backend="raiden",
+            disaggregation_transfer_backend="tpu-sync",
         )
 
         _bootstrap = RaidenKVBootstrapServer(host="127.0.0.1", port=bootstrap_port)
@@ -633,7 +633,7 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
             full_pages=15,
             swa_pages=7,
             disaggregation_mode="prefill",
-            disaggregation_transfer_backend="raiden",
+            disaggregation_transfer_backend="tpu-sync",
         )
         groups = get_raiden_kv_caches(pool)
 

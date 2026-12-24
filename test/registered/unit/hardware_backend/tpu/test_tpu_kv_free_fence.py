@@ -1034,7 +1034,7 @@ class TestPPFenceGate(CustomTestCase):
         scheduler.spec_algorithm = spec_algorithm
         scheduler.device_module = SimpleNamespace(synchronize=_no_device_sync)
         scheduler.tree_cache = SimpleNamespace(cache_controller=None)
-        with self._hicache_io_backend("raiden"), get_parallel().override(pp_size=2):
+        with self._hicache_io_backend("tpu-sync"), get_parallel().override(pp_size=2):
             scheduler.maybe_init_kv_free_fence()
         return scheduler, allocator
 
