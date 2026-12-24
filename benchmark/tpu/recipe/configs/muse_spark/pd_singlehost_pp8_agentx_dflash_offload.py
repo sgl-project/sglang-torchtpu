@@ -44,6 +44,46 @@ PREFILL_MEM_FRACTION = float(os.environ.get("PREFILL_MEM_FRACTION", "0.94"))
 PREFILL_SWA_FULL_TOKENS_RATIO = float(
     os.environ.get("PREFILL_SWA_FULL_TOKENS_RATIO", "0.04")
 )
+# Async micro-batch depth for PP8 buffered hand-off (pp_loop_size = 8 + depth).
+# Keep default at 1 until live A/B validates depth=3/4 against P0 HBM pressure
+# and Raiden staging slots; when raised above 1, PREFILL_CONFIG pairs it with
+# SGLANG_TPU_PP_BUFFERED_SEND_DEPTH >= depth so PP7 early_close never stalls.
+PREFILL_PP_ASYNC_BATCH_DEPTH = int(os.environ.get("PREFILL_PP_ASYNC_BATCH_DEPTH", "1"))
+_PREFILL_BUFFERED_MAX_RECEIVES = int(
+    os.environ.get("SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES", "7")
+)
+if not 1 <= PREFILL_PP_ASYNC_BATCH_DEPTH <= _PREFILL_BUFFERED_MAX_RECEIVES:
+    raise ValueError(
+        f"PREFILL_PP_ASYNC_BATCH_DEPTH={PREFILL_PP_ASYNC_BATCH_DEPTH} must be "
+        f"within [1, {_PREFILL_BUFFERED_MAX_RECEIVES}] (hardware receive-flag cap)"
+    )
+# Prefill cuts long closing transfers into bounded page parts; Decode only pulls
+# 1 part at a time (MAX_INFLIGHT_PULLS=1). Role-specific Decode staging sizing
+# (40 GiB / 128 blocks -> 30 slots x (128 MiB Full + 31.5 MiB SWA) = 37.38 GiB)
+# preserves all 30 staging slots while reclaiming ~90.6 GiB of Decode host RAM.
+PREFILL_MAX_TRANSFER_PAGES = int(
+    os.environ.get("SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES", "64")
+)
+DECODE_RAIDEN_HOST_POOL_GB = int(
+    os.environ.get(
+        "DECODE_RAIDEN_HOST_POOL_GB",
+        os.environ.get("RAIDEN_HOST_POOL_GB", "40"),
+    )
+)
+DECODE_RAIDEN_MAX_BLOCKS = int(
+    os.environ.get(
+        "DECODE_RAIDEN_MAX_BLOCKS",
+        os.environ.get("RAIDEN_MAX_BLOCKS", "128"),
+    )
+)
+if (
+    PREFILL_MAX_TRANSFER_PAGES > 0
+    and DECODE_RAIDEN_MAX_BLOCKS < PREFILL_MAX_TRANSFER_PAGES
+):
+    raise ValueError(
+        f"DECODE_RAIDEN_MAX_BLOCKS={DECODE_RAIDEN_MAX_BLOCKS} must be >= "
+        f"SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES={PREFILL_MAX_TRANSFER_PAGES}"
+    )
 # Default PP8 prefill host HiCache to 80 GiB with PREFILL_HICACHE_SWA_FRACTION=0.17:
 # gives ~1.11M SWA host tokens and ~16.2M Full host tokens while keeping P0
 # cgroup peak safely below 900 GiB.
@@ -224,6 +264,7 @@ PREFILL_CONFIG["server_args"].update(
     # which caps each microbatch to 1 chunked + 3 short requests and leaves
     # most of the 8192-token chunk unused during HoL-sharing passes.
     pp_max_micro_batch_size=int(os.environ.get("PREFILL_PP_MAX_MICRO_BS", "16")),
+    pp_async_batch_depth=PREFILL_PP_ASYNC_BATCH_DEPTH,
     **_PREFILL_SCHED_ARGS,
     mem_fraction_static=PREFILL_MEM_FRACTION,
     swa_full_tokens_ratio=PREFILL_SWA_FULL_TOKENS_RATIO,
@@ -249,6 +290,16 @@ PREFILL_CONFIG["runtime_env"].update(
         "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF": os.environ.get(
             "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", "1"
         ),
+        **(
+            {
+                "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH": str(
+                    min(PREFILL_PP_ASYNC_BATCH_DEPTH, _PREFILL_BUFFERED_MAX_RECEIVES)
+                )
+            }
+            if PREFILL_PP_ASYNC_BATCH_DEPTH > 1
+            and not os.environ.get("SGLANG_TPU_PP_BUFFERED_SEND_DEPTH")
+            else {}
+        ),
         "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST": os.environ.get(
             "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST", "1"
         ),
@@ -257,9 +308,7 @@ PREFILL_CONFIG["runtime_env"].update(
         # 1 inflight pull, PULL_PUMP_MS=0): bounds per-burst H2D DMA size to
         # preserve flat Decode copy_done_sync while giving 1-part warm rooms
         # 2x finer interleaving granularity between cold slices.
-        "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES": os.environ.get(
-            "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES", "64"
-        ),
+        "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES": str(PREFILL_MAX_TRANSFER_PAGES),
         "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS": os.environ.get(
             "SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS", "524288"
         ),
@@ -425,6 +474,8 @@ DECODE_CONFIG["server_args"].update(
 DECODE_CONFIG["runtime_env"].update(
     {
         **_COMMON_ENVS,
+        "SGLANG_RAIDEN_HOST_POOL_GB": str(DECODE_RAIDEN_HOST_POOL_GB),
+        "SGLANG_RAIDEN_MAX_BLOCKS": str(DECODE_RAIDEN_MAX_BLOCKS),
         "SGLANG_RAIDEN_PIPELINE_TRANSFER": "1",
         "SGLANG_TPU_DRAM_OFFLOAD_PEER_PP_SIZE": "8",
         # Keep Raiden H2D pulls strictly serialized (1 worker, 1 inflight pull)

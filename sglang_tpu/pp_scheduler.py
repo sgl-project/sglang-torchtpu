@@ -5,6 +5,7 @@ decode transfer consensus over it."""
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
@@ -29,6 +30,70 @@ from sglang_tpu.pp_wave import (
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+logger = logging.getLogger(__name__)
+
+
+def resolve_buffered_send_depth(
+    *,
+    pp_async_batch_depth: int,
+    max_receives: int,
+    warn: bool = False,
+) -> int:
+    """Resolve the outgoing send queue depth for ``PPBufferedHandoff`` so KV
+    HBM reservation and runtime hand-off construction always agree.
+
+    Under ``PPBufferedHandoff``, the last pipeline stage pops its deferred
+    output queue (and triggers Raiden ``early_close``) for micro-batch ``m``
+    only when it receives ``m + pp_async_batch_depth`` from the preceding
+    stage. Upstream stages block in ``_queue_send(m + d - 1)`` behind send
+    completion of ``m + d - 1 - send_depth``, and receive posting blocks behind
+    ``m + d - max_receives`` (hardware ceiling: 8 receive flags minus 1 spare).
+    Keeping ``send_depth >= pp_async_batch_depth`` and
+    ``pp_async_batch_depth <= max_receives`` avoids starving last-stage
+    output collection and ``early_close``.
+
+    This helper preserves ``SGLANG_TPU_PP_BUFFERED_SEND_DEPTH`` as configured
+    so memory-tight non-last PP stages do not silently lose KV capacity; when
+    ``warn=True`` it logs actionable warnings for under-sized configurations.
+
+    Args:
+        pp_async_batch_depth: Scheduler ``--pp-async-batch-depth`` (>= 1).
+        max_receives: Outstanding receive-flag cap
+            (``SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES``, 1..7).
+        warn: Emit warnings when ``send_depth < pp_async_batch_depth`` or
+            ``pp_async_batch_depth > max_receives``.
+
+    Returns:
+        The resolved ``SGLANG_TPU_PP_BUFFERED_SEND_DEPTH`` integer.
+    """
+    send_depth = int(tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get())
+    batch_depth = max(1, int(pp_async_batch_depth))
+    recv_cap = max(1, int(max_receives))
+    if warn:
+        if batch_depth > recv_cap:
+            logger.warning(
+                "pp_async_batch_depth=%d exceeds "
+                "SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES=%d; receive-flag "
+                "backpressure will delay last-stage output collection and "
+                "Raiden early_close. Keep pp_async_batch_depth <= %d.",
+                batch_depth,
+                recv_cap,
+                recv_cap,
+            )
+        if send_depth < batch_depth:
+            recommended = min(batch_depth, recv_cap)
+            logger.warning(
+                "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH=%d is smaller than "
+                "pp_async_batch_depth=%d; upstream _queue_send stalls can "
+                "delay last-stage output collection and Raiden early_close. "
+                "Set SGLANG_TPU_PP_BUFFERED_SEND_DEPTH=%d if non-last PP "
+                "stages have HBM headroom.",
+                send_depth,
+                batch_depth,
+                recommended,
+            )
+    return send_depth
 
 
 def _check_aux_capture_relay(model: nn.Module) -> None:
@@ -98,6 +163,13 @@ def build_scheduler_pp_wave(
     aux_hidden = model_runner.model_config.hidden_size
     if tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
         _check_buffered_supported()
+        max_receives = tpu_envs.SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES.get()
+        server_args = getattr(model_runner, "server_args", None)
+        send_depth = resolve_buffered_send_depth(
+            pp_async_batch_depth=getattr(server_args, "pp_async_batch_depth", 1) or 1,
+            max_receives=max_receives,
+            warn=getattr(pp_group, "rank", 0) == 0,
+        )
         wave = build_pp_buffered_handoff(
             pp_group=pp_group,
             world_group=world_group,
@@ -108,8 +180,8 @@ def build_scheduler_pp_wave(
             aux_dtype=model_runner.dtype,
             aux_hidden=aux_hidden,
             device=torch.device(model_runner.device),
-            depth=tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get(),
-            max_receives=tpu_envs.SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES.get(),
+            depth=send_depth,
+            max_receives=max_receives,
             rows_of=lambda batch: pp_forward_rows(model_runner, batch),
         )
         assert policy.t_bucketer is not None and policy.b_bucketer is not None
@@ -171,14 +243,20 @@ def buffered_handoff_reserve_bytes(
     )
     has_prev = pp_rank is None or pp_rank > 0
     has_next = pp_rank is None or pp_size is None or pp_rank < pp_size - 1
+    max_receives = tpu_envs.SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES.get()
+    send_depth = resolve_buffered_send_depth(
+        pp_async_batch_depth=getattr(server_args, "pp_async_batch_depth", 1) or 1,
+        max_receives=max_receives,
+        warn=False,
+    )
     return hbm_reserve_bytes(
         max_rows=max(t_bucketer.max_val, b_bucketer.max_val),
         hidden=pp_transfer_hidden_size(model_config),
         num_aux=num_relayed_aux_slots(spec_aux_config, model),
         dtype=getattr(model, "pp_transfer_dtype", model_dtype),
         aux_dtype=model_dtype,
-        depth=tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get(),
-        max_receives=tpu_envs.SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES.get(),
+        depth=send_depth,
+        max_receives=max_receives,
         zero_residual_rows=_zero_residual_rows(t_bucketer, b_bucketer),
         aux_hidden=model_config.hidden_size,
         has_prev=has_prev,

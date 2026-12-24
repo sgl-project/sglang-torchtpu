@@ -2,11 +2,15 @@
 in-process transport."""
 
 import contextlib
+import importlib
+import os
 import threading
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+import pytest
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -995,6 +999,186 @@ class TestBufferedHandoffWiring(unittest.TestCase):
             self.assertEqual(buffered_proxy[name].dtype, torch.float32)
             # The wave warms row views of its full-height buffer.
             self.assertIsNotNone(wave_proxy[name]._base)
+
+
+@pytest.mark.parametrize(
+    (
+        "batch_depth",
+        "max_receives",
+        "env_send_depth",
+        "warn",
+        "expected_depth",
+        "expect_send_warn",
+        "expect_recv_warn",
+    ),
+    [
+        (1, 7, 2, True, 2, False, False),
+        (2, 7, 2, True, 2, False, False),
+        (3, 7, 2, True, 2, True, False),
+        (3, 7, 3, True, 3, False, False),
+        (4, 7, 2, True, 2, True, False),
+        (4, 7, 4, True, 4, False, False),
+        (4, 7, 2, False, 2, False, False),
+        (8, 7, 7, True, 7, True, True),
+        (8, 7, 8, True, 8, False, True),
+    ],
+)
+def test_resolve_buffered_send_depth(
+    caplog,
+    batch_depth,
+    max_receives,
+    env_send_depth,
+    warn,
+    expected_depth,
+    expect_send_warn,
+    expect_recv_warn,
+):
+    with (
+        tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.override(env_send_depth),
+        caplog.at_level("WARNING", logger=pp_scheduler.__name__),
+    ):
+        got = pp_scheduler.resolve_buffered_send_depth(
+            pp_async_batch_depth=batch_depth,
+            max_receives=max_receives,
+            warn=warn,
+        )
+    assert got == expected_depth
+    messages = "\n".join(r.getMessage() for r in caplog.records)
+    assert ("is smaller than pp_async_batch_depth" in messages) is expect_send_warn
+    assert ("exceeds SGLANG_TPU_PP_BUFFERED_MAX_RECEIVES" in messages) is (
+        expect_recv_warn
+    )
+
+
+@pytest.mark.parametrize(
+    ("pp_rank", "pp_size", "send_depth", "expected_sends"),
+    [
+        (0, 8, 2, 3),
+        (0, 8, 4, 5),
+        (3, 8, 2, 3),
+        (3, 8, 4, 5),
+        (7, 8, 2, 0),
+        (7, 8, 4, 0),
+    ],
+)
+def test_buffered_handoff_reserve_bytes_last_stage_invariant_to_send_depth(
+    pp_rank, pp_size, send_depth, expected_sends
+):
+    buckets = (
+        Bucketer(name="Token", buckets=[64, 256]),
+        Bucketer(name="Bs", buckets=[1, 32]),
+    )
+    model = SimpleNamespace(pp_transfer_dtype=torch.float32)
+    model_config = SimpleNamespace(context_len=4096, hidden_size=16)
+    server_args = SimpleNamespace(pp_async_batch_depth=send_depth)
+    with (
+        tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.override(send_depth),
+        patch(
+            "sglang_tpu.compilation.decoder_compile_policy.forward_bucketers",
+            return_value=buckets,
+        ),
+    ):
+        got = pp_scheduler.buffered_handoff_reserve_bytes(
+            model=model,
+            model_config=model_config,
+            model_dtype=torch.bfloat16,
+            server_args=server_args,
+            spec_aux_config=SpecAuxHiddenStateConfig(),
+            pp_rank=pp_rank,
+            pp_size=pp_size,
+        )
+    has_prev = pp_rank > 0
+    recvs = _MAX_RECEIVES if has_prev else 0
+    zeros = (64 + 256 + 1 + 32) if has_prev else 0
+    assert got == (recvs + expected_sends) * 256 * 16 * 4 + zeros * 16 * 4
+
+
+@pytest.mark.parametrize(
+    ("depth_env", "explicit_sd", "expected_depth", "expected_sd"),
+    [
+        ("1", None, 1, None),
+        ("3", None, 3, "3"),
+        ("4", None, 4, "4"),
+        ("4", "5", 4, "5"),
+    ],
+)
+def test_muse_spark_pd_recipe_pp_async_depth_and_decode_raiden_budget(
+    depth_env, explicit_sd, expected_depth, expected_sd
+):
+    import benchmark.tpu.recipe.configs.muse_spark.pd_singlehost_pp8_agentx_dflash_offload as recipe
+
+    env = {"PREFILL_PP_ASYNC_BATCH_DEPTH": depth_env}
+    if explicit_sd is not None:
+        env["SGLANG_TPU_PP_BUFFERED_SEND_DEPTH"] = explicit_sd
+    clean_keys = (
+        "PREFILL_PP_ASYNC_BATCH_DEPTH",
+        "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH",
+        "DECODE_RAIDEN_HOST_POOL_GB",
+        "DECODE_RAIDEN_MAX_BLOCKS",
+        "RAIDEN_HOST_POOL_GB",
+        "RAIDEN_MAX_BLOCKS",
+        "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES",
+    )
+    saved = {k: os.environ.pop(k, None) for k in clean_keys}
+    try:
+        os.environ.update(env)
+        importlib.reload(recipe)
+        assert recipe.PREFILL_CONFIG["server_args"]["pp_async_batch_depth"] == (
+            expected_depth
+        )
+        assert (
+            recipe.PREFILL_CONFIG["runtime_env"].get(
+                "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH"
+            )
+            == expected_sd
+        )
+        assert recipe.PREFILL_CONFIG["runtime_env"]["SGLANG_RAIDEN_HOST_POOL_GB"] == (
+            "128"
+        )
+        assert recipe.PREFILL_CONFIG["runtime_env"]["SGLANG_RAIDEN_MAX_BLOCKS"] == (
+            "512"
+        )
+        assert recipe.DECODE_CONFIG["runtime_env"]["SGLANG_RAIDEN_HOST_POOL_GB"] == (
+            "40"
+        )
+        assert recipe.DECODE_CONFIG["runtime_env"]["SGLANG_RAIDEN_MAX_BLOCKS"] == (
+            "128"
+        )
+    finally:
+        for k in clean_keys:
+            os.environ.pop(k, None)
+            if saved[k] is not None:
+                os.environ[k] = saved[k]
+        importlib.reload(recipe)
+
+
+@pytest.mark.parametrize(
+    ("bad_env", "match"),
+    [
+        ({"PREFILL_PP_ASYNC_BATCH_DEPTH": "8"}, "PREFILL_PP_ASYNC_BATCH_DEPTH=8"),
+        (
+            {
+                "SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES": "64",
+                "DECODE_RAIDEN_MAX_BLOCKS": "32",
+            },
+            "DECODE_RAIDEN_MAX_BLOCKS=32",
+        ),
+    ],
+)
+def test_muse_spark_pd_recipe_rejects_invalid_pp_depth_or_decode_blocks(bad_env, match):
+    import benchmark.tpu.recipe.configs.muse_spark.pd_singlehost_pp8_agentx_dflash_offload as recipe
+
+    saved = {k: os.environ.pop(k, None) for k in bad_env}
+    try:
+        os.environ.update(bad_env)
+        with pytest.raises(ValueError, match=match):
+            importlib.reload(recipe)
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+        importlib.reload(recipe)
 
 
 if __name__ == "__main__":
