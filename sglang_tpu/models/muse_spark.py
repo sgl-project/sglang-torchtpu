@@ -1085,10 +1085,6 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 f"Muse PP prefill stage: a {forward_batch.forward_mode.name} step of "
                 f"{input_ids.shape[0]} tokens fell outside the stage program (extend only)"
             )
-        if self.model.layers_to_capture:
-            raise NotImplementedError(
-                "the Muse PP prefill stage captures no aux hidden states"
-            )
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 embeds = self.model.embed_tokens(input_ids)
@@ -1096,19 +1092,49 @@ class MuseSparkForConditionalGeneration(nn.Module):
                     embeds.dtype
                 )
             stream = input_embeds.float()
+            aux_buffer = None
         else:
             assert pp_proxy_tensors is not None
             stream = (
                 pp_proxy_tensors.tensors["hidden_states"].float()
                 + pp_proxy_tensors.tensors["residual"].float()
             )
-        stream = stage.forward(stream=stream, positions=positions)
-        if not self.pp_group.is_last_rank:
-            return PPProxyTensors(
-                {"hidden_states": stream, "residual": torch.zeros_like(stream)}
+            aux_buffer = pp_proxy_tensors.tensors.get(AUX_HIDDEN_STATES_PROXY_KEY)
+
+        local_capture = tuple(sorted(self.model._capture_slots_by_layer))
+        captured_by_slot: dict[int, torch.Tensor] = {}
+        if local_capture:
+            stream, local_aux = stage.forward(
+                stream=stream, positions=positions, capture_layers=local_capture
             )
+            snaps = torch.split(local_aux, self.text_config.hidden_size, dim=-1)
+            for layer_idx, snap in zip(local_capture, snaps, strict=True):
+                for slot in self.model._capture_slots_by_layer[layer_idx]:
+                    captured_by_slot[slot] = snap
+        else:
+            stream = stage.forward(stream=stream, positions=positions)
+
+        if not self.pp_group.is_last_rank:
+            proxy = {"hidden_states": stream, "residual": torch.zeros_like(stream)}
+            if self.model.layers_to_capture:
+                proxy[AUX_HIDDEN_STATES_PROXY_KEY] = (
+                    self.model._relay_aux_hidden_states(
+                        aux_buffer, captured_by_slot, stream.shape[0], stream.device
+                    )
+                )
+            return PPProxyTensors(proxy)
+
         hidden = self.model.norm(stream.to(torch.bfloat16))
-        return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
+        aux_hidden_states = (
+            self.model._relay_aux_hidden_states(
+                aux_buffer, captured_by_slot, hidden.shape[0], hidden.device
+            )
+            if self.capture_aux_hidden_states
+            else None
+        )
+        return self.logits_processor(
+            input_ids, hidden, self.lm_head, forward_batch, aux_hidden_states
+        )
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight

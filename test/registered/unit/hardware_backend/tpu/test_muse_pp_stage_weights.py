@@ -130,6 +130,83 @@ class TestMusePPStageWeights(CustomTestCase):
         torch.testing.assert_close(out[:, 0], s[:, 0].to(torch.bfloat16))
         torch.testing.assert_close(out[:, 1], s[:, 0].to(torch.bfloat16))
 
+    def test_build_stage_rejects_foreign_capture_layers(self) -> None:
+        from sglang_tpu.megakernels.muse_megakernel.prefill.pp.stage import build_stage
+
+        with self.assertRaisesRegex(ValueError, "capture layers"):
+            build_stage(
+                layers=(0, 1),
+                kinds=("fp8", "fp4"),
+                global_layers=(1,),
+                capture_layers=(5,),
+            )
+
+    def test_forward_pp_stage_captures_and_relays_aux_hidden_states(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+        from sglang_tpu.models.muse_spark import (
+            AUX_HIDDEN_STATES_PROXY_KEY,
+            MuseSparkForConditionalGeneration,
+            MuseSparkTextModel,
+        )
+
+        T, H = 8, 16
+        model = MuseSparkForConditionalGeneration.__new__(
+            MuseSparkForConditionalGeneration
+        )
+        torch.nn.Module.__init__(model)
+        text = MuseSparkTextModel.__new__(MuseSparkTextModel)
+        torch.nn.Module.__init__(text)
+        text.config = SimpleNamespace(hidden_size=H)
+        text.start_layer = 7
+        text.end_layer = 15
+        text._set_layers_to_capture([3, 9, 13, 30])
+        text.norm = lambda x: x
+
+        model.text_config = SimpleNamespace(hidden_size=H, rms_norm_eps=1e-6)
+        model.model = text
+        model.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=False)
+        model.capture_aux_hidden_states = False
+
+        snap_9 = torch.full((T, H), 9.0, dtype=torch.bfloat16)
+        snap_13 = torch.full((T, H), 13.0, dtype=torch.bfloat16)
+        stage_out = torch.full((T, H), 2.0, dtype=torch.float32)
+        stage = MagicMock()
+        stage.handles.return_value = True
+        stage.forward.return_value = (stage_out, torch.cat([snap_9, snap_13], dim=-1))
+        model._pp_stage = stage
+
+        incoming_aux = torch.zeros((T, 4 * H), dtype=torch.bfloat16)
+        incoming_aux[:, :H] = 3.0
+        proxy = PPProxyTensors(
+            {
+                "hidden_states": torch.ones((T, H), dtype=torch.float32),
+                "residual": torch.zeros((T, H), dtype=torch.float32),
+                AUX_HIDDEN_STATES_PROXY_KEY: incoming_aux,
+            }
+        )
+        out = model._forward_pp_stage(
+            input_ids=torch.zeros((T,), dtype=torch.int64),
+            positions=torch.arange(T, dtype=torch.int64),
+            forward_batch=SimpleNamespace(),
+            input_embeds=None,
+            pp_proxy_tensors=proxy,
+        )
+        stage.forward.assert_called_once()
+        self.assertEqual(stage.forward.call_args.kwargs["capture_layers"], (9, 13))
+        relayed = out.tensors[AUX_HIDDEN_STATES_PROXY_KEY]
+        self.assertEqual(tuple(relayed.shape), (T, 4 * H))
+        torch.testing.assert_close(
+            relayed[:, 0:H], torch.full((T, H), 3.0, dtype=torch.bfloat16)
+        )
+        torch.testing.assert_close(relayed[:, H : 2 * H], snap_9)
+        torch.testing.assert_close(relayed[:, 2 * H : 3 * H], snap_13)
+        torch.testing.assert_close(
+            relayed[:, 3 * H : 4 * H], torch.zeros((T, H), dtype=torch.bfloat16)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
