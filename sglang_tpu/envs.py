@@ -941,6 +941,82 @@ class TpuEnvs:
     # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
     SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
 
+    # Diagnostic: log a warning whenever a disaggregated decode scheduler phase
+    # or offload/Raiden/copy sub-phase exceeds this wall-clock duration in ms.
+    # 0 (default) disables registration of the timing hooks (zero overhead).
+    SGLANG_TPU_DECODE_STALL_LOG_MS = EnvInt(0)
+
+    # Cap how many ready prebuilt requests disaggregated Decode admits in one
+    # scheduler step, smoothing p90 interactivity against multi-request bursts.
+    # 0 (default) disables admission pacing (upstream behavior).
+    SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP = EnvInt(0)
+
+    # Cap in-flight preallocated requests (transfer_queue + waiting_queue) on
+    # disaggregated Decode so transfer backlogs do not exhaust HBM radix cache.
+    # 0 (default) disables the prealloc in-flight cap (upstream behavior).
+    SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC = EnvInt(0)
+
+    # Reorder DecodePreallocQueue after TP-synced handshake polling so warm
+    # follow-up turns (seen session_id or short <=16k prompts) preallocate ahead
+    # of heavy cold starts, preventing FIFO prealloc HoL blocking of P0's
+    # shortest-prefill-first scheduler.
+    SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST = EnvBool(False)
+
+    # Cap simultaneous heavy cold requests (>16k tokens, unseen session_id or
+    # >16k uncached prompt delta / compaction reset) in Decode's transfer_queue
+    # so cold-start bursts cannot pin Decode HBM and starve warm follow-up turns.
+    # Implies warm-first ordering when > 0.
+    SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC = EnvInt(0)
+
+    # Cap simultaneous Tier-1 DRAM-warm requests (evicted from Decode HBM but
+    # matched in Decode's opaque offload DRAM or known incremental session_id)
+    # in Decode's transfer_queue + waiting_queue. When > 0, activates 3-tier
+    # prealloc pacing separating Tier-0 HBM-warm, Tier-1 DRAM-warm, and Tier-2
+    # true-cold starts so returning sessions evicted from Decode HBM are not
+    # throttled behind the heavy-cold cap.
+    SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC = EnvInt(0)
+
+    # Cap how many requests DecodePreallocQueue.move_preallocated may preallocate
+    # in a single scheduler step, breaking multi-request prealloc bursts and
+    # downstream Raiden H2D transfer waves that cause p90 tail-latency stalls.
+    # 0 (default) disables per-step prealloc pacing.
+    SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP = EnvInt(0)
+
+    # Cap private HBM KV tokens reserved by in-flight transfers on Decode as a
+    # fraction of scheduler.max_total_num_tokens (e.g. 0.50 = 50% HBM) so cold
+    # or evicted-session bursts cannot wipe out Decode's warm HBM radix cache.
+    # Never blocks when transfer_queue is empty, so a single large prompt
+    # cannot deadlock. 0.0 (default) disables the HBM ratio cap.
+    SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO = EnvFloat(0.0)
+
+    # Pause Tier-1/Tier-2 heavy preallocations while Decode's active KV usage
+    # (max of full_token_usage and SWA window usage, excluding evictable radix
+    # cache) is at or above this fraction (e.g. 0.85), preventing HBM eviction
+    # storms while still letting Tier-0 HBM-warm / short turns proceed. Never
+    # blocks when transfer_queue is empty. 0.0 (default) disables.
+    SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE = EnvFloat(0.0)
+
+    # Reserve this many Tier-0 (HBM-warm or short <=16k) bypass slots on
+    # disaggregated Decode so warm follow-up turns are never locked out when
+    # Lane C (DRAM-warm / heavy cold) hits MAX_INFLIGHT_PREALLOC or its HBM
+    # hard cap while active Decode full_token_usage stays below 0.90.
+    # 0 (default) preserves single-lane prealloc behavior.
+    SGLANG_TPU_DECODE_PREALLOC_TIER0_BYPASS_SLOTS = EnvInt(0)
+
+    # Cap summed sequence length (tokens: sum(len(origin_input_ids) + len(output_ids)))
+    # across Decode's running batch when admitting new prebuilt requests, keeping
+    # step time flat across short and long contexts so p50-vs-p90 interactivity gap
+    # stays tight even at higher max_running_requests (e.g. 16). Also enables a
+    # companion prealloc pipeline hysteresis gate (pause Tier-1/2 at 1.4x budget,
+    # resume at 1.25x, hard pause all tiers at 1.6x). 0 (default) disables.
+    SGLANG_TPU_DECODE_MAX_RUNNING_SIGMA_SEQ = EnvInt(0)
+
+    # Maximum bounded FIFO backfill admissions allowed to bypass a non-fitting
+    # waiting_queue head under SGLANG_TPU_DECODE_MAX_RUNNING_SIGMA_SEQ before
+    # reserving freed budget for the head so long sessions never starve.
+    # 0 enforces strict FIFO without backfill.
+    SGLANG_TPU_DECODE_SIGMA_SEQ_BACKFILL_SKIPS = EnvInt(8)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(

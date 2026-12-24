@@ -622,6 +622,88 @@ HOOKS.extend(dflash_draft_tokens_hooks())
 _registered = False
 
 
+def _chain_around(inner_hook, outer_hook):
+    """Compose two HookType.AROUND hooks so ``outer_hook`` wraps ``inner_hook``."""
+
+    def _composed(original_fn, *args, **kwargs):
+        def _call_inner(*inner_args, **inner_kwargs):
+            return inner_hook(original_fn, *inner_args, **inner_kwargs)
+
+        return outer_hook(_call_inner, *args, **kwargs)
+
+    inner_name = getattr(inner_hook, "__name__", repr(inner_hook))
+    outer_name = getattr(outer_hook, "__name__", repr(outer_hook))
+    _composed.__name__ = f"{outer_name}_around_{inner_name}"
+    return _composed
+
+
+def _compose_around_hooks(
+    hooks: list[tuple[str, object, HookType]],
+) -> list[tuple[str, object, HookType]]:
+    """Collapse multiple same-plugin AROUND hooks on the same target into one
+    ordered wrapper (first registered = innermost, last registered = outermost).
+
+    Preserves exact execution order and non-AROUND hook positions while
+    preventing duplicate-AROUND registration warnings in ``HookRegistry``.
+    """
+    around_by_target: dict[str, list[object]] = {}
+    last_around_idx: dict[str, int] = {}
+    for idx, (target, hook, hook_type) in enumerate(hooks):
+        if hook_type == HookType.AROUND:
+            around_by_target.setdefault(target, []).append(hook)
+            last_around_idx[target] = idx
+
+    composed: list[tuple[str, object, HookType]] = []
+    for idx, (target, hook, hook_type) in enumerate(hooks):
+        if hook_type != HookType.AROUND:
+            composed.append((target, hook, hook_type))
+            continue
+        if last_around_idx[target] != idx:
+            continue
+        chain = around_by_target[target]
+        merged = chain[0]
+        for outer in chain[1:]:
+            merged = _chain_around(merged, outer)
+        composed.append((target, merged, HookType.AROUND))
+    return composed
+
+
+def _collect_runtime_hooks() -> list[tuple[str, object, HookType]]:
+    """Assemble and compose all enabled TPU hooks in deterministic order.
+
+    ``decode_stall_profiler`` is appended last so its AROUND timers always wrap
+    OUTSIDE functional hooks (such as ``decode_admission_pacing``), timing
+    pacing overhead and remaining active even when an inner hook short-circuits.
+    """
+    hooks = list(HOOKS)
+    if (
+        envs.SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP.get() > 0
+        or envs.SGLANG_TPU_DECODE_MAX_RUNNING_SIGMA_SEQ.get() > 0
+        or envs.SGLANG_TPU_DECODE_MAX_INFLIGHT_PREALLOC.get() > 0
+        or envs.SGLANG_TPU_DECODE_PREALLOC_WARM_FIRST.get()
+        or envs.SGLANG_TPU_DECODE_MAX_COLD_INFLIGHT_PREALLOC.get() > 0
+        or envs.SGLANG_TPU_DECODE_MAX_DRAM_WARM_INFLIGHT_PREALLOC.get() > 0
+        or envs.SGLANG_TPU_DECODE_MAX_PREALLOC_PER_STEP.get() > 0
+        or envs.SGLANG_TPU_DECODE_MAX_PREALLOC_HBM_RATIO.get() > 0.0
+        or envs.SGLANG_TPU_DECODE_PREALLOC_MAX_FULL_USAGE.get() > 0.0
+        or envs.SGLANG_TPU_DECODE_PREALLOC_TIER0_BYPASS_SLOTS.get() > 0
+    ):
+        from sglang_tpu.hooks.decode_admission_pacing import (
+            hook_specs as decode_admission_pacing_hooks,
+        )
+
+        hooks.extend(decode_admission_pacing_hooks())
+
+    if envs.SGLANG_TPU_DECODE_STALL_LOG_MS.get() > 0:
+        from sglang_tpu.hooks.decode_stall_profiler import (
+            hook_specs as decode_stall_profiler_hooks,
+        )
+
+        hooks.extend(decode_stall_profiler_hooks())
+
+    return _compose_around_hooks(hooks)
+
+
 def register() -> None:
     # One entry point (tpu_oot_hooks) serves both TPU identities; the guard keeps a
     # repeated call in one process a no-op.
@@ -654,6 +736,7 @@ def register() -> None:
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 
-    for target, hook, hook_type in HOOKS:
+    hooks = _collect_runtime_hooks()
+    for target, hook, hook_type in hooks:
         HookRegistry.register(target, hook, hook_type)
-    logger.info("sglang_tpu: registered %d hook(s).", len(HOOKS))
+    logger.info("sglang_tpu: registered %d hook(s).", len(hooks))
