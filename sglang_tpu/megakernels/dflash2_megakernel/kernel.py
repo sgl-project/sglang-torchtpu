@@ -249,6 +249,7 @@ def build_dflash2_kernel(
     # Declared VMEM/SMEM scratch matching config.scratch_vmem_bytes(cfg).
     ROPE_BATCH = 1 if BS == 1 else min(B_TILE, 16)
     B_PER_AR = 1 if BS == 1 else (R_CHUNK // TPU_SUBLANES)
+    WALK_WAVE = 1 if BS == 1 else min(B_TILE, 4)
     scratch: list[tuple[str, Any]] = [
         (
             "w_ring",
@@ -282,14 +283,18 @@ def build_dflash2_kernel(
         (
             "prev_ids_v",
             pltpu.VMEM(
-                (TPU_SUBLANES, TPU_LANES) if BS == 1 else (2, TPU_SUBLANES, TPU_LANES),
+                (TPU_SUBLANES, TPU_LANES)
+                if BS == 1
+                else (B_TILE, TPU_SUBLANES, TPU_LANES),
                 jnp.int32,
             ),
         ),
         (
             "prev_ql_v",
             pltpu.VMEM(
-                (TPU_SUBLANES, TPU_LANES) if BS == 1 else (2, TPU_SUBLANES, TPU_LANES),
+                (TPU_SUBLANES, TPU_LANES)
+                if BS == 1
+                else (B_TILE, TPU_SUBLANES, TPU_LANES),
                 jnp.float32,
             ),
         ),
@@ -297,20 +302,43 @@ def build_dflash2_kernel(
         ("kv_v_v", pltpu.VMEM((2, WINDOW // 4, HEAD_DIM), jnp.uint32)),
         ("kv_sems", pltpu.SemaphoreType.DMA((4,))),
         ("kv_wsems", pltpu.SemaphoreType.DMA((6,))),
-        ("sel_pred_v", pltpu.VMEM((16, SEL_RANK), jnp.bfloat16)),
-        ("sel_pred_sem", pltpu.SemaphoreType.DMA),
-        ("sel_succ_v", pltpu.VMEM((SEL_TOPK, 16, SEL_RANK), jnp.bfloat16)),
-        ("sel_succ_sems", pltpu.SemaphoreType.DMA((SEL_TOPK,))),
+        (
+            "sel_pred_v",
+            pltpu.VMEM(
+                (16, SEL_RANK) if BS == 1 else (B_TILE, 16, SEL_RANK), jnp.bfloat16
+            ),
+        ),
+        (
+            "sel_pred_sem" if BS == 1 else "sel_pred_sems",
+            pltpu.SemaphoreType.DMA if BS == 1 else pltpu.SemaphoreType.DMA((B_TILE,)),
+        ),
+        (
+            "sel_succ_v",
+            pltpu.VMEM(
+                (SEL_TOPK, 16, SEL_RANK)
+                if BS == 1
+                else (2 * WALK_WAVE, SEL_TOPK * 16, SEL_RANK),
+                jnp.bfloat16,
+            ),
+        ),
+        (
+            "sel_succ_sems",
+            pltpu.SemaphoreType.DMA((SEL_TOPK if BS == 1 else (2 * WALK_WAVE),)),
+        ),
         ("topk_v", pltpu.VMEM((R_CHUNK + TPU_SUBLANES, TPU_LANES), jnp.float32)),
         ("topk_i", pltpu.VMEM((R_CHUNK + TPU_SUBLANES, TPU_LANES), jnp.int32)),
         ("pad_hid", pltpu.VMEM((2, TP, R_CHUNK, HL // 2), jnp.uint32)),
         ("send_hid", pltpu.VMEM((2, TP, R_CHUNK, HL // 2), jnp.uint32)),
         ("hid_ssems", pltpu.SemaphoreType.DMA((2,))),
         ("hid_rsems", pltpu.SemaphoreType.DMA((2,))),
+        ("hid_pair_ssems", pltpu.SemaphoreType.DMA((2,))),
+        ("hid_pair_rsems", pltpu.SemaphoreType.DMA((2,))),
         ("pad_d0", pltpu.VMEM((2, TP, R_CHUNK, TPU_LANES), jnp.float32)),
         ("send_d0", pltpu.VMEM((2, R_CHUNK, TPU_LANES), jnp.float32)),
         ("d0_ssems", pltpu.SemaphoreType.DMA((2,))),
         ("d0_rsems", pltpu.SemaphoreType.DMA((2,))),
+        ("d0_pair_ssems", pltpu.SemaphoreType.DMA((2,))),
+        ("d0_pair_rsems", pltpu.SemaphoreType.DMA((2,))),
         ("pad_meta", pltpu.VMEM((2, TP, R_CHUNK, TPU_LANES), jnp.uint32)),
         ("send_meta", pltpu.VMEM((2, R_CHUNK, TPU_LANES), jnp.uint32)),
         ("meta_ssems", pltpu.SemaphoreType.DMA((2,))),
@@ -360,6 +388,9 @@ def build_dflash2_kernel(
         scratch.append(
             ("h_proj_v", pltpu.VMEM((R_DRAFT + TPU_SUBLANES, SEL_RANK), jnp.float32))
         )
+        # Lockstep Stage-4 walk token bridge (VMEM -> SMEM once per draft slot j).
+        scratch.append(("walk_tok_v", pltpu.VMEM((TPU_SUBLANES, TPU_LANES), jnp.int32)))
+        scratch.append(("walk_tok_s", pltpu.SMEM((TPU_SUBLANES, TPU_LANES), jnp.int32)))
     if use_fp4 or fp4_dlm:
         scratch.append(
             ("s_ring", pltpu.VMEM((WEIGHT_RING_SLOTS, 32, 1024), jnp.bfloat16))
@@ -410,6 +441,20 @@ def build_dflash2_kernel(
 
         peers_all = _peer_order(me)
         peers_remote = peers_all[:-1]
+        # TP=8 2x2x1 chip/core pair topology: ranks 2c and 2c+1 share chip c.
+        core = jnp.bitwise_and(me, jnp.int32(1))
+        chip = jax.lax.shift_right_logical(me, jnp.int32(1))
+        partner = jnp.bitwise_xor(me, jnp.int32(1))
+        is_c1 = core != jnp.int32(0)
+        d1_far = jnp.where(is_c1, jnp.int32(1), jnp.int32(2))
+        d2_far = jnp.where(is_c1, jnp.int32(2), jnp.int32(1))
+        far_order = [
+            jnp.int32(2) * jnp.bitwise_xor(chip, d) + core
+            for d in (jnp.int32(3), d1_far, d2_far)
+        ]
+        far_relay = [
+            jnp.int32(2) * jnp.bitwise_xor(chip, jnp.int32(d)) + core for d in (1, 2, 3)
+        ]
 
         w_ring = S["w_ring"]
         w_sems = S["w_sems"]
@@ -418,8 +463,11 @@ def build_dflash2_kernel(
         iota_8_col = jax.lax.broadcasted_iota(jnp.int32, (8, 1), 0)
         iota_16 = jax.lax.broadcasted_iota(jnp.int32, (16, 1), 0)
         iota_32_col = jax.lax.broadcasted_iota(jnp.int32, (32, 1), 0)
-        iota_64_col = jax.lax.broadcasted_iota(jnp.int32, (Q_HEADS * 8, 1), 0)
-        q_off_64 = iota_64_col & jnp.int32(7)
+        # Compact SWA attention rows: 4 rows/head (=32 total) when Q <= 4, else 8 (=64).
+        Q_PER_HEAD = 4 if Q <= 4 else 8
+        N_ATTN_Q = Q_HEADS * Q_PER_HEAD
+        iota_attn_col = jax.lax.broadcasted_iota(jnp.int32, (N_ATTN_Q, 1), 0)
+        q_off_attn = iota_attn_col & jnp.int32(Q_PER_HEAD - 1)
         iota_rc = jax.lax.broadcasted_iota(jnp.int32, (R_CHUNK, 1), 0)
         iota_rd = jax.lax.broadcasted_iota(jnp.int32, (R_DRAFT, 1), 0)
         iota_128 = jax.lax.broadcasted_iota(jnp.int32, (1, 128), 1)
@@ -665,49 +713,146 @@ def build_dflash2_kernel(
             return cps
 
         def _ag_d0(slot: int, d0_f32: jax.Array):
-            S["send_d0"][slot] = d0_f32
             S["pad_d0"][slot, me] = d0_f32
-            cps = [
+            if BS == 1:
+                S["send_d0"][slot] = d0_f32
+                cps = [
+                    pltpu.make_async_remote_copy(
+                        src_ref=S["send_d0"].at[slot],
+                        dst_ref=S["pad_d0"].at[slot, me],
+                        send_sem=S["d0_ssems"].at[slot],
+                        recv_sem=S["d0_rsems"].at[slot],
+                        device_id=(p,),
+                        device_id_type=_MESH,
+                    )
+                    for p in peers_remote
+                ]
+                for cp in cps:
+                    cp.start()
+                for cp in cps:
+                    cp.wait_recv()
+                return cps
+            # Copy-only pair route: 3 cross-chip same-core sends + 4 D2D partner relays
+            # (cuts cross-chip ICI traffic in half, 100% bit-exact).
+            own_pair_cp = pltpu.make_async_remote_copy(
+                src_ref=S["pad_d0"].at[slot, me],
+                dst_ref=S["pad_d0"].at[slot, me],
+                send_sem=S["d0_pair_ssems"].at[slot],
+                recv_sem=S["d0_pair_rsems"].at[slot],
+                device_id=(partner,),
+                device_id_type=_MESH,
+            )
+            own_pair_cp.start()
+            cross_cps = [
                 pltpu.make_async_remote_copy(
-                    src_ref=S["send_d0"].at[slot],
+                    src_ref=S["pad_d0"].at[slot, me],
                     dst_ref=S["pad_d0"].at[slot, me],
                     send_sem=S["d0_ssems"].at[slot],
                     recv_sem=S["d0_rsems"].at[slot],
-                    device_id=(p,),
+                    device_id=(rk,),
                     device_id_type=_MESH,
                 )
-                for p in peers_remote
+                for rk in far_order
             ]
-            for cp in cps:
+            for cp in cross_cps:
                 cp.start()
-            for cp in cps:
+            for cp in cross_cps:
                 cp.wait_recv()
-            return cps
+            far_pair_cps = [
+                pltpu.make_async_remote_copy(
+                    src_ref=S["pad_d0"].at[slot, rk],
+                    dst_ref=S["pad_d0"].at[slot, rk],
+                    send_sem=S["d0_pair_ssems"].at[slot],
+                    recv_sem=S["d0_pair_rsems"].at[slot],
+                    device_id=(partner,),
+                    device_id_type=_MESH,
+                )
+                for rk in far_relay
+            ]
+            for cp in far_pair_cps:
+                cp.start()
+            own_pair_cp.wait_recv()
+            for cp in far_pair_cps:
+                cp.wait_recv()
+            return [*cross_cps, own_pair_cp, *far_pair_cps]
 
         def _ag_hid(slot: int, local_bf16: jax.Array) -> jax.Array:
             packed = _pack_bf16x2(local_bf16)
-            S["send_hid"][slot, 0] = packed
             S["pad_hid"][slot, me] = packed
-            cps = [
+            if BS == 1:
+                S["send_hid"][slot, 0] = packed
+                cps = [
+                    pltpu.make_async_remote_copy(
+                        src_ref=S["send_hid"].at[slot, 0],
+                        dst_ref=S["pad_hid"].at[slot, me],
+                        send_sem=S["hid_ssems"].at[slot],
+                        recv_sem=S["hid_rsems"].at[slot],
+                        device_id=(p,),
+                        device_id_type=_MESH,
+                    )
+                    for p in peers_remote
+                ]
+                for cp in cps:
+                    cp.start()
+                for cp in cps:
+                    cp.wait_recv()
+                parts = [
+                    _unpack_bf16x2(S["pad_hid"][slot, r]).astype(jnp.bfloat16)
+                    for r in range(TP)
+                ]
+                for cp in cps:
+                    cp.wait_send()
+                return jnp.concatenate(parts, axis=1)
+            # Copy-only pair route: 3 cross-chip same-core sends + 4 D2D partner relays
+            # (cuts cross-chip ICI traffic in half, 100% bit-exact).
+            own_pair_cp = pltpu.make_async_remote_copy(
+                src_ref=S["pad_hid"].at[slot, me],
+                dst_ref=S["pad_hid"].at[slot, me],
+                send_sem=S["hid_pair_ssems"].at[slot],
+                recv_sem=S["hid_pair_rsems"].at[slot],
+                device_id=(partner,),
+                device_id_type=_MESH,
+            )
+            own_pair_cp.start()
+            cross_cps = [
                 pltpu.make_async_remote_copy(
-                    src_ref=S["send_hid"].at[slot, 0],
+                    src_ref=S["pad_hid"].at[slot, me],
                     dst_ref=S["pad_hid"].at[slot, me],
                     send_sem=S["hid_ssems"].at[slot],
                     recv_sem=S["hid_rsems"].at[slot],
-                    device_id=(p,),
+                    device_id=(rk,),
                     device_id_type=_MESH,
                 )
-                for p in peers_remote
+                for rk in far_order
             ]
-            for cp in cps:
+            for cp in cross_cps:
                 cp.start()
-            for cp in cps:
+            for cp in cross_cps:
+                cp.wait_recv()
+            far_pair_cps = [
+                pltpu.make_async_remote_copy(
+                    src_ref=S["pad_hid"].at[slot, rk],
+                    dst_ref=S["pad_hid"].at[slot, rk],
+                    send_sem=S["hid_pair_ssems"].at[slot],
+                    recv_sem=S["hid_pair_rsems"].at[slot],
+                    device_id=(partner,),
+                    device_id_type=_MESH,
+                )
+                for rk in far_relay
+            ]
+            for cp in far_pair_cps:
+                cp.start()
+            own_pair_cp.wait_recv()
+            for cp in far_pair_cps:
                 cp.wait_recv()
             parts = [
                 _unpack_bf16x2(S["pad_hid"][slot, r]).astype(jnp.bfloat16)
                 for r in range(TP)
             ]
-            for cp in cps:
+            for cp in cross_cps:
+                cp.wait_send()
+            own_pair_cp.wait_send()
+            for cp in far_pair_cps:
                 cp.wait_send()
             return jnp.concatenate(parts, axis=1)
 
@@ -870,6 +1015,116 @@ def build_dflash2_kernel(
                 is_[0] = jnp.where(sh[0], it, is_[0])
             return (tuple(vs), tuple(is_), v_next)
 
+        def _lane_topm_merge_local(state):
+            """Bitonic merge of M per-lane arrays -> ``(tv, ti, v_next)``."""
+            vs, is_, v_next = state
+            tv, ti = _bitonic_sort_128(vs[0], is_[0], ascending=False)
+            for k in range(1, len(vs)):
+                ak, iak = _bitonic_sort_128(vs[k], is_[k], ascending=True)
+                tv, ti = _bitonic_merge_top64(tv, ti, ak, iak, out_asc=False)
+            return tv, ti, v_next
+
+        def _exact_rescan_local(
+            row_mask: jax.Array,
+            n_rows: int,
+            h_for_fallback: jax.Array,
+            lm_dtype: str,
+        ):
+            """Exact local Top-64 rescan into ``topk_v/topk_i`` (cold overflow path)."""
+            S["topk_v"][pl.ds(0, n_rows)] = jnp.full((n_rows, 128), jnp.float32(-1e30))
+            S["topk_i"][pl.ds(0, n_rows)] = jnp.zeros((n_rows, 128), jnp.int32)
+            if BS == 1:
+
+                def _fb_cached(c, _):
+                    nv, ni = _bitonic_merge_8tiles(
+                        S["logits_v"][c],
+                        S["topk_v"][pl.ds(0, n_rows)],
+                        S["topk_i"][pl.ds(0, n_rows)],
+                        c * LM_TILE_COLS,
+                        n_rows,
+                    )
+                    S["topk_v"][pl.ds(0, n_rows)] = nv
+                    S["topk_i"][pl.ds(0, n_rows)] = ni
+                    return None
+
+                jax.lax.fori_loop(0, LM_CHUNKS, _fb_cached, None)
+            elif lm_dtype == "bf16":
+                lm_bf32_fb = w["lm_bf16"].bitcast(jnp.uint32)
+
+                def _fb_bf16(c, _):
+                    _start_w(0, lm_bf32_fb.at[c, 0]).wait()
+                    acc0 = _dot_bf16_half(h_for_fallback[:, :4096], 0, 4096, 1024)
+                    _start_w(1, lm_bf32_fb.at[c, 1]).wait()
+                    lg = acc0 + _dot_bf16_half(h_for_fallback[:, 4096:], 1, 4096, 1024)
+                    valid = row_mask & ((c * LM_TILE_COLS + iota_1024) < num_org_vocab)
+                    lg = jnp.where(valid, lg, jnp.float32(-1e30))
+                    nv, ni = _bitonic_merge_8tiles(
+                        lg,
+                        S["topk_v"][pl.ds(0, n_rows)],
+                        S["topk_i"][pl.ds(0, n_rows)],
+                        c * LM_TILE_COLS,
+                        n_rows,
+                    )
+                    S["topk_v"][pl.ds(0, n_rows)] = nv
+                    S["topk_i"][pl.ds(0, n_rows)] = ni
+                    return None
+
+                jax.lax.fori_loop(0, LM_CHUNKS, _fb_bf16, None)
+            elif lm_dtype == "nvfp4":
+                lm_fp4_fb = w["lm_fp4"].bitcast(jnp.uint32)
+
+                def _fb_fp4(c, _):
+                    _wait_w(_start_fp4(0, lm_fp4_fb.at[c], w["lm_fp4_s"].at[c]))
+                    lg = _dot_fp4(h_for_fallback, 0, HIDDEN, LM_TILE_COLS)
+                    valid = row_mask & ((c * LM_TILE_COLS + iota_1024) < num_org_vocab)
+                    lg = jnp.where(valid, lg, jnp.float32(-1e30))
+                    nv, ni = _bitonic_merge_8tiles(
+                        lg,
+                        S["topk_v"][pl.ds(0, n_rows)],
+                        S["topk_i"][pl.ds(0, n_rows)],
+                        c * LM_TILE_COLS,
+                        n_rows,
+                    )
+                    S["topk_v"][pl.ds(0, n_rows)] = nv
+                    S["topk_i"][pl.ds(0, n_rows)] = ni
+                    return None
+
+                jax.lax.fori_loop(0, LM_CHUNKS, _fb_fp4, None)
+            else:
+                lm_f8_fb = w["lm_fp8"].bitcast(jnp.uint32)
+
+                def _fb_fp8(c, _):
+                    _start_w(0, lm_f8_fb.at[c]).wait()
+                    lg = _dot_fp8(h_for_fallback, 0, HIDDEN, 1024, _lm_sc_dyn(c))
+                    valid = row_mask & ((c * LM_TILE_COLS + iota_1024) < num_org_vocab)
+                    lg = jnp.where(valid, lg, jnp.float32(-1e30))
+                    nv, ni = _bitonic_merge_8tiles(
+                        lg,
+                        S["topk_v"][pl.ds(0, n_rows)],
+                        S["topk_i"][pl.ds(0, n_rows)],
+                        c * LM_TILE_COLS,
+                        n_rows,
+                    )
+                    S["topk_v"][pl.ds(0, n_rows)] = nv
+                    S["topk_i"][pl.ds(0, n_rows)] = ni
+                    return None
+
+                jax.lax.fori_loop(0, LM_CHUNKS, _fb_fp8, None)
+
+        def _merge_8_top64(rv: list[jax.Array], ri: list[jax.Array]):
+            """7-merge Bitonic tree across 8 sorted ``[n_rows, 64]`` shards -> exact Top-64."""
+            r1v, r1i = _reverse_64_to_hi(rv[1], ri[1])
+            v01, i01 = _bitonic_merge_top64(rv[0], ri[0], r1v, r1i, out_asc=False)
+            r3v, r3i = _reverse_64_to_hi(rv[3], ri[3])
+            v23, i23 = _bitonic_merge_top64(rv[2], ri[2], r3v, r3i, out_asc=True)
+            r5v, r5i = _reverse_64_to_hi(rv[5], ri[5])
+            v45, i45 = _bitonic_merge_top64(rv[4], ri[4], r5v, r5i, out_asc=False)
+            r7v, r7i = _reverse_64_to_hi(rv[7], ri[7])
+            v67, i67 = _bitonic_merge_top64(rv[6], ri[6], r7v, r7i, out_asc=True)
+            v03, i03 = _bitonic_merge_top64(v01, i01, v23, i23, out_asc=False)
+            v47, i47 = _bitonic_merge_top64(v45, i45, v67, i67, out_asc=True)
+            return _bitonic_merge_top64(v03, i03, v47, i47, out_asc=False)
+
         def _lane_topm_finalize(
             state,
             K: int,
@@ -878,12 +1133,8 @@ def build_dflash2_kernel(
             h_for_fallback: jax.Array,
             lm_dtype: str,
         ):
-            """One-time Bitonic merge of M per-lane arrays + exact overflow certificate."""
-            vs, is_, v_next = state
-            tv, ti = _bitonic_sort_128(vs[0], is_[0], ascending=False)
-            for k in range(1, len(vs)):
-                ak, iak = _bitonic_sort_128(vs[k], is_[k], ascending=True)
-                tv, ti = _bitonic_merge_top64(tv, ti, ak, iak, out_asc=False)
+            """One-time Bitonic merge of M per-lane arrays + exact local overflow certificate."""
+            tv, ti, v_next = _lane_topm_merge_local(state)
             tau_cand = jnp.min(
                 jnp.where(iota_128 < K, tv, jnp.float32(1e30)), axis=1, keepdims=True
             )
@@ -901,101 +1152,8 @@ def build_dflash2_kernel(
 
             @pl.when(S["tmp_i32_s"][0, 0] != 0)
             def _exact_fallback():
-                S["topk_v"][pl.ds(0, n_rows)] = jnp.full(
-                    (n_rows, 128), jnp.float32(-1e30)
-                )
-                S["topk_i"][pl.ds(0, n_rows)] = jnp.zeros((n_rows, 128), jnp.int32)
-                if BS == 1:
-
-                    def _fb_cached(c, _):
-                        nv, ni = _bitonic_merge_8tiles(
-                            S["logits_v"][c],
-                            S["topk_v"][pl.ds(0, n_rows)],
-                            S["topk_i"][pl.ds(0, n_rows)],
-                            c * LM_TILE_COLS,
-                            n_rows,
-                        )
-                        S["topk_v"][pl.ds(0, n_rows)] = nv
-                        S["topk_i"][pl.ds(0, n_rows)] = ni
-                        return None
-
-                    jax.lax.fori_loop(0, LM_CHUNKS, _fb_cached, None)
-                else:
-                    # Cold path (~1e-9): re-stream LM head through w_ring with 0 extra VMEM.
-                    if lm_dtype == "bf16":
-                        lm_bf32_fb = w["lm_bf16"].bitcast(jnp.uint32)
-
-                        def _fb_bf16(c, _):
-                            _start_w(0, lm_bf32_fb.at[c, 0]).wait()
-                            acc0 = _dot_bf16_half(
-                                h_for_fallback[:, :4096], 0, 4096, 1024
-                            )
-                            _start_w(1, lm_bf32_fb.at[c, 1]).wait()
-                            lg = acc0 + _dot_bf16_half(
-                                h_for_fallback[:, 4096:], 1, 4096, 1024
-                            )
-                            valid = row_mask & (
-                                (c * LM_TILE_COLS + iota_1024) < num_org_vocab
-                            )
-                            lg = jnp.where(valid, lg, jnp.float32(-1e30))
-                            nv, ni = _bitonic_merge_8tiles(
-                                lg,
-                                S["topk_v"][pl.ds(0, n_rows)],
-                                S["topk_i"][pl.ds(0, n_rows)],
-                                c * LM_TILE_COLS,
-                                n_rows,
-                            )
-                            S["topk_v"][pl.ds(0, n_rows)] = nv
-                            S["topk_i"][pl.ds(0, n_rows)] = ni
-                            return None
-
-                        jax.lax.fori_loop(0, LM_CHUNKS, _fb_bf16, None)
-                    elif lm_dtype == "nvfp4":
-                        lm_fp4_fb = w["lm_fp4"].bitcast(jnp.uint32)
-
-                        def _fb_fp4(c, _):
-                            _wait_w(_start_fp4(0, lm_fp4_fb.at[c], w["lm_fp4_s"].at[c]))
-                            lg = _dot_fp4(h_for_fallback, 0, HIDDEN, LM_TILE_COLS)
-                            valid = row_mask & (
-                                (c * LM_TILE_COLS + iota_1024) < num_org_vocab
-                            )
-                            lg = jnp.where(valid, lg, jnp.float32(-1e30))
-                            nv, ni = _bitonic_merge_8tiles(
-                                lg,
-                                S["topk_v"][pl.ds(0, n_rows)],
-                                S["topk_i"][pl.ds(0, n_rows)],
-                                c * LM_TILE_COLS,
-                                n_rows,
-                            )
-                            S["topk_v"][pl.ds(0, n_rows)] = nv
-                            S["topk_i"][pl.ds(0, n_rows)] = ni
-                            return None
-
-                        jax.lax.fori_loop(0, LM_CHUNKS, _fb_fp4, None)
-                    else:
-                        lm_f8_fb = w["lm_fp8"].bitcast(jnp.uint32)
-
-                        def _fb_fp8(c, _):
-                            _start_w(0, lm_f8_fb.at[c]).wait()
-                            lg = _dot_fp8(
-                                h_for_fallback, 0, HIDDEN, 1024, _lm_sc_dyn(c)
-                            )
-                            valid = row_mask & (
-                                (c * LM_TILE_COLS + iota_1024) < num_org_vocab
-                            )
-                            lg = jnp.where(valid, lg, jnp.float32(-1e30))
-                            nv, ni = _bitonic_merge_8tiles(
-                                lg,
-                                S["topk_v"][pl.ds(0, n_rows)],
-                                S["topk_i"][pl.ds(0, n_rows)],
-                                c * LM_TILE_COLS,
-                                n_rows,
-                            )
-                            S["topk_v"][pl.ds(0, n_rows)] = nv
-                            S["topk_i"][pl.ds(0, n_rows)] = ni
-                            return None
-
-                        jax.lax.fori_loop(0, LM_CHUNKS, _fb_fp8, None)
+                with _scope("s4_fb"):
+                    _exact_rescan_local(row_mask, n_rows, h_for_fallback, lm_dtype)
 
             return S["topk_v"][pl.ds(0, n_rows)], S["topk_i"][pl.ds(0, n_rows)]
 
@@ -1201,7 +1359,7 @@ def build_dflash2_kernel(
 
         # Helper for per-request SWA FlashAttention over kv_k_v[kv_s] / kv_v_v[kv_s].
         def _swa_flash_attention(
-            ql_64: jax.Array,
+            ql_attn: jax.Array,
             kv_s,
             kn_8: jax.Array | None,
             vn_8: jax.Array | None,
@@ -1214,12 +1372,16 @@ def build_dflash2_kernel(
             n_old = jnp.maximum(pos_b - floor_b, jnp.int32(0))
             old_cap = jnp.minimum(n_old, jnp.int32(WINDOW))
             t0_ring = n_old & (WINDOW - 1)
+            # Exact algebraic simplification of sliding-window + non-overwrite mask:
+            # fwd = (t_idx - t0_ring) & (WINDOW - 1) = (WINDOW - 1) - age_from_t0,
+            # so age_from_t0 + accept_len_b + q_off + 1 < WINDOW implies fwd >= accept_len_b.
+            max_age = jnp.int32(WINDOW - 1) - accept_len_b - q_off_attn
 
             kk_f8 = S["kv_k_v"].at[kv_s].bitcast(FP8)
             vv_f8 = S["kv_v_v"].at[kv_s].bitcast(FP8)
-            m_acc = jnp.full((Q_HEADS * 8, 1), jnp.float32(-1e30))
-            l_acc = jnp.zeros((Q_HEADS * 8, 1), jnp.float32)
-            o_acc = jnp.zeros((Q_HEADS * 8, HEAD_DIM), jnp.float32)
+            m_acc = jnp.full((N_ATTN_Q, 1), jnp.float32(-1e30))
+            l_acc = jnp.zeros((N_ATTN_Q, 1), jnp.float32)
+            o_acc = jnp.zeros((N_ATTN_Q, HEAD_DIM), jnp.float32)
 
             for j in range(WINDOW // 512):
 
@@ -1228,23 +1390,12 @@ def build_dflash2_kernel(
                     kj = kk_f8[:, pl.ds(j_idx * 512, 512)]
                     vj = vv_f8[pl.ds(j_idx * 512, 512), :]
                     sc_j = (
-                        jnp.dot(ql_64, kj, preferred_element_type=jnp.float32)
+                        jnp.dot(ql_attn, kj, preferred_element_type=jnp.float32)
                         * attn_scale
                     )
                     t_idx = j_idx * 512 + iota_512
                     age_from_t0 = (t0_ring - jnp.int32(1) - t_idx) & (WINDOW - 1)
-                    # Exact sliding-window mask (sliding_window_size = WINDOW - 1):
-                    #   1. slot holds an existing pre-step token (t_idx < old_cap),
-                    #   2. slot is not overwritten by the accept_len newly committed tokens,
-                    #   3. distance (age_from_t0 + accept_len + q_off + 1) < WINDOW.
-                    old_valid = (
-                        (t_idx < old_cap)
-                        & (((t_idx - t0_ring) & (WINDOW - 1)) >= accept_len_b)
-                        & (
-                            (age_from_t0 + accept_len_b + q_off_64 + jnp.int32(1))
-                            < WINDOW
-                        )
-                    )
+                    old_valid = (t_idx < old_cap) & (age_from_t0 < max_age)
                     sc_j = jnp.where(old_valid, sc_j, jnp.float32(-1e30))
                     mj = jnp.max(sc_j, axis=1, keepdims=True)
                     m_new = jnp.maximum(m_c, mj)
@@ -1278,7 +1429,7 @@ def build_dflash2_kernel(
             if IS_CAUSAL:
                 nb_valid = (iota_128 < accept_len_b) | (
                     (iota_128 >= 8)
-                    & (iota_128 <= (8 + q_off_64))
+                    & (iota_128 <= (8 + q_off_attn))
                     & (iota_128 < (8 + Q))
                 )
             else:
@@ -1288,7 +1439,7 @@ def build_dflash2_kernel(
             sc_nb = jnp.where(
                 nb_valid,
                 jnp.dot(
-                    ql_64, jnp.transpose(k_nb_128), preferred_element_type=jnp.float32
+                    ql_attn, jnp.transpose(k_nb_128), preferred_element_type=jnp.float32
                 )
                 * attn_scale,
                 jnp.float32(-1e30),
@@ -1300,11 +1451,13 @@ def build_dflash2_kernel(
             o_acc = o_acc * alpha + jnp.dot(
                 p_nb.astype(jnp.bfloat16), v_nb_128, preferred_element_type=jnp.float32
             )
-            ao_64 = (o_acc / jnp.maximum(l_acc, jnp.float32(1e-30))).astype(
-                jnp.bfloat16
-            )
+            ao_q = (o_acc / jnp.maximum(l_acc, jnp.float32(1e-30))).astype(jnp.bfloat16)
             return jnp.concatenate(
-                [ao_64[h_i * 8 : (h_i + 1) * 8, :] for h_i in range(Q_HEADS)], axis=1
+                [
+                    ao_q[h_i * Q_PER_HEAD : (h_i + 1) * Q_PER_HEAD, :]
+                    for h_i in range(Q_HEADS)
+                ],
+                axis=1,
             )
 
         # =====================================================================
@@ -1313,7 +1466,24 @@ def build_dflash2_kernel(
         def _run_group(g_idx):
             row_start = pl.multiple_of(g_idx * R_CHUNK, 8)
             req_start = g_idx * B_TILE
-            q_row_mask = iota_rc < (B_TILE * Q)
+            # Build exact live-request row masks on device so inactive/padded
+            # requests (whose zeroed hidden rows tie all logits at 0.0) never
+            # trigger spurious Top-K overflow fallbacks in Stage 1 or Stage 4.
+            if BS == 1:
+                live_g0 = req_meta_s[req_start, 3] != 0
+                q_row_mask = live_g0 & (iota_rc < Q)
+                gamma_row_mask = live_g0 & (iota_rd < GAMMA)
+            else:
+                q_row_mask = jnp.zeros((R_CHUNK, 1), jnp.bool_)
+                gamma_row_mask = jnp.zeros((R_DRAFT, 1), jnp.bool_)
+                for bi in range(B_TILE):
+                    live_bi = req_meta_s[req_start + bi, 3] != 0
+                    q_row_mask = q_row_mask | (
+                        live_bi & (iota_rc >= bi * Q) & (iota_rc < (bi + 1) * Q)
+                    )
+                    gamma_row_mask = gamma_row_mask | (
+                        live_bi & (iota_rd >= bi * GAMMA) & (iota_rd < (bi + 1) * GAMMA)
+                    )
             if BS > 1:
                 # Zero-initialize ao_v once per group so padded (live_b == False)
                 # request rows stay clean zeros across all 5 layers without NaN
@@ -1894,9 +2064,9 @@ def build_dflash2_kernel(
                                     _lane_topm_init(R_CHUNK, 5),
                                 )
 
-                        # At bs == 1, logits_v backs the overflow fallback so w_ring is immediately
-                        # free for Stage 2 prefetch; at bs > 1, finalize first so w_ring stays free
-                        # if the ~1e-9 overflow re-stream triggers.
+                        # At bs == 1, logits_v backs any overflow rescan so w_ring is immediately
+                        # free for Stage 2 prefetch; at bs > 1, certify globally first so w_ring
+                        # stays free if the ~5e-6 global overflow re-stream triggers.
                         if BS == 1:
                             fc_h0 = _start_draft_w(
                                 0, w["wfc"].at[0], w["s_wfc"].at[0] if use_fp4 else None
@@ -1922,14 +2092,136 @@ def build_dflash2_kernel(
                             aux_cp0.start()
                             aux_cp1.start()
 
-                        top64_v_l, top64_i_l = _lane_topm_finalize(
-                            t64_state,
-                            TARGET_CANDIDATES,
-                            q_row_mask,
-                            R_CHUNK,
-                            t_hid,
-                            "bf16" if bf16_tlm else "fp8",
-                        )
+                        # Global-threshold Top-64 certificate (0 extra collective bytes / VMEM):
+                        # Pack each rank's per-row max discarded logit (max_lane v_next) into
+                        # unused column 64 of the sorted local Top-64 scores before _ag_meta.
+                        # After the 7-merge global Bitonic tree, compare max_rank(v_next)
+                        # against the global 64th raw score tau_g on live rows only. Every rank
+                        # observes the identical rv/g_top_v_all and takes the ~5e-6 exact
+                        # fallback branch in lockstep if any rank could have missed a global
+                        # Top-64 entry (including ties via >=).
+                        with _scope("s1_fin"):
+                            top64_v_l, top64_i_l, v_next_l = _lane_topm_merge_local(
+                                t64_state
+                            )
+                            v_next_row_max = jnp.max(v_next_l, axis=1, keepdims=True)
+                            top64_v_pack = jnp.where(
+                                iota_128 == TARGET_CANDIDATES, v_next_row_max, top64_v_l
+                            )
+                            g64_i_l = top64_i_l + vocab_start
+
+                        with _scope("s1_ag"):
+                            cps_v64 = _ag_meta(
+                                0,
+                                jax.lax.bitcast_convert_type(top64_v_pack, jnp.uint32),
+                                R_CHUNK,
+                            )
+                            cps_i64 = _ag_meta(
+                                1,
+                                jax.lax.bitcast_convert_type(g64_i_l, jnp.uint32),
+                                R_CHUNK,
+                            )
+                            rv = [
+                                jax.lax.bitcast_convert_type(
+                                    S["pad_meta"][0, r, pl.ds(0, R_CHUNK)], jnp.float32
+                                )
+                                for r in range(TP)
+                            ]
+                            ri = [
+                                jax.lax.bitcast_convert_type(
+                                    S["pad_meta"][1, r, pl.ds(0, R_CHUNK)], jnp.int32
+                                )
+                                for r in range(TP)
+                            ]
+                            for cp in cps_v64:
+                                cp.wait_send()
+                            for cp in cps_i64:
+                                cp.wait_send()
+
+                        with _scope("s1_bitonic"):
+                            v_next_global = jnp.full((R_CHUNK, 1), jnp.float32(-1e30))
+                            for r in range(TP):
+                                vn_r = jnp.max(
+                                    jnp.where(
+                                        iota_128 == TARGET_CANDIDATES,
+                                        rv[r],
+                                        jnp.float32(-1e30),
+                                    ),
+                                    axis=1,
+                                    keepdims=True,
+                                )
+                                v_next_global = jnp.maximum(v_next_global, vn_r)
+                            g_top_v_raw, g_top_i_raw = _merge_8_top64(rv, ri)
+                            tau_g = jnp.max(
+                                jnp.where(
+                                    iota_128 == (TARGET_CANDIDATES - 1),
+                                    g_top_v_raw,
+                                    jnp.float32(-1e30),
+                                ),
+                                axis=1,
+                                keepdims=True,
+                            )
+                            ovf_global = jnp.max(
+                                (
+                                    q_row_mask
+                                    & (v_next_global >= tau_g)
+                                    & (v_next_global > jnp.float32(-1e29))
+                                ).astype(jnp.int32)
+                            )
+                            S["topk_v"][pl.ds(0, R_CHUNK)] = g_top_v_raw
+                            S["topk_i"][pl.ds(0, R_CHUNK)] = g_top_i_raw
+                            S["tmp_i32_v"][...] = jnp.broadcast_to(ovf_global, (8, 128))
+                            cp_ovf = pltpu.make_async_copy(
+                                S["tmp_i32_v"], S["tmp_i32_s"], msems.at[10]
+                            )
+                            cp_ovf.start()
+                            cp_ovf.wait()
+
+                        @pl.when(S["tmp_i32_s"][0, 0] != 0)
+                        def _s1_global_exact_fallback():
+                            with _scope("s1_fb"):
+                                # Rendezvous before reusing pad_meta so no rank overwrites
+                                # a slower peer's first-AG pad_meta read.
+                                _entry_barrier()
+                                _exact_rescan_local(
+                                    q_row_mask,
+                                    R_CHUNK,
+                                    t_hid,
+                                    "bf16" if bf16_tlm else "fp8",
+                                )
+                                ex_v_l = S["topk_v"][pl.ds(0, R_CHUNK)]
+                                ex_i_l = S["topk_i"][pl.ds(0, R_CHUNK)] + vocab_start
+                                ex_cps_v = _ag_meta(
+                                    0,
+                                    jax.lax.bitcast_convert_type(ex_v_l, jnp.uint32),
+                                    R_CHUNK,
+                                )
+                                ex_cps_i = _ag_meta(
+                                    1,
+                                    jax.lax.bitcast_convert_type(ex_i_l, jnp.uint32),
+                                    R_CHUNK,
+                                )
+                                ex_rv = [
+                                    jax.lax.bitcast_convert_type(
+                                        S["pad_meta"][0, r, pl.ds(0, R_CHUNK)],
+                                        jnp.float32,
+                                    )
+                                    for r in range(TP)
+                                ]
+                                ex_ri = [
+                                    jax.lax.bitcast_convert_type(
+                                        S["pad_meta"][1, r, pl.ds(0, R_CHUNK)],
+                                        jnp.int32,
+                                    )
+                                    for r in range(TP)
+                                ]
+                                for cp in ex_cps_v:
+                                    cp.wait_send()
+                                for cp in ex_cps_i:
+                                    cp.wait_send()
+                                ex_gv, ex_gi = _merge_8_top64(ex_rv, ex_ri)
+                                S["topk_v"][pl.ds(0, R_CHUNK)] = ex_gv
+                                S["topk_i"][pl.ds(0, R_CHUNK)] = ex_gi
 
                         if BS > 1:
                             fc_h0 = _start_draft_w(
@@ -1956,39 +2248,6 @@ def build_dflash2_kernel(
                             aux_cp0.start()
                             aux_cp1.start()
 
-                        g64_i_l = top64_i_l + vocab_start
-                        cps_v64 = _ag_meta(
-                            0,
-                            jax.lax.bitcast_convert_type(top64_v_l, jnp.uint32),
-                            R_CHUNK,
-                        )
-                        cps_i64 = _ag_meta(
-                            1,
-                            jax.lax.bitcast_convert_type(g64_i_l, jnp.uint32),
-                            R_CHUNK,
-                        )
-
-                        rv = [
-                            jax.lax.bitcast_convert_type(
-                                S["pad_meta"][0, r, pl.ds(0, R_CHUNK)], jnp.float32
-                            )
-                            for r in range(TP)
-                        ]
-                        ri = [
-                            jax.lax.bitcast_convert_type(
-                                S["pad_meta"][1, r, pl.ds(0, R_CHUNK)], jnp.int32
-                            )
-                            for r in range(TP)
-                        ]
-                        for cp in cps_v64:
-                            cp.wait_send()
-                        for cp in cps_i64:
-                            cp.wait_send()
-
-                        # Prefetch request 0's pref_ids/pref_ql before the 7-merge Bitonic tree
-                        # so its HBM read latency hides behind Top-64 merge & logit scaling.
-                        if BS > 1:
-
                             @pl.when(req_meta_s[req_start, 3] != 0)
                             def _():
                                 slot_0 = req_meta_s[req_start, 0]
@@ -2003,40 +2262,14 @@ def build_dflash2_kernel(
                                     S["pref_sems"].at[1],
                                 ).start()
 
-                        # 7-merge Bitonic tree across 8 sorted [R_CHUNK, 64] shards -> exact Top-64.
-                        with _scope("s1_bitonic"):
-                            r1v, r1i = _reverse_64_to_hi(rv[1], ri[1])
-                            v01, i01 = _bitonic_merge_top64(
-                                rv[0], ri[0], r1v, r1i, out_asc=False
-                            )
-                            r3v, r3i = _reverse_64_to_hi(rv[3], ri[3])
-                            v23, i23 = _bitonic_merge_top64(
-                                rv[2], ri[2], r3v, r3i, out_asc=True
-                            )
-                            r5v, r5i = _reverse_64_to_hi(rv[5], ri[5])
-                            v45, i45 = _bitonic_merge_top64(
-                                rv[4], ri[4], r5v, r5i, out_asc=False
-                            )
-                            r7v, r7i = _reverse_64_to_hi(rv[7], ri[7])
-                            v67, i67 = _bitonic_merge_top64(
-                                rv[6], ri[6], r7v, r7i, out_asc=True
-                            )
-                            v03, i03 = _bitonic_merge_top64(
-                                v01, i01, v23, i23, out_asc=False
-                            )
-                            v47, i47 = _bitonic_merge_top64(
-                                v45, i45, v67, i67, out_asc=True
-                            )
-                            g_top_v_all, g_top_i_all = _bitonic_merge_top64(
-                                v03, i03, v47, i47, out_asc=False
-                            )
-
                         # Apply monotonic target scaling/softcap once to the surviving Top-64.
                         g_top_v_all = _scale_logits(
-                            g_top_v_all, cfg.target_output_mult, cfg.target_softcap
+                            S["topk_v"][pl.ds(0, R_CHUNK)],
+                            cfg.target_output_mult,
+                            cfg.target_softcap,
                         )
+                        g_top_i_all = S["topk_i"][pl.ds(0, R_CHUNK)]
                         S["topk_v"][pl.ds(0, R_CHUNK)] = g_top_v_all
-                        S["topk_i"][pl.ds(0, R_CHUNK)] = g_top_i_all
 
                         def _verify_sampled_req(b_i):
                             gb = req_start + b_i
@@ -2269,101 +2502,62 @@ def build_dflash2_kernel(
                                         ),
                                         jnp.float32(1.0),
                                     )
-                                    S["tmp_i32_v"][...] = jnp.where(
-                                        iota_128 == 0,
-                                        jnp.broadcast_to(tau_v, (8, 128)),
-                                        jnp.where(
-                                            iota_128 == 1,
-                                            greedy_ok.astype(jnp.int32),
-                                            jnp.where(
-                                                iota_128 == 2,
-                                                target_argmax_col,
-                                                jnp.where(
-                                                    iota_128 == 3,
-                                                    dtok_col,
-                                                    jnp.int32(0),
-                                                ),
-                                            ),
-                                        ),
-                                    )
-                                    cp_ok = pltpu.make_async_copy(
-                                        S["tmp_i32_v"], S["tmp_i32_s"], msems.at[10]
-                                    )
-                                    cp_ok.start()
-                                    cp_ok.wait()
-                                    s_n_acc = S["tmp_i32_s"][0, 0]
+                                    s_n_acc_v = tau_v
                                     residual_scale = jnp.broadcast_to(r_tau_v, (8, 128))
                                 else:
                                     sample_ok = (
                                         u_acc * q_draft < p_draft
                                     ) & verify_mask
-                                    S["tmp_i32_v"][...] = jnp.where(
-                                        iota_128 == 0,
-                                        sample_ok.astype(jnp.int32),
+                                    s_n_acc_v = jnp.min(
                                         jnp.where(
-                                            iota_128 == 1,
-                                            greedy_ok.astype(jnp.int32),
-                                            jnp.where(
-                                                iota_128 == 2,
-                                                target_argmax_col,
-                                                jnp.where(
-                                                    iota_128 == 3,
-                                                    dtok_col,
-                                                    jnp.int32(0),
-                                                ),
-                                            ),
+                                            verify_mask & (~sample_ok),
+                                            iota_8_col,
+                                            jnp.int32(GAMMA),
                                         ),
+                                        axis=0,
+                                        keepdims=True,
                                     )
-                                    cp_ok = pltpu.make_async_copy(
-                                        S["tmp_i32_v"], S["tmp_i32_s"], msems.at[10]
-                                    )
-                                    cp_ok.start()
-                                    cp_ok.wait()
-                                    s_n_acc = jnp.int32(0)
-                                    s_all = jnp.bool_(True)
-                                    for r in range(GAMMA):
-                                        sm = s_all & (S["tmp_i32_s"][r, 0] != 0)
-                                        s_n_acc = jnp.where(
-                                            sm, s_n_acc + jnp.int32(1), s_n_acc
-                                        )
-                                        s_all = sm
                                     residual_scale = jnp.ones((8, 128), jnp.float32)
 
-                                g_n_acc = jnp.int32(0)
-                                g_all = jnp.bool_(True)
-                                for r in range(GAMMA):
-                                    gm = g_all & (S["tmp_i32_s"][r, 1] != 0)
-                                    g_n_acc = jnp.where(
-                                        gm, g_n_acc + jnp.int32(1), g_n_acc
-                                    )
-                                    g_all = gm
-                                greedy_bonus = S["tmp_i32_s"][g_n_acc, 2]
+                                g_n_acc_v = jnp.min(
+                                    jnp.where(
+                                        verify_mask & (~greedy_ok),
+                                        iota_8_col,
+                                        jnp.int32(GAMMA),
+                                    ),
+                                    axis=0,
+                                    keepdims=True,
+                                )
 
-                                rej_slot = jnp.minimum(s_n_acc, jnp.int32(GAMMA - 1))
+                                rej_slot_v = jnp.minimum(
+                                    s_n_acc_v, jnp.int32(GAMMA - 1)
+                                )
                                 p_at = jnp.sum(
                                     jnp.where(
-                                        iota_8_col == s_n_acc, p, jnp.float32(0.0)
+                                        iota_8_col == s_n_acc_v, p, jnp.float32(0.0)
                                     ),
                                     axis=0,
                                     keepdims=True,
                                 )
                                 ids_at = jnp.sum(
                                     jnp.where(
-                                        iota_8_col == s_n_acc, g_top_i, jnp.int32(0)
+                                        iota_8_col == s_n_acc_v, g_top_i, jnp.int32(0)
                                     ),
                                     axis=0,
                                     keepdims=True,
                                 )
                                 q_at = jnp.sum(
                                     jnp.where(
-                                        iota_8_col == rej_slot, q_prob, jnp.float32(0.0)
+                                        iota_8_col == rej_slot_v,
+                                        q_prob,
+                                        jnp.float32(0.0),
                                     ),
                                     axis=0,
                                     keepdims=True,
                                 )
                                 q_ids_at = jnp.sum(
                                     jnp.where(
-                                        iota_8_col == rej_slot, prev_ids, jnp.int32(0)
+                                        iota_8_col == rej_slot_v, prev_ids, jnp.int32(0)
                                     ),
                                     axis=0,
                                     keepdims=True,
@@ -2398,7 +2592,7 @@ def build_dflash2_kernel(
                                     residual, axis=1, keepdims=True
                                 ) > jnp.float32(0.0)
                                 residual = jnp.where(res_pos, residual, p_at8)
-                                weights = jnp.where(s_n_acc < GAMMA, residual, p_at8)
+                                weights = jnp.where(s_n_acc_v < GAMMA, residual, p_at8)
 
                                 u_bon = hash_uniforms_u32(
                                     rng_step,
@@ -2427,15 +2621,29 @@ def build_dflash2_kernel(
                                     keepdims=True,
                                 )
 
-                                # Keep col 2 (target_argmax) and col 3 (prev_drafts) intact while writing col 4 (sample_bonus).
+                                # Single VMEM -> SMEM bridge per request (D2):
+                                # col 0: s_n_acc, col 1: g_n_acc, col 2: target_argmax,
+                                # col 3: prev_drafts, col 4: sample_bonus.
                                 S["tmp_i32_v"][...] = jnp.where(
-                                    iota_128 == 4,
-                                    jnp.broadcast_to(s_bonus_v, (8, 128)),
+                                    iota_128 == 0,
+                                    jnp.broadcast_to(s_n_acc_v, (8, 128)),
                                     jnp.where(
-                                        iota_128 == 2,
-                                        target_argmax_col,
+                                        iota_128 == 1,
+                                        jnp.broadcast_to(g_n_acc_v, (8, 128)),
                                         jnp.where(
-                                            iota_128 == 3, dtok_col, jnp.int32(0)
+                                            iota_128 == 2,
+                                            target_argmax_col,
+                                            jnp.where(
+                                                iota_128 == 3,
+                                                dtok_col,
+                                                jnp.where(
+                                                    iota_128 == 4,
+                                                    jnp.broadcast_to(
+                                                        s_bonus_v, (8, 128)
+                                                    ),
+                                                    jnp.int32(0),
+                                                ),
+                                            ),
                                         ),
                                     ),
                                 )
@@ -2444,6 +2652,9 @@ def build_dflash2_kernel(
                                 )
                                 cp_sb.start()
                                 cp_sb.wait()
+                                s_n_acc = S["tmp_i32_s"][0, 0]
+                                g_n_acc = S["tmp_i32_s"][0, 1]
+                                greedy_bonus = S["tmp_i32_s"][g_n_acc, 2]
                                 sample_bonus = S["tmp_i32_s"][0, 4]
 
                                 n_acc = jnp.where(is_greedy_b, g_n_acc, s_n_acc)
@@ -2876,7 +3087,7 @@ def build_dflash2_kernel(
                 # start Embed AR on slot 1 (ar_slot = (ar_r + 1) & 1) to prevent
                 # cross-rank pad_hid slot-0 overwrite before slow peers finish reading.
                 n_ar_rounds = (B_TILE + B_PER_AR - 1) // B_PER_AR
-                resid = jnp.broadcast_to(mask_row_full, (R_CHUNK, HIDDEN))
+                summed_rounds = []
                 with _scope("s3_embed_ar"):
                     for ar_r in range(n_ar_rounds):
                         b_lo = ar_r * B_PER_AR
@@ -2947,11 +3158,24 @@ def build_dflash2_kernel(
                                 )
                             )
                         packed_ar = _pack_bf16x2(jnp.concatenate(chunk_rows, axis=0))
-                        summed_ar = _ar_packed_rows((ar_r + 1) & 1, packed_ar)
-                        for bi in range(b_lo, b_hi):
-                            k_off = (bi - b_lo) * 8
-                            bon_bi = summed_ar[k_off : k_off + 8, :].reshape(1, HIDDEN)
-                            resid = jnp.where(iota_rc == (bi * Q), bon_bi, resid)
+                        summed_rounds.append(_ar_packed_rows((ar_r + 1) & 1, packed_ar))
+                    # Build resid in 8-sublane blocks after all AR rounds finish so
+                    # the full [R_CHUNK, 8192] bf16 tensor is never live across rounds
+                    # or overwritten B_TILE times in VREGs.
+                    resid_blocks = []
+                    for r0 in range(0, R_CHUNK, 8):
+                        blk = jnp.broadcast_to(mask_row_full, (8, HIDDEN))
+                        for bi in range(B_TILE):
+                            row_b = bi * Q
+                            if r0 <= row_b < r0 + 8:
+                                ar_r = bi // B_PER_AR
+                                k_off = (bi - ar_r * B_PER_AR) * 8
+                                bon_bi = summed_rounds[ar_r][
+                                    k_off : k_off + 8, :
+                                ].reshape(1, HIDDEN)
+                                blk = jnp.where(iota_8_col == (row_b - r0), bon_bi, blk)
+                        resid_blocks.append(blk)
+                    resid = jnp.concatenate(resid_blocks, axis=0)
                 resid_l = _local_slice_hid(resid)
 
                 # Wave-batched Stage-3 RoPE gather: start all live DMAs per wave before waiting.
@@ -3093,14 +3317,17 @@ def build_dflash2_kernel(
                 qn_l = qkn_all[l_i : l_i + 1, :]
 
                 if BS == 1:
-                    ql_64 = jnp.concatenate(
+                    ql_attn = jnp.concatenate(
                         [
                             _apply_rope_1h(
                                 _rms(
-                                    q_raw[:, h_i * HEAD_DIM : (h_i + 1) * HEAD_DIM],
+                                    q_raw[
+                                        :Q_PER_HEAD,
+                                        h_i * HEAD_DIM : (h_i + 1) * HEAD_DIM,
+                                    ],
                                     qn_l,
                                 ),
-                                cs_b,
+                                cs_b[:Q_PER_HEAD],
                             )
                             for h_i in range(Q_HEADS)
                         ],
@@ -3146,7 +3373,7 @@ def build_dflash2_kernel(
                     floor_0 = req_meta_s[0, 2]
                     acc_len_0 = S["step_res_s"][0, 2]
                     ao = _swa_flash_attention(
-                        ql_64,
+                        ql_attn,
                         kv_s,
                         kn_l,
                         vn_l,
@@ -3156,6 +3383,14 @@ def build_dflash2_kernel(
                         floor_0,
                         acc_len_0,
                     )
+                    if Q_PER_HEAD < R_CHUNK:
+                        ao = jnp.concatenate(
+                            [
+                                ao,
+                                jnp.zeros((R_CHUNK - Q_PER_HEAD, Q_DIM), jnp.bfloat16),
+                            ],
+                            axis=0,
+                        )
                     if not seed_only:
                         t0_r0 = jnp.maximum(pos_0 - floor_0, jnp.int32(0)) & (
                             WINDOW - 1
@@ -3248,22 +3483,6 @@ def build_dflash2_kernel(
                     if l_i > 0 and not seed_only:
                         _drain_wb_state(prev_wb_state, l_i - 1)
 
-                    # Layer l_i > 0 starts prefetch of b=0 into slot 0 here (l_i == 0 started in Stage 2).
-                    if l_i > 0:
-
-                        @pl.when(live_0)
-                        def _():
-                            pltpu.make_async_copy(
-                                kv_k_hbm.at[slot_first, l_i].bitcast(jnp.uint32),
-                                S["kv_k_v"].at[0],
-                                S["kv_sems"].at[0],
-                            ).start()
-                            pltpu.make_async_copy(
-                                kv_v_hbm.at[slot_first, l_i].bitcast(jnp.uint32),
-                                S["kv_v_v"].at[0],
-                                S["kv_sems"].at[1],
-                            ).start()
-
                     iota_ao = jax.lax.broadcasted_iota(jnp.int32, (ao_win, 1), 0)
 
                     def _attn_req_b(b_i, wb_state):
@@ -3316,9 +3535,12 @@ def build_dflash2_kernel(
                             qb_8 = _extract_from_win(
                                 S["q_in_v"][pl.ds(base, ao_win), :], off
                             )
-                            ql_64_b = jnp.concatenate(
+                            ql_attn_b = jnp.concatenate(
                                 [
-                                    qb_8[:, h_i * HEAD_DIM : (h_i + 1) * HEAD_DIM]
+                                    qb_8[
+                                        :Q_PER_HEAD,
+                                        h_i * HEAD_DIM : (h_i + 1) * HEAD_DIM,
+                                    ]
                                     for h_i in range(Q_HEADS)
                                 ],
                                 axis=0,
@@ -3339,7 +3561,7 @@ def build_dflash2_kernel(
                                 else kvb_8[:, 3 * HEAD_DIM : 4 * HEAD_DIM]
                             )
                             ao_b = _swa_flash_attention(
-                                ql_64_b,
+                                ql_attn_b,
                                 kv_s,
                                 kn_8,
                                 vn_8,
@@ -3413,187 +3635,73 @@ def build_dflash2_kernel(
                             prev_wb_state = jax.lax.fori_loop(
                                 0, B_TILE, _attn_req_b, wb_init
                             )
+                    # Prefetch next layer's b_i=0 KV ring into kv_k_v[0]/kv_v_v[0]
+                    # immediately so its HBM read overlaps wo + MLP + next QKV.
+                    if l_i + 1 < N_LAYERS:
+
+                        @pl.when(live_0)
+                        def _():
+                            pltpu.make_async_copy(
+                                kv_k_hbm.at[slot_first, l_i + 1].bitcast(jnp.uint32),
+                                S["kv_k_v"].at[0],
+                                S["kv_sems"].at[0],
+                            ).start()
+                            pltpu.make_async_copy(
+                                kv_v_hbm.at[slot_first, l_i + 1].bitcast(jnp.uint32),
+                                S["kv_v_v"].at[0],
+                                S["kv_sems"].at[1],
+                            ).start()
+
                     ao = S["ao_v"][pl.ds(0, r_chunk_pad16), :][:R_CHUNK, :]
 
                 # Coalesced wo (2 halves x 4 peers in pre-permuted diagonal-first order) + overlapped RS.
-                rs_slot = hid_slot
-                hid_slot ^= 1
-                rs_cps = []
-                _wait_w(h_wo0)
-                for j in range(4):
-                    o_p = _dot_draft(
-                        ao,
-                        3,
-                        Q_DIM,
-                        HL,
-                        sc_layer_row(l_i, 4 + j, N_WGU, TP),
-                        k_off=j * Q_DIM,
-                        s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
-                    )
-                    S["send_hid"][rs_slot, j] = _pack_bf16x2(o_p)
-                    cp = pltpu.make_async_remote_copy(
-                        src_ref=S["send_hid"].at[rs_slot, j],
-                        dst_ref=S["pad_hid"].at[rs_slot, me],
-                        send_sem=S["hid_ssems"].at[rs_slot],
-                        recv_sem=S["hid_rsems"].at[rs_slot],
-                        device_id=(peers_all[j],),
-                        device_id_type=_MESH,
-                    )
-                    cp.start()
-                    rs_cps.append(cp)
-
-                _wait_w(h_wo1)
-                o_local_f32 = None
-                for j in range(4):
-                    p_i = 4 + j
-                    o_p = _dot_draft(
-                        ao,
-                        0,
-                        Q_DIM,
-                        HL,
-                        sc_layer_row(l_i, 4 + p_i, N_WGU, TP),
-                        k_off=j * Q_DIM,
-                        s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
-                    )
-                    if p_i < TP - 1:
-                        S["send_hid"][rs_slot, p_i] = _pack_bf16x2(o_p)
+                with _scope("s3_wo_rs"):
+                    rs_slot = hid_slot
+                    hid_slot ^= 1
+                    rs_cps = []
+                    _wait_w(h_wo0)
+                    for j in range(4):
+                        o_p = _dot_draft(
+                            ao,
+                            3,
+                            Q_DIM,
+                            HL,
+                            sc_layer_row(l_i, 4 + j, N_WGU, TP),
+                            k_off=j * Q_DIM,
+                            s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
+                        )
+                        S["send_hid"][rs_slot, j] = _pack_bf16x2(o_p)
                         cp = pltpu.make_async_remote_copy(
-                            src_ref=S["send_hid"].at[rs_slot, p_i],
+                            src_ref=S["send_hid"].at[rs_slot, j],
                             dst_ref=S["pad_hid"].at[rs_slot, me],
                             send_sem=S["hid_ssems"].at[rs_slot],
                             recv_sem=S["hid_rsems"].at[rs_slot],
-                            device_id=(peers_all[p_i],),
+                            device_id=(peers_all[j],),
                             device_id_type=_MESH,
                         )
                         cp.start()
                         rs_cps.append(cp)
-                    else:
-                        o_local_f32 = o_p.astype(jnp.bfloat16).astype(jnp.float32)
-
-                for cp in rs_cps:
-                    cp.wait_recv()
-                o_sum = o_local_f32
-                for r in range(TP):
-                    o_sum = jnp.where(
-                        me == r, o_sum, o_sum + _unpack_bf16x2(S["pad_hid"][rs_slot, r])
+                    h_wgu1 = _start_draft_w(
+                        3,
+                        w["wgu"].at[l_i, 1],
+                        w["s_wgu"].at[l_i, 1] if use_fp4 else None,
                     )
-                for cp in rs_cps:
-                    cp.wait_send()
-                o_l = o_sum.astype(jnp.bfloat16)
 
-                e1_a = jnp.dot(
-                    d1_a.astype(jnp.bfloat16),
-                    expand_f8,
-                    preferred_element_type=jnp.float32,
-                )
-                b1_a = S["base1_v"][pl.ds(b0_blk, 16), :]
-                o_fin_l = _grouped_conv_2tap(
-                    o_l,
-                    e1_a[:, :HL],
-                    e1_a[:, HL:],
-                    b1_a[b0_off : b0_off + 1],
-                    b1_a[b0_off + 1 : b0_off + 2],
-                )
-                resid_l = (
-                    resid_l.astype(jnp.float32) + o_fin_l.astype(jnp.float32)
-                ).astype(jnp.bfloat16)
-
-                h_wgu1 = _start_draft_w(
-                    3, w["wgu"].at[l_i, 1], w["s_wgu"].at[l_i, 1] if use_fp4 else None
-                )
-                h_wgu2 = _start_draft_w(
-                    0, w["wgu"].at[l_i, 2], w["s_wgu"].at[l_i, 2] if use_fp4 else None
-                )
-                resid = _ag_hid(hid_slot, resid_l)
-                hid_slot ^= 1
-
-                # ---------------- MLP sublayer ----------------
-                xn2 = _rms(resid, norms_all[5 + l_i : 6 + l_i, :])
-                _wait_w(h_wkp1)
-                kp_m = _dot_draft(xn2, 2, HIDDEN, 256, sc_layer_row(l_i, 1, N_WGU, TP))
-                d0_m, d1_m = kp_m[:, :128], kp_m[:, 128:]
-
-                h_wgu3 = _start_draft_w(
-                    2, w["wgu"].at[l_i, 3], w["s_wgu"].at[l_i, 3] if use_fp4 else None
-                )
-                d0_cps = _ag_d0(d0_slot, d0_m)
-
-                b0_rm = (l_i * 2 + 1) * 2
-                b0_blkm = (b0_rm // 16) * 16
-                b0_offm = b0_rm - b0_blkm
-                xm_parts = []
-                for r in range(TP):
-                    e = jnp.dot(
-                        S["pad_d0"][d0_slot, r].astype(jnp.bfloat16),
-                        expand_f8,
-                        preferred_element_type=jnp.float32,
-                    )
-                    bt = S["base0_v"][pl.ds(b0_blkm, 16), pl.ds(r * HL, HL)]
-                    xm_parts.append(
-                        _grouped_conv_2tap(
-                            xn2[:, r * HL : (r + 1) * HL],
-                            e[:, :HL],
-                            e[:, HL:],
-                            bt[b0_offm : b0_offm + 1],
-                            bt[b0_offm + 1 : b0_offm + 2],
-                        )
-                    )
-                for cp in d0_cps:
-                    cp.wait_send()
-                d0_slot ^= 1
-                xm = jnp.concatenate(xm_parts, axis=1)
-
-                gu_slots = (1, 3, 0, 2)
-                gu_handles = [h_wgu0, h_wgu1, h_wgu2, h_wgu3] + [None] * (N_WGU - 4)
-                wd_handles = [None, None, None, None]
-                act_parts = []
-                for c in range(N_WGU):
-                    s = gu_slots[c & 3]
-                    _wait_w(gu_handles[c])
-                    gu_c = _dot_draft(
-                        xm, s, HIDDEN, 1024, sc_layer_row(l_i, 4 + TP + c, N_WGU, TP)
-                    )
-                    if c + 4 < N_WGU:
-                        gu_handles[c + 4] = _start_draft_w(
-                            s,
-                            w["wgu"].at[l_i, c + 4],
-                            w["s_wgu"].at[l_i, c + 4] if use_fp4 else None,
-                        )
-                    else:
-                        wi = c - (N_WGU - 4)
-                        if wi < 4:
-                            wd_handles[wi] = _start_draft_w(
-                                s,
-                                w["wd"].at[l_i, wi],
-                                w["s_wd"].at[l_i, wi] if use_fp4 else None,
-                            )
-                    g_c, u_c = gu_c[:, :WGU_HALF_COLS], gu_c[:, WGU_HALF_COLS:]
-                    act_parts.append(
-                        (g_c * jax.nn.sigmoid(g_c) * u_c).astype(jnp.bfloat16)
-                    )
-                act = jnp.concatenate(act_parts, axis=1)
-
-                wd_slots = tuple(gu_slots[(N_WGU - 4 + wi) & 3] for wi in range(4))
-                rs_slot = hid_slot
-                hid_slot ^= 1
-                rs_cps = []
-                d_local_f32 = None
-                for pair_i in range(4):
-                    s = wd_slots[pair_i]
-                    _wait_w(wd_handles[pair_i])
-                    for j in range(2):
-                        p_i = pair_i * 2 + j
-                        d_p = _dot_draft(
-                            act,
-                            s,
-                            IL,
+                    _wait_w(h_wo1)
+                    o_local_f32 = None
+                    for j in range(4):
+                        p_i = 4 + j
+                        o_p = _dot_draft(
+                            ao,
+                            0,
+                            Q_DIM,
                             HL,
-                            sc_layer_row(l_i, 4 + TP + N_WGU + p_i, N_WGU, TP),
-                            k_off=j * IL,
-                            s_row_off=j * (IL // NVFP4_QBLOCK),
+                            sc_layer_row(l_i, 4 + p_i, N_WGU, TP),
+                            k_off=j * Q_DIM,
+                            s_row_off=j * (Q_DIM // NVFP4_QBLOCK),
                         )
                         if p_i < TP - 1:
-                            S["send_hid"][rs_slot, p_i] = _pack_bf16x2(d_p)
+                            S["send_hid"][rs_slot, p_i] = _pack_bf16x2(o_p)
                             cp = pltpu.make_async_remote_copy(
                                 src_ref=S["send_hid"].at[rs_slot, p_i],
                                 dst_ref=S["pad_hid"].at[rs_slot, me],
@@ -3605,60 +3713,217 @@ def build_dflash2_kernel(
                             cp.start()
                             rs_cps.append(cp)
                         else:
-                            d_local_f32 = d_p.astype(jnp.bfloat16).astype(jnp.float32)
-
-                for cp in rs_cps:
-                    cp.wait_recv()
-                d_sum = d_local_f32
-                for r in range(TP):
-                    d_sum = jnp.where(
-                        me == r, d_sum, d_sum + _unpack_bf16x2(S["pad_hid"][rs_slot, r])
-                    )
-                for cp in rs_cps:
-                    cp.wait_send()
-                d_l = d_sum.astype(jnp.bfloat16)
-
-                e1_m = jnp.dot(
-                    d1_m.astype(jnp.bfloat16),
-                    expand_f8,
-                    preferred_element_type=jnp.float32,
-                )
-                b1_m = S["base1_v"][pl.ds(b0_blkm, 16), :]
-                d_fin_l = _grouped_conv_2tap(
-                    d_l,
-                    e1_m[:, :HL],
-                    e1_m[:, HL:],
-                    b1_m[b0_offm : b0_offm + 1],
-                    b1_m[b0_offm + 1 : b0_offm + 2],
-                )
-                resid_l = (
-                    resid_l.astype(jnp.float32) + d_fin_l.astype(jnp.float32)
-                ).astype(jnp.bfloat16)
-
-                if l_i + 1 < N_LAYERS:
-                    h_wkp0 = _start_draft_w(
+                            o_local_f32 = o_p.astype(jnp.bfloat16).astype(jnp.float32)
+                    h_wgu2 = _start_draft_w(
                         0,
-                        w["wkp"].at[l_i + 1, 0],
-                        w["s_wkp"].at[l_i + 1, 0] if use_fp4 else None,
+                        w["wgu"].at[l_i, 2],
+                        w["s_wgu"].at[l_i, 2] if use_fp4 else None,
                     )
-                    h_wq = _start_draft_w(
-                        1,
-                        w["wq"].at[l_i + 1],
-                        w["s_wq"].at[l_i + 1] if use_fp4 else None,
+
+                    for cp in rs_cps:
+                        cp.wait_recv()
+                    o_sum = o_local_f32
+                    for r in range(TP):
+                        o_sum = jnp.where(
+                            me == r,
+                            o_sum,
+                            o_sum + _unpack_bf16x2(S["pad_hid"][rs_slot, r]),
+                        )
+                    for cp in rs_cps:
+                        cp.wait_send()
+                    o_l = o_sum.astype(jnp.bfloat16)
+
+                    e1_a = jnp.dot(
+                        d1_a.astype(jnp.bfloat16),
+                        expand_f8,
+                        preferred_element_type=jnp.float32,
                     )
-                else:
-                    if fp4_dlm:
-                        lm_fp4_32 = w["lm_fp4"].bitcast(jnp.uint32)
-                        _start_fp4(0, lm_fp4_32.at[0], w["lm_fp4_s"].at[0])
-                        if LM_CHUNKS > 1:
-                            _start_fp4(1, lm_fp4_32.at[1], w["lm_fp4_s"].at[1])
-                    else:
-                        lm_f8_32 = w["lm_fp8"].bitcast(jnp.uint32)
-                        _start_w(0, lm_f8_32.at[0])
-                        if LM_CHUNKS > 1:
-                            _start_w(1, lm_f8_32.at[1])
-                resid = _ag_hid(hid_slot, resid_l)
-                hid_slot ^= 1
+                    b1_a = S["base1_v"][pl.ds(b0_blk, 16), :]
+                    o_fin_l = _grouped_conv_2tap(
+                        o_l,
+                        e1_a[:, :HL],
+                        e1_a[:, HL:],
+                        b1_a[b0_off : b0_off + 1],
+                        b1_a[b0_off + 1 : b0_off + 2],
+                    )
+                    resid_l = (
+                        resid_l.astype(jnp.float32) + o_fin_l.astype(jnp.float32)
+                    ).astype(jnp.bfloat16)
+                    resid = _ag_hid(hid_slot, resid_l)
+                    hid_slot ^= 1
+
+                # ---------------- MLP sublayer ----------------
+                with _scope("s3_mlp_gu"):
+                    xn2 = _rms(resid, norms_all[5 + l_i : 6 + l_i, :])
+                    _wait_w(h_wkp1)
+                    kp_m = _dot_draft(
+                        xn2, 2, HIDDEN, 256, sc_layer_row(l_i, 1, N_WGU, TP)
+                    )
+                    d0_m, d1_m = kp_m[:, :128], kp_m[:, 128:]
+
+                    h_wgu3 = _start_draft_w(
+                        2,
+                        w["wgu"].at[l_i, 3],
+                        w["s_wgu"].at[l_i, 3] if use_fp4 else None,
+                    )
+                    d0_cps = _ag_d0(d0_slot, d0_m)
+
+                    b0_rm = (l_i * 2 + 1) * 2
+                    b0_blkm = (b0_rm // 16) * 16
+                    b0_offm = b0_rm - b0_blkm
+                    xm_parts = []
+                    for r in range(TP):
+                        e = jnp.dot(
+                            S["pad_d0"][d0_slot, r].astype(jnp.bfloat16),
+                            expand_f8,
+                            preferred_element_type=jnp.float32,
+                        )
+                        bt = S["base0_v"][pl.ds(b0_blkm, 16), pl.ds(r * HL, HL)]
+                        xm_parts.append(
+                            _grouped_conv_2tap(
+                                xn2[:, r * HL : (r + 1) * HL],
+                                e[:, :HL],
+                                e[:, HL:],
+                                bt[b0_offm : b0_offm + 1],
+                                bt[b0_offm + 1 : b0_offm + 2],
+                            )
+                        )
+                    for cp in d0_cps:
+                        cp.wait_send()
+                    d0_slot ^= 1
+                    xm = jnp.concatenate(xm_parts, axis=1)
+
+                    gu_slots = (1, 3, 0, 2)
+                    gu_handles = [h_wgu0, h_wgu1, h_wgu2, h_wgu3] + [None] * (N_WGU - 4)
+                    wd_handles = [None, None, None, None]
+                    act_parts = []
+                    for c in range(N_WGU):
+                        s = gu_slots[c & 3]
+                        _wait_w(gu_handles[c])
+                        gu_c = _dot_draft(
+                            xm,
+                            s,
+                            HIDDEN,
+                            1024,
+                            sc_layer_row(l_i, 4 + TP + c, N_WGU, TP),
+                        )
+                        if c + 4 < N_WGU:
+                            gu_handles[c + 4] = _start_draft_w(
+                                s,
+                                w["wgu"].at[l_i, c + 4],
+                                w["s_wgu"].at[l_i, c + 4] if use_fp4 else None,
+                            )
+                        else:
+                            wi = c - (N_WGU - 4)
+                            if wi < 4:
+                                wd_handles[wi] = _start_draft_w(
+                                    s,
+                                    w["wd"].at[l_i, wi],
+                                    w["s_wd"].at[l_i, wi] if use_fp4 else None,
+                                )
+                        g_c, u_c = gu_c[:, :WGU_HALF_COLS], gu_c[:, WGU_HALF_COLS:]
+                        act_parts.append(
+                            (g_c * jax.nn.sigmoid(g_c) * u_c).astype(jnp.bfloat16)
+                        )
+                    act = jnp.concatenate(act_parts, axis=1)
+
+                with _scope("s3_mlp_wd_rs"):
+                    wd_slots = tuple(gu_slots[(N_WGU - 4 + wi) & 3] for wi in range(4))
+                    rs_slot = hid_slot
+                    hid_slot ^= 1
+                    rs_cps = []
+                    d_local_f32 = None
+                    for pair_i in range(4):
+                        s = wd_slots[pair_i]
+                        _wait_w(wd_handles[pair_i])
+                        for j in range(2):
+                            p_i = pair_i * 2 + j
+                            d_p = _dot_draft(
+                                act,
+                                s,
+                                IL,
+                                HL,
+                                sc_layer_row(l_i, 4 + TP + N_WGU + p_i, N_WGU, TP),
+                                k_off=j * IL,
+                                s_row_off=j * (IL // NVFP4_QBLOCK),
+                            )
+                            if p_i < TP - 1:
+                                S["send_hid"][rs_slot, p_i] = _pack_bf16x2(d_p)
+                                cp = pltpu.make_async_remote_copy(
+                                    src_ref=S["send_hid"].at[rs_slot, p_i],
+                                    dst_ref=S["pad_hid"].at[rs_slot, me],
+                                    send_sem=S["hid_ssems"].at[rs_slot],
+                                    recv_sem=S["hid_rsems"].at[rs_slot],
+                                    device_id=(peers_all[p_i],),
+                                    device_id_type=_MESH,
+                                )
+                                cp.start()
+                                rs_cps.append(cp)
+                            else:
+                                d_local_f32 = d_p.astype(jnp.bfloat16).astype(
+                                    jnp.float32
+                                )
+                        # Release w_ring slots 0 and 1 immediately after their 2 wd dots
+                        # so next layer's wkp0/wq (or Stage-4 lm[0..1]) overlap wd RS + AG.
+                        if s == 0:
+                            if l_i + 1 < N_LAYERS:
+                                h_wkp0 = _start_draft_w(
+                                    0,
+                                    w["wkp"].at[l_i + 1, 0],
+                                    w["s_wkp"].at[l_i + 1, 0] if use_fp4 else None,
+                                )
+                            elif fp4_dlm:
+                                lm_fp4_32 = w["lm_fp4"].bitcast(jnp.uint32)
+                                _start_fp4(0, lm_fp4_32.at[0], w["lm_fp4_s"].at[0])
+                            else:
+                                lm_f8_32 = w["lm_fp8"].bitcast(jnp.uint32)
+                                _start_w(0, lm_f8_32.at[0])
+                        elif s == 1:
+                            if l_i + 1 < N_LAYERS:
+                                h_wq = _start_draft_w(
+                                    1,
+                                    w["wq"].at[l_i + 1],
+                                    w["s_wq"].at[l_i + 1] if use_fp4 else None,
+                                )
+                            elif LM_CHUNKS > 1:
+                                if fp4_dlm:
+                                    lm_fp4_32 = w["lm_fp4"].bitcast(jnp.uint32)
+                                    _start_fp4(1, lm_fp4_32.at[1], w["lm_fp4_s"].at[1])
+                                else:
+                                    lm_f8_32 = w["lm_fp8"].bitcast(jnp.uint32)
+                                    _start_w(1, lm_f8_32.at[1])
+
+                    for cp in rs_cps:
+                        cp.wait_recv()
+                    d_sum = d_local_f32
+                    for r in range(TP):
+                        d_sum = jnp.where(
+                            me == r,
+                            d_sum,
+                            d_sum + _unpack_bf16x2(S["pad_hid"][rs_slot, r]),
+                        )
+                    for cp in rs_cps:
+                        cp.wait_send()
+                    d_l = d_sum.astype(jnp.bfloat16)
+
+                    e1_m = jnp.dot(
+                        d1_m.astype(jnp.bfloat16),
+                        expand_f8,
+                        preferred_element_type=jnp.float32,
+                    )
+                    b1_m = S["base1_v"][pl.ds(b0_blkm, 16), :]
+                    d_fin_l = _grouped_conv_2tap(
+                        d_l,
+                        e1_m[:, :HL],
+                        e1_m[:, HL:],
+                        b1_m[b0_offm : b0_offm + 1],
+                        b1_m[b0_offm + 1 : b0_offm + 2],
+                    )
+                    resid_l = (
+                        resid_l.astype(jnp.float32) + d_fin_l.astype(jnp.float32)
+                    ).astype(jnp.bfloat16)
+                    resid = _ag_hid(hid_slot, resid_l)
+                    hid_slot ^= 1
 
             # Wait remaining overlapped KV writebacks before leaving Stage 3.
             if not seed_only:
@@ -3691,7 +3956,6 @@ def build_dflash2_kernel(
                     )
                 h_slots = jnp.concatenate(slot_parts, axis=0)
 
-            gamma_row_mask = iota_rd < (B_TILE * GAMMA)
             if fp4_dlm:
                 lm_fp4_32 = w["lm_fp4"].bitcast(jnp.uint32)
                 lm_fp4_rows = HIDDEN // NVFP4_PACK
@@ -3723,7 +3987,7 @@ def build_dflash2_kernel(
                     )
                     logits = jnp.where(valid, logits, jnp.float32(-1e30))
                     return _lane_topm_update(
-                        logits, state, c, c * LM_TILE_COLS, R_DRAFT, 3
+                        logits, state, c, c * LM_TILE_COLS, R_DRAFT, 5
                     )
 
             else:
@@ -3746,12 +4010,12 @@ def build_dflash2_kernel(
                     )
                     logits = jnp.where(valid, logits, jnp.float32(-1e30))
                     return _lane_topm_update(
-                        logits, state, c, c * LM_TILE_COLS, R_DRAFT, 3
+                        logits, state, c, c * LM_TILE_COLS, R_DRAFT, 5
                     )
 
             with _scope("s4_dlm"):
                 t16_state = jax.lax.fori_loop(
-                    0, LM_CHUNKS, _dlm_step, _lane_topm_init(R_DRAFT, 3)
+                    0, LM_CHUNKS, _dlm_step, _lane_topm_init(R_DRAFT, 5)
                 )
 
             sp_u32 = w["sel_proj"].bitcast(jnp.uint32)
@@ -3759,65 +4023,56 @@ def build_dflash2_kernel(
                 cp_sp0 = _start_w(0, sp_u32.at[0])
                 cp_sp1 = _start_w(1, sp_u32.at[1])
 
-            top_v_l, top_i_l = _lane_topm_finalize(
-                t16_state,
-                SEL_TOPK,
-                gamma_row_mask,
-                R_DRAFT,
-                h_slots,
-                "nvfp4" if fp4_dlm else "fp8",
-            )
+            with _scope("s4_fin"):
+                top_v_l, top_i_l = _lane_topm_finalize(
+                    t16_state,
+                    SEL_TOPK,
+                    gamma_row_mask,
+                    R_DRAFT,
+                    h_slots,
+                    "nvfp4" if fp4_dlm else "fp8",
+                )
 
             if BS > 1:
                 cp_sp0 = _start_w(0, sp_u32.at[0])
                 cp_sp1 = _start_w(1, sp_u32.at[1])
 
-            g_top_i_l = top_i_l + vocab_start
-            cps_v = _ag_meta(
-                0, jax.lax.bitcast_convert_type(top_v_l, jnp.uint32), R_DRAFT
-            )
-            cps_i = _ag_meta(
-                1, jax.lax.bitcast_convert_type(g_top_i_l, jnp.uint32), R_DRAFT
-            )
+            with _scope("s4_ag"):
+                g_top_i_l = top_i_l + vocab_start
+                cps_v = _ag_meta(
+                    0, jax.lax.bitcast_convert_type(top_v_l, jnp.uint32), R_DRAFT
+                )
+                cps_i = _ag_meta(
+                    1, jax.lax.bitcast_convert_type(g_top_i_l, jnp.uint32), R_DRAFT
+                )
 
-            all_v_128 = jnp.full((R_DRAFT, 128), jnp.float32(-1e30))
-            all_i_128 = jnp.zeros((R_DRAFT, 128), jnp.int32)
-            for r in range(TP):
-                tv_r = jax.lax.bitcast_convert_type(
-                    S["pad_meta"][0, r, pl.ds(0, R_DRAFT)], jnp.float32
-                )
-                ti_r = jax.lax.bitcast_convert_type(
-                    S["pad_meta"][1, r, pl.ds(0, R_DRAFT)], jnp.int32
-                )
-                in_r = (iota_128 >= r * SEL_TOPK) & (iota_128 < (r + 1) * SEL_TOPK)
-                all_v_128 = jnp.where(
-                    in_r, pltpu.roll(tv_r, r * SEL_TOPK, axis=1), all_v_128
-                )
-                all_i_128 = jnp.where(
-                    in_r, pltpu.roll(ti_r, r * SEL_TOPK, axis=1), all_i_128
-                )
-            for cp in cps_v:
-                cp.wait_send()
-            for cp in cps_i:
-                cp.wait_send()
+                all_v_128 = jnp.full((R_DRAFT, 128), jnp.float32(-1e30))
+                all_i_128 = jnp.zeros((R_DRAFT, 128), jnp.int32)
+                for r in range(TP):
+                    tv_r = jax.lax.bitcast_convert_type(
+                        S["pad_meta"][0, r, pl.ds(0, R_DRAFT)], jnp.float32
+                    )
+                    ti_r = jax.lax.bitcast_convert_type(
+                        S["pad_meta"][1, r, pl.ds(0, R_DRAFT)], jnp.int32
+                    )
+                    in_r = (iota_128 >= r * SEL_TOPK) & (iota_128 < (r + 1) * SEL_TOPK)
+                    all_v_128 = jnp.where(
+                        in_r, pltpu.roll(tv_r, r * SEL_TOPK, axis=1), all_v_128
+                    )
+                    all_i_128 = jnp.where(
+                        in_r, pltpu.roll(ti_r, r * SEL_TOPK, axis=1), all_i_128
+                    )
+                for cp in cps_v:
+                    cp.wait_send()
+                for cp in cps_i:
+                    cp.wait_send()
 
-            g_top_v, g_top_i_final = _bitonic_sort_128(
-                all_v_128, all_i_128, ascending=False
-            )
-            unary_all = _scale_logits(g_top_v, cfg.draft_output_mult, cfg.draft_softcap)
-
-            if BS == 1:
-                S["tmp_i32_v"][...] = g_top_i_final
-                cp_cids = pltpu.make_async_copy(
-                    S["tmp_i32_v"], S["tmp_i32_s"], msems.at[10]
+                g_top_v, g_top_i_final = _bitonic_sort_128(
+                    all_v_128, all_i_128, ascending=False
                 )
-                cp_cids.start()
-            else:
-                S["topk_v"][pl.ds(0, R_DRAFT)] = unary_all
-                S["topk_i"][pl.ds(0, R_DRAFT)] = g_top_i_final
-
-            cp_sp0.wait()
-            hp0 = _dot_bf16_half(h_slots[:, :4096], 0, 4096, SEL_RANK)
+                unary_all = _scale_logits(
+                    g_top_v, cfg.draft_output_mult, cfg.draft_softcap
+                )
 
             def _start_succ16(slot_j: int):
                 cps_j = []
@@ -3837,27 +4092,112 @@ def build_dflash2_kernel(
                     cps_j.append((cp, tk & 15))
                 return cps_j
 
-            if BS == 1:
-                cp_cids.wait()
-                succ_cps_0 = _start_succ16(0)
+            def _start_succ_wave(w_i, bank, j_idx: int):
+                def _start_one(k, _):
+                    b_i = w_i * jnp.int32(WALK_WAVE) + k
+                    valid_b = b_i < jnp.int32(B_TILE)
+                    b_safe = jnp.minimum(b_i, jnp.int32(B_TILE - 1))
+                    gb_safe = req_start + b_safe
+                    live_b = valid_b & (req_meta_s[gb_safe, 3] != 0)
+                    slot_idx = bank * jnp.int32(WALK_WAVE) + k
+                    r_safe = b_safe * jnp.int32(GAMMA) + jnp.int32(j_idx)
+                    r_row = r_safe & jnp.int32(7)
+                    r_col0 = jax.lax.shift_right_logical(
+                        r_safe, jnp.int32(3)
+                    ) * jnp.int32(SEL_TOPK)
 
-            cp_sp1.wait()
-            h_proj_all = hp0 + _dot_bf16_half(h_slots[:, 4096:], 1, 4096, SEL_RANK)
-            if BS > 1:
-                S["h_proj_v"][pl.ds(0, R_DRAFT)] = h_proj_all
+                    @pl.when(live_b)
+                    def _():
+                        for c in range(SEL_TOPK):
+                            tk = jnp.clip(
+                                S["tmp_i32_s"][r_row, r_col0 + c],
+                                jnp.int32(0),
+                                jnp.int32(VOCAB_SIZE - 1),
+                            )
+                            tb = pl.multiple_of((tk // 16) * 16, 16)
+                            pltpu.make_async_copy(
+                                w["sel_succ"].at[pl.ds(tb, 16), :],
+                                S["sel_succ_v"].at[slot_idx, pl.ds(c * 16, 16), :],
+                                S["sel_succ_sems"].at[slot_idx],
+                            ).start()
+
+                    return None
+
+                jax.lax.fori_loop(0, WALK_WAVE, _start_one, None)
+
+            with _scope("s4_sp"):
+                if BS == 1:
+                    S["tmp_i32_v"][...] = g_top_i_final
+                    cp_cids = pltpu.make_async_copy(
+                        S["tmp_i32_v"], S["tmp_i32_s"], msems.at[10]
+                    )
+                    cp_cids.start()
+                else:
+                    S["topk_v"][pl.ds(0, R_DRAFT)] = unary_all
+                    S["topk_i"][pl.ds(0, R_DRAFT)] = g_top_i_final
+                    # Pack all R_DRAFT rows' 16 candidate IDs into a single (8, 128)
+                    # SMEM tile: row r -> [r & 7, (r >> 3) * 16 .. +15]. Started
+                    # before cp_sp0.wait() so the bridge hides behind sel_proj.
+                    n_cid_blks = R_DRAFT // 8
+                    cid_pack = jnp.zeros((8, 128), jnp.int32)
+                    for blk_k in range(n_cid_blks):
+                        blk_slice = g_top_i_final[blk_k * 8 : (blk_k + 1) * 8, :]
+                        shifted = pltpu.roll(blk_slice, blk_k * SEL_TOPK, axis=1)
+                        in_blk = (iota_128 >= blk_k * SEL_TOPK) & (
+                            iota_128 < (blk_k + 1) * SEL_TOPK
+                        )
+                        cid_pack = jnp.where(in_blk, shifted, cid_pack)
+                    S["tmp_i32_v"][...] = cid_pack
+                    cp_cids = pltpu.make_async_copy(
+                        S["tmp_i32_v"], S["tmp_i32_s"], msems.at[10]
+                    )
+                    cp_cids.start()
+
+                    # Launch all B_TILE j=0 sel_pred DMAs now so they hide behind sel_proj.
+                    def _start_pred_j0(b_i, _):
+                        gb = req_start + b_i
+
+                        @pl.when(req_meta_s[gb, 3] != 0)
+                        def _():
+                            ptok = jnp.clip(
+                                S["step_res_s"][b_i, 1],
+                                jnp.int32(0),
+                                jnp.int32(VOCAB_SIZE - 1),
+                            )
+                            pbase = pl.multiple_of((ptok // 16) * 16, 16)
+                            pltpu.make_async_copy(
+                                w["sel_pred"].at[pl.ds(pbase, 16), :],
+                                S["sel_pred_v"].at[b_i],
+                                S["sel_pred_sems"].at[b_i],
+                            ).start()
+
+                        return None
+
+                    jax.lax.fori_loop(0, B_TILE, _start_pred_j0, None)
+
+                cp_sp0.wait()
+                hp0 = _dot_bf16_half(h_slots[:, :4096], 0, 4096, SEL_RANK)
+
+                cp_cids.wait()
+                if BS == 1:
+                    succ_cps_0 = _start_succ16(0)
+                else:
+                    _start_succ_wave(jnp.int32(0), jnp.int32(0), 0)
+
+                cp_sp1.wait()
+                h_proj_all = hp0 + _dot_bf16_half(h_slots[:, 4096:], 1, 4096, SEL_RANK)
+                if BS > 1:
+                    S["h_proj_v"][pl.ds(0, R_DRAFT)] = h_proj_all
 
             # Stage 4 uses rng_step + 1 after Stage 1 verified at rng_step (matching
             # SGLang where draft(t+1) follows verify(t)), and rng_step on seed_only.
             draft_rng_step = rng_step if seed_only else (rng_step + jnp.int32(1))
 
-            def _walk_and_store_req(b_i, pre_cp_p, pre_succ_cps, wb_state=None):
-                gb = req_start + b_i
-                slot_b = req_meta_s[gb, 0]
-                live_b = req_meta_s[gb, 3] != 0
-                ws = b_i & 1
-                is_s0 = ws == jnp.int32(0)
+            if BS == 1:
 
-                def _do_walk_and_store():
+                def _walk_and_store_bs1(pre_cp_p, pre_succ_cps):
+                    gb = req_start
+                    live_b = req_meta_s[gb, 3] != 0
                     top_k_b = req_meta_s[gb, 4]
                     temp_b = jnp.maximum(
                         jax.lax.bitcast_convert_type(req_meta_s[gb, 5], jnp.float32),
@@ -3865,44 +4205,15 @@ def build_dflash2_kernel(
                     )
                     is_greedy_b = top_k_b <= jnp.int32(1)
                     pred_tok = jnp.clip(
-                        S["step_res_s"][b_i, 1],
+                        S["step_res_s"][0, 1],
                         jnp.int32(0),
                         jnp.int32(VOCAB_SIZE - 1),
                     )
-
-                    if BS == 1:
-                        unary_b = unary_all
-                        cand_ids_b = g_top_i_final
-                        h_proj_b = h_proj_all
-                        cp_p = pre_cp_p
-                        succ_cps = pre_succ_cps
-                    else:
-                        r0 = b_i * GAMMA
-                        base = pl.multiple_of((r0 // 8) * 8, 8)
-                        off = r0 & 7
-                        unary_b = _extract_rows_from_16(
-                            S["topk_v"][pl.ds(base, 16), :], off, GAMMA
-                        )
-                        cand_ids_b = _extract_rows_from_16(
-                            S["topk_i"][pl.ds(base, 16), :], off, GAMMA
-                        )
-                        h_proj_b = _extract_rows_from_16(
-                            S["h_proj_v"][pl.ds(base, 16), :], off, GAMMA
-                        )
-                        S["tmp_i32_v"][...] = cand_ids_b
-                        cp_c = pltpu.make_async_copy(
-                            S["tmp_i32_v"], S["tmp_i32_s"], msems.at[10]
-                        )
-                        cp_c.start()
-                        pbase0 = pl.multiple_of((pred_tok // 16) * 16, 16)
-                        cp_p = pltpu.make_async_copy(
-                            w["sel_pred"].at[pl.ds(pbase0, 16), :],
-                            S["sel_pred_v"],
-                            S["sel_pred_sem"],
-                        )
-                        cp_p.start()
-                        cp_c.wait()
-                        succ_cps = _start_succ16(0)
+                    unary_b = unary_all
+                    cand_ids_b = g_top_i_final
+                    h_proj_b = h_proj_all
+                    cp_p = pre_cp_p
+                    succ_cps = pre_succ_cps
 
                     draft_toks_row = jnp.zeros((8, 128), jnp.int32)
                     q_logits_out = jnp.full((8, 128), jnp.float32(-1e30))
@@ -3931,7 +4242,9 @@ def build_dflash2_kernel(
                             )
                             dot_c = jnp.sum(s_row * ph_j, axis=1, keepdims=True)
                             edge_j = jnp.where(
-                                iota_128 == c, jnp.broadcast_to(dot_c, (8, 128)), edge_j
+                                iota_128 == c,
+                                jnp.broadcast_to(dot_c, (8, 128)),
+                                edge_j,
                             )
 
                         unary_j = jnp.broadcast_to(unary_b[j : j + 1, :], (8, 128))
@@ -4031,116 +4344,355 @@ def build_dflash2_kernel(
                             )
                             cp_p.start()
 
-                    # Pack cand_ids (rows 0..GAMMA-1) + draft_tokens (row 7) into prefetched_ids_out[slot_b].
                     pref_ids_b = jnp.where(iota_8_col == 7, draft_toks_row, cand_ids_b)
 
-                    if BS == 1:
+                    @pl.when(live_b)
+                    def _():
+                        S["prev_ids_v"][...] = pref_ids_b
+                        S["prev_ql_v"][...] = q_logits_out
+                        cp_wi = pltpu.make_async_copy(
+                            S["prev_ids_v"], new_pref_ids_out.at[0], msems.at[14]
+                        )
+                        cp_wq = pltpu.make_async_copy(
+                            S["prev_ql_v"], new_pref_ql_out.at[0], msems.at[15]
+                        )
+                        cp_wi.start()
+                        cp_wq.start()
+                        cp_wi.wait()
+                        cp_wq.wait()
 
-                        @pl.when(live_b)
-                        def _():
-                            S["prev_ids_v"][...] = pref_ids_b
-                            S["prev_ql_v"][...] = q_logits_out
-                            cp_wi = pltpu.make_async_copy(
-                                S["prev_ids_v"], new_pref_ids_out.at[0], msems.at[14]
-                            )
-                            cp_wq = pltpu.make_async_copy(
-                                S["prev_ql_v"], new_pref_ql_out.at[0], msems.at[15]
-                            )
-                            cp_wi.start()
-                            cp_wq.start()
-                            cp_wi.wait()
-                            cp_wq.wait()
-                    else:
-                        # Double-buffered writeback: drain only the older writeback on
-                        # slot `ws` (if any) right before reusing it, then launch the new
-                        # HBM store so it overlaps b_i + 1's lattice walk.
-                        p0, gb0, p1, gb1 = wb_state
-                        p_cur = jnp.where(is_s0, p0, p1)
-                        gb_cur = jnp.where(is_s0, gb0, gb1)
+                with _scope("s4_walk"):
+                    _walk_and_store_bs1(c_sp_bon0, succ_cps_0)
+            else:
+                # Lockstep Stage-4 lattice walk across all B_TILE requests (D1):
+                # Outer slot loop j = 0..GAMMA-1 reduces serial SMEM bridges from
+                # B_TILE * GAMMA -> GAMMA (1 initial compact bridge + GAMMA - 1
+                # token bridges) and pipelines sel_succ across 2 ping-pong banks of
+                # WALK_WAVE requests even across j -> j + 1 boundaries.
+                N_WAVES = (B_TILE + WALK_WAVE - 1) // WALK_WAVE
+                S["walk_tok_v"][...] = jnp.zeros((8, 128), jnp.int32)
 
-                        @pl.when(p_cur != 0)
+                with _scope("s4_walk"):
+                    for j_idx in range(GAMMA):
+
+                        def _wave_step(w_i, _, _j=j_idx):
+                            bank = (jnp.int32(_j * N_WAVES) + w_i) & jnp.int32(1)
+                            nbank = jnp.int32(1) - bank
+                            if N_WAVES > 1:
+
+                                @pl.when(w_i + 1 < N_WAVES)
+                                def _():
+                                    _start_succ_wave(w_i + 1, nbank, _j)
+
+                            if _j + 1 < GAMMA:
+
+                                @pl.when(w_i + 1 == N_WAVES)
+                                def _():
+                                    _start_succ_wave(jnp.int32(0), nbank, _j + 1)
+
+                            def _compute_one(k, _):
+                                b_i = w_i * jnp.int32(WALK_WAVE) + k
+                                valid_b = b_i < jnp.int32(B_TILE)
+                                b_safe = jnp.minimum(b_i, jnp.int32(B_TILE - 1))
+                                gb_safe = req_start + b_safe
+                                live_b = valid_b & (req_meta_s[gb_safe, 3] != 0)
+                                slot_idx = bank * jnp.int32(WALK_WAVE) + k
+
+                                @pl.when(live_b)
+                                def _():
+                                    r_safe = b_safe * jnp.int32(GAMMA) + jnp.int32(_j)
+                                    r_row = r_safe & jnp.int32(7)
+                                    r_col0 = jax.lax.shift_right_logical(
+                                        r_safe, jnp.int32(3)
+                                    ) * jnp.int32(SEL_TOPK)
+                                    raw_pred = (
+                                        S["step_res_s"][b_safe, 1]
+                                        if _j == 0
+                                        else S["walk_tok_s"][_j - 1, b_safe]
+                                    )
+                                    pred_tok = jnp.clip(
+                                        raw_pred,
+                                        jnp.int32(0),
+                                        jnp.int32(VOCAB_SIZE - 1),
+                                    )
+                                    pbase = pl.multiple_of((pred_tok // 16) * 16, 16)
+                                    pltpu.make_async_copy(
+                                        w["sel_pred"].at[pl.ds(pbase, 16), :],
+                                        S["sel_pred_v"].at[b_safe],
+                                        S["sel_pred_sems"].at[b_safe],
+                                    ).wait()
+                                    # Single byte-counted wait for all SEL_TOPK=16
+                                    # (16, 256) sel_succ DMAs on slot_idx.
+                                    wref = S["sel_succ_v"].at[slot_idx]
+                                    pltpu.make_async_copy(
+                                        wref, wref, S["sel_succ_sems"].at[slot_idx]
+                                    ).wait()
+
+                                    r_base = pl.multiple_of((r_safe // 8) * 8, 8)
+                                    r_off = r_safe & jnp.int32(7)
+                                    unary_j_1 = jnp.sum(
+                                        jnp.where(
+                                            iota_8_col == r_off,
+                                            S["topk_v"][pl.ds(r_base, 8), :],
+                                            jnp.float32(0.0),
+                                        ),
+                                        axis=0,
+                                        keepdims=True,
+                                    )
+                                    cand_j_1 = jnp.sum(
+                                        jnp.where(
+                                            iota_8_col == r_off,
+                                            S["topk_i"][pl.ds(r_base, 8), :],
+                                            jnp.int32(0),
+                                        ),
+                                        axis=0,
+                                        keepdims=True,
+                                    )
+                                    h_proj_j_1 = jnp.sum(
+                                        jnp.where(
+                                            iota_8_col == r_off,
+                                            S["h_proj_v"][pl.ds(r_base, 8), :],
+                                            jnp.float32(0.0),
+                                        ),
+                                        axis=0,
+                                        keepdims=True,
+                                    )
+
+                                    p_tile = S["sel_pred_v"][b_safe].astype(jnp.float32)
+                                    p_row = jnp.sum(
+                                        jnp.where(
+                                            iota_16 == (pred_tok & 15),
+                                            p_tile,
+                                            jnp.float32(0.0),
+                                        ),
+                                        axis=0,
+                                        keepdims=True,
+                                    )
+                                    ph_j = p_row * h_proj_j_1
+
+                                    edge_j = jnp.zeros((8, 128), jnp.float32)
+                                    for c in range(SEL_TOPK):
+                                        tk_c = jnp.clip(
+                                            S["tmp_i32_s"][r_row, r_col0 + c],
+                                            jnp.int32(0),
+                                            jnp.int32(VOCAB_SIZE - 1),
+                                        )
+                                        s_tile = S["sel_succ_v"][
+                                            slot_idx, pl.ds(c * 16, 16), :
+                                        ].astype(jnp.float32)
+                                        s_row = jnp.sum(
+                                            jnp.where(
+                                                iota_16 == (tk_c & 15),
+                                                s_tile,
+                                                jnp.float32(0.0),
+                                            ),
+                                            axis=0,
+                                            keepdims=True,
+                                        )
+                                        dot_c = jnp.sum(
+                                            s_row * ph_j, axis=1, keepdims=True
+                                        )
+                                        edge_j = jnp.where(
+                                            iota_128 == c,
+                                            jnp.broadcast_to(dot_c, (8, 128)),
+                                            edge_j,
+                                        )
+
+                                    unary_j = jnp.broadcast_to(unary_j_1, (8, 128))
+                                    cand_j = jnp.broadcast_to(cand_j_1, (8, 128))
+                                    scores_j = jnp.where(
+                                        iota_128 < SEL_TOPK,
+                                        unary_j + edge_j,
+                                        jnp.float32(-1e30),
+                                    )
+
+                                    s_max = jnp.max(scores_j, axis=1, keepdims=True)
+                                    g_idx = jnp.min(
+                                        jnp.where(
+                                            scores_j == s_max, iota_128, jnp.int32(128)
+                                        ),
+                                        axis=1,
+                                        keepdims=True,
+                                    )
+                                    if sampled:
+                                        top_k_b = req_meta_s[gb_safe, 4]
+                                        temp_b = jnp.maximum(
+                                            jax.lax.bitcast_convert_type(
+                                                req_meta_s[gb_safe, 5], jnp.float32
+                                            ),
+                                            jnp.float32(1e-5),
+                                        )
+                                        is_greedy_b = top_k_b <= jnp.int32(1)
+                                        sc_t = jnp.where(
+                                            iota_128 < SEL_TOPK,
+                                            scores_j / temp_b,
+                                            jnp.float32(-1e30),
+                                        )
+                                        sc_m = jnp.max(sc_t, axis=1, keepdims=True)
+                                        pr = jnp.where(
+                                            iota_128 < SEL_TOPK,
+                                            jnp.exp(sc_t - sc_m),
+                                            jnp.float32(0.0),
+                                        )
+                                        pr = pr / jnp.maximum(
+                                            jnp.sum(pr, axis=1, keepdims=True),
+                                            jnp.float32(1e-30),
+                                        )
+                                        cdf = pr
+                                        for sh in (1, 2, 4, 8):
+                                            cdf = cdf + jnp.where(
+                                                iota_128 >= sh,
+                                                pltpu.roll(cdf, sh, axis=1),
+                                                jnp.float32(0.0),
+                                            )
+                                        u_j = hash_uniforms_u32(
+                                            draft_rng_step,
+                                            STREAM_DRAFT,
+                                            jnp.full(
+                                                (8, 1),
+                                                (
+                                                    gb_safe * jnp.int32(GAMMA)
+                                                    + jnp.int32(_j)
+                                                ).astype(jnp.uint32),
+                                            ),
+                                        )
+                                        s_idx = jnp.minimum(
+                                            jnp.sum(
+                                                (
+                                                    (u_j >= cdf) & (iota_128 < SEL_TOPK)
+                                                ).astype(jnp.int32),
+                                                axis=1,
+                                                keepdims=True,
+                                            ),
+                                            jnp.int32(SEL_TOPK - 1),
+                                        )
+                                        chosen_idx = jnp.where(
+                                            is_greedy_b, g_idx, s_idx
+                                        )
+                                    else:
+                                        chosen_idx = g_idx
+
+                                    tok_j_v = jnp.sum(
+                                        jnp.where(
+                                            iota_128 == chosen_idx,
+                                            cand_j,
+                                            jnp.int32(0),
+                                        ),
+                                        axis=1,
+                                        keepdims=True,
+                                    )
+                                    tok_j_tile = jnp.broadcast_to(tok_j_v, (8, 128))
+
+                                    if _j == 0:
+                                        prev_ids = jnp.where(
+                                            iota_8_col == 0, cand_j, jnp.int32(0)
+                                        )
+                                        prev_ids = jnp.where(
+                                            (iota_8_col == 7) & (iota_128 == 0),
+                                            tok_j_tile,
+                                            prev_ids,
+                                        )
+                                        S["prev_ids_v"][b_safe] = prev_ids
+                                        S["prev_ql_v"][b_safe] = jnp.where(
+                                            iota_8_col == 0,
+                                            scores_j,
+                                            jnp.float32(-1e30),
+                                        )
+                                    else:
+                                        prev_ids = jnp.where(
+                                            iota_8_col == _j,
+                                            cand_j,
+                                            S["prev_ids_v"][b_safe],
+                                        )
+                                        prev_ids = jnp.where(
+                                            (iota_8_col == 7) & (iota_128 == _j),
+                                            tok_j_tile,
+                                            prev_ids,
+                                        )
+                                        S["prev_ids_v"][b_safe] = prev_ids
+                                        S["prev_ql_v"][b_safe] = jnp.where(
+                                            iota_8_col == _j,
+                                            scores_j,
+                                            S["prev_ql_v"][b_safe],
+                                        )
+
+                                    if _j + 1 < GAMMA:
+                                        S["walk_tok_v"][...] = jnp.where(
+                                            (iota_8_col == _j) & (iota_128 == b_safe),
+                                            tok_j_tile,
+                                            S["walk_tok_v"][...],
+                                        )
+                                    else:
+                                        # sel_pred_sems[b_safe] is drained; reuse it for
+                                        # parallel HBM writeback overlapped with later waves.
+                                        pltpu.make_async_copy(
+                                            S["prev_ids_v"].at[b_safe],
+                                            new_pref_ids_out.at[gb_safe],
+                                            S["sel_pred_sems"].at[b_safe],
+                                        ).start()
+                                        pltpu.make_async_copy(
+                                            S["prev_ql_v"].at[b_safe],
+                                            new_pref_ql_out.at[gb_safe],
+                                            S["sel_pred_sems"].at[b_safe],
+                                        ).start()
+
+                                return None
+
+                            jax.lax.fori_loop(0, WALK_WAVE, _compute_one, None)
+                            return None
+
+                        if N_WAVES == 1:
+                            _wave_step(jnp.int32(0), None)
+                        else:
+                            jax.lax.fori_loop(0, N_WAVES, _wave_step, None)
+
+                        if j_idx + 1 < GAMMA:
+                            cp_wt = pltpu.make_async_copy(
+                                S["walk_tok_v"], S["walk_tok_s"], msems.at[10]
+                            )
+                            cp_wt.start()
+                            cp_wt.wait()
+
+                            def _start_pred_next(b_i, _, _j=j_idx):
+                                gb = req_start + b_i
+
+                                @pl.when(req_meta_s[gb, 3] != 0)
+                                def _():
+                                    ptok = jnp.clip(
+                                        S["walk_tok_s"][_j, b_i],
+                                        jnp.int32(0),
+                                        jnp.int32(VOCAB_SIZE - 1),
+                                    )
+                                    pbase = pl.multiple_of((ptok // 16) * 16, 16)
+                                    pltpu.make_async_copy(
+                                        w["sel_pred"].at[pl.ds(pbase, 16), :],
+                                        S["sel_pred_v"].at[b_i],
+                                        S["sel_pred_sems"].at[b_i],
+                                    ).start()
+
+                                return None
+
+                            jax.lax.fori_loop(0, B_TILE, _start_pred_next, None)
+
+                    def _wait_pref_wb(b_i, _):
+                        gb = req_start + b_i
+
+                        @pl.when(req_meta_s[gb, 3] != 0)
                         def _():
                             pltpu.make_async_copy(
-                                S["prev_ids_v"].at[ws],
-                                new_pref_ids_out.at[gb_cur],
-                                S["pref_sems"].at[ws * 2],
+                                S["prev_ids_v"].at[b_i],
+                                new_pref_ids_out.at[gb],
+                                S["sel_pred_sems"].at[b_i],
                             ).wait()
                             pltpu.make_async_copy(
-                                S["prev_ql_v"].at[ws],
-                                new_pref_ql_out.at[gb_cur],
-                                S["pref_sems"].at[ws * 2 + 1],
+                                S["prev_ql_v"].at[b_i],
+                                new_pref_ql_out.at[gb],
+                                S["sel_pred_sems"].at[b_i],
                             ).wait()
 
-                        S["prev_ids_v"][ws] = pref_ids_b
-                        S["prev_ql_v"][ws] = q_logits_out
-                        pltpu.make_async_copy(
-                            S["prev_ids_v"].at[ws],
-                            new_pref_ids_out.at[gb],
-                            S["pref_sems"].at[ws * 2],
-                        ).start()
-                        pltpu.make_async_copy(
-                            S["prev_ql_v"].at[ws],
-                            new_pref_ql_out.at[gb],
-                            S["pref_sems"].at[ws * 2 + 1],
-                        ).start()
+                        return None
 
-                if BS == 1:
-                    _do_walk_and_store()
-                    return None
-
-                @pl.when(live_b)
-                def _():
-                    _do_walk_and_store()
-
-                p0, gb0, p1, gb1 = wb_state
-                upd0 = live_b & is_s0
-                upd1 = live_b & (~is_s0)
-                return (
-                    jnp.where(upd0, jnp.int32(1), p0),
-                    jnp.where(upd0, gb, gb0),
-                    jnp.where(upd1, jnp.int32(1), p1),
-                    jnp.where(upd1, gb, gb1),
-                )
-
-            with _scope("s4_walk"):
-                if BS == 1:
-                    _walk_and_store_req(jnp.int32(0), c_sp_bon0, succ_cps_0)
-                else:
-                    pref_wb_init = (jnp.int32(0),) * 4
-                    final_pref_wb = jax.lax.fori_loop(
-                        0,
-                        B_TILE,
-                        lambda b_i, st: _walk_and_store_req(b_i, None, None, st),
-                        pref_wb_init,
-                    )
-                    # Final drain of both double-buffered writeback slots before leaving group.
-                    p0, gb0, p1, gb1 = final_pref_wb
-
-                    @pl.when(p0 != 0)
-                    def _():
-                        pltpu.make_async_copy(
-                            S["prev_ids_v"].at[0],
-                            new_pref_ids_out.at[gb0],
-                            S["pref_sems"].at[0],
-                        ).wait()
-                        pltpu.make_async_copy(
-                            S["prev_ql_v"].at[0],
-                            new_pref_ql_out.at[gb0],
-                            S["pref_sems"].at[1],
-                        ).wait()
-
-                    @pl.when(p1 != 0)
-                    def _():
-                        pltpu.make_async_copy(
-                            S["prev_ids_v"].at[1],
-                            new_pref_ids_out.at[gb1],
-                            S["pref_sems"].at[2],
-                        ).wait()
-                        pltpu.make_async_copy(
-                            S["prev_ql_v"].at[1],
-                            new_pref_ql_out.at[gb1],
-                            S["pref_sems"].at[3],
-                        ).wait()
+                    jax.lax.fori_loop(0, B_TILE, _wait_pref_wb, None)
 
         if N_GROUPS == 1:
             _run_group(jnp.int32(0))

@@ -372,7 +372,8 @@ def scratch_vmem_bytes(cfg: DFlash2MKConfig) -> int:
     r_draft = cfg.r_draft
     rope_batch = 1 if cfg.bs == 1 else min(b_tile, 16)
     b_per_ar = 1 if cfg.bs == 1 else (r_chunk // TPU_SUBLANES)
-    pref_slots = 1 if cfg.bs == 1 else 2
+    pref_slots = 1 if cfg.bs == 1 else b_tile
+    walk_wave = 1 if cfg.bs == 1 else min(b_tile, 4)
 
     total = 0
     # 4-slot weight ring: (4, 2048, 1024) uint32 = 32 MiB
@@ -417,8 +418,15 @@ def scratch_vmem_bytes(cfg: DFlash2MKConfig) -> int:
             total += 2 * 8 * cfg.head_dim * 4  # kv_wv_v u32
         total += (r_draft + TPU_SUBLANES) * cfg.sel_rank * 4  # h_proj_v f32
     # CandidateSelector parallel gather staging
-    total += 16 * cfg.sel_rank * 2  # sel_pred_v bf16
-    total += cfg.sel_topk * 16 * cfg.sel_rank * 2  # sel_succ_v bf16
+    if cfg.bs == 1:
+        total += 16 * cfg.sel_rank * 2  # sel_pred_v bf16
+        total += cfg.sel_topk * 16 * cfg.sel_rank * 2  # sel_succ_v bf16
+    else:
+        total += b_tile * 16 * cfg.sel_rank * 2  # sel_pred_v bf16 (lockstep wave)
+        total += (
+            2 * walk_wave * cfg.sel_topk * 16 * cfg.sel_rank * 2
+        )  # sel_succ_v bf16 (2 ping-pong banks of walk_wave requests)
+        total += TPU_SUBLANES * TPU_LANES * 4  # walk_tok_v i32 bridge
     # Top-K staging (logits_v only kept in VMEM at bs == 1; bs > 1 re-streams on overflow)
     if cfg.bs == 1:
         total += (
