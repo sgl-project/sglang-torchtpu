@@ -875,7 +875,7 @@ class TpuEnvs:
     SGLANG_TPU_RPA_ONES_V = EnvBool(False)
     # Tiles whose keys all precede their queries skip the causal (and sliding-window)
     # mask, and a power-of-two sm_scale is folded into q. Exact.
-    SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK = EnvBool(False)
+    SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK = EnvBool(True)
     # Prefill attention tiles with transposed scores (keys along sublanes) and
     # fp8 q; not bit-exact with the default tile. Mixed/prefill, SEQ_ALONG_LANE,
     # head_dim <= 64, no sink / LSE / soft cap / q scale / DCP attention scopes.
@@ -886,7 +886,7 @@ class TpuEnvs:
     SGLANG_TPU_RPA_NO_MAX = EnvBool(False)
     # With RPA_NO_MAX, transposed tiles skip a partial q block's padded queries by a loop
     # over groups of SKIP_PAD_Q_GROUP tokens, taken only when a whole group is padding. Exact.
-    SGLANG_TPU_RPA_SKIP_PAD_Q = EnvBool(False)
+    SGLANG_TPU_RPA_SKIP_PAD_Q = EnvBool(True)
     SGLANG_TPU_RPA_SKIP_PAD_Q_GROUP = EnvInt(256)
     # "bq:bkv" batched-RPA prefill q / k blocks for full-attention and sliding-window
     # layers, overriding the search (a q block dividing the chunk leaves no padding).

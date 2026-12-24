@@ -81,6 +81,37 @@ def test_global_blocks_default(monkeypatch):
     assert pprpa.global_blocks() == (1024, 1024)
 
 
+def test_rpa_exact_env_defaults(monkeypatch):
+    from sglang_tpu.envs import envs as tpu_envs
+
+    for name in (
+        "SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK",
+        "SGLANG_TPU_RPA_SKIP_PAD_Q",
+        "SGLANG_TPU_PP_RPA_GLOBAL_BKV",
+        "SGLANG_TPU_MUSE_PP_PREFILL",
+        "SGLANG_TPU_RPA_EXP2_SOFTMAX",
+        "SGLANG_TPU_RPA_ONES_V",
+        "SGLANG_TPU_RPA_TRANSPOSED",
+        "SGLANG_TPU_RPA_NO_MAX",
+        "SGLANG_TPU_RPA_PREFILL_BLOCKS",
+        "SGLANG_TPU_RPA_SWA_PREFILL_BLOCKS",
+        "SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert tpu_envs.SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK.get() is True
+    assert tpu_envs.SGLANG_TPU_RPA_SKIP_PAD_Q.get() is True
+    assert tpu_envs.SGLANG_TPU_PP_RPA_GLOBAL_BKV.get() == 1024
+    assert tpu_envs.SGLANG_TPU_MUSE_PP_PREFILL.get() is False
+    assert tpu_envs.SGLANG_TPU_RPA_EXP2_SOFTMAX.get() is False
+    assert tpu_envs.SGLANG_TPU_RPA_ONES_V.get() is False
+    assert tpu_envs.SGLANG_TPU_RPA_TRANSPOSED.get() is False
+    assert tpu_envs.SGLANG_TPU_RPA_NO_MAX.get() is False
+    assert tpu_envs.SGLANG_TPU_RPA_PREFILL_BLOCKS.get() is None
+    assert tpu_envs.SGLANG_TPU_RPA_SWA_PREFILL_BLOCKS.get() is None
+    assert tpu_envs.SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS.get() is None
+
+
 def test_pp_rpa_configs_normalizes_scalar_dtype_classes():
     with _tpu7x_info():
         cfgs = pprpa.pp_rpa_configs(
