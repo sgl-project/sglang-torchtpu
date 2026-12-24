@@ -333,8 +333,8 @@ def _probe_hbm_prefix_len(tree_cache: Any, req: Any) -> int | None:
     return matched
 
 
-def _node_has_settled_full_host_copy(node: Any) -> bool:
-    """Return True if ``node`` carries a settled FULL KV host copy.
+def _node_has_settled_component_host_copy(node: Any, component: Any) -> bool:
+    """Return True if ``node`` carries a settled host copy for ``component``.
 
     ``UnifiedTreeNode.component_data`` is a ``list[ComponentData]`` indexed by
     ``ComponentType`` (an ``int`` subclass); dict storage is also handled for
@@ -344,17 +344,49 @@ def _node_has_settled_full_host_copy(node: Any) -> bool:
         return False
     comp_data = getattr(node, "component_data", None)
     if comp_data is not None:
-        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-
-        full_idx = int(ComponentType.FULL)
+        comp_idx = int(component)
         if isinstance(comp_data, dict):
-            full_cd = comp_data.get(ComponentType.FULL)
-        elif isinstance(comp_data, (list, tuple)) and len(comp_data) > full_idx:
-            full_cd = comp_data[full_idx]
+            cd = comp_data.get(component)
+        elif isinstance(comp_data, (list, tuple)) and len(comp_data) > comp_idx:
+            cd = comp_data[comp_idx]
         else:
-            full_cd = None
-        return full_cd is not None and getattr(full_cd, "host_value", None) is not None
+            cd = None
+        return cd is not None and getattr(cd, "host_value", None) is not None
     return getattr(node, "host_value", None) is not None
+
+
+def _node_has_settled_full_host_copy(node: Any) -> bool:
+    """Return True if ``node`` carries a settled FULL KV host copy."""
+    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+    return _node_has_settled_component_host_copy(node, ComponentType.FULL)
+
+
+def _swa_window_tokens(tree_cache: Any, page_size: int) -> int:
+    """Return page-aligned SWA window length in tokens when ``tree_cache`` is a
+    hybrid SWA cache exposing ``supports_swa()`` and ``components[SWA]``, else 0."""
+    supports_swa = getattr(tree_cache, "supports_swa", None)
+    if not (callable(supports_swa) and supports_swa()):
+        return 0
+    components = getattr(tree_cache, "components", None)
+    if components is None:
+        return 0
+    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+    swa_comp = (
+        components.get(ComponentType.SWA)
+        if isinstance(components, dict)
+        else (
+            components[int(ComponentType.SWA)]
+            if isinstance(components, (list, tuple))
+            and len(components) > int(ComponentType.SWA)
+            else None
+        )
+    )
+    window = getattr(swa_comp, "sliding_window_size", 0) if swa_comp is not None else 0
+    if not isinstance(window, int) or window <= 0:
+        return 0
+    return -(-window // page_size) * page_size
 
 
 def _probe_host_prefix_len(tree_cache: Any, req: Any) -> int | None:
@@ -362,9 +394,12 @@ def _probe_host_prefix_len(tree_cache: Any, req: Any) -> int | None:
 
     Nodes in Decode's opaque offload tree have no device HBM allocation
     (``evicted=True``) and store settled FULL host pages in
-    ``component_data[ComponentType.FULL].host_value``. Because landings and
-    evictions run under TP lockstep, this probe is deterministic across all
-    TP ranks.
+    ``component_data[ComponentType.FULL].host_value``. On hybrid SWA caches
+    (``supports_swa()``), the returned prefix also requires an intact settled
+    ``ComponentType.SWA`` tail window (matching ``deepest_host_backed_path``)
+    so SWA-evicted sessions are never misclassified as DRAM-warm. Because
+    landings and evictions run under TP lockstep, this probe is deterministic
+    across all TP ranks.
     """
     if tree_cache is None or getattr(tree_cache, "disable", False):
         return None
@@ -379,6 +414,7 @@ def _probe_host_prefix_len(tree_cache: Any, req: Any) -> int | None:
     node = root
     offset = 0
     matched = 0
+    matched_nodes: list[tuple[Any, int, int]] = []
     while offset < len(key):
         child_key = key.child_key_at(offset, page_size)
         child = node.children.get(child_key)
@@ -386,11 +422,36 @@ def _probe_host_prefix_len(tree_cache: Any, req: Any) -> int | None:
             break
         prefix_len = child.key.match_at(key, offset, page_size=page_size)
         matched += prefix_len
+        if prefix_len > 0:
+            matched_nodes.append((child, prefix_len, matched))
         if prefix_len < len(child.key):
             break
         node = child
         offset += prefix_len
-    return matched
+    if matched <= 0:
+        return 0
+    swa_window = _swa_window_tokens(tree_cache, page_size)
+    if swa_window <= 0:
+        return matched
+    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+
+    # Mirror deepest_host_backed_path: step back from the deepest FULL-backed
+    # node until the SWA tail window (min(cum_tokens, swa_window)) is whole.
+    for idx in range(len(matched_nodes) - 1, -1, -1):
+        cum_tokens = matched_nodes[idx][2]
+        remaining = min(cum_tokens, swa_window)
+        swa_ok = True
+        for k in range(idx, -1, -1):
+            cand_node, cand_len, _ = matched_nodes[k]
+            if not _node_has_settled_component_host_copy(cand_node, ComponentType.SWA):
+                swa_ok = False
+                break
+            remaining -= cand_len
+            if remaining <= 0:
+                break
+        if swa_ok and remaining <= 0:
+            return cum_tokens
+    return 0
 
 
 def _is_aborted(req: Any) -> bool:
@@ -1055,7 +1116,14 @@ def make_prealloc_inflight_cap(
                                     <= cold_threshold
                                 ):
                                     tier = 1
-                                elif is_incremental_session:
+                                elif (
+                                    offload_prefix_len is None
+                                    and is_incremental_session
+                                ):
+                                    # Only fall back to session-history heuristic
+                                    # when no exact offload radix probe exists;
+                                    # an explicit offload_cache miss (e.g. after
+                                    # SWA/FULL host eviction) is true-cold Tier 2.
                                     tier = 2
                                 else:
                                     tier = 3

@@ -691,24 +691,27 @@ def test_three_tier_classification_and_independent_tier_caps(monkeypatch):
 
     hbm_tokens = list(range(100_000))
     offload_tokens = list(range(1_000_000, 1_100_000))
+    offload_tokens_2 = list(range(1_250_000, 1_350_000))
+    offload_tokens_3 = list(range(1_400_000, 1_500_000))
     pending_tokens = list(range(1_500_000, 1_600_000))
     seen_tokens = list(range(2_000_000, 2_100_000))
     cold_tokens_a = list(range(3_000_000, 3_120_000))
-    cold_tokens_b = list(range(4_000_000, 4_130_000))
 
     hbm_root = _make_real_node()
     hbm_node = _make_real_node(hbm_tokens[:99_840], device_val=[0], parent=hbm_root)
     hbm_root.children[hbm_node.key.child_key_at(0, page_size)] = hbm_node
 
     offload_root = _make_real_node()
-    offload_node = _make_real_node(
-        offload_tokens[:99_840], host_val=[0], parent=offload_root
-    )
-    offload_root.children[offload_node.key.child_key_at(0, page_size)] = offload_node
+    for toks in (offload_tokens, offload_tokens_2, offload_tokens_3):
+        node = _make_real_node(toks[:99_840], host_val=[0], parent=offload_root)
+        offload_root.children[node.key.child_key_at(0, page_size)] = node
     pending_node = _make_real_node(
         pending_tokens[:99_840], host_val=[0], pending=7, parent=offload_root
     )
     offload_root.children[pending_node.key.child_key_at(0, page_size)] = pending_node
+    offload_node = offload_root.children[
+        RadixKey(offload_tokens[:99_840]).child_key_at(0, page_size)
+    ]
     assert isinstance(offload_node.component_data, list)
     assert (
         mod._probe_host_prefix_len(
@@ -754,60 +757,185 @@ def test_three_tier_classification_and_independent_tier_caps(monkeypatch):
     assert [dr.req.rid for dr in admitted0] == ["prime-seen"]
     dst.remove_items(admitted0)
 
-    # Enqueue all 4 tiers together:
+    # Enqueue all tiers together with offload_cache active:
     # - Tier 0: short (6k) + HBM-warm (101k, 99.8k in HBM)
-    # - Tier 1a: offload DRAM-warm (102k, 99.8k in opaque offload tree, unseen sid!)
-    # - Tier 1b: two seen-session incremental turns (101k & 103k, evicted from HBM)
-    # - Tier 2: two true cold prompts (120k & 130k)
+    # - Tier 1a: three offload DRAM-warm turns (101k, 102k, 103k in offload tree)
+    # - Tier 2: seen-session turn evicted from both HBM and offload DRAM (101k,
+    #   must NOT be promoted to Tier 1b when offload_cache confirms a miss!) plus
+    #   true cold prompt (120k)
     r_short = _make_decode_req("t0-short", 6_000, session_id="s-short")
     r_hbm = _make_decode_req("t0-hbm", 101_000, session_id="s-hbm")
     r_hbm.req.origin_input_ids = hbm_tokens + list(range(1000))
     r_hbm.prefix_match = SimpleNamespace(l1_prefix_len=99_840)
 
-    r_offload = _make_decode_req("t1a-offload", 102_000, session_id="s-unseen-offload")
-    r_offload.req.origin_input_ids = offload_tokens + list(range(2000))
-    r_offload.prefix_match = SimpleNamespace(l1_prefix_len=0)
+    r_offload1 = _make_decode_req("t1a-offload-1", 101_000, session_id="s-off-1")
+    r_offload1.req.origin_input_ids = offload_tokens + list(range(1000))
+    r_offload1.prefix_match = SimpleNamespace(l1_prefix_len=0)
 
-    r_seen1 = _make_decode_req("t1b-seen-1", 101_000, session_id="s-seen")
-    r_seen1.req.origin_input_ids = seen_tokens + list(range(1000))
-    r_seen1.prefix_match = SimpleNamespace(l1_prefix_len=0)
+    r_offload2 = _make_decode_req("t1a-offload-2", 102_000, session_id="s-off-2")
+    r_offload2.req.origin_input_ids = offload_tokens_2 + list(range(2000))
+    r_offload2.prefix_match = SimpleNamespace(l1_prefix_len=0)
 
-    r_seen2 = _make_decode_req("t1b-seen-2", 103_000, session_id="s-seen")
-    r_seen2.req.origin_input_ids = seen_tokens + list(range(3000))
-    r_seen2.prefix_match = SimpleNamespace(l1_prefix_len=0)
+    r_offload3 = _make_decode_req("t1a-offload-3", 103_000, session_id="s-off-3")
+    r_offload3.req.origin_input_ids = offload_tokens_3 + list(range(3000))
+    r_offload3.prefix_match = SimpleNamespace(l1_prefix_len=0)
+
+    r_seen_evicted = _make_decode_req("t2-seen-evicted", 101_000, session_id="s-seen")
+    r_seen_evicted.req.origin_input_ids = seen_tokens + list(range(1000))
+    r_seen_evicted.prefix_match = SimpleNamespace(l1_prefix_len=0)
 
     r_cold1 = _make_decode_req("t2-cold-1", 120_000, session_id="s-cold-a")
     r_cold1.req.origin_input_ids = list(cold_tokens_a)
     r_cold1.prefix_match = SimpleNamespace(l1_prefix_len=0)
 
-    r_cold2 = _make_decode_req("t2-cold-2", 130_000, session_id="s-cold-b")
-    r_cold2.req.origin_input_ids = list(cold_tokens_b)
-    r_cold2.prefix_match = SimpleNamespace(l1_prefix_len=0)
-
     q.queue._items.extend(
-        [r_cold2, r_cold1, r_seen2, r_seen1, r_offload, r_hbm, r_short]
+        [r_cold1, r_seen_evicted, r_offload3, r_offload2, r_offload1, r_hbm, r_short]
     )
     admitted1, _ = wrapper(_fake_move_preallocated, q, dst)
     # Priority order + independent caps:
-    # Tier 0 (both), Tier 1 capped at 2 (t1a-offload ahead of t1b-seen-1; t1b-seen-2 deferred),
-    # Tier 2 capped at 1 (t2-cold-1 admitted; t2-cold-2 deferred).
+    # Tier 0 (both), Tier 1a capped at 2 (t1a-offload-1 & t1a-offload-2;
+    # t1a-offload-3 deferred), Tier 2 capped at 1 (t2-seen-evicted classified as
+    # true-cold despite seen_sessions and occupies the cold slot; t2-cold-1 deferred).
     assert [dr.req.rid for dr in admitted1] == [
         "t0-short",
         "t0-hbm",
-        "t1a-offload",
-        "t1b-seen-1",
-        "t2-cold-1",
+        "t1a-offload-1",
+        "t1a-offload-2",
+        "t2-seen-evicted",
     ]
-    assert q._tpu_prealloc_state.dram_warm_rids == {"t1a-offload", "t1b-seen-1"}
-    assert q._tpu_prealloc_state.cold_rids == {"t2-cold-1"}
-    assert {dr.req.rid for dr in q.queue.items()} == {"t1b-seen-2", "t2-cold-2"}
+    assert q._tpu_prealloc_state.dram_warm_rids == {"t1a-offload-1", "t1a-offload-2"}
+    assert q._tpu_prealloc_state.cold_rids == {"t2-seen-evicted"}
+    assert {dr.req.rid for dr in q.queue.items()} == {"t1a-offload-3", "t2-cold-1"}
 
-    # Once t1a-offload finishes, t1b-seen-2 enters while t2-cold-2 remains gated.
-    dst.remove_items([r_offload])
+    # Once t1a-offload-1 finishes, t1a-offload-3 enters while t2-cold-1 remains gated.
+    dst.remove_items([r_offload1])
     admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
-    assert [dr.req.rid for dr in admitted2] == ["t1b-seen-2"]
-    assert q._tpu_prealloc_state.dram_warm_rids == {"t1b-seen-1", "t1b-seen-2"}
-    assert q._tpu_prealloc_state.cold_rids == {"t2-cold-1"}
+    assert [dr.req.rid for dr in admitted2] == ["t1a-offload-3"]
+    assert q._tpu_prealloc_state.dram_warm_rids == {"t1a-offload-2", "t1a-offload-3"}
+    assert q._tpu_prealloc_state.cold_rids == {"t2-seen-evicted"}
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_probe_len", "expected_tier", "expected_bucket"),
+    [
+        # Hybrid offload cache has both FULL + SWA settled -> Tier 1a DRAM-warm.
+        ("offload_full_and_swa_hit", 99_840, 1, "dram_warm"),
+        # Hybrid offload cache has FULL settled but SWA window evicted -> must
+        # NOT be promoted to Tier 1a or Tier 1b despite seen_sessions history.
+        ("offload_swa_evicted_seen", 0, 3, "cold"),
+        # Offload cache confirms FULL miss -> must NOT fall back to Tier 1b via
+        # seen_sessions; counts against max_cold_inflight.
+        ("offload_full_miss_seen", 0, 3, "cold"),
+        # No offload cache available -> seen_sessions incremental fallback -> Tier 1b.
+        ("no_offload_cache_seen", None, 2, "dram_warm"),
+    ],
+)
+def test_offload_cache_miss_and_swa_eviction_classify_as_true_cold(
+    monkeypatch,
+    mode: str,
+    expected_probe_len: int | None,
+    expected_tier: int,
+    expected_bucket: str,
+):
+    """When offload_cache is present, an SWA-evicted or FULL-evicted session
+    must classify directly as Tier 2 (true-cold) instead of bypassing max_cold
+    via seen_sessions; is_incremental_session fallback applies only when
+    offload_cache is None."""
+    import sglang_tpu.hooks.decode_admission_pacing as mod
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeNode
+
+    page_size = 256
+    prompt_prefix = list(range(5_000_000, 5_100_000))
+
+    def _make_hybrid_node(token_ids=(), *, full_host=None, swa_host=None, parent=None):
+        node = UnifiedTreeNode(tree_components=(ComponentType.FULL, ComponentType.SWA))
+        node.key = RadixKey(list(token_ids))
+        node.parent = parent
+        node.component_data[ComponentType.FULL].host_value = full_host
+        node.component_data[ComponentType.SWA].host_value = swa_host
+        return node
+
+    hbm_root = _make_hybrid_node()
+    tree_cache = SimpleNamespace(
+        disable=False,
+        tree_core=SimpleNamespace(
+            root_node=hbm_root, page_size=page_size, is_eagle=False
+        ),
+    )
+
+    if mode == "no_offload_cache_seen":
+        offload_cache = None
+    else:
+        offload_root = _make_hybrid_node()
+        if mode in ("offload_full_and_swa_hit", "offload_swa_evicted_seen"):
+            node = _make_hybrid_node(
+                prompt_prefix[:99_840],
+                full_host=[0],
+                swa_host=[0] if mode == "offload_full_and_swa_hit" else None,
+                parent=offload_root,
+            )
+            offload_root.children[node.key.child_key_at(0, page_size)] = node
+        offload_cache = SimpleNamespace(
+            disable=False,
+            supports_swa=lambda: True,
+            components={
+                ComponentType.SWA: SimpleNamespace(sliding_window_size=2048),
+            },
+            tree_core=SimpleNamespace(
+                root_node=offload_root, page_size=page_size, is_eagle=False
+            ),
+        )
+
+    monkeypatch.setattr(mod, "_resolve_offload_cache", lambda _tc: offload_cache)
+
+    followup = _make_decode_req("followup-1", 101_000, session_id="s-active")
+    followup.req.origin_input_ids = prompt_prefix + list(range(1000))
+    followup.prefix_match = SimpleNamespace(l1_prefix_len=0)
+
+    if offload_cache is not None:
+        assert (
+            mod._probe_host_prefix_len(offload_cache, followup.req)
+            == expected_probe_len
+        )
+
+    # Prime session "s-active" into seen_sessions at len=100k, then drain dst.
+    dst = _FakeReqList()
+    prime = _make_decode_req("prime-1", 100_000, session_id="s-active")
+    prime.req.origin_input_ids = list(prompt_prefix)
+    q = _make_fake_prealloc_queue([prime])
+    q.tree_cache = tree_cache
+
+    wrapper = make_prealloc_inflight_cap(
+        16,
+        warm_first=True,
+        max_cold_inflight=2,
+        max_dram_warm_inflight=6,
+        max_prealloc_per_step=1,
+        cold_token_threshold=16384,
+    )
+    admitted0, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted0] == ["prime-1"]
+    dst.remove_items(admitted0)
+
+    # Enqueue a short Tier-0 turn alongside followup so per_step=1 defers
+    # followup on pass 1 (exposing its cached tier tag), then admits it on pass 2.
+    q.queue._items.extend(
+        [_make_decode_req("t0-first", 4_000, session_id="s-short"), followup]
+    )
+    admitted1, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted1] == ["t0-first"]
+    assert q._tpu_prealloc_state.probe_cache["followup-1"][0] == expected_tier
+
+    admitted2, _ = wrapper(_fake_move_preallocated, q, dst)
+    assert [dr.req.rid for dr in admitted2] == ["followup-1"]
+    if expected_bucket == "cold":
+        assert q._tpu_prealloc_state.cold_rids == {"followup-1"}
+        assert q._tpu_prealloc_state.dram_warm_rids == set()
+    else:
+        assert q._tpu_prealloc_state.dram_warm_rids == {"followup-1"}
+        assert q._tpu_prealloc_state.cold_rids == set()
 
 
 @pytest.mark.parametrize(
