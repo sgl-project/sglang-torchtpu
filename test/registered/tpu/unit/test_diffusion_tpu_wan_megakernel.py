@@ -1537,6 +1537,35 @@ class TestCrossKeys(CustomTestCase):
         self.assertEqual(uploads, [([64, 128, 256, 512], "cpu", "cpu")])
         self.assertEqual(int(keys[0]), 64)
 
+    def test_trimmed_last_query_tile(self):
+        """Trimming the final query tile (``block_q_last``) matches the untrimmed
+        kernel bit for bit on all real rows with no races or leaked semaphores."""
+        valid = 360
+        case = _case(
+            rows=512, valid_pad=512 - valid, layers=1, heads=4, ffn=512, text_len=32
+        )
+        base = Tiling(
+            qkv_rows=128,
+            mlp_rows=128,
+            cols=256,
+            block_q=256,
+            block_kv=128,
+            sub_kv=128,
+            down_cols=256,
+            cross_keys=(16,),
+            cross_step=2,
+            pipelined_epilogues=True,
+            mask_scores=True,
+            zero_ahead=True,
+        )
+        want = _interpret(case, base, dma="on_wait")
+        trimmed = dataclasses.replace(base, block_q_last=128)
+        for dma in ("on_wait", "eager"):
+            with self.subTest(dma=dma):
+                got = _interpret(case, trimmed, dma=dma)
+                self.assertTrue(np.isfinite(got).all())
+                _same_bits(self, got[:valid], want[:valid])
+
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
 class TestTiling(CustomTestCase):
@@ -1587,6 +1616,12 @@ class TestTiling(CustomTestCase):
                 self.assertTrue(tiling.pipelined_epilogues)
                 self.assertGreaterEqual(rows * devices, tokens)
                 tiling.check(rows, devices, 5120, 13824, 40)
+        t4, _ = for_tokens(21 * 45 * 80, 4, Tiling(pipelined_epilogues=True))
+        self.assertEqual(t4.block_q_last, 7680)
+        t8, _ = for_tokens(21 * 45 * 80, 8, Tiling(pipelined_epilogues=True))
+        self.assertEqual(t8.block_q_last, 4096)
+        t480, _ = for_tokens(21 * 30 * 52, 4, Tiling(pipelined_epilogues=True))
+        self.assertEqual(t480.block_q_last, 0)
 
     def test_rejects_misfit(self):
         with self.assertRaises(ValueError):
@@ -1624,6 +1659,14 @@ class TestTiling(CustomTestCase):
             (Tiling(sub_kv=768), 8192, 4, "sub_kv must divide"),
             (Tiling(down_cols=384), 8192, 4, "down_cols must divide"),
             (Tiling(), 8192, 3, "3 devices must divide 40 heads"),
+            (Tiling(block_q=4096, block_q_last=4096), 8192, 4, "block_q_last must be"),
+            (Tiling(block_q=4096, block_q_last=500), 8192, 4, "block_q_last must be"),
+            (
+                Tiling(block_q=8192, block_q_last=4096),
+                8192,
+                1,
+                "at least two query tiles",
+            ),
         ):
             with self.subTest(why), self.assertRaisesRegex(ValueError, why):
                 tiling.check(rows, devices, 5120, 13824, 40)
