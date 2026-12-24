@@ -12,6 +12,8 @@ values holding bf16-representable numbers.
 import jax
 import jax.numpy as jnp
 import msgspec
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 
 def bf16(x: jax.Array) -> jax.Array:
@@ -210,3 +212,101 @@ def aggregate_rows(
         term = jnp.where(valid[j], bf16((e[j] / total) * bank[j]), 0.0)
         mixed = term if mixed is None else mixed + term
     return bf16(mixed + bf16((last_e / total) * prefix)), prefix_inv
+
+
+def aggregate_rows_ref(
+    prefix: jax.Array,
+    bank_ref,
+    bank_inv_ref,
+    nvb,
+    proj_w: jax.Array,
+    norm_w: jax.Array,
+    eps: float,
+    opts: MixOpts = MixOpts(),
+) -> tuple[jax.Array, jax.Array]:
+    """Single-pass online-softmax ``aggregate_rows`` reading only the ``nvb`` valid slots
+    directly from the VMEM ``bank_ref`` (``[NB, R, H]`` bf16/f32) via ``fori_loop(0, nvb)``
+    (avoids loading all 8 slots into VREGs and skips all ``j >= nvb`` slots)."""
+    tree = opts.tree
+    p_inv = inv_rms(prefix, eps, tree)
+    last = row_scores(prefix, p_inv, proj_w, norm_w, eps, opts)  # [R, 1]
+
+    def body(j, carry):
+        m, total, acc = carry
+        b_j = bank_ref[j].astype(jnp.float32)
+        inv_j = bank_inv_ref[j, :, 0:1]
+        s_j = row_scores(b_j, inv_j, proj_w, norm_w, eps, opts)
+        m_new = jnp.maximum(m, s_j)
+        alpha = jnp.exp(m - m_new)
+        beta = jnp.exp(s_j - m_new)
+        return m_new, total * alpha + beta, acc * alpha + b_j * beta
+
+    _, total, acc = jax.lax.fori_loop(
+        0, nvb, body, (last, jnp.ones_like(last), prefix)
+    )
+    return bf16(acc / total), p_inv
+
+
+def aggregate_rows_hbm(
+    prefix: jax.Array,
+    bank_hbm_ref,
+    bank_slot_v,
+    bank_sem,
+    bank_inv_ref,
+    nvb,
+    proj_w: jax.Array,
+    norm_w: jax.Array,
+    eps: float,
+    opts: MixOpts = MixOpts(),
+) -> tuple[jax.Array, jax.Array]:
+    """Double-buffered single-pass online-softmax ``aggregate_rows`` streaming ``bank`` slots
+    (bf16) from HBM in ``tile_r``-row chunks via a runtime ``fori_loop(0, nvb)``."""
+    R = prefix.shape[0]
+    tile_r = bank_slot_v.shape[1]
+    tree = opts.tree
+    outs, invs = [], []
+    for r0 in range(0, R, tile_r):
+        p = prefix[r0 : r0 + tile_r]
+        p_inv = inv_rms(p, eps, tree)
+        last = row_scores(p, p_inv, proj_w, norm_w, eps, opts)  # [tile_r, 1]
+
+        @pl.when(nvb > 0)
+        def _():
+            pltpu.make_async_copy(
+                bank_hbm_ref.at[0, pl.ds(r0, tile_r)],
+                bank_slot_v.at[0],
+                bank_sem.at[0],
+            ).start()
+
+        def body(j, carry):
+            m, total, acc = carry
+            cur = j & 1
+            nxt = (j + 1) & 1
+
+            @pl.when(j + 1 < nvb)
+            def _():
+                pltpu.make_async_copy(
+                    bank_hbm_ref.at[j + 1, pl.ds(r0, tile_r)],
+                    bank_slot_v.at[nxt],
+                    bank_sem.at[nxt],
+                ).start()
+
+            pltpu.make_async_copy(
+                bank_hbm_ref.at[j, pl.ds(r0, tile_r)],
+                bank_slot_v.at[cur],
+                bank_sem.at[cur],
+            ).wait()
+            b_j = bank_slot_v[cur].astype(jnp.float32)
+            inv_j = bank_inv_ref[j, pl.ds(r0, tile_r), :][:, 0:1]
+            s_j = row_scores(b_j, inv_j, proj_w, norm_w, eps, opts)
+            m_new = jnp.maximum(m, s_j)
+            alpha = jnp.exp(m - m_new)
+            beta = jnp.exp(s_j - m_new)
+            return m_new, total * alpha + beta, acc * alpha + b_j * beta
+
+        _, total, acc = jax.lax.fori_loop(
+            0, nvb, body, (last, jnp.ones_like(last), p)
+        )
+        outs.append(bf16(acc / total))
+        invs.append(p_inv)
+    return jnp.concatenate(outs, axis=0), jnp.concatenate(invs, axis=0)

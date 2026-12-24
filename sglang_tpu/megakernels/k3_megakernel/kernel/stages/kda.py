@@ -186,6 +186,7 @@ def kda_core_rows(
     heads,
     eps,
     on_row,
+    mxu=False,
 ):
     """``kda_core`` for R rows: everything that does not touch the recurrent state is computed
     for all rows at once; only the state update runs row by row. ``on_row(t, conv_t, rec_t)``
@@ -198,10 +199,16 @@ def kda_core_rows(
     outs = []
     for t in range(rows):
         s = s * decay[t][:, :, None]
-        v_upd = jnp.sum(_bf16_operand(k[t])[:, :, None] * _bf16_operand(s), axis=1)
+        if mxu:
+            v_upd = _head_matvec(k[t], s)
+        else:
+            v_upd = jnp.sum(_bf16_operand(k[t])[:, :, None] * _bf16_operand(s), axis=1)
         v_new = beta[t] * (v[t] - v_upd)
         s = s + k[t][:, :, None] * v_new[:, None, :]
-        outs.append(jnp.sum(_bf16_operand(q[t])[:, :, None] * _bf16_operand(s), axis=1))
+        if mxu:
+            outs.append(_head_matvec(q[t], s))
+        else:
+            outs.append(jnp.sum(_bf16_operand(q[t])[:, :, None] * _bf16_operand(s), axis=1))
         on_row(t, ext[t + 1 : t + 4], s)
     o = bf16(jnp.concatenate(outs, axis=0))  # [R * h, 128]
     g = gate.reshape(rows * heads, HEAD_DIM)
@@ -362,7 +369,70 @@ class KdaStage:
                 heads=self.heads,
                 eps=self.eps,
                 on_row=on_row,
+                mxu=self.mxu,
             )
+        with phase("attn_ar"):
+            return out_proj(o.astype(jnp.bfloat16), oproj)
+
+    def body_rows_batched(
+        self,
+        x,
+        proj,
+        fb_ref,
+        oproj,
+        conv_w,
+        dt,
+        a_log,
+        norm_w,
+        conv_ref,
+        rec_ref,
+        out_proj,
+        load_state,
+        checkpoint,
+        *,
+        batch_size: int,
+        rows_per_req: int,
+    ):
+        """Batched ``body_rows`` for ``x`` bf16 [B * W, H]: shared projections across all B*W rows,
+        per-request KDA recurrence loop over b = 0..B-1."""
+        hd = self.hd
+        y = proj.matmul(x, prefetched=False)
+        qkvg = bf16(y[:, : 4 * hd])
+        fa = y[:, 4 * hd : 4 * hd + 128].astype(jnp.bfloat16)
+        b_rows = bf16(y[:, 4 * hd + 128 : 4 * hd + 256])
+        a = bf16(
+            jax.lax.dot_general(fa, fb_ref[...], DN, preferred_element_type=jnp.float32)
+        )
+        outs = []
+        with phase("kda_core"):
+            for b in range(batch_size):
+                load_state(b)
+                s, e = b * rows_per_req, (b + 1) * rows_per_req
+
+                def on_row(t, conv_t, rec_t, _b=b):
+                    if t == rows_per_req - 1:
+                        conv_ref[...] = conv_t
+                        rec_ref[...] = rec_t
+                    checkpoint(_b, t, conv_t, rec_t)
+
+                o_b = kda_core_rows(
+                    qkvg[s:e, : 3 * hd],
+                    a[s:e],
+                    b_rows[s:e],
+                    qkvg[s:e, 3 * hd :],
+                    conv_ref[...],
+                    rec_ref[...],
+                    conv_w,
+                    dt,
+                    a_log,
+                    norm_w,
+                    heads=self.heads,
+                    eps=self.eps,
+                    on_row=on_row,
+                    mxu=self.mxu,
+                )
+                outs.append(o_b)
+        o = jnp.concatenate(outs, axis=0)
         with phase("attn_ar"):
             return out_proj(o.astype(jnp.bfloat16), oproj)
 

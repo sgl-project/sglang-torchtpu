@@ -120,11 +120,13 @@ class SplitW1Projection:
         self.split, self.rep, self.gate, self.gather = split, rep, gate, gather
 
     def matmul(self, x, *, prefetched) -> jax.Array:
-        self.gather.start(flat(self.rep.matmul(x, prefetched=prefetched)))
+        self.gather.start(
+            flat(self.rep.matmul(x, prefetched=prefetched)).astype(self.gather.spec.transport)
+        )
         g = self.gate.matmul(x, prefetched=prefetched)
-        got = self.gather.finish()[
-            0
-        ]  # [lanes, flat rows, 128]; row r's blocks at r * per + c
+        got = self.gather.finish()[0].astype(
+            g.dtype
+        )  # [lanes, flat rows, 128]; row r's blocks at r * per + c
         per = self.split.per
         rows = [
             jnp.concatenate(
@@ -158,6 +160,7 @@ class MlaStage:
         block_pages: int = BLOCK_PAGES,
         rows: int = 1,
         dsa: bool = False,
+        dcp_lanes: int = 1,
     ):
         """``dsa``: K3.1 DSA layer weights (w1 carries the indexer's wk / weights_proj blocks, see
         ``REPLICATED_DSA``; the stack also passes ``DsaRefs`` to ``body`` / ``body_rows``).
@@ -192,6 +195,14 @@ class MlaStage:
         self.relax = relax
         self.rows = rows
         self.dsa = dsa
+        self.dcp_lanes = dcp_lanes
+        self.dcp_in_host = min(dcp_lanes, topo.lanes)
+        self.dcp_hosts = dcp_lanes // self.dcp_in_host
+        self.dcp_q_ag = None
+        self.dcp_o_a2a = None
+        self.dcp_q_host_ag = None
+        self.dcp_o_host_a2a = None
+        self.lane = 0
         self.rep = replicated_cols(dsa)  # g_proj column offset in w1
         # DSA selection hook (``stages.dsa.DsaStage``): None = dense MLA over every cached token,
         # which is exactly native K3.1 while kv_len <= index_topk (2048). See ``_dsa_select``.
@@ -361,6 +372,95 @@ class MlaStage:
             caches, which, kv_buf, sems, pages_ref, 0, (kv_len + PAGE - 1) // PAGE
         )
 
+    def attach_dcp(
+        self, dcp_q_ag, dcp_o_a2a, owner_id, dcp_q_host_ag=None, dcp_o_host_a2a=None
+    ):
+        """Bind Q AllGather, O AllToAll, and owner_id (me % dcp_lanes) for DCP KV sharding."""
+        self.dcp_q_ag = dcp_q_ag
+        self.dcp_o_a2a = dcp_o_a2a
+        self.dcp_q_host_ag = dcp_q_host_ag
+        self.dcp_o_host_a2a = dcp_o_host_a2a
+        self.lane = owner_id
+
+    def _dcp_gather_q_level(self, ag, n_peers: int, ql, qp):
+        """All-gather (ql [n_q, 512], qp [n_q, 128]) bf16 across ``n_peers`` using ``ag``.
+        Returns lists (qls, qps) of length ``n_peers``, each element [n_q, 512/128] bf16."""
+        n_q = ql.shape[0]
+        n_q_pad = -(-n_q // 8) * 8
+        pad = n_q_pad - n_q
+        q_cat = jnp.concatenate([ql, qp], axis=1)  # [n_q, 640] bf16
+        q_p = (
+            jnp.pad(q_cat, ((0, pad), (0, 0))) if pad else q_cat
+        ).reshape(n_q_pad * 5, 128)
+        got = ag(q_p.astype(jnp.float32))[0]  # [n_peers, n_q_pad * 5, 128] f32
+        qls, qps = [], []
+        for j in range(n_peers):
+            qj = got[j].reshape(n_q_pad, ROW)[:n_q].astype(jnp.bfloat16)
+            qls.append(qj[:, :LATENT])
+            qps.append(qj[:, LATENT:])
+        return qls, qps
+
+    def _dcp_gather_q(self, ql, qp):
+        qls, qps = self._dcp_gather_q_level(self.dcp_q_ag, self.dcp_in_host, ql, qp)
+        return jnp.concatenate(qls, axis=0), jnp.concatenate(qps, axis=0)
+
+    def _dcp_block_pos(self, dcp_log_ref, b):
+        """[n_tok, 1] global token positions of local block ``b``."""
+        off = jax.lax.broadcasted_iota(jnp.int32, (PAGE, 1), 0)
+        parts = []
+        for p in range(self.bp):
+            lp = dcp_log_ref[b * self.bp + p]
+            base = jnp.where(lp >= 0, lp * PAGE, jnp.int32(1 << 30))
+            parts.append(base + off)
+        return jnp.concatenate(parts, axis=0)
+
+    def _dcp_merge_level(
+        self, a2a, n_peers: int, acc_all, m_all, l_all, n_q: int, *, finalize: bool
+    ):
+        """All-to-all (acc_all [P*n_q, 512], m_all [P*n_q, 1], l_all [P*n_q, 1]) across ``n_peers``
+        using ``a2a``, then online-softmax merge. When ``finalize=False`` returns (acc, m, l)."""
+        n_q_pad = -(-n_q // 8) * 8
+        pad = n_q_pad - n_q
+        c = jax.lax.broadcasted_iota(jnp.int32, (n_q_pad, 128), 1)
+        blocks = []
+        for j in range(n_peers):
+            s, e = j * n_q, (j + 1) * n_q
+            acc_j = acc_all[s:e]
+            m_j = m_all[s:e]
+            l_j = l_all[s:e]
+            acc_p = (
+                jnp.pad(acc_j, ((0, pad), (0, 0))) if pad else acc_j
+            ).reshape(n_q_pad * 4, 128)
+            m_p = jnp.pad(m_j, ((0, pad), (0, 0))) if pad else m_j
+            l_p = jnp.pad(l_j, ((0, pad), (0, 0))) if pad else l_j
+            ml_p = jnp.where(c == 0, m_p, jnp.where(c == 1, l_p, 0.0))
+            blocks.append(jnp.concatenate([acc_p, ml_p], axis=0))
+        got = a2a(blocks)  # [n_peers, n_q_pad * 5, 128] f32
+        accs, ms, ls = [], [], []
+        for j in range(n_peers):
+            accs.append(got[j, : n_q_pad * 4].reshape(n_q_pad, LATENT)[:n_q])
+            ms.append(got[j, n_q_pad * 4 : n_q_pad * 4 + n_q, 0:1])
+            ls.append(got[j, n_q_pad * 4 : n_q_pad * 4 + n_q, 1:2])
+        m_max = ms[0]
+        for j in range(1, n_peers):
+            m_max = jnp.maximum(m_max, ms[j])
+        m_safe = jnp.where(m_max > -1e20, m_max, 0.0)
+        acc_tot = jnp.zeros((n_q, LATENT), jnp.float32)
+        l_tot = jnp.zeros((n_q, 1), jnp.float32)
+        for j in range(n_peers):
+            w = jnp.where(ms[j] > -1e20, jnp.exp(ms[j] - m_safe), 0.0)
+            acc_tot = acc_tot + w * accs[j]
+            l_tot = l_tot + w * ls[j]
+        if finalize:
+            return bf16(acc_tot / jnp.maximum(l_tot, 1e-30))
+        m_out = jnp.where(m_max > -1e20, m_max, -jnp.inf)
+        return acc_tot, m_out, l_tot
+
+    def _dcp_merge(self, acc_all, m_all, l_all, n_q: int):
+        return self._dcp_merge_level(
+            self.dcp_o_a2a, self.dcp_in_host, acc_all, m_all, l_all, n_q, finalize=True
+        )
+
     def attend(
         self,
         ql,
@@ -375,76 +475,152 @@ class MlaStage:
         acc_ref,
         started=False,
         select=None,
+        dcp_phys_ref=None,
+        dcp_log_ref=None,
+        n_local=None,
     ):
         """``ql`` [h, 512], ``qp`` [h, 128] bf16; the new token (index kv_len-1) is patched
         into its block before use. Returns bf16-valued o_lat [h, 512]. ``select(b, col)`` (DSA,
         optional): bool, broadcastable to the block's scores ``[h, n_tok]`` (``col`` = absolute token
         positions), False masks the token out like a position past kv_len."""
         n_tok = self.bp * PAGE
-        n_pages = (kv_len + PAGE - 1) // PAGE
-        n_blocks = (kv_len + n_tok - 1) // n_tok
-        if not started:
-            self._start_block(caches, which, kv_buf, sems, pages_ref, 0, n_pages)
-        acc_ref[...] = jnp.zeros(acc_ref.shape, jnp.float32)
+        n_q_own = ql.shape[0]
+        p_ref = dcp_phys_ref if self.dcp_lanes > 1 else pages_ref
+        n_pages = n_local if self.dcp_lanes > 1 else (kv_len + PAGE - 1) // PAGE
+        n_blocks = (n_pages + self.bp - 1) // self.bp
 
-        def block_body(b, carry):
-            m, l = carry
+        def _run_attend(ql_cur, qp_cur, is_started):
+            if not is_started:
+                self._start_block(caches, which, kv_buf, sems, p_ref, 0, n_pages)
+            acc_ref[...] = jnp.zeros(acc_ref.shape, jnp.float32)
 
-            @pl.when(b + 1 < n_blocks)
-            def _():
-                self._start_block(
-                    caches, which, kv_buf, sems, pages_ref, b + 1, n_pages
+            def block_body(b, carry):
+                m, l = carry
+
+                @pl.when(b + 1 < n_blocks)
+                def _():
+                    self._start_block(
+                        caches, which, kv_buf, sems, p_ref, b + 1, n_pages
+                    )
+
+                self._wait_block(caches, which, kv_buf, sems, p_ref, b, n_pages)
+                if self.kv_window and self.dcp_lanes == 1:
+                    self._patch_last_page(kv_buf, b % 2, b, new_row, kv_len)
+                    tok = self._tokens(kv_buf, b % 2)
+                    pos = None
+                else:
+                    tok = self._tokens(kv_buf, b % 2)
+                    pos = (
+                        self._dcp_block_pos(dcp_log_ref, b)
+                        if self.dcp_lanes > 1
+                        else b * n_tok
+                        + jax.lax.broadcasted_iota(jnp.int32, (n_tok, 1), 0)
+                    )
+                    tok = jnp.where(
+                        pos == kv_len - 1,
+                        new_row,
+                        jnp.where(pos < kv_len, tok, jnp.zeros_like(tok)),
+                    )
+                s = jax.lax.dot_general(
+                    ql_cur, tok[:, :LATENT], _NT, preferred_element_type=jnp.float32
                 )
-
-            self._wait_block(caches, which, kv_buf, sems, pages_ref, b, n_pages)
-            if self.kv_window:
-                self._patch_last_page(kv_buf, b % 2, b, new_row, kv_len)
-                tok = self._tokens(kv_buf, b % 2)
-            else:
-                tok = self._tokens(kv_buf, b % 2)
-                pos = b * n_tok + jax.lax.broadcasted_iota(jnp.int32, (n_tok, 1), 0)
-                # Rows at or past kv_len were never DMA'd into this block (stale VMEM); a NaN there
-                # would survive p = 0 in the p @ kv product, so they are zeroed.
-                tok = jnp.where(
-                    pos == kv_len - 1,
-                    new_row,
-                    jnp.where(pos < kv_len, tok, jnp.zeros_like(tok)),
+                s = s + jax.lax.dot_general(
+                    qp_cur, tok[:, LATENT:], _NT, preferred_element_type=jnp.float32
                 )
-            s = jax.lax.dot_general(
-                ql, tok[:, :LATENT], _NT, preferred_element_type=jnp.float32
-            )
-            s = s + jax.lax.dot_general(
-                qp, tok[:, LATENT:], _NT, preferred_element_type=jnp.float32
-            )
-            s = s * SM_SCALE if self.score_f32 else bf16(s * SM_SCALE)
-            col = b * n_tok + jax.lax.broadcasted_iota(jnp.int32, s.shape, 1)
-            s = jnp.where(col < kv_len, s, _MASK)
-            if select is not None:
-                s = jnp.where(select(b, col), s, _MASK)
-            m_new = jnp.maximum(m, jnp.max(s, axis=1, keepdims=True))
-            p = jnp.exp(s - m_new)
-            alpha = jnp.exp(m - m_new)
-            l_new = alpha * l + jnp.sum(p, axis=1, keepdims=True)
-            pv = jax.lax.dot_general(
-                p if self.pv_f32 else p.astype(jnp.bfloat16),
-                tok[:, :LATENT].astype(jnp.float32) if self.pv_f32 else tok[:, :LATENT],
-                DN,
-                preferred_element_type=jnp.float32,
-            )
-            acc_ref[...] = alpha * acc_ref[...] + pv
-            return m_new, l_new
+                s = s * SM_SCALE if self.score_f32 else bf16(s * SM_SCALE)
+                col = (
+                    jnp.broadcast_to(pos.T, s.shape)
+                    if self.dcp_lanes > 1
+                    else b * n_tok + jax.lax.broadcasted_iota(jnp.int32, s.shape, 1)
+                )
+                s = jnp.where(col < kv_len, s, _MASK)
+                if select is not None:
+                    s = jnp.where(select(b, col), s, _MASK)
+                m_new = jnp.maximum(m, jnp.max(s, axis=1, keepdims=True))
+                p = jnp.exp(s - m_new)
+                alpha = jnp.exp(m - m_new)
+                l_new = alpha * l + jnp.sum(p, axis=1, keepdims=True)
+                pv = jax.lax.dot_general(
+                    p if self.pv_f32 else p.astype(jnp.bfloat16),
+                    tok[:, :LATENT].astype(jnp.float32)
+                    if self.pv_f32
+                    else tok[:, :LATENT],
+                    DN,
+                    preferred_element_type=jnp.float32,
+                )
+                acc_ref[...] = alpha * acc_ref[...] + pv
+                return m_new, l_new
 
-        h = ql.shape[0]
-        m0 = jnp.full((h, 1), -jnp.inf, jnp.float32)
-        l0 = jnp.zeros((h, 1), jnp.float32)
-        _, l = jax.lax.fori_loop(0, n_blocks, block_body, (m0, l0))
-        return bf16(acc_ref[...] / l)
+            h = ql_cur.shape[0]
+            m0 = jnp.full((h, 1), -jnp.inf, jnp.float32)
+            l0 = jnp.zeros((h, 1), jnp.float32)
+            m, l = jax.lax.fori_loop(0, n_blocks, block_body, (m0, l0))
+            return acc_ref[...], m, l
+
+        if self.dcp_lanes == 1:
+            acc, _, l = _run_attend(ql, qp, started)
+            return bf16(acc / l)
+        if self.dcp_hosts == 1:
+            ql_g, qp_g = self._dcp_gather_q(ql, qp)
+            acc, m, l = _run_attend(ql_g, qp_g, started)
+            return self._dcp_merge(acc, m, l, n_q_own)
+        ql_hosts, qp_hosts = self._dcp_gather_q_level(
+            self.dcp_q_host_ag, self.dcp_hosts, ql, qp
+        )
+        h_accs, h_ms, h_ls = [], [], []
+        for h_grp in range(self.dcp_hosts):
+            ql_g, qp_g = self._dcp_gather_q(ql_hosts[h_grp], qp_hosts[h_grp])
+            acc, m, l = _run_attend(ql_g, qp_g, started if h_grp == 0 else False)
+            acc_h, m_h, l_h = self._dcp_merge_level(
+                self.dcp_o_a2a,
+                self.dcp_in_host,
+                acc,
+                m,
+                l,
+                n_q_own,
+                finalize=False,
+            )
+            h_accs.append(acc_h)
+            h_ms.append(m_h)
+            h_ls.append(l_h)
+        return self._dcp_merge_level(
+            self.dcp_o_host_a2a,
+            self.dcp_hosts,
+            jnp.concatenate(h_accs, axis=0),
+            jnp.concatenate(h_ms, axis=0),
+            jnp.concatenate(h_ls, axis=0),
+            n_q_own,
+            finalize=True,
+        )
 
     def write_new(
         self, new_row, caches, which, pages_ref, kv_len, kv_buf, word_ref, wsem
     ):
         """Store the new token's row at index kv_len-1 (read-modify-write of its word row)."""
         t = kv_len - 1
+        if self.dcp_lanes > 1:
+            odd = t % 2 == 1
+            first = word_ref.at[pl.ds(0, 1)]
+            for op in ("start", "wait"):
+                self._word_dmas(
+                    caches,
+                    which,
+                    pages_ref,
+                    t - 1,
+                    first,
+                    wsem,
+                    active=odd,
+                    op=op,
+                    to_cache=False,
+                )
+            prev = jnp.where(odd, word_ref[0].astype(jnp.float32)[0:1], 0.0)
+            new = new_row.astype(jnp.float32)
+            zero = jnp.zeros((1, ROW), jnp.float32)
+            even = jnp.where(odd, prev, new)
+            odd_tok = jnp.where(odd, new, zero)
+            word_ref[0] = jnp.concatenate([even, odd_tok], axis=0).astype(jnp.bfloat16)
+            self._store_word(first, caches, which, pages_ref, t, wsem)
+            return
         n_tok = self.bp * PAGE
         block = t // n_tok
         if self.kv_window:
@@ -472,20 +648,26 @@ class MlaStage:
 
     def _store_word(self, src, caches, which, pages_ref, t, wsem):
         """DMA ``src`` [1, 2, 640] (the word row holding token ``t``) into the cache."""
-        page = pages_ref[t // PAGE]
+        raw_page = pages_ref[t // PAGE]
+        page = raw_page // self.dcp_lanes if self.dcp_lanes > 1 else raw_page
+        active = (raw_page % self.dcp_lanes == self.lane) if self.dcp_lanes > 1 else True
         row = (t % PAGE) // 2
         self._each_pool(
             caches,
             which,
-            True,
+            active,
             lambda cache: pltpu.make_async_copy(
                 src, cache.at[page, pl.ds(row, 1)], wsem.at[0]
             ).start(),
         )
         if not self.async_write:
-            pltpu.make_async_copy(
-                src, self._any_pool(caches).at[page, pl.ds(row, 1)], wsem.at[0]
-            ).wait()
+            self._when(
+                None,
+                active,
+                pltpu.make_async_copy(
+                    src, self._any_pool(caches).at[page, pl.ds(row, 1)], wsem.at[0]
+                ).wait,
+            )
 
     def wait_new(self, caches, word_ref, wsem):
         """Drains an ``async_write`` cache write (any pool's descriptor has the same byte count)."""
@@ -506,6 +688,9 @@ class MlaStage:
         sems,
         acc_ref,
         select=None,
+        dcp_phys_ref=None,
+        dcp_log_ref=None,
+        n_local=None,
     ):
         """``attend`` for R query rows (``ql`` [h * R, 512] / ``qp`` [h * R, 128] head-major); row r sees
         the cache up to its own token at ``kv0 - 1 + r``. Per row the arithmetic is ``attend``'s at
@@ -514,56 +699,107 @@ class MlaStage:
         rows = new_rows.shape[0]
         kv_end = kv0 + rows - 1
         n_tok = self.bp * PAGE
-        n_pages = (kv_end + PAGE - 1) // PAGE
-        n_blocks = (kv_end + n_tok - 1) // n_tok
-        self._start_block(caches, which, kv_buf, sems, pages_ref, 0, n_pages)
-        acc_ref[...] = jnp.zeros(acc_ref.shape, jnp.float32)
-        lim = kv0 + jax.lax.broadcasted_iota(jnp.int32, (ql.shape[0], 1), 0) % rows
+        n_q_own = ql.shape[0]
+        p_ref = dcp_phys_ref if self.dcp_lanes > 1 else pages_ref
+        n_pages = n_local if self.dcp_lanes > 1 else (kv_end + PAGE - 1) // PAGE
+        n_blocks = (n_pages + self.bp - 1) // self.bp
 
-        def block_body(b, carry):
-            m, l = carry
+        def _run_attend_rows(ql_cur, qp_cur):
+            self._start_block(caches, which, kv_buf, sems, p_ref, 0, n_pages)
+            acc_ref[...] = jnp.zeros(acc_ref.shape, jnp.float32)
+            lim = kv0 + jax.lax.broadcasted_iota(jnp.int32, (ql_cur.shape[0], 1), 0) % rows
 
-            @pl.when(b + 1 < n_blocks)
-            def _():
-                self._start_block(
-                    caches, which, kv_buf, sems, pages_ref, b + 1, n_pages
+            def block_body(b, carry):
+                m, l = carry
+
+                @pl.when(b + 1 < n_blocks)
+                def _():
+                    self._start_block(
+                        caches, which, kv_buf, sems, p_ref, b + 1, n_pages
+                    )
+
+                self._wait_block(caches, which, kv_buf, sems, p_ref, b, n_pages)
+                tok = self._tokens(kv_buf, b % 2)
+                pos = (
+                    self._dcp_block_pos(dcp_log_ref, b)
+                    if self.dcp_lanes > 1
+                    else b * n_tok
+                    + jax.lax.broadcasted_iota(jnp.int32, (n_tok, 1), 0)
                 )
+                tok = jnp.where(pos < kv0 - 1, tok, jnp.zeros_like(tok))
+                for r in range(rows):
+                    tok = jnp.where(pos == kv0 - 1 + r, new_rows[r : r + 1], tok)
+                s = jax.lax.dot_general(
+                    ql_cur, tok[:, :LATENT], _NT, preferred_element_type=jnp.float32
+                )
+                s = s + jax.lax.dot_general(
+                    qp_cur, tok[:, LATENT:], _NT, preferred_element_type=jnp.float32
+                )
+                s = s * SM_SCALE if self.score_f32 else bf16(s * SM_SCALE)
+                col = (
+                    jnp.broadcast_to(pos.T, s.shape)
+                    if self.dcp_lanes > 1
+                    else b * n_tok + jax.lax.broadcasted_iota(jnp.int32, s.shape, 1)
+                )
+                s = jnp.where(col < lim, s, _MASK)
+                if select is not None:
+                    s = jnp.where(select(b, col), s, _MASK)
+                m_new = jnp.maximum(m, jnp.max(s, axis=1, keepdims=True))
+                p = jnp.exp(s - m_new)
+                alpha = jnp.exp(m - m_new)
+                l_new = alpha * l + jnp.sum(p, axis=1, keepdims=True)
+                pv = jax.lax.dot_general(
+                    p if self.pv_f32 else p.astype(jnp.bfloat16),
+                    tok[:, :LATENT].astype(jnp.float32)
+                    if self.pv_f32
+                    else tok[:, :LATENT],
+                    DN,
+                    preferred_element_type=jnp.float32,
+                )
+                acc_ref[...] = alpha * acc_ref[...] + pv
+                return m_new, l_new
 
-            self._wait_block(caches, which, kv_buf, sems, pages_ref, b, n_pages)
-            tok = self._tokens(kv_buf, b % 2)
-            pos = b * n_tok + jax.lax.broadcasted_iota(jnp.int32, (n_tok, 1), 0)
-            tok = jnp.where(pos < kv0 - 1, tok, jnp.zeros_like(tok))
-            for r in range(rows):
-                tok = jnp.where(pos == kv0 - 1 + r, new_rows[r : r + 1], tok)
-            s = jax.lax.dot_general(
-                ql, tok[:, :LATENT], _NT, preferred_element_type=jnp.float32
-            )
-            s = s + jax.lax.dot_general(
-                qp, tok[:, LATENT:], _NT, preferred_element_type=jnp.float32
-            )
-            s = s * SM_SCALE if self.score_f32 else bf16(s * SM_SCALE)
-            col = b * n_tok + jax.lax.broadcasted_iota(jnp.int32, s.shape, 1)
-            s = jnp.where(col < lim, s, _MASK)
-            if select is not None:
-                s = jnp.where(select(b, col), s, _MASK)
-            m_new = jnp.maximum(m, jnp.max(s, axis=1, keepdims=True))
-            p = jnp.exp(s - m_new)
-            alpha = jnp.exp(m - m_new)
-            l_new = alpha * l + jnp.sum(p, axis=1, keepdims=True)
-            pv = jax.lax.dot_general(
-                p if self.pv_f32 else p.astype(jnp.bfloat16),
-                tok[:, :LATENT].astype(jnp.float32) if self.pv_f32 else tok[:, :LATENT],
-                DN,
-                preferred_element_type=jnp.float32,
-            )
-            acc_ref[...] = alpha * acc_ref[...] + pv
-            return m_new, l_new
+            n_q = ql_cur.shape[0]
+            m0 = jnp.full((n_q, 1), -jnp.inf, jnp.float32)
+            l0 = jnp.zeros((n_q, 1), jnp.float32)
+            m, l = jax.lax.fori_loop(0, n_blocks, block_body, (m0, l0))
+            return acc_ref[...], m, l
 
-        n_q = ql.shape[0]
-        m0 = jnp.full((n_q, 1), -jnp.inf, jnp.float32)
-        l0 = jnp.zeros((n_q, 1), jnp.float32)
-        _, l = jax.lax.fori_loop(0, n_blocks, block_body, (m0, l0))
-        return bf16(acc_ref[...] / l)
+        if self.dcp_lanes == 1:
+            acc, _, l = _run_attend_rows(ql, qp)
+            return bf16(acc / l)
+        if self.dcp_hosts == 1:
+            ql_g, qp_g = self._dcp_gather_q(ql, qp)
+            acc, m, l = _run_attend_rows(ql_g, qp_g)
+            return self._dcp_merge(acc, m, l, n_q_own)
+        ql_hosts, qp_hosts = self._dcp_gather_q_level(
+            self.dcp_q_host_ag, self.dcp_hosts, ql, qp
+        )
+        h_accs, h_ms, h_ls = [], [], []
+        for h_grp in range(self.dcp_hosts):
+            ql_g, qp_g = self._dcp_gather_q(ql_hosts[h_grp], qp_hosts[h_grp])
+            acc, m, l = _run_attend_rows(ql_g, qp_g)
+            acc_h, m_h, l_h = self._dcp_merge_level(
+                self.dcp_o_a2a,
+                self.dcp_in_host,
+                acc,
+                m,
+                l,
+                n_q_own,
+                finalize=False,
+            )
+            h_accs.append(acc_h)
+            h_ms.append(m_h)
+            h_ls.append(l_h)
+        return self._dcp_merge_level(
+            self.dcp_o_host_a2a,
+            self.dcp_hosts,
+            jnp.concatenate(h_accs, axis=0),
+            jnp.concatenate(h_ms, axis=0),
+            jnp.concatenate(h_ls, axis=0),
+            n_q_own,
+            finalize=True,
+        )
 
     @property
     def word_rows(self) -> int:
@@ -574,7 +810,11 @@ class MlaStage:
         self, caches, which, pages_ref, t, src, wsem, *, active, op, to_cache=True
     ):
         """DMA of the word row holding token ``t`` and ``src`` (``[1, 2, 640]``), under ``active``."""
-        page = pages_ref[t // PAGE]
+        raw_page = pages_ref[t // PAGE]
+        page = raw_page // self.dcp_lanes if self.dcp_lanes > 1 else raw_page
+        if self.dcp_lanes > 1:
+            owner = raw_page % self.dcp_lanes == self.lane
+            active = owner if active is True else (active & owner)
         row = (t % PAGE) // 2
 
         def copy(cache):
@@ -688,18 +928,38 @@ class MlaStage:
         acc_ref,
         out_proj,
         dsa=None,
+        dcp_phys_ref=None,
+        dcp_log_ref=None,
+        n_local=None,
     ):
         """``body`` for ``x`` bf16 [R, H] at kv lengths ``kv0 .. kv0 + R - 1`` (speculative verify)."""
         hd, h = self.hd, self.heads
         rows = x.shape[0]
-        self._dsa_begin(dsa, which=which, pages_ref=pages_ref, kv0=kv0)
+        self._dsa_begin(
+            dsa,
+            which=which,
+            pages_ref=pages_ref,
+            kv0=kv0,
+            dcp_phys_ref=dcp_phys_ref,
+            dcp_log_ref=dcp_log_ref,
+            n_local=n_local,
+        )
         y = w1.matmul(x, prefetched=False)
         q = rmsnorm(bf16(y[:, :1536]), qnorm, self.eps)
         kvc = rmsnorm(bf16(y[:, 1536:2048]), kvnorm, self.eps)
         kpe = bf16(y[:, 2048:2176])
         gate = bf16(y[:, self.rep : self.rep + hd])
         select = self._dsa_select(
-            dsa, x=x, y=y, q_lora=q, which=which, pages_ref=pages_ref, kv0=kv0
+            dsa,
+            x=x,
+            y=y,
+            q_lora=q,
+            which=which,
+            pages_ref=pages_ref,
+            kv0=kv0,
+            dcp_phys_ref=dcp_phys_ref,
+            dcp_log_ref=dcp_log_ref,
+            n_local=n_local,
         )
         new_rows = jnp.concatenate([kvc, kpe], axis=1).astype(jnp.bfloat16)  # [R, 640]
         qq = bf16(qb.matmul(q.astype(jnp.bfloat16), prefetched=False))
@@ -735,10 +995,218 @@ class MlaStage:
                     sems,
                     acc_ref,
                     select=select,
+                    dcp_phys_ref=dcp_phys_ref,
+                    dcp_log_ref=dcp_log_ref,
+                    n_local=n_local,
                 )
                 self.write_rows(new_rows, caches, which, pages_ref, kv0, word_ref, wsem)
                 self._dsa_finish(select)
         o_lat = o_lat.astype(jnp.bfloat16)
+        attn = jnp.concatenate(
+            [
+                jax.lax.dot_general(
+                    o_lat[i * rows : (i + 1) * rows],
+                    wvc_ref[i],
+                    DN,
+                    preferred_element_type=jnp.float32,
+                )
+                for i in range(h)
+            ],
+            axis=1,
+        )
+        gated = bf16(bf16(attn) * bf16(jax.nn.sigmoid(gate)))
+        with phase("attn_ar"):
+            return out_proj(gated.astype(jnp.bfloat16), oproj)
+
+    def body_rows_batched(
+        self,
+        x,
+        w1,
+        qnorm,
+        kvnorm,
+        qb,
+        wkc_ref,
+        wvc_ref,
+        oproj,
+        caches,
+        which,
+        pages_ref,
+        kv0s,
+        kv_buf,
+        sems,
+        word_ref,
+        wsem,
+        acc_ref,
+        out_proj,
+        dsa=None,
+        *,
+        batch_size: int,
+        rows_per_req: int,
+        dcp_phys_ref=None,
+        dcp_log_ref=None,
+        n_locals=None,
+    ):
+        """Batched ``body_rows`` for ``x`` bf16 [B * W, H]: shared weight projections across all B*W
+        rows, per-request DSA + MLA attention + cache write loop over b = 0..B-1."""
+        hd, h = self.hd, self.heads
+        rows = x.shape[0]
+        y = w1.matmul(x, prefetched=False)
+        q = rmsnorm(bf16(y[:, :1536]), qnorm, self.eps)
+        kvc = rmsnorm(bf16(y[:, 1536:2048]), kvnorm, self.eps)
+        kpe = bf16(y[:, 2048:2176])
+        gate = bf16(y[:, self.rep : self.rep + hd])
+        use_batched_dsa = (
+            dsa is not None
+            and self.dsa_stage is not None
+            and self.dsa_stage.batch_size > 1
+            and batch_size > 1
+        )
+        if use_batched_dsa:
+            self.dsa_stage.begin_batched(
+                dsa, q_lora=q, which=which, kv0s=kv0s, batch_size=batch_size
+            )
+        new_rows = jnp.concatenate([kvc, kpe], axis=1).astype(jnp.bfloat16)  # [B*W, 640]
+        qq = bf16(qb.matmul(q.astype(jnp.bfloat16), prefetched=False))
+        qn = qq[:, :hd].astype(jnp.bfloat16)
+        qp = qq[:, hd:].astype(jnp.bfloat16)
+        ql = jnp.concatenate(
+            [
+                jax.lax.dot_general(
+                    qn[:, i * 128 : (i + 1) * 128],
+                    wkc_ref[i],
+                    DN,
+                    preferred_element_type=jnp.float32,
+                )
+                for i in range(h)
+            ],
+            axis=0,
+        ).astype(jnp.bfloat16)  # [h * R, 512], head-major
+        qp = jnp.concatenate(
+            [qp[:, i * 128 : (i + 1) * 128] for i in range(h)], axis=0
+        )
+        o_lats = []
+        if use_batched_dsa:
+            q_all = self.dsa_stage.finish_q_batched()
+            g_step = self.dsa_stage.batch_size
+            for b0 in range(0, batch_size, g_step):
+                g_size = min(g_step, batch_size - b0)
+                group_selects = self.dsa_stage.select_group_batched(
+                    dsa,
+                    y=y,
+                    q_all=q_all,
+                    which=which,
+                    pages_ref=pages_ref,
+                    kv0s=kv0s,
+                    dcp_phys_ref=dcp_phys_ref,
+                    dcp_log_ref=dcp_log_ref,
+                    n_locals=n_locals,
+                    b0=b0,
+                    group_size=g_size,
+                )
+                for bi in range(g_size):
+                    b = b0 + bi
+                    s, e = b * rows_per_req, (b + 1) * rows_per_req
+                    pages_b = pages_ref.at[b]
+                    kv0_b = kv0s[b]
+                    dp_b = dcp_phys_ref.at[b] if dcp_phys_ref is not None else None
+                    dl_b = dcp_log_ref.at[b] if dcp_log_ref is not None else None
+                    nl_b = n_locals[b] if n_locals is not None else None
+                    ql_b = jnp.concatenate(
+                        [ql[i * rows + s : i * rows + e] for i in range(h)], axis=0
+                    )
+                    qp_b = jnp.concatenate(
+                        [qp[i * rows + s : i * rows + e] for i in range(h)], axis=0
+                    )
+                    with phase("mla_attend"):
+                        o_lat_b = self.attend_rows(
+                            ql_b,
+                            qp_b,
+                            new_rows[s:e],
+                            caches,
+                            which,
+                            pages_b,
+                            kv0_b,
+                            kv_buf,
+                            sems,
+                            acc_ref,
+                            select=group_selects[bi],
+                            dcp_phys_ref=dp_b,
+                            dcp_log_ref=dl_b,
+                            n_local=nl_b,
+                        )
+                        self.write_rows(
+                            new_rows[s:e], caches, which, pages_b, kv0_b, word_ref, wsem
+                        )
+                    o_lats.append(o_lat_b)
+        else:
+            for b in range(batch_size):
+                s, e = b * rows_per_req, (b + 1) * rows_per_req
+                pages_b = pages_ref.at[b]
+                kv0_b = kv0s[b]
+                dp_b = dcp_phys_ref.at[b] if dcp_phys_ref is not None else None
+                dl_b = dcp_log_ref.at[b] if dcp_log_ref is not None else None
+                nl_b = n_locals[b] if n_locals is not None else None
+                self._dsa_begin(
+                    dsa,
+                    which=which,
+                    pages_ref=pages_b,
+                    kv0=kv0_b,
+                    dcp_phys_ref=dp_b,
+                    dcp_log_ref=dl_b,
+                    n_local=nl_b,
+                )
+                select = self._dsa_select(
+                    dsa,
+                    x=x[s:e],
+                    y=y[s:e],
+                    q_lora=q[s:e],
+                    which=which,
+                    pages_ref=pages_b,
+                    kv0=kv0_b,
+                    dcp_phys_ref=dp_b,
+                    dcp_log_ref=dl_b,
+                    n_local=nl_b,
+                )
+                self._dsa_ready()
+                ql_b = jnp.concatenate(
+                    [ql[i * rows + s : i * rows + e] for i in range(h)], axis=0
+                )
+                qp_b = jnp.concatenate(
+                    [qp[i * rows + s : i * rows + e] for i in range(h)], axis=0
+                )
+                with phase("mla_attend"):
+                    o_lat_b = self.attend_rows(
+                        ql_b,
+                        qp_b,
+                        new_rows[s:e],
+                        caches,
+                        which,
+                        pages_b,
+                        kv0_b,
+                        kv_buf,
+                        sems,
+                        acc_ref,
+                        select=select,
+                        dcp_phys_ref=dp_b,
+                        dcp_log_ref=dl_b,
+                        n_local=nl_b,
+                    )
+                    self.write_rows(
+                        new_rows[s:e], caches, which, pages_b, kv0_b, word_ref, wsem
+                    )
+                    self._dsa_finish(select)
+                o_lats.append(o_lat_b)
+        # Reassemble head-major [h * B * W, LATENT]
+        o_lat = jnp.concatenate(
+            [
+                jnp.concatenate(
+                    [ob[i * rows_per_req : (i + 1) * rows_per_req] for ob in o_lats],
+                    axis=0,
+                )
+                for i in range(h)
+            ],
+            axis=0,
+        ).astype(jnp.bfloat16)
         attn = jnp.concatenate(
             [
                 jax.lax.dot_general(
@@ -776,18 +1244,38 @@ class MlaStage:
         acc_ref,
         out_proj,
         dsa=None,
+        dcp_phys_ref=None,
+        dcp_log_ref=None,
+        n_local=None,
     ):
         hd, h = self.hd, self.heads
-        if self.early_kv:
+        if self.early_kv and self.dcp_lanes == 1:
             self.start_kv(caches, which, pages_ref, kv_len, kv_buf, sems)
-        self._dsa_begin(dsa, which=which, pages_ref=pages_ref, kv0=kv_len)
+        self._dsa_begin(
+            dsa,
+            which=which,
+            pages_ref=pages_ref,
+            kv0=kv_len,
+            dcp_phys_ref=dcp_phys_ref,
+            dcp_log_ref=dcp_log_ref,
+            n_local=n_local,
+        )
         y = w1.matmul(x, prefetched=False)
         q = rmsnorm(bf16(y[:, :1536]), qnorm, self.eps)
         kvc = rmsnorm(bf16(y[:, 1536:2048]), kvnorm, self.eps)
         kpe = bf16(y[:, 2048:2176])  # 64 k_pe + 64 zero columns
         gate = bf16(y[:, self.rep : self.rep + hd])
         select = self._dsa_select(
-            dsa, x=x, y=y, q_lora=q, which=which, pages_ref=pages_ref, kv_len=kv_len
+            dsa,
+            x=x,
+            y=y,
+            q_lora=q,
+            which=which,
+            pages_ref=pages_ref,
+            kv_len=kv_len,
+            dcp_phys_ref=dcp_phys_ref,
+            dcp_log_ref=dcp_log_ref,
+            n_local=n_local,
         )
         new_row = jnp.concatenate([kvc, kpe], axis=1).astype(jnp.bfloat16)  # [1, 640]
         qq = bf16(qb.matmul(q.astype(jnp.bfloat16), prefetched=False))
@@ -804,7 +1292,7 @@ class MlaStage:
         ).astype(jnp.bfloat16)
         self._dsa_ready()
         if self.skip_core:
-            if self.early_kv:
+            if self.early_kv and self.dcp_lanes == 1:
                 self._wait_block(
                     caches,
                     which,
@@ -828,8 +1316,11 @@ class MlaStage:
                     kv_buf,
                     sems,
                     acc_ref,
-                    started=self.early_kv,
+                    started=self.early_kv and self.dcp_lanes == 1,
                     select=select,
+                    dcp_phys_ref=dcp_phys_ref,
+                    dcp_log_ref=dcp_log_ref,
+                    n_local=n_local,
                 )
                 self.write_new(
                     new_row, caches, which, pages_ref, kv_len, kv_buf, word_ref, wsem
