@@ -5698,6 +5698,9 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
     M = hkv * qg  # 64 for q4, 128 for q8
     w_hd = hd // c.sal_pack  # 16 u32 words per head (64 FP8 elements)
     D = geo.kr  # 32 chunks on serving TPU7x (full KV ring)
+    assert D >= unroll + 2, (
+        f"global KV ring depth D={D} < unroll+2={unroll + 2} (WAR overlap)"
+    )
     d_mask = D - 1
     strip = _GLOBAL_SHALLOW_STRIP_TOKENS  # 256 tokens (2 lane tiles)
     n_strips = cpt_g // strip  # 4 strips per chunk
@@ -5967,33 +5970,63 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
     max_pg = c.pages_per_seq - 1
     max_ent = c.n_pages_entries - 1
     need_ent_clamp = c.n_pages_entries < c.n_req * c.pages_per_seq
+    chunk_clamp_ok = bool(c.pages_per_seq >= geo.cp and c.pages_per_seq % geo.cp == 0)
+    max_ch_pg = c.pages_per_seq // geo.cp - 1
 
-    def _issue_inline_chunk(ref, c_idx):
-        sl_r = _kv_slot(c_idx)
-        v_r = c_idx + D
+    def _issue_inline_chunk(ref, n_pv0, sl_r, t_i):
+        """Issue inline KV refills for one completed PV chunk offset ``t_i``.
+
+        One-chunk-per-PV pacing keeps DMA issue evenly spread across the outer
+        loop (~8 DMAs every ~130 cycles) so HBM3e requests neither contend with
+        VMEM spill/load ports nor backpressure the hardware DMA queue. When
+        ``pages_per_seq`` is a multiple of ``geo.cp``, clamping the chunk index
+        once before ``<< cp_shift`` is bit-exact and removes ``geo.cp - 1``
+        scalar ``smin`` ops per chunk.
+        """
+        v_r = n_pv0 + D + t_i
         if multi_req:
             in_self = v_r < n_ch
-            pg_base = jax.lax.shift_left(jnp.where(in_self, v_r, v_r - n_ch), cp_shift)
+            v_rel = jnp.where(in_self, v_r, v_r - n_ch)
             base_e = jnp.where(in_self, j_ent_base, nxt_ent_base)
         else:
-            pg_base = jax.lax.shift_left(v_r, cp_shift)
+            v_rel = v_r
             base_e = j_ent_base
-        for pi in range(geo.cp):
-            ent = base_e + jnp.minimum(pg_base + pi, max_pg)
-            if need_ent_clamp:
-                ent = jnp.minimum(ent, max_ent)
-            start_page(ref, pf_ref[ent], geo, sl_r, pi)
+        if chunk_clamp_ok:
+            ent0 = base_e + jax.lax.shift_left(jnp.minimum(v_rel, max_ch_pg), cp_shift)
+            for pi in range(geo.cp):
+                ent = ent0 + pi
+                if need_ent_clamp:
+                    ent = jnp.minimum(ent, max_ent)
+                start_page(ref, pf_ref[ent], geo, sl_r, pi)
+        else:
+            pg_base = jax.lax.shift_left(v_rel, cp_shift)
+            for pi in range(geo.cp):
+                ent = base_e + jnp.minimum(pg_base + pi, max_pg)
+                if need_ent_clamp:
+                    ent = jnp.minimum(ent, max_ent)
+                start_page(ref, pf_ref[ent], geo, sl_r, pi)
 
     def _step_core(n_pv0, acc_pk, u_override=None, inline_ref=None):
         # QK runs two chunks ahead of PV. Both the main and tail groups span
         # a multiple of four P slots, so P addresses are static across iterations.
+        # Precomputing all u_eff + 2 ring slots once shares them across wait, QK, PV,
+        # and inline refill (zero duplicate slot-wrap arithmetic).
         u_eff = unroll if u_override is None else u_override
+        base_pv = slot_base + n_pv0
+        all_slots = tuple(
+            jnp.bitwise_and(base_pv + t, d_mask) for t in range(u_eff + 2)
+        )
+        pv_slots = all_slots[:u_eff]
+        wait_slots = all_slots[2:]
 
         def _pcol(off):
             return (off & p_slot_mask) * cpt_g
 
+        # Hoist all wait_chunk barriers to the top of the unrolled step so
+        # Mosaic schedules the full QK/PV body as one uninterrupted VLIW window
+        # without mid-loop dma.done.wait pipeline drains.
         for t in range(u_eff):
-            wait_chunk(geo, _kv_slot(n_pv0 + 2 + t))
+            wait_chunk(geo, wait_slots[t])
 
         neg0 = w2_ls[pl.ds(0, qg), pl.ds(2 * LANE, LANE)]
         neg1 = w2_ls[pl.ds(0, qg), pl.ds(3 * LANE, LANE)]
@@ -6003,7 +6036,7 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
         n_pre = u_eff - 2
         for t in range(n_pre):
             ls0_acc, ls1_acc = _qk_chunk_reg(
-                _kv_slot(n_pv0 + 2 + t),
+                wait_slots[t],
                 n_pv0 + 2 + t,
                 _pcol(2 + t),
                 neg0,
@@ -6012,12 +6045,12 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
                 ls1_acc,
                 masked=False,
             )
-            acc_pk = _pv_chunk(_kv_slot(n_pv0 + t), _pcol(t), acc_pk)
+            acc_pk = _pv_chunk(pv_slots[t], _pcol(t), acc_pk)
             if inline_ref is not None:
-                _issue_inline_chunk(inline_ref, n_pv0 + t)
+                _issue_inline_chunk(inline_ref, n_pv0, pv_slots[t], t)
         for t in (n_pre, n_pre + 1):
             ls0_acc, ls1_acc = _qk_chunk_reg(
-                _kv_slot(n_pv0 + 2 + t),
+                wait_slots[t],
                 n_pv0 + 2 + t,
                 _pcol(2 + t),
                 neg0,
@@ -6033,9 +6066,9 @@ def _request_global_shallow_body(k: KernelCtx, geo, l, j, n_req_live, slot_base)
             w2_ls[pl.ds(0, qg), pl.ds(LANE, LANE)] + ls1_acc
         )
         for t in (n_pre, n_pre + 1):
-            acc_pk = _pv_chunk(_kv_slot(n_pv0 + t), _pcol(t), acc_pk)
+            acc_pk = _pv_chunk(pv_slots[t], _pcol(t), acc_pk)
             if inline_ref is not None:
-                _issue_inline_chunk(inline_ref, n_pv0 + t)
+                _issue_inline_chunk(inline_ref, n_pv0, pv_slots[t], t)
         return acc_pk
 
     def _step_d2_1chunk(n_pv, acc_pk, *, masked=False):
