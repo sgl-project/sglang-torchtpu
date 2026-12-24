@@ -153,7 +153,7 @@ def _bucketed_attention_kernel(
     o_hbm_ref,  # HBM [total_T, H, D]
     lse_hbm_ref,  # HBM f32[total_T, H, 1]
     nbuf,  # VMEM u8[2, max_blocks_per_dma, base_block * 4, 128]
-    rbuf,  # VMEM u8[2, max_blocks_per_dma, base_block, 128]
+    rbuf,  # VMEM u8[2, max_blocks_per_dma, base_block, 128] or None
     qbuf,  # VMEM [2, 16, H, D]
     obuf,  # VMEM [2, 16, H, D]
     lsebuf,  # VMEM f32[2, 16, H, 1]
@@ -194,11 +194,12 @@ def _bucketed_attention_kernel(
                 nbuf.at[bi, pl.ds(0, blks_per_step)],
                 sems.at[_SEM_NOPE, bi],
             ).start()
-            pltpu.make_async_copy(
-                rope_hbm_ref.at[pl.ds(b_start, blks_per_step)],
-                rbuf.at[bi, pl.ds(0, blks_per_step)],
-                sems.at[_SEM_ROPE, bi],
-            ).start()
+            if rope_hbm_ref is not None:
+                pltpu.make_async_copy(
+                    rope_hbm_ref.at[pl.ds(b_start, blks_per_step)],
+                    rbuf.at[bi, pl.ds(0, blks_per_step)],
+                    sems.at[_SEM_ROPE, bi],
+                ).start()
             for i in range(batch_size):
                 tok = order_ref[r_start + i]
                 pltpu.make_async_copy(
@@ -211,11 +212,12 @@ def _bucketed_attention_kernel(
                 nbuf.at[bi, pl.ds(0, blks_per_step)],
                 sems.at[_SEM_NOPE, bi],
             ).wait()
-            pltpu.make_async_copy(
-                rope_hbm_ref.at[pl.ds(0, blks_per_step)],
-                rbuf.at[bi, pl.ds(0, blks_per_step)],
-                sems.at[_SEM_ROPE, bi],
-            ).wait()
+            if rope_hbm_ref is not None:
+                pltpu.make_async_copy(
+                    rope_hbm_ref.at[pl.ds(0, blks_per_step)],
+                    rbuf.at[bi, pl.ds(0, blks_per_step)],
+                    sems.at[_SEM_ROPE, bi],
+                ).wait()
             for i in range(batch_size):
                 pltpu.make_async_copy(
                     q_hbm_ref.at[0], qbuf.at[bi, i], sems.at[_SEM_Q, bi]
@@ -255,11 +257,14 @@ def _bucketed_attention_kernel(
                 width, nope_dim
             )
             nope = pltpu.bitcast(nope, jnp.float8_e4m3fn)
-            rope = rbuf[bi, pl.ds(i * blk_per_row, blk_per_row)].reshape(
-                width, kv_cache_utils.TILE_LANE_BYTES
-            )
-            rope = pltpu.bitcast(rope, jnp.float8_e4m3fn)
-            kv = jnp.concatenate([nope, rope], axis=-1)
+            if rbuf is not None:
+                rope = rbuf[bi, pl.ds(i * blk_per_row, blk_per_row)].reshape(
+                    width, kv_cache_utils.TILE_LANE_BYTES
+                )
+                rope = pltpu.bitcast(rope, jnp.float8_e4m3fn)
+                kv = jnp.concatenate([nope, rope], axis=-1)
+            else:
+                kv = nope
             if kv.shape[-1] < head_dim:
                 kv = jnp.pad(kv, ((0, 0), (0, head_dim - kv.shape[-1])))
             kv = jnp.where(lax.broadcasted_iota(jnp.int32, kv.shape, 0) < kv_len, kv, 0)
@@ -360,10 +365,85 @@ def _bucketed_attention_kernel(
         )
 
 
+def _bucketed_attention_kernel_no_rope(
+    order_ref,
+    sorted_lens_ref,
+    counts_ref,
+    q_hbm_ref,
+    nope_hbm_ref,
+    lse_in_hbm_ref,
+    o_hbm_ref,
+    lse_hbm_ref,
+    nbuf,
+    qbuf,
+    obuf,
+    lsebuf,
+    sems,
+    *,
+    bucket_specs: tuple[tuple[int, int, int], ...],
+    sm_scale: float,
+    k_scale: float,
+):
+    return _bucketed_attention_kernel(
+        order_ref,
+        sorted_lens_ref,
+        counts_ref,
+        q_hbm_ref,
+        nope_hbm_ref,
+        None,
+        lse_in_hbm_ref,
+        o_hbm_ref,
+        lse_hbm_ref,
+        nbuf,
+        None,
+        qbuf,
+        obuf,
+        lsebuf,
+        sems,
+        bucket_specs=bucket_specs,
+        sm_scale=sm_scale,
+        k_scale=k_scale,
+    )
+
+
+def _infer_bucketed_vmem_limit(
+    *,
+    max_blocks_per_dma: int,
+    nope_shape: tuple[int, ...],
+    nope_dtype,
+    rope_shape: tuple[int, ...] | None,
+    rope_dtype,
+    num_heads: int,
+    head_dim: int,
+    q_dtype,
+) -> int:
+    """Right-size scoped VMEM so XLA MSA keeps headroom for async weight
+    prefetches across the ragged sparse MLA call."""
+    nbuf_bytes = (
+        2 * max_blocks_per_dma * nope_shape[1] * nope_shape[2] * jnp.dtype(nope_dtype).itemsize
+    )
+    rbuf_bytes = (
+        0
+        if rope_shape is None
+        else 2
+        * max_blocks_per_dma
+        * rope_shape[1]
+        * rope_shape[2]
+        * jnp.dtype(rope_dtype).itemsize
+    )
+    qo_bytes = 2 * 2 * _MAX_BATCH * num_heads * head_dim * jnp.dtype(q_dtype).itemsize
+    lse_bytes = 2 * _MAX_BATCH * num_heads * 4
+    # Add working-register + compiler scratch margin (min 16 MiB, cap 60 MiB).
+    mib = 1 << 20
+    est = nbuf_bytes + rbuf_bytes + qo_bytes + lse_bytes + 12 * mib
+    limit = max(16 * mib, -(-int(est * 1.25) // mib) * mib)
+    return min(60 * mib, limit)
+
+
 def bucketed_attention_kernel(
     q: jax.Array,  # [total_T, H, D] (aliased in-place with output!)
     nope: jax.Array,  # u8[C_pad, base_block * 4, 128]
-    rope: jax.Array,  # u8[C_pad, base_block, 128]
+    rope: jax.Array | None,  # u8[C_pad, base_block, 128] or None when zero_rope
     lse: jax.Array,  # f32[total_T, H, 1] (aliased in-place!)
     order: jax.Array,  # i32[chunk_pad] (global original token indices)
     sorted_lens: jax.Array,  # i32[chunk_pad]
@@ -377,19 +457,45 @@ def bucketed_attention_kernel(
 ) -> tuple[jax.Array, jax.Array]:
     _, num_heads, head_dim = q.shape
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    if vmem_limit_bytes == DEFAULT_VMEM_LIMIT_BYTES:
+        vmem_limit_bytes = _infer_bucketed_vmem_limit(
+            max_blocks_per_dma=max_blocks_per_dma,
+            nope_shape=nope.shape,
+            nope_dtype=nope.dtype,
+            rope_shape=None if rope is None else rope.shape,
+            rope_dtype=None if rope is None else rope.dtype,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            q_dtype=q.dtype,
+        )
+    has_rope = rope is not None
     scratch = [
         pltpu.VMEM((2, max_blocks_per_dma, nope.shape[1], nope.shape[2]), nope.dtype),
-        pltpu.VMEM((2, max_blocks_per_dma, rope.shape[1], rope.shape[2]), rope.dtype),
-        pltpu.VMEM((2, _MAX_BATCH, num_heads, head_dim), q.dtype),
-        pltpu.VMEM((2, _MAX_BATCH, num_heads, head_dim), q.dtype),
-        pltpu.VMEM((2, _MAX_BATCH, num_heads, 1), jnp.float32),
-        pltpu.SemaphoreType.DMA((_NUM_SEMS, _NUM_BUFS)),
     ]
-    name = f"MLA-bucketed-{len(bucket_specs)}b"
-    # Scalar prefetches: 0..2; HBM inputs: 3=q, 4=nope, 5=rope, 6=lse.
+    if has_rope:
+        scratch.append(
+            pltpu.VMEM(
+                (2, max_blocks_per_dma, rope.shape[1], rope.shape[2]), rope.dtype
+            )
+        )
+    scratch.extend(
+        [
+            pltpu.VMEM((2, _MAX_BATCH, num_heads, head_dim), q.dtype),
+            pltpu.VMEM((2, _MAX_BATCH, num_heads, head_dim), q.dtype),
+            pltpu.VMEM((2, _MAX_BATCH, num_heads, 1), jnp.float32),
+            pltpu.SemaphoreType.DMA((_NUM_SEMS, _NUM_BUFS)),
+        ]
+    )
+    name = f"MLA-bucketed-{len(bucket_specs)}b" + ("" if has_rope else "-norope")
+    kernel_fn = (
+        _bucketed_attention_kernel if has_rope else _bucketed_attention_kernel_no_rope
+    )
+    # Scalar prefetches: 0..2; HBM inputs: 3=q, 4=nope, (5=rope,) last=lse.
+    hbm_args = (q, nope, rope, lse) if has_rope else (q, nope, lse)
+    aliases = {3: 0, 6: 1} if has_rope else {3: 0, 5: 1}
     return pl.pallas_call(
         functools.partial(
-            _bucketed_attention_kernel,
+            kernel_fn,
             bucket_specs=bucket_specs,
             sm_scale=sm_scale,
             k_scale=k_scale,
@@ -397,7 +503,7 @@ def bucketed_attention_kernel(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
             grid=(1,),
-            in_specs=[hbm] * 4,
+            in_specs=[hbm] * len(hbm_args),
             out_specs=[hbm, hbm],
             scratch_shapes=scratch,
         ),
@@ -405,7 +511,7 @@ def bucketed_attention_kernel(
             jax.ShapeDtypeStruct(q.shape, q.dtype),
             jax.ShapeDtypeStruct(lse.shape, lse.dtype),
         ],
-        input_output_aliases={3: 0, 6: 1},
+        input_output_aliases=aliases,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_limit_bytes,
@@ -416,10 +522,7 @@ def bucketed_attention_kernel(
         order,
         sorted_lens,
         counts,
-        q,
-        nope,
-        rope,
-        lse,
+        *hbm_args,
     )
 
 
@@ -451,6 +554,8 @@ def _attend_chunk_bucketed(
         block_row * per_row + block_index
     ]
     rows_pad = jnp.pad(rows, ((0, max_blocks_per_dma), (0, 0)))
+    nope_dim = kv_cache_utils.WORD_BYTES * kv_cache_utils.TILE_LANE_BYTES
+    skip_rope = (not gather_rope) and (q.shape[-1] == nope_dim)
     nope, rope = dsa_gather.dsa_gather(
         cache_nope,
         cache_rope,
@@ -458,10 +563,15 @@ def _attend_chunk_bucketed(
         num_valid_indices=total_blocks * num_lanes,
         num_row_subchunks=None,
         gather_rope=gather_rope,
+        write_rope=not skip_rope,
     )
     cap_pad = capacity + max_blocks_per_dma
     nope_pad = nope.reshape(cap_pad, num_lanes * kv_cache_utils.WORD_BYTES, -1)
-    rope_pad = rope.reshape(cap_pad, num_lanes, -1)
+    rope_pad = (
+        None
+        if skip_rope or rope is None
+        else rope.reshape(cap_pad, num_lanes, -1)
+    )
 
     order_pad = jnp.pad(order_chunk, ((0, _MAX_BATCH),))
     lens_pad = jnp.pad(lens_chunk, ((0, _MAX_BATCH),))

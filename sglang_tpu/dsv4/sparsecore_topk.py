@@ -107,9 +107,11 @@ def _topk_body(
     write_empty: bool,
     return_scores: bool,
     local_idxs_hbm: Any = None,
+    cand_idxs_hbm: Any = None,
     row_stride: int | None = None,
 ):
     dcp_merge = local_idxs_hbm is not None
+    gather_idxs = cand_idxs_hbm is not None
     num_subcores = 16
     num_sc_cores = 2
     core = lax.axis_index("core")
@@ -219,6 +221,7 @@ def _topk_body(
         out_vmem: Any = None,
         keys_vmem: Any = None,
         local_idxs_vmem: Any = None,
+        cand_idxs_vmem: Any = None,
         *,
         w: Any = None,
         row_len: Any = None,
@@ -264,7 +267,11 @@ def _topk_body(
             )
 
             def hist0_body(i):
-                key = monotone_key(scores_vmem[pl.ds(i * LANES, LANES)])
+                bits = scores_vmem[pl.ds(i * LANES, LANES)]
+                if gather_idxs:
+                    cidx = cand_idxs_vmem[pl.ds(i * LANES, LANES)]
+                    bits = jnp.where(cidx >= 0, bits, jnp.int32(BITS_NEG_INF))
+                key = monotone_key(bits)
                 scores_vmem[pl.ds(i * LANES, LANES)] = key
                 bucket = jnp.right_shift(key, L0_SHIFT) + jnp.int32(NUM_BUCKETS // 2)
                 hist_add(bucket, key > neg_inf_key)
@@ -405,6 +412,8 @@ def _topk_body(
             if dcp_merge:
                 col_offset = local_idxs_vmem[pl.ds(i * LANES, LANES)]
                 sel = sel & (col_offset >= 0)
+            elif gather_idxs:
+                col_offset = cand_idxs_vmem[pl.ds(i * LANES, LANES)]
             else:
                 col_offset = (
                     i * LANES + lane_iota if p == 1 else lo + i * LANES + lane_iota
@@ -582,12 +591,13 @@ def _topk_body(
                     )
 
     cores_per_chip = num_sc_cores * num_subcores
-    if dcp_merge:
-        # Merge rows are full by construction (n = dcp_size * k), so there is
-        # nothing to bound: they stream through emit_pipeline.
+    if dcp_merge or gather_idxs:
+        # Merge/gather rows stream through emit_pipeline in single-subcore mode.
         assert p == 1 and not return_scores
-        # A slice past MAX_SLICE_WORDS only fits in tile memory single-buffered.
-        buf_count = 1 if (num_waves == 1 or slice_len > MAX_SLICE_WORDS) else 2
+        # A slice past MAX_SLICE_WORDS only fits in tile memory single-buffered;
+        # gather_idxs streams two slice_len inputs (scores + cand_idxs).
+        buf_words = 2 * slice_len if gather_idxs else slice_len
+        buf_count = 1 if (num_waves == 1 or buf_words > MAX_SLICE_WORDS) else 2
         in_specs = (
             pl.BlockSpec(
                 (slice_len,),
@@ -608,15 +618,44 @@ def _topk_body(
             ),
         )
 
-        def pipeline_step_merge(scores_vmem, rank_vmem, local_idxs_vmem, out_vmem):
-            _run_step(scores_vmem, rank_vmem, out_vmem, None, local_idxs_vmem)
+        if dcp_merge:
 
-        pltpu.emit_pipeline(
-            pipeline_step_merge,
-            grid=(num_waves,),
-            in_specs=(*in_specs, *out_specs),
-            out_specs=out_specs,
-        )(scores_hbm, lengths_hbm, local_idxs_hbm, out_hbm)
+            def pipeline_step_merge(
+                scores_vmem, rank_vmem, local_idxs_vmem, out_vmem
+            ):
+                _run_step(scores_vmem, rank_vmem, out_vmem, None, local_idxs_vmem)
+
+            pltpu.emit_pipeline(
+                pipeline_step_merge,
+                grid=(num_waves,),
+                in_specs=(*in_specs, *out_specs),
+                out_specs=out_specs,
+            )(scores_hbm, lengths_hbm, local_idxs_hbm, out_hbm)
+        else:
+            cand_spec = pl.BlockSpec(
+                (slice_len,),
+                lambda w: (w * cores_per_chip + flat,),
+                pipeline_mode=pl.Buffered(buf_count),
+            )
+
+            def pipeline_step_gather(
+                scores_vmem, len_vmem, cand_idxs_vmem, out_vmem
+            ):
+                _run_step(
+                    scores_vmem,
+                    len_vmem,
+                    out_vmem,
+                    None,
+                    None,
+                    cand_idxs_vmem,
+                )
+
+            pltpu.emit_pipeline(
+                pipeline_step_gather,
+                grid=(num_waves,),
+                in_specs=(*in_specs, cand_spec),
+                out_specs=out_specs,
+            )(scores_hbm, lengths_hbm, cand_idxs_hbm, out_hbm)
         return
 
     def write_empty_row(row):
@@ -764,6 +803,7 @@ def _sc_topk_direct(
     row_lengths: jax.Array,  # i32[b]
     *,
     local_idxs: jax.Array | None = None,  # i32[b, k]
+    cand_idxs: jax.Array | None = None,  # i32[b, n]
     p: int = 1,
     write_empty: bool = True,
     return_scores: bool = True,
@@ -798,19 +838,29 @@ def _sc_topk_direct(
     slice_len = _align_to(n // p, LANES)
     num_waves = _cdiv(b, groups_per_chip)
     padded_b = num_waves * groups_per_chip
+    if local_idxs is not None and cand_idxs is not None:
+        raise ValueError("local_idxs and cand_idxs are mutually exclusive")
     strided = width is not None
     if strided:
-        assert local_idxs is None and strided_reads_fit(row_stride, width, p)
+        assert (
+            local_idxs is None
+            and cand_idxs is None
+            and strided_reads_fit(row_stride, width, p)
+        )
     else:
-        # When p == 1 and not dcp_merge, only lengths and outputs need padded_b
+        # When p == 1 and wave_loop, only lengths and outputs need padded_b
         # rows: padding scores would copy a decode step's few rows out to 32.
-        pad_b = 0 if (p == 1 and local_idxs is None) else (padded_b - b)
+        pad_b = (
+            0
+            if (p == 1 and local_idxs is None and cand_idxs is None)
+            else (padded_b - b)
+        )
         pad_n = slice_len * p - n
         if pad_b > 0 or pad_n > 0:
             words = jnp.pad(words, ((0, pad_b), (0, pad_n)))
 
     lengths = jnp.pad(row_lengths.astype(jnp.int32), (0, padded_b - b))
-    wave_loop = local_idxs is None
+    wave_loop = local_idxs is None and cand_idxs is None
     if wave_loop:
         # One flat copy, padded for the 16-lane reads at its end.
         lengths_in = jnp.pad(lengths, (0, LANES))
@@ -825,6 +875,15 @@ def _sc_topk_direct(
                 local_words, ((0, padded_b - b), (0, 0)), constant_values=-1
             )
         extra_inputs = (local_words.reshape(-1),)
+    elif cand_idxs is not None:
+        cand_words = cand_idxs.astype(jnp.int32)
+        if padded_b > b or slice_len * p > n:
+            cand_words = jnp.pad(
+                cand_words,
+                ((0, padded_b - b), (0, slice_len * p - n)),
+                constant_values=-1,
+            )
+        extra_inputs = (cand_words.reshape(-1),)
 
     mesh = plsc.VectorSubcoreMesh(
         num_cores=sc.num_cores,
@@ -882,6 +941,11 @@ def _sc_topk_direct(
 
         def body_fn(scores, lengths, idx, *rest):
             return orig_body(scores, lengths, *rest, local_idxs_hbm=idx)
+    elif cand_idxs is not None:
+        orig_body = body_fn
+
+        def body_fn(scores, lengths, idx, *rest):
+            return orig_body(scores, lengths, *rest, cand_idxs_hbm=idx)
 
     out = pl.kernel(
         body_fn,
@@ -892,7 +956,8 @@ def _sc_topk_direct(
         scratch_types=scratch_types,
         mesh=mesh,
         name=f"sc_topk_direct_b{b}_n{n}_k{k}_p{p}"
-        + (f"_s{row_stride}" if strided else ""),
+        + (f"_s{row_stride}" if strided else "")
+        + ("_gather" if cand_idxs is not None else ""),
     )(words.reshape(-1), lengths_in, *extra_inputs)
     if scheduling_group_id is not None:
         out = xla_metadata.set_xla_metadata(
@@ -1095,6 +1160,61 @@ def sparsecore_topk_dcp_merge(
         k,
         ranks,
         local_idxs=local_idxs,
+        p=1,
+        write_empty=True,
+        return_scores=False,
+        scheduling_group_id=scheduling_group_id,
+    )
+    assert isinstance(out, jax.Array)
+    return out
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=("k", "scheduling_group_id"),
+)
+def sparsecore_topk_gather(
+    scores: jax.Array,  # f32[b, n] or i32[b, n] of f32 bits
+    cand_idxs: jax.Array,  # i32[b, n]; -1 for invalid candidates
+    k: int,
+    row_lengths: jax.Array | None = None,  # i32[b], defaults to n
+    *,
+    scheduling_group_id: int | None = None,
+) -> jax.Array:  # i32[b, k]
+    """Exact top-k over scores with fused candidate-index gather on SparseCore.
+
+    Streams ``cand_idxs`` alongside ``scores`` through ``emit_pipeline`` in
+    single-subcore (``p == 1``) mode, masks out invalid candidates
+    (``cand_idxs < 0``) as ``-inf``, and emits winning candidate IDs directly
+    via ``plsc.store_compressed`` in ascending column order (``-1``
+    suffix-padded when fewer than ``k`` valid entries exist).
+    """
+    if scores.ndim != 2:
+        raise ValueError(f"scores must be 2D, got {scores.shape}")
+    if scores.dtype not in (jnp.float32, jnp.int32):
+        raise ValueError(f"scores must be f32 or i32, got {scores.dtype}")
+    if cand_idxs.shape != scores.shape:
+        raise ValueError(
+            f"cand_idxs shape {cand_idxs.shape} must match scores shape {scores.shape}"
+        )
+    b, n = scores.shape
+    if n % LANES != 0:
+        raise ValueError(f"{n=} must be a multiple of {LANES}")
+    if not supports_topk_width(k):
+        raise ValueError(f"{k=} must be a positive multiple of {LANES}, at most 4096")
+    if n > MAX_SLICE_WORDS:
+        raise ValueError(
+            f"{n=} exceeds MAX_SLICE_WORDS ({MAX_SLICE_WORDS}) for fused gather"
+        )
+    if row_lengths is None:
+        row_lengths = jnp.full((b,), n, jnp.int32)
+    else:
+        row_lengths = row_lengths.astype(jnp.int32)
+    out = _sc_topk_direct(
+        scores,
+        k,
+        row_lengths,
+        cand_idxs=cand_idxs,
         p=1,
         write_empty=True,
         return_scores=False,

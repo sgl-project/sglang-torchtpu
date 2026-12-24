@@ -40,6 +40,9 @@ SC_ROPE_ALIGN_BYTES = 16 * WORD_BYTES
 # scatters; the Pallas writers predicate on the sign instead.
 OOB_PAGE = 2**30
 SKIP_ROW = -1
+# Above this token count, fall back to binary-search scan to bound the
+# [num_seqs, num_tokens] compare_all broadcast grid.
+_COMPARE_ALL_MAX_TOKENS = 4096
 
 
 class KVCacheLayout(enum.Enum):
@@ -272,7 +275,10 @@ def _row_positions(
     """
     num_seqs = seq_lens.shape[0]
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
-    seq_id = jnp.searchsorted(query_start_loc[1:], tok, side="right").astype(jnp.int32)
+    method = "compare_all" if num_tokens <= _COMPARE_ALL_MAX_TOKENS else "scan"
+    seq_id = jnp.searchsorted(
+        query_start_loc[1:], tok, side="right", method=method
+    ).astype(jnp.int32)
     valid = tok < query_start_loc[-1]
 
     seq_id = jnp.minimum(seq_id, num_seqs - 1)

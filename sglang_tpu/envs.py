@@ -407,6 +407,14 @@ class TpuEnvs:
     # Wire dtype for DCP LSE-weighted attention reduce-scatter ("bf16" or "fp32").
     # LSE all-gather and weighting always stay in fp32.
     SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE = EnvStr("bf16")
+    # Sparse-MLA DCP8 output merge: fuse the LSE weighting and the attention
+    # output reduce-scatter into the TP8 hierarchical D2D + 2D torus butterfly
+    # Pallas kernel (kernels/dcp_hier_reduce_scatter.py, bf16 wire, fp32
+    # accumulation) when the DCP group spans the 8-rank world in rank order and
+    # the token count is <= SGLANG_TPU_DCP_HIER_RS_MAX_TOKENS (default 48 =
+    # bs<=12 verify at nextn=3, bs<=48 draft).
+    SGLANG_TPU_DCP_HIER_REDUCE_SCATTER = EnvBool(True)
+    SGLANG_TPU_DCP_HIER_RS_MAX_TOKENS = EnvInt(48)
     # Pin each scheduler's main thread to one CPU of its rank's set and keep its
     # other threads off that physical core (hooks/cpu_pinning.py).
     SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING = EnvBool(False)
