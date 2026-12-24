@@ -17,6 +17,7 @@
 """TPU-Friendly MLA Ragged Paged Attention kernel - GLM5.2 DeepSeek Sparse Attention."""
 
 import functools
+import os
 
 import jax
 import jax.numpy as jnp
@@ -37,6 +38,18 @@ DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE = 64
 DEFAULT_ATTENTION_KERNEL_BATCH_SIZE = 16
 # The native SparseCore gather's unit, which `topk_cap` must be a multiple of.
 GATHER_ATOM_ROWS = native_sc_gather.OCCURRENCES_PER_ATOM
+FP8_MAX = float(jnp.finfo(jnp.float8_e4m3fn).max)
+# FP8 QK/PV needs whole 8-bit sublane tiles of query rows (heads).
+FP8_QKPV_MIN_HEADS = 32
+
+
+def fp8_qkpv_enabled(num_q_heads: int, fp8_qkpv: bool | None) -> bool:
+    """FP8 QK/PV for a call with ``num_q_heads`` heads; None reads SGLANG_TPU_DSA_FP8_QK_PV."""
+    if fp8_qkpv is None:
+        from sglang_tpu.envs import envs
+
+        fp8_qkpv = envs.SGLANG_TPU_DSA_FP8_QK_PV.get()
+    return bool(fp8_qkpv) and num_q_heads % FP8_QKPV_MIN_HEADS == 0
 
 
 def cdiv(a, b):
@@ -509,6 +522,7 @@ def _attention_kernel(
     return_lse: bool = False,
     sparsecore_layout: bool = False,
     capped_windows: int | None = None,
+    fp8_qkpv: bool = False,
 ):
     # Capped mode (`capped_windows` = W set, SparseCore layout only): the
     # gathered buffers hold W windows of `bkv_sz` rows per token, window-major
@@ -588,7 +602,16 @@ def _attention_kernel(
         # block, so no FlashAttention running-max/rescale state (GLM-5.2 DSA
         # has no SWA or sinks). The step1/step2 split only interleaves VPU
         # and MXU work across batch entries.
-        s = jnp.einsum("nd,md->nm", q, kv, preferred_element_type=jnp.float32)
+        if fp8_qkpv:
+            # Per-row (head) scale: the row's max maps to the FP8 max.
+            qf = q.astype(jnp.float32)
+            q_amax = jnp.max(jnp.abs(qf), axis=1, keepdims=True)
+            q_scale = jnp.where(q_amax > 0, q_amax / FP8_MAX, 1.0)
+            q8 = jnp.clip(qf / q_scale, -FP8_MAX, FP8_MAX).astype(kv.dtype)
+            s = jnp.einsum("nd,md->nm", q8, kv, preferred_element_type=jnp.float32)
+            s *= q_scale
+        else:
+            s = jnp.einsum("nd,md->nm", q, kv, preferred_element_type=jnp.float32)
         s *= sm_scale
         if k_scale != 1.0:
             s *= k_scale
@@ -612,7 +635,13 @@ def _attention_kernel(
         kv,
         l_sum,
     ):
-        pv = jnp.einsum("nm,md->nd", p, kv, preferred_element_type=jnp.float32)
+        if fp8_qkpv:
+            # p <= 1 (the row max is subtracted), so FP8_MAX is the per-row scale.
+            p8 = jnp.clip(p * FP8_MAX, 0.0, FP8_MAX).astype(kv.dtype)
+            pv = jnp.einsum("nm,md->nd", p8, kv, preferred_element_type=jnp.float32)
+            pv *= 1.0 / FP8_MAX
+        else:
+            pv = jnp.einsum("nm,md->nd", p, kv, preferred_element_type=jnp.float32)
 
         # We use `k_scale` for the PV step as well since MLA uses a shared
         # compressed latent for k/v and k_scale ~= v_scale.
@@ -1076,6 +1105,9 @@ def prepare_outputs(
         "live_gather_all_chunks",
         "topk_cap",
         "gather_rope",
+        "kv_shards",
+        "fp8_qkpv",
+        "gather_ahead",
     ),
 )
 def sparse_ragged_paged_attention(
@@ -1109,6 +1141,10 @@ def sparse_ragged_paged_attention(
     live_gather_all_chunks: bool = True,
     topk_cap: int | None = None,
     gather_rope: bool = True,
+    kv_shards: tuple[int, int] | None = None,
+    kv_shard_role: jax.Array | None = None,
+    fp8_qkpv: bool | None = None,
+    gather_ahead: bool | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -1166,6 +1202,18 @@ def sparse_ragged_paged_attention(
       gather_rope: TensorCore layout only (ignored otherwise). False skips the
         rope cache in the gather and attends with zero rope keys; exact only
         when the queries' rope lane is identically zero (a model without rope).
+      kv_shards: ``(shards, group)`` for a cache sharded by page
+        (mla_sparse/kv_shard.py): ``page_indices`` holds allocator page ids,
+        this rank attends only the candidates whose page id is
+        ``kv_shard_role`` mod ``shards`` (at page id // shards), and ``group``
+        consecutive top-k entries share a page (the pooled indexer's pools).
+        Use with ``return_lse`` and merge the ranks' partials.
+      kv_shard_role: i32[1], this rank's role; a device value, so one program
+        serves every rank.
+      fp8_qkpv: native FP8 QK and PV (fp8_qkpv_enabled; None reads the env).
+      gather_ahead: TensorCore layout: chunk i + 1's SparseCore gather must finish
+        before chunk i's attention starts, so it runs under chunk i - 1's
+        (None reads SGLANG_TPU_DSA_GATHER_AHEAD).
 
     Returns:
       The output of attention, or `(output, lse)` when `return_lse` is set.
@@ -1253,6 +1301,7 @@ def sparse_ragged_paged_attention(
     page_size = cache_kv_nope.shape[1]
 
     _, num_q_heads, _ = q.shape
+    fp8_qkpv = fp8_qkpv_enabled(num_q_heads, fp8_qkpv)
 
     if topk_indices.dtype != jnp.int32 or topk_indices.ndim != 2:
         raise ValueError("topk_indices must be int32[num_tokens, topk]")
@@ -1282,6 +1331,8 @@ def sparse_ragged_paged_attention(
         cu_q_lens,
         page_size=page_size,
         total_num_pages=cache_kv_nope.shape[0],
+        kv_shards=kv_shards,
+        kv_shard_role=kv_shard_role,
     )
 
     # Rows the grid never reaches (padding past `batch_end`) keep this
@@ -1297,9 +1348,37 @@ def sparse_ragged_paged_attention(
         else None
     )
 
+    if gather_ahead is None:
+        from sglang_tpu.envs import envs
+
+        gather_ahead = envs.SGLANG_TPU_DSA_GATHER_AHEAD.get()
+    gather_ahead = gather_ahead and not sparsecore_layout and num_chunks > 1
+    gathered = {}
+
+    def chunk_bounds(i):
+        start = i * gather_and_attention_chunk_size
+        return start, min(start + gather_and_attention_chunk_size, q.shape[0])
+
+    def gather_chunk(i):
+        start, end = chunk_bounds(i)
+        return sparse_attention_chunk(
+            q, cache_kv_nope, cache_kv_rope, kv_lens, physical_indices, lse,
+            start_pos=start, end_pos=end, token_end=cu_q_lens[distribution[2]],
+            sm_scale=sm_scale, k_scale=k_scale,
+            attention_kernel_batch_size=attention_kernel_batch_size,
+            cache_layout=cache_layout, small_chunk_tokens=small_chunk_tokens,
+            small_chunk_batch_size=small_chunk_batch_size, topk_override=topk,
+            gather_rope=gather_rope, gather_only=True,
+        )  # fmt: skip
+
+    if gather_ahead:
+        gathered[0] = gather_chunk(0)
     for i in range(num_chunks):
-        start_pos = i * gather_and_attention_chunk_size
-        end_pos = min(start_pos + gather_and_attention_chunk_size, q.shape[0])
+        start_pos, end_pos = chunk_bounds(i)
+        if gather_ahead and i + 1 < num_chunks:
+            # Chunk i + 1's gather completes before chunk i's attention starts.
+            q, *nxt = jax.lax.optimization_barrier((q, *gather_chunk(i + 1)))
+            gathered[i + 1] = tuple(nxt)
         result = sparse_attention_chunk(
             q,
             cache_kv_nope,
@@ -1310,6 +1389,7 @@ def sparse_ragged_paged_attention(
             start_pos=start_pos,
             end_pos=end_pos,
             token_end=cu_q_lens[distribution[2]],
+            pregathered=gathered.pop(i, None),
             sm_scale=sm_scale,
             k_scale=k_scale,
             attention_kernel_batch_size=attention_kernel_batch_size,
@@ -1326,6 +1406,7 @@ def sparse_ragged_paged_attention(
             topk_cap=topk_cap,
             topk_override=topk,
             gather_rope=gather_rope,
+            fp8_qkpv=fp8_qkpv,
         )
         if return_lse:
             q, lse = result
@@ -1356,10 +1437,14 @@ def prepare_gather_indices(
     *,
     page_size: int,
     total_num_pages: int,
+    kv_shards: tuple[int, int] | None = None,
+    kv_shard_role: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Per-token valid top-k counts and flat cache row indices to gather.
 
     Depends only on the indexer output and the page table, not on the query.
+    With ``kv_shards`` (see sparse_ragged_paged_attention), only this rank's
+    candidates are kept, as a prefix in their order.
     """
     max_num_seqs = cu_q_lens.shape[0] - 1
     num_tokens, topk = topk_indices.shape
@@ -1385,6 +1470,9 @@ def prepare_gather_indices(
         page_ids = gather_page_ids(
             page_indices, seq_page_ids, seq_ids_segment, max_num_seqs
         )
+        if kv_shards is not None:
+            raise NotImplementedError("kv_shards is not enabled in this build")
+            kv_lens = jnp.sum(~is_padding, axis=-1)
 
         # Scatter "-1" padding across the cache to avoid read hot spots.
         scattered_page_ids = _spread(flat_element_index * 104729, total_num_pages)
@@ -1393,6 +1481,8 @@ def prepare_gather_indices(
         token_offset = jnp.where(is_padding, scattered_token_offset, token_offset)
         physical_indices = page_ids * page_size + token_offset
     else:
+        if kv_shards is not None:
+            raise ValueError("kv_shards needs page_indices: ownership is by page id")
         total_tokens = total_num_pages * page_size
         scattered_physical = _spread(flat_element_index * 15485863, total_tokens)
         physical_indices = jnp.where(is_padding, scattered_physical, topk_indices)
@@ -1604,6 +1694,9 @@ def sparse_attention_chunk(
     topk_cap: int | None = None,
     topk_override: int | None = None,
     gather_rope: bool = True,
+    fp8_qkpv: bool = False,
+    gather_only: bool = False,
+    pregathered: tuple[jax.Array, jax.Array] | None = None,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -1728,6 +1821,7 @@ def sparse_attention_chunk(
             return_lse=return_lse,
             sparsecore_layout=sparsecore_layout,
             capped_windows=capped_windows,
+            fp8_qkpv=fp8_qkpv,
         )
 
         scope_name = (
@@ -1736,6 +1830,21 @@ def sparse_attention_chunk(
         )
         if capped_windows is not None:
             scope_name += f"-capw_{capped_windows}"
+        if fp8_qkpv:
+            scope_name += "-fp8qkpv"
+        effective_vmem_limit_bytes = vmem_limit_bytes
+        decode_vmem_limit_mb = int(
+            os.environ.get("SGLANG_TPU_DSA_DECODE_VMEM_LIMIT_MB", "0")
+        )
+        if (
+            decode_vmem_limit_mb > 0
+            and batch_size <= 4
+            and num_q_heads <= 8
+            and capped_windows is None
+        ):
+            effective_vmem_limit_bytes = min(
+                vmem_limit_bytes, decode_vmem_limit_mb * 1024 * 1024
+            )
         num_prefetch = len(scalar_prefetches)
         kernel = jax.named_scope(scope_name)(
             pl.pallas_call(
@@ -1749,7 +1858,7 @@ def sparse_attention_chunk(
                 ),
                 compiler_params=pltpu.CompilerParams(
                     dimension_semantics=("arbitrary",),
-                    vmem_limit_bytes=vmem_limit_bytes,
+                    vmem_limit_bytes=effective_vmem_limit_bytes,
                     disable_bounds_checks=True,
                 ),
                 out_shape=(
@@ -1806,7 +1915,9 @@ def sparse_attention_chunk(
     # based on their lengths. For the sequences-segment below certain length,
     # we use a different kernel (dense attention and mask), for the rest of
     # sequences, we use this gather-and-attention kernel.
-    if topk_cap is not None:
+    if pregathered is not None:
+        gathered_nope_buffer, gathered_rope_buffer = pregathered
+    elif topk_cap is not None:
         # Window-major: window w of the chunk's top-k is rows [w*C, (w+1)*C)
         # of a [W*C, topk_cap] index array; window 0 is the plain `topk_cap`
         # slice. The live bound reaches the last window any gridded row needs
@@ -1895,6 +2006,8 @@ def sparse_attention_chunk(
             kv_cache_utils.TILE_LANE_BYTES,
         )
         gathered_rope_buffer = gathered_rope_buffer.reshape(chunk_size, topk, -1)
+    if gather_only:
+        return gathered_nope_buffer, gathered_rope_buffer
     # We treat each query token as a one independent sequence, attend to their
     # respective gathered kv tokens in the `gathered_kv_buffer`.
     # -1 in topk_indices is padded elements at the end of each row.
