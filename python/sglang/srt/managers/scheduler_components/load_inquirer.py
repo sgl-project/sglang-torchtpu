@@ -85,8 +85,10 @@ class SchedulerLoadInquirer:
             num_pending_tokens += req.seqlen - req.prefix_len - chunk_deduct
         return num_pending_tokens
 
-    def get_num_waiting_uncached_tokens(self) -> int:
-        """Estimate input tokens waiting for prefill compute."""
+    def get_num_waiting_uncached_tokens(self, lists=None) -> int:
+        """Estimate input tokens waiting for prefill compute. ``lists``, the
+        request lists when the caller has them, adds the requests a scheduler
+        extension set aside between two chunks of their prefill."""
         if self.disaggregation_mode == DisaggregationMode.DECODE:
             return 0
         waiting_queue_prefix_matched = self.waiting_queue_prefix_matched()
@@ -110,6 +112,8 @@ class SchedulerLoadInquirer:
         cr = self.get_chunked_req()
         if cr is not None:
             num_tokens += max(0, cr.seqlen - cr.prefix_len)
+        for req in (lists or {}).get(ListKind.DETACHED, ()):
+            num_tokens += max(0, req.seqlen - req.prefix_len)
         return num_tokens
 
     def get_loads(self) -> LoadSnapshot:
@@ -239,7 +243,7 @@ class SchedulerLoadInquirer:
             timestamp=time.time(),
             num_running_reqs=num_running_reqs,
             num_waiting_reqs=num_waiting_reqs,
-            num_waiting_uncached_tokens=self.get_num_waiting_uncached_tokens(),
+            num_waiting_uncached_tokens=self.get_num_waiting_uncached_tokens(lists),
             num_used_tokens=num_used_tokens,
             num_total_tokens=num_total_tokens,
             num_active_tokens=num_active_tokens,

@@ -111,6 +111,20 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             120,
         )
 
+    def test_requests_set_aside_between_chunks_count_as_waiting(self):
+        inquirer = self.make_inquirer(waiting_queue_prefix_matched=True)
+        detached = SimpleNamespace(seqlen=70, prefix_len=30)
+
+        self.assertEqual(
+            inquirer.get_num_waiting_uncached_tokens(
+                {ListKind.DETACHED: [detached], ListKind.WAITING: []}
+            ),
+            160,
+        )
+        self.assertEqual(
+            inquirer.get_num_waiting_uncached_tokens({ListKind.WAITING: []}), 120
+        )
+
     def test_storage_exclusion_is_clipped_to_uncached_prompt(self):
         for span, expected in (
             (None, 120),
