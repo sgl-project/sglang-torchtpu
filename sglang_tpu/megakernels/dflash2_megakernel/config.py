@@ -154,6 +154,7 @@ class DFlash2MKConfig:
     # Precision & verification mode
     weight_dtype: str = "fp8"  # "fp8" or "nvfp4"
     target_lm_dtype: str = "fp8"  # "fp8" or "bf16"
+    draft_lm_dtype: str = "fp8"  # "fp8" or "nvfp4" (Stage-4 draft LM head only)
     sampled: bool = True
     block_verification: bool = False
     simulate_mode: int = SIMULATE_OFF
@@ -199,6 +200,10 @@ class DFlash2MKConfig:
     @property
     def bf16_tlm(self) -> bool:
         return self.target_lm_dtype == "bf16"
+
+    @property
+    def fp4_dlm(self) -> bool:
+        return self.draft_lm_dtype == "nvfp4"
 
     @property
     def sc_rows(self) -> int:
@@ -308,6 +313,22 @@ class DFlash2MKConfig:
             raise ValueError(
                 f"target_lm_dtype must be 'fp8' or 'bf16', got {self.target_lm_dtype!r}"
             )
+        if self.draft_lm_dtype not in ("fp8", "nvfp4"):
+            raise ValueError(
+                f"draft_lm_dtype must be 'fp8' or 'nvfp4', got {self.draft_lm_dtype!r}"
+            )
+        if self.use_fp4 and 2 * (self.il // NVFP4_QBLOCK) > 32:
+            raise ValueError(
+                f"NVFP4 coalesced wd scale rows 2 * ({self.il} // {NVFP4_QBLOCK}) "
+                f"exceed 32-row s_ring capacity"
+            )
+        if self.fp4_dlm and (
+            self.hidden % NVFP4_QBLOCK != 0 or self.hidden // NVFP4_QBLOCK > 32
+        ):
+            raise ValueError(
+                f"NVFP4 Stage-4 draft LM head requires hidden ({self.hidden}) divisible "
+                f"by {NVFP4_QBLOCK} with at most 32 qblocks"
+            )
         if self.simulate_mode not in (
             SIMULATE_OFF,
             SIMULATE_FIXED,
@@ -415,9 +436,9 @@ def scratch_vmem_bytes(cfg: DFlash2MKConfig) -> int:
     # VMEM <-> SMEM scalar bridge (out_step lives in SMEM)
     total += TPU_SUBLANES * TPU_LANES * 4  # tmp_i32_v
     # Quantization scale tables
-    if cfg.use_fp4:
+    if cfg.use_fp4 or cfg.fp4_dlm:
         total += WEIGHT_RING_SLOTS * 32 * 1024 * 2  # s_ring bf16 (256 KiB)
-    else:
+    if not cfg.use_fp4:
         total += cfg.sc_rows * cfg.hl * 4  # sc_v f32 (~640 KiB)
     return total
 
@@ -441,6 +462,8 @@ def weight_keys_for_config(cfg: DFlash2MKConfig) -> tuple[str, ...]:
     ]
     if cfg.bf16_tlm:
         keys.append("lm_bf16")
+    if cfg.fp4_dlm:
+        keys.extend(["lm_fp4", "lm_fp4_s"])
     if cfg.use_fp4:
         keys.extend(
             [

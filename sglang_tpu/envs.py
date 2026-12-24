@@ -485,6 +485,10 @@ class TpuEnvs:
     # Weight dtype for the fused target verify lm_head inside the DFlash2 megakernel:
     # "fp8" (default, reuses TpuFp8LmHeadMethod buffers when present) or "bf16".
     SGLANG_TPU_DFLASH2_MK_TARGET_LM_DTYPE = EnvStr("fp8")
+    # Weight dtype for the fused Stage-4 draft lm_head inside the DFlash2 megakernel:
+    # "fp8" (default, reuses Stage-1 lm_fp8) or "nvfp4" (E2M1FN, qblock=256; halves
+    # Stage-4 LM head HBM traffic while keeping Stage-1 target verify strictly lossless).
+    SGLANG_TPU_DFLASH2_MK_DRAFT_LM_DTYPE = EnvStr("fp8")
     # DFLASH under decode context parallelism (pallas_tpu_mla_sparse, the
     # experimental spec worker): target verify runs on the sparse MLA DCP
     # path, and the draft runs without DCP over an unsharded KV pool. Off

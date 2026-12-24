@@ -214,6 +214,7 @@ def build_dflash2_kernel(
 
     use_fp4 = cfg.use_fp4
     bf16_tlm = cfg.bf16_tlm
+    fp4_dlm = cfg.fp4_dlm
     sampled = cfg.sampled
     block_ver = cfg.block_verification
     sim_mode = cfg.simulate_mode
@@ -320,12 +321,12 @@ def build_dflash2_kernel(
         scratch.append(
             ("h_proj_v", pltpu.VMEM((R_DRAFT + TPU_SUBLANES, SEL_RANK), jnp.float32))
         )
-    if use_fp4:
+    if use_fp4 or fp4_dlm:
         scratch.append(
             ("s_ring", pltpu.VMEM((WEIGHT_RING_SLOTS, 32, 1024), jnp.bfloat16))
         )
         scratch.append(("s_sems", pltpu.SemaphoreType.DMA((WEIGHT_RING_SLOTS,))))
-    else:
+    if not use_fp4:
         scratch.append(("sc_v", pltpu.VMEM((cfg.sc_rows, HL), jnp.float32)))
 
     s_names = [n for n, _ in scratch]
@@ -495,13 +496,15 @@ def build_dflash2_kernel(
                 s_blk_base = -1
                 for g_i in range(n_blocks):
                     sg = s_row_off + g_i
-                    bbase = (sg // 8) * 8
+                    # 16-row bf16 dynamic slice aligns to TPU7x bf16 VMEM tiles
+                    # and halves s_ring loads across K=8192 (32 blocks -> 2 loads).
+                    bbase = (sg // 16) * 16
                     if bbase != s_blk_base or s_blk is None:
                         s_blk = S["s_ring"][
-                            slot, pl.ds(bbase, 8), pl.ds(n0, tn)
+                            slot, pl.ds(bbase, 16), pl.ds(n0, tn)
                         ].astype(jnp.float32)
                         s_blk_base = bbase
-                    s_row = s_blk[sg % 8 : sg % 8 + 1, :]
+                    s_row = s_blk[sg % 16 : sg % 16 + 1, :]
                     w_f8 = pltpu.bitcast(
                         w_ring[slot, pl.ds(k_word_off + g_i * bw, bw), pl.ds(n0, tn)],
                         jnp.float4_e2m1fn,
@@ -834,7 +837,7 @@ def build_dflash2_kernel(
             row_mask: jax.Array,
             n_rows: int,
             h_for_fallback: jax.Array,
-            use_bf16_lm: bool,
+            lm_dtype: str,
         ):
             """One-time Bitonic merge of M per-lane arrays + exact overflow certificate."""
             vs, is_, v_next = state
@@ -880,7 +883,7 @@ def build_dflash2_kernel(
                     jax.lax.fori_loop(0, LM_CHUNKS, _fb_cached, None)
                 else:
                     # Cold path (~1e-9): re-stream LM head through w_ring with 0 extra VMEM.
-                    if use_bf16_lm:
+                    if lm_dtype == "bf16":
                         lm_bf32_fb = w["lm_bf16"].bitcast(jnp.uint32)
 
                         def _fb_bf16(c, _):
@@ -908,6 +911,28 @@ def build_dflash2_kernel(
                             return None
 
                         jax.lax.fori_loop(0, LM_CHUNKS, _fb_bf16, None)
+                    elif lm_dtype == "nvfp4":
+                        lm_fp4_fb = w["lm_fp4"].bitcast(jnp.uint32)
+
+                        def _fb_fp4(c, _):
+                            _wait_w(_start_fp4(0, lm_fp4_fb.at[c], w["lm_fp4_s"].at[c]))
+                            lg = _dot_fp4(h_for_fallback, 0, HIDDEN, LM_TILE_COLS)
+                            valid = row_mask & (
+                                (c * LM_TILE_COLS + iota_1024) < num_org_vocab
+                            )
+                            lg = jnp.where(valid, lg, jnp.float32(-1e30))
+                            nv, ni = _bitonic_merge_8tiles(
+                                lg,
+                                S["topk_v"][pl.ds(0, n_rows)],
+                                S["topk_i"][pl.ds(0, n_rows)],
+                                c * LM_TILE_COLS,
+                                n_rows,
+                            )
+                            S["topk_v"][pl.ds(0, n_rows)] = nv
+                            S["topk_i"][pl.ds(0, n_rows)] = ni
+                            return None
+
+                        jax.lax.fori_loop(0, LM_CHUNKS, _fb_fp4, None)
                     else:
                         lm_f8_fb = w["lm_fp8"].bitcast(jnp.uint32)
 
@@ -983,7 +1008,8 @@ def build_dflash2_kernel(
             else:
                 lm_f8_e = w["lm_fp8"].bitcast(jnp.uint32)
                 _start_w(0, lm_f8_e.at[0])
-                _start_w(1, lm_f8_e.at[1])
+                if LM_CHUNKS > 1:
+                    _start_w(1, lm_f8_e.at[1])
         elif N_GROUPS == 1 and external_verify and BS == 1:
             slot0 = req_meta_s[0, 0]
             pos0 = jnp.clip(req_meta_s[0, 1], jnp.int32(0), jnp.int32(MAX_POS - Q))
@@ -1384,7 +1410,8 @@ def build_dflash2_kernel(
                         else:
                             lm_f8_g = w["lm_fp8"].bitcast(jnp.uint32)
                             _start_w(0, lm_f8_g.at[0])
-                            _start_w(1, lm_f8_g.at[1])
+                            if LM_CHUNKS > 1:
+                                _start_w(1, lm_f8_g.at[1])
                         c_th.wait()
 
                     t_hid = S["thid_v"][...]
@@ -1817,7 +1844,7 @@ def build_dflash2_kernel(
                             q_row_mask,
                             R_CHUNK,
                             t_hid,
-                            bf16_tlm,
+                            "bf16" if bf16_tlm else "fp8",
                         )
 
                         if BS > 1:
@@ -3374,9 +3401,16 @@ def build_dflash2_kernel(
                         w["s_wq"].at[l_i + 1] if use_fp4 else None,
                     )
                 else:
-                    lm_f8_32 = w["lm_fp8"].bitcast(jnp.uint32)
-                    _start_w(0, lm_f8_32.at[0])
-                    _start_w(1, lm_f8_32.at[1])
+                    if fp4_dlm:
+                        lm_fp4_32 = w["lm_fp4"].bitcast(jnp.uint32)
+                        _start_fp4(0, lm_fp4_32.at[0], w["lm_fp4_s"].at[0])
+                        if LM_CHUNKS > 1:
+                            _start_fp4(1, lm_fp4_32.at[1], w["lm_fp4_s"].at[1])
+                    else:
+                        lm_f8_32 = w["lm_fp8"].bitcast(jnp.uint32)
+                        _start_w(0, lm_f8_32.at[0])
+                        if LM_CHUNKS > 1:
+                            _start_w(1, lm_f8_32.at[1])
                 resid = _ag_hid(hid_slot, resid_l)
                 hid_slot ^= 1
 
@@ -3412,23 +3446,62 @@ def build_dflash2_kernel(
                 h_slots = jnp.concatenate(slot_parts, axis=0)
 
             gamma_row_mask = iota_rd < (B_TILE * GAMMA)
-            lm_f8_32 = w["lm_fp8"].bitcast(jnp.uint32)
+            if fp4_dlm:
+                lm_fp4_32 = w["lm_fp4"].bitcast(jnp.uint32)
+                lm_fp4_rows = HIDDEN // NVFP4_PACK
+                lm_fp4_s_rows = HIDDEN // NVFP4_QBLOCK
 
-            def _dlm_step(c, state):
-                s = jnp.bitwise_and(c, 3)
-                ns = jnp.bitwise_and(c + 2, 3)
+                def _dlm_step(c, state):
+                    s = jnp.bitwise_and(c, 3)
+                    ns = jnp.bitwise_and(c + 2, 3)
 
-                @pl.when(c + 2 < LM_CHUNKS)
-                def _():
-                    _start_w(ns, lm_f8_32.at[c + 2])
+                    @pl.when(c + 2 < LM_CHUNKS)
+                    def _():
+                        _start_fp4(ns, lm_fp4_32.at[c + 2], w["lm_fp4_s"].at[c + 2])
 
-                pltpu.make_async_copy(lm_f8_32.at[c], w_ring.at[s], w_sems.at[s]).wait()
-                logits = _dot_fp8(h_slots, s, HIDDEN, 1024, _lm_sc_dyn(c))
-                valid = gamma_row_mask & (
-                    (c * LM_TILE_COLS + iota_1024) < num_org_vocab
-                )
-                logits = jnp.where(valid, logits, jnp.float32(-1e30))
-                return _lane_topm_update(logits, state, c, c * LM_TILE_COLS, R_DRAFT, 3)
+                    pltpu.make_async_copy(
+                        lm_fp4_32.at[c],
+                        w_ring.at[s, pl.ds(0, lm_fp4_rows), pl.ds(0, LM_TILE_COLS)],
+                        w_sems.at[s],
+                    ).wait()
+                    pltpu.make_async_copy(
+                        w["lm_fp4_s"].at[c],
+                        S["s_ring"].at[
+                            s, pl.ds(0, lm_fp4_s_rows), pl.ds(0, LM_TILE_COLS)
+                        ],
+                        S["s_sems"].at[s],
+                    ).wait()
+                    logits = _dot_fp4(h_slots, s, HIDDEN, LM_TILE_COLS)
+                    valid = gamma_row_mask & (
+                        (c * LM_TILE_COLS + iota_1024) < num_org_vocab
+                    )
+                    logits = jnp.where(valid, logits, jnp.float32(-1e30))
+                    return _lane_topm_update(
+                        logits, state, c, c * LM_TILE_COLS, R_DRAFT, 3
+                    )
+
+            else:
+                lm_f8_32 = w["lm_fp8"].bitcast(jnp.uint32)
+
+                def _dlm_step(c, state):
+                    s = jnp.bitwise_and(c, 3)
+                    ns = jnp.bitwise_and(c + 2, 3)
+
+                    @pl.when(c + 2 < LM_CHUNKS)
+                    def _():
+                        _start_w(ns, lm_f8_32.at[c + 2])
+
+                    pltpu.make_async_copy(
+                        lm_f8_32.at[c], w_ring.at[s], w_sems.at[s]
+                    ).wait()
+                    logits = _dot_fp8(h_slots, s, HIDDEN, 1024, _lm_sc_dyn(c))
+                    valid = gamma_row_mask & (
+                        (c * LM_TILE_COLS + iota_1024) < num_org_vocab
+                    )
+                    logits = jnp.where(valid, logits, jnp.float32(-1e30))
+                    return _lane_topm_update(
+                        logits, state, c, c * LM_TILE_COLS, R_DRAFT, 3
+                    )
 
             t16_state = jax.lax.fori_loop(
                 0, LM_CHUNKS, _dlm_step, _lane_topm_init(R_DRAFT, 3)
@@ -3440,7 +3513,12 @@ def build_dflash2_kernel(
                 cp_sp1 = _start_w(1, sp_u32.at[1])
 
             top_v_l, top_i_l = _lane_topm_finalize(
-                t16_state, SEL_TOPK, gamma_row_mask, R_DRAFT, h_slots, False
+                t16_state,
+                SEL_TOPK,
+                gamma_row_mask,
+                R_DRAFT,
+                h_slots,
+                "nvfp4" if fp4_dlm else "fp8",
             )
 
             if BS > 1:
@@ -3764,7 +3842,7 @@ def build_dflash2_kernel(
     step_out_specs = [smem] + [hbm] * (len(step_out_shapes) - 1)
     tag = (
         f"dflash2_{'seed' if seed_only else 'step'}"
-        f"_{cfg.weight_dtype}_{cfg.target_lm_dtype}"
+        f"_{cfg.weight_dtype}_{cfg.target_lm_dtype}_{cfg.draft_lm_dtype}"
         f"_{'s' if sampled else 'g'}{'_bv' if block_ver else ''}"
         f"{'_ev' if external_verify else ''}"
         f"_b{BS}_q{Q}"

@@ -941,6 +941,7 @@ class DFlash2Megakernel(nn.Module):
         self.n_caps = int(meta["n_caps"])
         self.weight_dtype = str(meta["weight_dtype"])
         self.target_lm_dtype = str(meta["target_lm_dtype"])
+        self.draft_lm_dtype = str(meta.get("draft_lm_dtype", "fp8"))
         self.use_fp4 = self.weight_dtype == "nvfp4"
 
         probe_cfg = self.config_for(bs=1, q=8, sampled=False)
@@ -1126,12 +1127,16 @@ class DFlash2Megakernel(nn.Module):
         target_lm_dtype = (
             tpu_envs.SGLANG_TPU_DFLASH2_MK_TARGET_LM_DTYPE.get().strip().lower()
         )
+        draft_lm_dtype = (
+            tpu_envs.SGLANG_TPU_DFLASH2_MK_DRAFT_LM_DTYPE.get().strip().lower()
+        )
         weights, meta = pack_dflash2_weights(
             draft_model,
             target_model,
             mask_token_id=mask_token_id,
             weight_dtype=weight_dtype,
             target_lm_dtype=target_lm_dtype,
+            draft_lm_dtype=draft_lm_dtype,
             tp_rank=parallel.tp_rank,
             tp_size=parallel.tp_size,
         )
@@ -1155,9 +1160,11 @@ class DFlash2Megakernel(nn.Module):
         )
         logger.info(
             "DFlash2 Pallas megakernel ready: weight_dtype=%s target_lm_dtype=%s "
-            "max_reqs=%d window=%d (%.2f GiB packed weights + %.2f GiB state per rank)",
+            "draft_lm_dtype=%s max_reqs=%d window=%d "
+            "(%.2f GiB packed weights + %.2f GiB state per rank)",
             weight_dtype,
             target_lm_dtype,
+            draft_lm_dtype,
             max_reqs,
             mk.window,
             extra_bytes / 2**30,
@@ -1211,6 +1218,7 @@ class DFlash2Megakernel(nn.Module):
             max_reqs=self.max_reqs,
             weight_dtype=self.weight_dtype,
             target_lm_dtype=self.target_lm_dtype,
+            draft_lm_dtype=self.draft_lm_dtype,
             sampled=bool(sampled),
             block_verification=(
                 self.block_verification
@@ -1270,7 +1278,7 @@ class DFlash2Megakernel(nn.Module):
         state0 = 4 + n_w
         tag = (
             f"dflash2_{'seed' if cfg.seed_only else 'step'}"
-            f"_{cfg.weight_dtype}_{cfg.target_lm_dtype}"
+            f"_{cfg.weight_dtype}_{cfg.target_lm_dtype}_{cfg.draft_lm_dtype}"
             f"_{'s' if cfg.sampled else 'g'}{'_bv' if cfg.block_verification else ''}"
             f"{'_ev' if cfg.external_verify else ''}"
             f"_sim{cfg.simulate_mode}_b{cfg.bs}_q{cfg.q}"

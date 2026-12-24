@@ -299,15 +299,32 @@ def pack_lm_head_weights(
     Args:
       lm_head: Target ``ParallelLMHead`` (already unwrapped from LoRA).
       target_lm_dtype: ``"fp8"`` or ``"bf16"`` (for Stage 1 target projection; Stage 4
-        draft projection always uses the FP8 table).
+        draft projection uses the FP8 table unless ``draft_lm_dtype="nvfp4"``).
 
     Returns:
       Tuple ``(lm_fp8 [C, H, 1024], lm_fp8_s [S_rows, 1024], lm_bf16 [C, 2, H//2, 1024] | None,
       vocab_start, num_org_vocab, vocab_pad)``.
     """
     shard = getattr(lm_head, "shard_indices", None)
-    w_bf16 = lm_head.weight.detach()
-    v_rows, hidden = int(w_bf16.shape[0]), int(w_bf16.shape[1])
+    w_param = getattr(lm_head, "weight", None)
+    has_fp8 = hasattr(lm_head, "fp8_w8k") and hasattr(lm_head, "fp8_scale")
+    if w_param is not None:
+        w_bf16 = w_param.detach()
+        v_rows, hidden = int(w_bf16.shape[0]), int(w_bf16.shape[1])
+        device = w_bf16.device
+    elif has_fp8:
+        w_bf16 = None
+        hidden, v_rows = int(lm_head.fp8_w8k.shape[0]), int(lm_head.fp8_w8k.shape[1])
+        device = lm_head.fp8_w8k.device
+    else:
+        raise AttributeError(
+            "lm_head must expose either 'weight' or ('fp8_w8k', 'fp8_scale')"
+        )
+    if target_lm_dtype == "bf16" and w_bf16 is None:
+        raise ValueError(
+            "target_lm_dtype='bf16' requires lm_head.weight, but only FP8 buffers "
+            "(fp8_w8k, fp8_scale) are present"
+        )
     if shard is not None:
         vocab_start = int(shard.org_vocab_start_index)
         num_org_vocab = int(shard.num_org_elements)
@@ -318,9 +335,8 @@ def pack_lm_head_weights(
     lm_chunks = math.ceil(num_org_vocab / LM_TILE_COLS)
     vocab_pad = lm_chunks * LM_TILE_COLS
     lm_s_rows = ((lm_chunks + TPU_SUBLANES - 1) // TPU_SUBLANES) * TPU_SUBLANES
-    device = w_bf16.device
 
-    if hasattr(lm_head, "fp8_w8k") and hasattr(lm_head, "fp8_scale"):
+    if has_fp8:
         w8k_src = lm_head.fp8_w8k[:, :num_org_vocab]
         sc_src = lm_head.fp8_scale[:, :num_org_vocab].float()
         if vocab_pad > num_org_vocab:
@@ -403,6 +419,96 @@ def pack_lm_head_weights(
         )
 
     return lm_fp8, lm_fp8_s, lm_bf16, vocab_start, num_org_vocab, vocab_pad
+
+
+def pack_draft_lm_head_nvfp4(
+    lm_head: nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack a ``ParallelLMHead`` shard into chunked NVFP4 for Stage-4 draft logits.
+
+    Quantizes each ``LM_TILE_COLS`` (1024) vocab column slab along ``K = hidden`` with
+    ``qblock = 256`` (matching ``_dot_fp4`` in ``kernel.py``). Padded tail columns in
+    ``[num_org_vocab, vocab_pad)`` are explicitly zero-filled in both nibbles and scales.
+
+    Args:
+      lm_head: Target ``ParallelLMHead`` (already unwrapped from LoRA).
+
+    Returns:
+      Tuple ``(lm_fp4 [LM_CHUNKS, hidden // 8, 1024] int32,
+      lm_fp4_s [LM_CHUNKS, hidden // 256, 1024] bfloat16)``.
+    """
+    shard = getattr(lm_head, "shard_indices", None)
+    w_param = getattr(lm_head, "weight", None)
+    if w_param is not None:
+        w_bf16 = w_param.detach()
+        v_rows, hidden = int(w_bf16.shape[0]), int(w_bf16.shape[1])
+        device = w_bf16.device
+    elif hasattr(lm_head, "fp8_w8k") and hasattr(lm_head, "fp8_scale"):
+        w_bf16 = None
+        hidden, v_rows = int(lm_head.fp8_w8k.shape[0]), int(lm_head.fp8_w8k.shape[1])
+        device = lm_head.fp8_w8k.device
+    else:
+        raise AttributeError(
+            "lm_head must expose either 'weight' or ('fp8_w8k', 'fp8_scale')"
+        )
+    num_org_vocab = int(shard.num_org_elements) if shard is not None else v_rows
+    lm_chunks = math.ceil(num_org_vocab / LM_TILE_COLS)
+
+    q_chunks: list[torch.Tensor] = []
+    s_chunks: list[torch.Tensor] = []
+    for c in range(lm_chunks):
+        v0 = c * LM_TILE_COLS
+        v1 = min(v0 + LM_TILE_COLS, num_org_vocab)
+        n_valid = v1 - v0
+        if w_bf16 is not None:
+            w_kn = w_bf16[v0:v1].t().contiguous()
+        else:
+            w_kn = (
+                lm_head.fp8_w8k[:, v0:v1].float() * lm_head.fp8_scale[:, v0:v1].float()
+            ).contiguous()
+        if not bool(torch.isfinite(w_kn).all()):
+            raise ValueError(
+                f"Non-finite values in lm_head weights while packing NVFP4 chunk {c}"
+            )
+        qc, sc = quantize_nvfp4_block(w_kn, qblock=NVFP4_QBLOCK)
+        if n_valid < LM_TILE_COLS:
+            pad_c = LM_TILE_COLS - n_valid
+            qc = torch.cat(
+                [
+                    qc,
+                    torch.zeros(
+                        (hidden // NVFP4_PACK, pad_c),
+                        dtype=torch.int32,
+                        device=device,
+                    ),
+                ],
+                dim=1,
+            )
+            sc = torch.cat(
+                [
+                    sc,
+                    torch.zeros(
+                        (hidden // NVFP4_QBLOCK, pad_c),
+                        dtype=torch.bfloat16,
+                        device=device,
+                    ),
+                ],
+                dim=1,
+            )
+        q_chunks.append(qc)
+        s_chunks.append(sc)
+
+    lm_fp4 = (
+        torch.stack(q_chunks, dim=0)
+        .contiguous()
+        .clone(memory_format=torch.contiguous_format)
+    )
+    lm_fp4_s = (
+        torch.stack(s_chunks, dim=0)
+        .contiguous()
+        .clone(memory_format=torch.contiguous_format)
+    )
+    return lm_fp4, lm_fp4_s
 
 
 def pack_embed_weights(
@@ -505,6 +611,7 @@ def pack_dflash2_weights(
     mask_token_id: int,
     weight_dtype: str = "fp8",
     target_lm_dtype: str = "fp8",
+    draft_lm_dtype: str = "fp8",
     tp_rank: int = 0,
     tp_size: int = 8,
     all_gather_fn=None,
@@ -518,6 +625,7 @@ def pack_dflash2_weights(
       mask_token_id: Resolved DFlash mask token ID.
       weight_dtype: Draft projection quantization: ``"fp8"`` or ``"nvfp4"``.
       target_lm_dtype: Target LM head precision: ``"fp8"`` or ``"bf16"``.
+      draft_lm_dtype: Stage-4 draft LM head precision: ``"fp8"`` or ``"nvfp4"``.
       tp_rank: Local TP rank.
       tp_size: TP world size (must be 8 for serving).
       all_gather_fn: Optional TP all-gather hook for CPU tests.
@@ -535,6 +643,8 @@ def pack_dflash2_weights(
         raise ValueError(f"Unsupported weight_dtype={weight_dtype!r}")
     if target_lm_dtype not in ("fp8", "bf16"):
         raise ValueError(f"Unsupported target_lm_dtype={target_lm_dtype!r}")
+    if draft_lm_dtype not in ("fp8", "nvfp4"):
+        raise ValueError(f"Unsupported draft_lm_dtype={draft_lm_dtype!r}")
 
     cfg = draft_model.config
     n_layers = len(draft_model.layers)
@@ -585,6 +695,9 @@ def pack_dflash2_weights(
     lm_head = unwrap_lora_layer(target_model.lm_head)
     lm_fp8, lm_fp8_s, lm_bf16, vocab_start, num_org_vocab, vocab_pad = (
         pack_lm_head_weights(lm_head, target_lm_dtype=target_lm_dtype)
+    )
+    lm_fp4, lm_fp4_s = (
+        pack_draft_lm_head_nvfp4(lm_head) if draft_lm_dtype == "nvfp4" else (None, None)
     )
     embed_w, mask_emb, emb_start, emb_num, embed_norm_eps = pack_embed_weights(
         draft_model.embed_tokens,
@@ -784,6 +897,9 @@ def pack_dflash2_weights(
     }
     if lm_bf16 is not None:
         weights["lm_bf16"] = lm_bf16
+    if lm_fp4 is not None and lm_fp4_s is not None:
+        weights["lm_fp4"] = lm_fp4
+        weights["lm_fp4_s"] = lm_fp4_s
 
     if weight_dtype == "fp8":
         sc_rows = sc_total_rows(n_layers, n_wgu, tp_size)
@@ -1020,6 +1136,7 @@ def pack_dflash2_weights(
         "draft_softcap": draft_softcap,
         "weight_dtype": weight_dtype,
         "target_lm_dtype": target_lm_dtype,
+        "draft_lm_dtype": draft_lm_dtype,
         # Per-rank SMEM scalars (may differ across TP ranks under uneven vocab shards).
         "tp_rank": tp_rank,
         "tp_size": tp_size,
