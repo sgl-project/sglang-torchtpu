@@ -66,8 +66,8 @@ def _case(rng, batch_size, page_size, extend_choices):
     return prefix, seq, last_loc, free_pages
 
 
-@pytest.mark.parametrize("page_size", [1, 2, 8, 16, 32, 64])
-@pytest.mark.parametrize("batch_size", [0, 1, 2, 7, 48, 64])
+@pytest.mark.parametrize("page_size", [1, 2, 8, 16, 32, 64, 256])
+@pytest.mark.parametrize("batch_size", [0, 1, 2, 7, 32, 33, 48, 64])
 def test_matches_reference_random(page_size: int, batch_size: int) -> None:
     rng = random.Random(page_size * 1000 + batch_size)
     extend_choices = [
@@ -148,6 +148,55 @@ def test_multi_token_extension_page_32() -> None:
     assert torch.equal(
         _vectorized(prefix, seq, last_loc, free_pages, page_size), expected
     )
+
+
+@pytest.mark.parametrize("out_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("contiguous_out", [True, False])
+@pytest.mark.parametrize("batch_size", [1, 32, 33])
+def test_small_bs_fast_path_dtypes_and_out_layout(
+    out_dtype: torch.dtype, contiguous_out: bool, batch_size: int
+) -> None:
+    """Fast path (bs <= 32) and general path match reference across dtypes,
+    non-contiguous output views, and trailing sentinel preservation."""
+    rng = random.Random(batch_size * 31 + (1 if contiguous_out else 0))
+    page_size = 16
+    prefix, seq, last_loc, free_pages = _case(
+        rng, batch_size, page_size, [0, 1, 7, 16, 35]
+    )
+    total = int((seq - prefix).sum())
+    sentinel = -99
+    if contiguous_out:
+        buf = torch.full((total + 5,), sentinel, dtype=out_dtype)
+        out = buf[:total]
+    else:
+        buf = torch.full(((total + 5) * 2,), sentinel, dtype=out_dtype)
+        out = buf[::2][:total]
+
+    alloc_extend_vectorized_cpu(prefix, seq, last_loc, free_pages, out, page_size)
+    expected = _reference(prefix, seq, last_loc, free_pages, page_size).to(out_dtype)
+    assert torch.equal(out, expected)
+    if contiguous_out:
+        assert bool((buf[total:] == sentinel).all())
+    else:
+        assert bool((buf[1::2] == sentinel).all())
+        assert bool((buf[::2][total:] == sentinel).all())
+
+
+def test_decode_prealloc_600k_single_request_matches_reference() -> None:
+    """Single-request 600k-token pre-alloc matches naive reference exactly."""
+    page_size = 256
+    prefix = torch.tensor([137], dtype=torch.int32)
+    seq = torch.tensor([600_137], dtype=torch.int32)
+    last_loc = torch.tensor([10 * page_size + 136], dtype=torch.int32)
+    num_new_pages = int(
+        (
+            (seq + page_size - 1) // page_size - (prefix + page_size - 1) // page_size
+        ).sum()
+    )
+    free_pages = torch.arange(100, 100 + num_new_pages * 2, 2, dtype=torch.int32)
+    actual = _vectorized(prefix, seq, last_loc, free_pages, page_size)
+    expected = _reference(prefix, seq, last_loc, free_pages, page_size)
+    assert torch.equal(actual, expected)
 
 
 if __name__ == "__main__":
