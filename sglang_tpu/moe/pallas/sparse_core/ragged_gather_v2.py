@@ -1,7 +1,9 @@
 # Ported from tpu-inference (https://github.com/vllm-project/tpu-inference)
 #   tpu_inference/kernels/sparse_core/ragged_gather_v2.py @ 4367dcff1 (2026-07-19).
 # Local changes: input rows are padded to the 32-bit packing; an odd row count
-# failed at trace time (neither tpu-inference nor vllm-torchtpu pads).
+# failed at trace time (neither tpu-inference nor vllm-torchtpu pads). Keep pl.kernel:
+# core_map_helper.kernel aliases a `lax.empty` output operand, which XLA may copy
+# before each call in a large graph (0.87 ms per bf16[65536, 6144] dispatch on tpu7x).
 
 import functools
 

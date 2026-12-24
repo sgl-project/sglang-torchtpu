@@ -560,6 +560,8 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         attn_tp_size: int,
         cp_align_size: int,
     ) -> tuple[list[int], list[int]]:
+        if __import__("os").environ.get("SGLANG_TPU_DP_NO_ATTN_TP_ALIGN", "0") == "1":
+            attn_tp_size = 1
         (
             global_num_tokens,
             global_num_tokens_for_logprob,
@@ -1515,20 +1517,27 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         forward_batch.extend_seq_lens_cpu = [int(num_tokens)]
         forward_batch.extend_logprob_start_lens_cpu = [0]
         forward_batch.batch_size = 1
-        forward_batch.input_ids = torch.zeros(
-            num_tokens, dtype=forward_batch.input_ids.dtype, device=device
-        )
-        forward_batch.positions = torch.arange(
-            num_tokens, dtype=torch.int64, device=device
-        )
+        spread = tpu_envs.SGLANG_TPU_DP_IDLE_EXTEND_SPREAD_IDS.get()
+        # Host-built per-token tensors upload without an eager device program.
+        build_device = "cpu" if spread else device
+        positions = torch.arange(num_tokens, dtype=torch.int64, device=build_device)
+        if spread:
+            vocab = int(self.model_runner.model_config.vocab_size)
+            input_ids = (positions * 7919 % vocab).to(forward_batch.input_ids.dtype)
+        else:
+            input_ids = torch.zeros(
+                num_tokens, dtype=forward_batch.input_ids.dtype, device=device
+            )
+        forward_batch.input_ids = input_ids.to(device, non_blocking=True)
+        forward_batch.positions = positions.to(device, non_blocking=True)
         if isinstance(forward_batch.out_cache_loc, torch.Tensor):
             forward_batch.out_cache_loc = torch.zeros(
                 num_tokens,
                 # Scheduler idle batches carry empty int64 locations even when
                 # the live allocator and precompiled extend graph use int32.
                 dtype=self._dummy_out_cache_loc_dtype(forward_batch.forward_mode),
-                device=device,
-            )
+                device=build_device,
+            ).to(device, non_blocking=True)
         if isinstance(forward_batch.req_pool_indices, torch.Tensor):
             pool_dtype = forward_batch.req_pool_indices.dtype
             forward_batch.req_pool_indices = torch.zeros(
@@ -1662,8 +1671,9 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
 
         compile_items = [
-            (num_tokens, bs, mode, "plain", logits_output_mode)
+            (num_tokens, bs, mode, variant, logits_output_mode)
             for num_tokens, bs, mode in compile_cases
+            for variant in self._extend_serving_variants()
             for logits_output_mode in self._warmup_logits_output_modes(bs)
         ]
         cp_items = self._extend_cp_compile_items()
@@ -1964,17 +1974,21 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 out = call_with_reserved_frame_stack(entry.forward, *args, **kwargs)
             if isinstance(out, PendingCall):
                 return out.then(
-                    lambda result: _materialize_out(
-                        result,
-                        forward_attn_backend,
-                        self.model_runner.token_to_kv_pool,
-                    )
+                    lambda result: (
+                        _materialize_out(
+                            result,
+                            forward_attn_backend,
+                            self.model_runner.token_to_kv_pool,
+                        ),
+                        self._warmup_sampling_on(result, logits_output_mode),
+                    )[0]
                 )
             _materialize_out(
                 out,
                 forward_attn_backend,
                 self.model_runner.token_to_kv_pool,
             )
+            self._warmup_sampling_on(out, logits_output_mode)
 
         if profile_prefix is not None:
             return (time.perf_counter() - started) * 1000
@@ -1982,6 +1996,47 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
 
     def finalize_forward_batch(self, outputs: Any, forward_batch: ForwardBatch) -> Any:
         return _unpad_decoder_outputs(outputs, forward_batch)
+
+    def _warmup_sampling_on(
+        self, out: Any, logits_output_mode: LogitsOutputMode
+    ) -> None:
+        """Eager sampling on this warmup's own logits at every live row count.
+
+        Serving samples the compiled graph's logits buffer trimmed to the live
+        rows; warming on a fresh tensor of the same shape misses its programs.
+        """
+        if not (
+            tpu_envs.SGLANG_TPU_DP_ATTN_SAMPLING_WARMUP.get()
+            and is_dp_attention_enabled()
+            and logits_output_mode is LogitsOutputMode.FULL_VOCAB
+            and self._compiles_logits_processor()
+        ):
+            return
+        logits = getattr(out, "next_token_logits", None)
+        if not isinstance(logits, torch.Tensor) or logits.ndim != 2:
+            return
+        from sglang_tpu.sampling.warmup import warmup_host_sampling
+
+        n = logits.shape[0]
+        started = time.perf_counter()
+        try:
+            with torch.no_grad():
+                warmup_host_sampling(
+                    self.model_runner.sampler,
+                    list(range(1, n + 1)),
+                    self.model_runner.model_config.vocab_size,
+                    self.model_runner.device,
+                    # trim_next_token_outputs slices only when rows < n
+                    make_logits=lambda rows: logits if rows == n else logits[:rows],
+                )
+        except Exception:  # best effort: serving compiles what this misses
+            logger.warning("attention-DP sampling warmup failed", exc_info=True)
+            return
+        logger.info(
+            "[decoder compile policy] sampling warmup on %s %s logits, rows 1..%d: %.1fs",
+            tuple(logits.shape), str(logits.dtype).removeprefix("torch."), n,
+            time.perf_counter() - started,
+        )  # fmt: skip
 
     def warmup_eager_logits(self, cases: Sequence[EagerLogitsCase]) -> None:
         """Warm the logits a wrapper runs eagerly after its compiled decoder, one run per case."""

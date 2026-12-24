@@ -237,16 +237,103 @@ def wire_row_and_scale(
     per row against a row of 2 * hidden, so keeping it costs well under one
     percent of the wire.
     """
-    down = acc2 if mid_scale is None else acc2 * mid_scale
-    if w2s is not None:
-        down = down * w2s
-    if w2b is not None:
-        down = down + w2b
+    down = wire_down(acc2, mid_scale, w2s=w2s, w2b=w2b)
     down_bf16 = down.astype(jnp.bfloat16)
     if wire_dtype is FP8:
         return rowquant_fp8(down_bf16)
     rows = tile_m if tile_m is not None else down_bf16.shape[0]
     return down_bf16, jnp.ones((rows, 1), jnp.float32)
+
+
+# Cross-host 4-bit rows (q4_ranges): the leading lane blocks of a row that go on
+# the wire, one (8, 128) tile of 32-bit words.
+Q4_LANE_BLOCKS = 32
+Q4_CODES = 6  # signed 4-bit codes per word; its top byte is their block scale
+Q4_COMBINE_UNROLL = 8  # 4-bit rows the combine decodes per group
+INT4_MAX = 7
+U8_MAX = 255
+# Row scale of an unusable 4-bit row: negative (the format flag), ~zero.
+Q4_DEAD_SCALE = -(2.0**-100)
+
+
+def encode_rows_int4(down):
+    """f32 rows [h, H] -> (words i32 [h, H / 768, 128], signed row scale f32 [h, 1]).
+
+    Word w of a row holds elements w + v * H / 6 (v < 6) as signed 4-bit codes
+    in bits 4v..4v+3 and their block scale, a u8 in units of the row scale, in
+    bits 24..31: value = code * u8 * |row scale|. The row scale is stored
+    negated, the format flag the combine reads; an unusable row is all zero
+    with Q4_DEAD_SCALE.
+    """
+    h, width = down.shape
+    nwords = width // Q4_CODES
+    parts = [down[:, v * nwords : (v + 1) * nwords] for v in range(Q4_CODES)]
+    bmax = jnp.abs(parts[0])
+    for part in parts[1:]:
+        bmax = jnp.maximum(bmax, jnp.abs(part))
+    rmax = jnp.max(bmax, axis=-1, keepdims=True)
+    usable = jnp.isfinite(rmax) & (rmax > 0)
+    rs = jnp.where(usable, rmax * (1.0 / (INT4_MAX * U8_MAX)), 1.0)
+    u8 = jnp.clip(jnp.ceil(bmax * (1.0 / INT4_MAX) / rs), 1.0, float(U8_MAX))
+    inv = 1.0 / (u8 * rs)
+    word = jnp.where(usable, u8.astype(jnp.int32), 0) << 24
+    for v, part in enumerate(parts):
+        q = jnp.clip(jnp.floor(part * inv + 0.5), -INT4_MAX, INT4_MAX)
+        q = jnp.where(usable, q, 0.0).astype(jnp.int32)
+        word = word | ((q & 15) << (4 * v))
+    return word.reshape(h, nwords // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK), jnp.where(
+        usable, -rs, Q4_DEAD_SCALE
+    )
+
+
+def decode_row_int4(words, coefficient):
+    """One 4-bit row's words i32 [n, 128] -> f32 [6 n, 128] lane blocks, times
+    `coefficient` (|row scale| and anything else per row)."""
+    scale = lax.shift_right_logical(words, 24).astype(jnp.float32) * coefficient
+    return jnp.concatenate(
+        [
+            lax.shift_right_arithmetic(words << (28 - 4 * v), 28).astype(jnp.float32)
+            * scale
+            for v in range(Q4_CODES)
+        ],
+        axis=0,
+    )
+
+
+# 4-bit dispatch rows decode to e4m3 code * u8 * fold, inside its 448; the row
+# scale they ship with is |encode scale| / fold.
+Q4_DISPATCH_FOLD = 0.25
+
+
+def decode_rows_int4_fp8(words, axis):
+    """encode_rows_int4 words -> e4m3 rows in units of |row scale| / Q4_DISPATCH_FOLD.
+
+    The six code planes are concatenated along `axis` in element order: words
+    [n, H / 768, 128] give [n, H / 128, 128] and words [n, H / 6] give [n, H].
+    """
+    scale = lax.shift_right_logical(words, 24).astype(jnp.float32) * Q4_DISPATCH_FOLD
+    return jnp.concatenate(
+        [
+            (
+                lax.shift_right_arithmetic(words << (28 - 4 * v), 28).astype(
+                    jnp.float32
+                )
+                * scale
+            ).astype(FP8)
+            for v in range(Q4_CODES)
+        ],
+        axis=axis,
+    )
+
+
+def wire_down(acc2, mid_scale, *, w2s=None, w2b=None):
+    """The tile epilogue's f32 rows before the wire quantization."""
+    down = acc2 if mid_scale is None else acc2 * mid_scale
+    if w2s is not None:
+        down = down * w2s
+    if w2b is not None:
+        down = down + w2b
+    return down
 
 
 def _intermediate_rows(
@@ -279,7 +366,11 @@ def _intermediate_rows(
 
     def half(lo, hi):
         """One post-scale half of the accumulator, columns [lo, hi)."""
-        scaled = acc1[:, lo:hi]
+        if isinstance(acc1, tuple):  # (gate, up) accumulators
+            off = inter if lo >= inter else 0
+            scaled = acc1[1 if off else 0][:, lo - off : hi - off]
+        else:
+            scaled = acc1[:, lo:hi]
         if act_scale is not None:
             scaled = scaled * act_scale
         if w1s is not None:
@@ -337,20 +428,50 @@ def _chunked_dot(lhs, rhs_chunk, n_chunks, kb):
     return acc
 
 
-def expert_ffn_fp8(act_q, act_scale, w1, w2, w1s, act_fn="silu", w1b=None):
+def expert_ffn_fp8(
+    act_q,
+    act_scale,
+    w1,
+    w2,
+    w1s,
+    act_fn="silu",
+    w1b=None,
+    after_mm1=None,
+    before_mm2=None,
+    after_mm2=None,
+):
     """One expert's FFN on eight-bit weights: the gate/up matmul, the
     activation, the intermediate requantization and the down matmul.
 
     act_q fp8 [m, k] and act_scale f32 [m, 1] are the row-quantized
     activation rows. Returns the down matmul's accumulator and the
     intermediate row scale the caller still has to apply to it.
+
+    w1 may be a (gate, up) pair of [k, inter] halves and w2 a loader called
+    after before_mm2; after_mm1 / after_mm2 run once each slab's last read
+    is issued.
     """
-    inter = w1.shape[-1] // 2
-    acc1 = lax.dot_general(act_q, w1, DN, preferred_element_type=jnp.float32)
+    if isinstance(w1, tuple):
+        inter = w1[0].shape[-1]
+        acc1 = tuple(
+            lax.dot_general(act_q, w, DN, preferred_element_type=jnp.float32)
+            for w in w1
+        )
+    else:
+        inter = w1.shape[-1] // 2
+        acc1 = lax.dot_general(act_q, w1, DN, preferred_element_type=jnp.float32)
+    if after_mm1 is not None:
+        after_mm1()
     mid_q, mid_scale = _intermediate_rows(
         acc1, act_scale, inter, w1s=w1s, act_fn=act_fn, w1b=w1b
     )
+    if before_mm2 is not None:
+        before_mm2()
+    if callable(w2):
+        w2 = w2()
     acc2 = lax.dot_general(mid_q, w2, DN, preferred_element_type=jnp.float32)
+    if after_mm2 is not None:
+        after_mm2()
     return acc2, mid_scale
 
 
@@ -525,9 +646,11 @@ def _slot_copy(src, vm, sems, slot):
     return pltpu.make_async_copy(src, vm.at[slot], sems.at[slot])
 
 
-def _rows_wait(sem, ref, rows):
-    """Block until `rows` rows' worth of DMAs on `sem` have landed."""
-    pltpu.make_async_copy(ref.at[pl.ds(0, rows)], ref.at[pl.ds(0, rows)], sem).wait()
+def _rows_wait(sem, ref, rows, width=None):
+    """Block until `rows` rows' worth of DMAs on `sem` have landed; `width`:
+    rows of only their leading `width` second-dim entries."""
+    idx = (pl.ds(0, rows),) if width is None else (pl.ds(0, rows), pl.ds(0, width))
+    pltpu.make_async_copy(ref.at[idx], ref.at[idx], sem).wait()
 
 
 def _and_nonempty(pred, rows):
@@ -574,8 +697,30 @@ def _build_fused_ep_moe_kernel(
     has_w2_bias=False,
     pad_scale_rows=False,
     logical_intermediate_size=None,
+    one_commit=False,
+    weight_ring=False,
+    q4_ranges=None,
+    push_rotate=False,
+    early_push=False,
+    lhs_q4=False,
 ):
     """Build the pallas_call and the function that invokes it.
+
+    one_commit: contrib is expert-major (shard_transport_tables_in_blocks with
+    expert_major=True), so each tile commits with one DMA.
+    weight_ring: an eight-bit build at one weight slot holds gate and up in a
+    three-slot ring and w2 in one slot. The next expert's gate half starts
+    at this visit's head, its up half after the last tile's gate/up matmul
+    and its w2 after the last down matmul; w2 is waited by the first tile's
+    down matmul. Ignored where the extra 12 MiB does not fit.
+    q4_ranges: per source mesh index, the [lo, hi) destinations its rows go
+    to in 4-bit (host.q4_dest_ranges); eight-bit wire only. Lossy.
+    push_rotate: push an expert's runs to shards me+1, me+2, ... (own last).
+    early_push: push each run once its last tile's commit has landed (two
+    tiles later) rather than after the expert's last tile. Needs one_commit
+    and the slab path.
+    lhs_q4: the gathered rows are encode_rows_int4 words [tokens, H / 768, 128];
+    each tile decodes them to e4m3 before the gate/up matmul. Lossy.
 
     `pad_scale_rows` takes the four-bit scale tables as [G, rows, N] with
     rows = host.fp4_scale_rows(K, rhs_qb, padded=True): K / rhs_qb blocks
@@ -754,6 +899,28 @@ def _build_fused_ep_moe_kernel(
     # last gate/up block of an expert's last tile, which is overlapped with
     # a whole down matmul plus an epilogue.
     starts_next_weights = streams_weights and not prefetches
+    weight_ring = bool(weight_ring) and (
+        weight_format == host.WeightFormat.FP8 and nbuf == 1 and not prefetches
+    )
+    if weight_ring:
+        ring_bytes = host.vmem_estimate_bytes(
+            g_local,
+            capacity,
+            hidden,
+            inter,
+            nbuf=1,
+            weight_format=weight_format,
+            has_w1_bias=has_w1_bias,
+            has_w2_bias=has_w2_bias,
+            weight_ring=True,
+        )
+        if ring_bytes > slots.limit:
+            logger.info(
+                "fused EP MoE: weight ring needs %.1fMiB of %.1fMiB; not used",
+                ring_bytes / 2**20,
+                slots.limit / 2**20,
+            )
+            weight_ring = False
     if rhs_packed4:
         # Asked here, beside the other device reads, because the packed
         # four-bit layout is the one place a written-down device fact and a
@@ -832,6 +999,20 @@ def _build_fused_ep_moe_kernel(
     # This subsumes the deferred commit drain the same bound used to select:
     # deferring a wait one visit is worth nothing once the wait is gone.
     push_from_vmem = ragged_rows_alloc <= ep * g_local * tile_m
+    # 4-bit rows need the slab path, an fp8 wire, and codes + block scales that
+    # fit in the leading Q4_LANE_BLOCKS of a wider row.
+    if q4_ranges is not None and (
+        push_from_vmem
+        or form.wire_dtype is not FP8
+        or len(q4_ranges) != ep
+        or lane_blocks % (Q4_CODES * 8)
+        or lane_blocks // Q4_CODES * 4 != Q4_LANE_BLOCKS
+        or lane_blocks <= Q4_LANE_BLOCKS
+    ):
+        logger.info("fused EP MoE: 4-bit cross-host rows off for this build")
+        q4_ranges = None
+    if early_push and (push_from_vmem or not one_commit):
+        early_push = False
     ls_window_rows = host.act_scale_window_rows(tile_m)
     gather_tiles = host.TOKEN_GATHER_TILES_PER_WINDOW
     gather_payload_rows = gather_tiles * tile_m
@@ -971,6 +1152,11 @@ def _build_fused_ep_moe_kernel(
             mehop_scl_sem = next(it)
 
         me = rank_sm[0, 0]
+        if q4_ranges is not None:
+            q_lo = q_hi = jnp.int32(0)
+            for src, (lo_d, hi_d) in enumerate(q4_ranges):
+                q_lo = jnp.where(me == src, jnp.int32(lo_d), q_lo)
+                q_hi = jnp.where(me == src, jnp.int32(hi_d), q_hi)
 
         def sync(src, dst):
             """Copy `src` into `dst` and wait for it before returning."""
@@ -1032,6 +1218,25 @@ def _build_fused_ep_moe_kernel(
             if has_scales:
                 w1s_copy(expert, slot).wait()
                 w2s_copy(expert, slot).wait()
+
+        def ring_scales(expert, s):
+            """weight_ring: the scale tables of `expert` at scale slot `s`."""
+            return (w1s_copy(expert, s), w2s_copy(expert, s))
+
+        def ring_slot(i, half):
+            """Ring slot of visit i's gate (half 0) or up (half 1) slab."""
+            return lax.rem(2 * i + half, jnp.int32(3))
+
+        def ring_copy(expert, i, half):
+            k = ring_slot(i, half)
+            return pltpu.make_async_copy(
+                w1_hbm.at[expert, :, pl.ds(half * inter, inter)],
+                w1_vm.at[k],
+                w1_sems.at[k],
+            )
+
+        def ring_w2_copy(expert):
+            return _slot_copy(w2_hbm.at[expert], w2_vm, w2_sems, 0)
 
         def prologue():
             """Land the resident tables and start the first weight refills."""
@@ -1388,7 +1593,21 @@ def _build_fused_ep_moe_kernel(
             # The weight slot indexes a contiguous counter so DISTANCE + 1 of
             # them occupy distinct slots; the DMA base stays the real expert.
             slot = lax.rem(visit_i, jnp.int32(nbuf))
-            if not prefetches and not starts_next_weights:
+            # Scale slot: alternates under the ring, else the weight slot.
+            s2 = lax.rem(visit_i, jnp.int32(2)) if weight_ring else slot
+            if weight_ring:
+                # Every later visit's slabs were started by the one before.
+
+                @pl.when(visit_i == 0)
+                def _():
+                    for c in ring_scales(e, s2) + (
+                        ring_copy(e, visit_i, 0),
+                        ring_copy(e, visit_i, 1),
+                        ring_w2_copy(e),
+                    ):
+                        c.start(priority=WEIGHT_DMA_PRIORITY)
+
+            elif not prefetches and not starts_next_weights:
                 # No runway: nobody started this visit's weights, so it
                 # starts them itself and waits on the two lines below.
                 # Refilling the one slot cannot race the previous visit's
@@ -1406,7 +1625,24 @@ def _build_fused_ep_moe_kernel(
                 def _():
                     weight_starts(e, slot)
 
-            weight_waits(e, slot)
+            if weight_ring:
+                for c in ring_scales(e, s2) + (
+                    ring_copy(e, visit_i, 0),
+                    ring_copy(e, visit_i, 1),
+                ):
+                    c.wait()
+
+                # Free now: the other scale slot and visit i - 1's up slot.
+                @pl.when(visit_i + 1 < n_visit)
+                def _():
+                    nxt = visit_sm[visit_i + 1]
+                    for c in ring_scales(nxt, jnp.int32(1) - s2) + (
+                        ring_copy(nxt, visit_i + 1, 0),
+                    ):
+                        c.start(priority=WEIGHT_DMA_PRIORITY)
+
+            else:
+                weight_waits(e, slot)
 
             # Refill the slot for the expert DISTANCE ahead: the previous
             # expert last read it, and DISTANCE < nbuf keeps it off both live
@@ -1425,6 +1661,15 @@ def _build_fused_ep_moe_kernel(
             slab_base = expert_base_sm[e]
             n_tiles = -(-rows // tile_m)
             wslot = carry[-1]
+            if q4_ranges is not None:
+                # The expert's 4-bit rows: blocks [q4_b0, q4_b1) of its slab.
+                slab_blocks = commit_start_sm[e, ep - 1] + commit_len_sm[e, ep - 1]
+                q4_b0 = commit_start_sm[e, jnp.minimum(q_lo, ep - 1)]
+                q4_b1 = jnp.where(
+                    q_hi >= ep,
+                    slab_blocks,
+                    commit_start_sm[e, jnp.minimum(q_hi, ep - 1)],
+                )
             # Index windows alternate slots across the WHOLE visit list, so
             # the slot after this expert's last group is the one its
             # second-to-last group retired -- free from this expert's last
@@ -1435,11 +1680,21 @@ def _build_fused_ep_moe_kernel(
             def commit_tile(parity, t, tile_block_base, live_blocks):
                 """Commit the tile's intersection with each (expert, dest) run."""
                 assert commit_sems is not None and commit_scl_sems is not None
+                if one_commit:
+                    # Expert-major contrib: the tile's rows are one range.
+                    dst_block = contrib_off_sm[e, 0] + tile_block_base
+                    pltpu.make_async_copy(
+                        out_vm.at[parity, pl.ds(0, live_blocks * ROWBLK)],
+                        contrib_hbm.at[
+                            pl.ds(dst_block * ROWBLK, live_blocks * ROWBLK)
+                        ],
+                        commit_sems.at[parity],
+                    ).start()
                 # The runs tile the expert slab contiguously, so the
                 # per-dest lengths sum to exactly live_blocks. Rows go per
                 # run; the scales go once, below, because a tile's are one
                 # sublane wherever its rows went.
-                for d in range(ep):
+                for d in range(0 if one_commit else ep):
                     run_start = commit_start_sm[e, d]
                     run_len = commit_len_sm[e, d]
                     lo = jnp.maximum(run_start, tile_block_base)
@@ -1599,6 +1854,12 @@ def _build_fused_ep_moe_kernel(
                     def _():
                         wait_commits(parity, pending)
 
+                    if early_push:
+                        # Tiles up to t - 2 have landed: ship the runs ending there.
+                        pl.when(t >= 2)(
+                            lambda: push_ready(e, lambda last: last == t - 2)
+                        )
+
                 # Wait this tile's stream, then issue tile t+1's into the other
                 # slot before compute, so the fetch runs under the MXU window.
                 lhs_ready_tile(live_rows, parity)
@@ -1656,6 +1917,68 @@ def _build_fused_ep_moe_kernel(
                         nxt, other_parity, next_wslot, jnp.bool_(True), visit_i + 1
                     )
 
+                def q4_epilogue(down, height):
+                    """Stage the tile with its 4-bit rows (blocks [q4_b0, q4_b1))
+                    as encode_rows_int4 words and the rest fp8, plus signed scales."""
+                    lo, hi = tile_block_base, tile_block_base + live_blocks
+                    any4 = (q4_b0 < hi) & (lo < q4_b1) & (q4_b0 < q4_b1)
+                    all4 = (q4_b0 <= lo) & (hi <= q4_b1)
+                    r0 = (jnp.maximum(q4_b0, lo) - lo) * ROWBLK
+                    r1 = (jnp.minimum(q4_b1, hi) - lo) * ROWBLK
+                    nw = Q4_LANE_BLOCKS // 4
+                    out32 = out_vm.bitcast(jnp.int32)
+
+                    def per_parity(fn):
+                        for p in range(OUT_PARITIES):
+                            pl.when(parity == p)(functools.partial(fn, p))
+
+                    def fp8_rows():
+                        rows8, scale8 = rowquant_fp8(down.astype(jnp.bfloat16))
+                        return rows8.reshape(height, lane_blocks, HIDDEN_LANE_BLOCK), (
+                            scale8.reshape(1, height)
+                        )
+
+                    @pl.when(jnp.logical_not(any4))
+                    def _():
+                        rows8, sl = fp8_rows()
+
+                        def store(p):
+                            out_vm[p, pl.ds(0, height)] = rows8
+                            oscl_vm[p, :, pl.ds(0, height)] = sl
+
+                        per_parity(store)
+
+                    @pl.when(all4)
+                    def _():
+                        words, rs = encode_rows_int4(down)
+                        rl = rs.reshape(1, height)
+
+                        def store(p):
+                            out32[p, pl.ds(0, height), pl.ds(0, nw)] = words
+                            oscl_vm[p, :, pl.ds(0, height)] = rl
+
+                        per_parity(store)
+
+                    @pl.when(jnp.logical_and(any4, jnp.logical_not(all4)))
+                    def _():
+                        rows8, sl = fp8_rows()
+                        words, rs = encode_rows_int4(down)
+                        row = lax.broadcasted_iota(jnp.int32, (height, 1, 1), 0)
+                        lane = lax.broadcasted_iota(jnp.int32, (1, height), 1)
+                        rl = jnp.where(
+                            (lane >= r0) & (lane < r1), rs.reshape(1, height), sl
+                        )
+
+                        def store(p):
+                            out_vm[p, pl.ds(0, height)] = rows8
+                            head = out32[p, pl.ds(0, height), pl.ds(0, nw)]
+                            out32[p, pl.ds(0, height), pl.ds(0, nw)] = jnp.where(
+                                (row >= r0) & (row < r1), words, head
+                            )
+                            oscl_vm[p, :, pl.ds(0, height)] = rl
+
+                        per_parity(store)
+
                 def compute_tile(height):
                     """Run the FFN on the tile's leading `height` rows.
 
@@ -1666,7 +1989,12 @@ def _build_fused_ep_moe_kernel(
                     full = height == tile_m
                     act_rows = (
                         lhs_vm[parity] if full else lhs_vm[parity, pl.ds(0, height)]
-                    ).reshape(height, hidden)
+                    )
+                    if lhs_q4:
+                        act_rows = decode_rows_int4_fp8(
+                            act_rows.reshape(height, hidden // Q4_CODES), axis=1
+                        )
+                    act_rows = act_rows.reshape(height, hidden)
                     act_scales = (
                         _tile_row_scales(cast(jax.Ref, ls_vm)[parity], row_base, height)
                         if has_act_scale
@@ -1737,6 +2065,45 @@ def _build_fused_ep_moe_kernel(
                             act_fn=act_fn,
                             w1b=w1b_row,
                         )
+                    elif weight_ring:
+                        assert w1s_vm is not None
+                        last_with_next = jnp.logical_and(
+                            t == n_tiles - 1, visit_i + 1 < n_visit
+                        )
+
+                        def up_retired():
+                            # The next up slab goes where this gate slab was.
+                            @pl.when(last_with_next)
+                            def _():
+                                ring_copy(visit_sm[visit_i + 1], visit_i + 1, 1).start(
+                                    priority=WEIGHT_DMA_PRIORITY
+                                )
+
+                        def w2_ready():
+                            pl.when(t == 0)(lambda: ring_w2_copy(e).wait())
+
+                        def w2_retired():
+                            @pl.when(last_with_next)
+                            def _():
+                                ring_w2_copy(visit_sm[visit_i + 1]).start(
+                                    priority=WEIGHT_DMA_PRIORITY
+                                )
+
+                        acc2, mid_scale = expert_ffn_fp8(
+                            act_rows,
+                            act_scales,
+                            (
+                                w1_vm[ring_slot(visit_i, 0)],
+                                w1_vm[ring_slot(visit_i, 1)],
+                            ),
+                            lambda: w2_vm[0],
+                            w1s_vm[pl.ds(s2, 1), :],
+                            act_fn=act_fn,
+                            w1b=w1b_row,
+                            after_mm1=up_retired,
+                            before_mm2=w2_ready,
+                            after_mm2=w2_retired,
+                        )
                     else:
                         assert w1s_vm is not None
                         acc2, mid_scale = expert_ffn_fp8(
@@ -1757,19 +2124,25 @@ def _build_fused_ep_moe_kernel(
                     # placement of each of these -- and the down bias's
                     # add-once property in particular -- has a host-side
                     # witness rather than only a device-marked one.
+                    w2s_row = (
+                        cast(jax.Ref, w2s_vm)[pl.ds(s2, 1), :]
+                        if (has_scales and not rhs_packed4)
+                        else None
+                    )
+                    w2b_row = (
+                        cast(jax.Ref, w2b_vm)[pl.ds(e, 1), :] if has_w2_bias else None
+                    )
+                    if q4_ranges is not None:
+                        q4_epilogue(
+                            wire_down(acc2, mid_scale, w2s=w2s_row, w2b=w2b_row),
+                            height,
+                        )
+                        return
                     wire_rows, wire_scales = wire_row_and_scale(
                         acc2,
                         mid_scale,
-                        w2s=(
-                            cast(jax.Ref, w2s_vm)[pl.ds(slot, 1), :]
-                            if (has_scales and not rhs_packed4)
-                            else None
-                        ),
-                        w2b=(
-                            cast(jax.Ref, w2b_vm)[pl.ds(e, 1), :]
-                            if has_w2_bias
-                            else None
-                        ),
+                        w2s=w2s_row,
+                        w2b=w2b_row,
                         wire_dtype=form.wire_dtype,
                         tile_m=height,
                     )
@@ -1901,68 +2274,97 @@ def _build_fused_ep_moe_kernel(
                 visit_sm[0], jnp.int32(0), jnp.int32(0), jnp.bool_(False), jnp.int32(0)
             )
 
-        def push_expert(e):
-            """Push expert e's remote regions and hop its own-dest region."""
+        def push_run(e, d):
+            """Push run (e, d) to its remote shard, or hop it if d is this shard."""
             # Remote pushes go per (expert, dest) at true length; run starts
             # stay aligned, so recv positions are unchanged. Each is predicated
             # on its own length: a zero-length REMOTE DMA must never issue.
-            for d in range(ep):
-                region_blocks = commit_len_sm[e, d]
-                src_block = contrib_off_sm[e, d]
-                dst_block = push_dst_sm[e, d]
-                is_me = jnp.int32(d) == me
+            region_blocks = commit_len_sm[e, d]
+            src_block = contrib_off_sm[e, d]
+            dst_block = push_dst_sm[e, d]
+            is_me = jnp.int32(d) == me
 
-                @pl.when(_and_nonempty(jnp.logical_not(is_me), region_blocks))
-                def _():
-                    # One expert per push, so the region IS expert e's run.
-                    true_rows = true_rows_sm[e, d]
+            @pl.when(_and_nonempty(jnp.logical_not(is_me), region_blocks))
+            def _():
+                # One expert per push, so the region IS expert e's run.
+                true_rows = true_rows_sm[e, d]
 
-                    def push_run():
-                        """The rows themselves, at their true length."""
-                        pltpu.make_async_remote_copy(
-                            src_ref=contrib_hbm.at[
-                                pl.ds(contrib_off_sm[e, d] * ROWBLK, true_rows)
-                            ],
-                            dst_ref=recv_hbm.at[
-                                pl.ds(push_dst_sm[e, d] * ROWBLK, true_rows)
-                            ],
-                            send_sem=send_sem,
-                            recv_sem=recv_sem,
-                            device_id=(jnp.int32(d),),
-                            device_id_type=pl.DeviceIdType.MESH,
-                        ).start()
-
-                    # A nonempty region can hold an empty (e, d) run.
-                    pl.when(true_rows > 0)(push_run)
-                    # Scale mirror: the source tiles this run's rows
-                    # fall in, landing at the base the destination's own
-                    # plan gave the run.
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                def push_rows(width):
+                    """The rows themselves, at their true length."""
+                    lanes = () if width is None else (pl.ds(0, width),)
+                    src = contrib_hbm.at[
+                        (pl.ds(contrib_off_sm[e, d] * ROWBLK, true_rows), *lanes)
+                    ]
+                    dst = recv_hbm.at[
+                        (pl.ds(push_dst_sm[e, d] * ROWBLK, true_rows), *lanes)
+                    ]
                     pltpu.make_async_remote_copy(
-                        src_ref=_mirror_at(cscl_hbm, src_sub, n_sub),
-                        dst_ref=_mirror_at(rscl_hbm, dst_sub, n_sub),
-                        send_sem=send_scl_sem,
-                        recv_sem=recv_scl_sem,
+                        src_ref=src,
+                        dst_ref=dst,
+                        send_sem=send_sem,
+                        recv_sem=recv_sem,
                         device_id=(jnp.int32(d),),
                         device_id_type=pl.DeviceIdType.MESH,
                     ).start()
 
-                # Safe to defer: recv is read only after the drain.
-                @pl.when(_and_nonempty(is_me, region_blocks))
-                def _():
-                    pltpu.make_async_copy(
-                        contrib_hbm.at[
-                            pl.ds(src_block * ROWBLK, region_blocks * ROWBLK)
-                        ],
-                        recv_hbm.at[pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)],
-                        mehop_sem,
-                    ).start()
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
-                    pltpu.make_async_copy(
-                        _mirror_at(cscl_hbm, src_sub, n_sub),
-                        _mirror_at(rscl_hbm, dst_sub, n_sub),
-                        mehop_scl_sem,
-                    ).start()
+                def ship_rows():
+                    if q4_ranges is None:
+                        push_rows(None)
+                        return
+                    q4_dest = (jnp.int32(d) >= q_lo) & (jnp.int32(d) < q_hi)
+                    pl.when(jnp.logical_not(q4_dest))(lambda: push_rows(None))
+                    pl.when(q4_dest)(lambda: push_rows(Q4_LANE_BLOCKS))
+
+                # A nonempty region can hold an empty (e, d) run.
+                pl.when(true_rows > 0)(ship_rows)
+                # Scale mirror: the source tiles this run's rows
+                # fall in, landing at the base the destination's own
+                # plan gave the run.
+                src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                pltpu.make_async_remote_copy(
+                    src_ref=_mirror_at(cscl_hbm, src_sub, n_sub),
+                    dst_ref=_mirror_at(rscl_hbm, dst_sub, n_sub),
+                    send_sem=send_scl_sem,
+                    recv_sem=recv_scl_sem,
+                    device_id=(jnp.int32(d),),
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).start()
+
+            # Safe to defer: recv is read only after the drain.
+            @pl.when(_and_nonempty(is_me, region_blocks))
+            def _():
+                pltpu.make_async_copy(
+                    contrib_hbm.at[
+                        pl.ds(src_block * ROWBLK, region_blocks * ROWBLK)
+                    ],
+                    recv_hbm.at[pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)],
+                    mehop_sem,
+                ).start()
+                src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                pltpu.make_async_copy(
+                    _mirror_at(cscl_hbm, src_sub, n_sub),
+                    _mirror_at(rscl_hbm, dst_sub, n_sub),
+                    mehop_scl_sem,
+                ).start()
+
+        def push_order():
+            """The destination order of an expert's pushes."""
+            return [
+                lax.rem(me + jnp.int32(1 + j), jnp.int32(ep)) if push_rotate else j
+                for j in range(ep)
+            ]
+
+        def push_expert(e):
+            """Push expert e's remote regions and hop its own-dest region."""
+            for d in push_order():
+                push_run(e, d)
+
+        def push_ready(e, ready):
+            """Push e's runs whose last expert-local tile satisfies `ready`."""
+            for d in push_order():
+                blocks = commit_len_sm[e, d]
+                last = jnp.right_shift(commit_start_sm[e, d] + blocks - 1, tile_block_shift)
+                pl.when(ready(last))(functools.partial(push_run, e, d))
 
         def visit_step(visit_i, carry):
             """One step of the visit list: compute, then drain and push."""
@@ -1972,7 +2374,12 @@ def _build_fused_ep_moe_kernel(
                 # Each tile shipped itself; there is nothing left to flush.
                 return carry
             carry = drain_commits(carry)
-            push_expert(e)
+            if early_push:
+                # The runs ending in the last two tiles; the rest went early.
+                n_tiles = -(-expert_rows_sm[e] // tile_m)
+                push_ready(e, lambda last: last >= n_tiles - 2)
+            else:
+                push_expert(e)
             return carry
 
         carry0 = tuple(jnp.int32(0) for _ in range(6 if push_from_vmem else 4))
@@ -1992,8 +2399,17 @@ def _build_fused_ep_moe_kernel(
                 return
             # The per-tile head waits consume every commit but the last one
             # per parity; the drains below consume those.
-            _rows_wait(send_sem, contrib_hbm, count(host.COUNT_SEND_ROWS))
-            _rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
+            if q4_ranges is None:
+                _rows_wait(send_sem, contrib_hbm, count(host.COUNT_SEND_ROWS))
+                _rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
+            else:
+                # 4-bit rows moved only their leading Q4_LANE_BLOCKS.
+                send_q4 = count(host.COUNT_SEND_Q4)
+                recv_q4 = count(host.COUNT_RECV_Q4)
+                _rows_wait(send_sem, contrib_hbm, count(host.COUNT_SEND_ROWS) - send_q4)
+                _rows_wait(send_sem, contrib_hbm, send_q4, Q4_LANE_BLOCKS)
+                _rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS) - recv_q4)
+                _rows_wait(recv_sem, recv_hbm, recv_q4, Q4_LANE_BLOCKS)
             # The mirror moves whole sublanes, one per tile a run spans,
             # so its counts are their own rows of the count table rather
             # than a division of the row counts.
@@ -2042,6 +2458,8 @@ def _build_fused_ep_moe_kernel(
                 has_w1_bias=has_w1_bias,
                 has_w2_bias=has_w2_bias,
                 pad_scale_rows=pad_scale_rows,
+                weight_ring=weight_ring,
+                lhs_q4=lhs_q4,
             )
         ]
         + [
@@ -2050,15 +2468,15 @@ def _build_fused_ep_moe_kernel(
             # lhs_sems. Parity-deep, not nbuf-deep: every index into it, and into
             # the lhs_vm and ls_vm buffers it guards, is an out-parity.
             pltpu.SemaphoreType.DMA((OUT_PARITIES,)),
-            pltpu.SemaphoreType.DMA((nbuf,)),  # w1_sems
+            pltpu.SemaphoreType.DMA((3 if weight_ring else nbuf,)),  # w1_sems
             pltpu.SemaphoreType.DMA((nbuf,)),  # w2_sems
         ]
         + (
             [
                 # The scale tables travel with the slabs they scale, so they are
                 # slot-deep and need their own sems: a wait is per-buffer.
-                pltpu.SemaphoreType.DMA((nbuf,)),  # w1s_sems
-                pltpu.SemaphoreType.DMA((nbuf,)),  # w2s_sems
+                pltpu.SemaphoreType.DMA((2 if weight_ring else nbuf,)),  # w1s_sems
+                pltpu.SemaphoreType.DMA((2 if weight_ring else nbuf,)),  # w2s_sems
             ]
             if has_scales
             else []
@@ -2250,7 +2668,9 @@ def _build_fused_ep_moe_kernel(
             counts.astype(jnp.int32),
             rank.astype(jnp.int32),
             token_gather.astype(jnp.int32),
-            act_q_gathered.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
+            act_q_gathered.reshape(
+                -1, lane_blocks // Q4_CODES if lhs_q4 else lane_blocks, HIDDEN_LANE_BLOCK
+            ),
             *act_scale_arg,
             w1,
             w2,
@@ -2265,6 +2685,7 @@ def _build_fused_ep_moe_kernel(
         # (8, 128) tiles of a 256-lane array hold different elements.
         return recv, rscl
 
+    fn.q4_ranges = q4_ranges  # what this build runs; None if it turned 4-bit off
     return fn
 
 
@@ -2409,7 +2830,15 @@ def _require_combine_tables_fit(t_local, topk, *, scale_words, info):
 
 
 def _build_combine_kernel(
-    *, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype, fuse_scales=False
+    *,
+    t_local,
+    topk,
+    hidden,
+    lane_blocks,
+    wire_dtype,
+    out_dtype,
+    fuse_scales=False,
+    q4=False,
 ):
     """out[i] = sum_k coef[i, k] * arrivals[pos[i * topk + k]].
 
@@ -2431,7 +2860,13 @@ def _build_combine_kernel(
     The same f32 scale * weight product runs in SMEM, avoiding an XLA gather
     behind push's other SparseCore work. All row DMAs and reduction ordering
     are shared by the two builds; the choice is static at trace time.
+
+    ``q4`` (with fuse_scales): an arrival row whose scale is negative is a
+    4-bit row (encode_rows_int4). The token sums skip it and list it in SMEM;
+    a second loop per step decodes only the listed rows into the f32 tile.
     """
+    if q4 and not fuse_scales:
+        raise ValueError("4-bit arrivals need the fused-scale combine")
     tb = combine_step_tokens(t_local)
     if not tb:
         raise ValueError(
@@ -2454,6 +2889,8 @@ def _build_combine_kernel(
             scl_sm, tw_sm, scales_sm, *refs = refs
         else:
             coef_sm, *refs = refs
+        if q4:
+            *refs, list4_sm = refs
         arr_hbm, out_hbm, rows_vm, tile_vm, out_vm, row_sems, out_sems = refs
 
         def start_row(base, parity, i, k):
@@ -2468,11 +2905,23 @@ def _build_combine_kernel(
                 row_sems.at[parity],
             ).start(priority=k % 2)
 
-        def reduce_token(base, parity, i):
+        def reduce_token(base, parity, i, n4):
             """One token's weighted sum, in the arrival rows' own layout."""
             acc = None
             for k in range(topk):
-                if fuse_scales:
+                if fuse_scales and q4:
+                    idx = (base + i) * topk + k
+                    row_scale = scales_sm[scl_sm[idx]]
+                    is4 = row_scale < 0
+                    coefficient = row_scale * tw_sm[idx]
+                    # Always written, kept only when n4 advances.
+                    list4_sm[n4] = idx
+                    n4 = n4 + is4.astype(jnp.int32)
+                    term = (
+                        jnp.where(is4, 0.0, rows_vm[parity, k * tb + i].astype(jnp.float32))
+                        * coefficient
+                    )
+                elif fuse_scales:
                     idx = (base + i) * topk + k
                     coefficient = scales_sm[scl_sm[idx]] * tw_sm[idx]
                     term = rows_vm[parity, k * tb + i].astype(jnp.float32) * coefficient
@@ -2482,7 +2931,35 @@ def _build_combine_kernel(
                         * coef_sm[(base + i) * topk + k]
                     )
                 acc = term if acc is None else acc + term
-            tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
+            tile_vm[i] = cast(jax.Array, acc).astype(tile_vm.dtype)
+            return n4
+
+        def add_q4(base, parity, n4):
+            """Decode the step's listed 4-bit rows into their tokens' f32 sums."""
+
+            def group(m, carry):
+                # Decode a group first (independent), then add in list order:
+                # two entries of one token must not race on its sum.
+                decoded = []
+                for u in range(Q4_COMBINE_UNROLL):
+                    j = m * Q4_COMBINE_UNROLL + u
+                    idx = list4_sm[jnp.minimum(j, n4 - 1)]
+                    i = lax.div(idx, jnp.int32(topk)) - base
+                    k = lax.rem(idx, jnp.int32(topk))
+                    # A padding entry repeats the last one at zero weight.
+                    coefficient = jnp.where(
+                        j < n4, -scales_sm[scl_sm[idx]] * tw_sm[idx], 0.0
+                    )
+                    words = rows_vm.bitcast(jnp.int32)[
+                        parity, k * tb + i, pl.ds(0, lane_blocks // Q4_CODES)
+                    ]
+                    decoded.append((i, decode_row_int4(words, coefficient)))
+                for i, rows in decoded:
+                    tile_vm[i] = tile_vm[i] + rows
+                return carry
+
+            n_groups = (n4 + Q4_COMBINE_UNROLL - 1) // Q4_COMBINE_UNROLL
+            lax.fori_loop(0, n_groups, group, jnp.int32(0))
 
         def one_step(step, parity):
             # The step's rows were started a step ago; the next step's are
@@ -2503,18 +2980,20 @@ def _build_combine_kernel(
                     out_vm.at[parity], out_vm.at[parity], out_sems.at[parity]
                 ).wait()
 
-            def one_chunk(chunk, carry):
+            def one_chunk(chunk, n4):
                 for u in range(COMBINE_CHUNK):
                     i = chunk * COMBINE_CHUNK + u
                     for k in range(topk):
                         start_row(nxt, npar, i, k)
-                    reduce_token(base, parity, i)
-                return carry
+                    n4 = reduce_token(base, parity, i, n4)
+                return n4
 
-            lax.fori_loop(0, tb // COMBINE_CHUNK, one_chunk, jnp.int32(0))
+            n4 = lax.fori_loop(0, tb // COMBINE_CHUNK, one_chunk, jnp.int32(0))
+            if q4:
+                add_q4(base, parity, n4)
             for g in range(groups):
-                out_vm[parity, pl.ds(g * gt, gt)] = tile_vm[pl.ds(g * gt, gt)].reshape(
-                    gt, hidden
+                out_vm[parity, pl.ds(g * gt, gt)] = (
+                    tile_vm[pl.ds(g * gt, gt)].astype(out_dtype).reshape(gt, hidden)
                 )
             pltpu.make_async_copy(
                 out_vm.at[parity], out_hbm.at[pl.ds(step * tb, tb)], out_sems.at[parity]
@@ -2548,10 +3027,11 @@ def _build_combine_kernel(
                 pltpu.VMEM(
                     (COMBINE_PARITIES, topk * tb, lane_blocks, lanes), wire_dtype
                 ),
-                pltpu.VMEM((tb, lane_blocks, lanes), out_dtype),
+                pltpu.VMEM((tb, lane_blocks, lanes), jnp.float32 if q4 else out_dtype),
                 pltpu.VMEM((COMBINE_PARITIES, tb, hidden), out_dtype),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
                 pltpu.SemaphoreType.DMA((COMBINE_PARITIES,)),
+                *((pltpu.SMEM((tb * topk,), jnp.int32),) if q4 else ()),
             ),
             grid=(),
         ),
@@ -2562,6 +3042,7 @@ def _build_combine_kernel(
         name=(
             f"moe_v2_combine_t{t_local}_k{topk}_b{tb}"
             + (f"_p{COMBINE_PARITIES}_fs" if fuse_scales else "")
+            + ("_q4" if q4 else "")
         ),
     )
 

@@ -17,7 +17,7 @@ try:
 except Exception:  # pragma: no cover - non-TPU host
     _HAS_TPU = False
 
-register_tpu_ci(est_time=120, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=240, suite="stage-a-test-tpu-unit", chips=1)
 
 # 288 tensor-parallel experts of width 256.
 HIDDEN, INTER, EXPERTS, TOPK, LIMIT = 4096, 256, 288, 8, 10.0
@@ -162,8 +162,8 @@ class TestMoeStreamBs1(CustomTestCase):
                 x, *args, no_combine=True, use_group_offset=False, **common
             )
         )
-        # Plain SiLU fuses the activation into gmm_v2 and keeps that path.
-        self.assertIsNone(
+        # Plain SiLU streams too (no clamp).
+        self.assertIsNotNone(
             maybe_moe_stream(
                 x,
                 *args,
@@ -225,6 +225,41 @@ class TestMoeStreamBs1(CustomTestCase):
             )
             self.assertEqual(out is not None, expect, tokens)
 
+    def test_plain_silu_matches_gmm_path(self):
+        """Unclamped SiLU through the dispatch matches the gmm_v2 path, whose GMM1
+        fuses the activation, up to bf16 rounding."""
+        from sglang_tpu.moe.pallas.fused_moe_op import _fused_moe_jax
+
+        for tokens in (1, 4):
+            with self.subTest(tokens=tokens):
+                k1, k2, k3 = jax.random.split(jax.random.PRNGKey(20 + tokens), 3)
+                x = (jax.random.normal(k1, (tokens, HIDDEN)) * 3).astype(jnp.bfloat16)
+                ids = jnp.stack(
+                    [
+                        jax.random.permutation(k, EXPERTS)[:TOPK]
+                        for k in jax.random.split(k2, tokens)
+                    ]
+                ).astype(jnp.int32)
+                wts = jax.nn.softmax(jax.random.normal(k3, (tokens, TOPK))).astype(
+                    jnp.bfloat16
+                )
+                args = (x, self.w1, self.w2, wts, ids, self.s1, self.s2, None, None)
+                kwargs = dict(
+                    topk=TOPK, activation_name="silu", permute_dense_threshold=512
+                )
+                streamed = _fused_moe_jax(*args, **kwargs)
+                with mock.patch(
+                    "sglang_tpu.moe.pallas.moe_stream.maybe_moe_stream",
+                    return_value=None,
+                ):
+                    expected = _fused_moe_jax(*args, **kwargs)
+                np.testing.assert_allclose(
+                    np.asarray(streamed, np.float32),
+                    np.asarray(expected, np.float32),
+                    rtol=2e-2,
+                    atol=2e-2,
+                )
+
     def test_few_tokens_match_route_meta_path(self):
         """Verify windows (2..8 tokens) match the routed path up to the f32
         combine order, including shared experts and padding rows."""
@@ -260,6 +295,120 @@ class TestMoeStreamBs1(CustomTestCase):
                 )
                 if pad:
                     np.testing.assert_array_equal(np.asarray(actual[-1], np.float32), 0)
+
+    def _routing(self, tokens, seed, experts, pad_rows=0):
+        k1, k2, k3 = jax.random.split(jax.random.PRNGKey(seed), 3)
+        x = (jax.random.normal(k1, (tokens, HIDDEN)) * 3).astype(jnp.bfloat16)
+        ids = jnp.stack(
+            [
+                jax.random.permutation(k, experts)[:TOPK]
+                for k in jax.random.split(k2, tokens)
+            ]
+        ).astype(jnp.int32)
+        wts = jax.nn.softmax(jax.random.normal(k3, (tokens, TOPK))).astype(jnp.float32)
+        if pad_rows:
+            ids = ids.at[-pad_rows:].set(-1)
+        return x, ids, wts
+
+    def test_ring_bit_identical_to_stream_kernels(self):
+        """The ring kernel reproduces moe_stream_bs1 (one token) and
+        moe_stream_few_tokens bit for bit: same per-expert math, same per-token
+        summation order, including gathered-row chunks and padding rows."""
+        from sglang_tpu.moe.pallas.moe_stream import (
+            RingConfig,
+            moe_stream_bs1,
+            moe_stream_few_tokens,
+            moe_stream_ring,
+        )
+
+        cases = (
+            # tokens, seed, expert range (narrow = shared experts), padding rows
+            (1, 30, EXPERTS, 0),
+            (2, 31, 24, 0),
+            (6, 32, EXPERTS, 1),
+            (8, 33, 16, 0),
+            (9, 34, EXPERTS, 0),
+            (16, 35, EXPERTS, 2),
+            # 10 experts for 24 tokens: ~19 rows per expert, three gathered chunks.
+            (24, 36, 10, 0),
+            (64, 37, EXPERTS, 3),
+        )
+        for limit in (LIMIT, None):
+            for tokens, seed, experts, pad in cases:
+                with self.subTest(tokens=tokens, experts=experts, limit=limit):
+                    x, ids, wts = self._routing(tokens, seed, experts, pad)
+                    old = moe_stream_bs1 if tokens == 1 else moe_stream_few_tokens
+                    expected = old(
+                        x, ids, wts, self.w1, self.s1, self.w2, self.s2, limit
+                    )
+                    actual = moe_stream_ring(
+                        x, ids, wts, self.w1, self.s1, self.w2, self.s2, limit
+                    )
+                    np.testing.assert_array_equal(
+                        np.asarray(actual).view(np.uint16),
+                        np.asarray(expected).view(np.uint16),
+                    )
+        # Schedules other than the default: shallow ring, one DMA per slab, gathering
+        # from two tokens on, 16-row chunks.
+        x, ids, wts = self._routing(12, 38, 20, 1)
+        expected = moe_stream_few_tokens(
+            x, ids, wts, self.w1, self.s1, self.w2, self.s2, LIMIT
+        )
+        for cfg in (
+            RingConfig(slots=2, w1_dmas=1, w2_dmas=1),
+            RingConfig(slots=3, w1_dmas=4, w2_dmas=2, gather_above=1),
+            RingConfig(gather_above=1, gather_rows=16),
+        ):
+            with self.subTest(cfg=cfg):
+                actual = moe_stream_ring(
+                    x, ids, wts, self.w1, self.s1, self.w2, self.s2, LIMIT, cfg=cfg
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(actual).view(np.uint16),
+                    np.asarray(expected).view(np.uint16),
+                )
+
+    def test_ring_all_padding_is_zero(self):
+        from sglang_tpu.moe.pallas.moe_stream import moe_stream_ring
+
+        x, ids, wts = self._routing(4, 39, EXPERTS, 4)
+        out = moe_stream_ring(x, ids, wts, self.w1, self.s1, self.w2, self.s2, LIMIT)
+        np.testing.assert_array_equal(np.asarray(out, np.float32), 0)
+
+
+class TestRingFlag(CustomTestCase):
+    """SGLANG_TPU_ENABLE_STREAMING_MOE_RING selects the ring kernel; off keeps
+    moe_stream_bs1 / moe_stream_few_tokens. Host-side dispatch: no TPU needed."""
+
+    def test_flag_selects_kernel(self):
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.moe.pallas import moe_stream as ms
+
+        experts, hidden, two_n = 16, 1024, 256
+        w1 = jnp.zeros((experts, hidden, two_n), jnp.float8_e4m3fn)
+        w2 = jnp.zeros((experts, two_n // 2, hidden), jnp.float8_e4m3fn)
+        s1 = jnp.ones((experts, 1, 1, two_n), jnp.float32)
+        s2 = jnp.ones((experts, 1, 1, hidden), jnp.float32)
+        kernels = ("moe_stream_bs1", "moe_stream_few_tokens", "moe_stream_ring")
+        for tokens, old in ((1, "moe_stream_bs1"), (4, "moe_stream_few_tokens")):
+            x = jnp.zeros((tokens, hidden), jnp.bfloat16)
+            ids = jnp.zeros((tokens, TOPK), jnp.int32)
+            wts = jnp.zeros((tokens, TOPK), jnp.float32)
+            for ring, chosen in ((False, old), (True, "moe_stream_ring")):
+                with (
+                    self.subTest(tokens=tokens, ring=ring),
+                    tpu_envs.SGLANG_TPU_ENABLE_STREAMING_MOE_RING.override(ring),
+                    mock.patch.multiple(
+                        ms, **dict.fromkeys(kernels, mock.DEFAULT)
+                    ) as mocks,
+                ):
+                    ms.maybe_moe_stream(
+                        x, w1, w2, wts, ids, s1, s2, None, None,
+                        activation_name="silu", no_combine=False,
+                        use_group_offset=False, w_quant_bits=0,
+                    )  # fmt: skip
+                    called = [name for name in kernels if mocks[name].called]
+                    self.assertEqual(called, [chosen])
 
 
 if __name__ == "__main__":

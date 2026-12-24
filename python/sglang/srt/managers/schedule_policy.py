@@ -1648,6 +1648,7 @@ class PrefillAdder:
                 max_prefill_bs=self.max_prefill_bs,
                 max_running_requests=self.max_running_requests,
                 waiting_queue_len=self.waiting_queue_len,
+                mid_chunk=True,
             )
 
         if self.chunked_req_limit is not None:

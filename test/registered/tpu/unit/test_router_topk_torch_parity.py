@@ -6,6 +6,7 @@ from sglang.test.ci.ci_register import register_tpu_ci
 
 register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
+import itertools
 import types
 import unittest
 
@@ -19,7 +20,9 @@ try:
 except Exception:  # pragma: no cover - non-TPU host
     _HAS_TPU = False
 
-E, K, SCALE = 896, 16, 2.5
+SCALE = 2.5
+# (experts, top-k) of each validated router shape.
+SHAPES = ((896, 16), (288, 8), (256, 8))
 
 
 @unittest.skipUnless(_HAS_TPU, "requires a TPU backend")
@@ -31,12 +34,16 @@ class TestRouterTopkTorchParity(CustomTestCase):
         rt.register_router_topk_op()
         cls.rt = rt
 
-    def _compare(self, logits, bias, apply_on_output, msg):
+    def _compare(self, logits, bias, k, apply_on_output, msg):
         from sglang.srt.layers.moe.topk import biased_topk_impl
 
         lt, bt = logits.to("tpu"), bias.to("tpu")
-        self.assertTrue(self.rt._eligible(lt, bt, K, 0), msg)
-        args = (lt, lt, bt, K, True, "sigmoid", 0, SCALE, None, None, apply_on_output)
+        single_sort = (
+            logits.shape[0] == 1
+            and logits.shape[1] <= self.rt.SINGLE_TOKEN_SORT_MAX_EXPERTS
+        )
+        self.assertEqual(self.rt._eligible(lt, bt, k, 0), not single_sort, msg)
+        args = (lt, lt, bt, k, True, "sigmoid", 0, SCALE, None, None, apply_on_output)
         ref_w, ref_ids = (t.cpu() for t in biased_topk_impl(*args))
         got_w, got_ids = (
             t.cpu() for t in self.rt.biased_topk_around(biased_topk_impl, *args)
@@ -50,17 +57,19 @@ class TestRouterTopkTorchParity(CustomTestCase):
 
     def test_matches_biased_topk_impl(self):
         g = torch.Generator().manual_seed(0)
-        for dtype in (torch.bfloat16, torch.float32):
+        for (e, k), dtype in itertools.product(SHAPES, (torch.bfloat16, torch.float32)):
             for case in ("random", "ties"):
                 for tokens in (1, 8, 64, 65, 513):
                     for apply_on_output in (False, True):
-                        logits = torch.randn(tokens, E, generator=g) * 2.0
+                        logits = torch.randn(tokens, e, generator=g) * 2.0
                         if case == "ties":
                             logits = torch.round(logits * 2) / 2  # ~17 values
-                        bias = (torch.randn(E, generator=g) * 0.05).float()
-                        msg = f"{dtype} {case} {tokens=} {apply_on_output=}"
+                        bias = (torch.randn(e, generator=g) * 0.05).float()
+                        msg = f"{e=} {k=} {dtype} {case} {tokens=} {apply_on_output=}"
                         with self.subTest(msg=msg):
-                            self._compare(logits.to(dtype), bias, apply_on_output, msg)
+                            self._compare(
+                                logits.to(dtype), bias, k, apply_on_output, msg
+                            )
 
     def test_muse_spark_route_matches_sort(self):
         """Muse's _route through the Pallas op vs the sort path, f32 logits scaled

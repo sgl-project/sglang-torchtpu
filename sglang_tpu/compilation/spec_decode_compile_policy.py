@@ -135,15 +135,14 @@ class BaseSpecDecodeCompilePolicyMixin:
         assert self.b_bucketer is not None
         shapes = self._target_verify_shapes()
         modes = self.target_verify_logits_output_modes()
+        cases = [(bs, width, mode) for width, bs in shapes for mode in modes]
         logger.info(
             "[spec compile policy] TARGET_VERIFY: %d shapes "
-            "(bs=%s, draft_token_num=%s, logits=%s)",
-            len(shapes) * len(modes),
-            list(self.b_bucketer.buckets),
-            sorted({width for width, _ in shapes}),
+            "(bs x draft_token_num=%s, logits=%s)",
+            len(cases),
+            [(bs, width) for width, bs in shapes],
             [mode.name for mode in modes],
         )
-        cases = [(bs, width, mode) for width, bs in shapes for mode in modes]
         compile_range = (
             tqdm.tqdm(
                 cases,
@@ -179,16 +178,33 @@ class BaseSpecDecodeCompilePolicyMixin:
     def _target_verify_shapes(self) -> list[tuple[int, int]]:
         """(verify width, bs) pairs TARGET_VERIFY runs at."""
         assert self.b_bucketer is not None
-        return [(self.draft_token_num, bs) for bs in self.b_bucketer.buckets]
+        return [
+            (width, bs)
+            for bs in self.b_bucketer.buckets
+            for width in self.verify_widths_at(bs)
+        ]
 
     def _verify_spec_info(self, width: int) -> SpecInput:
         """Dummy TARGET_VERIFY spec info of one verify width."""
-        assert width == self.draft_token_num, (width, self.draft_token_num)
-        return self.make_verify_spec_info()
+        return self.verify_spec_info_at(width)
 
     def target_verify_logits_output_modes(self) -> tuple[LogitsOutputMode, ...]:
         """Every logits mode the spec worker requests for its verify forward."""
         return (LogitsOutputMode.FULL_VOCAB,)
+
+    def verify_widths_at(self, bs: int) -> tuple[int, ...]:
+        """Verify rows per request the spec worker runs at batch bucket bs."""
+        del bs
+        return (self.draft_token_num,)
+
+    def verify_spec_info_at(self, width: int) -> SpecInput:
+        """make_verify_spec_info at width verify rows per request."""
+        if width != self.draft_token_num:
+            raise NotImplementedError(
+                f"{type(self).__name__} verifies only {self.draft_token_num} rows "
+                f"per request, not {width}."
+            )
+        return self.make_verify_spec_info()
 
     def _precompile_extend_full(self) -> list[PendingCall]:
         """Compile target prefill with and without speculative input state."""

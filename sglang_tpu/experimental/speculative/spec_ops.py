@@ -874,6 +874,77 @@ def _finalize(
     )
 
 
+def _finalize_bonus(
+    bonus_tokens: torch.Tensor, seq_lens: torch.Tensor, live_mask: torch.Tensor
+) -> AcceptResult:
+    """_finalize of a step without drafts: each live request commits its bonus alone.
+
+    Takes no [pbs, 0] draft tensor: XLA rejects a zero-sized one under direct compile.
+    """
+    accept_lens = live_mask.to(torch.int64)
+    accept_tokens = bonus_tokens[:, None]
+    return AcceptResult(
+        num_correct_drafts=torch.zeros_like(accept_lens),
+        bonus_tokens=bonus_tokens,
+        accept_tokens=accept_tokens,
+        accept_lens=accept_lens.to(torch.int32),
+        next_seq_lens=seq_lens + accept_lens,
+        window_tokens=accept_tokens.clamp_min(0).reshape(-1),
+        window_seq_lens=seq_lens + 1,
+        live_mask=live_mask,
+        last_steps=accept_lens - 1,
+    )
+
+
+@compiled_op()
+def finalize_bonus(
+    bonus_tokens: torch.Tensor, seq_lens: torch.Tensor, live_mask: torch.Tensor
+) -> AcceptResult:
+    """finalize_accept of a step without drafts; the owner warms it."""
+    return _finalize_bonus(bonus_tokens, seq_lens, live_mask)
+
+
+@compiled_op()
+def accept_bonus_greedy_step(
+    target_logits: torch.Tensor, seq_lens: torch.Tensor, live_mask: torch.Tensor
+) -> AcceptResult:
+    """accept_greedy_step without drafts: the bonus is the argmax of the [pbs, V] row."""
+    bonus = torch.argmax(target_logits, dim=-1)
+    return _finalize_bonus(bonus, seq_lens, live_mask)
+
+
+@compiled_op()
+def accept_bonus_greedy_top_k_step(
+    top_ids: torch.Tensor, seq_lens: torch.Tensor, live_mask: torch.Tensor
+) -> AcceptResult:
+    """accept_greedy_top_k_step without drafts: the bonus is each row's top id."""
+    return _finalize_bonus(top_ids[:, 0].to(torch.int64), seq_lens, live_mask)
+
+
+@compiled_op()
+def accept_bonus_target_only_step(
+    target_logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    top_ps: torch.Tensor,
+    min_ps: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+    rng_step: torch.Tensor,
+) -> tuple[AcceptResult, torch.Tensor]:
+    """accept_target_only_step without drafts, the same draws: the bonus from the
+    filtered target p, the argmax for top_k <= 1 rows; also the next rng_step."""
+    p = _filtered_target_probs(
+        target_logits, temperatures, top_ks, top_ps, min_ps, num_verify_rows=1
+    )
+    sample_bonus = _exponential_race(
+        p, hash_uniforms(rng_step, _STREAM_BONUS, tuple(p.shape))
+    )
+    greedy = (top_ks <= 1).view(-1)
+    bonus = torch.where(greedy, torch.argmax(p, dim=-1), sample_bonus)
+    return _finalize_bonus(bonus, seq_lens, live_mask), rng_step + 1
+
+
 @compiled_op(warmup=lambda ctx: _accept_step_warmup_args(ctx, sampled=False))
 def accept_greedy_step(
     target_logits: torch.Tensor,
@@ -1162,6 +1233,9 @@ def _finalize_warmup_args(ctx: SpecOpWarmupContext) -> tuple[torch.Tensor, ...]:
 # no cumprod, no advanced-index gather, no exponential_ (U64 lowering).
 def _leading_true(mask: torch.Tensor) -> torch.Tensor:
     """Length of the all-True prefix along the last dim, [bs] int64."""
+    if mask.shape[-1] == 0:
+        # A step without drafts; argmax has no identity over an empty dim.
+        return torch.zeros(mask.shape[:-1], dtype=torch.int64, device=mask.device)
     first_false = (~mask).to(torch.int32).argmax(dim=-1)
     return torch.where(mask.all(dim=-1), mask.shape[-1], first_false)
 

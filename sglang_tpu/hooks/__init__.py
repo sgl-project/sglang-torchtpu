@@ -27,6 +27,10 @@ from sglang_tpu.hooks.dflash_mla import (
     dflash_mla_head_dims,
     select_dflash_mla_attention,
 )
+from sglang_tpu.hooks.dp_oneshot_reduce_scatter import (
+    dp_gather_via_all_gather,
+    dp_reduce_scatter_tensor,
+)
 from sglang_tpu.hooks.draft_kv_pool import (
     attach_unified_draft_kv_pool,
     bind_unified_swa_draft_host_pool,
@@ -37,6 +41,7 @@ from sglang_tpu.hooks.draft_kv_pool import (
     price_unified_hicache_draft_bytes,
 )
 from sglang_tpu.hooks.dsa_kv_pool import size_tpu_dsa_kv_pool
+from sglang_tpu.hooks.dsa_tail_query import arm_tail_query, skip_q_b
 from sglang_tpu.hooks.dsv4 import hook_specs as dsv4_hooks
 from sglang_tpu.hooks.dsv4 import (
     register_tpu_dsv4_resolution_hooks,
@@ -55,6 +60,7 @@ from sglang_tpu.hooks.encoder import (
 )
 from sglang_tpu.hooks.experimental_spec import hook_specs
 from sglang_tpu.hooks.expert_location import hook_specs as expert_location_hooks
+from sglang_tpu.hooks.expert_remap import logical_to_physical_dynamic
 from sglang_tpu.hooks.fp4_kv_exact import hook_specs as fp4_kv_exact_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
     attach_glm5_next_nextn_multimodal_forward,
@@ -66,7 +72,16 @@ from sglang_tpu.hooks.glm5_next_vision import (
     forward_glm5_next_multimodal,
 )
 from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
+from sglang_tpu.hooks.glm_loop_prefill_sp import (
+    build_glm_loop_prefill_sp,
+    build_glm_loop_token_local_moe,
+    load_glm_loop_weights,
+    rebind_glm_loop_replicated_mla,
+)
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
+from sglang_tpu.hooks.host_extend_positions import (
+    hook_specs as host_extend_positions_hooks,
+)
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
 from sglang_tpu.hooks.hyperconnection import eager_gated_residual
 from sglang_tpu.hooks.k3_megakernel import (
@@ -96,6 +111,7 @@ from sglang_tpu.hooks.mhc import (
     register_mhc_ops,
     wire_hc_ffn_post_pre,
 )
+from sglang_tpu.hooks.mla_padded_query import padded_q_backend, try_fused_vc_o_proj
 from sglang_tpu.hooks.moe_fused_ep import hook_specs as moe_fused_ep_hooks
 from sglang_tpu.hooks.moe_topk import (
     biased_grouped_topk,
@@ -116,6 +132,7 @@ from sglang_tpu.hooks.pp_output_copy import (
 from sglang_tpu.hooks.profiler_options import (
     init_tpu_profile_options,
     start_tpu_profile_with_options,
+    start_xprof_debug_server,
     stash_profiler_kwargs,
 )
 from sglang_tpu.hooks.qsa_dense import hook_specs as qsa_dense_hooks
@@ -128,6 +145,7 @@ from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
 from sglang_tpu.hooks.raiden_trace_request_ids import (
     hook_specs as raiden_trace_request_ids_hooks,
 )
+from sglang_tpu.hooks.rms_norm_small_m import rms_norm_forward_native
 from sglang_tpu.hooks.routed_experts_capture import (
     device_cache_on_every_rank,
     skip_readback_without_host_cache,
@@ -340,6 +358,26 @@ HOOKS: list[tuple] = [
         HookType.AROUND,
     ),
     (
+        "sglang.srt.models.glm_loop.build_glm_loop_prefill_sp",
+        build_glm_loop_prefill_sp,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.glm_loop.build_glm_loop_token_local_moe",
+        build_glm_loop_token_local_moe,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.glm_loop.GlmLoopForConditionalGeneration.load_weights",
+        load_glm_loop_weights,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.glm_loop.GlmLoopSharedSlots.rebind",
+        rebind_glm_loop_replicated_mla,
+        HookType.AROUND,
+    ),
+    (
         "sglang.srt.models.glm5_next.Glm5NextVisionModel.__init__",
         attach_glm5_next_vision_runner,
         HookType.AFTER,
@@ -430,6 +468,16 @@ HOOKS: list[tuple] = [
         HookType.AROUND,
     ),
     (
+        "sglang.srt.layers.dp_attention.dp_reduce_scatter_tensor",
+        dp_reduce_scatter_tensor,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.layers.dp_attention._dp_gather_via_all_gather",
+        dp_gather_via_all_gather,
+        HookType.AROUND,
+    ),
+    (
         "sglang.srt.models.kimi_k3.merged_moe_all_reduce",
         twolevel_merged_moe_all_reduce,
         HookType.AROUND,
@@ -437,6 +485,11 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.models.kimi_k3._add3",
         kimi_k3_latent_up_tail_add3,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.layers.layernorm.RMSNorm.forward_native",
+        rms_norm_forward_native,
         HookType.AROUND,
     ),
     (
@@ -457,6 +510,11 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.layers.moe.topk.biased_grouped_topk_impl",
         biased_grouped_topk,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.eplb.expert_location_dispatch._topk_ids_logical_to_physical_dynamic",
+        logical_to_physical_dynamic,
         HookType.AROUND,
     ),
     (
@@ -510,6 +568,29 @@ HOOKS: list[tuple] = [
         HookType.AROUND,
     ),
     (
+        "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla."
+        "DeepseekMLAForwardMixin._padded_q_backend",
+        padded_q_backend,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla."
+        "DeepseekMLAForwardMixin._try_fused_vc_o_proj",
+        try_fused_vc_o_proj,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla."
+        "DeepseekMLAForwardMixin.forward_absorb_prepare",
+        arm_tail_query,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.deepseek_v2.DeepseekV2AttentionMLA.q_b_proj_forward",
+        skip_q_b,
+        HookType.AROUND,
+    ),
+    (
         "sglang.srt.configs.model_config.ModelConfig._derive_model_shapes",
         dflash_mla_head_dims,
         HookType.AFTER,
@@ -545,6 +626,11 @@ HOOKS: list[tuple] = [
         HookType.AFTER,
     ),
     (
+        "sglang.srt.managers.scheduler_components.profiler_manager.SchedulerProfilerManager.__post_init__",
+        start_xprof_debug_server,
+        HookType.AROUND,
+    ),
+    (
         "sglang.srt.managers.scheduler_components.profiler_manager.SchedulerProfilerManager._profile",
         stash_profiler_kwargs,
         HookType.AROUND,
@@ -569,6 +655,8 @@ HOOKS: list[tuple] = [
 HOOKS.extend(dsv4_hooks())
 
 HOOKS.extend(host_padding_hooks())
+
+HOOKS.extend(host_extend_positions_hooks())
 
 HOOKS.extend(qsa_dense_hooks())
 

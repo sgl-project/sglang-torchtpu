@@ -115,6 +115,24 @@ def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
+def mla_kv_shards() -> int:
+    """Attention-TP ranks that share one copy of the sparse-MLA latent cache."""
+    return max(1, tpu_envs.SGLANG_TPU_DSA_MLA_KV_SHARDS.get())
+
+
+def index_key_shards() -> int:
+    """Attention-TP ranks that share one copy of the DSA index-key cache."""
+    if not tpu_envs.SGLANG_TPU_DSA_INDEX_KEY_SHARDS.get():
+        return 1
+    return mla_kv_shards()
+
+
+def index_key_shard_pages(num_pages: int, shards: int) -> int:
+    """Index-key pages one rank allocates: its page ids plus, when sharded, a
+    trash page that writers of other ranks' tokens aim at."""
+    return num_pages if shards <= 1 else _cdiv(num_pages, shards) + 1
+
+
 def kpool_raw_ring_pages(*, page_size: int, kpool: int) -> int:
     """Ring pages per request slot for the pooled indexer's raw key|gate rows,
     or 0 to keep one raw row per cached token.
@@ -1409,6 +1427,8 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         self._index_head_dim = index_head_dim
         self._index_key_layers = index_key_layers
         self._index_kpool = index_kpool
+        self.mla_shards = mla_kv_shards()
+        self.index_shards = index_key_shards()
         # With a raw ring, request slot r keeps its raw rows at pages
         # r * raw_ring_pages_cnt + p % raw_ring_pages_cnt, allocated by attach_raw_ring().
         self.raw_ring_pages_cnt = kpool_raw_ring_pages(
@@ -1454,6 +1474,8 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         raw_ring: bool = False,
         qk_rope_head_dim: int = 64,
         index_dcp: int = 1,
+        mla_shards: int = 1,
+        index_shards: int = 1,
     ) -> int:
         """Bytes one token takes across all layers' buffers, as allocated.
         A raw ring is sized by request slots, not tokens, so it is not counted."""
@@ -1461,7 +1483,10 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         if index_kpool > 1 and not raw_ring:
             index_bytes += 2 * index_head_dim * torch.bfloat16.itemsize
         index_bytes *= index_dcp
-        layer_bytes = cls.NOPE_BYTES + cls.rope_bytes_per_token(qk_rope_head_dim)
+        index_bytes = _cdiv(index_bytes, index_shards)
+        layer_bytes = _cdiv(
+            cls.NOPE_BYTES + cls.rope_bytes_per_token(qk_rope_head_dim), mla_shards
+        )
         return len(index_key_layers) * layer_bytes + sum(index_key_layers) * index_bytes
 
     @classmethod
@@ -1488,15 +1513,17 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
 
     def _create_buffers(self):
         rows_per_page = self.page_size // self.TOKENS_PER_ROW
+        # A sharded latent cache holds this rank's page ids only (kv_shard.py).
+        mla_pages = _cdiv(self.num_pages, self.mla_shards)
         nope_shape = (
-            self.num_pages,
+            mla_pages,
             self.page_size,
             self.NOPE_BYTES // self.LANE_BYTES,
             self.LANE_BYTES,
         )
         if self.qk_rope_head_dim > 0:
             rope_shape = (
-                self.num_pages,
+                mla_pages,
                 rows_per_page,
                 self.TOKENS_PER_ROW,
                 self.LANE_BYTES,
@@ -1507,7 +1534,7 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
             # buffer: P/D transfer and HiCache leave it out.
             rope_shape = (1, 1, self.TOKENS_PER_ROW, self.LANE_BYTES)
         index_key_shape = (
-            self.index_num_pages,
+            index_key_shard_pages(self.index_num_pages, self.index_shards),
             rows_per_page // self._index_kpool,
             self.TOKENS_PER_ROW,
             self.index_key_record_bytes(self._index_head_dim),
@@ -1588,6 +1615,9 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         del self.index_key_buffer
         del self.kpool_raw_buffer
 
+    # Debug captures the compiled graph writes (dsa_topk_overlap_debug.py).
+    debug_buffers: list = []
+
     def get_state(self) -> list[torch.Tensor]:
         """Every buffer the ops update in place, for direct_compile.
 
@@ -1602,6 +1632,7 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
                 self.rope_buffer,
                 self.index_key_buffer,
                 self.kpool_raw_buffer,
+                self.debug_buffers,
             )
             for buf in kind
             if buf is not None
@@ -1624,6 +1655,7 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         self.rope_buffer = take(self.rope_buffer)
         self.index_key_buffer = take(self.index_key_buffer)
         self.kpool_raw_buffer = take(self.kpool_raw_buffer)
+        self.debug_buffers = take(self.debug_buffers)
 
     def get_page_buffers(
         self, layer_id: int, *, include_raw: bool = True
@@ -1635,6 +1667,11 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         ``include_raw=False`` leaves the raw key|gate rows out: only the open
         pool (fewer than ``kpool`` tokens, never past a page) reads them, so a
         copy of whole cached pages (the host tier) does not need them."""
+        if self.mla_shards > 1:
+            raise NotImplementedError(
+                "A sharded MLA latent cache is not addressed by page id; nothing "
+                "that copies pages (host tier, P/D) supports it."
+            )
         i = layer_id - self.start_layer
         rope = (self.rope_buffer[i],) if self.qk_rope_head_dim > 0 else ()
         raw = self._paged_raw_buffers()[i] if include_raw else None
@@ -1658,6 +1695,11 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         (``dsa.raw``). A model without RoPE dims (``qk_rope_head_dim == 0``) has
         only a placeholder RoPE buffer that no op reads, so it stays behind.
         """
+        if self.mla_shards > 1:
+            raise NotImplementedError(
+                "A sharded MLA latent cache is not addressed by page id; P/D "
+                "transfer does not support it."
+            )
         kinds = [("mla.nope", self.nope_buffer)]
         if self.qk_rope_head_dim > 0:
             kinds.append(("mla.rope", self.rope_buffer))

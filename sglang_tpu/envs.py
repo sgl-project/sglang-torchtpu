@@ -101,12 +101,57 @@ class TpuEnvs:
     # (single_token_moe.few_token_moe); 0 keeps the gmm_v2 path. At most 32
     # (FEW_TOKENS_MAX; larger batches take gmm_v2, which is faster at 64).
     SGLANG_TPU_FEW_TOKEN_MOE_MAX_TOKENS = EnvInt(0)
-    # MoE: one kernel streaming the selected FP8 experts' weights for 1..8 tokens
+    # MoE: one kernel streaming the selected FP8 experts' weights for small batches
     # (moe/pallas/moe_stream.py); False keeps the gmm_v2 path.
     SGLANG_TPU_ENABLE_STREAMING_MOE_KERNEL = EnvBool(False)
+    # Largest token count for the streaming MoE kernel; 8 is the verify-window bound.
+    # Measured 1.8x over gmm_v2 at 16 tokens (256 experts x 6144 x 256/rank, top-8).
+    SGLANG_TPU_STREAMING_MOE_MAX_TOKENS = EnvInt(8)
+    # Streaming MoE through moe_stream_ring: one kernel walks the distinct selected
+    # experts once with several experts' weight DMAs in flight, instead of
+    # moe_stream_bs1 / moe_stream_few_tokens. Bit-identical; 1.4-2.7x faster per layer
+    # at 1-64 tokens, measured only at 256 experts x 6144 x 256 per rank (GLM LoopLM TP16).
+    SGLANG_TPU_ENABLE_STREAMING_MOE_RING = EnvBool(False)
     # FP8 linear: one W8A8 kernel for decode-sized batches (kernels/fp8_linear_small_m.py);
     # False keeps the XLA path.
     SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL = EnvBool(False)
+    # Most rows that take that kernel; wider batches keep the XLA path.
+    SGLANG_TPU_FP8_LINEAR_SMALL_M_MAX_TOKENS = EnvInt(16)
+    # FP8 linear: inputs of at least this many rows are quantized by one Pallas pass
+    # (kernels/fp8_quantize_rows.py) instead of XLA's amax + divide passes; 0 = off.
+    # An input XLA lays out transposed (a bmm output) costs a relayout copy.
+    SGLANG_TPU_FP8_LINEAR_PALLAS_QUANT_MIN_TOKENS = EnvInt(0)
+    # Absorbed MLA with an unsharded FP8 o_proj: batches of at least this many tokens
+    # run the w_vc bmm and o_proj's input quantize as one Pallas op (one scale per
+    # token and 8-head group), then o_proj as a Pallas FP8 GEMM; 0 = off.
+    SGLANG_TPU_MLA_FUSED_VC_O_PROJ_MIN_TOKENS = EnvInt(0)
+    # Dense FP8 linears of at least this many rows whose (K, N) has a measured tile
+    # in kernels/mla_vc_o_proj.py run as that Pallas GEMM, not XLA's dot; 0 = off.
+    SGLANG_TPU_FP8_LINEAR_PALLAS_GEMM_MIN_TOKENS = EnvInt(0)
+    # RMSNorm.forward_native calls of at most this many bf16 rows run as one Pallas
+    # op (kernels/rms_norm_small_m.py) instead of XLA's 2-4 tiny ops; 0 = off.
+    SGLANG_TPU_RMSNORM_SMALL_M_MAX_ROWS = EnvInt(0)
+    # RMSNorm.forward_native with a residual, at least this many rows: the add, the
+    # norm and the per-row FP8 quantize of its output in one Pallas pass
+    # (kernels/add_rmsnorm_fp8.py); a dense FP8 linear on that output reuses the
+    # quantized rows. 0 = off.
+    SGLANG_TPU_ADD_RMSNORM_FP8_MIN_TOKENS = EnvInt(0)
+    # RMSNorm.forward_native with a residual, at least this many rows (0 = off):
+    # normalize the bf16 residual it returns, not the f32 sum (one XLA read pass).
+    SGLANG_TPU_RMSNORM_ROUNDED_RESIDUAL_MIN_TOKENS = EnvInt(0)
+    # With that: the norm also forms its output's per-row FP8 quantize for dense FP8
+    # linears that read it (fp8_linear's stash) instead of their Pallas quantize.
+    SGLANG_TPU_RMSNORM_ROUNDED_RESIDUAL_FP8 = EnvBool(False)
+    # Under DP attention, build the speculative draft with the target's placement
+    # (MoE over the target's EP group) instead of inside one attention-TP group.
+    SGLANG_TPU_DRAFT_TARGET_PLACEMENT = EnvBool(False)
+    # Under DP attention (attention TP 1), DP-MoE combines of at most this many rows
+    # per rank run as a one-shot all-to-all + f32 sum instead of XLA's bf16
+    # reduce-scatter; 0 = off. Measured on tpu7x 2x2x1 at 12 rows: 18.6 vs 45.5 us.
+    SGLANG_TPU_DP_ONESHOT_REDUCE_SCATTER_MAX_ROWS = EnvInt(0)
+    # Same conditions: DP-MoE dispatch all-gathers of at most this many rows per rank
+    # run as the one-shot Pallas all-gather instead of XLA's; 0 = off.
+    SGLANG_TPU_DP_ONESHOT_ALL_GATHER_MAX_ROWS = EnvInt(0)
     # Sparse MLA: DSA extend batches of 512+ tokens (prefill, no speculative
     # decoding) through a query-blocked kernel, which fetches a block of queries'
     # pages once and masks each query's selection, instead of gathering every
@@ -116,6 +161,20 @@ class TpuEnvs:
     # not only pooled DSA. Not bit-exact with the per-query kernel (summation
     # order); False keeps it.
     SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL = EnvBool(False)
+    # Attention DP: the dummy request an idle rank runs while a peer prefills gets
+    # spread token ids (not all 0, which sends every row to the same experts), and
+    # its per-token tensors are built on host (no eager program per chunk length).
+    # Outputs of those rows are discarded either way.
+    SGLANG_TPU_DP_IDLE_EXTEND_SPREAD_IDS = EnvBool(False)
+    # KV offload (--enable-hierarchical-cache with a DMA io backend) for a plain
+    # sparse-MLA model: its split pool's page buffers move through the engine as
+    # raw bytes (split_mla_hicache.py). False keeps the startup rejection.
+    SGLANG_TPU_SPLIT_MLA_KV_OFFLOAD = EnvBool(False)
+    # Plain-DSA q-block prefill past its 256-page table cut (32k context at page
+    # 128): a batch whose longest request holds at most this many pages still
+    # takes it, a run-time switch with the per-query kernel; its bitmaps and page
+    # rows are sized by this bound. 0 keeps the per-query kernel past the cut.
+    SGLANG_TPU_QBLOCK_SPARSE_MLA_PREFILL_LIVE_PAGES = EnvInt(0)
     # DSA indexer token split, always on with attention TP > 1: prefill
     # (EXTEND / MIXED) batches of at least this many tokens (and at least 32
     # rows per rank) have every attention-TP rank store the index keys of all
@@ -133,8 +192,247 @@ class TpuEnvs:
     # rows it selected, with every head, so each selected cache row is gathered
     # by one rank instead of all; a Pallas all-to-all (kernels/oneshot_all_to_all.py)
     # moves queries and outputs, and the rows' all-reduce is skipped. Plain DSA
-    # prefill batches of the per-query kernel; attention TP must span the world.
+    # prefill batches the q-block kernel does not take for every context (GLM
+    # LoopLM later cycles too); attention TP must span the world.
     SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT = EnvBool(False)
+    # With the attention token split: move queries and outputs with one XLA
+    # all-to-all each whose split / concat axes do the window <-> head relayout
+    # ([T, heads, 576] -> [rows, world * heads, 576] and back), instead of the
+    # one-shot Pallas all-to-all plus view / transpose copies. Same bits. Measured
+    # only at TP16 on a 2x2x2 slice (GLM LoopLM: -4.7% uncached prefill time).
+    SGLANG_TPU_DSA_TOKEN_SPLIT_XLA_A2A = EnvBool(False)
+    # With the XLA all-to-all and page-sharded latent caches: build the query
+    # ([q_nope @ w_kc, rope(q_pe)] zero-padded to 640 lanes per head) in one Pallas
+    # kernel straight in the all-to-all's layout, instead of XLA's rope / W_UK /
+    # concat plus relayout copies and the 640 pad after the exchange. Same bits.
+    # Measured only on GLM LoopLM at 2x2x2 (-32 ms per uncached 8192-token chunk at
+    # TP16 and EP16), where its recipe turns it on.
+    SGLANG_TPU_DSA_TOKEN_SPLIT_FUSED_QUERY = EnvBool(False)
+    # Unsharded sparse MLA (attention DP): batches of at least this many tokens build
+    # the absorbed, roped, padded query in one kernel instead of XLA's bmm, rope,
+    # concat and pad (0: off).
+    SGLANG_TPU_DSA_PREFILL_FUSED_QUERY_MIN_TOKENS = EnvInt(0)
+    # With either fused query: run the kernel over a few heads and up to 2,048 tokens
+    # per grid step instead of all heads and 64 tokens. Same bits. Off by default.
+    SGLANG_TPU_DSA_QUERY_PREP_HEAD_MAJOR = EnvBool(False)
+    # With it: the kernel writes [T, heads, padded] tiles itself (in-VMEM transpose)
+    # instead of leaving XLA a relayout copy. Same bits. Off by default.
+    SGLANG_TPU_DSA_QUERY_PREP_TOKEN_MAJOR_OUT = EnvBool(False)
+    # The padded-query kernel also ropes the latent key's rope part (k_pe), in place
+    # of the model's separate key rope. Same math.
+    SGLANG_TPU_DSA_QUERY_PREP_KEY_ROPE = EnvBool(False)
+    # With KEY_ROPE, head-major query: the key is roped by its own small kernel before
+    # the query kernel, so the KV store need not wait for the query. Same bits.
+    SGLANG_TPU_DSA_QUERY_PREP_KEY_FIRST = EnvBool(False)
+    # Fused-query batches whose o_proj takes SGLANG_TPU_MLA_FUSED_VC_O_PROJ_MIN_TOKENS'
+    # path keep the query and the attention output head-major, [heads, T, d], from
+    # the query kernel to mla_vc_quant: no token-major transposes. Same bits.
+    SGLANG_TPU_DSA_HEAD_MAJOR_ATTN = EnvBool(False)
+    # Unsharded sparse MLA: batches of at least this many tokens gather each 16-query
+    # block's union of selected rows once and score it under a membership mask
+    # (mla_sparse/block_union.py; 0: off). Not bit-equal: within 2 bf16 ulp.
+    SGLANG_TPU_DSA_PREFILL_BLOCK_UNION_MIN_TOKENS = EnvInt(0)
+    # With that path: score two union pieces per grid step, each piece's softmax
+    # update in order, so one piece's matmuls overlap the other's vector work.
+    # Same bits. Off by default.
+    SGLANG_TPU_DSA_BLOCK_UNION_PAIRED_PIECES = EnvBool(False)
+    # With that path: two pieces per step and each step's rows in two halves, the next
+    # half's QK issued ahead of this half's softmax. Same bits. Off by default.
+    SGLANG_TPU_DSA_BLOCK_UNION_ROW_HALVES = EnvBool(False)
+    # With that path: FP8 operands in its scoring (implies row halves; softmax and
+    # accumulation stay f32). 1 = QK and PV (each (query, head) row scaled to FP8 once
+    # per block, P to the FP8 range), 2 = PV only (BF16 query against the FP8 keys),
+    # 3 = as 1 with scores, mask, max and exp2 in BF16, one softmax frame and one PV
+    # matmul per two pieces, and a block's last piece scored over 256-key multiples
+    # (needs heads % 16 == 0, else 1). Needs heads % 4 == 0, else BF16. Not bit-equal.
+    # 0 = off (default).
+    SGLANG_TPU_DSA_BLOCK_UNION_FP8 = EnvInt(0)
+    # With paired pieces, row halves or FP8: size the scoring grid to the batch's live
+    # steps instead of the packed buffer's capacity. Same bits. Off by default.
+    SGLANG_TPU_DSA_BLOCK_UNION_LIVE_GRID = EnvBool(False)
+    # With that path: packed union pieces per 16-query block on average; a batch that
+    # needs more takes the per-query kernel. Same bits for batches that fit. 0 = 8.
+    SGLANG_TPU_DSA_BLOCK_UNION_MEAN_PIECES = EnvInt(0)
+    # With paired pieces, row halves or FP8: comma-separated fractions of a batch's
+    # union pieces (e.g. "0.08,0.31") cutting its blocks into ranges, each range's
+    # SparseCore key gather running under the previous range's scoring. Same bits and
+    # the same batches on the union path. Empty = off.
+    SGLANG_TPU_DSA_BLOCK_UNION_SPLIT = EnvStr("")
+    # With SPLIT: build every range's gather operands before the first gather, so no
+    # range's SparseCore gather waits on operands XLA schedules late. Same bits.
+    SGLANG_TPU_DSA_BLOCK_UNION_SPLIT_EARLY = EnvBool(False)
+    # Union scoring kernels: build the FP8 [keys, 512] nope from the gathered words (a
+    # key's 4 chunks per word; FP8 tiles pack 4 keys per word) with a 4x4 byte
+    # transpose on the VPU instead of Mosaic's u8 reshape. Same bits. Off by default.
+    SGLANG_TPU_DSA_BLOCK_UNION_KEY_TRANSPOSE = EnvBool(False)
+    # FP8 mode 3 union scoring: four pieces per grid step instead of two (one softmax
+    # frame and one PV matmul over up to 4096 keys), amortizing each step's fixed MXU
+    # and pipeline cost. Not bit-equal. Off by default.
+    SGLANG_TPU_DSA_BLOCK_UNION_QUAD_PIECES = EnvBool(False)
+    # FP8 mode 3 union scoring: one DMA per key operand (nope, rope, membership words)
+    # per grid step over the step's adjacent pieces, not one per piece. Same bits.
+    SGLANG_TPU_DSA_BLOCK_UNION_MERGED_FETCH = EnvBool(False)
+    SGLANG_TPU_DSA_BLOCK_UNION_SPLIT_SLOT = EnvBool(False)
+    # Sparse MLA TensorCore rope cache: store whole 4-token word rows with the
+    # SparseCore writer, only a request's partial head/tail groups by XLA scatter.
+    # Same bits. Off by default.
+    SGLANG_TPU_DSA_ROPE_GROUP_STORE = EnvBool(False)
+    # Block-union plan kernel: walk only the bit planes below each block's largest
+    # pick and write only its live pieces of the union lists. Same bits.
+    SGLANG_TPU_DSA_BLOCK_UNION_TRIM = EnvBool(False)
+    # Block-union plan kernel: bit-transpose each block's 16 row bitmaps once, so
+    # the emit loop reads one word per (plane, vector), not 16. Same bits.
+    SGLANG_TPU_DSA_BLOCK_UNION_EMIT_TRANSPOSE = EnvBool(False)
+    # GLM LoopLM later cycles attend both banks with the sparse MLA kernel and
+    # merge by LSE; False keeps the torch gather path (glm_loop_attention).
+    SGLANG_TPU_GLM_LOOP_PALLAS_DUAL_BANK = EnvBool(True)
+    # That merge: both banks' (out, lse) behind a barrier and the per-(token, head)
+    # weights computed once on lane-dense [T, H]; not bit-equal. Off by default.
+    SGLANG_TPU_DSA_MERGE_BANKS_LANE_DENSE = EnvBool(False)
+    # Dual bank's window bank (each query's last `window` positions of its own cache)
+    # as band attention: one contiguous key band per 64-token block, read by TensorCore
+    # DMAs instead of a per-query gather. Not bit-equal. Off by default.
+    SGLANG_TPU_DSA_WINDOW_BAND = EnvBool(False)
+    # With SGLANG_TPU_DSA_WINDOW_BAND: the band kernel merges the prefix bank's
+    # (out, lse) in, instead of a separate merge over both banks' outputs.
+    SGLANG_TPU_DSA_WINDOW_BAND_MERGE = EnvBool(False)
+    # Block-union split ranges (range tables, row slices) built from the plan outside
+    # each layer's union/per-query cond: layers sharing a plan build them once.
+    SGLANG_TPU_DSA_BLOCK_UNION_PLAN_RANGES = EnvBool(False)
+    # With PLAN_RANGES: the first split range's gather runs before the union/per-query
+    # cond, so it can start under the query kernel. Same bits.
+    SGLANG_TPU_DSA_BLOCK_UNION_GATHER_FIRST = EnvBool(False)
+    # Block-union kernels write lse lane-dense, f32[T, heads], not [T, heads, 1],
+    # whose minor dim pads every value to 128 lanes in HBM. Same bits.
+    SGLANG_TPU_DSA_BLOCK_UNION_LSE_DENSE = EnvBool(False)
+    # The union plan keeps the SparseCore kernel's membership words 1D at a
+    # piece-aligned block stride, as the scoring kernels read them, instead of an
+    # XLA [blocks, UNION_CAP] slice copy. Same bits.
+    SGLANG_TPU_DSA_BLOCK_UNION_MEM_STRIDED = EnvBool(False)
+    # The union plan kernel reads the top-k rows in their TensorCore tile order (a
+    # row is 8-row tiles' strided 128-word chunks), not as an XLA linear copy.
+    # Same bits.
+    SGLANG_TPU_DSA_BLOCK_UNION_TILE_ROWS = EnvBool(False)
+    # TC-tiled sparse-MLA cache stores (nope tokens, ROPE_GROUP_STORE's rope groups)
+    # hand the SparseCore i32 word rows packed in XLA, not u8 rows that need a
+    # relayout copy. Same bits.
+    SGLANG_TPU_DSA_STORE_WORD_ROWS = EnvBool(False)
+    # DSA indexer, prefill: store the index keys as 4-token word rows on the
+    # SparseCore (XLA only for a request's partial first/last row), not the XLA
+    # gather / merge / whole-row scatter. Same bits.
+    SGLANG_TPU_DSA_INDEX_KEY_GROUP_STORE = EnvBool(False)
+    # DSA indexer layers, prefill: the q_b projection and the head-major sparse-MLA
+    # query with its roped key (SGLANG_TPU_DSA_HEAD_MAJOR_ATTN, ..._QUERY_PREP_KEY_ROPE,
+    # fp8_linear's Pallas q_b) run inside the top-k op, under its last top-k's
+    # SparseCore wait (hooks/dsa_tail_query.py). Same kernels. Off by default.
+    SGLANG_TPU_DSA_INDEX_TAIL_QUERY = EnvBool(False)
+    # GLM LoopLM, token split on page-sharded latent caches: per-rank cap (MiB) on the
+    # cycle-0 gathered Top-K rows later loop cycles reuse, which stay alive in the
+    # extend program's HBM temp (rows / rank x Top-K x 640 B per slot: 640 MiB per
+    # slot, 17.5 GiB for 28 slots at 8192 tokens, TP16). Loop slots past the cap
+    # rebuild the paired scratch and gather again at their own step instead. Rows per
+    # slot are static per compiled batch, so a cap sized for the largest batch leaves
+    # smaller ones untouched. -1 = no cap; 0 = every slot rebuilds. Same bits either way.
+    SGLANG_TPU_GLM_LOOP_PREFIX_STASH_MIB = EnvInt(-1)
+    # GLM LoopLM sequence-parallel prefill (glm_loop_prefill_sp.py): EXTEND batches of at
+    # least this many padded tokens, a multiple of TP x 128, keep the residual stream
+    # token-sharded over the TP group and complete the o_proj and FFN sums with
+    # reduce-scatters. Not bit-exact with the all-reduce path. 0 = off. The XLA
+    # reduce-scatter is SparseCore-offloaded only without the recipe flag
+    # --xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=false.
+    SGLANG_TPU_GLM_LOOP_PREFILL_SP_MIN_TOKENS = EnvInt(0)
+    # Experimental, under that SP prefill at EP == TP: MoE slots of batches of at least
+    # this many padded tokens run the fused EP MoE kernel (moe/pallas/fused_moe_v2) on
+    # the token shard, which returns this rank's rows of the routed sum, so the slot needs
+    # no output reduce-scatter. Not bit-exact (fp8 combine wire). 0 = off.
+    SGLANG_TPU_GLM_LOOP_PREFILL_FUSED_MOE_MIN_TOKENS = EnvInt(0)
+    # The shared expert next to that kernel: "tp" keeps the TP-sharded weights, runs them
+    # on the kernel's gathered fp8 rows and reduce-scatters the partial; "replicated"
+    # loads the whole shared expert on every rank (+37.7 MB per MoE layer) and runs it on
+    # the rank's own rows, with no collective.
+    SGLANG_TPU_GLM_LOOP_PREFILL_FUSED_MOE_SHARED = EnvStr("tp")
+    # Experimental, under attention DP over the whole TP group with EP == TP: MoE
+    # slots of EXTEND batches of at least this many padded tokens per rank run that
+    # fused EP MoE kernel on the rank's own tokens, with no MoE-input all-gather and
+    # no routed-output reduce-scatter. Shared expert as the flag above. Not bit-exact
+    # (fp8 wire). 0 = off.
+    SGLANG_TPU_GLM_LOOP_DP_PREFILL_FUSED_MOE_MIN_TOKENS = EnvInt(0)
+    # With that route and the replicated shared expert: add the shared expert's
+    # output inside the fused MoE op, tied to its row all-gather, so the shared
+    # expert runs while the rows are on the wire. Same bits. Off by default.
+    SGLANG_TPU_GLM_LOOP_DP_PREFILL_FUSED_MOE_SHARED_IN_OP = EnvBool(False)
+    # With that route: the combine kernel looks up the result rows' scales and
+    # forms the router-weight coefficients itself, as the push dispatch's does (no
+    # XLA gather of the scale mirror). Same bits. Off by default.
+    SGLANG_TPU_GLM_LOOP_DP_PREFILL_FUSED_MOE_COMBINE_SCALES = EnvBool(False)
+    # With that route: all-gather the token rows in device-id order rather than
+    # the rank map's order (faster when the rank map is permuted). Same bits.
+    SGLANG_TPU_GLM_LOOP_DP_PREFILL_FUSED_MOE_GATHER_DEVICE_ORDER = EnvBool(False)
+    # Fused EP MoE: lay contrib out expert-major so each tile commits with one DMA.
+    SGLANG_TPU_FUSED_EP_MOE_ONE_COMMIT = EnvBool(False)
+    # Fused EP MoE, single-weight-slot FP8 builds: gate/up halves in a three-slot ring
+    # plus one w2 slot, each refilled for the next expert after its last read.
+    SGLANG_TPU_FUSED_EP_MOE_WEIGHT_RING = EnvBool(False)
+    # Fused EP MoE: the number of hosts, as contiguous blocks of device ids (only 2
+    # applies; 0 = off). Rows bound for half the other host's ranks go int4 (lossy).
+    SGLANG_TPU_FUSED_EP_MOE_XHOST_FP4 = EnvInt(0)
+    # Fused EP MoE: each shard pushes an expert's runs starting at the next shard
+    # (own shard last) rather than at shard 0, spreading the links' load.
+    SGLANG_TPU_FUSED_EP_MOE_PUSH_ROTATE = EnvBool(False)
+    # Fused EP MoE (with ONE_COMMIT): push each (expert, dest) run as soon as the
+    # tile holding its last row has committed, not after the expert's last tile.
+    SGLANG_TPU_FUSED_EP_MOE_EARLY_PUSH = EnvBool(False)
+    # Fused EP MoE fed FP8 rows: fence them, so XLA materializes their producer once
+    # for every reader instead of recomputing it into the wire layout.
+    SGLANG_TPU_FUSED_EP_MOE_FENCE_QUANTIZED_INPUT = EnvBool(False)
+    # With that route and the shared expert in the op: ship the stashed FP8 rows and
+    # scales of the MoE input (fused norm or FP8_LINEAR_STASH_OWN_QUANT), not a re-quantize.
+    SGLANG_TPU_GLM_LOOP_DP_PREFILL_FUSED_MOE_PREQUANT_ROWS = EnvBool(False)
+    # Dense FP8 linears offer the per-row FP8 rows they quantize to later readers of
+    # the same input (fp8_linear's stash), e.g. the fused EP MoE's PREQUANT_ROWS.
+    SGLANG_TPU_FP8_LINEAR_STASH_OWN_QUANT = EnvBool(False)
+    SGLANG_TPU_FUSED_EP_MOE_DISPATCH_INT4 = EnvInt(0)
+    # Experimental: shard the sparse-MLA latent cache by page across groups of this
+    # many attention-TP ranks (page g on rank g % shards, at page g // shards); each
+    # rank attends its own pages and the group merges partials. 1 = replicated.
+    SGLANG_TPU_DSA_MLA_KV_SHARDS = EnvInt(1)
+    # With SGLANG_TPU_DSA_MLA_KV_SHARDS: the DSA index-key caches are sharded the same
+    # way. Decode-sized batches score each rank's own pages and merge the group's top-k
+    # by a score threshold; prefill-sized batches gather the live index pages first.
+    SGLANG_TPU_DSA_INDEX_KEY_SHARDS = EnvBool(False)
+    # Candidates per rank and row in that threshold merge; the index top-k (2048) is
+    # exact, less is exact while no rank holds more than this many of a row's top-k.
+    SGLANG_TPU_DSA_INDEX_SHARD_TOPK = EnvInt(1024)
+    # SGLANG_TPU_DSA_MLA_KV_SHARDS: merge the group's partials with one one-shot
+    # all-to-all of bf16 partial + f32 lse (and a one-shot query all-gather) for small
+    # batches, instead of an lse all-gather + f32 reduce-scatter.
+    SGLANG_TPU_DSA_MLA_KV_SHARD_A2A_MERGE = EnvBool(False)
+    # SGLANG_TPU_DSA_MLA_KV_SHARDS: decode-sized batches (<= 64 rows) gather and attend
+    # only each row's own candidates, in blocks of this many slots (a divisor of the row
+    # width; mla_sparse/ragged.py), instead of every slot of the row. 0 = off. One bank
+    # is bit-exact; two banks (GLM LoopLM later cycles) are within ~1 bf16 ulp.
+    SGLANG_TPU_DSA_KV_SHARD_RAGGED_BLOCK = EnvInt(0)
+    # Largest batch (rows) that path takes; wider MTP verify batches keep the per-query
+    # kernel. Its packed gather buffer holds every slot: rows x row width x 576 B per bank.
+    SGLANG_TPU_DSA_KV_SHARD_RAGGED_MAX_ROWS = EnvInt(64)
+    # SGLANG_TPU_DSA_MLA_KV_SHARDS + A2A merge: decode-sized batches of at least this
+    # many rows all-gather the q_b output (256 lanes per head) and absorb W_UK for every
+    # group head locally, instead of gathering the absorbed 576-lane query. 0 = off.
+    # Holds the group's W_UK per layer (64 heads: 12.6 MB bf16 per layer and rank).
+    SGLANG_TPU_DSA_KV_SHARD_RAW_Q_MIN_ROWS = EnvInt(0)
+    # Sparse MLA per-query kernel: native FP8 QK and PV (Q quantized per query row in
+    # VMEM, P scaled to the FP8 range; softmax and accumulation stay FP32). Calls with
+    # fewer than 32 heads keep the BF16 path. Not bit-exact with it.
+    SGLANG_TPU_DSA_FP8_QK_PV = EnvBool(False)
+    # Sparse MLA per-query kernel: chunk i + 1's SparseCore gather must finish before
+    # chunk i's attention starts, so the gather overlaps chunk i - 1's attention.
+    SGLANG_TPU_DSA_GATHER_AHEAD = EnvBool(False)
+    # Debug only, not for serving: log per layer the union (rows, pages) of the DSA
+    # top-k picks of each 16 .. 2048-row query block (dsa_topk_overlap_debug.py).
+    SGLANG_TPU_DEBUG_DSA_TOPK_OVERLAP = EnvBool(False)
+    # Debug only, not for serving: count the prefill batches whose block-union plan
+    # falls back to the per-query kernel, logged per rank (dsa_union_fallback_debug.py).
+    SGLANG_TPU_DEBUG_DSA_UNION_FALLBACK = EnvBool(False)
     # Vision: run single-sequence "tpu" vision attention through block-skipping splash
     # (attention/vision_splash.py); False keeps the segment-id flash op.
     SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION = EnvBool(False)
@@ -369,6 +667,15 @@ class TpuEnvs:
     # (twolevel_allreduce.py): host-local exchange, then cross-host. Applies
     # when TP spans the whole world; everything else keeps XLA's all-reduce.
     SGLANG_TPU_ENABLE_TWOLEVEL_ALLREDUCE = EnvBool(False)
+    # That all-reduce: the most rows it takes; larger batches keep XLA's all-reduce.
+    SGLANG_TPU_TWOLEVEL_ALLREDUCE_MAX_ROWS = EnvInt(1)
+    # With the two-level all-reduce on: TP all-reduces of more rows than it takes,
+    # up to this many, run the flat two-shot Pallas all-reduce
+    # (kernels/twoshot_all_reduce.py: column reduce-scatter + all-gather by remote
+    # DMA, f32 sums); 0 keeps XLA's. Payloads above 1 MiB per rank keep XLA's too.
+    # Not bit-exact with XLA's all-reduce (sum order); the two-shot sum is correctly
+    # rounded.
+    SGLANG_TPU_TWOSHOT_ALLREDUCE_MAX_ROWS = EnvInt(0)
     # That all-reduce: the in-host phase waits only for the host's peers; the
     # cross-host barrier is checked just before the cross-host phase, so its
     # latency overlaps the in-host exchange (twolevel_allreduce._kernel). Same
@@ -446,6 +753,12 @@ class TpuEnvs:
     # Host padding is unconditional; this routes speculative batches to the
     # experimental spec worker, which keeps their metadata on the host as well.
     SGLANG_TPU_HOST_PADDING_NO_D2H = EnvBool(True)
+    # Extend positions from the scheduler's host length lists; reading back the uploaded lengths
+    # waits for the forward in flight and serializes the overlap scheduler (attention DP).
+    SGLANG_TPU_HOST_EXTEND_POSITIONS = EnvBool(False)
+    # HiCache load-back keeps the allocator's host-built device indices instead of uploading and reading them back
+    # (that read waits for the forward in flight). Same index values.
+    SGLANG_TPU_HICACHE_HOST_LOAD_INDICES = EnvBool(False)
 
     # Speculative decoding
     # Route DFLASH/DSPARK to sglang_tpu.experimental.TpuBlockSpecWorker and MTP
@@ -463,6 +776,26 @@ class TpuEnvs:
     SGLANG_TPU_SPEC_STEPS_BY_RUNNING = EnvStr(None)
     # SGLANG_SIMULATE_ACC_LEN per draft-step count of that schedule, "K:AL,...".
     SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS = EnvStr(None)
+    # TpuChainSpecWorker under --speculative-adaptive: steps without drafts at batch
+    # buckets >= this skip commit's draft forward (and its draft KV write and carry
+    # update); 0 never skips. Such a step then runs only the target forward, as plain
+    # decode does. A request that drafts again after skipped steps (its batch shrank
+    # into a drafting bucket) drafts from a stale carry over a draft KV with a hole
+    # at the skipped positions: verification stays lossless, acceptance drops.
+    SGLANG_TPU_CHAIN_SPEC_SKIP_COMMIT_MIN_BS = EnvInt(0)
+    # Chain spec worker: log per-position draft acceptance every this many verify
+    # steps (accept_hist.py; host-side counts, no device sync). 0 = off.
+    SGLANG_TPU_SPEC_ACCEPT_HIST_INTERVAL = EnvInt(0)
+    # Attention DP with a replicated LM head: greedy draft tokens come from a
+    # vocab-sharded head argmax across the DP ranks (dp_greedy_argmax.py).
+    SGLANG_TPU_DP_GREEDY_LM_HEAD = EnvBool(False)
+    # TpuChainSpecWorker (MTP, EAGLE3) serves request features in its shared verify
+    # and prefill sampling, at the batch bucket through warmed programs: logit_bias,
+    # frequency/presence/repetition penalties (penalizer state on the host),
+    # grammar masks (structured output, tool_choice) and output logprobs with
+    # top_logprobs. Off: those requests are refused, as before; startup warms
+    # nothing extra.
+    SGLANG_TPU_SPEC_REQUEST_FEATURES = EnvBool(False)
     # PD on the experimental spec worker: the prefill ships the target's draft-input
     # hidden states (pd_hidden_pool.py) and the decode builds the draft KV and carry,
     # instead of the prefill running the draft over the prompt.
@@ -543,6 +876,43 @@ class TpuEnvs:
     # partials on-chip, then send one chip sum per row to another chip's owner, halving
     # off-chip bytes (one extra bf16 rounding).
     SGLANG_TPU_ENABLE_FUSED_RS_ETP_TWOLEVEL = EnvBool(False)
+    # SparseCore top-k: bound the k-th largest from below by the k-th largest of
+    # the 16-key block maxima, copy each slice's keys above it (and their columns)
+    # aside, and run the radix select and the emit on those. Same indices in the
+    # same order. Partitioned rows only. Off by default.
+    SGLANG_TPU_SCTOPK_COMPACT = EnvBool(False)
+    # DSA indexer: hand the score table to the partitioned SparseCore top-k as the
+    # flat words the scoring kernel wrote ([T, lanes / 128, 128] i32), not as a 2-D
+    # [T, lanes] view that costs three layout conversions of the table. Same kernel,
+    # same rows in the same order. Off by default.
+    SGLANG_TPU_SCTOPK_FLAT_SCORES = EnvBool(False)
+    # DSA indexer, EXTEND batches with rows past one SparseCore slice (32K keys),
+    # with SGLANG_TPU_SCTOPK_FLAT_SCORES: score the rows in chunks of this many
+    # tokens and run each chunk's SparseCore top-k under the next chunk's scoring.
+    # Same rows in the same order. 0 = off.
+    SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS = EnvInt(0)
+    # DSA indexer: KV pages per block of the StreamIndex mixed (extend) pass. The
+    # kernel's per-block cost (page DMAs, strided score-row writes) dominates at the
+    # default 2; 16 measured 4.20 -> 2.11 ms per layer at 2,048 tokens on 90K. Same
+    # scores. 0 = default.
+    SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES = EnvInt(0)
+    # DSA indexer: queries per block of the StreamIndex mixed (extend) pass; each
+    # (query block, KV block) step pays its page DMAs and matmul fill and drain
+    # once, so 256 halves those for 256-token chunks. Same scores. 0 = default (128).
+    SGLANG_TPU_DSA_INDEX_MIXED_QUERIES = EnvInt(0)
+    # DSA indexer: the StreamIndex mixed pass reads the keys' scale bytes into
+    # lanes with a one-row FP8 matmul, not a transpose; the transpose's result pops
+    # share the MXU's pop slots, so it and every scale multiply and score store
+    # behind it ran after the block's last matmul. Same scores.
+    SGLANG_TPU_DSA_INDEX_MXU_KEY_SCALES = EnvBool(False)
+    # DSA indexer, long-row chunks on the compact SparseCore top-k: the scoring
+    # kernel also writes lane-wise maxima of every 16 score rows, so the top-k's
+    # candidate bound skips its own max pass over the scores. Same rows.
+    SGLANG_TPU_DSA_INDEX_TC_BLOCK_MAXIMA = EnvBool(False)
+    # DSA indexer: rope the query and key and FP8-quantize the query in one Pallas
+    # kernel (attention/pallas/dsa_index_query.py) instead of the torch rope and the
+    # top-k op's XLA quantize. Same bits.
+    SGLANG_TPU_DSA_INDEX_QUERY_PREP = EnvBool(False)
 
     # Raiden PD disaggregation
     # Base control port. Each local rank reserves consecutive control/data
@@ -651,6 +1021,10 @@ class TpuEnvs:
     SGLANG_TPU_CHECK_RECOMPILATION = EnvBool(False)
     # Also attribute eager compiles to sglang source lines. ~9 us per eager op.
     SGLANG_TPU_CHECK_RECOMPILATION_SITES = EnvBool(False)
+    # Also check at named points inside a step (recompilation_point), so a compile
+    # is attributed to the stretch of code it ran in, not to the next forward.
+    # Debugging only: a point that sees a new miss synchronizes the device.
+    SGLANG_TPU_CHECK_RECOMPILATION_POINTS = EnvBool(False)
     SGLANG_TPU_ALLOW_SPEC_RECOMPILE = EnvBool(False)
     # Serve input (prompt) logprobs on the compiled backend. Opt-in because it
     # is not free for anyone else: the compiled extend must return every prefill
@@ -672,6 +1046,9 @@ class TpuEnvs:
     SGLANG_TPU_FOUR_STAGE_LOGIT_ROWS = EnvBool(False)
     # Preserve FP32 expert scales and apply GMM partial scales in FP32.
     SGLANG_TPU_FP8_MOE_FP32_SCALES = EnvBool(False)
+    # Load-time block -> channelwise FP8 MoE requant: per-chunk scratch is free HBM
+    # divided by this, within [256 MiB, 2 GiB]; larger = smaller chunks, slower load.
+    SGLANG_TPU_FP8_MOE_REQUANT_FREE_DIVISOR = EnvInt(4)
     # Store INT4 MoE group scales as f32 instead of bf16 (66 MB per layer per
     # device on Kimi-K2.6). vmem-fp8 always uses f32.
     SGLANG_TPU_INT4_MOE_FP32_SCALES = EnvBool(False)
@@ -723,6 +1100,30 @@ class TpuEnvs:
     # MoE under EP, off the dense permute, with the SparseCore gather and combine:
     # route on local expert ids (counting sort) and gather only this rank's rows.
     SGLANG_TPU_FUSED_MOE_EP_COUNTING_ROUTE = EnvBool(True)
+    # EP counting route, combine: when a rank owns at least this many routed rows
+    # per token under uniform routing (topk * local / global experts), each
+    # SparseCore subcore accumulates its token blocks' owned rows in VMEM and
+    # writes bf16 itself (sparse_core.owned_gather_reduce) instead of
+    # ragged_gather_reduce_v2's per-row f32 scatter, validity sort and TensorCore
+    # mask + cast. Same bits. It writes every output row (fixed ~0.25 ms at 8192 x
+    # 6144) for 0.020 vs 0.031 ms per 1K owned rows, so it pays from about one row
+    # per token: GLM LoopLM top-8 EP4 / EP8 -0.11 / -0.02 ms per combine, EP16
+    # (0.5) +0.06. A large value turns it off.
+    SGLANG_TPU_FUSED_MOE_EP_OWNED_COMBINE_MIN_ROWS_PER_TOKEN = EnvFloat(1.0)
+    # EP counting route with SGLANG_TPU_ENABLE_MOE_PREQUANT_DISPATCH: pre-quantize
+    # (fp8 ragged row gather of the owned rows) when a rank owns at least this many
+    # routed rows per token under uniform routing (topk * local / global experts).
+    # The prequant pass is per token, the fp8 gather saves per owned row. GLM LoopLM
+    # top-8 at 8192 tokens: EP2 / EP4 (8 / 2 rows per token) -0.37 / -0.10 ms per
+    # layer, EP8 (1) neutral, EP16 (0.5) +0.03 ms; 2.0 takes EP <= 4.
+    SGLANG_TPU_FUSED_MOE_EP_PREQUANT_MIN_ROWS_PER_TOKEN = EnvFloat(2.0)
+    # MoE on the SparseCore gather with fp8 experts (per-channel or 512-multiple block
+    # scales): quantize the activations once per token (gmm_v2.prequantize_lhs_fp8, the
+    # GMM's own quantizer) and gather the fp8 rows by pure DMA (sparse_core.row_gather)
+    # instead of gathering bf16 rows and quantizing every routed row in GMM1. Same bits.
+    # Measured only at GLM LoopLM TP16 shapes (256 experts x 6144 x 256 per rank), so
+    # off by default; the glm_loop TP16 recipe turns it on.
+    SGLANG_TPU_ENABLE_MOE_PREQUANT_DISPATCH = EnvBool(False)
     # MoE: use onehot dense matmul for small permute and unpermute/combine
     # paths instead of gather. When set to 0, this is disabled. When set
     # to a positive integer, the permute is dense below this many tokens per
@@ -731,6 +1132,21 @@ class TpuEnvs:
     # batches of up to 2048 routed rows also take the sort-free dense rank
     # route, and one-token batches the route-meta kernel.
     SGLANG_TPU_FUSED_MOE_PERMUTE_DENSE_THRESHOLD = EnvInt(0)
+    # MoE, multi-token dense route with the one-hot combine and fp8 experts: GMM1
+    # DMA-gathers its rows from the pre-quantized tokens and GMM2 adds its weighted rows
+    # into an f32 per-token accumulator (gmm_v2 lhs_gather_rows / combine_rows), in
+    # place of the one-hot permute and combine matmuls. Same expert outputs; the f32
+    # sum over a token's slots runs in slot order. Off by default.
+    SGLANG_TPU_FUSED_MOE_DENSE_ROUTE_IN_GMM = EnvBool(False)
+    # MoE dense route inside gmm_v2: build its routing tables from [tokens, local
+    # experts] tables (one [rows, tokens] compare) in place of the rank route's
+    # [rows, rows] compares. Same tables on the owned rows. Off by default.
+    SGLANG_TPU_FUSED_MOE_DENSE_ROUTE_TOKEN_TABLES = EnvBool(False)
+    # MoE: largest routed-row count (tokens x topk) for the sort-free rank route. Its
+    # [rows, rows] compares grow quadratically (4 MiB of bools each at 2048 rows). On
+    # tpu7x under EP it beat the sort route at every measured shape up to 2048 rows
+    # (Kimi-K3, Qwen3-Coder, Qwen3.5) and by only ~10 us at 4096.
+    SGLANG_TPU_FUSED_MOE_RANK_ROUTE_MAX_ROWS = EnvInt(2048)
     # MoE: where the permute is dense and the combine is the SparseCore gather
     # (threshold / topk <= tokens < threshold), permute with the gather too.
     # Set at startup by SGLANG_TPU_K3_STATIC_FP8 moe_front or latent_up: there a
@@ -783,6 +1199,9 @@ class TpuEnvs:
     # (sampling/padded_logits.py). Same per-row ops, so the same tokens. Opt-in:
     # speculative decoding expands the penalties per request.
     SGLANG_TPU_PADDED_LOGITS_SAMPLING = EnvBool(False)
+    # Attention DP: after each warmup forward, run the eager sampler on its logits at
+    # every live row count (the host-padding warmup is off under attention DP). Opt-in.
+    SGLANG_TPU_DP_ATTN_SAMPLING_WARMUP = EnvBool(False)
     # Shared compilation (--use-spmd-compile): a trace-cost profile JSON that
     # assigns each shared graph to the least-loaded rank (shared_compile_cost.py).
     # Empty: round-robin owners.

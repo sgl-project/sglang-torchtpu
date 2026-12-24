@@ -17,6 +17,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.speculative.spec_utils import allocate_and_assign_decode_cache
 from sglang_tpu.dflash_utils_tpu import gather_dflash_candidate_window
+from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 
 if TYPE_CHECKING:
     from sglang.srt.managers.overlap_utils import FutureMap
@@ -67,9 +68,20 @@ class HostPaddedDraftInput(SpecInput):
             raise RuntimeError("TpuSpecWorker needs a host-resident req_to_token pool.")
         batch.maybe_evict_swa()
 
-        # Match EAGLE's relaxed penalty policy before the forward snapshot.
-        if batch.sampling_info.penalizer_orchestrator.is_required:
-            batch.cumulate_penalty_output_tokens()
+        sampling_info = batch.sampling_info
+        if is_host_padded(sampling_info):
+            sampling_info.decoding = True
+        if sampling_info.penalizer_orchestrator.is_required:
+            if is_host_padded(sampling_info) and sampling_info.host_penalizers:
+                # Every token committed since the last step, before the forward snapshot.
+                sampling_info.cumulate_output_tokens(
+                    [req.output_ids for req in batch.reqs],
+                    reqs=batch.reqs,
+                    slots=batch.req_pool_indices_cpu[:bs].tolist(),
+                )
+            else:
+                # Match EAGLE's relaxed penalty policy before the forward snapshot.
+                batch.cumulate_penalty_output_tokens()
 
         # The previous, not-yet-copied commit may be wider than the next step.
         # Reserve both windows at capacity so either adaptive transition fits.

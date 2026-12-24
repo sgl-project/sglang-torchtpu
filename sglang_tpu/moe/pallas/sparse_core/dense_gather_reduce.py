@@ -312,3 +312,119 @@ def dense_gather_reduce(
             )
     # Fallback to JAX baseline
     return _jax_fallback(x, indices, topk_weights, reduce_group_size, topk_wgt_zero_nan)
+
+
+def sc_u32_to_bf16_supported(x_u32: jax.Array, idx: jax.Array, topk: int, row_chunk: int = 512) -> bool:
+    sc_info = pltpu.get_tpu_info().sparse_core
+    if sc_info is None or x_u32.dtype != jnp.uint32:
+        return False
+    M = idx.shape[0]
+    W = x_u32.shape[1]
+    n_sub = sc_info.num_cores * sc_info.num_subcores
+    return (
+        topk == 8
+        and sc_info.num_lanes == 16
+        and M % (row_chunk * n_sub) == 0
+        and W % 128 == 0
+        and x_u32.shape[0] == M
+    )
+
+
+def sc_u32_to_bf16(
+    x_u32: jax.Array,
+    idx: jax.Array,
+    topk_weights: jax.Array,
+    reduce_group_size: int = 8,
+    row_chunk: int = 512,
+    topk_wgt_zero_nan: bool = False,
+) -> jax.Array:
+    """SparseCore gather-reduce over u32 column-half-packed bf16 rows -> bf16[T, 2*W].
+
+    x_u32[n, c] stores bf16[n, c] in lo16 and bf16[n, c + W] in hi16 (packing=1 along rows:
+    eliminates the 2x HBM row-pair over-fetch of dense_gather_reduce).
+    """
+    sc_info = pltpu.get_tpu_info().sparse_core
+    M = idx.shape[0]
+    W = x_u32.shape[1]
+    H = W * 2
+    topk = reduce_group_size
+    M_out = M // topk
+    lanes = sc_info.num_lanes
+    out_rows_per_step = lanes // topk
+
+    col_chunk = min(1536, W)
+    col_chunk = (col_chunk // 128) * 128
+    while col_chunk > 0 and W % col_chunk != 0:
+        col_chunk -= 128
+    assert col_chunk > 0, f"No 128-aligned col_chunk divides W={W}"
+
+    w_flat = topk_weights.reshape(-1)
+
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct((M_out, H), jnp.bfloat16),
+        mesh=plsc.VectorSubcoreMesh(
+            core_axis_name="core", subcore_axis_name="subcore", num_cores=sc_info.num_cores
+        ),
+        compiler_params=pltpu.CompilerParams(use_tc_tiling_on_sc=True, needs_layout_passes=True),
+    )
+    def kernel(in_hbm, idx_hbm, w_hbm, out_hbm):
+        n_sub = lax.axis_size(("core", "subcore"))
+        row_wave = row_chunk * n_sub
+        num_row_chunks = M // row_wave
+        num_col_chunks = W // col_chunk
+        sub_first = lax.axis_index(("core", "subcore")) * num_row_chunks
+        in_spec = pl.BlockSpec((row_chunk,), lambda i: (sub_first + i,))
+
+        @functools.partial(pltpu.emit_pipeline, grid=(num_row_chunks,), in_specs=(in_spec, in_spec))
+        def idx_pipe(idx_ref, w_ref):
+            rc_idx = sub_first + pl.program_id(0)
+            num_sub = row_chunk // lanes
+
+            @functools.partial(
+                pltpu.emit_pipeline,
+                grid=(num_sub, num_col_chunks),
+                in_specs=pl.BlockSpec(
+                    (pl.Indirect(lanes), col_chunk),
+                    lambda r, c: (idx_ref[pl.ds(r * lanes, lanes)], c),
+                ),
+                out_specs=(
+                    pl.BlockSpec((out_rows_per_step // 2, col_chunk), lambda r, c: (rc_idx * num_sub + r, c)),
+                    pl.BlockSpec((out_rows_per_step // 2, col_chunk), lambda r, c: (rc_idx * num_sub + r, num_col_chunks + c)),
+                ),
+            )
+            def data_pipe(g_ref, o_lo_ref, o_hi_ref):
+                o_lo = o_lo_ref.bitcast(jnp.bfloat16)
+                o_hi = o_hi_ref.bitcast(jnp.bfloat16)
+                r_sl = pl.ds(pl.program_id(0) * lanes, lanes)
+                ws = w_ref[r_sl].astype(jnp.float32)
+                step = 16
+                @plsc.parallel_loop(0, col_chunk, step=step)
+                def _(cb):
+                    accs_lo, accs_hi = [], []
+                    for g in range(out_rows_per_step):
+                        los, his = [], []
+                        for k in range(topk):
+                            row = g * topk + k
+                            u = g_ref[row, pl.ds(cb, step)]
+                            lo = lax.bitcast_convert_type(lax.shift_left(u, jnp.uint32(16)), jnp.float32)
+                            hi = lax.bitcast_convert_type(lax.bitwise_and(u, jnp.uint32(0xFFFF0000)), jnp.float32)
+                            wk = ws[row]
+                            lo = lo * wk
+                            hi = hi * wk
+                            if topk_wgt_zero_nan:
+                                z = jnp.zeros_like(lo)
+                                lo = jnp.where(wk == 0.0, z, lo)
+                                hi = jnp.where(wk == 0.0, z, hi)
+                            los.append(lo)
+                            his.append(hi)
+                        accs_lo.append(((los[0]+los[1])+(los[2]+los[3])) + ((los[4]+los[5])+(los[6]+los[7])))
+                        accs_hi.append(((his[0]+his[1])+(his[2]+his[3])) + ((his[4]+his[5])+(his[6]+his[7])))
+                    o_lo[:, pl.ds(cb, step)] = jnp.stack(accs_lo, axis=0).astype(jnp.bfloat16)
+                    o_hi[:, pl.ds(cb, step)] = jnp.stack(accs_hi, axis=0).astype(jnp.bfloat16)
+
+            out_i32 = out_hbm.bitcast(jnp.int32)
+            data_pipe(in_hbm, out_i32, out_i32)
+
+        idx_pipe(idx_hbm, w_hbm)
+
+    return kernel(x_u32, idx, w_flat)

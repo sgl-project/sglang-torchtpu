@@ -1141,8 +1141,12 @@ def shard_push_tables_in_rows(routing, me, *, e_total, ep):
     )
 
 
-def shard_transport_tables_in_blocks(routing, me, *, e_total, ep):
-    """Shard `me`'s transport tables in ROWBLK-row block units."""
+def shard_transport_tables_in_blocks(routing, me, *, e_total, ep, expert_major=False):
+    """Shard `me`'s transport tables in ROWBLK-row block units.
+
+    expert_major lays contrib out like the shard's slab (expert, then dest), so
+    a tile's committed rows are one contiguous range.
+    """
     # All i32. contrib: regions per dest d, packed in d order, each region =
     # groups asc, experts asc. recv: regions per (src asc, group asc).
     g_local = e_total // ep
@@ -1167,8 +1171,11 @@ def shard_transport_tables_in_blocks(routing, me, *, e_total, ep):
 
     # One expert per push, so an expert's contrib offset is its region's.
     contrib_off = contrib_base[None, :] + grp_off  # [G, d]
+    if expert_major:
+        base_g = lax.dynamic_slice(routing.expert_base, (me * g_local,), (g_local,))
+        contrib_off = (base_g - base_g[0])[:, None] + run_start  # slab position
 
-    push_src = contrib_base[None, :] + grp_off  # [g, d]
+    push_src = contrib_off  # [g, d]
     push_len = my_region_rows
     # recv_base[d (receiver), me (src), g] for every d: [d, g] -> [g, d].
     my_recv_base = lax.dynamic_slice(recv_base, (0, me, 0), (ep, 1, g_local))[:, 0]
@@ -1211,9 +1218,35 @@ COUNT_SEND_MIRROR = 5
 COUNT_RECV_MIRROR = 6
 COUNT_SELF_MIRROR = 7
 N_COUNTS = 8
+# With cross-host 4-bit rows (q4_dest_ranges), two more rows: the true rows
+# this shard sends in 4-bit and the true rows it receives in 4-bit.
+COUNT_SEND_Q4 = 8
+COUNT_RECV_Q4 = 9
 
 
-def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
+def q4_dest_ranges(host_of):
+    """Per source mesh index, the [lo, hi) destination range whose rows go 4-bit.
+
+    One contiguous half of the other host's ranks: the upper half for the
+    first half of a host's sources, the lower half for the rest, so every
+    destination receives 4-bit rows from half the other host.
+    None unless there are two hosts of an even number of contiguous ranks.
+    """
+    ep = len(host_of)
+    hosts = sorted(set(host_of))
+    per = ep // 2
+    if len(hosts) != 2 or per % 2 or list(host_of) != [hosts[0]] * per + [hosts[1]] * per:
+        return None
+    half = per // 2
+    ranges = []
+    for src in range(ep):
+        other = per if src < per else 0
+        lo = other + (half if src % per < half else 0)
+        ranges.append((lo, lo + half))
+    return tuple(ranges)
+
+
+def shard_count_vector(routing, expert_rows, me, *, e_total, ep, q4_ranges=None):
     """Shard `me`'s five kernel counts, one per row, [N_COUNTS, ep] i32.
 
     The kernel needs five integers: the rows it sends and receives, the
@@ -1276,6 +1309,24 @@ def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
         """One count's reduction, keeping the expert-parallel axis."""
         return term.sum(axis=0, keepdims=True)  # [1, ep]
 
+    q4_terms = []
+    if q4_ranges is not None:
+        lo = jnp.asarray([r[0] for r in q4_ranges], jnp.int32)
+        hi = jnp.asarray([r[1] for r in q4_ranges], jnp.int32)
+        dest = jnp.arange(ep, dtype=jnp.int32)
+        send_q4 = ((dest >= lo[me]) & (dest < hi[me])).astype(jnp.int32)  # [dest]
+        recv_q4 = ((me >= lo) & (me < hi)).astype(jnp.int32)  # [source]
+        from_src = (
+            lax.dynamic_slice(all_run_rows, (0, me), (e_total, 1))
+            .reshape(ep, g_local)
+            .sum(axis=1)
+            .astype(jnp.int32)
+        )
+        q4_terms = [
+            over_experts(true_rows * send_q4[None, :]),
+            (from_src * recv_q4)[None, :],
+        ]
+
     return jnp.concatenate(
         [
             over_experts(true_rows * other[None, :]),
@@ -1292,9 +1343,10 @@ def shard_count_vector(routing, expert_rows, me, *, e_total, ep):
                 (recv_tiles_all * mine)[None, :] * first - tiles * mine[None, :]
             ),
             over_experts(tiles * mine[None, :]),
+            *q4_terms,
         ],
         axis=0,
-    ).astype(jnp.int32)  # [N_COUNTS, ep]
+    ).astype(jnp.int32)  # [N_COUNTS (+2 with q4_ranges), ep]
 
 
 def vmem_limit(info=None):
@@ -1422,8 +1474,13 @@ def vmem_scratch_arrays(
     has_w1_bias=False,
     has_w2_bias=False,
     pad_scale_rows=False,
+    weight_ring=False,
+    lhs_q4=False,
 ):
     """The kernel's VMEM scratch buffers, as (name, shape, dtype).
+
+    weight_ring (eight-bit, nbuf 1): w1 as three [hidden, inter] gate/up slots,
+    w2 as one, and two slots of each scale table.
 
     _build_fused_ep_moe_kernel declares its scratch from this list, in this
     order, and the VMEM accounting below sums this same list, so a buffer
@@ -1477,6 +1534,13 @@ def vmem_scratch_arrays(
                 jnp.float32,
             ),
         ]
+    elif weight_ring:
+        weights = [
+            ("w1_vm", (3, hidden, inter), form.weight_dtype),
+            ("w2_vm", (1, inter, hidden), form.weight_dtype),
+            ("w1s_vm", (2, 2 * inter), jnp.float32),
+            ("w2s_vm", (2, hidden), jnp.float32),
+        ]
     else:
         weights = [
             ("w1_vm", (nbuf, hidden, 2 * inter), form.weight_dtype),
@@ -1519,8 +1583,14 @@ def vmem_scratch_arrays(
         # Parity-deep for the same reason ls_vm is.
         (
             "lhs_vm",
-            (OUT_PARITIES, capacity, lane_blocks, HIDDEN_LANE_BLOCK),
-            form.act_dtype,
+            # lhs_q4: one row of 4-bit words (six codes per word) as int32.
+            (
+                OUT_PARITIES,
+                capacity,
+                lane_blocks // 6 if lhs_q4 else lane_blocks,
+                HIDDEN_LANE_BLOCK,
+            ),
+            jnp.int32 if lhs_q4 else form.act_dtype,
         ),
         *weights,
         *biases,
@@ -1619,6 +1689,7 @@ def vmem_estimate_bytes(
     has_w1_bias=False,
     has_w2_bias=False,
     info=None,
+    weight_ring=False,
 ):
     """VMEM one built kernel occupies, from the arrays it declares.
 
@@ -1644,6 +1715,7 @@ def vmem_estimate_bytes(
         rhs_qb=rhs_qb,
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
+        weight_ring=weight_ring,
     )
     arrays += vmem_tile_body_arrays(
         capacity, hidden, inter, weight_format=weight_format, rhs_qb=rhs_qb

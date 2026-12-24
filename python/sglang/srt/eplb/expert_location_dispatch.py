@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Literal, Optional
 
 import torch
+from torch import nn
 
 from sglang.kernels.ops.moe.eplb_map_record import eplb_map_and_record
 from sglang.srt.environ import envs
@@ -87,6 +88,139 @@ class ExpertLocationDispatchInfo:
                 else None
             ),
         )
+
+
+class FrozenExpertLocationDispatch(nn.Module):
+    """One MoE layer's dispatch tables for a placement fixed at boot.
+
+    Buffers, so whole-graph tracers lift them and the memory saver keeps them
+    like other module state; ``info()`` rebuilds the dispatch info from them on
+    every call because a tracer swaps the buffer entries. The tables are copies
+    read from the metadata's host copy, trimmed to the layer's largest replica
+    count, int32.
+    """
+
+    def __init__(
+        self,
+        *,
+        ep_dispatch_algorithm: str,
+        rank_invariant: bool,
+        num_physical_experts: int,
+        logical_to_all_physical_map: torch.Tensor,
+        logical_to_all_physical_map_num_valid: torch.Tensor,
+        logical_to_rank_dispatch_physical_map: Optional[torch.Tensor],
+    ):
+        super().__init__()
+        self.ep_dispatch_algorithm = ep_dispatch_algorithm
+        self.rank_invariant = rank_invariant
+        self.num_physical_experts = num_physical_experts
+        self.register_buffer(
+            "logical_to_all_physical_map", logical_to_all_physical_map, persistent=False
+        )
+        self.register_buffer(
+            "logical_to_all_physical_map_num_valid",
+            logical_to_all_physical_map_num_valid,
+            persistent=False,
+        )
+        self.register_buffer(
+            "logical_to_rank_dispatch_physical_map",
+            logical_to_rank_dispatch_physical_map,
+            persistent=False,
+        )
+
+    @classmethod
+    def for_layer(cls, layer_id: int) -> Optional["FrozenExpertLocationDispatch"]:
+        """The layer's tables, or None when there is no static placement to
+        freeze: no dispatch algorithm, no metadata (the loader then places
+        experts by identity too), EPLB (it rewrites the global tables at
+        runtime; use ``ExpertLocationDispatchInfo.init_new`` per forward),
+        ``lp`` (its solver picks over the global table at dispatch time),
+        ``fake`` (per-rank random logits, which ranks summing one MoE output
+        cannot agree on), an a2a backend (its paths remap with ``init_new``), or
+        a layer past the placement (identity, as ``logical_to_all_physical``)."""
+        moe = get_exec().moe
+        metadata = get_global_expert_location_metadata()
+        if (
+            moe.ep_dispatch_algorithm in (None, "lp", "fake")
+            or moe.enable_eplb
+            or moe.moe_a2a_backend != "none"
+            or metadata is None
+            or layer_id >= metadata.num_layers
+        ):
+            return None
+
+        device = metadata.logical_to_all_physical_map.device
+        candidates = metadata.logical_to_all_physical_map_cpu[layer_id]
+        num_valid = (candidates != -1).sum(dim=-1)
+        rank_dispatch_map = metadata.logical_to_rank_dispatch_physical_map
+
+        def frozen(table: torch.Tensor) -> torch.Tensor:
+            return table.to(device=device, dtype=torch.int32, copy=True)
+
+        return cls(
+            ep_dispatch_algorithm=moe.ep_dispatch_algorithm,
+            # No a2a (above): every EP rank runs the MoE over the same tokens.
+            rank_invariant=True,
+            num_physical_experts=metadata.num_physical_experts,
+            logical_to_all_physical_map=frozen(candidates[:, : int(num_valid.max())]),
+            logical_to_all_physical_map_num_valid=frozen(num_valid),
+            logical_to_rank_dispatch_physical_map=(
+                frozen(rank_dispatch_map[layer_id].cpu())
+                if rank_dispatch_map is not None
+                else None
+            ),
+        )
+
+    def info(self) -> ExpertLocationDispatchInfo:
+        return ExpertLocationDispatchInfo(
+            ep_dispatch_algorithm=self.ep_dispatch_algorithm,
+            partial_logical_to_rank_dispatch_physical_map=(
+                self.logical_to_rank_dispatch_physical_map
+            ),
+            partial_logical_to_all_physical_map=self.logical_to_all_physical_map,
+            partial_logical_to_all_physical_map_num_valid=(
+                self.logical_to_all_physical_map_num_valid
+            ),
+            num_physical_experts=self.num_physical_experts,
+            rank_invariant=self.rank_invariant,
+        )
+
+
+def router_foldable_placement(
+    layer_id: int, *, num_expert_group: Optional[int]
+) -> Optional[torch.Tensor]:
+    """The layer's physical -> logical expert map (CPU int64 ``[E]``) when its
+    router can absorb the static placement, else None.
+
+    Without replicas a placement permutes the experts, and a gate holding its
+    per-expert rows in physical order makes top-k return physical ids (equal up
+    to the order of exactly tied scores). Grouped top-k needs every group of
+    physical slots to hold one whole logical group. No-a2a path only: the a2a
+    paths remap with ``ExpertLocationDispatchInfo.init_new`` on their own.
+    """
+    moe = get_exec().moe
+    metadata = get_global_expert_location_metadata()
+    if (
+        moe.ep_dispatch_algorithm not in ("static", "dynamic")
+        or moe.enable_eplb
+        or moe.moe_a2a_backend != "none"
+        or metadata is None
+        or metadata.num_physical_experts != metadata.num_logical_experts
+        or layer_id >= metadata.num_layers
+    ):
+        return None
+    physical_to_logical = metadata.physical_to_logical_map_cpu[layer_id].long()
+    num_experts = physical_to_logical.numel()
+    identity = torch.arange(num_experts, device=physical_to_logical.device)
+    if not torch.equal(physical_to_logical.sort().values, identity):
+        return None
+    if num_expert_group is not None and num_expert_group > 1:
+        groups = (physical_to_logical // (num_experts // num_expert_group)).view(
+            num_expert_group, -1
+        )
+        if not bool((groups == groups[:, :1]).all()):
+            return None
+    return physical_to_logical.clone()
 
 
 def transform_select_experts_inputs(

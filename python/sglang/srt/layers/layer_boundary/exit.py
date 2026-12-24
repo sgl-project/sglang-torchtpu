@@ -271,6 +271,27 @@ class ExitPolicy:
             update,
         )
 
+    def finish_token_local(
+        self,
+        hidden_states: torch.Tensor,
+        stream: ResidualStream,
+        forward_batch: ForwardBatch,
+    ):
+        """Record an FFN output its compute returned as this rank's tokens of
+        the complete sum under attention DP: no sum and no move back, only the
+        write-back."""
+        steps = self.plan.path_for(forward_batch)
+        if not steps.returns_over_dp:
+            raise RuntimeError("a token-local FFN output needs the attention-DP exit")
+        if steps.output.transform is not None:
+            hidden_states = steps.output.transform.apply(hidden_states)
+        residual = stream.residual
+        update = steps.output.update
+        if residual is not None and update.applied_at_exit:
+            hidden_states = update.update(hidden_states, residual)
+            residual = None
+        return self._record_output(hidden_states, residual, stream, update)
+
     @staticmethod
     def _record_output(hidden_states, residual, stream, update, declared_sum=None):
         stream.residual = residual

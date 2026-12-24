@@ -495,6 +495,8 @@ class Envs:
     # reaches this many requests (0 = first decode batch). Lets a batch-size bench
     # capture steady-state full-admission decode steps instead of the ramp-up.
     SGLANG_PROFILE_BY_STAGE_DECODE_MIN_BS = EnvInt(0)
+    # Debug, TPU: each rank serves remote xprof captures on this base port + TP rank (0 = off).
+    SGLANG_TPU_DEBUG_XPROF_SERVER_PORT = EnvInt(0)
     SGLANG_ENABLE_NVTX_SCHEDULER = EnvBool(False)
     SGLANG_ENABLE_NVTX_OPERATIONS = EnvBool(False)
     SGLANG_RECORD_STEP_TIME = EnvBool(False)
@@ -739,6 +741,11 @@ class Envs:
     SGLANG_CACHE_HIT_RATE_WINDOW_SECONDS = EnvFloat(15.0)
     SGLANG_PREFILL_DELAYER_MAX_DELAY_PASSES = EnvInt(None)
     SGLANG_PREFILL_DELAYER_TOKEN_USAGE_LOW_WATERMARK = EnvFloat(None)
+    # Prefill delayer, when only some DP ranks have prompts: release at once if any
+    # rank is already running or mid-prompt, else wait this long (wall clock) for
+    # the other ranks' prompts instead of counting passes; 0 = count passes.
+    SGLANG_PREFILL_DELAYER_IDLE_GATHER_MS = EnvInt(0)
+    SGLANG_DATA_PARALLEL_BUDGET_INTERVAL = EnvInt(1)
     # --load-balance-method prefix_aware, named after sgl-model-gateway's
     # cache_aware knobs: the matched fraction of a prompt below which it goes to
     # the least-loaded rank (--cache-threshold), and the load gap in requests and
@@ -747,6 +754,15 @@ class Envs:
     SGLANG_DP_PREFIX_ROUTING_CACHE_THRESHOLD = EnvFloat(0.5)
     SGLANG_DP_PREFIX_ROUTING_BALANCE_ABS_THRESHOLD = EnvInt(4)
     SGLANG_DP_PREFIX_ROUTING_BALANCE_REL_THRESHOLD = EnvFloat(1.5)
+    # Load-aware DP routing: a dispatched request stays in its rank's budget until
+    # that rank publishes a snapshot taken after it, at most this many seconds; 0 = off.
+    SGLANG_DP_BUDGET_PENDING_DISPATCH_S = EnvFloat(0.0)
+    # With the above: a request leaves the budget when its rank's snapshot counts it
+    # as received (sent minus received per rank) instead of by snapshot time.
+    SGLANG_DP_BUDGET_COUNT_RECEIVED = EnvBool(False)
+    # DP MLP-sync padding: keep an input already at the padded length instead of
+    # concatenating an empty pad, which runs one device program per live length.
+    SGLANG_DP_PAD_KEEP_FULL_INPUTS = EnvBool(False)
     # Compact extend-attention scheduler tile-budget admission (AMD/HIP-only).
     # Budget <= 0 disables; >0 sets the max prefix-extend tiles per batch.
     SGLANG_PREFILL_TILE_BUDGET = EnvInt(0)
@@ -2755,6 +2771,12 @@ class Envs:
     # structural, so the VL wrappers undo the slice in _restore_full_rope_cache
     # (the config cannot tell -- the text checkpoint carries mrope_section too).
     SGLANG_TPU_ENABLE_ROPE_CACHE_SLICE = EnvBool(False)
+    # TPU rope: apply the +-1 rotation to a [rows, rotary_dim] view (a [T, 1, rd]
+    # key otherwise lowers to a one-row-per-tile dot). Same values. Off by default.
+    SGLANG_TPU_ROPE_FLAT_ROTATE = EnvBool(False)
+    # INT4 MoE kernel mode. Unset: W4A16 group dots. "vmem-bf16": dequantize in
+    # VMEM, one bf16 dot per tile. "vmem-fp8": fp8 weight tiles and activations.
+    SGLANG_TPU_INT4_MOE_MODE = EnvStr(None)
     SGLANG_TPU_REQ_TO_TOKEN_ON_HOST = EnvBool(True)
 
     # Workaround for a TPU v7 warmup crash; disable to debug the root cause.

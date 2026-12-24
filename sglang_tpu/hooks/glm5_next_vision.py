@@ -38,7 +38,8 @@ encode_glm5_next_vision_on_host
        language-only servers). Under --language-model-only without DP attention
        it registers Glm5NextDecoderTpuCompilePolicy (spmd_safe) on the whole
        model; --encoder-only and --enable-dp-attention keep the default
-       whole-model fallback. AROUND
+       whole-model fallback. A subclass listed in CORE_COMPILE_BOUNDARIES gets
+       no annotation here and keeps its own. AROUND
        Glm5NextForConditionalGeneration.forward pins non-verify EXTEND to
        FULL_VOCAB logits (avoiding duplicate prefill compiles), routes DECODE,
        TARGET_VERIFY, and SGLANG_TPU_VL_TEXT_ONLY_EXTEND calls directly into
@@ -179,6 +180,15 @@ def compile_glm5_next_decoder_only(result: None, model: Any, *args, **kwargs) ->
 
     if getattr(model, "model", None) is None:
         return  # encoder-only: no decoder.
+
+    from sglang_tpu.compilation.core_compile_annotations import (
+        declares_core_compile_boundary,
+    )
+
+    if declares_core_compile_boundary(type(model)):
+        # A subclass with its own core boundary compiles under that policy; an
+        # instance annotation here would shadow the class's.
+        return
 
     from sglang.srt.compilation.support_torch_compile import support_torch_compile
     from sglang.srt.layers.dp_attention import is_dp_attention_enabled

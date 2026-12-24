@@ -99,6 +99,14 @@ def _deepseek_v4_decoder_policy() -> type[CompilePolicy]:
     return DeepseekV4DecoderTpuCompilePolicy
 
 
+def _glm_loop_decoder_policy() -> type[CompilePolicy]:
+    from sglang_tpu.compilation.glm_loop_compile_policy import (
+        GlmLoopDecoderTpuCompilePolicy,
+    )
+
+    return GlmLoopDecoderTpuCompilePolicy
+
+
 def _kimi_k3_vision_policy() -> type[CompilePolicy]:
     from sglang_tpu.graph_runner.kimi_k3_vit_tpu_compile_runner import (
         KimiK3VisionTpuCompilePolicy,
@@ -189,6 +197,20 @@ CORE_COMPILE_BOUNDARIES: tuple[_CoreCompileBoundary, ...] = (
         class_name="DeepseekV4ForCausalLMDSpark",
         policy=_deepseek_v4_decoder_policy,
     ),
+    # GLM LoopLM and its MTP draft. Their absorbed MLA tensors are plain attributes
+    # that the direct tracer must take as inputs; the generic fallback lists none.
+    # With the vision tower built, the policy embeds EXTEND batches (image rows
+    # merged) outside this boundary; the tower compiles under its own entry below.
+    _CoreCompileBoundary(
+        module="sglang.srt.models.glm_loop",
+        class_name="GlmLoopForConditionalGeneration",
+        policy=_glm_loop_decoder_policy,
+    ),
+    _CoreCompileBoundary(
+        module="sglang.srt.models.glm_loop_nextn",
+        class_name="GlmLoopForConditionalGenerationNextN",
+        policy=_glm_loop_decoder_policy,
+    ),
     # Kimi-K3's vision encoder. Its layer loop runs on the TPU runner the
     # plugin attaches as graph_runners (sglang_tpu.hooks.kimi_k3_vision); this
     # compiles that runner per padded patch bucket. The language model carries
@@ -249,6 +271,15 @@ CORE_INSTANCE_COMPILE_BOUNDARIES: tuple[CoreInstanceCompileBoundary, ...] = (
         policy=_qwen3_vl_decoder_policy,
     ),
 )
+
+
+def declares_core_compile_boundary(cls: type) -> bool:
+    """Whether this table lists ``cls`` itself; a subclass of a listed class does
+    not count."""
+    return any(
+        boundary.module == cls.__module__ and boundary.class_name == cls.__name__
+        for boundary in CORE_COMPILE_BOUNDARIES
+    )
 
 
 def annotate_instance_compile_boundary(

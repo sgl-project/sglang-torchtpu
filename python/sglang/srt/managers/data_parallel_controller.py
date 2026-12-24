@@ -20,10 +20,12 @@ import signal
 import threading
 import time
 import traceback
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from multiprocessing.connection import Connection, wait
+from typing import Optional
 
 import psutil
 import setproctitle
@@ -121,12 +123,44 @@ class LoadBalanceMethod(Enum):
             raise ValueError(f"Invalid load balance method: {method}") from exc
 
 
+# Clock skew and delivery slack between the controller and a scheduler's snapshot:
+# a large prompt can reach its rank well after a snapshot stamped later than the send.
+_PENDING_DISPATCH_SLACK_S = 1.0
+
+
 class DPBudget:
-    def __init__(self, num_dp_ranks: int):
+    def __init__(self, num_dp_ranks: int, pending_dispatch_s: Optional[float] = None):
         self.num_dp_ranks = num_dp_ranks
         self.total_requests = [0] * num_dp_ranks
         self.total_tokens = [0] * num_dp_ranks
         self.last_timestamp = [0.0] * num_dp_ranks
+        if pending_dispatch_s is None:
+            pending_dispatch_s = envs.SGLANG_DP_BUDGET_PENDING_DISPATCH_S.get()
+        self.pending_dispatch_s = pending_dispatch_s
+        # Per rank: (dispatch wall time, tokens) of requests no snapshot covers yet.
+        self.pending = [deque() for _ in range(num_dp_ranks)]
+        # Count mode: generate requests sent per rank, and sent ones given up on.
+        self.count_received = (
+            pending_dispatch_s > 0 and envs.SGLANG_DP_BUDGET_COUNT_RECEIVED.get()
+        )
+        self.sent = [0] * num_dp_ranks
+        self.forgotten = [0] * num_dp_ranks
+
+    def note_dispatch(
+        self,
+        rank: int,
+        tokens: int = 0,
+        now: Optional[float] = None,
+        counted: bool = True,
+    ):
+        """Record a request sent to ``rank`` (pending-dispatch tracking only).
+
+        ``counted``: the rank's scheduler counts it as received (a generate request).
+        """
+        if self.pending_dispatch_s <= 0 or (self.count_received and not counted):
+            return
+        self.pending[rank].append((time.time() if now is None else now, tokens))
+        self.sent[rank] += 1
 
     def update_budget(self, loads):
         """Update budget from shm snapshots, skipping stale reads."""
@@ -138,6 +172,31 @@ class DPBudget:
                 load.num_running_reqs + load.num_waiting_reqs
             )
             self.total_tokens[load.dp_rank] = load.num_total_tokens
+            if self.count_received:
+                # Keep exactly the requests the rank has not received yet.
+                rank = load.dp_rank
+                pending = self.pending[rank]
+                outstanding = self.sent[rank] - self.forgotten[rank]
+                outstanding = max(0, outstanding - load.num_received_reqs)
+                while len(pending) > outstanding:
+                    pending.popleft()
+                expired_before = time.time() - self.pending_dispatch_s
+                while pending and pending[0][0] <= expired_before:
+                    pending.popleft()
+                    self.forgotten[rank] += 1
+                self.total_requests[rank] += len(pending)
+                self.total_tokens[rank] += sum(t for _, t in pending)
+            elif self.pending_dispatch_s > 0:
+                # Keep requests the snapshot cannot hold yet: sent after it was taken.
+                pending = self.pending[load.dp_rank]
+                keep_after = max(
+                    load.timestamp - _PENDING_DISPATCH_SLACK_S,
+                    time.time() - self.pending_dispatch_s,
+                )
+                while pending and pending[0][0] <= keep_after:
+                    pending.popleft()
+                self.total_requests[load.dp_rank] += len(pending)
+                self.total_tokens[load.dp_rank] += sum(t for _, t in pending)
 
     def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
         if method == LoadBalanceMethod.TOTAL_REQUESTS:
@@ -154,6 +213,7 @@ class DPBudget:
         # Increment the load of that worker by one as a heuristic
         self.total_requests[target_rank] += 1
         self.total_tokens[target_rank] += estimated_tokens
+        self.note_dispatch(target_rank, estimated_tokens)
         return target_rank
 
 
@@ -893,6 +953,11 @@ class DataParallelController:
             ):
                 raise ValueError(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
+            if self.dp_budget.count_received and isinstance(
+                req, TokenizedGenerateReqInput
+            ):
+                # The rank counts it as received, so the sent count must too.
+                self.dp_budget.note_dispatch(rank, len(req.input_ids or []))
             sock_send(self.workers[rank], req)
             return True
         return False
@@ -980,6 +1045,11 @@ class DataParallelController:
         # load snapshot replaces it.
         budget.total_requests[target] += 1
         budget.total_tokens[target] += len(input_ids)
+        budget.note_dispatch(
+            target,
+            len(input_ids),
+            counted=isinstance(req, TokenizedGenerateReqInput),
+        )
         sock_send(self.workers[target], req)
 
     def event_loop(self):

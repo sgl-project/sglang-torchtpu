@@ -5,6 +5,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import importlib
 import inspect
 import pkgutil
 import sys
@@ -198,6 +199,37 @@ class TestGlm5NextVisionHooks(CustomTestCase):
         self.assertIsNone(get_torch_compile_policy(dp_attention))
         self.assertIsNone(get_torch_compile_policy(dp_attention.model))
         self.assertFalse(hasattr(dp_attention, "language_model"))
+
+    def test_compile_decoder_only_leaves_a_subclass_with_its_own_boundary(self):
+        """A subclass listed in CORE_COMPILE_BOUNDARIES keeps that policy: an
+        instance annotation from this hook would shadow the class's."""
+        # The module object the hook imports: other tests' sys.modules patches can
+        # leave a stale one on the package attribute.
+        cca = importlib.import_module("sglang_tpu.compilation.core_compile_annotations")
+
+        class _OwnBoundary(torch.nn.Module):
+            pass
+
+        model = _OwnBoundary()
+        model.visual = None
+        model.model = torch.nn.Linear(2, 2)
+        model.mm_config = SimpleNamespace(language_only=True, language_model_only=True)
+        own = cca._CoreCompileBoundary(
+            module=_OwnBoundary.__module__,
+            class_name=_OwnBoundary.__name__,
+            policy=lambda: _FakeGlm5NextDecoderTpuCompilePolicy,
+        )
+        with (
+            get_flags().dp.override(enabled=False),
+            patch.dict(sys.modules, _fake_decoder_policy_module()),
+            patch.object(
+                cca, "CORE_COMPILE_BOUNDARIES", (*cca.CORE_COMPILE_BOUNDARIES, own)
+            ),
+        ):
+            hooks.compile_glm5_next_decoder_only(None, model)
+
+        self.assertIsNone(get_torch_compile_policy(model))
+        self.assertIsNone(get_torch_compile_policy(model.model))
 
     def test_compile_decoder_only_skips_encoder_only(self):
         encoder_only = SimpleNamespace(

@@ -1573,7 +1573,11 @@ def reconcile_tpu_batch_limits(
     if per_worker_mrr is None:
         per_worker_mrr = tcmb
         max_running_requests = tcmb * attn_dp_size
-    per_worker_rows = ceil_align(per_worker_mrr, attn_tp_size)
+    per_worker_rows = (
+        per_worker_mrr
+        if __import__("os").environ.get("SGLANG_TPU_DP_NO_ATTN_TP_ALIGN", "0") == "1"
+        else ceil_align(per_worker_mrr, attn_tp_size)
+    )
     tcmb = max(tcmb, per_worker_rows)
 
     if tpu_compile_bs and max(tpu_compile_bs) < per_worker_rows:

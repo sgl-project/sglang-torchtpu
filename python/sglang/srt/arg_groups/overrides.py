@@ -886,6 +886,7 @@ _DEEPSEEK_FAMILY_ARCHS = frozenset(
         "PixtralForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "Glm5NextForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
         "HYV4ForCausalLM",
         "HYV4ForCausalLMNextN",
         "LongcatFlashForCausalLM",

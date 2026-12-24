@@ -232,6 +232,7 @@ class TpuSchedulerExtension(SchedulerExtension):
             device=torch.device(target_runner.device),
             physical_batch_buckets=compile_policy.b_bucketer.buckets,
             num_verify_tokens=compile_policy.draft_token_num,
+            verify_widths_at=getattr(compile_policy, "verify_widths_at", None),
             vocab_size=vocab_size,
             draft_vocab_size=draft_vocab_size,
             hidden_size=hidden_size,

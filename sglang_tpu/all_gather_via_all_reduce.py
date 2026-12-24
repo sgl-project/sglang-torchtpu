@@ -130,7 +130,9 @@ def gather_and_crop_vocab_around(
     runs inside Dynamo-compiled draft graphs, so it gets the same treatment as
     the ``LogitsProcessor`` TP gather.
     """
-    group = get_parallel().tp_group
+    parallel = get_parallel()
+    # The head's own shard group: attention TP under --enable-dp-lm-head.
+    group = parallel.attn_tp_group if lm_head.use_attn_tp_group else parallel.tp_group
     if not _use_all_reduce_gather(group):
         return original(local_logits, lm_head)
     full_logits = gather_last_dim_via_all_reduce(group, local_logits)

@@ -20,10 +20,13 @@ from typing import Callable
 
 import torch
 
-# Expert counts validated against biased_topk_impl on TPU: Kimi-K3 (top-16 of
-# 896) and GLM-5.3-Flash (top-8 of 288). Other sigmoid routers (e.g. Kimi-K2.x
-# with 384) keep the sort until they are measured.
-VALIDATED_NUM_EXPERTS = frozenset({288, 896})
+# Expert counts validated against biased_topk_impl on TPU: top-8 of 256, top-8
+# of 288 and top-16 of 896. Other sigmoid routers (e.g. Kimi-K2.x with 384)
+# keep the sort until they are measured.
+VALIDATED_NUM_EXPERTS = frozenset({256, 288, 896})
+# One token over at most this many experts keeps the sort: at 256 experts the
+# kernel was not shown faster than the fused sort for a single token.
+SINGLE_TOKEN_SORT_MAX_EXPERTS = 256
 
 _OP: list = []
 _OP_LOCK = Lock()
@@ -106,6 +109,10 @@ def _eligible(gating_output, correction_bias, topk, num_fused_shared_experts) ->
         and gating_output.dim() == 2
         and gating_output.shape[0] > 0
         and gating_output.shape[1] in VALIDATED_NUM_EXPERTS
+        and (
+            gating_output.shape[0] > 1
+            or gating_output.shape[1] > SINGLE_TOKEN_SORT_MAX_EXPERTS
+        )
         and topk <= 128
     )
 
@@ -154,7 +161,6 @@ def biased_topk_around(
     """AROUND hook for ``topk.biased_topk_impl``."""
     if not (
         scoring_func == "sigmoid"
-        and expert_location_dispatch_info is None
         and _eligible(gating_output, correction_bias, topk, num_fused_shared_experts)
     ):
         return original(

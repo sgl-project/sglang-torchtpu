@@ -39,6 +39,28 @@ _OPTIONS_ATTR = "_tpu_profile_options"
 _PENDING_KWARGS_ATTR = "_tpu_pending_profiler_kwargs"
 
 
+def start_xprof_debug_server(
+    upstream: Callable,
+    self: SchedulerProfilerManager,
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Start the optional remote xprof capture server after ``__post_init__``."""
+    result = upstream(self, *args, **kwargs)
+    xprof_port = envs.SGLANG_TPU_DEBUG_XPROF_SERVER_PORT.get()
+    if xprof_port:
+        from sglang.srt.runtime_context import get_parallel
+        from torch_tpu._internal.profiler import _impl as tpu_xprof_impl
+
+        port = xprof_port + get_parallel().tp_rank
+        try:
+            tpu_xprof_impl.start_server(port)
+            logger.info("xprof capture server on port %d", port)
+        except ValueError as e:
+            logger.warning("xprof capture server not started: %s", e)
+    return result
+
+
 def stash_profiler_kwargs(
     upstream: Callable,
     self: SchedulerProfilerManager,

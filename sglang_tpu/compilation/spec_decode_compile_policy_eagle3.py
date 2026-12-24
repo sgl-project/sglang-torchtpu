@@ -650,10 +650,15 @@ class Eagle3SpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
         """Return the compile-bucket request width shared by all DP ranks."""
         if not is_dp_attention_enabled() or self.b_bucketer is None:
             return 0
+        _atp = (
+            1
+            if __import__("os").environ.get("SGLANG_TPU_DP_NO_ATTN_TP_ALIGN", "0") == "1"
+            else get_parallel().attn_tp_size
+        )
         request_rows = _get_dp_peer_request_rows(
             forward_batch.global_num_tokens_cpu,
             tokens_per_request=self.speculative_eagle_topk,
-            attention_tp_size=get_parallel().attn_tp_size,
+            attention_tp_size=_atp,
         )
         return self.b_bucketer.next_bucket(request_rows) if request_rows else 0
 
