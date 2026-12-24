@@ -12,16 +12,19 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import logging
 import math
 import threading
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Dict, List, Optional
 
+import aiohttp
 import requests
 
 from sglang.srt.entrypoints.warmup import _rust_server_warmups, _warmup_registry
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.managers.utils import compute_num_reserved_tokens
 
 if TYPE_CHECKING:
     from sglang.srt.rust_extensions._server import Server
@@ -39,6 +42,10 @@ _FORWARDED_FIELDS = (
     "modalities",
     "bootstrap_host",
     "bootstrap_room",
+    "rid",
+    "stream",
+    "return_logprob",
+    "top_logprobs_num",
 )
 
 
@@ -70,8 +77,8 @@ def check_rust_server_warmups(names: List[str]) -> None:
     if unsupported:
         errors.append(
             f"{', '.join(unsupported)}: Rust mode runs only warmups registered "
-            "with warmup(name, rust_server=True), which send plain generate "
-            "requests to the listener"
+            "with warmup(name, rust_server=True), which use only the "
+            "TokenizerManager slice the listener serves"
         )
     if unknown:
         errors.append(
@@ -99,12 +106,20 @@ class _WarmupsStopped(Exception):
 
 
 class _ListenerClient:
-    """The slice of ``TokenizerManager`` a Rust-capable warmup uses: one
-    ``generate_request`` per request, sent to the listener's ``/generate``.
+    """The slice of ``TokenizerManager`` a Rust-capable warmup uses, served by
+    the listener: ``generate_request`` (one ``/generate`` per request, streamed
+    when the request asks), ``abort_request`` (``/abort_request``),
+    ``get_internal_state`` (``/server_info``), and the model facts
+    ``is_generation``, ``context_len`` and ``num_reserved_tokens``.
 
-    With ``--api-key`` the listener requires it on ``/generate`` (a ``NORMAL``
-    route, which ``--admin-api-key`` does not unlock), so the client sends it;
-    Python's warmups run in process and never cross that check."""
+    With ``--api-key`` the listener requires it on ``/generate`` and
+    ``/server_info`` (``NORMAL`` routes, which ``--admin-api-key`` does not
+    unlock), and ``/abort_request`` needs the admin key when there is one, so
+    the client sends them; Python's warmups run in process and never cross
+    that check."""
+
+    # The Rust server serves generation models only (`RustServer.launch`).
+    is_generation = True
 
     def __init__(
         self,
@@ -112,18 +127,31 @@ class _ListenerClient:
         timeout: float,
         api_key: Optional[str],
         is_draining: Callable[[], bool],
+        *,
+        context_len: int,
+        admin_api_key: Optional[str] = None,
     ):
+        self._base_url = base_url
         self._url = f"{base_url}/generate"
         # Checked before each request: a warmup may send hundreds, and a
         # draining listener still admits them.
         self._is_draining = is_draining
         # Each request's bound: `/generate` sends nothing until it finishes, so
-        # a request the listener never answers fails after this long.
+        # a request the listener never answers fails after this long. A
+        # streamed request fails when no chunk arrives for this long.
         self._timeout = timeout
         self._headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        # `/abort_request` is an `admin_optional` route.
+        admin_key = admin_api_key or api_key
+        self._admin_headers = (
+            {"Authorization": f"Bearer {admin_key}"} if admin_key else {}
+        )
+        # As `TokenizerManager` sets them.
+        self.context_len = context_len
+        self.num_reserved_tokens = compute_num_reserved_tokens()
         # The listener is this process's own; a proxy from the environment
         # (CI's http_proxy, whose no_proxy may not list the bind address) would
-        # refuse or misroute it.
+        # refuse or misroute it. aiohttp ignores the environment by default.
         self._session = requests.Session()
         self._session.trust_env = False
 
@@ -157,10 +185,15 @@ class _ListenerClient:
     ) -> AsyncIterator[Dict[str, Any]]:
         if self._is_draining():
             raise _WarmupsStopped()
+        payload = self._payload(req)
+        if req.stream:
+            async for chunk in self._stream(payload):
+                yield chunk
+            return
         response = await asyncio.to_thread(
             self._session.post,
             self._url,
-            json=self._payload(req),
+            json=payload,
             headers=self._headers,
             timeout=self._timeout,
         )
@@ -170,6 +203,85 @@ class _ListenerClient:
             )
         yield response.json()
 
+    async def _stream(self, payload: Dict[str, Any]) -> AsyncIterator[Dict[str, Any]]:
+        """Each server-sent event of a streamed ``/generate`` until ``[DONE]``.
+
+        aiohttp rather than ``requests`` in a thread: a warmup may hold
+        hundreds of streams open at once, more than the default executor has
+        threads. A session per stream, since each stream holds its own
+        connection, and so no connection pool limit queues a stream behind
+        open ones."""
+        timeout = aiohttp.ClientTimeout(
+            total=None, sock_connect=self._timeout, sock_read=self._timeout
+        )
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                self._url, json=payload, headers=self._headers
+            ) as response:
+                if response.status != 200:
+                    text = await response.text()
+                    raise RuntimeError(
+                        f"warmup request failed: {response.status} {text[:500]}"
+                    )
+                # Split on the event separator rather than read lines: a
+                # non-incremental chunk carries the whole output so far, which
+                # can outgrow aiohttp's line limit.
+                buffer = b""
+                async for data in response.content.iter_any():
+                    buffer += data
+                    *events, buffer = buffer.split(b"\n\n")
+                    for event in events:
+                        if not event.startswith(b"data:"):
+                            continue
+                        body = event[len(b"data:") :].strip()
+                        if body == b"[DONE]":
+                            return
+                        chunk = json.loads(body)
+                        if "error" in chunk:
+                            raise RuntimeError(
+                                f"warmup request failed: {str(chunk['error'])[:500]}"
+                            )
+                        yield chunk
+        raise RuntimeError("warmup request failed: the stream ended without [DONE]")
+
+    def abort_request(self, rid: str = "", abort_all: bool = False) -> None:
+        """``/abort_request``. Synchronous, as ``TokenizerManager``'s is: the
+        listener answers once it has queued the abort, so this holds the
+        event loop for one local round trip."""
+        response = self._session.post(
+            f"{self._base_url}/abort_request",
+            json={"rid": rid, "abort_all": abort_all},
+            headers=self._admin_headers,
+            timeout=self._timeout,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"warmup abort failed: {response.status_code} {response.text[:500]}"
+            )
+
+    async def get_internal_state(self) -> List[Dict[str, Any]]:
+        """Each DP rank's internal state, in rank order, from ``/server_info``.
+
+        Python's internal state is the resolved server arguments plus the
+        scheduler's runtime fields. ``/server_info`` reports the server
+        arguments once, at its top level, and an allowlist of the runtime
+        fields per rank, so each rank's state here is the top level overlaid
+        with that rank's fields."""
+        response = await asyncio.to_thread(
+            self._session.get,
+            f"{self._base_url}/server_info",
+            headers=self._headers,
+            timeout=self._timeout,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"warmup server_info failed: {response.status_code} "
+                f"{response.text[:500]}"
+            )
+        info = response.json()
+        states = info.pop("internal_states")
+        return [{**info, **state} for state in states]
+
 
 def _run_warmups(
     server: Server,
@@ -177,6 +289,8 @@ def _run_warmups(
     disaggregation_mode: str,
     warmup_names: List[str],
     api_key: Optional[str],
+    admin_api_key: Optional[str],
+    context_len: int,
     scheduler_loop_started: threading.Event,
     is_draining: Callable[[], bool],
     on_failure: Callable[[str], None],
@@ -185,7 +299,12 @@ def _run_warmups(
     stage = "startup"
     try:
         client = _ListenerClient(
-            base_url, _warmup_timeout(disaggregation_mode), api_key, is_draining
+            base_url,
+            _warmup_timeout(disaggregation_mode),
+            api_key,
+            is_draining,
+            context_len=context_len,
+            admin_api_key=admin_api_key,
         )
         # Python runs them once the schedulers are up; each request's timeout
         # must not count the rest of scheduler initialization.
@@ -219,6 +338,8 @@ def start_rust_server_warmups(
     disaggregation_mode: str,
     warmup_names: List[str],
     api_key: Optional[str],
+    admin_api_key: Optional[str],
+    context_len: int,
     scheduler_loop_started: threading.Event,
     is_draining: Callable[[], bool],
     on_failure: Callable[[str], None],
@@ -237,6 +358,8 @@ def start_rust_server_warmups(
             disaggregation_mode,
             warmup_names,
             api_key,
+            admin_api_key,
+            context_len,
             scheduler_loop_started,
             is_draining,
             on_failure,

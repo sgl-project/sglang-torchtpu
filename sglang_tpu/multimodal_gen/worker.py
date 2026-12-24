@@ -19,12 +19,16 @@ def install_runtime_patches() -> None:
         qwen_image,
         qwen_image21,
         rope,
+        tpu_splash_attn,
         wan_animate_2,
     )
     from sglang_tpu.multimodal_gen.minimax_h3 import image as minimax_h3_image
     from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
     from sglang_tpu.multimodal_gen.minimax_h3 import (
         ulysses_overlap as minimax_h3_ulysses_overlap,
+    )
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
+        adaln_modulate as minimax_h3_adaln_modulate,
     )
     from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
         qk_norm_rope as minimax_h3_qk_norm_rope,
@@ -42,12 +46,14 @@ def install_runtime_patches() -> None:
     minimax_h3_image.install()
     noise.install()
     minimax_h3_qk_norm_rope.install()
+    minimax_h3_adaln_modulate.install()
     minimax_h3_ulysses_overlap.install()
     qwen_image21.install()
     wan_animate_2.install()
     qwen_image.install()
     hunyuan_image3.install()
     lingbot_video_moe.install()
+    tpu_splash_attn.install()
 
     from sglang_tpu.multimodal_gen.minimax_h3 import (
         text_warmup as minimax_h3_text_warmup,

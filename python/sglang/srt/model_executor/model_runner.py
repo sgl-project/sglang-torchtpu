@@ -733,6 +733,7 @@ class ModelRunner:
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             memory_pool_config=self.memory_pool_config,
             draft_model_idx=self.draft_model_idx,
+            prefill_aware_swa=self.prefill_aware_swa,
             extra_mamba_cache_bytes_per_req=(
                 0 if own_state is None else own_state.state_bytes_per_slot
             ),

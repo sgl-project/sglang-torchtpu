@@ -30,12 +30,13 @@ logger = logging.getLogger(__name__)
 
 # The whole sglang_tpu package is hashed into the compile cache key. Every
 # module that builds a Pallas/JAX kernel or patches JAX lowering must live in
-# it (enforced by test_tpu_kernel_compile_cache_key.py). The whole package
-# rather than a file list, so kernel helpers are covered too; an edit anywhere
-# in it costs one recompile.
-# Files in sglang/srt that kernels call while tracing: tpu_moe_utils resolves
-# SGLANG_TPU_INT4_MOE_MODE, which picks the INT4 MoE kernel variant.
-TPU_KERNEL_CORE_FILES = ("layers/moe/tpu_moe_utils.py",)
+# it (enforced by test_tpu_kernel_compile_cache_key.py), and so must the
+# helpers kernels call while tracing (e.g. moe/int4_mode.py, which picks the
+# INT4 MoE kernel variant). The whole package rather than a file list, so
+# kernel helpers are covered too; an edit anywhere in it costs one recompile.
+# Except these package directories: test harnesses that no serving process
+# imports and that build no kernels (test_tpu_compile_cache_key_testing.py).
+UNHASHED_PACKAGE_DIRS = frozenset({"testing"})
 
 # Packages that trace, lower or compile the kernels. torch's own build is
 # already part of the AOTAutograd key. flywheel-tpu holds the kernels of
@@ -76,6 +77,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         # Serving-time recompile monitor.
         "SGLANG_TPU_CHECK_RECOMPILATION",
         "SGLANG_TPU_CHECK_RECOMPILATION_SITES",
+        # Host-side Dynamo guard evaluation stance after warmup; same executables.
+        "SGLANG_TPU_DECODE_SKIP_GUARD_EVAL",
         # Pallas export static-arg cardinality warning (diagnostic only).
         "SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD",
         # PD KV transfer, on the host.
@@ -101,6 +104,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_RAIDEN_DMA_TIMEOUT_S",
         # Multi-host discovery port, derived from --dist-init-addr per launch.
         "SGLANG_TPU_TOPOLOGY_BOOTSTRAP_PORT",
+        # DP replicas use this port only for rendezvous; it can change each launch.
+        "SGLANG_TPU_DP_SESSION_PORT",
         # Which vision shapes are precompiled; each shape is in its graph.
         "SGLANG_TPU_VIT_MAX_PRECOMPILE_PATCHES",
         "SGLANG_TPU_VIT_NUM_PRECOMPILE_BUCKETS",
@@ -203,18 +208,13 @@ def add_tpu_kernel_inputs_to_compile_cache_key() -> None:
     logger.info("TPU compile cache kernel inputs: tag=%s", tag)
 
 
-def tpu_kernel_inputs_digest(
-    package_root: Path | None = None, srt_root: Path | None = None
-) -> str:
+def tpu_kernel_inputs_digest(package_root: Path | None = None) -> str:
     """Return a digest of the kernel inputs that the AOTAutograd key misses.
 
     Deterministic across processes and ranks for the same inputs: source paths
-    are relative to the sglang_tpu package and sglang/srt roots, and every
-    collection is sorted.
+    are relative to the sglang_tpu package root, and every collection is sorted.
     """
-    source_digest, env_fields = _scan_kernel_sources(
-        kernel_source_roots(package_root, srt_root)
-    )
+    source_digest, env_fields = _scan_kernel_sources(kernel_source_roots(package_root))
     inputs = {
         "sources": source_digest,
         # Knobs such as SGLANG_TPU_FP8_MOE_FP32_SCALES change kernel bodies
@@ -237,20 +237,19 @@ def tpu_kernel_inputs_digest(
 
 
 def kernel_source_roots(
-    package_root: Path | None = None, srt_root: Path | None = None
+    package_root: Path | None = None,
 ) -> tuple[tuple[str, Path, tuple[str, ...]], ...]:
     """Return ``(label, root, relative paths)`` for each hashed source root."""
     if package_root is None:
         package_root = Path(__file__).resolve().parent
-    if srt_root is None:
-        from sglang.srt import environ
-
-        # `sglang` can resolve as a namespace package, which has no __file__.
-        srt_root = Path(environ.__file__).resolve().parent
-    return (
-        ("sglang_tpu", package_root, (".",)),
-        ("sglang/srt", srt_root, TPU_KERNEL_CORE_FILES),
+    package_paths = tuple(
+        sorted(
+            entry.name
+            for entry in package_root.iterdir()
+            if entry.name not in UNHASHED_PACKAGE_DIRS
+        )
     )
+    return (("sglang_tpu", package_root, package_paths),)
 
 
 def _scan_kernel_sources(

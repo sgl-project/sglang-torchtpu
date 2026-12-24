@@ -433,7 +433,7 @@ def _build_metrics_config(ext: ModuleType):
             return None
         return generate_buckets(rule, [])
 
-    return ext.MetricsConfig(
+    kwargs = dict(
         # Every process writes its prometheus_client samples under this
         # directory (set before the schedulers start); `/metrics` merges them.
         multiproc_dir=os.environ["PROMETHEUS_MULTIPROC_DIR"],
@@ -445,6 +445,10 @@ def _build_metrics_config(ext: ModuleType):
         bucket_prompt_tokens=token_buckets(obs.prompt_tokens_buckets),
         bucket_generation_tokens=token_buckets(obs.generation_tokens_buckets),
     )
+    if obs.metrics_server_port is not None:
+        # Omit the new keyword by default for older prebuilt extensions.
+        kwargs["mount_metrics_route"] = False
+    return ext.MetricsConfig(**kwargs)
 
 
 def _hicache_host_total_tokens(tree_cache: BasePrefixCache) -> Optional[int]:

@@ -22,7 +22,7 @@ from sglang.srt.disaggregation.encoder.preprocessor import EncoderPreprocessResu
 from sglang.srt.disaggregation.encoder.server import MMEncoder
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils.patch_torch import initialize_torch_tpu_worker
+from sglang_tpu.worker_env import initialize_torch_tpu_worker
 
 
 def bootstrap_encoder_worker(

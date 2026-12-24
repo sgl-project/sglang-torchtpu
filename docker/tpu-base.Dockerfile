@@ -11,15 +11,16 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0.dev0 \
     SGLANG_BUILD_RUST_EXTS=none \
-    SGLANG_PLATFORM=tpu
+    SGLANG_PLATFORM=tpu_oot
 
 # libssl-dev: the HiCache page-hash extension (mem_cache/cpp_utils) links
 # OpenSSL; storage backends and KV events JIT-build it at runtime.
 # Raiden's torch extension links libibverbs even for host KV-cache offload.
 # libtcmalloc-minimal4t64: the host allocator preloaded below.
+# ffmpeg: MiniMax-H3 video pipelines require ffmpeg and ffprobe at startup.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git curl ca-certificates build-essential libgomp1 libssl-dev libibverbs1 \
-        libtcmalloc-minimal4t64 \
+        libtcmalloc-minimal4t64 ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /sgl-workspace/sglang

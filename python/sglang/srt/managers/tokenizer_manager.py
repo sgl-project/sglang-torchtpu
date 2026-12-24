@@ -1571,6 +1571,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             normalized.append(provided or embedded)
         obj.mm_content_hashes = normalized
 
+    def serves_media(self) -> bool:
+        """Whether this server serves requests with image, video or audio input.
+        The OpenAI routes ask it only for a text-only model; a subclass whose
+        server gets the media's token ids from elsewhere returns True there."""
+        return self.model_config.is_multimodal
+
     def _validate_one_request(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput], input_ids: List[int]
     ) -> None:
@@ -3388,7 +3394,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Non-streaming outputs are batched; use the scheduler's first-token time.
         if getattr(state.obj, "stream", False):
             return None
-        stamp = _scheduler_time_stats(request_stats).prefill_finished_time
+        time_stats = _scheduler_time_stats(request_stats)
+        # A PD decode server never stamps prefill_finished_time.
+        stamp = (
+            time_stats.prefill_finished_time or time_stats.decode_prebuilt_finish_time
+        )
         if stamp is None:
             return None
         ts = convert_realtime_to_time(stamp)

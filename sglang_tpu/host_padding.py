@@ -7,22 +7,20 @@ def _enabled(batch):
     return batch.spec_algorithm.is_none()
 
 
-def ordinary_compiled_forward(
-    model_config, *, allow_pipeline_parallel: bool = False
-) -> bool:
+def ordinary_compiled_forward(model_config, *, prefill_placement: bool = False) -> bool:
     """Generation forward whose staged inputs the TPU padder consumes.
 
-    Callers that pass ``allow_pipeline_parallel`` (prefill token placement,
-    extend lengths and their derived positions) include PP; the rest keep the PP
-    exclusion. Other parallel paths and token-indexing models retain their
-    placement contracts.
+    Callers that pass ``prefill_placement`` (prefill token placement, extend
+    lengths and their derived positions) include PP and DCP, whose prefill pads
+    to the same token buckets; the rest keep those exclusions. Other parallel
+    paths and token-indexing models retain their placement contracts.
     """
     parallel = get_parallel()
     if (
-        (parallel.pp_size != 1 and not allow_pipeline_parallel)
+        (parallel.pp_size != 1 and not prefill_placement)
         or parallel.attn_cp_size != 1
         or parallel.attn_dp_size != 1
-        or parallel.attn_dcp_size != 1
+        or (parallel.attn_dcp_size != 1 and not prefill_placement)
         or get_schedule().enable_mixed_chunk
     ):
         return False
@@ -34,12 +32,12 @@ def ordinary_compiled_forward(
     )
 
 
-def _can_stage_forward_metadata(batch, *, allow_pipeline_parallel: bool = False):
+def _can_stage_forward_metadata(batch, *, prefill_placement: bool = False):
     return (
         _enabled(batch)
         and get_flags().capture.enable_torch_compile
         and ordinary_compiled_forward(
-            batch.model_config, allow_pipeline_parallel=allow_pipeline_parallel
+            batch.model_config, prefill_placement=prefill_placement
         )
         and batch.mix_running_indices is None
         and batch.dllm_config is None

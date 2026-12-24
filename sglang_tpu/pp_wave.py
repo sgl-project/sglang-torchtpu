@@ -474,6 +474,16 @@ class PPAuxWave(PPWave):
         return super().probe_blocks(got) + [got[AUX_HIDDEN_STATES_PROXY_KEY]]
 
 
+def pp_transfer_rows(model: nn.Module, rows: int) -> int:
+    """Rows of the activations a pipeline stage hands on for a forward of
+    ``rows`` padded tokens: the model's own count when it sets one
+    (``pp_transfer_rows``: a stage that splits its token rows between its TP
+    ranks hands on each rank's share, from each rank to the same rank of the
+    next stage), else ``rows``. Every stage derives it from the same count."""
+    transfer_rows = getattr(model, "pp_transfer_rows", None)
+    return rows if transfer_rows is None else int(transfer_rows(rows))
+
+
 def pp_transfer_hidden_size(model_config: Any) -> int:
     """Width of the activations a pipeline stage hands on: every mHC stream
     (``ModelConfig.hc_hidden_size``) for a model that runs mHC, which only its
