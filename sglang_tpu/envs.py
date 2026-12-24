@@ -941,6 +941,14 @@ class TpuEnvs:
     # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
     SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
 
+    # Emit HTTP 200 headers immediately (via a standard SSE comment frame) on
+    # disaggregated Prefill streaming /v1/chat/completions requests instead of
+    # blocking headers behind prefill completion. Prevents routers awaiting both
+    # upstream headers (e.g. MiniLB) from buffering early Decode tokens under
+    # EARLY_CLOSE=1. Default off because committing HTTP 200 before engine
+    # execution prevents Prefill from returning HTTP 4xx/5xx on validation errors.
+    SGLANG_TPU_PREFILL_EARLY_STREAM_HEADERS = EnvBool(False)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(

@@ -654,6 +654,14 @@ def register() -> None:
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 
-    for target, hook, hook_type in HOOKS:
+    hooks = list(HOOKS)
+    if envs.SGLANG_TPU_PREFILL_EARLY_STREAM_HEADERS.get():
+        from sglang_tpu.hooks.prefill_streaming_headers import (
+            hook_specs as prefill_streaming_headers_hooks,
+        )
+
+        hooks.extend(prefill_streaming_headers_hooks())
+
+    for target, hook, hook_type in hooks:
         HookRegistry.register(target, hook, hook_type)
-    logger.info("sglang_tpu: registered %d hook(s).", len(HOOKS))
+    logger.info("sglang_tpu: registered %d hook(s).", len(hooks))
