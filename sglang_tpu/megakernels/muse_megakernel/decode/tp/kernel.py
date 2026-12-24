@@ -85,9 +85,11 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _unpack_hl,
     coll_fp8_mode,
     hl_words,
+    tiled_y_chip_perm,
     u_words,
     untiled_few_fold,
     untiled_y_chip_perm,
+    y_block_of_rank,
     y_rank_of_block,
     y_words,
 )
@@ -531,6 +533,19 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             )
         if "pool_per_src_rsems" in S:
             per_src_rsems["pool"] = S["pool_per_src_rsems"]
+        coll_r_trim = (
+            c.coll_row_limit
+            if (c.row_tile and c.tiled_vmem_pads and not c.pipe_ag and ep is None)
+            else R
+        )
+        coll_r_zero = min(R, -(-coll_r_trim // 8) * 8)
+        k.coll_r_trim = coll_r_trim
+        k.coll_r_zero = coll_r_zero
+        coll_row_limits = (
+            {"o_ag": coll_r_trim, "f": coll_r_trim, "pool": coll_r_trim}
+            if coll_r_trim < R
+            else None
+        )
         coll = Coll(
             c.tp,
             me,
@@ -546,6 +561,7 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             pair_fold_g1=pair_fold_g1,
             pair_ag_relay=bool(c.pair_ag_relay),
             pair_per_src_rsems=per_src_rsems or None,
+            row_limits=coll_row_limits,
         )
         k.coll = coll
         # rotated o-proj columns: this device's own reduce-scatter block streams last
@@ -1985,17 +2001,26 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             obuf_d2d = S.get("o_buf_d2d", obuf)
             pad_d2d = S.get("pad_o_rs_d2d", S["pad_o_rs"])
             ors_kinds = ("o_rs", "o_rs1", "o_rs2", "o_rs3")
+            r_sl = pl.ds(0, coll_r_trim) if coll_r_trim < R else None
             for s in range(3):
+                src_s = obuf.at[s] if r_sl is None else obuf.at[s, r_sl]
+                dst_s = (
+                    S["pad_o_rs"].at[4 + s]
+                    if r_sl is None
+                    else S["pad_o_rs"].at[4 + s, r_sl]
+                )
                 rcopy(
-                    obuf.at[s],
-                    S["pad_o_rs"].at[4 + s],
+                    src_s,
+                    dst_s,
                     ws.phys_col("wo", PAIR_WO_OWN_NI[s]),
                     "o_rs",
                     send_kind=ors_kinds[s],
                 ).wait_send()
+            src_d2d = obuf_d2d.at[3] if r_sl is None else obuf_d2d.at[3, r_sl]
+            dst_d2d = pad_d2d.at[3] if r_sl is None else pad_d2d.at[3, r_sl]
             pltpu.make_async_remote_copy(
-                src_ref=obuf_d2d.at[3],
-                dst_ref=pad_d2d.at[3],
+                src_ref=src_d2d,
+                dst_ref=dst_d2d,
                 send_sem=S["pair_ssems"].at[6 + 3],
                 recv_sem=S["pair_rsems"].at[6 + 3],
                 device_id=(jnp.bitwise_xor(me, 1),),
@@ -2041,6 +2066,34 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 if S["u_rsems"].ndim == 2
                 else S["u_rsems"].at[me]
             )
+            if c.u_live_gate and not use_pair_y:
+                chip_perm_u = tiled_y_chip_perm(c)
+
+                def _u_owner_live(o):
+                    return y_block_of_rank(o, chip_perm_u) * Rc < n_live
+
+                def _drain_cross():
+                    for _ in range(3):
+                        pltpu.make_async_remote_copy(
+                            src_ref=u_src,
+                            dst_ref=S["pad_u"].at[me],
+                            send_sem=S["coll_ssems"].at[ik_u],
+                            recv_sem=u_rsem_me,
+                            device_id=(me,),
+                        ).wait_send()
+
+                pl.when(_u_owner_live(me))(_drain_cross)
+                core_u = me % 2
+                pair_wait = pltpu.make_async_remote_copy(
+                    src_ref=u_src,
+                    dst_ref=S["pad_u"].at[me],
+                    send_sem=S["pair_ssems"].at[ik_u],
+                    recv_sem=u_rsem_me,
+                    device_id=(partner_u,),
+                ).wait_send
+                for ch in range(4):
+                    pl.when(_u_owner_live(2 * ch + core_u))(pair_wait)
+                return
             for _ in range(3):
                 pltpu.make_async_remote_copy(
                     src_ref=u_src,

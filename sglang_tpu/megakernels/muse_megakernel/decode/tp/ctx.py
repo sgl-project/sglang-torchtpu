@@ -63,6 +63,8 @@ class KernelCtx:
     active_ycu: bool
     can_fuse_u_unpool: bool
     defer_u_send: bool
+    coll_r_trim: int = 0
+    coll_r_zero: int = 0
     drain_o_rs_sends: Fn
     u_drain_sends: Fn
     group_lo: dict[int, int]
