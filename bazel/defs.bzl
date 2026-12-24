@@ -73,6 +73,7 @@ def sglang_tpu_e2e_test(name, env = None, tags = None, **kwargs):
     merged_env = dict(env or {})
     merged_env.setdefault("PYTHONUNBUFFERED", "1")
     merged_env.setdefault("SGLANG_EXPORT_PYTHON", "1")
+    merged_env.setdefault("SGLANG_PLATFORM", "tpu_oot")
 
     kwargs.setdefault("python_version", "3.12")
     kwargs.setdefault("timeout", "eternal")

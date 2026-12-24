@@ -82,12 +82,12 @@ on:
         required: false
         type: string
         default: ""
-      # SGLANG_PLATFORM for the pods: tpu (mode A) or tpu_oot (mode B, the plugin
-      # platform). P/D runs accept only tpu.
+      # SGLANG_PLATFORM for the pods: tpu_oot (mode B, the plugin platform) or
+      # tpu (mode A, in-tree fallback).
       platform:
         required: false
         type: string
-        default: tpu
+        default: tpu_oot
       # Names this job. Nested two deep (nightly -> stage -> here) the Actions
       # sidebar shows ONLY this job's name per leg, so it must be the test; the
       # fallbacks cover callers whose suite already is the test.

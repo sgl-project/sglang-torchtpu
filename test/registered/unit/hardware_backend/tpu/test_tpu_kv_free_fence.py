@@ -19,7 +19,11 @@ from unittest.mock import Mock, patch
 import torch
 
 import sglang
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 from sglang.srt.mem_cache.allocation import (
     alloc_paged_token_slots_decode,
     alloc_paged_token_slots_extend,
@@ -37,6 +41,7 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_registry import CustomSpecAlgo
@@ -52,6 +57,8 @@ from sglang_tpu.kv_free_fence import (
     get_kv_free_fence,
     install_kv_free_fence,
 )
+from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
 register_cpu_ci(est_time=45, suite="base-a-test-cpu")
 
@@ -239,6 +246,32 @@ class TestKVFreeFence(CustomTestCase):
         self.allocator.free(busy[PAGE:])
         self.fence.on_forward_done(nxt)
         self.assertEqual(self.allocator.held_pages.num_pages, 0)
+
+    def test_blocking_backup_before_delayed_sampling_waits_for_writer(self):
+        """While processing A, B has launched but hasn't recorded copy_done."""
+        self._setup()
+        pages = self._alloc_pages(2)
+        first = self._launch()
+        second = self._launch()
+        second.delay_sample_func = Mock()
+        self.allocator.free(pages)
+
+        def issue():
+            self.log.append("dma")
+            return Mock()
+
+        def sync_device():
+            self.assertEqual(self.allocator.held_pages.num_pages, 2)
+            self.log.append("device")
+
+        with patch.object(self.fence, "_synchronize_device", sync_device):
+            deferred_dma_read(self.fence, issue).synchronize()
+        self.assertEqual(self.log, ["copy_done", "device", "dma"])
+        self.assertEqual(self.allocator.held_pages.num_pages, 0)
+        second.delay_sample_func.assert_not_called()
+        self.fence.on_forward_done(first)
+        second.delay_sample_func = None
+        self.fence.on_forward_done(second)
 
     def test_after_in_flight_runs_once_the_forwards_formed_so_far_finish(self):
         """A DMA read registered while forward N runs must not run before N
@@ -526,6 +559,69 @@ class TestRadixEvictionUnderFence(CustomTestCase):
     def _evict_all(self):
         self.cache.evict(EvictParams(num_tokens=self.cache.evictable_size()))
         self.assertEqual(self.cache.evictable_size(), 0)
+
+    def test_selective_backup_waits_for_shared_prefix_writer(self):
+        # B's first hit queues nothing. A's second hit starts the backup.
+        self._shared_prefix_backup(threshold=2, b_pages=1)
+
+    def test_write_through_retry_waits_for_shared_prefix_writer(self):
+        # Only one host page fits. B's two-page backup fails, then A's
+        # overlapping one-page insert splits B's node and retries.
+        self._shared_prefix_backup(threshold=1, b_pages=2)
+
+    def _shared_prefix_backup(self, *, threshold, b_pages):
+        cache = self.cache
+        cache.tree_core.set_hicache_enabled()
+        cache.write_through_threshold = threshold
+        controller = TpuDMAHybridCacheController.__new__(TpuDMAHybridCacheController)
+        cache.cache_controller = controller
+        controller.kv_free_fence = self.fence
+        controller.write_queue = []
+        controller.ack_write_queue = []
+        controller.mem_pool_host = SimpleNamespace(
+            anchor_entry=SimpleNamespace(
+                name="KV", host_pool=SimpleNamespace(shared_allocation_domain=None)
+            ),
+            available_size=lambda: PAGE,
+        )
+        controller.allocate_host_transfers = Mock(
+            return_value=(torch.arange(PAGE), None)
+        )
+        controller._transfer_num_bytes = Mock(return_value=PAGE)
+        cache._build_backup_sidecar = Mock(return_value=[])
+        controller._issue_pool_dmas = Mock(return_value=[Mock()])
+
+        def checkpoint(slots):
+            cache.insert(
+                InsertParams(key=RadixKey(array("q", range(len(slots)))), value=slots)
+            )
+            cache.flush_pending_backups()
+
+        # PP2 depth 1. Both requests allocated before either checkpoint.
+        slots_a = self.allocator.alloc(PAGE).long()
+        _launch_polled(self.fence, done=True)
+        slots_b = self.allocator.alloc(PAGE * b_pages).long()
+        writer = _launch_polled(self.fence)
+        self.fence.retire_completed()
+        checkpoint(slots_b)
+        self.assertEqual(controller.ack_write_queue, [])
+
+        later = _launch_polled(self.fence)
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler.pp_kv_free_fence = self.fence
+        scheduler.tree_cache = cache
+        scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        scheduler.process_batch_result = lambda batch, result: checkpoint(slots_a)
+        scheduler._pp_process_batch_result(
+            SimpleNamespace(forward_mode=ForwardMode.EXTEND), object()
+        )
+        self.assertEqual(len(controller.ack_write_queue), 1)
+        controller._issue_pool_dmas.assert_not_called()
+        writer.done = later.done = True
+        self.fence.retire_completed()
+        controller._issue_pool_dmas.assert_called_once()
+        op = controller._issue_pool_dmas.call_args.args[0]
+        self.assertTrue(torch.equal(op.device_indices, slots_b[:PAGE]))
 
     def test_node_released_before_batch_formed_is_freed_at_once(self):
         self._insert(list(range(2 * PAGE)))
@@ -862,12 +958,6 @@ class TestPPFenceGate(CustomTestCase):
     it, with a TPU DMA HiCache backend; every other server keeps none."""
 
     def _scheduler(self, *, device="tpu", mode="prefill"):
-        from sglang.srt.disaggregation.mode import DisaggregationMode
-        from sglang.srt.managers.scheduler_components.backend_extension import (
-            SchedulerExtension,
-        )
-        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
-
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.scheduler_extension = (
             TpuSchedulerExtension() if device == "tpu" else SchedulerExtension()
@@ -885,8 +975,6 @@ class TestPPFenceGate(CustomTestCase):
         )
 
     def test_gate(self):
-        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
-
         def needs(pp_size=2, dma=True, **kwargs):
             with (
                 get_parallel().override(pp_size=pp_size),
@@ -988,6 +1076,52 @@ class TestPPFenceGate(CustomTestCase):
     def test_pp_fence_refuses_pools_it_cannot_hold(self):
         with self.assertRaisesRegex(ValueError, "Disable hierarchical cache"):
             self._init(allocator_cls=PagedTokenToKVPoolAllocator)
+
+    def test_deferred_dma_synchronize_waits_only_for_target_seq(self):
+        """Synchronizing a deferred backup registered at seq 1 waits on seq 1's
+        launch event without draining seq 2 via a full device sync."""
+        fence = KVFreeFence(synchronize_device=_no_device_sync)
+        ev1 = _LaunchEvent()
+        ev2 = _LaunchEvent()
+
+        def complete_writer():
+            ev1.done = True
+
+        ev1.synchronize = Mock(side_effect=complete_writer)
+        ev2.synchronize = Mock(side_effect=AssertionError("drained newer forward"))
+
+        fence.on_batch_formed()
+        fence.on_forward_launched(SimpleNamespace(copy_done=ev1))
+        issued = []
+        dma_done = Mock(query=Mock(return_value=True), synchronize=Mock())
+
+        def issue():
+            self.assertTrue(ev1.done)
+            issued.append("seq1")
+            return dma_done
+
+        deferred = deferred_dma_read(fence, issue)
+        # Launch a newer micro-batch after registering the seq-1 backup.
+        fence.on_batch_formed()
+        fence.on_forward_launched(SimpleNamespace(copy_done=ev2))
+
+        self.assertEqual(issued, [])
+        deferred.synchronize()
+        self.assertEqual(issued, ["seq1"])
+        ev1.synchronize.assert_called_once()
+        ev2.synchronize.assert_not_called()
+        dma_done.synchronize.assert_called_once()
+        self.assertEqual(len(fence._in_flight), 1)
+
+    def test_deferred_backup_without_launch_event_falls_back_to_sync(self):
+        device_sync = Mock()
+        fence = KVFreeFence(synchronize_device=device_sync)
+        fence.on_batch_formed()
+        fence.on_forward_launched(SimpleNamespace(copy_done=None))
+        dma = Mock()
+        deferred_dma_read(fence, dma).synchronize()
+        device_sync.assert_called_once()
+        dma.return_value.synchronize.assert_called_once()
 
 
 class TestTpuImportOrder(CustomTestCase):

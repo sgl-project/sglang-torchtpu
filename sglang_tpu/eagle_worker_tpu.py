@@ -28,6 +28,7 @@ from sglang.srt.speculative.spec_utils import select_top_k_tokens
 from sglang.srt.utils.async_probe import maybe_detect_nan
 from sglang.srt.utils.common import fast_topk
 from sglang.srt.utils.log_utils import log_info_on_rank0
+from sglang_tpu.compilation.compiled_forward_shim import in_model_forward
 from sglang_tpu.eagle_utils_tpu import (
     build_topk1_verify_chain_torch,
     fused_draft_extend_select_argmax_func,
@@ -92,7 +93,10 @@ class TpuEagleDraftWorker(EagleDraftWorker):
         orig_prefill_only = forward_batch.is_prefill_only
         forward_batch.is_prefill_only = False
         try:
-            with forward_context(ForwardContext(attn_backend=attn_backends[0])):
+            with (
+                forward_context(ForwardContext(attn_backend=attn_backends[0])),
+                in_model_forward(),
+            ):
                 tree_outputs = steps_fn(
                     forward_batch,
                     topk_p,

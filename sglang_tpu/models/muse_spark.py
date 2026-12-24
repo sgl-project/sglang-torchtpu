@@ -57,6 +57,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_exec, get_parallel, process_model_config
+from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang_tpu import shared_slice
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp8_moe import _free_replaced_storage
@@ -501,6 +503,13 @@ class MuseTpuBf16MoEMethod(TpuUnquantizedFusedMoEMethod):
         )
 
 
+def _use_megakernel() -> bool:
+    return (
+        tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.get()
+        and get_parallel().pp_group.world_size == 1
+    )
+
+
 def _experts_quant_config(
     quant_config: Optional[QuantizationConfig], experts_prefix: str
 ) -> Optional[QuantizationConfig]:
@@ -508,6 +517,13 @@ def _experts_quant_config(
 
     Muse NVFP4 excludes only the first and last layers.
     """
+    if quant_config is None and shared_slice.spec() is not None:
+        if _use_megakernel():
+            raise ValueError(
+                "BF16 experts on SGLANG_TPU_SHARED_SLICE require "
+                "SGLANG_TPU_MUSE_MEGAKERNEL=0. The megakernel reads only FP4 or FP8."
+            )
+        return None
     if _uses_quantized_experts(quant_config, experts_prefix):
         return quant_config
     # A BF16 checkpoint has no NVFP4 layers, so the flag would reach every layer.
@@ -547,6 +563,7 @@ class MuseSparkMoE(nn.Module):
         if config.post_norm_eps != _FUSED_RS_POST_EXPERT_NORM_EPS:
             raise ValueError("The fused-RS post-expert norm assumes eps=1e-8")
         self.tp_size = parallel.tp_size
+        self.layer_idx = layer_idx
         self.moe_tp_size = parallel.moe_tp_size
         self.num_experts = config.num_local_experts
         self.top_k = config.num_experts_per_tok
@@ -698,6 +715,8 @@ class MuseSparkMoE(nn.Module):
         self, hidden_states: torch.Tensor, router_input: torch.Tensor
     ) -> torch.Tensor:
         topk_output = self._route(router_input)
+        if (cap := get_global_experts_capturer()) is not None:
+            cap.capture(layer_id=self.layer_idx, topk_indices=topk_output.topk_ids)
         expert_input, _ = self.pre_expert_proj(hidden_states)
         if self.oneshot_gather:
             expert_input = self._gather_columns(expert_input)
@@ -952,9 +971,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         # The checkpoint's output GEMM accumulates in fp32.
         self.logits_processor.use_fp32_lm_head = True
         self.capture_aux_hidden_states = False
-        self._megakernel_enabled = (
-            tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.get() and self.pp_group.world_size == 1
-        )
+        self._megakernel_enabled = _use_megakernel()
         self._megakernel = None
         self._pp_stage_enabled = tpu_envs.SGLANG_TPU_MUSE_PP_PREFILL.get()
         if self._pp_stage_enabled and self.pp_group.world_size == 1:
@@ -1010,6 +1027,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
             and pp_proxy_tensors is None
             and megakernel.handles(forward_batch, input_ids.shape[0])
         ):
+            # EP weights use a megakernel-only layout, so native decode cannot take over.
+            if get_global_experts_capturer() is not None:
+                raise RuntimeError(
+                    "Muse megakernel decode cannot return routed experts. "
+                    "Disable SGLANG_TPU_MUSE_MEGAKERNEL for routing replay."
+                )
             hidden_states, aux_hidden_states = megakernel.forward(
                 embeds=self.model.embed_tokens(input_ids),
                 positions=positions,
@@ -1062,10 +1085,6 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 f"Muse PP prefill stage: a {forward_batch.forward_mode.name} step of "
                 f"{input_ids.shape[0]} tokens fell outside the stage program (extend only)"
             )
-        if self.model.layers_to_capture:
-            raise NotImplementedError(
-                "the Muse PP prefill stage captures no aux hidden states"
-            )
         if self.pp_group.is_first_rank:
             if input_embeds is None:
                 embeds = self.model.embed_tokens(input_ids)
@@ -1073,19 +1092,49 @@ class MuseSparkForConditionalGeneration(nn.Module):
                     embeds.dtype
                 )
             stream = input_embeds.float()
+            aux_buffer = None
         else:
             assert pp_proxy_tensors is not None
             stream = (
                 pp_proxy_tensors.tensors["hidden_states"].float()
                 + pp_proxy_tensors.tensors["residual"].float()
             )
-        stream = stage.forward(stream=stream, positions=positions)
-        if not self.pp_group.is_last_rank:
-            return PPProxyTensors(
-                {"hidden_states": stream, "residual": torch.zeros_like(stream)}
+            aux_buffer = pp_proxy_tensors.tensors.get(AUX_HIDDEN_STATES_PROXY_KEY)
+
+        local_capture = tuple(sorted(self.model._capture_slots_by_layer))
+        captured_by_slot: dict[int, torch.Tensor] = {}
+        if local_capture:
+            stream, local_aux = stage.forward(
+                stream=stream, positions=positions, capture_layers=local_capture
             )
+            snaps = torch.split(local_aux, self.text_config.hidden_size, dim=-1)
+            for layer_idx, snap in zip(local_capture, snaps, strict=True):
+                for slot in self.model._capture_slots_by_layer[layer_idx]:
+                    captured_by_slot[slot] = snap
+        else:
+            stream = stage.forward(stream=stream, positions=positions)
+
+        if not self.pp_group.is_last_rank:
+            proxy = {"hidden_states": stream, "residual": torch.zeros_like(stream)}
+            if self.model.layers_to_capture:
+                proxy[AUX_HIDDEN_STATES_PROXY_KEY] = (
+                    self.model._relay_aux_hidden_states(
+                        aux_buffer, captured_by_slot, stream.shape[0], stream.device
+                    )
+                )
+            return PPProxyTensors(proxy)
+
         hidden = self.model.norm(stream.to(torch.bfloat16))
-        return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
+        aux_hidden_states = (
+            self.model._relay_aux_hidden_states(
+                aux_buffer, captured_by_slot, hidden.shape[0], hidden.device
+            )
+            if self.capture_aux_hidden_states
+            else None
+        )
+        return self.logits_processor(
+            input_ids, hidden, self.lm_head, forward_batch, aux_hidden_states
+        )
 
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
@@ -1244,6 +1293,14 @@ class MuseSparkForConditionalGeneration(nn.Module):
         return None
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
+        # Disk reloads and rollback still require complete, global expert stacks.
+        self._load_weights(
+            weights, incremental=isinstance(weights, shared_slice.SharedSliceBucket)
+        )
+
+    def _load_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]], *, incremental: bool
+    ) -> None:
         params = dict(self.named_parameters())
         num_layers = self.text_config.num_hidden_layers
         loaded = set()
@@ -1269,7 +1326,11 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 raise ValueError(
                     f"Checkpoint tensor {checkpoint_name} has no model parameter"
                 )
-            if ".experts.w" in name:
+            if incremental and ".experts.w" in name and param.dtype == torch.bfloat16:
+                if loaded_weight.shape != param.shape:
+                    raise ValueError(f"Expected a local expert stack for {name}")
+                param.data.copy_(loaded_weight)
+            elif ".experts.w" in name:
                 scale_name = self._load_expert_stack(params, param, loaded_weight, name)
                 if scale_name is not None:
                     loaded.add(scale_name)
@@ -1285,7 +1346,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
             and not name.endswith(("w13_input_scale", "w2_input_scale"))
             and not self._is_online_quant_scale(name)
         )
-        if missing:
+        if missing and not incremental:
             raise RuntimeError(
                 f"Muse Spark checkpoint is missing {len(missing)} tensors, "
                 f"e.g. {missing[:5]}"

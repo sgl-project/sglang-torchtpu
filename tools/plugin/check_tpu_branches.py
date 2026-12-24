@@ -37,13 +37,7 @@ BRANCH_SCAN_ROOT = "python/sglang/srt"
 MODULE_SCAN_ROOT = "python/sglang"
 
 #: Re-export shims at the vacated paths; they import the plugin by design.
-SHIM_PATHS = (
-    "python/sglang/srt/hardware_backend/tpu/",
-    "python/sglang/srt/layers/attention/pallas/",
-    "python/sglang/srt/layers/moe/pallas/",
-    "python/sglang/srt/disaggregation/raiden/",
-    "python/sglang/srt/model_executor/tpu_graph_runner.py",
-)
+SHIM_PATHS: tuple[str, ...] = ()
 
 #: The plugin package, as an import root.
 PLUGIN_PACKAGE = "sglang_tpu"

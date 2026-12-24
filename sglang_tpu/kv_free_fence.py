@@ -219,6 +219,31 @@ class KVFreeFence:
         self._device_done = launched
         self._release(launched)
 
+    def wait_until(self, seq: int) -> None:
+        """Wait only for the writers preceding a deferred backup.
+
+        A device-wide wait also blocks on newer microbatches. Keep that
+        fallback when a target has no recorded completion event.
+        """
+        while self._in_flight and self._in_flight[0][0] <= seq:
+            current, _, result = self._in_flight[0]
+            if current <= self._device_done:
+                self._in_flight.popleft()
+                continue
+            # Overlap allocates copy_done before processing the previous result,
+            # but delayed sampling records it only afterward. Waiting on an
+            # unrecorded event would release the writer's pages immediately.
+            if (
+                result is None
+                or result.copy_done is None
+                or getattr(result, "delay_sample_func", None) is not None
+            ):
+                self.wait_for_in_flight()
+                return
+            result.copy_done.synchronize()
+            self._in_flight.popleft()
+            self._release(current)
+
     def after_in_flight(self, callback: Callable[[], None]) -> None:
         """Run ``callback`` once every forward formed so far has finished: now
         if none is running, else when that forward's result is processed or a
@@ -296,7 +321,7 @@ class _DeferredDmaEvent:
     """Completion of a DMA read whose issue waits on ``after_in_flight``.
 
     ``query`` reports not ready until the DMA is issued and done.
-    ``synchronize`` (a blocking caller) waits for the in-flight forwards first.
+    ``synchronize`` (a blocking caller) waits for the forwards up to ``seq`` first.
     """
 
     _warned = False
@@ -304,6 +329,7 @@ class _DeferredDmaEvent:
     def __init__(self, fence: KVFreeFence, issue: Callable[[], object]) -> None:
         self._fence = fence
         self._issue_dma = issue
+        self._seq = fence._formed
         self._event = None
         self.issued = False
 
@@ -317,7 +343,7 @@ class _DeferredDmaEvent:
 
     def synchronize(self) -> None:
         if self._event is None:
-            self._fence.wait_for_in_flight()
+            self._fence.wait_until(self._seq)
         if self._event is None:
             # Registered against a batch formed but not launched, which a
             # device sync cannot cover. Only a blocking write-back eviction

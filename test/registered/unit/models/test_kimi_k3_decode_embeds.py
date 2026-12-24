@@ -17,8 +17,14 @@ from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation.decoder_compile_policy import (
     KimiK3VLDecoderTpuCompilePolicy,
 )
+from sglang_tpu.hooks.compile_boundaries import hook_specs as compile_boundary_hooks
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+# The AFTER hook HookRegistry puts on KimiK3ForConditionalGeneration.__init__ on TPU.
+_K3_INIT_HOOK = {target: hook for target, hook, _ in compile_boundary_hooks()}[
+    "sglang.srt.models.kimi_k3.KimiK3ForConditionalGeneration.__init__"
+]
 
 
 def _forward(
@@ -140,7 +146,10 @@ class TestKimiK3CompileAnnotation(CustomTestCase):
             patch.object(kimi_k3, "KimiK3LinearForCausalLM", LanguageModel),
             _published_server_args(**server_args),
         ):
-            return KimiK3ForConditionalGeneration(config)
+            model = KimiK3ForConditionalGeneration(config)
+            if tpu:
+                _K3_INIT_HOOK(None, model, config)
+            return model
 
     def test_unsupported_tpu_compile_setups_fail_before_loading(self):
         for server_args in (

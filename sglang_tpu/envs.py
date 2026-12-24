@@ -156,6 +156,11 @@ class TpuEnvs:
     # deployment that compiles its prompt lengths at startup, the per-shard
     # form runs requests faster, and the server takes longer to start.
     SGLANG_TPU_OPT_H3_SHARD_EMBEDDING = EnvBool(False)
+    # MiniMax-H3 (multimodal_gen): replace the 6 per-block AdaLN index_select
+    # gathers with fused Pallas modulation ops at quality "lossless" / "high"
+    # ("exact" keeps index_select). Set to 0 to revert to index_select for
+    # regression bisecting.
+    SGLANG_TPU_OPT_H3_INDEXED_ADALN = EnvBool(True)
     # MiniMax-H3 (multimodal_gen): every DiT block of a denoise step as one
     # Pallas megakernel call over the Ulysses group (multimodal_gen/minimax_h3/megakernel/).
     # Needs TPU, Ulysses over the whole world, ring 1, TP 1 and resident bf16
@@ -844,6 +849,12 @@ class TpuEnvs:
     # program (muse_megakernel/prefill/pp/). Needs fp8 SEQ_ALONG_LANE pools,
     # pallas_tpu_rpa_batched and tpu_compile_tokens in multiples of 1024.
     SGLANG_TPU_MUSE_PP_PREFILL = EnvBool(False)
+    # Global-layer key block size (bkv) for Muse PP prefill batched RPA (bq=1024,
+    # Hkv=2, G=8, head_dim=64, page_size=256). Valid values: 1024, 1536, 2048, 4096.
+    # Default 1024 keeps V^T in VREGs (use_vt_scratch=False, fastest on TPU7x);
+    # 1536/2048/4096 remain selectable for A/B experiments (all retain >= 30 MiB
+    # VMEM headroom out of 64 MiB).
+    SGLANG_TPU_PP_RPA_GLOBAL_BKV = EnvInt(1024)
     # Prefill program: the expert-input and post-expert-projection all-gathers in e4m3, one
     # scale per block: half their ICI bytes, ~2^-4 relative error per element.
     SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER = EnvBool(False)
@@ -867,7 +878,7 @@ class TpuEnvs:
     SGLANG_TPU_RPA_ONES_V = EnvBool(False)
     # Tiles whose keys all precede their queries skip the causal (and sliding-window)
     # mask, and a power-of-two sm_scale is folded into q. Exact.
-    SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK = EnvBool(False)
+    SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK = EnvBool(True)
     # Prefill attention tiles with transposed scores (keys along sublanes) and
     # fp8 q; not bit-exact with the default tile. Mixed/prefill, SEQ_ALONG_LANE,
     # head_dim <= 64, no sink / LSE / soft cap / q scale / DCP attention scopes.
@@ -878,7 +889,7 @@ class TpuEnvs:
     SGLANG_TPU_RPA_NO_MAX = EnvBool(False)
     # With RPA_NO_MAX, transposed tiles skip a partial q block's padded queries by a loop
     # over groups of SKIP_PAD_Q_GROUP tokens, taken only when a whole group is padding. Exact.
-    SGLANG_TPU_RPA_SKIP_PAD_Q = EnvBool(False)
+    SGLANG_TPU_RPA_SKIP_PAD_Q = EnvBool(True)
     SGLANG_TPU_RPA_SKIP_PAD_Q_GROUP = EnvInt(256)
     # "bq:bkv" batched-RPA prefill q / k blocks for full-attention and sliding-window
     # layers, overriding the search (a q block dividing the chunk leaves no padding).
@@ -953,6 +964,10 @@ class TpuEnvs:
     # Use the fixed-m softmax on heads whose logit bound allows it,
     # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
     SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
+
+    # DeepSeek-V4.1 request window: run SWA page moves through VMEM
+    # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
+    SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:
