@@ -56,13 +56,14 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import WeightsMapper
-from sglang.srt.runtime_context import get_parallel, process_model_config
+from sglang.srt.runtime_context import get_exec, get_parallel, process_model_config
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang_tpu import shared_slice
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp8_moe import _free_replaced_storage
 from sglang_tpu.fp8_moe_fused_rs import apply_fp8_fused_rs, prepare_fp8_fused_rs
+from sglang_tpu.megakernels.muse_megakernel.prefill.pp.op import MusePPStage
 from sglang_tpu.moe.router_topk_tpu import (
     fits_sigmoid_router_topk,
     register_router_topk_op,
@@ -266,6 +267,28 @@ class MuseSparkAttention(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self.kv_size = self.num_kv_heads * self.head_dim
         self.norm_eps = config.rms_norm_eps
+        # The batched RPA backend can return the output already head-normalized.
+        kernel_eps = tpu_envs.SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS.get()
+        self.kernel_out_head_norm = kernel_eps is not None
+        if self.kernel_out_head_norm and kernel_eps != self.norm_eps:
+            raise ValueError(
+                f"SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS={kernel_eps} must equal the"
+                f" attention output norm's rms_norm_eps {self.norm_eps}"
+            )
+        if self.kernel_out_head_norm:
+            # only the batched backend normalizes; CP partial outputs merge after it
+            kernel = get_exec().kernel
+            backends = {kernel.attention_backend, kernel.prefill_attention_backend}
+            backends.discard(None)
+            if backends != {"pallas_tpu_rpa_batched"} or (
+                parallel.attn_cp_size,
+                parallel.attn_dcp_size,
+            ) != (1, 1):
+                raise ValueError(
+                    "SGLANG_TPU_RPA_OUT_HEAD_NORM_EPS needs pallas_tpu_rpa_batched for "
+                    f"every step and no context parallelism, got {backends}, cp "
+                    f"{parallel.attn_cp_size}, dcp {parallel.attn_dcp_size}"
+                )
         self.query_scale = config.qk_scale_factor
         self.qkv_proj = QKVParallelLinear(
             hidden_size=config.hidden_size,
@@ -326,7 +349,8 @@ class MuseSparkAttention(nn.Module):
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
         attn_output = self.attn(q, k, v, forward_batch)
-        attn_output = self._per_head_normalize(attn_output).to(qkv.dtype)
+        if not self.kernel_out_head_norm:
+            attn_output = self._per_head_normalize(attn_output).to(qkv.dtype)
         gate, _ = self.gate_proj(hidden_states)
         output, _ = self.o_proj(torch.sigmoid(gate) * attn_output)
         return output
@@ -507,11 +531,14 @@ def _experts_quant_config(
         quant_config is not None
         and tpu_envs.SGLANG_TPU_ENABLE_MUSE_BF16_FIRST_LAST_LAYER_EXPERTS.get()
     ):
-        if tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.get():
+        if (
+            tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.get()
+            or tpu_envs.SGLANG_TPU_MUSE_PP_PREFILL.get()
+        ):
             raise ValueError(
                 "SGLANG_TPU_ENABLE_MUSE_BF16_FIRST_LAST_LAYER_EXPERTS cannot be "
-                "combined with SGLANG_TPU_MUSE_MEGAKERNEL, which reads only fp4 "
-                "or fp8 experts"
+                "combined with SGLANG_TPU_MUSE_MEGAKERNEL or SGLANG_TPU_MUSE_PP_PREFILL, "
+                "which read only fp4 or fp8 experts"
             )
         return None
     # Quantized on host during load, so single-device PP stages never hold the
@@ -946,6 +973,10 @@ class MuseSparkForConditionalGeneration(nn.Module):
         self.capture_aux_hidden_states = False
         self._megakernel_enabled = _use_megakernel()
         self._megakernel = None
+        self._pp_stage_enabled = tpu_envs.SGLANG_TPU_MUSE_PP_PREFILL.get()
+        if self._pp_stage_enabled and self.pp_group.world_size == 1:
+            raise NotImplementedError("SGLANG_TPU_MUSE_PP_PREFILL needs pp_size > 1")
+        self._pp_stage: Optional[MusePPStage] = None
 
     @property
     def start_layer(self) -> int:
@@ -958,6 +989,8 @@ class MuseSparkForConditionalGeneration(nn.Module):
     def precompile_kernels_after_loading(self) -> None:
         """Build the megakernel's weights once quant post-processing has laid out the
         experts it reads, and before the KV pool is sized, so the budget counts them."""
+        if self._pp_stage_enabled:
+            self._pp_stage = MusePPStage.from_model(self)
         if not self._megakernel_enabled:
             return
         from sglang_tpu.fp8_lm_head import TpuFp8LmHeadMethod
@@ -983,6 +1016,10 @@ class MuseSparkForConditionalGeneration(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
         **kwargs,
     ):
+        if self._pp_stage is not None:
+            return self._forward_pp_stage(
+                input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors
+            )
         megakernel = self._megakernel
         if (
             megakernel is not None
@@ -1030,6 +1067,73 @@ class MuseSparkForConditionalGeneration(nn.Module):
             hidden_states, aux_hidden_states = hidden_states
         return self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
+        )
+
+    def _forward_pp_stage(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: Optional[torch.Tensor],
+        pp_proxy_tensors: Optional[PPProxyTensors],
+    ):
+        stage = self._pp_stage
+        assert stage is not None
+        # the stage's experts hold the program's layout, which no native layer reads
+        if not stage.handles(forward_batch, input_ids.shape[0]):
+            raise RuntimeError(
+                f"Muse PP prefill stage: a {forward_batch.forward_mode.name} step of "
+                f"{input_ids.shape[0]} tokens fell outside the stage program (extend only)"
+            )
+        if self.pp_group.is_first_rank:
+            if input_embeds is None:
+                embeds = self.model.embed_tokens(input_ids)
+                input_embeds = _rms_normalize(embeds, self.text_config.rms_norm_eps).to(
+                    embeds.dtype
+                )
+            stream = input_embeds.float()
+            aux_buffer = None
+        else:
+            assert pp_proxy_tensors is not None
+            stream = (
+                pp_proxy_tensors.tensors["hidden_states"].float()
+                + pp_proxy_tensors.tensors["residual"].float()
+            )
+            aux_buffer = pp_proxy_tensors.tensors.get(AUX_HIDDEN_STATES_PROXY_KEY)
+
+        local_capture = tuple(sorted(self.model._capture_slots_by_layer))
+        captured_by_slot: dict[int, torch.Tensor] = {}
+        if local_capture:
+            stream, local_aux = stage.forward(
+                stream=stream, positions=positions, capture_layers=local_capture
+            )
+            snaps = torch.split(local_aux, self.text_config.hidden_size, dim=-1)
+            for layer_idx, snap in zip(local_capture, snaps, strict=True):
+                for slot in self.model._capture_slots_by_layer[layer_idx]:
+                    captured_by_slot[slot] = snap
+        else:
+            stream = stage.forward(stream=stream, positions=positions)
+
+        if not self.pp_group.is_last_rank:
+            proxy = {"hidden_states": stream, "residual": torch.zeros_like(stream)}
+            if self.model.layers_to_capture:
+                proxy[AUX_HIDDEN_STATES_PROXY_KEY] = (
+                    self.model._relay_aux_hidden_states(
+                        aux_buffer, captured_by_slot, stream.shape[0], stream.device
+                    )
+                )
+            return PPProxyTensors(proxy)
+
+        hidden = self.model.norm(stream.to(torch.bfloat16))
+        aux_hidden_states = (
+            self.model._relay_aux_hidden_states(
+                aux_buffer, captured_by_slot, hidden.shape[0], hidden.device
+            )
+            if self.capture_aux_hidden_states
+            else None
+        )
+        return self.logits_processor(
+            input_ids, hidden, self.lm_head, forward_batch, aux_hidden_states
         )
 
     def get_embed_and_head(self):

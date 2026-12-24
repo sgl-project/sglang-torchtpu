@@ -1669,16 +1669,23 @@ def _export_program(
     kv0: int,
     n_out: int,
     tag: str,
+    process_group: torch.distributed.ProcessGroup | None = None,
 ):
     """``body`` (per-device, KV pools from argument ``kv0`` on, returned after ``n_out - L``
     outputs) as one jitted ``shard_map`` program over the TP mesh, exported for torch with
-    the pools donated and aliased."""
+    the pools donated and aliased. process_group: the mesh's group (default: the world)."""
     from torch_tpu._internal.pallas import pallas as pallas_impl
 
     from sglang_tpu.oneshot_collectives import _get_mesh
     from sglang_tpu.pallas_jax_op import _CpuExportJaxCallable
 
-    mesh = _get_mesh(tp)
+    mesh = (
+        _get_mesh(tp)
+        if process_group is None
+        else torch.tpu.pallas.get_pallas_mesh(
+            ("model",), (tp,), process_group=process_group
+        )
+    )
     n_kv = n_args - kv0
     sharded = jax.shard_map(
         body,

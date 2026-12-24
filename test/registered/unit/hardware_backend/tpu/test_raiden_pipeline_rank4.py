@@ -336,23 +336,120 @@ def test_sal_producer_missing_heads_is_refused():
         head_slice_spans(pl.pool_manifest(groups), groups.full, [0], [], 8, HEADS)
 
 
-def test_sal_draft_in_another_layout_is_refused():
-    target = _pool(TpuSeqAlongLaneKVPool, heads=HEADS, dtype=torch.bfloat16, pages=2)
-    draft = _pool(TpuFusedMHATokenToKVPool, heads=8, dtype=torch.bfloat16, pages=2)
-    same = _pool(TpuSeqAlongLaneKVPool, heads=8, dtype=torch.bfloat16, pages=2)
+def test_sal_target_with_fused_bf16_draft_transfers_and_fingerprints():
+    """Muse PP8 -> TP8 with DFlash2: FP8 SEQ_ALONG_LANE target paired with BF16
+    fused SWA draft (8 total draft heads -> 1 head per TP8 decode rank)."""
+    dst_tp = 8
+    draft_heads = 8
+    getter = lambda t: ((4, 3, 2, 1, 0), ((8, 128),), t.element_size() * 8)  # noqa: E731
+
+    target_stage0 = _sal_swa_pool(heads=HEADS, swa_ids=[0], full_ids=[1], swa_pages=3)
+    target_stage7 = _sal_swa_pool(heads=HEADS, swa_ids=[58], full_ids=[59], swa_pages=3)
+    draft_stage7 = _pool(
+        TpuFusedMHATokenToKVPool, heads=draft_heads, dtype=torch.bfloat16, pages=3
+    )
+    # Build an all-SWA draft pool matching windowed_draft.py.
+    draft_stage7_swa = SWAKVPool(
+        size=draft_stage7.size,
+        size_swa=draft_stage7.size,
+        swa_attention_layer_ids=[0, 1],
+        full_attention_layer_ids=[],
+        token_to_kv_pool_class=TpuFusedMHATokenToKVPool,
+        dtype=torch.bfloat16,
+        head_num=draft_heads,
+        head_dim=HEAD_DIM,
+        page_size=PAGE,
+        device="cpu",
+        enable_memory_saver=False,
+    )
+    target_decode = _sal_swa_pool(
+        heads=HEADS // dst_tp, swa_ids=[0, 58], full_ids=[1, 59], swa_pages=3
+    )
+    draft_decode_swa = SWAKVPool(
+        size=draft_stage7.size,
+        size_swa=draft_stage7.size,
+        swa_attention_layer_ids=[0, 1],
+        full_attention_layer_ids=[],
+        token_to_kv_pool_class=TpuFusedMHATokenToKVPool,
+        dtype=torch.bfloat16,
+        head_num=draft_heads // dst_tp,
+        head_dim=HEAD_DIM,
+        page_size=PAGE,
+        device="cpu",
+        enable_memory_saver=False,
+    )
     with patch.object(pd_hidden_pool, "_pd_hidden_pool", None):
-        groups = raiden_common.get_raiden_kv_caches(target, draft_pool=draft)
-        matching = raiden_common.get_raiden_kv_caches(target, draft_pool=same)
-    assert groups.draft_seq_along_lane is False
-    with pytest.raises(NotImplementedError, match="SEQ_ALONG_LANE"):
-        pl.pool_manifest(groups)
-    pools = pl.pool_manifest(matching)
-    assert [(p["tag"], p["seq_along_lane"]) for p in pools] == [
-        ("fa.l0", True),
-        ("fa.l1", True),
-        ("draft.fa.l0", True),
-        ("draft.fa.l1", True),
+        g_stage0 = raiden_common.get_raiden_kv_caches(target_stage0)
+        g_stage7 = raiden_common.get_raiden_kv_caches(
+            target_stage7, draft_pool=draft_stage7_swa
+        )
+        g_decode = raiden_common.get_raiden_kv_caches(
+            target_decode, draft_pool=draft_decode_swa
+        )
+    assert g_stage7.target_seq_along_lane is True
+    assert g_stage7.draft_seq_along_lane is False
+    p_stage0 = pl.pool_manifest(g_stage0)
+    p_stage7 = pl.pool_manifest(g_stage7)
+    p_decode = pl.pool_manifest(g_decode)
+    assert [(p["tag"], bool(p.get("seq_along_lane", False))) for p in p_stage7] == [
+        ("fa.l59", True),
+        ("swa.l58", True),
+        ("draft.swa.l0", False),
+        ("draft.swa.l1", False),
     ]
+    # Stages without the draft (0..6), the last stage (7), and TP8 decode must
+    # share one layout fingerprint so the controller accepts every stage.
+    fp0 = pl.layout_fingerprint(
+        p_stage0, [*g_stage0.full, *g_stage0.swa], getter, ships_pd_hidden=False
+    )
+    fp7 = pl.layout_fingerprint(
+        p_stage7, [*g_stage7.full, *g_stage7.swa], getter, ships_pd_hidden=False
+    )
+    fpd = pl.layout_fingerprint(
+        p_decode, [*g_decode.full, *g_decode.swa], getter, ships_pd_hidden=False
+    )
+    assert fp0 == fp7 == fpd
+
+    # Verify head slicing for the BF16 fused draft SWA layers on the side engine.
+    _, side_pools = pool_side_engine.split_manifest(p_stage7)
+    for buf in g_stage7.swa:
+        _randomize(buf, seed=11)
+    assert not any(
+        splits_head_packs(
+            pool,
+            buf,
+            HEADS if not pool["tag"].startswith("draft.") else draft_heads,
+            dst_tp,
+        )
+        for pool, buf in zip(side_pools, g_stage7.swa)
+    )
+    window_blocks, dst_blocks = [2, 1], [0, 2]
+    spans = part_spans(
+        side_pools,
+        g_stage7.swa,
+        [],
+        window_blocks,
+        dst_tp,
+        HEADS,
+        draft_swa_total_kv_heads=draft_heads,
+        with_swa=True,
+    )
+    draft_l0_spans = [s for s in spans if s.tag == "draft.swa.l0"][0]
+    consumers = [
+        _pool(
+            TpuFusedMHATokenToKVPool,
+            heads=draft_heads // dst_tp,
+            dtype=torch.bfloat16,
+            pages=3,
+        ).get_fused_kv_buffer(0)
+        for _ in range(dst_tp)
+    ]
+    src_draft_l0 = g_stage7.swa[1]
+    _land(draft_l0_spans, src_draft_l0, consumers, dst_blocks)
+    for rank, consumer in enumerate(consumers):
+        for s, d in zip(window_blocks, dst_blocks):
+            want = src_draft_l0[s, :, rank : rank + 1].view(torch.uint8)
+            assert torch.equal(consumer[d].view(torch.uint8), want), (rank, s)
 
 
 if __name__ == "__main__":

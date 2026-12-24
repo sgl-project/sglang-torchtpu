@@ -1611,11 +1611,14 @@ def build_bucketers(
 
     if uses_dynamic_chunks():
         from sglang_tpu.pp_chunks import (
+            chunk_block_size,
             chunk_buckets,
             chunk_granularity,
         )
 
-        granularity = chunk_granularity(get_schedule().page_size, max_t, True)
+        granularity = chunk_granularity(
+            chunk_block_size(get_schedule().page_size), max_t, True
+        )
         token_bucketer = Bucketer(
             name="TokenBucketer",
             buckets=sorted(
