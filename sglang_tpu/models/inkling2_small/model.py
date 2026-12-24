@@ -41,6 +41,8 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.inkling_common.sconv import SconvType
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang_tpu import shared_slice
 from sglang_tpu.compilation.hybrid_linear_direct_compile import ConvStateModule
 from sglang_tpu.models.inkling2_small.attn_res import (
     attn_res_norm_tpu,
@@ -526,6 +528,7 @@ class Inkling2MoE(nn.Module):
         self, config: Inkling2ModelConfig, layer_id: int, quant_config, prefix: str
     ):
         super().__init__()
+        self.layer_id = layer_id
         self.num_experts = config.n_routed_experts
         self.top_k = config.num_experts_per_tok
         self.route_scale = config.route_scale
@@ -583,6 +586,8 @@ class Inkling2MoE(nn.Module):
                 topk_ids=topk.topk_ids.masked_fill(pad, -1),
                 router_logits=topk.router_logits,
             )
+        if (capturer := get_global_experts_capturer()) is not None:
+            capturer.capture(layer_id=self.layer_id, topk_indices=topk.topk_ids)
         return self.experts(x, topk)
 
 
@@ -807,6 +812,7 @@ class Inkling2ForConditionalGeneration(nn.Module):
     # ------------------------------------------------------------------ #
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        incremental = isinstance(weights, shared_slice.SharedSliceBucket)
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         for checkpoint_name, tensor in weights:
@@ -831,6 +837,10 @@ class Inkling2ForConditionalGeneration(nn.Module):
                     )
                 getattr(param, "weight_loader", default_weight_loader)(param, tensor)
             loaded.add(name)
+        # An ICI bucket may contain just one projection. Only disk loads
+        # and rollbacks have a complete parameter manifest.
+        if incremental:
+            return
         missing = sorted(
             n for n in params if n not in loaded and not _is_derived_param(n)
         )
