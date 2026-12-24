@@ -947,6 +947,21 @@ class TpuEnvs:
             name for name, field in vars(cls).items() if isinstance(field, EnvField)
         )
 
+    # Largest token count for the streaming MoE kernel; 8 is the verify-window bound.
+    # Measured 1.8x over gmm_v2 at 16 tokens (256 experts x 6144 x 256/rank, top-8).
+    SGLANG_TPU_STREAMING_MOE_MAX_TOKENS = EnvInt(8)
+    # Load-time block -> channelwise FP8 MoE requant: per-chunk scratch is free HBM
+    # divided by this, within [256 MiB, 2 GiB]; larger = smaller chunks, slower load.
+    SGLANG_TPU_FP8_MOE_REQUANT_FREE_DIVISOR = EnvInt(4)
+    # GLM LoopLM, token split on page-sharded latent caches: per-rank cap (MiB) on the
+    # cycle-0 gathered Top-K rows later loop cycles reuse, which stay alive in the
+    # extend program's HBM temp (rows / rank x Top-K x 640 B per slot: 640 MiB per
+    # slot, 17.5 GiB for 28 slots at 8192 tokens, TP16). Loop slots past the cap
+    # rebuild the paired scratch and gather again at their own step instead. Rows per
+    # slot are static per compiled batch, so a cap sized for the largest batch leaves
+    # smaller ones untouched. -1 = no cap; 0 = every slot rebuilds. Same bits either way.
+    SGLANG_TPU_GLM_LOOP_PREFIX_STASH_MIB = EnvInt(-1)
+
 
 envs = TpuEnvs()
 EnvField._allow_set_name = False
