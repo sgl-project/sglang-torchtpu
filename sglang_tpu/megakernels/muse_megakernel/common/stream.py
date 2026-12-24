@@ -152,6 +152,17 @@ class _WeightStream:
                 # a rolled loop's last layer has no next layer
                 pl.when(next_l < self.W["smalls"].shape[0])(cp.start)
 
+    def flush_prefix(self, n: int):
+        """Issue the first ``n`` held refills while keeping ``hold`` active for the rest."""
+        if n <= 0 or not self.held:
+            return
+        old = self.hold
+        early, self.held = self.held[:n], self.held[n:]
+        self.hold = None
+        for l, t, next_l in early:
+            self.refill(l, t, next_l)
+        self.hold = old
+
     def flush(self):
         """Issue the held refills."""
         held, self.held, self.hold = self.held, [], None
