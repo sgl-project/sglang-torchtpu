@@ -93,6 +93,15 @@ EXPERT_LAYOUT_TILED = "tiled_8x128_2x1"
 _EXPECTED_TILED_LAYOUT = ([2, 1, 0], [[8, 128], [2, 1]], 0)
 _PRETILED_DMA_MAX_INFLIGHT_BYTES = 1 << 30
 _PRETILED_DMA_CHUNK_BYTES = 64 << 20
+_PACKED_SLAB_DTYPES = (torch.bfloat16, torch.float32)
+# 64-byte offset alignment avoids cache-line false sharing between concurrent _TensorGate writers.
+_PACKED_ALIGN_BYTES = 64
+# Pad slab tail to 4 KiB (2048 BF16 / 1024 FP32 elems) for 1D raw_transfer tile compatibility.
+_PACKED_RAW_PAD_BYTES = 4096
+
+
+def _align_up(value: int, align: int) -> int:
+    return ((value + align - 1) // align) * align
 
 
 def _is_pretiled_expert_eligible(spec: ReceiveSpec) -> bool:
@@ -571,6 +580,14 @@ class TpuDeltaReceiver:
             raise ValueError(f"Invalid bind_ip={bind_ip!r}")
         self._bind_ip = bind_host
         self._raw_h2d_mode = _parse_raw_h2d_mode() if use_pinned else 0
+        # Opt-in same-dtype BF16/FP32 packed host slabs (default off).
+        self._packed_nonexpert = _env_flag("TPU_DELTA_PACKED_NONEXPERT")
+        self._packed_raw_h2d = use_pinned and _env_flag("TPU_DELTA_PACKED_RAW_H2D")
+        self._packed_raw_dtypes: set[torch.dtype] = set()
+        self._packed_local_slabs: dict[torch.dtype, torch.Tensor] = {}
+        self._packed_local_map: dict[str, tuple[torch.dtype, int, int, tuple[int, ...]]] = {}
+        self._packed_gather_slabs: dict[torch.dtype, torch.Tensor] = {}
+        self._packed_gather_map: dict[str, tuple[torch.dtype, int, int, tuple[int, ...]]] = {}
         if self._pretiled_experts:
             if self._raw_h2d_mode in (1, 2):
                 raise ValueError(
@@ -624,6 +641,10 @@ class TpuDeltaReceiver:
         self._mirror: dict[str, torch.Tensor] = self._init_mirrors(
             names, use_pinned=use_pinned
         )
+        if self._packed_raw_h2d and (
+            self._packed_local_slabs or self._packed_gather_slabs
+        ):
+            self._init_packed_raw_h2d()
         # Lock order: _cond (incl. per-tensor gate state) -> _relay_sock_lock -> _clients_lock.
         self._tensor_gates: dict[str, _TensorGate] = {
             name: _TensorGate() for name in names
@@ -730,6 +751,28 @@ class TpuDeltaReceiver:
             len(self._ws_chunks),
             self._ws_fallback_count,
         )
+        if self._packed_nonexpert and (
+            self._packed_local_slabs or self._packed_gather_slabs
+        ):
+            local_mb = sum(
+                t.numel() * t.element_size() for t in self._packed_local_slabs.values()
+            ) / (1024.0 * 1024.0)
+            gather_mb = sum(
+                t.numel() * t.element_size() for t in self._packed_gather_slabs.values()
+            ) / (1024.0 * 1024.0)
+            logger.info(
+                "[tpu-delta-packed] receiver %s/%d enabled local_tensors=%d local_slabs=%d (%.1f MiB) "
+                "gather_tensors=%d gather_slabs=%d (%.1f MiB) raw_h2d_dtypes=%s",
+                job_name,
+                tp_rank,
+                len(self._packed_local_map),
+                len(self._packed_local_slabs),
+                local_mb,
+                len(self._packed_gather_map),
+                len(self._packed_gather_slabs),
+                gather_mb,
+                sorted(str(dt).removeprefix("torch.") for dt in self._packed_raw_dtypes),
+            )
 
     def _query_phys_words(self, num_words: int) -> int:
         cached = self._phys_words_cache.get(num_words)
@@ -886,18 +929,97 @@ class TpuDeltaReceiver:
         )
         return ws_raw_bufs
 
+    def _alloc_packed_slabs(
+        self, names: list[str], *, use_pinned: bool
+    ) -> tuple[
+        dict[str, torch.Tensor],
+        dict[torch.dtype, torch.Tensor],
+        dict[str, tuple[torch.dtype, int, int, tuple[int, ...]]],
+    ]:
+        mirrors: dict[str, torch.Tensor] = {}
+        slabs: dict[torch.dtype, torch.Tensor] = {}
+        layout_map: dict[str, tuple[torch.dtype, int, int, tuple[int, ...]]] = {}
+        by_dtype: dict[torch.dtype, list[str]] = {}
+        for name in names:
+            spec = self._specs[name]
+            shape = tuple(spec.local_shape)
+            numel = int(torch.Size(shape).numel())
+            if spec.dtype in _PACKED_SLAB_DTYPES and numel > 0:
+                by_dtype.setdefault(spec.dtype, []).append(name)
+            else:
+                mirrors[name] = torch.zeros(
+                    shape, dtype=spec.dtype, device="cpu", pin_memory=use_pinned
+                )
+        for dtype, group in by_dtype.items():
+            align_elems = _PACKED_ALIGN_BYTES // dtype.itemsize
+            entries: list[tuple[str, int, int, tuple[int, ...]]] = []
+            offset = 0
+            for name in group:
+                shape = tuple(self._specs[name].local_shape)
+                numel = int(torch.Size(shape).numel())
+                entries.append((name, offset, numel, shape))
+                offset = _align_up(offset + numel, align_elems)
+            if self._packed_raw_h2d:
+                pad_elems = _PACKED_RAW_PAD_BYTES // dtype.itemsize
+                offset = _align_up(offset, pad_elems)
+            slab = torch.zeros(
+                offset, dtype=dtype, device="cpu", pin_memory=use_pinned
+            )
+            slabs[dtype] = slab
+            for name, off, numel, shape in entries:
+                mirrors[name] = slab.narrow(0, off, numel).view(shape)
+                layout_map[name] = (dtype, off, numel, shape)
+        return mirrors, slabs, layout_map
+
     def _alloc_plain_mirrors(
         self, names: list[str], *, use_pinned: bool
     ) -> dict[str, torch.Tensor]:
-        return {
-            name: torch.zeros(
-                self._specs[name].local_shape,
-                dtype=self._specs[name].dtype,
-                device="cpu",
-                pin_memory=use_pinned,
+        if not self._packed_nonexpert or (use_pinned and self._raw_h2d_mode not in (0, 3)):
+            return {
+                name: torch.zeros(
+                    self._specs[name].local_shape,
+                    dtype=self._specs[name].dtype,
+                    device="cpu",
+                    pin_memory=use_pinned,
+                )
+                for name in names
+            }
+        self._packed_local_slabs.clear()
+        self._packed_local_map.clear()
+        self._packed_gather_slabs.clear()
+        self._packed_gather_map.clear()
+        self._packed_raw_dtypes.clear()
+        mirrors: dict[str, torch.Tensor] = {}
+        local_pack: list[str] = []
+        gather_pack: list[str] = []
+        for name in names:
+            spec = self._specs[name]
+            if name in self._pretiled_names:
+                mirrors[name] = torch.zeros(
+                    spec.local_shape,
+                    dtype=spec.dtype,
+                    device="cpu",
+                    pin_memory=use_pinned,
+                )
+            elif spec.gather_on_tp:
+                gather_pack.append(name)
+            else:
+                local_pack.append(name)
+        if local_pack:
+            m_loc, s_loc, map_loc = self._alloc_packed_slabs(
+                local_pack, use_pinned=use_pinned
             )
-            for name in names
-        }
+            mirrors.update(m_loc)
+            self._packed_local_slabs = s_loc
+            self._packed_local_map = map_loc
+        if gather_pack:
+            m_g, s_g, map_g = self._alloc_packed_slabs(
+                gather_pack, use_pinned=use_pinned
+            )
+            mirrors.update(m_g)
+            self._packed_gather_slabs = s_g
+            self._packed_gather_map = map_g
+        return mirrors
 
     def _selftest_ws3d(self, ws_cls: Any, dtypes: set[torch.dtype]) -> None:
         """Verify native 3D BF16/FP32 WeightSynchronizer tiling H2D (skip_tiling=False)."""
@@ -996,10 +1118,15 @@ class TpuDeltaReceiver:
                 plain_names.append(name)
             elif spec.gather_on_tp:
                 plain_names.append(name)
+            elif self._packed_nonexpert and self._pretiled_experts:
+                plain_names.append(name)
             elif _is_ws3d_eligible(spec):
                 nbytes = int(torch.Size(spec.local_shape).numel()) * spec.dtype.itemsize
                 if nbytes < _WS3D_SMALL_MAX_BYTES:
-                    small_candidates.append(name)
+                    if self._packed_nonexpert:
+                        plain_names.append(name)
+                    else:
+                        small_candidates.append(name)
                 else:
                     large_candidates.append(name)
             else:
@@ -1110,14 +1237,7 @@ class TpuDeltaReceiver:
             self._ws_fallback_count = ineligible_local + chunk_fallback_count
             return self._alloc_plain_mirrors(names, use_pinned=use_pinned)
 
-        for name in plain_names:
-            spec = self._specs[name]
-            mirrors[name] = torch.zeros(
-                spec.local_shape,
-                dtype=spec.dtype,
-                device="cpu",
-                pin_memory=use_pinned,
-            )
+        mirrors.update(self._alloc_plain_mirrors(plain_names, use_pinned=use_pinned))
 
         self._ws_chunks = ws_chunks
         self._ws_names = ws_names
@@ -2163,6 +2283,194 @@ class TpuDeltaReceiver:
                 weights.append((spec.name, device_tensor))
         return weights
 
+    def _selftest_packed_raw_h2d(self, rt: Any, dtype: torch.dtype) -> None:
+        """Verify 1D same-dtype raw_transfer H2D is bit-exact before enabling it on slabs."""
+        bit_dt = _BIT_VIEW_DTYPE[dtype.itemsize]
+        pad_elems = _PACKED_RAW_PAD_BYTES // dtype.itemsize
+        for n_elems in (pad_elems, pad_elems * 6):
+            rng = np.random.default_rng(17 + n_elems)
+            if dtype == torch.bfloat16:
+                raw_arr = rng.integers(0, 65536, size=n_elems, dtype=np.uint16)
+                special = np.array(
+                    [0x0000, 0x8000, 0x7F80, 0xFF80, 0x7FC0, 0x7FC1, 0x7F81, 0x0001, 0x0020, 0xFFFF],
+                    dtype=np.uint16,
+                )
+                raw_arr[: special.size] = special
+                src = torch.from_numpy(raw_arr.view(np.int16).copy()).view(dtype)
+            else:
+                raw_arr = rng.integers(0, 1 << 32, size=n_elems, dtype=np.uint32)
+                special = np.array(
+                    [
+                        0x00000000, 0x80000000, 0x7F800000, 0xFF800000,
+                        0x7FC00000, 0x7FC12345, 0x7F800001, 0x00000001, 0xFFFFFFFF,
+                    ],
+                    dtype=np.uint32,
+                )
+                raw_arr[: special.size] = special
+                src = torch.from_numpy(raw_arr.view(np.int32).copy()).view(dtype)
+            src_pin = torch.empty(n_elems, dtype=dtype, device="cpu", pin_memory=True)
+            src_pin.copy_(src)
+            dst = torch.empty(n_elems, dtype=dtype, device=self._device)
+            self._sync_device()
+            fut = rt.transfer_h2d_batch_async(
+                [src_pin], [dst], unsafe_skip_buffer_lock=True
+            )
+            rt.await_all(fut)
+            self._sync_device()
+            got_bits = dst.cpu().view(bit_dt).contiguous()
+            ref_bits = src.view(bit_dt).contiguous()
+            if not torch.equal(got_bits, ref_bits):
+                raise RuntimeError(
+                    f"packed raw_transfer self-test bit mismatch for dtype={dtype} n_elems={n_elems}"
+                )
+
+    def _init_packed_raw_h2d(self) -> None:
+        all_dtypes = sorted(
+            set(self._packed_local_slabs) | set(self._packed_gather_slabs),
+            key=str,
+        )
+        if not all_dtypes:
+            return
+        try:
+            rt = _get_raw_transfer()
+            if not self._pretiled_experts and hasattr(rt, "set_dma_pacing"):
+                rt.set_dma_pacing(
+                    _PRETILED_DMA_MAX_INFLIGHT_BYTES, _PRETILED_DMA_CHUNK_BYTES
+                )
+        except BaseException as exc:  # noqa: BLE001 — fail closed to hoisted .to()
+            logger.warning(
+                "[tpu-delta-packed] TPU_DELTA_PACKED_RAW_H2D=1 raw_transfer unavailable (%s); "
+                "falling back to hoisted .to()",
+                exc,
+            )
+            return
+        for dtype in all_dtypes:
+            try:
+                self._selftest_packed_raw_h2d(rt, dtype)
+                self._packed_raw_dtypes.add(dtype)
+            except BaseException as exc:  # noqa: BLE001 — fail closed to hoisted .to()
+                logger.warning(
+                    "[tpu-delta-packed] TPU_DELTA_PACKED_RAW_H2D=1 self-test failed for %s (%s); "
+                    "falling back to hoisted .to()",
+                    dtype,
+                    exc,
+                )
+
+    def _transfer_packed_slabs(
+        self,
+        host_slabs: dict[torch.dtype, torch.Tensor],
+        dtypes: list[torch.dtype],
+        *,
+        sync_end: bool,
+    ) -> tuple[dict[torch.dtype, torch.Tensor], int]:
+        """Transfer same-dtype 1D packed host slabs once via verified raw_transfer or .to()."""
+        dev_slabs: dict[torch.dtype, torch.Tensor] = {}
+        raw_dtypes = [dt for dt in dtypes if dt in self._packed_raw_dtypes]
+        to_dtypes = [dt for dt in dtypes if dt not in self._packed_raw_dtypes]
+        slab_bytes = 0
+        try:
+            if raw_dtypes:
+                rt = _get_raw_transfer()
+                srcs: list[torch.Tensor] = []
+                dsts: list[torch.Tensor] = []
+                for dtype in raw_dtypes:
+                    host_slab = host_slabs[dtype]
+                    dev_slab = torch.empty(
+                        host_slab.shape, dtype=dtype, device=self._device
+                    )
+                    dev_slabs[dtype] = dev_slab
+                    srcs.append(host_slab)
+                    dsts.append(dev_slab)
+                    slab_bytes += int(host_slab.numel()) * int(host_slab.element_size())
+                self._sync_device()
+                fut = rt.transfer_h2d_batch_async(
+                    srcs, dsts, unsafe_skip_buffer_lock=True
+                )
+                rt.await_all(fut)
+                self._sync_device()
+            for dtype in to_dtypes:
+                host_slab = host_slabs[dtype]
+                dev_slabs[dtype] = host_slab.to(self._device, non_blocking=True)
+                slab_bytes += int(host_slab.numel()) * int(host_slab.element_size())
+            if to_dtypes and sync_end:
+                self._sync_device()
+        except BaseException:
+            dev_slabs.clear()
+            raise
+        return dev_slabs, slab_bytes
+
+    def _prefetch_gather_slabs(
+        self,
+        agreed_gather_names: list[str],
+        *,
+        prof_stats: dict[str, float] | None = None,
+    ) -> dict[torch.dtype, torch.Tensor]:
+        """Hoist each dirty gather slab H2D once per install() instead of once per chunk."""
+        if not self._packed_gather_map or not agreed_gather_names:
+            return {}
+        use_raw = self._batch_transfer is not None and self._raw_h2d_mode in (1, 2)
+        packed_dtypes: list[torch.dtype] = []
+        seen: set[torch.dtype] = set()
+        for name in agreed_gather_names:
+            if use_raw and name in self._mirror_raw:
+                continue
+            entry = self._packed_gather_map.get(name)
+            if entry is not None and entry[0] not in seen:
+                seen.add(entry[0])
+                packed_dtypes.append(entry[0])
+        if not packed_dtypes:
+            return {}
+        t_pk0 = time.perf_counter() if prof_stats is not None else 0.0
+        dev_slabs, slab_bytes = self._transfer_packed_slabs(
+            self._packed_gather_slabs, packed_dtypes, sync_end=True
+        )
+        if prof_stats is not None:
+            prof_stats["pk_gather_s"] += time.perf_counter() - t_pk0
+            prof_stats["pk_slabs"] += float(len(dev_slabs))
+            prof_stats["pk_gather_bytes"] += float(slab_bytes)
+        return dev_slabs
+
+    def _packed_local_h2d(
+        self,
+        names: list[str],
+        *,
+        sync_end: bool = True,
+        emit_grouped_experts: bool = False,
+        prof_stats: dict[str, float] | None = None,
+    ) -> list[tuple[str, torch.Tensor]]:
+        """Transfer each dirty local_nonexpert dtype slab once and emit only dirty views."""
+        dtypes: list[torch.dtype] = []
+        seen: set[torch.dtype] = set()
+        for name in names:
+            dtype = self._packed_local_map[name][0]
+            if dtype not in seen:
+                seen.add(dtype)
+                dtypes.append(dtype)
+        t_pk0 = time.perf_counter() if prof_stats is not None else 0.0
+        dev_slabs, slab_bytes = self._transfer_packed_slabs(
+            self._packed_local_slabs, dtypes, sync_end=sync_end
+        )
+        if prof_stats is not None:
+            prof_stats["pk_local_s"] += time.perf_counter() - t_pk0
+            prof_stats["pk_slabs"] += float(len(dev_slabs))
+            prof_stats["pk_local_bytes"] += float(slab_bytes)
+            prof_stats["n_fb_h2d"] += float(len(names))
+        weights: list[tuple[str, torch.Tensor]] = []
+        for name in names:
+            dtype, off, numel, shape = self._packed_local_map[name]
+            device_tensor = dev_slabs[dtype].narrow(0, off, numel).view(shape)
+            spec = self._specs[name]
+            if spec.first_expert is not None and not emit_grouped_experts:
+                weights.extend(
+                    unroll_grouped_expert(
+                        spec.name, device_tensor, first_expert=spec.first_expert
+                    )
+                )
+            else:
+                weights.append((spec.name, device_tensor))
+        dev_slabs.clear()
+        return weights
+
     def _h2d_chunk(
         self,
         names: list[str],
@@ -2243,6 +2551,7 @@ class TpuDeltaReceiver:
         *,
         sync_end: bool = True,
         batch_ag: bool = False,
+        prefetched_gather_slabs: dict[torch.dtype, torch.Tensor] | None = None,
         prof_stats: dict[str, float] | None = None,
     ) -> list[tuple[str, torch.Tensor]]:
         """H2D local TP shards for `names`, verify allocation across TP, and ICI all-gather."""
@@ -2256,6 +2565,10 @@ class TpuDeltaReceiver:
         batched_names: set[str] = set()
         raw_dsts: dict[str, torch.Tensor] = {}
         dev_inputs: dict[str, torch.Tensor] = {}
+        local_packed_dev_slabs: dict[torch.dtype, torch.Tensor] = {}
+        packed_gather_names: set[str] = set()
+        packed_gather_bytes = 0
+        t_pk0 = 0.0
         raw_by_words: dict[int, list[str]] = {}
         fb_names: list[str] = []
         bt = self._batch_transfer
@@ -2277,6 +2590,28 @@ class TpuDeltaReceiver:
                         batch_candidates[dtype] = group
                         batched_names.update(group)
 
+            if self._packed_gather_map:
+                missing_dtypes: list[torch.dtype] = []
+                seen_missing: set[torch.dtype] = set()
+                for name in names:
+                    if not (use_raw and name in self._mirror_raw):
+                        entry = self._packed_gather_map.get(name)
+                        if entry is not None:
+                            packed_gather_names.add(name)
+                            if (
+                                prefetched_gather_slabs is None
+                                or entry[0] not in prefetched_gather_slabs
+                            ) and entry[0] not in seen_missing:
+                                seen_missing.add(entry[0])
+                                missing_dtypes.append(entry[0])
+                if missing_dtypes:
+                    t_pk0 = time.perf_counter() if prof_stats is not None else 0.0
+                    local_packed_dev_slabs, packed_gather_bytes = (
+                        self._transfer_packed_slabs(
+                            self._packed_gather_slabs, missing_dtypes, sync_end=False
+                        )
+                    )
+
             for name in names:
                 if use_raw and name in self._mirror_raw:
                     raw_by_words.setdefault(self._mirror_num_words[name], []).append(name)
@@ -2284,6 +2619,22 @@ class TpuDeltaReceiver:
                         self._mirror_num_words[name],
                         dtype=torch.int32,
                         device=self._device,
+                    )
+                elif name in packed_gather_names:
+                    fb_names.append(name)
+                    dtype, off, numel, _shape = self._packed_gather_map[name]
+                    slab_dev = (
+                        prefetched_gather_slabs[dtype]
+                        if (
+                            prefetched_gather_slabs is not None
+                            and dtype in prefetched_gather_slabs
+                        )
+                        else local_packed_dev_slabs[dtype]
+                    )
+                    dev_inputs[name] = (
+                        slab_dev.narrow(0, off, numel).view(
+                            self._specs[name].local_shape
+                        )
                     )
                 else:
                     fb_names.append(name)
@@ -2297,6 +2648,10 @@ class TpuDeltaReceiver:
                     )
 
             self._sync_device()
+            if prof_stats is not None and local_packed_dev_slabs:
+                prof_stats["pk_gather_s"] += time.perf_counter() - t_pk0
+                prof_stats["pk_slabs"] += float(len(local_packed_dev_slabs))
+                prof_stats["pk_gather_bytes"] += float(packed_gather_bytes)
             if raw_by_words:
                 assert bt is not None
                 futs: list[Any] = []
@@ -2342,6 +2697,7 @@ class TpuDeltaReceiver:
             for name in names:
                 if name not in batched_names:
                     gathered_inputs[name] = dev_inputs.pop(name)
+            local_packed_dev_slabs.clear()
             if batch_candidates:
                 self._sync_device()
         except BaseException as exc:  # noqa: BLE001 — synced across TP before all-gather
@@ -2352,6 +2708,7 @@ class TpuDeltaReceiver:
             batch_groups.clear()
             raw_dsts.clear()
             dev_inputs.clear()
+            local_packed_dev_slabs.clear()
             alloc_error = exc
         if prof_stats is not None:
             prof_stats["n_raw_h2d"] += sum(len(g) for g in raw_by_words.values())
@@ -2460,6 +2817,11 @@ class TpuDeltaReceiver:
                 "pt_h2d_s": 0.0,
                 "pt_n": 0.0,
                 "pt_bytes": 0.0,
+                "pk_local_s": 0.0,
+                "pk_gather_s": 0.0,
+                "pk_slabs": 0.0,
+                "pk_local_bytes": 0.0,
+                "pk_gather_bytes": 0.0,
             }
             if prof
             else None
@@ -2667,11 +3029,21 @@ class TpuDeltaReceiver:
                     "pt_h2d_s": 0.0,
                     "pt_n": 0.0,
                     "pt_bytes": 0.0,
+                    "pk_local_s": 0.0,
+                    "pk_gather_s": 0.0,
+                    "pk_slabs": 0.0,
+                    "pk_local_bytes": 0.0,
+                    "pk_gather_bytes": 0.0,
                 }
             local_dirty_set = set(local_dirty_names)
             dirty_pretiled_names = (
                 [n for n in local_dirty_names if n in self._pretiled_names]
                 if self._pretiled_names
+                else []
+            )
+            dirty_packed_local = (
+                [n for n in local_dirty_names if n in self._packed_local_map]
+                if self._packed_local_map
                 else []
             )
             dirty_ws_chunks = (
@@ -2694,13 +3066,16 @@ class TpuDeltaReceiver:
                 rem_local_names = [
                     n
                     for n in local_dirty_names
-                    if n not in self._ws_name_set and n not in self._pretiled_names
+                    if n not in self._ws_name_set
+                    and n not in self._pretiled_names
+                    and n not in self._packed_local_map
                 ]
                 gather_chunks = [agreed_gather_names] if agreed_gather_names else []
                 local_chunks = [rem_local_names] if rem_local_names else []
                 chunk_count = (
                     len(gather_chunks)
                     + len(dirty_ws_chunks)
+                    + int(bool(dirty_packed_local))
                     + len(local_chunks)
                     + int(bool(dirty_pretiled_names))
                 )
@@ -2713,7 +3088,12 @@ class TpuDeltaReceiver:
                             prof_stats=prof_stats,
                         )
                     )
-                if dirty_ws_chunks or local_chunks or dirty_pretiled_names:
+                if (
+                    dirty_ws_chunks
+                    or dirty_packed_local
+                    or local_chunks
+                    or dirty_pretiled_names
+                ):
                     t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
                     if dirty_ws_chunks:
                         for ws_chunk in dirty_ws_chunks:
@@ -2727,6 +3107,15 @@ class TpuDeltaReceiver:
                             )
                     elif use_ws_all:
                         final_weights.extend(self._ws_h2d_all(prof_stats=prof_stats))
+                    if dirty_packed_local:
+                        final_weights.extend(
+                            self._packed_local_h2d(
+                                dirty_packed_local,
+                                sync_end=not drop_mid_sync,
+                                emit_grouped_experts=emit_grouped_experts,
+                                prof_stats=prof_stats,
+                            )
+                        )
                     if local_chunks:
                         final_weights.extend(
                             self._h2d_chunk(
@@ -2751,9 +3140,16 @@ class TpuDeltaReceiver:
                     [
                         n
                         for n in local_dirty_names
-                        if n not in self._ws_name_set and n not in self._pretiled_names
+                        if n not in self._ws_name_set
+                        and n not in self._pretiled_names
+                        and n not in self._packed_local_map
                     ]
-                    if (use_ws_all or dirty_ws_chunks or self._pretiled_names)
+                    if (
+                        use_ws_all
+                        or dirty_ws_chunks
+                        or self._pretiled_names
+                        or self._packed_local_map
+                    )
                     else local_dirty_names
                 )
                 local_chunks = _split_h2d_chunks(
@@ -2763,59 +3159,94 @@ class TpuDeltaReceiver:
                     len(gather_chunks)
                     + int(use_ws_all)
                     + len(dirty_ws_chunks)
+                    + int(bool(dirty_packed_local))
                     + len(local_chunks)
                     + int(bool(dirty_pretiled_names))
                 )
                 inline_gather = gather_chunks if any_local else gather_chunks[:-1]
-                for chunk_names in inline_gather:
-                    chunk_error: BaseException | None = None
-                    try:
-                        chunk_weights = self._gather_chunk(
-                            chunk_names,
+                prefetched_gather_slabs: dict[torch.dtype, torch.Tensor] = {}
+                try:
+                    if gather_chunks and self._packed_gather_map:
+                        prefetch_error: BaseException | None = None
+                        try:
+                            prefetched_gather_slabs = self._prefetch_gather_slabs(
+                                agreed_gather_names, prof_stats=prof_stats
+                            )
+                        except BaseException as exc:  # noqa: BLE001 — agree across TP
+                            prefetched_gather_slabs.clear()
+                            prefetch_error = exc
+                        if self._tp_gathered_count:
+                            try:
+                                agree_across_tp(
+                                    self._tp_cpu_group,
+                                    tp_size=self._tp_size,
+                                    tp_rank=self._tp_rank,
+                                    local_error=prefetch_error,
+                                    action="tpu_delta.prefetch_gather",
+                                )
+                            except BaseException:
+                                prefetched_gather_slabs.clear()
+                                already_agreed_failure = True
+                                with self._cond:
+                                    self._committed_version = None
+                                raise
+                        elif prefetch_error is not None:
+                            raise prefetch_error
+                    for chunk_names in inline_gather:
+                        chunk_error: BaseException | None = None
+                        try:
+                            chunk_weights = self._gather_chunk(
+                                chunk_names,
+                                sync_end=not drop_mid_sync,
+                                batch_ag=batch_ag,
+                                prefetched_gather_slabs=prefetched_gather_slabs,
+                                prof_stats=prof_stats,
+                            )
+                            t_gl0 = time.perf_counter() if prof_stats is not None else 0.0
+                            load_chunk(chunk_weights)
+                            # Drain deferred H2D/load ops so this chunk's HBM is freed before the next chunk allocates.
+                            self._sync_device()
+                            if prof_stats is not None:
+                                prof_stats["gather_load_s"] += time.perf_counter() - t_gl0
+                            del chunk_weights
+                        except BaseException as exc:  # noqa: BLE001 — agree across TP before next chunk
+                            chunk_error = exc
+                        if self._tp_gathered_count:
+                            try:
+                                agree_across_tp(
+                                    self._tp_cpu_group,
+                                    tp_size=self._tp_size,
+                                    tp_rank=self._tp_rank,
+                                    local_error=chunk_error,
+                                    action="tpu_delta.install_chunk",
+                                )
+                            except BaseException:
+                                already_agreed_failure = True
+                                with self._cond:
+                                    self._committed_version = None
+                                raise
+                        elif chunk_error is not None:
+                            raise chunk_error
+                    if not any_local and gather_chunks:
+                        t_fh0 = time.perf_counter() if prof_stats is not None else 0.0
+                        final_weights = self._gather_chunk(
+                            gather_chunks[-1],
                             sync_end=not drop_mid_sync,
                             batch_ag=batch_ag,
+                            prefetched_gather_slabs=prefetched_gather_slabs,
                             prof_stats=prof_stats,
                         )
-                        t_gl0 = time.perf_counter() if prof_stats is not None else 0.0
-                        load_chunk(chunk_weights)
-                        # Drain deferred H2D/load ops so this chunk's HBM is freed before the next chunk allocates.
-                        self._sync_device()
                         if prof_stats is not None:
-                            prof_stats["gather_load_s"] += time.perf_counter() - t_gl0
-                        del chunk_weights
-                    except BaseException as exc:  # noqa: BLE001 — agree across TP before next chunk
-                        chunk_error = exc
-                    if self._tp_gathered_count:
-                        try:
-                            agree_across_tp(
-                                self._tp_cpu_group,
-                                tp_size=self._tp_size,
-                                tp_rank=self._tp_rank,
-                                local_error=chunk_error,
-                                action="tpu_delta.install_chunk",
-                            )
-                        except BaseException:
-                            already_agreed_failure = True
-                            with self._cond:
-                                self._committed_version = None
-                            raise
-                    elif chunk_error is not None:
-                        raise chunk_error
-                if not any_local and gather_chunks:
-                    t_fh0 = time.perf_counter() if prof_stats is not None else 0.0
-                    final_weights = self._gather_chunk(
-                        gather_chunks[-1],
-                        sync_end=not drop_mid_sync,
-                        batch_ag=batch_ag,
-                        prof_stats=prof_stats,
-                    )
-                    if prof_stats is not None:
-                        prof_stats["final_h2d_s"] += time.perf_counter() - t_fh0
-                else:
+                            prof_stats["final_h2d_s"] += time.perf_counter() - t_fh0
+                finally:
+                    prefetched_gather_slabs.clear()
+                if any_local or not gather_chunks:
                     # Rank-local chunks run without per-chunk TP barriers so asymmetric EP counts never hang.
                     if dirty_ws_chunks:
                         inline_ws_chunks = (
-                            dirty_ws_chunks if local_chunks else dirty_ws_chunks[:-1]
+                            dirty_ws_chunks
+                            if (local_chunks or dirty_packed_local)
+                            else dirty_ws_chunks[:-1]
                         )
                         for ws_chunk in inline_ws_chunks:
                             t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
@@ -2833,7 +3264,7 @@ class TpuDeltaReceiver:
                                 prof_stats["local_h2d_s"] += t_ll0 - t_lh0
                                 prof_stats["local_load_s"] += t_ll1 - t_ll0
                             del chunk_weights
-                        if not local_chunks:
+                        if not local_chunks and not dirty_packed_local:
                             t_fh0 = time.perf_counter() if prof_stats is not None else 0.0
                             final_weights = self._ws3d_h2d_chunk(
                                 dirty_ws_chunks[-1],
@@ -2846,7 +3277,7 @@ class TpuDeltaReceiver:
                     elif use_ws_all:
                         t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
                         ws_weights = self._ws_h2d_all(prof_stats=prof_stats)
-                        if local_chunks:
+                        if local_chunks or dirty_packed_local:
                             t_ll0 = time.perf_counter() if prof_stats is not None else 0.0
                             load_chunk(ws_weights)
                             self._sync_device()
@@ -2859,6 +3290,33 @@ class TpuDeltaReceiver:
                             final_weights = ws_weights
                             if prof_stats is not None:
                                 prof_stats["final_h2d_s"] += time.perf_counter() - t_lh0
+                    if dirty_packed_local:
+                        if local_chunks:
+                            t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
+                            packed_weights = self._packed_local_h2d(
+                                dirty_packed_local,
+                                sync_end=not drop_mid_sync,
+                                emit_grouped_experts=emit_grouped_experts,
+                                prof_stats=prof_stats,
+                            )
+                            t_ll0 = time.perf_counter() if prof_stats is not None else 0.0
+                            load_chunk(packed_weights)
+                            self._sync_device()
+                            if prof_stats is not None:
+                                t_ll1 = time.perf_counter()
+                                prof_stats["local_h2d_s"] += t_ll0 - t_lh0
+                                prof_stats["local_load_s"] += t_ll1 - t_ll0
+                            del packed_weights
+                        else:
+                            t_fh0 = time.perf_counter() if prof_stats is not None else 0.0
+                            final_weights = self._packed_local_h2d(
+                                dirty_packed_local,
+                                sync_end=not drop_mid_sync,
+                                emit_grouped_experts=emit_grouped_experts,
+                                prof_stats=prof_stats,
+                            )
+                            if prof_stats is not None:
+                                prof_stats["final_h2d_s"] += time.perf_counter() - t_fh0
                     for chunk_names in local_chunks[:-1]:
                         t_lh0 = time.perf_counter() if prof_stats is not None else 0.0
                         chunk_weights = self._h2d_chunk(
@@ -3008,6 +3466,17 @@ class TpuDeltaReceiver:
                         int(prof_stats["pt_bytes"]),
                         prof_stats["pt_h2d_s"],
                     )
+                if self._packed_local_slabs or self._packed_gather_slabs:
+                    logger.info(
+                        "[tpu-delta-packed] receiver %s/0 v=%d slabs=%d local=%.1fMB/%.3fs gather=%.1fMB/%.3fs",
+                        self._job_name,
+                        target_version,
+                        int(prof_stats["pk_slabs"]),
+                        prof_stats["pk_local_bytes"] / 1e6,
+                        prof_stats["pk_local_s"],
+                        prof_stats["pk_gather_bytes"] / 1e6,
+                        prof_stats["pk_gather_s"],
+                    )
                 if per_commit and all(
                     isinstance(x, tuple) and len(x) in (7, 8) for x in per_commit
                 ):
@@ -3085,6 +3554,11 @@ class TpuDeltaReceiver:
         self._mirror.clear()
         self._mirror_raw.clear()
         self._mirror_num_words.clear()
+        self._packed_local_slabs.clear()
+        self._packed_local_map.clear()
+        self._packed_gather_slabs.clear()
+        self._packed_gather_map.clear()
+        self._packed_raw_dtypes.clear()
         ws, self._ws = self._ws, None
         ws_chunks, self._ws_chunks = self._ws_chunks, []
         self._ws_names.clear()
