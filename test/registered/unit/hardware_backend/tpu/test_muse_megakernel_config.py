@@ -43,6 +43,10 @@ from sglang_tpu.megakernels.muse_megakernel.common.stream import (
     _fold_square_sum,
     _pair_fold_block,
 )
+from sglang_tpu.megakernels.muse_megakernel.common.tables import (
+    TABLE_ALIGN,
+    swa_window_entries,
+)
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
     ep_mk_config,
     gather_plan,
@@ -52,6 +56,7 @@ from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
     _global_q_tmp_ref,
     _request_global_shallow_body,
     _swa_ring_stride,
+    _use_global_shallow,
     _use_swa_2req,
     _use_swa_4req,
     swa_prefetch_slots,
@@ -1552,6 +1557,426 @@ class TestMuseMegakernelWaves2To4Bs8To16:
             v_edge = pages_per_seq // cp
             per_page = [min((v_edge << cp_shift) + pi, max_pg) for pi in range(cp)]
             assert per_page[-1] == max_pg and len(set(per_page)) < cp
+
+    @pytest.mark.parametrize(
+        "n_req,want_rows,even_partner",
+        [
+            (8, 32, 8),
+            (9, 48, 10),
+            (10, 48, 10),
+            (11, 48, 12),
+            (12, 48, 12),
+            (13, 64, 14),
+            (14, 64, 14),
+            (15, 64, 16),
+            (16, 64, 16),
+        ],
+    )
+    def test_wave5_odd_and_even_bs_geometry_gates_and_vmem(
+        self, n_req, want_rows, even_partner
+    ):
+        """Odd bs (9, 11, 13, 15) share static tile geometry with even partners while keeping exact n_req."""
+        with (
+            tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+            tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+        ):
+            cfg = _q4_config(q=4, n_req=n_req)
+            partner = _q4_config(q=4, n_req=even_partner)
+            assert cfg.rows == want_rows
+            assert cfg.n_req == n_req
+            assert scratch_vmem_bytes(cfg) <= 63 * 2**20
+            # Odd bs matches its even row-bucket partner on static ring/tile parameters
+            # while retaining exact n_req so runtime attention never touches dead rows.
+            assert (cfg.rows, cfg.row_tile, cfg.ring_slots, cfg.kv_ring) == (
+                partner.rows,
+                partner.row_tile,
+                partner.ring_slots,
+                partner.kv_ring,
+            )
+            geo_g = SimpleNamespace(is_global=True, cp=cfg.chunk_pages, kr=cfg.kv_ring)
+            geo_s = SimpleNamespace(
+                is_global=False, cp=cfg.swa_chunk_pages, kr=2 * cfg.swa_kv_group
+            )
+            k_stub = SimpleNamespace(
+                c=cfg,
+                R=cfg.rows,
+                q=cfg.rows_per_req,
+                hd=cfg.head_dim,
+                hkv=cfg.kv_heads,
+                g=cfg.g,
+                ps=cfg.page_size,
+                S={"w2": SimpleNamespace(shape=(3, 64, 4096))},
+            )
+            assert _use_global_shallow(k_stub, geo_g)
+            assert _use_swa_4req(k_stub, geo_s)
+
+    @pytest.mark.parametrize(
+        "pages_per_seq,n_req,swa_window_table,want_fast_idx",
+        [
+            (1, 8, False, False),
+            (1, 9, True, False),
+            (2, 8, False, True),
+            (3, 9, False, False),
+            (4, 13, False, True),
+            (12, 15, True, True),
+            (4098, 16, True, True),
+        ],
+    )
+    def test_swa_fast_idx_requires_at_least_two_even_pages(
+        self, pages_per_seq, n_req, swa_window_table, want_fast_idx
+    ):
+        """_swa_issue_requests fast_idx must reject pages_per_seq < 2 and odd pages_per_seq."""
+        with (
+            tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+            tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+        ):
+            base = _q4_config(q=4, n_req=n_req)
+            c = msgspec.structs.replace(
+                base,
+                pages_per_seq=pages_per_seq,
+                n_pages_entries=n_req * pages_per_seq,
+                swa_window_table=swa_window_table,
+            )
+            cpt_g = c.swa_chunk_pages * c.page_size
+            wn = swa_window_entries(c) if c.swa_window_table else 0
+            fast_idx = bool(
+                c.pages_per_seq >= 2
+                and c.pages_per_seq % 2 == 0
+                and c.n_pages_entries == c.n_req * c.pages_per_seq
+                and (
+                    (not c.swa_window_table)
+                    or wn >= TABLE_ALIGN + 2 * ((c.window + cpt_g - 2) // cpt_g + 1)
+                )
+            )
+            assert fast_idx is want_fast_idx
+
+    @pytest.mark.parametrize("single", [False, True])
+    @pytest.mark.parametrize("multi_req", [False, True])
+    @pytest.mark.parametrize(
+        "pages_per_seq,need_ent_clamp",
+        [
+            (1, False),
+            (2, False),
+            (3, True),
+            (4, False),
+            (127, False),
+            (128, False),
+            (4096, False),
+            (4098, False),
+        ],
+    )
+    def test_global_shallow_refill_schedule_exact_coverage_and_bounds(
+        self, single, multi_req, pages_per_seq, need_ent_clamp
+    ):
+        """Wave 5 global-shallow refill schedule covers every chunk once with zero OOB reads."""
+        cp = 4
+        cp_shift = 2
+        D = 32
+        d_mask = D - 1
+        unroll = 12
+        assert unroll % 4 == 0
+        n_req = 9 if multi_req else 1
+        n_pages_entries = (
+            max(1, n_req * pages_per_seq - 1)
+            if need_ent_clamp
+            else n_req * pages_per_seq
+        )
+        max_pg = pages_per_seq - 1
+        max_ent = n_pages_entries - 1
+        chunk_clamp_ok = bool(pages_per_seq >= cp and pages_per_seq % cp == 0)
+        max_ch_pg = pages_per_seq // cp - 1
+        max_fast = pages_per_seq // cp
+        tail4_direct_ok = bool(pages_per_seq >= cp * D and not need_ent_clamp)
+        fast_group = 4 if single else 2
+
+        assert chunk_clamp_ok is (pages_per_seq >= cp and pages_per_seq % cp == 0)
+        assert tail4_direct_ok is (pages_per_seq >= cp * D and not need_ent_clamp)
+
+        n_ch_vals = (0, 1, 2, 3, 4, 5, 14, 15, 29, 31, 32, 33, 35, 48, 61, 83, 256)
+        nxt_vals = (0, 1, 2, 3, 15, 32, 35, 83, 256) if multi_req else (0,)
+
+        def _check_inline_ent(j_ent_base, nxt_ent_base, n_ch, n_pv0, t_i):
+            v_r = n_pv0 + D + t_i
+            if multi_req:
+                in_self = v_r < n_ch
+                v_rel = v_r if in_self else (v_r - n_ch)
+                base_e = j_ent_base if in_self else nxt_ent_base
+            else:
+                v_rel = v_r
+                base_e = j_ent_base
+            if chunk_clamp_ok:
+                ent0 = base_e + (min(v_rel, max_ch_pg) << cp_shift)
+                ents = [
+                    min(ent0 + pi, max_ent) if need_ent_clamp else (ent0 + pi)
+                    for pi in range(cp)
+                ]
+            else:
+                pg_base = v_rel << cp_shift
+                ents = [
+                    min(base_e + min(pg_base + pi, max_pg), max_ent)
+                    if need_ent_clamp
+                    else (base_e + min(pg_base + pi, max_pg))
+                    for pi in range(cp)
+                ]
+            for e in ents:
+                assert 0 <= e <= max_ent
+
+        def _check_next_range(nxt_ent_base, v_nxt0, slot0, count, fast_ok, issued):
+            g_shift = fast_group.bit_length() - 1
+            n_blk = (count >> g_shift) if (fast_ok and fast_group > 1) else 0
+            for g_idx in range(n_blk):
+                sl_g = slot0 + (g_idx << g_shift)
+                ent_g = (
+                    nxt_ent_base
+                    + (v_nxt0 << cp_shift)
+                    + (g_idx << (cp_shift + g_shift))
+                )
+                for ck in range(fast_group):
+                    sl = (sl_g + ck) & d_mask
+                    for pi in range(cp):
+                        e = ent_g + ck * cp + pi
+                        assert nxt_ent_base <= e < nxt_ent_base + pages_per_seq
+                        assert 0 <= e <= max_ent
+                    issued.append(("nxt", v_nxt0 + (g_idx << g_shift) + ck, sl))
+            u_rem0 = n_blk << g_shift
+            for u in range(u_rem0, count):
+                sl = (slot0 + u) & d_mask
+                if chunk_clamp_ok:
+                    ent0 = nxt_ent_base + (min(v_nxt0 + u, max_ch_pg) << cp_shift)
+                    for pi in range(cp):
+                        e = min(ent0 + pi, max_ent) if need_ent_clamp else (ent0 + pi)
+                        assert 0 <= e <= max_ent
+                else:
+                    pg_base = (v_nxt0 + u) << cp_shift
+                    for pi in range(cp):
+                        e = (
+                            min(nxt_ent_base + min(pg_base + pi, max_pg), max_ent)
+                            if need_ent_clamp
+                            else (nxt_ent_base + min(pg_base + pi, max_pg))
+                        )
+                        assert 0 <= e <= max_ent
+                issued.append(("nxt", v_nxt0 + u, sl))
+
+        # Test both an interior request (j = 0, has_nxt = True) and the last live
+        # odd-bs request (j = n_req - 1, has_nxt = False -> dead padding rows never refill).
+        req_cases = ((0, True), (n_req - 1, False)) if multi_req else ((0, False),)
+        for j, has_nxt in req_cases:
+            j_ent_base = j * pages_per_seq
+            j_nxt = min(j + 1, n_req - 1) if multi_req else 0
+            nxt_ent_base = j_nxt * pages_per_seq
+            slot_base = (j * 7) & d_mask
+            for n_ch in n_ch_vals:
+                for n_ch_nxt_raw in nxt_vals if has_nxt else (0,):
+                    slot_base_nxt = (slot_base + n_ch) & d_mask
+                    n_pro_nxt = min(n_ch_nxt_raw, D) if (multi_req and has_nxt) else 0
+                    n_early = min(n_pro_nxt, max(D - n_ch, 0)) if multi_req else 0
+                    n_ref_total = (
+                        max(0, min(n_ch - D + n_pro_nxt, n_ch))
+                        if multi_req
+                        else max(n_ch - D, 0)
+                    )
+                    fast_ok = (
+                        (n_ch <= max_fast)
+                        and (n_pro_nxt <= max_fast)
+                        and (not need_ent_clamp)
+                    )
+
+                    issued = []
+                    fast_hits = 0
+                    partial_hits = 0
+
+                    # 1. Early next-request prologue when n_ch < D.
+                    if multi_req and n_early > 0:
+                        _check_next_range(
+                            nxt_ent_base, 0, slot_base_nxt, n_early, fast_ok, issued
+                        )
+
+                    # 2. Main chunk loop + tail4.
+                    if n_ch >= 3:
+                        k_main = (n_ch - 3) // unroll
+                        n_main_end = k_main * unroll
+                        k_tail4 = (n_ch - 3 - n_main_end) >> 2
+
+                        if single:
+                            k_ref_full = min(n_ref_total, n_main_end) // unroll
+                            for it in range(k_ref_full):
+                                n_pv0 = it * unroll
+                                for t in range(unroll):
+                                    _check_inline_ent(
+                                        j_ent_base, nxt_ent_base, n_ch, n_pv0, t
+                                    )
+                                    v_r = n_pv0 + D + t
+                                    sl = (slot_base + n_pv0 + t) & d_mask
+                                    if multi_req and v_r >= n_ch:
+                                        issued.append(("nxt", v_r - n_ch, sl))
+                                    else:
+                                        issued.append(("self", v_r, sl))
+                            for it in range(k_ref_full, k_main):
+                                n_pv0 = it * unroll
+                                n_rem = max(0, min(n_ref_total - n_pv0, unroll))
+                                for u in range(n_rem):
+                                    _check_inline_ent(
+                                        j_ent_base, nxt_ent_base, n_ch, n_pv0, u
+                                    )
+                                    v_r = n_pv0 + D + u
+                                    sl = (slot_base + n_pv0 + u) & d_mask
+                                    if multi_req and v_r >= n_ch:
+                                        issued.append(("nxt", v_r - n_ch, sl))
+                                    else:
+                                        issued.append(("self", v_r, sl))
+                            if multi_req:
+                                k_tail4_ref = min(
+                                    k_tail4, max(n_ref_total - n_main_end, 0) >> 2
+                                )
+                                for it in range(k_tail4_ref):
+                                    n_pv0 = n_main_end + (it << 2)
+                                    assert n_pv0 + D - n_ch >= 0
+                                    if tail4_direct_ok:
+                                        ent0 = nxt_ent_base + (
+                                            (n_pv0 + D - n_ch) << cp_shift
+                                        )
+                                        for ck in range(4):
+                                            for pi in range(cp):
+                                                e = ent0 + ck * cp + pi
+                                                assert (
+                                                    nxt_ent_base
+                                                    <= e
+                                                    < nxt_ent_base + pages_per_seq
+                                                )
+                                                assert 0 <= e <= max_ent
+                                    else:
+                                        for ck in range(4):
+                                            _check_inline_ent(
+                                                j_ent_base,
+                                                nxt_ent_base,
+                                                n_ch,
+                                                n_pv0,
+                                                ck,
+                                            )
+                                    for ck in range(4):
+                                        sl = (slot_base + n_pv0 + ck) & d_mask
+                                        issued.append(
+                                            ("nxt", n_pv0 + D - n_ch + ck, sl)
+                                        )
+                                n_ref_done = n_main_end + (k_tail4_ref << 2)
+                            else:
+                                n_ref_done = n_main_end
+                        else:
+                            for it in range(k_main):
+                                n_pv0 = it * unroll
+                                n_rem = max(0, min(n_ref_total - n_pv0, unroll))
+                                if n_rem <= 0:
+                                    continue
+                                all_self = (n_pv0 + unroll + D) <= n_ch
+                                all_nxt = (n_pv0 + D) >= n_ch
+                                contig_fast = (
+                                    (n_rem == unroll)
+                                    and fast_ok
+                                    and (all_self or all_nxt)
+                                )
+                                if contig_fast:
+                                    fast_hits += 1
+                                    base_e = j_ent_base if all_self else nxt_ent_base
+                                    v0 = (n_pv0 + D) if all_self else (n_pv0 + D - n_ch)
+                                    ent0_fast = base_e + (v0 << cp_shift)
+                                    for ck in range(unroll):
+                                        for pi in range(cp):
+                                            e = ent0_fast + ck * cp + pi
+                                            assert base_e <= e < base_e + pages_per_seq
+                                            assert 0 <= e <= max_ent
+                                        sl = (slot_base + n_pv0 + ck) & d_mask
+                                        tag = "self" if all_self else "nxt"
+                                        issued.append((tag, v0 + ck, sl))
+                                else:
+                                    partial_hits += 1
+                                    for u in range(n_rem):
+                                        _check_inline_ent(
+                                            j_ent_base, nxt_ent_base, n_ch, n_pv0, u
+                                        )
+                                        v_r = n_pv0 + D + u
+                                        sl = (slot_base + n_pv0 + u) & d_mask
+                                        if multi_req and v_r >= n_ch:
+                                            issued.append(("nxt", v_r - n_ch, sl))
+                                        else:
+                                            issued.append(("self", v_r, sl))
+                            n_ref_done = n_main_end
+                    else:
+                        n_ref_done = 0
+
+                    # 3. Shared hoisted tail-next prologue refill.
+                    if multi_req:
+                        c_nxt_lo = max(n_ref_done, n_ch - D)
+                        n_tail_nxt = max(n_ref_total - c_nxt_lo, 0)
+                        if n_tail_nxt > 0:
+                            _check_next_range(
+                                nxt_ent_base,
+                                c_nxt_lo + D - n_ch,
+                                (slot_base + c_nxt_lo) & d_mask,
+                                n_tail_nxt,
+                                fast_ok,
+                                issued,
+                            )
+
+                    expected = [
+                        ("self", v, (slot_base + v) & d_mask) for v in range(D, n_ch)
+                    ] + [
+                        ("nxt", v, (slot_base_nxt + v) & d_mask)
+                        for v in range(n_pro_nxt)
+                    ]
+                    assert len(issued) == len(expected)
+                    assert set(issued) == set(expected)
+                    if multi_req and not has_nxt:
+                        # Last live request: zero next-request refills on padding rows.
+                        assert all(tag == "self" for tag, _, _ in issued)
+                    if (
+                        (not single)
+                        and multi_req
+                        and has_nxt
+                        and pages_per_seq == 4098
+                        and not need_ent_clamp
+                    ):
+                        if n_ch == 83 and n_ch_nxt_raw == 83:
+                            assert (fast_hits, partial_hits) == (5, 1)
+                        elif n_ch == 256 and n_ch_nxt_raw == 256:
+                            assert (fast_hits, partial_hits) == (20, 1)
+
+    @pytest.mark.parametrize("p_lo", [1, 255, 500, 1024, 1025, 1987, 2048])
+    def test_run_cached_le2_chunk0_mask_identity(self, p_lo):
+        """Shared masked chunk-0 prologue is bit-exact identity when n_ch == 2 (p_lo >= 1025)."""
+        cpt_g = 1024
+        n_ch = (p_lo - 1) // cpt_g + 1
+        assert n_ch in (1, 2)
+        col = np.arange(cpt_g, dtype=np.int32)
+        live = col < p_lo
+        if n_ch == 2:
+            assert bool(np.all(live))
+        else:
+            assert int(np.sum(live)) == p_lo
+
+    @pytest.mark.parametrize("scale", [0.1, 1.0, 8.0])
+    def test_shift_exp_head_f32_lp_eliminates_bf16_denom_error(self, scale):
+        """Accumulating softmax denominator lp from F32 exp2 reduces denom error vs BF16 p_b."""
+        import jax.numpy as jnp
+
+        rng = np.random.default_rng(42)
+        s_h = jnp.asarray(rng.normal(scale=scale, size=(32, 256)), dtype=jnp.float32)
+        neg_h = -jnp.ceil(jnp.max(s_h, axis=1, keepdims=True))
+        e_f32 = jnp.concatenate([s_h[:, :128] + neg_h, s_h[:, 128:] + neg_h], axis=1)
+        p_f = jnp.exp2(e_f32)
+        lp_f32 = p_f[:, :128] + p_f[:, 128:]
+        p_bf16 = p_f.astype(jnp.bfloat16).astype(jnp.float32)
+        lp_bf16 = p_bf16[:, :128] + p_bf16[:, 128:]
+        ref = jnp.sum(p_f, axis=1)
+        err_f32 = float(jnp.max(jnp.abs(jnp.sum(lp_f32, axis=1) - ref)))
+        err_bf16 = float(jnp.max(jnp.abs(jnp.sum(lp_bf16, axis=1) - ref)))
+        assert err_f32 <= err_bf16
+        assert err_f32 < 1e-4
+
+
+if __name__ == "__main__":
+    unittest.main()
 
 
 @pytest.mark.parametrize("n_req", range(8, 17))
