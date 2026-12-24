@@ -26,6 +26,7 @@ from __future__ import annotations
 import os
 import secrets
 import time
+from array import array
 from typing import (
     Any,
     Callable,
@@ -288,6 +289,7 @@ class DramOffloadChannel:
         # decode scheduler main thread never hashes long token lists inline.
         self._pushes: Dict[Tuple[str, int], VictimPush] = {}
         self._push_manifests: Dict[Tuple[str, int], Tuple[Any, ...]] = {}
+        self._push_token_arrays: Dict[Tuple[str, int], array] = {}
 
     @property
     def _lock(self) -> Any:
@@ -1038,9 +1040,11 @@ class DramOffloadChannel:
                 push.first_page,
             ),
         )
+        token_array = array("q", push.tokens)
         with self._lock:
             self._pushes[key] = push
             self._push_manifests[key] = manifest
+            self._push_token_arrays[key] = token_array
 
     def _on_victim_push(self, msg: List[bytes]) -> None:
         self._store_received_push(VictimPush.from_frames(msg))
@@ -1060,9 +1064,15 @@ class DramOffloadChannel:
         with self._lock:
             return self._push_manifests.get(key)
 
+    def precomputed_push_token_array(self, key: Tuple[str, int]) -> Optional[array]:
+        """``array('q')`` of push tokens prebuilt on the listener thread."""
+        with self._lock:
+            return self._push_token_arrays.get(key)
+
     def take_push(self, key: Tuple[str, int]) -> Optional[VictimPush]:
         with self._lock:
             self._push_manifests.pop(key, None)
+            self._push_token_arrays.pop(key, None)
             return self._pushes.pop(key, None)
 
     def send_victim_ack(

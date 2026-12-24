@@ -42,6 +42,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     alloc_host_pages_agreed,
     push_manifest,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
 
@@ -57,13 +58,32 @@ _MAX_UNAGREED_ROUNDS = 8
 _MAX_UNAGREED_S = 15.0
 
 
+def _landing_cadence() -> int:
+    raw = tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_DECODE_LANDING_CADENCE.get()
+    return _CADENCE if raw is None else max(1, raw)
+
+
+def _max_inflight() -> int:
+    raw = tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_MAX_INFLIGHT.get()
+    return MAX_INFLIGHT if raw is None else max(1, raw)
+
+
+_STAGE_FULL = 0
+_STAGE_SWA = 1
+_STAGE_DRAFT_SWA = 2
+_STAGE_DONE = 3
+
+
 class _DramLanding(msgspec.Struct):
     push: Any
     indices: Any
     # Host pages reserved for the window of a hybrid model.
     swa_indices: Any = None
-    # The native reads that started, into ``indices`` and ``swa_indices``.
+    # The native reads that started for the current stage, into ``indices`` or
+    # ``swa_indices``. Stages advance sequentially (Full -> SWA -> DRAFT_SWA)
+    # so Decode never fires 3 concurrent host-pool TCP bursts at once.
     read_ids: List[str] = msgspec.field(default_factory=list)
+    stage: int = _STAGE_FULL
     # A rank's read did not start: the pages wait for the reads that did,
     # then are freed.
     failed: bool = False
@@ -71,6 +91,9 @@ class _DramLanding(msgspec.Struct):
     # the host locks that keep that prefix until the landing settles.
     reused: Any = None
     locks: List[Any] = msgspec.field(default_factory=list)
+    # Listener-prebuilt array('q') of push.tokens so MainThread never converts
+    # 100k-600k Python ints during victim admit or finish.
+    token_array: Any = None
 
 
 class DecodeDramVictimReceiver:
@@ -128,17 +151,55 @@ class DecodeDramVictimReceiver:
         self._manifests.clear()
         self._channel.clear_host_metadata()
 
+    @staticmethod
+    def _phase_offsets(cadence: int) -> Tuple[int, int, int]:
+        """Return ``(stage_cadence, admit_phase, finish_phase)`` for ``cadence``.
+
+        When ``cadence > 8`` (e.g. default 64 or 16), place ``victim_admit`` at
+        ``cadence - 6`` (mod 4 == 2, mod 8 == 2) and ``victim_finish`` at ``6``
+        (mod 4 == 2, mod 8 == 6). Both stay completely off Decode's 4-step
+        polling/prealloc/unpin slots (mod 4 == 0, 1, 3) and never collide with
+        each other while still cleaning up failed-to-start landings within one
+        cadence window.
+        """
+        stage_cadence = min(cadence, 8)
+        if cadence > 8:
+            return stage_cadence, cadence - 6, 6
+        return stage_cadence, 0, 0
+
+    def will_act_next_step(self) -> bool:
+        """Deterministic TP-lockstep prediction of whether the next ``advance``
+        call will run ``_admit_agreed_pushes`` or ``finish_agreed_landings``."""
+        next_iter = self._iterations + 1
+        cadence = _landing_cadence()
+        stage_cadence, admit_phase, finish_phase = self._phase_offsets(cadence)
+        if next_iter % cadence == admit_phase:
+            return True
+        return bool(self._landings) and (next_iter % stage_cadence == finish_phase)
+
     def advance(self) -> None:
-        """Every decode iteration, every rank; acts once per ``_CADENCE``."""
+        """Every decode iteration, every rank; acts once per landing cadence."""
         self._iterations += 1
-        if self._iterations % _CADENCE:
+        cadence = _landing_cadence()
+        stage_cadence, admit_phase, finish_phase = self._phase_offsets(cadence)
+        if self._iterations % cadence != admit_phase:
+            # While a staged landing is in flight (lockstep identical across all
+            # ranks), advance Full -> SWA -> DRAFT_SWA on a shorter cadence so
+            # sequential staging does not add multi-second idle waits.
+            if self._landings and self._iterations % stage_cadence == finish_phase:
+                self.finish_agreed_landings(max_finish=1)
             return
         self._rounds += 1
-        self._admit_agreed_pushes()
-        self.finish_agreed_landings()
+        self._admit_agreed_pushes(max_admit=1)
+        # When cadence <= stage_cadence and admit/finish share phase 0 (tiny
+        # cadences < 8), run finish on the admit step; otherwise staggered
+        # off-cadence ticks already advance and finish landings without stacking
+        # admit + finish Gloo barriers and radix writes in the same decode step.
+        if cadence <= stage_cadence and admit_phase == finish_phase:
+            self.finish_agreed_landings(max_finish=1)
         log_offload_stats(self.stats, "landing", self._last_log)
 
-    def _admit_agreed_pushes(self) -> None:
+    def _admit_agreed_pushes(self, *, max_admit: Optional[int] = None) -> None:
         received = {
             key: push
             for key, push in self._channel.received_pushes().items()
@@ -186,15 +247,33 @@ class DecodeDramVictimReceiver:
                     )
                 self._manifests[key] = manifest
             manifests[manifest] = key
-        for manifest in self._lockstep.common_to_all_ranks(list(manifests)):
+        common = self._lockstep.common_to_all_ranks(list(manifests))
+        if max_admit is not None and len(common) > max_admit:
+            # Refresh first-seen timestamps for deferred agreed pushes so they
+            # wait cleanly for the next cadence round instead of expiring while
+            # paced behind earlier admissions.
+            for deferred_manifest in common[max_admit:]:
+                self._first_seen[manifests[deferred_manifest]] = (self._rounds, now)
+            common = common[:max_admit]
+        precomputed_tokens_fn = getattr(
+            self._channel, "precomputed_push_token_array", None
+        )
+        for manifest in common:
             key = manifests[manifest]
+            token_array = None
+            if callable(precomputed_tokens_fn):
+                candidate = precomputed_tokens_fn(key)
+                if isinstance(candidate, array) and candidate.typecode == "q":
+                    token_array = candidate
             push = self._channel.take_push(key)
             self._first_seen.pop(key, None)
             self._manifests.pop(key, None)
             outcome = (
                 "no_room"
-                if len(self._landings) >= MAX_INFLIGHT
-                else self._reserve_host_pages_and_read(key, push)
+                if len(self._landings) >= _max_inflight()
+                else self._reserve_host_pages_and_read(
+                    key, push, token_array=token_array
+                )
             )
             if outcome != "granted":
                 self.stats[outcome] += 1
@@ -231,17 +310,27 @@ class DecodeDramVictimReceiver:
             prefix_missing=prefix_missing,
         )
 
-    def _held_prefix(self, push: Any) -> Optional[Tuple[Any, torch.Tensor]]:
+    def _held_prefix(
+        self, push: Any, token_array: Optional[array] = None
+    ) -> Optional[Tuple[Any, torch.Tensor]]:
         """For a tail push, (the last node of the prefix it leaves out, this
         rank's host indices of that prefix) once every rank holds it, else
         None. The prefix usually ends inside a node; matching splits it there
         on every rank alike, as the agreed pushes run in the same order."""
         reused_tokens = push.first_page * self._page_size
-        key = RadixKey(
-            array("q", push.tokens[:reused_tokens]),
-            extra_key=push.extra_key,
-            cache_salt=push.cache_salt,
-        )
+        if token_array is not None:
+            key = RadixKey(
+                token_array,
+                extra_key=push.extra_key,
+                limit=reused_tokens,
+                cache_salt=push.cache_salt,
+            )
+        else:
+            key = RadixKey(
+                array("q", push.tokens[:reused_tokens]),
+                extra_key=push.extra_key,
+                cache_salt=push.cache_salt,
+            )
         self._cache.match_prefix(MatchPrefixParams(key=key))
         node, have, indices = host_backed_prefix(
             self._cache, key, reused_tokens, self._page_size
@@ -250,14 +339,20 @@ class DecodeDramVictimReceiver:
             return None
         return node, torch.cat(indices)[:reused_tokens]
 
-    def _reserve_host_pages_and_read(self, key: Tuple[str, int], push: Any) -> str:
+    def _reserve_host_pages_and_read(
+        self,
+        key: Tuple[str, int],
+        push: Any,
+        *,
+        token_array: Optional[array] = None,
+    ) -> str:
         """Reserve host pages for the push's full KV and, on a hybrid model,
         its window, then start the native reads into them. A tail push first
         host-locks the prefix it leaves out, so making room cannot evict it.
         Returns "granted", "no_room" or "prefix_missing"."""
         reused, locks = None, []
         if push.first_page:
-            held = self._held_prefix(push)
+            held = self._held_prefix(push, token_array=token_array)
             if held is None:
                 return "prefix_missing"
             node, reused = held
@@ -279,6 +374,7 @@ class DecodeDramVictimReceiver:
             swa_indices=swa_indices,
             reused=reused,
             locks=locks,
+            token_array=token_array,
         )
         has_draft_swa = getattr(self._channel, "has_draft_swa", False) is True
         draft_addr = getattr(push, "draft_swa_address", "")
@@ -287,15 +383,17 @@ class DecodeDramVictimReceiver:
             or (has_draft_swa and bool(draft_addr))
             or (not has_draft_swa and not draft_addr)
         )
-        started = (
-            draft_ok
-            and (not push.blocks or self._start_full_read(landing))
-            and (not push.swa_blocks or self._start_window_read(landing))
-            and (
-                not (push.swa_blocks and has_draft_swa)
-                or self._start_draft_window_read(landing)
-            )
-        )
+        # Stage pool reads sequentially (Full -> SWA -> DRAFT_SWA) to prevent
+        # concurrent multi-pool host TCP bursts from stalling Decode result-copy.
+        if push.blocks:
+            landing.stage = _STAGE_FULL
+            started = draft_ok and self._start_full_read(landing)
+        elif push.swa_blocks:
+            landing.stage = _STAGE_SWA
+            started = draft_ok and self._start_window_read(landing)
+        else:
+            landing.stage = _STAGE_DONE
+            started = draft_ok
         # A rank whose read started cannot release its live destination, so
         # all ranks keep their allocations until the started reads settle.
         landing.failed = not self._lockstep.all(started)
@@ -378,12 +476,13 @@ class DecodeDramVictimReceiver:
             landing.read_ids.append(read_id)
         return started
 
-    def finish_agreed_landings(self) -> None:
+    def finish_agreed_landings(self, *, max_finish: Optional[int] = None) -> None:
         """Insert, or free, the landings whose read settled on every rank, and
         tell the prefill; a paused engine's tick calls this alone."""
         if not self._landings:
             return
         self._channel.drain_host_reads()
+        has_draft_swa = getattr(self._channel, "has_draft_swa", False) is True
         keys = sorted(self._landings)
         rows = []
         for key in keys:
@@ -393,12 +492,38 @@ class DecodeDramVictimReceiver:
                 [
                     int(received is not None),
                     int(received is True and not landing.failed),
+                    int(not has_draft_swa),
                 ]
             )
         agreed = self._lockstep.reduce(rows, dist.ReduceOp.MIN)
-        for key, (settled, received) in zip(keys, agreed):
+        finished = 0
+        for key, (settled, received, no_rank_has_draft_swa) in zip(keys, agreed):
             if not settled:
                 continue
+            landing = self._landings[key]
+            any_has_draft_swa = no_rank_has_draft_swa == 0
+            if received and landing.stage == _STAGE_FULL and landing.push.swa_blocks:
+                self._channel.forget_host_reads(landing.read_ids)
+                landing.read_ids.clear()
+                landing.stage = _STAGE_SWA
+                started = self._start_window_read(landing)
+                landing.failed = not self._lockstep.all(started)
+                continue
+            if (
+                received
+                and landing.stage == _STAGE_SWA
+                and landing.push.swa_blocks
+                and any_has_draft_swa
+            ):
+                self._channel.forget_host_reads(landing.read_ids)
+                landing.read_ids.clear()
+                landing.stage = _STAGE_DRAFT_SWA
+                started = (not has_draft_swa) or self._start_draft_window_read(landing)
+                landing.failed = not self._lockstep.all(started)
+                continue
+            if max_finish is not None and finished >= max_finish:
+                break
+            finished += 1
             landing = self._landings.pop(key)
             self._channel.forget_host_reads(landing.read_ids)
             if received:
@@ -450,10 +575,15 @@ class DecodeDramVictimReceiver:
         indices = (
             landing.indices if reused is None else torch.cat([reused, landing.indices])
         )
+        token_array = (
+            landing.token_array
+            if landing.token_array is not None
+            else array("q", push.tokens)
+        )
         inserted, prefix_len = insert_host_prefix(
             self._cache,
             RadixKey(
-                array("q", push.tokens),
+                token_array,
                 extra_key=push.extra_key,
                 cache_salt=push.cache_salt,
             ),

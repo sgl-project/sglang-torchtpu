@@ -45,6 +45,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     DramOffloadWorkerContext,
     push_manifest,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
 
@@ -52,9 +53,28 @@ logger = logging.getLogger(__name__)
 MAX_INFLIGHT = 4
 # Arbitrary: push once the host pool could take only about two more sessions.
 _PUSH_FULL_FREE_TOKENS = 65536
-# Arbitrary: on a hybrid model, also once the SWA host pool could take only
-# this many more windows.
-_PUSH_SWA_FREE_WINDOWS = 4
+# Arbitrary: on a hybrid model, SWA host pool is intentionally tiny (~0.05x Full)
+# and evicts on demand; triggering Full KV pushes on SWA free windows latches
+# pressure permanently even when Full DRAM has megatokens free. Default 0 gates
+# pushes on Full host pressure; explicit >0 overrides also require Full <= 50% free.
+_PUSH_SWA_FREE_WINDOWS = 0
+
+
+def _max_inflight() -> int:
+    raw = tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_MAX_INFLIGHT.get()
+    return MAX_INFLIGHT if raw is None else max(1, raw)
+
+
+def _push_full_free_tokens() -> int:
+    raw = tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_PUSH_FULL_FREE_TOKENS.get()
+    return _PUSH_FULL_FREE_TOKENS if raw is None else max(0, raw)
+
+
+def _push_swa_free_windows() -> int:
+    raw = tpu_envs.SGLANG_TPU_DRAM_OFFLOAD_PUSH_SWA_FREE_WINDOWS.get()
+    return _PUSH_SWA_FREE_WINDOWS if raw is None else max(0, raw)
+
+
 # Arbitrary, well past one RAM-to-RAM push of a session and the decode's
 # agreement rounds.
 _ACK_TIMEOUT_S = 60.0
@@ -242,10 +262,17 @@ class PrefillDramVictimPusher:
 
     def _under_host_pressure(self) -> bool:
         host_free = self._cache.cache_controller.mem_pool_host.available_size()
-        return host_free < _PUSH_FULL_FREE_TOKENS or (
-            self._swa_host_pool is not None
-            and self._swa_host_pool.available_size()
-            < _PUSH_SWA_FREE_WINDOWS * self._window_tokens
+        if host_free < _push_full_free_tokens():
+            return True
+        swa_free_windows = _push_swa_free_windows()
+        if self._swa_host_pool is None or swa_free_windows <= 0:
+            return False
+        full_size = getattr(self._host_pool, "size", 0)
+        if full_size > 0 and host_free > full_size // 2:
+            return False
+        return (
+            self._swa_host_pool.available_size()
+            < swa_free_windows * self._window_tokens
         )
 
     def has_pushes_in_flight(self) -> bool:
@@ -419,7 +446,7 @@ class PrefillDramVictimPusher:
         picked = (
             self._pick_coldest_host_leaf()
             if serving
-            and len(self._pushes) < MAX_INFLIGHT
+            and len(self._pushes) < _max_inflight()
             and self._under_host_pressure()
             else None
         )
@@ -708,12 +735,31 @@ class PrefillDramVictimPusher:
                 self._cache, node
             ):
                 continue
-            candidates.append((node.last_access_time, fingerprint, peer, node))
-        # Coldest first, and only up to the first whole one: each later check
-        # copies the path's pages and tokens. The sort is stable, so ties pick
-        # what a minimum over every whole candidate would.
-        candidates.sort(key=lambda x: x[:2])
-        for _, _, peer, node in candidates:
+            comp_data = getattr(node, "component_data", ())
+            if any(
+                getattr(cd, "lock_ref", 0) > 0 or getattr(cd, "host_lock_ref", 0) > 0
+                for cd in comp_data
+            ):
+                continue
+            full_session_ref = (
+                int(getattr(comp_data[0], "session_ref", 0) or 0) if comp_data else 0
+            )
+            candidates.append(
+                (
+                    full_session_ref > 0,
+                    full_session_ref,
+                    node.last_access_time,
+                    fingerprint,
+                    peer,
+                    node,
+                )
+            )
+        # Prefer unreferenced (session_ref == 0) leaves first to mirror
+        # FullComponent's session-aware eviction order, then coldest first.
+        # The sort is stable, so ties pick what a minimum over every whole
+        # candidate would.
+        candidates.sort(key=lambda x: x[:4])
+        for _, _, _, _, peer, node in candidates:
             # Cheapest check first: once the SWA host pool is full, many cold
             # leaves keep their full pages but lose their window, and stay
             # candidates every step. Only the returned leaf's path is copied.
