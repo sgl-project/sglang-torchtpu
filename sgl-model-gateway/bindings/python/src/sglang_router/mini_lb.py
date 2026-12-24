@@ -582,7 +582,14 @@ class MiniLoadBalancer:
 
         return prefill_req, decode_req, d_rank
 
-    def select_pair(self, routing_key=None, room=None):
+    def select_pair(
+        self,
+        routing_key=None,
+        room=None,
+        *,
+        est_tokens: float = 0.0,
+        req_count: float = 1.0,
+    ):
         """Return a random or affinity-selected (prefill, bootstrap port, decode).
 
         Only healthy backends are candidates (see _routable), so session
@@ -596,11 +603,20 @@ class MiniLoadBalancer:
             prefill = prefill_urls[random.randint(0, len(prefill_urls) - 1)]
             decode = decode_urls[random.randint(0, len(decode_urls) - 1)]
         else:
-            decisions = self.affinity_policy.select(
-                prefill_urls=prefill_urls,
-                decode_urls=decode_urls,
-                routing_key=routing_key,
-            )
+            if self.affinity_policy.decode_uses_resident_kv:
+                decisions = self.affinity_policy.select(
+                    prefill_urls=prefill_urls,
+                    decode_urls=decode_urls,
+                    routing_key=routing_key,
+                    est_tokens=est_tokens,
+                    req_count=req_count,
+                )
+            else:
+                decisions = self.affinity_policy.select(
+                    prefill_urls=prefill_urls,
+                    decode_urls=decode_urls,
+                    routing_key=routing_key,
+                )
             for decision in decisions:
                 logger.info(
                     "[MiniLB] routing decision %s",
@@ -1229,6 +1245,8 @@ async def _forward_to_backend(
         prefill_server, bootstrap_port, decode_server = lb.select_pair(
             routing_key=routing_key,
             room=bootstrap_rooms[0] if bootstrap_rooms else None,
+            est_tokens=est_tokens,
+            req_count=req_count,
         )
     except EngineOverloaded as error:
         logger.warning(f"[MiniLB] POST /{endpoint_name} failed: {error}")

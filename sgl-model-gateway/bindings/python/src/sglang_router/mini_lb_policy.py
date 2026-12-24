@@ -13,8 +13,10 @@ while engine reachability excludes failing candidates.
 import asyncio
 import collections
 import logging
+import math
 import os
 import random
+import time
 from typing import (
     Callable,
     Dict,
@@ -38,6 +40,7 @@ POLICY_OVERLOADED = "fallback_overloaded"
 
 METRIC_TOTAL_REQS = "num_total_reqs"
 METRIC_KV_WEIGHTED = "kv_weighted_load"
+METRIC_DECODE_RESIDENT_KV = "decode_resident_kv"
 _TOTAL_REQS_COMPONENTS = ("num_running_reqs", "num_waiting_reqs")
 _KV_WEIGHTED_COMPONENTS = (
     "num_running_reqs",
@@ -47,9 +50,14 @@ _KV_WEIGHTED_COMPONENTS = (
     "num_total_tokens",
     "num_unreceived_uncached_tokens",
 )
+_DECODE_RESIDENT_KV_COMPONENTS = (
+    "num_used_tokens",
+    "num_running_reqs",
+)
 _SYNTHETIC_METRIC_COMPONENTS: Dict[str, Tuple[str, ...]] = {
     METRIC_TOTAL_REQS: _TOTAL_REQS_COMPONENTS,
     METRIC_KV_WEIGHTED: _KV_WEIGHTED_COMPONENTS,
+    METRIC_DECODE_RESIDENT_KV: _DECODE_RESIDENT_KV_COMPONENTS,
 }
 _REQUEST_COUNT_METRICS = frozenset(
     (METRIC_TOTAL_REQS, "num_running_reqs", "num_waiting_reqs")
@@ -57,6 +65,14 @@ _REQUEST_COUNT_METRICS = frozenset(
 
 DEFAULT_DECODE_REQ_TOKEN_WEIGHT = 16384.0
 DEFAULT_DECODE_AWAITING_WEIGHT = 1.0
+DEFAULT_DECODE_WS_WEIGHT = 0.5
+DEFAULT_DECODE_WS_HALF_LIFE_SECS = 180.0
+DEFAULT_DECODE_REHOME_CREDIT_HALF_LIFE_SECS = 15.0
+DEFAULT_DECODE_RESIDENT_SPILL_MULTIPLIER = 1.25
+DEFAULT_DECODE_RESIDENT_SPILL_MIN_LOAD = 1_000_000.0
+DEFAULT_DECODE_RESIDENT_SPILL_MIN_DELTA = 500_000.0
+_WS_STALE_HALF_LIVES = 10.0
+_WS_EXP_UNDERFLOW_LIMIT = 700.0
 
 PREFILL_SAMPLE_SIZE = 8
 DECODE_SAMPLE_SIZE = 8
@@ -96,6 +112,11 @@ class PoolConfig(NamedTuple):
     # the less-loaded peer without overwriting the session's home pin (needed
     # when Decode DRAM offload pins a session's cold prefix to one Decode).
     keep_pin_on_spill: bool = False
+    # Optional per-session cooldown (seconds) after re-homing a routing key to
+    # a new engine. Suppresses soft primary:load spills during the cooldown so
+    # freshly migrated KV is not ping-ponged back; hard guardrails and
+    # unreachable-engine failover always bypass cooldown.
+    rehome_cooldown_secs: float = 0.0
 
 
 # Prefill pins spill at >=6 waiting requests and >3x the least loaded reference.
@@ -123,6 +144,16 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_nonneg_finite_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = float(raw)
+    if not (math.isfinite(value) and value >= 0.0):
+        raise ValueError(f"{name} must be finite and >= 0, got {raw!r}")
+    return value
+
+
 def build_pools_from_env() -> Tuple[PoolConfig, PoolConfig]:
     """Build (prefill_pool, decode_pool) honoring optional MiniLB env knobs.
 
@@ -135,18 +166,42 @@ def build_pools_from_env() -> Tuple[PoolConfig, PoolConfig]:
     env_decode_metric = os.environ.get("SGLANG_MINI_LB_DECODE_LOAD_METRIC")
     env_decode_max_waiting = os.environ.get("SGLANG_MINI_LB_DECODE_MAX_WAITING")
     if decode_affinity:
-        multiplier = float(
-            os.environ.get("SGLANG_MINI_LB_DECODE_SPILL_MULTIPLIER", "2.5")
-        )
-        min_load = float(os.environ.get("SGLANG_MINI_LB_DECODE_SPILL_MIN_LOAD", "24.0"))
-        min_delta = float(
-            os.environ.get("SGLANG_MINI_LB_DECODE_SPILL_MIN_DELTA", "0.0")
-        )
         load_metric = env_decode_metric or METRIC_TOTAL_REQS
+        is_resident_kv = load_metric == METRIC_DECODE_RESIDENT_KV
+        default_mult = (
+            DEFAULT_DECODE_RESIDENT_SPILL_MULTIPLIER if is_resident_kv else 2.5
+        )
+        default_min_load = (
+            DEFAULT_DECODE_RESIDENT_SPILL_MIN_LOAD if is_resident_kv else 24.0
+        )
+        default_min_delta = (
+            DEFAULT_DECODE_RESIDENT_SPILL_MIN_DELTA if is_resident_kv else 0.0
+        )
+        multiplier = float(
+            os.environ.get("SGLANG_MINI_LB_DECODE_SPILL_MULTIPLIER", str(default_mult))
+        )
+        min_load = float(
+            os.environ.get(
+                "SGLANG_MINI_LB_DECODE_SPILL_MIN_LOAD", str(default_min_load)
+            )
+        )
+        min_delta = float(
+            os.environ.get(
+                "SGLANG_MINI_LB_DECODE_SPILL_MIN_DELTA", str(default_min_delta)
+            )
+        )
         max_waiting = float(
             env_decode_max_waiting if env_decode_max_waiting is not None else "128"
         )
         keep_pin_on_spill = _env_flag("SGLANG_MINI_LB_DECODE_KEEP_PIN_ON_SPILL", False)
+        rehome_cooldown_secs = _env_nonneg_finite_float(
+            "SGLANG_MINI_LB_DECODE_REHOME_COOLDOWN_SECS", 0.0
+        )
+        if keep_pin_on_spill and rehome_cooldown_secs > 0.0:
+            raise ValueError(
+                "SGLANG_MINI_LB_DECODE_REHOME_COOLDOWN_SECS cannot be > 0 when "
+                "SGLANG_MINI_LB_DECODE_KEEP_PIN_ON_SPILL is enabled"
+            )
         decode = decode._replace(
             load_metric=load_metric,
             guardrails=(("num_waiting_reqs", max_waiting),),
@@ -154,6 +209,7 @@ def build_pools_from_env() -> Tuple[PoolConfig, PoolConfig]:
                 multiplier=multiplier, min_load=min_load, min_delta=min_delta
             ),
             keep_pin_on_spill=keep_pin_on_spill,
+            rehome_cooldown_secs=rehome_cooldown_secs,
         )
     else:
         if env_decode_metric:
@@ -182,9 +238,17 @@ def build_engine_loads_from_env() -> "EngineLoads":
             str(DEFAULT_DECODE_AWAITING_WEIGHT),
         )
     )
+    ws_weight = _env_nonneg_finite_float(
+        "SGLANG_MINI_LB_DECODE_WS_WEIGHT", DEFAULT_DECODE_WS_WEIGHT
+    )
+    ws_half_life_secs = _env_nonneg_finite_float(
+        "SGLANG_MINI_LB_DECODE_WS_HALF_LIFE_SECS", DEFAULT_DECODE_WS_HALF_LIFE_SECS
+    )
     return EngineLoads(
         req_token_weight=req_token_weight,
         awaiting_token_weight=awaiting_token_weight,
+        ws_weight=ws_weight,
+        ws_half_life_secs=ws_half_life_secs,
     )
 
 
@@ -239,9 +303,191 @@ class EngineOverloaded(Exception):
         )
 
 
+class SessionWorkingSetTracker:
+    """O(1) exponentially decaying per-engine session working-set & credit ledger.
+
+    Each keyed session occupies one slot ``(engine, tokens, last_seen_mono)`` in
+    a bounded LRU so multi-turn prefix reuse replaces the session's prior
+    decayed footprint in place instead of summing across turns. Because
+    exponential decay is linear and memoryless, per-engine totals advance in
+    O(1) via ``W_u(t) = W_u(t_u) * exp(-lambda * (t - t_u))``.
+
+    Also maintains an O(1) exponentially decaying migration credit per engine
+    that is added only on spill/re-home/failover to prevent thundering herds
+    while a migrated request waits in Prefill before Decode HBM reflects it.
+    """
+
+    def __init__(
+        self,
+        *,
+        half_life_secs: float = DEFAULT_DECODE_WS_HALF_LIFE_SECS,
+        credit_half_life_secs: float = DEFAULT_DECODE_REHOME_CREDIT_HALF_LIFE_SECS,
+        max_keys: int = 1_000_000,
+    ):
+        self._half_life_secs = max(float(half_life_secs), 0.0)
+        self._decay_rate = (
+            math.log(2.0) / self._half_life_secs if self._half_life_secs > 0.0 else 0.0
+        )
+        self._credit_half_life_secs = max(float(credit_half_life_secs), 0.0)
+        self._credit_decay_rate = (
+            math.log(2.0) / self._credit_half_life_secs
+            if self._credit_half_life_secs > 0.0
+            else 0.0
+        )
+        self._max_keys = max(int(max_keys), 1)
+        # key -> (engine, tokens, last_seen_mono), ordered oldest -> newest.
+        self._sessions: OrderedDict[str, Tuple[str, float, float]] = (
+            collections.OrderedDict()
+        )
+        # engine -> (decayed_sum, last_update_mono, session_count)
+        self._engines: Dict[str, Tuple[float, float, int]] = {}
+        # engine -> (decayed_credit, last_update_mono)
+        self._credits: Dict[str, Tuple[float, float]] = {}
+
+    @staticmethod
+    def _decay_factor(rate: float, dt: float) -> float:
+        if rate <= 0.0 or dt <= 0.0:
+            return 1.0
+        exponent = rate * dt
+        if exponent > _WS_EXP_UNDERFLOW_LIMIT:
+            return 0.0
+        return math.exp(-exponent)
+
+    def _advance_engine(self, engine: str, now: float) -> float:
+        entry = self._engines.get(engine)
+        if entry is None:
+            return 0.0
+        total, last_t, count = entry
+        if count <= 0:
+            self._engines[engine] = (0.0, now, 0)
+            return 0.0
+        if now > last_t:
+            total *= self._decay_factor(self._decay_rate, now - last_t)
+            self._engines[engine] = (total, now, count)
+        return total
+
+    def _remove_contribution(
+        self,
+        engine: str,
+        tokens: float,
+        last_seen: float,
+        now: float,
+        *,
+        decrement: int,
+    ) -> None:
+        current = self._advance_engine(engine, now)
+        _, _, count = self._engines.get(engine, (0.0, now, 0))
+        new_count = max(0, count - decrement)
+        if new_count == 0:
+            self._engines[engine] = (0.0, now, 0)
+            return
+        sub = tokens * self._decay_factor(self._decay_rate, now - last_seen)
+        self._engines[engine] = (max(0.0, current - sub), now, new_count)
+
+    def _prune_stale_head(self, now: float, *, limit: int = 2) -> None:
+        if self._half_life_secs <= 0.0:
+            return
+        cutoff = _WS_STALE_HALF_LIVES * self._half_life_secs
+        for _ in range(limit):
+            if not self._sessions:
+                break
+            oldest_key = next(iter(self._sessions))
+            ev_eng, ev_tok, ev_t = self._sessions[oldest_key]
+            if (now - ev_t) <= cutoff:
+                break
+            self._sessions.popitem(last=False)
+            self._remove_contribution(ev_eng, ev_tok, ev_t, now, decrement=1)
+
+    def get_engine_working_set(self, engine: str, now: float) -> float:
+        return self._advance_engine(engine, now)
+
+    def get_session(self, key: str, now: float) -> Tuple[Optional[str], float]:
+        """Return ``(engine, decayed_tokens)`` for ``key``, or ``(None, 0.0)``."""
+        entry = self._sessions.get(key)
+        if entry is None:
+            return None, 0.0
+        engine, tokens, last_seen = entry
+        return engine, tokens * self._decay_factor(self._decay_rate, now - last_seen)
+
+    def record_session(
+        self,
+        key: str,
+        engine: str,
+        est_tokens: float,
+        now: float,
+        *,
+        update_engine: bool = True,
+    ) -> float:
+        """Insert or refresh ``key`` in place; transfers footprint if engine changes.
+
+        Returns the effective token footprint stored for ``key``.
+        """
+        tokens = max(0.0, float(est_tokens))
+        prev = self._sessions.get(key)
+        if prev is not None:
+            prev_eng, prev_tok, prev_t = prev
+            target_eng = engine if update_engine else prev_eng
+            # Preserve prior un-decayed footprint when a continuation turn has
+            # est_tokens == 0 (e.g., malformed payload or synthetic test).
+            new_tok = tokens if tokens > 0.0 else prev_tok
+            moved = target_eng != prev_eng
+            self._remove_contribution(
+                prev_eng, prev_tok, prev_t, now, decrement=1 if moved else 0
+            )
+            cur_tgt = self._advance_engine(target_eng, now)
+            _, _, tgt_cnt = self._engines.get(target_eng, (0.0, now, 0))
+            self._engines[target_eng] = (
+                cur_tgt + new_tok,
+                now,
+                tgt_cnt + (1 if moved else 0),
+            )
+            self._sessions[key] = (target_eng, new_tok, now)
+            self._sessions.move_to_end(key)
+            self._prune_stale_head(now)
+            return new_tok
+
+        if tokens <= 0.0:
+            self._prune_stale_head(now)
+            return 0.0
+        cur_tgt = self._advance_engine(engine, now)
+        _, _, tgt_cnt = self._engines.get(engine, (0.0, now, 0))
+        self._engines[engine] = (cur_tgt + tokens, now, tgt_cnt + 1)
+        self._sessions[key] = (engine, tokens, now)
+        if len(self._sessions) > self._max_keys:
+            _, (ev_eng, ev_tok, ev_t) = self._sessions.popitem(last=False)
+            self._remove_contribution(ev_eng, ev_tok, ev_t, now, decrement=1)
+        self._prune_stale_head(now)
+        return tokens
+
+    def get_rehome_credit(self, engine: str, now: float) -> float:
+        if self._credit_half_life_secs <= 0.0:
+            return 0.0
+        entry = self._credits.get(engine)
+        if entry is None:
+            return 0.0
+        value, last_t = entry
+        if value <= 0.0:
+            return 0.0
+        if now > last_t:
+            value *= self._decay_factor(self._credit_decay_rate, now - last_t)
+            if value < 1e-6:
+                value = 0.0
+            self._credits[engine] = (value, now)
+        return value
+
+    def add_rehome_credit(self, engine: str, est_tokens: float, now: float) -> None:
+        if self._credit_half_life_secs <= 0.0:
+            return
+        tokens = max(0.0, float(est_tokens))
+        if tokens <= 0.0:
+            return
+        current = self.get_rehome_credit(engine, now)
+        self._credits[engine] = (current + tokens, now)
+
+
 class EngineLoads:
     """Latest load counts, poll-fenced pending dispatches, live in-flight LB
-    leases, and reachability per engine.
+    leases, decaying Decode working-set state, and reachability per engine.
 
     An engine never polled reads as idle and reachable.
     """
@@ -251,6 +497,11 @@ class EngineLoads:
         *,
         req_token_weight: float = DEFAULT_DECODE_REQ_TOKEN_WEIGHT,
         awaiting_token_weight: float = DEFAULT_DECODE_AWAITING_WEIGHT,
+        ws_weight: float = DEFAULT_DECODE_WS_WEIGHT,
+        ws_half_life_secs: float = DEFAULT_DECODE_WS_HALF_LIFE_SECS,
+        rehome_credit_half_life_secs: float = DEFAULT_DECODE_REHOME_CREDIT_HALF_LIFE_SECS,
+        max_session_keys: int = 1_000_000,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self._metrics: Dict[str, Dict[str, float]] = {}
         # Generation-fenced pending dispatches per engine URL:
@@ -266,6 +517,38 @@ class EngineLoads:
         self._unreachable: Set[str] = set()
         self._req_token_weight: float = max(float(req_token_weight), 0.0)
         self._awaiting_token_weight: float = max(float(awaiting_token_weight), 0.0)
+        self._ws_weight: float = max(float(ws_weight), 0.0)
+        self._clock: Callable[[], float] = clock
+        self._working_set = SessionWorkingSetTracker(
+            half_life_secs=ws_half_life_secs,
+            credit_half_life_secs=rehome_credit_half_life_secs,
+            max_keys=max_session_keys,
+        )
+
+    @property
+    def clock(self) -> Callable[[], float]:
+        return self._clock
+
+    def get_session_footprint(self, key: str) -> Tuple[Optional[str], float]:
+        return self._working_set.get_session(key, self._clock())
+
+    def get_engine_working_set(self, url: str) -> float:
+        return self._working_set.get_engine_working_set(url, self._clock())
+
+    def record_session_footprint(
+        self,
+        key: str,
+        url: str,
+        est_tokens: float,
+        *,
+        update_engine: bool = True,
+    ) -> float:
+        return self._working_set.record_session(
+            key, url, est_tokens, self._clock(), update_engine=update_engine
+        )
+
+    def record_rehome_credit(self, url: str, est_tokens: float) -> None:
+        self._working_set.add_rehome_credit(url, est_tokens, self._clock())
 
     def begin_poll(self, url: str) -> int:
         """Capture the dispatch generation before starting a /v1/loads GET."""
@@ -389,10 +672,35 @@ class EngineLoads:
             )
             polled_reqs = running + waiting + unreceived
             return polled_tokens + self._req_token_weight * polled_reqs
+        if metric == METRIC_DECODE_RESIDENT_KV:
+            used_tokens = metrics.get("num_used_tokens", 0.0)
+            running = metrics.get("num_running_reqs", 0.0)
+            return used_tokens + self._req_token_weight * running
         return metrics.get(metric, 0.0)
 
     def get_effective(self, url: str, metric: str) -> float:
         """Effective load combining live LB leases, /v1/loads, and fenced pending."""
+        if metric == METRIC_DECODE_RESIDENT_KV:
+            # Intentionally ignores self._leases (HTTP-lifetime requests waiting
+            # in Prefill's queue) to eliminate the common-mode P0-queue pedestal.
+            now = self._clock()
+            metrics = self._metrics.get(url, {})
+            used_tokens = metrics.get("num_used_tokens", 0.0)
+            running = metrics.get("num_running_reqs", 0.0)
+            pending_reqs, pending_tokens = self._pending_totals(url)
+            ws_tokens = (
+                self._ws_weight * self._working_set.get_engine_working_set(url, now)
+                if self._ws_weight > 0.0
+                else 0.0
+            )
+            rehome_credit = self._working_set.get_rehome_credit(url, now)
+            return (
+                used_tokens
+                + ws_tokens
+                + pending_tokens
+                + rehome_credit
+                + self._req_token_weight * (running + pending_reqs)
+            )
         if metric == METRIC_KV_WEIGHTED:
             if self._leases:
                 # When MiniLB holds live leases, score directly from the exact
@@ -533,6 +841,9 @@ class SessionTable:
         self._max_keys = max_keys
         self._pins: OrderedDict[str, str] = collections.OrderedDict()
 
+    def peek(self, key: str) -> Optional[str]:
+        return self._pins.get(key)
+
     def lookup(self, key: str) -> Optional[str]:
         engine = self._pins.get(key)
         if engine is not None:
@@ -569,11 +880,30 @@ class SessionAffinityPolicy:
                     f"{pool.name} sample size must be at least 1, "
                     f"got {pool.num_reference_engines}"
                 )
+            if not (
+                math.isfinite(pool.rehome_cooldown_secs)
+                and pool.rehome_cooldown_secs >= 0.0
+            ):
+                raise ValueError(
+                    f"{pool.name} rehome_cooldown_secs must be finite and >= 0, "
+                    f"got {pool.rehome_cooldown_secs}"
+                )
+            if pool.keep_pin_on_spill and pool.rehome_cooldown_secs > 0.0:
+                raise ValueError(
+                    f"{pool.name} rehome_cooldown_secs cannot be > 0 when "
+                    "keep_pin_on_spill is True"
+                )
         self.loads = loads if loads is not None else EngineLoads()
         self._prefill_pool = prefill_pool
         self._decode_pool = decode_pool
+        self._decode_uses_resident_kv = (
+            decode_pool.load_metric == METRIC_DECODE_RESIDENT_KV
+        )
+        self._max_session_keys = max_session_keys
         self._sessions = SessionTable(max_keys=max_session_keys)
         self._decode_sessions = SessionTable(max_keys=max_session_keys)
+        self._prefill_rehome_times: OrderedDict[str, float] = collections.OrderedDict()
+        self._decode_rehome_times: OrderedDict[str, float] = collections.OrderedDict()
         metric_names = set()
         for pool in (prefill_pool, decode_pool):
             metric_names.update(_expand_metric_names(pool.load_metric))
@@ -584,43 +914,119 @@ class SessionAffinityPolicy:
         # Pools currently routing to all engines because none is eligible.
         self._pools_failing_open: Set[str] = set()
 
+    @property
+    def decode_uses_resident_kv(self) -> bool:
+        return self._decode_uses_resident_kv
+
+    def _record_rehome_time(
+        self, table: OrderedDict[str, float], key: str, now: float
+    ) -> None:
+        table[key] = now
+        table.move_to_end(key)
+        if len(table) > self._max_session_keys:
+            table.popitem(last=False)
+
     def select(
         self,
         *,
         prefill_urls: List[str],
         decode_urls: List[str],
         routing_key: Optional[str],
+        est_tokens: float = 0.0,
+        req_count: float = 1.0,
     ) -> Tuple[PoolDecision, PoolDecision]:
         """Picks the prefill and decode engines of one request.
 
         Raises EngineOverloaded when either pool has no engine to take it. The
         routing key is pinned only when both pools accept the request.
         """
+        prev_prefill_pin = (
+            self._sessions.peek(routing_key) if routing_key is not None else None
+        )
+        prev_decode_pin = (
+            self._decode_sessions.peek(routing_key) if routing_key is not None else None
+        )
         prefill = self._select_pool(
             pool=self._prefill_pool,
             sessions=self._sessions,
+            rehome_times=self._prefill_rehome_times,
             urls=prefill_urls,
             routing_key=routing_key,
         )
         decode = self._select_pool(
             pool=self._decode_pool,
             sessions=self._decode_sessions,
+            rehome_times=self._decode_rehome_times,
             urls=decode_urls,
             routing_key=routing_key,
         )
+        # Update pins, working-set footprints, migration credits, and re-home
+        # cooldowns only after both pools accept the request (so 429s mutate
+        # nothing).
+        now = self.loads.clock()
         if routing_key is not None:
-            if self._prefill_pool.spillover_gate is not None and not (
-                self._prefill_pool.keep_pin_on_spill
-                and prefill.policy == POLICY_OVERLOADED
-            ):
-                self._sessions.pin(routing_key, prefill.engine)
-            if self._decode_pool.spillover_gate is not None and not (
+            if self._prefill_pool.spillover_gate is not None:
+                update_prefill_pin = not (
+                    self._prefill_pool.keep_pin_on_spill
+                    and prefill.policy == POLICY_OVERLOADED
+                )
+                if update_prefill_pin:
+                    self._sessions.pin(routing_key, prefill.engine)
+                    if (
+                        self._prefill_pool.rehome_cooldown_secs > 0.0
+                        and prev_prefill_pin is not None
+                        and prev_prefill_pin != prefill.engine
+                    ):
+                        self._record_rehome_time(
+                            self._prefill_rehome_times, routing_key, now
+                        )
+            update_decode_pin = not (
                 self._decode_pool.keep_pin_on_spill
                 and decode.policy == POLICY_OVERLOADED
-            ):
+            )
+            if self._decode_pool.spillover_gate is not None and update_decode_pin:
                 self._decode_sessions.pin(routing_key, decode.engine)
+                if (
+                    self._decode_pool.rehome_cooldown_secs > 0.0
+                    and prev_decode_pin is not None
+                    and prev_decode_pin != decode.engine
+                ):
+                    self._record_rehome_time(
+                        self._decode_rehome_times, routing_key, now
+                    )
         self.loads.record_dispatch(prefill.engine)
-        self.loads.record_dispatch(decode.engine)
+        if self._decode_uses_resident_kv:
+            tokens = max(0.0, float(est_tokens))
+            pending_tokens = tokens
+            if routing_key is not None:
+                prev_ws_eng, prev_ws_decayed = self.loads.get_session_footprint(
+                    routing_key
+                )
+                if decode.policy == POLICY_STICKY and prev_ws_eng == decode.engine:
+                    # Only count incremental growth in inter-poll pending so a
+                    # sticky turn's already-resident prefix is not double-counted.
+                    pending_tokens = max(0.0, tokens - prev_ws_decayed)
+                update_ws_engine = not (
+                    self._decode_pool.keep_pin_on_spill
+                    and decode.policy == POLICY_OVERLOADED
+                )
+                effective_tokens = self.loads.record_session_footprint(
+                    routing_key,
+                    decode.engine,
+                    tokens,
+                    update_engine=update_ws_engine,
+                )
+                if (
+                    self._decode_pool.spillover_gate is not None
+                    and prev_decode_pin is not None
+                    and prev_decode_pin != decode.engine
+                ):
+                    self.loads.record_rehome_credit(decode.engine, effective_tokens)
+            self.loads.record_dispatch(
+                decode.engine, req_count=req_count, est_tokens=pending_tokens
+            )
+        else:
+            self.loads.record_dispatch(decode.engine)
         return prefill, decode
 
     def _select_pool(
@@ -628,6 +1034,7 @@ class SessionAffinityPolicy:
         *,
         pool: PoolConfig,
         sessions: SessionTable,
+        rehome_times: OrderedDict[str, float],
         urls: List[str],
         routing_key: Optional[str],
     ) -> PoolDecision:
@@ -645,7 +1052,11 @@ class SessionAffinityPolicy:
 
         references = self._sample(pool=pool, candidates=candidates)
         rejection = self._gate_rejection(
-            pool=pool, pinned=pinned, references=references
+            pool=pool,
+            pinned=pinned,
+            references=references,
+            routing_key=routing_key,
+            rehome_times=rehome_times,
         )
         if rejection is None:
             return self._decision(
@@ -721,10 +1132,24 @@ class SessionAffinityPolicy:
         pool: PoolConfig,
         pinned: str,
         references: Tuple[EngineSample, ...],
+        routing_key: Optional[str] = None,
+        rehome_times: Optional[OrderedDict[str, float]] = None,
     ) -> Optional[str]:
         violation = self._guardrail_violation(pool=pool, url=pinned)
         if violation is not None:
             return f"guardrail:{violation[0]}"
+        if (
+            pool.rehome_cooldown_secs > 0.0
+            and not pool.keep_pin_on_spill
+            and routing_key is not None
+            and rehome_times is not None
+        ):
+            last_rehome = rehome_times.get(routing_key)
+            if (
+                last_rehome is not None
+                and (self.loads.clock() - last_rehome) < pool.rehome_cooldown_secs
+            ):
+                return None
         gate = pool.spillover_gate
         pinned_load = self.loads.get_effective(pinned, pool.load_metric)
         # Only spill against a peer that itself passes the pool's guardrails;
