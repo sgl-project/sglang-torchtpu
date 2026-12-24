@@ -19,6 +19,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     tiled_u_fold4,
     tiled_u_fold6,
     tiled_u_stream_halves,
+    tiled_y_stripe_rows,
     u_words,
     untiled_few_fold,
     untiled_u_fold,
@@ -619,10 +620,12 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
                 items += [("u_rsems", pltpu.SemaphoreType.DMA((2, tp)))]
             else:
                 items += [("u_rsems", pltpu.SemaphoreType.DMA((tp,)))]
-        if tp > 1 and vy >= 2 and Rc >= 32 and Rc % 8 == 0:
-            # 2-row (72 KiB) y_rs stripes for Rc == 32, scaling to 4 / 8 rows on larger Rc
-            # so stripe count stays <= 16 and every 8-row u_ag stripe lands on a boundary.
-            y_r_str = 2 if Rc <= 32 else (4 if Rc <= 64 else 8)
+        y_r_str = tiled_y_stripe_rows(c)
+        if tp > 1 and vy >= 2 and (y_r_str > 0 or (Rc >= 32 and Rc % 8 == 0)):
+            if y_r_str == 0:
+                # 2-row (72 KiB) y_rs stripes for Rc == 32, scaling to 4 / 8 rows on
+                # larger Rc so stripe count stays <= 16 and aligns with 8-row u_ag.
+                y_r_str = 2 if Rc <= 32 else (4 if Rc <= 64 else 8)
             items += [("y_rsems", pltpu.SemaphoreType.DMA((Rc // y_r_str,)))]
         if c.tiled_pair_y or c.pair_ag or c.pair_o_rs:
             # Slots 0..3: coll pair_ag (o_ag, pool, u, f); 4..5: pair_y;

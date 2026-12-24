@@ -71,6 +71,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     tiled_u_fold6,
     tiled_u_stream_halves,
     tiled_y_chip_perm,
+    tiled_y_stripe_rows,
     u_words,
     y_block_of_rank,
     y_rank_of_block,
@@ -1138,20 +1139,33 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             "y",
         )
 
-    # Stripe-pipelined y_rs -> combine on Rc >= 32 (R >= 256, >= 1.15 MiB/peer where y_rs
-    # saturates ICI past the end of experts; at Rc <= 16, single-block y_rs is already
-    # >95% hidden behind experts and extra stripe DMAs add issue/combine overhead).
-    # Uses 2-row (72 KiB) stripes at Rc == 32, scaling to 4 / 8 rows on larger Rc so
-    # stripe count stays <= 16 and every 8-row u_ag stripe aligns with a stripe boundary.
-    y_stripe_pipe = bool(
+    # All expert DMAs for this layer complete before y_rs/combine, so S["w2"][0]
+    # ([64, He] u32 = [8*K, He] f32, 8-row aligned) is free as yn staging for both
+    # INT8 and BF16 collective packing across Rc in {4, 6} and multiples of 8.
+    use_mxu_combine = bool(
         vy >= 2
-        and not use_pair_y
         and c.combine_loop
-        and c.tp == 8
-        and Rc >= 32
-        and Rc % 8 == 0
+        and R >= 32
+        and (Rc in (4, 6) or (Rc >= 8 and Rc % 8 == 0))
+        and K == 8
+        and He == 4096
+        and S["w2"].shape[1] >= 8 * K
+        and S["w2"].shape[2] >= He
+        and c.row_tile
+        and c.tiled_vmem_pads
     )
-    y_r_str = (2 if Rc <= 32 else (4 if Rc <= 64 else 8)) if y_stripe_pipe else Rc
+    # Stripe-pipelined y_rs -> combine:
+    # - Large buckets (Rc >= 32, R >= 256): overlaps >= 1.15 MiB/peer ICI payload.
+    # - Partial u_stream_h buckets with >= 1 dead rank (Rc in (6, 8), bs=9,10,13,14):
+    #   2-row (128 KiB) stripes so a dead rank's final remote group (g_=6, D2D partner)
+    #   delivers stripe 0 in ~0.30 us instead of stalling partner combine + all 7 peers' u_ag.
+    y_r_str_cfg = tiled_y_stripe_rows(c)
+    y_stripe_pipe = bool(
+        y_r_str_cfg > 0
+        and not use_pair_y
+        and (Rc >= 32 or (k.can_fuse_u_unpool and use_mxu_combine))
+    )
+    y_r_str = y_r_str_cfg if y_stripe_pipe else Rc
     y_n_stripes = Rc // y_r_str if y_stripe_pipe else 1
 
     def y_stripe_cp(owner, s):
@@ -2694,21 +2708,6 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 ).start()
 
     win = owner_window_rows(c)
-    # All expert DMAs for this layer complete before y_rs/combine, so S["w2"][0]
-    # ([64, He] u32 = [8*K, He] f32, 8-row aligned) is free as yn staging for both
-    # INT8 and BF16 collective packing across Rc in {4, 6} and multiples of 8.
-    use_mxu_combine = bool(
-        vy >= 2
-        and c.combine_loop
-        and R >= 32
-        and (Rc in (4, 6) or (Rc >= 8 and Rc % 8 == 0))
-        and K == 8
-        and He == 4096
-        and S["w2"].shape[1] >= 8 * K
-        and S["w2"].shape[2] >= He
-        and c.row_tile
-        and c.tiled_vmem_pads
-    )
 
     def _fill_wk_s(w0_row):
         if win <= LANE and K <= LANE:
@@ -2954,22 +2953,63 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     return sub_carry_
 
                 if u_stream_h:
+
+                    def _combine_half_rows(g_row0, n_r, s0):
+                        assert n_r % 2 == 0, f"expected even half rows, got {n_r}"
+                        if y_stripe_pipe:
+                            n_sub = n_r // y_r_str
+
+                            def _one_y_stripe(sub_s, sc_):
+                                s_y = s0 + sub_s
+
+                                @pl.when(my_live)
+                                def _():
+                                    cp = y_stripe_wait_cp(s_y)
+                                    for _ in range(c.tp - 1):
+                                        cp.wait_recv()
+
+                                sub0 = sub_s * y_r_str
+                                # Unroll the y_r_str (2) sub-rows inside each
+                                # rolled stripe so consecutive rows overlap
+                                # VMEM/VPU work without an inner loop barrier
+                                # while emitting only one wait_recv block.
+                                for s_off in range(y_r_str):
+                                    _combine_sub_row(g_row0, sub0 + s_off, 0)
+                                return sc_
+
+                            if n_sub == 1:
+                                _one_y_stripe(0, 0)
+                            else:
+                                jax.lax.fori_loop(0, n_sub, _one_y_stripe, 0)
+                        else:
+                            # Unroll 2 sub-rows per iteration (matching y_stripe_pipe)
+                            # so consecutive RMSNorm rsqrt/VPU chains overlap without
+                            # inner loop-latch drains on bs=8, 11, 12, 15, 16.
+                            n_pairs = n_r // 2
+
+                            def _one_pair(p, sc_):
+                                sub0 = p * 2
+                                _combine_sub_row(g_row0, sub0, 0)
+                                _combine_sub_row(g_row0, sub0 + 1, 0)
+                                return sc_
+
+                            if n_pairs == 1:
+                                _one_pair(0, 0)
+                            else:
+                                jax.lax.fori_loop(0, n_pairs, _one_pair, 0)
+
                     if Rc in (4, 8):
                         # Equal halves (2+2 rows -> 16+16 KiB for Rc==4; 4+4 rows ->
                         # 32+32 KiB for Rc==8): roll into one 2-iteration loop to avoid
                         # duplicating combine+pack bundles and VREG spills.
                         h_rows = Rc // 2
                         h_w = 512 if Rc == 4 else 1024
+                        h_stripes = h_rows // y_r_str if y_stripe_pipe else 0
 
                         def _combine_half(h, carry_):
                             h_row0 = h * h_rows
                             cs_u = pl.ds(pl.multiple_of(h * h_w, LANE), h_w)
-                            jax.lax.fori_loop(
-                                0,
-                                h_rows,
-                                lambda sub, sc: _combine_sub_row(h_row0, sub, sc),
-                                0,
-                            )
+                            _combine_half_rows(h_row0, h_rows, h * h_stripes)
                             _mxu_combine_group8_pack_u(
                                 w2_stage,
                                 S["wsel_v"],
@@ -2986,12 +3026,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         jax.lax.fori_loop(0, 2, _combine_half, 0)
                     else:
                         # Rc == 6: Half 0 (rows 0..3 -> 32 KiB) + Half 1 (rows 4..5 -> 16 KiB).
-                        jax.lax.fori_loop(
-                            0,
-                            4,
-                            lambda sub, sc: _combine_sub_row(0, sub, sc),
-                            0,
-                        )
+                        _combine_half_rows(0, 4, 0)
                         _mxu_combine_group8_pack_u(
                             w2_stage,
                             S["wsel_v"],
@@ -3003,12 +3038,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             fold_2x=True,
                         )
                         u_half_start(0)
-                        jax.lax.fori_loop(
-                            0,
-                            2,
-                            lambda sub, sc: _combine_sub_row(4, sub, sc),
-                            0,
-                        )
+                        _combine_half_rows(4, 2, 4 // y_r_str if y_stripe_pipe else 0)
                         _mxu_combine_group8_pack_u(
                             w2_stage,
                             S["wsel_v"],
