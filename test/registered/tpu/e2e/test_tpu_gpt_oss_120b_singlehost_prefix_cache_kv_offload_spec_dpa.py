@@ -46,7 +46,7 @@ LAUNCH_ENV = {
     "HICACHE_MEM_LAYOUT": "page_first_fused",
     "DISABLE_RADIX_CACHE": "0",
     "KV_OFFLOAD": "1",
-    "HICACHE_IO_BACKEND": "raiden",
+    "HICACHE_IO_BACKEND": "tpu-sync",
     "HICACHE_RATIO": str(HICACHE_RATIO),
     "HICACHE_WRITE_POLICY": "write_through",
     "ENABLE_CACHE_REPORT": "1",

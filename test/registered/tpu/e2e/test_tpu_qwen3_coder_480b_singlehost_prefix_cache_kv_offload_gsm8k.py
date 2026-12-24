@@ -79,7 +79,7 @@ LAUNCH_ENV = {
     # defaults it OFF.
     "DISABLE_RADIX_CACHE": "0",
     "KV_OFFLOAD": "1",
-    "HICACHE_IO_BACKEND": "raiden",
+    "HICACHE_IO_BACKEND": "tpu-sync",
     "HICACHE_RATIO": str(HICACHE_RATIO),
     # Write through on every prefill so the probe is already on host by the time the
     # fillers evict it. write_back would race that eviction and drop it instead.
