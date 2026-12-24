@@ -264,10 +264,10 @@ class TpuSchedulerExtension(SchedulerExtension):
             return adder_cls, {}
         from sglang_tpu.pp_chunk_scheduler import (
             TpuPipelinePrefillAdder,
-            pending_step_limit,
+            resolve_step_budget,
         )
 
-        step_limit = pending_step_limit(
+        cost, step_limit = resolve_step_budget(
             cost=self.chunk_cost,
             spread=self.chunk_spread,
             chunked_prefill_size=self.chunked_prefill_size,
@@ -279,7 +279,7 @@ class TpuSchedulerExtension(SchedulerExtension):
             tree_cache=tree_cache,
         )
         return TpuPipelinePrefillAdder, {
-            "cost": self.chunk_cost,
+            "cost": cost,
             "step_limit": step_limit,
         }
 

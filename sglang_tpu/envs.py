@@ -646,6 +646,12 @@ class TpuEnvs:
     # target also makes the quarter-step chunk floor count the tokens already in
     # the step.
     SGLANG_TPU_PP_CHUNK_TARGET_MS = EnvFloat(None)
+    # Comma-separated intermediate token buckets to omit from the PP dynamic
+    # chunk ladder (e.g. "7168" to avoid a non-monotone SparseCore/MoE gather
+    # cliff on Muse Spark PP8 where 7168 costs ~89.2 ms vs 8192's ~88.8 ms).
+    # Empty (default) preserves every granularity-aligned bucket. Must match
+    # across all PP ranks and cannot remove the minimum granule or top bucket.
+    SGLANG_TPU_PP_SKIP_BUCKETS = EnvStr("")
 
     # Compilation, kernels, sampling and profiling
     SGLANG_TPU_CHECK_RECOMPILATION = EnvBool(False)

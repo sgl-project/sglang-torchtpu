@@ -2,6 +2,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+import math
 from dataclasses import replace
 
 import pytest
@@ -392,6 +393,41 @@ def test_dynamic_chunks_use_resolved_defaults_and_exclude_decode(monkeypatch):
         assert uses_dynamic_chunks()
         get_context().override("test.no_chunks", chunked_prefill_size=-1)
         assert not uses_dynamic_chunks()
+
+
+@pytest.mark.parametrize(
+    "prefix_lens, extend_lens",
+    [
+        ([], []),
+        ([1000], [0]),
+        ([1000, 2000], [0, 0]),
+    ],
+)
+def test_batch_step_ms_empty_or_zero_tokens_is_zero(prefix_lens, extend_lens):
+    model = _model()
+    assert model.batch_step_ms(prefix_lens, extend_lens) == 0.0
+
+
+@pytest.mark.parametrize(
+    "prefix_lens, extend_lens, expected_bucket",
+    [
+        ([0], [16], 16),
+        ([0], [1000], 4096),
+        ([16384], [4096], 4096),
+        ([8192, 32768], [1024, 3000], 4096),
+        ([4096, 4096], [10000, 10000], 16384),
+    ],
+)
+def test_batch_step_ms_matches_step_ms_across_buckets(
+    prefix_lens, extend_lens, expected_bucket
+):
+    model = _model()
+    expected = model.step_ms(
+        expected_bucket,
+        sum(p * t for p, t in zip(prefix_lens, extend_lens)),
+        sum(t * t for t in extend_lens),
+    )
+    assert math.isclose(model.batch_step_ms(prefix_lens, extend_lens), expected)
 
 
 if __name__ == "__main__":

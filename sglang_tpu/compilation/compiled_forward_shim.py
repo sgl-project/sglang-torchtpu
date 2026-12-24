@@ -1613,16 +1613,24 @@ def build_bucketers(
         from sglang_tpu.pp_chunks import (
             chunk_buckets,
             chunk_granularity,
+            filter_chunk_buckets,
+            parse_skip_buckets,
         )
 
         granularity = chunk_granularity(get_schedule().page_size, max_t, True)
+        skip_buckets = parse_skip_buckets(
+            envs.SGLANG_TPU_PP_SKIP_BUCKETS.get(),
+            granularity=granularity,
+            max_tokens=max_t,
+        )
+        merged_buckets = filter_chunk_buckets(
+            token_bucketer.buckets + chunk_buckets(max_t, granularity) + [max_t],
+            skip_buckets,
+            max_tokens=max_t,
+        )
         token_bucketer = Bucketer(
             name="TokenBucketer",
-            buckets=sorted(
-                set(
-                    token_bucketer.buckets + chunk_buckets(max_t, granularity) + [max_t]
-                )
-            ),
+            buckets=merged_buckets,
         )
 
     # tpu_compile_bs is reconciled in resolution; read the resolved leaf.
