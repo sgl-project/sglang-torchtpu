@@ -358,6 +358,41 @@ def _validate_parallel(parallel, source: str) -> None:
         )
 
 
+# The pipeline terms a draft's pp scope overrides together. `_validate_parallel`
+# reads them only in the pp rank bound and the pp group width check.
+_PP_TERMS = frozenset(("pp_size", "pp_rank", "pp_group"))
+
+# Off by default; a backend turns it on (set_pp_override_fast_path).
+_PP_OVERRIDE_FAST_PATH = False
+
+
+def set_pp_override_fast_path(enabled: bool) -> None:
+    """Let an override of exactly the pp terms skip the full topology check
+    when the rest of the topology is unchanged since it last passed."""
+    global _PP_OVERRIDE_FAST_PATH
+    _PP_OVERRIDE_FAST_PATH = enabled
+
+
+def _is_topology_int(value) -> bool:
+    """What `_validate_parallel`'s ``read`` accepts: an int that is not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _pp_terms_pass(pp_size, pp_rank, pp_group) -> bool:
+    """`_validate_parallel`'s two pp checks, on the given values."""
+    if _is_topology_int(pp_rank) and _is_topology_int(pp_size):
+        if not 0 <= pp_rank < pp_size:
+            return False
+    if _is_topology_int(pp_size):
+        try:
+            built = getattr(pp_group, "world_size", _UNREADABLE)
+        except Exception:
+            return False
+        if _is_topology_int(built) and built != pp_size:
+            return False
+    return True
+
+
 class ParallelContext:
     """Parallel configuration, process ranks, and group handles.
 
@@ -367,12 +402,15 @@ class ParallelContext:
     overrides and configuration. Uninitialized runtime fields raise on read.
     """
 
-    __slots__ = ("_overrides", "_stamp", "_config")
+    __slots__ = ("_overrides", "_stamp", "_config", "_stamp_version", "_pp_memo")
 
     def __init__(self):
         self._overrides = {}  # scoped, restored when the `with` block exits
         self._stamp = {}  # permanent for the process, dropped by clear_stamp
         self._config = None  # parallel config bag, wired at publish
+        self._stamp_version = 0  # bumped on every stamp write
+        # `_non_pp_state()` when a pp-terms override last passed the full check.
+        self._pp_memo = None
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -423,6 +461,7 @@ class ParallelContext:
         if unknown:
             raise ValueError(f"unknown parallel field(s): {sorted(unknown)}")
         saved = dict(self._stamp)
+        self._stamp_version += 1
         self._stamp.update(values)
         try:
             _validate_parallel(self, "override_permanently")
@@ -432,12 +471,54 @@ class ParallelContext:
 
     def clear_stamp(self) -> None:
         """Drop every stamped name, ranks included."""
+        self._stamp_version += 1
         self._stamp.clear()
+
+    def _non_pp_state(self):
+        """Versions of every source a non-pp check of `_validate_parallel` reads,
+        or None when the config cannot be versioned."""
+        config = self._config
+        if config is not None and not isinstance(config, _ConfigBag):
+            return None
+        overrides = self._overrides
+        return (
+            config,
+            None if config is None else config._version,
+            self._stamp_version,
+            tuple(item for item in overrides.items() if item[0] not in _PP_TERMS)
+            if overrides
+            else (),
+        )
+
+    def _pp_override_proven(self, kwargs) -> bool:
+        """Whether the full check of this pp-terms override would pass: the non-pp
+        sources are the ones that passed last time, and the new pp values pass."""
+        memo = self._pp_memo
+        if memo is None:
+            return False
+        now = self._non_pp_state()
+        if now is None or now[0] is not memo[0] or now[1:3] != memo[1:3]:
+            return False
+        # Identity, not ==: True == 1, but the check rejects bools.
+        if len(now[3]) != len(memo[3]) or not all(
+            a[0] == b[0] and a[1] is b[1] for a, b in zip(now[3], memo[3])
+        ):
+            return False
+        return _pp_terms_pass(kwargs["pp_size"], kwargs["pp_rank"], kwargs["pp_group"])
 
     @contextmanager
     def override(self, **kwargs):
         """Temporarily force parallel values, restoring on exit. Validates keys and
         supports nesting."""
+        pp_terms_only = _PP_OVERRIDE_FAST_PATH and kwargs.keys() == _PP_TERMS
+        if pp_terms_only and self._pp_override_proven(kwargs):
+            saved = dict(self._overrides)
+            self._overrides.update(kwargs)
+            try:
+                yield self
+            finally:
+                self._overrides = saved
+            return
         unknown = set(kwargs) - _parallel_fields()
         if unknown:
             raise ValueError(f"unknown parallel field(s): {sorted(unknown)}")
@@ -448,6 +529,8 @@ class ParallelContext:
         except Exception:
             self._overrides = saved
             raise
+        if pp_terms_only:
+            self._pp_memo = self._non_pp_state()
         try:
             yield self
         finally:
@@ -845,6 +928,7 @@ class _ConfigBag:
         object.__setattr__(self, "_path", path)
         object.__setattr__(self, "_fields", {})  # {leaf: value}
         object.__setattr__(self, "_subs", {})  # {subname: _ConfigBag}
+        object.__setattr__(self, "_version", 0)  # bumped on every leaf write
 
     def __getattr__(self, name: str) -> Any:
         # Fallback only: real leaves/sub-bags resolve via __dict__ before this
@@ -869,6 +953,9 @@ class _ConfigBag:
         """Update the leaf map and traceable attribute, bypassing the write guard."""
         object.__getattribute__(self, "_fields")[name] = value
         object.__setattr__(self, name, value)
+        object.__setattr__(
+            self, "_version", object.__getattribute__(self, "_version") + 1
+        )
 
     def _set_sub(self, name: str, sub: _ConfigBag) -> None:
         """Register a nested bag in the lookup map and as a traceable attribute."""

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Optional
 
@@ -7,8 +8,11 @@ import torch
 
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.speculative.eagle_info import EagleDraftInput
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.speculative.draft_info import HostPaddedDraftInput
 from sglang_tpu.hooks.cpu_pinning import keep_off_main_core
+
+logger = logging.getLogger(__name__)
 
 
 class TpuAsyncCopyEvent:
@@ -107,6 +111,15 @@ class TPUAsyncCopyWorker:
 
     def __init__(self, copy_draft_tail: bool = False) -> None:
         self.copy_draft_tail = copy_draft_tail
+        # SGLANG_TPU_SYNC_DRAFT_TAIL_D2H: read once per worker; the tail copy blocks
+        # the copy thread, so a failed transfer raises into copy_done.synchronize()
+        # (query() reports a failed submission as done so its caller synchronizes and
+        # sees the error; KvFreeFence.on_forward_done synchronizes before releasing).
+        self.sync_draft_tail = (
+            copy_draft_tail and tpu_envs.SGLANG_TPU_SYNC_DRAFT_TAIL_D2H.get()
+        )
+        if self.sync_draft_tail:
+            logger.info("[tpu] site=sync_draft_tail_d2h used=True")
         self.device_module = torch.get_device_module("tpu")
         self.device_index = torch.accelerator.current_device_index()
         # TPU events track work by stream. Keep copy events from capturing
@@ -170,13 +183,18 @@ class TPUAsyncCopyWorker:
             # algorithms whose KV writes follow every copied tensor (see
             # supports_kv_free_fence). The returned copy stays referenced by
             # the submission future.
-            draft_tail = None if tail is None else tail.to("cpu", non_blocking=True)
+            draft_tail = (
+                None
+                if tail is None
+                else tail.to("cpu", non_blocking=not self.sync_draft_tail)
+            )
             if return_logprob:
                 _logprob_rows_to_host(result.logits_output)
             # A spec worker may report one tensor as both lengths; copy it once.
+            accept_lens = getattr(result, "accept_lens", None)
             shared_lens = (
-                result.accept_lens is not None
-                and result.block_accept_lens is result.accept_lens
+                accept_lens is not None
+                and getattr(result, "block_accept_lens", None) is accept_lens
             )
             if shared_lens:
                 result.block_accept_lens = None
