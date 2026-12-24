@@ -1415,13 +1415,28 @@ class TestDraftSwaOffloadRoundTrip(CustomTestCase):
         )
         receiver = DecodeDramVictimReceiver(ctx)
         receiver._admit_agreed_pushes()
-        # 3 host reads started: full, swa, and draft_swa.
+        # Sequential staging: admission starts FULL only (avoids simultaneous
+        # Full+SWA+DRAFT_SWA RDMA contention against live prefill->decode KV).
+        self.assertEqual(ch.start_host_read.call_count, 1)
+        self.assertFalse(ch.start_host_read.call_args_list[0].kwargs.get("swa"))
+        self.assertFalse(ch.start_host_read.call_args_list[0].kwargs.get("draft_swa"))
+
+        # Stage 1: FULL finishes -> starts SWA.
+        receiver.finish_agreed_landings()
+        self.assertEqual(receiver.stats["landed"], 0)
+        self.assertEqual(ch.start_host_read.call_count, 2)
+        self.assertTrue(ch.start_host_read.call_args_list[1].kwargs.get("swa"))
+
+        # Stage 2: SWA finishes -> starts DRAFT_SWA on rank 7.
+        receiver.finish_agreed_landings()
+        self.assertEqual(receiver.stats["landed"], 0)
         self.assertEqual(ch.start_host_read.call_count, 3)
         draft_call = ch.start_host_read.call_args_list[2]
         self.assertTrue(draft_call.kwargs.get("draft_swa"))
         self.assertEqual(draft_call.args[2], "10.0.0.1:7003")
         self.assertEqual(draft_call.args[3], [20, 21])
 
+        # Stage 3: DRAFT_SWA finishes -> lands push, restores all 3 metadata pools, acks.
         receiver.finish_agreed_landings()
         self.assertEqual(receiver.stats["landed"], 1)
         # 3 metadata restores including draft_swa.

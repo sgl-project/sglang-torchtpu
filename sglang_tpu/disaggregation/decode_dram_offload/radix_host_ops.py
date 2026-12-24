@@ -31,8 +31,16 @@ _SWA = ComponentType.SWA
 
 def prefix_radix_key(*, req: Any, num_tokens: int) -> RadixKey:
     """The tree key of the request's first ``num_tokens`` prompt tokens of KV."""
+    origin_ids = req.origin_input_ids
+    if isinstance(origin_ids, array) and origin_ids.typecode == "q":
+        return RadixKey(
+            token_ids=origin_ids,
+            extra_key=req.extra_key,
+            limit=num_tokens,
+            cache_salt=req.cache_salt,
+        )
     return RadixKey(
-        token_ids=array("q", req.origin_input_ids[:num_tokens]),
+        token_ids=array("q", origin_ids[:num_tokens]),
         extra_key=req.extra_key,
         cache_salt=req.cache_salt,
     )
@@ -69,7 +77,15 @@ def path_token_count(cache: Any, leaf: Any) -> int:
 
 def host_page_ids(host_pool: Any, indices: Any) -> List[int]:
     """The host page ids of the host KV ``indices``."""
-    return [int(p) for p in host_pool._to_page_ids(indices)]
+    page_ids = host_pool._to_page_ids(indices)
+    if (
+        isinstance(page_ids, torch.Tensor)
+        and page_ids.ndim == 1
+        and page_ids.dtype
+        in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+    ):
+        return page_ids.tolist()
+    return [int(p) for p in page_ids]
 
 
 def host_pages(
@@ -204,7 +220,12 @@ def insert_host_prefix(
     backup (``adopt_received_backups``), counted in ``stats``."""
     core = cache.tree_core
     full_pool = anchor_host_pool(cache)
-    hashes = _page_hashes(core, list(key.token_ids[: len(key)]), page_size)
+    # Avoid materializing up to 600k Python ints on all TP ranks when neither
+    # L3 storage nor an external cache linker keeps page hashes.
+    if core.enable_storage or core.enable_external_cache_linker:
+        hashes = _page_hashes(core, list(key.token_ids[: len(key)]), page_size)
+    else:
+        hashes = [""] * (len(key) // page_size)
     result = core.insert_host(core.root_node.id, key, indices, hashes)
     cache._apply_cache_actions(result.cache_actions)
     node_id = None if result.host_insert_dropped else result.inserted_host_node
@@ -457,17 +478,45 @@ def deepest_host_backed_path(
     too; with that path's host page ids and window page ids. (root, None, [])
     if there is none."""
     core = cache.tree_core
-    for node in _path_to_root(cache, core.node_by_id(node_id)):
-        pages = host_pages(cache, host_pool, node)
-        if pages:
-            window = window_host_pages(
-                cache,
-                swa_host_pool,
-                node,
-                tokens=len(pages) * page_size,
-                window_tokens=window_tokens,
-            )
-            if window is not None:
+    # Walk root -> node_id once and stop at the first node missing a settled
+    # FULL host copy: no descendant below it can have a complete backed path.
+    path_from_root = list(_path_to_root(cache, core.node_by_id(node_id)))[::-1]
+    backed_nodes: List[Any] = []
+    cumulative_tokens: List[int] = []
+    total_tokens = 0
+    for node in path_from_root:
+        data = node.component_data[_FULL]
+        if data.host_value is None or node.write_through_pending_id is not None:
+            break
+        total_tokens += len(node.key)
+        backed_nodes.append(node)
+        cumulative_tokens.append(total_tokens)
+
+    # Walk down from the deepest FULL-backed ancestor to find the deepest node
+    # whose SWA window is also whole in host RAM, converting FULL page ids once.
+    for idx in range(len(backed_nodes) - 1, -1, -1):
+        node = backed_nodes[idx]
+        if cumulative_tokens[idx] <= 0:
+            continue
+        window = window_host_pages(
+            cache,
+            swa_host_pool,
+            node,
+            tokens=cumulative_tokens[idx],
+            window_tokens=window_tokens,
+        )
+        if window is not None:
+            pages: List[int] = []
+            for ancestor in backed_nodes[: idx + 1]:
+                count = len(ancestor.key)
+                if count > 0:
+                    pages.extend(
+                        host_page_ids(
+                            host_pool,
+                            ancestor.component_data[_FULL].host_value[-count:],
+                        )
+                    )
+            if pages:
                 return node, pages, window
     return core.root_node, None, []
 

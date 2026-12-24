@@ -299,12 +299,37 @@ def _move_transferred_with_outcomes(
     return result
 
 
+def _is_busy_decode_queue_step(queue: DecodeTransferQueue, extension: Any) -> bool:
+    """Deterministic TP-lockstep check for whether this ``process_decode_queue``
+    iteration already runs polling or victim landing."""
+    will_act_fn = getattr(extension.landing, "will_act_next_step", None)
+    if callable(will_act_fn):
+        will_act = will_act_fn()
+        if isinstance(will_act, bool) and will_act:
+            return True
+    scheduler = getattr(queue, "scheduler", None)
+    if scheduler is None:
+        return False
+    polling_interval = getattr(scheduler, "polling_interval", None)
+    polling_count = getattr(scheduler, "polling_count", None)
+    if (
+        isinstance(polling_interval, int)
+        and polling_interval > 1
+        and isinstance(polling_count, int)
+    ):
+        return (polling_count + 1) % polling_interval == 0
+    return False
+
+
 def _resolve_deferred_releases(upstream: Callable, queue: DecodeTransferQueue) -> Any:
     """Wraps ``DecodeTransferQueue.resolve_deferred_releases``, run every
     decode iteration on every rank: drive the decode's end."""
     result = upstream(queue)
     extension = _extension(queue.tree_cache)
-    extension.source.settle_offers()
+    if _is_busy_decode_queue_step(queue, extension):
+        extension.source.settle_offers(allow_unpin=False)
+    else:
+        extension.source.settle_offers()
     extension.landing.advance()
     return result
 

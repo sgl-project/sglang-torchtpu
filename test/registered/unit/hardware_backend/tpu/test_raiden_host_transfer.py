@@ -98,6 +98,42 @@ class TestRaidenHostTransfer(RaidenHostTransferFixture, CustomTestCase):
         self.assertGreater(calls[0][1]["timeout_s"], 0)
         self.assertEqual(transfer.host_control_address("10.0.0.2"), "10.0.0.2:12345")
 
+    def test_dram_offload_parallelism_env_overrides_host_transfer_only(self) -> None:
+        """SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM caps host DRAM offload
+        RDMA threads without throttling KVCacheManager local H2D/D2H transfers."""
+        calls = []
+
+        def manager_factory(caches, **kwargs):
+            calls.append(kwargs)
+            return self.native
+
+        native_module = ModuleType("tpu_sync.api.torch.kv_cache_manager")
+        native_module.KVCacheManager = manager_factory
+        buffer = SimpleNamespace(shape=(8, 4), nbytes=64)
+        pool = SimpleNamespace(
+            layer_num=1,
+            start_layer=0,
+            page_size=64,
+            page_buffers=lambda: [buffer],
+        )
+        with (
+            patch.dict(sys.modules, {native_module.__name__: native_module}),
+            patch.dict(
+                "os.environ",
+                {
+                    "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM": "8",
+                    "SGLANG_TPU_DRAM_OFFLOAD_TRANSFER_PARALLELISM": "1",
+                },
+            ),
+        ):
+            transfer = RaidenKVTransfer(pool, num_host_pages=8)
+            transfer.start_read("recv", 12, "10.0.0.2:9000", [1, 3], [5, 6])
+        self.assertEqual(calls[0]["parallelism"], 8)
+        self.assertEqual(
+            self.native.started,
+            ("recv", 12, "10.0.0.2:9000", [1, 3], [5, 6], "host", 1),
+        )
+
 
 class TestHostControlPortRace(RaidenHostTransferFixture, CustomTestCase):
     """The native constructor binds the host pool's control port; a port picked

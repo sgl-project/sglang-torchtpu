@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, create_autospec, patch
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -1278,15 +1279,23 @@ class TestHybridWindowTravelsWithTheBranch(TestPushThenRecallBetweenTwoEngines):
         for _ in range(decode_dram_victim_receiver._CADENCE):
             self._decode_step(decode)
         self.assertEqual((d.host.used, d.swa_host.used), (len(session), window))
-        for pool, status in (
-            (d.host, "received"),
-            (d.swa_host, "received"),
-            (p.host, "sent"),
-            (p.swa_host, "sent"),
-        ):
-            pool.transfer.complete(status)
-        for _ in range(decode_dram_victim_receiver._CADENCE):
+        # Decode stages pool reads sequentially (FULL -> SWA) so multi-pool
+        # host TCP bursts do not contend with live decode traffic: admission
+        # starts FULL only, and SWA starts once FULL settles.
+        self.assertEqual(len(d.host.transfer.reads), 1)
+        self.assertEqual(len(d.swa_host.transfer.reads), 0)
+        stage_cadence = min(decode_dram_victim_receiver._CADENCE, 8)
+        d.host.transfer.complete("received")
+        p.host.transfer.complete("sent")
+        for _ in range(stage_cadence):
             self._decode_step(decode)
+        self.assertEqual(len(d.swa_host.transfer.reads), 1)
+        self.assertEqual(decode.landing.stats["landed"], 0)
+        d.swa_host.transfer.complete("received")
+        p.swa_host.transfer.complete("sent")
+        for _ in range(stage_cadence):
+            self._decode_step(decode)
+        self.assertEqual(decode.landing.stats["landed"], 1)
         self._deliver(d, p)
         self._prefill_step(prefill, [])
         self.assertEqual(prefill.push.stats["stored"], 1)
@@ -1534,6 +1543,230 @@ class TestDecodeQueueHooksExtra(DecodeQueueHooksFixture, CustomTestCase):
                 # A request can leave by abort while the queue is empty of work.
                 self.assertEqual(calls, ["pop", "release"])
                 upstream.assert_called_once_with(queue, "dst", {"b": False})
+
+
+@pytest.mark.parametrize(
+    ("raw_pages", "expected"),
+    [
+        pytest.param(
+            torch.tensor([3, 7, 11], dtype=torch.int32),
+            [3, 7, 11],
+            id="int32_tensor",
+        ),
+        pytest.param(
+            torch.tensor([1, 2, 9], dtype=torch.int64),
+            [1, 2, 9],
+            id="int64_tensor",
+        ),
+        pytest.param(torch.empty((0,), dtype=torch.int64), [], id="empty_tensor"),
+        pytest.param((4, 8, 12), [4, 8, 12], id="python_tuple"),
+        pytest.param(torch.tensor([2.0, 5.0]), [2, 5], id="float_tensor_fallback"),
+    ],
+)
+def test_host_page_ids_fast_path_and_fallbacks(raw_pages, expected) -> None:
+    pool = SimpleNamespace(_to_page_ids=lambda _idx: raw_pages)
+    result = radix_host_ops.host_page_ids(pool, "ignored")
+    assert result == expected
+    assert all(type(x) is int for x in result)
+
+
+@pytest.mark.parametrize(
+    ("cadence", "finish_on_admit_tick", "stagger_steps"),
+    [
+        pytest.param(64, False, 8, id="default_cadence_64_staggers"),
+        pytest.param(16, False, 8, id="cadence_16_staggers"),
+        pytest.param(8, True, 0, id="cadence_8_runs_both_on_cadence_tick"),
+        pytest.param(1, True, 0, id="cadence_1_runs_both_on_cadence_tick"),
+    ],
+)
+def test_victim_receiver_advance_staggers_admit_and_finish(
+    cadence: int, finish_on_admit_tick: bool, stagger_steps: int
+) -> None:
+    """When cadence > 8, admit and finish run on separate decode steps so
+    two Gloo + radix-tree rounds do not stack in one step."""
+    ctx = SimpleNamespace(
+        cache=None,
+        host_pool=None,
+        swa_host_pool=None,
+        draft_swa_host_pool=None,
+        window_tokens=0,
+        page_size=4,
+        channel=SimpleNamespace(clear_host_metadata=MagicMock()),
+        lockstep=None,
+    )
+    receiver = decode_dram_victim_receiver.DecodeDramVictimReceiver(ctx)
+    receiver._landings[("p0", 1)] = MagicMock()
+    events = []
+    with (
+        patch.object(
+            decode_dram_victim_receiver, "_landing_cadence", return_value=cadence
+        ),
+        patch.object(
+            receiver,
+            "_admit_agreed_pushes",
+            side_effect=lambda **kw: events.append((receiver._iterations, "admit")),
+        ),
+        patch.object(
+            receiver,
+            "finish_agreed_landings",
+            side_effect=lambda **kw: events.append((receiver._iterations, "finish")),
+        ),
+    ):
+        for _ in range(cadence):
+            receiver.advance()
+        if finish_on_admit_tick:
+            admit_tick_events = [kind for it, kind in events if it == cadence]
+            assert admit_tick_events == ["admit", "finish"]
+        else:
+            admit_tick = cadence - 6
+            assert admit_tick % 4 == 2
+            admit_tick_events = [kind for it, kind in events if it == admit_tick]
+            assert admit_tick_events == ["admit"]
+            finish_ticks = [it for it, kind in events if kind == "finish"]
+            assert finish_ticks
+            assert all(it % 4 == 2 and it != admit_tick for it in finish_ticks)
+            events.clear()
+            for _ in range(stagger_steps):
+                receiver.advance()
+            stagger_events = [(it, kind) for it, kind in events]
+            assert stagger_events == [(cadence + 6, "finish")]
+
+
+def test_offerer_unpin_cadence_polls_immediately_then_paces() -> None:
+    """settle_offers runs unpin_settled_host_offers immediately when closed
+    offers first await settlement, then paces repeat Gloo polls by
+    SGLANG_TPU_DECODE_OFFER_UNPIN_CADENCE while closing departed offers
+    unconditionally every step."""
+    from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer import (
+        DecodeDramPrefixOfferer,
+    )
+    from sglang_tpu.envs import envs as tpu_envs
+
+    ctx = SimpleNamespace(
+        channel=SimpleNamespace(
+            drain_host_reads=lambda: None,
+            host_prefix_pending=lambda _r: True,
+            release_prefix_offer=lambda _r: None,
+        ),
+        cache=SimpleNamespace(),
+        page_size=256,
+        host_pool=None,
+        swa_host_pool=None,
+        window_tokens=0,
+        lockstep=SimpleNamespace(),
+    )
+    transfer_q = SimpleNamespace(
+        queue=SimpleNamespace(items=lambda: []),
+        _deferred_releases={},
+    )
+    with tpu_envs.SGLANG_TPU_DECODE_OFFER_UNPIN_CADENCE.override(4):
+        offerer = DecodeDramPrefixOfferer(ctx, transfer_q)
+    unpin_calls = 0
+
+    def _fake_unpin():
+        nonlocal unpin_calls
+        unpin_calls += 1
+
+    offerer.unpin_settled_host_offers = _fake_unpin
+    offerer._released.add(101)
+
+    # Step 0 runs immediately; steps 1..3 are cadence-skipped; step 4 polls again.
+    offerer.settle_offers()
+    assert unpin_calls == 1
+    for _ in range(3):
+        offerer.settle_offers()
+    assert unpin_calls == 1
+    # Pausing at the due boundary defers the barrier until the next quiet step
+    # rather than skipping another full cadence.
+    offerer.settle_offers(allow_unpin=False)
+    assert unpin_calls == 1
+    offerer.settle_offers(allow_unpin=True)
+    assert unpin_calls == 2
+
+    # Once _released empties, the next departure polls immediately again.
+    offerer._released.clear()
+    offerer.settle_offers()
+    assert unpin_calls == 2
+    offerer._released.add(102)
+    offerer.settle_offers()
+    assert unpin_calls == 3
+
+
+def test_settle_offers_phase_stagger_avoids_polling_and_victim_collisions() -> None:
+    """Across 128 decode steps with polling_interval=4, cadence=64,
+    stage_cadence=8, and unpin_cadence=16, polling, victim_admit,
+    victim_finish, and settle_unpin never collide on the same step while
+    close_departed_offers still runs on every step."""
+    from sglang_tpu.disaggregation.decode_dram_offload import dram_offload_hooks
+    from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer import (
+        DecodeDramPrefixOfferer,
+    )
+    from sglang_tpu.disaggregation.decode_dram_offload.dram_offload_hooks import (
+        DecodeDramOffloadExtension,
+    )
+
+    cur_ops: list[str] = []
+    close_calls = 0
+
+    ctx = SimpleNamespace(
+        channel=SimpleNamespace(
+            drain_host_reads=lambda: None,
+            host_prefix_pending=lambda _r: False,
+            release_prefix_offer=lambda _r: None,
+        ),
+        cache=SimpleNamespace(),
+        page_size=256,
+        host_pool=None,
+        swa_host_pool=None,
+        window_tokens=0,
+        lockstep=SimpleNamespace(),
+    )
+    sched = SimpleNamespace(polling_count=0, polling_interval=4)
+    transfer_q = SimpleNamespace(
+        tree_cache="tree",
+        queue=SimpleNamespace(items=lambda: []),
+        _deferred_releases={},
+        scheduler=sched,
+    )
+    source = DecodeDramPrefixOfferer(ctx, transfer_q)
+    orig_close = source.close_departed_offers
+
+    def _tracked_close():
+        nonlocal close_calls
+        close_calls += 1
+        return orig_close()
+
+    source.close_departed_offers = _tracked_close
+    source.unpin_settled_host_offers = lambda: (
+        cur_ops.append("settle_unpin"),
+        source._released.clear(),
+    )
+    receiver = decode_dram_victim_receiver.DecodeDramVictimReceiver(ctx)
+    receiver._landings[("p", 1)] = object()
+    receiver._admit_agreed_pushes = lambda max_admit=1: cur_ops.append("victim_admit")
+    receiver.finish_agreed_landings = lambda max_finish=1: cur_ops.append(
+        "victim_finish"
+    )
+    extension = DecodeDramOffloadExtension(source=source, landing=receiver)
+
+    per_step_ops: list[list[str]] = []
+    with patch.object(dram_offload_hooks, "_extension", lambda _tc: extension):
+        for step in range(128):
+            cur_ops = []
+            dram_offload_hooks._resolve_deferred_releases(lambda _q: None, transfer_q)
+            sched.polling_count = (sched.polling_count + 1) % sched.polling_interval
+            if sched.polling_count % sched.polling_interval == 0:
+                cur_ops.append("polling")
+                source._released.add(step)
+            assert len(cur_ops) <= 1, f"Collision at step {step + 1}: {cur_ops}"
+            per_step_ops.append(cur_ops)
+
+    all_ops = [op for ops in per_step_ops for op in ops]
+    assert close_calls == 128
+    assert all_ops.count("polling") == 32
+    assert all_ops.count("victim_admit") == 2
+    assert all_ops.count("victim_finish") == 16
+    assert all_ops.count("settle_unpin") >= 31
 
 
 if __name__ == "__main__":
