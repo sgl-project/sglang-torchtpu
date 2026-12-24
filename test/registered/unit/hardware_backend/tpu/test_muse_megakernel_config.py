@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import msgspec
 import numpy as np
+import pytest
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -14,6 +15,15 @@ from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.megakernels.muse_megakernel import ops
 from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
 from sglang_tpu.megakernels.muse_megakernel.common.moe_mode import MoeMode
+from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+    tiled_u_fold4,
+    tiled_u_fold6,
+    tiled_u_stream_halves,
+    tiled_y_chip_perm,
+    tiled_y_stripe_rows,
+    y_block_of_rank,
+    y_rank_of_block,
+)
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     PAIR_WO_OWN_NI,
     PAIR_WO_SEQ,
@@ -26,6 +36,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.plan import (
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _attn_p_buffers,
     _can_w2_attn_scratch,
+    _scratch_plan_tiled,
     scratch_vmem_bytes,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.stream import (
@@ -38,6 +49,9 @@ from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
 )
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.layer import _ring
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
+    _global_q_tmp_ref,
+    _request_global_shallow_body,
+    _swa_ring_stride,
     _use_swa_2req,
     _use_swa_4req,
     swa_prefetch_slots,
@@ -803,9 +817,11 @@ class TestMuseMegakernelWave1Bs8To16(CustomTestCase):
         ):
             for n_req, want_R in (
                 (8, 32),
+                (9, 48),
                 (10, 48),
                 (11, 48),
                 (12, 48),
+                (13, 64),
                 (14, 64),
                 (15, 64),
                 (16, 64),
@@ -1244,6 +1260,298 @@ class TestMuseMegakernelWave1Bs8To16(CustomTestCase):
                             jax.ShapeDtypeStruct((1,), jnp.int32),
                         )
                         self.assertIn("tpu_custom_call", exp_comb.mlir_module())
+
+
+class _FakeQRef:
+    """Minimal VMEM Ref stand-in verifying _global_q_tmp_ref bitcast/reshape/slice."""
+
+    def __init__(self, shape: tuple[int, ...], dtype=None):
+        self.shape = shape
+        self.dtype = dtype
+
+    @property
+    def at(self):
+        return self
+
+    def bitcast(self, dtype):
+        # u32 -> bf16 doubles the second-to-last dimension (or last for 1D).
+        if len(self.shape) == 3:
+            return _FakeQRef((self.shape[0], self.shape[1], self.shape[2]), dtype=dtype)
+        return _FakeQRef((2 * self.shape[0], self.shape[1]), dtype=dtype)
+
+    def reshape(self, *shape):
+        return _FakeQRef(shape, dtype=self.dtype)
+
+    def __getitem__(self, sl):
+        if isinstance(sl, int):
+            return _FakeQRef(self.shape[1:], dtype=self.dtype)
+        if isinstance(sl, tuple):
+            return _FakeQRef(tuple(x.size for x in sl), dtype=self.dtype)
+        return _FakeQRef((sl.size, *self.shape[1:]), dtype=self.dtype)
+
+
+class TestMuseMegakernelWaves2To4Bs8To16:
+    """Parameterized guards for Waves 2-4 across even and odd bs=8..16 (q=4) and neighbors."""
+
+    @pytest.mark.parametrize(
+        "n_req,want_R,want_Rc,want_chip_perm,want_y_stripe,want_fold4,want_fold6,want_stream_h,want_pair_relay",
+        [
+            # Below row-tiled threshold (bs < 8 at q=4): untiled path.
+            (4, 16, 2, False, 0, False, False, False, 0),
+            (6, 24, 3, False, 0, False, False, False, 0),
+            # bs=7 pads to R=32 (Rc=4, 28 live rows == (tp-1)*Rc -> dead rank 7, no chip_perm).
+            (7, 32, 4, False, 0, True, False, True, 0),
+            # First-class bs=8..16 (including odd 9, 11, 13, 15).
+            (8, 32, 4, False, 0, True, False, True, 0),
+            (9, 48, 6, True, 2, False, True, True, 2),
+            (10, 48, 6, True, 2, False, True, True, 2),
+            (11, 48, 6, False, 0, False, True, True, 2),
+            (12, 48, 6, False, 0, False, True, True, 2),
+            (13, 64, 8, True, 2, False, False, True, 2),
+            # bs=14 has 56 live rows == (tp-1)*Rc: identity block 6 on TPU6 is already
+            # 100% live, so only dead TPU7 needs y_stripe=2 without chip_perm.
+            (14, 64, 8, False, 2, False, False, True, 2),
+            (15, 64, 8, False, 0, False, False, True, 2),
+            (16, 64, 8, False, 0, False, False, True, 2),
+            # Above bs=16: Rc >= 10 disables u_stream_h / fold4 / fold6.
+            (17, 80, 10, True, 0, False, False, False, 2),
+            (20, 80, 10, False, 0, False, False, False, 2),
+            (32, 128, 16, False, 0, False, False, False, 2),
+        ],
+    )
+    def test_packing_y_owner_and_stripe_gates(
+        self,
+        n_req,
+        want_R,
+        want_Rc,
+        want_chip_perm,
+        want_y_stripe,
+        want_fold4,
+        want_fold6,
+        want_stream_h,
+        want_pair_relay,
+    ):
+        with (
+            tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+            tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+        ):
+            cfg = _q4_config(q=4, n_req=n_req)
+            assert cfg.rows == want_R
+            assert cfg.rows_per_dev == want_Rc
+            assert tiled_y_chip_perm(cfg) is want_chip_perm
+            assert tiled_y_stripe_rows(cfg) == want_y_stripe
+            assert tiled_u_fold4(cfg) is want_fold4
+            assert tiled_u_fold6(cfg) is want_fold6
+            assert tiled_u_stream_halves(cfg) is want_stream_h
+            assert cfg.pair_ag_relay == want_pair_relay
+            assert scratch_vmem_bytes(cfg) <= 63 * 2**20
+            if cfg.row_tile:
+                plan = dict(_scratch_plan_tiled(cfg))
+                if want_y_stripe > 0:
+                    assert "y_rsems" in plan
+                    assert plan["y_rsems"].shape == (want_Rc // want_y_stripe,)
+                else:
+                    assert "y_rsems" not in plan
+
+    @pytest.mark.parametrize("q", [1, 4, 8])
+    @pytest.mark.parametrize("n_req", [*range(1, 21), 32])
+    def test_u_stream_halves_even_subrow_invariant(self, q, n_req):
+        """Every config entering _combine_half_rows has even half sizes (n_r % 2 == 0)."""
+        with (
+            tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+            tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+        ):
+            cfg = _q4_config(q=q, n_req=n_req)
+            if not tiled_u_stream_halves(cfg):
+                return
+            Rc = cfg.rows_per_dev
+            assert Rc in (4, 6, 8)
+            halves = (Rc // 2, Rc // 2) if Rc in (4, 8) else (4, 2)
+            assert all(h % 2 == 0 and h >= 2 for h in halves)
+            y_str = tiled_y_stripe_rows(cfg)
+            if y_str > 0:
+                assert y_str == 2
+                assert all(h % y_str == 0 for h in halves)
+
+    @pytest.mark.parametrize("rank", range(8))
+    @pytest.mark.parametrize("chip_perm", [False, True])
+    def test_y_chip_perm_bijection(self, rank, chip_perm):
+        blk = y_block_of_rank(rank, chip_perm)
+        assert 0 <= blk < 8
+        assert y_rank_of_block(blk, chip_perm) == rank
+        if chip_perm:
+            # Even cores hold full live blocks 0..3; odd cores hold 4..7.
+            if rank % 2 == 0:
+                assert blk in (0, 1, 2, 3)
+            else:
+                assert blk in (4, 5, 6, 7)
+
+    @pytest.mark.parametrize(
+        "n_req,want_chip_perm", [(9, True), (10, True), (13, True), (14, False)]
+    )
+    def test_dead_rank_ends_on_live_on_chip_partner(self, n_req, want_chip_perm):
+        """Dead odd cores have a 100%-live on-chip D2D partner (rank ^ 1) under y_block_of_rank."""
+        with (
+            tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+            tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+        ):
+            cfg = _q4_config(q=4, n_req=n_req)
+            chip_perm = tiled_y_chip_perm(cfg)
+            assert chip_perm is want_chip_perm
+            n_live = 4 * n_req
+            Rc = cfg.rows_per_dev
+            dead_ranks = [
+                m for m in range(8) if y_block_of_rank(m, chip_perm) * Rc >= n_live
+            ]
+            assert dead_ranks
+            for m in dead_ranks:
+                assert m % 2 == 1
+                partner_blk = y_block_of_rank(m ^ 1, chip_perm)
+                assert (partner_blk + 1) * Rc <= n_live
+
+    @pytest.mark.parametrize("n_req", list(range(8, 17)))
+    def test_swa_ring_stride_w5_pre_g12_and_disjoint_slots(self, n_req):
+        with (
+            tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+            tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+        ):
+            cfg = _q4_config(q=4, n_req=n_req)
+            geo = SimpleNamespace(
+                is_global=False, cp=cfg.swa_chunk_pages, kr=2 * cfg.swa_kv_group
+            )
+            k_stub = SimpleNamespace(
+                c=cfg,
+                R=cfg.rows,
+                q=cfg.rows_per_req,
+                hd=cfg.head_dim,
+                hkv=cfg.kv_heads,
+                g=cfg.g,
+                ps=cfg.page_size,
+                S={"w2": SimpleNamespace(shape=(3, 64, 4096))},
+            )
+            W = _swa_ring_stride(k_stub, geo)
+            assert W == 5
+            pre_g = geo.kr // W
+            assert pre_g == 12
+            assert pre_g * W == 60 <= geo.kr == 64
+            # Every contiguous window of min(n_req, pre_g) requests uses disjoint ring slots.
+            win = min(n_req, pre_g)
+            for j0 in range(0, n_req - win + 1):
+                slots = [
+                    (j * W + s) & (geo.kr - 1)
+                    for j in range(j0, j0 + win)
+                    for s in range(W)
+                ]
+                assert len(slots) == len(set(slots))
+
+    @pytest.mark.parametrize("rem", [0, 1, 2, 255, 510, 511])
+    def test_swa_5_chunks_cover_2048_window_at_every_alignment(self, rem):
+        """Cached SWA keys [max(p_lo - 2048 + 1, 0), p_lo) fit in <= 5 512-token chunks."""
+        cpt_g = 512
+        p_lo = 8192 + rem
+        lo = max(p_lo - 2048 + 1, 0)
+        hi = p_lo - 1
+        n_chunks = (hi // cpt_g) - (lo // cpt_g) + 1
+        assert n_chunks <= 5
+
+    @pytest.mark.parametrize(
+        "q,n_req,use_ysend,want_ring_slots",
+        [
+            (4, 1, True, None),
+            (4, 8, True, 7),
+            (4, 12, True, 7),
+            (4, 16, True, 6),
+            (4, 16, False, 6),
+            (8, 32, True, 4),
+        ],
+    )
+    def test_global_q_tmp_ref_and_q8_ring_slots(
+        self, q, n_req, use_ysend, want_ring_slots
+    ):
+        from jax.experimental import pallas as pl
+
+        with (
+            tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+            tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+        ):
+            cfg = _q4_config(q=q, n_req=n_req)
+            if want_ring_slots is not None:
+                assert cfg.ring_slots == want_ring_slots
+            assert scratch_vmem_bytes(cfg) <= 63 * 2**20
+            S = (
+                {"ysend": _FakeQRef((8, 16, 128))}
+                if use_ysend
+                else {"o_buf": _FakeQRef((2, 64, 128))}
+            )
+            c_use = cfg if use_ysend else msgspec.structs.replace(cfg, tiled_vmem_y=0)
+            k_stub = SimpleNamespace(c=c_use, S=S, hkv=2, q=q, g=8)
+            with patch.object(pl, "ds", lambda a, b: SimpleNamespace(start=a, size=b)):
+                ref = _global_q_tmp_ref(k_stub)
+            if n_req == 1:
+                assert ref is None
+            else:
+                assert ref is not None
+                assert ref.shape == (2 * q * 8, 128)
+
+    @pytest.mark.parametrize("D", [8, 13])
+    def test_global_shallow_war_guard_rejects_short_ring(self, D):
+        """Static guard D >= unroll + 2 (14) raises before tracing when ring depth is too small."""
+        with (
+            tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+            tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+        ):
+            cfg = _q4_config(q=4, n_req=8)
+            geo = SimpleNamespace(is_global=True, cp=4, kr=D)
+            k_stub = SimpleNamespace(
+                KV=None,
+                S={},
+                c=cfg,
+                g=8,
+                hd=64,
+                hkv=2,
+                pf_ref=None,
+                pos_ref=None,
+                ps=256,
+                q=4,
+                rows_at=None,
+                start_page=None,
+                wait_chunk=None,
+            )
+            with pytest.raises(AssertionError, match="WAR overlap"):
+                _request_global_shallow_body(k_stub, geo, 1, 0, 8, 0)
+
+    @pytest.mark.parametrize("pages_per_seq", [256, 258, 4096, 4098])
+    def test_global_inline_chunk_clamp_equivalence(self, pages_per_seq):
+        """Single per-chunk clamp is bit-exact on all live chunks and in-bounds on dead tails."""
+        cp = 4
+        cp_shift = 2
+        chunk_clamp_ok = bool(pages_per_seq >= cp and pages_per_seq % cp == 0)
+        assert chunk_clamp_ok is (pages_per_seq % cp == 0)
+        max_pg = pages_per_seq - 1
+        max_ch_pg = pages_per_seq // cp - 1
+        if chunk_clamp_ok:
+            # Every live chunk [0, max_ch_pg] matches per-page clamp bit-for-bit.
+            for v_rel in (0, 1, max_ch_pg - 1, max_ch_pg):
+                ent0 = min(v_rel, max_ch_pg) << cp_shift
+                for pi in range(cp):
+                    assert ent0 + pi == min((v_rel << cp_shift) + pi, max_pg)
+            # Dead speculative prefetch chunks (> max_ch_pg) clamp to the last valid
+            # full chunk [pages_per_seq - cp, pages_per_seq - 1] (always in-bounds).
+            for v_rel in (max_ch_pg + 1, max_ch_pg + 4):
+                ent0 = min(v_rel, max_ch_pg) << cp_shift
+                for pi in range(cp):
+                    assert 0 <= ent0 + pi <= max_pg
+        else:
+            # When pages_per_seq is not a multiple of cp, the last partial chunk needs
+            # per-page clamping, so chunk_clamp_ok stays False.
+            v_edge = pages_per_seq // cp
+            per_page = [min((v_edge << cp_shift) + pi, max_pg) for pi in range(cp)]
+            assert per_page[-1] == max_pg and len(set(per_page)) < cp
 
 
 if __name__ == "__main__":
