@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import time
 import traceback
 from contextlib import contextmanager
@@ -467,37 +466,22 @@ class SchedulerWeightUpdaterManager:
         )
         with self._observe_weight_load("plugin"):
             self.scheduler.wait_for_launched_forward()
-            prof_plugin = os.environ.get("TPU_DELTA_PROF") == "1"
             try:
                 weights = handler(context=context, payload=recv_req.payload)
                 error = None
             except Exception as e:
                 logger.exception("weight transport failed on this TP rank")
                 weights, error = [], f"TP rank {context.tp_rank}: {e}"
-            t_load0 = time.perf_counter() if prof_plugin else 0.0
             if error is None and weights:
                 loaded, message = self._load_into_selected_runners(
                     weights, recv_req.selector
                 )
                 if not loaded:
                     error = f"TP rank {context.tp_rank}: {message}"
-            t_load1 = time.perf_counter() if prof_plugin else 0.0
             # only TP rank 0 replies, so its reply must carry every rank's outcome
             success, message, counts = self._agree_across_tp_ranks(
                 error=error, count=len(weights)
             )
-            if prof_plugin:
-                t_agree1 = time.perf_counter()
-                load_s = t_load1 - t_load0
-                agree_s = t_agree1 - t_load1
-                if context.tp_rank in (0, context.tp_size - 1) or load_s >= 0.05:
-                    logger.info(
-                        "[plugin-wu-prof] tp=%d n=%d load=%.3fs agree=%.3fs",
-                        context.tp_rank,
-                        len(weights),
-                        load_s,
-                        agree_s,
-                    )
             if success:
                 if any(counts):
                     self._session = msgspec.structs.replace(
