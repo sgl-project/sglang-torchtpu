@@ -81,6 +81,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_DECODE_SKIP_GUARD_EVAL",
         # Pallas export static-arg cardinality warning (diagnostic only).
         "SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD",
+        # Startup cross-rank graph comparison; same executables.
+        "SGLANG_TPU_CHECK_RANK_INVARIANCE",
         # PD KV transfer, on the host.
         "SGLANG_RAIDEN_DYNAMIC_HOST_STAGING",
         "SGLANG_RAIDEN_HOST_POOL_GB",

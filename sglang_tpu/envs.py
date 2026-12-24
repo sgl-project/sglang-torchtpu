@@ -652,6 +652,11 @@ class TpuEnvs:
     # Also attribute eager compiles to sglang source lines. ~9 us per eager op.
     SGLANG_TPU_CHECK_RECOMPILATION_SITES = EnvBool(False)
     SGLANG_TPU_ALLOW_SPEC_RECOMPILE = EnvBool(False)
+    # Feed the TP rank to compiled graphs as a tensor input (vocab shard bounds,
+    # gather slots, rank slices) so every rank traces the same graph.
+    SGLANG_TPU_ENABLE_RANK_INVARIANT_GRAPHS = EnvBool(True)
+    # After warmup, compare the ranks' traced graphs: error, warn or off.
+    SGLANG_TPU_CHECK_RANK_INVARIANCE = EnvStr("error")
     # Serve input (prompt) logprobs on the compiled backend. Opt-in because it
     # is not free for anyone else: the compiled extend must return every prefill
     # row (CaptureHiddenMode.FULL), and capture_hidden_mode is part of the
