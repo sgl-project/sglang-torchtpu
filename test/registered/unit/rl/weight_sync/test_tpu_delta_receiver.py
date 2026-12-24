@@ -2414,10 +2414,10 @@ class TestTpuDeltaReceiver(CustomTestCase):
         release_h2d = threading.Event()
         orig_h2d = receiver._h2d_chunk
 
-        def _blocked_h2d(names: list[str]):
+        def _blocked_h2d(names: list[str], **kwargs: Any):
             entered_h2d.set()
             release_h2d.wait(timeout=5.0)
-            return orig_h2d(names)
+            return orig_h2d(names, **kwargs)
 
         install_err: list[BaseException] = []
         with patch.object(receiver, "_h2d_chunk", side_effect=_blocked_h2d):
@@ -3142,10 +3142,12 @@ def _tp_delta_multichunk_fail_worker(
             )
         real_h2d = receiver._h2d_chunk
 
-        def _failing_h2d(names: list[str]) -> list[tuple[str, torch.Tensor]]:
+        def _failing_h2d(
+            names: list[str], **kwargs: Any
+        ) -> list[tuple[str, torch.Tensor]]:
             if rank == 0 and "model.layers.2.small.weight" in names:
                 raise RuntimeError("rank 0 final h2d boom")
-            return real_h2d(names)
+            return real_h2d(names, **kwargs)
 
         with patch.object(receiver, "_h2d_chunk", side_effect=_failing_h2d):
             try:

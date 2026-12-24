@@ -2183,6 +2183,49 @@ class Qwen3_5ForCausalLM(nn.Module):
         )
 
 
+def _build_expert_params_lookup(
+    expert_params_mapping: list[tuple[str, str, int, str]],
+) -> tuple[dict[str, tuple[str, str, int, str]], list[tuple[str, str, int, str]]]:
+    """Index ``experts.<id>.<proj>.`` mappings for O(1) lookup, keeping non-matching entries as fallback."""
+    lookup: dict[str, tuple[str, str, int, str]] = {}
+    fallback: list[tuple[str, str, int, str]] = []
+    for mapping in expert_params_mapping:
+        weight_name = mapping[1]
+        parts = weight_name.split(".")
+        if (
+            len(parts) == 4
+            and parts[0] == "experts"
+            and parts[1].isdigit()
+            and parts[3] == ""
+            and weight_name not in lookup
+        ):
+            lookup[weight_name] = mapping
+        else:
+            fallback.append(mapping)
+    return lookup, fallback
+
+
+def _match_expert_mappings(
+    name: str,
+    is_fused_expert: bool,
+    expert_params_mapping: list[tuple[str, str, int, str]],
+    expert_params_lookup: dict[str, tuple[str, str, int, str]],
+    expert_params_fallback: list[tuple[str, str, int, str]],
+):
+    if is_fused_expert:
+        return expert_params_mapping
+    idx = name.find("experts.")
+    if idx == -1:
+        return expert_params_fallback
+    parts = name[idx:].split(".", 3)
+    if len(parts) >= 4 and parts[1].isdigit() and name.find("experts.", idx + 8) == -1:
+        hit = expert_params_lookup.get(f"experts.{parts[1]}.{parts[2]}.")
+        if hit is not None:
+            return (hit,) if not expert_params_fallback else expert_params_mapping
+        return expert_params_fallback
+    return expert_params_mapping
+
+
 class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
     def __init__(
         self,
@@ -2238,6 +2281,9 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                 if not self.enable_shared_expert_fusion
                 else num_experts + self.num_fused_shared_experts
             ),
+        )
+        expert_params_lookup, expert_params_fallback = _build_expert_params_lookup(
+            expert_params_mapping
         )
 
         # Skip loading extra parameters for GPTQ/modelopt models.
@@ -2383,7 +2429,13 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                 # Track if this is an expert weight to enable early skipping
                 is_expert_weight = False
 
-                for mapping in expert_params_mapping:
+                for mapping in _match_expert_mappings(
+                    name,
+                    is_fused_expert,
+                    expert_params_mapping,
+                    expert_params_lookup,
+                    expert_params_fallback,
+                ):
                     param_name, weight_name, expert_id, shard_id = mapping
                     if weight_name not in name:
                         continue
@@ -2835,6 +2887,9 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 else num_experts + self.num_fused_shared_experts
             ),
         )
+        expert_params_lookup, expert_params_fallback = _build_expert_params_lookup(
+            expert_params_mapping
+        )
 
         # Skip loading extra parameters for GPTQ/modelopt models.
         ignore_suffixes = (
@@ -2994,7 +3049,13 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 # Track if this is an expert weight to enable early skipping
                 is_expert_weight = False
 
-                for mapping in expert_params_mapping:
+                for mapping in _match_expert_mappings(
+                    name,
+                    is_fused_expert,
+                    expert_params_mapping,
+                    expert_params_lookup,
+                    expert_params_fallback,
+                ):
                     param_name, weight_name, expert_id, shard_id = mapping
                     if weight_name not in name:
                         continue
