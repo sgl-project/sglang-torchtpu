@@ -622,3 +622,48 @@ def test_masked_tile_roll_threshold_covers_swa_and_global(
     n_qc = bq_sz // bq_c_sz
     mask_loop_unroll = 4 if n_qc * num_kv_heads >= 32 else 0
     assert (mask_loop_unroll == 4) is expect_roll
+
+
+@pytest.mark.parametrize("window", [None, 2047, 2048])
+@pytest.mark.parametrize("sub_tokens,kc_m", [(64, 256), (128, 256), (128, 128)])
+@pytest.mark.parametrize(
+    "bq_base,c0,offset",
+    [
+        # Unaligned SWA left-window boundaries (exact -256 / -255 / -254 edges)
+        (0, 0, -2304),
+        (0, 256, -2304),
+        (256, 0, -2304),
+        (256, 256, -2304),
+        (256, 512, -2304),
+        # Exact off-by-1 window boundary: lo_base + window vs -(kc_m - 1)
+        (0, 0, -2302),
+        (0, 0, -2303),
+        (0, 0, -2048),
+        (0, 0, -2047),
+        # Exact off-by-1 causal boundary: lo_base vs sub_tokens
+        (0, 0, 63),
+        (0, 0, 64),
+        (0, 0, 127),
+        (0, 0, 128),
+        (128, 256, 0),
+        (128, 256, -1),
+        (384, 512, 0),
+        (384, 512, -1),
+        (896, 768, 256),
+    ],
+)
+def test_masked_subchunk_live_matches_exact_mask(
+    window, sub_tokens, kc_m, bq_base, c0, offset
+):
+    """_masked_subchunk_live is True iff any (q_rel, k_rel) in the sub-chunk is unmasked."""
+    q_idx = np.arange(sub_tokens)[:, None]
+    k_idx = np.arange(c0, c0 + kc_m)[None, :]
+    diff = q_idx - k_idx
+    lo_exact = offset - bq_base
+    exact = diff >= lo_exact
+    if window is not None:
+        exact = exact & (diff < lo_exact + window)
+    expected = bool(np.any(exact))
+    lo_base = jnp.int32(offset - bq_base + c0)
+    got = bool(transposed._masked_subchunk_live(lo_base, sub_tokens, kc_m, window))
+    assert got is expected

@@ -162,6 +162,48 @@ def _vt(v: jax.Array, kv_head: int, cfgs: configs.RpaConfigs) -> jax.Array:
 # stream kc=1024 key sub-chunks (1.0 MiB scores + 0.5 MiB probs).
 _NO_MAX_KEY_CHUNK_CAP = 1536
 
+# Key sub-chunk width for interleaved static-head masked tiles. At 256 query
+# lanes (bq_c_sz=32, 8 q-heads/kv-head), [256, 256] int32 q_kv_diff occupies
+# 256 KiB (64 VREG tiles) vs 1 MiB (256 VREG tiles) at bkv=1024, keeping the
+# shared causal/window mask live across both static KV heads without spilling.
+_MASKED_INTERLEAVE_KEY_CHUNK = 256
+
+# Toggle used by parity tests to compare the interleaved masked tile path
+# against the baseline per-head loop.
+_ENABLE_INTERLEAVED_MASKED_TILE = True
+
+
+def _masked_subchunk_live(
+    lo_base: jax.Array | int,
+    sub_tokens: int,
+    kc_m: int,
+    window: int | None,
+) -> jax.Array | bool:
+    """Return whether any (query, key) pair in a masked sub-chunk is unmasked.
+
+    Args:
+        lo_base: ``offset - bq_base + c0`` for query 0 of the sub-group and key
+            ``c0`` of the ``kc_m``-token key sub-chunk (all in tokens).
+        sub_tokens: Number of query tokens covered by the sub-group
+            (``count * bq_c_sz``).
+        kc_m: Number of key tokens in the sub-chunk (divides ``bkv``).
+        window: Optional sliding-window size in tokens, or ``None`` for causal
+            global attention.
+
+    Returns:
+        Boolean scalar predicate that is ``True`` iff at least one pair
+        ``(q_rel in [0, sub_tokens), k_rel in [c0, c0 + kc_m))`` satisfies
+        ``q_rel - k_rel >= offset - bq_base`` and (when ``window`` is set)
+        ``q_rel - k_rel < offset - bq_base + window``.
+        Causal extremum: ``q_rel = sub_tokens - 1, k_rel = c0`` ->
+        ``lo_base < sub_tokens``. Window extremum: ``q_rel = 0, k_rel = c0 + kc_m - 1`` ->
+        ``lo_base + window > -(kc_m - 1)``.
+    """
+    live = lo_base < sub_tokens
+    if window is not None:
+        live = jnp.logical_and(live, lo_base + window > -(kc_m - 1))
+    return live
+
 
 def _key_chunk_size(bkv: int, cap: int = _NO_MAX_KEY_CHUNK_CAP) -> int:
     """Largest divisor of ``bkv`` not exceeding ``cap`` (keys per QK/PV sub-chunk).
@@ -225,13 +267,12 @@ def tile(
     # The scores are bf16: an f32 minimum would round to -inf (exp2 of -inf - -inf).
     mask_value = max(cfgs.model.mask_value, float(jnp.finfo(jnp.bfloat16).min))
 
-    q_kv_diff = None
-    if apply_mask:
-        kv_iota = lax.broadcasted_iota(jnp.int32, (bkv, lanes), 0)
-        q_iota = lax.broadcasted_iota(jnp.int32, (bkv, lanes), 1) // heads
-        q_kv_diff = q_iota - kv_iota
-
     if not cfgs.serve.no_max:
+        q_kv_diff = None
+        if apply_mask:
+            kv_iota = lax.broadcasted_iota(jnp.int32, (bkv, lanes), 0)
+            q_iota = lax.broadcasted_iota(jnp.int32, (bkv, lanes), 1) // heads
+            q_kv_diff = q_iota - kv_iota
         assert q_rows is None
         _tile_shifted(
             step,
@@ -332,6 +373,110 @@ def tile(
                         run_head_chunks(h, base_lanes + tail2_off * lanes, 1)
 
         return
+
+    # Interleave 2 static KV heads on masked tiles (both rolled full-Q and
+    # grouped partial-Q) with a compact [kc_m, lanes] diff tensor. Computing
+    # each mask once and sharing it immediately across both KV heads eliminates
+    # duplicate mask VPU work and cross-head VREG spills. On full-Q tiles
+    # (count=4, 128 queries), guarding each kc_m=256 key sub-chunk with
+    # pl.when(live) skips all-masked sub-chunks (exact +0 because
+    # exp2(bf16(mask_value)) == 0.0) on unaligned SWA and diagonal global tiles;
+    # on grouped partial-Q tiles (count=2, 64 queries), keeping the 4 key
+    # sub-chunks in one straight-line block avoids per-subchunk branch drain
+    # and extra acc_ref VMEM round-trips.
+    if (
+        _ENABLE_INTERLEAVED_MASKED_TILE
+        and apply_mask
+        and (grouped or (mask_loop_unroll and n_qc > 1))
+        and vt_ref is None
+        and bkv % 128 == 0
+        and cfgs.model.num_kv_heads == 2
+    ):
+        num_kv_heads = cfgs.model.num_kv_heads
+        kc_m = math.gcd(bkv, _MASKED_INTERLEAVE_KEY_CHUNK)
+        assert kc_m % 128 == 0, kc_m
+        assert lanes == cfgs.bq_c_sz * heads, (lanes, cfgs.bq_c_sz, heads)
+        assert group_tokens == per_group * cfgs.bq_c_sz, (
+            group_tokens,
+            per_group,
+            cfgs.bq_c_sz,
+        )
+        kv_iota_m = lax.broadcasted_iota(jnp.int32, (kc_m, lanes), 0)
+        q_iota_m = lax.broadcasted_iota(jnp.int32, (kc_m, lanes), 1) // heads
+        diff_m = q_iota_m - kv_iota_m
+        kqs = [_kq(k, h, cfgs) for h in range(num_kv_heads)]
+        vts = [_vt(v, h, cfgs) for h in range(num_kv_heads)]
+        window = cfgs.model.sliding_window
+        skip_dead_subchunks = not grouped
+
+        def run_masked_sub(bq_base, base_lanes, count):
+            sub_tokens = count * cfgs.bq_c_sz
+            for c0 in range(0, bkv, kc_m):
+                lo_base = offset - bq_base + c0
+
+                def body_c0(c0=c0, lo_base=lo_base):
+                    for j in range(count):
+                        lo = lo_base - j * cfgs.bq_c_sz
+                        mask = diff_m >= lo
+                        if window is not None:
+                            mask = jnp.logical_and(mask, diff_m < lo + window)
+                        lane0 = pl.multiple_of(base_lanes + j * lanes, lanes)
+                        cs = pl.ds(lane0, lanes)
+                        for h in range(num_kv_heads):
+                            qt = qt_ref[h, :, cs]
+                            s = lax.dot_general(
+                                kqs[h][:, c0 : c0 + kc_m],
+                                qt,
+                                (((0,), (0,)), ((), ())),
+                                preferred_element_type=jnp.float32,
+                            ).astype(jnp.bfloat16)
+                            s = jnp.where(mask, s, mask_value)
+                            p = jnp.exp2(s)
+                            part = lax.dot_general(
+                                vts[h][:, c0 : c0 + kc_m],
+                                p,
+                                (((1,), (0,)), ((), ())),
+                                preferred_element_type=jnp.float32,
+                            )
+                            acc_ref[h, :, cs] = acc_ref[h, :, cs] + part
+
+                if skip_dead_subchunks:
+                    pl.when(_masked_subchunk_live(lo_base, sub_tokens, kc_m, window))(
+                        body_c0
+                    )
+                else:
+                    body_c0()
+
+        if grouped:
+            live_groups = jnp.clip(
+                (q_rows + group_tokens - 1) // group_tokens, 1, n_groups
+            )
+            sub = math.gcd(per_group, 2)
+            sub_tokens = sub * cfgs.bq_c_sz
+            sub_lanes = sub * lanes
+
+            def run_grp(i, carry):
+                run_masked_sub(i * sub_tokens, i * sub_lanes, sub)
+                return carry
+
+            lax.fori_loop(0, live_groups * (per_group // sub), run_grp, 0)
+        else:
+            sub = math.gcd(n_qc, mask_loop_unroll)
+            sub_tokens = sub * cfgs.bq_c_sz
+            sub_lanes = sub * lanes
+
+            def run_full(i, carry):
+                run_masked_sub(i * sub_tokens, i * sub_lanes, sub)
+                return carry
+
+            lax.fori_loop(0, n_qc // sub, run_full, 0)
+        return
+
+    q_kv_diff = None
+    if apply_mask:
+        kv_iota = lax.broadcasted_iota(jnp.int32, (bkv, lanes), 0)
+        q_iota = lax.broadcasted_iota(jnp.int32, (bkv, lanes), 1) // heads
+        q_kv_diff = q_iota - kv_iota
 
     for kv_head in range(cfgs.model.num_kv_heads):
         kq = _kq(k, kv_head, cfgs)
