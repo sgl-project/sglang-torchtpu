@@ -6,7 +6,8 @@
 Candidate sources score the paged cache densely and also publish each query's
 best token blocks. Candidate consumers gather their request unions once with
 ``prepare_candidate_keys`` and score only those blocks with
-``fp8_gathered_mqa_logits``. Dense scoring and top-k are the shared
+``fp8_gathered_mqa_logits`` (or fuse TensorCore top-k via
+``fp8_gathered_mqa_topk``). Dense scoring and top-k are the shared
 ``sglang_tpu.kernels.index_selection.selection``.
 """
 
@@ -18,6 +19,7 @@ import jax.numpy as jnp
 from sglang_tpu.kernels import scheduling_group
 from sglang_tpu.kernels.index_selection import sparsecore_topk
 from sglang_tpu.kernels.index_selection.block_topk import ordered_bits
+from sglang_tpu.kernels.index_selection.fp8.fused_topk import candidate_byte_table
 from sglang_tpu.kernels.index_selection.fp8.tuned import PACKED_FP8_MQA_CONFIG
 from sglang_tpu.kernels.index_selection.selection import (
     TileBlocks,
@@ -31,10 +33,13 @@ from sglang_tpu.models.deepseek_v41.kernels.index_candidates.candidates import (
 )
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.publication import (
     publish_candidate_blocks,
+    publish_candidate_blocks_from_maxima,
+    publish_sparsecore_long,
 )
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.sparse import (
     candidate_windows,
     fp8_gathered_mqa_logits,
+    fp8_gathered_mqa_topk,
 )
 
 
@@ -200,6 +205,7 @@ def select_indices_and_blocks(
     *,
     query_start_loc: jax.Array | None = None,
     page_stride: int | None = None,
+    compact: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Score the paged cache densely and optionally publish candidate blocks."""
     dense = functools.partial(
@@ -216,6 +222,7 @@ def select_indices_and_blocks(
         score_width,
         query_start_loc=query_start_loc,
         page_stride=page_stride,
+        compact=compact,
     )
     if not candidate_write or candidates.shape[1] * block_size >= score_width:
         return dense(), candidates
@@ -228,6 +235,17 @@ def select_indices_and_blocks(
             count=candidates.shape[1],
             block_size=block_size,
             unordered=unordered,
+        ),
+        rows_from_maxima=functools.partial(
+            publish_candidate_blocks_from_maxima,
+            count=candidates.shape[1],
+            block_size=block_size,
+            unordered=unordered,
+        ),
+        rows_from_maxima_long=functools.partial(
+            publish_sparsecore_long,
+            count=candidates.shape[1],
+            block_size=block_size,
         ),
     )
     return dense(blocks)
@@ -258,6 +276,16 @@ def prepare_candidate_keys(
     )
 
 
+def _branch_free_consumers(rows: int) -> bool:
+    """Whether consumer layers' prepared-candidate select runs with no
+    conditional (read at trace time): decode / verify programs only (at most
+    IDX_MAXIMA_MAX_ROWS rows), since a short extend batch would otherwise pay a
+    whole discarded scoring pass."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return 0 < rows <= tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
+
+
 def select_from_prepared_candidates(
     q: jax.Array,
     weights: jax.Array,
@@ -278,6 +306,26 @@ def select_from_prepared_candidates(
         )
         return jnp.where(ids < lengths[:, None], ids, -1)
 
+    if _branch_free_consumers(q.shape[0]):
+        # No conditional: a short batch scores an empty view (zero lengths and
+        # zero block spans, so no candidate window opens; its result is
+        # discarded), a long one gets the normal inputs.
+        is_short = jnp.max(lengths) <= topk
+        view = gathered_candidates._replace(
+            block_spans=jnp.where(is_short, 0, gathered_candidates.block_spans)
+        )
+        scored = _score_and_select_candidates(
+            q,
+            weights,
+            jnp.where(is_short, 0, lengths),
+            view,
+            topk,
+            candidate_block_size,
+            unordered,
+            context_width,
+        )
+        return jnp.where(is_short, short(), scored)
+
     return jax.lax.cond(
         jnp.max(lengths) <= topk,
         short,
@@ -291,4 +339,86 @@ def select_from_prepared_candidates(
             unordered,
             context_width,
         ),
+    )
+
+
+def _score_and_select_fused(
+    q, weights, lengths, gathered_candidates, topk, block, context_width, tables
+):
+    """``_score_and_select_candidates`` with the top-k fused into the scorer
+    (one call for all rows); IDs come back valid-ascending then -1, ties at
+    the k-th score resolved by lowest column index (matching both
+    ``sparsecore_topk`` and ``lax.top_k``)."""
+    keys, block_ids, offsets, valid_queries, block_spans = gathered_candidates
+    capacity = block_ids.shape[1] * block
+    k = min(topk, context_width, capacity)
+    lengths = jnp.where(valid_queries, jnp.clip(lengths, 0, context_width), 0)
+    windows = candidate_windows(block_ids, block_spans, lengths, block)
+    if tables is None:
+        tables = candidate_byte_table(block_ids, block)
+    selected = fp8_gathered_mqa_topk(
+        q,
+        keys,
+        weights.astype(jnp.float32),
+        windows,
+        tables,
+        query_start_loc=offsets,
+        output_width=capacity,
+        k=k,
+        block=block,
+        tie_order=None,
+    )
+    return jnp.pad(
+        selected, ((0, 0), (0, min(topk, context_width) - k)), constant_values=-1
+    )
+
+
+def select_fp8_prepared_topk(
+    q: jax.Array,
+    weights: jax.Array,
+    lengths: jax.Array,
+    gathered_candidates: tuple[jax.Array, ...],
+    topk: int,
+    candidate_block_size: int,
+    context_width: int,
+    tables: jax.Array | None = None,
+) -> jax.Array:
+    """``select_from_prepared_candidates`` (unordered) with TensorCore top-k
+    fused into ``fp8_gathered_mqa_topk``: no score buffer, SparseCore top-k, or
+    sort. IDs are valid-ascending then -1, matching ``compact_ids``."""
+    gathered_candidates = PreparedCandidates(*gathered_candidates)
+    lengths = jnp.where(gathered_candidates.valid_queries, lengths, 0)
+
+    def short():
+        ids = jnp.broadcast_to(
+            jnp.arange(min(topk, context_width), dtype=jnp.int32),
+            (q.shape[0], min(topk, context_width)),
+        )
+        return jnp.where(ids < lengths[:, None], ids, -1)
+
+    def scored(lengths, view):
+        return _score_and_select_fused(
+            q,
+            weights,
+            lengths,
+            view,
+            topk,
+            candidate_block_size,
+            context_width,
+            tables,
+        )
+
+    if _branch_free_consumers(q.shape[0]):
+        is_short = jnp.max(lengths) <= topk
+        view = gathered_candidates._replace(
+            block_spans=jnp.where(is_short, 0, gathered_candidates.block_spans)
+        )
+        return jnp.where(
+            is_short, short(), scored(jnp.where(is_short, 0, lengths), view)
+        )
+
+    return jax.lax.cond(
+        jnp.max(lengths) <= topk,
+        short,
+        lambda: scored(lengths, gathered_candidates),
     )

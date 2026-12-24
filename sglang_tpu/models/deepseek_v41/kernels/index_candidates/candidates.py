@@ -3,7 +3,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Prepare and gather packed FP8 candidate caches for cross-layer reuse."""
 
-from typing import NamedTuple
+from collections.abc import Callable
+from typing import NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -19,6 +20,7 @@ from sglang_tpu.kernels.index_selection.fp8.pages import (
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.tuned import (
     PAGED_MQA_GATHER_CONFIG,
 )
+from sglang_tpu.pallas_export import get_tpu_info_or_none
 
 # Candidate block sizes the SparseCore gather supports; see PAGED_MQA_GATHER_CONFIG.
 SPARSE_CANDIDATE_BLOCK_SIZES = tuple(PAGED_MQA_GATHER_CONFIG)
@@ -148,11 +150,6 @@ def prepare_candidate_metadata(
     blocks_per_packed_page = _blocks_per_page(TOKENS_PER_ROW, block)
     tokens = candidates.shape[0]
     valid = (requests >= 0) & (requests < pages.shape[0])
-    if not ascending:
-        # The SparseCore kernel takes ascending rows with -1 suffix padding.
-        limit = jnp.iinfo(jnp.int32).max
-        candidates = jnp.sort(jnp.where(candidates >= 0, candidates, limit), axis=-1)
-        candidates = jnp.where(candidates == limit, -1, candidates)
 
     rows = jnp.arange(tokens, dtype=jnp.int32)
     boundary = requests[1:] != requests[:-1]
@@ -185,6 +182,8 @@ def prepare_candidate_metadata(
         width=width,
         cache_pages=cache_pages,
         page_size=page_size,
+        ascending=ascending,
+        _groups=groups,
     )
 
     member = rows - offsets[groups]
@@ -213,7 +212,7 @@ def prepare_candidate_metadata(
     )
 
 
-def canonical_candidate_blocks(
+def _bitmap_candidate_blocks(
     candidates: jax.Array,
     table: jax.Array,
     offsets: jax.Array,
@@ -223,50 +222,31 @@ def canonical_candidate_blocks(
     width: int,
     cache_pages: int,
     page_size: int = TOKENS_PER_ROW,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Deduplicate and partition each query pair into A-only/shared/B-only blocks.
+    ascending: bool = True,
+) -> tuple[jax.Array, jax.Array, jax.Array] | None:
+    """SparseCore bitmap deduplication and A-only/shared/B-only partitioning.
 
-    Each query of a pair marks its blocks in its own bitmap of blocks / 32
-    words. A's blocks split by B's bits into A-only and shared, and B's by A's
-    into B-only, so the work scales with the candidate count, not the width.
-
-    Args:
-        candidates: [queries, per_query] logical block IDs. Rows ascend with
-            -1 suffix padding, as candidate publication emits them, so repeats
-            are adjacent.
-        table: [requests, max_pages_per_request] physical page table.
-        offsets: Pair g owns queries [offsets[g], offsets[g + 1]).
-        requests: [queries] request IDs; queries of invalid requests get no
-            blocks.
-        block: Tokens per candidate block; page_size // block is a power of two.
-        width: Logical token range upper bound.
-        cache_pages: Physical cache page count.
-        page_size: Tokens per cache page.
-
-    Returns:
-        Per-query windows [queries, per_query] (A: A-only then shared; B:
-        shared then B-only), per-pair physical union [pairs, 2 * per_query]
-        (A-only, shared, B-only) and per-pair [A-only, shared, B-only] counts.
-        Segments ascend; invalid IDs and padding are -1. Rows of trailing
-        empty pairs remain unset.
+    Returns ``None`` when alignment or subcore VMEM limits require the chunked
+    histogram or host XLA fallback.
     """
-    sc = plsc.get_sparse_core_info()
+    target = get_tpu_info_or_none()
+    if target is None or target.sparse_core is None:
+        return None
+    sc = target.sparse_core
     lanes, units = sc.num_lanes, sc.num_cores * sc.num_subcores
-    alignment = pltpu.get_tpu_info().num_lanes
+    alignment = target.num_lanes
     unroll = alignment // lanes
     # TODO: retry 2 on libtpu > 0.0.50; it gave wrong windows with correct counts.
     classify_unroll = 4
     tokens, per_query = candidates.shape
     pairs = offsets.shape[0] - 1
     blocks = pl.cdiv(width, block)
-    per_page = _blocks_per_page(page_size, block)
+    if page_size < block or page_size % block:
+        return None
+    per_page = page_size // block
     shift = per_page.bit_length() - 1
     if per_query % alignment or per_page & (per_page - 1):
-        raise NotImplementedError(
-            f"Candidate metadata needs {alignment}-aligned candidate rows and "
-            f"page_size // block a power of two; got per_query={per_query}, "
-            f"block={block}, page_size={page_size}"
-        )
+        return None
     shr = lax.shift_right_logical
     table = jnp.pad(
         table, ((0, 0), (0, -table.shape[1] % alignment)), constant_values=-1
@@ -297,10 +277,11 @@ def canonical_candidate_blocks(
     )
     # Keep half of subcore VMEM free for compiler temporaries and alignment.
     if 4 * sum(words.values()) > sc.vmem_capacity_bytes // 2:
-        raise ValueError(
-            f"Candidate metadata for {tokens} queries at width {width} exceeds "
-            "SparseCore VMEM; lower max_num_batched_tokens"
-        )
+        return None
+    if not ascending:
+        limit = jnp.iinfo(jnp.int32).max
+        candidates = jnp.sort(jnp.where(candidates >= 0, candidates, limit), axis=-1)
+        candidates = jnp.where(candidates == limit, -1, candidates)
     id_slot, a_slot, b_slot, union_slot = (
         words[name] // 2 for name in ("ids", "window_a", "window_b", "union")
     )
@@ -595,6 +576,546 @@ def canonical_candidate_blocks(
 
     candidate_block_ids, physical_block_ids, owners = kernel(candidates, table, control)
     return candidate_block_ids, physical_block_ids, owners[:, :3]
+
+
+_HISTOGRAM_CHUNK = 16384  # blocks per presence-histogram pass (64 KiB per query)
+
+
+def _metadata_scratch_words(
+    target,
+    queries: int,
+    per_query: int,
+    blocks: int,
+    table_columns: int,
+) -> int:
+    sc = target.sparse_core
+    assert sc is not None
+    alignment = target.num_lanes
+
+    def aligned(size):
+        return pl.cdiv(size, alignment) * alignment
+
+    return (
+        queries * aligned(blocks)
+        + aligned(table_columns)
+        + 4 * (aligned(queries * per_query) + sc.num_lanes)
+        + sc.num_lanes
+    )
+
+
+def _histogram_or_ref_candidate_blocks(
+    candidates: jax.Array,
+    table: jax.Array,
+    offsets: jax.Array,
+    *,
+    block: int,
+    width: int,
+    cache_pages: int,
+    page_size: int = TOKENS_PER_ROW,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Chunked SparseCore presence-histogram fallback, or host XLA reference."""
+    blocks = pl.cdiv(width, block)
+    rows, queries, per_query = candidates.shape
+    count = queries * per_query
+    target = get_tpu_info_or_none()
+    info = target.sparse_core if target is not None else None
+
+    def fits(histogram_blocks):
+        return (
+            info is not None
+            and _metadata_scratch_words(
+                target, queries, per_query, histogram_blocks, table.shape[1]
+            )
+            * jnp.dtype(jnp.int32).itemsize
+            <= info.vmem_capacity_bytes // 2
+        )
+
+    # Wide ranges (512K / 1M tokens) scan the block range in chunks so the
+    # per-query presence histograms fit; chunks run in ascending ID order, so
+    # the union and its partition are unchanged.
+    chunk_blocks = blocks if fits(blocks) else min(blocks, _HISTOGRAM_CHUNK)
+    if not fits(chunk_blocks):
+        return _canonical_candidate_blocks_ref(
+            candidates, table, block, width, cache_pages, page_size
+        )
+
+    assert info is not None and target is not None
+    lanes, units = info.num_lanes, info.num_cores * info.num_subcores
+    alignment = target.num_lanes
+    columns = pl.cdiv(count, alignment) * alignment
+    histogram_width = pl.cdiv(chunk_blocks, alignment) * alignment
+    chunks = pl.cdiv(blocks, histogram_width)
+    candidates = jnp.pad(
+        candidates.reshape(rows, count),
+        ((0, 0), (0, columns - count)),
+        constant_values=-1,
+    )
+    table = jnp.pad(
+        table, ((0, 0), (0, -table.shape[1] % alignment)), constant_values=-1
+    )
+    live = jnp.max(jnp.where(offsets[1:] > offsets[:-1], jnp.arange(1, rows + 1), 0))
+    control = jnp.full((lanes,), live, jnp.int32)
+    per_page, parts = max(1, page_size // block), max(1, block // page_size)
+    mesh = plsc.VectorSubcoreMesh(core_axis_name="core", subcore_axis_name="subcore")
+
+    @pl.kernel(
+        out_type=(
+            jax.ShapeDtypeStruct((rows, columns), jnp.int32),
+            jax.ShapeDtypeStruct((rows, columns), jnp.int32),
+            jax.ShapeDtypeStruct((rows, alignment), jnp.int32),
+        ),
+        scratch_types=(
+            pltpu.VMEM((queries * histogram_width,), jnp.int32),
+            pltpu.VMEM((columns + lanes,), jnp.int32),
+            pltpu.VMEM((table.shape[1],), jnp.int32),
+            pltpu.VMEM((columns + lanes,), jnp.int32),
+            pltpu.VMEM((columns + lanes,), jnp.int32),
+            pltpu.VMEM((columns + lanes,), jnp.int32),
+            pltpu.VMEM((control.size,), jnp.int32),
+            pltpu.SemaphoreType.DMA((5,)),
+        ),
+        mesh=mesh,
+        compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
+        name="paged_mqa_candidate_metadata_hist",
+    )
+    def prepare(
+        src,
+        pages,
+        control_ref,
+        candidate_block_ids,
+        physical_block_ids,
+        owners,
+        hist,
+        ids,
+        page_ids,
+        logical_ids,
+        physical_block_id_buffer,
+        owner_ids,
+        active,
+        sem,
+    ):
+        pltpu.async_copy(control_ref, active, sem.at[0]).wait()
+        unit = lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
+
+        @pl.loop(unit, active[pl.ds(0, lanes)][0], step=units)
+        def row(row_id):
+            read_ids = pltpu.async_copy(src.at[row_id], ids.at[:columns], sem.at[0])
+            read_pages = pltpu.async_copy(pages.at[row_id], page_ids, sem.at[1])
+
+            @plsc.parallel_loop(0, columns + lanes, lanes)
+            def clear_result(i):
+                logical_ids[pl.ds(i, lanes)] = jnp.full(lanes, -1, jnp.int32)
+                owner_ids[pl.ds(i, lanes)] = jnp.zeros(lanes, jnp.int32)
+
+            read_ids.wait()
+            read_pages.wait()
+
+            def scan_chunk(chunk, union_size):
+                first = chunk * histogram_width
+
+                @plsc.parallel_loop(
+                    0, queries * histogram_width, lanes, unroll=alignment // lanes
+                )
+                def clear_hist(i):
+                    hist[pl.ds(i, lanes)] = jnp.zeros(lanes, jnp.int32)
+
+                @plsc.parallel_loop(0, columns, lanes, unroll=alignment // lanes)
+                def scatter(i):
+                    keys = ids[pl.ds(i, lanes)]
+                    local = keys - first
+                    query = (i + jnp.arange(lanes)) // per_query
+                    base = query * histogram_width
+                    live_key = (keys >= 0) & (keys < blocks)
+                    if chunks > 1:
+                        live_key &= (local >= 0) & (local < histogram_width)
+                    inc, mask = plsc.scan_count(keys, mask=live_key & (query < queries))
+                    plsc.addupdate_scatter(
+                        hist,
+                        [base + jnp.clip(local, 0, histogram_width - 1)],
+                        inc,
+                        mask=mask,
+                    )
+
+                def compact(i, count_acc):
+                    logical = first + i + jnp.arange(lanes)
+                    owner = jnp.zeros(lanes, jnp.int32)
+                    for query in range(queries):
+                        present = hist[pl.ds(query * histogram_width + i, lanes)] != 0
+                        owner = owner | (present.astype(jnp.int32) << query)
+                    page = plsc.load_gather(
+                        page_ids,
+                        [jnp.minimum(logical // per_page * parts, table.shape[1] - 1)],
+                    )
+                    valid = (
+                        (owner != 0)
+                        & (logical < blocks)
+                        & (logical * block < table.shape[1] * page_size)
+                        & (page >= 0)
+                        & (page < cache_pages)
+                    )
+                    for part in range(1, parts):
+                        column = logical * parts + part
+                        following = plsc.load_gather(
+                            page_ids, [jnp.minimum(column, table.shape[1] - 1)]
+                        )
+                        valid &= (logical * block + part * page_size >= width) | (
+                            (column < table.shape[1])
+                            & (following >= 0)
+                            & (following < cache_pages)
+                        )
+                    plsc.store_compressed(
+                        logical_ids.at[pl.ds(count_acc, lanes)], logical, mask=valid
+                    )
+                    plsc.store_compressed(
+                        owner_ids.at[pl.ds(count_acc, lanes)], owner, mask=valid
+                    )
+                    return count_acc + plsc.all_reduce_population_count(valid)[0]
+
+                loop = cast(
+                    Callable[[Callable[[jax.Array, jax.Array], jax.Array]], jax.Array],
+                    plsc.parallel_loop(
+                        0,
+                        histogram_width,
+                        lanes,
+                        unroll=(
+                            1 if histogram_width == alignment else alignment // lanes
+                        ),
+                        carry=union_size,
+                    ),
+                )
+                return loop(compact)
+
+            if chunks == 1:
+                union_size = scan_chunk(0, jnp.int32(0))
+            else:
+                union_size = lax.fori_loop(0, chunks, scan_chunk, jnp.int32(0))
+            ends = []
+            position = jnp.int32(0)
+            for ownership in (1, 3, 2):
+
+                def partition(i, count_acc, ownership=ownership):
+                    logical = logical_ids[pl.ds(i, lanes)]
+                    mask = (i + jnp.arange(lanes) < union_size) & (
+                        owner_ids[pl.ds(i, lanes)] == ownership
+                    )
+                    plsc.store_compressed(
+                        ids.at[pl.ds(count_acc, lanes)], logical, mask=mask
+                    )
+                    return count_acc + plsc.all_reduce_population_count(mask)[0]
+
+                position = plsc.parallel_loop(
+                    0,
+                    pl.cdiv(union_size, lanes) * lanes,
+                    lanes,
+                    carry=position,
+                    unroll=alignment // lanes,
+                )(partition)
+                ends.append(position)
+
+            @plsc.parallel_loop(0, columns, lanes)
+            def pad_row(i):
+                live_slot = i + jnp.arange(lanes) < union_size
+                logical = ids[pl.ds(i, lanes)]
+                page = plsc.load_gather(
+                    page_ids,
+                    [jnp.clip(logical // per_page * parts, 0, table.shape[1] - 1)],
+                )
+                ids[pl.ds(i, lanes)] = jnp.where(live_slot, logical, -1)
+                physical_block_id_buffer[pl.ds(i, lanes)] = jnp.where(
+                    live_slot, page * per_page + logical % per_page, -1
+                )
+
+            pltpu.async_copy(
+                ids.at[:columns], candidate_block_ids.at[row_id], sem.at[2]
+            ).wait()
+            owner_ids[pl.ds(0, lanes)] = jnp.where(
+                jnp.arange(lanes) == 0,
+                ends[0],
+                jnp.where(
+                    jnp.arange(lanes) == 1,
+                    ends[1] - ends[0],
+                    jnp.where(jnp.arange(lanes) == 2, ends[2] - ends[1], 0),
+                ),
+            )
+            copy_physical = pltpu.async_copy(
+                physical_block_id_buffer.at[:columns],
+                physical_block_ids.at[row_id],
+                sem.at[3],
+            )
+            copy_counts = pltpu.async_copy(
+                owner_ids.at[:alignment], owners.at[row_id], sem.at[4]
+            )
+            copy_physical.wait()
+            copy_counts.wait()
+
+    candidate_block_ids, physical_block_ids, owners = prepare(
+        candidates, table, control
+    )
+    candidate_block_ids = candidate_block_ids[:, :count]
+    physical_block_ids, owners = physical_block_ids[:, :count], owners[:, :3]
+    if parts > 1:
+        physical_block_ids = resolve_candidate_blocks(
+            candidate_block_ids,
+            table,
+            sparse_block_kv=block,
+            cache_pages=cache_pages,
+            page_size=page_size,
+        )
+    return candidate_block_ids, physical_block_ids, owners
+
+
+def _rotate_rows_left(values: jax.Array, shift: jax.Array) -> jax.Array:
+    """Rotate each row of ``values`` left by ``shift[row]`` without a gather."""
+    width = values.shape[1]
+    columns = jnp.arange(width, dtype=jnp.int32)[None, :]
+    shift = shift.astype(jnp.int32)[:, None]
+    key = jnp.where(columns >= shift, columns - shift, columns + width - shift)
+    return lax.sort((key, values), dimension=1, num_keys=1)[1]
+
+
+def _query_owner_bits(
+    union: jax.Array, candidates: jax.Array, blocks: int
+) -> jax.Array:
+    """Bit q of ``out[r, i]`` is set iff query q of row r lists ``union[r, i]``."""
+    rows, queries, _ = candidates.shape
+    if blocks + 2 > 1 << 29:
+        raise ValueError(f"{blocks} blocks overflow the packed int32 sort key")
+    union_ids = jnp.where(union >= 0, union, blocks)
+    owners = jnp.zeros_like(union)
+    for first in range(0, queries, 2):
+        members = candidates[:, first : first + 2]
+        parts = [jnp.clip(members[:, 0], -1, blocks) + 1 << 2]
+        parts.append(union_ids + 1 << 2 | 1)
+        if members.shape[1] == 2:
+            parts.append(jnp.clip(members[:, 1], -1, blocks) + 1 << 2 | 2)
+        merged = lax.sort(jnp.concatenate(parts, axis=1), dimension=1)
+        ids = merged >> 2
+        same = ids[:, 1:] == ids[:, :-1]
+        no = jnp.zeros((rows, 1), jnp.bool_)
+        in_first = jnp.concatenate((no, same), axis=1)
+        in_second = jnp.concatenate((same, no), axis=1)
+        bits = in_first.astype(jnp.int32) | in_second.astype(jnp.int32) << 1
+        bits = jnp.where(ids <= blocks, bits, 0)
+        restore = jnp.where(
+            (merged & 3) == 1, merged & ~3 | bits, jnp.iinfo(jnp.int32).max
+        )
+        restored = lax.sort(restore, dimension=1)[:, : union.shape[1]]
+        owners = owners | (restored & 3) << first
+    return jnp.where(union >= 0, owners, 0)
+
+
+def _canonical_candidate_blocks_ref(
+    candidates, table, block, width, cache_pages, page_size
+):
+    """Reference partition into three sorted segments on host XLA."""
+    rows, queries, per_query = candidates.shape
+    blocks = pl.cdiv(width, block)
+    flat = candidates.reshape(rows, queries * per_query)
+    physical_block_ids = resolve_candidate_blocks(
+        flat,
+        table,
+        sparse_block_kv=block,
+        cache_pages=cache_pages,
+        page_size=page_size,
+    )
+    parts = max(1, block // page_size)
+    needed = flat[..., None] * block + jnp.arange(parts) * min(block, page_size) < width
+    valid = jnp.all(
+        (physical_block_ids.reshape(*flat.shape, parts) >= 0) | ~needed, axis=-1
+    )
+    valid &= (flat >= 0) & (flat < blocks)
+    candidate_block_ids = jnp.sort(jnp.where(valid, flat, blocks), axis=-1)
+    unique = jnp.diff(candidate_block_ids, axis=-1, prepend=-1) != 0
+    candidate_block_ids = jnp.sort(
+        jnp.where(unique, candidate_block_ids, blocks), axis=-1
+    )
+    candidate_block_ids = jnp.where(
+        candidate_block_ids < blocks, candidate_block_ids, -1
+    )
+    owners = _query_owner_bits(candidate_block_ids, candidates, blocks)
+    category = jnp.where(
+        owners == 1, 0, jnp.where(owners == 3, 1, jnp.where(owners == 2, 2, 3))
+    )
+    packed = lax.sort(category << 29 | (candidate_block_ids + 1), dimension=1)
+    candidate_block_ids = (packed & ((1 << 29) - 1)) - 1
+    physical_block_ids = resolve_candidate_blocks(
+        candidate_block_ids,
+        table,
+        sparse_block_kv=block,
+        cache_pages=cache_pages,
+        page_size=page_size,
+    )
+    counts = jnp.stack([(owners == flag).sum(axis=1) for flag in (1, 3, 2)], axis=1)
+    return candidate_block_ids, physical_block_ids, counts
+
+
+def _resolve_blocks_sc(blocks, table, block, cache_pages, page_size):
+    """Resolve sub-page or page-sized blocks using SparseCore."""
+    info = plsc.get_sparse_core_info()
+    lanes, units = info.num_lanes, info.num_cores * info.num_subcores
+    rows, count = blocks.shape
+    table_width, per_page = table.shape[1], page_size // block
+    columns = pl.cdiv(count, 128) * 128
+    blocks = jnp.pad(blocks, ((0, 0), (0, columns - count)), constant_values=-1)
+    table = jnp.pad(table, ((0, 0), (0, -table_width % 128)), constant_values=-1)
+    mesh = plsc.VectorSubcoreMesh(core_axis_name="core", subcore_axis_name="subcore")
+
+    @pl.kernel(
+        out_type=jax.ShapeDtypeStruct(blocks.shape, jnp.int32),
+        scratch_types=(
+            pltpu.VMEM((columns,), jnp.int32),
+            pltpu.VMEM((table.shape[1],), jnp.int32),
+            pltpu.VMEM((columns,), jnp.int32),
+            pltpu.SemaphoreType.DMA((3,)),
+        ),
+        mesh=mesh,
+        compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
+        name="paged_mqa_candidate_addresses",
+    )
+    def resolve(src, pages, out, ids, page_ids, physical_block_ids, sem):
+        unit = lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
+
+        @pl.loop(unit, rows, step=units)
+        def row(row_id):
+            read_ids = pltpu.async_copy(src.at[row_id], ids, sem.at[0])
+            read_pages = pltpu.async_copy(pages.at[row_id], page_ids, sem.at[1])
+            read_ids.wait()
+            read_pages.wait()
+
+            @plsc.parallel_loop(0, columns, lanes, unroll=8)
+            def address(i):
+                selected = ids[pl.ds(i, lanes)]
+                safe = jnp.clip(selected, 0, table_width * per_page - 1)
+                page = plsc.load_gather(page_ids, [safe // per_page])
+                valid = (
+                    (selected >= 0)
+                    & (selected < table_width * per_page)
+                    & (page >= 0)
+                    & (page < cache_pages)
+                )
+                physical_block_ids[pl.ds(i, lanes)] = jnp.where(
+                    valid, page * per_page + safe % per_page, -1
+                )
+
+            pltpu.async_copy(physical_block_ids, out.at[row_id], sem.at[2]).wait()
+
+    return resolve(blocks, table)[:, :count]
+
+
+@jax.jit(static_argnames=("sparse_block_kv", "cache_pages", "page_size"))
+def resolve_candidate_blocks(
+    sparse_blocks: jax.Array,
+    block_table: jax.Array,
+    *,
+    sparse_block_kv: int,
+    cache_pages: int,
+    page_size: int = TOKENS_PER_ROW,
+) -> jax.Array:
+    """Resolve request-shared [G, C] blocks, preserving order and duplicates."""
+    if sparse_block_kv > page_size:
+        parts = sparse_block_kv // page_size
+        sparse_blocks = jnp.where(
+            sparse_blocks[..., None] >= 0,
+            sparse_blocks[..., None] * parts + jnp.arange(parts),
+            -1,
+        ).reshape(sparse_blocks.shape[0], -1)
+        sparse_block_kv = page_size
+    per_page = page_size // sparse_block_kv
+    limit = block_table.shape[1] * per_page
+    safe = jnp.clip(sparse_blocks, 0, limit - 1)
+    scratch_words = (
+        2 * pl.cdiv(sparse_blocks.shape[1], 128) + pl.cdiv(block_table.shape[1], 128)
+    ) * 128
+    target = get_tpu_info_or_none()
+    sc = target.sparse_core if target is not None else None
+    if sc is not None and scratch_words * 4 <= sc.vmem_capacity_bytes // 2:
+        return _resolve_blocks_sc(
+            sparse_blocks, block_table, sparse_block_kv, cache_pages, page_size
+        )
+    pages = jnp.take_along_axis(block_table, safe // per_page, axis=1)
+    valid = (
+        (sparse_blocks >= 0)
+        & (sparse_blocks < limit)
+        & (pages >= 0)
+        & (pages < cache_pages)
+    )
+    return jnp.where(valid, pages * per_page + safe % per_page, -1)
+
+
+def canonical_candidate_blocks(
+    candidates: jax.Array,
+    table: jax.Array,
+    offsets: jax.Array,
+    requests: jax.Array,
+    *,
+    block: int,
+    width: int,
+    cache_pages: int,
+    page_size: int = TOKENS_PER_ROW,
+    ascending: bool = True,
+    _groups: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Deduplicate and partition each query pair into A-only/shared/B-only blocks.
+
+    Uses the SparseCore bitmap kernel when alignment and VMEM permit, falling
+    back to the chunked presence-histogram SparseCore kernel or host XLA
+    reference otherwise.
+    """
+    bitmap = _bitmap_candidate_blocks(
+        candidates,
+        table,
+        offsets,
+        requests,
+        block=block,
+        width=width,
+        cache_pages=cache_pages,
+        page_size=page_size,
+        ascending=ascending,
+    )
+    if bitmap is not None:
+        return bitmap
+
+    tokens, count = candidates.shape
+    rows = jnp.arange(tokens, dtype=jnp.int32)
+    owners = jnp.clip(requests, 0, table.shape[0] - 1)
+    valid = (requests >= 0) & (requests < table.shape[0])
+    sizes = jnp.diff(offsets)
+    representatives = jnp.minimum(offsets[:-1], tokens - 1)
+    first_candidates = candidates[representatives]
+    following = candidates[jnp.minimum(representatives + 1, tokens - 1)]
+    second_candidates = jnp.where(sizes[:, None] == 2, following, -1)
+    live_group = (sizes > 0)[:, None] & valid[representatives, None]
+    group_candidates = jnp.stack(
+        (
+            jnp.where(live_group, first_candidates, -1),
+            jnp.where(live_group, second_candidates, -1),
+        ),
+        axis=1,
+    )
+    union_ids, physical_block_ids, counts = _histogram_or_ref_candidate_blocks(
+        group_candidates,
+        table[owners[representatives]],
+        offsets,
+        block=block,
+        width=width,
+        cache_pages=cache_pages,
+        page_size=page_size,
+    )
+    groups = (
+        jnp.searchsorted(offsets[1:], rows, side="right").astype(jnp.int32)
+        if _groups is None
+        else _groups
+    )
+    member = rows - offsets[groups]
+    start = jnp.where(member == 0, 0, counts[groups, 0])
+    size = jnp.where(member == 0, counts[groups, 0], counts[groups, 2])
+    size = size + counts[groups, 1]
+    candidate_block_ids = jnp.where(
+        jnp.arange(count) < size[:, None],
+        _rotate_rows_left(union_ids[groups], start)[:, :count],
+        -1,
+    )
+    return candidate_block_ids, physical_block_ids, counts
 
 
 def gather_candidate_keys(

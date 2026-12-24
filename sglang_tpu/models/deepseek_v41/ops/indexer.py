@@ -25,21 +25,28 @@ the Q scale is folded into the FP32 head weights once, inside ``select``.
 
 # PEP 563 must stay off so cpu_export_jax_op sees real jax.Array annotations.
 
+import functools
 from threading import Lock
 
 import jax
 import jax.numpy as jnp
 import torch
 
+from sglang_tpu._logging import get_logger
 from sglang_tpu.kernels.index_selection.fp8.cache import (
     quantize_index_rows,
     write_index_keys,
 )
+from sglang_tpu.kernels.index_selection.fp8.pages import TOKENS_PER_ROW
+from sglang_tpu.kernels.index_selection.selection import _query_start_loc
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
     prepare_candidate_keys,
+    select_fp8_prepared_topk,
     select_from_prepared_candidates,
     select_indices_and_blocks,
 )
+
+logger = get_logger(__name__)
 
 INDEX_TOPK = 512
 CANDIDATE_BLOCK_SIZE = 8
@@ -137,6 +144,8 @@ def _select(
     def scored():
         q8, q_scales, _ = quantize_index_rows(q)
         masked_pages = _mask_pages_past_rows(index_pages, requests, lengths, page_size)
+        # Compact inside selection so block top-k / block_topk_maxima skip the
+        # redundant _compact sort while streaming/serial paths still compact.
         selected, published = select_indices_and_blocks(
             q8,
             index_k,
@@ -152,16 +161,145 @@ def _select(
             True,
             width,
             page_stride=page_stride or None,
+            compact=True,
         )
-        return _compact(selected[:, :k]), published
+        return selected[:, :k], published
 
     # A source whose buffer cannot hold every block of a top-k-long context
     # must rank its blocks even when the selection itself is short.
     if publish_blocks and count * block_size < topk:
         return scored()
+    if _sc_outside_cond(tokens=tokens, width=width):
+        return _select_sc_outside_cond(
+            q,
+            weights,
+            index_k,
+            index_pages,
+            requests,
+            lengths,
+            candidates,
+            batch_max,
+            topk=topk,
+            block_size=block_size,
+            publish=publish,
+            page_stride=page_stride,
+            every_visible_id=every_visible_id,
+        )
     # Batch-wide short-context rule of the epic (`_all_indices_fit` statically,
     # `batch_max <= topk` at run time): every visible id, no scoring.
     return jax.lax.cond(batch_max[0] <= topk, every_visible_id, scored)
+
+
+def _sc_outside_cond(*, tokens: int, width: int, consume: bool = False) -> bool:
+    """SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE, for plain and publishing layers of
+    decode / verify programs: candidate consumers keep the cond, and so do
+    programs above IDX_MAXIMA_MAX_ROWS rows (extend), where a short batch would
+    pay a whole discarded scoring pass to save one conditional."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE.get():
+        return False
+    reason = ""
+    if consume:
+        reason = "candidate consumer"
+    elif tokens > tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get():
+        reason = "extend program (rows above IDX_MAXIMA_MAX_ROWS)"
+    _log_sc_outside_cond(not reason, tokens, width, reason)
+    return not reason
+
+
+@functools.cache
+def _log_sc_outside_cond(used: bool, tokens: int, width: int, reason: str) -> None:
+    logger.info(
+        "[indexer] site=dsv41_indexer_sc_outside_cond used=%s tokens=%d width=%d%s",
+        used,
+        tokens,
+        width,
+        f" reason={reason}" if reason else "",
+    )
+
+
+@functools.cache
+def _log_branch_free(used: bool) -> None:
+    logger.info("[indexer] site=dsv41_indexer_branch_free used=%s", used)
+
+
+def _select_sc_outside_cond(
+    q: jax.Array,
+    weights: jax.Array,
+    index_k: jax.Array,
+    index_pages: jax.Array,
+    requests: jax.Array,
+    lengths: jax.Array,
+    candidates: jax.Array,
+    batch_max: jax.Array,
+    *,
+    topk: int,
+    block_size: int,
+    publish: bool,
+    page_stride: int,
+    every_visible_id,
+) -> tuple[jax.Array, jax.Array]:
+    """``_select``'s result with no conditional: the scored path's SparseCore
+    top-k runs outside any lax.cond, so XLA may overlap its waits with
+    independent TensorCore work."""
+    rows = index_pages.shape[0]
+    page_size = index_k.shape[-1]
+    width = index_pages.shape[1] * page_size
+    short = batch_max[0] <= topk
+    _log_branch_free(True)
+    # Rows come request-contiguous in ascending order, but an invalid row
+    # (e.g. cache slot 0) is -1 in place. Such rows take the previous row's
+    # request (request 0 before the first one); their lengths are already 0,
+    # so they select nothing and the rows stay grouped.
+    live = (requests >= 0) & (requests < rows)
+    requests = jnp.maximum(
+        jax.lax.cummax(jnp.where(live, requests, -1), axis=0), 0
+    ).astype(requests.dtype)
+    # An invalid row can now share a query tile with live rows: zero its
+    # query and weights so no non-finite padding activation reaches the
+    # tile's shared head reduction.
+    q = jnp.where(live[:, None, None], q, 0).astype(q.dtype)
+    weights = jnp.where(live[:, None], weights, 0).astype(weights.dtype)
+    long = jnp.logical_not(short)
+    # A short batch scores an all-padding view (every row request -1, length
+    # 0): its inputs keep the scorer's contracts (grouped rows, batch_max equal
+    # to the longest length) and the result is discarded.
+    score_requests = jnp.where(long, requests, -1)
+    score_lengths = jnp.where(long, lengths, 0)
+    score_batch_max = jnp.where(long, batch_max, 0)
+    q8, q_scales, _ = quantize_index_rows(q)
+    masked_pages = _mask_pages_past_rows(
+        index_pages, score_requests, score_lengths, page_size
+    )
+    k = min(topk, width)
+    selected, published = select_indices_and_blocks(
+        q8,
+        index_k,
+        masked_pages,
+        weights.astype(jnp.float32) * q_scales,
+        score_lengths,
+        candidates,
+        score_requests,
+        score_batch_max,
+        topk,
+        block_size,
+        publish,
+        True,
+        width,
+        query_start_loc=_query_start_loc(score_requests, rows),
+        page_stride=page_stride or None,
+        compact=True,
+    )
+    selected = selected[:, :k]
+    visible = every_visible_id()
+    # Invalid rows select and publish nothing (their lengths are 0 on every path).
+    selected = jnp.where(live[:, None], jnp.where(short, visible[0], selected), -1)
+    if publish and candidates.shape[1] * block_size < width:
+        published = jnp.where(
+            live[:, None], jnp.where(short, visible[1], published), -1
+        )
+    return selected, published
 
 
 def _prepare_candidates(
@@ -185,6 +323,21 @@ def _prepare_candidates(
     )
 
 
+def _prepared_ids(q, weights, lengths, prepared, width, topk, block_size):
+    """The SparseCore top-k's raw (unordered, -1 padded) consumer IDs."""
+    q8, q_scales, _ = quantize_index_rows(q)
+    return select_from_prepared_candidates(
+        q8,
+        weights.astype(jnp.float32) * q_scales,
+        jnp.clip(lengths, 0, width),
+        prepared,
+        topk,
+        block_size,
+        True,
+        width,
+    )
+
+
 def _select_prepared(
     q: jax.Array,
     weights: jax.Array,
@@ -198,18 +351,93 @@ def _select_prepared(
     topk: int,
     block_size: int,
 ) -> jax.Array:
+    prepared = (keys, block_ids, offsets, valid, spans)
+    selected = _prepared_ids(q, weights, lengths, prepared, width, topk, block_size)
+    return _compact(selected[:, : min(topk, width)])
+
+
+def _select_prepared_fenced(
+    q: jax.Array,
+    weights: jax.Array,
+    lengths: jax.Array,
+    keys: jax.Array,
+    block_ids: jax.Array,
+    offsets: jax.Array,
+    valid: jax.Array,
+    spans: jax.Array,
+    fence: jax.Array,
+    width: int,
+    topk: int,
+    block_size: int,
+) -> tuple[jax.Array, jax.Array]:
+    """``_select_prepared`` with ``fence`` (independent TensorCore work's output)
+    and the raw top-k IDs through one optimization barrier before the sort, so
+    XLA schedules that work inside the top-k's wait. Both pass through unchanged."""
+    prepared = (keys, block_ids, offsets, valid, spans)
+    selected = _prepared_ids(q, weights, lengths, prepared, width, topk, block_size)
+    selected, fence = jax.lax.optimization_barrier((selected, fence))
+    return _compact(selected[:, : min(topk, width)]), fence
+
+
+def _select_prepared_topk(
+    q: jax.Array,
+    weights: jax.Array,
+    lengths: jax.Array,
+    keys: jax.Array,
+    block_ids: jax.Array,
+    offsets: jax.Array,
+    valid: jax.Array,
+    spans: jax.Array,
+    width: int,
+    topk: int,
+    block_size: int,
+) -> jax.Array:
+    """``_select_prepared`` with TensorCore top-k fused into the scorer: the IDs
+    come back valid-ascending then -1, so no ``_compact`` sort."""
     q8, q_scales, _ = quantize_index_rows(q)
-    selected = select_from_prepared_candidates(
+    return select_fp8_prepared_topk(
         q8,
         weights.astype(jnp.float32) * q_scales,
         jnp.clip(lengths, 0, width),
         (keys, block_ids, offsets, valid, spans),
         topk,
         block_size,
-        True,
         width,
     )
-    return _compact(selected[:, : min(topk, width)])
+
+
+def fused_topk_reason(*, rows: int, count: int, block_size: int, width: int, topk: int):
+    """Why a candidate-consumer select of ``rows`` rows keeps the SparseCore top-k
+    (SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS), or None."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    max_rows = tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS.get()
+    if max_rows <= 0:
+        return "off"
+    if rows > max_rows:
+        return f"rows>{max_rows}"
+    # fp8_gathered_mqa_topk's k: a power of two, a multiple of 128.
+    k = min(topk, width, count * block_size)
+    if k != topk or k % TOKENS_PER_ROW or k & (k - 1):
+        return f"k={k}"
+    return None
+
+
+_FUSED_TOPK_LOGGED: set = set()
+
+
+def _log_fused_topk(rows: int, why) -> None:
+    if torch.compiler.is_dynamo_compiling():
+        return
+    if (rows, why) in _FUSED_TOPK_LOGGED:
+        return
+    _FUSED_TOPK_LOGGED.add((rows, why))
+    logger.info(
+        "[dsv41] site=idx_fused_topk rows=%d used=%s%s",
+        rows,
+        why is None,
+        "" if why is None else f" why={why}",
+    )
 
 
 # =============================================================================
@@ -236,6 +464,10 @@ def _fake_select_prepared(q, *args):
     return q.new_empty((q.shape[0], min(topk, width)), dtype=torch.int32)
 
 
+def _fake_select_prepared_fenced(q, *args):
+    return _fake_select_prepared(q, *args), torch.empty_like(args[-4])
+
+
 # name -> (JAX function, fake, donated argument positions); a None fake keeps
 # cpu_export_jax_op's exported shapes (the candidate gather pads its rows).
 _DEFINITIONS = {
@@ -243,6 +475,12 @@ _DEFINITIONS = {
     "select": (_select, _fake_select, ()),
     "prepare_candidates": (_prepare_candidates, None, ()),
     "select_prepared": (_select_prepared, _fake_select_prepared, ()),
+    "select_prepared_topk": (_select_prepared_topk, _fake_select_prepared, ()),
+    "select_prepared_fenced": (
+        _select_prepared_fenced,
+        _fake_select_prepared_fenced,
+        (),
+    ),
 }
 
 
@@ -395,11 +633,55 @@ def select_prepared(
     ``width`` is ``index_pages.shape[1] * 128``; the other arguments are as in
     ``select``. Returns ``selected`` only; the candidates pass through.
     """
-    return _op("select_prepared")(
+    rows, count = q.shape[0], prepared[1].shape[1]
+    why = fused_topk_reason(
+        rows=rows, count=count, block_size=block_size, width=width, topk=topk
+    )
+    if why != "off":
+        _log_fused_topk(rows, why)
+    name = "select_prepared_topk" if why is None else "select_prepared"
+    return _op(name)(
         q,
         weights,
         _i32(lengths).reshape(-1),
         *prepared,
+        width,
+        topk,
+        block_size,
+    )
+
+
+def select_prepared_fenced(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    lengths: torch.Tensor,
+    prepared: tuple[torch.Tensor, ...],
+    fence: torch.Tensor,
+    *,
+    width: int,
+    topk: int = INDEX_TOPK,
+    block_size: int = CANDIDATE_BLOCK_SIZE,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``select_prepared``'s SparseCore path, with ``fence`` and the raw top-k IDs
+    through one barrier (``_select_prepared_fenced``): ``(selected, fence)``."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    rows, count = q.shape[0], prepared[1].shape[1]
+    why = fused_topk_reason(
+        rows=rows, count=count, block_size=block_size, width=width, topk=topk
+    )
+    if why is None and not tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_YIELD_TO_FILL.get():
+        raise ValueError("the fused TensorCore top-k has no SparseCore wait to fence")
+    if why is None:
+        why = "yield_to_fill"
+    if why != "off":
+        _log_fused_topk(rows, why)
+    return _op("select_prepared_fenced")(
+        q,
+        weights,
+        _i32(lengths).reshape(-1),
+        *prepared,
+        fence,
         width,
         topk,
         block_size,

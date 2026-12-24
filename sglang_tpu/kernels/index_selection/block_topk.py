@@ -24,6 +24,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from sglang_tpu.kernels import scheduling_group
+from sglang_tpu.pallas_export import get_tpu_info_or_none
 
 # Byte-wise radix passes over IEEE FP32 keys.
 RADIX_BITS = jnp.iinfo(jnp.uint8).bits
@@ -205,7 +206,9 @@ def _plan(rows, width, block_width, k, blocks, block_size):
 
 def is_supported(rows: int, width: int, k: int, block_size: int) -> bool:
     """Lane-aligned shapes whose block maxima fit SparseCore VMEM."""
-    info = pltpu.get_tpu_info()
+    info = get_tpu_info_or_none()
+    if info is None:
+        return False
     sc = info.sparse_core
     if sc is None or rows < 1 or block_size < 1 or sc.num_lanes % block_size:
         return False

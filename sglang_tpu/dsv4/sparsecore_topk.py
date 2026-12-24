@@ -108,10 +108,10 @@ def _topk_body(
     return_scores: bool,
     local_idxs_hbm: Any = None,
     row_stride: int | None = None,
+    num_sc_cores: int = 2,
 ):
     dcp_merge = local_idxs_hbm is not None
     num_subcores = 16
-    num_sc_cores = 2
     core = lax.axis_index("core")
     sub = lax.axis_index("subcore")
     flat = core * num_subcores + sub
@@ -794,7 +794,14 @@ def _sc_topk_direct(
         if scores.dtype == jnp.int32
         else jax.lax.bitcast_convert_type(scores, jnp.int32)
     )
-    groups_per_chip = 32 // p
+    num_sc_cores = (
+        min(sc.num_cores, _cdiv(b * p, sc.num_subcores))
+        if _single_core_enabled()
+        else sc.num_cores
+    )
+    if _single_core_enabled():
+        _log_single_core(b, n, k, p, num_sc_cores)
+    groups_per_chip = (num_sc_cores * sc.num_subcores) // p
     slice_len = _align_to(n // p, LANES)
     num_waves = _cdiv(b, groups_per_chip)
     padded_b = num_waves * groups_per_chip
@@ -827,7 +834,7 @@ def _sc_topk_direct(
         extra_inputs = (local_words.reshape(-1),)
 
     mesh = plsc.VectorSubcoreMesh(
-        num_cores=sc.num_cores,
+        num_cores=num_sc_cores,
         num_subcores=sc.num_subcores,
         core_axis_name="core",
         subcore_axis_name="subcore",
@@ -876,6 +883,7 @@ def _sc_topk_direct(
         write_empty=write_empty,
         return_scores=return_scores,
         row_stride=row_stride if strided else None,
+        num_sc_cores=num_sc_cores,
     )
     if local_idxs is not None:
         orig_body = body_fn
@@ -892,7 +900,8 @@ def _sc_topk_direct(
         scratch_types=scratch_types,
         mesh=mesh,
         name=f"sc_topk_direct_b{b}_n{n}_k{k}_p{p}"
-        + (f"_s{row_stride}" if strided else ""),
+        + (f"_s{row_stride}" if strided else "")
+        + ("_c1" if num_sc_cores == 1 else ""),
     )(words.reshape(-1), lengths_in, *extra_inputs)
     if scheduling_group_id is not None:
         out = xla_metadata.set_xla_metadata(
@@ -945,6 +954,7 @@ def _pick_partition(b: int, n: int, k: int) -> int:
         "scheduling_group_id",
         "stage2_scheduling_group_id",
         "return_scores",
+        "short_slice",
     ),
 )
 def sparsecore_topk(
@@ -957,6 +967,7 @@ def sparsecore_topk(
     stage2_scheduling_group_id: int | None = None,
     return_scores: bool = False,
     branch_max_len: jax.Array | None = None,  # i32 scalar
+    short_slice: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:  # i32[b, k] or (i32[b, k], i32[b, k])
     """Exact top-k indices per row, ascending, -1 suffix-padded.
 
@@ -969,6 +980,10 @@ def sparsecore_topk(
     width branch. A caller that selects a slice of a larger batch's rows
     passes the larger batch's longest row, so every row runs the same branch
     (same width, same tie-breaking) as in the unsliced call.
+
+    ``short_slice`` (with the short-row branches, no row groups): the widest
+    single-subcore short bucket runs unconditionally outside any conditional so
+    XLA can overlap independent TensorCore work; see ``_short_slice_outside_cond``.
     """
     del stage2_scheduling_group_id
     if scores.ndim != 2:
@@ -987,6 +1002,9 @@ def sparsecore_topk(
         row_lengths = row_lengths.astype(jnp.int32)
 
     p = _pick_partition(b, n, k)
+    short_rows = _short_rows_fast_path()
+    if short_slice and not (p > 1 and short_rows):
+        _log_short_slice(b, n, k, p, "p=1" if p == 1 else "short rows off")
 
     def _run(width, width_p, rows=scores):
         # A narrower bucket reads each row's first `width` words in place: an XLA
@@ -1013,7 +1031,6 @@ def sparsecore_topk(
         if branch_max_len is None
         else jnp.asarray(branch_max_len, jnp.int32)
     )
-    branch = jnp.sum(jnp.asarray([w for w, _ in buckets], jnp.int32) < max_len)
     # Flat before the switch, so the row-contiguous producer's buffer reaches every
     # branch as a bitcast rather than in a tiled 2-D layout.
     flat = (
@@ -1022,11 +1039,229 @@ def sparsecore_topk(
         else jax.lax.bitcast_convert_type(scores, jnp.int32)
     ).reshape(-1)
     rows = flat.reshape(b, n)
-    return jax.lax.switch(
+
+    short_widths = [w for w, wp in buckets if w <= MAX_SLICE_WORDS and wp == 1]
+    long_cap = _row_groups_cap(b)
+    p_long = _pick_partition(long_cap, n, k) if long_cap else 0
+    off = _row_groups_off_reason(b, long_cap, branch_max_len, row_lengths, n, p_long)
+    if short_slice and short_widths:
+        _log_short_slice(b, n, k, p, "row groups" if not off else "")
+        if off:
+            if off != "flag off":
+                _log_row_groups(b, n, k, long_cap, p_long, off)
+            return _short_slice_outside_cond(
+                rows,
+                k,
+                row_lengths,
+                max_len,
+                width=short_widths[-1],
+                long=_run(n, p, rows),
+                write_empty=write_empty_rows,
+                return_scores=return_scores,
+                scheduling_group_id=scheduling_group_id,
+            )
+
+    branch = jnp.sum(jnp.asarray([w for w, _ in buckets], jnp.int32) < max_len)
+    if off or not short_widths:
+        if off and off != "flag off":
+            _log_row_groups(b, n, k, long_cap, p_long, off)
+        return jax.lax.switch(
+            branch,
+            [_run(w, wp, rows) for w, wp in buckets] + [_run(n, p, rows)],
+            None,
+        )
+
+    # SGLANG_TPU_SCTOPK_ROW_GROUPS: a batch with a few rows past the widest
+    # single-subcore slice, all within one window of <cap> consecutive rows,
+    # ranks that window alone at the full width (p > 1) and every other row
+    # unpartitioned at that slice width, instead of all rows at the full width.
+    short_width = short_widths[-1]
+    is_long = row_lengths > short_width
+    long_rows = jnp.sum(is_long.astype(jnp.int32))
+    row_ids = jnp.arange(b, dtype=jnp.int32)
+    first_long = jnp.min(jnp.where(is_long, row_ids, b))
+    last_long = jnp.max(jnp.where(is_long, row_ids, -1))
+    window = jnp.minimum(first_long, b - long_cap)
+
+    def _grouped(_):
+        picked_long = jax.lax.dynamic_slice_in_dim(is_long, window, long_cap)
+        strided = short_width < n and strided_reads_fit(n, short_width, 1)
+        short = _sc_topk_direct(
+            rows if strided else rows[:, :short_width],
+            k,
+            jnp.where(is_long, 0, row_lengths),
+            p=1,
+            write_empty=write_empty_rows,
+            return_scores=return_scores,
+            scheduling_group_id=scheduling_group_id,
+            width=short_width if strided else None,
+        )
+        long_res = _sc_topk_direct(
+            jax.lax.dynamic_slice_in_dim(rows, window, long_cap),
+            k,
+            jnp.where(
+                picked_long,
+                jax.lax.dynamic_slice_in_dim(row_lengths, window, long_cap),
+                0,
+            ),
+            p=p_long,
+            write_empty=write_empty_rows,
+            return_scores=return_scores,
+            scheduling_group_id=scheduling_group_id,
+        )
+
+        def merge(short_out, long_out):
+            here = jax.lax.dynamic_slice_in_dim(short_out, window, long_cap)
+            kept = jnp.where(picked_long[:, None], long_out, here)
+            return jax.lax.dynamic_update_slice_in_dim(short_out, kept, window, axis=0)
+
+        if return_scores:
+            return merge(short[0], long_res[0]), merge(short[1], long_res[1])
+        return merge(short, long_res)
+
+    _log_row_groups(b, n, k, long_cap, p_long, "")
+    branch_idx = jnp.where(
+        long_rows == 0,
         branch,
-        [_run(w, wp, rows) for w, wp in buckets] + [_run(n, p, rows)],
+        jnp.where(last_long - first_long < long_cap, len(buckets) + 1, branch),
+    )
+    return jax.lax.switch(
+        branch_idx,
+        [_run(w, wp, rows) for w, wp in buckets] + [_run(n, p, rows), _grouped],
         None,
     )
+
+
+def _short_slice_outside_cond(
+    scores, k, row_lengths, max_len, *, width, long, **kwargs
+):
+    """Issue the widest single-subcore short slice outside any conditional so XLA
+    can overlap independent TensorCore work.
+
+    The p=1 kernel walks each row only up to its length, so rows that fit
+    ``width`` get the IDs and order of whichever narrower branch the switch takes.
+    A batch with a row past ``width`` takes ``long`` (the partitioned call) in a
+    lax.cond and the short result is discarded.
+    """
+    n = scores.shape[1]
+    strided = width < n and strided_reads_fit(n, width, 1)
+    short = _sc_topk_direct(
+        scores if strided else scores[:, :width],
+        k,
+        jnp.minimum(row_lengths, width),
+        p=1,
+        width=width if strided else None,
+        **kwargs,
+    )
+    is_long = max_len > width
+    # The skip branch builds zeros from static shapes: a branch that read
+    # ``short`` would make the cond wait for the SparseCore call.
+    shapes = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), short)
+    skipped = jax.lax.cond(
+        is_long,
+        long,
+        lambda _: jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype), shapes),
+        None,
+    )
+    return jax.tree.map(lambda l, s: jnp.where(is_long, l, s), skipped, short)
+
+
+_LOGGED_SHORT_SLICE: set[tuple[int, int, int, int, str]] = set()
+
+
+def _log_short_slice(b: int, n: int, k: int, p: int, reason: str) -> None:
+    """SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE engagement, once per traced shape."""
+    key = (b, n, k, p, reason)
+    if key not in _LOGGED_SHORT_SLICE:
+        _LOGGED_SHORT_SLICE.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=sctopk_publish_slice used=%s b=%d n=%d k=%d width=%d"
+            " p_long=%d%s",
+            not reason,
+            b,
+            n,
+            k,
+            min(n, MAX_SLICE_WORDS),
+            p,
+            f" reason={reason}" if reason else "",
+        )
+
+
+ROW_GROUPS_MIN_ROWS = 64
+_LOGGED_ROW_GROUPS: set[tuple[int, int, int, int, int, str]] = set()
+
+
+def _row_groups_cap(b: int) -> int:
+    """SGLANG_TPU_SCTOPK_ROW_GROUPS: at most this many long rows are ranked
+    apart from the rest; 0 (default) is off. Read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    cap = int(tpu_envs.SGLANG_TPU_SCTOPK_ROW_GROUPS.get() or 0)
+    return cap if 0 < cap < b and b >= ROW_GROUPS_MIN_ROWS else 0
+
+
+def _row_groups_off_reason(b, cap, branch_max_len, row_lengths, n, p_long) -> str:
+    """Why this traced shape keeps the per-row branches ('' when grouping is armed)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not int(tpu_envs.SGLANG_TPU_SCTOPK_ROW_GROUPS.get() or 0):
+        return "flag off"
+    if not cap:
+        return f"b<{ROW_GROUPS_MIN_ROWS} or cap>=b"
+    if branch_max_len is not None:
+        return "branch_max_len"
+    if row_lengths.shape != (b,):
+        return "row_lengths shape"
+    if n % p_long or (n // p_long) % LANES:
+        return "lane split"
+    return ""
+
+
+def _log_row_groups(b: int, n: int, k: int, cap: int, p_long: int, reason: str) -> None:
+    key = (b, n, k, cap, p_long, reason)
+    if key not in _LOGGED_ROW_GROUPS:
+        _LOGGED_ROW_GROUPS.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=sctopk_row_groups used=%s b=%d n=%d k=%d cap=%d p_long=%d%s",
+            not reason,
+            b,
+            n,
+            k,
+            cap,
+            p_long,
+            f" reason={reason}" if reason else "",
+        )
+
+
+def _single_core_enabled() -> bool:
+    """SGLANG_TPU_SCTOPK_SINGLE_CORE (default off), read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_SCTOPK_SINGLE_CORE.get())
+
+
+_LOGGED_SINGLE_CORE: set[tuple[int, int, int, int, int]] = set()
+
+
+def _log_single_core(b: int, n: int, k: int, p: int, num_sc_cores: int) -> None:
+    key = (b, n, k, p, num_sc_cores)
+    if key not in _LOGGED_SINGLE_CORE:
+        _LOGGED_SINGLE_CORE.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=sctopk_single_core used=%s b=%d n=%d k=%d p=%d num_cores=%d",
+            num_sc_cores == 1,
+            b,
+            n,
+            k,
+            p,
+            num_sc_cores,
+        )
 
 
 def strided_reads_fit(row_stride: int, width: int, p: int) -> bool:
