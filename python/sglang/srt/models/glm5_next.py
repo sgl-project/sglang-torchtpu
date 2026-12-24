@@ -754,7 +754,19 @@ class Glm5NextLinearAttention(nn.Module):
         )
 
 
+def _shares_residual_storage(tensor: torch.Tensor, residual_stream) -> bool:
+    residual = None if residual_stream is None else residual_stream.residual
+    return (
+        isinstance(residual, torch.Tensor)
+        and tensor.untyped_storage().data_ptr() == residual.untyped_storage().data_ptr()
+    )
+
+
 class Glm5NextDecoderLayer(nn.Module):
+    # Set by a model whose MoE slots can run on each rank's own tokens under
+    # attention DP: answers applies(forward_batch) and forward(mlp, rows).
+    token_local_moe = None
+
     def __init__(
         self,
         config: Glm5NextTextConfig,
@@ -807,7 +819,9 @@ class Glm5NextDecoderLayer(nn.Module):
                 prefix=add_prefix("self_attn", prefix),
                 alt_stream=alt_stream,
                 is_nextn=is_nextn,
-                skip_rope=True,
+                # A NoPE checkpoint rotates nothing in MLA; one that carries a
+                # rope split applies it here.
+                skip_rope=config.qk_rope_head_dim == 0,
             )
 
         if config.q_lora_rank is None and envs.SGLANG_USE_AG_AFTER_QLORA.get():
@@ -1056,6 +1070,17 @@ class Glm5NextDecoderLayer(nn.Module):
         get_attn_tp_context().clear_attn_inputs()
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
+        token_local_moe = self.token_local_moe
+        if token_local_moe is not None and token_local_moe.applies(forward_batch):
+            # The MoE exchanges rows itself: no input gather, no output scatter.
+            hidden_states = self.ffn_boundary.prepare(
+                hidden_states, forward_batch, gathers_input=False
+            )
+            hidden_states = token_local_moe.forward(self.mlp, hidden_states)
+            hidden_states = self.ffn_boundary.finish_token_local(
+                hidden_states, forward_batch
+            )
+            return (hidden_states, topk_indices)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
         if isinstance(self.mlp, Glm5NextMLP):
@@ -1065,7 +1090,13 @@ class Glm5NextDecoderLayer(nn.Module):
             isinstance(self.mlp, Glm5NextMoE)
             and not self.mlp.experts.moe_runner_config.inplace
             and not torch.compiler.is_compiling()
+            and isinstance(hidden_states_orig, torch.Tensor)
             and hidden_states_orig.shape[0] == hidden_states.shape[0]
+            # GLM LoopLM's region entry writes its input as the residual; the
+            # MoE output must not reuse that storage.
+            and not _shares_residual_storage(
+                hidden_states_orig, forward_batch.residual_stream
+            )
         ):
             from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
 
@@ -1128,13 +1159,7 @@ class Glm5NextModel(nn.Module):
 
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
-            lambda idx, prefix: Glm5NextDecoderLayer(
-                config=config,
-                layer_id=idx,
-                quant_config=quant_config,
-                prefix=prefix,
-                alt_stream=self.alt_stream,
-            ),
+            lambda idx, prefix: self._build_layer(idx, prefix, quant_config),
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(config, idx),
         )
@@ -1195,6 +1220,15 @@ class Glm5NextModel(nn.Module):
             self.enable_a2a_moe = True
         else:
             self.enable_a2a_moe = False
+
+    def _build_layer(self, idx: int, prefix: str, quant_config) -> nn.Module:
+        return Glm5NextDecoderLayer(
+            config=self.config,
+            layer_id=idx,
+            quant_config=quant_config,
+            prefix=prefix,
+            alt_stream=self.alt_stream,
+        )
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
@@ -1390,7 +1424,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
             self.num_fused_shared_experts = get_num_fused_shared_experts()
             if self.num_fused_shared_experts:
                 log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
-            self.model = Glm5NextModel(
+            self.model = self._build_model(
                 text_config, quant_config, prefix=add_prefix("model", prefix)
             )
             if self.pp_group.is_last_rank:
@@ -1450,6 +1484,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 "get_input_embeddings() is not available in encoder-only mode"
             )
         return self.model.embed_tokens
+
+    def _build_model(self, text_config, quant_config, prefix: str) -> nn.Module:
+        return Glm5NextModel(text_config, quant_config, prefix=prefix)
 
     @property
     def routed_experts_weights_of_layer(self):
@@ -1762,8 +1799,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
         with get_attn_tp_context().maybe_input_scattered(forward_batch):
             if input_embeds is not None and not forward_batch.contains_mm_inputs():
-                # Preserve input_embeds / replace_embeds supplied by the runner.
-                # The MM routine otherwise performs a fresh token lookup.
+                # Embeds the runner already built (input_embeds / replace_embeds
+                # requests, or a backend that merges image rows before a compiled
+                # forward). The MM routine otherwise performs a fresh token lookup.
                 hidden_states = self.model(
                     input_ids=input_ids,
                     positions=positions,

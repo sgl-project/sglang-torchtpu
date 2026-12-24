@@ -130,6 +130,7 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
 )
 from sglang.srt.layers.moe.topk import (
     TopK,
+    TopKOutput,
     TopKOutputFormat,
     fused_shared_expert_weight,
     is_expert_remapping_enabled,
@@ -562,6 +563,9 @@ class MoEGate(nn.Module):
             )
         if _is_cpu and _is_cpu_amx_available:
             self.quant_method = PackWeightMethod(weight_names=["weight"])
+        # A config asking for the reference gate numerics routes on fp32 logits
+        # (bf16 x bf16 summed in fp32) on every backend, not only CUDA's.
+        self.fp32_logits = getattr(config, "router_aot_gate_numerics", False)
         self.tiny_router_gemm_max_tokens = tiny_router_gemm_max_tokens(
             num_experts=config.n_routed_experts,
             hidden_size=config.hidden_size,
@@ -602,6 +606,8 @@ class MoEGate(nn.Module):
             )
         elif _use_aiter:
             logits = aiter_dsv3_router_gemm(hidden_states, self.weight)
+        elif not _is_cuda and self.fp32_logits:
+            logits = F.linear(hidden_states.float(), self.weight.float(), None)
         elif not _is_cuda:
             logits = F.linear(hidden_states, self.weight, None)
         else:
@@ -990,6 +996,8 @@ class DeepseekV2MoE(nn.Module):
                     self.shared_experts_weight_block_size = self.shared_experts.gate_up_proj.quant_method.quant_config.weight_block_size
 
         self.top_k = config.num_experts_per_tok
+        # The router bias as a plain tensor, on the a2a backends below only.
+        self.correction_bias = None
 
         if (
             get_moe_a2a_backend().is_deepep()
@@ -1134,12 +1142,26 @@ class DeepseekV2MoE(nn.Module):
         skip_shared_experts: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        topk_output: Optional[TopKOutput] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         """``return_moe_output`` asks for the pieces unmerged, as `MoEOutput`; only
         the TP paths honor it. Distinct from `get_forward().defer_moe_finalize`,
         the V2/V3 layer-boundary handoff. ``leave_output_sum`` returns those
         pieces with the selected finalize kernel, for
         a boundary that owns reduction and the replicated shared add."""
+        if topk_output is not None:
+            # Routed by the caller (sequence-parallel prefill routes its own rows).
+            # Only the no-a2a path runs given routes; a2a dispatchers route anew.
+            if self._enable_a2a_moe:
+                raise ValueError("caller routes need the no-a2a MoE path")
+            return self.forward_normal(
+                hidden_states,
+                gemm_output_zero_allocator,
+                skip_shared_experts=skip_shared_experts,
+                return_moe_output=return_moe_output,
+                leave_output_sum=leave_output_sum,
+                topk_output=topk_output,
+            )
         if self.output_summed_by_compute(
             hidden_states, forward_batch, skip_shared_experts
         ):
@@ -1166,7 +1188,6 @@ class DeepseekV2MoE(nn.Module):
                 input_ids=input_ids,
                 input_ids_global=input_ids_global,
                 skip_shared_experts=skip_shared_experts,
-                num_token_non_padded=num_token_non_padded,
             )
             return self._finalize_normal_output(output, None)
 
@@ -1437,6 +1458,7 @@ class DeepseekV2MoE(nn.Module):
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        topk_output: Optional[TopKOutput] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         if self.shared_experts is not None and use_intel_amx_backend(
             self.shared_experts.gate_up_proj
@@ -1465,35 +1487,12 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     pre_quant_input=pre_quant_input,
                 )
-            # router_logits: (num_tokens, n_experts)
-            if _is_hip:
-                router_logits, router_logits_partials = _hip_moe.forward_gate(
-                    self,
+            if topk_output is None:
+                topk_output = self.route(
                     hidden_states,
                     gemm_output_zero_allocator,
-                    fused_gate=not use_vision_topk,
-                )
-            else:
-                router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-                router_logits_partials = None
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            if router_logits_partials is not None:
-                topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
-                topk_output = vision_topk(
-                    self,
-                    router_logits,
-                    input_ids_global,
-                )
-            else:
-                topk_output = self.topk(
-                    hidden_states,
-                    router_logits,
-                    **topk_kwargs,
+                    input_ids_global=input_ids_global,
+                    use_vision_topk=use_vision_topk,
                 )
         else:
             pre_quant_input = None
@@ -1580,6 +1579,42 @@ class DeepseekV2MoE(nn.Module):
             self.routed_scaling_factor,
         )
         return self._finalize_normal_output(final_hidden_states, shared_output)
+
+    def route(
+        self,
+        hidden_states: torch.Tensor,
+        gemm_output_zero_allocator: Optional[BumpAllocator],
+        *,
+        input_ids_global: Optional[torch.Tensor],
+        use_vision_topk: bool,
+    ) -> TopKOutput:
+        """Router logits and top-k of ``hidden_states``' rows."""
+        if _is_hip:
+            router_logits, router_logits_partials = _hip_moe.forward_gate(
+                self,
+                hidden_states,
+                gemm_output_zero_allocator,
+                fused_gate=not use_vision_topk,
+            )
+        else:
+            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+            router_logits_partials = None
+        topk_kwargs = (
+            {"input_ids": input_ids_global} if getattr(self, "is_hash", False) else {}
+        )
+        if router_logits_partials is not None:
+            topk_kwargs["router_logits_partials"] = router_logits_partials
+        if use_vision_topk:
+            return vision_topk(
+                self,
+                router_logits,
+                input_ids_global,
+            )
+        return self.topk(
+            hidden_states,
+            router_logits,
+            **topk_kwargs,
+        )
 
     def _adds_replicated_output(self) -> bool:
         """Whether this rank adds the replicated TP1 shared-expert output."""
@@ -2235,6 +2270,9 @@ class DeepseekV2AttentionMLA(
 
         self.skip_topk = None
         self.next_skip_topk = None
+        # Return this layer's Top-K even when the next layer runs its own indexer:
+        # a looped model hands it to the layer's later-cycle repeat.
+        self.loop_return_topk = False
         self.indexer = None
         if self.use_dsa:
             # Refer: https://arxiv.org/abs/2603.12201 for more details.
