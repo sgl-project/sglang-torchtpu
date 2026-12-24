@@ -69,6 +69,12 @@ def _check_kv_page_pool(name: PoolName) -> None:
         )
 
 
+# Maximum deterministic pre-eviction passes before a load allocation when a
+# first eviction pass frees a mix of held and unheld pages. Each pass stops
+# immediately if no additional unheld capacity is gained.
+_MAX_PRE_EVICT_PASSES = 4
+
+
 class BatchGateCounter(BatchDoneCounter):
     """BatchDoneCounter plus the per-layer ``wait_until`` that recurrent-state
     accessors call once the counter is registered on the req-to-token pool."""
@@ -247,6 +253,50 @@ class TpuDMAHybridCacheController(HybridCacheController):
         while pending:
             pending.popleft().issue()
 
+    def _pre_evict_draft_swa_sidecar(
+        self,
+        *,
+        fence: KVFreeFence,
+        tree_cache: Any,
+        swa_tokens: int,
+    ) -> None:
+        """Iteratively pre-evict unheld DRAFT_SWA sidecar pages when held
+        sidecar pages could force ``sidecar.allocator._ensure_free_pages()`` to
+        stall inside ``KVFreeFence.wait_until()``."""
+        if swa_tokens <= 0:
+            return
+        sidecar = getattr(self.mem_pool_device_allocator, "draft_swa_sidecar", None)
+        sc_alloc = getattr(sidecar, "allocator", None)
+        if not isinstance(sc_alloc, TpuPagedTokenToKVPoolAllocator):
+            return
+        reclaim_fn = getattr(
+            self.mem_pool_device_allocator, "_reclaim_draft_swa_sidecar", None
+        )
+        for _ in range(_MAX_PRE_EVICT_PASSES):
+            pot_held_tokens = fence.potential_held_pages(sc_alloc) * sc_alloc.page_size
+            if pot_held_tokens <= 0:
+                return
+            est_unheld = max(0, sc_alloc.available_size() - pot_held_tokens)
+            shortfall = max(0, swa_tokens - est_unheld)
+            if shortfall <= 0:
+                return
+            if reclaim_fn is not None:
+                need_pages = (
+                    swa_tokens + pot_held_tokens + sc_alloc.page_size - 1
+                ) // sc_alloc.page_size
+                reclaim_fn(tree_cache, need_pages)
+            else:
+                tree_cache.evict(
+                    EvictParams(
+                        num_tokens=0,
+                        window_num_tokens={BaseSWAKVPool.WINDOW_SUB_POOL: shortfall},
+                    )
+                )
+            after_pot_held = fence.potential_held_pages(sc_alloc) * sc_alloc.page_size
+            after_unheld = max(0, sc_alloc.available_size() - after_pot_held)
+            if after_unheld <= est_unheld:
+                return
+
     def _pre_evict_unheld_for_load(
         self,
         *,
@@ -264,8 +314,11 @@ class TpuDMAHybridCacheController(HybridCacheController):
 
         Uses only ``available_size()`` and ``KVFreeFence.potential_held_*()``
         (both strictly lockstep across TP and PP ranks, never local
-        ``copy_done.query()`` state). Skips ``write_back`` so pre-eviction
-        never triggers a blocking host backup.
+        ``copy_done.query()`` state). Runs up to ``_MAX_PRE_EVICT_PASSES``
+        bounded passes when an eviction frees a mix of held and unheld pages,
+        stopping immediately once the shortfall is met or no unheld progress is
+        made. Skips ``write_back`` so pre-eviction never triggers a blocking
+        host backup.
         """
         fence = self.kv_free_fence
         if fence is None or self.write_policy == "write_back":
@@ -290,6 +343,12 @@ class TpuDMAHybridCacheController(HybridCacheController):
             and transfer.host_indices is not None
         )
 
+        # Reclaim held DRAFT_SWA sidecar shortfall first: evicting sidecar SWA
+        # nodes also frees their paired shared SWA pages in the unified pool.
+        self._pre_evict_draft_swa_sidecar(
+            fence=fence, tree_cache=tree_cache, swa_tokens=swa_tokens
+        )
+
         # Unified shared-page allocator: Full and SWA share one physical page
         # store and one held-page queue.
         if (
@@ -298,51 +357,75 @@ class TpuDMAHybridCacheController(HybridCacheController):
             and full_alloc.held_pages is swa_alloc.held_pages
             and hasattr(full_alloc, "_page_store")
         ):
-            pot_held_phys = fence.potential_held_physical_pages(full_alloc)
-            if pot_held_phys <= 0:
-                return
             full_pages = full_tokens // full_alloc.page_size
             swa_pages_per_id = getattr(swa_alloc, "_pages_per_id", 1)
             swa_phys = (swa_tokens // swa_alloc.page_size) * swa_pages_per_id
             need_phys = full_pages + swa_phys
             if need_phys <= 0:
                 return
-            avail_phys = full_alloc._page_store.num_free_pages()
-            est_unheld_phys = max(0, avail_phys - pot_held_phys)
-            shortfall_phys = max(0, need_phys - est_unheld_phys)
-            if shortfall_phys > 0:
+            for _ in range(_MAX_PRE_EVICT_PASSES):
+                pot_held_phys = fence.potential_held_physical_pages(full_alloc)
+                if pot_held_phys <= 0:
+                    return
+                avail_phys = full_alloc._page_store.num_free_pages()
+                est_unheld_phys = max(0, avail_phys - pot_held_phys)
+                shortfall_phys = max(0, need_phys - est_unheld_phys)
+                if shortfall_phys <= 0:
+                    return
                 tree_cache.evict(
                     EvictParams(num_tokens=shortfall_phys * full_alloc.page_size)
                 )
+                after_pot_held = fence.potential_held_physical_pages(full_alloc)
+                after_unheld_phys = max(
+                    0, full_alloc._page_store.num_free_pages() - after_pot_held
+                )
+                if after_unheld_phys <= est_unheld_phys:
+                    return
             return
 
-        full_shortfall = 0
-        if full_tokens > 0 and isinstance(full_alloc, TpuPagedTokenToKVPoolAllocator):
-            pot_held_tokens = (
-                fence.potential_held_pages(full_alloc) * full_alloc.page_size
-            )
-            if pot_held_tokens > 0:
-                est_unheld = max(0, full_alloc.available_size() - pot_held_tokens)
-                full_shortfall = max(0, full_tokens - est_unheld)
+        def _shortfalls() -> tuple[int, int, int, int]:
+            full_unheld = 0
+            full_short = 0
+            if full_tokens > 0 and isinstance(
+                full_alloc, TpuPagedTokenToKVPoolAllocator
+            ):
+                pot_held_tokens = (
+                    fence.potential_held_pages(full_alloc) * full_alloc.page_size
+                )
+                if pot_held_tokens > 0:
+                    full_unheld = max(0, full_alloc.available_size() - pot_held_tokens)
+                    full_short = max(0, full_tokens - full_unheld)
 
-        window_shortfalls: dict[str, int] = {}
-        if swa_tokens > 0 and isinstance(swa_alloc, TpuPagedTokenToKVPoolAllocator):
-            pot_held_tokens = (
-                fence.potential_held_pages(swa_alloc) * swa_alloc.page_size
-            )
-            if pot_held_tokens > 0:
-                est_unheld = max(0, swa_alloc.available_size() - pot_held_tokens)
-                swa_shortfall = max(0, swa_tokens - est_unheld)
-                if swa_shortfall > 0:
-                    window_shortfalls[BaseSWAKVPool.WINDOW_SUB_POOL] = swa_shortfall
+            swa_unheld = 0
+            swa_short = 0
+            if swa_tokens > 0 and isinstance(swa_alloc, TpuPagedTokenToKVPoolAllocator):
+                pot_held_tokens = (
+                    fence.potential_held_pages(swa_alloc) * swa_alloc.page_size
+                )
+                if pot_held_tokens > 0:
+                    swa_unheld = max(0, swa_alloc.available_size() - pot_held_tokens)
+                    swa_short = max(0, swa_tokens - swa_unheld)
 
-        if full_shortfall > 0 or window_shortfalls:
+            return full_unheld, full_short, swa_unheld, swa_short
+
+        for _ in range(_MAX_PRE_EVICT_PASSES):
+            full_unheld, full_shortfall, swa_unheld, swa_shortfall = _shortfalls()
+            if full_shortfall <= 0 and swa_shortfall <= 0:
+                return
+            window_shortfalls: dict[str, int] = {}
+            if swa_shortfall > 0:
+                window_shortfalls[BaseSWAKVPool.WINDOW_SUB_POOL] = swa_shortfall
             tree_cache.evict(
                 EvictParams(
                     num_tokens=full_shortfall,
                     window_num_tokens=window_shortfalls,
                 )
             )
+            after_full_unheld, _, after_swa_unheld, _ = _shortfalls()
+            full_progressed = full_shortfall > 0 and after_full_unheld > full_unheld
+            swa_progressed = swa_shortfall > 0 and after_swa_unheld > swa_unheld
+            if not (full_progressed or swa_progressed):
+                return
 
     def reset(self):
         # Drain outstanding DMAs before the base clears the ack queues and the

@@ -218,11 +218,17 @@ class RaidenKVTransfer:
         os.environ["RAIDEN_ENABLE_ASYNC_DISPATCH"] = "1"
 
         def build(control_port: int):
+            # Local HiCache H2D/D2H KVCacheManager uses the full Raiden
+            # transfer parallelism, decoupled from host-to-host RDMA pulls in
+            # start_read() which consult _transfer_parallelism().
+            local_parallelism = max(
+                1, int(envs.SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM.get())
+            )
             return KVCacheManager(
                 self._device_tensors,
                 local_control_port=control_port,
                 host_blocks_to_allocate=num_host_pages,
-                parallelism=_transfer_parallelism(),
+                parallelism=local_parallelism,
                 timeout_s=float(envs.SGLANG_RAIDEN_CHUNK_TRANSFER_TIMEOUT_S.get()),
                 unsafe_skip_buffer_lock=True,
             )

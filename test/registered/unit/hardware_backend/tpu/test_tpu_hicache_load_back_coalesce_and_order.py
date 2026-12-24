@@ -6,13 +6,16 @@ from __future__ import annotations
 
 import pkgutil
 import random
+import sys
 import threading
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
@@ -769,6 +772,497 @@ class TestKVFreeFencePreEvictAndD2HOrdering(CustomTestCase):
             self.assertTrue(
                 hasattr(obj, attr_name), f"Hook target {target!r} does not exist"
             )
+
+
+class _FakeTreeNode:
+    def __init__(self, node_id: int, write_horizon: float, parent=None) -> None:
+        self.id = node_id
+        self.write_horizon = write_horizon
+        self.parent = parent
+        self.children: dict[int, _FakeTreeNode] = {}
+        if parent is not None:
+            parent.children[node_id] = self
+
+
+def _stamp_path(node: _FakeTreeNode, now: float) -> None:
+    cur = node
+    while cur is not None:
+        cur.write_horizon = now
+        cur = cur.parent
+
+
+class TestWriteHorizonHygieneAndIterativePreEvict:
+    @pytest.mark.parametrize(
+        "pp_size,pp_async_depth,pp_rank,expected_window,expected_lead",
+        [
+            pytest.param(1, 1, 0, 3, 0, id="non_pp_depth1"),
+            pytest.param(1, 2, 0, 4, 0, id="non_pp_depth2"),
+            pytest.param(8, 1, 0, 9, 7, id="pp8_stage0_depth1"),
+            pytest.param(8, 1, 7, 9, 0, id="pp8_stage7_depth1"),
+            pytest.param(4, 2, 0, 6, 3, id="pp4_stage0_depth2"),
+        ],
+    )
+    def test_pp_logical_flight_window_covers_pp_loop_size(
+        self,
+        pp_size: int,
+        pp_async_depth: int,
+        pp_rank: int,
+        expected_window: int,
+        expected_lead: int,
+    ):
+        fence = KVFreeFence(synchronize_device=lambda: None)
+        sched = SimpleNamespace(pp_kv_free_fence=fence)
+        with patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(
+                pp_size=pp_size,
+                pp_async_batch_depth=pp_async_depth,
+                pp_rank=pp_rank,
+            ),
+        ):
+            hicache_dma_ordering.defer_d2h_before_pp_fence_poll(sched)
+        assert fence._logical_flight_window == expected_window
+        assert fence.pp_write_ack_lead == expected_lead
+
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            pytest.param("write_through", id="write_through_ack"),
+            pytest.param("load_back", id="load_back_transfers"),
+            pytest.param("loading_check", id="loading_check_single_receipt"),
+            pytest.param("loading_check_list", id="loading_check_receipt_list"),
+        ],
+    )
+    def test_read_only_and_dma_unlocks_preserve_write_horizon(self, mode: str):
+        root = _FakeTreeNode(0, write_horizon=10.0)
+        parent = _FakeTreeNode(1, write_horizon=20.0, parent=root)
+        leaf = _FakeTreeNode(2, write_horizon=30.0, parent=parent)
+        nodes = {0: root, 1: parent, 2: leaf}
+        tree_core = SimpleNamespace(node_by_id=nodes.__getitem__)
+
+        if mode == "write_through":
+            cache = SimpleNamespace(
+                buffer_pipeline=None,
+                tree_core=tree_core,
+                ongoing_write_through={99: (2, "lock_params", [2])},
+            )
+
+            def orig(_cache, ack_id):
+                assert ack_id == 99
+                _stamp_path(leaf, 999.0)
+
+            hicache_dma_ordering.preserve_write_horizon_on_write_through_ack(
+                orig, cache, 99
+            )
+        elif mode == "load_back":
+            cache = SimpleNamespace(tree_core=tree_core)
+
+            def orig(_cache, *, node_id):
+                assert node_id == 2
+                _stamp_path(leaf, 999.0)
+                return True
+
+            assert hicache_dma_ordering.preserve_write_horizon_on_load_back_transfers(
+                orig, cache, node_id=2
+            )
+        else:
+            receipt = (2, "lock", "host_lock")
+            ongoing = {2: [receipt] if mode == "loading_check_list" else receipt}
+            cache = SimpleNamespace(
+                buffer_pipeline=None,
+                tree_core=tree_core,
+                ongoing_load_back=ongoing,
+                cache_controller=SimpleNamespace(
+                    ack_load_queue=[SimpleNamespace(node_ids=[2])]
+                ),
+            )
+
+            def orig(_cache):
+                _stamp_path(leaf, 999.0)
+
+            hicache_dma_ordering.preserve_write_horizon_on_loading_check(orig, cache)
+
+        assert root.write_horizon == 10.0
+        assert parent.write_horizon == 20.0
+        assert leaf.write_horizon == 30.0
+
+    @pytest.mark.parametrize(
+        "ancestor_horizon,done_horizon,is_aborted,topo,expected_ancestor,expected_new",
+        [
+            # Old ancestor + old done_horizon -> bounded by done_horizon (not NOW=999).
+            pytest.param(
+                20.0, 50.0, False, None, 50.0, None, id="old_ancestor_success"
+            ),
+            # Live ancestor newer than done_horizon -> preserves live horizon (800).
+            pytest.param(
+                800.0, 50.0, False, None, 800.0, None, id="live_ancestor_preserved"
+            ),
+            # Aborted transfer -> restores exact prior horizon (20), not done_horizon.
+            pytest.param(
+                20.0, 50.0, True, None, 20.0, None, id="aborted_restores_prior"
+            ),
+            # Newly created leaf -> receives done_horizon (50), not NOW=999.
+            pytest.param(
+                20.0,
+                50.0,
+                False,
+                "new_leaf",
+                50.0,
+                50.0,
+                id="new_leaf_uses_done_horizon",
+            ),
+            # Split of an OLD child (40) -> split parent gets max(50, 40) = 50.
+            pytest.param(
+                20.0, 50.0, False, "split_old", 50.0, 50.0, id="split_old_child"
+            ),
+            # Split of a LIVE child (850) -> split parent inherits 850 (NEVER lowers!).
+            pytest.param(
+                20.0, 50.0, False, "split_live", 50.0, 850.0, id="split_live_child_safe"
+            ),
+        ],
+    )
+    def test_prefill_transfer_release_bounds_write_horizon_safely(
+        self,
+        ancestor_horizon: float,
+        done_horizon: float,
+        is_aborted: bool,
+        topo: str | None,
+        expected_ancestor: float,
+        expected_new: float | None,
+    ):
+        root = _FakeTreeNode(0, write_horizon=10.0)
+        ancestor = _FakeTreeNode(1, write_horizon=ancestor_horizon, parent=root)
+        nodes = {0: root, 1: ancestor}
+        extra_child = None
+        if topo == "split_old":
+            extra_child = _FakeTreeNode(5, write_horizon=40.0, parent=ancestor)
+            nodes[5] = extra_child
+        elif topo == "split_live":
+            extra_child = _FakeTreeNode(5, write_horizon=850.0, parent=ancestor)
+            nodes[5] = extra_child
+
+        tree_cache = SimpleNamespace(
+            tree_core=SimpleNamespace(node_by_id=nodes.__getitem__)
+        )
+        req = SimpleNamespace(
+            last_node=1,
+            pending_bootstrap=False,
+            finished_reason=FINISH_ABORT() if is_aborted else None,
+            _tpu_prefill_done_horizon=done_horizon,
+        )
+        scheduler = SimpleNamespace(
+            tree_cache=tree_cache,
+            disagg_prefill_transfer_queue=[req],
+        )
+        created_node = None
+
+        def orig(_sched):
+            nonlocal created_node
+            if topo == "new_leaf":
+                created_node = _FakeTreeNode(9, write_horizon=999.0, parent=ancestor)
+                nodes[9] = created_node
+                req.last_node = 9
+                _stamp_path(created_node, 999.0)
+            elif topo in ("split_old", "split_live"):
+                assert extra_child is not None
+                del ancestor.children[extra_child.id]
+                created_node = _FakeTreeNode(
+                    9, write_horizon=extra_child.write_horizon, parent=ancestor
+                )
+                extra_child.parent = created_node
+                created_node.children[extra_child.id] = extra_child
+                nodes[9] = created_node
+                req.last_node = 9
+                _stamp_path(created_node, 999.0)
+            else:
+                _stamp_path(ancestor, 999.0)
+            return [req]
+
+        done = hicache_dma_ordering.preserve_write_horizon_on_prefill_transfer_release(
+            orig, scheduler
+        )
+        assert done == [req]
+        assert ancestor.write_horizon == expected_ancestor
+        if expected_new is not None:
+            assert created_node is not None
+            assert created_node.write_horizon == expected_new
+
+    def test_prefill_transfer_release_order_independent_for_shared_ancestor(self):
+        root = _FakeTreeNode(0, write_horizon=10.0)
+        shared = _FakeTreeNode(1, write_horizon=20.0, parent=root)
+        nodes = {0: root, 1: shared}
+        tree_cache = SimpleNamespace(
+            tree_core=SimpleNamespace(node_by_id=nodes.__getitem__)
+        )
+        # req1 finished later (120) than req2 (80), released in order [req1, req2].
+        req1 = SimpleNamespace(
+            last_node=1,
+            pending_bootstrap=False,
+            finished_reason=None,
+            _tpu_prefill_done_horizon=120.0,
+        )
+        req2 = SimpleNamespace(
+            last_node=1,
+            pending_bootstrap=False,
+            finished_reason=None,
+            _tpu_prefill_done_horizon=80.0,
+        )
+        scheduler = SimpleNamespace(
+            tree_cache=tree_cache,
+            disagg_prefill_transfer_queue=[req1, req2],
+        )
+
+        def orig(_sched):
+            _stamp_path(shared, 999.0)
+            return [req1, req2]
+
+        hicache_dma_ordering.preserve_write_horizon_on_prefill_transfer_release(
+            orig, scheduler
+        )
+        assert shared.write_horizon == 120.0
+
+    def test_iterative_pre_evict_drains_mixed_held_and_unheld_with_zero_syncs(self):
+        sync_calls = 0
+
+        def sync():
+            nonlocal sync_calls
+            sync_calls += 1
+
+        alloc = _make_device_allocator(num_pages=16, page_size=4)
+        fence = KVFreeFence(synchronize_device=sync)
+        fence.attach(alloc)
+
+        # Allocate 16 pages: 4 old_a + 4 old_b (unheld), 4 held_evict, 4 initial held.
+        old_a = alloc.alloc(16, return_host=True)
+        old_b = alloc.alloc(16, return_host=True)
+        held_evict = alloc.alloc(16, return_host=True)
+        initial_held = alloc.alloc(16, return_host=True)
+        old_horizon = fence._time_counter()
+
+        fence.on_batch_formed()
+        fence.on_forward_launched(SimpleNamespace(copy_done=_PollCopyDone(done=False)))
+        alloc.free(initial_held)
+
+        evict_calls: list[EvictParams] = []
+        pass_idx = 0
+
+        class _MixedTreeCache:
+            def evict(self, params: EvictParams) -> None:
+                nonlocal pass_idx
+                evict_calls.append(params)
+                pass_idx += 1
+                if pass_idx == 1:
+                    # Pass 1 frees 8 unheld + 8 held -> only +8 unheld progress.
+                    with fence.freeing_values_written_before(old_horizon):
+                        alloc.free(old_a[:8])
+                    alloc.free(held_evict[:8])
+                elif pass_idx == 2:
+                    # Pass 2 frees the remaining 8 unheld -> reaches 16 unheld!
+                    with fence.freeing_values_written_before(old_horizon):
+                        alloc.free(old_b[:8])
+
+        tree = _MixedTreeCache()
+        ctrl = object.__new__(TpuDMAHybridCacheController)
+        ctrl.kv_free_fence = fence
+        ctrl.mem_pool_device_allocator = alloc
+        ctrl.write_policy = "write_through"
+        ctrl.attach_tree_cache(tree)
+
+        ctrl._pre_evict_unheld_for_load(full_tokens=16, extra_pools=None)
+        assert [c.num_tokens for c in evict_calls] == [16, 8]
+
+        dst = alloc.alloc(16, return_host=True)
+        assert dst is not None
+        assert sync_calls == 0
+
+    def test_iterative_pre_evict_stops_after_one_pass_when_all_victims_held(self):
+        alloc = _make_device_allocator(num_pages=12, page_size=4)
+        fence = KVFreeFence(synchronize_device=lambda: None)
+        fence.attach(alloc)
+
+        held_a = alloc.alloc(16, return_host=True)
+        held_b = alloc.alloc(16, return_host=True)
+        _locked = alloc.alloc(16, return_host=True)
+        fence.on_batch_formed()
+        fence.on_forward_launched(SimpleNamespace(copy_done=_PollCopyDone(done=False)))
+        alloc.free(held_a)
+
+        evict_calls: list[EvictParams] = []
+
+        class _AllHeldTreeCache:
+            def evict(self, params: EvictParams) -> None:
+                evict_calls.append(params)
+                # Frees pages without an old horizon -> held (0 unheld gain).
+                if len(evict_calls) == 1:
+                    alloc.free(held_b)
+
+        tree = _AllHeldTreeCache()
+        ctrl = object.__new__(TpuDMAHybridCacheController)
+        ctrl.kv_free_fence = fence
+        ctrl.mem_pool_device_allocator = alloc
+        ctrl.write_policy = "write_through"
+        ctrl.attach_tree_cache(tree)
+
+        ctrl._pre_evict_unheld_for_load(full_tokens=16, extra_pools=None)
+        assert len(evict_calls) == 1
+
+    @pytest.mark.parametrize(
+        "use_reclaim_fn",
+        [
+            pytest.param(True, id="with_reclaim_fn"),
+            pytest.param(False, id="evict_fallback"),
+        ],
+    )
+    def test_pre_evict_reclaims_held_draft_swa_sidecar_pages(
+        self, use_reclaim_fn: bool
+    ):
+        sync_calls = 0
+
+        def sync():
+            nonlocal sync_calls
+            sync_calls += 1
+
+        full_alloc = _make_device_allocator(num_pages=8, page_size=4)
+        swa_alloc = _make_device_allocator(num_pages=8, page_size=4)
+        sc_alloc = _make_device_allocator(num_pages=8, page_size=4)
+        fence = KVFreeFence(synchronize_device=sync)
+        fence.attach(full_alloc)
+        fence.attach(swa_alloc)
+        fence.attach(sc_alloc)
+
+        old_sc = sc_alloc.alloc(16, return_host=True)
+        held_sc = sc_alloc.alloc(16, return_host=True)
+        old_horizon = fence._time_counter()
+        fence.on_batch_formed()
+        fence.on_forward_launched(SimpleNamespace(copy_done=_PollCopyDone(done=False)))
+        sc_alloc.free(held_sc)
+
+        calls: list[object] = []
+
+        def _free_old():
+            with fence.freeing_values_written_before(old_horizon):
+                sc_alloc.free(old_sc)
+
+        class _Tree:
+            def evict(self, params: EvictParams) -> None:
+                calls.append(("evict", params))
+                if len(calls) == 1:
+                    _free_old()
+
+        allocator = SimpleNamespace(
+            full_attn_allocator=full_alloc,
+            swa_attn_allocator=swa_alloc,
+            draft_swa_sidecar=SimpleNamespace(allocator=sc_alloc),
+        )
+        if use_reclaim_fn:
+
+            def _reclaim(_tree, need_pages: int) -> None:
+                calls.append(("reclaim", need_pages))
+                if len(calls) == 1:
+                    _free_old()
+
+            allocator._reclaim_draft_swa_sidecar = _reclaim
+
+        tree = _Tree()
+        ctrl = object.__new__(TpuDMAHybridCacheController)
+        ctrl.kv_free_fence = fence
+        ctrl.mem_pool_device_allocator = allocator
+        ctrl.write_policy = "write_through"
+        ctrl.attach_tree_cache(tree)
+
+        ctrl._pre_evict_unheld_for_load(
+            full_tokens=0,
+            extra_pools=[
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    host_indices=torch.arange(16, dtype=torch.int64),
+                    device_indices=None,
+                )
+            ],
+        )
+        assert len(calls) == 1
+        if use_reclaim_fn:
+            assert calls[0] == ("reclaim", 8)
+        else:
+            assert calls[0][1].window_num_tokens == {BaseSWAKVPool.WINDOW_SUB_POOL: 16}
+        assert sc_alloc.alloc(16, return_host=True) is not None
+        assert sync_calls == 0
+
+
+class TestRaidenTransferParallelismDecoupling:
+    @pytest.mark.parametrize(
+        "raiden_par,read_par,expected_mgr_par,expected_read_par",
+        [
+            ("8", 1, 8, 1),
+            ("8", 8, 8, 8),
+            ("4", 2, 4, 2),
+        ],
+        ids=[
+            "read_throttled_local_stays_8",
+            "matched_parallelism_8",
+            "independent_4_and_2",
+        ],
+    )
+    def test_kv_cache_manager_keeps_raiden_parallelism_independent_of_start_read(
+        self, raiden_par, read_par, expected_mgr_par, expected_read_par
+    ):
+        mgr_kwargs: list[dict] = []
+        read_calls: list[dict] = []
+
+        class _FakeNativeMgr:
+            def start_read(
+                self,
+                req_id,
+                uuid,
+                remote_endpoint,
+                remote_block_ids,
+                local_block_ids,
+                *,
+                parallelism,
+                destination,
+            ):
+                read_calls.append(
+                    {
+                        "req_id": req_id,
+                        "parallelism": parallelism,
+                        "destination": destination,
+                    }
+                )
+
+        def _factory(_caches, **kwargs):
+            mgr_kwargs.append(kwargs)
+            return _FakeNativeMgr()
+
+        native_module = ModuleType("tpu_sync.api.torch.kv_cache_manager")
+        native_module.KVCacheManager = _factory
+        buffer = SimpleNamespace(shape=(8, 4), nbytes=64)
+        pool = SimpleNamespace(
+            layer_num=1,
+            start_layer=0,
+            page_size=64,
+            page_buffers=lambda: [buffer],
+        )
+        env = {
+            "SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM": raiden_par,
+            "SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM": "0",
+        }
+
+        with (
+            patch.dict(sys.modules, {native_module.__name__: native_module}),
+            patch.dict("os.environ", env, clear=False),
+            patch(
+                "sglang_tpu.raiden_transfer._transfer_parallelism",
+                return_value=read_par,
+            ),
+        ):
+            xfer = RaidenKVTransfer(pool, num_host_pages=8)
+            xfer.start_read("r1", 1, "10.0.0.2:9000", [1, 2], [3, 4])
+
+        assert len(mgr_kwargs) == 1
+        assert mgr_kwargs[0]["parallelism"] == expected_mgr_par
+        assert len(read_calls) == 1
+        assert read_calls[0]["parallelism"] == expected_read_par
+        assert read_calls[0]["destination"] == "host"
 
 
 if __name__ == "__main__":
