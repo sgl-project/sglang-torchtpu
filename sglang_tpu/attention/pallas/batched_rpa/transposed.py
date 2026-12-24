@@ -71,6 +71,43 @@ class LazyQ:
         return q.reshape(1, num_kv_heads, -1, q.shape[-1])
 
 
+def _partial_q_io_blocks(
+    q_rows: jax.Array,
+    partial_q: jax.Array,
+    *,
+    bq_sz: int,
+    main_tokens: int,
+    tail_tokens: int,
+) -> tuple[jax.Array, jax.Array]:
+    """Partition live query tokens into ``main_tokens`` blocks and ``tail_tokens`` tail.
+
+    Shared by ``refresh_qt`` and ``store_tile`` so partial-Q input quantization,
+    output normalization/packing, and ``acc_ref`` zeroing cover identical token
+    ranges. Full-Q blocks (``partial_q == False``) cover all ``bq_sz`` tokens;
+    partial-Q blocks round ``q_rows`` up to whole ``tail_tokens`` groups matching
+    the ``skip_pad_q`` compute loop.
+
+    Args:
+        q_rows: Dynamic live query rows remaining in the current q block (tokens).
+        partial_q: Boolean scalar; ``True`` when the block takes the grouped
+            partial-Q compute path.
+        bq_sz: Static q-block size in tokens (multiple of ``main_tokens``).
+        main_tokens: Static main-loop slice width in tokens (``TOK_TOKENS = 256``).
+        tail_tokens: Static tail-loop slice width in tokens (``skip_group_tokens``,
+            e.g. 64; strictly divides ``main_tokens``).
+
+    Returns:
+        ``(n_main, n_tail)`` int32 loop trip counts such that
+        ``n_main * main_tokens + n_tail * tail_tokens == live_tokens``.
+    """
+    n_groups = bq_sz // tail_tokens
+    live_groups = jnp.clip((q_rows + tail_tokens - 1) // tail_tokens, 1, n_groups)
+    live_tokens = jnp.where(partial_q, live_groups * tail_tokens, bq_sz)
+    n_main = live_tokens // main_tokens
+    n_tail = (live_tokens - n_main * main_tokens) // tail_tokens
+    return n_main, n_tail
+
+
 def refresh_qt(
     q: LazyQ,
     qt_ref: jax.Ref,  # [KV, 2 * aligned_kv_head_dim, rows]: hi, then lo
@@ -79,29 +116,102 @@ def refresh_qt(
     q_idx: jax.Array,
     *,
     cfgs: configs.RpaConfigs,
+    q_rows: jax.Array | None = None,
+    partial_q: jax.Array | None = None,
 ):
-    """Rebuilds the fp8 Q^T when the step moved to another (sequence, q block)."""
+    """Rebuilds the fp8 Q^T when the step moved to another (sequence, q block).
+
+    When ``no_max`` and ``skip_pad_q`` are active with aligned ``TOK_TOKENS``
+    and ``skip_group_tokens`` slices, quantizes only the live query blocks in a
+    rolled ``TOK_TOKENS`` (256-token) main loop plus an optional
+    ``skip_group_tokens`` (64-token) tail loop, keeping padded partial-Q rows
+    untouched and bounding IMEM footprint.
+    """
     changed = jnp.logical_or(s_idx != qkey_ref[0], q_idx != qkey_ref[1])
 
     @pl.when(changed)
     def _():
         scale = cfgs.model.sm_scale * LOG2E * (cfgs.serve.scale_k or 1.0)
         hd = cfgs.aligned_kv_head_dim
-        # no_max: per KV head, transposed in q's dtype (half the f32 transposes); the
-        # shifted tile keeps its one load and f32 transpose (unchanged lowering).
-        q_all = None if cfgs.serve.no_max else q.all_heads(cfgs.model.num_kv_heads)
-        for kv_head in range(cfgs.model.num_kv_heads):
-            if cfgs.serve.no_max:
-                qt = q.head(kv_head).T[:hd].astype(jnp.float32) * scale  # [hd, rows]
-            else:
-                qt = (q_all[0, kv_head].astype(jnp.float32) * scale).T[:hd]
-            info = jnp.finfo(qt_ref.dtype)
-            qt = jnp.clip(qt, float(info.min), float(info.max))
-            # Scores reach ~44 in log2 units: a lone e4m3 q (3 mantissa bits) puts
-            # whole units of error into exp2; lo brings q to ~2^-8.
-            hi = qt.astype(qt_ref.dtype)
-            lo = (qt - hi.astype(jnp.float32)).astype(qt_ref.dtype)
-            qt_ref[kv_head] = jnp.concatenate([hi, lo], axis=0)
+        info = jnp.finfo(qt_ref.dtype)
+        heads = cfgs.aligned_num_q_heads_per_kv_head
+        q_p = heads // cfgs.serve.packing_q
+        main_tokens = configs.TOK_TOKENS
+        tail_tokens = skip_group_tokens(cfgs) if skips_pad_q(cfgs) else cfgs.bq_sz
+        tail_rows = tail_tokens * q_p
+        tail_lanes = tail_tokens * heads
+        if (
+            _ENABLE_PARTIAL_Q_IO
+            and cfgs.serve.no_max
+            and skips_pad_q(cfgs)
+            and q_rows is not None
+            and partial_q is not None
+            and q.ref.shape[-1] == pltpu.get_tpu_info().num_lanes
+            and cfgs.bq_sz % main_tokens == 0
+            and main_tokens % tail_tokens == 0
+            and tail_tokens < main_tokens
+            and (main_tokens * q_p) % 8 == 0
+            and tail_rows % 8 == 0
+            and q.head_rows % 8 == 0
+            and tail_lanes % 128 == 0
+        ):
+            main_rows = main_tokens * q_p
+            main_lanes = main_tokens * heads
+            n_main, n_tail = _partial_q_io_blocks(
+                q_rows,
+                partial_q,
+                bq_sz=cfgs.bq_sz,
+                main_tokens=main_tokens,
+                tail_tokens=tail_tokens,
+            )
+
+            def _quantize_slice(tok_base, n_rows, n_lanes):
+                cols = pl.ds(pl.multiple_of(tok_base * heads, 128), n_lanes)
+                for kv_head in range(cfgs.model.num_kv_heads):
+                    start_row = pl.multiple_of(
+                        kv_head * q.head_rows + tok_base * q_p, 8
+                    )
+                    q_blk = utils.strided_load(
+                        q.ref, start_row, n_rows, 1, dtype=q.dtype
+                    )
+                    qt = q_blk.T[:hd].astype(jnp.float32) * scale
+                    qt = jnp.clip(qt, float(info.min), float(info.max))
+                    hi = qt.astype(qt_ref.dtype)
+                    lo = (qt - hi.astype(jnp.float32)).astype(qt_ref.dtype)
+                    qt_ref[kv_head, :, cols] = jnp.concatenate([hi, lo], axis=0)
+
+            def _qt_main(i, carry):
+                _quantize_slice(i * main_tokens, main_rows, main_lanes)
+                return carry
+
+            lax.fori_loop(0, n_main, _qt_main, 0, unroll=False)
+
+            base_tok = n_main * main_tokens
+
+            @pl.when(n_tail > 0)
+            def _():
+                def _qt_tail(i, carry):
+                    _quantize_slice(base_tok + i * tail_tokens, tail_rows, tail_lanes)
+                    return carry
+
+                lax.fori_loop(0, n_tail, _qt_tail, 0, unroll=False)
+        else:
+            # no_max: per KV head, transposed in q's dtype (half the f32 transposes); the
+            # shifted tile keeps its one load and f32 transpose (unchanged lowering).
+            q_all = None if cfgs.serve.no_max else q.all_heads(cfgs.model.num_kv_heads)
+            for kv_head in range(cfgs.model.num_kv_heads):
+                if cfgs.serve.no_max:
+                    qt = (
+                        q.head(kv_head).T[:hd].astype(jnp.float32) * scale
+                    )  # [hd, rows]
+                else:
+                    qt = (q_all[0, kv_head].astype(jnp.float32) * scale).T[:hd]
+                qt = jnp.clip(qt, float(info.min), float(info.max))
+                # Scores reach ~44 in log2 units: a lone e4m3 q (3 mantissa bits) puts
+                # whole units of error into exp2; lo brings q to ~2^-8.
+                hi = qt.astype(qt_ref.dtype)
+                lo = (qt - hi.astype(jnp.float32)).astype(qt_ref.dtype)
+                qt_ref[kv_head] = jnp.concatenate([hi, lo], axis=0)
         qkey_ref[0] = s_idx
         qkey_ref[1] = q_idx
 
@@ -168,9 +278,59 @@ _NO_MAX_KEY_CHUNK_CAP = 1536
 # shared causal/window mask live across both static KV heads without spilling.
 _MASKED_INTERLEAVE_KEY_CHUNK = 256
 
-# Toggle used by parity tests to compare the interleaved masked tile path
-# against the baseline per-head loop.
+# Maximum causal-prefix sub-chunks specialized on grouped partial-Q masked
+# tiles before falling back to the full ``bkv // kc_m`` straight-line body.
+# At ``kc_m = 256``, specializing 1-chunk (<= 256 live keys) and 2-chunk
+# (<= 512 live keys) cuts 1-chunk masked compute by ~2.5x and 2-chunk by ~1.7x
+# on packed batches while keeping Global & SWA IMEM comfortably under 48K.
+_MASKED_PREFIX_MAX_CHUNKS = 2
+
+# Toggles used by TPU parity tests to compare optimized paths against baseline.
 _ENABLE_INTERLEAVED_MASKED_TILE = True
+_ENABLE_PARTIAL_Q_IO = True
+_ENABLE_GROUPED_MASKED_PREFIX = True
+
+
+def _grouped_masked_prefix_dead_bounds(
+    base_lo: jax.Array | int,
+    sub_tokens: int,
+    kc_m: int,
+    n_kc: int,
+) -> tuple[jax.Array | bool, jax.Array | bool | None]:
+    """Return causal dead-suffix predicates for grouped partial-Q masked tiles.
+
+    For sub-chunk ``m`` covering keys ``[m * kc_m, (m + 1) * kc_m)`` and queries
+    ``[0, sub_tokens)`` of the current sub-group, every pair ``(q_rel, k_rel)``
+    with ``k_rel >= m * kc_m`` is causally masked iff the maximum difference
+    ``(sub_tokens - 1) - (m * kc_m) < offset - bq_base``, equivalently
+    ``base_lo + m * kc_m >= sub_tokens``. Because ``base_lo + m * kc_m`` increases
+    monotonically with ``m``, this bound is exact for arbitrary (including
+    non-multiple-of-64) context offsets and remains sufficient when a sliding
+    window tightens the mask further.
+
+    Args:
+        base_lo: ``offset - bq_base`` in tokens for query 0 and key 0 of the
+            current sub-group.
+        sub_tokens: Number of query tokens in the sub-group (``count * bq_c_sz``,
+            e.g. 64 tokens for ``skip_pad_q_group=64``).
+        kc_m: Static key sub-chunk width in tokens (``256`` for ``bkv=1024``).
+        n_kc: Total key sub-chunks in the KV tile (``bkv // kc_m``).
+
+    Returns:
+        ``(dead_after_1, dead_after_2)`` where:
+        - ``dead_after_1`` is ``True`` iff all sub-chunks ``m >= 1`` are causally
+          dead (at most sub-chunk 0 can have unmasked keys);
+        - ``dead_after_2`` is ``True`` iff all sub-chunks ``m >= 2`` are causally
+          dead (only sub-chunks ``0, 1`` can have unmasked keys), or ``None``
+          when ``n_kc <= _MASKED_PREFIX_MAX_CHUNKS``.
+    """
+    dead_after_1 = (base_lo + kc_m) >= sub_tokens
+    dead_after_2 = (
+        (base_lo + _MASKED_PREFIX_MAX_CHUNKS * kc_m) >= sub_tokens
+        if n_kc > _MASKED_PREFIX_MAX_CHUNKS
+        else None
+    )
+    return dead_after_1, dead_after_2
 
 
 def _masked_subchunk_live(
@@ -411,41 +571,78 @@ def tile(
 
         def run_masked_sub(bq_base, base_lanes, count):
             sub_tokens = count * cfgs.bq_c_sz
+
+            def body_c0(c0, lo_base):
+                for j in range(count):
+                    lo = lo_base - j * cfgs.bq_c_sz
+                    mask = diff_m >= lo
+                    if window is not None:
+                        mask = jnp.logical_and(mask, diff_m < lo + window)
+                    lane0 = pl.multiple_of(base_lanes + j * lanes, lanes)
+                    cs = pl.ds(lane0, lanes)
+                    for h in range(num_kv_heads):
+                        qt = qt_ref[h, :, cs]
+                        s = lax.dot_general(
+                            kqs[h][:, c0 : c0 + kc_m],
+                            qt,
+                            (((0,), (0,)), ((), ())),
+                            preferred_element_type=jnp.float32,
+                        ).astype(jnp.bfloat16)
+                        s = jnp.where(mask, s, mask_value)
+                        p = jnp.exp2(s)
+                        part = lax.dot_general(
+                            vts[h][:, c0 : c0 + kc_m],
+                            p,
+                            (((1,), (0,)), ((), ())),
+                            preferred_element_type=jnp.float32,
+                        )
+                        acc_ref[h, :, cs] = acc_ref[h, :, cs] + part
+
+            if grouped and _ENABLE_GROUPED_MASKED_PREFIX:
+                n_kc = bkv // kc_m
+                base_lo = offset - bq_base
+
+                def _run_c0s(c0s):
+                    for c0 in c0s:
+                        body_c0(c0, base_lo + c0)
+
+                def _case_le1():
+                    c0_live = _masked_subchunk_live(base_lo, sub_tokens, kc_m, window)
+                    pl.when(c0_live)(lambda: _run_c0s((0,)))
+
+                all_c0s = tuple(range(0, bkv, kc_m))
+                if n_kc == 1:
+                    _case_le1()
+                else:
+                    dead_after_1, dead_after_2 = _grouped_masked_prefix_dead_bounds(
+                        base_lo, sub_tokens, kc_m, n_kc
+                    )
+                    if dead_after_2 is not None:
+
+                        def _case_ge2():
+                            lax.cond(
+                                dead_after_2,
+                                lambda: _run_c0s((0, kc_m)),
+                                lambda: _run_c0s(all_c0s),
+                            )
+
+                        lax.cond(dead_after_1, _case_le1, _case_ge2)
+                    else:
+                        lax.cond(
+                            dead_after_1,
+                            _case_le1,
+                            lambda: _run_c0s(all_c0s),
+                        )
+                return
+
             for c0 in range(0, bkv, kc_m):
                 lo_base = offset - bq_base + c0
-
-                def body_c0(c0=c0, lo_base=lo_base):
-                    for j in range(count):
-                        lo = lo_base - j * cfgs.bq_c_sz
-                        mask = diff_m >= lo
-                        if window is not None:
-                            mask = jnp.logical_and(mask, diff_m < lo + window)
-                        lane0 = pl.multiple_of(base_lanes + j * lanes, lanes)
-                        cs = pl.ds(lane0, lanes)
-                        for h in range(num_kv_heads):
-                            qt = qt_ref[h, :, cs]
-                            s = lax.dot_general(
-                                kqs[h][:, c0 : c0 + kc_m],
-                                qt,
-                                (((0,), (0,)), ((), ())),
-                                preferred_element_type=jnp.float32,
-                            ).astype(jnp.bfloat16)
-                            s = jnp.where(mask, s, mask_value)
-                            p = jnp.exp2(s)
-                            part = lax.dot_general(
-                                vts[h][:, c0 : c0 + kc_m],
-                                p,
-                                (((1,), (0,)), ((), ())),
-                                preferred_element_type=jnp.float32,
-                            )
-                            acc_ref[h, :, cs] = acc_ref[h, :, cs] + part
-
                 if skip_dead_subchunks:
                     pl.when(_masked_subchunk_live(lo_base, sub_tokens, kc_m, window))(
-                        body_c0
+                        lambda c0=c0, lo_base=lo_base: body_c0(c0, lo_base)
                     )
                 else:
-                    body_c0()
+                    body_c0(c0, lo_base)
 
         if grouped:
             live_groups = jnp.clip(
@@ -656,6 +853,8 @@ def store_tile(
     *,
     cfgs: configs.RpaConfigs,
     tok_ref: list | tuple = (),
+    q_rows: jax.Array | None = None,
+    partial_q: jax.Array | None = None,
 ):
     """Normalizes and writes the completed q block on its final k step.
 
@@ -696,8 +895,96 @@ def store_tile(
         assert cfgs.bq_sz % configs.TOK_TOKENS == 0
         o_u32 = o_vref.at[0].bitcast(jnp.uint32).reshape(-1, cfgs.aligned_q_head_dim)
         xt_u32 = xt_ref.bitcast(jnp.uint32)  # [(token, head pair), hd]
-        nt = configs.TOK_TOKENS
+        main_tokens = configs.TOK_TOKENS
         lo16, hi16 = jnp.uint32(0xFFFF), jnp.uint32(0xFFFF0000)
+        tail_tokens = skip_group_tokens(cfgs) if skips_pad_q(cfgs) else cfgs.bq_sz
+        if (
+            _ENABLE_PARTIAL_Q_IO
+            and no_max
+            and skips_pad_q(cfgs)
+            and q_rows is not None
+            and partial_q is not None
+            and cfgs.model.num_kv_heads == 2
+            and main_tokens % tail_tokens == 0
+            and tail_tokens < main_tokens
+            and (main_tokens * 4) % 8 == 0
+            and (tail_tokens * 4) % 8 == 0
+            and (tail_tokens * heads) % 128 == 0
+        ):
+            n_main, n_tail = _partial_q_io_blocks(
+                q_rows,
+                partial_q,
+                bq_sz=cfgs.bq_sz,
+                main_tokens=main_tokens,
+                tail_tokens=tail_tokens,
+            )
+            main_lanes = main_tokens * heads
+            main_u32_rows = main_tokens * 4
+            zero_acc_main = jnp.zeros(
+                (cfgs.acct_scratch_shape[1], main_lanes), jnp.float32
+            )
+
+            def _store_slice(tok_base, n_toks, n_lanes, n_u32_rows, xt, xt_u, zero_acc):
+                cols = pl.ds(pl.multiple_of(tok_base * heads, 128), n_lanes)
+                o_blk = o_u32.at[pl.ds(pl.multiple_of(tok_base * 4, 8), n_u32_rows)]
+                for kv_head in range(cfgs.model.num_kv_heads):
+                    o_t = normalized(
+                        acc_ref[kv_head, :hd, cols],
+                        acc_ref[kv_head, hd : hd + 1, cols],
+                    )
+                    xt[...] = o_t.astype(cfgs.serve.dtype_out).T
+                    for j in range(2):
+                        a = xt_u[pl.ds(2 * j, n_toks, 4)]
+                        b = xt_u[pl.ds(2 * j + 1, n_toks, 4)]
+                        w = jnp.concatenate(
+                            [(a & lo16) | (b << 16), (a >> 16) | (b & hi16)], axis=1
+                        )
+                        o_blk[pl.ds(kv_head * 2 + j, n_toks, 4)] = w
+                    acc_ref[kv_head, :, cols] = zero_acc
+
+            def _store_main(i, carry):
+                _store_slice(
+                    i * main_tokens,
+                    main_tokens,
+                    main_lanes,
+                    main_u32_rows,
+                    xt_ref,
+                    xt_u32,
+                    zero_acc_main,
+                )
+                return carry
+
+            lax.fori_loop(0, n_main, _store_main, 0, unroll=False)
+
+            base_tok = n_main * main_tokens
+            tail_lanes = tail_tokens * heads
+            tail_u32_rows = tail_tokens * 4
+            zero_acc_tail = jnp.zeros(
+                (cfgs.acct_scratch_shape[1], tail_lanes), jnp.float32
+            )
+            xt_sub = xt_ref.at[: tail_tokens * heads]
+            xt_sub_u32 = xt_sub.bitcast(jnp.uint32)
+
+            @pl.when(n_tail > 0)
+            def _():
+                def _store_tail(i, carry):
+                    _store_slice(
+                        base_tok + i * tail_tokens,
+                        tail_tokens,
+                        tail_lanes,
+                        tail_u32_rows,
+                        xt_sub,
+                        xt_sub_u32,
+                        zero_acc_tail,
+                    )
+                    return carry
+
+                lax.fori_loop(0, n_tail, _store_tail, 0, unroll=False)
+
+            return
+
+        nt = main_tokens
+
         for kv_head in range(cfgs.model.num_kv_heads):
             for t0 in range(0, cfgs.bq_sz, nt):
                 cols = pl.ds(t0 * heads, nt * heads)

@@ -667,3 +667,119 @@ def test_masked_subchunk_live_matches_exact_mask(
     lo_base = jnp.int32(offset - bq_base + c0)
     got = bool(transposed._masked_subchunk_live(lo_base, sub_tokens, kc_m, window))
     assert got is expected
+
+
+@pytest.mark.parametrize("bq_sz,max_partial", [(1024, 512), (512, 256)])
+@pytest.mark.parametrize(
+    "q_rows",
+    [0, 1, 63, 64, 65, 127, 128, 192, 255, 256, 257, 320, 448, 511, 512, 768, 1024],
+)
+def test_partial_q_io_blocks_exact_partition(bq_sz, max_partial, q_rows):
+    """_partial_q_io_blocks partitions live tokens into 256-token main + 64-token tail."""
+    main_tokens = configs.TOK_TOKENS
+    tail_tokens = 64
+    partial_q = q_rows <= max_partial
+    n_main, n_tail = transposed._partial_q_io_blocks(
+        jnp.int32(q_rows),
+        jnp.bool_(partial_q),
+        bq_sz=bq_sz,
+        main_tokens=main_tokens,
+        tail_tokens=tail_tokens,
+    )
+    n_main_i, n_tail_i = int(n_main), int(n_tail)
+    covered = n_main_i * main_tokens + n_tail_i * tail_tokens
+    if partial_q:
+        expected_groups = max(
+            1, min((q_rows + tail_tokens - 1) // tail_tokens, bq_sz // tail_tokens)
+        )
+        expected_tokens = expected_groups * tail_tokens
+        assert covered == expected_tokens
+        assert covered >= min(q_rows, bq_sz)
+    else:
+        assert covered == bq_sz
+        assert n_tail_i == 0
+    assert 0 <= n_tail_i < (main_tokens // tail_tokens)
+
+
+@pytest.mark.parametrize("window", [None, 2048])
+@pytest.mark.parametrize("n_kc", [1, 2, 4])
+@pytest.mark.parametrize("bq_base", [0, 64, 128, 256, 448])
+@pytest.mark.parametrize(
+    "offset",
+    [
+        -2304,
+        -2049,
+        -2048,
+        -100,
+        -1,
+        0,
+        1,
+        37,
+        63,
+        64,
+        65,
+        100,
+        127,
+        128,
+        191,
+        192,
+        193,
+        255,
+        256,
+        257,
+        319,
+        320,
+        321,
+        511,
+        512,
+        513,
+    ],
+)
+def test_grouped_masked_prefix_dead_bounds_cover_all_live_keys(
+    window, n_kc, bq_base, offset
+):
+    """Grouped masked prefix dispatch never drops any live (query, key) pair,
+    including for non-multiple-of-64 offsets and sliding-window masks."""
+    sub_tokens = 64
+    kc_m = 256
+    bkv = n_kc * kc_m
+    base_lo = jnp.int32(offset - bq_base)
+    dead_after_1, dead_after_2 = transposed._grouped_masked_prefix_dead_bounds(
+        base_lo, sub_tokens, kc_m, n_kc
+    )
+
+    q_idx = np.arange(sub_tokens)[:, None]
+    k_idx = np.arange(bkv)[None, :]
+    diff = q_idx - k_idx
+    lo_exact = offset - bq_base
+    exact = diff >= lo_exact
+    if window is not None:
+        exact = exact & (diff < lo_exact + window)
+
+    if n_kc == 1 or bool(dead_after_1):
+        c0_live = bool(
+            transposed._masked_subchunk_live(base_lo, sub_tokens, kc_m, window)
+        )
+        executed_chunks = (0,) if c0_live else ()
+    elif dead_after_2 is not None and bool(dead_after_2):
+        executed_chunks = (0, kc_m)
+    else:
+        executed_chunks = tuple(range(0, bkv, kc_m))
+
+    skipped = np.ones((bkv,), dtype=bool)
+    for c0 in executed_chunks:
+        skipped[c0 : c0 + kc_m] = False
+    # Every skipped key must be 100% masked for all queries in [0, sub_tokens).
+    assert not np.any(exact[:, skipped]), (
+        f"Dropped live key: window={window}, n_kc={n_kc}, bq_base={bq_base}, "
+        f"offset={offset}, executed={executed_chunks}"
+    )
+    # Conversely, when all keys >= kc_m are causally dead, dead_after_1 triggers.
+    causal_only = diff >= lo_exact
+    if n_kc >= 2:
+        assert bool(dead_after_1) is (not bool(np.any(causal_only[:, kc_m:])))
+    if n_kc >= 3:
+        assert dead_after_2 is not None
+        assert bool(dead_after_2) is (not bool(np.any(causal_only[:, 2 * kc_m :])))
+    else:
+        assert dead_after_2 is None

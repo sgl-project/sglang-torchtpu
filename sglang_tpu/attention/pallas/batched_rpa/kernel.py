@@ -623,6 +623,16 @@ def rpa_body(
         )
 
     if cfgs.use_transposed:
+        if transposed.skips_pad_q(cfgs):
+            # A partial q block (a sequence's last) skips its padded compute blocks.
+            s_idx = jnp.maximum(0, schedule_ref.s_idx[step, 0])
+            q_len = cu_q_lens_ref[s_idx + 1] - cu_q_lens_ref[s_idx]
+            q_rows = q_len - schedule_ref.q_idx[step, 0] * cfgs.bq_sz
+            # Only when at most half of the block's groups are live (see transposed.py).
+            partial_q = q_rows <= transposed.skip_pad_q_max_rows(cfgs)
+        else:
+            q_rows = None
+            partial_q = None
         transposed.refresh_qt(
             lazy_q,
             qt_scratch_ref,
@@ -630,6 +640,8 @@ def rpa_body(
             schedule_ref.s_idx[step, 0],
             schedule_ref.q_idx[step, 0],
             cfgs=cfgs,
+            q_rows=q_rows,
+            partial_q=partial_q,
         )
         run_tile = functools.partial(
             transposed.tile,
@@ -646,12 +658,6 @@ def rpa_body(
             vt_ref=vt_scratch_ref,
         )
         if transposed.skips_pad_q(cfgs):
-            # A partial q block (a sequence's last) skips its padded compute blocks.
-            s_idx = jnp.maximum(0, schedule_ref.s_idx[step, 0])
-            q_len = cu_q_lens_ref[s_idx + 1] - cu_q_lens_ref[s_idx]
-            q_rows = q_len - schedule_ref.q_idx[step, 0] * cfgs.bq_sz
-            # Only when at most half of the block's groups are live (see transposed.py).
-            partial_q = q_rows <= transposed.skip_pad_q_max_rows(cfgs)
             run_full_q = run_tile
 
             def run_tile(apply_mask):
@@ -700,7 +706,14 @@ def rpa_body(
                     masked = jnp.logical_and(masked, jnp.logical_not(hit))
             pl.when(masked)(lambda: run_tile(apply_mask=True))
         transposed.store_tile(
-            step, schedule_ref, acc_scratch_ref, o_vref, cfgs=cfgs, tok_ref=tok_scratch
+            step,
+            schedule_ref,
+            acc_scratch_ref,
+            o_vref,
+            cfgs=cfgs,
+            tok_ref=tok_scratch,
+            q_rows=q_rows,
+            partial_q=partial_q,
         )
         return
 
