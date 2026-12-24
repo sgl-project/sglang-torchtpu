@@ -458,15 +458,13 @@ class MultiTokenizerRouter:
 
         # In multi-tokenizer mode the N tokenizer worker processes cannot each
         # bind the zmq PULL socket used for load snapshots, so the single
-        # MultiTokenizerRouter process owns it (zmq -> SHM) and the workers
-        # read SHM only. Drain it event-driven via the socket's fd instead of
-        # polling on a timer.
+        # MultiTokenizerRouter process owns it (self-pumping zmq -> SHM) and
+        # the workers read SHM only.
         self.load_snapshot_reader = None
         if zmq_reader_owner("MultiTokenizerRouter"):
             self.load_snapshot_reader = create_load_snapshot_reader(
                 port_args, caller="MultiTokenizerRouter"
             )
-            self._loop.call_soon_threadsafe(self._register_load_snapshot_reader)
 
         self.disaggregation_bootstrap_server = start_disagg_service()
 
@@ -480,20 +478,6 @@ class MultiTokenizerRouter:
 
     def _run_loop(self):
         self._loop.run_forever()
-
-    def _register_load_snapshot_reader(self):
-        """Drain zmq load snapshots into SHM whenever the PULL socket is readable.
-
-        zmq exposes an edge-triggered fd; ``poll()`` drains it until empty, which
-        also re-arms the fd, so tokenizer workers reading SHM stay up to date
-        without any timer.
-        """
-        assert self.load_snapshot_reader is not None
-        self._loop.add_reader(
-            self.load_snapshot_reader.fileno(), self.load_snapshot_reader.poll
-        )
-        # Drain anything already queued before the fd was registered.
-        self.load_snapshot_reader.poll()
 
     async def router_worker_obj(self):
         """Forward path: workers → scheduler, with pause/continue broadcast."""

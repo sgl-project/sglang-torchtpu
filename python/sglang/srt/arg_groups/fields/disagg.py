@@ -62,6 +62,22 @@ class Disagg(msgspec.Struct):
         "prefill_complete retains KV on prefill until prefill finishes, then "
         "admits it on decode. Set the same policy on both roles. Default: early.",
     ] = "early"
+    disaggregation_decode_first_token_stream: A[
+        Optional[str],
+        Arg(
+            help=(
+                "When a PD decode server streams a request's first output token, "
+                "which prefill sampled: 'first_decode' (default) waits for the "
+                "first decode output. 'admission' offers the unsent first token "
+                "to the streamer at admission. Requests with stop_regex keep "
+                "'first_decode' timing. Requests that finish at admission "
+                "are sent immediately in either mode. Sending the first token "
+                "earlier shifts the wait for the second token from TTFT to TPOT "
+                "measured as (e2e latency - TTFT) / (output tokens - 1)."
+            ),
+            choices=["admission", "first_decode"],
+        ),
+    ] = None
     disaggregation_transfer_backend: A[
         str,
         Arg(

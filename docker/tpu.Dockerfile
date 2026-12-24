@@ -32,4 +32,14 @@ RUN if [ -n "$SGLANG_VERSION" ]; then export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_
  && if [ -n "$SGLANG_TPU_VERSION" ]; then export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_SGLANG_TPU="$SGLANG_TPU_VERSION"; fi \
  && pip install --no-deps -e ./python && pip install --no-deps -e .
 
+# Both TPU platform entry points (tpu = mode A, tpu_oot = mode B) come from the
+# plugin's metadata (sglang_tpu/README.md); fail the build if either is missing.
+RUN python -c "from importlib.metadata import entry_points; \
+eps = {ep.name: ep.dist.name for ep in entry_points(group='sglang.srt.platforms')}; \
+assert eps.get('tpu') == eps.get('tpu_oot') == 'sglang-tpu', eps"
+
+# Run in Mode B (out-of-tree plugin platform) by default, overriding older
+# base images until sglang-tpu-base is rebuilt.
+ENV SGLANG_PLATFORM=tpu_oot
+
 CMD ["/bin/bash"]

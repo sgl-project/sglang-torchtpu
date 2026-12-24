@@ -1,7 +1,7 @@
 """CPU coverage for the TPU FutureMap relay helpers in overlap_utils_tpu."""
 
 import unittest
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,63 +13,37 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
-from sglang_tpu import patches
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang_tpu.future_map import TpuFutureMap
 from sglang_tpu.overlap_utils_tpu import (
     device_accept_resolved_tpu,
     flush_direct_handoff_tpu,
+    resolve_device_accept_seq_lens_tpu,
     resolve_direct_handoff_tpu,
 )
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-@contextmanager
-def tpu_future_map():
-    """Install the TPU FutureMap patch on a CPU host, restoring it on exit."""
-    with ExitStack() as stack:
-        for name in (
-            "stash",
-            "publish",
-            "_store",
-            "stash_bonus_tokens",
-            "resolve_mixed_spec_tails",
-        ):
-            stack.enter_context(patch.object(FutureMap, name, getattr(FutureMap, name)))
-        for name in (
-            "tpu_direct_handoff",
-            "tpu_published_seq_lens",
-            "tpu_handed_off_draft",
-        ):
-            stack.enter_context(patch.object(FutureMap, name, None, create=True))
-        stack.enter_context(
-            patch.object(FutureMap, "tpu_defer_seq_lens_store", False, create=True)
-        )
-        stack.enter_context(
-            patch.object(patches, "_future_map_direct_handoff_patched", False)
-        )
-        patches._patch_future_map_direct_handoff()
-        yield
-
-
 def stash(fm, indices, payload, seq_lens, published=True) -> bool:
     """Publish then stash like the overlap forward; report whether deferred."""
-    with tpu_future_map():
-        if published is True:
-            published = indices
-        if published is not None:
-            fm.publish(published, seq_lens)
-        fm.stash(indices, payload)
-        return fm.tpu_direct_handoff is not None
+    if published is True:
+        published = indices
+    if published is not None:
+        fm.publish(published, seq_lens)
+    fm.stash(indices, payload)
+    return fm.tpu_direct_handoff is not None
 
 
 def make_case():
     algo = SimpleNamespace(
         is_eagle3=lambda: True,
+        is_dflash_family=lambda: False,
         is_some=lambda: True,
         is_ngram=lambda: False,
         need_topk=lambda: True,
     )
-    fm = FutureMap(
+    fm = TpuFutureMap(
         device="cpu",
         spec_algo=algo,
         req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros(8, 16)),
@@ -170,8 +144,7 @@ class TestDirectHandoff(CustomTestCase):
         )
         stash(fm, torch.tensor([3, 4]), other, seq_lens)
         torch.testing.assert_close(fm.output_tokens_buf[indices], payload.bonus_tokens)
-        with tpu_future_map():
-            flush_direct_handoff_tpu(fm)
+        flush_direct_handoff_tpu(fm)
         torch.testing.assert_close(
             fm.output_tokens_buf[torch.tensor([3, 4])], other.bonus_tokens
         )
@@ -252,18 +225,14 @@ class TestDirectHandoff(CustomTestCase):
             seen.append(self.output_tokens_buf[batch.mix_running_indices].clone())
 
         with patch.object(FutureMap, "resolve_mixed_spec_tails", read_tails):
-            with tpu_future_map():
-                fm.resolve_mixed_spec_tails(
-                    SimpleNamespace(mix_running_indices=indices)
-                )
+            fm.resolve_mixed_spec_tails(SimpleNamespace(mix_running_indices=indices))
         torch.testing.assert_close(seen[0], payload.bonus_tokens)
         self.assertIsNone(fm.tpu_direct_handoff)
 
     def test_bonus_token_stash_flushes_pending_rows_first(self):
         fm, batch, indices, payload, seq_lens = make_case()
         self.assertTrue(stash(fm, indices, payload, seq_lens))
-        with tpu_future_map():
-            fm.stash_bonus_tokens(indices[:1], torch.tensor([77]))
+        fm.stash_bonus_tokens(indices[:1], torch.tensor([77]))
         # The flush lands first, so the newer bonus-token write wins.
         torch.testing.assert_close(
             fm.output_tokens_buf[indices], torch.tensor([77, 12])
@@ -295,9 +264,10 @@ class TestDirectHandoff(CustomTestCase):
                 self.assertEqual(fm.publish_ready is not None, expect_event)
 
 
-def make_chain_case():
-    """A chain (MTP / experimental EAGLE3) round: it relays only bonus tokens."""
+def make_chain_case(spec_algo: SpeculativeAlgorithm = SpeculativeAlgorithm.EAGLE3):
+    """An experimental spec worker round (chain or block): relays only bonus tokens."""
     fm, _, indices, _, seq_lens = make_case()
+    fm.spec_algo = spec_algo
     fm.need_topk = fm.need_hidden_states = False
     payload = RelayPayload(bonus_tokens=torch.tensor([11, 12]))
     draft = SimpleNamespace(future_indices=indices, bonus_tokens=payload.bonus_tokens)
@@ -319,28 +289,57 @@ def chain_worker():
 
 class TestChainHandoff(CustomTestCase):
     def test_unchanged_round_relays_without_store_or_gather(self):
-        fm, batch, indices, payload, seq_lens = make_chain_case()
-        with chain_worker():
-            self.assertTrue(stash(fm, indices, payload, seq_lens))
-            # Neither publish nor stash wrote the relay buffers.
-            self.assertEqual(fm.new_seq_lens_buf.count_nonzero().item(), 0)
-            self.assertEqual(fm.output_tokens_buf.count_nonzero().item(), 0)
-            self.assertTrue(resolve_direct_handoff_tpu(fm, batch))
-        self.assertIs(batch.spec_info.bonus_tokens, payload.bonus_tokens)
-        torch.testing.assert_close(batch.seq_lens, seq_lens)
-        # The extras resolve skips its gather exactly once, for this round.
-        self.assertTrue(device_accept_resolved_tpu(fm, batch))
-        self.assertFalse(device_accept_resolved_tpu(fm, batch))
+        for algo in (SpeculativeAlgorithm.EAGLE3, SpeculativeAlgorithm.DFLASH):
+            with self.subTest(algo=algo.name):
+                fm, batch, indices, payload, seq_lens = make_chain_case(algo)
+                with chain_worker():
+                    self.assertTrue(stash(fm, indices, payload, seq_lens))
+                    # Neither publish nor stash wrote the relay buffers.
+                    self.assertEqual(fm.new_seq_lens_buf.count_nonzero().item(), 0)
+                    self.assertEqual(fm.output_tokens_buf.count_nonzero().item(), 0)
+                    self.assertTrue(resolve_direct_handoff_tpu(fm, batch))
+                self.assertIs(batch.spec_info.bonus_tokens, payload.bonus_tokens)
+                torch.testing.assert_close(batch.seq_lens, seq_lens)
+                # The extras resolve skips its gather exactly once, for this round.
+                self.assertTrue(device_accept_resolved_tpu(fm, batch))
+                self.assertFalse(device_accept_resolved_tpu(fm, batch))
 
     def test_changed_rows_flush_lengths_and_tokens_first(self):
-        fm, batch, indices, payload, seq_lens = make_chain_case()
-        with chain_worker():
-            self.assertTrue(stash(fm, indices, payload, seq_lens))
-            batch.spec_info.future_indices = indices[:1]
-            self.assertFalse(resolve_direct_handoff_tpu(fm, batch))
-        torch.testing.assert_close(fm.new_seq_lens_buf[indices], seq_lens)
-        torch.testing.assert_close(fm.output_tokens_buf[indices], payload.bonus_tokens)
-        self.assertIsNone(fm.tpu_direct_handoff)
+        for algo in (SpeculativeAlgorithm.EAGLE3, SpeculativeAlgorithm.DFLASH):
+            with self.subTest(algo=algo.name):
+                fm, batch, indices, payload, seq_lens = make_chain_case(algo)
+                with chain_worker():
+                    self.assertTrue(stash(fm, indices, payload, seq_lens))
+                    batch.spec_info.future_indices = indices[:1]
+                    self.assertFalse(resolve_direct_handoff_tpu(fm, batch))
+                torch.testing.assert_close(fm.new_seq_lens_buf[indices], seq_lens)
+                torch.testing.assert_close(
+                    fm.output_tokens_buf[indices], payload.bonus_tokens
+                )
+                self.assertIsNone(fm.tpu_direct_handoff)
+
+    def test_dflash_changed_batch_defers_future_map_gather(self):
+        from sglang_tpu.experimental.speculative.block_info import (
+            HostPaddedBlockDraftInput,
+        )
+
+        fm, _, indices, payload, _ = make_chain_case(SpeculativeAlgorithm.DFLASH)
+        seq_lens_cpu = torch.tensor([10, 20])
+        draft = HostPaddedBlockDraftInput(
+            bonus_tokens=payload.bonus_tokens,
+            new_seq_lens=seq_lens_cpu,
+            future_indices=indices,
+            tpu_host_seq_lens_is_committed=True,
+        )
+        batch = SimpleNamespace(spec_info=draft, seq_lens_cpu=seq_lens_cpu)
+        with (
+            chain_worker(),
+            patch("sglang_tpu.overlap_utils_tpu.uses_host_batch", return_value=True),
+        ):
+            self.assertTrue(resolve_device_accept_seq_lens_tpu(fm, batch))
+        self.assertIs(draft.tpu_deferred_future_map, fm)
+        self.assertIs(batch.seq_lens, seq_lens_cpu)
+        self.assertTrue(device_accept_resolved_tpu(fm, batch))
 
     def test_payload_with_extras_stores_the_deferred_lengths(self):
         fm, _, indices, payload, seq_lens = make_chain_case()

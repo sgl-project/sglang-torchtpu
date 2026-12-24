@@ -18,7 +18,16 @@ from __future__ import annotations
 import abc
 from contextlib import nullcontext
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ContextManager, Dict, Mapping, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ContextManager,
+    Dict,
+    Mapping,
+    Optional,
+    Protocol,
+    Tuple,
+)
 
 import torch
 
@@ -30,7 +39,27 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.memory_pool import KVCache
-    from sglang_tpu.kv_free_fence import KVFreeFence
+
+
+class KVFreeFence(Protocol):
+    """Scopes KV allocations and frees while a forward still in flight may
+    write freed pages.
+
+    A platform attaches a concrete fence to its allocators through
+    ``SchedulerExtension.create_kv_free_fence``. The shared allocator only
+    opens the two scopes below.
+    """
+
+    def forward_write_target(self) -> ContextManager[None]:
+        """Scope allocations whose pages only forwards write."""
+        ...
+
+    def freeing_values_written_before(
+        self, write_horizon: float | None
+    ) -> ContextManager[None]:
+        """Scope frees of values no forward formed after ``write_horizon``
+        writes."""
+        ...
 
 
 class BaseTokenToKVPoolAllocator(abc.ABC):

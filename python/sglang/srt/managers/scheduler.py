@@ -74,7 +74,6 @@ if TYPE_CHECKING:
     from torch.cuda import Stream as CudaStream
 
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang_tpu.kv_free_fence import KVFreeFence
 
 try:
     from sglang.kernels.ops.mamba.triton_ops import (
@@ -119,6 +118,7 @@ from sglang.srt.disaggregation.utils import (
     TransferBackend,
     decode_offloads_kvcache,
     get_dsa_seed_metadata_dim,
+    pp_drain_vote_key,
     prepare_abort,
 )
 from sglang.srt.distributed import bootstrap
@@ -366,13 +366,14 @@ from sglang.srt.mem_cache.common import (
     storage_prefetch_end,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
-from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
+from sglang.srt.mem_cache.kv.alloc.demand import chunk_granule, window_retirement
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     ForwardLaunch,
     forward_steps_of,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
+from sglang.srt.model_executor.encoder_swa_replay import MAX_REPLAY_TOKENS
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.runner_utils.pool import prewarm_graph_pool_borrow
 from sglang.srt.model_loader.utils import get_resolved_model_impl
@@ -417,7 +418,6 @@ from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
-    get_draft_recurrent_hidden_state_spec,
     get_draft_recurrent_hidden_state_spec_from_config,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -448,7 +448,6 @@ from sglang.srt.utils import (
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.device import is_confidential_compute, is_npu
 from sglang.srt.utils.numa_utils import get_numa_node_if_available, numa_bind_to_node
-from sglang.srt.utils.patch_torch import initialize_torch_tpu_worker
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.srt.utils.weight_versions import record_weight_version_events
 
@@ -541,7 +540,8 @@ class Scheduler(
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
     kv_checksum_computer: Optional[KvChecksumComputer] = None
-    kv_free_fence: Optional["KVFreeFence"] = None
+    # The platform's KV free fence; maybe_init_kv_free_fence sets it.
+    kv_free_fence = None
     # Draft KV pools cpu_tensor retraction backs up with the target KV.
     retraction_draft_kv_pools: tuple = ()
     # Unlimited-OCR collaborators; None for every other model.
@@ -1239,19 +1239,15 @@ class Scheduler(
             if load_bundle_dir is not None:
                 torch_compile_bundle.load(bundle_path)
 
-        warmup_scope = nullcontext()
-        if current_platform.is_tpu() and envs.SGLANG_DIRECT_COMPILE_ASYNC.get():
-            from sglang_tpu.compilation.warmup_queue import (
-                collect_warmups,
-            )
-
-            warmup_scope = collect_warmups()
-        with warmup_scope:
+        with self.scheduler_extension.graph_warmup_context():
             self.tp_worker.init_cuda_graphs()
             if self.draft_worker is not None:
                 self.draft_worker.init_cuda_graphs()
-                if current_platform.is_tpu():
-                    self.precompile_tpu_spec_ops()
+                self.scheduler_extension.precompile_spec_ops(
+                    target_runner=self.tp_worker.model_runner,
+                    draft_worker=self.draft_worker,
+                    vocab_size=self.model_config.vocab_size,
+                )
 
         # Independent DP groups repeat distributed ranks but run identical model
         # replicas. DP0 writes their shared bundles; DP-attention ranks are unique.
@@ -1541,14 +1537,12 @@ class Scheduler(
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
 
-        self._tpu_pp_chunk_cost = None
-        self._tpu_pp_cached_prefix = {}
-        if current_platform.is_tpu() and get_parallel().pp_size > 1:
-            from sglang_tpu.pp_chunk_scheduler import (
-                profile_and_install_cost_model,
-            )
-
-            profile_and_install_cost_model(self)
+        self.scheduler_extension.init_chunked_prefill(
+            runner=self.tp_worker.model_runner,
+            page_size=self.page_size,
+            chunked_prefill_size=self.chunked_prefill_size,
+            world_group=self.world_group,
+        )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -1893,21 +1887,12 @@ class Scheduler(
 
     def init_overlap(self):
         self.device_module = torch.get_device_module(self.device)
-        self.tpu_async_copy_worker = None
-        if (
-            self.device == "tpu"
-            and self.enable_overlap
-            and envs.SGLANG_TPU_ASYNC_COPY_WORKER.get()
-        ):
-            from sglang_tpu.result_copy_worker import (
-                TPUAsyncCopyWorker,
-            )
-
-            self.tpu_async_copy_worker = TPUAsyncCopyWorker(
-                # The KV free fence releases pages once copy_done completes.
-                copy_draft_tail=self._needs_kv_free_fence()
-            )
-            logger.info("TPU async result-copy worker enabled")
+        self.scheduler_extension.init_result_copier(
+            enable_overlap=self.enable_overlap,
+            forward_may_outlive_scheduling=self._forward_may_outlive_scheduling(),
+            disaggregation_mode=self.disaggregation_mode,
+            enable_hierarchical_cache=self.enable_hierarchical_cache,
+        )
 
         # CUDA-style forward/copy/schedule streams only buy overlap on backends
         # with real multi-stream execution. Single-queue backends (see
@@ -1936,7 +1921,8 @@ class Scheduler(
             attn_backends = (self.tp_worker.model_runner.attn_backend,)
         needs_cpu_seq_lens = decide_needs_cpu_seq_lens(attn_backends)
         needs_confidence_relay = decide_needs_confidence_relay()
-        self.future_map = self.spec_algorithm.create_future_map(
+        self.future_map = self.scheduler_extension.create_future_map(
+            self.spec_algorithm,
             self.device,
             self.req_to_token_pool,
             needs_cpu_seq_lens=needs_cpu_seq_lens,
@@ -2009,13 +1995,6 @@ class Scheduler(
         self.batch_record_buf = [None] * 2
         self.batch_record_ct = 0
 
-    def _uses_tpu_dma_hicache(self) -> bool:
-        from sglang_tpu.tpu_dma_hicache import is_tpu_dma_hicache_backend
-
-        return self.enable_hierarchical_cache and is_tpu_dma_hicache_backend(
-            get_memory().hicache_io_backend
-        )
-
     def _forward_may_outlive_scheduling(self) -> bool:
         """Whether a launched forward can still run while the scheduler frees
         pages and forms the next batch: under overlap, and in the PP stage loops."""
@@ -2024,109 +2003,26 @@ class Scheduler(
         # retracted result skip, mamba ping-pong buffers, PD early-send clip and event).
         return self.enable_overlap or get_parallel().pp_size > 1
 
-    def _needs_kv_free_fence(self) -> bool:
-        """Whether unordered DMAs can touch pages an in-flight forward uses:
-        TPU DMA HiCache loads and backups, or KV arriving on a PD decode server."""
-        if self.device != "tpu" or not self._forward_may_outlive_scheduling():
-            return False
-        if self.disaggregation_mode == DisaggregationMode.DECODE:
-            # The PP decode loop drives no fence hooks.
-            # TODO(norx1991): add the fence hooks there,
-            # or reject PP PD decode at startup.
-            return get_parallel().pp_size == 1
-        return self._uses_tpu_dma_hicache()
-
     def maybe_init_kv_free_fence(self):
         """Hold KV pages freed under overlap or PP back from DMA write targets,
-        and defer HiCache backups behind in-flight forwards. Raises if the fence
-        cannot cover every KV write of this server."""
-        if not self._needs_kv_free_fence():
+        when the platform's extension provides a fence."""
+        fence = self.scheduler_extension.create_kv_free_fence(
+            allocator=self.token_to_kv_pool_allocator,
+            device_module=self.device_module,
+            spec_algorithm=self.spec_algorithm,
+            forward_may_outlive_scheduling=self._forward_may_outlive_scheduling(),
+            disaggregation_mode=self.disaggregation_mode,
+            enable_hierarchical_cache=self.enable_hierarchical_cache,
+            tree_cache=self.tree_cache,
+        )
+        if fence is None:
             return
-        pp = get_parallel().pp_size > 1
-        from sglang_tpu.kv_free_fence import (
-            fence_hicache_backups,
-            install_kv_free_fence,
-            kv_free_fence_unsupported_reason,
-        )
-
-        fence_kwargs = dict(
-            # A PP stage retires a forward on an event recorded after its whole
-            # run_batch, draft writes included, not on a copied result tensor.
-            spec_algorithm=SpeculativeAlgorithm.NONE if pp else self.spec_algorithm,
-            copies_draft_tail=self.tpu_async_copy_worker is not None
-            and self.tpu_async_copy_worker.copy_draft_tail,
-        )
-        reason = kv_free_fence_unsupported_reason(
-            self.token_to_kv_pool_allocator, **fence_kwargs
-        )
-        if (
-            pp
-            and self.disaggregation_mode == DisaggregationMode.NULL
-            and not self.spec_algorithm.is_none()
-        ):
-            reason = (
-                "the unified PP loop commits speculative KV while processing "
-                "results, after the launch event the fence retires on."
-            )
-        if reason is not None:
-            # Unfenced, a DMA into a freed page can land before an in-flight
-            # forward's write to it and be overwritten without any error.
-            needed_by = (
-                f"--hicache-io-backend {get_memory().hicache_io_backend}"
-                if self._uses_tpu_dma_hicache()
-                else "A PD decode server under overlap scheduling"
-            )
-            fix = (
-                "Disable hierarchical cache to run pipeline parallelism without it."
-                if pp
-                else "Pass --disable-overlap-schedule to run without it."
-            )
-            raise ValueError(f"{needed_by} needs the KV free fence: {reason} {fix}")
-        fence = install_kv_free_fence(
-            self.token_to_kv_pool_allocator,
-            synchronize_device=self.device_module.synchronize,
-            **fence_kwargs,
-        )
         # PP forces overlap off, so at most one of the two is set. The PP loops
         # retire forwards by polling launch events, not through on_forward_done.
-        if pp:
+        if get_parallel().pp_size > 1:
             self.pp_kv_free_fence = fence
         else:
             self.kv_free_fence = fence
-        if self._uses_tpu_dma_hicache():
-            fence_hicache_backups(self.tree_cache.cache_controller, fence)
-
-    def precompile_tpu_spec_ops(self) -> None:
-        from sglang_tpu.compilation.spec_decode_compile_policy import (
-            BaseSpecDecodeCompilePolicyMixin,
-        )
-        from sglang_tpu.spec_op_precompile import (
-            precompile_spec_v2_ops,
-        )
-
-        compile_policy = self.tp_worker.model_runner.compile_policy
-        if not isinstance(compile_policy, BaseSpecDecodeCompilePolicyMixin):
-            return
-        assert compile_policy.b_bucketer is not None
-
-        draft_runner = self.draft_worker.draft_worker.draft_runner
-        hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(draft_runner)
-        if hidden_size is None or hidden_dtype is None:
-            return
-        draft_vocab_size = (
-            getattr(draft_runner.model.config, "draft_vocab_size", None)
-            or draft_runner.model.config.vocab_size
-        )
-
-        precompile_spec_v2_ops(
-            device=torch.device(self.tp_worker.model_runner.device),
-            physical_batch_buckets=compile_policy.b_bucketer.buckets,
-            num_verify_tokens=compile_policy.draft_token_num,
-            vocab_size=self.model_config.vocab_size,
-            draft_vocab_size=draft_vocab_size,
-            hidden_size=hidden_size,
-            hidden_dtype=hidden_dtype,
-        )
 
     def maybe_init_ngram_embedding(self):
         self.ngram_embedding_manager = (
@@ -2373,8 +2269,7 @@ class Scheduler(
             self.uocr_runtime.close()
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
-        if self.tpu_async_copy_worker is not None:
-            self.tpu_async_copy_worker.close()
+        self.scheduler_extension.close()
         if self.hisparse_coordinator is not None:
             self.hisparse_coordinator.destroy()
         self.tree_cache.release_host_resources()
@@ -2515,10 +2410,9 @@ class Scheduler(
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
-            if current_platform.is_tpu() and self.spec_algorithm.is_dflash():
-                # The verify window spans a single commit, so a second
-                # unprocessed forward would silently address the wrong KV slots.
-                assert len(self.result_queue) <= 1
+            self.scheduler_extension.validate_pending_results(
+                self.spec_algorithm, len(self.result_queue)
+            )
             process_last_batch_early = self.should_process_last_batch_early(
                 self.last_batch
             )
@@ -3126,6 +3020,7 @@ class Scheduler(
             req_to_token_pool=self.req_to_token_pool,
             pool_stats_observer=self.pool_stats_observer,
             get_request_lists=self.request_lists,
+            get_held_kv_owners=lambda: self._deferred_chunked_sender_aborts,
             get_chunked_req=lambda: self.chunked_req,
             get_running_batches=lambda: (
                 self.running_batch,
@@ -4569,7 +4464,7 @@ class Scheduler(
         every stage reported drained in the release consensus ``rids``."""
         still_held = []
         for req in self._deferred_chunked_sender_aborts:
-            if req.rid not in rids:
+            if pp_drain_vote_key(req) not in rids:
                 still_held.append(req)
                 continue
             req.disagg_kv_sender.clear()
@@ -4582,21 +4477,12 @@ class Scheduler(
         if not pending or get_parallel().pp_size > 1:
             # Pipeline stages free them through _release_consensus_sender_aborts.
             return
-        drained = None
-        if current_platform.is_tpu():
-            for req in pending:
-                req.disagg_kv_sender.poll()
-            # TPU ranks must free in the same step to admit matching batches.
-            # Abort seals each sender before the group samples its drain state.
-            drained = self._group_drained([req.disagg_kv_sender for req in pending])
+        drained = self.scheduler_extension.poll_drained(
+            [req.disagg_kv_sender for req in pending], self._drain_groups()
+        )
         still_held = []
-        for i, req in enumerate(pending):
+        for req, req_drained in zip(pending, drained):
             sender = req.disagg_kv_sender
-            if drained is None:
-                sender.poll()
-                req_drained = sender.drained()
-            else:
-                req_drained = drained[i]
             if not req_drained:
                 still_held.append(req)
                 continue
@@ -4605,17 +4491,11 @@ class Scheduler(
         self._deferred_chunked_sender_aborts = still_held
 
     def _group_drained(self, senders) -> List[bool]:
-        """Return drain state, coordinated across attention TP/CP on TPU."""
-        drained = [sender.drained() for sender in senders]
-        if not current_platform.is_tpu():
-            return drained
-        bits = torch.tensor(drained, dtype=torch.uint8, device="cpu")
-        for group in (self.attn_tp_cpu_group, self.attn_cp_cpu_group):
-            if group is not None and torch.distributed.get_world_size(group) > 1:
-                torch.distributed.all_reduce(
-                    bits, op=torch.distributed.ReduceOp.MIN, group=group
-                )
-        return [bool(bit) for bit in bits.tolist()]
+        """Return drain state; a platform may agree on it across attention TP/CP."""
+        return self.scheduler_extension.group_drained(senders, self._drain_groups())
+
+    def _drain_groups(self) -> tuple:
+        return (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
 
     def _build_hisparse_decode_batch(self, reqs):
         """Build a ScheduleBatch for hisparse requests transitioning from staging to decode."""
@@ -4938,6 +4818,37 @@ class Scheduler(
                 self.req_to_token_pool, self.token_to_kv_pool_allocator
             ).release_state_slot(req)
 
+    def _short_head_chunk_size(
+        self, chunked_prefill_size: Optional[int], *, page_size: int
+    ):
+        """Shrink this pass's chunk when its head request is short (see the
+        SGLANG_SHORT_HEAD_PREFILL_* envs)."""
+        short = envs.SGLANG_SHORT_HEAD_PREFILL_CHUNK_SIZE.get()
+        if chunked_prefill_size is None or not 0 < short < chunked_prefill_size:
+            return chunked_prefill_size
+        # A prefix hit may only be discovered after choosing the cap. Leave
+        # room for one aligned cut even after replay consumes its share.
+        min_chunk = chunk_granule(page_size, self.truncation_align_size)
+        if get_exec().features.enable_encoder_swa_bounded_replay:
+            min_chunk += MAX_REPLAY_TOKENS
+        if short < min_chunk:
+            return chunked_prefill_size
+        head = self.chunked_req
+        others = len(self.waiting_queue)
+        if head is None:
+            if not self.waiting_queue:
+                return chunked_prefill_size
+            head = self.waiting_queue[0]
+            others -= 1
+        left = len(head.origin_input_ids) + len(head.output_ids)
+        left -= head.prefix_len
+        # The larger limit only for a lone request: with others waiting, the
+        # full chunk fills with them instead of padding.
+        limit = short
+        if not others:
+            limit = max(short, envs.SGLANG_SHORT_HEAD_PREFILL_MAX_TOKENS.get())
+        return short if left <= limit else chunked_prefill_size
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -5026,6 +4937,15 @@ class Scheduler(
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
+        # Use the same widened page for the short cap and prefill admission.
+        prefill_page_size = (
+            self.page_size * get_parallel().attn_dcp_size
+            if current_platform.dcp_shards_every_kv_pool()
+            else self.page_size
+        )
+        chunked_prefill_size = self._short_head_chunk_size(
+            chunked_prefill_size, page_size=prefill_page_size
+        )
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -5035,27 +4955,17 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
-        adder_cls = self.get_prefill_adder_class()
-        adder_kwargs = {}
-        if self._tpu_pp_chunk_cost is not None:
-            from sglang_tpu.pp_chunk_scheduler import (
-                TpuPipelinePrefillAdder,
-                pending_step_limit,
-            )
-
-            adder_cls = TpuPipelinePrefillAdder
-            adder_kwargs = {
-                "cost": self._tpu_pp_chunk_cost,
-                "step_limit": pending_step_limit(self),
-            }
+        adder_cls, adder_kwargs = self.scheduler_extension.prefill_adder_options(
+            self.get_prefill_adder_class(),
+            waiting_queue=self.waiting_queue,
+            chunked_req=self.chunked_req,
+            mbs=self.mbs if get_parallel().pp_size > 1 else (),
+            last_mbs=self.last_mbs if get_parallel().pp_size > 1 else (),
+            tree_cache=self.tree_cache,
+        )
 
         adder = adder_cls(
-            # TPU DCP cuts prefill chunks at whole widened pages.
-            (
-                self.page_size * get_parallel().attn_dcp_size
-                if current_platform.dcp_shards_every_kv_pool()
-                else self.page_size
-            ),
+            prefill_page_size,
             self.tree_cache,
             self.token_to_kv_pool_allocator,
             running_batch,
@@ -5362,19 +5272,13 @@ class Scheduler(
             new_batch.hicache_consumer_index = (
                 self.tree_cache.ready_to_load_host_cache()
             )
-            if (
-                self.disaggregation_mode == DisaggregationMode.PREFILL
-                and current_platform.is_tpu()
-                and envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
-                and adder.host_load_indices
-            ):
-                from sglang_tpu.prefill_early_send import (
-                    tpu_hicache_load_page_ids,
+            new_batch.hicache_load_page_ids = (
+                self.scheduler_extension.hicache_load_page_ids(
+                    disaggregation_mode=self.disaggregation_mode,
+                    load_indices=adder.host_load_indices,
+                    allocator=self.token_to_kv_pool_allocator,
                 )
-
-                new_batch.hicache_load_page_ids = tpu_hicache_load_page_ids(
-                    scheduler=self, load_indices=adder.host_load_indices
-                )
+            )
 
         new_batch.prepare_for_extend()
 
@@ -5570,9 +5474,9 @@ class Scheduler(
         self.invariant_checker.run(CheckPhase.RESULT, batch)
         batch.drop_inflight_step()
         # The pages freed while the forward ran join the free lists. Every
-        # result processor has already synchronized an event recorded behind
-        # the step's `forward_done`: its `copy_done`, or on a pipeline stage its
-        # `d2h_event` (see `_pp_result_done_event`).
+        # result processor has already synchronized an event at or behind the
+        # step's `forward_done`: its `copy_done`, or on a pipeline stage its
+        # `d2h_event` (see `_pp_output_done_event`).
         forward_steps = forward_steps_of(
             getattr(self, "token_to_kv_pool_allocator", None)
         )
@@ -5913,21 +5817,7 @@ class Scheduler(
                             self._relay_forward_payload(
                                 batch, future_indices, batch_result
                             )
-                            if _is_hip:
-                                # Cross-stream sync costs more than the tiny D2H it
-                                # overlaps.
-                                batch_result.copy_to_cpu(
-                                    return_logprob=batch.return_logprob,
-                                    return_hidden_states=batch.return_hidden_states,
-                                )
-                            elif self.tpu_async_copy_worker is not None:
-                                self.tpu_async_copy_worker.submit(
-                                    batch_result,
-                                    return_logprob=batch.return_logprob,
-                                    return_hidden_states=batch.return_hidden_states,
-                                )
-                            else:
-                                self._copy_result_to_cpu(batch_result, batch)
+                            self._read_back_result(batch_result, batch)
                         else:
                             batch_result.future_indices = future_indices
 
@@ -6181,6 +6071,16 @@ class Scheduler(
         batch_result: GenerationBatchResult,
     ) -> None:
         """Stash this iter's relay payload for next iter's resolve_forward_inputs."""
+        if (
+            self._pp_wave is not None
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+            and batch.beam_tail is None
+            and self.uocr_runtime is None
+            and batch_result.next_draft_input is None
+        ):
+            # A PD prefill worker never runs decode/mixed steps that gather from
+            # future_map.output_tokens_buf.
+            return
         if self.spec_algorithm.is_ngram():
             if batch_result.next_draft_input is not None:
                 payload = RelayPayload.from_ngram(batch_result.next_draft_input)
@@ -6238,6 +6138,23 @@ class Scheduler(
             return_logprob=batch.return_logprob,
             return_hidden_states=batch.return_hidden_states,
         )
+
+    def _read_back_result(
+        self, batch_result: GenerationBatchResult, batch: ScheduleBatch
+    ) -> None:
+        """Issue the readback of a forward whose sampling ran in the forward."""
+        if _is_hip:
+            # Cross-stream sync costs more than the tiny D2H it overlaps.
+            batch_result.copy_to_cpu(
+                return_logprob=batch.return_logprob,
+                return_hidden_states=batch.return_hidden_states,
+            )
+        elif not self.scheduler_extension.copy_result_to_cpu(
+            batch_result,
+            return_logprob=batch.return_logprob,
+            return_hidden_states=batch.return_hidden_states,
+        ):
+            self._copy_result_to_cpu(batch_result, batch)
 
     def _copy_result_to_cpu(
         self, batch_result: GenerationBatchResult, batch: ScheduleBatch
@@ -7574,7 +7491,7 @@ def run_scheduler_process(
     display_dp_rank: Optional[int] = None,
     display_moe_ep_rank: Optional[int] = None,
 ):
-    initialize_torch_tpu_worker(server_args, tp_rank, pp_rank, dp_rank=dp_rank)
+    current_platform.prepare_worker(server_args, tp_rank, pp_rank, dp_rank)
 
     # Load plugins so hooks can override Scheduler and its dependencies.
     load_plugins()

@@ -21,7 +21,7 @@ from sglang.test.test_utils import (
     CustomTestCase,
     popen_launch_server,
 )
-from sglang.test.tpu.utils.server_test_suite import (
+from sglang_tpu.testing.utils.server_test_suite import (
     chip_pin_for_test,
     chip_url_for_test,
 )
@@ -126,7 +126,7 @@ class TestTpuQwen306bSinglehostFlywheel(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        os.environ.setdefault("SGLANG_PLATFORM", "tpu")
+        os.environ.setdefault("SGLANG_PLATFORM", "tpu_oot")
         cls.rpa = _serve("pallas_tpu_rpa_v3", cls.KV_CACHE_DTYPE)
         cls.flywheel = _serve("flywheel", cls.KV_CACHE_DTYPE)
 

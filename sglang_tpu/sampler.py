@@ -7,13 +7,16 @@ from __future__ import annotations
 import functools
 import logging
 from dataclasses import replace
-from typing import NamedTuple, Optional
+from typing import List, NamedTuple, Optional
 
 import torch
 
 from sglang.srt.compilation.compiled_op import compiled_op
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.logits_processor import DistributedTopKBackend
+from sglang.srt.layers.logprob_processor import LogprobResult, OutputLogprobProcessor
 from sglang.srt.layers.sampler import (
+    SGLANG_RETURN_ORIGINAL_LOGPROB,
     SYNC_TOKEN_IDS_ACROSS_TP,
     Sampler,
     _SamplingMaskCapture,
@@ -27,7 +30,12 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.fused_eager import fused_eager_ops, submit
-from sglang_tpu.top_k import PallasDistributedTopKConfig
+from sglang_tpu.top_k import (
+    PallasDistributedTopKConfig,
+    TpuVocabShard,
+    distributed_tpu_top_k,
+    register_tpu_top_k_ops,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +75,7 @@ def distributed_top_k_candidate_width(logits_processor, lm_head) -> Optional[int
     TPU-owned state.
     """
 
-    if not getattr(logits_processor, "use_tpu_distributed_top_k", False):
+    if getattr(logits_processor, "distributed_top_k_backend", None) is None:
         return None
 
     state = _DISTRIBUTED_TOP_K_STATES.get(id(logits_processor))
@@ -211,7 +219,7 @@ def negotiate_distributed_argmax(model) -> bool:
     output_head = _distributed_top_k_output_head(model)
     if (
         output_head is None
-        or not getattr(logits_processor, "use_tpu_distributed_top_k", False)
+        or getattr(logits_processor, "distributed_top_k_backend", None) is None
         or not model_parallel_is_initialized()
     ):
         return False
@@ -392,6 +400,28 @@ def select_logits_output_mode(forward_batch, model) -> LogitsOutputMode:
     if requested_top_k is None or requested_top_k > candidate_width:
         return LogitsOutputMode.FULL_VOCAB
     return LogitsOutputMode.DISTRIBUTED_TOP_K
+
+
+class TpuDistributedTopK(DistributedTopKBackend):
+    """The "tpu" sampling backend's exact top-k over the TP vocabulary shards.
+
+    Registered with ``register_distributed_top_k_backend`` next to TpuSampler.
+    """
+
+    def prepare(self, logits_processor) -> None:
+        # The local TopK schema; StableHLO export itself remains lazy.
+        register_tpu_top_k_ops()
+
+    def select_logits_output_mode(self, forward_batch, model) -> LogitsOutputMode:
+        return select_logits_output_mode(forward_batch, model)
+
+    def candidate_width(self, logits_processor, lm_head) -> Optional[int]:
+        return distributed_top_k_candidate_width(logits_processor, lm_head)
+
+    def top_k(self, local_logits, lm_head, k, *, group):
+        return distributed_tpu_top_k(
+            local_logits, TpuVocabShard.from_lm_head(lm_head), k, group=group
+        )
 
 
 def sample_from_global_top_k_logits(
@@ -600,6 +630,49 @@ class _DeviceParamCache:
         return replace(info, sampling_params_on_cpu=False, **params)
 
 
+def _sampled_token_logprobs(
+    values: torch.Tensor, batch_next_token_ids: torch.Tensor, *, from_probs=False
+) -> torch.Tensor:
+    """Gather each row's sampled-token logprob, clamped like the full-row path.
+
+    The log and the clamp are elementwise, so applying them after the gather
+    returns the values the full-vocabulary ops would; the region is one program.
+    """
+    with fused_eager_ops(values.device.type == "tpu") as fused:
+        token_values = torch.gather(values, 1, batch_next_token_ids.view(-1, 1))
+        if from_probs:
+            token_values = torch.log(token_values)
+        token_logprobs = token_values.squeeze(1).clamp(
+            min=torch.finfo(values.dtype).min
+        )
+    if fused:
+        submit((token_logprobs,))
+    return token_logprobs
+
+
+class TpuOutputLogprobProcessor(OutputLogprobProcessor):
+    """Serve sampled-token-only logprob requests with one program per step.
+
+    The base path clamps the whole [bs, vocab] row and gathers with a fresh
+    arange; each op is its own eager program on the scheduler thread.
+    """
+
+    def compute_logprobs(
+        self,
+        logprobs: torch.Tensor,
+        top_logprobs_nums: List[int],
+        token_ids_logprobs: List[List[int]],
+        batch_next_token_ids: torch.Tensor,
+    ) -> LogprobResult:
+        if not only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs):
+            return super().compute_logprobs(
+                logprobs, top_logprobs_nums, token_ids_logprobs, batch_next_token_ids
+            )
+        return LogprobResult(
+            token_logprobs=_sampled_token_logprobs(logprobs, batch_next_token_ids)
+        )
+
+
 class TpuSampler(Sampler):
     """Consume a pre-gather global TopK for eligible TPU sampling batches.
     Every other batch delegates to the full-vocabulary sampler implementation."""
@@ -607,6 +680,7 @@ class TpuSampler(Sampler):
     def __init__(self):
         super().__init__()
         self._device_params = _DeviceParamCache()
+        self.output_logprob_processor = TpuOutputLogprobProcessor()
 
     def forward(
         self,
@@ -671,6 +745,26 @@ class TpuSampler(Sampler):
 
         # No global TopK: sample from the full-vocabulary logits instead.
         if not logits_output.has_next_token_global_top_k:
+            if return_logprob and self._sampled_logprob_from_probs(
+                sampling_info, top_logprobs_nums, token_ids_logprobs
+            ):
+                token_ids = super().forward(
+                    logits_output,
+                    sampling_info,
+                    False,
+                    top_logprobs_nums,
+                    token_ids_logprobs,
+                    positions,
+                )
+                # Core sampler_softmax(..., out=logits) leaves the probs here;
+                # test_matches_the_full_vocabulary_log fails if upstream changes it.
+                probs = logits_output.next_token_logits
+                LogprobResult(
+                    token_logprobs=_sampled_token_logprobs(
+                        probs, token_ids, from_probs=True
+                    )
+                ).write_output_to(logits_output)
+                return token_ids
             token_ids = super().forward(
                 logits_output,
                 sampling_info,
@@ -696,6 +790,22 @@ class TpuSampler(Sampler):
         batch_next_token_ids = batch_next_token_ids.to(torch.int64)
         self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
         return batch_next_token_ids
+
+    def _sampled_logprob_from_probs(
+        self, sampling_info, top_logprobs_nums, token_ids_logprobs
+    ) -> bool:
+        """Whether the base sampler would return log(probs) and only the sampled
+        token's column is read, so the full-vocabulary log can be skipped."""
+        return (
+            not sampling_info.is_all_greedy
+            and sampling_info.sampling_mask_batch_indices is None
+            and not self.enable_deterministic
+            and self.rl_on_policy_target is None
+            and not SGLANG_RETURN_ORIGINAL_LOGPROB
+            # True on-policy mode scores the tokens in its Sampler.forward hook.
+            and not envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get()
+            and only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs)
+        )
 
     def _sync_token_ids_across_tp(
         self, batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo

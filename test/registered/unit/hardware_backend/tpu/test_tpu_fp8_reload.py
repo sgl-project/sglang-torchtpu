@@ -485,6 +485,43 @@ class TestTpuFp8Reload(unittest.TestCase):
         run_session(load_skipped=True)
         self.assertTrue(torch.isfinite(skipped.weight.float()).all())
 
+    def _online_fp8_linear(self):
+        layer = nn.Module()
+        layer.orig_dtype = torch.bfloat16
+        layer.weight = ModelWeightParameter(
+            data=torch.randn(32, 64, dtype=torch.bfloat16),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=_loader_fn,
+        )
+        record_fp8_linear_before_process(None, layer)
+        prepare_tpu_online_fp8_linear_weights(layer, dtype=_FP8)
+        return layer
+
+    def test_restore_frees_the_old_buffer_before_reallocating(self):
+        """The served buffer is freed, not left live beside the reload buffer."""
+        layer = self._online_fp8_linear()
+        param = layer.weight
+        served = param.data
+        self.assertGreater(served.untyped_storage().nbytes(), 0)
+
+        restore_reload_params(layer)
+
+        self.assertEqual(served.untyped_storage().nbytes(), 0)
+        self.assertIs(layer.weight, param)
+        self.assertEqual(tuple(param.shape), (32, 64))
+        self.assertEqual(param.dtype, torch.bfloat16)
+
+    def test_restore_keeps_storage_another_tensor_uses(self):
+        layer = self._online_fp8_linear()
+        layer.register_buffer("alias", layer.weight.data.view(-1), persistent=False)
+        before = layer.alias.clone()
+
+        restore_reload_params(layer)
+
+        self.assertGreater(layer.alias.untyped_storage().nbytes(), 0)
+        self.assertTrue(torch.equal(layer.alias, before))
+
 
 if __name__ == "__main__":
     unittest.main()

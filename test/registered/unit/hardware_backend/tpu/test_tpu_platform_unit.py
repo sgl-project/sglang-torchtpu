@@ -5,9 +5,12 @@ These tests mock torch_tpu so they can run on any machine without TPU hardware.
 
 import argparse
 import builtins
+import json
 import logging
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
@@ -18,6 +21,7 @@ import torch.compiler.config as compiler_config
 
 from sglang.srt.arg_groups.hicache_hook import handle_hicache
 from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.muse_spark_hook import apply_muse_spark_env_defaults
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.parallel_hook import handle_elastic_ep
 from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
@@ -151,6 +155,139 @@ class TestTpuStartupCleanupValidation(CustomTestCase):
         )
         with self.assertRaisesRegex(ValueError, "elastic EP"):
             run_hook(handle_other_validations, args)
+
+
+class TestMuseSparkFreeSwaSlotsHook(CustomTestCase):
+    """TPU resolution hook preserves FREE_OUT_OF_WINDOW_SLOTS=True for Muse Spark."""
+
+    _ENV_NAME = envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.name
+
+    @classmethod
+    def setUpClass(cls):
+        from sglang.srt.configs.muse_spark import MuseSparkConfig
+
+        super().setUpClass()
+        cls._tmpdir = tempfile.mkdtemp(prefix="tpu_muse_free_swa_")
+        cls.addClassCleanup(shutil.rmtree, cls._tmpdir, ignore_errors=True)
+        cls._muse_dir = os.path.join(cls._tmpdir, "muse")
+        MuseSparkConfig(
+            architectures=["MuseSparkForConditionalGeneration"]
+        ).save_pretrained(cls._muse_dir)
+        cls._llama_dir = os.path.join(cls._tmpdir, "llama")
+        os.makedirs(cls._llama_dir)
+        with open(os.path.join(cls._llama_dir, "config.json"), "w") as handle:
+            json.dump(
+                {
+                    "architectures": ["LlamaForCausalLM"],
+                    "model_type": "llama",
+                    "hidden_size": 16,
+                    "intermediate_size": 32,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 8,
+                    "num_hidden_layers": 2,
+                    "vocab_size": 128,
+                    "max_position_embeddings": 2048,
+                },
+                handle,
+            )
+
+    def _run_hooks(
+        self, *, device, model_path, explicit_env=None, is_cuda=False, is_hip=False
+    ):
+        from sglang.srt.runtime_context import override_platform
+
+        args = ServerArgs(model_path="dummy", device=device)
+        args.model_path = model_path
+        args._quantization_explicitly_unset = False
+        with patch.dict(os.environ):
+            os.environ.pop(self._ENV_NAME, None)
+            if explicit_env is not None:
+                os.environ[self._ENV_NAME] = explicit_env
+            with override_platform(
+                is_cuda=is_cuda,
+                is_hip=is_hip,
+                is_tpu=device == "tpu",
+                is_sm100=False,
+                is_sm90=False,
+                is_blackwell=False,
+            ):
+                run_hook(handle_pd_disaggregation, args)
+                apply_muse_spark_env_defaults(args)
+            return (
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.is_set(),
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get(),
+            )
+
+    def test_tpu_muse_spark_unset_defaults_to_true(self):
+        is_set, value = self._run_hooks(device="tpu", model_path=self._muse_dir)
+        self.assertTrue(is_set)
+        self.assertTrue(value)
+
+    def test_tpu_muse_spark_explicit_zero_is_preserved(self):
+        is_set, value = self._run_hooks(
+            device="tpu",
+            model_path=self._muse_dir,
+            explicit_env="0",
+        )
+        self.assertTrue(is_set)
+        self.assertFalse(value)
+
+    def test_tpu_non_muse_sets_env_to_true(self):
+        is_set, value = self._run_hooks(device="tpu", model_path=self._llama_dir)
+        self.assertTrue(is_set)
+        self.assertTrue(value)
+
+    def test_cuda_and_amd_muse_spark_keep_upstream_default(self):
+        for name, is_cuda, is_hip in (("cuda", True, False), ("amd", False, True)):
+            with self.subTest(platform=name):
+                is_set, value = self._run_hooks(
+                    device="cuda",
+                    model_path=self._muse_dir,
+                    is_cuda=is_cuda,
+                    is_hip=is_hip,
+                )
+                self.assertTrue(is_set)
+                self.assertFalse(value)
+
+    def test_tpu_instance_connector_sets_env_to_true(self):
+        with patch.dict(os.environ):
+            os.environ.pop(self._ENV_NAME, None)
+            args = ServerArgs(model_path="dummy", device="tpu")
+            args.model_path = "instance://cluster"
+            run_hook(handle_pd_disaggregation, args)
+            self.assertTrue(
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.is_set()
+            )
+            self.assertTrue(
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
+            )
+
+    def test_full_pipeline_preserves_free_swa_slots_on_tpu(self):
+        from sglang.srt.runtime_context import override_platform
+
+        with patch.dict(os.environ):
+            os.environ.pop(self._ENV_NAME, None)
+            with override_platform(
+                is_cuda=False,
+                is_hip=False,
+                is_tpu=True,
+                is_sm100=False,
+                is_sm90=False,
+                is_blackwell=False,
+            ):
+                args = ServerArgs(
+                    model_path=self._muse_dir,
+                    device="tpu",
+                    tp_size=1,
+                    random_seed=42,
+                )
+                args.resolve_once()
+            self.assertTrue(
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.is_set()
+            )
+            self.assertTrue(
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
+            )
 
 
 class TestTpuPlatformIdentity(CustomTestCase):
@@ -478,6 +615,41 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 QKV_BACKEND_IMPL[self.platform.get_default_vision_attention_backend()],
                 VisionTpuAttention,
             )
+
+    def test_hybrid_linear_attention_builds_the_pallas_backends_in_both_modes(self):
+        """attn_backend_wrapper builds core's GDN / KDA class through the
+        linear-attention registry; on TPU (in-tree and OOT identity) that must
+        build the Pallas backends."""
+        from sglang.srt.layers.attention import attention_registry as registry
+        from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
+        from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
+        from sglang_tpu.attention_kda_pallas import TpuKDAAttnBackend
+        from sglang_tpu.tpu_platform import _register_attention_backends
+
+        with (
+            patch.dict(registry.ATTENTION_BACKENDS),
+            patch.dict(registry.DRAFT_ATTENTION_BACKENDS),
+            patch.dict(registry.OOT_LINEAR_ATTENTION_BACKENDS, clear=True),
+            patch.dict(QKV_BACKEND_IMPL),
+        ):
+            _register_attention_backends()
+            for platform in (TpuSRTPlatform(), TpuOOTPlatform()):
+                for core_cls, tpu_cls in (
+                    (GDNAttnBackend, TpuGDNAttnBackend),
+                    (KDAAttnBackend, TpuKDAAttnBackend),
+                ):
+                    with (
+                        self.subTest(platform=type(platform), backend=core_cls),
+                        patch("sglang.srt.platforms.current_platform", platform),
+                        patch.object(tpu_cls, "__init__", return_value=None) as init,
+                    ):
+                        backend = registry._create_linear_attention_backend(
+                            "runner", core_cls
+                        )
+                        self.assertIs(type(backend), tpu_cls)
+                        init.assert_called_once_with("runner")
 
 
 class TestTpuReplicaGroupSelection(CustomTestCase):

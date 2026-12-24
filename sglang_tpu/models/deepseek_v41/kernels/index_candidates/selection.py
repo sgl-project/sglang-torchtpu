@@ -16,7 +16,8 @@ import jax
 import jax.numpy as jnp
 
 from sglang_tpu.kernels import scheduling_group
-from sglang_tpu.kernels.index_selection import streaming_topk
+from sglang_tpu.kernels.index_selection import sparsecore_topk
+from sglang_tpu.kernels.index_selection.block_topk import ordered_bits
 from sglang_tpu.kernels.index_selection.fp8.tuned import PACKED_FP8_MQA_CONFIG
 from sglang_tpu.kernels.index_selection.selection import (
     TileBlocks,
@@ -50,24 +51,21 @@ def _select_candidate_tokens(
     """Select compact scores and map winners to logical token IDs."""
     if k == 0:
         return jnp.empty((scores.shape[0], 0), jnp.int32)
-    if unordered and streaming_topk.is_supported(
-        scores.shape[1],
-        k,
-        reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(k),
-        logical_block_count=candidates.shape[1],
-    ):
-        return streaming_topk.streaming_topk(
+    if unordered and sparsecore_topk.is_supported(scores.shape[1], k):
+        slots = sparsecore_topk.sparsecore_topk(
             scores,
-            valid_lengths=(
-                None if valid_lengths is None else valid_lengths.reshape(-1, 1)
-            ),
-            logical_blocks=candidates,
             k=k,
+            valid_lengths=valid_lengths,
             exclude_neg_inf=True,
-            unordered=True,
-            reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(k),
             scheduling_group_id=scheduling_group_id,
         )
+        safe_slots = jnp.maximum(slots, 0)
+        logical = (
+            jnp.take_along_axis(candidates, safe_slots // block_size, axis=1)
+            * block_size
+            + safe_slots % block_size
+        )
+        return jnp.where(slots >= 0, logical, -1)
     if unordered:
         values, slots = jax.lax.top_k(scores, k)
         logical = (
@@ -81,7 +79,7 @@ def _select_candidate_tokens(
         + slots % block_size
     )
     _, logical, slots = jax.lax.sort(
-        (~streaming_topk.ordered_bits(scores), logical, slots), dimension=1, num_keys=2
+        (~ordered_bits(scores), logical, slots), dimension=1, num_keys=2
     )
     logical, slots = logical[:, :k], slots[:, :k]
     values = jnp.take_along_axis(scores, slots, axis=1)
