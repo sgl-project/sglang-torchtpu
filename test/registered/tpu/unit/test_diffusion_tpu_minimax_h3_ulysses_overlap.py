@@ -71,10 +71,11 @@ class TestUlyssesPackKernel(CustomTestCase):
         _skip_unless_tpu7x(self)
         rows = 520
         for ranks in (8, 4, 2):
-            with self.subTest(ranks=ranks):
-                self._check_pack(ranks, HEADS // ranks, rows)
+            for row_major in (False, True):
+                with self.subTest(ranks=ranks, row_major=row_major):
+                    self._check_pack(ranks, HEADS // ranks, rows, row_major)
 
-    def _check_pack(self, ranks, local_heads, rows):
+    def _check_pack(self, ranks, local_heads, rows, row_major):
         gen = _gen(ranks)
         width = ranks * local_heads * 128
         qkv = (torch.randn(rows, 3 * width, generator=gen) * 4).bfloat16()
@@ -108,12 +109,15 @@ class TestUlyssesPackKernel(CustomTestCase):
                     overlap.HEADS_PER_GROUP,
                     overlap.LEAD,
                     first_group,
+                    int(row_major),
                 )
             )
         self.assertEqual(len(got), len(sizes))
         head = 0
         for g, (size, lead) in enumerate(zip(sizes, leads)):
             buffer = got[g].to("cpu")
+            if row_major:
+                buffer = buffer.view(ranks, rows, lead + 3 * size, 128).transpose(1, 2)
             self.assertEqual(buffer.shape, (ranks, lead + 3 * size, rows, 128))
             for j in range(size):
                 for w in range(ranks):
@@ -152,26 +156,69 @@ class TestUlyssesPackKernel(CustomTestCase):
 
 
 class TestExchangeBufferAttention(CustomTestCase):
+    def test_row_major_only_for_straddling_single_head_groups(self):
+        for shards, shard_rows in (
+            (8, 4864),
+            (16, 2432),
+            (8, 4736),
+            (8, 4160),
+            (4, 9600),
+            (8, 4992),
+            (8, 256),
+        ):
+            with self.subTest(shards=shards, shard_rows=shard_rows):
+                self.assertTrue(overlap._row_major(shard_rows, shards))
+        with patch.object(overlap, "HEADS_PER_GROUP", 2):
+            self.assertFalse(overlap._row_major(4864, 8))
+        for shards, shard_rows in (
+            (8, 2048),
+            (2, 8192),
+            (8, 4860),
+            (8, 4856),
+            (8, 128),
+        ):
+            with self.subTest(shards=shards, shard_rows=shard_rows):
+                self.assertFalse(overlap._row_major(shard_rows, shards))
+
     def test_parts_kernel_matches_the_live_length_kernel_per_head(self):
-        # q|k|v of 2 heads read in place from a [ranks, parts, rows, 128]
-        # buffer, one leading part of garbage before them, against the
-        # live-length kernel over the gathered [S, 2 * 128] rows.
+        # Compare both exchange layouts with gathered rows. The first part
+        # holds unrelated data from the preceding output exchange.
         _skip_unless_tpu7x(self)
         tsa = tpu_splash_attn
         self.assertTrue(tsa._check_splash_available())
         tsa._register_ops()
-        heads = 2
-        for ranks, shard_rows, live in ((8, 2048, 16000), (2, 8192, 16384)):
+        cases = (
+            (8, 2048, 16000, False),  # aligned BlockSpec
+            (2, 8192, 16384, False),  # aligned BlockSpec
+            (8, 4160, 33280, False),  # whole-block KV walk at a ragged edge
+            (8, 4864, 37730, False),  # straddling exact-multiple (U8 5s)
+            (8, 4864, 38912, False),  # straddling full live
+            (16, 2432, 37730, False),  # straddling exact-multiple (U16 5s)
+            (8, 4736, 37730, False),  # straddling + logical pad (37888 -> 38912)
+            (8, 4736, 37888, False),  # straddling + logical pad, live == seq
+            (4, 9600, 37730, False),  # straddling + logical pad (38400 -> 38912)
+            (8, 256, 1800, False),  # running-max path (lazy_offset=False)
+            (8, 4864, 0, False),  # all padding
+            (8, 4864, 1, False),  # single live token
+            (8, 4736, 37730, True),  # large logits redo + logical pad
+        )
+        for ranks, shard_rows, live, large_logits in cases:
             seq = ranks * shard_rows
-            with self.subTest(ranks=ranks, live=live):
-                blocks, _, rows = tsa._live_length_kernel(seq, seq)
-                self.assertEqual(rows, seq)
-                self.assertEqual(shard_rows % blocks[0], 0)
-                self.assertEqual(shard_rows % blocks[1], 0)
-                gen = _gen(seq + live)
+            with self.subTest(
+                ranks=ranks, shard_rows=shard_rows, live=live, large_logits=large_logits
+            ):
+                row_major = overlap._row_major(shard_rows, ranks)
+                heads = 1 if row_major else 2
+                gen = _gen(seq + live + int(large_logits))
                 buffer = torch.randn(
                     ranks, 1 + 3 * heads, shard_rows, 128, generator=gen
                 )
+                if large_logits:
+                    gain = torch.empty(ranks, 1, shard_rows, 1).uniform_(
+                        math.log(1.25), math.log(10.0), generator=gen
+                    )
+                    buffer[:, 1::3] = buffer[:, 1::3] * gain.exp()
+                    buffer[:, 2::3] = buffer[:, 2::3] * 6.0
                 buffer = buffer.bfloat16()
                 # [S, heads * 128] rows of q, k and v.
                 q, k, v = (
@@ -183,6 +230,8 @@ class TestExchangeBufferAttention(CustomTestCase):
                 full = tsa._FLASH_LIVE_LENGTH_OP(
                     q.to("tpu"), k.to("tpu"), v.to("tpu"), live_t, scale, heads
                 ).to("cpu")
+                if row_major:
+                    buffer = buffer.transpose(1, 2).contiguous().flatten(2)
                 got = tsa._FLASH_LIVE_LENGTH_PARTS_OP(
                     buffer.to("tpu"), live_t, scale, heads, 1
                 ).to("cpu")
@@ -322,6 +371,8 @@ def _rows_kernel(q, k, v, live, scale, heads):
 
 def _parts_kernel(buffer, live, scale, heads, col):
     """The parts op's contract: ``[W, P, R, 128]`` -> ``[W, heads, R, 128]``."""
+    if buffer.dim() == 3:
+        buffer = buffer.unflatten(2, (-1, 128)).transpose(1, 2)
     shards, _, rows, d = buffer.shape
     seq = buffer.permute(1, 0, 2, 3).reshape(buffer.shape[1], shards * rows, d)
     out = [
@@ -338,7 +389,7 @@ def _pack_op(count):
     ``[W, lead + 3 * size, R, 128]`` with q, k, v per head after ``lead``
     empty parts."""
 
-    def op(qkv, q_w, k_w, cache, eps, ranks, per_group, lead, first_group):
+    def op(qkv, q_w, k_w, cache, eps, ranks, per_group, lead, first_group, row_major):
         rows = qkv.shape[0]
         local = qkv.shape[1] // (3 * ranks * 128)
         sizes, leads = pack.group_layout(local, per_group, lead)
@@ -352,7 +403,8 @@ def _pack_op(count):
                 for t in (q, k, v)
             ]
             empty = qkv.new_zeros((ranks, leads[g], rows, 128))
-            out.append(torch.cat([empty, torch.stack(parts, dim=1)], dim=1))
+            buf = torch.cat([empty, torch.stack(parts, dim=1)], dim=1)
+            out.append(buf.transpose(1, 2).flatten(2) if row_major else buf)
         return tuple(out)
 
     return op
@@ -406,14 +458,11 @@ class TestPipelineMatchesSerial(CustomTestCase):
         self.assertTrue(torch.equal(got, want))
 
     def test_pipeline_matches_serial_attention(self):
-        # 2 x 2048 rows: the kernel reads the exchange buffers in place;
-        # 4 x 1024 rows: its blocks straddle ranks, so each group is copied
-        # out. Three local heads: groups 0 and 1 go first, group 2's input
-        # rides with group 0's output.
+        # 2 x 2048 (aligned) and 4 x 1024 (straddling) both read the exchange
+        # buffers in place. Three local heads: groups 0 and 1 go first, group
+        # 2's input rides with group 0's output.
         for world, shard_rows in ((2, 2048), (4, 1024)):
-            self.assertEqual(
-                overlap._blocks_divide(shard_rows, world), world == 2, world
-            )
+            self.assertEqual(overlap._row_major(shard_rows, world), world == 4)
             for fused in (False, True):
                 with self.subTest(world=world, fused=fused):
                     self._check(

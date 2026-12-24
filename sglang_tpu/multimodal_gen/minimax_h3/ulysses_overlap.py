@@ -17,13 +17,11 @@ Runtime patch, tracked debt:
   collective as group g + LEAD's input (one buffer, destination-major on dim
   0, then parts: attention output, then q, k, v per head, each part one
   contiguous [rows, 128] run), and the live-length kernel reads q|k|v from
-  the received buffer in place. With FUSED_PACK the forward norms and rotates
-  q/k straight into those buffers (kernels/ulysses_pack.py). When the
-  kernel's blocks do not tile each rank's rows (at Ulysses 8, S % 16384 != 0
-  with 2048-row blocks) or it pads the sequence to whole blocks, a block
-  straddles two source ranks' runs, so the group's
-  q|k|v are first copied out into ``[S, heads_g * d]`` rows (one cheap copy
-  per part) and the kernel runs exactly as in the full call. Heads are
+  the received buffer in place. When a block crosses ranks, single-head
+  groups instead pack parts side by side in each row: flattening rank and
+  row then needs no copy. Short autotuned calls and straddling multi-head
+  groups keep the copy path. With FUSED_PACK the forward norms and rotates
+  q/k straight into those buffers (kernels/ulysses_pack.py). Heads are
   independent and the kernel runs each head with the full call's block sizes,
   so the result is bit-identical; only the schedule and data movement change.
   Async all-to-alls need ``env_override.ASYNC_ALL_TO_ALL_FLAGS``, which
@@ -120,13 +118,19 @@ def _copy_path_pad(seq: int) -> int:
     every head's result is unchanged."""
     from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
 
-    blocks, lazy_offset, rows = tsa._live_length_kernel(seq, seq)
-    if not lazy_offset or rows != seq or seq <= tsa._LIVE_LENGTH_PAD_MIN_SEQ:
-        return 0
-    padded = tsa._round_up(seq, blocks[1])
-    if padded == seq or tsa._live_length_kernel(padded, padded)[0] != blocks:
-        return 0
-    return padded - seq
+    return tsa._copy_path_pad(seq)
+
+
+def _row_major(rows: int, world: int) -> bool:
+    from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
+
+    seq = rows * world
+    return (
+        HEADS_PER_GROUP == 1
+        and rows % 16 == 0
+        and tsa._live_length_kernel(seq, seq)[0] is not None
+        and not _blocks_divide(rows, world)
+    )
 
 
 def _eligible(attention, q, k, v, kwargs) -> bool:
@@ -166,7 +170,8 @@ def _eligible(attention, q, k, v, kwargs) -> bool:
 def _exchange_attend(attention, cu_seqlens, *, world, rows, sizes, first, combine):
     """The head-group pipeline over prepared exchange buffers.
 
-    Buffers are part-major, ``[rank, parts, rows, d]``: ``first(g)`` is group
+    Inputs are ``[rank, parts, rows, d]`` or ``[rank, rows, parts * d]``
+    for single-head row-major exchanges. ``first(g)`` is group
     g's send buffer (parts q, k, v per head) for the first LEAD groups;
     ``combine(out_g, nxt)`` the send buffer carrying group g's attention
     output ``[rank, heads_g, rows, d]`` in its first parts and group nxt's
@@ -177,18 +182,18 @@ def _exchange_attend(attention, cu_seqlens, *, world, rows, sizes, first, combin
     impl = attention._attention_impl
     live = cu_seqlens[1:2].to(torch.int32)
     groups = len(sizes)
-    in_place = _blocks_divide(rows, world)
+    row_major = _row_major(rows, world)
+    in_place = row_major or _blocks_divide(rows, world)
     pad = 0 if in_place else _copy_path_pad(world * rows)
 
     def attend(buffer, size, col):
-        """Group attention over a received buffer ``[source rank, parts,
-        rows, d]``; returns ``[source rank, size, rows, d]``."""
+        """Return ``[source rank, size, rows, d]`` for either input layout."""
         if in_place:
             # source rank w's rows are the gathered sequence's rows w * rows ..
             return tpu_splash_attn._FLASH_LIVE_LENGTH_PARTS_OP(
                 buffer, live, impl.softmax_scale, size, col
             )
-        # A kernel block straddles source ranks: copy each part out into the
+        # Autotuned or multi-head fallback: copy each part into the
         # gathered sequence's [S, size * d] rows, as the full call reads them.
         d = buffer.shape[-1]
         q_g, k_g, v_g = (
@@ -217,7 +222,10 @@ def _exchange_attend(attention, cu_seqlens, *, world, rows, sizes, first, combin
         nxt = g + LEAD
         if nxt < groups:
             both = _exchange(combine(out_g, nxt))
-            outs.append(both[:, :size])
+            if row_major:
+                outs.append(both[:, :, :128].unsqueeze(1))
+            else:
+                outs.append(both[:, :size])
             received[nxt] = (both, size)
         else:
             outs.append(_exchange(out_g))
@@ -240,8 +248,13 @@ def _pipelined_core(attention, q, k, v, *, cu_seqlens):
     # [rows, rank, local head, d] views of the projections
     q4, k4, v4 = (t.unflatten(1, (world, h_local)) for t in (q, k, v))
 
+    row_major = _row_major(rows, world)
+
     def pack(g):
-        """Group g's q|k|v, destination-major: ``[rank, 3 * heads_g, rows, d]``."""
+        if row_major:
+            return torch.cat(
+                [t[:, :, starts[g]] for t in (q4, k4, v4)], dim=-1
+            ).transpose(0, 1)
         return torch.stack(
             [
                 t[:, :, h].transpose(0, 1)
@@ -258,7 +271,11 @@ def _pipelined_core(attention, q, k, v, *, cu_seqlens):
         rows=rows,
         sizes=sizes,
         first=pack,
-        combine=lambda out_g, nxt: torch.cat([out_g, pack(nxt)], dim=1),
+        combine=lambda out_g, nxt: (
+            torch.cat([out_g[:, 0], pack(nxt)], dim=-1)
+            if row_major
+            else torch.cat([out_g, pack(nxt)], dim=1)
+        ),
     )
 
 
@@ -410,6 +427,7 @@ def _fused_attend(attention, qkv, cos_sin_cache, cu_seqlens):
     world = get_ulysses_parallel_world_size()
     rows = qkv.shape[0]
     h_local = attention.num_heads // world
+    row_major = _row_major(rows, world)
     sizes, blocks = pack_mod.group_layout(h_local, HEADS_PER_GROUP, LEAD)
     args = (
         qkv.contiguous(),
@@ -426,10 +444,14 @@ def _fused_attend(attention, qkv, cos_sin_cache, cu_seqlens):
     packs = [
         t
         for first_group, count in zip((0, 1), _pack_op_counts(h_local))
-        for t in _tensors(pack_mod.registered_op(count)(*args, first_group))
+        for t in _tensors(
+            pack_mod.registered_op(count)(*args, first_group, int(row_major))
+        )
     ]
 
     def combine(out_g, nxt):
+        if row_major:
+            return packs[nxt].slice_scatter(out_g[:, 0], dim=2, start=0, end=128)
         # the kernel left blocks[nxt] empty parts for out_g
         return packs[nxt].slice_scatter(out_g, dim=1, start=0, end=blocks[nxt])
 
