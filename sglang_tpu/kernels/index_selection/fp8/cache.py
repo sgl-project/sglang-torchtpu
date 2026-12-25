@@ -32,6 +32,26 @@ def quantize_index_rows(values: jax.Array) -> tuple[jax.Array, jax.Array, jax.Ar
     return quantized, scales, scale_bytes
 
 
+def pack_index_key_words(quantized: jax.Array, scales: jax.Array) -> jax.Array:
+    bits = jax.lax.bitcast_convert_type(quantized, jnp.uint8).astype(jnp.uint32)
+    bits = bits.reshape(
+        quantized.shape[0], quantized.shape[1] // WORD_BYTES, WORD_BYTES
+    )
+    words = (
+        bits[:, :, 0]
+        | (bits[:, :, 1] << 8)
+        | (bits[:, :, 2] << 16)
+        | (bits[:, :, 3] << 24)
+    )
+    return jnp.concatenate(
+        (
+            words.astype(jnp.int32),
+            jax.lax.bitcast_convert_type(scales, jnp.int32).reshape(-1, 1),
+        ),
+        axis=1,
+    )
+
+
 def write_index_keys(
     cache: jax.Array,
     records: jax.Array,
@@ -46,22 +66,11 @@ def write_index_keys(
     )
     keys = keys.reshape(records.size, (fields - 1) * WORD_BYTES)
     quantized, scales, _ = quantize_index_rows(keys)
-    bits = jax.lax.bitcast_convert_type(quantized, jnp.uint8).astype(jnp.uint32)
-    bits = bits.reshape(records.size, fields - 1, WORD_BYTES)
-    words = bits[:, :, 0] | (bits[:, :, 1] << 8)
-    words |= (bits[:, :, 2] << 16) | (bits[:, :, 3] << 24)
-    values = jnp.concatenate(
-        (
-            words.astype(jnp.int32),
-            jax.lax.bitcast_convert_type(scales, jnp.int32)[:, None],
-        ),
-        axis=1,
-    )
     return write_packed_pages(
         cache,
         records // page_size,
         records % page_size,
-        values,
+        pack_index_key_words(quantized, scales),
         page_stride=page_stride,
     )
 
