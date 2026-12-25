@@ -76,6 +76,7 @@ def _args(**overrides):
         nnodes=1,
         enable_page_major_kv_layout=False,
         enable_unified_memory=False,
+        dllm_algorithm=None,
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
