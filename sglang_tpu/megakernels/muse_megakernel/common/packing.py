@@ -1089,13 +1089,34 @@ def coll_fp8_mode(c: MKConfig) -> int:
     return 0 if c.bf16_collectives else 2
 
 
-def hl_compact_e8m0(c: MKConfig, for_rs: bool = False) -> bool:
-    """Whether ``hidden_local`` collectives use compact per-lane e8m0+INT8 aliased in ``w13[4:6]``.
+def hl_compact_tail_height(c: MKConfig) -> int:
+    """Number of VMEM rows reserved for the byte-packed e8m0 scale tail.
 
-    Active on row-tiled TP=8 QBLOCK steps (``R <= 64``, 6-slot expert ring
-    ``expert_depth + 1 >= 6``, ``kv_slots <= 4``) where ``w13[4:6]`` holds all
-    compact ``(pad_rows, 256)`` u32 residual pads at zero extra VMEM and halves
-    ``o_rs``/``o_ag``/``f_ag`` wire bytes vs BF16 while leaving ``pad_u``
+    Each ``(8, 256)`` u32 tail band encodes up to 64 rows (two ``(8, 128)``
+    words x 4 bytes/word x 8 sublanes). Steps with ``R <= 64`` need 8 rows;
+    steps with ``64 < R <= 128`` need 16 rows (two bands).
+
+    Args:
+        c: Static MKConfig for the compiled step.
+    """
+    return 8 if c.rows <= 64 else 16
+
+
+def hl_compact_e8m0(c: MKConfig, for_rs: bool = False) -> bool:
+    """Whether ``hidden_local`` collectives use compact per-lane e8m0+INT8 aliased in ``w13``.
+
+    Active on row-tiled TP=8 QBLOCK steps (``R <= 128``, 6-slot expert ring
+    ``expert_depth + 1 >= 6``, ``kv_slots <= 4``):
+    - When ``hl_compact_pad_rows(c) <= 128`` (all ``R <= 112`` including
+      ``R = 32..96``), ``w13[4:6]`` reshaped to ``(8, 128, 1024)`` u32 holds
+      every compact ``(pad_rows, 256)`` u32 residual pad at zero extra VMEM.
+    - When ``hl_compact_pad_rows(c) > 128`` (``R = 128``, ``pad_rows = 144``),
+      requires ``c.kv_ring_fp8`` (attention uses ``S["kv_chunk"]`` instead of
+      ``S["w13"]``) so ``w13[2:6]`` reshaped to ``(8, 256, 1024)`` u32 holds
+      every compact pad with intact 1024-col Mosaic tile strides and zero extra
+      VMEM.
+
+    Halves ``o_rs``/``o_ag``/``f_ag`` wire bytes vs BF16 while leaving ``pad_u``
     untouched so BF16 ``pad_u`` layouts stay active.
 
     Args:
@@ -1115,7 +1136,8 @@ def hl_compact_e8m0(c: MKConfig, for_rs: bool = False) -> bool:
         and not c.dense_skip
         and c.expert_depth + 1 >= 6
         and kv_slots <= 4
-        and c.rows <= 64
+        and c.rows <= 128
+        and (hl_compact_pad_rows(c) <= 128 or c.kv_ring_fp8)
         and c.rows % 16 == 0
         and c.tp == 8
         and c.hidden_local == 1024
@@ -1125,13 +1147,13 @@ def hl_compact_e8m0(c: MKConfig, for_rs: bool = False) -> bool:
 
 
 def hl_compact_tail_row(c: MKConfig) -> int:
-    """Starting row of the 8-row byte-packed e8m0 scale tail in compact pads.
+    """Starting row of the byte-packed e8m0 scale tail (8 rows for R<=64, 16 for R>64).
 
     When row trimming is active (``coll_row_limit < rows`` on VMEM pads without
-    ``pipe_ag`` or EP ``dense_skip``), placing the 8-row tail right after the
-    8-row-aligned live prefix ``ceil8(coll_row_limit)`` shrinks ``o_rs``,
-    ``o_ag``, and ``f_ag`` remote transfers from ``R + 8`` down to
-    ``tail_row + 8`` rows (e.g. ``56 -> 48`` at ``bs=9,10`` and ``72 -> 64`` at
+    ``pipe_ag`` or EP ``dense_skip``), placing the ``hl_compact_tail_height(c)``-row
+    tail right after the 8-row-aligned live prefix ``ceil8(coll_row_limit)`` shrinks
+    ``o_rs``, ``o_ag``, and ``f_ag`` remote transfers from ``R + tail_h`` down to
+    ``tail_row + tail_h`` rows (e.g. ``56 -> 48`` at ``bs=9,10`` and ``72 -> 64`` at
     ``bs=13,14``). Scale bytes for dead rows ``>= tail_row`` are forced to
     ``0x00`` (exact ``+0.0``) by the sender so un-transferred payload rows
     ``[tail_row, R)`` always unpack to finite ``+0.0``.
@@ -1156,12 +1178,13 @@ def hl_compact_pad_rows(c: MKConfig) -> int:
     At least ``c.rows`` so full-``R`` readers (``qkvg_fold``,
     ``pool_router_fold``, ``_fold_h_stream_single_pass``) can read ``[0, R)``
     payload rows on 16-row-aligned bf16 tiles without masked stores, and at
-    least ``tail_row + 8`` to hold the 8-row scale tail.
+    least ``tail_row + hl_compact_tail_height(c)`` to hold the 8-row (``R <= 64``)
+    or 16-row (``64 < R <= 128``) scale tail.
 
     Args:
         c: Static MKConfig for the compiled step.
     """
-    return max(c.rows, hl_compact_tail_row(c) + 8)
+    return max(c.rows, hl_compact_tail_row(c) + hl_compact_tail_height(c))
 
 
 def hl_words(c: MKConfig, for_rs: bool = False) -> int:
@@ -1448,13 +1471,17 @@ def _for_hl_write_blocks(n_rows: int, fn):
     ``(8, 128)`` tail word is written once without read-modify-write.
 
     Args:
-        n_rows: Number of 8-row-aligned live payload rows to pack (e.g. ``32, 40, 48, 56, 64``).
+        n_rows: Number of 8-row-aligned live payload rows to pack (e.g. ``32..128``).
         fn: Callback ``(r0, m)`` packing ``m`` rows starting at ``r0``.
     """
-    if n_rows == 64:
+    n_32 = n_rows // 32
+    rem = n_rows - n_32 * 32
+    if n_32 >= 2:
         jax.lax.fori_loop(
-            0, 2, lambda b, cr: (fn(pl.multiple_of(b * 32, 32), 32), cr)[1], 0
+            0, n_32, lambda b, cr: (fn(pl.multiple_of(b * 32, 32), 32), cr)[1], 0
         )
+        if rem > 0:
+            fn(n_32 * 32, rem)
         return
     for r0 in range(0, n_rows, 32):
         fn(r0, min(32, n_rows - r0))
@@ -1522,55 +1549,89 @@ def _pack_hl_ref_strips(
         while len(e_slices) < 4:
             e_slices.append(z8)
     if isinstance(r0, int):
-        tail_col = (r0 // 32) * LANE
-    elif c.rows <= 32:
-        tail_col = 0
+        tail_r = tail_row + (r0 // 64) * 8
+        tail_col = ((r0 // 32) % 2) * LANE
     else:
-        tail_col = pl.multiple_of(jax.lax.shift_right_logical(r0, 5) * LANE, LANE)
-    dst_ref[pl.ds(tail_row, 8), pl.ds(tail_col, LANE)] = _pack_u8x4(
+        tail_r = (
+            tail_row
+            if c.rows <= 64
+            else pl.multiple_of(tail_row + jax.lax.shift_right_logical(r0, 6) * 8, 8)
+        )
+        tail_col = (
+            0
+            if c.rows <= 32
+            else pl.multiple_of(
+                jnp.bitwise_and(jax.lax.shift_right_logical(r0, 5), 1) * LANE, LANE
+            )
+        )
+    dst_ref[pl.ds(tail_r, 8), pl.ds(tail_col, LANE)] = _pack_u8x4(
         e_slices[0], e_slices[1], e_slices[2], e_slices[3], hw_pack=hw_pack
     )
-    if tail_row <= 32 and c.rows > 32 and isinstance(r0, int) and r0 == 0:
-        # Upper tail half [128:256] encodes rows [32, R); zero it explicitly
-        # when all live rows fit in [0, 32) so dead rows unpack to exact +0.0.
-        dst_ref[pl.ds(tail_row, 8), pl.ds(LANE, LANE)] = jnp.zeros(
-            (8, LANE), jnp.uint32
-        )
+    n_words_written = -(-tail_row // 32)
+    n_words_needed = -(-c.rows // 32)
+    if n_words_written < n_words_needed:
+        # Upper tail words encode trimmed dead rows [tail_row, R); zero them
+        # explicitly when live rows end in an earlier 32-row word so stale bits
+        # in aliased w13 always unpack to exact +0.0.
+        def _zero_upper_words():
+            z_u32 = jnp.zeros((8, LANE), jnp.uint32)
+            for w_idx in range(n_words_written, n_words_needed):
+                dst_ref[
+                    pl.ds(tail_row + (w_idx // 2) * 8, 8),
+                    pl.ds((w_idx % 2) * LANE, LANE),
+                ] = z_u32
+
+        if isinstance(r0, int):
+            if r0 == 0:
+                _zero_upper_words()
+        else:
+            pl.when(r0 == 0)(_zero_upper_words)
 
 
 def _read_e8m0_scale(src_ref, rs, c: MKConfig):
-    """Read decoded f32 per-lane e8m0 scales ``[M, LANE]`` from ``src_ref``'s 8-row tail."""
+    """Read decoded f32 per-lane e8m0 scales ``[M, LANE]`` from ``src_ref``'s 8/16-row tail."""
     R = c.rows
     tail_row = hl_compact_tail_row(c)
     if rs is None or rs.size == R:
-        w0 = src_ref[pl.ds(tail_row, 8), pl.ds(0, LANE)]
-        parts = [_e8m0_byte_to_f32(w0, b) for b in range(4)]
-        if R == 32:
-            return jnp.concatenate(parts, axis=0)
-        w1 = src_ref[pl.ds(tail_row, 8), pl.ds(LANE, LANE)]
-        n_hi = (R - 32) // 8
-        parts.extend(_e8m0_byte_to_f32(w1, b) for b in range(n_hi))
-        return jnp.concatenate(parts, axis=0)
-    r0, m = rs.start, rs.size
+        r0, m = 0, R
+    else:
+        r0, m = rs.start, rs.size
     if isinstance(r0, int):
-        col_off = (r0 // 32) * LANE
-        w = src_ref[pl.ds(tail_row, 8), pl.ds(col_off, LANE)]
-        if m == 32:
-            return jnp.concatenate([_e8m0_byte_to_f32(w, b) for b in range(4)], axis=0)
-        b0 = (r0 % 32) // 8
-        if m == 16:
-            return jnp.concatenate(
-                [_e8m0_byte_to_f32(w, b0), _e8m0_byte_to_f32(w, b0 + 1)], axis=0
-            )
-        if m == 8:
-            return _e8m0_byte_to_f32(w, b0)
-        raise ValueError(f"unsupported compact e8m0 slice size: {m}")
+        assert r0 % 8 == 0 and m > 0 and m % 8 == 0, (
+            f"unsupported compact e8m0 static slice: ({r0}, {m})"
+        )
+        parts = []
+        w_cache = {}
+        for g in range(r0 // 8, (r0 + m) // 8):
+            w_idx = g // 4
+            if w_idx not in w_cache:
+                w_cache[w_idx] = src_ref[
+                    pl.ds(tail_row + (w_idx // 2) * 8, 8),
+                    pl.ds((w_idx % 2) * LANE, LANE),
+                ]
+            parts.append(_e8m0_byte_to_f32(w_cache[w_idx], g % 4))
+        return parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
+    tail_r = (
+        tail_row
+        if R <= 64
+        else pl.multiple_of(tail_row + jax.lax.shift_right_logical(r0, 6) * 8, 8)
+    )
+    if m == 64:
+        w0 = src_ref[pl.ds(tail_r, 8), pl.ds(0, LANE)]
+        w1 = src_ref[pl.ds(tail_r, 8), pl.ds(LANE, LANE)]
+        return jnp.concatenate(
+            [_e8m0_byte_to_f32(w0, b) for b in range(4)]
+            + [_e8m0_byte_to_f32(w1, b) for b in range(4)],
+            axis=0,
+        )
     col_off = (
         0
         if R <= 32
-        else pl.multiple_of(jax.lax.shift_right_logical(r0, 5) * LANE, LANE)
+        else pl.multiple_of(
+            jnp.bitwise_and(jax.lax.shift_right_logical(r0, 5), 1) * LANE, LANE
+        )
     )
-    w = src_ref[pl.ds(tail_row, 8), pl.ds(col_off, LANE)]
+    w = src_ref[pl.ds(tail_r, 8), pl.ds(col_off, LANE)]
     if m == 32:
         return jnp.concatenate([_e8m0_byte_to_f32(w, b) for b in range(4)], axis=0)
     if m == 16:

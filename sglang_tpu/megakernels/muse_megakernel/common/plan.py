@@ -120,15 +120,15 @@ def _pair_fold_g1(c) -> bool:
     all three same-core remote blocks (firing each D2D relay on arrival) before
     waiting on any partner-relayed remote block (3 full K-blocks later, hiding
     D2D latency without prematurely blocking on cross-chip ICI).
-    Active for rows <= 64 (R=32, 48, 64), where compact half-height ring slots
-    pack T=44 tiles/layer into an 11-slot ring (stream_depth=10, 12.375 MiB).
-    Above 64 rows, larger per-block compute already hides D2D under G=2.
+    Active for rows <= 64 (and QBLOCK rows <= 128), where compact half-height
+    ring slots pack T=44 tiles/layer into an 11-slot ring (stream_depth=10,
+    12.375 MiB — 1.125 MiB smaller than 6 full-height slots).
     """
     return bool(
         c.pair_ag >= 1
         and c.tp == 8
         and (c.fold_f or c.fold_o)
-        and c.rows <= _PAIR_FOLD_G1_MAX_ROWS
+        and (c.rows <= _PAIR_FOLD_G1_MAX_ROWS or (c.rows <= 128 and c.qblock > 0))
         and c.hidden % c.hidden_local == 0
     )
 

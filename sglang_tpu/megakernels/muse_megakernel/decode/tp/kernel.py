@@ -87,6 +87,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     coll_fp8_mode,
     hl_compact_e8m0,
     hl_compact_pad_rows,
+    hl_compact_tail_height,
     hl_compact_tail_row,
     hl_words,
     tiled_y_chip_perm,
@@ -295,8 +296,17 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         )
         o_rs_pad_stride = o_rs_bf16_w if pair_o_rs_d2d_bf16 else o_rs_w
         if alias_w13_pads:
-            w13_tail = S["w13"].at[pl.ds(4, 2)].reshape(c.tp, 128, Hl)
             o_rows_c = hl_compact_pad_rows(c)
+            if o_rows_c > 128:
+                # R=128 needs 144 rows (128 payload + 16 e8m0 tail): reshape
+                # w13[2:6] (8 MiB) to (tp, 256, Hl); kv_ring_fp8 + swa_chunk_pages
+                # guarantees attention reads S["kv_chunk"] instead of S["w13"].
+                assert (
+                    c.kv_ring_fp8 and c.swa_chunk_pages > 0 and S["w13"].shape[0] >= 6
+                )
+                w13_tail = S["w13"].at[pl.ds(2, 4)].reshape(c.tp, 256, Hl)
+            else:
+                w13_tail = S["w13"].at[pl.ds(4, 2)].reshape(c.tp, 128, Hl)
             S["pad_o_rs"] = w13_tail.at[:, pl.ds(0, o_rows_c), pl.ds(0, o_rs_w)]
             if pair_o_rs_d2d_bf16:
                 S["pad_o_rs_d2d"] = w13_tail.at[:, pl.ds(0, R), pl.ds(0, o_rs_bf16_w)]
@@ -563,10 +573,11 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
         k.coll_r_zero = coll_r_zero
         if coll_r_trim < R:
             if hl_compact_e8m0(c):
-                # Compact e8m0 pads place the 8-row scale tail at [tail_row : tail_row+8].
-                # When tail_row + 8 == hl_compact_pad_rows(c) (bs=9,10 -> 48; bs=13,14 -> 64),
-                # the pad shape itself is already trimmed; slice only when strictly smaller.
-                compact_tx = hl_compact_tail_row(c) + 8
+                # Compact e8m0 pads place the 8/16-row scale tail at
+                # [tail_row : tail_row + tail_h]. When tail_row + tail_h ==
+                # hl_compact_pad_rows(c), the pad shape itself is already
+                # trimmed; slice only when strictly smaller.
+                compact_tx = hl_compact_tail_row(c) + hl_compact_tail_height(c)
                 coll_row_limits = {"pool": coll_r_trim}
                 if compact_tx < hl_compact_pad_rows(c):
                     coll_row_limits["o_ag"] = compact_tx
@@ -2052,8 +2063,11 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
             ors_kinds = ("o_rs", "o_rs1", "o_rs2", "o_rs3")
             if hl_compact_e8m0(c, for_rs=True):
                 tail_r = hl_compact_tail_row(c)
+                tail_h = hl_compact_tail_height(c)
                 r_sl_cross = (
-                    pl.ds(0, tail_r + 8) if tail_r + 8 < obuf.shape[1] else None
+                    pl.ds(0, tail_r + tail_h)
+                    if tail_r + tail_h < obuf.shape[1]
+                    else None
                 )
                 r_sl_d2d = (
                     (pl.ds(0, tail_r) if tail_r < R else None)

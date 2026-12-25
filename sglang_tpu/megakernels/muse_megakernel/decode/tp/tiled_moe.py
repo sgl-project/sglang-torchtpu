@@ -77,6 +77,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _unpack_y,
     coll_fp8_mode,
     hl_compact_e8m0,
+    hl_compact_pad_rows,
     hl_compact_tail_row,
     tiled_u_fold4,
     tiled_u_fold6,
@@ -401,14 +402,18 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None, before_slot4
 
     uniq_p = (lambda t: rget("uniq", t)) if uniq_early is None else uniq_early
     if before_slot4 is not None:
-        # Explicit WAR ordering on w13[4:6] aliasing:
-        # - Slots [0, safe_slots) target w13[0:4] (disjoint from pad_o_ag/pad_f/o_buf
-        #   compact e8m0 pads aliased in w13[4:6]), so their HBM->VMEM prologue DMAs
-        #   can launch immediately and overlap before_slot4().
-        # - before_slot4() (= o_finish()) drains every pending o_ag send/relay reading
-        #   pad_o_ag out of w13[4:6] before any DMA targeting slots [safe_slots, pdepth)
-        #   is issued, preventing HBM expert weights from clobbering in-flight ICI reads.
-        safe_slots = min(4 if kind == "fp4" else 2, pdepth)
+        # Explicit WAR ordering on w13 pad aliasing:
+        # - Normally compact e8m0 pads live in w13[4:6] (o_rows_c <= 128), so
+        #   FP4 slots [0, 4) or FP8 slots [0, 2) are disjoint and launch early.
+        # - For R=128 (o_rows_c = 144 > 128), compact pads span w13[2:6], so
+        #   only FP4 slots [0, 2) or FP8 slot [0, 1) (w13[0:2]) are disjoint.
+        # - before_slot4() (= o_finish()) drains every pending o_ag send/relay
+        #   before any DMA targeting aliased w13 slots is issued.
+        wide_w13_pads = bool(hl_compact_e8m0(c) and hl_compact_pad_rows(c) > 128)
+        if wide_w13_pads:
+            safe_slots = min(2 if kind == "fp4" else 1, pdepth)
+        else:
+            safe_slots = min(4 if kind == "fp4" else 2, pdepth)
         if use_uniform_issue:
 
             def _issue_prologue_range(t_lo: int, t_hi: int):
@@ -4581,10 +4586,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         vpads_tiles(_pack_f_int8)
                 else:
                     f_compact = hl_compact_e8m0(c, for_rs=False)
-                    # Hoist all 4 distinct ring waits into one barrier on small R <= 64
-                    # buckets (4 tiles already in flight when ws.depth >= 4) so the
-                    # compiler schedules all 4 unpool MXU dots in a single basic block.
-                    hoist_u_waits = bool(nk_u == 4 and ws.depth >= 4 and R <= 64)
+                    # Hoist all 4 distinct ring waits into one barrier on R <= 128
+                    # compact-ring buckets (4 tiles already in flight when ws.depth >= 4)
+                    # so the compiler schedules all 4 unpool MXU dots in one basic block.
+                    hoist_u_waits = bool(nk_u == 4 and ws.depth >= 4 and R <= 128)
                     if hoist_u_waits:
                         with _scope("ring_wait"):
                             for t_u, _, _, _ in u_steps:

@@ -34,6 +34,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _unpack_hl_ref,
     coll_fp8_mode,
     hl_compact_e8m0,
+    hl_compact_tail_height,
     hl_compact_tail_row,
     hl_words,
     tiled_y_chip_perm,
@@ -1048,9 +1049,9 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
                 S["fold_v"][1:2, cs] = fv1
 
         # For R <= 64 (row_chunk <= 64), fusing h_stream * fold_v[1] into mv_fold
-        # fits cleanly in VRF; at R >= 128 (row_chunk == 128) holding both computed
-        # [128, Hl] bf16 halves across 5 N-tiles causes heavy spills, so fill S["lhs"]
-        # separately at VLOAD floor instead.
+        # fits cleanly in VRF; at R > 64 holding both computed [R, Hl] bf16
+        # halves across N-tiles causes heavy spills, so fill S["lhs"] separately
+        # at VLOAD floor instead.
         fuse_fold_lhs = bool(c.tile_loops and c.tiled_vmem_pads and R <= 64)
         if not fuse_fold_lhs:
             if c.tile_loops and c.tiled_vmem_pads and R % 16 == 0 and H % 2048 == 0:
@@ -2155,7 +2156,10 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     o_compact_ag = hl_compact_e8m0(c, for_rs=False)
     if o_compact_rs and pipe_pair_o_rs and c.tiled_vmem_pads:
         o_r8 = hl_compact_tail_row(c)
-        o_r_cross_sl = pl.ds(0, o_r8 + 8) if o_r8 + 8 < obuf.shape[1] else None
+        o_tail_h = hl_compact_tail_height(c)
+        o_r_cross_sl = (
+            pl.ds(0, o_r8 + o_tail_h) if o_r8 + o_tail_h < obuf.shape[1] else None
+        )
         o_r_d2d_sl = (
             (pl.ds(0, o_r8) if o_r8 < R else None) if d2d_bf16 else o_r_cross_sl
         )
@@ -2452,8 +2456,8 @@ def attention_tiled(k: KernelCtx, l, use_rope, is_global, nxt, smr, pend=False):
     with _scope("o_allreduce"):
         if use_pair_o_rs:
             # Overlap own-chip pair sum (S["acc"] + pad_d2d[3]) with the tail
-            # cross-chip o_rs copy on R <= 64 (keeps _o_ag_pack_32 spill-free at R=64).
-            ors_overlap = bool(pipe_pair_o_rs and R <= 64)
+            # cross-chip o_rs copy on R <= 128 (keeps _o_ag_pack spill-free).
+            ors_overlap = bool(pipe_pair_o_rs and R <= 128)
             if pipe_pair_o_rs:
                 o_pair_cp(3).wait_recv()
                 if ors_overlap:
