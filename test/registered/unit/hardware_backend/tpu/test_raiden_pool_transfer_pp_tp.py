@@ -2057,6 +2057,63 @@ def test_tensor_parallel_prefill_feeds_a_tensor_parallel_decode(dcp, num_pages):
     assert page_sources == owners
 
 
+@pytest.mark.parametrize("dcp", [True, False], ids=["dcp-decode", "tp-decode"])
+def test_a_tensor_parallel_prefill_leaves_out_the_decode_s_prefix(dcp):
+    """P: TP4 -> D: TP4 + DCP4, or TP4, whose radix cache holds the request's
+    first four pages (one widened DCP page). The prefill moves the other
+    seven as a request of seven pages: page i after the prefix from prefill
+    rank i % 4, to the decode rank holding its stripe or to every rank, the
+    last page's raw rows from its sender, and the state rows as always. A
+    prefix that does not end on a widened page fails the room."""
+    w = _make_tp_prefill_world(dcp=dcp)
+    for t in w.stages:
+        t.manager.kv_args.page_size = PAGE_TOKENS
+    stripes = TP if dcp else 1
+    src_pages = list(range(2, 13))
+    prefix = 4
+    moved = src_pages[prefix:]
+    dst = [20 - i for i in range((len(moved) + stripes - 1) // stripes)]
+    request(w, src_pages, dst, prefix_len=prefix * PAGE_TOKENS)
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    w.pump()
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    assert not any(t.manager._failed for t in (*w.stages, *w.decodes))
+    assert all(str(ROOM) in t.manager._completed_send for t in w.stages)
+    assert all(str(ROOM) in d.manager._completed_recv for d in w.decodes)
+    last = len(moved) - 1
+    for d in w.decodes:
+        d_rank = d.manager.attn_tp_rank
+        for pool, landed in zip(d.pools, d.tensors, strict=True):
+            tag = pool["tag"]
+            expected = torch.zeros_like(blocks_of(landed))
+            if pl.is_last_page_pool(tag):
+                owner = w.stages[last % TP]
+                src = blocks_of(owner.tensors[owner._pool_tags().index(tag)])
+                expected[dst[-1]] = src[moved[last]]
+            else:
+                for s, page in enumerate(dst):
+                    g = min(s * stripes + d_rank % stripes, last)
+                    owner = w.stages[g % TP]
+                    src = blocks_of(owner.tensors[owner._pool_tags().index(tag)])
+                    expected[page] = src[moved[g]]
+            assert torch.equal(blocks_of(landed), expected), (d_rank, tag)
+        holder = w.stages[d_rank]
+        for tag, landed in zip(d.side.tags, d.groups.state, strict=True):
+            row = holder.groups.state[holder.side.tags.index(tag)][2]
+            assert torch.equal(bytes_of(landed[3]), bytes_of(row)), (d_rank, tag)
+    for t in w.stages:
+        block_ids, _ = w.kv.registered[str(ROOM)][("pkv", t.rank)]
+        assert block_ids == moved
+    if dcp:
+        w = _make_tp_prefill_world(dcp=True)
+        for t in w.stages:
+            t.manager.kv_args.page_size = PAGE_TOKENS
+        with pytest.raises(ValueError, match="does not end on a page of"):
+            request(w, src_pages, dst, prefix_len=2 * PAGE_TOKENS)
+
+
 def test_a_tensor_parallel_prefill_stripes_only_whole_pages():
     """A producer whose ranks stripe whole pages cannot also hold per-head KV
     for a tensor-parallel consumer."""

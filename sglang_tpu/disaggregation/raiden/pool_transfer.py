@@ -1298,7 +1298,9 @@ class RaidenPoolTransfer:
 
     def _prefix_pages(self, room) -> int:
         """Pages of the request the decode already holds (its radix cache).
-        The room's transfers leave them out, and count pages from there on."""
+        The room's transfers leave them out, and count pages from there on: a
+        tensor-parallel prefill's rank ``r`` sends page ``i`` after the prefix
+        when ``i % tp == r``, and a DCP decode's prefix ends on a widened page."""
         prefixes = {
             int(meta.get("prefix_len", 0))
             for meta in self.replies.get(room, {}).values()
@@ -1322,15 +1324,10 @@ class RaidenPoolTransfer:
                 f"Raiden pipeline room {room}: the decode's prefix of {prefix_len} "
                 f"tokens does not end on a page of {align_tokens}"
             )
-        if (
-            self.early_parts
-            or self.stage_parts
-            or self.early_close
-            or self.stripe is not None
-        ):
+        if self.early_parts or self.stage_parts or self.early_close:
             raise ValueError(
-                "A decode prefix (decode radix cache) moves in a pipeline-parallel "
-                "prefill's closing transfer only; unset "
+                "A decode prefix (decode radix cache) moves in a prefill's closing "
+                "transfer only; unset "
                 "SGLANG_RAIDEN_PIPELINE_EARLY_PARTS, SGLANG_RAIDEN_PIPELINE_STAGE_PARTS "
                 "and SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE"
             )
