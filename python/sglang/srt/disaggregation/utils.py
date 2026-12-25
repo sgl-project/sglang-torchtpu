@@ -16,12 +16,9 @@ from typing import (
     Dict,
     Iterable,
     List,
-    Literal,
     Optional,
     Sequence,
     Tuple,
-    Type,
-    overload,
 )
 
 import msgspec
@@ -46,9 +43,7 @@ from sglang.srt.utils.msgpack_utils import enc_hook, ext_hook
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.base.conn import KVArgs, StateType
     from sglang.srt.disaggregation.common.conn import (
-        CommonKVBootstrapServer,
         CommonKVManager,
-        CommonKVReceiver,
         CommonKVSender,
     )
     from sglang.srt.managers.schedule_batch import Req
@@ -1142,149 +1137,21 @@ class MetadataBuffers:
 # Transfer Backend
 #########################
 
-
-class TransferBackend(Enum):
-    MOONCAKE = "mooncake"
-    MORI = "mori"
-    NIXL = "nixl"
-    ASCEND = "ascend"
-    TPU_SYNC = "tpu-sync"
-    RAIDEN = "tpu-sync"  # Deprecated alias of TPU_SYNC
-    FAKE = "fake"
-
-    @classmethod
-    def _missing_(cls, value: object):
-        if value == "raiden":
-            return cls.TPU_SYNC
-        return None
-
-
-class KVClassType(Enum):
-    KVARGS = "kvargs"
-    MANAGER = "manager"
-    SENDER = "sender"
-    RECEIVER = "receiver"
-    BOOTSTRAP_SERVER = "bootstrap_server"
-
-
-@overload
-def get_kv_class(
-    transfer_backend: TransferBackend, class_type: Literal[KVClassType.KVARGS]
-) -> Type[KVArgs]: ...
-@overload
-def get_kv_class(
-    transfer_backend: TransferBackend, class_type: Literal[KVClassType.MANAGER]
-) -> Type[CommonKVManager]: ...
-@overload
-def get_kv_class(
-    transfer_backend: TransferBackend, class_type: Literal[KVClassType.SENDER]
-) -> Type[CommonKVSender]: ...
-@overload
-def get_kv_class(
-    transfer_backend: TransferBackend, class_type: Literal[KVClassType.RECEIVER]
-) -> Type[CommonKVReceiver]: ...
-@overload
-def get_kv_class(
-    transfer_backend: TransferBackend, class_type: Literal[KVClassType.BOOTSTRAP_SERVER]
-) -> Type[CommonKVBootstrapServer]: ...
-
-
-def get_kv_class(
-    transfer_backend: TransferBackend, class_type: KVClassType
-) -> Optional[Type]:
-    from sglang.srt.disaggregation.base import KVArgs
-
-    # Every backend shares the same KVArgs container.
-    if class_type == KVClassType.KVARGS:
-        return KVArgs
-
-    if transfer_backend == TransferBackend.MOONCAKE:
-        from sglang.srt.disaggregation.mooncake import (
-            MooncakeKVBootstrapServer,
-            MooncakeKVManager,
-            MooncakeKVReceiver,
-            MooncakeKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: MooncakeKVManager,
-            KVClassType.SENDER: MooncakeKVSender,
-            KVClassType.RECEIVER: MooncakeKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: MooncakeKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.MORI:
-        from sglang.srt.disaggregation.mori import (
-            MoriKVBootstrapServer,
-            MoriKVManager,
-            MoriKVReceiver,
-            MoriKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: MoriKVManager,
-            KVClassType.SENDER: MoriKVSender,
-            KVClassType.RECEIVER: MoriKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: MoriKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.ASCEND:
-        from sglang.srt.disaggregation.ascend import (
-            AscendKVBootstrapServer,
-            AscendKVManager,
-            AscendKVReceiver,
-            AscendKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: AscendKVManager,
-            KVClassType.SENDER: AscendKVSender,
-            KVClassType.RECEIVER: AscendKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: AscendKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.TPU_SYNC:
-        from sglang_tpu.disaggregation.raiden import (
-            RaidenKVBootstrapServer,
-            RaidenKVManager,
-            RaidenKVReceiver,
-            RaidenKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: RaidenKVManager,
-            KVClassType.SENDER: RaidenKVSender,
-            KVClassType.RECEIVER: RaidenKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: RaidenKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.NIXL:
-        from sglang.srt.disaggregation.nixl import (
-            NixlKVBootstrapServer,
-            NixlKVManager,
-            NixlKVReceiver,
-            NixlKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: NixlKVManager,
-            KVClassType.SENDER: NixlKVSender,
-            KVClassType.RECEIVER: NixlKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: NixlKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.FAKE:
-        from sglang.srt.disaggregation.fake import (
-            FakeKVManager,
-            FakeKVReceiver,
-            FakeKVSender,
-        )
-
-        # No bootstrap server: the fake backend never registers one.
-        class_mapping = {
-            KVClassType.MANAGER: FakeKVManager,
-            KVClassType.SENDER: FakeKVSender,
-            KVClassType.RECEIVER: FakeKVReceiver,
-        }
-    else:
-        raise ValueError(f"Unsupported transfer backend: {transfer_backend}")
-
-    return class_mapping.get(class_type)
+from sglang.srt.disaggregation.registry import (
+    CustomTransferBackend as CustomTransferBackend,
+)
+from sglang.srt.disaggregation.registry import KVClassType as KVClassType
+from sglang.srt.disaggregation.registry import TransferBackend as TransferBackend
+from sglang.srt.disaggregation.registry import (
+    TransferBackendLike as TransferBackendLike,
+)
+from sglang.srt.disaggregation.registry import get_kv_class as get_kv_class
+from sglang.srt.disaggregation.registry import (
+    register_transfer_backend as register_transfer_backend,
+)
+from sglang.srt.disaggregation.registry import (
+    unregister_transfer_backend as unregister_transfer_backend,
+)
 
 
 def _get_cp_rank_page_bounds(
