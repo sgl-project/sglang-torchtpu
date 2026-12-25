@@ -90,10 +90,12 @@ from sglang_tpu.hooks.kimi_k3_vision import (
 )
 from sglang_tpu.hooks.logprob_grid import hook_specs as logprob_grid_hooks
 from sglang_tpu.hooks.mhc import (
+    enable_pp_intra_stage_mhc_fusion,
     hc_ffn_post_pre,
     hc_post,
     hc_pre,
     register_mhc_ops,
+    rehome_mhc_fn_weights,
     wire_hc_ffn_post_pre,
 )
 from sglang_tpu.hooks.moe_fused_ep import hook_specs as moe_fused_ep_hooks
@@ -408,6 +410,21 @@ HOOKS: list[tuple] = [
         "sglang.srt.models.glm5_next.Glm5NextDecoderLayer.hc_post",
         hc_post,
         HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.glm5_next.Glm5NextDecoderLayer.__init__",
+        enable_pp_intra_stage_mhc_fusion,
+        HookType.BEFORE,
+    ),
+    (
+        "sglang.srt.models.glm5_next.Glm5NextDecoderLayer.stage_facts",
+        enable_pp_intra_stage_mhc_fusion,
+        HookType.BEFORE,
+    ),
+    (
+        "sglang.srt.models.glm5_next.Glm5NextForConditionalGeneration.load_weights",
+        rehome_mhc_fn_weights,
+        HookType.AFTER,
     ),
     (
         "sglang.srt.distributed.parallel_state.GroupCoordinator.all_reduce",
