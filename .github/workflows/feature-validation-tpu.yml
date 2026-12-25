@@ -33,6 +33,7 @@ on:
         options:
           - all
           - mh
+          - pd-sh-kimi-k31-tiny
           - pd-sh-qwen3-vl-30b
           - sh
       test_filter:
@@ -97,6 +98,7 @@ jobs:
       contents: read
     outputs:
       single_host: ${{ steps.tests.outputs.single_host }}
+      pd_singlehost_kimi_k31_tiny: ${{ steps.tests.outputs.pd_singlehost_kimi_k31_tiny }}
       pd_singlehost_qwen3_vl_30b: ${{ steps.tests.outputs.pd_singlehost_qwen3_vl_30b }}
     steps:
       - uses: actions/checkout@v4
@@ -125,6 +127,7 @@ jobs:
           fi
           echo "single_host=$single_host" >> "$GITHUB_OUTPUT"
           discover_files='python3 .github/tpu-ci/discover_files.py'
+          echo "pd_singlehost_kimi_k31_tiny=$($discover_files --entry test/registered/tpu/e2e/test_tpu_kimi_k3_1_tiny_pd_singlehost_parity.py)" >> "$GITHUB_OUTPUT"
           echo "pd_singlehost_qwen3_vl_30b=$($discover_files --entry test/registered/tpu/e2e/test_tpu_qwen3_vl_30b_a3b_pd_singlehost_mmmu.py)" >> "$GITHUB_OUTPUT"
 
   single-host:
@@ -179,6 +182,33 @@ jobs:
       files: test/registered/tpu/e2e/test_tpu_qwen3_vl_30b_a3b_pd_singlehost_mmmu.py
       weights_pvc: model-weights
       run_name: ${{ fromJSON(needs.discover-tests.outputs.pd_singlehost_qwen3_vl_30b)[0].run_name }}
+    permissions:
+      contents: read
+      id-token: write
+
+  # A tiny dummy-weight Kimi-K3.1 on the raiden P/D pair: the handoff carries the
+  # sparse-MLA pages (NoPE, RoPE, DSA index keys) and the KDA state, and every
+  # P/D output must equal a colocated engine's, served first on the prefill host.
+  pd-sh-kimi-k31-tiny:
+    needs: [build, discover-tests]
+    if: >-
+      ${{ !cancelled() && needs.discover-tests.result == 'success'
+          && contains(fromJSON('["all","pd-sh-kimi-k31-tiny"]'), inputs.only || 'all')
+          && contains('test/registered/tpu/e2e/test_tpu_kimi_k3_1_tiny_pd_singlehost_parity.py', inputs.test_filter) }}
+    name: ${{ fromJSON(needs.discover-tests.outputs.pd_singlehost_kimi_k31_tiny)[0].name }}
+    uses: ./.github/workflows/_tpu-test.yml
+    with:
+      ref: ${{ inputs.ref || 'main' }}
+      image: ${{ inputs.image || needs.build.outputs.digest }}
+      display_name: test_tpu_kimi_k3_1_tiny_pd_singlehost_parity
+      lane: nightly
+      hosts: 1
+      pd_prefill_hosts: 1
+      pd_decode_hosts: 1
+      exec_cmd: python3 test/registered/tpu/e2e/test_tpu_kimi_k3_1_tiny_pd_singlehost_parity.py integration
+      files: test/registered/tpu/e2e/test_tpu_kimi_k3_1_tiny_pd_singlehost_parity.py
+      weights_pvc: model-weights
+      run_name: ${{ fromJSON(needs.discover-tests.outputs.pd_singlehost_kimi_k31_tiny)[0].run_name }}
     permissions:
       contents: read
       id-token: write
