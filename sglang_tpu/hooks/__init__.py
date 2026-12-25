@@ -20,7 +20,9 @@ from sglang_tpu.hooks.all_gather_via_all_reduce import (
 )
 from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
 from sglang_tpu.hooks.attn_tp import device_supports_input_scattered
+from sglang_tpu.hooks.compile_boundaries import hook_specs as compile_boundary_hooks
 from sglang_tpu.hooks.cpu_pinning import bind_rank_cpu_set, pin_scheduler_main_thread
+from sglang_tpu.hooks.dflash_draft_tokens import hook_specs as dflash_draft_tokens_hooks
 from sglang_tpu.hooks.dflash_mla import (
     dflash_mla_head_dims,
     select_dflash_mla_attention,
@@ -41,6 +43,9 @@ from sglang_tpu.hooks.dsv4 import (
 )
 from sglang_tpu.hooks.early_send_load_back import (
     hook_specs as early_send_load_back_hooks,
+)
+from sglang_tpu.hooks.early_send_loaded_prefix import (
+    hook_specs as early_send_loaded_prefix_hooks,
 )
 from sglang_tpu.hooks.encoder import (
     bootstrap_encoder_worker,
@@ -101,10 +106,7 @@ from sglang_tpu.hooks.mtp_fusion_proj import shard_nextn_eh_proj
 from sglang_tpu.hooks.padded_logits_sampling import (
     hook_specs as padded_logits_sampling_hooks,
 )
-from sglang_tpu.hooks.pipeline_parallel import (
-    check_pipeline_parallel_compat,
-    skip_spec_op_precompile_without_draft,
-)
+from sglang_tpu.hooks.pipeline_parallel import check_pipeline_parallel_compat
 from sglang_tpu.hooks.pp_buffered_kv_budget import reserve_pp_buffered_handoff
 from sglang_tpu.hooks.pp_output_copy import (
     copy_outputs_at_launch,
@@ -118,8 +120,14 @@ from sglang_tpu.hooks.profiler_options import (
 )
 from sglang_tpu.hooks.qsa_dense import hook_specs as qsa_dense_hooks
 from sglang_tpu.hooks.qwen3_5 import hook_specs as qwen3_5_hooks
+from sglang_tpu.hooks.qwen3_moe_qk_norm_rope import (
+    hook_specs as qwen3_moe_qk_norm_rope_hooks,
+)
 from sglang_tpu.hooks.qwen4_ngram_shift import hook_specs as qwen4_ngram_shift_hooks
 from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
+from sglang_tpu.hooks.raiden_trace_request_ids import (
+    hook_specs as raiden_trace_request_ids_hooks,
+)
 from sglang_tpu.hooks.routed_experts_capture import (
     device_cache_on_every_rank,
     skip_readback_without_host_cache,
@@ -128,6 +136,7 @@ from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred, sampler_sync_undeferred
 from sglang_tpu.hooks.spec_worker import consult_in_tree_platform_worker
+from sglang_tpu.hooks.step_span_batch_stats import append_batch_stats_to_step_span
 from sglang_tpu.hooks.step_span_request_ids import append_request_ids_to_step_span
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
 from sglang_tpu.hooks.twolevel_allreduce import all_reduce as twolevel_all_reduce
@@ -217,11 +226,6 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.arg_groups.validation_hook.check_pipeline_parallel_compat",
         check_pipeline_parallel_compat,
-        HookType.AROUND,
-    ),
-    (
-        "sglang.srt.managers.scheduler.Scheduler.precompile_tpu_spec_ops",
-        skip_spec_op_precompile_without_draft,
         HookType.AROUND,
     ),
     (
@@ -555,6 +559,11 @@ HOOKS: list[tuple] = [
         start_tpu_profile_with_options,
         HookType.AROUND,
     ),
+    (
+        "sglang.srt.observability.profile_utils.build_step_span_name",
+        append_batch_stats_to_step_span,
+        HookType.AFTER,
+    ),
 ]
 
 HOOKS.extend(dsv4_hooks())
@@ -573,6 +582,8 @@ HOOKS.extend(hicache_swa_metrics_hooks())
 
 HOOKS.extend(early_send_load_back_hooks())
 
+HOOKS.extend(early_send_loaded_prefix_hooks())
+
 HOOKS.extend(swa_miss_metrics_hooks())
 
 HOOKS.extend(hook_specs())
@@ -583,6 +594,8 @@ HOOKS.extend(logprob_grid_hooks())
 
 HOOKS.extend(fp8_reload_hooks())
 
+
+HOOKS.extend(raiden_trace_request_ids_hooks())
 
 if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
     # Imported only with the mode on: the package registers its Pallas kernels at import.
@@ -600,12 +613,18 @@ HOOKS.extend(expert_location_hooks())
 HOOKS.extend(qwen3_5_hooks())
 HOOKS.extend(gpt_oss_bf16_ep_hooks())
 
+HOOKS.extend(compile_boundary_hooks())
+
+HOOKS.extend(qwen3_moe_qk_norm_rope_hooks())
+
+HOOKS.extend(dflash_draft_tokens_hooks())
+
 _registered = False
 
 
 def register() -> None:
-    # Two entry points name this function (tpu_hooks in sglang, tpu_oot_hooks in
-    # sglang-tpu); with SGLANG_PLATFORM unset both run in the same process.
+    # One entry point (tpu_oot_hooks) serves both TPU identities; the guard keeps a
+    # repeated call in one process a no-op.
     global _registered
     if _registered:
         return

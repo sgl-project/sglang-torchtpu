@@ -5,7 +5,7 @@ import os
 import signal
 import socket
 from concurrent.futures import CancelledError
-from contextlib import AsyncExitStack, contextmanager, suppress
+from contextlib import AsyncExitStack, ExitStack, contextmanager, suppress
 from functools import partial
 
 import anyio
@@ -63,11 +63,13 @@ async def _forward_connection_inner(target_host, port, client):
             tasks.start_soon(_copy_stream, leader, client, tasks.cancel_scope)
 
 
-async def _serve_ports(host, target_host, ports, *, task_status):
+async def _serve_ports(host, target_host, ports, reserved_sockets, *, task_status):
     async with AsyncExitStack() as stack:
         listeners = []
         for port in ports:
-            sock = stack.enter_context(try_bind_socket(host, port))
+            sock = reserved_sockets.get(port)
+            if sock is None:
+                sock = stack.enter_context(try_bind_socket(host, port))
             sock.listen(socket.SOMAXCONN)
             listener = await stack.enter_async_context(
                 await SocketListener.from_socket(sock)
@@ -95,10 +97,22 @@ def _on_forwarder_exit(serving):
 
 
 @contextmanager
-def _forward_ports(host: str, target_host: str, ports: list[int]):
+def _forward_ports(
+    host: str,
+    target_host: str,
+    ports: list[int],
+    *,
+    reserved_sockets: dict[int, socket.socket] | None = None,
+):
     """Bind before yielding; supervise serving and close connections on exit."""
-    with start_blocking_portal(name="tpu-leader-forwarder") as portal:
-        serving, _ = portal.start_task(_serve_ports, host, target_host, ports)
+    with ExitStack() as stack:
+        # Take ownership before binding any port, including on startup failure.
+        for sock in (reserved_sockets or {}).values():
+            stack.enter_context(sock)
+        portal = stack.enter_context(start_blocking_portal(name="tpu-leader-forwarder"))
+        serving, _ = portal.start_task(
+            _serve_ports, host, target_host, ports, reserved_sockets or {}
+        )
         serving.add_done_callback(_on_forwarder_exit)
         try:
             yield
@@ -109,7 +123,9 @@ def _forward_ports(host: str, target_host: str, ports: list[int]):
 
 
 @contextmanager
-def forward_normalized_leader(server_args):
+def forward_normalized_leader(
+    server_args, *, reserved_metrics_socket: socket.socket | None = None
+):
     """Yield whether this worker owns the input leader's serving listeners."""
     cfg = resolving_view(server_args)
     if (
@@ -126,8 +142,17 @@ def forward_normalized_leader(server_args):
         cfg.enable_pd_role_switch and cfg.disaggregation_mode != "null"
     ):
         ports.append(cfg.disaggregation_bootstrap_port)
+    kwargs = {}
+    if cfg.enable_metrics and cfg.metrics_server_port is not None:
+        ports.append(cfg.metrics_server_port)
+        if reserved_metrics_socket is not None:
+            kwargs["reserved_sockets"] = {
+                cfg.metrics_server_port: reserved_metrics_socket
+            }
+    elif reserved_metrics_socket is not None:
+        reserved_metrics_socket.close()
     target_host = cfg.dist_init_addr.rpartition(":")[0]
-    with _forward_ports(cfg.host, target_host, ports):
+    with _forward_ports(cfg.host, target_host, ports, **kwargs):
         logger.info(
             "Forwarding input TPU leader ports %s to normalized leader %s "
             "(local node rank %s)",

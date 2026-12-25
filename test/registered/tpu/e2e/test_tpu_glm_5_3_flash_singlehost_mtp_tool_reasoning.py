@@ -22,12 +22,12 @@ import unittest
 import requests
 
 from sglang.test.ci.ci_register import register_tpu_ci
-from sglang.test.tpu.evals.eval_support import wait_for_health
-from sglang.test.tpu.utils.accuracy_base import (
+from sglang_tpu.testing.evals.eval_support import wait_for_health
+from sglang_tpu.testing.utils.accuracy_base import (
     gate_server_failures,
     recipe_server_args,
 )
-from sglang.test.tpu.utils.launcher_test_case import TPULauncherTestCase
+from sglang_tpu.testing.utils.launcher_test_case import TPULauncherTestCase
 
 register_tpu_ci(
     est_time=3000,

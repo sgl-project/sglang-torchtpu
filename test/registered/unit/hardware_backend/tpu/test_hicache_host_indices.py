@@ -22,6 +22,7 @@ from sglang_tpu import kv_pool_host
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
 from sglang_tpu.kv_free_fence import KVFreeFence
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 from sglang_tpu.unified_kv_pool import (
     AttnLayerSpec,
     TpuUnifiedSWAKVPool,
@@ -62,15 +63,7 @@ def _hybrid_controller():
         swa=AttnLayerSpec(1, 128, [1, 2, 4, 5, 6]),
         device="cpu",
     )
-    with (
-        patch("sglang.srt.mem_cache.allocator.swa._is_tpu", True),
-        patch(
-            "sglang.srt.mem_cache.allocator.swa.current_platform",
-            SimpleNamespace(
-                get_paged_allocator_cls=lambda: TpuPagedTokenToKVPoolAllocator
-            ),
-        ),
-    ):
+    with patch("sglang.srt.mem_cache.allocator.swa.current_platform", TpuSRTPlatform()):
         allocator = TpuUnifiedSWATokenToKVPoolAllocator(
             size=128,
             page_size=4,

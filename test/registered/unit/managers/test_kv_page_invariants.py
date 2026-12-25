@@ -40,6 +40,7 @@ def _make_checker(page_size=_PAGE_SIZE, row_width=4096, num_reqs=8, free_pages=N
         token_to_kv_pool_allocator = _alloc
         tree_cache = _tc
         get_request_lists = lambda self: {}
+        get_held_kv_owners = lambda self: ()
         reporter = FailureReporter()
 
         from sglang.srt.managers.scheduler_components.invariant_checker import (

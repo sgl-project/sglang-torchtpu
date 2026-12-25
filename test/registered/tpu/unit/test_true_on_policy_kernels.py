@@ -156,6 +156,22 @@ class TestTrueOnPolicyKernels(CustomTestCase):
             1e-5,
         )
 
+    def test_logprob_keeps_its_precision_at_a_large_logit_offset(self):
+        vocab = 5000
+        g = torch.Generator().manual_seed(0)
+        # 1024 + 8k is exact in bf16; an f32 at 1024 resolves 1.2e-4.
+        logits = (1024 + 8 * torch.randint(0, 4, (64, vocab), generator=g)).to(
+            torch.bfloat16
+        )
+        target = torch.randint(0, vocab, (64,), generator=g).to(torch.int32)
+        out = self.k.logprob(
+            logits.to("tpu"), torch.ones(64, device="tpu"), target.to("tpu")
+        ).cpu()
+        ref = torch.log_softmax(logits.double(), dim=-1).gather(
+            1, target.long()[:, None]
+        )[:, 0]
+        self.assertLess((out.double() - ref).abs().max().item(), 5e-6)
+
     def test_logprob_is_finite_when_the_first_column_tile_is_masked(self):
         vocab = 5000
         g = torch.Generator().manual_seed(0)

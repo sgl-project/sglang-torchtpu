@@ -33,6 +33,9 @@ from sglang.srt.managers.schedule_policy import (
     SchedulePolicy,
 )
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -502,7 +505,7 @@ class TestSWACapAnchorReclaim(unittest.TestCase):
         s.chunked_prefill_size = None if chunked_req is None else self.CHUNK
         s.dynamic_chunk_sizer = None
         s.tp_worker = SimpleNamespace(model_runner=SimpleNamespace(attn_backend=None))
-        s._tpu_pp_chunk_cost = None
+        s.scheduler_extension = SchedulerExtension()
         s.page_size = PAGE
         s.tree_cache = w.cache
         s.token_to_kv_pool_allocator = w.allocator
