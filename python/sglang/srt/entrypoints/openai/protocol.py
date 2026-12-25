@@ -2023,7 +2023,10 @@ class ResponseTool(BaseModel):
     name: Optional[str] = None
     description: Optional[str] = None
     parameters: Optional[Dict[str, Any]] = None
-    strict: bool = False
+    # The OpenAI SDK types this Optional[bool] and sends it on every function
+    # tool, so null must validate. None and False both leave arguments
+    # unconstrained.
+    strict: Optional[bool] = None
     # Inner schemas for ``namespace`` tools.
     tools: Optional[List[Dict[str, Any]]] = None
     defer_loading: Optional[bool] = None
