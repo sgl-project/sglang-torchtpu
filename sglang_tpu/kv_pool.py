@@ -78,6 +78,18 @@ def _synchronize(device) -> None:
         torch.accelerator.synchronize()
 
 
+def _pow2_runs(n: int) -> list[tuple[int, int]]:
+    """``(start, length)`` runs covering ``range(n)`` in order, one per set bit
+    of ``n``, longest first. Device copies made run by run take at most
+    ``n.bit_length()`` distinct shapes, so each shape compiles once."""
+    runs, start = [], 0
+    for bit in reversed(range(n.bit_length())):
+        if n >> bit & 1:
+            runs.append((start, 1 << bit))
+            start += 1 << bit
+    return runs
+
+
 def _seq_along_lane_head_dim(*, head_dim: int, kv_packing: int) -> int:
     """Head-dim width of the SEQ_ALONG_LANE layout, rounded to a sublane tile."""
     # Under TorchTPU, JAX is initialised CPU-only so Pallas can export
@@ -1796,12 +1808,17 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         """Copy the pages holding ``indices`` to host, for decode retraction.
 
         Every buffer a P/D transfer moves (transfer_page_buffers) is copied,
-        one host tensor each, in that order.
+        in that order, as one host tensor per run of `_pow2_runs`: a gather of
+        each new page count would compile its own device program.
         """
-        pages = self._request_pages(indices).to(self.device)
+        pages = self._request_pages(indices)
+        runs = [
+            pages[start : start + size].to(self.device)
+            for start, size in _pow2_runs(pages.numel())
+        ]
         _synchronize(self.device)
         host = [
-            buf.index_select(0, pages).to("cpu", non_blocking=True)
+            [buf.index_select(0, run).to("cpu", non_blocking=True) for run in runs]
             for _, buf in self.transfer_page_buffers()
         ]
         _synchronize(self.device)
@@ -1816,18 +1833,23 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
 
         pages = self._request_pages(indices)
         buffers = self.transfer_page_buffers()
-        if len(kv_cache_cpu) != len(buffers) or any(
-            host.shape[0] != pages.numel() for host in kv_cache_cpu
+        spans = _pow2_runs(pages.numel())
+        held = [[host.shape[0] for host in hosts] for hosts in kv_cache_cpu]
+        if len(held) != len(buffers) or any(
+            sizes != [size for _, size in spans] for sizes in held
         ):
             raise ValueError(
-                f"The host copy holds {[host.shape[0] for host in kv_cache_cpu]} "
-                f"pages of {len(kv_cache_cpu)} buffers; the request now holds "
-                f"{pages.numel()} pages of {len(buffers)} buffers."
+                f"The host copy holds runs of {held} pages; the request now "
+                f"holds {pages.numel()} pages of {len(buffers)} buffers."
             )
-        pages = pages.to(self.device)
+        runs = [
+            pages[start : start + size].to(torch.int32).to(self.device)
+            for start, size in spans
+        ]
         _synchronize(self.device)
-        for (_, buf), host in zip(buffers, kv_cache_cpu, strict=True):
-            write_pages_torch(pages, host.to(buf.device, non_blocking=True), buf)
+        for (_, buf), hosts in zip(buffers, kv_cache_cpu, strict=True):
+            for run, host in zip(runs, hosts, strict=True):
+                write_pages_torch(run, host.to(buf.device, non_blocking=True), buf)
         _synchronize(self.device)
 
     def get_mla_kv_buffer(self, *args, **kwargs):

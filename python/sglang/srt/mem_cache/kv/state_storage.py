@@ -253,6 +253,12 @@ class StateStorage:
     def backs_up_state(self) -> bool:
         return self.own_state is None or self.own_state.backs_up_state
 
+    @property
+    def copies_slots_to_host(self) -> bool:
+        """Whether the pool's host copy can hold any slot's state; a P/D decode
+        has the prefill recompute a retracted request whose state it cannot."""
+        return getattr(self.pool, "copies_slots_to_host", True)
+
     def reset_request_rows(self, rows: List[int], *, device) -> None:
         """Restart the speculative ReplaySSM cursors of ``rows``, which start a
         new request; on the forward stream (`RowResets`). Static pools only: a

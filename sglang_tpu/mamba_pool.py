@@ -534,6 +534,11 @@ class TpuMambaPool(MambaPool):
     # [num_layers, ...] tensor as `state[:, slots]`: this pool keeps one tensor
     # per layer with the slot axis first.
 
+    @property
+    def copies_slots_to_host(self) -> bool:
+        """Whether get_cpu_copy can hold any slot's state (see _host_copy_rows)."""
+        return self.checkpoint_read_offsets is None and not self._slot_siblings
+
     def _host_copy_rows(self, indices: torch.Tensor) -> torch.Tensor:
         """The state rows of slots ``indices``: each slot's own row."""
         if self.checkpoint_read_offsets is not None:

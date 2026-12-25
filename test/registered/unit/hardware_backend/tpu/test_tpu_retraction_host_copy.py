@@ -9,13 +9,18 @@ pages and a new state slot. The copies go through ``HybridLinearKVPool``, as
 from __future__ import annotations
 
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
 from sglang.srt.configs.mamba_utils import KimiLinearCacheParams, KimiLinearStateShape
+from sglang.srt.mem_cache.common import retraction_needs_rebootstrap
+from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu import kv_page_write
 from sglang_tpu.kv_pool import TpuDcpSplitMLATokenToKVPool, TpuSplitMLATokenToKVPool
 from sglang_tpu.mamba_pool import TpuMambaPool
 
@@ -123,9 +128,35 @@ class TestRetractionHostCopy(CustomTestCase):
         )
         # NoPE, RoPE and index keys of both MLA layers.
         self.assertEqual(len(kv_cpu), 3 * len(MLA_LAYERS))
-        for host, buf in zip(kv_cpu, self.pages):
-            self.assertEqual(host.device.type, "cpu")
-            self.assertTrue(torch.equal(host, buf[[1, 6, 4]]))
+        for runs, buf in zip(kv_cpu, self.pages):
+            self.assertTrue(all(host.device.type == "cpu" for host in runs))
+            self.assertTrue(torch.equal(torch.cat(runs), buf[[1, 6, 4]]))
+
+    def test_copies_take_power_of_two_page_counts(self):
+        # Each device gather or page write of a new page count compiles a new
+        # program, so every page count is copied in power-of-two runs.
+        write_pages = kv_page_write.write_pages_torch
+        for num_pages in range(1, NUM_PAGES):
+            with self.subTest(num_pages=num_pages):
+                old, new = list(range(num_pages)), list(range(num_pages))[::-1]
+                num_tokens = num_pages * PAGE_SIZE - 3
+                saved = self.full.get_cpu_copy(_token_slots(old, num_tokens))
+                want = [buf[old].clone() for buf in self.pages]
+                written = []
+
+                def record(block_ids, pages, kv):
+                    written.append(block_ids.numel())
+                    write_pages(block_ids, pages, kv)
+
+                with mock.patch.object(kv_page_write, "write_pages_torch", record):
+                    self.full.load_cpu_copy(saved, _token_slots(new, num_tokens))
+
+                gathered = [host.shape[0] for runs in saved for host in runs]
+                for count in gathered + written:
+                    self.assertEqual(count & (count - 1), 0, count)
+                self.assertEqual(sum(written), num_pages * len(self.pages))
+                for buf, pages in zip(self.pages, want):
+                    self.assertTrue(torch.equal(buf[new], pages))
 
     def test_resume_on_another_page_count_is_refused(self):
         saved = self.pool.get_cpu_copy(
@@ -147,10 +178,17 @@ class TestUnsupportedHostCopies(CustomTestCase):
             pool.load_cpu_copy([], _token_slots([1], 4))
 
     def test_state_with_checkpoint_windows_refuses(self):
-        # With speculation a slot's committed state can sit in its window.
+        # With speculation a slot's committed state can sit in its window, so
+        # a P/D decode has the prefill recompute a retracted request instead.
         pool = _mamba_pool(speculative_num_draft_tokens=2)
         with self.assertRaises(NotImplementedError):
             pool.get_cpu_copy(torch.tensor([1]))
+        for mamba, copies in ((_mamba_pool(), True), (pool, False)):
+            state = StateStorage.empty("mamba")
+            state.pool = mamba
+            allocator = SimpleNamespace(state=state, get_kvcache=lambda: object())
+            self.assertEqual(mamba.copies_slots_to_host, copies)
+            self.assertEqual(retraction_needs_rebootstrap(allocator), not copies)
 
 
 if __name__ == "__main__":
