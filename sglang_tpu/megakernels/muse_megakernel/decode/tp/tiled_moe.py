@@ -2044,7 +2044,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     pipe_p8_bpack = bool(pipe_p4_base and S["acc"].shape[1] >= He // 2)
     pipe_p16_bpack = bool(
         use_tail_p16
-        and R == 128
+        and R >= 80
         and pipe_p8_bpack
         and not lhs_3d
         and S["acc"].shape[0] >= 64
