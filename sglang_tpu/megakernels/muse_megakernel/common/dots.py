@@ -183,14 +183,23 @@ def _load_qblock_scale_pair(
 
     For packed ``u32`` scale pairs at ``nrows <= 8``, broadcasts the 1-row u32 slab before
     unpacking both bf16 halves to halve XLU broadcasts. For 3D/2D ``bf16`` scale slabs
-    (``tp_unstrided_scales``), reads the 8-row VMEM tile once via ``_qblock_scale_row``
-    and slices both rows from it without keeping extra tiles live across outer iterations.
+    (``tp_unstrided_scales``), reads only the disjoint 2-row pair aligned to ``T(8,128)(2,1)``
+    so XLA cannot CSE-pin all four 8-row f32 scale tiles (16 VREGs) across outer iterations
+    of ``_fp4_qblock_w13_packed``.
     """
     if sslot.dtype == jnp.uint32 and nrows <= 8:
         wb = jnp.broadcast_to(sslot[pl.ds(g_pair, 1), pl.ds(n0, tn)], (nrows, tn))
         s0 = jax.lax.bitcast_convert_type(wb << jnp.uint32(16), jnp.float32)
         s1 = jax.lax.bitcast_convert_type(wb & jnp.uint32(0xFFFF0000), jnp.float32)
         return s0, s1
+    if sslot.ndim == 3:
+        s_pair = sslot[g_pair // 4, pl.ds(2 * (g_pair % 4), 2), pl.ds(n0, tn)].astype(
+            jnp.float32
+        )
+        return s_pair[0:1, :], s_pair[1:2, :]
+    if sslot.dtype == jnp.bfloat16 and sslot.shape[0] >= (g_pair + 1) * 2:
+        s_pair = sslot[pl.ds(2 * g_pair, 2), pl.ds(n0, tn)].astype(jnp.float32)
+        return s_pair[0:1, :], s_pair[1:2, :]
     s0, blk = _qblock_scale_row(sslot, 2 * g_pair, n0, tn, None)
     s1, _ = _qblock_scale_row(sslot, 2 * g_pair + 1, n0, tn, blk)
     return s0, s1
@@ -204,8 +213,11 @@ def _fp4_qblock_w13_packed(
     Il: int,
     block: int,
     nrows: int,
+    *,
+    fuse_gu: bool = False,
+    split_gather: bool = False,
 ) -> list[jax.Array]:
-    """K-outer QBLOCK W13 for compact arms (``nrows <= 8``, ``Il == 512``) from packed bf16x2 ``x``.
+    """K-outer QBLOCK W13 for compact/16-row arms (``Il == 512``) from packed bf16x2 ``x``.
 
     Args:
         gather_u32_fn: Callback ``(u0, width) -> [nrows, width] u32`` reading packed bf16x2
@@ -213,48 +225,211 @@ def _fp4_qblock_w13_packed(
             ``[He // 2 + u0, He // 2 + u0 + width)``).
         w13, s13: Packed NVFP4 gate/up weights ``[He // 8, 2 * Il]`` and QBLOCK scale slab.
         He, Il, block, nrows: Static hidden width, local intermediate width, qblock size, rows.
-
-    Processes 512-column gate and up slabs with K-outer reuse of each unpacked ``[nrows, block]``
-    input strip (no full ``[nrows, He]`` live input tensor, half the MXU LHS preps vs 256-col
-    slabs, and single-read paired scale loads via ``_load_qblock_scale_pair``).
+        fuse_gu: When True (used for ``nrows == 8``), fuse gate and up into a single
+            ``2 * Il`` (1024-col) MXU dot per K-block to halve LHS preps.
+        split_gather: When True (used for ``nrows >= 8``), gather ``block`` (256) u32 words
+            at a time so the first MXU dot fires after half the gather loads and peak live
+            input VREGs halve while preserving identical IEEE-754 summation order.
     """
     half_blocks = (He // 2) // block
     n_half_pairs = half_blocks // 2
-    acc_g = acc_u = None
     bw = block // FP4_PACK
+    if fuse_gu:
+        acc_gu = None
+        for gp in range(n_half_pairs):
+            if split_gather:
+                w0 = gather_u32_fn(gp * (2 * block), block)
+                x_lo0 = jax.lax.bitcast_convert_type(
+                    w0 << jnp.uint32(16), jnp.float32
+                ).astype(jnp.bfloat16)
+                x_hi0 = jax.lax.bitcast_convert_type(
+                    w0 & jnp.uint32(0xFFFF0000), jnp.float32
+                ).astype(jnp.bfloat16)
+                s0, s1 = _load_qblock_scale_pair(s13, gp, 0, 2 * Il, nrows)
+                k0_w = (2 * gp) * bw
+                w_0 = pltpu.bitcast(
+                    w13[pl.ds(k0_w, bw), pl.ds(0, 2 * Il)], jnp.float4_e2m1fn
+                ).astype(jnp.float8_e4m3fn)
+                p0 = jnp.dot(x_lo0, w_0, preferred_element_type=jnp.float32) * s0
+                acc_gu = p0 if acc_gu is None else (acc_gu + p0)
+                w1 = gather_u32_fn(gp * (2 * block) + block, block)
+                x_lo1 = jax.lax.bitcast_convert_type(
+                    w1 << jnp.uint32(16), jnp.float32
+                ).astype(jnp.bfloat16)
+                x_hi1 = jax.lax.bitcast_convert_type(
+                    w1 & jnp.uint32(0xFFFF0000), jnp.float32
+                ).astype(jnp.bfloat16)
+                k1_w = (2 * gp + 1) * bw
+                w_1 = pltpu.bitcast(
+                    w13[pl.ds(k1_w, bw), pl.ds(0, 2 * Il)], jnp.float4_e2m1fn
+                ).astype(jnp.float8_e4m3fn)
+                acc_gu = (
+                    acc_gu
+                    + jnp.dot(x_lo1, w_1, preferred_element_type=jnp.float32) * s1
+                )
+                g_hi = gp + n_half_pairs
+                sh0, sh1 = _load_qblock_scale_pair(s13, g_hi, 0, 2 * Il, nrows)
+                kh0_w = (2 * g_hi) * bw
+                wh_0 = pltpu.bitcast(
+                    w13[pl.ds(kh0_w, bw), pl.ds(0, 2 * Il)], jnp.float4_e2m1fn
+                ).astype(jnp.float8_e4m3fn)
+                acc_gu = (
+                    acc_gu
+                    + jnp.dot(x_hi0, wh_0, preferred_element_type=jnp.float32) * sh0
+                )
+                kh1_w = (2 * g_hi + 1) * bw
+                wh_1 = pltpu.bitcast(
+                    w13[pl.ds(kh1_w, bw), pl.ds(0, 2 * Il)], jnp.float4_e2m1fn
+                ).astype(jnp.float8_e4m3fn)
+                acc_gu = (
+                    acc_gu
+                    + jnp.dot(x_hi1, wh_1, preferred_element_type=jnp.float32) * sh1
+                )
+            else:
+                w = gather_u32_fn(gp * (2 * block), 2 * block)
+                x_lo = jax.lax.bitcast_convert_type(
+                    w << jnp.uint32(16), jnp.float32
+                ).astype(jnp.bfloat16)
+                x_hi = jax.lax.bitcast_convert_type(
+                    w & jnp.uint32(0xFFFF0000), jnp.float32
+                ).astype(jnp.bfloat16)
+                for g_pair, x_pair in ((gp, x_lo), (gp + n_half_pairs, x_hi)):
+                    k0_w = (2 * g_pair) * bw
+                    k1_w = (2 * g_pair + 1) * bw
+                    s0, s1 = _load_qblock_scale_pair(s13, g_pair, 0, 2 * Il, nrows)
+                    w_0 = pltpu.bitcast(
+                        w13[pl.ds(k0_w, bw), pl.ds(0, 2 * Il)], jnp.float4_e2m1fn
+                    ).astype(jnp.float8_e4m3fn)
+                    p0 = (
+                        jnp.dot(
+                            x_pair[:, :block], w_0, preferred_element_type=jnp.float32
+                        )
+                        * s0
+                    )
+                    acc_gu = p0 if acc_gu is None else (acc_gu + p0)
+                    w_1 = pltpu.bitcast(
+                        w13[pl.ds(k1_w, bw), pl.ds(0, 2 * Il)], jnp.float4_e2m1fn
+                    ).astype(jnp.float8_e4m3fn)
+                    acc_gu = (
+                        acc_gu
+                        + jnp.dot(
+                            x_pair[:, block:], w_1, preferred_element_type=jnp.float32
+                        )
+                        * s1
+                    )
+        acc_g, acc_u = acc_gu[:, :Il], acc_gu[:, Il:]
+        h = (acc_g * jax.nn.sigmoid(acc_g) * acc_u).astype(jnp.bfloat16)
+        return [h[:, c0 : c0 + block] for c0 in range(0, Il, block)]
+
+    acc_g = acc_u = None
     for gp in range(n_half_pairs):
-        w = gather_u32_fn(gp * (2 * block), 2 * block)
-        x_lo = jax.lax.bitcast_convert_type(w << jnp.uint32(16), jnp.float32).astype(
-            jnp.bfloat16
-        )
-        x_hi = jax.lax.bitcast_convert_type(
-            w & jnp.uint32(0xFFFF0000), jnp.float32
-        ).astype(jnp.bfloat16)
-        for g_pair, x_pair in ((gp, x_lo), (gp + n_half_pairs, x_hi)):
-            k0_w = (2 * g_pair) * bw
-            k1_w = (2 * g_pair + 1) * bw
-            xb0 = x_pair[:, :block]
-            xb1 = x_pair[:, block:]
-            sg0, sg1 = _load_qblock_scale_pair(s13, g_pair, 0, Il, nrows)
+        if split_gather:
+            w0 = gather_u32_fn(gp * (2 * block), block)
+            x_lo0 = jax.lax.bitcast_convert_type(
+                w0 << jnp.uint32(16), jnp.float32
+            ).astype(jnp.bfloat16)
+            x_hi0 = jax.lax.bitcast_convert_type(
+                w0 & jnp.uint32(0xFFFF0000), jnp.float32
+            ).astype(jnp.bfloat16)
+            k0_w = (2 * gp) * bw
+            sg0, sg1 = _load_qblock_scale_pair(s13, gp, 0, Il, nrows)
             wg0 = pltpu.bitcast(
                 w13[pl.ds(k0_w, bw), pl.ds(0, Il)], jnp.float4_e2m1fn
             ).astype(jnp.float8_e4m3fn)
-            pg0 = jnp.dot(xb0, wg0, preferred_element_type=jnp.float32) * sg0
+            pg0 = jnp.dot(x_lo0, wg0, preferred_element_type=jnp.float32) * sg0
             acc_g = pg0 if acc_g is None else (acc_g + pg0)
-            wg1 = pltpu.bitcast(
-                w13[pl.ds(k1_w, bw), pl.ds(0, Il)], jnp.float4_e2m1fn
-            ).astype(jnp.float8_e4m3fn)
-            acc_g = acc_g + jnp.dot(xb1, wg1, preferred_element_type=jnp.float32) * sg1
-            su0, su1 = _load_qblock_scale_pair(s13, g_pair, Il, Il, nrows)
+            su0, su1 = _load_qblock_scale_pair(s13, gp, Il, Il, nrows)
             wu0 = pltpu.bitcast(
                 w13[pl.ds(k0_w, bw), pl.ds(Il, Il)], jnp.float4_e2m1fn
             ).astype(jnp.float8_e4m3fn)
-            pu0 = jnp.dot(xb0, wu0, preferred_element_type=jnp.float32) * su0
+            pu0 = jnp.dot(x_lo0, wu0, preferred_element_type=jnp.float32) * su0
             acc_u = pu0 if acc_u is None else (acc_u + pu0)
+            w1 = gather_u32_fn(gp * (2 * block) + block, block)
+            x_lo1 = jax.lax.bitcast_convert_type(
+                w1 << jnp.uint32(16), jnp.float32
+            ).astype(jnp.bfloat16)
+            x_hi1 = jax.lax.bitcast_convert_type(
+                w1 & jnp.uint32(0xFFFF0000), jnp.float32
+            ).astype(jnp.bfloat16)
+            k1_w = (2 * gp + 1) * bw
+            wg1 = pltpu.bitcast(
+                w13[pl.ds(k1_w, bw), pl.ds(0, Il)], jnp.float4_e2m1fn
+            ).astype(jnp.float8_e4m3fn)
+            acc_g = (
+                acc_g + jnp.dot(x_lo1, wg1, preferred_element_type=jnp.float32) * sg1
+            )
             wu1 = pltpu.bitcast(
                 w13[pl.ds(k1_w, bw), pl.ds(Il, Il)], jnp.float4_e2m1fn
             ).astype(jnp.float8_e4m3fn)
-            acc_u = acc_u + jnp.dot(xb1, wu1, preferred_element_type=jnp.float32) * su1
+            acc_u = (
+                acc_u + jnp.dot(x_lo1, wu1, preferred_element_type=jnp.float32) * su1
+            )
+            g_hi = gp + n_half_pairs
+            kh0_w = (2 * g_hi) * bw
+            kh1_w = (2 * g_hi + 1) * bw
+            sgh0, sgh1 = _load_qblock_scale_pair(s13, g_hi, 0, Il, nrows)
+            wgh0 = pltpu.bitcast(
+                w13[pl.ds(kh0_w, bw), pl.ds(0, Il)], jnp.float4_e2m1fn
+            ).astype(jnp.float8_e4m3fn)
+            acc_g = (
+                acc_g + jnp.dot(x_hi0, wgh0, preferred_element_type=jnp.float32) * sgh0
+            )
+            wgh1 = pltpu.bitcast(
+                w13[pl.ds(kh1_w, bw), pl.ds(0, Il)], jnp.float4_e2m1fn
+            ).astype(jnp.float8_e4m3fn)
+            acc_g = (
+                acc_g + jnp.dot(x_hi1, wgh1, preferred_element_type=jnp.float32) * sgh1
+            )
+            suh0, suh1 = _load_qblock_scale_pair(s13, g_hi, Il, Il, nrows)
+            wuh0 = pltpu.bitcast(
+                w13[pl.ds(kh0_w, bw), pl.ds(Il, Il)], jnp.float4_e2m1fn
+            ).astype(jnp.float8_e4m3fn)
+            acc_u = (
+                acc_u + jnp.dot(x_hi0, wuh0, preferred_element_type=jnp.float32) * suh0
+            )
+            wuh1 = pltpu.bitcast(
+                w13[pl.ds(kh1_w, bw), pl.ds(Il, Il)], jnp.float4_e2m1fn
+            ).astype(jnp.float8_e4m3fn)
+            acc_u = (
+                acc_u + jnp.dot(x_hi1, wuh1, preferred_element_type=jnp.float32) * suh1
+            )
+        else:
+            w = gather_u32_fn(gp * (2 * block), 2 * block)
+            x_lo = jax.lax.bitcast_convert_type(
+                w << jnp.uint32(16), jnp.float32
+            ).astype(jnp.bfloat16)
+            x_hi = jax.lax.bitcast_convert_type(
+                w & jnp.uint32(0xFFFF0000), jnp.float32
+            ).astype(jnp.bfloat16)
+            for g_pair, x_pair in ((gp, x_lo), (gp + n_half_pairs, x_hi)):
+                k0_w = (2 * g_pair) * bw
+                k1_w = (2 * g_pair + 1) * bw
+                xb0 = x_pair[:, :block]
+                xb1 = x_pair[:, block:]
+                sg0, sg1 = _load_qblock_scale_pair(s13, g_pair, 0, Il, nrows)
+                wg0 = pltpu.bitcast(
+                    w13[pl.ds(k0_w, bw), pl.ds(0, Il)], jnp.float4_e2m1fn
+                ).astype(jnp.float8_e4m3fn)
+                pg0 = jnp.dot(xb0, wg0, preferred_element_type=jnp.float32) * sg0
+                acc_g = pg0 if acc_g is None else (acc_g + pg0)
+                wg1 = pltpu.bitcast(
+                    w13[pl.ds(k1_w, bw), pl.ds(0, Il)], jnp.float4_e2m1fn
+                ).astype(jnp.float8_e4m3fn)
+                acc_g = (
+                    acc_g + jnp.dot(xb1, wg1, preferred_element_type=jnp.float32) * sg1
+                )
+                su0, su1 = _load_qblock_scale_pair(s13, g_pair, Il, Il, nrows)
+                wu0 = pltpu.bitcast(
+                    w13[pl.ds(k0_w, bw), pl.ds(Il, Il)], jnp.float4_e2m1fn
+                ).astype(jnp.float8_e4m3fn)
+                pu0 = jnp.dot(xb0, wu0, preferred_element_type=jnp.float32) * su0
+                acc_u = pu0 if acc_u is None else (acc_u + pu0)
+                wu1 = pltpu.bitcast(
+                    w13[pl.ds(k1_w, bw), pl.ds(Il, Il)], jnp.float4_e2m1fn
+                ).astype(jnp.float8_e4m3fn)
+                acc_u = (
+                    acc_u + jnp.dot(xb1, wu1, preferred_element_type=jnp.float32) * su1
+                )
     h = (acc_g * jax.nn.sigmoid(acc_g) * acc_u).astype(jnp.bfloat16)
     return [h[:, c0 : c0 + block] for c0 in range(0, Il, block)]
 
@@ -282,13 +457,13 @@ def _fp4_qblock_w2_tiles(
     *,
     compute_amax: bool = False,
 ) -> tuple[list[jax.Array], jax.Array | None]:
-    """Tile-by-tile h @ w2 for paired compact arms (<=8 rows) with tn=1024.
+    """Tile-by-tile h @ w2 for paired compact arms (<=8 rows) in 1024-col tiles.
 
-    Tile 0 of kb=0 runs first to hide h1's SiLU latency while keeping only 1 partial tile
-    live at a time; when compute_amax is True, each tile's per-lane absmax reduces
-    immediately (overlapped with the next tile's MXU pushes) for bit-exact _pack_y_tiles.
+    Returns the list of ``[R, 1024]`` f32 output quarter tiles directly so
+    ``_pack_y_tiles`` can pack them without concatenating and re-slicing. When
+    ``compute_amax`` is True, each tile's per-lane absmax reduces immediately.
     """
-    tn = min(He, 1024 if hs[0].shape[0] <= 8 else QBLOCK_TN)
+    tn = min(He, 1024)
     tiles = range(0, He, tn)
     cols = []
     amax = None
@@ -327,6 +502,146 @@ def _fp4_qblock_w2_tiles(
     return cols, amax
 
 
+def _fp4_qblock_w2_tiles_8row(
+    hs: list[jax.Array],
+    w2,
+    s2,
+    He: int,
+    Il: int,
+    block: int,
+    *,
+    compute_amax: bool = False,
+) -> tuple[list[jax.Array], list[jax.Array], jax.Array | None]:
+    """Compute 4-row QBLOCK W2 (``He == 4096``, ``len(hs) == 2``) in ``tn=1024`` quarter tiles,
+    stacked into two full 8-sublane ``[8, 1024]`` VREG pairs ``([y0; y1], [y2; y3])``.
+
+    Halves live ``A.y`` register pressure (16 VREGs instead of 32 half-empty 4-row VREGs)
+    and halves per-lane ``amax`` and ``_pack_y_tiles_8row`` VPU work while keeping the
+    fast ``tn=1024`` W2 schedule and remaining bit-identical to ``_fp4_qblock_w2_tiles``.
+
+    Args:
+        hs: Two ``[4, block]`` bf16 intermediate activation strips (``Il == 2 * block``).
+        w2, s2: Packed NVFP4 W2 weights ``[Il // 8, He]`` and QBLOCK scale slab.
+        He: Static expert hidden width (4096, multiple of ``4 * LANE``).
+        Il: Local intermediate width per TP rank (512 = ``2 * block``).
+        block: Quantization K-block size (256).
+        compute_amax: When True (``y_quant=1``), returns bit-exact ``[4, LANE]`` f32 per-lane
+            absmax across all four quarters.
+
+    Returns:
+        ``([y01], [y23], amax)`` where ``y01`` and ``y23`` are ``[8, He // 4]`` f32 arrays.
+    """
+    q_w = He // 4
+
+    def _w2_tile(n0: int) -> jax.Array:
+        s0, s1 = _qblock_scale_pair(s2, n0, q_w)
+        return qblock_dot(
+            hs[0], w2, s2, 0, block, n0, q_w, block, scale_override=s0
+        ) + qblock_dot(hs[1], w2, s2, block, block, n0, q_w, block, scale_override=s1)
+
+    y01 = jnp.concatenate([_w2_tile(0), _w2_tile(q_w)], axis=0)
+    amax8 = _lane_amax_tree(y01) if compute_amax else None
+    y23 = jnp.concatenate([_w2_tile(2 * q_w), _w2_tile(3 * q_w)], axis=0)
+    if compute_amax:
+        amax8 = jnp.maximum(amax8, _lane_amax_tree(y23))
+    amax = jnp.maximum(amax8[:4], amax8[4:]) if compute_amax else None
+    return [y01], [y23], amax
+
+
+def _fp4_qblock_w2_stage_f32(
+    hs: list[jax.Array],
+    w2,
+    s2,
+    b01_ref,
+    b23_ref,
+    He: int,
+    Il: int,
+    block: int,
+    *,
+    compute_amax: bool = False,
+) -> jax.Array | None:
+    """Stream 4-row QBLOCK W2 (``He == 4096``, ``len(hs) == 2``) as exact f32 into two ``[8, 1024]`` VMEM refs.
+
+    Computes ``tn=1024`` quarter tiles and pairs ``(y0, y1)`` and ``(y2, y3)`` into full
+    8-sublane TPU VMEM tiles so each write emits native unmasked ``(8, 128)`` stores
+    (16 stores instead of 32 half-empty 4-row stores) and halves per-lane ``amax`` VPU
+    work while staying bit-identical to ``_fp4_qblock_w2_tiles``.
+
+    Args:
+        hs: Two ``[4, block]`` bf16 intermediate activation strips (``Il == 2 * block``).
+        w2, s2: Packed NVFP4 W2 weights ``[Il // 8, He]`` and QBLOCK scale slab.
+        b01_ref: ``[8, He // 4]`` f32 VMEM ref receiving ``y0`` (rows 0..3) and ``y1`` (rows 4..7).
+        b23_ref: ``[8, He // 4]`` f32 VMEM ref receiving ``y2`` (rows 0..3) and ``y3`` (rows 4..7).
+        He: Static expert hidden width (4096).
+        Il: Local intermediate width per TP rank (512 = ``2 * block``).
+        block: Quantization K-block size (256).
+        compute_amax: When True (``y_quant=1``), returns bit-exact ``[4, LANE]`` f32 per-lane
+            absmax across all four quarters.
+
+    Returns:
+        ``[4, LANE]`` f32 per-lane absmax when ``compute_amax`` is True, else None.
+    """
+    q_w = He // 4
+
+    def _w2_tile(n0: int) -> jax.Array:
+        s0, s1 = _qblock_scale_pair(s2, n0, q_w)
+        return qblock_dot(
+            hs[0], w2, s2, 0, block, n0, q_w, block, scale_override=s0
+        ) + qblock_dot(hs[1], w2, s2, block, block, n0, q_w, block, scale_override=s1)
+
+    y01 = jnp.concatenate([_w2_tile(0), _w2_tile(q_w)], axis=0)
+    b01_ref[:, :] = y01
+    amax8 = _lane_amax_tree(y01) if compute_amax else None
+    y23 = jnp.concatenate([_w2_tile(2 * q_w), _w2_tile(3 * q_w)], axis=0)
+    b23_ref[:, :] = y23
+    if not compute_amax:
+        return None
+    amax8 = jnp.maximum(amax8, _lane_amax_tree(y23))
+    return jnp.maximum(amax8[:4], amax8[4:])
+
+
+def _fp4_qblock_w2_stage_f32_8row(
+    hs: list[jax.Array],
+    w2,
+    s2,
+    b_refs,
+    He: int,
+    Il: int,
+    block: int,
+    *,
+    compute_amax: bool = False,
+) -> jax.Array | None:
+    """Stream 8-row QBLOCK W2 (``He == 4096``, ``len(hs) == 2``) as exact f32 into four ``[8, 1024]`` VMEM refs.
+
+    Used by software-pipelined ``ex_p8`` to stage expert B's four full 8-sublane output
+    quarters into VMEM so ``B.pack + scatter`` overlaps the next pair's W13 MXU dots,
+    producing output bit-identical to ``_fp4_qblock_w2_tiles``.
+
+    Args:
+        hs: Two ``[8, block]`` bf16 intermediate activation strips (``Il == 2 * block``).
+        w2, s2: Packed NVFP4 W2 weights ``[Il // 8, He]`` and QBLOCK scale slab.
+        b_refs: Sequence of 4 ``[8, He // 4]`` f32 VMEM refs receiving quarters ``0..3``.
+        He, Il, block: Static expert hidden width (4096), local inter width (512), qblock (256).
+        compute_amax: When True (``y_quant=1``), returns bit-exact ``[8, LANE]`` f32 absmax.
+
+    Returns:
+        ``[8, LANE]`` f32 per-lane absmax when ``compute_amax`` is True, else None.
+    """
+    q_w = He // 4
+    amax = None
+    for q in range(4):
+        n0 = q * q_w
+        s0, s1 = _qblock_scale_pair(s2, n0, q_w)
+        yq = qblock_dot(
+            hs[0], w2, s2, 0, block, n0, q_w, block, scale_override=s0
+        ) + qblock_dot(hs[1], w2, s2, block, block, n0, q_w, block, scale_override=s1)
+        b_refs[q][:, :] = yq
+        if compute_amax:
+            aq = _lane_amax_tree(yq)
+            amax = aq if amax is None else jnp.maximum(amax, aq)
+    return amax
+
+
 def _fp4_qblock_ffn(
     x: jax.Array | None,
     w13,
@@ -337,7 +652,10 @@ def _fp4_qblock_ffn(
     Il: int,
     block: int,
     gather_x_fn=None,
-) -> jax.Array:
+    *,
+    return_tiles: bool = False,
+    compute_amax: bool = False,
+) -> jax.Array | tuple[list[jax.Array], jax.Array | None]:
     """silu(x @ gate) * (x @ up) @ w2 on block-scaled slabs -> f32 [R, He], in values. h comes
     in block columns (gate and up of a block together) and w2 runs K block by K block over
     every column tile, so the MXU streams w2 while the last block's SiLU is in flight.
@@ -390,6 +708,7 @@ def _fp4_qblock_ffn(
         nrows = x.shape[0]
     tn = min(He, 1024 if nrows <= 8 else (QBLOCK_TN if nrows <= 32 else QBLOCK_TN // 2))
     tiles = list(range(0, He, tn))
+    amax = None
     if len(hs) == 2:
         spairs = [_qblock_scale_pair(s2, n0, tn) for n0 in tiles]
         cols = [
@@ -402,6 +721,9 @@ def _fp4_qblock_ffn(
             cols[t] = cols[t] + qblock_dot(
                 hs[1], w2, s2, block, block, n0, tn, block, scale_override=spairs[t][1]
             )
+            if compute_amax:
+                at = _lane_amax_tree(cols[t])
+                amax = at if amax is None else jnp.maximum(amax, at)
     else:
         cols = [qblock_dot(hs[0], w2, s2, 0, block, n0, tn, block) for n0 in tiles]
         for kb in range(1, len(hs)):
@@ -410,6 +732,12 @@ def _fp4_qblock_ffn(
                 cols[t] = cols[t] + qblock_dot(
                     h, w2, s2, kb * block, block, n0, tn, block
                 )
+        if compute_amax:
+            for col in cols:
+                at = _lane_amax_tree(col)
+                amax = at if amax is None else jnp.maximum(amax, at)
+    if return_tiles:
+        return cols, amax
     return cols[0] if len(cols) == 1 else jnp.concatenate(cols, axis=1)
 
 
@@ -426,6 +754,7 @@ def _fp4_qblock_ffn_staged(
     compute_amax: bool = False,
     gather_x_fn=None,
     g_tmp_ref=None,
+    y_stage_refs=None,
 ) -> jax.Array | None:
     """Spill-free QBLOCK FP4 FFN for busy arms (``nrows >= 16``, multiple of 16) using dead VMEM.
 
@@ -616,6 +945,33 @@ def _fp4_qblock_ffn_staged(
             for k in range(0, width, LANE):
                 a = jnp.abs(yb[:, k : k + LANE]).astype(jnp.float32)
                 amax = a if amax is None else jnp.maximum(amax, a)
+
+    if (
+        y_stage_refs is not None
+        and not stage_h
+        and n_kb == 2
+        and He == 4096
+        and tn == 512
+    ):
+        # Stage all K0 (hs[0]) f32 partial products into two [nrows, He // 2] VMEM
+        # halves so K0 W2 dots overlap with hs[1] W13+SiLU (eliminating the W13->W2
+        # MXU bubble) and hs[0] dies before K1 runs, preserving bit-exact f32 sums.
+        lo_f32_ref, hi_f32_ref = y_stage_refs
+        for n0 in range(0, He, tn):
+            p0 = qblock_dot(hs[0], w2, s2, 0, block, n0, tn, block)
+            if n0 < half:
+                lo_f32_ref[pl.ds(0, nrows), pl.ds(n0, tn)] = p0
+            else:
+                hi_f32_ref[pl.ds(0, nrows), pl.ds(n0 - half, tn)] = p0
+        for n0 in range(0, He, tn):
+            p0 = (
+                lo_f32_ref[pl.ds(0, nrows), pl.ds(n0, tn)]
+                if n0 < half
+                else hi_f32_ref[pl.ds(0, nrows), pl.ds(n0 - half, tn)]
+            )
+            p1 = qblock_dot(hs[1], w2, s2, block, block, n0, tn, block)
+            _emit_strip(n0, tn, p0 + p1)
+        return amax
 
     lead_step = 256
     lead_n = (
@@ -912,8 +1268,28 @@ def _fp8_dot(
     out_stage_ref=None,
     post_scale=None,
     nrows=None,
+    roll_n_loop: bool = False,
 ):
-    """fp8 weights held as ``[K/4, N]`` u32 words; channelwise ``scale_row [1, N]``."""
+    """fp8 weights held as ``[K/4, N]`` u32 words; channelwise ``scale_row [1, N]``.
+
+    Args:
+        x: Input activations ``[M, K]`` (or ``None`` when ``lhs_chunk_fn`` supplies tiles).
+        wslot: VMEM ref of packed fp8 weights ``[K // 4, N]`` uint32.
+        scale_row: Either an f32 array ``[1, N]`` or a callable ``(n0, tn) -> [1, tn]``
+            reading per-tile channel scales directly from VMEM (required when
+            ``roll_n_loop=True``).
+        K, N, chunk_words: Contraction width, output width, and u32 words per K chunk.
+        fp8_lhs: Enable native fp8 x fp8 dots when ``M`` is a multiple of 32.
+        lhs_chunk_fn: Optional callback ``(c_w, cw_w, out_fp8) -> [M, 8 * cw_w]`` supplying
+            LHS tiles at static K-chunk offsets.
+        prequant_sc, post_scale: Optional per-row f32 scales.
+        out_stage_ref: Optional VMEM ref (or ``(lo_out, hi_out)`` half-ref pair) for staging.
+        nrows: Explicit static row count when ``x`` is None.
+        roll_n_loop: When True on staged dots (cold FP8 ``ex_fch`` fallback), rolls only the
+            outer N-tile loop into ``jax.lax.fori_loop`` while keeping the inner K-chunk loop
+            statically unrolled (zero K-loop MXU drains, bit-identical IEEE-754 summation
+            order, ~1.4k-1.5k IMEM bundles reclaimed across L0 + L61).
+    """
     kw = K // 4
     m_rows = (
         nrows
@@ -945,9 +1321,11 @@ def _fp8_dot(
     else:
         x_sc = prequant_sc
     tn_step = 256 if (out_stage_ref is not None and N > 256) else N
-    cols = [] if out_stage_ref is None else None
-    for n0 in range(0, N, tn_step):
-        tn = min(tn_step, N - n0)
+    row_mul = x_sc if (use_fp8_lhs and x_sc is not None) else None
+    if post_scale is not None:
+        row_mul = post_scale if row_mul is None else row_mul * post_scale
+
+    def _dot_one_n_tile(n0, tn):
         acc = None
         for c in range(0, kw, chunk_words):
             cw = min(chunk_words, kw - c)
@@ -964,11 +1342,65 @@ def _fp8_dot(
                 preferred_element_type=jnp.float32,
             )
             acc = part if acc is None else acc + part
-        sc_sub = scale_row[:, n0 : n0 + tn]
-        row_mul = x_sc if (use_fp8_lhs and x_sc is not None) else None
-        if post_scale is not None:
-            row_mul = post_scale if row_mul is None else row_mul * post_scale
-        acc = acc * (row_mul * sc_sub) if row_mul is not None else acc * sc_sub
+        sc_sub = (
+            scale_row(n0, tn) if callable(scale_row) else scale_row[:, n0 : n0 + tn]
+        )
+        return acc * (row_mul * sc_sub) if row_mul is not None else acc * sc_sub
+
+    tn_roll = 512
+    can_roll_n = bool(
+        roll_n_loop
+        and out_stage_ref is not None
+        and callable(scale_row)
+        and N % tn_roll == 0
+        and (
+            not isinstance(out_stage_ref, tuple)
+            or (N % 2 == 0 and (N // 2) % tn_roll == 0)
+        )
+    )
+    if can_roll_n:
+        # Use a single 512-col N-tile per loop iteration so one jnp.dot drives
+        # mxu0 (256 cols) and mxu1 (256 cols) in lockstep at dp=2 (18c/tile)
+        # without K-splitting or staggering two separate 256-col dots.
+        if isinstance(out_stage_ref, tuple):
+            lo_out, hi_out = out_stage_ref
+            half_n = N // 2
+            n_nh = half_n // tn_roll
+
+            for out_ref, n_base in ((lo_out, 0), (hi_out, half_n)):
+
+                def _n_step_half(ni, carry_, out_ref=out_ref, n_base=n_base):
+                    c_off = pl.multiple_of(ni * tn_roll, tn_roll)
+                    acc = _dot_one_n_tile(
+                        pl.multiple_of(n_base + c_off, tn_roll), tn_roll
+                    )
+                    out_ref[:, pl.ds(c_off, tn_roll)] = (
+                        acc
+                        if out_ref.dtype == jnp.float32
+                        else acc.astype(jnp.bfloat16)
+                    )
+                    return carry_
+
+                jax.lax.fori_loop(0, n_nh, _n_step_half, 0)
+        else:
+
+            def _n_step_single(ni, carry_):
+                n0_tr = pl.multiple_of(ni * tn_roll, tn_roll)
+                acc = _dot_one_n_tile(n0_tr, tn_roll)
+                out_stage_ref[:, pl.ds(n0_tr, tn_roll)] = (
+                    acc
+                    if out_stage_ref.dtype == jnp.float32
+                    else acc.astype(jnp.bfloat16)
+                )
+                return carry_
+
+            jax.lax.fori_loop(0, N // tn_roll, _n_step_single, 0)
+        return None
+
+    cols = [] if out_stage_ref is None else None
+    for n0 in range(0, N, tn_step):
+        tn = min(tn_step, N - n0)
+        acc = _dot_one_n_tile(n0, tn)
         if out_stage_ref is not None:
             if isinstance(out_stage_ref, tuple):
                 lo_out, hi_out = out_stage_ref

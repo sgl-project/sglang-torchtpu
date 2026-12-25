@@ -26,7 +26,10 @@ from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_dot,
     _fp4_qblock_ffn,
     _fp4_qblock_ffn_staged,
+    _fp4_qblock_w2_stage_f32,
+    _fp4_qblock_w2_stage_f32_8row,
     _fp4_qblock_w2_tiles,
+    _fp4_qblock_w2_tiles_8row,
     _fp4_qblock_w13,
     _fp4_qblock_w13_packed,
     _fp8_dot,
@@ -43,6 +46,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
 )
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _add_unpacked_y_tiles,
+    _build_combine_w_mat,
     _combine_row_to_yn_f32,
     _fill_fold_lhs,
     _finish_combine_row,
@@ -56,7 +60,10 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_u,
     _pack_y,
     _pack_y_staged,
+    _pack_y_staged_f32,
+    _pack_y_staged_f32_pair,
     _pack_y_tiles,
+    _pack_y_tiles_8row,
     _scale_fp8_range,
     _unfold_u4_pair_col,
     _unfold_u4_stream_col,
@@ -104,6 +111,29 @@ from sglang_tpu.megakernels.muse_megakernel.common.trace import (
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 
+def _make_fast_rget(k: KernelCtx):
+    """Return a 1D-indexed SMEM ``route_s`` reader avoiding per-lookup ``divmod_nn(i, LANE)``."""
+    c = k.c
+    if not c.vec_route:
+        return k.rget
+    rs_flat = k.S["route_s"].reshape((1, k.S["route_s"].shape[0] * LANE))
+    k_rget = k.rget
+    field_off = {
+        "uniq": 0,
+        "ex_cnt": k.NBR * LANE,
+        "ex_off": 2 * k.NBR * LANE,
+        "perm": 3 * k.NBR * LANE,
+    }
+
+    def _rget(name, i):
+        off_f = field_off.get(name)
+        if off_f is not None:
+            return rs_flat[0, off_f + i]
+        return k_rget(name, i)
+
+    return _rget
+
+
 def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None, before_slot4=None):
     """Expert slab ring of layer l for the row-tiled expert loop (the base program's
 
@@ -125,7 +155,7 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None, before_slot4
     group_lo = k.group_lo
     kind_layers = k.kind_layers
     layer_ex = k.layer_ex
-    rget = k.rget
+    rget = _make_fast_rget(k)
     nslot_fp4 = c.expert_depth + 1
     if kind == "fp4":
         nslot, W13, W2 = nslot_fp4, S["w13"], S["w2"]
@@ -370,9 +400,13 @@ def expert_io_tiled(k: KernelCtx, l, kind, n_u, *, uniq_early=None, before_slot4
 
     uniq_p = (lambda t: rget("uniq", t)) if uniq_early is None else uniq_early
     if before_slot4 is not None:
-        # Slots [0, safe_slots) target w13[0:4], disjoint from compact e8m0 pads in
-        # w13[4:6]. Launch safe slots first so HBM DMAs overlap before_slot4()
-        # (draining o_ag sends), then launch the remaining prologue slots in w13[4:6].
+        # Explicit WAR ordering on w13[4:6] aliasing:
+        # - Slots [0, safe_slots) target w13[0:4] (disjoint from pad_o_ag/pad_f/o_buf
+        #   compact e8m0 pads aliased in w13[4:6]), so their HBM->VMEM prologue DMAs
+        #   can launch immediately and overlap before_slot4().
+        # - before_slot4() (= o_finish()) drains every pending o_ag send/relay reading
+        #   pad_o_ag out of w13[4:6] before any DMA targeting slots [safe_slots, pdepth)
+        #   is issued, preventing HBM expert weights from clobbering in-flight ICI reads.
         safe_slots = min(4 if kind == "fp4" else 2, pdepth)
         if use_uniform_issue:
 
@@ -533,7 +567,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     pad_view = k.pad_view
     pipe_u = k.pipe_u
     rcopy = k.rcopy
-    rget = k.rget
+    rget = _make_fast_rget(k)
     stream_pair_y = k.stream_pair_y
     tc_rmap = k.tc_rmap
     tc_smap = k.tc_smap
@@ -857,7 +891,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
     with _scope("topk"):
         if c.topk_xpose and R >= 32:
-            loop_tk = bool(R == LANE and k.q >= 8)
+            # Roll _topk_xpose on cold static layers (L0, L61: 2/62 layers) as well as
+            # R=128 q>=8 to reclaim ~1.25k cold IMEM bundles at 0 us steady-state cost.
+            loop_tk = bool((R == LANE and k.q >= 8) or isinstance(l, int))
             if R <= LANE:
                 ids_f, wsel_f = _topk_xpose(
                     jax.nn.sigmoid(S["acc"][:, pl.ds(0, Ep)] * c.router_mult),
@@ -1126,10 +1162,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     use_divmod = bool(c.vec_route)
 
     def perm_at(i):
-        if not use_divmod:
-            return rget("perm", i)
-        hi, lo = divmod_nn(i, LANE)
-        return S["route_s"][3 * NBR + hi, lo]
+        return rget("perm", i)
 
     pad_y = S["pad_y"]
     # only the split expert loop has one group per owner / chip block
@@ -1351,6 +1384,26 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             return jax.lax.bitcast_convert_type(S2[slot, 0:1, :] << jnp.uint32(16), f32)
         return S2[slot, 0:1, :].astype(f32)
 
+    def s13_fp8_slice(slot, n0, tn):
+        if unstrided_s:
+            # Load the full 8-row bf16 tile (T(8,128)(2,1)) before slicing row 0:
+            # a dynamic-column [0:1, pl.ds(n0, 256)] bf16 load lowers with a
+            # partial sublane mask that mis-unpacks sublane 0's high bf16 instead
+            # of sublane 4's low bf16.
+            return S13[slot, 0, :, pl.ds(n0, tn)].astype(f32)[0:1, :]
+        if S13.dtype == bf16 and S13.shape[1] >= 8:
+            return S13[slot, 0:8, pl.ds(n0, tn)].astype(f32)[0:1, :]
+        return S13[slot, 0:1, pl.ds(n0, tn)].astype(f32)
+
+    def s2_fp8_slice(slot, n0, tn):
+        if unstrided_s:
+            return jax.lax.bitcast_convert_type(
+                S2[slot, 0:1, pl.ds(n0, tn)] << jnp.uint32(16), f32
+            )
+        if S2.dtype == bf16 and S2.shape[1] >= 8:
+            return S2[slot, 0:8, pl.ds(n0, tn)].astype(f32)[0:1, :]
+        return S2[slot, 0:1, pl.ds(n0, tn)].astype(f32)
+
     def run_ffn_and_store(
         nrows,
         pair_fn,
@@ -1361,6 +1414,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         n_valid,
         wait_w2=True,
         on_weights_done=None,
+        roll_fp8_n=False,
     ):
         if c.qblock and kind == "fp4":
             # w2 waited for up front: a mid-arm DMA wait is a scheduling barrier
@@ -1437,6 +1491,19 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             los.append(lo)
                         return los[0] if len(los) == 1 else jnp.concatenate(los, axis=0)
 
+                    y_stage_refs = (
+                        (
+                            S["acc"].at[pl.ds(0, nrows), pl.ds(0, half)],
+                            S["acc"].at[pl.ds(nrows, nrows), pl.ds(0, half)],
+                        )
+                        if (
+                            nrows == 16
+                            and not lhs_3d
+                            and S["acc"].shape[0] >= 2 * nrows
+                            and S["acc"].shape[1] >= half
+                        )
+                        else None
+                    )
                     amax = _fp4_qblock_ffn_staged(
                         stage_arg,
                         W13.at[slot],
@@ -1449,6 +1516,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         c.qblock,
                         compute_amax=bool(c.y_quant),
                         gather_x_fn=gather_x_fn,
+                        y_stage_refs=y_stage_refs,
                     )
                 else:
                     u_step = min(half, 512)
@@ -1490,12 +1558,21 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     )
 
                 def pack_scatter_strip16(s0, amax16):
-                    yp16 = _pack_y_staged(pack_ref, s0, 16, He, c, amax=amax16)
                     if vy >= 1:
-                        for j in range(16):
-                            r, kk = _pair_rk(pair_fn(s0 + j))
-                            S["ysend"].at[r][pl.ds(kk, 1), :] = yp16[j : j + 1]
+                        for s_off in (0, 8):
+                            am8 = (
+                                amax16[s_off : s_off + 8]
+                                if amax16 is not None
+                                else None
+                            )
+                            yp8 = _pack_y_staged(
+                                pack_ref, s0 + s_off, 8, He, c, amax=am8
+                            )
+                            for j in range(8):
+                                r, kk = _pair_rk(pair_fn(s0 + s_off + j))
+                                S["ysend"].at[r][pl.ds(kk, 1), :] = yp8[j : j + 1]
                     else:
+                        yp16 = _pack_y_staged(pack_ref, s0, 16, He, c, amax=amax16)
                         pl.when(s0 < n_valid)(
                             lambda: yemit(
                                 yp16, first + s0, jnp.clip(n_valid - s0, 0, 16)
@@ -1542,6 +1619,29 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     ).astype(bf16)
                     return lo, hi
 
+                if blockdiag and nrows == 8:
+                    y_tiles, y_amax = _fp4_qblock_ffn(
+                        None,
+                        W13.at[slot],
+                        S["w13s"].at[slot],
+                        W2.at[slot],
+                        S["w2s"].at[slot],
+                        He,
+                        Il,
+                        c.qblock,
+                        gather_x_fn=gather_compact,
+                        return_tiles=True,
+                        compute_amax=bool(c.y_quant),
+                    )
+                    if on_weights_done is not None:
+                        on_weights_done()
+                    yp = _pack_y_tiles(y_tiles, y_amax, c)
+                    if vy >= 1:
+                        for j, (r, choice) in enumerate(rk):
+                            S["ysend"].at[r][pl.ds(choice, 1), :] = yp[j : j + 1]
+                    else:
+                        yemit(yp, first, n_valid)
+                    return
                 y = _fp4_qblock_ffn(
                     None,
                     W13.at[slot],
@@ -1650,7 +1750,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 _fp8_dot(
                     None,
                     W13.at[slot],
-                    s13_fp8_row(slot),
+                    functools.partial(s13_fp8_slice, slot)
+                    if roll_fp8_n
+                    else s13_fp8_row(slot),
                     He,
                     2 * Il,
                     c.fp4_chunk_words,
@@ -1660,6 +1762,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     out_stage_ref=gu_stage,
                     post_scale=w13_post_sc,
                     nrows=nrows,
+                    roll_n_loop=roll_fp8_n,
                 )
             quant_h = bool(
                 c.ex_lhs_fp8 >= 2
@@ -1746,7 +1849,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 _fp8_dot(
                     None,
                     W2.at[slot],
-                    s2_fp8_row(slot),
+                    functools.partial(s2_fp8_slice, slot)
+                    if roll_fp8_n
+                    else s2_fp8_row(slot),
                     Il,
                     He,
                     cw2_fp8,
@@ -1755,6 +1860,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     prequant_sc=h_pq_sc,
                     out_stage_ref=y_stage,
                     nrows=nrows,
+                    roll_n_loop=roll_fp8_n,
                 )
             for s0 in range(0, nrows, 16):
                 if lhs_3d:
@@ -1908,6 +2014,27 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         and (He // 2) % c.qblock == 0
         and He <= H
     )
+    y_progress_noop = bool(
+        (not stream_pair_y or group_end_send_py)
+        and (not (vy >= 1 and y_block and not use_pair_y) or group_end_send)
+    )
+    pipe_p4_base = bool(
+        use_tail_p8
+        and c.split_rows == 4
+        and not c.ex_nocomp
+        and c.qblock > 0
+        and kind == "fp4"
+        and vy >= 1
+        and He == 4096
+        and Il == 512
+        and Il == 2 * c.qblock
+        and He % (4 * c.qblock) == 0
+        and y_progress_noop
+        and S["acc"].shape[0] >= 16
+        and S["acc"].shape[1] >= He // 4
+    )
+    pipe_p4_bpack = bool(pipe_p4_base and S["acc"].shape[0] >= 32)
+    pipe_p8_bpack = bool(pipe_p4_base and S["acc"].shape[1] >= He // 2)
 
     def ebody(i, carry, part=None, slot=None):
         sl = _slot_mod(i) if slot is None else slot
@@ -1992,6 +2119,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             jnp.minimum(CH, cnt - ch * CH),
                             wait_w2=(ch == 0),
                             on_weights_done=on_done_ch,
+                            roll_fp8_n=(kind != "fp4"),
                         )
                         return carry_
 
@@ -2216,6 +2344,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                         Il,
                                         c.qblock,
                                         16,
+                                        split_gather=True,
                                     )
                                 )
                                 continue
@@ -2358,7 +2487,14 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                             if amax_j is None
                                             else jnp.maximum(amax_j, a_c)
                                         )
-                            if j == 1:
+                            if use_uniform_issue and (
+                                c.rows == 128 or not split_rows8(c)
+                            ):
+                                # Retire each slot right after its last W2/scale read so
+                                # expert A's replacement DMA overlaps A.pack + B.w2 and
+                                # B's replacement DMA overlaps B.pack + scatter.
+                                issue_one_direct(i + nslot + j, slots[j])
+                            elif j == 1:
                                 _issue_pair_end()
                             yp_j = _pack_y_staged(
                                 pack_refs_p[j],
@@ -2429,6 +2565,8 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 Il,
                                 c.qblock,
                                 nrows,
+                                fuse_gu=(nrows == 8),
+                                split_gather=(nrows >= 8),
                             )
                         )
                     else:
@@ -2463,16 +2601,30 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 c.qblock,
                             )
                         )
+                use_w2_8row = (
+                    nrows == 4 and use_w13_packed and He == 4096 and Il == 2 * c.qblock
+                )
                 for j in range(2):
-                    y_tiles, amax_j = _fp4_qblock_w2_tiles(
-                        hs_pair[j],
-                        W2.at[slots[j]],
-                        S["w2s"].at[slots[j]],
-                        He,
-                        Il,
-                        c.qblock,
-                        compute_amax=bool(c.y_quant),
-                    )
+                    if use_w2_8row:
+                        y01_j, y23_j, amax_j = _fp4_qblock_w2_tiles_8row(
+                            hs_pair[j],
+                            W2.at[slots[j]],
+                            S["w2s"].at[slots[j]],
+                            He,
+                            Il,
+                            c.qblock,
+                            compute_amax=bool(c.y_quant),
+                        )
+                    else:
+                        y_tiles, amax_j = _fp4_qblock_w2_tiles(
+                            hs_pair[j],
+                            W2.at[slots[j]],
+                            S["w2s"].at[slots[j]],
+                            He,
+                            Il,
+                            c.qblock,
+                            compute_amax=bool(c.y_quant),
+                        )
                     if (
                         use_uniform_issue
                         and (c.rows == 128 or not split_rows8(c))
@@ -2485,7 +2637,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         issue_one_direct(i + nslot + j, slots[j])
                     elif j == 1:
                         _issue_pair_end()
-                    yp_j = _pack_y_tiles(y_tiles, amax_j, c)
+                    yp_j = (
+                        _pack_y_tiles_8row(y01_j, y23_j, He, amax_j, c)
+                        if use_w2_8row
+                        else _pack_y_tiles(y_tiles, amax_j, c)
+                    )
                     off_j, cnt_j = offs[j], cnts[j]
                     for r_i in range(nrows):
                         p = perm_at(off_j + jnp.minimum(r_i, cnt_j - 1))
@@ -2569,11 +2725,170 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             (carry, sl_end),
         )[0]
 
+    def _scatter_p8(yp, off_j, cnt_j):
+        for r_i in range(8):
+            p = perm_at(off_j + jnp.minimum(r_i, cnt_j - 1))
+            r, kk = divmod_nn(p, K) if use_divmod else (p // K, p % K)
+            S["ysend"].at[r][pl.ds(kk, 1), :] = yp[r_i : r_i + 1]
+
+    def _run_pipelined_p8(lo, hi, sl0):
+        """Isolated software-pipelined ``ex_p8`` prefix consuming all consecutive ``<=8`` pairs.
+
+        Guarded by ``can_start_p8`` so at least one pair runs whenever entered; zeros
+        ``b8_refs`` in ``S["acc"][0:16, :He//2]`` once on entry and drains ``last_B``
+        immediately on exit before any ``ex_p16``/``ex_c8``/``ex_f16`` arm touches ``S["acc"]``.
+        Because ``route_tiled`` sub-sorts ``<=8`` before ``>8`` when ``tail_p8_enabled``,
+        no ``<=8`` pair can remain after exit.
+        """
+        q_w = He // 4
+        n_max = jnp.maximum(hi - 1, 0)
+        b8_refs = [
+            S["acc"].at[pl.ds(0, 8), pl.ds(0, q_w)],
+            S["acc"].at[pl.ds(0, 8), pl.ds(q_w, q_w)],
+            S["acc"].at[pl.ds(8, 8), pl.ds(0, q_w)],
+            S["acc"].at[pl.ds(8, 8), pl.ds(q_w, q_w)],
+        ]
+        for q in range(4):
+            for c0 in range(0, q_w, 512):
+                b8_refs[q][:, pl.ds(c0, 512)] = jnp.zeros((8, 512), f32)
+        init_off = rget("ex_off", jnp.minimum(lo, n_max))
+        init_cnt = jnp.int32(1)
+        init_amax = jnp.zeros((8, LANE), f32) if c.y_quant else jnp.int32(0)
+
+        def _w13_8(slot_j, off_j, cnt_j):
+            rs_j = [
+                (
+                    divmod_nn(perm_at(off_j + jnp.minimum(r, cnt_j - 1)), K)[0]
+                    if use_divmod
+                    else perm_at(off_j + jnp.minimum(r, cnt_j - 1)) // K
+                )
+                for r in range(8)
+            ]
+
+            def _gather_u32(u0, width, rs_=rs_j):
+                return jnp.concatenate(
+                    [S["xfull"][pl.ds(r, 1), pl.ds(u0, width)] for r in rs_],
+                    axis=0,
+                )
+
+            return _fp4_qblock_w13_packed(
+                _gather_u32,
+                W13.at[slot_j],
+                S["w13s"].at[slot_j],
+                He,
+                Il,
+                c.qblock,
+                8,
+                fuse_gu=True,
+                split_gather=True,
+            )
+
+        def _p8_cond(st):
+            i, _, _, _, _ = st
+            has_nxt = i + 1 < hi
+            nxt_i = jnp.minimum(i + 1, n_max)
+            return has_nxt & (
+                jnp.maximum(
+                    rget("ex_cnt", jnp.minimum(i, n_max)), rget("ex_cnt", nxt_i)
+                )
+                <= 8
+            )
+
+        def _p8_step(st):
+            i, sl_a, prev_off, prev_cnt, prev_amax = st
+            sl_b = _slot_inc(sl_a, 1)
+            with _scope("ex_wait"):
+                wait_expert(sl_a)
+                wait_expert(sl_b)
+            off_a, cnt_a = rget("ex_off", i), rget("ex_cnt", i)
+            off_b, cnt_b = rget("ex_off", i + 1), rget("ex_cnt", i + 1)
+            with _scope("ex_p8"):
+                yp_prev = _pack_y_staged_f32_pair(b8_refs, He, prev_amax, c)
+                _scatter_p8(yp_prev, prev_off, prev_cnt)
+                hs_a = _w13_8(sl_a, off_a, cnt_a)
+                hs_b = _w13_8(sl_b, off_b, cnt_b)
+                y_tiles_a, amax_a = _fp4_qblock_w2_tiles(
+                    hs_a,
+                    W2.at[sl_a],
+                    S["w2s"].at[sl_a],
+                    He,
+                    Il,
+                    c.qblock,
+                    compute_amax=bool(c.y_quant),
+                )
+                issue_one_direct(i + nslot, sl_a)
+                yp_a = _pack_y_tiles(y_tiles_a, amax_a, c)
+                _scatter_p8(yp_a, off_a, cnt_a)
+                amax_b = _fp4_qblock_w2_stage_f32_8row(
+                    hs_b,
+                    W2.at[sl_b],
+                    S["w2s"].at[sl_b],
+                    b8_refs,
+                    He,
+                    Il,
+                    c.qblock,
+                    compute_amax=bool(c.y_quant),
+                )
+                issue_one_direct(i + nslot + 1, sl_b)
+            next_amax = amax_b if c.y_quant else jnp.int32(0)
+            return i + 2, _slot_inc(sl_a, 2), off_b, cnt_b, next_amax
+
+        i_end, sl_end, last_off, last_cnt, last_amax = jax.lax.while_loop(
+            _p8_cond, _p8_step, (lo, sl0, init_off, init_cnt, init_amax)
+        )
+        with _scope("ex_p8"):
+            yp_last = _pack_y_staged_f32_pair(b8_refs, He, last_amax, c)
+            _scatter_p8(yp_last, last_off, last_cnt)
+        return i_end, sl_end
+
     def tail_p8_run(lo, hi, carry, sl0):
         """Run ``[lo, hi)`` (optional odd <=4 tail, then 5..8 experts, then >8 experts):
         pairs adjacent <=8-row experts in ``ex_p8`` (and 9..16-row experts in ``ex_p16``
         when ``use_tail_p16``). Never cross the owner boundary at ``hi``."""
-        n_max = hi - 1
+        n_max = jnp.maximum(hi - 1, 0)
+        if pipe_p8_bpack:
+            can_start_p8 = (lo + 1 < hi) & (
+                jnp.maximum(
+                    rget("ex_cnt", jnp.minimum(lo, n_max)),
+                    rget("ex_cnt", jnp.minimum(lo + 1, n_max)),
+                )
+                <= 8
+            )
+            lo, sl0 = jax.lax.cond(
+                can_start_p8,
+                lambda: _run_pipelined_p8(lo, hi, sl0),
+                lambda: (lo, sl0),
+            )
+            if use_tail_p16:
+
+                def body_post_p8(st):
+                    i, cr, sl = st
+                    has_nxt = i + 1 < hi
+                    nxt_i = jnp.minimum(i + 1, n_max)
+                    cnt0 = rget("ex_cnt", i)
+                    cnt1 = rget("ex_cnt", nxt_i)
+                    mx = jnp.maximum(cnt0, cnt1)
+                    nxt2_i = jnp.minimum(i + 2, n_max)
+                    lone_16 = (i + 2 >= hi) | (rget("ex_cnt", nxt2_i) > 16)
+                    two16 = has_nxt & (mx <= 16) & ((cnt0 >= 9) | lone_16)
+                    cr = jax.lax.cond(
+                        two16,
+                        lambda: pair_body(i, cr, "tail16", slot=sl),
+                        lambda: ebody(i, cr, part="tail8", slot=sl),
+                    )
+                    step = jnp.int32(1) + two16.astype(jnp.int32)
+                    return i + step, cr, _slot_inc(sl, step)
+
+                return jax.lax.while_loop(
+                    lambda st: st[0] < hi, body_post_p8, (lo, carry, sl0)
+                )[1]
+
+            def body_rem(i, st):
+                cr, sl = st
+                cr = ebody(i, cr, part="tail8", slot=sl)
+                return cr, _slot_inc(sl, 1)
+
+            return jax.lax.fori_loop(lo, hi, body_rem, (carry, sl0))[0]
 
         def body(st):
             i, cr, sl = st
@@ -2608,6 +2923,138 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
         return jax.lax.while_loop(lambda st: st[0] < hi, body, (lo, carry, sl0))[1]
 
+    def _scatter_p4(yp, off_j, cnt_j):
+        for r_i in range(4):
+            p = perm_at(off_j + jnp.minimum(r_i, cnt_j - 1))
+            r, kk = divmod_nn(p, K) if use_divmod else (p // K, p % K)
+            S["ysend"].at[r][pl.ds(kk, 1), :] = yp[r_i : r_i + 1]
+
+    def _run_pipelined_p4(lo, n_p4):
+        """Dual-staged sequential ``ex_p4`` loop with both waits at loop entry.
+
+        Stages both ``A.w2`` and ``B.w2`` f32 outputs into disjoint ``S["acc"]`` slices
+        (``[0:16]`` for ``A``, ``[16:32]`` for ``B``) sequentially (retiring ``sl0``
+        immediately after ``A.w2`` and ``sl1`` immediately after ``B.w2``), and defers
+        both ``pack + scatter`` stages into the next iteration's ``A.w13`` and ``B.w13``
+        windows inside a single hot basic block (keeping both ``wait_expert`` calls
+        together at loop entry so the compiler emits one 768-push chain and one MXU
+        drain). At ``t == 0``, both sentinels write zeros to ``perm[ex_off[lo]]``, which
+        ``A_0`` overwrites unconditionally at ``t == 1`` (or in the epilogue when ``n_p4 == 1``).
+        """
+        q_w = He // 4
+        a_01 = S["acc"].at[pl.ds(0, 8), pl.ds(0, q_w)]
+        a_23 = S["acc"].at[pl.ds(8, 8), pl.ds(0, q_w)]
+        b_01 = S["acc"].at[pl.ds(16, 8), pl.ds(0, q_w)]
+        b_23 = S["acc"].at[pl.ds(24, 8), pl.ds(0, q_w)]
+
+        def _body():
+            for c0 in range(0, q_w, 512):
+                z = jnp.zeros((8, 512), f32)
+                a_01[:, pl.ds(c0, 512)] = z
+                a_23[:, pl.ds(c0, 512)] = z
+                b_01[:, pl.ds(c0, 512)] = z
+                b_23[:, pl.ds(c0, 512)] = z
+            init_off = rget("ex_off", lo)
+            init_cnt = jnp.int32(1)
+            init_amax = jnp.zeros((4, LANE), f32) if c.y_quant else jnp.int32(0)
+            init_sl = _slot_mod(lo)
+
+            def _w13_4(slot_j, off_j, cnt_j):
+                rs_j = [
+                    (
+                        divmod_nn(perm_at(off_j + jnp.minimum(r, cnt_j - 1)), K)[0]
+                        if use_divmod
+                        else perm_at(off_j + jnp.minimum(r, cnt_j - 1)) // K
+                    )
+                    for r in range(4)
+                ]
+
+                def _gather_u32(u0, width, rs_=rs_j):
+                    return jnp.concatenate(
+                        [S["xfull"][pl.ds(r, 1), pl.ds(u0, width)] for r in rs_],
+                        axis=0,
+                    )
+
+                return _fp4_qblock_w13_packed(
+                    _gather_u32,
+                    W13.at[slot_j],
+                    S["w13s"].at[slot_j],
+                    He,
+                    Il,
+                    c.qblock,
+                    4,
+                )
+
+            def p4_step(t, st):
+                pa_off, pa_cnt, pa_amax, pb_off, pb_cnt, pb_amax, sl0 = st
+                i = lo + 2 * t
+                sl1 = _slot_inc(sl0, 1)
+                with _scope("ex_wait"):
+                    wait_expert(sl0)
+                    wait_expert(sl1)
+                off_a, cnt_a = rget("ex_off", i), rget("ex_cnt", i)
+                off_b, cnt_b = rget("ex_off", i + 1), rget("ex_cnt", i + 1)
+                with _scope("ex_p4"):
+                    # 1. Overlap prev_A.pack+scatter with A.w13.
+                    yp_pa = _pack_y_staged_f32(a_01, a_23, He, pa_amax, c)
+                    _scatter_p4(yp_pa, pa_off, pa_cnt)
+                    hs_a = _w13_4(sl0, off_a, cnt_a)
+                    # 2. Overlap prev_B.pack+scatter with B.w13 (single BB).
+                    yp_pb = _pack_y_staged_f32(b_01, b_23, He, pb_amax, c)
+                    _scatter_p4(yp_pb, pb_off, pb_cnt)
+                    hs_b = _w13_4(sl1, off_b, cnt_b)
+                    # 3. Sequential A.w2 -> immediate sl0 retirement.
+                    amax_a = _fp4_qblock_w2_stage_f32(
+                        hs_a,
+                        W2.at[sl0],
+                        S["w2s"].at[sl0],
+                        a_01,
+                        a_23,
+                        He,
+                        Il,
+                        c.qblock,
+                        compute_amax=bool(c.y_quant),
+                    )
+                    issue_one_direct(i + nslot, sl0)
+                    # 4. Sequential B.w2 -> immediate sl1 retirement.
+                    amax_b = _fp4_qblock_w2_stage_f32(
+                        hs_b,
+                        W2.at[sl1],
+                        S["w2s"].at[sl1],
+                        b_01,
+                        b_23,
+                        He,
+                        Il,
+                        c.qblock,
+                        compute_amax=bool(c.y_quant),
+                    )
+                    issue_one_direct(i + nslot + 1, sl1)
+                next_amax_a = amax_a if c.y_quant else jnp.int32(0)
+                next_amax_b = amax_b if c.y_quant else jnp.int32(0)
+                return (
+                    off_a,
+                    cnt_a,
+                    next_amax_a,
+                    off_b,
+                    cnt_b,
+                    next_amax_b,
+                    _slot_inc(sl0, 2),
+                )
+
+            la_off, la_cnt, la_amax, lb_off, lb_cnt, lb_amax, _ = jax.lax.fori_loop(
+                0,
+                n_p4,
+                p4_step,
+                (init_off, init_cnt, init_amax, init_off, init_cnt, init_amax, init_sl),
+            )
+            with _scope("ex_p4"):
+                yp_la = _pack_y_staged_f32(a_01, a_23, He, la_amax, c)
+                _scatter_p4(yp_la, la_off, la_cnt)
+                yp_lb = _pack_y_staged_f32(b_01, b_23, He, lb_amax, c)
+                _scatter_p4(yp_lb, lb_off, lb_cnt)
+
+        pl.when(n_p4 > 0)(_body)
+
     if o_finish is not None:
         # Drain o_ag sends out of pad_o_ag (aliased in pad_y) before experts starts
         # y_rs writes into pad_y; every peer already finished pool_router_fold before
@@ -2628,7 +3075,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     # expert pairs with the first 5..8 expert in ex_p8.
                     n_p4 = jax.lax.shift_right_logical(mid - lo, 1)
                     tail_lo = lo + 2 * n_p4
-                    if nslot & (nslot - 1) == 0:
+                    if pipe_p4_bpack:
+                        _run_pipelined_p4(lo, n_p4)
+                        sl_tail = _slot_mod(tail_lo)
+                    elif nslot & (nslot - 1) == 0:
                         carry = jax.lax.fori_loop(
                             0,
                             n_p4,
@@ -3048,6 +3498,12 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
                         def _combine_half_rows(g_row0, n_r, s0):
                             assert n_r % 2 == 0, f"expected even half rows, got {n_r}"
+                            carry_wmat = bool(
+                                n_r in (2, 4)
+                                and K == 8
+                                and He == 4096
+                                and coll_fp8_mode(c) == 0
+                            )
                             if y_stripe_pipe:
                                 n_sub = n_r // y_r_str
 
@@ -3060,6 +3516,17 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                         for _ in range(c.tp - 1):
                                             cp.wait_recv()
 
+                                    w_cur = (
+                                        _build_combine_w_mat(
+                                            S["wsel_v"],
+                                            my_row0 + g_row0,
+                                            c,
+                                            n_rows=n_r,
+                                            fold_2x=True,
+                                        )
+                                        if (carry_wmat and n_sub > 1)
+                                        else sc_
+                                    )
                                     sub0 = sub_s * y_r_str
                                     # Unroll the y_r_str (2) sub-rows inside each
                                     # rolled stripe so consecutive rows overlap
@@ -3067,28 +3534,54 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                     # while emitting only one wait_recv block.
                                     for s_off in range(y_r_str):
                                         _combine_sub_row(g_row0, sub0 + s_off, 0)
-                                    return sc_
+                                    return w_cur
 
                                 if n_sub == 1:
                                     _one_y_stripe(0, 0)
-                                else:
-                                    jax.lax.fori_loop(0, n_sub, _one_y_stripe, 0)
-                            else:
-                                # Unroll 2 sub-rows per iteration (matching y_stripe_pipe)
-                                # so consecutive RMSNorm rsqrt/VPU chains overlap without
-                                # inner loop-latch drains on bs=8, 11, 12, 15, 16.
-                                n_pairs = n_r // 2
+                                    return None
+                                if carry_wmat:
+                                    return jax.lax.fori_loop(
+                                        0,
+                                        n_sub,
+                                        _one_y_stripe,
+                                        jnp.zeros((16, 64), bf16),
+                                    )
+                                jax.lax.fori_loop(0, n_sub, _one_y_stripe, 0)
+                                return None
+                            # Unroll 2 sub-rows per iteration (matching y_stripe_pipe)
+                            # so consecutive RMSNorm rsqrt/VPU chains overlap without
+                            # inner loop-latch drains on bs=8, 11, 12, 15, 16.
+                            n_pairs = n_r // 2
 
-                                def _one_pair(p, sc_):
-                                    sub0 = p * 2
-                                    _combine_sub_row(g_row0, sub0, 0)
-                                    _combine_sub_row(g_row0, sub0 + 1, 0)
-                                    return sc_
+                            def _one_pair(p, sc_):
+                                w_cur = (
+                                    _build_combine_w_mat(
+                                        S["wsel_v"],
+                                        my_row0 + g_row0,
+                                        c,
+                                        n_rows=n_r,
+                                        fold_2x=True,
+                                    )
+                                    if (carry_wmat and n_pairs > 1)
+                                    else sc_
+                                )
+                                sub0 = p * 2
+                                _combine_sub_row(g_row0, sub0, 0)
+                                _combine_sub_row(g_row0, sub0 + 1, 0)
+                                return w_cur
 
-                                if n_pairs == 1:
-                                    _one_pair(0, 0)
-                                else:
-                                    jax.lax.fori_loop(0, n_pairs, _one_pair, 0)
+                            if n_pairs == 1:
+                                _one_pair(0, 0)
+                                return None
+                            if carry_wmat:
+                                return jax.lax.fori_loop(
+                                    0,
+                                    n_pairs,
+                                    _one_pair,
+                                    jnp.zeros((16, 64), bf16),
+                                )
+                            jax.lax.fori_loop(0, n_pairs, _one_pair, 0)
+                            return None
 
                         if Rc in (4, 8):
                             # Equal halves (2+2 rows -> 16+16 KiB for Rc==4; 4+4 rows ->
@@ -3101,7 +3594,9 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             def _combine_half(h, carry_):
                                 h_row0 = h * h_rows
                                 cs_u = pl.ds(pl.multiple_of(h * h_w, LANE), h_w)
-                                _combine_half_rows(h_row0, h_rows, h * h_stripes)
+                                w_mat_h = _combine_half_rows(
+                                    h_row0, h_rows, h * h_stripes
+                                )
                                 _mxu_combine_group8_pack_u(
                                     w2_stage,
                                     S["wsel_v"],
@@ -3111,6 +3606,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                     c,
                                     n_rows=h_rows,
                                     fold_2x=True,
+                                    w_mat=w_mat_h,
                                 )
                                 u_half_start(h)
                                 return carry_
@@ -3118,7 +3614,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             jax.lax.fori_loop(0, 2, _combine_half, 0)
                         else:
                             # Rc == 6: Half 0 (rows 0..3 -> 32 KiB) + Half 1 (rows 4..5 -> 16 KiB).
-                            _combine_half_rows(0, 4, 0)
+                            w_mat_0 = _combine_half_rows(0, 4, 0)
                             _mxu_combine_group8_pack_u(
                                 w2_stage,
                                 S["wsel_v"],
@@ -3128,9 +3624,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 c,
                                 n_rows=4,
                                 fold_2x=True,
+                                w_mat=w_mat_0,
                             )
                             u_half_start(0)
-                            _combine_half_rows(
+                            w_mat_1 = _combine_half_rows(
                                 4, 2, 4 // y_r_str if y_stripe_pipe else 0
                             )
                             _mxu_combine_group8_pack_u(
@@ -3142,6 +3639,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 c,
                                 n_rows=2,
                                 fold_2x=True,
+                                w_mat=w_mat_1,
                             )
                             u_half_start(1)
                     elif Rc < 8:
@@ -3898,11 +4396,20 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         vpads_tiles(_pack_f_int8)
                 else:
                     f_compact = hl_compact_e8m0(c, for_rs=False)
+                    # Hoist all 4 distinct ring waits into one barrier on small R <= 64
+                    # buckets (4 tiles already in flight when ws.depth >= 4) so the
+                    # compiler schedules all 4 unpool MXU dots in a single basic block.
+                    hoist_u_waits = bool(nk_u == 4 and ws.depth >= 4 and R <= 64)
+                    if hoist_u_waits:
+                        with _scope("ring_wait"):
+                            for t_u, _, _, _ in u_steps:
+                                ws._copy(l, t_u).wait()
                     w_ref_cur = None
                     for step_idx, (t_u, w_k0, do_wait, do_refill) in enumerate(u_steps):
                         if do_wait:
-                            with _scope("ring_wait"):
-                                ws._copy(l, t_u).wait()
+                            if not hoist_u_waits:
+                                with _scope("ring_wait"):
+                                    ws._copy(l, t_u).wait()
                             w_ref_cur = ws.buf.at[ws._slot(l, t_u)].bitcast(dt_u)
                         col_k0 = (step_idx % 2) * 1024
                         is_hi = step_idx >= 2

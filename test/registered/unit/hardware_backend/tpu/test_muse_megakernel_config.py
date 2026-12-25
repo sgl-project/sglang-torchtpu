@@ -1018,6 +1018,7 @@ class TestMuseMegakernelWave1Bs8To16(CustomTestCase):
             bf16_collectives=True,
             f_quant=False,
             o_quant=False,
+            compact_hl_e8m0=False,
             rms_eps=1e-5,
         )
         with patch.object(pl, "ds", _FakeDS):
@@ -1120,14 +1121,24 @@ class TestMuseMegakernelWave1Bs8To16(CustomTestCase):
             def __setitem__(self, sl, val):
                 self.arr = self.arr.at[self._conv(sl)].set(val)
 
+        def _cpu_roll(x, shift, axis, *, stride=None, stride_axis=None):
+            if stride is None:
+                return jnp.roll(x, shift, axis=axis)
+            assert axis == 1 and stride_axis == 0
+            return jnp.concatenate(
+                [
+                    jnp.roll(x[r : r + 1], int(shift) + r * int(stride), axis=1)
+                    for r in range(x.shape[0])
+                ],
+                axis=0,
+            )
+
         rng = np.random.default_rng(123)
         He, K = 4096, 8
         with (
             patch.object(pl, "ds", _FakeDS),
             patch.object(pl, "multiple_of", lambda x, m: x),
-            patch.object(
-                pltpu, "roll", lambda x, shift, axis: jnp.roll(x, shift, axis=axis)
-            ),
+            patch.object(pltpu, "roll", _cpu_roll),
         ):
             for n_rows in (4, 6, 8):
                 R = 8 * n_rows
@@ -3003,6 +3014,1368 @@ def test_swa_ring_stride_and_odd_bs_partitioning(
             assert ops[-1] == ("single", n_req_live - 1)
         elif allow_quad and allow_pair and n_req_live % 4 == 2:
             assert ops[-1] == ("pair", n_req_live - 2)
+
+
+@pytest.mark.parametrize(
+    ("compiled_n_req", "runtime_n_live"),
+    [
+        (8, 28),
+        (9, 28),
+        (9, 32),
+        (12, 40),
+        (13, 36),
+        (13, 44),
+        (15, 52),
+        (16, 40),
+        (16, 52),
+    ],
+)
+def test_compact_hl_e8m0_runtime_partial_batch_masks_dead_rows(
+    compiled_n_req: int, runtime_n_live: int
+):
+    """Runtime n_live < coll_row_limit zeroes dead e8m0 scales even with NaN/poison bits."""
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl
+
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        _for_hl_write_blocks,
+        _pack_hl_ref_strips,
+        _unpack_hl_ref,
+        hl_compact_pad_rows,
+        hl_compact_tail_row,
+        tiled_y_chip_perm,
+        y_block_of_rank,
+    )
+
+    class _FakeDS:
+        def __init__(self, start, size):
+            self.start = int(start)
+            self.size = int(size)
+
+        def to_slice(self):
+            return slice(self.start, self.start + self.size)
+
+    class _SliceRef:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def _conv(self, sl):
+            if isinstance(sl, tuple):
+                return tuple(x.to_slice() if isinstance(x, _FakeDS) else x for x in sl)
+            return sl.to_slice() if isinstance(sl, _FakeDS) else sl
+
+        def __getitem__(self, sl):
+            return self.arr[self._conv(sl)]
+
+        def __setitem__(self, sl, val):
+            self.arr = self.arr.at[self._conv(sl)].set(val)
+
+    with (
+        tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+        tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+        tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+    ):
+        cfg = _q4_config(q=4, n_req=compiled_n_req)
+    R = cfg.rows
+    pad_rows = hl_compact_pad_rows(cfg)
+    tail_row = hl_compact_tail_row(cfg)
+    assert runtime_n_live < R
+    assert runtime_n_live <= tail_row
+
+    rng = np.random.default_rng(1000 * compiled_n_req + runtime_n_live)
+    x_np = rng.standard_normal((R, cfg.hidden_local)).astype(np.float32)
+    x_np[runtime_n_live:] = np.nan
+    x_in = jnp.array(x_np)
+    # Poison full buffer with 0xFFFFFFFF to simulate stale VMEM in aliased w13[4:6].
+    dst = _SliceRef(jnp.full((pad_rows, cfg.hidden_local // 4), 0xFFFFFFFF, jnp.uint32))
+    nl = jnp.int32(runtime_n_live)
+    with (
+        patch.object(pl, "ds", _FakeDS),
+        patch.object(pl, "multiple_of", lambda x, m: x),
+    ):
+        if tail_row == 64:
+            for r0 in (0, 32):
+                _pack_hl_ref_strips(
+                    dst,
+                    lambda rs_s: x_in[rs_s.start : rs_s.start + rs_s.size],
+                    r0,
+                    32,
+                    cfg,
+                    n_live=nl,
+                    hw_pack=False,
+                )
+        else:
+            _for_hl_write_blocks(
+                tail_row,
+                lambda r0, m_b: _pack_hl_ref_strips(
+                    dst,
+                    lambda rs_s: x_in[rs_s.start : rs_s.start + rs_s.size],
+                    r0,
+                    m_b,
+                    cfg,
+                    n_live=nl,
+                    hw_pack=False,
+                ),
+            )
+        unpacked = np.asarray(_unpack_hl_ref(dst, None, cfg))
+    assert np.all(np.isfinite(unpacked))
+    np.testing.assert_array_equal(
+        unpacked[runtime_n_live:], np.zeros_like(unpacked[runtime_n_live:])
+    )
+    rel_err = np.linalg.norm(
+        unpacked[:runtime_n_live] - x_np[:runtime_n_live]
+    ) / np.linalg.norm(x_np[:runtime_n_live])
+    assert rel_err < 2.5e-2
+
+    # Chip-interleaved live-rank gating stays exact under runtime n_live < R.
+    perm = tiled_y_chip_perm(cfg)
+    live_ranks = [
+        r
+        for r in range(8)
+        if y_block_of_rank(r, perm) * cfg.rows_per_dev < runtime_n_live
+    ]
+    assert len(live_ranks) == -(-runtime_n_live // cfg.rows_per_dev)
+
+
+@pytest.mark.parametrize(
+    "nrows,K,N,chunk_words,split_out,use_scales",
+    [
+        (16, 1024, 1024, 64, False, False),
+        (16, 512, 1024, 128, True, False),
+        (16, 1024, 2048, 64, True, True),
+        (32, 512, 1024, 128, True, True),
+    ],
+)
+def test_fp8_dot_roll_n_loop_bit_exact(nrows, K, N, chunk_words, split_out, use_scales):
+    """Rolling only the outer N-tile loop of _fp8_dot is bit-identical to unrolled."""
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.megakernels.muse_megakernel.common.dots import _fp8_dot
+
+    class _FakeDS:
+        def __init__(self, start, size):
+            self.start = start
+            self.size = size
+
+    class _Ref:
+        def __init__(self, arr):
+            self.arr = arr
+            self.dtype = arr.dtype
+            self.shape = arr.shape
+
+        def _read_dim(self, idx, axis, arr):
+            if isinstance(idx, _FakeDS):
+                return jax.lax.dynamic_slice_in_dim(arr, idx.start, idx.size, axis=axis)
+            return None
+
+        def __getitem__(self, key):
+            if not isinstance(key, tuple):
+                key = (key,)
+            out = self.arr
+            # Apply static slices/ints first only after dynamic slices keep axes aligned.
+            dyn_axes = [(ax, k) for ax, k in enumerate(key) if isinstance(k, _FakeDS)]
+            for ax, k in dyn_axes:
+                out = jax.lax.dynamic_slice_in_dim(out, k.start, k.size, axis=ax)
+            static_key = tuple(
+                slice(None) if isinstance(k, _FakeDS) else k for k in key
+            )
+            return out[static_key]
+
+        def __setitem__(self, key, val):
+            if not isinstance(key, tuple):
+                key = (key,)
+            assert len(key) == 2 and key[0] == slice(None)
+            c_idx = key[1]
+            if isinstance(c_idx, _FakeDS):
+                self.arr = jax.lax.dynamic_update_slice(self.arr, val, (0, c_idx.start))
+            else:
+                self.arr = self.arr.at[key].set(val)
+
+    def _fake_bitcast(x, dtype):
+        assert dtype == jnp.float8_e4m3fn
+        kw, n = x.shape
+        raw = jnp.stack(
+            [
+                ((x >> jnp.uint32(8 * b)) & jnp.uint32(0xFF)).astype(jnp.uint8)
+                for b in range(4)
+            ],
+            axis=1,
+        ).reshape(kw * 4, n)
+        return jax.lax.bitcast_convert_type(raw, jnp.float8_e4m3fn)
+
+    rng = np.random.default_rng(700 + nrows + K + N + int(split_out) + int(use_scales))
+    x_bf16 = jnp.array(rng.standard_normal((nrows, K)).astype(np.float32)).astype(
+        jnp.bfloat16
+    )
+    w_f8 = jnp.array(rng.standard_normal((K, N)).astype(np.float32)).astype(
+        jnp.float8_e4m3fn
+    )
+    w_u8 = jax.lax.bitcast_convert_type(w_f8, jnp.uint8).reshape(K // 4, 4, N)
+    w_u32 = (
+        w_u8[:, 0, :].astype(jnp.uint32)
+        | (w_u8[:, 1, :].astype(jnp.uint32) << jnp.uint32(8))
+        | (w_u8[:, 2, :].astype(jnp.uint32) << jnp.uint32(16))
+        | (w_u8[:, 3, :].astype(jnp.uint32) << jnp.uint32(24))
+    )
+    w_ref = _Ref(w_u32)
+
+    # Emulate unstrided S13 bf16[1, 2, 8, N] where row 0 holds scales and rows 1..7 hold garbage.
+    s_grid = rng.standard_normal((1, 2, 8, N)).astype(np.float32)
+    s_grid[0, 0, 1:, :] = 999.0  # poison rows 1..7 to catch any wrong-row unpack
+    s_ref = _Ref(jnp.array(s_grid).astype(jnp.bfloat16))
+    scale_full = s_ref.arr[0, 0, 0:1, :].astype(jnp.float32)
+
+    def scale_slice_fn(n0, tn):
+        return s_ref[0, 0, :, pl.ds(n0, tn)].astype(jnp.float32)[0:1, :]
+
+    def lhs_chunk_fn(c_w, cw_w, out_fp8):
+        k0 = c_w * 8
+        kw_e = cw_w * 8
+        chunk = x_bf16[:, k0 : k0 + kw_e]
+        return chunk.astype(jnp.float8_e4m3fn) if out_fp8 else chunk
+
+    prequant_sc = (
+        jnp.array(rng.uniform(0.5, 2.0, (nrows, 1)).astype(np.float32))
+        if use_scales
+        else None
+    )
+    post_scale = (
+        jnp.array(rng.uniform(0.5, 2.0, (nrows, 1)).astype(np.float32))
+        if use_scales
+        else None
+    )
+
+    def _eager_fori(lo, hi, body_fn, init_val):
+        val = init_val
+        for idx in range(int(lo), int(hi)):
+            val = body_fn(jnp.int32(idx), val)
+        return val
+
+    def _run(roll_n_loop):
+        if split_out:
+            out_ref = (
+                _Ref(jnp.zeros((nrows, N // 2), jnp.bfloat16)),
+                _Ref(jnp.zeros((nrows, N // 2), jnp.bfloat16)),
+            )
+        else:
+            out_ref = _Ref(jnp.zeros((nrows, N), jnp.float32))
+        with (
+            patch.object(pl, "ds", _FakeDS),
+            patch.object(pl, "multiple_of", lambda v, m: v),
+            patch.object(pltpu, "bitcast", _fake_bitcast),
+            patch.object(jax.lax, "fori_loop", _eager_fori),
+        ):
+            _fp8_dot(
+                None,
+                w_ref,
+                scale_slice_fn if roll_n_loop else scale_full,
+                K,
+                N,
+                chunk_words,
+                fp8_lhs=False,
+                lhs_chunk_fn=lhs_chunk_fn,
+                prequant_sc=prequant_sc,
+                out_stage_ref=out_ref,
+                post_scale=post_scale,
+                nrows=nrows,
+                roll_n_loop=roll_n_loop,
+            )
+        if split_out:
+            return np.concatenate(
+                [np.asarray(out_ref[0].arr), np.asarray(out_ref[1].arr)], axis=1
+            )
+        return np.asarray(out_ref.arr)
+
+    ref_out = _run(False)
+    rolled_out = _run(True)
+    np.testing.assert_array_equal(rolled_out, ref_out)
+
+
+@pytest.mark.parametrize(
+    "layout,g_pair,nrows",
+    [
+        ("bf16_3d", 0, 4),
+        ("bf16_3d", 3, 8),
+        ("bf16_3d", 7, 16),
+        ("bf16_2d", 0, 4),
+        ("bf16_2d", 5, 8),
+        ("u32_packed", 2, 4),
+        ("u32_packed", 6, 16),
+    ],
+)
+def test_load_qblock_scale_pair_disjoint_2row_bit_exact(layout, g_pair, nrows):
+    """Disjoint 2-row _load_qblock_scale_pair matches _qblock_scale_row bit-for-bit."""
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+
+    from sglang_tpu.megakernels.muse_megakernel.common.dots import (
+        _load_qblock_scale_pair,
+        _qblock_scale_row,
+    )
+
+    class _FakeDS:
+        def __init__(self, start, size):
+            self.start = start
+            self.size = size
+
+    class _Ref:
+        def __init__(self, arr):
+            self.arr = arr
+            self.dtype = arr.dtype
+            self.shape = arr.shape
+            self.ndim = arr.ndim
+
+        def __getitem__(self, key):
+            if not isinstance(key, tuple):
+                key = (key,)
+            out = self.arr
+            for ax, k in enumerate(key):
+                if isinstance(k, _FakeDS):
+                    out = jax.lax.dynamic_slice_in_dim(out, k.start, k.size, axis=ax)
+            static_key = tuple(
+                slice(None) if isinstance(k, _FakeDS) else k for k in key
+            )
+            return out[static_key]
+
+    rng = np.random.default_rng(900 + g_pair + nrows)
+    n_cols = 1024
+    raw_bf16 = jnp.array(rng.standard_normal((16, n_cols)).astype(np.float32)).astype(
+        jnp.bfloat16
+    )
+    if layout == "bf16_3d":
+        slab = _Ref(raw_bf16.reshape(2, 8, n_cols))
+    elif layout == "bf16_2d":
+        slab = _Ref(raw_bf16)
+    else:
+        u16 = jax.lax.bitcast_convert_type(raw_bf16, jnp.uint16).astype(jnp.uint32)
+        packed = u16[0::2] | (u16[1::2] << jnp.uint32(16))
+        slab = _Ref(packed)
+
+    n0, tn = 256, 512
+    with patch.object(pl, "ds", _FakeDS):
+        s0, s1 = _load_qblock_scale_pair(slab, g_pair, n0, tn, nrows)
+        r0, blk = _qblock_scale_row(slab, 2 * g_pair, n0, tn, None)
+        r1, _ = _qblock_scale_row(slab, 2 * g_pair + 1, n0, tn, blk)
+
+    if layout == "u32_packed" and nrows <= 8:
+        np.testing.assert_array_equal(
+            np.asarray(s0), np.broadcast_to(np.asarray(r0), (nrows, tn))
+        )
+        np.testing.assert_array_equal(
+            np.asarray(s1), np.broadcast_to(np.asarray(r1), (nrows, tn))
+        )
+    else:
+        np.testing.assert_array_equal(np.asarray(s0), np.asarray(r0))
+        np.testing.assert_array_equal(np.asarray(s1), np.asarray(r1))
+
+
+@pytest.mark.parametrize("y_quant", [0, 1])
+def test_w2_8row_and_stage_f32_pack_bit_exact(y_quant):
+    """8-row stacked W2 + pack and f32-staged W2 + pack match _fp4_qblock_w2_tiles bit-for-bit."""
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.megakernels.muse_megakernel.common.dots import (
+        _fp4_qblock_w2_stage_f32,
+        _fp4_qblock_w2_tiles,
+        _fp4_qblock_w2_tiles_8row,
+    )
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        _pack_y_staged_f32,
+        _pack_y_tiles,
+        _pack_y_tiles_8row,
+    )
+
+    class _FakeDS:
+        def __init__(self, start, size):
+            self.start = start
+            self.size = size
+
+    class _Ref:
+        def __init__(self, arr):
+            self.arr = arr
+            self.dtype = arr.dtype
+            self.shape = arr.shape
+            self.ndim = arr.ndim
+
+        def __getitem__(self, key):
+            if not isinstance(key, tuple):
+                key = (key,)
+            out = self.arr
+            for ax, k in enumerate(key):
+                if isinstance(k, _FakeDS):
+                    out = jax.lax.dynamic_slice_in_dim(out, k.start, k.size, axis=ax)
+            static_key = tuple(
+                slice(None) if isinstance(k, _FakeDS) else k for k in key
+            )
+            return out[static_key]
+
+        def __setitem__(self, key, val):
+            if not isinstance(key, tuple):
+                key = (key,)
+            starts = []
+            for k in key:
+                if isinstance(k, _FakeDS):
+                    starts.append(k.start)
+                elif isinstance(k, slice) and k == slice(None):
+                    starts.append(0)
+                else:
+                    raise NotImplementedError(key)
+            self.arr = jax.lax.dynamic_update_slice(self.arr, val, tuple(starts))
+
+    def _fake_fp4_bitcast(x, dtype):
+        assert dtype == jnp.float4_e2m1fn
+        kw, n = x.shape
+        nibbles = jnp.stack(
+            [
+                ((x >> jnp.uint32(4 * b)) & jnp.uint32(0xF)).astype(jnp.uint8)
+                for b in range(8)
+            ],
+            axis=1,
+        ).reshape(kw * 8, n)
+        # Map 4-bit E2M1 codes to exact float values via lookup table.
+        lut = jnp.array(
+            [
+                0.0,
+                0.5,
+                1.0,
+                1.5,
+                2.0,
+                3.0,
+                4.0,
+                6.0,
+                -0.0,
+                -0.5,
+                -1.0,
+                -1.5,
+                -2.0,
+                -3.0,
+                -4.0,
+                -6.0,
+            ],
+            dtype=jnp.float32,
+        )
+        return lut[nibbles].astype(jnp.float8_e4m3fn)
+
+    def _fake_pack_elementwise(xs, *, packed_dtype):
+        assert packed_dtype == jnp.int8 and len(xs) == 4
+        b0, b1, b2, b3 = (
+            x.astype(jnp.int8).view(jnp.uint8).astype(jnp.uint32) for x in xs
+        )
+        return (
+            b0 | (b1 << jnp.uint32(8)) | (b2 << jnp.uint32(16)) | (b3 << jnp.uint32(24))
+        )
+
+    He, Il, block = 4096, 512, 256
+    rng = np.random.default_rng(1000 + y_quant)
+    h0 = rng.standard_normal((4, block)).astype(np.float32)
+    h1 = rng.standard_normal((4, block)).astype(np.float32)
+    # Zero row 2 to exercise the amax == 0 guard.
+    h0[2] = 0.0
+    h1[2] = 0.0
+    hs = [jnp.array(h0).astype(jnp.bfloat16), jnp.array(h1).astype(jnp.bfloat16)]
+    w2_u32 = jnp.array(rng.integers(0, 2**32, size=(Il // 8, He), dtype=np.uint32))
+    s2_bf16 = jnp.array(
+        rng.uniform(0.1, 2.0, size=(1, 8, He)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    cfg = SimpleNamespace(y_quant=y_quant, expert_hidden=He)
+
+    with (
+        patch.object(pl, "ds", _FakeDS),
+        patch.object(pltpu, "bitcast", _fake_fp4_bitcast),
+        patch.object(pltpu, "pack_elementwise", _fake_pack_elementwise),
+    ):
+        tiles_ref, amax_ref = _fp4_qblock_w2_tiles(
+            hs, _Ref(w2_u32), _Ref(s2_bf16), He, Il, block, compute_amax=bool(y_quant)
+        )
+        yp_ref = _pack_y_tiles(tiles_ref, amax_ref, cfg)
+
+        y01, y23, amax_8r = _fp4_qblock_w2_tiles_8row(
+            hs, _Ref(w2_u32), _Ref(s2_bf16), He, Il, block, compute_amax=bool(y_quant)
+        )
+        yp_8r = _pack_y_tiles_8row(y01, y23, He, amax_8r, cfg)
+
+        b01 = _Ref(jnp.zeros((8, He // 4), jnp.float32))
+        b23 = _Ref(jnp.zeros((8, He // 4), jnp.float32))
+        amax_st = _fp4_qblock_w2_stage_f32(
+            hs,
+            _Ref(w2_u32),
+            _Ref(s2_bf16),
+            b01,
+            b23,
+            He,
+            Il,
+            block,
+            compute_amax=bool(y_quant),
+        )
+        yp_st = _pack_y_staged_f32(b01, b23, He, amax_st, cfg)
+
+    if y_quant:
+        np.testing.assert_array_equal(np.asarray(amax_8r), np.asarray(amax_ref))
+        np.testing.assert_array_equal(np.asarray(amax_st), np.asarray(amax_ref))
+    np.testing.assert_array_equal(np.asarray(yp_8r), np.asarray(yp_ref))
+    np.testing.assert_array_equal(np.asarray(yp_st), np.asarray(yp_ref))
+
+
+@pytest.mark.parametrize("nrows", [4, 8, 16])
+@pytest.mark.parametrize("fuse_gu", [False, True])
+@pytest.mark.parametrize("split_gather", [False, True])
+def test_fp4_qblock_w13_packed_fuse_gu_split_gather_bit_exact(
+    nrows: int, fuse_gu: bool, split_gather: bool
+):
+    """Fused gate+up and split-block gather match the baseline packed W13 bit-for-bit."""
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.megakernels.muse_megakernel.common.dots import (
+        _fp4_qblock_w13_packed,
+    )
+
+    class _FakeDS:
+        def __init__(self, start, size):
+            self.start = start
+            self.size = size
+
+    class _Ref:
+        def __init__(self, arr):
+            self.arr = arr
+            self.dtype = arr.dtype
+            self.shape = arr.shape
+            self.ndim = arr.ndim
+
+        def __getitem__(self, key):
+            if not isinstance(key, tuple):
+                key = (key,)
+            out = self.arr
+            for ax, k in enumerate(key):
+                if isinstance(k, _FakeDS):
+                    out = jax.lax.dynamic_slice_in_dim(out, k.start, k.size, axis=ax)
+            static_key = tuple(
+                slice(None) if isinstance(k, _FakeDS) else k for k in key
+            )
+            return out[static_key]
+
+    def _fake_fp4_bitcast(x, dtype):
+        assert dtype == jnp.float4_e2m1fn
+        kw, n = x.shape
+        nibbles = jnp.stack(
+            [
+                ((x >> jnp.uint32(4 * b)) & jnp.uint32(0xF)).astype(jnp.uint8)
+                for b in range(8)
+            ],
+            axis=1,
+        ).reshape(kw * 8, n)
+        lut = jnp.array(
+            [
+                0.0,
+                0.5,
+                1.0,
+                1.5,
+                2.0,
+                3.0,
+                4.0,
+                6.0,
+                -0.0,
+                -0.5,
+                -1.0,
+                -1.5,
+                -2.0,
+                -3.0,
+                -4.0,
+                -6.0,
+            ],
+            dtype=jnp.float32,
+        )
+        return lut[nibbles].astype(jnp.float8_e4m3fn)
+
+    He, Il, block = 4096, 512, 256
+    rng = np.random.default_rng(2000 + nrows)
+    x_lo_bf16 = jnp.array(
+        rng.standard_normal((nrows, He // 2)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    x_hi_bf16 = jnp.array(
+        rng.standard_normal((nrows, He // 2)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    x_u32 = jax.lax.bitcast_convert_type(x_lo_bf16, jnp.uint16).astype(jnp.uint32) | (
+        jax.lax.bitcast_convert_type(x_hi_bf16, jnp.uint16).astype(jnp.uint32)
+        << jnp.uint32(16)
+    )
+    w13_u32 = jnp.array(rng.integers(0, 2**32, size=(He // 8, 2 * Il), dtype=np.uint32))
+    raw_bf16 = jnp.array(
+        rng.uniform(0.1, 2.0, size=(He // block, 2 * Il)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    u16 = jax.lax.bitcast_convert_type(raw_bf16, jnp.uint16).astype(jnp.uint32)
+    s13_packed = u16[0::2] | (u16[1::2] << jnp.uint32(16))
+
+    def _gather_u32(u0, width):
+        return x_u32[:, u0 : u0 + width]
+
+    with (
+        patch.object(pl, "ds", _FakeDS),
+        patch.object(pltpu, "bitcast", _fake_fp4_bitcast),
+    ):
+        ref_hs = _fp4_qblock_w13_packed(
+            _gather_u32,
+            _Ref(w13_u32),
+            _Ref(s13_packed),
+            He,
+            Il,
+            block,
+            nrows,
+            fuse_gu=False,
+            split_gather=False,
+        )
+        got_hs = _fp4_qblock_w13_packed(
+            _gather_u32,
+            _Ref(w13_u32),
+            _Ref(s13_packed),
+            He,
+            Il,
+            block,
+            nrows,
+            fuse_gu=fuse_gu,
+            split_gather=split_gather,
+        )
+
+    assert len(got_hs) == len(ref_hs)
+    for got, ref in zip(got_hs, ref_hs):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
+
+
+@pytest.mark.parametrize("y_quant", [0, 1])
+def test_fp4_qblock_ffn_staged_y_stage_refs_and_strip8_pack_bit_exact(y_quant: int):
+    """Two-half f32 staging + 2x8-row pack matches single-ref staged FFN bit-for-bit."""
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.megakernels.muse_megakernel.common.dots import (
+        _fp4_qblock_ffn_staged,
+    )
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import _pack_y_staged
+
+    class _FakeDS:
+        def __init__(self, start, size):
+            self.start = start
+            self.size = size
+
+    class _Ref:
+        def __init__(self, arr):
+            self.arr = arr
+            self.dtype = arr.dtype
+            self.shape = arr.shape
+            self.ndim = arr.ndim
+
+        def __getitem__(self, key):
+            if not isinstance(key, tuple):
+                key = (key,)
+            out = self.arr
+            for ax, k in enumerate(key):
+                if isinstance(k, _FakeDS):
+                    out = jax.lax.dynamic_slice_in_dim(out, k.start, k.size, axis=ax)
+            static_key = tuple(
+                slice(None) if isinstance(k, _FakeDS) else k for k in key
+            )
+            return out[static_key]
+
+        def __setitem__(self, key, val):
+            if not isinstance(key, tuple):
+                key = (key,)
+            starts = []
+            for k in key:
+                if isinstance(k, _FakeDS):
+                    starts.append(k.start)
+                elif isinstance(k, slice) and k == slice(None):
+                    starts.append(0)
+                else:
+                    raise NotImplementedError(key)
+            self.arr = jax.lax.dynamic_update_slice(self.arr, val, tuple(starts))
+
+    def _fake_fp4_bitcast(x, dtype):
+        assert dtype == jnp.float4_e2m1fn
+        kw, n = x.shape
+        nibbles = jnp.stack(
+            [
+                ((x >> jnp.uint32(4 * b)) & jnp.uint32(0xF)).astype(jnp.uint8)
+                for b in range(8)
+            ],
+            axis=1,
+        ).reshape(kw * 8, n)
+        lut = jnp.array(
+            [
+                0.0,
+                0.5,
+                1.0,
+                1.5,
+                2.0,
+                3.0,
+                4.0,
+                6.0,
+                -0.0,
+                -0.5,
+                -1.0,
+                -1.5,
+                -2.0,
+                -3.0,
+                -4.0,
+                -6.0,
+            ],
+            dtype=jnp.float32,
+        )
+        return lut[nibbles].astype(jnp.float8_e4m3fn)
+
+    def _fake_pack_elementwise(xs, *, packed_dtype):
+        assert packed_dtype == jnp.int8 and len(xs) == 4
+        b0, b1, b2, b3 = (
+            x.astype(jnp.int8).view(jnp.uint8).astype(jnp.uint32) for x in xs
+        )
+        return (
+            b0 | (b1 << jnp.uint32(8)) | (b2 << jnp.uint32(16)) | (b3 << jnp.uint32(24))
+        )
+
+    nrows, He, Il, block = 16, 4096, 512, 256
+    rng = np.random.default_rng(3000 + y_quant)
+    x_bf16 = jnp.array(rng.standard_normal((nrows, He)).astype(np.float32)).astype(
+        jnp.bfloat16
+    )
+    w13_u32 = jnp.array(rng.integers(0, 2**32, size=(He // 8, 2 * Il), dtype=np.uint32))
+    w2_u32 = jnp.array(rng.integers(0, 2**32, size=(Il // 8, He), dtype=np.uint32))
+    s13_bf16 = jnp.array(
+        rng.uniform(0.1, 2.0, size=(2, 8, 2 * Il)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    s2_bf16 = jnp.array(
+        rng.uniform(0.1, 2.0, size=(1, 8, He)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    cfg = SimpleNamespace(y_quant=y_quant, expert_hidden=He)
+
+    with (
+        patch.object(pl, "ds", _FakeDS),
+        patch.object(pltpu, "bitcast", _fake_fp4_bitcast),
+        patch.object(pltpu, "pack_elementwise", _fake_pack_elementwise),
+    ):
+        lhs_lo_ref = _Ref(x_bf16[:, : He // 2])
+        lhs_hi_ref = _Ref(x_bf16[:, He // 2 :])
+        h_ref0 = _Ref(jnp.zeros((nrows, Il), jnp.bfloat16))
+        amax_ref = _fp4_qblock_ffn_staged(
+            (lhs_lo_ref, lhs_hi_ref, h_ref0),
+            _Ref(w13_u32),
+            _Ref(s13_bf16),
+            _Ref(w2_u32),
+            _Ref(s2_bf16),
+            nrows,
+            He,
+            Il,
+            block,
+            compute_amax=bool(y_quant),
+        )
+        yp_ref = _pack_y_staged(
+            (lhs_lo_ref, lhs_hi_ref), 0, nrows, He, cfg, amax=amax_ref
+        )
+
+        lhs_lo_in = _Ref(x_bf16[:, : He // 2])
+        lhs_hi_in = _Ref(x_bf16[:, He // 2 :])
+        lhs_in = (
+            lhs_lo_in,
+            lhs_hi_in,
+            _Ref(jnp.zeros((nrows, Il), jnp.bfloat16)),
+        )
+        y_lo_f32 = _Ref(jnp.zeros((nrows, He // 2), jnp.float32))
+        y_hi_f32 = _Ref(jnp.zeros((nrows, He // 2), jnp.float32))
+        amax_halves = _fp4_qblock_ffn_staged(
+            lhs_in,
+            _Ref(w13_u32),
+            _Ref(s13_bf16),
+            _Ref(w2_u32),
+            _Ref(s2_bf16),
+            nrows,
+            He,
+            Il,
+            block,
+            compute_amax=bool(y_quant),
+            y_stage_refs=(y_lo_f32, y_hi_f32),
+        )
+        yp_halves = jnp.concatenate(
+            [
+                _pack_y_staged(
+                    (lhs_lo_in, lhs_hi_in),
+                    s_off,
+                    8,
+                    He,
+                    cfg,
+                    amax=(
+                        amax_halves[s_off : s_off + 8]
+                        if amax_halves is not None
+                        else None
+                    ),
+                )
+                for s_off in (0, 8)
+            ],
+            axis=0,
+        )
+
+    if y_quant:
+        np.testing.assert_array_equal(np.asarray(amax_halves), np.asarray(amax_ref))
+    np.testing.assert_array_equal(np.asarray(yp_halves), np.asarray(yp_ref))
+
+
+@pytest.mark.parametrize("vec_route", [False, True])
+@pytest.mark.parametrize("name", ["uniq", "ex_cnt", "ex_off", "perm", "blk_end"])
+def test_make_fast_rget_matches_2d_route_s(vec_route: bool, name: str):
+    """1D-indexed SMEM route_s reader matches 2D divmod k.rget across all tables."""
+    import jax.numpy as jnp
+
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp.tiled_moe import (
+        _make_fast_rget,
+    )
+
+    NBR = 2
+    LANE = 128
+    n_rows = 3 * NBR + 4
+    route_s = jnp.arange(n_rows * LANE, dtype=jnp.int32).reshape(n_rows, LANE)
+    table_row0 = {"uniq": 0, "ex_cnt": NBR, "ex_off": 2 * NBR, "perm": 3 * NBR}
+
+    def _ref_rget(tab: str, i: int):
+        if tab in table_row0:
+            return route_s[table_row0[tab] + (i // LANE), i % LANE]
+        return jnp.int32(9000 + i)
+
+    k_stub = SimpleNamespace(
+        c=SimpleNamespace(vec_route=vec_route),
+        S={"route_s": route_s},
+        NBR=NBR,
+        rget=_ref_rget,
+    )
+    fast_rget = _make_fast_rget(k_stub)
+    indices = [0, 1, 127, 128, 255] if name != "blk_end" else [0, 3, 7]
+    for idx in indices:
+        assert int(fast_rget(name, idx)) == int(_ref_rget(name, idx))
+
+
+@pytest.mark.parametrize("y_quant", [0, 1])
+@pytest.mark.parametrize("zero_row", [False, True])
+def test_fp4_qblock_w2_stage_f32_8row_and_pack_pair_bit_exact(
+    y_quant: int, zero_row: bool
+):
+    """8-row f32 W2 staging + paired pack matches in-VREG 8-row W2 tiles bit-for-bit."""
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.megakernels.muse_megakernel.common.dots import (
+        _fp4_qblock_w2_stage_f32_8row,
+        _fp4_qblock_w2_tiles,
+    )
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        _pack_y_staged_f32_pair,
+        _pack_y_tiles,
+    )
+
+    class _FakeDS:
+        def __init__(self, start, size):
+            self.start = int(start)
+            self.size = int(size)
+
+    class _Ref:
+        def __init__(self, arr):
+            self.arr = arr
+            self.dtype = arr.dtype
+            self.shape = arr.shape
+            self.ndim = arr.ndim
+
+        def __getitem__(self, key):
+            if not isinstance(key, tuple):
+                key = (key,)
+            out = self.arr
+            for ax, k in enumerate(key):
+                if isinstance(k, _FakeDS):
+                    out = jax.lax.dynamic_slice_in_dim(out, k.start, k.size, axis=ax)
+            static_key = tuple(
+                slice(None) if isinstance(k, _FakeDS) else k for k in key
+            )
+            return out[static_key]
+
+        def __setitem__(self, key, val):
+            if not isinstance(key, tuple):
+                key = (key,)
+            starts = []
+            for k in key:
+                if isinstance(k, _FakeDS):
+                    starts.append(k.start)
+                elif isinstance(k, slice) and k == slice(None):
+                    starts.append(0)
+                else:
+                    raise NotImplementedError(key)
+            self.arr = jax.lax.dynamic_update_slice(self.arr, val, tuple(starts))
+
+    def _fake_fp4_bitcast(x, dtype):
+        assert dtype == jnp.float4_e2m1fn
+        kw, n = x.shape
+        nibbles = jnp.stack(
+            [
+                ((x >> jnp.uint32(4 * b)) & jnp.uint32(0xF)).astype(jnp.uint8)
+                for b in range(8)
+            ],
+            axis=1,
+        ).reshape(kw * 8, n)
+        lut = jnp.array(
+            [
+                0.0,
+                0.5,
+                1.0,
+                1.5,
+                2.0,
+                3.0,
+                4.0,
+                6.0,
+                -0.0,
+                -0.5,
+                -1.0,
+                -1.5,
+                -2.0,
+                -3.0,
+                -4.0,
+                -6.0,
+            ],
+            dtype=jnp.float32,
+        )
+        return lut[nibbles].astype(jnp.float8_e4m3fn)
+
+    def _fake_pack_elementwise(xs, *, packed_dtype):
+        assert packed_dtype == jnp.int8 and len(xs) == 4
+        b0, b1, b2, b3 = (
+            x.astype(jnp.int8).view(jnp.uint8).astype(jnp.uint32) for x in xs
+        )
+        return (
+            b0 | (b1 << jnp.uint32(8)) | (b2 << jnp.uint32(16)) | (b3 << jnp.uint32(24))
+        )
+
+    He, Il, block = 4096, 512, 256
+    rng = np.random.default_rng(4100 + 2 * y_quant + int(zero_row))
+    h_np = rng.standard_normal((8, Il)).astype(np.float32)
+    if zero_row:
+        h_np[0, :] = 0.0
+        h_np[5, :] = 0.0
+    h_bf16 = jnp.array(h_np).astype(jnp.bfloat16)
+    h_tiles = [h_bf16[:, c0 : c0 + block] for c0 in range(0, Il, block)]
+    w2_u32 = jnp.array(rng.integers(0, 2**32, size=(Il // 8, He), dtype=np.uint32))
+    s2_bf16 = jnp.array(
+        rng.uniform(0.1, 2.0, size=(1, 8, He)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    cfg = SimpleNamespace(y_quant=y_quant, expert_hidden=He)
+
+    with (
+        patch.object(pl, "ds", _FakeDS),
+        patch.object(pltpu, "bitcast", _fake_fp4_bitcast),
+        patch.object(pltpu, "pack_elementwise", _fake_pack_elementwise),
+    ):
+        tiles_ref, amax_ref = _fp4_qblock_w2_tiles(
+            h_tiles,
+            _Ref(w2_u32),
+            _Ref(s2_bf16),
+            He,
+            Il,
+            block,
+            compute_amax=bool(y_quant),
+        )
+        yp_ref = _pack_y_tiles(tiles_ref, amax_ref, cfg)
+
+        stage_refs = [_Ref(jnp.zeros((8, He // 4), jnp.float32)) for _ in range(4)]
+        amax_got = _fp4_qblock_w2_stage_f32_8row(
+            h_tiles,
+            _Ref(w2_u32),
+            _Ref(s2_bf16),
+            stage_refs,
+            He,
+            Il,
+            block,
+            compute_amax=bool(y_quant),
+        )
+        yp_got = _pack_y_staged_f32_pair(stage_refs, He, amax_got, cfg)
+
+    if y_quant:
+        np.testing.assert_array_equal(np.asarray(amax_got), np.asarray(amax_ref))
+    np.testing.assert_array_equal(np.asarray(yp_got), np.asarray(yp_ref))
+
+
+@pytest.mark.parametrize("y_quant", [0, 1])
+@pytest.mark.parametrize("nrows", [4, 8, 16])
+def test_fp4_qblock_ffn_return_tiles_matches_dense_pack_bit_exact(
+    y_quant: int, nrows: int
+):
+    """_fp4_qblock_ffn(return_tiles=True, compute_amax=...) + _pack_y_tiles matches dense _pack_y."""
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.megakernels.muse_megakernel.common.dots import _fp4_qblock_ffn
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        _pack_y,
+        _pack_y_tiles,
+    )
+
+    class _FakeDS:
+        def __init__(self, start, size):
+            self.start = int(start)
+            self.size = int(size)
+
+    class _Ref:
+        def __init__(self, arr):
+            self.arr = arr
+            self.dtype = arr.dtype
+            self.shape = arr.shape
+            self.ndim = arr.ndim
+
+        def __getitem__(self, key):
+            if not isinstance(key, tuple):
+                key = (key,)
+            out = self.arr
+            for ax, k in enumerate(key):
+                if isinstance(k, _FakeDS):
+                    out = jax.lax.dynamic_slice_in_dim(out, k.start, k.size, axis=ax)
+            static_key = tuple(
+                slice(None) if isinstance(k, _FakeDS) else k for k in key
+            )
+            return out[static_key]
+
+    def _fake_fp4_bitcast(x, dtype):
+        assert dtype == jnp.float4_e2m1fn
+        kw, n = x.shape
+        nibbles = jnp.stack(
+            [
+                ((x >> jnp.uint32(4 * b)) & jnp.uint32(0xF)).astype(jnp.uint8)
+                for b in range(8)
+            ],
+            axis=1,
+        ).reshape(kw * 8, n)
+        lut = jnp.array(
+            [
+                0.0,
+                0.5,
+                1.0,
+                1.5,
+                2.0,
+                3.0,
+                4.0,
+                6.0,
+                -0.0,
+                -0.5,
+                -1.0,
+                -1.5,
+                -2.0,
+                -3.0,
+                -4.0,
+                -6.0,
+            ],
+            dtype=jnp.float32,
+        )
+        return lut[nibbles].astype(jnp.float8_e4m3fn)
+
+    def _fake_pack_elementwise(xs, *, packed_dtype):
+        assert packed_dtype == jnp.int8 and len(xs) == 4
+        b0, b1, b2, b3 = (
+            x.astype(jnp.int8).view(jnp.uint8).astype(jnp.uint32) for x in xs
+        )
+        return (
+            b0 | (b1 << jnp.uint32(8)) | (b2 << jnp.uint32(16)) | (b3 << jnp.uint32(24))
+        )
+
+    He, Il, block = 4096, 512, 256
+    rng = np.random.default_rng(4200 + 10 * nrows + y_quant)
+    x_np = rng.standard_normal((nrows, He)).astype(np.float32)
+    x_np[0, :] = 0.0  # verify zero-row amax/clamp safety
+    x_bf16 = jnp.array(x_np).astype(jnp.bfloat16)
+    w13_u32 = jnp.array(rng.integers(0, 2**32, size=(He // 8, 2 * Il), dtype=np.uint32))
+    w2_u32 = jnp.array(rng.integers(0, 2**32, size=(Il // 8, He), dtype=np.uint32))
+    s13_bf16 = jnp.array(
+        rng.uniform(0.1, 2.0, size=(2, 8, 2 * Il)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    s2_bf16 = jnp.array(
+        rng.uniform(0.1, 2.0, size=(1, 8, He)).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    cfg = SimpleNamespace(y_quant=y_quant, expert_hidden=He)
+
+    with (
+        patch.object(pl, "ds", _FakeDS),
+        patch.object(pltpu, "bitcast", _fake_fp4_bitcast),
+        patch.object(pltpu, "pack_elementwise", _fake_pack_elementwise),
+    ):
+        y_dense = _fp4_qblock_ffn(
+            x_bf16,
+            _Ref(w13_u32),
+            _Ref(s13_bf16),
+            _Ref(w2_u32),
+            _Ref(s2_bf16),
+            He,
+            Il,
+            block,
+        )
+        yp_ref = _pack_y(y_dense, cfg)
+
+        y_tiles, y_amax = _fp4_qblock_ffn(
+            x_bf16,
+            _Ref(w13_u32),
+            _Ref(s13_bf16),
+            _Ref(w2_u32),
+            _Ref(s2_bf16),
+            He,
+            Il,
+            block,
+            return_tiles=True,
+            compute_amax=bool(y_quant),
+        )
+        yp_got = _pack_y_tiles(y_tiles, y_amax, cfg)
+
+    np.testing.assert_array_equal(np.asarray(yp_got), np.asarray(yp_ref))
+
+
+@pytest.mark.parametrize(
+    ("rc", "n_rows", "fold_2x", "bf16_coll", "row_off"),
+    [
+        (4, 2, True, True, 0),
+        (4, 2, True, True, 2),
+        (4, 4, False, True, 0),
+        (4, 4, True, True, 0),
+        (4, 4, False, False, 0),
+        (6, 4, True, True, 0),
+        (6, 2, True, True, 4),
+        (6, 6, False, True, 0),
+        (6, 6, False, False, 0),
+        (8, 4, True, True, 0),
+        (8, 4, True, True, 4),
+        (8, 8, False, True, 0),
+        (8, 8, False, False, 0),
+    ],
+)
+def test_build_combine_w_mat_strided_roll_bit_exact_and_nan_safe(
+    rc: int, n_rows: int, fold_2x: bool, bf16_coll: bool, row_off: int
+):
+    """Strided-roll _build_combine_w_mat matches reference diagonal bit-for-bit with NaN tails."""
+    from unittest.mock import patch
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        _build_combine_w_mat,
+        _mxu_combine_group8_pack_u,
+        tiled_u_fold4,
+    )
+
+    class _FakeDS:
+        def __init__(self, start, size):
+            self.start = int(start)
+            self.size = int(size)
+
+        def to_slice(self):
+            return slice(self.start, self.start + self.size)
+
+    class _SliceRef:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def _conv(self, sl):
+            if isinstance(sl, tuple):
+                return tuple(x.to_slice() if isinstance(x, _FakeDS) else x for x in sl)
+            return sl.to_slice() if isinstance(sl, _FakeDS) else sl
+
+        def __getitem__(self, sl):
+            return self.arr[self._conv(sl)]
+
+        def __setitem__(self, sl, val):
+            self.arr = self.arr.at[self._conv(sl)].set(val)
+
+    def _cpu_roll(x, shift, axis, *, stride=None, stride_axis=None):
+        if stride is None:
+            return jnp.roll(x, int(shift), axis=axis)
+        assert axis == 1 and stride_axis == 0
+        return jnp.concatenate(
+            [
+                jnp.roll(x[r : r + 1], int(shift) + r * int(stride), axis=1)
+                for r in range(x.shape[0])
+            ],
+            axis=0,
+        )
+
+    He, K = 4096, 8
+    R = 8 * rc
+    rng = np.random.default_rng(4300 + rc * 31 + n_rows * 7 + int(fold_2x) + row_off)
+    wsel = rng.standard_normal((R, 128)).astype(np.float32)
+    wsel[:, K:] = np.nan
+    wsel[0, K] = np.inf
+    wsel[1, K + 1] = -np.inf
+    wsel[2, 0] = -0.0
+    c = SimpleNamespace(
+        rows=R,
+        rows_per_dev=rc,
+        expert_hidden=He,
+        top_k=K,
+        row_tile=16,
+        tiled_vmem_pads=True,
+        bf16_collectives=bf16_coll,
+        f_quant=False,
+        o_quant=False,
+    )
+    use_int8 = not bf16_coll
+    dense_f2 = (not use_int8) and n_rows == 2 and fold_2x
+    dense_f4 = (not use_int8) and n_rows == 4 and (fold_2x or tiled_u_fold4(c))
+
+    with (
+        patch.object(pl, "ds", _FakeDS),
+        patch.object(pl, "multiple_of", lambda x, m: x),
+        patch.object(pltpu, "roll", _cpu_roll),
+    ):
+        for me in range(8):
+            r_base = me * rc + row_off
+            got = _build_combine_w_mat(
+                _SliceRef(jnp.array(wsel)),
+                r_base,
+                c,
+                n_rows=n_rows,
+                fold_2x=fold_2x,
+            )
+            w_sub = wsel[r_base : r_base + n_rows, :K]
+            if dense_f2:
+                w8 = np.tile(w_sub, (4, 1))
+                n_k = 64
+            elif dense_f4:
+                w8 = np.tile(w_sub, (2, 1))
+                n_k = 64
+            else:
+                w8 = np.zeros((8, K), np.float32)
+                w8[:n_rows] = w_sub
+                n_k = n_rows * K
+            w_ref = np.zeros((8, n_k), np.float32)
+            for r in range(min(8, n_k // K)):
+                w_ref[r, r * K : (r + 1) * K] = w8[r]
+            w_hi = jnp.array(w_ref).astype(jnp.bfloat16)
+            w_lo = (jnp.array(w_ref) - w_hi.astype(jnp.float32)).astype(jnp.bfloat16)
+            ref = jnp.concatenate([w_hi, w_lo], axis=0)
+            np.testing.assert_array_equal(
+                np.asarray(jax.lax.bitcast_convert_type(got, jnp.uint16)),
+                np.asarray(jax.lax.bitcast_convert_type(ref, jnp.uint16)),
+            )
+
+        # Also verify w_mat precompute parameter gives bit-identical combine output.
+        if dense_f2 or dense_f4:
+            stage = np.full((64, He), np.nan, dtype=np.float32)
+            stage[: n_rows * K] = rng.standard_normal((n_rows * K, He)).astype(
+                np.float32
+            )
+            out_shape = (8, 512) if dense_f2 else (8, 1024)
+            u_inline = _SliceRef(jnp.zeros(out_shape, dtype=jnp.uint32))
+            u_pre = _SliceRef(jnp.zeros(out_shape, dtype=jnp.uint32))
+            w_pre = _build_combine_w_mat(
+                _SliceRef(jnp.array(wsel)),
+                row_off,
+                c,
+                n_rows=n_rows,
+                fold_2x=fold_2x,
+            )
+            _mxu_combine_group8_pack_u(
+                _SliceRef(jnp.array(stage)),
+                _SliceRef(jnp.array(wsel)),
+                jnp.int32(row_off),
+                u_inline,
+                0,
+                c,
+                n_rows=n_rows,
+                fold_2x=fold_2x,
+            )
+            _mxu_combine_group8_pack_u(
+                _SliceRef(jnp.array(stage)),
+                _SliceRef(jnp.array(wsel)),
+                jnp.int32(row_off),
+                u_pre,
+                0,
+                c,
+                n_rows=n_rows,
+                fold_2x=fold_2x,
+                w_mat=w_pre,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(u_pre.arr), np.asarray(u_inline.arr)
+            )
+
+
+def test_mosaic_tpu_lowering_strided_w_mat_and_fori_loop_carry():
+    """Verify Mosaic TPU export lowering for strided pltpu.roll w_mat and bf16 loop carry."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        _build_combine_w_mat,
+    )
+
+    c = SimpleNamespace(
+        rows=64,
+        rows_per_dev=8,
+        expert_hidden=4096,
+        top_k=8,
+        row_tile=16,
+        tiled_vmem_pads=True,
+        bf16_collectives=True,
+        f_quant=False,
+        o_quant=False,
+    )
+    with _mock_tpu7x():
+
+        def _kern(wsel_ref, r0_ref, out_ref):
+            r0 = r0_ref[0]
+
+            def _body(p, _carry):
+                return _build_combine_w_mat(wsel_ref, r0, c, n_rows=4, fold_2x=True)
+
+            out_ref[...] = jax.lax.fori_loop(
+                0, 2, _body, jnp.zeros((16, 64), jnp.bfloat16)
+            )
+
+        f = jax.jit(
+            pl.pallas_call(
+                _kern,
+                out_shape=jax.ShapeDtypeStruct((16, 64), jnp.bfloat16),
+                in_specs=[
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.SMEM),
+                ],
+                out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+            )
+        )
+        exp = jax.export.export(f, platforms=("tpu",))(
+            jax.ShapeDtypeStruct((64, LANE), jnp.float32),
+            jax.ShapeDtypeStruct((1,), jnp.int32),
+        )
+        assert "tpu_custom_call" in exp.mlir_module()
 
 
 if __name__ == "__main__":

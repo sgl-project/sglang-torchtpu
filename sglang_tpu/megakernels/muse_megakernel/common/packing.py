@@ -237,7 +237,7 @@ def _pack_int8_scaled(x, amax=None):
 
 
 def _pack_y_tiles(tiles, amax, c: MKConfig):
-    """Pack pre-tiled W2 output ``4 x [..., He // 4]`` (when He == 4096) without concat/reslice."""
+    """Pack pre-tiled W2 output ``4 x [..., He // 4]`` without concatenating/reslicing."""
     if len(tiles) == 4:
         if c.y_quant:
             return _pack_int8_scaled_tiles(tiles, amax, hw_pack=True)
@@ -246,6 +246,170 @@ def _pack_y_tiles(tiles, amax, c: MKConfig):
         return jnp.concatenate([w0, w1], axis=-1)
     y = tiles[0] if len(tiles) == 1 else jnp.concatenate(tiles, axis=-1)
     return _pack_y(y, c)
+
+
+def _pack_y_tiles_8row(y01_parts, y23_parts, He: int, amax, c: MKConfig):
+    """Pack 4-row W2 outputs held as 8-sublane stacked VREG pairs ``([q0; q1], [q2; q3])``.
+
+    Scaling, rounding, clipping, and i32/bf16 conversion execute at 2x sublane utilization
+    (8 rows per VREG) directly from registers with zero VMEM staging, producing output
+    bit-identical to ``_pack_y_tiles``.
+
+    Args:
+        y01_parts: Sequence of ``[8, tn]`` f32 arrays covering ``[0, He // 4)`` with quarter 0
+            in rows ``0..3`` and quarter 1 in rows ``4..7``.
+        y23_parts: Sequence of ``[8, tn]`` f32 arrays covering ``[0, He // 4)`` with quarter 2
+            in rows ``0..3`` and quarter 3 in rows ``4..7``.
+        He: Static expert hidden width (multiple of ``4 * LANE``).
+        amax: Precomputed ``[4, LANE]`` f32 per-lane absmax when ``c.y_quant`` is True.
+        c: Active MKConfig.
+
+    Returns:
+        ``[4, y_words(c)]`` uint32 packed expert partials.
+    """
+    if c.y_quant:
+        sc = amax * jnp.float32(1.0 / 127.0)
+        sc = jnp.where(amax == 0, jnp.zeros_like(sc), sc)
+        inv = jnp.where(
+            amax == 0,
+            jnp.zeros_like(amax),
+            jnp.float32(127.0) / jnp.maximum(amax, jnp.float32(1e-30)),
+        )
+        inv8 = jnp.concatenate([inv, inv], axis=0)
+        cols = []
+        for y01, y23 in zip(y01_parts, y23_parts):
+            tn = y01.shape[-1]
+            for c0 in range(0, tn, LANE):
+                q01 = jnp.clip(
+                    jnp.rint(y01[:, c0 : c0 + LANE] * inv8), -127.0, 127.0
+                ).astype(jnp.int32)
+                q23 = jnp.clip(
+                    jnp.rint(y23[:, c0 : c0 + LANE] * inv8), -127.0, 127.0
+                ).astype(jnp.int32)
+                cols.append(
+                    pltpu.pack_elementwise(
+                        (q01[:4], q01[4:], q23[:4], q23[4:]), packed_dtype=jnp.int8
+                    )
+                )
+        cols.append(jax.lax.bitcast_convert_type(sc, jnp.uint32))
+        return jnp.concatenate(cols, axis=-1)
+    w0_parts = []
+    w1_parts = []
+    for y01, y23 in zip(y01_parts, y23_parts):
+        w01 = _pack_bf16_pair(y01, y23)
+        w0_parts.append(w01[:4])
+        w1_parts.append(w01[4:])
+    return jnp.concatenate(w0_parts + w1_parts, axis=-1)
+
+
+def _pack_y_staged_f32(b01_ref, b23_ref, He: int, amax, c: MKConfig):
+    """Pack 4-row exact-f32 staged W2 output from two ``[8, He // 4]`` VMEM refs.
+
+    Reads full 8-sublane tiles ``[q0; q1]`` and ``[q2; q3]`` so scaling, rounding,
+    clipping, and i32/bf16 conversion execute at 2x sublane utilization (half the VMEM
+    loads and VPU ops) while producing output bit-identical to ``_pack_y_tiles``.
+
+    Args:
+        b01_ref: ``[8, He // 4]`` f32 VMEM ref with quarter 0 (rows 0..3) and quarter 1 (rows 4..7).
+        b23_ref: ``[8, He // 4]`` f32 VMEM ref with quarter 2 (rows 0..3) and quarter 3 (rows 4..7).
+        He: Static expert hidden width (multiple of ``4 * LANE``).
+        amax: Precomputed ``[4, LANE]`` f32 per-lane absmax when ``c.y_quant`` is True.
+        c: Active MKConfig.
+
+    Returns:
+        ``[4, y_words(c)]`` uint32 packed expert partials.
+    """
+    n = He // 4
+    if c.y_quant:
+        sc = amax * jnp.float32(1.0 / 127.0)
+        sc = jnp.where(amax == 0, jnp.zeros_like(sc), sc)
+        inv = jnp.where(
+            amax == 0,
+            jnp.zeros_like(amax),
+            jnp.float32(127.0) / jnp.maximum(amax, jnp.float32(1e-30)),
+        )
+        inv8 = jnp.concatenate([inv, inv], axis=0)
+        cols = []
+        for c0 in range(0, n, LANE):
+            q01 = jnp.clip(
+                jnp.rint(b01_ref[:, pl.ds(c0, LANE)] * inv8), -127.0, 127.0
+            ).astype(jnp.int32)
+            q23 = jnp.clip(
+                jnp.rint(b23_ref[:, pl.ds(c0, LANE)] * inv8), -127.0, 127.0
+            ).astype(jnp.int32)
+            cols.append(
+                pltpu.pack_elementwise(
+                    (q01[:4], q01[4:], q23[:4], q23[4:]), packed_dtype=jnp.int8
+                )
+            )
+        cols.append(jax.lax.bitcast_convert_type(sc, jnp.uint32))
+        return jnp.concatenate(cols, axis=-1)
+    step = min(n, 256)
+    w0_parts = []
+    w1_parts = []
+    for c0 in range(0, n, step):
+        w01 = _pack_bf16_pair(
+            b01_ref[:, pl.ds(c0, step)],
+            b23_ref[:, pl.ds(c0, step)],
+        )
+        w0_parts.append(w01[:4])
+        w1_parts.append(w01[4:])
+    return jnp.concatenate(w0_parts + w1_parts, axis=-1)
+
+
+def _pack_y_staged_f32_pair(ab_refs, He: int, amax_ab, c: MKConfig):
+    """Pack 8-row exact-f32 staged W2 quarters from four ``[8, He // 4]`` VMEM refs.
+
+    Used by software-pipelined 8-row ``ex_p8`` staging (all 8 rows = expert B). Executes
+    scaling, rounding, clipping, and ``pack_elementwise`` at full 8-sublane width with
+    zero sublane shuffles or slices, producing output bit-identical to ``_pack_y_tiles``.
+
+    Args:
+        ab_refs: Sequence of 4 ``[8, He // 4]`` f32 VMEM refs for quarters ``0..3``.
+        He: Static expert hidden width (multiple of ``4 * LANE``).
+        amax_ab: Precomputed ``[8, LANE]`` f32 per-lane absmax when ``c.y_quant`` is True.
+        c: Active MKConfig.
+
+    Returns:
+        ``[8, y_words(c)]`` uint32 packed expert partials.
+    """
+    n = He // 4
+    if c.y_quant:
+        sc = amax_ab * jnp.float32(1.0 / 127.0)
+        sc = jnp.where(amax_ab == 0, jnp.zeros_like(sc), sc)
+        inv = jnp.where(
+            amax_ab == 0,
+            jnp.zeros_like(amax_ab),
+            jnp.float32(127.0) / jnp.maximum(amax_ab, jnp.float32(1e-30)),
+        )
+        cols = []
+        for c0 in range(0, n, LANE):
+            qs = [
+                jnp.clip(
+                    jnp.rint(ab_refs[b][:, pl.ds(c0, LANE)] * inv), -127.0, 127.0
+                ).astype(jnp.int32)
+                for b in range(4)
+            ]
+            cols.append(pltpu.pack_elementwise(tuple(qs), packed_dtype=jnp.int8))
+        cols.append(jax.lax.bitcast_convert_type(sc, jnp.uint32))
+        return jnp.concatenate(cols, axis=-1)
+    step = min(n, 256)
+    w0_parts = []
+    w1_parts = []
+    for c0 in range(0, n, step):
+        w0_parts.append(
+            _pack_bf16_pair(
+                ab_refs[0][:, pl.ds(c0, step)],
+                ab_refs[2][:, pl.ds(c0, step)],
+            )
+        )
+        w1_parts.append(
+            _pack_bf16_pair(
+                ab_refs[1][:, pl.ds(c0, step)],
+                ab_refs[3][:, pl.ds(c0, step)],
+            )
+        )
+    return jnp.concatenate(w0_parts + w1_parts, axis=-1)
 
 
 def _unpack_int8_scaled(w):
@@ -407,38 +571,29 @@ def _combine_row_to_yn_f32(
         stage_ref[rs_dst, pl.ds(t * LANE, LANE)] = ysc_tiles[t] * nrm
 
 
-def _mxu_combine_group8_pack_u(
-    stage_ref,
+def _build_combine_w_mat(
     wsel_ref,
     r_base,
-    u_send_ref,
-    u_row0,
     c: MKConfig,
     *,
     n_rows: int = 8,
     fold_2x: bool = False,
 ):
-    """Reduce ``n_rows`` staged ``yn [n_rows*K, He]`` rows via 2-term bf16 MXU dot and pack ``u_send``.
+    """Build 2-term BF16 block-diagonal router-weight matrix ``[16, n_k]`` for MXU combine.
 
-    Supports both scaled-INT8 (``coll_fp8_mode(c) >= 1``) and bit-exact BF16
-    (``coll_fp8_mode(c) == 0``, i.e. ``bf16_collectives=True``) collective packing across
-    ``n_rows in (2, 4, 6, 8)``. Only rows ``[0, n_rows * K)`` of ``stage_ref`` are read so
-    unwritten trailing rows of aliased ``S["w2"][0]`` (which may contain stale FP4 bits
-    that bitcast to NaN) are never multiplied by zero.
+    Masks columns ``>= K`` to ``+0.0`` before a single strided lane roll
+    (``pltpu.roll(..., stride=K, stride_axis=0)``) so trailing router columns
+    (which may contain stale/NaN bits) never enter the diagonal or wrap across
+    lanes, replacing ``K`` serialized ``vset.pattern.permute + vperm.lane`` XLU ops
+    with one strided ``vrot.lane``.
 
     Args:
-        stage_ref: VMEM f32 ref ``[>= n_rows * K, He]`` holding post-expert RMSNorm outputs.
         wsel_ref: VMEM f32 ref ``[R, LANE]`` holding router top-k weights in columns ``0:K``.
         r_base: First global row index ``me * Rc + g_row0`` owned by this device for the group.
-        u_send_ref: VMEM u32 ref receiving the packed combine output.
-        u_row0: Row offset inside ``u_send_ref`` (multiple of 8 when ``n_rows == 8``, else 0).
         c: Active MKConfig.
-        n_rows: Number of rows in this group (``2`` for streamed ``Rc == 6`` second half,
-            ``4`` for ``Rc == 4`` or streamed first/second half, ``6`` for ``Rc == 6``,
-            or ``8`` for ``Rc % 8 == 0``).
-        fold_2x: When True (BF16 collective only), fold ``n_rows == 4`` into dense
-            ``[8, 1024]`` u32 or ``n_rows == 2`` into dense ``[8, 512]`` u32 for 2-half
-            streamed ``combine -> u_ag``.
+        n_rows: Number of rows in this group (``2, 4, 6, 8``).
+        fold_2x: When True (BF16 collective only), fold ``n_rows == 4`` or ``n_rows == 2``
+            to fill all 8 sublanes (``n_k == 64``).
     """
     He = c.expert_hidden
     K = c.top_k
@@ -499,29 +654,94 @@ def _mxu_combine_group8_pack_u(
         and He == 4096
     )
     if dense_fold2 or dense_fold4:
+        r8 = jax.lax.broadcasted_iota(jnp.int32, (8, 1), 0)
+        if dense_fold2:
+            w4 = jnp.where(r8 < 2, w_v, pltpu.roll(w_v, 2, axis=0))
+            w_src = jnp.where(r8 < 4, w4, pltpu.roll(w4, 4, axis=0))
+            n_k = 4 * (n_rows * K)  # 64
+        else:
+            w_src = jnp.where(r8 < 4, w_v, pltpu.roll(w_v, 4, axis=0))
+            n_k = 2 * (n_rows * K)  # 64
+    else:
+        w_src = w_v
+        n_k = n_rows * K  # 16, 32, 48, or 64
+
+    if K * 8 <= LANE:
+        lane = jax.lax.broadcasted_iota(jnp.int32, w_src.shape, 1)
+        w_m = jnp.where(lane < K, w_src, f32(0.0))
+        w_diag = pltpu.roll(w_m, 0, 1, stride=K, stride_axis=0)[:, :n_k]
+    else:
+        r_i = jax.lax.broadcasted_iota(jnp.int32, (8, n_k), 0)
+        c_i = jax.lax.broadcasted_iota(jnp.int32, (8, n_k), 1)
+        w_diag = jnp.zeros((8, n_k), f32)
+        for kk in range(K):
+            wk = w_src[:, kk : kk + 1]
+            w_diag = jnp.where(c_i == (r_i * K + kk), wk, w_diag)
+    w_hi = w_diag.astype(bf16)
+    w_lo = (w_diag - w_hi.astype(f32)).astype(bf16)
+    return jnp.concatenate([w_hi, w_lo], axis=0)  # [16, n_k] bf16
+
+
+def _mxu_combine_group8_pack_u(
+    stage_ref,
+    wsel_ref,
+    r_base,
+    u_send_ref,
+    u_row0,
+    c: MKConfig,
+    *,
+    n_rows: int = 8,
+    fold_2x: bool = False,
+    w_mat=None,
+):
+    """Reduce ``n_rows`` staged ``yn [n_rows*K, He]`` rows via 2-term bf16 MXU dot and pack ``u_send``.
+
+    Supports both scaled-INT8 (``coll_fp8_mode(c) >= 1``) and bit-exact BF16
+    (``coll_fp8_mode(c) == 0``, i.e. ``bf16_collectives=True``) collective packing across
+    ``n_rows in (2, 4, 6, 8)``. Only rows ``[0, n_rows * K)`` of ``stage_ref`` are read so
+    unwritten trailing rows of aliased ``S["w2"][0]`` (which may contain stale FP4 bits
+    that bitcast to NaN) are never multiplied by zero.
+
+    Args:
+        stage_ref: VMEM f32 ref ``[>= n_rows * K, He]`` holding post-expert RMSNorm outputs.
+        wsel_ref: VMEM f32 ref ``[R, LANE]`` holding router top-k weights in columns ``0:K``.
+        r_base: First global row index ``me * Rc + g_row0`` owned by this device for the group.
+        u_send_ref: VMEM u32 ref receiving the packed combine output.
+        u_row0: Row offset inside ``u_send_ref`` (multiple of 8 when ``n_rows == 8``, else 0).
+        c: Active MKConfig.
+        n_rows: Number of rows in this group (``2`` for streamed ``Rc == 6`` second half,
+            ``4`` for ``Rc == 4`` or streamed first/second half, ``6`` for ``Rc == 6``,
+            or ``8`` for ``Rc % 8 == 0``).
+        fold_2x: When True (BF16 collective only), fold ``n_rows == 4`` into dense
+            ``[8, 1024]`` u32 or ``n_rows == 2`` into dense ``[8, 512]`` u32 for 2-half
+            streamed ``combine -> u_ag``.
+        w_mat: Optional precomputed ``[16, n_k] bf16`` weight matrix from
+            ``_build_combine_w_mat`` (used to hide XLU roll latency inside preceding
+            row-unpack loops).
+    """
+    He = c.expert_hidden
+    K = c.top_k
+    f32 = jnp.float32
+    bf16 = jnp.bfloat16
+    use_int8 = bool(coll_fp8_mode(c) >= 1)
+    dense_fold2 = (not use_int8) and n_rows == 2 and fold_2x and K == 8 and He == 4096
+    dense_fold4 = (
+        (not use_int8)
+        and n_rows == 4
+        and (fold_2x or tiled_u_fold4(c))
+        and K == 8
+        and He == 4096
+    )
+    if w_mat is None:
+        w_mat = _build_combine_w_mat(
+            wsel_ref, r_base, c, n_rows=n_rows, fold_2x=fold_2x
+        )
+    if dense_fold2 or dense_fold4:
         # Pack all 4 (n_rows==2) or 2 (n_rows==4) output column slices of each
         # He/2 half into a single full-8-row [16, 64] @ [64, 512|1024] MXU dot.
         # Eliminates 75%/50% dead MXU sublanes, halves/quarters MXU + pack ops,
         # and lands directly in the dense [8, 512] / [8, 1024] fold_2x layout.
-        r8 = jax.lax.broadcasted_iota(jnp.int32, (8, 1), 0)
-        if dense_fold2:
-            w4 = jnp.where(r8 < 2, w_v, pltpu.roll(w_v, 2, axis=0))
-            w_rep = jnp.where(r8 < 4, w4, pltpu.roll(w4, 4, axis=0))
-            n_blk, blk_w = 4, He // 8  # 4 x 512 cols per He/2 half
-        else:
-            w_rep = jnp.where(r8 < 4, w_v, pltpu.roll(w_v, 4, axis=0))
-            n_blk, blk_w = 2, He // 4  # 2 x 1024 cols per He/2 half
-        n_k_full = n_blk * (n_rows * K)  # 64
-        r_i = jax.lax.broadcasted_iota(jnp.int32, (8, n_k_full), 0)
-        c_i = jax.lax.broadcasted_iota(jnp.int32, (8, n_k_full), 1)
-        r_base_c = jax.lax.shift_left(r_i, 3)
-        w_diag = jnp.zeros((8, n_k_full), f32)
-        for kk in range(K):
-            wk = w_rep[:, kk : kk + 1]
-            w_diag = jnp.where(c_i == (r_base_c + kk), wk, w_diag)
-        w_hi = w_diag.astype(bf16)
-        w_lo = (w_diag - w_hi.astype(f32)).astype(bf16)
-        w_mat = jnp.concatenate([w_hi, w_lo], axis=0)  # [16, 64] bf16
+        n_blk, blk_w = (4, He // 8) if dense_fold2 else (2, He // 4)
         n_k_sub = n_rows * K
 
         def _half_dot(col_start: int):
@@ -546,16 +766,6 @@ def _mxu_combine_group8_pack_u(
         return
 
     n_k = n_rows * K  # 16, 32, 48, or 64 (always a multiple of 16)
-    r_i = jax.lax.broadcasted_iota(jnp.int32, (8, n_k), 0)
-    c_i = jax.lax.broadcasted_iota(jnp.int32, (8, n_k), 1)
-    r_base_c = jax.lax.shift_left(r_i, 3)  # r_i * 8 (K == 8)
-    w_diag = jnp.zeros((8, n_k), f32)
-    for kk in range(K):
-        wk = w_v[:, kk : kk + 1]
-        w_diag = jnp.where(c_i == (r_base_c + kk), wk, w_diag)
-    w_hi = w_diag.astype(bf16)
-    w_lo = (w_diag - w_hi.astype(f32)).astype(bf16)
-    w_mat = jnp.concatenate([w_hi, w_lo], axis=0)  # [16, n_k] bf16
     q_cols = He // 4
     quarters = []
     u_amax = None
@@ -893,7 +1103,7 @@ def hl_compact_e8m0(c: MKConfig, for_rs: bool = False) -> bool:
         for_rs: Unused; kept for signature parity with ``hl_words``.
     """
     del for_rs
-    if not getattr(c, "compact_hl_e8m0", False):
+    if not c.compact_hl_e8m0:
         return False
     kv_slots = (c.kv_ring_depth or c.expert_depth) + 1
     return bool(
