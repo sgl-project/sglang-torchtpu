@@ -400,3 +400,126 @@ def load_activation_as_large(
         a_large = jnp.expand_dims(load_compact_to_large(a_vmem_ref), axis=1)
 
     return q_large, k_large, v_large, b_large, a_large
+
+
+def load_and_select_recurrent_state(
+    metadata_ref: memory_ref.MetadataRef,
+    p_id: jax.Array,
+    recurrent_in_slot_ref: jax.Ref,
+    carry_recurrent_scratch_ref: jax.Ref | None,
+    cfg: config.GDNConfig,
+) -> jax.Array:
+    """Loads and selects only the per-sequence recurrent state (dense path)."""
+    assert cfg.state_plan is None
+    prev_recurrent_state_list = []
+    for idx in range(cfg.seq_tile_size):
+        s_idx = metadata_ref.p_id_to_s_idx[p_id, idx]
+        is_first_tile = metadata_ref.p_id_is_first_tile[p_id, idx]
+        has_initial_state = metadata_ref.s_idx_has_initial_state[s_idx]
+        prev_recurrent_state = jnp.where(
+            has_initial_state,
+            _load_recurrent_state(recurrent_in_slot_ref, cfg, idx),
+            0,
+        )
+        if carry_recurrent_scratch_ref is not None:
+            prev_recurrent_state = jnp.where(
+                is_first_tile,
+                prev_recurrent_state,
+                carry_recurrent_scratch_ref[idx],
+            )
+        prev_recurrent_state_list.append(prev_recurrent_state)
+    return jnp.stack(prev_recurrent_state_list, axis=0)
+
+
+def shift_rows_up(x: jax.Array, head_pad: jax.Array) -> jax.Array:
+    """Rolls 2D array rows up by `head_pad` along axis 0."""
+    num_rows = x.shape[0]
+    shift = jnp.asarray((num_rows - head_pad) % num_rows, dtype=jnp.int32)
+    return pltpu.roll(x, shift, 0)
+
+
+def load_2d_bf16_strip(
+    slot_2d_ref: jax.Ref,
+    head_pad: jax.Array,
+    chunk_size: int,
+    col_start: int,
+    col_end: int,
+    *,
+    aligned: bool,
+) -> jax.Array:
+    """Loads `[chunk_size, col_end - col_start]` fp32 from 2D bf16 VMEM ref."""
+    if aligned:
+        return slot_2d_ref[:chunk_size, col_start:col_end].astype(jnp.float32)
+    return shift_rows_up(
+        slot_2d_ref[:, col_start:col_end].astype(jnp.float32), head_pad
+    )[:chunk_size]
+
+
+def load_ba_2d_bf16(
+    b_vmem_ref: jax.Ref,
+    a_vmem_ref: jax.Ref,
+    head_pad: jax.Array,
+    cfgs: config.GDNConfig,
+    *,
+    aligned: bool,
+) -> tuple[jax.Array, jax.Array]:
+    """Loads `(b_large, a_large)` fp32 from 2D bf16 VMEM refs (`seq_tile_size == 1`)."""
+    assert cfgs.seq_tile_size == 1
+    b_2d = load_2d_bf16_strip(
+        b_vmem_ref.at[0],
+        head_pad,
+        cfgs.chunk_size,
+        0,
+        cfgs.aligned_num_v_heads,
+        aligned=aligned,
+    )
+    b_large = b_2d[None, None, :, :]
+    if cfgs.is_kda:
+        a_slot = a_vmem_ref.at[0]
+        a_heads = [
+            load_2d_bf16_strip(
+                a_slot,
+                head_pad,
+                cfgs.chunk_size,
+                h * cfgs.kq_head_dim,
+                (h + 1) * cfgs.kq_head_dim,
+                aligned=aligned,
+            )
+            for h in range(cfgs.num_v_heads)
+        ]
+        a_large = jnp.stack(a_heads, axis=0)[None, ...]
+    else:
+        a_2d = load_2d_bf16_strip(
+            a_vmem_ref.at[0],
+            head_pad,
+            cfgs.chunk_size,
+            0,
+            cfgs.aligned_gate_dim,
+            aligned=aligned,
+        )
+        a_large = a_2d[None, None, :, :]
+    return b_large, a_large
+
+
+def load_onorm_gate_2d_bf16(
+    g_vmem_ref: jax.Ref,
+    head_pad: jax.Array,
+    cfgs: config.GDNConfig,
+    *,
+    aligned: bool,
+) -> jax.Array:
+    """Loads `[1, chunk_size, num_v_heads, v_head_dim]` fp32 gate from 2D bf16 VMEM."""
+    assert cfgs.seq_tile_size == 1
+    g_slot = g_vmem_ref.at[0]
+    g_heads = [
+        load_2d_bf16_strip(
+            g_slot,
+            head_pad,
+            cfgs.chunk_size,
+            h * cfgs.v_head_dim,
+            (h + 1) * cfgs.v_head_dim,
+            aligned=aligned,
+        )
+        for h in range(cfgs.num_v_heads)
+    ]
+    return jnp.stack(g_heads, axis=0).swapaxes(0, 1)[None, ...]

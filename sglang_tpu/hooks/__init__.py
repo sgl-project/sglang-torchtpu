@@ -79,6 +79,7 @@ from sglang_tpu.hooks.k3_megakernel import (
 )
 from sglang_tpu.hooks.kda_weights import (
     bind_glm5_next_kda_weights,
+    enable_aligned_glm5_next_qkvbfg_split,
     rehome_kimi_k3_kda_weights,
 )
 from sglang_tpu.hooks.kimi_k3_latent_up import kimi_k3_latent_up_tail_add3
@@ -373,6 +374,11 @@ HOOKS: list[tuple] = [
         "sglang.srt.managers.mm_schedule._can_skip_pre_embed_feature_move",
         defer_host_staged_mm_feature_move,
         HookType.AROUND,
+    ),
+    (
+        "sglang.srt.models.glm5_next.Glm5NextLinearAttention.__init__",
+        enable_aligned_glm5_next_qkvbfg_split,
+        HookType.BEFORE,
     ),
     (
         "sglang.srt.models.glm5_next.Glm5NextForConditionalGeneration.load_weights",

@@ -15,6 +15,8 @@
 # Adapted for SGLang-TorchTPU from vllm-project/vllm-torchtpu (Apache-2.0).
 # Source: src/vllm_torchtpu/kernels/gdn/v3/compute_conv1d.py
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 
@@ -85,3 +87,33 @@ def causal_conv1d(
         state_list.append(new_conv_state)
 
     return jnp.stack(out_list, axis=1), jnp.stack(state_list, axis=1)
+
+
+def causal_conv1d_2d_silu_strip(
+    qkv_strip_2d: jax.Array,  # [C, D_strip]
+    prev_conv_strip: jax.Array,  # [K_prev, 1, D_strip]
+    weight_taps: tuple[jax.Array, ...] | list[jax.Array],  # K x [1, D_strip]
+    bias_strip: jax.Array | None,  # [D_strip]
+    cfg: config.GDNConfig,
+    roll_fn: Callable[[jax.Array, int, int], jax.Array] = jnp.roll,
+) -> jax.Array:
+    """Computes 2D `[C, D_strip]` causal Conv1D + SiLU in fp32 on full sublanes."""
+    chunk_size, _ = qkv_strip_2d.shape
+    kernel_size = cfg.kernel_size
+    prev_kernel_size = cfg.prev_kernel_size
+
+    tap = qkv_strip_2d
+    conv_out = tap * weight_taps[kernel_size - 1]
+    if kernel_size > 1:
+        is_row_zero = jax.lax.broadcasted_iota(jnp.int32, (chunk_size, 1), 0) == 0
+        for lag in range(1, kernel_size):
+            rolled = roll_fn(tap, 1, 0)
+            prev_row = prev_conv_strip[prev_kernel_size - lag]
+            tap = jnp.where(is_row_zero, prev_row, rolled)
+            weight_idx = kernel_size - 1 - lag
+            conv_out = conv_out + tap * weight_taps[weight_idx]
+
+    if bias_strip is not None:
+        conv_out = conv_out + bias_strip[None, :]
+
+    return jax.nn.silu(conv_out)
