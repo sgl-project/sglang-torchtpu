@@ -2173,12 +2173,19 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     far = []
                     if lo_b < R:
                         raw_fb = (8, 16, 32) if c.ex_w2_stage else (16, 24)
-                        min_fb = max(
-                            lo_b,
-                            8
-                            if part in ("tail8", "tail16_rem")
-                            else (split16 if part == "many" else 0),
-                        )
+                        # At R >= 128, ex_p16 already pairs >93% of 9..16-row
+                        # experts; letting the rare odd 9..16 remainder fall
+                        # through to ex_fch saves ~1.8k IMEM bundles inside the
+                        # rolled layer loop to keep bs=32 inside the 64K I-cache.
+                        if part == "tail16_rem" and R >= 128:
+                            part_min_fb = 16
+                        elif part in ("tail8", "tail16_rem"):
+                            part_min_fb = 8
+                        elif part == "many":
+                            part_min_fb = split16
+                        else:
+                            part_min_fb = 0
+                        min_fb = max(lo_b, part_min_fb)
                         max_fb = CH - 1 if CH < R and c.bf16_collectives else R
                         fb = tuple(b for b in raw_fb if min_fb < b <= max_fb)
                         for b in fb:
