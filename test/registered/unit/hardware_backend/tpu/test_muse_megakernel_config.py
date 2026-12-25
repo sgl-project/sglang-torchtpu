@@ -2370,5 +2370,640 @@ def test_compact_g1_ring_layout_and_vmem(n_req: int):
         assert len(tiles) == 30
 
 
+@pytest.mark.parametrize("use_pair_tn", [False, True])
+@pytest.mark.parametrize("multi_req", [False, True])
+@pytest.mark.parametrize(
+    "pages_per_seq,max_position,need_ent_clamp,want_direct",
+    [
+        (4098, 1048576, False, True),
+        (4096, 1048576, False, True),
+        (4098, 1048576, True, False),
+        (4098, 1049088, False, False),
+        (128, 32768, False, True),
+        (128, 32769, False, False),
+        (127, 32768, False, False),
+        (4, 4096, False, False),
+    ],
+)
+def test_global_shallow_g15_u6_nfull_tn_and_direct_refill(
+    use_pair_tn: bool,
+    multi_req: bool,
+    pages_per_seq: int,
+    max_position: int,
+    need_ent_clamp: bool,
+    want_direct: bool,
+):
+    """Production G15 u6 + n_full + d2 + positive-trip TN helpers match an independent oracle."""
+    import jax
+    import jax.numpy as jnp
+
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
+        _GLOBAL_U6_BMAP6,
+        _GLOBAL_U6_UNROLL,
+        _global_refill_bounds_flags,
+        _global_refill_page_entries,
+        _global_refill_totals,
+        _global_tail_next_plan,
+        _global_tn_page_step,
+        _global_u6_chunk_plan,
+        _pos_while_count,
+        _pos_while_step,
+    )
+
+    cp = 4
+    cp_shift = 2
+    cpt_g = 1024
+    cpt_shift = 10
+    D = 32
+    d_mask = D - 1
+    pg_ring_mask = D * cp - 1
+    u_main = _GLOBAL_U6_UNROLL
+    bmap6 = _GLOBAL_U6_BMAP6
+    assert u_main == 6
+    assert len(bmap6) == u_main + 2
+
+    n_req = 13 if multi_req else 1
+    n_pages_entries = (
+        max(1, n_req * pages_per_seq - 1) if need_ent_clamp else n_req * pages_per_seq
+    )
+    max_pg = pages_per_seq - 1
+    max_ch_pg = pages_per_seq // cp - 1
+    max_ent = n_pages_entries - 1
+
+    got_need_clamp, chunk_clamp_ok, direct_refill_ok = _global_refill_bounds_flags(
+        pages_per_seq,
+        n_pages_entries,
+        n_req,
+        max_position,
+        cp,
+        cpt_g,
+        D,
+    )
+    assert got_need_clamp is need_ent_clamp
+    assert direct_refill_ok is (want_direct and multi_req)
+
+    # Check production _GLOBAL_U6_BMAP6 WAR safety: banks (0,1) are read at t=0,1
+    # before written at t=4,5, and exit chunks (6,7) return cleanly to (0,1).
+    bank_owner = {0: 0, 1: 1}
+    for t in range(4):
+        assert bmap6[2 + t] not in bank_owner
+        bank_owner[bmap6[2 + t]] = 2 + t
+        assert bank_owner.pop(bmap6[t]) == t
+    for t in (4, 5):
+        assert bmap6[2 + t] not in bank_owner
+        bank_owner[bmap6[2 + t]] = 2 + t
+    for t in (4, 5):
+        assert bank_owner.pop(bmap6[t]) == t
+    assert bank_owner == {0: 6, 1: 7}
+
+    # Execute the exact production helper pipeline under JAX so any change to loop
+    # guards, positive-trip while_loops, entry clamping, or TN indexing fails here.
+    # Collect events into pure JAX buffers (zero per-page host callback sync) and
+    # also verify _pos_while_count directly on positive trip counts.
+    max_u6_out = 264  # >= 256 chunks for 262k context + 32-chunk prologue
+    max_tn_out = D * cp  # 128 pages max in one D-chunk prologue
+
+    @jax.jit
+    def _run_prod_schedule(p_lo, n_ch, n_pro_nxt, slot_base, j_ent_base, nxt_ent_base):
+        slot_base_nxt = jnp.bitwise_and(slot_base + n_ch, d_mask)
+        n_early, n_ref_total = _global_refill_totals(
+            n_ch,
+            n_pro_nxt,
+            D,
+            multi_req=multi_req,
+            single_kv_ref=False,
+        )
+        nxt_ent_off = (
+            nxt_ent_base - jax.lax.shift_left(n_ch, cp_shift)
+            if multi_req
+            else jnp.int32(0)
+        )
+        n_full, k_main, n_main_end = _global_u6_chunk_plan(
+            n_ch, p_lo, cpt_shift, u_main
+        )
+        z_u6 = jnp.zeros((max_u6_out, 7), jnp.int32)
+        z_tn = jnp.zeros((max_tn_out, 3), jnp.int32)
+
+        def _run_ge2():
+            def _run_u6():
+                def _u6_body(n_pv0, carry):
+                    steps, min_e, max_e, buf, cnt = carry
+                    rem = n_ref_total - n_pv0
+                    v_base_pg = (
+                        jax.lax.shift_left(n_pv0 + D, cp_shift)
+                        if direct_refill_ok
+                        else None
+                    )
+                    for ck in range(u_main):
+                        v_r = n_pv0 + D + ck
+                        sl_r = jnp.bitwise_and(slot_base + n_pv0 + ck, d_mask)
+                        ents = _global_refill_page_entries(
+                            v_r,
+                            n_ch,
+                            j_ent_base,
+                            nxt_ent_base,
+                            nxt_ent_off,
+                            cp,
+                            cp_shift,
+                            max_pg,
+                            max_ch_pg,
+                            max_ent,
+                            multi_req=multi_req,
+                            direct_refill_ok=direct_refill_ok,
+                            chunk_clamp_ok=chunk_clamp_ok,
+                            need_ent_clamp=need_ent_clamp,
+                            v_base_pg=v_base_pg,
+                            t_i=ck,
+                        )
+                        ents_arr = jnp.stack(ents)
+                        min_e = jnp.minimum(min_e, jnp.min(ents_arr))
+                        max_e = jnp.maximum(max_e, jnp.max(ents_arr))
+                        row = jnp.array(
+                            [
+                                v_r,
+                                sl_r,
+                                (v_r < n_ch).astype(jnp.int32),
+                                ents[0],
+                                ents[1],
+                                ents[2],
+                                ents[3],
+                            ],
+                            dtype=jnp.int32,
+                        )
+                        emit = rem > ck
+                        buf = jnp.where(emit, buf.at[cnt].set(row), buf)
+                        cnt = jnp.where(emit, cnt + 1, cnt)
+                    return (steps + 1, min_e, max_e, buf, cnt)
+
+                return _pos_while_step(
+                    n_main_end,
+                    u_main,
+                    _u6_body,
+                    (
+                        jnp.int32(0),
+                        jnp.int32(max_ent),
+                        jnp.int32(0),
+                        z_u6,
+                        jnp.int32(0),
+                    ),
+                )
+
+            u6_trips, min_e, max_e, u6_buf, u6_cnt = jax.lax.cond(
+                k_main > 0,
+                _run_u6,
+                lambda: (jnp.int32(0), jnp.int32(0), jnp.int32(0), z_u6, jnp.int32(0)),
+            )
+            return (
+                u6_trips,
+                min_e,
+                max_e,
+                u6_buf,
+                u6_cnt,
+                jnp.minimum(n_ref_total, n_main_end),
+            )
+
+        u6_trips, min_e, max_e, u6_buf, u6_cnt, n_ref_done = jax.lax.cond(
+            n_ch >= 2,
+            _run_ge2,
+            lambda: (
+                jnp.int32(0),
+                jnp.int32(0),
+                jnp.int32(0),
+                z_u6,
+                jnp.int32(0),
+                jnp.int32(0),
+            ),
+        )
+
+        if multi_req:
+            n_tail_nxt, v_nxt0_tail, slot0_tail = _global_tail_next_plan(
+                n_ch,
+                n_ref_done,
+                n_ref_total,
+                n_pro_nxt,
+                slot_base,
+                slot_base_nxt,
+                D,
+                single_kv_ref=False,
+            )
+
+            def _run_tn():
+                slot0_pg = jax.lax.shift_left(slot0_tail, cp_shift)
+                v_nxt0_pg = jax.lax.shift_left(v_nxt0_tail, cp_shift)
+                ent0_pg = nxt_ent_base + v_nxt0_pg
+                if use_pair_tn:
+                    n_pairs = jax.lax.shift_left(n_tail_nxt, cp_shift - 1)
+
+                    def _do_pair(pair_idx, carry):
+                        buf, cnt = carry
+                        p0 = jax.lax.shift_left(pair_idx, 1)
+                        (pg0, pg1), sl, (e0, e1) = _global_tn_page_step(
+                            slot0_pg,
+                            ent0_pg,
+                            v_nxt0_pg,
+                            nxt_ent_base,
+                            p0,
+                            pg_ring_mask,
+                            cp_shift,
+                            max_pg,
+                            max_ent,
+                            direct_refill_ok=direct_refill_ok,
+                            need_ent_clamp=need_ent_clamp,
+                            pair=True,
+                        )
+                        buf = buf.at[cnt].set(jnp.array([pg0, sl, e0], jnp.int32))
+                        buf = buf.at[cnt + 1].set(jnp.array([pg1, sl, e1], jnp.int32))
+                        return (buf, cnt + 2)
+
+                    return _pos_while_step(n_pairs, 1, _do_pair, (z_tn, jnp.int32(0)))
+                n_pages = jax.lax.shift_left(n_tail_nxt, cp_shift)
+
+                def _do_page(p_idx, carry):
+                    buf, cnt = carry
+                    (pg_slot,), sl, (ent,) = _global_tn_page_step(
+                        slot0_pg,
+                        ent0_pg,
+                        v_nxt0_pg,
+                        nxt_ent_base,
+                        p_idx,
+                        pg_ring_mask,
+                        cp_shift,
+                        max_pg,
+                        max_ent,
+                        direct_refill_ok=direct_refill_ok,
+                        need_ent_clamp=need_ent_clamp,
+                        pair=False,
+                    )
+                    buf = buf.at[cnt].set(jnp.array([pg_slot, sl, ent], jnp.int32))
+                    return (buf, cnt + 1)
+
+                return _pos_while_step(n_pages, 1, _do_page, (z_tn, jnp.int32(0)))
+
+            tn_buf, tn_cnt = jax.lax.cond(
+                n_tail_nxt > 0, _run_tn, lambda: (z_tn, jnp.int32(0))
+            )
+        else:
+            n_tail_nxt = jnp.int32(0)
+            v_nxt0_tail = jnp.int32(0)
+            slot0_tail = jnp.int32(0)
+            tn_buf, tn_cnt = z_tn, jnp.int32(0)
+
+        return (
+            n_early,
+            n_full,
+            k_main,
+            n_main_end,
+            u6_trips,
+            min_e,
+            max_e,
+            n_tail_nxt,
+            v_nxt0_tail,
+            slot0_tail,
+            u6_cnt,
+            tn_cnt,
+            u6_buf,
+            tn_buf,
+        )
+
+    # Also exercise production _pos_while_count directly on boundary positive trip counts.
+    pos_seen: list[int] = []
+
+    @jax.jit
+    def _check_pos_count(n_iters):
+        _pos_while_count(
+            n_iters,
+            lambda i: jax.debug.callback(
+                lambda x: pos_seen.append(int(x)), i, ordered=True
+            ),
+        )
+
+    for n_it in (1, 2, 4, 8):
+        pos_seen.clear()
+        _check_pos_count(jnp.int32(n_it))
+        assert pos_seen == list(range(n_it))
+
+    def _oracle_entries(base_e: int, v_rel: int) -> tuple[int, ...]:
+        """Independent reference page-entry oracle (per-page clamped)."""
+        return tuple(
+            min(base_e + min(v_rel * cp + pi, max_pg), max_ent) for pi in range(cp)
+        )
+
+    # Exact p_lo boundary values capped to what this table can represent.
+    max_p_lo = min(max_position, (pages_per_seq // cp) * cpt_g)
+    raw_p_los = (
+        0,
+        512,
+        1024,
+        1025,
+        2048,
+        2049,
+        8192,
+        32767,
+        32768,
+        32769,
+        35000,
+        84992,
+        85000,
+        150000,
+        262144,
+    )
+    p_lo_vals = tuple(p for p in raw_p_los if p <= max_p_lo)
+    nxt_ch_vals = (
+        tuple(c for c in (0, 1, 15, 32, 84) if c <= (pages_per_seq // cp))
+        if multi_req
+        else (0,)
+    )
+    # Test interior (j=0, has_nxt=True), partially-live last request (j=n_req-2,
+    # distinct j_nxt=n_req-1, zero next count), and bucket-end request (j=n_req-1).
+    req_cases = (
+        ((0, True), (n_req - 2, False), (n_req - 1, False))
+        if multi_req
+        else ((0, False),)
+    )
+
+    for j, has_nxt in req_cases:
+        j_ent_base = j * pages_per_seq
+        j_nxt = min(j + 1, n_req - 1) if multi_req else 0
+        nxt_ent_base = j_nxt * pages_per_seq
+        for slot_base in (0, 31):
+            for p_lo in p_lo_vals:
+                n_ch = (p_lo + cpt_g - 1) // cpt_g if p_lo > 0 else 0
+                slot_base_nxt = (slot_base + n_ch) % D
+                for n_ch_nxt_raw in nxt_ch_vals if has_nxt else (0,):
+                    n_pro_nxt = min(n_ch_nxt_raw, D) if (multi_req and has_nxt) else 0
+                    (
+                        n_early,
+                        n_full,
+                        k_main,
+                        n_main_end,
+                        u6_trips,
+                        min_e,
+                        max_e,
+                        n_tail_nxt,
+                        v_nxt0_tail,
+                        slot0_tail,
+                        u6_cnt,
+                        tn_cnt,
+                        u6_buf,
+                        tn_buf,
+                    ) = _run_prod_schedule(
+                        jnp.int32(p_lo),
+                        jnp.int32(n_ch),
+                        jnp.int32(n_pro_nxt),
+                        jnp.int32(slot_base),
+                        jnp.int32(j_ent_base),
+                        jnp.int32(nxt_ent_base),
+                    )
+                    (
+                        n_early,
+                        n_full,
+                        k_main,
+                        n_main_end,
+                        u6_trips,
+                        min_e,
+                        max_e,
+                        n_tail_nxt,
+                        v_nxt0_tail,
+                        slot0_tail,
+                        u6_cnt,
+                        tn_cnt,
+                    ) = (
+                        int(n_early),
+                        int(n_full),
+                        int(k_main),
+                        int(n_main_end),
+                        int(u6_trips),
+                        int(min_e),
+                        int(max_e),
+                        int(n_tail_nxt),
+                        int(v_nxt0_tail),
+                        int(slot0_tail),
+                        int(u6_cnt),
+                        int(tn_cnt),
+                    )
+                    u6_events = np.asarray(u6_buf[:u6_cnt]).tolist()
+                    tn_page_events = np.asarray(tn_buf[:tn_cnt]).tolist()
+
+                    assert n_early == 0
+                    assert n_full * cpt_g <= p_lo
+                    if p_lo > 0 and p_lo % cpt_g == 0:
+                        assert n_full == n_ch
+                    if n_ch >= 2:
+                        assert u6_trips == k_main
+                        if k_main > 0:
+                            assert (n_main_end + 2) * cpt_g <= p_lo
+                        n_d2 = (n_ch - 2) - n_main_end
+                        assert 0 <= n_d2 <= 6
+                        if p_lo == 32767:
+                            assert (k_main, n_d2) == (4, 6)
+                        elif p_lo == 32768:
+                            assert (k_main, n_d2) == (5, 0)
+                        elif p_lo == 32769:
+                            assert (k_main, n_d2) == (5, 1)
+                    else:
+                        assert u6_trips == 0
+
+                    # Every unconditional SMEM page-table read inside u6 must be in-bounds.
+                    assert 0 <= min_e and max_e <= max_ent
+
+                    # Collect actual production refill events (u6 inline + TN page loop).
+                    issued = []
+                    for v_r, sl_r, is_self, *ents in u6_events:
+                        tag = "self" if is_self else "nxt"
+                        v_rel = v_r if is_self else (v_r - n_ch)
+                        issued.append((tag, v_rel, sl_r, tuple(ents)))
+
+                    assert len(tn_page_events) == n_tail_nxt * cp
+                    for u in range(n_tail_nxt):
+                        sl_u = (slot0_tail + u) % D
+                        ents_u = []
+                        for pi in range(cp):
+                            pg_slot, sl, ent = tn_page_events[u * cp + pi]
+                            assert 0 <= ent <= max_ent
+                            assert (pg_slot, sl) == (sl_u * cp + pi, sl_u)
+                            ents_u.append(ent)
+                        issued.append(("nxt", v_nxt0_tail + u, sl_u, tuple(ents_u)))
+
+                    # Independent reference oracle: self chunks [D, n_ch) then next
+                    # request prologue [0, n_pro_nxt), with exact ring slot & entries.
+                    want_self = [
+                        ("self", v, (slot_base + v) % D, _oracle_entries(j_ent_base, v))
+                        for v in range(D, n_ch)
+                    ]
+                    want_nxt = [
+                        (
+                            "nxt",
+                            v,
+                            (slot_base_nxt + v) % D,
+                            _oracle_entries(nxt_ent_base, v),
+                        )
+                        for v in range(n_pro_nxt)
+                    ]
+                    assert issued == want_self + want_nxt
+                    if multi_req and not has_nxt:
+                        assert n_tail_nxt == 0
+                        assert all(ev[0] == "self" for ev in issued)
+
+
+@pytest.mark.parametrize("n_req", range(8, 17))
+@pytest.mark.parametrize(
+    "allow_quad,allow_pair",
+    [(True, True), (False, True), (False, False)],
+)
+def test_swa_ring_stride_and_odd_bs_partitioning(
+    n_req: int, allow_quad: bool, allow_pair: bool
+):
+    """Production SWA stride W=5 and _run_swa_4req_schedule handle partial/odd batches and slot wrap."""
+    import jax
+    import jax.numpy as jnp
+
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
+        _run_swa_4req_schedule,
+        _swa_ring_stride,
+        _use_swa_4req,
+    )
+
+    with (
+        tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+        tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+        tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+    ):
+        cfg = _q4_config(q=4, n_req=n_req)
+        geo_s = SimpleNamespace(
+            is_global=False,
+            cp=cfg.swa_chunk_pages,
+            kr=2 * cfg.swa_kv_group,
+        )
+        k_stub = SimpleNamespace(
+            c=cfg,
+            R=cfg.rows,
+            q=cfg.rows_per_req,
+            hd=cfg.head_dim,
+            hkv=cfg.kv_heads,
+            g=cfg.g,
+            ps=cfg.page_size,
+            S={"w2": SimpleNamespace(shape=(3, 64, 4096))},
+        )
+        assert _use_swa_4req(k_stub, geo_s)
+        W = _swa_ring_stride(k_stub, geo_s)
+        assert W == 5
+        kr = geo_s.kr
+        pre_g = kr // W
+        assert pre_g == 12
+        assert pre_g * W <= kr
+
+    # Exercise production _run_swa_4req_schedule across full, partial, empty, and odd
+    # live counts plus quad/pair fallback modes, verifying exact coverage, zero OOB
+    # prefetch (zero next count past n_req_live), and non-overlapping 64-slot ring wrap.
+    live_counts = sorted(
+        {
+            v
+            for v in (0, 1, 2, 3, 4, 5, 7, 9, 11, 12, 13, 14, 15, n_req - 1, n_req)
+            if 0 <= v <= n_req
+        }
+    )
+    issues: list[tuple[int, int]] = []
+    ops: list[tuple[str, int]] = []
+
+    def _rec_issue(a, b):
+        issues.append((int(a), int(b)))
+
+    def _rec_quad(j):
+        ops.append(("quad", int(j)))
+
+    def _rec_pair(j):
+        ops.append(("pair", int(j)))
+
+    def _rec_single(idx):
+        ops.append(("single", int(idx)))
+
+    @jax.jit
+    def _run_sched(n_live_arg):
+        def _issue(lo, hi):
+            jax.debug.callback(_rec_issue, lo, hi, ordered=True)
+
+        def _quad(j_even):
+            if allow_quad:
+                jax.debug.callback(_rec_quad, j_even, ordered=True)
+            return jnp.bool_(allow_quad)
+
+        def _pair(j_even):
+            if allow_pair:
+                jax.debug.callback(_rec_pair, j_even, ordered=True)
+            return jnp.bool_(allow_pair)
+
+        def _single(j):
+            jax.debug.callback(_rec_single, j, ordered=True)
+
+        _run_swa_4req_schedule(
+            n_req,
+            n_live_arg,
+            pre_g,
+            issue_fn=_issue,
+            quad_fn=_quad,
+            pair_fn=_pair,
+            single_fn=_single,
+        )
+
+    for n_req_live in live_counts:
+        issues.clear()
+        ops.clear()
+        _run_sched(jnp.int32(n_req_live))
+
+        # Initial prologue covers [0, min(n_req_live, pre_g)); mid-loop issues extend it.
+        init_hi = min(n_req_live, pre_g)
+        prefetched = list(range(init_hi))
+        for lo, hi in issues:
+            assert 0 <= lo < hi <= n_req_live
+            assert lo == len(prefetched)
+            prefetched.extend(range(lo, hi))
+        assert prefetched == list(range(n_req_live))
+        if n_req <= pre_g or n_req_live <= pre_g:
+            # Zero mid-loop prefetch (and zero next count when partially live <= pre_g).
+            assert issues == []
+        else:
+            # For n_req_live > 12 (e.g. 13..16), mid-loop prefetch wraps past slot 64.
+            assert len(issues) == 1
+            assert issues[0] == (pre_g, n_req_live)
+
+        # Verify every live request is processed once in order with valid odd-tail
+        # partitioning, and verify active ring slots never collide across wrap-around.
+        computed = []
+        cur_pre = init_hi
+        issue_idx = 0
+        for kind, j0 in ops:
+            if issue_idx < len(issues) and cur_pre - j0 <= pre_g - 4:
+                lo, hi = issues[issue_idx]
+                assert lo == cur_pre
+                cur_pre = hi
+                issue_idx += 1
+                # Every live prefetched request in [j0, cur_pre) must own W disjoint
+                # ring slots modulo kr=64 even after j*W wraps past 64.
+                active_slots = [
+                    (jj * W + loc) % kr for jj in range(j0, cur_pre) for loc in range(W)
+                ]
+                assert len(active_slots) == len(set(active_slots))
+            if kind == "quad":
+                assert j0 % 2 == 0 and j0 + 3 <= n_req_live
+                step = min(4, n_req_live - j0)
+                computed.extend(range(j0, j0 + step))
+            elif kind == "pair":
+                assert j0 % 2 == 0 and j0 + 2 <= n_req_live
+                computed.extend(range(j0, j0 + 2))
+            else:
+                assert kind == "single"
+                computed.append(j0)
+            assert computed[-1] < cur_pre
+        assert computed == list(range(n_req_live))
+        if allow_quad and n_req_live % 4 == 3:
+            # Odd remainder 3 uses masked 4-req quad on the final 3 live requests.
+            assert ops[-1] == ("quad", n_req_live - 3)
+        elif allow_quad and n_req_live % 4 == 1:
+            # Odd remainder 1 uses single-request tail on the final live request.
+            assert ops[-1] == ("single", n_req_live - 1)
+        elif allow_quad and allow_pair and n_req_live % 4 == 2:
+            assert ops[-1] == ("pair", n_req_live - 2)
+
+
 if __name__ == "__main__":
     unittest.main()
