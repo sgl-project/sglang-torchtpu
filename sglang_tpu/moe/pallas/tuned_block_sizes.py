@@ -513,14 +513,74 @@ TUNED_BLOCK_SIZES = {
     ),
 }
 
-# Same key, measured on gmm_v2 itself (VMEM fit included). The only entries
-# a bf16/FP8 gmm_v2 call pins; the v1 entries above stay off that path.
+# Same key, measured on gmm_v2 itself (VMEM fit included). Values are
+# ``(tm, tk, tn)`` or ``(tm, tk, tn, row_level)`` (single-K ragged tail
+# specialization). The only entries a bf16/FP8 gmm_v2 call pins; the v1
+# entries above stay off that path.
 GMM_V2_TUNED_BLOCK_SIZES = {
     (65536, 4096, 512, 288, 288, "bfloat16", "float8_e4m3fn", 4096): (256, 4096, 512),
     (65536, 256, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 256): (256, 256, 4096),
-    # 8192 / 16384 rows: calculate_tiling's tile_m 128 measured as fast or faster.
-    (32768, 4096, 512, 288, 288, "bfloat16", "float8_e4m3fn", 4096): (256, 4096, 512),
-    (32768, 256, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 256): (256, 256, 4096),
+    # 8192 / 16384 / 24576 rows: calculate_tiling's tile_m 128 measured as fast or faster.
+    # 32768 rows (4096-token chunk x top_k=8, avg 113.8 tokens/expert): tile_m=128
+    # avoids >2.25x per-expert tile padding compared to tile_m=256.
+    (32768, 4096, 512, 288, 288, "bfloat16", "float8_e4m3fn", 4096): (128, 4096, 512),
+    (32768, 256, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 256): (128, 256, 4096),
+    # GLM-5.3-Flash PP8 TP=1 prefill buckets (1024/2048/3072/4096 tokens x top_k=8
+    # = 8192..32768 rows across 288 local experts, avg 28.4..113.8 rows/expert).
+    # Keep num_k=1 (tile_k == size_k so w1 prequant_dispatch stays active) and
+    # num_n=1 (avoiding 2x lhs reads and 2x w2 dynamic quantization), keep
+    # tile_m=128 (identical VMEM footprint and num_gm to calculate_tiling), and
+    # enable row_level=32 (bodies for 32/64/96/128 rows — all exact 32-row fp8
+    # and 16-row bf16 sublane multiples) to cut ragged expert-tail MXU/VPU
+    # padding by ~25-61% bit-identically.
+    (8192, 4096, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 4096): (
+        128,
+        4096,
+        2048,
+        32,
+    ),
+    (16384, 4096, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 4096): (
+        128,
+        4096,
+        2048,
+        32,
+    ),
+    (24576, 4096, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 4096): (
+        128,
+        4096,
+        2048,
+        32,
+    ),
+    (32768, 4096, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 4096): (
+        128,
+        4096,
+        2048,
+        32,
+    ),
+    (8192, 2048, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 2048): (
+        128,
+        2048,
+        4096,
+        32,
+    ),
+    (16384, 2048, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 2048): (
+        128,
+        2048,
+        4096,
+        32,
+    ),
+    (24576, 2048, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 2048): (
+        128,
+        2048,
+        4096,
+        32,
+    ),
+    (32768, 2048, 4096, 288, 288, "bfloat16", "float8_e4m3fn", 2048): (
+        128,
+        2048,
+        4096,
+        32,
+    ),
 }
 
 

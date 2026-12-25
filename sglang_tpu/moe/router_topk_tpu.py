@@ -24,8 +24,15 @@ import torch
 # 896) and GLM-5.3-Flash (top-8 of 288). Other sigmoid routers (e.g. Kimi-K2.x
 # with 384) keep the sort until they are measured.
 VALIDATED_NUM_EXPERTS = frozenset({288, 896})
+# Decode/verify batch ceiling for the fused router gate GEMM + top-k kernel.
+# The single-core fused kernel wins at small T (verify bs<=6 at nextn=3 -> T<=24,
+# draft bs<=24) but its serial top-k loop overtakes the separate gate GEMM +
+# tiled router_topk from T~32 upward, so larger verify/prefill chunks keep the
+# separate path.
+FUSED_ROUTER_GATE_MAX_TOKENS = 24
 
 _OP: list = []
+_FUSED_OP: list = []
 _OP_LOCK = Lock()
 # Plain bool: Dynamo traces the eligibility check.
 _OP_READY = False
@@ -59,8 +66,40 @@ def _build_op() -> Callable:
     return op
 
 
+def _build_fused_op() -> Callable:
+    import jax  # noqa: F401  (force loud failure if JAX is missing)
+
+    from sglang_tpu.kernels.router_topk import fused_router_gate_topk_jax
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    def _wrapped(
+        x: jax.Array,
+        w_k: jax.Array,
+        bias: jax.Array,
+        num_experts: int,
+        k: int,
+        renormalize: bool,
+        eps: float,
+        scale: float,
+    ) -> tuple[jax.Array, jax.Array]:
+        return fused_router_gate_topk_jax(
+            x, w_k, bias, num_experts, k, renormalize, eps, scale
+        )
+
+    def _fake(x, w_k, bias, num_experts, k, renormalize, eps, scale):
+        t = x.shape[0]
+        return (
+            x.new_empty((t, k), dtype=torch.float32),
+            x.new_empty((t, k), dtype=torch.int32),
+        )
+
+    op = cpu_export_jax_op("sglang_tpu_pallas::fused_router_gate_topk", _wrapped)
+    op.register_fake(_fake)
+    return op
+
+
 def register_router_topk_op() -> None:
-    """Register the op when enabled; must run before torch.compile traces the
+    """Register the ops when enabled; must run before torch.compile traces the
     model. Left unregistered, every call keeps the generic top-k."""
     global _OP_READY
     from sglang_tpu.envs import envs as tpu_envs
@@ -70,6 +109,8 @@ def register_router_topk_op() -> None:
     with _OP_LOCK:
         if not _OP:
             _OP.append(_build_op())
+        if not _FUSED_OP:
+            _FUSED_OP.append(_build_fused_op())
         _OP_READY = True
 
 
@@ -219,4 +260,137 @@ def biased_grouped_topk_around(
         renormalize,
         routed_scaling_factor,
         apply_routed_scaling_factor_on_output,
+    )
+
+
+def maybe_fused_router_gate_topk(
+    hidden_states: torch.Tensor,
+    gate,
+    topk,
+):
+    """Run fused router gate GEMM + top-k on TPU for small decode/verify batches.
+
+    Returns a ``StandardTopKOutput`` when eligible, or ``None`` to fall back to
+    separate ``gate(hidden_states)`` + ``topk(hidden_states, router_logits)``.
+    """
+    if not _OP_READY or not _FUSED_OP:
+        return None
+    if (
+        hidden_states.device.type != "tpu"
+        or hidden_states.dim() != 2
+        or hidden_states.dtype != torch.bfloat16
+    ):
+        return None
+    num_tokens, hidden = hidden_states.shape
+    if num_tokens <= 0 or num_tokens > FUSED_ROUTER_GATE_MAX_TOKENS:
+        return None
+    w_k = getattr(gate, "_tpu_router_wk", None)
+    if (
+        w_k is None
+        or w_k.dim() != 2
+        or w_k.dtype != torch.bfloat16
+        or w_k.shape[0] != hidden
+        or w_k.shape[1] % 128 != 0
+    ):
+        return None
+    if gate.weight.dtype != torch.bfloat16:
+        return None
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.moe.topk import (
+        _RENORMALIZE_SUM_EPSILON,
+        build_precomputed_topk_output,
+    )
+    from sglang.srt.runtime_context import get_exec
+
+    if get_exec().deterministic.enable_deterministic_inference:
+        return None
+    if getattr(topk, "enable_waterfill", False) or (
+        getattr(topk, "waterfill_balancer", None) is not None
+    ):
+        return None
+    if (
+        envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
+        or envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+        or envs.SGLANG_TPU_SIMULATE_PERFECT_BALANCED_EXPERTS.get()
+    ):
+        return None
+
+    cfg = topk.topk_config
+    correction_bias = cfg.correction_bias
+    if (
+        cfg.scoring_func != "sigmoid"
+        or cfg.custom_routing_function is not None
+        or cfg.num_shared_topk_slots != 0
+        or cfg.sqrtsoftplus_log1p
+        or (
+            cfg.use_grouped_topk
+            and (
+                cfg.num_expert_group not in (None, 1)
+                or cfg.topk_group not in (None, 1)
+            )
+        )
+        or correction_bias is None
+        or correction_bias.dim() != 1
+        or correction_bias.dtype != torch.float32
+        or cfg.top_k > 128
+    ):
+        return None
+    num_experts = int(correction_bias.shape[0])
+    if (
+        num_experts not in VALIDATED_NUM_EXPERTS
+        or gate.weight.shape[0] != num_experts
+        or w_k.shape[1] < num_experts
+        or cfg.top_k > num_experts
+    ):
+        return None
+    if (
+        not cfg.renormalize
+        and cfg.apply_routed_scaling_factor_on_output
+        and cfg.routed_scaling_factor not in (None, 1.0)
+    ):
+        return None
+
+    num_token_non_padded, expert_location_dispatch_info = (
+        topk._resolve_routing_inputs(None, None)
+    )
+    if expert_location_dispatch_info is not None:
+        return None
+
+    bias_buf = getattr(gate, "_tpu_router_bias", None)
+    if (
+        correction_bias is getattr(gate, "e_score_correction_bias", None)
+        and bias_buf is not None
+        and bias_buf.dim() == 1
+        and bias_buf.dtype == torch.float32
+        and bias_buf.shape[0] == w_k.shape[1]
+    ):
+        bias = bias_buf
+    else:
+        bias = correction_bias
+
+    scale = (
+        float(cfg.routed_scaling_factor)
+        if cfg.renormalize
+        and cfg.apply_routed_scaling_factor_on_output
+        and cfg.routed_scaling_factor is not None
+        else 1.0
+    )
+    topk_weights, topk_ids = _FUSED_OP[0](
+        hidden_states,
+        w_k,
+        bias,
+        num_experts,
+        cfg.top_k,
+        bool(cfg.renormalize),
+        float(_RENORMALIZE_SUM_EPSILON),
+        scale,
+    )
+    return build_precomputed_topk_output(
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        topk_config=cfg,
+        layer_id=topk.layer_id,
+        num_token_non_padded=num_token_non_padded,
+        expert_location_dispatch_info=None,
     )
