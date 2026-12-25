@@ -4,7 +4,6 @@
     "python/sglang/srt/compilation/compiled_op.py": 1,
     "python/sglang/srt/disaggregation/decode.py": 3,
     "python/sglang/srt/disaggregation/decode_schedule_batch_mixin.py": 3,
-    "python/sglang/srt/disaggregation/prefill.py": 8,
     "python/sglang/srt/layers/attn_residual.py": 3,
     "python/sglang/srt/layers/layer_boundary/exit.py": 4,
     "python/sglang/srt/layers/layer_boundary/prepare.py": 3,
@@ -59,9 +58,6 @@
   },
   "imports": {
     "python/sglang/kernels/ops/speculative/dflash.py": 1,
-    "python/sglang/srt/disaggregation/decode.py": 1,
-    "python/sglang/srt/disaggregation/prefill.py": 2,
-    "python/sglang/srt/disaggregation/utils.py": 1,
     "python/sglang/srt/speculative/dflash_info_v2.py": 1,
     "python/sglang/srt/speculative/dflash_worker_v2.py": 2,
     "python/sglang/srt/speculative/eagle_info.py": 1,
