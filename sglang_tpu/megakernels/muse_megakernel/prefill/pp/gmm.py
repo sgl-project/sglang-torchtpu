@@ -69,13 +69,17 @@ class MetadataRef:
 class IndexMaps:
     """Index maps for GMM kernel."""
 
-    def __init__(self, metadata_ref: MetadataRef, cfgs: GmmConfigs):
+    def __init__(self, metadata_ref: MetadataRef, cfgs: GmmConfigs, lhs_off: int = 0):
         self.metadata_ref = metadata_ref
         self.cfgs = cfgs
+        self.lhs_off = lhs_off  # lhs row of the metadata's row 0
 
     def lhs_index_map(self, _: jax.Array, gm_id: jax.Array, k_id: jax.Array):
         md = self.metadata_ref
-        return (pl.ds(md.gm_row_start[gm_id], md.gm_lhs_rows[gm_id]), 0, k_id)
+        start = md.gm_row_start[gm_id]
+        if self.lhs_off:  # no add otherwise: a call over the whole lhs keeps its ops
+            start = start + self.lhs_off // self.cfgs.dims.size_lhs_sublane
+        return (pl.ds(start, md.gm_lhs_rows[gm_id]), 0, k_id)
 
     def rhs_weight_index_map(
         self,
@@ -125,11 +129,15 @@ class IndexMaps:
 
 
 def generate_block_specs(
-    metadata_ref: MetadataRef, cfgs: GmmConfigs
+    metadata_ref: MetadataRef, cfgs: GmmConfigs, lhs_off: int = 0
 ) -> tuple[tuple[pl.BlockSpec, RhsRef], pl.BlockSpec]:
-    """gmm_v2.generate_block_specs as is: copied so it builds this module's IndexMaps."""
+    """gmm_v2.generate_block_specs as is: copied so it builds this module's IndexMaps. With
+    lhs_off, the group sizes cover a row segment of the lhs that starts at row lhs_off."""
 
-    index_map = IndexMaps(metadata_ref, cfgs)
+    # whole sublane rows; the row-tile scales are not read through the lhs index map
+    assert lhs_off % cfgs.dims.size_lhs_sublane == 0, lhs_off
+    assert not (lhs_off and cfgs.lhs_cfgs.row_tiles)
+    index_map = IndexMaps(metadata_ref, cfgs, lhs_off)
     bounded_slice_gm = pl.BoundedSlice(cfgs.tiles.tile_m // cfgs.dims.size_lhs_sublane)
 
     if cfgs.lhs_cfgs.row_tiles:
