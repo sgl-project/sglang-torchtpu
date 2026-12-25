@@ -94,6 +94,7 @@ def moe_gmm_local_rs_pair_q8(
     ep_axis_name=EXPERT,
     fp4_w4a16: bool = False,
     group_sizes: jax.Array,
+    hidden_row_scales: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Expert-TP fused-RS MoE with the on-chip pair exchange, for callers whose routing is
     identical on every rank (the caller's per-expert counts in group_sizes): returns this
@@ -157,6 +158,11 @@ def moe_gmm_local_rs_pair_q8(
     local_start = jnp.sum(jnp.where(expert_idx < group_offset[0], group_sizes, 0))
     # tile_m must match the kernel's own pick, or max_num_gm undercounts its loop and leaks
     # the final gather semaphore.
+    out_dtype = (
+        jnp.bfloat16
+        if jnp.dtype(hidden_states_local.dtype) == jnp.float8_e4m3fn
+        else hidden_states_local.dtype
+    )
     block_sizes = select_block_sizes(
         size_m=size_m,
         size_k1=w1_shape[1],
@@ -166,7 +172,7 @@ def moe_gmm_local_rs_pair_q8(
         size_group=num_local_experts,
         size_lhs_group=group_sizes.shape[0],
         ep_size=ep_size,
-        out_dtype=hidden_states_local.dtype,
+        out_dtype=out_dtype,
         w1_dtype=w1.dtype,
         w2_dtype=w2.dtype,
         is_quantized=w1_scale is not None,
@@ -176,6 +182,7 @@ def moe_gmm_local_rs_pair_q8(
             else None
         ),
         act_fn=activation,
+        lhs_is_fp8=hidden_row_scales is not None,
     )
     tile_m = block_sizes.tile_m
     max_rows = size_m // ep_size
@@ -216,6 +223,7 @@ def moe_gmm_local_rs_pair_q8(
         pair_send_bucket=True,
         pair_src_table=True,
         pair_parity=True,
+        hidden_row_scales=hidden_row_scales,
     )
 
     # topk_weights is replicated: this rank's [chunk_size] block.

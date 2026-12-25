@@ -33,8 +33,6 @@ from sglang_tpu.moe.pallas.fused_rs.gmm_v2_gather_scatter import (
     GmmConfigs,
     MetadataRef,
     WeightsRef,
-    dma_gather_gm_start,
-    dma_gather_gm_wait,
     get_maybe_quantize_lhs,
     zero_out_end_3d,
     zero_out_start_3d,
@@ -76,9 +74,16 @@ def select_block_sizes(
     quant_block_size: int | None,
     act_fn: str | None,
     vmem_limit_bytes: int | None = None,
+    lhs_is_fp8: bool = False,
 ) -> FusedRsBlockSizes:
-    """fused_rs's tiles, but tile_m 128 at a 2048-token chunk of block-256 fp4 TP8 experts, the
-    tile the pair kernel was tuned with (fused_rs tunes that M for block 16 only)."""
+    """fused_rs's tiles, plus pair-kernel overrides on TPU7x.
+
+    - At a 2048-token chunk of block-256 fp4 TP8 experts, use tile_m=128 (fused_rs
+      tunes that M for block 16 only).
+    - When pre-quantized float8_e4m3fn LHS is supplied for Muse Spark's block-2048 fp8
+      TP8 experts at >= 4096 tokens (size_m >= 262144), gathered_lhs_2x_ref halves in
+      VMEM so tile_m=256 fits cleanly and cuts per-layer latency by ~900 us.
+    """
     bs = _select_fused_rs_block_sizes(
         size_m=size_m,
         size_k1=size_k1,
@@ -106,6 +111,17 @@ def select_block_sizes(
         and _device_kind() == "TPU7x"
     ):
         return dataclasses.replace(bs, tile_m=128)
+    if (
+        lhs_is_fp8
+        and size_m >= 262144
+        and (size_k1, size_n1, size_k2, size_n2, size_group, quant_block_size)
+        == (4096, 1024, 512, 4096, 256, 2048)
+        and jnp.dtype(w1_dtype) == jnp.float8_e4m3fn
+        and jnp.dtype(out_dtype) == jnp.bfloat16
+        and act_fn == "silu"
+        and _device_kind() == "TPU7x"
+    ):
+        return dataclasses.replace(bs, tile_m=256)
     return bs
 
 
@@ -226,8 +242,8 @@ def kernel_main_fused_rs(
     gather_b_gmm2: bool = False,  # gather_b rows issued in GMM2(g) instead of GMM1(g)
     gather_b_sem_ref=None,  # DMA (2,): gather_b rows per gather buffer
     gather_noclamp: bool = False,  # lhs_indices_ref carries tile_m entries of slack
-    qblock_small_m: int = 0,  # buckets of <= this many rows: e4m3 codes, scale after each dot
-    qblock_gmm2_m: int = 0,  # the same for GMM2 alone, up to this many rows
+    hidden_row_scales_ref=None,  # Optional SMEM (output_size,) f32 per-token LHS scales
+    tile_scales_ref=None,  # Optional VMEM (tile_m, NL) f32 per-tile gathered LHS scales
 ):
     """Fused gather + GMM1 + act + GMM2 + ICI direct-write kernel.
 
@@ -636,26 +652,47 @@ def kernel_main_fused_rs(
         and tile_n2 % (_sls_out * num_lanes) == 0
     )
 
-    def _bucket_cfgs(cfgs, m_rows, qblock_m=qblock_small_m, fp8_lhs_m=0):
-        # Few rows: a 256-K dot per scale block with e4m3 codes pushes half the weight vregs;
-        # the per-block f32 rescale grows with rows, so large buckets keep cfgs.
+    _w1_qdt = cfgs1.rhs_cfgs.quant_dtype
+    _w2_qdt = cfgs2.rhs_cfgs.quant_dtype
+    _w1_is_fp4 = _w1_qdt is not None and jax.dtypes.itemsize_bits(_w1_qdt) <= 4
+    _w2_is_fp4 = _w2_qdt is not None and jax.dtypes.itemsize_bits(_w2_qdt) <= 4
+    _has_prequant_scales = (
+        hidden_row_scales_ref is not None and tile_scales_ref is not None
+    )
+    _use_split_pf = bool(q8_in_gmm1 or pair_parity)
+
+    def _bucket_cfgs(cfgs, m_rows, fp8_lhs_m=0):
+        # Row-scaled FP8 LHS selection:
+        # - FP4 weights (W4A8): keep quant_block_size at tile_k (4096 on GMM1, 512 on
+        #   GMM2) so inner_kernel folds the block-256 FP4 scales into per-column e4m3fn
+        #   weights and runs one FP8xFP8 dot over all of K.
+        # - FP8 weights (W8A8 with prequant row-scaled LHS): use rhs quant_block_size
+        #   (2048 on GMM1, 256 on GMM2) directly with row_scale=True and raw FP8 weights.
         tiles = dataclasses.replace(cfgs.tiles, tile_m=m_rows)
         fp8_lhs = m_rows <= fp8_lhs_m
-        if m_rows > qblock_m and not fp8_lhs:
+        if not fp8_lhs:
             return dataclasses.replace(cfgs, tiles=tiles)
+        rhs_qdt = cfgs.rhs_cfgs.quant_dtype
+        is_fp4_rhs = rhs_qdt is not None and jax.dtypes.itemsize_bits(rhs_qdt) <= 4
+        if not is_fp4_rhs:
+            return dataclasses.replace(
+                cfgs,
+                tiles=tiles,
+                lhs_cfgs=dataclasses.replace(
+                    cfgs.lhs_cfgs,
+                    quant_dtype=jnp.float8_e4m3fn.dtype,
+                    quant_block_size=cfgs.rhs_cfgs.quant_block_size,
+                    row_scale=True,
+                ),
+            )
         return dataclasses.replace(
             cfgs,
             tiles=tiles,
             lhs_cfgs=dataclasses.replace(
                 cfgs.lhs_cfgs,
-                quant_block_size=cfgs.rhs_cfgs.quant_block_size,
-                **(
-                    {"quant_dtype": jnp.float8_e4m3fn.dtype, "row_scale": True}
-                    if fp8_lhs
-                    else {}
-                ),
+                quant_dtype=jnp.float8_e4m3fn.dtype,
+                row_scale=True,
             ),
-            rhs_cfgs=dataclasses.replace(cfgs.rhs_cfgs, e4m3_codes=True),
         )
 
     # Staging access by key: the slot (g % staging_slots), or with staging_rows the tile
@@ -713,12 +750,18 @@ def kernel_main_fused_rs(
     @jax.named_scope("compute_gmm1_tile")
     def compute_gmm1_tile(buf_id, n_id, k_id, gm_id, m_rows):
         sem_id = gm_id % 2
-        _cfgs1 = _bucket_cfgs(cfgs1, m_rows, fp8_lhs_m=(0))
+        use_prequant_fp8 = _has_prequant_scales and (_w1_qdt is not None)
+        _cfgs1 = _bucket_cfgs(
+            cfgs1, m_rows, fp8_lhs_m=tile_m if use_prequant_fp8 else 0
+        )
         k_cols = tile_k1 // num_lanes
         k_offset = k_id * k_cols
         lhs_data = gathered_lhs_2x_ref[
             sem_id, pl.ds(0, m_rows), pl.ds(k_offset, k_cols), :
-        ].reshape(-1, dims.size_lhs_sublane, tile_k1)
+        ].reshape(m_rows, tile_k1)
+        prequant_scale = (
+            tile_scales_ref[pl.ds(0, m_rows), :] if use_prequant_fp8 else None
+        )
         w1_tile = w1_buf_ref.at[buf_id]
         w1_sc = w1_scale_buf_ref.at[buf_id] if has_scale else None
         w1_bias_tile = w1_bias_buf_ref if has_bias else None
@@ -736,20 +779,26 @@ def kernel_main_fused_rs(
             )
             w1_weights = FusedWeightsRef(gate=w1_gate, up=w1_up)
         side = n_id == 0 and k_id == 0
+        _acc1_ref = (
+            shared_acc_ref
+            if num_k1 == 1 and _direct_stage and num_k2 == 1
+            else shared_acc_ref.at[
+                pl.ds(0, m_rows), pl.ds(0, tile_n1 * 2 if act_fn else tile_n1)
+            ]
+        )
         inner_kernel(
             lhs_data,
             w1_weights,
             gmm1_out_ref.at[pl.ds(0, m_rows), pl.ds(n_id * tile_n1, tile_n1)],
             partial_out1_ref,
-            shared_acc_ref.at[
-                pl.ds(0, m_rows), pl.ds(0, tile_n1 * 2 if act_fn else tile_n1)
-            ],
+            _acc1_ref,
             fused_metadata_ref,
             cfgs=_cfgs1,
             gs_gate_ref=None if skip_gs1 else w1_gs_gate_ref,
             gs_up_ref=None if skip_gs1 else w1_gs_up_ref,
             scatter_mode=True,
             skip_row_mask=skip_row_mask,
+            prequant_row_scale=prequant_scale,
             _k_id=k_id,
             _num_k=num_k1,
             _gm_id=0,
@@ -779,7 +828,11 @@ def kernel_main_fused_rs(
     @jax.named_scope("compute_gmm2_tile")
     def compute_gmm2_tile(buf_id, n_id, k_id, gm_id, m_rows):
         sem_id = gm_id % 2
-        _cfgs2 = _bucket_cfgs(cfgs2, m_rows, max(qblock_small_m, qblock_gmm2_m))
+        _cfgs2 = _bucket_cfgs(
+            cfgs2,
+            m_rows,
+            fp8_lhs_m=tile_m if _w2_is_fp4 else 0,
+        )
         lhs_data = intermediate_ref[
             pl.ds(0, m_rows // dims.size_lhs_sublane),
             :,
@@ -800,6 +853,11 @@ def kernel_main_fused_rs(
                 sem_id, pl.ds(0, m_rows), pl.ds(n_id * tile_n2, tile_n2)
             ]
         )
+        _acc2_ref = (
+            shared_acc_ref
+            if num_k1 == 1 and _direct_stage and num_k2 == 1
+            else shared_acc_ref.at[pl.ds(0, m_rows), pl.ds(0, tile_n2)]
+        )
         inner_kernel(
             lhs_data,
             WeightsRef(
@@ -809,7 +867,7 @@ def kernel_main_fused_rs(
             ),
             gmm2_dst,
             partial_out2_ref,
-            shared_acc_ref.at[pl.ds(0, m_rows), pl.ds(0, tile_n2)],
+            _acc2_ref,
             fused_metadata_ref,
             cfgs=_cfgs2,
             gs_gate_ref=None if skip_gs2 else w2_gs_ref,
@@ -885,20 +943,15 @@ def kernel_main_fused_rs(
     # low-token gain) but removes the ~0.5% switch overhead at large sizes.
     # Cost: extra loop body + scratch + metadata partitioning; a tail re-streams
     # its expert's weights once. Marginal vs the ~8% weight-streaming ceiling.
-    _sls_b = dims.size_lhs_sublane
-    M_BUCKETS = [b for b in (8, 16, 32, 64, 128, 256, 512) if _sls_b <= b <= tile_m]
+    M_BUCKETS = [
+        b
+        for b in (8, 16, 32, 64, 128, 160, 192, 256, 512)
+        if dims.size_lhs_sublane <= b <= tile_m
+    ]
     if not M_BUCKETS or M_BUCKETS[-1] != tile_m:
         M_BUCKETS = sorted(set(M_BUCKETS) | {tile_m})
-    # fp4-only gate. Bucketing materializes a separate f32 matmul accumulator
-    # (~0.7MB) per lax.switch branch. That headroom only exists with fp4 weights
-    # (0.5 B/param); fp8 (1 B) / bf16 (2 B) weight buffers are 2-4x larger and, on
-    # tight configs (e.g. EP8 E_32 M_256), leave less than the bucket transient of
-    # VMEM free -> scoped-VMEM OOM. All measured bucketing gains are on fp4 (the
-    # usual decode dtype) anyway, so only bucket when the weights are fp4.
     _w_qdt = cfgs1.rhs_cfgs.quant_dtype
     _weight_is_fp4 = _w_qdt is not None and jax.dtypes.itemsize_bits(_w_qdt) <= 4
-    # extra row buckets, capped at tile_m like the power-of-two ones
-    M_BUCKETS = sorted(set(M_BUCKETS) | {b for b in (160, 192) if b < tile_m})
     _USE_BUCKETS = len(M_BUCKETS) > 1 and _weight_is_fp4
 
     # --- Main padded gm loop ---
@@ -936,7 +989,39 @@ def kernel_main_fused_rs(
 
     _gather_div = top_k if pack_indices else 1
 
-    _sls_g = pltpu.get_tpu_info().get_sublane_tiling(hidden_states_ref.dtype)
+    # Always align tile local row offsets to dims.size_lhs_sublane (matches
+    # _precompute_fused_rs_metadata and _pair_exchange_metadata) even when
+    # hidden_states_ref is pre-quantized float8_e4m3fn whose 2D sublane tiling is 32
+    # (3D (rows, K//128, 128) keeps the row axis untiled).
+    _sls_g = dims.size_lhs_sublane
+
+    _sub_iota_8 = lax.broadcasted_iota(jnp.int32, (8, num_lanes), 0)
+
+    def _fill_tile_scales(g):
+        """Fill VMEM tile_scales_ref for tile g's real rows from SMEM hidden_row_scales_ref.
+
+        Runs while gather and weight DMAs are in flight, avoiding any XLA HBM gather fusion.
+        """
+        if not _has_prequant_scales:
+            return
+        m_s = metadata_ref.gm_id_to_m_offset[g]
+        m_e = metadata_ref.gm_id_to_m_offset[g + 1]
+        m_off = m_s - m_s % _sls_g
+        n8 = (m_e - m_off + 7) // 8
+
+        def _fill8(b, c):
+            r0 = m_off + b * 8
+            v = jnp.broadcast_to(
+                hidden_row_scales_ref[lhs_indices_ref[r0] // _gather_div],
+                (8, num_lanes),
+            )
+            for u in range(1, 8):
+                s_u = hidden_row_scales_ref[lhs_indices_ref[r0 + u] // _gather_div]
+                v = jnp.where(_sub_iota_8 == u, s_u, v)
+            tile_scales_ref[pl.ds(b * 8, 8), :] = v
+            return c
+
+        lax.fori_loop(0, n8, _fill8, jnp.int32(0))
 
     def _gather_prefix(g):
         """Unconditional gathers of tile g's first gather_in_gmm1 rows (no control flow).
@@ -985,7 +1070,7 @@ def kernel_main_fused_rs(
         gather_in_gmm1 + gather_b
     )  # rows of a tile gathered from the previous tile
 
-    def _gather_rest(g):
+    def _gather_rows(g, start_i):
         m_s = metadata_ref.gm_id_to_m_offset[g]
         n = metadata_ref.gm_id_to_m_offset[g + 1] - m_s
         dst0 = m_s % _sls_g
@@ -1002,12 +1087,15 @@ def kernel_main_fused_rs(
 
         def _blk(b, c):
             for j in range(u):
-                _row(_gather_pre + b * u + j, c)
+                _row(start_i + b * u + j, c)
             return c
 
-        nb = jnp.maximum(n - _gather_pre, 0) // u
+        nb = jnp.maximum(n - start_i, 0) // u
         lax.fori_loop(0, nb, _blk, 0)
-        lax.fori_loop(_gather_pre + nb * u, n, _row, 0)
+        lax.fori_loop(start_i + nb * u, n, _row, 0)
+
+    def _gather_rest(g):
+        _gather_rows(g, _gather_pre)
 
     def _gather_wait(g, rows):
         dst0 = metadata_ref.gm_id_to_m_offset[g] % _sls_g
@@ -1120,7 +1208,8 @@ def kernel_main_fused_rs(
             metadata_ref.gm_id_to_m_offset[g + 1] - metadata_ref.gm_id_to_m_offset[g]
         )
         if pair_parity:  # the sibling sent this core's parity rows
-            n_pieces = _pair_count_pieces(_parity_seg(g, my_id % 2)[1])
+            seg_n = _parity_seg(g, my_id % 2)[1]
+            n_pieces = _pair_count_pieces(seg_n)
         elif pair_send_bucket:  # one DMA per tile
             n_pieces = jnp.minimum(n_pieces, 1)
 
@@ -1741,16 +1830,7 @@ def kernel_main_fused_rs(
             @jax.named_scope("dma_gather_start")
             @pl.when(gm_id == 0)
             def _():
-                dma_gather_gm_start(
-                    hidden_states_ref,
-                    gathered_lhs_2x_ref.at[sem_id],
-                    lhs_indices_ref,
-                    gather_sem_ref.at[sem_id],
-                    0,
-                    metadata_ref,
-                    divisor=_gather_divisor,
-                    unroll=row_loop_unroll,
-                )
+                _gather_rows(0, 0)
 
             if gather_b:
                 # tile g - 1's B rows were not needed; they land in the buffer the
@@ -1775,16 +1855,7 @@ def kernel_main_fused_rs(
                 @jax.named_scope("dma_gather_prefetch")
                 @pl.when(gm_id + 1 < local_num_gm)
                 def _():
-                    dma_gather_gm_start(
-                        hidden_states_ref,
-                        gathered_lhs_2x_ref.at[1 - sem_id],
-                        lhs_indices_ref,
-                        gather_sem_ref.at[1 - sem_id],
-                        gm_id + 1,
-                        metadata_ref,
-                        divisor=_gather_divisor,
-                        unroll=row_loop_unroll,
-                    )
+                    _gather_rows(gm_id + 1, 0)
 
             # --- Weight DMA (overlapped with gather) ---
             # w1 prologue: load first num_w1_bufs tiles (gm==0 only;
@@ -1868,6 +1939,8 @@ def kernel_main_fused_rs(
                         start_w2_dma(_i, expert_id, _i // num_k2, _i % num_k2)
 
             _seg_on("seg_gwait")
+            # Fill this tile's row scales from SMEM while gather & weight DMAs are in flight.
+            _fill_tile_scales(gm_id)
             # Wait for gather (weight DMAs running in parallel).
             if gather_in_gmm1:
                 _n_rows = (
@@ -1891,12 +1964,7 @@ def kernel_main_fused_rs(
                         _gather_b_wait(gm_id)
 
             else:
-                dma_gather_gm_wait(
-                    gathered_lhs_2x_ref.at[sem_id],
-                    gather_sem_ref.at[sem_id],
-                    gm_id,
-                    metadata_ref,
-                )
+                _gather_wait(gm_id, _tile_rows(gm_id))
 
             _seg_on("seg_bidx")
             # Pick the smallest row-bucket >= this tile's real rows (capped at
@@ -2094,15 +2162,14 @@ def kernel_main_fused_rs(
             if pair_exchange:
                 # tile g's rows go to the sibling now; tile g-1 completes while they fly
                 if pair_send_bucket:
+                    _par_n = _parity_seg(gm_id, 1 - my_id % 2)[1]
                     gm_id_ref[1 + stg_id] = gm_id_ref[1 + stg_id] + (
-                        _pair_count_pieces(_parity_seg(gm_id, 1 - my_id % 2)[1])
-                        if pair_parity
-                        else 1
+                        _pair_count_pieces(_par_n) if pair_parity else 1
                     )
                 else:
                     _pair_send(gm_id, stg_id, _ml, num_valid)
 
-                if q8_in_gmm1:
+                if _use_split_pf:
 
                     @pl.when(gm_id >= 1)
                     def _():
@@ -2110,7 +2177,7 @@ def kernel_main_fused_rs(
 
                     @pl.when(gm_id >= 2)
                     def _():
-                        _pf_cross(gm_id - 2, q8_in_gmm1, wait=False)
+                        _pf_cross(gm_id - 2, q8_in_gmm1, wait=(q8_in_gmm1 == 0))
 
                 else:
 
@@ -2319,7 +2386,7 @@ def kernel_main_fused_rs(
             def _():
                 _gather_b_wait(last_g)
 
-    if pair_exchange and q8_in_gmm1:
+    if pair_exchange and _use_split_pf:
 
         @pl.when(local_num_gm > 1)
         def _():
@@ -2502,6 +2569,7 @@ def gmm_v2_fused_rs(
     pair_send_bucket: bool = False,
     pair_src_table: bool = False,
     pair_parity: bool = False,
+    hidden_row_scales: jax.Array | None = None,
 ) -> jax.Array | PairFp8Out:
     """Fused gather + GMM1 + act + GMM2 + ICI direct-write.
 
@@ -2604,8 +2672,24 @@ def gmm_v2_fused_rs(
     _q8_bb = bool(q8_in_gmm1) and False
 
     num_lanes = pltpu.get_tpu_info().num_lanes
-    sls = pltpu.get_tpu_info().get_sublane_tiling(hidden_states.dtype)
-    out_dtype = hidden_states.dtype
+    has_prequant_scales = hidden_row_scales is not None
+    if has_prequant_scales:
+        if jnp.dtype(hidden_states.dtype) != jnp.float8_e4m3fn:
+            raise ValueError(
+                "hidden_row_scales requires float8_e4m3fn hidden_states, got "
+                f"{hidden_states.dtype}"
+            )
+        if hidden_row_scales.shape != (output_size,):
+            raise ValueError(
+                f"hidden_row_scales must have shape ({output_size},), got "
+                f"{hidden_row_scales.shape}"
+            )
+    out_dtype = (
+        jnp.bfloat16
+        if jnp.dtype(hidden_states.dtype) == jnp.float8_e4m3fn
+        else hidden_states.dtype
+    )
+    sls = pltpu.get_tpu_info().get_sublane_tiling(out_dtype)
     intermediate_size = size_n1 // 2
 
     # --- Single source of truth for all block/tile sizes ---
@@ -2626,6 +2710,7 @@ def gmm_v2_fused_rs(
         quant_block_size=quant_block_size,
         act_fn=act_fn,
         vmem_limit_bytes=vmem_limit_bytes,
+        lhs_is_fp8=has_prequant_scales,
     )
     tile_m = block_sizes.tile_m
     # The caller sizes max_num_gm from an independent block-size lookup. A
@@ -2900,12 +2985,16 @@ def gmm_v2_fused_rs(
             gm_id_to_group_id=pltpu.SMEM((1,), jnp.int32),
             gm_id_to_m_offset=pltpu.SMEM((2,), jnp.int32),
         ),
-        # gathered_lhs_2x_ref
-        pltpu.VMEM((2, tile_m, padded_k1 // num_lanes, num_lanes), out_dtype),
+        # gathered_lhs_2x_ref (stays float8_e4m3fn when caller passes pre-quantized xe8,
+        # halving VMEM footprint and DMA bytes)
+        pltpu.VMEM((2, tile_m, padded_k1 // num_lanes, num_lanes), hidden_states.dtype),
         # gmm1_out_ref
         pltpu.VMEM((tile_m, size_n1 // 2 if act_fn else size_n1), jnp.float32),
         # intermediate_ref
-        pltpu.VMEM((tile_m // size_lhs_sublane, size_lhs_sublane, size_k2), out_dtype),
+        pltpu.VMEM(
+            (tile_m // size_lhs_sublane, size_lhs_sublane, size_k2),
+            out_dtype,
+        ),
         # tiled_out_2x_ref (dead when _direct_stage writes straight to scatter_staging_3x_ref)
         pltpu.VMEM(
             (1, _sls_out, num_lanes) if _host_direct_stage else (2, tile_m, aligned_n2),
@@ -2921,9 +3010,15 @@ def gmm_v2_fused_rs(
         pltpu.VMEM((size_lhs_sublane, tile_n1 * 2 if act_fn else tile_n1), jnp.float32),
         # partial_out2_ref
         pltpu.VMEM((size_lhs_sublane, tile_n2), jnp.float32),
-        # shared_acc_ref
+        # shared_acc_ref (dead when single K-tile scatter mode skips cross-K accumulation)
         pltpu.VMEM(
-            (tile_m, max(tile_n1 * 2 if act_fn else tile_n1, tile_n2)),
+            (8, num_lanes)
+            if (
+                _host_direct_stage
+                and fused_dims.size_k1 == tile_k1
+                and fused_dims.size_k2 == tile_k2
+            )
+            else (tile_m, max(tile_n1 * 2 if act_fn else tile_n1, tile_n2)),
             jnp.float32,
         ),
         # gather_sem_ref
@@ -3084,11 +3179,11 @@ def gmm_v2_fused_rs(
         raise ValueError(
             "pair_fp8_rows needs pair exchange with the tiled, unpadded output"
         )
-    if pair_parity and not (q8_in_gmm1 and pair_send_bucket and pair_src_table):
+    if pair_parity and not (pair_send_bucket and pair_src_table):
         # the caller ordered the routed rows by owner parity
-        raise ValueError(
-            "pair_parity needs the e4m3 pair path, pair_send_bucket, pair_src_table"
-        )
+        raise ValueError("pair_parity needs pair_send_bucket and pair_src_table")
+    rows_per_block = chunk_size * (top_k // ep_size)
+    num_peers = ep_size // 2 - 1
     group_start, pair_meta_base, pair_meta_stride = _pair_exchange_metadata(
         group_start,
         primary_idx_ref,
@@ -3100,13 +3195,13 @@ def gmm_v2_fused_rs(
         ep_size=ep_size,
         num_slots=max_num_gm_static,
         # each cross-chip piece also carries its row scales
-        num_blocks=num_pair_blocks + (ep_size // 2 - 1),
+        num_blocks=num_pair_blocks + num_peers,
         src_table=pair_src_table,
         sls=pltpu.get_tpu_info().get_sublane_tiling(out_dtype),
         parity=pair_parity,
     )
     out_buf_init = jax.ShapeDtypeStruct(
-        (num_pair_blocks * chunk_size * (top_k // ep_size), n2_cols, num_lanes),
+        (num_pair_blocks * rows_per_block, n2_cols, num_lanes),
         payload_dtype,
     )
     primary_idx_ref = jnp.pad(primary_idx_ref, (0, tile_m))
@@ -3121,6 +3216,7 @@ def gmm_v2_fused_rs(
         _w1_gs_gate,
         _w1_gs_up,
         _w2_gs,
+        *((hidden_row_scales.astype(jnp.float32),) if has_prequant_scales else ()),
         hidden_3d,
         w1,
         w2,
@@ -3134,6 +3230,7 @@ def gmm_v2_fused_rs(
         f"-K1_{size_k1}-N1_{size_n1}-K2_{size_k2}-N2_{size_n2}"
         f"-EP_{ep_size}-TK_{top_k}"
         f"{'-packed' if pack_indices else ''}"
+        f"{'-fp8in' if has_prequant_scales else ''}"
     )
     kernel_kwargs = dict(
         fused_dims=fused_dims,
@@ -3165,7 +3262,7 @@ def gmm_v2_fused_rs(
     kernel_kwargs["skip_gs1"] = w1_global_scale is None
     kernel_kwargs["skip_gs2"] = w2_global_scale is None
     kernel_kwargs["skip_row_mask"] = True
-    if q8_in_gmm1:
+    if q8_in_gmm1 or pair_parity:
         kernel_kwargs["q8_in_gmm1"] = q8_in_gmm1
         kernel_kwargs["q8_tree"] = q8_tree
         kernel_kwargs["pair_mask_offsets"] = pair_mask_offsets
@@ -3199,7 +3296,7 @@ def gmm_v2_fused_rs(
     # occupy the optional positional slots.
     # e4m3 pair sums replace the bf16 pair-sum staging
     pair_sum_slots = (1, _sls_out)
-    ring_depth = 3 if q8_in_gmm1 else _PAIR_RING
+    ring_depth = 3 if (q8_in_gmm1 or pair_parity) else _PAIR_RING
     scratch_shapes = scratch_shapes + [
         pltpu.VMEM((ring_depth, tile_m, n2_cols, num_lanes), out_dtype),
         pltpu.VMEM((*pair_sum_slots, n2_cols, num_lanes), out_dtype),
@@ -3214,15 +3311,24 @@ def gmm_v2_fused_rs(
 
     if gather_b:
         scratch_shapes = scratch_shapes + [pltpu.SemaphoreType.DMA((2,))]
+    if has_prequant_scales:
+        scratch_shapes = scratch_shapes + [
+            pltpu.VMEM((tile_m, num_lanes), jnp.float32),
+        ]
 
     def kernel_fn(*refs, _base=kernel_fn):
         refs = list(refs)
         extra = {}
+        if has_prequant_scales:
+            extra["tile_scales_ref"] = refs.pop()
         if gather_b:
             extra["gather_b_sem_ref"] = refs.pop()
         extra["pair_qs_ref"] = refs.pop()
         extra["pair_q8_ref"] = refs.pop()
-        # refs: 9 scalar prefetch + 7 inputs, then out_buf, out_q8, out_qs.
+        # Pop optional 10th scalar prefetch (hidden_row_scales) first so remaining
+        # indices stay 0..8 scalar prefetch, 9..15 inputs, 16 out_buf, 17..18 out_q8/qs.
+        if has_prequant_scales:
+            extra["hidden_row_scales_ref"] = refs.pop(9)
         extra["out_q8_ref"] = refs.pop(17)
         extra["out_qs_ref"] = refs.pop(17)
         *base, ring, pair_sum, pair_recv, credit = refs
@@ -3235,8 +3341,7 @@ def gmm_v2_fused_rs(
             **extra,
         )
 
-    rows_per_block = out_buf_init.shape[0] // num_pair_blocks
-    q8_rows = (num_pair_blocks - 2) * rows_per_block
+    q8_rows = num_peers * rows_per_block
     bf16_blocks, q8_blocks, q8_scales = pl.pallas_call(
         kernel_fn,
         out_shape=(
@@ -3245,7 +3350,7 @@ def gmm_v2_fused_rs(
             jax.ShapeDtypeStruct((q8_rows, num_lanes), jnp.float32),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=9,
+            num_scalar_prefetch=10 if has_prequant_scales else 9,
             in_specs=in_specs,
             out_specs=[pl.BlockSpec(memory_space=pltpu.HBM)] * 3,
             scratch_shapes=scratch_shapes,

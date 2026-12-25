@@ -70,7 +70,18 @@ def n_expert_refs(c: PFConfig) -> int:
 
 
 def expert_moe(
-    c: PFConfig, l: int, xe, ids, tw, counts, experts, group_offset, sm, axis
+    c: PFConfig,
+    l: int,
+    xe,
+    ids,
+    tw,
+    counts,
+    experts,
+    group_offset,
+    sm,
+    axis,
+    *,
+    xe_scales=None,
 ):
     """Layer l's expert-TP fused-RS MoE of every row (routing equal on every rank, per-expert
     counts given) -> this rank's token block as (e4m3 rows, f32 row scales), post-expert norm
@@ -109,7 +120,7 @@ def expert_moe(
     )
     if c.rows >= PAIR_MIN_TOKENS:
         # pair sums on chip, e4m3 rows and row scales out of the combine
-        return moe_gmm_local_rs_pair_q8(*args, **kw)
+        return moe_gmm_local_rs_pair_q8(*args, **kw, hidden_row_scales=xe_scales)
     y = moe_gmm_local_rs_nodedup(
         *args,
         **kw,
@@ -307,10 +318,22 @@ def build_forward(c: PFConfig, axis: str = "model"):
                 ids_all, tw_all = ag1(ids).T, ag1(tw).T
                 ids_own = ids.T
                 xs_all = ag1(xs).reshape(T, 1)
-                if pool3d:
-                    xe = xe_unpack_gathered_call(T, He, tp, 1024)(ag(xe8, axis), xs_all)
+                u_l, _ = plan.layer_units(c)[l]
+                is_quant_moe = experts[4 * u_l + 1] is not None
+                if is_quant_moe and c.rows >= PAIR_MIN_TOKENS:
+                    # Direct pre-quantized FP8 activation path for all quantized MoE
+                    # layers (both FP4 W4A8 and FP8 W8A8): skip xe_unpack bf16 expansion
+                    # and pass the already-quantized e4m3 rows and f32 row scales.
+                    xe = ag(xe8, axis)
+                    xe_scales = xs_all.reshape(T)
                 else:
-                    xe = (ag(xe8, axis).astype(_F32) * xs_all).astype(_BF16)
+                    if pool3d:
+                        xe = xe_unpack_gathered_call(T, He, tp, 1024)(
+                            ag(xe8, axis), xs_all
+                        )
+                    else:
+                        xe = (ag(xe8, axis).astype(_F32) * xs_all).astype(_BF16)
+                    xe_scales = None
                 # per-expert counts of own rows' slots, summed over ranks (the MoE's one-hot
                 # count over every rank's slots, 1/tp of the compares); out-of-range ids
                 # count as expert 0, as the MoE routes them
@@ -326,7 +349,17 @@ def build_forward(c: PFConfig, axis: str = "model"):
                 counts = jnp.sum(ag(own[None], axis), axis=0)
             with _scope("sp_moe"):
                 u8, u_s = expert_moe(
-                    c, l, xe, ids_all, tw_all, counts, experts, group_offset, sm, axis
+                    c,
+                    l,
+                    xe,
+                    ids_all,
+                    tw_all,
+                    counts,
+                    experts,
+                    group_offset,
+                    sm,
+                    axis,
+                    xe_scales=xe_scales,
                 )
             with _scope("sp_unpool"):
                 # bf16: the unpool output feeds the post-FFN norm
