@@ -150,8 +150,6 @@ DISAGG_TRANSFER_BACKEND_CHOICES = [
     "mooncake",
     "nixl",
     "ascend",
-    "tpu-sync",
-    "raiden",  # Deprecated alias for "tpu-sync"
     "fake",
     "mori",
     "mooncake_tcp",
@@ -171,7 +169,6 @@ DISAGG_DCP_TRANSFER_BACKEND_CHOICES = [
     "nixl",
     "mori",
     "ascend",
-    "raiden",
     "fake",
 ]
 

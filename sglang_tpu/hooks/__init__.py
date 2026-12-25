@@ -649,6 +649,9 @@ def register() -> None:
     # Before the launcher parses --attention-backend; the backend itself is
     # registered with the worker's init_backend.
     add_attention_backend_choices(["flywheel"])
+    from sglang_tpu.disaggregation import register_tpu_transfer_backend
+
+    register_tpu_transfer_backend()
     register_tpu_dsv4_resolution_hooks()
     register_unified_hicache_strategy()
 

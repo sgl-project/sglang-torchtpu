@@ -2,6 +2,7 @@
 """The TPU scheduler's backend collaborators, one instance per scheduler."""
 
 from contextlib import nullcontext
+from typing import Optional
 
 import torch
 
@@ -49,6 +50,7 @@ class TpuSchedulerExtension(SchedulerExtension):
         self.chunk_spread = None
         self.chunked_prefill_size = None
         self.cached_prefix: dict[str, int] = {}
+        self._inflight_kv_write_page_ids: Optional[torch.Tensor] = None
 
     # ------------------------------------------------------------------
     # Overlap relay, result readback and KV page lifetime
@@ -319,6 +321,53 @@ class TpuSchedulerExtension(SchedulerExtension):
         for sender in senders:
             sender.poll()
         yield from self.group_drained(senders, groups)
+
+    def update_early_send_inflight_writes(self, scheduler, inflight_batch) -> None:
+        if inflight_batch is None:
+            self._inflight_kv_write_page_ids = None
+            return
+        if not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
+            return
+        from sglang_tpu.prefill_early_send import tpu_compute_inflight_kv_write_pages
+
+        self._inflight_kv_write_page_ids = tpu_compute_inflight_kv_write_pages(
+            scheduler, inflight_batch
+        )
+
+    def prepare_cached_prefix_early_send(
+        self,
+        scheduler,
+        req,
+        cached_end: int,
+        *,
+        hicache_load_page_ids=None,
+    ) -> int:
+        from sglang_tpu.prefill_early_send import (
+            tpu_clip_cached_prefix_send_end,
+            tpu_clip_hicache_load_send_end,
+        )
+
+        # This batch's HiCache loads land after this send, before its forward.
+        cached_end = tpu_clip_hicache_load_send_end(
+            scheduler=scheduler,
+            req=req,
+            candidate_send_end=cached_end,
+            hicache_load_page_ids=hicache_load_page_ids,
+        )
+        if cached_end <= req.start_send_idx:
+            return cached_end
+        if scheduler.enable_overlap:
+            # TPU cannot send pages the in-flight forward might write, since
+            # those pages might be partially updated.
+            # TODO(norx1991): PP turns overlap off and skips this clip; its stages
+            # need their own ordering of this send against in-flight forwards.
+            cached_end = tpu_clip_cached_prefix_send_end(
+                scheduler,
+                req,
+                cached_end,
+                inflight_write_page_ids=self._inflight_kv_write_page_ids,
+            )
+        return cached_end
 
     # ------------------------------------------------------------------
     # Pipeline parallelism

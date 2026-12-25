@@ -170,6 +170,8 @@ class RaidenKVManager(
 ):
     """KV manager for the raiden prefill/decode transport."""
 
+    releases_swa_beyond_window_on_pp_prefill: bool = True
+
     # The legacy transport unless set_kv_caches builds a pipeline transfer.
     _pipeline = None
     # Channel of the KV offload to decode DRAM (dram_offload_channel.py);
@@ -483,6 +485,14 @@ class RaidenKVManager(
             # Stage by stage within each rank (_setup_bootstrap_infos); the
             # transfer orders its sources by the rank they announce.
             info.target_tp_ranks = list(range(info.attn_tp_size))
+
+    def bind_kv_pools(
+        self,
+        kv_pool: Any,
+        *,
+        draft_kv_pool: Optional[Any] = None,
+    ) -> None:
+        self.set_kv_caches(get_raiden_kv_caches(kv_pool, draft_pool=draft_kv_pool))
 
     def set_kv_caches(self, kv_caches: RaidenKVCacheGroups) -> None:
         """Hand raiden the per-layer device KV tensors and build the engine.
