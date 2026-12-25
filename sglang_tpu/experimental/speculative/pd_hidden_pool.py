@@ -9,6 +9,8 @@ The buffer is laid out as one extra fused KV layer, [num_pages, page_size,
 heads, 2, lanes], so Raiden's PP -> TP reshard moves it unchanged: a token's row
 is cut into total_kv_heads equal slices, and each decode attention-TP rank gets
 the slices of its own kv heads, which an all-gather over attention TP joins back.
+A tensor-parallel prefill rank writes only its own heads' slices, which Raiden's
+page pull at equal attention TP hands to the decode rank of the same index.
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ class PdHiddenPool:
 
     Attributes:
       buffer: [num_pages, page_size, local_heads, 2, lanes] bf16; local_heads is
-        this rank's share of total_kv_heads (all of them on a prefill stage).
+        this rank's share of total_kv_heads (all of them on a pipeline stage).
       feature_size: Real width of a row; the tail lanes are padding.
     """
 
@@ -76,6 +78,8 @@ class PdHiddenPool:
         self.local_heads = max(1, total_kv_heads // attn_tp_size)
         # Decode ranks beyond the head count replicate a slice (head_slice_params).
         self._replication = max(1, attn_tp_size // total_kv_heads)
+        rank = attn_tp_group.rank_in_group if attn_tp_group is not None else 0
+        self._head_start = rank // self._replication * self.local_heads
         self.lanes = hidden_lanes(
             feature_size=feature_size, total_kv_heads=total_kv_heads
         )
@@ -116,10 +120,13 @@ class PdHiddenPool:
         segments: torch.Tensor,
     ) -> torch.Tensor:
         """Write hidden [rows, feature_size] along the runs; returns a kv_fence_tail."""
-        assert self.local_heads == self.total_kv_heads, "prefill stages hold every head"
         rows = torch.nn.functional.pad(
             hidden.to(self.buffer.dtype), (0, self._row_width - hidden.shape[1])
-        ).view(hidden.shape[0], self.local_heads, _PACKING, self.lanes)
+        ).view(hidden.shape[0], self.total_kv_heads, _PACKING, self.lanes)
+        if self.local_heads != self.total_kv_heads:
+            # A tensor-parallel prefill keeps its own heads' slices of each row.
+            end = self._head_start + self.local_heads
+            rows = rows[:, self._head_start : end].contiguous()
         if self.buffer.device.type == "tpu":
             # HBM-to-HBM DMAs: a hidden row is too wide for kv_row_write's VMEM staging.
             if self._span_write is None:
