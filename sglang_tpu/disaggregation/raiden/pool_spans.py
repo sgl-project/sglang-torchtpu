@@ -266,12 +266,17 @@ def fanout_spans(
     page_shards: dict | None = None,
     page_stripes: dict | None = None,
     start: int = 0,
+    stripe: tuple[int, int] | None = None,
 ) -> list[Any]:
     """Pages of pools without a kv-head axis, for every rank of a
     ``dst_attn_tp``-wide consumer: each rank holds every such page, or for a
     kind in ``page_shards`` (ranks per split) its share, or for a kind in
     ``page_stripes`` (DCP size) whole pages striped round-robin by page index
-    across ranks ``rank % stripes``."""
+    across ranks ``rank % stripes``. ``stripe`` as for source_spans: of a
+    producer whose workers all hold every page, worker ``i % workers`` sends
+    page ``i`` to each consumer rank that holds it, so the workers' spans
+    together write each destination byte once."""
+    src_rank, src_workers = stripe or (0, 1)
     result = []
     for pool in pools:
         blocks = swa if is_swa_pool(pool["tag"]) else full
@@ -306,6 +311,8 @@ def fanout_spans(
                         # coverage for tpu-sync's ValidateSpanCoverage; fill with the
                         # last real page (never read by decode before being overwritten).
                         src_index = len(blocks) - 1
+                    if src_index % src_workers != src_rank:
+                        continue
                     spans.append(
                         SimpleNamespace(
                             src_block_ordinal=src_index,
@@ -346,6 +353,7 @@ def fanout_spans(
             )
             for rank in range(dst_attn_tp)
             for index in range(len(blocks))
+            if index % src_workers == src_rank
         ]
         result.append(
             SimpleNamespace(
@@ -823,13 +831,14 @@ def part_spans(
         )
     if dst_attn_tp == 1:
         return source_spans(pools, full, swa, stripe=stripe) + last
-    if stripe is not None:
-        raise ValueError(
-            "Raiden pipeline transfer moves pages from a tensor-parallel "
-            f"producer to an attention-TP 1 consumer only; got attention TP {dst_attn_tp}"
-        )
     replicated = [is_replicated_pool(pool["tag"]) for pool in pools]
     per_head = [(p, t) for p, t, r in zip(pools, tensors, replicated) if not r]
+    if stripe is not None and per_head:
+        raise ValueError(
+            "Raiden pipeline transfer stripes between a tensor-parallel "
+            "producer's ranks only pages every rank holds whole; got per-head KV "
+            f"{per_head[0][0]['tag']}"
+        )
     return (
         fanout_spans(
             [p for p, r in zip(pools, replicated) if r],
@@ -839,6 +848,7 @@ def part_spans(
             page_shards,
             page_stripes,
             start=start,
+            stripe=stripe,
         )
         + (
             head_slice_spans(

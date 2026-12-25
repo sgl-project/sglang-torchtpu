@@ -104,8 +104,8 @@ reply and is read as `state:<room>` alongside the whole read (or the closing
 read of a chunked transfer); a full prefix hit still moves it, since state
 cannot be rebuilt from cached KV. Push-resharding raises `NotImplementedError`
 for these models; the pipeline transfer moves their state from a
-tensor-parallel prefill to an attention-DP decode only (see
-"Tensor-parallel prefill to attention-DP decode").
+tensor-parallel prefill (see "Tensor-parallel prefill to attention-DP
+decode").
 
 ## Scope (v1)
 
@@ -259,8 +259,14 @@ the variable a tensor-parallel prefill keeps the pull and push paths above.
   `compute_mamba_state_slice_blocks` puts it. The bytes move by offset between
   tensors of different widths, so a worker refuses at startup a state tensor
   whose device layout does not keep a row's bytes in row-major order.
-- A tensor-parallel decode and the three overlap modes below are refused at
-  startup. A decode that already
+- The prefill also feeds a decode of its attention TP (`--tp-size 8`), with
+  decode context parallelism (`--dcp-size 8`, `SGLANG_TPU_DCP_SHARDED_INDEX=1`)
+  or without. A DCP decode holds the pages round robin, global page `g` on rank
+  `g % 8` at its stripe page `g // 8`, so prefill rank `r` sends its pages to
+  decode rank `r`; without DCP it sends them to every decode rank. The last
+  page's raw rows go to every decode rank, and each prefill rank's share of
+  the state row goes to the decode rank that holds the same heads.
+- The three overlap modes below are refused at startup. A decode that already
   holds every page of a request (a prefix cache) fails the request, since the
   state does not move without the pages.
 
