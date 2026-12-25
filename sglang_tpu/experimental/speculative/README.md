@@ -198,6 +198,9 @@ Both raiden roles serve every algorithm with the same spec flags.
   The buffer pages like the full KV pool and the KV budget counts it, which
   needs the default pool configurator (`--disable-hybrid-swa-memory` on a SWA
   model). Both ends must set the flag: it enters the Raiden layout fingerprint.
+  A hybrid GDN/KDA prefill's host KV tier (`../../hybrid_linear_hicache.py`)
+  backs the rows up and loads them back with each KV page, so a prefix reloaded
+  from host ships its own rows.
   The decode aborts a prompt longer than its largest extend bucket at admission.
   Needs the Raiden pipeline transfer; no DP attention.
 - DP attention on the decode: the decode ranks pull their own requests' KV, which

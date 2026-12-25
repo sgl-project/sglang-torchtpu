@@ -13,6 +13,9 @@ compiling at whatever shape the first batch has.
 budget_pd_hidden_pool: the KV budget does not know the PD hidden pool built after
 it (SGLANG_TPU_PD_DECODE_DRAFT_PREFILL); add its bytes per token to the default
 configurator's cell size and reject the configurators it does not size.
+price_pd_hidden_host_pool: a PD prefill's host KV tier copies that pool too, which
+HiCache auto-sizing does not count; add its device bytes, which the host mirrors
+at the ratio as it does the KV.
 reject_overlong_pd_draft_prompt: the decode's draft prompt pass takes a whole
 prompt in one extend bucket; abort a longer one at admission, before its KV transfer.
 Upstream seam issue: not filed (local prototype). Before proposing upstream,
@@ -485,6 +488,16 @@ def budget_pd_hidden_pool(result, kvc):
     return result
 
 
+def price_pd_hidden_host_pool(result, params, draft_plan) -> int:
+    """Count the PD hidden pool in the device bytes HiCache auto-sizing mirrors."""
+    del params, draft_plan
+    from sglang_tpu.experimental.speculative.pd_hidden_pool import (
+        pd_hidden_host_pools,
+    )
+
+    return result + sum(pool.buffer.nbytes for pool in pd_hidden_host_pools())
+
+
 def reject_overlong_pd_draft_prompt(original, queue, req) -> bool:
     """Abort just a prompt longer than the decode's draft prompt pass takes, before
     its KV transfer, instead of raising in the decode loop."""
@@ -556,6 +569,11 @@ def hook_specs():
         (
             "sglang.srt.model_executor.pool_configurator.create_memory_pool_configurator",
             budget_pd_hidden_pool,
+            HookType.AFTER,
+        ),
+        (
+            "sglang.srt.mem_cache.hicache_auto_size._estimate_hicache_bytes",
+            price_pd_hidden_host_pool,
             HookType.AFTER,
         ),
         (
