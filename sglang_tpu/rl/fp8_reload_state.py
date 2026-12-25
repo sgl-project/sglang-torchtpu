@@ -99,6 +99,29 @@ def record_reload_shapes(layer: torch.nn.Module, names: tuple[str, ...]) -> None
     }
 
 
+def _release_old_buffer(layer: torch.nn.Module, param: Parameter) -> None:
+    """Free ``param``'s post-processed buffer before its reload buffer is allocated.
+
+    torch_tpu frees lazily, so rebinding alone keeps the old and new buffers live
+    together until the next device read. The values are not needed: every
+    restored weight is reloaded in full (``raise_if_reload_left_sentinels``).
+    Storage another tensor of this layer still uses is left alone.
+    """
+    old = param.data
+    param.data = torch.empty(0, dtype=old.dtype, device=old.device)
+    storage = old.untyped_storage()
+    ptr = storage.data_ptr()
+    if ptr == 0:
+        return
+    in_use = (
+        t.untyped_storage().data_ptr() == ptr
+        for t in (*layer.parameters(), *layer.buffers())
+        if t is not param
+    )
+    if not any(in_use):
+        storage.resize_(0)
+
+
 def restore_reload_params(layer: torch.nn.Module) -> None:
     """Give each recorded Parameter its checkpoint shape back before an online RL reload.
 
@@ -111,6 +134,7 @@ def restore_reload_params(layer: torch.nn.Module) -> None:
         if not isinstance(param, Parameter):
             param = parked.pop(name)
             setattr(layer, name, param)
+        _release_old_buffer(layer, param)
         if name.endswith("weight"):
             param.data = _new_reload_weight_buffer(
                 layer, name, shape, dtype, param.device

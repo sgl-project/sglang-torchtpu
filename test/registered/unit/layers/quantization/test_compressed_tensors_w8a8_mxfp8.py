@@ -18,7 +18,10 @@ from types import SimpleNamespace  # noqa: E402
 from unittest import mock  # noqa: E402
 
 import torch  # noqa: E402
-from compressed_tensors.quantization import QuantizationArgs  # noqa: E402
+from compressed_tensors.quantization import (  # noqa: E402
+    QuantizationArgs,
+    QuantizationStrategy,
+)
 
 from sglang.srt.arg_groups.choices import FP8_GEMM_RUNNER_BACKEND_CHOICES  # noqa: E402
 from sglang.srt.layers.quantization import fp8_utils  # noqa: E402
@@ -32,6 +35,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (  # noqa:
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (  # noqa: E402
     compressed_tensors_w8a8_mxfp8 as schemes_mxfp8,
 )
+from sglang.srt.platforms.interface import SRTPlatform  # noqa: E402
 from sglang.srt.runtime_context import override_platform  # noqa: E402
 
 LINEAR_LAYER = "Linear"
@@ -376,6 +380,69 @@ class TestExplicitXpuScaledMmBackend(CustomTestCase):
             fp8_utils.dispatch_w8a8_block_fp8_linear(weight_block_size=[128, 128])
         with self.assertRaises(RuntimeError):
             fp8_utils.resolve_mxfp8_dense_gemm_backend()
+
+
+class TestPlatformBlockFp8Linear(CustomTestCase):
+    """SRTPlatform.get_w8a8_block_fp8_linear_fn ahead of --fp8-gemm-backend."""
+
+    def test_platform_linear_wins_over_the_gemm_backend(self):
+        asked = []
+
+        def platform_linear(*args, **kwargs):
+            raise AssertionError("dispatch must not call the linear")
+
+        class _Platform(SRTPlatform):
+            def get_w8a8_block_fp8_linear_fn(
+                self, *, weight_block_size, act_scale_ue8m0
+            ):
+                asked.append((weight_block_size, act_scale_ue8m0))
+                return platform_linear
+
+        with (
+            mock.patch.object(fp8_utils, "current_platform", _Platform()),
+            mock.patch.object(fp8_utils, "get_fp8_gemm_runner_backend") as backend,
+        ):
+            linear = fp8_utils.dispatch_w8a8_block_fp8_linear(
+                weight_block_size=[128, 128], act_scale_ue8m0=True
+            )
+
+        self.assertIs(linear, platform_linear)
+        self.assertEqual(asked, [([128, 128], True)])
+        backend.assert_not_called()
+
+    def test_base_platform_keeps_the_built_in_dispatch(self):
+        with (
+            mock.patch.object(fp8_utils, "current_platform", SRTPlatform()),
+            mock.patch.object(
+                fp8_utils, "get_fp8_gemm_runner_backend", side_effect=LookupError
+            ),
+        ):
+            with self.assertRaises(LookupError):
+                fp8_utils.dispatch_w8a8_block_fp8_linear(weight_block_size=[128, 128])
+
+    def test_compressed_tensors_propagates_block_size_to_platform_and_builtin(self):
+        asked = []
+
+        class _Platform(SRTPlatform):
+            def get_w8a8_block_fp8_linear_fn(
+                self, *, weight_block_size, act_scale_ue8m0
+            ):
+                asked.append((weight_block_size, act_scale_ue8m0))
+                return None
+
+        block_args = QuantizationArgs(
+            strategy=QuantizationStrategy.BLOCK, block_structure=[128, 128]
+        )
+        with (
+            mock.patch.object(fp8_utils, "current_platform", _Platform()),
+            mock.patch.object(
+                fp8_utils, "get_fp8_gemm_runner_backend", side_effect=LookupError
+            ),
+        ):
+            with self.assertRaises(LookupError):
+                CompressedTensorsW8A8Fp8(block_args, False)
+
+        self.assertEqual(asked, [([128, 128], False)])
 
 
 class TestXpuMxfp8ScaledMmOperands(CustomTestCase):

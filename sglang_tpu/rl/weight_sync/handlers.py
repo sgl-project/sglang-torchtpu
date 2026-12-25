@@ -16,6 +16,7 @@ from sglang.srt.utils.network import get_local_ip_auto
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
     TpuSyncReceiver,
+    agree_across_tp,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,8 @@ def init_receiver(
         context.state.pop(_RECEIVER_KEY, None)
         prev.shutdown()
 
+    tp_device_group = parallel.tp_group.device_group if context.tp_size > 1 else None
+    tp_cpu_group = parallel.tp_group.cpu_group if context.tp_size > 1 else None
     runner = _target_runner(context)
     context.state[_RECEIVER_KEY] = TpuSyncReceiver(
         model=runner.model,
@@ -88,6 +91,8 @@ def init_receiver(
         bind_ip=payload.get("bind_ip")
         or os.environ.get("POD_IP")
         or get_local_ip_auto(),
+        tp_device_group=tp_device_group,
+        tp_cpu_group=tp_cpu_group,
         release_staging_hbm=bool(payload.get("release_staging_hbm", True)),
         transfer_timeout_s=float(
             payload.get("transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S)
@@ -120,14 +125,34 @@ def install(
     identity preservation, and online channelwise FP8 reload (#2431).
     """
     receiver: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)
+    local_exc: Exception | None = None
     if receiver is None:
-        raise RuntimeError(
+        local_exc = RuntimeError(
             "tpu_sync.install requires tpu_sync.init_receiver to run first"
         )
-    raw_timeout = payload.get("timeout_s")
+    if context.tp_size > 1:
+        # Sync before receive_weights() runs its own tp_cpu_group collective so a
+        # missing receiver cannot misalign _agree_across_tp_ranks().
+        counts = agree_across_tp(
+            get_parallel().tp_group.cpu_group,
+            tp_size=context.tp_size,
+            tp_rank=context.tp_rank,
+            local_error=local_exc,
+            action="tpu_sync.install",
+            state=-1 if receiver is None else receiver.tp_gathered_count,
+        )
+        if len(set(counts)) != 1:
+            raise RuntimeError(
+                "Skipping tpu_sync.install because TP ranks disagree on "
+                f"tp_gathered_count: {counts}"
+            )
+    elif local_exc is not None:
+        raise local_exc
+
+    assert receiver is not None
     return receiver.receive_weights(
         sync_uuid=payload.get("sync_uuid"),
-        timeout_s=None if raw_timeout is None else float(raw_timeout),
+        timeout_s=payload.get("timeout_s"),
     )
 
 

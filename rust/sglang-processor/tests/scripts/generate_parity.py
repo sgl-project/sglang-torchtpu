@@ -80,6 +80,7 @@ def serving_chat(model, path, revision, config, tokenizer, tool_call_parser):
         processor=None,
         model_path=path,
         model_config=SimpleNamespace(is_multimodal=False, hf_config=hf_config),
+        serves_media=lambda: False,
     )
     server.template_manager = TemplateManager()
     server.template_manager.load_chat_template(server.tokenizer_manager, None, model)

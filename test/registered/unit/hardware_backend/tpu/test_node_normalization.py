@@ -415,6 +415,7 @@ class TestAutomaticTopologyLaunch(unittest.TestCase):
         # Opt-out is covered by test_cli_flag_defaults_on_and_opt_out_...: it
         # leaves the launch inputs untouched before the Engine sees them.
         from sglang.srt.entrypoints import engine
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
 
         class ReachedSchedulerLaunch(Exception):
             pass
@@ -437,6 +438,7 @@ class TestAutomaticTopologyLaunch(unittest.TestCase):
         try:
             with (
                 patch.dict(os.environ),
+                patch.object(engine, "current_platform", TpuSRTPlatform()),
                 patch.object(type(args), "resolve_once"),
                 patch.object(type(args), "check_server_args"),
                 patch.object(engine, "configure_logger"),

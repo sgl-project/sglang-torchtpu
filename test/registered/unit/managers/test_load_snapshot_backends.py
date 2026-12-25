@@ -3,10 +3,13 @@
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
+
+import zmq
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.load_snapshot import (
@@ -258,10 +261,58 @@ class TestZmqRoundTrip(CustomTestCase):
         ipc_path = addr[len("ipc://") :]
         reader = ZmqShmLoadSnapshotReader(addr, shm_path, dp_size=1)
         self.assertTrue(os.path.exists(ipc_path))
+        self.assertTrue(reader._thread.is_alive())
         reader.close()
+        self.assertFalse(reader._thread.is_alive())
         self.assertFalse(os.path.exists(ipc_path))
         if os.path.exists(shm_path):
             os.unlink(shm_path)
+
+    def test_idle_owner_still_populates_shm(self):
+        """Snapshots reach SHM even when the ZMQ owner never calls read()."""
+        shm_path = _temp_path()
+        addr = _ipc_addr()
+        owner = ZmqShmLoadSnapshotReader(addr, shm_path, dp_size=2)
+        shm_only = ShmLoadSnapshotReader(shm_path, dp_size=2)
+        writer = ZmqLoadSnapshotWriter(addr, dp_size=2, dp_rank=0)
+        try:
+            _warmup_zmq([writer], shm_only)
+
+            writer.write(LoadSnapshot(dp_rank=0, token_usage=0.0, timestamp=42.0))
+
+            load = _read_until(
+                lambda: shm_only.read(0),
+                lambda snap: snap is not None and snap.timestamp == 42.0,
+            )
+            self.assertEqual(load.token_usage, 0.0)
+        finally:
+            writer.close()
+            shm_only.close()
+            owner.close()
+            if os.path.exists(shm_path):
+                os.unlink(shm_path)
+
+    def test_context_term_stops_pump_thread(self):
+        """Terminating the zmq context exits the pump thread without deadlocking."""
+        shm_path = _temp_path()
+        addr = _ipc_addr()
+        ctx = zmq.Context()
+        try:
+            with mock.patch.object(zmq.Context, "instance", return_value=ctx):
+                reader = ZmqShmLoadSnapshotReader(addr, shm_path, dp_size=1)
+            self.assertTrue(reader._thread.is_alive())
+            # ctx.term() blocks until every socket on ctx is closed; if _run()
+            # does not break on zmq.ETERM, this deadlocks.
+            term_thread = threading.Thread(target=ctx.term, daemon=True)
+            term_thread.start()
+            term_thread.join(timeout=2.0)
+            self.assertFalse(term_thread.is_alive(), "ctx.term() deadlocked on ETERM")
+            reader._thread.join(timeout=2.0)
+            self.assertFalse(reader._thread.is_alive())
+            reader.close()
+        finally:
+            if os.path.exists(shm_path):
+                os.unlink(shm_path)
 
 
 class TestFactoryFunctions(CustomTestCase):

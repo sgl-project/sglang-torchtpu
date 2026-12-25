@@ -39,6 +39,7 @@ from sglang_tpu.compilation.pp_proxy_pytree import (
     register_pp_proxy_pytree,
     unflatten_pp_proxy,
 )
+from sglang_tpu.pp_wave import pp_transfer_rows
 
 _HIDDEN = 16
 
@@ -454,6 +455,26 @@ class TestShimProxyCheck(CustomTestCase):
         self.assertEqual(fitted.tensors["hidden_states"].shape[0], 8)
         with self.assertRaises(ValueError):
             _fit_pp_proxy_rows(_proxy(8), None, _forward_batch(16))
+
+    def test_the_model_sets_the_rows_a_stage_hands_on(self):
+        """A model whose TP ranks each hand on their share of the rows
+        (``pp_transfer_rows``) takes that many under the buffered hand-off."""
+        with patch.object(
+            decoder_compile_policy.tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF,
+            "get",
+            return_value=True,
+        ):
+            fitted = _fit_pp_proxy_rows(
+                _proxy(4), torch.zeros(8), None, transfer_rows=lambda rows: rows // 2
+            )
+            self.assertEqual(fitted.tensors["hidden_states"].shape[0], 4)
+            with self.assertRaisesRegex(ValueError, "8 rows"):
+                _fit_pp_proxy_rows(
+                    _proxy(8), torch.zeros(8), None, transfer_rows=lambda r: r // 2
+                )
+        self.assertEqual(pp_transfer_rows(SimpleNamespace(), 8), 8)
+        model = SimpleNamespace(pp_transfer_rows=lambda rows: rows // 2)
+        self.assertEqual(pp_transfer_rows(model, 8), 4)
 
     def test_longer_proxy_is_trimmed_to_the_padded_batch(self):
         """The ICI wave delivers activations at the largest token bucket; a

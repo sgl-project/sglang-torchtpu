@@ -1241,11 +1241,9 @@ class OpenAIServingChat(OpenAIServingBase):
 
         return None
 
-    def _validate_media_content(self, request: ChatCompletionRequest) -> str | None:
-        if self.tokenizer_manager.model_config.is_multimodal:
-            return None
-
-        media_type = next(
+    @staticmethod
+    def _first_media_type(request: ChatCompletionRequest) -> str | None:
+        return next(
             (
                 part.type
                 for message in request.messages
@@ -1255,7 +1253,24 @@ class OpenAIServingChat(OpenAIServingBase):
             ),
             None,
         )
-        if media_type is None:
+
+    def _renders_as_multimodal(self, request: ChatCompletionRequest) -> bool:
+        """Whether to render the request as for a multimodal model: always on a
+        multimodal model; on a text-only one when the request carries media its
+        tokenizer manager serves (it gets the media's token ids elsewhere)."""
+        if self.tokenizer_manager.model_config.is_multimodal:
+            return True
+        return (
+            self._first_media_type(request) is not None
+            and self.tokenizer_manager.serves_media()
+        )
+
+    def _validate_media_content(self, request: ChatCompletionRequest) -> str | None:
+        if self.tokenizer_manager.model_config.is_multimodal:
+            return None
+
+        media_type = self._first_media_type(request)
+        if media_type is None or self.tokenizer_manager.serves_media():
             return None
 
         return (
@@ -1373,7 +1388,9 @@ class OpenAIServingChat(OpenAIServingBase):
                     "Please set stream=false when using return_meta_info=true."
                 )
 
-        is_multimodal = self.tokenizer_manager.model_config.is_multimodal
+        # A text-only model whose manager serves media renders this request's
+        # media parts as a multimodal model would.
+        is_multimodal = self._renders_as_multimodal(request)
 
         # Process messages and apply chat template
         processed_messages = self._process_messages(request, is_multimodal)

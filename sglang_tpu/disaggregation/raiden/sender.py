@@ -27,7 +27,14 @@ from sglang_tpu.disaggregation.raiden.chunk_plan import (
     chunk_pull_window,
     whole_pull_registration,
 )
-from sglang_tpu.disaggregation.raiden.common import _tcp_endpoint, logger
+from sglang_tpu.disaggregation.raiden.common import (
+    _tcp_endpoint,
+    discard_trace_meta_locked,
+    is_profiler_enabled,
+    logger,
+    record_trace_meta_locked,
+    trace_transfer_span,
+)
 from sglang_tpu.disaggregation.raiden.serde import (
     Blocks,
     Chunk,
@@ -605,8 +612,18 @@ class RaidenSenderMixin:
             if room in self._aborted:
                 return
             self._send_reads.setdefault(room, set()).add(req_id)
+            if is_profiler_enabled():
+                record_trace_meta_locked(self, req_id, uuid, len(block_ids))
         try:
-            accepted = bool(engine.register_read(req_id, uuid, block_ids))
+            with trace_transfer_span(
+                self,
+                "KV_Cache_Prefill_Register_Blocks",
+                room=room,
+                req_id=req_id,
+                uuid=uuid,
+                num_blocks=len(block_ids),
+            ):
+                accepted = bool(engine.register_read(req_id, uuid, block_ids))
         except Exception as exc:
             with self._state_lock:
                 self._discard_sender_read_locked(room, req_id)
@@ -634,6 +651,7 @@ class RaidenSenderMixin:
     def _discard_sender_read_locked(self, room: int, req_id: str) -> None:
         # Raiden took no work for it, so it will never report the id.
         self._superseded_sender_reads.discard(req_id)
+        discard_trace_meta_locked(self, req_id)
         reads = self._send_reads.get(room)
         if reads is None:
             return
@@ -758,9 +776,11 @@ class RaidenSenderMixin:
             read_blocks = read_blocks + swa_read_blocks
             swa_read_blocks = []
         elif not read_blocks:
-            # Decode reads both engines concurrently or neither; suppress window
-            # registrations on full hits to prevent orphaned leases.
+            # Decode reads full, SWA, and draft engines concurrently or none;
+            # suppress window and draft registrations on full hits so no leases
+            # are orphaned.
             swa_read_blocks = []
+            draft_read_blocks = []
         with self._announce_lock:
             # GDN state cannot be rebuilt from cached KV, so even a full prefix
             # hit moves it.
@@ -1203,7 +1223,15 @@ class RaidenSenderMixin:
                 dst_block_ids=decode_swa_blocks,
                 live_tokens=[self.kv_args.page_size] * n,
             )
-            engine.register_active_plan(room, req, is_sender=True)
+            with trace_transfer_span(
+                self,
+                "KV_Cache_Prefill_Register_Blocks",
+                room=room,
+                req_id=swa_req_id,
+                uuid=room,
+                num_blocks=len(swa_blocks),
+            ):
+                engine.register_active_plan(room, req, is_sender=True)
             host_blocks = engine.plan_host_blocks(room, swa_blocks)
             fut = engine.d2h(swa_blocks, host_blocks, [1] * len(swa_blocks))
             deadline = self._monotonic() + self._timeout_s
@@ -1228,6 +1256,16 @@ class RaidenSenderMixin:
                         layer_idx,
                         parallelism=self._transfer_parallelism,
                     )
+            with trace_transfer_span(
+                self,
+                "KV_Cache_Prefill_Send_Complete",
+                room=room,
+                req_id=swa_req_id,
+                uuid=room,
+                num_blocks=len(swa_blocks),
+                emit_blocks=False,
+            ):
+                pass
             # INFO, not debug: this is the only evidence the window actually
             # crossed. Everything else about a hybrid reshard looks identical
             # whether or not it did, and the integration test greps for it.
@@ -1377,7 +1415,15 @@ class RaidenSenderMixin:
         # receiver matches on src_block_id (the prefill device blocks it
         # learned via RESHARD_BLOCKS), which is unaffected by where the bytes
         # are staged.
-        engine.register_active_plan(uuid, req, is_sender=True)
+        with trace_transfer_span(
+            self,
+            "KV_Cache_Prefill_Register_Blocks",
+            room=room,
+            req_id=req_id,
+            uuid=uuid,
+            num_blocks=len(prefill_blocks),
+        ):
+            engine.register_active_plan(uuid, req, is_sender=True)
         fut = None
         try:
             host_blocks = engine.plan_host_blocks(uuid, prefill_blocks)
@@ -1413,6 +1459,16 @@ class RaidenSenderMixin:
                         layer_idx,
                         parallelism=self._transfer_parallelism,
                     )
+            with trace_transfer_span(
+                self,
+                "KV_Cache_Prefill_Send_Complete",
+                room=room,
+                req_id=req_id,
+                uuid=uuid,
+                num_blocks=len(prefill_blocks),
+                emit_blocks=False,
+            ):
+                pass
         finally:
             # Frees the plan's staging on the sender; the receiver's is freed
             # when its upload completes. A copy that timed out but is still
@@ -1670,6 +1726,13 @@ class RaidenKVSender(CommonKVSender):
             self.conclude_state = KVPoll.Failed
         self.clear()
         raise KVTransferError(self.bootstrap_room, reason)
+
+    def peek_failure_exception(self) -> KVTransferError:
+        with self.kv_mgr.failure_lock:
+            reason = self.kv_mgr.failure_records.get(
+                self.bootstrap_room, "Raiden send failed"
+            )
+        return KVTransferError(self.bootstrap_room, reason)
 
     def clear(self) -> None:
         mark_cleared = getattr(self.kv_mgr, "mark_room_cleared", None)
