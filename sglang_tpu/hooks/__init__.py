@@ -708,6 +708,18 @@ def _collect_runtime_hooks() -> list[tuple[str, object, HookType]]:
 
         hooks.extend(decode_admission_pacing_hooks())
 
+    if (
+        envs.SGLANG_TPU_SINGLEHOST_P90_SHADOW.get()
+        or envs.SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS.get() > 0.0
+        or envs.SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U.get() > 0.0
+        or envs.SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE.get()
+    ) and not envs.SGLANG_TPU_SINGLEHOST_KILL_SWITCH.get():
+        from sglang_tpu.hooks.singlehost_p90_pacing import (
+            hook_specs as singlehost_p90_pacing_hooks,
+        )
+
+        hooks.extend(singlehost_p90_pacing_hooks())
+
     if envs.SGLANG_TPU_PREFILL_EARLY_STREAM_HEADERS.get():
         from sglang_tpu.hooks.prefill_streaming_headers import (
             hook_specs as prefill_streaming_headers_hooks,

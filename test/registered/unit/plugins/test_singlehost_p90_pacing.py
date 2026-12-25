@@ -1,0 +1,1276 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for the single-host TPU7x P90-P50 Band-Pass pacing hooks."""
+
+from __future__ import annotations
+
+import ast
+import logging
+import time
+from contextlib import ExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from sglang.srt.plugins.hook_registry import HookType
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu.envs import envs
+from sglang_tpu.hooks import singlehost_p90_pacing as p90_mod
+from sglang_tpu.hooks.singlehost_p90_pacing import (
+    SingleHostP90Config,
+    hook_specs,
+    make_hicache_events_h2d_gate,
+    make_iso_prefill_pacer,
+    make_lookahead_load_back_gate,
+    make_stratz_arm_hook,
+    make_stratz_defer_hook,
+    parse_linear_decode_coeffs,
+    predict_decode_step_ms,
+    predict_prefill_batch_ms,
+    predict_prefill_step_ms,
+    score_iso_candidate,
+)
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class _FakeWaitingQueue(list):
+    """Minimal WaitingQueue test double exposing ``.reorder(...)``."""
+
+    def reorder(self, items: list[Any]) -> None:
+        self[:] = list(items)
+
+
+def _make_req(
+    rid: str,
+    prompt_len: int,
+    output_len: int = 0,
+    *,
+    prefix_len: int = 0,
+    extend_len: int = 0,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        rid=rid,
+        origin_input_ids=[0] * prompt_len,
+        output_ids=[0] * output_len,
+        prefix_len=prefix_len,
+        extend_len=extend_len,
+        extend_input_len=extend_len,
+    )
+
+
+def _make_batch(
+    reqs: list[Any],
+    *,
+    is_extend: bool = False,
+    is_prefill_only: bool = False,
+    batch_is_full: bool = False,
+    extend_num_tokens: int | None = None,
+    prefix_lens: list[int] | None = None,
+    extend_lens: list[int] | None = None,
+) -> SimpleNamespace:
+    fm = SimpleNamespace(
+        is_extend=lambda: is_extend,
+        is_decode=lambda: not is_extend,
+    )
+    batch = SimpleNamespace(
+        reqs=list(reqs),
+        forward_mode=fm,
+        is_extend_in_batch=is_extend,
+        is_prefill_only=is_prefill_only,
+        batch_is_full=batch_is_full,
+        extend_num_tokens=extend_num_tokens,
+        prefix_lens=prefix_lens,
+        extend_lens=extend_lens,
+    )
+    batch.batch_size = lambda: len(batch.reqs)
+    batch.is_empty = lambda: len(batch.reqs) == 0
+    return batch
+
+
+def _make_scheduler(
+    *,
+    max_running_requests: int = 20,
+    waiting: list[Any] | None = None,
+    running_batch: Any = None,
+    chunked_req: Any = None,
+    pdi: int = 64,
+    pdi_rem: int = 0,
+    tp_rank: int = 0,
+    pp_rank: int = 0,
+    policy: Any = None,
+    scheduler_extension: Any = None,
+    tree_cache: Any = None,
+    kv_free_fence: Any = None,
+    require_mlp_sync: bool = False,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        max_running_requests=max_running_requests,
+        waiting_queue=_FakeWaitingQueue(waiting or []),
+        running_batch=running_batch,
+        chunked_req=chunked_req,
+        prefill_decode_interval=pdi,
+        _prefill_decode_interval_remaining=pdi_rem,
+        tp_rank=tp_rank,
+        pp_rank=pp_rank,
+        policy=policy,
+        scheduler_extension=scheduler_extension,
+        tree_cache=tree_cache,
+        kv_free_fence=kv_free_fence,
+        require_mlp_sync=require_mlp_sync,
+        enable_priority_preemption=False,
+        is_hybrid_swa=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Default-off, hook registration, composition, and zero wall-clock checks
+# ---------------------------------------------------------------------------
+
+
+def test_default_off_registers_zero_hooks():
+    assert SingleHostP90Config.from_envs().is_active() is False
+    assert hook_specs() == []
+
+    from sglang_tpu.hooks import _collect_runtime_hooks
+
+    runtime_hooks = _collect_runtime_hooks()
+    p90_names = {
+        getattr(fn, "__name__", "")
+        for _, fn, _ in runtime_hooks
+        if "singlehost_p90" in getattr(fn, "__name__", "")
+    }
+    assert p90_names == set()
+
+
+@pytest.mark.parametrize(
+    ("env_overrides", "expected_suffixes"),
+    [
+        (
+            {"SGLANG_TPU_SINGLEHOST_P90_SHADOW": True},
+            {"_arm_prefill_decode_interval", "_get_new_batch_prefill_raw"},
+        ),
+        (
+            {"SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS": 15.0},
+            {"_arm_prefill_decode_interval", "_get_new_batch_prefill_raw"},
+        ),
+        (
+            {"SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U": 0.20},
+            {"_arm_prefill_decode_interval", "_should_defer_prefill"},
+        ),
+        (
+            {
+                "SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS": 14.5,
+                "SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U": 0.20,
+                "SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE": True,
+            },
+            {
+                "_arm_prefill_decode_interval",
+                "_get_new_batch_prefill_raw",
+                "_should_defer_prefill",
+                "_process_hicache_events",
+                "load_back",
+            },
+        ),
+        (
+            {
+                "SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS": 14.5,
+                "SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U": 0.20,
+                "SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE": True,
+                "SGLANG_TPU_SINGLEHOST_KILL_SWITCH": True,
+            },
+            set(),
+        ),
+    ],
+)
+def test_hook_specs_registers_expected_targets(
+    env_overrides: dict[str, Any], expected_suffixes: set[str]
+):
+    with ExitStack() as stack:
+        for name, val in env_overrides.items():
+            stack.enter_context(getattr(envs, name).override(val))
+        specs = hook_specs()
+        assert all(ht is HookType.AROUND for _, _, ht in specs)
+        suffixes = {target.rsplit(".", 1)[-1] for target, _, _ in specs}
+        assert suffixes == expected_suffixes
+
+
+def test_collect_runtime_hooks_composes_cleanly_with_other_hooks():
+    from sglang_tpu.hooks import _collect_runtime_hooks
+
+    with ExitStack() as stack:
+        stack.enter_context(envs.SGLANG_TPU_SINGLEHOST_P90_SHADOW.override(True))
+        stack.enter_context(envs.SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS.override(14.5))
+        stack.enter_context(envs.SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U.override(0.20))
+        stack.enter_context(
+            envs.SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE.override(True)
+        )
+        stack.enter_context(envs.SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP.override(1))
+        stack.enter_context(envs.SGLANG_TPU_DECODE_STALL_LOG_MS.override(250))
+        specs = _collect_runtime_hooks()
+
+    around_targets = [t for t, _, ht in specs if ht is HookType.AROUND]
+    assert len(around_targets) == len(set(around_targets))
+    assert (
+        "sglang.srt.managers.scheduler.Scheduler._get_new_batch_prefill_raw"
+        in around_targets
+    )
+    assert (
+        "sglang.srt.managers.scheduler.Scheduler._should_defer_prefill"
+        in around_targets
+    )
+
+
+def test_module_has_zero_wall_clock_imports_or_calls():
+    src = Path(p90_mod.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "time", (
+                    "Wall-clock `time` import forbidden in TP8 hook"
+                )
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != "time", (
+                "Wall-clock `time` import forbidden in TP8 hook"
+            )
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in {
+                "monotonic",
+                "monotonic_ns",
+                "perf_counter",
+                "perf_counter_ns",
+            }, f"Forbidden wall-clock attribute {node.attr!r} in TP8 hook"
+
+
+# ---------------------------------------------------------------------------
+# 2. Analytical T_hat_dec and T_hat_pre step-time models
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("bs", "sigma_ctx", "expected_ms"),
+    [
+        (0, 500_000, 0.0),
+        (1, 0, 4.95),
+        (6, 0, 10.40),
+        (8, 680_000, 10.23 + 1.25 + 7 * 0.03 + 1.65 * 0.68),
+        (10, 1_000_000, 11.36 + 1.25 + 9 * 0.03 + 1.65 * 1.0),
+        (23, 0, (15.90 + 16.48) / 2.0 + 1.25 + 22 * 0.03),
+        (40, 1_000_000, (10.38 + 0.255 * 40) + 1.25 + 39 * 0.03 + 1.65),
+    ],
+)
+def test_predict_decode_step_ms_v12_14_calibration(
+    bs: int, sigma_ctx: int, expected_ms: float
+):
+    assert predict_decode_step_ms(bs, sigma_ctx) == pytest.approx(expected_ms, rel=1e-6)
+
+
+def test_predict_decode_step_ms_linear_override_and_validation():
+    cfg = SingleHostP90Config(
+        dec_linear_coeffs=parse_linear_decode_coeffs("5.0, 0.75, 2.0"),
+        dec_scale=1.1,
+    )
+    assert predict_decode_step_ms(8, 1_500_000, cfg=cfg) == pytest.approx(
+        (5.0 + 0.75 * 8 + 2.0 * 1.5) * 1.1
+    )
+    assert parse_linear_decode_coeffs("") is None
+    with pytest.raises(ValueError):
+        parse_linear_decode_coeffs("5.0,0.75")
+    with pytest.raises(ValueError):
+        parse_linear_decode_coeffs("5.0,nan,2.0")
+
+
+@pytest.mark.parametrize(
+    ("extend_tokens", "prefix_len", "expected_lin"),
+    [
+        (512, 64_000, 35.1),
+        (4096, 124_000, 98.9),
+        (8192, 120_000, 171.8),
+        (12288, 100_000, 171.8 + 4096 * ((171.8 - 98.9) / 4096.0)),
+    ],
+)
+def test_predict_prefill_step_ms_wave1c_buckets(
+    extend_tokens: int, prefix_len: int, expected_lin: float
+):
+    expected_attn = 0.85e-7 * (prefix_len * extend_tokens + 0.5 * extend_tokens**2)
+    expected = expected_lin + expected_attn + 4.0
+    assert predict_prefill_step_ms(
+        extend_tokens,
+        prefix_lens=[prefix_len],
+        extend_lens=[extend_tokens],
+    ) == pytest.approx(expected, rel=1e-6)
+
+    batch = _make_batch(
+        [_make_req("p0", prefix_len + extend_tokens)],
+        is_extend=True,
+        extend_num_tokens=extend_tokens,
+        prefix_lens=[prefix_len],
+        extend_lens=[extend_tokens],
+    )
+    assert predict_prefill_batch_ms(batch) == pytest.approx(expected, rel=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 3. Safety invariants: chunked_req, empty running_batch, health checks
+# ---------------------------------------------------------------------------
+
+
+def test_chunked_req_never_deferred_or_clamped():
+    cfg = SingleHostP90Config(iso_t_hi_ms=14.0, iso_t_hard_ms=15.0)
+    pacer = make_iso_prefill_pacer(cfg)
+
+    # Running batch already far above T_hard (12 reqs * 200k = 2.4M -> ~17.8 ms).
+    running = _make_batch([_make_req(f"r{i}", 200_000) for i in range(12)])
+    chunked = _make_req("chunk_in_flight", 150_000)
+    w0 = _make_req("w0", 120_000)
+    w1 = _make_req("w1", 20_000)
+    sched = _make_scheduler(
+        max_running_requests=20,
+        waiting=[w0, w1],
+        running_batch=running,
+        chunked_req=chunked,
+    )
+
+    observed = {}
+
+    def orig(s, prefill_delayer_single_pass=None, running_batch=None):
+        observed["max_running"] = s.max_running_requests
+        observed["waiting_rids"] = [r.rid for r in s.waiting_queue]
+        return _make_batch([chunked], is_extend=True), running_batch
+
+    ret, out_running = pacer(orig, sched, None, running)
+    assert ret is not None and ret.reqs == [chunked]
+    assert out_running is running
+    assert observed["max_running"] == 20
+    assert observed["waiting_rids"] == ["w0", "w1"]
+
+
+def test_empty_running_batch_passes_through_for_oversize_prompt():
+    cfg = SingleHostP90Config(iso_t_hi_ms=14.0, iso_t_hard_ms=15.0)
+    pacer = make_iso_prefill_pacer(cfg)
+
+    running = _make_batch([])
+    giant = _make_req("giant", 8_000_000)  # T_hat(1, 8M) = 18.15 ms > T_hard
+    sched = _make_scheduler(
+        max_running_requests=20,
+        waiting=[giant],
+        running_batch=running,
+    )
+    called = []
+
+    def orig(s, prefill_delayer_single_pass=None, running_batch=None):
+        called.append(s.max_running_requests)
+        return _make_batch([giant], is_extend=True), running_batch
+
+    ret, _ = pacer(orig, sched, None, running)
+    assert called == [20]
+    assert ret is not None and ret.reqs == [giant]
+
+
+def test_health_check_probe_not_blocked_when_users_deferred():
+    cfg = SingleHostP90Config(iso_t_hi_ms=14.0, iso_t_hard_ms=15.0)
+    pacer = make_iso_prefill_pacer(cfg)
+
+    running = _make_batch([_make_req(f"r{i}", 200_000) for i in range(12)])
+    user_req = _make_req("u0", 200_000)
+    probe = _make_req("HEALTH_CHECK_REQUEST_0", 8)
+    sched = _make_scheduler(
+        max_running_requests=20,
+        waiting=[user_req, probe],
+        running_batch=running,
+    )
+
+    observed = {}
+
+    def orig(s, prefill_delayer_single_pass=None, running_batch=None):
+        observed["max_running"] = s.max_running_requests
+        observed["head_rid"] = s.waiting_queue[0].rid
+        return _make_batch([s.waiting_queue.pop(0)], is_extend=True), running_batch
+
+    ret, _ = pacer(orig, sched, None, running)
+    assert observed["head_rid"] == "HEALTH_CHECK_REQUEST_0"
+    assert observed["max_running"] == 13  # 12 running + 1 probe, user blocked
+    assert ret is not None and [r.rid for r in ret.reqs] == ["HEALTH_CHECK_REQUEST_0"]
+    assert sched.max_running_requests == 20
+
+
+# ---------------------------------------------------------------------------
+# 4. Kill-switch immediate bypass
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("via_env", [False, True])
+def test_kill_switch_bypasses_all_hooks(via_env: bool):
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=14.0,
+        stratz_duty_u=0.20,
+        defer_h2d_during_decode=True,
+        kill_switch=not via_env,
+    )
+    pacer = make_iso_prefill_pacer(cfg)
+    arm_hook = make_stratz_arm_hook(cfg)
+    defer_hook = make_stratz_defer_hook(cfg)
+    events_gate = make_hicache_events_h2d_gate(cfg)
+    load_gate = make_lookahead_load_back_gate(cfg)
+
+    running = _make_batch([_make_req(f"r{i}", 200_000) for i in range(12)])
+    cache = SimpleNamespace(_tpu_singlehost_defer_speculative_h2d=True)
+    sched = _make_scheduler(
+        max_running_requests=20,
+        waiting=[_make_req("u0", 200_000)],
+        running_batch=running,
+        tree_cache=cache,
+        pdi_rem=3,
+    )
+
+    with ExitStack() as stack:
+        if via_env:
+            stack.enter_context(envs.SGLANG_TPU_SINGLEHOST_KILL_SWITCH.override(True))
+
+        # Prefill raw passes straight through even though running >> T_hard.
+        prefill_called = []
+
+        def orig_prefill(s, prefill_delayer_single_pass=None, running_batch=None):
+            prefill_called.append(s.max_running_requests)
+            return "prefill_batch", running_batch
+
+        assert pacer(orig_prefill, sched, None, running) == ("prefill_batch", running)
+        assert prefill_called == [20]
+        assert cache._tpu_singlehost_defer_speculative_h2d is False
+
+        # Arm hook passes through without arming Strategy Z debt.
+        ext = _make_batch(
+            [_make_req("e0", 128_000)],
+            is_extend=True,
+            prefix_lens=[124_000],
+            extend_lens=[4096],
+        )
+        arm_called = []
+        arm_hook(lambda s, b: arm_called.append(b), sched, ext)
+        assert arm_called == [ext]
+        assert getattr(sched, "_tpu_stratz_debt_ms", 0.0) == 0.0
+
+        # Defer hook passes straight through to native original_fn.
+        assert defer_hook(lambda s, rb: True, sched, running) is True
+        assert defer_hook(lambda s, rb: False, sched, running) is False
+
+        # H2D gates pass straight through untouched.
+        retry_seen = []
+        events_gate(
+            lambda s, should_retry_storage_prefetch=True: retry_seen.append(
+                should_retry_storage_prefetch
+            ),
+            sched,
+            True,
+        )
+        assert retry_seen == [True]
+
+        cache._tpu_singlehost_defer_speculative_h2d = True
+        assert (
+            load_gate(
+                lambda c, nid, mem_quota=None, req=None: True,
+                cache,
+                42,
+                mem_quota=1024,
+                req=None,
+            )
+            is True
+        )
+
+
+# ---------------------------------------------------------------------------
+# 5. Stage 1 Iso-Step-Time Band-Pass ceiling, context complementarity & restore
+# ---------------------------------------------------------------------------
+
+
+def test_iso_bandpass_picks_short_complement_under_high_ctx_and_pins_policy():
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=15.0,
+        iso_t_mid_ms=14.2,
+        iso_t_hard_ms=16.5,
+        iso_queue_slope_ms=0.0,
+        iso_slack_alpha=0.15,
+    )
+    pacer = make_iso_prefill_pacer(cfg)
+
+    # bs=8, sigma_ctx=1.2M -> T_curr = 10.23 + 1.46 + 1.98 = 13.67 ms.
+    # Next step bs=9 base+draft = 10.97 + 1.49 = 12.46 ms.
+    # - huge (600k): 12.46 + 1.65*1.80 = 15.43 ms > 15.0 (rejected)
+    # - med  (300k): 12.46 + 1.65*1.50 = 14.935 ms (fits, > T_mid)
+    # - short( 40k): 12.46 + 1.65*1.24 = 14.506 ms (fits, closest to T_mid -> WINS!)
+    running = _make_batch([_make_req(f"r{i}", 150_000) for i in range(8)])
+    huge = _make_req("huge", 600_000)
+    med = _make_req("med", 300_000)
+    short = _make_req("short", 40_000)
+
+    # Policy that intentionally puts `huge` first (e.g. LPM) to verify pinning.
+    policy_calls = []
+    policy = SimpleNamespace(
+        _bounded_active=False,
+        calc_priority=lambda w, *a, **kw: (
+            policy_calls.append(len(list(w))),
+            sorted(list(w), key=lambda r: -len(r.origin_input_ids)),
+        )[1],
+    )
+
+    # Verify PrefillAdder prefill_max_requests cap via scheduler_extension.
+    captured_adder_cap = []
+
+    class _DummyAdder:
+        def __init__(self, *, prefill_max_requests=None):
+            captured_adder_cap.append(prefill_max_requests)
+            self.prefill_max_requests = prefill_max_requests
+
+    sched_ext = SimpleNamespace(
+        prefill_adder_options=lambda base_cls, **kw: (base_cls, {})
+    )
+    sched = _make_scheduler(
+        max_running_requests=20,
+        waiting=[huge, med, short],
+        running_batch=running,
+        policy=policy,
+        scheduler_extension=sched_ext,
+    )
+
+    observed = {}
+
+    def orig(s, prefill_delayer_single_pass=None, running_batch=None):
+        s.waiting_queue.reorder(s.policy.calc_priority(s.waiting_queue, running_batch))
+        adder_cls, _ = s.scheduler_extension.prefill_adder_options(_DummyAdder)
+        adder = adder_cls(prefill_max_requests=None)
+        observed["max_running"] = s.max_running_requests
+        observed["ordered_rids"] = [r.rid for r in s.waiting_queue]
+        admitted = [s.waiting_queue.pop(0) for _ in range(adder.prefill_max_requests)]
+        return _make_batch(admitted, is_extend=True), running_batch
+
+    ret, _ = pacer(orig, sched, None, running)
+    assert policy_calls == [3]  # orig calc_priority still ran!
+    assert captured_adder_cap == [1]  # only 1 request fits <= T_eff!
+    assert observed["max_running"] == 9  # 8 running + 1 chosen
+    assert observed["ordered_rids"][0] == "short"
+    assert ret is not None and [r.rid for r in ret.reqs] == ["short"]
+    # Clean restoration after call.
+    assert sched.max_running_requests == 20
+    assert sched.policy.calc_priority is policy.calc_priority
+
+
+def test_iso_bandpass_picks_longer_complement_under_light_batch():
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=15.0,
+        iso_t_mid_ms=14.2,
+        iso_t_hard_ms=16.5,
+        iso_queue_slope_ms=0.0,
+        iso_slack_alpha=0.15,
+    )
+    pacer = make_iso_prefill_pacer(cfg)
+
+    # Light batch: bs=4, sigma_ctx=120k -> T_curr = 8.44 ms << T_mid=14.2 ms.
+    # For bs=5 (base+draft = 9.37 ms):
+    # - short (20k) -> 9.60 ms (dist to 14.2 = 4.60 ms)
+    # - long (400k) -> 10.23 ms (dist to 14.2 = 3.97 ms -> WINS as complement!)
+    running = _make_batch([_make_req(f"r{i}", 30_000) for i in range(4)])
+    short = _make_req("short", 20_000)
+    long_req = _make_req("long", 400_000)
+    sched = _make_scheduler(
+        max_running_requests=5,  # 1 free slot
+        waiting=[short, long_req],
+        running_batch=running,
+    )
+
+    def orig(s, prefill_delayer_single_pass=None, running_batch=None):
+        return _make_batch([s.waiting_queue.pop(0)], is_extend=True), running_batch
+
+    ret, _ = pacer(orig, sched, None, running)
+    assert ret is not None and [r.rid for r in ret.reqs] == ["long"]
+
+
+def test_iso_bandpass_defers_when_t_hat_ge_t_eff_and_restores_on_exception():
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=14.5,
+        iso_t_mid_ms=13.8,
+        iso_t_hard_ms=16.0,
+        iso_queue_slope_ms=0.0,
+    )
+    pacer = make_iso_prefill_pacer(cfg)
+
+    # bs=11, sigma_ctx=1.1M -> T_curr = 11.89 + 1.55 + 1.815 = 15.255 ms >= 14.5
+    heavy_running = _make_batch([_make_req(f"r{i}", 100_000) for i in range(11)])
+    sched = _make_scheduler(
+        max_running_requests=20,
+        waiting=[_make_req("w0", 20_000)],
+        running_batch=heavy_running,
+    )
+    orig_called = False
+
+    def should_not_run(*a, **kw):
+        nonlocal orig_called
+        orig_called = True
+        return None, heavy_running
+
+    ret, out_rb = pacer(should_not_run, sched, None, heavy_running)
+    assert ret is None and out_rb is heavy_running
+    assert orig_called is False
+
+    # Exception restoration test on an admitting call.
+    light_running = _make_batch([_make_req(f"r{i}", 50_000) for i in range(6)])
+    orig_calc = lambda w, *a, **kw: list(w)
+    policy = SimpleNamespace(_bounded_active=False, calc_priority=orig_calc)
+    orig_opts = lambda cls, **kw: (cls, {})
+    sched_ext = SimpleNamespace(prefill_adder_options=orig_opts)
+    sched2 = _make_scheduler(
+        max_running_requests=20,
+        waiting=[_make_req("w0", 50_000)],
+        running_batch=light_running,
+        policy=policy,
+        scheduler_extension=sched_ext,
+    )
+
+    def failing(s, prefill_delayer_single_pass=None, running_batch=None):
+        assert s.max_running_requests == 7
+        raise RuntimeError("injected prefill error")
+
+    with pytest.raises(RuntimeError, match="injected prefill error"):
+        pacer(failing, sched2, None, light_running)
+
+    assert sched2.max_running_requests == 20
+    assert sched2.policy.calc_priority is orig_calc
+    assert sched2.scheduler_extension.prefill_adder_options is orig_opts
+
+
+@pytest.mark.parametrize(
+    ("extra_queued", "expect_admit"),
+    [
+        (0, False),  # q_len=1 -> T_eff = 14.525 < 14.94 -> defer
+        (
+            20,
+            True,
+        ),  # q_len=21 -> T_eff = min(15.5, 14.5 + 0.525) = 15.025 >= 14.94 -> admit
+    ],
+)
+def test_iso_queue_adaptive_t_eff(extra_queued: int, expect_admit: bool):
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=14.5,
+        iso_t_mid_ms=13.8,
+        iso_t_hard_ms=15.5,
+        iso_queue_slope_ms=0.025,
+    )
+    pacer = make_iso_prefill_pacer(cfg)
+
+    # bs=8, sigma=1.2M -> T_curr=13.67 ms; adding 300k gives bs=9, 1.5M -> T_after=14.935 ms.
+    running = _make_batch([_make_req(f"r{i}", 150_000) for i in range(8)])
+    waiting = [_make_req(f"w{i}", 300_000) for i in range(1 + extra_queued)]
+    sched = _make_scheduler(
+        max_running_requests=20, waiting=waiting, running_batch=running
+    )
+
+    def orig(s, prefill_delayer_single_pass=None, running_batch=None):
+        return _make_batch([s.waiting_queue.pop(0)], is_extend=True), running_batch
+
+    ret, _ = pacer(orig, sched, None, running)
+    assert (ret is not None) is expect_admit
+
+
+def test_score_iso_candidate_continuous_aging_and_complementarity():
+    # Continuous at T_mid=14.2: zero jump across the boundary.
+    left = score_iso_candidate(
+        age_steps=0, max_wait_steps=2800, t_after_ms=14.1999, t_mid_ms=14.2, alpha=0.15
+    )
+    mid = score_iso_candidate(
+        age_steps=0, max_wait_steps=2800, t_after_ms=14.2, t_mid_ms=14.2, alpha=0.15
+    )
+    right = score_iso_candidate(
+        age_steps=0, max_wait_steps=2800, t_after_ms=14.2001, t_mid_ms=14.2, alpha=0.15
+    )
+    assert abs(left - mid) < 1e-4
+    assert abs(right - mid) < 1e-4
+
+    # Overshooting T_mid by +0.4 ms is penalized 2x harder than undershooting by -0.4 ms.
+    below = score_iso_candidate(
+        age_steps=0, max_wait_steps=2800, t_after_ms=13.8, t_mid_ms=14.2, alpha=0.15
+    )
+    above = score_iso_candidate(
+        age_steps=0, max_wait_steps=2800, t_after_ms=14.6, t_mid_ms=14.2, alpha=0.15
+    )
+    assert below > above
+
+    # Smooth aging: an older candidate (age=600) with slightly higher T_after (14.8)
+    # smoothly overtakes a brand-new ideal-fit candidate (age=0, T_after=14.2) well
+    # before the 2800-step max_wait horizon.
+    aged_med = score_iso_candidate(
+        age_steps=600, max_wait_steps=2800, t_after_ms=14.8, t_mid_ms=14.2, alpha=0.15
+    )
+    fresh_ideal = score_iso_candidate(
+        age_steps=0, max_wait_steps=2800, t_after_ms=14.2, t_mid_ms=14.2, alpha=0.15
+    )
+    assert aged_med > fresh_ideal
+
+
+# ---------------------------------------------------------------------------
+# 6. Anti-cliff aging guard (max_wait_steps, aged_cadence_steps, T_hard)
+# ---------------------------------------------------------------------------
+
+
+def test_aging_cliff_guard_cadence_and_t_hard_bound():
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=14.5,
+        iso_t_mid_ms=13.8,
+        iso_t_hard_ms=15.5,
+        iso_max_wait_steps=50,
+        iso_aged_cadence_steps=10,
+        iso_queue_slope_ms=0.0,
+    )
+    pacer = make_iso_prefill_pacer(cfg)
+    arm_hook = make_stratz_arm_hook(cfg)
+
+    # Running batch: bs=8, sigma=1.2M (T_curr=13.67 ms).
+    # Candidate a0/a1/a2: 300k each -> bs=9, 1.5M -> T_after=14.935 ms (in (T_eff=14.5, T_hard=15.5]).
+    # Candidate too_big: 900k -> bs=9, 2.1M -> T_after=15.925 ms (> T_hard=15.5!).
+    running = _make_batch([_make_req(f"r{i}", 150_000) for i in range(8)])
+    a0 = _make_req("a0", 300_000)
+    a1 = _make_req("a1", 300_000)
+    a2 = _make_req("a2", 300_000)
+    sched = _make_scheduler(
+        max_running_requests=20,
+        waiting=[a0, a1, a2],
+        running_batch=running,
+    )
+
+    def orig_admit(s, prefill_delayer_single_pass=None, running_batch=None):
+        admitted = [s.waiting_queue.pop(0)]
+        return _make_batch(admitted, is_extend=True), running_batch
+
+    # Advance 49 decode steps: none aged yet -> all deferred (14.935 > 14.5).
+    for _ in range(49):
+        arm_hook(lambda s, b: None, sched, running)
+    ret, _ = pacer(orig_admit, sched, None, running)
+    assert ret is None
+
+    # Step 50: all 3 reach age == 50 >= max_wait_steps, but strictly ONE admits!
+    arm_hook(lambda s, b: None, sched, running)
+
+    # First verify a failed admission (NO_TOKEN -> returns None) does NOT burn cadence!
+    ret_fail, _ = pacer(lambda s, **kw: (None, running), sched, None, running)
+    assert ret_fail is None
+    assert sched._tpu_singlehost_p90_state.last_aged_admit_step is None
+
+    # Now real admission succeeds for strictly 1 aged request (a0).
+    ret1, _ = pacer(orig_admit, sched, None, running)
+    assert ret1 is not None and [r.rid for r in ret1.reqs] == ["a0"]
+    assert len(sched.waiting_queue) == 2
+
+    # Next 9 decode steps: cadence cooldown blocks a1/a2 (zero burst!).
+    for _ in range(9):
+        arm_hook(lambda s, b: None, sched, running)
+        ret_cool, _ = pacer(orig_admit, sched, None, running)
+        assert ret_cool is None
+
+    # 10th decode step since a0: cadence allows strictly 1 more aged request (a1).
+    arm_hook(lambda s, b: None, sched, running)
+    ret2, _ = pacer(orig_admit, sched, None, running)
+    assert ret2 is not None and [r.rid for r in ret2.reqs] == ["a1"]
+
+    # Now test T_hard ceiling: an aged request exceeding T_hard is NEVER admitted
+    # while running_bs > 0, and holds fresh newcomers until running_batch drains.
+    too_big = _make_req("too_big", 900_000)
+    sched_hard = _make_scheduler(
+        max_running_requests=20,
+        waiting=[too_big],
+        running_batch=running,
+    )
+    for _ in range(55):
+        arm_hook(lambda s, b: None, sched_hard, running)
+    # Append a fresh newcomer (age == 0) that would fit <= T_eff on its own.
+    sched_hard.waiting_queue.append(_make_req("short_new", 20_000))
+    ret_block, _ = pacer(orig_admit, sched_hard, None, running)
+    assert ret_block is None  # T_after(too_big)=15.925 > T_hard=15.5 -> held!
+
+    # Drain running_batch to bs=6, sigma=900k -> T_after(7, 1.8M) = 14.15 <= T_hard.
+    drained = _make_batch(running.reqs[:6])
+    ret_admit, _ = pacer(orig_admit, sched_hard, None, drained)
+    assert ret_admit is not None and [r.rid for r in ret_admit.reqs] == ["too_big"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Stage 2 Strategy Z deterministic duty cycle + Band-Pass B_lo floor
+# ---------------------------------------------------------------------------
+
+
+def test_stratz_duty_arming_and_full_decode_accumulation():
+    cfg = SingleHostP90Config(
+        stratz_duty_u=0.20,
+        stratz_min_bs=6,
+        stratz_refill_min_ms=180.0,
+    )
+    arm_hook = make_stratz_arm_hook(cfg)
+    defer_hook = make_stratz_defer_hook(cfg)
+
+    # Extend chunk: 4096 tokens @ 124k prefix -> T_pre = 146.78 ms, u=0.20 -> debt = 4 * T_pre.
+    ext = _make_batch(
+        [_make_req("p0", 128_096)],
+        is_extend=True,
+        extend_num_tokens=4096,
+        prefix_lens=[124_000],
+        extend_lens=[4096],
+    )
+    expected_t_pre = predict_prefill_batch_ms(ext, cfg=cfg)
+    expected_debt = expected_t_pre * (1.0 - 0.20) / 0.20
+
+    running = _make_batch([_make_req(f"r{i}", 100_000) for i in range(8)])
+    sched = _make_scheduler(running_batch=running, pdi=64, pdi_rem=64)
+
+    arm_hook(lambda s, b: None, sched, ext)
+    assert sched._tpu_stratz_debt_ms == pytest.approx(expected_debt, rel=1e-6)
+    assert sched._tpu_stratz_accum_ms == 0.0
+
+    step_ms = predict_decode_step_ms(8, 800_000, cfg=cfg)
+    expected_steps = int(expected_debt // step_ms) + (
+        1 if (expected_debt % step_ms) > 0 else 0
+    )
+    native_called = []
+
+    deferred = 0
+    while defer_hook(lambda s, rb: (native_called.append(1), True)[1], sched, running):
+        deferred += 1
+        assert deferred <= expected_steps + 2
+
+    assert deferred == expected_steps
+    assert native_called == []  # Strategy Z replaced native PDI cleanly
+    assert sched._tpu_stratz_debt_ms == 0.0
+    assert sched._prefill_decode_interval_remaining == 0
+
+
+def test_stratz_bandpass_min_bs_refill_floor_respects_refill_min_ms():
+    cfg = SingleHostP90Config(
+        stratz_duty_u=0.20,
+        stratz_min_bs=6,
+        stratz_refill_min_ms=180.0,
+    )
+    arm_hook = make_stratz_arm_hook(cfg)
+    defer_hook = make_stratz_defer_hook(cfg)
+
+    ext = _make_batch(
+        [_make_req("p0", 128_096)],
+        is_extend=True,
+        extend_num_tokens=4096,
+        prefix_lens=[124_000],
+        extend_lens=[4096],
+    )
+    # bs=4 < B_lo=6, sigma=400k -> T_dec(4, 400k) = 6.90 + 1.34 + 0.66 = 8.90 ms.
+    # Full debt is ~587 ms (~66 steps), but early B_lo refill fires right after
+    # accum_ms >= 180.0 ms (21 steps = 186.9 ms), and NEVER at step 0 (no pdi=0 burst!).
+    small_running = _make_batch([_make_req(f"r{i}", 100_000) for i in range(4)])
+    sched = _make_scheduler(running_batch=small_running)
+
+    arm_hook(lambda s, b: None, sched, ext)
+    full_debt = sched._tpu_stratz_debt_ms
+    step_ms = predict_decode_step_ms(4, 400_000, cfg=cfg)
+    assert full_debt > 400.0
+
+    # Must NOT refill before refill_min_ms.
+    steps = 0
+    while defer_hook(lambda s, rb: True, sched, small_running):
+        steps += 1
+        if steps < 20:
+            assert sched._tpu_stratz_accum_ms < 180.0
+
+    assert steps == int(180.0 // step_ms) + 1  # 21 steps -> 186.9 ms >= 180.0 ms
+    assert steps * step_ms >= 180.0
+    assert (steps - 1) * step_ms < 180.0
+    assert sched._tpu_singlehost_p90_state.stratz_refill_count == 1
+    assert sched._tpu_stratz_debt_ms == 0.0
+
+
+@pytest.mark.parametrize("is_prefill_only", [False, True])
+def test_stratz_clears_debt_immediately_when_nothing_decodes(is_prefill_only: bool):
+    cfg = SingleHostP90Config(stratz_duty_u=0.20, stratz_min_bs=6)
+    arm_hook = make_stratz_arm_hook(cfg)
+    defer_hook = make_stratz_defer_hook(cfg)
+
+    ext = _make_batch(
+        [_make_req("p0", 64_000)],
+        is_extend=True,
+        prefix_lens=[60_000],
+        extend_lens=[4096],
+    )
+    batch = (
+        _make_batch([_make_req("r0", 10_000)], is_prefill_only=True)
+        if is_prefill_only
+        else _make_batch([])
+    )
+    sched = _make_scheduler(running_batch=batch)
+    arm_hook(lambda s, b: None, sched, ext)
+    assert sched._tpu_stratz_debt_ms > 0.0
+    assert defer_hook(lambda s, rb: True, sched, batch) is False
+    assert sched._tpu_stratz_debt_ms == 0.0
+
+
+def test_stratz_dp_sync_empty_local_batch_terminates_deterministically():
+    cfg = SingleHostP90Config(stratz_duty_u=0.50, stratz_min_bs=0)
+    arm_hook = make_stratz_arm_hook(cfg)
+    defer_hook = make_stratz_defer_hook(cfg)
+
+    ext = _make_batch(
+        [_make_req("p0", 1024)],
+        is_extend=True,
+        prefix_lens=[0],
+        extend_lens=[512],
+    )
+    empty = _make_batch([])
+    sched = _make_scheduler(running_batch=empty, require_mlp_sync=True)
+    arm_hook(lambda s, b: None, sched, ext)
+
+    steps = 0
+    while defer_hook(lambda s, rb: True, sched, empty):
+        steps += 1
+        assert steps < 100
+    assert steps > 0
+    assert sched._tpu_stratz_debt_ms == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 8. H2D defer gating (storage retries, speculative lookahead, overlap fence)
+# ---------------------------------------------------------------------------
+
+
+def test_h2d_storage_prefetch_retry_gated_only_during_decode_window():
+    cfg = SingleHostP90Config(
+        stratz_duty_u=0.20,
+        stratz_min_bs=6,
+        stratz_refill_min_ms=180.0,
+        defer_h2d_during_decode=True,
+    )
+    arm_hook = make_stratz_arm_hook(cfg)
+    events_gate = make_hicache_events_h2d_gate(cfg)
+
+    running = _make_batch([_make_req(f"r{i}", 50_000) for i in range(8)])
+    sched = _make_scheduler(running_batch=running, pdi_rem=0)
+    observed: list[bool] = []
+
+    def orig_events(s, should_retry_storage_prefetch=True):
+        observed.append(should_retry_storage_prefetch)
+
+    # Prefill window (no debt, pdi_rem==0): retry allowed.
+    events_gate(orig_events, sched, True)
+    assert observed[-1] is True
+
+    # Arm Strategy Z debt -> active decode window -> retry deferred, but
+    # original_fn (containing check_hicache_events collectives!) STILL runs!
+    ext = _make_batch(
+        [_make_req("p0", 64_000)],
+        is_extend=True,
+        prefix_lens=[60_000],
+        extend_lens=[4096],
+    )
+    arm_hook(lambda s, b: None, sched, ext)
+    events_gate(orig_events, sched, True)
+    assert observed[-1] is False
+    assert sched._tpu_singlehost_p90_state.h2d_storage_retry_defer_count == 1
+
+    # On the exact Strategy Z prefill-ready step (accum >= debt), retries must
+    # unblock BEFORE _should_defer_prefill runs so L3 retries never starve when
+    # extend immediately re-arms debt.
+    sched._tpu_singlehost_p90_state.stratz_accum_ms = (
+        sched._tpu_singlehost_p90_state.stratz_debt_ms
+    )
+    events_gate(orig_events, sched, True)
+    assert observed[-1] is True
+
+    # Also unblock on B_lo early-refill boundary (bs < 6 and accum >= 180 ms).
+    sched._tpu_singlehost_p90_state.stratz_accum_ms = 180.0
+    sched.running_batch = _make_batch([_make_req(f"s{i}", 50_000) for i in range(4)])
+    events_gate(orig_events, sched, True)
+    assert observed[-1] is True
+
+    # Still deferred if bs < 6 but accum < 180 ms (refill_min_ms guard).
+    sched._tpu_singlehost_p90_state.stratz_accum_ms = 100.0
+    events_gate(orig_events, sched, True)
+    assert observed[-1] is False
+
+    # Empty running_batch -> never defers storage retries.
+    sched.running_batch = _make_batch([])
+    events_gate(orig_events, sched, True)
+    assert observed[-1] is True
+
+
+def test_h2d_lookahead_load_back_gated_while_admitted_loads_pass():
+    cfg = SingleHostP90Config(defer_h2d_during_decode=True)
+    arm_hook = make_stratz_arm_hook(cfg)
+    load_gate = make_lookahead_load_back_gate(cfg)
+
+    cache = SimpleNamespace()
+    running = _make_batch([_make_req("r0", 50_000)])
+    sched = _make_scheduler(running_batch=running, tree_cache=cache)
+
+    calls: list[Any] = []
+
+    def orig_load_back(c, node_id, mem_quota=None, req=None):
+        calls.append((node_id, req))
+        return True
+
+    # Decode step stamps defer_speculative_h2d = True on tree_cache.
+    arm_hook(lambda s, b: None, sched, running)
+    assert getattr(cache, "_tpu_singlehost_defer_speculative_h2d") is True
+
+    # Speculative lookahead (req=None) is suppressed.
+    assert load_gate(orig_load_back, cache, 7, mem_quota=4096, req=None) is False
+    assert calls == []
+    assert sched._tpu_singlehost_p90_state.h2d_lookahead_defer_count == 1
+
+    # Admitted batch load (req is not None) ALWAYS succeeds.
+    req_obj = _make_req("admitted", 64_000)
+    assert load_gate(orig_load_back, cache, 7, mem_quota=4096, req=req_obj) is True
+    assert calls == [(7, req_obj)]
+
+    # When running_batch is empty (pure prefill warmup), lookahead is allowed.
+    sched.running_batch = _make_batch([])
+    arm_hook(lambda s, b: None, sched, None)
+    assert load_gate(orig_load_back, cache, 8, mem_quota=4096, req=None) is True
+    assert calls[-1] == (8, None)
+
+
+@pytest.mark.parametrize("has_host_load", [False, True])
+def test_h2d_overlap_decode_fence_syncs_only_when_load_queue_nonempty(
+    has_host_load: bool,
+):
+    cfg = SingleHostP90Config(defer_h2d_during_decode=True)
+    arm_hook = make_stratz_arm_hook(cfg)
+    pacer = make_iso_prefill_pacer(cfg)
+
+    events: list[str] = []
+    fence = SimpleNamespace(wait_for_in_flight=lambda: events.append("fence_wait"))
+    controller = SimpleNamespace(load_queue=["pending_h2d"] if has_host_load else [])
+    orig_ready = lambda: (events.append("start_loading"), 1)[1]
+    cache = SimpleNamespace(
+        cache_controller=controller,
+        ready_to_load_host_cache=orig_ready,
+    )
+    running = _make_batch([_make_req("r0", 50_000)])
+    sched = _make_scheduler(
+        running_batch=running,
+        waiting=[_make_req("w0", 40_000)],
+        tree_cache=cache,
+        kv_free_fence=fence,
+    )
+
+    # Prior step was decode -> last_step_was_decode == True.
+    arm_hook(lambda s, b: None, sched, running)
+
+    def orig_prefill(s, prefill_delayer_single_pass=None, running_batch=None):
+        s.tree_cache.ready_to_load_host_cache()
+        return _make_batch([s.waiting_queue.pop(0)], is_extend=True), running_batch
+
+    pacer(orig_prefill, sched, None, running)
+    if has_host_load:
+        assert events == ["fence_wait", "start_loading"]
+        assert sched._tpu_singlehost_p90_state.h2d_fence_sync_count == 1
+    else:
+        assert events == ["start_loading"]
+        assert sched._tpu_singlehost_p90_state.h2d_fence_sync_count == 0
+    # Wrapped method cleanly restored.
+    assert cache.ready_to_load_host_cache is orig_ready
+
+
+# ---------------------------------------------------------------------------
+# 9. Stage 0 Shadow telemetry (TP0-only, zero scheduling mutation)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tp_rank,expect_log", [(0, True), (3, False)])
+def test_stage0_shadow_emits_tp0_telemetry_without_altering_scheduling(
+    caplog: pytest.LogCaptureFixture, tp_rank: int, expect_log: bool
+):
+    cfg = SingleHostP90Config(shadow=True, shadow_log_every_steps=5)
+    pacer = make_iso_prefill_pacer(cfg)
+    arm_hook = make_stratz_arm_hook(cfg)
+
+    # Even with very heavy batch, Stage 0 shadow NEVER defers or reorders.
+    running = _make_batch([_make_req(f"r{i}", 250_000) for i in range(12)])
+    w0 = _make_req("heavy_first", 500_000)
+    w1 = _make_req("light_second", 10_000)
+    sched = _make_scheduler(
+        max_running_requests=20,
+        waiting=[w0, w1],
+        running_batch=running,
+        tp_rank=tp_rank,
+    )
+
+    observed = {}
+
+    def orig_prefill(s, prefill_delayer_single_pass=None, running_batch=None):
+        observed["max_running"] = s.max_running_requests
+        observed["order"] = [r.rid for r in s.waiting_queue]
+        return None, running_batch
+
+    pacer(orig_prefill, sched, None, running)
+    assert observed["max_running"] == 20
+    assert observed["order"] == ["heavy_first", "light_second"]
+
+    with caplog.at_level(logging.INFO, logger=p90_mod.__name__):
+        for _ in range(5):
+            arm_hook(lambda s, b: None, sched, running)
+
+    shadow_lines = [
+        rec.getMessage()
+        for rec in caplog.records
+        if "singlehost_p90_pacing[shadow]" in rec.getMessage()
+    ]
+    assert bool(shadow_lines) is expect_log
+    if expect_log:
+        line = shadow_lines[0]
+        assert "bs=12" in line
+        assert "sigma_ctx=3000000" in line
+        assert "q_len=2" in line
+        assert "age_steps_max=5" in line
+        assert "decision_hash=" in line
+
+
+# ---------------------------------------------------------------------------
+# 10. TP8 rank-determinism proof under skewed system clocks (240 steps)
+# ---------------------------------------------------------------------------
+
+
+def test_tp8_rank_determinism_under_skewed_clocks(monkeypatch: pytest.MonkeyPatch):
+    """Two independent Scheduler instances running an identical 240-step mixed
+    request stream under wildly skewed ``time.monotonic`` / ``time.time``
+    clocks must produce 100% identical scheduling decisions at every step."""
+
+    def _run_trace(rank: int, clock_offset: float, clock_rate: float) -> list[tuple]:
+        cfg = SingleHostP90Config(
+            shadow=True,
+            shadow_log_every_steps=60,
+            iso_t_hi_ms=14.5,
+            iso_t_mid_ms=13.8,
+            iso_t_hard_ms=16.0,
+            iso_max_wait_steps=35,
+            iso_aged_cadence_steps=8,
+            iso_queue_slope_ms=0.025,
+            iso_slack_alpha=0.15,
+            stratz_duty_u=0.20,
+            stratz_min_bs=6,
+            stratz_refill_min_ms=150.0,
+            defer_h2d_during_decode=True,
+        )
+        pacer = make_iso_prefill_pacer(cfg)
+        arm_hook = make_stratz_arm_hook(cfg)
+        defer_hook = make_stratz_defer_hook(cfg)
+        events_gate = make_hicache_events_h2d_gate(cfg)
+
+        tick = 0
+
+        def _skewed_clock() -> float:
+            nonlocal tick
+            tick += 1
+            return clock_offset + tick * clock_rate
+
+        monkeypatch.setattr(time, "monotonic", _skewed_clock)
+        monkeypatch.setattr(time, "time", _skewed_clock)
+
+        running = _make_batch([])
+        cache = SimpleNamespace()
+        sched = _make_scheduler(
+            max_running_requests=20,
+            waiting=[],
+            running_batch=running,
+            tp_rank=rank,
+            tree_cache=cache,
+        )
+
+        # Deterministic synthetic workload: varied prompt lengths & completions.
+        prompt_lens = [32_000, 180_000, 64_000, 320_000, 16_000, 240_000, 96_000]
+        next_rid = 0
+        trace: list[tuple] = []
+
+        def orig_prefill(s, prefill_delayer_single_pass=None, running_batch=None):
+            cap = max(0, s.max_running_requests - running_batch.batch_size())
+            admitted = []
+            while cap > 0 and s.waiting_queue:
+                admitted.append(s.waiting_queue.pop(0))
+                cap -= 1
+            if not admitted:
+                return None, running_batch
+            ext_lens = [min(4096, len(r.origin_input_ids)) for r in admitted]
+            pre_lens = [
+                max(0, len(r.origin_input_ids) - q) for r, q in zip(admitted, ext_lens)
+            ]
+            return (
+                _make_batch(
+                    admitted,
+                    is_extend=True,
+                    extend_num_tokens=sum(ext_lens),
+                    prefix_lens=pre_lens,
+                    extend_lens=ext_lens,
+                ),
+                running_batch,
+            )
+
+        for step in range(240):
+            # Inject deterministic arrivals every 3 steps.
+            if step % 3 == 0 and len(sched.waiting_queue) < 28:
+                plen = prompt_lens[next_rid % len(prompt_lens)]
+                sched.waiting_queue.append(_make_req(f"req_{next_rid}", plen))
+                next_rid += 1
+            if step % 17 == 0 and len(sched.waiting_queue) < 28:
+                sched.waiting_queue.append(_make_req(f"req_{next_rid}", 420_000))
+                next_rid += 1
+
+            retry_flags: list[bool] = []
+            events_gate(
+                lambda s, should_retry_storage_prefetch=True: retry_flags.append(
+                    should_retry_storage_prefetch
+                ),
+                sched,
+                True,
+            )
+
+            deferred = defer_hook(lambda s, rb: False, sched, running)
+            if deferred:
+                new_batch = None
+            else:
+                new_batch, running = pacer(orig_prefill, sched, None, running)
+                sched.running_batch = running
+
+            if new_batch is not None:
+                chosen_batch = new_batch
+                admit_rids = tuple(r.rid for r in new_batch.reqs)
+                running.reqs.extend(new_batch.reqs)
+            elif not running.is_empty():
+                chosen_batch = running
+                admit_rids = ()
+                for r in running.reqs:
+                    r.output_ids.extend([0, 0, 0])
+                # Finish oldest request deterministically once output reaches 75 tok.
+                running.reqs = [r for r in running.reqs if len(r.output_ids) < 75]
+            else:
+                chosen_batch = None
+                admit_rids = ()
+
+            arm_hook(lambda s, b: None, sched, chosen_batch)
+
+            st = sched._tpu_singlehost_p90_state
+            ages = tuple((r.rid, st.req_age_steps(r)) for r in sched.waiting_queue)
+            trace.append(
+                (
+                    step,
+                    deferred,
+                    admit_rids,
+                    retry_flags[0],
+                    round(st.stratz_debt_ms, 9),
+                    round(st.stratz_accum_ms, 9),
+                    st.decode_steps,
+                    st.decision_hash,
+                    ages,
+                )
+            )
+        return trace
+
+    trace_rank0 = _run_trace(rank=0, clock_offset=100.0, clock_rate=0.013)
+    trace_rank7 = _run_trace(rank=7, clock_offset=987_654.321, clock_rate=17.89)
+
+    assert len(trace_rank0) == 240
+    assert trace_rank0 == trace_rank7
+    # Sanity: ensure workload actually exercised admissions, deferrals, and Strategy Z.
+    assert any(row[1] for row in trace_rank0)  # Strategy Z deferrals occurred
+    assert any(len(row[2]) > 0 for row in trace_rank0)  # Admissions occurred
+    assert trace_rank0[-1][7] != 0  # Rolling decision hash advanced
