@@ -54,6 +54,8 @@ XE_PACK = (512, 16, 32, 8)
 # XLA only offloads the second gather (xp[src[4096:]]) to SparseCore at T >= 8192
 # (61,440 rows); at T <= 4096 it runs synchronously on TensorCore, so a single launch
 # avoids the second kernel invocation and boundary-expert weight re-read.
+# The first segment is half the chunk (4096 rows at T = 8192): with more prompts in a chunk
+# the gather of the rest is longer, and a 4096-row segment no longer covers it.
 W13_SPLIT_ROWS = 4096
 W13_SPLIT_MIN_TOKENS = 8192
 # _w2_rp row buffers: a tile's row DMAs get nbuf - 1 steps (must be >= 2 so ps != slot)
@@ -64,6 +66,11 @@ W2_NBUF = 3
 # tile), static unrolled DMAs interleaved across the 16 matmul chunks avoid DMA-issue
 # loop serialization and basic-block splits inside mm(rows).
 W2_LIVE_DMA_MAX_TOKENS = 2048
+# _w2_rp reads its destination rows (slot_row, int32 [8 T + tm]) from the 1 MiB scalar
+# memory: at T = 32768 the table does not fit and at T = 24576 (788 KB) the kernel runs
+# about 6x slower. From this T on w2 runs as two calls over the halves of the sorted rows,
+# each with its half of the table, the second writing into the first one's output.
+W2_SPLIT_MIN_TOKENS = 24576
 # post-expert wsum on the w2 column pairs (rsub, rblk, unroll): 32-row sub-tiles
 # quantized directly to fp8 inside the loop (unroll=1 avoids IMEM bloat and
 # eliminates the rblk-row f32 VMEM staging buffer).
@@ -116,7 +123,7 @@ def moe_fp4(ids, tw, xe, pre, post, w13, s13, w2, s2):
         xp = _xe_pack_pallas(xe, pre, *XE_PACK)
         src = order // TOP_K
         if split_w13:
-            m0 = W13_SPLIT_ROWS
+            m0 = max(W13_SPLIT_ROWS, n // 2)
             lhs = (xp[src[:m0]], xp[src[m0:]])
         else:
             lhs = xp[src]
@@ -176,6 +183,31 @@ def moe_fp4(ids, tw, xe, pre, post, w13, s13, w2, s2):
                 live_dma=True,
             )
             wsum_slots = TOP_K
+        elif n >= W2_SPLIT_MIN_TOKENS:
+            # Rows are independent in w2 (one row DMA each), so two calls over disjoint
+            # ranges of the sorted rows give the single call's rows. Each takes the whole
+            # h (a static row offset, no slice copy), the counts inside its range and that
+            # range of slot_row (the tm entries after it are only read masked); the second
+            # writes into the first one's output. Same trailing sink slot as below.
+            assert w2_tiles[0] <= n, (w2_tiles[0], n)
+            half = m // 2
+            cum = jnp.cumsum(counts)
+            ca = jnp.clip(cum, 0, half) - jnp.clip(cum - counts, 0, half)
+            y = None
+            for c, r0 in ((ca, 0), (counts - ca, half)):
+                y = _w2_rp(
+                    h,
+                    c,
+                    w2,
+                    s2,
+                    TileSizes(*w2_tiles),
+                    slot_row[r0 : r0 + half + w2_tiles[0]],
+                    (TOP_K + 1) * n,
+                    live_dma=False,
+                    seg=(r0, half),
+                    y_prev=y,
+                )
+            wsum_slots = TOP_K + 1
         else:
             # Allocate one extra trailing slot ((TOP_K + 1) * n) as the masked-row
             # DMA sink so y.reshape(TOP_K + 1, n, he // 2) is a zero-copy view
@@ -242,7 +274,19 @@ def moe_fp8(ids, tw, xe, pre, post, w13, s13, w2, s2):
         return _wsum_pallas(y3, tw, post, rblk=WSUM_RBLK)
 
 
-def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out, *, live_dma: bool = True):
+def _w2_rp(
+    h,
+    counts,
+    w2,
+    s2,
+    tiles,
+    slot_row,
+    n_out,
+    *,
+    live_dma: bool = True,
+    seg: tuple[int, int] | None = None,
+    y_prev=None,
+):
     """The w2 gemm (gmm_v2's quantized row-scale body per 256-column chunk: same ops in the
     same order, bit-exact) with each bf16 output row repacked to u32 column pairs (word
     128 g + l = bf16 bits of y[256 g + l] | y[256 g + 128 + l] << 16) and DMAed to row
@@ -264,6 +308,12 @@ def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out, *, live_dma: bool = True):
             False (``T >= 4096``), issue ``tm`` static unrolled row DMAs interleaved across
             the ``nch`` matmul chunks inside ``mm(rows)`` so DMA starts share VLIW bundles
             with ``vmatmul`` and dead rows land in the ``tm``-row scratch tail.
+        seg: ``(r0, mr)`` to run only the sorted rows ``[r0, r0 + mr)`` of ``h`` (static DMAs
+            only; ``r0`` a multiple of the 16-row lhs sublanes): ``counts`` are then each
+            expert's rows inside the range and ``slot_row`` the range's ``mr + tm`` entries.
+            An expert that straddles a range end gets tiles in both calls.
+        y_prev: With ``seg``, the output of the call over the other rows: this call writes
+            its rows into that buffer (aliased), so the calls fill one output with no merge.
     """
     go = jnp.array([0], jnp.int32)
     vmem = G.default_vmem_limit_bytes()
@@ -304,12 +354,17 @@ def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out, *, live_dma: bool = True):
     nbuf = W2_NBUF
     assert nbuf >= 2, nbuf
     W = N // 2
-    expected_slot_shape = (M,) if live_dma else (M + tm,)
+    r0, mr = seg or (0, M)
+    expected_slot_shape = (M,) if live_dma else (mr + tm,)
     assert slot_row.shape == expected_slot_shape, slot_row.shape
     if live_dma:
         assert n_out == M, (n_out, M)
     else:
         assert n_out >= M + tm, (n_out, M, tm)
+    # A row segment starts on a 16-row sublane group of h (the lhs index map's unit), so
+    # its row groups, and every expert's tiles but a straddling one's, are the single call's.
+    assert seg is None or (not live_dma and r0 % sub == 0 and 0 < mr <= M - r0), seg
+    assert y_prev is None or seg is not None
     nd = tm
     per = -(-nd // nch)  # static row DMAs issued per column chunk when not live_dma
     sizes = G.resolve_row_sizes(t, sub)
@@ -445,12 +500,14 @@ def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out, *, live_dma: bool = True):
             pl.when(cond)(functools.partial(mm, r))
 
     def kernel(gs_ref, go_ref, *refs):
+        if y_prev is not None:  # refs[3] is y_prev: the buffer y_hbm writes
+            refs = refs[:3] + refs[4:]
         slot_ref, lhs_ref, rhs_ref, y_hbm, partial, md, obuf, sem, stg = refs
         rhs_ref = dataclasses.replace(
             rhs_ref, weight=rhs_ref.weight.bitcast(jnp.uint32)
         )
         num_gm = PG.fill_metadata(gs_ref, go_ref, md, cfgs=cfgs)
-        in_specs, _ = PG.generate_block_specs(md, cfgs)
+        in_specs, _ = PG.generate_block_specs(md, cfgs, r0)
         lhs_in = lhs_ref.reshape(-1, sub, lhs_ref.shape[-1])
         pipe = pltpu.emit_pipeline(body, grid=(1, num_gm, 1), in_specs=in_specs)
         pipe(
@@ -504,7 +561,7 @@ def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out, *, live_dma: bool = True):
                         obuf.at[q, pl.ds(0, nd)], y_hbm.at[pl.ds(0, nd)], sem.at[q]
                     ).wait()
 
-    max_num_gm = dims.size_group + pl.cdiv(M, tm) - 1
+    max_num_gm = dims.size_group + pl.cdiv(mr, tm) - 1
     md_shape = PG.MetadataRef(
         gm_id_to_group_id=pltpu.SMEM((max_num_gm,), jnp.int32),
         gm_id_to_m_offset=pltpu.SMEM((max_num_gm + 1,), jnp.int32),
@@ -522,17 +579,25 @@ def _w2_rp(h, counts, w2, s2, tiles, slot_row, n_out, *, live_dma: bool = True):
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     in_specs = [hbm, G.WeightsRef(weight=hbm, scale=hbm, bias=None)]
     ops = (counts, go, slot_row, h, G.WeightsRef(weight=w2, scale=s2, bias=None))
+    out_spec, aliases = pl.BlockSpec(memory_space=pl.ANY), {}
+    if y_prev is not None:  # as gmm_pp's out_prev: HBM, aliased onto the output
+        assert y_prev.shape == (n_out, W) and y_prev.dtype == jnp.uint32
+        aliases = {len(jax.tree.leaves(ops)): 0}
+        ops += (y_prev,)
+        in_specs.append(hbm)
+        out_spec = hbm
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((n_out, W), jnp.uint32),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
             in_specs=in_specs,
-            out_specs=pl.BlockSpec(memory_space=pl.ANY),
+            out_specs=out_spec,
             scratch_shapes=scratch,
         ),
+        input_output_aliases=aliases,
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=vmem, disable_bounds_checks=True
         ),
-        name="gmm_v2-w2rp-sc-gm2",
+        name="gmm_v2-w2rp-sc-gm2" + ("" if seg is None else f"-off{r0}"),
     )(*ops)

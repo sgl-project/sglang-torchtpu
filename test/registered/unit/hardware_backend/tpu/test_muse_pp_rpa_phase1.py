@@ -571,6 +571,7 @@ def test_pp_fp4_tile_selection_and_alignment(n_tokens, expected_w13, expected_w2
     assert w2_sizes[-1] == w2_tiles[0] and all(r % 16 == 0 for r in w2_sizes)
     assert ppexperts.W13_SPLIT_MIN_TOKENS == 8192
     assert ppexperts.W2_LIVE_DMA_MAX_TOKENS == 2048
+    assert ppexperts.W2_SPLIT_MIN_TOKENS == 24576
     assert ppstage.FUSE_OGATE_MIN_TOKENS == 4096
 
 
