@@ -439,13 +439,96 @@ def merge_argmax_pairs(
     return value[:, None], ids[:, None]
 
 
+# XLA's all-gather pays a fixed ~10 us even for a few bytes of pairs; the one-shot
+# Pallas all-gather (oneshot_collectives.py) writes each rank's pairs straight to
+# every peer. Pairs pack lane-dense into whole (8, 128) float32 tiles.
+_ONESHOT_PAIRS_MAX_BYTES = 64 * 1024
+_F32_TILE_ELEMENTS = 8 * 128
+ONESHOT_ARGMAX_RANK_BUFFER = "_tpu_oneshot_argmax_rank"
+
+
+def oneshot_argmax_rank(lm_head) -> torch.Tensor | None:
+    """The int32[1] TP-rank buffer bind_oneshot_argmax_gather put on ``lm_head``."""
+    buffers = getattr(lm_head, "_buffers", None)
+    return None if buffers is None else buffers.get(ONESHOT_ARGMAX_RANK_BUFFER)
+
+
+def bind_oneshot_argmax_gather(lm_head, group) -> bool:
+    """Let distributed_argmax gather pairs one-shot for graphs holding ``lm_head``.
+
+    Call eagerly at init, outside any trace: the rank buffer becomes an input of
+    every compiled model that owns ``lm_head`` (so one executable serves every
+    rank), and the Pallas op is built before tracing. The kernel's mesh is every
+    device, so the group must span the world in rank order.
+    """
+    if not isinstance(lm_head, torch.nn.Module):
+        return False
+    if ONESHOT_ARGMAX_RANK_BUFFER in lm_head._buffers:
+        return True
+    import torch.distributed as dist
+
+    world_size = int(group.world_size)
+    if (
+        world_size <= 1
+        or not dist.is_initialized()
+        or world_size != dist.get_world_size()
+        or int(group.rank_in_group) != dist.get_rank()
+    ):
+        return False
+    device = next(
+        (
+            t.device
+            for t in (*lm_head.parameters(), *lm_head.buffers())
+            if t.device.type == "tpu"
+        ),
+        None,
+    )
+    if device is None:
+        return False
+    from sglang_tpu.oneshot_collectives import get_oneshot_all_gather_op
+
+    get_oneshot_all_gather_op(world_size)  # build before tracing
+    lm_head.register_buffer(
+        ONESHOT_ARGMAX_RANK_BUFFER,
+        torch.tensor([int(group.rank_in_group)], dtype=torch.int32, device=device),
+        persistent=False,
+    )
+    return True
+
+
+def _oneshot_gather_pairs(
+    pairs: torch.Tensor, rank_input: torch.Tensor, world_size: int
+) -> torch.Tensor | None:
+    """[rows, 2] float32 pairs of every rank -> [world, rows, 2] by TP rank, or None."""
+    rows = pairs.shape[0]
+    n = rows * 2
+    padded = -(-n // _F32_TILE_ELEMENTS) * _F32_TILE_ELEMENTS
+    if padded * pairs.element_size() > _ONESHOT_PAIRS_MAX_BYTES:
+        return None
+    from sglang_tpu.oneshot_collectives import oneshot_all_gather
+
+    flat = pairs.contiguous().reshape(n)
+    if padded != n:
+        flat = torch.nn.functional.pad(flat, (0, padded - n))
+    out = oneshot_all_gather(
+        flat.view(padded // 128, 128), rank_input=rank_input, world_size=world_size
+    )
+    return out.view(world_size, padded)[:, :n].reshape(world_size, rows, 2)
+
+
 def distributed_argmax(
-    local_logits: torch.Tensor, shard: TpuVocabShard, *, group
+    local_logits: torch.Tensor,
+    shard: TpuVocabShard,
+    *,
+    group,
+    rank_input: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Exact global top-1 over vocab shards with no sort and no logits gather.
 
     Each rank reduces its shard to (max, lowest column); the group gathers only
-    those pairs, [world, rows, 2] float32.
+    those pairs, [world, rows, 2] float32. With ``rank_input`` (the TP rank buffer
+    from bind_oneshot_argmax_gather) the pairs go through the one-shot Pallas
+    all-gather; the gathered values are the same.
     """
     world_size = int(group.world_size)
     if not distributed_argmax_layout(shard, int(group.rank_in_group), world_size):
@@ -463,8 +546,14 @@ def distributed_argmax(
 
         gathered = gather_blocks_via_all_reduce(group, pairs)
     else:
-        gathered = group.all_gather(pairs, dim=0)
-    return merge_argmax_pairs(gathered.view(world_size, *pairs.shape), shard.width)
+        gathered = None
+        if rank_input is not None:
+            gathered = _oneshot_gather_pairs(pairs, rank_input, world_size)
+        if gathered is None:
+            gathered = group.all_gather(pairs, dim=0)
+    return merge_argmax_pairs(
+        gathered.reshape(world_size, *pairs.shape), shard.width
+    )
 
 
 def distributed_tpu_top_k(
@@ -473,13 +562,16 @@ def distributed_tpu_top_k(
     k: int,
     *,
     group,
+    rank_input: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run exact distributed TopK through the direct-HBM Pallas ring; top-1 needs no sort."""
 
     if k == 1 and distributed_argmax_layout(
         shard, int(group.rank_in_group), int(group.world_size)
     ):
-        return distributed_argmax(local_logits, shard, group=group)
+        return distributed_argmax(
+            local_logits, shard, group=group, rank_input=rank_input
+        )
 
     from sglang_tpu.kernels.distributed_topk import (
         MAX_DISTRIBUTED_TOP_K,

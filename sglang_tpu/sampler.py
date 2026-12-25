@@ -34,6 +34,7 @@ from sglang_tpu.top_k import (
     PallasDistributedTopKConfig,
     TpuVocabShard,
     distributed_tpu_top_k,
+    oneshot_argmax_rank,
     register_tpu_top_k_ops,
 )
 
@@ -255,6 +256,15 @@ def negotiate_distributed_argmax(model) -> bool:
         ),
         fallback_reason=None,
     )
+    if envs.SGLANG_TPU_MTP_ONESHOT_GATHER.get():
+        from sglang_tpu.top_k import bind_oneshot_argmax_gather
+
+        oneshot = bind_oneshot_argmax_gather(output_head, group)
+        if group.rank_in_group == 0:
+            logger.info(
+                "Distributed argmax pair gather: %s",
+                "one-shot Pallas" if oneshot else "XLA all-gather",
+            )
     return True
 
 
@@ -420,7 +430,11 @@ class TpuDistributedTopK(DistributedTopKBackend):
 
     def top_k(self, local_logits, lm_head, k, *, group):
         return distributed_tpu_top_k(
-            local_logits, TpuVocabShard.from_lm_head(lm_head), k, group=group
+            local_logits,
+            TpuVocabShard.from_lm_head(lm_head),
+            k,
+            group=group,
+            rank_input=oneshot_argmax_rank(lm_head),
         )
 
 

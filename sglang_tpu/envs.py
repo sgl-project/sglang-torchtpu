@@ -67,6 +67,10 @@ class TpuEnvs:
     # Single-token decode logits all-gathered by the one-shot Pallas kernel
     # instead of XLA's all-gather (kimi_k3/logits_gather.py); bit-identical.
     SGLANG_TPU_LOGITS_ONESHOT_GATHER = EnvBool(False)
+    # MTP draft/verify: the distributed-argmax [world, rows, 2] pair gather and
+    # the column-parallel eh_proj output gather use the one-shot Pallas
+    # all-gather instead of XLA's (TP spanning the world only); bit-identical.
+    SGLANG_TPU_MTP_ONESHOT_GATHER = EnvBool(True)
     # Kimi-K3 single-token decode: split the replicated latent down / up-proj
     # and router gate GEMVs by output columns across the ranks of a host and
     # exchange the columns inside the host (host_split_gemv.py). Needs
