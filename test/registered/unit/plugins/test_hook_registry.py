@@ -8,6 +8,8 @@ patch propagation, and edge cases.
 Run:  python -m pytest test/registered/unit/plugins/test_hook_registry.py -v
 """
 
+import importlib.abc
+import importlib.machinery
 import sys
 import types
 import uuid
@@ -358,6 +360,118 @@ class TestPatchPropagation(_HookTestCase):
 
         self.assertEqual(source_mod.orig(3), 7)
         self.assertEqual(importer_mod.orig(3), 7)
+
+    def test_class_staticmethod_classmethod_and_attr_propagate(self):
+        def orig(x):
+            return x * 2
+
+        def orig_cm(cls, x):
+            return (cls.__name__, x * 2)
+
+        source_mod, source_name = _make_module(orig=orig, orig_cm=orig_cm)
+
+        class Consumer:
+            sm = staticmethod(orig)
+            cm = classmethod(orig_cm)
+            raw = orig
+
+        importer_mod, _ = _make_module(Consumer=Consumer, orig=orig)
+
+        def add_one(fn, x):
+            return fn(x) + 1
+
+        def cm_add_one(fn, cls, x):
+            name, val = fn(cls, x)
+            return (name, val + 1)
+
+        HookRegistry.register(f"{source_name}.orig", add_one, HookType.AROUND)
+        HookRegistry.register(f"{source_name}.orig_cm", cm_add_one, HookType.AROUND)
+        HookRegistry.apply_hooks()
+
+        self.assertEqual(importer_mod.Consumer.sm(3), 7)
+        self.assertEqual(importer_mod.Consumer().sm(3), 7)
+        self.assertEqual(importer_mod.Consumer.cm(3), ("Consumer", 7))
+        self.assertEqual(importer_mod.Consumer.__dict__["raw"](3), 7)
+        self.assertEqual(importer_mod.orig(3), 7)
+
+    def test_staticmethod_propagation_handles_transitive_import_during_apply(self):
+        def target_fn(x):
+            return x + 10
+
+        uid = uuid.uuid4().hex[:8]
+        # Deterministic sort order: resolve first_name before target_name so
+        # late_mod is created mid-apply_hooks(), after initial index build.
+        first_name = f"{_SYNTH_MODULE_PREFIX}00_{uid}"
+        target_name = f"{_SYNTH_MODULE_PREFIX}zz_{uid}"
+        target_mod = types.ModuleType(target_name)
+        target_mod.target_fn = target_fn
+        sys.modules[target_name] = target_mod
+        created = {}
+
+        class _TransitiveLoader(importlib.abc.Loader):
+            def create_module(self, spec):
+                mod = types.ModuleType(spec.name)
+                mod.first = lambda: "first"
+                return mod
+
+            def exec_module(self, module):
+                class LateConsumer:
+                    fn = staticmethod(target_mod.target_fn)
+
+                late_mod, _ = _make_module(LateConsumer=LateConsumer)
+                created["mod"] = late_mod
+
+        class _TransitiveFinder(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname == first_name:
+                    return importlib.machinery.ModuleSpec(fullname, _TransitiveLoader())
+                return None
+
+        finder = _TransitiveFinder()
+        sys.meta_path.insert(0, finder)
+        self.addCleanup(
+            lambda: sys.meta_path.remove(finder) if finder in sys.meta_path else None
+        )
+        self.addCleanup(lambda: sys.modules.pop(first_name, None))
+
+        def double_result(fn, x):
+            return fn(x) * 2
+
+        HookRegistry.register(f"{first_name}.first", lambda fn: fn(), HookType.AROUND)
+        HookRegistry.register(
+            f"{target_name}.target_fn", double_result, HookType.AROUND
+        )
+        HookRegistry.apply_hooks()
+
+        self.assertEqual(created["mod"].LateConsumer.fn(5), 30)
+        self.assertEqual(created["mod"].LateConsumer().fn(5), 30)
+
+    def test_staticmethod_target_propagates_callable_to_module_and_class(self):
+        class SourceClass:
+            @staticmethod
+            def sm(x):
+                return x * 3
+
+        source_mod, source_name = _make_module(SourceClass=SourceClass)
+        fn_alias = SourceClass.sm
+
+        class OtherClass:
+            sm = staticmethod(fn_alias)
+
+        importer_mod, _ = _make_module(sm=fn_alias, OtherClass=OtherClass)
+
+        def add_five(fn, x):
+            return fn(x) + 5
+
+        HookRegistry.register(
+            f"{source_name}.SourceClass.sm", add_five, HookType.AROUND
+        )
+        HookRegistry.apply_hooks()
+
+        self.assertEqual(source_mod.SourceClass.sm(4), 17)
+        self.assertEqual(importer_mod.sm(4), 17)
+        self.assertEqual(importer_mod.OtherClass.sm(4), 17)
+        self.assertEqual(importer_mod.OtherClass().sm(4), 17)
 
 
 # ===========================================================================
