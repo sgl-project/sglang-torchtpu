@@ -2013,6 +2013,10 @@ def test_v12_11_qblock_vmem_and_feature_coexistence(n_req: int):
         tiled_u_fold6,
         tiled_u_stream_halves,
     )
+    from sglang_tpu.megakernels.muse_megakernel.common.plan import (
+        tail_p8_enabled,
+        tail_p16_enabled,
+    )
     from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
         _alias_pads_into_w13,
     )
@@ -2036,6 +2040,8 @@ def test_v12_11_qblock_vmem_and_feature_coexistence(n_req: int):
     assert tiled_u_fold4(cfg) == (cfg.rows == 32)
     assert tiled_u_fold6(cfg) == (cfg.rows == 48)
     assert tiled_u_stream_halves(cfg) == (cfg.rows in (32, 48, 64, 80, 96))
+    assert tail_p8_enabled(cfg)
+    assert tail_p16_enabled(cfg) == (cfg.rows in (64, 80, 96, 128))
     plan = dict(_scratch_plan_tiled(cfg))
     assert plan["u_rsems"].shape == (2, 8)
     if cfg.rows == 128:

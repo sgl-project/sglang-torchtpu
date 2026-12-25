@@ -371,17 +371,15 @@ def tail_p8_enabled(c) -> bool:
 def tail_p16_enabled(c) -> bool:
     """Whether ``tail_p8_enabled`` sub-sorts ``9..16`` before ``>16`` to pair ``<=16`` experts.
 
-    Active at ``rows == 128`` (4 owner groups/layer, ~3.5 pairs/group) and at
-    ``rows == 64`` with ``bf16_collectives``. At ``rows in (80, 96)`` (8 owner
-    groups/layer), ``9..16``-row experts average <1 pair/group so adding an
-    extra ``ex_p16`` loop bloats IMEM without amortizing entry overhead.
+    Active at ``rows in (80, 96, 128)`` (software-pipelined ``ex_p16``) and at
+    ``rows == 64`` with ``bf16_collectives``.
 
     Args:
         c: MKConfig for the compiled decode/verify step.
     """
     return bool(
         tail_p8_enabled(c)
-        and (c.rows == 128 or (c.rows == 64 and c.bf16_collectives))
+        and (c.rows in (80, 96, 128) or (c.rows == 64 and c.bf16_collectives))
         and c.ex_w2_stage
         and c.qblock > 0
         and (c.expert_hidden // 2) % c.qblock == 0
