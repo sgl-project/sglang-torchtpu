@@ -139,6 +139,11 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
     extend_indices_on_host = True
     need_sort: bool = False
 
+    @property
+    def index_dtype(self) -> torch.dtype:
+        # Free pages, and so slot indices, are host-resident int32.
+        return torch.int32
+
     def clear(self) -> None:
         # Slot 0 is reserved as the dummy-padding page, so page IDs start at 1.
         self.free_pages = torch.arange(
