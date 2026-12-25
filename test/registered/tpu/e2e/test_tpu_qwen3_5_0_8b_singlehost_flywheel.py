@@ -130,7 +130,7 @@ class TestTpuQwen35_0_8bSinglehostFlywheel(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
-        os.environ.setdefault("SGLANG_PLATFORM", "tpu")
+        os.environ.setdefault("SGLANG_PLATFORM", "tpu_oot")
         cls.default = _serve("pallas_tpu_rpa_v3", cls.KV_CACHE_DTYPE)
         cls.flywheel = _serve("flywheel", cls.KV_CACHE_DTYPE)
 

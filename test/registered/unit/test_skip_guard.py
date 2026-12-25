@@ -24,7 +24,10 @@ from sglang.test.ci.chip_parallel import (
 from sglang.test.ci.ci_register import HWBackend, register_cpu_ci
 from sglang.test.ci.ci_utils import TestFile, run_unittest_files
 from sglang.test.test_utils import DEFAULT_PORT_FOR_SRT_TEST_RUNNER, CustomTestCase
-from sglang.test.tpu.utils.server_test_suite import chip_pin_for_test, chip_url_for_test
+from sglang_tpu.testing.utils.server_test_suite import (
+    chip_pin_for_test,
+    chip_url_for_test,
+)
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 

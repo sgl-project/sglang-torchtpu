@@ -114,7 +114,7 @@ class OpenAIServingTokenize(OpenAIServingBase):
                     "assistant turn."
                 )
 
-        is_multimodal = self.tokenizer_manager.model_config.is_multimodal
+        is_multimodal = self.chat_serving._renders_as_multimodal(chat_request)
         processed_messages = self.chat_serving._process_messages(
             chat_request, is_multimodal
         )

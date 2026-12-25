@@ -4,7 +4,7 @@
 Kimi-K3 packs its conv weight, dt_bias and A_log into one f32 operand after
 load (``pack_kda_weights``); the GDN/KDA Pallas kernel reads it back
 (``layers/attention/pallas/gdn/memory_ref.unpack_kda_weights``). Pure Python at
-import, so the model imports it on hosts without JAX.
+import, so it loads on hosts without JAX.
 """
 
 from __future__ import annotations

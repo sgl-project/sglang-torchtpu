@@ -70,27 +70,30 @@ class TestWhitelist(_IsolatedRegistry):
 
 
 class TestWhitelistMatchesThePipeline(CustomTestCase):
-    """The whitelist and `pipeline.py` are two hand-written lists that have to
-    agree; nothing keeps them in sync on its own. This derives both sides
+    """The whitelist and the `run_hook` call sites (`pipeline.py`, plus any
+    sub-step a step runs through the registry) are two hand-written lists that
+    have to agree; nothing keeps them in sync on its own. This derives both sides
     fresh and asserts they are the same set, so a name added to one without
     the other fails here instead of surfacing as "my override never runs" or
     "this step nobody can ever replace" months later."""
 
     def _run_hook_call_targets(self) -> set:
-        """The first argument of every `run_hook(...)` call in pipeline.py,
-        statically -- the set of steps the pipeline actually dispatches
-        through the registry."""
-        tree = ast.parse(open(pipeline_module.__file__).read())
+        """The first argument of every `run_hook(...)` call in arg_groups/,
+        statically -- the steps the pipeline dispatches through the registry,
+        plus the sub-steps a step dispatches through it itself."""
+        hook_dir = os.path.dirname(pipeline_module.__file__)
         names = set()
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "run_hook"
-                and node.args
-                and isinstance(node.args[0], ast.Name)
-            ):
-                names.add(node.args[0].id)
+        for path in glob.glob(os.path.join(hook_dir, "**", "*.py"), recursive=True):
+            tree = ast.parse(open(path).read())
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "run_hook"
+                    and node.args
+                    and isinstance(node.args[0], ast.Name)
+                ):
+                    names.add(node.args[0].id)
         return names
 
     def test_every_whitelisted_hook_has_a_call_site(self):
@@ -261,6 +264,50 @@ class TestEndToEnd(_IsolatedRegistry):
             resolution_result(sa, "cuda_graph_config"),
             resolution_result(baseline, "cuda_graph_config"),
         )
+
+
+class TestSubStep(_IsolatedRegistry):
+    """`handle_hicache` runs `resolve_layout_io_compatibility` through the
+    registry, so a plugin can check an io backend it adds before the step's
+    own layout/io rewrites."""
+
+    def _hicache_args(self, **fields):
+        from sglang.srt.arg_groups.hicache_hook import handle_hicache_ratio_default
+
+        # A dummy model path skips the pipeline; run the HiCache prerequisite.
+        sa = ServerArgs(model_path="dummy", enable_hierarchical_cache=True, **fields)
+        handle_hicache_ratio_default(sa)
+        return sa
+
+    def test_an_override_runs_inside_handle_hicache_before_the_rewrites(self):
+        from sglang.srt.arg_groups.hicache_hook import handle_hicache
+
+        seen = []
+
+        @register_resolution_hook("resolve_layout_io_compatibility")
+        def _check(server_args, previous):
+            from sglang.srt.arg_groups.model_override_base import resolving_view
+
+            seen.append(resolving_view(server_args).hicache_io_backend)
+            previous(server_args)
+
+        sa = self._hicache_args(
+            hicache_io_backend="kernel", hicache_mem_layout="page_first_direct"
+        )
+        handle_hicache(sa)
+        self.assertEqual(seen, ["kernel"])
+        # The built-in step still ran: kernel cannot copy page_first_direct.
+        self.assertEqual(resolution_result(sa, "hicache_io_backend"), "direct")
+
+    def test_an_override_can_refuse_an_io_backend(self):
+        from sglang.srt.arg_groups.hicache_hook import handle_hicache
+
+        @register_resolution_hook("resolve_layout_io_compatibility")
+        def _refuse(server_args, previous):
+            raise ValueError("refused by the plugin")
+
+        with self.assertRaisesRegex(ValueError, "refused by the plugin"):
+            handle_hicache(self._hicache_args(hicache_io_backend="kernel"))
 
 
 if __name__ == "__main__":

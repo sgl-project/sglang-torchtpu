@@ -7,6 +7,7 @@ that turns a device pool into the per-namespace tensor lists raiden registers.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Sequence
@@ -43,7 +44,109 @@ from sglang_tpu.kv_pool import (
     TpuSplitMLATokenToKVPool,
 )
 from sglang_tpu.mamba_pool import TpuMambaPool
+from sglang_tpu.profile_metadata import clean_req_id
 from sglang_tpu.unified_kv_pool import TpuUnifiedSWAKVPool, _DraftSwaSidecar
+
+_NULL_CONTEXT = contextlib.nullcontext()
+_PIPELINE_REQ_ID_PREFIXES = ("swa:", "state:", "ring:")
+
+
+def strip_transfer_req_id_prefix(req_id: str) -> str:
+    """Strip known Raiden transport prefixes (reshard/SWA/state/ring)."""
+    key = req_id.removeprefix("resharded_transfer_")
+    for prefix in _PIPELINE_REQ_ID_PREFIXES:
+        if key.startswith(prefix):
+            return key[len(prefix) :]
+    return key
+
+
+def is_profiler_enabled() -> bool:
+    """Whether PyTorch profiling is active anywhere in this process.
+
+    Checks PyTorch's process-wide ``_is_profiler_enabled`` flag alongside the
+    thread-local ``_profiler_enabled()`` check so spans emitted from Raiden's
+    background threads (ZMQ listener, reshard push, pipeline coordinator) are
+    recorded while a ``torch.profiler.profile`` session is active.
+    """
+    return bool(
+        getattr(torch.autograd.profiler, "_is_profiler_enabled", False)
+    ) or bool(torch.autograd._profiler_enabled())
+
+
+def _trace_num_tokens(manager: Any, req_id: str, num_blocks: int) -> int:
+    # State transfers move recurrent-state rows rather than KV token pages.
+    if req_id.removeprefix("resharded_transfer_").startswith("state:"):
+        return 0
+    # Block-aligned KV token capacity (num_blocks * page_size).
+    page_size = int(getattr(getattr(manager, "kv_args", None), "page_size", 0) or 0)
+    return num_blocks * page_size
+
+
+def record_trace_meta_locked(
+    manager: Any, req_id: str, uuid: int, num_blocks: int
+) -> None:
+    """Record ``(uuid, num_tokens)`` for completion spans (caller holds ``_state_lock``)."""
+    meta = getattr(manager, "_transfer_trace_meta", None)
+    if meta is None:
+        meta = {}
+        manager._transfer_trace_meta = meta
+    key = req_id.removeprefix("resharded_transfer_")
+    meta[key] = (uuid, _trace_num_tokens(manager, key, num_blocks))
+
+
+def record_trace_meta(manager: Any, req_id: str, uuid: int, num_blocks: int) -> None:
+    """Record completion trace metadata under ``_state_lock`` when profiling is active."""
+    if not is_profiler_enabled():
+        return
+    lock = getattr(manager, "_state_lock", None)
+    if lock is None:
+        return
+    with lock:
+        record_trace_meta_locked(manager, req_id, uuid, num_blocks)
+
+
+def discard_trace_meta_locked(manager: Any, req_id: str) -> None:
+    meta = getattr(manager, "_transfer_trace_meta", None)
+    if meta:
+        meta.pop(req_id.removeprefix("resharded_transfer_"), None)
+
+
+def trace_transfer_span(
+    manager: Any,
+    name: str,
+    *,
+    room: Optional[int],
+    req_id: str,
+    uuid: int,
+    num_blocks: Optional[int] = None,
+    num_tokens: Optional[int] = None,
+    emit_blocks: bool = True,
+    emit_room_if_derived: bool = False,
+) -> contextlib.AbstractContextManager[Any]:
+    """Return a ``record_function`` span when profiling is active, else a no-op.
+
+    When ``emit_room_if_derived`` is True and ``uuid != room`` (pipeline
+    stage-parts, early parts, SWA/state twins, and ring halves), includes
+    ``room=<room>`` so sub-transfer registration/submit spans correlate with
+    the room-level completion span (``uuid=<room>``).
+    """
+    if not is_profiler_enabled():
+        return _NULL_CONTEXT
+    room_ids = getattr(manager, "_room_request_ids", None)
+    raw_rid = room_ids.get(room) if (room is not None and room_ids) else None
+    resolved_rid = clean_req_id(raw_rid if raw_rid is not None else req_id)
+    if num_tokens is None and num_blocks is not None:
+        num_tokens = _trace_num_tokens(manager, req_id, num_blocks)
+    parts = [f"uuid={uuid}"]
+    if emit_room_if_derived and room is not None and uuid != room:
+        parts.append(f"room={room}")
+    parts.append(f"request_id={resolved_rid}")
+    if num_tokens is not None:
+        parts.append(f"num_tokens={num_tokens}")
+    if num_blocks is not None and emit_blocks:
+        parts.append(f"num_blocks={num_blocks}")
+    return torch.profiler.record_function(f"{name}#{','.join(parts)}#")
+
 
 # One logger for the whole package, deliberately keeping the name of the module
 # this code used to live in: emitted record names and the existing test
@@ -133,6 +236,9 @@ class RaidenKVCacheGroups:
     draft_swa_sidecar: Optional[_DraftSwaSidecar] = None
     # True when any KV pool uses the 5D token-minor SEQ_ALONG_LANE layout.
     seq_along_lane: bool = False
+    # Pool-reported sliding window when the scheduler has no paged SWA allocator
+    # (e.g. --enable-encoder-swa-bounded-replay keeps SWA in a request window).
+    sliding_window_size: Optional[int] = None
 
 
 def _is_seq_along_lane_pool(pool: Optional[KVCache]) -> bool:
@@ -396,6 +502,16 @@ def get_raiden_kv_caches(
             draft = list(draft_groups.swa if draft_is_swa else draft_groups.full)
             draft_swa_sidecar = groups.unified_swa_pool.draft_swa_sidecar
             _assert_root_buffers("unified draft KV", draft)
+        elif hasattr(pool, "raiden_full_buffers"):
+            if draft_groups.full:
+                raise RuntimeError(
+                    "Raiden DSV4.1 draft KV transfer supports SWA-only drafts; "
+                    f"got {len(draft_groups.full)} full-attention draft buffers."
+                )
+            draft_is_swa = bool(draft_groups.swa)
+            draft = list(draft_groups.swa)
+            _assert_root_buffers("DSV4.1 draft SWA KV", draft)
+            _assert_tpu_page_tile_aligned("DSV4.1 draft SWA KV", draft)
         else:
             num_draft_full, num_draft_swa = (
                 len(draft_groups.full),
@@ -437,6 +553,14 @@ def get_raiden_kv_caches(
         _assert_tpu_page_tile_aligned("DSV4.1 pair state", state)
         state_type = StateType.DSV4_REQUEST_STATE
         state_max_blocks = int(getattr(pool, "raiden_state_max_blocks", 1))
+        if (
+            draft_pool is not None
+            and state
+            and getattr(draft_pool, "swa_valid_from", None) is not None
+            and hasattr(draft_pool, "pack_swa_valid_from")
+        ):
+            read_state_meta = draft_pool.pack_swa_valid_from
+            write_state_meta = draft_pool.unpack_swa_valid_from
     elif isinstance(pool, DSV4TPUTokenToKVPool):
         state = [
             p.state_buffer
@@ -474,7 +598,7 @@ def get_raiden_kv_caches(
         ("full KV", paged_full),
         ("SWA KV", swa),
         ("GDN state", state),
-        ("unified draft KV", draft),
+        ("draft KV", draft),
     ):
         block_counts = {int(buf.shape[0]) for buf in group}
         if len(block_counts) > 1:
@@ -482,6 +606,12 @@ def get_raiden_kv_caches(
                 f"Raiden requires uniform {name} block counts; got "
                 f"{sorted(block_counts)}"
             )
+    sliding_window_size = (
+        getattr(pool, "sliding_window", None)
+        or getattr(pool, "sliding_window_size", None)
+        or getattr(draft_pool, "sliding_window", None)
+        or getattr(draft_pool, "sliding_window_size", None)
+    )
     return RaidenKVCacheGroups(
         full=full,
         swa=swa,
@@ -508,4 +638,7 @@ def get_raiden_kv_caches(
         draft_is_swa=draft_is_swa,
         draft_swa_sidecar=draft_swa_sidecar,
         seq_along_lane=seq_along_lane,
+        sliding_window_size=(
+            int(sliding_window_size) if sliding_window_size is not None else None
+        ),
     )

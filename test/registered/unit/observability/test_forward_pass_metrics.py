@@ -826,6 +826,7 @@ class TestForwardPassMetrics(unittest.TestCase):
         timing = object()
         metadata = PPBatchMetadata(can_run_cuda_graph=True, fpm_timing=timing)
         scheduler = types.SimpleNamespace(
+            _pp_wave=None,
             device="cpu",
             device_module=types.SimpleNamespace(
                 Event=Mock, current_stream=lambda: object()

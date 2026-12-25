@@ -1,8 +1,11 @@
 """Exercise the real PD scheduler loops with CPU waves and mocked model work."""
 
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+from parameterized import parameterized
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -17,6 +20,7 @@ from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin  # noqa: E40
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang_tpu.pp_buffered import PPBufferedHandoff, Transport  # noqa: E402
+from sglang_tpu.pp_scheduler import TpuPipelineTransport  # noqa: E402
 from sglang_tpu.pp_wave import PPWave  # noqa: E402
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -65,16 +69,26 @@ class _NullTransport(Transport):
 
 
 def run_loop(
-    mode, schedule, rank, *, use_wave=True, depth=1, handoff="wave", trace=False
+    mode,
+    schedule,
+    rank,
+    *,
+    use_wave=True,
+    depth=1,
+    handoff="wave",
+    trace=False,
+    size=4,
+    unified=False,
+    setup=None,
 ):
     """trace=True also records each hand-off and each processed result."""
     """Run every loop statement, stopping only at the next request-receive turn."""
     scheduler = SchedulerPPMixin()
     scheduler.pp_group = SimpleNamespace(
         rank_in_group=rank,
-        world_size=4,
+        world_size=size,
         is_first_rank=rank == 0,
-        is_last_rank=rank == 3,
+        is_last_rank=rank == size - 1,
     )
     scheduler.pp_group.send_object = Mock(return_value=[])
     scheduler.pp_group.recv_object = Mock(return_value=[])
@@ -99,8 +113,8 @@ def run_loop(
     if handoff == "buffered":
         wave = PPBufferedHandoff(
             rank=rank,
-            size=4,
-            pp_ranks=(0, 1, 2, 3),
+            size=size,
+            pp_ranks=tuple(range(size)),
             hidden=4,
             num_aux=0,
             dtype=torch.float32,
@@ -112,7 +126,7 @@ def run_loop(
     else:
         wave = PPWave(
             rank=rank,
-            size=4,
+            size=size,
             rows=8,
             hidden=4,
             dtype=torch.float32,
@@ -123,13 +137,26 @@ def run_loop(
     wave.receive = Mock(wraps=wave.receive)
     end_iteration = wave.end_iteration
 
-    def hand_off(tensors):
+    def hand_off(tensors, **kwargs):
         if trace:
             record("hand-off", tensors is not None)
-        return end_iteration(tensors)
+            if not kwargs.get("wait_for_room", True):
+                record("defer")
+        return end_iteration(tensors, **kwargs)
 
+    if handoff == "buffered" and trace:
+        wait_send_slot = wave.wait_send_slot
+
+        def wait_for_slot():
+            record("wait")
+            wait_send_slot()
+
+        wave.wait_send_slot = Mock(side_effect=wait_for_slot)
     wave.end_iteration = Mock(side_effect=hand_off)
-    scheduler._pp_init_wave = Mock(return_value=wave)
+    # Without a platform transport the stages keep the host channel.
+    scheduler._pp_init_wave = Mock(
+        return_value=TpuPipelineTransport(wave, size + depth) if use_wave else None
+    )
 
     def recv_requests(**kwargs):
         step[0] += 1
@@ -155,6 +182,9 @@ def run_loop(
             batch_to_run=schedule[step[0]], running_batch=running_batch
         )
 
+    scheduler.get_next_batch_to_run = lambda running_batch, last_batch: plan(
+        running_batch
+    )
     scheduler.get_new_batch_prefill = plan
     scheduler.get_next_disagg_decode_batch_to_run = plan
     scheduler._pp_pd_stage_ready = Mock()
@@ -204,7 +234,7 @@ def run_loop(
                 {"hidden_states": torch.ones(2, 4), "residual": torch.zeros(2, 4)}
             ),
         )
-        if rank == 3:
+        if rank == size - 1:
             queue.append((Mock(), PPProxyTensors({"next_token_ids": torch.zeros(2)})))
         return result, Mock()
 
@@ -213,7 +243,7 @@ def run_loop(
         side_effect=lambda *args: record("process") if trace else None
     )
     parallel = SimpleNamespace(
-        pp_size=4,
+        pp_size=size,
         pp_rank=rank,
         pp_async_batch_depth=depth,
         enable_dsa_prefill_context_parallel=False,
@@ -222,7 +252,6 @@ def run_loop(
         # The PP loop fences on torch.accelerator.current_stream(); CPU CI has
         # no accelerator, so stub it like the mocked device_module events.
         patch.object(torch.accelerator, "current_stream"),
-        patch.object(scheduler_pp_mixin, "_is_tpu", use_wave),
         patch.object(scheduler_pp_mixin, "get_parallel", return_value=parallel),
         patch.object(
             scheduler_pp_mixin,
@@ -242,6 +271,10 @@ def run_loop(
             if mode == DisaggregationMode.PREFILL
             else scheduler.event_loop_pp_disagg_decode
         )
+        if unified:
+            loop = scheduler.event_loop_pp
+        if setup is not None:
+            setup(scheduler, wave, record)
         try:
             loop()
         except EndSchedule:
@@ -250,6 +283,137 @@ def run_loop(
 
 
 class TestDisaggregatedBufferedHandoff(unittest.TestCase):
+    def _gate_send(self, wave, record, ordinal, error=None):
+        """Hold the FIFO until the scheduler actually waits for capacity."""
+        release = threading.Event()
+        wait_for = wave._cv.wait_for
+        scheduler_thread = threading.current_thread()
+
+        def send_list(tensors, dst, tag):
+            if wave.sent == ordinal - 1:
+                if not release.wait(timeout=5):
+                    raise TimeoutError("scheduler never waited for send capacity")
+                if error is not None:
+                    raise error
+            return _Done()
+
+        def wait(predicate):
+            if (
+                threading.current_thread() is scheduler_thread
+                and wave.sent == ordinal - 1
+            ):
+                record("capacity", len(wave._sends))
+                release.set()
+            return wait_for(predicate)
+
+        def close():
+            release.set()
+            if error is None:
+                wave.close()
+            else:
+                with self.assertRaisesRegex(RuntimeError, "send thread failed"):
+                    wave.close()
+
+        self.addCleanup(close)
+        wave._transport.send_list = send_list
+        wave._cv.wait_for = wait
+
+    @parameterized.expand([(2, 1), (2, 2), (8, 1), (8, 2)])
+    def test_buffered_transport_tracks_sends_across_slot_reuse(self, size, depth):
+        forwards = size + depth + 1
+        schedule = [batch(ForwardMode.EXTEND)] * forwards + [None] * (size + depth)
+        scheduler, wave, _, events = run_loop(
+            DisaggregationMode.PREFILL,
+            schedule,
+            0,
+            handoff="buffered",
+            size=size,
+            depth=depth,
+            trace=True,
+            unified=True,
+        )
+        wave.close()
+        transport = scheduler._pp_wave
+        self.assertIsInstance(transport, TpuPipelineTransport)
+        self.assertEqual(transport.forwards, forwards)
+        self.assertEqual(transport.sent, forwards)
+        order = self._hand_off_before_results(events)
+        self.assertTrue(order)
+        self.assertTrue(all(order), order)
+
+    def test_failed_send_precedes_dependent_output_receive(self):
+        failure = RuntimeError("link down")
+        recv = Mock(side_effect=AssertionError("cannot receive a failed forward"))
+
+        def setup(scheduler, wave, record):
+            self._gate_send(wave, record, ordinal=1, error=failure)
+            # Exercise the real output exchange, including its blocking recv.
+            del scheduler._pp_commit_send_output_work_and_preprocess_output_tensors
+            scheduler.pp_group.recv_tensor_dict = recv
+
+        final = batch(ForwardMode.EXTEND)
+        final.contains_last_prefill_chunk = True
+        for depth, schedule in ((1, [final] * 3), (2, [final, None, final, final])):
+            with self.subTest(depth=depth):
+                with self.assertRaisesRegex(
+                    RuntimeError, "send thread failed"
+                ) as raised:
+                    run_loop(
+                        DisaggregationMode.PREFILL,
+                        schedule,
+                        0,
+                        handoff="buffered",
+                        size=2,
+                        depth=depth,
+                        unified=True,
+                        setup=setup,
+                    )
+                self.assertIs(raised.exception.__cause__, failure)
+                recv.assert_not_called()
+
+    def test_full_fifo_retires_completed_send_before_wait(self):
+        def setup(scheduler, wave, record):
+            # A has completed by C's enqueue. B and C occupy both slots.
+            self._gate_send(wave, record, ordinal=2)
+
+        for unified in (True, False):
+            for rank in (0, 1):
+                with self.subTest(unified=unified, rank=rank):
+                    _, wave, _, events = run_loop(
+                        DisaggregationMode.PREFILL,
+                        [batch(ForwardMode.EXTEND)] * 5,
+                        rank,
+                        handoff="buffered",
+                        size=2,
+                        depth=2,
+                        trace=True,
+                        unified=unified,
+                        setup=setup if rank == 0 else None,
+                    )
+                    if rank == 1:
+                        wave.close()
+                        wave.wait_send_slot.assert_not_called()
+                        self.assertFalse(any(name == "defer" for _, name, _ in events))
+                        continue
+                    order = [
+                        (name, value)
+                        for step, name, value in events
+                        if step == 3
+                        and name in ("defer", "process", "wait", "capacity")
+                    ]
+                    self.assertEqual(
+                        order,
+                        [
+                            ("defer", None),
+                            ("process", None),
+                            ("wait", None),
+                            ("capacity", 3),
+                        ],
+                    )
+                    self.assertIn(
+                        (4, "launch"), [(step, name) for step, name, _ in events]
+                    )
+
     @staticmethod
     def _hand_off_before_results(events):
         """For each step that launches a forward and processes an older
@@ -286,6 +450,14 @@ class TestDisaggregatedBufferedHandoff(unittest.TestCase):
                     self.assertTrue(all(order), order)
                     self.assertEqual(handoff.forwards, 7)
                     self.assertEqual(handoff.end_iteration.call_count, len(schedule))
+                    if mode == DisaggregationMode.PREFILL:
+                        waits = [step for step, name, _ in events if name == "wait"]
+                        self.assertEqual(waits, [4, 5, 6])
+                        for step in waits:
+                            names = [name for i, name, _ in events if i == step]
+                            self.assertLess(names.index("process"), names.index("wait"))
+                    else:
+                        handoff.wait_send_slot.assert_not_called()
                     handoff.close()
                     _, _, _, wave_events = run_loop(mode, schedule, rank, trace=True)
                     wave_order = self._hand_off_before_results(wave_events)
@@ -405,7 +577,7 @@ class TestDisaggregatedWave(unittest.TestCase):
                 scheduler, _, copied, events = run_loop(
                     mode, [batch(forward)] + [None] * 9, 1, use_wave=False
                 )
-                scheduler._pp_init_wave.assert_not_called()
+                scheduler._pp_init_wave.assert_called_once()
                 scheduler._pp_recv_proxy_tensors.assert_called_once()
                 scheduler._pp_send_dict_to_next_stage.assert_called_once()
                 copied.synchronize.assert_called_once()

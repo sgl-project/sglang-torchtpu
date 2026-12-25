@@ -292,6 +292,7 @@ def render(cfg, a):
     mode = g["mode"]
     vals = {
         "IMAGE": a.image,
+        "PLATFORM": a.platform,
         # The group's compact run_name (names_from_path) -> collision-resistant.
         "RUN_NAME": dns_safe(g.get("run_name") or g["suite"]),
         "NAMESPACE": cl["namespace"],
@@ -367,6 +368,12 @@ def main():
         help="Decode slice's nodepool, for a P/D group on a slice pair.",
     )
     ap.add_argument("--extra-args", default="")
+    ap.add_argument(
+        "--platform",
+        choices=("tpu", "tpu_oot"),
+        default="tpu_oot",
+        help="SGLANG_PLATFORM for the pods: tpu_oot (mode B, plugin) or tpu (mode A).",
+    )
     ap.add_argument(
         "--active-deadline",
         type=int,
