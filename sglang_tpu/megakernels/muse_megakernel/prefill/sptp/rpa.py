@@ -18,6 +18,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.attention.pallas.batched_rpa import configs, kernel, schedule, utils
 from sglang_tpu.attention.pallas.batched_rpa.wrapper import calculate_block_sizes
+from sglang_tpu.envs import envs as tpu_envs
 
 
 def new_kv(k, v, page_size: int):
@@ -36,8 +37,36 @@ def new_kv(k, v, page_size: int):
 
 
 # Prefill blocks (bq:bkv) of global / sliding-window layers.
+# SWA uses bkv=1024 with per-sequence SWA page-phase alignment (schedule.use_swa_page_phase)
+# and skip_pad_q_group=64 so packed multi-request batches skip padded query rows cleanly.
 _GLOBAL_BLOCKS = (1024, 1024)
-_SWA_BLOCKS = (512, 512)
+_SWA_BLOCKS = (512, 1024)
+_DEFAULT_SKIP_PAD_Q_GROUP = 64
+
+
+def _resolve_blocks(
+    sliding_window: int | None, blocks: tuple[int, int] | None
+) -> tuple[int, int]:
+    """Resolve ``(bq, bkv)`` prefill blocks from explicit arg, env override, or defaults."""
+    if blocks is not None:
+        return blocks
+    env_var = (
+        tpu_envs.SGLANG_TPU_RPA_PREFILL_BLOCKS
+        if sliding_window is None
+        else tpu_envs.SGLANG_TPU_RPA_SWA_PREFILL_BLOCKS
+    )
+    override = env_var.get()
+    if override:
+        bq_s, bkv_s = (int(x) for x in override.split(":"))
+        return (bq_s, bkv_s)
+    return _GLOBAL_BLOCKS if sliding_window is None else _SWA_BLOCKS
+
+
+def _rpa_env_key() -> tuple[tuple[str, str], ...]:
+    """Cache key over all ``SGLANG_TPU_RPA_*`` env vars read by the shared kernel."""
+    return tuple(
+        sorted((k, v) for k, v in os.environ.items() if k.startswith("SGLANG_TPU_RPA_"))
+    )
 
 
 def extend_distribution(distribution: jax.Array) -> jax.Array:
@@ -64,10 +93,40 @@ def rpa_configs(
     sliding_window: int | None,
     vmem_limit_bytes: int,
     blocks: tuple[int, int] | None = None,
+    skip_zero_roll_stitch: bool = True,
+    out_head_norm_eps: float | None = None,
+    streams_fused: bool = False,
 ) -> configs.RpaConfigs:
     """The MIXED-pass configs of one sptp attention call (SEQ_ALONG_LANE, causal).
 
-    blocks: prefill (bq, bkv); None takes _GLOBAL_BLOCKS / _SWA_BLOCKS by sliding_window."""
+    Args:
+        num_q_heads: Query heads on this rank (16 for Muse Spark TP8).
+        num_kv_heads: KV heads on this rank (2 for Muse Spark TP8).
+        head_dim: Per-head dimension (64).
+        total_q_tokens: Padded extend chunk token count.
+        num_seqs: Static padded sequence slots in ``kv_lens``.
+        num_page_indices: Flattened page table length.
+        dtype_q: Query/output dtype (bf16).
+        dtype_kv: KV pool dtype (fp8 e4m3fn).
+        page_size: Tokens per KV cache page (256).
+        sm_scale: Attention logit scale.
+        sliding_window: Sliding window size in tokens, or None for global layers.
+        vmem_limit_bytes: Target TPU VMEM capacity in bytes.
+        blocks: Optional ``(bq_sz, bkv_sz)`` override.
+        skip_zero_roll_stitch: Skip zero-roll new-KV stitch on page-aligned blocks.
+        out_head_norm_eps: Optional weightless per-head output RMSNorm epsilon fused
+            into ``transposed.store_tile``.
+        streams_fused: Enable explicit dual-MXU fused streaming on global layers
+            (default False; Mosaic dot_general dual-MXU scheduling is faster on TPU7x).
+    """
+    bq_sz, bkv_sz = _resolve_blocks(sliding_window, blocks)
+    use_streams = bool(streams_fused) and sliding_window is None
+    valu_every = tpu_envs.SGLANG_TPU_RPA_VALU_EXP2_EVERY.get()
+    if valu_every is None:
+        valu_every = 3
+    stream_piece = tpu_envs.SGLANG_TPU_RPA_STREAM_PIECE.get()
+    if stream_piece is None:
+        stream_piece = 32
     model_cfgs = configs.ModelConfigs(
         num_q_heads=num_q_heads,
         num_kv_heads=num_kv_heads,
@@ -98,14 +157,18 @@ def rpa_configs(
         transposed=True,
         no_max=True,
         skip_pad_q=True,
+        skip_pad_q_group=_DEFAULT_SKIP_PAD_Q_GROUP,
         transposed_tri=True,
         transposed_out_tok=True,
+        transposed_kv_loop=use_streams,
+        transposed_streams_fused=use_streams,
+        transposed_valu_exp2_every=int(valu_every) if use_streams else 0,
+        transposed_stream_piece=int(stream_piece) if use_streams else 32,
         guard_new_kv=True,
+        skip_zero_roll_stitch=skip_zero_roll_stitch,
+        out_head_norm_eps=out_head_norm_eps,
     )
     _, default_prefill = calculate_block_sizes(model_cfgs, serve_cfgs, vmem_limit_bytes)
-    if blocks is None:
-        blocks = _GLOBAL_BLOCKS if sliding_window is None else _SWA_BLOCKS
-    bq_sz, bkv_sz = blocks
     prefill_blocks = dataclasses.replace(
         default_prefill,
         bq_sz=bq_sz,
@@ -121,20 +184,92 @@ def rpa_configs(
     )
 
 
+def rpa_schedule(*args, **kw):
+    """Build a hoisted RPA schedule keyed on ``SGLANG_TPU_RPA_*`` env vars."""
+    return _rpa_schedule(*args, env=_rpa_env_key(), **kw)
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "num_q_heads",
+        "num_kv_heads",
+        "head_dim",
+        "total_q_tokens",
+        "num_page_indices",
+        "dtype_q",
+        "dtype_kv",
+        "page_size",
+        "sm_scale",
+        "sliding_window",
+        "out_head_norm_eps",
+        "env",
+    ),
+)
+def _rpa_schedule(
+    kv_lens: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    *,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    total_q_tokens: int,
+    num_page_indices: int,
+    dtype_q,
+    dtype_kv,
+    page_size: int,
+    sm_scale: float,
+    sliding_window: int | None,
+    out_head_norm_eps: float | None = None,
+    env: tuple = (),
+) -> schedule.RpaSchedule:
+    """Compute one global or SWA schedule shared across all layers of that type."""
+    del env  # cache key only
+    cfgs = rpa_configs(
+        num_q_heads=num_q_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        total_q_tokens=total_q_tokens,
+        num_seqs=kv_lens.shape[0],
+        num_page_indices=num_page_indices,
+        dtype_q=jnp.dtype(dtype_q),
+        dtype_kv=jnp.dtype(dtype_kv),
+        page_size=page_size,
+        sm_scale=sm_scale,
+        sliding_window=sliding_window,
+        vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes,
+        out_head_norm_eps=out_head_norm_eps,
+    )
+    distribution = extend_distribution(distribution)
+    return schedule.generate_rpa_metadata(
+        cu_q_lens,
+        kv_lens,
+        distribution,
+        cfgs=cfgs,
+        skip_kv_update=False,
+        cp_rank=None,
+        kv_lens_global=None,
+    )
+
+
 # jitted like the wrapper: one lowered computation per (heads, window) instead of a Mosaic
 # compile per layer (inlined: ~530 s vs ~140 s for the 62-layer program)
 def rpa_prepared(*args, **kw):
     """_rpa_prepared keyed on the SGLANG_TPU_RPA_* env the shared kernel reads, so a jit cache
     entry never outlives an env change (warm benchmark workers)."""
-    env = tuple(
-        sorted((k, v) for k, v in os.environ.items() if k.startswith("SGLANG_TPU_RPA_"))
-    )
-    return _rpa_prepared(*args, env=env, **kw)
+    return _rpa_prepared(*args, env=_rpa_env_key(), **kw)
 
 
 @functools.partial(
     jax.jit,
-    static_argnames=("num_q_heads", "sm_scale", "sliding_window", "env"),
+    static_argnames=(
+        "num_q_heads",
+        "sm_scale",
+        "sliding_window",
+        "out_head_norm_eps",
+        "env",
+    ),
 )
 def _rpa_prepared(
     q_hbm,
@@ -149,7 +284,9 @@ def _rpa_prepared(
     num_q_heads: int,
     sm_scale: float,
     sliding_window: int | None,
-    env: tuple,
+    out_head_norm_eps: float | None = None,
+    sched: schedule.RpaSchedule | None = None,
+    env: tuple = (),
 ):
     """q_hbm [Hkv, T, G / pack, pack, D128] bf16 (pad lanes zero), fp8 k / v [T, Hkv, D] ->
     (o [Hkv, T, G / pack, pack, D128] bf16, kv_cache); o[0] holds the output token major."""
@@ -169,6 +306,7 @@ def _rpa_prepared(
         sm_scale=sm_scale,
         sliding_window=sliding_window,
         vmem_limit_bytes=pltpu.get_tpu_info().vmem_capacity_bytes,
+        out_head_norm_eps=out_head_norm_eps,
     )
     distribution = extend_distribution(distribution)
     cfgs.validate_inputs(
@@ -183,15 +321,16 @@ def _rpa_prepared(
         cp_rank=None,
         kv_lens_global=None,
     )
-    sched = schedule.generate_rpa_metadata(
-        cu_q_lens,
-        kv_lens,
-        distribution,
-        cfgs=cfgs,
-        skip_kv_update=False,
-        cp_rank=None,
-        kv_lens_global=None,
-    )
+    if sched is None:
+        sched = schedule.generate_rpa_metadata(
+            cu_q_lens,
+            kv_lens,
+            distribution,
+            cfgs=cfgs,
+            skip_kv_update=False,
+            cp_rank=None,
+            kv_lens_global=None,
+        )
     o, kv_cache, _ = kernel.rpa_kernel(
         cu_q_lens,
         kv_lens,

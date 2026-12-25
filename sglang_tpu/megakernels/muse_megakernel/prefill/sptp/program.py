@@ -46,7 +46,10 @@ from sglang_tpu.megakernels.muse_megakernel.prefill.sptp.postattn import (
     oproj_a2a_call,
     pool_call,
 )
-from sglang_tpu.megakernels.muse_megakernel.prefill.sptp.rpa import rpa_prepared
+from sglang_tpu.megakernels.muse_megakernel.prefill.sptp.rpa import (
+    rpa_prepared,
+    rpa_schedule,
+)
 from sglang_tpu.megakernels.muse_megakernel.prefill.sptp.xag_qkvg import xag_qkvg_call
 from sglang_tpu.megakernels.muse_megakernel.prefill.sptp.xe_ag import (
     xe_unpack_gathered_call,
@@ -148,15 +151,15 @@ def build_attention(c: PFConfig, axis: str = "model", *, xe_tiles: bool):
     gq = c.q_heads // c.kv_heads
     # x_norm AG by in-kernel remote DMA inside qkvg, with the input norm and e4m3 row quant
     xag_k = {r: xag_qkvg_call(c, r, axis) for r in (True, False)}
-    # the o gate on the RPA's token-major output slot, writing the a2a's [qd, T] layout
-    o_gate = o_gate_call(c)
+    # RPA fuses weightless per-head output RMS norm into store_tile; o_gate only gates and quants
+    o_gate = o_gate_call(c, head_norm=False)
     pa_ng = pa_groups(c)
     xe3d = xe_tiles and pa_ng >= 2
     pool = pool_call(c)
 
     def layer(
         l, me, stream, rope_rows, kv, kv_lens, pf, swa_tables, cu_q, dist, smalls, wqkvg,
-        wo, wrouter, wpool,
+        wo, wrouter, wpool, *, sched=None,
     ):  # fmt: skip
         with _scope("sp_xag_qkvg"):
             q, kvs, gate = xag_k[c.use_rope(l)](
@@ -179,6 +182,8 @@ def build_attention(c: PFConfig, axis: str = "model", *, xe_tiles: bool):
             num_q_heads=c.q_heads,
             sm_scale=c.attn_scale,
             sliding_window=None if is_global else c.window,
+            out_head_norm_eps=c.rms_eps,
+            sched=sched,
         )
         with _scope("sp_o_gate"):
             g8, g_s = o_gate(o, gate)
@@ -244,11 +249,55 @@ def build_forward(c: PFConfig, axis: str = "model"):
         stream = _bf(_rms(own, c.rms_eps))
         aux = []
         swa_tables = psw.reshape(c.n_swa_groups, -1)
+        # Hoist RPA schedules once per forward pass (2 calls instead of L=62).
+        global_l = next((i for i in range(L) if i in c.global_layers), None)
+        swa_l = next((i for i in range(L) if i not in c.global_layers), None)
+        global_sched = (
+            rpa_schedule(
+                kv_lens,
+                cu_q,
+                dist,
+                num_q_heads=c.q_heads,
+                num_kv_heads=c.kv_heads,
+                head_dim=c.head_dim,
+                total_q_tokens=T,
+                num_page_indices=pf.shape[0],
+                dtype_q=_BF16,
+                dtype_kv=kv[c.layer_kv_buf(global_l)].dtype,
+                page_size=kv[c.layer_kv_buf(global_l)].shape[4],
+                sm_scale=c.attn_scale,
+                sliding_window=None,
+                out_head_norm_eps=c.rms_eps,
+            )
+            if global_l is not None
+            else None
+        )
+        swa_sched = (
+            rpa_schedule(
+                kv_lens,
+                cu_q,
+                dist,
+                num_q_heads=c.q_heads,
+                num_kv_heads=c.kv_heads,
+                head_dim=c.head_dim,
+                total_q_tokens=T,
+                num_page_indices=swa_tables.shape[1],
+                dtype_q=_BF16,
+                dtype_kv=kv[c.layer_kv_buf(swa_l)].dtype,
+                page_size=kv[c.layer_kv_buf(swa_l)].shape[4],
+                sm_scale=c.attn_scale,
+                sliding_window=c.window,
+                out_head_norm_eps=c.rms_eps,
+            )
+            if swa_l is not None
+            else None
+        )
         for l in range(L):
             sm = smalls[l]
             stream, ids, tw, xe8, xs = attn_layer(
                 l, me, stream, rope_rows, kv, kv_lens, pf, swa_tables, cu_q, dist, smalls,
                 wqkvg, wo, wrouter, wpool,
+                sched=global_sched if (l in c.global_layers) else swa_sched,
             )  # fmt: skip
             with _scope("sp_xe_ag"):
                 # lane-dense [k, Ts] / [1, Ts] kernel outputs: gather on the row axis
