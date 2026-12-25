@@ -69,6 +69,8 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _unfold_u4_stream_col,
     _unfold_u6_from_8x768_ranks,
     _unfold_u6_stream_col,
+    _unfold_u10_stream_col,
+    _unfold_u12_stream_col,
     _unpack_bf16x2,
     _unpack_hl_ref,
     _unpack_u,
@@ -1267,7 +1269,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         vy >= 2
         and c.combine_loop
         and R >= 32
-        and (Rc in (4, 6) or (Rc >= 8 and Rc % 8 == 0))
+        and (Rc in (4, 6) or (Rc >= 8 and Rc % 8 == 0) or tiled_u_stream_halves(c))
         and K == 8
         and He == 4096
         and S["w2"].shape[1] >= 8 * K
@@ -3347,10 +3349,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     u_drain_sends = k.u_drain_sends
     u_in_pad = bool(vy >= 2 and vpads and not pipe_u)
     u_dst = S["pad_u"].at[me] if u_in_pad else S["u_send"]
-    stream_u_in_combine = bool(
-        can_fuse_u_unpool and vy >= 2 and c.combine_loop and Rc > 8
-    )
     u_stream_h = bool(can_fuse_u_unpool and tiled_u_stream_halves(c))
+    stream_u_in_combine = bool(
+        can_fuse_u_unpool and not u_stream_h and vy >= 2 and c.combine_loop and Rc > 8
+    )
+    u_stripe_2sem = bool(stream_u_in_combine and Rc == 16 and S["u_rsems"].ndim == 2)
     u_gate = bool(c.u_live_gate and not use_pair_y)
     defer_y_send = bool(vy >= 1 and not use_pair_y)
     skip_own_y_copy = bool(active_ycu and vy >= 2 and not use_pair_y and c.combine_loop)
@@ -3361,19 +3364,31 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
         chip_u = me // 2
         partner_u = jnp.bitwise_xor(me, 1)
 
+        def _u_half_col_slice(h):
+            if Rc in (4, 8):
+                cw = 512 if Rc == 4 else 1024
+                return pl.ds(pl.multiple_of(h * cw, LANE), cw)
+            if Rc == 6:
+                return pl.ds(0, 1024) if h == 0 else pl.ds(1024, 512)
+            # Rc in (10, 12): Half 0 = unfolded [8, 2048], Half 1 = folded [8, 512|1024].
+            if h == 0:
+                return pl.ds(0, 2048)
+            return pl.ds(2048, 512 if Rc == 10 else 1024)
+
         def u_stripe_start(s):
             rs_u = (
                 pl.ds(s * 8, 8)
                 if isinstance(s, int)
                 else pl.ds(pl.multiple_of(s * 8, 8), 8)
             )
+            rsem_me = S["u_rsems"].at[s, me] if u_stripe_2sem else S["u_rsems"].at[me]
             if not (u_in_pad or _alias_u_padu(c)):
                 S["pad_u"][me, rs_u] = S["u_send"][rs_u]
             pltpu.make_async_remote_copy(
                 src_ref=u_dst.at[rs_u],
                 dst_ref=S["pad_u"].at[me, rs_u],
                 send_sem=S["pair_ssems"].at[ik_u],
-                recv_sem=S["u_rsems"].at[me],
+                recv_sem=rsem_me,
                 device_id=(partner_u,),
             ).start()
             for d in coll._pair_far_order():
@@ -3381,7 +3396,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     src_ref=u_dst.at[rs_u],
                     dst_ref=S["pad_u"].at[me, rs_u],
                     send_sem=S["coll_ssems"].at[ik_u],
-                    recv_sem=S["u_rsems"].at[me],
+                    recv_sem=rsem_me,
                     device_id=(2 * jnp.bitwise_xor(chip_u, d) + core_u,),
                 ).start()
 
@@ -3390,13 +3405,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             # peer send into two non-overlapping column halves (half0_bytes +
             # half1_bytes == pad_u[me].nbytes) drains cleanly with k.u_drain_sends()
             # (3 * slot_bytes on coll_ssems[ik_u], 4 * slot_bytes on pair_ssems[ik_u]).
-            if Rc in (4, 8):
-                cw = 512 if Rc == 4 else 1024
-                cs_u = pl.ds(pl.multiple_of(h * cw, LANE), cw)
-            else:
-                c0 = 0 if h == 0 else 1024
-                cw = 1024 if h == 0 else 512
-                cs_u = pl.ds(c0, cw)
+            cs_u = _u_half_col_slice(h)
             rsem_me = S["u_rsems"].at[h, me]
             if not (u_in_pad or _alias_u_padu(c)):
                 S["pad_u"][me, :, cs_u] = S["u_send"][:, cs_u]
@@ -3416,6 +3425,13 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     device_id=(2 * jnp.bitwise_xor(chip_u, d) + core_u,),
                 ).start()
 
+        def _u_rsem(idx):
+            return (
+                S["u_rsems"].at[0, idx]
+                if S["u_rsems"].ndim == 2
+                else S["u_rsems"].at[idx]
+            )
+
         def u_whole_start():
             if not (u_in_pad or _alias_u_padu(c)):
                 S["pad_u"][me] = S["u_send"][...]
@@ -3423,7 +3439,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 src_ref=u_dst,
                 dst_ref=S["pad_u"].at[me],
                 send_sem=S["pair_ssems"].at[ik_u],
-                recv_sem=S["u_rsems"].at[me],
+                recv_sem=_u_rsem(me),
                 device_id=(partner_u,),
             ).start()
             for d in coll._pair_far_order():
@@ -3431,7 +3447,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     src_ref=u_dst,
                     dst_ref=S["pad_u"].at[me],
                     send_sem=S["coll_ssems"].at[ik_u],
-                    recv_sem=S["u_rsems"].at[me],
+                    recv_sem=_u_rsem(me),
                     device_id=(2 * jnp.bitwise_xor(chip_u, d) + core_u,),
                 ).start()
 
@@ -3689,11 +3705,12 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         def _combine_half_rows(g_row0, n_r, s0):
                             assert n_r % 2 == 0, f"expected even half rows, got {n_r}"
                             carry_wmat = bool(
-                                n_r in (2, 4)
+                                n_r in (2, 4, 8)
                                 and K == 8
                                 and He == 4096
                                 and coll_fp8_mode(c) == 0
                             )
+                            fold_h = n_r < 8
                             if y_stripe_pipe:
                                 n_sub = n_r // y_r_str
 
@@ -3712,7 +3729,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                             my_row0 + g_row0,
                                             c,
                                             n_rows=n_r,
-                                            fold_2x=True,
+                                            fold_2x=fold_h,
                                         )
                                         if (carry_wmat and n_sub > 1)
                                         else sc_
@@ -3740,7 +3757,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 return None
                             # Unroll 2 sub-rows per iteration (matching y_stripe_pipe)
                             # so consecutive RMSNorm rsqrt/VPU chains overlap without
-                            # inner loop-latch drains on bs=8, 11, 12, 15, 16.
+                            # inner loop-latch drains on bs=8, 11, 12, 15, 16, 20, 22.
                             n_pairs = n_r // 2
 
                             def _one_pair(p, sc_):
@@ -3750,7 +3767,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                         my_row0 + g_row0,
                                         c,
                                         n_rows=n_r,
-                                        fold_2x=True,
+                                        fold_2x=fold_h,
                                     )
                                     if (carry_wmat and n_pairs > 1)
                                     else sc_
@@ -3802,7 +3819,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 return carry_
 
                             jax.lax.fori_loop(0, 2, _combine_half, 0)
-                        else:
+                        elif Rc == 6:
                             # Rc == 6: Half 0 (rows 0..3 -> 32 KiB) + Half 1 (rows 4..5 -> 16 KiB).
                             w_mat_0 = _combine_half_rows(0, 4, 0)
                             _mxu_combine_group8_pack_u(
@@ -3828,6 +3845,39 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 0,
                                 c,
                                 n_rows=2,
+                                fold_2x=True,
+                                w_mat=w_mat_1,
+                            )
+                            u_half_start(1)
+                        else:
+                            # Rc in (10, 12): Half 0 (rows 0..7 -> unfolded [8, 2048], 64 KiB)
+                            # + Half 1 (rows 8..Rc-1 -> dense-folded [8, 512|1024], 16|32 KiB).
+                            h1_rows = Rc - 8
+                            h1_w = 512 if Rc == 10 else 1024
+                            w_mat_0 = _combine_half_rows(0, 8, 0)
+                            _mxu_combine_group8_pack_u(
+                                w2_stage,
+                                S["wsel_v"],
+                                my_row0,
+                                u_dst.at[:, pl.ds(0, 2048)],
+                                0,
+                                c,
+                                n_rows=8,
+                                fold_2x=False,
+                                w_mat=w_mat_0,
+                            )
+                            u_half_start(0)
+                            w_mat_1 = _combine_half_rows(
+                                8, h1_rows, 8 // y_r_str if y_stripe_pipe else 0
+                            )
+                            _mxu_combine_group8_pack_u(
+                                w2_stage,
+                                S["wsel_v"],
+                                my_row0 + 8,
+                                u_dst.at[:, pl.ds(2048, h1_w)],
+                                0,
+                                c,
+                                n_rows=h1_rows,
                                 fold_2x=True,
                                 w_mat=w_mat_1,
                             )
@@ -4121,7 +4171,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 src_ref=S["pad_u"].at[rk],
                 dst_ref=S["pad_u"].at[rk],
                 send_sem=S["coll_ssems"].at[ik_u],
-                recv_sem=S["u_rsems"].at[rk],
+                recv_sem=_u_rsem(rk),
                 device_id=(me,),
             ).wait_recv()
 
@@ -4130,19 +4180,12 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 src_ref=S["pad_u"].at[rk],
                 dst_ref=S["pad_u"].at[rk],
                 send_sem=S["pair_ssems"].at[ik_u],
-                recv_sem=S["u_rsems"].at[rk],
+                recv_sem=_u_rsem(rk),
                 device_id=(partner_u,),
             ).start()
 
-        def _u_half_cs(h: int):
-            if Rc == 4:
-                return pl.ds(0 if h == 0 else 512, 512)
-            c0 = 0 if h == 0 else 1024
-            cw = 1024 if (h == 0 or Rc == 8) else 512
-            return pl.ds(c0, cw)
-
         def u_wait_recv_h(h: int, rk):
-            cs_u = _u_half_cs(h)
+            cs_u = _u_half_col_slice(h)
             pltpu.make_async_remote_copy(
                 src_ref=S["pad_u"].at[rk, :, cs_u],
                 dst_ref=S["pad_u"].at[rk, :, cs_u],
@@ -4152,12 +4195,32 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             ).wait_recv()
 
         def u_relay_start_h(h: int, rk):
-            cs_u = _u_half_cs(h)
+            cs_u = _u_half_col_slice(h)
             pltpu.make_async_remote_copy(
                 src_ref=S["pad_u"].at[rk, :, cs_u],
                 dst_ref=S["pad_u"].at[rk, :, cs_u],
                 send_sem=S["pair_ssems"].at[ik_u],
                 recv_sem=S["u_rsems"].at[h, rk],
+                device_id=(partner_u,),
+            ).start()
+
+        def u_wait_recv_s(s: int, rk):
+            rs_u = pl.ds(s * 8, 8)
+            pltpu.make_async_remote_copy(
+                src_ref=S["pad_u"].at[rk, rs_u],
+                dst_ref=S["pad_u"].at[rk, rs_u],
+                send_sem=S["coll_ssems"].at[ik_u],
+                recv_sem=S["u_rsems"].at[s, rk],
+                device_id=(me,),
+            ).wait_recv()
+
+        def u_relay_start_s(s: int, rk):
+            rs_u = pl.ds(s * 8, 8)
+            pltpu.make_async_remote_copy(
+                src_ref=S["pad_u"].at[rk, rs_u],
+                dst_ref=S["pad_u"].at[rk, rs_u],
+                send_sem=S["pair_ssems"].at[ik_u],
+                recv_sem=S["u_rsems"].at[s, rk],
                 device_id=(partner_u,),
             ).start()
 
@@ -4197,6 +4260,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             u_wait_recv_h(h, rk)
             u_relay_start_h(h, rk)
 
+        def _u_recv_relay_s(s, rk):
+            u_wait_recv_s(s, rk)
+            u_relay_start_s(s, rk)
+
         with _scope("u_ag"):
             if u_gate:
                 # Zero dead pad_u owner slots locally while live u_ag transfers are in
@@ -4227,6 +4294,25 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         ):
                             pl.when(owner_live(rk_p))(
                                 functools.partial(u_wait_recv_h, h, rk_p)
+                            )
+                elif u_stripe_2sem:
+                    # Receive & D2D-relay Stripe 0 (already in flight during Stripe-1
+                    # combine) before waiting on Stripe 1, overlapping Stripe-0 D2D
+                    # relays with Stripe-1 ICI flight.
+                    for s in (0, 1):
+                        for rk in (k1_u, k2_u, k3_u):
+                            pl.when(owner_live(rk))(
+                                functools.partial(_u_recv_relay_s, s, rk)
+                            )
+                    for s in (0, 1):
+                        for rk_p in (
+                            partner_u,
+                            jnp.bitwise_xor(k1_u, 1),
+                            jnp.bitwise_xor(k2_u, 1),
+                            jnp.bitwise_xor(k3_u, 1),
+                        ):
+                            pl.when(owner_live(rk_p))(
+                                functools.partial(u_wait_recv_s, s, rk_p)
                             )
                 else:
                     for rk in (k1_u, k2_u, k3_u):
@@ -4266,6 +4352,19 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     u_wait_recv_h(h, jnp.bitwise_xor(k1_u, 1))
                     u_wait_recv_h(h, jnp.bitwise_xor(k2_u, 1))
                     u_wait_recv_h(h, jnp.bitwise_xor(k3_u, 1))
+            elif u_stripe_2sem:
+                for s in (0, 1):
+                    u_wait_recv_s(s, k1_u)
+                    u_relay_start_s(s, k1_u)
+                    u_wait_recv_s(s, k2_u)
+                    u_relay_start_s(s, k2_u)
+                    u_wait_recv_s(s, k3_u)
+                    u_relay_start_s(s, k3_u)
+                for s in (0, 1):
+                    u_wait_recv_s(s, partner_u)
+                    u_wait_recv_s(s, jnp.bitwise_xor(k1_u, 1))
+                    u_wait_recv_s(s, jnp.bitwise_xor(k2_u, 1))
+                    u_wait_recv_s(s, jnp.bitwise_xor(k3_u, 1))
             else:
                 u_wait_recv(k1_u)
                 u_relay_start(k1_u)
@@ -4392,16 +4491,18 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 MR_u = 64 if R >= 256 else R
 
                 def _padu_col(m0, col0, width):
+                    d0 = m0 // Rc
+                    dn = MR_u // Rc
                     if u_stream_h:
                         if Rc == 4:
                             return _unfold_u4_stream_col(
                                 [
                                     S["pad_u"][rob(d), :, pl.ds(0, 512)]
-                                    for d in range(c.tp)
+                                    for d in range(d0, d0 + dn)
                                 ],
                                 [
                                     S["pad_u"][rob(d), :, pl.ds(512, 512)]
-                                    for d in range(c.tp)
+                                    for d in range(d0, d0 + dn)
                                 ],
                                 col0,
                             )
@@ -4413,18 +4514,42 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                         S["pad_u"][rob(d), :, pl.ds(1024, 1024)],
                                         col0,
                                     )
-                                    for d in range(c.tp)
+                                    for d in range(d0, d0 + dn)
                                 ],
                                 axis=0,
+                            )
+                        if Rc == 10:
+                            return _unfold_u10_stream_col(
+                                [
+                                    S["pad_u"][rob(d), :, pl.ds(col0, 1024)]
+                                    for d in range(d0, d0 + dn)
+                                ],
+                                [
+                                    S["pad_u"][rob(d), :, pl.ds(2048, 512)]
+                                    for d in range(d0, d0 + dn)
+                                ],
+                                col0,
+                            )
+                        if Rc == 12:
+                            return _unfold_u12_stream_col(
+                                [
+                                    S["pad_u"][rob(d), :, pl.ds(col0, 1024)]
+                                    for d in range(d0, d0 + dn)
+                                ],
+                                [
+                                    S["pad_u"][rob(d), :, pl.ds(2048, 1024)]
+                                    for d in range(d0, d0 + dn)
+                                ],
+                                col0,
                             )
                         return _unfold_u6_stream_col(
                             [
                                 S["pad_u"][rob(d), :, pl.ds(0, 1024)]
-                                for d in range(c.tp)
+                                for d in range(d0, d0 + dn)
                             ],
                             [
                                 S["pad_u"][rob(d), :, pl.ds(1024, 512)]
-                                for d in range(c.tp)
+                                for d in range(d0, d0 + dn)
                             ],
                             col0,
                         )
@@ -4450,10 +4575,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                         )
                     if pad_u_flat is not None:
                         return pad_u_flat[pl.ds(m0, MR_u), pl.ds(col0, width)]
+                    assert m0 % Rc == 0 and MR_u % Rc == 0
                     return jnp.concatenate(
                         [
                             S["pad_u"][rob(d), :, pl.ds(col0, width)]
-                            for d in range(c.tp)
+                            for d in range(d0, d0 + dn)
                         ],
                         axis=0,
                     )

@@ -1370,9 +1370,11 @@ class TestMuseMegakernelWaves2To4Bs8To16:
             (14, 64, 8, False, 2, False, False, True, 2),
             (15, 64, 8, False, 0, False, False, True, 2),
             (16, 64, 8, False, 0, False, False, True, 2),
-            # Above bs=16: Rc >= 10 disables u_stream_h / fold4 / fold6.
-            (17, 80, 10, True, 0, False, False, False, 2),
-            (20, 80, 10, False, 0, False, False, False, 2),
+            # Above bs=16: Rc in (10, 12) enables u_stream_h (still no fold4 / fold6);
+            # Rc == 16 uses 2-stripe stream_u_in_combine instead of u_stream_h.
+            (17, 80, 10, True, 0, False, False, True, 2),
+            (20, 80, 10, False, 0, False, False, True, 2),
+            (22, 96, 12, False, 0, False, False, True, 2),
             (32, 128, 16, False, 0, False, False, False, 2),
         ],
     )
@@ -1412,7 +1414,7 @@ class TestMuseMegakernelWaves2To4Bs8To16:
                     assert "y_rsems" not in plan
 
     @pytest.mark.parametrize("q", [1, 4, 8])
-    @pytest.mark.parametrize("n_req", [*range(1, 21), 32])
+    @pytest.mark.parametrize("n_req", [*range(1, 23), 32])
     def test_u_stream_halves_even_subrow_invariant(self, q, n_req):
         """Every config entering _combine_half_rows has even half sizes (n_r % 2 == 0)."""
         with (
@@ -1424,8 +1426,13 @@ class TestMuseMegakernelWaves2To4Bs8To16:
             if not tiled_u_stream_halves(cfg):
                 return
             Rc = cfg.rows_per_dev
-            assert Rc in (4, 6, 8)
-            halves = (Rc // 2, Rc // 2) if Rc in (4, 8) else (4, 2)
+            assert Rc in (4, 6, 8, 10, 12)
+            if Rc in (4, 8):
+                halves = (Rc // 2, Rc // 2)
+            elif Rc == 6:
+                halves = (4, 2)
+            else:
+                halves = (8, Rc - 8)
             assert all(h % 2 == 0 and h >= 2 for h in halves)
             y_str = tiled_y_stripe_rows(cfg)
             if y_str > 0:
@@ -2066,7 +2073,16 @@ def test_v12_11_qblock_vmem_and_feature_coexistence(n_req: int):
     assert cfg.u_live_gate is True
     assert tiled_u_fold4(cfg) == (cfg.rows == 32)
     assert tiled_u_fold6(cfg) == (cfg.rows == 48)
-    assert tiled_u_stream_halves(cfg) == (cfg.rows in (32, 48, 64))
+    assert tiled_u_stream_halves(cfg) == (cfg.rows in (32, 48, 64, 80, 96))
+    plan = dict(_scratch_plan_tiled(cfg))
+    assert plan["u_rsems"].shape == (2, 8)
+    if cfg.rows == 128:
+        cfg_pipe_ag = msgspec.structs.replace(cfg, pipe_ag=True)
+        assert dict(_scratch_plan_tiled(cfg_pipe_ag))["u_rsems"].shape == (8,)
+    if cfg.rows == 80:
+        assert plan["pad_u"].shape == (8, 8, 2560)
+    elif cfg.rows == 96:
+        assert plan["pad_u"].shape == (8, 8, 3072)
     want_tail = min(cfg.rows, -(-(4 * n_req) // 8) * 8)
     assert hl_compact_tail_row(cfg) == want_tail
     assert hl_compact_pad_rows(cfg) == max(
@@ -4390,6 +4406,137 @@ def test_mosaic_tpu_lowering_strided_w_mat_and_fori_loop_carry():
             jax.ShapeDtypeStruct((1,), jnp.int32),
         )
         assert "tpu_custom_call" in exp.mlir_module()
+
+
+@pytest.mark.parametrize("rc", (10, 12))
+@pytest.mark.parametrize("rank", range(8))
+def test_build_combine_w_mat_rc10_rc12_bit_exact(rc: int, rank: int):
+    """_build_combine_w_mat aligns non-8-aligned Rc=10/12 Half-0 and Half-1 rows bit-exactly."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        _build_combine_w_mat,
+    )
+
+    R = 8 * rc
+    K = 8
+
+    class _FakeDS:
+        def __init__(self, start, size):
+            self.start = start
+            self.size = size
+
+    class _Ref:
+        def __init__(self, arr):
+            self.arr = arr
+
+        def __getitem__(self, key):
+            r_k, c_k = key
+            assert isinstance(r_k, _FakeDS)
+            return jax.lax.dynamic_slice_in_dim(self.arr, r_k.start, r_k.size, axis=0)
+
+    def _fake_roll(x, shift, axis, stride=0, stride_axis=None):
+        if stride == 0:
+            return jnp.roll(x, shift, axis=axis)
+        assert axis == 1 and stride_axis == 0
+        rows = [
+            jnp.roll(x[i : i + 1, :], shift + i * stride, axis=1)
+            for i in range(x.shape[0])
+        ]
+        return jnp.concatenate(rows, axis=0)
+
+    rng = np.random.default_rng(100 * rc + rank)
+    wsel_np = rng.standard_normal((R, LANE)).astype(np.float32)
+    # Poison trailing columns >= K with NaNs to verify masking before strided roll.
+    wsel_np[:, K:] = np.nan
+    wsel_ref = _Ref(jnp.array(wsel_np))
+    c = SimpleNamespace(
+        rows=R,
+        rows_per_dev=rc,
+        expert_hidden=4096,
+        top_k=K,
+        row_tile=16,
+        tiled_vmem_pads=True,
+        bf16_collectives=True,
+        f_quant=False,
+        o_quant=False,
+    )
+
+    def _ref_wmat(w_src_8):
+        w_diag = np.zeros((8, 64), dtype=np.float32)
+        for ri in range(8):
+            w_diag[ri, ri * K : (ri + 1) * K] = w_src_8[ri, :K]
+        w_hi = jnp.array(w_diag).astype(jnp.bfloat16)
+        w_lo = (jnp.array(w_diag) - w_hi.astype(jnp.float32)).astype(jnp.bfloat16)
+        return np.asarray(jnp.concatenate([w_hi, w_lo], axis=0))
+
+    with (
+        patch.object(pl, "ds", _FakeDS),
+        patch.object(pl, "multiple_of", lambda x, m: x),
+        patch.object(pltpu, "roll", _fake_roll),
+    ):
+        r0 = jnp.int32(rank * rc)
+        # Half 0: 8 unfolded rows [r0, r0 + 8)
+        got0 = np.asarray(
+            _build_combine_w_mat(wsel_ref, r0, c, n_rows=8, fold_2x=False)
+        )
+        want0 = _ref_wmat(wsel_np[rank * rc : rank * rc + 8, :])
+        np.testing.assert_array_equal(got0, want0)
+        assert np.all(np.isfinite(got0))
+
+        # Half 1: rc - 8 rows folded to fill 8 sublanes (2x4 for Rc=10, 4x2 for Rc=12)
+        h1_r = rc - 8
+        got1 = np.asarray(
+            _build_combine_w_mat(wsel_ref, r0 + 8, c, n_rows=h1_r, fold_2x=True)
+        )
+        h1_rows = wsel_np[rank * rc + 8 : rank * rc + rc, :]
+        want1 = _ref_wmat(np.tile(h1_rows, (8 // h1_r, 1)))
+        np.testing.assert_array_equal(got1, want1)
+        assert np.all(np.isfinite(got1))
+
+
+@pytest.mark.parametrize("rc", (10, 12))
+@pytest.mark.parametrize("col0", (0, 1024))
+def test_unfold_u10_u12_stream_col_bit_exact(rc: int, col0: int):
+    """Pure 8-sublane unfolders for Rc=10 and Rc=12 invert 2-half pad_u folding bit-exactly."""
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        _fold_u2_to_8x512,
+        _fold_u4_to_8x1024,
+        _unfold_u10_stream_col,
+        _unfold_u12_stream_col,
+    )
+
+    R = 8 * rc
+    rng = np.random.default_rng(700 + rc * 10 + col0)
+    raw_u32 = rng.integers(0, 2**32, size=(R, 2048), dtype=np.uint32)
+    h0_list, h1_list = [], []
+    for rk in range(8):
+        blk = jnp.array(raw_u32[rk * rc : (rk + 1) * rc, :])
+        h0_list.append(blk[:8, col0 : col0 + 1024])
+        tail_pad = (
+            jnp.zeros((8, 2048), dtype=jnp.uint32).at[: rc - 8, :].set(blk[8:, :])
+        )
+        p0, p1 = tail_pad[:, :1024], tail_pad[:, 1024:]
+        h1_list.append(
+            _fold_u2_to_8x512(p0, p1) if rc == 10 else _fold_u4_to_8x1024(p0, p1)
+        )
+
+    with patch.object(
+        pltpu, "roll", lambda x, shift, axis: jnp.roll(x, shift, axis=axis)
+    ):
+        got = (
+            _unfold_u10_stream_col(h0_list, h1_list, col0)
+            if rc == 10
+            else _unfold_u12_stream_col(h0_list, h1_list, col0)
+        )
+    np.testing.assert_array_equal(np.asarray(got), raw_u32[:, col0 : col0 + 1024])
 
 
 if __name__ == "__main__":

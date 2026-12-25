@@ -91,6 +91,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     hl_compact_tail_height,
     hl_compact_tail_row,
     hl_words,
+    tiled_u_stream_halves,
     tiled_y_chip_perm,
     u_words,
     untiled_few_fold,
@@ -2099,7 +2100,11 @@ def build_kernel(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None):
                 and c.pair_ag >= 1
                 and not c.pipe_ag
                 and not pipe_u
-                and (Rc in (4, 6) or (Rc >= 8 and Rc % 8 == 0))
+                and (
+                    Rc in (4, 6)
+                    or (Rc >= 8 and Rc % 8 == 0)
+                    or tiled_u_stream_halves(c)
+                )
                 and nk_u_ in (2, 4)
                 and tk_u_ == He // nk_u_
                 and nn_u_ == 1

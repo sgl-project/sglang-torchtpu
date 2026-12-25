@@ -164,14 +164,13 @@ def _alias_attn_p_ysend(c: MKConfig) -> bool:
 
 
 def _alias_pads_into_w13(c: MKConfig) -> bool:
-    """Temporal-alias compact e8m0+INT8 residual pads onto expert w13 slots [4:6].
+    """Temporal-alias compact e8m0+INT8 residual pads onto expert w13 slots.
 
-    When ``hl_compact_e8m0(c)`` is active on ``R <= 64`` with 6 FP4 expert slots
-    (``kv_slots <= 4`` so attention never touches ``w13[4:6]``), ``w13[4:6]``
-    reshaped to ``(tp, 128, 1024)`` u32 holds ``pad_o_rs_d2d`` (slots 0..3, cols
-    0..512), ``pad_o_rs`` (slots 4..6, cols 0..256), ``pad_o_ag`` / ``pad_f``
-    (all 8 slots, cols 512..768), and ``o_send`` / ``f_send`` (slot 0, cols
-    768..1024), all with ``R + 8 <= 72 <= 128`` rows and zero extra VMEM.
+    When ``hl_compact_e8m0(c)`` is active on ``R <= 128`` with 6 FP4 expert
+    slots (``kv_slots <= 4``), ``w13[4:6]`` reshaped to ``(tp, 128, 1024)`` u32
+    (or ``w13[2:6]`` -> ``(tp, 256, 1024)`` u32 when ``pad_rows > 128`` with
+    ``kv_ring_fp8``) holds ``pad_o_rs_d2d``, ``pad_o_rs``, ``pad_o_ag``/``pad_f``,
+    and ``o_send``/``f_send`` at zero extra VMEM.
     """
     return bool(hl_compact_e8m0(c) and not _alias_lhs_w13(c))
 
@@ -535,8 +534,18 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
     u_w = u_words(c)
     u_fold4 = tiled_u_fold4(c)
     u_fold6 = tiled_u_fold6(c)
-    u_r_buf = 8 if (u_fold4 or u_fold6) else Rc
-    u_w_buf = u_w // 2 if u_fold4 else ((u_w * 3) // 4 if u_fold6 else u_w)
+    u_stream_h = tiled_u_stream_halves(c)
+    u_r_buf = 8 if (u_fold4 or u_fold6 or u_stream_h) else Rc
+    if u_fold4:
+        u_w_buf = u_w // 2
+    elif u_fold6:
+        u_w_buf = (u_w * 3) // 4
+    elif u_stream_h and Rc != 8:
+        # Rc in (10, 12): pack Rc rows into 8 exact sublanes (2560 / 3072 u32 words),
+        # saving 384 / 256 KiB of VMEM vs sublane-padded (10/12 -> 16, 2048).
+        u_w_buf = (u_w * Rc) // 8
+    else:
+        u_w_buf = u_w
     if not _alias_tiled_obuf_ysend(c):
         items += [("o_buf", vmem((ob_n, o_rs_rows, o_rs_w), u32))]
     items += [
@@ -652,7 +661,16 @@ def _scratch_plan_tiled(c: MKConfig) -> list:
             ("coll_rsems", pltpu.SemaphoreType.DMA((n_coll_sems,))),
         ]
         if tp > 1 and c.rows >= 32:
-            if tiled_u_stream_halves(c):
+            can_rc16_2sem = (
+                vy >= 2
+                and c.combine_loop
+                and Rc == 16
+                and not c.pipe_ag
+                and c.pair_ag >= 1
+                and c.top_k == 8
+                and c.expert_hidden == 4096
+            )
+            if tiled_u_stream_halves(c) or can_rc16_2sem:
                 items += [("u_rsems", pltpu.SemaphoreType.DMA((2, tp)))]
             else:
                 items += [("u_rsems", pltpu.SemaphoreType.DMA((tp,)))]
