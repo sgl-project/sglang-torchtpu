@@ -1804,6 +1804,11 @@ class TpuDcpSplitMLATokenToKVPool(TpuSplitMLATokenToKVPool):
     are refused under DCP (tpu_platform._validate_decode_context_parallel).
     """
 
+    # A request's page ids address this rank's stripes of its pages, which the
+    # whole-page host copy does not take: a P/D decode retracts a request by
+    # having the prefill recompute it (retraction_needs_rebootstrap).
+    copies_pages_to_host = False
+
     @classmethod
     def index_dcp_size(cls) -> int:
         from sglang.srt.runtime_context import get_parallel

@@ -2057,6 +2057,62 @@ def test_tensor_parallel_prefill_feeds_a_tensor_parallel_decode(dcp, num_pages):
     assert page_sources == owners
 
 
+def test_a_dcp_decode_rebootstrap_moves_the_room_again():
+    """A retracted request on a DCP decode bootstraps again under its room
+    (retraction_needs_rebootstrap): once both ends clear the room, the
+    prefill's recomputed pages and state move into the decode's new pages."""
+    w = _make_tp_prefill_world(dcp=True)
+    request(w, list(range(2, 9)), [20, 19])
+    settle_tp_prefill(w)
+    assert all(str(ROOM) in d.manager._completed_recv for d in w.decodes)
+    # Both ends clear the room (conn.clear_room), the controller forgets it,
+    # and the prefill recomputes the request: a new state row on every rank.
+    for t in (*w.stages, *w.decodes):
+        t.clear(ROOM)
+        t.manager._completed_send.discard(str(ROOM))
+        t.manager._completed_recv.discard(str(ROOM))
+    for store in (w.kv, w.state):
+        store.registered.clear()
+        store.sources.clear()
+    for t in w.stages:
+        for tensor in t.groups.state:
+            blocks_of(tensor)[2].random_(0, 256)
+    src_pages, dst_stripes = list(range(10, 19)), [26, 25, 24]
+    request(w, src_pages, dst_stripes)
+    settle_tp_prefill(w)
+    assert not any(t.manager._failed for t in (*w.stages, *w.decodes))
+    assert all(str(ROOM) in t.manager._completed_send for t in w.stages)
+    assert all(str(ROOM) in d.manager._completed_recv for d in w.decodes)
+    last = len(src_pages) - 1
+    for d in w.decodes:
+        d_rank = d.manager.attn_tp_rank
+        for pool, landed in zip(d.pools, d.tensors, strict=True):
+            tag = pool["tag"]
+            moved = (
+                [(len(dst_stripes) - 1, last)]
+                if pl.is_last_page_pool(tag)
+                else [(s, min(s * TP + d_rank, last)) for s in range(len(dst_stripes))]
+            )
+            for s, g in moved:
+                owner = w.stages[g % TP]
+                src = blocks_of(owner.tensors[owner._pool_tags().index(tag)])
+                assert torch.equal(
+                    blocks_of(landed)[dst_stripes[s]], src[src_pages[g]]
+                ), (d_rank, tag, g)
+        holder = w.stages[d_rank]
+        for tag, landed in zip(d.side.tags, d.groups.state, strict=True):
+            row = holder.groups.state[holder.side.tags.index(tag)][2]
+            assert torch.equal(bytes_of(landed[3]), bytes_of(row)), (d_rank, tag)
+
+
+def settle_tp_prefill(w):
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    w.pump()
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+
+
 def test_a_tensor_parallel_prefill_stripes_only_whole_pages():
     """A producer whose ranks stripe whole pages cannot also hold per-head KV
     for a tensor-parallel consumer."""
