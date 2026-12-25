@@ -2,6 +2,7 @@
 
 import sys
 import unittest
+from copy import deepcopy
 from pathlib import Path
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -66,6 +67,23 @@ class TestKimiK31Dflash(unittest.TestCase):
             self.assertEqual(env[name], value, name)
         self.assertEqual(env["SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER"], "1")
         self.assertEqual(env["SGLANG_RAGGED_VERIFY_MODE"], "static")
+        self.assertEqual(env["SGLANG_TPU_DFLASH_DRAFT_KV_RING"], "1")
+
+    def test_a_host_kv_tier_turns_the_async_copy_worker_on(self):
+        hicache = deepcopy(SERVER_CONFIG)
+        hicache["server_args"]["enable_hierarchical_cache"] = True
+        env = dflash.with_dflash(hicache, 4)["runtime_env"]
+        self.assertEqual(env["SGLANG_TPU_ASYNC_COPY_WORKER"], "1")
+        env = dflash.with_dflash(SERVER_CONFIG, 4)["runtime_env"]
+        self.assertEqual(env["SGLANG_TPU_ASYNC_COPY_WORKER"], "0")
+
+    def test_a_dcp_target_turns_dcp_verify_on(self):
+        dcp = deepcopy(SERVER_CONFIG)
+        dcp["server_args"]["dcp_size"] = 8
+        env = dflash.with_dflash(dcp, 4)["runtime_env"]
+        self.assertEqual(env["SGLANG_TPU_DCP_SPEC_VERIFY"], "1")
+        env = dflash.with_dflash(SERVER_CONFIG, 4)["runtime_env"]
+        self.assertNotIn("SGLANG_TPU_DCP_SPEC_VERIFY", env)
 
 
 if __name__ == "__main__":

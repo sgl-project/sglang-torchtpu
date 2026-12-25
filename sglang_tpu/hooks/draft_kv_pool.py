@@ -18,6 +18,16 @@ draft_mha_pool_class, draft_cell_size_per_token
   Remove when: the configurator asks the platform for the pool class, and its
        bytes per token, of the runner's own attention backend.
 
+price_tpu_draft_kv_ring
+  Why: with SGLANG_TPU_DFLASH_DRAFT_KV_RING the TPU spec worker keeps the draft
+       KV in a ring per request row, a fixed pool the KV budget otherwise leaves
+       to the memory past the target pool (core prices only its own ring).
+  How: AROUND KVCacheConfigurator._dflash_draft_kv_ring_bytes: on a DFlash
+       target runner, the ring's tokens (DraftKvRing over the request rows) at
+       the draft's bytes per token.
+  Upstream PR or issue: not filed yet.
+  Remove when: the TPU spec worker uses core's DFlash draft KV ring.
+
 derive_unified_draft_pool_sizes, attach_unified_draft_kv_pool
   Why: TpuUnifiedSWATokenToKVPoolAllocator hands out logical slot IDs in
        [0, size_full) and allocates M_T physical pages per SWA logical page,
@@ -101,6 +111,54 @@ def draft_cell_size_per_token(
     )
     # Never below the generic count: the fused pool only adds padding.
     return max(generic, int(per_layer) * int(draft_num_layers))
+
+
+def price_tpu_draft_kv_ring(original, configurator) -> int:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if (
+        configurator.is_draft_worker
+        or not configurator.spec_algorithm.is_dflash_family()
+        or not tpu_envs.SGLANG_TPU_DFLASH_DRAFT_KV_RING.get()
+    ):
+        return original(configurator)
+    import logging
+    import math
+
+    from sglang.srt.runtime_context import get_schedule, get_spec
+    from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import DraftKvRing
+
+    ring = DraftKvRing.create(
+        window=configurator.spec_aux_config.draft_model_config.hf_config.sliding_window,
+        verify_width=get_spec().speculative_num_draft_tokens,
+        page_size=get_schedule().page_size,
+    )
+    max_num_reqs = max(
+        1, get_schedule().max_running_requests // configurator.attn_dp_size
+    )
+    # Request rows, P/D decode pre-alloc rows and the padding row, as the pool.
+    rows = (
+        configurator._req_pool_rows(max_num_reqs)
+        + configurator._req_pool_pre_alloc_size()
+        + 1
+    )
+    # The pool the draft worker allocates for the ring: its rows in the draft's
+    # loc space, which DCP widens; the pages a token-paged DCP draft pool pads
+    # (KVCacheConfigurator.pool_pad_tokens); and the pool's padding page.
+    page_size = get_schedule().page_size
+    scale = configurator.dflash_draft_loc_space_scale
+    pool_tokens = math.ceil(ring.num_tokens(rows) / scale) * scale
+    pool_tokens += (scale - 1) * page_size + page_size
+    ring_bytes = pool_tokens * int(configurator.dflash_draft_cell_size_per_token)
+    logging.getLogger(__name__).info(
+        "TPU DFlash draft KV ring: %d request rows of %d tokens in a %d-token "
+        "pool, %.2f GB charged to the KV budget.",
+        rows,
+        ring.ring_tokens,
+        pool_tokens,
+        ring_bytes / (1 << 30),
+    )
+    return ring_bytes
 
 
 def derive_unified_draft_pool_sizes(original, configurator, *, config):

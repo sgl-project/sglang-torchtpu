@@ -94,7 +94,7 @@ def _hosts_draft(kvc) -> bool:
 def _with_dflash_draft(configurator, kvc, cell_size: int) -> int:
     """cell_size plus the DFLASH / DSPARK draft's KV bytes per target token, the
     same charge DefaultPoolConfigurator adds (none where no draft is built, or for
-    a draft KV ring, which is charged as a fixed pool)."""
+    a draft KV ring, core's or the TPU spec worker's, charged as a fixed pool)."""
     from sglang.srt.model_executor.pool_configurator import (
         _charges_dflash_draft_kv_per_token,
         _dflash_draft_cell_size,
@@ -102,9 +102,14 @@ def _with_dflash_draft(configurator, kvc, cell_size: int) -> int:
     from sglang.srt.speculative.dflash_utils import (
         scale_kv_cell_size_per_token_for_dflash,
     )
+    from sglang_tpu.envs import envs as tpu_envs
 
     draft_layers = kvc.spec_aux_config.dflash_draft_num_layers
-    if not draft_layers or not _charges_dflash_draft_kv_per_token(kvc):
+    if (
+        not draft_layers
+        or not _charges_dflash_draft_kv_per_token(kvc)
+        or tpu_envs.SGLANG_TPU_DFLASH_DRAFT_KV_RING.get()
+    ):
         return cell_size
     return scale_kv_cell_size_per_token_for_dflash(
         target_cell_size_per_token=cell_size,
