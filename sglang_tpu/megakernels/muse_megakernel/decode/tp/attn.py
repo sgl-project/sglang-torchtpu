@@ -1096,7 +1096,8 @@ def _run_swa_4req_schedule(
         pre_g: Maximum concurrently prefetched requests ``geo.kr // W``.
         issue_fn: Callback ``(lo, hi)`` issuing KV prologue DMAs for requests ``[lo, hi)``.
         quad_fn: Callback ``(j_even) -> bool`` attempting a 4-request (or 3-request masked) quad.
-        pair_fn: Callback ``(j_even) -> bool`` attempting a 2-request pair.
+        pair_fn: Optional callback ``(j_even) -> bool`` attempting a 2-request pair,
+            or ``None`` to omit the pair arm (saving IMEM at ``rows >= 128``).
         single_fn: Callback ``(j)`` running the single-request fallback for request ``j``.
     """
 
@@ -1122,7 +1123,6 @@ def _run_swa_4req_schedule(
         # than pair + odd-tail (~0.5 us/layer faster, zero extra KV DMA because
         # the 4th lane reuses request j+2's prefetched slot and zeroes its output).
         can_quad = even_j & (j + 3 <= n_req_live)
-        can_pair = even_j & (j + 2 <= n_req_live)
 
         def _try_quad():
             ok = quad_fn(j_even)
@@ -1130,12 +1130,15 @@ def _run_swa_4req_schedule(
                 ok, jnp.minimum(jnp.int32(4), n_req_live - j_even), jnp.int32(0)
             )
 
-        def _try_pair():
-            ok = pair_fn(j_even)
-            return jnp.where(ok, jnp.int32(2), jnp.int32(0))
-
         step = jax.lax.cond(can_quad, _try_quad, lambda: jnp.int32(0))
-        step = jax.lax.cond((step == 0) & can_pair, _try_pair, lambda: step)
+        if pair_fn is not None:
+            can_pair = even_j & (j + 2 <= n_req_live)
+
+            def _try_pair():
+                ok = pair_fn(j_even)
+                return jnp.where(ok, jnp.int32(2), jnp.int32(0))
+
+            step = jax.lax.cond((step == 0) & can_pair, _try_pair, lambda: step)
 
         @pl.when(step == 0)
         def _do_single():
@@ -1191,6 +1194,25 @@ def run_attention_requests(k: KernelCtx, geo, l, n_req_live):
             with _scope("kv_prologue"):
                 _swa_issue_requests(k, geo, l, lo, hi)
 
+        # At rows >= 128 (bs=32, 8 full quads), omitting the secondary 2-req
+        # pair arm saves ~1.9k IMEM bundles inside the rolled layer loop
+        # (keeping the loop inside the 64K TPU7x I-cache); partial batches
+        # with n_req_live % 4 == 2 cleanly use the single-request fallback.
+        swa_pair_fn = (
+            (
+                lambda j_even: _request_swa_pair_body(
+                    k,
+                    geo,
+                    l,
+                    j_even,
+                    n_req_live,
+                    skip_prefetch=True,
+                    return_handled=True,
+                )
+            )
+            if k.c.rows < 128
+            else None
+        )
         _run_swa_4req_schedule(
             k.c.n_req,
             n_req_live,
@@ -1199,9 +1221,7 @@ def run_attention_requests(k: KernelCtx, geo, l, n_req_live):
             quad_fn=lambda j_even: _request_swa_quad_body(
                 k, geo, l, j_even, n_req_live, skip_prefetch=True, return_handled=True
             ),
-            pair_fn=lambda j_even: _request_swa_pair_body(
-                k, geo, l, j_even, n_req_live, skip_prefetch=True, return_handled=True
-            ),
+            pair_fn=swa_pair_fn,
             single_fn=lambda j: _request_swa_attention_body(
                 k, geo, l, j, n_req_live, skip_prefetch=True
             ),
