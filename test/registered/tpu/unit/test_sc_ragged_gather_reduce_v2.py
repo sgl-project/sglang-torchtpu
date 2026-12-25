@@ -243,6 +243,21 @@ class BlockBoundaryTest(jtu.JaxTestCase):
         )
         self._assert_matches_reference(x, indices, topk_weights, valid, topk)
 
+    def test_narrow_hidden_fallback_above_vmem_threshold(self):
+        # hidden_size=512 cannot split across >=2 SparseCore column partitions on
+        # v7x (32 subcores > 16 SIMD lanes), so large token buckets must fall back
+        # cleanly to TensorCore gather-reduce instead of asserting at trace time.
+        topk, hidden_size = 8, 512
+        num_tokens = _num_tokens(topk, hidden_size, min_tokens=4096)
+        x, indices, topk_weights, valid = _masked_inputs(
+            num_tokens,
+            topk,
+            hidden_size,
+            4,
+            _half_window(num_tokens * topk),
+        )
+        self._assert_matches_reference(x, indices, topk_weights, valid, topk)
+
 
 if __name__ == "__main__":
     unittest.main(testLoader=jtu.JaxTestLoader())
