@@ -712,7 +712,9 @@ class RaidenPoolTransfer:
         """Early-part and stage-group configuration and state, both off by default."""
         self.early_parts = envs.SGLANG_RAIDEN_PIPELINE_EARLY_PARTS.get()
         self.part_min_pages = max(1, envs.SGLANG_RAIDEN_PIPELINE_PART_PAGES.get())
-        self.max_transfer_pages = 0
+        self.max_transfer_pages = max(
+            0, envs.SGLANG_TEST_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES.get()
+        )
         self.stage_parts = (
             envs.SGLANG_RAIDEN_PIPELINE_STAGE_PARTS.get() and self.producer
         )
@@ -1254,19 +1256,19 @@ class RaidenPoolTransfer:
 
     def _transfer_page_cap(self, room) -> int:
         """Maximum pages per transfer part so one transfer stays within
-        tpu-sync's 2**20 copy-plan limit (pages x pools x consumer ranks).
-        Returns 0 if consumer metadata has not arrived yet."""
+        tpu-sync's 2**20 copy-plan limit (pages x pools x consumer ranks), a
+        multiple of the consumer's DCP stripes. Returns 0 if consumer metadata
+        has not arrived yet: every worker of a producer cuts a room's parts at
+        the same stripe-aligned pages."""
         replies = self.replies.get(room)
-        max_stripe = (
-            max((int(v) for v in self._dst_page_stripes(room).values()), default=1)
-            if replies
-            else 1
+        if not replies:
+            return 0
+        max_stripe = max(
+            (int(v) for v in self._dst_page_stripes(room).values()), default=1
         )
         if self.max_transfer_pages > 0:
             cap = self.max_transfer_pages
         else:
-            if not replies:
-                return 0
             dst_attn_tp = max(
                 (int(meta.get("attn_tp_size") or 1) for meta in replies.values()),
                 default=1,
@@ -1283,18 +1285,31 @@ class RaidenPoolTransfer:
 
     def _cap_closing(self, room, full: list[int]) -> None:
         """Offer what a closing transfer would hold beyond the per-transfer
-        page cap as sequential parts of that many pages. Hold the manager's
-        state lock."""
+        page cap as sequential parts of that many pages. The workers of a
+        tensor-parallel prefill each cut the same parts and stripe each part's
+        pages between them as they do the closing transfer's. Hold the
+        manager's state lock."""
         cap = self._transfer_page_cap(room)
         offered = self.early.get(room, {}).get("offered", 0)
-        if not cap or self.stripe is not None or len(full) - offered <= cap:
+        if not cap or len(full) - offered <= cap:
             return
         state = self.early.setdefault(room, dict(offered=0, pending=None, parts=[]))
         # Pages still gathering for an early part move with these parts.
         state["pending"] = None
+        cut = len(state["parts"])
         while len(full) - state["offered"] > cap:
             start = state["offered"]
             self._add_part(state, start, full[start : start + cap])
+        if self.rank == 0:
+            logger.info(
+                "Raiden pipeline room %s: %d pages move as %d parts of %d pages "
+                "and a closing transfer of %d",
+                room,
+                len(full) - offered,
+                len(state["parts"]) - cut,
+                cap,
+                len(full) - state["offered"],
+            )
 
     def _prefix_pages(self, room) -> int:
         """Pages of the request the decode already holds (its radix cache).
@@ -2173,10 +2188,8 @@ class RaidenPoolTransfer:
         if is_first:
             with mgr._state_lock:
                 item = self.sent.get(room)
-                needs_cap = (
-                    item is not None
-                    and self.stripe is None
-                    and 0 < self._transfer_page_cap(room) < len(item["full"])
+                needs_cap = item is not None and (
+                    0 < self._transfer_page_cap(room) < len(item["full"])
                 )
                 if skip or needs_cap:
                     self._close_again(room)

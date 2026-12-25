@@ -266,6 +266,13 @@ the variable a tensor-parallel prefill keeps the pull and push paths above.
   decode rank `r`; without DCP it sends them to every decode rank. The last
   page's raw rows go to every decode rank, and each prefill rank's share of
   the state row goes to the decode rank that holds the same heads.
+- tpu-sync plans at most 2**20 copies per transfer (pages x pools x decode
+  ranks), so a longer request moves as parts of that many pages
+  (`<room>.p<i>`, a multiple of the decode's DCP size) and a closing transfer
+  with the rest, the last page's raw rows and the state. Every prefill rank
+  cuts the same parts, and page `i` of a part moves from rank `i % tp`.
+  `SGLANG_TEST_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES` on the prefill sets the
+  pages per part instead, for tests.
 - The three overlap modes below are refused at startup. A decode that already
   holds every page of a request (a prefix cache) fails the request, since the
   state does not move without the pages.
