@@ -59,7 +59,10 @@ class TestKimiK31PdRecipe(unittest.TestCase):
         self.assertEqual(prefill["disaggregation_mode"], "prefill")
         self.assertEqual(decode["disaggregation_mode"], "decode")
         for args in (prefill, decode):
-            self.assertEqual(args["disaggregation_transfer_backend"], "raiden")
+            # 'raiden' is the deprecated name of tpu-sync.
+            self.assertIn(
+                args["disaggregation_transfer_backend"], ("tpu-sync", "raiden")
+            )
             self.assertEqual(args["sampling_backend"], "pytorch")
             # The warmup request of a disaggregated engine needs its peer.
             self.assertTrue(args["skip_server_warmup"])
@@ -70,6 +73,31 @@ class TestKimiK31PdRecipe(unittest.TestCase):
         # retracted request up with.
         self.assertEqual(decode["disaggregation_decode_retraction_backup"], "none")
         self.assertNotIn("disaggregation_decode_retraction_backup", prefill)
+
+    def test_a_spec_decode_runs_the_async_result_copy(self):
+        """The decode's KV free fence covers draft KV writes only through the
+        copied draft tail; server.py itself keeps the copy worker off."""
+        self.assertEqual(
+            SERVER_CONFIG["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"], "0"
+        )
+        server = deepcopy(SERVER_CONFIG)
+        server["server_args"]["speculative_algorithm"] = "DFLASH"
+        prefill, decode = roles(server)
+        self.assertEqual(decode["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"], "1")
+        self.assertEqual(prefill["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"], "0")
+        self.assertEqual(
+            DECODE_CONFIG["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"], "0"
+        )
+
+    def test_a_spec_server_keeps_no_draft_kv_ring(self):
+        """The TPU spec worker refuses the DFlash draft KV ring on P/D engines."""
+        server = deepcopy(SERVER_CONFIG)
+        server["server_args"]["speculative_algorithm"] = "DFLASH"
+        server["runtime_env"]["SGLANG_TPU_DFLASH_DRAFT_KV_RING"] = "1"
+        for role in roles(server):
+            self.assertEqual(
+                role["runtime_env"]["SGLANG_TPU_DFLASH_DRAFT_KV_RING"], "0"
+            )
 
     def test_roles_copy_the_server_config(self):
         server = deepcopy(SERVER_CONFIG)
