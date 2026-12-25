@@ -1010,6 +1010,8 @@ def _global_tn_page_step(
 def _use_global_shallow(k: KernelCtx, geo) -> bool:
     """Whether global layers use the shallow Depth-2 BF16-Q/BF16-P single-loop pipeline.
 
+    Supports ``4 <= c.n_req <= 32`` (covering ``q=4`` up to ``bs=32, R=128`` and
+    ``q=8`` up to ``bs=16, R=128``; ``q=8, bs=32`` is excluded by ``c.kv_ring_fp8``).
     Requires ``geo.kr == 32`` (32 chunks on serving TPU7x) so steady-state
     KV refills maintain an 18-chunk prefetch distance over HBM3e, and ``S["w2"]``
     shape ``>= (3, 64, 4096)`` (u32) to host 4 static 1024-token BF16 P slots
@@ -1033,7 +1035,7 @@ def _use_global_shallow(k: KernelCtx, geo) -> bool:
         and k.hkv == 2
         and k.g == 8
         and (k.q == 8 or (k.q == 4 and k.R >= 32))
-        and 4 <= c.n_req <= 16
+        and 4 <= c.n_req <= 32
         and c.bf16_collectives
         and c.kv_ring_fp8
         and cpt_g == 1024
@@ -1571,7 +1573,7 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
     else:
         single_kv_ref = None
     hoist_rows = tpu_envs.SGLANG_TPU_MUSE_MK_ATTN_HOIST_MAX_ROWS.get()
-    hoist_kv = (R <= 64 or c.attn_opt == 5) if hoist_rows is None else R <= hoist_rows
+    hoist_kv = (R <= 128 or c.attn_opt == 5) if hoist_rows is None else R <= hoist_rows
     n_alias_p = _attn_p_ysend_streams(c)
 
     if not isinstance(n_clean, int):
