@@ -4501,5 +4501,48 @@ def test_unfold_u10_u12_stream_col_bit_exact(rc: int, col0: int):
     np.testing.assert_array_equal(np.asarray(got), raw_u32[:, col0 : col0 + 1024])
 
 
+@pytest.mark.parametrize(
+    "q,n_req,want_shallow",
+    [
+        (4, 16, True),
+        (4, 17, True),
+        (4, 20, True),
+        (4, 22, True),
+        (4, 32, True),
+        (4, 33, False),
+        (8, 16, True),
+        (8, 32, False),
+    ],
+)
+def test_use_global_shallow_r80_to_r128_gates(q: int, n_req: int, want_shallow: bool):
+    """_use_global_shallow enables Depth-2 BF16-Q/BF16-P global attention up to bs=32 (R<=128)."""
+    from sglang_tpu.megakernels.muse_megakernel.decode.tp.attn import (
+        _use_global_shallow,
+    )
+
+    with (
+        tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+        tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+        tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+    ):
+        cfg = _q4_config(q=q, n_req=n_req)
+        k_stub = SimpleNamespace(
+            c=cfg,
+            R=cfg.rows,
+            q=cfg.rows_per_req,
+            hd=cfg.head_dim,
+            hkv=cfg.kv_heads,
+            g=cfg.g,
+            ps=cfg.page_size,
+            S={"w2": SimpleNamespace(shape=(6, 64, 4096))},
+        )
+        geo_global = SimpleNamespace(
+            is_global=True,
+            cp=cfg.chunk_pages,
+            kr=cfg.kv_ring,
+        )
+        assert _use_global_shallow(k_stub, geo_global) is want_shallow
+
+
 if __name__ == "__main__":
     unittest.main()
