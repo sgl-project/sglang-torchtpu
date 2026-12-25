@@ -11,6 +11,9 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     KeyedReqList,
@@ -270,6 +273,7 @@ class _EarlySendScheduler(SchedulerDisaggregationPrefillMixin):
         self.enable_overlap = True
         self.forward_stream = object()
         self.token_to_kv_pool_allocator = SimpleNamespace(page_size=4)
+        self.scheduler_extension = SchedulerExtension()
         self.send_kv_chunk = Mock()
 
 

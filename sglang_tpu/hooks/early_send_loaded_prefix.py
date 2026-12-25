@@ -44,8 +44,6 @@ def _wait_for_load_backs(*, cache_controller, consumer_index) -> None:
 
 
 def _send_cached_prefix(scheduler, req) -> None:
-    from sglang_tpu.prefill_early_send import tpu_clip_cached_prefix_send_end
-
     if req.pending_bootstrap:
         return
     # prefix_len counts the loaded host hits, all device-resident once landed.
@@ -57,7 +55,9 @@ def _send_cached_prefix(scheduler, req) -> None:
         return
     if scheduler.enable_overlap:
         # The previous forward may still write pages this prefix matched.
-        cached_end = tpu_clip_cached_prefix_send_end(scheduler, req, cached_end)
+        cached_end = scheduler.scheduler_extension.prepare_cached_prefix_early_send(
+            scheduler, req, cached_end
+        )
         if cached_end <= req.start_send_idx:
             return
     scheduler.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)

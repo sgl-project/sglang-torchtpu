@@ -115,7 +115,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_spec,
 )
-from sglang.srt.utils import is_npu, is_tpu, rank_consensus_checker
+from sglang.srt.utils import is_npu, rank_consensus_checker
 from sglang.srt.utils.device import async_d2h
 
 if TYPE_CHECKING:
@@ -135,14 +135,6 @@ logger = logging.getLogger(__name__)
 PREFILL_INPUT_POLL_INTERVAL_S = 0.0001
 
 _is_npu = is_npu()
-_is_tpu = is_tpu()
-
-if _is_tpu:
-    from sglang_tpu.prefill_early_send import (
-        tpu_clip_cached_prefix_send_end,
-        tpu_clip_hicache_load_send_end,
-        tpu_update_inflight_kv_write_pages,
-    )
 
 
 def should_force_retry(req: Req) -> bool:
@@ -521,18 +513,14 @@ class PrefillBootstrapQueue:
                     kv_pool.page_size,
                     slot_layer_ids=slot_layer_ids,
                 )
-        # Raiden needs the per-layer device KV tensors (it indexes their major
-        # dim as pages). The TPU fused KV pool exposes them via kv_buffer.
-        if hasattr(kv_manager, "set_kv_caches"):
-            from sglang_tpu.disaggregation.raiden.conn import get_raiden_kv_caches
-
-            kv_manager.set_kv_caches(
-                get_raiden_kv_caches(
-                    self.token_to_kv_pool,
-                    draft_pool=(
-                        self.draft_token_to_kv_pool if transfer_draft_cache else None
-                    ),
-                )
+        # Backends that register per-layer device KV tensors directly override
+        # bind_kv_pools to bind both pools in one step after manager construction.
+        if hasattr(kv_manager, "bind_kv_pools"):
+            kv_manager.bind_kv_pools(
+                self.token_to_kv_pool,
+                draft_kv_pool=(
+                    self.draft_token_to_kv_pool if transfer_draft_cache else None
+                ),
             )
         return kv_manager
 
@@ -966,10 +954,7 @@ class SchedulerDisaggregationPrefillMixin:
         poll_transfers_while_waiting = self._is_transfer_wait_polling_enabled()
         poll_hicache_while_waiting = self._is_hicache_wait_polling_enabled()
         self.result_queue = deque()
-        if _is_tpu:
-            # KV page ids the in-flight forward may write, None when nothing is
-            # in flight. The cached-prefix early send must not read these pages.
-            self.tpu_inflight_kv_write_page_ids = None
+        self.scheduler_extension.update_early_send_inflight_writes(self, None)
         batch_result_completion_status = torch.empty(1, dtype=torch.int32, device="cpu")
         # True when intake repeats while the oldest batch result is unfinished.
         waiting_for_batch_result = False
@@ -1102,8 +1087,7 @@ class SchedulerDisaggregationPrefillMixin:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
 
-            if _is_tpu and envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
-                tpu_update_inflight_kv_write_pages(self, batch)
+            self.scheduler_extension.update_early_send_inflight_writes(self, batch)
 
             self.process_disagg_prefill_transfer_queue()
 
@@ -1286,8 +1270,10 @@ class SchedulerDisaggregationPrefillMixin:
                     i, req, logits_output
                 )
                 self.checkpoint_disagg_prefill(req)
+                bootstrap_queue = getattr(self, "disagg_prefill_bootstrap_queue", None)
+                kv_mgr = getattr(bootstrap_queue, "kv_manager", None)
                 if (
-                    self.transfer_backend == TransferBackend.TPU_SYNC
+                    getattr(kv_mgr, "releases_swa_beyond_window_on_pp_prefill", False)
                     and get_parallel().pp_size > 1
                 ):
                     self._release_swa_beyond_window(req)
@@ -1796,41 +1782,19 @@ class SchedulerDisaggregationPrefillMixin:
             # not a complete physical DCP page. The regular final send covers
             # the full range; only skip this optional early-send optimization.
             return
-        if _is_tpu:
-            # This batch's HiCache loads land after this send, before its forward.
-            cached_end = tpu_clip_hicache_load_send_end(
-                scheduler=self,
-                req=req,
-                candidate_send_end=cached_end,
-                hicache_load_page_ids=hicache_load_page_ids,
-            )
-            if cached_end <= req.start_send_idx:
-                return
-        if self.enable_overlap and _is_tpu:
-            # TPU cannot send pages the in-flight forward might write, since
-            # those pages might be partially updated.
-            # TODO(norx1991): PP turns overlap off and skips this clip; its stages need
-            # their own ordering of this send against in-flight forwards.
-            cached_end = tpu_clip_cached_prefix_send_end(self, req, cached_end)
-            if cached_end <= req.start_send_idx:
-                return
-        # Early-send issues the KV read before this step's forward is enqueued,
-        # but under overlap scheduling the PRIOR step's prefill forward may still
-        # be writing these prefix pages on forward_stream. Record a completion
-        # event now so the transfer worker can wait on those writes before the
-        # RDMA read, instead of racing them.
-        # The completion event is consumed by the transfer workers, which read
-        # KV concurrently with the forward. TPU has no such event and clips the
-        # send to the pages already written instead, see above.
-        if self.enable_overlap and not _is_tpu:
-            ev = self.device_module.Event()
-            ev.record(self.forward_stream)
-            req.disagg_kv_sender._early_send_wait_event = ev
+        cached_end = self.scheduler_extension.prepare_cached_prefix_early_send(
+            self,
+            req,
+            cached_end,
+            hicache_load_page_ids=hicache_load_page_ids,
+        )
+        if cached_end <= req.start_send_idx:
+            return
         self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
 
     def _release_swa_beyond_window(self: Scheduler, req: Req) -> None:
         """Free a finished prefill's SWA KV outside the sliding window while the
-        transfer is pending; the Raiden pipeline transfer reads the window only."""
+        transfer is pending, for backends whose pipeline transfer reads the window only."""
         if (
             self.tree_cache.supports_prefix_sharing()
             or not self.tree_cache.supports_swa()

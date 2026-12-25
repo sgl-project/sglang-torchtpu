@@ -25,11 +25,13 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 import torch
 
-from sglang.srt.disaggregation import prefill
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -48,46 +50,16 @@ from sglang_tpu.hooks.early_send_loaded_prefix import (
 from sglang_tpu.prefill_early_send import (
     _collect_prefill_write_page_ids,
     _find_safe_prefix_send_end,
-    tpu_clip_cached_prefix_send_end,
-    tpu_clip_hicache_load_send_end,
     tpu_hicache_load_page_ids,
     tpu_update_inflight_kv_write_pages,
 )
+from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 PAGE_SIZE = 4
-
-
-@contextlib.contextmanager
-def _platform(*, is_tpu: bool, early_send: bool = True, update_write_pages=None):
-    """prefill.py as it is imported on TPU (or not): it binds the TPU helpers
-    only under ``_is_tpu``, which is False on the CPU runners."""
-    with (
-        patch.object(prefill, "_is_tpu", is_tpu),
-        patch.object(
-            prefill,
-            "tpu_clip_cached_prefix_send_end",
-            tpu_clip_cached_prefix_send_end,
-            create=True,
-        ),
-        patch.object(
-            prefill,
-            "tpu_clip_hicache_load_send_end",
-            tpu_clip_hicache_load_send_end,
-            create=True,
-        ),
-        patch.object(
-            prefill,
-            "tpu_update_inflight_kv_write_pages",
-            update_write_pages or tpu_update_inflight_kv_write_pages,
-            create=True,
-        ),
-        envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(early_send),
-    ):
-        yield
 
 
 class _StopLoop(Exception):
@@ -132,7 +104,9 @@ class _Sender:
 
 
 class _Scheduler(SchedulerDisaggregationPrefillMixin):
-    def __init__(self, *, enable_overlap: bool, num_slots: int = 64):
+    def __init__(
+        self, *, enable_overlap: bool, num_slots: int = 64, is_tpu: bool = True
+    ):
         self.enable_overlap = enable_overlap
         self.enable_staging = False
         self.gracefully_exit = False
@@ -152,7 +126,9 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
             req_to_token=torch.zeros((8, num_slots), dtype=torch.int32)
         )
         self.tree_cache = SimpleNamespace(supports_prefix_sharing=lambda: True)
-        self.tpu_inflight_kv_write_page_ids: Optional[torch.Tensor] = None
+        self.scheduler_extension = (
+            TpuSchedulerExtension() if is_tpu else SchedulerExtension()
+        )
 
 
 def _req(rid: str, pool_idx: int, sender, input_len: int, prefix_len: int = 0):
@@ -235,11 +211,7 @@ class _Harness:
         for req, chunk_end in self.pending:
             self.s.send_kv_chunk(req, last_chunk=False, end_idx=chunk_end)
         self.pending = [] if batch is None else [(r, r.extend_end) for r in batch.reqs]
-        if (
-            prefill._is_tpu
-            and envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
-        ):
-            prefill.tpu_update_inflight_kv_write_pages(self.s, batch)
+        self.s.scheduler_extension.update_early_send_inflight_writes(self.s, batch)
 
     def cache_chunk(self, req, upto: int) -> None:
         """process_prefill_chunk: the chunk just launched enters the radix tree
@@ -300,9 +272,9 @@ def _scenario(harness: _Harness) -> Dict[str, object]:
 
 class TestEarlySendAvoidsInflightWrites(CustomTestCase):
     def _run(self, *, is_tpu: bool):
-        scheduler = _Scheduler(enable_overlap=True)
+        scheduler = _Scheduler(enable_overlap=True, is_tpu=is_tpu)
         harness = _Harness(scheduler)
-        with _platform(is_tpu=is_tpu):
+        with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
             out = _scenario(harness)
         return harness, out
 
@@ -361,7 +333,7 @@ class TestSendStaysWithinProtectedPrefix(CustomTestCase):
         harness.write_chunk(req, 0, 16, [1, 2, 3, 4])
         # The checkpoint of chunk [0, 16) published only [0, 8).
         harness.cache_chunk(req, 8)
-        with _platform(is_tpu=True):
+        with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
             s.send_kv_chunk(req, last_chunk=False, end_idx=16)
             self.assertEqual(harness.sends_of("A"), [[1, 2]])
             self.assertEqual(req.start_send_idx, 8)
@@ -380,7 +352,7 @@ class TestSendStaysWithinProtectedPrefix(CustomTestCase):
         harness.write_chunk(req, 0, 8, [1, 2])
         harness.cache_chunk(req, 8)
         harness.write_chunk(req, 8, 16, [3, 4])
-        with _platform(is_tpu=True):
+        with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
             s.send_kv_chunk(req, last_chunk=False, end_idx=8)
             s.send_kv_chunk(req, last_chunk=False, end_idx=16)
         self.assertEqual(harness.sends_of("A"), [[1, 2]])
@@ -400,7 +372,7 @@ class TestSendStaysWithinProtectedPrefix(CustomTestCase):
                 req = _req("A", 1, harness.sender("A"), input_len=16)
                 harness.write_chunk(req, 0, 16, [1, 2, 3, 4])
                 harness.cache_chunk(req, 8)
-                with _platform(is_tpu=True):
+                with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
                     s.send_kv_chunk(req, last_chunk=last_chunk, end_idx=16)
                 self.assertEqual(harness.sends_of("A"), [[1, 2, 3, 4]])
 
@@ -527,14 +499,14 @@ def _pd_prefill_scheduler(controller_cls, *, enable_staging=False):
 
 def _update_inflight_pages(s, batch, *, pp_size=1):
     with (
-        _platform(is_tpu=True),
+        envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
         patch(
             "sglang.srt.runtime_context.get_parallel",
             return_value=SimpleNamespace(pp_size=pp_size),
         ),
     ):
         tpu_update_inflight_kv_write_pages(s, batch)
-    return set(s.tpu_inflight_kv_write_page_ids.tolist())
+    return set(s.scheduler_extension._inflight_kv_write_page_ids.tolist())
 
 
 class TestUpdateInflightKvWritePages(CustomTestCase):
@@ -543,10 +515,12 @@ class TestUpdateInflightKvWritePages(CustomTestCase):
 
     def test_tracks_the_launched_batch(self):
         s = _Scheduler(enable_overlap=True)
-        s.tpu_inflight_kv_write_page_ids = torch.tensor([1])
-        with _platform(is_tpu=True):
+        s.scheduler_extension._inflight_kv_write_page_ids = torch.tensor([1])
+        with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
             tpu_update_inflight_kv_write_pages(s, self._batch(s))
-        self.assertEqual(s.tpu_inflight_kv_write_page_ids.tolist(), [5, 7])
+        self.assertEqual(
+            s.scheduler_extension._inflight_kv_write_page_ids.tolist(), [5, 7]
+        )
 
     def test_tracks_the_launched_batch_hicache_load_pages(self):
         # A torch_tpu load scatters on device with the forward, so a later
@@ -559,10 +533,10 @@ class TestUpdateInflightKvWritePages(CustomTestCase):
 
     def test_no_inflight_batch_clears_the_write_page_ids(self):
         s = _Scheduler(enable_overlap=True)
-        s.tpu_inflight_kv_write_page_ids = torch.tensor([1])
-        with _platform(is_tpu=True):
+        s.scheduler_extension._inflight_kv_write_page_ids = torch.tensor([1])
+        with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
             tpu_update_inflight_kv_write_pages(s, None)
-        self.assertIsNone(s.tpu_inflight_kv_write_page_ids)
+        self.assertIsNone(s.scheduler_extension._inflight_kv_write_page_ids)
 
 
 class TestUpdateInflightPagesAfterLandedLoads:
@@ -603,8 +577,11 @@ class TestMaybeSendCachedPrefixChunk(CustomTestCase):
         inflight_write_page_ids,
         hicache_load_page_ids=None,
     ):
-        scheduler = _Scheduler(enable_overlap=enable_overlap)
-        scheduler.tpu_inflight_kv_write_page_ids = inflight_write_page_ids
+        scheduler = _Scheduler(enable_overlap=enable_overlap, is_tpu=is_tpu)
+        if is_tpu:
+            scheduler.scheduler_extension._inflight_kv_write_page_ids = (
+                inflight_write_page_ids
+            )
         scheduler.send_kv_chunk = Mock()
         scheduler.req_to_token_pool.req_to_token[1, : 2 * PAGE_SIZE] = _slots(
             [1, 2]
@@ -619,7 +596,7 @@ class TestMaybeSendCachedPrefixChunk(CustomTestCase):
             pending_bootstrap=False,
             early_send_prefix_end=None,
         )
-        with _platform(is_tpu=is_tpu):
+        with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
             scheduler.maybe_send_cached_prefix_chunk(
                 req, hicache_load_page_ids=hicache_load_page_ids
             )
@@ -693,37 +670,42 @@ class TestOverlapLoopOrder(CustomTestCase):
         scheduler.process_disagg_prefill_transfer_queue = Mock(
             side_effect=[None] * (len(batches) - 1) + [_StopLoop]
         )
+        order.update_write_pages.return_value = torch.tensor([5])
         with (
-            _platform(
-                is_tpu=True,
-                early_send=early_send,
-                update_write_pages=order.update_write_pages,
+            patch(
+                "sglang_tpu.prefill_early_send.tpu_compute_inflight_kv_write_pages",
+                order.update_write_pages,
             ),
+            envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(early_send),
             self.assertRaises(_StopLoop),
         ):
             scheduler.event_loop_overlap_disagg_prefill()
-        return order
+        return order, scheduler
 
     def test_tpu_tracks_the_batch_after_launching_it(self):
         batch = Mock(reqs=[])
         batch.copy.return_value = batch
-        order = self._loop([batch], last_batch=Mock())
+        order, scheduler = self._loop([batch], last_batch=Mock())
         calls = [c[0] for c in order.mock_calls]
         self.assertLess(calls.index("run_batch"), calls.index("update_write_pages"))
         self.assertIs(order.update_write_pages.call_args[0][1], batch)
+        self.assertEqual(
+            scheduler.scheduler_extension._inflight_kv_write_page_ids.tolist(), [5]
+        )
 
     def test_tpu_tracks_nothing_with_early_send_off(self):
         batch = Mock(reqs=[])
         batch.copy.return_value = batch
-        order = self._loop([batch], last_batch=Mock(), early_send=False)
+        order, scheduler = self._loop([batch], last_batch=Mock(), early_send=False)
         order.update_write_pages.assert_not_called()
+        self.assertIsNone(scheduler.scheduler_extension._inflight_kv_write_page_ids)
 
     def test_tpu_clears_the_tracking_when_nothing_is_launched(self):
         batch = Mock(reqs=[])
         batch.copy.return_value = batch
-        order = self._loop([batch, None], last_batch=None)
-        self.assertEqual(order.update_write_pages.call_count, 2)
-        self.assertIsNone(order.update_write_pages.call_args[0][1])
+        order, scheduler = self._loop([batch, None], last_batch=None)
+        self.assertEqual(order.update_write_pages.call_count, 1)
+        self.assertIsNone(scheduler.scheduler_extension._inflight_kv_write_page_ids)
 
 
 class _StopRunBatch(Exception):
@@ -792,11 +774,14 @@ class TestEarlySendSkipsHiCacheLoadPages(CustomTestCase):
         )
         harness.device.launch({3, 4})
 
-        with _platform(is_tpu=True), self.assertRaises(_StopRunBatch):
+        with (
+            envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+            self.assertRaises(_StopRunBatch),
+        ):
             Scheduler.run_batch(s, batch)
         early = [(r, p) for r, p, _ in harness.log]
         harness.device.land()
-        with _platform(is_tpu=True):
+        with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
             # Each request's checkpoint and send after its forward.
             for req in (a, b):
                 harness.cache_chunk(req, 20)
@@ -858,6 +843,7 @@ class _LoadBackScheduler(SchedulerDisaggregationPrefillMixin):
         self.req_to_token_pool = SimpleNamespace(
             req_to_token=torch.arange(128, dtype=torch.int64).unsqueeze(0)
         )
+        self.scheduler_extension = TpuSchedulerExtension()
         self.send_kv_chunk = Mock()
 
     def maybe_send_cached_prefix_chunk(self, req, *args, **kwargs):
@@ -897,7 +883,7 @@ class TestEarlySendDuringLoadBack(CustomTestCase):
             chunked_req=None,
         )
         with (
-            _platform(is_tpu=True),
+            envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
             patch(
                 "sglang.srt.runtime_context.get_parallel",
                 return_value=SimpleNamespace(pp_size=pp_size),
@@ -984,7 +970,6 @@ class _ForwardingLoadBackScheduler(_LoadBackScheduler):
         self.enable_unified_cache_external_linker = False
         self._maybe_report_active_ranks = Mock()
         self.tree_cache = SimpleNamespace(cache_controller=cache_controller)
-        self.tpu_inflight_kv_write_page_ids = None
         # The overlap embedding path, without separate streams.
         self.record_batch_in_overlap = Mock()
         self.forward_stream_ctx = contextlib.nullcontext()
@@ -1041,7 +1026,7 @@ class TestEarlySendLoadedPrefix:
         )
         scheduler.enable_staging = enable_staging
         scheduler.enable_overlap = enable_overlap
-        scheduler.tpu_inflight_kv_write_page_ids = inflight_page_ids
+        scheduler.scheduler_extension._inflight_kv_write_page_ids = inflight_page_ids
         if tree_cache is not None:
             scheduler.tree_cache = tree_cache
         req = SimpleNamespace(
@@ -1064,7 +1049,7 @@ class TestEarlySendLoadedPrefix:
             chunked_req=None,
         )
         with (
-            _platform(is_tpu=True),
+            envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
             patch(
                 "sglang.srt.runtime_context.get_parallel",
                 return_value=SimpleNamespace(pp_size=pp_size),
