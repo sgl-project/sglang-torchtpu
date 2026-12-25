@@ -65,9 +65,12 @@ def roles(server: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         # free fence, which covers the spec worker's draft KV writes once the
         # result copy also copies the step's draft tail.
         decode["runtime_env"]["SGLANG_TPU_ASYNC_COPY_WORKER"] = "1"
-        # The TPU spec worker refuses the DFlash draft KV ring on P/D engines.
-        for role in (prefill, decode):
-            role["runtime_env"]["SGLANG_TPU_DFLASH_DRAFT_KV_RING"] = "0"
+        if decode["runtime_env"].get("SGLANG_TPU_DFLASH_DRAFT_KV_RING") == "1":
+            # The draft KV ring keeps rows by request, which the KV transfer does
+            # not carry: the prefill ships the draft's target hidden rows, from
+            # which the decode builds each request's ring.
+            for role in (prefill, decode):
+                role["runtime_env"]["SGLANG_TPU_PD_DECODE_DRAFT_PREFILL"] = "1"
     return prefill, decode
 
 

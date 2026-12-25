@@ -377,8 +377,9 @@ class TpuSpecWorker(BaseSpecWorker):
             target_hidden, segments=segments.to(self.device, non_blocking=True)
         )
 
-    def _pd_draft_max_prompt_tokens(self) -> int:
-        """The decode draft prompt pass takes a prompt in one extend bucket."""
+    def _pd_draft_max_prompt_tokens(self) -> int | None:
+        """The decode draft prompt pass takes a prompt in one extend bucket; None
+        takes any prompt."""
         t_bucketer = self._compile_policy().t_bucketer
         assert t_bucketer is not None
         return t_bucketer.max_val

@@ -472,7 +472,8 @@ class TpuEnvs:
     # keep the bf16 weights. Changes the draft's proposals, not verification.
     SGLANG_TPU_DFLASH_FP8_DRAFT = EnvBool(False)
     # A DFlash draft whose layers all use a sliding window keeps its KV in a
-    # per-request ring instead of one slot per target token.
+    # per-request ring instead of one slot per target token. A P/D pair needs
+    # SGLANG_TPU_PD_DECODE_DRAFT_PREFILL too: the decode builds its ring.
     SGLANG_TPU_DFLASH_DRAFT_KV_RING = EnvBool(False)
     # DFLASH under decode context parallelism (pallas_tpu_mla_sparse, the
     # experimental spec worker): target verify runs on the sparse MLA DCP

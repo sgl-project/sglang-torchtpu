@@ -1,24 +1,30 @@
 """DraftKvRing slot math, its floors, the draft KV writer's spans over it, and
 the block worker's wiring: the ring the DFlash draft reads must hold what this
-request wrote, never a previous occupant's rows or a warmup's page table."""
+request wrote, never a previous occupant's rows or a warmup's page table. On a
+P/D decode the ring is built from the hidden rows the prefill ships."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
 import torch
 
+from sglang.srt.mem_cache import common as mem_cache_common
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation.spec_decode_compile_policy import (
     BaseSpecDecodeCompilePolicyMixin,
 )
 from sglang_tpu.dflash_draft_kv_write import _extend_spans
-from sglang_tpu.experimental.speculative import block_spec_worker
+from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.experimental.speculative import block_spec_worker, pd_draft_prefill
 from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.experimental.speculative.dflash.dflash_draft_worker import (
     TpuDflashDraftWorker,
@@ -28,6 +34,8 @@ from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import (
     DraftKvRingFloors,
 )
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
+from sglang_tpu.experimental.speculative.spec_types import TpuSpecVerifyInput
+from sglang_tpu.hooks.experimental_spec import rebootstrap_draft_kv_ring
 
 _WINDOW, _WIDTH, _PAGE = 1024, 8, 128
 
@@ -308,31 +316,59 @@ class TestDraftKvRingWorker(CustomTestCase):
         the floor; requests without a prefix hit keep theirs."""
         self.generation[[1, 3]] = 1
         self._extend([1, 3], [0, 3000], [40, 20])
-        verify_input = SimpleNamespace(
-            seq_lens_cpu=torch.tensor([40, 3020]),
-            req_pool_indices_cpu=torch.tensor([1, 3]),
+        committed = torch.tensor([40, 3020])
+        verify_input = TpuSpecVerifyInput(
+            verify_plan=torch.zeros((4, 2 * _WIDTH + 1), dtype=torch.int64),
             verify_cache_candidates_cpu=torch.zeros((2, 2 * _WIDTH)),
-            committed_lens=torch.tensor([40, 3020]),
+            req_pool_indices=torch.tensor([1, 3, 0, 0]),
+            req_pool_indices_cpu=torch.tensor([1, 3, 0, 0]),
+            seq_lens_cpu=committed,
+            host_len_slack=_WIDTH,
+            future_indices=None,
         )
         seq_lens = torch.tensor([41, 3021, 0, 0])
         self.assertEqual(
             self.worker._draft_seq_lens(seq_lens, verify_input).tolist(),
             [41, 21, 0, 0],
         )
-        with patch.object(
-            block_spec_worker, "select_verify_rows", lambda cand, *args: cand
-        ):
-            cand = self.worker._draft_kv_rows(
+
+        def select_verify_rows(verify_plan, seq_lens, num_rows=None):
+            return verify_plan
+
+        with patch.object(block_spec_worker, "select_verify_rows", select_verify_rows):
+            plan = self.worker._draft_kv_rows(
                 SimpleNamespace(cache_locs=torch.zeros((4, 2 * _WIDTH))),
                 verify_input,
                 seq_lens,
             )
+        # verify_plan's layout: the ring's slots, then the committed base.
         table = self.ring.req_to_token(num_req_rows=6, width=4096).to(torch.int64)
-        self.assertEqual(cand[0].tolist(), table[1, 40 : 40 + 2 * _WIDTH].tolist())
-        self.assertEqual(cand[1].tolist(), table[3, 20 : 20 + 2 * _WIDTH].tolist())
-        self.assertEqual(cand[2:].abs().sum().item(), 0)
+        self.assertEqual(plan.shape, (4, 2 * _WIDTH + 1))
+        self.assertEqual(plan[0, :-1].tolist(), table[1, 40 : 40 + 2 * _WIDTH].tolist())
+        self.assertEqual(plan[1, :-1].tolist(), table[3, 20 : 20 + 2 * _WIDTH].tolist())
+        self.assertEqual(plan[:2, -1].tolist(), committed.tolist())
+        self.assertEqual(plan[2:].abs().sum().item(), 0)
+        # Through the real selection, each verify row lands on its position's
+        # ring slot: one past the committed base, floored for row 3.
+        rows = self.worker._draft_kv_rows(
+            SimpleNamespace(cache_locs=torch.zeros((4, 2 * _WIDTH))),
+            verify_input,
+            seq_lens,
+        )
+        self.assertEqual(
+            rows.cache_locs[:2].tolist(),
+            [table[1, 41 : 41 + _WIDTH].tolist(), table[3, 21 : 21 + _WIDTH].tolist()],
+        )
+        self.assertEqual(
+            rows.cache_locs[1].tolist(),
+            self.ring.slots(
+                torch.tensor(3), torch.arange(3021, 3021 + _WIDTH), torch.tensor(3000)
+            ).tolist(),
+        )
         # No prefix hit in the batch: the lengths pass through untouched.
-        verify_input.req_pool_indices_cpu = torch.tensor([1, 1])
+        verify_input = msgspec.structs.replace(
+            verify_input, req_pool_indices_cpu=torch.tensor([1, 1, 0, 0])
+        )
         self.assertIs(self.worker._draft_seq_lens(seq_lens, verify_input), seq_lens)
 
     def test_warmup_leaves_ring_table_intact(self):
@@ -361,6 +397,216 @@ class TestDraftKvRingWorker(CustomTestCase):
         with patch.object(TpuDraftWorker, "init_cuda_graphs", warmup):
             draft.init_cuda_graphs()
         self.assertTrue(torch.equal(table, want))
+
+
+def _mismatch(got: torch.Tensor, want: torch.Tensor) -> str | None:
+    """None when equal, else the first differing row: unittest's diff of two
+    long lists takes minutes."""
+    got, want = got.to(torch.int64).flatten(), want.to(torch.int64).flatten()
+    if got.shape != want.shape:
+        return f"shape {tuple(got.shape)} != {tuple(want.shape)}"
+    bad = torch.nonzero(got != want).flatten()
+    if bad.numel() == 0:
+        return None
+    row = int(bad[0])
+    return f"row {row}: {int(got[row])} != {int(want[row])}"
+
+
+class TestDraftKvRingPdDecode(CustomTestCase):
+    """SGLANG_TPU_PD_DECODE_DRAFT_PREFILL with the ring: the prefill ships target
+    hidden rows and the decode projects each prompt's tail into its ring."""
+
+    BUCKET = 4096
+
+    def setUp(self):
+        self.ring = DraftKvRing.create(
+            window=_WINDOW, verify_width=_WIDTH, page_size=_PAGE
+        )
+        self.floors = DraftKvRingFloors(6)
+        self.generation = torch.zeros(6, dtype=torch.int64)
+        self.writes = []
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker._block_draft_worker = SimpleNamespace(
+            kv_ring=self.ring,
+            kv_ring_floors=self.floors,
+            full_to_swa=None,
+            swa_ring_pool=None,
+            draft_context=contextlib.nullcontext,
+            write_draft_kv=lambda **kwargs: self.writes.append(kwargs),
+        )
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                req_to_token_pool=SimpleNamespace(req_generation=self.generation),
+                model_config=SimpleNamespace(vocab_size=16),
+            )
+        )
+        worker.device = "cpu"
+        # A shipped hidden row holds the target KV slot it was read at.
+        worker._pd_hidden_pool = SimpleNamespace(
+            read=lambda cache_loc: cache_loc.to(torch.float32)[:, None]
+        )
+        self.bucketer = SimpleNamespace(
+            max_val=self.BUCKET, next_bucket=lambda tokens: self.BUCKET
+        )
+        worker._compile_policy = lambda: SimpleNamespace(
+            t_bucketer=self.bucketer,
+            _extend_compile_cap=lambda: 4,
+            live_cache_loc_dtype=lambda: torch.int32,
+        )
+        worker._pad_bs = lambda num_reqs: 4
+        self.worker = worker
+
+    def test_engines_build_the_ring_only_from_shipped_hidden_rows(self):
+        draft = object.__new__(TpuDflashDraftWorker)
+        draft.model_runner = SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    layer_types=["sliding_attention"] * 2, sliding_window=_WINDOW
+                )
+            )
+        )
+        for mode in ("prefill", "decode", "null"):
+            with get_context().override_server_args(
+                disaggregation_mode=mode,
+                speculative_num_draft_tokens=_WIDTH,
+                page_size=_PAGE,
+            ):
+                with tpu_envs.SGLANG_TPU_PD_DECODE_DRAFT_PREFILL.override(True):
+                    self.assertEqual(draft._create_kv_ring(), self.ring)
+                with tpu_envs.SGLANG_TPU_PD_DECODE_DRAFT_PREFILL.override(False):
+                    if mode == "null":
+                        self.assertEqual(draft._create_kv_ring(), self.ring)
+                        continue
+                    # Draft KV pages, addressed by target page ids, never fit a ring.
+                    with self.assertRaisesRegex(
+                        NotImplementedError, "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL=1"
+                    ):
+                        draft._create_kv_ring()
+
+    def test_decode_writes_each_prompts_window_into_its_ring(self):
+        """A 5000-token prompt (past the extend bucket), a 40-token one, and one
+        over a 512-token decode-side prefix: one pass writes each prompt's last
+        ring_tokens rows from the hidden rows of their target slots, and the
+        first draft block reads its whole window from them."""
+        reqs = [(1, 0, 5000, 10_000), (3, 0, 40, 20_000), (4, 512, 2000, 30_000)]
+        self.generation[[1, 3, 4]] = 1
+        batch = SimpleNamespace(
+            reqs=[
+                SimpleNamespace(
+                    origin_input_ids=list(range(prefix + n)),
+                    output_ids=[7],
+                    multimodal_inputs=None,
+                )
+                for _, prefix, n, _ in reqs
+            ],
+            req_pool_indices_cpu=torch.tensor([row for row, _, _, _ in reqs]),
+            seq_lens_cpu=torch.tensor([prefix + n for _, prefix, n, _ in reqs]),
+            prefix_lens=[prefix for _, prefix, _, _ in reqs],
+            extend_lens=[n for _, _, n, _ in reqs],
+            out_cache_loc=torch.cat([base + torch.arange(n) for _, _, n, base in reqs]),
+            extend_num_tokens=sum(n for _, _, n, _ in reqs),
+        )
+        sampling = SimpleNamespace(from_schedule_batch=lambda view, vocab_size: None)
+        with patch.object(pd_draft_prefill, "SamplingBatchInfo", sampling):
+            self.worker.prefill_draft_from_pd(batch)
+
+        # Each window starts at the decode-side prefix, the colocated floor.
+        self.assertEqual(self.floors.of(torch.tensor([1, 3, 4])).tolist(), [0, 0, 512])
+        (write,) = self.writes
+        cache_loc, positions = write["cache_loc"], write["positions"]
+        self.assertEqual(cache_loc.dtype, torch.int32)
+        self.assertEqual(cache_loc.shape[0], self.BUCKET)
+        kept = [
+            (
+                row,
+                prefix,
+                base,
+                torch.arange(max(prefix, prefix + n - 1280), prefix + n),
+            )
+            for row, prefix, n, base in reqs
+        ]
+        live = sum(pos.numel() for _, _, _, pos in kept)
+        self.assertIsNone(
+            _mismatch(positions[:live], torch.cat([pos for *_, pos in kept]))
+        )
+        # The hidden rows of those positions' target slots.
+        self.assertIsNone(
+            _mismatch(
+                write["target_hidden"][:live, 0],
+                torch.cat([base + pos - prefix for _, prefix, base, pos in kept]),
+            )
+        )
+        self.assertIsNone(
+            _mismatch(
+                cache_loc[:live],
+                torch.cat(
+                    [
+                        self.ring.slots(torch.tensor(row), pos, torch.tensor(prefix))
+                        for row, prefix, _, pos in kept
+                    ]
+                ),
+            )
+        )
+        self.assertEqual(int(cache_loc[live:].abs().sum()), 0)
+        self.assertEqual(int(positions[live:].abs().sum()), 0)
+        # Through the writer's spans; the draft's first block reads its window.
+        pool, written = _write(
+            cache_loc.to(torch.int64), self.ring.num_tokens(6), len(reqs) + 1
+        )
+        self.assertEqual(written, live)
+        table = self.ring.req_to_token(num_req_rows=6, width=8192).to(torch.int64)
+        for row, prefix, n, _ in reqs:
+            kv_len = n  # The sequence past the floor.
+            window = table[row, max(kv_len - _WINDOW, 0) : kv_len]
+            read = positions[pool[window]]
+            want = torch.arange(max(prefix, prefix + n - _WINDOW), prefix + n)
+            self.assertIsNone(_mismatch(read, want), row)
+
+    def test_the_ring_takes_prompts_of_any_length(self):
+        self.assertIsNone(self.worker._pd_draft_max_prompt_tokens())
+        # Without the ring, or with a bucket shorter than the ring, the cap stays.
+        self.bucketer.max_val = 1024
+        self.assertEqual(self.worker._pd_draft_max_prompt_tokens(), 1024)
+        self.bucketer.max_val = self.BUCKET
+        self.worker._block_draft_worker.kv_ring = None
+        self.assertEqual(self.worker._pd_draft_max_prompt_tokens(), self.BUCKET)
+
+    def test_decode_retraction_never_backs_the_ring_up_by_kv_slot(self):
+        """The ring keeps rows by request: a retracted request rebootstraps, and
+        the prefill ships the hidden rows its new ring row is built from."""
+        allocator = SimpleNamespace(
+            state=None, get_kvcache=lambda: SimpleNamespace(device=torch.device("cpu"))
+        )
+        req = SimpleNamespace(resumable_by_rebootstrap=True)
+        req.offload_kv_cache = lambda *args, **kwargs: self.fail("backed up by slot")
+        original = mem_cache_common.retraction_needs_rebootstrap
+
+        def hooked(allocator):
+            return rebootstrap_draft_kv_ring(original, allocator)
+
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True),
+            tpu_envs.SGLANG_TPU_DFLASH_DRAFT_KV_RING.override(True),
+            get_context().override_server_args(
+                speculative_algorithm="DFLASH", disaggregation_mode="decode"
+            ),
+            patch.object(mem_cache_common, "retraction_needs_rebootstrap", hooked),
+        ):
+            self.assertTrue(hooked(allocator))
+            resumable = mem_cache_common.backup_kv_cache(
+                req, None, None, allocator, "cpu_tensor", draft_kv_pools=("ring",)
+            )
+            self.assertTrue(resumable)
+            with tpu_envs.SGLANG_TPU_DFLASH_DRAFT_KV_RING.override(False):
+                self.assertFalse(hooked(allocator))
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True),
+            tpu_envs.SGLANG_TPU_DFLASH_DRAFT_KV_RING.override(True),
+            get_context().override_server_args(
+                speculative_algorithm="DFLASH", disaggregation_mode="null"
+            ),
+        ):
+            self.assertFalse(hooked(allocator))
 
 
 if __name__ == "__main__":

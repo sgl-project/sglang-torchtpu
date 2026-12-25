@@ -27,6 +27,7 @@ from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
 from sglang_tpu.dflash_draft_kv_write import dflash_write_draft_kv
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.experimental import pd_decode_draft_prefill
 from sglang_tpu.experimental.compilation.block_compile_policy import (
     TpuBlockSpecDecodeCompilePolicyMixin,
 )
@@ -192,8 +193,18 @@ class TpuBlockDraftWorker(TpuDraftWorker):
                 "SGLANG_TPU_DFLASH_DRAFT_KV_RING needs every draft layer to use a "
                 f"sliding window; got layer_types={layer_types}, window={window}."
             )
-        if get_disagg().disaggregation_mode in ("prefill", "decode"):
-            raise NotImplementedError("The draft KV ring does not ship P/D hidden.")
+        if (
+            get_disagg().disaggregation_mode in ("prefill", "decode")
+            and not pd_decode_draft_prefill()
+        ):
+            # The ring keeps positions by request row, so its pages cannot ride the
+            # P/D KV transfer under the target's page ids.
+            raise NotImplementedError(
+                "SGLANG_TPU_DFLASH_DRAFT_KV_RING on a P/D engine needs "
+                "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL=1 on both engines: the decode "
+                "builds its ring from the target hidden rows the prefill ships, as "
+                "draft KV pages do not ship into a ring."
+            )
         return DraftKvRing.create(
             window=window,
             verify_width=get_spec().speculative_num_draft_tokens,
