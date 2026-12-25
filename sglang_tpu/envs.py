@@ -709,6 +709,20 @@ class TpuEnvs:
     # overlaps H2D while preventing LOOKAHEAD_MAX_CHUNKS > 1 from flooding the
     # PCIe bus with multi-hundred-k token bursts in one tick.
     SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_HOST_TOKENS = EnvInt(0)
+    # Enable lossless host KV compression for the TPU DMA (Raiden) HiCache pool
+    # (5-bit (Sign, Exp) canonical Huffman + 3-bit packed mantissas, with
+    # per-page raw fallback for 100% bit-exact storage on any byte pattern).
+    SGLANG_TPU_HICACHE_COMPRESS = EnvBool(False)
+    # Target effective host bytes per raw byte when SGLANG_TPU_HICACHE_COMPRESS
+    # is enabled (e.g. 0.795 yields ~1.258x more logical host pages inside the
+    # same --hicache-size physical RAM budget). Must lie in (0.0, 1.0].
+    SGLANG_TPU_HICACHE_COMPRESS_SLOT_RATIO = EnvFloat(0.795)
+    # Number of Raiden DMA-pinned staging blocks per host KV pool when
+    # SGLANG_TPU_HICACHE_COMPRESS is enabled (capped to num_host_pages).
+    SGLANG_TPU_HICACHE_COMPRESS_STAGING_PAGES = EnvInt(256)
+    # Number of CPU codec worker threads per rank for parallel page compression
+    # and decompression (e.g. 8 threads/rank * 8 ranks = 64 threads on 224 vCPUs).
+    SGLANG_TPU_HICACHE_COMPRESS_THREADS = EnvInt(8)
     # Per-microbatch cap on cumulative HiCache host-load-back tokens when
     # packing a 2nd+ prefill request into TpuPipelinePrefillAdder (0 disables).
     # Solo (bs == 1) requests are never blocked so huge prompts cannot starve;
