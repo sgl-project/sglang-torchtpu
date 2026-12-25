@@ -146,6 +146,7 @@ from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+from sglang.srt.managers import overlap_utils
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
@@ -237,7 +238,6 @@ from sglang.srt.managers.overlap_utils import (
     RelayPayload,
     decide_needs_confidence_relay,
     decide_needs_cpu_seq_lens,
-    resolve_forward_inputs,
 )
 from sglang.srt.managers.prefill_delayer import (
     PrefillDelayer,
@@ -545,7 +545,11 @@ class Scheduler(
     retraction_draft_kv_pools: tuple = ()
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
-    resolve_forward_inputs = staticmethod(resolve_forward_inputs)
+
+    @staticmethod
+    def resolve_forward_inputs(batch, future_map):
+        return overlap_utils.resolve_forward_inputs(batch, future_map)
+
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
