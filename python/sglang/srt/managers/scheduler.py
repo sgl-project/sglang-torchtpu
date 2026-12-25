@@ -362,6 +362,7 @@ from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
+    retraction_waits_for_inflight_step,
     storage_prefetch_end,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -5518,6 +5519,18 @@ class Scheduler(
         if kv_full_retract_flag or (
             TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
         ):
+            if (
+                self.disaggregation_mode == DisaggregationMode.DECODE
+                and retraction_waits_for_inflight_step(
+                    batch.reqs,
+                    self.tree_cache.token_to_kv_pool_allocator,
+                    get_disagg().disaggregation_decode_retraction_backup,
+                )
+            ):
+                # No step this pass: the loop processes the in-flight result,
+                # and the next pass retracts with no step in flight.
+                batch.batch_is_full = False
+                return None
             if self.decode_offload_manager is not None:
                 # Pending offload copies may still read the device KV that retraction frees.
                 self.decode_offload_manager.drain_before_retraction()

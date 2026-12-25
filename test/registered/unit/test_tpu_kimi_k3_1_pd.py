@@ -90,9 +90,10 @@ class TestKimiK31PdRecipe(unittest.TestCase):
         # The prefill keeps server.py's prefix cache; the decode keeps none.
         self.assertFalse(prefill["disable_radix_cache"])
         self.assertTrue(decode["disable_radix_cache"])
-        # The split sparse-MLA and KDA state pools have no host copy to back a
-        # retracted request up with.
-        self.assertEqual(decode["disaggregation_decode_retraction_backup"], "none")
+        # A retracted decode request waits in host tensors.
+        self.assertEqual(
+            decode["disaggregation_decode_retraction_backup"], "cpu_tensor"
+        )
         self.assertNotIn("disaggregation_decode_retraction_backup", prefill)
 
     def test_roles_copy_the_server_config(self):
