@@ -57,7 +57,7 @@ related files
 - python/sglang/multimodal_gen
 
 ### PD disaggregation
-[@ByronHsu](https://github.com/ByronHsu) (Byron Hsu), [@cctry](https://github.com/cctry) (Shiyang Chen), [@ShangmingCai](https://github.com/ShangmingCai) (Shangming Cai)
+[@ByronHsu](https://github.com/ByronHsu) (Byron Hsu), [@cctry](https://github.com/cctry) (Shiyang Chen), [@ShangmingCai](https://github.com/ShangmingCai) (Shangming Cai), [@alisachen-google](https://github.com/alisachen-google) (Alisa Chen)
 
 related files
 - python/sglang/srt/disaggregation
