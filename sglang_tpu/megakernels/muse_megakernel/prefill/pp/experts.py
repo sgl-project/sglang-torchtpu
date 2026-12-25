@@ -54,6 +54,8 @@ XE_PACK = (512, 16, 32, 8)
 # XLA only offloads the second gather (xp[src[4096:]]) to SparseCore at T >= 8192
 # (61,440 rows); at T <= 4096 it runs synchronously on TensorCore, so a single launch
 # avoids the second kernel invocation and boundary-expert weight re-read.
+# The first segment is half the chunk (4096 rows at T = 8192): with more prompts in a chunk
+# the gather of the rest is longer, and a 4096-row segment no longer covers it.
 W13_SPLIT_ROWS = 4096
 W13_SPLIT_MIN_TOKENS = 8192
 # _w2_rp row buffers: a tile's row DMAs get nbuf - 1 steps (must be >= 2 so ps != slot)
@@ -121,7 +123,7 @@ def moe_fp4(ids, tw, xe, pre, post, w13, s13, w2, s2):
         xp = _xe_pack_pallas(xe, pre, *XE_PACK)
         src = order // TOP_K
         if split_w13:
-            m0 = W13_SPLIT_ROWS
+            m0 = max(W13_SPLIT_ROWS, n // 2)
             lhs = (xp[src[:m0]], xp[src[m0:]])
         else:
             lhs = xp[src]
