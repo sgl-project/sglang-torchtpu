@@ -44,6 +44,9 @@ _DEPLOYMENT_ENVS = (
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
 )
 
+# Settings only the recipe launcher reads (its router port and health wait).
+_LAUNCHER_ENVS = ("HEALTH_TIMEOUT", "LB_PORT")
+
 MARKER = re.compile(
     r"(?P<open>\{/\*\s*render_recipe\s+(?P<attrs>[^\n]*?)\s*\*/\}\n)"
     r"(?P<body>.*?)"
@@ -91,7 +94,7 @@ def extra_runtime_env(runtime_env: dict) -> dict:
     extra = {
         name: value
         for name, value in runtime_env.items()
-        if value is not None and base.get(name) != value
+        if value is not None and base.get(name) != value and name not in _LAUNCHER_ENVS
     }
     for name in _DEPLOYMENT_ENVS:
         if name in runtime_env and runtime_env[name] is not None:
@@ -118,7 +121,9 @@ def render(config_module: str, profile_name: str) -> str:
         "",
         "```bash",
     ]
-    env = extra_runtime_env(config.get("runtime_env", {}))
+    # load_recipe hands a selected P/D engine (module:PREFILL_CONFIG) its env
+    # as runtime_envs; LaunchConfig reads either key.
+    env = extra_runtime_env(config.get("runtime_envs", config.get("runtime_env", {})))
     for name, value in sorted(env.items()):
         # Quoted: a value such as LIBTPU_INIT_ARGS holds spaces.
         lines.append(f"export {name}={shlex.quote(str(value))}")
