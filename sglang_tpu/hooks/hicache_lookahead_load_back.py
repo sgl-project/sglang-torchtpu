@@ -38,6 +38,17 @@ How: Gated behind ``SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK`` (default ``0``),
      WARM_HBM/CONT batches continue overlapping, and under PD prefill waits on
      overlapping loads ``<= pre_build_seq`` before
      ``maybe_send_cached_prefix_chunk`` can read lookahead-loaded pages.
+     When ``SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK=1`` (single-host, PP=1,
+     non-PD), ``TpuSchedulerExtension.prefill_adder_options`` wraps
+     ``PrefillAdder`` with a deterministic ``should_defer`` gate (bounded by
+     ``SGLANG_TPU_HICACHE_DEFER_MAX_STEPS`` and disabled below
+     ``SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS`` or during active
+     ``chunked_req``) that defers cached-prefix admissions while TP-lockstep
+     ``ack_load_queue`` is non-empty, or starts async ``load_back(..., req=None)``
+     plus ``ready_to_load_host_cache()`` on an unstarted head request and defers
+     so decode steps continue overlapping H2D; ``BEFORE get_next_batch_to_run``
+     advances the lockstep step epoch and ``AFTER _should_defer_prefill``
+     short-circuits deferred FCFS decode ticks without re-matching prompts.
 Upstream PR or issue: none yet (TPU-only lookahead DMA overlap).
 Remove when: upstream scheduler adds a native deterministic lookahead
      load-back hook with watermark-gated read-before-DMA-complete waits.
@@ -45,7 +56,10 @@ Remove when: upstream scheduler adds a native deterministic lookahead
 
 from __future__ import annotations
 
+import logging
 import math
+import time
+from dataclasses import dataclass
 
 import torch
 
@@ -63,6 +77,8 @@ from sglang_tpu.tpu_dma_hybrid_cache_controller import (
     TpuDMAHybridCacheController,
 )
 
+logger = logging.getLogger(__name__)
+
 # Cap per-tick lookahead H2D loads so multi-request warm microbatches pack
 # without over-evicting live HBM prefixes.
 _MAX_LOOKAHEAD_REQS = 8
@@ -73,6 +89,138 @@ _MAX_LOOKAHEAD_SCAN_REQS = 24
 # requests have not finished Decode handshake yet.
 _MAX_BOOTSTRAP_LOOKAHEAD_REQS = 4
 _MAX_BOOTSTRAP_SCAN_REQS = 12
+# Periodic lookahead / readiness-gate telemetry cadence (seconds, TP0 only).
+_LOOKAHEAD_STATS_LOG_INTERVAL_S = 30.0
+
+_DEFER_ADDER_CLASS_CACHE: dict[type, type] = {}
+
+
+@dataclass
+class _LookaheadStats:
+    """Per-tree-cache lookahead and readiness-gate telemetry (never affects scheduling)."""
+
+    lookahead_starts: int = 0
+    lookahead_host_tokens: int = 0
+    admit_sync_loads: int = 0
+    defer_inflight: int = 0
+    defer_cold_start: int = 0
+    defer_pack_split: int = 0
+    defer_fastpath_skips: int = 0
+    defer_cap_fallback: int = 0
+    defer_min_bs_bypass: int = 0
+    last_log_t: float = 0.0
+
+
+def _get_lookahead_stats(tree_cache) -> _LookaheadStats:
+    stats = getattr(tree_cache, "_tpu_lookahead_stats", None)
+    if not isinstance(stats, _LookaheadStats):
+        stats = _LookaheadStats(last_log_t=time.monotonic())
+        tree_cache._tpu_lookahead_stats = stats
+    return stats
+
+
+def _is_tp0() -> bool:
+    try:
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        return (
+            int(getattr(parallel, "attn_tp_rank", 0)) == 0
+            and int(getattr(parallel, "pp_rank", 0)) == 0
+        )
+    except Exception:  # noqa: BLE001 - uninitialized runtime context in unit tests
+        return False
+
+
+def _maybe_log_lookahead_stats(tree_cache, counter: BatchGateCounter) -> None:
+    stats = _get_lookahead_stats(tree_cache)
+    now = time.monotonic()
+    if now - stats.last_log_t < _LOOKAHEAD_STATS_LOG_INTERVAL_S:
+        return
+    stats.last_log_t = now
+    if not _is_tp0():
+        return
+    total_events = (
+        stats.lookahead_starts
+        + stats.admit_sync_loads
+        + stats.defer_inflight
+        + stats.defer_cold_start
+        + stats.defer_pack_split
+        + stats.defer_fastpath_skips
+        + stats.defer_cap_fallback
+        + counter.wait_sync_count
+        + counter.wait_watermark_sync_count
+    )
+    if total_events == 0:
+        return
+    logger.info(
+        "TPU HiCache lookahead/defer: starts=%d host_tok=%d sync_admit=%d "
+        "defer(inflight=%d cold_start=%d pack_split=%d fastpath=%d cap_fb=%d min_bs_byp=%d) "
+        "gate_wait(sync=%d %.1fms wm=%d %.1fms)",
+        stats.lookahead_starts,
+        stats.lookahead_host_tokens,
+        stats.admit_sync_loads,
+        stats.defer_inflight,
+        stats.defer_cold_start,
+        stats.defer_pack_split,
+        stats.defer_fastpath_skips,
+        stats.defer_cap_fallback,
+        stats.defer_min_bs_bypass,
+        counter.wait_sync_count,
+        counter.wait_sync_time_s * 1000.0,
+        counter.wait_watermark_sync_count,
+        counter.wait_watermark_sync_time_s * 1000.0,
+    )
+
+
+def _watermark_gating_enabled() -> bool:
+    """Return True whenever async lookahead or readiness deferral can have
+    unconsumed H2D loads in flight that require BatchGateCounter watermark waits."""
+    return bool(
+        tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK.get()
+        or tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK.get()
+    )
+
+
+def _is_single_host_non_pd(
+    tree_cache, *, scheduler=None, kv_awaiting_transfer: bool = False
+) -> bool:
+    """Return True only for PP=1, non-disaggregated single-host serving."""
+    if kv_awaiting_transfer:
+        return False
+    if scheduler is not None:
+        disagg = getattr(scheduler, "disaggregation_mode", DisaggregationMode.NULL)
+        if disagg is not None and disagg != DisaggregationMode.NULL:
+            return False
+        if int(getattr(scheduler, "pp_size", 1) or 1) > 1:
+            return False
+    if int(getattr(tree_cache, "pp_size", 1) or 1) > 1:
+        return False
+    try:
+        from sglang.srt.runtime_context import get_disagg, get_parallel
+
+        if int(getattr(get_parallel(), "pp_size", 1) or 1) > 1:
+            return False
+        mode = getattr(get_disagg(), "disaggregation_mode", "null")
+        if mode not in (None, "null", DisaggregationMode.NULL):
+            return False
+    except Exception:  # noqa: BLE001 - uninitialized runtime context in unit tests
+        pass
+    return True
+
+
+def _effective_lookahead_max_inflight(counter: BatchGateCounter) -> int:
+    """Return lockstep cap on ``len(controller.ack_load_queue)`` before starting
+    another speculative lookahead load."""
+    slot_limit = max(1, counter.num_counters - 1)
+    cfg = int(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_INFLIGHT.get())
+    if cfg > 0:
+        return min(cfg, slot_limit)
+    if tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK.get():
+        # Single in-flight lookahead avoids lockstep readiness ambiguity across
+        # overlapping ops and prevents over-prefetch LRU ping-pong.
+        return 1
+    return slot_limit
 
 
 def _lookahead_context(
@@ -94,13 +242,22 @@ def _lookahead_context(
 
 
 def _available_deterministic_headroom(
-    scheduler, tree_cache
+    scheduler,
+    tree_cache,
+    *,
+    chunk_size_override: int | None = None,
+    extra_full_reserve: int = 0,
 ) -> tuple[int, int | None, int]:
     """Return ``(full_headroom, swa_headroom_or_none_if_shared, swa_pages_per_id)``.
 
     Args:
-        scheduler: Active scheduler holding ``chunked_prefill_size``.
+        scheduler: Active scheduler holding ``chunked_prefill_size`` (or ``None``
+            when ``chunk_size_override`` is supplied).
         tree_cache: Radix cache owning device allocator and evictable counts.
+        chunk_size_override: Optional prefill chunk size in tokens when no
+            scheduler reference is available.
+        extra_full_reserve: Additional Full-KV token headroom to preserve (for
+            example, running decode growth across deferred steps).
 
     Uses only lockstep-identical counts (``available_size()``,
     ``full_evictable_size()``, ``window_evictable_size()``) so every TP and PP
@@ -108,11 +265,14 @@ def _available_deterministic_headroom(
     """
     allocator = tree_cache.token_to_kv_pool_allocator
     page_size = int(getattr(tree_cache, "page_size", 1) or 1)
-    chunk_size = int(getattr(scheduler, "chunked_prefill_size", 0) or 0)
+    if chunk_size_override is not None:
+        chunk_size = int(chunk_size_override or 0)
+    else:
+        chunk_size = int(getattr(scheduler, "chunked_prefill_size", 0) or 0)
     # Keep at least one full prefill chunk (and >= 2 pages) of unencumbered
     # Full-KV headroom so lookahead never starves admission or triggers
     # preemption of running batches.
-    full_reserve = max(chunk_size, 2 * page_size)
+    full_reserve = max(chunk_size, 2 * page_size) + max(0, int(extra_full_reserve))
     swa_reserve = 2 * page_size
 
     full_alloc = getattr(allocator, "full_attn_allocator", allocator)
@@ -141,19 +301,31 @@ def _available_deterministic_headroom(
 
 
 def _compute_deterministic_budgets(
-    scheduler, tree_cache, *, host_hit_tokens: int, swa_host_hit_tokens: int
+    scheduler,
+    tree_cache,
+    *,
+    host_hit_tokens: int,
+    swa_host_hit_tokens: int,
+    chunk_size_override: int | None = None,
+    extra_full_reserve: int = 0,
 ) -> int | None:
     """Return Full-KV ``mem_quota`` (in tokens) if lookahead fits deterministically,
     or ``None`` if HBM headroom would be violated.
 
     Args:
-        scheduler: Active scheduler holding ``chunked_prefill_size``.
+        scheduler: Active scheduler holding ``chunked_prefill_size`` (or ``None``
+            when ``chunk_size_override`` is supplied).
         tree_cache: Radix cache owning device allocator and evictable counts.
         host_hit_tokens: Full-attention host-only tokens to load (in tokens).
         swa_host_hit_tokens: SWA window host-only tokens to load (in tokens).
+        chunk_size_override: Optional prefill chunk size in tokens.
+        extra_full_reserve: Additional Full-KV token reserve (in tokens).
     """
     full_headroom, swa_headroom, swa_pages_per_id = _available_deterministic_headroom(
-        scheduler, tree_cache
+        scheduler,
+        tree_cache,
+        chunk_size_override=chunk_size_override,
+        extra_full_reserve=extra_full_reserve,
     )
     if full_headroom <= 0:
         return None
@@ -190,6 +362,9 @@ def _maybe_start_lookahead_load_back(
     tree_cache,
     controller: TpuDMAHybridCacheController,
     counter: BatchGateCounter,
+    *,
+    running_batch=None,
+    admitted_batch=None,
 ) -> bool:
     """Start deterministic merged async lookahead ``load_back`` for the next
     microbatch of queued requests (``waiting_queue``, plus lockstep
@@ -207,9 +382,10 @@ def _maybe_start_lookahead_load_back(
     if controller.load_queue:
         return False
     # Leave at least one BatchGateCounter slot free for the next admitted
-    # batch's synchronous load. ``len(ack_load_queue)`` stays lockstep across
-    # TP and PP ranks through ``_sync_hicache_ready_counts``.
-    if len(controller.ack_load_queue) >= max(1, counter.num_counters - 1):
+    # batch's synchronous load, and honor any tighter single-host in-flight cap.
+    # ``len(ack_load_queue)`` stays lockstep across TP and PP ranks through
+    # ``_sync_hicache_ready_counts``.
+    if len(controller.ack_load_queue) >= _effective_lookahead_max_inflight(counter):
         return False
 
     max_chunks = max(1, int(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS.get()))
@@ -233,6 +409,21 @@ def _maybe_start_lookahead_load_back(
     max_scan_reqs = max(max_microbatch_reqs, _MAX_LOOKAHEAD_SCAN_REQS * max_chunks)
     max_bootstrap_reqs = _MAX_BOOTSTRAP_LOOKAHEAD_REQS * max_chunks
     max_bootstrap_scan = _MAX_BOOTSTRAP_SCAN_REQS * max_chunks
+
+    slot_headroom = int(tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_SLOT_HEADROOM.get())
+    if slot_headroom > 0 and running_batch is not None:
+        max_running = int(getattr(scheduler, "max_running_requests", 0) or 0)
+        if max_running > 0:
+            running_bs = len(getattr(running_batch, "reqs", ()))
+            admitted_n = (
+                len(getattr(admitted_batch, "reqs", ()))
+                if admitted_batch is not None
+                else 0
+            )
+            free_slots = max(0, max_running - running_bs - admitted_n)
+            slot_cap = max(1, free_slots + slot_headroom)
+            max_microbatch_reqs = min(max_microbatch_reqs, slot_cap)
+            max_load_reqs = min(max_load_reqs, slot_cap)
 
     full_remaining, swa_remaining, swa_pages_per_id = _available_deterministic_headroom(
         scheduler, tree_cache
@@ -420,12 +611,281 @@ def _maybe_start_lookahead_load_back(
     if not loaded_any or not controller.load_queue:
         return False
     tree_cache.ready_to_load_host_cache()
+    stats = _get_lookahead_stats(tree_cache)
+    stats.lookahead_starts += 1
+    stats.lookahead_host_tokens += host_tokens_accum
+    return True
+
+
+def _req_needs_host_load_back(req) -> bool:
+    fn = getattr(req, "needs_host_load_back", None)
+    if callable(fn):
+        return bool(fn())
+    if int(getattr(req, "host_hit_length", 0) or 0) > 0:
+        return True
+    window_hits = getattr(req, "window_host_hit_lengths", None) or {}
+    return any(int(v) > 0 for v in window_hits.values())
+
+
+def _try_start_head_async_load_back(
+    tree_cache,
+    controller: TpuDMAHybridCacheController,
+    req,
+    *,
+    chunk_size: int,
+    running_bs: int,
+) -> bool:
+    """Start lockstep async ``load_back(..., req=None)`` for a single deferred
+    head request and immediately flush ``ready_to_load_host_cache()`` so an
+    empty prefill pass never leaves ``controller.load_queue`` stranded."""
+    if core_envs.SGLANG_RADIX_FORCE_MISS.get():
+        return False
+    if getattr(tree_cache, "buffer_pipeline", None) is not None:
+        return False
+    if getattr(tree_cache, "linker", None) is not None:
+        return False
+    if getattr(tree_cache, "supports_mamba", lambda: False)():
+        return False
+    if controller.load_queue:
+        return False
+    best_node = getattr(req, "best_match_node", None)
+    node_key = getattr(best_node, "id", best_node)
+    if best_node is None or node_key in getattr(tree_cache, "ongoing_load_back", ()):
+        return False
+    host_hit_tokens = int(getattr(req, "host_hit_length", 0) or 0)
+    window_hits = getattr(req, "window_host_hit_lengths", None) or {}
+    swa_host_hit_tokens = sum(int(v) for v in window_hits.values())
+    if host_hit_tokens <= 0 and swa_host_hit_tokens <= 0:
+        return False
+    page_size = int(getattr(tree_cache, "page_size", 1) or 1)
+    # Reserve one page per active decode sequence on top of the chunk reserve so
+    # decode growth across deferred steps does not trigger preemption.
+    quota = _compute_deterministic_budgets(
+        None,
+        tree_cache,
+        host_hit_tokens=host_hit_tokens,
+        swa_host_hit_tokens=swa_host_hit_tokens,
+        chunk_size_override=chunk_size,
+        extra_full_reserve=running_bs * page_size,
+    )
+    if quota is None:
+        return False
+    if not tree_cache.load_back(best_node, mem_quota=quota, req=None):
+        return False
+    if not controller.load_queue:
+        return False
+    # Critical: returning True from should_defer exits _get_new_batch_prefill_raw
+    # early on an empty pass before scheduler's normal ready_to_load_host_cache()
+    # call, so flush immediately to submit the H2D transfer and enqueue its ack.
+    tree_cache.ready_to_load_host_cache()
+    stats = _get_lookahead_stats(tree_cache)
+    stats.lookahead_starts += 1
+    stats.lookahead_host_tokens += host_hit_tokens + swa_host_hit_tokens
+    return True
+
+
+def make_defer_prefill_adder_class(adder_cls: type) -> type:
+    """Return a cached ``adder_cls`` subclass implementing TP-lockstep
+    readiness-gated deferral for in-flight or unstarted HiCache H2D loads."""
+    cached = _DEFER_ADDER_CLASS_CACHE.get(adder_cls)
+    if cached is not None:
+        return cached
+
+    class _TpuHiCacheDeferPrefillAdder(adder_cls):
+        def __init__(self, *args, tpu_chunked_req=None, **kwargs):
+            self._tpu_chunked_req = tpu_chunked_req
+            super().__init__(*args, **kwargs)
+
+        def should_defer(self, req) -> bool:
+            if super().should_defer(req):
+                return True
+            if not tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK.get():
+                return False
+            max_steps = int(tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS.get())
+            if max_steps <= 0 or self._tpu_chunked_req is not None:
+                req._tpu_defer_awaiting_ack = False
+                return False
+            tree_cache = getattr(self, "tree_cache", None)
+            if tree_cache is None:
+                return False
+            controller = getattr(tree_cache, "cache_controller", None)
+            counter = getattr(controller, "layer_done_counter", None)
+            if not isinstance(
+                controller, TpuDMAHybridCacheController
+            ) or not isinstance(counter, BatchGateCounter):
+                return False
+            if not _is_single_host_non_pd(
+                tree_cache,
+                kv_awaiting_transfer=bool(getattr(self, "kv_awaiting_transfer", False)),
+            ):
+                return False
+            if (
+                getattr(req, "to_finish", None) is not None
+                or getattr(req, "positional_embed_overrides", None) is not None
+                or getattr(req, "session", None) is not None
+            ):
+                req._tpu_defer_awaiting_ack = False
+                return False
+
+            stats = _get_lookahead_stats(tree_cache)
+            running_batch = getattr(self, "running_batch", None)
+            running_bs = (
+                len(getattr(running_batch, "reqs", ()))
+                if running_batch is not None
+                else 0
+            )
+            min_bs = max(1, int(tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS.get()))
+            if running_bs < min_bs:
+                req._tpu_defer_awaiting_ack = False
+                stats.defer_min_bs_bypass += 1
+                return False
+
+            step_epoch = int(getattr(tree_cache, "_tpu_defer_step_epoch", 0))
+            needs_load = _req_needs_host_load_back(req)
+            has_prefix = int(getattr(req, "prefix_len", 0) or 0) > 0 or needs_load
+            inflight_acks = len(controller.ack_load_queue)
+
+            # Because UnifiedRadixCache.load_back commits device_indices on
+            # submission (before DMA completes), a second match_prefix() sees
+            # host_hit_length == 0 with prefix_len > 0 while DMA is still
+            # in flight — including for shared/split prefixes with a different
+            # best_match_node. While lockstep ack_load_queue is non-empty, defer
+            # any cached-prefix candidate; purely cold prompts still admit.
+            if inflight_acks > 0 and has_prefix:
+                start_step = getattr(req, "_tpu_defer_start_step", None)
+                if start_step is None:
+                    req._tpu_defer_start_step = step_epoch
+                    start_step = step_epoch
+                if (step_epoch - start_step) >= max_steps:
+                    req._tpu_defer_awaiting_ack = False
+                    stats.defer_cap_fallback += 1
+                    return False
+                req._tpu_defer_awaiting_ack = len(self.can_run_list) == 0
+                stats.defer_inflight += 1
+                return True
+
+            if needs_load and inflight_acks == 0:
+                start_step = getattr(req, "_tpu_defer_start_step", None)
+                if start_step is not None and (step_epoch - start_step) >= max_steps:
+                    req._tpu_defer_awaiting_ack = False
+                    stats.defer_cap_fallback += 1
+                    return False
+                if self.can_run_list:
+                    # Earlier ready request(s) already fill a stall-free prefill
+                    # batch; break here so post-build lookahead overlaps this
+                    # request's H2D behind that forward and ensuing decode steps.
+                    if start_step is None:
+                        req._tpu_defer_start_step = step_epoch
+                    req._tpu_defer_awaiting_ack = False
+                    stats.defer_pack_split += 1
+                    return True
+                chunk_size = int(getattr(self, "rem_chunk_tokens", 0) or 0)
+                if _try_start_head_async_load_back(
+                    tree_cache,
+                    controller,
+                    req,
+                    chunk_size=chunk_size,
+                    running_bs=running_bs,
+                ):
+                    if start_step is None:
+                        req._tpu_defer_start_step = step_epoch
+                    req._tpu_defer_awaiting_ack = True
+                    stats.defer_cold_start += 1
+                    return True
+
+            req._tpu_defer_awaiting_ack = False
+            if inflight_acks == 0 and not needs_load:
+                req._tpu_defer_start_step = None
+            return False
+
+    _TpuHiCacheDeferPrefillAdder.__name__ = f"TpuHiCacheDefer{adder_cls.__name__}"
+    _TpuHiCacheDeferPrefillAdder.__qualname__ = _TpuHiCacheDeferPrefillAdder.__name__
+    _DEFER_ADDER_CLASS_CACHE[adder_cls] = _TpuHiCacheDeferPrefillAdder
+    return _TpuHiCacheDeferPrefillAdder
+
+
+def advance_defer_step_epoch(scheduler, *args, **kwargs):
+    """Advance the lockstep per-iteration step epoch used to bound deferral."""
+    del args, kwargs
+    if not _watermark_gating_enabled():
+        return
+    ctx = _lookahead_context(scheduler)
+    if ctx is None:
+        return
+    tree_cache, _, counter = ctx
+    tree_cache._tpu_defer_step_epoch = (
+        int(getattr(tree_cache, "_tpu_defer_step_epoch", 0)) + 1
+    )
+    _maybe_log_lookahead_stats(tree_cache, counter)
+
+
+def fastpath_defer_unready_prefill(result, scheduler, running_batch, *args, **kwargs):
+    """Zero-overhead lockstep short-circuit on ``_should_defer_prefill`` while
+    waiting for an already-in-flight H2D load for ``waiting_queue[0]``.
+
+    Avoids re-copying ``origin_input_ids + output_ids`` and re-walking the radix
+    tree on every ~12 ms decode step while the head request's H2D load is still
+    in ``controller.ack_load_queue``.
+    """
+    del args, kwargs
+    if result or not tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK.get():
+        return None
+    max_steps = int(tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS.get())
+    if max_steps <= 0:
+        return None
+    if getattr(scheduler, "chunked_req", None) is not None:
+        return None
+    if (
+        getattr(scheduler, "enable_lora", False)
+        or getattr(scheduler, "enable_priority_scheduling", False)
+        or getattr(scheduler, "prefill_delayer", None) is not None
+    ):
+        return None
+    policy_obj = getattr(scheduler, "policy", None)
+    policy_val = getattr(policy_obj, "policy", None)
+    if getattr(policy_val, "value", policy_val) != "fcfs":
+        return None
+    grammar_mgr = getattr(scheduler, "grammar_manager", None)
+    if grammar_mgr is not None and grammar_mgr.has_waiting_grammars():
+        return None
+    ctx = _lookahead_context(scheduler)
+    if ctx is None:
+        return None
+    tree_cache, controller, _ = ctx
+    if not _is_single_host_non_pd(
+        tree_cache,
+        scheduler=scheduler,
+        kv_awaiting_transfer=bool(
+            getattr(scheduler, "disagg_prefill_transfer_queue", None)
+        ),
+    ):
+        return None
+    if not controller.ack_load_queue:
+        return None
+    if running_batch is None or getattr(running_batch, "batch_is_full", False):
+        return None
+    min_bs = max(1, int(tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS.get()))
+    if len(getattr(running_batch, "reqs", ())) < min_bs:
+        return None
+    waiting_queue = getattr(scheduler, "waiting_queue", None)
+    if not waiting_queue:
+        return None
+    head = waiting_queue[0]
+    if not getattr(head, "_tpu_defer_awaiting_ack", False):
+        return None
+    if getattr(head, "to_finish", None) is not None:
+        return None
+    step_epoch = int(getattr(tree_cache, "_tpu_defer_step_epoch", 0))
+    start_step = getattr(head, "_tpu_defer_start_step", None)
+    if start_step is None or (step_epoch - start_step) >= max_steps:
+        return None
+    _get_lookahead_stats(tree_cache).defer_fastpath_skips += 1
     return True
 
 
 def record_pre_build_seq(scheduler, *args, **kwargs):
     del args, kwargs
-    if not tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK.get():
+    if not _watermark_gating_enabled():
         return
     ctx = _lookahead_context(scheduler)
     scheduler._tpu_hicache_pre_build_seq = ctx[2].latest_seq if ctx is not None else -1
@@ -433,7 +893,7 @@ def record_pre_build_seq(scheduler, *args, **kwargs):
 
 def stamp_and_lookahead_after_prefill_build(result, scheduler, *args, **kwargs):
     del args, kwargs
-    if not tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK.get():
+    if not _watermark_gating_enabled():
         return None
     ctx = _lookahead_context(scheduler)
     if ctx is None:
@@ -442,10 +902,48 @@ def stamp_and_lookahead_after_prefill_build(result, scheduler, *args, **kwargs):
     pre_build_seq = getattr(scheduler, "_tpu_hicache_pre_build_seq", -1)
     post_build_seq = counter.latest_seq
     batch = getattr(result, "batch_to_run", None)
+    running_batch = getattr(result, "running_batch", None)
     if batch is not None:
         batch._tpu_hicache_pre_build_seq = pre_build_seq
         batch._tpu_hicache_load_seq = post_build_seq
-    _maybe_start_lookahead_load_back(scheduler, tree_cache, controller, counter)
+        if int(getattr(batch, "hicache_consumer_index", -1)) >= 0:
+            _get_lookahead_stats(tree_cache).admit_sync_loads += 1
+    if tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK.get():
+        # While running_batch is full (batch is None), get_new_batch_prefill
+        # exits early on every decode step; skip re-scanning waiting_queue
+        # unless lockstep queue/batch/ack state changed so decode steps do not
+        # repeatedly copy 100k-1M token prompt lists and walk the radix tree.
+        skip_empty_rescan = False
+        if (
+            batch is None
+            and running_batch is not None
+            and getattr(running_batch, "batch_is_full", False)
+        ):
+            wq = getattr(scheduler, "waiting_queue", None) or ()
+            scan_key = (
+                getattr(wq[0], "rid", None) if wq else None,
+                len(wq),
+                len(controller.ack_load_queue),
+                len(getattr(running_batch, "reqs", ())),
+            )
+            if (
+                getattr(scheduler, "_tpu_lookahead_last_full_scan_key", None)
+                == scan_key
+            ):
+                skip_empty_rescan = True
+            else:
+                scheduler._tpu_lookahead_last_full_scan_key = scan_key
+        else:
+            scheduler._tpu_lookahead_last_full_scan_key = None
+        if not skip_empty_rescan:
+            _maybe_start_lookahead_load_back(
+                scheduler,
+                tree_cache,
+                controller,
+                counter,
+                running_batch=running_batch,
+                admitted_batch=batch,
+            )
     return None
 
 
@@ -572,7 +1070,7 @@ def _batch_prefix_page_ids(scheduler, tree_cache, batch) -> PageIdsByPool | None
 
 def gate_lookahead_before_run_batch(scheduler, batch, *args, **kwargs):
     del args, kwargs
-    if not tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK.get():
+    if not _watermark_gating_enabled():
         return
     ctx = _lookahead_context(scheduler)
     if ctx is None:
@@ -620,6 +1118,16 @@ def hook_specs():
     from sglang.srt.plugins.hook_registry import HookType
 
     return [
+        (
+            "sglang.srt.managers.scheduler.Scheduler.get_next_batch_to_run",
+            advance_defer_step_epoch,
+            HookType.BEFORE,
+        ),
+        (
+            "sglang.srt.managers.scheduler.Scheduler._should_defer_prefill",
+            fastpath_defer_unready_prefill,
+            HookType.AFTER,
+        ),
         (
             "sglang.srt.managers.scheduler.Scheduler.get_new_batch_prefill",
             record_pre_build_seq,

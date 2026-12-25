@@ -709,6 +709,26 @@ class TpuEnvs:
     # overlaps H2D while preventing LOOKAHEAD_MAX_CHUNKS > 1 from flooding the
     # PCIe bus with multi-hundred-k token bursts in one tick.
     SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_HOST_TOKENS = EnvInt(0)
+    # Cap concurrent in-flight HiCache load-back acks before lookahead starts
+    # another speculative load (0 = leave one BatchGateCounter slot free, or
+    # default to 1 when SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK=1).
+    SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_INFLIGHT = EnvInt(0)
+    # Cap lookahead request packing to max(1, free_running_slots + headroom) so
+    # single-host serving does not prefetch requests dozens of ticks before a
+    # running slot opens and ping-pong evict them (0 disables).
+    SGLANG_TPU_HICACHE_LOOKAHEAD_SLOT_HEADROOM = EnvInt(0)
+    # Deterministically defer admitting a waiting prefill request whose host
+    # KV load-back is still in flight (or start its async load-back and defer),
+    # letting single-host decode steps continue while H2D lands in TP lockstep.
+    # Off by default for safe A/B rollout.
+    SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK = EnvBool(False)
+    # Hard scheduler-iteration cap on how many steps a waiting request may be
+    # deferred for an unready HiCache load-back before falling back to normal
+    # synchronous admission (guarded by BatchGateCounter watermark wait).
+    SGLANG_TPU_HICACHE_DEFER_MAX_STEPS = EnvInt(128)
+    # Minimum active running decode batch size required to defer an unready
+    # prefill request; below this floor, admit immediately to keep decode fed.
+    SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS = EnvInt(6)
     # Enable lossless host KV compression for the TPU DMA (Raiden) HiCache pool
     # (5-bit (Sign, Exp) canonical Huffman + 3-bit packed mantissas, with
     # per-page raw fallback for 100% bit-exact storage on any byte pattern).
@@ -723,6 +743,14 @@ class TpuEnvs:
     # Number of CPU codec worker threads per rank for parallel page compression
     # and decompression (e.g. 8 threads/rank * 8 ranks = 64 threads on 224 vCPUs).
     SGLANG_TPU_HICACHE_COMPRESS_THREADS = EnvInt(8)
+    # Keep compressed-Raiden staging slots ordered (preferring contiguous runs)
+    # and pair device-sorted pages with sorted staging slots so Raiden coalesces
+    # contiguous (staging_slot, device_page) bulk DMAs instead of scattered pages.
+    SGLANG_TPU_HICACHE_COMPRESS_ORDERED_SLOTS = EnvBool(False)
+    # Override max pages per compressed-Raiden D2H/H2D pipeline wave (0 keeps
+    # default staging_pages // 2; e.g. 64 halves first-wave serial decompress
+    # latency and allows 4-way wave pipelining inside a 256-page staging ring).
+    SGLANG_TPU_HICACHE_COMPRESS_MAX_WAVE = EnvInt(0)
     # Per-microbatch cap on cumulative HiCache host-load-back tokens when
     # packing a 2nd+ prefill request into TpuPipelinePrefillAdder (0 disables).
     # Solo (bs == 1) requests are never blocked so huge prompts cannot starve;

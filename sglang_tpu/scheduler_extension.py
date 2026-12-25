@@ -261,6 +261,16 @@ class TpuSchedulerExtension(SchedulerExtension):
         self, adder_cls, *, waiting_queue, chunked_req, mbs, last_mbs, tree_cache
     ):
         if self.chunk_cost is None:
+            from sglang_tpu.envs import envs as tpu_envs
+
+            if tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK.get():
+                from sglang_tpu.hooks.hicache_lookahead_load_back import (
+                    make_defer_prefill_adder_class,
+                )
+
+                return make_defer_prefill_adder_class(adder_cls), {
+                    "tpu_chunked_req": chunked_req,
+                }
             return adder_cls, {}
         from sglang_tpu.pp_chunk_scheduler import (
             TpuPipelinePrefillAdder,

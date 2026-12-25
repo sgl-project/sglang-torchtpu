@@ -935,3 +935,117 @@ def test_unified_host_pool_compression_sizing_and_refcounted_destroy():
     # Destroying the second unified endpoint releases the shared transfer once.
     swa_host.destroy()
     tr_mock.destroy.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "ordered_slots, max_wave, expected_waves",
+    [
+        (False, 0, 2),
+        (True, 0, 2),
+        (True, 8, 3),
+    ],
+    ids=[
+        "default_fifo_slots_half_wave",
+        "ordered_slots_half_wave",
+        "ordered_slots_small_wave_8",
+    ],
+)
+def test_ordered_slots_wave_telemetry_and_coalescing(
+    ordered_slots, max_wave, expected_waves
+):
+    layer_sizes = (4096, 4096)
+    num_dev_pages = 40
+    num_host_pages = 40
+    staging_pages = 32
+    backend = _FakeRaidenStagingBackend(
+        num_device_pages=num_dev_pages,
+        layer_block_bytes=layer_sizes,
+        staging_pages=staging_pages,
+        expose_ptrs=True,
+        dma_delay_s=0.001,
+    )
+    transfer = CompressedRaidenKVTransfer(
+        device_pool=None,
+        num_host_pages=num_host_pages,
+        physical_budget_bytes=num_host_pages * sum(layer_sizes),
+        pool_label="ordered_test",
+        staging_pages=staging_pages,
+        num_threads=4,
+        calibration_pages=4,
+        refresh_pages=None,
+        ordered_slots=ordered_slots,
+        max_wave=max_wave,
+        staging_backend=backend,
+    )
+    try:
+        # Seed 24 device pages and back them up in interleaved chunks to
+        # scramble a FIFO free-slot deque.
+        originals: dict[int, list[np.ndarray]] = {}
+        for p in range(24):
+            layers = _make_page_layers("gaussian_fp8", layer_sizes, seed=500 + p)
+            originals[p] = layers
+            backend.write_device_page(p, layers)
+
+        ev_a = transfer.backup([0, 2, 4, 6, 8, 10], [0, 2, 4, 6, 8, 10])
+        ev_b = transfer.backup([1, 3, 5, 7, 9, 11], [1, 3, 5, 7, 9, 11])
+        ev_c = transfer.backup(list(range(12, 24)), list(range(12, 24)))
+        ev_a.synchronize()
+        ev_b.synchronize()
+        ev_c.synchronize()
+        transfer.wait_for_pending_backups()
+
+        # Reload 24 pages into contiguous device range [16..39] passed in
+        # shuffled order so ordered_slots must sort (dev, host) and acquire
+        # contiguous staging runs.
+        src_host = list(range(24))
+        dst_dev = list(range(16, 40))
+        perm = [
+            17,
+            2,
+            23,
+            8,
+            0,
+            14,
+            5,
+            20,
+            11,
+            1,
+            19,
+            6,
+            13,
+            3,
+            22,
+            9,
+            4,
+            15,
+            7,
+            21,
+            12,
+            10,
+            18,
+            16,
+        ]
+        shuffled_host = [src_host[i] for i in perm]
+        shuffled_dev = [dst_dev[i] for i in perm]
+
+        load_ev = transfer.load(shuffled_host, shuffled_dev)
+        load_ev.synchronize()
+
+        for h, d in zip(src_host, dst_dev, strict=True):
+            got = backend.read_device_page(d)
+            for l_idx in range(len(layer_sizes)):
+                assert np.array_equal(got[l_idx], originals[h][l_idx])
+
+        st = transfer.get_stats()
+        assert st["load_ops"] == 1
+        assert st["load_waves"] == expected_waves
+        assert st["load_pages"] == 24
+        assert st["load_decompress_s"] >= 0.0
+        assert st["load_dma_wait_s"] >= 0.0
+        assert st["load_wall_s"] >= 0.0
+        if ordered_slots:
+            # With sorted (dev, host) paired to contiguous staging runs, each
+            # wave has far fewer runs than scattered single-page DMAs.
+            assert st["load_contiguous_runs"] < st["load_pages"]
+    finally:
+        transfer.destroy()

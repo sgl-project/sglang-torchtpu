@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import time
 import weakref
 from collections import deque
 from typing import Any, Callable, Deque, List, Optional
@@ -124,6 +125,12 @@ class BatchGateCounter(BatchDoneCounter):
         )
         self._consumer_watermark: int = -1
         self._consumer_page_ids: Optional[PageIdsByPool] = None
+        # Cumulative synchronous H2D stall telemetry (monotonic; never used
+        # for scheduling decisions).
+        self.wait_sync_count: int = 0
+        self.wait_sync_time_s: float = 0.0
+        self.wait_watermark_sync_count: int = 0
+        self.wait_watermark_sync_time_s: float = 0.0
 
     @property
     def latest_seq(self) -> int:
@@ -189,13 +196,25 @@ class BatchGateCounter(BatchDoneCounter):
             if event.query():
                 continue
             if seq <= watermark and _pages_overlap(entry_pages, page_ids_by_pool):
+                t0 = time.perf_counter()
                 event.synchronize()
+                dt = time.perf_counter() - t0
+                self.wait_watermark_sync_count += 1
+                self.wait_watermark_sync_time_s += dt
                 continue
             remaining.append(entry)
         self._in_flight = remaining
 
     def wait(self) -> None:
-        super().wait()
+        idx = self.consumer_index
+        if idx >= 0:
+            t0 = time.perf_counter()
+            super().wait()
+            dt = time.perf_counter() - t0
+            self.wait_sync_count += 1
+            self.wait_sync_time_s += dt
+        else:
+            super().wait()
         self.wait_up_to(
             self._consumer_watermark,
             page_ids_by_pool=self._consumer_page_ids,

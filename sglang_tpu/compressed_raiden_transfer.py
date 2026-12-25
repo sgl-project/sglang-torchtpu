@@ -627,6 +627,33 @@ def compressed_staging_pages(
     return max(1, min(n_pages, req, cap))
 
 
+def _count_contiguous_dma_runs(
+    staging_slots: Sequence[int], device_pages: Sequence[int]
+) -> int:
+    """Count contiguous ``(slot+1, dev+1)`` DMA runs after Raiden source-sort.
+
+    Args:
+        staging_slots: Staging slot IDs for one H2D wave (in pages).
+        device_pages: Destination device page IDs aligned with ``staging_slots``.
+
+    Returns:
+        Number of contiguous runs Raiden's ``_sort_page_pairs`` exposes for bulk
+        DMA coalescing (1 = fully contiguous; ``len(staging_slots)`` = fully
+        scattered single-page copies).
+    """
+    n = len(staging_slots)
+    if n <= 1:
+        return n
+    pairs = sorted(zip(staging_slots, device_pages, strict=True))
+    runs = 1
+    prev_s, prev_d = pairs[0]
+    for s, d in pairs[1:]:
+        if s != prev_s + 1 or d != prev_d + 1:
+            runs += 1
+        prev_s, prev_d = s, d
+    return runs
+
+
 class CompressedRaidenKVTransfer:
     """Lossless compressed ``TpuDMAKVTransfer`` engine backed by Raiden staging."""
 
@@ -640,6 +667,8 @@ class CompressedRaidenKVTransfer:
         pool_label: str = "kv",
         staging_pages: int | None = None,
         num_threads: int | None = None,
+        ordered_slots: bool | None = None,
+        max_wave: int | None = None,
         group_bytes: int = DEFAULT_GROUP_BYTES,
         calibration_pages: int = 16,
         refresh_pages: int | None = 128,
@@ -677,9 +706,22 @@ class CompressedRaidenKVTransfer:
             ),
         )
         self._dma_timeout_s = float(envs.SGLANG_TPU_RAIDEN_DMA_TIMEOUT_S.get())
-        self._max_wave = (
-            max(1, self.staging_pages // 2) if self.staging_pages >= 2 else 1
+        self._ordered_slots = bool(
+            ordered_slots
+            if ordered_slots is not None
+            else envs.SGLANG_TPU_HICACHE_COMPRESS_ORDERED_SLOTS.get()
         )
+        req_max_wave = int(
+            max_wave
+            if max_wave is not None
+            else envs.SGLANG_TPU_HICACHE_COMPRESS_MAX_WAVE.get()
+        )
+        if req_max_wave > 0:
+            self._max_wave = max(1, min(self.staging_pages, req_max_wave))
+        else:
+            self._max_wave = (
+                max(1, self.staging_pages // 2) if self.staging_pages >= 2 else 1
+            )
 
         if self._is_noop:
             self._codec = None
@@ -723,7 +765,8 @@ class CompressedRaidenKVTransfer:
         self._dma_submit_lock = threading.Lock()
         self._slot_cond = threading.Condition()
         self._free_slots: deque[int] = deque(range(self.staging_pages))
-        self._active_h2d_leases: list[tuple[TransferEvent, list[int]]] = []
+        self._free_slots_sorted: list[int] = list(range(self.staging_pages))
+        self._active_h2d_leases: list[tuple[TransferEvent, list[int], float]] = []
         self._closed = False
 
         # Per-page generation tracking & pending-backup synchronization.
@@ -734,7 +777,7 @@ class CompressedRaidenKVTransfer:
             int, tuple[int, threading.Event, list[BaseException | None]]
         ] = {}
 
-        # Throughput & compression telemetry (updated under _stats_lock).
+        # Throughput, compression, and H2D wave telemetry (updated under _stats_lock).
         self._stats_lock = threading.Lock()
         self._enc_raw_bytes = 0
         self._enc_comp_bytes = 0
@@ -744,6 +787,16 @@ class CompressedRaidenKVTransfer:
         self._dec_raw_bytes = 0
         self._dec_time_s = 0.0
         self._dec_pages = 0
+        self._load_ops = 0
+        self._load_waves = 0
+        self._load_pages = 0
+        self._load_contiguous_runs = 0
+        self._load_pending_backup_wait_s = 0.0
+        self._load_slot_wait_s = 0.0
+        self._load_decompress_s = 0.0
+        self._load_dma_submit_s = 0.0
+        self._load_dma_wait_s = 0.0
+        self._load_wall_s = 0.0
         self._last_log_t = time.monotonic()
 
         # Worker pool & thread-local scratch buffers.
@@ -787,13 +840,16 @@ class CompressedRaidenKVTransfer:
         logger.info(
             "Compressed Raiden KV transfer ready: pool=%s, layers=%d, "
             "logical_pages=%d, raw_page=%.2f MiB, staging_pages=%d (%.2f MiB), "
-            "arena_budget=%.2f GiB, threads=%d, codec=%s, zero_copy_ptr=%s",
+            "max_wave=%d, ordered_slots=%s, arena_budget=%.2f GiB, threads=%d, "
+            "codec=%s, zero_copy_ptr=%s",
             pool_label,
             self.layer_num,
             self.num_host_pages,
             self.raw_page_bytes / (1024**2),
             self.staging_pages,
             staging_bytes / (1024**2),
+            self._max_wave,
+            self._ordered_slots,
             self._arena.arena_capacity_bytes / (1024**3),
             self._num_threads,
             "native-c" if self._codec.using_native else "numpy-fallback",
@@ -804,13 +860,48 @@ class CompressedRaidenKVTransfer:
     # Staging slot ring & H2D lease reaping
     # ------------------------------------------------------------------ #
 
+    def _free_slot_count_locked(self) -> int:
+        return (
+            len(self._free_slots_sorted)
+            if self._ordered_slots
+            else len(self._free_slots)
+        )
+
+    def _return_slots_locked(self, slots: Sequence[int]) -> None:
+        if self._ordered_slots:
+            self._free_slots_sorted.extend(slots)
+            self._free_slots_sorted.sort()
+        else:
+            self._free_slots.extend(slots)
+
+    def _pop_slots_locked(self, count: int) -> list[int]:
+        if not self._ordered_slots:
+            return [self._free_slots.popleft() for _ in range(count)]
+        free = self._free_slots_sorted
+        if count <= 1:
+            return [free.pop(0)] if count == 1 else []
+        # Prefer the lowest contiguous run of length ``count`` so paired
+        # device-sorted pages coalesce into a single Raiden bulk DMA.
+        limit = len(free) - count + 1
+        span = count - 1
+        for i in range(limit):
+            if free[i + span] - free[i] == span:
+                chosen = free[i : i + count]
+                del free[i : i + count]
+                return chosen
+        chosen = free[:count]
+        del free[:count]
+        return chosen
+
     def _reap_h2d_leases_locked(self) -> int:
         """Poll active H2D leases and return completed staging slots. Caller holds ``_slot_cond``."""
         if not self._active_h2d_leases:
             return 0
         reaped = 0
-        still_active: list[tuple[TransferEvent, list[int]]] = []
-        for dma_ev, slots in self._active_h2d_leases:
+        dma_wait_s = 0.0
+        now_t = time.perf_counter()
+        still_active: list[tuple[TransferEvent, list[int], float]] = []
+        for dma_ev, slots, submit_t in self._active_h2d_leases:
             try:
                 done = dma_ev.query()
             except Exception:  # noqa: BLE001
@@ -818,13 +909,16 @@ class CompressedRaidenKVTransfer:
                 # reclaim the staging slots so the ring cannot leak.
                 done = True
             if done:
-                self._free_slots.extend(slots)
+                self._return_slots_locked(slots)
                 reaped += len(slots)
+                dma_wait_s += max(0.0, now_t - submit_t)
             else:
-                still_active.append((dma_ev, slots))
+                still_active.append((dma_ev, slots, submit_t))
         self._active_h2d_leases = still_active
         if reaped > 0:
             self._slot_cond.notify_all()
+            with self._stats_lock:
+                self._load_dma_wait_s += dma_wait_s
         return reaped
 
     def _reap_h2d_leases(self) -> None:
@@ -834,11 +928,11 @@ class CompressedRaidenKVTransfer:
     def _try_acquire_slots(self, count: int) -> list[int] | None:
         """Non-blocking atomic acquisition of ``count`` staging slots."""
         with self._slot_cond:
-            if len(self._free_slots) < count:
+            if self._free_slot_count_locked() < count:
                 self._reap_h2d_leases_locked()
-            if len(self._free_slots) < count:
+            if self._free_slot_count_locked() < count:
                 return None
-            return [self._free_slots.popleft() for _ in range(count)]
+            return self._pop_slots_locked(count)
 
     def _acquire_slots_blocking(self, count: int) -> list[int]:
         """Atomically acquire ``count`` staging slots, reaping H2D leases while waiting."""
@@ -847,8 +941,8 @@ class CompressedRaidenKVTransfer:
             while True:
                 if self._closed:
                     raise RuntimeError("CompressedRaidenKVTransfer has been closed")
-                if len(self._free_slots) >= count:
-                    return [self._free_slots.popleft() for _ in range(count)]
+                if self._free_slot_count_locked() >= count:
+                    return self._pop_slots_locked(count)
                 if self._reap_h2d_leases_locked() > 0:
                     continue
                 timeout = _DMA_POLL_INTERVAL_S if self._active_h2d_leases else 0.005
@@ -858,12 +952,14 @@ class CompressedRaidenKVTransfer:
         if not slots:
             return
         with self._slot_cond:
-            self._free_slots.extend(slots)
+            self._return_slots_locked(slots)
             self._slot_cond.notify_all()
 
-    def _register_h2d_lease(self, dma_ev: TransferEvent, slots: list[int]) -> None:
+    def _register_h2d_lease(
+        self, dma_ev: TransferEvent, slots: list[int], submit_t: float
+    ) -> None:
         with self._slot_cond:
-            self._active_h2d_leases.append((dma_ev, slots))
+            self._active_h2d_leases.append((dma_ev, slots, submit_t))
             self._slot_cond.notify_all()
 
     def _reaper_loop(self) -> None:
@@ -1088,6 +1184,11 @@ class CompressedRaidenKVTransfer:
                     dev_w = device_pages[start:end]
                     host_w = host_pages[start:end]
                     gen_w = gens[start:end]
+                    if self._ordered_slots and len(dev_w) > 1:
+                        order = sorted(range(len(dev_w)), key=dev_w.__getitem__)
+                        dev_w = [dev_w[i] for i in order]
+                        host_w = [host_w[i] for i in order]
+                        gen_w = [gen_w[i] for i in order]
                     slots = self._acquire_slots_blocking(len(dev_w))
                     try:
                         dma_ev = self._submit_d2h(dev_w, slots)
@@ -1113,9 +1214,11 @@ class CompressedRaidenKVTransfer:
                 return
             host_pages, device_pages, pending_waiters, load_event = item
             try:
+                t_op0 = time.perf_counter()
                 # Wait for any in-flight backup of target host_pages BEFORE
                 # acquiring any staging slots (guarantees strict DAG ordering
                 # and makes staging-slot deadlocks impossible).
+                t_bkp0 = time.perf_counter()
                 deadline = time.monotonic() + self._dma_timeout_s
                 for done_ev, err_box in pending_waiters:
                     while not done_ev.is_set():
@@ -1130,25 +1233,56 @@ class CompressedRaidenKVTransfer:
                         raise RuntimeError(
                             f"Preceding backup failed before load: {err_box[0]}"
                         ) from err_box[0]
+                bkp_wait_s = time.perf_counter() - t_bkp0
 
                 total = len(host_pages)
                 step = self._max_wave
+                op_waves = 0
+                op_runs = 0
+                op_slot_wait_s = 0.0
+                op_dec_s = 0.0
+                op_dma_sub_s = 0.0
                 for start in range(0, total, step):
                     end = min(total, start + step)
                     host_w = host_pages[start:end]
                     dev_w = device_pages[start:end]
+                    if self._ordered_slots and len(dev_w) > 1:
+                        order = sorted(range(len(dev_w)), key=dev_w.__getitem__)
+                        dev_w = [dev_w[i] for i in order]
+                        host_w = [host_w[i] for i in order]
+                    t_s0 = time.perf_counter()
                     slots = self._acquire_slots_blocking(len(host_w))
+                    op_slot_wait_s += time.perf_counter() - t_s0
                     handed_off = False
                     try:
+                        t_d0 = time.perf_counter()
                         self._decompress_wave(host_w, slots)
+                        op_dec_s += time.perf_counter() - t_d0
+                        t_sub0 = time.perf_counter()
                         dma_ev = self._submit_h2d(slots, dev_w)
+                        t_sub1 = time.perf_counter()
+                        op_dma_sub_s += t_sub1 - t_sub0
                         load_event.add_dma_event(dma_ev)
-                        self._register_h2d_lease(dma_ev, slots)
+                        self._register_h2d_lease(dma_ev, slots, t_sub1)
                         handed_off = True
+                        op_waves += 1
+                        op_runs += _count_contiguous_dma_runs(slots, dev_w)
                     finally:
                         if not handed_off:
                             self._release_slots(slots)
                 load_event.mark_waves_issued()
+                op_wall_s = time.perf_counter() - t_op0
+                with self._stats_lock:
+                    self._load_ops += 1
+                    self._load_waves += op_waves
+                    self._load_pages += total
+                    self._load_contiguous_runs += op_runs
+                    self._load_pending_backup_wait_s += bkp_wait_s
+                    self._load_slot_wait_s += op_slot_wait_s
+                    self._load_decompress_s += op_dec_s
+                    self._load_dma_submit_s += op_dma_sub_s
+                    self._load_wall_s += op_wall_s
+                self._maybe_log_stats()
             except BaseException as exc:  # noqa: BLE001
                 logger.error("Compressed Raiden load failed: %s", exc)
                 load_event.set_error(exc)
@@ -1191,6 +1325,11 @@ class CompressedRaidenKVTransfer:
         if len(dev_list) <= self.staging_pages:
             slots = self._try_acquire_slots(len(dev_list))
             if slots is not None:
+                if self._ordered_slots and len(dev_list) > 1:
+                    order = sorted(range(len(dev_list)), key=dev_list.__getitem__)
+                    dev_list = [dev_list[i] for i in order]
+                    host_list = [host_list[i] for i in order]
+                    gens = [gens[i] for i in order]
                 try:
                     dma_ev = self._submit_d2h(dev_list, slots)
                 except BaseException as exc:
@@ -1343,6 +1482,16 @@ class CompressedRaidenKVTransfer:
             total_raw_fb = self._enc_raw_fallbacks
             enc_pages = self._enc_pages
             dec_pages = self._dec_pages
+            load_ops = self._load_ops
+            load_waves = self._load_waves
+            load_pages = self._load_pages
+            load_runs = self._load_contiguous_runs
+            load_bkp_wait_s = self._load_pending_backup_wait_s
+            load_slot_wait_s = self._load_slot_wait_s
+            load_dec_s = self._load_decompress_s
+            load_dma_sub_s = self._load_dma_submit_s
+            load_dma_wait_s = self._load_dma_wait_s
+            load_wall_s = self._load_wall_s
         ratio = (live_raw / live_comp) if live_comp > 0 else 1.0
         return {
             "pool_label": self.pool_label,
@@ -1361,6 +1510,16 @@ class CompressedRaidenKVTransfer:
             "encode_gbps": enc_gbps,
             "decode_gbps": dec_gbps,
             "table_epoch": self._codec.active_epoch,
+            "load_ops": load_ops,
+            "load_waves": load_waves,
+            "load_pages": load_pages,
+            "load_contiguous_runs": load_runs,
+            "load_pending_backup_wait_s": load_bkp_wait_s,
+            "load_slot_wait_s": load_slot_wait_s,
+            "load_decompress_s": load_dec_s,
+            "load_dma_submit_s": load_dma_sub_s,
+            "load_dma_wait_s": load_dma_wait_s,
+            "load_wall_s": load_wall_s,
         }
 
     def _maybe_log_stats(self) -> None:
@@ -1370,11 +1529,23 @@ class CompressedRaidenKVTransfer:
                 return
             self._last_log_t = now
         st = self.get_stats()
+        h2d_suffix = ""
+        if st.get("load_waves", 0) > 0:
+            h2d_suffix = (
+                f", h2d(ops={st['load_ops']} waves={st['load_waves']} "
+                f"runs={st['load_contiguous_runs']}/{st['load_pages']} "
+                f"bkp_w={st['load_pending_backup_wait_s']:.2f}s "
+                f"slot_w={st['load_slot_wait_s']:.2f}s "
+                f"dec_w={st['load_decompress_s']:.2f}s "
+                f"dma_sub={st['load_dma_submit_s']:.2f}s "
+                f"dma_done={st['load_dma_wait_s']:.2f}s "
+                f"wall={st['load_wall_s']:.2f}s)"
+            )
         logger.info(
             "TPU HiCache compression [%s]: live=%d/%d pages, "
             "raw=%.2f GiB -> comp=%.2f GiB (ratio=%.3fx), "
             "arena=%.2f/%.2f GiB, spill=%.2f MiB, "
-            "enc=%.2f GB/s, dec=%.2f GB/s, raw_fallbacks=%d, epoch=%d",
+            "enc=%.2f GB/s, dec=%.2f GB/s, raw_fallbacks=%d, epoch=%d%s",
             st["pool_label"],
             st["live_pages"],
             st["capacity_pages"],
@@ -1388,6 +1559,7 @@ class CompressedRaidenKVTransfer:
             st["decode_gbps"],
             st["raw_fallback_pages"],
             st["table_epoch"],
+            h2d_suffix,
         )
 
     def close(self) -> None:
