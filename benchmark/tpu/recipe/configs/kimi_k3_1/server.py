@@ -11,6 +11,7 @@ The cookbook page renders this recipe with the long_128k_c64 profile, which
 restates the sizing below.
 
 kimi_k3/server.py plus the K3.1 sparse-MLA/DSA backend, fp8 MLA KV, radix cache,
+XGrammar structured output (tool calls, json_schema),
 the per-op decode flags, the host-side decode launch switches, the SparseCore gather offload and the DSA indexer token
 split. Sized as measured on
 16 chips (2026-11): 128K context (131072 in + 8192 out), up to 64 running
@@ -79,6 +80,9 @@ CONFIG["server_args"].update(
         "max_total_tokens": MAX_TOTAL_TOKENS,
         "disable_radix_cache": False,
         "enable_cache_report": True,
+        # The kimi_k3 tool-call parser constrains every request that carries tools
+        # with an XGrammar structural tag, as does response_format json_schema.
+        "grammar_backend": "xgrammar",
         # The TPU backend compiles and warms every bucket at startup. The HTTP warmup
         # would send an image request to this VL model, which the text-only server
         # answers with a 400 (and startup then aborts).

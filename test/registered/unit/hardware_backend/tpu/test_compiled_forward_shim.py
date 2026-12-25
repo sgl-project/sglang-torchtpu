@@ -22,6 +22,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.platforms.interface import SRTPlatform
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel, get_schedule
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -2141,6 +2142,189 @@ class TestPromptLogprobIntakeGate(CustomTestCase):
         self.assertIsNone(
             self._enqueue(logprob_start_len=-1, flag=False, multimodal=True).to_finish
         )
+
+
+# Each request feature the experimental spec worker raises on without the
+# capability: (sampling params, Req kwargs, capability, words in the 400).
+_SPEC_FEATURES = {
+    "json_schema": ({"json_schema": '{"type": "object"}'}, {}, "supports_grammar"),
+    "regex": ({"regex": "[0-9]+"}, {}, "supports_grammar"),
+    "ebnf": ({"ebnf": 'root ::= "a"'}, {}, "supports_grammar"),
+    "structural_tag": ({"structural_tag": "{}"}, {}, "supports_grammar"),
+    "frequency_penalty": (
+        {"frequency_penalty": 0.5},
+        {},
+        "supports_additive_penalties",
+    ),
+    "presence_penalty": (
+        {"presence_penalty": -0.5},
+        {},
+        "supports_additive_penalties",
+    ),
+    "min_new_tokens": ({"min_new_tokens": 4}, {}, "supports_additive_penalties"),
+    "repetition_penalty": (
+        {"repetition_penalty": 1.1},
+        {},
+        "supports_scaling_penalties",
+    ),
+    "logit_bias": ({"logit_bias": {"7": 1.0}}, {}, "supports_logit_bias"),
+    "custom_logit_processor": (
+        {},
+        {"custom_logit_processor": "{}"},
+        "supports_custom_logit_processor",
+    ),
+    "logprobs": ({}, {"return_logprob": True}, "supports_logprobs"),
+}
+_TPU_SPEC_MODULE = "sglang_tpu.experimental.speculative.fake_worker"
+
+
+class TestSpecFeatureIntakeGate(CustomTestCase):
+    """A spec server answers a request feature its worker class does not
+    serve with a 400 at scheduler intake; the forward would raise instead."""
+
+    @staticmethod
+    def _worker_cls(module, **capabilities):
+        return type("FakeSpecWorker", (), {"__module__": module, **capabilities})
+
+    def _enqueue(self, worker_cls, sampling, req_kwargs=None):
+        req_kwargs = dict(req_kwargs or {})
+        return_logprob = req_kwargs.pop("return_logprob", False)
+        req = Req(
+            "r",
+            "",
+            array("q", [1, 2, 3, 4]),
+            SamplingParams(**sampling),
+            return_logprob,
+            **req_kwargs,
+        )
+        req.logprob_start_len = -1
+        created = []
+
+        def create_worker(server_args):
+            created.append(worker_cls)
+            return worker_cls
+
+        scheduler = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(
+                is_none=lambda: False, create_worker=create_worker
+            ),
+            server_args=None,
+        )
+        queue = MagicMock()
+        with (
+            patch.object(Scheduler, "_add_request_to_queue", queue),
+            envs.SGLANG_TPU_ENABLE_PROMPT_LOGPROB.override(False),
+            envs.SGLANG_TPU_VL_TEXT_ONLY_EXTEND.override(False),
+            get_context().override_server_args(),
+            get_parallel().override(tp_rank=0),
+        ):
+            patches._patch_scheduler_reject_unservable_requests()
+            Scheduler._add_request_to_queue(scheduler, req)
+        queue.assert_called_once()
+        return req, created
+
+    def test_tpu_spec_worker_refuses_each_feature_it_does_not_declare(self):
+        worker_cls = self._worker_cls(_TPU_SPEC_MODULE)
+        for feature, (sampling, req_kwargs, _) in _SPEC_FEATURES.items():
+            with self.subTest(feature=feature):
+                req, _ = self._enqueue(worker_cls, sampling, req_kwargs)
+                self.assertIsInstance(req.to_finish, FINISH_ABORT)
+                self.assertEqual(req.to_finish.status_code, HTTPStatus.BAD_REQUEST)
+                self.assertIn("FakeSpecWorker", req.to_finish.message)
+
+    def test_a_declared_capability_admits_only_its_feature(self):
+        for feature, (sampling, req_kwargs, capability) in _SPEC_FEATURES.items():
+            with self.subTest(feature=feature):
+                served = self._worker_cls(_TPU_SPEC_MODULE, **{capability: True})
+                self.assertIsNone(
+                    self._enqueue(served, sampling, req_kwargs)[0].to_finish
+                )
+                refused = self._worker_cls(_TPU_SPEC_MODULE, **{capability: False})
+                self.assertIsNotNone(
+                    self._enqueue(refused, sampling, req_kwargs)[0].to_finish
+                )
+
+    def test_the_refused_request_prefills_without_its_features(self):
+        """The 400 is sent after a one-token prefill of the refused request, which
+        the server's TpuBlockSpecWorker must take without raising."""
+        from sglang_tpu.experimental.speculative.block_spec_worker import (
+            TpuBlockSpecWorker,
+        )
+
+        worker = TpuBlockSpecWorker.__new__(TpuBlockSpecWorker)
+        worker._bsearch_filtering = True
+        refusing = self._worker_cls(_TPU_SPEC_MODULE)
+        for feature, (sampling, req_kwargs, _) in _SPEC_FEATURES.items():
+            with self.subTest(feature=feature):
+                req, _ = self._enqueue(refusing, sampling, req_kwargs)
+                self.assertIsNotNone(req.to_finish)
+                self.assertIsNone(req.custom_logit_processor)
+                batch = ScheduleBatch(reqs=[req], device="cpu")
+                with get_context().override_server_args():
+                    batch.sampling_info = SamplingBatchInfo.from_schedule_batch(
+                        batch, vocab_size=16
+                    )
+                batch.has_grammar = req.grammar is not None
+                batch.return_logprob = req.return_logprob
+                worker._check_supported(batch=batch, pp_proxy_tensors=None)
+
+    def test_the_400_names_every_refused_feature(self):
+        req, _ = self._enqueue(
+            self._worker_cls(_TPU_SPEC_MODULE, supports_logprobs=True),
+            {"regex": "[0-9]+", "repetition_penalty": 1.2, "logit_bias": {"3": -1}},
+            {"return_logprob": True},
+        )
+        message = req.to_finish.message
+        for words in ("grammar", "repetition_penalty", "logit_bias"):
+            self.assertIn(words, message)
+        self.assertNotIn("logprobs", message)
+
+    def test_upstream_workers_serve_every_feature(self):
+        # Upstream spec workers have no supports_* attributes.
+        worker_cls = self._worker_cls(__name__)
+        for feature, (sampling, req_kwargs, _) in _SPEC_FEATURES.items():
+            with self.subTest(feature=feature):
+                self.assertIsNone(
+                    self._enqueue(worker_cls, sampling, req_kwargs)[0].to_finish
+                )
+
+    def test_plain_requests_never_build_the_worker_class(self):
+        worker_cls = self._worker_cls(_TPU_SPEC_MODULE)
+        for sampling in ({}, {"temperature": 0.7, "top_p": 0.9, "top_k": 20}):
+            with self.subTest(sampling=sampling):
+                req, created = self._enqueue(worker_cls, sampling)
+                self.assertIsNone(req.to_finish)
+                self.assertEqual(created, [])
+
+    def test_pp_stages_answer_as_their_last_stage(self):
+        """Each PP rank's scheduler gates a request on its own worker class, so the
+        worker a stage before the last runs must admit or refuse every request as
+        the last stage's worker does; otherwise the ranks' batches diverge."""
+        from sglang_tpu.experimental.speculative import worker_selection
+
+        def selected(algorithm, *, last):
+            stage = SimpleNamespace(pp_group=SimpleNamespace(is_last_rank=last))
+            with (
+                patch.object(
+                    worker_selection, "model_parallel_is_initialized", return_value=True
+                ),
+                patch.object(worker_selection, "get_parallel", return_value=stage),
+            ):
+                return worker_selection.select_spec_worker_cls(algorithm)
+
+        with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
+            for algorithm in ("DFLASH", "DSPARK", "EAGLE3", "NEXTN"):
+                last = selected(algorithm, last=True)
+                stage = selected(algorithm, last=False)
+                self.assertNotEqual(stage, last)
+                for feature, (sampling, req_kwargs, _) in _SPEC_FEATURES.items():
+                    with self.subTest(algorithm=algorithm, feature=feature):
+                        admitted = [
+                            self._enqueue(cls, sampling, req_kwargs)[0].to_finish
+                            is None
+                            for cls in (last, stage)
+                        ]
+                        self.assertEqual(admitted[0], admitted[1])
 
 
 class TestPinFields(CustomTestCase):
