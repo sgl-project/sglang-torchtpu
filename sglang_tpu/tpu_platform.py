@@ -1346,7 +1346,7 @@ def _validate_decode_context_parallel(server_args) -> None:
         sharded_index_pd = (
             cfg.disaggregation_mode == "decode"
             and cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
-            and cfg.disaggregation_transfer_backend == "raiden"
+            and cfg.disaggregation_transfer_backend in ("raiden", "tpu-sync")
             and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
             and tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get()
         )
@@ -1355,7 +1355,7 @@ def _validate_decode_context_parallel(server_args) -> None:
                 "--disaggregation-mode with --decode-context-parallel-size > 1 "
                 "on TPU requires --disaggregation-mode decode, "
                 f"--attention-backend {_DCP_SPARSE_MLA_BACKEND}, "
-                "--disaggregation-transfer-backend raiden, "
+                "--disaggregation-transfer-backend tpu-sync (or raiden), "
                 "SGLANG_RAIDEN_PIPELINE_TRANSFER=1, and "
                 "SGLANG_TPU_DCP_SHARDED_INDEX=1 "
                 f"(got mode={cfg.disaggregation_mode!r}, "
