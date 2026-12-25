@@ -9,7 +9,7 @@ import sys
 import textwrap
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
@@ -20,8 +20,11 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.experimental.sampling.sampling_batch_info import (
     HostPaddedSamplingInfo,
 )
+from sglang_tpu.experimental.speculative import spec_ops
+from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier, SpecOps
+from sglang_tpu.experimental.speculative.spec_types import BucketState, SpecState
 from sglang_tpu.hooks import request_seeds as hooks
-from sglang_tpu.sampler import TpuSampler
+from sglang_tpu.sampler import TpuSampler, sample_seeded_rows
 from sglang_tpu.sampling.request_seeds import (
     filter_probs_reference,
     seeded_exponential_race,
@@ -166,7 +169,7 @@ class TestSeedHooks(unittest.TestCase):
         info = attach(
             _from_batch, SamplingBatchInfo, _batch(_req("a", 7), spec=True), V
         )
-        self.assertIsNone(info.sampling_seed)
+        self.assertEqual(info.sampling_seed.tolist(), [7])
 
     def test_merge_fills_and_filter_drops_for_both_info_classes(self):
         for name, make in (
@@ -277,6 +280,151 @@ class TestTpuSamplerSeeded(unittest.TestCase):
             hooks.sample_seeded_batches(original, core, probs, info, positions, True),
             "unseeded",
         )
+
+
+class TestSeededAccept(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(3)
+        self.bs, self.n = 3, 4
+        self.logits = torch.randn(self.bs * (self.n + 1), V) * 3
+        self.temps = torch.tensor([0.7, 1.0, 1.3])
+        self.top_ks = torch.tensor([TOP_K_ALL, 8, 1], dtype=torch.int32)
+        self.top_ps = torch.tensor([0.9, 1.0, 1.0])
+        self.min_ps = torch.zeros(3)
+        self.seeds = torch.tensor([5, 2**62, -7])
+        self.seq_lens = torch.tensor([10, 3, 7])
+        patcher = patch.object(spec_ops, "tpu_filter_probs", _cpu_filter)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _targets(self):
+        """Each verify row's draw by the TPU sampler at its position."""
+        rows = self.bs * (self.n + 1)
+        expand = lambda t: t.repeat_interleave(self.n + 1)  # noqa: E731
+        info = _info(rows, expand(self.seeds))
+        info.top_ks, info.top_ps = expand(self.top_ks), expand(self.top_ps)
+        probs = torch.softmax(self.logits / expand(self.temps)[:, None], dim=-1)
+        positions = (self.seq_lens[:, None] + torch.arange(self.n + 1)).reshape(-1)
+        ids, _ = sample_seeded_rows(probs, info, positions, None)
+        return ids.view(self.bs, self.n + 1).long()
+
+    def _accept(self, drafts):
+        return spec_ops.accept_drafts_seeded(
+            self.logits,
+            drafts,
+            torch.full((self.bs,), self.n, dtype=torch.int32),
+            self.temps,
+            self.top_ks,
+            self.top_ps,
+            self.min_ps,
+            self.seeds,
+            self.seq_lens,
+        )
+
+    def test_emits_the_samplers_draws_whatever_the_drafts(self):
+        target = self._targets()
+        num_correct, bonus = self._accept(target[:, : self.n])
+        self.assertEqual(num_correct.tolist(), [self.n] * self.bs)
+        self.assertEqual(bonus.tolist(), target[:, self.n].tolist())
+        for miss in range(self.n):
+            drafts = target[:, : self.n].clone()
+            drafts[:, miss] = (drafts[:, miss] + 1) % V
+            num_correct, bonus = self._accept(drafts)
+            self.assertEqual(num_correct.tolist(), [miss] * self.bs)
+            self.assertEqual(bonus.tolist(), target[:, miss].tolist())
+
+    def test_top_k_candidates_draw_the_full_vocabulary_rule(self):
+        self.top_ks = torch.tensor([5, 64, 1], dtype=torch.int32)
+        self.top_ps = torch.ones(3)
+        drafts = self._targets()[:, : self.n]
+        drafts[0, 2] = -1
+        top_logits, top_ids = self.logits.topk(spec_ops.TARGET_CANDIDATES, dim=-1)
+        expected = self._accept(drafts)
+        got = spec_ops.accept_drafts_seeded_top_k(
+            top_logits,
+            top_ids.to(torch.int32),
+            drafts,
+            torch.full((self.bs,), self.n, dtype=torch.int32),
+            self.temps,
+            self.top_ks,
+            self.seeds,
+            self.seq_lens,
+        )
+        self.assertEqual([t.tolist() for t in got], [t.tolist() for t in expected])
+        self.assertEqual(expected[0][0].item(), 2)
+
+    def test_verifier_routes_seeded_buckets(self):
+        rows = self.bs * (self.n + 1)
+        ops = SpecOps(
+            accept_seeded_step=Mock(return_value=("seeded", None)),
+            accept_sampled_step=Mock(return_value=("sampled", None)),
+            accept_seeded_top_k_step=Mock(return_value=("seeded top-k", None)),
+        )
+        draft = SimpleNamespace(
+            draft_tokens=torch.zeros(self.bs, self.n, dtype=torch.int64),
+            draft_logits=torch.zeros(self.bs, self.n, V),
+            num_verify_drafts=torch.full((self.bs,), self.n, dtype=torch.int32),
+            draft_candidates=None,
+        )
+        full = SimpleNamespace(
+            has_next_token_global_top_k=False, next_token_logits=self.logits
+        )
+        top_k = SimpleNamespace(
+            has_next_token_global_top_k=True,
+            next_token_global_top_k_logits=torch.zeros(
+                rows, spec_ops.TARGET_CANDIDATES
+            ),
+            next_token_global_top_k_token_ids=torch.zeros(
+                rows, spec_ops.TARGET_CANDIDATES, dtype=torch.int32
+            ),
+        )
+        for name, output, seeds, expected in (
+            ("seeded", full, self.seeds, "seeded"),
+            ("unseeded", full, None, "sampled"),
+            ("seeded top-k", top_k, self.seeds, "seeded top-k"),
+        ):
+            with self.subTest(name):
+                bucket = BucketState(
+                    key=None,
+                    state=SpecState(None, self.seq_lens, None, None),
+                    live_mask=torch.ones(self.bs, dtype=torch.bool),
+                    temperatures=self.temps,
+                    top_ks=self.top_ks,
+                    top_ps=self.top_ps,
+                    min_ps=self.min_ps,
+                    sampling_seeds=seeds,
+                )
+                accept, _ = ChainVerifier(ops=ops).accept(
+                    logits_output=output,
+                    draft_result=draft,
+                    bucket=bucket,
+                    num_verify_rows=self.n + 1,
+                    rng_step=torch.zeros(1, dtype=torch.int64),
+                    threshold_single=1.0,
+                    threshold_acc=1.0,
+                    block_verification=False,
+                )
+                self.assertEqual(accept, expected)
+
+    def test_spec_worker_accepts_seeded_batches(self):
+        from sglang_tpu.experimental.speculative.block_spec_worker import (
+            TpuBlockSpecWorker,
+        )
+
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker._bsearch_filtering = True
+        info = SimpleNamespace(
+            logit_bias=None,
+            acc_additive_penalties=None,
+            acc_scaling_penalties=None,
+            penalizer_orchestrator=None,
+            has_custom_logit_processor=False,
+            sampling_seed=torch.tensor([7, -3]),
+        )
+        batch = SimpleNamespace(
+            has_grammar=False, return_logprob=False, sampling_info=info
+        )
+        worker._check_supported(batch=batch, pp_proxy_tensors=None)
 
 
 if __name__ == "__main__":
