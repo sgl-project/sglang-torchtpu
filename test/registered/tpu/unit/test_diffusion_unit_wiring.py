@@ -19,7 +19,7 @@ from sglang.test.ci.ci_register import register_cpu_ci, register_tpu_ci
 # The lane that runs for diffusion PRs. base-a-test-cpu runs from the checkout,
 # which has the workflow the path-filter case reads; the TPU image does not.
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
-register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-cpu")
 
 _REPO = Path(__file__).resolve().parents[4]
 _REGISTERED = _REPO / "test" / "registered"

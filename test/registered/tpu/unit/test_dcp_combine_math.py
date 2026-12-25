@@ -43,7 +43,7 @@ from sglang_tpu.attention_pallas_rpa_dcp import (
 )
 from sglang_tpu.envs import envs as tpu_envs
 
-register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=70, suite="stage-a-test-tpu-cpu")
 
 try:
     # The layers.dcp package init pulls in the Triton DCP kernels and Triton is
