@@ -95,6 +95,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     split_rows8,
     split_rows16,
     tail_p8_enabled,
+    tail_p16_enabled,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TC,
@@ -1497,7 +1498,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                             S["acc"].at[pl.ds(nrows, nrows), pl.ds(0, half)],
                         )
                         if (
-                            nrows == 16
+                            nrows in (16, 32)
                             and not lhs_3d
                             and S["acc"].shape[0] >= 2 * nrows
                             and S["acc"].shape[1] >= half
@@ -1559,18 +1560,26 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
 
                 def pack_scatter_strip16(s0, amax16):
                     if vy >= 1:
-                        for s_off in (0, 8):
-                            am8 = (
-                                amax16[s_off : s_off + 8]
-                                if amax16 is not None
-                                else None
-                            )
-                            yp8 = _pack_y_staged(
-                                pack_ref, s0 + s_off, 8, He, c, amax=am8
-                            )
-                            for j in range(8):
-                                r, kk = _pair_rk(pair_fn(s0 + s_off + j))
-                                S["ysend"].at[r][pl.ds(kk, 1), :] = yp8[j : j + 1]
+                        if lhs_3d and not stream_gather:
+                            # Dynamic s0 from fori_loop on (16, 128)(2, 1)-tiled bf16
+                            # S["acc"].bitcast(bf16) requires 16-row aligned loads.
+                            yp16 = _pack_y_staged(pack_ref, s0, 16, He, c, amax=amax16)
+                            for j in range(16):
+                                r, kk = _pair_rk(pair_fn(s0 + j))
+                                S["ysend"].at[r][pl.ds(kk, 1), :] = yp16[j : j + 1]
+                        else:
+                            for s_off in (0, 8):
+                                am8 = (
+                                    amax16[s_off : s_off + 8]
+                                    if amax16 is not None
+                                    else None
+                                )
+                                yp8 = _pack_y_staged(
+                                    pack_ref, s0 + s_off, 8, He, c, amax=am8
+                                )
+                                for j in range(8):
+                                    r, kk = _pair_rk(pair_fn(s0 + s_off + j))
+                                    S["ysend"].at[r][pl.ds(kk, 1), :] = yp8[j : j + 1]
                     else:
                         yp16 = _pack_y_staged(pack_ref, s0, 16, He, c, amax=amax16)
                         pl.when(s0 < n_valid)(
@@ -2004,16 +2013,7 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     use_tail_p8 = bool(
         use_pair and kind == "fp4" and tail_p8_enabled(c) and use_uniform_issue
     )
-    use_tail_p16 = bool(
-        use_tail_p8
-        and R == 64
-        and c.bf16_collectives
-        and c.ex_w2_stage
-        and c.qblock > 0
-        and vy >= 1
-        and (He // 2) % c.qblock == 0
-        and He <= H
-    )
+    use_tail_p16 = bool(use_tail_p8 and tail_p16_enabled(c) and vy >= 1)
     y_progress_noop = bool(
         (not stream_pair_y or group_end_send_py)
         and (not (vy >= 1 and y_block and not use_pair_y) or group_end_send)
@@ -2035,6 +2035,14 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
     )
     pipe_p4_bpack = bool(pipe_p4_base and S["acc"].shape[0] >= 32)
     pipe_p8_bpack = bool(pipe_p4_base and S["acc"].shape[1] >= He // 2)
+    pipe_p16_bpack = bool(
+        use_tail_p16
+        and R == 128
+        and pipe_p8_bpack
+        and not lhs_3d
+        and S["acc"].shape[0] >= 64
+        and S["acc"].shape[1] >= He // 2
+    )
 
     def ebody(i, carry, part=None, slot=None):
         sl = _slot_mod(i) if slot is None else slot
@@ -2082,10 +2090,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             can_bd = kind == "fp4"
             use_bd_chunk = c.ex_bd_all and can_bd
             # Avoid emitting a separate full-width arm that duplicates the
-            # chunked fallback. Paired 16-row experts cover the common tail.
+            # chunked fallback. Paired 16-row experts cover the common tail;
+            # keep CH=32 on R >= 80 FP4 layers so 17..32-row experts finish in 1 chunk.
             compact_code = (
                 c.bf16_collectives
-                and (kind == "fp8" or use_tail_p16)
+                and (kind == "fp8" or (use_tail_p16 and R <= 64))
                 and c.ex_w2_stage
                 and 32 <= R <= 128
             )
@@ -2157,7 +2166,12 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     far = []
                     if lo_b < R:
                         raw_fb = (8, 16, 32) if c.ex_w2_stage else (16, 24)
-                        min_fb = max(lo_b, split16 if part == "many" else 0)
+                        min_fb = max(
+                            lo_b,
+                            8
+                            if part in ("tail8", "tail16_rem")
+                            else (split16 if part == "many" else 0),
+                        )
                         max_fb = CH - 1 if CH < R and c.bf16_collectives else R
                         fb = tuple(b for b in raw_fb if min_fb < b <= max_fb)
                         for b in fb:
@@ -2185,6 +2199,10 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 arms = [(None, functools.partial(compact, split8))]
             elif part == "mid16":
                 arms = [(None, functools.partial(full_one, split16))]
+            elif part == "c8_only":
+                arms = [(None, functools.partial(compact, 8))]
+            elif part == "tail16_rem":
+                arms = [(None, full)]
             elif part == "tail8":
                 # Tail of an owner group with use_tail_p8: cnt <= 8 runs ex_c8 (covers
                 # both an odd <=4 expert with no 5..8 partner and an odd 5..8 expert),
@@ -2324,7 +2342,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                                 )
                                 for r in range(16)
                             ]
-                            if use_tail_p16 and He % (4 * c.qblock) == 0 and Il == 512:
+                            if (
+                                (use_tail_p16 or split16 == 16)
+                                and He % (4 * c.qblock) == 0
+                                and Il == 512
+                            ):
 
                                 def _gather_u32_16(u0, width, rs_=rs_j):
                                     return jnp.concatenate(
@@ -2841,6 +2863,130 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             _scatter_p8(yp_last, last_off, last_cnt)
         return i_end, sl_end
 
+    def _pack_and_scatter_p16(refs16, off_j, cnt_j, amax_j):
+        """Pack and scatter 16 exact-f32 staged rows in two spill-free 8-row halves."""
+        for h_off in (0, 8):
+            h_refs = [ref.at[pl.ds(h_off, 8), :] for ref in refs16]
+            am_h = amax_j[h_off : h_off + 8] if c.y_quant else None
+            yp8 = _pack_y_staged_f32_pair(h_refs, He, am_h, c)
+            for r_i in range(8):
+                p = perm_at(off_j + jnp.minimum(h_off + r_i, cnt_j - 1))
+                r, kk = divmod_nn(p, K) if use_divmod else (p // K, p % K)
+                S["ysend"].at[r][pl.ds(kk, 1), :] = yp8[r_i : r_i + 1]
+
+    def _run_pipelined_p16(lo, hi, sl0):
+        """Isolated software-pipelined ``ex_p16`` loop consuming consecutive ``<=16`` pairs.
+
+        Stages expert A's four ``[16, 1024]`` f32 W2 quarters in ``S["acc"][0:32, :He//2]``
+        (retiring ``sl_a`` immediately and overlapping A's 8-row pack+scatter with B.w2)
+        and expert B's four quarters in ``S["acc"][32:64, :He//2]`` (retiring ``sl_b``
+        immediately and overlapping B's pack+scatter with the next pair's A.w13).
+        Guarded by ``can_start_p16`` so >=1 pair runs; drains ``last_B`` before exit.
+        """
+        q_w = He // 4
+        n_max = jnp.maximum(hi - 1, 0)
+        a16_refs = [
+            S["acc"].at[pl.ds(0, 16), pl.ds(0, q_w)],
+            S["acc"].at[pl.ds(0, 16), pl.ds(q_w, q_w)],
+            S["acc"].at[pl.ds(16, 16), pl.ds(0, q_w)],
+            S["acc"].at[pl.ds(16, 16), pl.ds(q_w, q_w)],
+        ]
+        b16_refs = [
+            S["acc"].at[pl.ds(32, 16), pl.ds(0, q_w)],
+            S["acc"].at[pl.ds(32, 16), pl.ds(q_w, q_w)],
+            S["acc"].at[pl.ds(48, 16), pl.ds(0, q_w)],
+            S["acc"].at[pl.ds(48, 16), pl.ds(q_w, q_w)],
+        ]
+        for q in range(4):
+            for c0 in range(0, q_w, 512):
+                b16_refs[q][:, pl.ds(c0, 512)] = jnp.zeros((16, 512), f32)
+        init_off = rget("ex_off", jnp.minimum(lo, n_max))
+        init_cnt = jnp.int32(1)
+        init_amax = jnp.zeros((16, LANE), f32) if c.y_quant else jnp.int32(0)
+
+        def _w13_16(slot_j, off_j, cnt_j):
+            rs_j = [
+                (
+                    divmod_nn(perm_at(off_j + jnp.minimum(r, cnt_j - 1)), K)[0]
+                    if use_divmod
+                    else perm_at(off_j + jnp.minimum(r, cnt_j - 1)) // K
+                )
+                for r in range(16)
+            ]
+
+            def _gather_u32(u0, width, rs_=rs_j):
+                return jnp.concatenate(
+                    [S["xfull"][pl.ds(r, 1), pl.ds(u0, width)] for r in rs_],
+                    axis=0,
+                )
+
+            return _fp4_qblock_w13_packed(
+                _gather_u32,
+                W13.at[slot_j],
+                S["w13s"].at[slot_j],
+                He,
+                Il,
+                c.qblock,
+                16,
+                split_gather=True,
+            )
+
+        def _p16_cond(st):
+            i, _, _, _, _ = st
+            has_nxt = i + 1 < hi
+            nxt_i = jnp.minimum(i + 1, n_max)
+            return has_nxt & (
+                jnp.maximum(
+                    rget("ex_cnt", jnp.minimum(i, n_max)), rget("ex_cnt", nxt_i)
+                )
+                <= 16
+            )
+
+        def _p16_step(st):
+            i, sl_a, prev_off, prev_cnt, prev_amax = st
+            sl_b = _slot_inc(sl_a, 1)
+            with _scope("ex_wait"):
+                wait_expert(sl_a)
+                wait_expert(sl_b)
+            off_a, cnt_a = rget("ex_off", i), rget("ex_cnt", i)
+            off_b, cnt_b = rget("ex_off", i + 1), rget("ex_cnt", i + 1)
+            with _scope("ex_p16"):
+                _pack_and_scatter_p16(b16_refs, prev_off, prev_cnt, prev_amax)
+                hs_a = _w13_16(sl_a, off_a, cnt_a)
+                hs_b = _w13_16(sl_b, off_b, cnt_b)
+                amax_a = _fp4_qblock_w2_stage_f32_8row(
+                    hs_a,
+                    W2.at[sl_a],
+                    S["w2s"].at[sl_a],
+                    a16_refs,
+                    He,
+                    Il,
+                    c.qblock,
+                    compute_amax=bool(c.y_quant),
+                )
+                issue_one_direct(i + nslot, sl_a)
+                _pack_and_scatter_p16(a16_refs, off_a, cnt_a, amax_a)
+                amax_b = _fp4_qblock_w2_stage_f32_8row(
+                    hs_b,
+                    W2.at[sl_b],
+                    S["w2s"].at[sl_b],
+                    b16_refs,
+                    He,
+                    Il,
+                    c.qblock,
+                    compute_amax=bool(c.y_quant),
+                )
+                issue_one_direct(i + nslot + 1, sl_b)
+            next_amax = amax_b if c.y_quant else jnp.int32(0)
+            return i + 2, _slot_inc(sl_a, 2), off_b, cnt_b, next_amax
+
+        i_end, sl_end, last_off, last_cnt, last_amax = jax.lax.while_loop(
+            _p16_cond, _p16_step, (lo, sl0, init_off, init_cnt, init_amax)
+        )
+        with _scope("ex_p16"):
+            _pack_and_scatter_p16(b16_refs, last_off, last_cnt, last_amax)
+        return i_end, sl_end
+
     def tail_p8_run(lo, hi, carry, sl0):
         """Run ``[lo, hi)`` (optional odd <=4 tail, then 5..8 experts, then >8 experts):
         pairs adjacent <=8-row experts in ``ex_p8`` (and 9..16-row experts in ``ex_p16``
@@ -2859,6 +3005,45 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 lambda: _run_pipelined_p8(lo, hi, sl0),
                 lambda: (lo, sl0),
             )
+            if pipe_p16_bpack:
+                cnt0 = rget("ex_cnt", jnp.minimum(lo, n_max))
+                cnt1 = rget("ex_cnt", jnp.minimum(lo + 1, n_max))
+                lone_16 = (lo + 2 >= hi) | (
+                    rget("ex_cnt", jnp.minimum(lo + 2, n_max)) > 16
+                )
+                run_odd8_first = (
+                    (lo < hi)
+                    & (cnt0 <= 8)
+                    & (~((lo + 1 < hi) & (cnt1 <= 16) & lone_16))
+                )
+                lo, carry, sl0 = jax.lax.cond(
+                    run_odd8_first,
+                    lambda: (
+                        lo + 1,
+                        ebody(lo, carry, part="c8_only", slot=sl0),
+                        _slot_inc(sl0, 1),
+                    ),
+                    lambda: (lo, carry, sl0),
+                )
+                can_start_p16 = (lo + 1 < hi) & (
+                    jnp.maximum(
+                        rget("ex_cnt", jnp.minimum(lo, n_max)),
+                        rget("ex_cnt", jnp.minimum(lo + 1, n_max)),
+                    )
+                    <= 16
+                )
+                lo, sl0 = jax.lax.cond(
+                    can_start_p16,
+                    lambda: _run_pipelined_p16(lo, hi, sl0),
+                    lambda: (lo, sl0),
+                )
+
+                def body_rem16(i, st):
+                    cr, sl = st
+                    cr = ebody(i, cr, part="tail16_rem", slot=sl)
+                    return cr, _slot_inc(sl, 1)
+
+                return jax.lax.fori_loop(lo, hi, body_rem16, (carry, sl0))[0]
             if use_tail_p16:
 
                 def body_post_p8(st):

@@ -304,18 +304,19 @@ def route_blocks(c):
 
 
 def split_rows8(c) -> int:
-    """Second routing split threshold (8 rows) on large row-tiled steps (rows >= 128) when
+    """Second routing split threshold (8 rows) on large row-tiled steps (rows > 128) when
     ex_pair pairs both <=4 (ex_p4) and 5..8 (ex_p8) compact buckets.
 
-    At rows <= 96, 5..8-row experts are too sparse per owner group (~2-3/group across 8
-    groups), so extra static_pairs loops and odd-tail c8 arms cost +155-371 us; at
-    rows >= 128 (4 chip groups, ~12+ c8 experts/group), ex_p8 pairs >90% of c8 experts.
+    At rows <= 128, ``tail_p8_enabled`` (plus ``tail_p16_enabled`` at rows 64..128)
+    sub-sorts 5..8 and 9..16 inside each owner group without extra routing rows,
+    enabling software-pipelined ``ex_p4`` / ``ex_p8`` / ``ex_p16`` loops and odd-tail
+    merging across adjacent buckets.
     """
     return (
         8
         if (
             c.row_tile
-            and c.rows >= 128
+            and c.rows > 128
             and c.split_rows == 4
             and c.compact_rows >= 8
             and c.ex_pair
@@ -326,9 +327,9 @@ def split_rows8(c) -> int:
 
 
 def split_rows16(c) -> int:
-    """Third routing split threshold (16 rows) at rows >= 128 when ex_pair16 is enabled.
+    """Third routing split threshold (16 rows) at rows > 128 when ex_pair16 is enabled.
 
-    At rows >= 128 (q4-b32, q8-b16, q6-b32, q8-b32), a large share of active experts have
+    At rows > 128 (q6-b32, q8-b32), a large share of active experts have
     9..16 rows; grouping them into blk_mid16 lets static_pairs run staged ex_p16 pairs
     instead of single-expert ex_f16 arms.
     """
@@ -337,7 +338,7 @@ def split_rows16(c) -> int:
         if (
             c.ex_pair16
             and split_rows8(c) == 8
-            and c.rows >= 128
+            and c.rows > 128
             and c.ex_w2_stage
             and c.qblock > 0
         )
@@ -346,12 +347,12 @@ def split_rows16(c) -> int:
 
 
 def tail_p8_enabled(c) -> bool:
-    """Whether ``rows < 128`` row-tiled steps pair ``<=8``-row experts in ``ex_p8``.
+    """Whether ``rows <= 128`` row-tiled steps pair ``<=8``-row experts in ``ex_p8``.
 
     Sub-sorts ``5..8``-row experts before ``>8``-row experts inside each owner group's
     busy tail (without adding a ``blk_mid8`` routing row or extra ``static_pairs`` loops)
     so a single tail loop pairs both ``(5..8, 5..8)`` and any odd ``<=4`` tail with the
-    first ``5..8`` expert into ``ex_p8`` (``1.86 us/pair`` vs ``1.04 us/exp`` ``ex_c8``).
+    first ``5..8`` expert into software-pipelined ``ex_p8``.
 
     Args:
         c: MKConfig for the compiled decode/verify step.
@@ -364,6 +365,27 @@ def tail_p8_enabled(c) -> bool:
         and split_rows16(c) == 0
         and c.compact_rows >= 8
         and 8 in compact_buckets(c)
+    )
+
+
+def tail_p16_enabled(c) -> bool:
+    """Whether ``tail_p8_enabled`` sub-sorts ``9..16`` before ``>16`` to pair ``<=16`` experts.
+
+    Active at ``rows == 128`` (4 owner groups/layer, ~3.5 pairs/group) and at
+    ``rows == 64`` with ``bf16_collectives``. At ``rows in (80, 96)`` (8 owner
+    groups/layer), ``9..16``-row experts average <1 pair/group so adding an
+    extra ``ex_p16`` loop bloats IMEM without amortizing entry overhead.
+
+    Args:
+        c: MKConfig for the compiled decode/verify step.
+    """
+    return bool(
+        tail_p8_enabled(c)
+        and (c.rows == 128 or (c.rows == 64 and c.bf16_collectives))
+        and c.ex_w2_stage
+        and c.qblock > 0
+        and (c.expert_hidden // 2) % c.qblock == 0
+        and c.expert_hidden <= c.hidden
     )
 
 

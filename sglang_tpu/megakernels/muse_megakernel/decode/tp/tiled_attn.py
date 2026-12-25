@@ -45,6 +45,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     split_rows8,
     split_rows16,
     tail_p8_enabled,
+    tail_p16_enabled,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TS_LOCAL,
@@ -227,12 +228,23 @@ def route_tiled(
     split8 = split_rows8(c)
     split16 = split_rows16(c)
     subsort8 = tail_p8_enabled(c)
-    mult = 4 if split16 else (3 if (split8 or subsort8) else (2 if split else 1))
-    if split16:
+    # Software-pipelined ex_p16 (R >= 80) requires 9..16-row experts sorted strictly
+    # before >16-row experts; at R == 64, body_post_p8 handles interleaved >8 experts
+    # directly so keeping mult=3 preserves bit-exact R <= 64 routing and avoids
+    # delaying >16 experts to the end of each owner group (+55..+118 us on bs=14..16).
+    subsort16 = bool(tail_p16_enabled(c) and c.rows > 64)
+    mult = (
+        4
+        if (split16 or subsort16)
+        else (3 if (split8 or subsort8) else (2 if split else 1))
+    )
+    if split16 or subsort16:
+        sub_hi8 = split8 or 8
+        sub_hi16 = split16 or 16
         sub = jnp.where(
-            count > split16,
+            count > sub_hi16,
             3.0,
-            jnp.where(count > split8, 2.0, jnp.where(count > split, 1.0, 0.0)),
+            jnp.where(count > sub_hi8, 2.0, jnp.where(count > split, 1.0, 0.0)),
         )
         key = 4 * key + sub
     elif split8 or subsort8:
