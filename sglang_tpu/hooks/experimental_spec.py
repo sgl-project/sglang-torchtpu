@@ -15,6 +15,9 @@ it (SGLANG_TPU_PD_DECODE_DRAFT_PREFILL); add its bytes per token to the default
 configurator's cell size and reject the configurators it does not size.
 reject_overlong_pd_draft_prompt: the decode's draft prompt pass takes a whole
 prompt in one extend bucket; abort a longer one at admission, before its KV transfer.
+A draft KV ring needs only each prompt's tail, so it takes any prompt.
+rebootstrap_draft_kv_ring: a PD decode's draft KV ring keeps rows by request, which
+a retraction backup by KV slot does not carry; the prefill recomputes the request.
 Upstream seam issue: not filed (local prototype). Before proposing upstream,
 replace these hooks with agreed factories/overrides for the extracted operations.
 Remove when: the experiment is removed or those upstream seams are available.
@@ -512,6 +515,23 @@ def reject_overlong_pd_draft_prompt(original, queue, req) -> bool:
     return True
 
 
+def rebootstrap_draft_kv_ring(original, token_to_kv_pool_allocator) -> bool:
+    """Rebootstrap every retracted request of a PD decode whose draft keeps its KV in
+    a ring: the prefill ships fresh hidden rows, which the decode's draft prompt pass
+    projects into the request's new ring row."""
+    if original(token_to_kv_pool_allocator):
+        return True
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return (
+        tpu_envs.SGLANG_TPU_DFLASH_DRAFT_KV_RING.get()
+        and get_disagg().disaggregation_mode == "decode"
+        and is_experimental_spec_worker(
+            SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
+        )
+    )
+
+
 def hook_specs():
     from sglang.srt.plugins.hook_registry import HookType
 
@@ -561,6 +581,11 @@ def hook_specs():
         (
             "sglang.srt.disaggregation.decode.DecodePreallocQueue._check_if_req_exceed_kv_capacity",
             reject_overlong_pd_draft_prompt,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.mem_cache.common.retraction_needs_rebootstrap",
+            rebootstrap_draft_kv_ring,
             HookType.AROUND,
         ),
         (

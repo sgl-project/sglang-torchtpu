@@ -65,6 +65,7 @@ from sglang_tpu.experimental.speculative.draft_kv_retention import (
 from sglang_tpu.experimental.speculative.dspark.dspark_draft_worker import (
     TpuDsparkDraftWorker,
 )
+from sglang_tpu.experimental.speculative.pd_draft_prefill import prebuilt_extend_tail
 from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
     build_draft_block_inputs,
@@ -351,20 +352,26 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             self.num_verify_rows,
         )
 
-    def _extend_draft_kv_ring_slots(
-        self, batch: ScheduleBatch, positions: torch.Tensor
-    ) -> torch.Tensor:
-        """Draft ring slots of a prompt pass's rows. A newly placed request's
-        window starts at its cached prefix: the ring never got those rows."""
-        kv_ring = self._block_draft_worker.kv_ring
+    def _record_kv_ring_floors(self, batch: ScheduleBatch) -> None:
+        """A newly placed request's window starts at its cached prefix: the ring
+        never got those rows. Later passes over the same row keep its floor."""
         floors = self._block_draft_worker.kv_ring_floors
-        assert kv_ring is not None and floors is not None
-        req_rows = batch.req_pool_indices_cpu[: len(batch.reqs)]
+        assert floors is not None
         floors.record(
-            req_rows=req_rows,
+            req_rows=batch.req_pool_indices_cpu[: len(batch.reqs)],
             prefix_lens=batch.prefix_lens,
             req_generation=self.target_worker.model_runner.req_to_token_pool.req_generation,
         )
+
+    def _extend_draft_kv_ring_slots(
+        self, batch: ScheduleBatch, positions: torch.Tensor
+    ) -> torch.Tensor:
+        """Draft ring slots of a prompt pass's rows."""
+        kv_ring = self._block_draft_worker.kv_ring
+        floors = self._block_draft_worker.kv_ring_floors
+        assert kv_ring is not None and floors is not None
+        self._record_kv_ring_floors(batch)
+        req_rows = batch.req_pool_indices_cpu[: len(batch.reqs)]
         return kv_ring.extend_slots(
             req_rows=req_rows,
             prefix_lens=batch.prefix_lens,
@@ -558,6 +565,24 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             )
         return width
 
+    def _pd_draft_max_prompt_tokens(self) -> int | None:
+        cap = super()._pd_draft_max_prompt_tokens()
+        kv_ring = self._block_draft_worker.kv_ring
+        # The pass takes each prompt's last ring_tokens rows (prefill_draft_from_pd).
+        if kv_ring is not None and kv_ring.ring_tokens <= cap:
+            return None
+        return cap
+
+    def prefill_draft_from_pd(self, batch: ScheduleBatch) -> None:
+        kv_ring = self._block_draft_worker.kv_ring
+        if kv_ring is not None:
+            # Each window starts at the decode-side prefix, as on a colocated prompt
+            # pass; the ring keeps a prompt's last ring_tokens rows, older ones
+            # would map to slot 0 (DraftKvRing.extend_slots).
+            self._record_kv_ring_floors(batch)
+            batch = prebuilt_extend_tail(batch, kv_ring.ring_tokens)
+        super().prefill_draft_from_pd(batch)
+
     def extend_draft_from_hidden(
         self,
         batch: ScheduleBatch,
@@ -574,12 +599,18 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             raise NotImplementedError(
                 "PD decode-side draft prefill does not support a hybrid-SWA draft."
             )
-        positions = pad_rows(
-            prompt_positions(
-                prefix_lens=batch.prefix_lens, extend_lens=batch.extend_lens
-            ),
-            target_hidden.shape[0],
-        ).to(self.device, non_blocking=True)
+        num_rows = target_hidden.shape[0]
+        positions_cpu = prompt_positions(
+            prefix_lens=batch.prefix_lens, extend_lens=batch.extend_lens
+        )
+        if self._block_draft_worker.kv_ring is not None:
+            # The hidden rows came from the target's slots; the draft KV goes to
+            # the ring, padded rows to slot 0, which the writer skips.
+            ring_slots = self._extend_draft_kv_ring_slots(batch, positions_cpu)
+            cache_loc = pad_rows(ring_slots.to(cache_loc.dtype), num_rows).to(
+                self.device, non_blocking=True
+            )
+        positions = pad_rows(positions_cpu, num_rows).to(self.device, non_blocking=True)
         with self._block_draft_worker.draft_context():
             self._block_draft_worker.write_draft_kv(
                 target_hidden=target_hidden, positions=positions, cache_loc=cache_loc
