@@ -267,7 +267,7 @@ def sparse_mla_attention_dcp(
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq], stripe pages
     cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
     distribution: jax.Array,  # i32[3]; [2] is the number of real requests
-    topk_indices: jax.Array,  # i32[max_num_tokens, K], global positions
+    topk_indices: jax.Array,  # i32[max_num_tokens, K], global (or rank-local if topk_is_local)
     dcp_rank: jax.Array,  # i32[1]
     *,
     sm_scale: float,
@@ -277,6 +277,7 @@ def sparse_mla_attention_dcp(
     zero_rope: bool = False,
     kpool: int = 1,
     owned_width: int = 0,
+    topk_is_local: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Store the step's owned tokens, then attend this rank's share of the top-k.
 
@@ -315,7 +316,10 @@ def sparse_mla_attention_dcp(
     num_tokens, width = topk_indices.shape
     group = max(kpool, 1)
     del owned_width  # superseded by unified 5-bucket ragged kernel
-    if dcp_topk_compact_tc_supported(
+    if topk_is_local:
+        local = topk_indices.astype(jnp.int32)
+        owns = local[:, 0] >= 0
+    elif dcp_topk_compact_tc_supported(
         (num_tokens, width),
         page_size=page_size,
         dcp_size=dcp_size,
@@ -336,8 +340,11 @@ def sparse_mla_attention_dcp(
 
     # width <= 4096 is to make sure VMEM is enough for the ragged kernel
     if width % pltpu.get_tpu_info().num_lanes == 0 and width <= MAX_WIDTH:
+        # zero_rope: the cached rope lane is identically zero, so q_pe . 0 is
+        # exact zero; attend the native 512D latent instead of 576 -> 640 pad.
+        q_in = ql_nope if zero_rope else jnp.concatenate([ql_nope, q_pe], axis=-1)
         out, lse = sparse_attention_ragged(
-            jnp.concatenate([ql_nope, q_pe], axis=-1),
+            q_in,
             cache_nope,
             cache_rope,
             local,

@@ -39,7 +39,10 @@ from sglang_tpu.attention_pallas_mla_sparse_dcp import (
     index_page_indices,
 )
 from sglang_tpu.attention_pallas_rpa_dcp import (
+    _DCP_ONESHOT_AG_MAX_BYTES,
     _all_reduce_gather,
+    _is_world_order_dcp8_group,
+    _oneshot_dcp8_gather_2d,
     _use_native_all_gather,
     cp_lse_ag_out_rs,
     gather_heads,
@@ -58,6 +61,7 @@ from sglang_tpu.dsa_index_dcp import (
 from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_index_topk_op,
     build_dsa_index_topk_split_op,
+    build_dsa_kpool_expand_local_dcp_op,
     build_dsa_kpool_expand_op,
     build_dsa_kpool_topk_op,
     build_dsa_kpool_topk_split_op,
@@ -372,6 +376,32 @@ def _assemble_split_rows(
     return (buf - 1).reshape(world * local_rows.shape[0], local_rows.shape[1])
 
 
+def _can_oneshot_dcp_all_gather(
+    x: torch.Tensor,
+    group,
+    world_size: int,
+    dcp_rank: torch.Tensor | None,
+    dim: int,
+) -> bool:
+    """Whether a small world-order DCP8 dim-0 gather can take one-shot Pallas AG."""
+    if (
+        dcp_rank is None
+        or dim != 0
+        or x.device.type != "tpu"
+        or x.dtype not in (torch.int32, torch.float32, torch.bfloat16)
+        or x.dim() < 2
+        or x.shape[-1] % 128 != 0
+        or not _is_world_order_dcp8_group(group, world_size)
+    ):
+        return False
+    cols = x.shape[-1]
+    rows = x.numel() // cols
+    row_align = 8 * max(1, 4 // x.element_size())
+    padded_rows = -(-rows // row_align) * row_align
+    padded_bytes = padded_rows * cols * x.element_size()
+    return 0 < padded_bytes <= _DCP_ONESHOT_AG_MAX_BYTES
+
+
 def _dcp_all_gather(
     x: torch.Tensor,
     group,
@@ -383,6 +413,15 @@ def _dcp_all_gather(
     if world_size == 1:
         return x
     if _use_native_all_gather():
+        if _can_oneshot_dcp_all_gather(x, group, world_size, dcp_rank, dim):
+            cols = x.shape[-1]
+            rows = x.numel() // cols
+            gathered = _oneshot_dcp8_gather_2d(
+                x.contiguous().view(rows, cols), world_size, dcp_rank
+            )
+            return gathered.reshape(
+                world_size * x.shape[0], *x.shape[1:]
+            ).contiguous()
         return group.all_gather(x.contiguous(), dim=dim).contiguous()
     return _all_reduce_gather(x, group, world_size, dcp_rank, dim=dim)
 
@@ -415,6 +454,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     _prefill_op = None
     # Set by _init_dcp_sharded_index under SGLANG_TPU_DCP_SHARDED_INDEX.
     _dcp_sharded_index = False
+    _dcp_local_op = None
+    _kpool_expand_local_dcp_op = None
     runs_own_dcp_forward = True
     # Target verify needs nothing of its own under DCP. Its W rows per request
     # reach _forward_mla_dcp as ragged queries (cu_q_lens), as an extend's do:
@@ -423,6 +464,10 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     # owning stripe before attending. The global lengths must count the rows
     # (_build_metadata_host).
     runs_dcp_target_verify = True
+    # The sparse attention ops take no ``segments``; only the StreamIndex
+    # indexer reads it, and it runs a fixed-width verify on the decode passes
+    # alone (see TpuPallasMlaAttnBackend._kernel_segments).
+    _verify_decode_segments = True
 
     def __init__(
         self, model_runner: "ModelRunner", speculative_step_id: int = 0
@@ -468,8 +513,59 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             kpool=self._kpool,
             owned_width=owned_width,
         )
+        if _is_world_order_dcp8_group(self._dcp_group, self._dcp):
+            from sglang_tpu.oneshot_collectives import get_oneshot_all_gather_op
+
+            # Build before torch.compile / direct tracer runs.
+            get_oneshot_all_gather_op(self._dcp)
+            if self._dcp_rank == 0:
+                logger.info(
+                    "DCP8 small all-gathers (scores/LSE/q-heads <= %d KiB): "
+                    "one-shot Pallas all-gather enabled.",
+                    _DCP_ONESHOT_AG_MAX_BYTES // 1024,
+                )
+        self._dcp_local_op = None
         if tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get():
             self._init_dcp_sharded_index()
+            if self._kpool > 1:
+                self._dcp_local_op = build_sparse_mla_dcp_op(
+                    dcp_size=self._dcp,
+                    zero_rope=self._zero_rope,
+                    kpool=self._kpool,
+                    owned_width=owned_width,
+                    topk_is_local=True,
+                )
+        self._dcp_hier_rs_max_tokens = self._init_dcp_hier_rs()
+
+    def _init_dcp_hier_rs(self) -> int:
+        """SGLANG_TPU_DCP_HIER_REDUCE_SCATTER: max token count whose LSE
+        weighting + attention-output reduce-scatter runs in the fused TP8
+        hierarchical D2D + 2D torus butterfly Pallas kernel in
+        ``cp_lse_ag_out_rs`` (0 = off). Peers are addressed by mesh position,
+        so the DCP group must span the 8-rank world in rank order; every rank
+        sees the same group and picks the same collective."""
+        if not tpu_envs.SGLANG_TPU_DCP_HIER_REDUCE_SCATTER.get():
+            return 0
+        max_tokens = int(tpu_envs.SGLANG_TPU_DCP_HIER_RS_MAX_TOKENS.get() or 0)
+        if max_tokens <= 0 or not _is_world_order_dcp8_group(
+            self._dcp_group, self._dcp
+        ):
+            return 0
+        from sglang_tpu.kernels.dcp_hier_reduce_scatter import (
+            DCP_HIER_RS_MAX_TOKENS_CAP,
+            get_dcp_hier_reduce_scatter_op,
+        )
+
+        max_tokens = min(max_tokens, DCP_HIER_RS_MAX_TOKENS_CAP)
+        get_dcp_hier_reduce_scatter_op(8)  # build before torch.compile traces
+        if self._dcp_rank == 0:
+            logger.info(
+                "Decode context parallelism: LSE weighting + attention-output "
+                "reduce-scatter fused into the TP8 hierarchical D2D + 2D "
+                "butterfly kernel (bf16 wire) up to %d tokens.",
+                max_tokens,
+            )
+        return max_tokens
 
     def _init_dcp_sharded_index(self) -> None:
         """SGLANG_TPU_DCP_SHARDED_INDEX: the index keys are page-striped like
@@ -488,6 +584,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._kpool_topk_dcp_op = build_dsa_kpool_topk_dcp_op(self._dcp, interleave)
             if getattr(self, "_kpool_expand_op", None) is None:
                 self._kpool_expand_op = build_dsa_kpool_expand_op()
+            self._kpool_expand_local_dcp_op = build_dsa_kpool_expand_local_dcp_op()
         else:
             self._index_topk_dcp_op = build_dsa_index_topk_dcp_op(self._dcp, interleave)
         self._dcp_kpool_row_split = self._init_dcp_kpool_row_split()
@@ -1143,6 +1240,21 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._kpool_width,
         )
 
+    def _dcp_uses_local_kpool_topk(
+        self, forward_batch: ForwardBatch, num_tokens: int
+    ) -> bool:
+        """Whether ``_index_topk_kpool_dcp`` returns left-packed rank-local
+        token rows directly (bypassing ``dcp_topk_compact_tc`` / ``localize_topk``
+        in ``sparse_mla_attention_dcp``)."""
+        return (
+            getattr(self, "_dcp_sharded_index", False)
+            and self._kpool > 1
+            and getattr(self, "_dcp_local_op", None) is not None
+            and getattr(self, "_kpool_expand_local_dcp_op", None) is not None
+            and not _topk_rows_leave_layer(forward_batch)
+            and not self._dcp_kpool_split_rows(forward_batch, num_tokens)
+        )
+
     def _dcp_kpool_split_rows(
         self, forward_batch: ForwardBatch, num_tokens: int
     ) -> int:
@@ -1237,6 +1349,19 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             picked = self._topk_threshold_merge_dcp_op(
                 all_scores, pool_indices, scores, cp_rank, n_pick
             )
+            if self._dcp_uses_local_kpool_topk(forward_batch, query.shape[0]):
+                return self._kpool_expand_local_dcp_op(
+                    picked,
+                    _dcp_global_kv_lens(self, forward_batch),
+                    md.cu_q_lens,
+                    md.distribution,
+                    cp_rank,
+                    self._topk,
+                    kpool,
+                    self.page_size,
+                    self._dcp,
+                    self._kpool_width,
+                )
         else:
             candidates = _dcp_all_gather(
                 torch.stack([pool_indices, scores]).unsqueeze(0),
@@ -1359,7 +1484,12 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             )
             q_nope_all = q_all[..., :nope].contiguous()
             q_pe_all = q_all[..., nope:].contiguous()
-        out, lse = self._dcp_op(
+        dcp_op = (
+            self._dcp_local_op
+            if self._dcp_uses_local_kpool_topk(forward_batch, q.shape[0])
+            else self._dcp_op
+        )
+        out, lse = dcp_op(
             q_nope_all,
             q_pe_all,
             *args[2:],
@@ -1372,6 +1502,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._dcp_group,
             self._dcp,
             md.dcp_rank,
+            hier_rs_max_tokens=getattr(self, "_dcp_hier_rs_max_tokens", 0),
         )
         return out.to(ql_nope.dtype).reshape(
             q.shape[0], layer.tp_q_head_num * layer.v_head_dim
