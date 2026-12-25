@@ -13,10 +13,14 @@ the running model), and a DMA that completes with an error raises at the poll.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import time
-from typing import TYPE_CHECKING, Any, List, Literal
+from typing import TYPE_CHECKING, Any, List, Literal, Optional
+
+import numpy as np
+import torch
 
 from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
 from sglang.srt.utils.network import get_free_port
@@ -167,6 +171,7 @@ class RaidenKVTransfer:
         # until raiden reports them settled.
         self._withdrawn: set[str] = set()
         self._host_control_port = 0
+        self._block_bytes: Optional[List[int]] = None
         if not tensors:
             # A pipeline stage with zero full-attention (and draft) layers has
             # no KV page tensors to DMA; keep host page bookkeeping in lockstep
@@ -263,6 +268,85 @@ class RaidenKVTransfer:
             return NOOP_EVENT
         fut = self._mgr.h2d(host_page_ids, device_page_ids, [1] * n)
         return RaidenFutureEvent(fut)
+
+    def host_block_bytes(self) -> List[int]:
+        """Bytes of one host block of each registered tensor, in order.
+
+        A block holds the device page's raw buffer bytes, which the device
+        tiling may pad, so the size is read off a block, not the tensor shape.
+        """
+        if self._block_bytes is None:
+            self._block_bytes = [
+                len(self._mgr.read_block_bytes(layer, 0))
+                for layer in range(self.layer_num if self._mgr is not None else 0)
+            ]
+        return self._block_bytes
+
+    def host_page_nbytes(self) -> int:
+        return sum(self.host_block_bytes())
+
+    def page_format_tag(self) -> str:
+        """Names the host page byte format: each tensor's page shape, dtype,
+        host block size and materialized device layout. Raises ``ValueError``
+        for a tensor whose pages are not its most major dim."""
+        from sglang_tpu.disaggregation.raiden.pool_transfer import (
+            materialized_storage_layout,
+        )
+
+        parts = []
+        for (tensor,), nbytes in zip(self._device_tensors, self.host_block_bytes()):
+            layout = materialized_storage_layout(
+                tensor, torch.tpu.get_device_layout_if_materialized
+            )
+            if layout is not None:
+                minor_to_major, tiles, bits = layout
+                layout = (
+                    [int(n) for n in minor_to_major],
+                    [[int(n) for n in tile] for tile in tiles],
+                    int(bits or 0),
+                )
+                # A block is a byte range of the buffer, so it holds one page
+                # only when the page dim is the most major.
+                if layout[0][-1] != 0:
+                    raise ValueError(
+                        f"a {tuple(tensor.shape)} {tensor.dtype} page tensor is "
+                        f"laid out with dim {layout[0][-1]} most major, so its "
+                        "raiden host blocks are not pages and cannot be stored"
+                    )
+            parts.append((list(tensor.shape[1:]), str(tensor.dtype), nbytes, layout))
+        return hashlib.sha256(repr(parts).encode()).hexdigest()[:16]
+
+    def read_host_page(self, page_id: int, out: torch.Tensor) -> torch.Tensor:
+        """Copy host page ``page_id`` of every tensor into ``out`` (uint8,
+        ``host_page_nbytes()`` long), tensor after tensor."""
+        view = out.numpy()
+        offset = 0
+        for layer, nbytes in enumerate(self.host_block_bytes()):
+            block = self._mgr.read_block_bytes(layer, page_id)
+            if len(block) != nbytes:
+                raise RuntimeError(
+                    f"raiden host block {page_id} of tensor {layer} holds "
+                    f"{len(block)} bytes, expected {nbytes}"
+                )
+            view[offset : offset + nbytes] = np.frombuffer(block, dtype=np.uint8)
+            offset += nbytes
+        return out
+
+    def write_host_page(self, page_id: int, data: torch.Tensor) -> None:
+        """Overwrite host page ``page_id`` of every tensor from ``data``, laid
+        out as ``read_host_page`` writes it."""
+        view = data.contiguous().view(torch.uint8).numpy()
+        if view.size != self.host_page_nbytes():
+            raise ValueError(
+                f"host page payload holds {view.size} bytes, expected "
+                f"{self.host_page_nbytes()}"
+            )
+        offset = 0
+        for layer, nbytes in enumerate(self.host_block_bytes()):
+            self._mgr.write_block_bytes(
+                layer, page_id, view[offset : offset + nbytes].tobytes()
+            )
+            offset += nbytes
 
     def host_control_address(self, local_ip: str) -> str:
         """Reachable pull-serve endpoint, distinct from the block data port."""

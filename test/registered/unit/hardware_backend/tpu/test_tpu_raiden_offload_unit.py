@@ -1152,15 +1152,6 @@ class TestRaidenHostPoolPaging(CustomTestCase):
         with self.assertRaises(NotImplementedError):
             pool.load_to_device_per_layer(None, None, None, 0, "raiden")
 
-    def test_l3_seams_raise(self):
-        pool = _make_host_pool()
-        with self.assertRaises(NotImplementedError):
-            pool.get_data_page(0)
-        with self.assertRaises(NotImplementedError):
-            pool.get_dummy_flat_data_page()
-        with self.assertRaises(NotImplementedError):
-            pool.set_from_flat_data_page(0, torch.empty(0))
-
 
 class TestRaidenChunkedTransfer(CustomTestCase):
     """Chunk announcements and pulls on the symmetric pull path."""
