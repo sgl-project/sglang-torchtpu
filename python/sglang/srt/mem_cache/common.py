@@ -196,9 +196,12 @@ def storage_prefetch_end(
 
 
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
-    tree_cache.touch_prefix(
-        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
+    token_ids = (
+        req.origin_input_ids + req.output_ids
+        if req.output_ids
+        else req.origin_input_ids
     )
+    tree_cache.touch_prefix(_req_radix_key(tree_cache, req, token_ids))
 
 
 def match_kv_cache(
@@ -215,7 +218,11 @@ def match_kv_cache(
     ``ignore_swa_kv_miss`` matches past SWA misses (PD decode, which receives
     the request's SWA window fresh from prefill)."""
     if token_ids is None:
-        token_ids = req.origin_input_ids + req.output_ids
+        token_ids = (
+            req.origin_input_ids + req.output_ids
+            if req.output_ids
+            else req.origin_input_ids
+        )
 
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(

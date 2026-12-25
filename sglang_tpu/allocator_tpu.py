@@ -140,6 +140,9 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
     need_sort: bool = False
 
     def clear(self) -> None:
+        fence = get_kv_free_fence(self)
+        if fence is not None:
+            fence.drain_deferred_writes()
         # Slot 0 is reserved as the dummy-padding page, so page IDs start at 1.
         self.free_pages = torch.arange(
             1, self.num_pages + 1, dtype=torch.int32, device="cpu"
@@ -443,8 +446,11 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         normalized = tuple(
             page_id.to(device="cpu", dtype=torch.int32) for page_id in page_ids
         )
-        self._mark_released(torch.cat(normalized))
+        released_all = torch.cat(normalized)
+        self._mark_released(released_all)
         fence = get_kv_free_fence(self)
+        if fence is not None:
+            fence.on_device_pages_freed(self, released_all)
         tag = (
             None
             if fence is None
@@ -455,7 +461,7 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if tag is None:
             super()._release_page_ids(*normalized)
         else:
-            self.held_pages.push(tag, torch.cat(normalized))
+            self.held_pages.push(tag, released_all)
 
     def release_held_pages(self, completed: int) -> None:
         released = self.held_pages.pop_released(completed)

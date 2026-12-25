@@ -1827,8 +1827,9 @@ class Scheduler(
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
-            # *2 for the headroom.
-            buffer_size = self.max_running_requests * 2
+            # *2 for the headroom, with a 128-slot floor so bursts stay visible to LPM
+            # (matches WAITING_QUEUE_PREFIX_MATCH_MAX=128 without triggering FCFS fallback).
+            buffer_size = max(self.max_running_requests * 2, 128)
             self.req_to_metadata_buffer_idx_allocator = ReqToMetadataIdxAllocator(
                 buffer_size
             )
@@ -4908,27 +4909,6 @@ class Scheduler(
             running_batch.batch_is_full = True
             return None, running_batch
 
-        # Get priority queue
-        self.policy.poll_storage_prefetches(self.waiting_queue)
-        self.waiting_queue.reorder(
-            self.policy.calc_priority(
-                self.waiting_queue,
-                running_batch,
-                processed_tokens=self.processed_tokens_counter,
-                bootstrap_queue=(
-                    self.disagg_prefill_bootstrap_queue.queue
-                    if self.disagg_prefill_bootstrap_queue is not None
-                    else []
-                ),
-            )
-        )
-
-        if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
-            # If we are testing retraction and the running batch size exceeds
-            # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests
-            # in the waiting queue.
-            return None, running_batch
-
         # Determine chunked_prefill_size for this batch
         chunked_prefill_size = self.chunked_prefill_size
         if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
@@ -4942,6 +4922,47 @@ class Scheduler(
             if current_platform.dcp_shards_every_kv_pool()
             else self.page_size
         )
+
+        bootstrap_queue = (
+            self.disagg_prefill_bootstrap_queue.queue
+            if self.disagg_prefill_bootstrap_queue is not None
+            else []
+        )
+        skip_calc_priority = (
+            self.chunked_req is not None
+            and chunked_prefill_size is not None
+            and chunked_prefill_size > 0
+            and self.dllm_config is None
+            and getattr(self.scheduler_extension, "chunk_cost", None) is None
+            and self.policy.can_skip_calc_priority_for_full_chunk(
+                len(self.waiting_queue)
+            )
+            and (
+                len(self.chunked_req.origin_input_ids)
+                + len(self.chunked_req.output_ids)
+                - max(self.chunked_req.prefix_len, self.chunked_req.extend_end or 0)
+                >= chunked_prefill_size
+            )
+        )
+
+        # Get priority queue
+        if not skip_calc_priority:
+            self.policy.poll_storage_prefetches(self.waiting_queue)
+            self.waiting_queue.reorder(
+                self.policy.calc_priority(
+                    self.waiting_queue,
+                    running_batch,
+                    processed_tokens=self.processed_tokens_counter,
+                    bootstrap_queue=bootstrap_queue,
+                )
+            )
+
+        if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
+            # If we are testing retraction and the running batch size exceeds
+            # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests
+            # in the waiting queue.
+            return None, running_batch
+
         chunked_prefill_size = self._short_head_chunk_size(
             chunked_prefill_size, page_size=prefill_page_size
         )
@@ -5039,6 +5060,28 @@ class Scheduler(
         chunk_parked = (
             self.chunked_req is not None and self.chunked_req not in adder.can_run_list
         )
+        if skip_calc_priority:
+            if (
+                not chunk_parked
+                and adder.budget_state() != AddReqResult.OTHER
+                and len(self.waiting_queue) > 0
+            ):
+                # Rare fallback: the continuing chunk left admission budget, so
+                # rank waiting requests before the admission loop inspects them.
+                self.policy.poll_storage_prefetches(self.waiting_queue)
+                self.waiting_queue.reorder(
+                    self.policy.calc_priority(
+                        self.waiting_queue,
+                        running_batch,
+                        processed_tokens=self.processed_tokens_counter,
+                        bootstrap_queue=bootstrap_queue,
+                    )
+                )
+            else:
+                self.policy.touch_waiting_prefixes_for_skipped_chunk(
+                    self.waiting_queue,
+                    bootstrap_queue=bootstrap_queue,
+                )
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
         # Get requests from the waiting queue to a new prefill batch
