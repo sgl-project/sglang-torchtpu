@@ -208,6 +208,10 @@ class RaidenKVCacheGroups:
     # ring (TpuSplitMLATokenToKVPool.transfer_ring_entries), else 0; empty
     # when none is.
     full_ring: List[int] = field(default_factory=list)
+    # Pages of each full tensor per target page: a separate draft pool paged at
+    # page_size beside a DCP-striped target (dcp_draft_pool_uses_token_pages)
+    # holds attn_dcp_size pages per widened target page; empty when all are 1.
+    full_page_scale: List[int] = field(default_factory=list)
     # Trailing tensors of full / swa that belong to a separate draft pool.
     num_draft_full: int = 0
     num_draft_swa: int = 0
@@ -327,6 +331,18 @@ def _block_major_groups(pool: KVCache) -> Optional[RaidenKVCacheGroups]:
     _assert_root_buffers("block-major full KV", groups.full)
     _assert_root_buffers("block-major SWA KV", groups.swa)
     return groups
+
+
+def _draft_page_scale(full, full_ring, full_stripes, draft) -> int:
+    """Pages of a separate draft pool per page of the target's ``full``: the
+    target's DCP size for a draft paged at page_size beside a DCP-striped
+    target, whose pages tile each widened target page, else 1."""
+    dcp = max(full_stripes, default=1)
+    paged = [buf for buf, ring in zip(full, full_ring, strict=True) if not ring]
+    if dcp > 1 and paged and draft:
+        if int(draft[0].shape[0]) == dcp * int(paged[0].shape[0]):
+            return dcp
+    return 1
 
 
 def get_raiden_kv_caches(
@@ -483,6 +499,7 @@ def get_raiden_kv_caches(
     full_shards = list(groups.full_shards) or [1] * len(full)
     full_stripes = list(groups.full_stripes) or [1] * len(full)
     full_ring = list(groups.full_ring) or [0] * len(full)
+    full_page_scale = [1] * len(full)
     seq_along_lane = _is_seq_along_lane_pool(pool)
     num_draft_full = num_draft_swa = num_hidden_full = 0
     draft_kv_head_num: Optional[int] = None
@@ -517,6 +534,9 @@ def get_raiden_kv_caches(
                 len(draft_groups.full),
                 len(draft_groups.swa),
             )
+            draft_scale = _draft_page_scale(
+                full, full_ring, full_stripes, draft_groups.full
+            )
             full.extend(draft_groups.full)
             swa.extend(draft_groups.swa)
             full_ids.extend(draft_groups.full_layer_ids)
@@ -525,6 +545,7 @@ def get_raiden_kv_caches(
             full_shards.extend(draft_groups.full_shards or [1] * num_draft_full)
             full_stripes.extend(draft_groups.full_stripes or [1] * num_draft_full)
             full_ring.extend(draft_groups.full_ring or [0] * num_draft_full)
+            full_page_scale.extend([draft_scale] * num_draft_full)
         full_draft_pool = getattr(draft_pool, "full_kv_pool", draft_pool)
         swa_draft_pool = getattr(draft_pool, "swa_kv_pool", draft_pool)
         draft_kv_head_num = getattr(full_draft_pool, "head_num", None)
@@ -538,6 +559,7 @@ def get_raiden_kv_caches(
         full_shards.append(1)
         full_stripes.append(1)
         full_ring.append(0)
+        full_page_scale.append(1)
         num_hidden_full = 1
 
     state: List[torch.Tensor] = []
@@ -592,15 +614,19 @@ def get_raiden_kv_caches(
             )
         ]
 
-    # A raw ring's blocks are ring pages by request slot (full_ring).
-    paged_full = [buf for buf, ring in zip(full, full_ring, strict=True) if not ring]
-    for name, group in (
+    # A raw ring's blocks are ring pages by request slot (full_ring); a draft
+    # paged at page_size counts its pages per target page (full_page_scale).
+    paged_full = {
+        int(buf.shape[0]) // scale
+        for buf, ring, scale in zip(full, full_ring, full_page_scale, strict=True)
+        if not ring
+    }
+    for name, block_counts in (
         ("full KV", paged_full),
-        ("SWA KV", swa),
-        ("GDN state", state),
-        ("draft KV", draft),
+        ("SWA KV", {int(buf.shape[0]) for buf in swa}),
+        ("GDN state", {int(buf.shape[0]) for buf in state}),
+        ("draft KV", {int(buf.shape[0]) for buf in draft}),
     ):
-        block_counts = {int(buf.shape[0]) for buf in group}
         if len(block_counts) > 1:
             raise RuntimeError(
                 f"Raiden requires uniform {name} block counts; got "
@@ -621,6 +647,7 @@ def get_raiden_kv_caches(
         full_shards=full_shards if any(n > 1 for n in full_shards) else [],
         full_stripes=full_stripes if any(n > 1 for n in full_stripes) else [],
         full_ring=full_ring if any(full_ring) else [],
+        full_page_scale=full_page_scale if any(n > 1 for n in full_page_scale) else [],
         num_draft_full=num_draft_full,
         num_draft_swa=num_draft_swa,
         draft_kv_head_num=draft_kv_head_num,

@@ -19,6 +19,16 @@ That transfer is the ring half of ``<req_id>``: the book (pool_side_engine.
 TwinBook) reports ``<req_id>`` settled only once it settled too. The book
 belongs to the second engine's link, so a ring needs a worker with one.
 
+A DCP decode's DFlash draft takes the third engine instead of a ring
+(RaidenKVCacheGroups.full_page_scale): its pool is whole on every DCP rank and
+paged at page_size, ``attn_dcp_size`` pages per widened target page, so it too
+holds another block count. The producer keeps the draft page-indexed in its
+own engine. For a decode that says so (consumer_fields) it moves the draft in
+no other transfer: the ring half of the closing transfer carries the draft's
+every page of the request, and lands page ``g`` on the draft's page
+``full[g // dcp] * dcp + g % dcp``. A raw ring and such a draft cannot share
+the engine.
+
 Functions run under RaidenPoolTransfer.lock unless they say otherwise.
 """
 
@@ -49,6 +59,7 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     _new_transfer_state,
     is_last_page_pool,
     parse_req_id,
+    part_destination_blocks,
     ring_req_id,
     ring_uuid,
 )
@@ -71,6 +82,7 @@ class RingLink:
         unit_fields: dict,
         dst_units: list,
         slots: int,
+        blocks: int = 1,
     ):
         self.pools = pools
         self.tensors = tensors
@@ -79,6 +91,8 @@ class RingLink:
         self.unit = SimpleNamespace(**unit_fields)
         self.dst_units = dst_units
         self.slots = slots
+        # Blocks of each pool one transfer lands (staging_blocks).
+        self.blocks = blocks
         # Req ids whose ring half settled natively on this rank, landed or
         # failed, until the room is forgotten; one can settle here before
         # this rank registers the room or reaches the transfer.
@@ -91,6 +105,24 @@ class RingLink:
     def tags(self) -> list[str]:
         return [pool["tag"] for pool in self.pools]
 
+    @property
+    def draft(self) -> bool:
+        """Whether the engine holds a DCP decode's draft, not a raw ring."""
+        return any(_scaled(pool) for pool in self.pools)
+
+
+def _scaled(pool: dict) -> bool:
+    """A draft pool paged at page_size beside a DCP-striped target."""
+    return int(pool.get("page_scale", 1)) > 1
+
+
+def staging_blocks(pools: list[dict], max_blocks: int) -> int:
+    """Blocks of each of the third engine's ``pools`` that one transfer
+    lands: a raw ring's one page, or the draft's pages of a request of
+    ``max_blocks`` target pages."""
+    scale = max((int(pool.get("page_scale", 1)) for pool in pools), default=1)
+    return scale * max_blocks if scale > 1 else 1
+
 
 # ----- construction ------------------------------------------------------
 
@@ -99,8 +131,9 @@ def split(
     pools: list[dict], tensors: list[Any]
 ) -> tuple[list[dict], list[Any], list[dict], list[Any]]:
     """The pools and tensors of the full-attention engine and those of the
-    ring engine, each with storage indices local to the engine that wraps it."""
-    ring = [bool(pool.get("ring_pages")) for pool in pools]
+    ring engine (a raw ring's, or a DCP decode's draft paged at page_size),
+    each with storage indices local to the engine that wraps it."""
+    ring = [bool(pool.get("ring_pages")) or _scaled(pool) for pool in pools]
     kinds = []
     for kept in (False, True):
         chosen = [dict(pool) for pool, r in zip(pools, ring) if r == kept]
@@ -111,17 +144,35 @@ def split(
 
 
 def check_support(transfer, pools: list[dict], family) -> None:
-    """Refuse a ring this transfer cannot move."""
+    """Refuse a ring, or a draft paged at page_size, this transfer cannot
+    move."""
     if transfer.producer:
         raise ValueError(
             "A prefill on the Raiden pipeline transfer keeps the raw rows by "
             "page; unset SGLANG_TPU_DSA_KPOOL_RAW_RING on the prefill"
         )
-    other = [pool["tag"] for pool in pools if not is_last_page_pool(pool["tag"])]
+    drafts = [pool["tag"] for pool in pools if _scaled(pool)]
+    other = [
+        pool["tag"]
+        for pool in pools
+        if not _scaled(pool) and not is_last_page_pool(pool["tag"])
+    ]
     if other:
         raise NotImplementedError(
             "Raiden pipeline transfer lands only a request's last page of raw "
             f"rows in a ring, but {other[0]} is kept in one"
+        )
+    if drafts and len(drafts) != len(pools):
+        raise NotImplementedError(
+            "Raiden pipeline transfer keeps a DCP decode's draft paged at "
+            f"page_size ({drafts[0]}) in the engine a raw ring takes; unset "
+            "SGLANG_TPU_DSA_KPOOL_RAW_RING on the decode"
+        )
+    if family is None and drafts:
+        raise NotImplementedError(
+            "Raiden pipeline transfer pairs a DCP decode's draft with its "
+            "transfers through the second engine's book, and this decode has "
+            "no second engine"
         )
     if family is None:
         raise NotImplementedError(
@@ -144,6 +195,7 @@ def build(
     from tpu_sync.api.torch.reshard_client import ReshardClient
 
     controller, dispatch = addresses
+    blocks = staging_blocks(pools, transfer.max_blocks)
     unit_fields = transfer.unit_fields | {"job_replica_id": controller}
     link = RingLink(
         pools=pools,
@@ -157,6 +209,7 @@ def build(
             for unit in transfer.dst_units
         ],
         slots=slots,
+        blocks=blocks,
     )
     link.client = ReshardClient(controller)
     link.executor = concurrent.futures.ThreadPoolExecutor(
@@ -167,14 +220,14 @@ def build(
         # The rank's reserved control port for the ring engine (conn.py).
         link.engine = transfer._start_engine(
             tensors=tensors,
-            max_blocks=1,
+            max_blocks=blocks,
             slots=slots,
             dispatch=dispatch,
             port_offset=RING_PORT_OFFSET,
         )
-    # A transfer lands one ring page per pool.
+    # A transfer lands one ring page per pool, or a request's draft pages.
     link.engine.register_pools(
-        pools, staging_leases=slots, staging_blocks_per_pool=[1] * len(pools)
+        pools, staging_leases=slots, staging_blocks_per_pool=[blocks] * len(pools)
     )
     return link
 
@@ -203,9 +256,12 @@ def register_unit(transfer, fingerprint: str) -> None:
 
 
 def consumer_fields(transfer) -> dict:
-    """What a decode with a ring tells the producer of a room; a decode
-    without one says nothing."""
-    return {} if transfer.ring is None else dict(ring=True)
+    """What a decode with a ring, or with its draft in the third engine,
+    tells the producer of a room; a decode without either says nothing."""
+    link = transfer.ring
+    if link is None:
+        return {}
+    return dict(draft_half=True) if link.draft else dict(ring=True)
 
 
 # ----- producer ----------------------------------------------------------
@@ -353,8 +409,22 @@ def destination(
     ring pool, or of those in ``only_tags``, lands whole in the request's
     ring page. None when it has none: without a ring, or when this decode
     holds none of those pages, as for a last page kept among the pages
-    (pool_spans.part_destination_blocks)."""
+    (pool_spans.part_destination_blocks). With the draft in the third engine,
+    the closing transfer's half lands the draft's pages [0, start + count) of
+    the request, and a stage group has none."""
     link = transfer.ring
+    if link is not None and link.draft:
+        if only_tags is not None:
+            return None
+        args = part_destination_blocks(
+            link.pools,
+            request.full,
+            [],
+            start=0,
+            count=start + count,
+            source_swa_count=None,
+        )
+        return args if args["transfer_pool_tags"] else None
     stripes = max((int(p.get("stripes", 1)) for p in transfer.pools), default=1)
     stripe_start = start // stripes
     stripe_end = (start + count + stripes - 1) // stripes

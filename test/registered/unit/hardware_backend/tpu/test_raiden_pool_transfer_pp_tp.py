@@ -71,6 +71,8 @@ DSA_LAYERS = [3, 7]
 PREFILL, DECODE = DisaggregationMode.PREFILL, DisaggregationMode.DECODE
 # A decode raw ring: request slots and ring pages per slot.
 RING_SLOTS, RING_PAGES = 4, 2
+# KV heads of a DFlash draft, of which each attention-TP rank holds its share.
+DFLASH_HEADS = 8
 
 # TODO(#2441): a decode cache split across its ranks arrives with decode context
 # parallelism (DCP). The transfer already fans a page out to the ranks' shares
@@ -92,12 +94,15 @@ def pools(
     ring=False,
     dsa_layers=None,
     page_tokens=PAGE_TOKENS,
+    dflash=0,
 ):
     """What a worker registers for ``layers`` at attention TP ``tp``: their
     split pool, the MTP draft's with ``draft``, and their KDA state; with
     ``shard_rank``, the pools of that rank of a cache split ``tp`` ways, and
     with ``ring`` raw rows in a ring. ``dsa_layers`` are the model's DSA
-    layers, DSA_LAYERS unless given."""
+    layers, DSA_LAYERS unless given. With ``dflash`` the draft is a DFlash
+    draft's instead: the rank's heads of per-head KV, ``dflash`` of its pages
+    per target page."""
     dsa_layers = DSA_LAYERS if dsa_layers is None else dsa_layers
     dsa = [layer for layer in layers if layer in dsa_layers]
     kda = [layer for layer in layers if layer not in dsa_layers]
@@ -145,7 +150,20 @@ def pools(
     )
     pool.full_attention_layer_id_mapping = {layer: i for i, layer in enumerate(dsa)}
     pool.use_dsa = True
-    groups = get_raiden_kv_caches(pool, split(1) if draft else None)
+    draft_pool = split(1) if draft else None
+    if dflash:
+        blocks = int(pool.full_kv_pool.transfer_page_buffers()[0][1].shape[0])
+        draft_pool = kv_pool.TpuFusedMHATokenToKVPool(
+            size=(dflash * blocks - 1) * page_tokens,  # and a padding page
+            page_size=page_tokens,
+            dtype=torch.bfloat16,
+            head_num=DFLASH_HEADS // tp,
+            head_dim=128,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+    groups = get_raiden_kv_caches(pool, draft_pool)
     if seed is not None:
         generator = torch.Generator().manual_seed(seed)
         for tensor in (*groups.full, *groups.state):
@@ -299,6 +317,7 @@ def make(
     page_tokens=PAGE_TOKENS,
     replica="",
     tp_prefill=False,
+    dflash=0,
 ):
     """A RaidenPoolTransfer with its state link: stage ``rank`` of the prefill,
     or attention-TP rank ``rank`` of the decode, with ``split`` on a split
@@ -308,7 +327,8 @@ def make(
     ``replica`` (an attention-DP rank) names its own controllers and holds
     its own bytes. With ``tp_prefill`` the prefill worker is attention-TP rank
     ``rank`` of a ``tp``-rank prefill without stages: every layer's pages
-    whole, random per rank, and its heads' share of every state row."""
+    whole, random per rank, and its heads' share of every state row.
+    ``dflash`` as for pools()."""
     producer = mode == PREFILL
     t = object.__new__(pl.RaidenPoolTransfer)
     if producer and tp_prefill:
@@ -317,10 +337,11 @@ def make(
         groups = pools(
             range(8),
             tp,
-            draft=True,
+            draft=not dflash,
             seed=100 + rank,
             dsa_layers=dsa_layers,
             page_tokens=page_tokens,
+            dflash=dflash,
         )
     elif producer:
         mgr = harness.Manager(mode, rank, len(stages), w.bus, name)
@@ -353,11 +374,12 @@ def make(
         groups = pools(
             range(8),
             tp,
-            draft=True,
+            draft=not dflash,
             shard_rank=rank if split else None,
             ring=ring,
             dsa_layers=dsa_layers,
             page_tokens=page_tokens,
+            dflash=dflash,
         )
     mgr._prefill.send_state_rows = {}
     t.groups = groups
@@ -427,6 +449,7 @@ def make(
             unit_fields=fields(t.rank, "dring"),
             dst_units=[SimpleNamespace(**fields(r, "dring")) for r in ranks],
             slots=4,
+            blocks=pr.staging_blocks(ring_pools, PAGES),
         )
         t.ring.executor = harness.SyncExecutor()
         t.ring.engine = Engine(ring_tensors)
@@ -1944,11 +1967,12 @@ def test_dcp_sharded_index_capped_transfer_and_prefix_cache():
         )
 
 
-def _make_tp_prefill_world(*, dcp: bool, tp: int = TP):
+def _make_tp_prefill_world(*, dcp: bool, tp: int = TP, dflash: bool = False):
     """A tensor-parallel prefill without stages (dcp=1) -> a decode of the same
     attention TP: with ``dcp`` TP+DCP with TpuDcpSplitMLATokenToKVPool and
     SGLANG_TPU_DCP_SHARDED_INDEX=1, as Kimi-K3.1 serves P/D with a DCP decode.
-    ``w.stages`` are the prefill's attention-TP ranks."""
+    ``w.stages`` are the prefill's attention-TP ranks. With ``dflash`` both
+    serve a DFlash draft, paged at page_size beside a DCP decode's target."""
     from sglang_tpu.envs import envs as tpu_envs
     from sglang_tpu.kv_pool import TpuDcpSplitMLATokenToKVPool
 
@@ -1961,7 +1985,8 @@ def _make_tp_prefill_world(*, dcp: bool, tp: int = TP):
     )
     w.client_type = lambda address: w.stores[address].client()
     w.stages = [
-        make(w, PREFILL, rank, f"p{rank}", tp=tp, tp_prefill=True) for rank in range(tp)
+        make(w, PREFILL, rank, f"p{rank}", tp=tp, tp_prefill=True, dflash=int(dflash))
+        for rank in range(tp)
     ]
     parallel_ctx = SimpleNamespace(attn_dcp_size=tp)
     with (
@@ -1972,7 +1997,10 @@ def _make_tp_prefill_world(*, dcp: bool, tp: int = TP):
             TpuDcpSplitMLATokenToKVPool if dcp else TpuSplitMLATokenToKVPool,
         ),
     ):
-        w.decodes = [make(w, DECODE, rank, f"d{rank}", tp=tp) for rank in range(tp)]
+        scale = (tp if dcp else 1) if dflash else 0
+        w.decodes = [
+            make(w, DECODE, rank, f"d{rank}", tp=tp, dflash=scale) for rank in range(tp)
+        ]
     actors = {f"p{r}": t for r, t in enumerate(w.stages)}
     actors |= {f"d{r}": t for r, t in enumerate(w.decodes)}
 
@@ -2057,13 +2085,117 @@ def test_tensor_parallel_prefill_feeds_a_tensor_parallel_decode(dcp, num_pages):
     assert page_sources == owners
 
 
-def test_a_tensor_parallel_prefill_stripes_only_whole_pages():
-    """A producer whose ranks stripe whole pages cannot also hold per-head KV
-    for a tensor-parallel consumer."""
-    pools_ = [dict(tag="fa.l0", block_stride_bytes=8)]
+def test_a_striping_prefill_moves_per_head_kv_by_rank():
+    """A producer whose ranks stripe whole pages sends its rank's heads of
+    every per-head page whole to the consumer rank of its index, so only to a
+    consumer of its attention TP."""
+    pools_ = [dict(tag="draft.fa.l0", block_stride_bytes=8)]
     tensors = [torch.zeros((4, 4, 2, 2, 8))]
-    with pytest.raises(ValueError, match="only pages every rank holds whole"):
-        pl.part_spans(pools_, tensors, [1, 2], [], 4, 4, with_swa=False, stripe=(0, 4))
+    (entry,) = pl.part_spans(
+        pools_, tensors, [1, 2], [], 4, 4, with_swa=False, stripe=(3, 4)
+    )
+    assert entry.block_ids == [1, 2]
+    assert [(s.src_block_ordinal, s.dst_offset_bytes) for s in entry.spans] == [
+        (0, 0),
+        (1, 8),
+    ]
+    assert {s.dst_unit_ordinal for s in entry.spans} == {3}
+    with pytest.raises(ValueError, match="only to a consumer of its attention TP"):
+        pl.part_spans(pools_, tensors, [1, 2], [], 2, 4, with_swa=False, stripe=(0, 4))
+
+
+def settle_tp(w):
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    w.pump()
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    assert not any(t.manager._failed for t in (*w.stages, *w.decodes))
+    assert all(str(ROOM) in t.manager._completed_send for t in w.stages)
+    assert all(str(ROOM) in d.manager._completed_recv for d in w.decodes)
+
+
+@pytest.mark.parametrize("num_pages", [11, 3])
+@pytest.mark.parametrize("dcp", [True, False], ids=["dcp-decode", "tp-decode"])
+def test_a_tensor_parallel_prefill_moves_a_dflash_draft(dcp, num_pages):
+    """P: TP4 -> D: TP4 + DCP4, or TP4, both serving a DFlash draft: per-head
+    KV of which prefill rank r holds the heads of decode rank r. A DCP decode
+    keeps the draft whole on every rank, paged at page_size (four of its pages
+    per widened target page), in its third engine: the ring half of the
+    closing transfer lands page g of each prefill rank on its decode rank at
+    draft page dst[g // 4] * 4 + g % 4, and the transfer itself carries none
+    of it. A TP decode takes the draft in the transfer, rank to rank. The
+    target's pages land as they do beside an MTP draft, the state rows as
+    always."""
+    stripes = TP if dcp else 1
+    src_pages = list(range(2, 2 + num_pages))
+    dst = [20 - i for i in range((num_pages + stripes - 1) // stripes)]
+    # One world at a time: the stores resolve controllers through TpStore.stores.
+    w = _make_tp_prefill_world(dcp=dcp, dflash=True)
+    request(w, src_pages, dst)
+    settle_tp(w)
+    plain = _make_tp_prefill_world(dcp=dcp)
+    request(plain, src_pages, dst)
+    settle_tp(plain)
+    tag = "draft.fa.l0"
+    for d, p in zip(w.decodes, plain.decodes, strict=True):
+        d_rank = d.manager.attn_tp_rank
+        holder = w.stages[d_rank]
+        src = blocks_of(holder.tensors[[q["tag"] for q in holder.pools].index(tag)])
+        if dcp:
+            assert d.ring.draft and tag not in [q["tag"] for q in d.pools]
+            landed = blocks_of(d.ring.tensors[d.ring.tags.index(tag)])
+            pages = [dst[g // TP] * TP + g % TP for g in range(num_pages)]
+        else:
+            assert d.ring is None
+            landed = blocks_of(d.tensors[[q["tag"] for q in d.pools].index(tag)])
+            pages = dst
+        expected = torch.zeros_like(landed)
+        for g, page in enumerate(pages):
+            expected[page] = src[src_pages[g]]
+        assert torch.equal(landed, expected), d_rank
+        for pool, tensor in zip(d.pools, d.tensors, strict=True):
+            if pool["tag"] != tag:
+                twin = p.tensors[[q["tag"] for q in p.pools].index(pool["tag"])]
+                assert torch.equal(blocks_of(tensor), blocks_of(twin)), pool["tag"]
+        for state_tag, landed_row in zip(d.side.tags, d.groups.state, strict=True):
+            row = holder.groups.state[holder.side.tags.index(state_tag)][2]
+            assert torch.equal(bytes_of(landed_row[3]), bytes_of(row)), state_tag
+    for t in w.stages:
+        _, entries = w.kv.registered[str(ROOM)][("pkv", t.rank)]
+        draft_spans = [s for e in entries if e.tag == tag for s in e.spans]
+        ring = w.kv.registered.get(pr.ring_req_id(str(ROOM)), {}).get(("pkv", t.rank))
+        if dcp:
+            assert not draft_spans
+            block_ids, ring_entries = ring
+            assert block_ids == src_pages and {e.tag for e in ring_entries} == {tag}
+            draft_spans = [s for e in ring_entries for s in e.spans]
+        else:
+            assert ring is None
+        assert {s.dst_unit_ordinal for s in draft_spans} == {t.rank}
+        assert len(draft_spans) == num_pages
+
+
+def test_a_dcp_decode_s_draft_takes_the_raw_ring_s_engine():
+    """A DCP decode keeps its draft paged at page_size in the third engine,
+    which a raw ring would also take."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kv_pool import TpuDcpSplitMLATokenToKVPool
+
+    w = _make_tp_prefill_world(dcp=True)
+    with (
+        tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(True),
+        patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(attn_dcp_size=TP),
+        ),
+        patch(f"{__name__}.TpuSplitMLATokenToKVPool", TpuDcpSplitMLATokenToKVPool),
+    ):
+        decode = make(w, DECODE, 0, "dx", dflash=TP)
+        assert pr.consumer_fields(decode) == dict(draft_half=True)
+        assert decode.ring.blocks == TP * PAGES
+        with pytest.raises(NotImplementedError, match="engine a raw ring takes"):
+            make(w, DECODE, 0, "dy", dflash=TP, ring=True)
 
 
 def test_dcp_raw_ring_page_and_platform_validation():
@@ -2087,7 +2219,10 @@ def test_dcp_raw_ring_page_and_platform_validation():
         assert pool.raw_ring_page(2, 4 * 1024) == 2 * 4 + 0
 
     def cfg(
-        mode: str, backend: str = "pallas_tpu_mla_sparse", transfer: str = "raiden"
+        mode: str,
+        backend: str = "pallas_tpu_mla_sparse",
+        transfer: str = "raiden",
+        spec=None,
     ):
         return SimpleNamespace(
             dcp_size=8,
@@ -2100,7 +2235,7 @@ def test_dcp_raw_ring_page_and_platform_validation():
             enable_dp_attention=False,
             dp_size=1,
             attention_backend=backend,
-            speculative_algorithm=None,
+            speculative_algorithm=spec,
             attn_cp_size=1,
             enable_prefill_cp=False,
             disaggregation_mode=mode,
@@ -2133,6 +2268,20 @@ def test_dcp_raw_ring_page_and_platform_validation():
     ):
         with pytest.raises(ValueError, match="SGLANG_TPU_DCP_SHARDED_INDEX=1"):
             _validate_decode_context_parallel(cfg("decode"))
+
+    with (
+        tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(True),
+        tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.override(True),
+        tpu_envs.SGLANG_TPU_DCP_SPEC_VERIFY.override(True),
+        tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True),
+        tpu_envs.SGLANG_TPU_DCP_SHARD_DRAFT.override(False),
+        srt_envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.override(True),
+    ):
+        # A DFLASH draft lands on pages of its own (pool_ring_engine); an MTP
+        # draft must share the target's widened block layout.
+        _validate_decode_context_parallel(cfg("decode", spec="DFLASH"))
+        with pytest.raises(ValueError, match="SGLANG_TPU_DCP_SHARD_DRAFT=1"):
+            _validate_decode_context_parallel(cfg("decode", spec="NEXTN"))
 
 
 if __name__ == "__main__":
