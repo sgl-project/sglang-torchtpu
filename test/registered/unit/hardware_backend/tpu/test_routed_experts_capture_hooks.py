@@ -7,6 +7,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import types
 import unittest
+from unittest.mock import patch
 
 from parameterized import parameterized
 
@@ -34,6 +35,42 @@ class TestRoutedExpertsCaptureHooks(CustomTestCase):
             ),
             expected,
         )
+
+    @parameterized.expand(
+        [
+            ("prefill", [128] * 8, [256] * 8, 3, 768, 128),
+            ("last_chunk", [44] * 8, [256] * 8, 7, 1792, 44),
+            ("decode", [2] * 8, [8] * 8, 5, 40, 2),
+            ("uneven", [2, 4], [2, 4], 1, 2, 4),
+        ]
+    )
+    def test_readback_uses_gather_stride_and_live_length(
+        self, _, counts, padded, slot, start, length
+    ):
+        from sglang.srt.layers import dp_attention
+
+        capturer = types.SimpleNamespace(has_host_cache=True, is_pipelined=False)
+        batch = types.SimpleNamespace(global_num_tokens_cpu=counts.copy())
+
+        def readback(
+            capturer, *, forward_batch, can_run_graph, cuda_graph_batch, no_copy_to_cpu
+        ):
+            self.assertTrue(no_copy_to_cpu)
+            return dp_attention.get_dp_local_slice_cpu(
+                forward_batch, can_run_graph, cuda_graph_batch
+            )
+
+        with (
+            patch.object(dp_attention, "get_dp_global_num_tokens", return_value=padded),
+            patch.object(dp_attention, "dp_slot_in", return_value=slot),
+        ):
+            self.assertEqual(
+                skip_readback_without_host_cache(
+                    readback, capturer, batch, False, None, no_copy_to_cpu=True
+                ),
+                (start, length),
+            )
+        self.assertEqual(batch.global_num_tokens_cpu, counts)
 
 
 if __name__ == "__main__":
