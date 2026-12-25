@@ -195,6 +195,13 @@ class TpuDMAHybridCacheController(HybridCacheController):
 
     def register_host_pool_entry(self, entry) -> None:
         _check_kv_page_pool(entry.name)
+        if getattr(self, "enable_storage", False) and self.storage_config.dcp_size > 1:
+            # L3 keys a page by the rank's DCP shard; a draft sidecar (DFlash
+            # with its KV ring off) pages the unsharded draft in token pages.
+            raise NotImplementedError(
+                "L3 storage under decode context parallelism does not cover "
+                f"the {entry.name} sidecar pool"
+            )
         super().register_host_pool_entry(entry)
         # Draft sidecar KV is consumed by the draft model's forward, whose
         # CompiledForwardShim gates on the draft pool's own transfer counter.

@@ -15,12 +15,18 @@ for the recurrent-state pool), and pin:
 * the block padding round-trips, so storage keeps the engine's raw layout;
 * restoring a page drops the peer metadata retained for it;
 * storage keys name the page format of every pool in the group, so a page
-  persisted in another format misses instead of loading.
+  persisted in another format misses instead of loading;
+* under decode context parallelism (DCP) core's attach and storage config take
+  the pools, each rank's KV page (its stripe of the widened page) is keyed by
+  its DCP rank and written by one rank per DCP shard, every rank keys and
+  writes its own recurrent state, and each rank restores its own bytes.
 """
 
 import os
+import queue
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from types import SimpleNamespace
@@ -38,12 +44,16 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
+    PrefetchOperation,
+    StorageOperation,
 )
+from sglang.srt.mem_cache.pool_host.group import HostPoolGroup, PoolEntry
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
     HostPageMetadata,
 )
+from sglang_tpu.kv_pool import TpuDcpSplitMLATokenToKVPool
 from sglang_tpu.kv_pool_host import TpuDMAHostKVPool, TpuDMAMambaPoolHost
 from sglang_tpu.tpu_dma_hicache import (
     TPU_HICACHE_IO_BACKEND,
@@ -150,9 +160,12 @@ def _random(shape, dtype, seed):
 
 
 class _Server:
-    """One server's device pools and the two host pools over them."""
+    """One server's (or DCP rank's) device pools and the two host pools over
+    them. With ``dcp`` the KV device pool pages at PAGE_SIZE, a rank's stripe
+    of each PAGE_SIZE * dcp controller page."""
 
-    def __init__(self, seed: int, state_dtype=torch.float32):
+    def __init__(self, seed: int, state_dtype=torch.float32, *, dcp=1, state_seed=None):
+        state_seed = seed + 2 if state_seed is None else state_seed
         # Split sparse-MLA pages: latent (bf16) and DSA index keys (uint8).
         self.kv_tensors = [
             _random((DEVICE_PAGES, PAGE_SIZE, 16), torch.uint8, seed).view(
@@ -163,13 +176,16 @@ class _Server:
         # KDA recurrent state and conv state, one row per slot.
         self.state_tensors = [
             _random(
-                (STATE_SLOTS, 2, 4, 4 * state_dtype.itemsize), torch.uint8, seed + 2
+                (STATE_SLOTS, 2, 4, 4 * state_dtype.itemsize), torch.uint8, state_seed
             ).view(state_dtype),
-            _random((STATE_SLOTS, 3, 16), torch.uint8, seed + 3).view(torch.bfloat16),
+            _random((STATE_SLOTS, 3, 16), torch.uint8, state_seed + 1).view(
+                torch.bfloat16
+            ),
         ]
         kv_device = SimpleNamespace(
             store_dtype=torch.bfloat16,
             size=DEVICE_PAGES * PAGE_SIZE,
+            page_size=PAGE_SIZE,
             start_layer=0,
             end_layer=1,
             layer_num=1,
@@ -194,7 +210,7 @@ class _Server:
                 kv_device,
                 host_to_device_ratio=2,
                 host_size=0,
-                page_size=PAGE_SIZE,
+                page_size=PAGE_SIZE * dcp,
                 layout="page_first_fused",
             )
             self.state = TpuDMAMambaPoolHost(
@@ -246,6 +262,91 @@ def _file_backend(tmpdir, server: _Server, model_name: str) -> HiCacheFile:
     backend.register_mem_host_pool_v2(server.kv, PoolName.KV)
     backend.register_mem_host_pool_v2(server.state, PoolName.MAMBA)
     return backend
+
+
+DCP = 2
+# The controller's page under DCP, a PAGE_SIZE stripe of it on each rank.
+WIDE_PAGE = PAGE_SIZE * DCP
+
+
+def _dcp_attach(server: _Server, tmpdir: str, tp_rank: int, tp_size: int):
+    """``server``'s pools behind the TPU hybrid controller of TP rank
+    ``tp_rank`` (of ``tp_size``, DCP groups of DCP), attached to file storage
+    through core's checks and storage config; no storage threads start."""
+    controller = TpuDMAHybridCacheController.__new__(TpuDMAHybridCacheController)
+    entries = [
+        PoolEntry(PoolName.KV, server.kv, None, lambda layer: layer, True),
+        PoolEntry(PoolName.MAMBA, server.state, None, lambda layer: layer),
+    ]
+    controller.mem_pool_host = HostPoolGroup(entries)
+    controller.storage_host_pool = server.kv
+    # Core reads the model's KV kind off Kimi-K3.1's DCP device pool.
+    device = TpuDcpSplitMLATokenToKVPool.__new__(TpuDcpSplitMLATokenToKVPool)
+    device.dtype = torch.float8_e4m3fn
+    controller.mem_pool_device = device
+    controller.page_size = WIDE_PAGE
+    controller.enable_storage = controller.enable_storage_metrics = False
+    controller.host_memory_mode = "cache"
+    controller.attn_cp_group = controller.pp_group = None
+    controller.pp_prefetch_command_group = None
+    controller.storage_stop_event = threading.Event()
+    controller.prefetch_sync_queue = queue.Queue()
+    controller.extra_host_mem_release_queues = {}
+    controller.layer_done_counter = None
+    controller._stop_storage_threads = Mock()
+    controller._start_storage_threads = Mock()
+    controller._create_sync_groups = Mock(return_value=[])
+    parallel = SimpleNamespace(
+        tp_rank=tp_rank,
+        tp_size=tp_size,
+        pp_rank=0,
+        pp_size=1,
+        attn_dcp_size=DCP,
+        attn_dcp_rank=tp_rank % DCP,
+    )
+    memory = SimpleNamespace(hicache_storage_key_scheme="rank-suffix")
+    core = "sglang.srt.managers.cache_controller"
+    with (
+        patch(f"{core}.get_parallel", return_value=parallel),
+        patch(f"{core}.get_memory", return_value=memory),
+        patch(f"{core}.is_dp_attention_enabled", return_value=False),
+        patch.dict(os.environ, {"SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR": ""}),
+    ):
+        controller.attach_storage_backend(
+            storage_backend="file",
+            model_name="unit/k31",
+            storage_backend_extra_config={"file_storage_path": tmpdir},
+            host_pools=entries,
+        )
+    return controller
+
+
+def _dcp_backup(controller, keys, host, state_host) -> StorageOperation:
+    """The backup thread's write of a cached span and its last page's state."""
+    state = PoolTransfer(name=PoolName.MAMBA, keys=keys[-1:], host_indices=state_host)
+    operation = StorageOperation(host, [], hash_value=keys, pool_transfers=[state])
+    controller._page_backup(operation)
+    return operation
+
+
+def _dcp_restore(controller, keys, host, state_host) -> list:
+    """The prefetch worker's read of the span and its state from storage into
+    ``host`` and ``state_host``; returns the acks it sends the rank sync."""
+    state = PoolTransfer(
+        name=PoolName.MAMBA,
+        keys=keys[-1:],
+        host_indices=state_host,
+        hit_policy=PoolHitPolicy.TRAILING_PAGES,
+    )
+    operation = PrefetchOperation(
+        SimpleNamespace(rid="restore"), [], pool_transfers=[state]
+    )
+    operation.host_indices, operation.hash_value = host, list(keys)
+    controller._page_transfer(operation)
+    acks = []
+    while not controller.prefetch_sync_queue.empty():
+        acks.append(controller.prefetch_sync_queue.get_nowait())
+    return acks
 
 
 class TestTpuDMAHostPoolStorage(CustomTestCase):
@@ -379,11 +480,88 @@ class TestTpuDMAHostPoolStorage(CustomTestCase):
         with relaid, self.assertRaisesRegex(ValueError, "not pages"):
             _attach_namespace(server)
 
-    def test_separately_paged_draft_pool_has_no_storage_page(self):
-        server = _Server(seed=1)
+    def test_dcp_ranks_store_and_restore_their_own_pages(self):
+        """TP 4 with DCP groups of 2: TP ranks r and r + 2 hold the same KV
+        stripe and their own recurrent state."""
+        tp_size = 2 * DCP
+        keys = ["page-a", "page-b"]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            first = []
+            for rank in range(tp_size):
+                server = _Server(
+                    seed=100 + 10 * (rank % DCP), dcp=DCP, state_seed=500 + 10 * rank
+                )
+                host = server.kv.alloc(2 * WIDE_PAGE)
+                server.kv.backup_from_device_all_layer(
+                    None, host, torch.arange(WIDE_PAGE, 3 * WIDE_PAGE), "tpu-sync"
+                )
+                state_host = server.state.alloc(1)
+                server.state.backup_from_device_all_layer(
+                    None, state_host, torch.tensor([3]), "tpu-sync"
+                )
+                controller = _dcp_attach(server, tmpdir, rank, tp_size)
+                # One KV writer per DCP shard, in the first DCP group.
+                self.assertEqual(controller.backup_skip, rank >= DCP)
+                operation = _dcp_backup(controller, keys, host, state_host)
+                self.assertEqual(operation.completed_tokens, len(keys) * WIDE_PAGE)
+                first.append(server)
+            # The DCP ranks' stripes differ, so a key shared across them shows.
+            self.assertNotEqual(
+                first[0].blocks(first[0].kv, 0), first[1].blocks(first[1].kv, 0)
+            )
+            files = [name for name in os.listdir(tmpdir) if name.endswith(".bin")]
+            state_files = [name for name in files if ".mamba" in name]
+            self.assertEqual(len(files) - len(state_files), len(keys) * DCP)
+            self.assertEqual(len(state_files), tp_size)
+
+            for rank in range(tp_size):
+                second = _Server(seed=900 + 10 * rank, dcp=DCP)
+                controller = _dcp_attach(second, tmpdir, rank, tp_size)
+                # Other host pages than the writer's.
+                host2 = second.kv.alloc(3 * WIDE_PAGE)[WIDE_PAGE:]
+                state_host2 = second.state.alloc(2)[1:]
+                acks = _dcp_restore(controller, keys, host2, state_host2)
+                self.assertEqual(
+                    [(a.completed_tokens, a.pool_hits) for a in acks],
+                    [(len(keys) * WIDE_PAGE, None), (None, {PoolName.MAMBA: 1})],
+                )
+                for i in range(len(keys)):
+                    self.assertEqual(
+                        second.blocks(second.kv, 1 + i),
+                        first[rank].blocks(first[rank].kv, i),
+                    )
+                self.assertEqual(
+                    second.blocks(second.state, 1),
+                    first[rank].blocks(first[rank].state, 0),
+                )
+                second.kv.load_all_layer(
+                    None, host2, torch.arange(5 * WIDE_PAGE, 7 * WIDE_PAGE)
+                )
+                second.state.load_all_layer(None, state_host2, torch.tensor([0]))
+                for t2, t1 in zip(second.kv_tensors, first[rank].kv_tensors):
+                    self.assertEqual(_raw(t2[5:7]), _raw(t1[1:3]))
+                for t2, t1 in zip(second.state_tensors, first[rank].state_tensors):
+                    self.assertEqual(_raw(t2[0]), _raw(t1[3]))
+
+    def test_dcp_attach_refuses_a_separately_paged_draft(self):
+        # An unsharded draft under DCP pages each widened page with an engine
+        # of its own, which a storage page does not carry.
+        server = _Server(seed=1, dcp=DCP)
         server.kv.draft_transfer = Mock()
-        with self.assertRaisesRegex(NotImplementedError, "separately paged draft"):
-            server.kv.get_data_page(0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaisesRegex(NotImplementedError, "separately paged draft"):
+                _dcp_attach(server, tmpdir, 0, DCP)
+
+    def test_dcp_storage_refuses_a_draft_sidecar(self):
+        # A draft sidecar registers after attach (DFlash with its KV ring off)
+        # and pages the unsharded draft, not the rank's share of the page.
+        server = _Server(seed=1, dcp=DCP)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            controller = _dcp_attach(server, tmpdir, 0, DCP)
+            draft = PoolEntry(PoolName.DRAFT, server.kv, Mock(), lambda layer: layer)
+            with self.assertRaisesRegex(NotImplementedError, "the draft sidecar"):
+                controller.register_host_pool_entry(draft)
+            self.assertEqual(len(controller.mem_pool_host.entries), 2)
 
 
 if __name__ == "__main__":
