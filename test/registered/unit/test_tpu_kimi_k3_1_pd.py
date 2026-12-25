@@ -23,6 +23,30 @@ from benchmark.tpu.recipe.configs.kimi_k3_1.pd import (  # noqa: E402
 from benchmark.tpu.recipe.configs.kimi_k3_1.server import (  # noqa: E402
     CONFIG as SERVER_CONFIG,
 )
+from sglang.srt.disaggregation.registry import (  # noqa: E402
+    TransferBackend,
+    unregister_transfer_backend,
+)
+from sglang_tpu.disaggregation import register_tpu_transfer_backend  # noqa: E402
+
+_REGISTERED_TPU_TRANSFER_BACKEND = False
+
+
+def setUpModule():
+    # A TPU server registers its transfer backend when it loads the TPU platform;
+    # register it here so the server's parser accepts the engines' flags.
+    global _REGISTERED_TPU_TRANSFER_BACKEND
+    try:
+        TransferBackend("tpu-sync")
+    except ValueError:
+        register_tpu_transfer_backend()
+        _REGISTERED_TPU_TRANSFER_BACKEND = True
+
+
+def tearDownModule():
+    if _REGISTERED_TPU_TRANSFER_BACKEND:
+        unregister_transfer_backend("tpu-sync")
+
 
 RECIPE = "recipe/configs/kimi_k3_1/pd.py"
 ROLES = (("prefill", PREFILL_CONFIG), ("decode", DECODE_CONFIG))
