@@ -772,8 +772,7 @@ class MuseMegakernel(torch.nn.Module):
                 or (
                     opt
                     and tiled
-                    and rows == 128
-                    and q in (4, 8)
+                    and ((64 < rows <= 128 and q == 4) or (rows == 128 and q == 8))
                     and self.tp_size == 8
                     and tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.get() == 256
                     and "fp4" in self.kinds
@@ -1081,19 +1080,12 @@ class MuseMegakernel(torch.nn.Module):
                             )
                             * 2**20
                         )
-                        plans += [
-                            (
-                                c_tl_trim,
-                                b_vy2_d5,
-                                ((3, 11), (3, 6), (3, 5)),
-                                False,
-                                _Q4_EXPERT_DEPTH,
-                            ),
-                        ]
                         if c_tl_trim.kv_ring_fp8 and rows > _KV_RING_FP8_MAX_ROWS:
                             # R=80..128 QBLOCK TP with dedicated 8 MiB fp8 KV ring:
-                            # tile_loops + vmem_trim keeps LLO temporaries ~2.5-3.5 MiB,
-                            # so ring=6 (58.73 MiB) or ring=5 (56.48 MiB) fits under 63 MiB.
+                            # try compact ring=11 (12.375 MiB, stream_depth=10) under
+                            # the 59 MiB budget before falling back to smaller divisors
+                            # (cap=6 snaps to ring=4 for T=44). tile_loops + vmem_trim
+                            # keeps LLO temporaries ~2.5-3.5 MiB under the 63 MiB limit.
                             b_vy2_d5_kv = (
                                 dev_int(
                                     tpu_envs.SGLANG_TPU_MUSE_MK_DEV_TILED_VY2_BUDGET_MIB,
@@ -1105,7 +1097,17 @@ class MuseMegakernel(torch.nn.Module):
                                 (
                                     c_tl_trim,
                                     b_vy2_d5_kv,
-                                    ((3, 6), (3, 5)),
+                                    ((3, 11), (3, 6), (3, 5)),
+                                    False,
+                                    _Q4_EXPERT_DEPTH,
+                                )
+                            )
+                        else:
+                            plans.append(
+                                (
+                                    c_tl_trim,
+                                    b_vy2_d5,
+                                    ((3, 11), (3, 6), (3, 5)),
                                     False,
                                     _Q4_EXPERT_DEPTH,
                                 )

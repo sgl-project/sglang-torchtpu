@@ -766,8 +766,8 @@ class TestMuseMegakernelPairPipelines(CustomTestCase):
                 self.assertTrue(all(b % 2 != own % 2 for b in seq[5:8]))
                 self.assertEqual([b ^ 1 for b in seq[2:5]], seq[5:8])
 
-        # Compact G=1 pair-AG fold applies to tiled rows <= 64 (T=44, ring=11),
-        # and falls back to G=2 for rows > 64 (T=30) and untiled rows <= 24.
+        # Compact G=1 pair-AG fold applies to QBLOCK tiled rows <= 128 (T=44,
+        # ring=11), and falls back to G=2 for rows > 128 (T=30) and untiled rows <= 24.
         with (
             tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
             tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
@@ -779,8 +779,11 @@ class TestMuseMegakernelPairPipelines(CustomTestCase):
                 (8, 4, True, 44),
                 (8, 6, True, 44),
                 (8, 8, True, 44),
-                (4, 32, False, 30),
-                (8, 16, False, 30),
+                (4, 20, True, 44),
+                (4, 22, True, 44),
+                (4, 32, True, 44),
+                (8, 16, True, 44),
+                (8, 32, False, 30),
             ):
                 with self.subTest(q=q, n_req=n_req):
                     cfg = _q4_config(q=q, n_req=n_req)
@@ -2028,13 +2031,14 @@ if __name__ == "__main__":
     unittest.main()
 
 
-@pytest.mark.parametrize("n_req", range(8, 17))
+@pytest.mark.parametrize("n_req", (*range(8, 17), 20, 22, 32))
 def test_v12_11_qblock_vmem_and_feature_coexistence(n_req: int):
-    """All bs=8..16 (including odd 9/11/13/15) fit <=60 MiB with CQ7 + BF16 pad_u."""
+    """All bs=8..16 and 20/22/32 fit <=59 MiB with CQ7 + compact G=1 ring + kv_ring_fp8."""
     from sglang_tpu.megakernels.muse_megakernel.common.packing import (
         coll_fp8_mode,
         hl_compact_e8m0,
         hl_compact_pad_rows,
+        hl_compact_tail_height,
         hl_compact_tail_row,
         tiled_u_fold4,
         tiled_u_fold6,
@@ -2050,7 +2054,8 @@ def test_v12_11_qblock_vmem_and_feature_coexistence(n_req: int):
         tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
     ):
         cfg = _q4_config(q=4, n_req=n_req)
-    assert scratch_vmem_bytes(cfg) <= 50 * 2**20
+    assert scratch_vmem_bytes(cfg) <= (50 if n_req <= 16 else 59) * 2**20
+    assert cfg.kv_ring_fp8
     assert coll_fp8_mode(cfg) == 0
     assert hl_compact_e8m0(cfg)
     assert _alias_pads_into_w13(cfg)
@@ -2064,7 +2069,10 @@ def test_v12_11_qblock_vmem_and_feature_coexistence(n_req: int):
     assert tiled_u_stream_halves(cfg) == (cfg.rows in (32, 48, 64))
     want_tail = min(cfg.rows, -(-(4 * n_req) // 8) * 8)
     assert hl_compact_tail_row(cfg) == want_tail
-    assert hl_compact_pad_rows(cfg) == max(cfg.rows, want_tail + 8)
+    assert hl_compact_pad_rows(cfg) == max(
+        cfg.rows, want_tail + hl_compact_tail_height(cfg)
+    )
+    assert cfg.fold_row_chunk == 0
 
 
 @pytest.mark.parametrize("paired", (False, True))
@@ -2110,9 +2118,10 @@ def test_stream_fold_square_step_bit_exact(paired: bool, rows: int):
     np.testing.assert_array_equal(np.asarray(ss_buf.arr), np.asarray(ref))
 
 
-@pytest.mark.parametrize("n_req", range(8, 17))
+@pytest.mark.parametrize("n_req", (*range(8, 17), 20, 22, 24, 32))
 def test_compact_e8m0_pack_unpack_and_dead_row_nan_safety(n_req: int):
     """CQ7 e8m0+INT8 pack/unpack preserves live accuracy and forces dead rows to +0.0."""
+    import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
 
@@ -2158,6 +2167,12 @@ def test_compact_e8m0_pack_unpack_and_dead_row_nan_safety(n_req: int):
 
             return _At()
 
+    def _eager_fori(lo, hi, body_fn, init_val):
+        val = init_val
+        for idx in range(int(lo), int(hi)):
+            val = body_fn(idx, val)
+        return val
+
     with (
         tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
         tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
@@ -2174,37 +2189,25 @@ def test_compact_e8m0_pack_unpack_and_dead_row_nan_safety(n_req: int):
         x_np[n_live:] = np.nan
     x_in = jnp.array(x_np)
 
-    # Pre-fill with 0xFFFFFFFF to simulate stale bits in aliased w13[4:6].
+    # Pre-fill with 0xFFFFFFFF to simulate stale bits in aliased w13 slots.
     dst = _SliceRef(jnp.full((pad_rows, cfg.hidden_local // 4), 0xFFFFFFFF, jnp.uint32))
     with (
         patch.object(pl, "ds", _FakeDS),
         patch.object(pl, "multiple_of", lambda x, m: x),
+        patch.object(jax.lax, "fori_loop", _eager_fori),
     ):
-        # Use explicit loop when tail_row == 64 because _FakeDS requires Python int.
-        if tail_row == 64:
-            for r0 in (0, 32):
-                _pack_hl_ref_strips(
-                    dst,
-                    lambda rs_s: x_in[rs_s.start : rs_s.start + rs_s.size],
-                    r0,
-                    32,
-                    cfg,
-                    n_live=n_live,
-                    hw_pack=False,
-                )
-        else:
-            _for_hl_write_blocks(
-                tail_row,
-                lambda r0, m_b: _pack_hl_ref_strips(
-                    dst,
-                    lambda rs_s: x_in[rs_s.start : rs_s.start + rs_s.size],
-                    r0,
-                    m_b,
-                    cfg,
-                    n_live=n_live,
-                    hw_pack=False,
-                ),
-            )
+        _for_hl_write_blocks(
+            tail_row,
+            lambda r0, m_b: _pack_hl_ref_strips(
+                dst,
+                lambda rs_s: x_in[rs_s.start : rs_s.start + rs_s.size],
+                r0,
+                m_b,
+                cfg,
+                n_live=n_live,
+                hw_pack=False,
+            ),
+        )
         full = np.asarray(_unpack_hl_ref(dst, None, cfg))
         tiled = np.concatenate(
             [
@@ -2214,6 +2217,16 @@ def test_compact_e8m0_pack_unpack_and_dead_row_nan_safety(n_req: int):
             axis=0,
         )
         np.testing.assert_array_equal(full, tiled)
+        if cfg.fold_row_chunk > 0:
+            rc = cfg.fold_row_chunk
+            chunked = np.concatenate(
+                [
+                    np.asarray(_unpack_hl_ref(dst, _FakeDS(r0, rc), cfg))
+                    for r0 in range(0, R, rc)
+                ],
+                axis=0,
+            )
+            np.testing.assert_array_equal(full, chunked)
         assert np.all(np.isfinite(full))
         rel_l2 = np.linalg.norm(full[:n_live] - x_np[:n_live]) / np.linalg.norm(
             x_np[:n_live]
@@ -2244,7 +2257,7 @@ def test_compact_e8m0_pack_unpack_and_dead_row_nan_safety(n_req: int):
         assert np.all(np.isfinite(np.asarray(r_sp)))
 
 
-@pytest.mark.parametrize("n_req", (8, 9, 12, 13, 16))
+@pytest.mark.parametrize("n_req", (8, 9, 12, 13, 16, 20, 22, 32))
 def test_compact_e8m0_pallas_tpu_lowering(n_req: int):
     """CQ7 hw_pack=True (pltpu.pack_elementwise) and unpack lower cleanly to TPU7x MLIR."""
     import jax
@@ -2346,9 +2359,9 @@ def test_u_live_gate_chip_perm_owner_bijection(n_req: int):
             assert (2 * ch) in live_ranks
 
 
-@pytest.mark.parametrize("n_req", (*range(8, 17), 32))
+@pytest.mark.parametrize("n_req", (*range(8, 17), 20, 22, 32, 64))
 def test_compact_g1_ring_layout_and_vmem(n_req: int):
-    """Compact half-height G=1 ring packs T=44 into 11 slots for R <= 64 and falls back for R=128."""
+    """Compact half-height G=1 ring packs T=44 into 11 slots for R <= 128 and falls back for R=256."""
     from sglang_tpu.megakernels.muse_megakernel.common.plan import (
         _compact_g1_ring,
         ring_slot_shape,
@@ -2361,14 +2374,14 @@ def test_compact_g1_ring_layout_and_vmem(n_req: int):
     ):
         cfg = _q4_config(q=4, n_req=n_req)
     tiles = dense_tiles(cfg)
-    if n_req <= 16:
+    if cfg.rows <= 128:
         assert _compact_g1_ring(cfg)
         assert ring_slot_shape(cfg) == (256, 1152)
         assert len(tiles) == 44
         assert cfg.ring_slots == 11
         assert cfg.stream_depth == 10
         assert fold_fits(cfg)
-        assert scratch_vmem_bytes(cfg) <= 50 * 2**20
+        assert scratch_vmem_bytes(cfg) <= (50 if cfg.rows <= 64 else 59) * 2**20
         wunpool = [t for t in tiles if t[0] == "wunpool"]
         wrouter = [t for t in tiles if t[0] == "wrouter"]
         assert len(wunpool) == 4
@@ -3028,12 +3041,18 @@ def test_swa_ring_stride_and_odd_bs_partitioning(
         (15, 52),
         (16, 40),
         (16, 52),
+        (20, 60),
+        (22, 60),
+        (22, 84),
+        (32, 60),
+        (32, 100),
     ],
 )
 def test_compact_hl_e8m0_runtime_partial_batch_masks_dead_rows(
     compiled_n_req: int, runtime_n_live: int
 ):
     """Runtime n_live < coll_row_limit zeroes dead e8m0 scales even with NaN/poison bits."""
+    import jax
     import jax.numpy as jnp
     import numpy as np
     from jax.experimental import pallas as pl
@@ -3071,6 +3090,12 @@ def test_compact_hl_e8m0_runtime_partial_batch_masks_dead_rows(
         def __setitem__(self, sl, val):
             self.arr = self.arr.at[self._conv(sl)].set(val)
 
+    def _eager_fori(lo, hi, body_fn, init_val):
+        val = init_val
+        for idx in range(int(lo), int(hi)):
+            val = body_fn(idx, val)
+        return val
+
     with (
         tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
         tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
@@ -3087,37 +3112,26 @@ def test_compact_hl_e8m0_runtime_partial_batch_masks_dead_rows(
     x_np = rng.standard_normal((R, cfg.hidden_local)).astype(np.float32)
     x_np[runtime_n_live:] = np.nan
     x_in = jnp.array(x_np)
-    # Poison full buffer with 0xFFFFFFFF to simulate stale VMEM in aliased w13[4:6].
+    # Poison full buffer with 0xFFFFFFFF to simulate stale VMEM in aliased w13 slots.
     dst = _SliceRef(jnp.full((pad_rows, cfg.hidden_local // 4), 0xFFFFFFFF, jnp.uint32))
     nl = jnp.int32(runtime_n_live)
     with (
         patch.object(pl, "ds", _FakeDS),
         patch.object(pl, "multiple_of", lambda x, m: x),
+        patch.object(jax.lax, "fori_loop", _eager_fori),
     ):
-        if tail_row == 64:
-            for r0 in (0, 32):
-                _pack_hl_ref_strips(
-                    dst,
-                    lambda rs_s: x_in[rs_s.start : rs_s.start + rs_s.size],
-                    r0,
-                    32,
-                    cfg,
-                    n_live=nl,
-                    hw_pack=False,
-                )
-        else:
-            _for_hl_write_blocks(
-                tail_row,
-                lambda r0, m_b: _pack_hl_ref_strips(
-                    dst,
-                    lambda rs_s: x_in[rs_s.start : rs_s.start + rs_s.size],
-                    r0,
-                    m_b,
-                    cfg,
-                    n_live=nl,
-                    hw_pack=False,
-                ),
-            )
+        _for_hl_write_blocks(
+            tail_row,
+            lambda r0, m_b: _pack_hl_ref_strips(
+                dst,
+                lambda rs_s: x_in[rs_s.start : rs_s.start + rs_s.size],
+                r0,
+                m_b,
+                cfg,
+                n_live=nl,
+                hw_pack=False,
+            ),
+        )
         unpacked = np.asarray(_unpack_hl_ref(dst, None, cfg))
     assert np.all(np.isfinite(unpacked))
     np.testing.assert_array_equal(
