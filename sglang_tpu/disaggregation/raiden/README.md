@@ -243,6 +243,7 @@ prefill (`SGLANG_RAIDEN_PIPELINE_COORD_WORKERS` on the decode):
 |---|---|---|
 | `SGLANG_RAIDEN_PIPELINE_EARLY_PARTS` | `0` | full-attention pages final before the prefill ends (a cached prefix, finished chunks) move as their own transfers (`<room>.p<i>`) while the pipeline computes |
 | `SGLANG_RAIDEN_PIPELINE_PART_PAGES` | `16` | minimum pages per early part; fewer ride the closing transfer |
+| `SGLANG_RAIDEN_PIPELINE_MAX_SPAN_REPEATS` | `524288` | span repeats one native transfer may plan per layer pool (a fused page costs `page_size` per decode attention-TP rank); a longer request moves its leading pages as parts (`<room>.p<i>`) whether or not early parts are on. tpu-sync rejects a plan past its own bound |
 | `SGLANG_RAIDEN_PIPELINE_STAGE_PARTS` | `0` | each group of stages moves its layers (`<room>.s<g>`) once its forwards of the final chunk complete, instead of after the last stage samples; the first token follows from the last stage |
 | `SGLANG_RAIDEN_PIPELINE_STAGE_GROUP` | `1` | consecutive stages per group transfer |
 | `SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE` | `0` | each stage registers its share of the closing transfer when it launches the final chunk, the last stage once the PP loop has copied that forward's sampled tokens, so no stage waits for its result; the first token comes with the last stage's share; not with stage groups |

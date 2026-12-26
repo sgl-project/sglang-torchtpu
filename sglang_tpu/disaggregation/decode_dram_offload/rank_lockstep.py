@@ -99,6 +99,8 @@ class DramOffloadWorkerContext(msgspec.Struct, frozen=True):
     # window in tokens, rounded up to whole pages. None and 0 on other models.
     swa_host_pool: Any = None
     window_tokens: int = 0
+    # This rank's offload_trace.Tracer; None unless it traces.
+    tracer: Any = None
 
 
 def push_manifest(tokens, extra_key, cache_salt, *geometry):

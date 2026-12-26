@@ -1017,5 +1017,440 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     assert released == [req] and not sched._deferred_chunked_sender_aborts
 
 
+# ----- page cap of one native transfer (SGLANG_RAIDEN_PIPELINE_MAX_SPAN_REPEATS)
+
+
+def test_page_cap_arithmetic():
+    from sglang_tpu.disaggregation.raiden import pool_spans as ps
+
+    fused = Tensor(8, 16, 8, 2, 4)  # [blocks, page_size, heads_packed, packing, dim]
+    head_major = Tensor(8, 16, 8, 16)
+    assert ps.page_span_repeats(fused, 8) == 8 * 16
+    assert ps.page_span_repeats(head_major, 8) == 8
+    assert ps.page_span_repeats(fused, 1) == ps.page_span_repeats(head_major, 1) == 1
+    # The default budget at TP8 with 16-token pages: 65536 tokens a transfer.
+    assert ps.max_transfer_pages([fused], 8, 524288) == 4096
+    assert ps.max_transfer_pages([head_major], 8, 524288) == 65536
+    assert ps.max_transfer_pages([fused], 1, 524288) == 524288
+    # The costliest pool decides, and a transfer always carries a page.
+    assert ps.max_transfer_pages([head_major, fused], 8, 1000) == 7
+    assert ps.max_transfer_pages([fused], 8, 100) == 1
+
+
+@pytest.mark.parametrize("shape", [(8, 16, 8, 2, 4), (8, 16, 8, 16)])
+def test_page_cap_matches_the_span_plan(shape):
+    """A plan of exactly the cap fits the budget, one more page does not."""
+    from sglang_tpu.disaggregation.raiden import pool_spans as ps
+
+    tensor = Tensor(*shape)
+    pools = [dict(tag="fa.l0", block_stride_bytes=1)]
+    budget = 3 * ps.page_span_repeats(tensor, 4) + 1
+    cap = ps.max_transfer_pages([tensor], 4, budget)
+    assert cap == 3
+
+    def plan(pages):
+        return ps.part_spans(
+            pools, [tensor], list(range(pages)), [], 4, 8, with_swa=False
+        )
+
+    ps.check_span_repeats(plan(cap), budget)
+    with pytest.raises(ValueError, match="SGLANG_RAIDEN_PIPELINE_MAX_SPAN_REPEATS"):
+        ps.check_span_repeats(plan(cap + 1), budget)
+
+
+def cap_pages(world, pages):
+    """Bound every stage's native transfers to ``pages`` pages (the world's
+    decode has attention TP 1: one span repeat a page)."""
+    for s in world.stages:
+        s.max_span_repeats = pages
+
+
+def settle(world):
+    """Pull and land until the decode has started every transfer; staging
+    seats four at a time."""
+    for _ in range(8):
+        started = world.decode.maybe_start_pull(ROOM)
+        for actor in (*world.stages, world.decode):
+            poll(actor)
+        if started:
+            return
+    raise AssertionError("the closing transfer never started")
+
+
+def part_runs(stage):
+    parts = stage.early[ROOM]["parts"]
+    return [(p["index"], p["start"], len(p["full"])) for p in parts]
+
+
+def part_pages(stage):
+    return [(p["start"], p["full"]) for p in stage.early[ROOM]["parts"]]
+
+
+def test_offer_part_splits_a_run_longer_than_the_cap(world):
+    cap_pages(world, 3)
+    dst_full = list(range(100, 112))
+    world.decode.register_decode(ROOM, dst_full, [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        start = prefill_pages(s, list(range(10, 18)))
+        s.offer_part(ROOM, start, list(range(10, 18)))
+        assert part_pages(s) == [(0, [10, 11, 12]), (3, [13, 14, 15]), (6, [16, 17])]
+    world.pump()
+    world.decode.maybe_start_pull(ROOM)
+    parts = [t for t in world.controller.transfers if ".p" in t["req_id"]]
+    assert [t["req_id"] for t in parts] == [f"{ROOM}.p{i}" for i in range(3)]
+    assert [t["dst_device_block_ids"] for t in parts] == [
+        dst_full[0:3] * 2,
+        dst_full[3:6] * 2,
+        dst_full[6:8] * 2,
+    ]
+    for s in world.stages:
+        prefill_pages(s, [18], swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert (s.sent[ROOM]["start"], s.sent[ROOM]["parts"]) == (8, 3)
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM)
+    for actor in (*world.stages, world.decode):
+        poll(actor)
+    assert str(ROOM) in world.decode.manager._completed_recv
+
+
+def test_parts_offered_before_the_consumer_split_when_it_asks(world):
+    """The cap needs the consumer's attention TP: parts offered before its
+    request are cut, and renumbered, when it arrives."""
+    cap_pages(world, 3)
+    for s in world.stages:
+        for blocks in (list(range(10, 18)), list(range(18, 22))):
+            start = prefill_pages(s, blocks)
+            s.offer_part(ROOM, start, blocks)
+        assert part_pages(s) == [(0, list(range(10, 18))), (8, list(range(18, 22)))]
+    world.decode.register_decode(ROOM, list(range(100, 116)), [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        assert part_runs(s) == [
+            (0, 0, 3),
+            (1, 3, 3),
+            (2, 6, 2),
+            (3, 8, 3),
+            (4, 11, 1),
+        ]
+        prefill_pages(s, [22], swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert (s.sent[ROOM]["start"], s.sent[ROOM]["parts"]) == (12, 5)
+    world.pump()
+    settle(world)
+    assert len(world.controller.transfers) == 6
+    for sizes in world.controller.registered.values():
+        assert all(len(blocks) <= 3 for _, blocks, _ in sizes.values())
+    assert str(ROOM) in world.decode.manager._completed_recv
+
+
+def test_closing_over_the_cap_sends_its_leading_pages_as_parts(world):
+    """Early parts off: a request longer than the cap still moves, its leading
+    pages as parts and the last run, with the window, in the closing transfer."""
+    cap_pages(world, 4)
+    for s in world.stages:
+        s.early_parts = False
+    dst_full, dst_swa = list(range(100, 112)), [200, 201]
+    # The first stage closes before the decode asks, the second after.
+    s0, s1 = world.stages
+    prefill_pages(s0, list(range(10, 21)), swa=[30, 31])
+    assert s0.finalize_send(ROOM, None)
+    assert (s0.sent[ROOM]["start"], s0.sent[ROOM]["parts"]) == (0, 0)
+    world.decode.register_decode(ROOM, dst_full, dst_swa, None, world.infos)
+    world.pump()
+    prefill_pages(s1, list(range(10, 21)), swa=[30, 31])
+    assert s1.finalize_send(ROOM, None)
+    world.pump()
+    for s in world.stages:
+        assert part_pages(s) == [(0, [10, 11, 12, 13]), (4, [14, 15, 16, 17])]
+        assert (s.sent[ROOM]["start"], s.sent[ROOM]["parts"]) == (8, 2)
+        assert s.sent[ROOM]["full"] == [18, 19, 20]
+        assert world.controller.registered[str(ROOM)][s.rank][1] == [18, 19, 20]
+    assert world.decode.maybe_start_pull(ROOM) is True
+    by_id = {t["req_id"]: t for t in world.controller.transfers}
+    assert list(by_id) == [f"{ROOM}.p0", f"{ROOM}.p1", str(ROOM)]
+    assert by_id[f"{ROOM}.p0"]["dst_device_block_ids"] == dst_full[0:4] * 2
+    assert by_id[f"{ROOM}.p1"]["dst_device_block_ids"] == dst_full[4:8] * 2
+    assert by_id[str(ROOM)]["dst_device_block_ids"] == dst_full[8:11] * 2 + dst_swa * 2
+    assert all(
+        not tag.startswith("swa.")
+        for i in range(2)
+        for tag in by_id[f"{ROOM}.p{i}"]["transfer_pool_tags"]
+    )
+    # The room waits for the parts as well as the closing transfer.
+    world.decode.engine.received.remove(f"{ROOM}.p1")
+    poll(world.decode)
+    assert str(ROOM) not in world.decode.manager._completed_recv
+    world.decode.engine.received = [f"{ROOM}.p1"]
+    for actor in (*world.stages, world.decode):
+        poll(actor)
+    assert str(ROOM) in world.decode.manager._completed_recv
+    for s in world.stages:
+        assert str(ROOM) in s.manager._completed_send and not s.active(ROOM)
+    assert {f"{ROOM}.p0", f"{ROOM}.p1"} <= set(world.controller.completed)
+
+
+def test_closing_over_the_cap_after_early_parts(world):
+    cap_pages(world, 4)
+    dst_full = list(range(100, 120))
+    world.decode.register_decode(ROOM, dst_full, [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        start = prefill_pages(s, list(range(10, 18)))
+        s.offer_part(ROOM, start, list(range(10, 18)))  # two 4-page early parts
+        prefill_pages(s, list(range(18, 27)), swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert part_runs(s) == [
+            (0, 0, 4),
+            (1, 4, 4),
+            (2, 8, 4),
+            (3, 12, 4),
+        ]
+        assert (s.sent[ROOM]["start"], s.sent[ROOM]["parts"]) == (16, 4)
+        assert s.sent[ROOM]["full"] == [26]
+    world.pump()
+    settle(world)
+    closing = next(t for t in world.controller.transfers if t["req_id"] == str(ROOM))
+    assert closing["dst_device_block_ids"] == dst_full[16:17] * 2 + [200] * 2
+    assert str(ROOM) in world.decode.manager._completed_recv
+
+
+def test_closing_of_exactly_the_cap_is_one_transfer(world):
+    cap_pages(world, 4)
+    for s in world.stages:
+        s.early_parts = False
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        prefill_pages(s, [10, 11, 12, 13], swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert ROOM not in s.early
+        assert (s.sent[ROOM]["start"], s.sent[ROOM]["parts"]) == (0, 0)
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM)
+    assert [t["req_id"] for t in world.controller.transfers] == [str(ROOM)]
+
+
+def test_cap_follows_the_consumers_attention_tp(world):
+    """A head-major page costs one span per destination rank."""
+    cap_pages(world, 8)
+    world.decode.manager.attn_tp_size = 2
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        s.early_parts = False
+        prefill_pages(s, list(range(10, 19)), swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert part_pages(s) == [(0, [10, 11, 12, 13]), (4, [14, 15, 16, 17])]
+        assert s.sent[ROOM]["full"] == [18]
+
+
+def test_early_close_over_the_cap_splits_and_matches_the_result_point(world):
+    cap_pages(world, 4)
+    for s in world.stages:
+        s.early_close = True
+        s.early_parts = False
+    dst_full = list(range(100, 112))
+    world.decode.register_decode(ROOM, dst_full, [200], None, world.infos)
+    world.pump()
+    world.stages[0].close_early(ROOM, list(range(10, 21)), [30])
+    world.pump()
+    # Like the closing share, a part waits for every stage to announce it.
+    assert world.decode.maybe_start_pull(ROOM) is False
+    assert not world.controller.transfers
+    world.stages[1].close_early(ROOM, list(range(10, 21)), [30])
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM)
+    assert [t["req_id"] for t in world.controller.transfers] == [
+        f"{ROOM}.p0",
+        f"{ROOM}.p1",
+        str(ROOM),
+    ]
+    for s in world.stages:
+        prefill_pages(s, list(range(10, 21)), swa=[30])
+        assert s.finalize_send(ROOM, None)  # the split share matches
+    for actor in (*world.stages, world.decode):
+        poll(actor)
+    assert str(ROOM) in world.decode.manager._completed_recv
+
+
+def test_stage_group_over_the_cap_sends_its_leading_pages_as_parts(staged):
+    w = staged
+    cap_pages(w, 4)
+    dst_full = list(range(100, 112))
+    w.decode.register_decode(ROOM, dst_full, [200], None, w.infos)
+    w.pump()
+    for s in w.stages:
+        s.early_parts = False
+        fence = Fence()
+        fence.ready = True
+        s.stage_ready(ROOM, list(range(10, 21)), [30], fence)
+        assert (s.stage[ROOM]["start"], s.stage[ROOM]["parts"]) == (8, 2)
+    w.pump()
+    assert w.decode.maybe_start_pull(ROOM)
+    by_id = {t["req_id"]: t for t in w.controller.transfers}
+    assert sorted(by_id) == sorted(
+        [f"{ROOM}.p0", f"{ROOM}.p1", f"{ROOM}.s0", f"{ROOM}.s1"]
+    )
+    assert by_id[f"{ROOM}.s0"]["dst_device_block_ids"] == dst_full[8:11] + [200]
+    for s in w.stages:
+        prefill_pages(s, list(range(10, 21)), swa=[30])
+        assert s.finalize_send(ROOM, None)
+    w.pump()
+    for actor in (*w.stages, w.decode):
+        poll(actor)
+    assert str(ROOM) in w.decode.manager._completed_recv
+    for s in w.stages:
+        assert str(ROOM) in s.manager._completed_send and not s.active(ROOM)
+
+
+def test_plan_over_the_budget_fails_the_room_with_the_env_to_raise(world):
+    """The window moves whole with the closing transfer; one the budget
+    cannot cover fails the room before tpu-sync sees its plan."""
+    cap_pages(world, 2)
+    world.decode.register_decode(
+        ROOM, list(range(100, 112)), [200, 201, 202], None, world.infos
+    )
+    world.pump()
+    s = world.stages[0]
+    prefill_pages(s, [10, 11], swa=[30, 31, 32])
+    assert s.finalize_send(ROOM, None) is False
+    assert ROOM in s.failed and str(ROOM) not in world.controller.registered
+    reason = s.manager.failure_records[ROOM]
+    assert f"registration of {ROOM} failed" in reason
+    assert "3 sliding-window pages" in reason and "3 repeats" in reason
+    assert "budget of 2" in reason
+    assert "SGLANG_RAIDEN_PIPELINE_MAX_SPAN_REPEATS" in reason
+
+
+def check_pulls(world, dst_full, held):
+    """Every transfer the decode coordinated names the pages its sources
+    registered, pairs them with the decode's own from the tail, and skips
+    nothing: a stage registers no page the decode holds."""
+    full_tags = {pool["tag"] for pool in world.decode.pools if "swa" not in pool["tag"]}
+    for t in world.controller.transfers:
+        room, key = pl.parse_req_id(t["req_id"])
+        registered = world.controller.registered[t["req_id"]]
+        assert set(registered) == {s.rank for s in world.stages}
+        ((uuid, blocks),) = {(u, tuple(b)) for u, b, _ in registered.values()}
+        assert uuid == t["uuid"] == (room if key is None else pl.part_uuid(room, key))
+        for stage in world.stages:
+            spans = registered[stage.rank][2]
+            assert spans and all(list(e.block_ids) for e in spans)
+            fa = [e for e in spans if not e.tag.startswith("swa.")]
+            assert all(list(e.block_ids) == list(blocks) for e in fa)
+        item = world.stages[0].sent[ROOM] if key is None else None
+        part = None if key is None else world.stages[0].early[ROOM]["parts"][key]
+        start = item["start"] if key is None else part["start"]
+        assert start >= held and blocks
+        fa_tags = [tag for tag in t["transfer_pool_tags"] if tag in full_tags]
+        assert set(fa_tags) == full_tags
+        expected = dst_full[start - held : start - held + len(blocks)]
+        assert len(expected) == len(blocks)
+        ids = t["dst_device_block_ids"]
+        assert ids[: len(blocks) * len(fa_tags)] == expected * len(fa_tags)
+        assert t["dst_block_counts"][: len(fa_tags)] == [len(blocks)] * len(fa_tags)
+        assert not any(t["dst_skip_bytes"])
+
+
+@pytest.mark.parametrize("held", [0, 5])
+def test_prefix_offered_before_the_consumer_moves_in_three_runs(world, held):
+    """A cached prefix is offered whole before the decode asks; with a cap of
+    4 pages it moves in three runs. A decode that holds the first ``held``
+    pages allocates only the rest, and is sent only those."""
+    cap_pages(world, 4)
+    total = 12
+    dst_full = list(range(100, 100 + total - held))
+    for s in world.stages:
+        start = prefill_pages(s, list(range(10, 20)))
+        s.offer_part(ROOM, start, list(range(10, 20)), total)
+    world.decode.register_decode(ROOM, dst_full, [200], None, world.infos)
+    world.pump()
+    runs = {0: [(0, 0, 4), (1, 4, 4), (2, 8, 2)], 5: [(0, 5, 4), (1, 9, 1)]}[held]
+    for s in world.stages:
+        assert part_runs(s) == runs
+        prefill_pages(s, [20, 21], swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert (s.sent[ROOM]["start"], s.sent[ROOM]["full"]) == (10, [20, 21])
+    world.pump()
+    settle(world)
+    assert [t["req_id"] for t in world.controller.transfers] == [
+        *(f"{ROOM}.p{i}" for i in range(len(runs))),
+        str(ROOM),
+    ]
+    check_pulls(world, dst_full, held)
+    assert str(ROOM) in world.decode.manager._completed_recv
+
+
+@pytest.mark.parametrize("local,parts", [(3, 0), (6, 1), (12, 2)])
+def test_closing_split_sends_only_the_pages_the_decode_lacks(world, local, parts):
+    """A return request: the decode holds the cached prefix and allocates the
+    last ``local`` of 11 pages. Only those register, so a part never names
+    pages the decode has no destination for."""
+    cap_pages(world, 4)
+    for s in world.stages:
+        s.early_parts = False
+    dst_full = list(range(100, 100 + local))
+    world.decode.register_decode(ROOM, dst_full, [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        prefill_pages(s, list(range(10, 21)), swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert len(s.early.get(ROOM, {}).get("parts", [])) == parts
+    world.pump()
+    settle(world)
+    assert len(world.controller.transfers) == parts + 1
+    check_pulls(world, dst_full, max(0, 11 - local))
+    assert str(ROOM) in world.decode.manager._completed_recv
+
+
+def split_room(world):
+    cap_pages(world, 4)
+    for s in world.stages:
+        s.early_parts = False
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        prefill_pages(s, list(range(10, 21)), swa=[30])
+        assert s.finalize_send(ROOM, None)
+    world.pump()
+
+
+def test_failed_room_cancels_its_unclaimed_closing_registration(world):
+    """tpu-sync completes a registration only once claimed: a room that fails
+    through a part while its closing transfer is unclaimed cancels it."""
+    split_room(world)
+    s = world.stages[0]
+    s.manager._aborted[ROOM] = time.time()
+    poll(s)
+    assert {str(ROOM), f"{ROOM}.p0", f"{ROOM}.p1"} <= set(world.controller.cancelled)
+    assert str(ROOM) not in world.controller.completed
+    assert str(ROOM) in s.manager._failed and not s.active(ROOM)
+
+
+def test_native_error_settling_a_room_fails_the_room_not_the_poll(world):
+    split_room(world)
+    assert world.decode.maybe_start_pull(ROOM)  # every transfer is claimed
+    s = world.stages[0]
+    calls = []
+
+    def refuse(req_id, uuid, unit):
+        calls.append(req_id)
+        raise RuntimeError("Only an empty producer registration may complete")
+
+    s.client.complete_request_blocks = refuse
+    s.engine.sent, s.engine.failed = [], [str(ROOM)]
+    poll(s)
+    assert calls == [str(ROOM)]
+    assert str(ROOM) in s.manager._failed
+    assert "could not settle" in s.manager.failure_records[ROOM]
+    poll(s)  # retired: not settled again
+    assert calls == [str(ROOM)]
+    other = world.stages[1]
+    poll(other)
+    assert str(ROOM) in other.manager._completed_send
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

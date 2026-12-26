@@ -156,6 +156,9 @@ class StagePushPart(msgspec.Struct, frozen=True):
     draft_layout: Optional[StagePoolLayout] = None
     draft_swa_address: str = ""
     draft_swa_layout: Optional[StagePoolLayout] = None
+    # The pages each window of ``swa_blocks`` ends after; () for one window,
+    # at the end.
+    window_ends: Tuple[int, ...] = ()
 
     @classmethod
     def of(cls, push: VictimPush) -> StagePushPart:
@@ -176,6 +179,7 @@ class StagePushPart(msgspec.Struct, frozen=True):
             ack_endpoint=push.ack_endpoint,
             blocks=list(push.blocks),
             swa_blocks=list(push.swa_blocks),
+            window_ends=tuple(push.window_ends),
             uuid=push.uuid,
             address=push.address,
             swa_address=push.swa_address,
@@ -598,6 +602,8 @@ class DramOffloadChannel:
         swa_layout: Optional[StagePoolLayout],
         draft_layout: Optional[StagePoolLayout] = None,
         draft_swa_layout: Optional[StagePoolLayout] = None,
+        window_ends: Sequence[int] = (),
+        announce: bool = False,
     ) -> bool:
         """Offer this stage's registered host pages to the decode rank that
         hosts its pool. Stage zero also sends the branch's tokens to every
@@ -638,6 +644,8 @@ class DramOffloadChannel:
                     ),
                     extra_key=extra_key,
                     cache_salt=cache_salt,
+                    window_ends=list(window_ends),
+                    announce=announce,
                     stage=stage,
                     stages=stages,
                     window_pages=window_pages,
@@ -1000,7 +1008,7 @@ class DramOffloadChannel:
                 self._pushes[(push.prefill, push.seq)] = push
                 return
             entry = self._stage_pushes.setdefault((push.prefill, push.seq), StagePush())
-            if push.tokens:
+            if push.tokens or (push.announce and push.stage == 0):
                 entry.header = push
             if push.uuid:
                 entry.parts[push.stage] = StagePushPart.of(push)

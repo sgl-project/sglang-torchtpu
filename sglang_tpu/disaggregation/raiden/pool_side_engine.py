@@ -53,6 +53,7 @@ from sglang_tpu.disaggregation.raiden.host_pool import slot_host_bytes
 from sglang_tpu.disaggregation.raiden.pool_spans import (
     _derived_uuid,
     _new_transfer_state,
+    check_span_repeats,
     is_swa_pool,
     parse_req_id,
     part_destination_blocks,
@@ -496,12 +497,16 @@ def register_twin(
         return
     family = link.family
     try:
+        spans = family.spans(transfer, link, blocks, dst_attn_tp)
+        # A twin moves whole: its blocks are bounded by the family's block
+        # count per request, which the budget has to cover.
+        check_span_repeats(spans, transfer.max_span_repeats)
         link.client.register_request_blocks(
             req_id=family.twin_req_id(req_id),
             uuid=family.twin_uuid(req_id),
             unit=link.unit,
             block_ids=list(blocks),
-            pool_spans=family.spans(transfer, link, blocks, dst_attn_tp),
+            pool_spans=spans,
         )
     except Exception:
         try:

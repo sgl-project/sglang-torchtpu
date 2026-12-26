@@ -21,6 +21,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.decode_dram_offload import (
     dram_offload_hooks,
+    offload_trace,
     prefill_dram_victim_pusher,
     radix_host_ops,
 )
@@ -504,6 +505,61 @@ class TestPrefillPusherExtra(PrefillPusherFixture, CustomTestCase):
                 self.pusher.advance(serving=True)
         self.mgr.send_victim_push.assert_not_called()
         self.assertFalse(self.host.transfer.registrations)
+
+
+class TestPushTrace(PrefillPusherFixture, CustomTestCase):
+    """SGLANG_PD_OFFLOAD_TRACE on the tensor-parallel pusher."""
+
+    LOGGER = offload_trace.logger.name
+
+    def _store_push_of_a(self):
+        sent = self.offer_once()
+        self.replies[sent["seq"]] = True
+        self.host.transfer.complete("sent")
+        self.pusher.advance(serving=False)
+
+    def test_off_nothing_is_logged(self):
+        self.assertIsNone(self.pusher._tracer)
+        with self.assertNoLogs(self.LOGGER, "INFO"):
+            self._store_push_of_a()
+        self.assertEqual(self.pusher.stats["stored"], 1)
+
+    def test_on_a_push_is_followed_from_its_start_to_its_end(self):
+        self.pusher._tracer = offload_trace.Tracer()
+        with self.assertLogs(self.LOGGER, "INFO") as logs:
+            self._store_push_of_a()
+            self.pusher.note_decode_of(
+                pushed_req(room=1, tokens=self.a + [1]), recalled=False
+            )
+        self.assertEqual(self.pusher.stats["stored"], 1)
+        events = [
+            dict(p.split("=", 1) for p in line.split(offload_trace.PREFIX)[1].split())
+            for line in logs.output
+        ]
+        sid = offload_trace.sid(self.a)
+        self.assertEqual(
+            [e["ev"] for e in events],
+            ["push_begun", "push_done", "push_gate", "bootstrap"],
+        )
+        begun, done, gate, bootstrap = events
+        self.assertEqual((begun["sid"], begun["len"]), (sid, "8"))
+        self.assertEqual((done["sid"], done["stored"]), (sid, "1"))
+        self.assertEqual(gate["state"], "not_serving")
+        self.assertEqual(
+            (bootstrap["room"], bootstrap["prompt"], bootstrap["host"]),
+            ("1", "9", "8"),
+        )
+        self.assertEqual(self.pusher._tracer.stored, {sid: 8})
+
+    def test_a_declined_push_says_why(self):
+        self.pusher._tracer = offload_trace.Tracer()
+        sent = self.offer_once()
+        self.replies[sent["seq"]] = False
+        self.host.transfer.complete("failed")
+        with self.assertLogs(self.LOGGER, "INFO") as logs:
+            self.pusher.advance(serving=False)
+        self.assertIn("ev=push_done", logs.output[0])
+        self.assertIn("stored=0 reason=decode_declined", logs.output[0])
 
 
 class TestDecodeReceiverExtra(DecodeReceiverFixture, CustomTestCase):

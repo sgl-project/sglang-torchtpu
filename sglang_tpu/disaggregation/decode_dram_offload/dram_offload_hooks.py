@@ -30,6 +30,7 @@ import msgspec
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeTransferQueue
 from sglang.srt.disaggregation.utils import DisaggregationMode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
 from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer import (
     DecodeDramPrefixOfferer,
 )
@@ -54,6 +55,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     draft_sidecar_host_pools,
     offer_limit,
     swa_host_pool,
+    traced_path,
     window_tokens,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
@@ -77,6 +79,28 @@ from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
 _is_installed = False
+
+# With SGLANG_PD_OFFLOAD_TRACE, on the one rank of a prefill that traces:
+# (cache, its pusher, its tracer), for the wrappers of core's evictions.
+_traced_prefills: list = []
+
+
+def _tracer_for(manager: Any) -> Optional[offload_trace.Tracer]:
+    """A tracer on stage zero of a pipeline prefill and on rank zero of any
+    other engine, with the trace switched on; else None."""
+    if not tpu_envs.SGLANG_PD_OFFLOAD_TRACE.get():
+        return None
+    for name in ("pp_rank", "attn_tp_rank"):
+        rank = getattr(manager, name, 0)
+        if isinstance(rank, int) and rank:
+            return None
+    return offload_trace.Tracer()
+
+
+def _trace_prefill_evictions(cache: Any, push: Any, tracer: Any) -> None:
+    if tracer is not None:
+        _traced_prefills[:] = [t for t in _traced_prefills if t[0] is not cache]
+        _traced_prefills.append((cache, push, tracer))
 
 
 class PrefillDramOffloadExtension(msgspec.Struct, frozen=True):
@@ -127,6 +151,7 @@ def attach_dram_offload_extension(
             cache, channel, scheduler, host_pool, swa_pool, page_size
         )
         cache.cache_controller.decode_dram_extension = extension
+        _trace_prefill_evictions(cache, extension.push, extension.push._tracer)
         return extension
     if decode_queue is not None and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get():
         extension = _stage_decode_extension(
@@ -134,6 +159,7 @@ def attach_dram_offload_extension(
         )
         cache.cache_controller.decode_dram_extension = extension
         return extension
+    tracer = _tracer_for(manager)
     ctx = DramOffloadWorkerContext(
         cache=cache,
         host_pool=host_pool,
@@ -142,6 +168,7 @@ def attach_dram_offload_extension(
         lockstep=RankLockstep.of(scheduler),
         swa_host_pool=swa_pool,
         window_tokens=window_tokens(cache, page_size),
+        tracer=tracer,
     )
     extension = (
         PrefillDramOffloadExtension(
@@ -154,6 +181,8 @@ def attach_dram_offload_extension(
         )
     )
     cache.cache_controller.decode_dram_extension = extension
+    if decode_queue is None:
+        _trace_prefill_evictions(cache, extension.push, tracer)
     return extension
 
 
@@ -173,6 +202,7 @@ def _pipeline_prefill_extension(
     )
 
     manager = channel._mgr
+    tracer = _tracer_for(manager)
     ctx = DramOffloadWorkerContext(
         cache=cache,
         host_pool=host_pool,
@@ -182,6 +212,7 @@ def _pipeline_prefill_extension(
         lockstep=RankLockstep(None),
         swa_host_pool=swa_pool,
         window_tokens=window_tokens(cache, page_size),
+        tracer=tracer,
     )
 
     # The extension is attached while the bootstrap queue is being built, so
@@ -226,8 +257,10 @@ def _pipeline_prefill_extension(
     )
     return PipelinePrefillOffloadExtension(
         workers=StagePrefillWorkers(
-            StagePushCore(push),
-            StageRecallCore(recall, max_inflight_pages=recall.max_inflight_pages()),
+            StagePushCore(push, tracer=tracer),
+            StageRecallCore(
+                recall, max_inflight_pages=recall.max_inflight_pages(), tracer=tracer
+            ),
         ),
         push=push,
         recall=recall,
@@ -264,6 +297,7 @@ def _stage_decode_extension(
         pools=pools,
         page_size=page_size,
         log_stats=lambda stats: _log_nonzero(stats, "stage landing", last_log),
+        tracer=_tracer_for(manager),
     )
 
     def owned_rooms():
@@ -324,6 +358,8 @@ def _release_all(extension: DramOffloadExtension) -> None:
     ):
         extension.push.release_all()
         extension.recall.release_all()
+        if isinstance(extension, PipelinePrefillOffloadExtension):
+            extension.workers.push.reset()
     else:
         extension.landing.release_all()
         extension.source.release_all()
@@ -403,6 +439,8 @@ def _pop_bootstrapped_on_a_stage(
     with the lists the ring agreed on for a slot; the offload's verdict rides
     in them (stage_agreement.py) and is applied here, before the step."""
     scheduler = queue.scheduler
+    if extension.push._tracer is not None:
+        extension.push._tracer.flush()
     extension.recall.unpin_departed([*queue.queue, *scheduler.waiting_queue])
     extension.workers.apply(
         Verdict.of(kwargs.get("pp_good_rids"), kwargs.get("pp_bad_rids"))
@@ -417,6 +455,7 @@ def _pop_bootstrapped_on_a_stage(
     _log_nonzero(
         {
             **extension.workers.counters(),
+            **{f"push_{k}": v for k, v in extension.push.stats.items()},
             # Why a recall was given up before any read: no host room.
             **{f"recall_{k}": v for k, v in extension.recall.stats.items()},
             **(
@@ -518,6 +557,18 @@ def _send_kv_metadata(
         )
     elif kwargs["decode_prefix_len"] >= page_size:
         _extension(queue.tree_cache).source.offer_host_prefix(decode_req)
+    elif tpu_envs.SGLANG_PD_OFFLOAD_TRACE.get():
+        tracer = _extension(queue.tree_cache).source._ctx.tracer
+        if tracer is not None:
+            req = decode_req.req
+            tracer.emit(
+                "store_offer",
+                room=req.bootstrap_room,
+                sid=offload_trace.sid(req.origin_input_ids),
+                prompt=len(req.origin_input_ids),
+                offered_pages=0,
+                reason="not_stored",
+            )
     return upstream(queue, decode_req, kv_indices, page_size, *args, **kwargs)
 
 
@@ -611,6 +662,24 @@ def _checkpoint(upstream, cache, req, **kwargs):
         extension, (PrefillDramOffloadExtension, PipelinePrefillOffloadExtension)
     ):
         extension.push.track_host_leaf(req)
+        tracer = extension.push._tracer
+        if isinstance(tracer, offload_trace.Tracer) and not getattr(
+            req, "_pd_offload_admit_traced", False
+        ):
+            # The first checkpoint of an admitted request: what it was served
+            # from, which is what the engine's cached-token metric counts. A
+            # prefix can arrive between bootstrap and admission (a request of
+            # the same document that ran first), and a request can be
+            # aborted in between.
+            req._pd_offload_admit_traced = True
+            tracer.emit(
+                "admit",
+                room=req.bootstrap_room,
+                sid=offload_trace.sid(req.origin_input_ids),
+                prompt=len(req.origin_input_ids),
+                device=req.cached_tokens_device,
+                host=req.cached_tokens_host,
+            )
     return result
 
 
@@ -620,7 +689,73 @@ def _reset_cache(upstream, cache):
     extension = _extension(cache)
     if extension is not None:
         _release_all(extension)
+        for traced_cache, _, tracer in _traced_prefills:
+            if traced_cache is cache:
+                tracer.reset()
     return upstream(cache)
+
+
+def _traced_prefill(core: Any) -> Optional[tuple]:
+    for traced in _traced_prefills:
+        if traced[0].tree_core is core:
+            return traced
+    return None
+
+
+def _trace_evict_host_leaf(upstream: Callable, core: Any, node: Any, *args, **kwargs):
+    """Wraps ``UnifiedTreeCore._evict_host_leaf``, with the trace only: host
+    eviction takes the end of a path, the sole copy of those tokens here."""
+    traced = _traced_prefill(core)
+    if traced is None:
+        return upstream(core, node, *args, **kwargs)
+    cache, push, tracer = traced
+    path = traced_path(cache, node)
+    result = upstream(core, node, *args, **kwargs)
+    tracer.host_evicted(
+        sid=path["sid"],
+        before=path["len"],
+        after=path["len"] - len(node.key),
+        # Whether a decode is known for the session, and how much of it that
+        # decode stored, so whether these tokens can come back.
+        tracked=node in push._routes,
+        stored_len=tracer.stored.get(path["sid"], 0),
+        # Host eviction skips the paths the pushes in flight keep locked.
+        pushes_inflight=len(push._pushes),
+        pinned=sum(p.tokens for p in push._pushes.values()),
+    )
+    return result
+
+
+def _trace_drop_subtree_no_host(
+    upstream: Callable, cache: Any, node_id: Any, *args, **kwargs
+):
+    """Wraps ``UnifiedRadixCache._drop_subtree_no_host``, with the trace
+    only: a write-back found no host room for a device leaf."""
+    traced = _traced_prefill(cache.tree_core)
+    if traced is None:
+        return upstream(cache, node_id, *args, **kwargs)
+    _, push, tracer = traced
+    path = traced_path(cache, cache.tree_core.node_by_id(node_id))
+    dropped = upstream(cache, node_id, *args, **kwargs)
+    tracer.emit(
+        "device_drop" if dropped else "device_drop_declined",
+        **path,
+        stored_len=tracer.stored.get(path["sid"], 0),
+        host_free=cache.cache_controller.mem_pool_host.available_size(),
+        pushes_inflight=len(push._pushes),
+        pinned=sum(p.tokens for p in push._pushes.values()),
+    )
+    return dropped
+
+
+def trace_patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
+    """The wrappers of core the trace adds; installed with the trace only."""
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
+
+    return (
+        (UnifiedTreeCore, "_evict_host_leaf", _trace_evict_host_leaf),
+        (UnifiedRadixCache, "_drop_subtree_no_host", _trace_drop_subtree_no_host),
+    )
 
 
 def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
@@ -683,5 +818,8 @@ def install() -> None:
     if _is_installed:
         return
     _is_installed = True
-    for owner, name, impl in _patch_targets():
+    targets = _patch_targets()
+    if tpu_envs.SGLANG_PD_OFFLOAD_TRACE.get():
+        targets += trace_patch_targets()
+    for owner, name, impl in targets:
         _wrap(owner, name, impl)

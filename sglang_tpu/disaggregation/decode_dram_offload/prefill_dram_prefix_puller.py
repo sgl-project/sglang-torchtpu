@@ -117,6 +117,7 @@ class PrefillDramPrefixPuller:
         self._swa_host_pool = ctx.swa_host_pool
         self._window_pages = ctx.window_tokens // ctx.page_size
         self._lockstep = ctx.lockstep
+        self._tracer = ctx.tracer
         # Landing pages of in-flight recalls sit outside the tree until
         # commit, so they are capped to leave host room for the prefill's own
         # backups.
@@ -176,9 +177,17 @@ class PrefillDramPrefixPuller:
                 # A refused READY: given up before any landing page is
                 # reserved, so a refusal evicts nothing from host RAM.
                 self.stats["failed"] += 1
+                self._trace("recall_done", room, pulled=False, reason="decode_refused")
                 self._abandon_pull(room)
             elif settled:
                 plan.agreed_done = bool(done)
+                self._trace(
+                    "recall_done",
+                    room,
+                    pulled=bool(done),
+                    pages=plan.num_pages,
+                    reason="" if done else "read_failed",
+                )
                 self._channel.resolve_prefix_pull(room)
             elif ready_in:
                 ready.append(room)
@@ -186,6 +195,10 @@ class PrefillDramPrefixPuller:
             self._ask_decode_for_agreed_ranges(proposals)
         if ready:
             self._start_agreed_reads(ready)
+
+    def _trace(self, event: str, room: int, **fields: Any) -> None:
+        if self._tracer is not None:
+            self._tracer.emit(event, room=room, **fields)
 
     def _local_recall_flags(self, room: int) -> List[int]:
         """[offer to take, read settled, read done, READY in] on this rank."""
@@ -215,18 +228,37 @@ class PrefillDramPrefixPuller:
         self.stats["offers"] += 1
         page = self._page_size
         tokens = len(blocks) * page
+        room = req.bootstrap_room
+        self._trace("recall_offer", room, pages=len(blocks), swa_pages=len(swa_blocks))
         # The prefill computes at least the last prompt token.
-        if not 0 < tokens <= offer_limit(req=req, page_size=page):
-            return None
-        if not self._window_fits_offer(blocks, swa_blocks):
+        if not 0 < tokens <= offer_limit(
+            req=req, page_size=page
+        ) or not self._window_fits_offer(blocks, swa_blocks):
+            self._trace(
+                "recall_decision",
+                room,
+                pages=len(blocks),
+                decision="rejected",
+                reason="offer_not_resumable",
+            )
             return None
         key = prefix_radix_key(req=req, num_tokens=tokens)
         match = self._cache.match_prefix(MatchPrefixParams(key=key))
         # Reuse the part of the prefix this engine already holds in host RAM.
         node, have, have_indices = host_backed_prefix(self._cache, key, tokens, page)
         covered = len(match.device_indices) + match.host_hit_length >= tokens
+        if self._tracer is not None:
+            self._trace(
+                "recall_eval",
+                room,
+                offered=tokens,
+                device=len(match.device_indices),
+                host=match.host_hit_length,
+                host_whole=have,
+            )
         if covered or (have >= tokens and not swa_blocks):
             self.stats["skipped_local_host"] += 1
+            self._trace("recall_decision", room, pages=len(blocks), decision="held")
             return None
         if have >= tokens:
             # The full KV is here and only the window is missing: read the
@@ -276,8 +308,22 @@ class PrefillDramPrefixPuller:
             window = min(want, self._window_pages)
             if not ok or want != -neg_want or count > budget or window > swa_budget:
                 self.stats["over_budget"] += int(bool(ok) and want == -neg_want)
+                if proposal is not None:
+                    self._trace(
+                        "recall_decision",
+                        room,
+                        pages=len(proposal.blocks),
+                        decision=(
+                            "over_budget"
+                            if ok and want == -neg_want
+                            else "ranks_disagree"
+                        ),
+                    )
                 self._channel.resolve_prefix_pull(room)
                 continue
+            self._trace(
+                "recall_decision", room, pages=want, decision="pull", first_page=first
+            )
             budget -= count
             swa_budget -= window
             have = (
@@ -322,6 +368,9 @@ class PrefillDramPrefixPuller:
         for room, (ok,) in zip(rooms, started):
             if not ok:
                 self.stats["failed"] += 1
+                self._trace(
+                    "recall_done", room, pulled=False, reason="read_not_started"
+                )
                 self._abandon_pull(room)
 
     def insert_recalled_host_prefix(self, req: Any) -> bool:
@@ -438,6 +487,7 @@ class PrefillDramPrefixPuller:
         )
         if landings is None:
             self.stats["no_memory"] += 1
+            self._trace("recall_done", room, pulled=False, reason="no_host_memory")
             self._abandon_pull(room)
             return False
         plan.new_indices, plan.swa_indices = landings

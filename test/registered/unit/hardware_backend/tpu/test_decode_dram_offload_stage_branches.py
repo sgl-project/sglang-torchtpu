@@ -242,19 +242,30 @@ class _Decode:
             self.each(lambda rank: self.receivers[rank].advance())
 
     def push(
-        self, seq, tokens, *, prefill="p", skip=(), stages=None, heads=16, salt=None
+        self,
+        seq,
+        tokens,
+        *,
+        prefill="p",
+        skip=(),
+        stages=None,
+        heads=16,
+        salt=None,
+        window_ends=(),
     ):
         """Every stage pushes its share to its hosting rank; stage zero sends
         the header to every rank. ``skip``: stages whose message is lost."""
         stages = stages or self.stages
         pages = len(tokens) // PAGE
-        window = min(pages, self.window_pages)
+        # One window after the other, as many pages as each has.
+        window = sum(min(end, self.window_pages) for end in window_ends or [pages])
         header = SimpleNamespace(
             tokens=tokens,
             extra_key=None,
             cache_salt=salt,
             stages=stages,
             window_pages=self.window_pages,
+            window_ends=list(window_ends),
         )
         for rank in range(self.ranks):
             entry = self.channels[rank].pushes.setdefault(
@@ -272,6 +283,7 @@ class _Decode:
                     # Each stage's own host page ids of the branch.
                     blocks=[1000 * stage + i for i in range(pages)],
                     swa_blocks=[5000 * (stage + 1) + i for i in range(window)],
+                    window_ends=tuple(window_ends),
                     uuid=77,
                     address=f"host{stage}",
                     swa_address=f"swa{stage}",
@@ -320,6 +332,25 @@ class TestLanding(unittest.TestCase):
                 store.match((None, None), _tokens(1, 2, 3, 4)).pages, [0, 1, 2]
             )
             self.assertEqual(store.capacity_pages, 16)
+
+    def test_announced_layouts_build_the_pools_before_the_first_push(self):
+        """The stages tell the decode their layouts at the prefill's first
+        request, with no tokens and no pages. Built at the first push, the
+        pools' allocation stalled the decode loop while it served requests."""
+        decode = _Decode(ranks=2, stages=2)
+        decode.push(0, [])
+        decode.round()
+        self.assertEqual([len(built) for built in decode.built], [1, 1])
+        for receiver in decode.receivers:
+            self.assertIsNotNone(receiver.store)
+            self.assertEqual(receiver.stats["announced"], 1)
+            self.assertFalse(receiver.has_host_landings())
+        # Nothing was read and nothing is answered.
+        self.assertEqual([c.started for c in decode.channels], [[], []])
+        self.assertEqual(decode.acks(), {})
+        decode.land(1, _tokens(1, 2, 3))
+        self.assertEqual([len(built) for built in decode.built], [1, 1])
+        self.assertEqual(decode.acks(), {"stage0": [True], "stage1": [True]})
 
     def test_a_rank_hosts_several_stages_or_none(self):
         for ranks, stages in ((4, 8), (2, 8), (4, 2), (1, 8)):
@@ -478,6 +509,42 @@ class TestSlidingWindow(unittest.TestCase):
         )
         match = decode.stores()[0].match((None, None), _tokens(1, 2, 3, 4))
         self.assertEqual((match.pages, match.window), ([0, 1, 2], [0, 1]))
+
+    def test_windows_inside_the_branch_land_with_it_and_are_offered(self):
+        """A stage brings one window after the other; each lands at the ids
+        reserved for the page it ends with, the same on every rank."""
+        decode = _Decode(ranks=2, stages=2, window_pages=2)
+        decode.land(1, _tokens(1, 2, 3, 4, 5), window_ends=[2, 4, 5])
+        _, window = decode.channels[1].started
+        # Stage 1's windows that end after 2, 4 and 5 pages, in the order the
+        # index took them: the two inside, then the end.
+        self.assertEqual(window[3], [10000 + i for i in range(6)])
+        self.assertEqual(window[4], [2, 3, 4, 5, 0, 1])
+        self.assertEqual(decode.acks(), {"stage0": [True], "stage1": [True]})
+        for store in decode.stores():
+            match = store.match((None, None), _tokens(1, 2, 9))
+            self.assertEqual((match.pages, match.window), ([0, 1], [2, 3]))
+            self.assertEqual(
+                len(store.match((None, None), _tokens(1, 2, 3, 4, 5, 6)).pages), 5
+            )
+
+    def test_a_longer_push_brings_only_the_windows_the_index_lacks(self):
+        decode = _Decode(ranks=1, stages=1, window_pages=2, budget_pages=32)
+        decode.land(1, _tokens(1, 2, 3), window_ends=[2, 3])
+        decode.channels[0].started.clear()
+        decode.land(2, _tokens(1, 2, 3, 4, 5, 6), window_ends=[2, 4, 6])
+        full, window = decode.channels[0].started
+        self.assertEqual(full[4], [3, 4, 5])
+        # Of the three windows the stage brings, the first is held.
+        self.assertEqual((window[3], len(window[4])), ([5002, 5003, 5004, 5005], 4))
+
+    def test_stages_that_bring_different_windows_are_not_landed(self):
+        decode = _Decode(ranks=2, stages=2, window_pages=2)
+        decode.push(1, _tokens(1, 2, 3, 4, 5), window_ends=[2, 5])
+        part = decode.channels[1].pushes[("p", 1)].parts[1]
+        part.window_ends = (4, 5)
+        decode.round()
+        self.assertEqual(decode.channels[1].started, [])
 
     def test_a_branch_shorter_than_a_window_brings_its_own_pages_of_it(self):
         decode = _Decode(ranks=2, stages=2, window_pages=3, budget_pages=64)

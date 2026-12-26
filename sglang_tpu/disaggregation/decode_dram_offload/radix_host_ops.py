@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import FreeComponentHostSlo
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.base import CacheTransferPhase
 from sglang.srt.mem_cache.utils import get_hash_str
+from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
 
 _FULL = ComponentType.FULL
 _SWA = ComponentType.SWA
@@ -52,10 +53,27 @@ def _path_to_root(cache: Any, node: Any) -> Iterator[Any]:
         node = node.parent
 
 
+def path_nodes(cache: Any, leaf: Any) -> List[Any]:
+    """The nodes from ``leaf`` up to, and excluding, the root."""
+    return list(_path_to_root(cache, leaf))
+
+
 def path_tokens(cache: Any, leaf: Any) -> List[int]:
     """The token ids on the path from the root to ``leaf``."""
     path = list(_path_to_root(cache, leaf))
     return [t for node in reversed(path) for t in node.key.token_ids]
+
+
+def traced_path(cache: Any, node: Any) -> Dict[str, Any]:
+    """The trace's name of the session whose path ends at ``node``, and the
+    path's length in tokens (offload_trace.py). The node must be in the tree."""
+    path = list(_path_to_root(cache, node))
+    head: List[int] = []
+    for part in reversed(path):
+        if len(head) >= offload_trace.SID_TOKENS:
+            break
+        head.extend(part.key.token_ids[: offload_trace.SID_TOKENS - len(head)])
+    return {"sid": offload_trace.sid(head), "len": sum(len(n.key) for n in path)}
 
 
 def host_page_ids(host_pool: Any, indices: Any) -> List[int]:

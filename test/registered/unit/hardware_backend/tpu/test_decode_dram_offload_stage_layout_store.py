@@ -66,6 +66,9 @@ def _check(test, store, open_landings=()):
     )
     window_ids = [i for n in nodes for i in (n.window or ())]
     window_ids += [i for landing in open_landings for i in (landing.window or ())]
+    window_ids += [
+        i for landing in open_landings for _, ids in landing.checkpoints for i in ids
+    ]
     test.assertEqual(len(window_ids), len(set(window_ids)))
     if store.window_pages:
         test.assertEqual(len(window_ids), store.used_windows * store.window_pages)
@@ -201,6 +204,73 @@ class TestSlidingWindows(unittest.TestCase):
         self.assertIsNone(store.match("s", _tokens(1, 2, 9)))
         match = store.match("s", _tokens(1, 2, 3, 4))
         self.assertEqual((match.pages, match.window), ([0, 1, 2], [0, 1]))
+
+    def test_windows_inside_a_branch_let_a_request_that_parts_from_it_resume(self):
+        """A push can bring the windows that end inside its branch. A request
+        that shares only the beginning resumes at the last of them it
+        shares, where a branch with one window, at its end, gave nothing."""
+        store = self._store(pages=8, windows=4)
+        landing = store.reserve(
+            "s", _tokens(1, 2, 3, 4, 5), with_window=True, window_ends=[2, 4]
+        )
+        self.assertEqual(landing.window, [0, 1])
+        self.assertEqual(landing.checkpoints, [(2, [2, 3]), (4, [4, 5])])
+        _check(self, store, [landing])
+        # Not offered before the reads settled.
+        self.assertIsNone(store.match("s", _tokens(1, 2, 9)))
+        store.commit(landing)
+        _check(self, store)
+        match = store.match("s", _tokens(1, 2, 9))
+        self.assertEqual((match.pages, match.window), ([0, 1], [2, 3]))
+        match = store.match("s", _tokens(1, 2, 3, 4, 9))
+        self.assertEqual((match.pages, match.window), ([0, 1, 2, 3], [4, 5]))
+        # Between two windows: back to the one before.
+        self.assertEqual(store.match("s", _tokens(1, 2, 3, 9)).pages, [0, 1])
+        self.assertEqual(len(store.match("s", _tokens(1, 2, 3, 4, 5, 6)).pages), 5)
+
+    def test_windows_inside_are_taken_only_from_free_ids_and_once(self):
+        store = self._store(pages=8, windows=2)
+        # One window id pair for the end, one left: the first inside window.
+        landing = store.reserve(
+            "s", _tokens(1, 2, 3, 4, 5), with_window=True, window_ends=[2, 4]
+        )
+        self.assertEqual(landing.checkpoints, [(2, [2, 3])])
+        store.commit(landing)
+        self.assertEqual(store.stats["evicted_pages"], 0)
+        # A longer push of the branch brings no window the index has, and
+        # ends before a window's worth of pages or past the branch are not
+        # windows inside it.
+        store = self._store(pages=8, windows=4)
+        _land(store, "s", _tokens(1, 2, 3), with_window=True, window_ends=[2])
+        longer = store.reserve(
+            "s", _tokens(1, 2, 3, 4), with_window=True, window_ends=[1, 2, 4, 9]
+        )
+        self.assertEqual((longer.checkpoints, longer.new_pages), ([], [3]))
+        store.commit(longer)
+        _check(self, store)
+
+    def test_a_failed_landing_gives_its_inside_windows_back(self):
+        store = self._store(pages=8, windows=4)
+        landing = store.reserve(
+            "s", _tokens(1, 2, 3, 4), with_window=True, window_ends=[2]
+        )
+        self.assertEqual(store.used_windows, 2)
+        store.abort(landing)
+        self.assertEqual((store.used_windows, store.used_pages), (0, 0))
+        again = _land(
+            store, "s", _tokens(1, 2, 3, 4), with_window=True, window_ends=[2]
+        )
+        self.assertEqual(len(again.checkpoints), 1)
+        _check(self, store)
+
+    def test_eviction_stops_at_a_window_inside_the_branch(self):
+        store = self._store(pages=4, windows=4)
+        _land(store, "s", _tokens(1, 2, 3, 4), with_window=True, window_ends=[2])
+        # Room for two pages of another branch: the end of the first goes,
+        # its beginning stays resumable.
+        _land(store, "s", _tokens(7, 8), with_window=True)
+        self.assertEqual(store.match("s", _tokens(1, 2, 3, 4, 5)).pages, [0, 1])
+        _check(self, store)
 
     def test_successive_lengths_each_keep_their_window(self):
         store = self._store()

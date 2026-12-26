@@ -11,6 +11,7 @@ from typing import Any, Dict, List
 import torch.distributed as dist
 
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+from sglang_tpu.disaggregation.decode_dram_offload import offload_trace
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     deepest_host_backed_path,
     lock_host_path,
@@ -61,7 +62,24 @@ class DecodeDramPrefixOfferer:
             window_tokens=ctx.window_tokens,
             page_size=ctx.page_size,
         )
-        if not ctx.lockstep.agree([len(pages or ()), len(swa_pages)]) or not pages:
+        agreed = ctx.lockstep.agree([len(pages or ()), len(swa_pages)])
+        if ctx.tracer is not None:
+            ctx.tracer.emit(
+                "store_offer",
+                room=req.bootstrap_room,
+                sid=offload_trace.sid(req.origin_input_ids),
+                prompt=len(req.origin_input_ids),
+                offered_pages=len(pages or ()) if agreed else 0,
+                reason=(
+                    "ranks_disagree"
+                    if not agreed
+                    else ""
+                    if pages
+                    else "no_whole_host_prefix_with_window"
+                ),
+                host_hit=match.host_hit_length,
+            )
+        if not agreed or not pages:
             return
         # The prefill reads pages of every node of the path.
         self.offers[req.bootstrap_room] = lock_host_path(ctx.cache, node)

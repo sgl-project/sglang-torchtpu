@@ -29,7 +29,7 @@ from __future__ import annotations
 import hashlib
 import struct
 from dataclasses import dataclass, field
-from typing import Dict, Hashable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Hashable, List, Optional, Sequence, Tuple
 
 # Arbitrary: full pages the store holds per page of sliding window, i.e. a
 # stored branch is taken to be this many windows long. A fixed share of the
@@ -130,6 +130,8 @@ class _Page:
     pins: int = 0
     # Reserved for a landing whose reads have not settled: not offered.
     landing: bool = False
+    # A landing in flight brings the window that ends with this page.
+    window_landing: bool = False
 
 
 @dataclass
@@ -144,6 +146,11 @@ class Landing:
     new_pages: List[int]
     window: Optional[List[int]]
     _new_nodes: List[_Page] = field(default_factory=list)
+    # Windows that end inside the branch, after so many pages each, with the
+    # ids reserved for them: where a request that shares only the beginning
+    # of the branch can resume.
+    checkpoints: List[Tuple[int, List[int]]] = field(default_factory=list)
+    _checkpoint_nodes: List[_Page] = field(default_factory=list)
 
 
 @dataclass
@@ -197,6 +204,8 @@ class StageLayoutStore:
         # Paths pinned now, by an offer or a landing.
         self._open_pins = 0
         self._clock = 0
+        # With a trace: called with every page about to be evicted.
+        self.on_evict: Optional[Callable[[_Page], None]] = None
         self.stats = dict.fromkeys(
             (
                 "landed",
@@ -242,12 +251,21 @@ class StageLayoutStore:
     # ----- landing ---------------------------------------------------------------
 
     def reserve(
-        self, scope: Hashable, tokens: Sequence[int], *, with_window: bool = False
+        self,
+        scope: Hashable,
+        tokens: Sequence[int],
+        *,
+        with_window: bool = False,
+        window_ends: Sequence[int] = (),
     ) -> Optional[Landing]:
         """Reserve pages for a pushed branch of whole pages, evicting the
         least recently used branches for room. None, with nothing changed
         beyond evictions, when the branch brings nothing new, when it meets a
-        landing in flight, or when room cannot be made."""
+        landing in flight, or when room cannot be made.
+
+        ``window_ends``: page counts inside the branch at which the push also
+        brings a window. Each is reserved while window ids are free and the
+        page has none; nothing is evicted for them."""
         if with_window and not self.window_pages:
             raise ValueError("this store holds no sliding windows")
         digests = _page_digests(scope, tokens, self.page_size)
@@ -301,13 +319,28 @@ class StageLayoutStore:
         end = parent
         # Pinned until the landing commits or aborts.
         self._pin(end)
-        return Landing(
+        landing = Landing(
             end=end,
             first_new_page=held,
             new_pages=new_pages,
             window=self._windows.take(self.window_pages) if want_window else None,
             _new_nodes=new_nodes,
         )
+        nodes = path + new_nodes
+        for count in window_ends if with_window else ():
+            if not self.window_pages <= count < len(nodes):
+                continue
+            node = nodes[count - 1]
+            if (
+                node.window is not None
+                or node.window_landing
+                or self._windows.free() < self.window_pages
+            ):
+                continue
+            node.window_landing = True
+            landing.checkpoints.append((count, self._windows.take(self.window_pages)))
+            landing._checkpoint_nodes.append(node)
+        return landing
 
     def holds(
         self, scope: Hashable, tokens: Sequence[int], *, with_window: bool = False
@@ -328,6 +361,8 @@ class StageLayoutStore:
             node.landing = False
         if landing.window is not None:
             landing.end.window = landing.window
+        for node, (_, ids) in zip(landing._checkpoint_nodes, landing.checkpoints):
+            node.window, node.window_landing = ids, False
         self._unpin(landing.end)
         self._touch(landing.end)
         self.stats["landed"] += 1
@@ -337,6 +372,9 @@ class StageLayoutStore:
     def abort(self, landing: Landing) -> None:
         """A read failed on some rank: give the reserved pages back."""
         self._unpin(landing.end)
+        for node, (_, ids) in zip(landing._checkpoint_nodes, landing.checkpoints):
+            node.window_landing = False
+            self._windows.give(ids)
         for node in reversed(landing._new_nodes):
             self._drop(node)
         if landing.window is not None:
@@ -367,6 +405,27 @@ class StageLayoutStore:
             pages=[node.page_id for node in path],
             # A branch shorter than a window holds only its own pages of it.
             window=list(path[-1].window or ())[: len(path)],
+        )
+
+    def explain(self, scope: Hashable, tokens: Sequence[int]) -> Dict[str, int]:
+        """For the trace, changing nothing: how many leading pages of
+        ``tokens`` are stored, how many more are landing, and the longest
+        stored prefix that ends with a window (all of it without windows)."""
+        level = self._roots.get(_root_digest(scope), {})
+        stored = landing = resumable = 0
+        for digest in _page_digests(scope, tokens, self.page_size):
+            node = level.get(digest)
+            if node is None:
+                break
+            if node.landing or landing:
+                landing += 1
+            else:
+                stored += 1
+                if not self.window_pages or node.window is not None:
+                    resumable = stored
+            level = node.children
+        return dict(
+            stored_pages=stored, landing_pages=landing, resumable_pages=resumable
         )
 
     def pin(self, match: Match) -> None:
@@ -447,6 +506,8 @@ class StageLayoutStore:
                 parent = node.parent
                 self.stats["evicted_pages"] += 1
                 self.stats["evicted_windows"] += node.window is not None
+                if self.on_evict is not None:
+                    self.on_evict(node)
                 self._drop(node)
                 if (
                     not self.window_pages
