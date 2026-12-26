@@ -268,7 +268,9 @@ class TpuSchedulerExtension(SchedulerExtension):
                     make_defer_prefill_adder_class,
                 )
 
-                return make_defer_prefill_adder_class(adder_cls), {}
+                return make_defer_prefill_adder_class(adder_cls), {
+                    "tpu_chunked_req": chunked_req,
+                }
             return adder_cls, {}
         from sglang_tpu.pp_chunk_scheduler import (
             TpuPipelinePrefillAdder,

@@ -135,6 +135,27 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_HICACHE_COMPRESS_THREADS",
         "SGLANG_TPU_HICACHE_COMPRESS_ORDERED_SLOTS",
         "SGLANG_TPU_HICACHE_COMPRESS_MAX_WAVE",
+        # Host-side single-host P90-P50 interactivity Band-Pass pacing knobs
+        # (scheduler-only; none affect compiled TPU graphs).
+        "SGLANG_TPU_SINGLEHOST_P90_SHADOW",
+        "SGLANG_TPU_SINGLEHOST_SHADOW_LOG_EVERY_STEPS",
+        "SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS",
+        "SGLANG_TPU_SINGLEHOST_ISO_T_MID_MS",
+        "SGLANG_TPU_SINGLEHOST_ISO_T_HARD_MS",
+        "SGLANG_TPU_SINGLEHOST_ISO_MAX_WAIT_STEPS",
+        "SGLANG_TPU_SINGLEHOST_ISO_AGED_CADENCE_STEPS",
+        "SGLANG_TPU_SINGLEHOST_ISO_QUEUE_SLOPE_MS",
+        "SGLANG_TPU_SINGLEHOST_ISO_SLACK_ALPHA",
+        "SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U",
+        "SGLANG_TPU_SINGLEHOST_STRATZ_MIN_BS",
+        "SGLANG_TPU_SINGLEHOST_STRATZ_REFILL_MIN_MS",
+        "SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE",
+        "SGLANG_TPU_SINGLEHOST_KILL_SWITCH",
+        "SGLANG_TPU_SINGLEHOST_DEC_KV_MS_PER_MTOK",
+        "SGLANG_TPU_SINGLEHOST_DEC_SCALE",
+        "SGLANG_TPU_SINGLEHOST_DEC_LINEAR_COEFFS",
+        "SGLANG_TPU_SINGLEHOST_PRE_SCALE",
+        "SGLANG_TPU_SINGLEHOST_PRE_ATTN_MS_PER_PAIR",
         # The MiniMax-H3 DiT megakernel (multimodal_gen/minimax_h3/megakernel/hook.py):
         # its op runs eagerly (torch.compile is refused with it), and torch_tpu
         # keys the op's executable by its program, not by these flags.

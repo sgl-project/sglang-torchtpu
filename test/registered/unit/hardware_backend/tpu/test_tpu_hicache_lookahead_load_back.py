@@ -1468,9 +1468,10 @@ class TestHiCacheReadinessDeferGate:
             (0, 0, 512, {}, 10, False, True, None, 10, True, False),
             # Below min_running_bs (6) -> never defers so decode stays saturated.
             (1, 512, 0, {}, 4, False, False, None, 10, False, False),
-            # Active chunked_req already in can_run_list -> waiting_queue req needing
-            # host load splits the pack cleanly instead of stalling chunked_req's batch.
-            (0, 0, 512, {}, 10, True, True, None, 10, True, False),
+            # Active chunked_req already in can_run_list -> never defer so
+            # PrefillChunkSharer co-packing is preserved instead of stranding
+            # tiny 1024-token micro-chunks.
+            (0, 0, 512, {}, 10, True, True, None, 10, False, False),
             # Step-epoch cap (128) expired -> falls back to synchronous admission.
             (1, 512, 0, {}, 10, False, False, 10, 138, False, False),
         ],
@@ -1481,7 +1482,7 @@ class TestHiCacheReadinessDeferGate:
             "unstarted_head_starts_and_flushes_load_queue",
             "second_req_splits_pack",
             "below_min_bs_bypasses_defer",
-            "chunked_req_in_batch_splits_host_load",
+            "chunked_req_in_batch_preserves_copack",
             "step_cap_expires_to_fallback",
         ],
     )

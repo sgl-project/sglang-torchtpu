@@ -852,13 +852,22 @@ def make_defer_prefill_adder_class(adder_cls: type) -> type:
 
     class _TpuHiCacheDeferPrefillAdder(adder_cls):
         def __init__(self, *args, tpu_chunked_req=None, **kwargs):
-            del tpu_chunked_req
+            self._tpu_chunked_req = tpu_chunked_req
             super().__init__(*args, **kwargs)
 
         def should_defer(self, req) -> bool:
             if super().should_defer(req):
                 return True
             if not tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK.get():
+                return False
+            # Never defer waiting_queue candidates while a chunked_req is active:
+            # PrefillChunkSharer (prefill_chunk_share_min_tokens) deliberately
+            # shrinks chunked_req down to ~1024 tokens expecting the head waiting
+            # request to co-pack into the remaining 8192-token bucket; splitting
+            # here strands 1024-token micro-chunks padded to the 4096 bucket and
+            # starves waiting_queue until defer_cap_fallback.
+            if self._tpu_chunked_req is not None:
+                req._tpu_defer_awaiting_ack = False
                 return False
             max_steps = int(tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS.get())
             if max_steps <= 0:
