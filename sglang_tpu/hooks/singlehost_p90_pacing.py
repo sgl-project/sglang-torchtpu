@@ -198,6 +198,7 @@ class SingleHostP90Config:
     iso_srpt_ref_tokens: int = 8192
     iso_hbm_bonus: float = 0.0
     iso_cache_ratio_bonus: float = 0.0
+    iso_copack_filter: bool = False
     stratz_duty_u: float = 0.0
     stratz_min_bs: int = 6
     stratz_refill_min_ms: float = 180.0
@@ -245,6 +246,7 @@ class SingleHostP90Config:
             iso_cache_ratio_bonus=max(
                 0.0, float(envs.SGLANG_TPU_SINGLEHOST_ISO_CACHE_RATIO_BONUS.get())
             ),
+            iso_copack_filter=bool(envs.SGLANG_TPU_SINGLEHOST_ISO_COPACK_FILTER.get()),
             stratz_duty_u=max(
                 0.0, float(envs.SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U.get())
             ),
@@ -1390,13 +1392,12 @@ def make_iso_prefill_pacer(
             else:
                 chosen, used_aged_override = [], False
 
-            # Split unready L2-host co-packers out before PrefillChunkSharer
-            # computes continuing_chunk_limit so chunked_req runs full chunks
-            # without synchronous H2D stalls while post-build lookahead
-            # prefetches the deferred L2 requests behind this forward.
+            # Optional opt-in co-pack filter: split unready L2-host co-packers
+            # out before PrefillChunkSharer computes continuing_chunk_limit.
+            # Off by default to preserve v4 co-packing unchanged.
             ready_chosen = chosen
             deferred_l2: list[Any] = []
-            if chosen:
+            if cfg.iso_copack_filter and chosen:
                 from sglang_tpu.hooks.hicache_lookahead_load_back import (
                     filter_ready_copack_candidates,
                 )
@@ -1496,9 +1497,12 @@ def make_iso_prefill_pacer(
                     )
 
                 # Scope PrefillChunkSharer to the Iso-approved ready co-packers
-                # so it never shrinks chunked_req to a stranded 1,024-token
-                # micro-chunk for waiting requests that co_pack_cap will block.
-                if policy is not None and hasattr(policy, "continuing_chunk_limit"):
+                # only when iso_copack_filter is explicitly enabled.
+                if (
+                    cfg.iso_copack_filter
+                    and policy is not None
+                    and hasattr(policy, "continuing_chunk_limit")
+                ):
                     orig_chunk_limit = policy.continuing_chunk_limit
                     allowed_copack = probes + ready_chosen
 

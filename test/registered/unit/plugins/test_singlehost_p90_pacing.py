@@ -1452,7 +1452,12 @@ def test_stratz_physics_scaled_refill_floor_under_iso_bandpass(
 def test_chunked_req_scopes_continuing_chunk_limit_and_splits_unready_l2(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    cfg = SingleHostP90Config(iso_t_hi_ms=15.0, iso_t_mid_ms=14.0, iso_t_hard_ms=17.0)
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=15.0,
+        iso_t_mid_ms=14.0,
+        iso_t_hard_ms=17.0,
+        iso_copack_filter=True,
+    )
     pacer = make_iso_prefill_pacer(cfg)
 
     # Case 1: Iso rejects all waiting co-packers -> continuing_chunk_limit
@@ -1746,6 +1751,7 @@ def test_chunked_req_filters_long_uncached_and_backfills_ready_after_l2_split(
         iso_srpt_ref_tokens=8192,
         iso_hbm_bonus=0.2,
         iso_cache_ratio_bonus=0.8,
+        iso_copack_filter=True,
     )
     pacer = make_iso_prefill_pacer(cfg)
     running = _make_batch([_make_req(f"r{i}", 100_000) for i in range(4)])
@@ -1824,5 +1830,42 @@ def test_compile_cache_ignores_srpt_hbm_cache_ratio_env_knobs():
         "SGLANG_TPU_SINGLEHOST_ISO_SRPT_REF_TOKENS",
         "SGLANG_TPU_SINGLEHOST_ISO_HBM_BONUS",
         "SGLANG_TPU_SINGLEHOST_ISO_CACHE_RATIO_BONUS",
+        "SGLANG_TPU_SINGLEHOST_ISO_COPACK_FILTER",
     ):
         assert name in compile_cache._ENV_FIELDS_NOT_KEYED
+
+
+def test_chunked_req_default_preserves_v4_unscoped_copack():
+    cfg = SingleHostP90Config(iso_t_hi_ms=15.0, iso_t_mid_ms=14.0, iso_t_hard_ms=17.0)
+    assert cfg.iso_copack_filter is False
+    pacer = make_iso_prefill_pacer(cfg)
+    running_heavy = _make_batch([_make_req(f"r{i}", 260_000) for i in range(6)])
+    chunked = _make_req("chunk_cold", 150_000)
+    w_big = _make_req("w_big", 750_000)
+    seen: list[list[str]] = []
+
+    class _FakePolicy:
+        def continuing_chunk_limit(
+            self, c_req, waiting_queue, budget, page_size, *, processed_tokens=0
+        ):
+            seen.append([r.rid for r in waiting_queue])
+            return 1024
+
+    sched = _make_scheduler(
+        max_running_requests=22,
+        waiting=[w_big],
+        running_batch=running_heavy,
+        chunked_req=chunked,
+        policy=_FakePolicy(),
+    )
+
+    def orig_prefill(s, prefill_delayer_single_pass=None, running_batch=None):
+        lim = s.policy.continuing_chunk_limit(
+            chunked, s.waiting_queue, 8192, 256, processed_tokens=0
+        )
+        assert lim == 1024
+        return _make_batch([chunked], is_extend=True), running_batch
+
+    pacer(orig_prefill, sched, None, running_heavy)
+    assert seen == [["w_big"]]
+    assert sched._tpu_lookahead_priority_reqs == ()

@@ -1297,6 +1297,12 @@ class TpuEnvs:
     # conversations cycling ahead of cold 0%-hit prompts. 0.0 (default) off.
     SGLANG_TPU_SINGLEHOST_ISO_CACHE_RATIO_BONUS = EnvFloat(0.0)
 
+    # Opt-in co-pack filter on continuing ``chunked_req`` passes: when enabled,
+    # splits unready Host-L2 co-packers into lookahead priority and scopes
+    # ``PrefillChunkSharer.continuing_chunk_limit`` to Iso-approved ready
+    # candidates. False (default) preserves v4 co-packing behavior unchanged.
+    SGLANG_TPU_SINGLEHOST_ISO_COPACK_FILTER = EnvBool(False)
+
     # Stage 2 Strategy Z deterministic prefill duty ratio u in (0, 0.85]
     # (e.g. 0.20 arms decode debt = T_hat_pre * (1 - u) / u using purely
     # deterministic analytical T_hat_pre and T_hat_dec). 0.0 (default) keeps
