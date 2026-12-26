@@ -57,6 +57,8 @@ def _make_req(
         prefix_len=prefix_len,
         extend_len=extend_len,
         extend_input_len=extend_len,
+        extra_key=None,
+        cache_salt=None,
     )
 
 
@@ -1562,3 +1564,265 @@ def test_rank_lookahead_candidates_aligns_with_iso_and_is_tp_deterministic():
     assert ranked_r0[0].rid == "w_mid"
     assert ranked_r0[-1].rid == "w_huge"
     assert set(r.rid for r in ranked_r0) == {"w_huge", "w_fit", "w_mid"}
+
+
+def test_score_iso_candidate_srpt_hbm_and_cache_ratio_bonuses():
+    base = p90_mod.score_iso_candidate(
+        age_steps=50,
+        max_wait_steps=1500,
+        t_after_ms=16.0,
+        t_mid_ms=15.5,
+        alpha=0.15,
+    )
+    zero_bonus = p90_mod.score_iso_candidate(
+        age_steps=50,
+        max_wait_steps=1500,
+        t_after_ms=16.0,
+        t_mid_ms=15.5,
+        alpha=0.15,
+        uncached_tokens=1500,
+        srpt_weight=0.0,
+        is_hbm_ready=True,
+        hbm_bonus=0.0,
+        hit_ratio=0.99,
+        cache_ratio_bonus=0.0,
+    )
+    assert base == pytest.approx(zero_bonus)
+
+    # Warm deep HBM continuation (1.5k uncached, 99.5% hit) beats warm L2,
+    # which beats shallow cold 0%-hit prompt (30k uncached), despite a slightly
+    # larger step-time delta.
+    s_hbm = p90_mod.score_iso_candidate(
+        age_steps=40,
+        max_wait_steps=1500,
+        t_after_ms=16.3,
+        t_mid_ms=15.5,
+        alpha=0.15,
+        uncached_tokens=1500,
+        srpt_weight=1.2,
+        srpt_ref_tokens=8192,
+        is_hbm_ready=True,
+        hbm_bonus=0.6,
+        hit_ratio=0.995,
+        cache_ratio_bonus=0.8,
+    )
+    s_l2 = p90_mod.score_iso_candidate(
+        age_steps=40,
+        max_wait_steps=1500,
+        t_after_ms=16.3,
+        t_mid_ms=15.5,
+        alpha=0.15,
+        uncached_tokens=1500,
+        srpt_weight=1.2,
+        srpt_ref_tokens=8192,
+        is_hbm_ready=False,
+        hbm_bonus=0.6,
+        hit_ratio=0.995,
+        cache_ratio_bonus=0.8,
+    )
+    s_cold = p90_mod.score_iso_candidate(
+        age_steps=100,
+        max_wait_steps=1500,
+        t_after_ms=15.8,
+        t_mid_ms=15.5,
+        alpha=0.15,
+        uncached_tokens=30_000,
+        srpt_weight=1.2,
+        srpt_ref_tokens=8192,
+        is_hbm_ready=False,
+        hbm_bonus=0.6,
+        hit_ratio=0.0,
+        cache_ratio_bonus=0.8,
+    )
+    assert s_hbm > s_l2 > s_cold
+
+    # Once aged well past max_wait_steps, the cold prompt overtakes fresh warm HBM.
+    s_cold_aged = p90_mod.score_iso_candidate(
+        age_steps=4000,
+        max_wait_steps=1500,
+        t_after_ms=15.8,
+        t_mid_ms=15.5,
+        alpha=0.15,
+        uncached_tokens=30_000,
+        srpt_weight=1.2,
+        srpt_ref_tokens=8192,
+        is_hbm_ready=False,
+        hbm_bonus=0.6,
+        hit_ratio=0.0,
+        cache_ratio_bonus=0.8,
+    )
+    assert s_cold_aged > s_hbm
+
+
+def _make_fake_match_cache(hits_by_len: dict[int, tuple[int, int]]):
+    """Fake tree_cache keyed by prompt length returning (device_hit, host_hit)."""
+
+    class _FakeTreeCache:
+        disable = False
+        page_size = 256
+        is_eagle = False
+
+        def window_reprefill_tail_tokens(self, req):
+            return 0
+
+        def match_prefix(self, params):
+            seq_len = len(params.key.token_ids)
+            dev_hit, host_hit = hits_by_len.get(seq_len, (0, 0))
+            return SimpleNamespace(
+                device_prefix_len=dev_hit,
+                host_hit_length=host_hit,
+                window_host_hit_lengths={},
+            )
+
+    return _FakeTreeCache()
+
+
+def test_cache_aware_iso_prefers_warm_hbm_over_cold_and_aligns_lookahead():
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=17.5,
+        iso_t_mid_ms=15.5,
+        iso_t_hard_ms=19.0,
+        iso_max_wait_steps=1500,
+        iso_srpt_weight=1.2,
+        iso_srpt_ref_tokens=8192,
+        iso_hbm_bonus=0.6,
+        iso_cache_ratio_bonus=0.8,
+    )
+    running = _make_batch([_make_req(f"r{i}", 180_000) for i in range(6)])
+    w_cold = _make_req("w_cold", 30_000)
+    w_l2 = _make_req("w_l2", 200_000)
+    w_hbm = _make_req("w_hbm", 201_000)
+
+    cache = _make_fake_match_cache(
+        {
+            30_000: (0, 0),
+            200_000: (0, 198_500),
+            201_000: (199_500, 0),
+        }
+    )
+    sched_r0 = _make_scheduler(
+        max_running_requests=22,
+        waiting=[w_cold, w_l2, w_hbm],
+        running_batch=running,
+        tree_cache=cache,
+        tp_rank=0,
+    )
+    sched_r7 = _make_scheduler(
+        max_running_requests=22,
+        waiting=[w_cold, w_l2, w_hbm],
+        running_batch=running,
+        tree_cache=cache,
+        tp_rank=7,
+    )
+
+    ranked_r0 = p90_mod.rank_lookahead_candidates(sched_r0, running, config=cfg)
+    ranked_r7 = p90_mod.rank_lookahead_candidates(sched_r7, running, config=cfg)
+    assert ranked_r0 is not None and ranked_r7 is not None
+    assert [r.rid for r in ranked_r0] == [r.rid for r in ranked_r7]
+    # Warm HBM first, warm L2 second (prefetched ahead of cold!), cold last.
+    assert [r.rid for r in ranked_r0] == ["w_hbm", "w_l2", "w_cold"]
+
+    pacer = make_iso_prefill_pacer(cfg)
+    admitted_order: list[str] = []
+
+    def orig_prefill(s, prefill_delayer_single_pass=None, running_batch=None):
+        admitted_order.extend(r.rid for r in s.waiting_queue)
+        first = s.waiting_queue.pop(0)
+        return _make_batch([first], is_extend=True), running_batch
+
+    pacer(orig_prefill, sched_r0, None, running)
+    assert admitted_order[:2] == ["w_hbm", "w_l2"]
+
+
+def test_chunked_req_filters_long_uncached_and_backfills_ready_after_l2_split(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=17.5,
+        iso_t_mid_ms=15.5,
+        iso_t_hard_ms=19.0,
+        iso_max_wait_steps=100,
+        iso_srpt_weight=1.2,
+        iso_srpt_ref_tokens=8192,
+        iso_hbm_bonus=0.2,
+        iso_cache_ratio_bonus=0.8,
+    )
+    pacer = make_iso_prefill_pacer(cfg)
+    running = _make_batch([_make_req(f"r{i}", 100_000) for i in range(4)])
+
+    # chunked_req has 20,000 uncached tokens remaining.
+    chunked = _make_req("chunk_cold", 100_000)
+    chunked.prefix_len = 80_000
+    chunked.full_untruncated_fill_ids = chunked.origin_input_ids
+
+    # w_too_long (40k uncached >= 20k) cannot join PrefillChunkSharer even if aged;
+    # w_l2_aged is aged in L2 (selected first, then split to lookahead priority);
+    # w_hbm_ready is HBM-resident with 1.5k uncached and must backfill!
+    w_too_long = _make_req("w_too_long", 40_000)
+    w_l2_aged = _make_req("w_l2_aged", 150_000)
+    w_hbm_ready = _make_req("w_hbm_ready", 151_000)
+
+    cache = _make_fake_match_cache(
+        {
+            40_000: (0, 0),
+            150_000: (0, 148_500),
+            151_000: (149_500, 0),
+        }
+    )
+
+    seen_limit_queues: list[list[str]] = []
+
+    class _FakePolicy:
+        def continuing_chunk_limit(
+            self, c_req, waiting_queue, budget, page_size, *, processed_tokens=0
+        ):
+            seen_limit_queues.append([r.rid for r in waiting_queue])
+            return 1024
+
+    # Only 1 co-pack slot beyond running(4) + chunked(1) -> max_running=6.
+    sched = _make_scheduler(
+        max_running_requests=6,
+        waiting=[w_too_long, w_l2_aged, w_hbm_ready],
+        running_batch=running,
+        chunked_req=chunked,
+        tree_cache=cache,
+        policy=_FakePolicy(),
+    )
+    # Age w_too_long and w_l2_aged so w_l2_aged wins the initial 1-slot pick
+    # (while w_too_long is filtered out because uncached 40k >= chunked_rem 20k).
+    state = p90_mod._get_state(sched)
+    state.decode_steps = 80
+    state.req_first_seen_step["w_too_long"] = 0
+    state.req_first_seen_step["w_l2_aged"] = 0
+    state.req_first_seen_step["w_hbm_ready"] = 80
+
+    monkeypatch.setattr(
+        "sglang_tpu.hooks.hicache_lookahead_load_back.filter_ready_copack_candidates",
+        lambda s, cands, running_bs: (
+            [r for r in cands if r.rid != "w_l2_aged"],
+            [r for r in cands if r.rid == "w_l2_aged"],
+        ),
+    )
+
+    def orig_prefill(s, prefill_delayer_single_pass=None, running_batch=None):
+        lim = s.policy.continuing_chunk_limit(
+            chunked, s.waiting_queue, 8192, 256, processed_tokens=0
+        )
+        assert lim == 1024
+        return _make_batch([chunked, w_hbm_ready], is_extend=True), running_batch
+
+    pacer(orig_prefill, sched, None, running)
+    assert seen_limit_queues == [["w_hbm_ready"]]
+    assert [r.rid for r in sched._tpu_lookahead_priority_reqs] == ["w_l2_aged"]
+
+
+def test_compile_cache_ignores_srpt_hbm_cache_ratio_env_knobs():
+    from sglang_tpu import compile_cache
+
+    for name in (
+        "SGLANG_TPU_SINGLEHOST_ISO_SRPT_WEIGHT",
+        "SGLANG_TPU_SINGLEHOST_ISO_SRPT_REF_TOKENS",
+        "SGLANG_TPU_SINGLEHOST_ISO_HBM_BONUS",
+        "SGLANG_TPU_SINGLEHOST_ISO_CACHE_RATIO_BONUS",
+    ):
+        assert name in compile_cache._ENV_FIELDS_NOT_KEYED

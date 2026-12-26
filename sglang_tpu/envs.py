@@ -1275,6 +1275,28 @@ class TpuEnvs:
     # score (age_steps / max_wait_steps - alpha * step_time_cost_ms).
     SGLANG_TPU_SINGLEHOST_ISO_SLACK_ALPHA = EnvFloat(0.15)
 
+    # Weight on deterministic SRPT (Shortest-Remaining-Prefill-Time) term
+    # ``srpt_weight / (1 + uncached_tokens / srpt_ref_tokens)`` in Iso
+    # candidate scoring. Prioritizes warm short-extend continuations ahead of
+    # cold multi-chunk prompts while ``iso_max_wait_steps`` bounds tail TTFT.
+    # 0.0 (default) disables cache-aware SRPT scoring.
+    SGLANG_TPU_SINGLEHOST_ISO_SRPT_WEIGHT = EnvFloat(0.0)
+
+    # Reference prefill chunk size (tokens) normalizing ``uncached_tokens`` in
+    # the SRPT scoring term (default 8192 = chunked_prefill_size).
+    SGLANG_TPU_SINGLEHOST_ISO_SRPT_REF_TOKENS = EnvInt(8192)
+
+    # Additive priority bonus for waiting candidates whose matched prefix is
+    # already resident in HBM L1 (``device_hit > 0`` and zero Host L2 load),
+    # preventing HBM L1 LRU eviction and eliminating synchronous H2D stalls.
+    # 0.0 (default) disables the HBM residency bonus.
+    SGLANG_TPU_SINGLEHOST_ISO_HBM_BONUS = EnvFloat(0.0)
+
+    # Additive priority bonus scaled by matched prefix hit ratio in ``[0, 1]``
+    # (``(device_hit + host_hit) / seq_len``), keeping deep multi-turn
+    # conversations cycling ahead of cold 0%-hit prompts. 0.0 (default) off.
+    SGLANG_TPU_SINGLEHOST_ISO_CACHE_RATIO_BONUS = EnvFloat(0.0)
+
     # Stage 2 Strategy Z deterministic prefill duty ratio u in (0, 0.85]
     # (e.g. 0.20 arms decode debt = T_hat_pre * (1 - u) / u using purely
     # deterministic analytical T_hat_pre and T_hat_dec). 0.0 (default) keeps

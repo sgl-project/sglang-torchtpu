@@ -51,7 +51,7 @@ import math
 import zlib
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Sequence
+from typing import Any, Callable, Iterator, NamedTuple, Sequence
 
 from sglang.srt.plugins.hook_registry import HookType
 from sglang_tpu.envs import envs
@@ -194,6 +194,10 @@ class SingleHostP90Config:
     iso_aged_cadence_steps: int = 12
     iso_queue_slope_ms: float = 0.025
     iso_slack_alpha: float = 0.15
+    iso_srpt_weight: float = 0.0
+    iso_srpt_ref_tokens: int = 8192
+    iso_hbm_bonus: float = 0.0
+    iso_cache_ratio_bonus: float = 0.0
     stratz_duty_u: float = 0.0
     stratz_min_bs: int = 6
     stratz_refill_min_ms: float = 180.0
@@ -228,6 +232,18 @@ class SingleHostP90Config:
             ),
             iso_slack_alpha=max(
                 0.0, float(envs.SGLANG_TPU_SINGLEHOST_ISO_SLACK_ALPHA.get())
+            ),
+            iso_srpt_weight=max(
+                0.0, float(envs.SGLANG_TPU_SINGLEHOST_ISO_SRPT_WEIGHT.get())
+            ),
+            iso_srpt_ref_tokens=max(
+                1, int(envs.SGLANG_TPU_SINGLEHOST_ISO_SRPT_REF_TOKENS.get())
+            ),
+            iso_hbm_bonus=max(
+                0.0, float(envs.SGLANG_TPU_SINGLEHOST_ISO_HBM_BONUS.get())
+            ),
+            iso_cache_ratio_bonus=max(
+                0.0, float(envs.SGLANG_TPU_SINGLEHOST_ISO_CACHE_RATIO_BONUS.get())
             ),
             stratz_duty_u=max(
                 0.0, float(envs.SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U.get())
@@ -272,6 +288,13 @@ class SingleHostP90Config:
         if self.iso_t_hard_ms > 0.0:
             return max(self.iso_t_hi_ms, self.iso_t_hard_ms)
         return self.iso_t_hi_ms + _DEFAULT_T_HARD_OFFSET_MS
+
+    def uses_cache_aware_scoring(self) -> bool:
+        return (
+            self.iso_srpt_weight > 0.0
+            or self.iso_hbm_bonus > 0.0
+            or self.iso_cache_ratio_bonus > 0.0
+        )
 
 
 def _is_kill_switched(cfg: SingleHostP90Config) -> bool:
@@ -527,6 +550,114 @@ def predict_prefill_batch_ms(
     return predict_prefill_step_ms(extend_num_tokens, sigma_pre_ctx, cfg=cfg)
 
 
+class _CandidateCacheStats(NamedTuple):
+    """Deterministic per-request radix prefix stats for cache-aware Iso scoring."""
+
+    uncached_tokens: int
+    is_hbm_ready: bool
+    needs_host_load: bool
+    hit_ratio: float
+
+
+def _chunked_req_remaining_tokens(chunked_req: Any) -> int:
+    """Return remaining uncached prefill tokens for ``chunked_req``."""
+    full_ids = getattr(chunked_req, "full_untruncated_fill_ids", None)
+    total_len = len(full_ids) if full_ids is not None else _req_seq_len(chunked_req)
+    prefix_len = int(getattr(chunked_req, "prefix_len", 0) or 0)
+    return max(0, total_len - prefix_len)
+
+
+def _match_candidate_cache_stats(
+    scheduler: Any,
+    candidates: Sequence[Any],
+) -> dict[int, _CandidateCacheStats]:
+    """Collect TP-lockstep prefix hit stats for waiting candidates.
+
+    Walks ``reversed(candidates)`` when querying ``tree_cache.match_prefix``
+    so LRU touch order matches ``SchedulePolicy._touch_waiting_prefixes`` and
+    ``PrefillChunkSharer`` identically on every TP rank.
+    """
+    if not candidates:
+        return {}
+    tree_cache = getattr(scheduler, "tree_cache", None)
+    can_match = (
+        tree_cache is not None
+        and not getattr(tree_cache, "disable", False)
+        and callable(getattr(tree_cache, "match_prefix", None))
+        and callable(getattr(tree_cache, "window_reprefill_tail_tokens", None))
+    )
+    if can_match:
+        try:
+            from sglang.srt.environ import envs as core_envs
+
+            if core_envs.SGLANG_RADIX_FORCE_MISS.get():
+                can_match = False
+        except Exception:
+            pass
+
+    match_params_cls = None
+    req_radix_key_fn = None
+    if can_match:
+        from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+        from sglang.srt.mem_cache.common import _req_radix_key
+
+        match_params_cls = MatchPrefixParams
+        req_radix_key_fn = _req_radix_key
+
+    stats: dict[int, _CandidateCacheStats] = {}
+    for req in reversed(candidates):
+        origin_ids = getattr(req, "origin_input_ids", None)
+        output_ids = getattr(req, "output_ids", None)
+        if origin_ids is not None:
+            token_ids = origin_ids + output_ids if output_ids else origin_ids
+            seq_len = len(token_ids)
+        else:
+            token_ids = None
+            seq_len = _req_seq_len(req)
+
+        if seq_len <= 0:
+            stats[id(req)] = _CandidateCacheStats(0, False, False, 0.0)
+            continue
+
+        if can_match and token_ids is not None:
+            compute_max = getattr(req, "_compute_max_prefix_len", None)
+            max_prefix_len = compute_max(seq_len) if callable(compute_max) else None
+            if max_prefix_len is not None and max_prefix_len <= 0:
+                device_hit = 0
+                host_hit = 0
+                swa_host_hit = 0
+            else:
+                key = req_radix_key_fn(
+                    tree_cache, req, token_ids, max_prefix_len=max_prefix_len
+                )
+                match = tree_cache.match_prefix(match_params_cls(key=key))
+                raw_dev = getattr(match, "device_prefix_len", None)
+                if raw_dev is not None:
+                    device_hit = int(raw_dev or 0)
+                else:
+                    device_hit = len(getattr(match, "device_indices", ()) or ())
+                host_hit = int(getattr(match, "host_hit_length", 0) or 0)
+                window_hits = getattr(match, "window_host_hit_lengths", None) or {}
+                swa_host_hit = sum(int(v) for v in window_hits.values())
+        else:
+            device_hit = int(getattr(req, "prefix_len", 0) or 0)
+            host_hit = int(getattr(req, "host_hit_length", 0) or 0)
+            swa_host_hit = 0
+
+        total_hit = min(seq_len, max(0, device_hit) + max(0, host_hit))
+        uncached = max(0, seq_len - total_hit)
+        needs_host = host_hit > 0 or swa_host_hit > 0
+        is_hbm_ready = device_hit > 0 and not needs_host
+        hit_ratio = total_hit / seq_len
+        stats[id(req)] = _CandidateCacheStats(
+            uncached_tokens=uncached,
+            is_hbm_ready=is_hbm_ready,
+            needs_host_load=needs_host,
+            hit_ratio=hit_ratio,
+        )
+    return stats
+
+
 def score_iso_candidate(
     *,
     age_steps: int,
@@ -534,8 +665,15 @@ def score_iso_candidate(
     t_after_ms: float,
     t_mid_ms: float,
     alpha: float,
+    uncached_tokens: int = 0,
+    srpt_weight: float = 0.0,
+    srpt_ref_tokens: int = 8192,
+    is_hbm_ready: bool = False,
+    hbm_bonus: float = 0.0,
+    hit_ratio: float = 0.0,
+    cache_ratio_bonus: float = 0.0,
 ) -> float:
-    """Compute continuous slack + context-complementary admission score.
+    """Compute continuous slack + context-complementary + cache-aware score.
 
     Args:
         age_steps: Deterministic decode steps this request has waited.
@@ -543,13 +681,21 @@ def score_iso_candidate(
         t_after_ms: Predicted decode step time (ms) after admitting this candidate.
         t_mid_ms: Band-Pass target step time (ms).
         alpha: Penalty weight per millisecond of Band-Pass deviation.
+        uncached_tokens: Remaining uncached prefill tokens (for SRPT term).
+        srpt_weight: Optional weight on ``1 / (1 + uncached_tokens / srpt_ref_tokens)``.
+        srpt_ref_tokens: Chunk reference width (tokens) normalizing ``uncached_tokens``.
+        is_hbm_ready: True iff candidate has ``device_hit > 0`` and zero Host L2 load.
+        hbm_bonus: Optional additive bonus when ``is_hbm_ready`` holds.
+        hit_ratio: Matched prefix hit ratio in ``[0, 1]``.
+        cache_ratio_bonus: Optional additive weight multiplied by ``hit_ratio``.
 
     Returns:
         Scalar priority score (higher is preferred). Uses a continuous
         asymmetric Band-Pass deviation around ``t_mid_ms`` (slope 1.0 below
         ``t_mid_ms`` to pair longer contexts with light batches; slope 2.0
         above ``t_mid_ms`` so heavy batches strongly prefer short-context
-        complements) minus no cliff discontinuities as ``age_steps`` grows.
+        complements) plus optional SRPT / HBM-residency / cache-ratio bonuses,
+        with no cliff discontinuities as ``age_steps`` grows.
     """
     age_term = (age_steps / max_wait_steps) if max_wait_steps > 0 else 0.0
     # Continuous at t_after_ms == t_mid_ms:
@@ -558,7 +704,15 @@ def score_iso_candidate(
     # When t_curr >= t_mid, this equals const + 2 * delta_T_hat(cand), strictly
     # matching ``age_steps / max_wait_steps - 2 * alpha * delta_T_hat(cand)``.
     band_dev_ms = abs(t_after_ms - t_mid_ms) + max(0.0, t_after_ms - t_mid_ms)
-    return age_term - alpha * band_dev_ms
+    score = age_term - alpha * band_dev_ms
+    if srpt_weight > 0.0:
+        ref = max(1, int(srpt_ref_tokens))
+        score += srpt_weight / (1.0 + max(0, int(uncached_tokens)) / ref)
+    if hbm_bonus > 0.0 and is_hbm_ready:
+        score += hbm_bonus
+    if cache_ratio_bonus > 0.0 and hit_ratio > 0.0:
+        score += cache_ratio_bonus * min(1.0, max(0.0, hit_ratio))
+    return score
 
 
 class _SingleHostP90State:
@@ -822,6 +976,7 @@ def _select_iso_candidates(
     slot_cap: int,
     state: _SingleHostP90State,
     cfg: SingleHostP90Config,
+    cache_stats: dict[int, _CandidateCacheStats] | None = None,
 ) -> tuple[list[Any], bool]:
     """Deterministically select waiting requests to admit under Iso-Step-Time Band-Pass.
 
@@ -905,12 +1060,22 @@ def _select_iso_candidates(
             t_after = predict_decode_step_ms(curr_bs + 1, curr_sigma + req_len, cfg=cfg)
             if t_after > t_eff:
                 continue
+            c_stat = cache_stats.get(id(req)) if cache_stats is not None else None
             score = score_iso_candidate(
                 age_steps=state.req_age_steps(req),
                 max_wait_steps=max_wait,
                 t_after_ms=t_after,
                 t_mid_ms=t_mid,
                 alpha=cfg.iso_slack_alpha,
+                uncached_tokens=c_stat.uncached_tokens
+                if c_stat is not None
+                else req_len,
+                srpt_weight=cfg.iso_srpt_weight,
+                srpt_ref_tokens=cfg.iso_srpt_ref_tokens,
+                is_hbm_ready=c_stat.is_hbm_ready if c_stat is not None else False,
+                hbm_bonus=cfg.iso_hbm_bonus,
+                hit_ratio=c_stat.hit_ratio if c_stat is not None else 0.0,
+                cache_ratio_bonus=cfg.iso_cache_ratio_bonus,
             )
             # Maximize score; deterministic tie-break on earlier original index.
             key = (score, -orig_idx)
@@ -968,6 +1133,12 @@ def rank_lookahead_candidates(
         _req_seq_len(chunked_req) if chunked_req is not None else 0
     )
 
+    cache_stats = (
+        _match_candidate_cache_stats(scheduler, users)
+        if cfg.uses_cache_aware_scoring()
+        else None
+    )
+
     current_winners, _ = _select_iso_candidates(
         candidates=users,
         running_bs=eff_bs,
@@ -976,6 +1147,7 @@ def rank_lookahead_candidates(
         slot_cap=min(len(users), 8),
         state=state,
         cfg=cfg,
+        cache_stats=cache_stats,
     )
     ordered: list[Any] = list(current_winners)
     seen_ids = {id(r) for r in ordered}
@@ -1005,6 +1177,7 @@ def rank_lookahead_candidates(
             slot_cap=min(len(remaining), 4),
             state=state,
             cfg=cfg,
+            cache_stats=cache_stats,
         )
         for req in next_winners:
             if id(req) not in seen_ids:
@@ -1185,15 +1358,34 @@ def make_iso_prefill_pacer(
 
             eff_running_bs = running_bs + 1
             eff_running_sigma = running_sigma_ctx + _req_seq_len(chunked_req)
-            if co_slot_cap > 0:
+            cache_stats = (
+                _match_candidate_cache_stats(self, candidates)
+                if cfg.uses_cache_aware_scoring()
+                else None
+            )
+            copack_candidates = candidates
+            if cache_stats:
+                chunked_rem = _chunked_req_remaining_tokens(chunked_req)
+                if chunked_rem > 0:
+                    copack_candidates = [
+                        r
+                        for r in candidates
+                        if (
+                            cache_stats[id(r)].uncached_tokens < chunked_rem
+                            if id(r) in cache_stats
+                            else True
+                        )
+                    ]
+            if co_slot_cap > 0 and copack_candidates:
                 chosen, used_aged_override = _select_iso_candidates(
-                    candidates=candidates,
+                    candidates=copack_candidates,
                     running_bs=eff_running_bs,
                     running_sigma_ctx=eff_running_sigma,
                     waiting_queue_len=len(items),
                     slot_cap=co_slot_cap,
                     state=state,
                     cfg=cfg,
+                    cache_stats=cache_stats,
                 )
             else:
                 chosen, used_aged_override = [], False
@@ -1212,6 +1404,47 @@ def make_iso_prefill_pacer(
                 ready_chosen, deferred_l2 = filter_ready_copack_candidates(
                     self, chosen, running_bs=running_bs
                 )
+                # Backfill any slots freed by L2-host splits with ready short
+                # candidates so warm HBM-resident continuations still co-pack
+                # alongside chunked_req without blocking on H2D.
+                if (
+                    deferred_l2
+                    and not used_aged_override
+                    and len(ready_chosen) < co_slot_cap
+                ):
+                    picked_ids = {id(r) for r in chosen}
+                    backfill_pool = [
+                        r
+                        for r in copack_candidates
+                        if id(r) not in picked_ids
+                        and not (
+                            cache_stats is not None
+                            and id(r) in cache_stats
+                            and cache_stats[id(r)].needs_host_load
+                        )
+                    ]
+                    if backfill_pool:
+                        bf_bs = eff_running_bs + len(ready_chosen)
+                        bf_sigma = eff_running_sigma + sum(
+                            _req_seq_len(r) for r in ready_chosen
+                        )
+                        extra_chosen, _ = _select_iso_candidates(
+                            candidates=backfill_pool,
+                            running_bs=bf_bs,
+                            running_sigma_ctx=bf_sigma,
+                            waiting_queue_len=len(items),
+                            slot_cap=co_slot_cap - len(ready_chosen),
+                            state=state,
+                            cfg=cfg,
+                            cache_stats=cache_stats,
+                        )
+                        if extra_chosen:
+                            extra_ready, extra_def = filter_ready_copack_candidates(
+                                self, extra_chosen, running_bs=running_bs
+                            )
+                            ready_chosen = ready_chosen + extra_ready
+                            if extra_def:
+                                deferred_l2 = deferred_l2 + extra_def
             self._tpu_lookahead_priority_reqs = tuple(deferred_l2)
 
             # Cap PrefillAdder.prefill_max_requests (1 for chunked_req itself +
@@ -1435,6 +1668,11 @@ def make_iso_prefill_pacer(
             state.record_decision("iso", defer=True, debt_ms=state.stratz_debt_ms)
             return None, running_batch
 
+        cache_stats = (
+            _match_candidate_cache_stats(self, candidates)
+            if cfg.uses_cache_aware_scoring()
+            else None
+        )
         chosen, used_aged_override = _select_iso_candidates(
             candidates=candidates,
             running_bs=running_bs,
@@ -1443,6 +1681,7 @@ def make_iso_prefill_pacer(
             slot_cap=slot_cap,
             state=state,
             cfg=cfg,
+            cache_stats=cache_stats,
         )
 
         if not chosen and not probes:
