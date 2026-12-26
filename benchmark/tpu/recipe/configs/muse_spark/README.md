@@ -10,6 +10,7 @@ These files reproduce the Muse Spark Dec 2 AgentX TP8 sweep at concurrency 1,
 | `windowed_draft.py` | Writes the windowed DFlash2 draft directory (`is_hybrid_swa`, all-SWA pattern). |
 | `run_agentx.sh` | Sweep driver: render, boot, replay with AIPerf, summarize, stop. |
 | `agentx_summary.py` | Headline metrics from one AIPerf run. |
+| `pd_agentx.sh` | One P/D engine with the settings of the P/D runs (below). |
 
 `agentx_base.py` is the single-session (cc=1, 256K) base; `agentic.py` is the
 P/D-capable `get_config(concurrency, mode)` recipe. The EP megakernel single-host
@@ -59,3 +60,28 @@ python3 -m benchmark.tpu.recipe.configs.muse_spark.windowed_draft
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
     python3 -m benchmark.tpu.launch_server --config recipe/configs/muse_spark/agentx_c22.py
 ```
+
+## P/D disaggregation
+
+`pd_agentx.sh <spep|pp> <prefill|decode>` starts one P/D engine on one tpu7x 2x2x1
+host. `spep` is a TP8 prefill on the SP + EP megakernel, `pp` a PP8 prefill with the
+buffered hand-off. The decode is TP8 in both. Use the same first argument on every host.
+
+```bash
+benchmark/tpu/recipe/configs/muse_spark/pd_agentx.sh pp prefill            # host 0
+benchmark/tpu/recipe/configs/muse_spark/pd_agentx.sh pp decode             # hosts 1 and 2
+benchmark/tpu/recipe/configs/muse_spark/pd_agentx.sh pp decode --dry-run   # print the config
+```
+
+The runs behind these settings used one prefill, two decodes, 80 client lanes, 900 s, a
+router that keeps each session on its decode, and `tpu-sync-torch`
+`0.0.1.dev20261112081648`. Draft acceptance is pinned to the AgentX golden length (3.06 at
+4 verify tokens), as in the table above.
+
+| Setting | `spep` | `pp` |
+| --- | --- | --- |
+| Prefill running requests | 16 | 32 |
+| Prefill host KV | 80 GB/rank, write-back | 80 GB/rank, write-back with copy-ahead |
+| Decode host KV | 84 GB/rank | 72 GB/rank for pushed branches + 6 GB/rank |
+| Decode transfer slots | 12 | no limit |
+| KV offload to decode DRAM | on | on |
