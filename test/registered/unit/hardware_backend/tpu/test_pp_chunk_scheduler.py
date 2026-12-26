@@ -1230,7 +1230,7 @@ def test_the_schedule_policy_shares_through_the_pipeline_sharer(monkeypatch):
     publish(ServerArgs(model_path="dummy"), role="test")
     try:
         policy = SchedulePolicy(
-            "lpf",
+            "fcfs",
             RadixCache.create_simulated(),
             False,
             False,
