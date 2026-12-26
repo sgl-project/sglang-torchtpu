@@ -1405,7 +1405,7 @@ class TestDraftWindowTravelsWithTheWindow(CustomTestCase):
         prefill = PrefillDramOffloadExtension(
             recall=PrefillDramPrefixPuller(p.ctx), push=PrefillDramVictimPusher(p.ctx)
         )
-        queue = SimpleNamespace(queue=[], _deferred_releases=[])
+        queue = decode_transfer_queue()
         decode = DecodeDramOffloadExtension(
             landing=decode_dram_victim_receiver.DecodeDramVictimReceiver(d.ctx),
             source=DecodeDramPrefixOfferer(d.ctx, queue),
@@ -1493,7 +1493,7 @@ class TestDraftWindowTravelsWithTheWindow(CustomTestCase):
             room=ROOM, tokens=session + list(range(1000, 1000 + self.PAGE))
         )
         decode_req = SimpleNamespace(req=req)
-        queue.queue.append(decode_req)
+        move([decode_req], queue.queue)
         decode.source.offer_host_prefix(decode_req)
         sender = sender_on(p.mgr)
         d.mgr.register_decode_request(ROOM, [21, 22, 23], [], None, [PREFILL_INFO])
@@ -1628,7 +1628,7 @@ class TestDraftWindowTravelsWithTheWindow(CustomTestCase):
             [p.draft_host.data[page] for page in window_pages], self.DRAFT_WINDOW
         )
         # The decode's pin waits for the sidecar read like for the others.
-        queue.queue.clear()
+        _admit(req)
         self._decode_step(decode)
         self.assertFalse(dram_offload_hooks._holds_host_pages_outside_tree(decode))
 

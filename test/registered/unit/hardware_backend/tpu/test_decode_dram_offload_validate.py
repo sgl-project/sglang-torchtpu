@@ -603,9 +603,7 @@ class TestWindowedDraft(CustomTestCase):
                 startup_validation.HostTransport("raiden", None, ("DFLASH",)),
             )
             engine = windowed_draft_engine()
-            engine.scheduler.server_args.disaggregation_transfer_backend = (
-                "test-transport"
-            )
+            engine.disagg.disaggregation_transfer_backend = "test-transport"
             engine.scheduler.spec_algorithm.supports_pd_decode_swa_hicache = (
                 lambda: True
             )
