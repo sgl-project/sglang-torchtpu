@@ -717,6 +717,11 @@ class TpuEnvs:
     # single-host serving does not prefetch requests dozens of ticks before a
     # running slot opens and ping-pong evict them (0 disables).
     SGLANG_TPU_HICACHE_LOOKAHEAD_SLOT_HEADROOM = EnvInt(0)
+    # Trigger bounded async HiCache lookahead load-back on deferred decode ticks
+    # (when Scheduler._should_defer_prefill returns True, e.g. during
+    # prefill-decode-interval windows) whenever lockstep queue/ack/batch state
+    # changes, so waiting or arriving requests overlap H2D with decode steps.
+    SGLANG_TPU_HICACHE_LOOKAHEAD_ON_DEFER_TICK = EnvBool(False)
     # Deterministically defer admitting a waiting prefill request whose host
     # KV load-back is still in flight (or start its async load-back and defer),
     # letting single-host decode steps continue while H2D lands in TP lockstep.
