@@ -1274,3 +1274,174 @@ def test_tp8_rank_determinism_under_skewed_clocks(monkeypatch: pytest.MonkeyPatc
     assert any(row[1] for row in trace_rank0)  # Strategy Z deferrals occurred
     assert any(len(row[2]) > 0 for row in trace_rank0)  # Admissions occurred
     assert trace_rank0[-1][7] != 0  # Rolling decision hash advanced
+
+
+def test_stratz_around_precedes_lookahead_after_on_should_defer_prefill():
+    from sglang.srt.plugins.hook_registry import _wrap_fn
+    from sglang_tpu.hooks import _collect_runtime_hooks
+
+    target = "sglang.srt.managers.scheduler.Scheduler._should_defer_prefill"
+    with ExitStack() as stack:
+        stack.enter_context(envs.SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U.override(0.16))
+        specs = _collect_runtime_hooks()
+
+    matching = [
+        (idx, hook, ht) for idx, (t, hook, ht) in enumerate(specs) if t == target
+    ]
+    around_idx = [idx for idx, _, ht in matching if ht is HookType.AROUND]
+    after_idx = [idx for idx, _, ht in matching if ht is HookType.AFTER]
+    assert around_idx and after_idx
+    # Strategy Z AROUND must register before lookahead AFTER so AFTER wraps
+    # outside AROUND and runs ON_DEFER_TICK when Strategy Z returns True.
+    assert max(around_idx) < min(after_idx)
+
+    seen_after_results: list[bool] = []
+
+    def _fake_after(result, scheduler, running_batch):
+        seen_after_results.append(bool(result))
+        return None
+
+    cfg = SingleHostP90Config(stratz_duty_u=0.16, stratz_min_bs=6)
+    arm_hook = make_stratz_arm_hook(cfg)
+    defer_hook = make_stratz_defer_hook(cfg)
+    wrapped = _wrap_fn(lambda s, rb: False, defer_hook, HookType.AROUND)
+    wrapped = _wrap_fn(wrapped, _fake_after, HookType.AFTER)
+
+    running = _make_batch([_make_req(f"r{i}", 100_000) for i in range(6)])
+    ext = _make_batch(
+        [_make_req("p0", 64_000)],
+        is_extend=True,
+        prefix_lens=[56_000],
+        extend_lens=[8192],
+    )
+    sched = _make_scheduler(running_batch=running)
+    arm_hook(lambda s, b: None, sched, ext)
+    assert wrapped(sched, running) is True
+    assert seen_after_results == [True]
+
+
+@pytest.mark.parametrize(
+    "running_count,running_seq_len,expect_cap,expect_reordered_first",
+    [
+        # Heavy batch: 10 reqs * 200k + chunked 150k -> well above T_hi=15.0,
+        # so co-packing is capped to 1 (chunked_req only) and waiting_queue stays
+        # untouched.
+        (10, 200_000, 1, "w_long"),
+        # Light batch: 3 reqs * 50k + chunked 50k -> well below T_mid=14.2, so
+        # context-complementary Iso prefers w_long first to lift step time
+        # toward the Band-Pass middle and caps co-packing to 1 + 2 = 3.
+        (3, 50_000, 3, "w_long"),
+        # Medium-high batch: 6 reqs * 200k + chunked 150k -> eff bs=7, 1.35M
+        # (t_hat ~13.44 ms); w_short (20k -> 13.98 ms) fits under T_hi=15.0
+        # while w_long (750k -> 15.19 ms) exceeds it (cap = 1 + 1 = 2, w_short first).
+        (6, 200_000, 2, "w_short"),
+    ],
+)
+def test_chunked_req_copacking_respects_iso_ceiling(
+    running_count: int,
+    running_seq_len: int,
+    expect_cap: int,
+    expect_reordered_first: str,
+):
+    cfg = SingleHostP90Config(iso_t_hi_ms=15.0, iso_t_mid_ms=14.2, iso_t_hard_ms=16.5)
+    pacer = make_iso_prefill_pacer(cfg)
+
+    running = _make_batch(
+        [_make_req(f"r{i}", running_seq_len) for i in range(running_count)]
+    )
+    chunked = _make_req("chunk_in_flight", 150_000 if running_count >= 6 else 50_000)
+    w_long = _make_req("w_long", 750_000 if running_count == 6 else 250_000)
+    w_short = _make_req("w_short", 20_000)
+
+    captured_cap: list[int | None] = []
+
+    class _FakeAdder:
+        def __init__(self, *, prefill_max_requests=None):
+            captured_cap.append(prefill_max_requests)
+
+    class _FakeSchedExt:
+        def prefill_adder_options(self, *args, **kwargs):
+            return _FakeAdder, {}
+
+    sched = _make_scheduler(
+        max_running_requests=22,
+        waiting=[w_long, w_short],
+        running_batch=running,
+        chunked_req=chunked,
+    )
+    sched.scheduler_extension = _FakeSchedExt()
+
+    observed = {}
+
+    def orig(s, prefill_delayer_single_pass=None, running_batch=None):
+        observed["max_running"] = s.max_running_requests
+        observed["first_waiting"] = s.waiting_queue[0].rid
+        adder_cls, adder_kwargs = s.scheduler_extension.prefill_adder_options()
+        adder_cls(prefill_max_requests=None, **adder_kwargs)
+        admitted = [chunked]
+        if captured_cap[-1] and captured_cap[-1] > 1:
+            admitted.append(s.waiting_queue[0])
+        return _make_batch(admitted, is_extend=True), running_batch
+
+    ret, _ = pacer(orig, sched, None, running)
+    assert ret is not None and ret.reqs[0] is chunked
+    # max_running_requests is never reduced below orig_max during chunked_req.
+    assert observed["max_running"] == 22
+    assert captured_cap == [expect_cap]
+    assert observed["first_waiting"] == expect_reordered_first
+
+
+@pytest.mark.parametrize(
+    "dec_bs,sigma_ctx,expected_steps",
+    [
+        # 8192-tok extend at 120k prefix -> T_pre ~259.2 ms, T_ceil_eff = 15.5/0.83 = 18.67 ms.
+        # bs=1 (t_hat ~5.15 ms): req ~98.7 ms -> 20 steps (vs ~68 steps at fixed 350 ms).
+        (1, 100_000, 20),
+        # bs=2 (t_hat ~6.19 ms): req ~128.6 ms -> 21 steps (vs ~57 steps at fixed 350 ms).
+        (2, 200_000, 21),
+        # Heavy bs=6 (sigma=2.4M, t_hat ~14.39 ms): waits much longer to protect p90.
+        (6, 2_400_000, 61),
+    ],
+)
+def test_stratz_physics_scaled_refill_floor_under_iso_bandpass(
+    dec_bs: int,
+    sigma_ctx: int,
+    expected_steps: int,
+):
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=15.5,
+        stratz_duty_u=0.17,
+        stratz_min_bs=7,
+        stratz_refill_min_ms=40.0,
+    )
+    arm_hook = make_stratz_arm_hook(cfg)
+    defer_hook = make_stratz_defer_hook(cfg)
+
+    ext = _make_batch(
+        [_make_req("p0", 128_000)],
+        is_extend=True,
+        extend_num_tokens=8192,
+        prefix_lens=[119_808],
+        extend_lens=[8192],
+    )
+    per_req = sigma_ctx // dec_bs
+    running = _make_batch([_make_req(f"r{i}", per_req) for i in range(dec_bs)])
+    sched = _make_scheduler(running_batch=running)
+    arm_hook(lambda s, b: None, sched, ext)
+
+    step_ms = predict_decode_step_ms(dec_bs, sigma_ctx, cfg=cfg)
+    t_ceil_eff = cfg.iso_t_hi_ms / (1.0 - cfg.stratz_duty_u)
+    t_pre_ms = sched._tpu_stratz_debt_ms * cfg.stratz_duty_u / (1.0 - cfg.stratz_duty_u)
+    req_ms = min(
+        sched._tpu_stratz_debt_ms,
+        max(cfg.stratz_refill_min_ms, t_pre_ms * step_ms / (t_ceil_eff - step_ms)),
+    )
+
+    steps = 0
+    while defer_hook(lambda s, rb: True, sched, running):
+        steps += 1
+        assert steps <= 200
+
+    assert steps == int(req_ms // step_ms) + 1
+    assert abs(steps - expected_steps) <= 1
+    assert sched._tpu_singlehost_p90_state.stratz_refill_count == 1

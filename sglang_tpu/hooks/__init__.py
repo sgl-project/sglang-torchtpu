@@ -687,7 +687,26 @@ def _collect_runtime_hooks() -> list[tuple[str, object, HookType]]:
     ``raiden_batch_drain``), timing pacing overhead and remaining active even
     when an inner hook short-circuits.
     """
-    hooks = list(HOOKS)
+    hooks: list[tuple[str, object, HookType]] = []
+    # Before HOOKS (specifically hicache_lookahead_load_back's AFTER hook on
+    # Scheduler._should_defer_prefill): Strategy Z's AROUND wrapper short-
+    # circuits native PDI without invoking original_fn, so lookahead's AFTER
+    # wrapper must sit outside it to trigger ON_DEFER_TICK H2D lookahead during
+    # Strategy Z decode-debt windows and fastpath-defer unready loads when debt
+    # expires.
+    if (
+        envs.SGLANG_TPU_SINGLEHOST_P90_SHADOW.get()
+        or envs.SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS.get() > 0.0
+        or envs.SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U.get() > 0.0
+        or envs.SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE.get()
+    ) and not envs.SGLANG_TPU_SINGLEHOST_KILL_SWITCH.get():
+        from sglang_tpu.hooks.singlehost_p90_pacing import (
+            hook_specs as singlehost_p90_pacing_hooks,
+        )
+
+        hooks.extend(singlehost_p90_pacing_hooks())
+
+    hooks.extend(HOOKS)
     if (
         envs.SGLANG_TPU_DECODE_MAX_ADMIT_PER_STEP.get() > 0
         or envs.SGLANG_TPU_DECODE_MAX_RUNNING_SIGMA_SEQ.get() > 0
@@ -707,18 +726,6 @@ def _collect_runtime_hooks() -> list[tuple[str, object, HookType]]:
         )
 
         hooks.extend(decode_admission_pacing_hooks())
-
-    if (
-        envs.SGLANG_TPU_SINGLEHOST_P90_SHADOW.get()
-        or envs.SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS.get() > 0.0
-        or envs.SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U.get() > 0.0
-        or envs.SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE.get()
-    ) and not envs.SGLANG_TPU_SINGLEHOST_KILL_SWITCH.get():
-        from sglang_tpu.hooks.singlehost_p90_pacing import (
-            hook_specs as singlehost_p90_pacing_hooks,
-        )
-
-        hooks.extend(singlehost_p90_pacing_hooks())
 
     if envs.SGLANG_TPU_PREFILL_EARLY_STREAM_HEADERS.get():
         from sglang_tpu.hooks.prefill_streaming_headers import (

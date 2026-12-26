@@ -1024,11 +1024,13 @@ def make_iso_prefill_pacer(
                 )
 
         # Hard safety pass-through invariants:
-        # 1. Never hold back an in-flight chunked request (it already owns its
-        #    req_to_token row across chunks).
-        # 2. Never gate an empty running batch (prevent idle/oversize deadlock).
+        # 1. Never gate an empty running batch (prevent idle/oversize deadlock).
+        # 2. Never defer or block an in-flight chunked request (it already owns
+        #    its req_to_token row across chunks); when waiting requests exist,
+        #    continue chunked_req unconditionally while bounding extra
+        #    PrefillChunkSharer co-packing against the post-chunk Iso ceiling.
         # 3. Pass through when waiting_queue is empty or holds only health probes.
-        if getattr(self, "chunked_req", None) is not None or running_bs <= 0:
+        if running_bs <= 0:
             with ExitStack() as stack:
                 _enter_h2d_decode_fence(
                     stack, self, state, running_bs=running_bs, cfg=cfg
@@ -1041,6 +1043,187 @@ def make_iso_prefill_pacer(
                     args,
                     kwargs,
                 )
+
+        chunked_req = getattr(self, "chunked_req", None)
+        if chunked_req is not None:
+            if waiting_q is None or len(waiting_q) == 0:
+                with ExitStack() as stack:
+                    _enter_h2d_decode_fence(
+                        stack, self, state, running_bs=running_bs, cfg=cfg
+                    )
+                    return _call_prefill_raw(
+                        original_fn,
+                        self,
+                        prefill_delayer_single_pass,
+                        running_batch,
+                        args,
+                        kwargs,
+                    )
+
+            items = list(waiting_q)
+            probes = [r for r in items if _is_health_check(r)]
+            users = [r for r in items if not _is_health_check(r)]
+            if not users:
+                with ExitStack() as stack:
+                    _enter_h2d_decode_fence(
+                        stack, self, state, running_bs=running_bs, cfg=cfg
+                    )
+                    return _call_prefill_raw(
+                        original_fn,
+                        self,
+                        prefill_delayer_single_pass,
+                        running_batch,
+                        args,
+                        kwargs,
+                    )
+
+            policy = getattr(self, "policy", None)
+            if policy is not None and getattr(policy, "_bounded_active", False):
+                cand_source = list(policy.admission_candidates(waiting_q))
+                candidates = [r for r in cand_source if not _is_health_check(r)]
+            else:
+                candidates = users
+
+            orig_max = getattr(self, "max_running_requests", None)
+            curr_total_bs = _batch_size(running_batch)
+            if isinstance(orig_max, int) and orig_max > 0:
+                # Reserve 1 slot for chunked_req itself so extra co-packing
+                # counts only additional waiting requests.
+                co_slot_cap = max(0, orig_max - curr_total_bs - 1)
+            else:
+                co_slot_cap = len(candidates)
+
+            eff_running_bs = running_bs + 1
+            eff_running_sigma = running_sigma_ctx + _req_seq_len(chunked_req)
+            if co_slot_cap > 0:
+                chosen, used_aged_override = _select_iso_candidates(
+                    candidates=candidates,
+                    running_bs=eff_running_bs,
+                    running_sigma_ctx=eff_running_sigma,
+                    waiting_queue_len=len(items),
+                    slot_cap=co_slot_cap,
+                    state=state,
+                    cfg=cfg,
+                )
+            else:
+                chosen, used_aged_override = [], False
+
+            # Cap PrefillAdder.prefill_max_requests (1 for chunked_req itself +
+            # approved probes/co-packed users) without lowering
+            # max_running_requests so add_chunked_req always succeeds.
+            co_pack_cap = 1 + len(probes) + len(chosen)
+            chosen_ids = {id(r) for r in chosen}
+            probe_ids = {id(r) for r in probes}
+            if probes or chosen:
+                reordered = (
+                    probes
+                    + chosen
+                    + [
+                        r
+                        for r in users
+                        if id(r) not in chosen_ids and id(r) not in probe_ids
+                    ]
+                )
+                _reorder_waiting_queue(waiting_q, reordered)
+
+            with ExitStack() as stack:
+                if (
+                    (probes or chosen)
+                    and policy is not None
+                    and hasattr(policy, "calc_priority")
+                ):
+                    orig_calc_priority = policy.calc_priority
+
+                    def _pinned_chunk_calc_priority(
+                        waiting: Any, *p_args: Any, **p_kwargs: Any
+                    ) -> list[Any]:
+                        base_ordered = orig_calc_priority(waiting, *p_args, **p_kwargs)
+                        live_ids = {id(r) for r in base_ordered}
+                        head_probes = [r for r in probes if id(r) in live_ids]
+                        head_chosen = [r for r in chosen if id(r) in live_ids]
+                        tail = [
+                            r
+                            for r in base_ordered
+                            if id(r) not in chosen_ids and id(r) not in probe_ids
+                        ]
+                        return head_probes + head_chosen + tail
+
+                    stack.enter_context(
+                        _temp_attr(policy, "calc_priority", _pinned_chunk_calc_priority)
+                    )
+
+                sched_ext = getattr(self, "scheduler_extension", None)
+                if sched_ext is not None and hasattr(
+                    sched_ext, "prefill_adder_options"
+                ):
+                    orig_adder_options = sched_ext.prefill_adder_options
+
+                    def _capped_chunk_adder_options(
+                        *o_args: Any, **o_kwargs: Any
+                    ) -> Any:
+                        base_cls, adder_kwargs = orig_adder_options(*o_args, **o_kwargs)
+
+                        def _capped_chunk_adder_factory(
+                            *a_args: Any,
+                            prefill_max_requests: int | None = None,
+                            **a_kwargs: Any,
+                        ) -> Any:
+                            eff_cap = (
+                                co_pack_cap
+                                if prefill_max_requests is None
+                                else min(int(prefill_max_requests), co_pack_cap)
+                            )
+                            return base_cls(
+                                *a_args, prefill_max_requests=eff_cap, **a_kwargs
+                            )
+
+                        return _capped_chunk_adder_factory, adder_kwargs
+
+                    stack.enter_context(
+                        _temp_attr(
+                            sched_ext,
+                            "prefill_adder_options",
+                            _capped_chunk_adder_options,
+                        )
+                    )
+
+                _enter_h2d_decode_fence(
+                    stack, self, state, running_bs=running_bs, cfg=cfg
+                )
+                ret, out_running = _call_prefill_raw(
+                    original_fn,
+                    self,
+                    prefill_delayer_single_pass,
+                    running_batch,
+                    args,
+                    kwargs,
+                )
+
+            extra_admitted = [r for r in _batch_reqs(ret) if r is not chunked_req]
+            if extra_admitted:
+                state.iso_admit_count += len(extra_admitted)
+                if used_aged_override and chosen:
+                    aged_req = chosen[0]
+                    still_waiting = waiting_q is not None and any(
+                        r is aged_req for r in waiting_q
+                    )
+                    if any(r is aged_req for r in extra_admitted) or not still_waiting:
+                        state.last_aged_admit_step = state.decode_steps
+                        state.iso_aged_admit_count += 1
+                state.record_decision(
+                    "iso_chunk_copack",
+                    defer=False,
+                    rids=[str(getattr(r, "rid", "")) for r in extra_admitted],
+                    debt_ms=state.stratz_debt_ms,
+                )
+            elif not chosen and not probes:
+                state.iso_defer_count += 1
+                state.record_decision(
+                    "iso_chunk_cap",
+                    defer=True,
+                    debt_ms=state.stratz_debt_ms,
+                )
+            return ret, out_running
 
         if waiting_q is None or len(waiting_q) == 0:
             return _call_prefill_raw(
@@ -1312,6 +1495,41 @@ def make_stratz_arm_hook(
     return _arm_pdi
 
 
+def _effective_stratz_refill_min_ms(
+    state: _SingleHostP90State,
+    cfg: SingleHostP90Config,
+    step_ms: float,
+) -> float:
+    """Compute the minimum accumulated decode time before an early ``B_lo``
+    refill fires, preserving the Band-Pass step-time ceiling across batch sizes.
+
+    Args:
+        state: Per-scheduler deterministic pacing state carrying the armed
+            Strategy Z decode debt in milliseconds.
+        cfg: Immutable single-host P90 pacing config.
+        step_ms: Predicted duration of one decode step for the current running
+            batch ``(dec_bs, dec_sigma)`` in milliseconds.
+
+    Returns:
+        Minimum decode accumulation in milliseconds before ``B_lo`` early
+        refill is allowed. When Iso is inactive (``iso_t_hi_ms <= 0``), returns
+        ``cfg.stratz_refill_min_ms`` unchanged. When both Iso and Strategy Z
+        are active, solves ``(T_dec + T_pre) / (T_dec / step_ms) <= T_hi / (1 - u)``
+        so fast small batches (``bs=1..4``, ``step_ms=5..9 ms``) refill in
+        ~14-19 steps instead of stalling for 50-67 steps, while heavy
+        high-context ``bs=5..6`` batches wait longer to protect ``p90``.
+    """
+    if cfg.iso_t_hi_ms <= 0.0 or cfg.stratz_duty_u <= 0.0:
+        return cfg.stratz_refill_min_ms
+    u = max(_STRATZ_DUTY_MIN, min(_STRATZ_DUTY_MAX, cfg.stratz_duty_u))
+    t_ceil_eff_ms = cfg.iso_t_hi_ms / (1.0 - u)
+    if step_ms >= t_ceil_eff_ms:
+        return state.stratz_debt_ms
+    t_pre_ms = state.stratz_debt_ms * u / (1.0 - u)
+    req_ms = t_pre_ms * step_ms / (t_ceil_eff_ms - step_ms)
+    return min(state.stratz_debt_ms, max(cfg.stratz_refill_min_ms, req_ms))
+
+
 def make_stratz_defer_hook(
     config: SingleHostP90Config | None = None,
 ) -> Callable[..., Any]:
@@ -1352,22 +1570,26 @@ def make_stratz_defer_hook(
             return False
 
         dec_bs, dec_sigma = _batch_decode_stats(running_batch)
+        # Under DP sync with local bs==0, credit bs=1 base step so sync terminates.
+        step_ms = (
+            predict_decode_step_ms(dec_bs, dec_sigma, cfg=cfg)
+            if dec_bs > 0
+            else predict_decode_step_ms(1, 0, cfg=cfg)
+        )
         # Check completion BEFORE accumulating this step's predicted decode
         # time so a non-zero debt_ms or refill_min_ms always guarantees at
         # least one decode step (preventing pdi=0 burst storms).
-        if (
-            cfg.stratz_min_bs > 0
-            and dec_bs < cfg.stratz_min_bs
-            and state.stratz_accum_ms >= cfg.stratz_refill_min_ms
-        ):
-            state.stratz_debt_ms = 0.0
-            state.stratz_accum_ms = 0.0
-            state.stratz_refill_count += 1
-            state.sync_scheduler_mirrors(self)
-            if hasattr(self, "_prefill_decode_interval_remaining"):
-                self._prefill_decode_interval_remaining = 0
-            state.record_decision("stratz_refill", defer=False, debt_ms=0.0)
-            return False
+        if cfg.stratz_min_bs > 0 and dec_bs < cfg.stratz_min_bs:
+            refill_threshold_ms = _effective_stratz_refill_min_ms(state, cfg, step_ms)
+            if state.stratz_accum_ms >= refill_threshold_ms:
+                state.stratz_debt_ms = 0.0
+                state.stratz_accum_ms = 0.0
+                state.stratz_refill_count += 1
+                state.sync_scheduler_mirrors(self)
+                if hasattr(self, "_prefill_decode_interval_remaining"):
+                    self._prefill_decode_interval_remaining = 0
+                state.record_decision("stratz_refill", defer=False, debt_ms=0.0)
+                return False
 
         if state.stratz_accum_ms >= state.stratz_debt_ms:
             state.stratz_debt_ms = 0.0
@@ -1379,12 +1601,6 @@ def make_stratz_defer_hook(
             return False
 
         # Defer prefill for this step and credit one deterministic decode step.
-        # Under DP sync with local bs==0, credit bs=1 base step so sync terminates.
-        step_ms = (
-            predict_decode_step_ms(dec_bs, dec_sigma, cfg=cfg)
-            if dec_bs > 0
-            else predict_decode_step_ms(1, 0, cfg=cfg)
-        )
         state.stratz_accum_ms += max(step_ms, 1e-6)
         state.stratz_defer_count += 1
         state.sync_scheduler_mirrors(self)
