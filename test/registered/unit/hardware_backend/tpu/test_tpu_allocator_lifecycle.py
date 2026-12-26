@@ -862,5 +862,71 @@ def test_try_pop_contiguous_pages_vectorized_matches_longest_first_reference(
     assert torch.equal(remaining, ref_remaining)
 
 
+def test_hicache_enables_contiguous_sort_on_singlehost_and_borrow_keeps_sorted() -> (
+    None
+):
+    """Single-host HiCache enables need_sort/_contiguous_alloc on plain TPU
+    paged allocators (leaving _SharedPagesAllocator untouched), and borrowing
+    held pages inside forward_write_target preserves sorted free_pages."""
+    from sglang_tpu.unified_kv_pool import _SharedPagesAllocator, _SharedPageStore
+
+    page_size = 4
+    num_pages = 16
+    with patch(
+        "sglang.srt.runtime_context.get_memory",
+        return_value=SimpleNamespace(enable_hierarchical_cache=True),
+    ):
+        alloc = TpuPagedTokenToKVPoolAllocator(
+            size=num_pages * page_size,
+            page_size=page_size,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        assert alloc.need_sort is True
+        assert alloc._contiguous_alloc is True
+
+        store = _SharedPageStore()
+        shared = _SharedPagesAllocator(
+            page_store=store,
+            size=num_pages * page_size,
+            page_size=page_size,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        assert shared.need_sort is False
+        assert shared._contiguous_alloc is False
+
+        # Verify borrowing unsorted held pages during forward_write_target
+        # keeps free_pages strictly increasing for _try_pop_contiguous_pages.
+        fence = install_kv_free_fence(
+            alloc,
+            synchronize_device=lambda: None,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            copies_draft_tail=False,
+        )
+        low_block = alloc.alloc(6 * page_size, return_host=True)
+        high_block = alloc.alloc(6 * page_size, return_host=True)
+        mid_block = alloc.alloc(2 * page_size, return_host=True)
+        assert len(alloc.free_pages) == 2
+
+        fence.on_batch_formed()
+        fence.on_forward_launched(SimpleNamespace(copy_done=None))
+        # Free high pages before low pages so held_pages pops out of order.
+        alloc.free(high_block)
+        alloc.free(low_block)
+        assert alloc.held_pages.num_pages == 12
+
+        with fence.forward_write_target():
+            reused = alloc.alloc(8 * page_size, return_host=True)
+        assert reused is not None
+        assert bool((alloc.free_pages[1:] > alloc.free_pages[:-1]).all())
+        alloc.free(mid_block)
+        alloc.free(reused)
+
+
 if __name__ == "__main__":
     unittest.main()

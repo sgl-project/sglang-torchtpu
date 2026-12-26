@@ -1236,6 +1236,13 @@ class CompressedRaidenKVTransfer:
                 bkp_wait_s = time.perf_counter() - t_bkp0
 
                 total = len(host_pages)
+                if self._ordered_slots and total > 1:
+                    # Sort across the whole op before wave slicing so contiguous
+                    # HBM runs (including multi-run allocations returned in
+                    # length order and merged ops) stay grouped within waves.
+                    order = sorted(range(total), key=device_pages.__getitem__)
+                    device_pages = [device_pages[i] for i in order]
+                    host_pages = [host_pages[i] for i in order]
                 step = self._max_wave
                 op_waves = 0
                 op_runs = 0
@@ -1246,10 +1253,6 @@ class CompressedRaidenKVTransfer:
                     end = min(total, start + step)
                     host_w = host_pages[start:end]
                     dev_w = device_pages[start:end]
-                    if self._ordered_slots and len(dev_w) > 1:
-                        order = sorted(range(len(dev_w)), key=dev_w.__getitem__)
-                        dev_w = [dev_w[i] for i in order]
-                        host_w = [host_w[i] for i in order]
                     t_s0 = time.perf_counter()
                     slots = self._acquire_slots_blocking(len(host_w))
                     op_slot_wait_s += time.perf_counter() - t_s0

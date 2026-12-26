@@ -929,6 +929,96 @@ def _select_iso_candidates(
     return chosen, False
 
 
+def rank_lookahead_candidates(
+    scheduler: Any,
+    running_batch: Any = None,
+    *,
+    config: SingleHostP90Config | None = None,
+) -> list[Any] | None:
+    """Return ``waiting_queue`` ordered by Iso's deterministic next-admission
+    priority for HiCache lookahead, or ``None`` when Iso pacing is inactive.
+
+    Uses strictly TP-lockstep scheduler state (no wall-clock calls) so every TP
+    and PP rank prefetches the exact requests Iso is poised to admit next:
+    current-state winners, any aged requests waiting for drain, projected
+    post-drain winners after one decode completion, and remaining queue tail.
+    """
+    cfg = SingleHostP90Config.from_envs() if config is None else config
+    if _is_kill_switched(cfg) or cfg.iso_t_hi_ms <= 0.0:
+        return None
+    waiting_q = getattr(scheduler, "waiting_queue", None)
+    if not waiting_q:
+        return None
+    if running_batch is None:
+        running_batch = getattr(scheduler, "running_batch", None)
+    running_bs, running_sigma_ctx = _batch_decode_stats(running_batch)
+    if running_bs <= 0:
+        return None
+
+    items = list(waiting_q)
+    probes = [r for r in items if _is_health_check(r)]
+    users = [r for r in items if not _is_health_check(r)]
+    if not users:
+        return None
+
+    state = _get_state(scheduler)
+    chunked_req = getattr(scheduler, "chunked_req", None)
+    eff_bs = running_bs + (1 if chunked_req is not None else 0)
+    eff_sigma = running_sigma_ctx + (
+        _req_seq_len(chunked_req) if chunked_req is not None else 0
+    )
+
+    current_winners, _ = _select_iso_candidates(
+        candidates=users,
+        running_bs=eff_bs,
+        running_sigma_ctx=eff_sigma,
+        waiting_queue_len=len(items),
+        slot_cap=min(len(users), 8),
+        state=state,
+        cfg=cfg,
+    )
+    ordered: list[Any] = list(current_winners)
+    seen_ids = {id(r) for r in ordered}
+
+    max_wait = cfg.iso_max_wait_steps
+    if max_wait > 0:
+        aged_rest = [
+            (idx, state.req_age_steps(r), _req_seq_len(r), r)
+            for idx, r in enumerate(users)
+            if id(r) not in seen_ids and state.req_age_steps(r) >= max_wait
+        ]
+        if aged_rest:
+            aged_rest.sort(key=lambda e: (-e[1], e[2], e[0]))
+            for _, _, _, req in aged_rest:
+                ordered.append(req)
+                seen_ids.add(id(req))
+
+    remaining = [r for r in users if id(r) not in seen_ids]
+    if remaining:
+        proj_bs = max(1, running_bs - 1)
+        proj_sigma = (running_sigma_ctx * proj_bs) // max(1, running_bs)
+        next_winners, _ = _select_iso_candidates(
+            candidates=remaining,
+            running_bs=proj_bs,
+            running_sigma_ctx=proj_sigma,
+            waiting_queue_len=len(items),
+            slot_cap=min(len(remaining), 4),
+            state=state,
+            cfg=cfg,
+        )
+        for req in next_winners:
+            if id(req) not in seen_ids:
+                ordered.append(req)
+                seen_ids.add(id(req))
+
+    for req in users:
+        if id(req) not in seen_ids:
+            ordered.append(req)
+            seen_ids.add(id(req))
+    ordered.extend(probes)
+    return ordered
+
+
 def _enter_h2d_decode_fence(
     stack: ExitStack,
     scheduler: Any,
@@ -1108,27 +1198,47 @@ def make_iso_prefill_pacer(
             else:
                 chosen, used_aged_override = [], False
 
+            # Split unready L2-host co-packers out before PrefillChunkSharer
+            # computes continuing_chunk_limit so chunked_req runs full chunks
+            # without synchronous H2D stalls while post-build lookahead
+            # prefetches the deferred L2 requests behind this forward.
+            ready_chosen = chosen
+            deferred_l2: list[Any] = []
+            if chosen:
+                from sglang_tpu.hooks.hicache_lookahead_load_back import (
+                    filter_ready_copack_candidates,
+                )
+
+                ready_chosen, deferred_l2 = filter_ready_copack_candidates(
+                    self, chosen, running_bs=running_bs
+                )
+            self._tpu_lookahead_priority_reqs = tuple(deferred_l2)
+
             # Cap PrefillAdder.prefill_max_requests (1 for chunked_req itself +
-            # approved probes/co-packed users) without lowering
+            # approved ready probes/co-packed users) without lowering
             # max_running_requests so add_chunked_req always succeeds.
-            co_pack_cap = 1 + len(probes) + len(chosen)
-            chosen_ids = {id(r) for r in chosen}
+            co_pack_cap = 1 + len(probes) + len(ready_chosen)
+            ready_ids = {id(r) for r in ready_chosen}
+            deferred_ids = {id(r) for r in deferred_l2}
             probe_ids = {id(r) for r in probes}
-            if probes or chosen:
+            if probes or ready_chosen or deferred_l2:
                 reordered = (
                     probes
-                    + chosen
+                    + ready_chosen
+                    + deferred_l2
                     + [
                         r
                         for r in users
-                        if id(r) not in chosen_ids and id(r) not in probe_ids
+                        if id(r) not in ready_ids
+                        and id(r) not in deferred_ids
+                        and id(r) not in probe_ids
                     ]
                 )
                 _reorder_waiting_queue(waiting_q, reordered)
 
             with ExitStack() as stack:
                 if (
-                    (probes or chosen)
+                    (probes or ready_chosen)
                     and policy is not None
                     and hasattr(policy, "calc_priority")
                 ):
@@ -1140,16 +1250,50 @@ def make_iso_prefill_pacer(
                         base_ordered = orig_calc_priority(waiting, *p_args, **p_kwargs)
                         live_ids = {id(r) for r in base_ordered}
                         head_probes = [r for r in probes if id(r) in live_ids]
-                        head_chosen = [r for r in chosen if id(r) in live_ids]
+                        head_chosen = [r for r in ready_chosen if id(r) in live_ids]
                         tail = [
                             r
                             for r in base_ordered
-                            if id(r) not in chosen_ids and id(r) not in probe_ids
+                            if id(r) not in ready_ids and id(r) not in probe_ids
                         ]
                         return head_probes + head_chosen + tail
 
                     stack.enter_context(
                         _temp_attr(policy, "calc_priority", _pinned_chunk_calc_priority)
+                    )
+
+                # Scope PrefillChunkSharer to the Iso-approved ready co-packers
+                # so it never shrinks chunked_req to a stranded 1,024-token
+                # micro-chunk for waiting requests that co_pack_cap will block.
+                if policy is not None and hasattr(policy, "continuing_chunk_limit"):
+                    orig_chunk_limit = policy.continuing_chunk_limit
+                    allowed_copack = probes + ready_chosen
+
+                    def _scoped_continuing_chunk_limit(
+                        c_req: Any,
+                        _waiting: Any,
+                        budget: int,
+                        page_size: int,
+                        *c_args: Any,
+                        **c_kwargs: Any,
+                    ) -> Any:
+                        if not allowed_copack:
+                            return None
+                        return orig_chunk_limit(
+                            c_req,
+                            allowed_copack,
+                            budget,
+                            page_size,
+                            *c_args,
+                            **c_kwargs,
+                        )
+
+                    stack.enter_context(
+                        _temp_attr(
+                            policy,
+                            "continuing_chunk_limit",
+                            _scoped_continuing_chunk_limit,
+                        )
                     )
 
                 sched_ext = getattr(self, "scheduler_extension", None)
@@ -1202,8 +1346,8 @@ def make_iso_prefill_pacer(
             extra_admitted = [r for r in _batch_reqs(ret) if r is not chunked_req]
             if extra_admitted:
                 state.iso_admit_count += len(extra_admitted)
-                if used_aged_override and chosen:
-                    aged_req = chosen[0]
+                if used_aged_override and ready_chosen:
+                    aged_req = ready_chosen[0]
                     still_waiting = waiting_q is not None and any(
                         r is aged_req for r in waiting_q
                     )
@@ -1216,7 +1360,7 @@ def make_iso_prefill_pacer(
                     rids=[str(getattr(r, "rid", "")) for r in extra_admitted],
                     debt_ms=state.stratz_debt_ms,
                 )
-            elif not chosen and not probes:
+            elif not ready_chosen and not probes:
                 state.iso_defer_count += 1
                 state.record_decision(
                     "iso_chunk_cap",
@@ -1224,6 +1368,8 @@ def make_iso_prefill_pacer(
                     debt_ms=state.stratz_debt_ms,
                 )
             return ret, out_running
+
+        self._tpu_lookahead_priority_reqs = ()
 
         if waiting_q is None or len(waiting_q) == 0:
             return _call_prefill_raw(

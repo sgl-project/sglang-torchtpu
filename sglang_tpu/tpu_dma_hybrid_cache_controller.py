@@ -213,6 +213,10 @@ class BatchGateCounter(BatchDoneCounter):
             dt = time.perf_counter() - t0
             self.wait_sync_count += 1
             self.wait_sync_time_s += dt
+            # Consume this batch's reload slot once its event has synchronized
+            # so subsequent forwards (e.g. speculative draft steps) do not
+            # repeatedly re-wait on the same slot or stall if it is reused.
+            self.consumer_index = -1
         else:
             super().wait()
         self.wait_up_to(

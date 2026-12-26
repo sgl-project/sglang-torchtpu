@@ -1044,8 +1044,9 @@ def test_ordered_slots_wave_telemetry_and_coalescing(
         assert st["load_dma_wait_s"] >= 0.0
         assert st["load_wall_s"] >= 0.0
         if ordered_slots:
-            # With sorted (dev, host) paired to contiguous staging runs, each
-            # wave has far fewer runs than scattered single-page DMAs.
-            assert st["load_contiguous_runs"] < st["load_pages"]
+            # Global op-level sort before wave slicing packs shuffled pages
+            # targeting contiguous device range [16..39] into exactly 1
+            # contiguous DMA run per wave.
+            assert st["load_contiguous_runs"] == expected_waves
     finally:
         transfer.destroy()

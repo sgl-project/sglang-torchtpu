@@ -1995,6 +1995,124 @@ class TestHiCacheReadinessDeferGate:
                     is None
                 )
 
+    def test_batch_gate_counter_consumes_slot_once_and_decode_clears_stale_index(self):
+        ev = _TrackedEvent("sync_slot", done=False)
+        ctrl = _make_controller()
+        counter = ctrl.layer_done_counter
+        counter.set_event(0, ev)
+        counter.set_consumer(0)
+
+        counter.wait()
+        assert ev.sync_calls == 1
+        assert counter.wait_sync_count == 1
+        assert counter.consumer_index == -1
+
+        # Repeated waits (e.g. speculative draft forwards) must not re-wait on
+        # the already-consumed slot.
+        counter.wait()
+        assert ev.sync_calls == 1
+        assert counter.wait_sync_count == 1
+
+        # A decode ScheduleBatch promoted from prefill clears stale slot state.
+        tree = _FakeTreeCache(ctrl)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+        counter.set_consumer(2)
+        decode_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            hicache_consumer_index=2,
+        )
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            hicache_lookahead_load_back.gate_lookahead_before_run_batch(
+                scheduler, decode_batch
+            )
+        assert counter.consumer_index == -1
+        assert decode_batch.hicache_consumer_index == -1
+
+    def test_filter_ready_copack_candidates_and_priority_iso_lookahead(self):
+        ev1 = _TrackedEvent("priority_l2", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(ctrl, events_to_emit=[ev1])
+
+        # Huge HBM-resident head request at waiting_queue[0] that Iso skips,
+        # plus a cold request and an L2-host request behind it.
+        req_huge_hbm = _make_req("r_huge_hbm", [1] * 600)
+        req_cold = _make_req("r_cold", [2] * 32)
+        req_l2 = _make_req("r_l2", [3] * 64)
+        tree.host_nodes[tuple(req_huge_hbm.origin_input_ids)] = (10, 512)
+        tree.device_nodes.add(10)
+        tree.host_nodes[tuple(req_l2.origin_input_ids)] = (20, 256)
+
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[req_huge_hbm, req_cold, req_l2],
+            chunked_prefill_size=128,
+            max_running_requests=22,
+            disaggregation_mode=DisaggregationMode.NULL,
+            disagg_prefill_transfer_queue=[],
+        )
+        tree._tpu_defer_step_epoch = 10
+
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS, "get", return_value=4
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS,
+                "get",
+                return_value=2,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+        ):
+            ready, deferred = (
+                hicache_lookahead_load_back.filter_ready_copack_candidates(
+                    scheduler, [req_cold, req_l2], running_bs=6
+                )
+            )
+            assert [r.rid for r in ready] == ["r_cold"]
+            assert [r.rid for r in deferred] == ["r_l2"]
+
+            # Recording deferred L2 req on priority list lets lookahead prefetch
+            # it ahead of the huge HBM-resident waiting_queue[0] request.
+            scheduler._tpu_lookahead_priority_reqs = tuple(deferred)
+            started = hicache_lookahead_load_back._maybe_start_lookahead_load_back(
+                scheduler,
+                tree,
+                ctrl,
+                ctrl.layer_done_counter,
+                running_batch=SimpleNamespace(reqs=[object()] * 6),
+            )
+            assert started is True
+            assert [c[0] for c in tree.load_back_calls] == [20]
+
+            # Reaching DEFER_MAX_STEPS forces fallback into ready so no request
+            # can starve indefinitely.
+            tree.device_nodes.discard(20)
+            ctrl.ack_load_queue.clear()
+            tree._tpu_defer_step_epoch = 14
+            ready2, deferred2 = (
+                hicache_lookahead_load_back.filter_ready_copack_candidates(
+                    scheduler, [req_l2], running_bs=6
+                )
+            )
+            assert [r.rid for r in ready2] == ["r_l2"]
+            assert deferred2 == []
+
 
 if __name__ == "__main__":
     unittest.main()

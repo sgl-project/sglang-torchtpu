@@ -1445,3 +1445,120 @@ def test_stratz_physics_scaled_refill_floor_under_iso_bandpass(
     assert steps == int(req_ms // step_ms) + 1
     assert abs(steps - expected_steps) <= 1
     assert sched._tpu_singlehost_p90_state.stratz_refill_count == 1
+
+
+def test_chunked_req_scopes_continuing_chunk_limit_and_splits_unready_l2(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cfg = SingleHostP90Config(iso_t_hi_ms=15.0, iso_t_mid_ms=14.0, iso_t_hard_ms=17.0)
+    pacer = make_iso_prefill_pacer(cfg)
+
+    # Case 1: Iso rejects all waiting co-packers -> continuing_chunk_limit
+    # must return None so chunked_req takes a full chunk instead of 1,024.
+    running_heavy = _make_batch([_make_req(f"r{i}", 260_000) for i in range(6)])
+    chunked = _make_req("chunk_cold", 150_000)
+    w_big = _make_req("w_big", 750_000)
+
+    seen_limit_queues: list[list[str]] = []
+
+    class _FakePolicy:
+        def continuing_chunk_limit(
+            self, c_req, waiting_queue, budget, page_size, *, processed_tokens=0
+        ):
+            seen_limit_queues.append([r.rid for r in waiting_queue])
+            return 1024
+
+    sched_solo = _make_scheduler(
+        max_running_requests=22,
+        waiting=[w_big],
+        running_batch=running_heavy,
+        chunked_req=chunked,
+        policy=_FakePolicy(),
+    )
+
+    solo_limit = {}
+
+    def orig_solo(s, prefill_delayer_single_pass=None, running_batch=None):
+        solo_limit["val"] = s.policy.continuing_chunk_limit(
+            chunked, s.waiting_queue, 8192, 256, processed_tokens=0
+        )
+        return _make_batch([chunked], is_extend=True), running_batch
+
+    pacer(orig_solo, sched_solo, None, running_heavy)
+    assert solo_limit["val"] is None
+    assert seen_limit_queues == []
+
+    # Case 2: Iso picks [w_ready, w_l2] (skipping huge w_tail), filter splits
+    # out w_l2 -> only w_ready is passed to continuing_chunk_limit and w_l2
+    # goes to lookahead priority.
+    running_light = _make_batch([_make_req(f"r{i}", 80_000) for i in range(4)])
+    w_ready = _make_req("w_ready", 20_000)
+    w_l2 = _make_req("w_l2", 30_000)
+    w_tail = _make_req("w_tail", 4_000_000)
+
+    monkeypatch.setattr(
+        "sglang_tpu.hooks.hicache_lookahead_load_back.filter_ready_copack_candidates",
+        lambda s, cands, running_bs: (
+            [r for r in cands if r.rid != "w_l2"],
+            [r for r in cands if r.rid == "w_l2"],
+        ),
+    )
+
+    captured_cap: list[int | None] = []
+
+    class _FakeAdder:
+        def __init__(self, *, prefill_max_requests=None):
+            captured_cap.append(prefill_max_requests)
+
+    class _FakeSchedExt:
+        def prefill_adder_options(self, *args, **kwargs):
+            return _FakeAdder, {}
+
+    sched_split = _make_scheduler(
+        max_running_requests=22,
+        waiting=[w_tail, w_ready, w_l2],
+        running_batch=running_light,
+        chunked_req=chunked,
+        policy=_FakePolicy(),
+        scheduler_extension=_FakeSchedExt(),
+    )
+
+    def orig_split(s, prefill_delayer_single_pass=None, running_batch=None):
+        lim = s.policy.continuing_chunk_limit(
+            chunked, s.waiting_queue, 8192, 256, processed_tokens=0
+        )
+        assert lim == 1024
+        adder_cls, adder_kwargs = s.scheduler_extension.prefill_adder_options()
+        adder_cls(prefill_max_requests=None, **adder_kwargs)
+        return _make_batch([chunked, w_ready], is_extend=True), running_batch
+
+    pacer(orig_split, sched_split, None, running_light)
+    assert seen_limit_queues == [["w_ready"]]
+    assert captured_cap == [2]
+    assert [r.rid for r in sched_split._tpu_lookahead_priority_reqs] == ["w_l2"]
+    assert [r.rid for r in sched_split.waiting_queue[:2]] == ["w_ready", "w_l2"]
+
+
+def test_rank_lookahead_candidates_aligns_with_iso_and_is_tp_deterministic():
+    cfg = SingleHostP90Config(iso_t_hi_ms=15.0, iso_t_mid_ms=14.0, iso_t_hard_ms=17.0)
+    running = _make_batch([_make_req(f"r{i}", 220_000) for i in range(6)])
+    w_huge = _make_req("w_huge", 2_000_000)
+    w_fit = _make_req("w_fit", 40_000)
+    w_mid = _make_req("w_mid", 250_000)
+
+    sched_r0 = _make_scheduler(
+        waiting=[w_huge, w_fit, w_mid], running_batch=running, tp_rank=0
+    )
+    sched_r7 = _make_scheduler(
+        waiting=[w_huge, w_fit, w_mid], running_batch=running, tp_rank=7
+    )
+
+    ranked_r0 = p90_mod.rank_lookahead_candidates(sched_r0, running, config=cfg)
+    ranked_r7 = p90_mod.rank_lookahead_candidates(sched_r7, running, config=cfg)
+    assert ranked_r0 is not None and ranked_r7 is not None
+    assert [r.rid for r in ranked_r0] == [r.rid for r in ranked_r7]
+    # Iso selects the context-complementary winner (w_mid) first and pushes
+    # the over-ceiling head request (w_huge) to the back.
+    assert ranked_r0[0].rid == "w_mid"
+    assert ranked_r0[-1].rid == "w_huge"
+    assert set(r.rid for r in ranked_r0) == {"w_huge", "w_fit", "w_mid"}
