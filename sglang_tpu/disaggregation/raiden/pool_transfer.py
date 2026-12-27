@@ -855,7 +855,7 @@ class RaidenPoolTransfer:
             concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="raiden-stage-fence"
             )
-            if self.stage_parts
+            if self.stage_parts or self.early_close
             else None
         )
 

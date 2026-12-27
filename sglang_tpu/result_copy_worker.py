@@ -44,7 +44,7 @@ class TpuAsyncCopyEvent:
         return self.event.query()
 
 
-def _draft_tail(result: GenerationBatchResult) -> Optional[torch.Tensor]:
+def draft_tail(result: GenerationBatchResult) -> Optional[torch.Tensor]:
     """Tail: a small tensor produced after the step's last KV write; copying it
     to host makes copy_done cover those writes, so the KV free fence can free pages."""
     draft_input = result.next_draft_input
@@ -130,7 +130,7 @@ class TPUAsyncCopyWorker:
         Consumers must call result.copy_done.synchronize() before reading the results.
         """
         event = result.copy_done
-        tail = _draft_tail(result) if self.copy_draft_tail else None
+        tail = draft_tail(result) if self.copy_draft_tail else None
         if tail is not None and tail._base is not None:
             # A view of a pool the next step donates: clone it here, on the scheduler's
             # stream ahead of that step, so the copy thread never reads a donated buffer.

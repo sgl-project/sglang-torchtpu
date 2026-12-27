@@ -23,8 +23,11 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu.disaggregation.raiden import pipeline_final_chunks
 from sglang_tpu.disaggregation.raiden.pipeline_final_chunks import FinalChunks
 from sglang_tpu.disaggregation.raiden.sender import RaidenKVSender
+from sglang_tpu.experimental.speculative.draft_info import HostPaddedDraftInput
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+_NO_DRAFT = SimpleNamespace(next_draft_input=None)
 
 
 def _raiden_sender(room):
@@ -154,7 +157,7 @@ def test_early_close_closes_at_launch_and_on_the_last_stages_token_copy(monkeypa
     assert calls == [("close", 5, first, []), ("close", 6, second, [])]
     calls.clear()
     last = FinalChunks(_transfer(calls, pp_rank=1, early_close=True))
-    last.launched(_scheduler(rows), 1, batch, None)
+    last.launched(_scheduler(rows), 1, batch, _NO_DRAFT)
     assert calls == []
     last.tokens_copied(1, torch.tensor([11, 12]))
     assert calls == [("close", 5, first, [], b"3:11"), ("close", 6, second, [], b"")]
@@ -178,7 +181,7 @@ def test_last_stage_matches_tokens_to_the_batch_as_launched(monkeypatch):
     batch = SimpleNamespace(reqs=[health, plain])
     calls = []
     last = FinalChunks(_transfer(calls, pp_rank=1, early_close=True))
-    last.launched(_scheduler(rows), 0, batch, None)
+    last.launched(_scheduler(rows), 0, batch, _NO_DRAFT)
     batch.reqs.remove(health)
     last.tokens_copied(0, torch.tensor([7, 11]))
     assert calls == [("close", 5, [16, 17, 18, 19], [], b"3:11")]
@@ -186,10 +189,45 @@ def test_last_stage_matches_tokens_to_the_batch_as_launched(monkeypatch):
     logger = Mock()
     monkeypatch.setattr(pipeline_final_chunks, "logger", logger)
     for _ in range(2):
-        last.launched(_scheduler(rows), 0, SimpleNamespace(reqs=[plain]), None)
+        last.launched(_scheduler(rows), 0, SimpleNamespace(reqs=[plain]), _NO_DRAFT)
         last.tokens_copied(0, torch.tensor([7, 11]))
     assert calls == [("close", 5, [16, 17, 18, 19], [], b"")] * 2
     logger.warning.assert_called_once()
+
+
+def _draft_result(tail):
+    draft_input = HostPaddedDraftInput.__new__(HostPaddedDraftInput)
+    draft_input.kv_fence_tail = tail
+    return SimpleNamespace(
+        next_draft_input=draft_input, next_token_ids=torch.zeros(1, dtype=torch.int32)
+    )
+
+
+def test_last_stage_waits_for_the_drafts_kv_write():
+    """The last stage ships the draft model's KV as well, which a program of its
+    own writes after the one that sampled the tokens. Early close fences that
+    write at launch and closes only once it is done; stage groups fence it in
+    place of the tokens."""
+    tail = torch.ones(1)
+    # Row -1: the result point sends the first token.
+    req = _req(_raiden_sender(5), 16, 16, 1, **_first_token(-1))
+    batch = SimpleNamespace(reqs=[req])
+    pages = [16, 17, 18, 19]
+    calls = []
+    written = Mock()
+    written.result.side_effect = lambda: calls.append("written")
+    transfer = _transfer(calls, pp_rank=1, early_close=True)
+    transfer.make_fence = lambda output: calls.append(("fence", output)) or written
+    last = FinalChunks(transfer)
+    last.launched(_scheduler(), 0, batch, _draft_result(tail))
+    assert calls == [("fence", tail)]
+    last.tokens_copied(0, torch.tensor([11]))
+    assert calls[1:] == ["written", ("close", 5, pages, [], b"")]
+    calls.clear()
+    FinalChunks(_transfer(calls, pp_rank=1, stage_parts=True)).launched(
+        _scheduler(), 0, batch, _draft_result(tail)
+    )
+    assert calls == [("fence", tail), ("ready", 5, pages, [], "fence")]
 
 
 def test_prefill_loop_reports_launches_and_the_tokens_its_send_copied():
