@@ -80,6 +80,12 @@ def select_block_sizes(
 
     - At a 2048-token chunk of block-256 fp4 TP8 experts, use tile_m=128 (fused_rs
       tunes that M for block 16 only).
+    - When pre-quantized float8_e4m3fn LHS is supplied for Muse Spark's block-256 fp4
+      TP8 experts at >= 8192 tokens (size_m >= 524288), gathered_lhs_2x_ref halves in
+      VMEM and direct-stage BF16 gmm1_out skips interlude; with 8 staging slots
+      tile_m=384 fits inside TPU7x's 64 MiB VMEM (~60.8 MiB) and reduces expert
+      weight-streaming passes by up to 33%. At 4096 tokens (size_m=262144), average
+      rows per expert is 128, so keeping tile_m=256 avoids padding and bucket loss.
     - When pre-quantized float8_e4m3fn LHS is supplied for Muse Spark's block-2048 fp8
       TP8 experts at >= 4096 tokens (size_m >= 262144), gathered_lhs_2x_ref halves in
       VMEM so tile_m=256 fits cleanly and cuts per-layer latency by ~900 us.
@@ -111,6 +117,17 @@ def select_block_sizes(
         and _device_kind() == "TPU7x"
     ):
         return dataclasses.replace(bs, tile_m=128)
+    if (
+        lhs_is_fp8
+        and size_m >= 524288
+        and (size_k1, size_n1, size_k2, size_n2, size_group, quant_block_size)
+        == (4096, 1024, 512, 4096, 256, 256)
+        and jnp.dtype(w1_dtype) == jnp.float4_e2m1fn
+        and jnp.dtype(out_dtype) == jnp.bfloat16
+        and act_fn == "silu"
+        and _device_kind() == "TPU7x"
+    ):
+        return dataclasses.replace(bs, tile_m=384)
     if (
         lhs_is_fp8
         and size_m >= 262144
@@ -660,6 +677,25 @@ def kernel_main_fused_rs(
         hidden_row_scales_ref is not None and tile_scales_ref is not None
     )
     _use_split_pf = bool(q8_in_gmm1 or pair_parity)
+    # In single-K direct-stage mode, write GMM1's post-activation output directly
+    # into gmm1_out_ref as out_dtype (BF16) and read it straight into GMM2, skipping
+    # the separate interlude copy and saving intermediate_ref + half of gmm1_out_ref
+    # VMEM (0.5 MiB at tile_m=256, 0.75 MiB at tile_m=384).
+    _skip_interlude = (
+        _direct_stage
+        and num_k1 == 1
+        and num_k2 == 1
+        and gmm1_out_ref.dtype == out_dtype
+        and gmm1_out_ref.shape[1] == dims.size_k2
+    )
+    if (
+        intermediate_ref.shape[0] < tile_m // dims.size_lhs_sublane
+        or intermediate_ref.shape[2] < dims.size_k2
+    ):
+        assert _skip_interlude, (
+            f"Dummy intermediate_ref {intermediate_ref.shape} requires _skip_interlude "
+            f"(tile_m={tile_m}, size_k2={dims.size_k2}, gmm1_out_ref={gmm1_out_ref.shape}/{gmm1_out_ref.dtype})"
+        )
 
     def _bucket_cfgs(cfgs, m_rows, fp8_lhs_m=0):
         # Row-scaled FP8 LHS selection:
@@ -683,6 +719,27 @@ def kernel_main_fused_rs(
                     quant_dtype=jnp.float8_e4m3fn.dtype,
                     quant_block_size=cfgs.rhs_cfgs.quant_block_size,
                     row_scale=True,
+                ),
+            )
+        # For small-to-medium FP4 buckets (<= 128 rows on both GMM1 and GMM2),
+        # raw FP4->e4m3fn code conversion with per-block scale-after-matmul avoids
+        # per-column scale-folding VALU work while staying within VREG budget.
+        # Larger buckets (256 rows) keep column-folded single-dot FP8 to avoid
+        # 64-VREG accumulator spills across K-steps.
+        fp4_e4m3_codes_max_m_rows = 128
+        if m_rows <= fp4_e4m3_codes_max_m_rows:
+            return dataclasses.replace(
+                cfgs,
+                tiles=tiles,
+                lhs_cfgs=dataclasses.replace(
+                    cfgs.lhs_cfgs,
+                    quant_dtype=jnp.float8_e4m3fn.dtype,
+                    quant_block_size=cfgs.rhs_cfgs.quant_block_size,
+                    row_scale=True,
+                ),
+                rhs_cfgs=dataclasses.replace(
+                    cfgs.rhs_cfgs,
+                    e4m3_codes=True,
                 ),
             )
         return dataclasses.replace(
@@ -833,11 +890,14 @@ def kernel_main_fused_rs(
             m_rows,
             fp8_lhs_m=tile_m if _w2_is_fp4 else 0,
         )
-        lhs_data = intermediate_ref[
-            pl.ds(0, m_rows // dims.size_lhs_sublane),
-            :,
-            pl.ds(k_id * tile_k2, tile_k2),
-        ]
+        if _skip_interlude:
+            lhs_data = gmm1_out_ref[pl.ds(0, m_rows), pl.ds(k_id * tile_k2, tile_k2)]
+        else:
+            lhs_data = intermediate_ref[
+                pl.ds(0, m_rows // dims.size_lhs_sublane),
+                :,
+                pl.ds(k_id * tile_k2, tile_k2),
+            ]
         w2_tile = w2_buf_ref.at[buf_id]
         w2_sc = w2_scale_buf_ref.at[buf_id] if has_scale else None
         gmm2_dst = (
@@ -874,6 +934,9 @@ def kernel_main_fused_rs(
             gs_up_ref=None if skip_gs2 else w2_gs_ref,
             scatter_mode=True,
             skip_row_mask=skip_row_mask,
+            stage_ref=(
+                tiled_out_2x_ref.at[0, pl.ds(0, m_rows), :] if _direct_stage else None
+            ),
             _k_id=k_id,
             _num_k=num_k2,
             _gm_id=0,
@@ -943,11 +1006,14 @@ def kernel_main_fused_rs(
     # low-token gain) but removes the ~0.5% switch overhead at large sizes.
     # Cost: extra loop body + scratch + metadata partitioning; a tail re-streams
     # its expert's weights once. Marginal vs the ~8% weight-streaming ceiling.
-    M_BUCKETS = [
-        b
-        for b in (8, 16, 32, 64, 128, 160, 192, 256, 512)
-        if dims.size_lhs_sublane <= b <= tile_m
-    ]
+    # Above tile_m=256, cap the bucket ladder to 6 powers-of-two + tile_m so total
+    # scheduled bundles stay ~32K, well below TPU7x's ~48.5K IMEM capacity cliff.
+    _bucket_candidates = (
+        (16, 32, 64, 128, 256, 384)
+        if tile_m > 256
+        else (8, 16, 32, 64, 128, 160, 192, 256, 512)
+    )
+    M_BUCKETS = [b for b in _bucket_candidates if dims.size_lhs_sublane <= b <= tile_m]
     if not M_BUCKETS or M_BUCKETS[-1] != tile_m:
         M_BUCKETS = sorted(set(M_BUCKETS) | {tile_m})
     _w_qdt = cfgs1.rhs_cfgs.quant_dtype
@@ -2065,29 +2131,32 @@ def kernel_main_fused_rs(
                         start_w1_dma(_i, next_e, _i // num_k1, _i % num_k1)
 
             _seg_off()
-            with jax.named_scope("interlude"):
-                # Copy gmm1_out (f32) to intermediate_ref (bf16, scatter layout).
-                # Activation was already applied inside inner_kernel via fuse_act.
-                def _interlude(m_rows):
-                    _interlude_body(m_rows)
+            if not _skip_interlude:
+                with jax.named_scope("interlude"):
+                    # Copy gmm1_out (f32) to intermediate_ref (bf16, scatter layout).
+                    # Activation was already applied inside inner_kernel via fuse_act.
+                    def _interlude(m_rows):
+                        _interlude_body(m_rows)
 
-                def _interlude_body(m_rows):
-                    gmm1_result = gmm1_out_ref[pl.ds(0, m_rows)]
-                    k2_pad = dims.size_k2 - gmm1_result.shape[1]
-                    if k2_pad > 0:
-                        gmm1_result = jnp.concatenate(
-                            [
-                                gmm1_result,
-                                jnp.zeros((m_rows, k2_pad), dtype=gmm1_result.dtype),
-                            ],
-                            axis=1,
-                        )
-                    m_sub = m_rows // dims.size_lhs_sublane
-                    intermediate_ref[pl.ds(0, m_sub)] = gmm1_result.astype(
-                        out_dtype
-                    ).reshape(m_sub, dims.size_lhs_sublane, dims.size_k2)
+                    def _interlude_body(m_rows):
+                        gmm1_result = gmm1_out_ref[pl.ds(0, m_rows)]
+                        k2_pad = dims.size_k2 - gmm1_result.shape[1]
+                        if k2_pad > 0:
+                            gmm1_result = jnp.concatenate(
+                                [
+                                    gmm1_result,
+                                    jnp.zeros(
+                                        (m_rows, k2_pad), dtype=gmm1_result.dtype
+                                    ),
+                                ],
+                                axis=1,
+                            )
+                        m_sub = m_rows // dims.size_lhs_sublane
+                        intermediate_ref[pl.ds(0, m_sub)] = gmm1_result.astype(
+                            out_dtype
+                        ).reshape(m_sub, dims.size_lhs_sublane, dims.size_k2)
 
-                _dispatch(_interlude)
+                    _dispatch(_interlude)
 
             _seg_on("seg_mid")
             if staging_rows:
@@ -2974,6 +3043,18 @@ def gmm_v2_fused_rs(
         and tile_n2 % (_sls_out * num_lanes) == 0
     )
 
+    _gmm1_out_cols = size_n1 // 2 if act_fn else size_n1
+    _host_skip_interlude = (
+        _host_direct_stage
+        and fused_dims.size_k1 == tile_k1
+        and fused_dims.size_k2 == tile_k2
+        and _gmm1_out_cols == size_k2
+    )
+
+    # 10 staging slots at tile_m<=256 (20 MiB); 8 slots at tile_m=384 (24 MiB)
+    # keeps total VMEM around ~60.8 MiB within TPU7x's 64 MiB VMEM budget.
+    staging_slots = 8 if tile_m > 256 else 10
+
     scratch_shapes = [
         # metadata_ref
         MetadataRef(
@@ -2988,22 +3069,31 @@ def gmm_v2_fused_rs(
         # gathered_lhs_2x_ref (stays float8_e4m3fn when caller passes pre-quantized xe8,
         # halving VMEM footprint and DMA bytes)
         pltpu.VMEM((2, tile_m, padded_k1 // num_lanes, num_lanes), hidden_states.dtype),
-        # gmm1_out_ref
-        pltpu.VMEM((tile_m, size_n1 // 2 if act_fn else size_n1), jnp.float32),
-        # intermediate_ref
+        # gmm1_out_ref (holds out_dtype directly when single-K direct-stage skips interlude)
         pltpu.VMEM(
-            (tile_m // size_lhs_sublane, size_lhs_sublane, size_k2),
+            (tile_m, _gmm1_out_cols),
+            out_dtype if _host_skip_interlude else jnp.float32,
+        ),
+        # intermediate_ref (minimal dummy when single-K direct-stage reads gmm1_out_ref)
+        pltpu.VMEM(
+            (1, size_lhs_sublane, num_lanes)
+            if _host_skip_interlude
+            else (tile_m // size_lhs_sublane, size_lhs_sublane, size_k2),
             out_dtype,
         ),
-        # tiled_out_2x_ref (dead when _direct_stage writes straight to scatter_staging_3x_ref)
+        # tiled_out_2x_ref: in _host_direct_stage mode, reused as a 2D
+        # [1, tile_m, _sls_out * num_lanes] column-group stage for GMM2 epilogue
+        # relayout (1.0 MiB at tile_m=256, 1.5 MiB at tile_m=384).
         pltpu.VMEM(
-            (1, _sls_out, num_lanes) if _host_direct_stage else (2, tile_m, aligned_n2),
+            (1, tile_m, _sls_out * num_lanes)
+            if _host_direct_stage
+            else (2, tile_m, aligned_n2),
             out_dtype,
         ),
         # scatter_staging_3x_ref — 4D: first-dim selects the staging slot,
         # avoids dynamic offset that triggers Mosaic VMEM tiling alignment error.
         pltpu.VMEM(
-            (10, tile_m, n2_cols, num_lanes),
+            (staging_slots, tile_m, n2_cols, num_lanes),
             out_dtype,
         ),
         # partial_out1_ref
@@ -3029,7 +3119,7 @@ def gmm_v2_fused_rs(
         pltpu.SemaphoreType.DMA((1,)),
         # gm_id_ref: [0]=gm_id, then per-slot send counts, then per-slot local counts
         pltpu.SMEM(
-            (1 + 2 * 10 + (1 if _q8_bb else 0) + (0),),
+            (1 + 2 * staging_slots + (1 if _q8_bb else 0) + (0),),
             jnp.int32,
         ),
         # w1_buf_ref
@@ -3090,9 +3180,9 @@ def gmm_v2_fused_rs(
         pltpu.SemaphoreType.DMA((1,)),
         # --- ICI direct-write buffers ---
         # send_sems_ref (per staging slot)
-        pltpu.SemaphoreType.REGULAR((10,)),
+        pltpu.SemaphoreType.REGULAR((staging_slots,)),
         # local_write_sems_ref (per staging slot)
-        pltpu.SemaphoreType.REGULAR((10,)),
+        pltpu.SemaphoreType.REGULAR((staging_slots,)),
         # recv_sem_ref (for incoming remote writes, 1 slot)
         pltpu.SemaphoreType.REGULAR((1,)),
     ]
@@ -3254,7 +3344,7 @@ def gmm_v2_fused_rs(
         # pair exchange writes every receive row exactly once
         skip_out_zero=True,
         row_loop_unroll=8,
-        staging_slots=10,
+        staging_slots=staging_slots,
         pair_exchange=True,
         pair_meta_base=pair_meta_base,
         pair_meta_stride=pair_meta_stride,
@@ -3303,7 +3393,7 @@ def gmm_v2_fused_rs(
         pltpu.SemaphoreType.REGULAR((ring_depth,)),
         pltpu.SemaphoreType.REGULAR((1,)),
     ]
-    q8_rows_shape = (10, tile_m)
+    q8_rows_shape = (staging_slots, tile_m)
     scratch_shapes = scratch_shapes + [
         pltpu.VMEM((*q8_rows_shape, n2_cols, num_lanes), jnp.float8_e4m3fn),
         pltpu.VMEM((*q8_rows_shape, num_lanes), jnp.float32),

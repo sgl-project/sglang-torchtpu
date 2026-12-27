@@ -63,6 +63,7 @@ def inner_kernel(
     _n_id: int | None = None,
     skip_row_mask: bool = False,
     prequant_row_scale: jax.Array | None = None,
+    stage_ref: jax.Ref | None = None,
 ):
     """Inner kernel invoked by emit_pipeline to perform matmul.
 
@@ -301,39 +302,64 @@ def inner_kernel(
                     # zero clip, 1 FP8xFP8 dot over all of K instead of K/256 dots/VPOPs).
                     b_start = start_k // rhs_qbs
                     b_end = end_k // rhs_qbs
-                    scales_list = [
-                        _get_scale_slice(b_id, start_n, end_n).astype(jnp.float32)
-                        for b_id in range(b_start, b_end)
-                    ]
-                    # Balanced tree reduction keeps (1, col_size) slices legal in Mosaic
-                    # even when n_blocks=2 (GMM2) and avoids sublane shuffles.
-                    cur = [jnp.abs(s) for s in scales_list]
-                    while len(cur) > 1:
-                        nxt = [
-                            jnp.maximum(cur[j], cur[j + 1])
-                            for j in range(0, len(cur) - 1, 2)
-                        ]
-                        if len(cur) % 2:
-                            nxt.append(cur[-1])
-                        cur = nxt
-                    s_amax = cur[0]
                     fp4_max = float(jnp.finfo(jnp.float4_e2m1fn).max)
                     # 440.0 leaves ~1.8% headroom below e4m3fn max (448.0) for bf16 rounding.
                     e4m3_safe_target = 440.0
-                    rhs_online_scale = s_amax * (fp4_max / e4m3_safe_target)
-                    safe_amax = jnp.where(s_amax == 0, 1.0, s_amax)
-                    inv_col = jnp.where(
-                        s_amax == 0,
-                        0.0,
-                        (e4m3_safe_target / fp4_max) / safe_amax,
-                    )
-                    fp8_slices = [
-                        (
-                            _to_bf16(block_rhs[i * rhs_qbs : (i + 1) * rhs_qbs])
-                            * (scales_list[i] * inv_col).astype(jnp.bfloat16)
-                        ).astype(cfgs.lhs_cfgs.quant_dtype)
-                        for i in range(b_end - b_start)
-                    ]
+                    rhs_scale_ndim = tiled_rhs_ref.get_scale().ndim
+                    if b_end - b_start == 16 and rhs_scale_ndim <= 3:
+                        # Single vectorized [16, col_size] scale load & column-wise amax
+                        # across the 16 K=256 blocks (K=4096) instead of 16 separate
+                        # (1, col_size) slices and a manual reduction tree.
+                        scales16 = _load_scale_16(b_start, start_n, end_n).astype(
+                            jnp.float32
+                        )
+                        s_amax = jnp.max(jnp.abs(scales16), axis=0, keepdims=True)
+                        rhs_online_scale = s_amax * (fp4_max / e4m3_safe_target)
+                        safe_amax = jnp.where(s_amax == 0, 1.0, s_amax)
+                        inv_col = jnp.where(
+                            s_amax == 0,
+                            0.0,
+                            (e4m3_safe_target / fp4_max) / safe_amax,
+                        )
+                        scaled16 = (scales16 * inv_col).astype(jnp.bfloat16)
+                        fp8_slices = [
+                            (
+                                _to_bf16(block_rhs[i * rhs_qbs : (i + 1) * rhs_qbs])
+                                * scaled16[i : i + 1]
+                            ).astype(cfgs.lhs_cfgs.quant_dtype)
+                            for i in range(16)
+                        ]
+                    else:
+                        scales_list = [
+                            _get_scale_slice(b_id, start_n, end_n).astype(jnp.float32)
+                            for b_id in range(b_start, b_end)
+                        ]
+                        # Balanced tree reduction keeps (1, col_size) slices legal in Mosaic
+                        # even when n_blocks=2 (GMM2) and avoids sublane shuffles.
+                        cur = [jnp.abs(s) for s in scales_list]
+                        while len(cur) > 1:
+                            nxt = [
+                                jnp.maximum(cur[j], cur[j + 1])
+                                for j in range(0, len(cur) - 1, 2)
+                            ]
+                            if len(cur) % 2:
+                                nxt.append(cur[-1])
+                            cur = nxt
+                        s_amax = cur[0]
+                        rhs_online_scale = s_amax * (fp4_max / e4m3_safe_target)
+                        safe_amax = jnp.where(s_amax == 0, 1.0, s_amax)
+                        inv_col = jnp.where(
+                            s_amax == 0,
+                            0.0,
+                            (e4m3_safe_target / fp4_max) / safe_amax,
+                        )
+                        fp8_slices = [
+                            (
+                                _to_bf16(block_rhs[i * rhs_qbs : (i + 1) * rhs_qbs])
+                                * (scales_list[i] * inv_col).astype(jnp.bfloat16)
+                            ).astype(cfgs.lhs_cfgs.quant_dtype)
+                            for i in range(b_end - b_start)
+                        ]
                     block_rhs_for_matmul = (
                         fp8_slices[0]
                         if len(fp8_slices) == 1
@@ -469,7 +495,12 @@ def inner_kernel(
                         metadata_ref.gm_id_to_group_id[_resolved_gm_id] if has_gs else 0
                     )
                     gs_2 = gs_gate_ref[_gid].astype(acc_ref.dtype) if has_gs else None
-                    share_lhs = q_block_size < cfgs.tiles.tile_k
+                    # Sharing LHS across n_grp=8 accumulators overflows VREGs when
+                    # e4m3_codes runs multiple K-steps per column block.
+                    share_lhs = (
+                        q_block_size < cfgs.tiles.tile_k
+                        and not cfgs.rhs_cfgs.e4m3_codes
+                    )
                     grp_cols = cols_per_grp
                     if cols_per_grp % grp_cols or grp_cols % mxu_size:
                         raise ValueError(
@@ -480,8 +511,20 @@ def inner_kernel(
                     # f32 rows relayout as (8, 128) tiles and pack after (same values)
                     grp_dtype = tiled_out_ref.dtype
                     n_grp = grp_cols // mxu_size
+                    use_stage = stage_ref is not None and not share_lhs
+                    if use_stage:
+                        if stage_ref.dtype != grp_dtype:
+                            raise ValueError(
+                                f"stage_ref dtype {stage_ref.dtype} != {grp_dtype}"
+                            )
+                        if stage_ref.shape != (cfgs.tiles.tile_m, grp_cols):
+                            raise ValueError(
+                                f"stage_ref shape {stage_ref.shape} != "
+                                f"{(cfgs.tiles.tile_m, grp_cols)}"
+                            )
                     for g_col in range(0, rhs_tile_n, grp_cols):
                         if share_lhs:
+                            assert not use_stage
                             accs = [
                                 jnp.zeros(
                                     (cfgs.tiles.tile_m, mxu_size), dtype=acc_ref.dtype
@@ -512,46 +555,85 @@ def inner_kernel(
                                 )
                         else:
                             grp_outs = []
-                            for start_n in range(g_col, g_col + grp_cols, mxu_size):
-                                acc_n = jnp.zeros(
-                                    (cfgs.tiles.tile_m, mxu_size), dtype=acc_ref.dtype
-                                )
-                                for start_k in range(
-                                    0, cfgs.tiles.tile_k, q_block_size
-                                ):
-                                    end_k = min(
-                                        cfgs.tiles.tile_k, start_k + q_block_size
-                                    )
-                                    block_lhs = lhs_src[:, start_k:end_k]
-                                    acc_n += _quant_col_step(
-                                        block_lhs,
-                                        start_k,
-                                        end_k,
+                            for c_idx, start_n in enumerate(
+                                range(g_col, g_col + grp_cols, mxu_size)
+                            ):
+                                if q_block_size >= cfgs.tiles.tile_k:
+                                    acc_n = _quant_col_step(
+                                        lhs_src[:, 0 : cfgs.tiles.tile_k],
+                                        0,
+                                        cfgs.tiles.tile_k,
                                         start_n,
                                         start_n + mxu_size,
-                                    )
+                                    ).astype(acc_ref.dtype)
+                                else:
+                                    acc_n = None
+                                    for start_k in range(
+                                        0, cfgs.tiles.tile_k, q_block_size
+                                    ):
+                                        end_k = min(
+                                            cfgs.tiles.tile_k, start_k + q_block_size
+                                        )
+                                        part = _quant_col_step(
+                                            lhs_src[:, start_k:end_k],
+                                            start_k,
+                                            end_k,
+                                            start_n,
+                                            start_n + mxu_size,
+                                        )
+                                        acc_n = (
+                                            part.astype(acc_ref.dtype)
+                                            if acc_n is None
+                                            else (acc_n + part)
+                                        )
                                 acc_n = _row_rescale(acc_n)
                                 if gs_2 is not None:
                                     acc_n *= gs_2
-                                grp_outs.append(
-                                    (
-                                        acc_n
-                                        if mask_col is None
-                                        else jnp.where(mask_col, acc_n, 0)
-                                    ).astype(grp_dtype)
-                                )
+                                out_blk = (
+                                    acc_n
+                                    if mask_col is None
+                                    else jnp.where(mask_col, acc_n, 0)
+                                ).astype(grp_dtype)
+                                if use_stage:
+                                    # Stage each mxu_size-wide block directly to 2D VMEM so
+                                    # column outputs do not accumulate live in VREGs across
+                                    # the 2048-column group.
+                                    stage_ref[:, pl.ds(c_idx * mxu_size, mxu_size)] = (
+                                        out_blk
+                                    )
+                                else:
+                                    grp_outs.append(out_blk)
                         g_blk = g_col // num_lanes
-                        with (
-                            contextlib.nullcontext()
-                            if share_lhs
-                            else _frs_scope("frs_epilogue")
-                        ):
-                            grp_val = jnp.concatenate(grp_outs, axis=1).reshape(
-                                cfgs.tiles.tile_m, grp_blks, num_lanes
+                        if use_stage:
+                            # Relayout 2D [tile_m, grp_cols] -> 3D [tile_m, grp_blks, 128]
+                            # in 32-row strips so VREG pressure stays bounded during the
+                            # epilogue without spilling.
+                            row_strip = (
+                                32
+                                if cfgs.tiles.tile_m >= 32
+                                and cfgs.tiles.tile_m % 32 == 0
+                                else cfgs.tiles.tile_m
                             )
-                            if grp_dtype != tiled_out_ref.dtype:
-                                grp_val = grp_val.astype(tiled_out_ref.dtype)
-                            tiled_out_ref[:, pl.ds(g_blk, grp_blks), :] = grp_val
+                            with _frs_scope("frs_epilogue"):
+                                for r0 in range(0, cfgs.tiles.tile_m, row_strip):
+                                    rs = pl.ds(r0, row_strip)
+                                    tiled_out_ref[rs, pl.ds(g_blk, grp_blks), :] = (
+                                        stage_ref[rs, :].reshape(
+                                            row_strip, grp_blks, num_lanes
+                                        )
+                                    )
+                        else:
+                            with (
+                                contextlib.nullcontext()
+                                if share_lhs
+                                else _frs_scope("frs_epilogue")
+                            ):
+                                grp_val = jnp.concatenate(grp_outs, axis=1).reshape(
+                                    cfgs.tiles.tile_m, grp_blks, num_lanes
+                                )
+                                if grp_dtype != tiled_out_ref.dtype:
+                                    grp_val = grp_val.astype(tiled_out_ref.dtype)
+                                tiled_out_ref[:, pl.ds(g_blk, grp_blks), :] = grp_val
                         if share_lhs:
                             _e_scope.__exit__(None, None, None)
                     return
@@ -600,26 +682,34 @@ def inner_kernel(
                             )
                         )
                     else:
+                        # Finish gate_c's K-loop before allocating up_c so only 1
+                        # [tile_m, mxu_size] f32 accumulator is live during gate_c
+                        # (avoids register spills on 128-row e4m3_codes tiles).
                         gate_c = jnp.zeros(
                             (cfgs.tiles.tile_m, mxu_size), dtype=acc_ref.dtype
                         )
+                        for start_k in range(0, cfgs.tiles.tile_k, q_block_size):
+                            end_k = min(cfgs.tiles.tile_k, start_k + q_block_size)
+                            gate_c += _quant_col_step(
+                                lhs_src[:, start_k:end_k],
+                                start_k,
+                                end_k,
+                                start_n,
+                                end_n,
+                            )
+                        gate_c = _row_rescale(gate_c)
                         up_c = jnp.zeros(
                             (cfgs.tiles.tile_m, mxu_size), dtype=acc_ref.dtype
                         )
                         for start_k in range(0, cfgs.tiles.tile_k, q_block_size):
                             end_k = min(cfgs.tiles.tile_k, start_k + q_block_size)
-                            block_lhs = lhs_src[:, start_k:end_k]
-                            gate_c += _quant_col_step(
-                                block_lhs, start_k, end_k, start_n, end_n
-                            )
                             up_c += _quant_col_step(
-                                block_lhs,
+                                lhs_src[:, start_k:end_k],
                                 start_k,
                                 end_k,
                                 half_n + start_n,
                                 half_n + end_n,
                             )
-                        gate_c = _row_rescale(gate_c)
                         up_c = _row_rescale(up_c)
                     if has_gs:
                         gate_c *= gs_g

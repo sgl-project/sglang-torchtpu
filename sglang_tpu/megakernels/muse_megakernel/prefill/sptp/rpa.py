@@ -37,9 +37,11 @@ def new_kv(k, v, page_size: int):
 
 
 # Prefill blocks (bq:bkv) of global / sliding-window layers.
+# Global uses bkv=2048 (halving KV-loop iterations and doubling PV contraction depth)
+# paired with rolled KV-head unmasked execution to stay under TPU7x's ~48.5K IMEM cliff.
 # SWA uses bkv=1024 with per-sequence SWA page-phase alignment (schedule.use_swa_page_phase)
 # and skip_pad_q_group=64 so packed multi-request batches skip padded query rows cleanly.
-_GLOBAL_BLOCKS = (1024, 1024)
+_GLOBAL_BLOCKS = (1024, 2048)
 _SWA_BLOCKS = (512, 1024)
 _DEFAULT_SKIP_PAD_Q_GROUP = 64
 

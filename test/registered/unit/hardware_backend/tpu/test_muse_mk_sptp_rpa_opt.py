@@ -5,13 +5,19 @@ import os
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang.test.ci.ci_register import register_tpu_ci
-from sglang_tpu.attention.pallas.batched_rpa import configs, schedule, transposed
+from sglang_tpu.attention.pallas.batched_rpa import (
+    configs,
+    schedule,
+    transposed,
+    transposed_streams,
+)
 from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa
 
 register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
@@ -55,7 +61,7 @@ def _muse_cfgs(
 @pytest.mark.parametrize(
     ("sliding_window", "explicit_blocks", "env_overrides", "expected"),
     [
-        (None, None, {}, (1024, 1024)),
+        (None, None, {}, (1024, 2048)),
         (2048, None, {}, (512, 1024)),
         (None, (512, 1024), {}, (512, 1024)),
         (
@@ -92,7 +98,7 @@ def test_resolve_blocks_defaults_and_env_overrides(
 @pytest.mark.parametrize(
     ("sliding_window", "expected_bq", "expected_bkv", "expected_max_rows"),
     [
-        (None, 1024, 1024, 768),
+        (None, 1024, 2048, 768),
         (2048, 512, 1024, 256),
     ],
 )
@@ -180,10 +186,40 @@ def test_masked_subchunk_live_exact(lo_base, window):
 
 @pytest.mark.parametrize(
     ("bkv", "expected_kc"),
-    [(512, 512), (1024, 1024), (1536, 1536), (2048, 1024), (4096, 1024)],
+    [(512, 512), (1024, 1024), (1536, 1536), (2048, 2048), (4096, 2048)],
 )
 def test_key_chunk_size(bkv, expected_kc):
     kc = transposed._key_chunk_size(bkv)
     assert kc == expected_kc
     assert bkv % kc == 0
     assert kc <= transposed._NO_MAX_KEY_CHUNK_CAP
+
+
+def test_exp2_valu_quad_bf16_ref_exhaustive_accuracy():
+    """Every finite BF16 value in [-62, 63] stays within 1 BF16 ULP of exact 2^x."""
+    all_u16 = jnp.arange(0, 65536, dtype=jnp.uint16)
+    all_bf16 = jax.lax.bitcast_convert_type(all_u16, jnp.bfloat16)
+    xs_f32 = all_bf16.astype(jnp.float32)
+    mask = jnp.isfinite(xs_f32) & (xs_f32 >= -62.0) & (xs_f32 <= 63.0)
+    xs = all_bf16[mask]
+    got = transposed_streams.exp2_valu_quad_bf16_ref(xs)
+    ref = jnp.exp2(xs.astype(jnp.float32)).astype(jnp.bfloat16)
+    got_u16 = jax.lax.bitcast_convert_type(got, jnp.uint16).astype(jnp.int32)
+    ref_u16 = jax.lax.bitcast_convert_type(ref, jnp.uint16).astype(jnp.int32)
+    max_ulp = int(jnp.max(jnp.abs(got_u16 - ref_u16)))
+    assert max_ulp <= 1, f"Expected <= 1 BF16 ULP, got {max_ulp}"
+
+
+@pytest.mark.parametrize(
+    ("val", "expected_clamped"),
+    [(-1e30, -62.0), (-100.0, -62.0), (-62.0, -62.0), (63.0, 63.0), (100.0, 63.0)],
+)
+def test_exp2_valu_quad_bf16_ref_extreme_clamping(val, expected_clamped):
+    got = transposed_streams.exp2_valu_quad_bf16_ref(
+        jnp.asarray([val], dtype=jnp.bfloat16)
+    )
+    ref = transposed_streams.exp2_valu_quad_bf16_ref(
+        jnp.asarray([expected_clamped], dtype=jnp.bfloat16)
+    )
+    assert bool(jnp.all(jnp.isfinite(got)))
+    assert bool(jnp.array_equal(got, ref))

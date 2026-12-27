@@ -68,6 +68,14 @@ _EXP2_VALU_MIN = -62.0
 _EXP2_VALU_MAX = 63.0
 _EXP2_VALU_MAGIC = 192.0
 _EXP2_CUBIC_COEFFS = (1.0, 0.69314718, 0.24022651, 0.05550411)
+# Degree-2 Chebyshev minimax fit of 2^f on f in [-0.5, 0.5]; <= 1 BF16 ULP error across
+# [-62.0, 63.0] while saving 2 VALU ops per vector relative to the cubic polynomial.
+# Pre-scaling by 2^-64 places poly(f) in [0.707 * 2^-64, 1.414 * 2^-64] (BF16 biased
+# exponent 62 or 63, sign bit 0), so adding ((u & 0x7F) << 7) directly into its uint32
+# bit pattern adds (n + 64) to the exponent with zero carry into the sign bit or upper
+# packed half-word — saving another 2 VALU ops (bias add + BF16 multiply) per vector.
+_EXP2_QUAD_COEFFS = (0.99994822, 0.70151027, 0.24229484)
+_EXP2_QUAD_PRESCALE = 2.0 ** (-64)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -331,6 +339,29 @@ class MxuAccPool:
         return pltpu.matmul_pop(addr, (rows, MXU_WIDTH), jnp.float32, mxu_index=mxu)
 
 
+def exp2_valu_quad_bf16(x: jax.Array) -> jax.Array:
+    """Compute ``2^x`` for BF16 ``x`` on the TPU VALU using a degree-2 Chebyshev fit.
+
+    Args:
+        x: BF16 score tensor of shape ``[rows, lanes]`` inside a Pallas TPU kernel
+            (with ``rows`` a multiple of 16 and ``lanes`` a multiple of 128).
+
+    Returns:
+        BF16 approximation of ``2^x`` accurate to <= 1 BF16 ULP over ``[-62, 63]``,
+        safely clamped outside ``[-62, 63]`` so extreme scores never wrap exponents.
+    """
+    x = jnp.clip(x, jnp.bfloat16(_EXP2_VALU_MIN), jnp.bfloat16(_EXP2_VALU_MAX))
+    magic = jnp.bfloat16(_EXP2_VALU_MAGIC)
+    t = x + magic
+    f = x - (t - magic)
+    c0, c1, c2 = (jnp.bfloat16(c * _EXP2_QUAD_PRESCALE) for c in _EXP2_QUAD_COEFFS)
+    poly = c0 + f * (c1 + f * c2)
+    u = pltpu.bitcast(t, jnp.uint32)
+    pu = pltpu.bitcast(poly, jnp.uint32)
+    res_u = pu + ((u & jnp.uint32(0x007F007F)) << jnp.uint32(7))
+    return pltpu.bitcast(res_u, jnp.bfloat16)
+
+
 def exp2_valu_bf16(x: jax.Array) -> jax.Array:
     """Compute ``2^x`` for BF16 ``x`` on the TPU VALU (offloading the EUP).
 
@@ -363,6 +394,20 @@ def exp2_valu_bf16_ref(x: jax.Array) -> jax.Array:
     u = lax.bitcast_convert_type(t, jnp.uint16).astype(jnp.uint32)
     bits = (((u & 0x7F) + 0x3F) << 7).astype(jnp.uint16)
     return poly * lax.bitcast_convert_type(bits, jnp.bfloat16)
+
+
+def exp2_valu_quad_bf16_ref(x: jax.Array) -> jax.Array:
+    """Portable JAX reference bit-identical to ``exp2_valu_quad_bf16`` for CPU tests."""
+    x = jnp.clip(x, jnp.bfloat16(_EXP2_VALU_MIN), jnp.bfloat16(_EXP2_VALU_MAX))
+    magic = jnp.bfloat16(_EXP2_VALU_MAGIC)
+    t = x + magic
+    f = x - (t - magic)
+    c0, c1, c2 = (jnp.bfloat16(c * _EXP2_QUAD_PRESCALE) for c in _EXP2_QUAD_COEFFS)
+    poly = c0 + f * (c1 + f * c2)
+    u = lax.bitcast_convert_type(t, jnp.uint16).astype(jnp.uint32)
+    pu = lax.bitcast_convert_type(poly, jnp.uint16).astype(jnp.uint32)
+    res_u = (pu + ((u & 0x7F) << 7)).astype(jnp.uint16)
+    return lax.bitcast_convert_type(res_u, jnp.bfloat16)
 
 
 def padded_kt_hilo(kh: jax.Array) -> jax.Array:

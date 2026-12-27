@@ -231,6 +231,18 @@ SKIP_PAD_Q_LARGE_BQ_MIN_TOKENS = 1024
 SKIP_PAD_Q_LARGE_BQ_MIN_GROUPS = 16
 SKIP_PAD_Q_LARGE_BQ_MAX_LIVE_FRACTION = 0.75
 
+# Interleaved EUP/VALU exp2 split for unmasked full-Q global tiles (kc >= 1024):
+# offloading 16 of every 64 key rows (25%) onto VALU via degree-2 Chebyshev exp2
+# removes dynamic EUP stalls while keeping VALU under the MXU MRB pop wall.
+_UNMASKED_EXP2_STRIP_ROWS = 64
+_UNMASKED_EXP2_EUP_ROWS = 48
+_UNMASKED_EXP2_MIN_KC = 1024
+# At bkv >= 2048 keys/tile, roll the KV-head loop on unmasked full-Q tiles so
+# total VLIW bundles stay near ~38.6K (~10K headroom under TPU7x's ~48.5K IMEM
+# cliff) even with 4x masked-loop unrolling.
+_UNMASKED_KV_LOOP_MIN_BKV = 2048
+_MASKED_LOOP_UNROLL = 4
+
 
 def skip_group_tokens(cfgs: configs.RpaConfigs) -> int:
     """Query tokens per partial-block loop iteration: the configured group rounded down
@@ -302,11 +314,11 @@ def _vt(v: jax.Array, kv_head, cfgs: configs.RpaConfigs) -> jax.Array:
     )
 
 
-# Largest key sub-chunk streamed in registers for no_max tiles. At head_dim=64
-# and 256 query lanes, 1536 keys hold [1536, 256] f32 scores (1.5 MiB) and bf16
-# probabilities (0.75 MiB); wider bkv tiles (2048, 4096) stage V^T in VMEM and
-# stream kc=1024 key sub-chunks (1.0 MiB scores + 0.5 MiB probs).
-_NO_MAX_KEY_CHUNK_CAP = 1536
+# Largest key sub-chunk streamed in a single pass for no_max tiles. At
+# head_dim=64 and 256 query lanes, 2048 keys eliminate the inner key-chunk
+# loop on bkv=2048 tiles and double PV contraction depth while staying inside
+# VMEM; wider bkv tiles (e.g. 4096) stage V^T in VMEM and stream sub-chunks.
+_NO_MAX_KEY_CHUNK_CAP = 2048
 
 # Key sub-chunk width for interleaved static-head masked tiles. At 256 query
 # lanes (bq_c_sz=32, 8 q-heads/kv-head), [256, 256] int32 q_kv_diff occupies
@@ -410,7 +422,7 @@ def _key_chunk_size(bkv: int, cap: int = _NO_MAX_KEY_CHUNK_CAP) -> int:
 
     Returns:
         Positive divisor ``kc`` of ``bkv`` with ``kc <= min(bkv, cap)``.
-        For example: 1024 -> 1024, 1536 -> 1536, 2048 -> 1024, 4096 -> 1024.
+        For example: 1024 -> 1024, 1536 -> 1536, 2048 -> 2048, 4096 -> 2048.
     """
     if bkv <= cap:
         return bkv
@@ -510,7 +522,11 @@ def tile(
     n_qc = cfgs.bq_sz // cfgs.bq_c_sz
     # Roll masked tiles once n_qc * num_kv_heads >= 32 (both bq=1024 global and
     # bq=512 SWA with 2 KV heads) to keep the hot full tile unrolled under 48K IMEM.
-    mask_loop_unroll = 4 if apply_mask and n_qc * cfgs.model.num_kv_heads >= 32 else 0
+    mask_loop_unroll = (
+        _MASKED_LOOP_UNROLL
+        if apply_mask and n_qc * cfgs.model.num_kv_heads >= 32
+        else 0
+    )
     use_streams = use_mxu and not apply_mask and not grouped
     if use_mxu and acc_pool is None:
         acc_pool = transposed_streams.MxuAccPool.create(
@@ -807,7 +823,24 @@ def tile(
                     if (window := cfgs.model.sliding_window) is not None:
                         mask = jnp.logical_and(mask, diff < window + offset - bq_start)
                     s = jnp.where(mask, s, mask_value)
-                p = jnp.exp2(s)  # [kc, lanes] bf16
+                if (
+                    not apply_mask
+                    and not grouped
+                    and kc >= _UNMASKED_EXP2_MIN_KC
+                    and kc % _UNMASKED_EXP2_STRIP_ROWS == 0
+                ):
+                    p_parts = []
+                    for r0 in range(0, kc, _UNMASKED_EXP2_STRIP_ROWS):
+                        eup_end = r0 + _UNMASKED_EXP2_EUP_ROWS
+                        p_parts.append(jnp.exp2(s[r0:eup_end]))
+                        p_parts.append(
+                            transposed_streams.exp2_valu_quad_bf16(
+                                s[eup_end : r0 + _UNMASKED_EXP2_STRIP_ROWS]
+                            )
+                        )
+                    p = jnp.concatenate(p_parts, axis=0)
+                else:
+                    p = jnp.exp2(s)  # [kc, lanes] bf16
                 vt_slice = (
                     vt[:, pl.ds(c0, kc)] if vt_ref is not None else vt[:, c0 : c0 + kc]
                 )
@@ -896,7 +929,10 @@ def tile(
             for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
                 q_chunk(bq_start, slice(bq_start * heads, bq_start * heads + lanes))
 
-    if cfgs.serve.transposed_kv_loop and (use_mxu or not apply_mask):
+    roll_kv_heads = cfgs.serve.transposed_kv_loop or (
+        not apply_mask and not grouped and bkv >= _UNMASKED_KV_LOOP_MIN_BKV
+    )
+    if roll_kv_heads and (use_mxu or not apply_mask):
         pl.loop(0, cfgs.model.num_kv_heads)(head_body)
     else:
         for kv_head in range(cfgs.model.num_kv_heads):
