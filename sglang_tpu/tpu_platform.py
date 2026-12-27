@@ -1562,6 +1562,13 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.node_normalization import prepare_tpu_environment
 
         prepare_tpu_environment(server_args)
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.get():
+            from sglang_tpu import host_heap_trim
+
+            # This process hosts the tokenizer manager; schedulers install theirs.
+            host_heap_trim.install_tokenizer_manager()
 
     def get_follower_serving_context(
         self, server_args: ServerArgs, *, reserved_metrics_socket=None

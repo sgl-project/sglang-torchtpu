@@ -18,6 +18,13 @@ glibc) because the one serving ``malloc`` cannot be detected reliably, and
 an idle allocator ignores the call. ``SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC``
 repeats the release on a timer. It is off by default since a release
 briefly locks the allocator.
+
+``SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED`` switches tcmalloc to
+return each freed span to the OS at once, from the end of warmup on, in the
+schedulers and in the tokenizer manager's process. A burst of large requests
+otherwise leaves both at its high-water mark until the next release. Setting
+it from process start (``TCMALLOC_AGGRESSIVE_DECOMMIT``) slows weight loading
+and compilation, which free and reallocate large buffers.
 """
 
 from __future__ import annotations
@@ -96,6 +103,23 @@ def _find_releases() -> Tuple[Release, ...]:
 
 _RELEASES = _find_releases()
 
+_AGGRESSIVE_DECOMMIT = b"tcmalloc.aggressive_memory_decommit"
+
+
+def _find_set_numeric_property() -> Optional[Callable[[bytes, int], int]]:
+    """tcmalloc's MallocExtension_SetNumericProperty, if tcmalloc is loaded."""
+    try:
+        setter = _symbol(ctypes.CDLL(None), "MallocExtension_SetNumericProperty")
+    except OSError:
+        return None
+    if setter is not None:
+        setter.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+        setter.restype = ctypes.c_int
+    return setter
+
+
+_SET_NUMERIC_PROPERTY = _find_set_numeric_property()
+
 
 def _rss_bytes() -> int:
     try:
@@ -141,6 +165,18 @@ def trim_host_heap(reason: str) -> Optional[HeapTrimResult]:
         rss_after=rss_after,
         seconds=seconds,
     )
+
+
+def enable_aggressive_decommit(reason: str) -> bool:
+    """Have tcmalloc return each freed span to the OS at once."""
+    if _SET_NUMERIC_PROPERTY is None:
+        logger.info("tcmalloc aggressive decommit skipped, no tcmalloc (%s)", reason)
+        return False
+    if not _SET_NUMERIC_PROPERTY(_AGGRESSIVE_DECOMMIT, 1):
+        logger.warning("tcmalloc refused aggressive decommit (%s)", reason)
+        return False
+    logger.info("tcmalloc aggressive decommit on (%s)", reason)
+    return True
 
 
 def _start_periodic(interval_s: float) -> Optional[threading.Thread]:
@@ -225,6 +261,8 @@ def _before_freeze(*, synchronize: bool, include_checkpoints: bool = False) -> N
 def _after_freeze() -> None:
     if tpu_envs.SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED.get():
         trim_host_heap("after warmup")
+    if tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.get():
+        enable_aggressive_decommit("after warmup")
     _start_periodic(tpu_envs.SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC.get())
 
 
@@ -291,3 +329,26 @@ def install(scheduler_cls: Optional[type] = None) -> None:
     scheduler_cls.get_init_info = get_init_info
     scheduler_cls.init_model_worker = init_model_worker
     scheduler_cls.handle_freeze_gc = handle_freeze_gc
+
+
+def install_tokenizer_manager(manager_cls: Optional[type] = None) -> None:
+    """Release the tokenizer manager's free heap pages and switch on aggressive
+    decommit once its GC freeze (after warmup) completes."""
+    if manager_cls is None:
+        from sglang.srt.managers.tokenizer_manager import (
+            TokenizerManager as manager_cls,
+        )
+
+    orig = manager_cls.freeze_gc
+    if getattr(orig, "_tpu_host_heap_trim", False):
+        return
+
+    async def freeze_gc(self, *args, **kwargs):
+        result = await orig(self, *args, **kwargs)
+        reason = "tokenizer manager after warmup"
+        trim_host_heap(reason)
+        enable_aggressive_decommit(reason)
+        return result
+
+    freeze_gc._tpu_host_heap_trim = True
+    manager_cls.freeze_gc = freeze_gc

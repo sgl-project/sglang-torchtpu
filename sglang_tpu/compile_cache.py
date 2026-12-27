@@ -74,6 +74,9 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
     {
         # Compiles the same programs, in the background.
         "SGLANG_DIRECT_COMPILE_ASYNC",
+        # Host heap release after warmup and on a timer.
+        "SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED",
+        "SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC",
         # Serving-time recompile monitor.
         "SGLANG_TPU_CHECK_RECOMPILATION",
         "SGLANG_TPU_CHECK_RECOMPILATION_SITES",

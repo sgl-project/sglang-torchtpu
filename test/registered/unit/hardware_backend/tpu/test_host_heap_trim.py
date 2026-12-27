@@ -1,5 +1,6 @@
 """Unit tests for the TPU patch that returns freed host heap pages after warmup."""
 
+import asyncio
 import gc
 import importlib.util
 import logging
@@ -70,6 +71,22 @@ class TestTrimHostHeap(CustomTestCase):
         self.assertGreater(result.rss_before, 0)
         self.assertGreater(result.rss_after, 0)
         self.assertGreaterEqual(result.seconds, 0.0)
+
+    def test_finds_the_tcmalloc_property_setter_only_with_tcmalloc(self):
+        found = tpu._find_set_numeric_property() is not None
+        self.assertEqual(found, "tcmalloc" in os.environ.get("LD_PRELOAD", ""))
+
+    def test_aggressive_decommit_sets_the_tcmalloc_property(self):
+        for returned, expected in ((1, True), (0, False)):
+            with self.subTest(returned=returned):
+                setter = MagicMock(return_value=returned)
+                with patch.object(tpu, "_SET_NUMERIC_PROPERTY", setter):
+                    self.assertIs(tpu.enable_aggressive_decommit("test"), expected)
+                setter.assert_called_once_with(
+                    b"tcmalloc.aggressive_memory_decommit", 1
+                )
+        with patch.object(tpu, "_SET_NUMERIC_PROPERTY", None):
+            self.assertFalse(tpu.enable_aggressive_decommit("test"))
 
     def test_skipped_when_the_process_has_no_release_call(self):
         with patch.object(tpu, "_RELEASES", ()):
@@ -159,6 +176,32 @@ class TestInstall(CustomTestCase):
             ],
         )
         self.assertIsNone(tpu._periodic_thread)
+
+    def test_decommit_follows_the_after_warmup_trim_only_when_enabled(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                calls = []
+                with (
+                    patch.object(
+                        tpu, "trim_host_heap", side_effect=lambda r: calls.append(r)
+                    ),
+                    patch.object(
+                        tpu,
+                        "enable_aggressive_decommit",
+                        side_effect=lambda r: calls.append("decommit " + r),
+                    ),
+                    tpu_envs.SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED.override(True),
+                    tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.override(
+                        enabled
+                    ),
+                    tpu_envs.SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC.override(0),
+                ):
+                    self.cls().handle_freeze_gc("req")
+                gc.unfreeze()
+                expected = ["after warmup"]
+                if enabled:
+                    expected.append("decommit after warmup")
+                self.assertEqual(calls, expected)
 
     def test_collects_cycles_before_the_handler_freezes_them(self):
         # A cycle still tracked when gc.freeze runs is never collected again.
@@ -418,6 +461,32 @@ class TestInstall(CustomTestCase):
             self.cls().handle_freeze_gc("req")
             self.assertTrue(trimmed.wait(2.0))
         self.assertIsNotNone(tpu._periodic_thread)
+
+
+class TestTokenizerManagerInstall(CustomTestCase):
+    def test_trims_and_decommits_after_the_freeze_and_wraps_once(self):
+        calls = []
+
+        class Manager:
+            async def freeze_gc(self):
+                calls.append("freeze")
+                return "frozen"
+
+        tpu.install_tokenizer_manager(manager_cls=Manager)
+        wrapped = Manager.freeze_gc
+        tpu.install_tokenizer_manager(manager_cls=Manager)
+        self.assertIs(Manager.freeze_gc, wrapped)
+        with (
+            patch.object(tpu, "trim_host_heap", side_effect=calls.append),
+            patch.object(
+                tpu,
+                "enable_aggressive_decommit",
+                side_effect=lambda r: calls.append("decommit " + r),
+            ),
+        ):
+            self.assertEqual(asyncio.run(Manager().freeze_gc()), "frozen")
+        reason = "tokenizer manager after warmup"
+        self.assertEqual(calls, ["freeze", reason, "decommit " + reason])
 
 
 class _Backend:
