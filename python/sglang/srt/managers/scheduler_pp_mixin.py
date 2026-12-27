@@ -411,7 +411,8 @@ class SchedulerPPMixin:
         send ith req to next stage
         send ith release consensus to next stage
         send ith proxy to next stage
-        send current stage's outputs to next stage (can be stashed and delayed to send later)
+        send current stage's outputs to next stage (can be stashed and delayed to send later;
+        over the buffered hand-off they go on as soon as they are received)
 
         the above order can be optimized and reordered to minimize communication-related CPU stall and overhead bubbles.
         ====================================================================
@@ -503,6 +504,7 @@ class SchedulerPPMixin:
                             before_forward=True,
                         )
                     )
+                    next_pp_outputs = self._pp_pd_relay_outputs(next_pp_outputs)
                 self._pp_commit_proxy_send_work()
                 if cur_batch:
                     if self.enable_staging:
@@ -521,6 +523,7 @@ class SchedulerPPMixin:
                     self._pp_send_proxy(result if cur_batch else None)
                 if get_parallel().pp_async_batch_depth > 0:
                     self._pp_pd_send_deferred_output(next_first_rank_mb_id)
+                    self._pp_pd_keep_output_send()
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -528,6 +531,7 @@ class SchedulerPPMixin:
                             next_mb_id,
                         )
                     )
+                    next_pp_outputs = self._pp_pd_relay_outputs(next_pp_outputs)
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     d2h_event.synchronize()
@@ -932,6 +936,42 @@ class SchedulerPPMixin:
         self.disagg_prefill_bootstrap_queue.kv_manager.on_forward_launched(
             self, mb_id, batch, result
         )
+
+    def _pp_pd_relay_outputs(
+        self: Scheduler, outputs: Optional[PPProxyTensors]
+    ) -> Optional[PPProxyTensors]:
+        """Pass the outputs this stage has just received on to the next stage, and
+        return what is left to pass on in the next iteration: all of them, except
+        over the buffered hand-off.
+
+        A stage receives older outputs before it launches. Passed on an iteration
+        later, they hold its launch back until the stage before has formed its
+        next batch, which may wait on the device. An even stage waits longer: the
+        odd stage before it receives before it sends, so it needs that stage's
+        predecessor to have formed the batch after next. Over the buffered
+        hand-off outputs are host messages whose sends do not block, so they go on
+        at once and the stages need not take turns."""
+        if (
+            outputs is None
+            or self.pp_group.is_last_rank
+            or not self._pp_hands_off_after_launch()
+        ):
+            return outputs
+        with torch.profiler.record_function("send_res_dict_to_next_stage"):
+            self.send_output_work = self._pp_send_dict_to_next_stage(
+                outputs.tensors, async_send=True, msg_type="output"
+            )
+        self._pp_pd_keep_output_send()
+        return None
+
+    def _pp_pd_keep_output_send(self: Scheduler) -> None:
+        """Over the buffered hand-off an output send is kept until its slot is
+        reused, as the control sends are: the next iteration would wait for the
+        next stage to take it."""
+        if self._pp_hands_off_after_launch():
+            self.send_output_work = self._pp_pd_retain_control_work(
+                self.send_output_work
+            )
 
     def _pp_pd_send_deferred_output(self: Scheduler, mb_id: int) -> None:
         """_pp_send_deferred_output for the prefill. The wave ships outputs as
