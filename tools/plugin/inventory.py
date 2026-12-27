@@ -188,17 +188,20 @@ def collect_patches(repo_root: str) -> list[Patch]:
     tree = _module_tree(repo_root, PATCHES_SOURCE)
     funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     patches = []
-    for stmt in (stmt for entry in PATCH_ENTRIES for stmt in funcs[entry].body):
-        if (
-            isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Call)
-            and isinstance(stmt.value.func, ast.Name)
-            and stmt.value.func.id in funcs
-        ):
-            func = funcs[stmt.value.func.id]
-            patches.append(
-                Patch(func.name, _summary(func), _patch_targets(repo_root, func, tree))
-            )
+    for entry in PATCH_ENTRIES:
+        for stmt in funcs[entry].body:
+            if (
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+                and stmt.value.func.id in funcs
+            ):
+                func = funcs[stmt.value.func.id]
+                patches.append(
+                    Patch(
+                        func.name, _summary(func), _patch_targets(repo_root, func, tree)
+                    )
+                )
     return patches
 
 

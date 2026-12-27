@@ -2,8 +2,9 @@
 """TPU compatibility patches for SGLang.
 
 Ported from https://github.com/vllm-project/vllm-torchtpu/blob/main/src/vllm_torchtpu/platforms/tpu_platform.py.
-Must run in every process (including spawned workers) because
-module-level state is re-initialized on import in spawned processes.
+``apply_tpu_patches`` must run in every process (including spawned workers)
+because module-level state is re-initialized on import in spawned processes;
+``apply_tpu_launch_patches`` runs once, in the launching process.
 All patches are idempotent.
 """
 
