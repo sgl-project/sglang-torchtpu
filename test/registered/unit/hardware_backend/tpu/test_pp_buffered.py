@@ -314,6 +314,7 @@ class TestPPBufferedHandoffBounds(unittest.TestCase):
         net = FakeNet()
         gate = threading.Event()
         handoff = make_handoff(0, 2, net, depth=2, send_gate=gate)
+        self.assertTrue(handoff.can_overlap_output_receive())
         # Post the next stage's receives up front (no self-test here, so the
         # forwards are transfers 1 to 3).
         peer = FakeTransport(net, 11)
@@ -334,6 +335,7 @@ class TestPPBufferedHandoffBounds(unittest.TestCase):
         # Two queued, the third waits for room.
         self.assertTrue(producer.is_alive())
         self.assertEqual(queued, [0, 1])
+        self.assertFalse(handoff.can_overlap_output_receive())
         gate.set()
         producer.join(timeout=10)
         self.assertEqual(queued, [0, 1, 2])

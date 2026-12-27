@@ -28,7 +28,7 @@ class EndSchedule(Exception):
 
 
 def batch(mode):
-    return SimpleNamespace(forward_mode=mode, reqs=[])
+    return SimpleNamespace(forward_mode=mode, reqs=[], return_logprob=False)
 
 
 class _Done:
@@ -80,6 +80,7 @@ def run_loop(
     scheduler.pp_group.send_object = Mock(return_value=[])
     scheduler.pp_group.recv_object = Mock(return_value=[])
     scheduler.disaggregation_mode = mode
+    scheduler.use_overlap_streams = False
     scheduler.device_module = Mock()
     scheduler.token_to_kv_pool_allocator = Mock()
     scheduler.waiting_queue = []
@@ -189,6 +190,12 @@ def run_loop(
         record("preprocess", before_forward)
         return None, "host-output", copy_event
 
+    def receive_only(*args, defer_send, host_result_fence):
+        assert defer_send and host_result_fence is not None
+        record("receive", args[1])
+        return None, "host-output", host_result_fence, []
+
+    scheduler._pp_send_recv_and_preprocess_output_tensors = receive_only
     scheduler._pp_commit_send_output_work_and_preprocess_output_tensors = preprocess
     scheduler._pp_send_output_to_next_stage = Mock(
         side_effect=lambda *args: record("deferred") or []
@@ -220,6 +227,7 @@ def run_loop(
     parallel = SimpleNamespace(
         pp_size=4,
         pp_rank=rank,
+        tp_size=1,
         pp_async_batch_depth=depth,
         enable_dsa_prefill_context_parallel=False,
         attn_tp_size=1,
@@ -270,6 +278,34 @@ class TestDisaggregatedBufferedHandoff(unittest.TestCase):
             for names in steps.values()
             if {"launch", "process", "hand-off"} <= set(names)
         ]
+
+    def test_first_stage_receives_after_launch_without_moving_retirement(self):
+        schedule = [batch(ForwardMode.EXTEND) for _ in range(9)] + [None] * 8
+        with patch.object(PPBufferedHandoff, "can_overlap_output_receive", return_value=True):
+            scheduler, handoff, _, events = run_loop(
+                DisaggregationMode.PREFILL, schedule, 0, handoff="buffered", trace=True
+            )
+        handoff.close()
+        self.assertEqual(scheduler._pp_process_batch_result.call_count, 9)
+        self.assertEqual(
+            [name for step, name, _ in events if step == 4],
+            ["deferred", "launch", "hand-off", "receive", "process"],
+        )
+        self.assertEqual(
+            [step for step, name, _ in events if name == "receive"], list(range(4, 9))
+        )
+
+    def test_full_queue_keeps_receive_before_launch(self):
+        schedule = [batch(ForwardMode.EXTEND) for _ in range(6)] + [None] * 8
+        with patch.object(PPBufferedHandoff, "can_overlap_output_receive", return_value=False):
+            _, handoff, _, events = run_loop(
+                DisaggregationMode.PREFILL, schedule, 0, handoff="buffered", trace=True
+            )
+        handoff.close()
+        self.assertEqual(
+            [name for step, name, _ in events if step == 4],
+            ["preprocess", "launch", "hand-off", "process"],
+        )
 
     def test_buffered_handoff_sends_before_older_results_are_processed(self):
         """The buffered hand-off queues a forward's activations right after

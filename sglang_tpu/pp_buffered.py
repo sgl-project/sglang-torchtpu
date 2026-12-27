@@ -461,6 +461,17 @@ class PPBufferedHandoff:
         return zero
 
     # -- protocol -------------------------------------------------------------
+    def can_overlap_output_receive(self) -> bool:
+        """Can stage zero enqueue its next forward without a send-slot wait?
+
+        A full queue might need progress from the output ring. Only this
+        scheduler thread enqueues, so a free slot stays free until it does.
+        """
+        if self.rank != 0 or self.last == 0:
+            return False
+        with self._cv:
+            return self._error is None and len(self._sends) < self.depth
+
     def begin_iteration(self, has_batch: bool) -> None:
         """Called once per scheduler iteration, before its forward if any."""
         self._raise_send_failure()
