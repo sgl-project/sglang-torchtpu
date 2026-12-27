@@ -1562,11 +1562,9 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.node_normalization import prepare_tpu_environment
 
         prepare_tpu_environment(server_args)
-        from sglang_tpu import host_heap_trim
+        from sglang_tpu.patches import apply_tpu_launch_patches
 
-        host_heap_trim.install_tokenizer_manager(
-            tokenizer_worker_num=server_args.tokenizer_worker_num
-        )
+        apply_tpu_launch_patches(tokenizer_worker_num=server_args.tokenizer_worker_num)
 
     def get_follower_serving_context(
         self, server_args: ServerArgs, *, reserved_metrics_socket=None

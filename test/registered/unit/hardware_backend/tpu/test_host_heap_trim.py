@@ -14,6 +14,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
+from parameterized import parameterized
+
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci, register_tpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope
@@ -104,15 +106,16 @@ class TestTrimHostHeap(CustomTestCase):
         self.assertTrue(get(tpu._AGGRESSIVE_DECOMMIT, tpu.ctypes.byref(value)))
         self.assertEqual(value.value, 1)
 
-    def test_aggressive_decommit_sets_the_tcmalloc_property(self):
-        for returned, expected in ((1, True), (0, False)):
-            with self.subTest(returned=returned):
-                setter = MagicMock(return_value=returned)
-                with patch.object(tpu, "_SET_NUMERIC_PROPERTY", setter):
-                    self.assertIs(tpu.enable_aggressive_decommit("test"), expected)
-                setter.assert_called_once_with(
-                    b"tcmalloc.aggressive_memory_decommit", 1
-                )
+    @parameterized.expand([("accepted", 1, True), ("refused", 0, False)])
+    def test_aggressive_decommit_sets_the_tcmalloc_property(
+        self, _name, returned, expected
+    ):
+        setter = MagicMock(return_value=returned)
+        with patch.object(tpu, "_SET_NUMERIC_PROPERTY", setter):
+            self.assertIs(tpu.enable_aggressive_decommit("test"), expected)
+        setter.assert_called_once_with(b"tcmalloc.aggressive_memory_decommit", 1)
+
+    def test_aggressive_decommit_skipped_without_tcmalloc(self):
         with patch.object(tpu, "_SET_NUMERIC_PROPERTY", None):
             self.assertFalse(tpu.enable_aggressive_decommit("test"))
 
@@ -205,31 +208,30 @@ class TestInstall(CustomTestCase):
         )
         self.assertIsNone(tpu._periodic_thread)
 
-    def test_decommit_follows_the_after_warmup_trim_only_when_enabled(self):
-        for enabled in (True, False):
-            with self.subTest(enabled=enabled):
-                calls = []
-                with (
-                    patch.object(
-                        tpu, "trim_host_heap", side_effect=lambda r: calls.append(r)
-                    ),
-                    patch.object(
-                        tpu,
-                        "enable_aggressive_decommit",
-                        side_effect=lambda r: calls.append("decommit " + r),
-                    ),
-                    tpu_envs.SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED.override(True),
-                    tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.override(
-                        enabled
-                    ),
-                    tpu_envs.SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC.override(0),
-                ):
-                    self.cls().handle_freeze_gc("req")
-                gc.unfreeze()
-                expected = ["after warmup"]
-                if enabled:
-                    expected.append("decommit after warmup")
-                self.assertEqual(calls, expected)
+    @parameterized.expand(
+        [
+            ("enabled", True, ["after warmup", "decommit after warmup"]),
+            ("disabled", False, ["after warmup"]),
+        ]
+    )
+    def test_decommit_follows_the_after_warmup_trim_only_when_enabled(
+        self, _name, enabled, expected
+    ):
+        calls = []
+        with (
+            patch.object(tpu, "trim_host_heap", side_effect=calls.append),
+            patch.object(
+                tpu,
+                "enable_aggressive_decommit",
+                side_effect=lambda r: calls.append("decommit " + r),
+            ),
+            tpu_envs.SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED.override(True),
+            tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.override(enabled),
+            tpu_envs.SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC.override(0),
+        ):
+            self.cls().handle_freeze_gc("req")
+        gc.unfreeze()
+        self.assertEqual(calls, expected)
 
     def test_collects_cycles_before_the_handler_freezes_them(self):
         # A cycle still tracked when gc.freeze runs is never collected again.
@@ -500,49 +502,45 @@ class TestTokenizerManagerInstall(CustomTestCase):
 
         return Manager
 
-    def test_installs_only_with_decommit_on_and_a_single_tokenizer(self):
-        for enabled, workers in ((False, 1), (True, 2)):
-            with self.subTest(enabled=enabled, workers=workers):
-                manager = self._manager([])
-                original = manager.freeze_gc
-                with tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.override(
-                    enabled
-                ):
-                    installed = tpu.install_tokenizer_manager(
-                        tokenizer_worker_num=workers, manager_cls=manager
-                    )
-                self.assertFalse(installed)
-                self.assertIs(manager.freeze_gc, original)
+    # Each case changes one input from the installing one (decommit on, 1 worker).
+    @parameterized.expand([("decommit_off", False, 1), ("two_workers", True, 2)])
+    def test_installs_only_with_decommit_on_and_a_single_tokenizer(
+        self, _name, enabled, workers
+    ):
+        manager = self._manager([])
+        original = manager.freeze_gc
+        with tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.override(enabled):
+            installed = tpu.install_tokenizer_manager(
+                tokenizer_worker_num=workers, manager_cls=manager
+            )
+        self.assertFalse(installed)
+        self.assertIs(manager.freeze_gc, original)
 
-    def test_releases_after_the_freeze_and_wraps_once(self):
+    @parameterized.expand([("trim_on", True), ("trim_off", False)])
+    def test_releases_after_the_freeze_and_wraps_once(self, _name, trim_enabled):
         reason = "tokenizer manager after warmup"
-        for trim_enabled in (True, False):
-            with self.subTest(trim_enabled=trim_enabled):
-                calls = []
-                manager = self._manager(calls)
-                with (
-                    patch.object(tpu, "trim_host_heap", side_effect=calls.append),
-                    patch.object(
-                        tpu,
-                        "enable_aggressive_decommit",
-                        side_effect=lambda r: calls.append("decommit " + r),
-                    ),
-                    tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.override(
-                        True
-                    ),
-                    tpu_envs.SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED.override(
-                        trim_enabled
-                    ),
-                ):
-                    for _ in range(2):
-                        self.assertTrue(
-                            tpu.install_tokenizer_manager(
-                                tokenizer_worker_num=1, manager_cls=manager
-                            )
-                        )
-                    self.assertEqual(asyncio.run(manager().freeze_gc()), "frozen")
-                expected = ["freeze"] + ([reason] if trim_enabled else [])
-                self.assertEqual(calls, expected + ["decommit " + reason])
+        calls = []
+        manager = self._manager(calls)
+        with (
+            patch.object(tpu, "trim_host_heap", side_effect=calls.append),
+            patch.object(
+                tpu,
+                "enable_aggressive_decommit",
+                side_effect=lambda r: calls.append("decommit " + r),
+            ),
+            tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.override(True),
+            tpu_envs.SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED.override(trim_enabled),
+        ):
+            # Installed twice, the release still runs once per freeze.
+            for _ in range(2):
+                self.assertTrue(
+                    tpu.install_tokenizer_manager(
+                        tokenizer_worker_num=1, manager_cls=manager
+                    )
+                )
+            self.assertEqual(asyncio.run(manager().freeze_gc()), "frozen")
+        expected = ["freeze"] + ([reason] if trim_enabled else [])
+        self.assertEqual(calls, expected + ["decommit " + reason])
 
     def test_installed_wrapper_rechecks_the_switch(self):
         calls = []
