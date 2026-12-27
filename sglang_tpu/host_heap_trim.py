@@ -21,7 +21,8 @@ briefly locks the allocator.
 
 ``SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED`` switches tcmalloc to
 return each freed span to the OS at once, from the end of warmup on, in the
-schedulers and in the tokenizer manager's process. A burst of large requests
+schedulers and in the single tokenizer manager's process (with an offline
+Engine, that is the caller's process). A burst of large requests
 otherwise leaves both at its high-water mark until the next release. Setting
 it from process start (``TCMALLOC_AGGRESSIVE_DECOMMIT``) slows weight loading
 and compilation, which free and reallocate large buffers.
@@ -29,6 +30,7 @@ and compilation, which free and reallocate large buffers.
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import ctypes.util
 import gc
@@ -76,13 +78,16 @@ def _symbol(handle: ctypes.CDLL, name: str):
         return None
 
 
-def _find_releases() -> Tuple[Release, ...]:
+def _open_process() -> Optional[ctypes.CDLL]:
+    try:
+        return ctypes.CDLL(None)
+    except OSError:
+        return None
+
+
+def _find_releases(process: Optional[ctypes.CDLL]) -> Tuple[Release, ...]:
     """Release calls of every allocator loaded in the process."""
     releases = []
-    try:
-        process = ctypes.CDLL(None)
-    except OSError:
-        process = None
     if process is not None:
         release = _symbol(process, "MallocExtension_ReleaseFreeMemory")
         if release is not None:
@@ -101,24 +106,28 @@ def _find_releases() -> Tuple[Release, ...]:
     return tuple(releases)
 
 
-_RELEASES = _find_releases()
+_PROCESS = _open_process()
+_RELEASES = _find_releases(_PROCESS)
 
 _AGGRESSIVE_DECOMMIT = b"tcmalloc.aggressive_memory_decommit"
 
 
-def _find_set_numeric_property() -> Optional[Callable[[bytes, int], int]]:
+def _find_set_numeric_property(
+    process: Optional[ctypes.CDLL],
+) -> Optional[Callable[[bytes, int], int]]:
     """tcmalloc's MallocExtension_SetNumericProperty, if tcmalloc is loaded."""
-    try:
-        setter = _symbol(ctypes.CDLL(None), "MallocExtension_SetNumericProperty")
-    except OSError:
-        return None
+    setter = (
+        None
+        if process is None
+        else _symbol(process, "MallocExtension_SetNumericProperty")
+    )
     if setter is not None:
         setter.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
         setter.restype = ctypes.c_int
     return setter
 
 
-_SET_NUMERIC_PROPERTY = _find_set_numeric_property()
+_SET_NUMERIC_PROPERTY = _find_set_numeric_property(_PROCESS)
 
 
 def _rss_bytes() -> int:
@@ -258,11 +267,15 @@ def _before_freeze(*, synchronize: bool, include_checkpoints: bool = False) -> N
         gc.collect()
 
 
-def _after_freeze() -> None:
+def _release_after_warmup(reason: str) -> None:
     if tpu_envs.SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED.get():
-        trim_host_heap("after warmup")
+        trim_host_heap(reason)
     if tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.get():
-        enable_aggressive_decommit("after warmup")
+        enable_aggressive_decommit(reason)
+
+
+def _after_freeze() -> None:
+    _release_after_warmup("after warmup")
     _start_periodic(tpu_envs.SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC.get())
 
 
@@ -331,9 +344,21 @@ def install(scheduler_cls: Optional[type] = None) -> None:
     scheduler_cls.handle_freeze_gc = handle_freeze_gc
 
 
-def install_tokenizer_manager(manager_cls: Optional[type] = None) -> None:
-    """Release the tokenizer manager's free heap pages and switch on aggressive
-    decommit once its GC freeze (after warmup) completes."""
+def install_tokenizer_manager(
+    *, tokenizer_worker_num: int, manager_cls: Optional[type] = None
+) -> bool:
+    """With decommit enabled, release the tokenizer manager's free heap pages
+    and switch on aggressive decommit once its post-warmup GC freeze ends."""
+    if not tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.get():
+        return False
+    if tokenizer_worker_num > 1:
+        # Spawned tokenizer workers never run the launch hook that installs this.
+        logger.warning(
+            "tcmalloc aggressive decommit covers the schedulers only; "
+            "the %d tokenizer workers keep the default",
+            tokenizer_worker_num,
+        )
+        return False
     if manager_cls is None:
         from sglang.srt.managers.tokenizer_manager import (
             TokenizerManager as manager_cls,
@@ -341,14 +366,17 @@ def install_tokenizer_manager(manager_cls: Optional[type] = None) -> None:
 
     orig = manager_cls.freeze_gc
     if getattr(orig, "_tpu_host_heap_trim", False):
-        return
+        return True
 
     async def freeze_gc(self, *args, **kwargs):
         result = await orig(self, *args, **kwargs)
-        reason = "tokenizer manager after warmup"
-        trim_host_heap(reason)
-        enable_aggressive_decommit(reason)
+        if tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.get():
+            # Off the event loop: /freeze_gc can also arrive while serving.
+            await asyncio.to_thread(
+                _release_after_warmup, "tokenizer manager after warmup"
+            )
         return result
 
     freeze_gc._tpu_host_heap_trim = True
     manager_cls.freeze_gc = freeze_gc
+    return True

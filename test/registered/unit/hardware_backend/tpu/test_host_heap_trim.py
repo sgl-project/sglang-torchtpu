@@ -59,7 +59,9 @@ class TestTrimHostHeap(CustomTestCase):
         expected = ["glibc"]
         if "tcmalloc" in os.environ.get("LD_PRELOAD", ""):
             expected = ["tcmalloc", "glibc"]
-        self.assertEqual([name for name, _ in tpu._find_releases()], expected)
+        self.assertEqual(
+            [name for name, _ in tpu._find_releases(tpu._open_process())], expected
+        )
 
     def test_every_release_runs_once_and_rss_is_reported(self):
         tc, libc = MagicMock(), MagicMock()
@@ -72,9 +74,35 @@ class TestTrimHostHeap(CustomTestCase):
         self.assertGreater(result.rss_after, 0)
         self.assertGreaterEqual(result.seconds, 0.0)
 
-    def test_finds_the_tcmalloc_property_setter_only_with_tcmalloc(self):
-        found = tpu._find_set_numeric_property() is not None
-        self.assertEqual(found, "tcmalloc" in os.environ.get("LD_PRELOAD", ""))
+    def test_property_setter_is_found_only_where_tcmalloc_exports_it(self):
+        setter = MagicMock()
+        found = tpu._find_set_numeric_property(
+            MagicMock(MallocExtension_SetNumericProperty=setter)
+        )
+        self.assertIs(found, setter)
+        self.assertEqual(setter.argtypes, [tpu.ctypes.c_char_p, tpu.ctypes.c_size_t])
+        self.assertIs(setter.restype, tpu.ctypes.c_int)
+        self.assertIsNone(tpu._find_set_numeric_property(MagicMock(spec=[])))
+        self.assertIsNone(tpu._find_set_numeric_property(None))
+
+    @unittest.skipUnless(
+        "tcmalloc" in os.environ.get("LD_PRELOAD", ""), "needs a preloaded tcmalloc"
+    )
+    def test_preloaded_tcmalloc_accepts_the_property(self):
+        process = tpu.ctypes.CDLL(None)
+        get = process.MallocExtension_GetNumericProperty
+        get.argtypes = [
+            tpu.ctypes.c_char_p,
+            tpu.ctypes.POINTER(tpu.ctypes.c_size_t),
+        ]
+        get.restype = tpu.ctypes.c_int
+        value = tpu.ctypes.c_size_t()
+        self.assertTrue(get(tpu._AGGRESSIVE_DECOMMIT, tpu.ctypes.byref(value)))
+        original = value.value
+        self.addCleanup(tpu._SET_NUMERIC_PROPERTY, tpu._AGGRESSIVE_DECOMMIT, original)
+        self.assertTrue(tpu.enable_aggressive_decommit("test"))
+        self.assertTrue(get(tpu._AGGRESSIVE_DECOMMIT, tpu.ctypes.byref(value)))
+        self.assertEqual(value.value, 1)
 
     def test_aggressive_decommit_sets_the_tcmalloc_property(self):
         for returned, expected in ((1, True), (0, False)):
@@ -464,29 +492,70 @@ class TestInstall(CustomTestCase):
 
 
 class TestTokenizerManagerInstall(CustomTestCase):
-    def test_trims_and_decommits_after_the_freeze_and_wraps_once(self):
-        calls = []
-
+    def _manager(self, calls):
         class Manager:
             async def freeze_gc(self):
                 calls.append("freeze")
                 return "frozen"
 
-        tpu.install_tokenizer_manager(manager_cls=Manager)
-        wrapped = Manager.freeze_gc
-        tpu.install_tokenizer_manager(manager_cls=Manager)
-        self.assertIs(Manager.freeze_gc, wrapped)
-        with (
-            patch.object(tpu, "trim_host_heap", side_effect=calls.append),
-            patch.object(
-                tpu,
-                "enable_aggressive_decommit",
-                side_effect=lambda r: calls.append("decommit " + r),
-            ),
-        ):
-            self.assertEqual(asyncio.run(Manager().freeze_gc()), "frozen")
+        return Manager
+
+    def test_installs_only_with_decommit_on_and_a_single_tokenizer(self):
+        for enabled, workers in ((False, 1), (True, 2)):
+            with self.subTest(enabled=enabled, workers=workers):
+                manager = self._manager([])
+                original = manager.freeze_gc
+                with tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.override(
+                    enabled
+                ):
+                    installed = tpu.install_tokenizer_manager(
+                        tokenizer_worker_num=workers, manager_cls=manager
+                    )
+                self.assertFalse(installed)
+                self.assertIs(manager.freeze_gc, original)
+
+    def test_releases_after_the_freeze_and_wraps_once(self):
         reason = "tokenizer manager after warmup"
-        self.assertEqual(calls, ["freeze", reason, "decommit " + reason])
+        for trim_enabled in (True, False):
+            with self.subTest(trim_enabled=trim_enabled):
+                calls = []
+                manager = self._manager(calls)
+                with (
+                    patch.object(tpu, "trim_host_heap", side_effect=calls.append),
+                    patch.object(
+                        tpu,
+                        "enable_aggressive_decommit",
+                        side_effect=lambda r: calls.append("decommit " + r),
+                    ),
+                    tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.override(
+                        True
+                    ),
+                    tpu_envs.SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED.override(
+                        trim_enabled
+                    ),
+                ):
+                    for _ in range(2):
+                        self.assertTrue(
+                            tpu.install_tokenizer_manager(
+                                tokenizer_worker_num=1, manager_cls=manager
+                            )
+                        )
+                    self.assertEqual(asyncio.run(manager().freeze_gc()), "frozen")
+                expected = ["freeze"] + ([reason] if trim_enabled else [])
+                self.assertEqual(calls, expected + ["decommit " + reason])
+
+    def test_installed_wrapper_rechecks_the_switch(self):
+        calls = []
+        manager = self._manager(calls)
+        with tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.override(True):
+            tpu.install_tokenizer_manager(tokenizer_worker_num=1, manager_cls=manager)
+        with (
+            patch.object(tpu, "_release_after_warmup") as release,
+            tpu_envs.SGLANG_TPU_MALLOC_DECOMMIT_AFTER_WARMUP_ENABLED.override(False),
+        ):
+            self.assertEqual(asyncio.run(manager().freeze_gc()), "frozen")
+        release.assert_not_called()
+        self.assertEqual(calls, ["freeze"])
 
 
 class _Backend:
