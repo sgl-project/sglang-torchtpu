@@ -202,6 +202,8 @@ class SingleHostP90Config:
     stratz_duty_u: float = 0.0
     stratz_min_bs: int = 6
     stratz_refill_min_ms: float = 180.0
+    stratz_fast_duty_u: float = 0.0
+    stratz_fast_ceil_ms: float = 0.0
     defer_h2d_during_decode: bool = False
     kill_switch: bool = False
     dec_kv_ms_per_mtok: float = 0.0
@@ -253,6 +255,12 @@ class SingleHostP90Config:
             stratz_min_bs=max(0, int(envs.SGLANG_TPU_SINGLEHOST_STRATZ_MIN_BS.get())),
             stratz_refill_min_ms=max(
                 0.0, float(envs.SGLANG_TPU_SINGLEHOST_STRATZ_REFILL_MIN_MS.get())
+            ),
+            stratz_fast_duty_u=_sanitize_fast_duty_u(
+                float(envs.SGLANG_TPU_SINGLEHOST_STRATZ_FAST_DUTY_U.get())
+            ),
+            stratz_fast_ceil_ms=_sanitize_positive_finite(
+                float(envs.SGLANG_TPU_SINGLEHOST_STRATZ_FAST_CEIL_MS.get())
             ),
             defer_h2d_during_decode=bool(
                 envs.SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE.get()
@@ -735,6 +743,11 @@ class _SingleHostP90State:
         self.iso_aged_admit_count: int = 0
         self.stratz_defer_count: int = 0
         self.stratz_refill_count: int = 0
+        self.stratz_fast_clear_count: int = 0
+        self.stratz_arm_count: int = 0
+        self.stratz_t_pre_sum_ms: float = 0.0
+        self.stratz_t_pre_le87_count: int = 0
+        self.la_chunk_proj_flip_count: int = 0
         self.h2d_storage_retry_defer_count: int = 0
         self.h2d_lookahead_defer_count: int = 0
         self.h2d_fence_sync_count: int = 0
@@ -829,6 +842,11 @@ class _SingleHostP90State:
         elif cfg.stratz_duty_u > 0.0:
             mode = "stratz"
 
+        t_pre_mean_ms = (
+            self.stratz_t_pre_sum_ms / self.stratz_arm_count
+            if self.stratz_arm_count > 0
+            else 0.0
+        )
         logger.info(
             "singlehost_p90_pacing[%s]: step=%d dec_steps=%d ext_steps=%d "
             "bs=%d bs_le4_frac=%.3f sigma_ctx=%d t_hat_dec_ms=%.2f "
@@ -836,7 +854,9 @@ class _SingleHostP90State:
             "iso_admit=%d iso_defer=%d iso_aged=%d "
             "stratz_defer=%d stratz_refill=%d stratz_debt_ms=%.1f "
             "h2d_retry_defer=%d h2d_lookahead_defer=%d h2d_fence_sync=%d "
-            "decision_hash=%08x",
+            "decision_hash=%08x "
+            "stratz_fast_clear=%d stratz_t_pre_mean=%.1f "
+            "stratz_t_pre_le87=%d/%d la_chunk_flip=%d",
             mode,
             self.total_steps,
             self.decode_steps,
@@ -859,6 +879,11 @@ class _SingleHostP90State:
             self.h2d_lookahead_defer_count,
             self.h2d_fence_sync_count,
             self.decision_hash,
+            self.stratz_fast_clear_count,
+            t_pre_mean_ms,
+            self.stratz_t_pre_le87_count,
+            self.stratz_arm_count,
+            self.la_chunk_proj_flip_count,
         )
 
 
@@ -1181,6 +1206,28 @@ def rank_lookahead_candidates(
             cfg=cfg,
             cache_stats=cache_stats,
         )
+        # Passive shadow check (no ordering change, isolated from default-off
+        # baseline): count how often dropping chunked_req from post-drain
+        # projection flips the top lookahead pick.
+        if (
+            cfg.stratz_fast_duty_u > 0.0
+            and chunked_req is not None
+            and not current_winners
+        ):
+            cp_bs = max(1, eff_bs - 1)
+            cp_sigma = (eff_sigma * cp_bs) // max(1, eff_bs)
+            cp_winners, _ = _select_iso_candidates(
+                candidates=remaining,
+                running_bs=cp_bs,
+                running_sigma_ctx=cp_sigma,
+                waiting_queue_len=len(items),
+                slot_cap=1,
+                state=state,
+                cfg=cfg,
+                cache_stats=cache_stats,
+            )
+            if cp_winners[:1] != next_winners[:1]:
+                state.la_chunk_proj_flip_count += 1
         for req in next_winners:
             if id(req) not in seen_ids:
                 ordered.append(req)
@@ -1844,6 +1891,10 @@ def make_stratz_arm_hook(
                     u = max(_STRATZ_DUTY_MIN, min(_STRATZ_DUTY_MAX, cfg.stratz_duty_u))
                     t_pre_ms = predict_prefill_batch_ms(batch, cfg=cfg)
                     if t_pre_ms > 0.0:
+                        state.stratz_arm_count += 1
+                        state.stratz_t_pre_sum_ms += t_pre_ms
+                        if t_pre_ms <= 87.5:
+                            state.stratz_t_pre_le87_count += 1
                         state.stratz_debt_ms = t_pre_ms * (1.0 - u) / u
                         state.stratz_accum_ms = 0.0
                         state.sync_scheduler_mirrors(self)
@@ -1882,6 +1933,86 @@ def make_stratz_arm_hook(
 
     _arm_pdi.__name__ = "singlehost_p90_arm_pdi"
     return _arm_pdi
+
+
+def _sanitize_fast_duty_u(raw: float) -> float:
+    """Return finite fast duty ratio strictly inside (0, 1), or 0.0 when off/invalid."""
+    if not math.isfinite(raw) or raw <= 0.0 or raw >= 1.0:
+        return 0.0
+    return raw
+
+
+def _sanitize_positive_finite(raw: float) -> float:
+    """Return positive finite float in ms, or 0.0 when off/invalid."""
+    if not math.isfinite(raw) or raw <= 0.0:
+        return 0.0
+    return raw
+
+
+def _has_admissible_prefill_for_fast_clear(
+    scheduler: Any,
+    running_batch: Any,
+    *,
+    dec_bs: int,
+    dec_sigma: int,
+    state: _SingleHostP90State,
+    cfg: SingleHostP90Config,
+) -> bool:
+    """Return True iff Strategy Z fast-duty early clear has an admissible
+    non-aged prefill candidate (or an active continuing ``chunked_req``).
+
+    Deterministic and TP-lockstep: reads only ``chunked_req``, ``waiting_queue``,
+    ``max_running_requests``, ``running_batch``, and read-only ``state`` ages.
+    """
+    if getattr(scheduler, "chunked_req", None) is not None:
+        return True
+
+    waiting_q = getattr(scheduler, "waiting_queue", None)
+    if not waiting_q:
+        return False
+
+    users = [r for r in waiting_q if not _is_health_check(r)]
+    if not users:
+        return False
+
+    orig_max = getattr(scheduler, "max_running_requests", None)
+    curr_total_bs = _batch_size(running_batch)
+    if isinstance(orig_max, int) and orig_max > 0:
+        live_cap = max(0, orig_max - curr_total_bs)
+    else:
+        live_cap = len(users)
+    if live_cap <= 0:
+        return False
+
+    policy = getattr(scheduler, "policy", None)
+    if policy is not None and getattr(policy, "_bounded_active", False):
+        allows = getattr(policy, "allows_admission", None)
+        if callable(allows):
+            candidates = [r for r in users if allows(r)]
+        else:
+            members = getattr(policy, "_bounded_members", ()) or ()
+            candidates = [r for r in members if not _is_health_check(r)]
+    else:
+        candidates = users
+    if not candidates:
+        return False
+
+    if cfg.iso_t_hi_ms <= 0.0:
+        return True
+
+    # cache_stats=None preserves first-pick existence because the Iso T_eff
+    # feasibility guard precedes cache-aware candidate scoring.
+    chosen, used_aged_override = _select_iso_candidates(
+        candidates=candidates,
+        running_bs=dec_bs,
+        running_sigma_ctx=dec_sigma,
+        waiting_queue_len=len(waiting_q),
+        slot_cap=min(1, live_cap),
+        state=state,
+        cfg=cfg,
+        cache_stats=None,
+    )
+    return bool(chosen) and not used_aged_override
 
 
 def _effective_stratz_refill_min_ms(
@@ -1988,6 +2119,55 @@ def make_stratz_defer_hook(
                 self._prefill_decode_interval_remaining = 0
             state.record_decision("stratz_done", defer=False, debt_ms=0.0)
             return False
+
+        # Smooth capped high-duty fast-step threshold for steady-state batches
+        # (dec_bs >= stratz_min_bs) running faster than stratz_fast_ceil_ms.
+        # Compresses fast p50 steps without slowing heavy tail_p90 steps and
+        # keeps stratz_debt_ms armed so a downstream KV/H2D reject cannot latch
+        # the gate open onto a later heavy batch.
+        fast_u = _sanitize_fast_duty_u(cfg.stratz_fast_duty_u)
+        fast_ceil_ms = _sanitize_positive_finite(cfg.stratz_fast_ceil_ms)
+        if (
+            fast_u > 0.0
+            and fast_ceil_ms > 0.0
+            and dec_bs > 0
+            and (cfg.stratz_min_bs <= 0 or dec_bs >= cfg.stratz_min_bs)
+            and step_ms < fast_ceil_ms
+        ):
+            u = max(_STRATZ_DUTY_MIN, min(_STRATZ_DUTY_MAX, cfg.stratz_duty_u))
+            u_fast_cap = min(_STRATZ_DUTY_MAX, fast_u)
+            u_eff = min(u_fast_cap, 1.0 - step_ms / fast_ceil_ms)
+            if u_eff > u:
+                t_pre_ms = state.stratz_debt_ms * u / (1.0 - u)
+                fast_thr_ms = min(
+                    state.stratz_debt_ms,
+                    max(
+                        cfg.stratz_refill_min_ms,
+                        t_pre_ms * (1.0 - u_eff) / u_eff,
+                    ),
+                )
+                if (
+                    state.stratz_accum_ms >= fast_thr_ms
+                    and _has_admissible_prefill_for_fast_clear(
+                        self,
+                        running_batch,
+                        dec_bs=dec_bs,
+                        dec_sigma=dec_sigma,
+                        state=state,
+                        cfg=cfg,
+                    )
+                ):
+                    state.stratz_accum_ms += max(step_ms, 1e-6)
+                    state.stratz_fast_clear_count += 1
+                    state.sync_scheduler_mirrors(self)
+                    if hasattr(self, "_prefill_decode_interval_remaining"):
+                        self._prefill_decode_interval_remaining = 0
+                    state.record_decision(
+                        "stratz_fast_clear",
+                        defer=False,
+                        debt_ms=state.stratz_debt_ms,
+                    )
+                    return False
 
         # Defer prefill for this step and credit one deterministic decode step.
         state.stratz_accum_ms += max(step_ms, 1e-6)

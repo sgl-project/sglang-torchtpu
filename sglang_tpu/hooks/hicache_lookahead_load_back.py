@@ -116,6 +116,16 @@ class _LookaheadStats:
     defer_disjoint_admits: int = 0
     defer_cap_fallback: int = 0
     defer_min_bs_bypass: int = 0
+    defer_chunked_bypass: int = 0
+    defer_no_ack_start_miss: int = 0
+    defer_start_miss_quota: int = 0
+    defer_start_miss_load_back: int = 0
+    defer_start_miss_inflight_cap: int = 0
+    defer_start_miss_other: int = 0
+    la_skip_budget: int = 0
+    la_skip_resident: int = 0
+    la_skip_quota: int = 0
+    la_skip_load_back: int = 0
     last_log_t: float = 0.0
 
 
@@ -158,6 +168,8 @@ def _maybe_log_lookahead_stats(tree_cache, counter: BatchGateCounter) -> None:
         + stats.defer_fastpath_skips
         + stats.defer_disjoint_admits
         + stats.defer_cap_fallback
+        + stats.defer_chunked_bypass
+        + stats.defer_no_ack_start_miss
         + counter.wait_sync_count
         + counter.wait_watermark_sync_count
     )
@@ -166,7 +178,8 @@ def _maybe_log_lookahead_stats(tree_cache, counter: BatchGateCounter) -> None:
     logger.info(
         "TPU HiCache lookahead/defer: starts=%d(defer_tick=%d) host_tok=%d sync_admit=%d "
         "defer(inflight=%d cold_start=%d pack_split=%d fastpath=%d disjoint=%d cap_fb=%d min_bs_byp=%d) "
-        "gate_wait(sync=%d %.1fms wm=%d %.1fms)",
+        "gate_wait(sync=%d %.1fms wm=%d %.1fms) "
+        "diag(chunk_byp=%d no_ack_miss=%d[q=%d lb=%d cap=%d oth=%d] la_skip[bud=%d res=%d q=%d lb=%d])",
         stats.lookahead_starts,
         stats.defer_tick_lookahead_starts,
         stats.lookahead_host_tokens,
@@ -182,6 +195,16 @@ def _maybe_log_lookahead_stats(tree_cache, counter: BatchGateCounter) -> None:
         counter.wait_sync_time_s * 1000.0,
         counter.wait_watermark_sync_count,
         counter.wait_watermark_sync_time_s * 1000.0,
+        stats.defer_chunked_bypass,
+        stats.defer_no_ack_start_miss,
+        stats.defer_start_miss_quota,
+        stats.defer_start_miss_load_back,
+        stats.defer_start_miss_inflight_cap,
+        stats.defer_start_miss_other,
+        stats.la_skip_budget,
+        stats.la_skip_resident,
+        stats.la_skip_quota,
+        stats.la_skip_load_back,
     )
 
 
@@ -645,6 +668,7 @@ def _maybe_start_lookahead_load_back(
         ):
             break
         if token_budget > 0 and new_tokens_accum >= token_budget:
+            _get_lookahead_stats(tree_cache).la_skip_budget += 1
             break
 
         if (
@@ -686,6 +710,7 @@ def _maybe_start_lookahead_load_back(
                 # ping-pong evicting these hot prefixes when HBM is tight.
                 resident_reqs += 1
                 resident_tokens += device_hit_tokens
+                _get_lookahead_stats(tree_cache).la_skip_resident += 1
                 if is_bootstrap:
                     bootstrap_loaded += 1
                 new_tokens_accum += est_new_tokens
@@ -737,12 +762,15 @@ def _maybe_start_lookahead_load_back(
         if eff_swa is None and swa_pages_per_id > 0:
             need_full_equiv = host_hit_tokens + swa_host_hit_tokens * swa_pages_per_id
             if need_full_equiv > eff_full:
+                _get_lookahead_stats(tree_cache).la_skip_quota += 1
                 continue
         else:
             if host_hit_tokens > eff_full:
+                _get_lookahead_stats(tree_cache).la_skip_quota += 1
                 continue
             if swa_host_hit_tokens > 0 and eff_swa is not None:
                 if swa_host_hit_tokens > eff_swa:
+                    _get_lookahead_stats(tree_cache).la_skip_quota += 1
                     continue
 
         if (
@@ -760,6 +788,7 @@ def _maybe_start_lookahead_load_back(
         # abort/cancellation or bootstrap failure before admission cannot leak
         # device/host pages or refcounts.
         if not tree_cache.load_back(best_node, mem_quota=eff_full, req=None):
+            _get_lookahead_stats(tree_cache).la_skip_load_back += 1
             continue
         seen_nodes.add(node_key)
         loaded_spans.append(
@@ -976,24 +1005,32 @@ def _try_start_head_async_load_back(
     """Start lockstep async ``load_back(..., req=None)`` for a single deferred
     head request and immediately flush ``ready_to_load_host_cache()`` so an
     empty prefill pass never leaves ``controller.load_queue`` stranded."""
+    stats = _get_lookahead_stats(tree_cache)
     if core_envs.SGLANG_RADIX_FORCE_MISS.get():
+        stats.defer_start_miss_other += 1
         return False
     if getattr(tree_cache, "buffer_pipeline", None) is not None:
+        stats.defer_start_miss_other += 1
         return False
     if getattr(tree_cache, "linker", None) is not None:
+        stats.defer_start_miss_other += 1
         return False
     if getattr(tree_cache, "supports_mamba", lambda: False)():
+        stats.defer_start_miss_other += 1
         return False
     if controller.load_queue:
+        stats.defer_start_miss_other += 1
         return False
     best_node = getattr(req, "best_match_node", None)
     node_key = getattr(best_node, "id", best_node)
     if best_node is None or node_key in getattr(tree_cache, "ongoing_load_back", ()):
+        stats.defer_start_miss_other += 1
         return False
     host_hit_tokens = int(getattr(req, "host_hit_length", 0) or 0)
     window_hits = getattr(req, "window_host_hit_lengths", None) or {}
     swa_host_hit_tokens = sum(int(v) for v in window_hits.values())
     if host_hit_tokens <= 0 and swa_host_hit_tokens <= 0:
+        stats.defer_start_miss_other += 1
         return False
     page_size = int(getattr(tree_cache, "page_size", 1) or 1)
     # Reserve one page per active decode sequence on top of the chunk reserve so
@@ -1007,10 +1044,13 @@ def _try_start_head_async_load_back(
         extra_full_reserve=running_bs * page_size,
     )
     if quota is None:
+        stats.defer_start_miss_quota += 1
         return False
     if not tree_cache.load_back(best_node, mem_quota=quota, req=None):
+        stats.defer_start_miss_load_back += 1
         return False
     if not controller.load_queue:
+        stats.defer_start_miss_other += 1
         return False
     # Critical: returning True from should_defer exits _get_new_batch_prefill_raw
     # early on an empty pass before scheduler's normal ready_to_load_host_cache()
@@ -1062,6 +1102,9 @@ def make_defer_prefill_adder_class(adder_cls: type) -> type:
             # starves waiting_queue until defer_cap_fallback.
             if self._tpu_chunked_req is not None:
                 req._tpu_defer_awaiting_ack = False
+                tree_cache = getattr(self, "tree_cache", None)
+                if tree_cache is not None and _req_needs_host_load_back(req):
+                    _get_lookahead_stats(tree_cache).defer_chunked_bypass += 1
                 return False
             max_steps = int(tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS.get())
             if max_steps <= 0:
@@ -1144,6 +1187,8 @@ def make_defer_prefill_adder_class(adder_cls: type) -> type:
                         )
                         stats.defer_cold_start += 1
                         return True
+                elif inflight_acks == 0:
+                    stats.defer_start_miss_inflight_cap += 1
                 if inflight_acks > 0:
                     if start_step is None:
                         req._tpu_defer_start_step = step_epoch
@@ -1151,6 +1196,7 @@ def make_defer_prefill_adder_class(adder_cls: type) -> type:
                     req._tpu_defer_blocking_acks = tuple(controller.ack_load_queue)
                     stats.defer_inflight += 1
                     return True
+                stats.defer_no_ack_start_miss += 1
 
             # Because UnifiedRadixCache.load_back commits device_indices on
             # submission (before DMA completes), a second match_prefix() sees

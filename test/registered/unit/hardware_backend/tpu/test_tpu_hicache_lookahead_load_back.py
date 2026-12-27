@@ -2113,6 +2113,64 @@ class TestHiCacheReadinessDeferGate:
             assert [r.rid for r in ready2] == ["r_l2"]
             assert deferred2 == []
 
+    def test_passive_defer_chunked_bypass_and_no_ack_start_miss_counters(self):
+        class _BaseAdder:
+            def __init__(self, tree_cache, running_batch, chunked_req=None):
+                self.tree_cache = tree_cache
+                self.running_batch = running_batch
+                self._tpu_chunked_req = chunked_req
+                self.can_run_list = []
+                self.rem_chunk_tokens = 8192
+                self.kv_awaiting_transfer = False
+
+            def should_defer(self, req) -> bool:
+                return False
+
+        ctrl = _make_controller()
+        # Full available=0 triggers quota=None inside _try_start_head_async_load_back.
+        tree = _FakeTreeCache(ctrl, full_available=0, full_evictable=0)
+        running = SimpleNamespace(reqs=[object()] * 6)
+        req = _make_req("r_need_load", list(range(1, 65)))
+        req.host_hit_length = 4096
+        req.best_match_node = SimpleNamespace(id=99)
+
+        defer_cls = hicache_lookahead_load_back.make_defer_prefill_adder_class(
+            _BaseAdder
+        )
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS, "get", return_value=128
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS,
+                "get",
+                return_value=5,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_INFLIGHT,
+                "get",
+                return_value=2,
+            ),
+        ):
+            # 1. Active chunked_req -> returns False and counts defer_chunked_bypass.
+            adder_chunked = defer_cls(tree, running, chunked_req=object())
+            assert adder_chunked.should_defer(req) is False
+            stats = hicache_lookahead_load_back._get_lookahead_stats(tree)
+            assert stats.defer_chunked_bypass == 1
+            assert stats.defer_no_ack_start_miss == 0
+
+            # 2. No chunked_req, 0 inflight acks, quota=None -> returns False and
+            # counts defer_no_ack_start_miss + defer_start_miss_quota.
+            adder_no_chunk = defer_cls(tree, running, chunked_req=None)
+            assert adder_no_chunk.should_defer(req) is False
+            assert stats.defer_no_ack_start_miss == 1
+            assert stats.defer_start_miss_quota == 1
+
 
 if __name__ == "__main__":
     unittest.main()

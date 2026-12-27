@@ -1869,3 +1869,213 @@ def test_chunked_req_default_preserves_v4_unscoped_copack():
     pacer(orig_prefill, sched, None, running_heavy)
     assert seen == [["w_big"]]
     assert sched._tpu_lookahead_priority_reqs == ()
+
+
+def test_compile_cache_ignores_stratz_fast_duty_env_knobs():
+    from sglang_tpu import compile_cache
+
+    for name in (
+        "SGLANG_TPU_SINGLEHOST_STRATZ_FAST_DUTY_U",
+        "SGLANG_TPU_SINGLEHOST_STRATZ_FAST_CEIL_MS",
+    ):
+        assert name in compile_cache._ENV_FIELDS_NOT_KEYED
+
+
+@pytest.mark.parametrize(
+    ("raw_u", "raw_ceil", "expected_u", "expected_ceil"),
+    [
+        (0.0, 0.0, 0.0, 0.0),
+        (0.20, 18.0, 0.20, 18.0),
+        (-0.1, 18.0, 0.0, 18.0),
+        (1.0, 18.0, 0.0, 18.0),
+        (float("nan"), float("inf"), 0.0, 0.0),
+        (0.20, -5.0, 0.20, 0.0),
+    ],
+)
+def test_stratz_fast_duty_sanitizes_invalid_values(
+    raw_u: float, raw_ceil: float, expected_u: float, expected_ceil: float
+):
+    assert p90_mod._sanitize_fast_duty_u(raw_u) == expected_u
+    assert p90_mod._sanitize_positive_finite(raw_ceil) == expected_ceil
+
+
+def test_stratz_fast_duty_smooth_ramp_and_no_latch_on_blocked_admit():
+    # Baseline u=0.148, fast=(0.20, 18.0 ms), refill_min=350.0 ms.
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=15.8,
+        iso_t_mid_ms=15.3,
+        iso_t_hard_ms=17.6,
+        iso_max_wait_steps=850,
+        iso_queue_slope_ms=0.04,
+        stratz_duty_u=0.148,
+        stratz_min_bs=7,
+        stratz_refill_min_ms=350.0,
+        stratz_fast_duty_u=0.20,
+        stratz_fast_ceil_ms=18.0,
+    )
+    defer_hook = make_stratz_defer_hook(cfg)
+    # 7 short requests -> fast decode batch (~13.5-14.2 ms <= 14.4 ms -> saturated u_eff=0.20).
+    fast_running = _make_batch([_make_req(f"f{i}", 20_000) for i in range(7)])
+    # 7 heavy requests -> slow decode batch (>15.4 ms -> u_eff <= u=0.148 -> no early clear).
+    heavy_running = _make_batch([_make_req(f"h{i}", 450_000) for i in range(7)])
+    assert p90_mod.predict_decode_step_ms(7, 7 * 450_000, cfg=cfg) > 15.4
+    w_small = _make_req("w_small", 10_000)
+
+    sched = _make_scheduler(
+        max_running_requests=22,
+        waiting=[w_small],
+        running_batch=fast_running,
+    )
+    state = p90_mod._get_state(sched)
+    # Arm debt corresponding to t_pre=150 ms at u=0.148:
+    # debt = 150 * 0.852 / 0.148 = 863.51 ms; fast_thr at u_eff=0.20 = 150 * 0.80 / 0.20 = 600.0 ms.
+    t_pre_ms = 150.0
+    debt_ms = t_pre_ms * (1.0 - 0.148) / 0.148
+    state.stratz_debt_ms = debt_ms
+    state.stratz_accum_ms = 590.0
+
+    # Below fast_thr (590 < 600): still defers and credits step_ms.
+    assert defer_hook(lambda *a, **k: False, sched, fast_running) is True
+    assert state.stratz_fast_clear_count == 0
+    assert state.stratz_accum_ms > 600.0
+
+    # Now accum >= 600.0 ms on fast batch with admissible waiting req -> early clear!
+    assert defer_hook(lambda *a, **k: False, sched, fast_running) is False
+    assert state.stratz_fast_clear_count == 1
+    # Crucial Claude Review #161 P0 invariant: debt MUST stay armed (no latching)
+    # in case downstream KV/H2D blocks admission on this tick.
+    assert state.stratz_debt_ms == pytest.approx(debt_ms)
+
+    # Simulate blocked admission followed by a heavy decode step (>15.4 ms):
+    # because debt stayed armed and heavy step has u_eff <= u, it MUST defer!
+    assert defer_hook(lambda *a, **k: False, sched, heavy_running) is True
+    assert state.stratz_fast_clear_count == 1
+
+
+def test_stratz_fast_duty_guards_aged_override_slots_probes_and_chunked():
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=15.8,
+        iso_t_mid_ms=15.3,
+        iso_t_hard_ms=17.6,
+        iso_max_wait_steps=50,
+        iso_queue_slope_ms=0.0,
+        stratz_duty_u=0.148,
+        stratz_min_bs=7,
+        stratz_refill_min_ms=350.0,
+        stratz_fast_duty_u=0.20,
+        stratz_fast_ceil_ms=18.0,
+    )
+    defer_hook = make_stratz_defer_hook(cfg)
+    fast_running = _make_batch([_make_req(f"f{i}", 20_000) for i in range(7)])
+    debt_ms = 150.0 * (1.0 - 0.148) / 0.148
+
+    # 1. Health-check-only queue MUST NOT trigger early fast clear.
+    probe = _make_req("HEALTH_CHECK_1", 10)
+    probe.is_health_check = True
+    sched_probe = _make_scheduler(
+        max_running_requests=22, waiting=[probe], running_batch=fast_running
+    )
+    st_probe = p90_mod._get_state(sched_probe)
+    st_probe.stratz_debt_ms = debt_ms
+    st_probe.stratz_accum_ms = 650.0
+    assert defer_hook(lambda *a, **k: False, sched_probe, fast_running) is True
+    assert st_probe.stratz_fast_clear_count == 0
+
+    # 2. Full slots (max_running_requests == running bs) MUST NOT trigger early clear.
+    w_small = _make_req("w_small", 10_000)
+    sched_full = _make_scheduler(
+        max_running_requests=7, waiting=[w_small], running_batch=fast_running
+    )
+    st_full = p90_mod._get_state(sched_full)
+    st_full.stratz_debt_ms = debt_ms
+    st_full.stratz_accum_ms = 650.0
+    assert defer_hook(lambda *a, **k: False, sched_full, fast_running) is True
+    assert st_full.stratz_fast_clear_count == 0
+
+    # 3. Aged-only override (exceeds T_eff=15.8, fits T_hard=17.6) MUST NOT trigger early clear.
+    # Make a fast batch (~11.7 ms) + an aged giant request whose t_after is in (15.8, 17.6].
+    w_aged_heavy = _make_req("w_aged_heavy", 2_800_000)
+    sched_aged = _make_scheduler(
+        max_running_requests=22, waiting=[w_aged_heavy], running_batch=fast_running
+    )
+    st_aged = p90_mod._get_state(sched_aged)
+    st_aged.decode_steps = 100
+    st_aged.req_first_seen_step["w_aged_heavy"] = 0
+    t_after_check = p90_mod.predict_decode_step_ms(8, 7 * 20_000 + 2_800_000, cfg=cfg)
+    assert 15.8 < t_after_check <= 17.6
+    st_aged.stratz_debt_ms = debt_ms
+    st_aged.stratz_accum_ms = 650.0
+    assert defer_hook(lambda *a, **k: False, sched_aged, fast_running) is True
+    assert st_aged.stratz_fast_clear_count == 0
+
+    # 4. Active continuing chunked_req bypasses Iso -> immediately admissible!
+    chunked = _make_req("chunk_active", 50_000)
+    sched_chunk = _make_scheduler(
+        max_running_requests=7,
+        waiting=[],
+        running_batch=fast_running,
+        chunked_req=chunked,
+    )
+    st_chunk = p90_mod._get_state(sched_chunk)
+    st_chunk.stratz_debt_ms = debt_ms
+    st_chunk.stratz_accum_ms = 650.0
+    assert defer_hook(lambda *a, **k: False, sched_chunk, fast_running) is False
+    assert st_chunk.stratz_fast_clear_count == 1
+
+
+def test_stratz_fast_duty_tp8_deterministic_and_default_off_byte_identical():
+    cfg_on = SingleHostP90Config(
+        iso_t_hi_ms=15.8,
+        iso_t_mid_ms=15.3,
+        iso_t_hard_ms=17.6,
+        stratz_duty_u=0.148,
+        stratz_min_bs=7,
+        stratz_refill_min_ms=350.0,
+        stratz_fast_duty_u=0.20,
+        stratz_fast_ceil_ms=18.0,
+    )
+    cfg_off = SingleHostP90Config(
+        iso_t_hi_ms=15.8,
+        iso_t_mid_ms=15.3,
+        iso_t_hard_ms=17.6,
+        stratz_duty_u=0.148,
+        stratz_min_bs=7,
+        stratz_refill_min_ms=350.0,
+    )
+    assert cfg_off.stratz_fast_duty_u == 0.0
+    assert cfg_off.stratz_fast_ceil_ms == 0.0
+
+    # Two independent TP ranks must produce identical decision hashes.
+    hashes = []
+    for _rank in (0, 7):
+        running = _make_batch([_make_req(f"r{i}", 20_000) for i in range(7)])
+        sched = _make_scheduler(
+            max_running_requests=22,
+            waiting=[_make_req("w0", 15_000)],
+            running_batch=running,
+        )
+        st = p90_mod._get_state(sched)
+        st.stratz_debt_ms = 860.0
+        st.stratz_accum_ms = 620.0
+        assert (
+            make_stratz_defer_hook(cfg_on)(lambda *a, **k: False, sched, running)
+            is False
+        )
+        hashes.append(st.decision_hash)
+    assert hashes[0] == hashes[1]
+
+    # With default 0.0, identical state MUST continue deferring (byte-identical).
+    running = _make_batch([_make_req(f"r{i}", 20_000) for i in range(7)])
+    sched_off = _make_scheduler(
+        max_running_requests=22,
+        waiting=[_make_req("w0", 15_000)],
+        running_batch=running,
+    )
+    st_off = p90_mod._get_state(sched_off)
+    st_off.stratz_debt_ms = 860.0
+    st_off.stratz_accum_ms = 620.0
+    assert (
+        make_stratz_defer_hook(cfg_off)(lambda *a, **k: False, sched_off, running)
+        is True
+    )
+    assert st_off.stratz_fast_clear_count == 0

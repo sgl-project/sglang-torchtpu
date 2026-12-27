@@ -1319,6 +1319,16 @@ class TpuEnvs:
     # an early B_lo refill, preventing back-to-back pdi=0 prefill bursts.
     SGLANG_TPU_SINGLEHOST_STRATZ_REFILL_MIN_MS = EnvFloat(180.0)
 
+    # Smooth capped high-duty fast-step threshold for Strategy Z (0.0 = off):
+    # when running_bs >= STRATZ_MIN_BS and predicted decode step time step_ms <
+    # FAST_CEIL_MS, locally raise effective prefill duty to
+    # u_eff = min(FAST_DUTY_U, 1 - step_ms / FAST_CEIL_MS) (only clearing early
+    # when a non-aged admissible prefill or continuing chunked_req exists,
+    # without mutating armed debt). Compresses fast p50 steps without slowing
+    # heavy tail_p90 steps.
+    SGLANG_TPU_SINGLEHOST_STRATZ_FAST_DUTY_U = EnvFloat(0.0)
+    SGLANG_TPU_SINGLEHOST_STRATZ_FAST_CEIL_MS = EnvFloat(0.0)
+
     # Gate HiCache H2D issue during active decode steps (defer L3 storage
     # prefetch retries in _process_hicache_events, suppress speculative
     # lookahead load_back(req=None) while decoding, and fence in-flight overlap
