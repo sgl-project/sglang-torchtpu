@@ -13,10 +13,15 @@ them to the host. For every request whose final chunk a forward computes:
   and so after every earlier stage's forward of the batch, which it consumed.
   The last stage's share carries the first-token metadata unless the result
   point must send it (_first_token_row).
+
+A speculative draft's KV leaves from the last stage, where a program of its own
+writes it after the one that sampled the tokens, so there both also wait for an
+output of that write (draft_tail).
 """
 
 from __future__ import annotations
 
+import concurrent.futures
 import functools
 import logging
 from typing import Any, Callable, NamedTuple, Optional
@@ -25,6 +30,7 @@ from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.mem_cache.common import kv_to_page_indices
 from sglang_tpu.disaggregation.raiden.sender import RaidenKVSender
 from sglang_tpu.disaggregation.raiden.serde import read_aux_blob
+from sglang_tpu.result_copy_worker import draft_tail
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +50,8 @@ class _HeldShare(NamedTuple):
 class _HeldSlot(NamedTuple):
     batch_size: int
     shares: list[_HeldShare]
+    # Done once the draft's KV of the batch is written; None without a draft.
+    draft_written: Optional[concurrent.futures.Future]
 
 
 class FinalChunks:
@@ -73,13 +81,15 @@ class FinalChunks:
             return
         mgr = transfer.manager
         last_stage = mgr.pp_rank == mgr.pp_size - 1
+        tail = draft_tail(result) if last_stage else None
         fence = None
         if transfer.stage_parts:
-            output = (
-                result.next_token_ids
-                if last_stage
-                else next(iter(result.pp_hidden_states_proxy_tensors.tensors.values()))
-            )
+            if not last_stage:
+                output = next(
+                    iter(result.pp_hidden_states_proxy_tensors.tensors.values())
+                )
+            else:
+                output = result.next_token_ids if tail is None else tail
             # One completion fence per forward, shared by its requests.
             fence = transfer.make_fence(output)
         held = []
@@ -94,14 +104,19 @@ class FinalChunks:
                 write_row, aux_index = _first_token_row(scheduler, req)
                 held.append(_HeldShare(room, index, full, swa, write_row, aux_index))
         if held:
-            self.held[mb_id] = _HeldSlot(len(batch.reqs), held)
+            # Copied from launch on, so tokens_copied() has little left to wait for.
+            draft_written = None if tail is None else transfer.make_fence(tail)
+            self.held[mb_id] = _HeldSlot(len(batch.reqs), held, draft_written)
 
     def tokens_copied(self, mb_id: int, next_token_ids) -> None:
         """Last stage: the PP loop copied slot ``mb_id``'s sampled tokens to the
-        host, so every stage's forward of its final chunks has completed."""
+        host, so every stage's forward of its final chunks has completed. The
+        draft's KV write, queued right after that forward, may still run."""
         slot = self.held.pop(mb_id, None)
         if slot is None:
             return
+        if slot.draft_written is not None:
+            slot.draft_written.result()
         tokens = next_token_ids.reshape(-1).tolist()
         if len(tokens) != slot.batch_size:
             if not self._size_mismatch_logged:
