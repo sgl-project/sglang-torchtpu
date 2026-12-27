@@ -138,7 +138,31 @@ class Fabric:
         return SimpleNamespace(result=result)
 
 
-def stage(fabric, rank, mode, schedule):
+class BufferedHandoff:
+    """The buffered hand-off as the loops see it: the activations go out right
+    after the launch, and a launch does not wait for them to arrive."""
+
+    hands_off_after_launch = True
+    owed, pending = 0, None
+
+    def __init__(self, rank):
+        self.rank, self.forwards = rank, 0
+
+    def begin_iteration(self, has_forward):
+        self.forwards += has_forward
+
+    def receive_batch(self, batch):
+        if self.rank == 0:
+            return None
+        hidden = torch.full((8, 4), 100.0 + batch.ordinal + self.rank - 1)
+        return lambda: {"hidden_states": SimpleNamespace(result=lambda: hidden)}
+
+    def end_iteration(self, tensors):
+        pass
+
+
+def stage(fabric, rank, mode, schedule, handoff=None):
+    """One stage's scheduler and its hand-off, by default the lockstep wave."""
     scheduler = SchedulerPPMixin()
     # Every stage shares this process, so each thread reads its own topology.
     scheduler.test_parallel = SimpleNamespace(
@@ -180,7 +204,7 @@ def stage(fabric, rank, mode, schedule):
     scheduler.dp_attn_adapter = SimpleNamespace(
         maybe_prepare_mlp_sync_batch=lambda x: x
     )
-    wave = PPWave(
+    wave = handoff or PPWave(
         rank=rank,
         size=fabric.size,
         rows=8,
@@ -325,6 +349,63 @@ def stage(fabric, rank, mode, schedule):
     return scheduler, wave
 
 
+def run_loops(fabric, schedulers):
+    """Run the stages' loops side by side until all are idle; the threads they
+    ran in, none of them alive unless a loop hangs."""
+    stage_parallel = threading.local()
+
+    def run(scheduler):
+        stage_parallel.value = scheduler.test_parallel
+        try:
+            loop = (
+                scheduler.event_loop_pp_disagg_prefill
+                if scheduler.disaggregation_mode == DisaggregationMode.PREFILL
+                else scheduler.event_loop_pp_disagg_decode
+            )
+            loop()
+        except Stopped:
+            pass
+        except Exception as exc:
+            with fabric.lock:
+                fabric.errors.append(exc)
+            fabric.stop.set()
+
+    with (
+        # The PP loop fences on torch.accelerator.current_stream();
+        # CPU CI has no accelerator, so stub it like device_module.
+        patch.object(torch.accelerator, "current_stream"),
+        patch.object(
+            scheduler_pp_mixin,
+            "get_parallel",
+            side_effect=lambda: stage_parallel.value,
+        ),
+        patch.object(
+            scheduler_pp_mixin,
+            "get_disagg",
+            return_value=SimpleNamespace(
+                disaggregation_decode_enable_offload_kvcache=False
+            ),
+        ),
+        patch.object(
+            scheduler_pp_mixin,
+            "ScheduleBatch",
+            side_effect=lambda **kw: SimpleNamespace(**kw),
+        ),
+    ):
+        threads = [
+            threading.Thread(target=run, args=(scheduler,), daemon=True)
+            for scheduler in schedulers
+        ]
+        for thread in threads:
+            thread.start()
+        if not fabric.stop.wait(15):
+            fabric.errors.append(TimeoutError(f"PD loops stalled: {fabric.describe()}"))
+        fabric.stop.set()
+        for thread in threads:
+            thread.join(timeout=2)
+    return threads
+
+
 class TestMultiStageDisaggregatedWave(unittest.TestCase):
     def test_pp8_cold_start_lone_prompt_idle_restart_and_prebuilt(self):
         for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
@@ -344,58 +425,7 @@ class TestMultiStageDisaggregatedWave(unittest.TestCase):
                 fabric = Fabric(8)
                 stages = [stage(fabric, rank, mode, schedule) for rank in range(8)]
 
-                def run(scheduler):
-                    stage_parallel.value = scheduler.test_parallel
-                    try:
-                        loop = (
-                            scheduler.event_loop_pp_disagg_prefill
-                            if mode == DisaggregationMode.PREFILL
-                            else scheduler.event_loop_pp_disagg_decode
-                        )
-                        loop()
-                    except Stopped:
-                        pass
-                    except Exception as exc:
-                        with fabric.lock:
-                            fabric.errors.append(exc)
-                        fabric.stop.set()
-
-                stage_parallel = threading.local()
-                with (
-                    # The PP loop fences on torch.accelerator.current_stream();
-                    # CPU CI has no accelerator, so stub it like device_module.
-                    patch.object(torch.accelerator, "current_stream"),
-                    patch.object(
-                        scheduler_pp_mixin,
-                        "get_parallel",
-                        side_effect=lambda: stage_parallel.value,
-                    ),
-                    patch.object(
-                        scheduler_pp_mixin,
-                        "get_disagg",
-                        return_value=SimpleNamespace(
-                            disaggregation_decode_enable_offload_kvcache=False
-                        ),
-                    ),
-                    patch.object(
-                        scheduler_pp_mixin,
-                        "ScheduleBatch",
-                        side_effect=lambda **kw: SimpleNamespace(**kw),
-                    ),
-                ):
-                    threads = [
-                        threading.Thread(target=run, args=(scheduler,), daemon=True)
-                        for scheduler, _ in stages
-                    ]
-                    for thread in threads:
-                        thread.start()
-                    if not fabric.stop.wait(15):
-                        fabric.errors.append(
-                            TimeoutError(f"PD loops stalled: {fabric.describe()}")
-                        )
-                    fabric.stop.set()
-                    for thread in threads:
-                        thread.join(timeout=2)
+                threads = run_loops(fabric, [scheduler for scheduler, _ in stages])
                 self.assertFalse(any(thread.is_alive() for thread in threads))
                 self.assertEqual(fabric.errors, [])
                 self.assertEqual(fabric.done, set(range(8)))
@@ -415,6 +445,107 @@ class TestMultiStageDisaggregatedWave(unittest.TestCase):
                 for _, wave in stages:
                     self.assertEqual(wave.forwards, 2)
                     self.assertEqual(wave.owed, 0)
+
+
+class TestMultiStageBufferedHandoff(unittest.TestCase):
+    STEPS = 30
+
+    def _follow(self, fabric, rank, scheduler, launched, kept):
+        """Let the stage form a batch only once every later stage has launched the
+        one before it, and record how long it keeps each output send."""
+        launch, form = scheduler.run_batch, scheduler.get_new_batch_prefill
+        send = scheduler._pp_send_dict_to_next_stage
+
+        def recorded_launch(current, proxy):
+            launched[rank] = current.ordinal
+            return launch(current, proxy)
+
+        def held_form(running_batch):
+            previous = min(fabric.steps[rank], self.STEPS) - 1
+            fabric.wait_for(
+                lambda: min(launched[rank:]) >= previous, rank, f"launch {previous}"
+            )
+            return form(running_batch)
+
+        def recorded_send(data, **kwargs):
+            sent = fabric.steps[rank]
+            (work,) = send(data, **kwargs)
+
+            def wait():
+                kept.append(fabric.steps[rank] - sent)
+                work.work.wait()
+
+            return [SimpleNamespace(work=SimpleNamespace(wait=wait))]
+
+        scheduler.run_batch = recorded_launch
+        scheduler.get_new_batch_prefill = held_form
+        scheduler._pp_send_dict_to_next_stage = recorded_send
+
+    def test_a_launch_needs_nothing_from_a_later_iteration(self):
+        """Forming a batch may wait on the device. That must not hold up the
+        launches of the later stages, whose input is on its way: they get the
+        older outputs they receive before a launch within the iteration."""
+        size = 8
+        fabric = Fabric(size)
+        schedule = [ForwardMode.EXTEND] * self.STEPS
+        stages = [
+            stage(
+                fabric,
+                rank,
+                DisaggregationMode.PREFILL,
+                schedule,
+                handoff=BufferedHandoff(rank),
+            )
+            for rank in range(size)
+        ]
+        launched, kept = [-1] * size, [[] for _ in range(size)]
+        for rank, (scheduler, _) in enumerate(stages):
+            self._follow(fabric, rank, scheduler, launched, kept[rank])
+        threads = run_loops(fabric, [scheduler for scheduler, _ in stages])
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        # Every stage has processed every batch's own output, in order.
+        self.assertEqual(fabric.errors, [])
+        self.assertEqual(fabric.done, set(range(size)))
+        self.assertEqual([handoff.forwards for _, handoff in stages], [30] * size)
+        for rank, (scheduler, _) in enumerate(stages):
+            with self.subTest(rank=rank):
+                self.assertTrue(fabric.channel("output", rank).empty())
+                # A send is waited for when its slot comes round again, which is
+                # before that iteration counts.
+                self.assertGreaterEqual(len(kept[rank]), self.STEPS - 9)
+                self.assertEqual(set(kept[rank]), {scheduler.pp_loop_size - 1})
+
+    def test_only_the_buffered_handoff_relays_at_once(self):
+        """The host channel and the wave pass outputs on in the next iteration,
+        and the last stage's outputs have gone round."""
+        outputs = PPProxyTensors({"next_token_ids": torch.tensor([7])})
+        buffered = TpuPipelineTransport(BufferedHandoff(1), 9)
+        wave = TpuPipelineTransport(SimpleNamespace(), 9)
+        for name, transport, last, received, relayed in (
+            ("buffered", buffered, False, outputs, True),
+            ("buffered, last stage", buffered, True, outputs, False),
+            ("buffered, nothing received", buffered, False, None, False),
+            ("wave", wave, False, outputs, False),
+            ("host channel", None, False, outputs, False),
+        ):
+            with self.subTest(name):
+                scheduler = SchedulerPPMixin()
+                scheduler._pp_wave = transport
+                scheduler.pp_group = SimpleNamespace(is_last_rank=last)
+                scheduler.send_output_work = []
+                work = object()
+                scheduler._pp_send_dict_to_next_stage = Mock(return_value=[work])
+                left = scheduler._pp_pd_relay_outputs(received)
+                self.assertEqual(scheduler.send_output_work, [])
+                if relayed:
+                    self.assertIsNone(left)
+                    scheduler._pp_send_dict_to_next_stage.assert_called_once_with(
+                        outputs.tensors, async_send=True, msg_type="output"
+                    )
+                    self.assertEqual(transport.control_work[0], [work])
+                else:
+                    self.assertIs(left, received)
+                    scheduler._pp_send_dict_to_next_stage.assert_not_called()
 
 
 if __name__ == "__main__":
