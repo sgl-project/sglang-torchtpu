@@ -159,7 +159,7 @@ class TestStreamFences(_StreamPatchedTestCase):
             scheduler.schedule_stream
         )
 
-    def _recv_outputs(self, scheduler):
+    def _recv_outputs(self, scheduler, *, fence=None, routed=None):
         target = SimpleNamespace(
             forward_mode=SimpleNamespace(is_prebuilt=lambda: False)
         )
@@ -167,7 +167,9 @@ class TestStreamFences(_StreamPatchedTestCase):
         scheduler._pp_recv_dict_from_prev_stage = MagicMock(
             return_value=(received, None)
         )
-        self.batch_result = SimpleNamespace(logits_output=None)
+        self.batch_result = SimpleNamespace(
+            logits_output=None, routed_experts_output=routed
+        )
         scheduler._pp_prep_batch_result = MagicMock(return_value=self.batch_result)
         scheduler._pp_send_output_to_next_stage = MagicMock(return_value=[])
         # Send/recv order follows pp_rank parity; an even stage sends first.
@@ -179,7 +181,26 @@ class TestStreamFences(_StreamPatchedTestCase):
                 mb_metadata=[None],
                 last_rank_comm_queue=[],
                 pp_outputs=None,
+                defer_send=fence is not None,
+                host_result_fence=fence,
             )
+
+    def test_host_return_preserves_fence_and_does_not_send_twice(self):
+        scheduler = _single_queue_scheduler()
+        fence = MagicMock()
+        _, _, event, work = self._recv_outputs(scheduler, fence=fence)
+        self.assertIs(event, fence)
+        self.assertEqual(work, [])
+        scheduler._pp_send_output_to_next_stage.assert_not_called()
+        scheduler._pp_recv_dict_from_prev_stage.assert_called_once()
+        scheduler.device_module.Event.assert_not_called()
+
+    def test_return_with_device_rows_keeps_copy_fence(self):
+        scheduler = _single_queue_scheduler()
+        fence = MagicMock()
+        _, _, event, _ = self._recv_outputs(scheduler, fence=fence, routed=object())
+        self.assertIsNot(event, fence)
+        event.record.assert_called_once()
 
     def test_output_receive_runs_without_copy_stream(self):
         scheduler = _single_queue_scheduler()

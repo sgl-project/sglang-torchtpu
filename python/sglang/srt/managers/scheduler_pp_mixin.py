@@ -495,7 +495,20 @@ class SchedulerPPMixin:
                     pp_proxy_tensors = self._pp_recv_proxy(cur_batch)
                     self._pp_kv_fence_formed()
 
-                if get_parallel().pp_async_batch_depth > 0:
+                # Post the outgoing relay in its original order. A stage
+                # with an independent activation send can launch this
+                # forward before waiting for the oldest result to return.
+                prior_fence = None
+                if self._pp_pd_overlap_return(cur_batch, self.mbs[next_mb_id]):
+                    self._pp_commit_comm_work(self.send_output_work)
+                    self.send_output_work = self._pp_send_output_to_next_stage(
+                        next_first_rank_mb_id,
+                        self.mbs,
+                        self.last_rank_comm_queue,
+                        self.pp_outputs,
+                    )
+                    prior_fence = self._pp_result_done_event(self.mb_metadata[next_mb_id])
+                elif get_parallel().pp_async_batch_depth > 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
                             next_first_rank_mb_id,
@@ -519,7 +532,21 @@ class SchedulerPPMixin:
                 send_after_launch = self._pp_hands_off_after_launch()
                 if send_after_launch:
                     self._pp_send_proxy(result if cur_batch else None)
-                if get_parallel().pp_async_batch_depth > 0:
+                if prior_fence is not None:
+                    # Keep the send work alive through the next iteration.
+                    next_pp_outputs, next_batch_result, d2h_event, _ = (
+                        self._pp_send_recv_and_preprocess_output_tensors(
+                            next_first_rank_mb_id,
+                            next_mb_id,
+                            self.mbs,
+                            self.mb_metadata,
+                            self.last_rank_comm_queue,
+                            self.pp_outputs,
+                            defer_send=True,
+                            host_result_fence=prior_fence,
+                        )
+                    )
+                elif get_parallel().pp_async_batch_depth > 0:
                     self._pp_pd_send_deferred_output(next_first_rank_mb_id)
                 if get_parallel().pp_async_batch_depth == 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -922,6 +949,35 @@ class SchedulerPPMixin:
             "Unified memory capacity asked of every pipeline stage, with stage "
             "arenas of %s bytes",
             [geometry.total_bytes for geometry in geometries],
+        )
+
+    def _pp_pd_overlap_return(
+        self: Scheduler,
+        current: Optional[ScheduleBatch],
+        retiring: Optional[ScheduleBatch],
+    ) -> bool:
+        """Overlap a host-only result receive with an independent forward.
+
+        A transport with a bounded send queue can make this decision locally
+        only on a single-rank first stage. It changes no admission, ring
+        message order, result processing or release decision.
+        """
+        if current is None or retiring is None or self._pp_wave is None:
+            return False
+        can_overlap = getattr(self._pp_wave, "can_overlap_output_receive", None)
+        return (
+            can_overlap is not None
+            and self.pp_group.is_first_rank
+            and not self.pp_group.is_last_rank
+            and get_parallel().pp_async_batch_depth == 1
+            and get_parallel().tp_size == 1
+            and not self._pp_spec_relay
+            and not self.use_overlap_streams
+            and current.forward_mode == ForwardMode.EXTEND
+            and retiring.forward_mode == ForwardMode.EXTEND
+            and not retiring.return_logprob
+            and not _pp_can_skip_output_comm(retiring)
+            and can_overlap()
         )
 
     def _pp_pd_stage_ready(
@@ -2119,6 +2175,7 @@ class SchedulerPPMixin:
         last_rank_comm_queue: deque[Tuple[torch.Event, PPProxyTensors]],
         pp_outputs: PPProxyTensors | None,
         defer_send: bool = False,
+        host_result_fence: Optional[torch.Event] = None,
     ) -> Tuple[
         Optional[PPProxyTensors],
         Optional[GenerationBatchResult],
@@ -2196,7 +2253,17 @@ class SchedulerPPMixin:
                 batch_result = self._pp_prep_batch_result(
                     target, mb_metadata[next_mb_id], next_pp_outputs
                 )
-                d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
+                # As in the host-output path of #3069, no returned
+                # device rows need a fresh copy fence. The saved event
+                # covers all the forwards preceding the current launch.
+                if (
+                    host_result_fence is not None
+                    and batch_result.logits_output is None
+                    and batch_result.routed_experts_output is None
+                ):
+                    d2h_event = host_result_fence
+                else:
+                    d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
                 if (
                     batch_result.logits_output is not None
                     and batch_result.logits_output.sampling_mask_output is not None

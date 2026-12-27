@@ -250,6 +250,11 @@ class TpuPipelineTransport:
         # Only the buffered hand-off sends right after its forward is launched.
         return getattr(self.wave, "hands_off_after_launch", False)
 
+    def can_overlap_output_receive(self) -> bool:
+        """Only independent, nonblocking activation sends may pass the relay."""
+        ready = getattr(self.wave, "can_overlap_output_receive", None)
+        return ready is not None and ready()
+
     def begin_iteration(self, has_forward: bool) -> None:
         self.wave.begin_iteration(has_forward)
 
