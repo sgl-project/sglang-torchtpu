@@ -18,7 +18,7 @@ def device_cache_on_every_rank(*args, **kwargs):
     return args, {**kwargs, "allocate_device_cache": True}
 
 
-def skip_readback_without_host_cache(
+def read_routed_experts_on_forward_end(
     original,
     capturer,
     forward_batch,
@@ -40,8 +40,15 @@ def skip_readback_without_host_cache(
 
         # The fixed-stride branch of get_dp_local_slice_cpu uses the bucket
         # only for the start offset. Keep the original length for out_cache_loc.
+        dp_stride = get_local_dp_buffer_len()
+        max_rank_tokens = max(forward_batch.global_num_tokens_cpu)
+        if dp_stride < max_rank_tokens:
+            raise RuntimeError(
+                f"Attention-DP capture stride {dp_stride} is smaller than "
+                f"max per-rank token count {max_rank_tokens}."
+            )
         can_run_graph = True
-        cuda_graph_batch = get_local_dp_buffer_len()
+        cuda_graph_batch = dp_stride
     return original(
         capturer,
         forward_batch=forward_batch,
