@@ -78,6 +78,8 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
         seqs,
         *,
         seed: int = 0,
+        use_numpy_rng: bool = False,
+        pad_tokens: bool = True,
         num_q_heads: Optional[int] = None,
         num_kv_heads: Optional[int] = None,
         noncontiguous_pages: bool = False,
@@ -122,9 +124,9 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
         kv_dtype = kv_dtype if kv_dtype is not None else dtype
         is_fp8 = kv_dtype in (jnp.float8_e4m3fn, jnp.float8_e5m2)
         total_q_tokens = sum(q for _, q in seqs)
-        # Pad max_num_tokens to a multiple of 8 so the kernel's tile shapes
-        # are happy; the real q region is total_q_tokens.
-        max_num_tokens = max(8, ((total_q_tokens + 7) // 8) * 8)
+        max_num_tokens = total_q_tokens
+        if pad_tokens:
+            max_num_tokens = max(8, ((total_q_tokens + 7) // 8) * 8)
 
         def _maybe_quant(t, scale):
             """Quantize bf16 -> kv_dtype if fp8, else pass through.
@@ -142,44 +144,29 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
             s = jnp.clip(s, float(finfo.min), float(finfo.max))
             return s.astype(kv_dtype)
 
-        key = jax.random.PRNGKey(seed)
-        k_q, k_new_k, k_new_v, k_kpages, k_vpages = jax.random.split(key, 5)
+        if use_numpy_rng:
+            rng = np.random.default_rng(seed)
 
-        q = jax.random.normal(
-            k_q, (max_num_tokens, num_q_heads, self.HEAD_DIM), dtype=dtype
-        )
-        new_k = _maybe_quant(
-            jax.random.normal(
-                k_new_k, (max_num_tokens, num_kv_heads, self.HEAD_DIM), dtype=dtype
-            ),
-            k_scale,
-        )
-        new_v = _maybe_quant(
-            jax.random.normal(
-                k_new_v, (max_num_tokens, num_kv_heads, self.HEAD_DIM), dtype=dtype
-            ),
-            v_scale,
-        )
+            def normal(shape):
+                return jnp.asarray(rng.standard_normal(shape), dtype)
+
+        else:
+            keys = iter(jax.random.split(jax.random.PRNGKey(seed), 5))
+
+            def normal(shape):
+                return jax.random.normal(next(keys), shape, dtype=dtype)
+
+        q = normal((max_num_tokens, num_q_heads, self.HEAD_DIM))
+        kv_shape = (max_num_tokens, num_kv_heads, self.HEAD_DIM)
+        new_k = _maybe_quant(normal(kv_shape), k_scale)
+        new_v = _maybe_quant(normal(kv_shape), v_scale)
 
         # Unpacked KV pages for the reference. The kernel will write its new
         # K / V into the cache itself; we pre-populate the reference's pages
         # at the same slots so both impls attend over the same KV state.
-        k_pages = _maybe_quant(
-            jax.random.normal(
-                k_kpages,
-                (self.TOTAL_NUM_PAGES, self.PAGE_SIZE, num_kv_heads, self.HEAD_DIM),
-                dtype=dtype,
-            ),
-            k_scale,
-        )
-        v_pages = _maybe_quant(
-            jax.random.normal(
-                k_vpages,
-                (self.TOTAL_NUM_PAGES, self.PAGE_SIZE, num_kv_heads, self.HEAD_DIM),
-                dtype=dtype,
-            ),
-            v_scale,
-        )
+        page_shape = (self.TOTAL_NUM_PAGES, self.PAGE_SIZE, num_kv_heads, self.HEAD_DIM)
+        k_pages = _maybe_quant(normal(page_shape), k_scale)
+        v_pages = _maybe_quant(normal(page_shape), v_scale)
 
         # 2D ref page table [num_seqs, pages_per_seq] with disjoint, contiguous
         # absolute pages per seq.
@@ -270,6 +257,7 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
         distribution,
         tolerance=None,
         check_live_cache=False,
+        sm_scale=None,
         **kernel_kwargs,
     ):
         """Run kernel + reference with matching kwargs and assert close.
@@ -283,7 +271,8 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
             ref_ragged_paged_attention,
         )
 
-        sm_scale = 1.0 / float(np.sqrt(self.HEAD_DIM))
+        if sm_scale is None:
+            sm_scale = 1.0 / float(np.sqrt(self.HEAD_DIM))
         # ``ref_ragged_paged_attention`` accepts a subset of the kernel
         # kwargs; forward only those it understands.
         ref_kwargs = {
@@ -342,6 +331,8 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
             float(diff), tol, f"max abs diff {float(diff)} >= tolerance {tol}"
         )
 
+        return kernel_out, ref_out
+
     def _assert_live_cache_matches_reference(self, inputs, updated_cache):
         """Every live K/V slot equals the reference's post-write pages."""
         cache = (
@@ -355,18 +346,15 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
             )
             .astype(np.float32)
         )
+        # Copy the reference once rather than synchronizing per live token.
+        indices = np.asarray(inputs["ref_page_indices"])
+        keys = np.asarray(inputs["ref_kpages"], dtype=np.float32)
+        values = np.asarray(inputs["ref_vpages"], dtype=np.float32)
         for row, length in enumerate(np.asarray(inputs["kv_lens"])):
-            for token in range(int(length)):
-                page = int(inputs["ref_page_indices"][row, token // self.PAGE_SIZE])
-                slot = token % self.PAGE_SIZE
-                np.testing.assert_array_equal(
-                    cache[page, slot, :, 0],
-                    np.asarray(inputs["ref_kpages"][page, slot]).astype(np.float32),
-                )
-                np.testing.assert_array_equal(
-                    cache[page, slot, :, 1],
-                    np.asarray(inputs["ref_vpages"][page, slot]).astype(np.float32),
-                )
+            page, slot = divmod(np.arange(length), self.PAGE_SIZE)
+            page = indices[row, page]
+            np.testing.assert_array_equal(cache[page, slot, :, 0], keys[page, slot])
+            np.testing.assert_array_equal(cache[page, slot, :, 1], values[page, slot])
 
     # ------------------------------------------------------------------ #
     # Fixed-width verification on the DECODE range (decode_query_size > 1).
@@ -726,6 +714,45 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
         inputs = self._build_inputs([(17, 1), (33, 1), (49, 1)])
         # All 3 sequences are decode-only.
         self._run_and_compare(inputs, distribution=(3, 3, 3))
+
+    def test_decode_cached_page_boundaries(self):
+        # Empty, partial, and full cached pages, then a cache-only block
+        # followed by a partial page and the new token.
+        inputs = self._build_inputs(
+            [(1, 1), (10, 1), (17, 1), (38, 1)], noncontiguous_pages=True
+        )
+        self._run_and_compare(
+            inputs,
+            distribution=(4, 4, 4),
+            d_block_sizes=(1, 32, 1, 16),
+            check_live_cache=True,
+        )
+
+    def test_decode_partial_and_multi_page_block(self):
+        # The four rows fetch 0, 1, 1 and 3 cached pages. The third row
+        # appends at the start of a new page.
+        self.PAGE_SIZE = 128
+        inputs = self._build_inputs(
+            [(1, 1), (64, 1), (129, 1), (300, 1)],
+            seed=42,
+            use_numpy_rng=True,
+            pad_tokens=False,
+            num_q_heads=8,
+        )
+        out, ref = self._run_and_compare(
+            inputs,
+            distribution=(4, 4, 4),
+            sm_scale=0.125,
+            d_block_sizes=(1, 512, 1, 512),
+            vmem_limit_bytes=64 * 1024 * 1024,
+            check_live_cache=True,
+        )
+        np.testing.assert_allclose(
+            np.asarray(out, dtype=np.float32),
+            np.asarray(ref, dtype=np.float32),
+            rtol=2e-2,
+            atol=2e-2,
+        )
 
     def test_extend_gqa(self):
         """GQA: num_q_heads=8, num_kv_heads=2 (group=4). Verifies the
@@ -1315,6 +1342,149 @@ class TestRaggedPagedAttentionV3RelBias(unittest.TestCase):
             sliding_window=self.EXTENT,
             decode_query_size=8,
         )
+
+
+@unittest.skipIf(not _has_jax_tpu(), _SKIP_REASON)
+class TestRaggedPagedAttentionV3PadLaneRowsum(unittest.TestCase):
+    """Verify pad_lane_rowsum=True (MXU row-sum in V's last padding lane).
+
+    Uses actual_head_dim=64 (< 128) so the padding lane is active, exercising
+    bf16 and fp8 (v_scale) KV caches, attention_sink, and token_sink.
+    """
+
+    NUM_Q_HEADS = 8
+    NUM_KV_HEADS = 2
+    HEAD_DIM = 64
+    PAGE_SIZE = 16
+    PAGES_PER_SEQ = 8
+    TOTAL_NUM_PAGES = 24
+    TOLERANCE = 0.05
+
+    _build_inputs = TestRaggedPagedAttentionV3._build_inputs
+
+    def _compare(
+        self,
+        inputs,
+        *,
+        distribution,
+        attention_sink=None,
+        token_sink=None,
+        tolerance=None,
+        **kernel_kwargs,
+    ):
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.ragged_paged_attention_v3 import (
+            ragged_paged_attention,
+            ref_ragged_paged_attention,
+        )
+
+        total = inputs["total_q_tokens"]
+        sm_scale = 1.0 / float(np.sqrt(self.HEAD_DIM))
+        scale_kwargs = {
+            k: inputs[k] for k in ("k_scale", "v_scale") if inputs.get(k) is not None
+        }
+        ref_out = ref_ragged_paged_attention(
+            inputs["q"][:total],
+            inputs["ref_kpages"],
+            inputs["ref_vpages"],
+            inputs["kv_lens"],
+            inputs["ref_page_indices"],
+            inputs["cu_q_lens"],
+            jnp.array([inputs["num_seqs"]], dtype=jnp.int32),
+            sm_scale=sm_scale,
+            attention_sink=attention_sink,
+            token_sink=token_sink[:total] if token_sink is not None else None,
+            **scale_kwargs,
+        )
+        outs = {}
+        for pad_lane_rowsum in (False, True):
+            out, _ = ragged_paged_attention(
+                inputs["q"].copy(),
+                inputs["new_k"].copy(),
+                inputs["new_v"].copy(),
+                inputs["kv_fused"].copy(),
+                inputs["kv_lens"],
+                inputs["page_indices_flat"],
+                inputs["cu_q_lens"],
+                inputs["cu_kv_lens"],
+                jnp.asarray(distribution, dtype=jnp.int32),
+                None,  # custom_mask
+                attention_sink,
+                None,  # rel_r
+                None,  # rel_proj
+                token_sink,
+                sm_scale=sm_scale,
+                pad_lane_rowsum=pad_lane_rowsum,
+                **scale_kwargs,
+                **kernel_kwargs,
+            )
+            outs[pad_lane_rowsum] = np.asarray(out[:total]).astype(np.float32)
+
+        tol = tolerance if tolerance is not None else self.TOLERANCE
+        ref_np = np.asarray(ref_out).astype(np.float32)
+        for label, actual in (
+            ("rowsum vs ref", outs[True] - ref_np),
+            ("rowsum vs default", outs[True] - outs[False]),
+        ):
+            diff = float(np.abs(actual).max())
+            self.assertLess(diff, tol, f"{label}: max abs diff {diff} >= {tol}")
+
+    def test_bf16_mixed_and_sinks(self):
+        import jax
+        import jax.numpy as jnp
+
+        inputs = self._build_inputs(
+            [(96, 64), (50, 1)],
+            num_q_heads=self.NUM_Q_HEADS,
+            num_kv_heads=self.NUM_KV_HEADS,
+            noncontiguous_pages=True,
+        )
+        attn_sink = jnp.linspace(-2.0, 2.0, self.NUM_Q_HEADS, dtype=jnp.float32)
+        tok_sink = (
+            jax.random.normal(
+                jax.random.PRNGKey(7),
+                (inputs["max_num_tokens"], self.NUM_Q_HEADS),
+                jnp.float32,
+            )
+            * 2.0
+        ).astype(jnp.bfloat16)
+
+        for name, extra in (
+            ("no_sink", {}),
+            ("attention_sink", {"attention_sink": attn_sink}),
+            ("token_sink", {"token_sink": tok_sink}),
+        ):
+            with self.subTest(name):
+                self._compare(
+                    inputs,
+                    distribution=(0, 0, 2),
+                    m_block_sizes=(16, 32, 16, 16),
+                    **extra,
+                )
+
+    def test_fp8_v_scale_and_attention_sink(self):
+        import jax.numpy as jnp
+
+        inputs = self._build_inputs(
+            [(96, 64), (50, 1)],
+            num_q_heads=self.NUM_Q_HEADS,
+            num_kv_heads=self.NUM_KV_HEADS,
+            noncontiguous_pages=True,
+            kv_dtype=jnp.float8_e4m3fn,
+            k_scale=0.5,
+            v_scale=0.25,
+        )
+        attn_sink = jnp.linspace(-1.5, 1.5, self.NUM_Q_HEADS, dtype=jnp.float32)
+        for name, sink in (("no_sink", None), ("attention_sink", attn_sink)):
+            with self.subTest(name):
+                self._compare(
+                    inputs,
+                    distribution=(0, 0, 2),
+                    attention_sink=sink,
+                    m_block_sizes=(16, 32, 16, 16),
+                    tolerance=0.1,
+                )
 
 
 if __name__ == "__main__":

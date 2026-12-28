@@ -75,7 +75,7 @@ class TestTensorParallelOptIn(CustomTestCase):
     def test_distributed_layout_no_longer_rejects_tp(self):
         args = SimpleNamespace(num_gpus=1, tp_size=8, is_arg_explicitly_set=bool)
         with patch.dict(os.environ, {"TPU_WORKER_HOSTNAMES": ""}):
-            server_args_module.ServerArgs._adjust_tpu_distributed(args)
+            TpuOOTPlatform().adjust_server_args(args)
 
 
 def _init_parallel_state():

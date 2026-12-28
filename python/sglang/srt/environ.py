@@ -722,6 +722,18 @@ class Envs:
     SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION = EnvInt(4096)
     SGLANG_MAX_NEW_TOKENS_LIMIT = EnvInt(None)
     SGLANG_DYNAMIC_CHUNKING_SMOOTH_FACTOR = EnvFloat(0.75)
+    # Prefill chunk size for a pass whose head request (the continuing chunked
+    # request, else the first waiting one) has at most this many tokens left to
+    # prefill (a cached prefix counts once matched: always for the continuing
+    # request, for a waiting one only where the policy pre-matches prefixes);
+    # 0 keeps --chunked-prefill-size for every pass. Lets a large chunk
+    # serve long prompts while short prompts finish in smaller forwards.
+    SGLANG_SHORT_HEAD_PREFILL_CHUNK_SIZE = EnvInt(0)
+    # A lone head request (nothing else waiting) with at most this many tokens
+    # left gets the short chunk; values below the short chunk size (0 included)
+    # mean the short chunk size itself. A larger value sends a request just over
+    # one short chunk through short chunks instead of one padded full chunk.
+    SGLANG_SHORT_HEAD_PREFILL_MAX_TOKENS = EnvInt(0)
     # Window for the token-weighted recent cache-hit rate used to estimate
     # waiting-queue prefill load.
     SGLANG_CACHE_HIT_RATE_WINDOW_SECONDS = EnvFloat(15.0)
@@ -764,6 +776,8 @@ class Envs:
     # Most per-request states the detokenizer keeps; past it, the oldest is
     # evicted. See https://github.com/sgl-project/sglang/issues/2812
     SGLANG_DETOKENIZER_MAX_STATES = EnvInt(1 << 16)
+    # Byte-level BPE tokenizers decode each row's own ids (detokenize_byte_tables).
+    SGLANG_DETOKENIZER_BYTE_TABLES = EnvBool(True)
 
     # ===================================================================
     # Overlap scheduler and pipeline parallelism
@@ -2741,9 +2755,6 @@ class Envs:
     # structural, so the VL wrappers undo the slice in _restore_full_rope_cache
     # (the config cannot tell -- the text checkpoint carries mrope_section too).
     SGLANG_TPU_ENABLE_ROPE_CACHE_SLICE = EnvBool(False)
-    # INT4 MoE kernel mode. Unset: W4A16 group dots. "vmem-bf16": dequantize in
-    # VMEM, one bf16 dot per tile. "vmem-fp8": fp8 weight tiles and activations.
-    SGLANG_TPU_INT4_MOE_MODE = EnvStr(None)
     SGLANG_TPU_REQ_TO_TOKEN_ON_HOST = EnvBool(True)
 
     # Workaround for a TPU v7 warmup crash; disable to debug the root cause.

@@ -338,6 +338,8 @@ class TestRaidenHostPoolPaging(CustomTestCase):
                 return self.buffers[layer_id]
 
         class _Manager:
+            bind_kv_pools = RaidenKVManager.bind_kv_pools
+
             def __init__(self, kv_args, *_args):
                 captured["kv_args"] = kv_args
 
@@ -354,7 +356,7 @@ class TestRaidenHostPoolPaging(CustomTestCase):
             get_total_num_kv_heads=Mock(return_value=8),
         )
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue.transfer_backend = TransferBackend.RAIDEN
+        queue.transfer_backend = TransferBackend.FAKE
         queue.tp_rank = 1
         queue.pp_rank = 0
         queue.scheduler = SimpleNamespace(

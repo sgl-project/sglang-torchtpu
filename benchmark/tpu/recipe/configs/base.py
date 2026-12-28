@@ -29,8 +29,8 @@ CONFIG = {
         "port": 30000,
         "grammar_backend": "none",
     },
-    # An inherited platform wins, as in common_env.sh: mode B runs with tpu_oot.
-    "runtime_env": {"SGLANG_PLATFORM": os.environ.get("SGLANG_PLATFORM", "tpu")},
+    # An inherited platform wins, as in common_env.sh: default to mode B (tpu_oot).
+    "runtime_env": {"SGLANG_PLATFORM": os.environ.get("SGLANG_PLATFORM") or "tpu_oot"},
 }
 
 _FP8_BASE_CONFIG = deepcopy(CONFIG)

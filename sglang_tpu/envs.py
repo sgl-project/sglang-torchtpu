@@ -156,6 +156,11 @@ class TpuEnvs:
     # deployment that compiles its prompt lengths at startup, the per-shard
     # form runs requests faster, and the server takes longer to start.
     SGLANG_TPU_OPT_H3_SHARD_EMBEDDING = EnvBool(False)
+    # MiniMax-H3 (multimodal_gen): replace the 6 per-block AdaLN index_select
+    # gathers with fused Pallas modulation ops at quality "lossless" / "high"
+    # ("exact" keeps index_select). Set to 0 to revert to index_select for
+    # regression bisecting.
+    SGLANG_TPU_OPT_H3_INDEXED_ADALN = EnvBool(True)
     # MiniMax-H3 (multimodal_gen): every DiT block of a denoise step as one
     # Pallas megakernel call over the Ulysses group (multimodal_gen/minimax_h3/megakernel/).
     # Needs TPU, Ulysses over the whole world, ring 1, TP 1 and resident bf16
@@ -273,6 +278,10 @@ class TpuEnvs:
     # of MB.
     SGLANG_TPU_ENABLE_PROFILE_AUTO = EnvBool(False)
     SGLANG_TPU_PROFILE_AUTO_STEPS = EnvInt(5)
+    # Custom and advanced TPU profiler options as "key:value;key:value": tracer
+    # levels (e.g. "host_tracer_level:3") and libtpu experimental options (e.g.
+    # "tpu_trace_mode:TRACE_COMPUTE;tpu_perf_counters:true").
+    SGLANG_TPU_PROFILE_OPTIONS = EnvStr("")
     # MiniMax-H3 video VAE decode on TPU (multimodal_gen/minimax_h3/vae_opt.py),
     # off by default; taken by requests whose quality tier allows the VAE fast
     # path ("lossless", the default, and "high"; "exact" keeps the module
@@ -325,11 +334,11 @@ class TpuEnvs:
     # decoder_compile_policy._guard_filter_options). Assumes module state is
     # fixed after warmup.
     SGLANG_TPU_ENABLE_NN_MODULE_GUARD_FILTER = EnvBool(False)
-    # Serving-time decode forwards of a dynamo-compiled decoder run only
-    # Dynamo's differentiating guards (tensor shapes/dtypes and every guard
-    # that failed during warmup) instead of the full guard set, once warmup
-    # froze compilation with fail_on_recompile. Picks the same precompiled
-    # graph; saves ~0.1-0.3 ms of host time per decode step.
+    # Serving-time decode and target-verify forwards of a dynamo-compiled
+    # decoder run only Dynamo's differentiating guards (tensor shapes/dtypes
+    # and every guard that failed during warmup) instead of the full guard set,
+    # once warmup froze compilation with fail_on_recompile. Picks the same
+    # precompiled graph; saves ~0.1-0.3 ms of host time per forward.
     SGLANG_TPU_DECODE_SKIP_GUARD_EVAL = EnvBool(False)
     # Compiled (dynamo + AOTAutograd) inference graphs whose input mutations
     # are plain data mutations (KV / recurrent state) use a lean AOTAutograd
@@ -747,6 +756,10 @@ class TpuEnvs:
     # and the step runs more blocks than it needs. Rounded up to a page
     # multiple. Unset (None) means the wrapper's own search decides.
     SGLANG_TPU_FORCE_RPA_PREFILL_BKV = EnvInt(None)
+    # RPA v3: sum the softmax row on the MXU through a ones column in V's last
+    # padding lane instead of on the vector ALU. Only applies when head_dim is
+    # not a multiple of 128 (e.g. 64).
+    SGLANG_TPU_ENABLE_RPA_PAD_LANE_ROWSUM = EnvBool(False)
     # Hack to workaround libtpu bug in 0.0.46 and 0.0.47 causing performance
     # regression in fused MoE with reduce scatter.
     # TODO: Remove once the issue gets resolved in libtpu version > 0.0.47
@@ -911,6 +924,22 @@ class TpuEnvs:
     # sc_prepush=2, tc_exchange=True).
     SGLANG_TPU_MOE_FUSED_EP_PUSH_SC_PREPUSH = EnvInt(None)
     SGLANG_TPU_MOE_FUSED_EP_PUSH_TC_EXCHANGE = EnvBool(None)
+    # INT4 MoE kernel mode (moe/int4_mode.py). Unset: W4A16 group dots.
+    # "vmem-bf16": dequantize in VMEM, one bf16 dot per tile. "vmem-fp8": fp8
+    # weight tiles and activations.
+    SGLANG_TPU_INT4_MOE_MODE = EnvStr(None)
+
+    # Diffusion ring attention
+    # Run ring attention on the Pallas paths (ICI-DMA kernel, short-shard 2D ring);
+    # off keeps the K/V all-gather ring (multimodal_gen/tpu_splash_attn.py).
+    SGLANG_TPU_ENABLE_DIFFUSION_RING_KERNEL = EnvBool(True)
+    # Use the fixed-m softmax on heads whose logit bound allows it,
+    # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
+    SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
+
+    # DeepSeek-V4.1 request window: run SWA page moves through VMEM
+    # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
+    SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:

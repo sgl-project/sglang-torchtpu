@@ -76,6 +76,7 @@ from sglang_tpu.kv_pool_host import TpuFusedMHATokenToKVPoolHost
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.registry import TreeCacheBuildContext
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
@@ -2086,3 +2087,14 @@ class HiRadixCache(RadixCache):
             operation.host_indices[:completed_tokens]
         )
         self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
+
+
+def create_hiradix_cache(ctx: TreeCacheBuildContext) -> HiRadixCache:
+    """The torch_tpu HiCache prefix cache, built where
+    ``default_radix_cache_factory`` asks the platform
+    (``TpuSRTPlatform.get_hicache_radix_cache_factory``)."""
+    cache = HiRadixCache(params=ctx.params, server_args=ctx.server_args)
+    ctx.tp_worker.register_hicache_layer_transfer_counter(
+        cache.cache_controller.layer_done_counter
+    )
+    return cache

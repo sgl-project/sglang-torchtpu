@@ -26,14 +26,11 @@ from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.test_utils import published_topology
-from sglang_tpu import pp_chunk_scheduler, pp_profile
+from sglang_tpu import pp_chunk_scheduler, pp_profile, scheduler_extension
 from sglang_tpu.envs import envs
-from sglang_tpu.pp_chunk_scheduler import (
-    TpuPipelinePrefillAdder,
-    pending_step_limit,
-    profile_and_install_cost_model,
-)
+from sglang_tpu.pp_chunk_scheduler import TpuPipelinePrefillAdder, profile_cost_model
 from sglang_tpu.pp_chunks import StepCostModel
+from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
 
 @pytest.fixture(autouse=True)
@@ -110,17 +107,32 @@ def scheduler(
     spread=1.0,
     chunk_cap=16384,
 ):
+    """The scheduler and extension state pending_step_limit reads."""
     # Spread 1 (one step per stage), not the shipped default 2, unless a test passes it.
     return NS(
-        _tpu_pp_chunk_cost=cost(),
-        _tpu_pp_chunk_spread=spread,
+        chunk_cost=cost(),
+        chunk_spread=spread,
         chunked_prefill_size=chunk_cap,
         waiting_queue=waiting,
         chunked_req=chunked,
         mbs=list(mbs),
         last_mbs=list(last_mbs),
         tree_cache=Cache(matched, host, tail),
-        _tpu_pp_cached_prefix={},
+        cached_prefix={},
+    )
+
+
+def pending_step_limit(sched):
+    return pp_chunk_scheduler.pending_step_limit(
+        cost=sched.chunk_cost,
+        spread=sched.chunk_spread,
+        chunked_prefill_size=sched.chunked_prefill_size,
+        cached_prefix=sched.cached_prefix,
+        waiting_queue=sched.waiting_queue,
+        chunked_req=sched.chunked_req,
+        mbs=sched.mbs,
+        last_mbs=sched.last_mbs,
+        tree_cache=sched.tree_cache,
     )
 
 
@@ -216,7 +228,7 @@ def test_a_waiting_request_is_matched_once():
     assert len(sched.tree_cache.limits) == 1
     sched.waiting_queue = []
     pending_step_limit(sched)
-    assert sched._tpu_pp_cached_prefix == {}
+    assert sched.cached_prefix == {}
 
 
 def test_policy_match_counts_host_hits_without_rematching():
@@ -488,8 +500,10 @@ def test_profile_requires_resolved_compiler_setting(monkeypatch):
         chunked_prefill_size=16384,
         enable_torch_compile=True,
     ) as raw:
-        scheduler = NS(
-            tp_worker=NS(model_runner=NS(server_args=raw)),
+        profile = dict(
+            runner=NS(server_args=raw),
+            page_size=256,
+            chunked_prefill_size=4096,
             world_group=NS(world_size=2, cpu_group=(0, 1)),
         )
         monkeypatch.setattr(
@@ -500,7 +514,7 @@ def test_profile_requires_resolved_compiler_setting(monkeypatch):
         assert not raw.enable_torch_compile
         get_context().override("test.no_compile", enable_torch_compile=False)
         with pytest.raises(ValueError, match="require --enable-torch-compile"):
-            profile_and_install_cost_model(scheduler)
+            profile_cost_model(**profile)
 
 
 def test_a_malformed_step_target_fails_startup(monkeypatch):
@@ -544,7 +558,7 @@ def _profile_ms(rank, tokens, prefix):
 def _install_profiled_models(
     monkeypatch, *, ms, spread=1.0, slack=0.1, target_views=None, profiles=True
 ):
-    """Run profile_and_install_cost_model once per rank of a PP2 x TP2 world
+    """Run profile_cost_model once per rank of a PP2 x TP2 world
     whose gathers return every rank's precomputed report and step-target view;
     with ``profiles=False`` any profiled forward fails the test."""
     points = [(2048, 0), (2048, 2048), (4096, 0), (4096, 4096)]
@@ -595,11 +609,10 @@ def _install_profiled_models(
             _run_one=lambda rank=rank, **kw: run_one(rank, **kw),
         )
         runner = NS(compile_policy=policy, model_config=NS(context_len=32768))
-        scheduler = NS(
-            tp_worker=NS(model_runner=runner),
+        profile = dict(
+            runner=runner,
             page_size=256,
             chunked_prefill_size=4096,
-            pp_group=NS(cpu_group=(rank % 2, rank % 2 + 2)),
             world_group=NS(world_size=4, cpu_group=(0, 1, 2, 3)),
         )
         tp_rank = rank % 2
@@ -613,10 +626,10 @@ def _install_profiled_models(
             moe_tp_size=2,
             moe_tp_rank=tp_rank,
         ):
-            profile_and_install_cost_model(scheduler)
-        models.append(scheduler._tpu_pp_chunk_cost)
-        assert scheduler._tpu_pp_chunk_spread == spread
-    return NS(models=models, scheduler=scheduler, policy=policy, env=env)
+            model, agreed_spread = profile_cost_model(**profile)
+        models.append(model)
+        assert agreed_spread == spread
+    return NS(models=models, profile=profile, policy=policy, env=env)
 
 
 def test_devices_of_a_stage_fit_one_cost_model(monkeypatch):
@@ -649,8 +662,18 @@ def test_one_ranks_bad_chunk_env_fails_every_rank(monkeypatch, knobs, match):
     run.policy._run_one = lambda **kw: calls.append(kw) or 1.0
     run.env[3] = (True, *knobs)
     with pytest.raises(ValueError, match=match):
-        profile_and_install_cost_model(run.scheduler)
+        profile_cost_model(**run.profile)
     assert not calls
+
+
+def _mock_profile(runner):
+    """profile_cost_model arguments for one rank of a two-rank world."""
+    return dict(
+        runner=runner,
+        page_size=256,
+        chunked_prefill_size=4096,
+        world_group=NS(world_size=2, cpu_group=(0, 1)),
+    )
 
 
 @pytest.mark.parametrize(
@@ -696,12 +719,8 @@ def test_an_unparsable_chunk_env_fails_startup(monkeypatch, name, raw, match):
     monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
     monkeypatch.setattr(pp_chunk_scheduler, "pipeline_prefill_is_chunked", lambda: True)
     runner = MagicMock()
-    scheduler = NS(
-        tp_worker=NS(model_runner=runner),
-        world_group=NS(world_size=2, cpu_group=(0, 1)),
-    )
     with pytest.raises(ValueError, match=match):
-        profile_and_install_cost_model(scheduler)
+        profile_cost_model(**_mock_profile(runner))
     assert raw in sent[-1]
     runner.compile_policy._run_one.assert_not_called()
 
@@ -731,12 +750,8 @@ def test_dynamic_chunks_mismatch_fails_every_rank_before_profiling(monkeypatch, 
     for rank, flag in enumerate(flags):
         monkeypatch.setenv("SGLANG_TPU_PP_DYNAMIC_CHUNKS", str(int(flag)))
         runner = MagicMock()
-        scheduler = NS(
-            tp_worker=NS(model_runner=runner),
-            world_group=NS(world_size=2, cpu_group=(0, 1)),
-        )
         with pytest.raises(ValueError, match="DYNAMIC_CHUNKS must be the same"):
-            profile_and_install_cost_model(scheduler)
+            profile_cost_model(**_mock_profile(runner))
         runner.compile_policy._run_one.assert_not_called()
     assert sent == list(flags)
 
@@ -753,15 +768,10 @@ def test_dynamic_chunks_off_on_every_rank_skips_profiling(monkeypatch):
     monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
     monkeypatch.setattr(pp_chunk_scheduler, "pipeline_prefill_is_chunked", lambda: True)
     runner = MagicMock()
-    scheduler = NS(
-        tp_worker=NS(model_runner=runner),
-        world_group=NS(world_size=2, cpu_group=(0, 1)),
-    )
-    profile_and_install_cost_model(scheduler)
+    assert profile_cost_model(**_mock_profile(runner)) is None
     assert gathered[0] == (None, None)
     assert [env[0] for env in gathered[1:]] == [False]
     runner.compile_policy._run_one.assert_not_called()
-    assert "_tpu_pp_chunk_cost" not in vars(scheduler)
 
 
 def test_a_delayed_device_does_not_inflate_its_stage(monkeypatch):
@@ -889,12 +899,8 @@ def test_dynamic_chunks_mismatch_fails_every_rank_with_a_step_target(monkeypatch
     for flag in flags:
         monkeypatch.setenv("SGLANG_TPU_PP_DYNAMIC_CHUNKS", str(int(flag)))
         runner = MagicMock()
-        scheduler = NS(
-            tp_worker=NS(model_runner=runner),
-            world_group=NS(world_size=2, cpu_group=(0, 1)),
-        )
         with pytest.raises(ValueError, match="DYNAMIC_CHUNKS must be the same"):
-            profile_and_install_cost_model(scheduler)
+            profile_cost_model(**_mock_profile(runner))
         runner.compile_policy._run_one.assert_not_called()
 
 
@@ -914,6 +920,79 @@ def test_dynamic_chunks_off_leaves_the_step_target_unchecked(monkeypatch):
     )
     with pytest.raises(ValueError, match="TARGET_MS differs"):
         pp_chunk_scheduler._check_chunk_env([(True, 0.1, 2.0)] * 2, differing)
+
+
+def test_extension_profiles_chunk_cost_only_for_pipelines(monkeypatch):
+    calls = []
+
+    def profile(**kwargs):
+        calls.append(kwargs)
+        return cost(), 2.0
+
+    monkeypatch.setattr(pp_chunk_scheduler, "profile_cost_model", profile)
+    args = dict(runner="runner", page_size=128, chunked_prefill_size=4096)
+    single = TpuSchedulerExtension()
+    monkeypatch.setattr(scheduler_extension, "get_parallel", lambda: NS(pp_size=1))
+    single.init_chunked_prefill(world_group="world", **args)
+    assert single.chunk_cost is None and calls == []
+    pipeline = TpuSchedulerExtension()
+    monkeypatch.setattr(scheduler_extension, "get_parallel", lambda: NS(pp_size=8))
+    pipeline.init_chunked_prefill(world_group="world", **args)
+    assert calls == [dict(world_group="world", **args)]
+    assert isinstance(pipeline.chunk_cost, StepCostModel)
+    assert pipeline.chunk_spread == 2.0 and pipeline.chunked_prefill_size == 4096
+
+
+def test_extension_keeps_the_scheduler_adder_without_a_cost_model():
+    adder_cls, options = TpuSchedulerExtension().prefill_adder_options(
+        PrefillAdder,
+        waiting_queue=[req(32768)],
+        chunked_req=None,
+        mbs=[],
+        last_mbs=[],
+        tree_cache=Cache(),
+    )
+    assert adder_cls is PrefillAdder and options == {}
+
+
+def test_extension_sizes_pipeline_chunks_from_its_own_state():
+    """The extension owns the cached-prefix matches across steps and sizes
+    each chunk from the scheduler's in-flight micro-batch slots."""
+    extension = TpuSchedulerExtension()
+    extension.chunk_cost = cost()
+    # Spread 1 (one step per stage), not the shipped default 2.
+    extension.chunk_spread = 1.0
+    extension.chunked_prefill_size = 16384
+    request = req(65536 + 256)
+    tree_cache = Cache(matched=65536)
+
+    def options(waiting, mbs=(), last_mbs=()):
+        return extension.prefill_adder_options(
+            PrefillAdder,
+            waiting_queue=waiting,
+            chunked_req=None,
+            mbs=list(mbs),
+            last_mbs=list(last_mbs),
+            tree_cache=tree_cache,
+        )
+
+    adder_cls, kwargs = options([request])
+    assert adder_cls is TpuPipelinePrefillAdder
+    assert kwargs == {"cost": extension.chunk_cost, "step_limit": 2048}
+    assert options([request])[1]["step_limit"] == 2048
+    assert len(tree_cache.limits) == 1
+    assert set(extension.cached_prefix) == {request.rid}
+    flying = [batch(16384) for _ in range(7)]
+    in_flight = options([request], mbs=flying + [None], last_mbs=[None] * 8)
+    assert in_flight[1]["step_limit"] == 16384
+    processed = options([request], mbs=flying, last_mbs=flying)
+    assert processed[1]["step_limit"] == 2048
+    # The agreed spread splits the same in-flight work over twice the steps.
+    extension.chunk_spread = 2.0
+    in_flight = options([request], mbs=flying + [None], last_mbs=[None] * 8)
+    assert in_flight[1]["step_limit"] == 8192
+    options([])
+    assert extension.cached_prefix == {}
 
 
 if __name__ == "__main__":

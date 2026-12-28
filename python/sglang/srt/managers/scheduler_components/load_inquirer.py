@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Callable
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.load_snapshot import (
     DisaggregationMetrics,
+    IntakeCounter,
     LoadSnapshot,
     LoRAMetrics,
     MemoryMetrics,
@@ -29,6 +30,10 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+# What an inquirer wired to no receiver reports: nothing.
+_NOTHING_RECEIVED = IntakeCounter()
 
 
 @dataclass(kw_only=True, slots=True, frozen=True)
@@ -57,6 +62,8 @@ class SchedulerLoadInquirer:
     get_waiting_storage_span: (
         Callable[[CacheRequestHandle], tuple[int, int] | None] | None
     ) = None
+    # The requests taken in from the frontend (``SchedulerRequestReceiver``).
+    get_received: Callable[[], IntakeCounter] | None = None
 
     def _get_num_pending_tokens(self, chunk_deduct: int = 0) -> int:
         """Get the total number of tokens pending prefill.
@@ -221,6 +228,9 @@ class SchedulerLoadInquirer:
 
         totals = self.get_decode_moment_totals()
         decode_moments = list(totals) if totals[0] > 0 else None
+        received = (
+            self.get_received() if self.get_received is not None else _NOTHING_RECEIVED
+        )
 
         return LoadSnapshot(
             dp_rank=int(get_parallel().dp_rank)
@@ -239,6 +249,9 @@ class SchedulerLoadInquirer:
             token_usage=round(kv_token_usage, 4),
             gen_throughput=round(stats.gen_throughput, 2),
             cache_hit_rate=round(stats.cache_hit_rate, 4),
+            # Unrounded: the frontend scales unreceived tokens by it, as
+            # get_num_waiting_uncached_tokens scales waiting ones.
+            recent_cache_hit_rate=self.get_recent_cache_hit_rate(),
             utilization=round(stats.utilization, 4),
             memory=memory,
             speculative=speculative,
@@ -247,5 +260,7 @@ class SchedulerLoadInquirer:
             queues=queues,
             total_prefill_uncached_tokens=self.get_total_prefill_uncached_tokens(),
             total_prefill_busy_us=self.get_total_prefill_busy_us(),
+            total_received_reqs=received.reqs,
+            total_received_tokens=received.tokens,
             decode_moments=decode_moments,
         )

@@ -117,6 +117,35 @@ class SchedulerExtension:
             sender.poll()
             yield sender.drained()
 
+    def update_early_send_inflight_writes(self, scheduler, inflight_batch) -> None:
+        """Track KV pages the newly launched overlap prefill forward may still write,
+        or clear them when ``inflight_batch`` is None (loop entry / idle step).
+
+        Backends that fence cached-prefix early sends by clipping against in-flight
+        write pages override this."""
+        pass
+
+    def prepare_cached_prefix_early_send(
+        self,
+        scheduler,
+        req,
+        cached_end: int,
+        *,
+        hicache_load_page_ids=None,
+    ) -> int:
+        """Fence a cached-prefix early send against pending KV writes and return
+        the safe exclusive token end position.
+
+        In-tree backends record a stream event on ``forward_stream`` under overlap
+        scheduling so transfer workers wait for the prior step's writes before
+        reading KV. Backends without cross-thread stream events override this to
+        clip ``cached_end`` before any pending write page."""
+        if scheduler.enable_overlap:
+            ev = scheduler.device_module.Event()
+            ev.record(scheduler.forward_stream)
+            req.disagg_kv_sender._early_send_wait_event = ev
+        return cached_end
+
     # ------------------------------------------------------------------
     # Pipeline parallelism
     # ------------------------------------------------------------------

@@ -22,17 +22,24 @@ records of the layer's one ``publish_swa`` call (``WindowPlan``).
 
 from typing import NamedTuple
 
+import numpy as np
 import torch
 
 from sglang.srt.utils import ceil_div
 
 SWA_PAGE_TOKENS = 64
+ROOT_PAGE_TOKENS = 256
+ROOT_PAGE_SWA_PAGES = ROOT_PAGE_TOKENS // SWA_PAGE_TOKENS
 WINDOW_TOKENS = 128
-# A 128-token window spans at most 3 consecutive 64-token pages, so 3 ring pages
-# never alias; 4 is arbitrary headroom.
-RING_PAGES = 4
+# Two 256-token root pages per slot (8 x 64-token pages = 512 tokens) so any
+# <=256-token SWA window straddling a 256-token boundary maps to two distinct
+# physical root page IDs (required by Raiden's unique-producer-block contract)
+# while preserving exact intra-page offsets (pos % 256) for decode paged SWA.
+RING_ROOT_PAGES = 2
+RING_PAGES = RING_ROOT_PAGES * ROOT_PAGE_SWA_PAGES
 RING_TOKENS = RING_PAGES * SWA_PAGE_TOKENS
-RESERVED_PAGES = 4
+RESERVED_ROOT_PAGES = 1
+RESERVED_PAGES = RESERVED_ROOT_PAGES * ROOT_PAGE_SWA_PAGES
 # History plus chunk span [first - 128, first + count): at most
 # (count + 127) / 64 + 2 pages, under count / 64 + 4.
 EXTRA_WORKSPACE_PAGES_PER_REQUEST = 4
@@ -52,9 +59,9 @@ class WindowPlan(NamedTuple):
 
 
 def _workspace_pages(*, num_slots: int, chunk_tokens: int) -> int:
-    # Align chunk workspace pages up to 256-token (RING_PAGES * 64) root pages
-    # so DSV41TPUSWAKVPool's [num_pages256, 256, 512] root matches num_pages.
-    return ceil_div(chunk_tokens, RING_TOKENS) * RING_PAGES + (
+    # Align chunk workspace pages up to 256-token root pages so
+    # DSV41TPUSWAKVPool's [num_pages256, 256, 512] root matches num_pages.
+    return ceil_div(chunk_tokens, ROOT_PAGE_TOKENS) * ROOT_PAGE_SWA_PAGES + (
         EXTRA_WORKSPACE_PAGES_PER_REQUEST * num_slots
     )
 
@@ -182,14 +189,22 @@ class DSV41TPURequestWindow:
     ):
         from sglang.srt.runtime_context import get_schedule
 
-        del page_size, workspace_rows
+        del workspace_rows
+        if int(page_size) != ROOT_PAGE_TOKENS:
+            raise ValueError(
+                f"DSV41TPURequestWindow requires page_size={ROOT_PAGE_TOKENS}, "
+                f"got {page_size}"
+            )
         if capacity > RING_TOKENS:
             raise ValueError(
                 f"the V4.1 TPU request window keeps {RING_TOKENS} tokens per slot, "
                 f"{capacity} were asked for"
             )
-        # Rows per slot the core compares against a draft ring's.
+        # Rows per slot the core compares against a draft ring's, plus page_size
+        # for core pool accessors and PD transfer index calculations.
+        self.page_size = int(page_size)
         self.capacity = capacity
+        self.num_slots = int(num_slots)
         chunk_tokens = get_schedule().chunked_prefill_size or 0
         self.workspace_first_page = RESERVED_PAGES + RING_PAGES * num_slots
         self.workspace_pages = _workspace_pages(
@@ -199,6 +214,39 @@ class DSV41TPURequestWindow:
         # The SWA pool adds one reserved 256-token logical page to the size.
         self.state = pool_factory((pages - RESERVED_PAGES) * SWA_PAGE_TOKENS, layers)
         assert self.state.num_pages == pages, (self.state.num_pages, pages)
+
+    def page_indices(self, slot: int, start: int, end: int) -> np.ndarray:
+        """256-token physical ring page IDs covering logical positions ``[start, end)``.
+
+        Args:
+            slot: Request slot index in ``[0, num_slots)``.
+            start: Page-aligned inclusive start token position.
+            end: Exclusive end token position.
+
+        Returns:
+            ``int32`` 1D array of unique 256-token physical root page IDs in
+            ``self.state.k_pages`` matching decode's paged SWA page order and
+            intra-page token offsets (``pos % 256``).
+        """
+        assert start % self.page_size == 0, (start, self.page_size)
+        if start >= end:
+            return np.empty((0,), dtype=np.int32)
+        req_slot = int(slot)
+        assert 0 <= req_slot < self.num_slots, (req_slot, self.num_slots)
+        logical_pages = (
+            np.arange(start, end, self.page_size, dtype=np.int64) // self.page_size
+        )
+        if len(logical_pages) > RING_ROOT_PAGES:
+            raise ValueError(
+                f"SWA window [{start}, {end}) spans {len(logical_pages)} pages, "
+                f"exceeding {RING_ROOT_PAGES} unique ring pages per slot"
+            )
+        pages = (
+            RESERVED_ROOT_PAGES
+            + req_slot * RING_ROOT_PAGES
+            + logical_pages % RING_ROOT_PAGES
+        )
+        return pages.astype(np.int32)
 
     def buffer(self, local_layer_id: int) -> torch.Tensor:
         """Fresh 64-token SWA view derived from the layer's root ``k_pages``."""

@@ -307,7 +307,7 @@ class GrammarManager:
 
         # Return ready requests
         return_reqs: List[Req] = []
-        for i in synced_ready_req_idxs:
+        for i in sorted(synced_ready_req_idxs):
             req = grammar_queue[i]
             return_reqs.append(req)
             if req.finished() or req.grammar is None:  # It is aborted by AbortReq
@@ -329,7 +329,7 @@ class GrammarManager:
                 req.set_finish_with_abort(error_msg)
 
         # Return failed requests
-        for i in synced_failed_req_idxs:
+        for i in sorted(synced_failed_req_idxs):
             req = grammar_queue[i]
             return_reqs.append(req)
 

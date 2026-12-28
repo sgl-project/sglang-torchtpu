@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use axum::Router;
 
+use super::generate_body_hook::GenerateBodyHook;
 use super::generate_hook::GenerateHook;
 use super::{
     auth, connections, dp_relay, hicache, info, loads, metrics, native_api, openai, pre_generate,
@@ -34,6 +35,7 @@ pub(super) struct AppState {
     pub(super) generation_policy: GenerationPolicy,
     pub(super) chat_formatter: Option<openai::ChatFormatter>,
     pub(super) generate_hook: Option<Arc<dyn GenerateHook>>,
+    pub(super) generate_body_hook: Option<Arc<dyn GenerateBodyHook>>,
     /// The processor's chat layer, tried before the Dynamo-typed chat handler.
     pub(super) openai_chat: Option<openai::OpenAiChat>,
 }
@@ -112,6 +114,9 @@ pub async fn serve(
     metrics_listener: bool,
     http_layer: Option<HttpLayer>,
     generate_hook: Option<Arc<dyn GenerateHook>>,
+    generate_body_hook: Option<Arc<dyn GenerateBodyHook>>,
+    // Whether native `/generate` keeps the bodies the MM processor asks for.
+    keep_received_body: bool,
     // The runtime's shutdown signal, shared with every worker stage: it fires
     // (disconnects) when `Runtime::request_shutdown` drops the sender, at
     // which point `serve` stops accepting and its in-flight handlers are
@@ -139,6 +144,7 @@ pub async fn serve(
         generation_policy,
         chat_formatter,
         generate_hook,
+        generate_body_hook,
         openai_chat,
     });
     let relay_failure = startup_failure.clone();
@@ -178,12 +184,13 @@ pub async fn serve(
 
     // No body limit, matching the Python server.
     let core = state.core.clone();
+    let processing = super::multimodal_processing::MultimodalProcessing(state.clone());
     let mut app = router
         .with_state(state)
         .merge(hicache::routes(hicache_manager))
         .layer(axum::extract::DefaultBodyLimit::disable());
     if let Some(http_layer) = http_layer {
-        app = pre_generate::apply(app, &http_layer, core.clone());
+        app = pre_generate::apply(app, &http_layer, core.clone(), processing);
     }
     // Outside the embedding package's layers, so a request naming another DP
     // rank goes to that rank's listener before any of its work here.
@@ -191,7 +198,7 @@ pub async fn serve(
         app,
         &server_args.deployment_info,
         server_args.enable_request_header_overrides,
-        core,
+        core.clone(),
     ) {
         Ok(app) => app,
         Err(error) => {
@@ -203,6 +210,9 @@ pub async fn serve(
     };
     // Outside the embedding package's layers, so they read decompressed bodies.
     app = request_decompression::apply(app, &server_args);
+    if keep_received_body {
+        app = request_decompression::keep_received_bodies(app, core);
+    }
     // Outside the extension layer, so its routes are keyed too. The bootstrap
     // registry below stays open, as Python serves it on its own server. Auth
     // runs before decompression, so an unauthenticated body is never inflated.

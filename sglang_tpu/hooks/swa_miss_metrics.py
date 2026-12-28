@@ -14,9 +14,9 @@ How: AFTER UnifiedRadixCache.match_prefix records the request's full-KV hit
      chunks. AFTER PrefillStats.from_adder snapshots the batch total, and AFTER
      SchedulerMetricsReporter.report_prefill_stats adds it to
      sglang:prefill_swa_miss_tokens_total, which an AFTER hook on
-     SchedulerMetricsCollector.__init__ creates. Counted only on the Python
-     TreeCore, for caches whose components are exactly full KV + SWA and that
-     have no re-prefill tail.
+     SchedulerMetricsCollector.__init__ creates. Counted on every tree core,
+     for caches whose components are exactly full KV + SWA and that have no
+     re-prefill tail.
 Upstream PR or issue: none.
 Remove when: core attributes prefix misses to the component that cut the match.
 """
@@ -48,13 +48,11 @@ _counting_caches: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 def _qualifies(tree_cache) -> bool:
     from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
     # A re-prefill tail caps the match before the walk, hiding the recomputed window.
     return (
         isinstance(tree_cache, UnifiedRadixCache)
-        and isinstance(tree_cache.tree_core, UnifiedTreeCore)
         and set(tree_cache.tree_components) == {ComponentType.FULL, ComponentType.SWA}
         and tree_cache.window_reprefill_tail_tokens() == 0
     )
@@ -68,19 +66,17 @@ def counts_swa_misses(tree_cache) -> bool:
 
 
 def prefix_depth(tree_core, node_id) -> int:
-    node = tree_core.node_by_id(node_id)
-    depth = 0
-    while node.parent is not None:
-        depth += len(node.key)
-        node = node.parent
-    return depth
+    # collect_path_info is the core-neutral path query; the root's path is empty.
+    path = tree_core.collect_path_info([node_id])[0]
+    return path[-1].path_end if path else 0
 
 
 def swa_prefix_match(tree_core, match_result) -> SwaPrefixMatch:
-    reusable = max(
-        prefix_depth(tree_core, match_result.best_match_node),
-        match_result.device_prefix_len + match_result.host_hit_length,
-    )
+    reusable = match_result.device_prefix_len + match_result.host_hit_length
+    # Once the device and host hits reach the full-KV hit, the miss range is
+    # empty whatever the depth, so skip the path walk.
+    if reusable < match_result.full_kv_hit_length:
+        reusable = max(reusable, prefix_depth(tree_core, match_result.best_match_node))
     # Producers that skip the tree walk leave the full-KV length at 0;
     # whatever the match reuses has full KV too.
     return SwaPrefixMatch(

@@ -138,6 +138,24 @@ class TestLoadPlugins(CustomTestCase):
         self.assertNotIn("kunlun-pkg", excluded)
         self.assertIn("other-pkg", excluded)
 
+    @patch("sglang.srt.plugins.entry_points")
+    @patch("sglang.srt.plugins.envs")
+    def test_excluded_dists_keeps_a_multi_platform_dist(self, mock_envs, mock_eps):
+        """A dist providing the selected platform keeps its plugins, even if it
+        also provides an unselected one."""
+        mock_eps.return_value = [
+            _make_ep("hw_a", dist_name="multi-pkg"),
+            _make_ep("hw_b", dist_name="multi-pkg"),
+            _make_ep("other_hw", dist_name="other-pkg"),
+        ]
+        for selected in ("hw_a", "hw_b"):
+            with self.subTest(selected=selected):
+                mock_envs.SGLANG_PLATFORM.get.return_value = selected
+                self.assertEqual(_get_excluded_dists(), {"other-pkg"})
+
+        mock_envs.SGLANG_PLATFORM.get.return_value = "other_hw"
+        self.assertEqual(_get_excluded_dists(), {"multi-pkg"})
+
     @patch("sglang.srt.plugins.HookRegistry")
     @patch("sglang.srt.plugins.envs")
     @patch("sglang.srt.plugins.entry_points")

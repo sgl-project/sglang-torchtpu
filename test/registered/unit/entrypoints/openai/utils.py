@@ -80,6 +80,9 @@ class MockTokenizerManager:
             return self._config_overrides[name]
         return getattr(self.server_args, name)
 
+    def serves_media(self) -> bool:
+        return self.model_config.is_multimodal
+
 
 class MockTemplateManager:
     def __init__(self):

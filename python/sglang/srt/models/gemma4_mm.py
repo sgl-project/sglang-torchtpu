@@ -259,18 +259,6 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
             prefix=add_prefix("language_model", prefix),
         )
 
-        if _is_tpu:
-            from sglang.srt.compilation.support_torch_compile import (
-                support_torch_compile,
-            )
-            from sglang_tpu.compilation.decoder_compile_policy import (
-                Qwen3VLDecoderTpuCompilePolicy,
-            )
-
-            support_torch_compile(
-                self.language_model, policy=Qwen3VLDecoderTpuCompilePolicy
-            )
-
         # Tied embeddings: under PP the embed_tokens lives on the first rank
         # while logits run on the last rank, so we can't reuse the embedding
         # module directly.  For PP=1 keep the original tying; for PP>1

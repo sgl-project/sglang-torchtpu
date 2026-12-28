@@ -73,21 +73,33 @@ def register_draft_attention_backend(name):
 
 
 def register_oot_linear_attention_backend(backend_class_name, factory, platform_key):
-    """Register a platform factory for a linear-attention backend class."""
+    """Register a platform factory for a linear-attention backend class.
+
+    ``platform_key`` is the serving platform's ``get_dispatch_key_name()``. A
+    plugin may serve an in-tree platform identity too, so a factory registered
+    under an in-tree platform's key replaces the class there as well.
+    """
     OOT_LINEAR_ATTENTION_BACKENDS.setdefault(platform_key, {})[backend_class_name] = (
         factory
     )
 
 
-def _create_linear_attention_backend(runner, fallback):
+def oot_linear_attention_backend_factory(backend_class_name):
+    """The current platform's replacement for a backend class, or None."""
     from sglang.srt.platforms import current_platform
 
-    factory = fallback
-    if current_platform.is_out_of_tree():
-        backend_class_name = f"{fallback.__module__}.{fallback.__qualname__}"
-        factory = OOT_LINEAR_ATTENTION_BACKENDS.get(
-            current_platform.get_dispatch_key_name(), {}
-        ).get(backend_class_name, fallback)
+    return OOT_LINEAR_ATTENTION_BACKENDS.get(
+        current_platform.get_dispatch_key_name(), {}
+    ).get(backend_class_name)
+
+
+def _create_linear_attention_backend(runner, fallback):
+    factory = (
+        oot_linear_attention_backend_factory(
+            f"{fallback.__module__}.{fallback.__qualname__}"
+        )
+        or fallback
+    )
     backend = factory(runner)
     if factory is not fallback:
         logger.info("Using OOT linear attention backend: %s", type(backend).__name__)
@@ -516,7 +528,6 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
         from sglang.srt.utils import (
             is_blackwell,
             is_npu,
-            is_tpu,
         )
 
         if not is_npu():
@@ -573,22 +584,10 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                 ), (
                     "ascend backend is the only supported backend on NPU for hybrid GDN models, use --attention-backend ascend to specify the backend."
                 )
-            if is_tpu():
-                from sglang_tpu.attention_gdn_pallas import (
-                    TpuGDNAttnBackend,
-                )
-
-                logger.info(
-                    "Using TPU Pallas GDN linear-attention backend for hybrid GDN models."
-                )
-                linear_attn_backend = TpuGDNAttnBackend(runner)
-            else:
-                logger.info(
-                    "Using hybrid linear attention backend for hybrid GDN models."
-                )
-                linear_attn_backend = _create_linear_attention_backend(
-                    runner, GDNAttnBackend
-                )
+            logger.info("Using hybrid linear attention backend for hybrid GDN models.")
+            linear_attn_backend = _create_linear_attention_backend(
+                runner, GDNAttnBackend
+            )
             from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
             if is_qwen_qsa(runner.model_config.hf_config):
@@ -654,13 +653,6 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     runner, AscendKDAAttnBackend
                 )
                 hybrid_backend_cls = AscendKDAHybridLinearAttnBackend
-            elif is_tpu():
-                from sglang_tpu.attention_kda_pallas import (
-                    TpuKDAAttnBackend,
-                )
-
-                logger.info("Using TPU KDA linear-attention backend.")
-                linear_attn_backend = TpuKDAAttnBackend(runner)
             else:
                 linear_attn_backend = _create_linear_attention_backend(
                     runner, KDAAttnBackend

@@ -148,6 +148,17 @@ class Platform:
         """Apply defaults before argument normalization and validation."""
         pass
 
+    def adjust_server_args(self, server_args: ServerArgs) -> None:
+        """Adjust arguments after normalization, before validation.
+
+        Runs once parallelism and the attention backend are resolved, so a
+        platform can derive settings from them, such as the multi-node layout
+        its scheduler publishes in the environment. Mutate ``server_args`` in
+        place and keep what the user set explicitly
+        (``server_args.is_arg_explicitly_set``).
+        """
+        pass
+
     def supports_teacache_with_torch_compile(self) -> bool:
         """Whether TeaCache may run under --enable-torch-compile.
 

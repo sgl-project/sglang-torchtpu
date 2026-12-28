@@ -6,7 +6,8 @@ bind_glm5_next_kda_weights
        weight, which the TPU backend unsqueezes again, and passes conv, dt_bias
        and A_log as three small operands that XLA stages one copy each, every
        KDA layer, every forward. Kimi-K3 binds the parameter itself and one
-       packed f32 operand post-load (kimi_k3._bind_tpu_attn_weights).
+       packed f32 operand post-load (kimi_k3._bind_tpu_attn_weights and
+       sglang_tpu.kimi_k3.kda_weights).
   How: AFTER Glm5NextForConditionalGeneration.load_weights, each KDA layer's
        attention takes the [dim, 1, K] parameter and the packed weights
        (kda_layout.pack_kda_weights), as Kimi-K3 does. The conv and batched
@@ -27,9 +28,10 @@ rehome_kimi_k3_kda_weights
        decode TPOT (7.86 -> 15.66 ms).
   How: AFTER KimiK3LinearForCausalLM.post_load_weights, each KDA layer's
        conv weight, dt_bias, A_log and bound A_log copy are re-homed through
-       the host, as for GLM-5.3-Flash above, and the packed kernel operand is
-       rebuilt from them. The parameters keep their identity, so the
-       attention's references to them stay valid.
+       the host, as for GLM-5.3-Flash above, and the packed kernel operand
+       (bound earlier by the platform's process_model_after_loading,
+       sglang_tpu.kimi_k3.kda_weights) is rebuilt from them. The parameters
+       keep their identity, so the attention's references to them stay valid.
   Upstream PR or issue: none yet (model-side binding in kimi_k3.py).
   Remove when: kimi_k3.py re-homes these weights when it binds them, or
        torch_tpu stops relaying out device-built inputs.
@@ -74,6 +76,7 @@ def _rehome(tensor) -> None:
 def rehome_kimi_k3_kda_weights(result: None, causal_lm: Any, *args, **kwargs) -> None:
     from sglang.srt.layers.utils import PPMissingLayer
     from sglang.srt.models.kimi_k3 import KimiK3DeltaAttention
+    from sglang_tpu.kimi_k3.kda_weights import pack_kda_layer_weights
 
     for layer in causal_lm.model.layers:
         if isinstance(layer, PPMissingLayer):
@@ -91,5 +94,5 @@ def rehome_kimi_k3_kda_weights(result: None, causal_lm: Any, *args, **kwargs) ->
             attn.A_log,
         ):
             _rehome(tensor)
-        attn.packed_kernel_weights = attn_layer._pack_tpu_kda_weights()
+        attn.packed_kernel_weights = pack_kda_layer_weights(attn_layer)
     return result

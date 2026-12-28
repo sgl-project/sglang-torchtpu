@@ -58,6 +58,10 @@ VMEM_BUDGET_BYTES = 50 << 20
 GATE_PIECES = 1
 # Query blocks a unit in the flash calls (tuned on tpu7x).
 FLASH_BLOCKS = 2
+# split_weight's 2 MiB input window cap (at most 512 rows, in 8-row sublane tiles).
+SPLIT_ROW_TILE = 8
+SPLIT_MAX_ROWS = 512
+SPLIT_INPUT_BUDGET_BYTES = 2 << 20
 
 _OPS = None
 _OPS_LOCK = threading.Lock()
@@ -330,12 +334,36 @@ def _split_kernel(w_ref, o_ref):
 
 def split_weight(bits, *, interpret=False):
     """fp16 bits [n, k] (int16) -> [2, n, k] bf16, their exact hi and lo (the
-    kernels' own split) in one pass (XLA would write hi and lo, then copy)."""
+    kernels' own split) in one pass (XLA would write hi and lo, then copy).
+
+    Args:
+        bits: 2D int16 array of shape ``[n, k]`` holding raw fp16 bits.
+        interpret: Run ``pallas_call`` in CPU interpret mode.
+    """
     n, k = bits.shape
-    tn = max(16, min(512, (2 << 20) // (2 * k)) // 16 * 16)
+    if n < 1 or k < 1:
+        raise ValueError(f"weight shape must be positive, got {(n, k)}")
+    if n < SPLIT_ROW_TILE:
+        tn = n
+        steps = 1
+    else:
+        cap = max(
+            SPLIT_ROW_TILE,
+            min(SPLIT_MAX_ROWS, SPLIT_INPUT_BUDGET_BYTES // (2 * k))
+            // SPLIT_ROW_TILE
+            * SPLIT_ROW_TILE,
+        )
+        # TPU tiles [n, k] (n >= 8) in 8-row sublane blocks; picking the largest
+        # divisor of that tile count keeps every step inside VMEM-placed inputs.
+        tiles = pl.cdiv(n, SPLIT_ROW_TILE)
+        tn_tiles = next(
+            t for t in range(min(tiles, cap // SPLIT_ROW_TILE), 0, -1) if tiles % t == 0
+        )
+        tn = tn_tiles * SPLIT_ROW_TILE
+        steps = tiles // tn_tiles
     return pl.pallas_call(
         _split_kernel,
-        grid=(pl.cdiv(n, tn),),
+        grid=(steps,),
         in_specs=[pl.BlockSpec((tn, k), lambda i: (i, 0))],
         out_specs=pl.BlockSpec((2, tn, k), lambda i: (0, i, 0)),
         out_shape=jax.ShapeDtypeStruct((2, n, k), jnp.bfloat16),

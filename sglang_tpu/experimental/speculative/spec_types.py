@@ -195,6 +195,21 @@ class DraftBlockInputs(NamedTuple):
     extend_seq_lens: torch.Tensor
 
 
+class BlockStep(NamedTuple):
+    """A block-draft step's verify rows per plan map, draft inputs, and next rng_step.
+
+    Attributes:
+      rows: One VerifyRows per map packed in TpuSpecVerifyInput.verify_plan
+        (target slots at 0, draft SWA slots at 1 when verify_plan_maps == 2).
+      draft_inputs: DraftBlockInputs built from map 0's verify rows.
+      next_rng_step: [1] int64 rng_step + 1, computed inside the compiled step.
+    """
+
+    rows: tuple[VerifyRows, ...]
+    draft_inputs: DraftBlockInputs
+    next_rng_step: torch.Tensor
+
+
 class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
     """Addressing for one verify step; the scheduler's plan already padded it to the bucket.
 
@@ -221,10 +236,17 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
     seq_lens_cpu: torch.Tensor
     host_len_slack: int
     future_indices: torch.Tensor | None
+    verify_plan_maps: int = 1
 
     @classmethod
     def from_batch(
-        cls, batch: ScheduleBatch, num_verify_rows: int, padded_bs: int
+        cls,
+        batch: ScheduleBatch,
+        num_verify_rows: int,
+        padded_bs: int,
+        *,
+        swa_slot_map: torch.Tensor | None = None,
+        extra_candidates: torch.Tensor | None = None,
     ) -> TpuSpecVerifyInput:
         """Convert the algorithm's batch.spec_info; raise for types without a TPU window."""
         draft_input = batch.spec_info
@@ -262,17 +284,27 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
         # commit behind the device length. Its bound is the reserved capacity,
         # since an adaptive worker may have just switched to a shorter step.
         # The plan stays on host until the forward fixes its bucket;
-        # 0 is the reserved row and slot.
+        # 0 is the reserved row and slot. When the draft uses a separate SWA
+        # table or ring, pack both maps and the committed base into one H2D.
+        if extra_candidates is not None and swa_slot_map is not None:
+            raise ValueError("Pass at most one of swa_slot_map or extra_candidates")
+        verify_plan: torch.Tensor | None = None
+        verify_plan_maps = 1
+        if draft_input.needs_verify_cache_locs:
+            assert candidates is not None
+            plan_parts = [candidates]
+            if extra_candidates is not None:
+                plan_parts.append(extra_candidates.to(candidates.dtype))
+                verify_plan_maps = 2
+            elif swa_slot_map is not None:
+                plan_parts.append(swa_slot_map[candidates].to(candidates.dtype))
+                verify_plan_maps = 2
+            plan_parts.append(committed_lens[:, None])
+            verify_plan = padded_h2d(
+                torch.cat(plan_parts, dim=1), padded_bs, batch.device
+            )
         return cls(
-            verify_plan=(
-                padded_h2d(
-                    torch.cat((candidates, committed_lens[:, None]), dim=1),
-                    padded_bs,
-                    batch.device,
-                )
-                if draft_input.needs_verify_cache_locs
-                else None
-            ),
+            verify_plan=verify_plan,
             verify_cache_candidates_cpu=candidates,
             # The scheduler already owns device pool rows. Only padding needs
             # another upload; exact buckets can reuse them across decode steps.
@@ -287,11 +319,17 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
                 verify_window_rows if draft_input.tpu_host_seq_lens_is_committed else 0
             ),
             future_indices=draft_input.future_indices,
+            verify_plan_maps=verify_plan_maps,
         )
 
     @classmethod
     def idle(
-        cls, *, verify_window_rows: int, padded_bs: int, device: str
+        cls,
+        *,
+        verify_window_rows: int,
+        padded_bs: int,
+        device: str,
+        plan_maps: int = 1,
     ) -> TpuSpecVerifyInput:
         """All-padding addressing for a DP-attention rank with no requests.
 
@@ -300,7 +338,7 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
         zeros = torch.zeros((padded_bs,), dtype=torch.int64)
         return cls(
             verify_plan=torch.zeros(
-                (padded_bs, 2 * verify_window_rows + 1), dtype=torch.int64
+                (padded_bs, plan_maps * 2 * verify_window_rows + 1), dtype=torch.int64
             ).to(device, non_blocking=True),
             verify_cache_candidates_cpu=torch.zeros(
                 (0, 2 * verify_window_rows), dtype=torch.int64
@@ -310,6 +348,7 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
             seq_lens_cpu=torch.zeros((0,), dtype=torch.int64),
             host_len_slack=0,
             future_indices=None,
+            verify_plan_maps=plan_maps,
         )
 
     def kv_lens_after_rows(self, num_rows: int) -> tuple[torch.Tensor, int]:

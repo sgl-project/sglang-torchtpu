@@ -24,14 +24,23 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from sglang_tpu.kernels import scheduling_group
-from sglang_tpu.kernels.index_selection.streaming_topk import (
-    FP32_BITS,
-    ORDERED_NEG_INF,
-    RADIX_BITS,
-    RADIX_BUCKETS,
-    RADIX_MASK,
-    ordered_bits,
-)
+
+# Byte-wise radix passes over IEEE FP32 keys.
+RADIX_BITS = jnp.iinfo(jnp.uint8).bits
+RADIX_BUCKETS = 1 << RADIX_BITS
+RADIX_MASK = RADIX_BUCKETS - 1
+FP32_BITS = jnp.finfo(jnp.float32).bits
+FP32_SIGN_BIT = 1 << (FP32_BITS - 1)
+UINT32_MAX = jnp.iinfo(jnp.uint32).max
+FP32_NEG_INF_BITS = 0xFF800000
+ORDERED_NEG_INF = UINT32_MAX ^ FP32_NEG_INF_BITS
+
+
+def ordered_bits(keys: jax.Array) -> jax.Array:
+    """Preserve FP32 radix ordering, including signed zero."""
+    bits = keys.view(jnp.uint32)
+    sign = (bits.view(jnp.int32) >> (FP32_BITS - 1)).view(jnp.uint32)
+    return bits ^ (sign | jnp.uint32(FP32_SIGN_BIT))
 
 
 class Radix:

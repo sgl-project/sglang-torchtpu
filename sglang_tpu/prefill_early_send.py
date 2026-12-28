@@ -8,15 +8,15 @@ radix tree before its TPU computation finishes. Another request can then match
 those same pages while they are still being written.
 
 Raiden reads directly from TPU memory, so a transfer must avoid pages that an
-unfinished forward may write. The scheduler tracks their physical page IDs in
-``tpu_inflight_kv_write_page_ids``. The overlap prefill loop uses two helpers:
+unfinished forward may write. ``TpuSchedulerExtension`` tracks their physical
+page IDs across overlap iterations using two helpers:
 
 - Before launching a forward, ``tpu_clip_cached_prefix_send_end`` limits each
   early send to the prefix before the first page the previous forward may write.
   Pages it holds back go out with the request's next send.
 - After processing the previous result, ``tpu_update_inflight_kv_write_pages``
   replaces the tracked IDs with those of the newly launched forward, plus the
-  pages its HiCache load-backs fill.
+  pages its HiCache load-backs fill unless they landed before the launch.
 
 A HiCache load-back has the same problem within one batch, in every prefill
 loop. It commits its pages to the radix tree when it is queued, so a request
@@ -36,8 +36,15 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
 
 
+_UNSET = object()
+
+
 def tpu_clip_cached_prefix_send_end(
-    scheduler: Scheduler, req: Req, candidate_send_end: int
+    scheduler: Scheduler,
+    req: Req,
+    candidate_send_end: int,
+    *,
+    inflight_write_page_ids: Optional[torch.Tensor] = _UNSET,  # type: ignore[assignment]
 ) -> int:
     """Limit a cached-prefix send to pages the unfinished forward cannot write.
 
@@ -46,24 +53,31 @@ def tpu_clip_cached_prefix_send_end(
     position, already aligned to a page boundary. The returned position stops
     before the first conflicting page, or keeps the proposed end if none match.
     """
+    if inflight_write_page_ids is _UNSET:
+        ext = getattr(scheduler, "scheduler_extension", None)
+        if hasattr(ext, "_inflight_kv_write_page_ids"):
+            inflight_write_page_ids = ext._inflight_kv_write_page_ids
+        else:
+            inflight_write_page_ids = getattr(
+                scheduler, "tpu_inflight_kv_write_page_ids", None
+            )
     return _find_safe_prefix_send_end(
         prefix_indices=_prefix_slots(scheduler, req),
         start_send_idx=req.start_send_idx,
         candidate_send_end=candidate_send_end,
-        inflight_write_page_ids=scheduler.tpu_inflight_kv_write_page_ids,
+        inflight_write_page_ids=inflight_write_page_ids,
         page_size=scheduler.token_to_kv_pool_allocator.page_size,
     )
 
 
 def tpu_hicache_load_page_ids(
-    scheduler: Scheduler, load_indices: Sequence[torch.Tensor]
+    *, page_size: int, load_indices: Sequence[torch.Tensor]
 ) -> torch.Tensor:
     """Convert a batch's load-back KV slot indices to unique page IDs on CPU.
 
-    Divides by the allocator's page size, which DCP widens beyond the radix page
-    size, the same unit the early-send clips use for prefix slots.
+    ``page_size`` is the allocator's page size, which DCP widens beyond the
+    radix page size, the same unit the early-send clips use for prefix slots.
     """
-    page_size = scheduler.token_to_kv_pool_allocator.page_size
     # A page's slots are adjacent within a load, so collapse each run first;
     # the final sort then sees about one entry per page.
     page_ids = [
@@ -101,6 +115,27 @@ def _prefix_slots(scheduler: Scheduler, req: Req) -> torch.Tensor:
     ]
 
 
+def tpu_compute_inflight_kv_write_pages(
+    scheduler: Scheduler, inflight_batch: Optional[ScheduleBatch]
+) -> Optional[torch.Tensor]:
+    """Compute the current forward's write page IDs, or None if no batch launched."""
+    if inflight_batch is None:
+        return None
+    page_ids = _collect_prefill_write_page_ids(
+        reqs=inflight_batch.reqs,
+        req_to_token_table=scheduler.req_to_token_pool.req_to_token,
+        page_size=scheduler.token_to_kv_pool_allocator.page_size,
+    )
+    if (
+        inflight_batch.hicache_load_page_ids is not None
+        and not tpu_hicache_loads_land_by_launch(scheduler, inflight_batch)
+    ):
+        # A torch_tpu HiCache load scatters into these pages on device,
+        # queued with the forward, so it may not have landed yet either.
+        page_ids = torch.cat([page_ids, inflight_batch.hicache_load_page_ids])
+    return page_ids
+
+
 def tpu_update_inflight_kv_write_pages(
     scheduler: Scheduler, inflight_batch: Optional[ScheduleBatch]
 ) -> None:
@@ -109,19 +144,49 @@ def tpu_update_inflight_kv_write_pages(
     Call each overlap iteration with early send enabled, after processing the
     previous result. These page IDs limit the next iteration's early send.
     """
-    if inflight_batch is None:
-        scheduler.tpu_inflight_kv_write_page_ids = None
-        return
-    page_ids = _collect_prefill_write_page_ids(
-        reqs=inflight_batch.reqs,
-        req_to_token_table=scheduler.req_to_token_pool.req_to_token,
-        page_size=scheduler.token_to_kv_pool_allocator.page_size,
+    page_ids = tpu_compute_inflight_kv_write_pages(scheduler, inflight_batch)
+    ext = getattr(scheduler, "scheduler_extension", None)
+    if hasattr(ext, "_inflight_kv_write_page_ids"):
+        ext._inflight_kv_write_page_ids = page_ids
+    else:
+        scheduler.tpu_inflight_kv_write_page_ids = page_ids
+
+
+def tpu_hicache_loads_land_by_launch(
+    scheduler: Scheduler, batch: ScheduleBatch
+) -> bool:
+    """Whether a PD prefill batch's HiCache load-backs land before its forward
+    launch returns, the same on every rank.
+
+    True on the DMA controllers, whose load event covers the finished copy: the
+    forward's input gate waits on it, and the loaded-prefix early send
+    (hooks/early_send_loaded_prefix.py) waits on it again after the launch.
+    False for the torch_tpu controller, which scatters with the forward, and
+    under staging, PP or a cache linker, which keep the post-forward send.
+    """
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+    from sglang.srt.environ import envs
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.runtime_context import get_parallel
+    from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
+    from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
+
+    if (
+        scheduler.disaggregation_mode != DisaggregationMode.PREFILL
+        or not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
+        or batch.hicache_consumer_index < 0
+        or scheduler.enable_staging
+        or get_parallel().pp_size > 1
+    ):
+        return False
+    tree_cache = scheduler.tree_cache
+    # A cache linker numbers its own loads; the index is not the controller's.
+    if isinstance(tree_cache, UnifiedRadixCache) and tree_cache.linker is not None:
+        return False
+    return isinstance(
+        tree_cache.cache_controller,
+        (TpuDMAHiCacheController, TpuDMAHybridCacheController),
     )
-    if inflight_batch.hicache_load_page_ids is not None:
-        # A torch_tpu HiCache load scatters into these pages on device,
-        # queued with the forward, so it may not have landed yet either.
-        page_ids = torch.cat([page_ids, inflight_batch.hicache_load_page_ids])
-    scheduler.tpu_inflight_kv_write_page_ids = page_ids
 
 
 def _find_safe_prefix_send_end(
