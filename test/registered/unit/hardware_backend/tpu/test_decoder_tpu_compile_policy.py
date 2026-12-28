@@ -12,6 +12,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.compilation.support_torch_compile import (
     NoopCompilePolicy,
@@ -66,6 +67,7 @@ from sglang_tpu.compilation.bucketer import Bucketer
 from sglang_tpu.compilation.compiled_forward_shim import (
     CompiledForwardShim,
     _dp_attn_compute_padding,
+    _dp_attn_select_bucket_shape,
 )
 from sglang_tpu.compilation.decoder_compile_policy import (
     DecoderTpuCompilePolicy,
@@ -3864,7 +3866,7 @@ class TestDpSyncNumTokens(_SpecPolicyTestCase):
     def test_tpu_policy_aligns_logprob_counts_for_dpa_gather(self):
         policy = _make_policy()
         counts, logprob_counts = policy.get_dp_padded_token_counts(
-            SimpleNamespace(),
+            SimpleNamespace(is_extend_in_batch=False, spec_info=None),
             policy.model_runner,
             [5, 0],
             [5, 0],
@@ -3874,6 +3876,50 @@ class TestDpSyncNumTokens(_SpecPolicyTestCase):
 
         self.assertEqual(counts, [8, 0])
         self.assertEqual(logprob_counts, [8, 0])
+
+    @parameterized.expand(
+        [
+            ("one_rank_idle", [70, 0], 4096, True, [256, 256]),
+            ("both_extend", [70, 9], 4096, True, [256, 256]),
+            # An idle peer's dummy request must fit one request's page table.
+            ("bucket_exceeds_request_capacity", [70, 0], 128, True, [72, 0]),
+            ("no_dp_attention", [70], 4096, False, [72]),
+        ]
+    )
+    def test_dp_extend_counts_are_the_shim_bucket(
+        self, _name, live_counts, max_tokens_per_req, dp_attention, expected
+    ):
+        """A DP extend step pads every rank straight to the bucket the shim runs,
+        so peers' dummy rows and host-staged inputs never take a per-length shape."""
+        policy = _make_policy()
+        policy.model_runner.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.empty(1, max_tokens_per_req)
+        )
+        forward_batch = SimpleNamespace(
+            is_extend_in_batch=True,
+            spec_info=None,
+            forward_mode=ForwardMode.EXTEND,
+        )
+        with _dp_attention(dp_attention):
+            counts, _ = policy.get_dp_padded_token_counts(
+                forward_batch,
+                policy.model_runner,
+                live_counts,
+                [1] * len(live_counts),
+                attn_tp_size=4,
+                cp_align_size=1,
+            )
+        self.assertEqual(counts, expected)
+        if counts[0] == 256:
+            pad_t, _ = _dp_attn_select_bucket_shape(
+                forward_batch,
+                policy.t_bucketer,
+                policy.b_bucketer,
+                max_tokens_per_rank=max(counts),
+                real_q=live_counts[0],
+                real_b=1,
+            )
+            self.assertEqual(pad_t, 256)
 
     def test_fixed_width_spec_skips_generic_alignment_and_uses_shared_bucket(self):
         policy = _make_spec_policy(bs_buckets=(1, 4, 8, 16))

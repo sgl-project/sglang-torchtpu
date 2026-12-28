@@ -455,15 +455,25 @@ class TestHostPadFieldSelection(CustomTestCase):
         )
 
     def test_host_extend_metadata_uploads_when_tokens_are_on_device(self):
-        """Host extend lengths upload even when tokens and seq_lens are on device."""
+        """Host extend lengths upload even when tokens and seq_lens are on device,
+        and so do the DP-attention counts the shim built beside host tokens; the
+        compiled forward reads both as device tensors."""
         batch = self._extend_batch()
         for name in ("input_ids", "positions", "out_cache_loc", "seq_lens"):
             setattr(batch, name, getattr(batch, name).to("meta"))
         batch.mrope_positions = None
+        batch.global_num_tokens_gpu = torch.tensor([8, 8])
+        batch.global_num_tokens_for_logprob_gpu = torch.tensor([4, 4])
         policy = object.__new__(DecoderTpuCompilePolicy)
         policy.model_runner = SimpleNamespace(device="meta")
         policy._upload_host_inputs(batch)
-        for name in ("extend_seq_lens", "extend_prefix_lens", "extend_start_loc"):
+        for name in (
+            "extend_seq_lens",
+            "extend_prefix_lens",
+            "extend_start_loc",
+            "global_num_tokens_gpu",
+            "global_num_tokens_for_logprob_gpu",
+        ):
             self.assertEqual(getattr(batch, name).device.type, "meta", name)
 
     def test_host_tokens_pad_before_upload_when_lengths_are_on_device(self):
@@ -858,6 +868,7 @@ class TestHostPadFieldSelection(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         batch = SimpleNamespace(
+            reqs=[SimpleNamespace(positional_embed_overrides=None)] * 2,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             mix_running_indices=None,
             dllm_config=None,

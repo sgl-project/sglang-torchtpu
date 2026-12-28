@@ -2238,8 +2238,9 @@ class TpuSRTPlatform(SRTPlatform):
 
         # TBO, hisparse and beam search have no TPU path, so they need no opt-out.
         allocator = batch.token_to_kv_pool_allocator
-        # Pipeline stages and DCP pad prefill to the same buckets, so host-pad it
-        # too. A PD decode server's prebuilt first token keeps the device placement.
+        # Pipeline stages, DCP and DP attention pad prefill to the same buckets, so
+        # host-pad it too. A PD decode server's prebuilt first token keeps the
+        # device placement.
         staged = _can_stage_forward_metadata(batch) or (
             _can_stage_forward_metadata(batch, prefill_placement=True)
             and batch.forward_mode == ForwardMode.EXTEND
@@ -2253,6 +2254,11 @@ class TpuSRTPlatform(SRTPlatform):
             (
                 "req_to_token is on the device",
                 batch.req_to_token_pool.req_to_token.device.type == "cpu",
+            ),
+            # The eager embedding lookup for these runs before the padded upload.
+            (
+                "a request overrides positional embeddings",
+                all(req.positional_embed_overrides is None for req in batch.reqs),
             ),
         )
         for reason, ok in checks:

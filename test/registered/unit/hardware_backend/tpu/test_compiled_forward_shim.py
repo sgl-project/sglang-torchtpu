@@ -215,7 +215,7 @@ class TestHostStagedPrefillInputs(CustomTestCase):
             platform = TpuSRTPlatform()
             self.assertEqual(platform.get_batch_input_device(batch), "cpu")
             # Pipeline stages pad prefill to the same buckets; a PD decode
-            # server's prebuilt first token and DP attention still do not.
+            # server's prebuilt first token still does not.
             with get_context().override_server_args(
                 enable_torch_compile=True, pp_size=2
             ):
@@ -233,15 +233,20 @@ class TestHostStagedPrefillInputs(CustomTestCase):
                 batch.forward_mode = ForwardMode.PREBUILT
                 self.assertIsNone(platform.get_batch_input_device(batch))
                 batch.forward_mode = ForwardMode.EXTEND
+            # DP attention pads prefill to one bucket on every rank; decode
+            # staging and the prebuilt first token keep the device contract.
             with get_context().override_server_args(
-                enable_torch_compile=True, pp_size=2, tp_size=2, attn_dp_size=2
+                enable_torch_compile=True, tp_size=2, attn_dp_size=2
             ):
-                self.assertFalse(
-                    ordinary_compiled_forward(
-                        batch.model_config, prefill_placement=True
-                    )
-                )
+                self.assertFalse(ordinary_compiled_forward(batch.model_config))
+                self.assertEqual(platform.get_batch_input_device(batch), "cpu")
+                batch.forward_mode = ForwardMode.PREBUILT
                 self.assertIsNone(platform.get_batch_input_device(batch))
+                batch.forward_mode = ForwardMode.EXTEND
+            # The eager embedding lookup for positional overrides needs device IDs.
+            batch.reqs[0].positional_embed_overrides = object()
+            self.assertIsNone(platform.get_batch_input_device(batch))
+            batch.reqs[0].positional_embed_overrides = None
             with get_schedule().override(enable_mixed_chunk=True):
                 self.assertIsNone(platform.get_batch_input_device(batch))
             batch.spec_algorithm = SpeculativeAlgorithm.EAGLE
