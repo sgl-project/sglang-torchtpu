@@ -37,6 +37,7 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.compilation.recompilation_checker import (
     snapshot_recompilation_baseline,
@@ -70,6 +71,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     build_draft_block_inputs,
     select_block_step,
     select_verify_rows,
+    shift_row_positions,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
@@ -82,8 +84,11 @@ from sglang_tpu.experimental.speculative.spec_types import (
     VerifyRows,
 )
 from sglang_tpu.experimental.speculative.spec_utils import (
+    mrope_delta,
     pad_rows,
     padded_h2d,
+    padded_h2d_with_column,
+    prompt_mrope_positions,
     prompt_positions,
 )
 from sglang_tpu.sampler import distributed_top_k_candidate_width_for_model
@@ -111,6 +116,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     _step_draft_inputs: DraftBlockInputs | None = None
     _step_swa_rows: VerifyRows | None = None
     _step_next_rng_step: torch.Tensor | None = None
+    _ropes_mrope_positions: bool = False
 
     def __init__(
         self,
@@ -137,6 +143,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             )
         self._block_draft_worker = draft_worker
         self._draft_runner = draft_worker.model_runner
+        self._ropes_mrope_positions = draft_worker.ropes_mrope_positions
         self._mask_token_id = draft_worker.mask_token_id
         self._draft_block_width = draft_worker.block_width
         self._draft_block_spec_info = make_draft_block_spec_info(
@@ -166,6 +173,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         )
         if not is_pp_non_decode:
             self._warmup_draft_block_inputs()
+            if self._ropes_mrope_positions:
+                self._warmup_mrope_shift()
             if self._sampled_drafts:
                 self._warmup_draft_sampling()
         self._warmup_extend_draft_inputs()
@@ -181,7 +190,6 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         rows: VerifyRows,
         verify_input: TpuSpecVerifyInput,
     ) -> DraftResult:
-        del batch
         state = bucket.state
         bs = state.seq_lens.shape[0]
         block_hidden, graph_draft_tokens, draft_lattice = self._forward_draft_block(
@@ -189,6 +197,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             live_mask=bucket.live_mask,
             rows=self._draft_kv_rows(rows, verify_input, state.seq_lens),
             verify_input=verify_input,
+            mrope_deltas=self._mrope_deltas(batch, bs),
         )
         # No confidence budget yet: every bucket verifies all gamma drafts.
         num_verify_drafts = self._all_drafts[bs]
@@ -274,11 +283,15 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 raise RuntimeError("commit needs select_step_rows' SWA rows")
             self._step_swa_rows = None
         rows = self._draft_kv_rows(rows, verify_input, state.seq_lens)
+        positions = rows.flat_positions
+        mrope_deltas = self._mrope_deltas(batch, state.seq_lens.shape[0])
+        if mrope_deltas is not None:
+            positions = shift_row_positions(positions, mrope_deltas)
         # Padded rows commit 0 tokens, so the writer skips them.
         with self._block_draft_worker.draft_context():
             kv_fence_tail = self._block_draft_worker.write_draft_kv(
                 target_hidden=target_hidden,
-                positions=rows.flat_positions,
+                positions=positions,
                 cache_loc=rows.flat_cache_locs,
                 cache_loc_2d=rows.cache_locs,
                 commit_lens=accept.accept_lens,
@@ -319,6 +332,21 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         )
         return CommitResult(state=next_state, kv_fence_tail=kv_fence_tail)
 
+    def _mrope_deltas(
+        self, batch: ScheduleBatch, padded_bs: int
+    ) -> torch.Tensor | None:
+        """[pbs] offsets from token index to the draft's rope position of generated
+        rows; None when every offset is 0, as in a text-only batch."""
+        if not self._ropes_mrope_positions or not batch.multimodal_inputs:
+            return None
+        deltas = torch.tensor(
+            [mrope_delta(mm_input) for mm_input in batch.multimodal_inputs],
+            dtype=torch.int64,
+        )
+        if not bool(deltas.any()):
+            return None
+        return padded_h2d(deltas, padded_bs, self.device)
+
     def _draft_kv_rows(
         self,
         rows: VerifyRows,
@@ -332,18 +360,23 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         floors = self._block_draft_worker.kv_ring_floors
         assert floors is not None
         target_candidates = verify_input.verify_cache_candidates_cpu
-        assert target_candidates is not None and verify_input.committed_lens is not None
+        assert target_candidates is not None
         bs = target_candidates.shape[0]
         req_rows = verify_input.req_pool_indices_cpu[:bs]
         ring_candidates = kv_ring.verify_candidates(
             req_rows=req_rows,
-            committed_lens=verify_input.seq_lens_cpu[:bs],
+            committed_lens=verify_input.seq_lens_cpu,
             num_candidates=target_candidates.shape[1],
             floors=floors.of(req_rows),
         )
         return select_verify_rows(
-            padded_h2d(ring_candidates, rows.cache_locs.shape[0], self.device),
-            verify_input.committed_lens,
+            # The target plan's layout: candidate slots, then the committed base.
+            padded_h2d_with_column(
+                ring_candidates,
+                verify_input.seq_lens_cpu,
+                rows.cache_locs.shape[0],
+                self.device,
+            ),
             seq_lens,
             self.num_verify_rows,
         )
@@ -457,11 +490,12 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 target_hidden = self._block_draft_worker.gather_extend_rows(
                     target_hidden, row_index.to(self.device, non_blocking=True)
                 )
-                positions_cpu, cache_loc_cpu = positions_cpu[rows], cache_loc_cpu[rows]
+                positions_cpu = positions_cpu[..., rows]
+                cache_loc_cpu = cache_loc_cpu[rows]
                 padded_rows = kept_rows
-        positions = pad_rows(positions_cpu, padded_rows).to(
-            self.device, non_blocking=True
-        )
+        positions = torch.nn.functional.pad(
+            positions_cpu, (0, padded_rows - positions_cpu.shape[-1])
+        ).to(self.device, non_blocking=True)
         cache_loc = pad_rows(cache_loc_cpu, padded_rows).to(
             self.device, non_blocking=True
         )
@@ -476,14 +510,19 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     def _extend_rows_cpu(
         self, batch: ScheduleBatch, padded_rows: int
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """CPU (positions, draft cache_loc) of the extend's live rows."""
+        """CPU (rope positions, draft cache_loc) of the extend's live rows.
+
+        The positions are [3, rows] for a draft that ropes (t, h, w), else [rows].
+        """
+        ropes_mrope = self._ropes_mrope_positions
         if not batch.reqs:
             # A DP-attention rank without prompts (DP padding relabels its batch)
             # still issues the draft KV write; all its rows are padding.
             compile_policy = self.target_worker.model_runner.compile_policy
             assert isinstance(compile_policy, DecoderTpuCompilePolicy)
             # The writer was warmed with the allocator's dtype; idle batches carry int64.
-            return torch.zeros((padded_rows,), dtype=torch.int64), torch.zeros(
+            shape = (3, padded_rows) if ropes_mrope else (padded_rows,)
+            return torch.zeros(shape, dtype=torch.int64), torch.zeros(
                 (padded_rows,), dtype=compile_policy.live_cache_loc_dtype()
             )
         positions_cpu = prompt_positions(
@@ -502,6 +541,13 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if self._block_draft_worker.kv_ring is not None:
             cache_loc_cpu = self._extend_draft_kv_ring_slots(batch, positions_cpu).to(
                 cache_loc_cpu.dtype
+            )
+        if ropes_mrope:
+            # The slots above are addressed by token index, not by rope position.
+            positions_cpu = prompt_mrope_positions(
+                prefix_lens=batch.prefix_lens,
+                extend_lens=batch.extend_lens,
+                multimodal_inputs=batch.multimodal_inputs or [None] * len(batch.reqs),
             )
         return positions_cpu, cache_loc_cpu
 
@@ -619,6 +665,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         live_mask: torch.Tensor,
         rows: VerifyRows,
         verify_input: TpuSpecVerifyInput,
+        mrope_deltas: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, DraftLattice | None]:
         """The block's flat [pbs * width, H] draft hidden, greedy [pbs, gamma] drafts and lattice."""
         padded_bs = state.seq_lens.shape[0]
@@ -631,6 +678,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 live_mask,
                 self._mask_token_id,
                 width,
+                self._draft_backend_adds_width,
             )
         else:
             del live_mask, rows
@@ -638,6 +686,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             if inputs is None:
                 raise RuntimeError("draft needs select_step_rows' draft block inputs")
             self._step_draft_inputs = None
+        if mrope_deltas is not None:
+            inputs = inputs._replace(
+                positions=shift_row_positions(inputs.positions, mrope_deltas)
+            )
         # Writes the block's draft KV into the same slots target verify uses next.
         with self._block_draft_worker.draft_context():
             logits_output = forward_draft_rows(
@@ -678,6 +730,13 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             positions=batch.seq_lens_cpu.to(torch.int64)[:, None] + offsets,
         )
 
+    @property
+    def _draft_backend_adds_width(self) -> bool:
+        """Whether the draft attention adds a TARGET_VERIFY batch's row width to its
+        seq_lens, as every RPA backend does (kv_len_bump)."""
+        backend = getattr(self._draft_runner, "attn_backend", None)
+        return isinstance(backend, BaseTpuPallasRpaAttnBackend)
+
     def _verify_plan_maps(self) -> int:
         return 1 + (
             self._block_draft_worker.full_to_swa is not None
@@ -708,6 +767,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             self._mask_token_id,
             self._draft_block_width,
             self._rng_step,
+            self._draft_backend_adds_width,
         )
         self._step_draft_inputs = step.draft_inputs
         self._step_swa_rows = step.rows[1] if maps == 2 else None
@@ -759,6 +819,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                         torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
                         self._mask_token_id,
                         self._draft_block_width,
+                        self._draft_backend_adds_width,
                     )
                 # _draft_seq_lens' floor shift.
                 for padded_bs in self._bucket_sizes():
@@ -789,6 +850,21 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                     self._mask_token_id,
                     self._draft_block_width,
                     self._rng_step,
+                    self._draft_backend_adds_width,
+                )
+
+    def _warmup_mrope_shift(self) -> None:
+        """The draft block's and the committed verify rows' move to rope positions."""
+        with torch.no_grad():
+            for width, padded_bs in itertools.product(
+                {self._draft_block_width, *self.verify_widths()}, self._bucket_sizes()
+            ):
+                warmup_compiled_op(
+                    shift_row_positions,
+                    torch.zeros(
+                        (padded_bs * width,), dtype=torch.int64, device=self.device
+                    ),
+                    torch.zeros((padded_bs,), dtype=torch.int64, device=self.device),
                 )
 
     def _warmup_draft_sampling(self) -> None:
@@ -871,8 +947,11 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         assert compile_policy.t_bucketer is not None
         with torch.no_grad():
             for tokens in compile_policy.t_bucketer.buckets:
-                for dtype in (torch.int64, torch.int32):
-                    torch.zeros((tokens,), dtype=dtype).to(
+                uploads = [((tokens,), torch.int64), ((tokens,), torch.int32)]
+                if self._ropes_mrope_positions:
+                    uploads.append(((3, tokens), torch.int64))
+                for shape, dtype in uploads:
+                    torch.zeros(shape, dtype=dtype).to(
                         self.device, non_blocking=True
                     ).cpu()
 

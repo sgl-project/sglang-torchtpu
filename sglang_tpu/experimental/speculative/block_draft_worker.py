@@ -103,6 +103,15 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     # Whether the worker seeds per-request draft state after extend and commit.
     seeds_draft_state = False
 
+    @property
+    def ropes_mrope_positions(self) -> bool:
+        """Whether the draft ropes a multimodal target's (t, h, w) positions.
+
+        Its prompt rows then take [3, tokens] positions. Generated rows have equal
+        t, h and w, so they stay 1D and only move by the request's delta.
+        """
+        return getattr(self.model_runner.model, "is_mrope_enabled", False)
+
     def _draft_model_config(self, model_config: ModelConfig) -> ModelConfig:
         # The KV writer fills one pool: a draft mixing window and full layers keeps
         # every layer in the full pool, its window layers masking by position.

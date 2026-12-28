@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from typing import TYPE_CHECKING, Any, List, Optional
@@ -200,6 +201,53 @@ def checkpoint_bundles_dspark_draft(hf_config: Any) -> bool:
     )
 
 
+def is_namespaced_dspark_bundle(config: Any) -> bool:
+    """A draft checkpoint that repeats its target's config with the draft's fields
+    under dspark_config and its weights under the "dspark." prefix."""
+    return (
+        _cfg_get(config, "dspark_bundle_format") == "namespaced_safetensors"
+        and _cfg_get(config, "dspark_bundle_version") == 1
+        and bool(_get_nested_config(config, "dspark_config"))
+    )
+
+
+def resolve_namespaced_dspark_draft_config(config: Any) -> Optional[Any]:
+    """Build the draft's language config without mutating the cached target's."""
+    if not is_namespaced_dspark_bundle(config):
+        return None
+    from sglang.srt.hf_transformers.common import get_hf_text_config
+
+    isolated = copy.deepcopy(config)
+    draft_fields = _get_nested_config(isolated, "dspark_config")
+    if not draft_fields.get("architectures"):
+        raise ValueError("Namespaced DSpark requires dspark_config.architectures.")
+    text = get_hf_text_config(isolated)
+    for key, value in draft_fields.items():
+        setattr(text, key, value)
+    if isinstance(draft_fields.get("attention_type"), str):
+        text.full_attention_type = draft_fields["attention_type"]
+        text.attention_type = 1
+    if draft_fields["architectures"] == ["LingV3ForCausalLMDSparkMLA"]:
+        # Only the target owns a sparse indexer and hybrid state.
+        text.index_compress_ratio = 1
+        text.index_weighted_pooling = False
+        text.index_topk = None
+        text.layer_group_size = 1
+        text.use_kda = False
+        text.short_conv_kernel_size = None
+        window = draft_fields.get("swa_window_size")
+        if window is not None:
+            # Each row attends to the window's preceding tokens and to the whole
+            # block. sliding_window counts the current token too.
+            text.layer_types = ["sliding_attention"] * int(text.num_hidden_layers)
+            text.sliding_window = int(window) + 1
+            text.is_causal = False
+    text.dspark_bundle_format = isolated.dspark_bundle_format
+    text.dspark_bundle_version = isolated.dspark_bundle_version
+    text.dspark_config = draft_fields
+    return text
+
+
 def _cfg_get(config: Any, key: str, default: Any = None) -> Any:
     if isinstance(config, dict):
         return config.get(key, default)
@@ -246,6 +294,9 @@ def parse_dspark_draft_config(*, draft_hf_config: Any) -> DSparkDraftConfig:
         if isinstance(draft_hf_config, dict):
             draft_hf_config = Inkling2MMConfig(**draft_hf_config)
         draft_hf_config = Inkling2MTPConfig.from_target(draft_hf_config)
+    draft_hf_config = (
+        resolve_namespaced_dspark_draft_config(draft_hf_config) or draft_hf_config
+    )
     base = parse_dflash_draft_config(draft_hf_config=draft_hf_config)
 
     dspark_cfg = _get_dspark_config(draft_hf_config)
@@ -353,5 +404,10 @@ def parse_dspark_draft_config(*, draft_hf_config: Any) -> DSparkDraftConfig:
         mask_token_id=mask_token_id,
         markov_rank=markov_rank,
         markov_head_type=markov_head_type,
-        is_mla=base.is_mla,
+        is_mla=base.is_mla
+        or (
+            "LingV3ForCausalLMDSparkMLA"
+            in (_cfg_get(draft_hf_config, "architectures", []) or [])
+            and _cfg_get(draft_hf_config, "full_attention_type") == "mla"
+        ),
     )

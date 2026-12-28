@@ -67,11 +67,16 @@ class TpuDsparkDraftWorker(TpuBlockDraftWorker):
             speculative_num_draft_tokens=get_spec().speculative_num_draft_tokens,
             target_vocab_size=target_runner.model_config.vocab_size,
         )
-        # The draft graph's markov chain (hooks.dflash_draft_tokens) uses the config gamma.
-        if draft_model.gamma != runtime_config.gamma:
+        # The draft graph's markov chain (hooks.dflash_draft_tokens) walks draft_model.gamma
+        # steps. Some drafts may run fewer than they trained on (--speculative-dspark-block-size).
+        if runtime_config.gamma > draft_model.gamma or (
+            runtime_config.gamma != draft_model.gamma
+            and not getattr(draft_model, "supports_shorter_block", False)
+        ):
             raise ValueError(
                 f"Draft config gamma={draft_model.gamma} != runtime gamma={runtime_config.gamma}."
             )
+        draft_model.gamma = runtime_config.gamma
         self.num_drafts = runtime_config.gamma
         # Anchor drafts read all gamma rows, so the block drops the last mask row.
         self.block_width = (

@@ -115,6 +115,7 @@ def ref_ragged_paged_attention(
     causal: bool = True,
     sm_scale: float = 1.0,
     sliding_window: int | None = None,
+    sliding_window_from_block: bool = False,
     soft_cap: float | None = None,
     mask_value: float | None = DEFAULT_MASK_VALUE,
     k_scale: float | None = None,
@@ -191,7 +192,8 @@ def ref_ragged_paged_attention(
                 < 1
             )
         if sliding_window is not None:
-            mask = jnp.logical_or(mask, q_span - sliding_window >= kv_span)
+            window_q = kv_len - q_len if sliding_window_from_block else q_span
+            mask = jnp.logical_or(mask, window_q - sliding_window >= kv_span)
         if soft_cap is not None:
             attn = soft_cap * jnp.tanh(attn / soft_cap)
 
@@ -387,6 +389,7 @@ def _ragged_paged_attention_kernel_loop(
     causal: bool = True,
     sm_scale: float,
     sliding_window: int | None = None,
+    sliding_window_from_block: bool = False,
     soft_cap: float | None = None,
     mask_value: float | None = None,
     q_scale: float | None = None,
@@ -461,6 +464,10 @@ def _ragged_paged_attention_kernel_loop(
     kv_q_gap = kv_len - q_len
     cur_seq_start_bkv_idx = 0
     next_seq_start_bkv_idx = 0
+
+    def window_query(q_pos):
+        """The query position that q_pos's sliding window is measured from."""
+        return kv_q_gap if sliding_window_from_block else q_pos
 
     if sliding_window is not None:
         cur_seq_start_bkv_idx = jnp.maximum(kv_q_gap - sliding_window, 0) // bkv_sz
@@ -580,7 +587,7 @@ def _ragged_paged_attention_kernel_loop(
             v = jnp.where(v_span < effective_kv_len_int, v, 0.0)
 
         if sliding_window is not None and apply_masks:
-            mask = mask_and(mask, q_span < k_span + sliding_window)
+            mask = mask_and(mask, window_query(q_span) < k_span + sliding_window)
 
         if mask is not None:
             s = jnp.where(mask, s, mask_value)
@@ -988,7 +995,9 @@ def _ragged_paged_attention_kernel_loop(
             if sliding_window is not None:
                 next_bq_start_bkv_idx = (
                     jnp.maximum(
-                        kv_q_gap + (bq_idx + 1) * actual_bq_sz - sliding_window, 0
+                        window_query(kv_q_gap + (bq_idx + 1) * actual_bq_sz)
+                        - sliding_window,
+                        0,
                     )
                     // bkv_sz
                 )
@@ -1037,12 +1046,16 @@ def _ragged_paged_attention_kernel_loop(
             start_bkv_idx = 0
             if sliding_window is not None:
                 start_bkv_idx = (
-                    jnp.maximum(processed_q_len - sliding_window, 0) // bkv_sz
+                    jnp.maximum(window_query(processed_q_len) - sliding_window, 0)
+                    // bkv_sz
                 )
                 # The next query block starts here: this query block is the
                 # last one to visit the KV blocks before it.
                 next_bq_start_bkv_idx = (
-                    jnp.maximum(processed_q_len + actual_bq_sz - sliding_window, 0)
+                    jnp.maximum(
+                        window_query(processed_q_len + actual_bq_sz) - sliding_window,
+                        0,
+                    )
                     // bkv_sz
                 )
             if use_causal_mask:
@@ -1168,7 +1181,9 @@ def _ragged_paged_attention_kernel_loop(
                         # 0; without one, what it accumulates is scaled by
                         # exp(mask_value - m) = 0 at the row's first visible key.
                         # Key k is visible from query q iff q < k + window.
-                        window_start = processed_q_len - sliding_window + 1
+                        window_start = (
+                            window_query(processed_q_len) - sliding_window + 1
+                        )
                         chunk_end = processed_kv_len + bkv_start + bkv_csz
                         chunk_has_keys = jnp.logical_and(
                             chunk_has_keys, chunk_end > window_start
@@ -1301,7 +1316,8 @@ def _ragged_paged_attention_kernel_loop(
                     if sliding_window is not None:
                         q_last = processed_q_len + (actual_bq_sz - 1)
                         fully_visible = jnp.logical_and(
-                            fully_visible, q_last < kv_first + sliding_window
+                            fully_visible,
+                            window_query(q_last) < kv_first + sliding_window,
                         )
                     pl.when(jnp.logical_and(chunk_has_keys, fully_visible))(
                         lambda: compute_sub_blocks(False)
@@ -2008,6 +2024,7 @@ def get_vmem_limit():
         "causal",
         "sm_scale",
         "sliding_window",
+        "sliding_window_from_block",
         "soft_cap",
         "mask_value",
         "q_scale",
@@ -2069,6 +2086,7 @@ def ragged_paged_attention(
     # The output is identical; it exists only so benchmarks and tests can A/B
     # the skip.
     _sliding_window_chunk_skip: bool = True,
+    sliding_window_from_block: bool = False,
 ):
     """Ragged paged attention with fused KV cache.
 
@@ -2095,6 +2113,9 @@ def ragged_paged_attention(
         keys, still subject to ``sliding_window``).
       sm_scale: softmax scale applied to Q@K^T.
       sliding_window: sliding window size.
+      sliding_window_from_block: measure every query row's window from the
+        first query row of its sequence, so all rows share one left bound.
+        By default the bound moves right with each row.
       soft_cap: logit soft cap.
       mask_value: mask value for masked positions.
       q_scale: query scale.
@@ -2361,6 +2382,8 @@ def ragged_paged_attention(
         )
         if sliding_window is not None:
             scope_name += f"-sw_{sliding_window}"
+            if sliding_window_from_block:
+                scope_name += "-block"
             if not _sliding_window_chunk_skip:
                 scope_name += "-noskip"
 
@@ -2370,6 +2393,7 @@ def ragged_paged_attention(
                 causal=use_causal_mask,
                 sm_scale=sm_scale,
                 sliding_window=sliding_window,
+                sliding_window_from_block=sliding_window_from_block,
                 soft_cap=soft_cap,
                 mask_value=mask_value,
                 q_scale=q_scale,

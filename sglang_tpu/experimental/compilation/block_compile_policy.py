@@ -17,6 +17,9 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.speculative.draft_worker_common import make_draft_block_spec_info
 from sglang_tpu._logging import get_logger
+from sglang_tpu.compilation.decoder_compile_policy import (
+    LingCSAVLDecoderTpuCompilePolicy,
+)
 from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.compilation.recompilation_checker import (
     install_recompilation_checker,
@@ -27,6 +30,7 @@ from sglang_tpu.experimental import runs_draft_prompt_pass
 from sglang_tpu.experimental.compilation.spec_compile_policy import (
     TpuSpecDecodeCompilePolicyMixin,
 )
+from sglang_tpu.models.ling_v3_dspark import LingV3ForCausalLMDSparkMLA
 
 logger = get_logger(__name__)
 
@@ -46,6 +50,29 @@ class TpuBlockSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
     [r, d_1..d_gamma] (draft_token_num = gamma + 1 rows); the draft forwards
     [r, m, ..., m] (the drafter's block_width rows) and never runs EXTEND.
     """
+
+    @property
+    def _model_is_mrope(self) -> bool:
+        # The block's positions are 1D even for an M-RoPE draft: generated rows have
+        # equal (t, h, w). Only its prompt KV writes take all three.
+        return not self.is_draft_worker and super()._model_is_mrope
+
+    def _draft_extend_positions_shape(self, num_tokens: int) -> tuple[int, ...]:
+        # TpuBlockDraftWorker.ropes_mrope_positions reads the same attribute.
+        if getattr(self.model_runner.model, "is_mrope_enabled", False):
+            return (3, num_tokens)
+        return super()._draft_extend_positions_shape(num_tokens)
+
+    def _precompile_extend(self) -> list[PendingCall]:
+        # The target's prefill warms as EXTEND(FULL), which skips the eager steps in
+        # front of it: prompt embedding, image row placement and vision projection.
+        if (
+            not self.is_draft_worker
+            and isinstance(self, LingCSAVLDecoderTpuCompilePolicy)
+            and self._uses_input_embeds(self.owner)
+        ):
+            self._precompile_mm_embed_placement()
+        return super()._precompile_extend()
 
     def target_verify_logits_output_modes(self) -> tuple[LogitsOutputMode, ...]:
         # TpuBlockSpecWorker.verify_top_k_width reads the same negotiated width.
@@ -77,6 +104,13 @@ class TpuBlockSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
             self._precompile_draft_append_kv_verify()
         if runs_draft_prompt_pass(disagg_mode):
             self._precompile_draft_append_kv_extend()
+        if isinstance(self.model_runner.model, LingV3ForCausalLMDSparkMLA):
+            # The draft backend caches its own copy of what the target's
+            # _warmup_rpa_distributions fills. Other drafts keep their boot time.
+            for num_live in range(1, self.model_runner.max_running_requests + 1):
+                draft_attn_backend.warmup_distributions(
+                    num_live, self.model_runner.device
+                )
         queue = current_warmup_queue()
         if pending and queue is not None:
             # Async block warmups compile with the target's (shared under SPMD);

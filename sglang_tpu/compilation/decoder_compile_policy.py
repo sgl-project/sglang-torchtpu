@@ -2832,6 +2832,8 @@ class Glm5NextVLDecoderTpuCompilePolicy(Qwen3VLDecoderTpuCompilePolicy):
     """
 
     spmd_safe = True
+    # Names the model in startup rejections.
+    model_label = "GLM-5.3-Flash"
 
     def install(self) -> bool:
         if self.model_runner is None:
@@ -2840,12 +2842,12 @@ class Glm5NextVLDecoderTpuCompilePolicy(Qwen3VLDecoderTpuCompilePolicy):
         parallel = get_parallel()
         if parallel.pp_size > 1:
             raise ValueError(
-                "GLM-5.3-Flash's multimodal model does not support "
+                f"{self.model_label}'s multimodal model does not support "
                 "pipeline parallelism with --enable-torch-compile on TPU yet."
             )
         if self._cp_strategy is not None:
             raise NotImplementedError(
-                "GLM-5.3-Flash's multimodal model does not support prefill "
+                f"{self.model_label}'s multimodal model does not support prefill "
                 "context parallelism with --enable-torch-compile on TPU yet."
             )
         input_scattered_enabled = bool(
@@ -2858,7 +2860,7 @@ class Glm5NextVLDecoderTpuCompilePolicy(Qwen3VLDecoderTpuCompilePolicy):
         )
         if input_scattered_enabled and parallel.attn_tp_size != parallel.tp_size:
             raise NotImplementedError(
-                "GLM-5.3-Flash's multimodal model requires "
+                f"{self.model_label}'s multimodal model requires "
                 "attn_tp_size == tp_size when --enable-attn-tp-input-scattered "
                 "is enabled on TPU."
             )
@@ -3090,4 +3092,93 @@ class Glm5NextVLDecoderTpuCompilePolicy(Qwen3VLDecoderTpuCompilePolicy):
             phase="mm_embed_placement",
             duration_seconds=elapsed,
             input_variant="device_scatter" if on_device else "host_placement",
+        )
+
+
+class LingCSAVLDecoderTpuCompilePolicy(Glm5NextVLDecoderTpuCompilePolicy):
+    """Ling-3.3's multimodal decoder: 63 KDA and 9 pooled sparse MLA layers.
+
+    The compile boundary, graph inputs and eager prompt embedding are those of
+    GLM-5.3-Flash. The wrapper embeds every prompt outside the graph, so EXTEND
+    has only the input_embeds program.
+    """
+
+    model_label = "Ling-3.3"
+
+    def install(self) -> bool:
+        installed = super().install()
+        if installed and self._uses_input_embeds(self.owner):
+            self._pin_extend_logits_output_mode()
+        return installed
+
+    def _pin_extend_logits_output_mode(self) -> None:
+        """Run every EXTEND in the logits mode _extend_logits_output_modes warms.
+
+        The runner picks the mode after prepare_forward_batch, right before the
+        wrapper's forward, so the pin has to sit on that forward.
+        """
+        outer = self.model_runner.model
+        forward = outer.forward
+
+        @functools.wraps(forward)
+        def pinned(input_ids, positions, forward_batch, *args, **kwargs):
+            mode = forward_batch.forward_mode
+            if mode.is_extend() and not mode.is_target_verify():
+                forward_batch.logits_output_mode = LogitsOutputMode.FULL_VOCAB
+            return forward(input_ids, positions, forward_batch, *args, **kwargs)
+
+        outer.forward = pinned
+
+    def precompile(self) -> list[PendingCall]:
+        pending = super().precompile()
+        pending.append(PendingCall(self._warmup_rpa_distributions))
+        return pending
+
+    def _warmup_rpa_distributions(self) -> None:
+        """Fill both attention backends' distribution caches for every live batch size.
+
+        The base policy's host warmup asks the hybrid wrapper, which has no such
+        cache, and one count is not enough: serving compiled a copy for new counts.
+        """
+        runner = self.model_runner
+        sparse = runner.attn_backend.full_attn_backend
+        kda = runner.attn_backend.linear_attn_backend
+        # Serving keys use tensor.device (tpu:0), not the runner's "tpu".
+        device = torch.empty(0, device=runner.device).device
+        for num_live in range(1, runner.max_running_requests + 1):
+            sparse.warmup_distributions(num_live, device)
+            for is_decode in (False, True):
+                kda._get_distribution(is_decode, num_live, device)
+
+    def _extend_serving_variants(self) -> tuple[str, ...]:
+        if not self._uses_input_embeds(self.owner):
+            return super()._extend_serving_variants()
+        return ("text_only",)
+
+    def _precompile_mm_embed_placement(self) -> None:
+        super()._precompile_mm_embed_placement()
+        self._precompile_vision_projection()
+
+    def _precompile_vision_projection(self) -> None:
+        """Warm the eager vision-to-text projection at every encoder bucket."""
+        from sglang_tpu.graph_runner.vit_tpu_compile_runner import (
+            Qwen3VLVisionTpuCompilePolicy,
+        )
+
+        outer = self.model_runner.model
+        merge_unit = outer.visual.spatial_merge_size**2
+        # The decoder warms before the encoder publishes its buckets.
+        buckets = Qwen3VLVisionTpuCompilePolicy(outer.visual).resolve_patch_buckets()
+        start = time.perf_counter()
+        with torch.no_grad():
+            for patches in buckets:
+                rows = patches // merge_unit
+                outer.project_vision_embeds(
+                    torch.zeros((rows, outer.vision_out_dim), dtype=outer.visual.dtype),
+                    padded_rows=rows,
+                )
+        self._record_compile_step(
+            phase="vision_projection",
+            duration_seconds=time.perf_counter() - start,
+            input_variant="host_placement",
         )

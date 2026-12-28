@@ -91,6 +91,14 @@ def _bailing_vl_decoder_policy() -> type[CompilePolicy]:
     return BailingVLDecoderTpuCompilePolicy
 
 
+def _ling_csa_vl_decoder_policy() -> type[CompilePolicy]:
+    from sglang_tpu.compilation.decoder_compile_policy import (
+        LingCSAVLDecoderTpuCompilePolicy,
+    )
+
+    return LingCSAVLDecoderTpuCompilePolicy
+
+
 def _deepseek_v4_decoder_policy() -> type[CompilePolicy]:
     from sglang_tpu.models.deepseek_v41.compile_policy import (
         DeepseekV4DecoderTpuCompilePolicy,
@@ -173,6 +181,13 @@ CORE_COMPILE_BOUNDARIES: tuple[_CoreCompileBoundary, ...] = (
         module="sglang.srt.models.bailing_mm_v3",
         class_name="BailingMoeV3VLModel",
         policy=_bailing_vl_decoder_policy,
+    ),
+    # Ling-3.3's VL decoder: sparse MLA over pooled index keys plus KDA, compiled
+    # as GLM-5.3-Flash's hybrid decoder is.
+    _CoreCompileBoundary(
+        module="sglang.srt.models.bailing_mm_v3",
+        class_name="LingCSAVLModel",
+        policy=_ling_csa_vl_decoder_policy,
     ),
     # DeepSeek-V4 and V4.1 share this class. The policy pads like the generic
     # whole-model fallback, then stages host Engram rows (Engram models) and,

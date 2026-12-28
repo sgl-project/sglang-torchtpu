@@ -36,6 +36,7 @@ from sglang.srt.configs.ernie55 import (
     to_nextn_draft_config,
 )
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
+from sglang.srt.configs.ling import LingSparseConfig, resolve_ling_sparse_config
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -196,7 +197,27 @@ def _hf_attr(config, name):
     return getattr(config, name, None)
 
 
+_LING_V3_ARCHS = (
+    "BailingMoeV3ForCausalLM",
+    "BailingMoeV3VLForConditionalGeneration",
+)
+
+
+def is_ling_csa(config) -> bool:
+    """Ling-3.3: DSA over index keys pooled index_compress_ratio tokens at a time.
+
+    Ling-3.0 shares the architectures but has no indexer.
+    """
+    return (
+        _hf_arch(config) in _LING_V3_ARCHS
+        and _hf_attr(config, "index_topk") is not None
+        and (_hf_attr(config, "index_compress_ratio") or 1) > 1
+    )
+
+
 def is_deepseek_dsa(config) -> bool:
+    if is_ling_csa(config):
+        return True
     return (
         _hf_arch(config)
         in (
@@ -314,7 +335,11 @@ def uses_kda_attention(config) -> bool:
 
 
 def is_dspark_draft(config) -> bool:
-    return _hf_arch(config) in ("DSparkDraftModel", "DSparkMiniMaxDraftModel")
+    return _hf_arch(config) in (
+        "DSparkDraftModel",
+        "DSparkMiniMaxDraftModel",
+        "LingV3ForCausalLMDSparkMLA",
+    )
 
 
 # The decision_config.json attention mode whose full-attention layers read the whole prompt.
@@ -1157,6 +1182,22 @@ class ModelConfig:
     def _config_draft_model(self):
         is_draft_model = self.is_draft_model
 
+        if is_draft_model and self.speculative_algorithm in (None, "DSPARK"):
+            from sglang.srt.speculative.dspark_components.dspark_config import (
+                resolve_namespaced_dspark_draft_config,
+            )
+
+            projected = resolve_namespaced_dspark_draft_config(self.hf_config)
+            if projected is not None:
+                self.hf_config = self.hf_text_config = projected
+                if projected.dspark_config.get("quantization_config"):
+                    raise ValueError(
+                        "Quantized namespaced DSpark drafts are unsupported."
+                    )
+                if not self.is_draft_quantization_explicit:
+                    # The draft is unquantized; do not inherit the target's format.
+                    self.quantization = None
+
         from sglang.srt.configs.dots3 import Dots3Config
 
         if is_draft_model and isinstance(self.hf_text_config, Dots3Config):
@@ -1428,6 +1469,11 @@ class ModelConfig:
         ]
 
     @cached_property
+    def ling_sparse_config(self) -> Optional[LingSparseConfig]:
+        # Each runner owns the final config after CLI overrides and draft conversion.
+        return resolve_ling_sparse_config(self.hf_config)
+
+    @cached_property
     def linear_attn_registry_result(self) -> Any:
         return get_linear_attn_config(self.hf_config)
 
@@ -1693,6 +1739,7 @@ class ModelConfig:
         elif (
             "BailingMoeV3ForCausalLM" in self.hf_config.architectures
             or "BailingMoeV3VLForConditionalGeneration" in self.hf_config.architectures
+            or "LingV3ForCausalLMDSparkMLA" in self.hf_config.architectures
         ):
             self.head_dim = 128
             self.attention_arch = AttentionArch.MLA
@@ -1705,6 +1752,11 @@ class ModelConfig:
             self.v_head_dim = self.hf_text_config.v_head_dim
             self.qk_nope_head_dim = self.hf_text_config.qk_nope_head_dim
             self.scaling = 1 / math.sqrt(self.qk_nope_head_dim + self.qk_rope_head_dim)
+            self.index_head_dim = (
+                get_dsa_index_head_dim(self.hf_text_config)
+                if is_deepseek_dsa(self.hf_text_config)
+                else None
+            )
         elif (
             "SarvamMLAForCausalLM" in self.hf_config.architectures
             or "Glm5NextForConditionalGeneration" in self.hf_config.architectures

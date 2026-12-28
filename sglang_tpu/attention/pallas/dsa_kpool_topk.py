@@ -36,8 +36,6 @@ from sglang_tpu.attention.pallas.kpool_compress import (
     compress_and_store,
     supports_page_size,
 )
-from sglang_tpu.dsv4.streamindex_topk import KVLayout, streamindex_topk
-from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +79,9 @@ def hadamard_rotate(x: jax.Array) -> jax.Array:
     ) * (d**-0.5)
 
 
-def quantize_ue8m0(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+def quantize_ue8m0(
+    x: jax.Array, *, exact_scale: bool = False
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Per-row FP8 e4m3 with a power-of-two scale over the last axis.
 
     Returns (fp8 values, f32 scale [..., 1], u8 scale exponent byte [..., 1]),
@@ -89,6 +89,15 @@ def quantize_ue8m0(x: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
     scale = 2 ** ceil(log2(amax / 448)).
     """
     xf = x.astype(jnp.float32)
+    if exact_scale:
+        # log2 and exp2 can move a power-of-two boundary (or an FP8 tie).
+        # Preserve the existing GLM rounding unless exact scaling is requested.
+        from sglang_tpu.attention.pallas.dsa_key_store import _ue8m0_quantize
+
+        q, exponent = _ue8m0_quantize(xf, amax_floor=_AMAX_FLOOR)
+        biased = exponent + 127
+        scale = jax.lax.bitcast_convert_type(biased << 23, jnp.float32)
+        return q, scale, biased.astype(jnp.uint8)
     amax = jnp.maximum(jnp.max(jnp.abs(xf), axis=-1, keepdims=True), _AMAX_FLOOR)
     exponent = jnp.ceil(jnp.log2(amax / _FP8_MAX))
     scale = jnp.exp2(exponent)
@@ -287,9 +296,11 @@ def pooled_record_bytes(head_dim: int) -> int:
     return _align(key_bytes + key_bytes // _LANE_BYTES, _LANE_BYTES)
 
 
-def _pool_records(compressed: jax.Array, record_bytes: int) -> jax.Array:
-    """GLM-5.2 index-key records: FP8 key bytes in whole lanes, scale byte, zeros."""
-    k_fp8, _, k_scale_byte = quantize_ue8m0(compressed)
+def _pool_records(
+    compressed: jax.Array, record_bytes: int, *, exact_scale: bool = False
+) -> jax.Array:
+    """Index-key records: FP8 key bytes in whole lanes, scale byte, zeros."""
+    k_fp8, _, k_scale_byte = quantize_ue8m0(compressed, exact_scale=exact_scale)
     key_bytes = jax.lax.bitcast_convert_type(k_fp8, jnp.uint8)
     head_dim = key_bytes.shape[-1]
     key_lanes = _align(head_dim, _LANE_BYTES)
@@ -309,9 +320,35 @@ def compress_pools(keys: jax.Array, gates: jax.Array, ape: jax.Array) -> jax.Arr
 
 
 def _round_bf16(x: jax.Array) -> jax.Array:
-    # XLA's excess-precision pass may drop an f32->bf16->f32 convert pair;
-    # reduce_precision is always honored.
+    # Preserve GLM's existing rounding. Ling needs its rounding to survive
+    # even when the compiler fuses this reduction with its neighbors.
     return jax.lax.reduce_precision(x, exponent_bits=8, mantissa_bits=7)
+
+
+def round_bf16_exact(x: jax.Array) -> jax.Array:
+    """Round finite FP32 activations to nearest-even BF16, returning FP32.
+
+    The TorchTPU compiled path can elide both a pair of casts and a
+    ``reduce_precision`` at an internal fusion boundary. Keep the rounding
+    in integer dataflow: bias by half a BF16 ULP minus one, adding one on
+    odd retained words so a halfway value always rounds to the even one.
+    """
+    bits = jax.lax.bitcast_convert_type(x, jnp.uint32)
+    odd = (bits >> 16) & 1
+    rounded = (bits + jnp.uint32(0x7FFF) + odd) & jnp.uint32(0xFFFF0000)
+    return jax.lax.bitcast_convert_type(rounded, jnp.float32)
+
+
+def store_raw_rows(raw_cache, key, gate, req, page, slot, owned, num_seqs):
+    """Store the new key/gate pairs, with one page run per (request, page)."""
+    num_tokens = key.shape[0]
+    num_raw, page_size, raw_dim = raw_cache.shape
+    raw = jnp.concatenate([key, gate], axis=-1).astype(raw_cache.dtype)
+    if _should_use_page_write(num_tokens, num_seqs, num_raw, page_size, raw_dim):
+        # One run per full page and at most two partial pages per request.
+        max_runs = num_tokens // page_size + 2 * num_seqs
+        return _write_raw_pages(raw_cache, raw, req, page, slot, owned, max_runs)
+    return raw_cache.at[page, slot].set(raw, mode="drop")
 
 
 def store_pooled_keys(
@@ -381,15 +418,7 @@ def store_pooled_keys(
     )
     # 1. Raw key | gate records of this step's tokens.
     page, slot = _raw_page_slot(req, pos, valid=owned, **raw_loc)
-    raw = jnp.concatenate([key, gate], axis=-1).astype(raw_cache.dtype)
-    # Runs: a page per page_size tokens and two partial pages per request.
-    max_runs = num_tokens // page_size + 2 * num_seqs
-    if _should_use_page_write(
-        num_tokens, num_seqs, num_raw, page_size, raw_cache.shape[2]
-    ):
-        raw_cache = _write_raw_pages(raw_cache, raw, req, page, slot, owned, max_runs)
-    else:
-        raw_cache = raw_cache.at[page, slot].set(raw, mode="drop")
+    raw_cache = store_raw_rows(raw_cache, key, gate, req, page, slot, owned, num_seqs)
 
     # 2. Compress the pools this step closes, reading the cache just written.
     fused = (
@@ -464,9 +493,15 @@ def kpool_score_step(
     decode_query_size: int = 1,
     row_start: jax.Array | None = None,  # i32[1]; first scored row (token split)
     row_count: int = 0,
+    strict_numerics: bool = False,
+    page_table_in_hbm: bool = False,
 ) -> jax.Array:
     """Score queries against an already-populated unsharded ``pooled_cache``
     and return expanded token rows (or picked pools when ``row_count > 0``)."""
+    # Keep pure JAX cache/packing helpers usable without the serving runtime.
+    from sglang_tpu.dsv4.streamindex_topk import KVLayout, streamindex_topk
+    from sglang_tpu.envs import envs as tpu_envs
+
     num_tokens = query.shape[0]
     pool_page_size = pooled_cache.shape[1] * pooled_cache.shape[2]
     num_seqs = kv_lens.shape[0]
@@ -487,8 +522,10 @@ def kpool_score_step(
         ((0, 0), (0, pool_pages - pages_per_seq)),
     ).reshape(-1)
     # Upstream rotates the bf16 query (rotate_activation) before quantizing.
-    query = hadamard_rotate(query).astype(jnp.bfloat16)
-    q_fp8, q_scale, _ = quantize_ue8m0(query)
+    query = hadamard_rotate(query)
+    # Make the BF16 rounding explicit when the indexer requires FP32 scoring.
+    query = round_bf16_exact(query) if strict_numerics else query.astype(jnp.bfloat16)
+    q_fp8, q_scale, _ = quantize_ue8m0(query, exact_scale=strict_numerics)
     w = head_weights.astype(jnp.float32) * q_scale[..., 0] * weight_scale  # [T, H]
     n_pick = topk // kpool
     # A token split window scores few rows; the kernel takes no row chunks
@@ -517,8 +554,10 @@ def kpool_score_step(
         decode_query_size=decode_query_size,
         enable_early_exit=False,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
-        # GLM-5.3-Flash only; the DeepSeek-V4.1 indexer keeps the prefetched table.
-        page_table_in_hbm=tpu_envs.SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM.get(),
+        allow_bf16_reduction=not strict_numerics,
+        page_table_in_hbm=(
+            page_table_in_hbm or tpu_envs.SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM.get()
+        ),
         chunk_tokens=_CHUNK_TOKENS if chunked else None,
         overlap_chunks=False,
         **(

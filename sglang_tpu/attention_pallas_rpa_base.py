@@ -361,6 +361,7 @@ class InvokeKernelFn(Protocol):
         rel_r=None,
         rel_proj=None,
         token_sink=None,
+        sliding_window_from_block: bool = False,
     ) -> tuple: ...
 
 
@@ -400,6 +401,8 @@ class RpaKernelSpec:
     # Whether the kernel consumes a learned relative-position bias
     # (``rel_r``/``rel_proj``) and per-token sinks (``token_sink``).
     supports_rel_bias: bool = False
+    # Whether every row of a query block can share the first row's sliding window.
+    supports_sliding_window_from_block: bool = False
 
 
 # torch custom ops are process-global; cache one per op_name so repeated backend
@@ -549,6 +552,7 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
         rel_proj: jax.Array | None = None,
         token_sink: jax.Array | None = None,
         layer_idx: jax.Array | None = None,
+        sliding_window_from_block: bool = False,
     ) -> tuple[jax.Array, jax.Array]:
         if not spec.supports_attention_sink and attention_sink is not None:
             raise NotImplementedError(f"{op_name} does not support attention sinks")
@@ -563,6 +567,13 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
                 "rel_proj": rel_proj,
                 "token_sink": token_sink,
             }
+        window_options = {}
+        if sliding_window_from_block:
+            if not spec.supports_sliding_window_from_block:
+                raise NotImplementedError(
+                    f"{op_name} does not support a sliding window shared by the block"
+                )
+            window_options = {"sliding_window_from_block": True}
         kv_cache_flat = kv_cache_fused
         if layer_idx is not None:
             num_blocks, layer_num = kv_cache_fused.shape[:2]
@@ -600,6 +611,7 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
             use_causal_mask=use_causal_mask,
             **hint_options,
             **rel_options,
+            **window_options,
         )
         return output, updated.reshape(kv_cache_fused.shape)
 
@@ -611,7 +623,8 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
         # 15=decode_query_size, 17=use_causal_mask. 16=prefill_kv_tile_hint,
         # 18-20=rel_r/rel_proj/token_sink and 21=layer_idx are traced; a traced
         # layer_idx lets every layer share one program.
-        static_argnums=(10, 11, 12, 13, 14, 15, 17),
+        # 22=sliding_window_from_block is static.
+        static_argnums=(10, 11, 12, 13, 14, 15, 17, 22),
         donate_argnums=(3,),
         input_output_aliases={3: 1},
         warn_deprecated=False,
@@ -645,6 +658,7 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
         rel_proj: torch.Tensor | None = None,
         token_sink: torch.Tensor | None = None,
         layer_idx: torch.Tensor | None = None,
+        sliding_window_from_block: bool = False,
     ) -> torch.Tensor:
         with tpu_info_for_cpu_export():
             output, _updated_kv = jax_kernel(
@@ -670,6 +684,7 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
                 rel_proj,
                 token_sink,
                 layer_idx,
+                sliding_window_from_block,
             )
         return output
 
@@ -2166,6 +2181,11 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             md.decode_query_size,
             use_causal_mask=a.use_causal_mask,
             **(a.rel or {}),
+            **(
+                {"sliding_window_from_block": True}
+                if getattr(a.layer, "sliding_window_from_block", False)
+                else {}
+            ),
             layer_idx=a.kv_layer_idx,
         )
 

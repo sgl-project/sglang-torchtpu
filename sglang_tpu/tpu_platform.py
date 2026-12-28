@@ -993,7 +993,7 @@ def _load_hf_config(cfg):
 def _validate_dsa(server_args, hf_config) -> None:
     """Reject the sparse-attention (DSA) setups that TPU cannot serve correctly."""
     from sglang.srt.arg_groups.overrides import resolving_view
-    from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.configs.model_config import is_deepseek_dsa, is_ling_csa
 
     if hf_config is None:
         return
@@ -1006,6 +1006,28 @@ def _validate_dsa(server_args, hf_config) -> None:
             "Sparse attention (DSA) on TPU needs --attention-backend "
             f"pallas_tpu_mla_sparse, got {cfg.attention_backend!r}."
         )
+    if is_ling_csa(hf_config):
+        for backend in (cfg.prefill_attention_backend, cfg.decode_attention_backend):
+            if backend is not None and backend != cfg.attention_backend:
+                raise ValueError(
+                    "Ling CSA on TPU needs pallas_tpu_mla_sparse for both prefill "
+                    f"and decode, got {backend!r}."
+                )
+        # The split pool packs 4 records of 4 tokens per row. StreamIndex also
+        # needs whole pages per 1024-pool tile; e.g. 48 tokens would yield a
+        # 1020-pool tile, not aligned to its 128 lanes. This runs before defaults.
+        page_size = _DEFAULT_PAGE_SIZE if cfg.page_size is None else cfg.page_size
+        supported_page_sizes = (16, 32, 64, 128, 256)
+        if page_size not in supported_page_sizes:
+            raise ValueError(
+                f"Ling CSA on TPU needs --page-size in {supported_page_sizes}, "
+                f"got {page_size}."
+            )
+        if cfg.kv_cache_dtype not in ("auto", "fp8_e4m3"):
+            raise ValueError(
+                "Ling CSA on TPU needs --kv-cache-dtype fp8_e4m3, "
+                f"got {cfg.kv_cache_dtype!r}."
+            )
     # With these two settings the GPU indexer always keeps the first
     # index_init_tokens and the last index_local_tokens positions. The TPU
     # top-k kernel cannot do that yet, and ignoring them would change the

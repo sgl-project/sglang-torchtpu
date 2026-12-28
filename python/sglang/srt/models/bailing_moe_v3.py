@@ -20,6 +20,10 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
+from sglang.srt.configs.ling import (
+    prepare_ling_rope_scaling,
+    resolve_ling_sparse_config,
+)
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import deep_gemm_wrapper
@@ -65,6 +69,9 @@ from sglang.srt.layers.quantization.int8_utils import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.rotary_embedding.bailing_mrope import (
+    TableFreeBailingMRotaryEmbedding,
+)
 from sglang.srt.layers.utils import PPMissingLayer
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.utils.layer_list import make_pp_layers
@@ -76,6 +83,9 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
+)
+from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+    mla_absorbed_weight_layout,
 )
 from sglang.srt.models.deepseek_common.utils import (
     _is_cpu,
@@ -144,6 +154,12 @@ class DsV3MLA(DeepseekV2AttentionMLA):
         alt_stream: Optional[torch.cuda.Stream] = None,
         skip_rope: bool = False,
     ) -> None:
+        self_attn_rope = rope_scaling
+        use_csa = resolve_ling_sparse_config(config) is not None
+        if use_csa:
+            # The MLA parent retags its dict in place; keep the config's intact.
+            self_attn_rope = prepare_ling_rope_scaling(rope_scaling)
+            rope_scaling = dict(self_attn_rope)
         super().__init__(
             config,
             hidden_size,
@@ -161,8 +177,9 @@ class DsV3MLA(DeepseekV2AttentionMLA):
             layer_id,
             prefix,
             alt_stream,
-            skip_rope,
+            skip_rope or use_csa,
         )
+        self.use_csa = use_csa
         self.gated_attention_proj_granularity_type = getattr(
             config, "gated_attention_proj_granularity_type", None
         )
@@ -187,7 +204,10 @@ class DsV3MLA(DeepseekV2AttentionMLA):
         else:
             self.g_proj = None
 
-        if "mrope_section" in rope_scaling and rope_scaling.get("video_rope", False):
+        if use_csa:
+            self.use_deepseek_yarn_rope = False
+            self.rotary_emb = self._build_csa_rotary(config, rope_theta, self_attn_rope)
+        elif "mrope_section" in rope_scaling and rope_scaling.get("video_rope", False):
             rope_scaling["rope_type"] = "default"
             self.rotary_emb = get_rope(
                 qk_rope_head_dim,
@@ -197,6 +217,31 @@ class DsV3MLA(DeepseekV2AttentionMLA):
                 rope_scaling=rope_scaling,
                 is_neox_style=not getattr(config, "rope_interleave", True),
             )
+
+    def _build_indexer(self, config: PretrainedConfig, **indexer_kwargs) -> nn.Module:
+        sparse = resolve_ling_sparse_config(config)
+        if sparse is None:
+            return super()._build_indexer(config, **indexer_kwargs)
+        from sglang.srt.layers.attention.ling.csa_indexer import LingCSAIndexer
+
+        # The pair layout and the rope of the index keys come from the sparse config.
+        for name in ("skip_rope", "is_neox_style", "alt_stream"):
+            indexer_kwargs.pop(name)
+        return LingCSAIndexer(**indexer_kwargs, ling_sparse_config=sparse)
+
+    def _build_csa_rotary(
+        self, config: PretrainedConfig, rope_theta: float, rope_scaling: Dict[str, Any]
+    ) -> nn.Module:
+        if rope_scaling.get("factor", 1) != 1 or not rope_scaling.get("video_rope"):
+            raise ValueError(
+                f"Ling CSA requires an unscaled video_rope, got {rope_scaling}"
+            )
+        return TableFreeBailingMRotaryEmbedding(
+            self.qk_rope_head_dim,
+            rope_theta,
+            rope_scaling["mrope_section"],
+            is_neox_style=not getattr(config, "rope_interleave", True),
+        )
 
     def forward(
         self,
@@ -213,9 +258,13 @@ class DsV3MLA(DeepseekV2AttentionMLA):
             zero_allocator=zero_allocator,
             llama_4_scaling=llama_4_scaling,
         )
-        gate = self._forward_gated(hidden_states)
-        s = (s[0], s[1], s[2], s[3] + (gate,))
-        return self.forward_core(s)
+        if s[3] is not None:
+            gate = self._forward_gated(hidden_states)
+            s = (s[0], s[1], s[2], s[3] + (gate,))
+        output = self.forward_core(s)
+        # With an indexer the core also returns its selection for the next layer,
+        # but every pooled sparse layer selects its own.
+        return output[0] if isinstance(output, tuple) else output
 
     def _forward_gated(self, hidden_states: torch.Tensor):
         if self.g_proj:
@@ -289,6 +338,21 @@ def is_pp_missing_parameter(
     if isinstance(model, PPMissingLayer):
         return True
     return False
+
+
+def join_split_kv_b_proj(
+    config: PretrainedConfig, name: str, w_kc: torch.Tensor, w_vc: torch.Tensor
+) -> torch.Tensor:
+    """kv_b_proj.weight from per-head K [H, k, rank] and transposed V [H, rank, v]."""
+    heads, rank = config.num_attention_heads, config.kv_lora_rank
+    if (
+        w_kc.shape != (heads, config.qk_nope_head_dim, rank)
+        or w_vc.shape != (heads, rank, config.v_head_dim)
+        or w_kc.dtype != w_vc.dtype
+        or w_kc.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+    ):
+        raise ValueError(f"Invalid Ling split MLA projections for {name}")
+    return torch.cat((w_kc, w_vc.transpose(1, 2)), dim=1).flatten(0, 1)
 
 
 class BailingMLP(nn.Module):
@@ -1686,12 +1750,9 @@ class BailingMoeV3ForCausalLM(nn.Module):
                 0, (-1, self_attn.qk_nope_head_dim + self_attn.v_head_dim)
             ).split([self_attn.qk_nope_head_dim, self_attn.v_head_dim], dim=1)
             if not use_deep_gemm_bmm:
-                self_attn.w_kc = bind_or_assign(
-                    self_attn.w_kc, w_kc.transpose(1, 2).contiguous().transpose(1, 2)
-                )
-                self_attn.w_vc = bind_or_assign(
-                    self_attn.w_vc, w_vc.contiguous().transpose(1, 2)
-                )
+                w_kc, w_vc = mla_absorbed_weight_layout(w_kc, w_vc)
+                self_attn.w_kc = bind_or_assign(self_attn.w_kc, w_kc)
+                self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc)
                 if (
                     hasattr(self_attn.kv_b_proj, "weight_scale")
                     and self_attn.w_scale is None
@@ -1880,6 +1941,16 @@ class BailingMoeV3ForCausalLM(nn.Module):
             nextn_layer_prefix = f"model.layers.{nextn_layer_id}"
 
         params_dict = dict(self.named_parameters())
+        from sglang.srt.model_loader.ling_csa_weights import LingCSAWeightCoverage
+
+        csa_coverage = LingCSAWeightCoverage(
+            self.config,
+            params_dict,
+            start_layer=getattr(self.model, "start_layer", 0),
+            end_layer=getattr(self.model, "end_layer", self.config.num_hidden_layers),
+            quantization=getattr(self.quant_config, "get_name", lambda: None)(),
+        )
+        split_kv: Dict[str, Dict[str, torch.Tensor]] = {}
         loaded_params: Set[str] = set()
         weight_names = []
         fuse_qkv_a_proj = hasattr(self.config, "q_lora_rank") and (
@@ -1920,7 +1991,33 @@ class BailingMoeV3ForCausalLM(nn.Module):
                     f"mlp.experts.{self.config.num_experts}",
                 )
 
+            if csa_coverage.use_csa and name.endswith(
+                (".attention.w_kc", ".attention.w_vc")
+            ):
+                # Interleave the separate K and V projections by head before
+                # the TP loader shards kv_b_proj.
+                prefix, part = name.rsplit(".", 1)
+                name = prefix + ".kv_b_proj.weight"
+                if not self.model.start_layer <= layer_idx < self.model.end_layer:
+                    continue
+                pair = split_kv.setdefault(name, {})
+                if part in pair or name in loaded_params:
+                    raise ValueError(f"Duplicate Ling MLA projection for {name}")
+                pair[part] = loaded_weight
+                if len(pair) < 2:
+                    continue
+                loaded_weight = join_split_kv_b_proj(
+                    self.config, name, **split_kv.pop(name)
+                )
+
             weight_names.append(name)
+            if csa_coverage.validate(name, loaded_weight):
+                param = params_dict[name]
+                weight_loader = getattr(param, "weight_loader", default_weight_loader)
+                weight_loader(param, loaded_weight)
+                csa_coverage.record(name, loaded_weight)
+                loaded_params.add(name)
+                continue
 
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
@@ -2064,6 +2161,19 @@ class BailingMoeV3ForCausalLM(nn.Module):
                         )
                         weight_loader(param, loaded_weight)
             loaded_params.add(name)
+        csa_coverage.finish()
+        if csa_coverage.use_csa:
+            pending = set(split_kv) | set(cached_a_proj or {})
+            missing = {
+                key
+                for key in params_dict
+                if key.endswith(".attention.kv_b_proj.weight")
+                and key not in loaded_params
+            }
+            if pending or missing:
+                raise ValueError(
+                    f"Incomplete Ling MLA projections: {sorted(pending | missing)}"
+                )
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
 
         return loaded_params

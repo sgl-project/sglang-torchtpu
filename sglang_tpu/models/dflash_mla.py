@@ -105,26 +105,7 @@ class DFlashMLAAttention(nn.Module):
             total_num_heads * self.v_head_dim, hidden_size, bias=False, prefix="o_proj"
         )
 
-        rope_theta, rope_scaling = get_rope_config(config)
-        rope_type = (
-            rope_scaling.get("rope_type", rope_scaling.get("type"))
-            if rope_scaling
-            else None
-        )
-        if rope_type in (None, "default"):
-            rope_scaling = None
-        self.scaling = self.head_dim**-0.5
-        if rope_scaling is not None:
-            rope_scaling = dict(rope_scaling, rope_type="deepseek_yarn")
-            self.scaling = compute_mla_mscale_scaling(rope_scaling, self.scaling)
-        self.rotary_emb = get_rope(
-            self.qk_rope_head_dim,
-            rotary_dim=self.qk_rope_head_dim,
-            max_position=int(config.max_position_embeddings),
-            base=rope_theta,
-            rope_scaling=rope_scaling,
-            is_neox_style=not bool(getattr(config, "rope_interleave", True)),
-        )
+        self.rotary_emb, self.scaling = self._build_rotary(config)
         self.sliding_window_size, self.attn_type = _get_dflash_layer_attention_params(
             config, layer_id
         )
@@ -138,6 +119,30 @@ class DFlashMLAAttention(nn.Module):
             sliding_window_size=self.sliding_window_size,
             attn_type=self.attn_type,
         )
+
+    def _build_rotary(self, config) -> tuple[nn.Module, float]:
+        """The rope over qk_rope_head_dim and the softmax scale."""
+        rope_theta, rope_scaling = get_rope_config(config)
+        rope_type = (
+            rope_scaling.get("rope_type", rope_scaling.get("type"))
+            if rope_scaling
+            else None
+        )
+        if rope_type in (None, "default"):
+            rope_scaling = None
+        scaling = self.head_dim**-0.5
+        if rope_scaling is not None:
+            rope_scaling = dict(rope_scaling, rope_type="deepseek_yarn")
+            scaling = compute_mla_mscale_scaling(rope_scaling, scaling)
+        rotary_emb = get_rope(
+            self.qk_rope_head_dim,
+            rotary_dim=self.qk_rope_head_dim,
+            max_position=int(config.max_position_embeddings),
+            base=rope_theta,
+            rope_scaling=rope_scaling,
+            is_neox_style=not bool(getattr(config, "rope_interleave", True)),
+        )
+        return rotary_emb, scaling
 
     def _project_q(self, hidden_states: torch.Tensor):
         if self.q_lora_rank is not None:
@@ -184,8 +189,15 @@ class DFlashMLAAttention(nn.Module):
             v.reshape(-1, self.num_kv_heads * self.v_head_dim),
             forward_batch,
         )
-        output, _ = self.o_proj(attn_output)
+        output, _ = self.o_proj(self._gate_output(attn_output, hidden_states))
         return output
+
+    def _gate_output(
+        self, attn_output: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        """Applied to the [n, h * v_head_dim] output before o_proj; none by default."""
+        del hidden_states
+        return attn_output
 
     def project_context_kv_rotated(
         self, positions: torch.Tensor, hidden_states: torch.Tensor

@@ -152,6 +152,8 @@ class TestTpuFp8MoE(CustomTestCase):
             apply_router_weight_on_input=False,
             no_combine=False,
             swiglu_limit=None,
+            gemm1_alpha=None,
+            gemm1_clamp_limit=None,
         )
         method.block_quant = False
         hidden_states = torch.randn(2, 8, dtype=torch.bfloat16)
@@ -215,6 +217,8 @@ class TestTpuFp8MoE(CustomTestCase):
             apply_router_weight_on_input=False,
             no_combine=False,
             swiglu_limit=None,
+            gemm1_alpha=None,
+            gemm1_clamp_limit=None,
         )
         method.block_quant = False
         hidden_states = torch.randn(2, 8, dtype=torch.bfloat16)
@@ -271,6 +275,8 @@ class TestTpuFp8MoE(CustomTestCase):
             apply_router_weight_on_input=False,
             no_combine=False,
             swiglu_limit=7,
+            gemm1_alpha=None,
+            gemm1_clamp_limit=None,
         )
         method.block_quant = False
         hidden_states = torch.randn(2, 8, dtype=torch.bfloat16)

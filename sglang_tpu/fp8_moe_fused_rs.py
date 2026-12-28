@@ -20,7 +20,7 @@ from sglang_tpu.fused_rs_sequence_parallel import (
     prepare_fused_moe_sequence_parallel_input,
     prepare_tpu_fused_rs_post_expert_norm,
 )
-from sglang_tpu.moe.activation import pallas_moe_activation
+from sglang_tpu.moe.activation import clamped_silu_activation, pallas_moe_activation
 
 # Expert IDs cross the f32 routing psum in fused_rs/fused_moe.py exactly up to 2**24.
 _FUSED_RS_MAX_EXPERTS = 1 << 24
@@ -241,12 +241,14 @@ def apply_fp8_fused_rs(
     dispatch_output,
     activation: str,
     swiglu_limit: float | None = None,
+    gemm1_clamp_limit: float | None = None,
 ) -> StandardCombineInput:
     return _apply_fp8_fused_rs(
         layer=layer,
         dispatch_output=dispatch_output,
         activation=activation,
         swiglu_limit=swiglu_limit,
+        gemm1_clamp_limit=gemm1_clamp_limit,
         post_expert_norm_weight=get_tpu_fused_rs_post_expert_norm_weight(layer),
     )
 
@@ -257,12 +259,12 @@ def _apply_fp8_fused_rs(
     dispatch_output,
     activation: str,
     swiglu_limit: float | None = None,
+    gemm1_clamp_limit: float | None = None,
     post_expert_norm_weight: torch.Tensor | None = None,
 ) -> StandardCombineInput:
-    if swiglu_limit is not None:
-        if activation != "silu":
-            raise ValueError("TPU clamped MoE requires silu activation")
-        activation = f"silu_and_mul_clamp:{float(swiglu_limit)}"
+    activation = clamped_silu_activation(
+        activation, swiglu_limit=swiglu_limit, gemm1_clamp_limit=gemm1_clamp_limit
+    )
     activation = pallas_moe_activation(activation, layer)
     prepared_input = prepare_fused_moe_sequence_parallel_input(layer, dispatch_output)
     dispatch_output = prepared_input.dispatch_output

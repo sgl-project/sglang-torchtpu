@@ -19,7 +19,7 @@ def _hadamard128(value):
     return value
 
 
-def pool_rows(raw, ape):
+def pool_rows(raw, ape, *, output_dtype=jnp.bfloat16):
     """Pool a small aligned raw tile without expanding the live set."""
     pools = raw.shape[0] // 4
     raw = raw.astype(jnp.float32)
@@ -28,7 +28,7 @@ def pool_rows(raw, ape):
     scores -= jnp.max(scores, axis=1, keepdims=True)
     weight = jnp.exp(scores)
     weight /= jnp.sum(weight, axis=1, keepdims=True)
-    return jnp.sum(weight * keys, axis=1).astype(jnp.bfloat16)
+    return jnp.sum(weight * keys, axis=1).astype(output_dtype)
 
 
 def pack_pools(pooled):
