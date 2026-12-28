@@ -12,8 +12,8 @@ Why: On single-host TPU7x AgentX serving (e.g. Muse Spark Open 816B TP8/EP8
      Band-Pass step-time filter (lower batch floor ``B_lo``, upper predicted
      decode step-time ceiling ``T_hi`` with context-complementary admission and
      anti-cliff aging, fixed-duty Strategy Z prefill pacing, and decode-time
-     H2D gating) brings the gap well inside the ``<= 20%`` hard SLA and
-     ``<= 15%`` stretch target without new TPU kernels.
+     H2D gating) targets ``< 20%`` relative interactivity gap without new TPU
+     kernels.
 How: Registers opt-in ``HookType.AROUND`` wrappers when any
      ``SGLANG_TPU_SINGLEHOST_*`` flag is enabled (zero hooks registered by
      default or when ``SGLANG_TPU_SINGLEHOST_KILL_SWITCH=1``):
@@ -1051,22 +1051,22 @@ def _select_iso_candidates(
                 aged_entries.append((idx, age, req, t_after))
 
     # Anti-cliff aged handling:
-    # 1. If any aged request waits and cadence allows an aged admission:
-    #    - If an aged request fits within T_eff, let normal scoring admit it
-    #      (its age_ratio >= 1.0 naturally places it first without burning an
-    #      over-T_eff aged override).
-    #    - Else if an aged request fits within T_hard, admit strictly ONE aged
-    #      request (oldest first, tie-broken by lowest T_after, then queue index).
-    #    - Else (aged request exceeds T_hard), defer admission so running_batch
-    #      drains slightly instead of backfilling newcomers that starve it.
+    # Check the oldest aged request first (oldest age desc, lowest T_after asc,
+    # earliest queue index asc) so smaller aged requests cannot indefinitely
+    # starve an older long-context request:
+    # - If the oldest aged request fits within T_eff, let normal scoring admit
+    #   it without burning an over-T_eff aged override (its age_ratio >= 1.0
+    #   naturally prioritizes it).
+    # - Else if the oldest aged request fits within T_hard, admit strictly ONE
+    #   aged request (the oldest) with used_aged_override=True.
+    # - Else (oldest aged request exceeds T_hard), defer ALL admissions so
+    #   running_batch drains until it fits T_hard.
     if aged_entries and aged_cadence_ok:
-        aged_fitting_eff = [e for e in aged_entries if e[3] <= t_eff]
-        if not aged_fitting_eff:
-            aged_fitting_hard = [e for e in aged_entries if e[3] <= t_hard]
-            if aged_fitting_hard:
-                # Deterministic tie-break: oldest age desc, t_after asc, idx asc.
-                aged_fitting_hard.sort(key=lambda e: (-e[1], e[3], e[0]))
-                return [aged_fitting_hard[0][2]], True
+        aged_entries.sort(key=lambda e: (-e[1], e[3], e[0]))
+        _, _, oldest_req, oldest_t_after = aged_entries[0]
+        if oldest_t_after > t_eff:
+            if oldest_t_after <= t_hard:
+                return [oldest_req], True
             return [], False
 
     if t_curr >= t_eff:

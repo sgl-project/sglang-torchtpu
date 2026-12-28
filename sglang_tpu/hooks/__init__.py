@@ -651,31 +651,29 @@ def _chain_around(inner_hook, outer_hook):
 def _compose_around_hooks(
     hooks: list[tuple[str, object, HookType]],
 ) -> list[tuple[str, object, HookType]]:
-    """Collapse multiple same-plugin AROUND hooks on the same target into one
-    ordered wrapper (first registered = innermost, last registered = outermost).
+    """Collapse adjacent same-target AROUND hooks into one ordered wrapper
+    (first registered = innermost, last registered = outermost).
 
-    Preserves exact execution order and non-AROUND hook positions while
-    preventing duplicate-AROUND registration warnings in ``HookRegistry``.
+    Only merges AROUND hooks that are consecutive for a given target (with no
+    intervening BEFORE/AFTER/REPLACE hook on that same target), preserving
+    exact registration order while avoiding duplicate-AROUND registration
+    warnings in ``HookRegistry``.
     """
-    around_by_target: dict[str, list[object]] = {}
-    last_around_idx: dict[str, int] = {}
-    for idx, (target, hook, hook_type) in enumerate(hooks):
-        if hook_type == HookType.AROUND:
-            around_by_target.setdefault(target, []).append(hook)
-            last_around_idx[target] = idx
-
     composed: list[tuple[str, object, HookType]] = []
-    for idx, (target, hook, hook_type) in enumerate(hooks):
-        if hook_type != HookType.AROUND:
-            composed.append((target, hook, hook_type))
-            continue
-        if last_around_idx[target] != idx:
-            continue
-        chain = around_by_target[target]
-        merged = chain[0]
-        for outer in chain[1:]:
-            merged = _chain_around(merged, outer)
-        composed.append((target, merged, HookType.AROUND))
+    last_idx_for_target: dict[str, int] = {}
+    for target, hook, hook_type in hooks:
+        if hook_type == HookType.AROUND and target in last_idx_for_target:
+            prev_idx = last_idx_for_target[target]
+            _, prev_hook, prev_type = composed[prev_idx]
+            if prev_type == HookType.AROUND:
+                composed[prev_idx] = (
+                    target,
+                    _chain_around(prev_hook, hook),
+                    HookType.AROUND,
+                )
+                continue
+        last_idx_for_target[target] = len(composed)
+        composed.append((target, hook, hook_type))
     return composed
 
 

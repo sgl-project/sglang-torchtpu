@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import sys
 import time
 from contextlib import ExitStack
 from pathlib import Path
@@ -792,6 +793,57 @@ def test_aging_cliff_guard_cadence_and_t_hard_bound():
     drained = _make_batch(running.reqs[:6])
     ret_admit, _ = pacer(orig_admit, sched_hard, None, drained)
     assert ret_admit is not None and [r.rid for r in ret_admit.reqs] == ["too_big"]
+
+
+def test_oldest_aged_long_request_not_starved_by_smaller_aged_requests():
+    """Mixed aged sizes must check the oldest aged request first so smaller
+    aged requests fitting T_eff or T_hard cannot indefinitely starve an older
+    long-context request whose T_after exceeds T_hard."""
+    cfg = SingleHostP90Config(
+        iso_t_hi_ms=14.5,
+        iso_t_mid_ms=13.8,
+        iso_t_hard_ms=15.5,
+        iso_max_wait_steps=50,
+        iso_aged_cadence_steps=10,
+        iso_queue_slope_ms=0.0,
+    )
+    pacer = make_iso_prefill_pacer(cfg)
+    arm_hook = make_stratz_arm_hook(cfg)
+
+    running = _make_batch([_make_req(f"r{i}", 150_000) for i in range(8)])
+    oldest_big = _make_req("oldest_big", 900_000)
+    sched = _make_scheduler(
+        max_running_requests=20,
+        waiting=[oldest_big],
+        running_batch=running,
+    )
+
+    def orig_admit(s, prefill_delayer_single_pass=None, running_batch=None):
+        admitted = [s.waiting_queue.pop(0)]
+        return _make_batch(admitted, is_extend=True), running_batch
+
+    for _ in range(20):
+        arm_hook(lambda s, b: None, sched, running)
+
+    younger_med = _make_req("younger_med", 300_000)
+    younger_small = _make_req("younger_small", 20_000)
+    sched.waiting_queue.extend([younger_med, younger_small])
+
+    for _ in range(55):
+        arm_hook(lambda s, b: None, sched, running)
+
+    ret_hold, _ = pacer(orig_admit, sched, None, running)
+    assert ret_hold is None
+    assert [r.rid for r in sched.waiting_queue] == [
+        "oldest_big",
+        "younger_med",
+        "younger_small",
+    ]
+
+    drained = _make_batch(running.reqs[:7])
+    ret_admit, _ = pacer(orig_admit, sched, None, drained)
+    assert ret_admit is not None and [r.rid for r in ret_admit.reqs] == ["oldest_big"]
+    assert [r.rid for r in sched.waiting_queue] == ["younger_med", "younger_small"]
 
 
 # ---------------------------------------------------------------------------
@@ -2079,3 +2131,45 @@ def test_stratz_fast_duty_tp8_deterministic_and_default_off_byte_identical():
         is True
     )
     assert st_off.stratz_fast_clear_count == 0
+
+
+def test_compose_around_hooks_preserves_non_adjacent_order():
+    from sglang_tpu.hooks import _compose_around_hooks
+
+    def _inner(orig, x):
+        return orig(x)
+
+    def _outer(orig, x):
+        return orig(x)
+
+    def _after(ret, x):
+        return ret
+
+    non_adj = _compose_around_hooks(
+        [
+            ("pkg.fn", _inner, HookType.AROUND),
+            ("pkg.fn", _after, HookType.AFTER),
+            ("pkg.fn", _outer, HookType.AROUND),
+        ]
+    )
+    assert [(t, ht) for t, _, ht in non_adj] == [
+        ("pkg.fn", HookType.AROUND),
+        ("pkg.fn", HookType.AFTER),
+        ("pkg.fn", HookType.AROUND),
+    ]
+
+    cross_target = _compose_around_hooks(
+        [
+            ("pkg.fn", _inner, HookType.AROUND),
+            ("other.fn", _after, HookType.AFTER),
+            ("pkg.fn", _outer, HookType.AROUND),
+        ]
+    )
+    assert [(t, ht) for t, _, ht in cross_target] == [
+        ("pkg.fn", HookType.AROUND),
+        ("other.fn", HookType.AFTER),
+    ]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
