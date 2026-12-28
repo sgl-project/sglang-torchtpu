@@ -3048,7 +3048,7 @@ class TestDcpDraftHostPoolPartitioning(unittest.TestCase):
         draft = self._make_pool(num_pages=draft_pages, page_size=device_page, layers=1)
         created = []
 
-        def fake_create(io_backend, dev_pool, page_num, *, draft_pools=()):
+        def fake_create(io_backend, dev_pool, page_num, *, draft_pools=(), **_kwargs):
             tr = MagicMock()
             created.append((dev_pool, page_num, tuple(draft_pools), tr))
             return tr

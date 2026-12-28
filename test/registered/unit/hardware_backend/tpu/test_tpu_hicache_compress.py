@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -15,7 +16,10 @@ import pytest
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang_tpu.compressed_raiden_transfer import CompressedRaidenKVTransfer
+from sglang_tpu.compressed_raiden_transfer import (
+    CompressedRaidenKVTransfer,
+    compressed_staging_pages,
+)
 from sglang_tpu.hicache_compress_codec import (
     PAGE_MODE_HUFF5_M3,
     PAGE_MODE_RAW,
@@ -25,6 +29,7 @@ from sglang_tpu.kv_pool_host import (
     TpuDMAHostKVPool,
     TpuDMAMambaPoolHost,
     TpuDMAUnifiedHostKVPool,
+    _compressed_pool_physical_budget,
 )
 from sglang_tpu.tpu_dma_hicache import (
     TPU_HICACHE_IO_BACKEND,
@@ -767,8 +772,8 @@ def test_host_pool_sizing_and_preflight_musespark_budget():
     # Physical RAM checked by host_memory_preflight stays within 72 GB/rank (+1 page rounding).
     assert sum(raw_pf) <= 72.01 * 1e9
     assert sum(cmp_pf) <= 72.01 * 1e9
-    # Raw uncompressed path preserves the exact original create_tpu_dma_kv_transfer kwargs.
-    assert raw_tr[0]["kwargs"] == {"draft_pools": ()}
+    # Raw uncompressed path explicitly passes compress=False so _raiden never falls back to env.
+    assert raw_tr[0]["kwargs"] == {"draft_pools": (), "compress": False}
     assert cmp_tr[0]["kwargs"]["compress"] is True
     assert cmp_tr[0]["kwargs"]["physical_budget_bytes"] == cmp_pf[0]
     assert cmp_tr[1]["kwargs"]["pool_label"] == "swa"
@@ -835,13 +840,157 @@ def test_mamba_pool_skips_compression():
             side_effect=lambda p: p.get_state(),
         ),
     ):
-        TpuDMAMambaPoolHost(
+        mamba_pool = TpuDMAMambaPoolHost(
             mamba_dev,
             host_to_device_ratio=2.0,
             host_size=0,
         )
 
-    assert created_kwargs == [{"draft_pools": ()}]
+    assert created_kwargs == [{"draft_pools": (), "compress": False}]
+    assert mamba_pool.effective_size_per_token == mamba_pool.size_per_token
+
+
+def test_mamba_pool_routes_to_uncompressed_raiden_when_env_enabled():
+    """End-to-end check through create_tpu_dma_kv_transfer -> _raiden.
+
+    Verifies that pool_label="mamba" with SGLANG_TPU_HICACHE_COMPRESS=1 builds
+    RaidenKVTransfer rather than falling through _raiden's env fallback to
+    CompressedRaidenKVTransfer.
+    """
+    mamba_dev = SimpleNamespace(
+        num_mamba_layers=4,
+        size=16,
+        get_state=lambda: [torch.empty((16, 4096), dtype=torch.float32)],
+    )
+    with (
+        patch.dict(os.environ, {"SGLANG_TPU_HICACHE_COMPRESS": "1"}, clear=False),
+        patch(
+            "sglang_tpu.kv_pool_host.host_memory_preflight", return_value=(0, 1 << 40)
+        ),
+        patch(
+            "sglang_tpu.kv_pool_host.page_major_tensors",
+            side_effect=lambda p: p.get_state(),
+        ),
+        patch(
+            "sglang_tpu.compressed_raiden_transfer.CompressedRaidenKVTransfer"
+        ) as cmp_cls,
+        patch("sglang_tpu.raiden_transfer.RaidenKVTransfer") as raw_cls,
+    ):
+        mamba_pool = TpuDMAMambaPoolHost(
+            mamba_dev,
+            host_to_device_ratio=2.0,
+            host_size=0,
+        )
+
+    assert mamba_pool.effective_size_per_token == mamba_pool.size_per_token
+    raw_cls.assert_called_once()
+    cmp_cls.assert_not_called()
+
+
+def test_mamba_pool_label_with_unsharded_draft_passes_compress_false_to_both():
+    device_page = 16
+    widened_page = 128
+    target = SimpleNamespace(
+        size=32 * device_page,
+        page_size=device_page,
+        store_dtype=torch.float8_e4m3fn,
+        start_layer=0,
+        end_layer=2,
+        layer_num=2,
+        page_buffers=lambda: [
+            torch.empty((33, device_page, 64), dtype=torch.uint8),
+            torch.empty((33, device_page, 64), dtype=torch.uint8),
+        ],
+    )
+    unsharded_draft = SimpleNamespace(
+        size=32 * widened_page,
+        page_size=device_page,
+        store_dtype=torch.float8_e4m3fn,
+        start_layer=0,
+        end_layer=1,
+        layer_num=1,
+        page_buffers=lambda: [
+            torch.empty((33 * 8, device_page, 64), dtype=torch.uint8),
+        ],
+    )
+    created_kwargs = []
+
+    def _fake_create(io_backend, dev_pool, num_host_pages, **kwargs):
+        created_kwargs.append(kwargs)
+        return MagicMock()
+
+    with (
+        patch.dict(os.environ, {"SGLANG_TPU_HICACHE_COMPRESS": "1"}, clear=False),
+        patch(
+            "sglang_tpu.kv_pool_host.host_memory_preflight", return_value=(0, 1 << 40)
+        ),
+        patch(
+            "sglang_tpu.kv_pool_host.create_tpu_dma_kv_transfer",
+            side_effect=_fake_create,
+        ),
+    ):
+        pool = TpuDMAHostKVPool(
+            target,
+            host_to_device_ratio=2.0,
+            host_size=0,
+            page_size=widened_page,
+            layout="page_first_fused",
+            pool_label="mamba",
+            mtp_draft_device_pools=(unsharded_draft,),
+        )
+
+    assert pool.effective_size_per_token == pool.size_per_token
+    assert len(created_kwargs) == 2
+    assert all(kw["compress"] is False for kw in created_kwargs)
+
+
+@pytest.mark.parametrize(
+    "page_num, slot_ratio, expected_staging_pages, expects_exceed_nominal",
+    [
+        # Staging capped at 256 // 4 = 64 pages <= 203.52 nominal compressed pages.
+        (256, 0.795, 64, False),
+        # Tiny pool: staging = max(1, 2 // 4) = 1 page <= 1.59 nominal pages.
+        (2, 0.795, 1, False),
+        # Single-page pool: staging = 1 page > 0.795 nominal pages -> floor wins.
+        (1, 0.795, 1, True),
+        # Extreme ratio (< 0.25): staging = 16 // 4 = 4 pages > 3.2 nominal pages.
+        (16, 0.20, 4, True),
+    ],
+    ids=[
+        "small_256_pages_capped_at_64",
+        "tiny_2_pages_staging_1",
+        "single_page_staging_floor_exceeds_nominal",
+        "extreme_ratio_lt_0_25_staging_floor_exceeds_nominal",
+    ],
+)
+def test_compressed_pool_physical_budget_small_pool_boundaries(
+    page_num: int,
+    slot_ratio: float,
+    expected_staging_pages: int,
+    expects_exceed_nominal: bool,
+):
+    page_size = 256
+    size_per_token = 4096  # 1 MiB raw page
+    raw_page_bytes = size_per_token * page_size
+    effective_page_bytes = max(1, int(size_per_token * slot_ratio)) * page_size
+    nominal_budget = page_num * effective_page_bytes
+
+    with patch.dict(
+        os.environ, {"SGLANG_TPU_HICACHE_COMPRESS_STAGING_PAGES": "256"}, clear=False
+    ):
+        staging = compressed_staging_pages(page_num)
+        budget = _compressed_pool_physical_budget(
+            page_num, raw_page_bytes, effective_page_bytes
+        )
+
+    assert staging == expected_staging_pages
+    staging_bytes = expected_staging_pages * raw_page_bytes
+    if expects_exceed_nominal:
+        assert budget == staging_bytes
+        assert budget > nominal_budget
+    else:
+        assert budget == nominal_budget
+        assert staging_bytes <= nominal_budget
 
 
 def test_create_tpu_dma_kv_transfer_routes_to_compressed_when_enabled():
@@ -935,6 +1084,45 @@ def test_unified_host_pool_compression_sizing_and_refcounted_destroy():
     # Destroying the second unified endpoint releases the shared transfer once.
     swa_host.destroy()
     tr_mock.destroy.assert_called_once()
+
+
+def test_unified_host_pool_uncompressed_passes_compress_false():
+    page_size = 256
+    page_bytes = 1024 * 1024
+    backing = SimpleNamespace(
+        store_dtype=torch.float8_e4m3fn,
+        page_buffers=lambda: [torch.empty((16, page_bytes), dtype=torch.uint8)],
+    )
+    unified_pool = SimpleNamespace(
+        layout=SimpleNamespace(num_swa_groups=2),
+        kv_pool=backing,
+        size=16 * page_size,
+        full=SimpleNamespace(num_layers=8),
+        swa=SimpleNamespace(num_layers=16),
+        swa_group_pages=torch.zeros((1, 16), dtype=torch.int32),
+    )
+
+    with (
+        patch.dict(os.environ, {"SGLANG_TPU_HICACHE_COMPRESS": "0"}, clear=False),
+        patch(
+            "sglang_tpu.kv_pool_host.host_memory_preflight",
+            side_effect=lambda lengths, **_: (sum(lengths), 500 * 10**9),
+        ),
+        patch("sglang_tpu.kv_pool_host.unified_hicache_swa_share", return_value=0.3),
+        patch(
+            "sglang_tpu.kv_pool_host.create_tpu_dma_kv_transfer",
+            return_value=MagicMock(),
+        ) as create_mock,
+    ):
+        TpuDMAUnifiedHostKVPool.build_pair(
+            unified_pool,
+            io_backend=TPU_HICACHE_IO_BACKEND,
+            host_to_device_ratio=2.0,
+            host_size=10.0,
+            page_size=page_size,
+        )
+
+    assert create_mock.call_args.kwargs == {"compress": False}
 
 
 @pytest.mark.parametrize(
@@ -1050,3 +1238,7 @@ def test_ordered_slots_wave_telemetry_and_coalescing(
             assert st["load_contiguous_runs"] == expected_waves
     finally:
         transfer.destroy()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
