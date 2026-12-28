@@ -50,6 +50,22 @@ def _devices_per_chip() -> int | None:
     return torch.tpu.get_device_properties().devices_per_chip
 
 
+def global_device_coords_by_id() -> dict[int, tuple[int, ...]]:
+    """Return ``device_id -> chip_coords`` from the TPU runtime, or empty on failure."""
+    coords_by_id: dict[int, tuple[int, ...]] = {}
+    try:
+        from torch_tpu._internal.distributed import tpu_distributed
+
+        for attr in tpu_distributed.global_device_attributes():
+            raw_id = getattr(attr, "id", None)
+            raw_coords = getattr(attr, "coords", None)
+            if raw_id is not None and raw_coords:
+                coords_by_id[int(raw_id)] = tuple(int(c) for c in raw_coords)
+    except Exception:
+        pass
+    return coords_by_id
+
+
 def _stage_core_locations(ranks: Sequence[int]) -> list[CoreLocation]:
     """The cores of world ranks ``ranks``, from the runtime's rank-to-device
     map and device list, so no collective runs."""

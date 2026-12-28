@@ -14,6 +14,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
     ForwardBatch,
     ForwardMode,
+    LogitsOutputMode,
     enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
@@ -61,6 +62,7 @@ class TpuChainDraftWorker(TpuDraftWorker):
     target_feature_size: int
     dsa_seed_topk_width: int | None = None
     fused_draft_tensor_attrs: tuple[str, ...] = ()
+    greedy_distributed_argmax: bool = False
 
     def __init__(self, target_runner: ModelRunner) -> None:
         super().__init__(target_runner)
@@ -73,6 +75,10 @@ class TpuChainDraftWorker(TpuDraftWorker):
     @abstractmethod
     def first_draft_logits(self, carry: torch.Tensor) -> torch.Tensor:
         """Draft-vocab logits [pbs, V_d] of d_1 from the carried [pbs, carry_size] hidden."""
+
+    def first_draft_greedy_token(self, carry: torch.Tensor) -> torch.Tensor:
+        """Greedy target token [pbs] int64 of d_1 from carried hidden via distributed argmax."""
+        return self.target_tokens(torch.argmax(self.first_draft_logits(carry), dim=-1))
 
     @abstractmethod
     def target_tokens(self, draft_ids: torch.Tensor) -> torch.Tensor:
@@ -263,11 +269,15 @@ class TpuChainDraftWorker(TpuDraftWorker):
             if rng_step is None
             else hash_uniforms(rng_step, STREAM_DRAFT, (seq_lens.shape[0], num_drafts))
         )
+        greedy = temperatures is None or top_ks is None or uniforms is None
+        use_dist_argmax = greedy and self.greedy_distributed_argmax
         spec_info = forward_batch.spec_info
         assert isinstance(spec_info, ChainDraftForwardInput)
         model = self.model_runner.model
         hidden = carry.index_select(0, req_pool_indices)
-        logits = self.first_draft_logits(hidden)
+        logits: torch.Tensor | None = None
+        if not use_dist_argmax:
+            logits = self.first_draft_logits(hidden)
         shares_dsa_topk = dsa_seed_topk_table is not None
         if shares_dsa_topk:
             # Every draft step attends over the indexer top-k of the last committed
@@ -276,10 +286,24 @@ class TpuChainDraftWorker(TpuDraftWorker):
                 0, req_pool_indices
             )
             forward_batch.reuse_dsa_topk_indices = True
+        prev_logits_mode = forward_batch.logits_output_mode
+        if use_dist_argmax:
+            forward_batch.logits_output_mode = LogitsOutputMode.DISTRIBUTED_TOP_K
         tokens: list[torch.Tensor] = []
         dense_logits: list[torch.Tensor] = []
         for step in range(num_drafts):
-            if step > 0:
+            if step == 0:
+                if use_dist_argmax:
+                    token, dense = self.first_draft_greedy_token(hidden), None
+                else:
+                    assert logits is not None
+                    token, dense = self._choose_token(
+                        logits,
+                        temperatures=temperatures,
+                        top_ks=top_ks,
+                        uniforms=None if uniforms is None else uniforms[:, step],
+                    )
+            else:
                 # Step s reads d_s at verify row s - 1 and writes its draft KV there;
                 # RPA writes at kv_len - 1, so kv_len is the absolute seq_lens + s.
                 spec_info.hidden_states = hidden
@@ -290,19 +314,25 @@ class TpuChainDraftWorker(TpuDraftWorker):
                 logits_output = model.forward(
                     tokens[-1], positions[:, step - 1], forward_batch
                 )
-                logits, hidden = (
-                    logits_output.next_token_logits,
-                    logits_output.hidden_states,
-                )
-            token, dense = self._choose_token(
-                logits,
-                temperatures=temperatures,
-                top_ks=top_ks,
-                uniforms=None if uniforms is None else uniforms[:, step],
-            )
+                hidden = logits_output.hidden_states
+                if use_dist_argmax:
+                    top_ids = logits_output.next_token_global_top_k_token_ids
+                    assert top_ids is not None
+                    token, dense = (
+                        self.target_tokens(top_ids[:, 0].to(torch.int64)),
+                        None,
+                    )
+                else:
+                    token, dense = self._choose_token(
+                        logits_output.next_token_logits,
+                        temperatures=temperatures,
+                        top_ks=top_ks,
+                        uniforms=None if uniforms is None else uniforms[:, step],
+                    )
             tokens.append(token)
             if dense is not None:
                 dense_logits.append(dense)
+        forward_batch.logits_output_mode = prev_logits_mode
         spec_info.rpa_draft_kv_lens = None
         if shares_dsa_topk:
             spec_info.dsa_topk_indices = None

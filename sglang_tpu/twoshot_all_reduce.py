@@ -7,6 +7,7 @@ RowParallelLinear children so that small all-reduces run through
 """
 
 import functools
+import logging
 from collections.abc import Callable
 from threading import Lock
 
@@ -16,7 +17,12 @@ from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import RowParallelLinear
 from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 from sglang.srt.runtime_context import get_forward
-from sglang_tpu.kernels.twoshot_all_reduce import TWOSHOT_ALL_REDUCE_MAX_BYTES
+from sglang_tpu.kernels.twoshot_all_reduce import (
+    DEFAULT_TP8_ICI_PEER_OFFSETS,
+    TWOSHOT_ALL_REDUCE_MAX_BYTES,
+)
+
+logger = logging.getLogger(__name__)
 
 _OPS: dict[int, Callable] = {}
 _OPS_LOCK = Lock()
@@ -27,6 +33,60 @@ def _get_mesh(world_size: int):
     return torch.tpu.pallas.get_pallas_mesh(("model",), (world_size,))
 
 
+def _resolve_tp8_ici_peer_offsets(mesh) -> tuple[int, int]:
+    """Return the two 1-hop ICI XOR peer offsets in ``mesh`` index space.
+
+    On a TPU v7x 2x2x1 host, ``get_pallas_mesh`` orders ranks by torch rank ->
+    physical device id ``[0, 1, 4, 5, 6, 7, 2, 3]`` (Gray-code ring), where
+    ``me ^ 2`` and ``me ^ 6`` are the 1-hop X/Y neighbors and ``me ^ 4`` is the
+    2-hop diagonal. On a linear ``[0..7]`` mesh, ``me ^ 2`` and ``me ^ 4`` are
+    the 1-hop neighbors. Resolving from runtime chip coordinates ensures the
+    2D butterfly always uses 1-hop links on every mesh ordering.
+    """
+    devs = getattr(mesh, "devices", None)
+    if devs is None:
+        return DEFAULT_TP8_ICI_PEER_OFFSETS
+    try:
+        flat = list(devs.flat)
+    except (AttributeError, TypeError):
+        return DEFAULT_TP8_ICI_PEER_OFFSETS
+    if len(flat) != 8:
+        return DEFAULT_TP8_ICI_PEER_OFFSETS
+
+    try:
+        dev_ids = [int(d.id) for d in flat]
+    except (AttributeError, TypeError, ValueError):
+        return DEFAULT_TP8_ICI_PEER_OFFSETS
+
+    from sglang_tpu.pp_stage_chips import global_device_coords_by_id
+
+    coords_by_id = global_device_coords_by_id()
+
+    if not all(did in coords_by_id for did in dev_ids):
+        for d, did in zip(flat, dev_ids):
+            raw_coords = getattr(d, "coords", None)
+            if raw_coords:
+                coords_by_id[did] = tuple(int(c) for c in raw_coords)
+
+    if all(did in coords_by_id for did in dev_ids):
+        coords = [coords_by_id[did] for did in dev_ids]
+        if all(coords[r] == coords[r ^ 1] for r in range(8)):
+            one_hop = [
+                off
+                for off in (2, 4, 6)
+                if all(
+                    sum(abs(a - b) for a, b in zip(coords[r], coords[r ^ off])) == 1
+                    for r in range(8)
+                )
+            ]
+            if len(one_hop) == 2:
+                return (one_hop[0], one_hop[1])
+
+    if dev_ids == [0, 1, 2, 3, 4, 5, 6, 7]:
+        return (2, 4)
+    return DEFAULT_TP8_ICI_PEER_OFFSETS
+
+
 def _build_op(world_size: int) -> Callable:
     import jax
     from jax.sharding import PartitionSpec as P
@@ -35,8 +95,20 @@ def _build_op(world_size: int) -> Callable:
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
     mesh = _get_mesh(world_size)
+    ici_peer_offsets = (
+        _resolve_tp8_ici_peer_offsets(mesh) if world_size == 8 else None
+    )
+    if ici_peer_offsets is not None:
+        logger.info(
+            "TP8 hierarchical 2D butterfly all-reduce 1-hop ICI XOR offsets: %s",
+            ici_peer_offsets,
+        )
     sharded = jax.shard_map(
-        functools.partial(twoshot_all_reduce, world_size=world_size),
+        functools.partial(
+            twoshot_all_reduce,
+            world_size=world_size,
+            ici_peer_offsets=ici_peer_offsets,
+        ),
         mesh=mesh,
         in_specs=(P("model"),),
         out_specs=P(),
