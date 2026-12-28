@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -18,11 +19,13 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu.compressed_raiden_transfer import (
     CompressedRaidenKVTransfer,
+    _collect_futures,
     compressed_staging_pages,
 )
 from sglang_tpu.hicache_compress_codec import (
     PAGE_MODE_HUFF5_M3,
     PAGE_MODE_RAW,
+    CodecTableSet,
     FP8LosslessCodec,
 )
 from sglang_tpu.kv_pool_host import (
@@ -1238,6 +1241,198 @@ def test_ordered_slots_wave_telemetry_and_coalescing(
             assert st["load_contiguous_runs"] == expected_waves
     finally:
         transfer.destroy()
+
+
+@pytest.mark.parametrize("wave_kind", ["compress", "decompress"])
+def test_wave_drains_all_sibling_workers_before_raising_on_error(wave_kind: str):
+    """Error in one worker must wait for all sibling workers before unwinding.
+
+    Otherwise the caller's ``finally:`` block releases staging slots back to
+    the free ring while sibling ``_codec_pool`` threads are still reading or
+    writing those raw staging buffers.
+    """
+    layer_sizes = (4096, 4096)
+    backend = _FakeRaidenStagingBackend(
+        num_device_pages=8,
+        layer_block_bytes=layer_sizes,
+        staging_pages=4,
+        expose_ptrs=True,
+    )
+    transfer = CompressedRaidenKVTransfer(
+        device_pool=None,
+        num_host_pages=8,
+        physical_budget_bytes=8 * sum(layer_sizes),
+        pool_label=f"err_drain_{wave_kind}",
+        staging_pages=4,
+        num_threads=2,
+        staging_backend=backend,
+    )
+    try:
+        sibling_started = threading.Event()
+        allow_sibling_finish = threading.Event()
+        sibling_finished = threading.Event()
+        caller_done = threading.Event()
+        events: list[str] = []
+        caught: list[BaseException] = []
+
+        if wave_kind == "compress":
+
+            def _stub_compress(host_page: int, expected_gen: int, staging_slot: int):
+                if host_page == 0:
+                    assert sibling_started.wait(timeout=5.0)
+                    raise RuntimeError("injected compress failure")
+                sibling_started.set()
+                assert allow_sibling_finish.wait(timeout=5.0)
+                events.append("sibling_finished")
+                sibling_finished.set()
+                return (sum(layer_sizes), sum(layer_sizes), False, 0.001)
+
+            patch_target = patch.object(
+                transfer, "_compress_one_page", side_effect=_stub_compress
+            )
+
+            def _run_wave() -> None:
+                try:
+                    transfer._compress_and_commit_wave([0, 1], [1, 1], [0, 1])
+                except BaseException as exc:  # noqa: BLE001
+                    caught.append(exc)
+                finally:
+                    events.append("caller_exited")
+                    caller_done.set()
+
+        else:
+
+            def _stub_decompress(host_page: int, staging_slot: int):
+                if host_page == 0:
+                    assert sibling_started.wait(timeout=5.0)
+                    raise RuntimeError("injected decompress failure")
+                sibling_started.set()
+                assert allow_sibling_finish.wait(timeout=5.0)
+                events.append("sibling_finished")
+                sibling_finished.set()
+                return (sum(layer_sizes), 0.001)
+
+            patch_target = patch.object(
+                transfer, "_decompress_one_page", side_effect=_stub_decompress
+            )
+
+            def _run_wave() -> None:
+                try:
+                    transfer._decompress_wave([0, 1], [0, 1])
+                except BaseException as exc:  # noqa: BLE001
+                    caught.append(exc)
+                finally:
+                    events.append("caller_exited")
+                    caller_done.set()
+
+        with patch_target:
+            caller = threading.Thread(target=_run_wave, daemon=True)
+            caller.start()
+            assert sibling_started.wait(timeout=5.0)
+            # Failing page 0 has raised, but caller must remain blocked waiting
+            # for sibling page 1 to finish before returning/raising.
+            assert not caller_done.wait(timeout=0.05)
+            allow_sibling_finish.set()
+            caller.join(timeout=5.0)
+            assert not caller.is_alive()
+
+        assert sibling_finished.is_set()
+        assert len(caught) == 1
+        assert isinstance(caught[0], RuntimeError)
+        assert f"injected {wave_kind} failure" in str(caught[0])
+        assert events == ["sibling_finished", "caller_exited"]
+    finally:
+        transfer.destroy()
+
+
+def test_collect_futures_preserves_first_exception_after_draining_all():
+    f0: Future[int] = Future()
+    f1: Future[int] = Future()
+    f2: Future[int] = Future()
+    f0.set_exception(ValueError("first"))
+    f1.set_result(42)
+    f2.set_exception(RuntimeError("second"))
+
+    with pytest.raises(ValueError, match="first"):
+        _collect_futures([f0, f1, f2])
+
+
+def test_codec_concurrent_calibration_and_refresh_distinct_epochs():
+    """Concurrent calibration + refresh table builds must get distinct epochs.
+
+    If worker A triggers ``calibration_pages`` and builds its table outside
+    ``_cal_lock`` while worker B hits ``refresh_pages`` and publishes first,
+    both must get distinct monotonic epochs (1 and 2), both tables must remain
+    in ``_tables_by_epoch``, and the slower epoch 1 must not regress
+    ``_active_tables`` back below epoch 2.
+    """
+    layer_sizes = (8192, 8192)
+    codec = FP8LosslessCodec(
+        layer_sizes,
+        calibration_pages=1,
+        refresh_pages=2,
+    )
+    page_a = _make_page_layers("gaussian_fp8", layer_sizes, seed=101)
+    page_b = _make_page_layers("skewed_channel_fp8", layer_sizes, seed=202)
+    ptrs_a = [int(a.ctypes.data) for a in page_a]
+    ptrs_b = [int(a.ctypes.data) for a in page_b]
+
+    orig_from_hists = CodecTableSet.from_hists
+    epoch1_entered = threading.Event()
+    allow_epoch1_finish = threading.Event()
+    seen_epochs: list[int] = []
+    seen_lock = threading.Lock()
+
+    def _wrapped_from_hists(epoch: int, hists: np.ndarray, lib):
+        with seen_lock:
+            seen_epochs.append(epoch)
+        if epoch == 1:
+            epoch1_entered.set()
+            assert allow_epoch1_finish.wait(timeout=5.0)
+        return orig_from_hists(epoch, hists, lib)
+
+    with patch.object(CodecTableSet, "from_hists", side_effect=_wrapped_from_hists):
+        worker_a = threading.Thread(
+            target=codec.observe_layers, args=(ptrs_a,), daemon=True
+        )
+        worker_a.start()
+        assert epoch1_entered.wait(timeout=5.0)
+
+        # Worker B triggers refresh_pages while Worker A is still building epoch 1.
+        codec.observe_layers(ptrs_b)
+        assert codec.active_epoch == 2
+        assert 2 in codec._tables_by_epoch
+        assert 1 not in codec._tables_by_epoch
+
+        # Let Worker A finish and publish epoch 1 after epoch 2 is already active.
+        allow_epoch1_finish.set()
+        worker_a.join(timeout=5.0)
+        assert not worker_a.is_alive()
+
+    assert seen_epochs == [1, 2]
+    assert set(codec._tables_by_epoch.keys()) == {1, 2}
+    assert codec._tables_by_epoch[1].epoch == 1
+    assert codec._tables_by_epoch[2].epoch == 2
+    assert codec._active_tables is codec._tables_by_epoch[2]
+    assert codec.active_epoch == 2
+
+    # Pages encoded with either epoch's table decode bit-exact.
+    blob_e2, is_raw_e2 = codec.compress_page_bytes(page_b, observe=False)
+    assert not is_raw_e2 and blob_e2[1] == 2
+    dec_e2 = codec.decompress_page_bytes(blob_e2)
+    for orig, got in zip(page_b, dec_e2, strict=True):
+        assert np.array_equal(orig, got)
+
+    # Also verify a payload encoded under epoch 1 decodes cleanly via _tables_by_epoch[1].
+    codec._active_tables = codec._tables_by_epoch[1]
+    try:
+        blob_e1, is_raw_e1 = codec.compress_page_bytes(page_a, observe=False)
+    finally:
+        codec._active_tables = codec._tables_by_epoch[2]
+    assert not is_raw_e1 and blob_e1[0] == PAGE_MODE_HUFF5_M3 and blob_e1[1] == 1
+    dec_e1 = codec.decompress_page_bytes(blob_e1)
+    for orig, got in zip(page_a, dec_e1, strict=True):
+        assert np.array_equal(orig, got)
 
 
 if __name__ == "__main__":

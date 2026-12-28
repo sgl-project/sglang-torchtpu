@@ -33,7 +33,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -607,6 +607,26 @@ class _CompressedLoadEvent:
         return None
 
 
+def _collect_futures(futs: Sequence[Future[Any]]) -> list[Any]:
+    """Wait for every future in ``futs`` to finish before propagating any error.
+
+    Draining all sibling workers prevents a failing task from unwinding into a
+    caller's ``finally:`` block and releasing staging slots while sibling
+    ``_codec_pool`` threads are still reading or writing those raw slot buffers.
+    """
+    results: list[Any] = []
+    first_exc: BaseException | None = None
+    for fut in futs:
+        try:
+            results.append(fut.result())
+        except BaseException as exc:  # noqa: BLE001
+            if first_exc is None:
+                first_exc = exc
+    if first_exc is not None:
+        raise first_exc
+    return results
+
+
 def compressed_staging_pages(
     num_host_pages: int, *, requested_staging_pages: int | None = None
 ) -> int:
@@ -1080,11 +1100,20 @@ class CompressedRaidenKVTransfer:
                 for h, g, s in zip(host_pages, gens, staging_slots, strict=True)
             ]
         else:
-            futs = [
-                self._codec_pool.submit(self._compress_one_page, h, g, s)
-                for h, g, s in zip(host_pages, gens, staging_slots, strict=True)
-            ]
-            results = [f.result() for f in futs]
+            futs: list[Future[Any]] = []
+            try:
+                for h, g, s in zip(host_pages, gens, staging_slots, strict=True):
+                    futs.append(
+                        self._codec_pool.submit(self._compress_one_page, h, g, s)
+                    )
+            except BaseException:
+                for fut in futs:
+                    try:
+                        fut.result()
+                    except BaseException:  # noqa: BLE001
+                        pass
+                raise
+            results = _collect_futures(futs)
         wall_s = time.perf_counter() - t_wall0
 
         total_raw = 0
@@ -1116,11 +1145,20 @@ class CompressedRaidenKVTransfer:
                 for h, s in zip(host_pages, staging_slots, strict=True)
             ]
         else:
-            futs = [
-                self._codec_pool.submit(self._decompress_one_page, h, s)
-                for h, s in zip(host_pages, staging_slots, strict=True)
-            ]
-            results = [f.result() for f in futs]
+            futs: list[Future[Any]] = []
+            try:
+                for h, s in zip(host_pages, staging_slots, strict=True):
+                    futs.append(
+                        self._codec_pool.submit(self._decompress_one_page, h, s)
+                    )
+            except BaseException:
+                for fut in futs:
+                    try:
+                        fut.result()
+                    except BaseException:  # noqa: BLE001
+                        pass
+                raise
+            results = _collect_futures(futs)
         wall_s = time.perf_counter() - t_wall0
 
         total_raw = sum(r for r, _ in results)

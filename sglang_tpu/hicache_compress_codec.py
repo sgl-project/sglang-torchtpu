@@ -1366,6 +1366,7 @@ class FP8LosslessCodec:
             (max(1, self.num_segments), _NUM_SYMBOLS), dtype=np.uint64
         )
         self._observed_pages = 0
+        self._next_epoch = 1
         self._active_tables: CodecTableSet | None = None
         self._tables_by_epoch: dict[int, CodecTableSet] = {}
 
@@ -1443,18 +1444,21 @@ class FP8LosslessCodec:
                 hist_snapshot = self._refresh_hist.copy()
             else:
                 return
-            next_epoch = len(self._tables_by_epoch) + 1
+            next_epoch = self._next_epoch
+            self._next_epoch += 1
+            observed_at_trigger = self._observed_pages
 
         # Build canonical Huffman tables outside _cal_lock (<0.5 ms in C).
         table_set = CodecTableSet.from_hists(next_epoch, hist_snapshot, self._lib)
         with self._cal_lock:
             self._tables_by_epoch[next_epoch] = table_set
-            self._active_tables = table_set
+            if self._active_tables is None or next_epoch > self._active_tables.epoch:
+                self._active_tables = table_set
         logger.info(
             "TPU HiCache lossless codec calibrated epoch=%d (%d segments, %d observed pages)",
             next_epoch,
             self.num_segments,
-            self._observed_pages,
+            observed_at_trigger,
         )
 
     def compress_from_ptrs(
