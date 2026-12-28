@@ -19,6 +19,9 @@ classifiers = [
 # Not published to PyPI while the plugin still needs the fork tree.
 dependencies = ["sglang"]
 
+[project.optional-dependencies]
+tpu-delta = ["tpu-weight-sync[sessions]==0.2.0a3"]
+
 # tpu_oot (mode B) answers auto-discovery whenever torch_tpu is installed; tpu
 # (mode A) answers only when SGLANG_PLATFORM names it. One dist provides both,
 # so tpu_oot_hooks loads under either selection.

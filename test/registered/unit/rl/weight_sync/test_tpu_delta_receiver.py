@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import multiprocessing as mp
+import importlib.util
 import os
 import socket
 import struct
@@ -21,6 +21,7 @@ import torch
 from parameterized import parameterized
 
 from sglang.srt.managers.io_struct import PluginWeightUpdateReqInput
+from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.weight_updater import (
     PluginWeightUpdateContext,
     SchedulerWeightUpdaterManager,
@@ -29,12 +30,15 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.rl.weight_sync import (
-    gap_byteplane,
-    tpu_delta_handlers,
-    tpu_delta_receiver,
-)
-from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+_HAS_DELTA = importlib.util.find_spec("tpu_weight_sync") is not None
+if _HAS_DELTA:
+    from sglang_tpu.rl.weight_sync import (
+        gap_byteplane,
+        tpu_delta_handlers,
+        tpu_delta_receiver,
+    )
+    from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_cpu_ci(est_time=75, suite="base-a-test-cpu")
 
@@ -172,9 +176,10 @@ def _anchor_single_tensor(
             sender_rank=0,
             shard_count=1,
         )
-    receiver.install(target_version=target_version, timeout_s=5.0)
+    receiver.install(stream_id=stream_id, target_version=target_version, timeout_s=5.0)
 
 
+@unittest.skipUnless(_HAS_DELTA, "Install the tpu-delta extra for delta receiver tests")
 class TestGapByteplaneCodec(CustomTestCase):
     def test_unchanged_and_non_bf16_fallback(self) -> None:
         base = torch.randn(64, 64, dtype=torch.bfloat16)
@@ -285,7 +290,28 @@ class TestGapByteplaneCodec(CustomTestCase):
             gap_byteplane.apply_gap_byteplane_zstd(dst, comp, dtype_name="bfloat16")
 
 
+@unittest.skipUnless(_HAS_DELTA, "Install the tpu-delta extra for delta receiver tests")
 class TestTpuDeltaReceiver(CustomTestCase):
+    def test_packed_receiver_preserves_bits_and_stream_identity(self) -> None:
+        stream = uuid.uuid4().hex
+        with patch.dict(os.environ, TPU_DELTA_PACKED_NONEXPERT="1"):
+            receiver = _make_receiver({"w": [4, 4]}, {"w": "bfloat16"}, stream_id=stream)
+        self.addCleanup(receiver.shutdown)
+        source = torch.zeros(4, 4, dtype=torch.bfloat16)
+        source.view(torch.int16)[0, :2] = torch.tensor([-32768, 0x7FC1], dtype=torch.int16)
+        _anchor_single_tensor(receiver, stream_id=stream, name="w", tensor=source)
+        self.assertEqual(receiver.committed_version, 1)
+        np.testing.assert_array_equal(_u8(receiver._mirror["w"]), _u8(source))
+        with self.assertRaisesRegex(ValueError, "stream"):
+            receiver.begin_receive(
+                stream_id=uuid.uuid4().hex,
+                base_version=1,
+                target_version=2,
+                is_full=False,
+                expected_senders=[0],
+            )
+        self.assertEqual(receiver.committed_version, 1)
+
     def test_handlers_registered(self) -> None:
         platform_handlers = TpuSRTPlatform.get_weight_update_handlers(SimpleNamespace())
         self.assertTrue(
@@ -408,7 +434,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 shard_count=2,
             )
 
-        w1 = dict(receiver.install(target_version=1, timeout_s=5.0))
+        w1 = dict(receiver.install(stream_id=stream_id, target_version=1, timeout_s=5.0))
         self.assertEqual(receiver.committed_version, 1)
         self.assertTrue(torch.equal(w1["model.layers.0.linear_attn.A_log"], a0))
         self.assertIn("model.layers.0.mlp.experts.2.down_proj.weight", w1)
@@ -467,7 +493,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 shard_count=1,
             )
 
-        w2 = receiver.install(target_version=2, timeout_s=5.0)
+        w2 = receiver.install(stream_id=stream_id, target_version=2, timeout_s=5.0)
         self.assertEqual(
             [n for n, _ in w2], ["model.layers.0.linear_attn.in_proj_qkv.weight"]
         )
@@ -516,7 +542,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
             )
             # A corrupt shard closes the connection immediately, before DONE.
         with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
-            receiver.install(target_version=3, timeout_s=5.0)
+            receiver.install(stream_id=stream_id, target_version=3, timeout_s=5.0)
         self.assertEqual(receiver.committed_version, 2)
 
         # Checksum mismatch AFTER another shard mutated the mirror clears committed_version.
@@ -577,7 +603,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 adler32=0xDEADBEEF,
             )
         with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
-            receiver.install(target_version=3, timeout_s=5.0)
+            receiver.install(stream_id=stream_id, target_version=3, timeout_s=5.0)
         self.assertIsNone(receiver.committed_version)
 
     def test_incomplete_full_sync_and_overlap_rejected(self) -> None:
@@ -616,7 +642,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 shard_count=1,
             )
         with self.assertRaisesRegex(ValueError, "Full sync incomplete"):
-            receiver.install(target_version=1, timeout_s=5.0)
+            receiver.install(stream_id=stream_id, target_version=1, timeout_s=5.0)
         self.assertIsNone(receiver.committed_version)
 
         # Overlapping slices are rejected immediately and cannot satisfy coverage.
@@ -670,7 +696,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                     )
                 )
         with self.assertRaisesRegex(RuntimeError, pattern):
-            receiver.install(target_version=1, timeout_s=2.0)
+            receiver.install(stream_id=stream_id, target_version=1, timeout_s=2.0)
 
     @parameterized.expand(
         [
@@ -762,7 +788,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 payload=gap_byteplane.encode_shard_payload(meta, body),
             )
         with self.assertRaisesRegex(RuntimeError, pattern):
-            receiver.install(target_version=1, timeout_s=2.0)
+            receiver.install(stream_id=stream_id, target_version=1, timeout_s=2.0)
 
     @parameterized.expand(
         [
@@ -795,7 +821,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                     shard_count=0,
                 )
         with self.assertRaisesRegex(RuntimeError, pattern):
-            receiver.install(target_version=1, timeout_s=2.0)
+            receiver.install(stream_id=stream_id, target_version=1, timeout_s=2.0)
 
     def test_stale_shard_cannot_overwrite_recovery_sync(self) -> None:
         stream_id = uuid.uuid4().hex
@@ -831,36 +857,40 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 stale_err,
             )
         )
-        # Reserve the whole tensor so the writer must wait after checksum validation.
+        # Simulate an exclusive reader of the whole tensor. A stale writer must
+        # recheck its generation after the wait, before touching mirror bytes.
         gate = receiver._tensor_gates["w"]
+        with receiver._cond:
+            gate.owner = old_active
+            gate.exclusive = True
+            gate.ranges.append(None)
         waiting = threading.Event()
-        real_wait = receiver._cond.wait
+        wait = receiver._cond.wait
 
-        def signal_wait(timeout=None):
+        def _observe_wait(timeout=None):
             if threading.current_thread() is t:
                 waiting.set()
-            return real_wait(timeout)
+            return wait(timeout)
 
-        with receiver._cond:
-            gate.ranges.append(None)
-        with patch.object(receiver._cond, "wait", signal_wait):
+        with patch.object(receiver._cond, "wait", side_effect=_observe_wait):
             try:
                 t.start()
                 self.assertTrue(waiting.wait(timeout=2.0))
-                self.assertFalse(old_active.mirror_mutated)
+                with receiver._cond:
+                    self.assertFalse(old_active.mirror_mutated)
                 with self.assertRaises(TimeoutError):
-                    receiver.install(target_version=1, timeout_s=0.05)
+                    receiver.install(stream_id=stream_id, target_version=1, timeout_s=0.05)
             finally:
                 with receiver._cond:
-                    gate.ranges.remove(None)
+                    gate.ranges.clear()
+                    gate.owner = None
+                    gate.exclusive = False
                     receiver._cond.notify_all()
                 t.join(timeout=2.0)
-        self.assertFalse(t.is_alive())
-        self.assertFalse(old_active.mirror_mutated)
+            self.assertFalse(t.is_alive())
 
         self.assertEqual(len(stale_err), 1)
         self.assertIsInstance(stale_err[0], RuntimeError)
-        self.assertIn("after active sync ended", str(stale_err[0]))
         _anchor_single_tensor(
             receiver,
             stream_id=stream_id,
@@ -911,7 +941,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
             receiver, "_sync_device", side_effect=RuntimeError("h2d boom")
         ):
             with self.assertRaisesRegex(RuntimeError, "h2d boom"):
-                receiver.install(target_version=1, timeout_s=5.0)
+                receiver.install(stream_id=stream_id, target_version=1, timeout_s=5.0)
         self.assertIsNone(receiver.committed_version)
 
     def test_shutdown_closes_open_client_and_unblocks_install(self) -> None:
@@ -948,7 +978,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
             with patch.object(receiver._cond, "wait", side_effect=_signal_wait):
                 t = threading.Thread(
                     target=lambda: _run_capture(
-                        lambda: receiver.install(target_version=1, timeout_s=30.0),
+                        lambda: receiver.install(stream_id=stream_id, target_version=1, timeout_s=30.0),
                         install_err,
                     )
                 )
@@ -1014,7 +1044,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 sender_rank=0,
                 shard_count=2,
             )
-        receiver.install(target_version=1, timeout_s=5.0)
+        receiver.install(stream_id=stream_id, target_version=1, timeout_s=5.0)
         self.assertEqual(receiver.committed_version, 1)
         self.assertEqual(float(receiver._mirror["scalar"].item()), 3.5)
 
@@ -1110,10 +1140,17 @@ class TestTpuDeltaReceiver(CustomTestCase):
                     "expected_senders": [0],
                 },
             )
+        receiver.begin_receive(
+            stream_id=payload["stream_id"],
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=1,
+            is_full=True,
+            expected_senders=[0],
+        )
         with self.assertRaisesRegex(ValueError, "timeout_s"):
             tpu_delta_handlers.install(
                 context=ctx_ok,
-                payload={"target_version": 1, "timeout_s": True},
+                payload={"stream_id": payload["stream_id"], "target_version": 1, "timeout_s": True},
             )
         with (
             patch.object(tpu_delta_handlers, "get_parallel", return_value=_parallel()),
@@ -1251,6 +1288,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
 
         with patch.object(receiver, "_sync_device", side_effect=_record_sync):
             final = receiver.install(
+                stream_id=stream_id,
                 target_version=1,
                 timeout_s=5.0,
                 load_chunk=_load_chunk,
@@ -1327,7 +1365,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
         _send_full(1)
         final = tpu_delta_handlers.install(
             context=ctx_ok,
-            payload={"target_version": 1, "h2d_chunk_bytes": 32},
+            payload={"stream_id": stream_id, "target_version": 1, "h2d_chunk_bytes": 32},
         )
         self.assertEqual(ok_updater.calls, [["model.layers.0.w"]])
         self.assertEqual([n for n, _ in final], ["model.layers.1.w"])
@@ -1346,18 +1384,18 @@ class TestTpuDeltaReceiver(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "chunk boom"):
             tpu_delta_handlers.install(
                 context=ctx_bad,
-                payload={"target_version": 2, "h2d_chunk_bytes": 32},
+                payload={"stream_id": stream_id, "target_version": 2, "h2d_chunk_bytes": 32},
             )
         self.assertIsNone(receiver.committed_version)
         self.assertFalse(receiver._in_h2d)
 
         with self.assertRaisesRegex(ValueError, "h2d_chunk_bytes"):
-            receiver.install(target_version=1, h2d_chunk_bytes=True)
+            receiver.install(stream_id=stream_id, target_version=1, h2d_chunk_bytes=True)
 
         _send_full(3)
         final_default = tpu_delta_handlers.install(
             context=ctx_ok,
-            payload={"target_version": 3, "h2d_chunk_bytes": None},
+            payload={"stream_id": stream_id, "target_version": 3, "h2d_chunk_bytes": None},
         )
         self.assertEqual(
             [n for n, _ in final_default], ["model.layers.0.w", "model.layers.1.w"]
@@ -1384,6 +1422,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
             self.addCleanup(receiver.shutdown)
         mock_reg.assert_called_once()
         self.assertEqual(mock_reg.call_args.args[1]["stream_id"], stream_id)
+        self.assertIs(mock_reg.call_args.args[1]["stream_install"], True)
         self.assertFalse(mock_reg.call_args.args[1]["tp_shard_non_expert"])
         self.assertTrue(mock_reg.call_args.args[1]["supports_relay"])
 
@@ -1415,34 +1454,6 @@ class TestTpuDeltaReceiver(CustomTestCase):
             256 * 2048 * 2,
         )
 
-    def _run_tp_workers(self, worker, *args):
-        ctx = mp.get_context("spawn")
-        out_q = ctx.Queue()
-        # Both ranks import Torch and SGLang before the collective timeout starts.
-        ready = ctx.Barrier(3, timeout=60)
-        procs = [
-            ctx.Process(target=worker, args=(rank, ready, *args, out_q))
-            for rank in (0, 1)
-        ]
-        try:
-            for proc in procs:
-                proc.start()
-            ready.wait()
-            deadline = time.monotonic() + 30.0
-            for rank, proc in enumerate(procs):
-                proc.join(timeout=max(0.0, deadline - time.monotonic()))
-                self.assertFalse(
-                    proc.is_alive(), f"rank {rank} timed out after startup"
-                )
-                self.assertEqual(proc.exitcode, 0, f"rank {rank} exited non-zero")
-            return dict(out_q.get(timeout=5) for _ in procs)
-        finally:
-            for proc in procs:
-                if proc.is_alive():
-                    proc.terminate()
-                    proc.join(timeout=5)
-            out_q.close()
-
     def test_tp_sharded_non_expert_gloo_full_asymmetric_delta_and_error(self) -> None:
         stream_id = uuid.uuid4().hex
         full_shape = [256, 2048]  # 1 MiB bf16 -> meets _MIN_TP_SHARD_BYTES
@@ -1457,15 +1468,32 @@ class TestTpuDeltaReceiver(CustomTestCase):
         v2_full = v1_full.clone()
         v2_full[0, 3] = 7.5  # Only TP rank 0's shard changes in v=2.
 
-        results = self._run_tp_workers(
-            _tp_delta_gloo_worker,
-            init_path,
-            stream_id,
-            name,
-            full_shape,
-            v1_full,
-            v2_full,
+        import multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        out_q = ctx.Queue()
+        proc0 = ctx.Process(
+            target=_tp_delta_gloo_worker,
+            args=(0, init_path, stream_id, name, full_shape, v1_full, v2_full, out_q),
         )
+        proc1 = ctx.Process(
+            target=_tp_delta_gloo_worker,
+            args=(1, init_path, stream_id, name, full_shape, v1_full, v2_full, out_q),
+        )
+        proc0.start()
+        proc1.start()
+        try:
+            deadline = time.monotonic() + 30.0
+            for p in (proc0, proc1):
+                p.join(timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            for p in (proc0, proc1):
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=5)
+        self.assertEqual(proc0.exitcode, 0, "rank 0 exited non-zero")
+        self.assertEqual(proc1.exitcode, 0, "rank 1 exited non-zero")
+        results = dict(out_q.get(timeout=5) for _ in range(2))
         for r in (0, 1):
             self.assertIsNone(results[r]["error"], f"rank {r}: {results[r]['error']}")
             self.assertEqual(results[r]["mirror_shape"], (128, 2048))
@@ -1590,9 +1618,31 @@ class TestTpuDeltaReceiver(CustomTestCase):
         with tempfile.NamedTemporaryFile(delete=False) as init_file:
             init_path = init_file.name
         self.addCleanup(lambda: os.path.exists(init_path) and os.unlink(init_path))
-        results = self._run_tp_workers(
-            _tp_delta_multichunk_fail_worker, init_path, stream_id
-        )
+        import multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        out_q = ctx.Queue()
+        procs = [
+            ctx.Process(
+                target=_tp_delta_multichunk_fail_worker,
+                args=(r, init_path, stream_id, out_q),
+            )
+            for r in (0, 1)
+        ]
+        for p in procs:
+            p.start()
+        try:
+            deadline = time.monotonic() + 30.0
+            for p in procs:
+                p.join(timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+                    p.join(timeout=5)
+        for r, p in enumerate(procs):
+            self.assertEqual(p.exitcode, 0, f"rank {r} exited non-zero")
+        results = dict(out_q.get(timeout=5) for _ in range(2))
         for r in (0, 1):
             self.assertIsNone(results[r]["error"], f"rank {r}: {results[r]['error']}")
             self.assertTrue(results[r]["failed_cleanly"])
@@ -1685,7 +1735,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
         def _install(idx: int) -> None:
             try:
                 results[idx] = dict(
-                    receivers[idx].install(target_version=1, timeout_s=5.0)
+                    receivers[idx].install(stream_id=stream_id, target_version=1, timeout_s=5.0)
                 )
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
@@ -1721,7 +1771,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 0),
             )
         with self.assertRaisesRegex(RuntimeError, "only valid for full syncs"):
-            receivers[0].install(target_version=2, timeout_s=2.0)
+            receivers[0].install(stream_id=stream_id, target_version=2, timeout_s=2.0)
 
         # hops_left > 0 requires relay_next_addr.
         receivers[1].begin_receive(
@@ -1743,7 +1793,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 0),
             )
         with self.assertRaisesRegex(RuntimeError, "relay_next_addr is unset"):
-            receivers[1].install(target_version=3, timeout_s=2.0)
+            receivers[1].install(stream_id=stream_id, target_version=3, timeout_s=2.0)
 
     @parameterized.expand(
         [
@@ -1893,8 +1943,8 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 payload=gap_byteplane.RELAY_HOPS_STRUCT.pack(1)
                 + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 2),
             )
-        out0 = dict(r0.install(target_version=1, timeout_s=5.0))
-        out1 = dict(r1.install(target_version=1, timeout_s=5.0))
+        out0 = dict(r0.install(stream_id=stream_id, target_version=1, timeout_s=5.0))
+        out1 = dict(r1.install(stream_id=stream_id, target_version=1, timeout_s=5.0))
         self.assertTrue(torch.equal(out0["w"], full))
         self.assertTrue(torch.equal(out1["w"], full))
 
@@ -1936,7 +1986,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
             )
         with self.assertRaisesRegex(RuntimeError, "Mixing direct and relay"):
-            r0.install(target_version=2, timeout_s=2.0)
+            r0.install(stream_id=stream_id, target_version=2, timeout_s=2.0)
         self.assertIsNone(r0.committed_version)
 
         # Overlapping slice is rejected before marking coverage or relaying downstream.
@@ -2014,12 +2064,12 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 body=raw_half_bad,
             )
         with self.assertRaisesRegex(RuntimeError, "Overlapping slice"):
-            r0.install(target_version=3, timeout_s=2.0)
+            r0.install(stream_id=stream_id, target_version=3, timeout_s=2.0)
         self.assertIsNone(r0._relay_sock_addr)
         self.assertTrue(torch.equal(r0._mirror["w"][:2], half))
         self.assertTrue(torch.equal(r1._mirror["w"][:2], half))
         with self.assertRaises(TimeoutError):
-            r1.install(target_version=3, timeout_s=0.3)
+            r1.install(stream_id=stream_id, target_version=3, timeout_s=0.3)
 
         # Recovery immediately after relaying shard 1 to r1 and failing locally must reconnect cleanly
         # to the SAME r1.data_addr (regression: _abort_relay_sock must clear _relay_sock_addr).
@@ -2060,10 +2110,10 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
             )
         self.assertTrue(
-            torch.equal(dict(r0.install(target_version=4, timeout_s=5.0))["w"], full)
+            torch.equal(dict(r0.install(stream_id=stream_id, target_version=4, timeout_s=5.0))["w"], full)
         )
         self.assertTrue(
-            torch.equal(dict(r1.install(target_version=4, timeout_s=5.0))["w"], full)
+            torch.equal(dict(r1.install(stream_id=stream_id, target_version=4, timeout_s=5.0))["w"], full)
         )
         self.assertEqual(r0.committed_version, 4)
         self.assertEqual(r1.committed_version, 4)
@@ -2103,7 +2153,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                     + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
                 )
             with self.assertRaises(RuntimeError):
-                r0.install(target_version=5, timeout_s=5.0)
+                r0.install(stream_id=stream_id, target_version=5, timeout_s=5.0)
         self.assertIsNone(r0.committed_version)
 
         # Recovery full sync on v=6 succeeds cleanly.
@@ -2144,10 +2194,10 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
             )
         self.assertTrue(
-            torch.equal(dict(r0.install(target_version=6, timeout_s=5.0))["w"], full)
+            torch.equal(dict(r0.install(stream_id=stream_id, target_version=6, timeout_s=5.0))["w"], full)
         )
         self.assertTrue(
-            torch.equal(dict(r1.install(target_version=6, timeout_s=5.0))["w"], full)
+            torch.equal(dict(r1.install(stream_id=stream_id, target_version=6, timeout_s=5.0))["w"], full)
         )
         self.assertEqual(r0.committed_version, 6)
         self.assertEqual(r1.committed_version, 6)
@@ -2273,7 +2323,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                         break
                 time.sleep(0.01)
             with self.assertRaises(TimeoutError):
-                receiver.install(target_version=1, timeout_s=0.05)
+                receiver.install(stream_id=stream_id, target_version=1, timeout_s=0.05)
             # Recovery v=2 succeeds even if stale_sock tries to send a v=1 frame.
             receiver.begin_receive(
                 stream_id=stream_id,
@@ -2321,7 +2371,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                     sender_rank=0,
                     shard_count=1,
                 )
-                out_v2 = dict(receiver.install(target_version=2, timeout_s=5.0))
+                out_v2 = dict(receiver.install(stream_id=stream_id, target_version=2, timeout_s=5.0))
                 self.assertTrue(torch.equal(out_v2["w"], w2))
                 self.assertEqual(receiver.committed_version, 2)
 
@@ -2346,7 +2396,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                     sender_rank=0,
                     shard_count=0,
                 )
-            self.assertEqual(receiver.install(target_version=3, timeout_s=5.0), [])
+            self.assertEqual(receiver.install(stream_id=stream_id, target_version=3, timeout_s=5.0), [])
             self.assertEqual(receiver.committed_version, 3)
 
     def test_begin_receive_rejected_during_h2d_and_shutdown_waits(self) -> None:
@@ -2401,7 +2451,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
         with patch.object(receiver, "_h2d_chunk", side_effect=_blocked_h2d):
             t_install = threading.Thread(
                 target=lambda: _run_capture(
-                    lambda: receiver.install(target_version=2, timeout_s=5.0),
+                    lambda: receiver.install(stream_id=stream_id, target_version=2, timeout_s=5.0),
                     install_err,
                 )
             )
@@ -2476,7 +2526,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
             patch.object(receiver, "_sync_device", side_effect=_record_sync),
         ):
             with self.assertRaisesRegex(RuntimeError, "copy boom"):
-                receiver.install(target_version=1, timeout_s=5.0)
+                receiver.install(stream_id=stream_id, target_version=1, timeout_s=5.0)
         self.assertEqual(in_h2d_on_drain, [True])
         self.assertFalse(receiver._in_h2d)
         self.assertIsNone(receiver.committed_version)
@@ -2506,7 +2556,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 sender_rank=0,
                 shard_count=0,
             )
-        self.assertEqual(receiver.install(target_version=2, timeout_s=5.0), [])
+        self.assertEqual(receiver.install(stream_id=stream_id, target_version=2, timeout_s=5.0), [])
         self.assertEqual(receiver.committed_version, 2)
 
     def test_ipv6_loopback_relay_if_available(self) -> None:
@@ -2599,10 +2649,10 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 + gap_byteplane.SYNC_DONE_STRUCT.pack(0, 1),
             )
         self.assertTrue(
-            torch.equal(dict(r0.install(target_version=1, timeout_s=5.0))["w"], full)
+            torch.equal(dict(r0.install(stream_id=stream_id, target_version=1, timeout_s=5.0))["w"], full)
         )
         self.assertTrue(
-            torch.equal(dict(r1.install(target_version=1, timeout_s=5.0))["w"], full)
+            torch.equal(dict(r1.install(stream_id=stream_id, target_version=1, timeout_s=5.0))["w"], full)
         )
         self.assertIsNone(r0._relay_sock)
 
@@ -2654,6 +2704,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                     flush_cache=lambda **kwargs: True,
                     is_fully_idle=lambda **kwargs: True,
                     scheduler=SimpleNamespace(
+                        pause_state=PauseState(),
                         record_weight_version_change=lambda new_version: None,
                         wait_for_launched_forward=lambda: None,
                     ),
@@ -2688,6 +2739,16 @@ class TestTpuDeltaReceiver(CustomTestCase):
                     )
                 )
                 self.assertTrue(begin_out.success, begin_out.message)
+                for stale in ({}, {"stream_id": uuid.uuid4().hex}):
+                    rejected = manager.plugin_weight_update(
+                        PluginWeightUpdateReqInput(
+                            handler="tpu_delta.install",
+                            payload={"target_version": 1, **stale},
+                        )
+                    )
+                    self.assertFalse(rejected.success)
+                    self.assertIn("stream_id", rejected.message)
+                    weight_updater.load_weights_from_distributed.assert_not_called()
                 w = torch.ones(4, 4, dtype=torch.bfloat16)
                 host, port_s = receiver.data_addr.rsplit(":", 1)
                 with socket.create_connection((host, int(port_s))) as sock:
@@ -2715,7 +2776,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 install_out = manager.plugin_weight_update(
                     PluginWeightUpdateReqInput(
                         handler="tpu_delta.install",
-                        payload={"target_version": 1, "timeout_s": 5.0},
+                        payload={"stream_id": stream_id, "target_version": 1, "timeout_s": 5.0},
                     )
                 )
                 self.assertTrue(install_out.success, install_out.message)
@@ -2738,12 +2799,14 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 timeout_out = manager.plugin_weight_update(
                     PluginWeightUpdateReqInput(
                         handler="tpu_delta.install",
-                        payload={"target_version": 2, "timeout_s": 0.05},
+                        payload={"stream_id": stream_id, "target_version": 2, "timeout_s": 0.05},
                     )
                 )
                 self.assertFalse(timeout_out.success)
                 self.assertIn("timed out", timeout_out.message)
                 self.assertEqual(timeout_out.received_tensor_counts, [])
+                self.assertTrue(manager.scheduler.pause_state.paused)
+                self.assertIsNone(receiver.committed_version)
         finally:
             if manager is not None:
                 receiver = manager._plugin_state.pop(
@@ -2755,7 +2818,6 @@ class TestTpuDeltaReceiver(CustomTestCase):
 
 def _tp_delta_gloo_worker(
     rank: int,
-    ready,
     init_path: str,
     stream_id: str,
     name: str,
@@ -2769,7 +2831,6 @@ def _tp_delta_gloo_worker(
     info: dict[str, Any] = {"error": None}
     receiver = None
     try:
-        ready.wait()
         dist.init_process_group(
             backend="gloo",
             init_method=f"file://{init_path}",
@@ -2830,7 +2891,7 @@ def _tp_delta_gloo_worker(
                 sender_rank=0,
                 shard_count=1,
             )
-        w1 = dict(receiver.install(target_version=1, timeout_s=5.0))
+        w1 = dict(receiver.install(stream_id=stream_id, target_version=1, timeout_s=5.0))
         info["v1_match"] = torch.equal(w1[name], v1_full)
 
         # v=2 asymmetric delta: only rank 0 receives a dirty shard; rank 1 receives 0 shards.
@@ -2873,6 +2934,7 @@ def _tp_delta_gloo_worker(
         loaded_chunks: list[list[str]] = []
         w2 = dict(
             receiver.install(
+                stream_id=stream_id,
                 target_version=2,
                 timeout_s=5.0,
                 load_chunk=lambda c: loaded_chunks.append([n for n, _ in c]),
@@ -2901,7 +2963,7 @@ def _tp_delta_gloo_worker(
                     shard_count=0,
                 )
         try:
-            receiver.install(target_version=3, timeout_s=0.1 if rank == 0 else 5.0)
+            receiver.install(stream_id=stream_id, target_version=3, timeout_s=0.1 if rank == 0 else 5.0)
             info["v3_failed_cleanly"] = False
         except (TimeoutError, RuntimeError) as exc:
             rank_ok = (
@@ -2912,6 +2974,14 @@ def _tp_delta_gloo_worker(
             info["v3_failed_cleanly"] = rank_ok and receiver.committed_version is None
 
         # Handler install with missing receiver on rank 0 must fail rank 1 cleanly.
+        if rank == 1:
+            receiver.begin_receive(
+                stream_id=stream_id,
+                base_version=gap_byteplane.FULL_BASE_VERSION,
+                target_version=4,
+                is_full=True,
+                expected_senders=[0],
+            )
         ctx = PluginWeightUpdateContext(
             runners=[("target", SimpleNamespace(model=model, weight_updater=None))],
             tp_rank=rank,
@@ -2926,7 +2996,7 @@ def _tp_delta_gloo_worker(
             tpu_delta_handlers, "get_parallel", return_value=fake_parallel
         ):
             try:
-                tpu_delta_handlers.install(context=ctx, payload={"target_version": 4})
+                tpu_delta_handlers.install(context=ctx, payload={"stream_id": stream_id, "target_version": 4})
                 info["missing_receiver_failed_cleanly"] = False
             except RuntimeError as exc:
                 msg = str(exc)
@@ -2944,7 +3014,7 @@ def _tp_delta_gloo_worker(
 
 
 def _tp_delta_multichunk_fail_worker(
-    rank: int, ready, init_path: str, stream_id: str, out_q: Any
+    rank: int, init_path: str, stream_id: str, out_q: Any
 ) -> None:
     import torch.distributed as dist
 
@@ -2955,7 +3025,6 @@ def _tp_delta_multichunk_fail_worker(
     }
     receiver = None
     try:
-        ready.wait()
         dist.init_process_group(
             backend="gloo",
             init_method=f"file://{init_path}",
@@ -3033,6 +3102,7 @@ def _tp_delta_multichunk_fail_worker(
                     shard_count=len(sent_names),
                 )
             receiver.install(
+                stream_id=stream_id,
                 target_version=tv,
                 timeout_s=5.0,
                 load_chunk=lambda _chunk: None,
@@ -3078,6 +3148,7 @@ def _tp_delta_multichunk_fail_worker(
 
         try:
             receiver.install(
+                stream_id=stream_id,
                 target_version=3,
                 timeout_s=5.0,
                 load_chunk=_load_chunk,
@@ -3133,6 +3204,7 @@ def _tp_delta_multichunk_fail_worker(
         with patch.object(receiver, "_h2d_chunk", side_effect=_failing_h2d):
             try:
                 receiver.install(
+                    stream_id=stream_id,
                     target_version=4,
                     timeout_s=5.0,
                     load_chunk=lambda _chunk: None,

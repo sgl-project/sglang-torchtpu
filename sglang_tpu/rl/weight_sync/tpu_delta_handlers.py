@@ -472,6 +472,8 @@ def install(
             )
         runner = _target_runner(context)
         target_version = payload["target_version"]
+        stream_id = payload["stream_id"]
+        receiver.validate_install(stream_id=stream_id, target_version=target_version)
     except Exception as exc:  # noqa: BLE001 — agree across TP before entering receiver.install()
         local_exc = exc
     if context.tp_size > 1:
@@ -483,17 +485,26 @@ def install(
             tp_rank=context.tp_rank,
             local_error=local_exc,
             action="tpu_delta.install",
-            state=-1 if receiver is None else receiver.tp_gathered_count,
+            state=None if local_exc else (receiver.tp_gathered_count, stream_id, target_version),
         )
         if len(set(counts)) != 1:
             raise RuntimeError(
                 "Skipping tpu_delta.install because TP ranks disagree on "
-                f"tp_gathered_count: {counts}"
+                f"tp_gathered_count, stream or version: {counts}"
             )
     elif local_exc is not None:
         raise local_exc
 
     assert receiver is not None and runner is not None
+
+    def invalidate() -> None:
+        # Argument validation may fail before install consumes the active receive.
+        receiver.abort_receive(target_version=target_version)
+        receiver.invalidate()
+
+    if context.register_invalidator is not None:
+        context.register_invalidator(invalidate)
+
     direct_targets = (
         None
         if receiver.pretiled_experts
@@ -512,9 +523,9 @@ def install(
             chunk, d_cnt, fb_cnt, copy_s, unroll_s = _direct_copy_grouped_experts(
                 chunk,
                 direct_targets,
-                specs=receiver._specs,
-                ep_size=receiver._ep_size,
-                ep_rank=receiver._ep_rank,
+                specs=receiver.specs,
+                ep_size=receiver.ep_size,
+                ep_rank=receiver.ep_rank,
                 allow_empty=True,
             )
             direct_totals[0] += d_cnt
@@ -531,6 +542,7 @@ def install(
     # plugin_weight_update marks the session as loaded and coordinates TP agreement.
     raw_chunk_bytes = payload.get("h2d_chunk_bytes")
     final_weights = receiver.install(
+        stream_id=stream_id,
         target_version=target_version,
         timeout_s=payload.get("timeout_s"),
         load_chunk=_load_chunk,
@@ -543,9 +555,9 @@ def install(
         final_weights, d_cnt, fb_cnt, copy_s, unroll_s = _direct_copy_grouped_experts(
             final_weights,
             direct_targets,
-            specs=receiver._specs,
-            ep_size=receiver._ep_size,
-            ep_rank=receiver._ep_rank,
+            specs=receiver.specs,
+            ep_size=receiver.ep_size,
+            ep_rank=receiver.ep_rank,
             allow_empty=False,
         )
         direct_totals[0] += d_cnt

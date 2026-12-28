@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import os
 from typing import Any
@@ -13,7 +14,6 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
-from sglang_tpu.rl.weight_sync.tpu_delta_handlers import DELTA_WEIGHT_UPDATE_HANDLERS
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
     TpuSyncReceiver,
@@ -155,6 +155,18 @@ def install(
         sync_uuid=payload.get("sync_uuid"),
         timeout_s=payload.get("timeout_s"),
     )
+
+
+# The delta wheel is optional for users of the independent Raiden transport.
+if (
+    importlib.util.find_spec("tpu_weight_sync") is not None
+    and importlib.util.find_spec("tpu_weight_sync.delta.adapters") is not None
+):
+    from sglang_tpu.rl.weight_sync.tpu_delta_handlers import (
+        DELTA_WEIGHT_UPDATE_HANDLERS,
+    )
+else:
+    DELTA_WEIGHT_UPDATE_HANDLERS = {}
 
 
 WEIGHT_UPDATE_HANDLERS = {

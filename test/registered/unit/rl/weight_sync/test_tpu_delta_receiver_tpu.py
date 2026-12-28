@@ -15,7 +15,10 @@ import torch
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.rl.weight_sync import gap_byteplane, tpu_delta_receiver
+
+_HAS_DELTA = importlib.util.find_spec("tpu_weight_sync") is not None
+if _HAS_DELTA:
+    from sglang_tpu.rl.weight_sync import gap_byteplane, tpu_delta_receiver
 
 register_tpu_ci(est_time=15, suite="stage-a-test-tpu-unit", chips=1)
 
@@ -91,6 +94,7 @@ def _send_done(
 
 
 @unittest.skipUnless(_TPU_AVAILABLE, "requires TPU")
+@unittest.skipUnless(_HAS_DELTA, "Install the tpu-delta extra for delta receiver tests")
 class TestTpuDeltaReceiverOnTpu(CustomTestCase):
     def test_pinned_mirror_full_delta_and_error_drain_on_tpu(self) -> None:
         stream_id = uuid.uuid4().hex
@@ -158,7 +162,7 @@ class TestTpuDeltaReceiverOnTpu(CustomTestCase):
                 target_version=1,
                 payload=gap_byteplane.SYNC_DONE_STRUCT.pack(0, 2),
             )
-        out_v1 = dict(receiver.install(target_version=1, timeout_s=5.0))
+        out_v1 = dict(receiver.install(stream_id=stream_id, target_version=1, timeout_s=5.0))
         self.assertEqual(receiver.committed_version, 1)
         self.assertEqual(out_v1["w"].device.type, "tpu")
         self.assertEqual(out_v1["a"].device.type, "tpu")
@@ -197,7 +201,7 @@ class TestTpuDeltaReceiverOnTpu(CustomTestCase):
                 base_version=1,
                 target_version=2,
             )
-        out_v2 = dict(receiver.install(target_version=2, timeout_s=5.0))
+        out_v2 = dict(receiver.install(stream_id=stream_id, target_version=2, timeout_s=5.0))
         self.assertEqual(list(out_v2), ["w"])
         self.assertEqual(out_v2["w"].device.type, "tpu")
         self.assertTrue(torch.equal(out_v2["w"].cpu(), w1))
@@ -242,7 +246,7 @@ class TestTpuDeltaReceiverOnTpu(CustomTestCase):
             patch.object(receiver, "_sync_device", side_effect=_track_sync),
         ):
             with self.assertRaisesRegex(RuntimeError, "tpu boom"):
-                receiver.install(target_version=3, timeout_s=5.0)
+                receiver.install(stream_id=stream_id, target_version=3, timeout_s=5.0)
         self.assertTrue(drained.is_set())
         self.assertFalse(receiver._in_h2d)
         self.assertIsNone(receiver.committed_version)
