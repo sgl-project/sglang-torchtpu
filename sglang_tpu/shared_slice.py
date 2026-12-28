@@ -58,7 +58,11 @@ def spec() -> Optional[SharedSlice]:
     return SharedSlice(int(offset), int(size), host, int(port))
 
 
-def _check_node_leader_broadcast() -> None:
+def _check_world_groups() -> None:
+    # Verification creates a slice-wide Gloo group before exiting. Other
+    # engines may be serving rather than verifying and will never join it.
+    if os.environ.get("VERIFY_SPMD_SAFE") == "1":
+        raise ValueError("Disable VERIFY_SPMD_SAFE for multi-engine shared slices")
     # Node fan-out creates Gloo groups over the default world. Independent
     # engines would reuse group names in the same slice-wide store.
     if core_envs.SGLANG_ENABLE_NODE_LEADER_REQUEST_BROADCAST.get():
@@ -68,6 +72,18 @@ def _check_node_leader_broadcast() -> None:
         )
 
 
+def _host_width(shared: SharedSlice) -> int:
+    hosts = [h for h in os.environ.get("TPU_WORKER_HOSTNAMES", "").split(",") if h]
+    width = int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", 8))
+    if len(hosts) > 1:
+        if width <= 0 or len(hosts) * width != shared.size:
+            raise ValueError("TPU_WORKER_HOSTNAMES must describe the full shared slice")
+        return width
+    if shared.size <= 0 or shared.size > width:
+        raise ValueError("Single-host slice must fit TORCH_TPU_DEVICES_PER_HOST")
+    return shared.size
+
+
 def validate_multi_engine_launch(pp_size: int, tp_size: int) -> None:
     """Check the shared rendezvous before parents can pick engine-local ports."""
     if not envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get():
@@ -75,7 +91,7 @@ def validate_multi_engine_launch(pp_size: int, tp_size: int) -> None:
     shared = spec()
     if shared is None:
         raise ValueError(f"Multi-engine serving requires {ENV_VAR}")
-    _check_node_leader_broadcast()
+    _check_world_groups()
     # The lockstep wave passes slice ranks to an engine-sized permutation.
     if pp_size > 1 and not envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
         raise ValueError(
@@ -85,14 +101,8 @@ def validate_multi_engine_launch(pp_size: int, tp_size: int) -> None:
     # mesh would wait for stages that are still waiting for their input.
     if pp_size > 1 and tp_size > 1:
         raise ValueError("Shared-slice pipeline stages require TP1")
-    hosts = [h for h in os.environ.get("TPU_WORKER_HOSTNAMES", "").split(",") if h]
-    if len(hosts) > 1:
+    if _host_width(shared) < shared.size:
         # _prepare_tpu_env rebuilds the endpoints from the ordered host list.
-        if (
-            len(hosts) * int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", 8))
-            != shared.size
-        ):
-            raise ValueError("TPU_WORKER_HOSTNAMES must describe the full shared slice")
         validate_shared_slice_topology(shared.size)
     else:
         addresses = os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES", "").split(",")
@@ -116,12 +126,8 @@ def enter_slice_env(shared: SharedSlice) -> JobRank:
     if multi_engine:
         # The worker's LOCAL_WORLD_SIZE is engine-local: two engines on the
         # same host would otherwise both start binding devices at zero.
-        local_world = min(
-            shared.size, int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", 8))
-        )
-        if local_world <= 0 or shared.size % local_world:
-            raise ValueError("The shared slice must consist of whole TPU hosts")
-        _check_node_leader_broadcast()
+        _check_world_groups()
+        local_world = _host_width(shared)
         os.environ["TORCH_TPU_TIER2_COMPILATION_CACHE"] = "disabled"
     os.environ["RANK"] = str(slice_rank)
     os.environ["WORLD_SIZE"] = str(shared.size)

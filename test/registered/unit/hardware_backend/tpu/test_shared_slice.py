@@ -129,13 +129,16 @@ class TestSharedSliceReceiver(CustomTestCase):
 
 
 class TestSliceEnvironment(CustomTestCase):
-    def test_node_leader_broadcast_rejected_before_shared_group_creation(self):
+    @parameterized.expand(
+        [("SGLANG_ENABLE_NODE_LEADER_REQUEST_BROADCAST",), ("VERIFY_SPMD_SAFE",)]
+    )
+    def test_reject_world_groups_before_shared_startup(self, flag):
         with patch.dict(
             os.environ,
             {
                 shared_slice.ENV_VAR: "2,4,h:1234",
                 "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
-                "SGLANG_ENABLE_NODE_LEADER_REQUEST_BROADCAST": "1",
+                flag: "1",
                 "TPU_WORKER_HOSTNAMES": "host0,host1,host2,host3",
                 "TORCH_TPU_DEVICES_PER_HOST": "1",
                 "TORCH_TPU_TOPOLOGY": "2,2,1",
@@ -144,9 +147,9 @@ class TestSliceEnvironment(CustomTestCase):
             },
             clear=True,
         ):
-            with self.assertRaisesRegex(ValueError, "NODE_LEADER_REQUEST_BROADCAST"):
+            with self.assertRaisesRegex(ValueError, flag):
                 shared_slice.validate_multi_engine_launch(1, 2)
-            with self.assertRaisesRegex(ValueError, "NODE_LEADER_REQUEST_BROADCAST"):
+            with self.assertRaisesRegex(ValueError, flag):
                 shared_slice.enter_slice_env(shared_slice.spec())
             self.assertEqual(os.environ["RANK"], "0")
             os.environ["SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE"] = "0"
@@ -261,6 +264,7 @@ class TestMultiEngineSlice(CustomTestCase):
             {
                 "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
                 "TORCH_TPU_DEVICES_PER_HOST": "8",
+                "TPU_WORKER_HOSTNAMES": "host0,host1",
                 "TPU_VISIBLE_DEVICES": "0",
                 "TPU_VISIBLE_CHIPS": "0",
                 "RANK": "0",
@@ -272,6 +276,26 @@ class TestMultiEngineSlice(CustomTestCase):
             self.assertEqual(os.environ["LOCAL_RANK"], "1")
             self.assertEqual(os.environ["TPU_VISIBLE_DEVICES"], "1")
             self.assertEqual(os.environ["TPU_VISIBLE_CHIPS"], "1")
+
+    def test_single_host_rejects_wrapping_device_ranks(self):
+        with patch.dict(
+            os.environ,
+            {
+                shared_slice.ENV_VAR: "4,8,h:1234",
+                "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                "TORCH_TPU_DEVICES_PER_HOST": "4",
+                "TORCH_TPU_SLICEBUILDER_ADDRESSES": ",".join(
+                    f"localhost:{8000 + r}" for r in range(8)
+                ),
+                "RANK": "0",
+                "WORLD_SIZE": "2",
+            },
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "TORCH_TPU_DEVICES_PER_HOST"):
+                shared_slice.validate_multi_engine_launch(1, 2)
+            with self.assertRaisesRegex(ValueError, "TORCH_TPU_DEVICES_PER_HOST"):
+                shared_slice.enter_slice_env(shared_slice.spec())
 
     def test_one_host_uses_slice_devices_and_one_rendezvous(self):
         addresses = ",".join(f"localhost:{8000 + r}" for r in range(8))
@@ -433,6 +457,7 @@ class TestMultiEngineSlice(CustomTestCase):
                 "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
                 "SGLANG_TPU_ICI_SLICE_ID": "example" if rank == 0 else "",
                 "TORCH_TPU_DEVICES_PER_HOST": "2",
+                "TPU_WORKER_HOSTNAMES": "host0,host1,host2,host3",
                 "RANK": str(rank - offset),
                 "WORLD_SIZE": str(size),
                 "LOCAL_RANK": str(rank % 2),
