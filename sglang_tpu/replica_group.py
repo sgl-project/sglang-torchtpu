@@ -8,7 +8,11 @@ import torch.distributed as dist
 
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang_tpu import shared_slice
-from sglang_tpu.dp_replicas import clear_replica_session, get_replica_session
+from sglang_tpu.dp_replicas import (
+    ReplicaSession,
+    clear_replica_session,
+    get_replica_session,
+)
 
 
 def _active_session():
@@ -109,10 +113,13 @@ class ReplicaGroupCoordinator(GroupCoordinator):
         kwargs["rank_offset"] = rank_base
         super().__init__(group_ranks, *args, **kwargs)
         self._sub_collective_spec = None
+        # Pipeline replicas compile each stage on its own TP mesh. An engine-wide
+        # collective would give the same graph a second device assignment.
+        if isinstance(session, ReplicaSession) and session.pp_size > 1:
+            return
         engine_size = session.engine_size
         if (
-            isinstance(session, shared_slice.SharedSliceSession)
-            and dist.is_initialized()
+            dist.is_initialized()
             and engine_size < dist.get_world_size()
             and 1 < self.world_size < engine_size
             and engine_size % self.world_size == 0

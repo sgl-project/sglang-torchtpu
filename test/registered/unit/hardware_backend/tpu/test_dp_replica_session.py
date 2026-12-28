@@ -16,7 +16,8 @@ import torch.distributed as dist
 from sglang.srt.distributed import parallel_state
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import publish_build_topology
-from sglang_tpu import dp_replicas
+from sglang_tpu import dp_replicas, shared_slice
+from sglang_tpu.compilation.compiled_forward_shim import in_model_forward
 from sglang_tpu.replica_group import ReplicaGroupCoordinator
 from sglang_tpu.tpu_platform import TpuSRTPlatform
 
@@ -115,6 +116,49 @@ def test_pipeline_engines_add_stage_and_world_groups():
     assert dp_replicas.device_group_ranks(4, 2, 2, pp_size=1) == (
         dp_replicas.device_group_ranks(4, 2, 2)
     )
+
+
+@pytest.mark.parametrize(
+    "rank,layout,group_name,use_engine_world",
+    [
+        (0, "pp2", "tp", False),
+        (6, "pp2", "tp", False),
+        (6, "pp1", "moe_tp", True),
+        (6, "shared", "attention_tp", True),
+    ],
+)
+def test_forward_collective_mesh(
+    monkeypatch, rank, layout, group_name, use_engine_world
+):
+    # A two-rank group is a whole stage in PP2, but only a subgroup in PP1.
+    pp_size = 2 if layout == "pp2" else 1
+    tp_size = 4 // pp_size
+    groups = {
+        r: object()
+        for r in dp_replicas.device_group_ranks(2, tp_size, 2, pp_size=pp_size)
+        if rank in r
+    }
+    if layout == "shared":
+        session = shared_slice.SharedSliceSession(4, 4, groups)
+        monkeypatch.setattr(shared_slice._state, "session", session)
+    else:
+        session = dp_replicas.ReplicaSession(
+            rank // 4, 2, tp_size, 2, device=rank, pp_size=pp_size
+        )
+        session.device_groups = groups
+        monkeypatch.setattr(dp_replicas, "_active_session", session)
+    monkeypatch.setattr(parallel_state.platforms, "current_platform", TpuSRTPlatform())
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda: rank)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(dist, "new_group", Mock())
+    group = parallel_state.init_model_parallel_group(
+        [[0, 1], [2, 3]], local_rank=rank, backend="tpu_dist", group_name=group_name
+    )
+    assert group.device_group is groups[(rank, rank + 1)]
+    tensor = SimpleNamespace(is_cpu=False, device=SimpleNamespace(type="tpu"))
+    with in_model_forward():
+        assert group._use_engine_world_collective(tensor) is use_engine_world
 
 
 def test_replica_boxes_tile_a_4x4x4(monkeypatch):
