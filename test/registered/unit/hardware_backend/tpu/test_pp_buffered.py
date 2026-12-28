@@ -1072,6 +1072,21 @@ class TestWireTilesMaps(unittest.TestCase):
 
 
 class TestWireTilesOrder(unittest.TestCase):
+    def setUp(self):
+        # Only the buffered hand-off carries a tile-ordered wire.
+        self.enterContext(tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True))
+
+    def test_plain_wire_without_the_handoff_or_at_a_refused_width(self):
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("*:row"):
+            self.assertEqual(pp_wire.wire_tiles_order(512, 256), pp_wire.ROW)
+            # At 128 columns the plain wire is already tile-ordered
+            # (wire_width_refusal); warmup must not trace an encode there.
+            self.assertIsNone(pp_wire.wire_tiles_order(16, 128))
+            self.assertIsNone(pp_wire.proxy_wire_shape(16, 128))
+            with tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(False):
+                self.assertIsNone(pp_wire.wire_tiles_order(512, 256))
+                self.assertIsNone(pp_wire.proxy_wire_shape(512, 256))
+
     def test_table_default_and_divisibility(self):
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("8192:col, *:row"):
             self.assertTrue(pp_wire.wire_tiles_configured())
@@ -1219,6 +1234,9 @@ def run_wide_stage(handoff, schedule, received, errors):
 
 
 class TestWireTilesHandoff(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True))
+
     def _run(self, handoffs, schedule):
         received = [[] for _ in handoffs]
         errors = []

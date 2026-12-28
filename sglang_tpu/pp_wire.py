@@ -143,12 +143,6 @@ def _rows_fit(order: str, rows: int) -> bool:
     return rows % (WIRE_WIDTH if order == COL else TILE_ROWS) == 0
 
 
-def tiles_fit(order: str, rows: int, width: int) -> bool:
-    """Whether a [rows, width] activation tiles evenly in ``order``: col tiles
-    hold 128 tokens, row tiles 8, and both 128 columns."""
-    return width % WIRE_WIDTH == 0 and _rows_fit(order, rows)
-
-
 # Opted-in models call this inside their compiled forward. Dynamo ignores
 # functools.cache and would trace into the table parsing; it calls this on the
 # host instead and keeps the answer, which is fixed per process by the env
@@ -156,16 +150,23 @@ def tiles_fit(order: str, rows: int, width: int) -> bool:
 @torch.compiler.assume_constant_result
 def wire_tiles_order(rows: int, width: int) -> str | None:
     """The tile order a [rows, width] activation travels in, or None for the
-    plain wire. Counts that do not tile evenly travel plain. A malformed table
-    gives None: the scheduler refuses it on every rank together
-    (build_pp_buffered_handoff), so warmup and precompilation must not raise on
-    it first."""
+    plain wire. Only the buffered hand-off carries a tile-ordered wire, and only
+    for a width wire_width_refusal accepts; counts that do not tile evenly travel
+    plain. Without the hand-off, at a refused width or under a malformed table
+    it gives None: the scheduler refuses a set table on every rank together
+    (build_pp_buffered_handoff), so warmup and precompilation must trace the
+    plain wire and not raise first."""
+    if (
+        not tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
+        or wire_width_refusal(width) is not None
+    ):
+        return None
     try:
         table, default = _wire_table()
     except ValueError:
         return None
     order = table.get(rows, default)
-    if order is None or not tiles_fit(order, rows, width):
+    if order is None or not _rows_fit(order, rows):
         return None
     return order
 
