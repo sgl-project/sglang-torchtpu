@@ -7,7 +7,7 @@ import sys
 from sglang.test.ci.ci_register import register_tpu_ci
 
 register_tpu_ci(
-    est_time=300,
+    est_time=600,
     suite="stage-a-test-tpu-unit",
     chips=1,
     labels=["singlehost", "infra", "accuracy"],
@@ -109,7 +109,7 @@ def _stable_topk_batch_ref(
 
 
 def _make_distribution(
-    distribution: str, rows: int, width: int, seed: int = 17
+    distribution: str, rows: int, width: int, seed: int = 17, *, k: int = 2048
 ) -> np.ndarray:
     rng = np.random.default_rng(seed)
     scores = rng.normal(size=(rows, width)).astype(np.float32)
@@ -173,6 +173,96 @@ def _make_distribution(
         scores[:] = -np.inf
     elif distribution == "all_nan":
         scores[:] = np.nan
+    elif distribution == "heavy_tail_pareto":
+        scores = np.minimum(
+            np.maximum(rng.random((rows, width), dtype=np.float32), np.float32(1e-4))
+            ** np.float32(-0.6),
+            np.float32(1e6),
+        )
+    elif distribution == "prefix_sink_512":
+        scores = rng.uniform(0.0, 0.5, size=(rows, width)).astype(np.float32)
+        sink = min(512, width)
+        scores[:, :sink] = rng.uniform(500.0, 510.0, size=(rows, sink)).astype(
+            np.float32
+        )
+    elif distribution == "local_burst_25k":
+        scores = rng.uniform(0.0, 0.5, size=(rows, width)).astype(np.float32)
+        burst = min(25000, max(1, width // 3))
+        start = min(width // 2, width - burst)
+        scores[:, start : start + burst] = rng.uniform(
+            20.0, 21.0, size=(rows, burst)
+        ).astype(np.float32)
+    elif distribution == "midpoint_hidden_peak":
+        scores = rng.uniform(-1.0, 0.0, size=(rows, width)).astype(np.float32)
+        burst = min(max(2 * k, 18000), max(1, width // 5))
+        start = min(max(0, width // 4 - burst // 2), width - burst)
+        scores[:, start : start + burst] = rng.uniform(
+            10.0, 12.0, size=(rows, burst)
+        ).astype(np.float32)
+    elif distribution == "midpoint_only_winners":
+        # Winners stay < k and inside 4-strata midpoints to stress overestimation.
+        scores = rng.uniform(-5.0, -1.0, size=(rows, width)).astype(np.float32)
+        stratum = max(1, width // 4)
+        eff_slice = min(2048, stratum)
+        mid_pad = (stratum - eff_slice) // 2
+        target = max(1, min(k - 1 if k > 1 else 1, width // 2))
+        per_win = max(1, target // 4)
+        placed = 0
+        for s in range(4):
+            start = ((s * stratum + mid_pad) // 128) * 128
+            take = min(max(0, width - start), eff_slice, per_win, target - placed)
+            if take > 0:
+                scores[:, start : start + take] = rng.uniform(
+                    10.0, 12.0, size=(rows, take)
+                ).astype(np.float32)
+                placed += take
+    elif distribution in ("odd_period_127", "gvr_guard_plateau"):
+        high_step = 127 if distribution == "odd_period_127" else 128
+        row = np.zeros(width, dtype=np.float32)
+        row[::8] = np.float32(1.0)
+        row[::high_step] = np.float32(3.0)
+        scores[:] = row
+    elif distribution == "relu_sparse_995":
+        scores = np.zeros((rows, width), dtype=np.float32)
+        pos_cnt = max(1, width // 200)
+        for row in range(rows):
+            idx = rng.choice(width, size=pos_cnt, replace=False)
+            scores[row, idx] = rng.uniform(0.5, 2.5, size=pos_cnt).astype(np.float32)
+    elif distribution == "tie_30pct":
+        scores = rng.uniform(-2.0, -1.0, size=(rows, width)).astype(np.float32)
+        tie_cnt = max(1, (width * 3) // 10)
+        scores[:, :tie_cnt] = np.float32(0.0)
+        above = min(512, max(1, k // 2), max(1, width // 256), width - tie_cnt)
+        if above > 0:
+            scores[:, tie_cnt : tie_cnt + above] = rng.uniform(
+                1.0, 2.0, size=(rows, above)
+            ).astype(np.float32)
+    elif distribution == "zero_prefix":
+        scores = np.zeros((rows, width), dtype=np.float32)
+        tail = min(1500, max(1, width // 8))
+        scores[:, width - tail :] = rng.normal(size=(rows, tail)).astype(np.float32)
+    elif distribution == "few_above":
+        scores = np.zeros((rows, width), dtype=np.float32)
+        count = max(1, min(k // 3 if k >= 3 else 1, width))
+        for row in range(rows):
+            scores[row, rng.choice(width, size=count, replace=False)] = np.float32(1.0)
+    elif distribution == "span_overflow":
+        scores = rng.uniform(0.0, 0.5, size=(rows, width)).astype(np.float32)
+        scores[:, ::8] = np.float32(-3e38)
+        scores[:, 1::8] = np.float32(3e38)
+    elif distribution == "dual_extreme":
+        scores = rng.uniform(0.0, 0.5, size=(rows, width)).astype(np.float32)
+        scores[:, : min(32, width)] = np.float32(1e6)
+        if width > 32:
+            scores[:, 32::16] = np.float32(-1e6)
+    elif distribution == "neg_outlier":
+        scores = rng.uniform(0.0, 0.5, size=(rows, width)).astype(np.float32)
+        scores[:, ::16] = np.float32(-1e6)
+    elif distribution == "neginf_kth_tie":
+        scores = np.full((rows, width), np.float32(-np.inf), dtype=np.float32)
+        finite = max(0, min(width, k - 100))
+        if finite > 0:
+            scores[:, :finite] = rng.normal(size=(rows, finite)).astype(np.float32)
     elif distribution != "normal":
         raise ValueError(f"Unknown distribution: {distribution}")
     return scores
@@ -350,6 +440,21 @@ def test_mid_width_exact(width, k, distribution, exclude_neg_inf):
         "with_nans",
         "all_neg_inf",
         "all_nan",
+        "heavy_tail_pareto",
+        "prefix_sink_512",
+        "local_burst_25k",
+        "midpoint_hidden_peak",
+        "midpoint_only_winners",
+        "odd_period_127",
+        "gvr_guard_plateau",
+        "relu_sparse_995",
+        "tie_30pct",
+        "zero_prefix",
+        "few_above",
+        "span_overflow",
+        "dual_extreme",
+        "neg_outlier",
+        "neginf_kth_tie",
     ],
 )
 @pytest.mark.parametrize("exclude_neg_inf", [False, True])
@@ -357,7 +462,7 @@ def test_wide_64k_distributions(k, distribution, exclude_neg_inf):
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore selection requires TPU")
     rows, width = 32, 65536
-    scores_np = _make_distribution(distribution, rows, width, seed=17)
+    scores_np = _make_distribution(distribution, rows, width, seed=17, k=k)
     out_vals, out_ids = sparsecore_topk(
         jnp.asarray(scores_np),
         k=k,
@@ -589,6 +694,128 @@ def test_inside_fori_loop(with_lengths):
     looped = np.asarray(run_looped(scores, lengths))
     direct = np.asarray(run_tile(scores, lengths))
     np.testing.assert_array_equal(looped, direct)
+
+
+@pytest.mark.parametrize(
+    "distribution",
+    [
+        "midpoint_hidden_peak",
+        "midpoint_only_winners",
+        "prefix_sink_512",
+        "local_burst_25k",
+        "odd_period_127",
+        "gvr_guard_plateau",
+        "relu_sparse_995",
+        "tie_30pct",
+        "zero_prefix",
+        "few_above",
+    ],
+)
+@pytest.mark.parametrize("width", [131072, 1048576])
+def test_adversarial_sampling_wide(distribution, width):
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore selection requires TPU")
+    rows, k = 32, 2048
+    scores_np = _make_distribution(distribution, rows, width, seed=17, k=k)
+    out_vals, out_ids = sparsecore_topk(
+        jnp.asarray(scores_np),
+        k=k,
+        exclude_neg_inf=True,
+        return_values=True,
+    )
+    _assert_topk_exact(
+        np.asarray(out_ids),
+        np.asarray(out_vals),
+        scores_np,
+        None,
+        k,
+        exclude_neg_inf=True,
+    )
+
+
+def test_deterministic_pilot_retry():
+    """Force >10x oversampling of the first pilot window to hit the 2x retry path."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore selection requires TPU")
+    rows, width, k = 8, 131072, 2048
+    rng = np.random.default_rng(7)
+    scores_np = rng.uniform(-1.0, 0.0, size=(rows, width)).astype(np.float32)
+    stratum = width // 8
+    win_start = (((stratum - 128) // 2) // 128) * 128
+    # Pack 128 distinct high scores into window 0 (exceeds pilot_rank=44 -> cnt < k),
+    # and hide the remaining winners outside all pilot windows.
+    scores_np[:, win_start : win_start + 128] = np.linspace(
+        10.0, 20.0, 128, dtype=np.float32
+    )
+    scores_np[:, 512 : 512 + k] = rng.uniform(1.0, 5.0, size=(rows, k)).astype(
+        np.float32
+    )
+    out_vals, out_ids = sparsecore_topk(
+        jnp.asarray(scores_np),
+        k=k,
+        exclude_neg_inf=True,
+        return_values=True,
+    )
+    _assert_topk_exact(
+        np.asarray(out_ids),
+        np.asarray(out_vals),
+        scores_np,
+        None,
+        k,
+        exclude_neg_inf=True,
+    )
+
+
+def test_nonpow2_width_and_poisoned_lengths():
+    """Exercise non-power-of-two strata (cdiv(163775, 16384)=10) with poisoned tails."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore selection requires TPU")
+    rows, width, k = 32, 163775, 2048
+    scores_np = _make_distribution("prefix_sink_512", rows, width, seed=13, k=k)
+    sample_lens = [0, 1, 16384, 16385, 20000, width - 1, width]
+    lengths_np = np.resize(np.array(sample_lens, dtype=np.int32), rows)
+    for r, valid_len in enumerate(lengths_np):
+        if valid_len < width:
+            scores_np[r, valid_len:] = np.float32(3e38)
+    out_vals, out_ids = sparsecore_topk(
+        jnp.asarray(scores_np),
+        k=k,
+        valid_lengths=jnp.asarray(lengths_np),
+        exclude_neg_inf=True,
+        return_values=True,
+    )
+    _assert_topk_exact(
+        np.asarray(out_ids),
+        np.asarray(out_vals),
+        scores_np,
+        lengths_np,
+        k,
+        exclude_neg_inf=True,
+    )
+
+
+@pytest.mark.parametrize("k", [500, 2000])
+@pytest.mark.parametrize("distribution", ["normal", "neginf_kth_tie"])
+def test_unaligned_k_tail_clear(k, distribution):
+    """Cover tail-only clear_output (total >= k) and full clear (total < k)."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore selection requires TPU")
+    rows, width = 16, 65536
+    scores_np = _make_distribution(distribution, rows, width, seed=31, k=k)
+    out_vals, out_ids = sparsecore_topk(
+        jnp.asarray(scores_np),
+        k=k,
+        exclude_neg_inf=True,
+        return_values=True,
+    )
+    _assert_topk_exact(
+        np.asarray(out_ids),
+        np.asarray(out_vals),
+        scores_np,
+        None,
+        k,
+        exclude_neg_inf=True,
+    )
 
 
 if __name__ == "__main__":
