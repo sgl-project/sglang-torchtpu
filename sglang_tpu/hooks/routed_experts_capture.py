@@ -34,6 +34,18 @@ def skip_readback_without_host_cache(original, capturer, *args, **kwargs):
     return original(capturer, *args, **kwargs)
 
 
+def is_routed_experts_capture_requested() -> bool:
+    """Return whether routed-experts capture is active or configured."""
+    from sglang.srt.runtime_context import get_context, get_exec
+    from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+
+    if get_global_experts_capturer() is not None:
+        return True
+    if get_context().is_config_namespace_published("exec"):
+        return bool(get_exec().features.enable_return_routed_experts)
+    return False
+
+
 def reject_megakernel_with_routed_experts(
     env_names: Sequence[str] = TPU_MEGAKERNEL_ENVS,
 ) -> None:

@@ -97,7 +97,9 @@ class BaseSpecDecodeCompilePolicyMixin:
                 "target_verify", self._precompile_target_verify
             )
         if disagg_mode != "decode":
-            pending += self._precompile_extend_full()
+            pending += self._schedule_routed_experts_phase(
+                "extend_full", self._precompile_extend_full
+            )
         cases = self._eager_logits_cases(disagg_mode)
         pending.append(PendingCall(lambda: self.warmup_eager_logits(cases)))
         return pending

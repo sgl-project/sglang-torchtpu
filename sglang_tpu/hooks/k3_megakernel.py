@@ -77,17 +77,12 @@ def _owns_weights() -> bool:
 
 
 def _reject_if_routed_experts_enabled() -> None:
-    from sglang.srt.runtime_context import get_exec
-    from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+    from sglang_tpu.hooks.routed_experts_capture import (
+        is_routed_experts_capture_requested,
+        reject_megakernel_with_routed_experts,
+    )
 
-    if (
-        get_exec().features.enable_return_routed_experts
-        or get_global_experts_capturer() is not None
-    ):
-        from sglang_tpu.hooks.routed_experts_capture import (
-            reject_megakernel_with_routed_experts,
-        )
-
+    if is_routed_experts_capture_requested():
         reject_megakernel_with_routed_experts(
             ("SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL",)
         )

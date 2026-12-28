@@ -615,6 +615,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         # Variant tags actually warmed, so precompile() can tell a family that
         # was compiled from one an override dropped.
         self._compiled_extend_variants: set[str] = set()
+        self._warmup_runs: int = 0
 
     @property
     def _cp_strategy(self) -> Any:
@@ -1564,12 +1565,16 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             verify_routed_experts_captured,
         )
 
+        runs_before = getattr(self, "_warmup_runs", 0)
         seed_routed_experts_sentinel(capturer)
         phase_pending = run_phase()
         if not phase_pending:
-            verify_routed_experts_captured(
-                capturer, model=self.model_runner.model, phase=phase
-            )
+            if getattr(self, "_warmup_runs", 0) > runs_before:
+                verify_routed_experts_captured(
+                    capturer, model=self.model_runner.model, phase=phase
+                )
+            else:
+                capturer.device_cache.buffer.zero_()
             return []
         queue = current_warmup_queue()
         if queue is not None and queue.verify:
@@ -1994,6 +1999,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             torch.no_grad(),
         ):
             started = time.perf_counter()
+            self._warmup_runs = getattr(self, "_warmup_runs", 0) + 1
             async_warmup = getattr(self.owner.forward, "warmup_async_fn", None)
             if (
                 profile_prefix is None

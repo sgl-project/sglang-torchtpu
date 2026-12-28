@@ -26,6 +26,7 @@ from sglang_tpu.hooks.routed_experts_capture import (
     TPU_MEGAKERNEL_ENVS,
     UNCAPTURED_EXPERT_ID,
     expected_routed_moe_layers,
+    is_routed_experts_capture_requested,
     reject_megakernel_with_routed_experts,
     seed_routed_experts_sentinel,
     skip_readback_without_host_cache,
@@ -180,6 +181,39 @@ class TestMegakernelRejection(CustomTestCase):
                     p.stop()
         previous.assert_called_once()
 
+    def test_is_routed_experts_capture_requested(self):
+        cases = (
+            (object(), True, False, True),
+            (None, True, True, True),
+            (None, True, False, False),
+            (None, False, True, False),
+        )
+        for capturer, exec_published, flag_value, expected in cases:
+            ctx = types.SimpleNamespace(
+                is_config_namespace_published=lambda name, pub=exec_published: (
+                    name == "exec" and pub
+                )
+            )
+            exec_ctx = types.SimpleNamespace(
+                features=types.SimpleNamespace(enable_return_routed_experts=flag_value)
+            )
+            with (
+                self.subTest(
+                    capturer=capturer is not None,
+                    exec_published=exec_published,
+                    flag_value=flag_value,
+                ),
+                mock.patch(
+                    "sglang.srt.state_capturer.routed_experts.get_global_experts_capturer",
+                    return_value=capturer,
+                ),
+                mock.patch("sglang.srt.runtime_context.get_context", return_value=ctx),
+                mock.patch(
+                    "sglang.srt.runtime_context.get_exec", return_value=exec_ctx
+                ),
+            ):
+                self.assertEqual(is_routed_experts_capture_requested(), expected)
+
     def test_glm_flash_megakernel_hook_rejects_routed_experts(self):
         from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
         from sglang_tpu.megakernels.glm_flash_megakernel import ops as glm_ops
@@ -188,6 +222,7 @@ class TestMegakernelRejection(CustomTestCase):
             Glm5NextForConditionalGeneration
         )
         runner = types.SimpleNamespace(model=model, model_runner=mock.Mock())
+        ctx = types.SimpleNamespace(is_config_namespace_published=lambda n: n == "exec")
         exec_ctx = types.SimpleNamespace(
             features=types.SimpleNamespace(enable_return_routed_experts=True)
         )
@@ -196,6 +231,7 @@ class TestMegakernelRejection(CustomTestCase):
             mock.patch.object(
                 tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL, "get", return_value=True
             ),
+            mock.patch("sglang.srt.runtime_context.get_context", return_value=ctx),
             mock.patch("sglang.srt.runtime_context.get_exec", return_value=exec_ctx),
             mock.patch(
                 "sglang.srt.state_capturer.routed_experts.get_global_experts_capturer",
@@ -206,6 +242,7 @@ class TestMegakernelRejection(CustomTestCase):
                 glm_flash_megakernel.route_glm_flash_megakernel(None, runner)
 
     def test_k3_megakernel_hooks_reject_routed_experts(self):
+        ctx = types.SimpleNamespace(is_config_namespace_published=lambda n: n == "exec")
         exec_ctx = types.SimpleNamespace(
             features=types.SimpleNamespace(enable_return_routed_experts=False)
         )
@@ -217,6 +254,7 @@ class TestMegakernelRejection(CustomTestCase):
                 "get",
                 return_value=True,
             ),
+            mock.patch("sglang.srt.runtime_context.get_context", return_value=ctx),
             mock.patch("sglang.srt.runtime_context.get_exec", return_value=exec_ctx),
             mock.patch(
                 "sglang.srt.state_capturer.routed_experts.get_global_experts_capturer",
@@ -239,6 +277,7 @@ class TestMegakernelRejection(CustomTestCase):
             muse_spark.MuseSparkForConditionalGeneration
         )
         model._megakernel_enabled = True
+        ctx = types.SimpleNamespace(is_config_namespace_published=lambda n: n == "exec")
         exec_ctx = types.SimpleNamespace(
             features=types.SimpleNamespace(enable_return_routed_experts=True)
         )
@@ -246,9 +285,11 @@ class TestMegakernelRejection(CustomTestCase):
             mock.patch.object(
                 tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL, "get", return_value=True
             ),
+            mock.patch("sglang.srt.runtime_context.get_context", return_value=ctx),
             mock.patch("sglang.srt.runtime_context.get_exec", return_value=exec_ctx),
-            mock.patch.object(
-                muse_spark, "get_global_experts_capturer", return_value=None
+            mock.patch(
+                "sglang.srt.state_capturer.routed_experts.get_global_experts_capturer",
+                return_value=None,
             ),
         ):
             with self.assertRaisesRegex(ValueError, "SGLANG_TPU_MUSE_MEGAKERNEL"):
@@ -345,13 +386,16 @@ class TestScheduleRoutedExpertsPhase(CustomTestCase):
     def test_sync_path_catches_decode_only_omission_after_extend_succeeded(self):
         model = self._model()
         policy = self._policy(model)
+        policy._warmup_runs = 0
         cap = _fake_capturer(num_layers=2, topk_size=2)
 
         def run_extend():
+            policy._warmup_runs += 1
             cap.device_cache.buffer[0, 1] = torch.tensor([3, 4], dtype=torch.int32)
             return []
 
         def run_decode():
+            policy._warmup_runs += 1
             return []  # forgets to write layer 1
 
         with mock.patch.object(
@@ -364,6 +408,19 @@ class TestScheduleRoutedExpertsPhase(CustomTestCase):
                 RuntimeError, r"phase 'decode'.*missing layers \[1\]"
             ):
                 policy._schedule_routed_experts_phase("decode", run_decode)
+
+    def test_empty_phase_without_warmups_skips_verification_and_resets_buffer(self):
+        model = self._model()
+        policy = self._policy(model)
+        policy._warmup_runs = 0
+        cap = _fake_capturer(num_layers=2, topk_size=2)
+
+        with mock.patch.object(
+            decoder_compile_policy, "get_global_experts_capturer", return_value=cap
+        ):
+            out = policy._schedule_routed_experts_phase("extend", lambda: [])
+        self.assertEqual(out, [])
+        self.assertTrue(bool((cap.device_cache.buffer == 0).all()))
 
     def test_async_path_reseeds_and_catches_decode_only_omission(self):
         model = self._model()

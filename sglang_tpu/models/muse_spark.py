@@ -960,16 +960,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
         experts it reads, and before the KV pool is sized, so the budget counts them."""
         if not self._megakernel_enabled:
             return
-        from sglang.srt.runtime_context import get_exec
+        from sglang_tpu.hooks.routed_experts_capture import (
+            is_routed_experts_capture_requested,
+            reject_megakernel_with_routed_experts,
+        )
 
-        if (
-            get_exec().features.enable_return_routed_experts
-            or get_global_experts_capturer() is not None
-        ):
-            from sglang_tpu.hooks.routed_experts_capture import (
-                reject_megakernel_with_routed_experts,
-            )
-
+        if is_routed_experts_capture_requested():
             reject_megakernel_with_routed_experts(("SGLANG_TPU_MUSE_MEGAKERNEL",))
         from sglang_tpu.fp8_lm_head import TpuFp8LmHeadMethod
         from sglang_tpu.megakernels.muse_megakernel.ops import MuseMegakernel
