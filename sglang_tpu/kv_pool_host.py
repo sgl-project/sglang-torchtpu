@@ -644,6 +644,12 @@ def _compressed_pool_physical_budget(
 ) -> int:
     """Physical host RAM budget (bytes) for a compressed DMA host pool.
 
+    ``compressed_staging_pages(page_num)`` already caps the DMA staging ring
+    at ``max(1, page_num // 4)`` pages, so the
+    ``max(page_num * effective_page_bytes, staging_bytes)`` floor only exceeds
+    the nominal compressed budget for tiny pools (``page_num < 4``) or extreme
+    ratios (``slot_ratio < 0.25``).
+
     Args:
         page_num: Logical host-page capacity of the pool.
         raw_page_bytes: Uncompressed byte size of one page across all layers.
@@ -926,12 +932,14 @@ class TpuDMAHostKVPool(HostKVCache):
                     unsharded_drafts[0],
                     self.page_num * self._dcp_pages,
                     draft_pools=unsharded_drafts[1:],
+                    compress=False,
                 )
             self.transfer = create_tpu_dma_kv_transfer(
                 self.io_backend,
                 device_pool,
                 self.page_num,
                 draft_pools=sharded_drafts,
+                compress=False,
             )
 
         self.lock = threading.RLock()
@@ -1335,7 +1343,7 @@ class _SharedUnifiedDMAHostState:
                 requested_bytes / 1e9,
             )
             self.transfer = create_tpu_dma_kv_transfer(
-                io_backend, backing, self.page_num
+                io_backend, backing, self.page_num, compress=False
             )
         self.lock = threading.RLock()
         self.free_pages = _ContiguousFreePagePool(self.page_num)
