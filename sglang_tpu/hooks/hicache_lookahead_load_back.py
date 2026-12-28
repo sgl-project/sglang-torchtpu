@@ -377,13 +377,36 @@ def _compute_deterministic_budgets(
     return full_headroom
 
 
-def _iter_lookahead_candidates(scheduler):
+def _iter_lookahead_candidates(scheduler, running_batch=None):
     """Yield ``(req, is_bootstrap)`` in deterministic admission order across all
-    TP and PP ranks."""
+    TP and PP ranks.
+
+    When single-host Iso pacing is active, follows Iso's deterministic
+    next-admission ranking so lookahead prefetches the requests Iso will
+    actually admit next instead of stalling behind skipped head requests.
+    """
     waiting_queue = getattr(scheduler, "waiting_queue", None)
     if waiting_queue:
-        for req in waiting_queue:
-            yield req, False
+        waiting_ids = {id(req) for req in waiting_queue}
+        seen_ids: set[int] = set()
+        ordered_waiting = None
+        try:
+            from sglang_tpu.hooks.singlehost_p90_pacing import (
+                rank_lookahead_candidates,
+            )
+
+            ordered_waiting = rank_lookahead_candidates(
+                scheduler, running_batch=running_batch
+            )
+        except Exception:  # noqa: BLE001 - safe fallback to raw waiting_queue order
+            ordered_waiting = None
+
+        source = ordered_waiting if ordered_waiting is not None else waiting_queue
+        for req in source:
+            req_id = id(req)
+            if req_id in waiting_ids and req_id not in seen_ids:
+                seen_ids.add(req_id)
+                yield req, False
     if getattr(scheduler, "disaggregation_mode", None) == DisaggregationMode.PREFILL:
         bootstrap_obj = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
         bootstrap_queue = getattr(bootstrap_obj, "queue", None)
@@ -612,7 +635,9 @@ def _maybe_start_lookahead_load_back(
     seen_nodes: set[object] = set()
     loaded_spans: list[tuple[object, int]] = []
 
-    for req, is_bootstrap in _iter_lookahead_candidates(scheduler):
+    for req, is_bootstrap in _iter_lookahead_candidates(
+        scheduler, running_batch=running_batch
+    ):
         if (
             loaded_reqs >= max_load_reqs
             or (resident_reqs + loaded_reqs) >= max_microbatch_reqs

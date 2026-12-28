@@ -986,6 +986,95 @@ class TpuEnvs:
     # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
     SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
 
+    # Single-host TPU7x P90-P50 interactivity gap Band-Pass controller
+    # (all opt-in / off by default so baseline behavior is byte-for-byte
+    # unchanged unless explicitly enabled).
+
+    # Stage 0 shadow telemetry: emit periodic TP0-only structured logs of bs,
+    # running sigma_ctx, predicted T_hat_dec, queue depth, deterministic
+    # decode-step age distribution, and defer/admit counters with zero impact
+    # on scheduling decisions.
+    SGLANG_TPU_SINGLEHOST_P90_SHADOW = EnvBool(False)
+
+    # Deterministic scheduler-step cadence between TP0-only Stage 0 shadow
+    # telemetry log lines (never uses wall-clock time).
+    SGLANG_TPU_SINGLEHOST_SHADOW_LOG_EVERY_STEPS = EnvInt(200)
+
+    # Stage 1 Iso-Step-Time Band-Pass upper predicted decode step-time ceiling
+    # T_hi (ms), e.g. 15.0 for Stage 1 or 14.5 for Stage 2. 0.0 (default)
+    # disables Iso-Step-Time admission gating.
+    SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS = EnvFloat(0.0)
+
+    # Soft Band-Pass center T_mid (ms) used for context-complementary candidate
+    # scoring (pairs short contexts with heavy batches and longer contexts with
+    # light batches). <= 0.0 defaults to max(1.0, T_hi - 0.8).
+    SGLANG_TPU_SINGLEHOST_ISO_T_MID_MS = EnvFloat(0.0)
+
+    # Hard upper predicted decode step-time ceiling T_hard (ms) bounding both
+    # queue-adapted T_eff and aged override admissions while running_bs > 0.
+    # <= 0.0 defaults to T_hi + 1.5.
+    SGLANG_TPU_SINGLEHOST_ISO_T_HARD_MS = EnvFloat(0.0)
+
+    # Deterministic decode-step aging horizon (~42-45s at 15-16 ms/step) before
+    # a waiting request qualifies for bounded aged override admission. Zero
+    # wall-clock calls so all TP ranks agree identically.
+    SGLANG_TPU_SINGLEHOST_ISO_MAX_WAIT_STEPS = EnvInt(2800)
+
+    # Anti-cliff aged admission cadence: permit at most 1 over-T_eff aged
+    # admission per this many decode steps so saturated queues cannot trigger
+    # synchronized burst admissions.
+    SGLANG_TPU_SINGLEHOST_ISO_AGED_CADENCE_STEPS = EnvInt(12)
+
+    # Queue-adaptive ceiling relaxation slope in ms per waiting request
+    # (T_eff = min(T_hard, T_hi + slope * len(waiting_queue)); 0.025 = +0.1 ms
+    # per 4 queued requests).
+    SGLANG_TPU_SINGLEHOST_ISO_QUEUE_SLOPE_MS = EnvFloat(0.025)
+
+    # Weight alpha on step-time deviation in the continuous candidate slack
+    # score (age_steps / max_wait_steps - alpha * step_time_cost_ms).
+    SGLANG_TPU_SINGLEHOST_ISO_SLACK_ALPHA = EnvFloat(0.15)
+
+    # Stage 2 Strategy Z deterministic prefill duty ratio u in (0, 0.85]
+    # (e.g. 0.20 arms decode debt = T_hat_pre * (1 - u) / u using purely
+    # deterministic analytical T_hat_pre and T_hat_dec). 0.0 (default) keeps
+    # native prefill_decode_interval.
+    SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U = EnvFloat(0.0)
+
+    # Band-Pass lower batch-size refill floor B_lo for Strategy Z: when
+    # running_bs < B_lo and accumulated predicted decode time reaches
+    # REFILL_MIN_MS, clear prefill debt early so decode never drains into the
+    # steep bs=1..4 region (preventing p50 runaway).
+    SGLANG_TPU_SINGLEHOST_STRATZ_MIN_BS = EnvInt(6)
+
+    # Minimum accumulated predicted decode time (ms) before Strategy Z permits
+    # an early B_lo refill, preventing back-to-back pdi=0 prefill bursts.
+    SGLANG_TPU_SINGLEHOST_STRATZ_REFILL_MIN_MS = EnvFloat(180.0)
+
+    # Gate HiCache H2D issue during active decode steps (defer L3 storage
+    # prefetch retries in _process_hicache_events, suppress speculative
+    # lookahead load_back(req=None) while decoding, and fence in-flight overlap
+    # decode forwards before ready_to_load_host_cache submits H2D DMAs).
+    SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE = EnvBool(False)
+
+    # Emergency instant bypass disabling all single-host P90 Band-Pass hooks
+    # and reverting to unmodified baseline scheduling.
+    SGLANG_TPU_SINGLEHOST_KILL_SWITCH = EnvBool(False)
+
+    # Analytical decode/prefill step-time model calibration overrides (default
+    # uses TPU7x 1.58 GHz Muse Spark v12.14 Decode MK + SPTP Wave 1c Prefill):
+    # - DEC_KV_MS_PER_MTOK (> 0): override decode KV HBM slope (default 1.65 ms/1M tok).
+    # - DEC_SCALE: multiplicative scale on T_hat_dec (default 1.0).
+    # - DEC_LINEAR_COEFFS: optional CSV "a,b,c" (ms, ms/req, ms/1M tok) to use
+    #   a Stage-0 fitted linear T_hat_dec = a + b*bs + c*(sigma_ctx/1e6) instead
+    #   of the piecewise-linear v12.14 table.
+    # - PRE_SCALE: multiplicative scale on T_hat_pre (default 1.0).
+    # - PRE_ATTN_MS_PER_PAIR (> 0): override prefill attention slope (default 0.85e-7).
+    SGLANG_TPU_SINGLEHOST_DEC_KV_MS_PER_MTOK = EnvFloat(0.0)
+    SGLANG_TPU_SINGLEHOST_DEC_SCALE = EnvFloat(1.0)
+    SGLANG_TPU_SINGLEHOST_DEC_LINEAR_COEFFS = EnvStr("")
+    SGLANG_TPU_SINGLEHOST_PRE_SCALE = EnvFloat(1.0)
+    SGLANG_TPU_SINGLEHOST_PRE_ATTN_MS_PER_PAIR = EnvFloat(0.0)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(

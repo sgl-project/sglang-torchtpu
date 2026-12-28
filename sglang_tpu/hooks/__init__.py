@@ -644,6 +644,77 @@ HOOKS.extend(dflash_draft_tokens_hooks())
 _registered = False
 
 
+def _chain_around(inner_hook, outer_hook):
+    """Compose two HookType.AROUND hooks so ``outer_hook`` wraps ``inner_hook``."""
+
+    def _composed(original_fn, *args, **kwargs):
+        def _call_inner(*inner_args, **inner_kwargs):
+            return inner_hook(original_fn, *inner_args, **inner_kwargs)
+
+        return outer_hook(_call_inner, *args, **kwargs)
+
+    inner_name = getattr(inner_hook, "__name__", repr(inner_hook))
+    outer_name = getattr(outer_hook, "__name__", repr(outer_hook))
+    _composed.__name__ = f"{outer_name}_around_{inner_name}"
+    return _composed
+
+
+def _compose_around_hooks(
+    hooks: list[tuple[str, object, HookType]],
+) -> list[tuple[str, object, HookType]]:
+    """Collapse multiple same-plugin AROUND hooks on the same target into one
+    ordered wrapper (first registered = innermost, last registered = outermost).
+
+    Preserves exact execution order and non-AROUND hook positions while
+    preventing duplicate-AROUND registration warnings in ``HookRegistry``.
+    """
+    around_by_target: dict[str, list[object]] = {}
+    last_around_idx: dict[str, int] = {}
+    for idx, (target, hook, hook_type) in enumerate(hooks):
+        if hook_type == HookType.AROUND:
+            around_by_target.setdefault(target, []).append(hook)
+            last_around_idx[target] = idx
+
+    composed: list[tuple[str, object, HookType]] = []
+    for idx, (target, hook, hook_type) in enumerate(hooks):
+        if hook_type != HookType.AROUND:
+            composed.append((target, hook, hook_type))
+            continue
+        if last_around_idx[target] != idx:
+            continue
+        chain = around_by_target[target]
+        merged = chain[0]
+        for outer in chain[1:]:
+            merged = _chain_around(merged, outer)
+        composed.append((target, merged, HookType.AROUND))
+    return composed
+
+
+def _collect_runtime_hooks() -> list[tuple[str, object, HookType]]:
+    """Assemble and compose all enabled TPU hooks in deterministic order."""
+    hooks: list[tuple[str, object, HookType]] = []
+    # Before HOOKS (specifically hicache_lookahead_load_back's AFTER hook on
+    # Scheduler._should_defer_prefill): Strategy Z's AROUND wrapper short-
+    # circuits native PDI without invoking original_fn, so lookahead's AFTER
+    # wrapper must sit outside it to trigger ON_DEFER_TICK H2D lookahead during
+    # Strategy Z decode-debt windows and fastpath-defer unready loads when debt
+    # expires.
+    if (
+        envs.SGLANG_TPU_SINGLEHOST_P90_SHADOW.get()
+        or envs.SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS.get() > 0.0
+        or envs.SGLANG_TPU_SINGLEHOST_STRATZ_DUTY_U.get() > 0.0
+        or envs.SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE.get()
+    ) and not envs.SGLANG_TPU_SINGLEHOST_KILL_SWITCH.get():
+        from sglang_tpu.hooks.singlehost_p90_pacing import (
+            hook_specs as singlehost_p90_pacing_hooks,
+        )
+
+        hooks.extend(singlehost_p90_pacing_hooks())
+
+    hooks.extend(HOOKS)
+    return _compose_around_hooks(hooks)
+
+
 def register() -> None:
     # One entry point (tpu_oot_hooks) serves both TPU identities; the guard keeps a
     # repeated call in one process a no-op.
@@ -676,6 +747,7 @@ def register() -> None:
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 
-    for target, hook, hook_type in HOOKS:
+    hooks = _collect_runtime_hooks()
+    for target, hook, hook_type in hooks:
         HookRegistry.register(target, hook, hook_type)
-    logger.info("sglang_tpu: registered %d hook(s).", len(HOOKS))
+    logger.info("sglang_tpu: registered %d hook(s).", len(hooks))
