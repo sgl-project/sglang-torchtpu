@@ -354,6 +354,30 @@ class TestTpuHiCacheIoBackend(CustomTestCase):
                 ):
                     handle_hicache(args)
 
+    def test_dma_backend_with_host_page_access_accepts_l3(self):
+        from sglang_tpu import tpu_dma_hicache as dma
+
+        backend = "test_opaque_host_pages"
+        args = _hicache_args(
+            enable_hierarchical_cache=True,
+            hicache_io_backend=backend,
+            hicache_mem_layout="page_first_fused",
+            hicache_storage_backend="dynamic",
+        )
+        args._model_config = MagicMock(is_hybrid_swa=False)
+        with (
+            patch.dict(dma._ENGINES),
+            patch.object(dma, "_STORAGE_ENGINES", set(dma._STORAGE_ENGINES)),
+            patch.object(platforms, "_current_platform", TpuSRTPlatform()),
+            patch("sglang_tpu.tpu_platform.validate_kv_offload_pools") as validate,
+        ):
+            dma.register_tpu_dma_hicache_backend(
+                backend, MagicMock(), supports_storage=True
+            )
+            handle_hicache(args)
+            validate.assert_called_once()
+            self.assertEqual(validate.call_args.kwargs["io_backend"], backend)
+
     def test_dma_backend_refuses_l3_storage(self):
         for io_backend in ("tpu-sync", "raiden"):
             with self.subTest(io_backend=io_backend):

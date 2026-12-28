@@ -802,7 +802,17 @@ class HiCacheController:
             raise NotImplementedError(
                 "The unified key scheme supports only the file storage backend."
             )
-        if get_parallel().attn_dcp_size > 1:
+        rank_sharded_dcp = False
+        if get_parallel().attn_dcp_size > 1 and storage_backend == "dynamic":
+            from sglang.srt.mem_cache.storage import StorageBackendFactory
+
+            backend_class = StorageBackendFactory.dynamic_backend_class(
+                storage_backend_extra_config or {}
+            )
+            rank_sharded_dcp = backend_class.supports_rank_sharded_dcp
+        if rank_sharded_dcp:
+            self._validate_rank_sharded_dcp_storage()
+        elif get_parallel().attn_dcp_size > 1:
             if self.host_memory_mode == "buffer_only":
                 # Buffer-mode write staging still budgets physical host rows.
                 raise NotImplementedError(
@@ -849,7 +859,7 @@ class HiCacheController:
 
         self.get_hash_str = get_hash_str
         self.storage_config = self._generate_storage_config(
-            model_name, storage_backend_extra_config
+            model_name, storage_backend_extra_config, rank_sharded_dcp=rank_sharded_dcp
         )
 
         # Use storage backend factory for dynamic backend creation
@@ -991,10 +1001,17 @@ class HiCacheController:
     def backup_skip(self) -> bool:
         return not self.storage_config.is_storage_writer
 
+    def _validate_rank_sharded_dcp_storage(self) -> None:
+        raise NotImplementedError(
+            "This cache controller has no rank-sharded DCP storage layout."
+        )
+
     def _generate_storage_config(
         self,
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
+        *,
+        rank_sharded_dcp: bool = False,
     ):
         if storage_backend_extra_config is None:
             storage_backend_extra_config = {}
@@ -1075,6 +1092,7 @@ class HiCacheController:
             attn_cp_size=attn_cp_size,
             is_mla_model=is_mla_model or is_compressed_mla_model,
             rank_replicated=is_rank_replicated,
+            rank_sharded_dcp=rank_sharded_dcp,
             enable_storage_metrics=self.enable_storage_metrics,
             is_page_first_layout=self.mem_pool_host.layout == "page_first",
             model_name=model_name,

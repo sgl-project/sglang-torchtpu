@@ -131,6 +131,22 @@ class StorageBackendFactory:
         )
 
     @classmethod
+    def dynamic_backend_class(
+        cls, backend_config: Dict[str, Any]
+    ) -> type[HiCacheStorage]:
+        """Resolve a dynamic backend without allocating its storage resources."""
+        for field in ("backend_name", "module_path", "class_name"):
+            if field not in backend_config:
+                raise ValueError(
+                    f"Missing required field '{field}' in backend config for 'dynamic' backend"
+                )
+        return cls._load_backend_class(
+            backend_config["module_path"],
+            backend_config["class_name"],
+            backend_config["backend_name"],
+        )
+
+    @classmethod
     def _create_dynamic_backend(
         cls,
         backend_config: Dict[str, Any],
@@ -139,23 +155,12 @@ class StorageBackendFactory:
         **kwargs,
     ) -> HiCacheStorage:
         """Create a backend dynamically from configuration."""
-        required_fields = ["backend_name", "module_path", "class_name"]
-        for field in required_fields:
-            if field not in backend_config:
-                raise ValueError(
-                    f"Missing required field '{field}' in backend config for 'dynamic' backend"
-                )
-
+        backend_class = cls.dynamic_backend_class(backend_config)
         backend_name = backend_config["backend_name"]
         module_path = backend_config["module_path"]
         class_name = backend_config["class_name"]
 
         try:
-            # Import the backend class
-            backend_class = cls._load_backend_class(
-                module_path, class_name, backend_name
-            )
-
             logger.info(
                 f"Creating dynamic storage backend '{backend_name}' "
                 f"({module_path}.{class_name})"

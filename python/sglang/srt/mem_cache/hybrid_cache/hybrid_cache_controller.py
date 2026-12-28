@@ -529,9 +529,20 @@ class HybridCacheController(BaseHiCacheController):
                 self.pp_prefetch_command_group = None
             raise
 
-        for entry in host_pools or []:
-            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
-        self.storage_backend.on_host_pools_registered()
+        # The base attach already started the workers. Undo only this successful
+        # attach if a side pool or the completed set fails backend validation.
+        try:
+            for entry in host_pools or []:
+                self.storage_backend.register_mem_host_pool_v2(
+                    entry.host_pool, entry.name
+                )
+            self.storage_backend.on_host_pools_registered()
+        except Exception as registration_error:
+            try:
+                self.detach_storage_backend()
+            except Exception as detach_error:
+                raise registration_error from detach_error
+            raise
 
     def detach_storage_backend(self):
         super().detach_storage_backend()
@@ -629,8 +640,8 @@ class HybridCacheController(BaseHiCacheController):
                 type(self.storage_backend).__name__,
             )
             return False
-        self.storage_backend.clear()
-        return True
+        # Legacy backends return None on success.
+        return self.storage_backend.clear() is not False
 
     def _init_extra_host_mem_release_queues(self) -> None:
         self.extra_host_mem_release_queues = {}

@@ -133,6 +133,10 @@ def _check_tpu_layout_io(server_args: Any) -> None:
             )
 
     if tpu_dma and cfg.hicache_storage_backend is not None:
+        from sglang.srt.platforms import current_platform
+
+        if current_platform.supports_hicache_storage_io_backend(cfg.hicache_io_backend):
+            return
         raise ValueError(
             f"{cfg.hicache_io_backend} io backend supports only L2 (TPU<->host) "
             "offload and has no L3 storage path. Remove --hicache-storage-backend "

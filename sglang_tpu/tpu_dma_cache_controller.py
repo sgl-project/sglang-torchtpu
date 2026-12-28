@@ -29,6 +29,20 @@ from sglang_tpu.tpu_dma_hicache import NOOP_EVENT
 class TpuDMAHiCacheController(HiCacheController):
     """HiCache controller whose transfers go through a TPU DMA backend."""
 
+    def _validate_rank_sharded_dcp_storage(self) -> None:
+        from sglang.srt.runtime_context import get_parallel
+        from sglang_tpu.kv_pool_host import TpuDMAHostKVPool
+
+        if self.host_memory_mode == "buffer_only" or not isinstance(
+            self.storage_host_pool, TpuDMAHostKVPool
+        ):
+            raise NotImplementedError(
+                "DCP storage requires a materialized TPU DMA pool."
+            )
+        self.storage_host_pool.validate_rank_sharded_dcp_storage(
+            get_parallel().attn_dcp_size
+        )
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # The engine gates the whole forward at once (no per-layer device streams),
