@@ -485,7 +485,9 @@ def install(
             tp_rank=context.tp_rank,
             local_error=local_exc,
             action="tpu_delta.install",
-            state=None if local_exc else (receiver.tp_gathered_count, stream_id, target_version),
+            state=None
+            if local_exc
+            else (receiver.tp_gathered_count, stream_id, target_version),
         )
         if len(set(counts)) != 1:
             raise RuntimeError(

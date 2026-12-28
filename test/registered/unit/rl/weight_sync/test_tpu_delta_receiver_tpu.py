@@ -162,7 +162,9 @@ class TestTpuDeltaReceiverOnTpu(CustomTestCase):
                 target_version=1,
                 payload=gap_byteplane.SYNC_DONE_STRUCT.pack(0, 2),
             )
-        out_v1 = dict(receiver.install(stream_id=stream_id, target_version=1, timeout_s=5.0))
+        out_v1 = dict(
+            receiver.install(stream_id=stream_id, target_version=1, timeout_s=5.0)
+        )
         self.assertEqual(receiver.committed_version, 1)
         self.assertEqual(out_v1["w"].device.type, "tpu")
         self.assertEqual(out_v1["a"].device.type, "tpu")
@@ -201,7 +203,9 @@ class TestTpuDeltaReceiverOnTpu(CustomTestCase):
                 base_version=1,
                 target_version=2,
             )
-        out_v2 = dict(receiver.install(stream_id=stream_id, target_version=2, timeout_s=5.0))
+        out_v2 = dict(
+            receiver.install(stream_id=stream_id, target_version=2, timeout_s=5.0)
+        )
         self.assertEqual(list(out_v2), ["w"])
         self.assertEqual(out_v2["w"].device.type, "tpu")
         self.assertTrue(torch.equal(out_v2["w"].cpu(), w1))
