@@ -1338,6 +1338,760 @@ class TestSelectivePageGatedLookaheadAndMultiChunk:
             assert tree.host_lock_refs[nid] == 0
         assert tree.ongoing_load_back == {}
 
+    @pytest.mark.parametrize(
+        "max_chunks, max_host_tokens, host_hits, expected_nodes",
+        [
+            # Disabled (0) with max_chunks=2: loads all 3 requests across 2 chunks.
+            (2, 0, [350_000, 350_000, 350_000], [1301, 1302, 1303]),
+            # Capped at 262144: solo head (350k > cap) still loads, 2nd stops FIFO.
+            (2, 262_144, [350_000, 350_000, 100_000], [1301]),
+            # Capped at 262144: two 100k requests pack (200k <= 262k), 3rd stops.
+            (2, 262_144, [100_000, 100_000, 100_000], [1301, 1302]),
+            # Capped at 262144: first 200k + second 200k (> 262k) -> strict FIFO stop.
+            (2, 262_144, [200_000, 200_000, 50_000], [1301]),
+        ],
+        ids=[
+            "uncapped_loads_all",
+            "solo_huge_head_still_loads",
+            "moderate_requests_pack_up_to_cap",
+            "strict_fifo_stop_on_second_overflow",
+        ],
+    )
+    def test_lookahead_max_host_tokens_bounds_multi_chunk_pcie_bursts(
+        self, max_chunks, max_host_tokens, host_hits, expected_nodes
+    ):
+        ev = _TrackedEvent("host_cap", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(
+            ctrl, full_available=2_000_000, full_evictable=0, events_to_emit=[ev]
+        )
+        waiting = []
+        for idx, hit in enumerate(host_hits):
+            r = _make_req(f"r{idx}", list(range(idx * 100 + 1, idx * 100 + 65)))
+            tree.host_nodes[tuple(r.origin_input_ids)] = (1301 + idx, hit)
+            waiting.append(r)
+
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=waiting,
+            chunked_prefill_size=256,
+            pp_max_micro_batch_size=16,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_CHUNKS,
+                "get",
+                return_value=max_chunks,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_HOST_TOKENS,
+                "get",
+                return_value=max_host_tokens,
+            ),
+        ):
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None), scheduler
+            )
+
+        assert [c[0] for c in tree.load_back_calls] == expected_nodes
+
+
+class _BaseDummyAdder:
+    def __init__(
+        self,
+        *,
+        tree_cache,
+        running_batch,
+        rem_chunk_tokens: int = 8192,
+        kv_awaiting_transfer: bool = False,
+        can_run_list=None,
+    ):
+        self.tree_cache = tree_cache
+        self.running_batch = running_batch
+        self.rem_chunk_tokens = rem_chunk_tokens
+        self.kv_awaiting_transfer = kv_awaiting_transfer
+        self.can_run_list = list(can_run_list or [])
+
+    def should_defer(self, req) -> bool:
+        del req
+        return False
+
+
+def _make_defer_req(
+    rid: str,
+    *,
+    prefix_len: int = 0,
+    host_hit_length: int = 0,
+    window_host_hit_lengths: dict[str, int] | None = None,
+    best_match_node: int | None = None,
+    to_finish=None,
+):
+    win = dict(window_host_hit_lengths or {})
+    return SimpleNamespace(
+        rid=rid,
+        prefix_len=prefix_len,
+        host_hit_length=host_hit_length,
+        window_host_hit_lengths=win,
+        best_match_node=best_match_node,
+        to_finish=to_finish,
+        positional_embed_overrides=None,
+        session=None,
+        needs_host_load_back=lambda: (
+            host_hit_length > 0 or any(v > 0 for v in win.values())
+        ),
+    )
+
+
+class TestHiCacheReadinessDeferGate:
+    @pytest.mark.parametrize(
+        "inflight, prefix_len, host_hit, win_hits, running_bs, has_chunked, "
+        "can_run_nonempty, start_step, cur_step, expect_defer, expect_load_started",
+        [
+            # Submit-time radix commit: host_hit==0, prefix_len>0 while ack in flight -> defer.
+            (1, 512, 0, {}, 10, False, False, None, 10, True, False),
+            # Purely cold prompt with ack in flight -> admit immediately (no dependency).
+            (1, 0, 0, {}, 10, False, False, None, 10, False, False),
+            # SWA-only host hit with ack in flight -> defer.
+            (1, 0, 0, {"w": 256}, 10, False, False, None, 10, True, False),
+            # Unstarted head with no ack in flight -> starts async load + flushes load_queue + defers.
+            (0, 0, 512, {}, 10, False, False, None, 10, True, True),
+            # Second req in non-empty batch needing host load -> splits pack without starting load yet.
+            (0, 0, 512, {}, 10, False, True, None, 10, True, False),
+            # Below min_running_bs (6) -> never defers so decode stays saturated.
+            (1, 512, 0, {}, 4, False, False, None, 10, False, False),
+            # Active chunked_req already in can_run_list -> never defer so
+            # PrefillChunkSharer co-packing is preserved instead of stranding
+            # tiny 1024-token micro-chunks.
+            (0, 0, 512, {}, 10, True, True, None, 10, False, False),
+            # Step-epoch cap (128) expired -> falls back to synchronous admission.
+            (1, 512, 0, {}, 10, False, False, 10, 138, False, False),
+        ],
+        ids=[
+            "inflight_defers_resident_prefix",
+            "inflight_allows_cold_prompt",
+            "inflight_defers_swa_only_hit",
+            "unstarted_head_starts_and_flushes_load_queue",
+            "second_req_splits_pack",
+            "below_min_bs_bypasses_defer",
+            "chunked_req_in_batch_preserves_copack",
+            "step_cap_expires_to_fallback",
+        ],
+    )
+    def test_defer_prefill_adder_cases(
+        self,
+        inflight,
+        prefix_len,
+        host_hit,
+        win_hits,
+        running_bs,
+        has_chunked,
+        can_run_nonempty,
+        start_step,
+        cur_step,
+        expect_defer,
+        expect_load_started,
+    ):
+        ev = _TrackedEvent("defer_ev", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(
+            ctrl, full_available=65536, full_evictable=0, events_to_emit=[ev]
+        )
+        tree._tpu_defer_step_epoch = cur_step
+        for idx in range(inflight):
+            ctrl.ack_load_queue.append(
+                HiCacheAck(
+                    start_event=NOOP_EVENT,
+                    finish_event=_TrackedEvent(f"inflight_{idx}", done=False),
+                    node_ids=[900 + idx],
+                    num_tokens=128,
+                )
+            )
+        req = _make_defer_req(
+            "r_head",
+            prefix_len=prefix_len,
+            host_hit_length=host_hit,
+            window_host_hit_lengths=win_hits,
+            best_match_node=777,
+        )
+        if start_step is not None:
+            req._tpu_defer_start_step = start_step
+
+        defer_cls = hicache_lookahead_load_back.make_defer_prefill_adder_class(
+            _BaseDummyAdder
+        )
+        adder = defer_cls(
+            tree_cache=tree,
+            running_batch=SimpleNamespace(reqs=[object()] * running_bs),
+            rem_chunk_tokens=8192,
+            can_run_list=[object()] if can_run_nonempty else [],
+            tpu_chunked_req=object() if has_chunked else None,
+        )
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS,
+                "get",
+                return_value=128,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS,
+                "get",
+                return_value=6,
+            ),
+        ):
+            got = adder.should_defer(req)
+
+        assert got is expect_defer
+        if expect_load_started:
+            assert [c[0] for c in tree.load_back_calls] == [777]
+            assert tree.load_back_calls[0][2] is None
+            # Critical: load_queue must be flushed immediately so empty prefill
+            # pass never leaves it stranded.
+            assert ctrl.load_queue == []
+            assert len(ctrl.ack_load_queue) == 1
+            assert req._tpu_defer_awaiting_ack is True
+        else:
+            assert tree.load_back_calls == []
+
+    def test_defer_only_mode_still_gates_watermark_and_records_wait_stats(self):
+        ev = _TrackedEvent("fallback_dma", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(
+            ctrl, full_available=65536, full_evictable=0, events_to_emit=[ev]
+        )
+        # Simulate an async load already recorded in BatchGateCounter.
+        seq = ctrl.layer_done_counter.record_in_flight(
+            ev, page_ids_by_pool={PoolName.KV: frozenset({3})}
+        )
+        assert seq == 1
+
+        req_to_token = torch.zeros((4, 64), dtype=torch.int32)
+        req_to_token[0, :16] = 3 * 16
+        req = SimpleNamespace(rid="r0", prefix_len=16, req_pool_idx=0)
+        batch = SimpleNamespace(
+            reqs=[req],
+            prefix_lens=[16],
+            forward_mode=ForwardMode.EXTEND,
+            hicache_consumer_index=-1,
+        )
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[],
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+
+        # Even with LOOKAHEAD_LOAD_BACK=False, DEFER_UNREADY_LOAD_BACK=True must
+        # keep watermark stamping and BatchGateCounter waits unconditionally active.
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK,
+                "get",
+                return_value=False,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+        ):
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=batch, running_batch=None), scheduler
+            )
+            hicache_lookahead_load_back.gate_lookahead_before_run_batch(
+                scheduler, batch
+            )
+            ctrl.layer_done_counter.wait()
+
+        assert ev.sync_calls == 1
+        assert ctrl.layer_done_counter.wait_watermark_sync_count == 1
+        assert ctrl.layer_done_counter.wait_watermark_sync_time_s >= 0.0
+
+    def test_fastpath_defer_short_circuits_and_releases_on_ack_drain_or_cap(self):
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(ctrl, full_available=65536, full_evictable=0)
+        tree._tpu_defer_step_epoch = 20
+        ctrl.ack_load_queue.append(
+            HiCacheAck(
+                start_event=NOOP_EVENT,
+                finish_event=_TrackedEvent("e1", done=False),
+                node_ids=[1],
+                num_tokens=128,
+            )
+        )
+        head = _make_defer_req("r0", prefix_len=512)
+        head._tpu_defer_start_step = 10
+        head._tpu_defer_awaiting_ack = True
+
+        running = SimpleNamespace(reqs=[object()] * 8, batch_is_full=False)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[head],
+            chunked_req=None,
+            enable_lora=False,
+            enable_priority_scheduling=False,
+            prefill_delayer=None,
+            policy=SimpleNamespace(policy="fcfs"),
+            grammar_manager=None,
+            disaggregation_mode=DisaggregationMode.NULL,
+            disagg_prefill_transfer_queue=[],
+        )
+
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS,
+                "get",
+                return_value=128,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS,
+                "get",
+                return_value=6,
+            ),
+        ):
+            # Active ack & within cap -> fast-path defers.
+            assert (
+                hicache_lookahead_load_back.fastpath_defer_unready_prefill(
+                    False, scheduler, running
+                )
+                is True
+            )
+            # Advance step epoch past cap -> releases fast-path.
+            tree._tpu_defer_step_epoch = 138
+            assert (
+                hicache_lookahead_load_back.fastpath_defer_unready_prefill(
+                    False, scheduler, running
+                )
+                is None
+            )
+            # Back within cap, but aborted head -> releases fast-path.
+            tree._tpu_defer_step_epoch = 25
+            head.to_finish = "abort"
+            assert (
+                hicache_lookahead_load_back.fastpath_defer_unready_prefill(
+                    False, scheduler, running
+                )
+                is None
+            )
+            # Restored head, ack drained -> releases fast-path.
+            head.to_finish = None
+            ctrl.ack_load_queue.clear()
+            assert (
+                hicache_lookahead_load_back.fastpath_defer_unready_prefill(
+                    False, scheduler, running
+                )
+                is None
+            )
+
+    def test_lookahead_slot_headroom_inflight_cap_and_full_batch_skip(self):
+        ev1 = _TrackedEvent("la1", done=False)
+        ev2 = _TrackedEvent("la2", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(
+            ctrl, full_available=2_000_000, full_evictable=0, events_to_emit=[ev1, ev2]
+        )
+        waiting = []
+        for idx in range(5):
+            r = _make_req(f"w{idx}", list(range(idx * 100 + 1, idx * 100 + 33)))
+            tree.host_nodes[tuple(r.origin_input_ids)] = (2100 + idx, 1024)
+            waiting.append(r)
+
+        running_full = SimpleNamespace(reqs=[object()] * 22, batch_is_full=True)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=waiting,
+            chunked_prefill_size=8192,
+            max_running_requests=22,
+            pp_max_micro_batch_size=0,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_INFLIGHT,
+                "get",
+                return_value=1,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_SLOT_HEADROOM,
+                "get",
+                return_value=2,
+            ),
+        ):
+            # Running full (0 free slots) + headroom=2 -> caps to 2 requests max.
+            hicache_lookahead_load_back.record_pre_build_seq(scheduler)
+            hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                SimpleNamespace(batch_to_run=None, running_batch=running_full),
+                scheduler,
+            )
+            assert [c[0] for c in tree.load_back_calls] == [2100, 2101]
+            assert len(ctrl.ack_load_queue) == 1
+
+            # Second identical empty pass with batch_is_full=True skips rescanning.
+            with patch.object(
+                tree, "match_prefix", wraps=tree.match_prefix
+            ) as match_spy:
+                hicache_lookahead_load_back.stamp_and_lookahead_after_prefill_build(
+                    SimpleNamespace(batch_to_run=None, running_batch=running_full),
+                    scheduler,
+                )
+                assert match_spy.call_count == 0
+
+    @pytest.mark.parametrize(
+        "on_defer_tick, expect_starts",
+        [(False, []), (True, [3100])],
+        ids=["defer_tick_off_by_default", "defer_tick_starts_during_pdi"],
+    )
+    def test_decode_tick_lookahead_fires_on_state_change_and_skips_unchanged_ticks(
+        self, on_defer_tick, expect_starts
+    ):
+        ev1 = _TrackedEvent("dt1", done=False)
+        ev2 = _TrackedEvent("dt2", done=False)
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(
+            ctrl, full_available=2_000_000, full_evictable=0, events_to_emit=[ev1, ev2]
+        )
+        w0 = _make_req("w0", list(range(1, 33)))
+        w1 = _make_req("w1", list(range(101, 133)))
+        tree.host_nodes[tuple(w0.origin_input_ids)] = (3100, 1024)
+        tree.host_nodes[tuple(w1.origin_input_ids)] = (3101, 1024)
+        running = SimpleNamespace(reqs=[object()] * 16, batch_is_full=False)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            waiting_queue=[w0],
+            chunked_req=None,
+            chunked_prefill_size=8192,
+            max_running_requests=22,
+            pp_max_micro_batch_size=0,
+            disaggregation_mode=DisaggregationMode.NULL,
+            disagg_prefill_transfer_queue=[],
+        )
+
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_ON_DEFER_TICK,
+                "get",
+                return_value=on_defer_tick,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_INFLIGHT,
+                "get",
+                return_value=1,
+            ),
+        ):
+            # Deferred decode tick (result=True from pdi): triggers lookahead once.
+            assert (
+                hicache_lookahead_load_back.fastpath_defer_unready_prefill(
+                    True, scheduler, running
+                )
+                is None
+            )
+            assert [c[0] for c in tree.load_back_calls] == expect_starts
+
+            if on_defer_tick:
+                # While ack_load_queue == max_inflight (1), no rescan occurs.
+                with patch.object(
+                    tree, "match_prefix", wraps=tree.match_prefix
+                ) as match_spy:
+                    hicache_lookahead_load_back.fastpath_defer_unready_prefill(
+                        True, scheduler, running
+                    )
+                    assert match_spy.call_count == 0
+
+                # Ack drains and a second request arrives -> re-triggers and loads w1!
+                ctrl.ack_load_queue.clear()
+                scheduler.waiting_queue.append(w1)
+                hicache_lookahead_load_back.fastpath_defer_unready_prefill(
+                    True, scheduler, running
+                )
+                assert [c[0] for c in tree.load_back_calls] == [3100, 3101]
+
+                # Identical subsequent tick with ack drained -> skips rescan in O(1).
+                ctrl.ack_load_queue.clear()
+                hicache_lookahead_load_back.fastpath_defer_unready_prefill(
+                    True, scheduler, running
+                )
+                with patch.object(
+                    tree, "match_prefix", wraps=tree.match_prefix
+                ) as match_spy:
+                    hicache_lookahead_load_back.fastpath_defer_unready_prefill(
+                        True, scheduler, running
+                    )
+                    assert match_spy.call_count == 0
+
+    @pytest.mark.parametrize(
+        "req_last_node, ack_spans, expect_defer",
+        [
+            # Disjoint branch sharing only already-resident system prompt (node 1, 0..2048):
+            # W1 is loading node 3 (2048..50000) with start_depth=2048 -> W0 (node 2) admits!
+            (2, ((3, 2048),), False),
+            # Exact same loading node 3 -> defers!
+            (3, ((3, 2048),), True),
+            # Split ancestor node 30 (2048..20000) on W1's loading path -> defers!
+            (30, ((3, 2048),), True),
+            # Unscoped ack (no _tpu_loading_spans) -> conservatively defers!
+            (2, None, True),
+        ],
+        ids=[
+            "disjoint_branch_admits_over_shared_sysprompt",
+            "same_loading_node_defers",
+            "split_ancestor_past_start_depth_defers",
+            "unscoped_ack_defers_conservatively",
+        ],
+    )
+    def test_branch_disjoint_admission_and_specific_ack_release(
+        self, req_last_node, ack_spans, expect_defer
+    ):
+        # Tree topology:
+        #   node 1 (0..2048, shared system prompt)
+        #     -> node 2 (2048..40000, W0 branch, resident)
+        #     -> node 30 (2048..20000, W1 upper split) -> node 3 (20000..50000, W1 leaf)
+        n1 = SimpleNamespace(node_id=1, path_start=0, path_end=2048)
+        n2 = SimpleNamespace(node_id=2, path_start=2048, path_end=40000)
+        n30 = SimpleNamespace(node_id=30, path_start=2048, path_end=20000)
+        n3 = SimpleNamespace(node_id=3, path_start=20000, path_end=50000)
+        path_map = {
+            1: (n1,),
+            2: (n1, n2),
+            30: (n1, n30),
+            3: (n1, n30, n3),
+        }
+        ctrl = _make_controller()
+        tree = _FakeTreeCache(ctrl, full_available=65536, full_evictable=0)
+        tree.tree_core = SimpleNamespace(
+            collect_path_info=lambda ids: tuple(path_map[i] for i in ids)
+        )
+        tree._tpu_defer_step_epoch = 10
+
+        ack = HiCacheAck(
+            start_event=NOOP_EVENT,
+            finish_event=_TrackedEvent("w1_load", done=False),
+            node_ids=[3],
+            num_tokens=47952,
+        )
+        ctrl.ack_load_queue.append(ack)
+        if ack_spans is not None:
+            hicache_lookahead_load_back._record_ack_loading_spans(ctrl, ack, ack_spans)
+
+        req = _make_defer_req("r_test", prefix_len=40000)
+        req.last_node = req_last_node
+
+        defer_cls = hicache_lookahead_load_back.make_defer_prefill_adder_class(
+            _BaseDummyAdder
+        )
+        adder = defer_cls(
+            tree_cache=tree,
+            running_batch=SimpleNamespace(reqs=[object()] * 10),
+            rem_chunk_tokens=8192,
+        )
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS,
+                "get",
+                return_value=128,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS,
+                "get",
+                return_value=6,
+            ),
+        ):
+            got = adder.should_defer(req)
+
+        assert got is expect_defer
+        if expect_defer:
+            assert req._tpu_defer_blocking_acks == (ack,)
+            # Adding an unrelated second ack and popping the blocking ack must
+            # immediately release fastpath_defer_unready_prefill!
+            other_ack = HiCacheAck(
+                start_event=NOOP_EVENT,
+                finish_event=_TrackedEvent("w2_load", done=False),
+                node_ids=[99],
+                num_tokens=1024,
+            )
+            ctrl.ack_load_queue.append(other_ack)
+            running = SimpleNamespace(reqs=[object()] * 10, batch_is_full=False)
+            scheduler = SimpleNamespace(
+                enable_hierarchical_cache=True,
+                tree_cache=tree,
+                waiting_queue=[req],
+                chunked_req=None,
+                enable_lora=False,
+                enable_priority_scheduling=False,
+                prefill_delayer=None,
+                policy=SimpleNamespace(policy="fcfs"),
+                grammar_manager=None,
+                disaggregation_mode=DisaggregationMode.NULL,
+                disagg_prefill_transfer_queue=[],
+            )
+            with (
+                patch.object(
+                    tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                    "get",
+                    return_value=True,
+                ),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS,
+                    "get",
+                    return_value=128,
+                ),
+                patch.object(
+                    tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS,
+                    "get",
+                    return_value=6,
+                ),
+            ):
+                # Blocking ack still present -> fastpath defers.
+                assert (
+                    hicache_lookahead_load_back.fastpath_defer_unready_prefill(
+                        False, scheduler, running
+                    )
+                    is True
+                )
+                # Pop blocking ack while other_ack remains -> fastpath releases!
+                ctrl.ack_load_queue.pop(0)
+                assert (
+                    hicache_lookahead_load_back.fastpath_defer_unready_prefill(
+                        False, scheduler, running
+                    )
+                    is None
+                )
+
+    def test_batch_gate_counter_consumes_slot_once_and_decode_clears_stale_index(self):
+        ev = _TrackedEvent("sync_slot", done=False)
+        ctrl = _make_controller()
+        counter = ctrl.layer_done_counter
+        counter.set_event(0, ev)
+        counter.set_consumer(0)
+
+        counter.wait()
+        assert ev.sync_calls == 1
+        assert counter.wait_sync_count == 1
+        assert counter.consumer_index == -1
+
+        # Repeated waits (e.g. speculative draft forwards) must not re-wait on
+        # the already-consumed slot.
+        counter.wait()
+        assert ev.sync_calls == 1
+        assert counter.wait_sync_count == 1
+
+        # A decode ScheduleBatch promoted from prefill clears stale slot state.
+        tree = _FakeTreeCache(ctrl)
+        scheduler = SimpleNamespace(
+            enable_hierarchical_cache=True,
+            tree_cache=tree,
+            disaggregation_mode=DisaggregationMode.NULL,
+        )
+        counter.set_consumer(2)
+        decode_batch = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            hicache_consumer_index=2,
+        )
+        with patch.object(
+            tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_LOAD_BACK, "get", return_value=True
+        ):
+            hicache_lookahead_load_back.gate_lookahead_before_run_batch(
+                scheduler, decode_batch
+            )
+        assert counter.consumer_index == -1
+        assert decode_batch.hicache_consumer_index == -1
+
+    def test_passive_defer_chunked_bypass_and_no_ack_start_miss_counters(self):
+        class _BaseAdder:
+            def __init__(self, tree_cache, running_batch, chunked_req=None):
+                self.tree_cache = tree_cache
+                self.running_batch = running_batch
+                self._tpu_chunked_req = chunked_req
+                self.can_run_list = []
+                self.rem_chunk_tokens = 8192
+                self.kv_awaiting_transfer = False
+
+            def should_defer(self, req) -> bool:
+                return False
+
+        ctrl = _make_controller()
+        # Full available=0 triggers quota=None inside _try_start_head_async_load_back.
+        tree = _FakeTreeCache(ctrl, full_available=0, full_evictable=0)
+        running = SimpleNamespace(reqs=[object()] * 6)
+        req = _make_req("r_need_load", list(range(1, 65)))
+        req.host_hit_length = 4096
+        req.best_match_node = SimpleNamespace(id=99)
+
+        defer_cls = hicache_lookahead_load_back.make_defer_prefill_adder_class(
+            _BaseAdder
+        )
+        with (
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK,
+                "get",
+                return_value=True,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MAX_STEPS, "get", return_value=128
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS,
+                "get",
+                return_value=5,
+            ),
+            patch.object(
+                tpu_envs.SGLANG_TPU_HICACHE_LOOKAHEAD_MAX_INFLIGHT,
+                "get",
+                return_value=2,
+            ),
+        ):
+            # 1. Active chunked_req -> returns False and counts defer_chunked_bypass.
+            adder_chunked = defer_cls(tree, running, chunked_req=object())
+            assert adder_chunked.should_defer(req) is False
+            stats = hicache_lookahead_load_back._get_lookahead_stats(tree)
+            assert stats.defer_chunked_bypass == 1
+            assert stats.defer_no_ack_start_miss == 0
+
+            # 2. No chunked_req, 0 inflight acks, quota=None -> returns False and
+            # counts defer_no_ack_start_miss + defer_start_miss_quota.
+            adder_no_chunk = defer_cls(tree, running, chunked_req=None)
+            assert adder_no_chunk.should_defer(req) is False
+            assert stats.defer_no_ack_start_miss == 1
+            assert stats.defer_start_miss_quota == 1
+
 
 if __name__ == "__main__":
     unittest.main()

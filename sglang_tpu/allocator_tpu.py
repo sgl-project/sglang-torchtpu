@@ -138,6 +138,11 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
     defer_decode_upload: bool = False
     extend_indices_on_host = True
     need_sort: bool = False
+    # Unified shared-page allocators keep front-slice group allocation; plain
+    # TPU paged allocators opt into contiguous sorting under HiCache so H2D
+    # load_back DMAs coalesce into long runs even on single-host servers where
+    # upstream passes need_sort=False.
+    _allow_hicache_contiguous_sort: bool = True
 
     def clear(self) -> None:
         # Slot 0 is reserved as the dummy-padding page, so page IDs start at 1.
@@ -164,6 +169,22 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         self.page_is_free = torch.ones(self.num_pages + 1, dtype=torch.bool)
         self.page_is_free[0] = False
         # Two-ended contiguous allocation relies on need_sort=True keeping free_pages sorted.
+        # Upstream kv_cache_configurator only sets need_sort=True for PD modes,
+        # which leaves single-host HiCache allocators unsorted and fragments H2D
+        # DMA pages down to ~1 page/run under LRU churn. Enable sorting whenever
+        # HiCache is active and contiguous allocation is requested.
+        if (
+            not self.need_sort
+            and self._allow_hicache_contiguous_sort
+            and tpu_envs.SGLANG_TPU_CONTIGUOUS_ALLOC.get()
+        ):
+            try:
+                from sglang.srt.runtime_context import get_memory
+
+                if get_memory().enable_hierarchical_cache:
+                    self.need_sort = True
+            except Exception:
+                pass
         self._contiguous_alloc = (
             tpu_envs.SGLANG_TPU_CONTIGUOUS_ALLOC.get() and self.need_sort
         )
@@ -210,6 +231,10 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             self.free_pages = torch.cat(
                 (self.held_pages.borrow(short), self.free_pages)
             )
+            if self._contiguous_alloc:
+                # Preserve strictly-increasing order required by
+                # _try_pop_contiguous_pages after prepending borrowed pages.
+                self.free_pages, _ = torch.sort(self.free_pages)
         else:
             # Non-blocking poll first: completed forwards may already have
             # released enough held pages without a blocking wait.
