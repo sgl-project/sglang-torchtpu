@@ -7,12 +7,18 @@ Strategy-Z (Stratz) prefill duty-cycle pacing, SPTP prefill kernels, Wave-7 TP8
 decode megakernel, and fused FP8 DFlash2 megakernel.
 
 Env override knobs (defaults match `SUBMIT1H-v1`):
-    MUSE_MODEL_PATH        Target model path
-                           (default: /models/meta-models/Muse-Spark-Open-816B-A42B-NVFP4)
-    MUSE_DRAFT_MODEL_PATH  Windowed DFlash2 draft model path
-                           (default: /tmp/muse-spark-open-dflash2-windowed)
-    STRATZ_DUTY_U          Stratz prefill duty-cycle ceiling u (default: 0.148)
-    HICACHE_SIZE_GB        Per-rank host HiCache pool size in GiB (default: 80)
+    MUSE_MODEL_PATH                     Target model path
+                                        (default: /models/meta-models/Muse-Spark-Open-816B-A42B-NVFP4)
+    MUSE_DRAFT_MODEL_PATH               Windowed DFlash2 draft model path
+                                        (default: /tmp/muse-spark-open-dflash2-windowed)
+    STRATZ_DUTY_U                       Stratz prefill duty-cycle ceiling u (default: 0.148)
+    HICACHE_SIZE_GB                     Per-rank host HiCache pool size in GiB (default: 80)
+    MUSE_SPARK_SIMULATE_ACC_LEN         Simulated speculative acceptance length (default: 3.06;
+                                        set "0", "off", or "" to omit SGLANG_SIMULATE_ACC_LEN
+                                        and SGLANG_SIMULATE_ACC_TOKEN_MODE for unsimulated
+                                        speculative decoding)
+    MUSE_SPARK_SIMULATE_ACC_TOKEN_MODE  Simulated acceptance token mode
+                                        (default: real-draft-token)
 
 1. Stage the all-SWA windowed DFlash2 draft directory locally (3-line config patch):
 
@@ -74,6 +80,23 @@ DRAFT_MODEL_PATH = os.environ.get(
 )
 STRATZ_DUTY_U = os.environ.get("STRATZ_DUTY_U", "0.148")
 HICACHE_SIZE_GB = int(os.environ.get("HICACHE_SIZE_GB", "80"))
+SIMULATE_ACC_LEN = os.environ.get("MUSE_SPARK_SIMULATE_ACC_LEN", "3.06").strip()
+SIMULATE_ACC_TOKEN_MODE = os.environ.get(
+    "MUSE_SPARK_SIMULATE_ACC_TOKEN_MODE", "real-draft-token"
+)
+
+
+def _is_simulate_acc_enabled(value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in ("", "0", "off"):
+        return False
+    try:
+        return float(normalized) > 0.0
+    except ValueError:
+        return True
+
+
+_SIMULATE_ACC_ENABLED = _is_simulate_acc_enabled(SIMULATE_ACC_LEN)
 
 # Single-host TP8 compile flags: pin DVFS P-state 7, disable fast-merge buffer
 # assignment fallback, and offload gather collectives to SparseCore.
@@ -202,10 +225,16 @@ CONFIG["runtime_env"].update(
         "SGLANG_TIMEOUT_KEEP_ALIVE": "900",
         # 22 running requests x 4 verify tokens = 88 rows, padded to 96.
         "SGLANG_TPU_MUSE_MK_MAX_ROWS": "96",
-        # AgentX golden acceptance length for 4-token verify (3 draft tokens).
-        "SGLANG_SIMULATE_ACC_LEN": "3.06",
-        "SGLANG_SIMULATE_ACC_METHOD": "match-expected",
-        "SGLANG_SIMULATE_ACC_TOKEN_MODE": "real-draft-token",
+        **(
+            {
+                # AgentX golden acceptance length for 4-token verify (3 draft tokens).
+                "SGLANG_SIMULATE_ACC_LEN": SIMULATE_ACC_LEN,
+                "SGLANG_SIMULATE_ACC_METHOD": "match-expected",
+                "SGLANG_SIMULATE_ACC_TOKEN_MODE": SIMULATE_ACC_TOKEN_MODE,
+            }
+            if _SIMULATE_ACC_ENABLED
+            else {}
+        ),
         "SGLANG_TPU_MUSE_MK_EXPERT_GROUP": "15",
         "SGLANG_TPU_MUSE_MK_OPT": "1",
         "SGLANG_TPU_MUSE_MK_PREFILL": "1",
@@ -222,7 +251,8 @@ CONFIG["runtime_env"].update(
         "SGLANG_TPU_DFLASH2_MK_WEIGHT_DTYPE": "fp8",
         "SGLANG_TPU_DFLASH2_MK_TARGET_LM_DTYPE": "fp8",
         # Lossless FP8 Huffman host KV compression (0.845 compressed slot ratio
-        # expands the 80 GiB/rank pool within the 800 GiB host anon ceiling).
+        # expands the 80 GiB/rank pool within the 800 GB host anon RAM budget;
+        # 785.07 GB / 731.15 GiB peak).
         "SGLANG_TPU_HICACHE_COMPRESS": "1",
         "SGLANG_TPU_HICACHE_COMPRESS_SLOT_RATIO": "0.845",
         "SGLANG_TPU_HICACHE_COMPRESS_THREADS": "16",
@@ -240,7 +270,8 @@ CONFIG["runtime_env"].update(
         "SGLANG_TPU_HICACHE_DEFER_MAX_STEPS": "128",
         "SGLANG_TPU_HICACHE_DEFER_MIN_RUNNING_BS": "5",
         # Strategy-Z (Stratz) prefill duty-cycle pacing and P90-P50 interactivity
-        # Band-Pass thresholds (bounds p90-p50 interactivity gap < 20%).
+        # Band-Pass thresholds (targets a <20% p90-p50 interactivity gap;
+        # SUBMIT1H-v1 achieved 19.75%, Arm 13A'-1H achieved 20.05%).
         "SGLANG_TPU_SINGLEHOST_P90_SHADOW": "1",
         "SGLANG_TPU_SINGLEHOST_SHADOW_LOG_EVERY_STEPS": "500",
         "SGLANG_TPU_SINGLEHOST_ISO_T_HI_MS": "15.8",
