@@ -1541,7 +1541,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         overall = time.perf_counter()
         disagg_mode = get_disagg().disaggregation_mode
         pending = []
-        if disagg_mode != "decode":
+        if (
+            disagg_mode != "decode"
+            or tpu_envs.SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL.get()
+        ):
             pending += self._precompile_extend()
             self._assert_cp_family_compiled()
         if disagg_mode != "prefill":

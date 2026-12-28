@@ -208,10 +208,16 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
                 register_pd_dflash2_mk_seeder(self.seed_dflash2_megakernel_from_pd)
                 draft_kv_bufs, is_sal, page_size = self._pd_draft_kv_info()
+                token_buckets: tuple[int, ...] = ()
+                if tpu_envs.SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL.get():
+                    compile_policy = self.target_worker.model_runner.compile_policy
+                    assert isinstance(compile_policy, DecoderTpuCompilePolicy)
+                    assert compile_policy.t_bucketer is not None
+                    token_buckets = tuple(compile_policy.t_bucketer.buckets)
                 mk.warmup(
                     batch_buckets=self._bucket_sizes(),
                     verify_widths=tuple(self.verify_widths()),
-                    token_buckets=(),
+                    token_buckets=token_buckets,
                     rng_step=self._rng_step,
                     pd_draft_kv_bufs=draft_kv_bufs,
                     pd_draft_is_sal=is_sal,

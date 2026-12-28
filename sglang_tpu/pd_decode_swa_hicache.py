@@ -136,8 +136,12 @@ _load_device_pages: weakref.WeakKeyDictionary[Any, dict[int, torch.Tensor]] = (
 
 def keeps_swa_windows_in_host() -> bool:
     """Whether host RAM also keeps the last SWA window of each path, on either
-    role: the KV offload to decode DRAM moves a branch with its window."""
-    return bool(tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get())
+    role: the KV offload to decode DRAM moves a branch with its window, and
+    Adaptive Hybrid PD Decode restores full+SWA windows for local EXTEND."""
+    return bool(
+        tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
+        or tpu_envs.SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL.get()
+    )
 
 
 def uses_full_only_host_cache(tree_cache: Any) -> bool:
@@ -181,7 +185,10 @@ def has_separate_opaque_offload_cache(tree_cache: Any) -> bool:
 
 def _uses_opaque_peer_offload() -> bool:
     """Whether this Decode builds opaque PP-peer backing-store host pools."""
-    return keeps_swa_windows_in_host() and decode_dram_offload_peer_pp_size() > 1
+    return (
+        bool(tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get())
+        and decode_dram_offload_peer_pp_size() > 1
+    )
 
 
 def _extract_all_swa_draft_pool(
@@ -299,9 +306,16 @@ def _validate_full_only_host_cache_config(
             spec_algorithm.supports_pd_decode_swa_hicache(),
             f"speculative algorithm {spec_algorithm.name} is not supported in this mode",
         ),
-        # EAGLE3 and DFlash-family draft KV reaches RAM through upstream's draft sidecar pool.
+        # EAGLE3 and DFlash-family draft KV reaches RAM through upstream's draft
+        # sidecar pool, except under DFlash2Megakernel (which keeps its own
+        # ephemeral per-request FP8 draft KV ring and uses no HiCache sidecar
+        # unless DRAM offload explicitly requests one).
         (
             not (spec_algorithm.is_eagle3() or spec_algorithm.is_dflash_family())
+            or (
+                spec_algorithm.is_dflash_family()
+                and tpu_envs.SGLANG_TPU_DFLASH2_MEGAKERNEL.get()
+            )
             or (
                 hicache_draft_plan is not None
                 and hicache_draft_plan.mode == HiCacheDraftMode.SIDECAR
