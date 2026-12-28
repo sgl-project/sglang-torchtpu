@@ -21,6 +21,7 @@ import torch
 import torch.distributed as dist
 from torch._C._distributed_c10d import PrefixStore
 
+from sglang.srt.environ import envs as core_envs
 from sglang.srt.platforms.interface import WeightUpdateReceiver
 from sglang_tpu import dp_replicas
 from sglang_tpu.envs import envs
@@ -57,6 +58,16 @@ def spec() -> Optional[SharedSlice]:
     return SharedSlice(int(offset), int(size), host, int(port))
 
 
+def _check_node_leader_broadcast() -> None:
+    # Node fan-out creates Gloo groups over the default world. Independent
+    # engines would reuse group names in the same slice-wide store.
+    if core_envs.SGLANG_ENABLE_NODE_LEADER_REQUEST_BROADCAST.get():
+        raise ValueError(
+            "Disable SGLANG_ENABLE_NODE_LEADER_REQUEST_BROADCAST for "
+            "multi-engine shared slices"
+        )
+
+
 def validate_multi_engine_launch(pp_size: int, tp_size: int) -> None:
     """Check the shared rendezvous before parents can pick engine-local ports."""
     if not envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get():
@@ -64,6 +75,7 @@ def validate_multi_engine_launch(pp_size: int, tp_size: int) -> None:
     shared = spec()
     if shared is None:
         raise ValueError(f"Multi-engine serving requires {ENV_VAR}")
+    _check_node_leader_broadcast()
     # The lockstep wave passes slice ranks to an engine-sized permutation.
     if pp_size > 1 and not envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
         raise ValueError(
@@ -109,6 +121,7 @@ def enter_slice_env(shared: SharedSlice) -> JobRank:
         )
         if local_world <= 0 or shared.size % local_world:
             raise ValueError("The shared slice must consist of whole TPU hosts")
+        _check_node_leader_broadcast()
         os.environ["TORCH_TPU_TIER2_COMPILATION_CACHE"] = "disabled"
     os.environ["RANK"] = str(slice_rank)
     os.environ["WORLD_SIZE"] = str(shared.size)

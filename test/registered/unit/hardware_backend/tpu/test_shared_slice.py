@@ -129,6 +129,30 @@ class TestSharedSliceReceiver(CustomTestCase):
 
 
 class TestSliceEnvironment(CustomTestCase):
+    def test_node_leader_broadcast_rejected_before_shared_group_creation(self):
+        with patch.dict(
+            os.environ,
+            {
+                shared_slice.ENV_VAR: "2,4,h:1234",
+                "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                "SGLANG_ENABLE_NODE_LEADER_REQUEST_BROADCAST": "1",
+                "TPU_WORKER_HOSTNAMES": "host0,host1,host2,host3",
+                "TORCH_TPU_DEVICES_PER_HOST": "1",
+                "TORCH_TPU_TOPOLOGY": "2,2,1",
+                "RANK": "0",
+                "WORLD_SIZE": "2",
+            },
+            clear=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "NODE_LEADER_REQUEST_BROADCAST"):
+                shared_slice.validate_multi_engine_launch(1, 2)
+            with self.assertRaisesRegex(ValueError, "NODE_LEADER_REQUEST_BROADCAST"):
+                shared_slice.enter_slice_env(shared_slice.spec())
+            self.assertEqual(os.environ["RANK"], "0")
+            os.environ["SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE"] = "0"
+            shared_slice.validate_multi_engine_launch(1, 2)
+            shared_slice.enter_slice_env(shared_slice.spec())
+
     def test_spec_parses_the_env_var(self):
         with patch.dict(os.environ, {shared_slice.ENV_VAR: "4,8,10.0.0.1:29600"}):
             self.assertEqual(
