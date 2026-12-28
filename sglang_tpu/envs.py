@@ -1056,7 +1056,7 @@ class TpuEnvs:
     # decode forwards before ready_to_load_host_cache submits H2D DMAs).
     SGLANG_TPU_SINGLEHOST_DEFER_H2D_DURING_DECODE = EnvBool(False)
 
-    # Emergency instant bypass disabling all single-host P90 Band-Pass hooks
+    # Startup env kill switch disabling all single-host P90 Band-Pass hooks
     # and reverting to unmodified baseline scheduling.
     SGLANG_TPU_SINGLEHOST_KILL_SWITCH = EnvBool(False)
 
