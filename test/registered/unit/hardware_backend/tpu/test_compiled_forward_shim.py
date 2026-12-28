@@ -243,10 +243,6 @@ class TestHostStagedPrefillInputs(CustomTestCase):
                 batch.forward_mode = ForwardMode.PREBUILT
                 self.assertIsNone(platform.get_batch_input_device(batch))
                 batch.forward_mode = ForwardMode.EXTEND
-            # The eager embedding lookup for positional overrides needs device IDs.
-            batch.reqs[0].positional_embed_overrides = object()
-            self.assertIsNone(platform.get_batch_input_device(batch))
-            batch.reqs[0].positional_embed_overrides = None
             with get_schedule().override(enable_mixed_chunk=True):
                 self.assertIsNone(platform.get_batch_input_device(batch))
             batch.spec_algorithm = SpeculativeAlgorithm.EAGLE

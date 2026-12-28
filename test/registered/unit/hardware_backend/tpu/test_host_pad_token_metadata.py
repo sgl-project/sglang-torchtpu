@@ -868,7 +868,6 @@ class TestHostPadFieldSelection(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
         batch = SimpleNamespace(
-            reqs=[SimpleNamespace(positional_embed_overrides=None)] * 2,
             spec_algorithm=SpeculativeAlgorithm.NONE,
             mix_running_indices=None,
             dllm_config=None,

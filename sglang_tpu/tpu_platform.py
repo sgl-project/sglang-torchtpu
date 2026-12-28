@@ -2255,11 +2255,6 @@ class TpuSRTPlatform(SRTPlatform):
                 "req_to_token is on the device",
                 batch.req_to_token_pool.req_to_token.device.type == "cpu",
             ),
-            # The eager embedding lookup for these runs before the padded upload.
-            (
-                "a request overrides positional embeddings",
-                all(req.positional_embed_overrides is None for req in batch.reqs),
-            ),
         )
         for reason, ok in checks:
             if not ok:
