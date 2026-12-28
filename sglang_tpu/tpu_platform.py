@@ -960,9 +960,10 @@ def _apply_kv_cache_dtype_default(server_args) -> None:
     )
 
 
-def _resolve_unified_kv_pool(server_args) -> None:
+def _resolve_unified_kv_pool(server_args, hf_config) -> None:
     """Resolve ``--enable-unified-memory`` on TPU without enabling CUDA unified memory."""
     from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
+    from sglang_tpu.unified_dsa_kda_pool import resolve_dsa_kda_unified
     from sglang_tpu.unified_kv_pool import UNIFIED_KV_POOL_RESOLUTION_SOURCE
 
     if not resolving_view(server_args).enable_unified_memory:
@@ -972,6 +973,7 @@ def _resolve_unified_kv_pool(server_args) -> None:
         UNIFIED_KV_POOL_RESOLUTION_SOURCE,
         enable_unified_memory=False,
     )
+    resolve_dsa_kda_unified(server_args, hf_config)
 
 
 def _load_hf_config(cfg):
@@ -1857,7 +1859,7 @@ class TpuSRTPlatform(SRTPlatform):
             _pin_req_to_token_on_host("--attention-backend flywheel")
         if _uses_block_major_kv():
             _check_block_major_supported(server_args)
-        _resolve_unified_kv_pool(server_args)
+        _resolve_unified_kv_pool(server_args, hf_config)
 
     # ------------------------------------------------------------------
     # Subsystem factory methods
@@ -2027,7 +2029,13 @@ class TpuSRTPlatform(SRTPlatform):
         # Hybrid GDN models (Qwen3.5 / Qwen3-Next) store their recurrent state
         # in a TPU-native, Pallas-kernel-layout pool.
         from sglang_tpu.mamba_pool import TpuMambaPool
+        from sglang_tpu.unified_dsa_kda_pool import (
+            TpuUnifiedKDAStatePool,
+            dsa_kda_unified_requested,
+        )
 
+        if dsa_kda_unified_requested():
+            return TpuUnifiedKDAStatePool
         return TpuMambaPool
 
     def get_hicache_explicit_size_context(self) -> AbstractContextManager[None]:

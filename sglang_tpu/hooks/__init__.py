@@ -154,6 +154,10 @@ from sglang_tpu.models.inkling2_small.hooks import (
 )
 from sglang_tpu.rl.fp8_reload import hook_specs as fp8_reload_hooks
 from sglang_tpu.rl.gpt_oss_bf16_ep import hook_specs as gpt_oss_bf16_ep_hooks
+from sglang_tpu.unified_dsa_kda_pool import (
+    account_slot_pages,
+    build_dsa_kda_token_allocator,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -477,6 +481,16 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_token_to_kv_pool_allocator",
         attach_unified_draft_kv_pool,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_token_to_kv_pool_allocator",
+        build_dsa_kda_token_allocator,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.mem_cache.static_kv_storage.StaticKVStorage.usage",
+        account_slot_pages,
         HookType.AROUND,
     ),
     (

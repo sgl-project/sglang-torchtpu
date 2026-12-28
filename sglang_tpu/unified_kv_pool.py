@@ -563,6 +563,11 @@ def unified_kv_pool_enabled(kvc) -> bool:
         return False
     if not unified_kv_pool_requested(getattr(kvc, "server_args", None)):
         return False
+    from sglang_tpu.unified_dsa_kda_pool import dsa_kda_unified_requested
+
+    if dsa_kda_unified_requested(getattr(kvc, "server_args", None)):
+        # The DSA + KDA pool shares pages through its own allocator hook.
+        return False
     _raise_if_unsupported(kvc)
     return True
 
