@@ -823,6 +823,24 @@ def test_hicache_enables_contiguous_sort_on_singlehost_and_borrow_keeps_sorted()
         assert alloc.need_sort is True
         assert alloc._contiguous_alloc is True
 
+        # Opting out via SGLANG_TPU_CONTIGUOUS_ALLOC=0 disables single-host
+        # HiCache contiguous sorting.
+        from sglang_tpu.envs import envs as tpu_envs
+
+        with patch.object(
+            tpu_envs.SGLANG_TPU_CONTIGUOUS_ALLOC, "get", return_value=False
+        ):
+            opt_out_alloc = TpuPagedTokenToKVPoolAllocator(
+                size=num_pages * page_size,
+                page_size=page_size,
+                dtype=torch.bfloat16,
+                device="cpu",
+                kvcache=None,
+                need_sort=False,
+            )
+            assert opt_out_alloc.need_sort is False
+            assert opt_out_alloc._contiguous_alloc is False
+
         store = _SharedPageStore()
         shared = _SharedPagesAllocator(
             page_store=store,

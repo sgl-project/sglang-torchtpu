@@ -34,8 +34,11 @@ import torch
 
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.utils import get_num_new_pages
+from sglang_tpu._logging import get_logger
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_free_fence import HeldPages, get_kv_free_fence
+
+logger = get_logger(__name__)
 
 # Decode steps where no request starts a new page compute out_cache_loc as
 # last_loc + 1 directly (skips ~8 tiny host torch ops). Identical values.
@@ -183,8 +186,11 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
 
                 if get_memory().enable_hierarchical_cache:
                     self.need_sort = True
-            except Exception:
-                pass
+            except (ImportError, ValueError, RuntimeError, AttributeError):
+                logger.debug(
+                    "Runtime context unavailable while checking HiCache contiguous sort",
+                    exc_info=True,
+                )
         self._contiguous_alloc = (
             tpu_envs.SGLANG_TPU_CONTIGUOUS_ALLOC.get() and self.need_sort
         )
