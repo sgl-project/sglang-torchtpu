@@ -264,7 +264,6 @@ class TpuSchedulerExtension(SchedulerExtension):
             return adder_cls, {}
         from sglang_tpu.pp_chunk_scheduler import (
             TpuPipelinePrefillAdder,
-            inflight_max_step_ms,
             lap_record,
             lap_totals,
             pending_step_limit,
@@ -288,9 +287,8 @@ class TpuSchedulerExtension(SchedulerExtension):
         return TpuPipelinePrefillAdder, {
             "cost": self.chunk_cost,
             "step_limit": step_limit,
-            "inflight_ms": inflight_max_step_ms(
-                cost=self.chunk_cost, mbs=mbs, last_mbs=last_mbs
-            ),
+            # The fill grows a chunk up to the lap's slowest prefill step.
+            "inflight_ms": lap_ms,
             "lap_tokens": lap_tokens,
             "lap_ms": lap_ms,
         }

@@ -105,18 +105,6 @@ def pending_step_limit(
     return min(top, max(granule, granules * granule))
 
 
-def inflight_max_step_ms(*, cost: StepCostModel, mbs, last_mbs) -> float:
-    """The slowest modeled prefill step among the micro-batches launched into
-    the pipeline whose results have not come back (the in-flight set of
-    ``pending_step_limit``); 0 with none in flight."""
-    worst = 0.0
-    for batch, done in zip(mbs, last_mbs):
-        if batch is None or batch is done or not batch.forward_mode.is_extend():
-            continue
-        worst = max(worst, modeled_ms(cost, step_shape(batch)))
-    return worst
-
-
 # Step shape: (tokens, sum of tokens x prefix, sum of tokens squared), the
 # inputs of StepCostModel.step_ms.
 StepShape = tuple[int, float, float]

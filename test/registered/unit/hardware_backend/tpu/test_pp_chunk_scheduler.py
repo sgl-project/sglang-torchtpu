@@ -31,7 +31,6 @@ from sglang_tpu import pp_chunk_scheduler, pp_profile, scheduler_extension
 from sglang_tpu.envs import envs
 from sglang_tpu.pp_chunk_scheduler import (
     TpuPipelinePrefillAdder,
-    inflight_max_step_ms,
     lap_record,
     lap_totals,
     launch_shape,
@@ -964,24 +963,6 @@ def extend_batch(extend_lens, prefix_lens, mode=ForwardMode.EXTEND):
     return NS(forward_mode=mode, extend_lens=extend_lens, prefix_lens=prefix_lens)
 
 
-def test_inflight_maximum_is_the_slowest_unreturned_prefill_step():
-    model = cliff_cost()
-    slow = extend_batch([6144], [58880])
-    fast = extend_batch([1024, 1024], [0, 0])
-    done = extend_batch([7168], [58880])
-    decode = extend_batch([1], [90000], mode=ForwardMode.DECODE)
-    assert inflight_max_step_ms(
-        cost=model,
-        mbs=[fast, slow, done, decode, None],
-        last_mbs=[None, None, done, None, None],
-    ) == pytest.approx(model.step_ms(6144, 6144 * 58880.0, 6144.0**2))
-    # The processed slot and the decode batch do not count; nothing in flight is 0.
-    assert (
-        inflight_max_step_ms(cost=model, mbs=[done, decode], last_mbs=[done, None])
-        == 0.0
-    )
-
-
 def _admit_up_to_budget(self, *, req, **_):
     tokens = min(
         len(req.full_untruncated_fill_ids) - req.prefix_len, self.rem_chunk_tokens
@@ -1489,6 +1470,9 @@ def test_extension_sizes_pipeline_chunks_from_its_own_state():
     processed = options([request], mbs=flying, last_mbs=flying)
     assert processed[1]["step_limit"] == 2048
     assert processed[1]["inflight_ms"] == processed[1]["lap_tokens"] == 0
+    # A speculative verify step is an extend mode but not a prefill launch.
+    verify = [batch(16384, mode=ForwardMode.TARGET_VERIFY)]
+    assert options([request], mbs=verify, last_mbs=[None])[1]["inflight_ms"] == 0.0
     # The agreed spread splits the same in-flight work over twice the steps.
     extension.chunk_spread = 2.0
     in_flight = options([request], mbs=flying + [None], last_mbs=[None] * 8)
