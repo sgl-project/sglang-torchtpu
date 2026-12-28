@@ -237,6 +237,50 @@ def test_write_records_round_trip(page_size, head_dim):
 
 
 @pytest.mark.parametrize("page_size", [128, 256])
+def test_write_records_coalesced_runs(page_size):
+    """Empty, skewed, multi-run, and multi-batch contiguous writes preserve untouched bytes."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 writes require TPU")
+    rng = np.random.default_rng(43 + page_size)
+    pages, head_dim = 6, 128
+    slots = pages * page_size
+    prior = rng.integers(
+        0, 256, cache_shape(pages, page_size, head_dim), dtype=np.uint8
+    )
+    prior_jax = jnp.asarray(prior)
+    write_jit = jax.jit(write_index_keys)
+    empty = write_jit(
+        prior_jax, jnp.empty((0,), jnp.int32), jnp.empty((0, head_dim), jnp.bfloat16)
+    )
+    np.testing.assert_array_equal(np.asarray(empty), prior)
+
+    records = np.concatenate(
+        [
+            np.arange(0, page_size),
+            page_size + np.arange(5, page_size - 7),
+            2 * page_size + np.r_[0:3, 17, 120:page_size],
+            3 * page_size + np.arange(200),
+            np.array([-1, slots, -1]),
+        ]
+    ).astype(np.int32)
+    records = records[rng.permutation(records.size)]
+    keys = jnp.asarray(rng.normal(size=(records.size, head_dim)), jnp.bfloat16)
+    cache = write_jit(prior_jax, jnp.asarray(records), keys)
+    live = (records >= 0) & (records < slots)
+    values, scales, _ = quantize_index_rows(keys)
+    expected = (values.astype(jnp.float32) * scales[:, None]).astype(jnp.bfloat16)
+    decoded = _decode_keys(cache, jnp.asarray(records[live]))
+    np.testing.assert_array_equal(np.asarray(decoded), np.asarray(expected)[live])
+    untouched = np.ones(slots, bool)
+    untouched[records[live]] = False
+    untouched = untouched.reshape(pages, page_size)
+    np.testing.assert_array_equal(
+        np.asarray(cache).transpose(0, 3, 1, 2)[untouched],
+        prior.transpose(0, 3, 1, 2)[untouched],
+    )
+
+
+@pytest.mark.parametrize("page_size", [128, 256])
 @pytest.mark.parametrize("fragments", [16, 2048, 131072])
 def test_candidate_gather(page_size, fragments):
     if jax.default_backend() != "tpu":

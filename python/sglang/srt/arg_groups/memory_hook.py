@@ -21,7 +21,6 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
-    attn_tp_size_of,
     get_platform,
 )
 from sglang.srt.utils.device import get_device_memory_capacity
@@ -246,41 +245,6 @@ def handle_gpu_memory_settings(server_args: Any):
             "cuda_graph_config[decode].bs should contain positive batch sizes"
         )
         decode_cuda_graph_config.max_bs = cfg.torch_compile_max_bs
-
-    if cfg.device == "tpu":
-        # Couple the compile-bucket max (torch_compile_max_bs) with the
-        # scheduler (max_running_requests) so a decode batch can never fall
-        # outside the compiled buckets.
-        from sglang_tpu.compilation.compiled_forward_shim import (
-            reconcile_tpu_batch_limits,
-        )
-
-        torch_compile_max_bs, tpu_compile_bs, max_running_requests = (
-            reconcile_tpu_batch_limits(
-                cfg.torch_compile_max_bs,
-                cfg.tpu_compile_bs,
-                cfg.max_running_requests,
-                # `--dp-size N --enable-dp-attention` has already resolved to
-                # attn_dp_size=N, dp_size=1 (handle_deprecated_dp_attention).
-                attn_dp_size=cfg.attn_dp_size,
-                attn_tp_size=attn_tp_size_of(cfg) if attn_dp_enabled_of(cfg) else 1,
-            )
-        )
-        declare_resolution(
-            server_args,
-            "_handle_gpu_memory_settings",
-            torch_compile_max_bs=torch_compile_max_bs,
-            tpu_compile_bs=tpu_compile_bs,
-            max_running_requests=max_running_requests,
-        )
-        logger.info(
-            "TPU batch limits after reconciliation: "
-            "torch_compile_max_bs=%d, tpu_compile_bs=%s, "
-            "max_running_requests=%d",
-            torch_compile_max_bs,
-            tpu_compile_bs,
-            max_running_requests,
-        )
 
     if prefill_cuda_graph_config.max_bs is None:
         # Default to the chunked prefill size; cap MLA capture at 8192 tokens.

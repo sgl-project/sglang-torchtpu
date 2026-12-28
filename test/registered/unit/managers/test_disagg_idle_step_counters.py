@@ -22,6 +22,9 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -570,6 +573,7 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
 
     def make_scheduler(self, schedule):
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.scheduler_extension = SchedulerExtension()
         scheduler.running_reqs = KeyedReqList(ListKind.DECODING)
         scheduler.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         scheduler.tp_size = get_parallel().tp_size
@@ -654,6 +658,10 @@ class TestSchedulerIdleStepCounters(CustomTestCase):
     def prepare_pp_scheduler(self, scheduler):
         enter_scope(self, get_parallel().override(pp_size=2, pp_rank=0))
         scheduler.pp_group = SimpleNamespace(is_last_rank=True)
+        # The loop asks the extension for a pipeline transport from these; the
+        # shared extension builds none.
+        scheduler.tp_worker = SimpleNamespace(model_runner=None)
+        scheduler.tp_group = scheduler.world_group = None
         scheduler.token_to_kv_pool_allocator = None
         scheduler.forward_stream_ctx = nullcontext()
         scheduler.forward_stream = Mock()

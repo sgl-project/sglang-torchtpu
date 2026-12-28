@@ -9,10 +9,12 @@ Only `chips=1` registrations are pinned; everything else keeps the whole node
 to itself and runs through the usual sequential path. The two groups never
 overlap, so a whole-node test never shares a host.
 
-Pinning needs `TPU_VISIBLE_CHIPS` -- `TPU_VISIBLE_DEVICES` is not honoured by
-libtpu here, and without a pin every process opens every chip and they collide
-on /dev/vfio and /tmp/libtpu_lockfile. Each worker also gets private TMPDIR and
-compilation-cache roots, since the shared ones would race.
+Pinning sets both `TPU_VISIBLE_DEVICES` (honoured by torch_tpu 0.3.0+, which
+overwrites `TPU_VISIBLE_CHIPS`) and `TPU_VISIBLE_CHIPS` (honoured directly by
+libtpu/JAX); without a pin every process opens every chip and they collide on
+/dev/vfio and /tmp/libtpu_lockfile. Each worker also gets private TMPDIR and
+compilation-cache roots, since the shared ones would race. A persistent tier-3
+root is shared instead: torch_tpu renames each entry into place.
 """
 
 import json
@@ -38,13 +40,35 @@ logger = logging.getLogger(__name__)
 # at 3s: 20/20 processes clean, against 8/20 stalling unspaced.
 _LAUNCH_SPACING_SECONDS = 3.0
 
-# Env that confines a process to one chip. The bounds vars must agree with the
-# pin or libtpu still tries to build a multi-chip topology.
-_PIN_ENV = {
-    "TPU_CHIPS_PER_PROCESS_BOUNDS": "1,1,1",
-    "TPU_PROCESS_BOUNDS": "1,1,1",
-    "TPU_PROCESS_ADDRESSES": "local",
-}
+# PCI vendor/device IDs for multi-device-per-chip TPUs;
+# v7x (0x0076) and v8i (0x0083) expose 2 TensorNodes per physical chip.
+_GOOGLE_PCI_VENDOR_ID = "0x1ae0"
+_TWO_DEVICE_PER_CHIP_PCI_IDS = frozenset({"0x0076", "0x0083"})
+_PCI_DEVICES_DIR = "/sys/bus/pci/devices"
+
+
+# Read from sysfs without importing torch_tpu so the parent never initializes libtpu.
+def _devices_per_chip(pci_devices_dir: str = _PCI_DEVICES_DIR) -> int:
+    try:
+        entries = os.listdir(pci_devices_dir)
+    except OSError:
+        return 1
+    for entry in entries:
+        base = os.path.join(pci_devices_dir, entry)
+        try:
+            with open(os.path.join(base, "vendor")) as f:
+                if f.read().strip() != _GOOGLE_PCI_VENDOR_ID:
+                    continue
+            with open(os.path.join(base, "device")) as f:
+                if f.read().strip() in _TWO_DEVICE_PER_CHIP_PCI_IDS:
+                    return 2
+        except OSError:
+            continue
+    return 1
+
+
+def _single_device_bounds(devices_per_chip: int) -> str:
+    return "1,1,1,1" if devices_per_chip > 1 else "1,1,1"
 
 
 def default_root_dir() -> str:
@@ -64,12 +88,36 @@ def default_root_dir() -> str:
     return os.path.join(tempfile.gettempdir(), "sglang-chip-workers")
 
 
-def _worker_env(chip: int, workdir: str) -> dict:
+def _persistent_tier3_root() -> Optional[str]:
+    """The run's tier-3 root when it is the launchers' persistent one, which
+    ci_utils._clear_compilation_caches() leaves in place."""
+    root = os.environ.get("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT")
+    return root if root and root == os.environ.get("TORCH_TPU_TIER3_ROOT") else None
+
+
+def _worker_env(
+    chip: int,
+    workdir: str,
+    *,
+    devices_per_chip: Optional[int] = None,
+) -> dict:
+    if devices_per_chip is None:
+        devices_per_chip = _devices_per_chip()
+    device_id = str(chip * devices_per_chip)
+    bounds = _single_device_bounds(devices_per_chip)
     env = dict(os.environ)
-    env.update(_PIN_ENV)
-    env["TPU_VISIBLE_CHIPS"] = str(chip)
+    env["TPU_HOST_BOUNDS"] = bounds
+    env["TPU_CHIPS_PER_HOST_BOUNDS"] = bounds
+    env["TPU_PROCESS_BOUNDS"] = bounds
+    env["TPU_CHIPS_PER_PROCESS_BOUNDS"] = bounds
+    env["TPU_PROCESS_ADDRESSES"] = "local"
+    env["ALLOW_MULTIPLE_LIBTPU_LOAD"] = "1"
+    env["TPU_VISIBLE_CHIPS"] = device_id
+    env["TPU_VISIBLE_DEVICES"] = device_id
     env["TMPDIR"] = workdir
-    env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = os.path.join(workdir, "tier3")
+    env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = (
+        _persistent_tier3_root() or os.path.join(workdir, "tier3")
+    )
     env["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(workdir, "inductor")
     return env
 
@@ -90,6 +138,8 @@ def _run_one(
     workdir: str,
     timeout: float,
     fail_on_all_skipped: bool = False,
+    *,
+    devices_per_chip: Optional[int] = None,
 ) -> Tuple[int, float, str]:
     """One file on one chip. Returns (returncode, elapsed, captured output).
 
@@ -104,7 +154,7 @@ def _run_one(
             command_for_test_file(filename, fail_on_all_skipped),
             stdout=log,
             stderr=subprocess.STDOUT,
-            env=_worker_env(chip, workdir),
+            env=_worker_env(chip, workdir, devices_per_chip=devices_per_chip),
         )
         try:
             returncode = process.wait(timeout=timeout)
@@ -165,6 +215,7 @@ def run_files_chip_parallel(
     if not pinned:
         return True, [], [], {}
     root_dir = root_dir or default_root_dir()
+    devices_per_chip = _devices_per_chip()
 
     launch_lock = threading.Lock()
     last_launch = [0.0]
@@ -204,7 +255,12 @@ def run_files_chip_parallel(
             )
             space_launches()
             returncode, elapsed, output = _run_one(
-                test.filename, chip, workdir, timeout, fail_on_all_skipped
+                test.filename,
+                chip,
+                workdir,
+                timeout,
+                fail_on_all_skipped,
+                devices_per_chip=devices_per_chip,
             )
             _flush_metrics(test.filename, returncode == 0, elapsed)
             with results_lock:

@@ -102,11 +102,13 @@ class KernelCtx:
     rcopy: Fn
     req_geom: Fn
     rget: Fn
+    ring_load: Fn
     ring_words: Fn
     rows_at: Fn
     rows_of: Fn
     single_row: Fn
     smalls_copy: Fn
+    start_page: Fn
     stream_pair_y: Fn
     stream_view: Fn
     tile_live: Fn

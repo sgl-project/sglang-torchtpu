@@ -347,6 +347,7 @@ class TestNvfp4Block512Contract(CustomTestCase):
 
         layer = types.SimpleNamespace(
             moe_ep_size=4,
+            num_experts=8,
             allow_backend_reduction=True,
             num_fused_shared_experts=0,
             moe_runner_config=types.SimpleNamespace(
@@ -458,6 +459,7 @@ class TestNvfp4Block512Contract(CustomTestCase):
 
         layer = types.SimpleNamespace(
             moe_ep_size=4,
+            num_experts=8,
             allow_backend_reduction=True,
             num_fused_shared_experts=0,
             moe_runner_config=types.SimpleNamespace(
@@ -495,6 +497,21 @@ class TestNvfp4Block512Contract(CustomTestCase):
                 ),
                 [],
             )
+            layer.num_experts = 512
+            self.assertEqual(
+                unmet_tpu_nvfp4_fused_rs_requirements(
+                    layer, group_size=BLOCK_SIZE, no_combine=False
+                ),
+                [],
+            )
+            layer.num_experts = (1 << 24) + 1
+            self.assertEqual(
+                unmet_tpu_nvfp4_fused_rs_requirements(
+                    layer, group_size=BLOCK_SIZE, no_combine=False
+                ),
+                [f"at most {1 << 24} experts"],
+            )
+            layer.num_experts = 8
             layer.moe_runner_config.activation = "gelu"
             self.assertEqual(
                 unmet_tpu_nvfp4_fused_rs_requirements(
@@ -969,7 +986,7 @@ class TestNvfp4ModelOptTpuGuard(CustomTestCase):
         )
         mixed_config_cls = platform.get_quantization_config("modelopt_mixed")
         self.assertIs(mixed_config_cls, modelopt_fp4.TpuModelOptMixedPrecisionConfig)
-        with self.assertRaisesRegex(NotImplementedError, "not supported on TPU"):
+        with self.assertRaises(ValueError):
             mixed_config_cls.from_config({})
         self.assertIsNone(platform.get_quantization_config("modelopt_fp8"))
         with (
@@ -1420,6 +1437,7 @@ class TestNvfp4FusedRsGateTiming(CustomTestCase):
         )
         # The model has not applied its overrides yet at construction time.
         layer = types.SimpleNamespace(
+            num_experts=8,
             moe_ep_size=ep_size,
             allow_backend_reduction=False,
             num_fused_shared_experts=0,

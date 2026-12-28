@@ -768,7 +768,7 @@ class OpenAIServingResponses(OpenAIServingChat):
         if media_error:
             raise _MediaInputValidationError(media_error)
 
-        is_multimodal = self.tokenizer_manager.model_config.is_multimodal
+        is_multimodal = self._renders_as_multimodal(chat_request)
         processed_messages = self._process_messages(
             chat_request,
             is_multimodal,

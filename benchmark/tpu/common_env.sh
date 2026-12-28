@@ -12,7 +12,7 @@
 export PYTHON=${PYTHON:-python3}
 
 # Out-of-tree TPU platform plugin.
-export SGLANG_PLATFORM=${SGLANG_PLATFORM:-tpu}
+export SGLANG_PLATFORM=${SGLANG_PLATFORM:-tpu_oot}
 
 # HF cache: generic defaults (standard cache, online download). Hosts that keep
 # weights on a local/GCS mount and run offline export HF_HOME + HF_HUB_OFFLINE=1

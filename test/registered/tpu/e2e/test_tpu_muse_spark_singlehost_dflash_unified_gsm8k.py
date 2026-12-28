@@ -8,7 +8,7 @@ the draft rather than at the eval.
 import os
 
 from sglang.test.ci.ci_register import register_tpu_ci
-from sglang.test.tpu import MUSE_SPARK, model_config_main
+from sglang_tpu.testing.evals import MUSE_SPARK, model_config_main
 
 register_tpu_ci(
     est_time=3600,

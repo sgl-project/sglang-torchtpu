@@ -25,6 +25,7 @@ from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
 )
 from sglang_tpu.disaggregation.raiden.serde import (
     MessageTag,
+    PrefixDrop,
     PrefixPull,
     PrefixReady,
     PullReq,
@@ -199,6 +200,19 @@ class TestHybridWindowOnTheWire(DecodeOffersItsPrefixFixture, CustomTestCase):
         ready = self._served(mgr, 0, 4)
         self.assertEqual((ready.uuid, ready.swa_uuid), (0, 0))
         self.assertFalse(mgr.is_failed(ROOM))
+        # The full pages were registered first; the refusal starts no read of them.
+        host_transfer_of(mgr).withdraw_read.assert_called_once_with(PX)
+        self.assertFalse(mgr.room_has_active_io(ROOM))
+
+    def test_drop_after_the_full_read_started_withdraws_only_the_window(self):
+        """The prefill's full read is still writing its landing pages: the
+        decode must keep that registration and release only the window's."""
+        mgr, swa = self._hybrid_decode()
+        self._served(mgr, 0, 4)
+        mgr._dispatch(PrefixDrop(room=ROOM, full=False).to_frames())
+        swa.withdraw_read.assert_called_once_with(f"{ROOM}#pxs")
+        host_transfer_of(mgr).withdraw_read.assert_not_called()
+        self.assertTrue(mgr.dram_offload_channel.host_prefix_pending(ROOM))
 
     def test_metadata_export_failure_refuses_before_registering_either_pool(self):
         for is_swa in (False, True):
@@ -291,7 +305,9 @@ class TestPrefillRecallsIntoItsHostPages(
 
     def test_ask_sends_prefix_pull_to_the_decode(self):
         mgr = self._armed()
-        self.assertTrue(mgr.dram_offload_channel.ask_prefix_pull(ROOM, 1, 2))
+        self.assertEqual(
+            mgr.dram_offload_channel.ask_prefix_pull(ROOM, 1, 2), DECODE_ADDR
+        )
         ((endpoint, frames),) = sent_frames(mgr)
         self.assertEqual(endpoint, DECODE_ADDR)
         self.assertEqual(
@@ -581,6 +597,7 @@ class TestPrefixPullWire(CustomTestCase):
             ),
             PrefixPull(room=ROOM, first_page=1, num_pages=2),
             PrefixReady(room=ROOM, uuid=99, endpoint=DECODE_RAIDEN),
+            PrefixDrop(room=ROOM, full=False),
         ):
             with self.subTest(message=type(msg).__name__):
                 self.assertEqual(type(msg).from_frames(msg.to_frames()), msg)
@@ -678,6 +695,16 @@ class TestPrefillRecallsIntoItsHostPagesExtra(
         )
         host_transfer_of(mgr).start_read.assert_not_called()
         self.assertEqual(mgr.dram_offload_channel._reads, {})
+
+    def test_drop_reaching_a_prefill_leaves_its_own_read(self):
+        """On the prefill the same request id names its own read, which writes
+        its landing pages until raiden reports it settled."""
+        mgr = self._armed()
+        offload = mgr.dram_offload_channel
+        offload.start_host_read(PX, 99, DECODE_RAIDEN, [4, 5], [40, 41])
+        mgr._dispatch(PrefixDrop(room=ROOM, full=True).to_frames())
+        host_transfer_of(mgr).withdraw_read.assert_not_called()
+        self.assertIsNone(offload.poll_host_reads([PX]))
 
     def test_a_read_settling_after_its_room_was_cleared_leaves_no_record(self):
         for report in ("received", "failed"):

@@ -15,6 +15,7 @@
 #   TEST_FILE_FLAG single-host exact-file selection (empty when running a whole suite)
 #   CHIP_WORKERS_FLAG single-host --tpu-chip-workers (empty when chip sharing is off)
 #   FULL_MATRIX   1 on nightly runs: tests that trim their sweep for the gate run it whole
+#   PERSISTENT_TIER3 1: single-host suites keep torch_tpu tier-3 executables in the bucket
 #   SERVICE_ACCOUNT  indented serviceAccountName line (empty -> namespace default KSA)
 # The renderer substitutes only those; the container's own $spid / TPU_WORKER_ID stay
 # literal. Gating is handled by the kind-aware _tpu-test.
@@ -167,6 +168,13 @@ ${WEIGHTS_VOLUME}
                       fi
 
                       if [ "$NNODES" -le 1 ]; then
+                        # Shared tier-3 root: a torch_tpu or libtpu bump starts a fresh prefix, and
+                        # ci_utils leaves TORCH_TPU_TIER3_ROOT unwiped. Objects expire after 2 days.
+                        if [ "${PERSISTENT_TIER3}" = 1 ] && stack=$(python3 -c 'from importlib.metadata import version as v; print(v("torch_tpu") + "-" + v("libtpu"))'); then
+                          export TORCH_TPU_TIER3_ROOT=/compile-cache/torch_tpu_tier3/$stack
+                          export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT=$TORCH_TPU_TIER3_ROOT
+                          echo "tier-3 root: $TORCH_TPU_TIER3_ROOT"
+                        fi
                         # Single-host: each test self-launches its own server.
                         exec python3 test/run_suite.py --hw tpu --suite ${SUITE} ${NIGHTLY_FLAG} ${PARTITION_FLAGS} ${TEST_FILE_FLAG} ${CHIP_WORKERS_FLAG} ${EXECUTION_BUDGET_FLAG} --timeout-per-file ${TIMEOUT_PER_FILE}
                       fi

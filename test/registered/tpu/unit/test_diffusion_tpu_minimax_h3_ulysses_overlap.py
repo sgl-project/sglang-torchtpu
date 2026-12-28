@@ -19,10 +19,22 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+    FastH3PipelineConfig,
+    MiniMaxH3PipelineConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
+    QwenImagePipelineConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.qwen_image21 import (
+    QwenImage21PipelineConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
 from sglang.multimodal_gen.runtime.distributed import parallel_state
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.env_override import ASYNC_ALL_TO_ALL_FLAGS
 from sglang_tpu.multimodal_gen import tpu_splash_attn, worker
 from sglang_tpu.multimodal_gen.minimax_h3 import ulysses_overlap as overlap
 from sglang_tpu.multimodal_gen.minimax_h3.kernels import qk_norm_rope as qk_rope
@@ -32,7 +44,7 @@ register_tpu_ci(est_time=90, suite="stage-a-test-tpu-unit", chips=1)
 
 EPS = 1e-5  # MiniMaxH3DiTArchConfig.qk_norm_eps
 HEADS = 56  # MiniMax-H3 attention heads
-FLAGS_ON = " ".join(overlap.LIBTPU_FLAGS)
+FLAGS_ON = " ".join(ASYNC_ALL_TO_ALL_FLAGS)
 
 
 def _skip_unless_tpu7x(test):
@@ -508,7 +520,7 @@ class TestPipelineGating(CustomTestCase):
     def test_async_flag_parsing(self):
         cases = {
             "": False,
-            overlap.LIBTPU_FLAGS[0]: False,
+            ASYNC_ALL_TO_ALL_FLAGS[0]: False,
             FLAGS_ON: True,
             f"--xla_foo=1 {FLAGS_ON}": True,
             # The last occurrence wins, as libtpu parses them.
@@ -521,41 +533,60 @@ class TestPipelineGating(CustomTestCase):
 
 
 class TestWorkerLibtpuFlags(CustomTestCase):
-    def _args(self, config_name="MiniMaxH3PipelineConfig", ulysses=8, ring=1):
-        config = type(config_name, (), {})
-        subclass = type("PikaH3FlexConfig", (config,), {})
+    def _args(self, config=MiniMaxH3PipelineConfig, ulysses=8, ring=1):
         return types.SimpleNamespace(
-            pipeline_config=subclass(), ulysses_degree=ulysses, ring_degree=ring
+            pipeline_config=config(), ulysses_degree=ulysses, ring_degree=ring
         )
 
-    def test_flags_only_for_an_h3_ulysses_worker(self):
+    def test_flags_only_for_an_h3_or_qwen_image21_ulysses_worker(self):
+        # The real config classes: the worker matches them by name, so a
+        # rename would otherwise drop the flags silently.
         cases = (
             (self._args(), True),
+            (self._args(config=FastH3PipelineConfig), True),  # a subclass
             (self._args(ulysses=1), False),
             (self._args(ring=2), False),
-            (self._args(config_name="WanPipelineConfig"), False),
+            (self._args(config=WanT2V480PConfig), False),
+            # Qwen-Image 2.1: the block's four exchanges run async with them.
+            (self._args(config=QwenImage21PipelineConfig), True),
+            (self._args(config=QwenImage21PipelineConfig, ulysses=1), False),
+            (self._args(config=QwenImage21PipelineConfig, ring=2), False),
+            (self._args(config=QwenImagePipelineConfig), False),
         )
         target = "sglang.multimodal_gen.runtime.server_args.get_global_server_args"
         for args, want in cases:
             with (
+                self.subTest(
+                    config=type(args.pipeline_config).__name__,
+                    ulysses=args.ulysses_degree,
+                    ring=args.ring_degree,
+                ),
                 patch(target, return_value=args),
                 patch.dict(os.environ, {"LIBTPU_INIT_ARGS": "--xla_foo=1"}),
             ):
                 worker.apply_libtpu_flags()
                 value = os.environ["LIBTPU_INIT_ARGS"]
-                self.assertEqual(FLAGS_ON in value, want, args)
+                self.assertEqual(FLAGS_ON in value, want)
                 self.assertTrue(value.startswith("--xla_foo=1"))
-        # A flag the launcher set keeps its value.
-        user = "--xla_tpu_enable_async_all_to_all=false"
-        with (
-            patch(target, return_value=self._args()),
-            patch.dict(os.environ, {"LIBTPU_INIT_ARGS": user}),
-        ):
-            worker.apply_libtpu_flags()
-            value = os.environ["LIBTPU_INIT_ARGS"].split()
-            self.assertEqual(value, [user, overlap.LIBTPU_FLAGS[1]])
+        # Either flag turned off by the launcher keeps the worker from appending
+        # the other: enable=false must not meet force=true. Turned on, it does not.
+        for config in (MiniMaxH3PipelineConfig, QwenImage21PipelineConfig):
+            for flag in ASYNC_ALL_TO_ALL_FLAGS:
+                for value in ("false", "False", "true", "True"):
+                    user = f"--xla_foo=1 {flag.partition('=')[0]}={value}"
+                    with (
+                        self.subTest(config=config.__name__, user=user),
+                        patch(target, return_value=self._args(config=config)),
+                        patch.dict(os.environ, {"LIBTPU_INIT_ARGS": user}),
+                    ):
+                        worker.apply_libtpu_flags()
+                        args = os.environ["LIBTPU_INIT_ARGS"]
+                        off = value.lower() == "false"
+                        self.assertEqual(args == user, off)
+                        self.assertEqual(overlap.async_all_to_all_enabled(), not off)
+                        self.assertTrue(args.startswith(user))
         with patch(target, side_effect=ValueError("not set")):
-            self.assertFalse(worker._wants_ulysses_overlap_flags())
+            self.assertFalse(worker._wants_async_all_to_all_flags())
 
 
 if __name__ == "__main__":

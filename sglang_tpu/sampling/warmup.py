@@ -23,12 +23,24 @@ def _sampling_variants():
     return variants
 
 
+def _warmup_runs():
+    """(variant, return_logprob) pairs to warm.
+
+    Sampled-token logprobs read the unfiltered logits or probs, so one greedy
+    and one sampled variant reach every logprob program.
+    """
+    variants = _sampling_variants()
+    greedy, plain_sampled = variants[:2]
+    with_logprobs = [(greedy, True), (plain_sampled, True)]
+    return [(v, False) for v in variants] + with_logprobs
+
+
 @torch.no_grad()
 def warmup_host_sampling(sampler, buckets, vocab_size, device, *, make_logits):
     width = min(MAX_DISTRIBUTED_TOP_K, vocab_size)
     for rows in buckets:
         positions = torch.zeros(rows, dtype=torch.int64, device=device)
-        for greedy, top_k, top_p, min_p, mixed_k in _sampling_variants():
+        for (greedy, top_k, top_p, min_p, mixed_k), return_logprob in _warmup_runs():
             # Use the real eager LM head when it lives outside the decoder graph.
             logits = make_logits(rows)
             k = 1 if greedy else width if top_k else TOP_K_ALL
@@ -51,12 +63,15 @@ def warmup_host_sampling(sampler, buckets, vocab_size, device, *, make_logits):
                 uniform_top_k=None if mixed_k else k,
                 sampling_params_on_cpu=True,
             )
+            output = LogitsProcessorOutput(next_token_logits=logits)
             result = sampler(
-                LogitsProcessorOutput(next_token_logits=logits),
+                output,
                 info,
-                False,
-                None,
-                None,
+                return_logprob,
+                [0] * rows,
+                [None] * rows,
                 positions,
             )
             result.cpu()
+            if return_logprob:
+                output.next_token_logprobs.cpu()

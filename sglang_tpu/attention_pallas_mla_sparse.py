@@ -307,9 +307,18 @@ def _has_zero_rope(hf_config) -> bool:
     return rope_dim == 0
 
 
+def _dcp_global_kv_lens(backend, forward_batch: ForwardBatch) -> torch.Tensor:
+    # The fused draft loop runs every step on step 0's metadata and passes
+    # each step's absolute (global) KV length in-graph.
+    draft_kv_lens = getattr(forward_batch.spec_info, "rpa_draft_kv_lens", None)
+    if draft_kv_lens is not None:
+        return draft_kv_lens
+    return backend.forward_metadata.dcp_kv_lens_global
+
+
 def _index_kv_lens(backend, forward_batch: ForwardBatch) -> torch.Tensor:
     if backend._dcp > 1:
-        return backend.forward_metadata.dcp_kv_lens_global
+        return _dcp_global_kv_lens(backend, forward_batch)
     return backend._kv_lens(forward_batch)
 
 
@@ -918,10 +927,16 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         this forward: the forward's own, or target verify's rows as one-token
         sequences (dcp_verify_rows)."""
         md = self.forward_metadata
-        raw_base = md.raw_page_base if getattr(self, "raw_ring_pages_cnt", 0) else None
-        if not forward_batch.forward_mode.is_target_verify():
+        raw_base = (
+            self._raw_ring_args()[0] if getattr(self, "raw_ring_pages_cnt", 0) else None
+        )
+        global_lens = _dcp_global_kv_lens(self, forward_batch)
+        if (
+            not forward_batch.forward_mode.is_target_verify()
+            or md.decode_query_size > 1
+        ):
             return DcpIndexRows(
-                seq_lens=md.dcp_kv_lens_global,
+                seq_lens=global_lens,
                 page_indices=md.page_indices,
                 cu_q_lens=md.cu_q_lens,
                 distribution=md.distribution,
@@ -930,7 +945,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             )
         assert forward_batch.spec_info is not None
         return dcp_verify_rows(
-            global_lens=md.dcp_kv_lens_global,
+            global_lens=global_lens,
             page_indices=md.page_indices,
             distribution=md.distribution,
             width=forward_batch.spec_info.num_tokens_per_req,
@@ -964,6 +979,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             weight_scale,
             self._topk,
             rows.segments,
+            decode_query_size=self.forward_metadata.decode_query_size,
         )
         # A rank that owns no key of a row returns it all -1; its scores go to
         # -inf before they cross the group, so they never displace a winner.
@@ -1174,10 +1190,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             rows.raw_page_base if rows.raw_page_base is not None else rows.seq_lens
         )
         n_pick = self._topk // kpool
-        # Each expanded verify row is a 1-token sequence, so max_query_length=1.
+        # Expanded verify rows (when decode_query_size == 1) are 1-token sequences.
         max_q = (
             1
-            if forward_batch.forward_mode.is_target_verify()
+            if (
+                forward_batch.forward_mode.is_target_verify()
+                and md.decode_query_size == 1
+            )
             else _kpool_query_bound(md, num_tokens=query.shape[0])
         )
         pool_indices, scores = self._kpool_topk_dcp_op(
@@ -1198,6 +1217,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._topk,
             kpool,
             rows.segments,
+            md.decode_query_size,
             max_q,
             raw_ring_pages_cnt,
         )
@@ -1230,7 +1250,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             )
         return self._kpool_expand_op(
             picked,
-            md.dcp_kv_lens_global,
+            _dcp_global_kv_lens(self, forward_batch),
             md.cu_q_lens,
             md.distribution,
             self._topk,
@@ -1311,7 +1331,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             forward_batch=forward_batch,
             q_rope=q_rope,
             k_rope=k_rope,
-            kv_lens=md.dcp_kv_lens_global,
+            kv_lens=_dcp_global_kv_lens(self, forward_batch),
             page_indices=md.page_indices,
             q_head_num=full_q_heads if q_replicated else layer.tp_q_head_num,
         )

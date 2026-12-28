@@ -26,6 +26,7 @@ from sglang.srt.arg_groups.overrides import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
+from sglang.srt.model_executor.encoder_swa_replay import MAX_REPLAY_TOKENS
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     derive_attn_tp_size,
@@ -351,9 +352,8 @@ def validate_deepseek_v41_encoder_replay_budget(server_args: ServerArgs) -> None
     cfg = resolving_view(server_args)
     if not cfg.enable_encoder_swa_bounded_replay:
         return
-    # A hit's first chunk also runs up to 128 replay rows and floors its extend to
-    # whole pages, so a smaller chunk leaves the hit no page and it never admits.
-    min_chunk = 128 + (cfg.page_size or 1)
+    # A hit's first chunk needs both the replay rows and one fresh page.
+    min_chunk = MAX_REPLAY_TOKENS + (cfg.page_size or 1)
     if (
         cfg.max_running_requests is None
         or cfg.max_running_requests <= 0
@@ -362,8 +362,8 @@ def validate_deepseek_v41_encoder_replay_budget(server_args: ServerArgs) -> None
     ):
         raise ValueError(
             "encoder SWA replay requires --max-running-requests > 0 and at least "
-            f"{min_chunk} chunked prefill tokens per attention DP rank (128 replay "
-            "tokens plus one page)"
+            f"{min_chunk} chunked prefill tokens per attention DP rank "
+            f"({MAX_REPLAY_TOKENS} replay tokens plus one page)"
         )
 
 

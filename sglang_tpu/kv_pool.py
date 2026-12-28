@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.memory_pool import (
     get_tensor_size_bytes,
 )
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.tpu_dma_hicache import TPU_HICACHE_IO_BACKEND
 
 logger = logging.getLogger(__name__)
 
@@ -898,9 +899,9 @@ class TpuBlockMajorMHATokenToKVPool(TpuFusedMHATokenToKVPool):
     ``kv_buffer`` holds strided per-layer slices for queries only.
     """
 
-    # raiden moves a bundle row by its dim-0 block id; torch_tpu's host pool
-    # reads the pool layer by layer, which the bundle does not offer.
-    kv_offload_io_backends: frozenset[str] = frozenset({"raiden"})
+    # tpu-sync (Raiden) moves a bundle row by its dim-0 block id; torch_tpu's
+    # host pool reads the pool layer by layer, which the bundle does not offer.
+    kv_offload_io_backends: frozenset[str] = frozenset({TPU_HICACHE_IO_BACKEND})
 
     def kv_pool_layout(self) -> str:
         return BLOCK_MAJOR
@@ -1685,13 +1686,23 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
             if buf is not None
         ]
 
+    def raw_ring_dcp_size(self) -> int:
+        """DCP page stride for raw-ring indexing (1 when not page-striped)."""
+        return 1
+
     def raw_ring_page(self, req_slot: int, token: int) -> int:
         """The ring page that holds ``token``'s raw row for request slot
         ``req_slot`` (dsa_kpool_topk._raw_page_slot)."""
+        page_stride = self.page_size * self.raw_ring_dcp_size()
         return (
             req_slot * self.raw_ring_pages_cnt
-            + token // self.page_size % self.raw_ring_pages_cnt
+            + token // page_stride % self.raw_ring_pages_cnt
         )
+
+    def transfer_page_stripes(self, kind: str) -> int:
+        """DCP ranks that stripe whole pages of a transfer_page_entries kind:
+        global page ``g`` lives on rank ``g % stripes`` at stripe ``g // stripes``."""
+        return 1
 
     def transfer_page_shards(self, kind: str) -> int:
         """Ranks that split each page of a transfer_page_entries kind: this
@@ -1801,9 +1812,32 @@ class TpuDcpSplitMLATokenToKVPool(TpuSplitMLATokenToKVPool):
             return 1
         return get_parallel().attn_dcp_size
 
+    def raw_ring_dcp_size(self) -> int:
+        from sglang.srt.runtime_context import get_parallel
 
-# raiden copies whole pages by their dim-0 block id, so it serves any
-# page-major pool exposing page_buffers.
+        return get_parallel().attn_dcp_size
+
+    def transfer_page_stripes(self, kind: str) -> int:
+        from sglang.srt.runtime_context import get_parallel
+
+        dcp = get_parallel().attn_dcp_size
+        if dcp <= 1:
+            return 1
+        if kind in ("mla.nope", "mla.rope"):
+            return dcp
+        if kind == "dsa.idx" and tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get():
+            return dcp
+        if (
+            kind == "dsa.raw"
+            and not self.raw_ring_pages_cnt
+            and tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get()
+        ):
+            return dcp
+        return 1
+
+
+# tpu-sync (Raiden) copies whole pages by their dim-0 block id, so it serves
+# any page-major pool exposing page_buffers.
 register_hicache_io_backend_pools(
-    "raiden", TpuFusedMHATokenToKVPool, TpuSeqAlongLaneKVPool
+    TPU_HICACHE_IO_BACKEND, TpuFusedMHATokenToKVPool, TpuSeqAlongLaneKVPool
 )

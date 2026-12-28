@@ -31,6 +31,7 @@ from __future__ import annotations
 import inspect
 import logging
 import math
+import struct
 from functools import partial
 from typing import List, Mapping, Optional, Sequence, Tuple
 from unittest.mock import patch
@@ -513,14 +514,15 @@ def _check_dsv41_pool_supported(
     ):
         if enabled:
             raise ValueError(f"DSV41TPUTokenToKVPool does not support {feature}")
+    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
+
     disagg = get_disagg()
-    if (
-        disagg.disaggregation_mode != "null"
-        and disagg.disaggregation_transfer_backend != "raiden"
+    if disagg.disaggregation_mode != "null" and not is_tpu_sync_transfer_backend(
+        disagg.disaggregation_transfer_backend
     ):
         raise ValueError(
             "DSV41TPUTokenToKVPool supports P/D disaggregation only with "
-            "--disaggregation-transfer-backend raiden, got "
+            "--disaggregation-transfer-backend tpu-sync, got "
             f"{disagg.disaggregation_transfer_backend!r}"
         )
 
@@ -617,8 +619,9 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 **kwargs,
             )
         assert not self._swa_pool_pending, "the core pool built no SWA pool"
-        if self.swa_req_ring_size is not None:
-            # The attention backend builds the draft's SWA table on the host.
+        if self.swa_valid_from is not None:
+            # The attention backend builds SWA tables and masks on the host
+            # (both ring and paged DSpark drafts receive valid_from on CPU).
             self.swa_valid_from = torch.zeros(self.num_req_slots, dtype=torch.int64)
         if self.request_window is not None:
             swa_storage = "request window"
@@ -817,6 +820,27 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
 
     def set_swa_valid_from(self, slots: torch.Tensor, valid_from: torch.Tensor) -> None:
         self.swa_valid_from[slots.cpu()] = valid_from.cpu()
+
+    def pack_swa_valid_from(self, req_slots: Sequence[int]) -> bytes:
+        """Serialize per-request draft ``swa_valid_from`` floors for Raiden."""
+        if self.swa_valid_from is None or not req_slots:
+            return b""
+        values = [int(self.swa_valid_from[int(slot)]) for slot in req_slots]
+        return struct.pack(f"<{len(values)}q", *values)
+
+    def unpack_swa_valid_from(self, req_slots: Sequence[int], payload: bytes) -> None:
+        """Restore per-request draft ``swa_valid_from`` floors from Raiden."""
+        if self.swa_valid_from is None or not req_slots or not payload:
+            return
+        expected = len(req_slots) * 8
+        if len(payload) != expected:
+            raise ValueError(
+                f"Expected {expected} bytes of draft swa_valid_from metadata for "
+                f"{len(req_slots)} slot(s), got {len(payload)}"
+            )
+        values = struct.unpack(f"<{len(req_slots)}q", payload)
+        for slot, value in zip(req_slots, values, strict=True):
+            self.swa_valid_from[int(slot)] = value
 
     def swa_ring_rows(
         self,

@@ -191,8 +191,9 @@ class PallasForwardMetadata:
     # (a single-token row's new token included iff this rank owns its page)
     # and a mixed batch's ``distribution`` is ``[chunk_rows, chunk_rows, rows]``
     # (its chunk rows first, its decode rows last).
-    # i32[max_num_seqs]  unsharded KV length per sequence
-    dcp_kv_lens_global: torch.Tensor | None = None
+    # i32[max_num_seqs]  unsharded KV length per sequence (None while
+    # dcp_kv_lens_global_pending holds it).
+    _dcp_kv_lens_global: torch.Tensor | None = None
     # i32[1]  this rank's index inside its DCP group
     dcp_rank: torch.Tensor | None = None
     # Pooled DSA indexer with a raw ring (kv_pool.kpool_raw_ring_pages) only:
@@ -208,6 +209,9 @@ class PallasForwardMetadata:
     # (batch seq_lens, i32 scalar bump): kv_lens before its cast and bump, which
     # the kv_lens property applies on read (in-graph under compile).
     kv_lens_pending: tuple[torch.Tensor, torch.Tensor] | None = None
+    # (batch seq_lens, i32 scalar bump): deferred dcp_kv_lens_global for target
+    # verify so the cast/bump/where run in-graph under compile instead of eager.
+    dcp_kv_lens_global_pending: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @property
     def kv_lens(self) -> torch.Tensor:
@@ -216,13 +220,38 @@ class PallasForwardMetadata:
         seq_lens, bump = self.kv_lens_pending
         return seq_lens.to(torch.int32) + bump
 
+    @property
+    def dcp_kv_lens_global(self) -> torch.Tensor | None:
+        if self._dcp_kv_lens_global is not None:
+            return self._dcp_kv_lens_global
+        if self.dcp_kv_lens_global_pending is not None:
+            # Deferred until accessed inside the direct_compile graph so the
+            # cast/add/where fuse into the compiled XLA program instead of
+            # launching eager PJRT micro-ops on the host.
+            seq_lens, bump = self.dcp_kv_lens_global_pending
+            return torch.where(seq_lens > 0, seq_lens.to(torch.int32) + bump, 0).to(
+                torch.int32
+            )
+        return None
 
+
+# Wrap the @dataclass-generated __init__ so callers can pass `kv_lens=` /
+# `dcp_kv_lens_global=` while the dataclass fields stay `_kv_lens` /
+# `_dcp_kv_lens_global`:
+# - Defining `__init__` inside the class would suppress @dataclass's generated
+#   __init__ across all ~40 fields.
+# - Using `@property` + `@setter` on a same-named dataclass field breaks
+#   direct_compile pytree flattening, which calls `getattr(md, f.name)` on
+#   every dataclass field and would evaluate the deferred properties eagerly on
+#   the host.
 _orig_pallas_md_init = PallasForwardMetadata.__init__
 
 
 def _pallas_md_init(self, *args, **kwargs):
     if "kv_lens" in kwargs and "_kv_lens" not in kwargs:
         kwargs["_kv_lens"] = kwargs.pop("kv_lens")
+    if "dcp_kv_lens_global" in kwargs and "_dcp_kv_lens_global" not in kwargs:
+        kwargs["_dcp_kv_lens_global"] = kwargs.pop("dcp_kv_lens_global")
     _orig_pallas_md_init(self, *args, **kwargs)
 
 
@@ -748,12 +777,25 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         pcp_ring = current_platform.pcp_ring_enabled()
         self._dcp = parallel.attn_dcp_size
         if self._dcp > 1 and model_runner.is_draft_worker:
-            _check_draft_pool_unsharded(model_runner, self._dcp)
-            # The draft does not join the DCP group: its pool is unsharded and
-            # spans the allocator's widened locs (KVCacheConfigurator
-            # loc_space_scale), paged at page_size on TPU
-            # (dcp_draft_pool_uses_token_pages).
-            self._dcp = 1
+            from sglang.srt.mem_cache.kv_cache_configurator import (
+                draft_loc_space_scale,
+            )
+
+            scale = draft_loc_space_scale(
+                hf_config=model_runner.model_config.hf_config,
+                use_mla_backend=model_runner.use_mla_backend,
+                dcp_size=self._dcp,
+            )
+            if scale == 1 and self.runs_dcp_target_verify:
+                # Sharded DSA NEXTN draft joins the DCP group like the target.
+                pass
+            else:
+                _check_draft_pool_unsharded(model_runner, self._dcp)
+                # The draft does not join the DCP group: its pool is unsharded and
+                # spans the allocator's widened locs (KVCacheConfigurator
+                # loc_space_scale), paged at page_size on TPU
+                # (dcp_draft_pool_uses_token_pages).
+                self._dcp = 1
         # Distinct query-head blocks across the stripe group (1 or its size).
         if self._dcp > 1:
             self._dcp_rank, self._dcp_group, self._dcp_head_blocks = dcp_stripe_group(
@@ -1335,6 +1377,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 pass
 
         dcp_kv_lens_global: torch.Tensor | None = None
+        dcp_kv_lens_global_pending: tuple[torch.Tensor, torch.Tensor] | None = None
         dcp_rank: torch.Tensor | None = None
         seq_lens_host: torch.Tensor | None = None
         ext_host: torch.Tensor | None = None
@@ -1401,12 +1444,14 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             if forward_batch.forward_mode.is_target_verify():
                 # A verify batch's host seq_lens are a bound, not the committed
                 # lengths: they already count the verify rows and, under overlap
-                # scheduling, may run ahead by host_len_slack. Writes and causal
-                # extents need the exact lengths, so take the device ones.
-                verify_kv_lens = forward_batch.seq_lens.to(torch.int32) + kv_len_bump
-                dcp_kv_lens_global = torch.where(
-                    forward_batch.seq_lens > 0, verify_kv_lens, 0
-                ).to(torch.int32)
+                # scheduling, may run ahead by host_len_slack. Defer the cast,
+                # bump, and zero-mask to dcp_kv_lens_global reads (in-graph) so
+                # no eager PJRT launches break overlap scheduling.
+                dcp_kv_lens_global = None
+                dcp_kv_lens_global_pending = (
+                    forward_batch.seq_lens,
+                    device_scalar(kv_len_bump, torch.int32, device),
+                )
             else:
                 dcp_kv_lens_global = _padded(target_global)
             dcp_rank = self._dcp_rank_tensor
@@ -1437,6 +1482,10 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             needed_pages = (max_kv_len + page_size - 1) // page_size + 4
             if needed_pages < pages_per_seq:
                 active_pages = max(1, needed_pages)
+        # A backend may have a tighter bound that also covers hybrid SWA.
+        active_pages = min(
+            active_pages, self._host_used_pages(forward_batch, pages_per_seq)
+        )
         page_indices, page_indices_dev = self._get_page_indices_metadata(
             req_to_token=req_to_token,
             req_pool_indices=req_pool_indices,
@@ -1457,17 +1506,38 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 "has not been registered yet — did the allocator finish init?"
             )
             # The mapping uses token slots, so look up each page's first token.
-            full_token_starts = page_indices.to(torch.int64) * self._page_stride
-            swa_pages = full_to_swa[full_token_starts] // self._page_stride
+            if active_pages < pages_per_seq:
+                # Translate the pages below the bound only; the rest stay page 0.
+                live = page_indices.view(bs, pages_per_seq)[:, :active_pages]
+                swa_table = torch.zeros((bs, pages_per_seq), dtype=full_to_swa.dtype)
+                swa_table[:, :active_pages] = (
+                    full_to_swa[live.to(torch.int64) * self._page_stride]
+                    // self._page_stride
+                )
+                swa_pages = swa_table.reshape(bs * pages_per_seq)
+            else:
+                full_token_starts = page_indices.to(torch.int64) * self._page_stride
+                swa_pages = full_to_swa[full_token_starts] // self._page_stride
             swa_page_indices = self._value_metadata(
                 name="swa_page_indices",
                 value=swa_pages.to(torch.int32),
                 device=device,
             )
             if self._swa_group_pages is not None:
+                if active_pages < pages_per_seq:
+                    groups = self._swa_group_pages.shape[0]
+                    group_table = torch.zeros(
+                        (groups, bs, pages_per_seq), dtype=self._swa_group_pages.dtype
+                    )
+                    group_table[:, :, :active_pages] = self._swa_group_pages[
+                        :, swa_table[:, :active_pages]
+                    ]
+                    group_pages = group_table.reshape(groups, bs * pages_per_seq)
+                else:
+                    group_pages = self._swa_group_pages[:, swa_pages]
                 swa_group_page_indices = self._value_metadata(
                     name="swa_group_page_indices",
-                    value=self._swa_group_pages[:, swa_pages],
+                    value=group_pages,
                     device=device,
                 )
 
@@ -1483,6 +1553,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             swa_page_indices=swa_page_indices,
             swa_group_page_indices=swa_group_page_indices,
             dcp_kv_lens_global=dcp_kv_lens_global,
+            dcp_kv_lens_global_pending=dcp_kv_lens_global_pending,
             dcp_rank=dcp_rank,
             decode_query_size=decode_query_size,
             segments=segments,
@@ -1592,6 +1663,15 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             h2d_cache,
         )
         return page_indices, page_indices_dev
+
+    def _host_used_pages(self, forward_batch, pages_per_seq: int) -> int:
+        """Return the number of leading pages per row to gather and translate.
+
+        A subclass may narrow this only if every page-table consumer stays
+        within the prefix. A wider cached gather can retain pages beyond it.
+        """
+        del forward_batch
+        return pages_per_seq
 
     def _host_page_columns(self, pages_per_seq: int, page_size: int) -> torch.Tensor:
         """Cached ``[pages_per_seq]`` req_to_token columns, one per page."""
@@ -2173,8 +2253,13 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         unprocessed (LSE -inf), so the merge takes the prefix result alone.
 
         Both passes run on the group's gathered query heads against the full
-        replicated KV block: the chunk pass has to see every KV head to write
-        them all back, and each rank keeps its own head block of its result.
+        replicated KV block when each rank holds multiple KV heads (so every
+        KV head is written back and each query head aligns with its own KV
+        head), and each rank keeps its own head block of its result. When each
+        rank holds a single KV head (``k.shape[1] == 1``), every query head in
+        the group attends that same KV head, so the chunk pass
+        (``NEW_TOKENS_ONLY``) runs on this rank's own ``layer_q_heads``
+        queries directly and skips post-kernel ``own_heads`` slicing.
         The heads are gathered here unless the layer already projected the
         whole group's (``--dcp-replicate-q-proj``; ``q`` then has
         ``cp * layer_q_heads`` heads and no exchange is needed).
@@ -2186,16 +2271,17 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         cp = self._dcp
         group = self._dcp_group
 
-        # The kernels run on every query head the group holds; each rank then
-        # keeps its own ``layer_q_heads`` of the result.
+        # The STRIPED pass runs on every query head the group holds; each rank
+        # then keeps its own ``layer_q_heads`` of the result.
         scatter_heads = self._dcp_head_blocks > 1
         group_q_heads = layer_q_heads * self._dcp_head_blocks
+        q_contig = q.contiguous()
         if q.shape[1] == group_q_heads:
             # Every rank holds the same heads, or the layer already projected
             # the whole group's (--dcp-replicate-q-proj).
-            q_all = q.contiguous()
+            q_all = q_contig
         else:
-            q_all = gather_heads(q.contiguous(), group, cp, md.dcp_rank)
+            q_all = gather_heads(q_contig, group, cp, md.dcp_rank)
         if forward_batch.forward_mode.is_decode():
             # ``md.kv_lens`` is this rank's page-striped share of seq_len (the
             # new token included iff this rank owns its page); the page table
@@ -2244,8 +2330,22 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         # fetches none of the cached prefix, and writes the owned pages of
         # every multi-token row into this rank's stripe. Only the chunk rows
         # (the MIXED range) run.
+        # When each rank holds a single KV head, every query head in the DCP
+        # group attends that same KV head, so running NEW_TOKENS_ONLY on this
+        # rank's own query heads produces the exact local chunk output while
+        # writing the single KV head identically and avoiding (cp - 1) / cp
+        # redundant query work and post-kernel own_heads slicing.
+        use_local_chunk_q = scatter_heads and k is not None and k.shape[1] == 1
+        if use_local_chunk_q:
+            q_chunk = (
+                q_contig
+                if q.shape[1] == layer_q_heads
+                else own_heads(q_all, cp, md.dcp_rank)
+            )
+        else:
+            q_chunk = q_all
         out_chunk, lse_chunk = self._dcp_op(
-            q_all,
+            q_chunk,
             k,
             v,
             kv_cache,
@@ -2304,7 +2404,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         )
         out_prefix = out_prefix.float()
 
-        if scatter_heads:
+        if scatter_heads and not use_local_chunk_q:
             out_chunk = own_heads(out_chunk, cp, md.dcp_rank).float()
             lse_chunk = own_heads(lse_chunk, cp, md.dcp_rank)
         else:

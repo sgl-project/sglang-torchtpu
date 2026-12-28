@@ -360,7 +360,7 @@ class TestPlatformCapabilities(CustomTestCase):
         self.assertFalse(caps.uniform_dp_padding)
         self.assertFalse(caps.rank_uniform_graphs)
         self.assertTrue(caps.device_p2p)
-        self.assertTrue(caps.traces_raw_collectives)
+        self.assertFalse(caps.all_reduce_via_registered_op)
         self.assertFalse(caps.eager_helpers)
 
     def test_record_is_frozen_and_keyword_only(self):
@@ -398,7 +398,7 @@ class TestTpuCapabilities(CustomTestCase):
                 "uniform_dp_padding": True,
                 "rank_uniform_graphs": True,
                 "device_p2p": False,
-                "traces_raw_collectives": False,
+                "all_reduce_via_registered_op": True,
                 "eager_helpers": True,
             },
         )

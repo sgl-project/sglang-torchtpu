@@ -362,6 +362,31 @@ class TestRaidenRetractionBackup(CustomTestCase):
         payload = pool.get_cpu_copy(torch.arange(0, 24))  # needs 3 pages
         self.assertIsInstance(payload, list)
 
+    def test_pages_freed_during_an_allocation_stay_free(self):
+        """A handle the GC frees while an allocation takes pages returns them
+        to the free list for good (sglang-torchtpu#2495)."""
+        from sglang_tpu.raiden_kv_backup import RaidenKVBackupHandle
+
+        _, backup = self._pool_with_backup(pages=4)
+        late = [RaidenKVBackupHandle(backup, [page], 0, 8) for page in (4, 5)]
+
+        class FreeListCollectedMidSlice(list):
+            # Each slice the allocation takes lets one pending handle be freed.
+            def __getitem__(self, key):
+                result = super().__getitem__(key)
+                if isinstance(key, slice) and late:
+                    late.pop().release()
+                return result
+
+        backup._free = FreeListCollectedMidSlice(range(4))
+
+        self.assertEqual(backup._alloc_pages(2), [0, 1])
+        backup._free_pages([0, 1])
+
+        # Every page is either free or still held by a pending handle.
+        held = [page for handle in late for page in handle.host_pages]
+        self.assertEqual(sorted(backup._free + held), list(range(6)))
+
     def test_restore_shape_mismatch_raises(self):
         pool, backup = self._pool_with_backup()
         _fill_rows(_fused_rows(pool))

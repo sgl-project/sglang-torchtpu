@@ -12,6 +12,9 @@ from sglang.srt.arg_groups.kv_cache_hook import handle_page_major_kv_layout
 from sglang.srt.environ import envs
 from sglang.srt.managers import utils as manager_utils
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.managers.utils import GenerationBatchResult, is_war_barrier_enabled
 from sglang.srt.runtime_context import get_memory, get_parallel
@@ -78,6 +81,10 @@ class _PPStage:
         self._plan = iter(["A, chunk 1", "B"])
 
         s = Scheduler.__new__(Scheduler)
+        # The loop asks the shared extension for a pipeline transport; it has none.
+        s.scheduler_extension = SchedulerExtension()
+        s.tp_worker = SimpleNamespace(model_runner=None)
+        s.tp_group = s.world_group = None
         s._war_barrier_enabled = True
         s.token_to_kv_pool_allocator = None  # not unified memory
         s.schedule_stream = schedule_stream

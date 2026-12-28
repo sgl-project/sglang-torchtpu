@@ -3,7 +3,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -182,6 +182,21 @@ class BaseKVManager(ABC):
     # (ABORT_ACK carrying the sender rank). Without it a hold only ends on timeout.
     supports_deferred_decode_kv_release: bool = False
 
+    # Opt-in per backend: set True when a PP prefill transfer reads only the
+    # trailing sliding window of SWA KV, so pages beyond the window can be
+    # freed before the transfer completes.
+    releases_swa_beyond_window_on_pp_prefill: bool = False
+
+    def bind_kv_pools(
+        self,
+        kv_pool: Any,
+        *,
+        draft_kv_pool: Optional[Any] = None,
+    ) -> None:
+        """Bind the local KV pool and optional speculative draft KV pool after
+        manager construction. Backends that register device tensor objects directly
+        (rather than raw address pointers in ``KVArgs``) override this."""
+
     def teardown(self) -> None:
         raise NotImplementedError(
             f"{type(self).__name__} does not support PD role switch teardown"
@@ -256,6 +271,15 @@ class BaseKVSender(ABC):
         Raise an exception if the kv cache transfer fails.
         """
         ...
+
+    def peek_failure_exception(self) -> Optional[Exception]:
+        """
+        The exception failure_exception would raise, without concluding or
+        clearing the sender; None when unknown. A sender with
+        group_failure_requires_drain overrides it: its pages are held past the
+        failure, so its reason is read before the sender may be cleared.
+        """
+        return None
 
     def clear(self):
         """

@@ -567,5 +567,69 @@ class TestInklingSconvSeqLens(CustomTestCase):
                 self.assertTrue(torch.equal(passed, backend._kernel_seq_lens()))
 
 
+class TestInklingSconvVerifySnapshot(CustomTestCase):
+    """Speculative decoding with the prefix cache: a verify that crosses a track
+    boundary snapshots the window checkpoint at the boundary, not the window end,
+    of every conv stream and layer into the request's track slot. A hit restores
+    the snapshot into a new slot, whose next read is its own row."""
+
+    def test_boundary_checkpoint_is_snapshotted_and_restored(self):
+        from sglang.srt.configs.inkling import (
+            InklingConvCacheParams,
+            InklingConvStateShape,
+        )
+        from sglang_tpu.mamba_pool import TpuMambaPool, verify_track_steps
+
+        width, grid, dim = 8, 64, 16
+        shape = InklingConvStateShape(conv=[(3, dim), (3, 2 * dim)], temporal=(0, 0, 0))
+        pool = TpuMambaPool(
+            size=6,
+            spec_state_size=3,
+            cache_params=InklingConvCacheParams(shape=shape, layers=[0, 1]),
+            mamba_layer_ids=[0, 1],
+            device="cpu",
+            speculative_num_draft_tokens=width,
+            speculative_eagle_topk=1,
+        )
+        states = pool.get_state()
+        self.assertEqual(len(states), 4)
+        # Request rows 1 and 3; each window row holds a distinct value per tensor.
+        windows = pool.checkpoint_rows(torch.tensor([1, 3]))
+        for i, state in enumerate(states):
+            for row in windows.flatten().tolist():
+                state[row].fill_(100 * i + row)
+        backend = _SconvBackendNoInit()
+        backend._read_offsets_pool = pool.checkpoint_read_offsets
+        backend._req_pool_indices = torch.tensor([1, 3, -1])
+        backend.req_to_token_pool = SimpleNamespace(mamba_pool=pool)
+        # Row 1 (slot 2) verifies from 60 and accepts 6: 64 is window step 3.
+        # Row 3 (slot 5) verifies from 120 and accepts 2, short of 128.
+        last_steps = torch.tensor([5, 1, -1])
+        steps = verify_track_steps(torch.tensor([60, 120, 0]), last_steps, grid)
+        self.assertEqual(steps.tolist(), [3, -1, -1])
+        backend.commit_verified_states(
+            None,
+            torch.tensor([2, 5, -1]),
+            last_steps,
+            torch.tensor([4, 6]),
+            steps,
+            None,
+        )
+        boundary = windows[0, 3].item()
+        for i, state in enumerate(states):
+            self.assertTrue(torch.all(state[4] == 100 * i + boundary))
+            self.assertTrue(torch.all(state[6] == 0))
+        self.assertEqual(pool.checkpoint_read_offsets[[2, 5]].tolist(), [5, 1])
+        # A hit: a new request in slot 3 (row 2) starts from the snapshot.
+        pool.clear_slots(torch.tensor([3]))
+        pool.copy_from(torch.tensor([4]), torch.tensor([3]))
+        for i, state in enumerate(states):
+            self.assertTrue(torch.all(state[3] == 100 * i + boundary))
+        self.assertEqual(
+            pool.committed_state_rows(torch.tensor([3]), torch.tensor([2])).tolist(),
+            [3],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

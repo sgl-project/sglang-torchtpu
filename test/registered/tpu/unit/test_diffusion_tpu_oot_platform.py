@@ -180,17 +180,17 @@ class TestCompileDefaults(CustomTestCase):
     def test_worker_init_keeps_recompiles_static_and_patches_the_worker(self):
         import torch._dynamo
 
-        from sglang.multimodal_gen.runtime.platforms.tpu import TpuPlatform
+        from sglang_tpu.multimodal_gen import platform as platform_module
         from sglang_tpu.multimodal_gen import worker
 
         with (
             torch._dynamo.config.patch(automatic_dynamic_shapes=True),
-            patch.object(TpuPlatform, "_init_worker_process") as base_init,
+            patch.object(platform_module, "_init_torch_tpu_runtime") as runtime_init,
             patch.object(worker, "install_runtime_patches") as install,
         ):
             TpuOOTPlatform._init_worker_process()
             self.assertFalse(torch._dynamo.config.automatic_dynamic_shapes)
-        base_init.assert_called_once_with()
+        runtime_init.assert_called_once_with()
         install.assert_called_once_with()
 
 
@@ -292,6 +292,10 @@ class TestWorkerRuntimePatches(CustomTestCase):
     def test_worker_registers_the_aten_fallbacks_and_patches(self):
         # Ring attention merges replicated-token partials with logaddexp, which
         # torch_tpu has no kernel for (test_aten_fallbacks_tpu checks the kernel).
+        from sglang.multimodal_gen.runtime.models.vaes import (
+            autoencoder_kl_qwenimage21,
+            resample,
+        )
         from sglang_tpu import patches
         from sglang_tpu.multimodal_gen import (
             lingbot_video_moe,
@@ -299,30 +303,38 @@ class TestWorkerRuntimePatches(CustomTestCase):
             qwen_image,
             qwen_image21,
             rope,
+            tpu_splash_attn,
             wan_animate_2,
             worker,
         )
+        from sglang_tpu.multimodal_gen.minimax_h3 import image as minimax_h3_image
         from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
 
         with (
             patch.object(patches, "_register_aten_fallbacks") as aten_fallbacks,
             patch.object(rope, "install") as rope_install,
             patch.object(minimax_h3, "install") as minimax_h3_install,
+            patch.object(minimax_h3_image, "install") as minimax_h3_image_install,
             patch.object(noise, "install") as noise_install,
             patch.object(qwen_image21, "install") as qwen_image21_install,
             patch.object(wan_animate_2, "install") as wan_animate_2_install,
             patch.object(qwen_image, "install") as qwen_image_install,
             patch.object(lingbot_video_moe, "install") as lingbot_install,
+            patch.object(tpu_splash_attn, "install") as splash_install,
         ):
             worker.install_runtime_patches()
         aten_fallbacks.assert_called_once_with()
         rope_install.assert_called_once_with()
         minimax_h3_install.assert_called_once_with()
+        minimax_h3_image_install.assert_called_once_with()
         noise_install.assert_called_once_with()
         qwen_image21_install.assert_called_once_with()
         wan_animate_2_install.assert_called_once_with()
         qwen_image_install.assert_called_once_with()
         lingbot_install.assert_called_once_with()
+        splash_install.assert_called_once_with()
+        # A VAE is patched when it is loaded (optimize_vae), not for every model.
+        self.assertIs(autoencoder_kl_qwenimage21.DupUp3D, resample.DupUp3D)
 
 
 if __name__ == "__main__":

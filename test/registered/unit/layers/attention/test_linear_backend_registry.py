@@ -73,22 +73,24 @@ class LinearBackendRegistryTest(unittest.TestCase):
         return actual, runner, factory, constructor
 
     def test_registered_models_use_the_platform_factory(self):
+        # oot=False: a plugin serving an in-tree platform identity registers
+        # under that platform's key.
         for backend_class in (GDNAttnBackend, KDAAttnBackend, CustomGDNBackend):
-            with self.subTest(backend=backend_class):
-                actual, runner, factory, constructor = (
-                    self._select_registered_model_backend(
-                        backend_class, backend_class, True, "test"
+            for oot in (True, False):
+                with self.subTest(backend=backend_class, oot=oot):
+                    actual, runner, factory, constructor = (
+                        self._select_registered_model_backend(
+                            backend_class, backend_class, oot, "test"
+                        )
                     )
-                )
-                self.assertIs(actual.linear_attn_backend, factory.return_value)
-                self.assertEqual(actual.full_attn_layers, [1])
-                factory.assert_called_once_with(runner)
-                constructor.assert_not_called()
+                    self.assertIs(actual.linear_attn_backend, factory.return_value)
+                    self.assertEqual(actual.full_attn_layers, [1])
+                    factory.assert_called_once_with(runner)
+                    constructor.assert_not_called()
 
-    def test_builtin_and_unregistered_selections_keep_the_original_class(self):
+    def test_unregistered_selections_keep_the_original_class(self):
         for backend_class, registration, oot, key in (
-            (GDNAttnBackend, GDNAttnBackend, False, "test"),
-            (KDAAttnBackend, KDAAttnBackend, False, "test"),
+            (GDNAttnBackend, GDNAttnBackend, False, "other"),
             (GDNAttnBackend, GDNAttnBackend, True, "other"),
             (KDAAttnBackend, GDNAttnBackend, True, "test"),
             (CustomGDNBackend, GDNAttnBackend, True, "test"),

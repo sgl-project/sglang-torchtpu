@@ -61,6 +61,10 @@ def enter_slice_env(shared: SharedSlice) -> JobRank:
     return job
 
 
+class SharedSliceBucket(list[tuple[str, torch.Tensor]]):
+    """One rank's partial update. Disk checkpoint iterators never carry this marker."""
+
+
 class SharedSliceReceiver(WeightUpdateReceiver):
     """Receives each update bucket from one trainer rank: the one the trainer posted for this slice rank."""
 
@@ -102,7 +106,7 @@ class SharedSliceReceiver(WeightUpdateReceiver):
         own_names = json.loads(self._store.get(key))
         self._store.delete_key(key)
         assert len(own_names) == len(shapes), (len(own_names), len(shapes))
-        return [
+        return SharedSliceBucket(
             (
                 name,
                 packed[offset // 2 : (offset + numel * dtype.itemsize) // 2]
@@ -112,7 +116,7 @@ class SharedSliceReceiver(WeightUpdateReceiver):
             for name, dtype, shape, numel, (offset, _) in zip(
                 own_names, dtypes, shapes, numels, regions
             )
-        ]
+        )
 
 
 def packed_regions(

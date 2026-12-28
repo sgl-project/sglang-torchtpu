@@ -81,6 +81,8 @@ class _StreamedReq(FakeReq):
             skip_special_tokens=True,
             spaces_between_special_tokens=True,
             no_stop_trim=False,
+            stop_strs=[],
+            stop_regex_strs=[],
         )
         self.output_ids = self.output_ids_through_stop = array("q", output_ids)
         self.send_token_offset = 0
@@ -669,7 +671,11 @@ def launch_context(server_cls, cores=(None, None)):
             server_module,
             "get_serving",
             return_value=SimpleNamespace(
-                host="::", port=30000, warmups=None, api_key=None
+                host="::",
+                port=30000,
+                warmups=None,
+                api_key=None,
+                admin_api_key=None,
             ),
         ),
         patch.object(
@@ -717,6 +723,7 @@ class TestRustServerExtension(CustomTestCase):
                 is_generation=True,
                 hf_config=sentinel.config,
                 model_path="test/model",
+                context_len=4096,
             ),
             server_args=sentinel.server_args,
         )
@@ -1172,6 +1179,27 @@ class TestRustServerExtension(CustomTestCase):
             "r1", f"invalid request: {message}"
         )
 
+        # An AdmissionAbortError ends the request on an abort frame carrying
+        # its finish reason, as the scheduler ends one, not a plain error.
+        from sglang.srt.rust_server.server import AdmissionAbortError
+
+        reason = {"type": "abort", "message": "taken", "status_code": 409}
+
+        class AbortsExt(RustServer):
+            def _admit_ext(self, obj, ext):
+                raise AdmissionAbortError(reason)
+
+        aborting = AbortsExt(Mock(), http_port=0)
+        with self.assertRaises(AdmissionAbortError):
+            aborting._admit(header, buffers)
+        aborting.server.push_error.assert_not_called()
+        abort_header, cols = aborting.server.push_decode_result_batch.call_args.args
+        self.assertEqual(
+            msgspec.msgpack.decode(abort_header)[:6],
+            [["r1"], [reason], [2], [0], [0], [0]],
+        )
+        self.assertEqual(cols, [b""])
+
     def test_freeze_gc_skips_the_detokenizer_socket_in_rust_mode(self):
         """The scheduler freezes its own GC either way; only without the Rust
         server, whose detokenizer shares the process, does it forward the
@@ -1331,6 +1359,7 @@ class TestRustServerExtension(CustomTestCase):
                 is_generation=False,
                 hf_config=SimpleNamespace(model_type="unsupported_vlm"),
                 model_path="test/model",
+                context_len=4096,
             ),
         )
         with (
@@ -1399,6 +1428,7 @@ class TestRustServerExtension(CustomTestCase):
                     is_generation=True,
                     hf_config=sentinel.config,
                     model_path="test/model",
+                    context_len=4096,
                 ),
                 server_args=sentinel.server_args,
             )

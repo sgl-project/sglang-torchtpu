@@ -11,15 +11,16 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0.dev0 \
     SGLANG_BUILD_RUST_EXTS=none \
-    SGLANG_PLATFORM=tpu
+    SGLANG_PLATFORM=tpu_oot
 
 # libssl-dev: the HiCache page-hash extension (mem_cache/cpp_utils) links
 # OpenSSL; storage backends and KV events JIT-build it at runtime.
 # Raiden's torch extension links libibverbs even for host KV-cache offload.
 # libtcmalloc-minimal4t64: the host allocator preloaded below.
+# ffmpeg: MiniMax-H3 video pipelines require ffmpeg and ffprobe at startup.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git curl ca-certificates build-essential libgomp1 libssl-dev libibverbs1 \
-        libtcmalloc-minimal4t64 \
+        libtcmalloc-minimal4t64 ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /sgl-workspace/sglang
@@ -32,14 +33,13 @@ COPY scripts/ci/tpu/warm_mmlu_cache.py ./scripts/ci/tpu/warm_mmlu_cache.py
 
 # Install the pinned TPU stack (dev_tpu extra = all_tpu + test + ray) without sglang itself.
 # diffusion_tpu: test_diffusion_tpu_platform.py imports the diffusion runtime.
-RUN --mount=type=secret,id=gar_netrc,target=/root/.netrc,required=true \
-    cd python && \
+RUN cd python && \
     mkdir -p sglang && \
     touch sglang/__init__.py && \
     pip install --upgrade pip && \
     pip install \
       --extra-index-url https://download.pytorch.org/whl/cpu \
-      --extra-index-url https://us-python.pkg.dev/ml-oss-artifacts-transient/torch-tpu-virtual-registry/simple/ \
+      --extra-index-url https://us-python.pkg.dev/ml-oss-artifacts-published/torch-tpu-virtual-registry/simple/ \
       ".[dev_tpu,diffusion_tpu]" && \
     pip uninstall -y sglang && \
     rm -rf sglang && \

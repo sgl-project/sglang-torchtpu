@@ -16,6 +16,7 @@ from sglang.srt.compilation.compiled_op import compiled_op
 from sglang_tpu.dflash_utils_tpu import select_dflash_verify_cache_locs_tpu
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
+    BlockStep,
     DraftBlockInputs,
     VerifyRows,
     map_carry,
@@ -171,17 +172,12 @@ def pad_state_rows(
     )
 
 
-@compiled_op()
-def select_verify_rows(
-    verify_plan: torch.Tensor,
+def _select_rows(
+    verify_cache_candidates: torch.Tensor,
+    committed_lens: torch.Tensor,
     seq_lens: torch.Tensor,
-    num_rows: int | None = None,
+    num_rows: int,
 ) -> VerifyRows:
-    """Select active rows of a TpuSpecVerifyInput.verify_plan (candidate slots,
-    then the committed base); the worker warms its capacity/width combinations."""
-    verify_cache_candidates, committed_lens = verify_plan[:, :-1], verify_plan[:, -1]
-    if num_rows is None:
-        num_rows = verify_cache_candidates.shape[1] // 2
     cache_locs = select_dflash_verify_cache_locs_tpu(
         verify_cache_candidates, seq_lens, committed_lens, num_rows
     )
@@ -194,6 +190,85 @@ def select_verify_rows(
         flat_cache_locs=cache_locs.reshape(-1),
         first_cache_locs=cache_locs[:, 0],
     )
+
+
+def _plan_rows(
+    verify_plan: torch.Tensor, plan_maps: int, seq_lens: torch.Tensor, num_rows: int
+) -> tuple[VerifyRows, ...]:
+    """Active rows of each slot map packed in TpuSpecVerifyInput.verify_plan."""
+    span = (verify_plan.shape[1] - 1) // plan_maps
+    committed_lens = verify_plan[:, -1]
+    return tuple(
+        _select_rows(
+            verify_plan[:, i * span : (i + 1) * span],
+            committed_lens,
+            seq_lens,
+            num_rows,
+        )
+        for i in range(plan_maps)
+    )
+
+
+@compiled_op()
+def select_verify_rows(
+    verify_plan: torch.Tensor,
+    seq_lens: torch.Tensor,
+    num_rows: int | None = None,
+) -> VerifyRows:
+    """Select active rows of a TpuSpecVerifyInput.verify_plan (candidate slots,
+    then the committed base); the worker warms its capacity/width combinations."""
+    verify_cache_candidates, committed_lens = verify_plan[:, :-1], verify_plan[:, -1]
+    if num_rows is None:
+        num_rows = verify_cache_candidates.shape[1] // 2
+    return _select_rows(verify_cache_candidates, committed_lens, seq_lens, num_rows)
+
+
+def _draft_block_inputs(
+    bonus_tokens: torch.Tensor,
+    rows: VerifyRows,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+    mask_token_id: int,
+    width: int,
+) -> DraftBlockInputs:
+    pbs = bonus_tokens.shape[0]
+    mask_tokens = torch.full(
+        (pbs, width - 1),
+        mask_token_id,
+        dtype=bonus_tokens.dtype,
+        device=bonus_tokens.device,
+    )
+    return _block_inputs(
+        torch.cat([bonus_tokens[:, None], mask_tokens], dim=1),
+        rows,
+        seq_lens,
+        live_mask,
+        offset=0,
+    )
+
+
+@compiled_op()
+def select_block_step(
+    verify_plan: torch.Tensor,
+    plan_maps: int,
+    seq_lens: torch.Tensor,
+    num_rows: int,
+    bonus_tokens: torch.Tensor,
+    live_mask: torch.Tensor,
+    mask_token_id: int,
+    width: int,
+    rng_step: torch.Tensor,
+) -> BlockStep:
+    """A block-draft step's verify rows per plan map, draft inputs, and next rng_step.
+
+    Fuses select_verify_rows across packed maps with build_draft_block_inputs on
+    map 0's rows and advances rng_step in the same compiled program.
+    """
+    rows = _plan_rows(verify_plan, plan_maps, seq_lens, num_rows)
+    inputs = _draft_block_inputs(
+        bonus_tokens, rows[0], seq_lens, live_mask, mask_token_id, width
+    )
+    return BlockStep(rows=rows, draft_inputs=inputs, next_rng_step=rng_step + 1)
 
 
 @compiled_op(warmup=lambda ctx: _verify_tokens_warmup_args(ctx))
@@ -223,19 +298,8 @@ def build_draft_block_inputs(
 
     Model config sets width and mask_token_id, so the owning worker warms this op.
     """
-    pbs = bonus_tokens.shape[0]
-    mask_tokens = torch.full(
-        (pbs, width - 1),
-        mask_token_id,
-        dtype=bonus_tokens.dtype,
-        device=bonus_tokens.device,
-    )
-    return _block_inputs(
-        torch.cat([bonus_tokens[:, None], mask_tokens], dim=1),
-        rows,
-        seq_lens,
-        live_mask,
-        offset=0,
+    return _draft_block_inputs(
+        bonus_tokens, rows, seq_lens, live_mask, mask_token_id, width
     )
 
 
@@ -445,8 +509,9 @@ def _accept_drafts_rejection_sampling(
     p_draft = torch.where(vocab_onehot, p[:, :n], 0).sum(-1)
     q_draft = torch.where(vocab_onehot, q, 0).sum(-1)
     u = hash_uniforms(rng_step, _STREAM_ACCEPT, tuple(p_draft.shape))
-    # u <= p / q without dividing by q.
-    sample_ok = (u * q_draft <= p_draft) & verify_mask
+    # u < p / q without dividing by q. The uniforms are half-open, [0, 1), so the
+    # strict test accepts with probability p / q and never at p = 0.
+    sample_ok = (u * q_draft < p_draft) & verify_mask
     sample_num_correct = _leading_true(sample_ok)
 
     p_at = pick(p, sample_num_correct)
@@ -517,7 +582,8 @@ def accept_drafts_candidates(
             p, q, top_ids, draft_ids, p_draft, q_draft, u, num_verify_drafts
         )
     else:
-        sample_ok = (u * q_draft <= p_draft) & verify_mask
+        # Strict on the half-open uniforms, as in the full-vocabulary rule.
+        sample_ok = (u * q_draft < p_draft) & verify_mask
         sample_num_correct = _leading_true(sample_ok).to(torch.int32)
         residual_scale = torch.ones((bs,), dtype=torch.float32, device=p.device)
 
@@ -663,9 +729,14 @@ def accept_drafts_target_only(
     vocab = torch.arange(p.shape[-1], device=draft_tokens.device)
     p_draft = torch.where(draft_tokens[..., None] == vocab, p[:, :n], 0).sum(-1)
     u = hash_uniforms(rng_step, _STREAM_ACCEPT, tuple(p_draft.shape))
+    # The CUDA tree kernel's rule (upstream SGLang #35798): a draft the target gives no
+    # mass is never accepted, and the strict test on half-open uniforms accepts
+    # with probability p / threshold_acc.
     sample_ok = (
-        (u * threshold_acc <= p_draft) | (p_draft >= threshold_single)
-    ) & verify_mask
+        (p_draft > 0)
+        & ((u * threshold_acc < p_draft) | (p_draft >= threshold_single))
+        & verify_mask
+    )
     sample_num_correct = _leading_true(sample_ok)
 
     p_at = pick(p, sample_num_correct)

@@ -15,6 +15,9 @@
 # Adapted for SGLang-TorchTPU from vllm-project/vllm-torchtpu (Apache-2.0).
 # Source: src/vllm_torchtpu/kernels/mla/sparse/dsa_gather.py
 import functools
+
+# Concurrent pl.Indirect gather DMA streams issued per subcore per pipeline step.
+NUM_STREAMS = 4
 from typing import Any, cast
 
 import jax
@@ -329,7 +332,7 @@ def dsa_gather(
     # `num_streams` independent `pl.Indirect` gathers are issued per
     # pipeline step to keep multiple gather DMAs in flight.
     # See `outer_pipeline` for details.
-    num_streams = 4
+    num_streams = NUM_STREAMS
     if num_row_subchunks is None:
         # Each subcore owns num_row_subchunks * num_lanes consecutive rows, so
         # a block bigger than out_size leaves subcores idle: with 32 subchunks a

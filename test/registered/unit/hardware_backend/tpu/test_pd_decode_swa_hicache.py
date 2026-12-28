@@ -235,6 +235,8 @@ def real_swa_cache(*, is_eagle=False):
     allocator = MagicMock(spec=SWATokenToKVPoolAllocator)
     allocator.device = torch.device("cpu")
     allocator.page_size = 64
+    allocator.swa_page_size = 64
+    allocator.finer_swa_pages = False
     allocator._swa_req_ring = False
     allocator.translate_loc_from_full_to_swa.side_effect = lambda indices: indices
     pool = MagicMock(spec=ReqToTokenPool)
@@ -521,7 +523,7 @@ class TestCacheConstruction(CustomTestCase):
                 "python",
                 "sidecar",
             ),
-            ({}, {"hicache_io_backend": "direct"}, {}, "python", "raiden"),
+            ({}, {"hicache_io_backend": "direct"}, {}, "python", "tpu-sync"),
             (
                 {},
                 {"hicache_host_memory_mode": "buffer_only"},

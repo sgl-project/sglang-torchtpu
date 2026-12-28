@@ -156,6 +156,22 @@ class TestTrueOnPolicyKernels(CustomTestCase):
             1e-5,
         )
 
+    def test_logprob_keeps_its_precision_at_a_large_logit_offset(self):
+        vocab = 5000
+        g = torch.Generator().manual_seed(0)
+        # 1024 + 8k is exact in bf16; an f32 at 1024 resolves 1.2e-4.
+        logits = (1024 + 8 * torch.randint(0, 4, (64, vocab), generator=g)).to(
+            torch.bfloat16
+        )
+        target = torch.randint(0, vocab, (64,), generator=g).to(torch.int32)
+        out = self.k.logprob(
+            logits.to("tpu"), torch.ones(64, device="tpu"), target.to("tpu")
+        ).cpu()
+        ref = torch.log_softmax(logits.double(), dim=-1).gather(
+            1, target.long()[:, None]
+        )[:, 0]
+        self.assertLess((out.double() - ref).abs().max().item(), 5e-6)
+
     def test_logprob_is_finite_when_the_first_column_tile_is_masked(self):
         vocab = 5000
         g = torch.Generator().manual_seed(0)
@@ -169,6 +185,45 @@ class TestTrueOnPolicyKernels(CustomTestCase):
             1, target.long()[:, None]
         )[:, 0]
         self.assertLess((out.double() - ref).abs().max().item(), 1e-5)
+
+    def test_sampler_hook_scores_padded_rows_of_a_greedy_batch(self):
+        from types import SimpleNamespace
+
+        from sglang_tpu.rl.true_on_policy.hooks import true_on_policy_sampler
+
+        # Padded greedy sampling keeps live-row (3) temperatures on the host.
+        logits = _rnd(8, 5000, scale=3.0)
+        tokens = torch.randint(0, 5000, (8,)).to("tpu")
+        output = SimpleNamespace(next_token_logits=logits)
+        info = SimpleNamespace(temperatures=torch.ones(3, 1))
+        sample = lambda *args, **kwargs: tokens  # noqa: E731
+        self.assertIs(true_on_policy_sampler(sample, None, output, info, True), tokens)
+        ref = torch.log_softmax(logits.cpu().double(), dim=-1)
+        ref = ref.gather(1, tokens.cpu()[:, None])[:, 0]
+        actual = output.next_token_logprobs.cpu().double()
+        self.assertEqual(actual.shape, (8,))
+        self.assertLess((actual - ref).abs().max().item(), 1e-5)
+
+    def test_sampler_hook_scores_live_and_bucket_temperatures(self):
+        from types import SimpleNamespace
+
+        from sglang_tpu.rl.true_on_policy.hooks import true_on_policy_sampler
+
+        logits = _rnd(8, 5000, scale=3.0)
+        tokens = torch.randint(0, 5000, (8,)).to("tpu")
+        live = torch.tensor([[0.7], [1.0], [1.3]])
+        bucket = torch.cat([live, torch.ones(5, 1)]).to("tpu")
+        expected = torch.cat([live, torch.ones(5, 1)])[:, 0].double()
+        ref = torch.log_softmax(logits.cpu().double() / expected[:, None], dim=-1)
+        ref = ref.gather(1, tokens.cpu()[:, None])[:, 0]
+        # Live-row host temperatures (greedy) and bucket-row device ones (sampled).
+        for temperatures in (live, bucket):
+            output = SimpleNamespace(next_token_logits=logits)
+            info = SimpleNamespace(temperatures=temperatures)
+            sample = lambda *args, **kwargs: tokens  # noqa: E731
+            true_on_policy_sampler(sample, None, output, info, True)
+            actual = output.next_token_logprobs.cpu().double()
+            self.assertLess((actual - ref).abs().max().item(), 1e-5)
 
     def test_rms_norm_rounds_where_forward_native_rounds(self):
         x, r, w = _rnd(1024, 1024), _rnd(1024, 1024, seed=1), _rnd(1024, seed=2)

@@ -17,7 +17,7 @@ import dataclasses
 import logging
 from contextlib import contextmanager
 from enum import IntEnum
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -37,6 +37,7 @@ from sglang.kernels.ops.sampling.softcap_row_argmax import (
     merge_row_argmax_shards,
     softcap_row_argmax,
 )
+from sglang.srt import platforms
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
 from sglang.srt.environ import envs
@@ -125,6 +126,79 @@ def _runtime_optimized_vocab_shards_enabled() -> bool:
 VERIFY_VOCAB_SHARDS = "vocab_shards"
 VERIFY_FULL_LOGITS = "full_logits"
 VERIFY_LOGITS_VARIANTS = (VERIFY_VOCAB_SHARDS, VERIFY_FULL_LOGITS)
+
+
+def _pad_rows(x: torch.Tensor, rows: int) -> torch.Tensor:
+    """``x`` with zero rows appended up to ``rows`` leading rows."""
+    pad = rows - x.shape[0]
+    if pad <= 0:
+        return x
+    return torch.cat([x, x.new_full((pad, *x.shape[1:]), 0.0)])
+
+
+class DistributedTopKBackend:
+    """Exact global top-k of the TP-sharded LM-head logits, for a sampling
+    backend that samples from top-k candidates instead of the full vocabulary.
+
+    Registered per sampling backend with ``register_distributed_top_k_backend``.
+    The runner asks ``select_logits_output_mode`` before each forward; a
+    ``LogitsOutputMode.DISTRIBUTED_TOP_K`` forward then returns
+    ``candidate_width`` candidates per row, merged by ``top_k``, instead of
+    the full-vocabulary logits.
+    """
+
+    def prepare(self, logits_processor: "LogitsProcessor") -> None:
+        """Called once from ``LogitsProcessor.__init__``, before any trace."""
+
+    def select_logits_output_mode(
+        self, forward_batch: ForwardBatch, model: nn.Module
+    ) -> LogitsOutputMode:
+        """The logits format of this batch; called before the model forward."""
+        raise NotImplementedError
+
+    def candidate_width(
+        self, logits_processor: "LogitsProcessor", lm_head: VocabParallelEmbedding
+    ) -> Optional[int]:
+        """Candidates per row of a DISTRIBUTED_TOP_K forward, or None when this
+        processor cannot produce them. Model-static; also read while tracing."""
+        raise NotImplementedError
+
+    def top_k(
+        self,
+        local_logits: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        k: int,
+        *,
+        group,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Merge every rank's vocabulary-shard logits ``[rows, shard_width]``
+        into the exact global top ``k`` as ``(values, global token ids)``, the
+        same on every rank of ``group``."""
+        raise NotImplementedError
+
+
+_DISTRIBUTED_TOP_K_BACKENDS: Dict[str, DistributedTopKBackend] = {}
+
+
+def register_distributed_top_k_backend(
+    sampling_backend: str, backend: DistributedTopKBackend
+) -> None:
+    """Let ``--sampling-backend <sampling_backend>`` take exact global top-k
+    candidates instead of full-vocabulary logits where ``backend`` selects them."""
+    if not sampling_backend:
+        raise ValueError("sampling_backend must be a non-empty string")
+    if sampling_backend in _DISTRIBUTED_TOP_K_BACKENDS:
+        logger.warning(
+            "Overriding the distributed top-k backend for sampling backend '%s'",
+            sampling_backend,
+        )
+    _DISTRIBUTED_TOP_K_BACKENDS[sampling_backend] = backend
+
+
+def get_distributed_top_k_backend(
+    sampling_backend: Optional[str],
+) -> Optional[DistributedTopKBackend]:
+    return _DISTRIBUTED_TOP_K_BACKENDS.get(sampling_backend)
 
 
 class SamplingMaskStatus(IntEnum):
@@ -449,11 +523,15 @@ class LogitsMetadata:
 
         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
         # graphs. It still has no real request whose last token needs logits.
-        # TPU intentionally runs the synchronized physical mode and restores
-        # the logical mode after the compiled forward; reading the optional
-        # original mode here would also create a serving-only Dynamo variant.
+        # A platform with rank-uniform graphs (e.g. TPU) intentionally runs the
+        # synchronized physical mode and restores the logical mode after the
+        # compiled forward; reading the optional original mode here would also
+        # create a serving-only Dynamo variant.
         forward_mode = forward_batch.forward_mode
-        if not _is_tpu and forward_batch._original_forward_mode == ForwardMode.IDLE:
+        if (
+            not platforms.current_platform.capabilities.rank_uniform_graphs
+            and forward_batch._original_forward_mode == ForwardMode.IDLE
+        ):
             forward_mode = ForwardMode.IDLE
         if (
             compute_input_logprobs
@@ -524,10 +602,12 @@ class LogitsMetadata:
             global_dp_buffer_len=forward_batch.global_dp_buffer_len,
             global_num_tokens_for_logprob_cpu=forward_batch.global_num_tokens_for_logprob_cpu,
             global_num_tokens_for_logprob_gpu=forward_batch.global_num_tokens_for_logprob_gpu,
-            # TPU requires equal-sized blocks and does not support variable
-            # length, so use MAX_LEN. GPU defaults to SUM_LEN.
+            # Uniform DP padding (e.g. TPU) needs equal-sized per-rank blocks,
+            # so use MAX_LEN; other platforms default to SUM_LEN.
             dp_padding_mode=(
-                DpPaddingMode.MAX_LEN if _is_tpu else DpPaddingMode.SUM_LEN
+                DpPaddingMode.MAX_LEN
+                if platforms.current_platform.capabilities.uniform_dp_padding
+                else DpPaddingMode.SUM_LEN
             ),
             mm_input_embeds=forward_batch.mm_input_embeds,
             draft_extend_select_index=draft_extend_select_index,
@@ -572,6 +652,10 @@ class LogitsMetadata:
 
 
 class LogitsProcessor(nn.Module):
+    # Set in __init__; class defaults keep a processor built without it valid.
+    distributed_top_k_backend: Optional[DistributedTopKBackend] = None
+    _lm_head_row_bucket: Optional[Callable[[int], int]] = None
+
     def __init__(
         self,
         config,
@@ -646,29 +730,32 @@ class LogitsProcessor(nn.Module):
         )
         self._aux_hidden_states_checked = False
         self.rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
-        self.use_tpu_distributed_top_k = (
-            not requires_full_next_token_logits
-            and _is_tpu
-            and get_exec().kernel.sampling_backend == "tpu"
+        self.distributed_top_k_backend = (
+            None
+            if requires_full_next_token_logits
+            else get_distributed_top_k_backend(get_exec().kernel.sampling_backend)
         )
-        if self.use_tpu_distributed_top_k:
-            # Register before an optional fullgraph torch.compile trace reaches
-            # the logits processor. StableHLO export itself remains lazy.
-            from sglang_tpu.top_k import register_tpu_top_k_ops
-
-            register_tpu_top_k_ops()
+        if self.distributed_top_k_backend is not None:
+            # Before an optional fullgraph torch.compile trace reaches the
+            # logits processor.
+            self.distributed_top_k_backend.prepare(self)
+        self._lm_head_row_bucket = (
+            platforms.current_platform.get_lm_head_row_bucket_fn()
+        )
 
         self._logits_gatherer = triton_symm_mem_ag.MultimemAllGatherer(
             max_tokens=triton_symm_mem_ag.recommended_max_tokens(
                 include_prefill=False, floor=128
             ),
-            # The multimem all-gather is a CUDA triton symmetric-memory path
-            # (create_state -> torch.cuda.current_device()); disable on TPU so the
-            # logits gather falls back to tensor_model_parallel_all_gather.
+            # The multimem all-gather is a Triton kernel on CUDA symmetric memory
+            # (create_state -> torch.cuda.current_device()). Without Triton (e.g.
+            # TPU) the logits gather falls back to tensor_model_parallel_all_gather;
+            # the gatherer turns itself off where symmetric memory or multicast
+            # is missing.
             enabled=(
                 self.do_tensor_parallel_all_gather
                 and not self.use_attn_tp_group
-                and not _is_tpu
+                and platforms.current_platform.capabilities.supports_triton
             ),
             skip_entry_sync=True,
         )
@@ -766,11 +853,10 @@ class LogitsProcessor(nn.Module):
             multi_item_delimiter_indices = logits_metadata.multi_item_delimiter_indices
             logits_output_mode = logits_metadata.logits_output_mode
             if logits_output_mode is LogitsOutputMode.DISTRIBUTED_TOP_K:
-                from sglang_tpu.sampler import (
-                    distributed_top_k_candidate_width,
-                )
-
-                distributed_top_k = distributed_top_k_candidate_width(self, lm_head)
+                if self.distributed_top_k_backend is not None:
+                    distributed_top_k = self.distributed_top_k_backend.candidate_width(
+                        self, lm_head
+                    )
                 if distributed_top_k is None:
                     raise RuntimeError("DISTRIBUTED_TOP_K is unsupported by this model")
             token_indices_to_pool = logits_metadata.token_indices_to_pool
@@ -1256,25 +1342,22 @@ class LogitsProcessor(nn.Module):
         """Reduce sharded LM-head logits into an exact global TopK.
         Monotonic final softcapping is applied after the global merge."""
 
-        from sglang_tpu.top_k import (
-            TpuVocabShard,
-            distributed_tpu_top_k,
-        )
-
         logits = self._compute_lm_head(hidden_states, lm_head)
         if self.logit_scale is not None:
             logits.mul_(self.logit_scale)
-        sanitize_nan_logits(logits, "distributed TPU top-k: local logits")
+        sanitize_nan_logits(logits, "distributed top-k: local logits")
 
         # Select k logits per vocabulary shard, then merge them into the exact
         # global TopK shared by every tensor-parallel rank.
-        global_top_k_logits, global_top_k_token_ids = distributed_tpu_top_k(
-            logits,
-            TpuVocabShard.from_lm_head(lm_head),
-            top_k,
-            group=get_parallel().attn_tp_group
-            if self.use_attn_tp_group
-            else get_parallel().tp_group,
+        global_top_k_logits, global_top_k_token_ids = (
+            self.distributed_top_k_backend.top_k(
+                logits,
+                lm_head,
+                top_k,
+                group=get_parallel().attn_tp_group
+                if self.use_attn_tp_group
+                else get_parallel().tp_group,
+            )
         )
         if self.final_logit_softcapping:
             global_top_k_logits = self.final_logit_softcapping * torch.tanh(
@@ -1364,19 +1447,17 @@ class LogitsProcessor(nn.Module):
             _trace_e2e_logits("pre_lm_head_sync_returned")
 
         _trace_e2e_logits("lm_head_enter", hidden_shape=tuple(hidden_states.shape))
-        # Eager on TPU, each row count compiles its own program (40-100 s on a
-        # 262k vocab): bucket rows to a power of two, sliced back at the return.
+        # Where each eager row count compiles its own program (40-100 s on a
+        # 262k vocab), rows run at the platform's bucket, sliced back at the return.
         rows = hidden_states.shape[0]
         bucket_rows = (
-            _is_tpu
+            self._lm_head_row_bucket is not None
             and not torch.compiler.is_compiling()
             and not self.do_tensor_parallel_all_gather_dp_attn
             and hidden_states.ndim == 2
         )
         if bucket_rows:
-            from sglang_tpu.row_pad import pad_rows, row_bucket
-
-            hidden_states = pad_rows(hidden_states, row_bucket(rows))
+            hidden_states = _pad_rows(hidden_states, self._lm_head_row_bucket(rows))
         lora_batch_layout = (
             LoRABatchLayout.TP_GLOBAL
             if self.do_tensor_parallel_all_gather_dp_attn
@@ -1597,14 +1678,16 @@ class LogitsProcessor(nn.Module):
         *,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if _is_tpu and hidden_states.ndim == 2 and not torch.compiler.is_compiling():
-            from sglang_tpu.row_pad import pad_rows, row_bucket
-
-            # Eager on TPU, each row count compiles its own program; bucket rows.
+        if (
+            self._lm_head_row_bucket is not None
+            and hidden_states.ndim == 2
+            and not torch.compiler.is_compiling()
+        ):
+            # Each eager row count compiles its own program here; bucket rows.
             rows = hidden_states.shape[0]
-            bucket = row_bucket(rows)
+            bucket = self._lm_head_row_bucket(rows)
             if bucket != rows:
-                padded = pad_rows(hidden_states, bucket)
+                padded = _pad_rows(hidden_states, bucket)
                 return self._compute_lm_head_rows(padded, lm_head, embedding_bias)[
                     :rows
                 ]

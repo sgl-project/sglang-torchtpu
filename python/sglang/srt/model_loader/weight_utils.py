@@ -27,6 +27,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Protocol,
     Set,
     Tuple,
     Union,
@@ -84,11 +85,6 @@ from sglang.srt.utils import (
     print_warning_once,
 )
 from sglang.srt.utils.device import is_cuda_alike
-
-if TYPE_CHECKING:
-    from sglang_tpu.ep_local_expert_reader import (
-        EpLocalExpertReader,
-    )
 
 try:
     from fastsafetensors import SafeTensorsFileLoader, SingleGroup
@@ -1318,22 +1314,43 @@ def _drop_file_cache_after_load(path: str) -> None:
             os.close(fd)
 
 
+class LocalExpertReader(Protocol):
+    """Reads safetensors shards without the routed experts this rank does not
+    keep; returned by a ``LocalExpertReaderFactory`` from
+    ``current_platform.get_local_expert_reader_factory``."""
+
+    def handles(self, st_file: str) -> bool:
+        """Whether ``read`` serves ``st_file``; other files are read whole."""
+        ...
+
+    def read(self, st_file: str) -> Dict[str, torch.Tensor]:
+        """The tensors of ``st_file`` this rank keeps, by name."""
+        ...
+
+    def verify(self) -> None:
+        """Raise unless every local expert tensor the load expects was read."""
+        ...
+
+
+class LocalExpertReaderFactory(Protocol):
+    """Creates a ``LocalExpertReader`` for one safetensors load, or returns
+    None to read whole shards."""
+
+    def __call__(
+        self, hf_weights_files: List[str], *, disable_mmap: bool
+    ) -> Optional[LocalExpertReader]: ...
+
+
 def _ep_local_expert_reader(
     hf_weights_files: List[str],
     disable_mmap: bool,
-    local_expert_range: Optional[Tuple[int, int]],
-) -> Optional["EpLocalExpertReader"]:
-    """TPU EP-local expert reader for ``local_expert_range``, or None to read whole
-    shards (no range, mmap on, or no checkpoint index)."""
-    if local_expert_range is None:
+    local_expert_reader_factory: Optional[LocalExpertReaderFactory],
+) -> Optional[LocalExpertReader]:
+    """Build a ``LocalExpertReader`` from ``local_expert_reader_factory``, or
+    None to read whole shards."""
+    if local_expert_reader_factory is None:
         return None
-    from sglang_tpu.ep_local_expert_reader import (
-        EpLocalExpertReader,
-    )
-
-    return EpLocalExpertReader.maybe_create(
-        hf_weights_files, local_expert_range, disable_mmap=disable_mmap
-    )
+    return local_expert_reader_factory(hf_weights_files, disable_mmap=disable_mmap)
 
 
 def safetensors_weights_iterator(
@@ -1342,13 +1359,13 @@ def safetensors_weights_iterator(
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
-    local_expert_range: Optional[Tuple[int, int]] = None,
+    local_expert_reader_factory: Optional[LocalExpertReaderFactory] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files.
 
-    With ``disable_mmap`` and ``local_expert_range`` (see
-    ``hardware_backend/tpu/ep_local_expert_reader``), indexed shards are read
-    without the routed experts outside that range.
+    With ``local_expert_reader_factory``, shards the returned
+    ``LocalExpertReader`` claims are read without the routed experts this rank
+    does not keep.
     """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
@@ -1360,7 +1377,7 @@ def safetensors_weights_iterator(
             sorted(hf_weights_files), num_threads=prefetch_num_threads
         )
     ep_reader = _ep_local_expert_reader(
-        hf_weights_files, disable_mmap, local_expert_range
+        hf_weights_files, disable_mmap, local_expert_reader_factory
     )
 
     for st_file in tqdm(
@@ -1587,14 +1604,14 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
-    local_expert_range: Optional[Tuple[int, int]] = None,
+    local_expert_reader_factory: Optional[LocalExpertReaderFactory] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
 
     At most (max_workers + 1) shard files are in-flight at any time:
     max_workers loading concurrently + 1 prefetched and ready to yield.
     Peak CPU RAM ≈ (max_workers + 2) × shard_file_size.
-    ``local_expert_range``: as in ``safetensors_weights_iterator``.
+    ``local_expert_reader_factory``: as in ``safetensors_weights_iterator``.
     """
     prefetch_handle = None
     if prefetch and not disable_mmap:
@@ -1605,7 +1622,7 @@ def buffered_multi_thread_safetensors_weights_iterator(
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
     ep_reader = _ep_local_expert_reader(
-        hf_weights_files, disable_mmap, local_expert_range
+        hf_weights_files, disable_mmap, local_expert_reader_factory
     )
 
     def _load_file(st_file: str):

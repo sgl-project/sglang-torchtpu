@@ -427,6 +427,7 @@ def test_worker_prepares_replicas_at_every_tp_size(
     monkeypatch, tp_size, disaggregation_mode, speculative_algorithm
 ):
     cfg = SimpleNamespace(
+        device="tpu",
         dp_size=8 // tp_size,
         tp_size=tp_size,
         ep_size=tp_size,
@@ -449,8 +450,25 @@ def test_worker_prepares_replicas_at_every_tp_size(
     monkeypatch.setenv("TPU_VISIBLE_DEVICES", "0")
     monkeypatch.setenv("SGLANG_TPU_PD_COLOCATED", "1")
     monkeypatch.setattr("sglang_tpu.tpu_platform._resolving_view", lambda args: cfg)
+    # The worker environment and the backend come after the session, whose
+    # device choice they must not undo.
+    bootstrap = []
+    monkeypatch.setattr(
+        "sglang_tpu.worker_env.monkey_patch_torch_tpu_env",
+        lambda *args, **kwargs: bootstrap.append(
+            ("env", "TPU_VISIBLE_DEVICES" in os.environ)
+        ),
+    )
+    monkeypatch.setattr(
+        TpuSRTPlatform, "init_backend", lambda self: bootstrap.append("backend")
+    )
+    monkeypatch.setattr(
+        "sglang_tpu.worker_env.scope_aot_cache_by_dp_rank",
+        lambda: bootstrap.append("aot cache"),
+    )
     platform = TpuSRTPlatform()
     platform.prepare_worker(cfg, tp_rank=0, pp_rank=0, dp_rank=1)
+    assert bootstrap == [("env", False), "backend", "aot cache"]
     session = platform._dp_replica_session
     assert (session.dp_rank, session.tp_size, session.device) == (1, tp_size, tp_size)
     assert (session.pp_size, session.engine_size) == (1, tp_size)
@@ -461,6 +479,7 @@ def test_worker_prepares_replicas_at_every_tp_size(
 
 def _pp2_replicas_cfg():
     return SimpleNamespace(
+        device="tpu",
         dp_size=2,
         tp_size=2,
         ep_size=2,
@@ -494,6 +513,14 @@ def test_worker_binds_pipeline_stage_devices_engine_by_engine(monkeypatch):
     monkeypatch.delenv("SGLANG_PLATFORM", raising=False)
     monkeypatch.setenv("SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", "1")
     monkeypatch.setattr("sglang_tpu.tpu_platform._resolving_view", lambda args: cfg)
+    # Only the session is under test; skip the bootstrap that follows it.
+    monkeypatch.setattr(
+        "sglang_tpu.worker_env.monkey_patch_torch_tpu_env", lambda *a, **k: None
+    )
+    monkeypatch.setattr(TpuSRTPlatform, "init_backend", lambda self: None)
+    monkeypatch.setattr(
+        "sglang_tpu.worker_env.scope_aot_cache_by_dp_rank", lambda: None
+    )
     platform = TpuSRTPlatform()
     platform.prepare_worker(cfg, tp_rank=1, pp_rank=1, dp_rank=1)
     session = platform._dp_replica_session

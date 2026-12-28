@@ -132,7 +132,12 @@ def suite_wait_seconds(
             if os.path.normpath(os.path.abspath(test.filename)) == requested
         ]
     if partition_size is not None:
-        tests = _ci_register.auto_partition(tests, partition_id, partition_size)
+        tests = _ci_register.auto_partition(
+            tests,
+            partition_id,
+            partition_size,
+            chip_workers=chip_workers,
+        )
     total = sum(test.est_time for test in tests)
     if chip_workers > 1:
         # `chips=1` files run several at a time, so their est_time no longer
@@ -176,8 +181,8 @@ def main():
         help="KSA for the pod; Workload Identity uses it to read weights from GCS.",
     )
     ap.add_argument("--name", default="")  # multi-host run label
-    # SGLANG_PLATFORM for the pods: tpu (mode A, in-tree) or tpu_oot (mode B, plugin).
-    ap.add_argument("--platform", choices=("tpu", "tpu_oot"), default="tpu")
+    # SGLANG_PLATFORM for the pods: tpu_oot (mode B, plugin) or tpu (mode A, in-tree).
+    ap.add_argument("--platform", choices=("tpu", "tpu_oot"), default="tpu_oot")
     ap.add_argument("--dir", default=".github/tpu-ci")
     ap.add_argument("--tests-dir", default="test/registered")
     ap.add_argument(
@@ -188,6 +193,11 @@ def main():
             "Run this many `chips=1` tests at once, each pinned to one chip of "
             "the slice the job already holds. 0 or 1 keeps the whole node per test."
         ),
+    )
+    ap.add_argument(
+        "--persistent-tier3",
+        action="store_true",
+        help="Single-host suites share torch_tpu tier-3 executables across runs.",
     )
     ap.add_argument("--partition-id", type=int, default=-1)
     ap.add_argument("--partition-size", type=int, default=0)
@@ -246,10 +256,6 @@ def main():
             ap.error("P/D mode needs both --pd-prefill-hosts and --pd-decode-hosts")
         if not a.exec_cmd:
             ap.error("P/D mode needs --exec")
-        if a.platform != "tpu":
-            ap.error(
-                "P/D mode runs mode A only; jobset-tpu-pd.yaml pins SGLANG_PLATFORM=tpu"
-            )
         # The pod script announces --files and reports the run's verdict against
         # them in TIMINGS format, which is the only thing that gives a P/D run a
         # test name on the dashboard. Without it the run lands there named after
@@ -289,6 +295,7 @@ def main():
         pvc = a.weights_pvc
         vals = {
             "IMAGE": a.image,
+            "PLATFORM": a.platform,
             "ACTIVE_DEADLINE": str(_PD_ACTIVE_DEADLINE),
             "EXEC_CMD": a.exec_cmd,
             "TEST_FILES": a.files,
@@ -402,6 +409,7 @@ def main():
         # Sweeps trimmed for the gate run whole on the nightly; see
         # python/sglang/test/ci/gate_matrix.py.
         "FULL_MATRIX": "1" if a.nightly else "0",
+        "PERSISTENT_TIER3": "1" if a.persistent_tier3 else "0",
         "LAUNCH_SCRIPT": a.launch_script,
         "TEST_FILES": a.files,
         "WEIGHTS_VOLUME": WEIGHTS_VOLUME_TMPL.format(pvc=pvc) if pvc else "",

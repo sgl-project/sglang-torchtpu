@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from absl.testing import parameterized
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_tpu_ci
@@ -616,6 +617,215 @@ class TestAllHeadsLocal(CustomTestCase):
         for out in self._run_forward(cp, ForwardMode.EXTEND, partials, chunk=chunk):
             self.assertEqual(out.shape, ref_out.shape)
             torch.testing.assert_close(out, ref_out, atol=1e-5, rtol=1e-5)
+
+
+class TestScatteredHeadsChunkPass(parameterized.TestCase):
+    """Scattered-head DCP extend runs NEW_TOKENS_ONLY on local Q iff kv_heads == 1."""
+
+    HEADS_PER_RANK = 2
+    HEAD_DIM = 8
+
+    @staticmethod
+    def _backend(cp, rank, group, dcp_op):
+        backend = object.__new__(TpuPallasRpaBatchedAttnBackend)
+        backend._dcp = cp
+        backend._dcp_group = group
+        backend._dcp_head_blocks = cp
+        backend._dcp_op = dcp_op
+        tensor = torch.zeros(1, dtype=torch.int32)
+        backend.forward_metadata = PallasForwardMetadata(
+            kv_lens=tensor,
+            cu_q_lens=tensor,
+            cu_kv_lens=tensor,
+            page_indices=tensor,
+            distribution=tensor,
+            active_num_tokens=tensor,
+            dcp_kv_lens_global=tensor,
+            dcp_rank=_rank_tensor(rank),
+        )
+        return backend
+
+    @staticmethod
+    def _gqa_attention(q, k, v, mask):
+        """Exact GQA partial softmax over keys where ``mask[t, k]`` is True.
+
+        ``q`` is ``[T, H_q, D]``, ``k``/``v`` are ``[L, H_kv, D]``, and
+        ``mask`` is ``[T, L]`` bool.
+        """
+        num_q_heads = q.shape[1]
+        num_kv_heads = k.shape[1]
+        assert num_q_heads % num_kv_heads == 0
+        group_size = num_q_heads // num_kv_heads
+        k_exp = k.repeat_interleave(group_size, dim=1)
+        v_exp = v.repeat_interleave(group_size, dim=1)
+        scores = torch.einsum("thd,lhd->thl", q, k_exp)
+        return _softmax_over(scores, v_exp, mask[:, None, :].expand_as(scores))
+
+    def _run_extend(
+        self,
+        *,
+        cp: int,
+        num_kv_heads: int,
+        mode: ForwardMode,
+        replicate_q_proj: bool = False,
+        seed: int = 17,
+    ):
+        gen = torch.Generator().manual_seed(seed)
+        num_prefix = 11
+        num_chunk = 4
+        has_decode_row = mode == ForwardMode.MIXED
+        num_tokens = num_chunk + (1 if has_decode_row else 0)
+        total_keys = num_prefix + num_chunk
+        group_q_heads = cp * self.HEADS_PER_RANK
+
+        q_group = torch.randn(num_tokens, group_q_heads, self.HEAD_DIM, generator=gen)
+        k_all = torch.randn(total_keys, num_kv_heads, self.HEAD_DIM, generator=gen)
+        v_all = torch.randn(total_keys, num_kv_heads, self.HEAD_DIM, generator=gen)
+        # In the backend, k/v inputs to _forward_dcp hold the current step's tokens.
+        k_step = torch.randn(num_tokens, num_kv_heads, self.HEAD_DIM, generator=gen)
+        v_step = torch.randn(num_tokens, num_kv_heads, self.HEAD_DIM, generator=gen)
+        k_all[num_prefix:] = k_step[:num_chunk]
+        v_all[num_prefix:] = v_step[:num_chunk]
+
+        # Build causal visibility masks for the chunk rows and (optional) trailing decode row.
+        key_pos = torch.arange(total_keys)
+        chunk_q_pos = num_prefix + torch.arange(num_chunk)
+        full_mask = torch.zeros(num_tokens, total_keys, dtype=torch.bool)
+        prefix_mask = torch.zeros(num_tokens, total_keys, dtype=torch.bool)
+        chunk_mask = torch.zeros(num_tokens, total_keys, dtype=torch.bool)
+        full_mask[:num_chunk] = key_pos[None, :] <= chunk_q_pos[:, None]
+        prefix_mask[:num_chunk] = key_pos[None, :] < num_prefix
+        chunk_mask[:num_chunk] = full_mask[:num_chunk] & (
+            key_pos[None, :] >= num_prefix
+        )
+        if has_decode_row:
+            # Single-token decode row attends all prefix keys in STRIPED and is
+            # skipped (LSE = -inf) by NEW_TOKENS_ONLY.
+            full_mask[-1] = key_pos < num_prefix
+            prefix_mask[-1] = key_pos < num_prefix
+
+        ref_out, _ = self._gqa_attention(q_group, k_all, v_all, full_mask)
+        key_rank = key_pos % cp
+
+        recorded: dict[tuple[int, int], tuple[tuple[int, ...], torch.Tensor]] = {}
+
+        def run(group):
+            rank = group.rank_in_group
+            head_slice = slice(
+                rank * self.HEADS_PER_RANK, (rank + 1) * self.HEADS_PER_RANK
+            )
+            q_in = (
+                q_group.clone() if replicate_q_proj else q_group[:, head_slice].clone()
+            )
+
+            def dcp_op(q_arg, k_arg, v_arg, *args):
+                scope = args[-2]
+                recorded[(rank, scope)] = (tuple(q_arg.shape), q_arg.clone())
+                if scope == 2:  # NEW_TOKENS_ONLY
+                    return self._gqa_attention(q_arg, k_all, v_all, chunk_mask)
+                assert scope == 3  # STRIPED
+                rank_prefix = prefix_mask & (key_rank == rank)[None, :]
+                return self._gqa_attention(q_arg, k_all, v_all, rank_prefix)
+
+            backend = self._backend(cp, rank, group, dcp_op)
+            batch = SimpleNamespace(forward_mode=mode)
+            if replicate_q_proj:
+                with patch(
+                    "sglang_tpu.attention_pallas_rpa_base.gather_heads",
+                    side_effect=AssertionError("heads must not be gathered"),
+                ):
+                    return backend._forward_dcp(
+                        q_in, k_step, v_step, None, None, batch, None, 1.0,
+                        None, None, None, None, self.HEADS_PER_RANK,
+                    )  # fmt: skip
+            return backend._forward_dcp(
+                q_in, k_step, v_step, None, None, batch, None, 1.0,
+                None, None, None, None, self.HEADS_PER_RANK,
+            )  # fmt: skip
+
+        with tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.override("fp32"):
+            results = _simulate_group(cp, run)
+
+        for rank, out in enumerate(results):
+            head_slice = slice(
+                rank * self.HEADS_PER_RANK, (rank + 1) * self.HEADS_PER_RANK
+            )
+            self.assertEqual(
+                out.shape, (num_tokens, self.HEADS_PER_RANK, self.HEAD_DIM)
+            )
+            self.assertFalse(torch.isnan(out).any())
+            torch.testing.assert_close(
+                out, ref_out[:, head_slice], atol=1e-5, rtol=1e-5
+            )
+        return q_group, recorded
+
+    @parameterized.named_parameters(
+        ("extend_cp2", ForwardMode.EXTEND, 2, 21),
+        ("extend_cp4", ForwardMode.EXTEND, 4, 22),
+        ("mixed_cp4", ForwardMode.MIXED, 4, 23),
+        ("mixed_cp8", ForwardMode.MIXED, 8, 24),
+    )
+    def test_single_kv_head_uses_local_q_for_chunk_pass(self, mode, cp, seed):
+        q_group, recorded = self._run_extend(
+            cp=cp, num_kv_heads=1, mode=mode, seed=seed
+        )
+        num_tokens = q_group.shape[0]
+        for rank in range(cp):
+            head_slice = slice(
+                rank * self.HEADS_PER_RANK, (rank + 1) * self.HEADS_PER_RANK
+            )
+            chunk_shape, chunk_q = recorded[(rank, 2)]
+            striped_shape, striped_q = recorded[(rank, 3)]
+            self.assertEqual(
+                chunk_shape, (num_tokens, self.HEADS_PER_RANK, self.HEAD_DIM)
+            )
+            torch.testing.assert_close(chunk_q, q_group[:, head_slice])
+            self.assertEqual(
+                striped_shape,
+                (num_tokens, cp * self.HEADS_PER_RANK, self.HEAD_DIM),
+            )
+            torch.testing.assert_close(striped_q, q_group)
+
+    def test_single_kv_head_replicated_q_proj_slices_before_chunk_pass(self):
+        cp = 4
+        q_group, recorded = self._run_extend(
+            cp=cp,
+            num_kv_heads=1,
+            mode=ForwardMode.EXTEND,
+            replicate_q_proj=True,
+            seed=31,
+        )
+        num_tokens = q_group.shape[0]
+        for rank in range(cp):
+            head_slice = slice(
+                rank * self.HEADS_PER_RANK, (rank + 1) * self.HEADS_PER_RANK
+            )
+            chunk_shape, chunk_q = recorded[(rank, 2)]
+            striped_shape, _ = recorded[(rank, 3)]
+            self.assertEqual(
+                chunk_shape, (num_tokens, self.HEADS_PER_RANK, self.HEAD_DIM)
+            )
+            torch.testing.assert_close(chunk_q, q_group[:, head_slice])
+            self.assertEqual(
+                striped_shape, (num_tokens, cp * self.HEADS_PER_RANK, self.HEAD_DIM)
+            )
+
+    def test_multi_kv_head_extend_keeps_gathered_q_for_chunk_pass(self):
+        cp = 4
+        q_group, recorded = self._run_extend(
+            cp=cp, num_kv_heads=2, mode=ForwardMode.EXTEND, seed=41
+        )
+        num_tokens = q_group.shape[0]
+        for rank in range(cp):
+            chunk_shape, chunk_q = recorded[(rank, 2)]
+            striped_shape, _ = recorded[(rank, 3)]
+            self.assertEqual(
+                chunk_shape, (num_tokens, cp * self.HEADS_PER_RANK, self.HEAD_DIM)
+            )
+            torch.testing.assert_close(chunk_q, q_group)
+            self.assertEqual(
+                striped_shape, (num_tokens, cp * self.HEADS_PER_RANK, self.HEAD_DIM)
+            )
 
 
 if __name__ == "__main__":

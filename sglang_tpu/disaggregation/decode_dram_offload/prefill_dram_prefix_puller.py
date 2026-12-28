@@ -47,6 +47,10 @@ from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
 # recalls may hold, leaving the rest for the prefill's own backups.
 _MAX_INFLIGHT_POOL_FRACTION = 0.5
 
+# This rank's decode's answer to a pull; the minimum over the ranks is 0 until
+# every decode rank answered, and REFUSED if any of them refused.
+_NO_ANSWER, _REFUSED, _REGISTERED = range(3)
+
 logger = logging.getLogger(__name__)
 
 
@@ -75,6 +79,9 @@ class DramPrefixPullPlan(msgspec.Struct):
     # pages join; ``locks`` host-lock that whole path until commit.
     have_indices: Any
     locks: List[Any]
+    # The decode that may hold registrations for this pull; None when the ask
+    # was not sent or the decode refused it.
+    decode_endpoint: Optional[str] = None
     # Host KV indices reserved for pages [first_page, M), None until every
     # rank has READY.
     new_indices: Any = None
@@ -201,21 +208,21 @@ class PrefillDramPrefixPuller:
         del agreed[len(rooms) :]
         proposals = {}
         ready = []
-        for req, room, (offered, settled, done, ready_in) in zip(reqs, rooms, agreed):
+        for req, room, (offered, settled, done, answer) in zip(reqs, rooms, agreed):
             plan = self._plans.get(room)
             if offered:
                 # Every rank holds the offer and the agreed coverage.
                 if not self._drop_covered_offer(room):
                     proposals[room] = self._propose_pull(req)
-            elif settled and not plan.started:
-                # A refused READY: given up before any landing page is
-                # reserved, so a refusal evicts nothing from host RAM.
-                self.stats["failed"] += 1
-                self._abandon_pull(room)
             elif settled:
                 plan.agreed_done = bool(done)
                 self._channel.resolve_prefix_pull(room)
-            elif ready_in:
+            elif answer == _REFUSED:
+                # Given up before any landing page is reserved, so a refusal
+                # evicts nothing from host RAM.
+                self.stats["failed"] += 1
+                self._abandon_pull(room)
+            elif answer == _REGISTERED:
                 ready.append(room)
         if proposals:
             self._ask_decode_for_agreed_ranges(proposals)
@@ -224,7 +231,7 @@ class PrefillDramPrefixPuller:
         return select_push or bool(ready)
 
     def _local_recall_flags(self, room: int) -> List[int]:
-        """[offer to take, read settled, read done, READY in] on this rank."""
+        """[offer to take, read settled, read done, decode's answer] on this rank."""
         plan = self._plans.get(room)
         if plan is None:
             if room not in self._offered:
@@ -238,10 +245,12 @@ class PrefillDramPrefixPuller:
             return [int(room in self._offered), 0, 0, 0]
         if not plan.started:
             ready = self._channel.prefix_ready(room)
-            if ready is not None and ready.refused:
-                # A refused pull is settled without a read.
-                return [0, 1, 0, 0]
-            return [0, 0, 0, int(ready is not None)]
+            if ready is None:
+                return [0, 0, 0, _NO_ANSWER]
+            if ready.refused:
+                plan.decode_endpoint = None
+                return [0, 0, 0, _REFUSED]
+            return [0, 0, 0, _REGISTERED]
         if plan.agreed_done is not None:
             return [0, 0, 0, 0]
         # A hybrid pull is settled once both its reads are, done if both are.
@@ -358,18 +367,13 @@ class PrefillDramPrefixPuller:
                 locks=lock_host_path(self._cache, proposal.node),
             )
             asked.append(room)
+        for room in asked:
+            plan = self._plans[room]
+            plan.decode_endpoint = self._channel.ask_prefix_pull(
+                room, plan.first_page, plan.num_pages
+            )
         sent = self._lockstep.reduce(
-            [
-                [
-                    int(
-                        self._channel.ask_prefix_pull(
-                            room, plan.first_page, plan.num_pages
-                        )
-                    )
-                ]
-                for room in asked
-                for plan in [self._plans[room]]
-            ],
+            [[int(self._plans[room].decode_endpoint is not None)] for room in asked],
             dist.ReduceOp.MIN,
         )
         for room, (ok,) in zip(asked, sent):
@@ -395,7 +399,7 @@ class PrefillDramPrefixPuller:
             return False
         if not plan.agreed_done:
             self.stats["failed"] += 1
-            self._discard_plan(plan)
+            self._discard_plan(req.bootstrap_room, plan)
             return False
         restored = False
         try:
@@ -415,7 +419,7 @@ class PrefillDramPrefixPuller:
             logger.exception("Cannot restore recalled host page metadata")
         if not self._lockstep.all(restored):
             self.stats["failed"] += 1
-            self._discard_plan(plan)
+            self._discard_plan(req.bootstrap_room, plan)
             return False
         node, _ = insert_host_prefix(
             self._cache,
@@ -451,7 +455,7 @@ class PrefillDramPrefixPuller:
         rank, so the drop is in step."""
         queued = {req.bootstrap_room for req in queued_reqs}
         for room in [room for room in self._plans if room not in queued]:
-            self._discard_plan(self._plans.pop(room))
+            self._discard_plan(room, self._plans.pop(room))
         for room in [room for room in self._offered if room not in queued]:
             del self._offered[room]
         for room in [room for room in self._covered_pages if room not in queued]:
@@ -612,10 +616,17 @@ class PrefillDramPrefixPuller:
                 self._unpin(room)
 
     def _abandon_pull(self, room: int) -> None:
-        self._discard_plan(self._plans.pop(room))
+        self._discard_plan(room, self._plans.pop(room))
         self._channel.resolve_prefix_pull(room)
 
-    def _discard_plan(self, plan: DramPrefixPullPlan) -> None:
+    def _discard_plan(self, room: int, plan: DramPrefixPullPlan) -> None:
+        # Until told, the decode keeps its offer pinned for a read that never
+        # starts. A pull starts its full pages' read first.
+        unstarted = len(plan.read_ids) < 1 + bool(plan.swa_remote)
+        if unstarted and plan.decode_endpoint is not None:
+            self._channel.drop_prefix_pull(
+                plan.decode_endpoint, room, full=not plan.read_ids
+            )
         unlock_host_path(self._cache, plan.locks)
         if plan.new_indices is not None:
             # Freed by free_settled_host_landings once every rank's read settled.

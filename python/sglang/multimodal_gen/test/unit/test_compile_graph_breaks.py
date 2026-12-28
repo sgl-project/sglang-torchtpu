@@ -66,6 +66,26 @@ class TestCompileGraphBreaks(unittest.TestCase):
 
         self.assertEqual(_compile(cast)(torch.ones(2)).tolist(), [1.0, 1.0])
 
+    def test_flux2_swiglu_out_traces_without_a_break(self):
+        from sglang.multimodal_gen.runtime.models.dits.flux_2 import Flux2SwiGLU
+
+        torch.manual_seed(0)
+        swiglu = Flux2SwiGLU()
+        attn = torch.randn(1, 4, 8, dtype=torch.bfloat16)
+        mlp_in = torch.randn(1, 4, 16, dtype=torch.bfloat16)
+
+        def fn(h, m):
+            buf = h.new_empty((*h.shape[:-1], h.shape[-1] + m.shape[-1] // 2))
+            swiglu(m, out=buf[..., h.shape[-1] :])
+            buf[..., : h.shape[-1]].copy_(h)
+            return buf
+
+        with torch.no_grad():
+            expected = torch.cat([attn, swiglu(mlp_in)], dim=-1)
+            actual = _compile(fn)(attn, mlp_in)
+        self.assertEqual(actual.shape, expected.shape)
+        torch.testing.assert_close(actual, expected)
+
 
 class TestDenoisingStepTimestep(unittest.TestCase):
     def test_step_timestep_is_not_a_view_of_the_schedule(self):

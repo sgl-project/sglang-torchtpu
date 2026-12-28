@@ -76,7 +76,6 @@ from sglang.srt.utils import (
     is_musa,
     is_npu,
     is_shm_available,
-    is_tpu,
     is_xpu,
 )
 from sglang.srt.utils.custom_op import register_custom_op
@@ -85,7 +84,6 @@ from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 
 _is_npu = is_npu()
 _is_cpu = is_cpu()
-_is_tpu = is_tpu()
 _is_xpu = is_xpu()
 _is_musa = is_musa()
 _is_mlu = is_mlu()
@@ -258,6 +256,34 @@ def reg_all_to_all_single(
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
     group._all_to_all_single(output, input)
+
+
+# Install before tracing. All ranks in a group must agree on which calls to
+# handle. A declined call must leave its buffers and collective order intact.
+_GatherOverride = Callable[["GroupCoordinator", torch.Tensor, torch.Tensor], bool]
+_ReduceOverride = Callable[["GroupCoordinator", torch.Tensor], Optional[torch.Tensor]]
+_ALL_GATHER_OVERRIDE: Optional[_GatherOverride] = None
+_ALL_REDUCE_OVERRIDE: Optional[_ReduceOverride] = None
+
+
+def set_all_gather_override(fn: Optional[_GatherOverride]) -> None:
+    """Set the process-wide accelerator gather callback, or clear it with None.
+
+    Return True after filling output in rank order in fn(group, output, input).
+    Return False to use the registered operation instead.
+    """
+    global _ALL_GATHER_OVERRIDE
+    _ALL_GATHER_OVERRIDE = fn
+
+
+def set_all_reduce_override(fn: Optional[_ReduceOverride]) -> None:
+    """Set the process-wide callback for registered-op reductions, or clear it.
+
+    Return the reduced tensor from fn(group, input), or None to use the
+    registered operation. Pass None to the setter to remove the callback.
+    """
+    global _ALL_REDUCE_OVERRIDE
+    _ALL_REDUCE_OVERRIDE = fn
 
 
 class GroupCoordinator:
@@ -736,10 +762,14 @@ class GroupCoordinator:
                 torch.distributed.all_reduce(input_, group=self.device_group)
             return input_
 
-        if _is_tpu:
-            # Raw torch.distributed.all_reduce lowers to
-            # _c10d_functional.all_reduce, which Dynamo cannot trace under
-            # torch.compile at tp>1; the registered custom op is traceable.
+        if platforms.current_platform.capabilities.all_reduce_via_registered_op:
+            if _ALL_REDUCE_OVERRIDE is not None:
+                out = _ALL_REDUCE_OVERRIDE(self, input_)
+                if out is not None:
+                    return out
+            # On such a device (e.g. TPU) a raw torch.distributed.all_reduce
+            # lowers to _c10d_functional.all_reduce, which Dynamo cannot trace
+            # under torch.compile at tp>1; the registered custom op is traceable.
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 
@@ -1413,6 +1443,10 @@ class GroupCoordinator:
             # TODO: add optimized all_gather_into_tensor kernel for cpu
             self._all_gather_into_tensor(output, input)
         else:
+            if _ALL_GATHER_OVERRIDE is not None and _ALL_GATHER_OVERRIDE(
+                self, output, input
+            ):
+                return
             # TPU routes through the custom op: the raw all_gather lowers to
             # _c10d_functional, untraceable by Dynamo under torch.compile at tp>1.
             # NPU, XPU, and CUDA all go through reg_all_gather_into_tensor (custom_op)
@@ -1867,15 +1901,16 @@ class GroupCoordinator:
 
         send_func = torch.distributed.isend if async_send else torch.distributed.send
         p2p_works = self.send_object(metadata_list, dst=dst, async_send=async_send)
+        device_p2p = platforms.current_platform.capabilities.device_p2p
 
         for tensor in tensor_list:
             if tensor.numel() == 0:
                 # Skip sending empty tensors.
                 continue
 
-            if _is_tpu:
-                # TPU has no device send/recv: ship a host copy on the gloo
-                # cpu_group (the copy also waits for the producing program).
+            if not device_p2p:
+                # Without device send/recv (e.g. TPU), ship a host copy on the
+                # gloo cpu_group (the copy also waits for the producing program).
                 tensor = tensor.contiguous().cpu()
 
             # send-allgather: send only a slice, then do allgather.
@@ -1914,13 +1949,15 @@ class GroupCoordinator:
         assert src < self.world_size, f"Invalid src rank ({src})"
 
         recv_metadata_list = self.recv_object(src=src)
+        device_p2p = platforms.current_platform.capabilities.device_p2p
         tensor_dict: Dict[str, Any] = {}
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
-                # On TPU a device tensor arrives as a host copy on the gloo
-                # cpu_group and is uploaded to the sender's device type after
-                # the receive, unless the caller keeps it on the host.
-                via_host = _is_tpu and value.device != "cpu"
+                # Without device send/recv (e.g. TPU), a device tensor arrives
+                # as a host copy on the gloo cpu_group and is uploaded to the
+                # sender's device type after the receive, unless the caller
+                # keeps it on the host.
+                via_host = not device_p2p and value.device != "cpu"
                 upload = via_host and not keep_on_host
                 tensor = torch.empty(
                     value.size,

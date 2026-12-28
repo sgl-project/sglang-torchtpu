@@ -98,7 +98,7 @@ Inkling-2-Small runs on a 4-chip TPU7x slice (one host, 8 TensorCores) as one TP
 python3 -m benchmark.tpu.launch_server --config recipe/configs/inkling2/server_dspark.py
 ```
 
-The recipe serves DSpark on the bundled MTP head (8 verify tokens per step). It runs with the prefix cache off and the grammar backend off: DSpark is not validated with the prefix cache yet, and grammar-constrained requests are not supported with speculative decoding on TPU7x. KV offloading is not supported yet. Tool calls use the `inkling2` parser.
+The recipe serves DSpark on the bundled MTP head (8 verify tokens per step) with the prefix cache on. The grammar backend stays off: grammar-constrained requests are not supported with speculative decoding on TPU7x. KV offloading is not supported yet. Tool calls use the `inkling2` parser.
 
 ## 4. Advanced Usage
 

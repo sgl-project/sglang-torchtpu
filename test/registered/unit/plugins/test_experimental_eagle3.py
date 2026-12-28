@@ -17,10 +17,15 @@ from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.compilation.bucketer import Bucketer
+from sglang_tpu.compilation.compiled_forward_shim import in_model_forward_active
+from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
+from sglang_tpu.eagle_worker_tpu import TpuEagleWorker
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.compilation.chain_compile_policy import (
     TpuChainSpecDecodeCompilePolicyMixin,
@@ -37,6 +42,7 @@ from sglang_tpu.experimental.speculative import (
     spec_ops,
 )
 from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
+from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.experimental.speculative.chain_draft_input import (
     chain_draft_forward_input,
 )
@@ -73,10 +79,11 @@ from sglang_tpu.experimental.speculative.spec_types import (
     TpuSpecVerifyInput,
 )
 from sglang_tpu.experimental.speculative.spec_utils import pad_rows
+from sglang_tpu.future_map import TpuFutureMap
 from sglang_tpu.hooks.experimental_spec import (
     keep_host_padded_extend_outputs,
 )
-from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -246,33 +253,29 @@ class TestExperimentalEagle3(CustomTestCase):
         self.assertIsNone(commit["mamba_steps_to_track"])
 
     def test_flag_routes_eagle3_and_leaves_other_algorithms_alone(self):
+        selection = "sglang_tpu.experimental.speculative.worker_selection"
+        last_stage = SimpleNamespace(pp_group=SimpleNamespace(is_last_rank=True))
+        platform = TpuSRTPlatform()
         with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True),
-            patch(
-                "sglang_tpu.hooks.spec_worker.get_parallel",
-                return_value=SimpleNamespace(
-                    pp_group=SimpleNamespace(is_last_rank=True)
-                ),
-            ),
+            patch(f"{selection}.model_parallel_is_initialized", return_value=True),
+            patch(f"{selection}.get_parallel", return_value=last_stage),
         ):
-            self.assertIs(
-                select_experimental_spec_worker(
-                    None, SpeculativeAlgorithm.EAGLE3, None
-                ),
-                TpuChainSpecWorker,
-            )
-            # EAGLE is MTP (core resolves NEXTN to it), served by the chain worker.
-            self.assertIs(
-                select_experimental_spec_worker(None, SpeculativeAlgorithm.EAGLE, None),
-                TpuChainSpecWorker,
-            )
-        with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-        ):
-            self.assertIsNone(
-                select_experimental_spec_worker(None, SpeculativeAlgorithm.EAGLE3, None)
-            )
+            with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
+                self.assertIs(
+                    platform.get_speculative_worker_cls("EAGLE3"), TpuChainSpecWorker
+                )
+                # EAGLE is MTP (core resolves NEXTN to it), served by the chain worker.
+                self.assertIs(
+                    platform.get_speculative_worker_cls("EAGLE"), TpuChainSpecWorker
+                )
+            with (
+                envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
+                envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+            ):
+                # Off the flag, core's EAGLE driver with TPU draft execution.
+                self.assertIs(
+                    platform.get_speculative_worker_cls("EAGLE3"), TpuEagleWorker
+                )
 
     def test_dp_ranks_agree_on_a_bucket_the_draft_padding_keeps(self):
         """Every DP rank derives the same decode bucket from the synced sizes, equal
@@ -510,6 +513,90 @@ class TestExperimentalEagle3(CustomTestCase):
         freq = torch.bincount(first, minlength=4).float() / rows
         torch.testing.assert_close(freq, p0, atol=0.01, rtol=0)
 
+    def test_zero_uniform_never_accepts_a_zero_probability_draft(self):
+        """hash_uniforms are half-open, [0, 1): a draft the filtered target gives no
+        mass (here dropped by top-k 1 of 2 sampled tokens' filter, as a grammar
+        mask or top-p would) is rejected even at a uniform of exactly 0, and a
+        draft with mass is still accepted there."""
+        # Target mass only on token 0 after top-k 2 drops tokens 2 and 3.
+        target = torch.tensor([[4.0, 3.0, -9.0, -9.0], [0.0, 0.0, 0.0, 0.0]])
+        draft_logits = torch.tensor([[[-9.0, -9.0, 4.0, -9.0]]])
+        top_ks = torch.full((1,), 2, dtype=torch.int32)
+        zeros = lambda rng_step, stream, shape: torch.zeros(shape)  # noqa: E731
+        for draft, expected in ((2, 0), (1, 1)):
+            drafts = torch.tensor([[draft]])
+            with (
+                self.subTest(draft=draft),
+                patch.object(spec_ops, "hash_uniforms", zeros),
+                patch.object(spec_ops, "tpu_filter_probs", _cpu_joint_filter),
+                patch.object(spec_ops, "TARGET_CANDIDATES", 4),
+            ):
+                sampled, _ = accept_drafts_sampled_filtered(
+                    target,
+                    drafts,
+                    torch.ones(1, dtype=torch.int32),
+                    draft_logits,
+                    top_ks=top_ks,
+                    rng_step=torch.zeros(1, dtype=torch.int64),
+                    **_unfiltered(1),
+                )
+                candidates, _ = accept_drafts_candidates(
+                    *torch.topk(target, 4),
+                    drafts,
+                    torch.ones(1, dtype=torch.int32),
+                    torch.arange(4).expand(1, 1, 4),
+                    draft_logits,
+                    torch.ones(1),
+                    top_ks,
+                    torch.zeros(1, dtype=torch.int64),
+                )
+                target_only, _ = accept_drafts_target_only(
+                    target,
+                    drafts,
+                    torch.ones(1, dtype=torch.int32),
+                    top_ks=top_ks,
+                    threshold_single=1.0,
+                    threshold_acc=1.0,
+                    rng_step=torch.zeros(1, dtype=torch.int64),
+                    **_unfiltered(1),
+                )
+                self.assertEqual(sampled.tolist(), [expected])
+                self.assertEqual(candidates.tolist(), [expected])
+                self.assertEqual(target_only.tolist(), [expected])
+        # A non-positive single threshold must not accept a draft without mass.
+        with (
+            patch.object(spec_ops, "hash_uniforms", zeros),
+            patch.object(spec_ops, "tpu_filter_probs", _cpu_joint_filter),
+        ):
+            relaxed, _ = accept_drafts_target_only(
+                target,
+                torch.tensor([[2]]),
+                torch.ones(1, dtype=torch.int32),
+                top_ks=top_ks,
+                threshold_single=0.0,
+                threshold_acc=1.0,
+                rng_step=torch.zeros(1, dtype=torch.int64),
+                **_unfiltered(1),
+            )
+        self.assertEqual(relaxed.tolist(), [0])
+
+    def test_chain_draft_never_proposes_a_zero_probability_token(self):
+        """At a uniform of exactly 0 (or just below 1) the chain drafter's inverse
+        CDF must not land on a token without draft mass, such as a target token
+        outside the draft vocabulary."""
+        drafter = SimpleNamespace(target_logits=lambda logits: logits)
+        logits = torch.tensor([[float("-inf"), 4.0, float("-inf")]])
+        for uniform in (0.0, 0.5, 1.0 - 2**-24):
+            with self.subTest(uniform=uniform):
+                token, _ = TpuChainDraftWorker._choose_token(
+                    drafter,
+                    logits,
+                    temperatures=torch.ones(1),
+                    top_ks=torch.full((1,), 3, dtype=torch.int32),
+                    uniforms=torch.tensor([uniform]),
+                )
+                self.assertEqual(token.tolist(), [1])
+
     def test_block_verification_is_lossless_and_accepts_more(self):
         """With a context-free target p and draft q, block verification's output
         stream has its first two tokens distributed p x p, and it accepts at least
@@ -714,6 +801,42 @@ class TestExperimentalEagle3(CustomTestCase):
         )
         self.assertEqual(accept.window_tokens.tolist(), [5, 6, 0, 4, 0, 0])
         self.assertEqual(accept.window_seq_lens.tolist(), [13, 3])
+
+    def test_relay_warmup_flushes_the_serving_handoff(self):
+        """The relay warmup stores through the serving TpuFutureMap and drains its
+        direct handoff; a plain FutureMap has no handoff to flush."""
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker.device = "cpu"
+        worker.num_drafts = 2
+        worker.num_verify_rows = 3
+        worker._dp_attention = False
+        policy = object.__new__(DecoderTpuCompilePolicy)
+        policy.b_bucketer = policy.t_bucketer = Bucketer("rows", [2])
+        policy.extend_bs = None
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                max_running_requests=2,
+                compile_policy=policy,
+                spec_algorithm=SpeculativeAlgorithm.DFLASH,
+                req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros((8, 4))),
+            )
+        )
+        with (
+            get_context().override_server_args(speculative_algorithm="DFLASH"),
+            patch("sglang.srt.speculative.spec_utils._use_torch_native", True),
+            patch.object(
+                base_spec_worker,
+                "flush_direct_handoff_tpu",
+                wraps=base_spec_worker.flush_direct_handoff_tpu,
+            ) as flush,
+        ):
+            worker._warmup_relay_and_results()
+        relay = flush.call_args.args[0]
+        self.assertIsInstance(relay, TpuFutureMap)
+        self.assertIsNone(relay.tpu_direct_handoff)
+        self.assertFalse(relay.need_topk)
+        self.assertEqual(relay.output_tokens_buf[0].item(), 0)
+        self.assertEqual(relay.new_seq_lens_buf[0].item(), 0)
 
     def test_filtered_accept_warmup_passes_unaliased_params(self):
         """Serving uploads each sampling param separately; a warmup passing one
@@ -1036,6 +1159,16 @@ class TestExperimentalEagle3(CustomTestCase):
             top_ks=None,
             rng_step=None,
         )
+
+    def test_fused_draft_restores_forward_context_on_error(self):
+        def fail(calls):
+            self.assertTrue(in_model_forward_active())
+            raise RuntimeError("draft failed")
+
+        drafter, _ = self._fused_drafter(fail)
+        with self.assertRaisesRegex(RuntimeError, "draft failed"):
+            self._run_fused(drafter)
+        self.assertFalse(in_model_forward_active())
 
     def test_fused_draft_runs_as_a_decode_program(self):
         """The fused draft guards on is_extend_in_batch; a stale True from the last
