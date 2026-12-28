@@ -76,23 +76,10 @@ def _owns_weights() -> bool:
     )
 
 
-def _reject_if_routed_experts_enabled() -> None:
-    from sglang_tpu.hooks.routed_experts_capture import (
-        is_routed_experts_capture_requested,
-        reject_megakernel_with_routed_experts,
-    )
-
-    if is_routed_experts_capture_requested():
-        reject_megakernel_with_routed_experts(
-            ("SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL",)
-        )
-
-
 def skip_k3_decoder_layers(original, num_hidden_layers: int, layer_fn, *args, **kwargs):
     """AROUND sglang.srt.models.kimi_k3.make_pp_layers."""
     if not _owns_weights():
         return original(num_hidden_layers, layer_fn, *args, **kwargs)
-    _reject_if_routed_experts_enabled()
     from sglang.srt.layers.utils import PPMissingLayer
 
     return original(
@@ -154,7 +141,6 @@ def attach_k3_megakernel(result: None, causal_lm: Any, *args, **kwargs) -> None:
     """AFTER KimiK3LinearForCausalLM.post_load_weights."""
     if not _enabled():
         return
-    _reject_if_routed_experts_enabled()
     from sglang_tpu.megakernels.k3_megakernel.ops import build_runtime
 
     if _owns_weights():
@@ -215,8 +201,6 @@ def _check_server_args(dsa: bool = False) -> None:
 
     schedule, parallel = get_schedule(), get_parallel()
     problems = []
-    if get_exec().features.enable_return_routed_experts:
-        problems.append("no --enable-return-routed-experts")
     if schedule.max_running_requests != 1:
         problems.append(
             f"--max-running-requests 1 (got {schedule.max_running_requests})"

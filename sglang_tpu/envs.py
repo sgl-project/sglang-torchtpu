@@ -25,6 +25,10 @@ __all__ = ["TpuEnvs", "envs"]
 EnvField._allow_set_name = True
 
 
+class _DecodeMegakernelEnvBool(EnvBool):
+    """Tag for whole-decoder TPU megakernel toggles that bypass per-layer MoE."""
+
+
 class TpuEnvs:
     # Parent-selected rendezvous port for the host-wide DP replica process group.
     SGLANG_TPU_DP_SESSION_PORT = EnvInt(None)
@@ -394,7 +398,7 @@ class TpuEnvs:
     # ..._CALL_ROWS rows each. With the context-parallel DSA, 16 rows is the largest
     # bucket that fits tpu7x's 64 MiB VMEM with 256-column dense tiles; steps with more
     # requests run on the model path (measured 2026-11-12).
-    SGLANG_TPU_GLM_FLASH_MEGAKERNEL = EnvBool(False)
+    SGLANG_TPU_GLM_FLASH_MEGAKERNEL = _DecodeMegakernelEnvBool(False)
     SGLANG_TPU_GLM_FLASH_MEGAKERNEL_MAX_LEN = EnvInt(None)
     SGLANG_TPU_GLM_FLASH_MEGAKERNEL_MAX_ROWS = EnvInt(16)
     SGLANG_TPU_GLM_FLASH_MEGAKERNEL_CALL_ROWS = EnvInt(32)
@@ -412,7 +416,7 @@ class TpuEnvs:
     SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING = EnvBool(False)
     # Kimi-K3: run decode steps and prefill chunks as one Pallas megakernel per step
     # (k3_megakernel); the kernel owns the weights, so this replaces sglang's path.
-    SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL = EnvBool(False)
+    SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL = _DecodeMegakernelEnvBool(False)
     # Kimi-K3 megakernel numeric relaxations (comma list, see k3_megakernel/config.py Relax);
     # empty = none: BF16 weights and f32 reduction wires (the default kernel options still
     # reorder some f32 sums). Each relaxation must pass the GSM8K / GPQA gates before use.
@@ -493,7 +497,7 @@ class TpuEnvs:
 
     # Muse Spark: whole-decoder Pallas megakernel for decode and DFlash target-verify
     # steps, with fp8 dense weight copies and an fp8 weight-only LM head.
-    SGLANG_TPU_MUSE_MEGAKERNEL = EnvBool(False)
+    SGLANG_TPU_MUSE_MEGAKERNEL = _DecodeMegakernelEnvBool(False)
     # Muse NVFP4: keep the BF16 experts of the first and last layers BF16, on fused-RS
     # or gmm_v2. By default they are quantized to FP8 on host at load, as are all
     # experts of a BF16 checkpoint. The Muse megakernel reads only fp4 or fp8 experts,
@@ -945,6 +949,14 @@ class TpuEnvs:
     def names(cls) -> list[str]:
         return sorted(
             name for name, field in vars(cls).items() if isinstance(field, EnvField)
+        )
+
+    @classmethod
+    def active_decode_megakernels(cls) -> list[str]:
+        return sorted(
+            name
+            for name, field in vars(cls).items()
+            if isinstance(field, _DecodeMegakernelEnvBool) and field.get()
         )
 
 

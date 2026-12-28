@@ -84,7 +84,7 @@ class TestK3MegakernelHooks(CustomTestCase):
             enable_mixed_chunk=False, chunked_prefill_size=1024, page_size=128,
             pp_size=1, dp_size=1, attn_cp_size=1, dcp_size=1, kv_cache_dtype="auto",
             attention_backend="pallas_tpu_mla", tpu_compile_bs=[1],
-            context_length=None, enable_return_routed_experts=False,
+            context_length=None,
         )  # fmt: skip
 
         def check(dsa=False, **kw):
@@ -92,7 +92,7 @@ class TestK3MegakernelHooks(CustomTestCase):
             bags = {
                 "get_schedule": a, "get_memory": a, "get_spec": a, "get_parallel": a,
                 "get_model": a,
-                "get_exec": SimpleNamespace(kernel=a, graph=a, features=a),
+                "get_exec": SimpleNamespace(kernel=a, graph=a),
             }  # fmt: skip
             with contextlib.ExitStack() as stack:
                 for name, bag in bags.items():
@@ -111,7 +111,6 @@ class TestK3MegakernelHooks(CustomTestCase):
             ({"chunked_prefill_size": -1}, "--chunked-prefill-size > 0"),
             ({"kv_cache_dtype": "fp8_e4m3"}, "bf16 KV cache"),
             ({"tpu_compile_bs": [1, 4]}, "TPU compile batch sizes"),
-            ({"enable_return_routed_experts": True}, "--enable-return-routed-experts"),
         ):
             with self.subTest(**kw), self.assertRaisesRegex(ValueError, needle):
                 check(**kw)

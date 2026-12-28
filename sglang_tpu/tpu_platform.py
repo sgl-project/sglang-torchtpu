@@ -235,11 +235,16 @@ def _validate_routed_experts_megakernel(server_args, previous):
     previous(server_args)
     cfg = _resolving_view(server_args)
     if cfg.device == "tpu" and cfg.enable_return_routed_experts:
-        from sglang_tpu.hooks.routed_experts_capture import (
-            reject_megakernel_with_routed_experts,
-        )
+        from sglang_tpu.envs import envs as tpu_envs
 
-        reject_megakernel_with_routed_experts()
+        enabled = tpu_envs.active_decode_megakernels()
+        if enabled:
+            names = ", ".join(enabled)
+            raise ValueError(
+                f"TPU megakernel ({names}) cannot be used with "
+                "--enable-return-routed-experts: megakernels bypass per-layer MoE "
+                "routing capture. Disable the megakernel for routing replay."
+            )
 
 
 @register_resolution_hook("handle_pd_disaggregation")

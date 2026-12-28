@@ -11,17 +11,10 @@ Remove when: core lets the platform choose where the device cache lives.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Any
 
 # Distinct from valid expert IDs (>= 0) and the bucket-padding sentinel (-1).
 UNCAPTURED_EXPERT_ID: int = -2
-
-TPU_MEGAKERNEL_ENVS: tuple[str, ...] = (
-    "SGLANG_TPU_MUSE_MEGAKERNEL",
-    "SGLANG_TPU_GLM_FLASH_MEGAKERNEL",
-    "SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL",
-)
 
 
 def device_cache_on_every_rank(*args, **kwargs):
@@ -32,34 +25,6 @@ def skip_readback_without_host_cache(original, capturer, *args, **kwargs):
     if not capturer.has_host_cache and not capturer.is_pipelined:
         return None
     return original(capturer, *args, **kwargs)
-
-
-def is_routed_experts_capture_requested() -> bool:
-    """Return whether routed-experts capture is active or configured."""
-    from sglang.srt.runtime_context import get_context, get_exec
-    from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
-
-    if get_global_experts_capturer() is not None:
-        return True
-    if get_context().is_config_namespace_published("exec"):
-        return bool(get_exec().features.enable_return_routed_experts)
-    return False
-
-
-def reject_megakernel_with_routed_experts(
-    env_names: Sequence[str] = TPU_MEGAKERNEL_ENVS,
-) -> None:
-    """Raise ValueError when any listed TPU megakernel env var is enabled."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    enabled = [name for name in env_names if getattr(tpu_envs, name).get()]
-    if enabled:
-        names = ", ".join(enabled)
-        raise ValueError(
-            f"TPU megakernel ({names}) cannot be used with "
-            "--enable-return-routed-experts: megakernels bypass per-layer MoE "
-            "routing capture. Disable the megakernel for routing replay."
-        )
 
 
 def expected_routed_moe_layers(

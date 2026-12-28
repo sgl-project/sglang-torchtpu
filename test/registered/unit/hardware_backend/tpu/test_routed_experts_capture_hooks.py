@@ -21,18 +21,13 @@ from sglang_tpu import tpu_platform
 from sglang_tpu.compilation import decoder_compile_policy
 from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.hooks import glm_flash_megakernel, k3_megakernel
 from sglang_tpu.hooks.routed_experts_capture import (
-    TPU_MEGAKERNEL_ENVS,
     UNCAPTURED_EXPERT_ID,
     expected_routed_moe_layers,
-    is_routed_experts_capture_requested,
-    reject_megakernel_with_routed_experts,
     seed_routed_experts_sentinel,
     skip_readback_without_host_cache,
     verify_routed_experts_captured,
 )
-from sglang_tpu.models import muse_spark
 
 
 def _fake_fused_moe(layer_id: int) -> FusedMoE:
@@ -100,50 +95,41 @@ class TestRoutedExpertsCaptureHooks(CustomTestCase):
 
 
 class TestMegakernelRejection(CustomTestCase):
-    def _with_megakernel_flags(self, enabled_names: tuple[str, ...]):
-        return [
-            mock.patch.object(
-                getattr(tpu_envs, name), "get", return_value=name in enabled_names
-            )
-            for name in TPU_MEGAKERNEL_ENVS
+    @parameterized.expand(
+        [
+            ("glm_flash", "SGLANG_TPU_GLM_FLASH_MEGAKERNEL"),
+            ("k3_decode", "SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL"),
+            ("muse", "SGLANG_TPU_MUSE_MEGAKERNEL"),
         ]
+    )
+    def test_active_decode_megakernels_reports_each_tagged_flag(self, _, env_name):
+        with (
+            tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.override(False),
+            tpu_envs.SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL.override(False),
+            tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.override(False),
+            getattr(tpu_envs, env_name).override(True),
+        ):
+            self.assertEqual(tpu_envs.active_decode_megakernels(), [env_name])
 
-    @parameterized.expand([(name,) for name in TPU_MEGAKERNEL_ENVS])
-    def test_reject_each_megakernel_individually(self, env_name):
-        patches = self._with_megakernel_flags((env_name,))
-        for p in patches:
-            p.start()
-        try:
-            with self.assertRaisesRegex(
-                ValueError, f"{env_name}.*--enable-return-routed-experts"
-            ):
-                reject_megakernel_with_routed_experts()
-        finally:
-            for p in reversed(patches):
-                p.stop()
+    def test_active_decode_megakernels_combines_multiple_and_ignores_non_decode(self):
+        with (
+            tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.override(False),
+            tpu_envs.SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL.override(False),
+            tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.override(False),
+            tpu_envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.override(True),
+        ):
+            self.assertEqual(tpu_envs.active_decode_megakernels(), [])
 
-    def test_reject_multiple_megakernels_and_allow_when_all_off(self):
-        patches = self._with_megakernel_flags(TPU_MEGAKERNEL_ENVS[:2])
-        for p in patches:
-            p.start()
-        try:
-            with self.assertRaisesRegex(
-                ValueError,
-                f"{TPU_MEGAKERNEL_ENVS[0]}, {TPU_MEGAKERNEL_ENVS[1]}",
-            ):
-                reject_megakernel_with_routed_experts()
-        finally:
-            for p in reversed(patches):
-                p.stop()
-
-        off_patches = self._with_megakernel_flags(())
-        for p in off_patches:
-            p.start()
-        try:
-            reject_megakernel_with_routed_experts()
-        finally:
-            for p in reversed(off_patches):
-                p.stop()
+        with (
+            tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.override(True),
+            tpu_envs.SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL.override(False),
+            tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.override(True),
+            tpu_envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.override(True),
+        ):
+            self.assertEqual(
+                tpu_envs.active_decode_megakernels(),
+                ["SGLANG_TPU_GLM_FLASH_MEGAKERNEL", "SGLANG_TPU_MUSE_MEGAKERNEL"],
+            )
 
     @parameterized.expand(
         [
@@ -160,140 +146,21 @@ class TestMegakernelRejection(CustomTestCase):
             device=device, enable_return_routed_experts=return_routed
         )
         previous = mock.Mock()
-        patches = self._with_megakernel_flags(
-            ("SGLANG_TPU_MUSE_MEGAKERNEL",) if mk_enabled else ()
-        )
-        with mock.patch.object(tpu_platform, "_resolving_view", return_value=cfg):
-            for p in patches:
-                p.start()
-            try:
-                if should_raise:
-                    with self.assertRaisesRegex(
-                        ValueError, "SGLANG_TPU_MUSE_MEGAKERNEL"
-                    ):
-                        tpu_platform._validate_routed_experts_megakernel(
-                            object(), previous
-                        )
-                else:
+        with (
+            mock.patch.object(tpu_platform, "_resolving_view", return_value=cfg),
+            tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.override(False),
+            tpu_envs.SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL.override(False),
+            tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.override(mk_enabled),
+        ):
+            if should_raise:
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "SGLANG_TPU_MUSE_MEGAKERNEL.*--enable-return-routed-experts",
+                ):
                     tpu_platform._validate_routed_experts_megakernel(object(), previous)
-            finally:
-                for p in reversed(patches):
-                    p.stop()
+            else:
+                tpu_platform._validate_routed_experts_megakernel(object(), previous)
         previous.assert_called_once()
-
-    def test_is_routed_experts_capture_requested(self):
-        cases = (
-            (object(), True, False, True),
-            (None, True, True, True),
-            (None, True, False, False),
-            (None, False, True, False),
-        )
-        for capturer, exec_published, flag_value, expected in cases:
-            ctx = types.SimpleNamespace(
-                is_config_namespace_published=lambda name, pub=exec_published: (
-                    name == "exec" and pub
-                )
-            )
-            exec_ctx = types.SimpleNamespace(
-                features=types.SimpleNamespace(enable_return_routed_experts=flag_value)
-            )
-            with (
-                self.subTest(
-                    capturer=capturer is not None,
-                    exec_published=exec_published,
-                    flag_value=flag_value,
-                ),
-                mock.patch(
-                    "sglang.srt.state_capturer.routed_experts.get_global_experts_capturer",
-                    return_value=capturer,
-                ),
-                mock.patch("sglang.srt.runtime_context.get_context", return_value=ctx),
-                mock.patch(
-                    "sglang.srt.runtime_context.get_exec", return_value=exec_ctx
-                ),
-            ):
-                self.assertEqual(is_routed_experts_capture_requested(), expected)
-
-    def test_glm_flash_megakernel_hook_rejects_routed_experts(self):
-        from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
-        from sglang_tpu.megakernels.glm_flash_megakernel import ops as glm_ops
-
-        model = Glm5NextForConditionalGeneration.__new__(
-            Glm5NextForConditionalGeneration
-        )
-        runner = types.SimpleNamespace(model=model, model_runner=mock.Mock())
-        ctx = types.SimpleNamespace(is_config_namespace_published=lambda n: n == "exec")
-        exec_ctx = types.SimpleNamespace(
-            features=types.SimpleNamespace(enable_return_routed_experts=True)
-        )
-        with (
-            mock.patch.object(glm_ops, "enabled", return_value=True),
-            mock.patch.object(
-                tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL, "get", return_value=True
-            ),
-            mock.patch("sglang.srt.runtime_context.get_context", return_value=ctx),
-            mock.patch("sglang.srt.runtime_context.get_exec", return_value=exec_ctx),
-            mock.patch(
-                "sglang.srt.state_capturer.routed_experts.get_global_experts_capturer",
-                return_value=None,
-            ),
-        ):
-            with self.assertRaisesRegex(ValueError, "SGLANG_TPU_GLM_FLASH_MEGAKERNEL"):
-                glm_flash_megakernel.route_glm_flash_megakernel(None, runner)
-
-    def test_k3_megakernel_hooks_reject_routed_experts(self):
-        ctx = types.SimpleNamespace(is_config_namespace_published=lambda n: n == "exec")
-        exec_ctx = types.SimpleNamespace(
-            features=types.SimpleNamespace(enable_return_routed_experts=False)
-        )
-        with (
-            mock.patch.object(k3_megakernel, "_enabled", return_value=True),
-            mock.patch.object(k3_megakernel, "_owns_weights", return_value=True),
-            mock.patch.object(
-                tpu_envs.SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL,
-                "get",
-                return_value=True,
-            ),
-            mock.patch("sglang.srt.runtime_context.get_context", return_value=ctx),
-            mock.patch("sglang.srt.runtime_context.get_exec", return_value=exec_ctx),
-            mock.patch(
-                "sglang.srt.state_capturer.routed_experts.get_global_experts_capturer",
-                return_value=object(),
-            ),
-        ):
-            with self.assertRaisesRegex(
-                ValueError, "SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL"
-            ):
-                k3_megakernel.skip_k3_decoder_layers(
-                    lambda *a, **k: None, 2, lambda i, p: None
-                )
-            with self.assertRaisesRegex(
-                ValueError, "SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL"
-            ):
-                k3_megakernel.attach_k3_megakernel(None, mock.Mock())
-
-    def test_muse_spark_precompile_rejects_routed_experts(self):
-        model = muse_spark.MuseSparkForConditionalGeneration.__new__(
-            muse_spark.MuseSparkForConditionalGeneration
-        )
-        model._megakernel_enabled = True
-        ctx = types.SimpleNamespace(is_config_namespace_published=lambda n: n == "exec")
-        exec_ctx = types.SimpleNamespace(
-            features=types.SimpleNamespace(enable_return_routed_experts=True)
-        )
-        with (
-            mock.patch.object(
-                tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL, "get", return_value=True
-            ),
-            mock.patch("sglang.srt.runtime_context.get_context", return_value=ctx),
-            mock.patch("sglang.srt.runtime_context.get_exec", return_value=exec_ctx),
-            mock.patch(
-                "sglang.srt.state_capturer.routed_experts.get_global_experts_capturer",
-                return_value=None,
-            ),
-        ):
-            with self.assertRaisesRegex(ValueError, "SGLANG_TPU_MUSE_MEGAKERNEL"):
-                model.precompile_kernels_after_loading()
 
 
 class TestExpectedRoutedMoeLayers(CustomTestCase):
