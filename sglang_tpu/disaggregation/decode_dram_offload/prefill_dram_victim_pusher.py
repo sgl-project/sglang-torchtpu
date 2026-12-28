@@ -13,6 +13,12 @@ holds the path up to it. A later push to that decode leaves out the longest
 such prefix (VICTIM_TAIL_PUSH): shared prefixes and grown sessions are not
 sent again. A decode that no longer holds the prefix declines; the prefill
 forgets it there, so the session's next push is whole.
+
+The decode declines such a tail push before it starts any read, on every one
+of its ranks, and it has taken the push off its channel by then: nothing can
+read the registered pages any more. Once every prefill rank holds that answer
+the push is retired in that step, without waiting for its registrations,
+which raiden cannot withdraw and reports only at the transfer deadline.
 """
 
 from __future__ import annotations
@@ -146,6 +152,9 @@ class PrefillDramVictimPusher:
                 "tail_pushes",
                 "tail_pages_skipped",
                 "prefix_missing",
+                # Declined tail pushes retired before their registrations
+                # settled: the decode had started no read.
+                "retired_unread",
             ),
             0,
         )
@@ -219,6 +228,9 @@ class PrefillDramVictimPusher:
     def retire_settled_pushes(self) -> None:
         """Retire the pushes whose outcome every rank has."""
         if not self._pushes:
+            # Abandoned registrations are still reported by the transport.
+            if self._channel.has_abandoned_host_reads() is True:
+                self._channel.drain_host_reads()
             return
         self._channel.drain_host_reads()
         now = time.monotonic()
@@ -262,6 +274,13 @@ class PrefillDramVictimPusher:
                     prefix_missing=bool(missing),
                     no_reply=bool(no_reply),
                 )
+            elif missing:
+                # Every rank holds the decode's decline for a missing prefix,
+                # which it sends before any of its ranks starts a read: no
+                # read of the registered pages can come any more.
+                self.stats["declined"] += 1
+                self.stats["retired_unread"] += 1
+                self._finish_push(push, stored=False, prefix_missing=True, unread=True)
 
     def _finish_push(
         self,
@@ -270,8 +289,15 @@ class PrefillDramVictimPusher:
         stored: bool,
         prefix_missing: bool = False,
         no_reply: bool = False,
+        unread: bool = False,
     ) -> None:
-        self._channel.forget_host_reads(push.read_ids)
+        """``unread``: retired on the decode's answer alone, while the
+        transport may not have reported the registrations yet."""
+        if unread:
+            # The channel drops their records when the transport reports them.
+            self._channel.abandon_host_reads(push.read_ids)
+        else:
+            self._channel.forget_host_reads(push.read_ids)
         del self._pushes[push.seq]
         unlock_host_path(self._cache, push.locks)
         self._channel.forget_victim(push.seq)

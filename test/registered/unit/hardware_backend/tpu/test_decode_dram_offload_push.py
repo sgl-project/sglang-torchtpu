@@ -934,8 +934,8 @@ class TestEvictionWalkSkipsDeletedLeaves(CustomTestCase):
         )
 
 
-class TestPrefillTailPushes(CustomTestCase):
-    """A session whose prefix its decode holds is pushed without that prefix."""
+class TailPushFixture:
+    """A prefill whose session ``a`` is host-only and routed to one decode."""
 
     def setUp(self):
         self.cache, self.allocator = full_cache(host_capacity=32)
@@ -972,6 +972,10 @@ class TestPrefillTailPushes(CustomTestCase):
         insert_tokens(self.cache, self.allocator, self.a2)
         self.pusher.note_decode_of(pushed_req(room=2, tokens=self.a2), recalled=False)
         self.cache.evict(EvictParams(num_tokens=16))
+
+
+class TestPrefillTailPushes(TailPushFixture, CustomTestCase):
+    """A session whose prefix its decode holds is pushed without that prefix."""
 
     def test_grown_session_is_pushed_without_the_prefix_its_decode_stored(self):
         first = self._push()
@@ -1022,6 +1026,118 @@ class TestPrefillTailPushes(CustomTestCase):
         while leaf.children:
             leaf = next(iter(leaf.children.values()))
         self.assertEqual(self.pusher._held_prefix_pages(leaf, self.decode, 12), 0)
+
+
+class TestDeclinedTailPushIsRetiredAtOnce(TailPushFixture, CustomTestCase):
+    """The decode declines a tail push whose prefix it lost before any of its
+    ranks starts a read. The prefill then retires the push in the step every
+    rank has that answer, instead of waiting for the native registrations,
+    which raiden reports only at the transfer deadline."""
+
+    def _declined_tail_push(self):
+        """A tail push the decode declined for a missing prefix; the native
+        registration of its pages has not reported."""
+        self._settle(self._push(), stored=True)
+        self._grow()
+        sent = self._push()
+        self.assertEqual(sent["first_page"], 8)
+        self.replies[sent["seq"]] = False
+        self.missing.add(sent["seq"])
+        return sent, list(self.pusher._pushes[sent["seq"]].read_ids)
+
+    def _evict_what_is_unlocked(self, tokens):
+        """Host tokens of ``tokens`` left after evicting all that can go."""
+        for _ in range(3):
+            self.cache.evict_host(32, FULL)
+        return host_hit(self.cache, tokens)
+
+    def test_decline_frees_the_slot_and_the_host_locks_in_the_same_step(self):
+        sent, read_ids = self._declined_tail_push()
+        # While the push is in flight its whole path is host-locked.
+        self.assertEqual(self._evict_what_is_unlocked(self.a2), 12)
+        self.pusher.retire_settled_pushes()
+        self.assertFalse(self.pusher.has_pushes_in_flight())
+        self.assertEqual(self.pusher._pushes, {})
+        self.assertEqual(self.pusher.stats["declined"], 1)
+        self.assertEqual(self.pusher.stats["retired_unread"], 1)
+        self.assertEqual(self.pusher.stats["prefix_missing"], 1)
+        # The registrations are let go of, not forgotten: the transport has
+        # not reported them, and forgetting a live transfer is an error.
+        self.assertEqual(self.mgr.abandoned, read_ids)
+        self.mgr.forget_victim.assert_called_with(sent["seq"])
+        # The session's host pages are evictable again at once.
+        self.assertEqual(self._evict_what_is_unlocked(self.a2), 0)
+
+    def test_retired_session_is_pushed_whole_by_the_next_selection(self):
+        self._declined_tail_push()
+        self.pusher.retire_settled_pushes()
+        again = self._push()
+        self.assertEqual(again["first_page"], 0)
+        self.assertEqual(len(again["blocks"]), 12)
+        self.assertEqual(self.pusher.stats["retired_unread"], 1)
+
+    def test_stored_push_still_waits_for_its_registration(self):
+        sent = self._push()
+        self.replies[sent["seq"]] = True
+        self.pusher.retire_settled_pushes()
+        self.assertTrue(self.pusher.has_pushes_in_flight())
+        self.assertEqual(self._evict_what_is_unlocked(self.a), 8)
+        self.assertEqual(self.mgr.abandoned, [])
+        self.host.transfer.complete("sent")
+        self.pusher.retire_settled_pushes()
+        self.assertEqual(self.pusher.stats["stored"], 1)
+        self.assertEqual(self.pusher.stats["retired_unread"], 0)
+
+    def test_decline_that_does_not_prove_an_unread_push_waits_as_before(self):
+        """Only the missing-prefix answer is sent before any read: any other
+        decline may follow a read, so its registration must settle first."""
+        self._settle(self._push(), stored=True)
+        self._grow()
+        sent = self._push()
+        self.replies[sent["seq"]] = False
+        self.pusher.retire_settled_pushes()
+        self.assertTrue(self.pusher.has_pushes_in_flight())
+        self.assertEqual(self._evict_what_is_unlocked(self.a2), 12)
+        self.host.transfer.complete("failed")
+        self.pusher.retire_settled_pushes()
+        self.assertFalse(self.pusher.has_pushes_in_flight())
+        self.assertEqual(self.pusher.stats["retired_unread"], 0)
+
+    def test_push_waits_until_every_rank_has_the_decline(self):
+        """A rank whose answer is late keeps the push in flight on all."""
+        self._declined_tail_push()
+        reduce = self.pusher._lockstep.reduce
+
+        def another_rank_has_no_answer(rows, op):
+            return [[0] * len(row) for row in reduce(rows, op)]
+
+        with patch.object(
+            self.pusher._lockstep, "reduce", side_effect=another_rank_has_no_answer
+        ):
+            self.pusher.retire_settled_pushes()
+        self.assertTrue(self.pusher.has_pushes_in_flight())
+        self.assertEqual(self.mgr.abandoned, [])
+        self.pusher.retire_settled_pushes()
+        self.assertFalse(self.pusher.has_pushes_in_flight())
+
+    def test_rank_that_failed_makes_every_rank_treat_the_push_as_declined(self):
+        sent = self._push()
+        self.replies[sent["seq"]] = True
+        self.host.transfer.complete("sent")
+        reduce = self.pusher._lockstep.reduce
+
+        def another_rank_failed(rows, op):
+            # [settled, stored, prefix missing, no reply] of each push.
+            return [[row[0], 0, *row[2:]] for row in reduce(rows, op)]
+
+        with patch.object(
+            self.pusher._lockstep, "reduce", side_effect=another_rank_failed
+        ):
+            self.pusher.retire_settled_pushes()
+        self.assertEqual(self.pusher.stats["declined"], 1)
+        self.assertEqual(self.pusher.stats["stored"], 0)
+        leaf = root_node(self.cache, self.a[0])
+        self.assertEqual(self.pusher._held_prefix_pages(leaf, self.decode, 8), 0)
 
 
 class TestDecodeTailLandings(DecodeReceiverFixture, CustomTestCase):
