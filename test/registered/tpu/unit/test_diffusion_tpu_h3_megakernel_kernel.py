@@ -2188,7 +2188,13 @@ class TestOp(CustomTestCase):
                 calls = []
 
                 def sharded(
-                    mesh, config, tiling, margin, interpret=False, options=None
+                    mesh,
+                    config,
+                    tiling,
+                    margin,
+                    interpret=False,
+                    options=None,
+                    **kwargs,
                 ):
                     calls.append((tiling, dict(options)))
                     return lambda *tensors: None

@@ -333,9 +333,15 @@ def _image_errors(case: str, vouch: bool, bugs: list[str]) -> dict:
         return real_plain(mesh, config, tiling, interpret, options)
 
     def vouched(
-        mesh, config, tiling, margin, interpret_=False, options=op.STACK_KWARGS
+        mesh,
+        config,
+        tiling,
+        margin,
+        interpret_=False,
+        options=op.STACK_KWARGS,
+        **kwargs,
     ):
-        return real_vouched(mesh, config, tiling, margin, interpret, options)
+        return real_vouched(mesh, config, tiling, margin, interpret, options, **kwargs)
 
     exporter = types.ModuleType("sglang_tpu.pallas_jax_op")
     exporter.cpu_export_jax_op = export

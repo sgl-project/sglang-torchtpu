@@ -1059,6 +1059,7 @@ class TestShardWithKernelLevers(CustomTestCase):
                     plain = dict(
                         structured=True,
                         vouch_margin=margin,
+                        sum_vouch_margin=stack_op.SUM_VOUCH_MARGIN,
                         levers=frozenset(),
                         tiling_overrides=(),
                         span_q_tiles=False,

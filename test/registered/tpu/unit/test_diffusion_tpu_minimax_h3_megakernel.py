@@ -2144,6 +2144,7 @@ class TestMegakernelOptions(CustomTestCase):
                         dict(
                             structured=True,
                             vouch_margin=hook.VOUCH_MARGIN,
+                            sum_vouch_margin=op.SUM_VOUCH_MARGIN,
                             levers=frozenset(levers),
                             tiling_overrides=bounds_,
                             span_q_tiles=False,
@@ -2716,9 +2717,15 @@ def _served_small_errors(heads: int | None = None) -> dict:
         return real_plain(mesh, config, tiling, interpret, options)
 
     def vouched(
-        mesh, config, tiling, margin, interpret_=False, options=op.STACK_KWARGS
+        mesh,
+        config,
+        tiling,
+        margin,
+        interpret_=False,
+        options=op.STACK_KWARGS,
+        **kwargs,
     ):
-        return real_vouched(mesh, config, tiling, margin, interpret, options)
+        return real_vouched(mesh, config, tiling, margin, interpret, options, **kwargs)
 
     exporter = types.ModuleType("sglang_tpu.pallas_jax_op")
     exporter.cpu_export_jax_op = export

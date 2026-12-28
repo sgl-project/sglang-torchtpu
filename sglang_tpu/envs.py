@@ -239,6 +239,12 @@ class TpuEnvs:
     # max: rounding moves with them (a failed step still recomputes with the
     # proven layers only). Without SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH: a no-op.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH = EnvBool(False)
+    # SUM_VOUCH_MARGIN (with SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH): finite
+    # margin >= 0 (log2 units) inside [2^-60, 2^104] a head's row sums must
+    # stay to be tried at a fixed max on the next step (default 8.0, i.e.
+    # [2^-52, 2^96]). Affects only next-step vouching, never the [2^-60, 2^104]
+    # correctness check; values > 82 leave the window empty (0 heads vouched).
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH_MARGIN = EnvFloat(8.0)
     # H3 megakernel, MiniMax-H3-Image servers only (a video server warns and
     # ignores it): phase B query tiles of 2, 4 or 8 devices' rows when a
     # request's rows a device are few (1K and 2K: 2,560 for 640 a device; 4K's

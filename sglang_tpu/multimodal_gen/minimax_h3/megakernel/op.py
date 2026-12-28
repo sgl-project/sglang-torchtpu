@@ -28,6 +28,7 @@ two cannot disagree.
 import dataclasses
 import functools
 import inspect
+import math
 import re
 import types
 from collections.abc import Mapping
@@ -643,6 +644,16 @@ def local_stack(
     )
 
 
+def _check_sum_vouch_margin(margin: float) -> float:
+    """A finite, non-negative ``sum_vouch`` margin (log2 units), ``-0.0`` as ``0.0``."""
+    value = float(margin)
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(
+            f"sum_vouch_margin must be a finite number >= 0; got {margin!r}"
+        )
+    return 0.0 if value == 0.0 else value
+
+
 def local_vouched_stack(
     x,
     onehot,
@@ -659,6 +670,7 @@ def local_vouched_stack(
     margin: float,
     interpret=False,
     options: Mapping = STACK_KWARGS,
+    sum_vouch_margin: float = SUM_VOUCH_MARGIN,
 ):
     """One device's call of a step that also tries ``vouch``'s heads at a
     fixed max: ``local_stack``'s kernel call (``options``), with
@@ -707,12 +719,13 @@ def local_vouched_stack(
     options = dict(options, return_peaks=True)
     # sum_vouch (options' sum_bounds): the peaks are the heads' fixed-max row
     # sums; a head is inside while they stay in kernel.sum_safe_heads' window,
-    # and tried next while they stay SUM_VOUCH_MARGIN inside it.
+    # and tried next while they stay sum_vouch_margin inside it.
+    sum_margin = _check_sum_vouch_margin(sum_vouch_margin)
     sums = bool(options.get("sum_bounds"))
 
     def safe(peaks, next_step=False):
         if sums:
-            return kernel.sum_safe_heads(peaks, SUM_VOUCH_MARGIN if next_step else 0.0)
+            return kernel.sum_safe_heads(peaks, sum_margin if next_step else 0.0)
         return kernel.safe_heads(peaks, margin if next_step else 1.0)
 
     def attempt(carry):
@@ -809,6 +822,7 @@ def sharded_vouched_stack(
     margin: float,
     interpret=False,
     options: Mapping = STACK_KWARGS,
+    sum_vouch_margin: float = SUM_VOUCH_MARGIN,
 ):
     """``local_vouched_stack`` under ``shard_map`` over ``mesh``'s ``"sp"``
     axis."""
@@ -822,6 +836,7 @@ def sharded_vouched_stack(
             margin=margin,
             interpret=interpret,
             options=options,
+            sum_vouch_margin=sum_vouch_margin,
         ),
         mesh=mesh,
         in_specs=in_specs,
@@ -839,10 +854,15 @@ def op_name(
     tiled: bool = False,
     span_q_tiles: bool = False,
     trace: int = 0,
+    sum_vouch_margin: float = SUM_VOUCH_MARGIN,
 ) -> str:
+    sum_margin = _check_sum_vouch_margin(sum_vouch_margin)
     name = f"sglang_tpu_pallas::minimax_h3_stack_sp{devices}_L{config.layers}"
     name += ("_vouch" if vouched else "") + ("_structured" if structured else "")
     name += "".join(f"_{lever}" for lever in sorted(levers))
+    if sum_margin != SUM_VOUCH_MARGIN:
+        tag = f"{sum_margin!r}".replace(".", "d").replace("+", "p").replace("-", "m")
+        name += f"_svm{tag}"
     name += ("_tiled" if tiled else "") + ("_span_q" if span_q_tiles else "")
     return name + (f"_trace{trace}" if trace else "")
 
@@ -891,6 +911,7 @@ def stack_function(
     overrides=(),
     span_q_tiles: bool = False,
     trace: int = 0,
+    sum_vouch_margin: float = SUM_VOUCH_MARGIN,
 ):
     """The op's JAX function over ``mesh``: one ``sharded_stack`` program (or
     ``sharded_vouched_stack`` with ``margin``) per row count, and with
@@ -905,7 +926,14 @@ def stack_function(
         options = traced(plan.options, trace)
         if margin is None:
             return sharded_stack(mesh, config, plan.tiling, options=options)
-        return sharded_vouched_stack(mesh, config, plan.tiling, margin, options=options)
+        return sharded_vouched_stack(
+            mesh,
+            config,
+            plan.tiling,
+            margin,
+            options=options,
+            sum_vouch_margin=sum_vouch_margin,
+        )
 
     def stack(*args):
         structure = args[-1] if structured else None
@@ -927,6 +955,7 @@ def build_stack_op(
     tiling_overrides=(),
     span_q_tiles: bool = False,
     trace: int = 0,
+    sum_vouch_margin: float = SUM_VOUCH_MARGIN,
 ):
     """Register the torch op; call on every rank, after distributed init.
 
@@ -945,6 +974,7 @@ def build_stack_op(
     """
     # At registration (server start), before any call is traced.
     check_levers(levers)
+    sum_vouch_margin = _check_sum_vouch_margin(sum_vouch_margin)
     vouched = vouch_margin is not None
     levers = effective_levers(levers, vouched) if structured else frozenset()
     overrides = tuple(tiling_overrides) if structured else ()
@@ -967,6 +997,7 @@ def build_stack_op(
             tiled=bool(overrides),
             span_q_tiles=span_q_tiles,
             trace=trace,
+            sum_vouch_margin=sum_vouch_margin,
         ),
         stack_function(
             mesh,
@@ -979,6 +1010,7 @@ def build_stack_op(
             overrides=overrides,
             span_q_tiles=span_q_tiles,
             trace=trace,
+            sum_vouch_margin=sum_vouch_margin,
         ),
         mesh=mesh,
         # The static structure is a static argument: no partition.

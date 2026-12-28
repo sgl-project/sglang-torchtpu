@@ -864,6 +864,95 @@ class TestSumVouchedStep(CustomTestCase):
                     self.assertEqual(mine.tobytes(), theirs.tobytes())
                 self.assertTrue(own[1].any())
 
+    def test_sum_vouch_margin_narrows_next_heads_only(self):
+        # sum_vouch_margin narrows only the next step's vouched heads; the
+        # current step's certificate stays the full [2^-60, 2^104] window.
+        config, _, operands, weights, _, _ = _case(1)
+        peaks = np.zeros((config.layers, 2, 8, mk.TABLE_LANES), dtype=np.float32)
+        # Layer 1 (unproven): head 0 in [-36, 80], head 1 hi=2^90 and head 2
+        # lo=2^-45 (in [-52, 96], out of [-36, 80]), head 3 hi=2^105 (out).
+        peaks[1, 0, 0, :4] = [2.0**70, 2.0**90, 2.0**10, 2.0**105]
+        peaks[1, 1, 0, :4] = [2.0**10, 2.0**10, 2.0**45, 2.0**10]
+        peaks_j = jnp.asarray(peaks)
+        proven = jnp.asarray([True, False, True])
+
+        def stack(x, named, tables, onehot, cos, sin, used, **kwargs):
+            return x, peaks_j
+
+        def run(tried_l1, sum_margin):
+            vouch = np.zeros((config.layers, config.heads), dtype=np.int32)
+            vouch[1, :4] = tried_l1
+            with (
+                patch.object(op.kernel, "stack", stack),
+                patch.object(op.kernel, "fixed_max_layers", return_value=proven),
+            ):
+                _, nxt, tally = op.local_vouched_stack(
+                    *operands,
+                    jnp.asarray(vouch),
+                    jnp.zeros(2, jnp.int32),
+                    *_weight_list(weights),
+                    config=config,
+                    tiling=kt._TILING,
+                    axis=None,
+                    margin=_MARGIN,
+                    options=dict(op.STACK_KWARGS, sum_bounds=True),
+                    sum_vouch_margin=sum_margin,
+                )
+            return np.asarray(nxt)[1].tolist(), np.asarray(tally).tolist()
+
+        self.assertEqual(run([1, 1, 1, 0], 8.0), ([1, 1, 1, 0], [0, 3]))
+        self.assertEqual(run([1, 1, 1, 0], 24.0), ([1, 0, 0, 0], [0, 3]))
+        self.assertEqual(run([1, 1, 1, 0], 82.0), ([0, 0, 0, 0], [0, 3]))
+        self.assertEqual(run([1, 1, 1, 0], 100.0), ([0, 0, 0, 0], [0, 3]))
+        self.assertEqual(run([1, 1, 1, 1], 0.0), ([1, 1, 1, 0], [1, 0]))
+        self.assertEqual(run([1, 1, 1, 1], 24.0), ([1, 0, 0, 0], [1, 0]))
+
+        # op_name stays unchanged at the default and gets a distinct, valid
+        # identifier suffix otherwise (-0.0 normalized to 0.0).
+        base = op.op_name(config, 8, structured=True, vouched=True)
+        self.assertEqual(
+            op.op_name(config, 8, structured=True, vouched=True, sum_vouch_margin=8.0),
+            base,
+        )
+        n24 = op.op_name(
+            config, 8, structured=True, vouched=True, sum_vouch_margin=24.0
+        )
+        n12 = op.op_name(
+            config, 8, structured=True, vouched=True, sum_vouch_margin=12.5
+        )
+        self.assertEqual(len({base, n24, n12}), 3)
+        for name in (n24, n12):
+            self.assertTrue(name.split("::", 1)[1].isidentifier(), name)
+        self.assertEqual(
+            op.op_name(config, 8, sum_vouch_margin=-0.0),
+            op.op_name(config, 8, sum_vouch_margin=0.0),
+        )
+
+        # Env option, validation, and hook._op_for keying/forwarding.
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import hook
+
+        flag = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH_MARGIN
+        self.assertEqual(hook.Options().sum_vouch_margin, op.SUM_VOUCH_MARGIN)
+        for bad in (-1.0, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    run([0, 0, 0, 0], bad)
+                with flag.override(bad), self.assertRaises(ValueError):
+                    hook.read_options()
+        with (
+            flag.override(24.0),
+            patch.dict(hook._OPS, clear=True),
+            patch.object(op, "build_stack_op", side_effect=lambda *a, **k: k) as build,
+        ):
+            opts = hook.read_options()
+            self.assertEqual(opts.sum_vouch_margin, 24.0)
+            self.assertEqual(hook._op_for(config, 8, opts)["sum_vouch_margin"], 24.0)
+            self.assertEqual(
+                hook._op_for(config, 8, hook.Options())["sum_vouch_margin"], 8.0
+            )
+            self.assertEqual(build.call_count, 2)
+
     def test_two_devices(self):
         code = """
             print(json.dumps(t._served_sum_checks(2, races=True)))
