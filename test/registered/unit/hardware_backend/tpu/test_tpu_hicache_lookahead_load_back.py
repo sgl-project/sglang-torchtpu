@@ -2171,6 +2171,13 @@ class TestHiCacheReadinessDeferGate:
             assert stats.defer_no_ack_start_miss == 1
             assert stats.defer_start_miss_quota == 1
 
+            # 3. At max_inflight (2), skips starting a new head load, increments
+            # defer_start_miss_inflight_cap, and defers on the in-flight acks.
+            ctrl.ack_load_queue.extend([object(), object()])
+            assert adder_no_chunk.should_defer(req) is True
+            assert stats.defer_start_miss_inflight_cap == 1
+            assert stats.defer_inflight == 1
+
 
 if __name__ == "__main__":
     unittest.main()

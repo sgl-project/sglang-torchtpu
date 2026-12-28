@@ -1187,7 +1187,7 @@ def make_defer_prefill_adder_class(adder_cls: type) -> type:
                         )
                         stats.defer_cold_start += 1
                         return True
-                elif inflight_acks == 0:
+                else:
                     stats.defer_start_miss_inflight_cap += 1
                 if inflight_acks > 0:
                     if start_step is None:

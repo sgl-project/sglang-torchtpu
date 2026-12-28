@@ -49,6 +49,7 @@ class TpuSchedulerExtension(SchedulerExtension):
         self.chunk_spread = None
         self.chunked_prefill_size = None
         self.cached_prefix: dict[str, int] = {}
+        self._warned_defer_with_chunk_cost = False
 
     # ------------------------------------------------------------------
     # Overlap relay, result readback and KV page lifetime
@@ -260,9 +261,9 @@ class TpuSchedulerExtension(SchedulerExtension):
     def prefill_adder_options(
         self, adder_cls, *, waiting_queue, chunked_req, mbs, last_mbs, tree_cache
     ):
-        if self.chunk_cost is None:
-            from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import envs as tpu_envs
 
+        if self.chunk_cost is None:
             if tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK.get():
                 from sglang_tpu.hooks.hicache_lookahead_load_back import (
                     make_defer_prefill_adder_class,
@@ -272,6 +273,15 @@ class TpuSchedulerExtension(SchedulerExtension):
                     "tpu_chunked_req": chunked_req,
                 }
             return adder_cls, {}
+        if (
+            not self._warned_defer_with_chunk_cost
+            and tpu_envs.SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK.get()
+        ):
+            self._warned_defer_with_chunk_cost = True
+            logger.warning(
+                "SGLANG_TPU_HICACHE_DEFER_UNREADY_LOAD_BACK is ignored when "
+                "pipeline chunked prefill (TpuPipelinePrefillAdder) is active."
+            )
         from sglang_tpu.pp_chunk_scheduler import (
             TpuPipelinePrefillAdder,
             resolve_step_budget,
