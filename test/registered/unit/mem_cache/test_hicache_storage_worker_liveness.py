@@ -2,6 +2,7 @@
 ack sequence, a worker that died fails its rank loudly in the next tick, and a
 stop drains in lockstep without backend calls."""
 
+import sys
 import tempfile
 import threading
 import time
@@ -29,6 +30,19 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=70, suite="base-a-test-cpu")
+
+# A standalone CPU test can share imports across fresh Gloo ranks without
+# forking the threaded test process. Leave other test runners' settings alone.
+_GLOO_START_METHOD = "spawn"
+if __name__ == "__main__" and sys.platform == "linux":
+    torch.multiprocessing.set_forkserver_preload(
+        [
+            "sglang.srt.managers.cache_controller",
+            "sglang.srt.mem_cache.unified_radix_cache",
+        ]
+    )
+    _GLOO_START_METHOD = "forkserver"
+
 
 PAGE = 2
 
@@ -437,8 +451,12 @@ def _two_rank_worker_death_under_the_stop_event(rank, rendezvous):
 class TestStorageWorkersAcrossRanks(unittest.TestCase):
     def _spawn(self, fn):
         with tempfile.TemporaryDirectory(prefix="hicache-workers-") as directory:
-            torch.multiprocessing.spawn(
-                fn, args=(f"{directory}/store",), nprocs=2, join=True
+            torch.multiprocessing.start_processes(
+                fn,
+                args=(f"{directory}/store",),
+                nprocs=2,
+                join=True,
+                start_method=_GLOO_START_METHOD,
             )
 
     def test_backend_failures_keep_the_ack_sequence(self):

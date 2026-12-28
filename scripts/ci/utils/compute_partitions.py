@@ -42,6 +42,10 @@ _BASE_A_OVERRIDES = {
     "base-a-test-1-gpu-small": 1,
 }
 
+# The TPU fork skips the upstream Rust artifact producer. A cold radix tree
+# build took 67-146s inside the CPU test step, outside the shared timing fit.
+_CPU_COLD_BUILD_SECONDS = 150
+
 # Every stage dispatches through one of these; CPU has its own because its
 # hosted-runner install shares no step with the self-hosted GPU stages.
 _REUSABLE_STAGE_USES = {
@@ -190,6 +194,10 @@ def compute_partitions(
                     f"Suite {suite!r}: fit bias={bias}s >= target={target}s. "
                     "Investigate the fit or raise the stage's run_timeout_minutes."
                 )
+            if suite == "base-a-test-cpu" and coeff < 1:
+                # Only spend the discount from the live fit. Even a short
+                # budget keeps room for the unscaled per-file estimates.
+                budget = max(budget - _CPU_COLD_BUILD_SECONDS, coeff * budget)
             ideal_size = math.ceil(coeff * total / budget)
             # ideal_size > len(group) -> slowest single file alone exceeds
             # the per-shard budget; surface via raise instead of empty shard.
