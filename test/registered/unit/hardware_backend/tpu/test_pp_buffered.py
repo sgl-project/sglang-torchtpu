@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from parameterized import parameterized
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import maybe_stub_sgl_kernel
+from sglang.test.test_utils import enter_scope, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
@@ -1074,7 +1074,7 @@ class TestWireTilesMaps(unittest.TestCase):
 class TestWireTilesOrder(unittest.TestCase):
     def setUp(self):
         # Only the buffered hand-off carries a tile-ordered wire.
-        self.enterContext(tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True))
+        enter_scope(self, tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True))
 
     def test_plain_wire_without_the_handoff_or_at_a_refused_width(self):
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("*:row"):
@@ -1235,7 +1235,7 @@ def run_wide_stage(handoff, schedule, received, errors):
 
 class TestWireTilesHandoff(unittest.TestCase):
     def setUp(self):
-        self.enterContext(tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True))
+        enter_scope(self, tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True))
 
     def _run(self, handoffs, schedule):
         received = [[] for _ in handoffs]

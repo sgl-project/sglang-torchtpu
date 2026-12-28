@@ -146,15 +146,14 @@ def _rows_fit(order: str, rows: int) -> bool:
 # Opted-in models call this inside their compiled forward. Dynamo ignores
 # functools.cache and would trace into the table parsing; it calls this on the
 # host instead and keeps the answer, which is fixed per process by the env
-# value (part of the compile-cache key). The direct tracer runs it as Python.
+# values (part of the compile-cache key). The direct tracer runs it as Python.
 @torch.compiler.assume_constant_result
 def wire_tiles_order(rows: int, width: int) -> str | None:
     """The tile order a [rows, width] activation travels in, or None for the
-    plain wire. Only the buffered hand-off carries a tile-ordered wire, and only
-    for a width wire_width_refusal accepts; counts that do not tile evenly travel
-    plain. Without the hand-off, at a refused width or under a malformed table
-    it gives None: the scheduler refuses a set table on every rank together
-    (build_pp_buffered_handoff), so warmup and precompilation must trace the
+    plain wire: None without the buffered hand-off, at a width
+    wire_width_refusal refuses, at a count that does not tile, or under a
+    malformed table. The scheduler refuses a set table in those configurations
+    on every rank together (build_pp_buffered_handoff), so warmup must trace the
     plain wire and not raise first."""
     if (
         not tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
@@ -211,7 +210,7 @@ def from_wire_tiles(
 
 def is_wire_tiles(x: torch.Tensor, *, rows: int, width: int) -> bool:
     """Whether ``x`` is a [rows, width] activation in its tile-ordered wire form
-    (never, under a malformed table: see wire_tiles_order)."""
+    (never where wire_tiles_order gives None)."""
     shape = proxy_wire_shape(rows, width)
     return shape is not None and tuple(x.shape) == shape
 
