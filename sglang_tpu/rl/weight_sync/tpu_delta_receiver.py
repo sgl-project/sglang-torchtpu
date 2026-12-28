@@ -29,6 +29,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 
+from sglang_tpu.host_upload import get_batch_transfer
 from sglang_tpu.rl.weight_sync.gap_byteplane import (
     _MAX_META_BYTES,
     _MAX_U32,
@@ -1294,8 +1295,7 @@ class TpuDeltaReceiver:
 
         bt: Any = None
         try:
-            from torch_tpu._internal import batch_transfer as bt_mod
-
+            bt_mod = get_batch_transfer()
             self._selftest_batch_transfer(bt_mod, eligible_dtypes)
             bt = bt_mod
         except BaseException as exc:  # noqa: BLE001 — fall back cleanly instead of crashing engine init

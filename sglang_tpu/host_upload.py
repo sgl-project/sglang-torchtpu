@@ -17,6 +17,13 @@ import torch
 from sglang_tpu.host_metadata_cache import HostMetadataCache
 
 
+def get_batch_transfer():
+    """Load TorchTPU's raw DMA bindings only when a TPU transfer needs them."""
+    from torch_tpu._internal import batch_transfer
+
+    return batch_transfer
+
+
 def upload(t: torch.Tensor, device) -> torch.Tensor:
     """``t.to(device)`` without waiting for queued TPU work.
 
