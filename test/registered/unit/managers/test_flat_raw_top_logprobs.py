@@ -28,11 +28,11 @@ from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     _decode_top_logprob_rows,
 )
-from sglang.srt.managers.scheduler_components.output_streamer import (
-    _pack_top_logprob_rows,
-)
 from sglang.srt.managers.scheduler_components.logprob_result_processor import (
     SchedulerLogprobResultProcessor,
+)
+from sglang.srt.managers.scheduler_components.output_streamer import (
+    _pack_top_logprob_rows,
 )
 from sglang.srt.managers.tokenizer_manager import (
     ReqState,
