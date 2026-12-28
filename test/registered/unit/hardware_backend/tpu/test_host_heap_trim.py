@@ -274,19 +274,43 @@ class TestInstall(CustomTestCase):
                 self.cls(enable_hierarchical_cache=True).init_model_worker()
         self.clear.assert_not_called()
 
-    def test_pp_freeze_cleans_up_without_a_world_barrier(self):
-        # PP stages dispatch the freeze in different loop iterations.
-        with (
-            get_parallel().override(pp_size=2),
-            patch.object(page_cache, "release_compile_artifacts") as release,
-            patch.object(tpu, "trim_host_heap"),
-            tpu_envs.SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED.override(False),
-            tpu_envs.SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC.override(0),
+    def test_freeze_world_barrier_only_when_ranks_get_the_freeze_together(self):
+        # PP stages dispatch the freeze in different loop iterations; under
+        # attention-DP local control broadcast each DP group gets its own.
+        attn_dp = {"tp_size": 2, "attn_dp_size": 2, "moe_ep_size": 2}
+        for overrides, synchronized in (
+            ({}, True),
+            (attn_dp, True),
+            ({"enable_dp_attention_local_control_broadcast": True}, True),
+            ({"pp_size": 2}, False),
+            (
+                {**attn_dp, "enable_dp_attention_local_control_broadcast": True},
+                False,
+            ),
+            (
+                {
+                    **attn_dp,
+                    "enable_dp_attention_local_control_broadcast": True,
+                    "dwdp_size": 2,
+                },
+                True,
+            ),
         ):
-            self.cls().handle_freeze_gc("req")
-        self.group.barrier.assert_not_called()
-        self.advise.assert_not_called()
-        release.assert_called_once_with(native_only=True)
+            with (
+                self.subTest(**overrides),
+                get_parallel().override(**overrides),
+                patch.object(page_cache, "release_compile_artifacts") as release,
+                patch.object(tpu, "trim_host_heap"),
+                tpu_envs.SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED.override(False),
+                tpu_envs.SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC.override(0),
+            ):
+                self.group.barrier.reset_mock()
+                self.assertEqual(self.cls().handle_freeze_gc("req"), "forwarded")
+                gc.unfreeze()
+                # One barrier before file cleanup, one after the handler.
+                self.assertEqual(self.group.barrier.call_count, 2 * synchronized)
+                self.advise.assert_not_called()
+                release.assert_called_once_with(native_only=not synchronized)
 
     def test_startup_releases_files_without_a_freeze_request(self):
         scheduler = self.cls()

@@ -237,6 +237,27 @@ def release_before_hicache() -> None:
         get_parallel().world_group.barrier()
 
 
+def _freeze_reaches_ranks_together() -> bool:
+    """Whether every rank handles a freeze request in the same loop iteration.
+
+    Only then can freeze cleanup end in a world barrier. PP stages dispatch the
+    freeze in different loop iterations (the wave sends PD consensus a round
+    ahead). With attention DP and local control broadcast, each DP group
+    receives its own freeze (the Rust frontend has one listener per group), so
+    one group can reach the barrier while another waits in an MLP-sync
+    collective. DWDP groups share no scheduling collectives, so a group waiting
+    in the barrier never blocks the others from reaching it. Without the
+    barrier, each rank removes only the lock-guarded native compiler cache.
+    """
+    parallel = get_parallel()
+    local_control = (
+        parallel.attn_dp_size > 1
+        and parallel.enable_dp_attention_local_control_broadcast
+        and parallel.dwdp_size <= 1
+    )
+    return parallel.pp_size == 1 and not local_control
+
+
 def install(scheduler_cls: Optional[type] = None) -> None:
     """Release file caches at scheduler startup and trim after GC freeze."""
     if scheduler_cls is None:
@@ -273,9 +294,7 @@ def install(scheduler_cls: Optional[type] = None) -> None:
         return orig_get_init_info(self, *args, **kwargs)
 
     def handle_freeze_gc(self, *args, **kwargs):
-        # PP stages dispatch the freeze in different loop iterations (the wave
-        # sends PD consensus a round ahead), so a world barrier here deadlocks.
-        synchronize = get_parallel().pp_size == 1
+        synchronize = _freeze_reaches_ranks_together()
         _before_freeze(synchronize=synchronize)
         result = orig(self, *args, **kwargs)
         _after_freeze()
