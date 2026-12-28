@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import json
 import pickle
 import unittest
 from array import array
@@ -873,6 +874,26 @@ class TestDecodeTopLogprobArrays(CustomTestCase):
         )
         mixed = [np.array([-0.5, -1.0], np.float32), np.array([-0.5], np.float32)]
         self.assertEqual(_pack_top_logprob_rows(mixed, True), [[-0.5, -1.0], [-0.5]])
+
+    def test_bfloat16_decode_rows(self):
+        rows = torch.from_numpy(self._VALUES).bfloat16()
+        packed = _pack_top_logprob_rows(_decode_top_logprob_rows(list(rows)), True)
+        self.assertEqual(packed.dtype, np.float32)
+        np.testing.assert_array_equal(packed, rows.float().numpy())
+
+    def test_decode_rows_do_not_retain_batch_storage(self):
+        batch = torch.from_numpy(self._VALUES.copy())
+        rows = _decode_top_logprob_rows(list(batch))
+        batch.zero_()
+        np.testing.assert_array_equal(rows[0], self._VALUES[0])
+
+    def test_flat_json_response_matches_list_chunks(self):
+        flags = dict(return_flat_raw_output_top_logprobs=True)
+        dense = self._convert(self._scheduler_chunk(), **flags)
+        lists = self._convert((self._VALUES.tolist(), self._INDICES.tolist()), **flags)
+        self.assertIs(type(dense["output_top_logprobs_val_flat"][0]), float)
+        self.assertIs(type(dense["output_top_logprobs_idx_flat"][0]), int)
+        self.assertEqual(json.dumps(dense), json.dumps(lists))
 
     def test_flat_b64_response_matches_list_chunks(self):
         flags = dict(

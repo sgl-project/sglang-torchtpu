@@ -3671,9 +3671,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 values = recv_obj.output_top_logprobs_val[recv_obj_index]
                 indices = recv_obj.output_top_logprobs_idx[recv_obj_index]
                 if isinstance(values, np.ndarray):
-                    # A [rows, k] decode chunk: flat output stacks the row views once
-                    # at finish, nested output needs Python numbers.
-                    if state.obj.return_flat_raw_output_top_logprobs:
+                    # Only base64 output can keep NumPy scalars through flattening.
+                    if (
+                        state.obj.return_flat_raw_output_top_logprobs
+                        and state.obj.return_flat_raw_top_logprobs_b64
+                    ):
                         values, indices = list(values), list(indices)
                     else:
                         values, indices = values.tolist(), indices.tolist()

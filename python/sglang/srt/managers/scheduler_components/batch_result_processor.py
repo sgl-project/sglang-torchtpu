@@ -92,7 +92,7 @@ logger = logging.getLogger(__name__)
 
 
 def _decode_top_logprob_rows(rows: list) -> list:
-    """Store a decode step's top logprob rows: numpy views when every row is a host
+    """Store a decode step's top logprob rows: NumPy arrays when every row is a host
     tensor of one width, else lists of Python numbers.
 
     A request keeps one row per output token until it finishes, so lists cost
@@ -103,10 +103,12 @@ def _decode_top_logprob_rows(rows: list) -> list:
         len({r.shape for r in rows}) != 1
     ):
         return [r.tolist() for r in rows]
-    if rows[0].is_pinned():
-        # A pinned host buffer may be reused by the next step's copy.
-        return [r.numpy().copy() for r in rows]
-    return [r.numpy() for r in rows]
+    # A request can outlive the batch or reuse its pinned buffer. Keep only its row.
+    # NumPy cannot represent BF16 directly. Widening it already makes a copy.
+    return [
+        r.float().numpy() if r.dtype == torch.bfloat16 else r.numpy().copy()
+        for r in rows
+    ]
 
 
 def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
