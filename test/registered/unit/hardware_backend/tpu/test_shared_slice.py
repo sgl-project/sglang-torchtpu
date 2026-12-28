@@ -3,6 +3,7 @@
 import json
 import os
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -10,7 +11,9 @@ import torch
 from sglang.srt.platforms.interface import SRTPlatform, WeightUpdateReceiver
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu import shared_slice
+from sglang_tpu import dp_replicas, shared_slice, worker_env
+from sglang_tpu.patches import _prepare_tpu_env
+from sglang_tpu.replica_group import ReplicaGroupCoordinator
 from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -152,6 +155,187 @@ class TestSliceEnvironment(CustomTestCase):
                 ),
                 ("6", "6", "8", "8"),
             )
+
+
+class TestMultiEngineSlice(CustomTestCase):
+    def test_rejects_invalid_placements(self):
+        for layout, reason in [
+            ([(0, 0)], "Invalid"),
+            ([(0, 3)], "Invalid"),
+            ([(2, 4)], "Invalid"),
+            ([(8, 2)], "Invalid"),
+            ([(0, 4), (2, 2)], "Overlapping"),
+            ([(0, 4), (6, 2)], "cover 6 of 8"),
+        ]:
+            with (
+                self.subTest(layout=layout),
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                shared_slice._validate_engine_placements(8, layout)
+
+    def test_one_host_uses_slice_devices_and_one_rendezvous(self):
+        addresses = ",".join(f"localhost:{8000 + r}" for r in range(8))
+        bindings = []
+        for offset, size in [(0, 4), (4, 2), (6, 2)]:
+            env = {
+                shared_slice.ENV_VAR: f"{offset},8,h:1234",
+                "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                "TORCH_TPU_DEVICES_PER_HOST": "8",
+                "TPU_WORKER_HOSTNAMES": "",
+                "TORCH_TPU_SLICEBUILDER_ADDRESSES": addresses,
+            }
+            cfg = SimpleNamespace(
+                device="tpu",
+                tp_size=size,
+                pp_size=1,
+                nnodes=1,
+                dp_size=1,
+                attn_dp_size=1,
+                use_ray=False,
+            )
+            with (
+                patch.dict(os.environ, env),
+                patch(
+                    "sglang.srt.arg_groups.model_override_base.resolving_view",
+                    return_value=cfg,
+                ),
+            ):
+                shared_slice.validate_multi_engine_launch(cfg.pp_size, cfg.tp_size)
+                _prepare_tpu_env(size)
+                for rank in range(size):
+                    worker_env.monkey_patch_torch_tpu_env(cfg, rank)
+                    shared_slice.enter_slice_env(shared_slice.spec())
+                    bindings.append(int(os.environ["LOCAL_RANK"]))
+                    self.assertEqual(os.environ["LOCAL_WORLD_SIZE"], "8")
+                    self.assertEqual(
+                        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"], addresses
+                    )
+        self.assertEqual(bindings, list(range(8)))
+
+    def test_missing_rendezvous_and_unbuffered_pipeline_are_rejected(self):
+        with patch.dict(
+            os.environ,
+            {
+                shared_slice.ENV_VAR: "2,4,h:1234",
+                "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF": "0",
+                "TORCH_TPU_SLICEBUILDER_ADDRESSES": "localhost:1,localhost:2",
+                "TPU_WORKER_HOSTNAMES": "",
+            },
+        ):
+            with self.assertRaisesRegex(ValueError, "SLICEBUILDER_ADDRESSES"):
+                shared_slice.validate_multi_engine_launch(1, 2)
+            with self.assertRaisesRegex(ValueError, "BUFFERED_HANDOFF"):
+                shared_slice.validate_multi_engine_launch(2, 1)
+            os.environ["SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF"] = "1"
+            with self.assertRaisesRegex(ValueError, "TP1"):
+                shared_slice.validate_multi_engine_launch(2, 2)
+            os.environ["TPU_WORKER_HOSTNAMES"] = "host0,host1"
+            os.environ["TORCH_TPU_DEVICES_PER_HOST"] = "2"
+            shared_slice.validate_multi_engine_launch(2, 1)
+
+    def test_in_place_logits_gather_uses_engine_mesh(self):
+        group = object.__new__(ReplicaGroupCoordinator)
+        world = object()
+        group._sub_collective_spec = (2, 2, False, world)
+        logits = torch.arange(6).reshape(2, 3)
+        expected = torch.stack([logits, logits + 6])
+        with (
+            patch.object(group, "_use_engine_world_collective", return_value=True),
+            patch("sglang_tpu.replica_group._slice_subgroup_collective_op") as build,
+        ):
+            build.return_value = lambda x: torch.cat([x, x + 6], dim=-1)
+            output = torch.empty_like(expected)
+            self.assertIsNone(group.all_gather_into_tensor(output, logits))
+            build.assert_called_once_with("all_gather", 2, 2, False, world)
+            torch.testing.assert_close(output, expected)
+            flat = torch.empty(4, 3, dtype=logits.dtype)
+            group.all_gather_into_tensor(flat, logits)
+            torch.testing.assert_close(flat, expected.flatten(0, 1))
+
+    def test_all_workers_create_the_same_groups_but_borrow_only_local_groups(self):
+        # One four-rank engine and two two-rank engines. The last round needs
+        # a filler group (4, 5, 6, 7) that no engine may borrow.
+        layout = [(0, 4)] * 4 + [(4, 2)] * 2 + [(6, 2)] * 2
+        expected = [
+            *((r,) for r in range(8)),
+            (0, 1),
+            (2, 3),
+            (4, 5),
+            (6, 7),
+            (0, 2),
+            (1, 3),
+            (4, 5),
+            (6, 7),
+            (0, 1, 2, 3),
+            (4, 5, 6, 7),
+        ]
+        store = _FakeStore()
+        for rank, placement in enumerate(layout):
+            store.set(f"engine_spec:{rank}", json.dumps(placement))
+            store.set(f"device:{rank}", str(100 + rank))
+        for rank, (offset, size) in enumerate(layout):
+            env = {
+                "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                "SGLANG_TPU_ICI_SLICE_ID": "example" if rank == 0 else "",
+                "TORCH_TPU_DEVICES_PER_HOST": "2",
+                "RANK": str(rank - offset),
+                "WORLD_SIZE": str(size),
+                "LOCAL_RANK": str(rank % 2),
+                "LOCAL_WORLD_SIZE": "2",
+            }
+            with (
+                self.subTest(rank=rank),
+                patch.dict(os.environ, env),
+                patch.object(shared_slice, "_distributed_backend") as backend,
+                patch.object(shared_slice, "_state", shared_slice._State()),
+                patch.object(shared_slice, "dist") as dist,
+                patch.object(shared_slice, "PrefixStore"),
+                patch.object(dp_replicas, "_default_pallas_mesh_to_engine") as mesh,
+            ):
+                backend.return_value.global_device_id.return_value = 100 + rank
+                dist.TCPStore.return_value = store
+                dist.is_initialized.return_value = False
+                dist.new_group.side_effect = lambda ranks, **kw: tuple(ranks)
+                shared = shared_slice.SharedSlice(offset, 8, "h", 1)
+                job = shared_slice.enter_slice_env(shared)
+                self.assertEqual(os.environ["RANK"], str(rank))
+                self.assertEqual(os.environ["WORLD_SIZE"], "8")
+                self.assertEqual(os.environ["LOCAL_RANK"], str(rank % 2))
+                self.assertEqual(
+                    os.environ["TORCH_TPU_TIER2_COMPILATION_CACHE"], "disabled"
+                )
+                shared_slice.join(shared, job)
+                self.assertEqual(os.environ["RANK"], str(rank - offset))
+                self.assertEqual(os.environ["WORLD_SIZE"], str(size))
+                self.assertEqual(os.environ["LOCAL_RANK"], str(rank % 2))
+                self.assertEqual(os.environ["SGLANG_TPU_ICI_SLICE_ID"], "example")
+                world = tuple(range(offset, offset + size))
+                self.assertEqual(
+                    os.environ["TORCH_TPU_JOB_DEVICE_IDS"],
+                    ",".join(str(100 + r) for r in world),
+                )
+                mesh.assert_called_once_with(world, size)
+                self.assertEqual(
+                    [tuple(c.args[0]) for c in dist.new_group.call_args_list], expected
+                )
+                session = shared_slice.get_slice_session()
+                self.assertEqual(
+                    (session.rank_base, session.engine_size), (offset, size)
+                )
+                self.assertEqual(
+                    set(session.device_groups),
+                    {g for g in expected if rank in g and set(g) <= set(world)},
+                )
+                self.assertIs(
+                    TpuSRTPlatform.get_group_coordinator_cls(None),
+                    ReplicaGroupCoordinator,
+                )
+                self.assertEqual(
+                    ReplicaGroupCoordinator.get_distributed_world_size(), size
+                )
+                shared_slice.clear_slice_session(session)
+                self.assertIsNone(shared_slice.get_slice_session())
 
 
 class TestReceiverFactory(CustomTestCase):

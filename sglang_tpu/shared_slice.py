@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import os
+import uuid
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Optional
@@ -21,6 +22,8 @@ import torch.distributed as dist
 from torch._C._distributed_c10d import PrefixStore
 
 from sglang.srt.platforms.interface import WeightUpdateReceiver
+from sglang_tpu import dp_replicas
+from sglang_tpu.envs import envs
 
 logger = logging.getLogger(__name__)
 
@@ -53,11 +56,61 @@ def spec() -> Optional[SharedSlice]:
     return SharedSlice(int(offset), int(size), host, int(port))
 
 
+def validate_multi_engine_launch(pp_size: int, tp_size: int) -> None:
+    """Check the shared rendezvous before parents can pick engine-local ports."""
+    if not envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get():
+        return
+    shared = spec()
+    if shared is None:
+        raise ValueError(f"Multi-engine serving requires {ENV_VAR}")
+    # The lockstep wave passes slice ranks to an engine-sized permutation.
+    if pp_size > 1 and not envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
+        raise ValueError(
+            "Shared-slice PP requires SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF=1"
+        )
+    # Buffered stages run independently. A TP collective on the full engine
+    # mesh would wait for stages that are still waiting for their input.
+    if pp_size > 1 and tp_size > 1:
+        raise ValueError("Shared-slice pipeline stages require TP1")
+    hosts = [h for h in os.environ.get("TPU_WORKER_HOSTNAMES", "").split(",") if h]
+    if len(hosts) > 1:
+        # _prepare_tpu_env rebuilds the endpoints from the ordered host list.
+        if (
+            len(hosts) * int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", 8))
+            != shared.size
+        ):
+            raise ValueError("TPU_WORKER_HOSTNAMES must describe the full shared slice")
+    else:
+        addresses = os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES", "").split(",")
+        if (
+            not all(addresses)
+            or len(addresses) != shared.size
+            or len(set(addresses)) != shared.size
+        ):
+            raise ValueError(
+                "All engines must inherit the same TORCH_TPU_SLICEBUILDER_ADDRESSES "
+                f"with {shared.size} distinct endpoints"
+            )
+
+
 def enter_slice_env(shared: SharedSlice) -> JobRank:
-    """Swap the worker's job RANK / WORLD_SIZE for the slice-wide ones libtpu reads at startup."""
+    """Use slice-wide ranks for startup, but select devices within the physical host."""
     job = JobRank(int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]))
-    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(shared.rank_offset + job.rank)
-    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(shared.size)
+    slice_rank = shared.rank_offset + job.rank
+    local_world = shared.size
+    if envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get():
+        # The worker's LOCAL_WORLD_SIZE is engine-local: two engines on the
+        # same host would otherwise both start binding devices at zero.
+        local_world = min(
+            shared.size, int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", 8))
+        )
+        if local_world <= 0 or shared.size % local_world:
+            raise ValueError("The shared slice must consist of whole TPU hosts")
+        os.environ["TORCH_TPU_TIER2_COMPILATION_CACHE"] = "disabled"
+    os.environ["RANK"] = str(slice_rank)
+    os.environ["WORLD_SIZE"] = str(shared.size)
+    os.environ["LOCAL_RANK"] = str(slice_rank % local_world)
+    os.environ["LOCAL_WORLD_SIZE"] = str(local_world)
     return job
 
 
@@ -140,23 +193,81 @@ def _dtype(dtype: str | torch.dtype) -> torch.dtype:
 
 
 @dataclass
+class SharedSliceSession:
+    """Engine-local session exposed to `ReplicaGroupCoordinator` for independent multi-engine slices."""
+
+    rank_base: int
+    engine_size: int
+    device_groups: dict[tuple[int, ...], dist.ProcessGroup]
+
+
+@dataclass
 class _State:
     backend: Optional[dist.ProcessGroup] = None
     store: Optional[dist.Store] = None
     slice_rank: int = -1
+    session: Optional[SharedSliceSession] = None
 
 
 # a worker process joins the slice once, at backend init, before any weight-update group exists
 _state = _State()
 
 
-def join(shared: SharedSlice, job: JobRank) -> None:
-    """Join the slice and open the slice-wide send/recv backend; restores the job's RANK / WORLD_SIZE.
+def get_slice_session() -> Optional[SharedSliceSession]:
+    return _state.session
 
-    Runs before the first TPU program: the job-local world is fixed at the first compile.
-    """
+
+def clear_slice_session(session: Optional[SharedSliceSession] = None) -> None:
+    if session is None or _state.session is session:
+        _state.session = None
+
+
+def _validate_engine_placements(
+    slice_size: int, engine_specs: list[tuple[int, int]]
+) -> None:
+    covered: set[int] = set()
+    for offset, size in engine_specs:
+        if (
+            size <= 0
+            or (size & (size - 1)) != 0
+            or slice_size % size != 0
+            or offset < 0
+            or offset + size > slice_size
+            or offset % size != 0
+        ):
+            raise ValueError(
+                f"Invalid shared-slice engine placement (offset={offset}, size={size}) "
+                f"for slice_size={slice_size}: size must be a power of 2 dividing slice_size "
+                f"and offset must be aligned to size"
+            )
+        ranks = range(offset, offset + size)
+        if any(r in covered for r in ranks):
+            raise ValueError(
+                f"Overlapping shared-slice engine placement (offset={offset}, size={size})"
+            )
+        covered.update(ranks)
+    if len(covered) != slice_size:
+        raise ValueError(
+            f"Shared-slice engine placements cover {len(covered)} of {slice_size} ranks"
+        )
+
+
+def _distributed_backend():
+    # Only workers may import torch_tpu, which initializes the TPU runtime.
     from torch_tpu._internal.distributed import tpu_distributed
 
+    return tpu_distributed
+
+
+def join(shared: SharedSlice, job: JobRank) -> None:
+    """Join the slice and open the slice-wide backend; restores the job's RANK / WORLD_SIZE.
+
+    When `SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE=1`, builds uniform per-engine `dist.new_group`
+    device subgroups for independent multi-engine serving and publishes a unique per-slice UUID
+    to `SGLANG_TPU_ICI_SLICE_ID`. Otherwise preserves the RL-trainer `PrefixStore(BACKEND_NAME)`
+    contract unchanged.
+    """
+    tpu_distributed = _distributed_backend()
     slice_rank = shared.rank_offset + job.rank
     # starts the runtime, which joins the slice
     device_id = tpu_distributed.global_device_id()
@@ -164,20 +275,117 @@ def join(shared: SharedSlice, job: JobRank) -> None:
         shared.store_host, shared.store_port, shared.size, slice_rank == 0, _TIMEOUT
     )
     store.set(f"device:{slice_rank}", str(device_id))
-    os.environ["TORCH_TPU_JOB_DEVICE_IDS"] = ",".join(
+    job_device_ids = ",".join(
         store.get(f"device:{shared.rank_offset + rank}").decode()
         for rank in range(job.size)
     )
-    _state.backend = tpu_distributed.create_process_group(
-        PrefixStore(BACKEND_NAME, store), slice_rank, shared.size, _TIMEOUT
+
+    if not envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get():
+        os.environ["TORCH_TPU_JOB_DEVICE_IDS"] = job_device_ids
+        _state.backend = tpu_distributed.create_process_group(
+            PrefixStore(BACKEND_NAME, store), slice_rank, shared.size, _TIMEOUT
+        )
+        _state.store, _state.slice_rank = store, slice_rank
+        os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(job.rank)
+        os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(job.size)
+        logger.info(
+            "Joined the shared TPU slice as rank %d of %d (job devices %s)",
+            slice_rank,
+            shared.size,
+            os.environ["TORCH_TPU_JOB_DEVICE_IDS"],
+        )
+        return
+
+    if slice_rank == 0:
+        slice_uuid = envs.SGLANG_TPU_ICI_SLICE_ID.get() or f"tpu-slice-{uuid.uuid4()}"
+        store.set("ici_slice_id", slice_uuid)
+    os.environ["SGLANG_TPU_ICI_SLICE_ID"] = store.get("ici_slice_id").decode()
+
+    store.set(f"engine_spec:{slice_rank}", json.dumps([shared.rank_offset, job.size]))
+    engine_specs: list[tuple[int, int]] = sorted(
+        {
+            tuple(json.loads(store.get(f"engine_spec:{r}").decode()))
+            for r in range(shared.size)
+        }
+    )
+    _validate_engine_placements(shared.size, engine_specs)
+
+    if not dist.is_initialized():
+        dist.init_process_group(
+            "tpu_dist",
+            store=PrefixStore("shared_slice_pg", store),
+            rank=slice_rank,
+            world_size=shared.size,
+            timeout=_TIMEOUT,
+        )
+    _state.backend = dist.group.WORLD
+    device_groups: dict[tuple[int, ...], dist.ProcessGroup] = {}
+
+    # TorchTPU's create_process_group() runs a slice-wide SPMD gather across all
+    # world ranks and requires every subgroup in a round to share the same size
+    # while cleanly partitioning [0, shared.size).
+    rounds: list[list[tuple[int, ...]]] = []
+    max_sz = max(sz for _, sz in engine_specs)
+    sub = 1
+    while sub <= max_sz:
+        if shared.size % sub == 0:
+            rounds.append(
+                [
+                    tuple(range(start, start + sub))
+                    for start in range(0, shared.size, sub)
+                ]
+            )
+            if sub > 1:
+                stride_round: list[tuple[int, ...]] = []
+                covered: set[int] = set()
+                has_strided = False
+                for off, sz in engine_specs:
+                    if sz > sub and sz % sub == 0:
+                        has_strided = True
+                        stride = sz // sub
+                        for start in range(stride):
+                            grp = tuple(off + start + i * stride for i in range(sub))
+                            stride_round.append(grp)
+                            covered.update(grp)
+                if has_strided:
+                    rem = [r for r in range(shared.size) if r not in covered]
+                    for i in range(0, len(rem), sub):
+                        stride_round.append(tuple(rem[i : i + sub]))
+                    rounds.append(stride_round)
+        sub *= 2
+
+    my_lo, my_hi = shared.rank_offset, shared.rank_offset + job.size
+    for round_groups in rounds:
+        for ranks in round_groups:
+            group = dist.new_group(list(ranks), backend="tpu_dist", timeout=_TIMEOUT)
+            if (
+                slice_rank in ranks
+                and all(my_lo <= r < my_hi for r in ranks)
+                and ranks not in device_groups
+            ):
+                device_groups[ranks] = group
+
+    os.environ["TORCH_TPU_JOB_DEVICE_IDS"] = job_device_ids
+    my_world = tuple(range(shared.rank_offset, shared.rank_offset + job.size))
+    dp_replicas._default_pallas_mesh_to_engine(device_groups[my_world], job.size)
+    _state.session = SharedSliceSession(
+        rank_base=shared.rank_offset,
+        engine_size=job.size,
+        device_groups=device_groups,
     )
     _state.store, _state.slice_rank = store, slice_rank
-    os.environ["RANK"] = os.environ["LOCAL_RANK"] = str(job.rank)
-    os.environ["WORLD_SIZE"] = os.environ["LOCAL_WORLD_SIZE"] = str(job.size)
+    os.environ["RANK"] = str(job.rank)
+    os.environ["WORLD_SIZE"] = str(job.size)
+    local_world = int(os.environ.get("LOCAL_WORLD_SIZE", str(job.size)))
+    if job.size <= local_world:
+        os.environ["LOCAL_RANK"] = str(job.rank)
+        os.environ["LOCAL_WORLD_SIZE"] = str(job.size)
     logger.info(
-        "Joined the shared TPU slice as rank %d of %d (job devices %s)",
+        "Joined the shared TPU slice %s as rank %d of %d (engines=%s, job devices=%s)",
+        os.environ["SGLANG_TPU_ICI_SLICE_ID"],
         slice_rank,
         shared.size,
+        engine_specs,
         os.environ["TORCH_TPU_JOB_DEVICE_IDS"],
     )
 

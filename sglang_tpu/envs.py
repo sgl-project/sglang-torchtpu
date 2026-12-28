@@ -26,6 +26,9 @@ EnvField._allow_set_name = True
 
 
 class TpuEnvs:
+    # Independent engines use one slice-wide rendezvous and engine-local groups.
+    SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE = EnvBool(False)
+    SGLANG_TPU_ICI_SLICE_ID = EnvStr(None)
     # Parent-selected rendezvous port for the host-wide DP replica process group.
     SGLANG_TPU_DP_SESSION_PORT = EnvInt(None)
     # Chip box (XxYxZ) of each --dp-size replica of a multi-host launch, e.g. 2x2x4 for
