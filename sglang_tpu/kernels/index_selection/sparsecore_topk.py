@@ -35,16 +35,12 @@ _WIDE_KEY_TILE = 8192
 _WIDE_CAPACITY = 16384
 _RADIX_BINS = 256
 
-# Wide-row pilot sampling: 4 strata x 2048 = 8192 elements targeting a ~2.5x k
-# candidate pool (bounded to [2k, 5/8 capacity]).
-_PILOT_STRATA = 4
-_PILOT_SLICE = 2048
-_PILOT_SAMPLES = _PILOT_STRATA * _PILOT_SLICE
-_PILOT_POOL_MIN_SLACK = 1536
-_PILOT_POOL_FACTOR_NUM = 5
-_PILOT_POOL_FACTOR_DEN = 2
-_PILOT_POOL_CAP_NUM = 5
-_PILOT_POOL_CAP_DEN = 8
+# Wide-row pilot sampling: keep adjacent windows at most _WIDE_CAPACITY apart
+# so contiguous bursts >= _WIDE_CAPACITY are sampled at least once, while
+# capping total samples at <= capacity / 2.
+_PILOT_SLICE = _HBM_ALIGN
+_PILOT_MIN_STRATA = 8
+_PILOT_MAX_STRATA = _WIDE_CAPACITY // (2 * _PILOT_SLICE)
 # Trigger boundary tie-capping when the pilot boundary bucket projects to >= 7/8
 # of candidate capacity (14,336), leaving headroom against overflow while avoiding
 # overhead on moderate non-overflowing ties.
@@ -88,12 +84,9 @@ def _row_tile_counts(row_len, key_tile: int):
 
 
 def _pilot_target_pool(k: int, capacity: int) -> int:
-    desired = max(
-        k + _PILOT_POOL_MIN_SLACK,
-        (k * _PILOT_POOL_FACTOR_NUM) // _PILOT_POOL_FACTOR_DEN,
-    )
-    capped = min((capacity * _PILOT_POOL_CAP_NUM) // _PILOT_POOL_CAP_DEN, desired)
-    return max(capped, min(2 * k, capacity))
+    # Geometric midpoint of [k, capacity] gives equal multiplicative headroom
+    # against both under-selection (< k) and overflow (> capacity).
+    return math.isqrt(k * capacity)
 
 
 def _get_sc_info():
@@ -314,8 +307,11 @@ class _SCRadix256:
         def _zero(i):
             self.histogram[pl.ds(i, _SC_LANES)] = jnp.zeros(_SC_LANES, jnp.int32)
 
-    def clear_output(self, out_ids, out_vals=None, *, out_slots: int):
-        @plsc.parallel_loop(0, out_slots, _SC_LANES, unroll=4)
+    def clear_output(self, out_ids, out_vals=None, *, out_slots: int, start: int = 0):
+        if start >= out_slots:
+            return
+
+        @plsc.parallel_loop(start, out_slots, _SC_LANES, unroll=4)
         def _clear(i):
             sl = pl.ds(i, _SC_LANES)
             out_ids[sl] = jnp.full(_SC_LANES, -1, jnp.int32)
@@ -372,14 +368,17 @@ class _SCRadix256:
         def _pick(idx, vals):
             return _bcast(jnp.sum(jnp.where(lane_ids == idx, vals, 0)))
 
-        # Two-level 16x16 scan over the 256-bin histogram avoids scalar loops.
-        group_sums = jnp.zeros(_SC_LANES, jnp.int32)
-        for g in range(_SC_LANES):
-            group_sums = jnp.where(
+        # Two-level 16x16 scan over the 256-bin histogram (rolled to save bundles).
+        group_sums = lax.fori_loop(
+            0,
+            _SC_LANES,
+            lambda g, acc: jnp.where(
                 lane_ids == g,
                 jnp.sum(histogram[pl.ds(g * _SC_LANES, _SC_LANES)]),
-                group_sums,
-            )
+                acc,
+            ),
+            jnp.zeros(_SC_LANES, jnp.int32),
+        )
         group_cum = plsc.cumsum(group_sums)
         total_v, quota_v = _bcast(jnp.sum(group_sums)), _bcast(quota)
         target_v = total_v - quota_v
@@ -482,9 +481,20 @@ class _SCRadix256:
         *,
         out_vals=None,
         out_slots: int,
+        clear_k: int = 0,
     ):
         """Emit winning indices (and optional canonical float32 values) in ascending order."""
-        self.clear_output(out_ids, out_vals, out_slots=out_slots)
+        if clear_k > 0:
+            tail_start = (clear_k // _SC_LANES) * _SC_LANES
+            lax.cond(
+                selection.total < clear_k,
+                lambda: self.clear_output(out_ids, out_vals, out_slots=out_slots),
+                lambda: self.clear_output(
+                    out_ids, out_vals, out_slots=out_slots, start=tail_start
+                ),
+            )
+        else:
+            self.clear_output(out_ids, out_vals, out_slots=out_slots)
 
         def _write():
             def _do_whole():
@@ -808,7 +818,7 @@ def _run_streaming_fallback(ctx: _RowCtx):
     _stream_tiles(ctx, _emit_vec, (jnp.int32(0), jnp.int32(0)), unroll_full=4)
 
 
-def _finalize_pilot_cutoff(ctx: _RowCtx, sample_count: int, sel: _Selection):
+def _finalize_pilot_cutoff(ctx: _RowCtx, sample_ref, sample_count, sel: _Selection):
     """Derive ``(bound_u32, bound_f32, pilot_ok, track_ties)`` from a 24-bit pilot selection.
 
     Only when the pilot boundary bucket projects to ``>= 7/8`` of ``capacity``
@@ -816,7 +826,7 @@ def _finalize_pilot_cutoff(ctx: _RowCtx, sample_count: int, sel: _Selection):
     and enable tile-level boundary tie capping. Normal rows stay on the 2-pass
     pilot and plain gather path with zero extra per-vector work.
     """
-    radix, ordered = ctx.radix, ctx.ordered
+    radix = ctx.radix
     cap_scaled = jnp.int32(ctx.plan.capacity * _TIE_CAP_THRESHOLD_NUM) // jnp.int32(
         _TIE_CAP_THRESHOLD_DEN
     )
@@ -832,7 +842,7 @@ def _finalize_pilot_cutoff(ctx: _RowCtx, sample_count: int, sel: _Selection):
 
         def _acc_byte0(i, mask):
             bits = lax.bitcast_convert_type(
-                ordered[pl.ds(i * _SC_LANES, _SC_LANES)], jnp.uint32
+                sample_ref[pl.ds(i * _SC_LANES, _SC_LANES)], jnp.uint32
             )
             radix.add_byte(
                 bits,
@@ -861,12 +871,17 @@ def _finalize_pilot_cutoff(ctx: _RowCtx, sample_count: int, sel: _Selection):
     return clipped, bound_f32, pilot_ok, track_ties
 
 
-def _pilot_bound(ctx: _RowCtx, num_tiles):
-    """Estimate a wide-row cutoff across 4 strata while pre-seeding initial scan DMAs."""
+def _pilot_bound(ctx: _RowCtx, num_tiles, sample_ref):
+    """Estimate a wide-row cutoff from spaced strata while pre-seeding scan DMAs."""
     banks = ctx.sem.shape[0]
-    ordered, radix = ctx.ordered, ctx.radix
+    radix = ctx.radix
     with jax.named_scope("topk_sc_pilot"):
-        stratum = ctx.row_len // _PILOT_STRATA
+        # Space windows at most _WIDE_CAPACITY apart; scales down for valid_lengths.
+        strata = jnp.clip(
+            _cdiv(ctx.row_len, _WIDE_CAPACITY), _PILOT_MIN_STRATA, _PILOT_MAX_STRATA
+        )
+        sample_count = strata * _PILOT_SLICE
+        stratum = ctx.row_len // strata
         mid_pad = (stratum - _PILOT_SLICE) // 2
 
         def _pilot_copy(s, *, wait: bool):
@@ -881,7 +896,7 @@ def _pilot_bound(ctx: _RowCtx, num_tiles):
             )
             op.wait() if wait else op.start()
 
-        for b in range(min(banks, _PILOT_STRATA)):
+        for b in range(banks):
             _pilot_copy(jnp.int32(b), wait=False)
 
         radix.clear()
@@ -895,16 +910,14 @@ def _pilot_bound(ctx: _RowCtx, num_tiles):
             def _stage(i):
                 off = i * _SC_LANES
                 bits = _ordered_bits(ctx.row_scores[pl.ds(bb + off, _SC_LANES)])
-                ordered[pl.ds(db + off, _SC_LANES)] = bits
+                sample_ref[pl.ds(db + off, _SC_LANES)] = bits
                 radix.add_top_byte(bits)
 
-            if _PILOT_STRATA > banks:
+            @pl.when(s + banks < strata)
+            def _refill():
+                _pilot_copy(s + banks, wait=False)
 
-                @pl.when(s + banks < _PILOT_STRATA)
-                def _refill():
-                    _pilot_copy(s + banks, wait=False)
-
-        lax.fori_loop(0, _PILOT_STRATA, _pilot_step, None)
+        lax.fori_loop(0, strata, _pilot_step, None)
 
         # Pre-seed initial scan DMAs so HBM fetch overlaps with pilot radix refinement.
         for offset in range(banks):
@@ -914,18 +927,19 @@ def _pilot_bound(ctx: _RowCtx, num_tiles):
 
         target_pool = _pilot_target_pool(ctx.k, ctx.plan.capacity)
         pilot_rank = jnp.clip(
-            (target_pool * _PILOT_SAMPLES) // ctx.row_len,
+            (target_pool * sample_count) // ctx.row_len,
             1,
-            min(_PILOT_SAMPLES, ctx.plan.capacity),
+            jnp.minimum(sample_count, ctx.plan.capacity),
         )
         sel = radix.refine_threshold(
-            ordered,
-            _PILOT_SAMPLES,
+            sample_ref,
+            sample_count,
             pilot_rank,
             radix.pivot(pilot_rank),
             shifts=(16, 8),
         )
-        return _finalize_pilot_cutoff(ctx, _PILOT_SAMPLES, sel)
+        cutoff = _finalize_pilot_cutoff(ctx, sample_ref, sample_count, sel)
+        return (*cutoff, sample_count, pilot_rank)
 
 
 def _gather_tile_vals(
@@ -985,6 +999,7 @@ def _scan_one_tile(
     *,
     unroll: int,
     cap_ties: bool,
+    zero_bound: bool = False,
 ):
     """Filter one VMEM tile with a 1-store loop, optionally capping boundary ties at ``k``."""
     digits = ctx.radix.lane_ids
@@ -1005,78 +1020,67 @@ def _scan_one_tile(
             _vec_step, full_vecs, tail_len, digits, cnt, unroll=unroll
         )
 
+    def _gather(cnt_after, *, count_eq: bool):
+        return lax.cond(
+            cnt_after > cnt,
+            lambda: _gather_tile_vals(
+                ctx,
+                t_off,
+                base,
+                cnt,
+                cnt_after,
+                eq_kept,
+                bound_u32,
+                bound_f32,
+                count_eq=count_eq,
+            ),
+            lambda: eq_kept,
+        )
+
     if not cap_ties:
         cnt_after = _run_predicate(lambda v: v >= bound_f32)
-        _gather_tile_vals(
-            ctx,
-            t_off,
-            base,
-            cnt,
-            cnt_after,
-            eq_kept,
-            bound_u32,
-            bound_f32,
-            count_eq=False,
-        )
+        _gather(cnt_after, count_eq=False)
         return cnt_after, eq_kept
 
-    is_zero = bound_u32 == jnp.uint32(_POS_ZERO_ORDERED)
+    # Hoisting zero_bound keeps the strict compare at one op (FTZ-safe for subnormals).
+    strict_pred = (
+        (lambda v: lax.bitcast_convert_type(v, jnp.int32) > jnp.int32(0))
+        if zero_bound
+        else (lambda v: v > bound_f32)
+    )
     use_strict = eq_kept >= jnp.int32(ctx.k)
-
-    def _scan_strict():
-        # For bound == 0.0, int32(vals) > 0 captures every positive normal AND
-        # positive subnormal (even under FTZ) while rejecting ±0.0 and negatives.
-        return _run_predicate(
-            lambda v: jnp.where(
-                is_zero,
-                lax.bitcast_convert_type(v, jnp.int32) > jnp.int32(0),
-                v > bound_f32,
-            )
-        )
-
     cnt_after = lax.cond(
         use_strict,
-        _scan_strict,
+        lambda: _run_predicate(strict_pred),
         lambda: _run_predicate(lambda v: v >= bound_f32),
     )
     next_eq = lax.cond(
         use_strict,
-        lambda: _gather_tile_vals(
-            ctx,
-            t_off,
-            base,
-            cnt,
-            cnt_after,
-            eq_kept,
-            bound_u32,
-            bound_f32,
-            count_eq=False,
-        ),
-        lambda: _gather_tile_vals(
-            ctx,
-            t_off,
-            base,
-            cnt,
-            cnt_after,
-            eq_kept,
-            bound_u32,
-            bound_f32,
-            count_eq=True,
-        ),
+        lambda: _gather(cnt_after, count_eq=False),
+        lambda: _gather(cnt_after, count_eq=True),
     )
     return cnt_after, next_eq
 
 
-def _scan_candidates(ctx: _RowCtx, bound_u32, bound_f32, track_ties):
+def _scan_candidates(
+    ctx: _RowCtx, bound_u32, bound_f32, track_ties, *, seed_ready=True
+):
     """Stream HBM tiles through multi-bank scratch and filter candidates against ``bound_f32``.
 
-    ``track_ties`` is hoisted to a single row-level branch so normal rows run
-    the branchless ``>= bound_f32`` loop with zero per-tile tie overhead.
+    ``track_ties`` and ``is_zero`` are hoisted to row-level branches so hot loops
+    run a single compare with zero per-vector masking.
     """
     banks, key_tile = ctx.sem.shape[0], ctx.plan.key_tile
     full_tiles, tail_len, num_tiles = _row_tile_counts(ctx.row_len, key_tile)
 
-    def _scan_stream(*, cap_ties: bool):
+    def _scan_stream(*, cap_ties: bool, zero_bound: bool, full_unroll: int):
+        @pl.when(~seed_ready)
+        def _seed():
+            for offset in range(banks):
+                pl.when(offset < num_tiles)(
+                    lambda offset=offset: _copy_tile(ctx, jnp.int32(offset), wait=False)
+                )
+
         def _step_tile(t_idx, state, full_vecs, tail, *, unroll: int, refill: bool):
             cnt, eq_kept = state
             _copy_tile(ctx, t_idx, wait=True)
@@ -1096,6 +1100,7 @@ def _scan_candidates(ctx: _RowCtx, bound_u32, bound_f32, track_ties):
                     bound_f32,
                     unroll=unroll,
                     cap_ties=cap_ties,
+                    zero_bound=zero_bound,
                 ),
                 lambda: state,
             )
@@ -1109,7 +1114,7 @@ def _scan_candidates(ctx: _RowCtx, bound_u32, bound_f32, track_ties):
             0,
             full_tiles,
             lambda t, st: _step_tile(
-                t, st, key_tile // _SC_LANES, None, unroll=16, refill=True
+                t, st, key_tile // _SC_LANES, None, unroll=full_unroll, refill=True
             ),
             (jnp.int32(0), jnp.int32(0)),
         )
@@ -1127,11 +1132,16 @@ def _scan_candidates(ctx: _RowCtx, bound_u32, bound_f32, track_ties):
         )
         return state[0]
 
+    is_zero = bound_u32 == jnp.uint32(_POS_ZERO_ORDERED)
     with jax.named_scope("topk_sc_candidate_scan"):
         return lax.cond(
             track_ties,
-            lambda: _scan_stream(cap_ties=True),
-            lambda: _scan_stream(cap_ties=False),
+            lambda: lax.cond(
+                is_zero,
+                lambda: _scan_stream(cap_ties=True, zero_bound=True, full_unroll=8),
+                lambda: _scan_stream(cap_ties=True, zero_bound=False, full_unroll=8),
+            ),
+            lambda: _scan_stream(cap_ties=False, zero_bound=False, full_unroll=16),
         )
 
 
@@ -1171,6 +1181,7 @@ def _refine_candidates(ctx: _RowCtx, count, sparse_all_finite):
                     lambda i: ctx.candidate_ids[pl.ds(i * _SC_LANES, _SC_LANES)],
                     out_vals=ctx.out_vals,
                     out_slots=ctx.plan.out_dma_width,
+                    clear_k=ctx.k,
                 )
                 return jnp.bool_(True)
 
@@ -1189,29 +1200,79 @@ def _drain_seeded_tiles(ctx: _RowCtx, num_tiles):
 
 def _run_wide_sampled(ctx: _RowCtx):
     """Pilot-thresholded single-pass candidate scan with exact streaming fallback."""
+    half = ctx.plan.capacity // 2
+    lazy_retry = (ctx.k + _SC_LANES) <= half
+    # Keep samples in the upper half when k leaves room so a cnt < k retry reads
+    # them untouched with zero extra VMEM.
+    sample_ref = ctx.ordered.at[pl.ds(half, half)] if lazy_retry else ctx.ordered
     _, _, num_tiles = _row_tile_counts(ctx.row_len, ctx.plan.key_tile)
-    bound_u32, bound_f32, pilot_ok, track_ties = _pilot_bound(ctx, num_tiles)
+    bound_u32, bound_f32, pilot_ok, track_ties, sample_count, pilot_rank = _pilot_bound(
+        ctx, num_tiles, sample_ref
+    )
 
-    def _drain_and_zero():
+    # Single 2-step while_loop emits _scan_candidates/_refine_candidates once so
+    # SparseCore stays well below the 8,144-bundle limit.
+    def _attempt(st):
+        attempt, u32, f32, ties, _ = st
+        cnt = _scan_candidates(ctx, u32, f32, ties, seed_ready=attempt == 0)
+        sparse_ok = ctx.exclude_neg_inf & (u32 <= jnp.uint32(_ORDERED_FINITE_MIN))
+        can_finish = (cnt <= ctx.plan.capacity) & ((cnt >= ctx.k) | sparse_ok)
+        done = lax.cond(
+            can_finish,
+            lambda: _refine_candidates(ctx, cnt, sparse_ok),
+            lambda: jnp.bool_(False),
+        )
+        if not lazy_retry:
+            return (jnp.int32(2), u32, f32, ties, done)
+
+        def _next_floor():
+            ctx.radix.clear()
+            ctx.radix.for_chunks(
+                sample_count,
+                8,
+                lambda i, m: ctx.radix.add_top_byte(
+                    lax.bitcast_convert_type(
+                        sample_ref[pl.ds(i * _SC_LANES, _SC_LANES)], jnp.uint32
+                    ),
+                    mask=m,
+                ),
+            )
+            retry_rank = jnp.minimum(sample_count, pilot_rank * jnp.int32(2))
+            sel = ctx.radix.refine_threshold(
+                sample_ref,
+                sample_count,
+                retry_rank,
+                ctx.radix.pivot(retry_rank),
+                shifts=(16, 8),
+            )
+            fl_u32, fl_f32, fl_ok, fl_ties = _finalize_pilot_cutoff(
+                ctx, sample_ref, sample_count, sel
+            )
+            worth = fl_ok & (fl_u32 < u32)
+            return (
+                jnp.where(worth, jnp.int32(1), jnp.int32(2)),
+                jnp.where(worth, fl_u32, u32),
+                jnp.where(worth, fl_f32, f32),
+                jnp.where(worth, fl_ties, ties),
+                done,
+            )
+
+        need_retry = (~done) & (attempt == 0) & (cnt < ctx.k) & (~sparse_ok)
+        return lax.cond(
+            need_retry, _next_floor, lambda: (jnp.int32(2), u32, f32, ties, done)
+        )
+
+    init = (jnp.int32(0), bound_u32, bound_f32, track_ties, jnp.bool_(False))
+
+    def _drain_and_skip():
         _drain_seeded_tiles(ctx, num_tiles)
-        return jnp.int32(0)
+        return init
 
-    count = lax.cond(
-        pilot_ok,
-        lambda: _scan_candidates(ctx, bound_u32, bound_f32, track_ties),
-        _drain_and_zero,
-    )
-    sparse_all_finite = ctx.exclude_neg_inf & (
-        bound_u32 <= jnp.uint32(_ORDERED_FINITE_MIN)
-    )
-    can_finish = (
-        pilot_ok & (count <= ctx.plan.capacity) & ((count >= ctx.k) | sparse_all_finite)
-    )
     finished = lax.cond(
-        can_finish,
-        lambda: _refine_candidates(ctx, count, sparse_all_finite),
-        lambda: jnp.bool_(False),
-    )
+        pilot_ok,
+        lambda: lax.while_loop(lambda s: (s[0] < 2) & (~s[4]), _attempt, init),
+        _drain_and_skip,
+    )[4]
     lax.cond(finished, lambda: None, lambda: _run_streaming_fallback(ctx))
 
 
