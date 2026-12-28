@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-only unit tests for SPTP fused-RS MoE prefill optimizations."""
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -176,3 +177,7 @@ def test_folded_fp4_to_fp8_no_overflow_and_exact_bound(scales):
             np.testing.assert_allclose(
                 np.asarray(recon), np.asarray(exact), rtol=0.08, atol=1e-4
             )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

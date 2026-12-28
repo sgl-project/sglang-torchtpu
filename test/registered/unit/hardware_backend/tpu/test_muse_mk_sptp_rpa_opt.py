@@ -2,6 +2,7 @@
 """Host-only unit tests for SPTP batched-RPA prefill optimizations."""
 
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -223,3 +224,7 @@ def test_exp2_valu_quad_bf16_ref_extreme_clamping(val, expected_clamped):
     )
     assert bool(jnp.all(jnp.isfinite(got)))
     assert bool(jnp.array_equal(got, ref))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
