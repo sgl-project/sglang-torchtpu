@@ -26,7 +26,7 @@ from sglang_tpu.testing.evals import run_model_config
 from sglang_tpu.testing.utils.launcher_test_case import TPULauncherTestCase
 
 register_tpu_ci(
-    est_time=3600,
+    est_time=1700,
     suite="nightly-tpu-perf-deepseek-v3-1",
     nightly=True,
     labels=["singlehost", "deepseek-v3-1", "perf"],

@@ -22,7 +22,7 @@ from sglang_tpu.testing.utils.server_test_suite import resolve_tpu_model_path
 
 # Nightly only: the ring kernel needs all eight cores of the host in one mesh.
 register_tpu_ci(
-    est_time=1200,
+    est_time=1540,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "qwen3-30b-a3b", "pcp-ring"],

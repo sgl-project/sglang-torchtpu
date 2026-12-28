@@ -37,7 +37,7 @@ from sglang_tpu.multimodal_gen import hunyuan_image3, worker
 from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
 from sglang_tpu.quantization.moe import TpuUnquantizedFusedMoEMethod
 
-register_tpu_ci(est_time=120, suite="nightly-tpu-4-v7", nightly=True)
+register_tpu_ci(est_time=30, suite="nightly-tpu-4-v7", nightly=True)
 
 HIDDEN, EXPERTS, TOP_K, MOE_WIDTH = 256, 8, 2, 128
 

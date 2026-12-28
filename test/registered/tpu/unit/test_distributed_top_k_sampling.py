@@ -26,7 +26,7 @@ from sglang.test.test_utils import CustomTestCase
 # The latency benchmark below runs only on the nightly full-matrix run, which
 # is where the speed gate lives; see the guard in _run_distributed_worker.
 register_tpu_ci(
-    est_time=900,
+    est_time=640,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "infra", "tp"],

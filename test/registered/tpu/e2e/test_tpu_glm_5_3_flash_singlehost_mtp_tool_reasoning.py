@@ -30,7 +30,7 @@ from sglang_tpu.testing.utils.accuracy_base import (
 from sglang_tpu.testing.utils.launcher_test_case import TPULauncherTestCase
 
 register_tpu_ci(
-    est_time=3000,
+    est_time=720,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "glm-5.3-flash", "spec", "tool-call"],
