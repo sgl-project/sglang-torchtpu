@@ -16,7 +16,8 @@ import torch.distributed as dist
 from sglang.srt.distributed import parallel_state
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import publish_build_topology
-from sglang_tpu import dp_replicas, shared_slice
+from sglang_tpu import dp_replicas, replica_group, shared_slice
+from sglang_tpu.attention_pallas_rpa_dcp import gather_heads
 from sglang_tpu.compilation.compiled_forward_shim import in_model_forward
 from sglang_tpu.replica_group import ReplicaGroupCoordinator
 from sglang_tpu.tpu_platform import TpuSRTPlatform
@@ -27,6 +28,8 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 @pytest.fixture(autouse=True)
 def reset_session(monkeypatch):
     monkeypatch.setattr(dp_replicas, "_active_session", None)
+    # CPU workers have neither a TPU mesh nor a JAX export backend.
+    monkeypatch.setattr(replica_group, "_slice_subgroup_collective_op", Mock())
     monkeypatch.setenv("SGLANG_USE_MESSAGE_QUEUE_BROADCASTER", "0")
     monkeypatch.delenv("TPU_VISIBLE_DEVICES", raising=False)
     monkeypatch.delenv("TPU_WORKER_HOSTNAMES", raising=False)
@@ -156,9 +159,58 @@ def test_forward_collective_mesh(
         [[0, 1], [2, 3]], local_rank=rank, backend="tpu_dist", group_name=group_name
     )
     assert group.device_group is groups[(rank, rank + 1)]
-    tensor = SimpleNamespace(is_cpu=False, device=SimpleNamespace(type="tpu"))
     with in_model_forward():
-        assert group._use_engine_world_collective(tensor) is use_engine_world
+        op = group._forward_collective("all_reduce", "tpu")
+        assert (op is not None) is use_engine_world
+        assert group._forward_collective("all_reduce", "cpu") is None
+
+
+def test_dcp_subgroup_fullgraph(monkeypatch):
+    # DP2 x TP4 with DCP2. Only emulate device selection and the two transports:
+    # the real coordinator, Dynamo route and batched RPA gather all run here.
+    session = dp_replicas.ReplicaSession(0, 2, 4, 1, device=0, dcp_size=2)
+    session.device_groups = {
+        ranks: object()
+        for ranks in dp_replicas.device_group_ranks(2, 4, 1, dcp_size=2)
+        if 0 in ranks
+    }
+    monkeypatch.setattr(dp_replicas, "_active_session", session)
+    monkeypatch.setattr(parallel_state.platforms, "current_platform", TpuSRTPlatform())
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(dist, "new_group", Mock())
+
+    def build(kind, outer, sub, strided, pg):
+        assert not torch.compiler.is_compiling()
+        assert (outer, sub, strided) == (2, 2, False)
+        assert pg is session.device_groups[(0, 1, 2, 3)]
+        if kind == "all_reduce":
+            return lambda x: x + 10
+        return None
+
+    monkeypatch.setattr(replica_group, "_slice_subgroup_collective_op", build)
+    group = parallel_state.init_model_parallel_group(
+        [[0, 1], [2, 3]], local_rank=0, backend="tpu_dist", group_name="dcp"
+    )
+    route = group._forward_collective
+    monkeypatch.setattr(
+        group, "_forward_collective", lambda kind, _: route(kind, "tpu")
+    )
+    monkeypatch.setattr(
+        parallel_state.GroupCoordinator, "all_reduce", lambda self, x: x - 1
+    )
+
+    @torch.compile(backend="eager", fullgraph=True)
+    def gather(x, rank):
+        return gather_heads(x, group, 2, rank)
+
+    x, rank = torch.tensor([[[2.0]]]), torch.tensor(0)
+    padded = torch.tensor([[[2.0], [0.0]]])
+    with in_model_forward():
+        torch.testing.assert_close(gather(x, rank), padded + 10)
+    # The same compiled callable must not retain the forward mesh outside it.
+    torch.testing.assert_close(gather(x, rank), padded - 1)
 
 
 def test_replica_boxes_tile_a_4x4x4(monkeypatch):

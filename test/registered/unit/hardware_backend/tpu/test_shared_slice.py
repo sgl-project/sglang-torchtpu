@@ -395,18 +395,13 @@ class TestMultiEngineSlice(CustomTestCase):
 
     def test_in_place_logits_gather_uses_engine_mesh(self):
         group = object.__new__(ReplicaGroupCoordinator)
-        world = object()
-        group._sub_collective_spec = (2, 2, False, world)
+        group.world_size = 2
         logits = torch.arange(6).reshape(2, 3)
         expected = torch.stack([logits, logits + 6])
-        with (
-            patch.object(group, "_use_engine_world_collective", return_value=True),
-            patch("sglang_tpu.replica_group._slice_subgroup_collective_op") as build,
-        ):
-            build.return_value = lambda x: torch.cat([x, x + 6], dim=-1)
+        ops = {"all_gather": lambda x: torch.cat([x, x + 6], dim=-1)}
+        with patch.object(group, "_forward_collective", lambda kind, _: ops[kind]):
             output = torch.empty_like(expected)
             self.assertIsNone(group.all_gather_into_tensor(output, logits))
-            build.assert_called_once_with("all_gather", 2, 2, False, world)
             torch.testing.assert_close(output, expected)
             flat = torch.empty(4, 3, dtype=logits.dtype)
             group.all_gather_into_tensor(flat, logits)

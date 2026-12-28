@@ -112,7 +112,7 @@ class ReplicaGroupCoordinator(GroupCoordinator):
             raise ValueError(f"No replica group contains engine rank {engine_rank}")
         kwargs["rank_offset"] = rank_base
         super().__init__(group_ranks, *args, **kwargs)
-        self._sub_collective_spec = None
+        self._forward_ops = {}
         # Pipeline replicas compile each stage on its own TP mesh. An engine-wide
         # collective would give the same graph a second device assignment.
         if isinstance(session, ReplicaSession) and session.pp_size > 1:
@@ -129,34 +129,21 @@ class ReplicaGroupCoordinator(GroupCoordinator):
             if engine_world_pg is not None and len(self.ranks) >= 2:
                 step = self.ranks[1] - self.ranks[0]
                 outer = engine_size // self.world_size
-                if step == 1 and all(
-                    self.ranks[i] - self.ranks[i - 1] == 1
-                    for i in range(1, len(self.ranks))
+                if step in (1, outer) and all(
+                    b - a == step for a, b in zip(self.ranks, self.ranks[1:])
                 ):
-                    self._sub_collective_spec = (
-                        outer,
-                        self.world_size,
-                        False,
-                        engine_world_pg,
-                    )
-                elif step == outer and all(
-                    self.ranks[i] - self.ranks[i - 1] == outer
-                    for i in range(1, len(self.ranks))
-                ):
-                    self._sub_collective_spec = (
-                        outer,
-                        self.world_size,
-                        True,
-                        engine_world_pg,
-                    )
+                    # Mesh discovery and custom-op registration cannot run in a
+                    # fullgraph trace. Only export the JAX program on first use.
+                    self._forward_ops = {
+                        kind: _slice_subgroup_collective_op(
+                            kind, outer, self.world_size, step == outer, engine_world_pg
+                        )
+                        for kind in ("all_reduce", "all_gather", "reduce_scatter")
+                    }
 
-    def _use_engine_world_collective(self, tensor: torch.Tensor) -> bool:
-        if (
-            self._sub_collective_spec is None
-            or tensor.is_cpu
-            or tensor.device.type != "tpu"
-        ):
-            return False
+    def _forward_collective(self, kind: str, device_type: str):
+        if not self._forward_ops or device_type != "tpu":
+            return None
         # The TPU-only forward shim loads the model runner and the distributed stack.
         from sglang_tpu.compilation.compiled_forward_shim import (
             in_model_forward_active,
@@ -166,14 +153,11 @@ class ReplicaGroupCoordinator(GroupCoordinator):
         # (e.g. 32 devices for attn-DP2 x EP32), whereas standalone per-group
         # ops outside the forward (e.g. a standalone sampler) compile on the
         # subgroup's own 16-device assignment.
-        return in_model_forward_active()
+        return self._forward_ops[kind] if in_model_forward_active() else None
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
-        if self._use_engine_world_collective(input_):
-            outer, sub, strided, engine_world_pg = self._sub_collective_spec
-            op = _slice_subgroup_collective_op(
-                "all_reduce", outer, sub, strided, engine_world_pg
-            )
+        op = self._forward_collective("all_reduce", input_.device.type)
+        if op is not None:
             return op(input_.contiguous().reshape(1, 1, -1)).reshape(input_.shape)
         return super().all_reduce(input_)
 
@@ -183,23 +167,20 @@ class ReplicaGroupCoordinator(GroupCoordinator):
         dim: int = -1,
         output_tensor_list: list[torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        if output_tensor_list is None and self._use_engine_world_collective(input_):
-            outer, sub, strided, engine_world_pg = self._sub_collective_spec
+        op = self._forward_collective("all_gather", input_.device.type)
+        if output_tensor_list is None and op is not None:
             if dim < 0:
                 dim += input_.dim()
             x_m = input_.movedim(dim, 0).contiguous()
-            op = _slice_subgroup_collective_op(
-                "all_gather", outer, sub, strided, engine_world_pg
-            )
             gathered = op(x_m.reshape(1, 1, -1))
-            out_shape = (sub * x_m.shape[0], *x_m.shape[1:])
+            out_shape = (self.world_size * x_m.shape[0], *x_m.shape[1:])
             return gathered.reshape(out_shape).movedim(0, dim).contiguous()
         return super().all_gather(
             input_, dim=dim, output_tensor_list=output_tensor_list
         )
 
     def all_gather_into_tensor(self, output: torch.Tensor, input: torch.Tensor):
-        if self._use_engine_world_collective(input):
+        if self._forward_collective("all_gather", input.device.type) is not None:
             # Attention logits use a leading rank dimension; other callers
             # concatenate on dimension zero. Both layouts have the same order.
             output.copy_(self.all_gather(input, dim=0).reshape(output.shape))
@@ -207,11 +188,8 @@ class ReplicaGroupCoordinator(GroupCoordinator):
         return super().all_gather_into_tensor(output, input)
 
     def reduce_scatter_tensor(self, output: torch.Tensor, input: torch.Tensor):
-        if self._use_engine_world_collective(input):
-            outer, sub, strided, engine_world_pg = self._sub_collective_spec
-            op = _slice_subgroup_collective_op(
-                "reduce_scatter", outer, sub, strided, engine_world_pg
-            )
+        op = self._forward_collective("reduce_scatter", input.device.type)
+        if op is not None:
             rs = op(input.contiguous().reshape(1, 1, -1)).reshape(output.shape)
             output.copy_(rs)
             return output
