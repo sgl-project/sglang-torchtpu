@@ -330,6 +330,12 @@ def _prepare_tpu_env(
         # inherited by child ranks -- don't clobber an already-set value.
         _set_torch_tpu_topology_env_single(world_size)
 
+    if resolve_single_host_topology and envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get():
+        # Only in workers, after placement and endpoint construction but before
+        # even topology discovery can import TorchTPU. Separate parents cannot
+        # share its PID-keyed local store; let each rank use the world store.
+        os.environ.pop("TORCH_TPU_DEVICES_PER_HOST", None)
+
     if (
         len(hosts) <= 1
         and resolve_single_host_topology

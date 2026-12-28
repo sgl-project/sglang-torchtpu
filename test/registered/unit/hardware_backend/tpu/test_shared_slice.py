@@ -158,6 +158,61 @@ class TestSliceEnvironment(CustomTestCase):
 
 
 class TestMultiEngineSlice(CustomTestCase):
+    def test_disable_local_store_before_worker_topology_discovery(self):
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    shared_slice.ENV_VAR: "4,8,h:1234",
+                    "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                    "TORCH_TPU_DEVICES_PER_HOST": "8",
+                    "TORCH_TPU_SLICEBUILDER_ADDRESSES": ",".join(
+                        f"localhost:{8000 + r}" for r in range(8)
+                    ),
+                    "RANK": "0",
+                    "WORLD_SIZE": "2",
+                },
+                clear=True,
+            ),
+            patch(
+                "sglang_tpu.patches._resolve_single_host_tpu_topology",
+                side_effect=StopIteration,
+            ) as discover,
+        ):
+            _prepare_tpu_env(2)
+            self.assertEqual(os.environ["TORCH_TPU_DEVICES_PER_HOST"], "8")
+            # Stop at the first possible TorchTPU import in the worker.
+            with self.assertRaises(StopIteration):
+                TpuSRTPlatform().init_backend()
+            discover.assert_called_once_with(8)
+            self.assertIsNone(os.getenv("TORCH_TPU_DEVICES_PER_HOST"))
+
+    def test_worker_uses_physical_host_width_before_disabling_local_store(self):
+        with patch.dict(
+            os.environ,
+            {
+                shared_slice.ENV_VAR: "4,8,h:1234",
+                "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                "TPU_WORKER_HOSTNAMES": "host0,host1",
+                "TORCH_TPU_DEVICES_PER_HOST": "4",
+                "TPU_TOPOLOGY": "2x2x2",
+                "TORCH_TPU_BASE_PORT": "8070",
+                "RANK": "1",
+                "WORLD_SIZE": "2",
+            },
+            clear=True,
+        ):
+            _prepare_tpu_env(2)
+            shared_slice.enter_slice_env(shared_slice.spec())
+            _prepare_tpu_env(8, resolve_single_host_topology=True)
+            self.assertEqual(os.environ["LOCAL_RANK"], "1")
+            self.assertEqual(os.environ["LOCAL_WORLD_SIZE"], "4")
+            self.assertEqual(
+                os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")[5],
+                "host1:8071",
+            )
+            self.assertIsNone(os.getenv("TORCH_TPU_DEVICES_PER_HOST"))
+
     def test_rejects_invalid_placements(self):
         for layout, reason in [
             ([(0, 0)], "Invalid"),
