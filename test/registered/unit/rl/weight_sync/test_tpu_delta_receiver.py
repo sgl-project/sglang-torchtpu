@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import multiprocessing as mp
 import os
 import socket
 import struct
@@ -815,28 +816,6 @@ class TestTpuDeltaReceiver(CustomTestCase):
             stale_raw,
         )
 
-        # Hold t_lock so the stale writer finishes Adler-32 and blocks right before mutation.
-        real_t_lock = receiver._tensor_locks["w"]
-        entered_adler = threading.Event()
-        entering_lock = threading.Event()
-        orig_adler = tpu_delta_receiver.adler32_u32
-
-        class _SignalingLock:
-            def __enter__(self):
-                entering_lock.set()
-                real_t_lock.acquire()
-                return self
-
-            def __exit__(self, exc_type, exc, tb):
-                real_t_lock.release()
-                return False
-
-        def _signal_adler(data):
-            result = orig_adler(data)
-            if bytes(data) == stale_raw:
-                entered_adler.set()
-            return result
-
         receiver.begin_receive(
             stream_id=stream_id,
             base_version=gap_byteplane.FULL_BASE_VERSION,
@@ -852,26 +831,36 @@ class TestTpuDeltaReceiver(CustomTestCase):
                 stale_err,
             )
         )
-        with patch.object(tpu_delta_receiver, "adler32_u32", side_effect=_signal_adler):
-            receiver._tensor_locks["w"] = _SignalingLock()
-            real_t_lock.acquire()
+        # Reserve the whole tensor so the writer must wait after checksum validation.
+        gate = receiver._tensor_gates["w"]
+        waiting = threading.Event()
+        real_wait = receiver._cond.wait
+
+        def signal_wait(timeout=None):
+            if threading.current_thread() is t:
+                waiting.set()
+            return real_wait(timeout)
+
+        with receiver._cond:
+            gate.ranges.append(None)
+        with patch.object(receiver._cond, "wait", signal_wait):
             try:
                 t.start()
-                self.assertTrue(entered_adler.wait(timeout=2.0))
-                self.assertTrue(entering_lock.wait(timeout=2.0))
-                # Pre-fix code sets mirror_mutated before acquiring t_lock.
+                self.assertTrue(waiting.wait(timeout=2.0))
                 self.assertFalse(old_active.mirror_mutated)
                 with self.assertRaises(TimeoutError):
                     receiver.install(target_version=1, timeout_s=0.05)
             finally:
-                real_t_lock.release()
-                if t.is_alive():
-                    t.join(timeout=2.0)
-                receiver._tensor_locks["w"] = real_t_lock
-            self.assertFalse(t.is_alive())
+                with receiver._cond:
+                    gate.ranges.remove(None)
+                    receiver._cond.notify_all()
+                t.join(timeout=2.0)
+        self.assertFalse(t.is_alive())
+        self.assertFalse(old_active.mirror_mutated)
 
         self.assertEqual(len(stale_err), 1)
         self.assertIsInstance(stale_err[0], RuntimeError)
+        self.assertIn("after active sync ended", str(stale_err[0]))
         _anchor_single_tensor(
             receiver,
             stream_id=stream_id,
@@ -1426,6 +1415,34 @@ class TestTpuDeltaReceiver(CustomTestCase):
             256 * 2048 * 2,
         )
 
+    def _run_tp_workers(self, worker, *args):
+        ctx = mp.get_context("spawn")
+        out_q = ctx.Queue()
+        # Both ranks import Torch and SGLang before the collective timeout starts.
+        ready = ctx.Barrier(3, timeout=60)
+        procs = [
+            ctx.Process(target=worker, args=(rank, ready, *args, out_q))
+            for rank in (0, 1)
+        ]
+        try:
+            for proc in procs:
+                proc.start()
+            ready.wait()
+            deadline = time.monotonic() + 30.0
+            for rank, proc in enumerate(procs):
+                proc.join(timeout=max(0.0, deadline - time.monotonic()))
+                self.assertFalse(
+                    proc.is_alive(), f"rank {rank} timed out after startup"
+                )
+                self.assertEqual(proc.exitcode, 0, f"rank {rank} exited non-zero")
+            return dict(out_q.get(timeout=5) for _ in procs)
+        finally:
+            for proc in procs:
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=5)
+            out_q.close()
+
     def test_tp_sharded_non_expert_gloo_full_asymmetric_delta_and_error(self) -> None:
         stream_id = uuid.uuid4().hex
         full_shape = [256, 2048]  # 1 MiB bf16 -> meets _MIN_TP_SHARD_BYTES
@@ -1440,32 +1457,15 @@ class TestTpuDeltaReceiver(CustomTestCase):
         v2_full = v1_full.clone()
         v2_full[0, 3] = 7.5  # Only TP rank 0's shard changes in v=2.
 
-        import multiprocessing as mp
-
-        ctx = mp.get_context("spawn")
-        out_q = ctx.Queue()
-        proc0 = ctx.Process(
-            target=_tp_delta_gloo_worker,
-            args=(0, init_path, stream_id, name, full_shape, v1_full, v2_full, out_q),
+        results = self._run_tp_workers(
+            _tp_delta_gloo_worker,
+            init_path,
+            stream_id,
+            name,
+            full_shape,
+            v1_full,
+            v2_full,
         )
-        proc1 = ctx.Process(
-            target=_tp_delta_gloo_worker,
-            args=(1, init_path, stream_id, name, full_shape, v1_full, v2_full, out_q),
-        )
-        proc0.start()
-        proc1.start()
-        try:
-            deadline = time.monotonic() + 30.0
-            for p in (proc0, proc1):
-                p.join(timeout=max(0.0, deadline - time.monotonic()))
-        finally:
-            for p in (proc0, proc1):
-                if p.is_alive():
-                    p.terminate()
-                    p.join(timeout=5)
-        self.assertEqual(proc0.exitcode, 0, "rank 0 exited non-zero")
-        self.assertEqual(proc1.exitcode, 0, "rank 1 exited non-zero")
-        results = dict(out_q.get(timeout=5) for _ in range(2))
         for r in (0, 1):
             self.assertIsNone(results[r]["error"], f"rank {r}: {results[r]['error']}")
             self.assertEqual(results[r]["mirror_shape"], (128, 2048))
@@ -1590,31 +1590,9 @@ class TestTpuDeltaReceiver(CustomTestCase):
         with tempfile.NamedTemporaryFile(delete=False) as init_file:
             init_path = init_file.name
         self.addCleanup(lambda: os.path.exists(init_path) and os.unlink(init_path))
-        import multiprocessing as mp
-
-        ctx = mp.get_context("spawn")
-        out_q = ctx.Queue()
-        procs = [
-            ctx.Process(
-                target=_tp_delta_multichunk_fail_worker,
-                args=(r, init_path, stream_id, out_q),
-            )
-            for r in (0, 1)
-        ]
-        for p in procs:
-            p.start()
-        try:
-            deadline = time.monotonic() + 30.0
-            for p in procs:
-                p.join(timeout=max(0.0, deadline - time.monotonic()))
-        finally:
-            for p in procs:
-                if p.is_alive():
-                    p.terminate()
-                    p.join(timeout=5)
-        for r, p in enumerate(procs):
-            self.assertEqual(p.exitcode, 0, f"rank {r} exited non-zero")
-        results = dict(out_q.get(timeout=5) for _ in range(2))
+        results = self._run_tp_workers(
+            _tp_delta_multichunk_fail_worker, init_path, stream_id
+        )
         for r in (0, 1):
             self.assertIsNone(results[r]["error"], f"rank {r}: {results[r]['error']}")
             self.assertTrue(results[r]["failed_cleanly"])
@@ -2777,6 +2755,7 @@ class TestTpuDeltaReceiver(CustomTestCase):
 
 def _tp_delta_gloo_worker(
     rank: int,
+    ready,
     init_path: str,
     stream_id: str,
     name: str,
@@ -2790,6 +2769,7 @@ def _tp_delta_gloo_worker(
     info: dict[str, Any] = {"error": None}
     receiver = None
     try:
+        ready.wait()
         dist.init_process_group(
             backend="gloo",
             init_method=f"file://{init_path}",
@@ -2964,7 +2944,7 @@ def _tp_delta_gloo_worker(
 
 
 def _tp_delta_multichunk_fail_worker(
-    rank: int, init_path: str, stream_id: str, out_q: Any
+    rank: int, ready, init_path: str, stream_id: str, out_q: Any
 ) -> None:
     import torch.distributed as dist
 
@@ -2975,6 +2955,7 @@ def _tp_delta_multichunk_fail_worker(
     }
     receiver = None
     try:
+        ready.wait()
         dist.init_process_group(
             backend="gloo",
             init_method=f"file://{init_path}",
