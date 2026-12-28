@@ -13,12 +13,17 @@ from sglang_tpu.megakernels.muse_megakernel.common.config import PFConfig
 RB = 512
 
 
-def o_gate_call(c: PFConfig, tm: int = 512):
+def o_gate_call(c: PFConfig, tm: int = 512, *, head_norm: bool = True):
     """(o [Hkv, T, G / 2, 2, 128] bf16 RPA output, its token-major rows in slot 0, gate [T, qd]
     bf16) -> (e4m3 [qd, T], f32 [T, 1] row scale).
 
     Slot 0 holds [T, Hkv * G * hd] rows: column block j is the low (j even) / high (j odd) bf16
-    of u32 row (t, j // 2), a head pair as is. The [qd, T] output transposes e4m3 tiles."""
+    of u32 row (t, j // 2), a head pair as is. The [qd, T] output transposes e4m3 tiles.
+
+    When ``head_norm=False``, RPA has already applied weightless per-head RMS norm inside
+    ``store_tile`` (``out_head_norm_eps=c.rms_eps``), eliminating the 2-pass bf16 dot and
+    associated VREG spills here.
+    """
     T, qd, hd = c.rows, c.q_dim, c.head_dim
     hkv, gq = c.kv_heads, c.q_heads // c.kv_heads
     npair = gq // 2
@@ -30,10 +35,11 @@ def o_gate_call(c: PFConfig, tm: int = 512):
 
     def kernel_v14(o_ref, g_ref, x_ref, s_ref, a_ref):
         ou = o_ref.bitcast(jnp.uint32)  # [1, tm * G / 2, 128]
-        blk = (
-            jax.lax.broadcasted_iota(jnp.int32, (128, 128), 0) // hd
-            == jax.lax.broadcasted_iota(jnp.int32, (128, 128), 1) // hd
-        ).astype(jnp.bfloat16)
+        if head_norm:
+            blk = (
+                jax.lax.broadcasted_iota(jnp.int32, (128, 128), 0) // hd
+                == jax.lax.broadcasted_iota(jnp.int32, (128, 128), 1) // hd
+            ).astype(jnp.bfloat16)
         for r0 in range(0, tm, RB):
             m = jnp.zeros((RB, 128), jnp.float32)
             for j in range(hkv * npair):
@@ -42,16 +48,19 @@ def o_gate_call(c: PFConfig, tm: int = 512):
                     x2 = pltpu.bitcast(w & jnp.uint32(0xFFFF0000), jnp.float32)
                 else:
                     x2 = pltpu.bitcast(w << 16, jnp.float32)
-                # head sums of squares as two bf16 dots (hi + lo), not a 6-pass f32 dot
-                q = x2 * x2
-                qh = q.astype(jnp.bfloat16)
-                ql = (q - qh.astype(jnp.float32)).astype(jnp.bfloat16)
-                ss = jnp.dot(qh, blk, preferred_element_type=jnp.float32) + jnp.dot(
-                    ql, blk, preferred_element_type=jnp.float32
-                )
                 col = j * 128
                 gf = g_ref[pl.ds(r0, RB), col : col + 128].astype(jnp.float32)
-                a = jax.nn.sigmoid(gf) * x2 * jax.lax.rsqrt(ss / hd + c.rms_eps)
+                if head_norm:
+                    # head sums of squares as two bf16 dots (hi + lo), not a 6-pass f32 dot
+                    q = x2 * x2
+                    qh = q.astype(jnp.bfloat16)
+                    ql = (q - qh.astype(jnp.float32)).astype(jnp.bfloat16)
+                    ss = jnp.dot(qh, blk, preferred_element_type=jnp.float32) + jnp.dot(
+                        ql, blk, preferred_element_type=jnp.float32
+                    )
+                    a = jax.nn.sigmoid(gf) * x2 * jax.lax.rsqrt(ss / hd + c.rms_eps)
+                else:
+                    a = jax.nn.sigmoid(gf) * x2
                 a_ref[pl.ds(r0, RB), col : col + 128] = a
                 m = jnp.maximum(m, jnp.abs(a))
             sc = jnp.maximum(jnp.max(m, axis=1, keepdims=True), 1e-30) / 448.0
@@ -62,6 +71,8 @@ def o_gate_call(c: PFConfig, tm: int = 512):
                 jnp.float8_e4m3fn
             )
             x_ref[:, pl.ds(r0, 128)] = x8.T
+
+    tag = "" if head_norm else "_nonorm"
 
     def call(o, gate):
         o3 = o.reshape(hkv, T * gq, 128)
@@ -83,7 +94,7 @@ def o_gate_call(c: PFConfig, tm: int = 512):
             ),
             scratch_shapes=[pltpu.VMEM((tm, qd), jnp.float32)],
             compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
-            name=f"muse_sptp_o_gate_pk_t{T}_m{tm}_v14",
+            name=f"muse_sptp_o_gate_pk_t{T}_m{tm}_v14{tag}",
         )(o3, gate.reshape(T, qd))
 
     return call
