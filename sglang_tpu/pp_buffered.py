@@ -977,20 +977,15 @@ def build_pp_buffered_handoff(
     rows_of: Callable[[Any], int],
     wire_tiles: bool = False,
     wire_tiles_error: str | None = None,
-    wire_tiles_off_reason: str | None = None,
 ) -> PPBufferedHandoff:
     """Create the stage's buffered hand-off on the device and verify the routing.
 
-    ``wire_tiles_error`` refuses the wire table on every rank; with
-    ``wire_tiles_off_reason`` (a well-formed table this rank turned off) the
-    wire stays off and rank 0 logs why, once every rank agrees it is off."""
+    ``wire_tiles_error`` refuses the wire table on every rank."""
     rank = pp_group.rank_in_group
     size = pp_group.world_size
     # The probe's transfers and every bucket's tile order follow the wire table,
     # so every rank must hold the same one, and no rank may have refused it,
-    # before any rank raises or posts a receive. A rank's compiled forwards
-    # already follow its own active table, so ranks whose active tables differ
-    # (one turned the wire off, another kept it) cannot be reconciled here.
+    # before any rank raises or posts a receive.
     table = tpu_envs.SGLANG_TPU_PP_WIRE_TILES.get() if wire_tiles else ""
     states: list = [None] * world_group.world_size
     torch.distributed.all_gather_object(
@@ -998,24 +993,18 @@ def build_pp_buffered_handoff(
         (
             tpu_envs.SGLANG_TPU_PP_WIRE_TILES.get(),
             table,
+            # The probe's row counts follow max_rows too (probe_rows).
+            max_rows,
             wire_tiles_error,
-            wire_tiles_off_reason,
-            # Every rank's capture writer and the writers of the modules in
-            # its capture directory (record_capture_launch).
-            pp_wire.capture_launch_state(),
         ),
         group=world_group.cpu_group,
     )
-    if len({state[:2] for state in states}) != 1 or any(state[2] for state in states):
+    if len({state[:3] for state in states}) != 1 or any(state[3] for state in states):
         raise RuntimeError(
             f"buffered hand-off stage {rank}: ranks disagree on or refuse the "
-            f"tile-ordered wire (SGLANG_TPU_PP_WIRE_TILES, active table, error, "
-            f"off reason by rank: {states})"
+            f"tile-ordered wire (SGLANG_TPU_PP_WIRE_TILES, active table, max rows, "
+            f"error by rank: {states})"
         )
-    capture_error = pp_wire.record_capture_launch([state[4] for state in states])
-    off_reasons = sorted({state[3] for state in states if state[3]})
-    if off_reasons and world_group.rank_in_group == 0:
-        logger.error("buffered hand-off: %s", "; ".join(off_reasons))
     handoff = PPBufferedHandoff(
         rank=rank,
         size=size,
@@ -1033,15 +1022,8 @@ def build_pp_buffered_handoff(
     )
     ok = handoff.probe()
     verdicts: list = [None] * world_group.world_size
-    torch.distributed.all_gather_object(
-        verdicts, (bool(ok), capture_error), group=world_group.cpu_group
-    )
-    capture_errors = [error for _, error in verdicts if error]
-    if capture_errors:
-        raise RuntimeError(
-            f"SGLANG_TPU_PP_WIRE_TILES_CAPTURE: {'; '.join(capture_errors)}"
-        )
-    if not all(verdict for verdict, _ in verdicts):
+    torch.distributed.all_gather_object(verdicts, bool(ok), group=world_group.cpu_group)
+    if not all(verdicts):
         raise RuntimeError(
             f"buffered hand-off stage {rank}: the hand-off self-test failed (rank "
             f"verdicts {verdicts}, column ranks {tuple(pp_group.ranks)}). "
