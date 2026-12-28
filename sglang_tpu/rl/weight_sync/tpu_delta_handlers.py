@@ -18,6 +18,11 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
+from sglang_tpu.rl.weight_sync.tpu_delta_layered import (
+    LAYERED_RELOAD_ENV,
+    layered_reload_enabled,
+    open_reload,
+)
 from sglang_tpu.rl.weight_sync.tpu_delta_receiver import (
     DEFAULT_H2D_CHUNK_BYTES,
     EXPERT_LAYOUT_ROW_MAJOR,
@@ -311,9 +316,12 @@ def init_receiver(
         )
     model_config = runner.model_config
     quantization = model_config.quantization
-    if quantization is not None:
+    if quantization is not None and not (
+        quantization == "fp8" and layered_reload_enabled()
+    ):
         raise ValueError(
-            f"tpu-delta requires unquantized BF16 rollout engines, got quantization={quantization!r}"
+            f"tpu-delta requires unquantized BF16 rollout engines, got quantization={quantization!r}; "
+            f"FP8 engines need {LAYERED_RELOAD_ENV}=1"
         )
     # The wire also carries FP32 auxiliary tensors. Check the resolved model
     # dtype here, before tearing down a working receiver.
@@ -547,6 +555,15 @@ def install(
         if not ok:
             raise RuntimeError(f"tpu-delta chunk load failed: {message}")
 
+    unit_installer = None
+    if layered_reload_enabled():
+        # begin_weight_update skipped the global restore, so the layers must be restored here.
+        unit_installer = open_reload(runner.model)
+        if unit_installer is None:
+            raise RuntimeError(
+                f"{LAYERED_RELOAD_ENV}=1 but begin_weight_update opened no layered reload on this engine"
+            )
+
     # Load intermediate chunks inline to bound transient HBM; return the final chunk so
     # plugin_weight_update marks the session as loaded and coordinates TP agreement.
     raw_chunk_bytes = payload.get("h2d_chunk_bytes")
@@ -558,6 +575,7 @@ def install(
             DEFAULT_H2D_CHUNK_BYTES if raw_chunk_bytes is None else raw_chunk_bytes
         ),
         emit_grouped_experts=emit_grouped,
+        unit_installer=unit_installer,
     )
     if emit_grouped and direct_targets is not None and final_weights:
         final_weights, d_cnt, fb_cnt, copy_s, unroll_s = _direct_copy_grouped_experts(

@@ -154,6 +154,9 @@ from sglang_tpu.models.inkling2_small.hooks import (
 )
 from sglang_tpu.rl.fp8_reload import hook_specs as fp8_reload_hooks
 from sglang_tpu.rl.gpt_oss_bf16_ep import hook_specs as gpt_oss_bf16_ep_hooks
+from sglang_tpu.rl.weight_sync.tpu_delta_layered import (
+    hook_specs as tpu_delta_layered_hooks,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -612,6 +615,7 @@ HOOKS.extend(expert_location_hooks())
 
 HOOKS.extend(qwen3_5_hooks())
 HOOKS.extend(gpt_oss_bf16_ep_hooks())
+HOOKS.extend(tpu_delta_layered_hooks())
 
 HOOKS.extend(compile_boundary_hooks())
 

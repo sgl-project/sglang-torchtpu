@@ -14,6 +14,10 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
 from sglang_tpu.rl.weight_sync.tpu_delta_handlers import DELTA_WEIGHT_UPDATE_HANDLERS
+from sglang_tpu.rl.weight_sync.tpu_delta_layered import (
+    LAYERED_RELOAD_ENV,
+    layered_reload_enabled,
+)
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
     TpuSyncReceiver,
@@ -63,6 +67,13 @@ def init_receiver(
         raise ValueError(
             "tpu-sync weight sync does not support EPLB / expert location "
             f"metadata with ep_size={ep_size}"
+        )
+
+    if layered_reload_enabled():
+        # The session's restore was deferred to the tpu-delta install; a tpu-sync load
+        # would write checkpoint-shaped tensors into quantized parameters.
+        raise ValueError(
+            f"{LAYERED_RELOAD_ENV}=1 engines take weight updates through tpu-delta only"
         )
 
     prev: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)

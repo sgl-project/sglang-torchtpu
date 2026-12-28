@@ -55,6 +55,7 @@ from sglang_tpu.rl.weight_sync.gap_byteplane import (
     stream_id_to_bytes,
     write_frame,
 )
+from sglang_tpu.rl.weight_sync.tpu_delta_layered import unit_of
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
     ReceiveSpec,
@@ -2405,6 +2406,91 @@ class TpuDeltaReceiver:
             prof_stats["gather_ag_s"] += t_ag_done - t_agree_done
         return [(self._specs[name].name, result_map.pop(name)) for name in names]
 
+    def _install_units(
+        self,
+        *,
+        dirty_names: list[str],
+        local_error: BaseException | None,
+        unit_installer: Any,
+        load_chunk: Callable[[list[tuple[str, torch.Tensor]]], None],
+        h2d_chunk_bytes: int,
+    ) -> tuple[list[tuple[str, torch.Tensor]], int]:
+        """Reload every layer that has a dirty tensor, one layer at a time.
+
+        A restored layer holds no weights, so all its tensors are loaded from the mirror,
+        not only the dirty ones. The last chunk of the last layer is returned unloaded and
+        that layer is left open: the scheduler loads the chunk and the installer finishes
+        the layer when the session ends.
+        """
+        local_units = sorted({unit_of(name) for name in dirty_names})
+        if self._tp_cpu_group is not None:
+            # TP ranks must enter the ICI all-gathers of the same layers, also when a delta
+            # is dirty on a subset of them.
+            try:
+                per_rank_units = agree_across_tp(
+                    self._tp_cpu_group,
+                    tp_size=self._tp_size,
+                    tp_rank=self._tp_rank,
+                    local_error=local_error,
+                    action="tpu_delta.install",
+                    state=local_units,
+                )
+            except BaseException:
+                with self._cond:
+                    self._committed_version = None
+                raise
+            units = sorted(
+                {unit for rank_units in per_rank_units for unit in rank_units}
+            )
+        else:
+            if local_error is not None:
+                raise local_error
+            units = local_units
+
+        names_of_unit: dict[int, list[str]] = {}
+        for name in sorted(self._specs):
+            names_of_unit.setdefault(unit_of(name), []).append(name)
+
+        final_weights: list[tuple[str, torch.Tensor]] = []
+        chunk_count = 0
+        for unit_index, unit in enumerate(units):
+            names = names_of_unit[unit]
+            # Gather chunks first: they run in lockstep across TP.
+            chunks = [
+                (True, chunk)
+                for chunk in _split_h2d_chunks(
+                    [n for n in names if self._specs[n].gather_on_tp],
+                    self._specs,
+                    h2d_chunk_bytes,
+                )
+            ] + [
+                (False, chunk)
+                for chunk in _split_h2d_chunks(
+                    [n for n in names if not self._specs[n].gather_on_tp],
+                    self._specs,
+                    h2d_chunk_bytes,
+                )
+            ]
+            chunk_count += len(chunks)
+            is_last_unit = unit_index == len(units) - 1
+            unit_installer.begin_unit(unit)
+            for chunk_index, (is_gather, chunk_names) in enumerate(chunks):
+                chunk_weights = (
+                    self._gather_chunk(chunk_names)
+                    if is_gather
+                    else self._h2d_chunk(chunk_names)
+                )
+                if is_last_unit and chunk_index == len(chunks) - 1:
+                    final_weights = chunk_weights
+                    break
+                load_chunk(chunk_weights)
+                # Drain deferred H2D/load ops so this chunk's HBM is freed before the next chunk allocates.
+                self._sync_device()
+                del chunk_weights
+            if not is_last_unit:
+                unit_installer.end_unit(unit)
+        return final_weights, chunk_count
+
     @torch.no_grad()
     def install(
         self,
@@ -2414,6 +2500,7 @@ class TpuDeltaReceiver:
         load_chunk: Callable[[list[tuple[str, torch.Tensor]]], None] | None = None,
         h2d_chunk_bytes: int = DEFAULT_H2D_CHUNK_BYTES,
         emit_grouped_experts: bool = False,
+        unit_installer: Any = None,
     ) -> list[tuple[str, torch.Tensor]]:
         """Wait for `target_version`, load intermediate chunks, and return the final chunk.
 
@@ -2423,6 +2510,8 @@ class TpuDeltaReceiver:
         When ``TPU_DELTA_PACKED_NONEXPERT=1``, packed non-expert host slabs are transferred in
         full per dirty dtype (scaling with non-expert model size rather than ``h2d_chunk_bytes``).
         """
+        if unit_installer is not None and load_chunk is None:
+            raise ValueError("a layered install (unit_installer) requires load_chunk")
         t0 = time.perf_counter()
         stream_id = ""
         dirty_names: list[str] = []
@@ -2574,7 +2663,16 @@ class TpuDeltaReceiver:
         h2d_ok = False
         commit_error: BaseException | None = None
         try:
-            if self._tp_gathered_count:
+            if unit_installer is not None:
+                final_weights, chunk_count = self._install_units(
+                    dirty_names=dirty_names,
+                    local_error=local_error,
+                    unit_installer=unit_installer,
+                    load_chunk=load_chunk,
+                    h2d_chunk_bytes=h2d_chunk_bytes,
+                )
+                agreed_gather_names, local_dirty_names = [], []
+            elif self._tp_gathered_count:
                 # Agree on gather names, chunk config, and whether any rank has local tensors so
                 # every TP rank enters the exact same lockstep collectives (no asymmetric hang).
                 local_gather_dirty = [
@@ -2657,7 +2755,9 @@ class TpuDeltaReceiver:
                 and n not in self._pretiled_names
                 and n not in self._packed_local_map
             ]
-            if load_chunk is None:
+            if unit_installer is not None:
+                pass
+            elif load_chunk is None:
                 gather_chunks = [agreed_gather_names] if agreed_gather_names else []
                 local_chunks = [rem_local_names] if rem_local_names else []
                 chunk_count = (
