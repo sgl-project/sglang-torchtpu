@@ -24,6 +24,7 @@ from torch._C._distributed_c10d import PrefixStore
 from sglang.srt.platforms.interface import WeightUpdateReceiver
 from sglang_tpu import dp_replicas
 from sglang_tpu.envs import envs
+from sglang_tpu.patches import validate_shared_slice_topology
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,7 @@ def validate_multi_engine_launch(pp_size: int, tp_size: int) -> None:
             != shared.size
         ):
             raise ValueError("TPU_WORKER_HOSTNAMES must describe the full shared slice")
+        validate_shared_slice_topology(shared.size)
     else:
         addresses = os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES", "").split(",")
         if (

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.platforms.interface import SRTPlatform, WeightUpdateReceiver
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -287,6 +288,63 @@ class TestMultiEngineSlice(CustomTestCase):
                     )
         self.assertEqual(bindings, list(range(8)))
 
+    @parameterized.expand(
+        [
+            ("device_grid", {"TORCH_TPU_TOPOLOGY": "2,2,2,2"}),
+            ("chip_grid", {"TPU_TOPOLOGY": "2x2x2"}),
+        ]
+    )
+    def test_multihost_topology_survives_parent_and_worker(self, _, topology):
+        with patch.dict(
+            os.environ,
+            {
+                shared_slice.ENV_VAR: "8,16,h:1234",
+                "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                "TPU_WORKER_HOSTNAMES": "host0,host1",
+                "TORCH_TPU_DEVICES_PER_HOST": "8",
+                "TORCH_TPU_SLICEBUILDER_ADDRESSES": "localhost:1",
+                "RANK": "0",
+                "WORLD_SIZE": "4",
+                **topology,
+            },
+            clear=True,
+        ):
+            shared_slice.validate_multi_engine_launch(1, 4)
+            _prepare_tpu_env(4)
+            self.assertEqual(os.environ["TORCH_TPU_TOPOLOGY"], "2,2,2,2")
+            shared_slice.enter_slice_env(shared_slice.spec())
+            _prepare_tpu_env(16, resolve_single_host_topology=True)
+            self.assertEqual(os.environ["TORCH_TPU_TOPOLOGY"], "2,2,2,2")
+            endpoints = os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")
+            self.assertEqual(len(endpoints), 16)
+            self.assertEqual(endpoints[8], "host1:8070")
+
+    @parameterized.expand(
+        [
+            ("missing", "", ""),
+            ("partial", "2,2,1,2", ""),
+            ("bad_shape", "4,4", ""),
+            ("negative", "-2,-2,2,2", ""),
+            ("bad_grid", "", "2x0x2"),
+            ("indivisible", "", "2x2x3"),
+            ("conflict", "2,2,2,2", "4x2x1"),
+        ]
+    )
+    def test_rejects_invalid_multihost_topology(self, _, topology, chips):
+        with patch.dict(
+            os.environ,
+            {
+                shared_slice.ENV_VAR: "8,16,h:1234",
+                "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                "TPU_WORKER_HOSTNAMES": "host0,host1",
+                "TORCH_TPU_DEVICES_PER_HOST": "8",
+                "TORCH_TPU_TOPOLOGY": topology,
+                "TPU_TOPOLOGY": chips,
+            },
+        ):
+            with self.assertRaisesRegex(ValueError, "TOPOLOGY"):
+                shared_slice.validate_multi_engine_launch(1, 4)
+
     def test_missing_rendezvous_and_unbuffered_pipeline_are_rejected(self):
         with patch.dict(
             os.environ,
@@ -297,6 +355,7 @@ class TestMultiEngineSlice(CustomTestCase):
                 "TORCH_TPU_SLICEBUILDER_ADDRESSES": "localhost:1,localhost:2",
                 "TPU_WORKER_HOSTNAMES": "",
             },
+            clear=True,
         ):
             with self.assertRaisesRegex(ValueError, "SLICEBUILDER_ADDRESSES"):
                 shared_slice.validate_multi_engine_launch(1, 2)
@@ -307,6 +366,7 @@ class TestMultiEngineSlice(CustomTestCase):
                 shared_slice.validate_multi_engine_launch(2, 2)
             os.environ["TPU_WORKER_HOSTNAMES"] = "host0,host1"
             os.environ["TORCH_TPU_DEVICES_PER_HOST"] = "2"
+            os.environ["TORCH_TPU_TOPOLOGY"] = "2,1,1,2"
             shared_slice.validate_multi_engine_launch(2, 1)
 
     def test_in_place_logits_gather_uses_engine_mesh(self):
