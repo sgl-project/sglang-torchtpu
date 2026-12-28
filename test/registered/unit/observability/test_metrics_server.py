@@ -25,7 +25,7 @@ from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils.network import is_free_ipv4_port, try_bind_socket
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 HOST = "127.0.0.1"
 
