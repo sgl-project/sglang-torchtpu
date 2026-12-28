@@ -36,24 +36,31 @@ def main_kernel(
     indices_hbm_ref: Any,
     valid_indices_ref: Any,
     nope_out_hbm_ref: Any,
-    rope_out_hbm_ref: Any,
-    nope_sem: Any,
-    *scratch: Any,
+    *rest: Any,
     core_axis_name: str,
     subcore_axis_name: str,
     num_row_subchunks: int,
     num_streams: int,
     exact_out_size: int | None = None,
     gather_rope: bool = True,
+    write_rope: bool = True,
 ):
     # exact_out_size: the outputs hold exactly this many rows instead of the
     # block-padded count (a multiple of one pipeline step's
     # num_streams * num_lanes rows), so the caller needs no slice. Steps past
     # it write nothing; `scratch` then holds rope's staging buffer and its
-    # DMA semaphore.
+    # DMA semaphore (when `write_rope` is True).
     #
     # gather_rope=False: the rope lane is identically zero, so the rope cache is
-    # not read; the rope output rows are written as zeros.
+    # not read; if `write_rope` is True the rope output rows are written as
+    # zeros, and if `write_rope` is False no rope output buffer is allocated or
+    # written at all.
+    if write_rope:
+        rope_out_hbm_ref, nope_sem, *scratch = rest
+    else:
+        rope_out_hbm_ref = None
+        nope_sem, *scratch = rest
+
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core
     assert sc_info is not None
@@ -69,20 +76,22 @@ def main_kernel(
     in_bits = jax.dtypes.itemsize_bits(nope_in_hbm_ref.dtype)
     in_packing = 32 // in_bits
     in_mask = (1 << in_bits) - 1  # 0xFF for 8-bit.
-    rope_out_bits = jax.dtypes.itemsize_bits(rope_out_hbm_ref.dtype)
-    rope_out_packing = 32 // rope_out_bits
     core_index = lax.axis_index((core_axis_name, subcore_axis_name))
 
     # SparseCore gather 32-bit words
     nope_in_i32 = nope_in_hbm_ref.bitcast(jnp.int32)
-    rope_in_i32 = rope_in_hbm_ref.bitcast(jnp.int32)
     nope_out_i32 = nope_out_hbm_ref.bitcast(jnp.int32)
-    rope_out_i32 = rope_out_hbm_ref.bitcast(jnp.int32)
-
     nope_in_cols = nope_in_i32.shape[1]
-    rope_in_cols = rope_in_i32.shape[1]
-    rope_out_cols = rope_out_hbm_ref.shape[1]
-    rope_rows_per_stream = row_subchunk_size // rope_out_packing
+
+    if write_rope:
+        rope_out_bits = jax.dtypes.itemsize_bits(rope_out_hbm_ref.dtype)
+        rope_out_packing = 32 // rope_out_bits
+        rope_out_i32 = rope_out_hbm_ref.bitcast(jnp.int32)
+        rope_out_cols = rope_out_hbm_ref.shape[1]
+        rope_rows_per_stream = row_subchunk_size // rope_out_packing
+    if gather_rope:
+        rope_in_i32 = rope_in_hbm_ref.bitcast(jnp.int32)
+        rope_in_cols = rope_in_i32.shape[1]
 
     def process_rope(gather_ref, out_ref, idx_sub, out_row_base=0):
         # gather_ref: (16, 128) int32
@@ -114,7 +123,7 @@ def main_kernel(
         def idx_window(r, s):
             return idx_ref[pl.ds(subchunk(r, s) * row_subchunk_size, row_subchunk_size)]
 
-        def _gather_step(r, nope_g, rope_g, rope_o, rope_copy=None):
+        def _gather_step(r, nope_g, rope_g, rope_o=None, rope_copy=None):
             # nope needs no vector work at all. The nope output keeps the cache's raw
             # per-token layout. The gathered row *is* the output row.
             #
@@ -131,23 +140,24 @@ def main_kernel(
                 copy.start()
                 nope_copies.append(copy)
 
-            if rope_g is None:
-                # The attention kernel still reads these rows, and uninitialised
-                # bytes could decode to FP8 NaN, so write zeros.
-                for row in range(num_streams * rope_rows_per_stream):
-                    rope_o[pl.ds(row, 1), :] = jnp.zeros(
-                        (1, rope_out_cols), dtype=jnp.int32
-                    )
-            else:
-                for s in range(num_streams):
-                    process_rope(
-                        gather_ref=rope_g[s],
-                        out_ref=rope_o,
-                        idx_sub=idx_window(r, s),
-                        out_row_base=s * rope_rows_per_stream,
-                    )
-            if rope_copy is not None:
-                rope_copy.start()
+            if rope_o is not None:
+                if rope_g is None:
+                    # The attention kernel still reads these rows, and uninitialised
+                    # bytes could decode to FP8 NaN, so write zeros.
+                    for row in range(num_streams * rope_rows_per_stream):
+                        rope_o[pl.ds(row, 1), :] = jnp.zeros(
+                            (1, rope_out_cols), dtype=jnp.int32
+                        )
+                else:
+                    for s in range(num_streams):
+                        process_rope(
+                            gather_ref=rope_g[s],
+                            out_ref=rope_o,
+                            idx_sub=idx_window(r, s),
+                            out_row_base=s * rope_rows_per_stream,
+                        )
+                if rope_copy is not None:
+                    rope_copy.start()
 
             # Wait for all nope DMAs (and the rope DMA) to complete.
             for copy in nope_copies:
@@ -158,6 +168,18 @@ def main_kernel(
         def _body(nope_sem, nope_out_i32, *refs):
             r = pl.program_id(0)
             nope_g = refs[:num_streams]
+            if not write_rope:
+                if exact_out_size is None:
+                    _gather_step(r, nope_g, None)
+                    return
+                first_row = (out_row_base + subchunk(r, 0)) * row_subchunk_size
+
+                @pl.when(first_row < exact_out_size)
+                def _step_with_output_rows():
+                    _gather_step(r, nope_g, None)
+
+                return
+
             num_in = 2 * num_streams if gather_rope else num_streams
             rope_g = refs[num_streams:num_in] if gather_rope else None
             if exact_out_size is None:
@@ -200,12 +222,16 @@ def main_kernel(
             for s in range(num_streams)
         )
         # rope: gather int32 row == index (1 int32 row per entry).
-        rope_in_specs = tuple(
-            pl.BlockSpec(
-                (pl.Indirect(row_subchunk_size), rope_in_cols),
-                lambda r, s=s: (lax.div(idx_window(r, s), in_packing), 0),
+        rope_in_specs = (
+            tuple(
+                pl.BlockSpec(
+                    (pl.Indirect(row_subchunk_size), rope_in_cols),
+                    lambda r, s=s: (lax.div(idx_window(r, s), in_packing), 0),
+                )
+                for s in range(num_streams)
             )
-            for s in range(num_streams)
+            if gather_rope
+            else ()
         )
 
         # One merged rope output block, covering all `num_streams` subchunks.
@@ -213,15 +239,20 @@ def main_kernel(
         # nope has no pipeline output block -- `_body` DMAs it to HBM directly (
         # based on microbenchmarks, this approach has better performance than
         # having a pipeline output buffer).
-        rope_out_spec = pl.BlockSpec(
-            (num_streams * rope_rows_per_stream, rope_out_i32.shape[1]),
-            lambda r: (out_row_base // num_streams + r, 0),
-        )
         core_start_idx = out_row_base * row_subchunk_size
 
-        # Exact-size outputs DMA rope themselves (see `_body`).
-        out_kwargs = {} if exact_out_size else {"out_specs": (rope_out_spec,)}
-        out_refs = () if exact_out_size else (rope_out_i32,)
+        # Exact-size outputs DMA rope themselves (see `_body`); write_rope=False
+        # omits the rope output entirely.
+        if write_rope and exact_out_size is None:
+            rope_out_spec = pl.BlockSpec(
+                (num_streams * rope_rows_per_stream, rope_out_i32.shape[1]),
+                lambda r: (out_row_base // num_streams + r, 0),
+            )
+            out_kwargs = {"out_specs": (rope_out_spec,)}
+            out_refs = (rope_out_i32,)
+        else:
+            out_kwargs = {}
+            out_refs = ()
 
         @pl.when(core_start_idx < valid_indices)
         def _run_gather():
@@ -255,7 +286,9 @@ def main_kernel(
     )(indices_hbm_ref, valid_indices_ref)
 
 
-@functools.partial(jax.jit, static_argnames=("num_row_subchunks", "gather_rope"))
+@functools.partial(
+    jax.jit, static_argnames=("num_row_subchunks", "gather_rope", "write_rope")
+)
 def dsa_gather(
     nope_cache: jax.Array,
     rope_cache: jax.Array,
@@ -263,7 +296,8 @@ def dsa_gather(
     num_valid_indices: jax.Array | None = None,
     num_row_subchunks: int | None = None,
     gather_rope: bool = True,
-) -> tuple[jax.Array, jax.Array]:
+    write_rope: bool = True,
+) -> tuple[jax.Array, jax.Array | None]:
     """Fused SparseCore gather of the nope and rope caches.
 
     Args:
@@ -280,9 +314,12 @@ def dsa_gather(
       num_row_subchunks: Subchunks of `num_lanes` rows each subcore gathers per
         block; a multiple of 4. None picks the smallest block that covers N,
         up to 32 subchunks.
-      gather_rope: False skips the rope cache reads and writes zero rope rows,
-        for a model whose rope lane is identically zero. Halves the gather's
-        indirect reads and drops the rope unpacking.
+      gather_rope: False skips the rope cache reads (and writes zero rope rows
+        when `write_rope=True`), for a model whose rope lane is identically
+        zero. Halves the gather's indirect reads and drops the rope unpacking.
+      write_rope: When False (requires `gather_rope=False`), skips allocating,
+        zero-filling, and DMA'ing `rope_out` entirely and returns
+        `(nope_out, None)`.
 
     The kernel walks whole blocks, so the index list is padded to a multiple
     of the block size. When N is a multiple of one pipeline step's rows
@@ -294,9 +331,11 @@ def dsa_gather(
     Returns:
       nope_out: (N, WORD_BYTES, TILE_LANE_BYTES) uint8. Each token's nope tile
         is copied out in the cache's raw layout.
-      rope_out: (N, 128) fp8.
+      rope_out: (N, 128) uint8 when `write_rope=True`, else None.
         (64) fp8 is token's rope, the rest 64 are padding.
     """
+    if gather_rope and not write_rope:
+        raise ValueError("write_rope=False requires gather_rope=False")
     word_bytes = kv_cache_utils.WORD_BYTES
     tile_lane_bytes = kv_cache_utils.TILE_LANE_BYTES
     assert indices.ndim == 1, "Indices must be 1D."
@@ -355,7 +394,7 @@ def dsa_gather(
     exact = out_pad_size > 0 and out_size % step_rows == 0
     out_rows = out_size if exact else out_size + out_pad_size
     scratch_types: tuple[Any, ...] = (pltpu.SemaphoreType.DMA((num_streams,)),)
-    if exact:
+    if exact and write_rope:
         rope_rows = num_streams * row_subchunk_size * rope_cache.dtype.itemsize // 4
         scratch_types += (
             pltpu.VMEM((rope_rows, rope_out_cols), jnp.int32),
@@ -367,7 +406,18 @@ def dsa_gather(
         core_axis_name="core",
         subcore_axis_name="subcore",
     )
-    nope_out, rope_out = cast(
+    nope_out_type = jax.ShapeDtypeStruct(
+        (out_rows * word_bytes, tile_lane_bytes), jnp.uint8
+    )
+    out_type: Any = (
+        (
+            nope_out_type,
+            jax.ShapeDtypeStruct((out_rows, rope_out_cols), jnp.uint8),
+        )
+        if write_rope
+        else nope_out_type
+    )
+    kernel_out = cast(
         Any,
         pl.kernel(
             functools.partial(
@@ -378,16 +428,12 @@ def dsa_gather(
                 num_streams=num_streams,
                 exact_out_size=out_size if exact else None,
                 gather_rope=gather_rope,
+                write_rope=write_rope,
             ),
-            out_type=(
-                jax.ShapeDtypeStruct(
-                    (out_rows * word_bytes, tile_lane_bytes), jnp.uint8
-                ),
-                jax.ShapeDtypeStruct((out_rows, rope_out_cols), jnp.uint8),
-            ),
+            out_type=out_type,
             # One DMA semaphore per stream for the direct nope gather-buffer -> HBM
-            # copies issued in `main_kernel` (plus, for exact outputs, the rope
-            # staging buffer and its semaphore).
+            # copies issued in `main_kernel` (plus, for exact outputs with
+            # write_rope=True, the rope staging buffer and its semaphore).
             scratch_types=scratch_types,
             compiler_params=pltpu.CompilerParams(
                 use_tc_tiling_on_sc=True,
@@ -397,7 +443,11 @@ def dsa_gather(
             mesh=vector_mesh,
             name="sc_dsa_gather",
         )(nope_cache, rope_cache, indices, valid_indices),
-    )  # pyrefly: ignore[not-iterable]
+    )
+    if not write_rope:
+        nope_out = kernel_out.reshape(-1, word_bytes, tile_lane_bytes)
+        return (nope_out if exact else nope_out[:out_size]), None
+    nope_out, rope_out = kernel_out
     if exact:
         return nope_out.reshape(-1, word_bytes, tile_lane_bytes), rope_out
     return (

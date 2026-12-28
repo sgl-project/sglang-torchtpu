@@ -248,14 +248,32 @@ class TpuPallasMlaAttnBackend(TpuPallasRpaV3AttnBackend):
     # Metadata
     # ------------------------------------------------------------------ #
 
+    # Whether every op reading ``PallasForwardMetadata.segments`` accepts
+    # ``"decode"`` on a fixed-width (``decode_query_size > 1``) target verify.
+    # The dense MLA v2 kernel requires ``"all"`` there; the sparse backend's
+    # attention ops ignore ``segments`` and its StreamIndex indexer handles
+    # ``"decode"`` at any query width, so it opts in.
+    _verify_decode_segments = False
+
     def _kernel_segments(self, forward_batch: ForwardBatch, is_decode: bool) -> str:
         """MLA v2 passes the ``distribution`` built from ``is_decode`` can
         populate: decode ``[N, N, N]`` leaves MIXED empty, extend ``[0, 0, N]``
         both decode ranges. Spec servers keep every pass outside DECODE: which
-        distribution verify / draft-extend build is not part of the
-        compiled-graph key.
+        distribution draft-extend builds (ragged or uniform
+        ``extend_seq_lens``) is not part of the compiled-graph key.
+
+        Target verify is: TARGET_VERIFY graphs are their own key, every row
+        (padding included) is exactly ``num_tokens_per_req`` wide, and when
+        that width is a decode query size ``is_decode`` holds, so the
+        distribution is always ``[N, N, N]`` and MIXED is always empty.
         """
         if self.decode_query_size > 1 and not forward_batch.forward_mode.is_decode():
+            if (
+                self._verify_decode_segments
+                and is_decode
+                and forward_batch.forward_mode.is_target_verify()
+            ):
+                return "decode"
             return "all"
         return "decode" if is_decode else "mixed"
 

@@ -52,7 +52,14 @@ from sglang_tpu.attention.pallas.mla_sparse.kv_cache_utils import (
     get_dcp_page_and_slot,
 )
 from sglang_tpu.attention.pallas.util import quantize_fp8_ue8m0
-from sglang_tpu.dsv4.sparsecore_topk import BITS_NEG_INF, sparsecore_topk
+from sglang_tpu.dsv4.sparsecore_topk import (
+    BITS_NEG_INF,
+    LANES as _SC_LANES,
+    MAX_SLICE_WORDS as _SC_MAX_SLICE_WORDS,
+    sparsecore_topk,
+    sparsecore_topk_gather,
+    supports_topk_width,
+)
 from sglang_tpu.dsv4.streamindex_topk import KVLayout, streamindex_topk
 from sglang_tpu.dsv4.streamindex_topk.metadata import cp_local_to_global
 from sglang_tpu.envs import envs as tpu_envs
@@ -188,14 +195,24 @@ def merge_dcp_topk(
     score. Invalid (-1) candidates score -inf, and a pick among them stays -1,
     so a rank that owns no keys of a row contributes nothing.
     """
+    from sglang_tpu.attention.pallas.mla_sparse_dcp import _get_sparse_core_info
+
     dcp_size, num_tokens, _ = cand_indices.shape
-    indices = jnp.moveaxis(cand_indices, 0, 1).reshape(num_tokens, dcp_size * topk)
-    scores = jnp.moveaxis(cand_scores, 0, 1).reshape(num_tokens, dcp_size * topk)
+    width = dcp_size * topk
+    indices = jnp.moveaxis(cand_indices, 0, 1).reshape(num_tokens, width)
+    scores = jnp.moveaxis(cand_scores, 0, 1).reshape(num_tokens, width)
+    if (
+        _get_sparse_core_info() is not None
+        and supports_topk_width(topk)
+        and width % _SC_LANES == 0
+        and width <= _SC_MAX_SLICE_WORDS
+    ):
+        return sparsecore_topk_gather(scores, indices, topk)
     scores = jnp.where(indices >= 0, scores, jnp.int32(BITS_NEG_INF))
     slots = sparsecore_topk(
         scores,
         topk,
-        row_lengths=jnp.full((num_tokens,), dcp_size * topk, dtype=jnp.int32),
+        row_lengths=jnp.full((num_tokens,), width, dtype=jnp.int32),
         write_empty_rows=True,
     )
     merged = jnp.take_along_axis(indices, jnp.maximum(slots, 0), axis=1)

@@ -402,6 +402,15 @@ def kernel(
         return bq_rows.transpose(1, 0, 2).reshape(num_q_heads * n_tok, head_dim)
 
     hm_tok = align_to(bq_sz, 8)
+    # Small multi-token decode/verify blocks (e.g. MTP-3 bq_sz=4, H=32 -> 128
+    # rows) fill whole 128-row MXU tiles in token-major layout directly from
+    # q_vmem without 4->8 padding or per-KV-block head-major transpose.
+    token_major_decode = (
+        not prefill_cfg.enabled
+        and 1 < bq_sz < 8
+        and (bq_sz * num_q_heads) % 128 == 0
+        and num_sublanes_bkv % 8 == 0
+    )
 
     def pad_tokens(bq_rows, n_tok):
         """[n_tok, H, D] -> [hm_tok, H, D], zero rows appended."""
@@ -428,6 +437,16 @@ def kernel(
             st = qk(bq_rows).reshape(n_tok, num_q_heads, -1)
             st = jnp.maximum(st, 0.0) * w[:, :, None]
             return st.sum(axis=1)
+
+        if token_major_decode and not head_major:
+            qk_out = qk(bq_rows)
+            w_3d = w[:, :, None]
+            tok_scores = []
+            for t in range(n_tok):
+                st_t = qk_out[t * num_q_heads : (t + 1) * num_q_heads]
+                st_t = jnp.maximum(st_t, 0.0) * w_3d[t]
+                tok_scores.append(st_t.sum(axis=0, keepdims=True))
+            return jnp.concatenate(tok_scores, axis=0)
 
         if head_major:
             rows_hm, rows_tok = bq_rows, hm_tok
@@ -480,7 +499,7 @@ def kernel(
                 )
 
             bq_vec = [q_hm_ref[...]]
-        elif bq_sz > 1:
+        elif bq_sz > 1 and not token_major_decode:
             q_data = q_vmem[...].reshape(seq_batch_size, bq_sz, num_q_heads, head_dim)
             bq_vec = [
                 transpose_to_head_major(pad_tokens(q_data[batch_idx], bq_sz), hm_tok)
@@ -529,7 +548,8 @@ def kernel(
             bkvs,
             bkv_scales,
             bq_weights_vec,
-            q_is_head_major=q_hm_ref is not None or bq_sz > 1,
+            q_is_head_major=q_hm_ref is not None
+            or (bq_sz > 1 and not token_major_decode),
         )
         scores_vmem[...] = pltpu.bitcast(scores, jnp.int32)
 
@@ -702,7 +722,7 @@ def kernel(
                 prefill_cfg.wb_dtype,
             ),
         )
-    elif seq_batch_size == 1 and bq_sz > 1:
+    elif seq_batch_size == 1 and bq_sz > 1 and not token_major_decode:
         pl.run_scoped(
             _run_all,
             pltpu.VMEM((num_q_heads * hm_tok, head_dim), q_hbm_ref.dtype),
@@ -1001,11 +1021,19 @@ def streamindex_topk(
             raise NotImplementedError(
                 "decode_query_size > 1 is not supported with enable_early_exit."
             )
-        is_decode = jnp.arange(seq_lens.shape[0]) < distribution[1]
-        uniform = jnp.all(~is_decode | (jnp.diff(cu_q_lens) == decode_query_size))
-        distribution = jnp.where(
-            uniform, distribution, jnp.array([0, 0, 1], jnp.int32) * distribution[2]
-        )
+        # segments == "decode" promises a fixed-width decode forward (every
+        # row decode_query_size wide) and drops the mixed pass, so there is
+        # nothing to fall back to: the uniformity check is not built.
+        if segments != "decode":
+            is_decode = jnp.arange(seq_lens.shape[0]) < distribution[1]
+            uniform = jnp.all(
+                ~is_decode | (jnp.diff(cu_q_lens) == decode_query_size)
+            )
+            distribution = jnp.where(
+                uniform,
+                distribution,
+                jnp.array([0, 0, 1], jnp.int32) * distribution[2],
+            )
 
     if cp_size < 1:
         raise ValueError(f"cp_size must be >= 1, got {cp_size}.")
@@ -1373,13 +1401,16 @@ def streamindex_topk(
         # (as the backend builds it), and its scores are never read, because
         # its row length is 0. The tail pass is then always empty, and it is
         # not built: as an empty pass it still cost a launch and its first KV
-        # prefetch (1.5 us per indexer layer at bs4 on TPU7x).
+        # prefetch (1.5 us per indexer layer at bs4 on TPU7x). A fixed-width
+        # verify graph (decode_query_size > 1) qualifies too: its padded rows
+        # are decode_query_size wide (uniform cu_q_lens) on valid pages, and
+        # their row length is 0 as well.
         batched_only = (
             segments == "decode"
-            and decode_query_size == 1
             and uniform_q_len is None
             and max_num_seqs >= decode_req_batch_size
             and max_num_seqs % decode_req_batch_size == 0
+            and max_num_tokens >= max_num_seqs * decode_query_size
         )
         if batched_only:
             decode_batch_end = (

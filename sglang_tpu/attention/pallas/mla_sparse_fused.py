@@ -253,9 +253,10 @@ def sparse_mla_attention_fused(
         )
         return out, cache_nope, cache_rope
 
-    # out: bf16[max_num_tokens, num_q_heads, 576].
+    # out: bf16[max_num_tokens, num_q_heads, 512] when zero_rope, else 576.
+    q_in = ql_nope if zero_rope else jnp.concatenate([ql_nope, q_pe], axis=-1)
     out = sparse_ragged_paged_attention(
-        jnp.concatenate([ql_nope, q_pe], axis=-1),
+        q_in,
         cache_nope,
         cache_rope,
         topk_indices,
@@ -270,9 +271,9 @@ def sparse_mla_attention_fused(
         ),
         gather_rope=not zero_rope,
     )
-    # The kernel returns 512 NoPE + 64 RoPE values per head. Only the NoPE part
-    # is the attention output.
-    return out[..., :NOPE_DIM], cache_nope, cache_rope
+    # The kernel returns 512 NoPE (+ 64 RoPE when rope is active) per head.
+    # Only the NoPE part is the attention output.
+    return (out if zero_rope else out[..., :NOPE_DIM]), cache_nope, cache_rope
 
 
 def qblock_tokens_supported(

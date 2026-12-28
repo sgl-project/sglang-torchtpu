@@ -59,6 +59,9 @@ _CHUNK_TOKENS = 2048
 # Row-chunk only when one pass's f32 score buffer would exceed this; an
 # unchunked 8k prefill at 10k context is ~84 MiB.
 _MAX_UNCHUNKED_SCORE_BYTES = 512 << 20
+# Above this token count, fall back to binary-search scan to bound the
+# [num_seqs, num_tokens] compare_all broadcast grid.
+_COMPARE_ALL_MAX_TOKENS = 4096
 
 
 def _hadamard_matrix(n: int) -> np.ndarray:
@@ -101,7 +104,10 @@ def _token_rows(kv_lens, cu_q_lens, distribution, num_tokens):
     """Per token: request index, position in its sequence, and whether it is real."""
     num_reqs = distribution[2]
     tok = jnp.arange(num_tokens, dtype=jnp.int32)
-    req = jnp.searchsorted(cu_q_lens[1:], tok, side="right").astype(jnp.int32)
+    method = "compare_all" if num_tokens <= _COMPARE_ALL_MAX_TOKENS else "scan"
+    req = jnp.searchsorted(cu_q_lens[1:], tok, side="right", method=method).astype(
+        jnp.int32
+    )
     req = jnp.minimum(req, kv_lens.shape[0] - 1)
     q_len = cu_q_lens[req + 1] - cu_q_lens[req]
     pos = kv_lens[req] - q_len + (tok - cu_q_lens[req])
@@ -655,4 +661,113 @@ def kpool_expand_rows(
     _, pos, valid = _token_rows(kv_lens, cu_q_lens, distribution, picked.shape[0])
     return expand_picked(
         picked, pos, valid, topk=topk, kpool=kpool, out_width=out_width
+    )
+
+
+def expand_picked_local_dcp(
+    picked: jax.Array,  # i32[num_tokens, topk // kpool]; owned global pools, left-packed, -1 padded
+    pos: jax.Array,  # i32[num_tokens]; each token's global position in its sequence
+    valid: jax.Array,  # bool[num_tokens]; real tokens
+    dcp_rank: jax.Array,  # i32[1] or scalar
+    *,
+    topk: int,
+    kpool: int,
+    page_size: int,
+    dcp_size: int,
+    out_width: int = 0,
+) -> jax.Array:
+    """Expand already-owned, left-packed global pool IDs directly into left-packed
+    rank-local token positions ``i32[num_tokens, width]``.
+
+    Equivalent to ``expand_picked(...)`` followed by ``dcp_topk_compact_tc`` /
+    ``localize_topk`` when every non-negative entry of ``picked`` is already
+    owned by ``dcp_rank`` and left-packed (as returned by
+    ``merge_dcp_topk_threshold``).
+    """
+    if page_size % kpool != 0:
+        raise ValueError(
+            f"page_size ({page_size}) must be a multiple of kpool ({kpool})"
+        )
+    num_tokens, _ = picked.shape
+    rank = dcp_rank.reshape(()).astype(jnp.int32)
+    pool_page_size = page_size // kpool
+    pool_len = (pos + 1) // kpool
+    picked_ok = picked >= 0
+
+    pow2_pool_page = (pool_page_size & (pool_page_size - 1)) == 0
+    pow2_dcp = (dcp_size & (dcp_size - 1)) == 0
+    pow2_page = (page_size & (page_size - 1)) == 0
+
+    if pow2_pool_page and pow2_dcp:
+        pool_page_shift = pool_page_size.bit_length() - 1
+        pool_page_mask = pool_page_size - 1
+        dcp_shift = dcp_size.bit_length() - 1
+        local_picked = (
+            (picked >> (pool_page_shift + dcp_shift)) << pool_page_shift
+        ) | (picked & pool_page_mask)
+        local_tail_pool = (
+            (pool_len >> (pool_page_shift + dcp_shift)) << pool_page_shift
+        ) | (pool_len & pool_page_mask)
+    else:
+        cycle_pools = pool_page_size * dcp_size
+        local_picked = (picked // cycle_pools) * pool_page_size + (
+            picked % pool_page_size
+        )
+        local_tail_pool = (pool_len // cycle_pools) * pool_page_size + (
+            pool_len % pool_page_size
+        )
+
+    if pow2_page and pow2_dcp:
+        page_shift = page_size.bit_length() - 1
+        tail_owned = ((pos >> page_shift) & (dcp_size - 1)) == rank
+    else:
+        tail_owned = ((pos // page_size) % dcp_size) == rank
+
+    tokens = local_picked[:, :, None] * kpool + jnp.arange(kpool, dtype=jnp.int32)
+    tokens = jnp.where(picked_ok[:, :, None], tokens, -1).reshape(num_tokens, -1)
+
+    # ``picked`` is already left-packed with this rank's owned pools, so its
+    # expanded tokens fill [0, own_hist_len). Append the open-pool tail
+    # immediately at own_hist_len iff this rank owns the open pool.
+    own_hist_len = jnp.sum(picked_ok, axis=1, dtype=jnp.int32) * kpool
+    tail_count = jnp.where(tail_owned, (pos + 1) % kpool, jnp.int32(0))
+    width = max(out_width, topk + kpool - 1)
+    col = jnp.arange(width, dtype=jnp.int32)[None, :]
+    tail_off = col - own_hist_len[:, None]
+    tail = jnp.where(
+        (tail_off >= 0) & (tail_off < tail_count[:, None]),
+        local_tail_pool[:, None] * kpool + tail_off,
+        -1,
+    )
+    hist = jnp.pad(tokens, ((0, 0), (0, width - topk)), constant_values=-1)
+    out = jnp.where(col < own_hist_len[:, None], hist, tail)
+    return jnp.where(valid[:, None], out, -1).astype(jnp.int32)
+
+
+def kpool_expand_local_dcp_rows(
+    picked: jax.Array,  # i32[num_tokens, topk // kpool]; owned global pools, left-packed
+    kv_lens: jax.Array,  # i32[max_num_seqs]; global, already counts this step's tokens
+    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
+    distribution: jax.Array,  # i32[3]; [2] is the number of real requests
+    dcp_rank: jax.Array,  # i32[1]
+    *,
+    topk: int,
+    kpool: int,
+    page_size: int,
+    dcp_size: int,
+    out_width: int = 0,
+) -> jax.Array:
+    """Expand a DCP rank's already-owned, left-packed global pools directly
+    into left-packed rank-local token rows."""
+    _, pos, valid = _token_rows(kv_lens, cu_q_lens, distribution, picked.shape[0])
+    return expand_picked_local_dcp(
+        picked,
+        pos,
+        valid,
+        dcp_rank,
+        topk=topk,
+        kpool=kpool,
+        page_size=page_size,
+        dcp_size=dcp_size,
+        out_width=out_width,
     )
