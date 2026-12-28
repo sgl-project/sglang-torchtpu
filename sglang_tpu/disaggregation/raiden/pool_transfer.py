@@ -999,16 +999,26 @@ class RaidenPoolTransfer:
         self.ring_store = None
         addresses = None
         if self.rank == 0:
+            # tpu-sync's ReshardStore formats "<store_server_ip>:<port>" when
+            # binding its gRPC RaidenController; a bare IPv6 literal must be
+            # bracketed so gRPC parses host and port instead of failing DNS.
+            store_ip = (
+                f"[{manager.local_ip}]"
+                if ":" in manager.local_ip and not manager.local_ip.startswith("[")
+                else manager.local_ip
+            )
 
             def store(data_name: str):
                 return ReshardStore(
                     RaidenId(
                         job_name="sglang",
-                        job_replica_id=f"{manager.local_ip}:{manager._control_port}",
+                        job_replica_id=NetworkAddress(
+                            manager.local_ip, manager._control_port
+                        ).to_host_port_str(),
                         data_name=data_name,
                         data_replica_idx=0,
                     ),
-                    store_server_ip=manager.local_ip,
+                    store_server_ip=store_ip,
                 )
 
             def store_addresses(owned) -> tuple[str, str]:
@@ -3539,12 +3549,38 @@ class RaidenPoolTransfer:
                 self.done_send.add(room)
         for room in (self.done_send | self.failed) - self.retired:
             if room in self.sent:
-                # An empty registration is left to the controller: completing
-                # it could come before the decode claims the transfer.
-                if self._owns_pages(self.sent[room]["full"], room):
-                    self.client.complete_request_blocks(str(room), room, self.unit)
-                pool_side_engine.complete_twin(self, str(room))
-                pool_ring_engine.complete(self, str(room))
+                item = self.sent[room]
+                if room in self.failed and room not in self.done_send:
+                    if not pool_side_engine.cancel_unclaimed(
+                        self, str(room), room, registered=item["registered"]
+                    ):
+                        # At least one half was already claimed; complete the
+                        # claimed halves cleanly, tolerating an unclaimed peer.
+                        if self._owns_pages(item["full"], room):
+                            try:
+                                self.client.complete_request_blocks(
+                                    str(room), room, self.unit
+                                )
+                            except RuntimeError as error:
+                                if _EARLY_COMPLETION not in str(error):
+                                    raise
+                        try:
+                            pool_side_engine.complete_twin(self, str(room))
+                        except RuntimeError as error:
+                            if _EARLY_COMPLETION not in str(error):
+                                raise
+                        try:
+                            pool_ring_engine.complete(self, str(room))
+                        except RuntimeError as error:
+                            if _EARLY_COMPLETION not in str(error):
+                                raise
+                else:
+                    # An empty registration is left to the controller: completing
+                    # it could come before the decode claims the transfer.
+                    if self._owns_pages(item["full"], room):
+                        self.client.complete_request_blocks(str(room), room, self.unit)
+                    pool_side_engine.complete_twin(self, str(room))
+                    pool_ring_engine.complete(self, str(room))
             self.retired.add(room)
         for room, item in self.sent.items():
             self._try_release(room)
