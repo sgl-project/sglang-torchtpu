@@ -98,7 +98,8 @@ def enter_slice_env(shared: SharedSlice) -> JobRank:
     job = JobRank(int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"]))
     slice_rank = shared.rank_offset + job.rank
     local_world = shared.size
-    if envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get():
+    multi_engine = envs.SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE.get()
+    if multi_engine:
         # The worker's LOCAL_WORLD_SIZE is engine-local: two engines on the
         # same host would otherwise both start binding devices at zero.
         local_world = min(
@@ -111,6 +112,11 @@ def enter_slice_env(shared: SharedSlice) -> JobRank:
     os.environ["WORLD_SIZE"] = str(shared.size)
     os.environ["LOCAL_RANK"] = str(slice_rank % local_world)
     os.environ["LOCAL_WORLD_SIZE"] = str(local_world)
+    if multi_engine:
+        # A single visible device overrides LOCAL_RANK in TorchTPU. Replace
+        # engine-local pins (notably TP1's default of zero) before discovery.
+        os.environ["TPU_VISIBLE_DEVICES"] = os.environ["LOCAL_RANK"]
+        os.environ["TPU_VISIBLE_CHIPS"] = os.environ["LOCAL_RANK"]
     return job
 
 

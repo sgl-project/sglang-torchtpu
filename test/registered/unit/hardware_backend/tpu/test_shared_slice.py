@@ -142,10 +142,12 @@ class TestSliceEnvironment(CustomTestCase):
             "WORLD_SIZE": "4",
             "LOCAL_RANK": "2",
             "LOCAL_WORLD_SIZE": "4",
+            "TPU_VISIBLE_DEVICES": "2",
         }
         with patch.dict(os.environ, env):
             job = shared_slice.enter_slice_env(shared_slice.SharedSlice(4, 8, "h", 1))
             self.assertEqual(job, shared_slice.JobRank(rank=2, size=4))
+            self.assertEqual(os.environ["TPU_VISIBLE_DEVICES"], "2")
             self.assertEqual(
                 (
                     os.environ["RANK"],
@@ -227,6 +229,24 @@ class TestMultiEngineSlice(CustomTestCase):
                 self.assertRaisesRegex(ValueError, reason),
             ):
                 shared_slice._validate_engine_placements(8, layout)
+
+    def test_tp1_replaces_launcher_pin_with_physical_local_device(self):
+        with patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                "TORCH_TPU_DEVICES_PER_HOST": "8",
+                "TPU_VISIBLE_DEVICES": "0",
+                "TPU_VISIBLE_CHIPS": "0",
+                "RANK": "0",
+                "WORLD_SIZE": "1",
+            },
+        ):
+            # The second TP1 engine on host 1 owns device 1, not device 0 or 9.
+            shared_slice.enter_slice_env(shared_slice.SharedSlice(9, 16, "h", 1))
+            self.assertEqual(os.environ["LOCAL_RANK"], "1")
+            self.assertEqual(os.environ["TPU_VISIBLE_DEVICES"], "1")
+            self.assertEqual(os.environ["TPU_VISIBLE_CHIPS"], "1")
 
     def test_one_host_uses_slice_devices_and_one_rendezvous(self):
         addresses = ",".join(f"localhost:{8000 + r}" for r in range(8))
