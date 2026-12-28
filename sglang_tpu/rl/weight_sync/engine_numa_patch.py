@@ -92,7 +92,9 @@ def _resolve_node(local_rank_hint: int | None) -> tuple[int, int, int]:
         local_world = len(node_map)
         lr = _infer_local_rank(local_world, local_rank_hint)
         if not 0 <= lr < local_world:
-            raise ValueError(f"local_rank={lr} out of range for TPU_DELTA_NUMA_MAP len={local_world}")
+            raise ValueError(
+                f"local_rank={lr} out of range for TPU_DELTA_NUMA_MAP len={local_world}"
+            )
         return node_map[lr], lr, local_world
     nodes = _discover_numa_nodes()
     if not nodes:
@@ -129,7 +131,12 @@ def _set_mempolicy_preferred(node: int) -> tuple[bool, str]:
     try:
         libc = ctypes.CDLL("libc.so.6", use_errno=True)
         ctypes.set_errno(0)
-        if libc.syscall(ctypes.c_long(sys_nr), ctypes.c_int(_MPOL_PREFERRED), mask, maxnode) == 0:
+        if (
+            libc.syscall(
+                ctypes.c_long(sys_nr), ctypes.c_int(_MPOL_PREFERRED), mask, maxnode
+            )
+            == 0
+        ):
             return True, f"syscall({sys_nr})"
         err = ctypes.get_errno()
         return False, f"syscall_errno={err}({os.strerror(err)})"
@@ -143,9 +150,15 @@ def apply_engine_numa_policy(tp_rank_hint: int | None = None) -> tuple[bool, boo
         return False, False, "disabled"
     try:
         node, lr, lw = _resolve_node(tp_rank_hint)
-        with open(f"/sys/devices/system/node/node{node}/cpulist", encoding="utf-8") as f:
+        with open(
+            f"/sys/devices/system/node/node{node}/cpulist", encoding="utf-8"
+        ) as f:
             raw_cpus = frozenset(_parse_cpulist(f.read()))
-        node_cpus = raw_cpus & os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else raw_cpus
+        node_cpus = (
+            raw_cpus & os.sched_getaffinity(0)
+            if hasattr(os, "sched_getaffinity")
+            else raw_cpus
+        )
         if not node_cpus:
             raise RuntimeError(f"NUMA node {node} has no allowed CPUs")
         aff_ok = False
@@ -156,7 +169,9 @@ def apply_engine_numa_policy(tp_rank_hint: int | None = None) -> tuple[bool, boo
             aff_detail = f"ok({len(node_cpus)})"
         mp_ok, mp_detail = _set_mempolicy_preferred(node)
         msg = f"tp_hint={tp_rank_hint} local_rank={lr}/{lw} node={node} aff={aff_detail} mp={mp_detail}"
-        (logger.info if (aff_ok and mp_ok) else logger.warning)("[tpu-delta-numa-boot] %s", msg)
+        (logger.info if (aff_ok and mp_ok) else logger.warning)(
+            "[tpu-delta-numa-boot] %s", msg
+        )
         return aff_ok, mp_ok, msg
     except Exception as exc:  # noqa: BLE001 — never crash engine boot
         logger.warning("[tpu-delta-numa-boot] disabled due to error: %s", exc)

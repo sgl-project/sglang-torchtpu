@@ -311,13 +311,26 @@ def _get_c_lib():
             base_dir = "/dev/shm" if os.path.isdir("/dev/shm") else "/tmp"
             so_path = os.path.join(base_dir, f"tpu_delta_gap_{digest}.so")
             if not os.path.exists(so_path):
-                tmp_c = os.path.join(base_dir, f"tpu_delta_gap_{digest}_{os.getpid()}.c")
-                tmp_so = os.path.join(base_dir, f"tpu_delta_gap_{digest}_{os.getpid()}.so")
+                tmp_c = os.path.join(
+                    base_dir, f"tpu_delta_gap_{digest}_{os.getpid()}.c"
+                )
+                tmp_so = os.path.join(
+                    base_dir, f"tpu_delta_gap_{digest}_{os.getpid()}.so"
+                )
                 with open(tmp_c, "w", encoding="utf-8") as f:
                     f.write(_C_SRC)
                 try:
                     subprocess.check_call(
-                        ["gcc", "-O3", "-march=native", "-shared", "-fPIC", tmp_c, "-o", tmp_so],
+                        [
+                            "gcc",
+                            "-O3",
+                            "-march=native",
+                            "-shared",
+                            "-fPIC",
+                            tmp_c,
+                            "-o",
+                            tmp_so,
+                        ],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.PIPE,
                     )
@@ -341,7 +354,12 @@ def _get_c_lib():
                 ctypes.POINTER(ctypes.c_uint8),
             ]
             lib.apply_gap_bp.restype = ctypes.c_int64
-            lib.apply_gap_bp.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+            lib.apply_gap_bp.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
             lib.apply_gap_bp_strided.restype = ctypes.c_int64
             lib.apply_gap_bp_strided.argtypes = [
                 ctypes.c_void_p,
@@ -352,11 +370,18 @@ def _get_c_lib():
                 ctypes.c_size_t,
             ]
             lib.is_equal_bytes.restype = ctypes.c_int
-            lib.is_equal_bytes.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+            lib.is_equal_bytes.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+            ]
             _LIB = lib
             logger.info("[tpu-delta] loaded C gap codec %s", so_path)
         except Exception as exc:
-            logger.warning("[tpu-delta] C gap codec unavailable (%s); falling back to pure NumPy", exc)
+            logger.warning(
+                "[tpu-delta] C gap codec unavailable (%s); falling back to pure NumPy",
+                exc,
+            )
             _LIB = None
         _LIB_LOADED = True
         return _LIB
@@ -428,7 +453,12 @@ def _get_gap_scratch(nelems: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _check_u8_1d_contiguous(arr: np.ndarray, label: str) -> None:
-    if not isinstance(arr, np.ndarray) or arr.dtype != np.uint8 or arr.ndim != 1 or not arr.flags.c_contiguous:
+    if (
+        not isinstance(arr, np.ndarray)
+        or arr.dtype != np.uint8
+        or arr.ndim != 1
+        or not arr.flags.c_contiguous
+    ):
         raise ValueError(f"{label} must be a 1D C-contiguous uint8 numpy array")
 
 
@@ -442,7 +472,9 @@ def is_equal_u8(old_u8: np.ndarray, new_u8: np.ndarray) -> bool:
         return True
     lib = _get_c_lib()
     if lib is not None:
-        return bool(lib.is_equal_bytes(old_u8.ctypes.data, new_u8.ctypes.data, old_u8.size))
+        return bool(
+            lib.is_equal_bytes(old_u8.ctypes.data, new_u8.ctypes.data, old_u8.size)
+        )
     return bool(np.array_equal(old_u8, new_u8))
 
 
@@ -462,7 +494,9 @@ def encode_gap_byteplane_zstd(
     _check_u8_1d_contiguous(old_u8, "old_u8")
     _check_u8_1d_contiguous(new_u8, "new_u8")
     if old_u8.size != new_u8.size:
-        raise ValueError(f"Mismatched shard byte sizes: old={old_u8.size} new={new_u8.size}")
+        raise ValueError(
+            f"Mismatched shard byte sizes: old={old_u8.size} new={new_u8.size}"
+        )
     nbytes = new_u8.size
     norm_dtype = dtype_name.removeprefix("torch.")
     if norm_dtype != "bfloat16" or nbytes % 2 != 0:
@@ -472,7 +506,9 @@ def encode_gap_byteplane_zstd(
 
     nelems = nbytes // 2
     if nelems > _MAX_U32:
-        raise ValueError(f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}")
+        raise ValueError(
+            f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}"
+        )
 
     level = DEFAULT_ZSTD_LEVEL if zstd_level is None else zstd_level
     lib = _get_c_lib()
@@ -511,10 +547,18 @@ def encode_gap_byteplane_zstd(
         gaps_np[1:] = pos[1:] - pos[:-1]
 
     max_gap = int(gaps_np.max())
-    gap_bytes = 1 if max_gap < 256 else (2 if max_gap < 65536 else (3 if max_gap < (1 << 24) else 4))
+    gap_bytes = (
+        1
+        if max_gap < 256
+        else (2 if max_gap < 65536 else (3 if max_gap < (1 << 24) else 4))
+    )
     raw_gap = gaps_np.astype("<u4").view(np.uint8).reshape(-1, 4)
     planes = np.concatenate([raw_gap[:, b] for b in range(gap_bytes)])
-    packed = GAP_HEADER_STRUCT.pack(int(pos.size), gap_bytes) + planes.tobytes() + vals_u16.astype("<u2").tobytes()
+    packed = (
+        GAP_HEADER_STRUCT.pack(int(pos.size), gap_bytes)
+        + planes.tobytes()
+        + vals_u16.astype("<u2").tobytes()
+    )
 
     compressed = _get_compressor(level).compress(packed)
     if len(compressed) >= nbytes:
@@ -538,7 +582,9 @@ def decompress_gap_byteplane_zstd(
         )
     nelems = expected_nbytes // 2
     if nelems > _MAX_U32:
-        raise ValueError(f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}")
+        raise ValueError(
+            f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}"
+        )
 
     max_output_size = GAP_HEADER_STRUCT.size + nelems * 6
     zstd = _require_zstandard()
@@ -547,17 +593,23 @@ def decompress_gap_byteplane_zstd(
     if params.content_size == zstd.CONTENTSIZE_UNKNOWN:
         raise ValueError("GAP_BP_ZSTD1 frame must embed content size")
     if params.content_size > max_output_size:
-        raise ValueError(f"GAP_BP_ZSTD1 decompressed size {params.content_size} exceeds limit {max_output_size}")
+        raise ValueError(
+            f"GAP_BP_ZSTD1 decompressed size {params.content_size} exceeds limit {max_output_size}"
+        )
     raw = _get_decompressor().decompress(body, allow_extra_data=False)
 
     if len(raw) < GAP_HEADER_STRUCT.size:
         raise ValueError(f"Truncated GAP_BP_ZSTD1 header: {len(raw)} bytes")
     count, gap_bytes = GAP_HEADER_STRUCT.unpack_from(raw, 0)
     if count == 0 or not 1 <= gap_bytes <= 4:
-        raise ValueError(f"Invalid GAP_BP_ZSTD1 header: count={count} gap_bytes={gap_bytes}")
+        raise ValueError(
+            f"Invalid GAP_BP_ZSTD1 header: count={count} gap_bytes={gap_bytes}"
+        )
     expected_len = GAP_HEADER_STRUCT.size + count * (gap_bytes + 2)
     if len(raw) != expected_len:
-        raise ValueError(f"GAP_BP_ZSTD1 length mismatch: got {len(raw)}, expected {expected_len}")
+        raise ValueError(
+            f"GAP_BP_ZSTD1 length mismatch: got {len(raw)}, expected {expected_len}"
+        )
     return raw, nelems, count, gap_bytes
 
 
@@ -566,16 +618,22 @@ def _raise_gap_apply_error(rc: int, raw_bytes: bytes, nelems: int) -> None:
         raise ValueError(f"Truncated GAP_BP_ZSTD1 header: {len(raw_bytes)} bytes")
     if rc == -2:
         hdr_count, hdr_gap_bytes = GAP_HEADER_STRUCT.unpack_from(raw_bytes, 0)
-        raise ValueError(f"Invalid GAP_BP_ZSTD1 header: count={hdr_count} gap_bytes={hdr_gap_bytes}")
+        raise ValueError(
+            f"Invalid GAP_BP_ZSTD1 header: count={hdr_count} gap_bytes={hdr_gap_bytes}"
+        )
     if rc == -3:
         hdr_count, hdr_gap_bytes = GAP_HEADER_STRUCT.unpack_from(raw_bytes, 0)
         expected_len = GAP_HEADER_STRUCT.size + hdr_count * (hdr_gap_bytes + 2)
-        raise ValueError(f"GAP_BP_ZSTD1 length mismatch: got {len(raw_bytes)}, expected {expected_len}")
+        raise ValueError(
+            f"GAP_BP_ZSTD1 length mismatch: got {len(raw_bytes)}, expected {expected_len}"
+        )
     if rc == -4:
         raise ValueError(f"GAP_BP_ZSTD1 index out of bounds for {nelems} elements")
     if rc == -5:
         raise ValueError("GAP_BP_ZSTD1 contains non-monotonic zero gap")
-    raise ValueError(f"GAP_BP_ZSTD1 C apply failed with code {rc} (raw_len={len(raw_bytes)}, nelems={nelems})")
+    raise ValueError(
+        f"GAP_BP_ZSTD1 C apply failed with code {rc} (raw_len={len(raw_bytes)}, nelems={nelems})"
+    )
 
 
 def apply_gap_bp_raw_strided(
@@ -591,7 +649,9 @@ def apply_gap_bp_raw_strided(
     """
     nelems = n_rows * row_elems
     if nelems > _MAX_U32:
-        raise ValueError(f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}")
+        raise ValueError(
+            f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}"
+        )
     if n_rows > 1 and row_stride_bytes < row_elems * 2:
         raise ValueError(
             f"Strided row_stride_bytes={row_stride_bytes} smaller than row bytes {row_elems * 2}"
@@ -600,7 +660,11 @@ def apply_gap_bp_raw_strided(
     if lib is None:
         return None
     raw_bytes = raw if isinstance(raw, bytes) else memoryview(raw).tobytes()
-    rc = int(lib.apply_gap_bp_strided(base_ptr, n_rows, row_elems, row_stride_bytes, raw_bytes, len(raw_bytes)))
+    rc = int(
+        lib.apply_gap_bp_strided(
+            base_ptr, n_rows, row_elems, row_stride_bytes, raw_bytes, len(raw_bytes)
+        )
+    )
     if rc <= 0:
         _raise_gap_apply_error(rc, raw_bytes, nelems)
     return rc
@@ -616,15 +680,21 @@ def apply_gap_bp_raw(
     """Apply an already-decompressed ``GAP_BP_ZSTD1`` buffer into ``dst_u8``."""
     _check_u8_1d_contiguous(dst_u8, "dst_u8")
     if dst_u8.size % 2 != 0:
-        raise ValueError(f"GAP_BP_ZSTD1 requires even-byte shard, got bytes={dst_u8.size}")
+        raise ValueError(
+            f"GAP_BP_ZSTD1 requires even-byte shard, got bytes={dst_u8.size}"
+        )
     nelems = dst_u8.size // 2
     if nelems > _MAX_U32:
-        raise ValueError(f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}")
+        raise ValueError(
+            f"Shard element count {nelems} exceeds uint32 gap limit {_MAX_U32}"
+        )
 
     lib = _get_c_lib()
     if lib is not None:
         raw_bytes = raw if isinstance(raw, bytes) else memoryview(raw).tobytes()
-        rc = int(lib.apply_gap_bp(dst_u8.ctypes.data, nelems, raw_bytes, len(raw_bytes)))
+        rc = int(
+            lib.apply_gap_bp(dst_u8.ctypes.data, nelems, raw_bytes, len(raw_bytes))
+        )
         if rc <= 0:
             _raise_gap_apply_error(rc, raw_bytes, nelems)
         return rc
@@ -634,16 +704,20 @@ def apply_gap_bp_raw(
             raise ValueError(f"Truncated GAP_BP_ZSTD1 header: {len(raw)} bytes")
         count, gap_bytes = GAP_HEADER_STRUCT.unpack_from(raw, 0)
         if count == 0 or not 1 <= gap_bytes <= 4:
-            raise ValueError(f"Invalid GAP_BP_ZSTD1 header: count={count} gap_bytes={gap_bytes}")
+            raise ValueError(
+                f"Invalid GAP_BP_ZSTD1 header: count={count} gap_bytes={gap_bytes}"
+            )
         expected_len = GAP_HEADER_STRUCT.size + count * (gap_bytes + 2)
         if len(raw) != expected_len:
-            raise ValueError(f"GAP_BP_ZSTD1 length mismatch: got {len(raw)}, expected {expected_len}")
+            raise ValueError(
+                f"GAP_BP_ZSTD1 length mismatch: got {len(raw)}, expected {expected_len}"
+            )
 
     dst_u16 = dst_u8.view("<u2")
     planes_end = GAP_HEADER_STRUCT.size + count * gap_bytes
-    planes = np.frombuffer(raw, dtype=np.uint8, count=count * gap_bytes, offset=GAP_HEADER_STRUCT.size).reshape(
-        gap_bytes, count
-    )
+    planes = np.frombuffer(
+        raw, dtype=np.uint8, count=count * gap_bytes, offset=GAP_HEADER_STRUCT.size
+    ).reshape(gap_bytes, count)
     raw_gap = np.zeros((count, 4), dtype=np.uint8)
     for b in range(gap_bytes):
         raw_gap[:, b] = planes[b]
@@ -654,7 +728,9 @@ def apply_gap_bp_raw(
     # Accumulate in uint64 to reject wrap-around corruption before indexing.
     pos = np.cumsum(gaps, dtype=np.uint64)
     if int(pos[-1]) >= nelems:
-        raise ValueError(f"GAP_BP_ZSTD1 index {int(pos[-1])} out of bounds for {nelems} elements")
+        raise ValueError(
+            f"GAP_BP_ZSTD1 index {int(pos[-1])} out of bounds for {nelems} elements"
+        )
     vals = np.frombuffer(raw, dtype="<u2", count=count, offset=planes_end)
     dst_u16[pos] = vals
     return count
@@ -668,7 +744,9 @@ def apply_gap_byteplane_zstd(
 ) -> int:
     """Decompress ``GAP_BP_ZSTD1`` body and overwrite changed BF16 elements in ``dst_u8``."""
     _check_u8_1d_contiguous(dst_u8, "dst_u8")
-    raw, _nelems, count, gap_bytes = decompress_gap_byteplane_zstd(body, dst_u8.size, dtype_name)
+    raw, _nelems, count, gap_bytes = decompress_gap_byteplane_zstd(
+        body, dst_u8.size, dtype_name
+    )
     return apply_gap_bp_raw(dst_u8, raw, count=count, gap_bytes=gap_bytes)
 
 
@@ -677,21 +755,29 @@ def encode_shard_header(meta: dict[str, Any], *, prefix: bytes = b"") -> bytes:
     return prefix + META_LEN_STRUCT.pack(len(meta_bytes)) + meta_bytes
 
 
-def encode_shard_payload(meta: dict[str, Any], body: bytes, *, prefix: bytes = b"") -> bytes:
+def encode_shard_payload(
+    meta: dict[str, Any], body: bytes, *, prefix: bytes = b""
+) -> bytes:
     return encode_shard_header(meta, prefix=prefix) + body
 
 
-def decode_shard_payload(payload: memoryview | bytes) -> tuple[dict[str, Any], memoryview]:
+def decode_shard_payload(
+    payload: memoryview | bytes,
+) -> tuple[dict[str, Any], memoryview]:
     view = memoryview(payload)
     if len(view) < META_LEN_STRUCT.size:
         raise ValueError(f"Truncated shard metadata length: {len(view)} bytes")
     (meta_len,) = META_LEN_STRUCT.unpack_from(view, 0)
     if meta_len > _MAX_META_BYTES or META_LEN_STRUCT.size + meta_len > len(view):
-        raise ValueError(f"Invalid shard metadata length {meta_len} for payload of {len(view)} bytes")
+        raise ValueError(
+            f"Invalid shard metadata length {meta_len} for payload of {len(view)} bytes"
+        )
     meta_end = META_LEN_STRUCT.size + meta_len
     meta = json.loads(view[META_LEN_STRUCT.size : meta_end].tobytes().decode("utf-8"))
     if not isinstance(meta, dict):
-        raise ValueError(f"Shard metadata must be a JSON object, got {type(meta).__name__}")
+        raise ValueError(
+            f"Shard metadata must be a JSON object, got {type(meta).__name__}"
+        )
     return meta, view[meta_end:]
 
 
@@ -719,9 +805,18 @@ def pack_frame_prefix(
 ) -> tuple[bytes, memoryview | None]:
     """Prepack the TBD1 header (coalescing small payloads <= 4096 bytes) for multi-target fanout."""
     payload_len = payload.nbytes if isinstance(payload, memoryview) else len(payload)
-    header = HEADER_STRUCT.pack(MAGIC, msg_type, stream_id_bytes, base_version, target_version, payload_len + body_len)
+    header = HEADER_STRUCT.pack(
+        MAGIC,
+        msg_type,
+        stream_id_bytes,
+        base_version,
+        target_version,
+        payload_len + body_len,
+    )
     if payload_len and payload_len <= 4096:
-        head_meta = header + (payload.tobytes() if isinstance(payload, memoryview) else bytes(payload))
+        head_meta = header + (
+            payload.tobytes() if isinstance(payload, memoryview) else bytes(payload)
+        )
         return head_meta, None
     return header, (memoryview(payload) if payload_len else None)
 
@@ -794,12 +889,22 @@ def read_frame(
     header_buf = bytearray(HEADER_STRUCT.size)
     if not read_exact_into(sock, header_buf):
         return None
-    magic, msg_type, stream_raw, base_version, target_version, payload_len = HEADER_STRUCT.unpack(header_buf)
+    magic, msg_type, stream_raw, base_version, target_version, payload_len = (
+        HEADER_STRUCT.unpack(header_buf)
+    )
     if magic != MAGIC:
         raise ValueError(f"Bad frame magic {magic!r}, expected {MAGIC!r}")
     if payload_len > max_payload_bytes:
-        raise ValueError(f"TBD1 frame payload_len {payload_len} exceeds max_payload_bytes {max_payload_bytes}")
+        raise ValueError(
+            f"TBD1 frame payload_len {payload_len} exceeds max_payload_bytes {max_payload_bytes}"
+        )
     payload = bytearray(payload_len)
     if payload_len and not read_exact_into(sock, payload):
         raise EOFError(f"Unexpected EOF reading payload of {payload_len} bytes")
-    return msg_type, stream_id_from_bytes(stream_raw), base_version, target_version, payload
+    return (
+        msg_type,
+        stream_id_from_bytes(stream_raw),
+        base_version,
+        target_version,
+        payload,
+    )

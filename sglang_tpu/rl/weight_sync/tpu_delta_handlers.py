@@ -24,8 +24,8 @@ from sglang_tpu.rl.weight_sync.tpu_delta_receiver import (
     TpuDeltaReceiver,
 )
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
-    DEFAULT_TRANSFER_TIMEOUT_S,
     _PER_EXPERT_PROJECTIONS,
+    DEFAULT_TRANSFER_TIMEOUT_S,
     _accepts_grouped_expert_keys,
     agree_across_tp,
     build_receive_spec,
@@ -87,8 +87,14 @@ def _is_direct_expert_copy_safe(
         return False
     if (
         getattr(moe_layer, "quant_config", None) is not None
-        or (check_restored_layout and getattr(moe_layer, "tpu_gmm_pad", None) is not None)
-        or (check_restored_layout and getattr(moe_layer, "bf16_gmm_layout_applied", False))
+        or (
+            check_restored_layout
+            and getattr(moe_layer, "tpu_gmm_pad", None) is not None
+        )
+        or (
+            check_restored_layout
+            and getattr(moe_layer, "bf16_gmm_layout_applied", False)
+        )
         or getattr(moe_layer, "use_flashinfer_trtllm_moe", False)
         or getattr(moe_layer, "use_padded_loading", False)
         or getattr(moe_layer, "enable_shared_expert_fusion", False)
@@ -138,7 +144,10 @@ def _build_direct_expert_targets(
         if m is None:
             continue
         experts_prefix, layout = m.group(1), m.group(2)
-        if layout not in _GROUPED_TO_PARAM_SUFFIX or layout not in _PER_EXPERT_PROJECTIONS:
+        if (
+            layout not in _GROUPED_TO_PARAM_SUFFIX
+            or layout not in _PER_EXPERT_PROJECTIONS
+        ):
             continue
         norm_prefix = experts_prefix.replace("model.language_model.", "model.")
         param_suffix = _GROUPED_TO_PARAM_SUFFIX[layout]
