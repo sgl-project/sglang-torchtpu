@@ -466,14 +466,23 @@ class AdaptiveHybridPDRouter:
         decode.inflight_local_prefill_tokens += delta_tokens
         decode.inflight_tokens += prompt_tokens
 
-    def _credit_local_decode(
-        self, decode: _DecodeState, *, prompt_tokens: int, delta_tokens: int
-    ) -> None:
-        decode.active_decode_reqs = max(0, decode.active_decode_reqs - 1)
+    def _credit_local_prefill(self, decode: _DecodeState, *, delta_tokens: int) -> None:
         decode.inflight_local_prefills = max(0, decode.inflight_local_prefills - 1)
         decode.inflight_local_prefill_tokens = max(
             0, decode.inflight_local_prefill_tokens - delta_tokens
         )
+
+    def _credit_local_decode(
+        self,
+        decode: _DecodeState,
+        *,
+        prompt_tokens: int,
+        delta_tokens: int,
+        credit_prefill: bool = True,
+    ) -> None:
+        decode.active_decode_reqs = max(0, decode.active_decode_reqs - 1)
+        if credit_prefill:
+            self._credit_local_prefill(decode, delta_tokens=delta_tokens)
         decode.inflight_tokens = max(0, decode.inflight_tokens - prompt_tokens)
 
     async def _try_direct_decode_non_stream(
@@ -540,6 +549,7 @@ class AdaptiveHybridPDRouter:
         self._debit_local_decode(
             decode, prompt_tokens=prompt_tokens, delta_tokens=delta_tokens
         )
+        prefill_credited = False
         try:
             async with self._client_session.post(
                 f"{decode.url}/{endpoint}", json=payload, headers=headers
@@ -588,6 +598,13 @@ class AdaptiveHybridPDRouter:
                     if parsed is not None:
                         return None, parsed
 
+                # First non-offload SSE chunk proves local prefill finished and
+                # Decode is now generating tokens; release local-prefill queue
+                # counters immediately so concurrent warm turns are not bounced
+                # with offload_backlog while this request streams decode tokens.
+                self._credit_local_prefill(decode, delta_tokens=delta_tokens)
+                prefill_credited = True
+
                 stream_resp = web.StreamResponse(
                     status=resp.status,
                     headers={
@@ -606,13 +623,19 @@ class AdaptiveHybridPDRouter:
                 await stream_resp.write_eof()
                 return stream_resp, None
         except StopAsyncIteration:
+            if not prefill_credited:
+                self._credit_local_prefill(decode, delta_tokens=delta_tokens)
+                prefill_credited = True
             stream_resp = web.StreamResponse(status=HTTPStatus.OK)
             await stream_resp.prepare(request)
             await stream_resp.write_eof()
             return stream_resp, None
         finally:
             self._credit_local_decode(
-                decode, prompt_tokens=prompt_tokens, delta_tokens=delta_tokens
+                decode,
+                prompt_tokens=prompt_tokens,
+                delta_tokens=delta_tokens,
+                credit_prefill=not prefill_credited,
             )
 
     async def _forward_pd_non_stream(
@@ -707,14 +730,25 @@ class AdaptiveHybridPDRouter:
         decode.waiting_pd_reqs += 1
         decode.inflight_tokens += prompt_tokens
         promoted_to_decode = False
+        decode_done = asyncio.Event()
 
         async def _run_and_drain_prefill() -> None:
+            drain_task: Optional[asyncio.Task] = None
+            done_wait: Optional[asyncio.Task] = None
             try:
                 async with self._client_session.post(
                     f"{prefill.endpoint.url}/{endpoint}",
                     json=pd_payload,
                     headers=headers,
                 ) as p_resp:
+                    if p_resp.status != HTTPStatus.OK:
+                        logger.warning(
+                            "Prefill backend %s/%s returned HTTP %d (room=%s)",
+                            prefill.endpoint.url,
+                            endpoint,
+                            p_resp.status,
+                            pd_payload["bootstrap_room"],
+                        )
 
                     async def _drain() -> None:
                         async for _ in p_resp.content.iter_chunked(
@@ -722,17 +756,38 @@ class AdaptiveHybridPDRouter:
                         ):
                             pass
 
-                    await asyncio.wait_for(
-                        _drain(),
-                        timeout=min(
-                            _PREFILL_DRAIN_TIMEOUT_SECS, self.config.timeout_secs
-                        ),
+                    # SGLang streaming endpoints return HTTP 200 SSE headers
+                    # immediately while requests are still queued on P0. While
+                    # Decode is running, give P0 the full request timeout
+                    # (ClientTimeout(total=timeout_secs)) instead of cutting it
+                    # off at _PREFILL_DRAIN_TIMEOUT_SECS. Only apply the bounded
+                    # drain timeout after Decode finishes.
+                    drain_task = asyncio.create_task(_drain())
+                    done_wait = asyncio.create_task(decode_done.wait())
+                    done, _ = await asyncio.wait(
+                        {drain_task, done_wait},
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
+                    if drain_task in done:
+                        await drain_task
+                    else:
+                        await asyncio.wait_for(
+                            drain_task,
+                            timeout=min(
+                                _PREFILL_DRAIN_TIMEOUT_SECS, self.config.timeout_secs
+                            ),
+                        )
             except (asyncio.TimeoutError, aiohttp.ClientError, asyncio.CancelledError):
                 logger.debug(
                     "Prefill stream drain ended early for %s", prefill.endpoint.url
                 )
             finally:
+                for task in (drain_task, done_wait):
+                    if task is not None and not task.done():
+                        task.cancel()
+                pending = [t for t in (drain_task, done_wait) if t is not None]
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
                 prefill.inflight_reqs = max(0, prefill.inflight_reqs - 1)
                 prefill.inflight_tokens = max(
                     0, prefill.inflight_tokens - prompt_tokens
@@ -779,6 +834,7 @@ class AdaptiveHybridPDRouter:
                 await stream_resp.write_eof()
                 return stream_resp
         finally:
+            decode_done.set()
             if promoted_to_decode:
                 decode.active_decode_reqs = max(0, decode.active_decode_reqs - 1)
             else:
@@ -848,16 +904,17 @@ class AdaptiveHybridPDRouter:
                 )
 
             if resp is not None:
-                self.telemetry.d_local_ok += 1
-                if decision.reason == REASON_COLD_IDLE_SPILL:
-                    self.telemetry.d_cold_spill_ok += 1
-                self.telemetry.local_reasons[decision.reason] = (
-                    self.telemetry.local_reasons.get(decision.reason, 0) + 1
-                )
-                session.turns += 1
-                session.last_prompt_tokens = max(
-                    session.last_prompt_tokens, est_prompt_tokens
-                )
+                if resp.status == HTTPStatus.OK:
+                    self.telemetry.d_local_ok += 1
+                    if decision.reason == REASON_COLD_IDLE_SPILL:
+                        self.telemetry.d_cold_spill_ok += 1
+                    self.telemetry.local_reasons[decision.reason] = (
+                        self.telemetry.local_reasons.get(decision.reason, 0) + 1
+                    )
+                    session.turns += 1
+                    session.last_prompt_tokens = max(
+                        session.last_prompt_tokens, est_prompt_tokens
+                    )
                 return resp
 
             # Decode rejected at intake with HTTP 409 offload -> transparently
@@ -879,10 +936,8 @@ class AdaptiveHybridPDRouter:
 
         # Re-select least-loaded P0 right before PD dispatch.
         prefill = self._select_prefill()
-        session.turns += 1
-        session.last_prompt_tokens = max(session.last_prompt_tokens, est_prompt_tokens)
         if is_stream:
-            return await self._forward_pd_stream(
+            pd_resp = await self._forward_pd_stream(
                 request=request,
                 prefill=prefill,
                 decode=decode,
@@ -891,14 +946,21 @@ class AdaptiveHybridPDRouter:
                 headers=base_headers,
                 prompt_tokens=est_prompt_tokens,
             )
-        return await self._forward_pd_non_stream(
-            prefill=prefill,
-            decode=decode,
-            endpoint=endpoint,
-            payload=payload,
-            headers=base_headers,
-            prompt_tokens=est_prompt_tokens,
-        )
+        else:
+            pd_resp = await self._forward_pd_non_stream(
+                prefill=prefill,
+                decode=decode,
+                endpoint=endpoint,
+                payload=payload,
+                headers=base_headers,
+                prompt_tokens=est_prompt_tokens,
+            )
+        if pd_resp.status == HTTPStatus.OK:
+            session.turns += 1
+            session.last_prompt_tokens = max(
+                session.last_prompt_tokens, est_prompt_tokens
+            )
+        return pd_resp
 
     async def handle_stats(self, _request: web.Request) -> web.Response:
         return web.json_response(
