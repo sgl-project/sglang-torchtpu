@@ -55,6 +55,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
 from sglang_tpu.compile_cache import tpu_kernel_inputs_digest
+from sglang_tpu.disaggregation import hybrid_pd_router as hybrid_pd_router_mod
 from sglang_tpu.disaggregation.hybrid_pd_router import (
     AdaptiveHybridPDRouter,
     HybridRouterConfig,
@@ -959,6 +960,347 @@ def test_hybrid_pd_router_end_to_end():
             await r_p0.cleanup()
             await r_d1.cleanup()
             await r_d2.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_forward_pd_stream_does_not_abort_slow_p0_while_decode_waiting(monkeypatch):
+    """P0 queued longer than _PREFILL_DRAIN_TIMEOUT_SECS must NOT be aborted
+    while Decode is still running."""
+    monkeypatch.setattr(hybrid_pd_router_mod, "_PREFILL_DRAIN_TIMEOUT_SECS", 0.05)
+
+    async def _run():
+        p0_done = asyncio.Event()
+        p0_completed = False
+        p0_aborted = False
+
+        async def _p0_handler(request: web.Request):
+            nonlocal p0_completed, p0_aborted
+            await request.json()
+            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            try:
+                # 5x longer than _PREFILL_DRAIN_TIMEOUT_SECS (0.05s) while D waits.
+                await asyncio.sleep(0.25)
+                await resp.write(b'data: {"p0":"done"}\n\n')
+                await resp.write_eof()
+                p0_completed = True
+            except (asyncio.CancelledError, ConnectionResetError):
+                p0_aborted = True
+                raise
+            finally:
+                p0_done.set()
+            return resp
+
+        async def _d_handler(request: web.Request):
+            await request.json()
+            await asyncio.wait_for(p0_done.wait(), timeout=2.0)
+            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            await resp.write(b'data: {"token":"hello"}\n\n')
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+
+        p0_app = web.Application()
+        p0_app.router.add_post("/v1/chat/completions", _p0_handler)
+        d_app = web.Application()
+        d_app.router.add_post("/v1/chat/completions", _d_handler)
+
+        r_p0, url_p0 = await _start_app(p0_app)
+        r_d, url_d = await _start_app(d_app)
+        router = AdaptiveHybridPDRouter(
+            HybridRouterConfig(
+                prefills=(PrefillEndpoint(url=url_p0, bootstrap_port=8998),),
+                decodes=(url_d,),
+            )
+        )
+        r_router, url_router = await _start_app(router.build_app())
+
+        try:
+            async with aiohttp.ClientSession() as client:
+                async with client.post(
+                    f"{url_router}/v1/chat/completions",
+                    headers={"X-Session-Id": "slow-p0"},
+                    json={"input_ids": list(range(1000)), "stream": True},
+                ) as resp:
+                    assert resp.status == 200
+                    text = await resp.text()
+                    assert '"token":"hello"' in text
+                    assert "[DONE]" in text
+
+            assert p0_completed is True
+            assert p0_aborted is False
+            # Wait briefly for background drain cleanup if still winding down.
+            for _ in range(20):
+                if router.prefills[0].inflight_reqs == 0:
+                    break
+                await asyncio.sleep(0.01)
+            assert router.prefills[0].inflight_reqs == 0
+            assert router.prefills[0].inflight_tokens == 0
+        finally:
+            await r_router.cleanup()
+            await r_p0.cleanup()
+            await r_d.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_forward_pd_stream_bounds_hanging_p0_after_decode_finishes(monkeypatch):
+    """Once Decode finishes, a slow/hanging P0 drain must be bounded by
+    _PREFILL_DRAIN_TIMEOUT_SECS and release prefill.inflight_reqs cleanly."""
+    monkeypatch.setattr(hybrid_pd_router_mod, "_PREFILL_DRAIN_TIMEOUT_SECS", 0.05)
+
+    async def _run():
+        release_p0 = asyncio.Event()
+
+        async def _p0_handler(request: web.Request):
+            await request.json()
+            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            try:
+                await asyncio.wait_for(release_p0.wait(), timeout=5.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError, ConnectionResetError):
+                pass
+            return resp
+
+        async def _d_handler(request: web.Request):
+            await request.json()
+            resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await resp.prepare(request)
+            await resp.write(b'data: {"token":"fast"}\n\n')
+            await resp.write(b"data: [DONE]\n\n")
+            await resp.write_eof()
+            return resp
+
+        p0_app = web.Application()
+        p0_app.router.add_post("/v1/chat/completions", _p0_handler)
+        d_app = web.Application()
+        d_app.router.add_post("/v1/chat/completions", _d_handler)
+
+        r_p0, url_p0 = await _start_app(p0_app)
+        r_d, url_d = await _start_app(d_app)
+        router = AdaptiveHybridPDRouter(
+            HybridRouterConfig(
+                prefills=(PrefillEndpoint(url=url_p0, bootstrap_port=8998),),
+                decodes=(url_d,),
+            )
+        )
+        r_router, url_router = await _start_app(router.build_app())
+
+        try:
+            async with aiohttp.ClientSession() as client:
+                async with client.post(
+                    f"{url_router}/v1/chat/completions",
+                    headers={"X-Session-Id": "hang-p0"},
+                    json={"input_ids": list(range(1000)), "stream": True},
+                ) as resp:
+                    assert resp.status == 200
+                    text = await resp.text()
+                    assert '"token":"fast"' in text
+
+            # Background P0 drain should time out around 0.05s and release inflight_reqs.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 1.0
+            while router.prefills[0].inflight_reqs != 0 and loop.time() < deadline:
+                await asyncio.sleep(0.01)
+            assert router.prefills[0].inflight_reqs == 0
+            assert router.prefills[0].inflight_tokens == 0
+        finally:
+            release_p0.set()
+            await r_router.cleanup()
+            await r_p0.cleanup()
+            await r_d.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_direct_decode_stream_releases_prefill_tokens_after_first_chunk():
+    """Once Decode emits the first non-offload SSE chunk, local prefill backlog
+    counters must drop to 0 while active_decode_reqs stays 1 until stream EOF,
+    so a concurrent warm request is not rejected with offload_backlog."""
+
+    async def _run():
+        p0_hits = []
+        hold_first_stream = asyncio.Event()
+        first_chunk_sent = asyncio.Event()
+
+        async def _p0_handler(request: web.Request):
+            body = await request.json()
+            p0_hits.append(body)
+            return web.json_response({"backend": "p0"})
+
+        async def _d_handler(request: web.Request):
+            body = await request.json()
+            is_pd = body.get("bootstrap_room") is not None
+            if body.get("stream"):
+                resp = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+                await resp.prepare(request)
+                tag = "pd" if is_pd else "local"
+                await resp.write(f'data: {{"mode":"{tag}","part":1}}\n\n'.encode())
+                if body.get("hold_mid_stream"):
+                    first_chunk_sent.set()
+                    await asyncio.wait_for(hold_first_stream.wait(), timeout=5.0)
+                await resp.write(f'data: {{"mode":"{tag}","part":2}}\n\n'.encode())
+                await resp.write(b"data: [DONE]\n\n")
+                await resp.write_eof()
+                return resp
+            return web.json_response({"mode": "pd" if is_pd else "local"})
+
+        p0_app = web.Application()
+        p0_app.router.add_post("/v1/chat/completions", _p0_handler)
+        d_app = web.Application()
+        d_app.router.add_post("/v1/chat/completions", _d_handler)
+
+        r_p0, url_p0 = await _start_app(p0_app)
+        r_d, url_d = await _start_app(d_app)
+        router = AdaptiveHybridPDRouter(
+            HybridRouterConfig(
+                prefills=(PrefillEndpoint(url=url_p0, bootstrap_port=8998),),
+                decodes=(url_d,),
+                policy=HybridPolicyConfig(
+                    t_local_max=1000,
+                    b_busy_guard=4,
+                    t_busy_max=500,
+                    q_local_max=500,
+                    p0_spill_inflight=4,
+                    t_cold_max=4096,
+                ),
+            )
+        )
+        r_router, url_router = await _start_app(router.build_app())
+
+        try:
+            async with aiohttp.ClientSession() as client:
+                # Warm up two sticky sessions on D1 via cold Turn-0 (1000 tok each).
+                for sid in ("s1", "s2"):
+                    async with client.post(
+                        f"{url_router}/v1/chat/completions",
+                        headers={"X-Session-Id": sid},
+                        json={"input_ids": list(range(1000))},
+                    ) as resp:
+                        assert resp.status == 200
+                assert len(p0_hits) == 2
+
+                # Start Turn-1 streaming on s1 with delta=600 (> q_local_max=500!).
+                s1_resp = await client.post(
+                    f"{url_router}/v1/chat/completions",
+                    headers={"X-Session-Id": "s1"},
+                    json={
+                        "input_ids": list(range(1600)),
+                        "stream": True,
+                        "hold_mid_stream": True,
+                    },
+                )
+                assert s1_resp.status == 200
+                # Read the first SSE chunk (router has received & forwarded it).
+                first_line = await asyncio.wait_for(
+                    s1_resp.content.readline(), timeout=2.0
+                )
+                assert b'"mode":"local"' in first_line
+                await asyncio.wait_for(first_chunk_sent.wait(), timeout=2.0)
+
+                # Mid-stream: local prefill backlog MUST be 0 while active_decode_reqs == 1!
+                d_state = router.decodes[url_d]
+                assert d_state.inflight_local_prefills == 0
+                assert d_state.inflight_local_prefill_tokens == 0
+                assert d_state.active_decode_reqs == 1
+
+                # Concurrent warm Turn-1 on s2 (delta=400) must run LOCALLY (not offload_backlog)!
+                async with client.post(
+                    f"{url_router}/v1/chat/completions",
+                    headers={"X-Session-Id": "s2"},
+                    json={"input_ids": list(range(1400)), "stream": True},
+                ) as s2_resp:
+                    assert s2_resp.status == 200
+                    s2_text = await s2_resp.text()
+                    assert '"mode":"local"' in s2_text
+                assert len(p0_hits) == 2
+                assert (
+                    router.telemetry.router_offload_reasons.get(
+                        REASON_OFFLOAD_BACKLOG, 0
+                    )
+                    == 0
+                )
+
+                # Finish s1 stream and verify all counters return cleanly to 0.
+                hold_first_stream.set()
+                rest = await s1_resp.text()
+                s1_resp.close()
+                assert '"part":2' in rest
+                assert d_state.active_decode_reqs == 0
+                assert d_state.inflight_local_prefills == 0
+                assert d_state.inflight_local_prefill_tokens == 0
+                assert d_state.inflight_tokens == 0
+        finally:
+            hold_first_stream.set()
+            await r_router.cleanup()
+            await r_p0.cleanup()
+            await r_d.cleanup()
+
+    asyncio.run(_run())
+
+
+def test_handle_inference_only_bumps_session_on_http_200():
+    """Failed (non-200) responses must not advance session.turns or last_prompt_tokens."""
+
+    async def _run():
+        fail_next = True
+
+        async def _p0_handler(request: web.Request):
+            await request.json()
+            return web.json_response({"backend": "p0"})
+
+        async def _d_handler(request: web.Request):
+            nonlocal fail_next
+            await request.json()
+            if fail_next:
+                fail_next = False
+                return web.json_response(
+                    {"error": "temporary failure"},
+                    status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
+            return web.json_response({"ok": True})
+
+        p0_app = web.Application()
+        p0_app.router.add_post("/v1/chat/completions", _p0_handler)
+        d_app = web.Application()
+        d_app.router.add_post("/v1/chat/completions", _d_handler)
+
+        r_p0, url_p0 = await _start_app(p0_app)
+        r_d, url_d = await _start_app(d_app)
+        router = AdaptiveHybridPDRouter(
+            HybridRouterConfig(
+                prefills=(PrefillEndpoint(url=url_p0, bootstrap_port=8998),),
+                decodes=(url_d,),
+            )
+        )
+        r_router, url_router = await _start_app(router.build_app())
+
+        try:
+            async with aiohttp.ClientSession() as client:
+                async with client.post(
+                    f"{url_router}/v1/chat/completions",
+                    headers={"X-Session-Id": "err-sess"},
+                    json={"input_ids": list(range(1000))},
+                ) as resp:
+                    assert resp.status == HTTPStatus.INTERNAL_SERVER_ERROR
+                rec = router._sessions["hdr:x-session-id:err-sess"]
+                assert rec.turns == 0
+                assert rec.last_prompt_tokens == 0
+
+                async with client.post(
+                    f"{url_router}/v1/chat/completions",
+                    headers={"X-Session-Id": "err-sess"},
+                    json={"input_ids": list(range(1000))},
+                ) as resp2:
+                    assert resp2.status == HTTPStatus.OK
+                assert rec.turns == 1
+                assert rec.last_prompt_tokens == 1000
+        finally:
+            await r_router.cleanup()
+            await r_p0.cleanup()
+            await r_d.cleanup()
 
     asyncio.run(_run())
 
