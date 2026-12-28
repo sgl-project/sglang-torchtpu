@@ -1,6 +1,6 @@
 """Tests for the Muse megakernel's per-step config selection (host-only; needs jax)."""
 
-import unittest
+import sys
 from contextlib import ExitStack, contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -2032,10 +2032,6 @@ class TestMuseMegakernelWaves2To4Bs8To16:
         err_bf16 = float(jnp.max(jnp.abs(jnp.sum(lp_bf16, axis=1) - ref)))
         assert err_f32 <= err_bf16
         assert err_f32 < 1e-4
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 @pytest.mark.parametrize("n_req", (*range(8, 17), 20, 22, 32))
@@ -4588,5 +4584,63 @@ def test_use_global_shallow_r80_to_r128_gates(q: int, n_req: int, want_shallow: 
         assert _use_global_shallow(k_stub, geo_global) is want_shallow
 
 
+@pytest.mark.parametrize(("q", "n_req"), [(4, 32), (8, 16)])
+def test_r128_compact_e8m0_requires_kv_ring_fp8_for_wide_w13_pads(q: int, n_req: int):
+    """R=128 with pad_rows=144 (>128) disables compact e8m0 w13 aliasing when
+    kv_ring_fp8 is False (either swa_chunk_pages==0 or allow_kv_ring_fp8=False),
+    and satisfies kernel.py's w13[2:6] assertion invariants when enabled."""
+    from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+        hl_compact_e8m0,
+        hl_compact_pad_rows,
+    )
+    from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
+        _alias_pads_into_w13,
+    )
+
+    with (
+        tpu_envs.SGLANG_TPU_MUSE_MK_QBLOCK.override(256),
+        tpu_envs.SGLANG_TPU_MK_SAL_FP8_DOT.override(2),
+        tpu_envs.SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS.override(512),
+    ):
+        cfg_fp8 = _q4_config(q=q, n_req=n_req)
+
+    # 1. kv_ring_fp8=False via swa_chunk_pages=0 -> compact e8m0 & w13 aliasing OFF.
+    cfg_no_swa = msgspec.structs.replace(
+        cfg_fp8, swa_chunk_pages=0, attn_col_mask=False, attn_tail=False
+    )
+    cfg_no_swa.validate()
+    assert cfg_no_swa.rows == 128
+    assert cfg_no_swa.swa_chunk_pages == 0
+    assert cfg_no_swa.kv_ring_fp8 is False
+    assert hl_compact_pad_rows(cfg_no_swa) == 144
+    assert hl_compact_e8m0(cfg_no_swa) is False
+    assert _alias_pads_into_w13(cfg_no_swa) is False
+    assert dict(_scratch_plan_tiled(cfg_no_swa))["w13"].shape[0] >= 6
+
+    # 2. kv_ring_fp8=False via allow_kv_ring_fp8=False -> also OFF.
+    cfg_no_ring = msgspec.structs.replace(cfg_fp8, allow_kv_ring_fp8=False)
+    cfg_no_ring.validate()
+    assert cfg_no_ring.kv_ring_fp8 is False
+    assert hl_compact_pad_rows(cfg_no_ring) == 144
+    assert hl_compact_e8m0(cfg_no_ring) is False
+    assert _alias_pads_into_w13(cfg_no_ring) is False
+
+    # 3. kv_ring_fp8=True -> enabled and satisfies all kernel.py:306 invariants.
+    assert cfg_fp8.kv_ring_fp8 is True
+    assert cfg_fp8.swa_chunk_pages > 0
+    assert hl_compact_pad_rows(cfg_fp8) == 144
+    assert hl_compact_e8m0(cfg_fp8) is True
+    assert _alias_pads_into_w13(cfg_fp8) is True
+    assert dict(_scratch_plan_tiled(cfg_fp8))["w13"].shape[0] >= 6
+
+    # 4. R=128 with coll_row_limit<=112 (pad_rows==128) does NOT need w13[2:6]
+    # even when kv_ring_fp8=False (stays in w13[4:6] disjoint from kv_slots<=4).
+    cfg_trimmed = msgspec.structs.replace(cfg_no_ring, n_req=112 // q)
+    assert cfg_trimmed.coll_row_limit == 112
+    assert hl_compact_pad_rows(cfg_trimmed) == 128
+    assert hl_compact_e8m0(cfg_trimmed) is True
+    assert _alias_pads_into_w13(cfg_trimmed) is True
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__, "-v"]))
