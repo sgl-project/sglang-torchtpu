@@ -630,6 +630,28 @@ class TpuEnvs:
     # Back off TP async HiCache ready-count reduces to once every N steps
     # after a quiet (0, 0) reduce (0/1 polls every step; ignored in buffer_only).
     SGLANG_HICACHE_QUIET_SYNC_EVERY = EnvInt(0)
+    # Enable lossless host KV compression for the TPU DMA (Raiden) HiCache pool
+    # (5-bit (Sign, Exp) canonical Huffman + 3-bit packed mantissas, with
+    # per-page raw fallback for 100% bit-exact storage on any byte pattern).
+    SGLANG_TPU_HICACHE_COMPRESS = EnvBool(False)
+    # Target effective host bytes per raw byte when SGLANG_TPU_HICACHE_COMPRESS
+    # is enabled (e.g. 0.795 yields ~1.258x more logical host pages inside the
+    # same --hicache-size physical RAM budget). Must lie in (0.0, 1.0].
+    SGLANG_TPU_HICACHE_COMPRESS_SLOT_RATIO = EnvFloat(0.795)
+    # Number of Raiden DMA-pinned staging blocks per host KV pool when
+    # SGLANG_TPU_HICACHE_COMPRESS is enabled (capped to num_host_pages).
+    SGLANG_TPU_HICACHE_COMPRESS_STAGING_PAGES = EnvInt(256)
+    # Number of CPU codec worker threads per rank for parallel page compression
+    # and decompression (e.g. 8 threads/rank * 8 ranks = 64 threads on 224 vCPUs).
+    SGLANG_TPU_HICACHE_COMPRESS_THREADS = EnvInt(8)
+    # Keep compressed-Raiden staging slots ordered (preferring contiguous runs)
+    # and pair device-sorted pages with sorted staging slots so Raiden coalesces
+    # contiguous (staging_slot, device_page) bulk DMAs instead of scattered pages.
+    SGLANG_TPU_HICACHE_COMPRESS_ORDERED_SLOTS = EnvBool(False)
+    # Override max pages per compressed-Raiden D2H/H2D pipeline wave (0 keeps
+    # default staging_pages // 2; e.g. 64 halves first-wave serial decompress
+    # latency and allows 4-way wave pipelining inside a 256-page staging ring).
+    SGLANG_TPU_HICACHE_COMPRESS_MAX_WAVE = EnvInt(0)
 
     # Multi-host node normalization (node_normalization.py)
     # Discovery store port; unset uses the --dist-init-addr port plus one.
