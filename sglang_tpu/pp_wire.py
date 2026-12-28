@@ -150,11 +150,11 @@ def _rows_fit(order: str, rows: int) -> bool:
 @torch.compiler.assume_constant_result
 def wire_tiles_order(rows: int, width: int) -> str | None:
     """The tile order a [rows, width] activation travels in, or None for the
-    plain wire: None without the buffered hand-off, at a width
-    wire_width_refusal refuses, at a count that does not tile, or under a
-    malformed table. The scheduler refuses a set table in those configurations
-    on every rank together (build_pp_buffered_handoff), so warmup must trace the
-    plain wire and not raise first."""
+    plain wire. A row count that does not tile travels plain. It is also None
+    without the buffered hand-off, at a width wire_width_refusal refuses, and
+    under a malformed table: the scheduler refuses a set table there on every
+    rank together (build_scheduler_pp_wave), so warmup must trace the plain wire
+    and not raise first."""
     if (
         not tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
         or wire_width_refusal(width) is not None
