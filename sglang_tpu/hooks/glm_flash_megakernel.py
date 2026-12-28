@@ -27,6 +27,18 @@ def route_glm_flash_megakernel(result: None, runner: Any, *args, **kwargs) -> No
     # The MTP draft has its own graph runner; the kernel serves the target.
     if not ops.enabled() or type(model) is not Glm5NextForConditionalGeneration:
         return result
+    from sglang.srt.runtime_context import get_exec
+    from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+
+    if (
+        get_exec().features.enable_return_routed_experts
+        or get_global_experts_capturer() is not None
+    ):
+        from sglang_tpu.hooks.routed_experts_capture import (
+            reject_megakernel_with_routed_experts,
+        )
+
+        reject_megakernel_with_routed_experts(("SGLANG_TPU_GLM_FLASH_MEGAKERNEL",))
     from sglang_tpu.envs import envs as tpu_envs
 
     args = runner.model_runner.server_args

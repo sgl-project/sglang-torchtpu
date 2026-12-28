@@ -80,6 +80,7 @@ from sglang_tpu.compilation.frame_stack import (
     call_with_reserved_frame_stack,
 )
 from sglang_tpu.compilation.pending_call import PendingCall
+from sglang_tpu.compilation.warmup_queue import current_warmup_queue
 from sglang_tpu.cp_forward import (
     install_cp_logits_forward,
     prepare_tpu_cp_forward_batch,
@@ -1544,16 +1545,60 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             checker, model_label=model_label
         )
 
+    def _target_routed_experts_capturer(self) -> Any | None:
+        if self.model_runner.is_draft_worker:
+            return None
+        capturer = get_global_experts_capturer()
+        if capturer is None or capturer.device_cache is None:
+            return None
+        return capturer
+
+    def _schedule_routed_experts_phase(
+        self, phase: str, run_phase: Callable[[], list[PendingCall]]
+    ) -> list[PendingCall]:
+        capturer = self._target_routed_experts_capturer()
+        if capturer is None:
+            return run_phase()
+        from sglang_tpu.hooks.routed_experts_capture import (
+            seed_routed_experts_sentinel,
+            verify_routed_experts_captured,
+        )
+
+        seed_routed_experts_sentinel(capturer)
+        phase_pending = run_phase()
+        if not phase_pending:
+            verify_routed_experts_captured(
+                capturer, model=self.model_runner.model, phase=phase
+            )
+            return []
+        queue = current_warmup_queue()
+        if queue is not None and queue.verify:
+            capturer.device_cache.buffer.zero_()
+            return phase_pending
+        return [
+            PendingCall(lambda c=capturer: seed_routed_experts_sentinel(c)),
+            *phase_pending,
+            PendingCall(
+                lambda c=capturer, p=phase: verify_routed_experts_captured(
+                    c, model=self.model_runner.model, phase=p
+                )
+            ),
+        ]
+
     def precompile(self) -> list[PendingCall]:
         """Schedule decoder warmups for this policy's bucket grid."""
         overall = time.perf_counter()
         disagg_mode = get_disagg().disaggregation_mode
         pending = []
         if disagg_mode != "decode":
-            pending += self._precompile_extend()
+            pending += self._schedule_routed_experts_phase(
+                "extend", self._precompile_extend
+            )
             self._assert_cp_family_compiled()
         if disagg_mode != "prefill":
-            pending += self._precompile_decode()
+            pending += self._schedule_routed_experts_phase(
+                "decode", self._precompile_decode
+            )
         spec_algorithm = getattr(self.model_runner, "spec_algorithm", None)
         host_padded_prefill = spec_algorithm is not None and spec_algorithm.is_none()
         if (

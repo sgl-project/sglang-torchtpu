@@ -93,7 +93,9 @@ class BaseSpecDecodeCompilePolicyMixin:
         # never runs prefill.
         disagg_mode = get_disagg().disaggregation_mode
         if disagg_mode != "prefill":
-            pending += self._precompile_target_verify()
+            pending += self._schedule_routed_experts_phase(
+                "target_verify", self._precompile_target_verify
+            )
         if disagg_mode != "decode":
             pending += self._precompile_extend_full()
         cases = self._eager_logits_cases(disagg_mode)

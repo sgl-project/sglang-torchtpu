@@ -230,6 +230,18 @@ def _validate_startup_cleanup_control(server_args, previous):
         )
 
 
+@register_resolution_hook("handle_other_validations")
+def _validate_routed_experts_megakernel(server_args, previous):
+    previous(server_args)
+    cfg = _resolving_view(server_args)
+    if cfg.device == "tpu" and cfg.enable_return_routed_experts:
+        from sglang_tpu.hooks.routed_experts_capture import (
+            reject_megakernel_with_routed_experts,
+        )
+
+        reject_megakernel_with_routed_experts()
+
+
 @register_resolution_hook("handle_pd_disaggregation")
 def _default_free_swa_slots_on_tpu(server_args, previous):
     """Keep out-of-window SWA slot freeing on for TPU.
