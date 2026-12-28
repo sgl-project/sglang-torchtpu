@@ -68,10 +68,11 @@ _RECIPE = os.path.join(
     "../../../../benchmark/tpu/diffusion/minimax_h3.sh",
 )
 with open(_RECIPE, encoding="utf-8") as _file:
-    (_RECIPE_ROWS,) = re.findall(
-        r"\b8\) layout=\(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=([\d,]+)", _file.read()
+    ((_RECIPE_ROWS, _RECIPE_TILING),) = re.findall(
+        r"\b8\) layout=\(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=([\d,]+)\s+"
+        r"SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=(\S+)",
+        _file.read(),
     )
-_RECIPE_TILING = "block_q=4864+block_kv_compute=1024+block_kv_compute_online=512"
 
 
 def _clip(seconds: float) -> tuple[int, int, int]:

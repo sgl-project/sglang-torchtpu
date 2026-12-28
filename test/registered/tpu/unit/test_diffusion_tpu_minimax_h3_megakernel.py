@@ -193,7 +193,7 @@ _SERVED = {
         8,
         4864,
         _COMMON_LEVERS | _NEWEST_LEVERS | {"epilogue_chunks"},
-        "block_q=4864+block_kv_compute=1024+block_kv_compute_online=512",
+        "block_q=4864+key_tile=4608+block_kv_compute=512+block_kv_compute_online=512",
     ),
     "2 chips": (
         4,
@@ -2108,6 +2108,25 @@ class TestMegakernelOptions(CustomTestCase):
     """The option flags, read once (hook.read_options): the op of the options
     it takes, the stack, the padding and the startup lines."""
 
+    def test_the_newest_cells_take_the_recipes_tiling(self):
+        # The newest served configurations' bounds are the TILING of
+        # benchmark/tpu/diffusion/minimax_h3.sh at their device count.
+        recipe = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "../../../../benchmark/tpu/diffusion/minimax_h3.sh",
+        )
+        with open(recipe, encoding="utf-8") as file:
+            text = file.read()
+        for name in ("4 chips, newest", "2 chips, newest", "1 chip, newest"):
+            devices, _, _, bounds = _SERVED[name]
+            with self.subTest(name):
+                (tiling,) = re.findall(
+                    rf"\b{devices}\) layout=\([^)]*?"
+                    r"SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=(\S+)",
+                    text,
+                )
+                self.assertEqual(bounds, tiling)
+
     def test_the_flags_reach_the_op(self):
         # Each served configuration's flags give its options, and the op's
         # build gets their levers, tiling bounds, margin and trace level; the
@@ -2251,12 +2270,14 @@ class TestMegakernelOptions(CustomTestCase):
                 self.assertLessEqual({4352, 4864, 5376}, at["epilogue_chunks"])
                 self.assertFalse({2048, 5760} & at["epilogue_chunks"])
             self.assertIn(
-                "tiling bounds block_kv_compute=1024, block_kv_compute_online=512, "
-                "block_q=4864 (ignored at",
+                "tiling bounds block_kv_compute=512, block_kv_compute_online=512, "
+                "block_q=4864, key_tile=4608 (ignored at",
                 line,
             )
-            self.assertLessEqual({5376, 5760}, at["(ignored at"])
-            self.assertFalse({2048, 4352, 4864} & at["(ignored at"])
+            # The rule's counts (2,048 and 4,352) keep its key tiles; the
+            # structured 4,864 rows take the bounds.
+            self.assertLessEqual({2048, 4352, 5376, 5760}, at["(ignored at"])
+            self.assertNotIn(4864, at["(ignored at"])
 
     def test_startup_names_rows_whose_overrides_are_over_vmem(self):
         # 128-row chunks take 65.25 MiB under 2,560 rows' 640-row phase tiles
