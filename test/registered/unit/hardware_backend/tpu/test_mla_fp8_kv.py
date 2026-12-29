@@ -6,6 +6,7 @@ fp8 branch handing quantized latents plus one shared scale to the kernel op.
 """
 
 import functools
+import itertools
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -23,6 +24,7 @@ from sglang_tpu.attention_pallas_mla_sparse import (
 from sglang_tpu.attention_pallas_rpa_base import (
     _quantize_kv_to_fp8,
 )
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_pool import (
     TpuFusedMLATokenToKVPool,
     TpuSplitMLATokenToKVPool,
@@ -100,42 +102,51 @@ class TestZerosKvBuffer(CustomTestCase):
 
     def test_split_pool_bytes_per_token_is_what_it_allocates(self):
         # The KV budget divides free memory by bytes_per_token, so it must count
-        # every buffer, the pooled indexer's bf16 raw buffer included.
-        for index_kpool in (1, 4):
-            for qk_rope_head_dim in (64, 0):
-                with self.subTest(
-                    index_kpool=index_kpool, qk_rope_head_dim=qk_rope_head_dim
-                ):
-                    kwargs = dict(
-                        index_head_dim=128,
-                        index_key_layers=[True, False, True],
-                        index_kpool=index_kpool,
+        # every buffer, the pooled indexer's bf16 raw buffer included, and a
+        # latent cache sharded by page (its page count divides by the shards here).
+        # Without RoPE dims the rope buffer is a one-row placeholder, not counted.
+        for (index_kpool, shards), qk_rope_head_dim in itertools.product(
+            ((1, 1), (4, 1), (1, 4)), (64, 0)
+        ):
+            with (
+                self.subTest(
+                    index_kpool=index_kpool,
+                    shards=shards,
+                    qk_rope_head_dim=qk_rope_head_dim,
+                ),
+                tpu_envs.SGLANG_TPU_DSA_MLA_KV_SHARDS.override(shards),
+            ):
+                kwargs = dict(
+                    index_head_dim=128,
+                    index_key_layers=[True, False, True],
+                    index_kpool=index_kpool,
+                )
+                pool = TpuSplitMLATokenToKVPool(
+                    size=32 * 7,
+                    page_size=32,
+                    dtype=FP8,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=qk_rope_head_dim,
+                    layer_num=3,
+                    device="cpu",
+                    enable_memory_saver=False,
+                    **kwargs,
+                )
+                self.assertEqual(pool.get_nope_cache(0).shape[0], 8 // shards)
+                placeholder_bytes = (
+                    0
+                    if qk_rope_head_dim > 0
+                    else sum(buf.nbytes for buf in pool.rope_buffer)
+                )
+                self.assertEqual(
+                    pool.get_kv_size_bytes(),
+                    TpuSplitMLATokenToKVPool.bytes_per_token(
+                        qk_rope_head_dim=qk_rope_head_dim, mla_shards=shards, **kwargs
                     )
-                    pool = TpuSplitMLATokenToKVPool(
-                        size=64,
-                        page_size=32,
-                        dtype=FP8,
-                        kv_lora_rank=512,
-                        qk_rope_head_dim=qk_rope_head_dim,
-                        layer_num=3,
-                        device="cpu",
-                        enable_memory_saver=False,
-                        **kwargs,
-                    )
-                    placeholder_bytes = (
-                        0
-                        if qk_rope_head_dim > 0
-                        else sum(buf.nbytes for buf in pool.rope_buffer)
-                    )
-                    self.assertEqual(
-                        pool.get_kv_size_bytes(),
-                        TpuSplitMLATokenToKVPool.bytes_per_token(
-                            qk_rope_head_dim=qk_rope_head_dim, **kwargs
-                        )
-                        * pool.num_pages
-                        * pool.page_size
-                        + placeholder_bytes,
-                    )
+                    * pool.num_pages
+                    * pool.page_size
+                    + placeholder_bytes,
+                )
 
 
 class TestQuantizeKvToFp8(CustomTestCase):
@@ -268,6 +279,7 @@ class TestSparseForwardMlaCacheBuffers(CustomTestCase):
             _dcp=1,
             # A model with rope: the op gets both caches.
             _zero_rope=False,
+            mla_shards=1,  # replicated latent cache: the unsharded path
             # _mla_kernel_args passes these through, so names stand in for them.
             forward_metadata=SimpleNamespace(
                 kv_lens="kv_lens",
@@ -300,6 +312,7 @@ class TestSparseForwardMlaCacheBuffers(CustomTestCase):
             scaling=0.125,
             layer_id=7,
             k_scale_float=0.5,
+            loop_prefix_layer_id=None,  # not a GLM LoopLM later-cycle slot
         )
         TpuPallasSparseMlaAttnBackend._forward_mla(
             backend,
@@ -337,6 +350,7 @@ class TestSparseIndexerKvLens(CustomTestCase):
     def _backend(self):
         backend = SimpleNamespace(
             _index_topk_op=MagicMock(),
+            _index_shards=1,
             _topk=4,
             _kpool_width=8,
             _dcp=1,

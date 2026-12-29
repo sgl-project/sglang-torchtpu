@@ -101,6 +101,32 @@ class TestDsaKeyStore(CustomTestCase):
                 stored = (want != np.asarray(base)).any(-1).sum()
                 self.assertEqual(stored, sum(q_lens[:num_real]))
 
+    def test_group_store_matches_whole_rows(self):
+        """SGLANG_TPU_DSA_INDEX_KEY_GROUP_STORE (full 4-token rows on the
+        SparseCore, partial first/last rows through XLA) leaves the cache exactly
+        as the whole-row scatter does: prefill-sized batches, misaligned requests,
+        padded requests."""
+        from sglang_tpu.envs import envs
+
+        rng = np.random.default_rng(1)
+        shape = index_key_cache_shape(_NUM_PAGES, _PAGE, _HEAD_DIM)
+        cases = [
+            (512, [512], 1),
+            (512, [200, 37, 275], 3),
+            (512, [100, 101, 102, 103], 2),  # two padded requests
+            (64, [1, 2, 3, 58], 4),
+        ]
+        for num_tokens, q_lens, num_real in cases:
+            with self.subTest(tokens=num_tokens, q_lens=q_lens, real=num_real):
+                args = _batch(rng, num_tokens, q_lens, num_real)
+                base = jnp.asarray(rng.integers(0, 256, shape, dtype=np.uint8))
+                want = np.asarray(jax.jit(lambda *a: _xla_store(*a))(base, *args))
+                with envs.SGLANG_TPU_DSA_INDEX_KEY_GROUP_STORE.override(True):
+                    got = np.asarray(jax.jit(lambda *a: _xla_store(*a))(base, *args))
+                np.testing.assert_array_equal(got, want)
+                stored = (want != np.asarray(base)).any(-1).sum()
+                self.assertEqual(stored, sum(q_lens[:num_real]))
+
 
 if __name__ == "__main__":
     unittest.main()

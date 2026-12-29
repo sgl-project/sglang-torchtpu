@@ -103,6 +103,10 @@ class RadixAttention(nn.Module):
         self.idx_k_scale_float = None
         self.idx_v_scale_float = None
         self.quant_method = None
+        # A looped layer also attends the Top-K rows of loop_prefix_layer_id's cache,
+        # plus its own last loop_window tokens; None / -1 = a plain layer.
+        self.loop_prefix_layer_id = None
+        self.loop_window = -1
 
         if quant_config is not None:
             self.quant_method = quant_config.get_quant_method(self, prefix=prefix)

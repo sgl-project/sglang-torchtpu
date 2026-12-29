@@ -287,6 +287,12 @@ class TopKConfig:
     allow_routed_experts_capture: bool = True
     # Lazy materialization still needs the producer's solver and capture slot.
     layer_id: Optional[int] = None
+    # Physical -> logical expert map (CPU [E]) when the gate holds its rows in
+    # physical order (a static EP placement folded into the router): the ids
+    # are physical, and routed-experts capture maps them back on the host.
+    physical_to_logical_map: Optional[torch.Tensor] = field(
+        default=None, repr=False, compare=False
+    )
     _correction_bias_dtype_cache: Optional[torch.Tensor] = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -2803,11 +2809,20 @@ def _post_process_topk_ids(
         # second zeroing here would be redundant (zeroing is idempotent).
 
     elif _is_tpu:
+        if expert_location_dispatch_info is not None:
+            # The remap table covers routed experts only; the TPU MoE paths
+            # reject fused shared experts anyway.
+            assert num_shared_topk_slots == 0
+            # Before the pad-row mask: a remap table indexed by -1 aliases its
+            # last entry.
+            topk_ids = topk_ids_logical_to_physical(
+                topk_ids, expert_location_dispatch_info
+            )
         if num_token_non_padded is not None:
-            # Compile-bucket pad rows would route to random experts and stream their
-            # weights; send them to -1 with zero weight (every TPU MoE path maps
-            # negative ids to a zero-weight slot). Out of place: boolean-index
-            # assignment does not lower on torch_tpu.
+            # Compile-bucket pad rows would route to random experts and stream
+            # their weights; send them to -1 with zero weight (every TPU MoE path
+            # maps negative ids to a zero-weight slot). Out of place:
+            # boolean-index assignment does not lower on torch_tpu.
             row_ids = torch.arange(topk_ids.shape[0], device=topk_ids.device)
             valid = (row_ids < num_token_non_padded).unsqueeze(1)
             topk_ids = torch.where(valid, topk_ids, torch.full_like(topk_ids, -1))

@@ -989,6 +989,7 @@ class Scheduler(
         writer.publish_counter = 0
         try:
             load = self.load_inquirer.get_loads()
+            load.num_received_reqs = getattr(self, "_num_received_generate_reqs", 0)
             writer.write(load)
             return load
         except Exception as e:
@@ -3544,6 +3545,10 @@ class Scheduler(
         *,
         mm_input_error: Optional[str] = None,
     ):
+        # Published in the load snapshot for the DP controller's budget.
+        self._num_received_generate_reqs = (
+            getattr(self, "_num_received_generate_reqs", 0) + 1
+        )
         # Route: normal request / session request / session-not-found
         session_id = (
             recv_req.session_params.id if recv_req.session_params is not None else None

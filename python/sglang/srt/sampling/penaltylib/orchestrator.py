@@ -16,10 +16,11 @@ class BatchedPenalizerOrchestrator:
         vocab_size: int,
         batch: ScheduleBatch,
         penalizers: Set[Type[_BatchedPenalizer]],
+        device: Optional[torch.device | str] = None,
     ):
         self.vocab_size = vocab_size
         self._batch_ref = weakref.ref(batch)
-        self.device = batch.device
+        self.device = batch.device if device is None else device
         self.penalizers = {Penalizer: Penalizer(self) for Penalizer in penalizers}
 
         is_required = False

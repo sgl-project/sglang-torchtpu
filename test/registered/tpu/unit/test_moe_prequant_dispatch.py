@@ -119,7 +119,6 @@ class TestRowGather(unittest.TestCase):
                 got = fn(x, idx, jnp.asarray([end], jnp.int32))
                 self.assertTrue(_bits_equal(got[:end], x[idx[:end]]))
 
-
 @unittest.skipUnless(_has_tpu_via_jax(), _SKIP_REASON)
 class TestPrequantGmm(unittest.TestCase):
     def _check(self, k, n, sizes, fuse_act, seed):
@@ -153,6 +152,7 @@ class TestPrequantGmm(unittest.TestCase):
 
     def test_fused_silu(self):
         self._check(5120, 256, [0, 37, 256, 300, 1, 0, 512, 46], "silu", 1)
+        self._check(6144, 256, [0, 37, 256, 300, 1, 0, 512, 46], "silu", 1)
 
     def test_fused_clamped_silu(self):
         self._check(
@@ -167,6 +167,8 @@ class TestPrequantGmm(unittest.TestCase):
 
         w, s = _fp8_weights(jax.random.PRNGKey(3), 4, 5120, 256)
         self.assertTrue(g.prequant_supported(2048, w, s, 4, fuse_act="silu"))
+        w6, s6 = _fp8_weights(jax.random.PRNGKey(3), 4, 6144, 256)
+        self.assertTrue(g.prequant_supported(2048, w6, s6, 4, fuse_act="silu"))
         w_bf16 = w.astype(jnp.bfloat16)
         self.assertFalse(g.prequant_supported(2048, w_bf16, None, 4, fuse_act="silu"))
         w_odd, s_odd = _fp8_weights(jax.random.PRNGKey(4), 4, 640, 256)
@@ -297,7 +299,6 @@ class TestFusedMoePrequantDispatch(unittest.TestCase):
         self.assertTrue(_prequant_dispatch_beneficial(256, 2048, 4096))
         self.assertTrue(_prequant_dispatch_beneficial(2048, 4096, 4096))
         self.assertTrue(_prequant_dispatch_beneficial(256, 2048, 7168))
-
 
 if __name__ == "__main__":
     unittest.main()

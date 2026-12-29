@@ -819,6 +819,149 @@ class TestSplitDsaAndStateOffload(CustomTestCase):
                         call()
 
 
+class TestPlainSplitMlaOffload(CustomTestCase):
+    """SGLANG_TPU_SPLIT_MLA_KV_OFFLOAD: a sparse-MLA model without recurrent state."""
+
+    _FLAG = "SGLANG_TPU_SPLIT_MLA_KV_OFFLOAD"
+
+    def test_guard_opens_only_with_the_flag(self):
+        from sglang_tpu import tpu_platform
+
+        def call(backend="pallas_tpu_mla_sparse", io_backend="raiden", others=()):
+            tpu_platform.validate_kv_offload_pools(
+                io_backend=io_backend,
+                attention_backend=backend,
+                attention_backends=others,
+                use_mla=True,
+                hybrid_linear=False,
+            )
+
+        with patch.dict("os.environ", {}, clear=False) as env:
+            env.pop(self._FLAG, None)
+            with self.assertRaisesRegex(ValueError, "MLA model"):
+                call()
+        with patch.dict("os.environ", {self._FLAG: "1"}):
+            call()
+            for kwargs in (
+                {"io_backend": "torch_tpu"},
+                {"backend": "pallas_tpu_mla"},
+                {"others": ("pallas_tpu_mla",)},
+            ):
+                with (
+                    self.subTest(**kwargs),
+                    self.assertRaisesRegex(ValueError, "MLA model"),
+                ):
+                    call(**kwargs)
+
+    def test_strategy_takes_a_plain_split_pool_under_a_dma_engine_only(self):
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
+        from sglang_tpu.split_mla_hicache import TpuDmaSplitMlaStrategy
+
+        split = object.__new__(TpuSplitMLATokenToKVPool)
+        flat = object.__new__(MLATokenToKVPool)
+        full = {ComponentType.FULL}
+        cases = (
+            ("1", "raiden", split, full, True),
+            ("0", "raiden", split, full, False),
+            ("1", "torch_tpu", split, full, False),
+            ("1", "raiden", flat, full, False),
+            ("1", "raiden", split, {ComponentType.FULL, ComponentType.MAMBA}, False),
+        )
+        for flag, io_backend, kvcache, components, expected in cases:
+            with (
+                self.subTest(flag=flag, io_backend=io_backend, components=components),
+                patch.dict("os.environ", {self._FLAG: flag}),
+                patch(
+                    "sglang_tpu.split_mla_hicache.get_memory",
+                    return_value=SimpleNamespace(hicache_io_backend=io_backend),
+                ),
+            ):
+                self.assertEqual(
+                    bool(TpuDmaSplitMlaStrategy().matches(kvcache, components)),
+                    expected,
+                )
+
+    def test_strategy_is_registered_ahead_of_the_plain_kv_fallback(self):
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang_tpu import split_mla_hicache
+        from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
+
+        split_mla_hicache.install()
+        split = object.__new__(TpuSplitMLATokenToKVPool)
+        memory = SimpleNamespace(hicache_io_backend="raiden")
+        with patch.object(split_mla_hicache, "get_memory", return_value=memory):
+            with patch.dict("os.environ", {self._FLAG: "1"}):
+                chosen = hybrid_pool_assembler._select_strategy(
+                    split, {ComponentType.FULL}
+                )
+                self.assertIsInstance(chosen, split_mla_hicache.TpuDmaSplitMlaStrategy)
+            with patch.dict("os.environ", {self._FLAG: "0"}):
+                chosen = hybrid_pool_assembler._select_strategy(
+                    split, {ComponentType.FULL}
+                )
+                self.assertNotIsInstance(
+                    chosen, split_mla_hicache.TpuDmaSplitMlaStrategy
+                )
+
+    def test_strategy_builds_one_dma_kv_entry_with_packed_drafts(self):
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang_tpu import split_mla_hicache
+
+        kv_host = MagicMock()
+        memory = SimpleNamespace(
+            hicache_io_backend="raiden",
+            hicache_size=24,
+            hicache_ratio=2,
+            hicache_mem_layout="page_first_fused",
+            hicache_write_policy="write_through",
+            hicache_host_memory_mode=None,
+        )
+        kvcache = SimpleNamespace(layer_num=3)
+        draft = object()
+        params = SimpleNamespace(
+            mtp_draft_device_pools=(draft,),
+            page_size=128,
+            token_to_kv_pool_allocator=object(),
+            tp_cache_group=None,
+            attn_cp_cache_group=None,
+            attn_tp_cache_group=None,
+            pp_cache_group=None,
+        )
+        with (
+            patch.object(split_mla_hicache, "get_memory", return_value=memory),
+            patch(
+                "sglang_tpu.kv_pool_host.tpu_dma_host_kv_pool_cls",
+                return_value=MagicMock(return_value=kv_host),
+            ) as kv_host_cls,
+            patch.object(
+                split_mla_hicache.HybridCacheController, "create_for_backend"
+            ) as controller,
+        ):
+            result = split_mla_hicache.TpuDmaSplitMlaStrategy().build(
+                cache=MagicMock(),
+                kvcache=kvcache,
+                params=params,
+                server_args=None,
+                load_cache_event=None,
+            )
+        kv_host_cls.assert_called_once_with("raiden")
+        host_args = kv_host_cls.return_value.call_args
+        self.assertEqual(host_args.args, (kvcache, 2, 24, 128, "page_first_fused"))
+        self.assertEqual(host_args.kwargs["mtp_draft_device_pools"], (draft,))
+        self.assertIs(result.cache_controller, controller.return_value)
+        self.assertEqual(controller.call_args.kwargs["io_backend"], "raiden")
+        self.assertEqual(controller.call_args.kwargs["transfer_layer_id_max"], 3)
+        self.assertEqual(result.component_host_pools, {ComponentType.FULL: kv_host})
+        self.assertEqual(set(result.host_pool_group.entry_map), {PoolName.KV})
+        self.assertFalse(result.register_req_to_token_counter)
+        kv_entry = result.host_pool_group.entry_map[PoolName.KV]
+        self.assertEqual(kv_entry.packed_draft_device_pools, (draft,))
+        # Transfer layer 3 (after the target's 0-2) is the draft, host layer 3.
+        self.assertEqual(kv_entry.layer_mapper(3), 3)
+
+
 class TestRecurrentStateGate(CustomTestCase):
     def test_layer_wait_waits_for_the_batch(self):
         """Eager state copies on a prefix hit wait per layer through wait_until."""

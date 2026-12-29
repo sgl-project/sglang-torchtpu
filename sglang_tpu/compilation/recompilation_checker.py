@@ -446,6 +446,23 @@ def snapshot_recompilation_baseline() -> None:
         checker.snapshot_baseline()
 
 
+def recompilation_point(label: str) -> None:
+    """Attribute programs compiled since the last check to label
+    (SGLANG_TPU_CHECK_RECOMPILATION_POINTS); a no-op otherwise.
+
+    The forward checks label a compile with the next forward's context, which
+    can cover sampling, relays and draft input building of the step before.
+    """
+    if not (
+        envs.SGLANG_TPU_CHECK_RECOMPILATION_POINTS.get()
+        and envs.SGLANG_TPU_CHECK_RECOMPILATION.get()
+    ):
+        return
+    checker = _shared_recompilation_checker()
+    if checker is not None and checker.has_baseline:
+        checker.check(context_fn=lambda: f"point {label}")
+
+
 def maybe_enable_site_tracing() -> None:
     """Trace eager compile sites on the calling thread. Call after all warmup."""
     if not envs.SGLANG_TPU_CHECK_RECOMPILATION_SITES.get():

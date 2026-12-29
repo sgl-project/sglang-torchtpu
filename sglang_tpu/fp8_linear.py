@@ -4,6 +4,7 @@
 """TPU FP8 dense linear helpers."""
 
 import logging
+import weakref
 from typing import Callable, NamedTuple, Optional
 
 import torch
@@ -24,6 +25,20 @@ _STATIC_FP8_GEMV_OP: Callable | None = None
 _STATIC_FP8_GEMV_VW_OP: Callable | None = None
 # Plain bool, not a None check on the op: Dynamo traces the eligibility check.
 _STATIC_FP8_GEMV_READY = False
+# Absorbed-MLA value quantize and grouped-scale o_proj GEMM (kernels/mla_vc_o_proj.py).
+_MLA_VC_QUANT_OP: Callable | None = None
+# The same quantize reading a head-major latent (SGLANG_TPU_DSA_HEAD_MAJOR_ATTN).
+_MLA_VC_QUANT_HEADS_OP: Callable | None = None
+_FP8_GROUP_GEMM_OP: Callable | None = None
+_MLA_VC_O_PROJ_READY = False
+# Set by the sparse-MLA backend when the next apply_tpu_mla_vc_o_proj's [T, H, L]
+# latent holds [H, T, L] bytes; that call must take it (trace time only).
+_HEAD_MAJOR_LATENT = [False]
+# One-pass per-row activation quantize (kernels/fp8_quantize_rows.py).
+_FP8_QUANTIZE_ROWS_OP: Callable | None = None
+_FP8_QUANTIZE_ROWS_READY = False
+# id(bf16 activation) -> (weakref to it, fp8 rows, row scale) from a fused norm.
+_QUANTIZED_INPUTS: dict = {}
 
 
 def _layer_tp_rank(layer: Module) -> int:
@@ -177,6 +192,21 @@ def _set_channelwise_fp8_weight(
         max=dtype_max,
     ).to(dtype)
 
+    import os
+
+    if (
+        os.environ.get("SGLANG_TPU_FP8_LINEAR_SMALL_M_PAD_N", "0") == "1"
+        and qweight.shape[1] % 128 == 0
+        and qweight.shape[0] % 128 != 0
+    ):
+        n_orig = qweight.shape[0]
+        n_pad = ((n_orig + 127) // 128) * 128
+        pad_n = n_pad - n_orig
+        qweight = torch.nn.functional.pad(qweight, (0, 0, 0, pad_n))
+        weight_scale = torch.nn.functional.pad(
+            weight_scale, (0, 0, 0, pad_n), value=1.0
+        )
+        layer._tpu_fp8_unpadded_n = n_orig
     copy_or_rebind_param(layer, "weight", qweight.t().contiguous())
     copy_or_rebind_param(layer, "weight_scale", weight_scale)
     layer.input_scale = None
@@ -346,11 +376,112 @@ def _quantize_activation_per_row(
     return x_q, x_scale
 
 
+def _pallas_quantize_applies(x_2d: torch.Tensor, weight_dtype: torch.dtype) -> bool:
+    from sglang_tpu.kernels.fp8_quantize_rows import quantize_rows_supported
+
+    min_tokens = tpu_envs.SGLANG_TPU_FP8_LINEAR_PALLAS_QUANT_MIN_TOKENS.get()
+    return (
+        _FP8_QUANTIZE_ROWS_READY
+        and 0 < min_tokens <= x_2d.shape[0]
+        and x_2d.dtype == torch.bfloat16
+        and weight_dtype == torch.float8_e4m3fn
+        and quantize_rows_supported(x_2d.shape[0], x_2d.shape[1])
+    )
+
+
+def _pallas_gemm_applies(
+    x_q: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> bool:
+    from sglang_tpu.kernels.mla_vc_o_proj import fp8_gemm_supported
+
+    min_tokens = tpu_envs.SGLANG_TPU_FP8_LINEAR_PALLAS_GEMM_MIN_TOKENS.get()
+    m, k = x_q.shape
+    n = weight.shape[1]
+    return (
+        _MLA_VC_O_PROJ_READY
+        and 0 < min_tokens <= m
+        and x_q.dtype == torch.float8_e4m3fn
+        and weight.dtype == torch.float8_e4m3fn
+        and weight_scale.numel() == n
+        and fp8_gemm_supported(m, k, n)
+    )
+
+
+def fp8_rows_gemm_applies(
+    x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor
+) -> bool:
+    """Whether apply_tpu_fp8_linear(x, weight, weight_scale) without a bias runs
+    fp8_quantize_rows on x then fp8_group_gemm."""
+    from sglang_tpu.kernels.mla_vc_o_proj import fp8_gemm_supported
+
+    x_2d = x.reshape(-1, x.shape[-1])
+    m, k = x_2d.shape
+    n = weight.shape[1]
+    small_m = tpu_envs.SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL.get() and (
+        _small_m_supports(m, k, n)
+    )
+    # _pallas_gemm_applies' conditions on the quantized rows' shape.
+    min_tokens = tpu_envs.SGLANG_TPU_FP8_LINEAR_PALLAS_GEMM_MIN_TOKENS.get()
+    return (
+        not small_m
+        and m % 16 == 0
+        and weight_scale.numel() == n
+        and _stashed_quantized_input(x, weight.dtype) is None
+        and _pallas_quantize_applies(x_2d, weight.dtype)
+        and _MLA_VC_O_PROJ_READY
+        and 0 < min_tokens <= m
+        and fp8_gemm_supported(m, k, n)
+    )
+
+
+def register_fp8_quantize_rows_op() -> None:
+    """Register the one-pass activation quantize before torch.compile traces a model."""
+    global _FP8_QUANTIZE_ROWS_OP, _FP8_QUANTIZE_ROWS_READY
+    if _FP8_QUANTIZE_ROWS_READY:
+        return
+    import jax
+
+    from sglang_tpu.kernels.fp8_quantize_rows import fp8_quantize_rows
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    def _quantize(x: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return fp8_quantize_rows(x)
+
+    op = cpu_export_jax_op("sglang_tpu_pallas::fp8_quantize_rows", _quantize)
+    op.register_fake(
+        lambda x: (
+            x.new_empty(x.shape, dtype=torch.float8_e4m3fn),
+            x.new_empty((x.shape[0], 1), dtype=torch.float32),
+        )
+    )
+    _FP8_QUANTIZE_ROWS_OP = op
+    _FP8_QUANTIZE_ROWS_READY = True
+
+
+def stash_quantized_input(
+    x: torch.Tensor, x_q: torch.Tensor, x_scale: torch.Tensor
+) -> None:
+    """Record ``x``'s per-row e4m3 rows and [M, 1] f32 scale, as
+    fp8_quantize_rows computes them, for apply_tpu_fp8_linear(x) to use."""
+    if len(_QUANTIZED_INPUTS) > 512:
+        for key in [k for k, v in _QUANTIZED_INPUTS.items() if v[0]() is None]:
+            del _QUANTIZED_INPUTS[key]
+    _QUANTIZED_INPUTS[id(x)] = (weakref.ref(x), x_q, x_scale)
+
+
+def _stashed_quantized_input(x: torch.Tensor, weight_dtype: torch.dtype):
+    entry = _QUANTIZED_INPUTS.get(id(x))
+    if entry is None or entry[0]() is not x or weight_dtype != torch.float8_e4m3fn:
+        return None
+    return entry[1], entry[2]
+
+
 def apply_tpu_fp8_linear(
     x: torch.Tensor,
     weight: torch.Tensor,
     weight_scale: torch.Tensor | None,
     bias: torch.Tensor | None = None,
+    unpadded_n: int | None = None,
 ) -> torch.Tensor:
     """Apply dense FP8 linear on TPU.
 
@@ -396,9 +527,29 @@ def apply_tpu_fp8_linear(
         and _small_m_supports(num_tokens, weight.shape[0], weight.shape[1])
     ):
         out = _get_fp8_linear_small_m_op()(x_2d, weight, weight_scale)
+        if unpadded_n is not None and unpadded_n < out.shape[1]:
+            out = out[:, :unpadded_n]
+            out_shape = (*x.shape[:-1], unpadded_n)
         return out.reshape(out_shape)
+    stashed = _stashed_quantized_input(x, weight.dtype)
     x_2d, pad = _pad_rows_to_scaled_mm_alignment(x_2d)
-    x_q, x_scale = _quantize_activation_per_row(x_2d, weight.dtype)
+    if stashed is not None and not pad:
+        x_q, x_scale = stashed
+    elif _pallas_quantize_applies(x_2d, weight.dtype):
+        x_q, x_scale = _FP8_QUANTIZE_ROWS_OP(x_2d)
+        if not pad and tpu_envs.SGLANG_TPU_FP8_LINEAR_STASH_OWN_QUANT.get():
+            stash_quantized_input(x, x_q, x_scale)
+    else:
+        x_q, x_scale = _quantize_activation_per_row(x_2d, weight.dtype)
+
+    if not pad and bias is None and _pallas_gemm_applies(x_q, weight, weight_scale):
+        out = _FP8_GROUP_GEMM_OP(
+            x_q, weight, x_scale.reshape(1, -1, 1), weight_scale.float()
+        )
+        if unpadded_n is not None and unpadded_n < out.shape[1]:
+            out = out[:, :unpadded_n]
+            out_shape = (*x.shape[:-1], unpadded_n)
+        return out.to(x.dtype).reshape(out_shape)
 
     # TODO(torch_tpu#1820): pass rowwise x_scale and channelwise weight_scale
     # directly to torch._scaled_mm once torch_tpu supports those scale shapes.
@@ -417,10 +568,125 @@ def apply_tpu_fp8_linear(
     out = out * x_scale * weight_scale.reshape(1, -1).float()
     if pad:
         out = torch.narrow(out, 0, 0, num_tokens)
+    if unpadded_n is not None and unpadded_n < out.shape[1]:
+        out = out[:, :unpadded_n]
+        out_shape = (*x.shape[:-1], unpadded_n)
     out = out.to(x.dtype).reshape(out_shape)
     if bias is not None:
         out = out + bias
     return out
+
+
+def mla_vc_o_proj_applies(
+    *, tokens: int, lat: int, dtype: torch.dtype, w_vc: Optional[torch.Tensor],
+    o_proj: Module,
+) -> bool:  # fmt: skip
+    """Whether apply_tpu_mla_vc_o_proj takes a ``[tokens, H, lat]`` latent of
+    ``dtype`` for this ``w_vc`` / ``o_proj``."""
+    from sglang_tpu.kernels.mla_vc_o_proj import mla_vc_o_proj_supported
+
+    min_tokens = tpu_envs.SGLANG_TPU_MLA_FUSED_VC_O_PROJ_MIN_TOKENS.get()
+    if not (_MLA_VC_O_PROJ_READY and 0 < min_tokens <= tokens and w_vc is not None):
+        return False
+    heads, _, v = w_vc.shape
+    weight = o_proj.weight
+    return (
+        dtype == torch.bfloat16
+        and w_vc.dtype == torch.bfloat16
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.dim() == 2
+        and weight.shape[0] == heads * v
+        and o_proj.weight_scale.numel() == weight.shape[1]
+        and o_proj.bias is None
+        and o_proj.tp_size == 1
+        and not o_proj.use_decode_attn_tp
+        and mla_vc_o_proj_supported(tokens, heads, lat, v, weight.shape[1])
+    )
+
+
+def mark_head_major_latent() -> None:
+    """The next apply_tpu_mla_vc_o_proj's latent is head-major (see _HEAD_MAJOR_LATENT)."""
+    assert not _HEAD_MAJOR_LATENT[0], "an unconsumed head-major latent"
+    _HEAD_MAJOR_LATENT[0] = True
+
+
+def apply_tpu_mla_vc_o_proj(
+    attn_output: torch.Tensor, w_vc: Optional[torch.Tensor], o_proj: Module
+) -> Optional[torch.Tensor]:
+    """``o_proj(bmm(attn_output, w_vc))`` for an unsharded channelwise-FP8
+    ``o_proj``: the bmm and the FP8 quantize in one kernel, then the GEMM.
+    ``attn_output`` is ``[T, H, L]``, ``w_vc`` ``[H, L, V]``; None when it does
+    not apply (the caller keeps its own path)."""
+    tokens, heads, lat = attn_output.shape
+    head_major, _HEAD_MAJOR_LATENT[0] = _HEAD_MAJOR_LATENT[0], False
+    if not mla_vc_o_proj_applies(
+        tokens=tokens, lat=lat, dtype=attn_output.dtype, w_vc=w_vc, o_proj=o_proj
+    ):
+        assert not head_major, "a head-major latent this o_proj path cannot take"
+        return None
+    vc_quant = _MLA_VC_QUANT_HEADS_OP if head_major else _MLA_VC_QUANT_OP
+    x_q, x_scale = vc_quant(attn_output, w_vc)
+    weight = o_proj.weight
+    return _FP8_GROUP_GEMM_OP(
+        x_q, weight, x_scale, o_proj.weight_scale.reshape(-1).float()
+    )
+
+
+def register_mla_vc_o_proj_ops() -> None:
+    """Register the absorbed-MLA output-path ops before torch.compile traces a model."""
+    global _MLA_VC_QUANT_OP, _MLA_VC_QUANT_HEADS_OP, _FP8_GROUP_GEMM_OP
+    global _MLA_VC_O_PROJ_READY
+    if _MLA_VC_O_PROJ_READY:
+        return
+    import jax
+
+    from sglang_tpu.kernels import mla_vc_o_proj
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    def _vc_quant(latent: jax.Array, w_vc: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return mla_vc_o_proj.mla_vc_quant(latent, w_vc)
+
+    def _vc_quant_heads(
+        latent: jax.Array, w_vc: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        # [T, H, L] holding [H, T, L] bytes: the reshape is a bitcast.
+        tokens, heads, lat = latent.shape
+        return mla_vc_o_proj.mla_vc_quant(
+            latent.reshape(heads, tokens, lat), w_vc, head_major=True
+        )
+
+    def _vc_quant_fake(latent, w_vc):
+        return (
+            latent.new_empty(
+                (latent.shape[0], w_vc.shape[0] * w_vc.shape[2]),
+                dtype=torch.float8_e4m3fn,
+            ),
+            latent.new_empty(
+                (w_vc.shape[0] // mla_vc_o_proj.VC_GROUP_HEADS, latent.shape[0], 1),
+                dtype=torch.float32,
+            ),
+        )
+
+    def _gemm(
+        x_q: jax.Array, weight: jax.Array, x_scale: jax.Array, weight_scale: jax.Array
+    ) -> jax.Array:
+        return mla_vc_o_proj.fp8_group_gemm(x_q, weight, x_scale, weight_scale)
+
+    vc_quant = cpu_export_jax_op("sglang_tpu_pallas::mla_vc_quant", _vc_quant)
+    vc_quant.register_fake(_vc_quant_fake)
+    vc_quant_heads = cpu_export_jax_op(
+        "sglang_tpu_pallas::mla_vc_quant_heads", _vc_quant_heads
+    )
+    vc_quant_heads.register_fake(_vc_quant_fake)
+    gemm = cpu_export_jax_op("sglang_tpu_pallas::fp8_group_gemm", _gemm)
+    gemm.register_fake(
+        lambda x_q, weight, x_scale, weight_scale: x_q.new_empty(
+            (x_q.shape[0], weight.shape[1]), dtype=torch.bfloat16
+        )
+    )
+    _MLA_VC_QUANT_OP, _MLA_VC_QUANT_HEADS_OP = vc_quant, vc_quant_heads
+    _FP8_GROUP_GEMM_OP = gemm
+    _MLA_VC_O_PROJ_READY = True
 
 
 class StaticFp8Weight(NamedTuple):
@@ -566,7 +832,8 @@ def tpu_w8a8_block_fp8_linear(
 def _small_m_supports(tokens: int, k: int, n: int) -> bool:
     from sglang_tpu.kernels.fp8_linear_small_m import supports
 
-    return supports(tokens, k, n)
+    max_tokens = tpu_envs.SGLANG_TPU_FP8_LINEAR_SMALL_M_MAX_TOKENS.get()
+    return supports(tokens, k, n, max_tokens=max_tokens)
 
 
 def _get_fp8_linear_small_m_op() -> Callable:

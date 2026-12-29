@@ -57,6 +57,32 @@ def apply_interleaved_rope(x: torch.Tensor, mrope_section: list) -> torch.Tensor
     return x_t
 
 
+def mrope_lane_axes(
+    section: List[int], num_pairs: int, *, interleaved: bool, interleaved_glm: bool
+) -> List[int]:
+    """The position axis (0 temporal, 1 height, 2 width) of each rotary lane."""
+    assert len(section) == 3 and sum(section) == num_pairs, (
+        f"mrope_section {section} must be three axes summing to {num_pairs}"
+    )
+    if interleaved_glm:
+        axes = []
+        spent = [0, 0, 0]
+        for lane in range(num_pairs):
+            axis = lane % 3
+            while spent[axis] >= section[axis]:
+                axis = (axis + 1) % 3
+            spent[axis] += 1
+            axes.append(axis)
+        return axes
+    if interleaved:
+        axes = [0] * num_pairs
+        for axis in (1, 2):
+            for lane in range(axis, min(3 * section[axis], num_pairs), 3):
+                axes[lane] = axis
+        return axes
+    return [axis for axis, size in enumerate(section) for _ in range(size)]
+
+
 class MRotaryEmbedding(RotaryEmbedding):
     """Rotary Embedding with Multimodal Sections."""
 
@@ -114,27 +140,12 @@ class MRotaryEmbedding(RotaryEmbedding):
         """Which of the temporal, height and width axes owns each rotary lane."""
         if not self.mrope_section:
             return None
-        section = self.mrope_section
-        num_pairs = self.rotary_dim // 2
-        assert len(section) == 3 and sum(section) == num_pairs, (
-            f"mrope_section {section} must be three axes summing to {num_pairs}"
+        axes = mrope_lane_axes(
+            self.mrope_section,
+            self.rotary_dim // 2,
+            interleaved=self.mrope_interleaved,
+            interleaved_glm=self.mrope_interleaved_glm,
         )
-        if self.mrope_interleaved_glm:
-            axes = []
-            spent = [0, 0, 0]
-            for lane in range(num_pairs):
-                axis = lane % 3
-                while spent[axis] >= section[axis]:
-                    axis = (axis + 1) % 3
-                spent[axis] += 1
-                axes.append(axis)
-        elif self.mrope_interleaved:
-            axes = [0] * num_pairs
-            for axis in (1, 2):
-                for lane in range(axis, min(3 * section[axis], num_pairs), 3):
-                    axes[lane] = axis
-        else:
-            axes = [axis for axis, size in enumerate(section) for _ in range(size)]
         return torch.tensor(axes, dtype=torch.long, device=self.cos_sin_cache.device)
 
     @property
@@ -150,7 +161,11 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos_sin = self.cos_sin_cache[positions]
         last_dim = cos_sin.size()[-1]
         cos, sin = cos_sin.chunk(2, dim=-1)
-        if self.mrope_interleaved:
+        if self.mrope_interleaved_glm:
+            axes = self.axis_map.view(1, 1, -1).expand(1, positions.shape[-1], -1)
+            cos = cos.gather(0, axes).squeeze(0)
+            sin = sin.gather(0, axes).squeeze(0)
+        elif self.mrope_interleaved:
             # Runs in prefill and decode: both halves must support triton.
             prefill_backend, decode_backend = attention_backends()
             if support_triton(prefill_backend) and support_triton(decode_backend):
@@ -201,7 +216,11 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos, sin = cos_sin.chunk(2, dim=-1)
         if positions.ndim == 2:
             assert self.mrope_section
-            if self.mrope_interleaved:
+            if self.mrope_interleaved_glm:
+                axes = self.axis_map.view(1, 1, -1).expand(1, positions.shape[-1], -1)
+                cos = cos.gather(0, axes).squeeze(0)
+                sin = sin.gather(0, axes).squeeze(0)
+            elif self.mrope_interleaved:
                 cos = apply_interleaved_rope(cos, self.mrope_section)
                 sin = apply_interleaved_rope(sin, self.mrope_section)
             else:

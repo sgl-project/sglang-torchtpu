@@ -1,9 +1,12 @@
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu import spec_op_precompile
 from sglang_tpu.dflash_utils_tpu import (
     dflash_verify_bookkeeping_torch,
 )
@@ -74,6 +77,30 @@ def test_dflash_verify_bookkeeping_torch_correctness():
     assert bonus.tolist() == [99, 200]
     assert out_tokens.tolist() == [[1, 2, 99, 0], [4, 5, 6, 200]]
     assert new_seq_lens.tolist() == [13, 24]
+
+
+def test_precompile_warms_every_drafting_width_of_a_bucket():
+    """A bucket whose adaptive verify width is below num_verify_tokens must not
+    meet its helper graphs (e.g. build_verify_tokens) first while serving."""
+    seen = []
+    op = SimpleNamespace(
+        make_warmup_args=lambda ctx: (ctx,),
+        op=lambda ctx: seen.append((ctx.physical_bs, ctx.num_verify_tokens)),
+    )
+    # bucket 1 drafts 2, bucket 2 drafts 1, bucket 4 never drafts (width 1).
+    widths = {1: (3,), 2: (2,), 4: (1,)}
+    with patch.object(spec_op_precompile, "get_compiled_ops", return_value=[op]):
+        spec_op_precompile.precompile_spec_v2_ops(
+            device=SimpleNamespace(type="cpu"),
+            physical_batch_buckets=(1, 2, 4),
+            num_verify_tokens=3,
+            vocab_size=8,
+            draft_vocab_size=8,
+            hidden_size=4,
+            hidden_dtype=torch.float32,
+            verify_widths_at=widths.__getitem__,
+        )
+    assert seen == [(1, 3), (2, 3), (2, 2), (4, 3)]
 
 
 if __name__ == "__main__":

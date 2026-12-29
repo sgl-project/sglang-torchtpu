@@ -113,7 +113,9 @@ class ExpertLocationMetadata:
         )
         assert num_layers_0 == num_layers_1 == num_layers_2
         assert num_logical_experts_0 == num_logical_experts_1
-        assert num_physical_experts_0 == num_physical_experts_1
+        # Padded to every physical expert under EPLB / lp, else the largest
+        # replica count (_init_raw).
+        assert num_physical_experts_1 <= num_physical_experts_0
 
     # -------------------------------- construction ------------------------------------
 
@@ -172,6 +174,19 @@ class ExpertLocationMetadata:
                     model_config_for_expert_location.num_logical_experts,
                 )
             assert physical_to_logical_map.shape[-1] == common["num_physical_experts"]
+        # Routing follows the map, so a slot the MoE layers never allocated
+        # would silently drop its tokens.
+        expected_shape = (
+            model_config_for_expert_location.num_layers,
+            common["num_physical_experts"],
+        )
+        if tuple(physical_to_logical_map.shape) != expected_shape:
+            raise ValueError(
+                f"physical_to_logical_map has shape "
+                f"{tuple(physical_to_logical_map.shape)}, but this model and "
+                f"--ep-num-redundant-experts need {expected_shape} "
+                "(layers, logical + redundant experts)"
+            )
         logical_to_all_physical_map = _compute_logical_to_all_physical_map(
             physical_to_logical_map=physical_to_logical_map,
             num_logical_experts=model_config_for_expert_location.num_logical_experts,
@@ -287,10 +302,17 @@ class ExpertLocationMetadata:
 
         _, num_physical_experts = physical_to_logical_map.shape
 
+        # EPLB's in-place update() and lp need one width for every placement:
+        # all physical experts. Otherwise keep the largest replica count; padded,
+        # the device table is ~56 MB int64 at 106 layers x 256 x 256.
+        moe = get_exec().moe
+        pad_width = (
+            num_physical_experts - logical_to_all_physical_map.shape[-1]
+            if moe.enable_eplb or moe.ep_dispatch_algorithm == "lp"
+            else 0
+        )
         logical_to_all_physical_map_padded = F.pad(
-            logical_to_all_physical_map,
-            (0, num_physical_experts - logical_to_all_physical_map.shape[-1]),
-            value=-1,
+            logical_to_all_physical_map, (0, pad_width), value=-1
         )
 
         logical_to_all_physical_map_num_valid = torch.count_nonzero(
@@ -397,19 +419,21 @@ class ExpertLocationMetadata:
         # rebalancing for those layers) instead of indexing out of range.
         if layer_id >= cpu_map.shape[0]:
             if require_global_experts:
-                num_physical_experts = cpu_map.shape[-1]
                 return list(
                     range(
                         logical_expert_id,
-                        num_physical_experts,
+                        self.num_physical_experts,
                         self.num_logical_experts,
                     )
                 )
             return [logical_expert_id]
         if require_global_experts:
-            num_physical_experts = cpu_map[layer_id].shape[-1]
             return list(
-                range(logical_expert_id, num_physical_experts, self.num_logical_experts)
+                range(
+                    logical_expert_id,
+                    self.num_physical_experts,
+                    self.num_logical_experts,
+                )
             )
         if not 0 <= logical_expert_id < self.num_logical_experts:
             raise IndexError(
@@ -591,12 +615,13 @@ def _compute_logical_to_all_physical_map(
         [[] for _ in range(num_logical_experts)] for _ in range(num_layers)
     ]
 
-    # Find out the candidate physical experts for each logical expert on each layer
+    # Find out the candidate physical experts for each logical expert on each
+    # layer. Read one host copy: a per-element .item() on a device tensor is one
+    # device-to-host sync each (~22 s for 106 x 256 slots on TPU).
+    physical_to_logical_rows = physical_to_logical_map.cpu().tolist()
     for layer_id in range(num_layers):
         for physical_expert_id in range(num_physical_experts):
-            logical_expert_id = physical_to_logical_map[
-                layer_id, physical_expert_id
-            ].item()
+            logical_expert_id = physical_to_logical_rows[layer_id][physical_expert_id]
             logical_to_all_physical_map[layer_id][logical_expert_id].append(
                 physical_expert_id
             )

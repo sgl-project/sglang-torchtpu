@@ -7,6 +7,9 @@ VMEM buffers; faster than XLA's all-reduce for decode-sized payloads.
 
 import functools
 
+# Largest payload per rank the kernel takes: its input, output and the received
+# column chunks all sit in VMEM (about 2.3x the payload at TP16).
+TWOSHOT_ALL_REDUCE_VMEM_MAX_BYTES = 1 << 20
 # Largest per-rank payload worth sending to this kernel instead of XLA's
 # all-reduce. Measured on tpu7x 2x2x1 TP8, bf16, with the serving LIBTPU flags
 # (SparseCore all-reduce offload off): two-shot 17-25 us vs XLA 19-28 us from

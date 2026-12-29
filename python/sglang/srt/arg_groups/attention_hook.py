@@ -649,6 +649,7 @@ def handle_deterministic_inference(server_args: Any):
                     "GlmMoeDsaForCausalLM",
                     "Glm4MoeLiteForCausalLM",
                     "Glm5NextForConditionalGeneration",
+                    "GlmLoopForConditionalGeneration",
                 ]
             except Exception:
                 pass

@@ -2511,7 +2511,6 @@ class TestRunOneCallsCompiledForward(_SpecPolicyTestCase):
         self.assertEqual(uploads, [([16, 16], True), ([4, 4], True)])
         self.assertEqual(batch.global_num_tokens_gpu.device.type, "meta")
         self.assertEqual(batch.global_num_tokens_for_logprob_gpu.device.type, "meta")
-
     def test_materialize_out_syncs_global_top_k_and_flagged_kv_side_effects(self):
         global_top_k_logits = torch.zeros(1)
         global_top_k_token_ids = torch.zeros(1, dtype=torch.int32)
@@ -5107,7 +5106,11 @@ class TestDraftRankInputVocabBounds(CustomTestCase):
             patch.object(
                 vocab_parallel_embedding,
                 "get_masked_input_and_mask",
-                vocab_parallel_embedding.get_masked_input_and_mask.__wrapped__,
+                getattr(
+                vocab_parallel_embedding.get_masked_input_and_mask,
+                "__wrapped__",
+                vocab_parallel_embedding.get_masked_input_and_mask,
+            ),
             )
         )
 
@@ -5150,6 +5153,52 @@ class TestDraftRankInputVocabBounds(CustomTestCase):
         unsharded.tp_size = 1
         unsharded.lift_rank_to_input()
         self.assertEqual(list(unsharded.buffers()), [])
+
+
+class TestDpIdleExtendDummy(CustomTestCase):
+    """SGLANG_TPU_DP_IDLE_EXTEND_SPREAD_IDS: the idle DP rank's dummy request."""
+
+    @staticmethod
+    def _materialize(num_tokens: int):
+        policy = SimpleNamespace(
+            model_runner=SimpleNamespace(model_config=SimpleNamespace(vocab_size=1000)),
+            _dummy_out_cache_loc_dtype=lambda mode: torch.int32,
+        )
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            seq_lens=torch.zeros(0, dtype=torch.int32),
+            seq_lens_cpu=torch.zeros(0, dtype=torch.int32),
+            input_ids=torch.zeros(0, dtype=torch.int32),
+            out_cache_loc=torch.zeros(0, dtype=torch.int64),
+            req_pool_indices=torch.zeros(0, dtype=torch.int64),
+            req_pool_indices_cpu=torch.zeros(0, dtype=torch.int64),
+        )
+        made = DecoderTpuCompilePolicy.materialize_dp_idle_extend(
+            policy, forward_batch, num_tokens
+        )
+        return made, forward_batch
+
+    def test_default_keeps_zero_ids(self):
+        with patch.dict("os.environ", {"SGLANG_TPU_DP_IDLE_EXTEND_SPREAD_IDS": "0"}):
+            made, fb = self._materialize(48)
+        self.assertTrue(made)
+        self.assertEqual(fb.input_ids.tolist(), [0] * 48)
+        self.assertEqual(fb.positions.tolist(), list(range(48)))
+        self.assertEqual(fb.out_cache_loc.tolist(), [0] * 48)
+
+    def test_flag_spreads_ids_and_keeps_every_other_field(self):
+        with patch.dict("os.environ", {"SGLANG_TPU_DP_IDLE_EXTEND_SPREAD_IDS": "0"}):
+            _, base = self._materialize(48)
+        with patch.dict("os.environ", {"SGLANG_TPU_DP_IDLE_EXTEND_SPREAD_IDS": "1"}):
+            made, fb = self._materialize(48)
+        self.assertTrue(made)
+        self.assertEqual(fb.input_ids.dtype, base.input_ids.dtype)
+        self.assertEqual(fb.input_ids.tolist(), [i * 7919 % 1000 for i in range(48)])
+        self.assertGreater(len(set(fb.input_ids.tolist())), 40)
+        for name in ("positions", "out_cache_loc", "seq_lens", "extend_seq_lens"):
+            self.assertTrue(torch.equal(getattr(fb, name), getattr(base, name)), name)
+            self.assertEqual(getattr(fb, name).dtype, getattr(base, name).dtype, name)
+        self.assertEqual(fb.batch_size, 1)
 
 
 if __name__ == "__main__":

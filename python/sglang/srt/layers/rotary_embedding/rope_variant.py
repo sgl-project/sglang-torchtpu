@@ -10,7 +10,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.fused_op import BaseFusedOp
+from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
+from sglang.srt.layers.rotary_embedding.mrope import mrope_lane_axes
 from sglang.srt.layers.rotary_embedding.utils import (
     apply_rotary_pos_emb_native,
     rotary_embedding_cpu,
@@ -37,6 +40,12 @@ _is_hip = is_hip()
 _is_npu = is_npu()
 _is_tpu = is_tpu()
 _is_cpu_amx_available = cpu_has_amx_support()
+
+
+def _rotate_rows(x: torch.Tensor, rot: torch.Tensor) -> torch.Tensor:
+    """``x @ rot`` as one [rows, rd] x [rd, rd] dot."""
+    return (x.reshape(-1, x.shape[-1]) @ rot).reshape(x.shape)
+
 
 if _is_npu:
     import torch_npu
@@ -340,6 +349,12 @@ class FourierRotaryEmbedding(nn.Module):
         return s
 
 
+def _rows_at_axes(rows: torch.Tensor, column_axes: torch.Tensor) -> torch.Tensor:
+    """[T, C] from [3, T, C] table rows: column c read at axis ``column_axes[c]``."""
+    index = column_axes.view(1, 1, -1).expand(1, rows.shape[1], -1)
+    return rows.gather(0, index).squeeze(0)
+
+
 class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
     """RotaryEmbedding extended with YaRN method.
 
@@ -363,6 +378,7 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         mscale: float = 1,
         mscale_all_dim: float = 0,
         device: Optional[str] = None,
+        mrope_section: Optional[List[int]] = None,
     ) -> None:
         self.scaling_factor = scaling_factor
         self.extrapolation_factor = extrapolation_factor
@@ -388,6 +404,29 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             cos_sin, rot = self._build_tpu_rope_tables()
             self.register_buffer("_tpu_cos_sin", cos_sin, persistent=False)
             self.register_buffer("_tpu_rot", rot, persistent=False)
+        # GLM's interleaved MRoPE: 3-D positions [3, T] read each column of a
+        # [cos | sin] row at its axis. Without mrope_section every positions
+        # rank keeps the plain lookup.
+        cache_columns = expanded_columns = None
+        if mrope_section is not None:
+            lanes = torch.tensor(
+                mrope_lane_axes(
+                    mrope_section,
+                    self.rotary_dim // 2,
+                    interleaved=False,
+                    interleaved_glm=True,
+                ),
+                dtype=torch.long,
+                device=self.cos_sin_cache.device,
+            )
+            cache_columns = lanes.repeat(2)
+            expanded_columns = (
+                lanes.repeat(2) if is_neox_style else lanes.repeat_interleave(2)
+            ).repeat(2)
+        self.register_buffer("_mrope_cache_columns", cache_columns, persistent=False)
+        self.register_buffer(
+            "_mrope_expanded_columns", expanded_columns, persistent=False
+        )
 
     def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
         pos_freqs = self.base ** (
@@ -509,6 +548,21 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             rot[idx[0::2], idx[1::2]] = 1.0  # out[2i + 1] = x[2i]
         return cos_sin, rot
 
+    def _tpu_rows(self, positions: torch.Tensor) -> torch.Tensor:
+        """[T, 2 * rotary_dim] rows of the interleave-expanded table at 1-D
+        positions, or at each column's MRoPE axis for 3-D [3, T] positions."""
+        rows = self._tpu_cos_sin[positions]
+        if positions.ndim == 2 and self._mrope_expanded_columns is not None:
+            return _rows_at_axes(rows, self._mrope_expanded_columns)
+        return rows
+
+    def tpu_rope_tables(
+        self, positions: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """[T, 2 * rotary_dim] [cos | sin] rows of ``positions`` and the +-1 rotation,
+        the operands _forward_tpu applies, for kernels that rope a query themselves."""
+        return self._tpu_rows(positions), self._tpu_rot
+
     def _forward_tpu(
         self,
         positions: torch.Tensor,
@@ -520,12 +574,16 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         rd = self.rotary_dim
         rot = self._tpu_rot.to(dtype)
         idx = torch.add(positions, offsets) if offsets is not None else positions
-        cs = self._tpu_cos_sin[idx].unsqueeze(-2)  # [T, 1, 2 * rotary_dim]
+        cs = self._tpu_rows(idx).unsqueeze(-2)  # [T, 1, 2 * rotary_dim]
         cos, sin = cs[..., :rd], cs[..., rd:]
         query_rot = query[..., :rd]
         key_rot = key[..., :rd]
-        query_rot = query_rot * cos + (query_rot @ rot) * sin
-        key_rot = key_rot * cos + (key_rot @ rot) * sin
+        if envs.SGLANG_TPU_ROPE_FLAT_ROTATE.get():
+            query_rot = query_rot * cos + _rotate_rows(query_rot, rot) * sin
+            key_rot = key_rot * cos + _rotate_rows(key_rot, rot) * sin
+        else:
+            query_rot = query_rot * cos + (query_rot @ rot) * sin
+            key_rot = key_rot * cos + (key_rot @ rot) * sin
         if rd < self.head_size:
             query = torch.cat((query_rot, query[..., rd:]), dim=-1)
             key = torch.cat((key_rot, key[..., rd:]), dim=-1)
@@ -552,6 +610,8 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         cos_sin = self.cos_sin_cache[
             torch.add(positions, offsets) if offsets is not None else positions
         ]
+        if positions.ndim == 2 and self._mrope_cache_columns is not None:
+            cos_sin = _rows_at_axes(cos_sin, self._mrope_cache_columns)
         cos, sin = cos_sin.chunk(2, dim=-1)
         if self.is_neox_style:
             cos = cos.repeat(1, 1, 2).unsqueeze(-2)

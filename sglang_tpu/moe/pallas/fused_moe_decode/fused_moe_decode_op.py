@@ -97,6 +97,7 @@ def _build_op(
     swiglu_limit: Optional[float] = None,
     has_shared: bool = True,
     axis_name: str = _DEFAULT_MESH_AXIS,
+    ep_size: Optional[int] = None,
 ) -> Callable:
     import jax
     from jax.sharding import PartitionSpec
@@ -114,9 +115,12 @@ def _build_op(
         if swiglu_limit is None
         else f"{swiglu_limit:.6g}".replace(".", "_").replace("-", "m")
     )
+    eff_ep = world_size if ep_size is None else int(ep_size)
+    moe_tp = world_size // eff_ep
+    ep_tag = "" if eff_ep == world_size else f"_ep{eff_ep}"
     mode_tag = f"s{int(has_shared)}"
     op_name = (
-        f"sglang_tpu_pallas::fused_moe_decode_tp{world_size}_s{scale_tag}"
+        f"sglang_tpu_pallas::fused_moe_decode_tp{world_size}{ep_tag}_s{scale_tag}"
         f"_l{limit_tag}_{mode_tag}_{axis_name}"
     )
 
@@ -136,7 +140,7 @@ def _build_op(
             s_w2_scale: jax.Array,
             rank: jax.Array,
         ) -> jax.Array:
-            expert_start = rank[0] * w2.shape[0] if world_size > 1 else None
+            expert_start = (rank[0] // moe_tp) * w2.shape[0] if eff_ep > 1 else None
             return fused_moe_decode(
                 rank,
                 x,
@@ -213,7 +217,7 @@ def _build_op(
         w2_scale: jax.Array,
         rank: jax.Array,
     ) -> jax.Array:
-        expert_start = rank[0] * w2.shape[0] if world_size > 1 else None
+        expert_start = (rank[0] // moe_tp) * w2.shape[0] if eff_ep > 1 else None
         return fused_moe_decode(
             rank,
             x,
@@ -279,13 +283,16 @@ def _get_op(
     swiglu_limit: Optional[float] = None,
     has_shared: bool = True,
     axis_name: str = _DEFAULT_MESH_AXIS,
+    ep_size: Optional[int] = None,
 ) -> Callable:
+    eff_ep = world_size if ep_size is None else int(ep_size)
     key = (
         world_size,
         float(routed_scaling_factor),
         None if swiglu_limit is None else float(swiglu_limit),
         bool(has_shared),
         str(axis_name),
+        eff_ep,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -361,8 +368,8 @@ def _prepare_fp8_routed_experts(layer: torch.nn.Module) -> bool:
     # prefill (> max_tokens), and register float32 buffers for Pallas async DMA.
     w1_s_f32 = _own_storage(w13_scale.data.to(torch.float32).contiguous())
     w2_s_f32 = _own_storage(w2_scale.data.to(torch.float32).contiguous())
-    ep_rank = int(get_parallel().moe_ep_rank)
-    rank_tensor = torch.tensor([ep_rank], dtype=torch.int32, device=w13.data.device)
+    tp_rank = int(get_parallel().tp_rank)
+    rank_tensor = torch.tensor([tp_rank], dtype=torch.int32, device=w13.data.device)
 
     layer.register_buffer("_fmd_w1_scale", w1_s_f32, persistent=False)
     layer.register_buffer("_fmd_w2_scale", w2_s_f32, persistent=False)
@@ -410,7 +417,7 @@ def prepare_moe_layer_for_fused_decode(moe_layer: torch.nn.Module) -> bool:
     ep_size = parallel.moe_ep_size
     if tp_size < 1 or parallel.pp_size > 1:
         return False
-    if ep_size == tp_size:
+    if ep_size > 1 and tp_size % ep_size == 0 and parallel.moe_ep_rank == parallel.tp_rank // (tp_size // ep_size):
         mode = "ep"
     else:
         # Tensor-parallel experts run the moe_tp_decode kernel instead.
@@ -514,13 +521,15 @@ def prepare_moe_layer_for_fused_decode(moe_layer: torch.nn.Module) -> bool:
         max_tokens = min(max_tokens, admitted)
     else:
         # Eagerly build the custom op outside torch.compile / Dynamo tracing.
-        _get_op(tp_size, routed_scaling_factor, swiglu_limit, has_shared=has_shared)
+        _get_op(tp_size, routed_scaling_factor, swiglu_limit, has_shared=has_shared, ep_size=ep_size)
 
     moe_layer._tpu_fused_moe_decode_mode = mode
     moe_layer._tpu_fused_moe_decode_ready = True
     moe_layer._tpu_fused_moe_decode_has_shared = has_shared
     moe_layer._tpu_fused_moe_decode_world_size = int(tp_size)
+    moe_layer._tpu_fused_moe_decode_ep_size = int(ep_size)
     moe_layer._tpu_fused_moe_decode_ep_rank = int(parallel.moe_ep_rank)
+    moe_layer._tpu_fused_moe_decode_tp_rank = int(parallel.tp_rank)
     moe_layer._tpu_fused_moe_decode_routed_scale = routed_scaling_factor
     moe_layer._tpu_fused_moe_decode_swiglu_limit = swiglu_limit
     moe_layer._tpu_fused_moe_decode_max_tokens = max_tokens
@@ -568,7 +577,13 @@ def should_use_fused_moe_decode(
     # Only plain decode steps: extend / mixed chunked-prefill / speculative
     # verify batches can also be <= max_tokens but have not been benchmarked
     # with this kernel, so they keep using gmm_v2.
-    if forward_batch is None or not forward_batch.forward_mode.is_decode():
+    allow_verify = (
+        __import__("os").environ.get("SGLANG_TPU_FUSED_MOE_DECODE_ALLOW_VERIFY", "0") == "1"
+    )
+    if forward_batch is None or not (
+        forward_batch.forward_mode.is_decode()
+        or (allow_verify and forward_batch.forward_mode.is_target_verify())
+    ):
         return False
 
     num_tokens = int(hidden_states.shape[0])
@@ -603,10 +618,11 @@ def apply_fused_moe_decode(
     swiglu_limit = moe_layer._tpu_fused_moe_decode_swiglu_limit
     has_shared = bool(moe_layer._tpu_fused_moe_decode_has_shared)
 
-    ep_rank = int(moe_layer._tpu_fused_moe_decode_ep_rank)
-    rank = _resolve_rank_tensor(experts, ep_rank, world_size)
+    tp_rank = int(getattr(moe_layer, "_tpu_fused_moe_decode_tp_rank", moe_layer._tpu_fused_moe_decode_ep_rank))
+    ep_size = int(getattr(moe_layer, "_tpu_fused_moe_decode_ep_size", world_size))
+    rank = _resolve_rank_tensor(experts, tp_rank, world_size)
 
-    op = _get_op(world_size, routed_scale, swiglu_limit, has_shared=has_shared)
+    op = _get_op(world_size, routed_scale, swiglu_limit, has_shared=has_shared, ep_size=ep_size)
     if has_shared:
         return op(
             hidden_states,

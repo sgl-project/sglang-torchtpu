@@ -20,6 +20,7 @@ from sglang.srt.runtime_context import get_parallel, get_schedule, get_spec
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.spec_utils import draft_pp_context, draft_tp_context
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
+from sglang_tpu.envs import envs as tpu_envs
 
 
 class TpuDraftWorker(ABC):
@@ -68,7 +69,11 @@ class TpuDraftWorker(ABC):
     def _draft_tp_execution(self) -> DraftTPExecution:
         """Runs before the draft ModelRunner exists, so it reads only config."""
         # Under DP attention the draft runs inside its rank's attention-TP group, as
-        # an EAGLE3 draft does in core, so it gathers nothing across DP ranks.
+        # an EAGLE3 draft does in core, so it gathers nothing across DP ranks; with
+        # SGLANG_TPU_DRAFT_TARGET_PLACEMENT it keeps the target's placement instead
+        # (attention DP-local, MoE over the target's EP group).
+        if tpu_envs.SGLANG_TPU_DRAFT_TARGET_PLACEMENT.get():
+            return DraftTPExecution.TARGET_LAYOUT
         return DraftTPExecution.SINGLE_GROUP
 
     @contextlib.contextmanager

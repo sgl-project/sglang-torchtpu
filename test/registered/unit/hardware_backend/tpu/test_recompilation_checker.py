@@ -241,6 +241,28 @@ class TestRecompilationChecker(CustomTestCase):
         self.assertEqual(event.context, "Model EXTEND real=q9,b1 pad=q16,b64")
 
 
+class TestRecompilationPoints(CustomTestCase):
+    def test_a_point_attributes_compiles_to_its_label(self):
+        """The forward checks label a compile with the next forward; a point
+        inside the step names the stretch of code it ran in, only when asked."""
+        cache = _FakeCache([500])
+        checker = _checker(cache)
+        checker.snapshot_baseline()
+        with patch.object(
+            recompilation_checker, "_shared_recompilation_checker", return_value=checker
+        ):
+            cache.compile(50)
+            with envs.SGLANG_TPU_CHECK_RECOMPILATION.override(True):
+                with envs.SGLANG_TPU_CHECK_RECOMPILATION_POINTS.override(False):
+                    recompilation_checker.recompilation_point("off")
+                self.assertEqual(cache.stats_reads, 1)
+                with envs.SGLANG_TPU_CHECK_RECOMPILATION_POINTS.override(True):
+                    recompilation_checker.recompilation_point("featured prefill")
+        self.assertEqual(
+            [event["context"] for event in checker.events], ["point featured prefill"]
+        )
+
+
 class TestWindowSummary(CustomTestCase):
     def setUp(self):
         super().setUp()

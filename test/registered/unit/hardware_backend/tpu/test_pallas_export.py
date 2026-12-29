@@ -433,6 +433,23 @@ class TestPallasExportEnvironment(CustomTestCase):
         self.assertEqual(bounded_export.call_count, bounded_stats.misses)
         self.assertEqual(bounded_stats.varying_static_args, {"offset": 2})
 
+    def test_import_does_not_load_jax(self):
+        """Importing the module must not load jaxlib: the attention backends
+        import it, and a jaxlib loaded there (LIBTPU_INIT_ARGS set, a stub
+        torch_tpu) aborted the test_tpu_platform_unit process."""
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, sglang_tpu.pallas_export; print('jax' in sys.modules)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(completed.stdout.strip().splitlines()[-1], "False")
+
     @unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
     def test_cpu_export_context_reports_and_restores_tpu_target(self):
         from jax._src.pallas.mosaic import tpu_info

@@ -55,6 +55,7 @@ from sglang_tpu.tpu_platform import (
     TpuSRTPlatform,
     WeightSyncBudget,
     _validate_decode_context_parallel,
+    _validate_mla_kv_shards,
 )
 
 # CPU suite: mocks torch_tpu, so it runs on the CPU runners -- never a TPU node.
@@ -1896,6 +1897,38 @@ class TestDsaValidation(CustomTestCase):
         self._apply_dsa(**sparse, disaggregation_mode="decode", **share)
         with self.assertRaisesRegex(ValueError, "DSA models only"):
             self._apply_dsa(**sparse, index_topk=None, **share)
+
+
+class TestMlaKvShardValidation(CustomTestCase):
+    """A model without RoPE dims keeps a one-row RoPE placeholder that the shard
+    ops would read by page, so latent shards must refuse it at launch."""
+
+    def _validate(self, hf_config):
+        cfg = SimpleNamespace(
+            tp_size=4,
+            attn_cp_size=1,
+            attn_dp_size=1,
+            pp_size=1,
+            enable_hierarchical_cache=False,
+            disaggregation_mode="null",
+            enable_prefill_cp=False,
+        )
+        with tpu_envs.SGLANG_TPU_DSA_MLA_KV_SHARDS.override(4):
+            _validate_mla_kv_shards(cfg, hf_config)
+
+    def test_refuses_a_model_without_rope_dims(self):
+        for hf_config in (
+            SimpleNamespace(qk_rope_head_dim=0),
+            SimpleNamespace(text_config=SimpleNamespace(qk_rope_head_dim=0)),
+        ):
+            with self.subTest(hf_config=hf_config):
+                with self.assertRaisesRegex(ValueError, "RoPE dims"):
+                    self._validate(hf_config)
+
+    def test_accepts_a_model_with_rope_dims(self):
+        self._validate(SimpleNamespace(qk_rope_head_dim=64))
+        text_config = SimpleNamespace(qk_rope_head_dim=64)
+        self._validate(SimpleNamespace(text_config=text_config))
 
 
 class TestTpuPlatformDecodeContextParallel(CustomTestCase):

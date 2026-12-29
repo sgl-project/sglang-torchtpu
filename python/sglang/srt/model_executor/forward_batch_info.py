@@ -1776,6 +1776,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         )
 
     def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
+        if (
+            tensor.shape[0] == size
+            and tensor.is_contiguous()
+            and envs.SGLANG_DP_PAD_KEEP_FULL_INPUTS.get()
+        ):
+            return tensor
         if value == 0:
             return torch.cat(
                 [tensor, tensor.new_zeros(size - tensor.shape[0], *tensor.shape[1:])],

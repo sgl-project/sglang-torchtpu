@@ -26,6 +26,32 @@ from sglang_tpu.compilation.graph_identity import canonical, digest
 from sglang_tpu.compilation.shared_compile_cost import estimator_from_env
 
 logger = get_logger(__name__)
+
+
+def _subslice_origin(executable, *, whole_slice: bool):
+    """The executable's subslice chip origin, or None on torch_tpu builds without it.
+
+    Workaround for tpuq/dev images whose torch_tpu (tpu_sync_torch dev20261013)
+    predates the subslice-origin API; drop once they ship it. Without it, an
+    executable loads at the default origin, right only for a group spanning
+    the whole slice.
+    """
+    if hasattr(executable, "subslice_origin"):
+        return executable.subslice_origin()
+    if not whole_slice:
+        raise RuntimeError(
+            "Sharing compilation within a sub-slice TP group needs a torch_tpu "
+            "with LoadedExecutableWithMetadata.subslice_origin"
+        )
+    return None
+
+
+def _load_serialized_executable(data: bytes, *, subslice_origin):
+    if subslice_origin is None:
+        return tc.load_serialized_executable(data)
+    return tc.load_serialized_executable(data, subslice_origin=subslice_origin)
+
+
 T = TypeVar("T")
 
 
@@ -101,7 +127,7 @@ def load_serialized_executable(serialized: bytes, subslice_origin: Any = None) -
     """Load an executable written by ``serialize_executable``. The bytes omit
     the TPU subslice's chip coordinates: pass the original executable's
     ``subslice_origin()``."""
-    return tc.load_serialized_executable(
+    return _load_serialized_executable(
         zstandard.ZstdDecompressor().decompress(serialized),
         subslice_origin=subslice_origin,
     )
@@ -445,7 +471,9 @@ class SPMDCompiler:
                     header[0] = (
                         True,
                         len(serialized) if serialized is not None else None,
-                        executable.subslice_origin(),
+                        _subslice_origin(
+                            executable, whole_slice=self.size == self.world_size
+                        ),
                     )
                 except Exception as caught:
                     header[0] = (

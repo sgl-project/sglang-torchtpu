@@ -402,6 +402,64 @@ class SparseMLAScatterTest(parameterized.TestCase):
 
     @parameterized.named_parameters(
         dict(
+            testcase_name=f"s{num_seqs}_t{tokens}_words{int(words)}",
+            num_seqs=num_seqs,
+            tokens=tokens,
+            words=words,
+        )
+        for num_seqs, tokens in ((8, 16), (3, 37), (4, 1))
+        for words in (False, True)
+    )
+    def test_rope_group_store_same_bytes(self, num_seqs, tokens, words):
+        """SGLANG_TPU_DSA_ROPE_GROUP_STORE, with or without
+        SGLANG_TPU_DSA_STORE_WORD_ROWS, writes nope/TC and rope/TC as the jnp
+        writer does, partial first/last rope groups included."""
+        from sglang_tpu.envs import envs
+
+        inp = self._generate_inputs(num_seqs, tokens, 512, 64)
+        specs = {
+            "nope_spec": SparseMLAKVCacheSpec.create(
+                KVCacheType.NOPE,
+                KVCacheLayout.TENSORCORE,
+                inp["num_pages"],
+                PAGE_SIZE,
+                LKV_DIM,
+                KV_PACKING,
+            ),
+            "rope_spec": SparseMLAKVCacheSpec.create(
+                KVCacheType.ROPE,
+                KVCacheLayout.TENSORCORE,
+                inp["num_pages"],
+                PAGE_SIZE,
+                ROPE_DIM,
+                KV_PACKING,
+            ),
+        }
+        rng = np.random.default_rng(3)
+        args = (
+            jnp.zeros(specs["nope_spec"].shape, jnp.uint8),
+            jnp.asarray(rng.integers(0, 256, specs["rope_spec"].shape, np.uint8)),
+            inp["kv_c_normed"],
+            inp["k_pe"],
+            inp["seq_lens"],
+            inp["block_tables"],
+            inp["query_start_loc"],
+        )
+        want = kv_cache_utils.update_sparse_mla_kv_cache_jax(*args, **specs)
+        with (
+            envs.SGLANG_TPU_DSA_ROPE_GROUP_STORE.override(True),
+            envs.SGLANG_TPU_DSA_STORE_WORD_ROWS.override(words),
+        ):
+            got = jax.jit(
+                lambda *a: kv_cache_utils.update_sparse_mla_kv_cache(*a, **specs)
+            )(*args)
+        for name, g, w in zip(("nope", "rope"), got, want):
+            np.testing.assert_array_equal(
+                np.asarray(g), np.asarray(w), err_msg=f"{name} cache"
+            )
+
+    @parameterized.named_parameters(
+        dict(
             testcase_name=f"d{dcp_size}_i{interleave_size}_{layout.value}",
             dcp_size=dcp_size,
             interleave_size=interleave_size,

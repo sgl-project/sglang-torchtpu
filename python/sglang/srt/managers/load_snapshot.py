@@ -216,6 +216,8 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     dp_rank: int = 0
     num_running_reqs: int = 0
     num_waiting_reqs: int = 0
+    # Generate requests this scheduler has received since it started.
+    num_received_reqs: int = 0
     num_waiting_uncached_tokens: int = 0
     # Generation requests that the frontend serving /v1/loads has pushed to
     # this rank's scheduler and this snapshot has not received yet

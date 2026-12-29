@@ -263,6 +263,16 @@ class StageBoundary:
             raise RuntimeError("no prepared compute transport for this stage")
         return stream.transport[1]
 
+    def finish_token_local(self, hidden_states, forward_batch):
+        """Hand on an FFN output that is already this rank's tokens of the
+        complete sum (attention DP; its input came from
+        ``prepare(..., gathers_input=False)``)."""
+        if self.kind is not StageKind.FFN:
+            raise RuntimeError("only an FFN's output is token-local")
+        return self.plan.output.finish_token_local(
+            hidden_states, stream_of(forward_batch), forward_batch
+        )
+
     def exit(self, forward_batch, *, update_context=None, summed_by_compute=False):
         """Select and scope one FFN or single-stage mixer's output decision,
         for an FFN whose MoE may hand off its finalize (see finish()).

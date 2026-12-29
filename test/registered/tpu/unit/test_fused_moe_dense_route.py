@@ -413,6 +413,37 @@ class TestFusedMoEDenseRoute(CustomTestCase):
             ],
         )
 
+    def test_dense_combine_keeps_f32_routing_weights(self):
+        """At a GLM LoopLM EP16 verify shape the one-hot combine matches the gather
+        combine up to summation-order ulps; bf16-rounded weights moved ~11% of outputs."""
+        from sglang_tpu.moe.pallas import fused_moe_op
+        from sglang_tpu.moe.pallas.sparse_core.ragged_gather_reduce_v2 import (
+            _fallback_implementation,
+        )
+
+        m, topk, hidden, local, offset = 192, 8, 6144, 16, 5 * 16
+        rng = np.random.default_rng(0)
+        ids = np.stack([rng.choice(256, topk, replace=False) for _ in range(m)])
+        w = rng.random((m, topk)).astype(np.float32)
+        route = jax.jit(fused_moe_op._dense_rank_route, static_argnums=(2, 3))(
+            jnp.asarray(ids.reshape(-1), jnp.int32), jnp.asarray(w), local, offset
+        )
+        x = jnp.asarray(rng.standard_normal((m * topk, hidden)), jnp.bfloat16)
+        dense = jax.jit(fused_moe_op._dense_route_combine, static_argnums=2)(
+            x, route, m
+        )
+        gather = jax.jit(_fallback_implementation, static_argnums=4)(
+            x,
+            route.sorted_pos,
+            jnp.asarray(w.reshape(-1)),
+            route.sorted_pos < route.num_owned,
+            topk,
+        )
+        dense = np.asarray(dense.astype(jnp.bfloat16).astype(jnp.float32))
+        gather = np.asarray(gather.astype(jnp.float32))
+        self.assertGreater(np.abs(gather).max(), 0)
+        self.assertLess(float(np.mean(dense != gather)), 1e-4)
+
     def test_ep_counting_route_drops_the_argsorts(self):
         """Traced with the EP route, the op makes one sort call fewer than
         without it (one packed sort for two argsorts) and no extra cumsum, so

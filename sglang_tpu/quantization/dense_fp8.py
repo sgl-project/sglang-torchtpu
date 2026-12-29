@@ -104,8 +104,17 @@ class TpuDenseFp8LinearMethod(Fp8LinearMethod):
         if not self.use_mxfp8 and (
             not self.block_quant or layer.weight_block_size is None
         ):
+            unpadded_n = getattr(layer, "_tpu_fp8_unpadded_n", None)
+            if unpadded_n is None:
+                osp = getattr(layer, "output_size_per_partition", None)
+                if osp is not None and osp < layer.weight.shape[1]:
+                    unpadded_n = osp
             return apply_tpu_fp8_linear(
-                x=x, weight=layer.weight, weight_scale=layer.weight_scale, bias=bias
+                x=x,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                bias=bias,
+                unpadded_n=unpadded_n,
             )
         return super().apply(layer, x, bias)
 

@@ -2084,6 +2084,66 @@ class TestTheFfnInputReduction(CustomTestCase):
                 self.assertEqual(calls, [reduction])
 
 
+class TestTokenLocalFfn(CustomTestCase):
+    """An FFN that exchanges rows itself under attention DP: its input stays on
+    this rank's tokens and its output is only written back."""
+
+    def test_no_gather_in_and_no_move_back(self):
+        parallel = parallel_of(attn_dp=2, attn_tp=1)
+        stages = build(layer_case(1, 3, sparse=True, previous_sparse=True), parallel)
+        steps = stages.ffn.plan.paths[BatchVariant.ORDINARY]
+        self.assertIs(
+            steps.entry.prepare.keywords["step"].func,
+            comm_ops._reduce_update_read_dp_gather,
+        )
+        self.assertTrue(steps.returns_over_dp)
+        forward_batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+        moved = MagicMock(side_effect=AssertionError("moved rows"))
+        with (
+            planning(parallel),
+            patch_communicator("moe_cp_gathered_rows", lambda fb: None),
+            patch_communicator(
+                "get_forward",
+                lambda: SimpleNamespace(sp_active=False, attn_input_scattered=False),
+            ),
+            patch_communicator("dp_gather", moved),
+            patch_communicator("to_dp_local", moved),
+            patch_communicator("sum_output", moved),
+            patch_communicator("is_allocation_symmetric", lambda: True),
+            patch_communicator("use_symmetric_memory", lambda *a, **k: nullcontext()),
+        ):
+            stream = ResidualStream(torch.full((2, 4), 2.0))
+            hidden = stream.record(torch.ones(2, 4), comm.PLAIN_ADD)
+            forward_batch.residual_stream = stream
+            rows = stages.ffn.prepare(hidden, forward_batch, gathers_input=False)
+            # Norm stand-in on this rank's two rows: 2 * (1 + 2).
+            torch.testing.assert_close(rows, torch.full((2, 4), 6.0))
+            out = stages.ffn.finish_token_local(torch.full((2, 4), 5.0), forward_batch)
+            hidden, residual = forward_batch.residual_stream.input(out)
+        moved.assert_not_called()
+        torch.testing.assert_close(hidden, torch.full((2, 4), 5.0))
+        torch.testing.assert_close(residual, torch.full((2, 4), 3.0))
+
+    def test_only_an_attention_dp_ffn(self):
+        parallel = parallel_of(attn_dp=1, attn_tp=2)
+        stages = build(layer_case(1, 3, sparse=True, previous_sparse=True), parallel)
+        forward_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, residual_stream=ResidualStream()
+        )
+        with (
+            planning(parallel),
+            patch_communicator("moe_cp_gathered_rows", lambda fb: None),
+            patch_communicator(
+                "get_forward",
+                lambda: SimpleNamespace(sp_active=False, attn_input_scattered=False),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "attention-DP exit"):
+                stages.ffn.finish_token_local(torch.ones(2, 4), forward_batch)
+            with self.assertRaisesRegex(RuntimeError, "only an FFN"):
+                stages.attn.finish_token_local(torch.ones(2, 4), forward_batch)
+
+
 class TestStagesUnderCompile(CustomTestCase):
     def test_reading_the_exit_policy_adds_no_instance_attribute(self):
         """An exit policy first created on read changed the plan's attributes

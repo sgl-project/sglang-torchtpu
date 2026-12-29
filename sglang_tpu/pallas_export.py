@@ -44,6 +44,21 @@ def get_pallas_tpu_device_kind() -> str:
     return _PALLAS_DEVICE_KIND_BY_TORCHTPU.get(device_kind, device_kind)
 
 
+def _jax_0_10_compat() -> None:
+    """Alias the JAX 0.11 Pallas names the kernels use; images with JAX 0.10.2 lack them.
+
+    Remove, with tpu_info_for_cpu_export's 0.10.2 fallback, once the dev-pod and
+    tpuq image (sglang-tpu@5448af1b, JAX 0.10.2) ships pyproject_tpu.toml's 0.11.2.
+    Runs when an export starts (tpu_info_for_cpu_export), not at import: importing
+    this module must not load jaxlib.
+    """
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    if not hasattr(pltpu, "reciprocal"):
+        pltpu.reciprocal = pl.reciprocal
+
+
 def get_tpu_info_or_none():
     """Target metadata on TPU or during CPU export; None on an untargeted CPU.
 
@@ -69,15 +84,19 @@ def get_tpu_generation() -> int:
 @contextmanager
 def tpu_info_for_cpu_export():
     """Ensure Pallas kernels receive physical TPU7x hardware metadata during export."""
-    from jax._src import tpu_info as core_tpu_info
     from jax._src.pallas.mosaic import tpu_info
     from jax.experimental.pallas import tpu as pltpu
 
+    _jax_0_10_compat()
     # Since JAX 0.11, jax._src.pallas.mosaic.tpu_info only re-exports
     # jax._src.tpu_info. Mosaic lowering reads the re-export, while tiling
     # inference and lax lowerings read the core module, so patch both.
     patched = ("get_tpu_info", "get_device_kind", "is_tpu_device")
-    modules = (tpu_info, core_tpu_info)
+    try:
+        from jax._src import tpu_info as core_tpu_info
+    except ImportError:  # JAX 0.10.2 keeps it all in the Mosaic module
+        core_tpu_info = None
+    modules = tuple(m for m in (tpu_info, core_tpu_info) if m is not None)
     with _TPU_INFO_PATCH_LOCK:
         original_public = pltpu.get_tpu_info
         originals = [

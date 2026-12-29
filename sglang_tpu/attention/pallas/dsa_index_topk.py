@@ -18,6 +18,8 @@ Step 2 is an XLA scatter of whole cache rows (see ``scatter_whole_rows``),
 or for decode-sized batches the Pallas writer in ``dsa_key_store``.
 """
 
+from collections.abc import Callable
+
 import jax
 import jax.numpy as jnp
 
@@ -31,6 +33,7 @@ from sglang_tpu.dsv4.streamindex_topk import (
 from sglang_tpu.dsv4.streamindex_topk.streamindex_topk import (
     get_kv_cache_shape,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 # Block sizes for the top-k kernel's (decode batch, decode tail, mixed)
 # passes. A decode query scores a 128-token page in a few cycles, so at 2
@@ -85,6 +88,17 @@ def _store_keys(
     page, slot = kv_cache_utils.get_page_and_slot(
         num_tokens, kv_lens, page_indices, active_cu_q_lens, page_size
     )
+    if tpu_envs.SGLANG_TPU_DSA_INDEX_KEY_GROUP_STORE.get():
+        return kv_cache_utils.scatter_slot_groups(
+            cache_k,
+            records,
+            page=page,
+            slot=slot,
+            seq_lens=kv_lens,
+            query_start_loc=active_cu_q_lens,
+            name="scatter_index_key_groups",
+            words=True,
+        )
     return scatter_whole_rows(cache_k, records, page, slot)
 
 
@@ -213,8 +227,13 @@ def dsa_indexer_step(
     segments: str = "all",
     key_store: str = "xla",
     row_count: int = 0,
+    tail_work: Callable | None = None,
+    tail_args: tuple = (),
 ) -> tuple[jax.Array, jax.Array]:
     """Store this step's index keys, then pick the top-k keys for each query.
+
+    An FP8 ``query`` is taken as quantized (dsa_index_query), its scale already
+    multiplied into ``head_weights``.
 
     A key's score for a query token is
     ``sum over heads of relu(query_head . key) * head_weight``. Only keys at or
@@ -240,6 +259,10 @@ def dsa_indexer_step(
     Each row equals the same row of an unsplit call (rows past the batch are
     ``-1``); the caller assembles the slices of the TP ranks.
 
+    ``tail_work(*tail_args)``: TensorCore work the selection does not read,
+    run under the last SparseCore top-k (streamindex_topk's ``tail_work``); its
+    result is a third output.
+
     Returns ``(topk_indices, cache_k)``:
 
     * ``topk_indices``: ``i32[max_num_tokens, topk]``. Each row lists the
@@ -248,7 +271,11 @@ def dsa_indexer_step(
       the row is ``-1``. A token with at most ``topk`` keys gets all of them.
     * ``cache_k``: the cache with this step's keys stored.
     """
-    q_fp8, q_scale, _ = quantize_fp8_ue8m0(query)
+    if query.dtype == jnp.float8_e4m3fn:
+        # Quantized by the indexer query prep; head_weights carry its scale.
+        q_fp8, q_scale = query, None
+    else:
+        q_fp8, q_scale, _ = quantize_fp8_ue8m0(query)
     cache_k = store_index_keys(
         cache_k,
         key,
@@ -261,7 +288,10 @@ def dsa_indexer_step(
 
     # The kernel reads each key's scale from the cache. It has no input for the
     # query's scale, so multiply that into the head weight instead.
-    weights = head_weights.astype(jnp.float32) * q_scale[..., 0] * weight_scale
+    weights = head_weights.astype(jnp.float32)
+    if q_scale is not None:
+        weights = weights * q_scale[..., 0]
+    weights = weights * weight_scale
 
     # Keep enable_early_exit off. It is a shortcut for batches where every
     # sequence is shorter than top-k. With it on, the server returned wrong
@@ -278,16 +308,182 @@ def dsa_indexer_step(
         distribution,
         k=topk,
         compression_ratio=1,
-        num_kv_pages_per_block=_NUM_KV_PAGES_PER_BLOCK,
-        num_queries_per_block=_NUM_QUERIES_PER_BLOCK,
+        num_kv_pages_per_block=_kv_pages_per_block(),
+        num_queries_per_block=_queries_per_block(),
         decode_query_size=decode_query_size,
         segments=segments,
         enable_early_exit=False,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
+        flat_scores=tpu_envs.SGLANG_TPU_SCTOPK_FLAT_SCORES.get(),
+        mxu_key_scales=tpu_envs.SGLANG_TPU_DSA_INDEX_MXU_KEY_SCALES.get(),
+        tc_block_maxima=tpu_envs.SGLANG_TPU_DSA_INDEX_TC_BLOCK_MAXIMA.get(),
         **(
             dict(row_start=row_start.reshape(()), row_count=row_count)
             if row_count
-            else {}
+            else _chunk_kwargs(query.shape[0], segments)
         ),
+        **(dict(tail_work=tail_work, tail_args=tail_args) if tail_work else {}),
     )
+    if tail_work:
+        topk_indices, tail_out = topk_indices
+        return topk_indices, cache_k, tail_out
     return topk_indices, cache_k
+
+
+def _kv_pages_per_block() -> tuple[int, int, int]:
+    """SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES: KV pages per block of the mixed pass."""
+    mixed = tpu_envs.SGLANG_TPU_DSA_INDEX_MIXED_KV_PAGES.get()
+    if mixed <= 0:
+        return _NUM_KV_PAGES_PER_BLOCK
+    return (*_NUM_KV_PAGES_PER_BLOCK[:2], mixed)
+
+
+def _queries_per_block() -> tuple[int, int, int]:
+    """SGLANG_TPU_DSA_INDEX_MIXED_QUERIES: queries per block of the mixed pass."""
+    mixed = tpu_envs.SGLANG_TPU_DSA_INDEX_MIXED_QUERIES.get()
+    if mixed <= 0:
+        return _NUM_QUERIES_PER_BLOCK
+    return (*_NUM_QUERIES_PER_BLOCK[:2], mixed)
+
+
+def _chunk_kwargs(num_tokens: int, segments: str) -> dict:
+    """SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS: score a long-row extend batch in
+    chunks, so one chunk's SparseCore top-k runs under the next chunk's scoring."""
+    chunk = tpu_envs.SGLANG_TPU_DSA_INDEX_TOPK_CHUNK_TOKENS.get()
+    if chunk <= 0 or segments != "mixed" or num_tokens <= chunk or num_tokens % chunk:
+        return {}
+    return dict(long_rows_chunk_tokens=chunk)
+
+
+def dsa_indexer_step_strided(
+    query: jax.Array,
+    key: jax.Array,
+    head_weights: jax.Array,
+    cache_k: jax.Array,
+    kv_lens: jax.Array,
+    page_indices: jax.Array,
+    cu_q_lens: jax.Array,
+    distribution: jax.Array,
+    role: jax.Array,
+    *,
+    weight_scale: float,
+    shards: int,
+    shard_k: int,
+    decode_query_size: int = 1,
+    segments: str = "decode",
+    key_store: str = "pallas",
+    return_scores: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Decode-only page-strided indexer over an unsharded index-key cache.
+
+    Each rank in a subgroup of size ``shards`` scores only pages ``col % shards == role``
+    (1/shards of the context), picks its top ``shard_k`` positions, and maps them back
+    to global positions. When ``return_scores=True``, packs global indices and bitcast
+    f32 scores into ``[2 * rows_pad, shard_k]`` int32 for a single oneshot_all_gather
+    followed by exact global top-k merge.
+    """
+    if query.dtype == jnp.float8_e4m3fn:
+        q_fp8, q_scale = query, None
+    else:
+        q_fp8, q_scale, _ = quantize_fp8_ue8m0(query)
+    if key_store == "xla":
+        k_fp8, _, k_scale_byte = quantize_fp8_ue8m0(key)
+        cache_k = _store_keys(
+            cache_k, k_fp8, k_scale_byte, kv_lens, page_indices, cu_q_lens, distribution
+        )
+    else:
+        cache_k = store_keys_pallas(
+            cache_k, key, kv_lens, page_indices, cu_q_lens, distribution
+        )
+
+    weights = head_weights.astype(jnp.float32)
+    if q_scale is not None:
+        weights = weights * q_scale[..., 0]
+    weights = weights * weight_scale
+
+    num_tokens = q_fp8.shape[0]
+    num_seqs = kv_lens.shape[0]
+    page_size = cache_k.shape[1] * cache_k.shape[2]
+    pps = page_indices.shape[0] // num_seqs
+    loc = role[0].astype(jnp.int32)
+
+    pps_pad = ((pps + shards - 1) // shards) * shards
+    pages = page_indices.reshape(num_seqs, pps)
+    if pps_pad != pps:
+        pages = jnp.pad(pages, ((0, 0), (0, pps_pad - pps)), constant_values=0)
+    my_pages = pages.reshape(num_seqs, pps_pad // shards, shards)[:, :, loc].reshape(-1)
+
+    num_pgs = (kv_lens + page_size - 1) // page_size
+    last_pg = num_pgs - 1
+    tail = kv_lens - last_pg * page_size
+    full_before_last = jnp.maximum(0, (last_pg - loc + shards - 1) // shards)
+    my_kvl = jnp.where(
+        kv_lens > 0,
+        full_before_last * page_size + jnp.where(jnp.mod(last_pg, shards) == loc, tail, 0),
+        0,
+    ).astype(jnp.int32)
+
+    active_cu = jnp.minimum(cu_q_lens, cu_q_lens[distribution[2]])
+    tok = jnp.arange(num_tokens, dtype=jnp.int32)
+    seq = jnp.minimum(
+        jnp.searchsorted(active_cu[1:], tok, side="right").astype(jnp.int32),
+        num_seqs - 1,
+    )
+    q_len = active_cu[seq + 1] - active_cu[seq]
+    pos = kv_lens[seq] - q_len + (tok - active_cu[seq])
+    q_pg = jnp.maximum(pos // page_size, 0)
+    q_full = jnp.maximum(0, (q_pg - loc + shards - 1) // shards)
+    q_in = jnp.mod(q_pg, shards) == loc
+    row_lens = jnp.where(
+        (tok < active_cu[-1]) & (pos >= 0),
+        q_full * page_size + jnp.where(q_in, jnp.mod(pos, page_size) + 1, 0),
+        0,
+    ).astype(jnp.int32)
+
+    res = streamindex_topk(
+        q_fp8,
+        weights,
+        cache_k,
+        my_kvl,
+        my_pages,
+        cu_q_lens,
+        distribution,
+        k=shard_k,
+        compression_ratio=1,
+        num_kv_pages_per_block=_kv_pages_per_block(),
+        num_queries_per_block=_queries_per_block(),
+        decode_query_size=decode_query_size,
+        segments=segments,
+        enable_early_exit=False,
+        kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
+        flat_scores=tpu_envs.SGLANG_TPU_SCTOPK_FLAT_SCORES.get(),
+        mxu_key_scales=tpu_envs.SGLANG_TPU_DSA_INDEX_MXU_KEY_SCALES.get(),
+        tc_block_maxima=tpu_envs.SGLANG_TPU_DSA_INDEX_TC_BLOCK_MAXIMA.get(),
+        row_lengths=row_lens,
+        return_scores=return_scores,
+    )
+    if return_scores:
+        loc_idx, loc_scores = res
+    else:
+        loc_idx, loc_scores = res, None
+
+    g_idx = jnp.where(
+        loc_idx >= 0,
+        ((loc_idx // page_size) * shards + loc) * page_size + jnp.mod(loc_idx, page_size),
+        jnp.int32(-1),
+    )
+    if not return_scores:
+        return g_idx, cache_k
+
+    rows_pad = ((num_tokens + 7) // 8) * 8
+    neg_inf = jnp.float32(-1e30)
+    g_scores = jnp.where(loc_idx >= 0, loc_scores.astype(jnp.float32), neg_inf)
+    g_scores_i32 = jax.lax.bitcast_convert_type(g_scores, jnp.int32)
+    if rows_pad != num_tokens:
+        g_idx = jnp.pad(g_idx, ((0, rows_pad - num_tokens), (0, 0)), constant_values=jnp.int32(-1))
+        neg_i32 = jax.lax.bitcast_convert_type(neg_inf, jnp.int32)
+        g_scores_i32 = jnp.pad(
+            g_scores_i32, ((0, rows_pad - num_tokens), (0, 0)), constant_values=neg_i32
+        )
+    packed = jnp.concatenate([g_idx, g_scores_i32], axis=0)
+    return packed, cache_k

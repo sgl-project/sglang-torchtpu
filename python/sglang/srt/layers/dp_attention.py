@@ -732,6 +732,31 @@ def _dp_gather_rank_uniform_all_reduce(
     MAX_LEN: every slot holds global_rows / dp_size rows; a different count is
     a buffer-sizing bug and fails loud.
     """
+    if (
+        not is_partial
+        and __import__("os").environ.get("SGLANG_TPU_DP_GATHER_HIDDEN_AG", "0") == "1"
+        and local_tokens.dim() == 2
+        and local_tokens.shape[1] % get_parallel().attn_tp_size == 0
+    ):
+        parallel = get_parallel()
+        dp_size = parallel.attn_dp_size
+        attn_tp = parallel.attn_tp_size
+        rows, h = local_tokens.shape
+        h_sub = h // attn_tp
+        tp_r = _rank_tensor("attn_tp", local_tokens.device)
+        sel = (torch.arange(attn_tp, device=local_tokens.device) == tp_r).view(1, attn_tp, 1)
+        sl = torch.where(
+            sel,
+            local_tokens.view(rows, attn_tp, h_sub),
+            torch.zeros((), dtype=local_tokens.dtype, device=local_tokens.device),
+        ).sum(1)
+        gathered = parallel.tp_group.all_gather(sl, dim=0)
+        global_tokens.copy_(
+            gathered.view(dp_size, attn_tp, rows, h_sub)
+            .transpose(1, 2)
+            .reshape(dp_size * rows, h)
+        )
+        return
     if not is_partial:
         local_tokens = local_tokens * attn_rank0_scale(local_tokens)
     dp_size = get_parallel().attn_dp_size

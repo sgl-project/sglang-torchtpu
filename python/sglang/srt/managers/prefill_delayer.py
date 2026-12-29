@@ -93,6 +93,7 @@ class PrefillDelayer:
         if self._max_delay_ms is None:
             self._max_delay_ms = 5000.0
         self._queue_trigger_enabled = self._queue_min_ratio is not None
+        self._idle_gather_ms = envs.SGLANG_PREFILL_DELAYER_IDLE_GATHER_MS.get()
         self._prefill_max_requests = get_schedule().prefill_max_requests
         logger.info(
             f"PrefillDelayer initialized with "
@@ -127,7 +128,12 @@ class PrefillDelayer:
         # waiting_queue_len, queue_timeout_expired. The gather spans the TP
         # group, whose ranks are laid out DP-major over attn_cp_size * attn_tp_size.
         self._global_info_buffer = torch.empty(
-            (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 6),
+            (
+                dp_size_dim,
+                parallel.attn_cp_size * parallel.attn_tp_size,
+                # Idle gather adds: mid-prompt flag, ms this rank has waited.
+                8 if self._idle_gather_ms > 0 else 6,
+            ),
             dtype=torch.int64,
             device=self._gather_device,
         )
@@ -149,6 +155,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        mid_chunk: bool = False,
     ) -> _NegotiateOutput:
         out = self._negotiate_should_allow_prefill_pure(
             prev_state=self._curr_state,
@@ -158,6 +165,7 @@ class PrefillDelayer:
             max_prefill_bs=max_prefill_bs,
             max_running_requests=max_running_requests,
             waiting_queue_len=waiting_queue_len,
+            mid_chunk=mid_chunk,
         )
         self._curr_state = out.next_state
         return out
@@ -172,6 +180,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        mid_chunk: bool = False,
     ) -> _NegotiateOutput:
         # Compute local states
         local_token_watermark_force_allow = (
@@ -192,6 +201,12 @@ class PrefillDelayer:
                 and prev_state is not None
                 and (time.perf_counter() - prev_state.start_time) * 1000.0
                 >= self._max_delay_ms
+            ),
+            mid_chunk=mid_chunk,
+            waited_ms=(
+                int((time.perf_counter() - prev_state.start_time) * 1000.0)
+                if prev_state
+                else 0
             ),
         )
         global_prefillable = tp0_info[:, 0]
@@ -330,6 +345,28 @@ class PrefillDelayer:
                     **wait_info,
                 )
 
+            if self._idle_gather_ms > 0:
+                # Every rank reads the same gathered rows, so all decide alike.
+                busy = (
+                    global_running_batch.max().item() > 0
+                    or tp0_info[:, 6].max().item() > 0
+                )
+                if busy or tp0_info[:, 7].max().item() >= self._idle_gather_ms:
+                    return _NegotiateOutput(
+                        next_state=None,
+                        output_allow=True,
+                        output_reason="wait_success" if busy else "wait_timeout",
+                        **debug_info,
+                        **wait_info,
+                    )
+                next_state = (prev_state or _State()).bump_delayed_count()
+                return _NegotiateOutput(
+                    next_state=next_state,
+                    output_allow=False,
+                    output_reason="delay",
+                    **debug_info,
+                )
+
             prev_delayed_count = prev_state.delayed_count if prev_state else 0
             if prev_delayed_count < self._max_delay_passes - 1:
                 next_state = prev_state or _State()
@@ -359,16 +396,21 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         waiting_queue_len: int = 0,
         queue_timeout_expired: bool = False,
+        mid_chunk: bool = False,
+        waited_ms: int = 0,
     ):
+        fields = [
+            int(local_prefillable),
+            int(local_token_watermark_force_allow),
+            running_batch,
+            max_prefill_bs,
+            waiting_queue_len,
+            int(queue_timeout_expired),
+        ]
+        if self._idle_gather_ms > 0:
+            fields += [int(mid_chunk), waited_ms]
         local_info = torch.tensor(
-            [
-                int(local_prefillable),
-                int(local_token_watermark_force_allow),
-                running_batch,
-                max_prefill_bs,
-                waiting_queue_len,
-                int(queue_timeout_expired),
-            ],
+            fields,
             device=self._gather_device,
             dtype=torch.int64,
         )
@@ -433,6 +475,7 @@ class PrefillDelayerSinglePassExecutor:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        mid_chunk: bool = False,
     ) -> bool:
         if local_prefillable:
             self._attempted_prefill_bs = max(
@@ -451,6 +494,7 @@ class PrefillDelayerSinglePassExecutor:
                 max_prefill_bs=max_prefill_bs,
                 max_running_requests=max_running_requests,
                 waiting_queue_len=waiting_queue_len,
+                mid_chunk=mid_chunk,
             )
         return self._result.output_allow
 

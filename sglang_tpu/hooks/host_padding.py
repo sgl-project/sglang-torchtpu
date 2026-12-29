@@ -1,13 +1,15 @@
 """Defer host-built inputs until the decoder's padding boundary.
 
 Why: uploading before padding produces unnecessary transfers and shape variants.
-How: AROUND metadata placement, relay entry, and result copy; the relay factory
-     is TpuSchedulerExtension.create_future_map.
+How: AROUND metadata placement, relay entry, and result copy (which also
+     copies the spec request features' device top logprobs under copy_done);
+     the relay factory is TpuSchedulerExtension.create_future_map.
 Upstream seam issue: not filed (local prototype).
 Remove when: upstream provides backend factories for these staging decisions.
 """
 
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_schedule
+from sglang_tpu.compilation.recompilation_checker import recompilation_point
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.host_padding import _can_stage_forward_metadata, _enabled
 
@@ -112,7 +114,16 @@ def relay_forward_payload(original, scheduler, batch, future_indices, result):
 
 
 def copy_result_to_cpu(original, result, *args, **kwargs):
+    from sglang_tpu.experimental.speculative.request_features import (
+        resolve_top_logprob_blocks,
+    )
+
+    # Spec request features park top logprobs on device; copy them on this stream,
+    # under the same copy_done.
+    resolve_top_logprob_blocks(result.logits_output)
+    recompilation_point("result copy: top logprobs")
     value = original(result, *args, **kwargs)
+    recompilation_point("result copy")
     live = getattr(result, "_tpu_live_token_rows", None)
     if live is not None:
         # This is a host view, with no read of pending D2H contents. The original

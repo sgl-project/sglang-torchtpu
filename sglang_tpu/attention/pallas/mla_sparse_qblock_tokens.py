@@ -62,6 +62,11 @@ _SCORE_ELEMS = 3 * 1024 * 1024
 _MAX_PAGES_PER_STEP = 16
 _RING_STEPS = 2  # DMA ring depth in steps (prefetch one step ahead)
 _VMEM_LIMIT_BYTES = 64 * 1024 * 1024
+# Double-buffered bitmap block (query_block x num_words i32): its width follows
+# the context, so long tables take smaller query blocks. Picked to keep the
+# measured 32k-context blocks (512 x 1024 words, 4 MiB) and stay well under VMEM.
+_MEMBER_VMEM_BYTES = 8 * 1024 * 1024
+_LSE_EMPTY = float(jnp.finfo(jnp.float32).min)  # the per-query kernel's no-key floor
 
 
 def _cdiv(a, b):
@@ -89,23 +94,29 @@ def _kernel(
     phys_ref,  # SMEM i32[1, 1, pages_pad] the request's physical pages
     cache_nope_hbm,  # u8[num_pages, page_size, 4, 128]
     cache_rope_hbm,  # u8[num_pages, page_size // 4, 4, 128]
-    # Output
-    o_ref,  # bf16[H, QB, 512]
+    # Outputs: o_ref bf16[H, QB, 512], then with return_lse lse_ref f32[H, QB, 1]
     # Scratch
-    nope_ring,  # u8[RING_STEPS * S, page_size * 4, 128]
-    rope_ring,  # u8[RING_STEPS * S, page_size, 128]
-    m_ref,  # f32[H * QB, 1]
-    l_ref,  # f32[H * QB, 1]
-    acc_ref,  # f32[H * QB, 512]
-    qk_ref,  # bf16[H * QB, 640] queries, NoPE then RoPE lanes
-    sems,  # DMA [2, RING_STEPS * S]
-    *,
+    *refs,
     scale: float,
     k_scale: float,
     page_size: int,
     num_words: int,
     pages_per_step: int,
+    return_lse: bool,
 ):
+    if return_lse:
+        o_ref, lse_ref, *scratch = refs
+    else:
+        (o_ref, *scratch), lse_ref = refs, None
+    (
+        nope_ring,  # u8[RING_STEPS * S, page_size * 4, 128]
+        rope_ring,  # u8[RING_STEPS * S, page_size, 128]
+        m_ref,  # f32[H * QB, 1]
+        l_ref,  # f32[H * QB, 1]
+        acc_ref,  # f32[H * QB, 512]
+        qk_ref,  # bf16[H * QB, 640] queries, NoPE then RoPE lanes
+        sems,  # DMA [2, RING_STEPS * S]
+    ) = scratch
     b = pl.program_id(0)
     num_heads, qb, _ = q_ref.shape
     S = pages_per_step
@@ -120,6 +131,8 @@ def _kernel(
         @pl.when(first_ref[b] != 0)
         def _():
             o_ref[...] = jnp.zeros(o_ref.shape, o_ref.dtype)
+            if lse_ref is not None:
+                lse_ref[...] = jnp.full(lse_ref.shape, _LSE_EMPTY, jnp.float32)
 
         cnt = count_ref[b]
         kv_len = kv_len_ref[b]
@@ -239,13 +252,33 @@ def _kernel(
         o_ref[...] = jnp.where(
             mine[None], out.reshape(num_heads, qb, NOPE_DIM), o_ref[...]
         )
+        if lse_ref is not None:
+            # Natural-log sum of the scaled scores, as the per-query kernel's.
+            lse = jnp.where(
+                l > 0.0, m_ref[...] + jnp.log(jnp.where(l > 0.0, l, 1.0)), _LSE_EMPTY
+            )
+            lse_ref[...] = jnp.where(
+                mine[None], lse.reshape(num_heads, qb, 1), lse_ref[...]
+            )
 
 
-def block_shape(num_heads: int, num_tokens: int, page_size: int) -> tuple[int, int]:
-    """Default ``(query_block, pages_per_step)`` (see _MAX_ROWS)."""
+def member_words(pages: int, page_size: int) -> int:
+    """Bitmap words per query for requests of up to ``pages`` pages."""
+    return select_bits_num_words(pages * page_size, page_size)
+
+
+def block_shape(
+    num_heads: int, num_tokens: int, page_size: int, num_words: int = 0
+) -> tuple[int, int]:
+    """Default ``(query_block, pages_per_step)`` (see _MAX_ROWS and
+    _MEMBER_VMEM_BYTES; ``num_words`` 0 skips the bitmap bound)."""
     qb = 128
     for cand in (512, 256):
-        if num_tokens % cand == 0 and num_heads * cand <= _MAX_ROWS:
+        if (
+            num_tokens % cand == 0
+            and num_heads * cand <= _MAX_ROWS
+            and 2 * cand * num_words * 4 <= _MEMBER_VMEM_BYTES
+        ):
             qb = cand
             break
     pps = 1
@@ -255,6 +288,11 @@ def block_shape(num_heads: int, num_tokens: int, page_size: int) -> tuple[int, i
     ):
         pps *= 2
     return qb, pps
+
+
+def bitmap_fits(pages: int, page_size: int) -> bool:
+    """Whether a 128-query block's bitmaps fit _MEMBER_VMEM_BYTES."""
+    return 2 * 128 * member_words(pages, page_size) * 4 <= _MEMBER_VMEM_BYTES
 
 
 def _blocks(cu_q_lens, kv_lens, distribution, *, query_block, num_tiles):
@@ -304,7 +342,14 @@ def _blocks(cu_q_lens, kv_lens, distribution, *, query_block, num_tiles):
 
 @functools.partial(
     jax.jit,
-    static_argnames=("sm_scale", "k_scale", "query_block", "pages_per_step"),
+    static_argnames=(
+        "sm_scale",
+        "k_scale",
+        "query_block",
+        "pages_per_step",
+        "max_pages",
+        "return_lse",
+    ),
 )
 def sparse_mla_prefill_qblock_tokens(
     ql_nope: jax.Array,  # bf16[num_q_heads, num_tokens, 512], head-major
@@ -321,7 +366,9 @@ def sparse_mla_prefill_qblock_tokens(
     k_scale: float,
     query_block: int | None = None,
     pages_per_step: int | None = None,
-) -> jax.Array:
+    max_pages: int | None = None,
+    return_lse: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Sparse MLA attention over exact token top-k rows, a tile at a time.
 
     Same result as ``sparse_ragged_paged_attention`` on the same rows up to
@@ -329,15 +376,24 @@ def sparse_mla_prefill_qblock_tokens(
     already hold this step's tokens. ``num_tokens`` must be a multiple of
     128 (of ``query_block`` when given).
 
-    Returns ``bf16[num_q_heads, num_tokens, 512]``; padding tokens are 0.
+    ``max_pages`` bounds the bitmaps and page rows when every real request
+    holds at most that many pages (the caller guarantees it); default: the
+    page table's width.
+
+    Returns ``bf16[num_q_heads, num_tokens, 512]``; padding tokens are 0. With
+    ``return_lse`` also ``f32[num_q_heads, num_tokens]``, the log-sum-exp of
+    each row's scaled scores (the per-query kernel's; float32 min without keys).
     """
     num_heads, num_tokens, _ = ql_nope.shape
     page_size = cache_nope.shape[1]
     max_num_seqs = kv_lens.shape[0]
     pages_per_seq = page_indices.shape[0] // max_num_seqs
-    qb = query_block or block_shape(num_heads, num_tokens, page_size)[0]
+    pages = pages_per_seq if max_pages is None else min(max_pages, pages_per_seq)
+    num_words = member_words(pages, page_size)
+    default_qb, default_pps = block_shape(num_heads, num_tokens, page_size, num_words)
+    qb = query_block or default_qb
     if pages_per_step is None:
-        pages_per_step = block_shape(num_heads, num_tokens, page_size)[1]
+        pages_per_step = default_pps
     if num_tokens % qb or qb % 8:
         raise ValueError(f"{num_tokens=} must be a multiple of {query_block=} (% 8)")
     if page_size % 128 or page_size & (page_size - 1):
@@ -347,7 +403,6 @@ def sparse_mla_prefill_qblock_tokens(
     num_tiles = num_tokens // qb
 
     # Token bitmaps of every query, [num_tokens, num_words], strided layout.
-    num_words = select_bits_num_words(pages_per_seq * page_size, page_size)
     member = select_bits(topk_indices, num_words=num_words)
 
     tile, first, tok_lo, tok_hi, pos_lo, kv_len, req, num_live = _blocks(
@@ -361,10 +416,12 @@ def sparse_mla_prefill_qblock_tokens(
     # picked are masked out.
     last = jnp.minimum(tok_hi, (tile + 1) * qb) - 1
     reach = jnp.minimum(kv_len, pos_lo + last - tok_lo + 1)
-    counts = jnp.where(tok_hi > tok_lo, _cdiv(reach, page_size), 0).astype(jnp.int32)
-    pages_pad = _align(pages_per_seq, pages_per_step)
-    phys = page_indices.reshape(max_num_seqs, pages_per_seq)[req]
-    phys = jnp.pad(phys, ((0, 0), (0, pages_pad - pages_per_seq)))
+    counts = jnp.where(tok_hi > tok_lo, _cdiv(reach, page_size), 0)
+    # The clip keeps page reads in the table should a request exceed max_pages.
+    counts = jnp.minimum(counts, pages).astype(jnp.int32)
+    pages_pad = _align(pages, pages_per_step)
+    phys = page_indices.reshape(max_num_seqs, pages_per_seq)[req, :pages]
+    phys = jnp.pad(phys, ((0, 0), (0, pages_pad - pages)))
     q_pe = jnp.pad(q_pe, ((0, 0), (0, 0), (0, ROPE_LANES - q_pe.shape[-1])))
 
     kernel = functools.partial(
@@ -374,6 +431,7 @@ def sparse_mla_prefill_qblock_tokens(
         page_size=page_size,
         num_words=num_words,
         pages_per_step=pages_per_step,
+        return_lse=return_lse,
     )
 
     def live(b, num_live_ref):
@@ -384,8 +442,22 @@ def sparse_mla_prefill_qblock_tokens(
     def tile_map(b, num_live_ref, tile_ref, *_):
         return tile_ref[live(b, num_live_ref)]
 
+    out_specs = pl.BlockSpec(
+        (num_heads, qb, NOPE_DIM), lambda b, *s: (0, tile_map(b, *s), 0)
+    )
+    out_shape = jax.ShapeDtypeStruct(ql_nope.shape, ql_nope.dtype)
+    if return_lse:
+        out_specs = [
+            out_specs,
+            pl.BlockSpec((num_heads, qb, 1), lambda b, *s: (0, tile_map(b, *s), 0)),
+        ]
+        out_shape = [
+            out_shape,
+            jax.ShapeDtypeStruct((num_heads, num_tokens, 1), jnp.float32),
+        ]
+
     ring = _RING_STEPS * pages_per_step
-    out = pl.pallas_call(
+    outs = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=8,
@@ -406,9 +478,7 @@ def sparse_mla_prefill_qblock_tokens(
                 pl.BlockSpec(memory_space=pltpu.HBM),
                 pl.BlockSpec(memory_space=pltpu.HBM),
             ],
-            out_specs=pl.BlockSpec(
-                (num_heads, qb, NOPE_DIM), lambda b, *s: (0, tile_map(b, *s), 0)
-            ),
+            out_specs=out_specs,
             scratch_shapes=[
                 pltpu.VMEM((ring, page_size * 4, 128), cache_nope.dtype),
                 pltpu.VMEM((ring, page_size, ROPE_LANES), cache_rope.dtype),
@@ -419,7 +489,7 @@ def sparse_mla_prefill_qblock_tokens(
                 pltpu.SemaphoreType.DMA((2, ring)),
             ],
         ),
-        out_shape=jax.ShapeDtypeStruct(ql_nope.shape, ql_nope.dtype),
+        out_shape=out_shape,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=_VMEM_LIMIT_BYTES,
@@ -441,4 +511,6 @@ def sparse_mla_prefill_qblock_tokens(
         cache_nope,
         cache_rope,
     )
-    return out
+    if return_lse:
+        return outs[0], outs[1][..., 0]
+    return outs

@@ -67,7 +67,11 @@ from sglang.srt.distributed import divide
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
-from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
+from sglang.srt.eplb.expert_location_dispatch import (
+    ExpertLocationDispatchInfo,
+    FrozenExpertLocationDispatch,
+    router_foldable_placement,
+)
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.amx_utils import PackWeightMethod
@@ -129,7 +133,9 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
     DispatchOutput,
 )
 from sglang.srt.layers.moe.topk import (
+    BypassedTopKOutput,
     TopK,
+    TopKOutput,
     TopKOutputFormat,
     fused_shared_expert_weight,
     is_expert_remapping_enabled,
@@ -186,6 +192,7 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_common.attention_backend_handler import (
     AttentionBackendRegistry,
     resolve_rocm_forward_method,
@@ -562,6 +569,9 @@ class MoEGate(nn.Module):
             )
         if _is_cpu and _is_cpu_amx_available:
             self.quant_method = PackWeightMethod(weight_names=["weight"])
+        # A config asking for the reference gate numerics routes on fp32 logits
+        # (bf16 x bf16 summed in fp32) on every backend, not only CUDA's.
+        self.fp32_logits = getattr(config, "router_aot_gate_numerics", False)
         self.tiny_router_gemm_max_tokens = tiny_router_gemm_max_tokens(
             num_experts=config.n_routed_experts,
             hidden_size=config.hidden_size,
@@ -571,6 +581,23 @@ class MoEGate(nn.Module):
         self.rocm_router_max_tokens = (
             _hip_moe.router_max_tokens(self, config, is_hash_moe) if _is_hip else -1
         )
+
+    def load_rows_in_physical_order(self, physical_to_logical: torch.Tensor) -> None:
+        """Store every per-expert row in physical expert order, so the gate
+        scores physical experts (a static EP placement folded into the router).
+        The weight loader applies it, so a reload stays in that order."""
+
+        def loader(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+            index = physical_to_logical.to(loaded_weight.device)
+            default_weight_loader(param, loaded_weight.index_select(0, index))
+
+        for param in (
+            self.weight,
+            self.e_score_correction_bias,
+            self.e_score_correction_bias_vl,
+        ):
+            if param is not None:
+                param.weight_loader = loader
 
     def forward(
         self,
@@ -602,6 +629,8 @@ class MoEGate(nn.Module):
             )
         elif _use_aiter:
             logits = aiter_dsv3_router_gemm(hidden_states, self.weight)
+        elif not _is_cuda and self.fp32_logits:
+            logits = F.linear(hidden_states.float(), self.weight.float(), None)
         elif not _is_cuda:
             logits = F.linear(hidden_states, self.weight, None)
         else:
@@ -990,6 +1019,8 @@ class DeepseekV2MoE(nn.Module):
                     self.shared_experts_weight_block_size = self.shared_experts.gate_up_proj.quant_method.quant_config.weight_block_size
 
         self.top_k = config.num_experts_per_tok
+        # The router bias as a plain tensor, on the a2a backends below only.
+        self.correction_bias = None
 
         if (
             get_moe_a2a_backend().is_deepep()
@@ -1032,6 +1063,37 @@ class DeepseekV2MoE(nn.Module):
         self._moe_quant_once: Optional[bool] = (
             False if get_device().device == "tpu" else None
         )
+        self.frozen_expert_location_dispatch = self._init_static_expert_placement()
+
+    def _init_static_expert_placement(self) -> Optional[FrozenExpertLocationDispatch]:
+        """A boot-time placement (--init-expert-location without EPLB) never
+        changes. Without replicas the gate absorbs it and emits physical ids;
+        otherwise its remap tables are frozen here as module buffers."""
+        if self.is_nextn:
+            return None
+        if isinstance(self.topk, TopK):
+            topk_config = self.topk.topk_config
+            physical_to_logical = router_foldable_placement(
+                self.layer_id,
+                num_expert_group=(
+                    topk_config.num_expert_group
+                    if topk_config.use_grouped_topk
+                    else None
+                ),
+            )
+            if physical_to_logical is not None:
+                self.gate.load_rows_in_physical_order(physical_to_logical)
+                topk_config.physical_to_logical_map = physical_to_logical
+                return None
+        return FrozenExpertLocationDispatch.for_layer(self.layer_id)
+
+    def _expert_location_dispatch_info(self) -> Optional[ExpertLocationDispatchInfo]:
+        if self.frozen_expert_location_dispatch is not None:
+            return self.frozen_expert_location_dispatch.info()
+        if get_exec().moe.enable_eplb and not self.is_nextn:
+            # The rebalancer rewrites the global tables at runtime.
+            return ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
+        return None
 
         if get_moe_runner_backend().is_gluon():
             if getattr(config, "model_type", None) != "glm_moe_dsa":
@@ -1110,11 +1172,7 @@ class DeepseekV2MoE(nn.Module):
         forward_batch: ForwardBatch,
         gemm_output_zero_allocator: BumpAllocator = None,
     ) -> torch.Tensor:
-        dispatch_info = (
-            ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
-            if get_exec().moe.enable_eplb and not self.is_nextn
-            else None
-        )
+        dispatch_info = self._expert_location_dispatch_info()
         router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
         topk_output = self.topk(
             hidden_states,
@@ -1134,12 +1192,26 @@ class DeepseekV2MoE(nn.Module):
         skip_shared_experts: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        topk_output: Optional[TopKOutput] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         """``return_moe_output`` asks for the pieces unmerged, as `MoEOutput`; only
         the TP paths honor it. Distinct from `get_forward().defer_moe_finalize`,
         the V2/V3 layer-boundary handoff. ``leave_output_sum`` returns those
         pieces with the selected finalize kernel, for
         a boundary that owns reduction and the replicated shared add."""
+        if topk_output is not None:
+            # Routed by the caller (sequence-parallel prefill routes its own rows).
+            # Only the no-a2a path runs given routes; a2a dispatchers route anew.
+            if self._enable_a2a_moe:
+                raise ValueError("caller routes need the no-a2a MoE path")
+            return self.forward_normal(
+                hidden_states,
+                gemm_output_zero_allocator,
+                skip_shared_experts=skip_shared_experts,
+                return_moe_output=return_moe_output,
+                leave_output_sum=leave_output_sum,
+                topk_output=topk_output,
+            )
         if self.output_summed_by_compute(
             hidden_states, forward_batch, skip_shared_experts
         ):
@@ -1272,6 +1344,7 @@ class DeepseekV2MoE(nn.Module):
         has_shared_output = (
             hidden_states.shape[0] > 0 and self.num_fused_shared_experts == 0
         )
+        dispatch_info = self._expert_location_dispatch_info()
 
         # router_logits: (num_tokens, n_experts)
         if _is_hip:
@@ -1437,11 +1510,13 @@ class DeepseekV2MoE(nn.Module):
         use_vision_topk: bool = False,
         return_moe_output: bool = False,
         leave_output_sum: bool = False,
+        topk_output: Optional[TopKOutput] = None,
     ) -> Union[torch.Tensor, MoEOutput]:
         if self.shared_experts is not None and use_intel_amx_backend(
             self.shared_experts.gate_up_proj
         ):
             return self.forward_cpu(hidden_states)
+        dispatch_info = self._expert_location_dispatch_info()
         defer_shared = not self.experts.moe_runner_config.inplace
         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
         # hidden in the decoder layer (before the dp gather) and added after the
@@ -1465,35 +1540,14 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     pre_quant_input=pre_quant_input,
                 )
-            # router_logits: (num_tokens, n_experts)
-            if _is_hip:
-                router_logits, router_logits_partials = _hip_moe.forward_gate(
-                    self,
+            if topk_output is None:
+                topk_output = self.route(
                     hidden_states,
                     gemm_output_zero_allocator,
-                    fused_gate=not use_vision_topk,
-                )
-            else:
-                router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-                router_logits_partials = None
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            if router_logits_partials is not None:
-                topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
-                topk_output = vision_topk(
-                    self,
-                    router_logits,
-                    input_ids_global,
-                )
-            else:
-                topk_output = self.topk(
-                    hidden_states,
-                    router_logits,
-                    **topk_kwargs,
+                    input_ids_global=input_ids_global,
+                    num_token_non_padded=num_token_non_padded,
+                    use_vision_topk=use_vision_topk,
+                    dispatch_info=dispatch_info,
                 )
         else:
             pre_quant_input = None
@@ -1580,6 +1634,48 @@ class DeepseekV2MoE(nn.Module):
             self.routed_scaling_factor,
         )
         return self._finalize_normal_output(final_hidden_states, shared_output)
+
+    def route(
+        self,
+        hidden_states: torch.Tensor,
+        gemm_output_zero_allocator: Optional[BumpAllocator],
+        *,
+        input_ids_global: Optional[torch.Tensor],
+        num_token_non_padded: Optional[torch.Tensor],
+        use_vision_topk: bool,
+        dispatch_info,
+    ) -> TopKOutput:
+        """Router logits and top-k of ``hidden_states``' rows."""
+        # router_logits: (num_tokens, n_experts)
+        if _is_hip:
+            router_logits, router_logits_partials = _hip_moe.forward_gate(
+                self,
+                hidden_states,
+                gemm_output_zero_allocator,
+                fused_gate=not use_vision_topk,
+            )
+        else:
+            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+            router_logits_partials = None
+        topk_kwargs = (
+            {"input_ids": input_ids_global} if getattr(self, "is_hash", False) else {}
+        )
+        if router_logits_partials is not None:
+            topk_kwargs["router_logits_partials"] = router_logits_partials
+        if use_vision_topk:
+            return vision_topk(
+                self,
+                router_logits,
+                input_ids_global,
+                num_token_non_padded=num_token_non_padded,
+            )
+        return self.topk(
+            hidden_states,
+            router_logits,
+            num_token_non_padded=num_token_non_padded,
+            expert_location_dispatch_info=dispatch_info,
+            **topk_kwargs,
+        )
 
     def _adds_replicated_output(self) -> bool:
         """Whether this rank adds the replicated TP1 shared-expert output."""
@@ -2235,6 +2331,9 @@ class DeepseekV2AttentionMLA(
 
         self.skip_topk = None
         self.next_skip_topk = None
+        # Return this layer's Top-K even when the next layer runs its own indexer:
+        # a looped model hands it to the layer's later-cycle repeat.
+        self.loop_return_topk = False
         self.indexer = None
         if self.use_dsa:
             # Refer: https://arxiv.org/abs/2603.12201 for more details.

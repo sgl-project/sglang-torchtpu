@@ -103,6 +103,7 @@ def _chain_worker() -> TpuChainSpecWorker:
     worker = object.__new__(TpuChainSpecWorker)
     worker.device = "cpu"
     worker.num_verify_rows = 3
+    worker._adaptive_width = None
     return worker
 
 
@@ -131,6 +132,7 @@ class TestExperimentalEagle3(CustomTestCase):
     def test_verify_warmups_keep_capacity_across_active_widths(self):
         worker = object.__new__(_AdaptiveWarmupWorker)
         worker.device = "cpu"
+        worker._adaptive_width = None
         worker.num_drafts = 3
         worker.num_verify_rows = 4
         worker._dp_attention = False
@@ -1129,9 +1131,10 @@ class TestExperimentalEagle3(CustomTestCase):
         verify_input = SimpleNamespace(
             req_pool_indices_cpu=None, padded_kv_lens_after_rows=lambda rows: (None, 0)
         )
+        rows = SimpleNamespace(positions=torch.zeros((4, 3), dtype=torch.int64))
         for sampled in (True, False):
             worker._sampled_drafts = sampled
-            worker.draft(None, bucket, None, verify_input)
+            worker.draft(None, bucket, rows, verify_input)
         self.assertIs(seen[0], bucket.temperatures)
         self.assertIsNone(seen[1])
 
@@ -1469,6 +1472,7 @@ class TestChainDsaIndexShare(CustomTestCase):
         policy = object.__new__(TpuChainSpecDecodeCompilePolicyMixin)
         policy.draft_token_num = width
         policy.b_bucketer = SimpleNamespace(buckets=[padded_bs])
+        policy._widths_by_bucket = {padded_bs: (width,)}
         policy.t_bucketer = SimpleNamespace(buckets=[8])
         policy._target_is_multimodal = False
         policy._extend_compile_cap = lambda: cap
