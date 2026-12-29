@@ -376,7 +376,9 @@ jobs:
       check_changes: ${{ toJson(needs.check-changes.outputs) }}
       caller_inputs: ${{ toJson(inputs) }}
       partitions: ${{ needs.check-changes.outputs.partitions }}
-      run_timeout_minutes: '15'
+      # Size smaller shards for TPU-fork tests missing from the upstream timing model.
+      # This is the planning budget; the CPU test step still enforces 20 minutes.
+      run_timeout_minutes: '11'
       rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
     # No `secrets: inherit`: this stage has no secret consumer, unlike the GPU
     # stages' coredump upload. GITHUB_TOKEN and permissions inherit regardless.
