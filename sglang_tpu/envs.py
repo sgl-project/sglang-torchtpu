@@ -672,6 +672,13 @@ class TpuEnvs:
     # output-collection barrier. Wakes immediately when new requests, bootstrap
     # completions, PP7 outputs, or transfer-release consensus arrive. 0 disables.
     SGLANG_TPU_PP_BUFFERED_EMPTY_SLOT_PACE_MS = EnvInt(200)
+    # Disaggregated PP prefill: poll Raiden KV sender completion for eligible
+    # final-chunk microbatches already in flight (age >= pp_async_batch_depth)
+    # under SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE=1, publishing stage votes into
+    # PPConsensusStore ahead of result processing while keeping PP0 release
+    # consensus strictly gated on disagg_prefill_transfer_queue (iteration >=
+    # m + pp_loop_size). Eliminates ~pp_size - 1 iterations of extra KV hold.
+    SGLANG_TPU_PP_EARLY_TRANSFER_POLL = EnvBool(False)
 
     # raiden KV-offload backend
     # Seconds a raiden DMA may stay pending, from each blocking wait or, when

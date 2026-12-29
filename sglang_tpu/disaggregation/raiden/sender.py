@@ -1579,7 +1579,8 @@ class RaidenKVSender(CommonKVSender):
             len(kv_indices) > 0 or state_indices is not None
         ):
             self._transfer_start_time = time.perf_counter()
-        self._record_transfer_indices(kv_indices, state_indices)
+        if not getattr(self, "_pipeline_counts_snapshotted", False):
+            self._record_transfer_indices(kv_indices, state_indices)
         swa_blocks = (
             self.kv_mgr._swa_blocks_from_state_indices(state_indices)
             if state_indices is not None
@@ -1618,7 +1619,11 @@ class RaidenKVSender(CommonKVSender):
             # finalize_send turns the room Transferring itself, under the
             # lock an abort takes to fail it; a status update here could
             # overwrite a Failed that landed in between.
-            self.kv_mgr.finalize_send(self.bootstrap_room, self.aux_index)
+            if not self.kv_mgr.finalize_send(self.bootstrap_room, self.aux_index):
+                # If an early poll already cached KVPoll.Success before the
+                # result point detected a mismatch/failure, clear the cached
+                # state so the next poll reports KVPoll.Failed.
+                self.conclude_state = None
 
     def _snapshot_pipeline_transfer_counts(self) -> None:
         """Latch post-skip pipeline page counts before ``clear_room`` drops

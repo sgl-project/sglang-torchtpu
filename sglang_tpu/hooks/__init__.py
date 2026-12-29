@@ -740,6 +740,13 @@ def _collect_runtime_hooks() -> list[tuple[str, object, HookType]]:
 
         hooks.extend(prefill_hol_bypass_hooks())
 
+    if envs.SGLANG_TPU_PP_EARLY_TRANSFER_POLL.get():
+        from sglang_tpu.hooks.pp_early_transfer_poll import (
+            hook_specs as pp_early_transfer_poll_hooks,
+        )
+
+        hooks.extend(pp_early_transfer_poll_hooks())
+
     if envs.SGLANG_TPU_HYBRID_DECODE_LOCAL_PREFILL.get():
         from sglang_tpu.hooks.hybrid_pd_decode import (
             hook_specs as hybrid_pd_decode_hooks,
