@@ -54,6 +54,7 @@ from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils.common import round_up
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang_tpu import pp_wire
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation import aot_fast_runtime_wrapper
 from sglang_tpu.compilation.attention_rank_inputs import (
@@ -1200,8 +1201,14 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             return buffer if buffered else buffer[: shape[0]]
 
         transfer_rows = pp_transfer_rows(self.model_runner.model, num_tokens)
+        hidden_shape = (transfer_rows, transfer_size)
+        # A tile-ordered hand-off delivers the activation in its wire shape.
+        if buffered and pp_wire.model_hands_on_wire_tiles(self.model_runner.model):
+            hidden_shape = (
+                pp_wire.proxy_wire_shape(transfer_rows, transfer_size) or hidden_shape
+            )
         proxy = {
-            "hidden_states": zeros((transfer_rows, transfer_size), transfer_dtype),
+            "hidden_states": zeros(hidden_shape, transfer_dtype),
             "residual": zeros((transfer_rows, transfer_size), transfer_dtype),
         }
         # Serving hands the aux capture slots on with the activations, so

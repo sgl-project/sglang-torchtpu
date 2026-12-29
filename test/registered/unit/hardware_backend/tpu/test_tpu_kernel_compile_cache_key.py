@@ -220,6 +220,20 @@ class TestKernelInputsDigest(CustomTestCase):
         self.assertNotEqual(self.digest(), self.base)
 
 
+class TestWireTableKeysTheDigest(CustomTestCase):
+    def test_the_pipeline_wire_table_keys_the_digest(self):
+        # Forwards compile tiled or plain by SGLANG_TPU_PP_WIRE_TILES, which the
+        # real package reads; no table may reuse another's executables.
+        enter_scope(
+            self, patch.object(compile_cache, "_tpu_pci_device_ids", return_value=[])
+        )
+        digests = set()
+        for table in ("", "*:row", "8192:col,*:row"):
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(table):
+                digests.add(compile_cache.tpu_kernel_inputs_digest())
+        self.assertEqual(len(digests), 3)
+
+
 class TestTpuPciDeviceIds(CustomTestCase):
     def test_reads_tpu_chips_and_skips_other_google_devices(self):
         root = Path(enter_scope(self, tempfile.TemporaryDirectory()))
