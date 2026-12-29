@@ -171,8 +171,10 @@ def _frame(sock, *, msg_type, stream_id, base_version, target_version, payload):
     )
 
 
-def _send(receiver, *, stream_id, base_version, target_version, shards) -> None:
-    """shards: {name: (encoding, body bytes, adler32 of the body)}."""
+def _send(
+    receiver, *, stream_id, base_version, target_version, shards, shapes=None
+) -> None:
+    """shards: {name: (encoding, body bytes, adler32 of the body)}; shapes: {name: shape}, [_N, _K] if None."""
     is_full = base_version == gap_byteplane.FULL_BASE_VERSION
     receiver.begin_receive(
         stream_id=stream_id,
@@ -194,7 +196,7 @@ def _send(receiver, *, stream_id, base_version, target_version, shards) -> None:
                     {
                         "name": name,
                         "dtype": "bfloat16",
-                        "global_shape": [_N, _K],
+                        "global_shape": [_N, _K] if shapes is None else shapes[name],
                         "slice": None,
                         "encoding": encoding,
                         "adler32": adler,
@@ -226,16 +228,17 @@ def _full_shards(weights):
 class _Engine:
     """A model, its receiver and the three session steps the scheduler runs around install."""
 
-    def __init__(self, test: CustomTestCase, model: _ToyModel) -> None:
+    def __init__(self, test: CustomTestCase, model, shapes=None) -> None:
         self.model = model
+        shapes = {name: [_N, _K] for name in _names()} if shapes is None else shapes
         self.stream_id = uuid.uuid4().hex
         self.receiver = tpu_delta_receiver.TpuDeltaReceiver(
             model=model,
             controller_address="127.0.0.1:1",
             job_name="eng0",
             stream_id=self.stream_id,
-            weight_shapes={name: [_N, _K] for name in _names()},
-            weight_dtypes={name: "bfloat16" for name in _names()},
+            weight_shapes=shapes,
+            weight_dtypes={name: "bfloat16" for name in shapes},
             tp_size=1,
             tp_rank=0,
             ep_size=1,
@@ -723,6 +726,256 @@ class TestTpuDeltaLayeredReload(CustomTestCase):
             self.assertRaisesRegex(ValueError, regex),
         ):
             tpu_delta_handlers.init_receiver(context=ctx, payload=self._payload())
+
+
+_E, _I, _H = 2, 256, 256
+_MOE_PARAMS = ("w13_weight", "w2_weight")
+
+
+def _moe_names() -> list[str]:
+    return [
+        f"model.layers.{i}.mlp.experts.{p}" for i in range(_LAYERS) for p in _MOE_PARAMS
+    ]
+
+
+def _moe_shapes() -> dict[str, list[int]]:
+    shape = {"w13_weight": [_E, 2 * _I, _H], "w2_weight": [_E, _H, _I]}
+    return {name: shape[name.rsplit(".", 1)[1]] for name in _moe_names()}
+
+
+def _moe_weights(seed: int) -> dict[str, torch.Tensor]:
+    gen = torch.Generator().manual_seed(seed)
+    return {
+        name: (torch.randn(*shape, generator=gen) * 0.02).to(torch.bfloat16)
+        for name, shape in _moe_shapes().items()
+    }
+
+
+class _Fp4MoeModel(torch.nn.Module):
+    """Online-FP8 MoE layers (core Fp8MoEMethod + the TPU reload hooks) named like Qwen3.5's experts."""
+
+    def __init__(self) -> None:
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
+
+        super().__init__()
+        self.model = torch.nn.Module()
+        self.model.layers = torch.nn.ModuleList()
+        for _ in range(_LAYERS):
+            experts = torch.nn.Module()
+            method = Fp8MoEMethod(Fp8Config(is_checkpoint_fp8_serialized=False))
+            method._aiter_moe_quant_type = lambda: None
+            experts.quant_method = method
+            experts.num_local_experts = _E
+            for name in _MOE_PARAMS:
+                shape = _moe_shapes()[f"model.layers.0.mlp.experts.{name}"]
+                experts.register_parameter(
+                    name,
+                    torch.nn.Parameter(
+                        torch.zeros(shape, dtype=torch.bfloat16), requires_grad=False
+                    ),
+                )
+            experts.register_parameter(
+                "w13_weight_scale",
+                torch.nn.Parameter(torch.ones(_E, 2), requires_grad=False),
+            )
+            experts.register_parameter(
+                "w2_weight_scale",
+                torch.nn.Parameter(torch.ones(_E), requires_grad=False),
+            )
+            layer = torch.nn.Module()
+            layer.mlp = torch.nn.Module()
+            layer.mlp.experts = experts
+            self.model.layers.append(layer)
+
+    def experts(self):
+        return [layer.mlp.experts for layer in self.model.layers]
+
+    def load_weights(self, named_tensors) -> None:
+        params = dict(self.named_parameters())
+        for name, tensor in named_tensors:
+            param = params[name]
+            # A quantized (unrestored) expert is uint8 and K-major: loading into it fails here.
+            assert param.dtype == tensor.dtype, (name, param.dtype, tensor.dtype)
+            assert param.shape == tensor.shape, (name, param.shape, tensor.shape)
+            param.data.copy_(tensor)
+
+    def post_process_all(self) -> None:
+        for experts in self.experts():
+            experts.quant_method.process_weights_after_loading(experts)
+
+
+class TestTpuDeltaLayeredFp4Experts(CustomTestCase):
+    """tpu-delta into online FP4 experts: BF16 on the wire, re-quantized one layer at a time."""
+
+    def setUp(self) -> None:
+        from contextlib import ExitStack
+
+        from sglang.srt.layers.quantization import fp8 as fp8_mod
+        from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+        from sglang.srt.plugins.hook_registry import HookRegistry
+        from sglang_tpu.rl import fp8_reload
+
+        saved_hooks = {k: list(v) for k, v in HookRegistry._hooks.items()}
+        saved_patched = set(HookRegistry._patched)
+        saved_attrs = [
+            (attr, attr in Fp8MoEMethod.__dict__, Fp8MoEMethod.__dict__.get(attr))
+            for attr in (
+                "process_weights_after_loading",
+                "restore_weights_before_loading",
+            )
+        ]
+
+        def _restore_hooks() -> None:
+            HookRegistry._hooks.clear()
+            HookRegistry._hooks.update(saved_hooks)
+            HookRegistry._patched.clear()
+            HookRegistry._patched.update(saved_patched)
+            for attr, owned, orig in saved_attrs:
+                if owned:
+                    setattr(Fp8MoEMethod, attr, orig)
+                elif attr in Fp8MoEMethod.__dict__:
+                    delattr(Fp8MoEMethod, attr)
+
+        self.addCleanup(_restore_hooks)
+        HookRegistry.reset()
+        for target, hook, hook_type in fp8_reload.hook_specs():
+            HookRegistry.register(target, hook, hook_type)
+        HookRegistry.apply_hooks()
+
+        backend = SimpleNamespace(
+            is_auto=lambda: True,
+            is_cutlass=lambda: False,
+            is_pallas_tpu_fused_rs=lambda: False,
+        )
+        parallel = SimpleNamespace(pp_size=1, tp_rank=0)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        for p in (
+            patch.dict(
+                os.environ,
+                {
+                    tpu_delta_layered.LAYERED_RELOAD_ENV: "1",
+                    "SGLANG_TPU_ONLINE_FP4_EXPERTS": "1",
+                },
+            ),
+            patch.object(fp8_mod, "get_moe_runner_backend", return_value=backend),
+            patch("sglang.srt.layers.moe.get_moe_runner_backend", return_value=backend),
+            patch("sglang_tpu.rl.online_fp8_moe.get_parallel", return_value=parallel),
+            patch(
+                "sglang_tpu.rl.online_fp4_moe.current_platform",
+                SimpleNamespace(get_available_memory=lambda: (1024**3, 0)),
+            ),
+            patch("torch.accelerator.synchronize"),
+            patch(
+                "sglang_tpu.fp8_moe._get_tpu_fp8_runtime", return_value="channelwise"
+            ),
+            patch(
+                "sglang_tpu.fp8_moe_fused_rs.prepare_fp8_fused_rs", return_value=False
+            ),
+            patch(
+                "sglang.srt.layers.moe.token_dispatcher.base.build_dispatcher_quant_config",
+                return_value={},
+            ),
+        ):
+            stack.enter_context(p)
+        from sglang_tpu.rl import online_fp4_moe
+
+        self.quantized_layers: list[int] = []
+        prepare = online_fp4_moe.prepare_tpu_online_fp4_moe_weights
+
+        def _recording_prepare(layer) -> None:
+            self.quantized_layers.append(id(layer))
+            prepare(layer)
+
+        stack.enter_context(
+            patch.object(
+                online_fp4_moe, "prepare_tpu_online_fp4_moe_weights", _recording_prepare
+            )
+        )
+
+    def _assert_fp4_of(self, model: _Fp4MoeModel, weights) -> None:
+        from sglang_tpu.rl.online_fp4_moe import (
+            FP4_BLOCK_SIZE,
+            pack_fp4_kmajor,
+            quantize_fp4_e2m1_kblock,
+        )
+
+        for i, experts in enumerate(model.experts()):
+            for name in _MOE_PARAMS:
+                bf16 = weights[f"model.layers.{i}.mlp.experts.{name}"]
+                packed, scale = pack_fp4_kmajor(
+                    *quantize_fp4_e2m1_kblock(bf16, block_size=FP4_BLOCK_SIZE)
+                )
+                self.assertEqual(getattr(experts, name).dtype, torch.uint8)
+                self.assertTrue(
+                    torch.equal(getattr(experts, name).data, packed), (i, name)
+                )
+                self.assertTrue(
+                    torch.equal(getattr(experts, f"{name}_scale").data, scale),
+                    (i, name),
+                )
+
+    def test_full_then_delta_equal_fp4_of_the_bf16_mirror_one_layer_at_a_time(
+        self,
+    ) -> None:
+        model = _Fp4MoeModel()
+        model.post_process_all()
+        params = [
+            getattr(experts, name)
+            for experts in model.experts()
+            for name in (*_MOE_PARAMS, "w13_weight_scale", "w2_weight_scale")
+        ]
+        engine = _Engine(self, model, shapes=_moe_shapes())
+
+        v1 = _moe_weights(seed=1)
+        _send(
+            engine.receiver,
+            stream_id=engine.stream_id,
+            base_version=gap_byteplane.FULL_BASE_VERSION,
+            target_version=1,
+            shards=_full_shards(v1),
+            shapes=_moe_shapes(),
+        )
+        self.quantized_layers.clear()
+        engine.session(target_version=1)
+        self._assert_fp4_of(model, v1)
+        self.assertEqual(self.quantized_layers, [id(e) for e in model.experts()])
+
+        # One changed BF16 element of layer 1's w2 re-quantizes layer 1 only.
+        v2 = {name: t.clone() for name, t in v1.items()}
+        name = "model.layers.1.mlp.experts.w2_weight"
+        v2[name][1, 7, 100] = 0.5
+        encoding, body = gap_byteplane.encode_gap_byteplane_zstd(
+            _u8(v1[name]), _u8(v2[name]), dtype_name="bfloat16"
+        )
+        _send(
+            engine.receiver,
+            stream_id=engine.stream_id,
+            base_version=1,
+            target_version=2,
+            shards={name: (encoding, body, gap_byteplane.adler32_u32(body))},
+            shapes=_moe_shapes(),
+        )
+        self.quantized_layers.clear()
+        engine.loaded.clear()
+        engine.session(target_version=2)
+        self.assertEqual(self.quantized_layers, [id(model.experts()[1])])
+        # The whole layer is loaded from the mirror, not only the dirty tensor.
+        self.assertEqual(
+            sorted(n for chunk in engine.loaded for n in chunk),
+            [f"model.layers.1.mlp.experts.{p}" for p in _MOE_PARAMS],
+        )
+        self._assert_fp4_of(model, v2)
+        self.assertEqual(engine.receiver.committed_version, 2)
+        for before, after in zip(
+            params,
+            (
+                getattr(experts, name)
+                for experts in model.experts()
+                for name in (*_MOE_PARAMS, "w13_weight_scale", "w2_weight_scale")
+            ),
+        ):
+            self.assertIs(after, before)
 
 
 if __name__ == "__main__":

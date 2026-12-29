@@ -17,7 +17,9 @@ layered reload
        The AROUND hook on DefaultModelLoader.postprocess_weights finishes the last layer
        and runs the rest of post-processing without the per-module loop. The quantized
        values equal those of a full reload of the same BF16 weights: the same
-       process_weights_after_loading runs on the same bytes.
+       process_weights_after_loading runs on the same bytes. Online FP4 routed experts
+       (SGLANG_TPU_ONLINE_FP4_EXPERTS=1, rl.online_fp4_moe) reload the same way: the
+       wire stays BF16 and each restored layer is re-quantized to FP4.
   Upstream PR or issue: none yet (built on sgl-project/sglang-torchtpu#3067 and #2431).
   Remove when: the core weight-update session can restore and post-process a subset of
        modules, or the FP8 reload no longer needs checkpoint-shaped device buffers.
