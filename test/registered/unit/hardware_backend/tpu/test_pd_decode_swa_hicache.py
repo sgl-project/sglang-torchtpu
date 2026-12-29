@@ -173,7 +173,7 @@ def disagg(*, mode="decode", decode_radix=True, retraction_backup=None):
 
 def memory(**overrides):
     fields = dict(
-        hicache_io_backend="raiden",
+        hicache_io_backend="tpu-sync",
         hicache_host_memory_mode="cache",
         hicache_storage_backend=None,
         hicache_size=0,

@@ -117,7 +117,7 @@ class _Group:
 
 def _make_controller(anchor, swa, draft):
     controller = object.__new__(TpuDMAHybridCacheController)
-    controller.io_backend = "raiden"
+    controller.io_backend = "tpu-sync"
     controller.mem_pool_host = _Group(anchor, [swa, draft])
     controller.layer_done_counter = BatchDoneCounter()
     controller.write_queue = []

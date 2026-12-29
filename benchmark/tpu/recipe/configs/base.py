@@ -96,7 +96,7 @@ def pd_singlehost_role_configs(
     common = deepcopy(config)
     common["server_args"].update(
         host="0.0.0.0",
-        disaggregation_transfer_backend="raiden",
+        disaggregation_transfer_backend="tpu-sync",
     )
     common["runtime_env"].update(
         SGLANG_RAIDEN_KV_PORT=os.environ.get("SGLANG_RAIDEN_KV_PORT", "31000"),

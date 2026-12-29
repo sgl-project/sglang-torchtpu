@@ -28,8 +28,8 @@ BOOTSTRAP_PORT=${BOOTSTRAP_PORT:-8998}
 PYTHON=${PYTHON:-python3}
 HOST=0.0.0.0
 
-# Advertise this pod's cluster IP for the bootstrap server + KV ZMQ sockets;
-# the decode pod must be able to reach it. (hostname -i may list several; take 1.)
+# Advertise this pod's cluster IP for the bootstrap server + tpu-sync KV
+# control sockets; the decode pod must be able to reach it. (hostname -i may list several; take 1.)
 export SGLANG_HOST_IP=${SGLANG_HOST_IP:-$(hostname -i | awk '{print $1}')}
 
 # Multi-node tensor parallelism — only needed when a single engine spans more
@@ -58,7 +58,7 @@ export TPU_COMPILE_BS=${TPU_COMPILE_BS:-}
 export TPU_COMPILE_TOKENS=${TPU_COMPILE_TOKENS:-}
 export EXTRA_ARGS="--ep-size $EP_SIZE \
     --disaggregation-mode prefill \
-    --disaggregation-transfer-backend tpu \
+    --disaggregation-transfer-backend tpu-sync \
     --disaggregation-bootstrap-port $BOOTSTRAP_PORT \
     $MN_ARGS ${EXTRA_ARGS:-}"
 

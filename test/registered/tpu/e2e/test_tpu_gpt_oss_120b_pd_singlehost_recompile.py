@@ -59,7 +59,7 @@ PREFILL_LOG = "/tmp/pd_singlehost_recompile_prefill.log"
 DECODE_LOG = "/tmp/pd_singlehost_recompile_decode.log"
 LAUNCH_CONFIG_MODULE = "recipe/configs/gpt_oss_120b/pd_singlehost.py"
 
-DISAGG_TRANSFER_BACKEND = "raiden"
+DISAGG_TRANSFER_BACKEND = "tpu-sync"
 
 
 def resolve_model_path(env: Mapping[str, str] | None = None) -> str:

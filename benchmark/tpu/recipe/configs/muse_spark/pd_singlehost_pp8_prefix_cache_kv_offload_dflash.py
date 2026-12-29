@@ -34,7 +34,7 @@ _COMMON_ARGS = {
     "speculative_algorithm": "DFLASH",
     "speculative_draft_model_path": DRAFT_MODEL,
     "speculative_num_draft_tokens": 8,
-    "disaggregation_transfer_backend": "raiden",
+    "disaggregation_transfer_backend": "tpu-sync",
     "enable_cache_report": True,
     "enable_metrics": True,
     "skip_server_warmup": True,
@@ -64,7 +64,7 @@ PREFILL_CONFIG["server_args"].update(
     # token stays live without stalling the KV offload probe's eviction chunks.
     swa_full_tokens_ratio=1.0,
     enable_hierarchical_cache=True,
-    hicache_io_backend="raiden",
+    hicache_io_backend="tpu-sync",
     hicache_mem_layout="page_first_fused",
     hicache_write_policy="write_through",
     hicache_ratio=3,

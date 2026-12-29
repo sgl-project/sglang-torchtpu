@@ -1317,7 +1317,7 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
             with self.subTest(mode=mode):
                 args = self._args(
                     disaggregation_mode=mode,
-                    disaggregation_transfer_backend="raiden",
+                    disaggregation_transfer_backend="tpu-sync",
                     disaggregation_enable_kv_checksum=True,
                 )
                 with self.assertRaisesRegex(
@@ -1330,7 +1330,7 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
         self._apply(
             self._args(
                 disaggregation_mode="prefill",
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 disaggregation_enable_kv_checksum=False,
             )
         )

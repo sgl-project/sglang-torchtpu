@@ -247,8 +247,8 @@ class TestPdDecodeFenceInstall(CustomTestCase):
                 scheduler = _scheduler(disaggregation_mode=mode, **overrides)
                 enter_scope(self, _uses_dma_hicache())
                 with (
-                    get_context().override_server_args(hicache_io_backend="raiden"),
-                    self.assertRaisesRegex(ValueError, "--hicache-io-backend raiden"),
+                    get_context().override_server_args(hicache_io_backend="tpu-sync"),
+                    self.assertRaisesRegex(ValueError, "--hicache-io-backend tpu-sync"),
                 ):
                     scheduler.maybe_init_kv_free_fence()
                 self.assertIsNone(scheduler.kv_free_fence)

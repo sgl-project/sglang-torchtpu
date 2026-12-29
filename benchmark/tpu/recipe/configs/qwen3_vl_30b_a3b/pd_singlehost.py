@@ -65,7 +65,7 @@ _COMMON_CONFIG = {
         "sampling_backend": "pytorch",
         # A disaggregated engine's warmup request needs its peer and the router.
         "skip_server_warmup": True,
-        "disaggregation_transfer_backend": "raiden",
+        "disaggregation_transfer_backend": "tpu-sync",
     },
     "runtime_envs": {
         **_FP8_BASE_CONFIG["runtime_env"],
