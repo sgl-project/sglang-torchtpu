@@ -303,6 +303,18 @@ class TpuEnvs:
     # or whose output raises when waited on, is redone unit by unit and ends
     # batching for the process. 0 or 1: one unit a call.
     SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH = EnvInt(0)
+    # MiniMax-H3-Image VAE tiled encode on TPU (multimodal_gen/minimax_h3/image_vae.py
+    # and multimodal_gen/hooks.py), off by default; taken by requests whose
+    # quality tier allows "lossless" ("exact" keeps rank-0-only stock encode).
+    # Scopes parallel_tiling=True to the visual encoding stage so every replica
+    # rank encodes its share of reference-image tiles, batches and compiles each
+    # rank's local encoder calls, and assembles latent tiles a row at a time.
+    # Moves rounding (batching/compile); eager again if a compiled call raises.
+    SGLANG_TPU_ENABLE_H3_IMAGE_VAE_PARALLEL_ENCODE = EnvBool(False)
+    # Padded tile-batch size (tiles * batch) per compiled encoder call when
+    # SGLANG_TPU_ENABLE_H3_IMAGE_VAE_PARALLEL_ENCODE is set (capped to 1 when
+    # decoder_tile_batch is 1 in memory mode). 0 or 1: one tile per call.
+    SGLANG_TPU_OPT_H3_IMAGE_VAE_ENCODE_BATCH = EnvInt(8)
     # Qwen-Image 2.1: the target attention's prefix and target steps on kernels
     # with a lazily moved softmax offset (multimodal_gen/qwen_image21_lazy_attention.py).
     # Not bit-identical to the running-max ring steps of tpu_splash_attn.py

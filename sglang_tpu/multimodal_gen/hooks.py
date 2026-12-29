@@ -72,6 +72,18 @@ H3_VAE_HOOKS = [
     ),
 ]
 
+# (target, function of minimax_h3/image_vae.py, hook type) with parallel image
+# VAE tiled encode (SGLANG_TPU_ENABLE_H3_IMAGE_VAE_PARALLEL_ENCODE): scopes
+# parallel_tiling=True to the visual encoding stage on "lossless" requests so
+# every replica rank enters tiled_encode together.
+H3_IMAGE_VAE_ENCODE_HOOKS = [
+    (
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.visual_encoding.MiniMaxH3VisualEncodingStage.forward",
+        "parallel_encode_stage",
+        HookType.AROUND,
+    ),
+]
+
 _WAN_DIT = "sglang.multimodal_gen.runtime.models.dits.wanvideo.WanTransformer3DModel"
 # (target, function of wan/megakernel/hook.py, hook type): the Wan2.2 DiT
 # megakernel, with SGLANG_TPU_ENABLE_WAN_MEGAKERNEL.
@@ -137,6 +149,11 @@ def register() -> None:
 
         for target, name, hook_type in H3_VAE_HOOKS:
             HookRegistry.register(target, getattr(vae_opt, name), hook_type)
+    if envs.SGLANG_TPU_ENABLE_H3_IMAGE_VAE_PARALLEL_ENCODE.get():
+        from sglang_tpu.multimodal_gen.minimax_h3 import image_vae
+
+        for target, name, hook_type in H3_IMAGE_VAE_ENCODE_HOOKS:
+            HookRegistry.register(target, getattr(image_vae, name), hook_type)
     if envs.SGLANG_TPU_ENABLE_WAN_MEGAKERNEL.get():
         for target, name, hook_type in WAN_MEGAKERNEL_HOOKS:
             HookRegistry.register(target, _wan_megakernel(name), hook_type)
