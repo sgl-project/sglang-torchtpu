@@ -49,10 +49,10 @@ from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
 from sglang_tpu.mamba_pool import TpuMambaPool
 from sglang_tpu.unified_dsa_kda_ops import (
-    gather_page_planes,
     gather_page_rows,
-    scatter_page_planes,
+    gather_page_words,
     scatter_page_rows,
+    scatter_page_words,
 )
 
 logger = logging.getLogger(__name__)
@@ -160,29 +160,20 @@ def build_unit_layout(
     )
 
 
-# A KDA word's four bytes sit on the page row's size-4 axis (dim -2): byte j of
-# word (a, c) is row element (a, j, c). The copy kernels move each byte plane
-# into its own dense [A, C] slab, so the shifts and the same-width bitcast run
-# on plainly tiled arrays; a size-4 minor axis would make XLA pad and relayout.
+# A KDA float32 word lives in a page row's (4, C) uint8 tile: byte j of word
+# (a, c) is row element (a, j, c), the order Mosaic packs a uint8 tile into
+# int32. The copy kernels read and write rows as int32 words, so no byte
+# shuffling runs in XLA (a size-4 minor axis there pads into a relayout).
 
 
-def _words_from_planes(planes: torch.Tensor) -> torch.Tensor:
-    """uint8 byte planes [n, 4, A, C] -> float32 words [n, A, C]."""
-    p = planes.to(torch.int32)
-    words = p[:, 0] | (p[:, 1] << 8) | (p[:, 2] << 16) | (p[:, 3] << 24)
-    return words.view(torch.float32)
-
-
-def _planes_from_words(words: torch.Tensor, row_shape) -> torch.Tensor:
-    """float32 [n, w] -> uint8 byte planes [n, 4, A, C] of page rows shaped
+def _page_words(words: torch.Tensor, row_shape) -> torch.Tensor:
+    """float32 [n, w] -> int32 [n, A, C] words of page rows shaped
     ``row_shape`` ([A, 4, C]), zero-padded."""
     word_shape = (row_shape[0], row_shape[-1])
     capacity = math.prod(word_shape)
     if words.shape[-1] != capacity:
         words = torch.nn.functional.pad(words, (0, capacity - words.shape[-1]))
-    w = words.reshape(words.shape[0], *word_shape).contiguous().view(torch.int32)
-    planes = [((w >> (8 * j)) & 255).to(torch.uint8) for j in range(4)]
-    return torch.stack(planes, dim=1)
+    return words.reshape(words.shape[0], *word_shape).contiguous().view(torch.int32)
 
 
 def _take_words(words: torch.Tensor, count: int) -> torch.Tensor:
@@ -401,9 +392,9 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
             nope, index = self._buffers(buf)
             k = len(cols)
             pages = units[:, cols[0] : cols[0] + k].reshape(-1)
-            rec = _words_from_planes(gather_page_planes(nope, pages))
+            rec = gather_page_words(nope, pages).view(torch.float32)
             rec = _take_words(rec, d_k * d_v).reshape(b, k, d_k, d_v)
-            conv = _words_from_planes(gather_page_planes(index, pages))
+            conv = gather_page_words(index, pages).view(torch.float32)
             conv = _take_words(conv, chunk_words).reshape(b, k, chunk_words)
             if tuple(heads) == tuple(range(n_v)):
                 whole = (conv, rec)
@@ -443,10 +434,10 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
             else:
                 rec_h = torch.cat([rec[:, h : h + 1] for h in heads], dim=1)
                 conv_h = torch.cat([conv[:, h : h + 1] for h in heads], dim=1)
-            planes = _planes_from_words(rec_h.reshape(b * k, -1), nope.shape[1:])
-            scatter_page_planes(nope, pages, planes)
-            planes = _planes_from_words(conv_h.reshape(b * k, -1), index.shape[1:])
-            scatter_page_planes(index, pages, planes)
+            words = _page_words(rec_h.reshape(b * k, -1), nope.shape[1:])
+            scatter_page_words(nope, pages, words)
+            words = _page_words(conv_h.reshape(b * k, -1), index.shape[1:])
+            scatter_page_words(index, pages, words)
 
     # -- slot copies (radix copy-on-write) --
 
