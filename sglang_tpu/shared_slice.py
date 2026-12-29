@@ -92,7 +92,11 @@ def _host_width(shared: SharedSlice) -> int:
     hosts = [h for h in os.environ.get("TPU_WORKER_HOSTNAMES", "").split(",") if h]
     width = int(os.environ.get("TORCH_TPU_DEVICES_PER_HOST", 8))
     if len(hosts) > 1:
-        if width <= 0 or len(hosts) * width != shared.size:
+        if (
+            width <= 0
+            or len(hosts) * width != shared.size
+            or len(set(hosts)) != len(hosts)
+        ):
             raise ValueError("TPU_WORKER_HOSTNAMES must describe the full shared slice")
         return width
     if shared.size <= 0 or shared.size > width:
@@ -130,9 +134,31 @@ def validate_multi_engine_launch(cfg) -> None:
     # mesh would wait for stages that are still waiting for their input.
     if pp_size > 1 and tp_size > 1:
         raise ValueError("Shared-slice pipeline stages require TP1")
-    if _host_width(shared) < shared.size:
+    width = _host_width(shared)
+    size = pp_size * tp_size
+    start = shared.rank_offset
+    # Engine ranks are contiguous and split evenly by the launcher. A partial
+    # host must stay on one node; a spanning engine must own whole hosts.
+    if (
+        start < 0
+        or size <= 0
+        or start + size > shared.size
+        or not 0 <= cfg.node_rank < cfg.nnodes
+        or (cfg.nnodes == 1 and start % width + size > width)
+        or (cfg.nnodes > 1 and (start % width or size != width * cfg.nnodes))
+    ):
+        raise ValueError(
+            f"Engine ranks [{start}, {start + size}) do not fit --nnodes={cfg.nnodes} "
+            f"with {width} devices per host"
+        )
+    if width < shared.size:
         # _prepare_tpu_env rebuilds the endpoints from the ordered host list.
         validate_shared_slice_topology(shared.size)
+        expected_host = start // width + cfg.node_rank
+        if os.environ.get("TPU_WORKER_ID") != str(expected_host):
+            raise ValueError(
+                f"Engine node {cfg.node_rank} must run on TPU_WORKER_ID={expected_host}"
+            )
     else:
         addresses = os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES", "").split(",")
         if (

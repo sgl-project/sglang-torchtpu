@@ -431,6 +431,33 @@ class TestMultiEngineSlice(CustomTestCase):
                     )
         self.assertEqual(bindings, list(range(8)))
 
+    def test_engine_rank_ranges_must_match_physical_hosts(self):
+        with patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_SHARED_SLICE_MULTI_ENGINE": "1",
+                "TPU_WORKER_HOSTNAMES": "host0,host1",
+                "TORCH_TPU_DEVICES_PER_HOST": "8",
+                "TORCH_TPU_TOPOLOGY": "2,2,2,2",
+            },
+            clear=True,
+        ):
+            for host in (0, 1):
+                os.environ["TPU_WORKER_ID"] = str(host)
+                os.environ[shared_slice.ENV_VAR] = f"{8 * host},16,h:1234"
+                _validate_launch(1, 8)
+                # Splitting each TP8 over both hosts would bind both engines
+                # to the same four devices on each host.
+                with self.assertRaisesRegex(ValueError, "nnodes"):
+                    _validate_launch(1, 8, nnodes=2, node_rank=host)
+                os.environ[shared_slice.ENV_VAR] = "0,16,h:1234"
+                _validate_launch(1, 16, nnodes=2, node_rank=host)
+                with self.assertRaisesRegex(ValueError, "TPU_WORKER_ID"):
+                    _validate_launch(1, 16, nnodes=2, node_rank=1 - host)
+            os.environ[shared_slice.ENV_VAR] = "6,16,h:1234"
+            with self.assertRaisesRegex(ValueError, "nnodes"):
+                _validate_launch(1, 4)
+
     @parameterized.expand(
         [
             ("device_grid", {"TORCH_TPU_TOPOLOGY": "2,2,2,2"}),
