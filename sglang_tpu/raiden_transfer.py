@@ -137,6 +137,32 @@ def host_control_port_candidates():
         yield get_free_port()
 
 
+def _sort_page_pairs(
+    src_pages: List[int], dst_pages: List[int]
+) -> tuple[List[int], List[int]]:
+    """Sort ``(src_pages, dst_pages)`` pairs together by ascending source page ID.
+
+    Preserves the exact elementwise mapping ``dst[i] <- src[i]`` while bringing
+    any ``(s, d)`` and ``(s + 1, d + 1)`` entries next to each other so the DMA
+    engine coalesces contiguous source-and-destination runs into bulk transfers.
+
+    Args:
+        src_pages: Source page IDs (in pages), one entry per transferred page.
+        dst_pages: Destination page IDs (in pages), aligned with ``src_pages``.
+
+    Returns:
+        ``(sorted_src, sorted_dst)`` lists of equal length. When ``src_pages``
+        is already strictly ascending, returns the original lists untouched.
+    """
+    n = len(src_pages)
+    if n <= 1:
+        return src_pages, dst_pages
+    if all(src_pages[i] < src_pages[i + 1] for i in range(n - 1)):
+        return src_pages, dst_pages
+    pairs = sorted(zip(src_pages, dst_pages))
+    return [src for src, _ in pairs], [dst for _, dst in pairs]
+
+
 class RaidenKVTransfer:
     """Owns a raiden ``KVCacheManager`` over a TPU pool's page-major tensors and
     issues page-granular D2H / H2D transfers.
@@ -192,11 +218,17 @@ class RaidenKVTransfer:
         os.environ["RAIDEN_ENABLE_ASYNC_DISPATCH"] = "1"
 
         def build(control_port: int):
+            # Local HiCache H2D/D2H KVCacheManager uses the full Raiden
+            # transfer parallelism, decoupled from host-to-host RDMA pulls in
+            # start_read() which consult _transfer_parallelism().
+            local_parallelism = max(
+                1, int(envs.SGLANG_TPU_RAIDEN_TRANSFER_PARALLELISM.get())
+            )
             return KVCacheManager(
                 self._device_tensors,
                 local_control_port=control_port,
                 host_blocks_to_allocate=num_host_pages,
-                parallelism=_transfer_parallelism(),
+                parallelism=local_parallelism,
                 timeout_s=float(envs.SGLANG_RAIDEN_CHUNK_TRANSFER_TIMEOUT_S.get()),
                 unsafe_skip_buffer_lock=True,
             )
@@ -250,6 +282,9 @@ class RaidenKVTransfer:
         # raiden reads an empty page list as the whole layer buffer.
         if n == 0 or self._mgr is None:
             return NOOP_EVENT
+        device_page_ids, host_page_ids = _sort_page_pairs(
+            device_page_ids, host_page_ids
+        )
         fut = self._mgr.d2h(device_page_ids, host_page_ids, [1] * n)
         return RaidenFutureEvent(fut)
 
@@ -261,6 +296,9 @@ class RaidenKVTransfer:
         assert n == len(device_page_ids)
         if n == 0 or self._mgr is None:
             return NOOP_EVENT
+        host_page_ids, device_page_ids = _sort_page_pairs(
+            host_page_ids, device_page_ids
+        )
         fut = self._mgr.h2d(host_page_ids, device_page_ids, [1] * n)
         return RaidenFutureEvent(fut)
 

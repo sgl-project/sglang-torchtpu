@@ -22,11 +22,14 @@ from __future__ import annotations
 import functools
 import logging
 import weakref
-from typing import Any, Callable, List, Optional
+from collections import deque
+from typing import Any, Callable, Deque, List, Optional
 
 import torch
 
 from sglang.srt.managers.cache_controller import BatchDoneCounter, HiCacheAck
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     CacheOperation,
@@ -64,6 +67,12 @@ def _check_kv_page_pool(name: PoolName) -> None:
         raise NotImplementedError(
             f"The TPU hybrid HiCache path does not offload the {name.value} pool."
         )
+
+
+# Maximum deterministic pre-eviction passes before a load allocation when a
+# first eviction pass frees a mix of held and unheld pages. Each pass stops
+# immediately if no additional unheld capacity is gained.
+_MAX_PRE_EVICT_PASSES = 4
 
 
 class BatchGateCounter(BatchDoneCounter):
@@ -114,6 +123,33 @@ class _FencedDeviceToHostEngine(L2TransferEngine):
         )
 
 
+class _DeferredWriteEvent:
+    """Completion of a write-through D2H held until H2D loads enter the FIFO.
+
+    Used when no ``KVFreeFence`` is attached; fenced controllers defer through
+    ``KVFreeFence.set_defer_after_callbacks`` instead.
+    """
+
+    def __init__(self, issue: Callable[[], TransferEvent]) -> None:
+        self._issue = issue
+        self._event: Optional[TransferEvent] = None
+        self.issued = False
+
+    def issue(self) -> None:
+        if not self.issued:
+            self.issued = True
+            self._event = self._issue()
+
+    def query(self) -> bool:
+        return self._event is not None and self._event.query()
+
+    def synchronize(self) -> None:
+        if not self.issued:
+            self.issue()
+        assert self._event is not None
+        self._event.synchronize()
+
+
 class TpuDMAHybridCacheController(HybridCacheController):
     """Hybrid (multi-pool) HiCache controller whose transfers go through a
     TPU DMA backend, one all-layer call per pool entry."""
@@ -124,9 +160,17 @@ class TpuDMAHybridCacheController(HybridCacheController):
     # DRAM, set once the P/D manager exists; None without it. See
     # disaggregation/decode_dram_offload/dram_offload_hooks.py.
     decode_dram_extension: Optional[Any] = None
+    # Class-level defaults keep ``object.__new__(TpuDMAHybridCacheController)``
+    # unit tests working without calling ``__init__``.
+    _tree_cache_ref: Optional[weakref.ReferenceType[Any]] = None
+    _defer_writes: bool = False
+    _pending_writes: Optional[Deque[_DeferredWriteEvent]] = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._tree_cache_ref = None
+        self._defer_writes = False
+        self._pending_writes = deque()
         for entry in self.mem_pool_host.entries:
             _check_kv_page_pool(entry.name)
             if entry.name != PoolName.SWA:
@@ -190,10 +234,204 @@ class TpuDMAHybridCacheController(HybridCacheController):
 
     # ----- lifecycle ---------------------------------------------------------
 
+    def attach_tree_cache(self, tree_cache: Any) -> None:
+        """Bind a weak reference to the owning ``UnifiedRadixCache`` for
+        deterministic unheld-page pre-eviction before ``load()`` allocates."""
+        self._tree_cache_ref = weakref.ref(tree_cache)
+
+    def set_defer_writes(self, defer: bool) -> None:
+        """Hold unfenced D2H writes until ``flush_deferred_writes()`` runs."""
+        self._defer_writes = defer
+        if not defer:
+            self.flush_deferred_writes()
+
+    def flush_deferred_writes(self) -> None:
+        """Submit every unfenced D2H write queued while deferral was active."""
+        pending = self._pending_writes
+        if not pending:
+            return
+        while pending:
+            pending.popleft().issue()
+
+    def _pre_evict_draft_swa_sidecar(
+        self,
+        *,
+        fence: KVFreeFence,
+        tree_cache: Any,
+        swa_tokens: int,
+    ) -> None:
+        """Iteratively pre-evict unheld DRAFT_SWA sidecar pages when held
+        sidecar pages could force ``sidecar.allocator._ensure_free_pages()`` to
+        stall inside ``KVFreeFence.wait_until()``."""
+        if swa_tokens <= 0:
+            return
+        sidecar = getattr(self.mem_pool_device_allocator, "draft_swa_sidecar", None)
+        sc_alloc = getattr(sidecar, "allocator", None)
+        if not isinstance(sc_alloc, TpuPagedTokenToKVPoolAllocator):
+            return
+        reclaim_fn = getattr(
+            self.mem_pool_device_allocator, "_reclaim_draft_swa_sidecar", None
+        )
+        for _ in range(_MAX_PRE_EVICT_PASSES):
+            pot_held_tokens = fence.potential_held_pages(sc_alloc) * sc_alloc.page_size
+            if pot_held_tokens <= 0:
+                return
+            est_unheld = max(0, sc_alloc.available_size() - pot_held_tokens)
+            shortfall = max(0, swa_tokens - est_unheld)
+            if shortfall <= 0:
+                return
+            if reclaim_fn is not None:
+                need_pages = (
+                    swa_tokens + pot_held_tokens + sc_alloc.page_size - 1
+                ) // sc_alloc.page_size
+                reclaim_fn(tree_cache, need_pages)
+            else:
+                tree_cache.evict(
+                    EvictParams(
+                        num_tokens=0,
+                        window_num_tokens={BaseSWAKVPool.WINDOW_SUB_POOL: shortfall},
+                    )
+                )
+            after_pot_held = fence.potential_held_pages(sc_alloc) * sc_alloc.page_size
+            after_unheld = max(0, sc_alloc.available_size() - after_pot_held)
+            if after_unheld <= est_unheld:
+                return
+
+    def _pre_evict_unheld_for_load(
+        self,
+        *,
+        full_tokens: int,
+        extra_pools: Optional[list[PoolTransfer]],
+    ) -> None:
+        """Pre-evict old unheld radix pages when potentially held pages could
+        force ``KVFreeFence.wait_for_in_flight()`` to stall on a device sync.
+
+        Args:
+            full_tokens: Full-attention token count to allocate on device
+                (0 when the caller pre-supplied ``device_indices``).
+            extra_pools: Optional sidecar pool transfers (such as SWA) whose
+                ``device_indices`` will be allocated inside ``super().load()``.
+
+        Uses only ``available_size()`` and ``KVFreeFence.potential_held_*()``
+        (both strictly lockstep across TP and PP ranks, never local
+        ``copy_done.query()`` state). Runs up to ``_MAX_PRE_EVICT_PASSES``
+        bounded passes when an eviction frees a mix of held and unheld pages,
+        stopping immediately once the shortfall is met or no unheld progress is
+        made. Skips ``write_back`` so pre-eviction never triggers a blocking
+        host backup.
+        """
+        fence = self.kv_free_fence
+        if fence is None or self.write_policy == "write_back":
+            return
+        tree_cache = (
+            self._tree_cache_ref() if self._tree_cache_ref is not None else None
+        )
+        if tree_cache is None:
+            return
+
+        full_alloc = getattr(
+            self.mem_pool_device_allocator,
+            "full_attn_allocator",
+            self.mem_pool_device_allocator,
+        )
+        swa_alloc = getattr(self.mem_pool_device_allocator, "swa_attn_allocator", None)
+        swa_tokens = sum(
+            transfer.host_indices.numel()
+            for transfer in (extra_pools or ())
+            if transfer.name == PoolName.SWA
+            and transfer.device_indices is None
+            and transfer.host_indices is not None
+        )
+
+        # Reclaim held DRAFT_SWA sidecar shortfall first: evicting sidecar SWA
+        # nodes also frees their paired shared SWA pages in the unified pool.
+        self._pre_evict_draft_swa_sidecar(
+            fence=fence, tree_cache=tree_cache, swa_tokens=swa_tokens
+        )
+
+        # Unified shared-page allocator: Full and SWA share one physical page
+        # store and one held-page queue.
+        if (
+            isinstance(full_alloc, TpuPagedTokenToKVPoolAllocator)
+            and isinstance(swa_alloc, TpuPagedTokenToKVPoolAllocator)
+            and full_alloc.held_pages is swa_alloc.held_pages
+            and hasattr(full_alloc, "_page_store")
+        ):
+            full_pages = full_tokens // full_alloc.page_size
+            swa_pages_per_id = getattr(swa_alloc, "_pages_per_id", 1)
+            swa_phys = (swa_tokens // swa_alloc.page_size) * swa_pages_per_id
+            need_phys = full_pages + swa_phys
+            if need_phys <= 0:
+                return
+            for _ in range(_MAX_PRE_EVICT_PASSES):
+                pot_held_phys = fence.potential_held_physical_pages(full_alloc)
+                if pot_held_phys <= 0:
+                    return
+                avail_phys = full_alloc._page_store.num_free_pages()
+                est_unheld_phys = max(0, avail_phys - pot_held_phys)
+                shortfall_phys = max(0, need_phys - est_unheld_phys)
+                if shortfall_phys <= 0:
+                    return
+                tree_cache.evict(
+                    EvictParams(num_tokens=shortfall_phys * full_alloc.page_size)
+                )
+                after_pot_held = fence.potential_held_physical_pages(full_alloc)
+                after_unheld_phys = max(
+                    0, full_alloc._page_store.num_free_pages() - after_pot_held
+                )
+                if after_unheld_phys <= est_unheld_phys:
+                    return
+            return
+
+        def _shortfalls() -> tuple[int, int, int, int]:
+            full_unheld = 0
+            full_short = 0
+            if full_tokens > 0 and isinstance(
+                full_alloc, TpuPagedTokenToKVPoolAllocator
+            ):
+                pot_held_tokens = (
+                    fence.potential_held_pages(full_alloc) * full_alloc.page_size
+                )
+                if pot_held_tokens > 0:
+                    full_unheld = max(0, full_alloc.available_size() - pot_held_tokens)
+                    full_short = max(0, full_tokens - full_unheld)
+
+            swa_unheld = 0
+            swa_short = 0
+            if swa_tokens > 0 and isinstance(swa_alloc, TpuPagedTokenToKVPoolAllocator):
+                pot_held_tokens = (
+                    fence.potential_held_pages(swa_alloc) * swa_alloc.page_size
+                )
+                if pot_held_tokens > 0:
+                    swa_unheld = max(0, swa_alloc.available_size() - pot_held_tokens)
+                    swa_short = max(0, swa_tokens - swa_unheld)
+
+            return full_unheld, full_short, swa_unheld, swa_short
+
+        for _ in range(_MAX_PRE_EVICT_PASSES):
+            full_unheld, full_shortfall, swa_unheld, swa_shortfall = _shortfalls()
+            if full_shortfall <= 0 and swa_shortfall <= 0:
+                return
+            window_shortfalls: dict[str, int] = {}
+            if swa_shortfall > 0:
+                window_shortfalls[BaseSWAKVPool.WINDOW_SUB_POOL] = swa_shortfall
+            tree_cache.evict(
+                EvictParams(
+                    num_tokens=full_shortfall,
+                    window_num_tokens=window_shortfalls,
+                )
+            )
+            after_full_unheld, _, after_swa_unheld, _ = _shortfalls()
+            full_progressed = full_shortfall > 0 and after_full_unheld > full_unheld
+            swa_progressed = swa_shortfall > 0 and after_swa_unheld > swa_unheld
+            if not (full_progressed or swa_progressed):
+                return
+
     def reset(self):
         # Drain outstanding DMAs before the base clears the ack queues and the
         # cache frees pages: a page the engine is still copying must not return to
         # a free list mid-DMA.
+        self.flush_deferred_writes()
         for ack in list(self.ack_write_queue) + list(self.ack_load_queue):
             ack.finish_event.synchronize()
         self.layer_done_counter.reset()
@@ -218,6 +456,10 @@ class TpuDMAHybridCacheController(HybridCacheController):
         anchor_indices: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         assert_not_forward_write_target(self.mem_pool_device_allocator)
+        self._pre_evict_unheld_for_load(
+            full_tokens=host_indices.numel() if device_indices is None else 0,
+            extra_pools=extra_pools,
+        )
         full_allocator = getattr(
             self.mem_pool_device_allocator,
             "full_attn_allocator",
@@ -421,10 +663,18 @@ class TpuDMAHybridCacheController(HybridCacheController):
         op = CacheOperation.merge_ops(self.write_queue)
         self.write_queue.clear()
 
-        finish_event = deferred_dma_read(
-            self.kv_free_fence,
-            lambda: CombinedFutureEvent(self._issue_pool_dmas(op, load=False)),
-        )
+        def issue() -> CombinedFutureEvent:
+            return CombinedFutureEvent(self._issue_pool_dmas(op, load=False))
+
+        if self.kv_free_fence is not None:
+            finish_event = deferred_dma_read(self.kv_free_fence, issue)
+        elif self._defer_writes:
+            finish_event = _DeferredWriteEvent(issue)
+            if self._pending_writes is None:
+                self._pending_writes = deque()
+            self._pending_writes.append(finish_event)
+        else:
+            finish_event = issue()
         self.ack_write_queue.append(
             HiCacheAck(
                 start_event=NOOP_EVENT,
