@@ -2876,6 +2876,7 @@ class TpuDeltaReceiver:
         prof = _env_flag("TPU_DELTA_PROF")
         drop_mid_sync = _env_flag("TPU_DELTA_DROP_MID_SYNC")
         batch_ag = _env_flag("TPU_DELTA_BATCH_AG")
+        packed_prefetch = load_chunk is not None and bool(self._packed_gather_map)
         prof_stats: dict[str, float] | None = (
             {
                 "gather_h2d_s": 0.0,
@@ -3064,6 +3065,7 @@ class TpuDeltaReceiver:
                             h2d_chunk_bytes,
                             load_chunk is not None,
                             bool(local_dirty_names),
+                            (batch_ag, packed_prefetch),
                         ),
                     )
                 except BaseException:
@@ -3080,6 +3082,13 @@ class TpuDeltaReceiver:
                         f"h2d_chunk_bytes={chunk_bytes_set}, has_load_chunk={load_chunk_flags}"
                     )
                 agreed_gather_names = sorted({n for s in per_rank_state for n in s[0]})
+                # Batching changes device collective shapes. Packed prefetch adds a CPU collective.
+                gather_modes = {s[4] for s in per_rank_state}
+                if agreed_gather_names and len(gather_modes) != 1:
+                    raise ValueError(
+                        "TP ranks disagreed on tpu_delta.install gather settings: "
+                        f"(batch_ag, packed_prefetch)={sorted(gather_modes)}"
+                    )
                 any_local = any(s[3] for s in per_rank_state)
             else:
                 if local_error is not None:
@@ -3244,7 +3253,7 @@ class TpuDeltaReceiver:
                 inline_gather = gather_chunks if any_local else gather_chunks[:-1]
                 prefetched_gather_slabs: dict[torch.dtype, torch.Tensor] = {}
                 try:
-                    if gather_chunks and self._packed_gather_map:
+                    if gather_chunks and packed_prefetch:
                         prefetch_error: BaseException | None = None
                         try:
                             prefetched_gather_slabs = self._prefetch_gather_slabs(

@@ -1585,14 +1585,25 @@ class TestTpuDeltaReceiver(CustomTestCase):
             create_receiver.assert_not_called()
             self.assertIs(ctx.state[key], previous)
 
-    def test_multi_chunk_gather_load_failure_exits_in_lockstep(self) -> None:
+    def _run_multichunk_workers(self, mismatched_flag: str | None = None):
         stream_id = uuid.uuid4().hex
         with tempfile.NamedTemporaryFile(delete=False) as init_file:
             init_path = init_file.name
         self.addCleanup(lambda: os.path.exists(init_path) and os.unlink(init_path))
-        results = self._run_tp_workers(
-            _tp_delta_multichunk_fail_worker, init_path, stream_id
+        return self._run_tp_workers(
+            _tp_delta_multichunk_fail_worker, init_path, stream_id, mismatched_flag
         )
+
+    @parameterized.expand([("TPU_DELTA_BATCH_AG",), ("TPU_DELTA_PACKED_NONEXPERT",)])
+    def test_tp_rejects_mismatched_gather_settings(self, flag: str) -> None:
+        results = self._run_multichunk_workers(flag)
+        for rank, info in results.items():
+            self.assertIsNone(info["error"], f"rank {rank}: {info['error']}")
+            self.assertTrue(info["failed_cleanly"])
+            self.assertIsNone(info["committed_version"])
+
+    def test_multi_chunk_gather_load_failure_exits_in_lockstep(self) -> None:
+        results = self._run_multichunk_workers()
         for r in (0, 1):
             self.assertIsNone(results[r]["error"], f"rank {r}: {results[r]['error']}")
             self.assertTrue(results[r]["failed_cleanly"])
@@ -2944,7 +2955,12 @@ def _tp_delta_gloo_worker(
 
 
 def _tp_delta_multichunk_fail_worker(
-    rank: int, ready, init_path: str, stream_id: str, out_q: Any
+    rank: int,
+    ready,
+    init_path: str,
+    stream_id: str,
+    mismatched_flag: str | None,
+    out_q: Any,
 ) -> None:
     import torch.distributed as dist
 
@@ -2963,6 +2979,8 @@ def _tp_delta_multichunk_fail_worker(
             world_size=2,
         )
         pg = dist.group.WORLD
+        if mismatched_flag:
+            os.environ[mismatched_flag] = str(rank)
         shapes = {
             "model.layers.0.w.weight": [256, 2048],
             "model.layers.1.w.weight": [256, 2048],
@@ -3032,6 +3050,20 @@ def _tp_delta_multichunk_fail_worker(
                     sender_rank=0,
                     shard_count=len(sent_names),
                 )
+            if mismatched_flag:
+                # Keep both large tensors in one chunk so batching would change the gather shape.
+                with patch.object(receiver, "_gather_chunk") as gather:
+                    try:
+                        receiver.install(
+                            target_version=tv, timeout_s=5.0, load_chunk=lambda _: None
+                        )
+                    except ValueError as exc:
+                        info["failed_cleanly"] = (
+                            "disagreed on tpu_delta.install gather settings" in str(exc)
+                        )
+                    gather.assert_not_called()
+                info["committed_version"] = receiver.committed_version
+                return
             receiver.install(
                 target_version=tv,
                 timeout_s=5.0,
