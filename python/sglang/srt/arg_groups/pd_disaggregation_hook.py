@@ -95,10 +95,10 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             cfg.disaggregation_transfer_backend
             not in DISAGG_DCP_TRANSFER_BACKEND_CHOICES
         ):
+            supported = ", ".join(DISAGG_DCP_TRANSFER_BACKEND_CHOICES)
             raise ValueError(
-                "PD decode DCP requires --disaggregation-transfer-backend "
-                "mooncake, nixl, mori, ascend, raiden, or fake for synthetic benchmarking, got "
-                f"{cfg.disaggregation_transfer_backend!r}."
+                "PD decode DCP requires --disaggregation-transfer-backend to be one of "
+                f"{supported}, got {cfg.disaggregation_transfer_backend!r}."
             )
 
     if cfg.disaggregation_mode == "decode":

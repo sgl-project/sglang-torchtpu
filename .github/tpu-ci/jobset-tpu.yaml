@@ -270,5 +270,3 @@ ${WEIGHTS_VOLUME}
                     - name: tmp
                       mountPath: /tmp
 ${WEIGHTS_MOUNT}
-                  securityContext:
-                    privileged: true

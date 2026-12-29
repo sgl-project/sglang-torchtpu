@@ -2528,6 +2528,9 @@ class TpuSRTPlatform(SRTPlatform):
             rank_slice._load()
             traced_rank._load()
             _register_attention_backends()
+            from sglang_tpu.disaggregation import register_tpu_transfer_backend
+
+            register_tpu_transfer_backend()
             from sglang_tpu.graph_runner.vision_graph_runners import (
                 register_vision_graph_runners,
             )
@@ -2787,5 +2790,9 @@ class TpuSRTPlatform(SRTPlatform):
         return _create_reader
 
 
-# Imported for its side effect: registers the TPU server-argument resolution hooks.
+# Imported for their side effects: register TPU server-argument resolution hooks
+# and the lazy TPU disaggregation transfer backend before load_plugins() runs.
 import sglang_tpu.server_args_resolution  # noqa: E402, F401
+from sglang_tpu.disaggregation import register_tpu_transfer_backend  # noqa: E402
+
+register_tpu_transfer_backend()

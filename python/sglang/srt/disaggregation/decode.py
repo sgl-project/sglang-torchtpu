@@ -1161,16 +1161,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                         kv_pool.page_size,
                         slot_layer_ids=slot_layer_ids,
                     )
-        # Raiden needs the per-layer device KV tensors (it indexes their major
-        # dim as pages). The TPU fused KV pool exposes them via kv_buffer.
-        if hasattr(kv_manager, "set_kv_caches"):
-            from sglang_tpu.disaggregation.raiden.conn import get_raiden_kv_caches
-
-            kv_manager.set_kv_caches(
-                get_raiden_kv_caches(
-                    self.token_to_kv_pool,
-                    draft_pool=self.draft_token_to_kv_pool,
-                )
+        # Backends that register per-layer device KV tensors directly override
+        # bind_kv_pools to bind both pools in one step after manager construction.
+        if hasattr(kv_manager, "bind_kv_pools"):
+            kv_manager.bind_kv_pools(
+                self.token_to_kv_pool,
+                draft_kv_pool=self.draft_token_to_kv_pool,
             )
         return kv_manager
 
