@@ -94,6 +94,7 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_PP_CHUNK_TARGET_MS",
         "SGLANG_TPU_PP_DYNAMIC_CHUNKS",
         "SGLANG_TPU_PP_SKIP_BUCKETS",
+        "SGLANG_TPU_PP_WAVE_TARGET_DECAY",
         # PP buffered hand-off: how many sends a stage queues, on the host.
         "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH",
         # Profiler scope.
