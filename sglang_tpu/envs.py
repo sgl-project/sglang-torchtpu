@@ -790,6 +790,10 @@ class TpuEnvs:
     # target also makes the quarter-step chunk floor count the tokens already in
     # the step.
     SGLANG_TPU_PP_CHUNK_TARGET_MS = EnvFloat(None)
+    # Damping factor in [0.0, 1.0] for wave_step_target_ms() lockstep-wave shadow
+    # packing; negative (default -1.0) keeps _WAVE_TARGET_DECAY (0.90) verbatim,
+    # while 0.0 disables wave-target inflation (e.g. under PPBufferedHandoff).
+    SGLANG_TPU_PP_WAVE_TARGET_DECAY = EnvFloat(-1.0)
 
     # Compilation, kernels, sampling and profiling
     SGLANG_TPU_CHECK_RECOMPILATION = EnvBool(False)

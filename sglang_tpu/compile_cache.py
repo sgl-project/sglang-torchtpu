@@ -96,6 +96,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_PP_CHUNK_TARGET_MS",
         "SGLANG_TPU_PP_DYNAMIC_CHUNKS",
         "SGLANG_TPU_PP_SKIP_BUCKETS",
+        "SGLANG_TPU_PP_WAVE_TARGET_DECAY",
+        "SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS",
         # PP buffered hand-off: host-side send/receive queue caps, KV reservation
         # floor, and PP0 empty-slot pacing; none of these change compiled graphs.
         "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH",

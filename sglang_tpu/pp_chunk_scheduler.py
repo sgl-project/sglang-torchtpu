@@ -256,12 +256,25 @@ def _batch_step_ms(cost: StepCostModel, batch: ScheduleBatch) -> float:
     return cost.batch_step_ms(prefix_lens, extend_lens)
 
 
+def _configured_wave_target_decay() -> float:
+    """Return the effective ``wave_step_target_ms`` damping factor in ``[0, 1]``.
+
+    Negative values (the default ``-1.0``) keep ``_WAVE_TARGET_DECAY`` (0.90)
+    verbatim; non-negative values clamp to ``[0.0, 1.0]``, with ``0.0``
+    disabling wave-shadow target inflation cleanly.
+    """
+    raw = float(envs.SGLANG_TPU_PP_WAVE_TARGET_DECAY.get())
+    if math.isnan(raw) or raw < 0.0:
+        return _WAVE_TARGET_DECAY
+    return min(1.0, max(0.0, raw))
+
+
 def wave_step_target_ms(
     *,
     cost: StepCostModel,
     mbs,
     last_mbs,
-    decay: float = _WAVE_TARGET_DECAY,
+    decay: Optional[float] = None,
 ) -> float:
     """Effective step target in ms for the next microbatch, raised to pack
     into the lockstep shadow of any heavier microbatch still in flight.
@@ -274,17 +287,22 @@ def wave_step_target_ms(
         cost: Base profiled step cost model.
         mbs: Scheduler microbatch ring slots.
         last_mbs: Last post-processed microbatch per ring slot.
-        decay: Damping factor in ``[0, 1]`` applied to the slowest in-flight
-            microbatch duration; values strictly below 1.0 guarantee monotonic
-            decay back to ``cost.target_ms`` after heavy batches exit.
+        decay: Optional damping factor in ``[0, 1]`` applied to the slowest
+            in-flight microbatch duration; ``None`` reads
+            ``SGLANG_TPU_PP_WAVE_TARGET_DECAY`` (defaulting to
+            ``_WAVE_TARGET_DECAY = 0.90`` when negative). Values strictly
+            below 1.0 guarantee monotonic decay back to ``cost.target_ms``
+            after heavy batches exit; ``0.0`` disables wave-shadow inflation.
     """
-    if decay <= 0.0:
+    eff_decay = _configured_wave_target_decay() if decay is None else float(decay)
+    if eff_decay <= 0.0:
         return cost.target_ms
+    eff_decay = min(1.0, eff_decay)
     max_inflight_ms = 0.0
     for batch, done in zip(mbs, last_mbs):
         if batch is not None and batch is not done:
             max_inflight_ms = max(max_inflight_ms, _batch_step_ms(cost, batch))
-    return max(cost.target_ms, decay * max_inflight_ms)
+    return max(cost.target_ms, eff_decay * max_inflight_ms)
 
 
 def resolve_step_budget(
@@ -320,7 +338,12 @@ def resolve_step_budget(
     pp_size = get_parallel().pp_size
     top = cost.buckets[-1]
     full_step = min(top, chunked_prefill_size)
-    wave_target_ms = wave_step_target_ms(cost=cost, mbs=mbs, last_mbs=last_mbs)
+    wave_target_ms = wave_step_target_ms(
+        cost=cost,
+        mbs=mbs,
+        last_mbs=last_mbs,
+        decay=_configured_wave_target_decay(),
+    )
 
     if cost.floor_counts_step:
         max_pending = pp_size * full_step

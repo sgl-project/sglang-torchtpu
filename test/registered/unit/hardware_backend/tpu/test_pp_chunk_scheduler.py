@@ -1949,5 +1949,85 @@ def test_prefill_adder_host_hit_cap_blocks_huge_chunk_sharer():
         assert [r.rid for r in obj.can_run_list] == ["chunked"]
 
 
+@pytest.mark.parametrize(
+    ("env_decay", "expected_effective_decay"),
+    [
+        (-1.0, pp_chunk_scheduler._WAVE_TARGET_DECAY),
+        (0.0, 0.0),
+        (0.5, 0.5),
+        (1.5, 1.0),
+    ],
+    ids=[
+        "default_negative_preserves_090",
+        "zero_disables_wave_target",
+        "intermediate_050",
+        "above_one_clamps_to_100",
+    ],
+)
+def test_pp_wave_target_decay_env_override(env_decay, expected_effective_decay):
+    """SGLANG_TPU_PP_WAVE_TARGET_DECAY defaults to _WAVE_TARGET_DECAY (0.90),
+    disables wave-shadow inflation at 0.0, and clamps non-negative values."""
+    base = _muse_cost()
+    heavy = _extend_batch([500_000], [7168])
+    heavy_ms = base.batch_step_ms([500_000], [7168])
+    assert heavy_ms > base.target_ms * 4.0
+
+    with envs.SGLANG_TPU_PP_WAVE_TARGET_DECAY.override(env_decay):
+        expected_wave_ms = (
+            base.target_ms
+            if expected_effective_decay <= 0.0
+            else max(base.target_ms, expected_effective_decay * heavy_ms)
+        )
+        assert math.isclose(
+            pp_chunk_scheduler.wave_step_target_ms(
+                cost=base, mbs=[heavy] + [None] * 7, last_mbs=[None] * 8
+            ),
+            expected_wave_ms,
+        )
+
+        # In resolve_step_budget with light pending work, decay=0.0 keeps the
+        # base target and pending-spread step_limit instead of inflating to the
+        # in-flight heavy microbatch's shadow.
+        step_cost, step_limit = pp_chunk_scheduler.resolve_step_budget(
+            cost=base,
+            spread=2.0,
+            chunked_prefill_size=8192,
+            cached_prefix={},
+            waiting_queue=[req(1024, rid="light")],
+            chunked_req=None,
+            mbs=[heavy] + [None] * 7,
+            last_mbs=[None] * 8,
+            tree_cache=Cache(matched=0),
+        )
+        if expected_effective_decay <= 0.0:
+            assert math.isclose(step_cost.target_ms, base.target_ms)
+            assert step_cost.floor_counts_step is False
+            assert step_limit < 8192
+        else:
+            assert math.isclose(step_cost.target_ms, expected_wave_ms)
+            assert step_cost.floor_counts_step is True
+            assert step_limit == 8192
+
+
+def test_pp_wave_target_decay_and_host_hit_cap_excluded_from_compile_cache_key():
+    """Runtime PP wave-decay and host-hit batch cap knobs must not invalidate
+    TPU compile-cache keys."""
+    from sglang_tpu.compile_cache import tpu_kernel_inputs_digest
+
+    with (
+        envs.SGLANG_TPU_PP_WAVE_TARGET_DECAY.override(-1.0),
+        envs.SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS.override(0),
+    ):
+        digest_default = tpu_kernel_inputs_digest()
+
+    with (
+        envs.SGLANG_TPU_PP_WAVE_TARGET_DECAY.override(0.0),
+        envs.SGLANG_TPU_PREFILL_MAX_BATCH_HOST_HIT_TOKENS.override(262_144),
+    ):
+        digest_overridden = tpu_kernel_inputs_digest()
+
+    assert digest_overridden == digest_default
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
