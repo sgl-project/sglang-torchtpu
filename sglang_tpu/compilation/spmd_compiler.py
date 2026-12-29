@@ -21,6 +21,7 @@ from jax import tree_util
 from torch_tpu._internal.compile import tpu_torch_compile as tc
 from torch_tpu._internal.distributed import device_mesh
 
+from sglang.srt.runtime_context import get_parallel
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation.graph_identity import canonical, digest
 from sglang_tpu.compilation.shared_compile_cost import estimator_from_env
@@ -379,10 +380,16 @@ class SPMDCompiler:
             prefix = self.directory / f"{digest(graph)}-rank-{self.global_rank}"
             with gzip.open(f"{prefix}.mlir.gz", "wt") as output:
                 output.write(self.mlirs[graph])
+        parallel = get_parallel()
         result = {
             "passed": not errors,
             "world_size": self.world_size,
             "rank": self.global_rank,
+            "topology": {
+                "pp_size": parallel.pp_size,
+                "tp_size": parallel.tp_size,
+                "attn_dp_size": parallel.attn_dp_size,
+            },
             "group_ranks": [
                 dist.get_global_rank(self.group, i) for i in range(self.size)
             ],
