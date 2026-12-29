@@ -1,11 +1,10 @@
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
 import torch
+from torch import nn
 from transformers.configuration_utils import PretrainedConfig
 
-from sglang.kernels.ops.attention.rotary_triton import (
-    triton_ernie45_rope_fused_inplace,
-)
+from sglang.srt.configs.bailing_hybrid import BailingMoeV3VLConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.rotary_embedding.yarn import (
@@ -14,6 +13,87 @@ from sglang.srt.layers.rotary_embedding.yarn import (
     yarn_linear_ramp_mask,
 )
 from sglang.srt.utils import is_cuda_alike, is_xpu
+
+
+class TableFreeBailingMRotaryEmbedding(nn.Module):
+    """BailingMRotaryEmbedding's video_rope rotation without its cos/sin table.
+
+    The table spans [-max_position, max_position): at a 1M context that is 2M rows
+    of rotary_dim floats per rank. This computes the FP32 cos / sin of the batch's
+    positions in the forward instead, which gives the table's values.
+
+    Args:
+        rotary_dim: Channels rotated; the query and key are exactly this wide.
+        base: RoPE theta.
+        mrope_section: Frequencies per [time, height, width] axis. Height and
+            width interleave below their sum (even: height, odd: width); the
+            remaining high indices take time.
+        is_neox_style: Pair channel f with f + rotary_dim / 2 instead of 2f with
+            2f + 1.
+    """
+
+    def __init__(
+        self,
+        rotary_dim: int,
+        base: float,
+        mrope_section: Sequence[int],
+        *,
+        is_neox_style: bool,
+    ) -> None:
+        super().__init__()
+        time, height, width = mrope_section
+        if 2 * (time + height + width) != rotary_dim or height != width:
+            raise ValueError(
+                "mrope_section must cover rotary_dim // 2 with equal height and "
+                f"width; got {mrope_section=} and {rotary_dim=}"
+            )
+        self.rotary_dim = rotary_dim
+        self.head_size = rotary_dim
+        self.is_neox_style = is_neox_style
+        # The CPU evaluates the powers, so every backend rotates by the same angles.
+        cpu = torch.device("cpu")
+        exponents = torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=cpu)
+        inv_freq = 1.0 / (base ** (exponents / rotary_dim))
+        freq_idx = torch.arange(rotary_dim // 2, device=cpu)
+        axis = torch.where(freq_idx < height + width, 1 + freq_idx % 2, 0)
+        axis_inv_freq = torch.where(
+            axis == torch.arange(3, device=cpu)[:, None], inv_freq, 0.0
+        )
+        # [3, rotary_dim / 2]: row a holds the frequencies axis a (t, h, w) drives.
+        self.register_buffer(
+            "axis_inv_freq",
+            axis_inv_freq.to(torch.get_default_device()),
+            persistent=False,
+        )
+
+    def forward(
+        self, positions: torch.Tensor, query: torch.Tensor, key: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Rotate [T, heads, rotary_dim] query and key by [3, T] or [T] positions."""
+        if positions.ndim == 1:
+            positions = positions.unsqueeze(0).expand(3, -1)
+        # Each frequency has one non-zero axis, so the sum is that single product.
+        # Elementwise on purpose: an FP32 matmul may run at reduced precision.
+        angles = (
+            positions.to(torch.float32).unsqueeze(-1) * self.axis_inv_freq.unsqueeze(1)
+        ).sum(dim=0)
+        cos, sin = angles.cos().unsqueeze(1), angles.sin().unsqueeze(1)
+        return self._rotate(query, cos, sin), self._rotate(key, cos, sin)
+
+    def _rotate(
+        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> torch.Tensor:
+        values = x.to(torch.float32)
+        if self.is_neox_style:
+            first, second = values.chunk(2, dim=-1)
+        else:
+            first, second = values[..., 0::2], values[..., 1::2]
+        rotated = (first * cos - second * sin, second * cos + first * sin)
+        if self.is_neox_style:
+            out = torch.cat(rotated, dim=-1)
+        else:
+            out = torch.stack(rotated, dim=-1).flatten(-2)
+        return out.to(x.dtype)
 
 
 class BailingMRotaryEmbedding(RotaryEmbedding):
@@ -172,6 +252,10 @@ class BailingMRotaryEmbedding(RotaryEmbedding):
         forward_cuda, which calls the same Triton kernel.
         """
         if is_cuda_alike() or is_xpu():
+            from sglang.kernels.ops.attention.rotary_triton import (
+                triton_ernie45_rope_fused_inplace,
+            )
+
             triton_ernie45_rope_fused_inplace(
                 query,
                 key,
@@ -295,10 +379,16 @@ class BailingMRotaryEmbedding(RotaryEmbedding):
         second_per_grid_ts = None
         spatial_merge_size = hf_config.vision_config.spatial_merge_size
         text_config = cls._text_config(hf_config)
-        image_patch_id = text_config.image_patch_token
-        video_patch_id = text_config.video_patch_token
-        image_start_token_id = text_config.image_start_token
-        video_start_token_id = text_config.video_start_token
+        if isinstance(hf_config, BailingMoeV3VLConfig):
+            image_patch_id = hf_config.image_token_id
+            video_patch_id = hf_config.video_token_id
+            image_start_token_id = hf_config.vision_start_token_id
+            video_start_token_id = hf_config.video_start_token_id
+        else:
+            image_patch_id = text_config.image_patch_token
+            video_patch_id = text_config.video_patch_token
+            image_start_token_id = text_config.image_start_token
+            video_start_token_id = text_config.video_start_token
         use_interleaved_frame_timestamp = getattr(
             text_config, "use_interleaved_frame_timestamp", False
         )

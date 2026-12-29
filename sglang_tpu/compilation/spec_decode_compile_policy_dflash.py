@@ -832,6 +832,10 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             f"{self.algo_label} DRAFT APPEND KV (VERIFY)", bs_buckets, run
         )
 
+    def _draft_extend_positions_shape(self, num_tokens: int) -> tuple[int, ...]:
+        """Shape of the prompt positions the draft KV writer ropes."""
+        return (num_tokens,)
+
     def _precompile_draft_append_kv_extend(self) -> None:
         """Compile DFLASH draft KV append across token buckets (extend/prefill)."""
         if self.t_bucketer is None:
@@ -856,7 +860,11 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
                 (num_tokens, target_hidden_size), dtype=dtype, device=device
             )
             cache_loc = torch.zeros((num_tokens,), dtype=cache_loc_dtype, device=device)
-            positions = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
+            positions = torch.zeros(
+                self._draft_extend_positions_shape(num_tokens),
+                dtype=torch.int64,
+                device=device,
+            )
             self.append_target_hidden_to_draft_kv_by_loc_tpu(
                 target_hidden=target_hidden,
                 cache_loc=cache_loc,

@@ -790,7 +790,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
         torch.testing.assert_close(draft_ids[:5], torch.tensor([11, 12, 7, 21, 22]))
 
-    def test_chain_draft_rows_hand_rpa_the_pre_row_length(self):
+    def test_draft_rows_hand_rpa_the_pre_row_length(self):
         """TARGET_VERIFY RPA adds the row width itself; a post-row length let draft
         steps attend stale draft KV and cut chain acceptance by ~13%."""
         from sglang_tpu.experimental.speculative.spec_ops import (
@@ -822,6 +822,12 @@ class TestExperimentalSpecHooks(CustomTestCase):
             torch.tensor([1, 2, 3]), rows, seq_lens, live, 0, 4
         )
         self.assertEqual(block.seq_lens.tolist(), [14, 24, 0])
+        rpa_block = build_draft_block_inputs(
+            torch.tensor([1, 2, 3]), rows, seq_lens, live, 0, 4, True
+        )
+        self.assertEqual(rpa_block.seq_lens.tolist(), [10, 20, 0])
+        self.assertEqual(rpa_block.positions.tolist(), block.positions.tolist())
+        self.assertEqual(rpa_block.extend_prefix_lens.tolist(), [10, 20, 0])
 
     def test_mtp_takes_the_chain_paths_only_when_enabled(self):
         from sglang_tpu.experimental import is_experimental_spec_worker
@@ -2015,6 +2021,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 worker = object.__new__(TpuBlockSpecWorker)
                 worker.num_verify_rows = 4
                 worker._draft_block_width = 4
+                worker._draft_runner = SimpleNamespace(attn_backend=None)
                 worker._mask_token_id = 99
                 worker._simulate_acc_len = sim_len
                 worker._simulate_real_tokens = sim_real

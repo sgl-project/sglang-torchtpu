@@ -57,6 +57,8 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardMode,
     LogitsOutputMode,
     PPProxyTensors,
+    compute_local_num_token_non_padded,
+    enable_num_token_non_padded,
 )
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -496,6 +498,11 @@ class TpuSpecWorker(BaseSpecWorker):
             and get_disagg().disaggregation_mode != "prefill"
         ):
             self._warmup_linear_attn_commit()
+        if (
+            self.target_worker.model_runner.model_config.model_is_mrope
+            and get_disagg().disaggregation_mode != "prefill"
+        ):
+            self._warmup_verify_mrope()
         if self._simulate_acc_len > 0:
             # Uploaded once, so each round only picks one (values stay data,
             # never baked into a program).
@@ -683,6 +690,42 @@ class TpuSpecWorker(BaseSpecWorker):
                         device=self.device,
                     )
                     warmup_compiled_op(accept_real_draft_step, logits, *tail)
+
+    def _warmup_verify_mrope(self) -> None:
+        """compute_spec_mrope_positions on the verify rows: text-only, then per-request deltas."""
+
+        def upload(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, dtype=torch.int64).to(self.device)
+
+        # Uploaded before the positions exist, as ForwardBatch.init_new does.
+        live_tokens = torch.zeros((), dtype=torch.int32).to(self.device)
+        with torch.no_grad():
+            for width, padded_bs in self._bucket_widths(self._b_bucketer().buckets):
+                # make_verify_input hands over select_verify_rows' flat positions.
+                rows = select_verify_rows(
+                    upload(padded_bs, 2 * self.verify_window_rows + 1),
+                    upload(padded_bs),
+                    width,
+                )
+                positions = rows.flat_positions.view(padded_bs, -1)
+                seq_lens = self._warmup_accept(padded_bs, width).next_seq_lens
+                deltas = torch.zeros((padded_bs, 1), dtype=torch.int64)
+                for with_deltas in (False, True):
+                    shifted = (
+                        positions + deltas.to(self.device) if with_deltas else positions
+                    )
+                    mrope_positions = shifted.flatten().unsqueeze(0).repeat(3, 1)
+                    # repeat leaves a pending broadcast even in DEFER_NEVER, and the
+                    # next eager op compiles with it. That op is the MoE's live-token
+                    # count when it is on (ModelRunner.forward), else RPA's verify
+                    # KV-length add. Materializing the positions first, or warming
+                    # either op alone, compiles a different program.
+                    if enable_num_token_non_padded():
+                        compute_local_num_token_non_padded(
+                            live_tokens, padded_bs * width, sharded=False
+                        ).cpu()
+                    (seq_lens + width).to(torch.int32).cpu()
+                    mrope_positions.cpu()
 
     def _warmup_accept(self, padded_bs: int, width: int) -> AcceptResult:
         """finalize_accept outputs at padded_bs, the inputs eager consumers see while serving."""

@@ -159,11 +159,6 @@ class TpuChainSpecWorker(TpuSpecWorker):
             self._warmup_extend_ops()
             if self._target_is_multimodal:
                 self._warmup_multimodal_prefill()
-        if (
-            self._disagg_mode != "prefill"
-            and self.target_worker.model_runner.model_config.model_is_mrope
-        ):
-            self._warmup_verify_mrope()
         # The base snapshot ran before these chain-draft warmups.
         self._snapshot_warm_baseline()
 
@@ -810,34 +805,6 @@ class TpuChainSpecWorker(TpuSpecWorker):
                 )
                 torch.nn.functional.pad(logits, (0, 0, 0, self._pad_bs(bs) - bs))
         torch.accelerator.synchronize()
-
-    def _warmup_verify_mrope(self) -> None:
-        """compute_spec_mrope_positions on the verify rows: text-only, then per-request deltas."""
-
-        def upload(*shape: int) -> torch.Tensor:
-            return torch.zeros(shape, dtype=torch.int64).to(self.device)
-
-        with torch.no_grad():
-            for width, padded_bs in self._bucket_widths(self._b_bucketer().buckets):
-                # make_verify_input hands over select_verify_rows' flat positions.
-                rows = select_verify_rows(
-                    upload(padded_bs, 2 * self.verify_window_rows + 1),
-                    upload(padded_bs),
-                    width,
-                )
-                positions = rows.flat_positions.view(padded_bs, -1)
-                seq_lens = self._warmup_accept(padded_bs, width).next_seq_lens
-                deltas = torch.zeros((padded_bs, 1), dtype=torch.int64)
-                for with_deltas in (False, True):
-                    shifted = (
-                        positions + deltas.to(self.device) if with_deltas else positions
-                    )
-                    mrope_positions = shifted.flatten().unsqueeze(0).repeat(3, 1)
-                    # repeat leaves a pending broadcast even in DEFER_NEVER.
-                    # Serving combines it with RPA's verify KV-length add;
-                    # materializing the positions first warms a different graph.
-                    (seq_lens + width).to(torch.int32).cpu()
-                    mrope_positions.cpu()
 
     def _warmup_extend_ops(self) -> None:
         """Host uploads and the tail fill of the draft prompt extend, per token and batch bucket."""

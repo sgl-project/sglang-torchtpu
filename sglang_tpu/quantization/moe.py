@@ -34,6 +34,7 @@ from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.plugins.oot_classes import register_oot_replacement
 from sglang.srt.runtime_context import get_parallel
 from sglang_tpu.fp8_moe import _free_replaced_storage
+from sglang_tpu.moe.activation import post_silu_clamp_limit
 from sglang_tpu.rl.bf16_gmm_layout import (
     prepare_bf16_gmm_experts,
     restore_bf16_gmm_experts,
@@ -298,6 +299,7 @@ class TpuFp8MoEMethod(Fp8MoEMethod):
                 dispatch_output=dispatch_output,
                 activation=moe_runner_config.activation,
                 swiglu_limit=moe_runner_config.swiglu_limit,
+                gemm1_clamp_limit=post_silu_clamp_limit(moe_runner_config),
             )
         from sglang_tpu.fp8_moe import apply_tpu_fp8_moe
 
@@ -309,6 +311,7 @@ class TpuFp8MoEMethod(Fp8MoEMethod):
             apply_router_weight_on_input=moe_runner_config.apply_router_weight_on_input,
             no_combine=moe_runner_config.no_combine,
             swiglu_limit=moe_runner_config.swiglu_limit,
+            gemm1_clamp_limit=post_silu_clamp_limit(moe_runner_config),
         )
 
 

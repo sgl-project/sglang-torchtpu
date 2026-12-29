@@ -33,7 +33,12 @@ def _get_linear_attn_registry_result(model_config: ModelConfig) -> Any:
 
 def hybrid_lightning_config(model_config: ModelConfig):
     config = model_config.hf_config
-    if isinstance(config, BailingHybridConfig) and not config.use_kda:
+    if (
+        isinstance(config, BailingHybridConfig)
+        and not config.use_kda
+        # Ling-3.3's DSpark draft reuses the target's config class, all layers MLA.
+        and config.architectures != ["LingV3ForCausalLMDSparkMLA"]
+    ):
         return config
     if isinstance(config, MiniCPMHybridConfig) and config.has_lightning_layers:
         return config

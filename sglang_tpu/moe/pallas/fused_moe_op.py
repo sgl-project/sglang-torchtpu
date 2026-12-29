@@ -43,6 +43,7 @@ Only ``"silu"`` (SwiGLU: ``silu(gate) * up``) is exercised today, which
 is what Qwen3-MoE uses. ``"gelu"`` is supported for parity with the
 mxfp4 path. ``"swiglu_oai"`` is supported for GPT-OSS,
 ``"situ:{beta}:{linear_beta|none}"`` (built by ``fused_moe_call``) for Kimi-K3,
+``"silu_post_clamp:{limit}"`` (SwiGLU clamped after the SiLU) for Ling-3.3,
 and non-gated ``"relu2"`` (unfused ``relu(x)**2`` with ``w1`` shaped
 ``(g, hidden, intermediate)``) for Ergo.
 """
@@ -59,6 +60,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import torch
 
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.moe.activation import SILU_POST_CLAMP, clamped_silu_activation
 
 if TYPE_CHECKING:
     import jax
@@ -392,7 +394,7 @@ def _fuse_act_name(activation_name):
     SGLang spells the GPT-OSS one ``swiglu_oai``. Non-gated ``"relu2"`` has no
     gate/up split and is handled unfused directly in ``_fused_moe_jax``.
     """
-    if activation_name.startswith(("situ:", "silu_and_mul_clamp:")):
+    if activation_name.startswith(("situ:", "silu_and_mul_clamp:", SILU_POST_CLAMP)):
         return activation_name
     mapping = {
         "silu": "silu",
@@ -404,7 +406,8 @@ def _fuse_act_name(activation_name):
     if activation_name not in mapping:
         raise NotImplementedError(
             f"Unsupported activation '{activation_name}' for the Pallas "
-            "fused-MoE op. Supported: silu, silu_and_mul_clamp, gelu, swiglu_oai."
+            "fused-MoE op. Supported: silu, silu_and_mul_clamp, silu_post_clamp, "
+            "gelu, swiglu_oai."
         )
     return mapping[activation_name]
 
@@ -1037,7 +1040,10 @@ def _fused_moe_jax(
         is_relu2
         or compact_block_scales
         or bool(w_quant_bits)
-        or (w1_packed and activation_name.startswith("silu_and_mul_clamp:"))
+        or (
+            w1_packed
+            and activation_name.startswith(("silu_and_mul_clamp:", SILU_POST_CLAMP))
+        )
     )
     gmm1_fuse_act = None if unfused_gmm1 else _fuse_act_name(activation_name)
 
@@ -1592,6 +1598,10 @@ def fused_moe_call(
             raise ValueError("SiTU fused MoE requires gemm1_alpha (SiTU beta).")
         linear_beta = "none" if gemm1_clamp_limit is None else gemm1_clamp_limit
         activation = f"situ:{gemm1_alpha}:{linear_beta}"
+    elif gemm1_alpha is None:
+        activation = clamped_silu_activation(
+            activation, gemm1_clamp_limit=gemm1_clamp_limit
+        )
     op = _build_fused_moe_op()
     # Routed rows for this (bucket-padded) call; static per compiled graph.
     routed_rows = int(hidden_states.shape[0]) * int(topk)

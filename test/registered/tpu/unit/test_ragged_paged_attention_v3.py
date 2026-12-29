@@ -278,7 +278,14 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
         ref_kwargs = {
             k: v
             for k, v in kernel_kwargs.items()
-            if k in ("causal", "sliding_window", "soft_cap", "xai_temperature_len")
+            if k
+            in (
+                "causal",
+                "sliding_window",
+                "sliding_window_from_block",
+                "soft_cap",
+                "xai_temperature_len",
+            )
         }
         # fp8 KV cache: feed the same per-tensor scales to both impls so each
         # dequantizes the (identical) fp8 K/V the same way. ``None`` for the
@@ -503,6 +510,57 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
                     decode_query_size=8,
                     sliding_window=window,
                 )
+
+    def test_bidirectional_window_from_block(self):
+        """Every row of a block keeps the first row's window, on both sides of a
+        page boundary and when the block spans several query tiles."""
+        page = self.PAGE_SIZE
+        for width in (4, 5):
+            for prefix in (page + 3, 2 * page - 1, 2 * page, 2 * page + 1):
+                for window in (page, page + 1, 2 * page + 1):
+                    with self.subTest(width=width, prefix=prefix, window=window):
+                        for distribution, blocks in (
+                            ((2, 2, 2), {}),
+                            ((0, 0, 2), {}),
+                            ((0, 0, 2), {"m_block_sizes": (2, page, 2, page)}),
+                        ):
+                            # The kernel donates its inputs: build them per call.
+                            inputs = self._build_inputs(
+                                [
+                                    (prefix + width, width),
+                                    (prefix + page + width, width),
+                                ],
+                                noncontiguous_pages=True,
+                            )
+                            self._run_and_compare(
+                                inputs,
+                                distribution=distribution,
+                                causal=0,
+                                decode_query_size=width,
+                                sliding_window=window,
+                                sliding_window_from_block=True,
+                                **blocks,
+                            )
+
+    def test_bidirectional_window_from_block_2048(self):
+        """A 2048-token context at the default block sizes, just past its length."""
+        self.PAGES_PER_SEQ = 2304 // self.PAGE_SIZE
+        self.TOTAL_NUM_PAGES = 3 * self.PAGES_PER_SEQ
+        for width in (4, 5):
+            for prefix in (2047, 2048, 2053, 2200):
+                with self.subTest(width=width, prefix=prefix):
+                    inputs = self._build_inputs(
+                        [(prefix + width, width), (100 + width, width)],
+                        noncontiguous_pages=True,
+                    )
+                    self._run_and_compare(
+                        inputs,
+                        distribution=(2, 2, 2),
+                        causal=0,
+                        decode_query_size=width,
+                        sliding_window=2049,
+                        sliding_window_from_block=True,
+                    )
 
     def test_bidirectional_mixed_range(self):
         """Ragged rows fall back to MIXED and stay bidirectional."""

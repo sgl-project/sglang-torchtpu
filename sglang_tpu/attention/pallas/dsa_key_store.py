@@ -37,9 +37,11 @@ _FP8_MAX = 448.0
 _TOKENS_PER_ROW = 4
 
 
-def _ue8m0_quantize(x):
+def _ue8m0_quantize(x, *, amax_floor: float = 0.0):
     """``quantize_fp8_ue8m0`` for f32 ``x[T, D]``: (fp8 values, exponent i32[T, 1])."""
     abs_max = jnp.max(jnp.abs(x), axis=-1, keepdims=True)
+    if amax_floor:
+        abs_max = jnp.maximum(abs_max, amax_floor)
     bits = lax.bitcast_convert_type(abs_max, jnp.int32)
     biased = bits >> 23
     exp = biased - (127 + 8) + ((bits & 0x7FFFFF) > _FP8_MAX_MANTISSA).astype(jnp.int32)

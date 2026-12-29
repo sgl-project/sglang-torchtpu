@@ -175,6 +175,10 @@ class TestExperimentalEagle3(CustomTestCase):
             patch.object(worker, "_b_bucketer", return_value=buckets),
             patch.object(base_spec_worker, "warmup_compiled_op", side_effect=warmup),
             patch.object(chain_spec_worker, "warmup_compiled_op", side_effect=warmup),
+            patch.object(base_spec_worker, "select_verify_rows", side_effect=select),
+            patch.object(
+                base_spec_worker, "enable_num_token_non_padded", return_value=True
+            ),
             patch.object(chain_spec_worker, "select_verify_rows", side_effect=select),
             patch.object(worker, "_draft_chain", side_effect=draft),
         ):

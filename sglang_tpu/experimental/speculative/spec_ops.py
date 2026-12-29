@@ -230,6 +230,7 @@ def _draft_block_inputs(
     live_mask: torch.Tensor,
     mask_token_id: int,
     width: int,
+    adds_width: bool,
 ) -> DraftBlockInputs:
     pbs = bonus_tokens.shape[0]
     mask_tokens = torch.full(
@@ -244,6 +245,7 @@ def _draft_block_inputs(
         seq_lens,
         live_mask,
         offset=0,
+        adds_width=adds_width,
     )
 
 
@@ -258,6 +260,7 @@ def select_block_step(
     mask_token_id: int,
     width: int,
     rng_step: torch.Tensor,
+    adds_width: bool = False,
 ) -> BlockStep:
     """A block-draft step's verify rows per plan map, draft inputs, and next rng_step.
 
@@ -266,9 +269,18 @@ def select_block_step(
     """
     rows = _plan_rows(verify_plan, plan_maps, seq_lens, num_rows)
     inputs = _draft_block_inputs(
-        bonus_tokens, rows[0], seq_lens, live_mask, mask_token_id, width
+        bonus_tokens, rows[0], seq_lens, live_mask, mask_token_id, width, adds_width
     )
     return BlockStep(rows=rows, draft_inputs=inputs, next_rng_step=rng_step + 1)
+
+
+@compiled_op()
+def shift_row_positions(
+    flat_positions: torch.Tensor, deltas: torch.Tensor
+) -> torch.Tensor:
+    """Flat [pbs * width] positions, each request's rows moved by its deltas [pbs] entry."""
+    rows = flat_positions.view(deltas.shape[0], -1)
+    return (rows + deltas[:, None]).reshape(-1)
 
 
 @compiled_op(warmup=lambda ctx: _verify_tokens_warmup_args(ctx))
@@ -293,13 +305,15 @@ def build_draft_block_inputs(
     live_mask: torch.Tensor,
     mask_token_id: int,
     width: int,
+    adds_width: bool = False,
 ) -> DraftBlockInputs:
     """Block-parallel draft inputs [r, m x (width - 1)] over the first width verify rows.
 
     Model config sets width and mask_token_id, so the owning worker warms this op.
+    adds_width: the draft's attention backend adds the block to seq_lens itself.
     """
     return _draft_block_inputs(
-        bonus_tokens, rows, seq_lens, live_mask, mask_token_id, width
+        bonus_tokens, rows, seq_lens, live_mask, mask_token_id, width, adds_width
     )
 
 
@@ -372,6 +386,7 @@ def _block_inputs(
     live_mask: torch.Tensor,
     *,
     offset: int,
+    adds_width: bool = False,
 ) -> DraftBlockInputs:
     width = tokens.shape[1]
     live = live_mask.to(seq_lens.dtype)
@@ -381,7 +396,9 @@ def _block_inputs(
         input_ids=tokens.reshape(-1),
         positions=rows.positions[:, offset:end].reshape(-1),
         cache_locs=rows.cache_locs[:, offset:end].reshape(-1),
-        seq_lens=seq_lens + live * end,
+        # A length that already covers the rows, handed to a backend that adds them
+        # again, shows every row width stale KV slots past the context.
+        seq_lens=seq_lens + live * (offset if adds_width else end),
         extend_prefix_lens=(seq_lens + live * offset).to(torch.int32),
         extend_seq_lens=extend_seq_lens,
     )

@@ -109,6 +109,7 @@ class _BlockedPrefillConfig:
         num_q_heads: int,
         q_dtype: Any,
         seq_batch_size: int,
+        allow_bf16_reduction: bool = True,
     ) -> "_BlockedPrefillConfig":
         """Computes the blocked-prefill layout parameters for a kernel pass."""
         tok_blk = math.gcd(bq_sz, 32)
@@ -144,7 +145,11 @@ class _BlockedPrefillConfig:
         # register, which halves the VPU work of the reduction; see
         # `reduce_token_block`. It needs whole packed (16, 128) tiles per token
         # block.
-        bf16_reduce = get_dtype_bitwidth(q_dtype) == 8 and tok_blk % 16 == 0
+        bf16_reduce = (
+            allow_bf16_reduction
+            and get_dtype_bitwidth(q_dtype) == 8
+            and tok_blk % 16 == 0
+        )
         wb_dtype = jnp.bfloat16 if bf16_reduce else jnp.float32
 
         return cls(
@@ -184,6 +189,7 @@ def kernel(
     kv_layout: KVLayout = KVLayout.HEAD_ALONG_SUBLANE,
     chunk_idx: int = 0,
     page_group: int = 0,
+    allow_bf16_reduction: bool = True,
 ):
     """Executes the n-buffered Pallas scoring pipeline for StreamIndex Top-K.
 
@@ -278,6 +284,7 @@ def kernel(
         num_q_heads=num_q_heads,
         q_dtype=q_hbm_ref.dtype,
         seq_batch_size=seq_batch_size,
+        allow_bf16_reduction=allow_bf16_reduction,
     )
 
     q_spec = pl.BlockSpec(
@@ -901,6 +908,7 @@ def page_group_starts(page_table: jax.Array, *, num_pages: int) -> jax.Array:
         "segments",
         "row_count",
         "page_table_in_hbm",
+        "allow_bf16_reduction",
     ),
 )
 def streamindex_topk(
@@ -934,8 +942,12 @@ def streamindex_topk(
     row_start: jax.Array | None = None,
     row_count: int | None = None,
     page_table_in_hbm: bool = False,
+    allow_bf16_reduction: bool = True,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """StreamIndex Top-K retrieval.
+
+    Set ``allow_bf16_reduction=False`` for indexers requiring FP32 head gates
+    and ReLU(dot) in prefill, even when both inputs to the dot are FP8.
 
     ``page_table_in_hbm`` keeps the page table in HBM and copies one sequence's
     row into SMEM at its first KV block. Off, the table is a scalar-prefetch
@@ -1217,6 +1229,7 @@ def streamindex_topk(
                     kv_layout=kv_layout,
                     chunk_idx=chunk_idx,
                     page_group=_PAGE_GROUP if group_starts is not None else 0,
+                    allow_bf16_reduction=allow_bf16_reduction,
                 ),
                 grid_spec=pltpu.PrefetchScalarGridSpec(
                     num_scalar_prefetch=num_scalar_prefetch,

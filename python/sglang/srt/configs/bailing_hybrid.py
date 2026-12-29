@@ -14,11 +14,11 @@
 # limitations under the License.
 """BailingHybrid model configuration"""
 
+import copy
 import enum
 from typing import Union
 
 from transformers.configuration_utils import PretrainedConfig
-from transformers.utils import logging
 
 from sglang.srt.configs.mamba_utils import (
     KimiLinearCacheParams,
@@ -28,8 +28,6 @@ from sglang.srt.configs.mamba_utils import (
 )
 from sglang.srt.configs.qwen3_vl import Qwen3VLMoeVisionConfig
 from sglang.srt.runtime_context import get_parallel
-
-logger = logging.get_logger(__name__)
 
 
 def is_bailing_multi_gate_enabled(config: PretrainedConfig) -> bool:
@@ -47,6 +45,9 @@ class HybridLayerType(enum.Enum):
 
 class BailingHybridConfig(PretrainedConfig):
     model_type = "bailing_hybrid"
+    # Readers of pooled sparse-attention layouts spell the pooling ratio index_kpool.
+    attribute_map = {"index_kpool": "index_compress_ratio"}
+    ignore_keys_at_rope_validation = {"mrope_section", "video_rope"}
     keys_to_ignore_at_inference = ["past_key_values"]
 
     def __init__(
@@ -236,19 +237,30 @@ class BailingHybridConfig(PretrainedConfig):
         return Mamba2CacheParams(shape=shape, layers=self.linear_layer_ids)
 
 
+def _resolve_vl_token_id(value, text_config, legacy_name: str, default: int) -> int:
+    if value is not None:
+        return value
+    legacy_value = getattr(text_config, legacy_name, None)
+    return default if legacy_value is None else legacy_value
+
+
 class BailingMoeV3VLConfig(PretrainedConfig):
     model_type = "bailing_moe_v3_vl"
+    attribute_map = {"llm_config": "text_config"}
+    ignore_keys_at_rope_validation = {"mrope_section", "video_rope"}
 
     def __init__(
         self,
         text_config=None,
         vision_config=None,
-        image_token_id=157157,
-        video_token_id=156909,
-        vision_start_token_id=157158,
+        image_token_id=None,
+        video_token_id=None,
+        vision_start_token_id=None,
         vision_end_token_id=157159,
         tie_word_embeddings=False,
         mrope_section=None,
+        video_start_token_id=None,
+        video_end_token_id=157161,
         **kwargs,
     ):
         if isinstance(vision_config, dict):
@@ -260,6 +272,9 @@ class BailingMoeV3VLConfig(PretrainedConfig):
         elif vision_config is None:
             vision_config = Qwen3VLMoeVisionConfig(deepstack_visual_indexes=[])
 
+        llm_config = kwargs.pop("llm_config", None)
+        if text_config is None:
+            text_config = llm_config
         if isinstance(text_config, dict):
             text_config = BailingHybridConfig(**text_config)
         elif text_config is None:
@@ -267,26 +282,132 @@ class BailingMoeV3VLConfig(PretrainedConfig):
 
         self.vision_config = vision_config
         self.text_config = text_config
-        self.image_token_id = image_token_id
-        self.video_token_id = video_token_id
-        self.vision_start_token_id = vision_start_token_id
+        # Resolve once so the processor and mRoPE read the same token ids.
+        self.image_token_id = _resolve_vl_token_id(
+            image_token_id, text_config, "image_patch_token", 157157
+        )
+        self.video_token_id = _resolve_vl_token_id(
+            video_token_id, text_config, "video_patch_token", 156909
+        )
+        self.vision_start_token_id = _resolve_vl_token_id(
+            vision_start_token_id, text_config, "image_start_token", 157158
+        )
+        self.video_start_token_id = _resolve_vl_token_id(
+            video_start_token_id, text_config, "video_start_token", 157160
+        )
         self.vision_end_token_id = vision_end_token_id
+        self.video_end_token_id = video_end_token_id
 
         if mrope_section is None:
-            mrope_section = text_config.rope_parameters.get(
-                "mrope_section", [8, 12, 12]
+            mrope_section = getattr(text_config, "mrope_section", None)
+        rope = text_config.rope_parameters
+        if mrope_section is None:
+            mrope_section = rope.get("mrope_section")
+        if getattr(text_config, "index_compress_ratio", 1) > 1:
+            from sglang.srt.configs.ling import normalize_csa_vl_rope
+
+            text_config.rope_parameters = normalize_csa_vl_rope(
+                text_config, kwargs, mrope_section
             )
+        else:
+            if mrope_section is None:
+                mrope_section = [8, 12, 12]
+            rope.setdefault("rope_type", "default")
+            rope.update(mrope_section=mrope_section, video_rope=True)
         self.mrope_section = mrope_section
-        text_config.rope_parameters.update(
-            rope_type="default",
-            mrope_section=mrope_section,
-            video_rope=True,
-        )
 
         if self.text_config.architectures is None:
             self.text_config.architectures = ["BailingMoeV3ForCausalLM"]
 
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+
+    def normalize_rope_after_override(self, overrides):
+        """Revalidate the effective VL layout after HF updates the nested config."""
+        from sglang.srt.configs.ling import (
+            normalize_ling_rope_scaling,
+            prepare_ling_rope_scaling,
+            validate_ling_mrope_scaling,
+        )
+
+        text = self.text_config
+        if not isinstance(text, PretrainedConfig):
+            raise ValueError("Ling text_config or llm_config must be an object")
+        if not isinstance(text.rope_parameters, dict):
+            raise ValueError("Ling VL overrides require a RoPE parameter dictionary")
+        rope = normalize_ling_rope_scaling(text.rope_parameters)
+        if "mrope_section" in overrides:
+            rope["mrope_section"] = overrides["mrope_section"]
+        # A nested replacement must specify its own layout. Inferring the
+        # missing axes here could silently turn a VL checkpoint into 1D RoPE.
+        validate_ling_mrope_scaling(
+            rope,
+            text.qk_rope_head_dim,
+            require_explicit=getattr(text, "index_compress_ratio", 1) > 1,
+        )
+        if (
+            rope["rope_type"] in ("yarn", "deepseek_yarn")
+            and getattr(text, "full_attention_type", "mla") != "mla"
+        ):
+            raise ValueError("Ling YaRN VideoRoPE requires full_attention_type='mla'")
+        rope.setdefault("rope_theta", text.rope_theta)
+        text.rope_parameters = prepare_ling_rope_scaling(rope)
+        self.mrope_section = text.rope_parameters["mrope_section"]
+
+    def get_nextn_config(self):
+        config = copy.deepcopy(self.text_config)
+        config.architectures = ["BailingMoeForCausalLMNextN"]
+        config.num_nextn_predict_layers = max(
+            1, int(getattr(config, "num_nextn_predict_layers", 0) or 0)
+        )
+        config.for_nextn_model = True
+        config.is_vl_nextn = True
+        quantization_config = getattr(self, "quantization_config", None)
+        if quantization_config is not None:
+            config.quantization_config = copy.deepcopy(quantization_config)
+            config.quantization_config.setdefault("modules_to_not_convert", []).append(
+                f"model.layers.{config.num_hidden_layers}.eh_proj"
+            )
+        return config
+
+    @property
+    def max_position_embeddings(self):
+        return self.text_config.max_position_embeddings
+
+    @max_position_embeddings.setter
+    def max_position_embeddings(self, value):
+        self.text_config.max_position_embeddings = value
+
+    # KV pool and attention-backend sizing read the sparse indexer's shape from
+    # the outer config. A checkpoint without an indexer has none of these: the
+    # AttributeError keeps getattr defaults and hasattr probes working.
+    @property
+    def index_topk(self):
+        return self.text_config.index_topk
+
+    @property
+    def index_n_heads(self):
+        return self.text_config.index_n_heads
+
+    @property
+    def index_head_dim(self):
+        return self.text_config.index_head_dim
+
+    @property
+    def index_compress_ratio(self):
+        return self.text_config.index_compress_ratio
+
+    @property
+    def index_kpool(self):
+        return self.text_config.index_compress_ratio
+
+    @property
+    def rope_parameters(self):
+        return self.text_config.rope_parameters
+
+    @rope_parameters.setter
+    def rope_parameters(self, value):
+        if value is not None:
+            self.text_config.rope_parameters.update(value)
 
     @property
     def rope_scaling(self):

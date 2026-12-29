@@ -23,6 +23,7 @@ import torch.nn.functional as F
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.bailing_hybrid import is_bailing_multi_gate_enabled
+from sglang.srt.configs.ling import resolve_ling_sparse_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import PPMissingLayer
@@ -66,6 +67,11 @@ class BailingMoeV3VLModel(BailingMoeV3ForCausalLM):
     Qwen3MoeLLMModel vs Qwen3MoeModel)."""
 
 
+class LingCSAVLModel(BailingMoeV3ForCausalLM):
+    """Ling-3.3's decoder: pooled sparse attention beside KDA. A sibling of
+    BailingMoeV3VLModel, not a subclass, which would inherit its compile policy."""
+
+
 class BailingMoeV3VLForConditionalGeneration(nn.Module):
     """Bailing MoE V3 language model with Qwen3 vision encoding."""
 
@@ -75,6 +81,24 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
     # input_embeds face (the Qwen3-VL boundary -- the text_ids warmup bakes
     # 1D positions, so a direct mrope-shaped call cannot reuse it).
     decode_embeds_in_language_model: bool = _is_tpu
+
+    @property
+    def lm_head(self):
+        return self.model.lm_head
+
+    @property
+    def start_layer(self) -> int:
+        return self.model.start_layer
+
+    @property
+    def end_layer(self) -> int:
+        return self.model.end_layer
+
+    def get_embed_and_head(self):
+        return self.model.get_embed_and_head()
+
+    def set_dspark_layers_to_capture(self, layer_ids: List[int]) -> None:
+        self.model.set_dspark_layers_to_capture(layer_ids)
 
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
@@ -101,7 +125,12 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
 
         text_config = config.text_config
         self.multi_gate_enabled = is_bailing_multi_gate_enabled(text_config)
-        self.model = BailingMoeV3VLModel(
+        model_cls = (
+            BailingMoeV3VLModel
+            if resolve_ling_sparse_config(text_config) is None
+            else LingCSAVLModel
+        )
+        self.model = model_cls(
             config=text_config,
             quant_config=quant_config,
             prefix=add_prefix("model", prefix),
@@ -221,10 +250,32 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
                 )
             vision_embeds = vision_embeds[..., : self.vision_out_dim]
 
+        merge_unit = self.visual.spatial_merge_size**2
+        return self.project_vision_embeds(
+            vision_embeds,
+            # Only Ling-3.3's compile policy warms the projection per encoder bucket.
+            padded_rows=(
+                pixel_values.shape[0] // merge_unit
+                if isinstance(self.model, LingCSAVLModel)
+                else vision_embeds.shape[0]
+            ),
+        )
+
+    def project_vision_embeds(
+        self, vision_embeds: torch.Tensor, *, padded_rows: int
+    ) -> torch.Tensor:
+        """Bridge the encoder's [rows, vision_out_dim] output to the text width.
+
+        padded_rows is the row count of the encoder's padded input. Rows staged on
+        the host are projected at that count, so images that share an encoder
+        bucket also share one projection program, whatever their real sizes.
+        """
+        real_rows = vision_embeds.shape[0]
         # The TPU ViT runner stages its output on the host; the bridge
         # projection weights live on the device. Backends that keep the
         # embeds and the weights on the same device skip the move.
         if vision_embeds.device != self.linear_proj[0].weight.device:
+            vision_embeds = F.pad(vision_embeds, (0, 0, 0, padded_rows - real_rows))
             vision_embeds = vision_embeds.to(self.linear_proj[0].weight.device)
         vision_embeds = self.linear_proj(vision_embeds)
         if self.norm_query_embeds:
@@ -232,8 +283,11 @@ class BailingMoeV3VLForConditionalGeneration(nn.Module):
         # The TPU embed merge (mm_embed_tpu._place_mm_rows) index_puts these
         # rows into a host matrix unless SGLANG_TPU_MM_EMBED_ON_DEVICE is set.
         if _is_tpu and not envs.SGLANG_TPU_MM_EMBED_ON_DEVICE.get():
-            return vision_embeds.to("cpu")
-        return vision_embeds
+            vision_embeds = vision_embeds.to("cpu")
+        if vision_embeds.shape[0] == real_rows:
+            return vision_embeds
+        # A copy, or a cached embedding would keep the whole bucket alive.
+        return vision_embeds[:real_rows].clone()
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         if not self._build_mm_encoders:

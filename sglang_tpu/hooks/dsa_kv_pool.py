@@ -13,7 +13,8 @@ size_tpu_dsa_kv_pool
        TpuSplitMLATokenToKVPool, recount the cell size from the pool's own
        bytes_per_token for the layers this runner allocates, plus the EAGLE /
        MTP draft's layers the target reserves for on the stage that hosts the
-       draft (the last PP stage; every stage when pp_size == 1).
+       draft (the last PP stage; every stage when pp_size == 1). For Ling CSA,
+       reserve the request-slot raw ring separately and keep the DSpark charge.
   Upstream PR or issue: sgl-project/sglang-torchtpu#1072.
   Remove when: the configurator asks the platform pool for its bytes per token.
 """
@@ -89,8 +90,36 @@ def _hosts_draft(kvc) -> bool:
     return kvc.pp_size <= 1 or kvc.pp_group.is_last_rank
 
 
+def _ling_request_slots(kvc) -> int:
+    """Request table cap before KV/KDA limits, including the padding slot."""
+    from sglang.srt.runtime_context import get_schedule
+
+    # The TPU batch-limit hook supplies max_running_requests even when omitted.
+    return max(1, get_schedule().max_running_requests // kvc.attn_dp_size) + 1
+
+
+def _ling_raw_ring_bytes(kvc, num_layers: int) -> int:
+    """Ling computes a fresh index at every full-attention layer."""
+    from sglang.srt.configs.model_config import (
+        get_dsa_index_head_dim,
+        get_dsa_index_kpool,
+    )
+    from sglang_tpu.kv_pool import kpool_raw_ring_pages, kpool_raw_row_bytes
+
+    hf_config = kvc.model_config.hf_config
+    page_size = kvc.pool_page_size
+    pages = kpool_raw_ring_pages(
+        page_size=page_size, kpool=get_dsa_index_kpool(hf_config)
+    )
+    if not pages:
+        return 0
+    slots = _ling_request_slots(kvc)
+    row_bytes = kpool_raw_row_bytes(get_dsa_index_head_dim(hf_config))
+    return num_layers * slots * pages * page_size * row_bytes
+
+
 def size_tpu_dsa_kv_pool(result: None, configurator, kvc, *args, **kwargs) -> None:
-    from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.configs.model_config import is_deepseek_dsa, is_ling_csa
     from sglang.srt.mem_cache.kv_cache_configurator import draft_loc_space_scale
     from sglang.srt.platforms import current_platform
     from sglang.srt.runtime_context import get_parallel
@@ -104,9 +133,10 @@ def size_tpu_dsa_kv_pool(result: None, configurator, kvc, *args, **kwargs) -> No
         )
     ):
         return result
+    layer_ids = _attention_layer_ids(kvc)
     cell_size = _split_pool_bytes(
         kvc,
-        layer_ids=_attention_layer_ids(kvc),
+        layer_ids=layer_ids,
         all_index_layers=kvc.is_draft_worker,
         index_dcp=1 if kvc.is_draft_worker and kvc.loc_space_scale > 1 else None,
     )
@@ -130,5 +160,32 @@ def size_tpu_dsa_kv_pool(result: None, configurator, kvc, *args, **kwargs) -> No
             all_index_layers=True,
             index_dcp=1 if draft_scale > 1 else None,
         )
+    if is_ling_csa(kvc.model_config.hf_config):
+        from sglang.srt.model_executor.pool_configurator import _dflash_draft_cell_size
+        from sglang.srt.runtime_context import get_spec
+        from sglang_tpu.envs import envs as tpu_envs
+
+        # Each pool allocates a padding page. Core's ring, if enabled, is
+        # already charged during profiling and _dflash_draft_cell_size is 0.
+        page_size = kvc.pool_page_size
+        draft_cell = _dflash_draft_cell_size(configurator, kvc)
+        configurator._fixed_overhead_bytes += page_size * (cell_size + draft_cell)
+        configurator._fixed_overhead_bytes += _ling_raw_ring_bytes(kvc, len(layer_ids))
+        if draft_cell and tpu_envs.SGLANG_TPU_DFLASH_DRAFT_KV_RING.get():
+            # TPU's block drafter has its own ring switch. Match the draft
+            # worker's request-table rows and window, not the target context.
+            from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import (
+                DraftKvRing,
+            )
+
+            ring = DraftKvRing.create(
+                window=kvc.spec_aux_config.draft_model_config.hf_config.sliding_window,
+                verify_width=get_spec().speculative_num_draft_tokens,
+                page_size=page_size,
+            )
+            rows = ring.num_tokens(_ling_request_slots(kvc))
+            configurator._fixed_overhead_bytes += rows * draft_cell
+        else:
+            cell_size += draft_cell
     configurator._cell_size = cell_size
     return result

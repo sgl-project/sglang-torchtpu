@@ -297,7 +297,9 @@ def apply_act_fn(acc: jax.Array, tile_n: int, fuse_act: str | None):
       acc: The accumulator array, with the last dimension being 2 * tile_n.
       tile_n: The size of the 'n' dimension for a single projection (gate or up).
       fuse_act: The name of the activation function to apply. Supported values are
-        "silu", "silu_and_mul_clamp", "gelu", "swigluoai", and
+        "silu", "silu_and_mul_clamp", "silu_and_mul_clamp:{limit}" (gate
+        clamped before the SiLU), "silu_post_clamp:{limit}" (after it), "gelu",
+        "swigluoai", and
         "situ:{beta}:{linear_beta|none}". If None, no activation is applied.
 
     Returns:
@@ -331,6 +333,11 @@ def apply_act_fn(acc: jax.Array, tile_n: int, fuse_act: str | None):
             gate = jnp.minimum(acc_gate, limit)
             up = jnp.clip(acc_up, -limit, limit)
             return (jax.nn.silu(gate.astype(jnp.float32)) * up).astype(acc.dtype)
+        case str() if fuse_act.startswith("silu_post_clamp:"):
+            limit = float(fuse_act.split(":")[1])
+            gate = jnp.minimum(jax.nn.silu(acc_gate.astype(jnp.float32)), limit)
+            up = jnp.clip(acc_up.astype(jnp.float32), -limit, limit)
+            return (gate * up).astype(acc.dtype)
         case "gelu":
             return jax.nn.gelu(acc_gate) * acc_up
         case "swigluoai":
@@ -1812,12 +1819,13 @@ def validate_inputs(
         )
         assert (
             fuse_act in ("gelu", "silu", "silu_and_mul_clamp", "swigluoai")
-            or fuse_act.startswith("silu_and_mul_clamp:")
+            or fuse_act.startswith(("silu_and_mul_clamp:", "silu_post_clamp:"))
             or fuse_act.startswith("situ:")
             or act_chunk(fuse_act) > 0
         ), (
             f"Unsupported fuse_act {fuse_act}. Supported values are 'gelu', 'silu',"
             " 'silu_and_mul_clamp', 'silu_and_mul_clamp:{limit}',"
+            " 'silu_post_clamp:{limit}',"
             " 'swigluoai', and 'situ:{beta}:{linear_beta|none}'."
         )
         size_n //= 2

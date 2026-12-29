@@ -19,7 +19,8 @@ dflash_mla_head_dims
   Why: core derives an MLA draft's shapes as MLA (attention_arch MLA, latent
        head dims). The draft pool, its byte budget and the RPA backend need MHA
        with the expanded dims (qk 192, v 128).
-  How: AFTER ModelConfig._derive_model_shapes: for a DFlash MLA draft, set
+  How: AFTER ModelConfig._derive_model_shapes: for a DFlash MLA draft, or
+       Ling-3.3's DSpark MLA draft (sglang_tpu.models.ling_v3_dspark), set
        attention_arch to MHA and head_dim / v_head_dim (and the SWA copies) to
        the expanded dims, and
        refuse a config whose KV head count differs from its attention heads
@@ -56,10 +57,11 @@ def dflash_mla_head_dims(result, model_config: Any, *args, **kwargs):
     from sglang_tpu.models.dflash_mla import is_dflash_mla_draft, mla_draft_head_dims
 
     archs = model_config.hf_config.architectures or []
-    if not any(a.startswith("DFlash") for a in archs):
-        return result
-    if not is_dflash_mla_draft(model_config.hf_config):
-        return result
+    if archs != ["LingV3ForCausalLMDSparkMLA"]:
+        if not any(a.startswith("DFlash") for a in archs):
+            return result
+        if not is_dflash_mla_draft(model_config.hf_config):
+            return result
     # DFlashMLAAttention runs every head as its own KV head, while the draft KV
     # pool is sized from the config's KV head count: the two must agree.
     num_heads = int(model_config.hf_text_config.num_attention_heads)

@@ -35,6 +35,7 @@ _PALLAS_DSA_INDEX_TOPK_OP = None
 _PALLAS_DSA_KPOOL_TOPK_OP = None
 _PALLAS_DSA_KPOOL_TOPK_SPLIT_OP = None
 _PALLAS_DSA_KPOOL_EXPAND_OP = None
+_PALLAS_LING_CSA_TOPK_OP = None
 
 
 def build_dsa_index_topk_op():
@@ -820,4 +821,199 @@ def kpool_indexer_forward(
         ape=indexer.index_kpool_compress_ape,
         weight_scale=indexer.softmax_scale * indexer.n_heads**-0.5,
         kpool=indexer.index_kpool,
+    )
+
+
+def build_ling_csa_topk_op():
+    """Register the Ling op once, outside the compiled per-layer forward."""
+    global _PALLAS_LING_CSA_TOPK_OP
+    if _PALLAS_LING_CSA_TOPK_OP is not None:
+        return _PALLAS_LING_CSA_TOPK_OP
+
+    import jax
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.attention.pallas.ling_csa import ling_csa_indexer_step
+
+    op_name = "sglang_tpu_pallas::ling_csa_topk"
+
+    def _wrapped(
+        query: jax.Array,
+        key: jax.Array,
+        gate: jax.Array,
+        head_weights: jax.Array,
+        ape: jax.Array,
+        norm_weight: jax.Array,
+        norm_bias: jax.Array,
+        inv_freq: jax.Array,
+        positions: jax.Array,
+        raw_cache: jax.Array,
+        pooled_cache: jax.Array,
+        kv_lens: jax.Array,
+        page_indices: jax.Array,
+        cu_q_lens: jax.Array,
+        distribution: jax.Array,
+        raw_page_base: jax.Array,
+        row_start: jax.Array,
+        norm_eps: float,
+        weight_scale: float,
+        topk: int,
+        kpool: int,
+        out_width: int,
+        decode_query_size: int,
+        max_query_length: int,
+        raw_ring_pages_cnt: int,
+        row_count: int,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return ling_csa_indexer_step(
+            query,
+            key,
+            gate,
+            head_weights,
+            ape,
+            norm_weight,
+            norm_bias,
+            inv_freq,
+            positions,
+            raw_cache,
+            pooled_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            raw_page_base,
+            norm_eps=norm_eps,
+            weight_scale=weight_scale,
+            topk=topk,
+            kpool=kpool,
+            out_width=out_width,
+            decode_query_size=decode_query_size,
+            max_query_length=max_query_length,
+            raw_ring_pages_cnt=raw_ring_pages_cnt,
+            row_start=row_start,
+            row_count=row_count,
+        )
+
+    raw, pooled = argnums(_wrapped, "raw_cache", "pooled_cache")
+    jax_kernel = _torch_pallas.custom_jax_kernel(
+        _wrapped,
+        name=f"jax_{op_name}",
+        static_argnums=argnums(
+            _wrapped,
+            "norm_eps",
+            "weight_scale",
+            "topk",
+            "kpool",
+            "out_width",
+            "decode_query_size",
+            "max_query_length",
+            "raw_ring_pages_cnt",
+            "row_count",
+        ),
+        donate_argnums=(raw, pooled),
+        input_output_aliases={raw: 1, pooled: 2},
+        warn_deprecated=False,
+    )
+
+    @torch.library.custom_op(
+        op_name, mutates_args=("raw_cache", "pooled_cache"), device_types=["tpu"]
+    )
+    def custom_op(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        gate: torch.Tensor,
+        head_weights: torch.Tensor,
+        ape: torch.Tensor,
+        norm_weight: torch.Tensor,
+        norm_bias: torch.Tensor,
+        inv_freq: torch.Tensor,
+        positions: torch.Tensor,
+        raw_cache: torch.Tensor,
+        pooled_cache: torch.Tensor,
+        kv_lens: torch.Tensor,
+        page_indices: torch.Tensor,
+        cu_q_lens: torch.Tensor,
+        distribution: torch.Tensor,
+        raw_page_base: torch.Tensor,
+        row_start: torch.Tensor,
+        norm_eps: float,
+        weight_scale: float,
+        topk: int,
+        kpool: int,
+        out_width: int,
+        decode_query_size: int,
+        max_query_length: int,
+        raw_ring_pages_cnt: int,
+        row_count: int,
+    ) -> torch.Tensor:
+        with tpu_info_for_cpu_export():
+            rows, _, _ = jax_kernel(
+                query,
+                key,
+                gate,
+                head_weights,
+                ape,
+                norm_weight,
+                norm_bias,
+                inv_freq,
+                positions,
+                raw_cache,
+                pooled_cache,
+                kv_lens,
+                page_indices,
+                cu_q_lens,
+                distribution,
+                raw_page_base,
+                row_start,
+                norm_eps,
+                weight_scale,
+                topk,
+                kpool,
+                out_width,
+                decode_query_size,
+                max_query_length,
+                raw_ring_pages_cnt,
+                row_count,
+            )
+        return rows
+
+    def _fake_impl(query: torch.Tensor, *args):
+        topk, kpool, out_width = args[-7:-4]
+        row_count = args[-1]
+        width = max(out_width, topk + kpool - 1)
+        shape = (row_count, topk // kpool) if row_count else (query.shape[0], width)
+        return query.new_empty(shape, dtype=torch.int32)
+
+    custom_op.register_fake(_fake_impl)
+    _PALLAS_LING_CSA_TOPK_OP = custom_op
+    return custom_op
+
+
+def ling_csa_indexer_forward(
+    indexer,
+    *,
+    backend: "TpuPallasSparseMlaAttnBackend",
+    x: torch.Tensor,
+    q_lora: torch.Tensor,
+    positions: torch.Tensor,
+    forward_batch: "ForwardBatch",
+    layer_id: int,
+) -> torch.Tensor:
+    """Replicated projections. In particular, do not normalize the raw key."""
+    query, _ = indexer.wq_b(q_lora)
+    key, _ = indexer.wk(x)
+    gate, _ = indexer.wk_gate(x)
+    # Match upstream's BF16 x BF16 -> FP32 head gate, not a BF16 GEMM output.
+    head_weights = torch.nn.functional.linear(
+        x.float(), indexer.weights_proj.weight.float()
+    )
+    return backend.index_topk_ling_csa(
+        indexer=indexer,
+        forward_batch=forward_batch,
+        layer_id=layer_id,
+        query=query.reshape(-1, indexer.n_heads, indexer.head_dim),
+        key=key,
+        gate=gate,
+        head_weights=head_weights,
+        positions=positions,
     )

@@ -2249,12 +2249,9 @@ class DeepseekV2AttentionMLA(
 
             if not self.skip_topk or is_nextn:
                 is_neox_style = not getattr(config, "indexer_rope_interleave", False)
-                indexer_cls = (
-                    IndexerKPool
-                    if get_dsa_index_kpool(config) > 1
-                    else dsa_indexer_cls()
-                )
-                indexer_kwargs = dict(
+                self.indexer = self._build_indexer(
+                    config,
+                    skip_rope=skip_rope,
                     hidden_size=hidden_size,
                     index_n_heads=get_dsa_index_n_heads(config),
                     index_head_dim=get_dsa_index_head_dim(config),
@@ -2271,11 +2268,7 @@ class DeepseekV2AttentionMLA(
                     quant_config=quant_config,
                     layer_id=layer_id,
                     alt_stream=alt_stream,
-                    config=config,
                 )
-                if indexer_cls is IndexerKPool:
-                    indexer_kwargs["skip_rope"] = skip_rope
-                self.indexer = indexer_cls(**indexer_kwargs)
 
         self.kv_b_proj = ColumnParallelLinear(
             self.kv_lora_rank,
@@ -2431,6 +2424,14 @@ class DeepseekV2AttentionMLA(
         self.init_mla_forward()
         self.init_mla_fused_rope_rocm_forward()
         self.init_mla_fused_rope_cpu_forward()
+
+    def _build_indexer(
+        self, config: PretrainedConfig, *, skip_rope: bool, **indexer_kwargs
+    ) -> nn.Module:
+        """The DSA indexer of this layer; a model with its own indexer overrides it."""
+        if get_dsa_index_kpool(config) > 1:
+            return IndexerKPool(config=config, skip_rope=skip_rope, **indexer_kwargs)
+        return dsa_indexer_cls()(config=config, **indexer_kwargs)
 
     @contextmanager
     def maybe_use_decode_attn_tp(self, forward_batch: ForwardBatch):

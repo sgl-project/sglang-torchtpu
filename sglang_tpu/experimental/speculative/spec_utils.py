@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -12,7 +12,7 @@ import torch
 from sglang.srt.utils.device import is_pin_memory_available
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.managers.schedule_batch import MultimodalInputs, ScheduleBatch
 
 
 def prompt_positions(*, prefix_lens: list[int], extend_lens: list[int]) -> torch.Tensor:
@@ -24,6 +24,38 @@ def prompt_positions(*, prefix_lens: list[int], extend_lens: list[int]) -> torch
     )
     row_starts = torch.repeat_interleave(torch.cumsum(extend, 0) - extend, extend)
     return starts + torch.arange(int(extend.sum())) - row_starts
+
+
+def prompt_mrope_positions(
+    *,
+    prefix_lens: list[int],
+    extend_lens: list[int],
+    multimodal_inputs: Sequence[MultimodalInputs | None],
+) -> torch.Tensor:
+    """CPU [3, sum(extend_lens)] (t, h, w) rope positions of the same prompt rows."""
+    assert len(prefix_lens) == len(extend_lens) == len(multimodal_inputs)
+    parts = []
+    for prefix, extend, mm_input in zip(
+        prefix_lens, extend_lens, multimodal_inputs, strict=True
+    ):
+        # Tokens the request's position table does not cover are text: their three
+        # positions are the token index shifted by the request's delta.
+        table = None if mm_input is None else mm_input.mrope_positions
+        covered = (
+            torch.empty((3, 0), dtype=torch.int64)
+            if table is None
+            else table[:, prefix : prefix + extend].to("cpu", torch.int64)
+        )
+        text = torch.arange(prefix + covered.shape[1], prefix + extend)
+        parts += [covered, (text + mrope_delta(mm_input)).expand(3, -1)]
+    return torch.cat(parts, dim=1)
+
+
+def mrope_delta(mm_input: MultimodalInputs | None) -> int:
+    """Rope position minus token index of the text after a request's media."""
+    if mm_input is None or mm_input.mrope_position_delta is None:
+        return 0
+    return int(mm_input.mrope_position_delta.item())
 
 
 def pad_rows(tensor: torch.Tensor, rows: int) -> torch.Tensor:

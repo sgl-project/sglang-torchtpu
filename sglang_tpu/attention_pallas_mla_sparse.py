@@ -28,6 +28,7 @@ from sglang.srt.configs.model_config import (
     get_dsa_index_kpool,
     get_dsa_index_topk,
     get_dsa_mtp_topk_width,
+    is_ling_csa,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang_tpu.attention_pallas_mla import (
@@ -61,8 +62,10 @@ from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_kpool_expand_op,
     build_dsa_kpool_topk_op,
     build_dsa_kpool_topk_split_op,
+    build_ling_csa_topk_op,
     indexer_forward,
     kpool_indexer_forward,
+    ling_csa_indexer_forward,
 )
 from sglang_tpu.dsa_layer_kv_store_op import (
     call_op,
@@ -434,9 +437,14 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         super().__init__(model_runner, speculative_step_id)
         self._topk = get_dsa_index_topk(hf_config)
         self.raw_ring_pages_cnt = 0
+        self._ling_csa = is_ling_csa(hf_config)
         if self._kpool > 1:
             self._kpool_width = topk_row_width(hf_config)
-            self._index_topk_op = build_dsa_kpool_topk_op()
+            self._index_topk_op = (
+                build_ling_csa_topk_op()
+                if self._ling_csa
+                else build_dsa_kpool_topk_op()
+            )
             pool = _split_pool(self.token_to_kv_pool)
             self.raw_ring_pages_cnt = pool.raw_ring_pages_cnt
             pool.attach_raw_ring(self.req_to_token_pool.req_to_token.shape[0])
@@ -641,7 +649,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         if self._kpool > 1:
             # Pooled indexer: the ranks exchange picked pools (topk // kpool
             # per row), not token rows, and expand them after the all-reduce.
-            self._index_topk_split_op = build_dsa_kpool_topk_split_op()
+            if not self._ling_csa:
+                self._index_topk_split_op = build_dsa_kpool_topk_split_op()
             self._kpool_expand_op = build_dsa_kpool_expand_op()
         else:
             self._index_topk_split_op = build_dsa_index_topk_split_op()
@@ -742,6 +751,16 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         layer_id: int,
     ) -> torch.Tensor:
         """Run one layer's indexer. ``Indexer.forward_tpu`` calls this."""
+        if getattr(indexer, "is_ling_csa", False):
+            return ling_csa_indexer_forward(
+                indexer,
+                backend=self,
+                x=x,
+                q_lora=q_lora,
+                positions=positions,
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+            )
         if self._kpool > 1:
             return kpool_indexer_forward(
                 indexer,
@@ -1007,6 +1026,64 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             candidates[:, 0].contiguous(), candidates[:, 1].contiguous(), self._topk
         )
 
+    def index_topk_ling_csa(
+        self,
+        *,
+        indexer,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        gate: torch.Tensor,
+        head_weights: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Like KPool, store on all ranks but score only the local prefill slice."""
+        from sglang.srt.layers.dp_attention import _rank_tensor
+
+        metadata = self.forward_metadata
+        pool = self.token_to_kv_pool
+        num_tokens = query.shape[0]
+        kv_lens = _index_kv_lens(self, forward_batch)
+        raw_page_base, raw_ring_pages_cnt = self._raw_ring_args()
+        split_rows = self._indexer_split_rows(forward_batch, num_tokens)
+        if split_rows:
+            rank = _rank_tensor("attn_tp", query.device)
+            row_start = (rank * split_rows).to(torch.int32).reshape(1)
+        else:
+            row_start = kv_lens  # unused in the unsplit graph
+        rows = self._index_topk_op(
+            query.contiguous(),
+            key.contiguous(),
+            gate.contiguous(),
+            head_weights.contiguous(),
+            indexer.wk_gate_ape,
+            indexer.k_norm.weight,
+            indexer.k_norm.bias,
+            indexer.inv_freq,
+            positions.contiguous(),
+            pool.get_kpool_raw_cache(layer_id),
+            pool.get_index_key_cache(layer_id),
+            kv_lens,
+            _index_page_indices(self),
+            metadata.cu_q_lens,
+            metadata.distribution,
+            raw_page_base,
+            row_start,
+            indexer.k_norm_eps,
+            indexer.softmax_scale * indexer.n_heads**-0.5,
+            self._topk,
+            self._kpool,
+            self._kpool_width,
+            metadata.decode_query_size,
+            _kpool_query_bound(metadata, num_tokens=num_tokens),
+            raw_ring_pages_cnt,
+            split_rows,
+        )
+        if not split_rows:
+            return rows
+        return self._assemble_picked_pools(rows, rank, num_tokens, kv_lens, self._kpool)
+
     def index_topk_kpool(
         self,
         *,
@@ -1127,6 +1204,12 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             split_rows,
             raw_ring_pages_cnt,
         )  # i32[split_rows, topk // kpool]
+        return self._assemble_picked_pools(
+            local_picked, rank, num_tokens, kv_lens, kpool
+        )
+
+    def _assemble_picked_pools(self, local_picked, rank, num_tokens, kv_lens, kpool):
+        metadata = self.forward_metadata
         picked = _assemble_split_rows(
             local_picked, rank, self._idx_split_size, self._idx_split_group.all_reduce
         )

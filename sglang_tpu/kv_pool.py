@@ -115,6 +115,11 @@ def _cdiv(a: int, b: int) -> int:
     return (a + b - 1) // b
 
 
+def kpool_raw_row_bytes(index_head_dim: int) -> int:
+    """One BF16 key and gate per token, in either the paged or ring layout."""
+    return 2 * index_head_dim * torch.bfloat16.itemsize
+
+
 def kpool_raw_ring_pages(*, page_size: int, kpool: int) -> int:
     """Ring pages per request slot for the pooled indexer's raw key|gate rows,
     or 0 to keep one raw row per cached token.
@@ -1459,7 +1464,7 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         A raw ring is sized by request slots, not tokens, so it is not counted."""
         index_bytes = cls.index_key_record_bytes(index_head_dim) // index_kpool
         if index_kpool > 1 and not raw_ring:
-            index_bytes += 2 * index_head_dim * torch.bfloat16.itemsize
+            index_bytes += kpool_raw_row_bytes(index_head_dim)
         index_bytes *= index_dcp
         layer_bytes = cls.NOPE_BYTES + cls.rope_bytes_per_token(qk_rope_head_dim)
         return len(index_key_layers) * layer_bytes + sum(index_key_layers) * index_bytes

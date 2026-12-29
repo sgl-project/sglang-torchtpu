@@ -60,6 +60,7 @@ def _invoke_v3_kernel(
     rel_r=None,
     rel_proj=None,
     token_sink=None,
+    sliding_window_from_block=False,
 ):
     return jax_rpa(
         queries,
@@ -79,6 +80,7 @@ def _invoke_v3_kernel(
         causal=1 if use_causal_mask else 0,
         sm_scale=sm_scale,
         sliding_window=sliding_window,
+        sliding_window_from_block=sliding_window_from_block,
         soft_cap=soft_cap,
         k_scale=k_scale,
         v_scale=v_scale,
@@ -96,6 +98,7 @@ RPA_V3_SPEC = RpaKernelSpec(
     is_batched=False,
     supports_decode_query_size=True,
     supports_rel_bias=True,
+    supports_sliding_window_from_block=True,
 )
 
 
