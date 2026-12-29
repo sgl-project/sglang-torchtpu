@@ -327,3 +327,7 @@ def test_malformed_host_group_keys_fail(tmp_path, host0_payload, host1_payload):
     second.write_text(json.dumps(dict(host1_payload, topology=topology)))
     with pytest.raises(RuntimeError, match="inconsistent graph keys"):
         wait_for_verification(lambda: [first, second], timeout=30)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
