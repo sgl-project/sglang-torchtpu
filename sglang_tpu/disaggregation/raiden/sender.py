@@ -1609,7 +1609,29 @@ class RaidenKVSender(CommonKVSender):
             # overwrite a Failed that landed in between.
             self.kv_mgr.finalize_send(self.bootstrap_room, self.aux_index)
 
+    def _snapshot_pipeline_transfer_counts(self) -> None:
+        """Latch post-skip pipeline page counts before ``clear_room`` drops
+        room state so ``get_transfer_metric()`` reflects actual wire transfers
+        even when the scheduler calls ``clear()`` before reading metrics."""
+        if getattr(self, "_pipeline_counts_snapshotted", False):
+            return
+        take_counts = getattr(
+            self.kv_mgr, "take_pipeline_transferred_page_counts", None
+        )
+        if not callable(take_counts):
+            return
+        counts = take_counts(self.bootstrap_room)
+        if (
+            isinstance(counts, tuple)
+            and len(counts) == 2
+            and isinstance(counts[0], int)
+            and isinstance(counts[1], int)
+        ):
+            self._transfer_num_kv_indices, self._transfer_num_state_indices = counts
+            self._pipeline_counts_snapshotted = True
+
     def _finalize_transfer_latency(self) -> None:
+        self._snapshot_pipeline_transfer_counts()
         if self._transfer_metric.transfer_latency_s is not None:
             return
         # Save it now: clear() runs before the scheduler stamps the stage.
@@ -1735,6 +1757,7 @@ class RaidenKVSender(CommonKVSender):
         return KVTransferError(self.bootstrap_room, reason)
 
     def clear(self) -> None:
+        self._snapshot_pipeline_transfer_counts()
         mark_cleared = getattr(self.kv_mgr, "mark_room_cleared", None)
         if mark_cleared is not None:
             mark_cleared(self.bootstrap_room)

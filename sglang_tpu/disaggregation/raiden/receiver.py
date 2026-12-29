@@ -1801,6 +1801,8 @@ class RaidenKVReceiver(CommonKVReceiver):
             # The manager turned the room Transferring inside the admission.
             self._started = True
             return KVPoll.Transferring
+        if self.kv_mgr.is_failed(self.bootstrap_room):
+            return self._conclude_failed()
         return self.kv_mgr.check_status(self.bootstrap_room)
 
     def _check_handshake_timeout(self, status: KVPoll) -> Optional[str]:

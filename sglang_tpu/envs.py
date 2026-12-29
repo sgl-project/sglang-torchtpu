@@ -603,6 +603,29 @@ class TpuEnvs:
     SGLANG_RAIDEN_PIPELINE_STAGE_GROUP = EnvInt(1)
     # Decode: threads coordinating pipeline transfers, one client each.
     SGLANG_RAIDEN_PIPELINE_COORD_WORKERS = EnvInt(1)
+    # Pipeline prefill: max full-attention pages per closing transfer part
+    # (0 = auto copy-plan cap). Values > 0 cut long non-prefix transfers into
+    # sequential parts via _cap_closing() to bound per-burst TPU H2D DMA time.
+    SGLANG_RAIDEN_PIPELINE_MAX_TRANSFER_PAGES = EnvInt(0)
+    # Pipeline decode (rank 0): max concurrent in-flight Raiden H2D pulls
+    # admitted at once (0 = staging capacity only). Values > 0 serialize bounded
+    # chunks so H2D KV waves cannot head-of-line block Decode result D2H copies.
+    SGLANG_RAIDEN_PIPELINE_MAX_INFLIGHT_PULLS = EnvInt(0)
+    # Pipeline decode (rank 0): pull scheduling policy across ready rooms when
+    # concurrent pulls are capped ("fifo" = legacy admission latch, "wspt" =
+    # Smith's rule p0_held_pages / remaining_pull_cost with aging promotion).
+    SGLANG_RAIDEN_PIPELINE_PULL_SCHEDULE = EnvStr("fifo")
+    # Pipeline decode (rank 0, wspt): fixed controller-RPC cost per transfer
+    # part expressed in equivalent full-attention pages for Smith's rule.
+    SGLANG_RAIDEN_PIPELINE_PULL_RPC_EQUIV_PAGES = EnvInt(64)
+    # Pipeline decode (rank 0, wspt): aging multiplier for anti-starvation; a
+    # room waiting past max(PULL_MIN_AGING_WAIT_S, aging_factor * est_pull_s)
+    # promotes to the aged tier.
+    SGLANG_RAIDEN_PIPELINE_PULL_AGING_FACTOR = EnvFloat(4.0)
+    # Pipeline decode (rank 0, wspt): minimum wait floor in seconds before a
+    # room can age-promote ahead of higher-WSPT rooms (guards small 1-part rooms
+    # against burst-induced FIFO collapse).
+    SGLANG_RAIDEN_PIPELINE_PULL_MIN_AGING_WAIT_S = EnvFloat(1.5)
     # Pipeline prefill: each stage registers its share of the closing transfer
     # at the final chunk's launch, the last stage once its tokens are copied.
     SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE = EnvBool(False)

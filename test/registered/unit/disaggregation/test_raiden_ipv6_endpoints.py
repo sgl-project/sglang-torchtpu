@@ -291,5 +291,118 @@ class TestIPv6Delivery(CustomTestCase):
         self.assertFalse(self.pull.poll(1000))
 
 
+class TestPoolTransferIPv6AndFailureCleanup(CustomTestCase):
+    """Pipeline ReshardStore brackets IPv6 literals and _poll_producer handles
+    failed unclaimed registrations without raising _EARLY_COMPLETION."""
+
+    def _run_rendezvous(self, local_ip):
+        from sglang_tpu.disaggregation.raiden.pool_transfer import RaidenPoolTransfer
+
+        captured = []
+
+        class FakeRaidenId:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        class FakeReshardStore:
+            def __init__(self, raiden_id, *, store_server_ip):
+                captured.append((raiden_id.kwargs, store_server_ip))
+                self.reshard_service_port = 43169
+                self.raiden_controller_address = f"{store_server_ip}:32769"
+
+        fake_mod = types.ModuleType("tpu_sync.api.torch.reshard_store")
+        fake_mod.RaidenId = FakeRaidenId
+        fake_mod.ReshardStore = FakeReshardStore
+        modules = {
+            "tpu_sync": types.ModuleType("tpu_sync"),
+            "tpu_sync.api": types.ModuleType("tpu_sync.api"),
+            "tpu_sync.api.torch": types.ModuleType("tpu_sync.api.torch"),
+            "tpu_sync.api.torch.reshard_store": fake_mod,
+        }
+        pt = RaidenPoolTransfer.__new__(RaidenPoolTransfer)
+        pt.rank = 0
+        pt.pools = [{"tag": "full"}]
+        pt.manager = types.SimpleNamespace(
+            local_ip=local_ip,
+            _control_port=31000,
+            pp_size=1,
+            pp_rank=0,
+            attn_tp_size=1,
+            attn_tp_rank=0,
+        )
+        with patch.dict(sys.modules, modules):
+            reshard_addr, controller_addr, side_addrs, ring_addrs = pt._rendezvous(
+                side=None, ring=False
+            )
+        return captured, reshard_addr, controller_addr, side_addrs, ring_addrs
+
+    def test_reshard_store_brackets_bare_ipv6(self):
+        captured, reshard_addr, controller_addr, _, _ = self._run_rendezvous(V6_PREFILL)
+        self.assertEqual(len(captured), 1)
+        raiden_kwargs, store_ip = captured[0]
+        self.assertEqual(store_ip, f"[{V6_PREFILL}]")
+        self.assertEqual(raiden_kwargs["job_replica_id"], f"[{V6_PREFILL}]:31000")
+        self.assertEqual(reshard_addr, f"[{V6_PREFILL}]:43169")
+        self.assertEqual(controller_addr, f"[{V6_PREFILL}]:32769")
+
+    def test_reshard_store_keeps_ipv4_unchanged(self):
+        captured, reshard_addr, controller_addr, _, _ = self._run_rendezvous("10.0.0.2")
+        raiden_kwargs, store_ip = captured[0]
+        self.assertEqual(store_ip, "10.0.0.2")
+        self.assertEqual(raiden_kwargs["job_replica_id"], "10.0.0.2:31000")
+        self.assertEqual(reshard_addr, "10.0.0.2:43169")
+        self.assertEqual(controller_addr, "10.0.0.2:32769")
+
+    def test_poll_producer_cancels_failed_unclaimed_room_without_crash(self):
+        from sglang_tpu.disaggregation.raiden import pool_ring_engine, pool_side_engine
+        from sglang_tpu.disaggregation.raiden.pool_transfer import (
+            _EARLY_COMPLETION,
+            RaidenPoolTransfer,
+        )
+
+        pt = RaidenPoolTransfer.__new__(RaidenPoolTransfer)
+        pt.manager = types.SimpleNamespace(_aborted={})
+        pt.stage = {}
+        pt.early = {}
+        pt.done_send = set()
+        pt.failed = {ROOM}
+        pt.retired = set()
+        pt.release_requests = {}
+        pt.sent = {
+            ROOM: {
+                "full": [1, 2],
+                "registered": True,
+                "expires": float("inf"),
+            }
+        }
+        pt.client = Mock()
+        pt.unit = object()
+        pt.side = None
+        pt.ring = None
+        pt._expire_parts = Mock()
+        pt._try_release = Mock()
+        pt._owns_pages = Mock(return_value=True)
+
+        # Case 1: unclaimed failed room -> cancelled cleanly, complete never called.
+        with patch.object(
+            pool_side_engine, "cancel_unclaimed", return_value=True
+        ) as mock_cancel:
+            pt._poll_producer()
+        mock_cancel.assert_called_once_with(pt, str(ROOM), ROOM, registered=True)
+        pt.client.complete_request_blocks.assert_not_called()
+        self.assertIn(ROOM, pt.retired)
+
+        # Case 2: partially claimed failed room raising _EARLY_COMPLETION -> tolerated.
+        pt.retired.clear()
+        pt.client.complete_request_blocks.side_effect = RuntimeError(_EARLY_COMPLETION)
+        with (
+            patch.object(pool_side_engine, "cancel_unclaimed", return_value=False),
+            patch.object(pool_side_engine, "complete_twin"),
+            patch.object(pool_ring_engine, "complete"),
+        ):
+            pt._poll_producer()
+        self.assertIn(ROOM, pt.retired)
+
+
 if __name__ == "__main__":
     unittest.main()

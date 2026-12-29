@@ -13,10 +13,14 @@ from unittest.mock import Mock, patch
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.disaggregation.utils import _poll_with_failure_injection
+from sglang.srt.plugins.hook_registry import HookType
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu.disaggregation.raiden.common import get_raiden_kv_caches
-from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
+from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager, batch_drain_scope
+from sglang_tpu.disaggregation.raiden.dram_offload_channel import DramOffloadChannel
 from sglang_tpu.disaggregation.raiden.host_pool import (
     StagingAdmission,
     node_worker_rank,
@@ -38,7 +42,9 @@ from sglang_tpu.disaggregation.raiden.pool_transfer import (
     pool_manifest,
     warn_if_staging_exceeds_premapped,
 )
+from sglang_tpu.disaggregation.raiden.receiver import RaidenKVReceiver
 from sglang_tpu.disaggregation.raiden.serde import MessageTag, RoomFailed
+from sglang_tpu.hooks import raiden_batch_drain
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -1352,6 +1358,166 @@ class TestDraftPoolGroups(unittest.TestCase):
         self.assertEqual(
             (swa_spans[1].spans[0].size_bytes, swa_spans[1].spans[0].src_stride_bytes),
             (512, 2048),
+        )
+
+
+class TestListenerPullAndBatchDrain(unittest.TestCase):
+    def _make_decode_manager_and_pipe(self, room: int = 7, pp_sources: int = 2):
+        pipe = transfer(producer=False, pp_size=1, pp_rank=0)
+        manager = RaidenKVManager.__new__(RaidenKVManager)
+        manager.disaggregation_mode = DisaggregationMode.DECODE
+        manager.pp_size = 1
+        manager.pp_rank = 0
+        manager.attn_tp_size = 1
+        manager.attn_tp_rank = 0
+        manager._pipeline_enabled = True
+        manager._pipeline_init_lock = threading.Lock()
+        manager._pipeline = pipe
+        manager._state_lock = threading.RLock()
+        manager._drain_lock = threading.Lock()
+        manager._status_lock = threading.Lock()
+        manager._aborted = {}
+        manager._failed = set()
+        manager._completed_recv = set()
+        manager._completed_send = set()
+        manager._timeout_s = 120
+        manager._monotonic = time.monotonic
+        manager._engine_poll_failing_since = {}
+        manager.failure_lock = threading.Lock()
+        manager.failure_records = {}
+        manager.request_status = {room: KVPoll.WaitingForInput}
+        manager.kv_args = SimpleNamespace(
+            total_kv_head_num=8, aux_data_ptrs=[], aux_item_lens=[]
+        )
+        manager.dram_offload_channel = None
+        pipe.manager = manager
+
+        req = receive(rank=0, pp_size=pp_sources)
+        req.ranks = set(range(pp_sources))
+        req.sources = {}
+        pipe.receives[room] = req
+        return manager, pipe
+
+    def _ready_frame(self, room: int, rank: int, pp_size: int = 2) -> list[bytes]:
+        meta = receive(rank=rank, pp_size=pp_size).sources[rank]
+        return [
+            MessageTag.PIPELINE_READY,
+            str(room).encode(),
+            json.dumps(meta).encode(),
+            b"",
+        ]
+
+    def test_on_pipeline_message_triggers_maybe_start_pull_on_final_stage_ready(self):
+        manager, pipe = self._make_decode_manager_and_pipe(room=7, pp_sources=2)
+
+        # Stage 0 arrives first: source set incomplete, must not start pull yet.
+        manager._dispatch(self._ready_frame(room=7, rank=0, pp_size=2))
+        pipe.executor.submit.assert_not_called()
+        self.assertEqual(manager.check_status(7), KVPoll.WaitingForInput)
+
+        # Final stage (rank 1) completes the source set: listener immediately
+        # triggers maybe_start_pull without waiting for receiver.poll().
+        manager._dispatch(self._ready_frame(room=7, rank=1, pp_size=2))
+        pipe.executor.submit.assert_called_once()
+        self.assertEqual(manager.check_status(7), KVPoll.Transferring)
+
+    def test_listener_maybe_start_pull_guarded_against_failed_room_races(self):
+        """A room already failed by peer heartbeat (KVPoll.Failed before
+        _conclude_failed inserts into _aborted), native failure (_failed), or
+        pipeline failure must never start a pull or reset status back to
+        KVPoll.Transferring when the final PIPELINE_READY arrives."""
+        cases = (
+            ("heartbeat_kvpoll_failed", lambda m, p: m.update_status(7, KVPoll.Failed)),
+            ("native_failed_set", lambda m, p: m._failed.add("7")),
+            ("pipeline_failed_set", lambda m, p: p.failed.add(7)),
+        )
+        for label, mark_failed in cases:
+            with self.subTest(case=label):
+                manager, pipe = self._make_decode_manager_and_pipe(room=7, pp_sources=2)
+                manager._dispatch(self._ready_frame(room=7, rank=0, pp_size=2))
+                mark_failed(manager, pipe)
+
+                manager._dispatch(self._ready_frame(room=7, rank=1, pp_size=2))
+
+                pipe.executor.submit.assert_not_called()
+                self.assertIsNone(pipe.receives[7].future)
+                if label == "heartbeat_kvpoll_failed":
+                    self.assertEqual(manager.check_status(7), KVPoll.Failed)
+
+    def test_batch_drain_scope_and_hook_coalesce_drain_engine(self):
+        manager = RaidenKVManager.__new__(RaidenKVManager)
+        manager._drain_lock = threading.Lock()
+        manager._state_lock = threading.RLock()
+        manager._status_lock = threading.Lock()
+        manager._aborted = {}
+        manager._failed = set()
+        manager._completed_recv = set()
+        manager._pipeline = None
+        manager.request_status = {room: KVPoll.Transferring for room in range(1, 9)}
+        manager._drain_engine_serialized = Mock()
+        manager.is_failed = lambda room: False
+        manager.is_recv_done = lambda room: False
+        manager.maybe_start_pull = lambda room: False
+
+        channel = DramOffloadChannel(manager)
+        channel.drain_host_reads = Mock(wraps=channel.drain_host_reads)
+        manager.dram_offload_channel = channel
+
+        receivers = []
+        for room in range(1, 9):
+            recv = RaidenKVReceiver.__new__(RaidenKVReceiver)
+            recv.kv_mgr = manager
+            recv.bootstrap_room = room
+            recv.conclude_state = None
+            recv._started = True
+            recv.init_time = time.time()
+            recv._handshake_start = time.time()
+            recv._handshake_timeout = 300.0
+            recv._check_waiting_timeout = lambda: None
+            receivers.append(recv)
+
+        # Pass 1: 8 receivers inside with_batch_drain, zero pending host reads.
+        polls = raiden_batch_drain.with_batch_drain(
+            _poll_with_failure_injection, receivers
+        )
+        self.assertEqual(polls, [int(KVPoll.Transferring)] * 8)
+        self.assertEqual(manager._drain_engine_serialized.call_count, 1)
+        self.assertEqual(channel.drain_host_reads.call_count, 0)
+
+        # Pass 2: an active host read is in flight (e.g., aborted room waiting
+        # on PrefixPull) -> drain_host_reads runs once (not 8 times).
+        channel._read_transfers["req-1"] = SimpleNamespace(req_id="req-1")
+        with batch_drain_scope():
+            for recv in receivers:
+                recv.poll()
+        self.assertEqual(manager._drain_engine_serialized.call_count, 2)
+        self.assertEqual(channel.drain_host_reads.call_count, 1)
+        channel._read_transfers.clear()
+
+        # Outside batch_drain_scope(), standalone receiver.poll() drains fresh
+        # every call.
+        receivers[0].poll()
+        receivers[0].poll()
+        self.assertEqual(manager._drain_engine_serialized.call_count, 4)
+
+        # Hook specs cover all three batched poll entrypoints with AROUND.
+        specs = raiden_batch_drain.hook_specs()
+        self.assertEqual(
+            [(target, htype) for target, _, htype in specs],
+            [
+                (
+                    "sglang.srt.disaggregation.utils._poll_with_failure_injection",
+                    HookType.AROUND,
+                ),
+                (
+                    "sglang.srt.disaggregation.utils._poll_with_failure_injection_pp",
+                    HookType.AROUND,
+                ),
+                (
+                    "sglang.srt.disaggregation.decode.DecodeTransferQueue.publish_pending_metadata",
+                    HookType.AROUND,
+                ),
+            ],
         )
 
 

@@ -1037,5 +1037,250 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     assert released == [req] and not sched._deferred_chunked_sender_aborts
 
 
+@pytest.mark.parametrize("prefix_pages", [0, 2, 5])
+def test_early_close_with_decode_radix_prefix_hits(world, prefix_pages):
+    """SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE=1 works with decode radix-cache prefix
+    hits across zero, partial, and full full-KV prefix hits (with SWA pages)."""
+    for s in world.stages:
+        s.early_parts = False
+        s.early_close = True
+        give_aux_buffers(s)
+    give_aux_buffers(world.decode)
+
+    all_src_full = list(range(10, 15))
+    src_swa = [30]
+    page_size = world.stages[0].manager.kv_args.page_size
+    prefix_len = prefix_pages * page_size
+    expected_full_count = len(all_src_full) - prefix_pages
+    dst_full = list(range(100, 100 + expected_full_count))
+    dst_swa = [200]
+
+    world.decode.register_decode(
+        ROOM, dst_full, dst_swa, 0, world.infos, prefix_len=prefix_len
+    )
+    world.pump()
+
+    world.stages[0].close_early(ROOM, all_src_full, src_swa)
+    world.pump()
+    assert not world.controller.transfers
+    last = world.stages[1]
+    last.close_early(ROOM, all_src_full, src_swa, first_token_aux(last, 42))
+    world.pump()
+
+    assert world.decode.aux_rows[0][0][0] == 42
+    assert world.decode.maybe_start_pull(ROOM) is True
+    (closing,) = world.controller.transfers
+    assert closing["req_id"] == str(ROOM)
+    assert closing["dst_device_block_ids"] == dst_full * 2 + dst_swa * 2
+    for s in world.stages:
+        assert s.sent[ROOM]["skip"] == prefix_pages
+        assert (
+            world.controller.registered[str(ROOM)][s.rank][1]
+            == all_src_full[prefix_pages:]
+        )
+
+    for actor in (*world.stages, world.decode):
+        poll(actor)
+    assert str(ROOM) in world.decode.manager._completed_recv
+    for s in world.stages:
+        assert str(ROOM) in s.manager._completed_send
+
+    queued = len(world.stages[0].manager.bus["queue"])
+    for s in world.stages:
+        prefill_pages(s, all_src_full, swa=src_swa)
+        assert s.finalize_send(ROOM, None) is True
+    assert len(world.stages[0].manager.bus["queue"]) == queued
+
+
+def test_early_close_with_full_decode_prefix_hit_and_no_swa_releases_room(world):
+    """When decode radix cache covers 100% of full-KV pages and there are no SWA
+    pages, early close completes via PIPELINE_RELEASE with zero controller
+    transfers and finalize_send succeeds."""
+    for s in world.stages:
+        s.early_parts = False
+        s.early_close = True
+        give_aux_buffers(s)
+    give_aux_buffers(world.decode)
+
+    all_src_full = list(range(10, 15))
+    page_size = world.stages[0].manager.kv_args.page_size
+    world.decode.register_decode(
+        ROOM, [], [], 0, world.infos, prefix_len=len(all_src_full) * page_size
+    )
+    world.pump()
+
+    world.stages[0].close_early(ROOM, all_src_full, [])
+    last = world.stages[1]
+    last.close_early(ROOM, all_src_full, [], first_token_aux(last, 77))
+    world.pump()
+
+    assert world.decode.aux_rows[0][0][0] == 77
+    assert world.decode.maybe_start_pull(ROOM) is True
+    assert world.controller.transfers == []
+    assert [frames[0] for _, frames in world.stages[0].manager.bus["queue"]] == [
+        MessageTag.PIPELINE_RELEASE,
+        MessageTag.PIPELINE_RELEASE,
+    ]
+    world.pump()
+    poll(world.decode)
+    assert str(ROOM) in world.decode.manager._completed_recv
+    for s in world.stages:
+        prefill_pages(s, all_src_full, swa=[])
+        assert s.finalize_send(ROOM, None) is True
+
+
+def test_early_close_before_pipeline_req_recloses_with_decode_prefix(world):
+    """If close_early runs before PIPELINE_REQ arrives (and before send_blocks
+    is populated), _close_again re-slices from the captured all_full page list
+    so only uncached pages transfer."""
+    for s in world.stages:
+        s.early_parts = False
+        s.early_close = True
+        give_aux_buffers(s)
+    give_aux_buffers(world.decode)
+
+    all_src_full = list(range(10, 15))
+    world.stages[0].close_early(ROOM, all_src_full, [30])
+    last = world.stages[1]
+    last.close_early(ROOM, all_src_full, [30], first_token_aux(last, 99))
+    assert world.controller.registered == {}
+
+    page_size = world.stages[0].manager.kv_args.page_size
+    world.decode.register_decode(
+        ROOM, [100, 101, 102], [200], 0, world.infos, prefix_len=2 * page_size
+    )
+    world.pump()
+
+    assert world.decode.aux_rows[0][0][0] == 99
+    assert world.decode.maybe_start_pull(ROOM) is True
+    (closing,) = world.controller.transfers
+    assert closing["dst_device_block_ids"] == [100, 101, 102] * 2 + [200] * 2
+    for s in world.stages:
+        assert s.sent[ROOM]["skip"] == 2
+        assert world.controller.registered[str(ROOM)][s.rank][1] == [12, 13, 14]
+        poll(s)
+    poll(world.decode)
+    assert str(ROOM) in world.decode.manager._completed_recv
+    for s in world.stages:
+        prefill_pages(s, all_src_full, swa=[30])
+        assert s.finalize_send(ROOM, None) is True
+
+
+def test_early_close_with_decode_prefix_and_transfer_page_cap(world):
+    """A long non-prefix suffix cut by _cap_closing moves its capped parts plus
+    closing share, and finalize_send detects page mismatches inside capped parts
+    as well as the closing tail."""
+    for s in world.stages:
+        s.early_parts = False
+        s.early_close = True
+        s.max_transfer_pages = 2
+        give_aux_buffers(s)
+    give_aux_buffers(world.decode)
+
+    all_src_full = list(range(10, 15))
+    page_size = world.stages[0].manager.kv_args.page_size
+    world.decode.register_decode(
+        ROOM, [100, 101, 102, 103], [200], 0, world.infos, prefix_len=1 * page_size
+    )
+    world.pump()
+
+    world.stages[0].close_early(ROOM, all_src_full, [30])
+    last = world.stages[1]
+    last.close_early(ROOM, all_src_full, [30], first_token_aux(last, 55))
+    world.pump()
+
+    assert world.decode.maybe_start_pull(ROOM) is True
+    part0 = next(t for t in world.controller.transfers if t["req_id"] == f"{ROOM}.p0")
+    closing = next(t for t in world.controller.transfers if t["req_id"] == str(ROOM))
+    assert part0["dst_device_block_ids"] == [100, 101] * 2
+    assert closing["dst_device_block_ids"] == [102, 103] * 2 + [200] * 2
+    for actor in (*world.stages, world.decode):
+        poll(actor)
+    assert str(ROOM) in world.decode.manager._completed_recv
+
+    # Stage 0 matches all non-prefix pages (both capped part and closing tail).
+    prefill_pages(world.stages[0], all_src_full, swa=[30])
+    assert world.stages[0].finalize_send(ROOM, None) is True
+
+    # Stage 1 mutates a page inside the capped part (index 1, after skip=1):
+    # finalize_send must reject it via part_mismatch.
+    prefill_pages(world.stages[1], [10, 99, 12, 13, 14], swa=[30])
+    assert world.stages[1].finalize_send(ROOM, None) is False
+    assert "differ" in world.stages[1].manager.failure_records[ROOM]
+
+
+def test_early_close_with_decode_prefix_detects_tail_mismatch(world):
+    """When decode skips a radix prefix, finalize_send still fails the room if
+    a non-prefix closing page diverges from what close_early registered."""
+    for s in world.stages:
+        s.early_parts = False
+        s.early_close = True
+        give_aux_buffers(s)
+    give_aux_buffers(world.decode)
+
+    all_src_full = list(range(10, 15))
+    page_size = world.stages[0].manager.kv_args.page_size
+    world.decode.register_decode(
+        ROOM, [100, 101, 102], [200], 0, world.infos, prefix_len=2 * page_size
+    )
+    world.pump()
+    claim_without_landing(world)
+
+    world.stages[0].close_early(ROOM, all_src_full, [30])
+    last = world.stages[1]
+    last.close_early(ROOM, all_src_full, [30], first_token_aux(last, 12))
+    world.pump()
+    assert world.decode.maybe_start_pull(ROOM) is True
+
+    prefill_pages(world.stages[0], [10, 11, 12, 13, 99], swa=[30])
+    assert world.stages[0].finalize_send(ROOM, None) is False
+    assert "differ" in world.stages[0].manager.failure_records[ROOM]
+
+
+def test_max_inflight_pulls_serializes_capped_closing_parts(world):
+    """max_in_flight=1 on decode's StagingAdmission serializes capped closing
+    parts so at most one bounded H2D transfer is active at a time."""
+    for s in world.stages:
+        s.early_parts = False
+        s.early_close = True
+        s.max_transfer_pages = 2
+        give_aux_buffers(s)
+    give_aux_buffers(world.decode)
+    world.decode.admission.max_in_flight = 1
+
+    all_src_full = list(range(10, 15))
+    page_size = world.stages[0].manager.kv_args.page_size
+    world.decode.register_decode(
+        ROOM, [100, 101, 102, 103], [200], 0, world.infos, prefix_len=1 * page_size
+    )
+    world.pump()
+    claim_without_landing(world)
+
+    world.stages[0].close_early(ROOM, all_src_full, [30])
+    last = world.stages[1]
+    last.close_early(ROOM, all_src_full, [30], first_token_aux(last, 55))
+    world.pump()
+
+    # First call admits only part 0; closing transfer stays queued behind it.
+    assert world.decode.maybe_start_pull(ROOM) is False
+    assert [t["req_id"] for t in world.controller.transfers] == [f"{ROOM}.p0"]
+    assert len(world.decode.admission) == 1
+
+    # Landing part 0 releases the single pull slot so the closing share starts.
+    world.decode.engine.received.append(f"{ROOM}.p0")
+    poll(world.decode)
+    assert len(world.decode.admission) == 0
+
+    assert world.decode.maybe_start_pull(ROOM) is True
+    assert [t["req_id"] for t in world.controller.transfers] == [
+        f"{ROOM}.p0",
+        str(ROOM),
+    ]
+    world.decode.engine.received.append(str(ROOM))
+    poll(world.decode)
+    assert str(ROOM) in world.decode.manager._completed_recv
+    assert len(world.decode.admission) == 0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

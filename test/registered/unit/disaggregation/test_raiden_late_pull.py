@@ -118,7 +118,7 @@ class TestLatePullIsNotIssued(unittest.TestCase):
             first = recv.poll()
             second = recv.poll()
 
-        self.assertEqual((first, second), (KVPoll.WaitingForInput, KVPoll.Failed))
+        self.assertEqual((first, second), (KVPoll.Failed, KVPoll.Failed))
         send_abort.assert_called_once()
         engine.start_read.assert_not_called()
         with self.assertRaisesRegex(Exception, "transfer deadline"):
