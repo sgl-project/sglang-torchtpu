@@ -2415,7 +2415,7 @@ class TpuSRTPlatform(SRTPlatform):
         # environment would otherwise set.
         self._prepare_dp_replica_session(cfg, tp_rank, pp_rank, dp_rank)
         monkey_patch_torch_tpu_env(server_args, tp_rank, pp_rank, dp_rank=dp_rank)
-        self.init_backend(tp_rank=tp_rank)
+        self.init_backend()
         scope_aot_cache_by_dp_rank()
 
     def _prepare_dp_replica_session(
@@ -2456,7 +2456,7 @@ class TpuSRTPlatform(SRTPlatform):
         # so no executor replaces it.
         return None
 
-    def init_backend(self, tp_rank: int | None = None) -> None:
+    def init_backend(self) -> None:
         if getattr(self, "_backend_initialized", False):
             return
 
@@ -2525,7 +2525,7 @@ class TpuSRTPlatform(SRTPlatform):
             # TPU_PREMAPPED_BUFFER_SIZE host staging pool and scheduler heap.
             from sglang_tpu.numa_pin import apply_engine_numa_policy
 
-            apply_engine_numa_policy(tp_rank_hint=tp_rank)
+            apply_engine_numa_policy()
 
             import torch_tpu  # noqa: F401
 
