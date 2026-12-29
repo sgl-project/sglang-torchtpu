@@ -136,6 +136,10 @@ def build_unit_layout(
         placement.append(
             tuple((buf, tuple(cols), tuple(hs)) for buf, (cols, hs) in groups.items())
         )
+    for groups in placement:
+        for _, cols, _ in groups:
+            # The forward slices each group's columns.
+            assert cols == tuple(range(cols[0], cols[0] + len(cols))), cols
     units = base_cols + math.ceil(rest_layers * h / m)
     return DsaKdaUnitLayout(
         num_dsa_buffers=m,
@@ -339,6 +343,9 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
         pool = self.dsa_pool
         return pool.nope_buffer[buf], pool.index_key_buffer[buf]
 
+    # Only slices and int indexing below: a Python list used as an index becomes
+    # a host tensor the compiled forward cannot take as a constant.
+
     def gather_layer_state(
         self, layer_idx: int, units: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -348,27 +355,30 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
         b = units.shape[0]
         n_v, d_k, d_v = self._rec_shape
         km1, _, conv_dim = self._conv_shape
-        chunk_words = lay.conv_chunk_bytes // 4
-        rec_parts, conv_parts, order = [], [], []
+        rec_by_head: List[Optional[torch.Tensor]] = [None] * n_v
+        conv_by_head: List[Optional[torch.Tensor]] = [None] * n_v
+        whole = None
         for buf, cols, heads in lay.placement[layer_idx]:
             nope, index = self._buffers(buf)
-            pages = units[:, list(cols)].reshape(-1).long()
             k = len(cols)
+            pages = units[:, cols[0] : cols[0] + k].reshape(-1).long()
             rec = nope.index_select(0, pages).reshape(b, k, d_k, -1)
-            rec_parts.append(rec.view(torch.float32)[..., :d_v])
+            rec = rec.view(torch.float32)[..., :d_v]
             conv = index.index_select(0, pages).reshape(b, k, -1)
-            conv_parts.append(conv[..., : lay.conv_chunk_bytes].view(torch.float32))
-            order.extend(heads)
-        rec = torch.cat(rec_parts, dim=1) if len(rec_parts) > 1 else rec_parts[0]
-        conv = torch.cat(conv_parts, dim=1) if len(conv_parts) > 1 else conv_parts[0]
-        if order != list(range(len(order))):
-            perm = torch.tensor(
-                [order.index(h) for h in range(len(order))], device=units.device
-            )
-            rec = rec.index_select(1, perm)
-            conv = conv.index_select(1, perm)
+            conv = conv[..., : lay.conv_chunk_bytes].view(torch.float32)
+            if tuple(heads) == tuple(range(n_v)):
+                whole = (conv, rec)
+                continue
+            for i, head in enumerate(heads):
+                rec_by_head[head] = rec[:, i : i + 1]
+                conv_by_head[head] = conv[:, i : i + 1]
+        if whole is not None:
+            conv, rec = whole
+        else:
+            rec = torch.cat(rec_by_head, dim=1)
+            conv = torch.cat(conv_by_head, dim=1)
         rec = rec.reshape(b, n_v, d_k, d_v)
-        conv = conv.reshape(b, n_v * chunk_words).reshape(b, km1, 1, conv_dim)
+        conv = conv.reshape(b, km1, 1, conv_dim)
         return conv, rec
 
     def scatter_layer_state(
@@ -385,19 +395,17 @@ class TpuUnifiedKDAStatePool(TpuMambaPool):
         chunk_words = lay.conv_chunk_bytes // 4
         rec = rec.reshape(b, n_v, d_k, d_v)
         conv = conv.reshape(b, n_v, chunk_words)
+        row_bytes = lay.nope_page_bytes // d_k
         for buf, cols, heads in lay.placement[layer_idx]:
             nope, index = self._buffers(buf)
-            pages = units[:, list(cols)].reshape(-1).long()
             k = len(cols)
-            hs = list(heads)
-            if hs == list(range(n_v)):
+            pages = units[:, cols[0] : cols[0] + k].reshape(-1).long()
+            if tuple(heads) == tuple(range(n_v)):
                 rec_h, conv_h = rec, conv
             else:
-                sel = torch.tensor(hs, device=units.device)
-                rec_h = rec.index_select(1, sel)
-                conv_h = conv.index_select(1, sel)
+                rec_h = torch.cat([rec[:, h : h + 1] for h in heads], dim=1)
+                conv_h = torch.cat([conv[:, h : h + 1] for h in heads], dim=1)
             rec_bytes = rec_h.contiguous().view(torch.uint8)
-            row_bytes = lay.nope_page_bytes // d_k
             if rec_bytes.shape[-1] != row_bytes:
                 rec_bytes = torch.nn.functional.pad(
                     rec_bytes, (0, row_bytes - rec_bytes.shape[-1])
