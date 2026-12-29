@@ -21,6 +21,7 @@ from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -36,6 +37,7 @@ from sglang_tpu.experimental.speculative.draft_kv_retention import (
     CachePublishing,
     DraftKvRetention,
     ExtendRequest,
+    batch_extend_requests,
     extend_request,
     retained_extend_rows,
     retained_position_ranges,
@@ -439,11 +441,30 @@ class TestRetainedSlotsInRadixWorld(CustomTestCase):
         self.assertEqual(world.live_unwritten(), set())
         self.assertLess(world.rows_written, world.rows_total)
 
-    def test_pd_prefill_publishes_every_chunk(self):
+    def test_pd_prefill_standard_skips_mid_chunk_and_optimistic_publishes_every_chunk(
+        self,
+    ):
+        # Standard PD prefill passes mid_prefill=True on non-final chunks and only
+        # transfers the final prefill-end DRAFT_SWA window.
         world = self._run(
-            stride=512, chunk=128, mid_prefill=False, disagg_mode="prefill"
+            stride=512, chunk=128, mid_prefill=True, disagg_mode="prefill"
         )
         self.assertEqual(world.live_unwritten(), set())
+        self.assertLess(world.rows_written, world.rows_total // 2)
+
+        # Optimistic prefill checkpoints mid-prefill chunks (mid_prefill=False),
+        # so retention must keep every chunk's published window.
+        with patch(
+            "sglang_tpu.experimental.speculative.draft_kv_retention.get_disagg",
+            return_value=SimpleNamespace(
+                optimistic_prefill_attempts=1,
+                disaggregation_decode_allocation_policy="eager",
+            ),
+        ):
+            opt_world = self._run(
+                stride=512, chunk=128, mid_prefill=False, disagg_mode="prefill"
+            )
+        self.assertEqual(opt_world.live_unwritten(), set())
 
     def test_prefill_end_only_misses_published_windows(self):
         # Guards the check itself: ignoring radix checkpoints leaves live slots unwritten.
@@ -511,6 +532,53 @@ class TestRetentionForCache(CustomTestCase):
                 world.cache, draft_window=DRAFT_WINDOW, disagg_mode="null"
             )
         self.assertIs(retention.publishing, CachePublishing.EVERY_ROW)
+
+    def test_swa_indexed_sidecar_keeps_unified_radix_and_non_swa_falls_back(self):
+        world = _World()
+        world.cache.sidecar_pool_specs = [
+            SimpleNamespace(indices_from_pool=PoolName.SWA)
+        ]
+        retention = retention_for_cache(
+            world.cache, draft_window=DRAFT_WINDOW, disagg_mode="null"
+        )
+        self.assertIs(retention.publishing, CachePublishing.UNIFIED_RADIX)
+
+        world.cache.sidecar_pool_specs = [
+            SimpleNamespace(indices_from_pool=PoolName.KV)
+        ]
+        retention = retention_for_cache(
+            world.cache, draft_window=DRAFT_WINDOW, disagg_mode="null"
+        )
+        self.assertIs(retention.publishing, CachePublishing.EVERY_ROW)
+
+    def test_batch_extend_requests_session_radix_allows_pruning(self):
+        def _req(*, session_id, session=None):
+            return SimpleNamespace(
+                full_untruncated_fill_ids=array("q", range(256)),
+                swa_branching_seqlen=None,
+                skip_radix_cache_insert=False,
+                session_id=session_id,
+                session=session,
+            )
+
+        tree_cache = SimpleNamespace(
+            enable_session_radix_cache=True,
+            session=SimpleNamespace(
+                checkpoints_into_tree=lambda r: r.session_id == "s1"
+            ),
+        )
+        batch = SimpleNamespace(
+            tree_cache=tree_cache,
+            reqs=[
+                _req(session_id="s1"),
+                _req(session_id="s2"),
+                _req(session_id="s1", session=object()),
+            ],
+            prefix_lens=[0, 0, 0],
+            extend_lens=[128, 128, 128],
+        )
+        got = batch_extend_requests(batch)
+        self.assertEqual([r.keeps_every_row for r in got], [False, True, True])
 
 
 class TestExtendDraftKvWrite(CustomTestCase):

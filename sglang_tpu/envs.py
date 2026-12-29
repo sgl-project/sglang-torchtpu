@@ -471,6 +471,16 @@ class TpuEnvs:
     # weight-only (fp8_weight_linear.py) for decode-sized calls; prefill-sized calls
     # keep the bf16 weights. Changes the draft's proposals, not verification.
     SGLANG_TPU_DFLASH_FP8_DRAFT = EnvBool(False)
+    # PP>1 disaggregated Prefill-only DFlash/DFlash2 HBM optimization: drop
+    # references to draft submodules never executed during prefill extend KV
+    # materialization (layer MLPs, attention o_proj, grouped convs, candidate
+    # selector) at the end of TpuDflashDraftWorker.__init__ before KV pool
+    # sizing, leaving qkv_proj intact and never mutating storage in place.
+    # Unreferences ~7.70 GiB on Muse Spark PP7 (reclaimed by core's post-load
+    # GC/drain). Strictly self-guarded to restart-only PP>1 prefill;
+    # automatically skipped on pp_size==1, non-prefill roles, PD role switch,
+    # MLA/DSpark, FP8 draft rewrite, and SGLANG_TPU_PD_DECODE_DRAFT_PREFILL=1.
+    SGLANG_TPU_PREFILL_PRUNE_UNUSED_DRAFT_WEIGHTS = EnvBool(True)
     # A DFlash draft whose layers all use a sliding window keeps its KV in a
     # per-request ring instead of one slot per target token.
     SGLANG_TPU_DFLASH_DRAFT_KV_RING = EnvBool(False)
