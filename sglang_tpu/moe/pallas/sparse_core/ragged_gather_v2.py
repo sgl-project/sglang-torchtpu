@@ -2,6 +2,7 @@
 #   tpu_inference/kernels/sparse_core/ragged_gather_v2.py @ 4367dcff1 (2026-07-19).
 # Local changes: input rows are padded to the 32-bit packing; an odd row count
 # failed at trace time (neither tpu-inference nor vllm-torchtpu pads).
+# Generation 8 reads sc_info.vmem_capacity_bytes instead of the 128 KiB default.
 
 import functools
 
@@ -25,6 +26,9 @@ def calculate_col_size(hidden_size: int, packing: int) -> int:
             target_bytes = (256 * 1024) * 0.8
         case 7:
             target_bytes = (512 * 1024) * 0.8
+        case 8:
+            # Gen 8 variants differ in per-subcore VMEM (e.g., 256 KiB vs. 512 KiB).
+            target_bytes = sc_info.vmem_capacity_bytes * 0.8
         case _:
             target_bytes = (128 * 1024) * 0.8
 

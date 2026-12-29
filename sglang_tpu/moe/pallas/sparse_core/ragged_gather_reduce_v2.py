@@ -3,6 +3,7 @@
 # Local changes: a group continuing into the next row block is written only
 # there (the race vllm-torchtpu #453 fixed by masking the earlier block's last
 # sub-chunk; tpu-inference still has it); one garbage row per subcore.
+# Generation 8 reads sc_info.vmem_capacity_bytes instead of the 128 KiB default.
 
 import dataclasses
 import functools
@@ -178,14 +179,20 @@ def _calculate_col_chunk_size(col_size: int, num_simd_lanes: int) -> int:
     The chunk is the largest divisor of ``col_size`` whose gather double-buffer
     still fits comfortably in SparseCore VMEM.
     """
-    generation = pltpu.get_tpu_info().generation
-    match generation:
+    tpu_info = pltpu.get_tpu_info()
+    sc_info = tpu_info.sparse_core
+    assert sc_info is not None, "SparseCore info is missing."
+    match tpu_info.generation:
         case 6:
-            target_bytes = int(256 * 1024 * 0.95)
+            vmem_bytes = 256 * 1024
         case 7:
-            target_bytes = int(512 * 1024 * 0.95)
+            vmem_bytes = 512 * 1024
+        case 8:
+            # Gen 8 variants differ in per-subcore VMEM (e.g., 256 KiB vs. 512 KiB).
+            vmem_bytes = sc_info.vmem_capacity_bytes
         case _:
-            target_bytes = int(128 * 1024 * 0.95)
+            vmem_bytes = 128 * 1024
+    target_bytes = int(vmem_bytes * 0.95)
 
     # uint32 gather buffer, double-buffered by emit_pipeline.
     bytes_per_col = num_simd_lanes * 4 * 2
