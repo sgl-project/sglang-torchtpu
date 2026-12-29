@@ -1305,6 +1305,62 @@ def test_handle_inference_only_bumps_session_on_http_200():
     asyncio.run(_run())
 
 
+def test_select_decode_for_new_session_balanced_during_cold_spill_burst():
+    """Active local spill on one Decode must not starve it while peers wait on P0."""
+    decodes = (
+        "http://10.0.0.10:30000",
+        "http://10.0.0.11:30000",
+        "http://10.0.0.12:30000",
+    )
+    router = AdaptiveHybridPDRouter(
+        HybridRouterConfig(
+            prefills=(
+                PrefillEndpoint(url="http://10.0.0.1:30000", bootstrap_port=8998),
+            ),
+            decodes=decodes,
+        )
+    )
+    d0, d1, d2 = (router.decodes[u] for u in decodes)
+
+    # Direct regression check: D2 took 1 cold local spill (active=1, waiting=0)
+    # while D0/D1 already have waiting_pd_reqs > 1 queued on P0 -> D2 must win.
+    d0.waiting_pd_reqs = 2
+    d0.assigned_sessions = 2
+    d1.waiting_pd_reqs = 2
+    d1.assigned_sessions = 2
+    d2.active_decode_reqs = 1
+    d2.inflight_local_prefills = 1
+    d2.inflight_local_prefill_tokens = 4096
+    d2.assigned_sessions = 1
+    assert router._select_decode_for_new_session().url == d2.url
+
+    # Full 3-Decode Turn-0 burst (144 new sessions): D2 accepts a cold local
+    # spill on its first request while peers accumulate waiting_pd_reqs on P0.
+    router_burst = AdaptiveHybridPDRouter(
+        HybridRouterConfig(
+            prefills=(
+                PrefillEndpoint(url="http://10.0.0.1:30000", bootstrap_port=8998),
+            ),
+            decodes=decodes,
+        )
+    )
+    b0, b1, b2 = (router_burst.decodes[u] for u in decodes)
+    for i in range(144):
+        rec = router_burst._get_or_create_session(f"turn0-sess-{i}")
+        chosen = router_burst.decodes[rec.decode_url]
+        if chosen is b2 and b2.active_decode_reqs == 0:
+            # Simulate D2 taking a cold local spill immediately.
+            b2.active_decode_reqs += 1
+            b2.inflight_local_prefills += 1
+            b2.inflight_local_prefill_tokens += 4096
+        else:
+            # Remaining Turn-0 requests wait on P0 via PD.
+            chosen.waiting_pd_reqs += 1
+
+    counts = [b0.assigned_sessions, b1.assigned_sessions, b2.assigned_sessions]
+    assert counts == [48, 48, 48], f"Expected balanced 48/48/48 split, got {counts}"
+
+
 def test_router_cli_parse_args():
     cfg = parse_router_args(
         [
