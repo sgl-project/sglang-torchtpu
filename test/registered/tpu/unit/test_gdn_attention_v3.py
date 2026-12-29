@@ -2,8 +2,8 @@
 
 The kernel lives in ``sglang_tpu.attention.pallas.gdn`` (public entry
 ``fused_conv1d_gdn``). These tests build small ragged batches and compare the
-kernel output and updated conv/recurrent state against an in-file pure-JAX
-eager reference that runs the gated-delta-rule sequence-by-sequence.
+kernel output and updated conv/recurrent state against an in-file numpy
+reference that runs the gated-delta-rule sequence-by-sequence.
 
 Cases covered (kernel vs. reference, bf16-ish tolerance):
 
@@ -81,10 +81,105 @@ if _has_jax():
     import numpy as np
 
 
+# The references run in numpy on the host: as eager JAX, every op was dispatched
+# and compiled on its own, most of this file's wall time. Casts follow the
+# eager-JAX originals op for op; the math between casts is float32.
+
+
+def _clamped(values, index):
+    """values[index], clamped into range the way a JAX gather is."""
+    return values[min(index, values.shape[0] - 1)]
+
+
+def _silu(x):
+    x32 = x.astype(np.float32)
+    return (x32 * _sigmoid(x32)).astype(x.dtype)
+
+
+def _sigmoid(x32):
+    return 0.5 * (1.0 + np.tanh(0.5 * x32))
+
+
+def _softplus(x32):
+    return np.logaddexp(x32, np.float32(0.0)).astype(np.float32)
+
+
 def _l2_normalize(x, eps: float = 1e-6):
-    x_f32 = x.astype(jnp.float32)
-    norm = jnp.sqrt(jnp.sum(x_f32 * x_f32, axis=-1, keepdims=True) + eps)
+    x_f32 = x.astype(np.float32)
+    norm = np.sqrt(np.sum(x_f32 * x_f32, axis=-1, keepdims=True) + np.float32(eps))
     return (x_f32 / norm).astype(x.dtype)
+
+
+def _causal_conv(x_full, conv_weight, conv_bias, query_len, kernel_size):
+    """Depthwise causal conv1d of one sequence, float32."""
+    acc = np.zeros((query_len, x_full.shape[-1]), dtype=np.float32)
+    for k in range(kernel_size):
+        acc += x_full[k : k + query_len].astype(np.float32) * conv_weight[:, 0, k][
+            None, :
+        ].astype(np.float32)
+    if conv_bias is not None:
+        acc += conv_bias.astype(np.float32)[None, :]
+    return acc
+
+
+def _gated_delta_rule(q_seq, k_seq, v_seq, beta_seq, g_seq, r_state, d_k, out_dtype):
+    """Token-by-token recurrence; returns per-token outputs and states."""
+    f32 = np.float32
+    scale = np.asarray(d_k**-0.5, dtype=q_seq.dtype).astype(f32)
+    q_t = (q_seq.astype(f32) * scale).astype(q_seq.dtype)
+    q_k = np.sum(
+        (q_t.astype(f32) * k_seq.astype(f32)).astype(q_t.dtype),
+        axis=-1,
+        keepdims=True,
+        dtype=f32,
+    )
+    q_k = q_k.astype(q_t.dtype).astype(f32)
+    q32, k32 = q_t.astype(f32), k_seq.astype(f32)
+    exp_g = np.exp(g_seq)
+    # dtypes jnp.einsum returns for k/q against the carried state.
+    k_dot = np.result_type(k_seq.dtype, r_state.dtype)
+    q_dot = np.result_type(q_t.dtype, r_state.dtype)
+    outs = np.empty((q_seq.shape[0],) + v_seq.shape[1:], dtype=out_dtype)
+    states = np.empty((q_seq.shape[0],) + r_state.shape, dtype=r_state.dtype)
+    state = r_state.astype(f32)
+    for t in range(q_seq.shape[0]):
+        k_state = np.matmul(k32[t][:, None, :], state)[:, 0, :]
+        q_state = np.matmul(q32[t][:, None, :], state)[:, 0, :]
+        if k_dot != f32:
+            k_state = k_state.astype(k_dot).astype(f32)
+        if q_dot != f32:
+            q_state = q_state.astype(q_dot).astype(f32)
+        v_new = beta_seq[t][:, None] * (v_seq[t] - exp_g[t][:, None] * k_state)
+        outs[t] = exp_g[t][:, None] * q_state + q_k[t] * v_new
+        state = state * exp_g[t][:, None, None] + k32[t][:, :, None] * v_new[:, None, :]
+        states[t] = state
+        if r_state.dtype != f32:
+            state = states[t].astype(f32)
+    return outs, states
+
+
+def _gdn_inputs(conv_out, b, a, a_log, dt_bias, n_kq, n_v, d_k, d_v):
+    """Split, repeat and normalize one sequence's q/k/v; float32 gates."""
+    query_len = conv_out.shape[0]
+    key_dim = n_kq * d_k
+    q_seq = conv_out[:, :key_dim].reshape(query_len, n_kq, d_k)
+    k_seq = conv_out[:, key_dim : key_dim * 2].reshape(query_len, n_kq, d_k)
+    v_seq = conv_out[:, key_dim * 2 :].reshape(query_len, n_v, d_v)
+    repeat_factor = n_v // n_kq
+    if repeat_factor > 1:
+        q_seq = np.repeat(q_seq, repeat_factor, axis=1)
+        k_seq = np.repeat(k_seq, repeat_factor, axis=1)
+    beta_seq = _sigmoid(b.astype(np.float32))
+    g_seq = -np.exp(a_log.astype(np.float32))[None, :] * _softplus(
+        a.astype(np.float32) + dt_bias.astype(np.float32)[None, :]
+    )
+    return (
+        _l2_normalize(q_seq),
+        _l2_normalize(k_seq),
+        v_seq.astype(np.float32),
+        beta_seq,
+        g_seq,
+    )
 
 
 def _gdn_attention_ref(
@@ -107,226 +202,148 @@ def _gdn_attention_ref(
     d_v: int,
     kernel_size: int,
 ):
-    """Eager GDN attention, sequence-by-sequence, in float32.
+    """GDN attention, sequence-by-sequence, in float32 numpy.
 
     Bypasses the ragged-masking complexity of the kernel by slicing each
     sequence out of the packed batch using ``query_start_loc``.
     """
+    qkv, b, a = np.asarray(qkv), np.asarray(b), np.asarray(a)
+    conv_weight, a_log, dt_bias = map(np.asarray, (conv_weight, a_log, dt_bias))
+    conv_bias = None if conv_bias is None else np.asarray(conv_bias)
+    query_start_loc, state_indices, seq_lens = map(
+        np.asarray, (query_start_loc, state_indices, seq_lens)
+    )
     num_tokens = qkv.shape[0]
     num_valid_seqs = int(distribution[2])
 
-    out_mixed_qkv = jnp.zeros_like(qkv)
-    new_conv_state = jnp.array(conv_state)
-    new_recurrent_state = jnp.array(recurrent_state)
-    output = jnp.zeros((num_tokens, n_v * d_v), dtype=qkv.dtype)
+    out_mixed_qkv = np.zeros_like(qkv)
+    new_conv_state = np.array(conv_state)
+    new_recurrent_state = np.array(recurrent_state)
+    output = np.zeros((num_tokens, n_v * d_v), dtype=qkv.dtype)
 
     # Part 1: causal depthwise conv1d per sequence.
     for req_idx in range(num_valid_seqs):
-        s = int(state_indices[req_idx])
-        start = int(query_start_loc[req_idx])
-        end = int(query_start_loc[req_idx + 1])
+        s = int(_clamped(state_indices, req_idx))
+        start = int(_clamped(query_start_loc, req_idx))
+        end = int(_clamped(query_start_loc, req_idx + 1))
         query_len = end - start
         if query_len <= 0:
             continue
 
-        has_init = bool((seq_lens[req_idx] - query_len) > 0)
+        has_init = bool((_clamped(seq_lens, req_idx) - query_len) > 0)
         if has_init:
             c_state = new_conv_state[s]
         else:
-            c_state = jnp.zeros_like(new_conv_state[s])
-            new_recurrent_state = new_recurrent_state.at[s].set(
-                jnp.zeros_like(new_recurrent_state[s])
-            )
+            c_state = np.zeros_like(new_conv_state[s])
+            new_recurrent_state[s] = 0
+        x_full = np.concatenate([c_state, qkv[start:end]], axis=0)
+        acc = _causal_conv(x_full, conv_weight, conv_bias, query_len, kernel_size)
+        new_conv_state[s] = x_full[-(kernel_size - 1) :]
+        out_mixed_qkv[start:end] = acc.astype(qkv.dtype)
 
-        X = qkv[start:end]
-        x_full = jnp.concatenate([c_state, X], axis=0)
-        acc = jnp.zeros((query_len, qkv.shape[-1]), dtype=jnp.float32)
-        for k in range(kernel_size):
-            acc += (
-                x_full[k : k + query_len].astype(jnp.float32)
-                * conv_weight[:, 0, k].astype(jnp.float32)[None, :]
-            )
-        if conv_bias is not None:
-            acc += conv_bias.astype(jnp.float32)[None, :]
-        conv_out = acc.astype(qkv.dtype)
-        new_conv_state = new_conv_state.at[s].set(x_full[-(kernel_size - 1) :])
-        out_mixed_qkv = out_mixed_qkv.at[start:end].set(conv_out)
-
-    out_mixed_qkv = jax.nn.silu(out_mixed_qkv)
+    out_mixed_qkv = _silu(out_mixed_qkv)
 
     # Part 2: gated-delta-rule recurrence per sequence.
     for req_idx in range(num_valid_seqs):
-        s = int(state_indices[req_idx])
-        start = int(query_start_loc[req_idx])
-        end = int(query_start_loc[req_idx + 1])
+        s = int(_clamped(state_indices, req_idx))
+        start = int(_clamped(query_start_loc, req_idx))
+        end = int(_clamped(query_start_loc, req_idx + 1))
         query_len = end - start
         if query_len <= 0:
             continue
 
-        r_state = new_recurrent_state[s]
-        qkv_seq = out_mixed_qkv[start:end]
-        key_dim = n_kq * d_k
-        q_seq = qkv_seq[:, :key_dim].reshape(query_len, n_kq, d_k)
-        k_seq = qkv_seq[:, key_dim : key_dim * 2].reshape(query_len, n_kq, d_k)
-        v_seq = qkv_seq[:, key_dim * 2 :].reshape(query_len, n_v, d_v)
-
-        repeat_factor = n_v // n_kq
-        if repeat_factor > 1:
-            q_seq = jnp.repeat(q_seq, repeat_factor, axis=1)
-            k_seq = jnp.repeat(k_seq, repeat_factor, axis=1)
-
-        q_seq = _l2_normalize(q_seq)
-        k_seq = _l2_normalize(k_seq)
-        v_seq = v_seq.astype(jnp.float32)
-
-        b_seq = b[start:end]
-        a_seq = a[start:end]
-
-        beta_seq = jax.nn.sigmoid(b_seq.astype(jnp.float32))
-        g_seq = -jnp.exp(a_log.astype(jnp.float32))[None, :] * jax.nn.softplus(
-            a_seq.astype(jnp.float32) + dt_bias.astype(jnp.float32)[None, :]
+        seq_inputs = _gdn_inputs(
+            out_mixed_qkv[start:end],
+            b[start:end],
+            a[start:end],
+            a_log,
+            dt_bias,
+            n_kq,
+            n_v,
+            d_k,
+            d_v,
         )
-
-        def step_fn(carry_state, xs):
-            q_t, k_t, v_t, beta_t, g_t = xs
-            q_t = q_t * (d_k**-0.5)
-            exp_g = jnp.exp(g_t)
-
-            k_state = jnp.einsum("hd, hdm -> hm", k_t, carry_state)
-            v_diff = v_t - exp_g[:, None] * k_state
-            v_new = beta_t[:, None] * v_diff
-
-            q_state = jnp.einsum("hd, hdm -> hm", q_t, carry_state)
-            q_k = jnp.sum(q_t * k_t, axis=-1, keepdims=True)
-            out_step = exp_g[:, None] * q_state + q_k * v_new
-
-            k_v_new = jnp.einsum("hd, hm -> hdm", k_t, v_new)
-            new_state = carry_state * exp_g[:, None, None] + k_v_new
-
-            return (new_state.astype(recurrent_state.dtype), out_step.astype(qkv.dtype))
-
-        final_r_state, out_seq = jax.lax.scan(
-            step_fn, r_state, (q_seq, k_seq, v_seq, beta_seq, g_seq)
+        out_seq, states_seq = _gated_delta_rule(
+            *seq_inputs, new_recurrent_state[s], d_k, qkv.dtype
         )
-        new_recurrent_state = new_recurrent_state.at[s].set(final_r_state)
-        output = output.at[start:end].set(out_seq.reshape(query_len, n_v * d_v))
+        new_recurrent_state[s] = states_seq[-1]
+        output[start:end] = out_seq.reshape(query_len, n_v * d_v)
 
     return (new_conv_state, new_recurrent_state), output
 
 
 def gdn_attention_spec_ref(
-    qkv: jnp.ndarray,
-    b: jnp.ndarray,
-    a: jnp.ndarray,
-    conv_state: jnp.ndarray,
-    recurrent_state: jnp.ndarray,
-    conv_weight: jnp.ndarray,
-    conv_bias: jnp.ndarray | None,
-    a_log: jnp.ndarray,
-    dt_bias: jnp.ndarray,
-    query_start_loc: jnp.ndarray,
-    state_indices: jnp.ndarray,
-    read_offsets: jnp.ndarray,
+    qkv,
+    b,
+    a,
+    conv_state,
+    recurrent_state,
+    conv_weight,
+    conv_bias,
+    a_log,
+    dt_bias,
+    query_start_loc,
+    state_indices,
+    read_offsets,
     num_spec_seqs: int,
-    seq_lens: jnp.ndarray,
+    seq_lens,
     n_kq: int,
     n_v: int,
     d_k: int,
     d_v: int,
     kernel_size: int,
-) -> tuple[tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray]:
+):
     """Reference for SPEC mode: per-token state checkpoints with read offsets.
 
     Sequence s reads its initial state from slot
     `state_indices[s] + read_offsets[s]` and writes the state after window
     position t to slot `state_indices[s] + t`.
     """
+    qkv, b, a = np.asarray(qkv), np.asarray(b), np.asarray(a)
+    conv_state, recurrent_state = np.asarray(conv_state), np.asarray(recurrent_state)
+    conv_weight, a_log, dt_bias = map(np.asarray, (conv_weight, a_log, dt_bias))
+    conv_bias = None if conv_bias is None else np.asarray(conv_bias)
+    query_start_loc, state_indices, read_offsets, seq_lens = map(
+        np.asarray, (query_start_loc, state_indices, read_offsets, seq_lens)
+    )
     num_tokens = qkv.shape[0]
-    new_conv_state = jnp.array(conv_state)
-    new_recurrent_state = jnp.array(recurrent_state)
-    output = jnp.zeros((num_tokens, n_v * d_v), dtype=qkv.dtype)
+    new_conv_state = np.array(conv_state)
+    new_recurrent_state = np.array(recurrent_state)
+    output = np.zeros((num_tokens, n_v * d_v), dtype=qkv.dtype)
 
     for req_idx in range(num_spec_seqs):
-        base = int(state_indices[req_idx])
-        read_slot = base + int(read_offsets[req_idx])
-        start = int(query_start_loc[req_idx])
-        end = int(query_start_loc[req_idx + 1])
+        base = int(_clamped(state_indices, req_idx))
+        read_slot = base + int(_clamped(read_offsets, req_idx))
+        start = int(_clamped(query_start_loc, req_idx))
+        end = int(_clamped(query_start_loc, req_idx + 1))
         query_len = end - start
         if query_len <= 0:
             continue
 
-        has_init = bool((seq_lens[req_idx] - query_len) > 0)
+        has_init = bool((_clamped(seq_lens, req_idx) - query_len) > 0)
         c_state = (
-            conv_state[read_slot] if has_init else jnp.zeros_like(conv_state[read_slot])
+            conv_state[read_slot] if has_init else np.zeros_like(conv_state[read_slot])
         )
         r_state = (
             recurrent_state[read_slot]
             if has_init
-            else jnp.zeros_like(recurrent_state[read_slot])
+            else np.zeros_like(recurrent_state[read_slot])
         )
 
         # Conv1D with per-token windows.
-        X = qkv[start:end]
-        x_full = jnp.concatenate([c_state, X], axis=0)
-        acc = jnp.zeros((query_len, qkv.shape[-1]), dtype=jnp.float32)
-        for k in range(kernel_size):
-            acc += (
-                x_full[k : k + query_len].astype(jnp.float32)
-                * conv_weight[:, 0, k].astype(jnp.float32)[None, :]
-            )
-        if conv_bias is not None:
-            acc += conv_bias.astype(jnp.float32)[None, :]
-        conv_out = jax.nn.silu(acc).astype(qkv.dtype)
+        x_full = np.concatenate([c_state, qkv[start:end]], axis=0)
+        acc = _causal_conv(x_full, conv_weight, conv_bias, query_len, kernel_size)
+        conv_out = _silu(acc).astype(qkv.dtype)
         for t in range(query_len):
-            new_conv_state = new_conv_state.at[base + t].set(
-                x_full[t + 1 : t + kernel_size]
-            )
+            new_conv_state[base + t] = x_full[t + 1 : t + kernel_size]
 
         # Recurrent GDN with per-token states.
-        key_dim = n_kq * d_k
-        q_seq = conv_out[:, :key_dim].reshape(query_len, n_kq, d_k)
-        k_seq = conv_out[:, key_dim : key_dim * 2].reshape(query_len, n_kq, d_k)
-        v_seq = conv_out[:, key_dim * 2 :].reshape(query_len, n_v, d_v)
-
-        repeat_factor = n_v // n_kq
-        if repeat_factor > 1:
-            q_seq = jnp.repeat(q_seq, repeat_factor, axis=1)
-            k_seq = jnp.repeat(k_seq, repeat_factor, axis=1)
-
-        q_seq = _l2_normalize(q_seq)
-        k_seq = _l2_normalize(k_seq)
-        v_seq = v_seq.astype(jnp.float32)
-
-        beta_seq = jax.nn.sigmoid(b[start:end].astype(jnp.float32))
-        g_seq = -jnp.exp(a_log.astype(jnp.float32))[None, :] * jax.nn.softplus(
-            a[start:end].astype(jnp.float32) + dt_bias.astype(jnp.float32)[None, :]
+        seq_inputs = _gdn_inputs(
+            conv_out, b[start:end], a[start:end], a_log, dt_bias, n_kq, n_v, d_k, d_v
         )
-
-        def step_fn(carry_state, xs):
-            q_t, k_t, v_t, beta_t, g_t = xs
-            q_t = q_t * (d_k**-0.5)
-            exp_g = jnp.exp(g_t)
-
-            k_state = jnp.einsum("hd, hdm -> hm", k_t, carry_state)
-            v_diff = v_t - exp_g[:, None] * k_state
-            v_new = beta_t[:, None] * v_diff
-
-            q_state = jnp.einsum("hd, hdm -> hm", q_t, carry_state)
-            q_k = jnp.sum(q_t * k_t, axis=-1, keepdims=True)
-            out_step = exp_g[:, None] * q_state + q_k * v_new
-
-            k_v_new = jnp.einsum("hd, hm -> hdm", k_t, v_new)
-            new_state = carry_state * exp_g[:, None, None] + k_v_new
-            new_state = new_state.astype(recurrent_state.dtype)
-
-            return new_state, (out_step.astype(qkv.dtype), new_state)
-
-        _, (out_seq, states_seq) = jax.lax.scan(
-            step_fn, r_state, (q_seq, k_seq, v_seq, beta_seq, g_seq)
-        )
-        for t in range(query_len):
-            new_recurrent_state = new_recurrent_state.at[base + t].set(states_seq[t])
-        output = output.at[start:end].set(out_seq.reshape(query_len, n_v * d_v))
+        out_seq, states_seq = _gated_delta_rule(*seq_inputs, r_state, d_k, qkv.dtype)
+        new_recurrent_state[base : base + query_len] = states_seq
+        output[start:end] = out_seq.reshape(query_len, n_v * d_v)
 
     return (new_conv_state, new_recurrent_state), output
 
@@ -440,7 +457,7 @@ def _active_state_slots(
 
 @unittest.skipIf(not _has_jax_tpu(), _SKIP_REASON)
 class TestGDNAttentionV3(CustomTestCase):
-    """Compare the Pallas fused Conv1D+GDN kernel against an eager reference."""
+    """Compare the Pallas fused Conv1D+GDN kernel against a numpy reference."""
 
     KQ_HEAD_DIM = 128
     V_HEAD_DIM = 128
@@ -717,7 +734,7 @@ class TestGDNAttentionV3(CustomTestCase):
     def _check_spec_mode_checkpoints(self, spec_lengths, read_offsets, prefill_lengths):
         """SPEC mode: initial state comes from `base + read_offset` and one
         state checkpoint per window position lands at `base + t`, matching a
-        token-by-token eager reference. Prefill sequences in the same batch
+        token-by-token reference. Prefill sequences in the same batch
         keep the original PER_SEQ behavior (read/write the base slot)."""
         from sglang_tpu.attention.pallas.gdn import wrapper
 
@@ -832,7 +849,7 @@ class TestGDNAttentionV3(CustomTestCase):
             d_v=v_head_dim,
             kernel_size=kernel_size,
         )
-        # Reference for the prefill tail: original eager reference over the
+        # Reference for the prefill tail: the non-spec reference over the
         # same buffers (spec sequences excluded via the distribution).
         if prefill_lengths:
             spec_token_end = int(q_loc[num_spec_seqs])
@@ -858,7 +875,7 @@ class TestGDNAttentionV3(CustomTestCase):
                 d_v=v_head_dim,
                 kernel_size=kernel_size,
             )
-            ref_output = ref_output.at[spec_token_end:].set(prefill_output)
+            ref_output[spec_token_end:] = prefill_output
 
         np.testing.assert_allclose(output, ref_output, rtol=2e-2, atol=2e-2)
 
@@ -1519,7 +1536,7 @@ class TestGDNAttentionV3(CustomTestCase):
                                             kernel_size=kernel_size,
                                         )
                                     )
-                                    ref_out = ref_out.at[spec_end:].set(prefill_out)
+                                    ref_out[spec_end:] = prefill_out
                             else:
                                 (ref_conv, ref_rec), ref_out = _gdn_attention_ref(
                                     **kwargs
